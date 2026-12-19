@@ -1,4 +1,4 @@
-# agent-cli
+# xStreamGent
 
 > 用 Python 从零写一个真正可用的命令行 Agent：自己实现循环、工具调用、审批、会话和上下文管理，而不是套框架。
 
@@ -53,11 +53,11 @@
 ### M0 脚手架与单轮对话
 
 - [ ] `uv init`，`pyproject.toml`，src 布局，ruff/pyright/pytest 配置
-- [ ] CLI 入口：`agent "问题"`，流式打印回答
+- [ ] CLI 入口：`gent "问题"`，流式打印回答
 - [ ] 配置：API key、base URL、模型名，支持环境变量和配置文件
 - [ ] Ctrl-C 能干净退出
 
-**验收：** `agent "用一句话介绍 TCP 三次握手"` 能流式输出并正常退出。
+**验收：** `gent "用一句话介绍 TCP 三次握手"` 能流式输出并正常退出。
 
 ### M1 工具调用循环（核心）
 
@@ -71,7 +71,7 @@
 
 ### M2 日常可用的 CLI
 
-- [ ] 交互模式：`agent chat`，多轮对话
+- [ ] 交互模式：`gent chat`，多轮对话
 - [ ] 斜杠命令：`/tools`、`/clear`、`/session`、`/exit`
 - [ ] 会话持久化到本地（JSONL），支持恢复
 - [ ] 打印每轮/累计 Token 用量
@@ -141,10 +141,10 @@ Session store (JSONL)
 ## 计划中的仓库结构
 
 ```text
-agent-cli/
+xStreamGent/
 ├── pyproject.toml
 ├── README.md
-├── src/agent_cli/
+├── src/gent/
 │   ├── __init__.py
 │   ├── cli.py
 │   ├── config.py
@@ -164,12 +164,12 @@ agent-cli/
 ## CLI 设计草案
 
 ```text
-agent "修复这个空指针"          # 单次任务
-agent chat                      # 交互模式
-agent --session <id> ...        # 恢复会话
-agent --model <name> ...        # 覆盖模型
-agent --cwd <path> ...          # 工作目录
-agent --yolo ...                # 跳过确认（仅限信任目录，默认关闭）
+gent "修复这个空指针"           # 单次任务
+gent chat                       # 交互模式
+gent --session <id> ...         # 恢复会话
+gent --model <name> ...         # 覆盖模型
+gent --cwd <path> ...           # 工作目录
+gent --yolo ...                 # 跳过确认（仅限信任目录，默认关闭）
 ```
 
 ## 安全约定
