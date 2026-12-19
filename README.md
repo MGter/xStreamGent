@@ -1,0 +1,198 @@
+# agent-cli
+
+> 用 Python 从零写一个真正可用的命令行 Agent：自己实现循环、工具调用、审批、会话和上下文管理，而不是套框架。
+
+一个面向有 C++/系统背景工程师的学习项目。目标依次是：搞懂 agent 的核心循环，再把它做成日常愿意用的 CLI，最后按需要把性能关键部分换到 Rust 或复用 C++。
+
+---
+
+## 这个仓库要做什么
+
+- 从零实现一个命令行 coding/通用 agent，核心循环完全自己写。
+- 支持流式输出、工具调用、执行前审批、会话保存、上下文压缩。
+- 先跑通一条完整链路，再逐步增加 MCP、子 Agent 等能力。
+- 记录每个设计决定的理由和踩过的坑。
+
+**不做的事（至少在早期）：**
+
+- 不做 Web UI、插件市场、多租户。
+- 不引入 LangChain 之类的 agent 框架（读源码可以，但不作为依赖）。
+- 不做多模型适配层，先把一个 OpenAI 兼容接口用透。
+- 不追求高并发吞吐——agent 的瓶颈在模型延迟。
+
+## 为什么用 Python
+
+- 迭代最快，LLM/MCP/评测的示例和 SDK 以 Python、TypeScript 为主。
+- agent 循环是 I/O 密集型，GIL 不构成问题；`asyncio` 足以处理流式输出和并发工具调用。
+- CLI 交互用 `click`/`typer` + `rich` + `prompt_toolkit` 很快能搭起来。
+- 与已有的 C++ 能力互补：重计算、解析、音视频处理留在 C++，通过子进程、CLI 或 `pybind11` 调用。
+
+已知代价与应对：
+
+| 代价 | 应对 |
+|---|---|
+| 冷启动几百毫秒 | 少用重依赖，惰性导入 |
+| 分发依赖 Python 运行时 | 开发者用 `uv tool install` / `pipx`；确实要单文件再考虑 Rust 重写或打包工具 |
+| 动态类型 | 全量 type hints + `pyright`，工具参数用 Pydantic schema |
+
+## 技术栈
+
+| 用途 | 选择 |
+|---|---|
+| Python | 3.12+，`uv` 管理环境与依赖 |
+| CLI | `click`（简单场景 `argparse` 也够） |
+| 终端渲染 | `rich`、`prompt_toolkit` |
+| LLM 调用 | OpenAI 兼容 SDK（DeepSeek 可直接用），`httpx` 处理流式 |
+| 参数校验 | Pydantic |
+| 测试 | `pytest` |
+| MCP（后续） | 官方 `mcp` SDK |
+| 格式化/检查 | `ruff`、`pyright` |
+
+## 里程碑
+
+### M0 脚手架与单轮对话
+
+- [ ] `uv init`，`pyproject.toml`，src 布局，ruff/pyright/pytest 配置
+- [ ] CLI 入口：`agent "问题"`，流式打印回答
+- [ ] 配置：API key、base URL、模型名，支持环境变量和配置文件
+- [ ] Ctrl-C 能干净退出
+
+**验收：** `agent "用一句话介绍 TCP 三次握手"` 能流式输出并正常退出。
+
+### M1 工具调用循环（核心）
+
+- [ ] 定义工具注册表与 JSON schema
+- [ ] 至少三个工具：`read_file`、`write_file`、`run_command`
+- [ ] 处理多轮 tool call，直到模型给出最终回答或到达轮数上限
+- [ ] 写/执行类工具执行前征求用户确认（y/n）
+- [ ] 工具异常、超时、失败结果回传给模型，不让循环崩掉
+
+**验收：** 让 agent 在临时目录里创建并修改一个文件；拒绝审批时它不会执行。
+
+### M2 日常可用的 CLI
+
+- [ ] 交互模式：`agent chat`，多轮对话
+- [ ] 斜杠命令：`/tools`、`/clear`、`/session`、`/exit`
+- [ ] 会话持久化到本地（JSONL），支持恢复
+- [ ] 打印每轮/累计 Token 用量
+- [ ] 工具输出截断策略；上下文过长时的处理方案
+- [ ] 工作目录限制：工具只能访问指定目录
+
+**验收：** 退出后重新打开，`--session <id>` 能续上之前的对话。
+
+### M3 扩展
+
+- [ ] MCP 客户端：连接一个现成 MCP server 并把其工具加入注册表
+- [ ] 10～20 条固定任务的评测脚本，改动前后可对比
+- [ ] 可选：自定义 skill 机制（按需加载的说明文件）
+
+**验收：** 评测脚本输出通过率与平均 Token，不必每次手工判断有没有变差。
+
+### M4 可选：性能与分发
+
+- [ ] 评估启动时间和体积是否需要改善
+- [ ] 需要单文件二进制时，考虑用 Rust 重写核心或整个 CLI
+- [ ] 需要高性能工具时，用 C++ 编写并通过子进程 / pybind11 接入
+
+## 核心循环（实现前的草图）
+
+```python
+messages = [system_prompt(), user_prompt]
+for _ in range(MAX_TURNS):
+    resp = llm.chat(messages, tools=tool_schemas, stream=True)
+    messages.append(assistant_message(resp))
+    if not resp.tool_calls:
+        break
+    for call in resp.tool_calls:
+        result = dispatch(call)          # 审批在这里发生
+        messages.append(tool_result(call.id, truncate(result)))
+```
+
+实现时需要重点想清楚：流式响应里 tool call 的拼装、并行工具调用、工具结果截断、达到轮数上限后的收尾、模型重复调同一个工具时的止损。
+
+## 架构草图
+
+```text
+CLI (click / rich / prompt_toolkit)
+        │
+        ▼
+Agent loop ──────────────► LLM client (streaming, retries)
+        │                       │
+        ▼                       │
+Tool registry ──► Approval ─────┘
+  read_file / write_file / run_command / (MCP tools)
+        │
+        ▼
+Session store (JSONL)
+```
+
+模块划分：
+
+| 模块 | 职责 |
+|---|---|
+| `cli.py` | 参数解析、交互循环、终端渲染 |
+| `agent/loop.py` | 主循环、消息拼装、轮数控制 |
+| `agent/tools.py` | 工具注册、schema、执行 |
+| `agent/approval.py` | 审批策略与交互 |
+| `agent/session.py` | 会话读写与恢复 |
+| `llm.py` | 模型接口、流式解析、重试 |
+| `config.py` | 配置与凭据 |
+
+## 计划中的仓库结构
+
+```text
+agent-cli/
+├── pyproject.toml
+├── README.md
+├── src/agent_cli/
+│   ├── __init__.py
+│   ├── cli.py
+│   ├── config.py
+│   ├── llm.py
+│   ├── agent/
+│   │   ├── loop.py
+│   │   ├── tools.py
+│   │   ├── approval.py
+│   │   └── session.py
+│   └── prompt.py
+├── tests/
+├── evals/            # M3
+└── docs/
+    └── decisions/    # 每个关键取舍写一页
+```
+
+## CLI 设计草案
+
+```text
+agent "修复这个空指针"          # 单次任务
+agent chat                      # 交互模式
+agent --session <id> ...        # 恢复会话
+agent --model <name> ...        # 覆盖模型
+agent --cwd <path> ...          # 工作目录
+agent --yolo ...                # 跳过确认（仅限信任目录，默认关闭）
+```
+
+## 安全约定
+
+- 默认工作区限定在 `--cwd` 下，越界路径直接拒绝。
+- 读操作默认放行，写文件和执行命令必须确认。
+- 命令带超时，输出有长度上限。
+- API key 只从环境变量或配置文件读取，不进仓库、不打印。
+- 会话文件可能包含敏感内容，`.gitignore` 掉。
+
+## 学习路线
+
+1. 先实现 M0/M1，对照自己的代码理解 agent 循环到底在做什么。
+2. 读 DSH 的 `dsh-agent-loop` 源码，对比它多做了哪些事（上下文管理、工具结果处理、错误恢复）。
+3. 把不懂的设计取舍写进 `docs/decisions/`，这是仓库最有长期价值的部分。
+4. 需要时再引入 MCP、子 Agent、评测，不要一开始就堆特性。
+
+## 参考
+
+- Model Context Protocol：工具与上下文的开放协议
+- DeepSeek Harness（DSH）：TypeScript 实现的 agent harness，可作为参考架构
+- OpenAI Codex CLI、Goose：Rust 实现的 CLI agent
+
+## License
+
+待定（建议 MIT）。
