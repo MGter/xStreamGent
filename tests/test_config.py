@@ -10,6 +10,7 @@ import pytest  # 测试框架；pytest.raises 用来断言会抛异常
 from xsgent.config import (
     DEFAULT_AGENT_NAME,  # 默认助手名称
     DEFAULT_BASE_URL,  # 默认接口地址常量
+    DEFAULT_COMPACT_KEEP_TOKENS,  # 默认压缩保留量
     DEFAULT_MAX_CONTEXT_TOKENS,  # 默认上下文预算常量
     DEFAULT_MODEL,  # 默认模型名常量
     DEFAULT_USER_NAME,  # 默认用户名
@@ -69,6 +70,7 @@ def test_missing_file_uses_defaults(tmp_path: Path) -> None:
     assert settings.base_url == DEFAULT_BASE_URL
     assert settings.model == DEFAULT_MODEL
     assert settings.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
+    assert settings.compact_keep_tokens == DEFAULT_COMPACT_KEEP_TOKENS
     assert settings.agent_name == DEFAULT_AGENT_NAME
     assert settings.user_name == DEFAULT_USER_NAME
     assert settings.agent_name == "xSgent"
@@ -156,6 +158,25 @@ def test_invalid_max_context_tokens_raises(tmp_path: Path) -> None:
     path = _write(tmp_path, 'api_key = "k"\nmax_context_tokens = "abc"\n')
     with pytest.raises(ConfigError, match="max_context_tokens"):
         load_settings(env={}, path=path)
+
+
+def test_compact_keep_tokens_from_env_and_file(tmp_path: Path) -> None:
+    """压缩保留量支持环境变量和 TOML 整数；非法值报配置错误。"""
+    from_env = load_settings(
+        env={"XSGENT_API_KEY": "k", "XSGENT_COMPACT_KEEP_TOKENS": "2048"},
+        path=tmp_path / "nope.toml",
+    )
+    assert from_env.compact_keep_tokens == 2048
+
+    path = _write(tmp_path, 'api_key = "k"\ncompact_keep_tokens = 4096\n')
+    assert load_settings(env={}, path=path).compact_keep_tokens == 4096
+
+    for bad in ("abc", "0", "-1"):
+        with pytest.raises(ConfigError, match="XSGENT_COMPACT_KEEP_TOKENS"):
+            load_settings(
+                env={"XSGENT_API_KEY": "k", "XSGENT_COMPACT_KEEP_TOKENS": bad},
+                path=tmp_path / "nope.toml",
+            )
 
 
 def test_names_from_env_and_file(tmp_path: Path) -> None:

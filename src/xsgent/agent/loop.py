@@ -9,6 +9,11 @@ from collections.abc import Callable  # 回调函数的类型标注
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
+from xsgent.agent.compaction import (  # 上下文自动压缩
+    CompactionError,
+    compact_session,
+    needs_auto_compaction,
+)
 from xsgent.agent.context import build_request_messages  # 上下文预算裁剪
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
@@ -21,7 +26,10 @@ from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参�
     ToolError,
     ToolRegistry,
 )
-from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS  # 默认上下文预算
+from xsgent.config import (  # 默认上下文预算与压缩保留量
+    DEFAULT_COMPACT_KEEP_TOKENS,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+)
 from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
     AssistantTurn,
@@ -184,6 +192,8 @@ class Agent:
         approval_service: ApprovalService,  # 审批服务（按会话策略分发）
         max_turns: int = 20,  # 最多调用模型多少轮，防止无限循环
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算 Token）
+        compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS,  # 压缩后保留的最近原文量
+        auto_compact: bool = True,  # 接近预算时是否自动压缩历史
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
@@ -196,6 +206,8 @@ class Agent:
         self._approval = approval_service
         self._max_turns = max_turns
         self._max_context_tokens = max_context_tokens
+        self._compact_keep_tokens = compact_keep_tokens
+        self._auto_compact = auto_compact
         self._on_text = on_text
         self._on_tool_call = on_tool_call
         self._on_tool_result = on_tool_result
@@ -227,11 +239,43 @@ class Agent:
         )
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
+        auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
 
         self._approval.begin_turn()  # 本回合内才允许发起审批
         try:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
+                # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
+                # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
+                if (
+                    self._auto_compact
+                    and not auto_compact_disabled
+                    and needs_auto_compaction(
+                        session, system_prompt, self._max_context_tokens
+                    )
+                ):
+                    try:
+                        compacted = await compact_session(
+                            self._llm,
+                            session,
+                            max_context_tokens=self._max_context_tokens,
+                            keep_tokens=self._compact_keep_tokens,
+                            trigger="auto",
+                        )
+                    except CompactionError as exc:
+                        auto_compact_disabled = True
+                        self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
+                    else:
+                        if compacted is None:
+                            auto_compact_disabled = True
+                        else:
+                            self._on_notice(
+                                "上下文接近预算：已将较早的 "
+                                f"{compacted.summarized_messages} 条消息压缩为交接摘要"
+                                f"（{compacted.summary_chars} 字符），"
+                                f"保留最近 {compacted.kept_messages} 条消息原文。"
+                            )
+
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
                 trimmed = build_request_messages(
                     system_prompt, session.messages, self._max_context_tokens

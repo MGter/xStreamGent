@@ -7,6 +7,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from xsgent.agent.session import (
     MAX_SESSION_TITLE_CHARS,
     Session,
+    is_checkpoint_message,
     normalize_session_title,
 )
 from xsgent.llm import LLM, TextDelta, TurnComplete
@@ -34,7 +35,7 @@ def _message_text(message: ChatCompletionMessageParam) -> str:
 def _conversation_excerpt(session: Session) -> str:
     """取首条用户消息作为标题生成的输入（不用助手自我介绍污染主题）。"""
     for message in session.messages:
-        if message.get("role") != "user":
+        if message.get("role") != "user" or is_checkpoint_message(message):
             continue
         text = _message_text(message)
         if text:
@@ -62,7 +63,7 @@ def clean_title(raw: str) -> str:
 def fallback_title(session: Session) -> str:
     """模型标题不可用时，用首个用户问题截断出一个可读名称。"""
     for message in session.messages:
-        if message.get("role") != "user":
+        if message.get("role") != "user" or is_checkpoint_message(message):
             continue
         text = _message_text(message)
         if text:

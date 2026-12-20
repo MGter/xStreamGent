@@ -16,6 +16,7 @@ from xsgent.agent.approval import (  # 审批服务与终端应答者
     ApprovalService,
     terminal_responder,
 )
+from xsgent.agent.compaction import CompactionError, compact_session  # 手动压缩上下文
 from xsgent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
 from xsgent.agent.permissions import (  # 权限状态、预设与单次调用的处理决定
     PRESETS,
@@ -59,6 +60,7 @@ async def _run_agent_turn(
         registry=registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
         max_context_tokens=settings.max_context_tokens,  # 上下文预算
+        compact_keep_tokens=settings.compact_keep_tokens,  # 压缩后保留的最近原文量
         on_text=printer.text,  # 模型文本 → 直接打印
         on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
@@ -81,6 +83,47 @@ async def _run_agent_turn(
                     printer.info(f"会话标题：{title}")
         finally:
             await llm.aclose()  # 关闭 HTTP 客户端，释放连接
+
+
+async def _compact_session_turn(
+    settings: Settings,
+    session: Session,
+    renderer: TerminalRenderer,
+    instruction: str,
+) -> None:
+    """手动 /compact：用一次模型调用把较早历史压成交接摘要。"""
+    llm = LLM(settings)
+    try:
+        try:
+            result = await compact_session(
+                llm,
+                session,
+                max_context_tokens=settings.max_context_tokens,
+                keep_tokens=settings.compact_keep_tokens,
+                trigger="manual",
+                instruction=instruction or None,
+                force=True,
+            )
+        except (CompactionError, ValueError) as exc:
+            renderer.error(f"压缩失败：{exc}")
+            return
+        if result is None:
+            renderer.info("没有可压缩的对话历史。")
+            return
+        focus = f"（关注点：{instruction.strip()}）" if instruction.strip() else ""
+        renderer.info(
+            f"已压缩上下文：{result.summarized_messages} 条消息 → 摘要"
+            f"（{result.summary_chars} 字符），保留最近 {result.kept_messages} 条消息原文。"
+            f"{focus}"
+        )
+        if result.usage is not None:
+            renderer.info(
+                f"压缩用量：输入 {format_count(result.usage.prompt_tokens)} / "
+                f"输出 {format_count(result.usage.completion_tokens)} / "
+                f"合计 {format_count(result.usage.total_tokens)}"
+            )
+    finally:
+        await llm.aclose()
 
 
 def _stdin_is_interactive() -> bool:
@@ -240,6 +283,7 @@ SLASH_COMMANDS = (
     "/permission",
     "/name",
     "/session",
+    "/compact",
     "/clear",
     "/exit",
     "/help",
@@ -355,8 +399,18 @@ def _handle_slash_command(
         renderer.info(
             "命令：/tools 列出工具；/permission [预设] 查看或切换权限；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
-            "/session 查看当前会话；/clear 开始新会话；/exit 退出。"
+            "/session 查看当前会话；/compact [关注点] 把较早上下文压缩为摘要；"
+            "/clear 开始新会话；/exit 退出。"
         )
+        return session, True
+
+    if name == "/compact":
+        try:
+            asyncio.run(
+                _compact_session_turn(settings, session, renderer, argument)
+            )
+        except KeyboardInterrupt:
+            renderer.info("已取消压缩。", style="yellow")
         return session, True
 
     if name == "/permission":
@@ -451,6 +505,12 @@ def _handle_slash_command(
         renderer.info(f"创建时间：{_format_time(session.created_at)}")
         renderer.info(f"最新更新：{_format_time(session.updated_at)}")
         renderer.info(f"消息数：{len(session.messages)}")
+        if session.compaction_count:
+            renderer.info(
+                f"压缩：{session.compaction_count} 次；较早的 "
+                f"{session.compaction_boundary} 条原始消息已由摘要替换"
+                "（原始记录仍保存在会话文件）"
+            )
         renderer.info(
             f"Token 累计：输入 {format_count(session.usage.prompt_tokens)}"
             f" / 输出 {format_count(session.usage.completion_tokens)}"

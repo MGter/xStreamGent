@@ -1,0 +1,320 @@
+"""上下文压缩：把较早的对话总结成一份交接摘要，腾出上下文预算。
+
+做法参考 Claude Code / Codex CLI / OpenCode / Gemini CLI 的 compaction：
+- 手动：`/compact [额外关注点]`；
+- 自动：历史估算达到预算的 80% 时，在发请求前压缩；
+- 保留最近一段对话原文（默认 15K 估算 Token，且不超过预算的 1/4），
+  更早的部分交给模型写成结构化交接摘要；
+- 原始消息不删除，会话日志仍是只追加的；重放时用最新检查点替换边界之前的消息。
+"""
+
+from __future__ import annotations
+
+import json  # 工具调用参数、非文本内容的展示
+from dataclasses import dataclass  # 结果数据结构
+from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
+
+from openai.types.chat import ChatCompletionMessageParam  # 消息类型
+
+from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
+from xsgent.agent.session import Session, is_checkpoint_message
+from xsgent.config import DEFAULT_COMPACT_KEEP_TOKENS
+from xsgent.llm import LLM, TextDelta, TokenUsage, TurnComplete
+
+# 历史估算达到预算的这个比例时触发自动压缩（对齐 OpenCode 的 ~80% 触发点）
+AUTO_COMPACT_TRIGGER_RATIO = 0.8
+# 压缩后保留的最近对话量最多占预算的 1/4，保证压缩后还有足够空间继续工作
+MAX_KEEP_TOKENS_RATIO = 0.25
+
+# 喂给摘要模型的每条消息最多保留多少字符，避免摘要请求本身超限
+SUMMARY_TEXT_CHARS = 4000
+SUMMARY_TOOL_OUTPUT_CHARS = 1200
+SUMMARY_TOOL_ARGS_CHARS = 400
+
+COMPACTION_SYSTEM_PROMPT = (
+    "You are performing a CONTEXT CHECKPOINT COMPACTION for a command-line coding "
+    "agent. Create a handoff summary for another AI assistant that will resume this "
+    "task in a fresh context window. The summary replaces the older transcript, so "
+    "preserve everything needed to continue the work without the original messages.\n\n"
+    "Write the summary in the same language as the conversation. Output only the "
+    "summary, in plain Markdown, using these section headings when relevant:\n"
+    "## Objective\n"
+    "## Requirements and constraints\n"
+    "## Decisions made\n"
+    "## Work state\n"
+    "## Relevant files\n"
+    "## Errors and fixes\n"
+    "## Next steps\n"
+    "## Important context\n\n"
+    "Rules:\n"
+    "- Preserve exact file paths, command lines, identifiers, error messages, user "
+    "preferences, and numbers.\n"
+    "- Include all explicit user instructions and constraints that still apply.\n"
+    "- Record what is already done and what remains, not a play-by-play of every turn.\n"
+    "- If an earlier summary is present, merge it with the newer transcript and keep "
+    "facts that are still valid.\n"
+    "- Be concise but complete. Do not call tools and do not ask questions."
+)
+
+
+class CompactionError(RuntimeError):
+    """压缩失败：模型请求失败、返回空摘要或检查点写入被拒绝。"""
+
+
+@dataclass(frozen=True)
+class CompactionResult:
+    """一次压缩的结果，用于提示用户和测试断言。"""
+
+    summarized_messages: int  # 被摘要替换的逻辑消息数（含上一条检查点）
+    kept_messages: int  # 原样保留的最近消息数
+    summary_chars: int  # 摘要字符数
+    boundary: int  # 被替换掉的原始消息总条数
+    trigger: str  # manual / auto
+    usage: TokenUsage | None  # 摘要调用的 Token 用量
+
+
+def _as_dict(message: ChatCompletionMessageParam) -> dict[str, Any]:
+    """把消息当普通字典访问（只读）。"""
+    return cast(dict[str, Any], message)
+
+
+def _truncate(text: str, limit: int) -> str:
+    """截断过长文本并注明省略了多少字符。"""
+    if len(text) <= limit:
+        return text
+    omitted = len(text) - limit
+    return f"{text[:limit]}\n...[truncated {omitted} chars]"
+
+
+def _content_text(message: ChatCompletionMessageParam) -> str:
+    """取消息正文的字符串形式；多模态等复杂结构先序列化。"""
+    content = _as_dict(message).get("content")
+    if isinstance(content, str):
+        return content
+    if content is None:
+        return ""
+    return json.dumps(content, ensure_ascii=False, default=str)
+
+
+def _message_preview(message: ChatCompletionMessageParam) -> str:
+    """把一条消息渲染成摘要模型可读的文本片段。"""
+    data = _as_dict(message)
+    role = data.get("role")
+    content = _content_text(message)
+    if is_checkpoint_message(message):
+        return f"Previous summary:\n{_truncate(content, SUMMARY_TEXT_CHARS)}"
+    if role == "user":
+        return f"User:\n{_truncate(content, SUMMARY_TEXT_CHARS)}"
+    if role == "assistant":
+        parts: list[str] = []
+        if content.strip():
+            parts.append(_truncate(content, SUMMARY_TEXT_CHARS))
+        tool_calls = data.get("tool_calls") or []
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                name = function.get("name", "?")
+                arguments = function.get("arguments", "")
+                if not isinstance(arguments, str):
+                    arguments = json.dumps(arguments, ensure_ascii=False, default=str)
+                parts.append(
+                    f"[tool call] {name}({_truncate(arguments, SUMMARY_TOOL_ARGS_CHARS)})"
+                )
+        return "Assistant:\n" + ("\n".join(parts) if parts else "(no text)")
+    if role == "tool":
+        call_id = data.get("tool_call_id", "")
+        return (
+            f"Tool result ({call_id}):\n"
+            f"{_truncate(content, SUMMARY_TOOL_OUTPUT_CHARS)}"
+        )
+    return f"{role or 'Message'}:\n{_truncate(content, SUMMARY_TEXT_CHARS)}"
+
+
+def render_transcript(
+    messages: list[ChatCompletionMessageParam], max_tokens: int
+) -> str:
+    """把要摘要的消息渲染成文本，并按需要裁剪以适配摘要请求预算。"""
+    parts = [_message_preview(message) for message in messages]
+    if not parts:
+        return ""
+    # 先逐条截断（已在 _message_preview 做）；仍超预算时从最早的消息开始丢
+    while (
+        len(parts) > 1
+        and estimate_tokens("\n\n".join(parts)) > max_tokens
+    ):
+        parts.pop(0)
+    text = "\n\n".join(parts)
+    # 最后一条仍过长：按字符硬截断（非 ASCII 1 字符≈1 token，按字符数截断是安全上界）
+    if estimate_tokens(text) > max_tokens:
+        char_budget = max(200, max_tokens - 100)
+        text = text[:char_budget] + "\n...[transcript truncated to fit request]"
+    return text
+
+
+def _message_groups(
+    messages: list[ChatCompletionMessageParam],
+) -> list[list[ChatCompletionMessageParam]]:
+    """按消息完整性分组：assistant(tool_calls) 与其后的 tool 结果必须同进同出。"""
+    groups: list[list[ChatCompletionMessageParam]] = []
+    for message in messages:
+        role = _as_dict(message).get("role")
+        if role == "tool" and groups:
+            groups[-1].append(message)
+        else:
+            groups.append([message])
+    return groups
+
+
+def plan_keep_tail(
+    messages: list[ChatCompletionMessageParam], keep_tokens: int, *, force: bool = False
+) -> int:
+    """计算保留原文的尾部起点下标；返回 0 表示没有可压缩的前缀。
+
+    最新一组消息总会原样保留（除非 force 且全部历史都塞得进 keep 预算——
+    此时按手动压缩的语义把整段对话压成摘要）。较新的组按 keep_tokens 从后往前装。
+    """
+    if not messages:
+        return 0
+    groups = _message_groups(messages)
+    kept = 0
+    used = 0
+    for index in range(len(groups) - 1, -1, -1):
+        tokens = estimate_messages_tokens(groups[index])
+        if kept == 0:
+            kept = 1
+            used += tokens
+            continue
+        if used + tokens <= keep_tokens:
+            kept += 1
+            used += tokens
+        else:
+            break
+    tail_start = len(messages) - sum(len(group) for group in groups[len(groups) - kept :])
+    if force and tail_start == 0:
+        return len(messages)  # 手动 /compact：全量摘要，保留原文为空
+    return tail_start
+
+
+def effective_keep_tokens(max_context_tokens: int, keep_tokens: int) -> int:
+    """把保留预算限制在上下文预算的 1/4 内，避免压缩后仍接近上限。"""
+    cap = max(1, int(max_context_tokens * MAX_KEEP_TOKENS_RATIO))
+    return max(0, min(keep_tokens, cap))
+
+
+def needs_auto_compaction(
+    session: Session, system_prompt: str, max_context_tokens: int
+) -> bool:
+    """判断历史是否达到自动压缩阈值（system + 全部逻辑消息的估算 Token）。"""
+    if max_context_tokens <= 0 or len(session.messages) <= 1:
+        return False
+    system_message = cast(
+        ChatCompletionMessageParam, {"role": "system", "content": system_prompt}
+    )
+    total = estimate_messages_tokens([system_message, *session.messages])
+    threshold = max(1, int(max_context_tokens * AUTO_COMPACT_TRIGGER_RATIO))
+    return total >= threshold
+
+
+async def compact_session(
+    llm: LLM,
+    session: Session,
+    *,
+    max_context_tokens: int,
+    keep_tokens: int | None = None,
+    trigger: str = "manual",
+    instruction: str | None = None,
+    force: bool = False,
+) -> CompactionResult | None:
+    """压缩会话上下文；没有可压缩的新消息时返回 None。
+
+    失败（模型报错、空摘要、检查点非法）抛 CompactionError，且不修改会话历史。
+    """
+    messages = session.messages
+    if not messages:
+        return None
+    if trigger not in ("manual", "auto"):
+        raise ValueError(f"未知触发方式：{trigger!r}")
+    if max_context_tokens <= 0:
+        raise ValueError("max_context_tokens 必须大于 0")
+    keep = effective_keep_tokens(
+        max_context_tokens,
+        DEFAULT_COMPACT_KEEP_TOKENS if keep_tokens is None else keep_tokens,
+    )
+    tail_start = plan_keep_tail(messages, keep, force=force)
+    if tail_start <= 0:
+        return None
+    prefix = messages[:tail_start]
+    kept = messages[tail_start:]
+    # 只有上一条检查点、没有任何新对话：再压一次没有意义
+    if len(prefix) == 1 and is_checkpoint_message(prefix[0]):
+        return None
+
+    # 摘要请求自身也要留在预算内：留出摘要输出与提示词的空间
+    summary_reserve = min(4000, max(256, max_context_tokens // 5))
+    input_budget = max(256, max_context_tokens - summary_reserve)
+    transcript = render_transcript(prefix, max(128, input_budget - 400))
+
+    system_prompt = COMPACTION_SYSTEM_PROMPT
+    cleaned_instruction = (instruction or "").strip()
+    if cleaned_instruction:
+        system_prompt += (
+            "\n\nAdditional focus requested by the user: " + cleaned_instruction
+        )
+    request_messages: list[ChatCompletionMessageParam] = [
+        {"role": "system", "content": system_prompt},
+        {
+            "role": "user",
+            "content": (
+                "Transcript to summarize:\n\n"
+                f"{transcript}\n\n"
+                "Write the handoff summary now."
+            ),
+        },
+    ]
+
+    deltas: list[str] = []
+    final_content: str | None = None
+    usage: TokenUsage | None = None
+    try:
+        async for event in llm.stream_turn(request_messages):
+            if isinstance(event, TextDelta):
+                deltas.append(event.text)
+            elif isinstance(event, TurnComplete):
+                final_content = event.turn.content
+                usage = event.usage
+    except Exception as exc:  # 模型失败/网络失败都变成压缩错误
+        raise CompactionError(f"摘要请求失败：{exc}") from exc
+
+    summary = (final_content if final_content is not None else "".join(deltas)).strip()
+    if not summary:
+        raise CompactionError("模型返回了空摘要")
+
+    if usage is not None:
+        # 摘要调用是真实模型调用，计入会话累计用量（与标题生成一致）
+        session.record_usage(usage)
+
+    old_checkpoint = 1 if session.compaction_summary is not None else 0
+    new_boundary = session.compaction_boundary + len(prefix) - old_checkpoint
+    try:
+        session.set_compaction(
+            summary,
+            new_boundary,
+            trigger=trigger,
+            replaced_messages=len(prefix),
+            instruction=cleaned_instruction or None,
+        )
+    except ValueError as exc:
+        raise CompactionError(f"写入压缩检查点失败：{exc}") from exc
+
+    return CompactionResult(
+        summarized_messages=len(prefix),
+        kept_messages=len(kept),
+        summary_chars=len(summary),
+        boundary=new_boundary,
+        trigger=trigger,
+        usage=usage,
+    )

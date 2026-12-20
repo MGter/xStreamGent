@@ -96,6 +96,17 @@
 **验收：** 工作区内写文件与 `bash -c 'echo x > inside'` 不询问即成功；写 `$HOME`
 被拒绝并返回统一标记；带理由升权获批后只成功一次；没有后端时受约束命令明确失败。
 
+### M2.6 上下文压缩（已完成）
+
+- [x] 手动 `/compact [关注点]`：把较早对话交给模型总结成结构化交接摘要
+- [x] 接近预算（80%）时自动压缩，失败回退到请求裁剪并提示一次
+- [x] 保留最近原文（默认 15K 估算 Token，且不超过预算 1/4），不拆散工具调用与结果
+- [x] 检查点写入会话 JSONL，原始消息仍保留；恢复会话可重放
+- [x] 配置项 `compact_keep_tokens`；`/session` 展示压缩次数与替换范围
+
+**验收：** `/compact` 后继续聊天正常恢复上下文；自动压缩后长会话不再直接丢早期轮次。
+设计见 [docs/decisions/0012-context-compaction.md](docs/decisions/0012-context-compaction.md)。
+
 ### M3 扩展
 
 - [ ] MCP 客户端：连接一个现成 MCP server 并把其工具加入注册表
@@ -347,6 +358,7 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 | Base URL | `XSGENT_BASE_URL`（回退 `OPENAI_BASE_URL`） | `base_url` | `https://api.openai.com/v1` |
 | 模型 | `XSGENT_MODEL` | `model` | `gpt-4o-mini` |
 | 上下文预算（估算 Token） | `XSGENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `128000` |
+| 压缩后保留的最近原文量 | `XSGENT_COMPACT_KEEP_TOKENS` | `compact_keep_tokens` | `15000` |
 | 助手名称 | `XSGENT_AGENT_NAME` | `agent_name` | `xSgent` |
 | 用户名称 | `XSGENT_USER_NAME` | `user_name` | `user` |
 
@@ -358,6 +370,7 @@ api_key = "..."
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 max_context_tokens = 128000
+compact_keep_tokens = 15000
 agent_name = "xSgent"
 user_name = "user"
 ```
@@ -387,20 +400,27 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   也会显示标题、创建时间和最新更新时间。设计见
   [docs/decisions/0008-session-titles-and-metadata.md](docs/decisions/0008-session-titles-and-metadata.md)。
 - 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
-  `/permission [预设]` 查看或切换权限，`/clear` 新建会话（继承当前权限），
-  `/name` 查看或修改双方名称，`/exit` 退出，`/help` 列出命令。
+  `/permission [预设]` 查看或切换权限，`/compact [关注点]` 把较早上下文压缩为交接摘要，
+  `/clear` 新建会话（继承当前权限），`/name` 查看或修改双方名称，`/exit` 退出，
+  `/help` 列出命令。
+- 上下文压缩：`/compact` 手动触发；历史估算达到预算的 80% 时，Agent 在发请求前
+  自动压缩。较早消息由模型写成结构化交接摘要（目标、约束、决策、工作状态、相关文件、
+  错误与修复、下一步），最近原文默认保留 15000 Token（且不超过预算的 1/4）。
+  检查点以 `compaction` 事件追加到会话文件，原始消息事件不删除；恢复会话时按
+  最新检查点的 `boundary` 重放。自动压缩失败只提示一次并回退到请求裁剪。
+  设计见 [docs/decisions/0012-context-compaction.md](docs/decisions/0012-context-compaction.md)。
 - 会话文件：`~/.xsgent/sessions/<id>.jsonl`，
-  一行一个事件（`meta` / `message` / `usage` / `sandbox/mode` / `approval/policy` /
-  `permission/preset` / `approval/asked` / `approval/decided` / `identity/user` /
-  `identity/agent` / `session/title`），只追加，加载时按顺序重放。
+  一行一个事件（`meta` / `message` / `usage` / `compaction` / `sandbox/mode` /
+  `approval/policy` / `permission/preset` / `approval/asked` / `approval/decided` /
+  `identity/user` / `identity/agent` / `session/title`），只追加，加载时按顺序重放。
 - Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
 - 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，
   再截断/省略工具输出；完整历史仍保留在会话文件里。
 
 当前限制：输入历史通过 readline 保存在 `~/.xsgent/history`，仅终端下启用；
-没有补全和 `/compact`；
-Token 数是估算值；会话文件损坏会直接报错；沙箱不隔离网络，shell 读取范围也不收紧
-（`read_file` 仍限制在活跃工作区内）。
+斜杠命令支持 Tab 补全，普通文本没有补全；Token 数是估算值；摘要是有损的，
+手动 `/compact` 在历史很短时也会把整段对话压成摘要；会话文件损坏会直接报错；
+沙箱不隔离网络，shell 读取范围也不收紧（`read_file` 仍限制在活跃工作区内）。
 
 ## 开发
 

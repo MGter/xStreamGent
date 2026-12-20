@@ -20,6 +20,8 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 # 默认上下文预算（估算 Token 数）；超过后 Agent 会裁剪较早的对话
 DEFAULT_MAX_CONTEXT_TOKENS = 128_000
+# 压缩上下文时默认保留的最近对话量（估算 Token）；实际还会被限制在预算的 1/4 内
+DEFAULT_COMPACT_KEEP_TOKENS = 15_000
 # 聊天里的默认显示名称
 DEFAULT_AGENT_NAME = "xSgent"
 DEFAULT_USER_NAME = "user"
@@ -30,6 +32,7 @@ API_KEY_ENV = ("XSGENT_API_KEY", "OPENAI_API_KEY")
 BASE_URL_ENV = ("XSGENT_BASE_URL", "OPENAI_BASE_URL")
 MODEL_ENV = ("XSGENT_MODEL",)
 MAX_CONTEXT_TOKENS_ENV = ("XSGENT_MAX_CONTEXT_TOKENS",)
+COMPACT_KEEP_TOKENS_ENV = ("XSGENT_COMPACT_KEEP_TOKENS",)
 AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
 USER_NAME_ENV = ("XSGENT_USER_NAME",)
 
@@ -47,6 +50,7 @@ class Settings(BaseModel):
     base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（估算 Token）
+    compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩后保留的最近对话量
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
 
@@ -166,6 +170,13 @@ def load_settings(
     max_context_tokens = _pick_int(
         env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
     )
+    compact_keep_tokens = _pick_int(
+        env,
+        COMPACT_KEEP_TOKENS_ENV,
+        file_cfg,
+        "compact_keep_tokens",
+        DEFAULT_COMPACT_KEEP_TOKENS,
+    )
     agent_name_raw = _pick(env, AGENT_NAME_ENV, file_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, file_cfg, "user_name", DEFAULT_USER_NAME)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
@@ -186,6 +197,7 @@ def load_settings(
         base_url=base_url,
         model=model,
         max_context_tokens=max_context_tokens,
+        compact_keep_tokens=compact_keep_tokens,
         agent_name=agent_name,
         user_name=user_name,
     )

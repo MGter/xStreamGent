@@ -5,8 +5,11 @@
 - {"type": "meta", ...}      会话元信息（第一行）
 - {"type": "message", ...}   一条对话消息（user / assistant / tool）
 - {"type": "usage", ...}     一次模型调用的 Token 用量
+- {"type": "compaction", ...} 上下文压缩检查点（摘要 + 替换掉的原始消息边界）
 
 只追加、不覆盖。加载时按顺序重放事件，就能恢复消息列表和累计用量。
+压缩不删除原始消息事件：重放时用最新的检查点摘要替换边界之前的消息，
+日志里仍保留完整原文。
 """
 
 from __future__ import annotations
@@ -61,6 +64,29 @@ def _new_session_id() -> str:
     return f"{stamp}-{secrets.token_hex(3)}"  # 再加 6 位随机十六进制
 
 
+# 压缩检查点消息的固定标记：重放、标题兜底等逻辑靠它识别合成摘要消息
+CHECKPOINT_PREFIX = "<conversation_checkpoint>\n"
+CHECKPOINT_SUFFIX = "\n</conversation_checkpoint>"
+
+
+def checkpoint_message(summary: str) -> ChatCompletionMessageParam:
+    """把摘要包成一条合成 user 消息，放在压缩后的历史最前面。"""
+    content = (
+        f"{CHECKPOINT_PREFIX}"
+        "Earlier conversation was compacted into this handoff summary. "
+        "Continue the task from it; the original messages are omitted from this request.\n\n"
+        f"<summary>\n{summary.strip()}\n</summary>"
+        f"{CHECKPOINT_SUFFIX}"
+    )
+    return cast(ChatCompletionMessageParam, {"role": "user", "content": content})
+
+
+def is_checkpoint_message(message: ChatCompletionMessageParam) -> bool:
+    """判断一条消息是不是压缩生成的检查点摘要。"""
+    content = message.get("content")
+    return isinstance(content, str) and content.startswith(CHECKPOINT_PREFIX)
+
+
 def normalize_session_title(value: str) -> str:
     """把会话标题压成单行并限制长度；空标题抛 ValueError。"""
     cleaned = " ".join(value.split())
@@ -85,9 +111,19 @@ class Session:
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
+    # 压缩状态：逻辑消息 = [检查点摘要] + 原始消息[boundary:]，原始日志不删除
+    raw_message_count: int = field(default=0, repr=False, compare=False)
+    compaction_boundary: int = field(default=0, repr=False, compare=False)
+    compaction_summary: str | None = field(default=None, repr=False, compare=False)
+    compaction_count: int = 0  # 压缩发生次数（仅展示/审计）
     # 负责落盘的仓库；None 表示只放内存（单元测试用）
     store: SessionStore | None = field(default=None, repr=False, compare=False)
     path: Path | None = field(default=None, repr=False, compare=False)  # 会话文件路径
+
+    def __post_init__(self) -> None:
+        # 直接带 messages 构造的会话（测试/外部）把现有消息都当成原始消息
+        if self.raw_message_count == 0 and self.messages and self.compaction_summary is None:
+            self.raw_message_count = len(self.messages)
 
     @property
     def updated_at(self) -> str:
@@ -103,8 +139,54 @@ class Session:
     def append_message(self, message: ChatCompletionMessageParam) -> None:
         """追加一条消息到内存，并立即写入会话文件（如果有 store）。"""
         self.messages.append(message)  # 内存里的历史
+        self.raw_message_count += 1  # 检查点消息不经过这里，这里只记原始消息
         if self.store is not None:  # 没有 store 的会话（单元测试用）只留在内存
             self.store.append_event(self.id, {"type": "message", "message": message})
+
+    def set_compaction(
+        self,
+        summary: str,
+        boundary: int,
+        *,
+        trigger: str,
+        replaced_messages: int,
+        instruction: str | None = None,
+    ) -> None:
+        """记录一次上下文压缩：前 boundary 条原始消息被 summary 替换。
+
+        原始消息仍保留在 JSONL 中；内存里的 messages 变为“检查点摘要 + 保留的
+        原始消息尾部”。boundary 必须位于 [当前边界, 原始消息总数] 内。
+        """
+        cleaned = summary.strip()
+        if not cleaned:
+            raise ValueError("压缩摘要不能为空")
+        if isinstance(boundary, bool) or not isinstance(boundary, int):
+            raise ValueError("压缩边界必须是整数")
+        if boundary < self.compaction_boundary or boundary > self.raw_message_count:
+            raise ValueError(
+                f"压缩边界不合法：{boundary} 不在 "
+                f"[{self.compaction_boundary}, {self.raw_message_count}] 内"
+            )
+        if trigger not in ("manual", "auto"):
+            raise ValueError(f"压缩触发方式不合法：{trigger!r}")
+
+        event: dict[str, Any] = {
+            "type": "compaction",
+            "summary": cleaned,
+            "boundary": boundary,
+            "replaced_messages": replaced_messages,
+            "trigger": trigger,
+        }
+        if instruction:
+            event["instruction"] = instruction
+        self.append_audit_event(event)
+
+        tail_count = self.raw_message_count - boundary
+        kept = self.messages[-tail_count:] if tail_count else []
+        self.messages = [checkpoint_message(cleaned), *kept]
+        self.compaction_boundary = boundary
+        self.compaction_summary = cleaned
+        self.compaction_count += 1
 
     def record_usage(self, usage: TokenUsage) -> None:
         """累加一次模型调用的用量，并写入一条 usage 事件。"""
@@ -345,12 +427,15 @@ class SessionStore:
             raise SessionError(f"会话不存在：{session_id}")
 
         meta: dict[str, Any] | None = None  # 第一条 meta 事件
-        messages: list[ChatCompletionMessageParam] = []  # 重放出来的消息
+        raw_messages: list[ChatCompletionMessageParam] = []  # 重放出来的全部原始消息
         usage = TokenUsage()  # 重放出来的累计用量
         permission = PermissionState()  # 重放出来的权限状态（默认 workspace-write + ask）
         user_name = DEFAULT_USER_NAME
         agent_name = DEFAULT_AGENT_NAME
         title: str | None = None
+        compaction_boundary = 0
+        compaction_summary: str | None = None
+        compaction_count = 0
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -376,7 +461,31 @@ class SessionStore:
                                 f"会话文件损坏：{path} 第 {line_no} 行消息格式不对"
                             )
                         # 运行时就是 OpenAI 的消息字典，类型检查器需要 cast
-                        messages.append(cast(ChatCompletionMessageParam, message))
+                        raw_messages.append(cast(ChatCompletionMessageParam, message))
+                    elif kind == "compaction":
+                        raw_summary = event.get("summary")
+                        raw_boundary = event.get("boundary")
+                        trigger = event.get("trigger")
+                        if not isinstance(raw_summary, str) or not raw_summary.strip():
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行压缩摘要不合法"
+                            )
+                        if (
+                            isinstance(raw_boundary, bool)
+                            or not isinstance(raw_boundary, int)
+                            or raw_boundary < compaction_boundary
+                            or raw_boundary > len(raw_messages)
+                        ):
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行压缩边界不合法"
+                            )
+                        if trigger not in ("manual", "auto"):
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行压缩触发方式不合法"
+                            )
+                        compaction_summary = raw_summary.strip()
+                        compaction_boundary = raw_boundary
+                        compaction_count += 1
                     elif kind == "usage":
                         try:
                             usage = usage + TokenUsage(
@@ -460,6 +569,16 @@ class SessionStore:
         if not isinstance(created_at, str) or not isinstance(cwd, str):
             raise SessionError(f"会话文件 meta 记录不完整：{path}")
 
+        raw_count = len(raw_messages)
+        if compaction_summary is not None:
+            # 最新的压缩检查点替换边界之前的原始消息，之后的原始消息原样保留
+            messages = [
+                checkpoint_message(compaction_summary),
+                *raw_messages[compaction_boundary:],
+            ]
+        else:
+            messages = raw_messages
+
         return Session(
             id=session_id,
             created_at=created_at,
@@ -470,6 +589,10 @@ class SessionStore:
             permission=permission,
             user_name=user_name,
             agent_name=agent_name,
+            raw_message_count=raw_count,
+            compaction_boundary=compaction_boundary,
+            compaction_summary=compaction_summary,
+            compaction_count=compaction_count,
             store=self,
             path=path,
         )

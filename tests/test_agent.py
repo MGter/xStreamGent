@@ -496,6 +496,7 @@ async def test_context_trim_notice_while_session_keeps_history(tmp_path: Path) -
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
         max_context_tokens=budget,
+        auto_compact=False,  # 本用例验证请求裁剪的兜底行为
         on_notice=notices.append,
     )
     await agent.run(session, "第一次问题")
