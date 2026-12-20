@@ -1,43 +1,91 @@
-"""命令行入口：单轮提问，流式输出。
-
-执行流程：Click 解析参数 → 加载配置 → asyncio 运行异步提问 → 流式打印 → 退出。
-"""
+"""命令行入口：单轮任务 + 工具调用循环 + 终端审批。"""
 
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
 import sys  # 用来指定进程退出码
+from pathlib import Path  # 工作目录路径类型
 
-import click  # 命令行参数解析、帮助信息、错误提示
-from openai.types.chat import ChatCompletionMessageParam  # 消息类型的类型标注
+import click  # 命令行参数解析、帮助信息、y/n 确认、错误提示
 from rich.console import Console  # 终端输出（这里主要用来安全地打印文本）
 
+from gent.agent.approval import format_tool_call, terminal_approval  # 工具展示与审批
+from gent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
+from gent.agent.tools import build_default_registry  # 内置工具注册表
 from gent.config import ConfigError, Settings, load_settings  # 配置加载
-from gent.llm import LLM, LLMError  # 模型客户端与它的错误类型
-from gent.prompt import SYSTEM_PROMPT  # 系统提示词
+from gent.llm import LLM, LLMError, ToolCall  # 模型客户端、错误类型、工具调用结构
 
 
-async def _ask(settings: Settings, question: str, console: Console) -> None:
-    """真正向模型提问的异步函数。"""
-    llm = LLM(settings)  # 根据配置创建模型客户端
-    # OpenAI 接口要求 messages 是一列 {"role": ..., "content": ...} 字典
-    messages: list[ChatCompletionMessageParam] = [
-        {"role": "system", "content": SYSTEM_PROMPT},  # 系统提示：约定模型的行为
-        {"role": "user", "content": question},  # 用户的问题
-    ]
-    # async for：模型每流式返回一段文本，循环体就执行一次
-    async for chunk in llm.stream(messages):
-        # end="" 不换行，让片段接在一起；markup=False 不把方括号当成样式标记
-        console.print(chunk, end="", highlight=False, markup=False)
-    console.print()  # 全部输出完成后补一个换行
+class _ConsolePrinter:
+    """把模型文本和工具事件打印到终端，并保证换行位置整齐。"""
+
+    def __init__(self, console: Console) -> None:
+        self._console = console
+        self._at_line_start = True  # 当前是否位于一行的开头
+
+    def text(self, chunk: str) -> None:
+        """打印一段流式文本，不额外换行。"""
+        # end="" 表示片段直接接在后面；markup=False 不解析方括号样式
+        self._console.print(chunk, end="", highlight=False, markup=False)
+        # 记录打印后是否还在行中间（片段以换行结尾才算行首）
+        self._at_line_start = chunk.endswith("\n")
+
+    def _print_line(self, message: str) -> None:
+        """另起一行打印一条提示。"""
+        if not self._at_line_start:  # 上一段流式文本还没换行
+            self._console.print()  # 先补一个换行
+        self._console.print(message, highlight=False, markup=False)
+        self._at_line_start = True  # 打印完整一行后一定处于行首
+
+    def tool_call(self, call: ToolCall) -> None:
+        """展示模型请求的工具调用。"""
+        self._print_line(f"[工具调用] {format_tool_call(call)}")
+
+    def tool_result(self, call: ToolCall, result: str) -> None:
+        """展示工具结果的前 300 个字符（完整结果仍会发给模型）。"""
+        preview = result if len(result) <= 300 else result[:300] + "…（后续省略）"
+        self._print_line(f"[工具结果] {preview}")
+
+    def finish(self) -> None:
+        """结束时确保光标位于行首。"""
+        if not self._at_line_start:
+            self._console.print()
+            self._at_line_start = True
+
+
+async def _run_task(settings: Settings, question: str, root: Path, console: Console) -> None:
+    """组装 Agent 并运行一次任务。"""
+    printer = _ConsolePrinter(console)  # 统一管理终端输出
+    registry = build_default_registry(root)  # 三个内置工具，访问范围限定在 root
+    llm = LLM(settings)  # 真正的模型客户端
+    agent = Agent(
+        llm=llm,
+        registry=registry,
+        approve=terminal_approval(),  # 写文件/执行命令时在终端问 y/n
+        on_text=printer.text,  # 模型文本 → 直接打印
+        on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
+        on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
+    )
+    try:
+        await agent.run(question)  # 跑完整个多轮循环，直到模型给出最终回答
+    finally:
+        printer.finish()  # 出错或被取消时也把行尾收好
 
 
 # 把函数变成命令行命令；-h 和 --help 都能显示帮助
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
 # 声明参数 prompt；nargs=-1 表示把用户输入的所有词收集成一个元组
 @click.argument("prompt", nargs=-1, required=True)
-def main(prompt: tuple[str, ...]) -> None:
-    """向模型提问并流式输出回答。"""
+# 可选参数 --cwd：必须已存在的目录；resolve_path=True 会转成绝对路径
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path, resolve_path=True),
+    default=".",
+    show_default=True,
+    help="工作目录；工具只能访问这个目录内的文件。",
+)
+def main(prompt: tuple[str, ...], cwd: Path) -> None:
+    """向模型提问并流式输出回答；模型可以调用工具完成任务。"""
     question = " ".join(prompt).strip()  # 多个词用空格拼成一句，并去掉首尾空白
     if not question:  # 用户只输入了空白字符
         raise click.UsageError("问题不能为空")  # Click 会打印用法并以错误码退出
@@ -53,8 +101,10 @@ def main(prompt: tuple[str, ...]) -> None:
 
     try:
         # asyncio.run 创建事件循环并运行异步函数，直到它完成
-        asyncio.run(_ask(settings, question, console))
+        asyncio.run(_run_task(settings, question, cwd, console))
     except LLMError as exc:  # 模型请求失败
+        raise click.ClickException(str(exc)) from exc
+    except AgentError as exc:  # 达到最大轮数、响应异常等
         raise click.ClickException(str(exc)) from exc
     except KeyboardInterrupt:  # 用户按了 Ctrl-C（终端发出 SIGINT 信号）
         console.print("\n已取消。")  # 先换行再提示，避免接在半行输出后面

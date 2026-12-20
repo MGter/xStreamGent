@@ -1,0 +1,168 @@
+"""工具层的单元测试：路径限制、参数校验、命令超时与截断。"""
+
+from __future__ import annotations
+
+import json  # 构造工具参数 JSON
+import time  # 测量命令耗时
+from pathlib import Path  # 路径类型
+from typing import Any  # monkeypatch 的类型
+
+import pytest  # 测试框架
+
+from gent.agent import tools
+from gent.agent.tools import (  # 被测对象
+    ToolError,
+    build_default_registry,
+    truncate_output,
+)
+
+
+def _registry(root: Path, **kwargs: Any) -> Any:
+    """创建带默认工具的注册表。"""
+    return build_default_registry(root, **kwargs)
+
+
+def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
+    """三个内置工具都生成了 Schema，且读写/执行的审批标记正确。"""
+    registry = _registry(tmp_path)
+    schemas = registry.schemas()
+
+    names = {schema["function"]["name"] for schema in schemas}
+    assert names == {"read_file", "write_file", "run_command"}
+
+    # read_file 的参数 Schema 里有 path 字段
+    read_schema = next(s for s in schemas if s["function"]["name"] == "read_file")
+    assert "path" in read_schema["function"]["parameters"]["properties"]
+
+    # 只有读操作不需要审批
+    assert registry.requires_approval("read_file") is False
+    assert registry.requires_approval("write_file") is True
+    assert registry.requires_approval("run_command") is True
+    # 未知工具不弹审批（后面会直接报“未知工具”）
+    assert registry.requires_approval("nope") is False
+
+
+async def test_read_file_returns_content(tmp_path: Path) -> None:
+    """read_file 能读到工作目录内的文件。"""
+    (tmp_path / "a.txt").write_text("hello 世界", encoding="utf-8")
+    registry = _registry(tmp_path)
+
+    result = await registry.execute("read_file", json.dumps({"path": "a.txt"}))
+
+    assert result == "hello 世界"
+
+
+async def test_read_file_rejects_path_outside_workspace(tmp_path: Path) -> None:
+    """相对路径或绝对路径越出工作目录都必须拒绝。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    registry = _registry(workspace)  # 工作目录是 ws，secret.txt 在它外面
+
+    # 用 .. 试图跑到上级目录
+    with pytest.raises(ToolError, match="路径越界"):
+        await registry.execute("read_file", json.dumps({"path": "../secret.txt"}))
+    # 用绝对路径直接指向外部文件
+    with pytest.raises(ToolError, match="路径越界"):
+        await registry.execute("read_file", json.dumps({"path": str(outside)}))
+
+
+async def test_read_file_missing_and_directory(tmp_path: Path) -> None:
+    """读不存在的文件或读目录，都返回可读的错误。"""
+    registry = _registry(tmp_path)
+
+    with pytest.raises(ToolError, match="文件不存在"):
+        await registry.execute("read_file", json.dumps({"path": "nope.txt"}))
+    with pytest.raises(ToolError, match="目录"):
+        await registry.execute("read_file", json.dumps({"path": "."}))
+
+
+async def test_write_file_creates_parent_dirs(tmp_path: Path) -> None:
+    """write_file 会创建父目录并写入内容。"""
+    registry = _registry(tmp_path)
+
+    result = await registry.execute(
+        "write_file", json.dumps({"path": "sub/dir/a.txt", "content": "新内容"})
+    )
+
+    assert (tmp_path / "sub" / "dir" / "a.txt").read_text(encoding="utf-8") == "新内容"
+    assert "已写入" in result
+
+
+async def test_write_file_rejects_outside_path(tmp_path: Path) -> None:
+    """write_file 同样不能写到工作目录之外。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    registry = _registry(workspace)
+
+    with pytest.raises(ToolError, match="路径越界"):
+        await registry.execute(
+            "write_file", json.dumps({"path": "../evil.txt", "content": "x"})
+        )
+    assert not (tmp_path / "evil.txt").exists()
+
+
+async def test_invalid_arguments_are_reported(tmp_path: Path) -> None:
+    """缺参数、JSON 语法错误、未知工具都转成 ToolError。"""
+    registry = _registry(tmp_path)
+
+    # 缺必填的 path 字段
+    with pytest.raises(ToolError, match="参数不合法"):
+        await registry.execute("read_file", json.dumps({}))
+    # 参数不是合法 JSON
+    with pytest.raises(ToolError, match="参数不合法"):
+        await registry.execute("read_file", "{not json")
+    # 工具名不存在
+    with pytest.raises(ToolError, match="未知工具"):
+        await registry.execute("nope", "{}")
+
+
+async def test_run_command_returns_exit_code_and_output(tmp_path: Path) -> None:
+    """run_command 返回退出码，并合并 stderr。"""
+    registry = _registry(tmp_path)
+
+    ok = await registry.execute("run_command", json.dumps({"command": "echo hello"}))
+    assert ok.startswith("退出码：0")
+    assert "hello" in ok
+
+    # 标准错误被合并进输出，非零退出码也要带回来
+    bad = await registry.execute(
+        "run_command", json.dumps({"command": "echo oops >&2; exit 3"})
+    )
+    assert bad.startswith("退出码：3")
+    assert "oops" in bad
+
+
+async def test_run_command_timeout_kills_process(tmp_path: Path) -> None:
+    """命令超时后会被终止，并在短时间内返回错误。"""
+    registry = _registry(tmp_path, command_timeout=0.2)
+
+    start = time.monotonic()
+    with pytest.raises(ToolError, match="超时"):
+        await registry.execute("run_command", json.dumps({"command": "sleep 5"}))
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 3  # 没有真的等 5 秒
+
+
+def test_truncate_output(monkeypatch: Any) -> None:
+    """超过上限的输出会被截断并注明原始长度。"""
+    monkeypatch.setattr(tools, "MAX_OUTPUT_CHARS", 5)  # 临时改小上限方便测试
+
+    assert truncate_output("12345") == "12345"  # 没超长，不动
+    truncated = truncate_output("123456789")
+    assert truncated.startswith("12345")  # 保留前 5 个字符
+    assert "原始长度 9" in truncated  # 附带原始长度提示
+
+
+async def test_read_file_output_is_truncated(tmp_path: Path, monkeypatch: Any) -> None:
+    """read_file 的返回值同样受输出上限约束。"""
+    monkeypatch.setattr(tools, "MAX_OUTPUT_CHARS", 5)
+    (tmp_path / "big.txt").write_text("0123456789", encoding="utf-8")
+    registry = _registry(tmp_path)
+
+    result = await registry.execute("read_file", json.dumps({"path": "big.txt"}))
+
+    assert result.startswith("01234")
+    assert "已截断" in result

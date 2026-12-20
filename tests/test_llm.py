@@ -12,7 +12,14 @@ from openai import APIStatusError, AsyncOpenAI  # SDK 的真实类型，用于�
 from pydantic import SecretStr  # 构造测试配置时要包装 key
 
 from gent.config import Settings  # 配置对象
-from gent.llm import LLM, LLMError  # 被测类与错误类型
+from gent.llm import (  # 被测类、事件和数据结
+    LLM,
+    AssistantTurn,
+    LLMError,
+    TextDelta,
+    ToolCall,
+    TurnComplete,
+)
 
 # 测试用的消息列表，格式和真实请求一致
 MESSAGES: list[dict[str, str]] = [
@@ -20,13 +27,46 @@ MESSAGES: list[dict[str, str]] = [
     {"role": "user", "content": "hi"},
 ]
 
+# 测试用的 tools 参数（结构模仿真实请求）
+TOOLS: Any = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "读取文件",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+        },
+    }
+]
 
-def _chunk(content: str | None = None, *, with_choice: bool = True) -> Any:
+
+def _chunk(
+    content: str | None = None,
+    tool_calls: list[Any] | None = None,
+    *,
+    with_choice: bool = True,
+) -> Any:
     """造一个假的流式数据块，形状模仿 SDK 返回的 chunk。"""
     if not with_choice:  # 模拟没有 choices 的块
         return SimpleNamespace(choices=[])
-    # 正常的块：choices[0].delta.content 里放正文
-    return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+    # 正常的块：choices[0].delta 里放正文和/或工具调用增量
+    delta = SimpleNamespace(content=content, tool_calls=tool_calls)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+
+
+def _tool_delta(
+    index: int,
+    *,
+    call_id: str | None = None,
+    name: str | None = None,
+    arguments: str | None = None,
+) -> Any:
+    """造一个工具调用的增量片段。"""
+    return SimpleNamespace(
+        index=index,
+        id=call_id,
+        function=SimpleNamespace(name=name, arguments=arguments),
+    )
 
 
 class FakeStream:
@@ -78,8 +118,8 @@ def _llm(completions: FakeCompletions) -> tuple[LLM, FakeStream]:
     return LLM(_settings(), client=cast(AsyncOpenAI, fake)), completions.stream
 
 
-async def test_stream_yields_text_and_skips_empty() -> None:
-    """stream() 应该拼接文本、跳过空块，并把参数正确传给 SDK。"""
+async def test_stream_turn_yields_text_and_skips_empty() -> None:
+    """纯文本回复：跳过空块，产出文本增量，最后给出完整的 TurnComplete。"""
     completions = FakeCompletions(  # 准备一串包含各种情况的块
         [
             _chunk("你"),  # 正常文本
@@ -91,14 +131,67 @@ async def test_stream_yields_text_and_skips_empty() -> None:
     )
     llm, stream = _llm(completions)
 
-    # 列表推导式里用 async for 收集所有产出；等价于循环 append
-    pieces = [piece async for piece in llm.stream(MESSAGES)]  # type: ignore[arg-type]
+    # 异步列表推导：把所有产出的事件收集起来
+    events = [event async for event in llm.stream_turn(MESSAGES)]  # type: ignore[arg-type]
 
-    assert "".join(pieces) == "你好"  # 文本被正确拼接
+    # 文本增量事件
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["你", "好"]
+    # 恰好一个“本轮完成”事件
+    completes = [event for event in events if isinstance(event, TurnComplete)]
+    assert len(completes) == 1
+    # 完整回复里拼接好了全部文本，且没有工具调用
+    assert completes[0].turn == AssistantTurn(content="你好", tool_calls=[])
+
     assert stream.closed  # 结束后流已被关闭
-    assert completions.calls == [  # SDK 收到的参数完全符合预期
+    assert completions.calls == [  # 没有传 tools；SDK 收到的参数完全符合预期
         {"model": "test-model", "messages": MESSAGES, "stream": True}
     ]
+
+
+async def test_stream_turn_assembles_split_tool_call() -> None:
+    """工具调用的名字/参数分块到达时，应该按 index 拼成完整调用。"""
+    completions = FakeCompletions(
+        [
+            # 第一块：带来了文本和第一个工具调用的开头
+            _chunk(
+                "我先读文件",
+                [
+                    _tool_delta(
+                        0,
+                        call_id="call_a",
+                        name="read_file",
+                        arguments='{"pa',
+                    )
+                ],
+            ),
+            # 第二块：继续第一个调用的参数（id、name 为空）
+            _chunk(tool_calls=[_tool_delta(0, arguments='th": "a.txt"}')]),
+            # 第三块：同一轮里的第二个工具调用，分成两段到达
+            _chunk(tool_calls=[_tool_delta(1, call_id="call_b", name="run_command")]),
+            _chunk(tool_calls=[_tool_delta(1, arguments='{"command": "ls"}')]),
+        ]
+    )
+    llm, stream = _llm(completions)
+
+    events = [
+        event
+        async for event in llm.stream_turn(MESSAGES, tools=TOOLS)  # type: ignore[arg-type]
+    ]
+
+    # 文本增量被正常产出
+    assert [event.text for event in events if isinstance(event, TextDelta)] == ["我先读文件"]
+    turn = next(event.turn for event in events if isinstance(event, TurnComplete))
+    # 两个工具调用都拼装完整，参数 JSON 字符串被拼接回来
+    assert turn == AssistantTurn(
+        content="我先读文件",
+        tool_calls=[
+            ToolCall(id="call_a", name="read_file", arguments='{"path": "a.txt"}'),
+            ToolCall(id="call_b", name="run_command", arguments='{"command": "ls"}'),
+        ],
+    )
+    # tools 参数被一起发给 SDK
+    assert completions.calls[0]["tools"] is TOOLS
+    assert stream.closed
 
 
 async def test_initial_request_error_is_wrapped() -> None:
@@ -111,6 +204,6 @@ async def test_initial_request_error_is_wrapped() -> None:
 
     # 断言抛出 LLMError，且信息里包含 HTTP 401
     with pytest.raises(LLMError, match="HTTP 401") as exc_info:
-        async for _ in llm.stream(MESSAGES):  # type: ignore[arg-type]
+        async for _ in llm.stream_turn(MESSAGES):  # type: ignore[arg-type]
             pass  # 不会走到这里
     assert "bad key" in str(exc_info.value)  # 原始错误信息也要保留

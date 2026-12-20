@@ -1,0 +1,252 @@
+"""Agent 主循环的单元测试：用脚本化的假 LLM，不访问网络。"""
+
+from __future__ import annotations
+
+import copy  # 深拷贝，保存请求时的消息快照
+import json  # 构造工具参数
+from collections.abc import AsyncIterator  # 假 LLM 的返回类型
+from pathlib import Path  # 临时工作目录类型
+from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
+
+import pytest  # 测试框架
+
+from gent.agent.loop import Agent, AgentError  # 被测类与错误类型
+from gent.agent.tools import build_default_registry  # 工具注册表
+from gent.llm import (  # 流式事件与数据结构
+    LLM,
+    AssistantTurn,
+    StreamEvent,
+    TextDelta,
+    ToolCall,
+    TurnComplete,
+)
+
+
+class ScriptedLLM:
+    """按剧本依次返回预设事件序列的假 LLM；同时记录每次请求。
+
+    用法：ScriptedLLM([[第一轮事件...], [第二轮事件...], ...])
+    每次 Agent 调用 stream_turn，就弹出剧本里的下一轮事件。
+    """
+
+    def __init__(self, turns: list[list[StreamEvent]]) -> None:
+        self._turns = list(turns)
+        self.requests: list[dict[str, Any]] = []  # 记录每次请求的消息和工具列表
+
+    async def stream_turn(
+        self,
+        messages: list[Any],
+        tools: list[Any] | None = None,
+    ) -> AsyncIterator[StreamEvent]:
+        # deepcopy：Agent 之后还会修改 messages，先快照下来供断言
+        self.requests.append({"messages": copy.deepcopy(messages), "tools": tools})
+        events = self._turns.pop(0)  # 取出这一轮的预设事件
+        for event in events:
+            yield event
+
+
+def _turn(text: str = "", tool_calls: list[ToolCall] | None = None) -> list[StreamEvent]:
+    """造一轮模型回复：文本（可选）+ 工具调用（可选）。"""
+    events: list[StreamEvent] = []
+    if text:
+        events.append(TextDelta(text))  # 模拟文本流式输出
+    events.append(
+        TurnComplete(AssistantTurn(content=text, tool_calls=tool_calls or []))
+    )
+    return events
+
+
+def _llm(scripted: ScriptedLLM) -> LLM:
+    """把假 LLM 转成 LLM 类型：只在类型检查时生效，运行时还是假对象。"""
+    return cast(LLM, scripted)
+
+
+async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
+    """第一轮调用 write_file，第二轮给出最终文本：循环应正确执行并结束。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "hi"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="已经写好。")])
+    registry = build_default_registry(tmp_path)
+
+    approvals: list[ToolCall] = []  # 记录审批回调收到的调用
+
+    def approve(call: ToolCall) -> bool:
+        approvals.append(call)
+        return True  # 本次测试始终批准
+
+    texts: list[str] = []
+    tool_calls_seen: list[ToolCall] = []
+    tool_results_seen: list[str] = []
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approve=approve,
+        on_text=texts.append,
+        on_tool_call=tool_calls_seen.append,
+        on_tool_result=lambda call, result: tool_results_seen.append(result),
+    )
+    answer = await agent.run("创建 a.txt")
+
+    # 最终回答和文件内容都符合预期
+    assert answer == "已经写好。"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hi"
+    # 审批只发生一次（write_file 需要审批）
+    assert approvals == [call]
+    # 回调被正确触发
+    assert texts == ["已经写好。"]
+    assert tool_calls_seen == [call]
+    assert tool_results_seen == ["已写入 a.txt（2 字符）"]
+
+    # 第二次请求的 messages：系统提示 + 用户问题 + assistant 工具调用 + tool 结果
+    second = scripted.requests[1]["messages"]
+    assistant = second[-2]
+    assert assistant["role"] == "assistant"
+    assert assistant["tool_calls"][0]["id"] == "c1"
+    assert assistant["tool_calls"][0]["function"]["name"] == "write_file"
+    assert second[-1] == {
+        "role": "tool",
+        "tool_call_id": "c1",
+        "content": "已写入 a.txt（2 字符）",
+    }
+    # 每次请求都把三个工具的 Schema 一起发给模型
+    assert len(scripted.requests[0]["tools"]) == 3
+
+
+async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> None:
+    """用户拒绝审批：工具不执行，拒绝信息作为 tool 结果回传给模型。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "denied.txt", "content": "should not exist"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="好的，没有写入。")])
+    registry = build_default_registry(tmp_path)
+
+    def deny(call: ToolCall) -> bool:
+        return False  # 始终拒绝
+
+    agent = Agent(llm=_llm(scripted), registry=registry, approve=deny)
+    answer = await agent.run("写一个文件")
+
+    assert answer == "好的，没有写入。"
+    assert not (tmp_path / "denied.txt").exists()  # 文件确实没有创建
+    tool_message = scripted.requests[1]["messages"][-1]
+    assert tool_message["role"] == "tool"
+    assert "拒绝" in tool_message["content"]  # 模型知道这次调用被拒绝了
+
+
+async def test_tool_failure_is_sent_back_to_model(tmp_path: Path) -> None:
+    """工具失败（文件不存在）不崩溃，错误文本回传给模型后继续对话。"""
+    call = ToolCall(
+        id="c1",
+        name="read_file",
+        arguments=json.dumps({"path": "missing.txt"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="文件不存在。")])
+    registry = build_default_registry(tmp_path)
+
+    def approve(call: ToolCall) -> bool:
+        raise AssertionError("read_file 不应该触发审批")
+
+    agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
+    answer = await agent.run("读一下 missing.txt")
+
+    assert answer == "文件不存在。"
+    tool_message = scripted.requests[1]["messages"][-1]
+    assert tool_message["role"] == "tool"
+    assert "文件不存在" in tool_message["content"]
+
+
+async def test_multiple_tool_calls_in_one_turn(tmp_path: Path) -> None:
+    """同一轮里的多个工具调用按顺序执行，各自的结果配对到自己的 id。"""
+    call1 = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "one.txt", "content": "1"}),
+    )
+    call2 = ToolCall(
+        id="c2",
+        name="write_file",
+        arguments=json.dumps({"path": "two.txt", "content": "2"}),
+    )
+    scripted = ScriptedLLM(
+        [_turn(tool_calls=[call1, call2]), _turn(text="第一个写了，第二个被拒绝。")]
+    )
+    registry = build_default_registry(tmp_path)
+
+    answers = iter([True, False])  # 第一次批准、第二次拒绝
+
+    def approve(call: ToolCall) -> bool:
+        return next(answers)
+
+    agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
+    answer = await agent.run("写两个文件")
+
+    assert answer == "第一个写了，第二个被拒绝。"
+    assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "1"
+    assert not (tmp_path / "two.txt").exists()
+    tail = scripted.requests[1]["messages"][-2:]  # 两条 tool 消息
+    assert [m["tool_call_id"] for m in tail] == ["c1", "c2"]
+    assert "拒绝" in tail[1]["content"]
+
+
+async def test_unknown_tool_is_reported_without_approval(tmp_path: Path) -> None:
+    """模型调用不存在的工具：不弹审批，错误回传给模型。"""
+    call = ToolCall(id="c1", name="delete_everything", arguments="{}")
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="那个工具不可用。")])
+    registry = build_default_registry(tmp_path)
+
+    def approve(call: ToolCall) -> bool:
+        raise AssertionError("未知工具不应该触发审批")
+
+    agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
+    await agent.run("试试未知工具")
+
+    tool_message = scripted.requests[1]["messages"][-1]
+    assert "未知工具" in tool_message["content"]
+
+
+async def test_max_turns_raises_agent_error(tmp_path: Path) -> None:
+    """模型一直要求调用工具时，到达最大轮数后抛出 AgentError。"""
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(tool_calls=[call])])
+    registry = build_default_registry(tmp_path)
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approve=lambda call: True,
+        max_turns=2,
+    )
+
+    with pytest.raises(AgentError, match="最大轮数 2"):
+        await agent.run("一直读文件")
+    assert len(scripted.requests) == 2  # 只请求了两次，没有无限循环
+
+
+async def test_unexpected_tool_exception_is_returned_to_model(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """工具实现里的意外异常也会变成错误文本，而不是让循环崩掉。"""
+
+    async def broken_execute(self: Any, name: str, arguments: str) -> str:
+        raise RuntimeError("boom")
+
+    # monkeypatch 临时替换注册表的 execute 方法
+    monkeypatch.setattr("gent.agent.tools.ToolRegistry.execute", broken_execute)
+    call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="工具出错了。")])
+    registry = build_default_registry(tmp_path)
+
+    agent = Agent(llm=_llm(scripted), registry=registry, approve=lambda call: True)
+    answer = await agent.run("读文件")
+
+    assert answer == "工具出错了。"
+    tool_message = scripted.requests[1]["messages"][-1]
+    assert "RuntimeError" in tool_message["content"]
+    assert "boom" in tool_message["content"]
