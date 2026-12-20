@@ -170,8 +170,9 @@ def _print_permission_warning(
     backend = provider.describe() if provider is not None else None
     if backend is None:
         renderer.warning(
-            "沙箱后端不可用（bwrap/Landlock 探测失败）："
-            "受约束模式下的命令会 fail-closed，拒绝执行。"
+            "沙箱后端不可用（仅 Linux 支持 bwrap/Landlock；Windows/macOS 暂无沙箱）："
+            "受约束模式下的命令会 fail-closed，拒绝执行；"
+            "可在 WSL 中运行，或在单次调用中申请 danger-full-access 升权。"
         )
         return
     renderer.info(f"沙箱后端：{backend.label}")
@@ -312,10 +313,11 @@ def _load_input_history() -> Any | None:
     try:
         path = _input_history_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        readline.read_history_file(path)
+        readline.read_history_file(path)  # pyright: ignore[reportAttributeAccessIssue]
     except OSError:
         pass  # 第一次运行还没有历史文件，忽略即可
-    readline.set_history_length(1000)
+    # Windows 没有内置 readline，运行时不会走到这里；类型存根只声明 POSIX 属性
+    readline.set_history_length(1000)  # pyright: ignore[reportAttributeAccessIssue]
     _enable_slash_completion(readline)
     return readline
 

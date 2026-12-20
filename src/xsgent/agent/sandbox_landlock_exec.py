@@ -178,7 +178,10 @@ def _install_rules(handled: int, rules: list[_Rule]) -> None:
     try:
         for rule in rules:
             try:
-                parent_fd = os.open(rule.path, os.O_PATH | os.O_CLOEXEC)
+                # O_PATH / O_CLOEXEC 仅 Linux 定义；类型存根在非 Linux 平台可能缺失
+                parent_fd = os.open(  # pyright: ignore[reportAttributeAccessIssue]
+                    rule.path, os.O_PATH | os.O_CLOEXEC  # pyright: ignore[reportAttributeAccessIssue]
+                )
             except OSError as exc:
                 raise OSError(exc.errno, f"无法打开可写根 {rule.path}：{exc.strerror}") from exc
             try:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json  # 构造工具参数 JSON
+import os  # 判断平台以选择 shell 语法
 import time  # 测量命令耗时
 from pathlib import Path  # 路径类型
 from typing import Any  # monkeypatch 的类型
@@ -17,6 +18,11 @@ from xsgent.agent.tools import (  # 被测对象
     build_default_registry,
     truncate_output,
 )
+
+
+def _shell_command(windows: str, posix: str) -> str:
+    """按当前平台选择测试命令（cmd.exe 与 bash 语法不同）。"""
+    return windows if os.name == "nt" else posix
 
 
 def _registry(root: Path, **kwargs: Any) -> Any:
@@ -153,7 +159,8 @@ async def test_run_command_returns_exit_code_and_output(tmp_path: Path) -> None:
 
     # 标准错误被合并进输出，非零退出码也要带回来
     bad = await registry.execute(
-        "run_command", json.dumps({"command": "echo oops >&2; exit 3"})
+        "run_command",
+        json.dumps({"command": _shell_command("echo oops 1>&2 & exit 3", "echo oops >&2; exit 3")}),
     )
     assert bad.startswith("退出码：3")
     assert "oops" in bad
@@ -167,10 +174,33 @@ async def test_run_command_timeout_kills_process(tmp_path: Path) -> None:
 
     start = time.monotonic()
     with pytest.raises(ToolError, match="超时"):
-        await registry.execute("run_command", json.dumps({"command": "sleep 5"}))
+        await registry.execute(
+            "run_command",
+            json.dumps(
+                {"command": _shell_command("ping -n 6 127.0.0.1 >nul", "sleep 5")}
+            ),
+        )
     elapsed = time.monotonic() - start
 
     assert elapsed < 3  # 没有真的等 5 秒
+
+
+def test_shell_argv_uses_platform_shell(monkeypatch: Any) -> None:
+    """POSIX 用 bash -c，Windows 用 COMSPEC /d /s /c。"""
+    monkeypatch.setattr(tools, "IS_WINDOWS", False)
+    assert tools.shell_argv("echo hi") == ["bash", "-c", "echo hi"]
+
+    monkeypatch.setattr(tools, "IS_WINDOWS", True)
+    argv = tools.shell_argv("echo hi")
+    assert argv[1:] == ["/d", "/s", "/c", "echo hi"]
+
+
+def test_decode_windows_oem_fallback(monkeypatch: Any) -> None:
+    """Windows 输出先按 UTF-8 解，失败再按 OEM 代码页回退，中文不乱码。"""
+    monkeypatch.setattr(tools, "IS_WINDOWS", True)
+    monkeypatch.setattr(tools, "_windows_oem_encoding", lambda: "cp936")
+    assert tools._decode("你好".encode()) == "你好"
+    assert tools._decode("你好".encode("cp936")) == "你好"
 
 
 def test_truncate_output(monkeypatch: Any) -> None:

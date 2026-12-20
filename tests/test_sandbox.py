@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from xsgent.agent.sandbox_linux import (
     select_sandbox_provider,
     validated_additional_writable_roots,
 )
-from xsgent.agent.tools import ToolError, build_default_registry
+from xsgent.agent.tools import ToolError, build_default_registry, shell_argv
 
 
 def _policy(**kwargs: Any) -> SandboxExecutionPolicy:
@@ -53,18 +54,6 @@ def test_additional_writable_roots_must_be_real_directories(tmp_path: Path) -> N
     with pytest.raises(SandboxUnavailable, match="不是目录"):
         validated_additional_writable_roots(policy)
 
-    real = tmp_path / "real"
-    real.mkdir()
-    link = tmp_path / "link"
-    link.symlink_to(real)
-    policy = _policy(
-        mode=SandboxMode.WORKSPACE_WRITE,
-        workspace_root=tmp_path,
-        additional_writable_roots=(link,),
-    )
-    with pytest.raises(SandboxUnavailable, match="符号链接"):
-        validated_additional_writable_roots(policy)
-
     # 只读模式忽略额外可写根，不报错
     policy = _policy(
         mode=SandboxMode.READ_ONLY,
@@ -72,6 +61,24 @@ def test_additional_writable_roots_must_be_real_directories(tmp_path: Path) -> N
         additional_writable_roots=(tmp_path / "missing",),
     )
     assert validated_additional_writable_roots(policy) == ()
+
+
+def test_additional_writable_root_symlink_is_rejected(tmp_path: Path) -> None:
+    """待写入的额外可写根是符号链接时要拒绝（无符号链接权限的 Windows 跳过）。"""
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"当前环境无法创建符号链接：{exc}")
+    policy = _policy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=tmp_path,
+        additional_writable_roots=(link,),
+    )
+    with pytest.raises(SandboxUnavailable, match="符号链接"):
+        validated_additional_writable_roots(policy)
 
 
 def test_classify_failure_prefers_runner_failure_over_denial() -> None:
@@ -105,6 +112,7 @@ def test_classify_failure_prefers_runner_failure_over_denial() -> None:
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="沙箱探测仅在 Linux 上启用")
 def test_probe_selection_order_and_cache(monkeypatch: Any) -> None:
     """bwrap 优先；探测失败降级 Landlock；结果在进程内缓存。"""
     calls = {"bwrap": 0, "landlock": 0}
@@ -134,6 +142,16 @@ def test_probe_selection_order_and_cache(monkeypatch: Any) -> None:
     reset_sandbox_probe_cache()
     try:
         assert isinstance(select_sandbox_provider(), BwrapProvider)
+    finally:
+        reset_sandbox_probe_cache()
+
+
+@pytest.mark.skipif(sys.platform == "linux", reason="Linux 上由后端探测决定")
+def test_non_linux_has_no_sandbox_provider() -> None:
+    """Windows/macOS 暂无 OS 沙箱后端，选择结果为 None。"""
+    reset_sandbox_probe_cache()
+    try:
+        assert select_sandbox_provider() is None
     finally:
         reset_sandbox_probe_cache()
 
@@ -198,15 +216,14 @@ class _FakeProvider:
 
 async def test_fake_provider_hit_is_reported_as_denied(tmp_path: Path) -> None:
     """provider 包装后的命令命中拒绝方言时返回统一标记。"""
-    provider = _FakeProvider(
-        ["bash", "-c", "echo 'permission denied' >&2; exit 1"]
-    )
+    deny = "import sys; sys.stderr.write('permission denied\\n'); sys.exit(1)"
+    provider = _FakeProvider([sys.executable, "-c", deny])
     registry = build_default_registry(tmp_path, provider=provider)
 
     with pytest.raises(ToolError, match="command-write-denied under workspace-write"):
         await registry.execute("run_command", json.dumps({"command": "ignored"}))
     assert provider.seen
-    assert provider.seen[0][0] == ["bash", "-c", "ignored"]
+    assert provider.seen[0][0] == shell_argv("ignored")
 
 
 async def test_fake_provider_runner_failure_is_distinct(tmp_path: Path) -> None:
@@ -214,10 +231,8 @@ async def test_fake_provider_runner_failure_is_distinct(tmp_path: Path) -> None:
     rule = RunnerFailureRule(
         fatal_signatures=("runner boom",), allowed_exit_codes=(125,)
     )
-    provider = _FakeProvider(
-        ["bash", "-c", "echo 'runner boom: permission denied' >&2; exit 125"],
-        runner_rules=(rule,),
-    )
+    boom = "import sys; sys.stderr.write('runner boom: permission denied\\n'); sys.exit(125)"
+    provider = _FakeProvider([sys.executable, "-c", boom], runner_rules=(rule,))
     registry = build_default_registry(tmp_path, provider=provider)
 
     with pytest.raises(ToolError, match="沙箱启动失败") as excinfo:

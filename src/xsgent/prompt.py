@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os  # 判断平台以说明 shell 方言
+
 from xsgent.agent.permissions import PermissionState, SandboxMode  # 权限状态
 from xsgent.agent.sandbox_linux import SandboxBackend  # 后端展示信息
 from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME  # 默认显示名称
@@ -68,7 +70,17 @@ def _permission_note(
                 f"({sandbox_backend.detail or 'no detail'}, "
                 f"enforcement={sandbox_backend.enforcement})."
             )
-    return f"{header} {detail}{backend_note}"
+    return f"{header} {detail}{backend_note}{_shell_note()}"
+
+
+def _shell_note() -> str:
+    """告诉模型 run_command 实际用哪种 shell 方言。"""
+    if os.name == "nt":
+        return (
+            " Shell: run_command executes commands via cmd.exe /c on Windows; "
+            "use cmd.exe syntax."
+        )
+    return " Shell: run_command executes commands via bash -c on POSIX."
 
 
 def build_system_prompt(

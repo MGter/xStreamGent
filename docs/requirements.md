@@ -31,6 +31,7 @@
 | R-0015 | 2026-12-20 | 所有运行数据与安装集中到 ~/.xsgent（config/sessions/history/venv/bin）并迁移旧数据 | 已完成 | [0009](decisions/0009-xsgent-brand-and-home.md)、`src/xsgent/{config,cli}.py`、`src/xsgent/agent/session.py`；实际迁移见 `~/.xsgent/`；验证：`xsgent sessions` 可见迁移后的 5 个会话 |
 | R-0016 | 2026-12-20 | 修复聊天输入提示符的 ANSI 转义被原样显示；标题生成聚焦用户需求而不是助手自我介绍 | 已完成 | `src/xsgent/cli.py`、`src/xsgent/agent/title.py`、`tests/test_{cli,title}.py` |
 | R-0017 | 2026-12-21 | 实现沙箱阶段 2：bwrap/Landlock 后端与探测缓存、Landlock helper、workspace-write 免逐次询问、read-only 命令沙箱、成对升权参数与一次性审批、失败分类与真实后端集成测试 | 已完成 | [决策 0010](decisions/0010-sandbox-stage-2.md)、[设计稿 0001](designs/0001-sandbox-and-approval.md#9-阶段-2-实现记录2026-12-21)、`src/xsgent/agent/{sandbox_linux,sandbox_landlock_exec,tools,loop,permissions}.py`、`src/xsgent/{prompt,cli}.py`；验证：195 tests、ruff、pyright |
+| R-0018 | 2026-12-21 | 做 Windows 平台适配并测试通过：cmd.exe shell、超时 taskkill 杀进程树、OEM 编码回退、非 Linux fail-closed 提示、目录读取报错统一、测试平台化与文档记录 | 已完成 | [决策 0011](decisions/0011-windows-adaptation.md)、`src/xsgent/agent/{tools,sandbox_linux,sandbox_landlock_exec}.py`、`src/xsgent/{prompt,cli}.py`、`tests/test_{tools,sandbox,prompt}.py`、`README.md`；验证（Windows）：193 passed / 7 skipped、ruff、pyright 0 errors |
 
 ## 历史决策索引
 
@@ -44,4 +45,5 @@
 - [0008 会话标题与元数据](decisions/0008-session-titles-and-metadata.md)
 - [0009 改名为 xsgent 并统一使用 ~/.xsgent](decisions/0009-xsgent-brand-and-home.md)
 - [0010 Linux 沙箱与一次性升权（阶段 2）](decisions/0010-sandbox-stage-2.md)
+- [0011 Windows 平台适配](decisions/0011-windows-adaptation.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

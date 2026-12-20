@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
 from xsgent.agent.sandbox_linux import SandboxBackend
 from xsgent.prompt import build_system_prompt
@@ -58,3 +60,10 @@ def test_prompt_reports_sandbox_backend_or_fail_closed() -> None:
     assert "landlock" in available
     assert "ABI 1" in available
     assert "enforcement=partial" in available
+
+
+def test_prompt_mentions_platform_shell() -> None:
+    """提示词要告诉模型 run_command 使用的 shell 方言。"""
+    prompt = build_system_prompt(PermissionState())
+    expected = "cmd.exe /c" if os.name == "nt" else "bash -c"
+    assert expected in prompt

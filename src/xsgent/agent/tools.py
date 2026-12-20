@@ -11,14 +11,19 @@
 - ``write_file`` 由路径 fence 约束，工作区内写入不再逐次审批；
 - ``run_command`` 必须经过 provider 包装，没有可用后端时 fail-closed；
 - 升权参数由 Agent 循环校验并审批，工具层只消费最终的策略。
+
+跨平台说明：POSIX 用 ``bash -c`` 与进程组杀命令；Windows 用 ``cmd.exe /c`` 与
+``taskkill /T`` 杀进程树，目前只有 Linux 具备 OS 沙箱后端，Windows 上受约束命令
+fail-closed，需升权到 ``danger-full-access`` 才会直接执行。
 """
 
 from __future__ import annotations
 
 import asyncio  # 异步执行 shell 命令、等待超时
 import contextlib  # contextlib.suppress：忽略指定的异常
-import os  # 向进程组发送信号
-import signal  # SIGKILL 信号
+import os  # 平台判断与发送进程组信号
+import signal  # SIGKILL 信号（仅 POSIX）
+import subprocess  # CREATE_NEW_PROCESS_GROUP 常量（仅 Windows）
 from collections.abc import Awaitable, Callable  # 处理函数的类型标注
 from dataclasses import dataclass, replace  # 定义简单的数据类
 from pathlib import Path  # 文件路径
@@ -45,6 +50,8 @@ MAX_OUTPUT_CHARS = 20_000
 COMMAND_TIMEOUT_SECONDS = 30.0
 # 升权理由的最大长度
 MAX_JUSTIFICATION_CHARS = 500
+# 是否运行在 Windows 上（决定 shell、进程终止与编码方式）
+IS_WINDOWS = os.name == "nt"
 
 
 class ToolError(Exception):
@@ -175,9 +182,32 @@ class Tool:
     handler: ToolHandler  # 真正干活儿的异步函数
 
 
+def shell_argv(command: str) -> list[str]:
+    """把一条 shell 命令包装成当前平台 shell 的 argv。
+
+    POSIX 用 ``bash -c``；Windows 用 ``%COMSPEC% /d /s /c``（默认 cmd.exe）。
+    注意 Windows 上直接执行带复杂引号的命令时走 ``create_subprocess_shell``，
+    这里返回的 argv 用于语义描述、沙箱包装和测试断言。
+    """
+    if IS_WINDOWS:
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+    return ["bash", "-c", command]
+
+
+def _spawn_options() -> dict[str, Any]:
+    """不同平台上创建独立进程组的参数。"""
+    if IS_WINDOWS:
+        # Windows 没有 POSIX 会话：用新进程组隔离 Ctrl+C，超时用 taskkill /T 杀整棵树
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    # POSIX：新会话让命令和它启动的子进程组成独立进程组，方便整组杀掉
+    return {"start_new_session": True}
+
+
 async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
     """read_file 工具的实现。"""
     path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
+    if path.is_dir():  # Windows 对目录 open() 报 PermissionError，统一先按目录处理
+        raise ToolError(f"目标是目录，不是文件：{args.path}")
     try:
         text = path.read_text(encoding="utf-8")  # 读取整个文件，按 UTF-8 解码
     except FileNotFoundError as exc:
@@ -214,10 +244,27 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     return f"已写入 {shown}（{len(args.content)} 字符）"
 
 
+def _windows_oem_encoding() -> str:
+    """Windows 控制台程序（cmd 等）输出使用的 OEM 代码页，例如中文系统为 cp936。"""
+    import ctypes  # 只在 Windows 分支用到，局部导入避免污染其他平台
+
+    kernel32 = ctypes.windll.kernel32
+    return f"cp{kernel32.GetOEMCP()}"
+
+
 def _decode(data: bytes | None) -> str:
-    """把子进程输出按 UTF-8 解码，坏字节用替换符代替。"""
+    """把子进程输出解码成文本。
+
+    POSIX 按 UTF-8 解码、坏字节用替换符代替；Windows 先试 UTF-8（Python 等子进程），
+    失败再按控制台 OEM 代码页（cmd 等程序）解码，避免中文输出乱码。
+    """
     if not data:
         return ""
+    if IS_WINDOWS:
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode(_windows_oem_encoding(), errors="replace")
     return data.decode("utf-8", errors="replace")
 
 
@@ -228,23 +275,76 @@ def _combine_output(stdout: str, stderr: str) -> str:
     return f"{stdout}{stderr}"
 
 
+async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """超时后终止命令及其子进程；进程已退出时忽略。"""
+    if IS_WINDOWS:
+        # Windows 没有进程组信号：taskkill /T /F 按进程树强杀；失败再退回 proc.kill
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/PID",
+                str(proc.pid),
+                "/T",
+                "/F",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=5)
+        except (OSError, TimeoutError):
+            pass  # 进程可能已经退出，下面统一用 kill 兜底
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        return
+    with contextlib.suppress(ProcessLookupError):  # 进程刚好已经退出，不用管
+        # killpg/SIGKILL 只有 POSIX 有；Windows 类型存根不包含它们，运行时也不走这里
+        os.killpg(proc.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def _spawn_command(
+    command: str,
+    exec_argv: list[str] | None,
+    context: ToolContext,
+) -> asyncio.subprocess.Process:
+    """启动命令子进程。
+
+    ``exec_argv`` 为 None 表示不经过沙箱直接执行原始命令：Windows 下走
+    ``create_subprocess_shell`` 交给 cmd.exe，避免 ``list2cmdline`` 破坏命令里的引号；
+    POSIX 及经过沙箱包装的命令仍用 ``create_subprocess_exec``。
+    """
+    common: dict[str, Any] = {
+        "cwd": context.root,  # 子进程的当前目录 = 工作目录
+        "stdin": asyncio.subprocess.DEVNULL,  # 不给子进程输入，防止它卡在等输入
+        "stdout": asyncio.subprocess.PIPE,  # 捕获标准输出
+        "stderr": asyncio.subprocess.PIPE,  # 单独捕获标准错误，用于失败分类
+        **_spawn_options(),
+    }
+    if exec_argv is None and IS_WINDOWS:
+        return await asyncio.create_subprocess_shell(command, **common)
+    argv = exec_argv if exec_argv is not None else shell_argv(command)
+    return await asyncio.create_subprocess_exec(*argv, **common)
+
+
 async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
-    """run_command 工具的实现：沙箱包装、超时杀进程组、输出分类。"""
+    """run_command 工具的实现：沙箱包装、超时杀进程树、输出分类。"""
     policy = context.effective_policy
-    argv = ["bash", "-c", args.command]
     confined: ConfinedArgv | None = None
-    if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
-        exec_argv = argv
-    else:
+    exec_argv: list[str] | None = None
+    if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
         provider = context.provider
         if provider is None:
+            reason = (
+                "当前平台没有可用的沙箱后端（仅 Linux 支持 bwrap/Landlock）"
+                if IS_WINDOWS
+                else "没有可用的沙箱后端（bwrap/Landlock）"
+            )
             raise ToolError(
                 f"[sandbox: unavailable under {policy.mode.value}] "
-                "没有可用的沙箱后端（bwrap/Landlock），命令未执行。"
+                f"{reason}，命令未执行。"
                 + escalation_hint(policy.mode, tool_name="run_command")
             )
         try:
-            confined = provider.confine(argv, policy)
+            confined = provider.confine(shell_argv(args.command), policy)
         except SandboxUnavailable as exc:
             raise ToolError(
                 f"[sandbox: unavailable under {policy.mode.value}] {exc}。"
@@ -253,14 +353,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         exec_argv = confined.argv
 
     try:
-        proc = await asyncio.create_subprocess_exec(  # 启动包装后的子进程
-            *exec_argv,
-            cwd=context.root,  # 子进程的当前目录 = 工作目录
-            stdin=asyncio.subprocess.DEVNULL,  # 不给子进程输入，防止它卡在等输入
-            stdout=asyncio.subprocess.PIPE,  # 捕获标准输出
-            stderr=asyncio.subprocess.PIPE,  # 单独捕获标准错误，用于失败分类
-            start_new_session=True,  # 新会话：命令及其子进程组成独立进程组，方便整组杀掉
-        )
+        proc = await _spawn_command(args.command, exec_argv, context)
     except OSError as exc:  # 无法启动进程
         raise ToolError(f"无法启动命令：{exc}") from exc
 
@@ -268,9 +361,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         # wait_for 等待最多 timeout 秒；超时会取消等待并抛出 TimeoutError
         raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError as exc:
-        with contextlib.suppress(ProcessLookupError):  # 进程刚好已经退出，不用管
-            # 给整个进程组发 SIGKILL，连同 shell 启动的子进程一起杀掉
-            os.killpg(proc.pid, signal.SIGKILL)
+        await _terminate_process_tree(proc)
         await proc.wait()  # 回收子进程，避免留下僵尸进程
         raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止") from exc
 
@@ -459,15 +550,28 @@ def build_default_registry(
     async def run_command_handler(args: RunCommandArgs, context: ToolContext) -> str:
         return await _run_command(args, context, command_timeout)
 
+    if IS_WINDOWS:
+        shell_label = "cmd.exe /c"
+        sandbox_desc = (
+            "当前平台没有 OS 沙箱后端：workspace-write / read-only 下命令会 fail-closed，"
+            "需要提供 sandbox_permissions 与 justification 升权到 danger-full-access 后"
+            "才会在本机直接执行。"
+        )
+    else:
+        shell_label = "bash -c"
+        sandbox_desc = (
+            "workspace-write 下可写工作区与 /tmp，其他路径写入被内核拒绝；"
+            "read-only 下命令仍可执行但写入被拒绝。"
+        )
+
     registry.register(
         Tool(
             name="run_command",
             description=(
-                "在沙箱中执行一条 shell 命令（bash -c），返回退出码和输出。"
-                "workspace-write 下可写工作区与 /tmp，其他路径写入被内核拒绝；"
-                "read-only 下命令仍可执行但写入被拒绝。"
-                "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
-                f"超过 {command_timeout:g} 秒会被终止。"
+                f"执行一条 shell 命令（{shell_label}），返回退出码和输出。"
+                + sandbox_desc
+                + "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
+                + f"超过 {command_timeout:g} 秒会被终止。"
             ),
             args_model=RunCommandArgs,
             handler=run_command_handler,
