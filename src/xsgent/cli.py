@@ -38,6 +38,10 @@ from xsgent.agent.sandbox_linux import (  # 沙箱后端探测与展示
     select_sandbox_provider,
 )
 from xsgent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
+from xsgent.agent.subagent import (  # 一次性子代理：/tools 展示与提示
+    SUBAGENT_TOOL_DESCRIPTION,
+    SUBAGENT_TOOL_NAME,
+)
 from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
 from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
 from xsgent.config import ConfigError, Settings, load_settings, xsgent_home  # 配置加载
@@ -82,6 +86,9 @@ async def _run_agent_turn(
         max_context_tokens=settings.max_context_tokens,  # 上下文预算
         compact_keep_tokens=settings.compact_keep_tokens,  # 压缩后保留的最近原文量
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
+        max_subagent_depth=settings.max_subagent_depth,  # 子代理最大嵌套深度
+        max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
+        subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
         on_text=printer.text,  # 模型文本 → 直接打印
         on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
@@ -651,6 +658,10 @@ async def _handle_slash_command(
             renderer.info(
                 f"  - {tool.name} [{labels[decision]}]：{tool.description}"
             )
+        if session.depth < settings.max_subagent_depth:
+            renderer.info(
+                f"  - {SUBAGENT_TOOL_NAME} [允许]：{SUBAGENT_TOOL_DESCRIPTION}"
+            )
         return session, True
 
     if name == "/session":
@@ -673,6 +684,12 @@ async def _handle_slash_command(
             f" / 输出 {format_count(session.usage.completion_tokens)}"
             f" / 合计 {format_count(session.usage.total_tokens)}"
         )
+        if session.subagent_usage.total_tokens:
+            renderer.info(
+                f"子代理累计：输入 {format_count(session.subagent_usage.prompt_tokens)}"
+                f" / 输出 {format_count(session.subagent_usage.completion_tokens)}"
+                f" / 合计 {format_count(session.subagent_usage.total_tokens)}"
+            )
         renderer.info(f"创建时工作目录：{session.cwd}")
         renderer.info(f"模型：{settings.model}")
         renderer.info(

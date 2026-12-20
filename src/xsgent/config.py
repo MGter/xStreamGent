@@ -24,6 +24,12 @@ DEFAULT_MAX_CONTEXT_TOKENS = 128_000
 DEFAULT_COMPACT_KEEP_TOKENS = 15_000
 # 一个 /goal 目标最多自动推进多少轮
 DEFAULT_GOAL_MAX_ROUNDS = 10
+# 子代理：默认允许派生的最大深度（根会话深度 0，默认只允许一层）
+DEFAULT_MAX_SUBAGENT_DEPTH = 1
+# 子代理：同一委派树同时活跃的上限（满了直接拒绝，不排队）
+DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
+# 子代理：单次执行超时（秒），超时后取消子会话
+DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
 # 聊天里的默认显示名称
 DEFAULT_AGENT_NAME = "xSgent"
 DEFAULT_USER_NAME = "user"
@@ -37,6 +43,9 @@ MAX_CONTEXT_TOKENS_ENV = ("XSGENT_MAX_CONTEXT_TOKENS",)
 COMPACT_KEEP_TOKENS_ENV = ("XSGENT_COMPACT_KEEP_TOKENS",)
 GOAL_MAX_ROUNDS_ENV = ("XSGENT_GOAL_MAX_ROUNDS",)
 JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
+MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
+MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
+SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
 AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
 USER_NAME_ENV = ("XSGENT_USER_NAME",)
 
@@ -57,6 +66,9 @@ class Settings(BaseModel):
     compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩后保留的最近对话量
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
     judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
+    max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
+    max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS  # 同时活跃的子代理上限
+    subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
 
@@ -191,6 +203,27 @@ def load_settings(
         DEFAULT_GOAL_MAX_ROUNDS,
     )
     judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
+    max_subagent_depth = _pick_int(
+        env,
+        MAX_SUBAGENT_DEPTH_ENV,
+        file_cfg,
+        "max_subagent_depth",
+        DEFAULT_MAX_SUBAGENT_DEPTH,
+    )
+    max_active_subagents = _pick_int(
+        env,
+        MAX_ACTIVE_SUBAGENTS_ENV,
+        file_cfg,
+        "max_active_subagents",
+        DEFAULT_MAX_ACTIVE_SUBAGENTS,
+    )
+    subagent_timeout_seconds = _pick_int(
+        env,
+        SUBAGENT_TIMEOUT_ENV,
+        file_cfg,
+        "subagent_timeout_seconds",
+        DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    )
     agent_name_raw = _pick(env, AGENT_NAME_ENV, file_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, file_cfg, "user_name", DEFAULT_USER_NAME)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
@@ -214,6 +247,9 @@ def load_settings(
         compact_keep_tokens=compact_keep_tokens,
         goal_max_rounds=goal_max_rounds,
         judge_model=judge_model,
+        max_subagent_depth=max_subagent_depth,
+        max_active_subagents=max_active_subagents,
+        subagent_timeout_seconds=subagent_timeout_seconds,
         agent_name=agent_name,
         user_name=user_name,
     )

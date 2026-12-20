@@ -90,10 +90,13 @@ def build_system_prompt(
     user_name: str = DEFAULT_USER_NAME,
     sandbox_backend: SandboxBackend | None = None,
     goal_note: str | None = None,
+    subagent_note: str | None = None,
 ) -> str:
-    """拼接基础提示词（含双方名称）、权限状态说明与可选的当前目标说明。"""
+    """拼接基础提示词（含双方名称）、权限状态说明与可选的目标/子代理说明。"""
     base = SYSTEM_PROMPT.format(agent_name=agent_name, user_name=user_name)
     prompt = f"{base}\n{_permission_note(state, sandbox_backend)}"
     if goal_note:
         prompt += goal_note
+    if subagent_note:
+        prompt += subagent_note
     return prompt

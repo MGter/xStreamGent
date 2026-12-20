@@ -37,6 +37,8 @@
 | R-0021 | 2026-12-21 | 用 Textual 自建整屏 TUI 前端（流式输出不方便，想要类 GUI 的命令行交互），不引入 TUI-Chat / CliChat 等现成项目，保留行模式 | 已完成（T0–T2；T3 打磨未做） | [设计稿 0002](designs/0002-tui.md)、`src/xsgent/tui/{app,widgets,screens,renderer,formatting}.py`、`src/xsgent/cli.py`（`tui` 子命令、`_run_agent_turn` 的 `responders`、`_handle_slash_command` 改 async）、`src/xsgent/render.py`（`ChatRenderer` 协议、`tool_result_preview_parts`）、`tests/test_tui.py`（含 `/goal` 斜杠命令接入）；验证：261 passed / 8 skipped、ruff、pyright 0 errors；已合并 `master` |
 | R-0022 | 2026-12-21 | 调研各类 coding agent 的 `/goal`（长任务目标）机制是怎么做的（完成判定、续跑、预算、持久化、与压缩的关系） | 已完成（调研） | [调研报告](research/goal-mechanisms.md) |
 | R-0023 | 2026-12-21 | 设计并初步实现 xsgent 的长任务目标 `/goal`：独立评估器、自动续跑、轮数/token 预算/无工具回合/评估失败护栏、JSONL 持久化、`/goal` 命令与系统提示词注入（在独立 workspace 分支 `feat/goal` 开发） | 已完成（初步实现） | [设计稿 0003](designs/0003-goal.md)、`src/xsgent/agent/{goal,loop,session}.py`、`src/xsgent/{cli,config,prompt}.py`、`tests/test_goal.py`；验证：pytest、ruff、pyright |
+| R-0025 | 2026-12-21 | 分析子 Agent 与看板领取任务的实现方案（DSH Agent Teams/社区 taskboard、Claude Code、Codex、Antigravity 等），给出 xsgent 的分阶段落点（一次性子代理 → 工作区任务板 → 常驻 worker → worktree 隔离） | 已完成（调研与方案分析，未实现） | [调研报告](research/subagents-and-task-board.md) |
+| R-0026 | 2026-12-21 | 实现一次性子代理 S0：`subagent` 工具、独立子会话 JSONL 与元信息、权限快照、审批冒泡与来源标签、深度/并发/超时上限、同轮并发、审计事件与子代理用量汇总 | 已完成 | [决策 0014](decisions/0014-subagent-s0.md)、`src/xsgent/agent/{subagent,loop,session,approval}.py`、`src/xsgent/{prompt,config,cli}.py`、`tests/test_subagent.py`、`tests/test_agent.py`；验证：276 passed / 8 skipped、ruff、pyright |
 
 ## 历史决策索引
 
@@ -53,4 +55,5 @@
 - [0011 Windows 平台适配](decisions/0011-windows-adaptation.md)
 - [0012 上下文压缩（/compact 与自动压缩）](decisions/0012-context-compaction.md)
 - [0013 Windows ACL 受限令牌沙箱](decisions/0013-windows-acl-sandbox.md)
+- [0014 一次性子代理（S0）](decisions/0014-subagent-s0.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

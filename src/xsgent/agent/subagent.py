@@ -1,0 +1,158 @@
+"""一次性子代理（subagent）：参数模型、容量池与系统提示词说明。
+
+S0 只做一次性委派：父会话把独立子任务交给一个全新上下文的子会话，子会话用同一个
+Agent 循环跑完，只把最终文本作为工具结果回传父会话。子会话有自己的 JSONL 会话文件
+（meta 带 parent_id / root_id / depth / label），权限只继承父级快照、不能更宽，工具集
+与父级相同但达到深度上限时不再提供 subagent；审批请求带来源标签冒泡到父级应答者。
+
+同一棵委派树共享一个 SubagentManager：它管深度上限、同时活跃数和标签序号。
+容量满时直接拒绝、不排队（排队会让父等子、子等名额，也会掩盖成本）。
+"""
+
+from __future__ import annotations
+
+from openai.types.chat import ChatCompletionToolParam
+from pydantic import BaseModel, Field, field_validator
+
+from xsgent.config import (
+    DEFAULT_MAX_ACTIVE_SUBAGENTS,
+    DEFAULT_MAX_SUBAGENT_DEPTH,
+    DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+)
+
+# 面向模型的工具名
+SUBAGENT_TOOL_NAME = "subagent"
+# 工具描述（发给模型，决定它什么时候委派）
+SUBAGENT_TOOL_DESCRIPTION = (
+    "Delegate one self-contained task to a one-shot subagent that starts with a fresh "
+    "context. It inherits the current permission state (never wider) and the same tools, "
+    "but cannot delegate further once the depth limit is reached. Only its final answer "
+    "is returned as the tool result; it cannot ask the user questions. Give complete, "
+    "self-contained instructions and the expected result."
+)
+# 可委派时追加到系统提示词里的说明
+SUBAGENT_SYSTEM_NOTE = (
+    "\nSubagents: you can call the `subagent` tool to delegate a self-contained task to a "
+    "one-shot subagent with a fresh context. It sees none of this conversation; only its "
+    "final answer comes back as the tool result. It cannot ask the user questions, and "
+    "its permissions are never wider than the current state. Use it for independent or "
+    "research-heavy subtasks where a separate context helps."
+)
+# description 的最大长度（参数校验）
+MAX_SUBAGENT_DESCRIPTION_CHARS = 200
+# prompt 的最大长度，防止一次塞入离谱的大段文本
+MAX_SUBAGENT_PROMPT_CHARS = 32_000
+
+
+class SubagentArgs(BaseModel):
+    """subagent 工具的参数：简短说明 + 完整的子任务指令。"""
+
+    description: str = Field(
+        description="3-5 个词的简短任务说明，用于展示和审计（不替代 prompt）。"
+    )
+    prompt: str = Field(
+        description=(
+            "子代理要执行的完整任务指令。子代理看不到父会话历史，"
+            "必须自包含，并写清期望的最终输出。"
+        )
+    )
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("description 不能为空")
+        if len(cleaned) > MAX_SUBAGENT_DESCRIPTION_CHARS:
+            raise ValueError(
+                f"description 不能超过 {MAX_SUBAGENT_DESCRIPTION_CHARS} 个字符"
+            )
+        return cleaned
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("prompt 不能为空")
+        if len(cleaned) > MAX_SUBAGENT_PROMPT_CHARS:
+            raise ValueError(f"prompt 不能超过 {MAX_SUBAGENT_PROMPT_CHARS} 个字符")
+        return cleaned
+
+
+def subagent_tool_schema() -> ChatCompletionToolParam:
+    """生成发给模型的 subagent 工具定义（与注册表工具同格式）。"""
+    return {
+        "type": "function",
+        "function": {
+            "name": SUBAGENT_TOOL_NAME,
+            "description": SUBAGENT_TOOL_DESCRIPTION,
+            "parameters": SubagentArgs.model_json_schema(),
+        },
+    }
+
+
+class SubagentManager:
+    """一棵委派树共享的容量池、深度策略与标签序号。
+
+    容量检查与占用都是同步操作（事件循环里没有 await），因此不会出现两个任务同时
+    读到同一个名额的空档；活跃数只统计正在执行的一次性子代理，不限制累计 Token。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH,
+        max_active: int = DEFAULT_MAX_ACTIVE_SUBAGENTS,
+        timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    ) -> None:
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+            raise ValueError("max_depth 必须是非负整数")
+        if isinstance(max_active, bool) or not isinstance(max_active, int) or max_active < 1:
+            raise ValueError("max_active 必须是正整数")
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds 必须是正数")
+        self.max_depth = max_depth
+        self.max_active = max_active
+        self.timeout_seconds = float(timeout_seconds)
+        self._active = 0
+        self._label_seq = 0
+
+    @property
+    def active(self) -> int:
+        """当前正在执行的一次性子代理数量。"""
+        return self._active
+
+    def can_delegate(self, depth: int) -> bool:
+        """给定执行者深度，是否还允许派生下一层子代理。"""
+        return depth < self.max_depth
+
+    def try_acquire(self) -> bool:
+        """尝试占一个活跃名额；满了返回 False（不排队）。"""
+        if self._active >= self.max_active:
+            return False
+        self._active += 1
+        return True
+
+    def release(self) -> None:
+        """释放一个活跃名额。"""
+        if self._active <= 0:
+            raise RuntimeError("子代理名额已经为空，不能重复释放")
+        self._active -= 1
+
+    def next_label(self) -> str:
+        """分配一个树内唯一的展示/审计标签，例如 subagent-1。"""
+        self._label_seq += 1
+        return f"subagent-{self._label_seq}"
+
+    def limit_error(self) -> str:
+        """容量满时回传给模型的错误文本（带稳定错误码）。"""
+        return (
+            f"错误：AGENT_LIMIT_REACHED：同时运行的子代理已达上限 {self.max_active}，"
+            "本次 subagent 调用没有执行（不排队）。"
+            "等待已运行的子代理结束后再试，或自己完成该任务。"
+        )
