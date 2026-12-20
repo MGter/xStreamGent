@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
 import os  # 读取 XDG_STATE_HOME（输入历史文件）
 import sys  # 用来指定进程退出码、判断是否为终端
+from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
 from typing import Any  # readline 模块等“任意类型”
 
@@ -26,6 +27,7 @@ from gent.agent.permissions import (  # 权限状态、预设与单次调用的�
     decide_permission,
 )
 from gent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
+from gent.agent.title import ensure_session_title  # 首次对话后生成会话标题
 from gent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
 from gent.config import ConfigError, Settings, load_settings  # 配置加载
 from gent.llm import LLM, LLMError  # 模型客户端与请求错误
@@ -59,11 +61,22 @@ async def _run_agent_turn(
         on_usage=printer.usage,  # Token 用量 → 打印本次/累计
         on_notice=printer.notice,  # 上下文裁剪等提示
     )
+    completed = False
     try:
         await agent.run(session, question)  # 跑完整的多轮循环
+        completed = True
     finally:
         printer.finish()  # 出错或被取消时也把行尾收好
-        await llm.aclose()  # 关闭 HTTP 客户端，释放连接
+        try:
+            if completed and session.title is None:
+                try:
+                    title = await ensure_session_title(llm, session)
+                except Exception:
+                    title = None
+                if title:
+                    printer.info(f"会话标题：{title}")
+        finally:
+            await llm.aclose()  # 关闭 HTTP 客户端，释放连接
 
 
 def _stdin_is_interactive() -> bool:
@@ -113,6 +126,16 @@ def _announce_session(
         )
     else:
         renderer.info(f"会话：{session.id}")
+    if session.title:
+        renderer.info(f"标题：{session.title}")
+
+
+def _format_time(value: str) -> str:
+    """把 ISO 时间显示成易读的本地时间；解析失败时原样返回。"""
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return value
 
 
 def _print_permission_warning(
@@ -320,10 +343,12 @@ def _handle_slash_command(
 
     if name == "/session":
         renderer.info(f"会话：{session.id}")
+        renderer.info(f"标题：{session.title or '（未命名）'}")
         renderer.info(
             f"文件：{session.path if session.path is not None else '（未持久化）'}"
         )
-        renderer.info(f"创建时间：{session.created_at}")
+        renderer.info(f"创建时间：{_format_time(session.created_at)}")
+        renderer.info(f"最新更新：{_format_time(session.updated_at)}")
         renderer.info(f"消息数：{len(session.messages)}")
         renderer.info(
             f"Token 累计：输入 {format_count(session.usage.prompt_tokens)}"
@@ -637,8 +662,17 @@ def sessions() -> None:
         return
     console.print(f"会话（共 {len(summaries)} 个，按最近使用排序）：", highlight=False)
     for summary in summaries:
+        title = summary.title or "（未命名）"
+        console.print(f"{title}  [{summary.id}]", highlight=False)
         console.print(
-            f"{summary.id}  {summary.message_count} 条消息  "
-            f"创建于 {summary.created_at}  {summary.cwd}",
+            f"  创建 {_format_time(summary.created_at)} · "
+            f"更新 {_format_time(summary.updated_at)} · "
+            f"{summary.message_count} 条消息",
+            highlight=False,
+        )
+        console.print(
+            f"  用量 输入 {format_count(summary.usage.prompt_tokens)} / "
+            f"输出 {format_count(summary.usage.completion_tokens)} / "
+            f"合计 {format_count(summary.usage.total_tokens)} · 目录 {summary.cwd}",
             highlight=False,
         )

@@ -37,6 +37,8 @@ class SessionError(Exception):
 
 # 会话 id 只允许字母、数字、下划线和连字符，防止被当作路径拼进文件路径
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# 自动生成的会话标题最长保留多少个字符
+MAX_SESSION_TITLE_CHARS = 30
 
 
 def _now_iso() -> str:
@@ -58,6 +60,16 @@ def _new_session_id() -> str:
     return f"{stamp}-{secrets.token_hex(3)}"  # 再加 6 位随机十六进制
 
 
+def normalize_session_title(value: str) -> str:
+    """把会话标题压成单行并限制长度；空标题抛 ValueError。"""
+    cleaned = " ".join(value.split())
+    if not cleaned:
+        raise ValueError("会话标题不能为空")
+    if len(cleaned) > MAX_SESSION_TITLE_CHARS:
+        cleaned = cleaned[: MAX_SESSION_TITLE_CHARS - 1].rstrip() + "…"
+    return cleaned
+
+
 @dataclass
 class Session:
     """一个会话：消息历史 + 累计用量 + 持久化位置。"""
@@ -65,6 +77,7 @@ class Session:
     id: str  # 会话 id，也是文件名主干
     created_at: str  # 创建时间（ISO 格式字符串）
     cwd: str  # 创建时的工作目录，仅用于展示
+    title: str | None = None  # 自动生成的可读标题（首次对话后写入）
     # 对话历史（不含 system）
     messages: list[ChatCompletionMessageParam] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
@@ -74,6 +87,17 @@ class Session:
     # 负责落盘的仓库；None 表示只放内存（单元测试用）
     store: SessionStore | None = field(default=None, repr=False, compare=False)
     path: Path | None = field(default=None, repr=False, compare=False)  # 会话文件路径
+
+    @property
+    def updated_at(self) -> str:
+        """会话文件最后修改时间（本地 ISO 时间）；没有落盘时退回创建时间。"""
+        if self.path is None:
+            return self.created_at
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return self.created_at
+        return datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds")
 
     def append_message(self, message: ChatCompletionMessageParam) -> None:
         """追加一条消息到内存，并立即写入会话文件（如果有 store）。"""
@@ -142,6 +166,15 @@ class Session:
         """按预设名切换权限；未知预设名抛 ValueError。"""
         return self.set_permission_state(PermissionState.from_preset(preset_name))
 
+    def set_title(self, title: str) -> bool:
+        """设置会话标题并写入 session/title 事件；没有变化返回 False。"""
+        normalized = normalize_session_title(title)
+        if self.title == normalized:
+            return False
+        self.append_audit_event({"type": "session/title", "title": normalized})
+        self.title = normalized
+        return True
+
     def set_names(
         self,
         *,
@@ -181,9 +214,12 @@ class SessionSummary:
     """会话列表用的一行摘要，不包含完整消息。"""
 
     id: str
+    title: str | None
     created_at: str
+    updated_at: str
     cwd: str
     message_count: int
+    usage: TokenUsage
     modified_at: float  # 会话文件的最后修改时间（Unix 时间戳），用于排序和 --continue
 
 
@@ -252,14 +288,22 @@ class SessionStore:
             try:
                 session = self.load(path.stem)
                 modified_at = path.stat().st_mtime
+                updated_at = (
+                    datetime.fromtimestamp(modified_at)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
             except (SessionError, OSError):
                 continue  # 单个文件损坏不应该让整个列表失败
             summaries.append(
                 SessionSummary(
                     id=session.id,
+                    title=session.title,
                     created_at=session.created_at,
+                    updated_at=updated_at,
                     cwd=session.cwd,
                     message_count=len(session.messages),
+                    usage=session.usage,
                     modified_at=modified_at,
                 )
             )
@@ -289,6 +333,7 @@ class SessionStore:
         permission = PermissionState()  # 重放出来的权限状态（默认 workspace-write + ask）
         user_name = DEFAULT_USER_NAME
         agent_name = DEFAULT_AGENT_NAME
+        title: str | None = None
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -375,6 +420,18 @@ class SessionStore:
                             user_name = name
                         else:
                             agent_name = name
+                    elif kind == "session/title":
+                        raw_title = event.get("title")
+                        if not isinstance(raw_title, str):
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行标题不合法"
+                            )
+                        try:
+                            title = normalize_session_title(raw_title)
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行标题不合法"
+                            ) from exc
                     # 其他未知事件类型留给未来版本，先忽略
         except OSError as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
@@ -390,6 +447,7 @@ class SessionStore:
             id=session_id,
             created_at=created_at,
             cwd=cwd,
+            title=title,
             messages=messages,
             usage=usage,
             permission=permission,

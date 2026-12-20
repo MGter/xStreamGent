@@ -57,6 +57,16 @@ class FakeLLM:
         messages: list[Any],
         tools: list[Any] | None = None,
     ) -> AsyncIterator[StreamEvent]:
+        # 会话标题生成是一次内部调用：不占用剧本，也不计入对话请求记录
+        first = messages[0] if messages else {}
+        if (
+            isinstance(first, dict)
+            and first.get("role") == "system"
+            and "session title" in str(first.get("content", ""))
+        ):
+            yield TextDelta("测试标题")
+            yield TurnComplete(AssistantTurn(content="测试标题"))
+            return
         self.requests.append(copy.deepcopy(messages))  # 记录请求内容
         for event in self._turns.pop(0):  # 取出并弹出这一轮的预设事件
             yield event
@@ -103,6 +113,30 @@ def test_streams_answer_to_stdout(monkeypatch: Any, tmp_path: Path) -> None:
     assert "会话：" in result.output  # 单次执行也会创建会话并提示 id
     # 两个参数用空格拼成一句，并作为 user 消息发送
     assert fake.requests[0][-1] == {"role": "user", "content": "用一句话 介绍 TCP"}
+
+
+def test_first_turn_generates_session_title(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """第一次成功回合后生成标题并写入会话日志。"""
+    fake = FakeLLM([_final("你好")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "介绍一下自己"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "会话标题：测试标题" in result.output
+    session_id = _session_id(result.output)
+    path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
+    events = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    titles = [event for event in events if event["type"] == "session/title"]
+    assert titles[-1]["title"] == "测试标题"
 
 
 def test_approved_write_file(monkeypatch: Any, tmp_path: Path) -> None:
@@ -511,6 +545,9 @@ def test_sessions_lists_sessions(monkeypatch: Any, tmp_path: Path) -> None:
         assert session_id in result.output
     assert "2 条消息" in result.output
     assert str(tmp_path) in result.output
+    assert "测试标题" in result.output
+    assert "创建 " in result.output and "更新 " in result.output
+    assert "用量 输入 " in result.output and "合计 " in result.output
 
 
 def test_sessions_without_sessions(monkeypatch: Any) -> None:

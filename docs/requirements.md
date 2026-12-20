@@ -25,6 +25,8 @@
 | R-0009 | 2026-12-20 | 助手 Markdown 输出做终端排版，并尽量在流式输出中按完成块渲染 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_render.py` |
 | R-0010 | 2026-12-20 | 默认聊天名称改为助手 xSgent、用户 user（取代 R-0008 中的默认值） | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/config.py`、`tests/test_{config,session,render,cli}.py` |
 | R-0011 | 2026-12-20 | 模型/权限/用量统计分行对齐排版 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_{render,cli}.py` |
+| R-0012 | 2026-12-20 | 会话底层保留 id，首次对话后自动生成限制字符数的可读标题 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/gent/agent/{session,title}.py`、`src/gent/cli.py`、`tests/test_title.py`、`tests/test_cli.py` |
+| R-0013 | 2026-12-20 | 会话列表/会话信息展示标题、创建日期、最新更新日期和 Token 用量 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/gent/agent/session.py`、`src/gent/cli.py`、`tests/test_{session,cli}.py` |
 
 ## 历史决策索引
 
@@ -35,4 +37,5 @@
 - [0005 CLI 模式](decisions/0005-cli-modes.md)
 - [0006 终端排版](decisions/0006-terminal-rendering.md)
 - [0007 终端 UX：Markdown、工具预览、用量单位与聊天名称](decisions/0007-ux-rendering-and-names.md)
+- [0008 会话标题与元数据](decisions/0008-session-titles-and-metadata.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

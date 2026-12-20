@@ -266,20 +266,25 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 
 - `gent chat`：交互模式，提示符 `user ›`（名称可配置），输入 `/help` 查看命令；默认新建会话。
 - `gent run "问题"`：单次任务，同样会创建会话，结束时打印会话 id。
-- 输出排版：用户问题以 `你 ›` 回显，模型正文前有 `● gent`，工具调用/结果缩进显示
+- 输出排版：用户问题以 `user ›` 回显，模型正文前有 `● xSgent`（名称可配置），工具调用/结果缩进显示
   为 `▸ 工具调用` / `↳ 工具结果`，用量是暗色脚注；非终端环境自动退化为纯文本标签。
   设计见 [docs/decisions/0006-terminal-rendering.md](docs/decisions/0006-terminal-rendering.md)。
 - 会话选择：`chat` / `run` 支持 `--session <id>`、`--resume <id>`（别名）和
   `-c / --continue`（当前工作目录最近使用的会话），三者互斥；`gent resume <id>` 是
   `gent chat --session <id>` 的快捷写法。
-- `gent sessions`：列出会话 id、消息数、创建时间与工作目录，按最近使用时间倒序。
+- `gent sessions`：按最近使用时间倒序列出会话，显示自动生成的标题、会话 id、创建时间、
+  最新更新时间、消息数、Token 用量（输入/输出/合计）和工作目录。
+- 会话标题：底层 id 不变；首次完成一个回合后，用模型对首次对话做一个不超过 30 字符的
+  简单总结（失败时退回首个用户问题的截断），写入 `session/title` 事件。`/session`
+  也会显示标题、创建时间和最新更新时间。设计见
+  [docs/decisions/0008-session-titles-and-metadata.md](docs/decisions/0008-session-titles-and-metadata.md)。
 - 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
   `/permission [预设]` 查看或切换权限，`/clear` 新建会话（继承当前权限），
   `/name` 查看或修改双方名称，`/exit` 退出，`/help` 列出命令。
 - 会话文件：`$XDG_DATA_HOME/gent/sessions/<id>.jsonl`（默认 `~/.local/share/gent/sessions/`），
   一行一个事件（`meta` / `message` / `usage` / `sandbox/mode` / `approval/policy` /
   `permission/preset` / `approval/asked` / `approval/decided` / `identity/user` /
-  `identity/agent`），只追加，加载时按顺序重放。
+  `identity/agent` / `session/title`），只追加，加载时按顺序重放。
 - Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
 - 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，
   再截断/省略工具输出；完整历史仍保留在会话文件里。

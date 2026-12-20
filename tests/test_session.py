@@ -392,3 +392,56 @@ def test_invalid_identity_event_raises(tmp_path: Path) -> None:
     _append_events(session, [{"type": "identity/user", "name": ""}])
     with pytest.raises(SessionError, match="名称不合法"):
         store.load(session.id)
+
+
+def test_title_roundtrip_truncation_and_noop(tmp_path: Path) -> None:
+    """标题写入 session/title 事件，过长时截断，重复设置不写事件。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    assert session.title is None
+    assert session.set_title("修复空指针问题") is True
+    assert session.set_title("修复空指针问题") is False
+    assert store.load(session.id).title == "修复空指针问题"
+
+    long_title = "很长的标题" * 20
+    assert session.set_title(long_title) is True
+    assert session.title is not None
+    assert len(session.title) <= 30
+    assert session.title.endswith("…")
+    assert session.path is not None
+    events = [
+        json.loads(line)
+        for line in session.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["type"] for event in events].count("session/title") == 2
+    assert events[-1]["title"] == session.title
+
+
+def test_invalid_title_event_raises(tmp_path: Path) -> None:
+    """会话文件里的标题事件为空或不是字符串时加载报错。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    _append_events(session, [{"type": "session/title", "title": "   "}])
+    with pytest.raises(SessionError, match="标题不合法"):
+        store.load(session.id)
+
+
+def test_session_updated_at_and_summary_metadata(tmp_path: Path) -> None:
+    """摘要包含标题、创建/更新时间、用量和消息数。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    session.append_message(_msg("user", "hi"))
+    session.record_usage(TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
+    session.set_title("标题A")
+
+    summaries = store.list_sessions()
+    assert len(summaries) == 1
+    summary = summaries[0]
+    assert summary.id == session.id
+    assert summary.title == "标题A"
+    assert summary.created_at == session.created_at
+    assert summary.updated_at == session.updated_at
+    assert summary.message_count == 1
+    assert summary.usage == TokenUsage(10, 5, 15)
+    assert session.path is not None
+    assert summary.modified_at == session.path.stat().st_mtime
