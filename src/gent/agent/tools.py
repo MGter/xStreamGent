@@ -172,6 +172,10 @@ class ToolRegistry:
             raise ValueError(f"工具重复注册：{tool.name}")
         self._tools[tool.name] = tool
 
+    def list_tools(self) -> list[Tool]:
+        """按注册顺序返回所有工具（用于 /tools 命令展示）。"""
+        return list(self._tools.values())
+
     def schemas(self) -> list[ChatCompletionToolParam]:
         """生成发给模型的 tools 参数（JSON Schema）。"""
         result: list[ChatCompletionToolParam] = []

@@ -8,6 +8,7 @@ import pytest  # 测试框架；pytest.raises 用来断言会抛异常
 
 from gent.config import (
     DEFAULT_BASE_URL,  # 默认接口地址常量
+    DEFAULT_MAX_CONTEXT_TOKENS,  # 默认上下文预算常量
     DEFAULT_MODEL,  # 默认模型名常量
     ConfigError,  # 配置错误异常
     load_settings,  # 被测函数
@@ -63,6 +64,7 @@ def test_missing_file_uses_defaults(tmp_path: Path) -> None:
     settings = load_settings(env={"GENT_API_KEY": "k"}, path=tmp_path / "nope.toml")
     assert settings.base_url == DEFAULT_BASE_URL
     assert settings.model == DEFAULT_MODEL
+    assert settings.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
 
 
 def test_openai_key_is_fallback(tmp_path: Path) -> None:
@@ -115,4 +117,34 @@ def test_non_string_file_value_raises(tmp_path: Path) -> None:
     """配置文件里的值必须是字符串，写成数字应该报错。"""
     path = _write(tmp_path, 'api_key = "k"\nmodel = 123\n')  # model 故意写成数字
     with pytest.raises(ConfigError, match="model"):
+        load_settings(env={}, path=path)
+
+
+def test_max_context_tokens_from_env(tmp_path: Path) -> None:
+    """上下文预算可以从环境变量读取（字符串转成整数）。"""
+    settings = load_settings(
+        env={"GENT_API_KEY": "k", "GENT_MAX_CONTEXT_TOKENS": "4096"},
+        path=tmp_path / "nope.toml",
+    )
+    assert settings.max_context_tokens == 4096
+
+
+def test_max_context_tokens_from_file(tmp_path: Path) -> None:
+    """TOML 里可以直接把上下文预算写成整数。"""
+    path = _write(tmp_path, 'api_key = "k"\nmax_context_tokens = 2048\n')
+    settings = load_settings(env={}, path=path)
+    assert settings.max_context_tokens == 2048
+
+
+def test_invalid_max_context_tokens_raises(tmp_path: Path) -> None:
+    """非整数、0、负数都应该报配置错误。"""
+    for bad in ("abc", "0", "-5"):
+        with pytest.raises(ConfigError, match="GENT_MAX_CONTEXT_TOKENS"):
+            load_settings(
+                env={"GENT_API_KEY": "k", "GENT_MAX_CONTEXT_TOKENS": bad},
+                path=tmp_path / "nope.toml",
+            )
+
+    path = _write(tmp_path, 'api_key = "k"\nmax_context_tokens = "abc"\n')
+    with pytest.raises(ConfigError, match="max_context_tokens"):
         load_settings(env={}, path=path)

@@ -24,6 +24,23 @@ class LLMError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class TokenUsage:
+    """一次模型调用的 Token 用量。"""
+
+    prompt_tokens: int = 0  # 输入（提示词 + 历史）消耗
+    completion_tokens: int = 0  # 输出（模型生成）消耗
+    total_tokens: int = 0  # 两者之和
+
+    def __add__(self, other: TokenUsage) -> TokenUsage:
+        """两个用量相加，用来累计会话总量。"""
+        return TokenUsage(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            total_tokens=self.total_tokens + other.total_tokens,
+        )
+
+
+@dataclass(frozen=True)
 class ToolCall:
     """模型请求执行一次工具调用；arguments 是原始 JSON 字符串。"""
 
@@ -49,9 +66,10 @@ class TextDelta:
 
 @dataclass(frozen=True)
 class TurnComplete:
-    """一轮回复结束的事件，turn 字段里是拼装完整的回复。"""
+    """一轮回复结束的事件，turn 是拼装完整的回复，usage 是本次用量（可能为空）。"""
 
     turn: AssistantTurn
+    usage: TokenUsage | None = None
 
 
 # 一轮流式回复可能产出的事件类型
@@ -78,6 +96,8 @@ class LLM:
     def __init__(self, settings: Settings, client: AsyncOpenAI | None = None) -> None:
         """保存配置并创建 SDK 客户端；client 参数用于测试时注入假客户端。"""
         self._settings = settings  # 记住配置，后面每次请求都要用模型名
+        # 自己创建的客户端要由自己关闭；测试注入的假客户端不归我们管
+        self._owns_client = client is None
         # client 为空就创建真正的客户端；不为空就直接使用传入的（测试用）
         self._client = client or AsyncOpenAI(
             api_key=settings.api_key.get_secret_value(),  # SecretStr 转回明文 key
@@ -99,12 +119,14 @@ class LLM:
                     messages=messages,
                     tools=tools,  # 告诉模型它有哪些工具可用
                     stream=True,  # 流式模式：结果分多次返回
+                    stream_options={"include_usage": True},  # 最后一块带上 Token 用量
                 )
             else:  # 不传 tools 字段（有些接口不接受空的 tools 列表）
                 stream = await self._client.chat.completions.create(
                     model=self._settings.model,
                     messages=messages,
                     stream=True,
+                    stream_options={"include_usage": True},  # 最后一块带上 Token 用量
                 )
         except OpenAIError as exc:  # 建立连接、发请求阶段失败
             # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
@@ -112,8 +134,16 @@ class LLM:
 
         text_parts: list[str] = []  # 收集这一轮的所有文本片段
         pending: dict[int, _PendingToolCall] = {}  # 下标 → 拼装中的工具调用
+        usage: TokenUsage | None = None  # 这一轮的 Token 用量（服务端返回才有）
         try:
             async for chunk in stream:  # 服务器每送来一块数据，就进入一次循环
+                # 用量通常在最后一个只有 usage、没有 choices 的块里
+                if chunk.usage is not None:
+                    usage = TokenUsage(
+                        prompt_tokens=chunk.usage.prompt_tokens,
+                        completion_tokens=chunk.usage.completion_tokens,
+                        total_tokens=chunk.usage.total_tokens,
+                    )
                 if not chunk.choices:  # 有些块只有元信息、没有候选回答，跳过
                     continue
                 delta = chunk.choices[0].delta  # 这一块里的增量内容
@@ -150,4 +180,12 @@ class LLM:
                 )
             )
         # 产出“本轮完成”事件，带上完整文本和工具调用
-        yield TurnComplete(AssistantTurn(content="".join(text_parts), tool_calls=tool_calls))
+        yield TurnComplete(
+            AssistantTurn(content="".join(text_parts), tool_calls=tool_calls),
+            usage=usage,
+        )
+
+    async def aclose(self) -> None:
+        """关闭自己创建的 HTTP 客户端，释放连接。"""
+        if self._owns_client:
+            await self._client.close()

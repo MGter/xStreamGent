@@ -17,6 +17,7 @@ from gent.llm import (  # 被测类、事件和数据结
     AssistantTurn,
     LLMError,
     TextDelta,
+    TokenUsage,
     ToolCall,
     TurnComplete,
 )
@@ -45,13 +46,14 @@ def _chunk(
     tool_calls: list[Any] | None = None,
     *,
     with_choice: bool = True,
+    usage: Any = None,
 ) -> Any:
     """造一个假的流式数据块，形状模仿 SDK 返回的 chunk。"""
     if not with_choice:  # 模拟没有 choices 的块
-        return SimpleNamespace(choices=[])
+        return SimpleNamespace(choices=[], usage=usage)
     # 正常的块：choices[0].delta 里放正文和/或工具调用增量
     delta = SimpleNamespace(content=content, tool_calls=tool_calls)
-    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)])
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=usage)
 
 
 def _tool_delta(
@@ -144,7 +146,12 @@ async def test_stream_turn_yields_text_and_skips_empty() -> None:
 
     assert stream.closed  # 结束后流已被关闭
     assert completions.calls == [  # 没有传 tools；SDK 收到的参数完全符合预期
-        {"model": "test-model", "messages": MESSAGES, "stream": True}
+        {
+            "model": "test-model",
+            "messages": MESSAGES,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
     ]
 
 
@@ -192,6 +199,24 @@ async def test_stream_turn_assembles_split_tool_call() -> None:
     # tools 参数被一起发给 SDK
     assert completions.calls[0]["tools"] is TOOLS
     assert stream.closed
+
+
+async def test_stream_turn_reports_usage() -> None:
+    """最后的 usage 块会被收集到 TurnComplete.usage 里。"""
+    usage = SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+    completions = FakeCompletions(
+        [
+            _chunk("pong"),  # 正文块
+            _chunk(with_choice=False, usage=usage),  # 最后只有 usage 的块
+        ]
+    )
+    llm, _ = _llm(completions)
+
+    events = [event async for event in llm.stream_turn(MESSAGES)]  # type: ignore[arg-type]
+    complete = next(event for event in events if isinstance(event, TurnComplete))
+
+    assert complete.turn.content == "pong"
+    assert complete.usage == TokenUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12)
 
 
 async def test_initial_request_error_is_wrapped() -> None:

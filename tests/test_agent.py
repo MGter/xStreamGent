@@ -10,17 +10,21 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 import pytest  # 测试框架
 
+from gent.agent.context import estimate_messages_tokens  # 估算上下文 Token
 from gent.agent.loop import Agent, AgentError  # 被测类与错误类型
 from gent.agent.permissions import PermissionMode  # 权限预设
+from gent.agent.session import Session, SessionStore  # 会话与持久化
 from gent.agent.tools import build_default_registry  # 工具注册表
 from gent.llm import (  # 流式事件与数据结构
     LLM,
     AssistantTurn,
     StreamEvent,
     TextDelta,
+    TokenUsage,
     ToolCall,
     TurnComplete,
 )
+from gent.prompt import build_system_prompt  # 用于计算上下文预算
 
 
 class ScriptedLLM:
@@ -46,13 +50,21 @@ class ScriptedLLM:
             yield event
 
 
-def _turn(text: str = "", tool_calls: list[ToolCall] | None = None) -> list[StreamEvent]:
-    """造一轮模型回复：文本（可选）+ 工具调用（可选）。"""
+def _turn(
+    text: str = "",
+    tool_calls: list[ToolCall] | None = None,
+    *,
+    usage: TokenUsage | None = None,
+) -> list[StreamEvent]:
+    """造一轮模型回复：文本（可选）+ 工具调用（可选）+ 用量（可选）。"""
     events: list[StreamEvent] = []
     if text:
         events.append(TextDelta(text))  # 模拟文本流式输出
     events.append(
-        TurnComplete(AssistantTurn(content=text, tool_calls=tool_calls or []))
+        TurnComplete(
+            AssistantTurn(content=text, tool_calls=tool_calls or []),
+            usage=usage,  # 没传就是 None（服务端不返回用量的情况）
+        )
     )
     return events
 
@@ -60,6 +72,15 @@ def _turn(text: str = "", tool_calls: list[ToolCall] | None = None) -> list[Stre
 def _llm(scripted: ScriptedLLM) -> LLM:
     """把假 LLM 转成 LLM 类型：只在类型检查时生效，运行时还是假对象。"""
     return cast(LLM, scripted)
+
+
+def _session(tmp_path: Path) -> Session:
+    """造一个只存在于内存里的测试会话。"""
+    return Session(
+        id="test-session",
+        created_at="2026-12-20T00:00:00+08:00",
+        cwd=str(tmp_path),
+    )
 
 
 async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
@@ -90,7 +111,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         on_tool_call=tool_calls_seen.append,
         on_tool_result=lambda call, result: tool_results_seen.append(result),
     )
-    answer = await agent.run("创建 a.txt")
+    answer = await agent.run(_session(tmp_path), "创建 a.txt")
 
     # 最终回答和文件内容都符合预期
     assert answer == "已经写好。"
@@ -131,7 +152,7 @@ async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> Non
         return False  # 始终拒绝
 
     agent = Agent(llm=_llm(scripted), registry=registry, approve=deny)
-    answer = await agent.run("写一个文件")
+    answer = await agent.run(_session(tmp_path), "写一个文件")
 
     assert answer == "好的，没有写入。"
     assert not (tmp_path / "denied.txt").exists()  # 文件确实没有创建
@@ -154,7 +175,7 @@ async def test_tool_failure_is_sent_back_to_model(tmp_path: Path) -> None:
         raise AssertionError("read_file 不应该触发审批")
 
     agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
-    answer = await agent.run("读一下 missing.txt")
+    answer = await agent.run(_session(tmp_path), "读一下 missing.txt")
 
     assert answer == "文件不存在。"
     tool_message = scripted.requests[1]["messages"][-1]
@@ -185,7 +206,7 @@ async def test_multiple_tool_calls_in_one_turn(tmp_path: Path) -> None:
         return next(answers)
 
     agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
-    answer = await agent.run("写两个文件")
+    answer = await agent.run(_session(tmp_path), "写两个文件")
 
     assert answer == "第一个写了，第二个被拒绝。"
     assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "1"
@@ -205,7 +226,7 @@ async def test_unknown_tool_is_reported_without_approval(tmp_path: Path) -> None
         raise AssertionError("未知工具不应该触发审批")
 
     agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
-    await agent.run("试试未知工具")
+    await agent.run(_session(tmp_path), "试试未知工具")
 
     tool_message = scripted.requests[1]["messages"][-1]
     assert "未知工具" in tool_message["content"]
@@ -226,7 +247,7 @@ async def test_max_turns_raises_agent_error(tmp_path: Path) -> None:
     )
 
     with pytest.raises(AgentError, match="最大轮数 2"):
-        await agent.run("一直读文件")
+        await agent.run(_session(tmp_path), "一直读文件")
     assert len(scripted.requests) == 2  # 只请求了两次，没有无限循环
 
 
@@ -245,7 +266,7 @@ async def test_unexpected_tool_exception_is_returned_to_model(
     registry = build_default_registry(tmp_path)
 
     agent = Agent(llm=_llm(scripted), registry=registry, approve=lambda call: True)
-    answer = await agent.run("读文件")
+    answer = await agent.run(_session(tmp_path), "读文件")
 
     assert answer == "工具出错了。"
     tool_message = scripted.requests[1]["messages"][-1]
@@ -272,7 +293,7 @@ async def test_read_only_denies_write_without_asking(tmp_path: Path) -> None:
         approve=approve,
         permission_mode=PermissionMode.READ_ONLY,
     )
-    answer = await agent.run("写文件")
+    answer = await agent.run(_session(tmp_path), "写文件")
 
     assert answer == "当前是只读模式。"
     assert not (tmp_path / "a.txt").exists()  # 文件没有被写入
@@ -297,7 +318,7 @@ async def test_read_only_allows_read_file(tmp_path: Path) -> None:
         approve=approve,
         permission_mode=PermissionMode.READ_ONLY,
     )
-    answer = await agent.run("读文件")
+    answer = await agent.run(_session(tmp_path), "读文件")
 
     assert answer == "读到了 hi。"
     assert scripted.requests[1]["messages"][-1]["content"] == "hi"
@@ -322,7 +343,119 @@ async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
         approve=approve,
         permission_mode=PermissionMode.DANGER_FULL_ACCESS,
     )
-    answer = await agent.run("写文件")
+    answer = await agent.run(_session(tmp_path), "写文件")
 
     assert answer == "写好了。"
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+
+
+async def test_usage_is_recorded_and_reported(tmp_path: Path) -> None:
+    """每次模型调用的用量会累加到会话，并通过回调报告本次/累计。"""
+    (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
+    call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
+    first = TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    second = TokenUsage(prompt_tokens=20, completion_tokens=5, total_tokens=25)
+    scripted = ScriptedLLM(
+        [_turn(tool_calls=[call], usage=first), _turn(text="完成", usage=second)]
+    )
+
+    seen: list[tuple[TokenUsage, TokenUsage]] = []
+
+    def on_usage(turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
+        seen.append((turn_usage, total_usage))
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approve=lambda call: True,
+        on_usage=on_usage,
+    )
+    session = _session(tmp_path)
+    await agent.run(session, "读文件")
+
+    # 第一次回调：本次=累计=first；第二次回调：累计=first+second
+    assert seen == [(first, first), (second, first + second)]
+    assert session.usage == first + second
+
+
+async def test_session_history_is_reused_across_runs(tmp_path: Path) -> None:
+    """同一个会话跑两次：第二次请求能看到第一轮的问答历史。"""
+    scripted = ScriptedLLM([_turn(text="第一次回答"), _turn(text="第二次回答")])
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approve=lambda call: True,
+    )
+    session = _session(tmp_path)
+
+    assert await agent.run(session, "第一次问题") == "第一次回答"
+    assert await agent.run(session, "第二次问题") == "第二次回答"
+
+    second_request = scripted.requests[1]["messages"]
+    assert [message["role"] for message in second_request] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert second_request[1]["content"] == "第一次问题"
+    assert second_request[2]["content"] == "第一次回答"
+    assert second_request[3]["content"] == "第二次问题"
+    # 会话里保存了完整的四条消息
+    assert [message["role"] for message in session.messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
+
+
+async def test_context_trim_notice_while_session_keeps_history(tmp_path: Path) -> None:
+    """请求超出预算时裁剪发给模型的消息并提示一次，但会话仍保留完整历史。"""
+    scripted = ScriptedLLM([_turn(text="a"), _turn(text="b")])
+    notices: list[str] = []
+    session = _session(tmp_path)
+
+    # 预算刚好只够 system + 当前这一条 user，第一轮会被整轮裁掉
+    system_message = cast(
+        Any, {"role": "system", "content": build_system_prompt(PermissionMode.WORKSPACE_WRITE)}
+    )
+    current_user = cast(Any, {"role": "user", "content": "第二次问题"})
+    budget = estimate_messages_tokens([system_message, current_user])
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approve=lambda call: True,
+        max_context_tokens=budget,
+        on_notice=notices.append,
+    )
+    await agent.run(session, "第一次问题")
+    await agent.run(session, "第二次问题")
+
+    assert any("省略了 1 个较早轮次" in notice for notice in notices)
+    sent = scripted.requests[1]["messages"]
+    assert [message["role"] for message in sent] == ["system", "user"]
+    assert sent[1]["content"] == "第二次问题"
+    # 会话历史没有被裁剪
+    assert len(session.messages) == 4
+
+
+async def test_messages_are_persisted_with_session_store(tmp_path: Path) -> None:
+    """Agent 追加的消息和回复会立刻写进 JSONL 会话文件。"""
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    scripted = ScriptedLLM([_turn(text="持久化回答")])
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approve=lambda call: True,
+    )
+
+    await agent.run(session, "持久化问题")
+
+    loaded = store.load(session.id)
+    assert loaded.messages == [
+        {"role": "user", "content": "持久化问题"},
+        {"role": "assistant", "content": "持久化回答"},
+    ]

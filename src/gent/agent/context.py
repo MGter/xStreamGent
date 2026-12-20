@@ -1,0 +1,221 @@
+"""上下文预算管理：估算 Token、裁剪过长的历史，保证请求不超出预算。
+
+这里的估算只是粗略启发式（不依赖具体模型的分词器）：英文约 3 个字符一个 token，
+非 ASCII 字符（中文等）按 1 个字符一个 token 算，宁可高估一些。
+真正的上下文窗口由用户通过 `max_context_tokens` 配置，默认 128000。
+"""
+
+from __future__ import annotations
+
+import json  # 把工具调用参数序列化后参与 Token 估算
+from dataclasses import dataclass  # 裁剪结果的数据类
+from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
+
+from openai.types.chat import ChatCompletionMessageParam  # 消息类型
+
+# 单条工具输出在这个长度以内不截断；超过时在请求里只保留前这么多字符
+TOOL_KEEP_CHARS = 2000
+# 仍然超预算时，较早的工具输出直接换成这个占位符
+TOOL_PLACEHOLDER = "[较早的工具输出已省略，以节省上下文]"
+
+
+@dataclass(frozen=True)
+class TrimResult:
+    """裁剪后的请求消息，以及裁剪动作的统计。"""
+
+    messages: list[ChatCompletionMessageParam]  # 实际发给模型的消息（system 在最前）
+    dropped_turns: int = 0  # 整轮被丢弃的较早的用户轮次数
+    shortened_tool_messages: int = 0  # 内容被截断或替换成占位符的工具消息数
+    dropped_messages: int = 0  # 因预算仍不够而被整段丢弃的消息数（当前轮内）
+
+
+def estimate_tokens(text: str) -> int:
+    """粗略估算一段文本的 Token 数。"""
+    if not text:
+        return 0
+    # 只数 ASCII 字符（英文/代码大约 3 字符一个 token）
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    other_chars = len(text) - ascii_chars  # 中文等非 ASCII 字符按 1 字符 1 token
+    return ascii_chars // 3 + other_chars + 1
+
+
+def _as_dict(message: ChatCompletionMessageParam) -> dict[str, Any]:
+    """把消息当作普通字典访问（只读），方便估算和复制。"""
+    return cast(dict[str, Any], message)
+
+
+def _message_text(message: ChatCompletionMessageParam) -> str:
+    """取出消息里参与估算的文字：正文 + 工具调用的名字/参数。"""
+    data = _as_dict(message)
+    parts: list[str] = []
+    content = data.get("content")
+    if isinstance(content, str):
+        parts.append(content)  # 普通文本正文
+    elif content is not None:
+        # 多模态内容块等复杂结构：直接序列化后估算
+        parts.append(json.dumps(content, ensure_ascii=False, default=str))
+    tool_calls = data.get("tool_calls")
+    if tool_calls:
+        # 模型请求的工具调用（名字 + JSON 参数）也占 Token
+        parts.append(json.dumps(tool_calls, ensure_ascii=False))
+    return "\n".join(parts)
+
+
+def estimate_message_tokens(message: ChatCompletionMessageParam) -> int:
+    """估算一条消息的 Token 数（正文 + 每条消息固定的结构开销）。"""
+    return estimate_tokens(_message_text(message)) + 4
+
+
+def estimate_messages_tokens(messages: list[ChatCompletionMessageParam]) -> int:
+    """估算一组消息的总 Token 数。"""
+    return sum(estimate_message_tokens(message) for message in messages)
+
+
+def _split_turns(
+    messages: list[ChatCompletionMessageParam],
+) -> list[list[ChatCompletionMessageParam]]:
+    """按 user 消息把历史切成“轮”：每轮从一条 user 消息开始，到下一轮之前结束。"""
+    turns: list[list[ChatCompletionMessageParam]] = []
+    for message in messages:
+        if _as_dict(message).get("role") == "user" or not turns:
+            # 遇到 user 消息就开新的一轮；历史开头不是 user 也先开一轮兜底
+            turns.append([message])
+        else:
+            turns[-1].append(message)
+    return turns
+
+
+def _copy_with_content(
+    message: ChatCompletionMessageParam, content: str
+) -> ChatCompletionMessageParam:
+    """复制一条消息并替换 content；不修改会话里的原始消息。"""
+    data = dict(_as_dict(message))
+    data["content"] = content
+    return cast(ChatCompletionMessageParam, data)
+
+
+def _content_of(message: ChatCompletionMessageParam) -> str | None:
+    """取消息的 content（只处理字符串；其他情况返回 None）。"""
+    content = _as_dict(message).get("content")
+    return content if isinstance(content, str) else None
+
+
+def _tool_content_length(message: ChatCompletionMessageParam) -> int:
+    """工具消息正文的长度；不是字符串 content 时当 0。"""
+    return len(_content_of(message) or "")
+
+
+def _shorten_tool_messages(
+    turn: list[ChatCompletionMessageParam], budget: int
+) -> tuple[list[ChatCompletionMessageParam], int]:
+    """在单轮内逐步缩短/省略工具输出，直到估算不超过 budget。"""
+    messages = list(turn)  # 浅拷贝列表，里面的消息按需替换成副本
+    shortened: set[int] = set()  # 记录被短化过的工具消息下标（同一条只算一次）
+
+    if estimate_messages_tokens(messages) <= budget:
+        return messages, 0
+
+    # 第一步：把过长的工具输出截到 TOOL_KEEP_CHARS
+    for index, message in enumerate(messages):
+        if _as_dict(message).get("role") != "tool":
+            continue
+        content = _content_of(message) or ""
+        if len(content) > TOOL_KEEP_CHARS:
+            messages[index] = _copy_with_content(
+                message,
+                content[:TOOL_KEEP_CHARS] + "\n...[工具输出过长，已截断]",
+            )
+            shortened.add(index)
+    if estimate_messages_tokens(messages) <= budget:
+        return messages, len(shortened)
+
+    # 第二步：从最早的开始，把工具输出直接换成占位符
+    for index, message in enumerate(messages):
+        if _as_dict(message).get("role") != "tool":
+            continue
+        if _content_of(message) == TOOL_PLACEHOLDER:
+            continue
+        messages[index] = _copy_with_content(message, TOOL_PLACEHOLDER)
+        shortened.add(index)
+        if estimate_messages_tokens(messages) <= budget:
+            return messages, len(shortened)
+    return messages, len(shortened)
+
+
+def _drop_old_messages(
+    turn: list[ChatCompletionMessageParam], budget: int
+) -> tuple[list[ChatCompletionMessageParam], int]:
+    """单轮仍超预算时，从最早的部分开始整组丢弃 assistant/tool 消息。
+
+    一组是“assistant 工具调用 + 随后的全部 tool 结果”，必须一起丢，
+    否则会出现 tool_calls 没有对应 tool 结果的非法消息序列。
+    """
+    if not turn:
+        return turn, 0
+    user_message = turn[0]  # 当前用户的提问永远保留
+    rest = turn[1:]
+    # 分组：assistant（带 tool_calls）与其后的 tool 消息算一组；其他消息单独一组
+    groups: list[list[ChatCompletionMessageParam]] = []
+    for message in rest:
+        if _as_dict(message).get("role") == "tool" and groups:
+            groups[-1].append(message)  # tool 结果归到前一组
+        else:
+            groups.append([message])  # 新的 assistant 消息或普通消息
+    dropped = 0
+    while groups:
+        remaining_flat = [message for group in groups for message in group]
+        if estimate_messages_tokens([user_message, *remaining_flat]) <= budget:
+            break
+        removed = groups.pop(0)  # 丢掉最早的一组
+        dropped += len(removed)
+    remaining = [user_message, *(message for group in groups for message in group)]
+    return remaining, dropped
+
+
+def build_request_messages(
+    system_prompt: str,
+    history: list[ChatCompletionMessageParam],
+    max_tokens: int,
+) -> TrimResult:
+    """构造发给模型的消息：system + 预算内的历史（必要时裁剪）。"""
+    system_message = cast(
+        ChatCompletionMessageParam, {"role": "system", "content": system_prompt}
+    )
+    turns = _split_turns(history)
+    if not turns:
+        return TrimResult(messages=[system_message])
+    if max_tokens <= 0:
+        raise ValueError("max_tokens 必须大于 0")
+
+    # 从最新的一轮往前装，直到装不下为止；最新一轮无论如何都保留
+    kept: list[list[ChatCompletionMessageParam]] = [turns[-1]]
+    used = estimate_messages_tokens([system_message, *turns[-1]])
+    dropped_turns = 0
+    for index in range(len(turns) - 2, -1, -1):
+        turn_tokens = estimate_messages_tokens(turns[index])
+        if used + turn_tokens > max_tokens:
+            dropped_turns = index + 1  # 这一轮以及更早的全部不要
+            break
+        kept.insert(0, turns[index])
+        used += turn_tokens
+
+    shortened = 0
+    dropped_messages = 0
+    if used > max_tokens:
+        # 只剩最新一轮但还超预算：先缩短工具输出，再整组丢消息
+        budget_for_turn = max(0, max_tokens - estimate_messages_tokens([system_message]))
+        compacted, shortened = _shorten_tool_messages(kept[-1], budget_for_turn)
+        kept[-1] = compacted
+        if estimate_messages_tokens([system_message, *compacted]) > max_tokens:
+            compacted, dropped_messages = _drop_old_messages(compacted, budget_for_turn)
+            kept[-1] = compacted
+
+    flat: list[ChatCompletionMessageParam] = [system_message]
+    for turn in kept:
+        flat.extend(turn)
+    return TrimResult(
+        messages=flat,
+        dropped_turns=dropped_turns,
+        shortened_tool_messages=shortened,
+        dropped_messages=dropped_messages,
+    )

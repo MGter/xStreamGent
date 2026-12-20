@@ -1,0 +1,251 @@
+"""会话：对话历史、Token 累计，以及 JSONL 持久化与恢复。
+
+每个会话是一个 JSONL 文件，一行一个事件：
+
+- {"type": "meta", ...}      会话元信息（第一行）
+- {"type": "message", ...}   一条对话消息（user / assistant / tool）
+- {"type": "usage", ...}     一次模型调用的 Token 用量
+
+只追加、不覆盖。加载时按顺序重放事件，就能恢复消息列表和累计用量。
+"""
+
+from __future__ import annotations
+
+import json  # 序列化/解析 JSONL 的每一行
+import os  # 读取 XDG_DATA_HOME
+import re  # 校验会话 id 的格式
+import secrets  # 生成随机的会话 id 后缀
+from dataclasses import dataclass, field  # 定义数据类
+from datetime import datetime  # 创建时间戳
+from pathlib import Path  # 文件路径
+from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
+
+from openai.types.chat import ChatCompletionMessageParam  # 消息的类型标注
+
+from gent.llm import TokenUsage  # Token 用量数据结构
+
+
+class SessionError(Exception):
+    """会话不存在、文件损坏或 id 不合法。"""
+
+
+# 会话 id 只允许字母、数字、下划线和连字符，防止被当作路径拼进文件路径
+SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def default_sessions_dir() -> Path:
+    """默认会话目录：$XDG_DATA_HOME/gent/sessions，未设置时用 ~/.local/share。"""
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")  # 取不到时返回 None
+    # 有 XDG_DATA_HOME 就用它，否则用 ~/.local/share
+    base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
+    return base / "gent" / "sessions"
+
+
+def _new_session_id() -> str:
+    """生成一个便于人读、又不重复的会话 id，例如 20261220-141530-a1b2c3。"""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")  # 本地时间，精确到秒
+    return f"{stamp}-{secrets.token_hex(3)}"  # 再加 6 位随机十六进制
+
+
+@dataclass
+class Session:
+    """一个会话：消息历史 + 累计用量 + 持久化位置。"""
+
+    id: str  # 会话 id，也是文件名主干
+    created_at: str  # 创建时间（ISO 格式字符串）
+    cwd: str  # 创建时的工作目录，仅用于展示
+    # 对话历史（不含 system）
+    messages: list[ChatCompletionMessageParam] = field(default_factory=list)
+    usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
+    # 负责落盘的仓库；None 表示只放内存（单元测试用）
+    store: SessionStore | None = field(default=None, repr=False, compare=False)
+    path: Path | None = field(default=None, repr=False, compare=False)  # 会话文件路径
+
+    def append_message(self, message: ChatCompletionMessageParam) -> None:
+        """追加一条消息到内存，并立即写入会话文件（如果有 store）。"""
+        self.messages.append(message)  # 内存里的历史
+        if self.store is not None:  # 没有 store 的会话（单元测试用）只留在内存
+            self.store.append_event(self.id, {"type": "message", "message": message})
+
+    def record_usage(self, usage: TokenUsage) -> None:
+        """累加一次模型调用的用量，并写入一条 usage 事件。"""
+        self.usage = self.usage + usage  # 使用 TokenUsage.__add__ 得到新对象
+        if self.store is not None:
+            self.store.append_event(
+                self.id,
+                {
+                    "type": "usage",
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "total_tokens": usage.total_tokens,
+                },
+            )
+
+
+@dataclass(frozen=True)
+class SessionSummary:
+    """会话列表用的一行摘要，不包含完整消息。"""
+
+    id: str
+    created_at: str
+    cwd: str
+    message_count: int
+    modified_at: float  # 会话文件的最后修改时间（Unix 时间戳），用于排序和 --continue
+
+
+class SessionStore:
+    """会话文件的读写入口。所有会话都放在同一个目录下。"""
+
+    def __init__(self, directory: Path | None = None) -> None:
+        # 不传目录就用默认目录；测试可以传临时目录
+        self.directory = directory if directory is not None else default_sessions_dir()
+
+    def path_for(self, session_id: str) -> Path:
+        """根据会话 id 算文件路径，并拒绝不合法的 id（防止路径穿越）。"""
+        if not SESSION_ID_PATTERN.fullmatch(session_id):
+            raise SessionError(f"会话 id 不合法：{session_id!r}")
+        return self.directory / f"{session_id}.jsonl"
+
+    def append_event(self, session_id: str, event: dict[str, Any]) -> None:
+        """把一个事件作为一行 JSON 追加到会话文件末尾。"""
+        path = self.path_for(session_id)
+        line = json.dumps(event, ensure_ascii=False)  # 中文不转义，方便直接看文件
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
+            # with 结束自动关闭；追加模式 "a" 不会覆盖已有内容
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError as exc:
+            raise SessionError(f"无法写入会话文件 {path}：{exc}") from exc
+
+    def create(self, cwd: Path) -> Session:
+        """创建一个新会话，写入 meta 行，返回 Session 对象。"""
+        try:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise SessionError(f"无法创建会话目录 {self.directory}：{exc}") from exc
+        session_id = _new_session_id()
+        while self.path_for(session_id).exists():  # 极小概率撞 id，重新生成
+            session_id = _new_session_id()
+        # 本地时区的 ISO 时间，带时区偏移
+        created_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        path = self.path_for(session_id)
+        session = Session(
+            id=session_id,
+            created_at=created_at,
+            cwd=str(cwd),
+            store=self,
+            path=path,
+        )
+        self.append_event(
+            session_id,
+            {
+                "type": "meta",
+                "version": 1,  # 文件格式版本，方便以后升级
+                "id": session_id,
+                "created_at": created_at,
+                "cwd": str(cwd),
+            },
+        )
+        return session
+
+    def list_sessions(self) -> list[SessionSummary]:
+        """列出所有能读取的会话，按最近使用时间倒序；损坏的文件跳过。"""
+        if not self.directory.is_dir():
+            return []
+        summaries: list[SessionSummary] = []
+        for path in self.directory.glob("*.jsonl"):
+            try:
+                session = self.load(path.stem)
+                modified_at = path.stat().st_mtime
+            except (SessionError, OSError):
+                continue  # 单个文件损坏不应该让整个列表失败
+            summaries.append(
+                SessionSummary(
+                    id=session.id,
+                    created_at=session.created_at,
+                    cwd=session.cwd,
+                    message_count=len(session.messages),
+                    modified_at=modified_at,
+                )
+            )
+        summaries.sort(key=lambda summary: summary.modified_at, reverse=True)
+        return summaries
+
+    def latest(self, cwd: Path | None = None) -> SessionSummary:
+        """找最近使用的会话；给了 cwd 就只找创建时工作目录相同的会话。"""
+        summaries = self.list_sessions()
+        if cwd is not None:
+            wanted = cwd.resolve()
+            summaries = [summary for summary in summaries if Path(summary.cwd).resolve() == wanted]
+        if not summaries:
+            where = f"（工作目录 {cwd}）" if cwd is not None else ""
+            raise SessionError(f"没有可恢复的会话{where}")
+        return summaries[0]
+
+    def load(self, session_id: str) -> Session:
+        """从 JSONL 文件恢复会话；文件不存在或内容损坏时抛 SessionError。"""
+        path = self.path_for(session_id)
+        if not path.is_file():
+            raise SessionError(f"会话不存在：{session_id}")
+
+        meta: dict[str, Any] | None = None  # 第一条 meta 事件
+        messages: list[ChatCompletionMessageParam] = []  # 重放出来的消息
+        usage = TokenUsage()  # 重放出来的累计用量
+
+        try:
+            with path.open("r", encoding="utf-8") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    line = raw_line.strip()
+                    if not line:  # 跳过空行
+                        continue
+                    try:
+                        event = json.loads(line)  # 一行 → 一个 dict
+                    except json.JSONDecodeError as exc:
+                        raise SessionError(
+                            f"会话文件损坏：{path} 第 {line_no} 行不是合法 JSON"
+                        ) from exc
+                    if not isinstance(event, dict) or "type" not in event:
+                        raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行缺少 type")
+                    kind = event.get("type")
+                    if kind == "meta":
+                        meta = event
+                    elif kind == "message":
+                        message = event.get("message")
+                        if not isinstance(message, dict) or "role" not in message:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行消息格式不对"
+                            )
+                        # 运行时就是 OpenAI 的消息字典，类型检查器需要 cast
+                        messages.append(cast(ChatCompletionMessageParam, message))
+                    elif kind == "usage":
+                        try:
+                            usage = usage + TokenUsage(
+                                prompt_tokens=int(event.get("prompt_tokens", 0)),
+                                completion_tokens=int(event.get("completion_tokens", 0)),
+                                total_tokens=int(event.get("total_tokens", 0)),
+                            )
+                        except (TypeError, ValueError) as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行用量格式不对"
+                            ) from exc
+                    # 其他未知事件类型留给未来版本，先忽略
+        except OSError as exc:
+            raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
+
+        if meta is None:
+            raise SessionError(f"会话文件缺少 meta 记录：{path}")
+        created_at = meta.get("created_at")
+        cwd = meta.get("cwd")
+        if not isinstance(created_at, str) or not isinstance(cwd, str):
+            raise SessionError(f"会话文件 meta 记录不完整：{path}")
+
+        return Session(
+            id=session_id,
+            created_at=created_at,
+            cwd=cwd,
+            messages=messages,
+            usage=usage,
+            store=self,
+            path=path,
+        )

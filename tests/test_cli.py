@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy  # 深拷贝请求消息
 import json  # 构造工具参数
+import os  # 调整会话文件修改时间，确保 --continue 选到预期的会话
+import re  # 从输出里提取会话 id
 from collections.abc import AsyncIterator  # 假 LLM 返回的事件流类型
 from pathlib import Path  # 临时工作目录类型
 from typing import Any  # monkeypatch 等“任意类型”
 
+import pytest  # 测试框架（autouse fixture）
 from click.testing import CliRunner  # 在测试里模拟执行 Click 命令并抓取输出
 from pydantic import SecretStr  # 构造测试配置
 
@@ -18,6 +21,7 @@ from gent.llm import (  # 流式事件与数据结构
     LLMError,
     StreamEvent,
     TextDelta,
+    TokenUsage,
     ToolCall,
     TurnComplete,
 )
@@ -30,6 +34,13 @@ def _settings() -> Settings:
         base_url="http://test.example/v1",
         model="test-model",
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sessions(monkeypatch: Any, tmp_path: Path) -> None:
+    """每个测试用独立的 XDG_DATA_HOME，会话文件写到临时目录，不碰真实用户目录。"""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
 
 
 class FakeLLM:
@@ -48,19 +59,29 @@ class FakeLLM:
         for event in self._turns.pop(0):  # 取出并弹出这一轮的预设事件
             yield event
 
+    async def aclose(self) -> None:
+        """假客户端不需要释放资源。"""
 
-def _final(*parts: str) -> list[StreamEvent]:
+
+def _final(*parts: str, usage: TokenUsage | None = None) -> list[StreamEvent]:
     """造一轮纯文本的最终回复（含多个流式片段）。"""
     text = "".join(parts)
     return [
         *[TextDelta(part) for part in parts],  # 每个片段一个文本事件
-        TurnComplete(AssistantTurn(content=text)),  # 最后是“本轮完成”
+        TurnComplete(AssistantTurn(content=text), usage=usage),  # 最后是“本轮完成”
     ]
 
 
 def _tool_turn(*calls: ToolCall) -> list[StreamEvent]:
     """造一轮只包含工具调用请求的回复。"""
     return [TurnComplete(AssistantTurn(content="", tool_calls=list(calls)))]
+
+
+def _session_id(output: str) -> str:
+    """从 CLI 输出里提取会话 id。"""
+    match = re.search(r"会话：([A-Za-z0-9_-]+)", output)
+    assert match is not None, output
+    return match.group(1)
 
 
 def test_streams_answer_to_stdout(monkeypatch: Any, tmp_path: Path) -> None:
@@ -72,11 +93,12 @@ def test_streams_answer_to_stdout(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
 
     result = CliRunner().invoke(
-        cli.main, ["--cwd", str(tmp_path), "用一句话", "介绍 TCP"]
+        cli.main, ["run", "--cwd", str(tmp_path), "用一句话", "介绍 TCP"]
     )
 
     assert result.exit_code == 0, result.output  # 成功退出；失败时打印输出便于排查
     assert "hello world" in result.output  # 多个片段被连续打印
+    assert "会话：" in result.output  # 单次执行也会创建会话并提示 id
     # 两个参数用空格拼成一句，并作为 user 消息发送
     assert fake.requests[0][-1] == {"role": "user", "content": "用一句话 介绍 TCP"}
 
@@ -93,12 +115,14 @@ def test_approved_write_file(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
 
     # input="y\n" 模拟用户在审批提示里敲 y 回车
-    result = CliRunner().invoke(cli.main, ["--cwd", str(tmp_path), "写文件"], input="y\n")
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "写文件"], input="y\n"
+    )
 
     assert result.exit_code == 0, result.output
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hi"
-    assert "[工具调用]" in result.output  # 展示了模型请求的工具调用
-    assert "[工具结果]" in result.output  # 展示了工具结果预览
+    assert "工具调用  write_file" in result.output  # 展示了模型请求的工具调用
+    assert "工具结果  已写入" in result.output  # 展示了工具结果预览
     assert "已经写好。" in result.output  # 最终回答被打印
     # 工具结果作为 tool 消息回传给了模型
     assert fake.requests[1][-1]["content"] == "已写入 a.txt（2 字符）"
@@ -115,7 +139,9 @@ def test_denied_write_file_is_not_executed(monkeypatch: Any, tmp_path: Path) -> 
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
 
-    result = CliRunner().invoke(cli.main, ["--cwd", str(tmp_path), "写文件"], input="n\n")
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "写文件"], input="n\n"
+    )
 
     assert result.exit_code == 0, result.output
     assert not (tmp_path / "denied.txt").exists()  # 没有执行写操作
@@ -138,7 +164,7 @@ def test_cwd_restricts_file_access(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
 
-    result = CliRunner().invoke(cli.main, ["--cwd", str(workspace), "读文件"])
+    result = CliRunner().invoke(cli.main, ["run", "--cwd", str(workspace), "读文件"])
 
     assert result.exit_code == 0, result.output
     tool_message = fake.requests[1][-1]
@@ -157,7 +183,7 @@ def test_config_error_is_reported(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(cli, "load_settings", fail)  # 替换配置加载函数
 
-    result = CliRunner().invoke(cli.main, ["hi"])
+    result = CliRunner().invoke(cli.main, ["run", "hi"])
 
     assert result.exit_code == 1
     assert "未配置 API key" in result.output
@@ -178,10 +204,13 @@ def test_llm_error_is_reported(monkeypatch: Any, tmp_path: Path) -> None:
             raise LLMError("API 请求失败（HTTP 500）：boom")  # 模拟请求失败
             yield TurnComplete(AssistantTurn(content=""))  # pragma: no cover
 
+        async def aclose(self) -> None:
+            """假客户端不需要释放资源。"""
+
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", FailingLLM)
 
-    result = CliRunner().invoke(cli.main, ["--cwd", str(tmp_path), "hi"])
+    result = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "hi"])
 
     assert result.exit_code == 1
     assert "HTTP 500" in result.output
@@ -195,9 +224,9 @@ def test_keyboard_interrupt_exits_130(monkeypatch: Any) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(cli, "load_settings", _settings)
-    monkeypatch.setattr(cli, "_run_task", interrupted)  # 替换真正的任务函数
+    monkeypatch.setattr(cli, "_run_agent_turn", interrupted)  # 替换真正的任务函数
 
-    result = CliRunner().invoke(cli.main, ["hi"])
+    result = CliRunner().invoke(cli.main, ["run", "hi"])
 
     assert result.exit_code == 130
     assert "已取消" in result.output
@@ -216,7 +245,7 @@ def test_read_only_denies_write_without_prompt(monkeypatch: Any, tmp_path: Path)
 
     result = CliRunner().invoke(
         cli.main,
-        ["--cwd", str(tmp_path), "--permission", "read-only", "写文件"],
+        ["run", "--cwd", str(tmp_path), "--permission", "read-only", "写文件"],
     )
 
     assert result.exit_code == 0, result.output
@@ -245,20 +274,336 @@ def test_danger_full_access_skips_approval_and_allows_outside_path(
     # 不提供任何输入：如果还会问审批，会因 EOF 被拒绝，文件不会写入
     result = CliRunner().invoke(
         cli.main,
-        ["--cwd", str(workspace), "--permission", "danger-full-access", "写文件"],
+        ["run", "--cwd", str(workspace), "--permission", "danger-full-access", "写文件"],
     )
 
     assert result.exit_code == 0, result.output
     assert (tmp_path / "outside.txt").read_text(encoding="utf-8") == "x"
-    assert "[权限] danger-full-access" in result.output  # 有明确的危险提示
+    assert "权限  danger-full-access" in result.output  # 有明确的危险提示
     assert "允许执行 write_file？" not in result.output  # 没有弹出审批提示
 
 
 def test_help_lists_permission_options() -> None:
-    """--help 里能看到权限选项和三个预设名。"""
-    result = CliRunner().invoke(cli.main, ["--help"])
+    """组帮助列出子命令；run --help 里能看到权限选项和三个预设名。"""
+    group_help = CliRunner().invoke(cli.main, ["--help"])
+    assert group_help.exit_code == 0
+    for name in ("chat", "run", "resume", "sessions"):
+        assert name in group_help.output
+
+    result = CliRunner().invoke(cli.main, ["run", "--help"])
 
     assert result.exit_code == 0
     assert "--permission" in result.output
+    assert "--session" in result.output
+    assert "--resume" in result.output
+    assert "--continue" in result.output
     for name in ("read-only", "workspace-write", "danger-full-access"):
         assert name in result.output
+
+
+def test_usage_is_printed(monkeypatch: Any, tmp_path: Path) -> None:
+    """单次执行会打印本次和累计 Token 用量。"""
+    usage = TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    fake = FakeLLM([_final("hi", usage=usage)])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    result = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "hi"])
+
+    assert result.exit_code == 0, result.output
+    expected = (
+        "用量  本次 输入 10 / 输出 5 / 合计 15；"
+        "累计 输入 10 / 输出 5 / 合计 15"
+    )
+    assert expected in result.output
+
+
+def test_one_shot_session_can_be_resumed(monkeypatch: Any, tmp_path: Path) -> None:
+    """单次执行打印会话 id；带上 --session 再执行能看到之前的问答。"""
+    first_fake = FakeLLM([_final("第一次回答")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
+
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "第一次问题"])
+    assert first.exit_code == 0, first.output
+    match = re.search(r"会话：([A-Za-z0-9_-]+)（用 gent resume", first.output)
+    assert match is not None, first.output
+    session_id = match.group(1)
+
+    second_fake = FakeLLM([_final("第二次回答")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: second_fake)
+    second = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "--resume", session_id, "第二次问题"]
+    )
+
+    assert second.exit_code == 0, second.output
+    assert "第二次回答" in second.output
+    # 第二次请求的开头是 system，然后是恢复出来的第一轮问答，最后是本次问题
+    sent = second_fake.requests[0]
+    assert [message["role"] for message in sent] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert sent[1]["content"] == "第一次问题"
+    assert sent[2]["content"] == "第一次回答"
+    assert sent[3]["content"] == "第二次问题"
+
+
+def test_missing_session_is_reported(monkeypatch: Any, tmp_path: Path) -> None:
+    """--session 指向不存在的会话时，给出错误并以 1 退出。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "--session", "no-such-session", "hi"]
+    )
+
+    assert result.exit_code == 1
+    assert "会话不存在" in result.output
+
+
+def test_chat_mode_multiple_turns(monkeypatch: Any, tmp_path: Path) -> None:
+    """gent chat：连续两轮对话共用同一个会话，第二轮能看到第一轮。"""
+    fake = FakeLLM([_final("pong"), _final("second")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    lines = iter(["hi", "again", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "pong" in result.output
+    assert "second" in result.output
+    assert "会话：" in result.output
+    # 第二轮请求包含第一轮的 user/assistant
+    assert [message["role"] for message in fake.requests[1]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert fake.requests[1][1]["content"] == "hi"
+    assert fake.requests[1][2]["content"] == "pong"
+    assert fake.requests[1][3]["content"] == "again"
+
+
+def test_chat_slash_commands(monkeypatch: Any, tmp_path: Path) -> None:
+    """/tools 显示工具和当前权限下的处理方式，/session 显示会话信息。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    lines = iter(["/tools", "/session", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+
+    result = CliRunner().invoke(
+        cli.main, ["chat", "--cwd", str(tmp_path), "--permission", "read-only"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "read_file [允许]" in result.output
+    assert "write_file [拒绝]" in result.output
+    assert "run_command [拒绝]" in result.output
+    assert "消息数：0" in result.output
+    assert "恢复命令：gent resume" in result.output
+    assert "当前权限模式：read-only" in result.output
+
+
+def test_chat_clear_starts_new_session(monkeypatch: Any, tmp_path: Path) -> None:
+    """/clear 创建新的会话 id，旧会话文件仍保留。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    lines = iter(["/session", "/clear", "/session", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "已开始新会话" in result.output
+    ids = re.findall(r"会话：([A-Za-z0-9_-]+)", result.output)
+    assert len(set(ids)) >= 2  # 至少出现了两个不同的会话 id
+
+
+def test_chat_recovers_from_llm_error(monkeypatch: Any, tmp_path: Path) -> None:
+    """chat 里一次请求失败只打印错误，不退出聊天循环。"""
+    fake = FakeLLM([_final("after-error")])
+    calls = {"count": 0}
+
+    def make_llm(settings: Settings) -> Any:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            class Failing:
+                async def stream_turn(
+                    self, messages: list[Any], tools: list[Any] | None = None
+                ) -> AsyncIterator[StreamEvent]:
+                    raise LLMError("API 请求失败（HTTP 500）：boom")
+                    yield TurnComplete(AssistantTurn(content=""))  # pragma: no cover
+
+                async def aclose(self) -> None:
+                    pass
+
+            return Failing()
+        return fake
+
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", make_llm)
+    lines = iter(["hi", "again", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "HTTP 500" in result.output
+    assert "after-error" in result.output
+
+
+def test_chat_resumes_existing_session(monkeypatch: Any, tmp_path: Path) -> None:
+    """gent --session <id> chat：恢复单次任务留下的会话，提问能带上旧历史。"""
+    first_fake = FakeLLM([_final("第一次回答")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "第一次问题"])
+    assert first.exit_code == 0, first.output
+    match = re.search(r"会话：([A-Za-z0-9_-]+)（用 gent resume", first.output)
+    assert match is not None, first.output
+    session_id = match.group(1)
+
+    fake = FakeLLM([_final("继续回答")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    lines = iter(["接着问", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+
+    result = CliRunner().invoke(
+        cli.main, ["resume", "--cwd", str(tmp_path), session_id]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "已恢复会话" in result.output
+    assert "继续回答" in result.output
+    sent = fake.requests[0]
+    assert [message["role"] for message in sent] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert sent[2]["content"] == "第一次回答"
+    assert sent[3]["content"] == "接着问"
+
+
+def test_sessions_lists_sessions(monkeypatch: Any, tmp_path: Path) -> None:
+    """gent sessions 列出会话 id、消息数和工作目录。"""
+    fake = FakeLLM([_final("one"), _final("two")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "q1"])
+    second = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "q2"])
+    ids = [
+        _session_id(result.output)
+        for result in (first, second)
+        if result.exit_code == 0
+    ]
+    assert len(ids) == 2, (first.output, second.output)
+
+    result = CliRunner().invoke(cli.main, ["sessions"])
+
+    assert result.exit_code == 0, result.output
+    for session_id in ids:
+        assert session_id in result.output
+    assert "2 条消息" in result.output
+    assert str(tmp_path) in result.output
+
+
+def test_sessions_without_sessions(monkeypatch: Any) -> None:
+    """没有任何会话时，gent sessions 给出明确提示而不是报错。"""
+    result = CliRunner().invoke(cli.main, ["sessions"])
+
+    assert result.exit_code == 0, result.output
+    assert "还没有会话" in result.output
+
+
+def test_chat_continue_uses_latest_session_in_cwd(monkeypatch: Any, tmp_path: Path) -> None:
+    """gent chat -c 恢复当前工作目录最近使用的会话，不受其他目录会话影响。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    fake = FakeLLM([_final("one"), _final("two"), _final("other")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "q1"])
+    second = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "q2"])
+    first_id = _session_id(first.output)
+    second_id = _session_id(second.output)
+    # 把第一个会话的文件时间调旧，保证“最近使用”确定是第二个（不依赖时钟粒度）
+    sessions_dir = tmp_path / "xdg-data" / "gent" / "sessions"
+    os.utime(sessions_dir / f"{first_id}.jsonl", (1_000_000, 1_000_000))
+
+    other = tmp_path / "other"
+    other.mkdir()
+    CliRunner().invoke(cli.main, ["run", "--cwd", str(other), "other question"])
+
+    lines = iter(["/session", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path), "-c"])
+
+    assert result.exit_code == 0, result.output
+    assert f"已恢复会话：{second_id}" in result.output
+
+
+def test_continue_without_sessions_is_reported(monkeypatch: Any, tmp_path: Path) -> None:
+    """工作目录下没有会话时，-c 给出错误并以 1 退出。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path), "-c"])
+
+    assert result.exit_code == 1
+    assert "没有可恢复的会话" in result.output
+
+
+def test_session_selectors_are_mutually_exclusive(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """--session / --resume / --continue 同时给多个时报用法错误。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+
+    both_ids = CliRunner().invoke(
+        cli.main, ["chat", "--cwd", str(tmp_path), "--session", "a", "--resume", "b"]
+    )
+    assert both_ids.exit_code == 2
+    assert "只能选一个" in both_ids.output
+
+    with_continue = CliRunner().invoke(
+        cli.main, ["chat", "--cwd", str(tmp_path), "--session", "a", "-c"]
+    )
+    assert with_continue.exit_code == 2
+    assert "不能和" in with_continue.output
+
+
+def test_run_continue_uses_latest_session(monkeypatch: Any, tmp_path: Path) -> None:
+    """gent run -c "问题" 在最近会话里续问一次。"""
+    first_fake = FakeLLM([_final("第一次回答")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "第一次问题"])
+    assert first.exit_code == 0, first.output
+
+    second_fake = FakeLLM([_final("第二次回答")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: second_fake)
+    second = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "-c", "第二次问题"])
+
+    assert second.exit_code == 0, second.output
+    assert "已恢复会话" in second.output
+    assert "第二次回答" in second.output
+    sent = second_fake.requests[0]
+    assert [message["role"] for message in sent] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert sent[1]["content"] == "第一次问题"
+    assert sent[3]["content"] == "第二次问题"
+
+
+def test_input_history_path_uses_xdg_state(monkeypatch: Any, tmp_path: Path) -> None:
+    """输入历史放在 $XDG_STATE_HOME/gent/history；非终端环境中不启用。"""
+    expected = tmp_path / "xdg-state" / "gent" / "history"
+    assert cli._input_history_path() == expected
+    assert cli._load_input_history() is None

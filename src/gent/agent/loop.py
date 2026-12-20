@@ -7,16 +7,20 @@ from collections.abc import Callable  # 回调函数的类型标注
 # 消息和工具参数在 OpenAI SDK 里的类型
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
+from gent.agent.context import build_request_messages  # 上下文预算裁剪
 from gent.agent.permissions import (  # 权限预设与单次调用的处理决定
     PermissionDecision,
     PermissionMode,
     decide_permission,
 )
+from gent.agent.session import Session  # 会话：历史、用量、持久化
 from gent.agent.tools import ToolError, ToolRegistry  # 工具注册表与工具错误
+from gent.config import DEFAULT_MAX_CONTEXT_TOKENS  # 默认上下文预算
 from gent.llm import (  # 模型客户端和流式事件类型
     LLM,
     AssistantTurn,
     TextDelta,
+    TokenUsage,
     ToolCall,
     TurnComplete,
 )
@@ -30,6 +34,10 @@ OnText = Callable[[str], None]
 OnToolCall = Callable[[ToolCall], None]
 # 工具执行结束时的回调（用于展示结果）
 OnToolResult = Callable[[ToolCall, str], None]
+# 用量回调：参数是“本次调用的用量”和“会话累计用量”
+OnUsage = Callable[[TokenUsage, TokenUsage], None]
+# 通知回调：打印上下文裁剪等提示信息
+OnNotice = Callable[[str], None]
 
 
 def _ignore_text(text: str) -> None:
@@ -42,6 +50,14 @@ def _ignore_tool_call(call: ToolCall) -> None:
 
 def _ignore_tool_result(call: ToolCall, result: str) -> None:
     """默认的工具结果回调：什么都不做。"""
+
+
+def _ignore_usage(turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
+    """默认的用量回调：什么都不做。"""
+
+
+def _ignore_notice(message: str) -> None:
+    """默认的通知回调：什么都不做。"""
 
 
 class AgentError(RuntimeError):
@@ -76,9 +92,9 @@ class Agent:
 
     每一轮：
     1. 把当前 messages 发给模型，流式接收文本和工具调用请求；
-    2. 把 assistant 回复追加进 messages；
+    2. 把 assistant 回复追加进会话历史；
     3. 如果没有工具调用，说明模型给出了最终回答，循环结束；
-    4. 否则逐个执行工具，把结果作为 tool 消息追加进 messages，进入下一轮。
+    4. 否则逐个执行工具，把结果作为 tool 消息追加进历史，进入下一轮。
     """
 
     def __init__(
@@ -89,9 +105,12 @@ class Agent:
         approve: ApprovalCallback,  # 审批回调：是否允许执行某个工具
         permission_mode: PermissionMode = PermissionMode.WORKSPACE_WRITE,  # 权限预设
         max_turns: int = 20,  # 最多调用模型多少轮，防止无限循环
+        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算 Token）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
+        on_usage: OnUsage = _ignore_usage,  # Token 用量回调
+        on_notice: OnNotice = _ignore_notice,  # 提示信息回调
     ) -> None:
         # 开头的 * 表示后面的参数都必须按名字传（如 Agent(llm=..., registry=...)）
         self._llm = llm
@@ -99,24 +118,56 @@ class Agent:
         self._approve = approve
         self._permission_mode = permission_mode
         self._max_turns = max_turns
+        self._max_context_tokens = max_context_tokens
         self._on_text = on_text
         self._on_tool_call = on_tool_call
         self._on_tool_result = on_tool_result
+        self._on_usage = on_usage
+        self._on_notice = on_notice
 
-    async def run(self, question: str) -> str:
-        """运行完整任务，返回模型的最终文本回答。"""
-        # messages 是发给模型的完整对话历史，每轮都会变长
-        messages: list[ChatCompletionMessageParam] = [
-            # 告诉模型它是谁、能用什么工具，以及当前权限模式允许做什么
-            {"role": "system", "content": build_system_prompt(self._permission_mode)},
-            {"role": "user", "content": question},  # 用户这次的任务
-        ]
+    async def run(self, session: Session, question: str) -> str:
+        """在会话里运行一个用户任务，返回模型的最终文本回答。"""
+        # 系统提示词不存进会话文件：每次运行按当前权限模式重新生成
+        system_prompt = build_system_prompt(self._permission_mode)
+        # 把用户这次的问题记入会话历史（同时落盘）
+        session.append_message({"role": "user", "content": question})
+
         tools: list[ChatCompletionToolParam] = self._registry.schemas()  # 工具描述，发给模型
+        notified_trim = False  # 上下文裁剪提示只打印一次
+        notified_usage_missing = False  # 用量缺失提示只打印一次
 
         # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
         for _ in range(self._max_turns):
-            turn = await self._collect_turn(messages, tools)  # 请求模型并收齐这一轮结果
-            messages.append(assistant_message(turn))  # 把模型回复记入对话历史
+            # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
+            trimmed = build_request_messages(
+                system_prompt, session.messages, self._max_context_tokens
+            )
+            if (
+                trimmed.dropped_turns
+                or trimmed.shortened_tool_messages
+                or trimmed.dropped_messages
+            ) and not notified_trim:
+                self._on_notice(
+                    "上下文接近预算：省略了 "
+                    f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
+                    f"{trimmed.shortened_tool_messages} 条工具输出，丢弃了 "
+                    f"{trimmed.dropped_messages} 条较早消息。"
+                )
+                notified_trim = True
+
+            # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量）
+            turn, usage = await self._collect_turn(trimmed.messages, tools)
+
+            if usage is not None:
+                session.record_usage(usage)  # 累加到会话并写入 usage 事件
+                self._on_usage(usage, session.usage)  # 打印本轮/累计用量
+            elif not notified_usage_missing:
+                # 服务端没有返回用量时只提示一次，不猜数字
+                self._on_notice("服务端没有返回 Token 用量。")
+                notified_usage_missing = True
+
+            # 把模型回复记入会话历史（同时落盘）
+            session.append_message(assistant_message(turn))
 
             if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
                 return turn.content  # 结束循环，把最终文本交给调用方
@@ -127,7 +178,7 @@ class Agent:
                 result = await self._execute_tool(call)  # 审批 + 执行，返回文本结果或错误
                 self._on_tool_result(call, result)  # 展示结果
                 # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-                messages.append(
+                session.append_message(
                     {"role": "tool", "tool_call_id": call.id, "content": result}
                 )
 
@@ -138,18 +189,18 @@ class Agent:
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam],
-    ) -> AssistantTurn:
-        """请求一轮模型回复：文本边收边通过回调输出，最后返回拼装好的回复。"""
-        complete: AssistantTurn | None = None  # 保存最终结果
+    ) -> tuple[AssistantTurn, TokenUsage | None]:
+        """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
+        complete: TurnComplete | None = None  # 保存最终事件
         # stream_turn 产出两种事件：文本增量、轮次完成
         async for event in self._llm.stream_turn(messages, tools=tools):
             if isinstance(event, TextDelta):  # 文本增量
                 self._on_text(event.text)  # 交给回调立即打印
             elif isinstance(event, TurnComplete):  # 这一轮结束
-                complete = event.turn
+                complete = event
         if complete is None:  # 正常不应发生：流结束却没有完整结果
             raise AgentError("模型响应意外结束：没有收到完整结果")
-        return complete
+        return complete.turn, complete.usage
 
     async def _execute_tool(self, call: ToolCall) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""

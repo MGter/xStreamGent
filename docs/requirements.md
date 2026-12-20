@@ -1,0 +1,28 @@
+# 需求记录
+
+本文件记录用户在对话中提出的需求，保证每个需求都有可追溯的落点。
+
+## 记录约定
+
+1. 用户每提出一个需求（包括功能、交互体验、输出格式和工程流程要求），就在下方台账追加一条 `R-xxxx`。
+2. 每条写清日期、需求要点、状态和落点：相关决策/设计文档、代码、测试。
+3. 不删除旧条目；需求变更时追加新条目，并注明取代了哪一条。
+4. 较大的设计取舍另写 `docs/decisions/NNNN-*.md`，尚未实现的设计写 `docs/designs/`；本台账只做索引，不重复完整论证。
+5. 实现完成后把状态改为“已完成”，并补上验证方式和测试位置。
+
+## 需求台账
+
+| 编号 | 日期 | 需求 | 状态 | 落点 |
+|---|---|---|---|---|
+| R-0001 | 2026-12-20 | 终端输出参考 Hermes 做排版，能一眼看出每段内容是谁输出的 | 已完成 | [0006](decisions/0006-terminal-rendering.md)、`src/gent/render.py`、`tests/test_render.py`、`tests/test_cli.py` |
+| R-0002 | 2026-12-20 | 用户所有对话中的需求都要记录到 `docs/` 或设计文档里 | 持续执行 | 本文件的记录约定；后续每个需求逐条追加 |
+
+## 历史决策索引
+
+- [0001 M0 技术选型](decisions/0001-m0-choices.md)
+- [0002 M1 工具与 Agent 循环](decisions/0002-m1-tools-and-agent-loop.md)
+- [0003 权限预设](decisions/0003-permission-presets.md)
+- [0004 M2 会话与 chat](decisions/0004-m2-session-and-chat.md)
+- [0005 CLI 模式](decisions/0005-cli-modes.md)
+- [0006 终端排版](decisions/0006-terminal-rendering.md)
+- [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

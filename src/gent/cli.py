@@ -1,144 +1,471 @@
-"""命令行入口：单轮任务 + 工具调用循环 + 终端审批。"""
+"""命令行入口：子命令 chat / run / resume / sessions，以及流式输出与工具循环。"""
 
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
-import sys  # 用来指定进程退出码
+import os  # 读取 XDG_STATE_HOME（输入历史文件）
+import sys  # 用来指定进程退出码、判断是否为终端
 from pathlib import Path  # 工作目录路径类型
+from typing import Any  # readline 模块等“任意类型”
 
-import click  # 命令行参数解析、帮助信息、y/n 确认、错误提示
+import click  # 命令行参数解析、子命令、错误提示
 from rich.console import Console  # 终端输出（这里主要用来安全地打印文本）
 
-from gent.agent.approval import format_tool_call, terminal_approval  # 工具展示与审批
+from gent.agent.approval import terminal_approval  # 工具调用的终端审批
 from gent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
-from gent.agent.permissions import (  # 权限预设
+from gent.agent.permissions import (  # 权限预设与单次调用的处理决定
+    PermissionDecision,
     PermissionMode,
     confines_to_workspace,
+    decide_permission,
 )
-from gent.agent.tools import build_default_registry  # 内置工具注册表
+from gent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
+from gent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
 from gent.config import ConfigError, Settings, load_settings  # 配置加载
-from gent.llm import LLM, LLMError, ToolCall  # 模型客户端、错误类型、工具调用结构
+from gent.llm import LLM, LLMError  # 模型客户端与请求错误
+from gent.render import USER_PROMPT, TerminalRenderer  # 终端输出的角色化排版
 
 
-class _ConsolePrinter:
-    """把模型文本和工具事件打印到终端，并保证换行位置整齐。"""
-
-    def __init__(self, console: Console) -> None:
-        self._console = console
-        self._at_line_start = True  # 当前是否位于一行的开头
-
-    def text(self, chunk: str) -> None:
-        """打印一段流式文本，不额外换行。"""
-        # end="" 表示片段直接接在后面；markup=False 不解析方括号样式
-        self._console.print(chunk, end="", highlight=False, markup=False)
-        # 记录打印后是否还在行中间（片段以换行结尾才算行首）
-        self._at_line_start = chunk.endswith("\n")
-
-    def _print_line(self, message: str) -> None:
-        """另起一行打印一条提示。"""
-        if not self._at_line_start:  # 上一段流式文本还没换行
-            self._console.print()  # 先补一个换行
-        self._console.print(message, highlight=False, markup=False)
-        self._at_line_start = True  # 打印完整一行后一定处于行首
-
-    def tool_call(self, call: ToolCall) -> None:
-        """展示模型请求的工具调用。"""
-        self._print_line(f"[工具调用] {format_tool_call(call)}")
-
-    def tool_result(self, call: ToolCall, result: str) -> None:
-        """展示工具结果的前 300 个字符（完整结果仍会发给模型）。"""
-        preview = result if len(result) <= 300 else result[:300] + "…（后续省略）"
-        self._print_line(f"[工具结果] {preview}")
-
-    def finish(self) -> None:
-        """结束时确保光标位于行首。"""
-        if not self._at_line_start:
-            self._console.print()
-            self._at_line_start = True
-
-
-async def _run_task(
+async def _run_agent_turn(
     settings: Settings,
     question: str,
-    root: Path,
+    registry: ToolRegistry,
     permission_mode: PermissionMode,
-    console: Console,
+    session: Session,
+    printer: TerminalRenderer,
 ) -> None:
-    """组装 Agent 并运行一次任务。"""
-    printer = _ConsolePrinter(console)  # 统一管理终端输出
-
-    # 危险模式要明确提醒：审批被跳过，路径限制也放开了
-    if permission_mode is PermissionMode.DANGER_FULL_ACCESS:
-        console.print(
-            "[权限] danger-full-access：已跳过所有审批，工具可以访问工作目录外的路径。",
-            highlight=False,
-        )
-
-    # 三个内置工具；只有危险模式允许文件工具访问工作目录之外
-    registry = build_default_registry(
-        root, confine_to_root=confines_to_workspace(permission_mode)
-    )
-    llm = LLM(settings)  # 真正的模型客户端
+    """运行一次用户提问（一个 Agent 回合），共用传入的会话。"""
+    llm = LLM(settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
     agent = Agent(
         llm=llm,
         registry=registry,
         approve=terminal_approval(),  # 写文件/执行命令时在终端问 y/n
         permission_mode=permission_mode,  # 这次任务使用的权限预设
+        max_context_tokens=settings.max_context_tokens,  # 上下文预算
         on_text=printer.text,  # 模型文本 → 直接打印
         on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
+        on_usage=printer.usage,  # Token 用量 → 打印本次/累计
+        on_notice=printer.notice,  # 上下文裁剪等提示
     )
     try:
-        await agent.run(question)  # 跑完整个多轮循环，直到模型给出最终回答
+        await agent.run(session, question)  # 跑完整的多轮循环
     finally:
         printer.finish()  # 出错或被取消时也把行尾收好
+        await llm.aclose()  # 关闭 HTTP 客户端，释放连接
 
 
-# 把函数变成命令行命令；-h 和 --help 都能显示帮助
-@click.command(context_settings={"help_option_names": ["-h", "--help"]})
-# 声明参数 prompt；nargs=-1 表示把用户输入的所有词收集成一个元组
-@click.argument("prompt", nargs=-1, required=True)
-# 可选参数 --cwd：必须已存在的目录；resolve_path=True 会转成绝对路径
-@click.option(
-    "--cwd",
-    type=click.Path(exists=True, file_okay=False, dir_okay=True, path_type=Path, resolve_path=True),
-    default=".",
-    show_default=True,
-    help="工作目录；默认情况下工具只能访问该目录内的文件（danger-full-access 除外）。",
-)
-@click.option(
-    "--permission",
-    type=click.Choice([mode.value for mode in PermissionMode]),
-    default=PermissionMode.WORKSPACE_WRITE.value,
-    show_default=True,
-    help=(
-        "权限预设：read-only 只读；workspace-write 写/执行需确认；"
-        "danger-full-access 跳过审批并放开路径限制。"
-    ),
-)
-def main(prompt: tuple[str, ...], cwd: Path, permission: str) -> None:
-    """向模型提问并流式输出回答；模型可以调用工具完成任务。"""
-    question = " ".join(prompt).strip()  # 多个词用空格拼成一句，并去掉首尾空白
-    if not question:  # 用户只输入了空白字符
-        raise click.UsageError("问题不能为空")  # Click 会打印用法并以错误码退出
-    permission_mode = PermissionMode(permission)  # 命令行字符串 → 枚举值
-
-    # 创建终端打印器；soft_wrap=True 表示超长行不强制折行
-    console = Console(markup=False, highlight=False, soft_wrap=True)
-
+def _load_settings() -> Settings:
+    """读取配置；失败时转成 Click 的错误（退出码 1）。"""
     try:
-        settings = load_settings()  # 读取环境变量或配置文件
-    except ConfigError as exc:  # 配置缺失或格式错误
-        # 交给 Click 统一打印 “Error: ...”，退出码为 1
+        return load_settings()
+    except ConfigError as exc:
         raise click.ClickException(str(exc)) from exc
 
+
+def _select_session(
+    store: SessionStore,
+    root: Path,
+    *,
+    session_id: str | None = None,
+    resume_id: str | None = None,
+    continue_latest: bool = False,
+) -> Session:
+    """按 --session / --resume / --continue 选择会话；都没给就新建。"""
+    if session_id is not None and resume_id is not None:
+        raise click.UsageError("--session 和 --resume 只能选一个")
+    target = session_id if session_id is not None else resume_id
+    if continue_latest and target is not None:
+        raise click.UsageError("--continue 不能和 --session/--resume 同时使用")
     try:
-        # asyncio.run 创建事件循环并运行异步函数，直到它完成
-        asyncio.run(_run_task(settings, question, cwd, permission_mode, console))
+        if target is not None:
+            return store.load(target)  # 从 JSONL 重放历史
+        if continue_latest:
+            return store.load(store.latest(root).id)  # 当前目录最近使用的会话
+        return store.create(root)  # 新建并写入 meta 行
+    except SessionError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _announce_session(
+    session: Session, renderer: TerminalRenderer, *, resumed: bool
+) -> None:
+    """启动时显示会话 id；恢复时附带消息数。"""
+    if resumed:
+        renderer.info(
+            f"已恢复会话：{session.id}（{len(session.messages)} 条消息）"
+        )
+    else:
+        renderer.info(f"会话：{session.id}")
+
+
+def _print_permission_warning(
+    permission_mode: PermissionMode, renderer: TerminalRenderer
+) -> None:
+    """危险权限模式要在启动时明确提醒。"""
+    if permission_mode is PermissionMode.DANGER_FULL_ACCESS:
+        renderer.warning(
+            "danger-full-access：已跳过所有审批，工具可以访问工作目录外的路径。"
+        )
+
+
+def _input_prompt() -> str:
+    """交互输入的提示符；终端里用青色，管道和 NO_COLOR 下保持纯文本。"""
+    if (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and os.environ.get("NO_COLOR") is None
+        and os.environ.get("TERM") != "dumb"
+    ):
+        return f"\033[1;36m{USER_PROMPT}\033[0m"
+    return USER_PROMPT
+
+
+def _read_line() -> str:
+    """读取一行聊天输入；单独成函数，测试时可以替换掉。"""
+    return input(_input_prompt())
+
+
+def _input_history_path() -> Path:
+    """readline 历史文件：$XDG_STATE_HOME/gent/history，未设置时用 ~/.local/state。"""
+    xdg_state_home = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg_state_home) if xdg_state_home else Path.home() / ".local" / "state"
+    return base / "gent" / "history"
+
+
+def _load_input_history() -> Any | None:
+    """在真正的终端里启用 readline 输入历史；非终端或平台不支持时返回 None。"""
+    if not sys.stdin.isatty():
+        return None  # 管道 / 测试环境不需要行编辑，也不碰用户的历史文件
+    try:
+        import readline
+    except ImportError:
+        return None
+    try:
+        path = _input_history_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        readline.read_history_file(path)
+    except OSError:
+        pass  # 第一次运行还没有历史文件，忽略即可
+    readline.set_history_length(1000)
+    return readline
+
+
+def _save_input_history(readline_module: Any | None) -> None:
+    """退出聊天时把本次输入历史写回文件。"""
+    if readline_module is None:
+        return
+    try:
+        path = _input_history_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        readline_module.write_history_file(path)
+    except OSError:
+        pass
+
+
+def _handle_slash_command(
+    command: str,
+    *,
+    session: Session,
+    store: SessionStore,
+    root: Path,
+    registry: ToolRegistry,
+    permission_mode: PermissionMode,
+    renderer: TerminalRenderer,
+) -> tuple[Session, bool]:
+    """处理 /tools、/session、/clear、/exit 等命令，返回 (会话, 是否继续)。"""
+    name = command.split(maxsplit=1)[0]  # 取命令名，例如 /tools
+
+    if name == "/exit":
+        return session, False  # 结束聊天循环
+
+    if name == "/help":
+        renderer.info(
+            "命令：/tools 列出工具；/session 查看当前会话；/clear 开始新会话；/exit 退出。"
+        )
+        return session, True
+
+    if name == "/tools":
+        labels = {
+            PermissionDecision.ALLOW: "允许",
+            PermissionDecision.ASK: "需确认",
+            PermissionDecision.DENY: "拒绝",
+        }
+        renderer.info(f"当前权限模式：{permission_mode.value}")
+        for tool in registry.list_tools():
+            decision = decide_permission(
+                permission_mode, requires_approval=tool.requires_approval
+            )
+            renderer.info(
+                f"  - {tool.name} [{labels[decision]}]：{tool.description}"
+            )
+        return session, True
+
+    if name == "/session":
+        renderer.info(f"会话：{session.id}")
+        renderer.info(
+            f"文件：{session.path if session.path is not None else '（未持久化）'}"
+        )
+        renderer.info(f"创建时间：{session.created_at}")
+        renderer.info(f"消息数：{len(session.messages)}")
+        renderer.info(
+            f"Token 累计：输入 {session.usage.prompt_tokens}"
+            f" / 输出 {session.usage.completion_tokens}"
+            f" / 合计 {session.usage.total_tokens}"
+        )
+        renderer.info(f"创建时工作目录：{session.cwd}")
+        renderer.info(f"当前权限模式：{permission_mode.value}")
+        renderer.info(f"恢复命令：gent resume {session.id}")
+        return session, True
+
+    if name == "/clear":
+        new_session = store.create(root)  # 旧会话文件保留在磁盘上
+        renderer.info(f"已开始新会话：{new_session.id}")
+        return new_session, True
+
+    renderer.info(f"未知命令：{name}；输入 /help 查看可用命令。")
+    return session, True
+
+
+def _chat_loop(
+    settings: Settings,
+    root: Path,
+    permission_mode: PermissionMode,
+    registry: ToolRegistry,
+    store: SessionStore,
+    session: Session,
+    renderer: TerminalRenderer,
+) -> None:
+    """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
+    readline_module = _load_input_history()
+    try:
+        while True:
+            try:
+                line = _read_line()  # 阻塞等待用户输入
+            except EOFError:  # Ctrl-D：标准输入结束
+                renderer.info("已退出。")
+                return
+            except KeyboardInterrupt:  # Ctrl-C：直接退出聊天
+                renderer.info("已退出。")
+                return
+
+            text = line.strip()
+            if not text:  # 空行忽略
+                continue
+
+            if text.startswith("/"):  # 斜杠命令不发给模型
+                session, keep_going = _handle_slash_command(
+                    text,
+                    session=session,
+                    store=store,
+                    root=root,
+                    registry=registry,
+                    permission_mode=permission_mode,
+                    renderer=renderer,
+                )
+                if not keep_going:
+                    return
+                continue
+
+            # 一轮对话：每次 asyncio.run 使用新的事件循环和新的 LLM 客户端
+            try:
+                asyncio.run(
+                    _run_agent_turn(
+                        settings, text, registry, permission_mode, session, renderer
+                    )
+                )
+            except LLMError as exc:  # 模型请求失败：打印错误，聊天继续
+                renderer.error(f"错误：{exc}")
+            except AgentError as exc:  # 达到最大轮数等循环错误
+                renderer.error(f"错误：{exc}")
+            except KeyboardInterrupt:  # 本轮执行中按 Ctrl-C：取消本轮，回到输入提示
+                renderer.info("已取消本轮。", style="yellow")
+    finally:
+        _save_input_history(readline_module)  # /exit、Ctrl-D、异常退出都保存历史
+
+
+def _start_chat(
+    settings: Settings,
+    cwd: Path,
+    permission_mode: PermissionMode,
+    store: SessionStore,
+    session: Session,
+    console: Console,
+    *,
+    resumed: bool,
+) -> None:
+    """打印会话信息并进入交互循环；chat / resume 共用。"""
+    renderer = TerminalRenderer(console)
+    _print_permission_warning(permission_mode, renderer)
+    _announce_session(session, renderer, resumed=resumed)
+    renderer.info("输入 /help 查看命令，/exit 退出。")
+    registry = build_default_registry(
+        cwd, confine_to_root=confines_to_workspace(permission_mode)
+    )
+    _chat_loop(settings, cwd, permission_mode, registry, store, session, renderer)
+
+
+def _common_options(func: Any) -> Any:
+    """给子命令加上公共的 --cwd / --permission 选项。"""
+    func = click.option(
+        "--permission",
+        type=click.Choice([mode.value for mode in PermissionMode]),
+        default=PermissionMode.WORKSPACE_WRITE.value,
+        show_default=True,
+        help=(
+            "权限预设：read-only 只读；workspace-write 写/执行需确认；"
+            "danger-full-access 跳过审批并放开路径限制。"
+        ),
+    )(func)
+    func = click.option(
+        "--cwd",
+        type=click.Path(
+            exists=True, file_okay=False, dir_okay=True, path_type=Path, resolve_path=True
+        ),
+        default=".",
+        show_default=True,
+        help="工作目录；默认情况下工具只能访问该目录内的文件（danger-full-access 除外）。",
+    )(func)
+    return func
+
+
+def _add_session_options(func: Any) -> Any:
+    """给 chat / run 加上会话选择选项。"""
+    func = click.option(
+        "-c",
+        "--continue",
+        "continue_latest",
+        is_flag=True,
+        help="继续当前工作目录最近一次会话。",
+    )(func)
+    func = click.option(
+        "--resume",
+        "resume_id",
+        default=None,
+        help="--session 的别名：恢复指定会话。",
+    )(func)
+    func = click.option(
+        "--session",
+        "session_id",
+        default=None,
+        help="恢复已有会话：传入之前显示的会话 id。",
+    )(func)
+    return func
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+def main() -> None:
+    """从零实现的命令行 agent。
+
+    子命令：chat 交互对话；run 单次提问；resume 恢复指定会话；sessions 列出会话。
+    """
+
+
+@main.command()
+@_common_options
+@_add_session_options
+def chat(
+    cwd: Path,
+    permission: str,
+    session_id: str | None,
+    resume_id: str | None,
+    continue_latest: bool,
+) -> None:
+    """进入交互对话模式；不带会话选项时新建会话。"""
+    settings = _load_settings()
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    permission_mode = PermissionMode(permission)
+    store = SessionStore()
+    session = _select_session(
+        store,
+        cwd,
+        session_id=session_id,
+        resume_id=resume_id,
+        continue_latest=continue_latest,
+    )
+    resumed = session_id is not None or resume_id is not None or continue_latest
+    _start_chat(settings, cwd, permission_mode, store, session, console, resumed=resumed)
+
+
+@main.command()
+@_common_options
+@click.argument("session_id")
+def resume(cwd: Path, permission: str, session_id: str) -> None:
+    """恢复指定会话并进入交互模式。"""
+    settings = _load_settings()
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    permission_mode = PermissionMode(permission)
+    store = SessionStore()
+    session = _select_session(store, cwd, session_id=session_id)
+    _start_chat(settings, cwd, permission_mode, store, session, console, resumed=True)
+
+
+@main.command()
+@_common_options
+@_add_session_options
+@click.argument("prompt", nargs=-1, required=True)
+def run(
+    cwd: Path,
+    permission: str,
+    prompt: tuple[str, ...],
+    session_id: str | None,
+    resume_id: str | None,
+    continue_latest: bool,
+) -> None:
+    """单次提问，流式输出后退出。"""
+    settings = _load_settings()
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    question = " ".join(prompt).strip()  # 多个词用空格拼成一句，并去掉首尾空白
+    if not question:
+        raise click.UsageError("问题不能为空")
+
+    permission_mode = PermissionMode(permission)
+    store = SessionStore()
+    session = _select_session(
+        store,
+        cwd,
+        session_id=session_id,
+        resume_id=resume_id,
+        continue_latest=continue_latest,
+    )
+    renderer = TerminalRenderer(console)
+    _print_permission_warning(permission_mode, renderer)
+    if session_id is not None or resume_id is not None or continue_latest:
+        _announce_session(session, renderer, resumed=True)
+    renderer.user(question)
+    registry = build_default_registry(
+        cwd, confine_to_root=confines_to_workspace(permission_mode)
+    )
+
+    try:
+        asyncio.run(
+            _run_agent_turn(settings, question, registry, permission_mode, session, renderer)
+        )
     except LLMError as exc:  # 模型请求失败
         raise click.ClickException(str(exc)) from exc
     except AgentError as exc:  # 达到最大轮数、响应异常等
         raise click.ClickException(str(exc)) from exc
     except KeyboardInterrupt:  # 用户按了 Ctrl-C（终端发出 SIGINT 信号）
-        console.print("\n已取消。")  # 先换行再提示，避免接在半行输出后面
+        renderer.info("已取消。", style="yellow")
         sys.exit(130)  # 130 是“被 SIGINT 终止”的惯例退出码
+
+    # 打印会话 id，方便之后用 resume / --session 继续
+    renderer.info(f"会话：{session.id}（用 gent resume {session.id} 继续）")
+
+
+@main.command()
+def sessions() -> None:
+    """列出会话（按最近使用时间排序）。"""
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    store = SessionStore()
+    summaries = store.list_sessions()
+    if not summaries:
+        console.print("还没有会话。", highlight=False)
+        return
+    console.print(f"会话（共 {len(summaries)} 个，按最近使用排序）：", highlight=False)
+    for summary in summaries:
+        console.print(
+            f"{summary.id}  {summary.message_count} 条消息  "
+            f"创建于 {summary.created_at}  {summary.cwd}",
+            highlight=False,
+        )

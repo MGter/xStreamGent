@@ -18,11 +18,14 @@ from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结�
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # 默认模型；用户可通过环境变量或配置文件覆盖。
 DEFAULT_MODEL = "gpt-4o-mini"
+# 默认上下文预算（估算 Token 数）；超过后 Agent 会裁剪较早的对话
+DEFAULT_MAX_CONTEXT_TOKENS = 128_000
 
 # 环境变量名按顺序查找，取第一个非空的值。
 API_KEY_ENV = ("GENT_API_KEY", "OPENAI_API_KEY")
 BASE_URL_ENV = ("GENT_BASE_URL", "OPENAI_BASE_URL")
 MODEL_ENV = ("GENT_MODEL",)
+MAX_CONTEXT_TOKENS_ENV = ("GENT_MAX_CONTEXT_TOKENS",)
 
 
 class ConfigError(Exception):
@@ -37,6 +40,7 @@ class Settings(BaseModel):
     api_key: SecretStr  # 用 SecretStr 包住密钥：打印/日志里只会显示星号
     base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（估算 Token）
 
 
 def config_path() -> Path:
@@ -84,6 +88,39 @@ def _pick(
     return default  # 都没找到，返回默认值
 
 
+def _pick_int(
+    env: Mapping[str, str],  # 环境变量字典
+    env_names: tuple[str, ...],  # 依次尝试的环境变量名
+    file_cfg: Mapping[str, object],  # 配置文件里的键值
+    file_key: str,  # 配置文件里对应的键名
+    default: int,  # 都找不到时的默认值
+) -> int:
+    """按 环境变量 → 配置文件 → 默认值 取一个正整数配置。"""
+    for name in env_names:  # 环境变量的值是字符串，需要自己转成 int
+        raw = env.get(name, "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise ConfigError(f"环境变量 {name} 必须是正整数：{raw!r}") from exc
+            if value <= 0:
+                raise ConfigError(f"环境变量 {name} 必须是正整数：{raw!r}")
+            return value
+
+    file_value = file_cfg.get(file_key)  # TOML 里可以写成整数
+    if file_value is not None:
+        if isinstance(file_value, bool) or not isinstance(file_value, (int, str)):
+            raise ConfigError(f"配置文件中的 {file_key} 必须是正整数")
+        try:
+            value = int(file_value)
+        except ValueError as exc:
+            raise ConfigError(f"配置文件中的 {file_key} 必须是正整数") from exc
+        if value <= 0:
+            raise ConfigError(f"配置文件中的 {file_key} 必须是正整数")
+        return value
+    return default
+
+
 def load_settings(
     *,
     env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
@@ -103,10 +140,18 @@ def load_settings(
 
     base_url = _pick(env, BASE_URL_ENV, file_cfg, "base_url", DEFAULT_BASE_URL)
     model = _pick(env, MODEL_ENV, file_cfg, "model", DEFAULT_MODEL)
+    max_context_tokens = _pick_int(
+        env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
+    )
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
     assert model is not None  # 同上
     if not base_url.startswith(("http://", "https://")):  # 简单校验 URL 前缀
         raise ConfigError(f"base_url 必须以 http:// 或 https:// 开头：{base_url}")
 
     # 创建配置对象；SecretStr 把明文 key 包起来，避免被意外打印出来
-    return Settings(api_key=SecretStr(api_key), base_url=base_url, model=model)
+    return Settings(
+        api_key=SecretStr(api_key),
+        base_url=base_url,
+        model=model,
+        max_context_tokens=max_context_tokens,
+    )

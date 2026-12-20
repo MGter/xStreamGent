@@ -53,11 +53,11 @@
 ### M0 脚手架与单轮对话
 
 - [x] `uv init`，`pyproject.toml`，src 布局，ruff/pyright/pytest 配置
-- [x] CLI 入口：`gent "问题"`，流式打印回答
+- [x] CLI 入口：`gent run "问题"`，流式打印回答
 - [x] 配置：API key、base URL、模型名，支持环境变量和配置文件
 - [x] Ctrl-C 能干净退出
 
-**验收：** `gent "用一句话介绍 TCP 三次握手"` 能流式输出并正常退出。
+**验收：** `gent run "用一句话介绍 TCP 三次握手"` 能流式输出并正常退出。
 
 ### M1 工具调用循环（核心）
 
@@ -71,14 +71,16 @@
 
 ### M2 日常可用的 CLI
 
-- [ ] 交互模式：`gent chat`，多轮对话
-- [ ] 斜杠命令：`/tools`、`/clear`、`/session`、`/exit`
-- [ ] 会话持久化到本地（JSONL），支持恢复
-- [ ] 打印每轮/累计 Token 用量
-- [ ] 工具输出截断策略；上下文过长时的处理方案
-- [ ] 工作目录限制：工具只能访问指定目录
+- [x] 交互模式：`gent chat`，多轮对话
+- [x] 斜杠命令：`/tools`、`/clear`、`/session`、`/exit`（另外提供 `/help`）
+- [x] 会话持久化到本地（JSONL），支持恢复
+- [x] 打印每轮/累计 Token 用量
+- [x] 工具输出截断策略；上下文过长时的处理方案
+- [x] 工作目录限制：工具只能访问指定目录
+- [x] 子命令入口：`chat` / `run` / `resume` / `sessions`，`-c` 继续最近会话
+- [x] 终端排版：用户/模型/工具/用量各有独立标签、颜色与缩进（见 0006）
 
-**验收：** 退出后重新打开，`--session <id>` 能续上之前的对话。
+**验收：** 退出后重新打开，`gent resume <id>` 或 `gent chat -c` 能续上之前的对话。
 
 ### M3 扩展
 
@@ -162,16 +164,21 @@ xStreamGent/
     └── designs/      # 尚未实现的设计稿
 ```
 
-## CLI 设计草案
+## CLI 模式
 
 ```text
-gent "修复这个空指针"           # 单次任务
-gent chat                       # 交互模式
-gent --session <id> ...         # 恢复会话
-gent --model <name> ...         # 覆盖模型
-gent --cwd <path> ...           # 工作目录
-gent --permission <name> ...    # 权限预设：read-only / workspace-write / danger-full-access
+gent chat                        # 交互模式（新会话）
+gent chat --session <id>         # 恢复指定会话并进入交互
+gent chat -c                     # 继续当前工作目录最近一次会话
+gent resume <id>                 # 恢复指定会话并进入交互（chat --session 的快捷写法）
+gent run "修复这个空指针"         # 单次任务，输出后退出
+gent run --resume <id> "问题"     # 在指定会话里续问一次
+gent run -c "问题"               # 在当前工作目录最近会话里续问一次
+gent sessions                    # 按最近使用倒序列出会话
 ```
+
+公共选项：`--cwd <path>` 指定工作目录；`--permission <name>` 指定权限预设
+（`read-only` / `workspace-write` / `danger-full-access`）。
 
 ## 权限预设
 
@@ -194,7 +201,7 @@ gent --permission <name> ...    # 权限预设：read-only / workspace-write / d
 [docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)
 （设计稿，未实现）。
 
-## 配置（M0 已实现）
+## 配置
 
 优先级：环境变量 > 配置文件 > 默认值。空环境变量不覆盖下一级。
 
@@ -203,6 +210,7 @@ gent --permission <name> ...    # 权限预设：read-only / workspace-write / d
 | API key | `GENT_API_KEY`（回退 `OPENAI_API_KEY`） | `api_key` | 必填 |
 | Base URL | `GENT_BASE_URL`（回退 `OPENAI_BASE_URL`） | `base_url` | `https://api.openai.com/v1` |
 | 模型 | `GENT_MODEL` | `model` | `gpt-4o-mini` |
+| 上下文预算（估算 Token） | `GENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `128000` |
 
 配置文件路径为 `$XDG_CONFIG_HOME/gent/config.toml`（未设置时为 `~/.config/gent/config.toml`），TOML 顶层键：
 
@@ -210,15 +218,45 @@ gent --permission <name> ...    # 权限预设：read-only / workspace-write / d
 api_key = "..."
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
+max_context_tokens = 128000
 ```
 
 API key 只从环境变量或本地配置文件读取，不写进仓库。本地联调时可将 `GENT_BASE_URL` 指向 Magpie 网关、`GENT_MODEL=group/swam`（见 `docs/decisions/0001-m0-choices.md`）。
+
+## 需求与设计记录
+
+- 需求台账：[docs/requirements.md](docs/requirements.md)（对话中提出的每条需求都记录在这里）
+- 设计决策：[docs/decisions/](docs/decisions/)
+- 待实现设计：[docs/designs/](docs/designs/)
+
+## 会话与交互模式（M2）
+
+- `gent chat`：交互模式，提示符 `你 ›`，输入 `/help` 查看命令；默认新建会话。
+- `gent run "问题"`：单次任务，同样会创建会话，结束时打印会话 id。
+- 输出排版：用户问题以 `你 ›` 回显，模型正文前有 `● gent`，工具调用/结果缩进显示
+  为 `▸ 工具调用` / `↳ 工具结果`，用量是暗色脚注；非终端环境自动退化为纯文本标签。
+  设计见 [docs/decisions/0006-terminal-rendering.md](docs/decisions/0006-terminal-rendering.md)。
+- 会话选择：`chat` / `run` 支持 `--session <id>`、`--resume <id>`（别名）和
+  `-c / --continue`（当前工作目录最近使用的会话），三者互斥；`gent resume <id>` 是
+  `gent chat --session <id>` 的快捷写法。
+- `gent sessions`：列出会话 id、消息数、创建时间与工作目录，按最近使用时间倒序。
+- 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
+  `/clear` 新建会话，`/exit` 退出，`/help` 列出命令。
+- 会话文件：`$XDG_DATA_HOME/gent/sessions/<id>.jsonl`（默认 `~/.local/share/gent/sessions/`），
+  一行一个事件（`meta` / `message` / `usage`），只追加，加载时按顺序重放。
+- Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
+- 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，
+  再截断/省略工具输出；完整历史仍保留在会话文件里。
+
+当前限制：输入历史通过 readline 保存在 `$XDG_STATE_HOME/gent/history`（默认
+`~/.local/state/gent/history`），仅终端下启用；没有补全和 `/compact`；
+Token 数是估算值；会话文件损坏会直接报错。
 
 ## 开发
 
 ```bash
 uv sync                                  # 创建 .venv 并安装依赖（Python 3.12）
-uv run gent "用一句话介绍 TCP 三次握手"    # 运行
+uv run gent run "用一句话介绍 TCP 三次握手"  # 运行
 uv run pytest                            # 单测
 uv run ruff check .                      # 格式/静态检查
 uv run pyright                           # 类型检查
@@ -230,7 +268,7 @@ uv run pyright                           # 类型检查
 - `read-only` 拒绝写文件和执行命令；`danger-full-access` 跳过审批并放开路径限制，仅用于信任环境。
 - 命令带超时，输出有长度上限。
 - API key 只从环境变量或配置文件读取，不进仓库、不打印。
-- 会话文件可能包含敏感内容，`.gitignore` 掉。
+- 会话文件可能包含敏感内容，默认放在 XDG 数据目录，`sessions/` 已在 `.gitignore` 中。
 
 ## 学习路线
 
