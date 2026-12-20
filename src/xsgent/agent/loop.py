@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json  # 解析模型给的原始参数以校验升权字段
 from collections.abc import Callable  # 回调函数的类型标注
 
 # 消息和工具参数在 OpenAI SDK 里的类型
@@ -9,12 +10,17 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolPara
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
 from xsgent.agent.context import build_request_messages  # 上下文预算裁剪
-from xsgent.agent.permissions import (  # 权限状态与单次调用的处理决定
-    PermissionDecision,
-    decide_permission,
+from xsgent.agent.permissions import (  # 权限状态与模式比较
+    SandboxMode,
+    is_wider_mode,
 )
+from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.session import Session  # 会话：历史、用量、持久化
-from xsgent.agent.tools import ToolError, ToolRegistry  # 工具注册表与工具错误
+from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参数限制
+    MAX_JUSTIFICATION_CHARS,
+    ToolError,
+    ToolRegistry,
+)
 from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS  # 默认上下文预算
 from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
@@ -69,6 +75,72 @@ def approval_denied_message(tool_name: str, outcome: ApprovalOutcome) -> str:
     if outcome is ApprovalOutcome.CANCELLED:
         return f"错误：审批被取消（cancelled），{tool_name} 没有执行。"
     return f"错误：审批通道不可用（unavailable），{tool_name} 没有执行。"
+
+
+class EscalationError(ValueError):
+    """升权参数不合法：不弹审批，直接作为工具错误回传给模型。"""
+
+
+class EscalationRequest:
+    """一次经过校验的升权申请。"""
+
+    __slots__ = ("justification", "target")
+
+    def __init__(self, target: SandboxMode, justification: str) -> None:
+        self.target = target
+        self.justification = justification
+
+
+ESCALATION_TOOLS = frozenset({"write_file", "run_command"})
+
+
+def parse_escalation(
+    tool_name: str,
+    arguments: str,
+    current: SandboxMode,
+) -> EscalationRequest | None:
+    """解析并校验成对的升权参数；不需要升权（no-op）时返回 None。"""
+    if tool_name not in ESCALATION_TOOLS:
+        return None
+    try:
+        payload = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        return None  # 让注册表按普通参数错误报告
+    if not isinstance(payload, dict):
+        return None
+
+    raw_mode = payload.get("sandbox_permissions")
+    raw_reason = payload.get("justification")
+    has_mode = raw_mode is not None
+    has_reason = raw_reason is not None
+    if not has_mode and not has_reason:
+        return None
+    if has_mode != has_reason:
+        raise EscalationError(
+            "sandbox_permissions 和 justification 必须成对出现，工具没有执行。"
+        )
+    if not isinstance(raw_mode, str):
+        raise EscalationError(
+            f"sandbox_permissions 不合法：{raw_mode!r}，工具没有执行。"
+        )
+    try:
+        target = SandboxMode(raw_mode)
+    except ValueError as exc:
+        raise EscalationError(
+            f"sandbox_permissions 不合法：{raw_mode!r}，工具没有执行。"
+        ) from exc
+    if not isinstance(raw_reason, str):
+        raise EscalationError("justification 必须是字符串，工具没有执行。")
+    justification = raw_reason.strip()
+    if not justification:
+        raise EscalationError("justification 不能为空，工具没有执行。")
+    if len(justification) > MAX_JUSTIFICATION_CHARS:
+        raise EscalationError(
+            f"justification 不能超过 {MAX_JUSTIFICATION_CHARS} 个字符，工具没有执行。"
+        )
+    if not is_wider_mode(target, current):
+        return None  # 当前模式或更窄模式：no-op，不审批也不缩权
+    return EscalationRequest(target, justification)
 
 
 def assistant_message(turn: AssistantTurn) -> ChatCompletionMessageParam:
@@ -133,15 +205,26 @@ class Agent:
     async def run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。"""
         # 系统提示词不存进会话文件：每次运行按当前权限状态重新生成
+        sandbox_backend = (
+            self._registry.provider.describe()
+            if self._registry.provider is not None
+            and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+            else None
+        )
         system_prompt = build_system_prompt(
             session.permission,
             agent_name=session.agent_name,
             user_name=session.user_name,
+            sandbox_backend=sandbox_backend,
         )
         # 把用户这次的问题记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
 
-        tools: list[ChatCompletionToolParam] = self._registry.schemas()  # 工具描述，发给模型
+        tools: list[ChatCompletionToolParam] = self._registry.schemas(  # 工具描述，发给模型
+            include_escalation=(
+                session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+            )
+        )
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
 
@@ -217,31 +300,37 @@ class Agent:
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
-        # 按会话当前权限状态和工具本身的性质，决定 允许 / 询问 / 拒绝
         permission = session.permission
-        decision = decide_permission(
-            permission,
-            requires_approval=self._registry.requires_approval(call.name),
-        )
-        if decision is PermissionDecision.DENY:
-            # 当前模式不允许：不询问，直接把拒绝原因告诉模型
-            return (
-                f"错误：当前权限模式 {permission.describe()} "
-                f"不允许执行 {call.name}，工具没有执行。"
-            )
-        # 需要询问时交给审批服务；只有 allowed-once 才继续执行
-        if decision is PermissionDecision.ASK:
+        mode = permission.sandbox
+        try:
+            escalation = parse_escalation(call.name, call.arguments, mode)
+        except EscalationError as exc:
+            return f"错误：{exc}"
+
+        if escalation is not None:
+            # 只有 allowed-once 才把策略临时放宽到目标模式
             request = self._approval.create_request(
                 session_id=session.id,
                 tool_name=call.name,
                 call_id=call.id,
+                reason=escalation.justification,
+                display_reason=escalation.justification,
+                requested_mode=escalation.target,
             )
             outcome = await self._approval.request(request)
             if outcome is not ApprovalOutcome.ALLOWED_ONCE:
                 return approval_denied_message(call.name, outcome)
+            mode = escalation.target
 
         try:
-            return await self._registry.execute(call.name, call.arguments)
+            policy = SandboxExecutionPolicy(
+                mode=mode,
+                workspace_root=self._registry.root,
+                session_id=session.id,
+            )
+            return await self._registry.execute(
+                call.name, call.arguments, policy=policy
+            )
         except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
             return f"错误：{exc}"
         except Exception as exc:  # 工具实现里的意外 bug 也不能让整个 Agent 崩掉

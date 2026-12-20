@@ -12,6 +12,7 @@ from xsgent.agent.permissions import (
     SandboxMode,
     confines_to_workspace,
     decide_permission,
+    is_wider_mode,
 )
 
 
@@ -50,32 +51,31 @@ def test_unknown_preset_raises() -> None:
 
 
 def test_read_only_denies_side_effects() -> None:
-    """只读模式：无副作用的读操作放行，有副作用的操作直接拒绝，不询问。"""
+    """只读模式：write_file 拒绝；命令仍放行，由沙箱拒绝写入。"""
     state = PermissionState(SandboxMode.READ_ONLY)
     assert (
-        decide_permission(state, requires_approval=False) is PermissionDecision.ALLOW
+        decide_permission(state, tool_name="read_file") is PermissionDecision.ALLOW
     )
-    assert decide_permission(state, requires_approval=True) is PermissionDecision.DENY
-
-
-def test_workspace_write_asks_for_side_effects() -> None:
-    """工作区模式在沙箱就绪前：写/执行类操作走审批。"""
-    state = PermissionState(SandboxMode.WORKSPACE_WRITE)
     assert (
-        decide_permission(state, requires_approval=False) is PermissionDecision.ALLOW
+        decide_permission(state, tool_name="run_command") is PermissionDecision.ALLOW
     )
-    assert decide_permission(state, requires_approval=True) is PermissionDecision.ASK
+    assert (
+        decide_permission(state, tool_name="write_file") is PermissionDecision.DENY
+    )
+
+
+def test_workspace_write_allows_sandboxed_tools() -> None:
+    """工作区模式：普通读写和命令都放行，越权由沙箱和升权审批处理。"""
+    state = PermissionState(SandboxMode.WORKSPACE_WRITE)
+    for name in ("read_file", "write_file", "run_command"):
+        assert decide_permission(state, tool_name=name) is PermissionDecision.ALLOW
 
 
 def test_danger_full_access_allows_everything() -> None:
     """危险模式：不管有没有副作用，全部直接放行。"""
     state = PermissionState(SandboxMode.DANGER_FULL_ACCESS)
-    assert (
-        decide_permission(state, requires_approval=False) is PermissionDecision.ALLOW
-    )
-    assert (
-        decide_permission(state, requires_approval=True) is PermissionDecision.ALLOW
-    )
+    for name in ("read_file", "write_file", "run_command"):
+        assert decide_permission(state, tool_name=name) is PermissionDecision.ALLOW
 
 
 def test_confinement_by_sandbox_mode() -> None:
@@ -85,3 +85,14 @@ def test_confinement_by_sandbox_mode() -> None:
     assert (
         confines_to_workspace(PermissionState(SandboxMode.DANGER_FULL_ACCESS)) is False
     )
+
+
+def test_mode_widening_order() -> None:
+    """升权只能朝更宽的模式，同档或更窄都是 no-op。"""
+    assert is_wider_mode(SandboxMode.WORKSPACE_WRITE, SandboxMode.READ_ONLY)
+    assert is_wider_mode(SandboxMode.DANGER_FULL_ACCESS, SandboxMode.READ_ONLY)
+    assert is_wider_mode(SandboxMode.DANGER_FULL_ACCESS, SandboxMode.WORKSPACE_WRITE)
+    assert not is_wider_mode(SandboxMode.READ_ONLY, SandboxMode.READ_ONLY)
+    assert not is_wider_mode(SandboxMode.READ_ONLY, SandboxMode.WORKSPACE_WRITE)
+    assert is_wider_mode(SandboxMode.DANGER_FULL_ACCESS, SandboxMode.WORKSPACE_WRITE)
+    assert not is_wider_mode(SandboxMode.WORKSPACE_WRITE, SandboxMode.DANGER_FULL_ACCESS)

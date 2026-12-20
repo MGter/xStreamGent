@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
+from xsgent.agent.sandbox_linux import SandboxBackend
 from xsgent.prompt import build_system_prompt
 
 
@@ -10,11 +11,13 @@ def test_prompt_mentions_each_sandbox_mode() -> None:
     """不同沙箱模式生成不同的说明，模型才能知道当前能做什么。"""
     read_only = build_system_prompt(PermissionState(SandboxMode.READ_ONLY))
     assert "sandbox=read-only" in read_only
-    assert "write_file and run_command are denied" in read_only
+    assert "write_file is denied" in read_only
+    assert "run_command may run" in read_only
 
     workspace = build_system_prompt(PermissionState(SandboxMode.WORKSPACE_WRITE))
     assert "sandbox=workspace-write" in workspace
-    assert "require user approval" in workspace
+    assert "run without approval" in workspace
+    assert "sandbox_permissions" in workspace
 
     danger = build_system_prompt(PermissionState(SandboxMode.DANGER_FULL_ACCESS))
     assert "sandbox=danger-full-access" in danger
@@ -41,3 +44,17 @@ def test_prompt_uses_custom_names() -> None:
     )
     assert prompt.startswith("You are xSgent")
     assert "用户A" in prompt
+
+
+def test_prompt_reports_sandbox_backend_or_fail_closed() -> None:
+    """运行期要告诉模型沙箱后端是否可用；不可用时说明命令会 fail-closed。"""
+    state = PermissionState(SandboxMode.WORKSPACE_WRITE)
+    unavailable = build_system_prompt(state, sandbox_backend=None)
+    assert "No OS sandbox backend is available" in unavailable
+    assert "fail closed" in unavailable
+
+    backend = SandboxBackend("landlock", "partial", detail="ABI 1")
+    available = build_system_prompt(state, sandbox_backend=backend)
+    assert "landlock" in available
+    assert "ABI 1" in available
+    assert "enforcement=partial" in available

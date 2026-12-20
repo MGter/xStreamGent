@@ -1,12 +1,12 @@
-# 0001 沙箱与升权审批（设计稿，待实现）
+# 0001 沙箱与升权审批（设计稿，已实现）
 
 日期：2026-12-20（M2 会话持久化完成后的修订）
-状态：阶段 1 已实现（2026-12-20）；阶段 2 待实现。本文是后续阶段的实现约定。
+状态：阶段 1 已实现（2026-12-20）；阶段 2 已实现（2026-12-21）；阶段 3 可选、未实现。
+本文是实现约定，阶段 2 的实际落地与少量澄清见文末“阶段 2 实现记录”。
 
-> 现行行为仍是 README「权限预设」里的三档：`read-only` 拒绝写文件和执行命令，
-> `workspace-write` 每次写文件/执行命令都询问，`danger-full-access` 跳过审批并放开
-> 路径限制。阶段 2 完成后，`workspace-write` 在沙箱允许范围内的写入不再询问，
-> 这是需要显式记录的行为变化。
+> 现行行为（阶段 2 完成后）是 README「权限预设」里的三档：`read-only` 下
+> `write_file` 拒绝、命令可执行但写入被沙箱拒绝；`workspace-write` 工作区和 `/tmp`
+> 内写入不再询问；`danger-full-access` 跳过沙箱与审批并放开路径限制。
 
 ## 1. 目标与范围
 
@@ -491,3 +491,32 @@ DSH 源码与文档（当前安装版本，2026-12-20 核对）：
   `dsh-sandbox/src/escalation.ts`
 - 工具管线与 Auto review：`dsh-tools/src/pipeline.ts`、
   `dsh-experimental-auto-review/src/index.ts`
+
+## 9. 阶段 2 实现记录（2026-12-21）
+
+落地文件：`src/xsgent/agent/sandbox_linux.py`、`sandbox_landlock_exec.py`、`tools.py`、
+`loop.py`、`prompt.py`、`cli.py`、`permissions.py`；测试见 `tests/test_sandbox.py`、
+`tests/test_agent.py`、`tests/test_tools.py`、`tests/test_cli.py`、`tests/test_prompt.py`。
+
+实现时对设计稿做了以下澄清/取舍：
+
+1. **升权字段的公布时机**：设计稿写“只在沙箱后端可用且当前不是 danger 时公布”，但
+   没有后端时又需要保留获批升到 `danger-full-access` 的逃逸路径。实际实现为：只要当前
+   模式不是 `danger-full-access` 就公布 `sandbox_permissions` 与 `justification`；
+   没有后端时受约束命令仍然 fail-closed，只有获批的显式升权才能绕过。
+2. **write_file 不依赖 OS 后端**：文件写入由进程内路径 fence 精确约束，所以即使没有
+   bwrap/Landlock，`workspace-write` 下的 `write_file` 仍可安全写入活跃工作区；
+   fail-closed 主要约束会执行任意代码的 `run_command`。`read-only` 的 `write_file`
+   返回 `[sandbox: file-write denied under read-only mode]` 与升权提示。
+3. **拒绝方言与本地化**：Landlock 的 `EACCES` 由 shell 本地化输出，除
+   `permission denied` 外还识别中文 `权限不够` / `权限被拒绝`；bwrap 的 `EROFS` 识别
+   `read-only file system` / `只读文件系统`。分类仍只在非零退出时按行做启发式匹配。
+4. **Landlock ABI 与 enforcement**：ABI >= 3 视为 `full`（可处理 `REFER` 与
+   `TRUNCATE`），ABI 1/2 报告 `partial`；未纳入 `IOCTL_DEV`，只限制写类文件权限，
+   读取范围与网络不受限。helper 自身失败固定退出码 125 并输出
+   `xsgent-sandbox: ` 前缀，上层优先按 runner failure 处理。
+5. **逐调用策略**：`Agent` 每个工具调用构造 `SandboxExecutionPolicy`，工作区根始终取
+   `ToolRegistry.root`（本次进程的 `--cwd` 解析结果），不随会话 `meta.cwd` 移动；
+   `approved-once` 的升权模式只覆盖当前调用。
+6. **验证环境**：本机 bwrap 探测失败（非特权 userns 不可用），Landlock ABI 8 可用；
+   真实 Landlock 集成测试在宿主可用时运行，否则跳过；fake provider 单测始终运行。

@@ -64,7 +64,7 @@
 - [x] 定义工具注册表与 JSON schema
 - [x] 至少三个工具：`read_file`、`write_file`、`run_command`
 - [x] 处理多轮 tool call，直到模型给出最终回答或到达轮数上限
-- [x] 写/执行类工具执行前征求用户确认（y/n）
+- [x] 写/执行类工具在沙箱约束下执行，越权升权前征求用户确认（y/n）
 - [x] 工具异常、超时、失败结果回传给模型，不让循环崩掉
 
 **验收：** 让 agent 在临时目录里创建并修改一个文件；拒绝审批时它不会执行。
@@ -81,6 +81,19 @@
 - [x] 终端排版：用户/模型/工具/用量各有独立标签、颜色与缩进（见 0006）
 
 **验收：** 退出后重新打开，`xsgent resume <id>` 或 `xsgent chat -c` 能续上之前的对话。
+
+### M2.5 沙箱与一次性升权（已完成）
+
+- [x] Linux 沙箱后端：bwrap 优先，探测失败自动降级 Landlock，结果进程内缓存
+- [x] Landlock helper：只限制写类文件权限，不缩窄读取范围
+- [x] `workspace-write` 工作区与 `/tmp` 内写入不再逐次询问；越界写入由内核拒绝
+- [x] `read-only` 下命令仍可执行，但写入被内核拒绝
+- [x] `sandbox_permissions` + `justification` 成对申请一次性升权，只对当前调用生效
+- [x] 没有可用后端时 fail-closed；runner 失败与沙箱拒绝可区分
+- [x] 宿主可用的真实 Landlock 集成测试
+
+**验收：** 工作区内写文件与 `bash -c 'echo x > inside'` 不询问即成功；写 `$HOME`
+被拒绝并返回统一标记；带理由升权获批后只成功一次；没有后端时受约束命令明确失败。
 
 ### M3 扩展
 
@@ -137,6 +150,8 @@ Session store (JSONL)
 | `agent/tools.py` | 工具注册、schema、执行 |
 | `agent/permissions.py` | 沙箱/审批两条轴与预设 |
 | `agent/approval.py` | 审批服务、应答者链与终端交互 |
+| `agent/sandbox_linux.py` | 逐调用策略、bwrap/Landlock provider 与失败分类 |
+| `agent/sandbox_landlock_exec.py` | Landlock helper（安装规则后 exec 原命令） |
 | `agent/session.py` | 会话读写与恢复 |
 | `llm.py` | 模型接口、流式解析、重试 |
 | `config.py` | 配置与凭据 |
@@ -156,6 +171,8 @@ xStreamGent/
 │   │   ├── loop.py
 │   │   ├── tools.py
 │   │   ├── approval.py
+│   │   ├── sandbox_linux.py
+│   │   ├── sandbox_landlock_exec.py
 │   │   └── session.py
 │   └── prompt.py
 ├── tests/
@@ -188,11 +205,11 @@ xsgent sessions                    # 按最近使用倒序列出会话
 参考 DSH 的思路，权限拆成 `sandbox`（文件写范围）和 `approval`（`ask` / `never`）
 两条轴，再打包成三档预设：
 
-| 预设 | sandbox | approval | 阶段 1 下的实际行为 |
+| 预设 | sandbox | approval | 阶段 2 下的实际行为 |
 |---|---|---|---|
-| `read-only` | `read-only` | `ask` | 写文件和执行命令直接拒绝，不询问 |
-| `workspace-write`（默认） | `workspace-write` | `ask` | 写文件/执行命令每次询问，文件路径限制在 `--cwd` |
-| `danger-full-access` | `danger-full-access` | `never` | 跳过审批并放开路径限制 |
+| `read-only` | `read-only` | `ask` | `write_file` 直接拒绝；命令可执行但写入被内核拒绝 |
+| `workspace-write`（默认） | `workspace-write` | `ask` | 工作区和 `/tmp` 内可写；命令在沙箱中执行；越权需升权审批 |
+| `danger-full-access` | `danger-full-access` | `never` | 跳过沙箱与审批并放开路径限制 |
 
 权限状态保存在会话日志中（`sandbox/mode`、`approval/policy`，另记
 `permission/preset` 审计），恢复会话时可重放；`custom` 表示两条轴的组合不匹配任何
@@ -204,14 +221,21 @@ xsgent sessions                    # 按最近使用倒序列出会话
 `approval/asked` / `approval/decided` 审计事件（不进入模型上下文）。只有真正的终端
 才启用 y/n 应答者；非交互 stdin 没有审批通道。
 
-**注意：** `read-only` 下为了让 shell 无法绕过只读限制，`run_command` 也一并禁用；
-要让 `workspace-write` 对 shell 真正生效，需要操作系统级沙箱（bwrap/Landlock 等），
-阶段 1 只完成权限状态与审批语义，`run_command` 的边界仍靠审批而不是沙箱。
-`danger-full-access` 仅用于信任环境。
+**沙箱行为：** 启动时按 `bwrap` → `Landlock` 顺序探测并在进程内缓存结果，启动信息和
+`/permission` 会显示当前后端与 enforcement（完整/部分强制执行）。`workspace-write`
+下工作区内的 `write_file` 和 `run_command` 写入不再逐次询问；`read-only` 下命令仍可
+执行（读取宿主文件不受沙箱限制），但所有文件写入由内核拒绝。没有可用后端时，受约束
+模式的命令 fail-closed，不会静默无隔离执行。
 
-下一步“沙箱先行 + 升权审批”的设计见
+模型可同时提供 `sandbox_permissions` 与 `justification` 申请更宽的模式，只有获得
+`allowed-once` 才对这个当前调用生效；参数必须成对、理由非空，申请当前或更窄模式是
+no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access` 仅用于信任环境。
+沙箱不隔离网络，也不隐藏进程可见性；额外可写根首期没有 CLI 入口。
+
+设计与实现记录见
 [docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)
-（阶段 1 已实现，阶段 2 Linux 沙箱与升权待实现）。
+和 [docs/decisions/0010-sandbox-stage-2.md](docs/decisions/0010-sandbox-stage-2.md)
+（阶段 1、阶段 2 均已实现）。
 
 ## 终端输出与名称
 
@@ -363,7 +387,8 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 
 当前限制：输入历史通过 readline 保存在 `~/.xsgent/history`，仅终端下启用；
 没有补全和 `/compact`；
-Token 数是估算值；会话文件损坏会直接报错。
+Token 数是估算值；会话文件损坏会直接报错；沙箱不隔离网络，shell 读取范围也不收紧
+（`read_file` 仍限制在活跃工作区内）。
 
 ## 开发
 
@@ -377,8 +402,11 @@ uv run pyright                           # 类型检查
 
 ## 安全约定
 
-- 默认预设 `workspace-write`：文件工具限定在 `--cwd` 下，越界路径直接拒绝；读操作放行，写文件和执行命令必须确认（沙箱在阶段 2 接入）。
-- `read-only` 拒绝写文件和执行命令；`danger-full-access` 跳过审批并放开路径限制，仅用于信任环境。
+- 默认预设 `workspace-write`：文件工具限定在 `--cwd`（及额外可写根）下；工作区内写入
+  由沙箱放行，shell 命令经 bwrap/Landlock 执行，越界写入被内核拒绝并可通过一次性升权申请。
+- `read-only` 拒绝 `write_file`，命令仍可执行但写入被沙箱拒绝；`danger-full-access`
+  跳过沙箱与审批并放开路径限制，仅用于信任环境。
+- 没有可用沙箱后端时，受约束模式的 `run_command` fail-closed；不会静默无隔离执行。
 - 命令带超时，输出有长度上限。
 - API key 只从环境变量或配置文件读取，不进仓库、不打印。
 - 会话文件可能包含敏感内容（包括 `approval/*` 里的命令片段），默认放在 `~/.xsgent/sessions/`，`sessions/` 已在 `.gitignore` 中。

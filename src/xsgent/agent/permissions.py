@@ -3,9 +3,9 @@
 仿照 DSH 的思路，把权限拆成两条独立的轴，再用预设打包：
 
 - ``sandbox/mode``：限制文件写效果
-  - ``read-only``：只允许读；写文件和执行命令拒绝（阶段 1 还没有 OS 沙箱）；
-  - ``workspace-write``：文件工具限制在工作目录内，写/执行需要审批（阶段 1）；
-  - ``danger-full-access``：不限制路径、跳过审批。
+  - ``read-only``：文件写入被拒绝；shell 仍可执行，但写入由 OS 沙箱拒绝；
+  - ``workspace-write``：工作区及额外可写根内可直接写，shell 也受 OS 沙箱约束；
+  - ``danger-full-access``：不限制路径、不经过沙箱。
 - ``approval/policy``：审批请求怎么处理
   - ``ask``：交给应答者链询问；
   - ``never``：不询问，直接拒绝所有审批请求。
@@ -89,28 +89,42 @@ class PermissionState:
 
 
 class PermissionDecision(StrEnum):
-    """阶段 1 下，一次工具调用该怎么处理（还没有 OS 沙箱）。"""
+    """一次普通工具调用该怎么处理；升权由 Agent 循环单独审批。"""
 
     ALLOW = "allow"  # 直接执行
-    ASK = "ask"  # 先走审批服务
+    ASK = "ask"  # 仅用于展示保留；阶段 2 的普通调用不再逐次审批
     DENY = "deny"  # 不执行，也不询问
 
 
 def decide_permission(
     state: PermissionState,
     *,
-    requires_approval: bool,
+    tool_name: str,
 ) -> PermissionDecision:
-    """阶段 1 的过渡规则：按 sandbox 轴决定，审批策略交给审批服务处理。"""
-    if not requires_approval:
+    """阶段 2：沙箱内放行；只读模式的 write_file 直接拒绝。
+
+    ``run_command`` 在只读模式下仍允许执行，由沙箱负责拒绝写入；``read_file``
+    始终放行（非 danger 模式下受路径 fence 约束）。
+    """
+    if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
         return PermissionDecision.ALLOW
-    if state.sandbox is SandboxMode.READ_ONLY:
+    if state.sandbox is SandboxMode.READ_ONLY and tool_name == "write_file":
         return PermissionDecision.DENY
-    if state.sandbox is SandboxMode.WORKSPACE_WRITE:
-        return PermissionDecision.ASK
     return PermissionDecision.ALLOW
 
 
 def confines_to_workspace(state: PermissionState) -> bool:
     """该状态下，文件工具的路径是否必须限制在工作目录内。"""
     return state.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+
+
+_MODE_RANK: dict[SandboxMode, int] = {
+    SandboxMode.READ_ONLY: 0,
+    SandboxMode.WORKSPACE_WRITE: 1,
+    SandboxMode.DANGER_FULL_ACCESS: 2,
+}
+
+
+def is_wider_mode(target: SandboxMode, current: SandboxMode) -> bool:
+    """target 是否严格比 current 更宽；升权只能朝更宽方向。"""
+    return _MODE_RANK[target] > _MODE_RANK[current]

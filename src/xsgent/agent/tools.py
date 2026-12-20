@@ -5,6 +5,12 @@
 1. 描述工具有哪些参数（生成 JSON Schema 发给模型）；
 2. 校验模型给的参数；
 3. 真正执行工具，并把结果（或错误）变成文本回传给模型。
+
+阶段 2 起，工具按逐调用策略（沙箱模式 + provider）执行：
+
+- ``write_file`` 由路径 fence 约束，工作区内写入不再逐次审批；
+- ``run_command`` 必须经过 provider 包装，没有可用后端时 fail-closed；
+- 升权参数由 Agent 循环校验并审批，工具层只消费最终的策略。
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ import contextlib  # contextlib.suppress：忽略指定的异常
 import os  # 向进程组发送信号
 import signal  # SIGKILL 信号
 from collections.abc import Awaitable, Callable  # 处理函数的类型标注
-from dataclasses import dataclass  # 定义简单的数据类
+from dataclasses import dataclass, replace  # 定义简单的数据类
 from pathlib import Path  # 文件路径
 from typing import Any  # 任意类型
 
@@ -22,10 +28,23 @@ from typing import Any  # 任意类型
 from openai.types.chat import ChatCompletionToolParam
 from pydantic import BaseModel, Field, ValidationError  # 参数校验
 
+from xsgent.agent.permissions import SandboxMode  # 沙箱模式
+from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分类
+    ConfinedArgv,
+    ConfinedFailure,
+    SandboxExecutionPolicy,
+    SandboxProvider,
+    SandboxUnavailable,
+    classify_failure,
+    validated_additional_writable_roots,
+)
+
 # 工具输出最多保留多少字符；超过就截断，避免上下文被撑爆
 MAX_OUTPUT_CHARS = 20_000
 # shell 命令的默认超时时间（秒）
 COMMAND_TIMEOUT_SECONDS = 30.0
+# 升权理由的最大长度
+MAX_JUSTIFICATION_CHARS = 500
 
 
 class ToolError(Exception):
@@ -40,6 +59,22 @@ def truncate_output(text: str) -> str:
     return text[:MAX_OUTPUT_CHARS] + f"\n...[输出过长，已截断；原始长度 {len(text)} 字符]"
 
 
+def escalation_hint(mode: SandboxMode, *, tool_name: str) -> str:
+    """告诉模型如何为这一次调用申请更宽的权限。"""
+    if mode is SandboxMode.READ_ONLY:
+        targets = (
+            "workspace-write 或 danger-full-access"
+            if tool_name == "run_command"
+            else "workspace-write"
+        )
+    else:
+        targets = "danger-full-access"
+    return (
+        f"如需继续，可在本次调用中同时提供 sandbox_permissions（{targets}）"
+        "与 justification，申请一次性升权。"
+    )
+
+
 class ReadFileArgs(BaseModel):
     """读取工作目录内的文本文件。"""
 
@@ -47,33 +82,79 @@ class ReadFileArgs(BaseModel):
 
 
 class WriteFileArgs(BaseModel):
-    """创建或覆盖工作目录内的文件。"""
+    """创建或覆盖文件；可选地申请一次性升权。"""
 
     path: str = Field(description="文件路径，相对工作目录")
     content: str = Field(description="写入文件的完整内容（会覆盖原文件）")
+    sandbox_permissions: SandboxMode | None = Field(
+        default=None,
+        description=(
+            "仅当需要越过当前沙箱时提供：申请本次调用使用的更宽模式。"
+            "必须与 justification 成对出现。"
+        ),
+    )
+    justification: str | None = Field(
+        default=None,
+        description="申请升权的一句话理由，会展示给用户并写入审计日志。",
+    )
 
 
 class RunCommandArgs(BaseModel):
-    """在工作目录中执行一条 shell 命令。"""
+    """在工作目录中执行一条 shell 命令；可选地申请一次性升权。"""
 
     command: str = Field(description="要执行的 shell 命令")
+    sandbox_permissions: SandboxMode | None = Field(
+        default=None,
+        description=(
+            "仅当需要越过当前沙箱时提供：申请本次调用使用的更宽模式。"
+            "必须与 justification 成对出现。"
+        ),
+    )
+    justification: str | None = Field(
+        default=None,
+        description="申请升权的一句话理由，会展示给用户并写入审计日志。",
+    )
 
 
 @dataclass(frozen=True)
 class ToolContext:
-    """工具执行时的环境：工作目录，以及路径是否必须限制在工作目录内。"""
+    """工具执行时的环境：工作目录、逐调用策略与后端。"""
 
     root: Path  # 已经 resolve 过的工作目录绝对路径
     confine: bool = True  # True=只允许访问工作目录内；False=允许任意路径
+    policy: SandboxExecutionPolicy | None = None
+    provider: SandboxProvider | None = None
 
-    def resolve_path(self, raw_path: str) -> Path:
+    @property
+    def effective_policy(self) -> SandboxExecutionPolicy:
+        """没有显式策略时，按 confine 开关推导默认策略（兼容直接调用）。"""
+        if self.policy is not None:
+            return self.policy
+        mode = (
+            SandboxMode.WORKSPACE_WRITE
+            if self.confine
+            else SandboxMode.DANGER_FULL_ACCESS
+        )
+        return SandboxExecutionPolicy(mode=mode, workspace_root=self.root)
+
+    def resolve_path(self, raw_path: str, *, for_write: bool = False) -> Path:
         """把用户/模型给的路径解析成绝对路径，必要时检查是否越界。"""
         candidate = Path(raw_path)  # 把字符串变成 Path 对象
         if not candidate.is_absolute():  # 相对路径：以工作目录为基准
             candidate = self.root / candidate  # “/” 拼接路径
         resolved = candidate.resolve()  # 规范化路径：处理 ..、符号链接等
-        # confine=True 时检查是否在工作目录内，越界就直接拒绝
-        if self.confine and not resolved.is_relative_to(self.root):
+        if not self.confine:
+            return resolved
+
+        allowed = [self.root]
+        policy = self.effective_policy
+        if for_write and policy.mode is SandboxMode.WORKSPACE_WRITE:
+            try:
+                extra = validated_additional_writable_roots(policy)
+            except SandboxUnavailable as exc:
+                raise ToolError(str(exc)) from exc
+            allowed.extend(root.resolve() for root in extra)
+        if not any(resolved.is_relative_to(root) for root in allowed):
             raise ToolError(
                 f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件"
             )
@@ -92,7 +173,6 @@ class Tool:
     description: str  # 给模型看的说明：这个工具做什么
     args_model: type[BaseModel]  # Pydantic 模型，用来校验和生成参数 Schema
     handler: ToolHandler  # 真正干活儿的异步函数
-    requires_approval: bool = False  # 执行前是否需要用户确认
 
 
 async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
@@ -113,7 +193,14 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
 
 async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     """write_file 工具的实现。"""
-    path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
+    policy = context.effective_policy
+    # 先做路径 fence（解析 .. 与符号链接），再按沙箱模式判断
+    path = context.resolve_path(args.path, for_write=True)
+    if policy.mode is SandboxMode.READ_ONLY:
+        raise ToolError(
+            f"[sandbox: file-write denied under read-only mode] {args.path}。"
+            + escalation_hint(policy.mode, tool_name="write_file")
+        )
     try:
         path.parent.mkdir(parents=True, exist_ok=True)  # 自动创建不存在的父目录
         path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
@@ -127,15 +214,51 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     return f"已写入 {shown}（{len(args.content)} 字符）"
 
 
+def _decode(data: bytes | None) -> str:
+    """把子进程输出按 UTF-8 解码，坏字节用替换符代替。"""
+    if not data:
+        return ""
+    return data.decode("utf-8", errors="replace")
+
+
+def _combine_output(stdout: str, stderr: str) -> str:
+    """合并标准输出和标准错误，保持各自原有顺序。"""
+    if stdout and stderr and not stdout.endswith("\n"):
+        return f"{stdout}\n{stderr}"
+    return f"{stdout}{stderr}"
+
+
 async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
-    """run_command 工具的实现：执行命令，带超时，超时后杀掉整个进程组。"""
+    """run_command 工具的实现：沙箱包装、超时杀进程组、输出分类。"""
+    policy = context.effective_policy
+    argv = ["bash", "-c", args.command]
+    confined: ConfinedArgv | None = None
+    if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
+        exec_argv = argv
+    else:
+        provider = context.provider
+        if provider is None:
+            raise ToolError(
+                f"[sandbox: unavailable under {policy.mode.value}] "
+                "没有可用的沙箱后端（bwrap/Landlock），命令未执行。"
+                + escalation_hint(policy.mode, tool_name="run_command")
+            )
+        try:
+            confined = provider.confine(argv, policy)
+        except SandboxUnavailable as exc:
+            raise ToolError(
+                f"[sandbox: unavailable under {policy.mode.value}] {exc}。"
+                + escalation_hint(policy.mode, tool_name="run_command")
+            ) from exc
+        exec_argv = confined.argv
+
     try:
-        proc = await asyncio.create_subprocess_shell(  # 启动子进程（通过 shell 执行命令）
-            args.command,
+        proc = await asyncio.create_subprocess_exec(  # 启动包装后的子进程
+            *exec_argv,
             cwd=context.root,  # 子进程的当前目录 = 工作目录
             stdin=asyncio.subprocess.DEVNULL,  # 不给子进程输入，防止它卡在等输入
             stdout=asyncio.subprocess.PIPE,  # 捕获标准输出
-            stderr=asyncio.subprocess.STDOUT,  # 标准错误合并进标准输出
+            stderr=asyncio.subprocess.PIPE,  # 单独捕获标准错误，用于失败分类
             start_new_session=True,  # 新会话：命令及其子进程组成独立进程组，方便整组杀掉
         )
     except OSError as exc:  # 无法启动进程
@@ -143,7 +266,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
 
     try:
         # wait_for 等待最多 timeout 秒；超时会取消等待并抛出 TimeoutError
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError as exc:
         with contextlib.suppress(ProcessLookupError):  # 进程刚好已经退出，不用管
             # 给整个进程组发 SIGKILL，连同 shell 启动的子进程一起杀掉
@@ -151,19 +274,73 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         await proc.wait()  # 回收子进程，避免留下僵尸进程
         raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止") from exc
 
-    output = stdout.decode("utf-8", errors="replace")  # 字节 → 文本；坏字节用替换符代替
-    output = truncate_output(output)  # 输出过长时截断
+    stdout = _decode(raw_stdout)
+    stderr = _decode(raw_stderr)
+    output = truncate_output(_combine_output(stdout, stderr))
+    returncode = proc.returncode if proc.returncode is not None else 1
+
+    if returncode != 0 and confined is not None:
+        failure = classify_failure(confined, returncode, stderr)
+        if failure is ConfinedFailure.RUNNER_FAILURE:
+            detail = stderr.strip() or f"退出码 {returncode}"
+            raise ToolError(f"沙箱启动失败，命令未执行：{detail}")
+        if failure is ConfinedFailure.DENIED:
+            raise ToolError(
+                f"[sandbox: command-write-denied under {policy.mode.value}] "
+                f"退出码：{returncode}\n{output}\n"
+                + escalation_hint(policy.mode, tool_name="run_command")
+            )
+
     if output:
-        return f"退出码：{proc.returncode}\n{output}"
-    return f"退出码：{proc.returncode}（无输出）"
+        return f"退出码：{returncode}\n{output}"
+    return f"退出码：{returncode}（无输出）"
+
+
+def _prune_unused_defs(schema: dict[str, Any]) -> None:
+    """删掉删除属性后不再被引用的 $defs，保持 Schema 干净。"""
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return
+    used: set[str] = set()
+
+    def scan(value: object) -> None:
+        if isinstance(value, dict):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                used.add(ref.rsplit("/", 1)[-1])
+            for child in value.values():
+                scan(child)
+        elif isinstance(value, list):
+            for child in value:
+                scan(child)
+
+    scan({key: value for key, value in schema.items() if key != "$defs"})
+    for name in list(defs):
+        if name not in used:
+            del defs[name]
+    if not defs:
+        schema.pop("$defs", None)
+
+
+ESCALATION_FIELDS = ("sandbox_permissions", "justification")
+ESCALATION_TOOLS = frozenset({"write_file", "run_command"})
 
 
 class ToolRegistry:
     """管理所有可用工具：注册、生成 Schema、执行。"""
 
-    def __init__(self, root: Path, *, confine_to_root: bool = True) -> None:
-        # 固定工作目录和路径限制开关，后面所有工具都共用这个上下文
-        self.context = ToolContext(root=root.resolve(), confine=confine_to_root)
+    def __init__(
+        self,
+        root: Path,
+        *,
+        confine_to_root: bool = True,
+        provider: SandboxProvider | None = None,
+    ) -> None:
+        # 固定工作目录和路径限制开关；逐调用策略在执行时传入
+        self.root = root.resolve()
+        self.context = ToolContext(root=self.root, confine=confine_to_root)
+        self.provider = provider
+        self._confine_to_root = confine_to_root
         self._tools: dict[str, Tool] = {}  # 工具名 → 工具对象
 
     def register(self, tool: Tool) -> None:
@@ -176,29 +353,53 @@ class ToolRegistry:
         """按注册顺序返回所有工具（用于 /tools 命令展示）。"""
         return list(self._tools.values())
 
-    def schemas(self) -> list[ChatCompletionToolParam]:
-        """生成发给模型的 tools 参数（JSON Schema）。"""
+    def schemas(self, *, include_escalation: bool = False) -> list[ChatCompletionToolParam]:
+        """生成发给模型的 tools 参数（JSON Schema）。
+
+        当前模式不是 danger 时才需要公布升权字段；直接调用默认不公布。
+        """
         result: list[ChatCompletionToolParam] = []
         for tool in self._tools.values():
             # model_json_schema() 会根据 Pydantic 模型自动生成参数说明
+            schema = tool.args_model.model_json_schema()
+            if (
+                not include_escalation
+                and tool.name in ESCALATION_TOOLS
+                and isinstance(schema.get("properties"), dict)
+            ):
+                for field in ESCALATION_FIELDS:
+                    schema["properties"].pop(field, None)
+                _prune_unused_defs(schema)
             result.append(
                 {
                     "type": "function",
                     "function": {
                         "name": tool.name,
                         "description": tool.description,
-                        "parameters": tool.args_model.model_json_schema(),
+                        "parameters": schema,
                     },
                 }
             )
         return result
 
-    def requires_approval(self, name: str) -> bool:
-        """这个工具是否需要用户确认；未知工具返回 False（执行时会报“未知工具”）。"""
-        tool = self._tools.get(name)  # 找不到返回 None，不抛异常
-        return tool.requires_approval if tool is not None else False
+    def default_policy(self) -> SandboxExecutionPolicy:
+        """直接调用工具且未传策略时使用的默认策略。"""
+        return SandboxExecutionPolicy(
+            mode=(
+                SandboxMode.WORKSPACE_WRITE
+                if self._confine_to_root
+                else SandboxMode.DANGER_FULL_ACCESS
+            ),
+            workspace_root=self.root,
+        )
 
-    async def execute(self, name: str, arguments: str) -> str:
+    async def execute(
+        self,
+        name: str,
+        arguments: str,
+        *,
+        policy: SandboxExecutionPolicy | None = None,
+    ) -> str:
         """按模型给出的 JSON 参数执行工具。失败抛出 ToolError。"""
         tool = self._tools.get(name)
         if tool is None:
@@ -208,8 +409,14 @@ class ToolRegistry:
             args = tool.args_model.model_validate_json(arguments or "{}")
         except ValidationError as exc:
             raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
-        # handler 是异步函数，await 等它执行完
-        return await tool.handler(args, self.context)
+        effective = policy if policy is not None else self.default_policy()
+        context = replace(
+            self.context,
+            confine=effective.mode is not SandboxMode.DANGER_FULL_ACCESS,
+            policy=effective,
+            provider=self.provider,
+        )
+        return await tool.handler(args, context)
 
 
 def build_default_registry(
@@ -217,29 +424,34 @@ def build_default_registry(
     command_timeout: float = COMMAND_TIMEOUT_SECONDS,
     *,
     confine_to_root: bool = True,
+    provider: SandboxProvider | None = None,
 ) -> ToolRegistry:
     """创建带三个内置工具的注册表；confine_to_root=False 时允许访问工作目录外。"""
-    registry = ToolRegistry(root, confine_to_root=confine_to_root)
+    registry = ToolRegistry(
+        root, confine_to_root=confine_to_root, provider=provider
+    )
 
     registry.register(
         Tool(
             name="read_file",
-            description="读取 UTF-8 文本文件，返回文件内容。读操作不需要用户确认。",
+            description=(
+                "读取 UTF-8 文本文件，返回文件内容。读操作限制在活跃工作区内"
+                "（danger-full-access 除外），不需要审批。"
+            ),
             args_model=ReadFileArgs,
             handler=_read_file,
-            requires_approval=False,  # 读文件默认放行
         )
     )
     registry.register(
         Tool(
             name="write_file",
             description=(
-                "创建或覆盖文件，返回写入结果。"
-                "content 必须是完整文件内容。执行前可能需要用户确认。"
+                "创建或覆盖文件，返回写入结果；content 必须是完整文件内容。"
+                "workspace-write 下工作区内直接写入；read-only 拒绝写入。"
+                "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
             ),
             args_model=WriteFileArgs,
             handler=_write_file,
-            requires_approval=True,  # 写文件必须先确认
         )
     )
 
@@ -251,12 +463,14 @@ def build_default_registry(
         Tool(
             name="run_command",
             description=(
-                "执行一条 shell 命令，返回退出码和输出（stderr 合并到 stdout）。"
-                f"执行前可能需要用户确认；超过 {command_timeout:g} 秒会被终止。"
+                "在沙箱中执行一条 shell 命令（bash -c），返回退出码和输出。"
+                "workspace-write 下可写工作区与 /tmp，其他路径写入被内核拒绝；"
+                "read-only 下命令仍可执行但写入被拒绝。"
+                "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
+                f"超过 {command_timeout:g} 秒会被终止。"
             ),
             args_model=RunCommandArgs,
             handler=run_command_handler,
-            requires_approval=True,  # 执行命令必须先确认
         )
     )
     return registry

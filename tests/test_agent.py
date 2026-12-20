@@ -126,7 +126,6 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="已经写好。")])
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
-    service, approvals = _service(session)
 
     texts: list[str] = []
     tool_calls_seen: list[ToolCall] = []
@@ -135,7 +134,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
     agent = Agent(
         llm=_llm(scripted),
         registry=registry,
-        approval_service=service,
+        approval_service=_forbidden_service(session),
         on_text=texts.append,
         on_tool_call=tool_calls_seen.append,
         on_tool_result=lambda call, result: tool_results_seen.append(result),
@@ -145,8 +144,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
     # 最终回答和文件内容都符合预期
     assert answer == "已经写好。"
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hi"
-    # 审批只发生一次（write_file 需要审批），请求带上了工具名和调用 id
-    assert [(r.tool_name, r.call_id) for r in approvals] == [("write_file", "c1")]
+    # 工作区内的普通写入不再触发审批
     # 回调被正确触发
     assert texts == ["已经写好。"]
     assert tool_calls_seen == [call]
@@ -168,11 +166,18 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
 
 
 async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> None:
-    """审批被拒绝：工具不执行，拒绝信息作为 tool 结果回传给模型。"""
+    """升权审批被拒绝：工具不执行，拒绝信息作为 tool 结果回传给模型。"""
     call = ToolCall(
         id="c1",
         name="write_file",
-        arguments=json.dumps({"path": "denied.txt", "content": "should not exist"}),
+        arguments=json.dumps(
+            {
+                "path": "../denied.txt",
+                "content": "should not exist",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="好的，没有写入。")])
     registry = build_default_registry(tmp_path)
@@ -183,7 +188,7 @@ async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> Non
     answer = await agent.run(session, "写一个文件")
 
     assert answer == "好的，没有写入。"
-    assert not (tmp_path / "denied.txt").exists()  # 文件确实没有创建
+    assert not (tmp_path.parent / "denied.txt").exists()  # 文件确实没有创建
     tool_message = scripted.requests[1]["messages"][-1]
     assert tool_message["role"] == "tool"
     assert "拒绝" in tool_message["content"]  # 模型知道这次调用被拒绝了
@@ -226,21 +231,24 @@ async def test_multiple_tool_calls_in_one_turn(tmp_path: Path) -> None:
         arguments=json.dumps({"path": "two.txt", "content": "2"}),
     )
     scripted = ScriptedLLM(
-        [_turn(tool_calls=[call1, call2]), _turn(text="第一个写了，第二个被拒绝。")]
+        [_turn(tool_calls=[call1, call2]), _turn(text="两个都写了。")]
     )
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
-    service, _ = _service(session, ApprovalOutcome.ALLOWED_ONCE, ApprovalOutcome.REJECTED)
 
-    agent = Agent(llm=_llm(scripted), registry=registry, approval_service=service)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approval_service=_forbidden_service(session),
+    )
     answer = await agent.run(session, "写两个文件")
 
-    assert answer == "第一个写了，第二个被拒绝。"
+    assert answer == "两个都写了。"
     assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "1"
-    assert not (tmp_path / "two.txt").exists()
+    assert (tmp_path / "two.txt").read_text(encoding="utf-8") == "2"
     tail = scripted.requests[1]["messages"][-2:]  # 两条 tool 消息
     assert [m["tool_call_id"] for m in tail] == ["c1", "c2"]
-    assert "拒绝" in tail[1]["content"]
+    assert "已写入" in tail[0]["content"] and "已写入" in tail[1]["content"]
 
 
 async def test_unknown_tool_is_reported_without_approval(tmp_path: Path) -> None:
@@ -286,7 +294,9 @@ async def test_unexpected_tool_exception_is_returned_to_model(
 ) -> None:
     """工具实现里的意外异常也会变成错误文本，而不是让循环崩掉。"""
 
-    async def broken_execute(self: Any, name: str, arguments: str) -> str:
+    async def broken_execute(
+        self: Any, name: str, arguments: str, *, policy: Any = None
+    ) -> str:
         raise RuntimeError("boom")
 
     # monkeypatch 临时替换注册表的 execute 方法
@@ -331,7 +341,7 @@ async def test_read_only_denies_write_without_asking(tmp_path: Path) -> None:
     assert not (tmp_path / "a.txt").exists()  # 文件没有被写入
     tool_message = scripted.requests[1]["messages"][-1]
     assert "read-only" in tool_message["content"]
-    assert "不允许执行 write_file" in tool_message["content"]
+    assert "file-write denied under read-only mode" in tool_message["content"]
 
 
 async def test_read_only_allows_read_file(tmp_path: Path) -> None:
@@ -376,11 +386,18 @@ async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
 
 
 async def test_never_approval_policy_rejects_without_asking(tmp_path: Path) -> None:
-    """workspace-write + approval=never：审批被自动拒绝，工具不执行。"""
+    """workspace-write + approval=never：升权请求被自动拒绝，不询问应答者。"""
     call = ToolCall(
         id="c1",
         name="write_file",
-        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+        arguments=json.dumps(
+            {
+                "path": "../outside.txt",
+                "content": "x",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="审批被拒绝。")])
     session = _session(
@@ -396,7 +413,7 @@ async def test_never_approval_policy_rejects_without_asking(tmp_path: Path) -> N
     answer = await agent.run(session, "写文件")
 
     assert answer == "审批被拒绝。"
-    assert not (tmp_path / "a.txt").exists()
+    assert not (tmp_path.parent / "outside.txt").exists()
     assert "拒绝" in scripted.requests[1]["messages"][-1]["content"]
 
 
@@ -510,3 +527,196 @@ async def test_messages_are_persisted_with_session_store(tmp_path: Path) -> None
         {"role": "user", "content": "持久化问题"},
         {"role": "assistant", "content": "持久化回答"},
     ]
+
+
+async def test_escalation_allowed_once_writes_outside_workspace(tmp_path: Path) -> None:
+    """获准的一次性升权只对当前调用生效，并带上目标模式和理由。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps(
+            {
+                "path": "../outside.txt",
+                "content": "one",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session = _session(workspace)
+    service, approvals = _service(session, ApprovalOutcome.ALLOWED_ONCE)
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(workspace),
+        approval_service=service,
+    )
+    assert await agent.run(session, "写到外面") == "写好了。"
+
+    assert (tmp_path / "outside.txt").read_text(encoding="utf-8") == "one"
+    assert len(approvals) == 1
+    assert approvals[0].requested_mode is SandboxMode.DANGER_FULL_ACCESS
+    assert approvals[0].reason == "需要写到工作区外"
+    assert approvals[0].display_reason == "需要写到工作区外"
+
+
+async def test_escalation_does_not_persist_to_next_call(tmp_path: Path) -> None:
+    """同一回合的下一次调用没有升权参数时，仍按原沙箱模式处理。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    first = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps(
+            {
+                "path": "../outside.txt",
+                "content": "one",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
+    )
+    second = ToolCall(
+        id="c2",
+        name="write_file",
+        arguments=json.dumps({"path": "../outside.txt", "content": "two"}),
+    )
+    scripted = ScriptedLLM(
+        [_turn(tool_calls=[first]), _turn(tool_calls=[second]), _turn(text="完成。")]
+    )
+    session = _session(workspace)
+    service, approvals = _service(session, ApprovalOutcome.ALLOWED_ONCE)
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(workspace),
+        approval_service=service,
+    )
+    await agent.run(session, "先升权写，再普通写")
+
+    assert len(approvals) == 1
+    assert (tmp_path / "outside.txt").read_text(encoding="utf-8") == "one"
+    second_result = scripted.requests[2]["messages"][-1]
+    assert "路径越界" in second_result["content"]
+
+
+async def test_read_only_escalation_to_workspace_write(tmp_path: Path) -> None:
+    """read-only 下申请升到 workspace-write，获批后可写工作区内的文件。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps(
+            {
+                "path": "a.txt",
+                "content": "x",
+                "sandbox_permissions": "workspace-write",
+                "justification": "需要生成文件",
+            }
+        ),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY))
+    service, approvals = _service(session, ApprovalOutcome.ALLOWED_ONCE)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=service,
+    )
+
+    await agent.run(session, "写文件")
+
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+    assert [request.requested_mode for request in approvals] == [
+        SandboxMode.WORKSPACE_WRITE
+    ]
+
+
+async def test_invalid_escalation_pair_is_rejected_without_approval(
+    tmp_path: Path,
+) -> None:
+    """只给一个升权字段是参数错误：不弹审批、不写文件。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps(
+            {
+                "path": "a.txt",
+                "content": "x",
+                "sandbox_permissions": "danger-full-access",
+            }
+        ),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="参数不对。")])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+    )
+
+    await agent.run(session, "写文件")
+
+    assert not (tmp_path / "a.txt").exists()
+    assert "成对出现" in scripted.requests[1]["messages"][-1]["content"]
+
+
+async def test_escalation_to_same_or_narrower_mode_is_noop(tmp_path: Path) -> None:
+    """申请当前模式或更窄模式不需要审批，也不缩小实际权限。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps(
+            {
+                "path": "a.txt",
+                "content": "x",
+                "sandbox_permissions": "read-only",
+                "justification": "无实际作用",
+            }
+        ),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+    )
+
+    await agent.run(session, "写文件")
+
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+
+
+async def test_escalation_fields_follow_sandbox_mode_in_schema(tmp_path: Path) -> None:
+    """非 danger 模式公布升权字段；danger 模式下不公布。"""
+    schema_dumps: list[str] = []
+
+    for state in (
+        PermissionState(SandboxMode.WORKSPACE_WRITE),
+        PermissionState(SandboxMode.DANGER_FULL_ACCESS),
+    ):
+        scripted = ScriptedLLM([_turn(text="ok")])
+        session = _session(tmp_path, state)
+        agent = Agent(
+            llm=_llm(scripted),
+            registry=build_default_registry(
+                tmp_path,
+                confine_to_root=state.sandbox is not SandboxMode.DANGER_FULL_ACCESS,
+            ),
+            approval_service=_forbidden_service(session),
+        )
+        await agent.run(session, "hi")
+        tools = cast(list[dict[str, Any]], scripted.requests[0]["tools"])
+        properties = {
+            tool["function"]["name"]: tool["function"]["parameters"]["properties"]
+            for tool in tools
+        }
+        schema_dumps.append(json.dumps(properties))
+
+    assert "sandbox_permissions" in schema_dumps[0]
+    assert "justification" in schema_dumps[0]
+    assert "sandbox_permissions" not in schema_dumps[1]
+    assert "justification" not in schema_dumps[1]

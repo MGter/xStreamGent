@@ -141,7 +141,7 @@ def test_first_turn_generates_session_title(
 
 
 def test_approved_write_file(monkeypatch: Any, tmp_path: Path) -> None:
-    """模型调用 write_file 且用户输入 y：文件被写入，循环继续到最终回答。"""
+    """workspace-write 下工作区内写文件不再询问，直接成功。"""
     call = ToolCall(
         id="c1",
         name="write_file",
@@ -151,13 +151,11 @@ def test_approved_write_file(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
 
-    # input="y\n" 模拟用户在审批提示里敲 y 回车
-    result = CliRunner().invoke(
-        cli.main, ["run", "--cwd", str(tmp_path), "写文件"], input="y\n"
-    )
+    result = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "写文件"])
 
     assert result.exit_code == 0, result.output
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hi"
+    assert "允许执行 write_file？" not in result.output
     assert "工具调用  write_file" in result.output  # 展示了模型请求的工具调用
     assert "工具结果  已写入" in result.output  # 展示了工具结果预览
     assert "已经写好。" in result.output  # 最终回答被打印
@@ -166,11 +164,18 @@ def test_approved_write_file(monkeypatch: Any, tmp_path: Path) -> None:
 
 
 def test_denied_write_file_is_not_executed(monkeypatch: Any, tmp_path: Path) -> None:
-    """用户输入 n：文件不会被写入，拒绝结果回传给模型。"""
+    """升权请求被用户拒绝：越界文件不会被写入，拒绝结果回传给模型。"""
     call = ToolCall(
         id="c1",
         name="write_file",
-        arguments=json.dumps({"path": "denied.txt", "content": "should not exist"}),
+        arguments=json.dumps(
+            {
+                "path": "../denied.txt",
+                "content": "should not exist",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
     )
     fake = FakeLLM([_tool_turn(call), _final("好的，没有写入。")])
     monkeypatch.setattr(cli, "load_settings", _settings)
@@ -181,7 +186,7 @@ def test_denied_write_file_is_not_executed(monkeypatch: Any, tmp_path: Path) -> 
     )
 
     assert result.exit_code == 0, result.output
-    assert not (tmp_path / "denied.txt").exists()  # 没有执行写操作
+    assert not (tmp_path.parent / "denied.txt").exists()  # 没有执行写操作
     assert "拒绝" in fake.requests[1][-1]["content"]  # 模型收到了拒绝信息
     assert "好的，没有写入。" in result.output
 
@@ -290,7 +295,7 @@ def test_read_only_denies_write_without_prompt(monkeypatch: Any, tmp_path: Path)
     assert "允许执行 write_file？" not in result.output  # 没有弹出审批提示
     tool_message = fake.requests[1][-1]
     assert "read-only" in tool_message["content"]
-    assert "不允许执行 write_file" in tool_message["content"]
+    assert "file-write denied under read-only mode" in tool_message["content"]
 
 
 def test_danger_full_access_skips_approval_and_allows_outside_path(
@@ -351,6 +356,35 @@ def test_usage_is_printed(monkeypatch: Any, tmp_path: Path) -> None:
     assert "  · 模型 test-model · 权限 workspace-write\n" in result.output
     assert "  · 用量  本次  输入 10 / 输出 5 / 合计 15\n" in result.output
     assert (" " * 10 + "累计  输入 10 / 输出 5 / 合计 15\n") in result.output
+
+
+def test_run_command_in_workspace_sandbox_no_approval(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """workspace-write 下工作区内命令经沙箱执行，不再逐次询问。"""
+    from xsgent.agent.sandbox_linux import LandlockProvider, probe_landlock
+
+    abi = probe_landlock()
+    if abi is None:
+        pytest.skip("本机没有可用的 Landlock")
+    monkeypatch.setattr(cli, "select_sandbox_provider", lambda: LandlockProvider(abi))
+    call = ToolCall(
+        id="c1",
+        name="run_command",
+        arguments=json.dumps({"command": "echo hi > inside.txt; cat inside.txt"}),
+    )
+    fake = FakeLLM([_tool_turn(call), _final("写好了。")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    result = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "写文件"])
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "inside.txt").read_text(encoding="utf-8") == "hi\n"
+    assert "允许执行 run_command？" not in result.output
+    tool_message = fake.requests[1][-1]
+    assert tool_message["content"].startswith("退出码：0")
+    assert "hi" in tool_message["content"]
 
 
 def test_one_shot_session_can_be_resumed(monkeypatch: Any, tmp_path: Path) -> None:
@@ -437,7 +471,7 @@ def test_chat_slash_commands(monkeypatch: Any, tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "read_file [允许]" in result.output
     assert "write_file [拒绝]" in result.output
-    assert "run_command [拒绝]" in result.output
+    assert "run_command [允许]" in result.output
     assert "消息数：0" in result.output
     assert "恢复命令：xsgent resume" in result.output
     assert "当前权限模式：read-only" in result.output
@@ -740,7 +774,7 @@ def test_permission_is_persisted_across_resume(
     assert "允许执行 write_file？" not in second.output
     tool_message = second_fake.requests[1][-1]
     assert "read-only" in tool_message["content"]
-    assert "不允许执行 write_file" in tool_message["content"]
+    assert "file-write denied under read-only mode" in tool_message["content"]
 
 
 def test_explicit_permission_overrides_resumed_session(
@@ -776,12 +810,11 @@ def test_explicit_permission_overrides_resumed_session(
             "workspace-write",
             "写文件",
         ],
-        input="y\n",
     )
 
     assert second.exit_code == 0, second.output
     assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "ok"
-    assert "允许执行 write_file？" in second.output
+    assert "允许执行 write_file？" not in second.output
 
 
 def test_approval_events_are_persisted(monkeypatch: Any, tmp_path: Path) -> None:
@@ -789,7 +822,14 @@ def test_approval_events_are_persisted(monkeypatch: Any, tmp_path: Path) -> None
     call = ToolCall(
         id="c1",
         name="write_file",
-        arguments=json.dumps({"path": "a.txt", "content": "hi"}),
+        arguments=json.dumps(
+            {
+                "path": "../a.txt",
+                "content": "hi",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
     )
     fake = FakeLLM([_tool_turn(call), _final("已经写好。")])
     monkeypatch.setattr(cli, "load_settings", _settings)
@@ -809,7 +849,10 @@ def test_approval_events_are_persisted(monkeypatch: Any, tmp_path: Path) -> None
     assert len(asked) == len(decided) == 1
     assert asked[0]["request_id"] == decided[0]["request_id"]
     assert asked[0]["tool"] == "write_file"
+    assert asked[0]["requested_mode"] == "danger-full-access"
+    assert asked[0]["reason"] == "需要写到工作区外"
     assert decided[0]["outcome"] == "allowed-once"
+    assert (tmp_path.parent / "a.txt").read_text(encoding="utf-8") == "hi"
 
 
 def test_permission_command_shows_and_switches(
@@ -868,7 +911,7 @@ def test_permission_switch_applies_to_next_turn(
     assert result.exit_code == 0, result.output
     assert not (tmp_path / "a.txt").exists()
     assert "允许执行 write_file？" not in result.output
-    assert "不允许执行 write_file" in fake.requests[1][-1]["content"]
+    assert "file-write denied under read-only mode" in fake.requests[1][-1]["content"]
 
 
 def test_non_interactive_stdin_has_no_approval_channel(
@@ -879,7 +922,14 @@ def test_non_interactive_stdin_has_no_approval_channel(
     call = ToolCall(
         id="c1",
         name="write_file",
-        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+        arguments=json.dumps(
+            {
+                "path": "../unavailable.txt",
+                "content": "x",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要写到工作区外",
+            }
+        ),
     )
     fake = FakeLLM([_tool_turn(call), _final("没有审批通道。")])
     monkeypatch.setattr(cli, "load_settings", _settings)
@@ -890,7 +940,7 @@ def test_non_interactive_stdin_has_no_approval_channel(
     )
 
     assert result.exit_code == 0, result.output
-    assert not (tmp_path / "a.txt").exists()
+    assert not (tmp_path.parent / "unavailable.txt").exists()
     assert "允许执行 write_file？" not in result.output
     assert "unavailable" in fake.requests[1][-1]["content"]
 

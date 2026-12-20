@@ -25,6 +25,11 @@ from xsgent.agent.permissions import (  # 权限状态、预设与单次调用�
     confines_to_workspace,
     decide_permission,
 )
+from xsgent.agent.sandbox_linux import (  # 沙箱后端探测与展示
+    SandboxBackend,
+    SandboxProvider,
+    select_sandbox_provider,
+)
 from xsgent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
 from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
 from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
@@ -152,13 +157,37 @@ def _format_time(value: str) -> str:
 
 
 def _print_permission_warning(
-    state: PermissionState, renderer: TerminalRenderer
+    state: PermissionState,
+    renderer: TerminalRenderer,
+    provider: SandboxProvider | None,
 ) -> None:
-    """危险权限模式要在启动时明确提醒。"""
+    """启动时说明危险模式、沙箱后端缺失或部分强制执行。"""
     if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
         renderer.warning(
             f"{state.describe()}：已跳过所有审批，工具可以访问工作目录外的路径。"
         )
+        return
+    backend = provider.describe() if provider is not None else None
+    if backend is None:
+        renderer.warning(
+            "沙箱后端不可用（bwrap/Landlock 探测失败）："
+            "受约束模式下的命令会 fail-closed，拒绝执行。"
+        )
+        return
+    renderer.info(f"沙箱后端：{backend.label}")
+    if backend.enforcement != "full":
+        renderer.warning(
+            f"沙箱后端 {backend.label} 只能部分强制执行："
+            "旧 ABI 缺少 REFER/TRUNCATE 等写限制。"
+        )
+
+
+def _sandbox_backend_text(provider: SandboxProvider | None) -> str:
+    """给 /permission、/tools、/session 展示的后端说明。"""
+    backend: SandboxBackend | None = provider.describe() if provider is not None else None
+    if backend is None:
+        return "不可用（命令会 fail-closed）"
+    return backend.label
 
 
 def _apply_permission_option(session: Session, permission: str | None) -> None:
@@ -311,6 +340,7 @@ def _handle_slash_command(
     store: SessionStore,
     root: Path,
     renderer: TerminalRenderer,
+    provider: SandboxProvider | None,
 ) -> tuple[Session, bool]:
     """处理 /tools、/session、/clear、/exit 等命令，返回 (会话, 是否继续)。"""
     name, _, argument = command.partition(" ")  # 取命令名和参数，例如 /tools
@@ -334,6 +364,7 @@ def _handle_slash_command(
             renderer.info(
                 f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}"
             )
+            renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
             renderer.info(f"可选预设：{'、'.join(PRESETS)}")
             return session, True
         try:
@@ -393,16 +424,17 @@ def _handle_slash_command(
         }
         state = session.permission
         registry = build_default_registry(
-            root, confine_to_root=confines_to_workspace(state)
+            root,
+            confine_to_root=confines_to_workspace(state),
+            provider=provider,
         )
         renderer.info(f"当前权限模式：{state.describe()}")
         renderer.info(
             f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}"
         )
+        renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
         for tool in registry.list_tools():
-            decision = decide_permission(
-                state, requires_approval=tool.requires_approval
-            )
+            decision = decide_permission(state, tool_name=tool.name)
             renderer.info(
                 f"  - {tool.name} [{labels[decision]}]：{tool.description}"
             )
@@ -432,6 +464,7 @@ def _handle_slash_command(
             f"沙箱模式：{session.permission.sandbox.value}；"
             f"审批策略：{session.permission.approval.value}"
         )
+        renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
         renderer.info(f"恢复命令：xsgent resume {session.id}")
         return session, True
 
@@ -454,6 +487,7 @@ def _chat_loop(
     store: SessionStore,
     session: Session,
     renderer: TerminalRenderer,
+    provider: SandboxProvider | None,
 ) -> None:
     """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
     readline_module = _load_input_history()
@@ -480,6 +514,7 @@ def _chat_loop(
                     store=store,
                     root=root,
                     renderer=renderer,
+                    provider=provider,
                 )
                 if not keep_going:
                     return
@@ -490,6 +525,7 @@ def _chat_loop(
                 registry = build_default_registry(
                     root,
                     confine_to_root=confines_to_workspace(session.permission),
+                    provider=provider,
                 )
                 asyncio.run(
                     _run_agent_turn(
@@ -519,10 +555,11 @@ def _start_chat(
     renderer = TerminalRenderer(
         console, user_name=session.user_name, agent_name=session.agent_name
     )
-    _print_permission_warning(session.permission, renderer)
+    provider = select_sandbox_provider()
+    _print_permission_warning(session.permission, renderer, provider)
     _announce_session(session, renderer, resumed=resumed)
     renderer.info("输入 /help 查看命令，/exit 退出。")
-    _chat_loop(settings, cwd, store, session, renderer)
+    _chat_loop(settings, cwd, store, session, renderer, provider)
 
 
 def _common_options(func: Any) -> Any:
@@ -542,8 +579,9 @@ def _common_options(func: Any) -> Any:
         type=click.Choice(list(PRESETS)),
         default=None,
         help=(
-            "权限预设：read-only 只读；workspace-write 写/执行需确认；"
-            "danger-full-access 跳过审批并放开路径限制。"
+            "权限预设：read-only 只读（命令在沙箱中执行但写入被拒）；"
+            "workspace-write 工作区和 /tmp 可写（命令在沙箱中执行）；"
+            "danger-full-access 跳过沙箱与审批并放开路径限制。"
             "未指定时新会话用 workspace-write，恢复会话沿用已保存状态。"
         ),
     )(func)
@@ -696,12 +734,15 @@ def run(
         console, user_name=session.user_name, agent_name=session.agent_name
     )
     renderer.set_context(model=settings.model, permission=session.permission.describe())
-    _print_permission_warning(session.permission, renderer)
+    provider = select_sandbox_provider()
+    _print_permission_warning(session.permission, renderer, provider)
     if resumed:
         _announce_session(session, renderer, resumed=True)
     renderer.user(question)
     registry = build_default_registry(
-        cwd, confine_to_root=confines_to_workspace(session.permission)
+        cwd,
+        confine_to_root=confines_to_workspace(session.permission),
+        provider=provider,
     )
 
     try:

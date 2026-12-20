@@ -10,6 +10,8 @@ from typing import Any  # monkeypatch 的类型
 import pytest  # 测试框架
 
 from xsgent.agent import tools
+from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.tools import (  # 被测对象
     ToolError,
     build_default_registry,
@@ -23,7 +25,7 @@ def _registry(root: Path, **kwargs: Any) -> Any:
 
 
 def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
-    """三个内置工具都生成了 Schema，且读写/执行的审批标记正确。"""
+    """三个内置工具都生成了 Schema，升权字段按需公布。"""
     registry = _registry(tmp_path)
     schemas = registry.schemas()
 
@@ -34,12 +36,17 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
     read_schema = next(s for s in schemas if s["function"]["name"] == "read_file")
     assert "path" in read_schema["function"]["parameters"]["properties"]
 
-    # 只有读操作不需要审批
-    assert registry.requires_approval("read_file") is False
-    assert registry.requires_approval("write_file") is True
-    assert registry.requires_approval("run_command") is True
-    # 未知工具不弹审批（后面会直接报“未知工具”）
-    assert registry.requires_approval("nope") is False
+    # 默认不公布升权字段；显式打开后才出现成对字段
+    write_schema = next(s for s in schemas if s["function"]["name"] == "write_file")
+    assert "sandbox_permissions" not in write_schema["function"]["parameters"]["properties"]
+    assert "justification" not in write_schema["function"]["parameters"]["properties"]
+    with_escalation = registry.schemas(include_escalation=True)
+    write_with_escalation = next(
+        s for s in with_escalation if s["function"]["name"] == "write_file"
+    )
+    properties = write_with_escalation["function"]["parameters"]["properties"]
+    assert "sandbox_permissions" in properties
+    assert "justification" in properties
 
 
 async def test_read_file_returns_content(tmp_path: Path) -> None:
@@ -137,7 +144,8 @@ async def test_invalid_arguments_are_reported(tmp_path: Path) -> None:
 
 async def test_run_command_returns_exit_code_and_output(tmp_path: Path) -> None:
     """run_command 返回退出码，并合并 stderr。"""
-    registry = _registry(tmp_path)
+    # 不注入沙箱 provider 时，受约束模式会 fail-closed；这里直接测命令执行本身
+    registry = build_default_registry(tmp_path, confine_to_root=False)
 
     ok = await registry.execute("run_command", json.dumps({"command": "echo hello"}))
     assert ok.startswith("退出码：0")
@@ -153,7 +161,9 @@ async def test_run_command_returns_exit_code_and_output(tmp_path: Path) -> None:
 
 async def test_run_command_timeout_kills_process(tmp_path: Path) -> None:
     """命令超时后会被终止，并在短时间内返回错误。"""
-    registry = _registry(tmp_path, command_timeout=0.2)
+    registry = build_default_registry(
+        tmp_path, command_timeout=0.2, confine_to_root=False
+    )
 
     start = time.monotonic()
     with pytest.raises(ToolError, match="超时"):
@@ -183,3 +193,48 @@ async def test_read_file_output_is_truncated(tmp_path: Path, monkeypatch: Any) -
 
     assert result.startswith("01234")
     assert "已截断" in result
+
+
+async def test_write_file_read_only_returns_sandbox_marker(tmp_path: Path) -> None:
+    """read-only 下文件工具写入被拒，并带上统一标记和升权提示。"""
+    registry = _registry(tmp_path)
+    policy = SandboxExecutionPolicy(
+        mode=SandboxMode.READ_ONLY, workspace_root=tmp_path
+    )
+
+    with pytest.raises(ToolError, match="file-write denied under read-only mode"):
+        await registry.execute(
+            "write_file",
+            json.dumps({"path": "a.txt", "content": "x"}),
+            policy=policy,
+        )
+    assert not (tmp_path / "a.txt").exists()
+
+
+async def test_run_command_without_provider_fails_closed(tmp_path: Path) -> None:
+    """没有沙箱后端时，受约束模式的命令不能静默无隔离执行。"""
+    registry = _registry(tmp_path)
+
+    with pytest.raises(ToolError, match="sandbox: unavailable"):
+        await registry.execute("run_command", json.dumps({"command": "echo hi"}))
+
+
+async def test_additional_writable_root_is_allowed_for_write(tmp_path: Path) -> None:
+    """workspace-write 下额外可写根内的 write_file 被放行。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    registry = _registry(workspace)
+    policy = SandboxExecutionPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=workspace,
+        additional_writable_roots=(extra,),
+    )
+
+    await registry.execute(
+        "write_file",
+        json.dumps({"path": str(extra / "a.txt"), "content": "x"}),
+        policy=policy,
+    )
+    assert (extra / "a.txt").read_text(encoding="utf-8") == "x"
