@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio  # 同一轮的多个一次性子代理并发执行
 import json  # 解析模型给的原始参数以校验升权字段
 from collections.abc import Callable  # 回调函数的类型标注
 
 # 消息和工具参数在 OpenAI SDK 里的类型
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+from pydantic import ValidationError  # 校验 subagent 参数
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
 from xsgent.agent.compaction import (  # 上下文自动压缩
@@ -29,15 +31,26 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
     is_wider_mode,
 )
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
-from xsgent.agent.session import Session  # 会话：历史、用量、持久化
+from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
+from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
+    SUBAGENT_SYSTEM_NOTE,
+    SUBAGENT_TOOL_NAME,
+    SubagentArgs,
+    SubagentManager,
+    subagent_tool_schema,
+)
 from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参数限制
     MAX_JUSTIFICATION_CHARS,
     ToolError,
     ToolRegistry,
+    truncate_output,
 )
-from xsgent.config import (  # 默认上下文预算与压缩保留量
+from xsgent.config import (  # 默认上下文预算、压缩保留量与子代理限制
     DEFAULT_COMPACT_KEEP_TOKENS,
+    DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_MAX_SUBAGENT_DEPTH,
+    DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
 )
 from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
@@ -86,6 +99,10 @@ def _ignore_notice(message: str) -> None:
 
 def _ignore_status(phase: StatusPhase, detail: str) -> None:
     """默认的状态回调：什么都不做。"""
+
+
+# 子代理完成事件里保存的最终回答摘要最多多少字符（只用于审计，不进入父上下文）
+MAX_SUBAGENT_SUMMARY_CHARS = 200
 
 
 class AgentError(RuntimeError):
@@ -212,6 +229,11 @@ class Agent:
         auto_compact: bool = True,  # 接近预算时是否自动压缩历史
         judge_llm: LLM | None = None,  # /goal 评估器用的模型客户端（默认同主循环）
         goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS,  # 单个目标最多自动推进轮数
+        max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH,  # 子代理最大嵌套深度
+        max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS,  # 同时活跃子代理上限
+        subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,  # 单次子代理超时
+        subagent_manager: SubagentManager | None = None,  # 树内共享的容量池（子代理继承）
+        agent_label: str = "main",  # 审批等事件里的执行者来源标签
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
@@ -231,6 +253,16 @@ class Agent:
         if goal_max_rounds <= 0:
             raise ValueError("goal_max_rounds 必须大于 0")
         self._goal_max_rounds = goal_max_rounds
+        self._subagents = (
+            subagent_manager
+            if subagent_manager is not None
+            else SubagentManager(
+                max_depth=max_subagent_depth,
+                max_active=max_active_subagents,
+                timeout_seconds=subagent_timeout_seconds,
+            )
+        )
+        self._agent_label = agent_label
         self._on_text = on_text
         self._on_tool_call = on_tool_call
         self._on_tool_result = on_tool_result
@@ -332,12 +364,16 @@ class Agent:
             if goal is not None and goal.status is GoalStatus.ACTIVE
             else None
         )
+        subagent_note = (
+            SUBAGENT_SYSTEM_NOTE if self._subagents.can_delegate(session.depth) else None
+        )
         system_prompt = build_system_prompt(
             session.permission,
             agent_name=session.agent_name,
             user_name=session.user_name,
             sandbox_backend=sandbox_backend,
             goal_note=note,
+            subagent_note=subagent_note,
         )
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
@@ -347,6 +383,8 @@ class Agent:
                 session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
             )
         )
+        if self._subagents.can_delegate(session.depth):
+            tools.append(subagent_tool_schema())
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
@@ -425,16 +463,34 @@ class Agent:
                 if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
                     return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
 
-                # 按模型给出的顺序逐个执行工具（审批也在其中进行）
-                for call in turn.tool_calls:
-                    self._on_tool_call(call)  # 先展示“要调用什么”
-                    result = await self._execute_tool(call, session)  # 审批 + 执行
-                    self._on_tool_result(call, result)  # 展示结果
-                    tool_call_count += 1
-                    # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-                    session.append_message(
-                        {"role": "tool", "tool_call_id": call.id, "content": result}
-                    )
+                calls = turn.tool_calls
+                if len(calls) > 1 and all(
+                    call.name == SUBAGENT_TOOL_NAME for call in calls
+                ):
+                    # 同一条回复里的多个一次性子代理并发执行；结果仍按原顺序回传
+                    async def _run_one(call: ToolCall) -> str:
+                        self._on_tool_call(call)
+                        result = await self._execute_tool(call, session)
+                        self._on_tool_result(call, result)
+                        return result
+
+                    results = await asyncio.gather(*(_run_one(call) for call in calls))
+                    for call, result in zip(calls, results, strict=True):
+                        tool_call_count += 1
+                        session.append_message(
+                            {"role": "tool", "tool_call_id": call.id, "content": result}
+                        )
+                else:
+                    # 按模型给出的顺序逐个执行工具（审批也在其中进行）
+                    for call in calls:
+                        self._on_tool_call(call)  # 先展示“要调用什么”
+                        result = await self._execute_tool(call, session)  # 审批 + 执行
+                        self._on_tool_result(call, result)  # 展示结果
+                        tool_call_count += 1
+                        # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
+                        session.append_message(
+                            {"role": "tool", "tool_call_id": call.id, "content": result}
+                        )
                 # 工具批次结束，下一轮模型请求前回到“思考中”
                 self._emit_status(StatusPhase.THINKING, "")
 
@@ -469,6 +525,8 @@ class Agent:
         self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
         permission = session.permission
         mode = permission.sandbox
+        if call.name == SUBAGENT_TOOL_NAME:
+            return await self._run_subagent(call, session)
         try:
             escalation = parse_escalation(call.name, call.arguments, mode)
         except EscalationError as exc:
@@ -483,6 +541,7 @@ class Agent:
                 reason=escalation.justification,
                 display_reason=escalation.justification,
                 requested_mode=escalation.target,
+                agent=self._agent_label,
             )
             self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
             outcome = await self._approval.request(request)
@@ -504,3 +563,112 @@ class Agent:
             return f"错误：{exc}"
         except Exception as exc:  # 工具实现里的意外 bug 也不能让整个 Agent 崩掉
             return f"错误：工具执行时出现异常（{type(exc).__name__}）：{exc}"
+
+    async def _run_subagent(self, call: ToolCall, session: Session) -> str:
+        """执行一次一次性子代理调用：独立子会话，只把最终回答回传给父级。"""
+        if not self._subagents.can_delegate(session.depth):
+            return (
+                f"错误：SUBAGENT_DEPTH_EXCEEDED：当前深度 {session.depth} 已达上限 "
+                f"{self._subagents.max_depth}，不能继续派生；请自己完成任务。"
+            )
+        try:
+            args = SubagentArgs.model_validate_json(call.arguments or "{}")
+        except ValidationError as exc:
+            return f"错误：subagent 的参数不合法：{exc}"
+
+        if not self._subagents.try_acquire():
+            return self._subagents.limit_error()
+        label = self._subagents.next_label()
+        self._on_notice(f"子代理 {label} 开始：{args.description}")
+
+        child: Session | None = None
+        answer = ""
+        status = "failed"
+        error: str | None = None
+        try:
+            try:
+                child = create_child_session(session, label=label)
+            except Exception as exc:
+                error = f"无法创建子会话（{type(exc).__name__}）：{exc}"
+                return f"错误：SUBAGENT_SESSION_ERROR：{error}"
+            session.record_subagent_started(
+                child_id=child.id, label=label, description=args.description
+            )
+            # 子代理复用同一个模型客户端、工具注册表和容量池，但有自己的会话与审批窗口；
+            # 权限沿用父会话当前状态（只相同、不更宽），审批请求带来源标签冒泡到父级。
+            def child_status(phase: StatusPhase, detail: str) -> None:
+                """子代理内部阶段不覆盖父级；只有审批等待需要暂停父级状态行。"""
+                if phase is StatusPhase.AWAITING_APPROVAL:
+                    self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
+                else:
+                    self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
+
+            child_agent = Agent(
+                llm=self._llm,
+                judge_llm=self._judge_llm,
+                registry=self._registry,
+                approval_service=self._approval.child(child),
+                max_turns=self._max_turns,
+                max_context_tokens=self._max_context_tokens,
+                compact_keep_tokens=self._compact_keep_tokens,
+                auto_compact=self._auto_compact,
+                goal_max_rounds=self._goal_max_rounds,
+                subagent_manager=self._subagents,
+                agent_label=label,
+                on_notice=lambda message: self._on_notice(f"[{label}] {message}"),
+                on_status=child_status,
+            )
+            try:
+                async with asyncio.timeout(self._subagents.timeout_seconds):
+                    answer = await child_agent.run(child, args.prompt)
+                status = "completed"
+            except TimeoutError:
+                status = "timeout"
+                error = f"超过 {self._subagents.timeout_seconds:g} 秒被取消"
+            except asyncio.CancelledError:
+                status = "cancelled"
+                error = "调用被取消"
+                raise
+            except Exception as exc:
+                status = "failed"
+                error = f"{type(exc).__name__}：{exc}"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status = "failed"
+            error = f"子代理流程失败（{type(exc).__name__}）：{exc}"
+        finally:
+            try:
+                if child is not None:
+                    summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
+                    try:
+                        session.record_subagent_result(
+                            child_id=child.id,
+                            label=label,
+                            description=args.description,
+                            status=status,
+                            usage=child.usage,
+                            summary=summary_text,
+                            error=error,
+                        )
+                    except Exception:
+                        # 取消/超时路径上记录失败不能掩盖原始取消；完成路径照常上抛
+                        if status == "completed":
+                            raise
+            finally:
+                self._subagents.release()
+
+        if status == "completed":
+            self._on_notice(f"子代理 {label} 完成：{args.description}")
+            return truncate_output(answer)
+        if status == "timeout":
+            self._on_notice(f"子代理 {label} 超时：{args.description}")
+            return (
+                f"错误：SUBAGENT_TIMEOUT：子代理 {label}（{args.description}）{error}，"
+                "本次调用没有结果。可以把任务拆小后重试。"
+            )
+        self._on_notice(f"子代理 {label} 失败：{args.description}")
+        return (
+            f"错误：SUBAGENT_FAILED：子代理 {label}（{args.description}）执行失败："
+            f"{error or '未知错误'}；本次调用没有结果。"
+        )

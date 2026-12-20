@@ -122,6 +122,13 @@ class Session:
     goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
+    # 子会话元信息：根会话的 parent_id/root_id 为 None、depth=0
+    parent_id: str | None = None  # 直接父会话 id
+    root_id: str | None = None  # 所属委派树的根会话 id
+    depth: int = 0  # 在委派树中的深度（根为 0）
+    label: str | None = None  # 子代理展示/审计标签，例如 subagent-1
+    # 本会话派生的子代理累计用量（从 subagent/completed 事件重放）
+    subagent_usage: TokenUsage = field(default_factory=TokenUsage)
     # 压缩状态：逻辑消息 = [检查点摘要] + 原始消息[boundary:]，原始日志不删除
     raw_message_count: int = field(default=0, repr=False, compare=False)
     compaction_boundary: int = field(default=0, repr=False, compare=False)
@@ -219,6 +226,50 @@ class Session:
         payload.setdefault("at", _now_iso())
         if self.store is not None:
             self.store.append_event(self.id, payload)
+
+    def record_subagent_started(
+        self, *, child_id: str, label: str, description: str
+    ) -> None:
+        """记录一次子代理派发的开始（审计事件，不进入模型上下文）。"""
+        self.append_audit_event(
+            {
+                "type": "subagent/started",
+                "child_id": child_id,
+                "label": label,
+                "description": description,
+            }
+        )
+
+    def record_subagent_result(
+        self,
+        *,
+        child_id: str,
+        label: str,
+        description: str,
+        status: str,
+        usage: TokenUsage,
+        summary: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """记录一次子代理结束：状态、子会话用量与摘要，并累计到子代理用量。"""
+        event: dict[str, Any] = {
+            "type": "subagent/completed",
+            "child_id": child_id,
+            "label": label,
+            "description": description,
+            "status": status,
+            "usage": {
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+            },
+        }
+        if summary:
+            event["summary"] = summary
+        if error:
+            event["error"] = error
+        self.append_audit_event(event)
+        self.subagent_usage = self.subagent_usage + usage
 
     def set_permission_state(self, new_state: PermissionState) -> bool:
         """把两条轴更新到 new_state，追加事件；状态没变化时返回 False。
@@ -423,8 +474,19 @@ class SessionStore:
         except OSError as exc:
             raise SessionError(f"无法写入会话文件 {path}：{exc}") from exc
 
-    def create(self, cwd: Path) -> Session:
-        """创建一个新会话，写入 meta 行，返回 Session 对象。"""
+    def create(
+        self,
+        cwd: Path,
+        *,
+        parent_id: str | None = None,
+        root_id: str | None = None,
+        depth: int = 0,
+        label: str | None = None,
+    ) -> Session:
+        """创建一个新会话，写入 meta 行，返回 Session 对象。
+
+        传入 parent_id 时创建子会话：meta 额外记录 parent_id / root_id / depth / label。
+        """
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -441,17 +503,25 @@ class SessionStore:
             cwd=str(cwd),
             store=self,
             path=path,
+            parent_id=parent_id,
+            root_id=root_id,
+            depth=depth,
+            label=label,
         )
-        self.append_event(
-            session_id,
-            {
-                "type": "meta",
-                "version": 1,  # 文件格式版本，方便以后升级
-                "id": session_id,
-                "created_at": created_at,
-                "cwd": str(cwd),
-            },
-        )
+        meta_event: dict[str, Any] = {
+            "type": "meta",
+            "version": 1,  # 文件格式版本，方便以后升级
+            "id": session_id,
+            "created_at": created_at,
+            "cwd": str(cwd),
+        }
+        if parent_id is not None:
+            meta_event["parent_id"] = parent_id
+            meta_event["root_id"] = root_id if root_id is not None else parent_id
+            meta_event["depth"] = depth
+            if label is not None:
+                meta_event["label"] = label
+        self.append_event(session_id, meta_event)
         return session
 
     def list_sessions(self) -> list[SessionSummary]:
@@ -470,6 +540,8 @@ class SessionStore:
                 )
             except (SessionError, OSError):
                 continue  # 单个文件损坏不应该让整个列表失败
+            if session.parent_id is not None:
+                continue  # 子代理会话不出现在会话列表/继续最近会话的候选里
             summaries.append(
                 SessionSummary(
                     id=session.id,
@@ -529,6 +601,11 @@ class SessionStore:
         compaction_summary: str | None = None
         compaction_count = 0
         goal: GoalState | None = None  # 重放出来的目标状态（最后一个 goal 快照生效）
+        parent_id: str | None = None
+        root_id: str | None = None
+        depth = 0
+        label: str | None = None
+        subagent_usage = TokenUsage()  # 子代理累计用量
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -660,6 +737,21 @@ class SessionStore:
                             ) from exc
                     elif kind == "goal/cleared":
                         goal = None
+                    elif kind == "subagent/completed":
+                        raw_usage = event.get("usage")
+                        if isinstance(raw_usage, dict):
+                            try:
+                                subagent_usage = subagent_usage + TokenUsage(
+                                    prompt_tokens=int(raw_usage.get("prompt_tokens", 0)),
+                                    completion_tokens=int(
+                                        raw_usage.get("completion_tokens", 0)
+                                    ),
+                                    total_tokens=int(raw_usage.get("total_tokens", 0)),
+                                )
+                            except (TypeError, ValueError) as exc:
+                                raise SessionError(
+                                    f"会话文件损坏：{path} 第 {line_no} 行子代理用量格式不对"
+                                ) from exc
                     # 其他未知事件类型留给未来版本，先忽略
         except OSError as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
@@ -670,6 +762,26 @@ class SessionStore:
         cwd = meta.get("cwd")
         if not isinstance(created_at, str) or not isinstance(cwd, str):
             raise SessionError(f"会话文件 meta 记录不完整：{path}")
+        raw_parent = meta.get("parent_id")
+        if raw_parent is not None:
+            if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(
+                raw_parent
+            ):
+                raise SessionError(f"会话文件 meta 记录的 parent_id 不合法：{path}")
+            parent_id = raw_parent
+            raw_root = meta.get("root_id", raw_parent)
+            if not isinstance(raw_root, str) or not SESSION_ID_PATTERN.fullmatch(raw_root):
+                raise SessionError(f"会话文件 meta 记录的 root_id 不合法：{path}")
+            root_id = raw_root
+            raw_depth = meta.get("depth", 1)
+            if isinstance(raw_depth, bool) or not isinstance(raw_depth, int) or raw_depth < 1:
+                raise SessionError(f"会话文件 meta 记录的 depth 不合法：{path}")
+            depth = raw_depth
+            raw_label = meta.get("label")
+            if raw_label is not None:
+                if not isinstance(raw_label, str) or not raw_label.strip():
+                    raise SessionError(f"会话文件 meta 记录的 label 不合法：{path}")
+                label = raw_label.strip()
 
         raw_count = len(raw_messages)
         if compaction_summary is not None:
@@ -692,6 +804,11 @@ class SessionStore:
             goal=goal,
             user_name=user_name,
             agent_name=agent_name,
+            parent_id=parent_id,
+            root_id=root_id,
+            depth=depth,
+            label=label,
+            subagent_usage=subagent_usage,
             raw_message_count=raw_count,
             compaction_boundary=compaction_boundary,
             compaction_summary=compaction_summary,
@@ -699,3 +816,35 @@ class SessionStore:
             store=self,
             path=path,
         )
+
+
+def create_child_session(parent: Session, *, label: str | None = None) -> Session:
+    """创建挂在 parent 下的子会话（独立 JSONL；父没有 store 时只留在内存）。
+
+    子会话继承父会话的工作目录与委派树信息，depth = 父 depth + 1；
+    子会话没有目标（/goal 不继承），也不继承父会话的对话历史。
+    """
+    root_id = parent.root_id if parent.root_id is not None else parent.id
+    depth = parent.depth + 1
+    if parent.store is not None:
+        child = parent.store.create(
+            Path(parent.cwd),
+            parent_id=parent.id,
+            root_id=root_id,
+            depth=depth,
+            label=label,
+        )
+    else:
+        child = Session(
+            id=f"{parent.id}-sub-{secrets.token_hex(3)}",
+            created_at=_now_iso(),
+            cwd=parent.cwd,
+            parent_id=parent.id,
+            root_id=root_id,
+            depth=depth,
+            label=label,
+        )
+    # 继承父级当前权限快照（只相同、不更宽）；非默认状态会写入子会话事件
+    child.set_permission_state(parent.permission)
+    child.set_names(user_name=parent.user_name, agent_name=parent.agent_name)
+    return child

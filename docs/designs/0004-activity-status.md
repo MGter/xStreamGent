@@ -105,6 +105,8 @@ class StatusTracker:
 
 `llm.py` P1 不改；不解析 reasoning 字段。
 
+**与一次性子代理的兼容（合并 master `3a3dae0` 后）**：子代理 `child_agent` 的内部阶段不直接覆盖父级状态行。`_run_subagent` 传入包装回调 `child_status`：只有 `AWAITING_APPROVAL` 原样冒泡到父级（暂停父级状态行并排除审批等待耗时），其余子代理阶段统一映射回父级的 `TOOL_RUNNING, "subagent"`（与父级去重后等价于保持「调用工具 subagent」）。子代理并发执行时父级仍只显示一条工具状态。
+
 `cli.py:_run_agent_turn` 把 `on_status` 接到 `printer.status`。手动 `/compact` 不使用 `Agent`，在 `cli.py:_compact_session_turn` 中直接 `renderer.start_status()` → `renderer.status(StatusPhase.COMPACTING)` → 结束时 `renderer.stop_status(...)`。
 
 ### 3.4 计时口径（已确认）
@@ -195,7 +197,7 @@ def cancel_message(self, *, include_round: bool = True) -> str: ...
 | 文件 | 改动 |
 |---|---|
 | `src/xsgent/status.py`（新） | `StatusPhase`、`StatusSnapshot`、`StatusTracker`、`phase_label`、`spinner_glyph`、`format_elapsed`、`format_status_line` |
-| `src/xsgent/agent/loop.py` | `OnStatus` 回调、`_emit_status` 去重；`_run_round` / `_collect_turn` / `_execute_tool` / `run` 的阶段与审批等待埋点；不影响现有回调顺序与返回值 |
+| `src/xsgent/agent/loop.py` | `OnStatus` 回调、`_emit_status` 去重；`_run_round` / `_collect_turn` / `_execute_tool` / `run` 的阶段与审批等待埋点；子代理 `child_status` 仅向父级透传 `AWAITING_APPROVAL`；不影响现有回调顺序与返回值 |
 | `src/xsgent/render.py` | `default_status_enabled`、`_supports_unicode_spinner`、`StatusDisplay`、`StatusLine`、`TerminalStatusDisplay`；`ChatRenderer` 协议扩展；`TerminalRenderer` 的 `start_status/status/stop_status/cancel_message` 与 `finish(completed=...)` |
 | `src/xsgent/cli.py` | `_run_agent_turn` 接 `on_status` 与 `start_status`/`finish(completed=...)`；`_compact_session_turn` 复用状态行；`--no-status` 选项；取消文案带耗时；`run`/`chat`/`resume` 传入 `status_enabled` |
 | `src/xsgent/tui/renderer.py` | `start_status` / `status` / `stop_status` 空实现，`finish(completed=...)` 兼容 |
@@ -203,6 +205,7 @@ def cancel_message(self, *, include_round: bool = True) -> str: ...
 | `tests/test_agent.py` | 状态事件顺序（思考 → 工具 → 思考 → 生成）与审批等待事件 |
 | `tests/test_render.py` | 审批暂停/恢复顺序、完成/取消/出错耗时脚注、手动压缩 stop_status、`StatusLine`、默认开关、`TerminalStatusDisplay` 启停与假终端 Live 输出 |
 | `tests/test_cli.py` | `--no-status` 与耗时脚注开关的端到端测试 |
+| `tests/test_subagent.py` | 合并后补充：子代理审批冒泡发出父级 `AWAITING_APPROVAL`，其余内部阶段不覆盖父级 `调用工具 subagent` |
 
 **未改动**：`src/xsgent/llm.py`（P1 不解析 reasoning）、`session.py`（不落盘耗时）、`approval.py`（审批语义不变）、`prompt.py`、`tools.py`、`config.py`。
 
@@ -247,10 +250,10 @@ def cancel_message(self, *, include_round: bool = True) -> str: ...
 
 ## 9. 实现记录与验证（2026-12-21，`feat/status`）
 
-- 分支：`feat/status`（worktree `D:/Project/xStreamGent-status`，基于 `master` `795c423`）；未 push、未合并。
+- 分支：`feat/status`（worktree `D:/Project/xStreamGent-status`）；首个提交 `510831c` 基于 `795c423`，随后合并 master `3a3dae0`（一次性子代理 S0）并解决 `loop.py` / `requirements.md` 冲突；未 push、未合并到 master。
 - 实现范围：P1 全部内容（第 5 节文件清单）；`llm.py` 无改动，`session.py` 格式无变化。
 - 自动化验证（Windows）：
-  - `.venv/Scripts/python -m pytest -q`：**276 passed, 8 skipped**（原有 261 项 + 新增 15 项：`test_status.py` 5 项、`test_agent.py` 2 项、`test_render.py` 7 项、`test_cli.py` 1 项）。
+  - `.venv/Scripts/python -m pytest -q`：**291 passed, 8 skipped**（合并后基线 276 项 + 本功能新增 15 项：`test_status.py` 5 项、`test_agent.py` 2 项、`test_render.py` 7 项、`test_cli.py` 1 项；`test_subagent.py` 增加审批状态断言）。
   - `.venv/Scripts/python -m ruff check src tests`：所有检查通过。
   - `.venv/Scripts/python -m pyright --pythonpath .venv/Scripts/python.exe`：0 errors, 0 warnings。
 - 待人工验收：真实 TTY 下的视觉节奏（Windows Terminal / Git Bash）、升权审批提示与状态行交替、`Ctrl-C` 取消、长输出滚动时 Live 重绘是否舒适；这些无法在无头测试中完全覆盖。

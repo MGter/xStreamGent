@@ -162,8 +162,10 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "tool_call_id": "c1",
         "content": "已写入 a.txt（2 字符）",
     }
-    # 每次请求都把三个工具的 Schema 一起发给模型
-    assert len(scripted.requests[0]["tools"]) == 3
+    # 每次请求都把三个内置工具 + 一次性 subagent 的 Schema 一起发给模型
+    assert len(scripted.requests[0]["tools"]) == 4
+    tool_names = [tool["function"]["name"] for tool in scripted.requests[0]["tools"]]
+    assert tool_names == ["read_file", "write_file", "run_command", "subagent"]
 
 
 async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> None:

@@ -81,10 +81,28 @@ def format_tool_call(call: ToolCall, max_chars: int = 800) -> str:
 class ApprovalService:
     """按会话策略分发审批请求，并写入成对的审计事件。"""
 
-    def __init__(self, session: Session, responders: Sequence[ApprovalResponder] = ()) -> None:
+    def __init__(
+        self,
+        session: Session,
+        responders: Sequence[ApprovalResponder] = (),
+        *,
+        _dispatch_lock: asyncio.Lock | None = None,
+    ) -> None:
         self._session = session
         self._responders = list(responders)
         self._turn_open = False  # 只有 Agent 回合打开时才允许审批
+        # 同一个委派树共用分发锁：并发子代理同时请求审批时一次只弹一个提示
+        self._dispatch_lock = (
+            _dispatch_lock if _dispatch_lock is not None else asyncio.Lock()
+        )
+
+    def child(self, session: Session) -> ApprovalService:
+        """为子会话创建独立回合窗口、共用应答者与分发锁的审批服务。"""
+        return ApprovalService(
+            session,
+            responders=self._responders,
+            _dispatch_lock=self._dispatch_lock,
+        )
 
     def begin_turn(self) -> None:
         """Agent 回合开始：打开审批窗口。"""
@@ -159,23 +177,24 @@ class ApprovalService:
                 # 策略在应答者分发之前生效，后来的应答者也无法绕过
                 outcome = ApprovalOutcome.REJECTED
             else:
-                for responder in self._responders:
-                    try:
-                        result = await responder(request)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        outcome = ApprovalOutcome.UNAVAILABLE
+                async with self._dispatch_lock:  # 同一棵树一次只发一个审批请求
+                    for responder in self._responders:
+                        try:
+                            result = await responder(request)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            outcome = ApprovalOutcome.UNAVAILABLE
+                            break
+                        if result is None:
+                            continue  # 这个应答者不负责，继续后面的
+                        if isinstance(result, ApprovalOutcome):
+                            outcome = result
+                        else:
+                            outcome = ApprovalOutcome.UNAVAILABLE  # 非法返回值
                         break
-                    if result is None:
-                        continue  # 这个应答者不负责，继续后面的
-                    if isinstance(result, ApprovalOutcome):
-                        outcome = result
-                    else:
-                        outcome = ApprovalOutcome.UNAVAILABLE  # 非法返回值
-                    break
-                if outcome is None:
-                    outcome = ApprovalOutcome.UNAVAILABLE
+                    if outcome is None:
+                        outcome = ApprovalOutcome.UNAVAILABLE
         except asyncio.CancelledError:
             # 取消也要留下配对记录，然后继续向上传播取消
             with contextlib.suppress(SessionError):
@@ -195,11 +214,13 @@ def terminal_responder() -> ApprovalResponder:
     """返回终端应答者：在后台线程里显示 y/n 提示，默认拒绝。"""
 
     async def respond(request: ApprovalRequest) -> ApprovalOutcome:
-        prompt = f"允许执行 {request.tool_name}？"
+        # 子代理的审批请求带来源标签，避免用户不知道是谁在申请
+        source = f"[{request.agent}] " if request.agent not in ("", "main") else ""
+        prompt = f"{source}允许执行 {request.tool_name}？"
         if request.requested_mode is not None:
             reason = request.display_reason or request.reason or "未说明理由"
             prompt = (
-                f"申请将 {request.tool_name} 的权限提升到 "
+                f"{source}申请将 {request.tool_name} 的权限提升到 "
                 f"{request.requested_mode.value}：{reason}。{prompt}"
             )
         try:

@@ -122,6 +122,19 @@
 **验收：** 在 `chat` 里 `/goal <可判定条件>` 后自动推进多轮直到评估器判 met 或触发护栏；重启后目标、轮数、用量基线仍在。
 设计见 [docs/designs/0003-goal.md](docs/designs/0003-goal.md)，调研见 [docs/research/goal-mechanisms.md](docs/research/goal-mechanisms.md)。
 
+### M2.8 一次性子代理（S0，初步实现）
+
+- [x] `subagent` 工具（`description` / `prompt`）：全新上下文的子会话执行，只把最终文本回传父会话
+- [x] 子会话独立 JSONL（`meta` 带 `parent_id` / `root_id` / `depth` / `label`），不继承父对话历史与 `/goal`
+- [x] 权限沿用父级快照（只相同、不更宽）；子代理升权仍走审批并带 `[subagent-N]` 来源标签冒泡父级
+- [x] 树上共享容量池：深度上限（默认 1）、活跃上限（默认 4，满了拒绝不排队）、单次超时（默认 600 秒）
+- [x] 同一回复里的多个 `subagent` 调用并发执行，结果按原顺序回传；取消/超时传播并释放名额
+- [x] 父会话记录 `subagent/started` / `subagent/completed` 审计；子用量累计到 `subagent_usage`，`/session` 展示
+- [ ] 后续（S1–S3）：工作区任务板（CAS 认领/DAG/验收）、常驻可续 worker、worktree 隔离与合并
+
+**验收：** 父会话委派独立子任务，子会话写入自己的 JSONL 且看不到父历史；超过深度/活跃上限被拒绝；子代理越权申请被拒后工具不执行；`/session` 显示子代理累计用量。
+设计决定见 [docs/decisions/0014-subagent-s0.md](docs/decisions/0014-subagent-s0.md)，调研见 [docs/research/subagents-and-task-board.md](docs/research/subagents-and-task-board.md)。
+
 ### M3 扩展
 
 - [ ] MCP 客户端：连接一个现成 MCP server 并把其工具加入注册表
@@ -177,6 +190,7 @@ Session store (JSONL)
 | `agent/tools.py` | 工具注册、schema、执行 |
 | `agent/permissions.py` | 沙箱/审批两条轴与预设 |
 | `agent/goal.py` | 长任务目标状态、独立评估器与续跑提示词 |
+| `agent/subagent.py` | 一次性子代理参数、容量池与提示词说明 |
 | `agent/approval.py` | 审批服务、应答者链与终端交互 |
 | `agent/sandbox_linux.py` | 逐调用策略、bwrap/Landlock provider 与失败分类 |
 | `agent/sandbox_landlock_exec.py` | Landlock helper（安装规则后 exec 原命令） |
@@ -200,6 +214,7 @@ xStreamGent/
 │   │   ├── tools.py
 │   │   ├── approval.py
 │   │   ├── goal.py
+│   │   ├── subagent.py
 │   │   ├── sandbox_linux.py
 │   │   ├── sandbox_landlock_exec.py
 │   │   └── session.py
@@ -402,6 +417,9 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 | 压缩后保留的最近原文量 | `XSGENT_COMPACT_KEEP_TOKENS` | `compact_keep_tokens` | `15000` |
 | 单个目标最多自动推进轮数 | `XSGENT_GOAL_MAX_ROUNDS` | `goal_max_rounds` | `10` |
 | `/goal` 评估器模型 | `XSGENT_JUDGE_MODEL` | `judge_model` | 空（用主模型） |
+| 子代理最大嵌套深度 | `XSGENT_MAX_SUBAGENT_DEPTH` | `max_subagent_depth` | `1` |
+| 同时活跃的子代理上限 | `XSGENT_MAX_ACTIVE_SUBAGENTS` | `max_active_subagents` | `4` |
+| 单次子代理超时（秒） | `XSGENT_SUBAGENT_TIMEOUT_SECONDS` | `subagent_timeout_seconds` | `600` |
 | 助手名称 | `XSGENT_AGENT_NAME` | `agent_name` | `xSgent` |
 | 用户名称 | `XSGENT_USER_NAME` | `user_name` | `user` |
 
@@ -416,6 +434,9 @@ max_context_tokens = 128000
 compact_keep_tokens = 15000
 goal_max_rounds = 10
 judge_model = ""   # 留空或删除表示用主模型；例如 "gpt-4o-mini"
+max_subagent_depth = 1
+max_active_subagents = 4
+subagent_timeout_seconds = 600
 agent_name = "xSgent"
 user_name = "user"
 ```
@@ -455,6 +476,15 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   进入下一轮；达到护栏时停止自动续跑（预算用尽标记 `budget_limited`，其余保持
   `active`）。暂停、恢复、清除、改预算分别用 `/goal pause|resume|clear|budget <N>`；
   `resume` 会立即续跑。状态、轮数、本目标用量与最近评估见无参 `/goal` 和 `/session`。
+- 子代理（S0 一次性）：模型可调用 `subagent`（`description` + `prompt`）把独立子任务交给
+  全新上下文的子会话；子会话有自己的 JSONL（`meta` 记录 `parent_id` / `root_id` / `depth` /
+  `label`），不继承父历史与 `/goal`，权限沿用父级快照（只相同、不更宽），升权审批带
+  `[subagent-N]` 来源冒泡到父级应答者。树内共享容量池：默认深度 1、同时活跃 4（满了
+  返回 `AGENT_LIMIT_REACHED` 不排队）、单次超时 600 秒。同一回复里的多个 `subagent` 调用
+  并发执行，只把最终回答作为工具结果回传（≤20000 字符）；父会话记录 `subagent/started` /
+  `subagent/completed` 事件（含状态、子用量、摘要、错误），子用量累计到
+  `subagent_usage`（`/session` 单独一行展示）。子会话不出现在 `xsgent sessions` 列表里，
+  但可显式 `xsgent resume <子会话 id>` 查看。
 - 上下文压缩：`/compact` 手动触发；历史估算达到预算的 80% 时，Agent 在发请求前
   自动压缩。较早消息由模型写成结构化交接摘要（目标、约束、决策、工作状态、相关文件、
   错误与修复、下一步），最近原文默认保留 15000 Token（且不超过预算的 1/4）。
@@ -464,7 +494,8 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 - 会话文件：`~/.xsgent/sessions/<id>.jsonl`，
   一行一个事件（`meta` / `message` / `usage` / `compaction` / `goal` / `goal/cleared` /
   `sandbox/mode` / `approval/policy` / `permission/preset` / `approval/asked` /
-  `approval/decided` / `identity/user` / `identity/agent` / `session/title`），只追加，
+  `approval/decided` / `identity/user` / `identity/agent` / `session/title` /
+  `subagent/started` / `subagent/completed`），只追加，
   加载时按顺序重放（最后一个 `goal` 快照生效）。
 - Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
 - 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，
