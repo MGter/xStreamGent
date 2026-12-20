@@ -77,21 +77,38 @@ def format_count(value: int) -> str:
     return str(value)
 
 
+def tool_result_preview_parts(
+    result: str,
+    *,
+    max_lines: int = TOOL_RESULT_PREVIEW_LINES,
+    max_chars: int = TOOL_RESULT_PREVIEW_CHARS,
+) -> tuple[str, str]:
+    """把工具结果切成 (预览正文, 省略提示后缀)。
+
+    后缀为空串表示没有省略；否则可能是直接接在末尾的“后续省略”提示，
+    或以换行开头的“还有 N 行”提示。调用方按自己的排版决定怎么接。
+    """
+    lines = result.splitlines() or [""]
+    hidden_lines = max(0, len(lines) - max_lines)
+    preview = "\n".join(lines[:max_lines])
+    truncated_chars = len(preview) > max_chars
+    if truncated_chars:
+        preview = preview[:max_chars]
+    if truncated_chars and hidden_lines:
+        suffix = f"…（后续省略，另有 {hidden_lines} 行未显示）"
+    elif truncated_chars:
+        suffix = "…（后续省略）"
+    elif hidden_lines:
+        suffix = f"\n…（还有 {hidden_lines} 行未显示，完整结果已传给模型）"
+    else:
+        suffix = ""
+    return preview, suffix
+
+
 def format_tool_result_preview(result: str) -> str:
     """工具结果预览：默认最多 3 行，超出部分只统计行数。"""
-    lines = result.splitlines() or [""]
-    hidden_lines = max(0, len(lines) - TOOL_RESULT_PREVIEW_LINES)
-    preview = "\n".join(lines[:TOOL_RESULT_PREVIEW_LINES])
-    truncated_chars = len(preview) > TOOL_RESULT_PREVIEW_CHARS
-    if truncated_chars:
-        preview = preview[:TOOL_RESULT_PREVIEW_CHARS]
-    if truncated_chars and hidden_lines:
-        preview += f"…（后续省略，另有 {hidden_lines} 行未显示）"
-    elif truncated_chars:
-        preview += "…（后续省略）"
-    elif hidden_lines:
-        preview += f"\n…（还有 {hidden_lines} 行未显示，完整结果已传给模型）"
-    return preview
+    preview, suffix = tool_result_preview_parts(result)
+    return preview + suffix
 
 
 def _fence_marker(line: str) -> str | None:

@@ -101,10 +101,11 @@ class TuiRenderer:
             self._queue.put_nowait(("text", chunk))
 
     def tool_call(self, call: ToolCall) -> None:
+        self._last_call = call  # 立刻记下，审批弹窗可能在消费队列前就打开
         self._queue.put_nowait(("tool_call", call))
 
     def tool_result(self, call: ToolCall, result: str) -> None:
-        self._queue.put_nowait(("tool_result", result))
+        self._queue.put_nowait(("tool_result", (call, result)))
 
     def usage(self, turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
         self._queue.put_nowait(("usage", (turn_usage, total_usage)))
@@ -147,11 +148,15 @@ class TuiRenderer:
             await self._write_text(payload)
         elif kind == "tool_call":
             await self._close_stream()
-            self._last_call = payload
             await self._mount(ToolCallLine(payload))
         elif kind == "tool_result":
+            call, result = payload
             await self._close_stream()
-            await self._mount(ToolResultBlock(payload))
+            await self._mount(
+                ToolResultBlock(
+                    result, call, dark=self._app.current_theme.dark
+                )
+            )
         elif kind == "usage":
             turn_usage, total_usage = payload
             await self._close_stream()

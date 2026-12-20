@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import SecretStr
+from rich.console import Console, Group
+from rich.syntax import Syntax
 from rich.text import Text
 from textual.widgets import Button, Static
 
@@ -56,11 +59,11 @@ def _make_app(
 
 
 def _plain(widget: Static) -> str:
-    """取 Static 控件的纯文本内容（我们传入的是 Rich Text）。"""
-    content = widget.content
-    if isinstance(content, Text):
-        return content.plain
-    return str(content)
+    """把 Static 的渲染内容（Text / Group / Panel / Syntax）转成纯文本。"""
+    console = Console(width=120, force_terminal=False, color_system=None)
+    with console.capture() as capture:
+        console.print(cast(Any, widget.content))
+    return capture.get()
 
 
 async def _wait_idle(app: XsgentApp, pilot: Any, timeout: float = 5.0) -> None:
@@ -97,6 +100,16 @@ def _approval_turn(outcomes: list[ApprovalOutcome]) -> FakeTurn:
         responders: Any = None,
     ) -> None:
         assert responders is not None
+        call = ToolCall(
+            id="c1",
+            name="write_file",
+            arguments=json.dumps(
+                {"path": "note.txt", "content": "new line\nadded line\n"},
+                ensure_ascii=False,
+            ),
+        )
+        # 真实的 Agent 在执行工具前先触发 on_tool_call
+        renderer.tool_call(call)
         request = ApprovalRequest(
             request_id="apr_test",
             session_id=session.id,
@@ -108,8 +121,6 @@ def _approval_turn(outcomes: list[ApprovalOutcome]) -> FakeTurn:
         )
         outcome = await responders[0](request)
         outcomes.append(outcome)
-        call = ToolCall(id="c1", name="write_file", arguments='{"path": "x"}')
-        renderer.tool_call(call)
         if outcome is ApprovalOutcome.ALLOWED_ONCE:
             renderer.tool_result(call, "已写入")
         else:
@@ -211,12 +222,13 @@ async def test_tui_renders_tool_call_and_result(
 async def test_approval_enter_rejects_by_default(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """审批弹窗默认焦点在「拒绝」：直接按 Enter 得到 rejected，工具结果标记为拒绝。"""
+    """审批弹窗默认焦点在「拒绝」：按 Enter 得到 rejected，面板展示参数与 diff 统计。"""
+    (tmp_path / "note.txt").write_text("old line\n", encoding="utf-8")
     app, _session = _make_app(monkeypatch, tmp_path)
     outcomes: list[ApprovalOutcome] = []
     monkeypatch.setattr(tui_app, "_run_agent_turn", _approval_turn(outcomes))
 
-    async with app.run_test(size=(100, 30)) as pilot:
+    async with app.run_test(size=(110, 36)) as pilot:
         await pilot.pause()
         prompt = app.query_one("#prompt", PromptInput)
         prompt.value = "写文件"
@@ -224,8 +236,16 @@ async def test_approval_enter_rejects_by_default(
 
         screen = await _wait_for_screen(app, pilot)
         body = _plain(screen.query_one("#approval-body", Static))
+        assert "需要审批" in body
         assert "write_file" in body
         assert "danger-full-access" in body
+        assert "调用参数" in body
+        assert '"content"' in body
+        assert "文件变更" in body
+        assert "+2 行" in body
+        assert "-1 行" in body
+        assert "原 1 行 → 新 2 行" in body
+        assert "+added line" in body
         assert screen.query_one("#reject", Button).has_focus
 
         await pilot.press("enter")
@@ -346,3 +366,100 @@ async def test_resumed_session_replays_recent_messages(
         assistants = list(app.query(AssistantMessage))
         assert len(assistants) == 1
         assert "之前的回答" in assistants[0].markdown.source
+
+
+async def test_tui_diff_result_is_highlighted(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """run_command 的 diff 结果：放宽到前 12 行，+ 行绿色、- 行红色、@@ 青色。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    diff_text = "\n".join(
+        [
+            "diff --git a/app.py b/app.py",
+            "index 1111111..2222222 100644",
+            "--- a/app.py",
+            "+++ b/app.py",
+            "@@ -1,3 +1,3 @@",
+            " def hello():",
+            '-    return "old"',
+            '+    return "new"',
+            "",
+        ]
+    )
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        call = ToolCall(id="c1", name="run_command", arguments='{"command": "git diff"}')
+        renderer.tool_call(call)
+        renderer.tool_result(call, diff_text)
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "看看改动"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        block = next(iter(app.query(ToolResultBlock)))
+        content = block.content
+        assert isinstance(content, Text)
+        rendered = _plain(block)
+        assert '-    return "old"' in rendered
+        assert '+    return "new"' in rendered
+        assert "还有" not in rendered  # 8 行都在 12 行预览上限内
+        styles = {str(span.style) for span in content.spans}
+        assert "green" in styles
+        assert "red" in styles
+        assert "cyan" in styles
+
+
+async def test_tui_read_file_result_is_syntax_highlighted(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """read_file 结果按后缀挑 lexer，用 rich Syntax 着色。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        call = ToolCall(id="c1", name="read_file", arguments='{"path": "demo.py"}')
+        renderer.tool_call(call)
+        renderer.tool_result(call, "def hello():\n    return 42\n")
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "读一下 demo.py"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        block = next(iter(app.query(ToolResultBlock)))
+        content = block.content
+        assert isinstance(content, Group)
+        syntax_parts = [
+            part for part in content.renderables if isinstance(part, Syntax)
+        ]
+        assert len(syntax_parts) == 1
+        assert "def hello" in syntax_parts[0].code
+        assert "def hello" in _plain(block)

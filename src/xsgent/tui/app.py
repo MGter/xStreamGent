@@ -38,6 +38,7 @@ from xsgent.cli import (
 from xsgent.config import Settings
 from xsgent.llm import LLMError, ToolCall
 from xsgent.render import format_count
+from xsgent.tui.formatting import write_file_change
 from xsgent.tui.renderer import TuiRenderer
 from xsgent.tui.screens import ApprovalScreen
 from xsgent.tui.widgets import (
@@ -307,7 +308,13 @@ class XsgentApp(App[None]):
 
     async def _respond(self, request: ApprovalRequest) -> ApprovalOutcome:
         """审批应答者：弹模态框等结果；取消回合或直接关闭弹窗都按拒绝处理。"""
-        screen = ApprovalScreen(request, call=self._renderer.last_call)
+        call = self._renderer.last_call
+        change = (
+            write_file_change(call, self._root)
+            if request.tool_name == "write_file"
+            else None
+        )
+        screen = ApprovalScreen(request, call=call, change=change)
         try:
             outcome = await self.push_screen_wait(screen)
         except asyncio.CancelledError:

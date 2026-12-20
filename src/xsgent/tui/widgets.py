@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any, ClassVar
 
+from pygments.lexers import get_lexer_for_filename
+from pygments.util import ClassNotFound
+from rich.console import Group, RenderableType
+from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
@@ -14,7 +20,12 @@ from textual.widgets import Input, Markdown, Static
 from xsgent.agent.approval import format_tool_call
 from xsgent.cli import SLASH_COMMANDS
 from xsgent.llm import TokenUsage, ToolCall
-from xsgent.render import format_count, format_tool_result_preview
+from xsgent.render import format_count, tool_result_preview_parts
+from xsgent.tui.formatting import diff_line_style, looks_like_diff
+
+# TUI 里 diff 结果放宽预览：显示前 12 行 / 1200 字符，才能看到实际增删行
+DIFF_PREVIEW_LINES = 12
+DIFF_PREVIEW_CHARS = 1200
 
 
 class UserMessage(Static):
@@ -60,12 +71,80 @@ class ToolCallLine(Static):
         super().__init__(line, classes="message tool-call")
 
 
-class ToolResultBlock(Static):
-    """工具结果预览：沿用行模式的 3 行 / 300 字符截断规则。"""
+def _read_file_lexer(call: ToolCall | None) -> str | None:
+    """read_file 调用按文件后缀挑 Pygments lexer；猜不到返回 None。"""
+    if call is None or call.name != "read_file":
+        return None
+    try:
+        args = json.loads(call.arguments or "{}")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(args, dict):
+        return None
+    raw_path = args.get("path")
+    if not isinstance(raw_path, str) or not raw_path:
+        return None
+    try:
+        lexer = get_lexer_for_filename(Path(raw_path).name)
+    except ClassNotFound:
+        return None
+    if lexer.aliases:
+        return str(lexer.aliases[0])
+    return lexer.name
 
-    def __init__(self, result: str) -> None:
-        preview = format_tool_result_preview(result)
-        style = "red" if preview.startswith("错误：") else "dim"
+
+class ToolResultBlock(Static):
+    """工具结果预览：普通结果沿用行模式的 3 行 / 300 字符截断。
+
+    额外增强：
+    - unified diff 结果放宽到前 12 行，并按 +（绿）/ -（红）/ @@（青）着色；
+    - read_file 结果能按文件后缀识别语言时，用 rich.syntax.Syntax 语法高亮。
+    """
+
+    def __init__(
+        self,
+        result: str,
+        call: ToolCall | None = None,
+        *,
+        dark: bool = True,
+    ) -> None:
+        is_error = result.startswith("错误：")
+        is_diff = not is_error and looks_like_diff(result)
+        if is_diff:
+            preview, suffix = tool_result_preview_parts(
+                result, max_lines=DIFF_PREVIEW_LINES, max_chars=DIFF_PREVIEW_CHARS
+            )
+        else:
+            preview, suffix = tool_result_preview_parts(result)
+        note = suffix.lstrip("\n")
+        lexer = None if (is_error or is_diff) else _read_file_lexer(call)
+        if lexer is not None:
+            children: list[RenderableType] = [
+                Text("↳ 工具结果", style="dim"),
+                Syntax(
+                    preview,
+                    lexer,
+                    theme="monokai" if dark else "friendly",
+                    line_numbers=False,
+                    word_wrap=True,
+                ),
+            ]
+            if note:
+                children.append(Text(note, style="dim"))
+            super().__init__(Group(*children), classes="message tool-result")
+            return
+        if is_diff:
+            body = Text()
+            body.append("↳ ", style="dim")
+            body.append("工具结果", style="dim")
+            for index, line in enumerate(preview.splitlines() or [""]):
+                body.append("  " if index == 0 else "\n" + " " * 12)
+                body.append(line, style=diff_line_style(line) or "dim")
+            if note:
+                body.append("\n" + " " * 12 + note, style="dim")
+            super().__init__(body, classes="message tool-result")
+            return
+        style = "red" if is_error else "dim"
         lines = preview.splitlines() or [""]
         body = Text()
         body.append("↳ ", style=style)
@@ -74,6 +153,8 @@ class ToolResultBlock(Static):
         body.append(lines[0], style=style)
         for continuation in lines[1:]:
             body.append("\n" + " " * 12 + continuation, style=style)
+        if note:
+            body.append("\n" + " " * 12 + note, style=style)
         super().__init__(body, classes="message tool-result")
 
 
