@@ -29,7 +29,7 @@ from gent.agent.session import Session, SessionError, SessionStore  # 会话与�
 from gent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
 from gent.config import ConfigError, Settings, load_settings  # 配置加载
 from gent.llm import LLM, LLMError  # 模型客户端与请求错误
-from gent.render import USER_PROMPT, TerminalRenderer  # 终端输出的角色化排版
+from gent.render import TerminalRenderer, format_count  # 终端输出的角色化排版
 
 
 async def _run_agent_turn(
@@ -41,6 +41,9 @@ async def _run_agent_turn(
 ) -> None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话。"""
     llm = LLM(settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
+    printer.set_context(
+        model=settings.model, permission=session.permission.describe()
+    )
     responders: list[ApprovalResponder] = []
     if _stdin_is_interactive():
         responders.append(terminal_responder())
@@ -132,21 +135,45 @@ def _apply_permission_option(session: Session, permission: str | None) -> None:
         raise click.UsageError(str(exc)) from exc
 
 
-def _input_prompt() -> str:
+def _apply_name_options(
+    session: Session,
+    settings: Settings,
+    *,
+    is_new: bool,
+    user_name: str | None,
+    agent_name: str | None,
+) -> None:
+    """应用 CLI 名称选项；新会话还会采用配置里的默认名称。"""
+    target_user = user_name if user_name is not None else (
+        settings.user_name if is_new else None
+    )
+    target_agent = agent_name if agent_name is not None else (
+        settings.agent_name if is_new else None
+    )
+    if target_user is None and target_agent is None:
+        return
+    try:
+        session.set_names(user_name=target_user, agent_name=target_agent)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+
+def _input_prompt(user_name: str) -> str:
     """交互输入的提示符；终端里用青色，管道和 NO_COLOR 下保持纯文本。"""
+    prompt = f"{user_name} › "
     if (
         sys.stdin.isatty()
         and sys.stdout.isatty()
         and os.environ.get("NO_COLOR") is None
         and os.environ.get("TERM") != "dumb"
     ):
-        return f"\033[1;36m{USER_PROMPT}\033[0m"
-    return USER_PROMPT
+        return f"\033[1;36m{prompt}\033[0m"
+    return prompt
 
 
-def _read_line() -> str:
+def _read_line(user_name: str) -> str:
     """读取一行聊天输入；单独成函数，测试时可以替换掉。"""
-    return input(_input_prompt())
+    return input(_input_prompt(user_name))
 
 
 def _input_history_path() -> Path:
@@ -189,6 +216,7 @@ def _save_input_history(readline_module: Any | None) -> None:
 def _handle_slash_command(
     command: str,
     *,
+    settings: Settings,
     session: Session,
     store: SessionStore,
     root: Path,
@@ -204,6 +232,7 @@ def _handle_slash_command(
     if name == "/help":
         renderer.info(
             "命令：/tools 列出工具；/permission [预设] 查看或切换权限；"
+            "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/session 查看当前会话；/clear 开始新会话；/exit 退出。"
         )
         return session, True
@@ -226,6 +255,44 @@ def _handle_slash_command(
             renderer.info(f"权限已切换为：{session.permission.describe()}")
         else:
             renderer.info(f"权限未变化：{session.permission.describe()}")
+        return session, True
+
+    if name == "/name":
+        if not argument:
+            renderer.info(
+                f"用户名称：{session.user_name}；助手名称：{session.agent_name}"
+            )
+            renderer.info("用法：/name user <名字> 或 /name agent <名字>")
+            return session, True
+        parts = argument.split(maxsplit=1)
+        if len(parts) != 2:
+            renderer.info("用法：/name user <名字> 或 /name agent <名字>")
+            return session, True
+        target, new_name = parts
+        try:
+            if target in ("user", "me"):
+                changed = session.set_names(user_name=new_name)
+            elif target in ("agent", "bot"):
+                changed = session.set_names(agent_name=new_name)
+            else:
+                renderer.info(
+                    f"未知对象：{target}；用法：/name user <名字> 或 /name agent <名字>"
+                )
+                return session, True
+        except ValueError as exc:
+            renderer.info(str(exc))
+            return session, True
+        if changed:
+            renderer.set_names(
+                user_name=session.user_name, agent_name=session.agent_name
+            )
+            renderer.info(
+                f"名称已更新：用户 {session.user_name}；助手 {session.agent_name}"
+            )
+        else:
+            renderer.info(
+                f"名称未变化：用户 {session.user_name}；助手 {session.agent_name}"
+            )
         return session, True
 
     if name == "/tools":
@@ -259,11 +326,15 @@ def _handle_slash_command(
         renderer.info(f"创建时间：{session.created_at}")
         renderer.info(f"消息数：{len(session.messages)}")
         renderer.info(
-            f"Token 累计：输入 {session.usage.prompt_tokens}"
-            f" / 输出 {session.usage.completion_tokens}"
-            f" / 合计 {session.usage.total_tokens}"
+            f"Token 累计：输入 {format_count(session.usage.prompt_tokens)}"
+            f" / 输出 {format_count(session.usage.completion_tokens)}"
+            f" / 合计 {format_count(session.usage.total_tokens)}"
         )
         renderer.info(f"创建时工作目录：{session.cwd}")
+        renderer.info(f"模型：{settings.model}")
+        renderer.info(
+            f"用户名称：{session.user_name}；助手名称：{session.agent_name}"
+        )
         renderer.info(f"当前权限模式：{session.permission.describe()}")
         renderer.info(
             f"沙箱模式：{session.permission.sandbox.value}；"
@@ -275,6 +346,9 @@ def _handle_slash_command(
     if name == "/clear":
         new_session = store.create(root)  # 旧会话文件保留在磁盘上
         new_session.set_permission_state(session.permission)  # 新会话继承当前权限
+        new_session.set_names(  # 新会话继承当前名称
+            user_name=session.user_name, agent_name=session.agent_name
+        )
         renderer.info(f"已开始新会话：{new_session.id}")
         return new_session, True
 
@@ -294,7 +368,7 @@ def _chat_loop(
     try:
         while True:
             try:
-                line = _read_line()  # 阻塞等待用户输入
+                line = _read_line(session.user_name)  # 阻塞等待用户输入
             except EOFError:  # Ctrl-D：标准输入结束
                 renderer.info("已退出。")
                 return
@@ -309,6 +383,7 @@ def _chat_loop(
             if text.startswith("/"):  # 斜杠命令不发给模型
                 session, keep_going = _handle_slash_command(
                     text,
+                    settings=settings,
                     session=session,
                     store=store,
                     root=root,
@@ -349,7 +424,9 @@ def _start_chat(
     resumed: bool,
 ) -> None:
     """打印会话信息并进入交互循环；chat / resume 共用。"""
-    renderer = TerminalRenderer(console)
+    renderer = TerminalRenderer(
+        console, user_name=session.user_name, agent_name=session.agent_name
+    )
     _print_permission_warning(session.permission, renderer)
     _announce_session(session, renderer, resumed=resumed)
     renderer.info("输入 /help 查看命令，/exit 退出。")
@@ -357,7 +434,17 @@ def _start_chat(
 
 
 def _common_options(func: Any) -> Any:
-    """给子命令加上公共的 --cwd / --permission 选项。"""
+    """给子命令加上公共的 --cwd / --permission / 名称选项。"""
+    func = click.option(
+        "--agent-name",
+        default=None,
+        help="聊天中显示的助手名称（新会话默认取配置 agent_name，恢复会话沿用保存值）。",
+    )(func)
+    func = click.option(
+        "--user-name",
+        default=None,
+        help="聊天中显示的用户名称（新会话默认取配置 user_name，恢复会话沿用保存值）。",
+    )(func)
     func = click.option(
         "--permission",
         type=click.Choice(list(PRESETS)),
@@ -418,6 +505,8 @@ def main() -> None:
 def chat(
     cwd: Path,
     permission: str | None,
+    user_name: str | None,
+    agent_name: str | None,
     session_id: str | None,
     resume_id: str | None,
     continue_latest: bool,
@@ -433,21 +522,41 @@ def chat(
         resume_id=resume_id,
         continue_latest=continue_latest,
     )
-    _apply_permission_option(session, permission)
     resumed = session_id is not None or resume_id is not None or continue_latest
+    _apply_permission_option(session, permission)
+    _apply_name_options(
+        session,
+        settings,
+        is_new=not resumed,
+        user_name=user_name,
+        agent_name=agent_name,
+    )
     _start_chat(settings, cwd, store, session, console, resumed=resumed)
 
 
 @main.command()
 @_common_options
 @click.argument("session_id")
-def resume(cwd: Path, permission: str | None, session_id: str) -> None:
+def resume(
+    cwd: Path,
+    permission: str | None,
+    user_name: str | None,
+    agent_name: str | None,
+    session_id: str,
+) -> None:
     """恢复指定会话并进入交互模式。"""
     settings = _load_settings()
     console = Console(markup=False, highlight=False, soft_wrap=True)
     store = SessionStore()
     session = _select_session(store, cwd, session_id=session_id)
     _apply_permission_option(session, permission)
+    _apply_name_options(
+        session,
+        settings,
+        is_new=False,
+        user_name=user_name,
+        agent_name=agent_name,
+    )
     _start_chat(settings, cwd, store, session, console, resumed=True)
 
 
@@ -458,6 +567,8 @@ def resume(cwd: Path, permission: str | None, session_id: str) -> None:
 def run(
     cwd: Path,
     permission: str | None,
+    user_name: str | None,
+    agent_name: str | None,
     prompt: tuple[str, ...],
     session_id: str | None,
     resume_id: str | None,
@@ -478,10 +589,21 @@ def run(
         resume_id=resume_id,
         continue_latest=continue_latest,
     )
+    resumed = session_id is not None or resume_id is not None or continue_latest
     _apply_permission_option(session, permission)
-    renderer = TerminalRenderer(console)
+    _apply_name_options(
+        session,
+        settings,
+        is_new=not resumed,
+        user_name=user_name,
+        agent_name=agent_name,
+    )
+    renderer = TerminalRenderer(
+        console, user_name=session.user_name, agent_name=session.agent_name
+    )
+    renderer.set_context(model=settings.model, permission=session.permission.describe())
     _print_permission_warning(session.permission, renderer)
-    if session_id is not None or resume_id is not None or continue_latest:
+    if resumed:
         _announce_session(session, renderer, resumed=True)
     renderer.user(question)
     registry = build_default_registry(

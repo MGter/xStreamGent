@@ -20,12 +20,18 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 # 默认上下文预算（估算 Token 数）；超过后 Agent 会裁剪较早的对话
 DEFAULT_MAX_CONTEXT_TOKENS = 128_000
+# 聊天里的默认显示名称
+DEFAULT_AGENT_NAME = "gent"
+DEFAULT_USER_NAME = "你"
+MAX_NAME_LENGTH = 40
 
 # 环境变量名按顺序查找，取第一个非空的值。
 API_KEY_ENV = ("GENT_API_KEY", "OPENAI_API_KEY")
 BASE_URL_ENV = ("GENT_BASE_URL", "OPENAI_BASE_URL")
 MODEL_ENV = ("GENT_MODEL",)
 MAX_CONTEXT_TOKENS_ENV = ("GENT_MAX_CONTEXT_TOKENS",)
+AGENT_NAME_ENV = ("GENT_AGENT_NAME",)
+USER_NAME_ENV = ("GENT_USER_NAME",)
 
 
 class ConfigError(Exception):
@@ -41,6 +47,20 @@ class Settings(BaseModel):
     base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（估算 Token）
+    agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
+    user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
+
+
+def normalize_display_name(value: str, field_name: str = "名称") -> str:
+    """去掉首尾空白并校验聊天显示名称；非法时抛 ValueError。"""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name}不能为空")
+    if len(cleaned) > MAX_NAME_LENGTH:
+        raise ValueError(f"{field_name}不能超过 {MAX_NAME_LENGTH} 个字符")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{field_name}不能包含控制字符")
+    return cleaned
 
 
 def config_path() -> Path:
@@ -143,10 +163,19 @@ def load_settings(
     max_context_tokens = _pick_int(
         env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
     )
+    agent_name_raw = _pick(env, AGENT_NAME_ENV, file_cfg, "agent_name", DEFAULT_AGENT_NAME)
+    user_name_raw = _pick(env, USER_NAME_ENV, file_cfg, "user_name", DEFAULT_USER_NAME)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
     assert model is not None  # 同上
+    assert agent_name_raw is not None  # 同上
+    assert user_name_raw is not None  # 同上
     if not base_url.startswith(("http://", "https://")):  # 简单校验 URL 前缀
         raise ConfigError(f"base_url 必须以 http:// 或 https:// 开头：{base_url}")
+    try:
+        agent_name = normalize_display_name(agent_name_raw, "agent_name")
+        user_name = normalize_display_name(user_name_raw, "user_name")
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
 
     # 创建配置对象；SecretStr 把明文 key 包起来，避免被意外打印出来
     return Settings(
@@ -154,4 +183,6 @@ def load_settings(
         base_url=base_url,
         model=model,
         max_context_tokens=max_context_tokens,
+        agent_name=agent_name,
+        user_name=user_name,
     )

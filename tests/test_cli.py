@@ -314,7 +314,7 @@ def test_usage_is_printed(monkeypatch: Any, tmp_path: Path) -> None:
 
     assert result.exit_code == 0, result.output
     expected = (
-        "用量  本次 输入 10 / 输出 5 / 合计 15；"
+        "模型 test-model · 权限 workspace-write · 用量  本次 输入 10 / 输出 5 / 合计 15；"
         "累计 输入 10 / 输出 5 / 合计 15"
     )
     assert expected in result.output
@@ -371,7 +371,7 @@ def test_chat_mode_multiple_turns(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
     lines = iter(["hi", "again", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
@@ -395,7 +395,7 @@ def test_chat_slash_commands(monkeypatch: Any, tmp_path: Path) -> None:
     """/tools 显示工具和当前权限下的处理方式，/session 显示会话信息。"""
     monkeypatch.setattr(cli, "load_settings", _settings)
     lines = iter(["/tools", "/session", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
     result = CliRunner().invoke(
         cli.main, ["chat", "--cwd", str(tmp_path), "--permission", "read-only"]
@@ -414,7 +414,7 @@ def test_chat_clear_starts_new_session(monkeypatch: Any, tmp_path: Path) -> None
     """/clear 创建新的会话 id，旧会话文件仍保留。"""
     monkeypatch.setattr(cli, "load_settings", _settings)
     lines = iter(["/session", "/clear", "/session", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
@@ -448,7 +448,7 @@ def test_chat_recovers_from_llm_error(monkeypatch: Any, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", make_llm)
     lines = iter(["hi", "again", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
@@ -471,7 +471,7 @@ def test_chat_resumes_existing_session(monkeypatch: Any, tmp_path: Path) -> None
     fake = FakeLLM([_final("继续回答")])
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
     lines = iter(["接着问", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
     result = CliRunner().invoke(
         cli.main, ["resume", "--cwd", str(tmp_path), session_id]
@@ -542,7 +542,7 @@ def test_chat_continue_uses_latest_session_in_cwd(monkeypatch: Any, tmp_path: Pa
     CliRunner().invoke(cli.main, ["run", "--cwd", str(other), "other question"])
 
     lines = iter(["/session", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path), "-c"])
 
     assert result.exit_code == 0, result.output
@@ -727,7 +727,7 @@ def test_permission_command_shows_and_switches(
             "/exit",
         ]
     )
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
@@ -741,7 +741,7 @@ def test_chat_clear_inherits_permission(monkeypatch: Any, tmp_path: Path) -> Non
     """/clear 创建的新会话继承当前权限状态。"""
     monkeypatch.setattr(cli, "load_settings", _settings)
     lines = iter(["/permission read-only", "/clear", "/session", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
@@ -762,7 +762,7 @@ def test_permission_switch_applies_to_next_turn(
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
     lines = iter(["/permission read-only", "写文件", "/exit"])
-    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
@@ -794,3 +794,98 @@ def test_non_interactive_stdin_has_no_approval_channel(
     assert not (tmp_path / "a.txt").exists()
     assert "允许执行 write_file？" not in result.output
     assert "unavailable" in fake.requests[1][-1]["content"]
+
+
+def test_cli_name_options_show_in_output_and_system_prompt(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """--agent-name / --user-name 反映到标签、输入回显和系统提示词。"""
+    fake = FakeLLM([_final("你好")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    result = CliRunner().invoke(
+        cli.main,
+        [
+            "run",
+            "--cwd",
+            str(tmp_path),
+            "--agent-name",
+            "xSgent",
+            "--user-name",
+            "用户A",
+            "打个招呼",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "用户A › 打个招呼" in result.output
+    assert "● xSgent" in result.output
+    system_prompt = fake.requests[0][0]["content"]
+    assert "You are xSgent" in system_prompt
+    assert "用户A" in system_prompt
+
+
+def test_config_names_are_applied_to_new_session(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """新会话使用配置文件里的 agent_name / user_name。"""
+    settings = _settings().model_copy(
+        update={"agent_name": "配置助手", "user_name": "配置用户"}
+    )
+    fake = FakeLLM([_final("好的")])
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(cli, "LLM", lambda _settings: fake)
+
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "你好"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "配置用户 › 你好" in result.output
+    assert "● 配置助手" in result.output
+
+
+def test_chat_name_command_updates_prompt_and_session(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """/name 切换双方名称，后续输入提示符使用新名称，事件写入会话日志。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    names_seen: list[str] = []
+    lines = iter(
+        [
+            "/name user 用户A",
+            "/name agent xSgent",
+            "/name",
+            "/session",
+            "/exit",
+        ]
+    )
+
+    def fake_read_line(user_name: str) -> str:
+        names_seen.append(user_name)
+        return next(lines)
+
+    monkeypatch.setattr(cli, "_read_line", fake_read_line)
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert names_seen[0] == "你"
+    assert names_seen[1] == "用户A"
+    assert "名称已更新：用户 用户A；助手 xSgent" in result.output
+    assert "用户名称：用户A；助手名称：xSgent" in result.output
+
+    session_id = _session_id(result.output)
+    path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
+    events = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(
+        event["type"] == "identity/user" and event["name"] == "用户A"
+        for event in events
+    )
+    assert any(
+        event["type"] == "identity/agent" and event["name"] == "xSgent"
+        for event in events
+    )

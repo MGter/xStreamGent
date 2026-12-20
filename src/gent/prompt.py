@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from gent.agent.permissions import PermissionState, SandboxMode  # 权限状态
+from gent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME  # 默认显示名称
 
 # 作为 messages 中第一条（role=system）发送，用来约定模型的身份、能力和行事规则。
 # 具体权限随会话状态变化，放在下面的 permission_note 里。
 SYSTEM_PROMPT = (
-    "You are gent, a command-line coding agent. "
+    "You are {agent_name}, a command-line coding agent. "
+    "The user's display name is {user_name}. "
     "You can call tools to read files, write files, and run shell commands. "
     "Inspect files with tools before changing them; never invent file contents you have not read. "
     "Prefer small, targeted changes. "
@@ -47,6 +49,12 @@ def _permission_note(state: PermissionState) -> str:
     return f"{header} {detail}"
 
 
-def build_system_prompt(state: PermissionState) -> str:
-    """拼接基础提示词和当前权限状态的说明。"""
-    return f"{SYSTEM_PROMPT}\n{_permission_note(state)}"
+def build_system_prompt(
+    state: PermissionState,
+    *,
+    agent_name: str = DEFAULT_AGENT_NAME,
+    user_name: str = DEFAULT_USER_NAME,
+) -> str:
+    """拼接基础提示词（含双方名称）和当前权限状态的说明。"""
+    base = SYSTEM_PROMPT.format(agent_name=agent_name, user_name=user_name)
+    return f"{base}\n{_permission_note(state)}"

@@ -7,9 +7,11 @@ from pathlib import Path  # 路径类型标注
 import pytest  # 测试框架；pytest.raises 用来断言会抛异常
 
 from gent.config import (
+    DEFAULT_AGENT_NAME,  # 默认助手名称
     DEFAULT_BASE_URL,  # 默认接口地址常量
     DEFAULT_MAX_CONTEXT_TOKENS,  # 默认上下文预算常量
     DEFAULT_MODEL,  # 默认模型名常量
+    DEFAULT_USER_NAME,  # 默认用户名
     ConfigError,  # 配置错误异常
     load_settings,  # 被测函数
 )
@@ -65,6 +67,8 @@ def test_missing_file_uses_defaults(tmp_path: Path) -> None:
     assert settings.base_url == DEFAULT_BASE_URL
     assert settings.model == DEFAULT_MODEL
     assert settings.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
+    assert settings.agent_name == DEFAULT_AGENT_NAME
+    assert settings.user_name == DEFAULT_USER_NAME
 
 
 def test_openai_key_is_fallback(tmp_path: Path) -> None:
@@ -148,3 +152,35 @@ def test_invalid_max_context_tokens_raises(tmp_path: Path) -> None:
     path = _write(tmp_path, 'api_key = "k"\nmax_context_tokens = "abc"\n')
     with pytest.raises(ConfigError, match="max_context_tokens"):
         load_settings(env={}, path=path)
+
+
+def test_names_from_env_and_file(tmp_path: Path) -> None:
+    """名称支持环境变量覆盖配置文件，也允许中文和空格。"""
+    path = _write(
+        tmp_path,
+        'api_key = "k"\n'
+        'agent_name = "文件助手"\n'
+        'user_name = "文件用户"\n',
+    )
+    from_file = load_settings(env={}, path=path)
+    assert from_file.agent_name == "文件助手"
+    assert from_file.user_name == "文件用户"
+
+    from_env = load_settings(
+        env={"GENT_API_KEY": "k", "GENT_AGENT_NAME": "xSgent", "GENT_USER_NAME": "用户 A"},
+        path=path,
+    )
+    assert from_env.agent_name == "xSgent"
+    assert from_env.user_name == "用户 A"
+
+
+def test_invalid_names_raise_config_error(tmp_path: Path) -> None:
+    """过长或包含控制字符的名称按配置错误处理。"""
+    for key, value in (
+        ("GENT_AGENT_NAME", "x" * 41),
+        ("GENT_USER_NAME", "a\nb"),
+    ):
+        with pytest.raises(ConfigError, match="不能"):
+            load_settings(
+                env={"GENT_API_KEY": "k", key: value}, path=tmp_path / "nope.toml"
+            )

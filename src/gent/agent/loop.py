@@ -133,7 +133,11 @@ class Agent:
     async def run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。"""
         # 系统提示词不存进会话文件：每次运行按当前权限状态重新生成
-        system_prompt = build_system_prompt(session.permission)
+        system_prompt = build_system_prompt(
+            session.permission,
+            agent_name=session.agent_name,
+            user_name=session.user_name,
+        )
         # 把用户这次的问题记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
 

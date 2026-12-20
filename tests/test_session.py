@@ -346,3 +346,49 @@ def test_audit_event_appends_timestamp(tmp_path: Path) -> None:
     assert events[-1]["type"] == "approval/asked"
     assert events[-1]["request_id"] == "apr_1"
     assert "at" in events[-1]
+
+
+def test_names_roundtrip_and_noop(tmp_path: Path) -> None:
+    """名称更新写 identity 事件；重新加载后保留，重复设置不写事件。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    assert session.user_name == "你"
+    assert session.agent_name == "gent"
+
+    assert session.set_names(user_name="用户A") is True
+    assert session.set_names(agent_name="xSgent") is True
+    assert session.set_names(user_name="用户A", agent_name="xSgent") is False
+
+    loaded = store.load(session.id)
+    assert loaded.user_name == "用户A"
+    assert loaded.agent_name == "xSgent"
+    assert session.path is not None
+    events = [
+        json.loads(line)
+        for line in session.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["type"] for event in events] == [
+        "meta",
+        "identity/user",
+        "identity/agent",
+    ]
+    assert events[1]["name"] == "用户A"
+    assert events[2]["name"] == "xSgent"
+
+
+def test_invalid_names_raise(tmp_path: Path) -> None:
+    """空名称、过长名称和控制字符都拒绝。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    for bad in ("   ", "x" * 41, "a\nb"):
+        with pytest.raises(ValueError, match="不能"):
+            session.set_names(user_name=bad)
+
+
+def test_invalid_identity_event_raises(tmp_path: Path) -> None:
+    """会话文件里的名称事件不合法时加载报错。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    _append_events(session, [{"type": "identity/user", "name": ""}])
+    with pytest.raises(SessionError, match="名称不合法"):
+        store.load(session.id)

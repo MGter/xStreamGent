@@ -27,6 +27,7 @@ from gent.agent.permissions import (
     PermissionState,
     SandboxMode,
 )
+from gent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME, normalize_display_name
 from gent.llm import TokenUsage  # Token 用量数据结构
 
 
@@ -68,6 +69,8 @@ class Session:
     messages: list[ChatCompletionMessageParam] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
+    user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
+    agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 负责落盘的仓库；None 表示只放内存（单元测试用）
     store: SessionStore | None = field(default=None, repr=False, compare=False)
     path: Path | None = field(default=None, repr=False, compare=False)  # 会话文件路径
@@ -138,6 +141,39 @@ class Session:
     def set_permission(self, preset_name: str) -> bool:
         """按预设名切换权限；未知预设名抛 ValueError。"""
         return self.set_permission_state(PermissionState.from_preset(preset_name))
+
+    def set_names(
+        self,
+        *,
+        user_name: str | None = None,
+        agent_name: str | None = None,
+    ) -> bool:
+        """更新聊天双方的显示名称并追加 identity 事件；没有变化返回 False。"""
+        new_user = (
+            self.user_name
+            if user_name is None
+            else normalize_display_name(user_name, "用户名称")
+        )
+        new_agent = (
+            self.agent_name
+            if agent_name is None
+            else normalize_display_name(agent_name, "助手名称")
+        )
+        if new_user == self.user_name and new_agent == self.agent_name:
+            return False
+
+        timestamp = _now_iso()
+        events: list[dict[str, Any]] = []
+        if new_user != self.user_name:
+            events.append({"type": "identity/user", "name": new_user, "at": timestamp})
+        if new_agent != self.agent_name:
+            events.append({"type": "identity/agent", "name": new_agent, "at": timestamp})
+        if self.store is not None:
+            for event in events:
+                self.store.append_event(self.id, event)
+        self.user_name = new_user
+        self.agent_name = new_agent
+        return True
 
 
 @dataclass(frozen=True)
@@ -251,6 +287,8 @@ class SessionStore:
         messages: list[ChatCompletionMessageParam] = []  # 重放出来的消息
         usage = TokenUsage()  # 重放出来的累计用量
         permission = PermissionState()  # 重放出来的权限状态（默认 workspace-write + ask）
+        user_name = DEFAULT_USER_NAME
+        agent_name = DEFAULT_AGENT_NAME
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -321,6 +359,22 @@ class SessionStore:
                                 f"会话文件损坏：{path} 第 {line_no} 行预设名不合法"
                             ) from exc
                         # preset 事件只做审计，不参与投影（有效预设由两条轴推导）
+                    elif kind in ("identity/user", "identity/agent"):
+                        raw_name = event.get("name")
+                        if not isinstance(raw_name, str):
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行名称不合法"
+                            )
+                        try:
+                            name = normalize_display_name(raw_name, "名称")
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行名称不合法"
+                            ) from exc
+                        if kind == "identity/user":
+                            user_name = name
+                        else:
+                            agent_name = name
                     # 其他未知事件类型留给未来版本，先忽略
         except OSError as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
@@ -339,6 +393,8 @@ class SessionStore:
             messages=messages,
             usage=usage,
             permission=permission,
+            user_name=user_name,
+            agent_name=agent_name,
             store=self,
             path=path,
         )
