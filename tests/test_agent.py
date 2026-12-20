@@ -11,6 +11,7 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 import pytest  # 测试框架
 
 from gent.agent.loop import Agent, AgentError  # 被测类与错误类型
+from gent.agent.permissions import PermissionMode  # 权限预设
 from gent.agent.tools import build_default_registry  # 工具注册表
 from gent.llm import (  # 流式事件与数据结构
     LLM,
@@ -250,3 +251,78 @@ async def test_unexpected_tool_exception_is_returned_to_model(
     tool_message = scripted.requests[1]["messages"][-1]
     assert "RuntimeError" in tool_message["content"]
     assert "boom" in tool_message["content"]
+
+
+async def test_read_only_denies_write_without_asking(tmp_path: Path) -> None:
+    """只读模式：write_file 被直接拒绝，不触发审批回调，也不写文件。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="当前是只读模式。")])
+    registry = build_default_registry(tmp_path)
+
+    def approve(call: ToolCall) -> bool:
+        raise AssertionError("read-only 模式下不应该询问用户")
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approve=approve,
+        permission_mode=PermissionMode.READ_ONLY,
+    )
+    answer = await agent.run("写文件")
+
+    assert answer == "当前是只读模式。"
+    assert not (tmp_path / "a.txt").exists()  # 文件没有被写入
+    tool_message = scripted.requests[1]["messages"][-1]
+    assert "read-only" in tool_message["content"]
+    assert "不允许执行 write_file" in tool_message["content"]
+
+
+async def test_read_only_allows_read_file(tmp_path: Path) -> None:
+    """只读模式：read_file 不受影响，仍然自动放行。"""
+    (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
+    call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="读到了 hi。")])
+    registry = build_default_registry(tmp_path)
+
+    def approve(call: ToolCall) -> bool:
+        raise AssertionError("read_file 不需要审批")
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approve=approve,
+        permission_mode=PermissionMode.READ_ONLY,
+    )
+    answer = await agent.run("读文件")
+
+    assert answer == "读到了 hi。"
+    assert scripted.requests[1]["messages"][-1]["content"] == "hi"
+
+
+async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
+    """危险模式：write_file 直接执行，不调用审批回调。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    registry = build_default_registry(tmp_path, confine_to_root=False)
+
+    def approve(call: ToolCall) -> bool:
+        raise AssertionError("danger-full-access 不应该询问用户")
+
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approve=approve,
+        permission_mode=PermissionMode.DANGER_FULL_ACCESS,
+    )
+    answer = await agent.run("写文件")
+
+    assert answer == "写好了。"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"

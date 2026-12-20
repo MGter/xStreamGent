@@ -7,6 +7,11 @@ from collections.abc import Callable  # 回调函数的类型标注
 # 消息和工具参数在 OpenAI SDK 里的类型
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
+from gent.agent.permissions import (  # 权限预设与单次调用的处理决定
+    PermissionDecision,
+    PermissionMode,
+    decide_permission,
+)
 from gent.agent.tools import ToolError, ToolRegistry  # 工具注册表与工具错误
 from gent.llm import (  # 模型客户端和流式事件类型
     LLM,
@@ -15,7 +20,7 @@ from gent.llm import (  # 模型客户端和流式事件类型
     ToolCall,
     TurnComplete,
 )
-from gent.prompt import SYSTEM_PROMPT  # 系统提示词
+from gent.prompt import build_system_prompt  # 系统提示词（含当前权限模式说明）
 
 # 审批回调：输入工具调用，返回是否允许执行
 ApprovalCallback = Callable[[ToolCall], bool]
@@ -82,6 +87,7 @@ class Agent:
         llm: LLM,  # 模型客户端（测试时可换成假对象）
         registry: ToolRegistry,  # 工具注册表
         approve: ApprovalCallback,  # 审批回调：是否允许执行某个工具
+        permission_mode: PermissionMode = PermissionMode.WORKSPACE_WRITE,  # 权限预设
         max_turns: int = 20,  # 最多调用模型多少轮，防止无限循环
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
@@ -91,6 +97,7 @@ class Agent:
         self._llm = llm
         self._registry = registry
         self._approve = approve
+        self._permission_mode = permission_mode
         self._max_turns = max_turns
         self._on_text = on_text
         self._on_tool_call = on_tool_call
@@ -100,7 +107,8 @@ class Agent:
         """运行完整任务，返回模型的最终文本回答。"""
         # messages 是发给模型的完整对话历史，每轮都会变长
         messages: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": SYSTEM_PROMPT},  # 告诉模型它是谁、能用什么工具
+            # 告诉模型它是谁、能用什么工具，以及当前权限模式允许做什么
+            {"role": "system", "content": build_system_prompt(self._permission_mode)},
             {"role": "user", "content": question},  # 用户这次的任务
         ]
         tools: list[ChatCompletionToolParam] = self._registry.schemas()  # 工具描述，发给模型
@@ -145,8 +153,19 @@ class Agent:
 
     async def _execute_tool(self, call: ToolCall) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
-        # 需要审批的工具先问用户；用户拒绝时工具不执行，但循环继续（把拒绝告诉模型）
-        if self._registry.requires_approval(call.name) and not self._approve(call):
+        # 先按当前权限模式和工具本身的性质，决定 允许 / 询问 / 拒绝
+        decision = decide_permission(
+            self._permission_mode,
+            requires_approval=self._registry.requires_approval(call.name),
+        )
+        if decision is PermissionDecision.DENY:
+            # 当前模式不允许：不询问用户，直接把拒绝原因告诉模型
+            return (
+                f"错误：当前权限模式 {self._permission_mode.value} "
+                f"不允许执行 {call.name}，工具没有执行。"
+            )
+        # 需要询问时再问用户；用户拒绝时工具不执行，但循环继续（把拒绝告诉模型）
+        if decision is PermissionDecision.ASK and not self._approve(call):
             return "错误：用户拒绝了这次工具调用，工具没有执行。"
 
         try:

@@ -59,8 +59,29 @@ class RunCommandArgs(BaseModel):
     command: str = Field(description="要执行的 shell 命令")
 
 
-# 工具处理函数的统一形状：接收校验后的参数和工作目录，返回一段文本（异步）
-ToolHandler = Callable[[Any, Path], Awaitable[str]]
+@dataclass(frozen=True)
+class ToolContext:
+    """工具执行时的环境：工作目录，以及路径是否必须限制在工作目录内。"""
+
+    root: Path  # 已经 resolve 过的工作目录绝对路径
+    confine: bool = True  # True=只允许访问工作目录内；False=允许任意路径
+
+    def resolve_path(self, raw_path: str) -> Path:
+        """把用户/模型给的路径解析成绝对路径，必要时检查是否越界。"""
+        candidate = Path(raw_path)  # 把字符串变成 Path 对象
+        if not candidate.is_absolute():  # 相对路径：以工作目录为基准
+            candidate = self.root / candidate  # “/” 拼接路径
+        resolved = candidate.resolve()  # 规范化路径：处理 ..、符号链接等
+        # confine=True 时检查是否在工作目录内，越界就直接拒绝
+        if self.confine and not resolved.is_relative_to(self.root):
+            raise ToolError(
+                f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件"
+            )
+        return resolved
+
+
+# 工具处理函数的统一形状：接收校验后的参数和工具上下文，返回一段文本（异步）
+ToolHandler = Callable[[Any, ToolContext], Awaitable[str]]
 
 
 @dataclass(frozen=True)
@@ -74,21 +95,9 @@ class Tool:
     requires_approval: bool = False  # 执行前是否需要用户确认
 
 
-def _resolve_in_workspace(root: Path, raw_path: str) -> Path:
-    """把用户/模型给的路径解析成绝对路径，并确认它没有跑出工作目录。"""
-    candidate = Path(raw_path)  # 把字符串变成 Path 对象
-    if not candidate.is_absolute():  # 相对路径：以工作目录为基准
-        candidate = root / candidate  # “/” 拼接路径
-    resolved = candidate.resolve()  # 规范化路径：处理 ..、符号链接等
-    # is_relative_to 判断 resolved 是否在 root 之内；越界就拒绝，防止读到工作区外
-    if not resolved.is_relative_to(root):
-        raise ToolError(f"路径越界：{raw_path}，只能访问工作目录 {root} 内的文件")
-    return resolved
-
-
-async def _read_file(args: ReadFileArgs, root: Path) -> str:
+async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
     """read_file 工具的实现。"""
-    path = _resolve_in_workspace(root, args.path)  # 先做越界检查
+    path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
     try:
         text = path.read_text(encoding="utf-8")  # 读取整个文件，按 UTF-8 解码
     except FileNotFoundError as exc:
@@ -102,24 +111,28 @@ async def _read_file(args: ReadFileArgs, root: Path) -> str:
     return truncate_output(text)  # 结果过长时截断
 
 
-async def _write_file(args: WriteFileArgs, root: Path) -> str:
+async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     """write_file 工具的实现。"""
-    path = _resolve_in_workspace(root, args.path)  # 先做越界检查
+    path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
     try:
         path.parent.mkdir(parents=True, exist_ok=True)  # 自动创建不存在的父目录
         path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
-    relative = path.relative_to(root)  # 显示相对路径，结果更短更易读
-    return f"已写入 {relative}（{len(args.content)} 字符）"
+    # 显示相对路径更短；danger 模式下文件可能在根目录之外，这时直接显示绝对路径
+    try:
+        shown = path.relative_to(context.root)
+    except ValueError:
+        shown = path
+    return f"已写入 {shown}（{len(args.content)} 字符）"
 
 
-async def _run_command(args: RunCommandArgs, root: Path, timeout: float) -> str:
+async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
     """run_command 工具的实现：执行命令，带超时，超时后杀掉整个进程组。"""
     try:
         proc = await asyncio.create_subprocess_shell(  # 启动子进程（通过 shell 执行命令）
             args.command,
-            cwd=root,  # 子进程的当前目录 = 工作目录
+            cwd=context.root,  # 子进程的当前目录 = 工作目录
             stdin=asyncio.subprocess.DEVNULL,  # 不给子进程输入，防止它卡在等输入
             stdout=asyncio.subprocess.PIPE,  # 捕获标准输出
             stderr=asyncio.subprocess.STDOUT,  # 标准错误合并进标准输出
@@ -148,8 +161,9 @@ async def _run_command(args: RunCommandArgs, root: Path, timeout: float) -> str:
 class ToolRegistry:
     """管理所有可用工具：注册、生成 Schema、执行。"""
 
-    def __init__(self, root: Path) -> None:
-        self.root = root.resolve()  # 固定工作目录，后面所有工具都以此为边界
+    def __init__(self, root: Path, *, confine_to_root: bool = True) -> None:
+        # 固定工作目录和路径限制开关，后面所有工具都共用这个上下文
+        self.context = ToolContext(root=root.resolve(), confine=confine_to_root)
         self._tools: dict[str, Tool] = {}  # 工具名 → 工具对象
 
     def register(self, tool: Tool) -> None:
@@ -191,19 +205,22 @@ class ToolRegistry:
         except ValidationError as exc:
             raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
         # handler 是异步函数，await 等它执行完
-        return await tool.handler(args, self.root)
+        return await tool.handler(args, self.context)
 
 
 def build_default_registry(
-    root: Path, command_timeout: float = COMMAND_TIMEOUT_SECONDS
+    root: Path,
+    command_timeout: float = COMMAND_TIMEOUT_SECONDS,
+    *,
+    confine_to_root: bool = True,
 ) -> ToolRegistry:
-    """创建带三个内置工具的注册表。"""
-    registry = ToolRegistry(root)
+    """创建带三个内置工具的注册表；confine_to_root=False 时允许访问工作目录外。"""
+    registry = ToolRegistry(root, confine_to_root=confine_to_root)
 
     registry.register(
         Tool(
             name="read_file",
-            description="读取工作目录内的 UTF-8 文本文件，返回文件内容。读操作不需要用户确认。",
+            description="读取 UTF-8 文本文件，返回文件内容。读操作不需要用户确认。",
             args_model=ReadFileArgs,
             handler=_read_file,
             requires_approval=False,  # 读文件默认放行
@@ -213,8 +230,8 @@ def build_default_registry(
         Tool(
             name="write_file",
             description=(
-                "创建或覆盖工作目录内的文件，返回写入结果。"
-                "content 必须是完整文件内容。执行前需要用户确认。"
+                "创建或覆盖文件，返回写入结果。"
+                "content 必须是完整文件内容。执行前可能需要用户确认。"
             ),
             args_model=WriteFileArgs,
             handler=_write_file,
@@ -223,15 +240,15 @@ def build_default_registry(
     )
 
     # run_command 需要超时参数，用一个闭包把它固定下来
-    async def run_command_handler(args: RunCommandArgs, workspace: Path) -> str:
-        return await _run_command(args, workspace, command_timeout)
+    async def run_command_handler(args: RunCommandArgs, context: ToolContext) -> str:
+        return await _run_command(args, context, command_timeout)
 
     registry.register(
         Tool(
             name="run_command",
             description=(
-                "在工作目录中执行一条 shell 命令，返回退出码和输出（stderr 合并到 stdout）。"
-                f"执行前需要用户确认；超过 {command_timeout:g} 秒会被终止。"
+                "执行一条 shell 命令，返回退出码和输出（stderr 合并到 stdout）。"
+                f"执行前可能需要用户确认；超过 {command_timeout:g} 秒会被终止。"
             ),
             args_model=RunCommandArgs,
             handler=run_command_handler,

@@ -201,3 +201,64 @@ def test_keyboard_interrupt_exits_130(monkeypatch: Any) -> None:
 
     assert result.exit_code == 130
     assert "已取消" in result.output
+
+
+def test_read_only_denies_write_without_prompt(monkeypatch: Any, tmp_path: Path) -> None:
+    """--permission read-only：写文件被直接拒绝，不弹审批提示。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    fake = FakeLLM([_tool_turn(call), _final("当前是只读模式。")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    result = CliRunner().invoke(
+        cli.main,
+        ["--cwd", str(tmp_path), "--permission", "read-only", "写文件"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not (tmp_path / "a.txt").exists()
+    assert "允许执行 write_file？" not in result.output  # 没有弹出审批提示
+    tool_message = fake.requests[1][-1]
+    assert "read-only" in tool_message["content"]
+    assert "不允许执行 write_file" in tool_message["content"]
+
+
+def test_danger_full_access_skips_approval_and_allows_outside_path(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """--permission danger-full-access：不问用户，且可以写到工作目录之外。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "../outside.txt", "content": "x"}),
+    )
+    fake = FakeLLM([_tool_turn(call), _final("done")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    # 不提供任何输入：如果还会问审批，会因 EOF 被拒绝，文件不会写入
+    result = CliRunner().invoke(
+        cli.main,
+        ["--cwd", str(workspace), "--permission", "danger-full-access", "写文件"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "outside.txt").read_text(encoding="utf-8") == "x"
+    assert "[权限] danger-full-access" in result.output  # 有明确的危险提示
+    assert "允许执行 write_file？" not in result.output  # 没有弹出审批提示
+
+
+def test_help_lists_permission_options() -> None:
+    """--help 里能看到权限选项和三个预设名。"""
+    result = CliRunner().invoke(cli.main, ["--help"])
+
+    assert result.exit_code == 0
+    assert "--permission" in result.output
+    for name in ("read-only", "workspace-write", "danger-full-access"):
+        assert name in result.output

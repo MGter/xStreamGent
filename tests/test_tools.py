@@ -103,6 +103,23 @@ async def test_write_file_rejects_outside_path(tmp_path: Path) -> None:
     assert not (tmp_path / "evil.txt").exists()
 
 
+async def test_confine_false_allows_outside_workspace(tmp_path: Path) -> None:
+    """confine_to_root=False（danger-full-access）时文件工具可以访问工作目录之外。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (tmp_path / "outside.txt").write_text("out", encoding="utf-8")
+    # 不限制路径的注册表
+    registry = build_default_registry(workspace, confine_to_root=False)
+
+    # 读工作目录之外的文件：之前会“路径越界”，现在可以读
+    assert await registry.execute("read_file", json.dumps({"path": "../outside.txt"})) == "out"
+    # 写工作目录之外的文件也可以
+    await registry.execute(
+        "write_file", json.dumps({"path": str(tmp_path / "new.txt"), "content": "x"})
+    )
+    assert (tmp_path / "new.txt").read_text(encoding="utf-8") == "x"
+
+
 async def test_invalid_arguments_are_reported(tmp_path: Path) -> None:
     """缺参数、JSON 语法错误、未知工具都转成 ToolError。"""
     registry = _registry(tmp_path)

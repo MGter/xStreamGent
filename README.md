@@ -158,7 +158,8 @@ xStreamGent/
 ├── tests/
 ├── evals/            # M3
 └── docs/
-    └── decisions/    # 每个关键取舍写一页
+    ├── decisions/    # 每个关键取舍写一页
+    └── designs/      # 尚未实现的设计稿
 ```
 
 ## CLI 设计草案
@@ -169,8 +170,29 @@ gent chat                       # 交互模式
 gent --session <id> ...         # 恢复会话
 gent --model <name> ...         # 覆盖模型
 gent --cwd <path> ...           # 工作目录
-gent --yolo ...                 # 跳过确认（仅限信任目录，默认关闭）
+gent --permission <name> ...    # 权限预设：read-only / workspace-write / danger-full-access
 ```
+
+## 权限预设
+
+参考 DSH 的思路（沙箱范围 + 审批策略打包成预设），当前提供三档：
+
+| 预设 | read_file | write_file | run_command | 文件路径范围 |
+|---|---|---|---|---|
+| `read-only` | 允许 | 拒绝（不询问） | 拒绝（不询问） | 限制在 `--cwd` |
+| `workspace-write`（默认） | 允许 | 每次询问 | 每次询问 | 限制在 `--cwd` |
+| `danger-full-access` | 允许 | 允许 | 允许 | 不限制 |
+
+拒绝某次工具调用时，返回给模型的是“当前权限模式不允许”，而不是“用户拒绝”。
+只有 `ask` 流程会进入终端 y/n 审批；审批结果只对这一次调用有效（allowed-once）。
+
+**注意：** `read-only` 下为了让 shell 无法绕过只读限制，`run_command` 也一并禁用；
+要让 `workspace-write` 对 shell 真正生效，需要操作系统级沙箱（bwrap/Landlock 等），
+目前 `run_command` 的边界靠审批而不是沙箱。`danger-full-access` 仅用于信任环境。
+
+下一步“沙箱先行 + 升权审批”的设计见
+[docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)
+（设计稿，未实现）。
 
 ## 配置（M0 已实现）
 
@@ -204,8 +226,8 @@ uv run pyright                           # 类型检查
 
 ## 安全约定
 
-- 默认工作区限定在 `--cwd` 下，越界路径直接拒绝。
-- 读操作默认放行，写文件和执行命令必须确认。
+- 默认预设 `workspace-write`：文件工具限定在 `--cwd` 下，越界路径直接拒绝；读操作放行，写文件和执行命令必须确认。
+- `read-only` 拒绝写文件和执行命令；`danger-full-access` 跳过审批并放开路径限制，仅用于信任环境。
 - 命令带超时，输出有长度上限。
 - API key 只从环境变量或配置文件读取，不进仓库、不打印。
 - 会话文件可能包含敏感内容，`.gitignore` 掉。
