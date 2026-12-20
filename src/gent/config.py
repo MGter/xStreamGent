@@ -1,0 +1,112 @@
+"""配置加载：环境变量优先于配置文件，配置文件优先于默认值。
+
+这个模块只做一件事：决定 API key、接口地址、模型名分别从哪里来。
+供 cli.py 调用，其他模块不直接读环境变量。
+"""
+
+# 让类型注解延迟求值，这样注解里可以引用稍后才定义的类（Python 3.12 的兼容写法）。
+from __future__ import annotations
+
+import os  # 读取环境变量、获取用户主目录
+import tomllib  # 标准库：解析 TOML 格式的配置文件
+from collections.abc import Mapping  # 只读字典的类型，用来标注“环境变量字典”
+from pathlib import Path  # 面向对象的文件路径
+
+from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结配置、密钥包装
+
+# 默认接口地址：OpenAI 官方 API。
+DEFAULT_BASE_URL = "https://api.openai.com/v1"
+# 默认模型；用户可通过环境变量或配置文件覆盖。
+DEFAULT_MODEL = "gpt-4o-mini"
+
+# 环境变量名按顺序查找，取第一个非空的值。
+API_KEY_ENV = ("GENT_API_KEY", "OPENAI_API_KEY")
+BASE_URL_ENV = ("GENT_BASE_URL", "OPENAI_BASE_URL")
+MODEL_ENV = ("GENT_MODEL",)
+
+
+class ConfigError(Exception):
+    """配置缺失或无效时抛出的异常。"""
+
+
+class Settings(BaseModel):
+    """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
+
+    model_config = ConfigDict(frozen=True)  # 创建后不允许再修改字段
+
+    api_key: SecretStr  # 用 SecretStr 包住密钥：打印/日志里只会显示星号
+    base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
+    model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
+
+
+def config_path() -> Path:
+    """计算配置文件路径：$XDG_CONFIG_HOME/gent/config.toml，未设置时用 ~/.config。"""
+    xdg_config_home = os.environ.get("XDG_CONFIG_HOME")  # 取不到时返回 None
+    # 有 XDG_CONFIG_HOME 就用它，否则用 ~/.config
+    base = Path(xdg_config_home) if xdg_config_home else Path.home() / ".config"
+    return base / "gent" / "config.toml"  # “/” 运算符用来拼接路径
+
+
+def _load_config_file(path: Path) -> dict[str, object]:
+    """读取 TOML 配置文件；文件不存在时返回空字典（等于没有文件配置）。"""
+    if not path.exists():  # 文件不存在
+        return {}  # 返回空配置，不当作错误
+    try:
+        with path.open("rb") as fh:  # "rb"=二进制只读；with 结束时自动关闭文件
+            data = tomllib.load(fh)  # 解析 TOML，得到普通字典
+    except OSError as exc:  # 文件权限不足、读取失败等
+        # 转成自己的异常类型，from exc 保留原始异常链方便排查
+        raise ConfigError(f"无法读取配置文件 {path}：{exc}") from exc
+    except tomllib.TOMLDecodeError as exc:  # TOML 语法错误
+        raise ConfigError(f"配置文件 {path} 不是合法的 TOML：{exc}") from exc
+    return data  # 返回解析后的键值字典
+
+
+def _pick(
+    env: Mapping[str, str],  # 环境变量字典；测试可以传入假字典
+    env_names: tuple[str, ...],  # 依次尝试的环境变量名
+    file_cfg: Mapping[str, object],  # 配置文件里的键值
+    file_key: str,  # 配置文件里对应的键名
+    default: str | None = None,  # 都找不到时的默认值；str | None 表示可以是 None
+) -> str | None:
+    """按 环境变量 → 配置文件 → 默认值 的顺序取一个配置值。"""
+    for name in env_names:  # 逐个尝试环境变量名
+        value = env.get(name, "").strip()  # 取不到就用空串；strip() 去掉首尾空白
+        if value:  # 非空才算真正设置过
+            return value  # 环境变量优先级最高，立即返回
+
+    file_value = file_cfg.get(file_key)  # 再尝试配置文件里的值
+    if file_value is not None:  # 配置文件里确实有这个键
+        if not isinstance(file_value, str):  # TOML 里的值不是字符串就报错
+            raise ConfigError(f"配置文件中的 {file_key} 必须是字符串")
+        if file_value.strip():  # 忽略只含空白的值
+            return file_value.strip()  # 配置文件的优先级低于环境变量
+    return default  # 都没找到，返回默认值
+
+
+def load_settings(
+    *,
+    env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
+    path: Path | None = None,
+) -> Settings:
+    """加载配置。优先级：环境变量 > 配置文件 > 默认值。"""
+    env = os.environ if env is None else env  # 默认用进程真实的环境变量
+    path = config_path() if path is None else path  # 默认用标准配置路径
+    file_cfg = _load_config_file(path)  # 先把配置文件读进字典
+
+    api_key = _pick(env, API_KEY_ENV, file_cfg, "api_key")  # 查找 API key
+    if not api_key:  # 没有 key 无法调用模型，直接报错
+        raise ConfigError(
+            "未配置 API key：请设置环境变量 GENT_API_KEY（或 OPENAI_API_KEY），"
+            f"或在 {path} 中写入 api_key"
+        )
+
+    base_url = _pick(env, BASE_URL_ENV, file_cfg, "base_url", DEFAULT_BASE_URL)
+    model = _pick(env, MODEL_ENV, file_cfg, "model", DEFAULT_MODEL)
+    assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
+    assert model is not None  # 同上
+    if not base_url.startswith(("http://", "https://")):  # 简单校验 URL 前缀
+        raise ConfigError(f"base_url 必须以 http:// 或 https:// 开头：{base_url}")
+
+    # 创建配置对象；SecretStr 把明文 key 包起来，避免被意外打印出来
+    return Settings(api_key=SecretStr(api_key), base_url=base_url, model=model)

@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.pyright/
+dist/
+build/
+
+# 凭据
+.env
+.env.*
+*.env
+
+# 本地会话与工具缓存（后续里程碑使用）
+sessions/
+.uv-cache/
+

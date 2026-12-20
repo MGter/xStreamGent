@@ -1,0 +1,116 @@
+"""LLM 流式客户端的单元测试；用假客户端代替真实网络请求。"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator  # 异步迭代器类型标注
+from types import SimpleNamespace  # 快速创建“只有属性”的假对象
+from typing import Any, cast  # Any=任意类型；cast=告诉类型检查器“按这个类型看”
+
+import httpx2  # OpenAI SDK 底层用的 HTTP 库，测试里用来构造带状态码的错误
+import pytest  # 测试框架
+from openai import APIStatusError, AsyncOpenAI  # SDK 的真实类型，用于构造异常/标注
+from pydantic import SecretStr  # 构造测试配置时要包装 key
+
+from gent.config import Settings  # 配置对象
+from gent.llm import LLM, LLMError  # 被测类与错误类型
+
+# 测试用的消息列表，格式和真实请求一致
+MESSAGES: list[dict[str, str]] = [
+    {"role": "system", "content": "sys"},
+    {"role": "user", "content": "hi"},
+]
+
+
+def _chunk(content: str | None = None, *, with_choice: bool = True) -> Any:
+    """造一个假的流式数据块，形状模仿 SDK 返回的 chunk。"""
+    if not with_choice:  # 模拟没有 choices 的块
+        return SimpleNamespace(choices=[])
+    # 正常的块：choices[0].delta.content 里放正文
+    return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+
+
+class FakeStream:
+    """假的流对象：能被 async for 遍历，也能被 close()。"""
+
+    def __init__(self, chunks: list[Any]) -> None:
+        self._chunks = chunks  # 预先准备好的块
+        self.closed = False  # 记录有没有被关闭，方便断言
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        # 逐个把块交出去，模拟网络一块一块到达
+        for chunk in self._chunks:
+            yield chunk
+
+    async def close(self) -> None:
+        self.closed = True  # 模拟关闭连接
+
+
+class FakeCompletions:
+    """假的 completions 对象：create() 不联网，只记录调用参数并返回假流。"""
+
+    def __init__(self, chunks: list[Any] | None = None, error: Exception | None = None) -> None:
+        self.stream = FakeStream(chunks or [])  # 默认返回空流
+        self.error = error  # 非空时 create() 直接抛这个异常
+        self.calls: list[dict[str, Any]] = []  # 记录每次 create() 收到的参数
+
+    async def create(self, **kwargs: Any) -> FakeStream:
+        # **kwargs 收集所有按名字传入的参数，这里把它们记下来
+        self.calls.append(kwargs)
+        if self.error is not None:  # 测试错误路径
+            raise self.error
+        return self.stream  # 正常路径返回假流
+
+
+def _settings() -> Settings:
+    """造一份测试用配置。"""
+    return Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="test-model",
+    )
+
+
+def _llm(completions: FakeCompletions) -> tuple[LLM, FakeStream]:
+    """用假对象拼出 LLM 内部的 client 形状，并把它注入 LLM。"""
+    # OpenAI 客户端里用到的路径是 client.chat.completions，用 SimpleNamespace 模仿
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    # cast 只影响类型检查，不改变运行时行为；运行时传进去的就是这个假对象
+    return LLM(_settings(), client=cast(AsyncOpenAI, fake)), completions.stream
+
+
+async def test_stream_yields_text_and_skips_empty() -> None:
+    """stream() 应该拼接文本、跳过空块，并把参数正确传给 SDK。"""
+    completions = FakeCompletions(  # 准备一串包含各种情况的块
+        [
+            _chunk("你"),  # 正常文本
+            _chunk(None),  # 正文为 None
+            _chunk(""),  # 正文为空串
+            _chunk(with_choice=False),  # 没有 choices
+            _chunk("好"),  # 正常文本
+        ]
+    )
+    llm, stream = _llm(completions)
+
+    # 列表推导式里用 async for 收集所有产出；等价于循环 append
+    pieces = [piece async for piece in llm.stream(MESSAGES)]  # type: ignore[arg-type]
+
+    assert "".join(pieces) == "你好"  # 文本被正确拼接
+    assert stream.closed  # 结束后流已被关闭
+    assert completions.calls == [  # SDK 收到的参数完全符合预期
+        {"model": "test-model", "messages": MESSAGES, "stream": True}
+    ]
+
+
+async def test_initial_request_error_is_wrapped() -> None:
+    """请求阶段的 SDK 异常应该转换成带 HTTP 状态码的 LLMError。"""
+    request = httpx2.Request("POST", "http://test.example/v1/chat/completions")  # 造请求
+    response = httpx2.Response(401, request=request)  # 造 401 响应
+    error = APIStatusError("bad key", response=response, body=None)  # 造 SDK 的异常
+    completions = FakeCompletions(error=error)  # 让 create() 抛这个异常
+    llm, _ = _llm(completions)
+
+    # 断言抛出 LLMError，且信息里包含 HTTP 401
+    with pytest.raises(LLMError, match="HTTP 401") as exc_info:
+        async for _ in llm.stream(MESSAGES):  # type: ignore[arg-type]
+            pass  # 不会走到这里
+    assert "bad key" in str(exc_info.value)  # 原始错误信息也要保留

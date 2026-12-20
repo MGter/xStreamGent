@@ -1,0 +1,118 @@
+"""配置加载的单元测试；不访问网络，也不读取真实环境变量。"""
+
+from __future__ import annotations
+
+from pathlib import Path  # 路径类型标注
+
+import pytest  # 测试框架；pytest.raises 用来断言会抛异常
+
+from gent.config import (
+    DEFAULT_BASE_URL,  # 默认接口地址常量
+    DEFAULT_MODEL,  # 默认模型名常量
+    ConfigError,  # 配置错误异常
+    load_settings,  # 被测函数
+)
+
+
+def _write(tmp_path: Path, text: str) -> Path:
+    """在测试专用临时目录里写一个 config.toml，返回它的路径。"""
+    # tmp_path 是 pytest 自动提供的临时目录，每个测试各不相同
+    path = tmp_path / "config.toml"
+    path.write_text(text, encoding="utf-8")  # 以 UTF-8 写入文本
+    return path
+
+
+def test_env_overrides_file(tmp_path: Path) -> None:
+    """环境变量里的值应该覆盖配置文件里的值。"""
+    path = _write(  # 先写一份配置文件
+        tmp_path,
+        'api_key = "file-key"\n'  # \n 是换行符
+        'base_url = "http://file.example/v1"\n'
+        'model = "file-model"\n',
+    )
+    settings = load_settings(
+        env={  # 直接传入假的环境变量字典，不依赖真实进程环境
+            "GENT_API_KEY": "env-key",
+            "GENT_BASE_URL": "http://env.example/v1",
+            "GENT_MODEL": "env-model",
+        },
+        path=path,  # 指定上一步创建的配置文件
+    )
+    assert settings.api_key.get_secret_value() == "env-key"  # 取出明文再比较
+    assert settings.base_url == "http://env.example/v1"
+    assert settings.model == "env-model"
+
+
+def test_file_is_used_when_env_missing(tmp_path: Path) -> None:
+    """环境变量没有提供时，应该使用配置文件里的值。"""
+    path = _write(
+        tmp_path,
+        'api_key = "file-key"\n'
+        'base_url = "http://file.example/v1"\n'
+        'model = "file-model"\n',
+    )
+    settings = load_settings(env={}, path=path)  # env={} 表示一个环境变量都没有
+    assert settings.api_key.get_secret_value() == "file-key"
+    assert settings.base_url == "http://file.example/v1"
+    assert settings.model == "file-model"
+
+
+def test_missing_file_uses_defaults(tmp_path: Path) -> None:
+    """配置文件不存在时，base_url 和 model 使用默认值。"""
+    # 指向一个不存在的文件
+    settings = load_settings(env={"GENT_API_KEY": "k"}, path=tmp_path / "nope.toml")
+    assert settings.base_url == DEFAULT_BASE_URL
+    assert settings.model == DEFAULT_MODEL
+
+
+def test_openai_key_is_fallback(tmp_path: Path) -> None:
+    """没有 GENT_API_KEY 时，可以从 OPENAI_API_KEY 取 key。"""
+    settings = load_settings(env={"OPENAI_API_KEY": "openai-key"}, path=tmp_path / "nope.toml")
+    assert settings.api_key.get_secret_value() == "openai-key"
+
+
+def test_gent_key_beats_openai_key(tmp_path: Path) -> None:
+    """GENT_API_KEY 的优先级高于 OPENAI_API_KEY。"""
+    settings = load_settings(
+        env={"GENT_API_KEY": "gent-key", "OPENAI_API_KEY": "openai-key"},
+        path=tmp_path / "nope.toml",
+    )
+    assert settings.api_key.get_secret_value() == "gent-key"
+
+
+def test_blank_env_falls_back_to_file(tmp_path: Path) -> None:
+    """环境变量只有空白时视为未设置，继续使用配置文件。"""
+    path = _write(tmp_path, 'api_key = "file-key"\n')
+    settings = load_settings(env={"GENT_API_KEY": "   "}, path=path)
+    assert settings.api_key.get_secret_value() == "file-key"
+
+
+def test_missing_key_raises(tmp_path: Path) -> None:
+    """三个来源都没有 key 时，应该抛出 ConfigError 且提示变量名。"""
+    # pytest.raises 断言 with 块里的代码会抛出指定异常；
+    # match 是用正则匹配异常信息里的文字
+    with pytest.raises(ConfigError, match="GENT_API_KEY"):
+        load_settings(env={}, path=tmp_path / "nope.toml")
+
+
+def test_invalid_toml_raises(tmp_path: Path) -> None:
+    """配置文件语法错误时，应该抛出 ConfigError 并提示 TOML。"""
+    path = _write(tmp_path, "api_key = [")  # 故意写坏的 TOML
+    with pytest.raises(ConfigError, match="TOML"):
+        load_settings(env={}, path=path)
+
+
+def test_invalid_base_url_raises(tmp_path: Path) -> None:
+    """base_url 不以 http(s) 开头时，应该抛出 ConfigError。"""
+    with pytest.raises(ConfigError, match="base_url"):
+        load_settings(
+            env={"GENT_API_KEY": "k", "GENT_BASE_URL": "ftp://example"},
+            path=tmp_path / "nope.toml",
+        )
+
+
+def test_non_string_file_value_raises(tmp_path: Path) -> None:
+    """配置文件里的值必须是字符串，写成数字应该报错。"""
+    path = _write(tmp_path, 'api_key = "k"\nmodel = 123\n')  # model 故意写成数字
+    with pytest.raises(ConfigError, match="model"):
+        load_settings(env={}, path=path)

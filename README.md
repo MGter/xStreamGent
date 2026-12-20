@@ -42,7 +42,7 @@
 | Python | 3.12+，`uv` 管理环境与依赖 |
 | CLI | `click`（简单场景 `argparse` 也够） |
 | 终端渲染 | `rich`、`prompt_toolkit` |
-| LLM 调用 | OpenAI 兼容 SDK（DeepSeek 可直接用），`httpx` 处理流式 |
+| LLM 调用 | OpenAI Python SDK（流式由 SDK 处理，`base_url` 可指向任意 OpenAI 兼容网关） |
 | 参数校验 | Pydantic |
 | 测试 | `pytest` |
 | MCP（后续） | 官方 `mcp` SDK |
@@ -52,10 +52,10 @@
 
 ### M0 脚手架与单轮对话
 
-- [ ] `uv init`，`pyproject.toml`，src 布局，ruff/pyright/pytest 配置
-- [ ] CLI 入口：`gent "问题"`，流式打印回答
-- [ ] 配置：API key、base URL、模型名，支持环境变量和配置文件
-- [ ] Ctrl-C 能干净退出
+- [x] `uv init`，`pyproject.toml`，src 布局，ruff/pyright/pytest 配置
+- [x] CLI 入口：`gent "问题"`，流式打印回答
+- [x] 配置：API key、base URL、模型名，支持环境变量和配置文件
+- [x] Ctrl-C 能干净退出
 
 **验收：** `gent "用一句话介绍 TCP 三次握手"` 能流式输出并正常退出。
 
@@ -170,6 +170,36 @@ gent --session <id> ...         # 恢复会话
 gent --model <name> ...         # 覆盖模型
 gent --cwd <path> ...           # 工作目录
 gent --yolo ...                 # 跳过确认（仅限信任目录，默认关闭）
+```
+
+## 配置（M0 已实现）
+
+优先级：环境变量 > 配置文件 > 默认值。空环境变量不覆盖下一级。
+
+| 配置项 | 环境变量 | 配置文件键 | 默认值 |
+|---|---|---|---|
+| API key | `GENT_API_KEY`（回退 `OPENAI_API_KEY`） | `api_key` | 必填 |
+| Base URL | `GENT_BASE_URL`（回退 `OPENAI_BASE_URL`） | `base_url` | `https://api.openai.com/v1` |
+| 模型 | `GENT_MODEL` | `model` | `gpt-4o-mini` |
+
+配置文件路径为 `$XDG_CONFIG_HOME/gent/config.toml`（未设置时为 `~/.config/gent/config.toml`），TOML 顶层键：
+
+```toml
+api_key = "..."
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+```
+
+API key 只从环境变量或本地配置文件读取，不写进仓库。本地联调时可将 `GENT_BASE_URL` 指向 Magpie 网关、`GENT_MODEL=group/swam`（见 `docs/decisions/0001-m0-choices.md`）。
+
+## 开发
+
+```bash
+uv sync                                  # 创建 .venv 并安装依赖（Python 3.12）
+uv run gent "用一句话介绍 TCP 三次握手"    # 运行
+uv run pytest                            # 单测
+uv run ruff check .                      # 格式/静态检查
+uv run pyright                           # 类型检查
 ```
 
 ## 安全约定
