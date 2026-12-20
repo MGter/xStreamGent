@@ -34,6 +34,7 @@
 | R-0019 | 2026-12-21 | 实现上下文压缩：参考 Claude Code / Codex CLI / OpenCode / Gemini CLI，提供手动 `/compact [关注点]` 与接近预算时自动压缩，保留最近原文，检查点以 append-only 事件写入 JSONL（原始消息仍可追溯、恢复可重放） | 已完成 | [决策 0012](decisions/0012-context-compaction.md)、`src/xsgent/agent/{compaction,session,loop,title}.py`、`src/xsgent/{cli,config}.py`、`tests/test_compaction.py`、`tests/test_{agent,config,session}.py`；验证：pytest、ruff、pyright |
 | R-0018 | 2026-12-21 | 做 Windows 平台适配并测试通过：cmd.exe shell、超时 taskkill 杀进程树、OEM 编码回退、非 Linux fail-closed 提示、目录读取报错统一、测试平台化与文档记录 | 已完成 | [决策 0011](decisions/0011-windows-adaptation.md)、`src/xsgent/agent/{tools,sandbox_linux,sandbox_landlock_exec}.py`、`src/xsgent/{prompt,cli}.py`、`tests/test_{tools,sandbox,prompt}.py`、`README.md`；验证（Windows）：193 passed / 7 skipped、ruff、pyright 0 errors |
 | R-0020 | 2026-12-21 | 补 Windows 沙箱后端：受限令牌 + Low 完整性 + NTFS ACL + Job Object 限制写，工作区/临时目录可写、越界拒绝，测试并提交推送 | 已完成 | [决策 0013](decisions/0013-windows-acl-sandbox.md)、`src/xsgent/agent/{sandbox_windows,sandbox_windows_exec,sandbox_linux,tools,cli}.py`、`tests/test_sandbox_windows.py`、`README.md`；验证（Windows）：225 passed / 8 skipped、ruff、pyright 0 errors |
+| R-0021 | 2026-12-21 | 用 Textual 自建整屏 TUI 前端（流式输出不方便，想要类 GUI 的命令行交互），不引入 TUI-Chat / CliChat 等现成项目，保留行模式 | 设计中（未实现） | [设计稿 0002](designs/0002-tui.md) |
 
 ## 历史决策索引
 
