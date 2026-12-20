@@ -36,6 +36,7 @@
 | R-0020 | 2026-12-21 | 补 Windows 沙箱后端：受限令牌 + Low 完整性 + NTFS ACL + Job Object 限制写，工作区/临时目录可写、越界拒绝，测试并提交推送 | 已完成 | [决策 0013](decisions/0013-windows-acl-sandbox.md)、`src/xsgent/agent/{sandbox_windows,sandbox_windows_exec,sandbox_linux,tools,cli}.py`、`tests/test_sandbox_windows.py`、`README.md`；验证（Windows）：225 passed / 8 skipped、ruff、pyright 0 errors |
 | R-0021 | 2026-12-21 | 用 Textual 自建整屏 TUI 前端（流式输出不方便，想要类 GUI 的命令行交互），不引入 TUI-Chat / CliChat 等现成项目，保留行模式 | 设计中（未实现） | [设计稿 0002](designs/0002-tui.md) |
 | R-0022 | 2026-12-21 | 调研各类 coding agent 的 `/goal`（长任务目标）机制是怎么做的（完成判定、续跑、预算、持久化、与压缩的关系） | 已完成（调研） | [调研报告](research/goal-mechanisms.md) |
+| R-0023 | 2026-12-21 | 设计并初步实现 xsgent 的长任务目标 `/goal`：独立评估器、自动续跑、轮数/token 预算/无工具回合/评估失败护栏、JSONL 持久化、`/goal` 命令与系统提示词注入（在独立 workspace 分支 `feat/goal` 开发） | 已完成（初步实现） | [设计稿 0003](designs/0003-goal.md)、`src/xsgent/agent/{goal,loop,session}.py`、`src/xsgent/{cli,config,prompt}.py`、`tests/test_goal.py`；验证：pytest、ruff、pyright |
 
 ## 历史决策索引
 

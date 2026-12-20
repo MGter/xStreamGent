@@ -22,6 +22,8 @@ DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_MAX_CONTEXT_TOKENS = 128_000
 # 压缩上下文时默认保留的最近对话量（估算 Token）；实际还会被限制在预算的 1/4 内
 DEFAULT_COMPACT_KEEP_TOKENS = 15_000
+# 一个 /goal 目标最多自动推进多少轮
+DEFAULT_GOAL_MAX_ROUNDS = 10
 # 聊天里的默认显示名称
 DEFAULT_AGENT_NAME = "xSgent"
 DEFAULT_USER_NAME = "user"
@@ -33,6 +35,8 @@ BASE_URL_ENV = ("XSGENT_BASE_URL", "OPENAI_BASE_URL")
 MODEL_ENV = ("XSGENT_MODEL",)
 MAX_CONTEXT_TOKENS_ENV = ("XSGENT_MAX_CONTEXT_TOKENS",)
 COMPACT_KEEP_TOKENS_ENV = ("XSGENT_COMPACT_KEEP_TOKENS",)
+GOAL_MAX_ROUNDS_ENV = ("XSGENT_GOAL_MAX_ROUNDS",)
+JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
 AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
 USER_NAME_ENV = ("XSGENT_USER_NAME",)
 
@@ -51,6 +55,8 @@ class Settings(BaseModel):
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（估算 Token）
     compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩后保留的最近对话量
+    goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
+    judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
 
@@ -177,6 +183,14 @@ def load_settings(
         "compact_keep_tokens",
         DEFAULT_COMPACT_KEEP_TOKENS,
     )
+    goal_max_rounds = _pick_int(
+        env,
+        GOAL_MAX_ROUNDS_ENV,
+        file_cfg,
+        "goal_max_rounds",
+        DEFAULT_GOAL_MAX_ROUNDS,
+    )
+    judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
     agent_name_raw = _pick(env, AGENT_NAME_ENV, file_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, file_cfg, "user_name", DEFAULT_USER_NAME)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
@@ -198,6 +212,8 @@ def load_settings(
         model=model,
         max_context_tokens=max_context_tokens,
         compact_keep_tokens=compact_keep_tokens,
+        goal_max_rounds=goal_max_rounds,
+        judge_model=judge_model,
         agent_name=agent_name,
         user_name=user_name,
     )

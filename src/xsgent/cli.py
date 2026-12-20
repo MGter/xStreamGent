@@ -17,6 +17,11 @@ from xsgent.agent.approval import (  # 审批服务与终端应答者
     terminal_responder,
 )
 from xsgent.agent.compaction import CompactionError, compact_session  # 手动压缩上下文
+from xsgent.agent.goal import (  # 长任务目标状态与续跑消息
+    TERMINAL_GOAL_STATUSES,
+    GoalStatus,
+    continuation_message,
+)
 from xsgent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
 from xsgent.agent.permissions import (  # 权限状态、预设与单次调用的处理决定
     PRESETS,
@@ -48,6 +53,10 @@ async def _run_agent_turn(
 ) -> None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话。"""
     llm = LLM(settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
+    # 配了 judge_model 时评估器单独用一个模型客户端；否则复用主模型客户端
+    judge_llm: LLM | None = None
+    if settings.judge_model and settings.judge_model != settings.model:
+        judge_llm = LLM(settings.model_copy(update={"model": settings.judge_model}))
     printer.set_context(
         model=settings.model, permission=session.permission.describe()
     )
@@ -57,10 +66,12 @@ async def _run_agent_turn(
     approval = ApprovalService(session, responders=responders)
     agent = Agent(
         llm=llm,
+        judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
         registry=registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
         max_context_tokens=settings.max_context_tokens,  # 上下文预算
         compact_keep_tokens=settings.compact_keep_tokens,  # 压缩后保留的最近原文量
+        goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
         on_text=printer.text,  # 模型文本 → 直接打印
         on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
@@ -82,6 +93,8 @@ async def _run_agent_turn(
                 if title:
                     printer.info(f"会话标题：{title}")
         finally:
+            if judge_llm is not None:
+                await judge_llm.aclose()  # 单独的评估器客户端也要关闭
             await llm.aclose()  # 关闭 HTTP 客户端，释放连接
 
 
@@ -284,6 +297,7 @@ SLASH_COMMANDS = (
     "/name",
     "/session",
     "/compact",
+    "/goal",
     "/clear",
     "/exit",
     "/help",
@@ -310,6 +324,8 @@ def _slash_candidates(line: str) -> list[str]:
         return [preset for preset in PRESETS if preset.startswith(prefix)]
     if command == "/name":
         return [target for target in ("user", "agent") if target.startswith(prefix)]
+    if command == "/goal":
+        return [sub for sub in GOAL_ARGUMENT_COMPLETIONS if sub.startswith(prefix)]
     return []
 
 
@@ -378,6 +394,138 @@ def _save_input_history(readline_module: Any | None) -> None:
         pass
 
 
+GOAL_CLEAR_ALIASES = frozenset({"clear", "stop", "off", "reset", "none", "cancel"})
+GOAL_ARGUMENT_COMPLETIONS = ("clear", "pause", "resume", "budget")
+
+
+def _print_goal_status(session: Session, renderer: TerminalRenderer) -> None:
+    """展示当前 /goal 目标的状态、轮数、用量与最近评估。"""
+    goal = session.goal
+    if goal is None:
+        renderer.info(
+            "当前没有目标。用法：/goal <完成条件>、/goal pause|resume|clear、"
+            "/goal budget <正整数>"
+        )
+        return
+    used = session.goal_tokens_used
+    budget = (
+        f"预算 {format_count(goal.token_budget)}"
+        if goal.token_budget is not None
+        else "未设预算"
+    )
+    renderer.info(f"目标：{goal.objective}")
+    renderer.info(
+        f"状态：{goal.status.value}；已评估轮数：{goal.rounds}；"
+        f"本目标用量：{format_count(used)}（{budget}）"
+    )
+    if goal.last_verdict is not None:
+        renderer.info(f"最近评估：{goal.last_verdict.value}：{goal.last_reason or '（无说明）'}")
+    renderer.info(
+        f"创建时间：{_format_time(goal.created_at)}；"
+        f"更新时间：{_format_time(goal.updated_at)}"
+    )
+
+
+def _handle_goal_command(
+    argument: str,
+    *,
+    session: Session,
+    renderer: TerminalRenderer,
+    max_rounds: int,
+) -> str | None:
+    """处理 /goal 命令；返回要立即运行的提问文本（条件或续跑消息），否则 None。"""
+    text = argument.strip()
+    if not text:
+        _print_goal_status(session, renderer)
+        return None
+
+    lowered = text.lower()
+    if lowered in GOAL_CLEAR_ALIASES:
+        goal = session.goal
+        if goal is None:
+            renderer.info("当前没有目标。")
+            return None
+        session.clear_goal()
+        renderer.info(f"已清除目标：{goal.objective}")
+        return None
+
+    if lowered == "pause":
+        goal = session.goal
+        if goal is None:
+            renderer.info("当前没有目标。")
+            return None
+        if goal.status is not GoalStatus.ACTIVE:
+            renderer.info(f"目标当前状态为 {goal.status.value}，无需暂停。")
+            return None
+        session.set_goal_status(GoalStatus.PAUSED)
+        renderer.info(f"目标已暂停：{goal.objective}")
+        return None
+
+    if lowered == "resume":
+        goal = session.goal
+        if goal is None:
+            renderer.info("当前没有目标。")
+            return None
+        if goal.status in TERMINAL_GOAL_STATUSES:
+            renderer.info(
+                f"目标已处于终态 {goal.status.value}，请用 /goal <新条件> 重新设置。"
+            )
+            return None
+        if goal.status is GoalStatus.PAUSED:
+            goal = session.set_goal_status(GoalStatus.ACTIVE)
+            renderer.info(f"目标已恢复：{goal.objective}")
+        else:
+            renderer.info("目标已经是 active，继续推进。")
+        return continuation_message(
+            goal,
+            total_tokens=session.usage.total_tokens,
+            max_rounds=max_rounds,
+        )
+
+    name, _, rest = text.partition(" ")
+    if name.lower() == "budget":
+        stripped = rest.strip()
+        if not stripped:
+            renderer.info("用法：/goal budget <正整数>")
+            return None
+        try:
+            amount = int(stripped)
+        except ValueError:
+            pass  # 不是数字：把整句当成新的目标条件
+        else:
+            if amount <= 0:
+                renderer.info("预算必须是正整数。")
+                return None
+            goal = session.goal
+            if goal is None:
+                renderer.info("当前没有目标；先用 /goal <条件> 设置目标。")
+                return None
+            if goal.status in TERMINAL_GOAL_STATUSES:
+                renderer.info(
+                    f"目标已处于终态 {goal.status.value}，不能再修改预算；"
+                    "请用 /goal <新条件> 重新设置。"
+                )
+                return None
+            updated = session.set_goal_budget(amount)
+            renderer.info(f"目标 token 预算已设为 {format_count(amount)}。")
+            if updated.status is GoalStatus.BUDGET_LIMITED:
+                renderer.info(
+                    "本目标已用 Token 已达到预算，状态标记为 budget_limited；"
+                    "请用 /goal <新条件> 重新开始。"
+                )
+            return None
+
+    try:
+        goal = session.set_goal(text)
+    except ValueError as exc:
+        renderer.info(str(exc))
+        return None
+    renderer.info(
+        f"目标已设置（active）：{goal.objective}；最多自动推进 {max_rounds} 轮。"
+    )
+    return goal.objective
+
+
 def _handle_slash_command(
     command: str,
     *,
@@ -400,6 +548,7 @@ def _handle_slash_command(
             "命令：/tools 列出工具；/permission [预设] 查看或切换权限；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/session 查看当前会话；/compact [关注点] 把较早上下文压缩为摘要；"
+            "/goal [条件|pause|resume|clear|budget <N>] 设置或管理长任务目标；"
             "/clear 开始新会话；/exit 退出。"
         )
         return session, True
@@ -527,6 +676,13 @@ def _handle_slash_command(
             f"审批策略：{session.permission.approval.value}"
         )
         renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
+        if session.goal is not None:
+            renderer.info(f"目标：{session.goal.objective}")
+            renderer.info(
+                f"目标状态：{session.goal.status.value}；已评估轮数："
+                f"{session.goal.rounds}；本目标用量："
+                f"{format_count(session.goal_tokens_used)}"
+            )
         renderer.info(f"恢复命令：xsgent resume {session.id}")
         return session, True
 
@@ -568,19 +724,34 @@ def _chat_loop(
             if not text:  # 空行忽略
                 continue
 
+            question: str | None
             if text.startswith("/"):  # 斜杠命令不发给模型
-                session, keep_going = _handle_slash_command(
-                    text,
-                    settings=settings,
-                    session=session,
-                    store=store,
-                    root=root,
-                    renderer=renderer,
-                    provider=provider,
-                )
-                if not keep_going:
-                    return
-                continue
+                name, _, argument = text.partition(" ")
+                if name == "/goal":
+                    # /goal 设置/恢复时会返回要立即运行的提问文本
+                    question = _handle_goal_command(
+                        argument.strip(),
+                        session=session,
+                        renderer=renderer,
+                        max_rounds=settings.goal_max_rounds,
+                    )
+                else:
+                    session, keep_going = _handle_slash_command(
+                        text,
+                        settings=settings,
+                        session=session,
+                        store=store,
+                        root=root,
+                        renderer=renderer,
+                        provider=provider,
+                    )
+                    if not keep_going:
+                        return
+                    question = None
+                if question is None:
+                    continue
+            else:
+                question = text
 
             # 一轮对话：每次 asyncio.run 使用新的事件循环和新的 LLM 客户端
             try:
@@ -591,7 +762,7 @@ def _chat_loop(
                 )
                 asyncio.run(
                     _run_agent_turn(
-                        settings, text, registry, session, renderer
+                        settings, question, registry, session, renderer
                     )
                 )
             except LLMError as exc:  # 模型请求失败：打印错误，聊天继续

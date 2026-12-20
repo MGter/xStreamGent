@@ -6,6 +6,8 @@
 - {"type": "message", ...}   一条对话消息（user / assistant / tool）
 - {"type": "usage", ...}     一次模型调用的 Token 用量
 - {"type": "compaction", ...} 上下文压缩检查点（摘要 + 替换掉的原始消息边界）
+- {"type": "goal", ...}       长任务目标快照（/goal，最近一条生效）
+- {"type": "goal/cleared", ...} 目标被清除
 
 只追加、不覆盖。加载时按顺序重放事件，就能恢复消息列表和累计用量。
 压缩不删除原始消息事件：重放时用最新的检查点摘要替换边界之前的消息，
@@ -24,6 +26,14 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 from openai.types.chat import ChatCompletionMessageParam  # 消息的类型标注
 
+from xsgent.agent.goal import (
+    GoalState,
+    GoalStatus,
+    Verdict,
+    new_goal,
+    updated_goal,
+    validate_token_budget,
+)
 from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionState,
@@ -109,6 +119,7 @@ class Session:
     messages: list[ChatCompletionMessageParam] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
+    goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 压缩状态：逻辑消息 = [检查点摘要] + 原始消息[boundary:]，原始日志不删除
@@ -256,6 +267,87 @@ class Session:
             return False
         self.append_audit_event({"type": "session/title", "title": normalized})
         self.title = normalized
+        return True
+
+    @property
+    def goal_tokens_used(self) -> int:
+        """当前目标已用的会话 Token（没有目标时为 0）。"""
+        if self.goal is None:
+            return 0
+        return self.goal.tokens_used(self.usage.total_tokens)
+
+    def _write_goal(self, goal: GoalState) -> None:
+        """把一份完整目标快照追加为 goal 事件（最近一条生效）。"""
+        self.append_audit_event({"type": "goal", "goal": goal.to_dict()})
+        self.goal = goal
+
+    def _require_goal(self) -> GoalState:
+        if self.goal is None:
+            raise ValueError("当前会话没有目标")
+        return self.goal
+
+    def set_goal(self, objective: str, *, token_budget: int | None = None) -> GoalState:
+        """新建或替换目标：重置轮数与用量基线，状态为 active。"""
+        goal = new_goal(
+            objective,
+            token_budget=token_budget,
+            usage_baseline=self.usage.total_tokens,
+        )
+        self._write_goal(goal)
+        return goal
+
+    def set_goal_status(
+        self, status: GoalStatus, *, reason: str | None = None
+    ) -> GoalState:
+        """修改目标状态并写快照；没有目标时抛 ValueError。"""
+        goal = self._require_goal()
+        changes: dict[str, Any] = {"status": status}
+        if reason is not None:
+            changes["last_reason"] = reason
+        updated = updated_goal(goal, **changes)
+        self._write_goal(updated)
+        return updated
+
+    def record_goal_evaluation(
+        self,
+        verdict: Verdict,
+        reason: str,
+        *,
+        status: GoalStatus | None = None,
+    ) -> GoalState:
+        """记录一次评估结果：轮数 +1，写入裁决与理由，可同时迁移状态。"""
+        goal = self._require_goal()
+        changes: dict[str, Any] = {
+            "rounds": goal.rounds + 1,
+            "last_verdict": verdict,
+            "last_reason": reason,
+        }
+        if status is not None:
+            changes["status"] = status
+        updated = updated_goal(goal, **changes)
+        self._write_goal(updated)
+        return updated
+
+    def set_goal_budget(self, token_budget: int) -> GoalState:
+        """设置目标 token 预算；active 目标已用超预算时立即转为 budget_limited。"""
+        validate_token_budget(token_budget)
+        goal = self._require_goal()
+        status = goal.status
+        if status in (GoalStatus.ACTIVE, GoalStatus.PAUSED) and (
+            self.goal_tokens_used >= token_budget
+        ):
+            status = GoalStatus.BUDGET_LIMITED
+        updated = updated_goal(goal, token_budget=token_budget, status=status)
+        self._write_goal(updated)
+        return updated
+
+    def clear_goal(self) -> bool:
+        """清除当前目标并追加 goal/cleared 事件；没有目标时返回 False。"""
+        goal = self.goal
+        if goal is None:
+            return False
+        self.append_audit_event({"type": "goal/cleared", "goal_id": goal.goal_id})
+        self.goal = None
         return True
 
     def set_names(
@@ -436,6 +528,7 @@ class SessionStore:
         compaction_boundary = 0
         compaction_summary: str | None = None
         compaction_count = 0
+        goal: GoalState | None = None  # 重放出来的目标状态（最后一个 goal 快照生效）
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -558,6 +651,15 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行标题不合法"
                             ) from exc
+                    elif kind == "goal":
+                        try:
+                            goal = GoalState.from_dict(event.get("goal"))
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行目标不合法：{exc}"
+                            ) from exc
+                    elif kind == "goal/cleared":
+                        goal = None
                     # 其他未知事件类型留给未来版本，先忽略
         except OSError as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
@@ -587,6 +689,7 @@ class SessionStore:
             messages=messages,
             usage=usage,
             permission=permission,
+            goal=goal,
             user_name=user_name,
             agent_name=agent_name,
             raw_message_count=raw_count,

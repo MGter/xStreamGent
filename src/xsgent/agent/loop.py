@@ -15,6 +15,15 @@ from xsgent.agent.compaction import (  # 上下文自动压缩
     needs_auto_compaction,
 )
 from xsgent.agent.context import build_request_messages  # 上下文预算裁剪
+from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
+    DEFAULT_GOAL_MAX_ROUNDS,
+    GoalEvaluationError,
+    GoalStatus,
+    Verdict,
+    continuation_message,
+    evaluate_goal,
+    goal_prompt_note,
+)
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
     is_wider_mode,
@@ -194,6 +203,8 @@ class Agent:
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算 Token）
         compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS,  # 压缩后保留的最近原文量
         auto_compact: bool = True,  # 接近预算时是否自动压缩历史
+        judge_llm: LLM | None = None,  # /goal 评估器用的模型客户端（默认同主循环）
+        goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS,  # 单个目标最多自动推进轮数
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
@@ -208,6 +219,10 @@ class Agent:
         self._max_context_tokens = max_context_tokens
         self._compact_keep_tokens = compact_keep_tokens
         self._auto_compact = auto_compact
+        self._judge_llm = judge_llm if judge_llm is not None else llm
+        if goal_max_rounds <= 0:
+            raise ValueError("goal_max_rounds 必须大于 0")
+        self._goal_max_rounds = goal_max_rounds
         self._on_text = on_text
         self._on_tool_call = on_tool_call
         self._on_tool_result = on_tool_result
@@ -215,12 +230,85 @@ class Agent:
         self._on_notice = on_notice
 
     async def run(self, session: Session, question: str) -> str:
-        """在会话里运行一个用户任务，返回模型的最终文本回答。"""
-        # 系统提示词不存进会话文件：每次运行按当前权限状态重新生成
+        """在会话里运行一个用户任务，返回模型的最终文本回答。
+
+        如果会话里有 active 的 /goal 目标，每轮（一次完整的工具循环）结束后由独立
+        评估器判断目标是否达成；未达成且护栏允许时自动注入续跑消息进入下一轮。
+        """
+        prompt = question
+        while True:
+            text, tool_call_count = await self._run_round(session, prompt)
+            goal = session.goal
+            if goal is None or goal.status is not GoalStatus.ACTIVE:
+                return text
+
+            try:
+                evaluation = await evaluate_goal(
+                    self._judge_llm,
+                    session,
+                    goal,
+                    max_context_tokens=self._max_context_tokens,
+                )
+            except GoalEvaluationError as exc:
+                self._on_notice(f"目标评估失败：{exc}；停止自动续跑，目标保持 active。")
+                return text
+
+            verdict = evaluation.verdict
+            reason_text = evaluation.reason or "（无说明）"
+            if verdict is Verdict.MET:
+                finished = session.record_goal_evaluation(
+                    verdict, evaluation.reason, status=GoalStatus.COMPLETE
+                )
+                self._on_notice(f"目标达成（第 {finished.rounds} 轮）：{finished.objective}")
+                return text
+            if verdict is Verdict.IMPOSSIBLE:
+                session.record_goal_evaluation(
+                    verdict, evaluation.reason, status=GoalStatus.IMPOSSIBLE
+                )
+                self._on_notice(f"目标被评估为无法达成：{reason_text}；已停止自动推进。")
+                return text
+
+            evaluated = session.record_goal_evaluation(verdict, evaluation.reason)
+            self._on_notice(f"目标尚未达成（第 {evaluated.rounds} 轮）：{reason_text}")
+            if tool_call_count == 0:
+                self._on_notice(
+                    "本轮没有调用任何工具，停止自动续跑；目标保持 active，"
+                    "可继续发消息推进或 /goal clear 清除。"
+                )
+                return text
+            if evaluated.rounds >= self._goal_max_rounds:
+                self._on_notice(
+                    f"已达到目标轮数上限 {self._goal_max_rounds}，停止自动续跑；"
+                    "目标保持 active，可继续发消息推进或 /goal clear 清除。"
+                )
+                return text
+            used = session.goal_tokens_used
+            if evaluated.token_budget is not None and used >= evaluated.token_budget:
+                session.set_goal_status(GoalStatus.BUDGET_LIMITED)
+                self._on_notice(
+                    f"目标 token 预算已用尽（{used}/{evaluated.token_budget}），"
+                    "停止自动续跑并标记为 budget_limited。"
+                )
+                return text
+            prompt = continuation_message(
+                evaluated,
+                total_tokens=session.usage.total_tokens,
+                max_rounds=self._goal_max_rounds,
+            )
+
+    async def _run_round(self, session: Session, question: str) -> tuple[str, int]:
+        """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
+        # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         sandbox_backend = (
             self._registry.provider.describe()
             if self._registry.provider is not None
             and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+            else None
+        )
+        goal = session.goal
+        note = (
+            goal_prompt_note(goal, session.usage.total_tokens)
+            if goal is not None and goal.status is GoalStatus.ACTIVE
             else None
         )
         system_prompt = build_system_prompt(
@@ -228,8 +316,9 @@ class Agent:
             agent_name=session.agent_name,
             user_name=session.user_name,
             sandbox_backend=sandbox_backend,
+            goal_note=note,
         )
-        # 把用户这次的问题记入会话历史（同时落盘）
+        # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
 
         tools: list[ChatCompletionToolParam] = self._registry.schemas(  # 工具描述，发给模型
@@ -240,8 +329,9 @@ class Agent:
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
+        tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
 
-        self._approval.begin_turn()  # 本回合内才允许发起审批
+        self._approval.begin_turn()  # 本轮内才允许发起审批
         try:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
@@ -308,13 +398,14 @@ class Agent:
                 session.append_message(assistant_message(turn))
 
                 if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
-                    return turn.content  # 结束循环，把最终文本交给调用方
+                    return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
 
                 # 按模型给出的顺序逐个执行工具（审批也在其中进行）
                 for call in turn.tool_calls:
                     self._on_tool_call(call)  # 先展示“要调用什么”
                     result = await self._execute_tool(call, session)  # 审批 + 执行
                     self._on_tool_result(call, result)  # 展示结果
+                    tool_call_count += 1
                     # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
                     session.append_message(
                         {"role": "tool", "tool_call_id": call.id, "content": result}
@@ -323,7 +414,7 @@ class Agent:
             # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
             raise AgentError(f"已达到最大轮数 {self._max_turns}，停止执行。")
         finally:
-            self._approval.end_turn()  # 回合结束，关闭审批窗口
+            self._approval.end_turn()  # 本轮结束，关闭审批窗口
 
     async def _collect_turn(
         self,

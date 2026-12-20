@@ -108,6 +108,20 @@
 **验收：** `/compact` 后继续聊天正常恢复上下文；自动压缩后长会话不再直接丢早期轮次。
 设计见 [docs/decisions/0012-context-compaction.md](docs/decisions/0012-context-compaction.md)。
 
+### M2.7 长任务目标 /goal（初步实现）
+
+- [x] 会话级单个目标，JSONL 持久化（`goal` / `goal/cleared` 事件），恢复会话后沿用
+- [x] `/goal <条件>`、`/goal`、`/goal pause|resume|clear`、`/goal budget <N>`；`/goal <条件>` 与 `/goal resume` 立即开跑
+- [x] 每轮结束由独立评估调用（不带工具、只读对话记录）裁决 `met` / `not_met` / `impossible`
+- [x] 未达成且有工具调用时注入续跑消息（目标 + 预算 + 完成审计纪律）自动进入下一轮
+- [x] 护栏：轮数上限 `goal_max_rounds`、token 预算 `budget_limited`、无工具回合抑制、评估失败停止、暂停不评估
+- [x] 每轮系统提示词重新注入 active 目标，压缩后不丢目标
+- [x] 模型不能创建/修改/暂停/清除目标，也不能自己宣布完成（只由用户命令、评估器与运行时改状态）
+- [ ] 后续：确定性检查命令、无头入口、`blocked` 与模型侧 goal 工具、墙钟超时/check-in、TUI 状态展示
+
+**验收：** 在 `chat` 里 `/goal <可判定条件>` 后自动推进多轮直到评估器判 met 或触发护栏；重启后目标、轮数、用量基线仍在。
+设计见 [docs/designs/0003-goal.md](docs/designs/0003-goal.md)，调研见 [docs/research/goal-mechanisms.md](docs/research/goal-mechanisms.md)。
+
 ### M3 扩展
 
 - [ ] MCP 客户端：连接一个现成 MCP server 并把其工具加入注册表
@@ -162,6 +176,7 @@ Session store (JSONL)
 | `agent/loop.py` | 主循环、消息拼装、轮数控制 |
 | `agent/tools.py` | 工具注册、schema、执行 |
 | `agent/permissions.py` | 沙箱/审批两条轴与预设 |
+| `agent/goal.py` | 长任务目标状态、独立评估器与续跑提示词 |
 | `agent/approval.py` | 审批服务、应答者链与终端交互 |
 | `agent/sandbox_linux.py` | 逐调用策略、bwrap/Landlock provider 与失败分类 |
 | `agent/sandbox_landlock_exec.py` | Landlock helper（安装规则后 exec 原命令） |
@@ -184,6 +199,7 @@ xStreamGent/
 │   │   ├── loop.py
 │   │   ├── tools.py
 │   │   ├── approval.py
+│   │   ├── goal.py
 │   │   ├── sandbox_linux.py
 │   │   ├── sandbox_landlock_exec.py
 │   │   └── session.py
@@ -373,6 +389,8 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 | 模型 | `XSGENT_MODEL` | `model` | `gpt-4o-mini` |
 | 上下文预算（估算 Token） | `XSGENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `128000` |
 | 压缩后保留的最近原文量 | `XSGENT_COMPACT_KEEP_TOKENS` | `compact_keep_tokens` | `15000` |
+| 单个目标最多自动推进轮数 | `XSGENT_GOAL_MAX_ROUNDS` | `goal_max_rounds` | `10` |
+| `/goal` 评估器模型 | `XSGENT_JUDGE_MODEL` | `judge_model` | 空（用主模型） |
 | 助手名称 | `XSGENT_AGENT_NAME` | `agent_name` | `xSgent` |
 | 用户名称 | `XSGENT_USER_NAME` | `user_name` | `user` |
 
@@ -385,6 +403,8 @@ base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 max_context_tokens = 128000
 compact_keep_tokens = 15000
+goal_max_rounds = 10
+judge_model = ""   # 留空或删除表示用主模型；例如 "gpt-4o-mini"
 agent_name = "xSgent"
 user_name = "user"
 ```
@@ -415,8 +435,15 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   [docs/decisions/0008-session-titles-and-metadata.md](docs/decisions/0008-session-titles-and-metadata.md)。
 - 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
   `/permission [预设]` 查看或切换权限，`/compact [关注点]` 把较早上下文压缩为交接摘要，
+  `/goal [条件|pause|resume|clear|budget <N>]` 设置或管理长任务目标，
   `/clear` 新建会话（继承当前权限），`/name` 查看或修改双方名称，`/exit` 退出，
   `/help` 列出命令。
+- 长任务目标：`/goal <条件>` 设置一个可判定的完成条件并立即开始推进；每轮结束由独立
+  评估调用（不带工具、只读对话记录）裁决 `met` / `not_met` / `impossible`。未达成且
+  本轮调用过工具、轮数未到 `goal_max_rounds`、token 预算未用尽时，自动注入续跑消息
+  进入下一轮；达到护栏时停止自动续跑（预算用尽标记 `budget_limited`，其余保持
+  `active`）。暂停、恢复、清除、改预算分别用 `/goal pause|resume|clear|budget <N>`；
+  `resume` 会立即续跑。状态、轮数、本目标用量与最近评估见无参 `/goal` 和 `/session`。
 - 上下文压缩：`/compact` 手动触发；历史估算达到预算的 80% 时，Agent 在发请求前
   自动压缩。较早消息由模型写成结构化交接摘要（目标、约束、决策、工作状态、相关文件、
   错误与修复、下一步），最近原文默认保留 15000 Token（且不超过预算的 1/4）。
@@ -424,9 +451,10 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   最新检查点的 `boundary` 重放。自动压缩失败只提示一次并回退到请求裁剪。
   设计见 [docs/decisions/0012-context-compaction.md](docs/decisions/0012-context-compaction.md)。
 - 会话文件：`~/.xsgent/sessions/<id>.jsonl`，
-  一行一个事件（`meta` / `message` / `usage` / `compaction` / `sandbox/mode` /
-  `approval/policy` / `permission/preset` / `approval/asked` / `approval/decided` /
-  `identity/user` / `identity/agent` / `session/title`），只追加，加载时按顺序重放。
+  一行一个事件（`meta` / `message` / `usage` / `compaction` / `goal` / `goal/cleared` /
+  `sandbox/mode` / `approval/policy` / `permission/preset` / `approval/asked` /
+  `approval/decided` / `identity/user` / `identity/agent` / `session/title`），只追加，
+  加载时按顺序重放（最后一个 `goal` 快照生效）。
 - Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
 - 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，
   再截断/省略工具输出；完整历史仍保留在会话文件里。
@@ -435,6 +463,10 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 斜杠命令支持 Tab 补全，普通文本没有补全；Token 数是估算值；摘要是有损的，
 手动 `/compact` 在历史很短时也会把整段对话压成摘要；会话文件损坏会直接报错；
 沙箱不隔离网络，shell 读取范围也不收紧（`read_file` 仍限制在活跃工作区内）。
+`/goal` 目前只能在 `chat` 里用斜杠命令设置（`run` 不解析斜杠命令，但恢复的会话里
+已有 active 目标时会继续评估/续跑）；评估器只看对话记录、不执行检查命令，条件必须
+能用对话里的证据证明；token 预算在回合边界检查，当前轮跑完才停；没有模型侧 goal
+工具、墙钟超时与后台 check-in。
 
 ## 开发
 

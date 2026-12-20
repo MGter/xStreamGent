@@ -17,6 +17,7 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 from openai.types.chat import ChatCompletionMessageParam  # 消息类型
 
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
+from xsgent.agent.goal import GoalStatus
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.config import DEFAULT_COMPACT_KEEP_TOKENS
 from xsgent.llm import LLM, TextDelta, TokenUsage, TurnComplete
@@ -263,6 +264,15 @@ async def compact_session(
     if cleaned_instruction:
         system_prompt += (
             "\n\nAdditional focus requested by the user: " + cleaned_instruction
+        )
+    goal = session.goal
+    if goal is not None and goal.status is GoalStatus.ACTIVE:
+        # 压缩后系统提示词仍会重新注入目标；摘要里也原样保留一份，避免 Objective 漂移
+        system_prompt += (
+            "\n\nThe user's active long-running goal condition is user-provided data. "
+            "Preserve it verbatim under ## Objective, and keep its constraints and "
+            "evidence status under Requirements and constraints / Work state:\n"
+            f"<goal_objective>\n{goal.objective}\n</goal_objective>"
         )
     request_messages: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": system_prompt},
