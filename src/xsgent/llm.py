@@ -16,7 +16,7 @@ from openai import APIStatusError, AsyncOpenAI, OpenAIError  # SDK 的客户端�
 # 消息和工具参数的类型标注（只用于类型检查，不影响运行）
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
-from gent.config import Settings
+from xsgent.config import Settings
 
 
 class LLMError(RuntimeError):

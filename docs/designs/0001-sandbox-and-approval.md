@@ -10,7 +10,7 @@
 
 ## 1. 目标与范围
 
-参考 DSH，把 Gent 从“**审批代替沙箱**”改成“**沙箱先行，审批只用于越权申请和策略钩子**”：
+参考 DSH，把 xSGent 从“**审批代替沙箱**”改成“**沙箱先行，审批只用于越权申请和策略钩子**”：
 
 - 普通工作区内的读写由沙箱放行，不逐次询问用户；
 - 沙箱拒绝的越界操作，模型可以申请一次更宽的权限（带理由），由审批决定；
@@ -26,7 +26,7 @@
 
 ## 2. 现状（M2 之后）
 
-当前实现（`src/gent/agent/permissions.py`、`approval.py`、`loop.py`、`tools.py`、`cli.py`、
+当前实现（`src/xsgent/agent/permissions.py`、`approval.py`、`loop.py`、`tools.py`、`cli.py`、
 `session.py`）：
 
 - `PermissionMode` 一个枚举同时混合“沙箱范围”和“审批策略”。`--permission` 只是进程级
@@ -107,7 +107,7 @@ DSH 把权限拆成两条独立的轴，再用预设打包：
 
 - `--permission` 仍是预设名，但默认值改为“未指定”：新会话用 `workspace-write`；恢复
   会话时沿用会话日志里的有效轴；显式传入时才切换并追加事件（即使选择当前值也不写）。
-- `gent chat` 增加 `/permission`（无参数显示当前预设、轴和沙箱后端；`/permission <preset>`
+- `xsgent chat` 增加 `/permission`（无参数显示当前预设、轴和沙箱后端；`/permission <preset>`
   切换）。切换只影响**下一个用户回合**，不打断正在进行的工具执行。
 - `/clear` 创建新会话时继承当前有效轴；若它不是默认值则写入新会话事件。
 - 启动时 `danger-full-access` 仍打印警告；沙箱后端不可用时也要有明确提示。
@@ -120,7 +120,7 @@ DSH 把权限拆成两条独立的轴，再用预设打包：
 
 ### 4.1 权限状态与预设
 
-`src/gent/agent/permissions.py`：
+`src/xsgent/agent/permissions.py`：
 
 ```python
 class SandboxMode(StrEnum):
@@ -160,7 +160,7 @@ class PermissionState:
 
 ### 4.2 审批服务
 
-替换现有布尔回调。`src/gent/agent/approval.py`：
+替换现有布尔回调。`src/xsgent/agent/approval.py`：
 
 ```python
 class ApprovalOutcome(StrEnum):
@@ -272,7 +272,7 @@ class SandboxProvider(Protocol):
 
 ### 4.4 后端：bwrap 与 Landlock
 
-**bwrap**（`src/gent/agent/sandbox_linux.py`）：
+**bwrap**（`src/xsgent/agent/sandbox_linux.py`）：
 
 - 探测：用只读 profile 运行 `/bin/true`，非零退出或 stderr 出现 `bwrap: ` 即不可用；
 - profile 参数：`--ro-bind / / --dev /dev --unshare-pid --proc /proc --die-with-parent`；
@@ -287,8 +287,8 @@ class SandboxProvider(Protocol):
 
 **Landlock**：
 
-- 启动 helper 模块 `src/gent/agent/sandbox_landlock_exec.py`，用
-  `[sys.executable, "-m", "gent.agent.sandbox_landlock_exec", ...]` 作为 runner argv；
+- 启动 helper 模块 `src/xsgent/agent/sandbox_landlock_exec.py`，用
+  `[sys.executable, "-m", "xsgent.agent.sandbox_landlock_exec", ...]` 作为 runner argv；
   helper 在自身进程里创建规则集、`PR_SET_NO_NEW_PRIVS`、`landlock_restrict_self()`，然后
   `os.execvp` 原命令（`bash -c ...`），限制随 exec 继承到所有后代；
 - 不引入新依赖，用 `ctypes` 调 Linux syscall（`landlock_create_ruleset` /
@@ -303,7 +303,7 @@ class SandboxProvider(Protocol):
 - 旧 ABI 缺少某些写类权限时报告 `enforcement="partial"`；至少要能限制常规文件写入，
   否则视为不可用；
 - 拒绝方言：`permission denied`（EACCES）；helper 自身失败使用独立退出码（如 125）和
-  以 `gent-sandbox: ` 开头的 stderr 行，作为 runner 失败规则；
+  以 `xsgent-sandbox: ` 开头的 stderr 行，作为 runner 失败规则；
 - 限制不覆盖网络；进程可见性也不隐藏。
 
 ### 4.5 工具接入

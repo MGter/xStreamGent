@@ -14,9 +14,9 @@ import pytest  # 测试框架（autouse fixture）
 from click.testing import CliRunner  # 在测试里模拟执行 Click 命令并抓取输出
 from pydantic import SecretStr  # 构造测试配置
 
-from gent import cli  # 被测模块；monkeypatch 会替换它里面的名字
-from gent.config import ConfigError, Settings  # 配置异常与配置对象
-from gent.llm import (  # 流式事件与数据结构
+from xsgent import cli  # 被测模块；monkeypatch 会替换它里面的名字
+from xsgent.config import ConfigError, Settings  # 配置异常与配置对象
+from xsgent.llm import (  # 流式事件与数据结构
     AssistantTurn,
     LLMError,
     StreamEvent,
@@ -38,9 +38,8 @@ def _settings() -> Settings:
 
 @pytest.fixture(autouse=True)
 def _isolated_sessions(monkeypatch: Any, tmp_path: Path) -> None:
-    """每个测试用独立的 XDG_DATA_HOME，会话文件写到临时目录，不碰真实用户目录。"""
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    """每个测试用独立的 XSGENT_HOME，运行数据写到临时目录，不碰真实用户目录。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     # CliRunner 的标准输入不是终端；审批相关测试默认模拟成可交互终端
     monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: True)
 
@@ -130,7 +129,7 @@ def test_first_turn_generates_session_title(
     assert result.exit_code == 0, result.output
     assert "会话标题：测试标题" in result.output
     session_id = _session_id(result.output)
-    path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
+    path = tmp_path / "xsgent-home" / "sessions" / f"{session_id}.jsonl"
     events = [
         json.loads(line)
         for line in path.read_text(encoding="utf-8").splitlines()
@@ -360,7 +359,7 @@ def test_one_shot_session_can_be_resumed(monkeypatch: Any, tmp_path: Path) -> No
 
     first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "第一次问题"])
     assert first.exit_code == 0, first.output
-    match = re.search(r"会话：([A-Za-z0-9_-]+)（用 gent resume", first.output)
+    match = re.search(r"会话：([A-Za-z0-9_-]+)（用 xsgent resume", first.output)
     assert match is not None, first.output
     session_id = match.group(1)
 
@@ -398,7 +397,7 @@ def test_missing_session_is_reported(monkeypatch: Any, tmp_path: Path) -> None:
 
 
 def test_chat_mode_multiple_turns(monkeypatch: Any, tmp_path: Path) -> None:
-    """gent chat：连续两轮对话共用同一个会话，第二轮能看到第一轮。"""
+    """xsgent chat：连续两轮对话共用同一个会话，第二轮能看到第一轮。"""
     fake = FakeLLM([_final("pong"), _final("second")])
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
@@ -438,7 +437,7 @@ def test_chat_slash_commands(monkeypatch: Any, tmp_path: Path) -> None:
     assert "write_file [拒绝]" in result.output
     assert "run_command [拒绝]" in result.output
     assert "消息数：0" in result.output
-    assert "恢复命令：gent resume" in result.output
+    assert "恢复命令：xsgent resume" in result.output
     assert "当前权限模式：read-only" in result.output
 
 
@@ -490,13 +489,13 @@ def test_chat_recovers_from_llm_error(monkeypatch: Any, tmp_path: Path) -> None:
 
 
 def test_chat_resumes_existing_session(monkeypatch: Any, tmp_path: Path) -> None:
-    """gent --session <id> chat：恢复单次任务留下的会话，提问能带上旧历史。"""
+    """xsgent --session <id> chat：恢复单次任务留下的会话，提问能带上旧历史。"""
     first_fake = FakeLLM([_final("第一次回答")])
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
     first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "第一次问题"])
     assert first.exit_code == 0, first.output
-    match = re.search(r"会话：([A-Za-z0-9_-]+)（用 gent resume", first.output)
+    match = re.search(r"会话：([A-Za-z0-9_-]+)（用 xsgent resume", first.output)
     assert match is not None, first.output
     session_id = match.group(1)
 
@@ -524,7 +523,7 @@ def test_chat_resumes_existing_session(monkeypatch: Any, tmp_path: Path) -> None
 
 
 def test_sessions_lists_sessions(monkeypatch: Any, tmp_path: Path) -> None:
-    """gent sessions 列出会话 id、消息数和工作目录。"""
+    """xsgent sessions 列出会话 id、消息数和工作目录。"""
     fake = FakeLLM([_final("one"), _final("two")])
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
@@ -551,7 +550,7 @@ def test_sessions_lists_sessions(monkeypatch: Any, tmp_path: Path) -> None:
 
 
 def test_sessions_without_sessions(monkeypatch: Any) -> None:
-    """没有任何会话时，gent sessions 给出明确提示而不是报错。"""
+    """没有任何会话时，xsgent sessions 给出明确提示而不是报错。"""
     result = CliRunner().invoke(cli.main, ["sessions"])
 
     assert result.exit_code == 0, result.output
@@ -559,7 +558,7 @@ def test_sessions_without_sessions(monkeypatch: Any) -> None:
 
 
 def test_chat_continue_uses_latest_session_in_cwd(monkeypatch: Any, tmp_path: Path) -> None:
-    """gent chat -c 恢复当前工作目录最近使用的会话，不受其他目录会话影响。"""
+    """xsgent chat -c 恢复当前工作目录最近使用的会话，不受其他目录会话影响。"""
     monkeypatch.setattr(cli, "load_settings", _settings)
     fake = FakeLLM([_final("one"), _final("two"), _final("other")])
     monkeypatch.setattr(cli, "LLM", lambda settings: fake)
@@ -569,7 +568,7 @@ def test_chat_continue_uses_latest_session_in_cwd(monkeypatch: Any, tmp_path: Pa
     first_id = _session_id(first.output)
     second_id = _session_id(second.output)
     # 把第一个会话的文件时间调旧，保证“最近使用”确定是第二个（不依赖时钟粒度）
-    sessions_dir = tmp_path / "xdg-data" / "gent" / "sessions"
+    sessions_dir = tmp_path / "xsgent-home" / "sessions"
     os.utime(sessions_dir / f"{first_id}.jsonl", (1_000_000, 1_000_000))
 
     other = tmp_path / "other"
@@ -614,7 +613,7 @@ def test_session_selectors_are_mutually_exclusive(
 
 
 def test_run_continue_uses_latest_session(monkeypatch: Any, tmp_path: Path) -> None:
-    """gent run -c "问题" 在最近会话里续问一次。"""
+    """xsgent run -c "问题" 在最近会话里续问一次。"""
     first_fake = FakeLLM([_final("第一次回答")])
     monkeypatch.setattr(cli, "load_settings", _settings)
     monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
@@ -639,9 +638,10 @@ def test_run_continue_uses_latest_session(monkeypatch: Any, tmp_path: Path) -> N
     assert sent[3]["content"] == "第二次问题"
 
 
-def test_input_history_path_uses_xdg_state(monkeypatch: Any, tmp_path: Path) -> None:
-    """输入历史放在 $XDG_STATE_HOME/gent/history；非终端环境中不启用。"""
-    expected = tmp_path / "xdg-state" / "gent" / "history"
+def test_input_history_path_uses_xsgent_home(monkeypatch: Any, tmp_path: Path) -> None:
+    """输入历史放在 $XSGENT_HOME/history；非终端环境中不启用。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    expected = tmp_path / "xsgent-home" / "history"
     assert cli._input_history_path() == expected
     assert cli._load_input_history() is None
 
@@ -735,7 +735,7 @@ def test_approval_events_are_persisted(monkeypatch: Any, tmp_path: Path) -> None
     )
     assert result.exit_code == 0, result.output
     session_id = _session_id(result.output)
-    path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
+    path = tmp_path / "xsgent-home" / "sessions" / f"{session_id}.jsonl"
     events = [
         json.loads(line)
         for line in path.read_text(encoding="utf-8").splitlines()
@@ -911,7 +911,7 @@ def test_chat_name_command_updates_prompt_and_session(
     assert "用户名称：用户A；助手名称：助手B" in result.output
 
     session_id = _session_id(result.output)
-    path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
+    path = tmp_path / "xsgent-home" / "sessions" / f"{session_id}.jsonl"
     events = [
         json.loads(line)
         for line in path.read_text(encoding="utf-8").splitlines()

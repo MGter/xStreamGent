@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from gent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
-from gent.prompt import build_system_prompt
+from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
+from xsgent.prompt import build_system_prompt
 
 
 def test_prompt_mentions_each_sandbox_mode() -> None:

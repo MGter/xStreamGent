@@ -25,9 +25,9 @@ from typing import Protocol  # 应答者接口
 
 import click  # click.confirm：在终端询问 y/n
 
-from gent.agent.permissions import ApprovalPolicy, SandboxMode  # 审批策略与升权目标
-from gent.agent.session import Session, SessionError  # 审计事件写入会话日志
-from gent.llm import ToolCall  # 工具调用的数据结构（format_tool_call 使用）
+from xsgent.agent.permissions import ApprovalPolicy, SandboxMode  # 审批策略与升权目标
+from xsgent.agent.session import Session, SessionError  # 审计事件写入会话日志
+from xsgent.llm import ToolCall  # 工具调用的数据结构（format_tool_call 使用）
 
 
 class ApprovalOutcome(StrEnum):

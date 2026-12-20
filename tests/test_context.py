@@ -7,7 +7,7 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 import pytest  # 测试框架
 from openai.types.chat import ChatCompletionMessageParam  # 消息类型
 
-from gent.agent.context import (  # 被测函数与常量
+from xsgent.agent.context import (  # 被测函数与常量
     TOOL_PLACEHOLDER,
     build_request_messages,
     estimate_messages_tokens,

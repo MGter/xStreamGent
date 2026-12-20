@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from openai.types.chat import ChatCompletionMessageParam
 
-from gent.agent.session import (
+from xsgent.agent.session import (
     MAX_SESSION_TITLE_CHARS,
     Session,
     normalize_session_title,
 )
-from gent.llm import LLM, TextDelta, TurnComplete
+from xsgent.llm import LLM, TextDelta, TurnComplete
 
 TITLE_SYSTEM_PROMPT = (
     "You create a concise session title for a command-line coding agent conversation. "

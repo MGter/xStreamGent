@@ -4,15 +4,14 @@
 
 ## 背景
 
-M2 要让 gent 日常可用：连续对话、退出后能续上、能看到 Token 用量，
+M2 要让 xsgent 日常可用：连续对话、退出后能续上、能看到 Token 用量，
 并有处理长上下文的办法。核心约束是不能引入 agent 框架，且保持实现可读。
 
 ## 决定
 
 ### 1. 会话是只追加的 JSONL 事件日志
 
-每个会话一个文件：`$XDG_DATA_HOME/gent/sessions/<id>.jsonl`
-（默认 `~/.local/share/gent/sessions/`）。事件三种：
+每个会话一个文件：`~/.xsgent/sessions/<id>.jsonl`。事件三种：
 
 - `{"type": "meta", "version": 1, "id", "created_at", "cwd"}`：第一行；
 - `{"type": "message", "message": {...}}`：一条 OpenAI 格式的消息（user / assistant / tool）；
@@ -32,7 +31,7 @@ M2 要让 gent 日常可用：连续对话、退出后能续上、能看到 Toke
 
 ### 2. chat 的结构：同步循环 + 每回合一个新的事件循环和 LLM 客户端
 
-`gent chat` 用一个同步 `while` 循环读取输入（`input()`），每收到一条用户消息
+`xsgent chat` 用一个同步 `while` 循环读取输入（`input()`），每收到一条用户消息
 就 `asyncio.run(_run_agent_turn(...))` 跑完这一回合。这样做的原因是：
 
 - `AsyncOpenAI` 的底层客户端绑定在第一次使用它的事件循环上；
@@ -42,8 +41,8 @@ M2 要让 gent 日常可用：连续对话、退出后能续上、能看到 Toke
 
 代价是每回合重新建立 HTTP 连接（无 keep-alive 复用），当前阶段可以接受。
 
-chat 进入条件是 `gent chat`（只有一个参数且是 `chat`）；其他参数都按单次提问处理。
-这是一个折中：`gent "chat"` 单次提问会被当成交互模式。
+chat 进入条件是 `xsgent chat`（只有一个参数且是 `chat`）；其他参数都按单次提问处理。
+这是一个折中：`xsgent "chat"` 单次提问会被当成交互模式。
 
 斜杠命令在本地处理、不发给模型：
 
@@ -72,7 +71,7 @@ SDK 会在最后一个只有 `usage` 的 chunk 里返回用量；把它收集到
 
 ### 4. 上下文预算与裁剪（不调用模型做摘要）
 
-配置 `max_context_tokens`（`GENT_MAX_CONTEXT_TOKENS`，默认 128000）是输入侧预算。
+配置 `max_context_tokens`（`XSGENT_MAX_CONTEXT_TOKENS`，默认 128000）是输入侧预算。
 估算不依赖具体分词器：ASCII 约 3 字符 1 token，非 ASCII（中文等）按 1 字符 1 token，
 每条消息加 4 的固定开销；宁可高估。
 
@@ -105,7 +104,7 @@ SDK 会在最后一个只有 `usage` 的 chunk 里返回用量；把它收集到
 - Token 估算是启发式，不是模型精确分词；
 - 预算只估算消息内容，不包含工具 Schema 和模型输出预留；
 - 会话文件尾部的半行（写盘过程中崩溃）目前按损坏报错，不自动修复；
-- 没有删除/列出会话的命令，用户需要手动管理 `~/.local/share/gent/sessions/`；
+- 没有删除/列出会话的命令，用户需要手动管理 `~/.xsgent/sessions/`；
 - 恢复会话时若工作目录与 `meta.cwd` 不同，没有任何警告（工具以本次 `--cwd` 为准）。
 
 ## 验收记录
@@ -118,5 +117,5 @@ SDK 会在最后一个只有 `usage` 的 chunk 里返回用量；把它收集到
     `meta` / `message` / `usage` 事件顺序正确；
   - 用 `--session <id>` 恢复再问“我的幸运数字是多少”，回答 42，
     累计用量从 796 增长到 1575；
-  - `gent chat` 两轮对话（7 被记住），`/tools` 显示三档处理方式，
+  - `xsgent chat` 两轮对话（7 被记住），`/tools` 显示三档处理方式，
     `/session` 显示消息数与累计用量，`/clear` 用新 id 开始空会话，`/exit` 退出 0。

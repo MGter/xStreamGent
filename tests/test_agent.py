@@ -10,21 +10,21 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 import pytest  # 测试框架
 
-from gent.agent.approval import (
+from xsgent.agent.approval import (
     ApprovalOutcome,
     ApprovalRequest,
     ApprovalService,
 )
-from gent.agent.context import estimate_messages_tokens  # 估算上下文 Token
-from gent.agent.loop import Agent, AgentError  # 被测类与错误类型
-from gent.agent.permissions import (  # 权限状态
+from xsgent.agent.context import estimate_messages_tokens  # 估算上下文 Token
+from xsgent.agent.loop import Agent, AgentError  # 被测类与错误类型
+from xsgent.agent.permissions import (  # 权限状态
     ApprovalPolicy,
     PermissionState,
     SandboxMode,
 )
-from gent.agent.session import Session, SessionStore  # 会话与持久化
-from gent.agent.tools import build_default_registry  # 工具注册表
-from gent.llm import (  # 流式事件与数据结构
+from xsgent.agent.session import Session, SessionStore  # 会话与持久化
+from xsgent.agent.tools import build_default_registry  # 工具注册表
+from xsgent.llm import (  # 流式事件与数据结构
     LLM,
     AssistantTurn,
     StreamEvent,
@@ -33,7 +33,7 @@ from gent.llm import (  # 流式事件与数据结构
     ToolCall,
     TurnComplete,
 )
-from gent.prompt import build_system_prompt  # 用于计算上下文预算
+from xsgent.prompt import build_system_prompt  # 用于计算上下文预算
 
 
 class ScriptedLLM:
@@ -290,7 +290,7 @@ async def test_unexpected_tool_exception_is_returned_to_model(
         raise RuntimeError("boom")
 
     # monkeypatch 临时替换注册表的 execute 方法
-    monkeypatch.setattr("gent.agent.tools.ToolRegistry.execute", broken_execute)
+    monkeypatch.setattr("xsgent.agent.tools.ToolRegistry.execute", broken_execute)
     call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="工具出错了。")])
     registry = build_default_registry(tmp_path)

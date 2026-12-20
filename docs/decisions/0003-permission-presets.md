@@ -7,7 +7,7 @@
 M1 里“要不要审批”写死在工具上：`read_file` 自动放行，`write_file`、`run_command`
 每次都问。DSH 把权限拆成两条独立的轴——沙箱模式（`read-only`、`workspace-write`、
 `danger-full-access`）和审批策略（`ask`、`never`）——再打包成面向用户的预设。
-本决定按同样的思路，把“沙箱范围 + 审批策略”打包成 Gent 的三档预设。
+本决定按同样的思路，把“沙箱范围 + 审批策略”打包成 xSGent 的三档预设。
 
 ## 决定
 
@@ -34,7 +34,7 @@ M1 里“要不要审批”写死在工具上：`read_file` 自动放行，`writ
 ### 3. 为什么 read-only 连 run_command 一起禁用
 
 DSH 的沙箱模式本质是操作系统级隔离（Linux 上用 bwrap/Landlock），所以
-`read-only` 可以允许执行命令而由内核拒绝写入。Gent 目前没有 OS 沙箱：
+`read-only` 可以允许执行命令而由内核拒绝写入。xSGent 目前没有 OS 沙箱：
 `run_command` 只设置了 `cwd`，shell 仍然能写工作目录外的文件。
 因此 `read-only` 下直接禁用 `run_command`，否则“只读”名不副实。
 
@@ -55,7 +55,7 @@ DSH 的沙箱模式本质是操作系统级隔离（Linux 上用 bwrap/Landlock�
 ### 5. 暂不实现 auto
 
 DSH 的 `auto` 是实验性的自动审批集成（`danger-full-access + ask` 加一个自动审批器）。
-Gent 还没有自动审批器，先不加这一档；将来可以在 `ASK` 这一步插入一个自动决策回调。
+xSGent 还没有自动审批器，先不加这一档；将来可以在 `ASK` 这一步插入一个自动决策回调。
 
 ### 6. 把当前权限模式写进系统提示词
 

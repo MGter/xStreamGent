@@ -7,8 +7,8 @@ from io import StringIO
 
 from rich.console import Console
 
-from gent.llm import TokenUsage, ToolCall
-from gent.render import (
+from xsgent.llm import TokenUsage, ToolCall
+from xsgent.render import (
     TerminalRenderer,
     format_count,
     format_tool_result_preview,
@@ -194,7 +194,7 @@ def test_custom_names_are_used_in_labels() -> None:
     output = stream.getvalue()
     assert output.startswith("用户A › 你好\n")
     assert "● xSgent" in output
-    assert "● gent" not in output
+    assert "● xsgent" not in output
 
     renderer.set_names(user_name="新用户", agent_name="新助手")
     renderer.user("换名字了")

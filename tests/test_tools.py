@@ -9,8 +9,8 @@ from typing import Any  # monkeypatch 的类型
 
 import pytest  # 测试框架
 
-from gent.agent import tools
-from gent.agent.tools import (  # 被测对象
+from xsgent.agent import tools
+from xsgent.agent.tools import (  # 被测对象
     ToolError,
     build_default_registry,
     truncate_output,

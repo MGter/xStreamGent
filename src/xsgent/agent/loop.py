@@ -7,16 +7,16 @@ from collections.abc import Callable  # 回调函数的类型标注
 # 消息和工具参数在 OpenAI SDK 里的类型
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
-from gent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
-from gent.agent.context import build_request_messages  # 上下文预算裁剪
-from gent.agent.permissions import (  # 权限状态与单次调用的处理决定
+from xsgent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
+from xsgent.agent.context import build_request_messages  # 上下文预算裁剪
+from xsgent.agent.permissions import (  # 权限状态与单次调用的处理决定
     PermissionDecision,
     decide_permission,
 )
-from gent.agent.session import Session  # 会话：历史、用量、持久化
-from gent.agent.tools import ToolError, ToolRegistry  # 工具注册表与工具错误
-from gent.config import DEFAULT_MAX_CONTEXT_TOKENS  # 默认上下文预算
-from gent.llm import (  # 模型客户端和流式事件类型
+from xsgent.agent.session import Session  # 会话：历史、用量、持久化
+from xsgent.agent.tools import ToolError, ToolRegistry  # 工具注册表与工具错误
+from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS  # 默认上下文预算
+from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
     AssistantTurn,
     TextDelta,
@@ -24,7 +24,7 @@ from gent.llm import (  # 模型客户端和流式事件类型
     ToolCall,
     TurnComplete,
 )
-from gent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
+from xsgent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
 
 # 文本增量回调：模型每输出一段文字就调用一次
 OnText = Callable[[str], None]

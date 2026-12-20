@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from gent.agent.permissions import (
+from xsgent.agent.permissions import (
     PRESETS,
     ApprovalPolicy,
     PermissionDecision,

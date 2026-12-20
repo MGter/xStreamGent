@@ -11,8 +11,8 @@ import pytest  # 测试框架
 from openai import APIStatusError, AsyncOpenAI  # SDK 的真实类型，用于构造异常/标注
 from pydantic import SecretStr  # 构造测试配置时要包装 key
 
-from gent.config import Settings  # 配置对象
-from gent.llm import (  # 被测类、事件和数据结
+from xsgent.config import Settings  # 配置对象
+from xsgent.llm import (  # 被测类、事件和数据结
     LLM,
     AssistantTurn,
     LLMError,

@@ -8,14 +8,14 @@ from typing import Any, cast
 
 from openai.types.chat import ChatCompletionMessageParam
 
-from gent.agent.session import Session, SessionStore
-from gent.agent.title import (
+from xsgent.agent.session import Session, SessionStore
+from xsgent.agent.title import (
     clean_title,
     ensure_session_title,
     fallback_title,
     generate_session_title,
 )
-from gent.llm import LLM, AssistantTurn, StreamEvent, TextDelta, TokenUsage, TurnComplete
+from xsgent.llm import LLM, AssistantTurn, StreamEvent, TextDelta, TokenUsage, TurnComplete
 
 
 class FakeTitleLLM:

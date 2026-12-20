@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
-import os  # 读取 XDG_STATE_HOME（输入历史文件）
+import os  # 读取 NO_COLOR / TERM 等终端环境变量
 import sys  # 用来指定进程退出码、判断是否为终端
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
@@ -12,13 +12,13 @@ from typing import Any  # readline 模块等“任意类型”
 import click  # 命令行参数解析、子命令、错误提示
 from rich.console import Console  # 终端输出（这里主要用来安全地打印文本）
 
-from gent.agent.approval import (  # 审批服务与终端应答者
+from xsgent.agent.approval import (  # 审批服务与终端应答者
     ApprovalResponder,
     ApprovalService,
     terminal_responder,
 )
-from gent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
-from gent.agent.permissions import (  # 权限状态、预设与单次调用的处理决定
+from xsgent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
+from xsgent.agent.permissions import (  # 权限状态、预设与单次调用的处理决定
     PRESETS,
     PermissionDecision,
     PermissionState,
@@ -26,12 +26,12 @@ from gent.agent.permissions import (  # 权限状态、预设与单次调用的�
     confines_to_workspace,
     decide_permission,
 )
-from gent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
-from gent.agent.title import ensure_session_title  # 首次对话后生成会话标题
-from gent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
-from gent.config import ConfigError, Settings, load_settings  # 配置加载
-from gent.llm import LLM, LLMError  # 模型客户端与请求错误
-from gent.render import TerminalRenderer, format_count  # 终端输出的角色化排版
+from xsgent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
+from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
+from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
+from xsgent.config import ConfigError, Settings, load_settings, xsgent_home  # 配置加载
+from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
+from xsgent.render import TerminalRenderer, format_count  # 终端输出的角色化排版
 
 
 async def _run_agent_turn(
@@ -200,10 +200,8 @@ def _read_line(user_name: str) -> str:
 
 
 def _input_history_path() -> Path:
-    """readline 历史文件：$XDG_STATE_HOME/gent/history，未设置时用 ~/.local/state。"""
-    xdg_state_home = os.environ.get("XDG_STATE_HOME")
-    base = Path(xdg_state_home) if xdg_state_home else Path.home() / ".local" / "state"
-    return base / "gent" / "history"
+    """readline 历史文件：~/.xsgent/history。"""
+    return xsgent_home() / "history"
 
 
 def _load_input_history() -> Any | None:
@@ -365,7 +363,7 @@ def _handle_slash_command(
             f"沙箱模式：{session.permission.sandbox.value}；"
             f"审批策略：{session.permission.approval.value}"
         )
-        renderer.info(f"恢复命令：gent resume {session.id}")
+        renderer.info(f"恢复命令：xsgent resume {session.id}")
         return session, True
 
     if name == "/clear":
@@ -648,7 +646,7 @@ def run(
         sys.exit(130)  # 130 是“被 SIGINT 终止”的惯例退出码
 
     # 打印会话 id，方便之后用 resume / --session 继续
-    renderer.info(f"会话：{session.id}（用 gent resume {session.id} 继续）")
+    renderer.info(f"会话：{session.id}（用 xsgent resume {session.id} 继续）")
 
 
 @main.command()

@@ -14,19 +14,21 @@
 
 | 编号 | 日期 | 需求 | 状态 | 落点 |
 |---|---|---|---|---|
-| R-0001 | 2026-12-20 | 终端输出参考 Hermes 做排版，能一眼看出每段内容是谁输出的 | 已完成 | [0006](decisions/0006-terminal-rendering.md)、`src/gent/render.py`、`tests/test_render.py`、`tests/test_cli.py` |
+| R-0001 | 2026-12-20 | 终端输出参考 Hermes 做排版，能一眼看出每段内容是谁输出的 | 已完成 | [0006](decisions/0006-terminal-rendering.md)、`src/xsgent/render.py`、`tests/test_render.py`、`tests/test_cli.py` |
 | R-0002 | 2026-12-20 | 用户所有对话中的需求都要记录到 `docs/` 或设计文档里 | 持续执行 | 本文件的记录约定；后续每个需求逐条追加 |
 | R-0003 | 2026-12-20 | 提交 M2 后设计沙箱：拆分沙箱范围与审批策略、权限状态会话持久化、审批结果语义、Linux bwrap/Landlock 后端与升权流程 | 阶段 1 已实现，阶段 2 待实现 | [设计稿 0001](designs/0001-sandbox-and-approval.md) |
-| R-0004 | 2026-12-20 | 开始实现沙箱阶段 1：两条轴权限状态、会话持久化、审批服务与 `/permission` | 已完成 | [设计稿 0001](designs/0001-sandbox-and-approval.md)、`src/gent/agent/{permissions,approval,session,loop}.py`、`src/gent/{cli,prompt}.py`；验证：`pytest` 142 项、`ruff check`、`pyright`；测试见 `tests/test_{permissions,approval,session,agent,cli,prompt}.py` |
-| R-0005 | 2026-12-20 | 工具结果默认只展开 3 行，超出时提示还有多少行未显示 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_render.py` |
-| R-0006 | 2026-12-20 | 统计量（Token）显示带 K/M/B 等递进单位，不显示纯数字 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`src/gent/cli.py`、`tests/test_render.py`、`tests/test_cli.py` |
-| R-0007 | 2026-12-20 | 每次模型输出带上当前模型名与权限模式等上下文 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`src/gent/cli.py`、`tests/test_render.py`、`tests/test_cli.py` |
-| R-0008 | 2026-12-20 | 聊天支持设置双方名称（默认助手 gent、用户“你”），可配置并持久化到会话 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/{config,session,cli,prompt,render}.py`、`tests/test_{config,session,cli,prompt,render}.py` |
-| R-0009 | 2026-12-20 | 助手 Markdown 输出做终端排版，并尽量在流式输出中按完成块渲染 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_render.py` |
-| R-0010 | 2026-12-20 | 默认聊天名称改为助手 xSgent、用户 user（取代 R-0008 中的默认值） | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/config.py`、`tests/test_{config,session,render,cli}.py` |
-| R-0011 | 2026-12-20 | 模型/权限/用量统计分行对齐排版 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_{render,cli}.py` |
-| R-0012 | 2026-12-20 | 会话底层保留 id，首次对话后自动生成限制字符数的可读标题 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/gent/agent/{session,title}.py`、`src/gent/cli.py`、`tests/test_title.py`、`tests/test_cli.py` |
-| R-0013 | 2026-12-20 | 会话列表/会话信息展示标题、创建日期、最新更新日期和 Token 用量 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/gent/agent/session.py`、`src/gent/cli.py`、`tests/test_{session,cli}.py` |
+| R-0004 | 2026-12-20 | 开始实现沙箱阶段 1：两条轴权限状态、会话持久化、审批服务与 `/permission` | 已完成 | [设计稿 0001](designs/0001-sandbox-and-approval.md)、`src/xsgent/agent/{permissions,approval,session,loop}.py`、`src/xsgent/{cli,prompt}.py`；验证：`pytest` 142 项、`ruff check`、`pyright`；测试见 `tests/test_{permissions,approval,session,agent,cli,prompt}.py` |
+| R-0005 | 2026-12-20 | 工具结果默认只展开 3 行，超出时提示还有多少行未显示 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/render.py`、`tests/test_render.py` |
+| R-0006 | 2026-12-20 | 统计量（Token）显示带 K/M/B 等递进单位，不显示纯数字 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/render.py`、`src/xsgent/cli.py`、`tests/test_render.py`、`tests/test_cli.py` |
+| R-0007 | 2026-12-20 | 每次模型输出带上当前模型名与权限模式等上下文 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/render.py`、`src/xsgent/cli.py`、`tests/test_render.py`、`tests/test_cli.py` |
+| R-0008 | 2026-12-20 | 聊天支持设置双方名称（默认助手 xsgent、用户“你”），可配置并持久化到会话 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/{config,session,cli,prompt,render}.py`、`tests/test_{config,session,cli,prompt,render}.py` |
+| R-0009 | 2026-12-20 | 助手 Markdown 输出做终端排版，并尽量在流式输出中按完成块渲染 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/render.py`、`tests/test_render.py` |
+| R-0010 | 2026-12-20 | 默认聊天名称改为助手 xSgent、用户 user（取代 R-0008 中的默认值） | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/config.py`、`tests/test_{config,session,render,cli}.py` |
+| R-0011 | 2026-12-20 | 模型/权限/用量统计分行对齐排版 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/xsgent/render.py`、`tests/test_{render,cli}.py` |
+| R-0012 | 2026-12-20 | 会话底层保留 id，首次对话后自动生成限制字符数的可读标题 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/xsgent/agent/{session,title}.py`、`src/xsgent/cli.py`、`tests/test_title.py`、`tests/test_cli.py` |
+| R-0013 | 2026-12-20 | 会话列表/会话信息展示标题、创建日期、最新更新日期和 Token 用量 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/xsgent/agent/session.py`、`src/xsgent/cli.py`、`tests/test_{session,cli}.py` |
+| R-0014 | 2026-12-20 | 项目命令/包/环境变量统一改名为 xsgent / XSGENT_，消除 gent 旧品牌 | 已完成 | [0009](decisions/0009-xsgent-brand-and-home.md)、`pyproject.toml`、`src/xsgent/`、`tests/`、`README.md`；验证：168 tests、ruff、pyright |
+| R-0015 | 2026-12-20 | 所有运行数据与安装集中到 ~/.xsgent（config/sessions/history/venv/bin）并迁移旧数据 | 已完成 | [0009](decisions/0009-xsgent-brand-and-home.md)、`src/xsgent/{config,cli}.py`、`src/xsgent/agent/session.py`；实际迁移见 `~/.xsgent/`；验证：`xsgent sessions` 可见迁移后的 5 个会话 |
 
 ## 历史决策索引
 
@@ -38,4 +40,5 @@
 - [0006 终端排版](decisions/0006-terminal-rendering.md)
 - [0007 终端 UX：Markdown、工具预览、用量单位与聊天名称](decisions/0007-ux-rendering-and-names.md)
 - [0008 会话标题与元数据](decisions/0008-session-titles-and-metadata.md)
+- [0009 改名为 xsgent 并统一使用 ~/.xsgent](decisions/0009-xsgent-brand-and-home.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

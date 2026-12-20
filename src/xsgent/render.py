@@ -15,9 +15,9 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
 
-from gent.agent.approval import format_tool_call
-from gent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME
-from gent.llm import TokenUsage, ToolCall
+from xsgent.agent.approval import format_tool_call
+from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME
+from xsgent.llm import TokenUsage, ToolCall
 
 # 工具结果默认只展开前 3 行；完整结果仍然回传给模型
 TOOL_RESULT_PREVIEW_LINES = 3

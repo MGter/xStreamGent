@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import json  # 序列化/解析 JSONL 的每一行
-import os  # 读取 XDG_DATA_HOME
 import re  # 校验会话 id 的格式
 import secrets  # 生成随机的会话 id 后缀
 from dataclasses import dataclass, field  # 定义数据类
@@ -22,13 +21,18 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 from openai.types.chat import ChatCompletionMessageParam  # 消息的类型标注
 
-from gent.agent.permissions import (
+from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionState,
     SandboxMode,
 )
-from gent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME, normalize_display_name
-from gent.llm import TokenUsage  # Token 用量数据结构
+from xsgent.config import (
+    DEFAULT_AGENT_NAME,
+    DEFAULT_USER_NAME,
+    normalize_display_name,
+    xsgent_home,
+)
+from xsgent.llm import TokenUsage  # Token 用量数据结构
 
 
 class SessionError(Exception):
@@ -47,11 +51,8 @@ def _now_iso() -> str:
 
 
 def default_sessions_dir() -> Path:
-    """默认会话目录：$XDG_DATA_HOME/gent/sessions，未设置时用 ~/.local/share。"""
-    xdg_data_home = os.environ.get("XDG_DATA_HOME")  # 取不到时返回 None
-    # 有 XDG_DATA_HOME 就用它，否则用 ~/.local/share
-    base = Path(xdg_data_home) if xdg_data_home else Path.home() / ".local" / "share"
-    return base / "gent" / "sessions"
+    """默认会话目录：~/.xsgent/sessions。"""
+    return xsgent_home() / "sessions"
 
 
 def _new_session_id() -> str:

@@ -11,7 +11,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from gent.agent.approval import (
+from xsgent.agent.approval import (
     ApprovalOutcome,
     ApprovalRequest,
     ApprovalResponder,
@@ -19,13 +19,13 @@ from gent.agent.approval import (
     format_tool_call,
     terminal_responder,
 )
-from gent.agent.permissions import (
+from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionState,
     SandboxMode,
 )
-from gent.agent.session import Session, SessionError, SessionStore
-from gent.llm import ToolCall
+from xsgent.agent.session import Session, SessionError, SessionStore
+from xsgent.llm import ToolCall
 
 
 def _session(tmp_path: Path, permission: PermissionState | None = None) -> Session:

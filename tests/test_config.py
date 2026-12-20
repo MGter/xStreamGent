@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from pathlib import Path  # 路径类型标注
+from typing import Any
 
 import pytest  # 测试框架；pytest.raises 用来断言会抛异常
 
-from gent.config import (
+from xsgent.config import (
     DEFAULT_AGENT_NAME,  # 默认助手名称
     DEFAULT_BASE_URL,  # 默认接口地址常量
     DEFAULT_MAX_CONTEXT_TOKENS,  # 默认上下文预算常量
     DEFAULT_MODEL,  # 默认模型名常量
     DEFAULT_USER_NAME,  # 默认用户名
     ConfigError,  # 配置错误异常
+    config_path,  # 配置文件路径
     load_settings,  # 被测函数
 )
 
@@ -35,9 +37,9 @@ def test_env_overrides_file(tmp_path: Path) -> None:
     )
     settings = load_settings(
         env={  # 直接传入假的环境变量字典，不依赖真实进程环境
-            "GENT_API_KEY": "env-key",
-            "GENT_BASE_URL": "http://env.example/v1",
-            "GENT_MODEL": "env-model",
+            "XSGENT_API_KEY": "env-key",
+            "XSGENT_BASE_URL": "http://env.example/v1",
+            "XSGENT_MODEL": "env-model",
         },
         path=path,  # 指定上一步创建的配置文件
     )
@@ -63,7 +65,7 @@ def test_file_is_used_when_env_missing(tmp_path: Path) -> None:
 def test_missing_file_uses_defaults(tmp_path: Path) -> None:
     """配置文件不存在时，base_url 和 model 使用默认值。"""
     # 指向一个不存在的文件
-    settings = load_settings(env={"GENT_API_KEY": "k"}, path=tmp_path / "nope.toml")
+    settings = load_settings(env={"XSGENT_API_KEY": "k"}, path=tmp_path / "nope.toml")
     assert settings.base_url == DEFAULT_BASE_URL
     assert settings.model == DEFAULT_MODEL
     assert settings.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
@@ -74,24 +76,24 @@ def test_missing_file_uses_defaults(tmp_path: Path) -> None:
 
 
 def test_openai_key_is_fallback(tmp_path: Path) -> None:
-    """没有 GENT_API_KEY 时，可以从 OPENAI_API_KEY 取 key。"""
+    """没有 XSGENT_API_KEY 时，可以从 OPENAI_API_KEY 取 key。"""
     settings = load_settings(env={"OPENAI_API_KEY": "openai-key"}, path=tmp_path / "nope.toml")
     assert settings.api_key.get_secret_value() == "openai-key"
 
 
 def test_gent_key_beats_openai_key(tmp_path: Path) -> None:
-    """GENT_API_KEY 的优先级高于 OPENAI_API_KEY。"""
+    """XSGENT_API_KEY 的优先级高于 OPENAI_API_KEY。"""
     settings = load_settings(
-        env={"GENT_API_KEY": "gent-key", "OPENAI_API_KEY": "openai-key"},
+        env={"XSGENT_API_KEY": "xsgent-key", "OPENAI_API_KEY": "openai-key"},
         path=tmp_path / "nope.toml",
     )
-    assert settings.api_key.get_secret_value() == "gent-key"
+    assert settings.api_key.get_secret_value() == "xsgent-key"
 
 
 def test_blank_env_falls_back_to_file(tmp_path: Path) -> None:
     """环境变量只有空白时视为未设置，继续使用配置文件。"""
     path = _write(tmp_path, 'api_key = "file-key"\n')
-    settings = load_settings(env={"GENT_API_KEY": "   "}, path=path)
+    settings = load_settings(env={"XSGENT_API_KEY": "   "}, path=path)
     assert settings.api_key.get_secret_value() == "file-key"
 
 
@@ -99,7 +101,7 @@ def test_missing_key_raises(tmp_path: Path) -> None:
     """三个来源都没有 key 时，应该抛出 ConfigError 且提示变量名。"""
     # pytest.raises 断言 with 块里的代码会抛出指定异常；
     # match 是用正则匹配异常信息里的文字
-    with pytest.raises(ConfigError, match="GENT_API_KEY"):
+    with pytest.raises(ConfigError, match="XSGENT_API_KEY"):
         load_settings(env={}, path=tmp_path / "nope.toml")
 
 
@@ -114,7 +116,7 @@ def test_invalid_base_url_raises(tmp_path: Path) -> None:
     """base_url 不以 http(s) 开头时，应该抛出 ConfigError。"""
     with pytest.raises(ConfigError, match="base_url"):
         load_settings(
-            env={"GENT_API_KEY": "k", "GENT_BASE_URL": "ftp://example"},
+            env={"XSGENT_API_KEY": "k", "XSGENT_BASE_URL": "ftp://example"},
             path=tmp_path / "nope.toml",
         )
 
@@ -129,7 +131,7 @@ def test_non_string_file_value_raises(tmp_path: Path) -> None:
 def test_max_context_tokens_from_env(tmp_path: Path) -> None:
     """上下文预算可以从环境变量读取（字符串转成整数）。"""
     settings = load_settings(
-        env={"GENT_API_KEY": "k", "GENT_MAX_CONTEXT_TOKENS": "4096"},
+        env={"XSGENT_API_KEY": "k", "XSGENT_MAX_CONTEXT_TOKENS": "4096"},
         path=tmp_path / "nope.toml",
     )
     assert settings.max_context_tokens == 4096
@@ -145,9 +147,9 @@ def test_max_context_tokens_from_file(tmp_path: Path) -> None:
 def test_invalid_max_context_tokens_raises(tmp_path: Path) -> None:
     """非整数、0、负数都应该报配置错误。"""
     for bad in ("abc", "0", "-5"):
-        with pytest.raises(ConfigError, match="GENT_MAX_CONTEXT_TOKENS"):
+        with pytest.raises(ConfigError, match="XSGENT_MAX_CONTEXT_TOKENS"):
             load_settings(
-                env={"GENT_API_KEY": "k", "GENT_MAX_CONTEXT_TOKENS": bad},
+                env={"XSGENT_API_KEY": "k", "XSGENT_MAX_CONTEXT_TOKENS": bad},
                 path=tmp_path / "nope.toml",
             )
 
@@ -169,20 +171,26 @@ def test_names_from_env_and_file(tmp_path: Path) -> None:
     assert from_file.user_name == "文件用户"
 
     from_env = load_settings(
-        env={"GENT_API_KEY": "k", "GENT_AGENT_NAME": "xSgent", "GENT_USER_NAME": "用户 A"},
+        env={"XSGENT_API_KEY": "k", "XSGENT_AGENT_NAME": "xSgent", "XSGENT_USER_NAME": "用户 A"},
         path=path,
     )
     assert from_env.agent_name == "xSgent"
     assert from_env.user_name == "用户 A"
 
 
+def test_config_path_uses_xsgent_home(monkeypatch: Any, tmp_path: Path) -> None:
+    """配置默认放在 $XSGENT_HOME/config.toml，也就是 ~/.xsgent/config.toml。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    assert config_path() == tmp_path / "xsgent-home" / "config.toml"
+
+
 def test_invalid_names_raise_config_error(tmp_path: Path) -> None:
     """过长或包含控制字符的名称按配置错误处理。"""
     for key, value in (
-        ("GENT_AGENT_NAME", "x" * 41),
-        ("GENT_USER_NAME", "a\nb"),
+        ("XSGENT_AGENT_NAME", "x" * 41),
+        ("XSGENT_USER_NAME", "a\nb"),
     ):
         with pytest.raises(ConfigError, match="不能"):
             load_settings(
-                env={"GENT_API_KEY": "k", key: value}, path=tmp_path / "nope.toml"
+                env={"XSGENT_API_KEY": "k", key: value}, path=tmp_path / "nope.toml"
             )

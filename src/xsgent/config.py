@@ -26,12 +26,12 @@ DEFAULT_USER_NAME = "user"
 MAX_NAME_LENGTH = 40
 
 # 环境变量名按顺序查找，取第一个非空的值。
-API_KEY_ENV = ("GENT_API_KEY", "OPENAI_API_KEY")
-BASE_URL_ENV = ("GENT_BASE_URL", "OPENAI_BASE_URL")
-MODEL_ENV = ("GENT_MODEL",)
-MAX_CONTEXT_TOKENS_ENV = ("GENT_MAX_CONTEXT_TOKENS",)
-AGENT_NAME_ENV = ("GENT_AGENT_NAME",)
-USER_NAME_ENV = ("GENT_USER_NAME",)
+API_KEY_ENV = ("XSGENT_API_KEY", "OPENAI_API_KEY")
+BASE_URL_ENV = ("XSGENT_BASE_URL", "OPENAI_BASE_URL")
+MODEL_ENV = ("XSGENT_MODEL",)
+MAX_CONTEXT_TOKENS_ENV = ("XSGENT_MAX_CONTEXT_TOKENS",)
+AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
+USER_NAME_ENV = ("XSGENT_USER_NAME",)
 
 
 class ConfigError(Exception):
@@ -63,12 +63,15 @@ def normalize_display_name(value: str, field_name: str = "名称") -> str:
     return cleaned
 
 
+def xsgent_home() -> Path:
+    """xsgent 的运行数据根目录：$XSGENT_HOME，未设置时用 ~/.xsgent。"""
+    override = os.environ.get("XSGENT_HOME", "").strip()
+    return Path(override).expanduser() if override else Path.home() / ".xsgent"
+
+
 def config_path() -> Path:
-    """计算配置文件路径：$XDG_CONFIG_HOME/gent/config.toml，未设置时用 ~/.config。"""
-    xdg_config_home = os.environ.get("XDG_CONFIG_HOME")  # 取不到时返回 None
-    # 有 XDG_CONFIG_HOME 就用它，否则用 ~/.config
-    base = Path(xdg_config_home) if xdg_config_home else Path.home() / ".config"
-    return base / "gent" / "config.toml"  # “/” 运算符用来拼接路径
+    """配置文件路径：默认 ~/.xsgent/config.toml。"""
+    return xsgent_home() / "config.toml"  # “/” 运算符用来拼接路径
 
 
 def _load_config_file(path: Path) -> dict[str, object]:
@@ -154,7 +157,7 @@ def load_settings(
     api_key = _pick(env, API_KEY_ENV, file_cfg, "api_key")  # 查找 API key
     if not api_key:  # 没有 key 无法调用模型，直接报错
         raise ConfigError(
-            "未配置 API key：请设置环境变量 GENT_API_KEY（或 OPENAI_API_KEY），"
+            "未配置 API key：请设置环境变量 XSGENT_API_KEY（或 OPENAI_API_KEY），"
             f"或在 {path} 中写入 api_key"
         )
 

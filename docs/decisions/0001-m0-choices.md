@@ -4,7 +4,7 @@
 
 ## 背景
 
-M0 只要求 `gent "问题"` 流式输出并干净退出，但有些选择会直接影响 M1 的工具循环，
+M0 只要求 `xsgent "问题"` 流式输出并干净退出，但有些选择会直接影响 M1 的工具循环，
 现在定下来可以避免返工。
 
 ## 决定
@@ -27,11 +27,11 @@ SDK 的 `max_retries=2`、`timeout=60s` 先在构造客户端时固定。请求�
 
 ### 3. 配置优先级：环境变量 > 配置文件 > 默认值
 
-- API key：`GENT_API_KEY`，回退 `OPENAI_API_KEY`；
-- base URL：`GENT_BASE_URL`，回退 `OPENAI_BASE_URL`，默认 `https://api.openai.com/v1`；
-- 模型：`GENT_MODEL`，默认 `gpt-4o-mini`。
+- API key：`XSGENT_API_KEY`，回退 `OPENAI_API_KEY`；
+- base URL：`XSGENT_BASE_URL`，回退 `OPENAI_BASE_URL`，默认 `https://api.openai.com/v1`；
+- 模型：`XSGENT_MODEL`，默认 `gpt-4o-mini`。
 
-配置文件为 `$XDG_CONFIG_HOME/gent/config.toml`。空字符串视为未设置，允许
+配置文件为 `~/.xsgent/config.toml`。空字符串视为未设置，允许
 环境变量里残留空值时不遮挡文件配置。API key 使用 `SecretStr` 保存，避免意外
 出现在日志/报错里。
 
@@ -58,6 +58,6 @@ key 不写入仓库，也不写进配置文件示例。
 - `uv run ruff check .`：通过
 - `uv run pyright`：0 errors
 - `uv run pytest`：16 passed
-- 通过 Magpie `group/swam` 真实调用，`gent "用一句话介绍 TCP 三次握手"` 流式输出并退出 0
+- 通过 Magpie `group/swam` 真实调用，`xsgent "用一句话介绍 TCP 三次握手"` 流式输出并退出 0
 - 本地慢速 SSE 服务：分片按约 1.5s 间隔到达终端，确认不是整体缓冲
 - 流式过程中发送 SIGINT：退出码 130，stderr 为空，无 traceback

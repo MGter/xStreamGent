@@ -10,19 +10,19 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 import pytest  # 测试框架
 from openai.types.chat import ChatCompletionMessageParam  # 消息类型
 
-from gent.agent.permissions import (
+from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionState,
     SandboxMode,
 )
-from gent.agent.session import (  # 被测对象
+from xsgent.agent.session import (  # 被测对象
     SESSION_ID_PATTERN,
     Session,
     SessionError,
     SessionStore,
     default_sessions_dir,
 )
-from gent.llm import TokenUsage
+from xsgent.llm import TokenUsage
 
 
 def _msg(role: str, content: str | None = None, **extra: Any) -> ChatCompletionMessageParam:
@@ -153,10 +153,12 @@ def test_in_memory_session_without_store() -> None:
     assert session.path is None
 
 
-def test_default_sessions_dir_uses_xdg(monkeypatch: Any, tmp_path: Path) -> None:
-    """设置了 XDG_DATA_HOME 时，默认会话目录在它下面。"""
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-    assert default_sessions_dir() == tmp_path / "xdg" / "gent" / "sessions"
+def test_default_sessions_dir_uses_xsgent_home(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """设置了 XSGENT_HOME 时，默认会话目录在它下面。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    assert default_sessions_dir() == tmp_path / "xsgent-home" / "sessions"
 
 
 def test_list_sessions_sorted_by_modified_time(tmp_path: Path) -> None:

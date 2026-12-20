@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from gent.agent.permissions import PermissionState, SandboxMode  # 权限状态
-from gent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME  # 默认显示名称
+from xsgent.agent.permissions import PermissionState, SandboxMode  # 权限状态
+from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME  # 默认显示名称
 
 # 作为 messages 中第一条（role=system）发送，用来约定模型的身份、能力和行事规则。
 # 具体权限随会话状态变化，放在下面的 permission_note 里。
