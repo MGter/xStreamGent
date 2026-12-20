@@ -199,7 +199,7 @@ gent sessions                    # 按最近使用倒序列出会话
 
 下一步“沙箱先行 + 升权审批”的设计见
 [docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)
-（设计稿，未实现）。
+（设计稿已按 M2 现状定稿，未实现）。
 
 ## 配置
 

@@ -1,73 +1,126 @@
-# 0001 沙箱与升权审批（设计稿，未实现）
+# 0001 沙箱与升权审批（设计稿，待实现）
 
-日期：2026-12-20
+日期：2026-12-20（M2 会话持久化完成后的修订）
+状态：设计稿，尚未实现。本文是后续阶段 1、2 的实现约定。
 
-> **状态：设计稿，未实现。** 本文只记录方向，当前代码、CLI 和权限行为都不改。
-> 现行行为仍是 README「权限预设」里的三档：`workspace-write` 每次写文件/执行命令都询问，
-> `read-only` 拒绝写文件和执行命令，`danger-full-access` 跳过审批并放开路径限制。
+> 现行行为仍是 README「权限预设」里的三档：`read-only` 拒绝写文件和执行命令，
+> `workspace-write` 每次写文件/执行命令都询问，`danger-full-access` 跳过审批并放开
+> 路径限制。阶段 2 完成后，`workspace-write` 在沙箱允许范围内的写入不再询问，
+> 这是需要显式记录的行为变化。
 
-## 1. 目标
+## 1. 目标与范围
 
-参考 DSH，把 Gent 从“**审批代替沙箱**”逐步改成“**沙箱先行，审批只用于越权和策略钩子**”：
+参考 DSH，把 Gent 从“**审批代替沙箱**”改成“**沙箱先行，审批只用于越权申请和策略钩子**”：
 
-- 普通工作区内的读写在沙箱允许范围内直接执行，不需要每次询问用户；
+- 普通工作区内的读写由沙箱放行，不逐次询问用户；
 - 沙箱拒绝的越界操作，模型可以申请一次更宽的权限（带理由），由审批决定；
-- 审批结果是 fail-closed 的封闭枚举，并留下可回放的审计记录；
-- 权限状态属于会话，可持久化、可回放，模型通过运行时上下文知道当前策略。
+- 审批结果是 fail-closed 的封闭枚举，并留下可回放的审计事件；
+- 权限状态属于会话，写入会话日志、可恢复、可重放；模型通过运行时上下文知道当前策略。
 
 不在本设计范围内：
 
-- 网络隔离、进程可见性（DSH 的 sandbox 也明确不管这两项）；
+- 网络隔离（DSH 的 sandbox 词汇也不包含网络；bwrap 的私有 PID 命名空间只是挂载安全需要）；
 - 多租户、Web UI；
-- 首期不支持 macOS / Windows 沙箱（先做 Linux）；
-- 自动审批器（Auto review）首期不做，只在最后阶段列一个方向。
+- 首期不支持 macOS / Windows 沙箱，先做 Linux；
+- 自动审批器（Auto review）首期不做，只在阶段 3 列一个方向。
 
-## 2. 现状与要解决的问题
+## 2. 现状（M2 之后）
 
-当前实现（`src/gent/agent/permissions.py`、`loop.py`、`tools.py`）：
+当前实现（`src/gent/agent/permissions.py`、`approval.py`、`loop.py`、`tools.py`、`cli.py`、
+`session.py`）：
 
-- 一个 `PermissionMode` 枚举同时混合了“沙箱范围”和“审批策略”两件事；
-- `workspace-write` 下每次 `write_file` / `run_command` 都问 y/n；
-- `run_command` 只设置 `cwd`，shell 本身并不受限制，边界完全靠审批；
-- `read-only` 因此只能把 `run_command` 整个禁掉；
-- 审批结果只是 bool，没有 `cancelled` / `unavailable` 之类的失败语义，也没有审计事件；
-- 没有会话持久化（M2 才做），权限状态只在一次进程内有效。
+- `PermissionMode` 一个枚举同时混合“沙箱范围”和“审批策略”。`--permission` 只是进程级
+  参数：恢复会话时不会读取上次的权限状态，默认值 `workspace-write` 会覆盖先前的选择；
+  权限选择不写会话日志。
+- 审批回调是 `Callable[[ToolCall], bool]`：`workspace-write` 下每次写文件/执行命令都
+  问 y/n；`run_command` 只设置 `cwd`，shell 本身没有任何隔离；`read-only` 只能把
+  `run_command` 整个禁用；`danger-full-access` 跳过所有审批并放开路径限制。
+- 审批结果只有允许/拒绝两个布尔值，没有 `cancelled` / `unavailable` 失败语义，也没有
+  审计事件。
+- 文件工具的路径 fence 在 `ToolContext.resolve_path`，用 `Path.resolve()` 处理 `..` 和
+  符号链接；这只约束 `read_file` / `write_file`，不约束 shell。
+- 会话日志（JSONL）已有 `meta` / `message` / `usage` 事件，加载时忽略未知事件；没有权限
+  或审批事件，也没有显式的 turn 起止事件。
+- CLI 的 `--cwd` 解析成绝对路径后交给 `ToolRegistry` 作为工作目录；会话 `meta.cwd` 目前
+  只用于展示和 `-c` 选择最近会话，并不决定恢复后的工具边界。
 
-## 3. 目标模型（对照 DSH）
+本机（2026-12-20）探测结果：
+
+- `bwrap` 0.9.0 已安装，但非特权用户命名空间不可用：
+  `bwrap: setting up uid map: Permission denied`（`unshare -Ur` 同样失败）；
+- 内核 LSM 列表包含 `landlock`，`landlock_create_ruleset(NULL, 0, VERSION)` 返回 ABI 8。
+- 因此 Landlock 后端不是纸面备选，必须真实可用；bwrap 探测失败时自动降级到 Landlock。
+
+## 3. 目标模型
 
 DSH 把权限拆成两条独立的轴，再用预设打包：
 
 | 轴 | 取值 | 含义 |
 |---|---|---|
-| `sandbox/mode` | `read-only` / `workspace-write` / `danger-full-access` | 限制文件写效果：只读、工作区内可写、不隔离 |
+| `sandbox/mode` | `read-only` / `workspace-write` / `danger-full-access` | 限制文件**写**
+效果：只读（只放行 `/dev/null` 等必要 sink）、仅工作区及允许目录可写、不隔离 |
 | `approval/policy` | `ask` / `never` | `ask` 交给应答者链；`never` 不询问，直接拒绝所有审批请求 |
 
-预设（内置）：
+内置预设：
 
 | 预设 | sandbox | approval |
 |---|---|---|
-| `workspace-write` | `workspace-write` | `ask` |
+| `read-only` | `read-only` | `ask` |
+| `workspace-write`（默认） | `workspace-write` | `ask` |
 | `danger-full-access` | `danger-full-access` | `never` |
-| `auto`（实验性） | `danger-full-access` | `ask` + Auto review 自动审批器 |
 
-关键语义（容易误解的点）：
+关键语义：
 
-- `workspace-write` 下的正常写操作**不会**每次都询问：写工作区由沙箱允许；
-- 审批只在“需要越过沙箱”或“策略钩子要求确认”时发生；
+- `workspace-write` 下的正常写操作**不**每次询问：写工作区由沙箱允许；审批只在需要越过
+  沙箱（升权）或策略钩子要求确认时发生；
+- `read-only` 下 `run_command` 仍然可以执行（读、计算类命令不受影响），但文件写入由
+  沙箱拒绝；`write_file` 的越界写入直接拒绝；
+- 未启用沙箱之前（阶段 1），`workspace-write` 仍保持“写/执行必须审批”，不能因为拆了
+  旋钮就提前放开；
 - `never` 不是“自动允许”，而是“不询问、直接拒绝审批请求”；
-- `allowed-once` 是唯一授权，只对当前这一次调用有效；
-- `custom` 是派生值：两条轴当前组合不匹配任何预设时显示为 `custom`，不能作为切换目标。
+- `allowed-once` 是唯一授权，只对当前这一次工具调用有效；
+- `custom` 是派生值：两条轴的当前组合不匹配任何预设时显示为 `custom`，不能作为切换
+  目标。
 
-权限状态保存在会话日志里：切换时追加 `permission/preset` 事件，再分别追加
-`sandbox/mode`、`approval/policy` 事件；这些是只记日志的持久事件，不进入模型 transcript。
-有效值由 session projection 折叠事件得到，重启/恢复后可以重放。模型通过 system prompt
-的运行时上下文（“当前文件策略是 xxx”“审批提示已启用/禁用”）得知当前状态。
+### 3.1 会话状态与事件
+
+权限状态写入会话 JSONL，采用**轴事件为准、预设事件只做审计**的规则：
+
+```json
+{"type":"sandbox/mode","mode":"workspace-write","at":"2026-12-20T21:30:00+08:00"}
+{"type":"approval/policy","policy":"ask","at":"2026-12-20T21:30:00+08:00"}
+{"type":"permission/preset","preset":"workspace-write","at":"2026-12-20T21:30:00+08:00"}
+```
+
+- 重放时只由最后一条 `sandbox/mode` / `approval/policy` 事件决定有效轴；没有任何事件时
+  回退到内置预设 `workspace-write`（`workspace-write` + `ask`）；
+- `permission/preset` 只记录切换意图和审计，不参与投影；当前预设名永远由轴重新推导，
+  所以事件被中断、缺失或审计被手工编辑都不会产生错误的权限状态；
+- 切换预设时先追加实际变化的轴事件，再追加 `permission/preset`（如果预设名变化）。
+  这样即使在两条事件之间崩溃，有效状态也已经是完整的新轴，而不是半套预设；
+- 重新选择当前生效的预设不产生任何事件；
+- 已知权限事件的取值不合法（例如 `mode` 不在枚举里）时，加载会话直接报
+  `SessionError`，不静默回退到更宽权限；未知事件类型仍按现有行为忽略，保证向前兼容。
+- `approval/asked` / `approval/decided` 事件同样只记日志，不进入模型 transcript。
+
+### 3.2 CLI 与模型可见性
+
+- `--permission` 仍是预设名，但默认值改为“未指定”：新会话用 `workspace-write`；恢复
+  会话时沿用会话日志里的有效轴；显式传入时才切换并追加事件（即使选择当前值也不写）。
+- `gent chat` 增加 `/permission`（无参数显示当前预设、轴和沙箱后端；`/permission <preset>`
+  切换）。切换只影响**下一个用户回合**，不打断正在进行的工具执行。
+- `/clear` 创建新会话时继承当前有效轴；若它不是默认值则写入新会话事件。
+- 启动时 `danger-full-access` 仍打印警告；沙箱后端不可用时也要有明确提示。
+- 模型可见的权限说明放在 system prompt 的运行时上下文里，每个用户回合重建请求时带上
+  当前预设/轴/沙箱是否可用；不在会话 transcript 里伪造“用户说权限变了”的消息。
+  升级/拒绝等结果通过工具结果文本告知模型。
+- 当前预设的轴若为 `custom`，system prompt 只陈述两条轴的实际值，不谎称是某个预设。
 
 ## 4. 组件设计
 
 ### 4.1 权限状态与预设
 
-拆成两个枚举，预设只负责打包：
+`src/gent/agent/permissions.py`：
 
 ```python
 class SandboxMode(StrEnum):
@@ -81,189 +134,359 @@ class ApprovalPolicy(StrEnum):
 
 @dataclass(frozen=True)
 class Preset:
+    name: str
     sandbox: SandboxMode
     approval: ApprovalPolicy
+
+@dataclass(frozen=True)
+class PermissionState:
+    sandbox: SandboxMode = SandboxMode.WORKSPACE_WRITE
+    approval: ApprovalPolicy = ApprovalPolicy.ASK
+
+    @property
+    def preset_name(self) -> str: ...   # 匹配内置预设则返回名字，否则 "custom"
 ```
 
-- 运行时由 `current` 状态推导预设；两条轴状态与预设事件都由会话日志折叠；
-- CLI 的 `--permission` 仍选择预设名，后续 `gent chat` 里对应 `/permission <preset>`；
-- 切换预设时：若预设变化则追加 `permission/preset`，再对实际变化的轴各追加一条事件；
-- 重新选择当前生效的预设不产生任何事件；
-- 默认预设仍是 `workspace-write`，与现在保持一致。
+`PRESETS` 保存上表三个预设；`PermissionState` 与预设之间的转换是纯函数。`Session` 持有
+`permission: PermissionState` 并提供 `set_permission(preset_name)`：校验预设名、计算新轴、
+按 3.1 的顺序追加事件并更新内存状态。`SessionStore.load()` 重放事件时折叠出有效状态。
+
+阶段 1 的旧工具策略过渡规则（沙箱未就绪）：
+
+- `sandbox=read-only`：有副作用的工具直接拒绝（与现在一致，不询问）；
+- `sandbox=workspace-write`：有副作用的工具走审批服务（`approval=never` 时会得到
+  `rejected`，等价于拒绝）；读工具放行；
+- `sandbox=danger-full-access`：不请求审批，直接执行。
 
 ### 4.2 审批服务
 
-`ApprovalService.request(request) -> ApprovalOutcome`：
+替换现有布尔回调。`src/gent/agent/approval.py`：
 
-- 申请字段：`agent`（会话/代理身份）、`toolName`、`callId`、`reason`、`displayReason`、`signal`；
-  **不重复放工具参数**，界面用 `callId` 把提示挂到已经流式展示的工具调用上；
-- 结果（封闭枚举）：`allowed-once` / `rejected` / `cancelled` / `unavailable`；
-  只有 `allowed-once` 继续执行，其余全部拒绝；
-- 没有应答者、应答者抛异常、返回非法值 → `unavailable`（fail-closed）；
-- `signal` 被取消 → `cancelled`，之后迟到的回答丢弃；
-- `approval/policy == never` 在任何应答者分发之前直接返回 `rejected`，不能被后注册的应答者绕过；
-- 审批过程追加 `approval/asked` + `approval/decided` 审计事件（只记日志，不进模型上下文）；
-- 审批请求必须处于一个打开的 turn 内，保证审计事件成对且可回放。
+```python
+class ApprovalOutcome(StrEnum):
+    ALLOWED_ONCE = "allowed-once"
+    REJECTED = "rejected"
+    CANCELLED = "cancelled"
+    UNAVAILABLE = "unavailable"
 
-应答者链：后续可以是 CLI 终端（现在就有）、Web UI、ACP 机器决策；第一个给出结果的应答者占位，
-否则 `next()` 继续往后。Gent 首期只需一个终端实现，但接口按回调链设计，方便以后加。
+@dataclass(frozen=True)
+class ApprovalRequest:
+    request_id: str                  # 服务为每次请求新发，用于配对审计事件
+    session_id: str
+    agent: str = "main"              # 预留子代理身份
+    tool_name: str
+    call_id: str | None
+    reason: str | None               # 审计文本（升权时是 justification）
+    display_reason: str | None       # 界面展示文本
+    requested_mode: SandboxMode | None = None  # 升权目标；普通审批为 None
 
-明确不做：会话级“以后都允许这个工具/路径”。DSH 只给 `allowed-once`；如果以后需要，再单独设计。
+class ApprovalResponder(Protocol):
+    async def __call__(self, request: ApprovalRequest) -> ApprovalOutcome | None: ...
+```
+
+`ApprovalService(session, policy_getter, responders)`：
+
+- `request(req) -> ApprovalOutcome`，只有 `allowed-once` 表示继续执行；调用方对
+  `rejected` / `cancelled` / `unavailable` 一律拒绝；
+- `policy == never` 在任何应答者分发**之前**直接返回 `rejected`，不能被后来注册的应答者
+  绕过；
+- 应答者链按顺序调用，返回 `None` 表示“不负责”并继续下一个；第一个返回合法结果的应答者
+  占位。没有任何应答者、全部返回 `None`、应答者抛异常、返回非法值，统一归为
+  `unavailable`（fail-closed）；
+- 请求以 `request_id` 作为独立标识，不用 `tool_call_id` 兼任审批 id；`call_id` 只用于把
+  提示挂到已经流式展示的工具调用上；
+- 请求字段**不复制**工具参数：审批界面应展示已渲染的真实工具调用（命令、路径），
+  `display_reason` 只补充“为什么需要审批/升权”；
+- 发出前追加 `approval/asked`，在 `finally` 路径追加对应的 `approval/decided`，包括
+  `rejected`、`cancelled`、`unavailable`；任一审计事件写入失败都按 fail-closed 处理（不
+  分发/不返回允许）；
+- 任务取消（`asyncio.CancelledError`）时追加 `decided(outcome="cancelled")` 后继续抛出，
+  取消后迟到的应答结果丢弃；
+- 审批请求必须处于一个打开的 Agent 回合内：`Agent.run` 开始时打开、结束时关闭；空闲时
+  调用直接拒绝且不写事件。暂不新增 turn 起止日志事件；进程崩溃留下的孤立
+  `approval/asked` 不授予任何权限，重放时忽略即可；
+- 首期只需终端应答者：在真正的终端里用 y/n 询问（默认拒绝，EOF/中断视为
+  `unavailable`）；非交互 stdin 不注册应答者，因此得到 `unavailable`。以后可加 Web、
+  ACP 等应答者；
+- 明确不做会话级“以后都允许这个工具/路径”；只有 `allowed-once`。
+
+事件示例：
+
+```json
+{"type":"approval/asked","request_id":"apr_3f9c...","call_id":"call_1","tool":"run_command","requested_mode":"danger-full-access","reason":"需要写入工作区外的构建目录","at":"..."}
+{"type":"approval/decided","request_id":"apr_3f9c...","outcome":"allowed-once","at":"..."}
+```
 
 ### 4.3 沙箱策略与 provider
 
-每次工具调用解析出一份策略：
+每次工具调用解析一份策略：
 
 ```python
 @dataclass(frozen=True)
 class SandboxExecutionPolicy:
     mode: SandboxMode
-    workspace_root: Path              # 来自会话当前工作目录，移动会话则边界跟着移动
-    additional_writable_roots: tuple[Path, ...] = ()  # 仅运行期授权，不持久化
+    workspace_root: Path                         # 活跃工作区的真实绝对路径
+    additional_writable_roots: tuple[Path, ...] = ()  # 首期留空，仅运行期授权
     session_id: str | None = None
 ```
 
-解析优先级：本次已批准的升权模式 > 会话 `sandbox/mode` 事件 > 部署默认。
-`danger-full-access` 不调用 sandbox provider，直接执行原始 argv。
+- `workspace_root` 取**当前进程的 `--cwd` 解析结果**，与 `ToolRegistry` 现有的 root 一致，
+  不取会话 `meta.cwd`。恢复一个在别处创建的会话时，权限边界仍以本次调用的工作区为准；
+  `--cwd` 与 `meta.cwd` 不同可以在启动信息里提示，但不改变授权边界。这样不会因为“移动
+  会话”而意外授权旧目录。
+- 解析优先级：本次已批准的升权模式 > 会话 `sandbox/mode` 事件 > 内置默认。
+- `danger-full-access` 不调用 provider，直接执行原始 argv。
+- `additional_writable_roots` 首期没有 CLI/工具入口，只为将来保留；`workspace-write`
+  接受它们，`read-only` 忽略它们。加入时必须已存在、是目录、非符号链接。
 
 Provider 抽象：
 
 ```python
 @dataclass(frozen=True)
+class RunnerFailureRule:
+    fatal_signatures: tuple[str, ...]      # 大小写不敏感的 stderr 子串，按行匹配
+    allowed_exit_codes: tuple[int, ...] | None = None
+    informational_lines: tuple[str, ...] = ()  # 先整行精确排除的无害信息
+
+@dataclass(frozen=True)
 class ConfinedArgv:
-    argv: list[str]                 # 包装后的启动参数（如 bwrap ... -- bash -c ...）
-    enforcement: str                # "full" | "partial"：后端是否完整兑现该模式承诺
-    denial_signatures: tuple[str, ...]       # 哪些 stderr 文本说明“沙箱拒绝”
-    runner_failure_rules: tuple[object, ...] # 哪些说明“runner 自己挂了，命令没跑”
+    argv: list[str]                         # 包装后的启动参数
+    enforcement: str                        # "full" | "partial"
+    denial_signatures: tuple[str, ...]      # 该后端自己的拒绝方言（不取并集）
+    runner_failure_rules: tuple[RunnerFailureRule, ...]
 
 class SandboxProvider(Protocol):
     def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv: ...
+    def describe(self) -> SandboxBackend | None: ...
 ```
 
-- Linux 首选 `bwrap`，不可用时回退 Landlock；没有可用后端时**拒绝执行**（fail-closed），
-  不能静默地无隔离执行；
-- runner 失败（命令根本没跑）与 sandbox 拒绝（隔离生效、操作被拦）必须区分，
-  否则会把基础设施故障误报成权限问题；
+- Linux 选择顺序 `bwrap` → `Landlock`，候选用一次功能探测（5 秒超时）决定，结果在进程
+  生命周期内缓存；探测都失败时 `confine` 以 `SandboxUnavailable` 失败，**禁止静默无隔离
+  透传**；
+- `enforcement == "partial"` 表示旧 ABI 等只能限制一部分文件写效果；首期允许执行但要在
+  `/permission` 和启动信息里显示“部分强制执行”，后续可加“只接受 full”的严格开关；
+- 必须区分两类 stderr：**runner 失败**（命令根本没跑：基础设施故障）和**沙箱拒绝**（隔离
+  生效、操作被拦）。先按规则匹配 runner failure，再匹配该后端的 denial 方言；
 - 超时仍由现有 `run_command` 用独立进程组 + `killpg(SIGKILL)` 处理，与沙箱无关。
 
-### 4.4 工具接入
+### 4.4 后端：bwrap 与 Landlock
+
+**bwrap**（`src/gent/agent/sandbox_linux.py`）：
+
+- 探测：用只读 profile 运行 `/bin/true`，非零退出或 stderr 出现 `bwrap: ` 即不可用；
+- profile 参数：`--ro-bind / / --dev /dev --unshare-pid --proc /proc --die-with-parent`；
+  `workspace-write` 再加 `--tmpfs /tmp` 和每个可写根（工作区 + 额外根）的
+  `--bind <root> <root>`；然后 `-- bash -c <command>`；
+- 只读模式下宿主文件树可读、所有写入失败（`/dev/null` 由 `/dev` 提供）；工作区根和额外
+  根可写，`/tmp` 是命令退出即消失的私有 tmpfs；
+- 私有 PID 命名空间让 `/proc` 看不到宿主进程，也避免 `/proc/1/root` 绕过只读挂载；网络
+  不隔离；
+- 拒绝方言：`read-only file system`（EROFS）；runner 失败规则：任意非零退出且某行含
+  `bwrap: `。
+
+**Landlock**：
+
+- 启动 helper 模块 `src/gent/agent/sandbox_landlock_exec.py`，用
+  `[sys.executable, "-m", "gent.agent.sandbox_landlock_exec", ...]` 作为 runner argv；
+  helper 在自身进程里创建规则集、`PR_SET_NO_NEW_PRIVS`、`landlock_restrict_self()`，然后
+  `os.execvp` 原命令（`bash -c ...`），限制随 exec 继承到所有后代；
+- 不引入新依赖，用 `ctypes` 调 Linux syscall（`landlock_create_ruleset` /
+  `landlock_add_rule` / `landlock_restrict_self`）和 `prctl`；
+- 先探测 ABI 版本（无版本 syscall 或失败 = 不可用）；按 ABI 选择可处理的写类权限：
+  `WRITE_FILE`、`REMOVE_DIR`、`REMOVE_FILE`、`MAKE_DIR`、`MAKE_REG`、`MAKE_SYM`、
+  `MAKE_FIFO`、`MAKE_SOCK`、`MAKE_CHAR`、`MAKE_BLOCK`，以及高版本 ABI 的 `REFER`、
+  `TRUNCATE`（设备 ioctl 视 ABI 和测试结果决定是否纳入）；只处理写类权限，因此读取范围
+  不被沙箱收窄；
+- 规则（`PATH_BENEATH`）：`read-only` 只允许 `/dev/null`（及必要的设备 sink）；
+  `workspace-write` 允许 `/tmp`、工作区根和额外根；其它路径的写操作由内核返回 `EACCES`；
+- 旧 ABI 缺少某些写类权限时报告 `enforcement="partial"`；至少要能限制常规文件写入，
+  否则视为不可用；
+- 拒绝方言：`permission denied`（EACCES）；helper 自身失败使用独立退出码（如 125）和
+  以 `gent-sandbox: ` 开头的 stderr 行，作为 runner 失败规则；
+- 限制不覆盖网络；进程可见性也不隐藏。
+
+### 4.5 工具接入
 
 文件工具（`read_file` / `write_file`）：
 
-- 写入先用工具内的路径 fence 检查（现在已有），再写入；
-- `workspace-write`：工作区及额外可写根的写入直接允许，不再询问；
-- 越界写入被拒绝时，返回统一标记（类似 `[sandbox: file access denied under ... mode]`）
-  并附一条升权提示，让模型决定是否申请一次更宽的权限；
-- `read-only`：写入直接拒绝；
-- `danger-full-access`：不做路径限制。
-
-读权限单独考虑：DSH 的 sandbox 模式只约束**文件写效果**，读取范围不在它的词汇里；
-Gent 现有 `read_file` 限制在 `--cwd`，这是另一条安全约定。设计上建议把它拆成独立的
-读策略，是否继续限制读取属于待定问题（见第 6 节），不混进 `sandbox/mode`。
+- 读策略首期不变：`read_file` 在非 `danger-full-access` 下仍限制在活跃工作区内；这与
+  “沙箱只管写”是两件事，文档要写清楚；
+- `write_file` 在执行前先做路径 fence（现有 `resolve_path`，会解析 `..` 和符号链接），
+  再做沙箱模式检查：
+  - `workspace-write`：工作区及额外可写根内直接写入，不再询问；
+  - `read-only`：写入拒绝，返回统一标记；
+  - `danger-full-access`：不做路径限制；
+  - 越界/只读拒绝返回带标记的错误，如
+    `[sandbox: file-write denied under read-only mode] <path>`，并附一句升权提示；
+- `read_file` 不需要审批也不需要沙箱后端（阶段 1/2 都保持）。
 
 shell 工具（`run_command`）：
 
-- 通过 provider 包装 argv（`bwrap ... -- bash -c <command>`），在沙箱里执行；
-- `workspace-write` 下普通命令不再询问用户；写入越界由内核/沙箱拒绝并返回标记；
-- `read-only` 下命令仍然可以执行，但文件写入会被沙箱拒绝（不需要像现在这样直接禁用）；
-- 命令本身仍保持：`stdin=DEVNULL`、30 秒超时、进程组清理、输出 20,000 字符截断；
-- 网络访问、进程可见性不在文件沙箱范围内，文档和工具描述要写清楚。
+- 阶段 2 起通过 provider 包装 argv（`bwrap ... -- bash -c <command>` 或 Landlock helper
+  包装），在沙箱里执行，`cwd` 仍为工作区根；
+- `workspace-write` 下普通命令不再询问用户；写入越界由内核拒绝并返回标记；
+- `read-only` 下命令仍可执行，写入被拒绝；
+- 保持 `stdin=DEVNULL`、30 秒超时、独立进程组清理和 20,000 字符输出截断；
+- 捕获 stdout/stderr 分开以做分类（展示时仍可合并/先后输出）；分类顺序：非零退出 →
+  runner failure 规则 → 该后端 denial 方言。命中 runner failure 报“沙箱启动失败，命令
+  未执行”，命中 denial 返回 `[sandbox: command-write-denied under <mode>]` 加输出和升权
+  提示；两者都不命中按普通命令失败返回；
+- denial 识别是 stderr 文本启发式（Landlock 的 `EACCES` 尤其可能与命令自身输出混淆），
+  只在非零退出时判定；文件工具用精确 fence，不依赖启发式；
+- 工具描述和系统提示词同步说明：普通写不再询问、何时需要升权、`/tmp` 在工作区可写
+  模式下的语义、网络不在范围内。
 
-### 4.5 升权（escalation）
+### 4.6 升权（escalation）
 
-写文件/执行命令的工具 schema 增加两个成对参数（只在有沙箱后端时公布）：
+`write_file` / `run_command` 的参数模型增加成对字段（只在沙箱后端可用且当前不是
+`danger-full-access` 时公布到 schema）：
 
-- `sandbox_permissions`：目标模式，只能是更宽的模式；
-- `justification`：一句话说明为什么需要更宽权限，审批提示会展示给用户。
+- `sandbox_permissions`：目标模式，必须是比当前有效模式更宽的
+  `SandboxMode`；
+- `justification`：非空的一句话理由（限制长度），用于审批展示和审计 `reason`。
 
 执行前校验：
 
-- 只能从 `read-only` 升到 `workspace-write` 或 `danger-full-access`，
-  从 `workspace-write` 升到 `danger-full-access`；
-- 请求当前模式或更窄的模式是 no-op，不需要审批，也不缩小权限；
-- 两个参数必须成对出现，理由非空；
-- 需要审批时调用审批服务，理由写入 `reason` 审计；
-- `allowed-once` 只给这一次调用的策略覆盖；`rejected` / `cancelled` / `unavailable`
-  全部报错拒绝，错误信息告诉模型“停止并解释，不要绕路”；
-- 审批错误用独立错误码区分：参数错误、无审批通道、被拒绝、被取消。
+- 只能向更宽的模式升权（`read-only` → `workspace-write`/`danger-full-access`，
+  `workspace-write` → `danger-full-access`）；
+- 请求当前模式或更窄的模式是 no-op：不需要审批，也不缩小权限；
+- 两个参数必须成对出现，理由去掉空白后非空；只给一个、非法模式、理由过长都按参数错误
+  拒绝，不弹审批；
+- 需要审批时用 `requested_mode` 构造 `ApprovalRequest`，`allowed-once` 才允许本次调用，
+  并把策略覆盖为升权模式；覆盖不写入会话、不影响下一次调用；
+- `rejected` / `cancelled` / `unavailable` 一律拒绝，错误文本明确告诉模型“停止并解释，
+  不要绕路重试”；不同错误码区分参数错误、无审批通道、被拒绝、被取消；
+- 没有可用沙箱后端时，受约束模式的写/执行 fail-closed；显式申请并获批升到
+  `danger-full-access` 是唯一不经沙箱执行的路径；
+- `justification` 只是模型文本，不是可信事实；审批界面必须同时展示真实工具调用参数
+  （命令/路径），审批只对这一次调用有效。
 
-### 4.6 工具管线钩子与 Auto review（后置）
+### 4.7 工具管线钩子与 Auto review（后置，阶段 3）
 
-工具执行前增加 waterfall 钩子 `tools/pre-execute`，返回
-`allow` / `ask` / `deny` / `cancel`；`ask` 进入审批服务。
-`auto` 预设可以在这个钩子上挂一个实验性的 LLM 评审器（DSH 的做法）：
+工具执行前可增加 waterfall 钩子 `tools/pre-execute`，返回 `allow` / `ask` / `deny` /
+`cancel`；`ask` 进入审批服务。`auto` 预设可以挂一个实验性的 LLM 评审器：
 
 - 固定 `danger-full-access + ask`；
-- 每次工具调用前按实际效果分 low / medium / high：low 允许，medium 需要当前用户明确授权，
-  high 永远拒绝；
-- 在 `ask` 策略下评审器拒绝 → 询问用户；在 `never` 策略下直接拒绝；
-- 只对当前会话生效，插件卸载后回退到普通预设。
+- 按实际效果分 low / medium / high：low 允许，medium 需要审批，high 永远拒绝；
+- `never` 下评审器拒绝即拒绝；评审器失败 fail-closed；
+- 只对当前会话生效，首期不实现。
 
-这项是实验性质，放在最后阶段，首期不实现。
+## 5. 实施阶段
 
-## 5. 实施阶段（建议顺序）
+### 阶段 0：设计（当前）
 
-### 阶段 0：只写设计（当前）
+不改代码。本文档即阶段 0 的交付物。
 
-不改任何代码。现有三档预设和 `--permission` 行为保持原样。
+### 阶段 1：权限状态与审批语义
 
-### 阶段 1：会话状态与审批语义（依赖 M2 会话持久化）
+改动文件与内容：
 
-- 会话日志加入 `permission/preset`、`sandbox/mode`、`approval/policy`、
-  `approval/asked`、`approval/decided` 事件；projection 折叠出有效值，支持恢复回放；
-- 审批结果改成封闭枚举，`never` 在分发前直接拒绝，无应答者 fail-closed；
-- **在沙箱就绪之前，`workspace-write` 仍保持“写/执行必须审批”**，
-  不能因为拆了旋钮就提前放开；此时可以只做状态与审计，工具策略不变；
-- 模型运行时上下文加入当前 sandbox/approval 说明，切换时追加一条模型可见的通知。
+- `permissions.py`：轴枚举、`Preset`、`PermissionState`、预设映射与预设名推导；
+- `session.py`：权限事件重放/投影、`set_permission`、非法值报错、`/clear` 所需接口；
+- `approval.py`：`ApprovalOutcome`、`ApprovalRequest`、`ApprovalResponder`、
+  `ApprovalService`、审计事件、终端应答者；
+- `loop.py`：回合内审批开关、用审批服务替换布尔回调、拒绝结果文本；工具策略按 4.1 的
+  过渡规则；
+- `cli.py`：`--permission` 默认未指定、恢复会话沿用持久状态、`/permission`、`/clear`
+  继承、启动警告；`/tools` 显示当前轴；
+- `prompt.py`：system prompt 从有效轴生成运行时说明；
+- `README.md`、`docs/requirements.md`；测试覆盖在阶段验收里。
 
-验收：重启/恢复后权限状态一致；`never` 下任何审批请求都不弹提示并返回拒绝；
-审计事件成对出现；没有应答者时工具被拒绝且循环不崩溃。
+阶段 1 验收：
+
+- 重启/恢复后权限状态一致；显式 `--permission` 才改变恢复会话的状态；
+- `approval/policy == never` 时任何审批请求都不弹提示并返回 `rejected`；
+- 没有应答者时返回 `unavailable`，工具被拒绝且循环不崩溃；
+- 审计事件按 `request_id` 成对出现（含拒绝/取消/不可用），不进入模型 transcript；
+- 阶段 1 下 `workspace-write` 的写/执行仍然必须审批，`read-only` 行为不变；
+- 会话日志中被破坏的权限事件导致加载报错而不是静默放宽权限。
 
 ### 阶段 2：Linux 沙箱与升权
 
-- 实现 `SandboxProvider`（bwrap 优先，Landlock 回退），探测与 fail-closed；
-- `run_command` 用包装后的 argv；文件工具的写入路径 fence 与模式对齐；
-- 被拒绝时返回标记 + 升权提示；模型用 `sandbox_permissions` + `justification` 重试；
-- 工具描述、系统提示词同步更新（说明普通写不再询问、何时需要升权、网络不在范围内）；
-- **默认预设的语义随之切换**：`workspace-write` 下工作区内写入/命令不再询问，
-  只有越界升权才问用户。README 要标注这是行为变化。
+改动文件与内容：
 
-验收：
+- 新增 `sandbox_linux.py`（策略、provider 协议、bwrap/Landlock 选择与探测、分类规则）、
+  `sandbox_landlock_exec.py`（Landlock helper）；
+- `tools.py`：`ToolContext` 携带逐调用策略；`write_file` 模式/fence 检查；`run_command`
+  provider 包装、stdout/stderr 分类、参数 schema 成对字段；
+- `loop.py`：升权参数校验、策略覆盖、审批接入、错误文本；
+- `prompt.py` / 工具描述：说明新的写行为、升权参数、`/tmp` 规则；
+- `cli.py`：探测后端、启动提示、`/permission` 显示后端与 enforcement；
+- `README.md` 标注行为变化；新增决策记录（如 0007）说明沙箱后端选型与限制；
+- 测试：fake provider 单测 + 宿主可用的真实后端集成测试。
+
+阶段 2 验收：
 
 - `workspace-write`：工作区内写文件、`bash -c 'echo x > inside'` 不询问，直接成功；
-- 写工作区外被拒绝并返回标记，不落盘；带理由升权、批准后只成功一次，下一次仍需升权；
-- 升权被拒绝/取消/无审批通道时，文件不被修改，模型收到明确错误；
-- `read-only`：命令可执行，但写入被内核拒绝；文件工具写入被拒绝；
-- 宿主没有 bwrap/Landlock 时，受约束模式明确失败，不静默无隔离执行；
-- 超时命令仍被整组杀掉；runner 失败与沙箱拒绝的错误可区分。
+- 写工作区外（`$HOME` 下）被拒绝并返回标记，不落盘；带理由升权、批准后只成功一次，
+  下一次仍需升权；
+- 升权被拒绝/取消/无审批通道时文件不被修改，模型收到明确错误；
+- `read-only`：命令可执行，但写入被内核拒绝（文件工具写入也被拒绝）；
+- 宿主没有 bwrap/Landlock 时受约束模式明确失败，不静默无隔离执行；bwrap 探测失败时
+  自动切到 Landlock（本机就是这种情况）；
+- runner 失败与沙箱拒绝错误可区分；超时命令仍被整组杀掉；
+- 双向路径逃逸测试：`../`、符号链接父目录逃出工作区；`additional_writable_roots`
+  缺失/非目录/符号链接被拒绝（即使首期没有入口）。
 
 ### 阶段 3：钩子与 Auto review（可选、实验性）
 
-- 增加 pre-tool 钩子；实现 `auto` 预设的 LLM 评审器；
-- `auto` 只对当前会话有效，卸载后回退；评审器失败按 fail-closed 处理。
+按 4.7 实现，默认关闭。
 
-## 6. 待定问题
+## 6. 测试策略
 
-1. **读权限**：Gent 现在把 `read_file` 限制在 `--cwd`。DSH 的 sandbox 只约束写效果。
-   是继续保持读限制，还是允许只读模式下读取任意路径？建议首期保持限制，把“读策略”做成独立开关。
-2. **沙箱不可用的回退**：建议 fail-closed（报错并提示安装/启用 bwrap/Landlock），
-   不做“自动退回审批模式”的静默回退；如果确实需要，应显式加 `--unsafe-approval-only` 之类的开关。
-3. **bwrap 依赖**：bubblewrap 需要用户命名空间等内核能力，容器里可能不可用；
-   CI 是否安装 bwrap 或只用 Landlock 跑测试，需要单独确认。
-4. **升权的局限**：`justification` 是模型给的文本，不是可信事实；审批界面必须展示真实命令/路径；
-   升权只对单次调用生效。
-5. **路径与符号链接**：`workspace_root` 和额外可写根要多层校验（必须存在、是目录、不是符号链接）；
-   `../`、符号链接逃逸都要有测试。
-6. **Windows / macOS**：首期不做；后续分别对应受限令牌 / Seatbelt，接口不变。
-7. **审计与隐私**：`approval/asked` 里的 `reason` 可能包含命令片段；会话文件按 M2 的
-   敏感内容约定处理，不进仓库。
+- 纯单测（无需沙箱）：权限投影与事件顺序、`custom` 推导、非法事件、`set_permission`
+  去重、审批服务各结果（never 不调应答者、无应答者、异常、非法返回值、取消）、审计成对、
+  升权参数校验、文件 fence、错误文本。
+- provider 单测用 fake：选择顺序、探测缓存、无后端 fail-closed、enforcement 透传、
+  runner failure 优先于 denial、`workspace_root` 取当前 `--cwd`。
+- 集成测试按宿主探测结果跳过：`@pytest.mark.skipif(not probe(...))`；本机 Landlock 应
+  运行，bwrap 测试会被跳过。测试覆盖读写成功/拒绝、升权一次性、超时进程组清理。
+- 不为测试引入网络依赖；不要求 CI 一定装 bwrap；Landlock 缺失时集成用例明确 skip 并
+  在测试摘要中报告，fake provider 单测必须始终运行。
 
-## 7. 参考
+## 7. 已定决策与遗留问题
 
-DSH 源码与文档（当前安装版本）：
+已定：
 
-- 审批服务：`dsh-user-approval/src/index.ts`、`docs/subsystems/approval.zh.md`
-- 权限预设：`dsh-permission-presets/src/index.ts`、`docs/subsystems/permission-presets.zh.md`
-- 沙箱策略：`dsh-sandbox-policy/src/index.ts`、`dsh-sandbox-local/src/index.ts`、`docs/subsystems/sandbox.zh.md`
-- 工具接入与升权：`dsh-tool-fs/src/sandbox.ts`、`dsh-sandbox/src/escalation.ts`
-- 工具管线与 Auto review：`dsh-tools/src/pipeline.ts`、`dsh-experimental-auto-review/src/index.ts`
+1. **读策略**：首期保持 `read_file` 限制在活跃工作区（非 danger 模式）；沙箱只管写。
+   `read-only` 下 shell 仍可读取宿主文件，这个不一致在 README/提示词中明示，以后再把
+   “读策略”拆成独立开关。
+2. **不可用回退**：fail-closed，不静默退化成“审批代替沙箱”；显式升权到
+   `danger-full-access` 是唯一无沙箱路径。
+3. **工作区根**：取本次调用的 `--cwd`，不随会话 `meta.cwd` 移动；恢复会话在别处启动时
+   提示工作区变化。
+4. **`/tmp`**：`workspace-write` 下 bwrap 用私有 tmpfs，Landlock 允许宿主 `/tmp`（与 DSH
+   的 Linux profile 一致）；`read-only` 不授予 `/tmp` 写权限。
+5. **部分强制执行**：Landlock 旧 ABI 报告 `partial`，首期允许执行并显式展示；后续可加
+   严格开关。
+6. **turn 边界**：首期不把 turn 起止写进会话日志；用进程内“回合打开”守卫保证审批事件
+   成对，崩溃遗留的 asked 事件不授予权限。
+7. **模型通知**：不向 transcript 注入权限变更消息；每个用户回合的 system prompt 重新
+   携带当前状态，工具结果携带拒绝/升权提示。
+8. **审计与隐私**：`approval/*` 的 `reason` 可能含命令片段；会话文件按 M2 的敏感内容约定
+   处理，不进仓库。
+
+遗留：
+
+- CI 是否安装 bwrap、是否只用 Landlock 跑集成测试；
+- Landlock 在哪些内核版本/发行版上算可用（至少要求能限制常规文件写入）；
+- 是否将来提供 `/permission sandbox <mode>` / `approval <policy>` 直接切换自定义轴；
+- Auto review 是否值得做。
+- macOS / Windows 分别对应 Seatbelt / 受限令牌，接口不变，首期不做。
+
+## 8. 参考
+
+DSH 源码与文档（当前安装版本，2026-12-20 核对）：
+
+- 审批评测：`dsh-user-approval/src/index.ts`、
+  `docs/subsystems/approval.zh.md`
+- 权限预设：`dsh-permission-presets/src/index.ts`、
+  `docs/subsystems/permission-presets.zh.md`
+- 沙箱策略与后端：`docs/subsystems/sandbox.zh.md`、
+  `dsh-sandbox-local/src/index.ts`、
+  `dsh-sandbox-local/src/profiles.ts`
+- bwrap profile 与诊断：`dsh-util-bwrap/src/index.ts`
+- 工具接入与升权：`dsh-tool-fs/src/sandbox.ts`、
+  `dsh-sandbox/src/escalation.ts`
+- 工具管线与 Auto review：`dsh-tools/src/pipeline.ts`、
+  `dsh-experimental-auto-review/src/index.ts`

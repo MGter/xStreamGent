@@ -16,6 +16,7 @@
 |---|---|---|---|---|
 | R-0001 | 2026-12-20 | 终端输出参考 Hermes 做排版，能一眼看出每段内容是谁输出的 | 已完成 | [0006](decisions/0006-terminal-rendering.md)、`src/gent/render.py`、`tests/test_render.py`、`tests/test_cli.py` |
 | R-0002 | 2026-12-20 | 用户所有对话中的需求都要记录到 `docs/` 或设计文档里 | 持续执行 | 本文件的记录约定；后续每个需求逐条追加 |
+| R-0003 | 2026-12-20 | 提交 M2 后设计沙箱：拆分沙箱范围与审批策略、权限状态会话持久化、审批结果语义、Linux bwrap/Landlock 后端与升权流程 | 设计完成，待实现 | [设计稿 0001](designs/0001-sandbox-and-approval.md) |
 
 ## 历史决策索引
 
