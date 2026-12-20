@@ -105,6 +105,43 @@ def _ignore_status(phase: StatusPhase, detail: str) -> None:
 MAX_SUBAGENT_SUMMARY_CHARS = 200
 
 
+class ModelPool:
+    """委派树内按模型名复用 LLM 客户端；默认模型直接复用根会话的客户端。
+
+    只有通过工厂创建的额外模型客户端归池管理，`aclose()` 时统一关闭；
+    根会话自己的客户端仍由创建者（CLI 回合函数）关闭。
+    """
+
+    def __init__(
+        self,
+        factory: Callable[[str], LLM],
+        *,
+        default_model: str | None,
+        default_llm: LLM,
+    ) -> None:
+        self._factory = factory
+        self._default_model = default_model
+        self._default_llm = default_llm
+        self._clients: dict[str, LLM] = {}
+
+    def client_for(self, model: str | None) -> LLM:
+        """取某个模型的客户端：默认模型复用主客户端，其余按需创建并缓存。"""
+        if model is None or model == self._default_model:
+            return self._default_llm
+        client = self._clients.get(model)
+        if client is None:
+            client = self._factory(model)
+            self._clients[model] = client
+        return client
+
+    async def aclose(self) -> None:
+        """关闭所有由工厂创建的额外模型客户端（不动主客户端）。"""
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            await client.aclose()
+
+
 class AgentError(RuntimeError):
     """Agent 循环无法继续时抛出的错误，例如达到最大轮数。"""
 
@@ -234,6 +271,9 @@ class Agent:
         subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,  # 单次子代理超时
         subagent_manager: SubagentManager | None = None,  # 树内共享的容量池（子代理继承）
         agent_label: str = "main",  # 审批等事件里的执行者来源标签
+        model: str | None = None,  # 当前执行者使用的模型名（用于子代理继承/切换）
+        llm_factory: Callable[[str], LLM] | None = None,  # 按模型名创建客户端的工厂
+        model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
@@ -263,6 +303,18 @@ class Agent:
             )
         )
         self._agent_label = agent_label
+        self._model = model
+        if model_pool is not None:
+            self._model_pool: ModelPool | None = model_pool
+            self._owns_model_pool = False
+        elif llm_factory is not None:
+            self._model_pool = ModelPool(
+                llm_factory, default_model=model, default_llm=llm
+            )
+            self._owns_model_pool = True
+        else:
+            self._model_pool = None
+            self._owns_model_pool = False
         self._on_text = on_text
         self._on_tool_call = on_tool_call
         self._on_tool_result = on_tool_result
@@ -278,6 +330,11 @@ class Agent:
             return
         self._last_status = key
         self._on_status(phase, detail)
+
+    async def aclose(self) -> None:
+        """关闭本 Agent 拥有的额外模型客户端（根会话创建的才会被关闭）。"""
+        if self._owns_model_pool and self._model_pool is not None:
+            await self._model_pool.aclose()
 
     async def run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。
@@ -576,10 +633,30 @@ class Agent:
         except ValidationError as exc:
             return f"错误：subagent 的参数不合法：{exc}"
 
+        # 模型解析：显式 model 参数 > 父会话的模型覆盖 > 当前执行者实际模型
+        inherited_model = args.model or session.model
+        child_model = inherited_model if inherited_model is not None else self._model
+        child_llm = self._llm
+        if self._model_pool is not None:
+            if child_model is not None:
+                try:
+                    child_llm = self._model_pool.client_for(child_model)
+                except Exception as exc:
+                    return (
+                        f"错误：SUBAGENT_MODEL_UNAVAILABLE：无法为模型 {child_model} "
+                        f"创建客户端（{type(exc).__name__}）：{exc}"
+                    )
+        elif child_model is not None and child_model != self._model:
+            return (
+                f"错误：SUBAGENT_MODEL_UNAVAILABLE：当前运行没有配置模型工厂，"
+                f"不能为子代理使用模型 {child_model}；请省略 model 继承父级模型。"
+            )
+
         if not self._subagents.try_acquire():
             return self._subagents.limit_error()
         label = self._subagents.next_label()
-        self._on_notice(f"子代理 {label} 开始：{args.description}")
+        model_note = f"（模型：{child_model}）" if child_model else ""
+        self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
 
         child: Session | None = None
         answer = ""
@@ -591,10 +668,16 @@ class Agent:
             except Exception as exc:
                 error = f"无法创建子会话（{type(exc).__name__}）：{exc}"
                 return f"错误：SUBAGENT_SESSION_ERROR：{error}"
+            # 显式参数或父会话覆盖会写进子会话日志，之后继续与该子会话聊天仍用它
+            if inherited_model is not None:
+                child.set_model(inherited_model)
             session.record_subagent_started(
-                child_id=child.id, label=label, description=args.description
+                child_id=child.id,
+                label=label,
+                description=args.description,
+                model=child_model,
             )
-            # 子代理复用同一个模型客户端、工具注册表和容量池，但有自己的会话与审批窗口；
+            # 子代理复用同一个工具注册表、容量池和模型客户端池，但有自己的会话与审批窗口；
             # 权限沿用父会话当前状态（只相同、不更宽），审批请求带来源标签冒泡到父级。
             def child_status(phase: StatusPhase, detail: str) -> None:
                 """子代理内部阶段不覆盖父级；只有审批等待需要暂停父级状态行。"""
@@ -604,7 +687,7 @@ class Agent:
                     self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
 
             child_agent = Agent(
-                llm=self._llm,
+                llm=child_llm,
                 judge_llm=self._judge_llm,
                 registry=self._registry,
                 approval_service=self._approval.child(child),
@@ -615,6 +698,8 @@ class Agent:
                 goal_max_rounds=self._goal_max_rounds,
                 subagent_manager=self._subagents,
                 agent_label=label,
+                model=child_model,
+                model_pool=self._model_pool,
                 on_notice=lambda message: self._on_notice(f"[{label}] {message}"),
                 on_status=child_status,
             )
@@ -650,6 +735,7 @@ class Agent:
                             usage=child.usage,
                             summary=summary_text,
                             error=error,
+                            model=child_model,
                         )
                     except Exception:
                         # 取消/超时路径上记录失败不能掩盖原始取消；完成路径照常上抛

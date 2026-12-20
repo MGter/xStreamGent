@@ -8,6 +8,8 @@
 - {"type": "compaction", ...} 上下文压缩检查点（摘要 + 替换掉的原始消息边界）
 - {"type": "goal", ...}       长任务目标快照（/goal，最近一条生效）
 - {"type": "goal/cleared", ...} 目标被清除
+- {"type": "session/model", ...} 会话显式指定的模型（null 表示回到全局默认）
+- {"type": "subagent/started" | "subagent/completed", ...} 子代理派发审计与用量
 
 只追加、不覆盖。加载时按顺序重放事件，就能恢复消息列表和累计用量。
 压缩不删除原始消息事件：重放时用最新的检查点摘要替换边界之前的消息，
@@ -43,6 +45,7 @@ from xsgent.config import (
     DEFAULT_AGENT_NAME,
     DEFAULT_USER_NAME,
     normalize_display_name,
+    normalize_model_name,
     xsgent_home,
 )
 from xsgent.llm import TokenUsage  # Token 用量数据结构
@@ -127,6 +130,8 @@ class Session:
     root_id: str | None = None  # 所属委派树的根会话 id
     depth: int = 0  # 在委派树中的深度（根为 0）
     label: str | None = None  # 子代理展示/审计标签，例如 subagent-1
+    # 本会话显式指定的模型；None 表示使用全局默认模型（配置里的 model）
+    model: str | None = None
     # 本会话派生的子代理累计用量（从 subagent/completed 事件重放）
     subagent_usage: TokenUsage = field(default_factory=TokenUsage)
     # 压缩状态：逻辑消息 = [检查点摘要] + 原始消息[boundary:]，原始日志不删除
@@ -227,18 +232,36 @@ class Session:
         if self.store is not None:
             self.store.append_event(self.id, payload)
 
+    def set_model(self, model: str | None) -> bool:
+        """设置或清除本会话的模型覆盖并追加 session/model 事件；无变化返回 False。
+
+        model 为 None 表示清除覆盖、回到全局默认模型；否则必须是合法模型名。
+        """
+        new_model = None if model is None else normalize_model_name(model, "模型名")
+        if new_model == self.model:
+            return False
+        self.append_audit_event({"type": "session/model", "model": new_model})
+        self.model = new_model
+        return True
+
     def record_subagent_started(
-        self, *, child_id: str, label: str, description: str
+        self,
+        *,
+        child_id: str,
+        label: str,
+        description: str,
+        model: str | None = None,
     ) -> None:
         """记录一次子代理派发的开始（审计事件，不进入模型上下文）。"""
-        self.append_audit_event(
-            {
-                "type": "subagent/started",
-                "child_id": child_id,
-                "label": label,
-                "description": description,
-            }
-        )
+        event: dict[str, Any] = {
+            "type": "subagent/started",
+            "child_id": child_id,
+            "label": label,
+            "description": description,
+        }
+        if model:
+            event["model"] = model
+        self.append_audit_event(event)
 
     def record_subagent_result(
         self,
@@ -250,6 +273,7 @@ class Session:
         usage: TokenUsage,
         summary: str | None = None,
         error: str | None = None,
+        model: str | None = None,
     ) -> None:
         """记录一次子代理结束：状态、子会话用量与摘要，并累计到子代理用量。"""
         event: dict[str, Any] = {
@@ -264,6 +288,8 @@ class Session:
                 "total_tokens": usage.total_tokens,
             },
         }
+        if model:
+            event["model"] = model
         if summary:
             event["summary"] = summary
         if error:
@@ -605,6 +631,7 @@ class SessionStore:
         root_id: str | None = None
         depth = 0
         label: str | None = None
+        model: str | None = None  # 重放出来的会话模型覆盖（None = 全局默认）
         subagent_usage = TokenUsage()  # 子代理累计用量
 
         try:
@@ -737,6 +764,21 @@ class SessionStore:
                             ) from exc
                     elif kind == "goal/cleared":
                         goal = None
+                    elif kind == "session/model":
+                        raw_model = event.get("model")
+                        if raw_model is None:
+                            model = None
+                        elif isinstance(raw_model, str):
+                            try:
+                                model = normalize_model_name(raw_model, "模型名")
+                            except ValueError as exc:
+                                raise SessionError(
+                                    f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
+                                ) from exc
+                        else:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
+                            )
                     elif kind == "subagent/completed":
                         raw_usage = event.get("usage")
                         if isinstance(raw_usage, dict):
@@ -808,6 +850,7 @@ class SessionStore:
             root_id=root_id,
             depth=depth,
             label=label,
+            model=model,
             subagent_usage=subagent_usage,
             raw_message_count=raw_count,
             compaction_boundary=compaction_boundary,

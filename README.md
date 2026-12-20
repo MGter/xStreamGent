@@ -130,10 +130,14 @@
 - [x] 树上共享容量池：深度上限（默认 1）、活跃上限（默认 4，满了拒绝不排队）、单次超时（默认 600 秒）
 - [x] 同一回复里的多个 `subagent` 调用并发执行，结果按原顺序回传；取消/超时传播并释放名额
 - [x] 父会话记录 `subagent/started` / `subagent/completed` 审计；子用量累计到 `subagent_usage`，`/session` 展示
+- [x] `subagent` 可选 `model` 参数：显式指定子代理模型（参数 > 父会话覆盖 > 父级当前模型），按需创建并复用客户端
+- [x] `/model [模型名|default]` 会话级模型切换（`session/model` 事件）；子代理会话 `resume` 后也可在聊天里 `/model` 指定自己的模型
 - [ ] 后续（S1–S3）：工作区任务板（CAS 认领/DAG/验收）、常驻可续 worker、worktree 隔离与合并
 
 **验收：** 父会话委派独立子任务，子会话写入自己的 JSONL 且看不到父历史；超过深度/活跃上限被拒绝；子代理越权申请被拒后工具不执行；`/session` 显示子代理累计用量。
-设计决定见 [docs/decisions/0014-subagent-s0.md](docs/decisions/0014-subagent-s0.md)，调研见 [docs/research/subagents-and-task-board.md](docs/research/subagents-and-task-board.md)。
+设计决定见 [docs/decisions/0014-subagent-s0.md](docs/decisions/0014-subagent-s0.md)，
+模型选择见 [docs/decisions/0015-subagent-model-selection.md](docs/decisions/0015-subagent-model-selection.md)，
+调研见 [docs/research/subagents-and-task-board.md](docs/research/subagents-and-task-board.md)。
 
 ### M3 扩展
 
@@ -466,9 +470,10 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   也会显示标题、创建时间和最新更新时间。设计见
   [docs/decisions/0008-session-titles-and-metadata.md](docs/decisions/0008-session-titles-and-metadata.md)。
 - 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
-  `/permission [预设]` 查看或切换权限，`/compact [关注点]` 把较早上下文压缩为交接摘要，
+  `/permission [预设]` 查看或切换权限，`/model [模型名|default]` 查看或指定当前会话模型，
+  `/compact [关注点]` 把较早上下文压缩为交接摘要，
   `/goal [条件|pause|resume|clear|budget <N>]` 设置或管理长任务目标，
-  `/clear` 新建会话（继承当前权限），`/name` 查看或修改双方名称，`/exit` 退出，
+  `/clear` 新建会话（继承当前权限、名称与模型指定），`/name` 查看或修改双方名称，`/exit` 退出，
   `/help` 列出命令。
 - 长任务目标：`/goal <条件>` 设置一个可判定的完成条件并立即开始推进；每轮结束由独立
   评估调用（不带工具、只读对话记录）裁决 `met` / `not_met` / `impossible`。未达成且
@@ -476,15 +481,22 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   进入下一轮；达到护栏时停止自动续跑（预算用尽标记 `budget_limited`，其余保持
   `active`）。暂停、恢复、清除、改预算分别用 `/goal pause|resume|clear|budget <N>`；
   `resume` 会立即续跑。状态、轮数、本目标用量与最近评估见无参 `/goal` 和 `/session`。
-- 子代理（S0 一次性）：模型可调用 `subagent`（`description` + `prompt`）把独立子任务交给
-  全新上下文的子会话；子会话有自己的 JSONL（`meta` 记录 `parent_id` / `root_id` / `depth` /
-  `label`），不继承父历史与 `/goal`，权限沿用父级快照（只相同、不更宽），升权审批带
-  `[subagent-N]` 来源冒泡到父级应答者。树内共享容量池：默认深度 1、同时活跃 4（满了
-  返回 `AGENT_LIMIT_REACHED` 不排队）、单次超时 600 秒。同一回复里的多个 `subagent` 调用
-  并发执行，只把最终回答作为工具结果回传（≤20000 字符）；父会话记录 `subagent/started` /
-  `subagent/completed` 事件（含状态、子用量、摘要、错误），子用量累计到
-  `subagent_usage`（`/session` 单独一行展示）。子会话不出现在 `xsgent sessions` 列表里，
-  但可显式 `xsgent resume <子会话 id>` 查看。
+- 子代理（S0 一次性）：模型可调用 `subagent`（`description` + `prompt` + 可选 `model`）
+  把独立子任务交给全新上下文的子会话。子代理模型按 `model` 参数 > 父会话 `/model` 覆盖 >
+  父级当前模型解析；显式指定的模型与父会话覆盖会写入子会话的 `session/model` 事件，其它模型
+  通过按模型名复用/关闭的客户端池创建。子会话有自己的 JSONL（`meta` 记录 `parent_id` /
+  `root_id` / `depth` / `label`），不继承父历史与 `/goal`，权限沿用父级快照（只相同、
+  不更宽），升权审批带 `[subagent-N]` 来源冒泡到父级应答者。树内共享容量池：默认深度 1、
+  同时活跃 4（满了返回 `AGENT_LIMIT_REACHED` 不排队）、单次超时 600 秒。同一回复里的多个
+  `subagent` 调用并发执行，只把最终回答作为工具结果回传（≤20000 字符）；父会话记录
+  `subagent/started` / `subagent/completed` 事件（含状态、模型、子用量、摘要、错误），
+  子用量累计到 `subagent_usage`（`/session` 单独一行展示）。子会话不出现在 `xsgent sessions`
+  列表里，但可显式 `xsgent resume <子会话 id>` 查看并继续聊天；在该对话里用
+  `/model <模型名>` 可只给这个子会话指定模型（父会话不受影响），`/model default` 清除。
+- 会话级模型：任何会话都可以 `/model <模型名>` 覆盖全局默认模型（`XSGENT_MODEL` /
+  配置 `model`），写入 `session/model` 事件并随会话重放；`/model` 查看当前模型与来源，
+  `/model default` 清除覆盖。`/session`、状态栏、`/compact`、`/goal` 评估器比较及下一次
+  请求都按会话有效模型处理；切换只换模型名，仍使用当前 `base_url` 与 API key。
 - 上下文压缩：`/compact` 手动触发；历史估算达到预算的 80% 时，Agent 在发请求前
   自动压缩。较早消息由模型写成结构化交接摘要（目标、约束、决策、工作状态、相关文件、
   错误与修复、下一步），最近原文默认保留 15000 Token（且不超过预算的 1/4）。
@@ -495,7 +507,7 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   一行一个事件（`meta` / `message` / `usage` / `compaction` / `goal` / `goal/cleared` /
   `sandbox/mode` / `approval/policy` / `permission/preset` / `approval/asked` /
   `approval/decided` / `identity/user` / `identity/agent` / `session/title` /
-  `subagent/started` / `subagent/completed`），只追加，
+  `session/model` / `subagent/started` / `subagent/completed`），只追加，
   加载时按顺序重放（最后一个 `goal` 快照生效）。
 - Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
 - 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，

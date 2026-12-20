@@ -18,6 +18,7 @@ from xsgent.config import (
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    normalize_model_name,
 )
 
 # 面向模型的工具名
@@ -56,6 +57,20 @@ class SubagentArgs(BaseModel):
             "必须自包含，并写清期望的最终输出。"
         )
     )
+    model: str | None = Field(
+        default=None,
+        description=(
+            "可选：子代理使用的模型名/ID（与当前配置同一接口和 base_url）。"
+            "省略时继承父会话当前模型。"
+        ),
+    )
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_model_name(value, "model")
 
     @field_validator("description")
     @classmethod

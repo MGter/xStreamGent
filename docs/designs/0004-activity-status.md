@@ -250,10 +250,10 @@ def cancel_message(self, *, include_round: bool = True) -> str: ...
 
 ## 9. 实现记录与验证（2026-12-21，`feat/status`）
 
-- 分支：`feat/status`（worktree `D:/Project/xStreamGent-status`）；首个提交 `510831c` 基于 `795c423`，随后合并 master `3a3dae0`（一次性子代理 S0）并解决 `loop.py` / `requirements.md` 冲突；未 push、未合并到 master。
+- 分支：`feat/status`（worktree `D:/Project/xStreamGent-status`）；首个提交 `510831c` 基于 `795c423`，随后合并 master `3a3dae0`（一次性子代理 S0）与最新 master（支持子代理模型选择与会话级 `/model`），并解决 `loop.py` / `cli.py` / `requirements.md` 冲突；未合并到 master。
 - 实现范围：P1 全部内容（第 5 节文件清单）；`llm.py` 无改动，`session.py` 格式无变化。
 - 自动化验证（Windows）：
-  - `.venv/Scripts/python -m pytest -q`：**291 passed, 8 skipped**（合并后基线 276 项 + 本功能新增 15 项：`test_status.py` 5 项、`test_agent.py` 2 项、`test_render.py` 7 项、`test_cli.py` 1 项；`test_subagent.py` 增加审批状态断言）。
+  - `.venv/Scripts/python -m pytest -q`：**299 passed, 8 skipped**（合并最新 master 后基线 284 项 + 本功能新增 15 项：`test_status.py` 5 项、`test_agent.py` 2 项、`test_render.py` 7 项、`test_cli.py` 1 项；`test_subagent.py` 增加审批状态断言）。
   - `.venv/Scripts/python -m ruff check src tests`：所有检查通过。
   - `.venv/Scripts/python -m pyright --pythonpath .venv/Scripts/python.exe`：0 errors, 0 warnings。
 - 待人工验收：真实 TTY 下的视觉节奏（Windows Terminal / Git Bash）、升权审批提示与状态行交替、`Ctrl-C` 取消、长输出滚动时 Live 重绘是否舒适；这些无法在无头测试中完全覆盖。

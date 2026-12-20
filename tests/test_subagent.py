@@ -20,7 +20,7 @@ from xsgent.agent.approval import (
     ApprovalRequest,
     ApprovalService,
 )
-from xsgent.agent.loop import Agent
+from xsgent.agent.loop import Agent, ModelPool
 from xsgent.agent.permissions import PermissionState
 from xsgent.agent.session import (
     Session,
@@ -39,9 +39,11 @@ from xsgent.config import (
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    MAX_MODEL_NAME_LENGTH,
     ConfigError,
     Settings,
     load_settings,
+    normalize_model_name,
 )
 from xsgent.llm import (
     LLM,
@@ -75,13 +77,20 @@ def _tool_turn(
     ]
 
 
-def _sub_call(call_id: str, description: str, prompt: str) -> ToolCall:
+def _sub_call(
+    call_id: str,
+    description: str,
+    prompt: str,
+    *,
+    model: str | None = None,
+) -> ToolCall:
+    payload: dict[str, str] = {"description": description, "prompt": prompt}
+    if model is not None:
+        payload["model"] = model
     return ToolCall(
         id=call_id,
         name=SUBAGENT_TOOL_NAME,
-        arguments=json.dumps(
-            {"description": description, "prompt": prompt}, ensure_ascii=False
-        ),
+        arguments=json.dumps(payload, ensure_ascii=False),
     )
 
 
@@ -680,6 +689,205 @@ def test_subagent_config_defaults_env_and_file(tmp_path: Path) -> None:
         )
 
 
+async def test_subagent_explicit_model_uses_factory_and_persists(
+    tmp_path: Path,
+) -> None:
+    """subagent 参数里的 model 优先于父会话覆盖，使用独立客户端并持久化到子会话。"""
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    parent.set_model("parent-override")
+    parent_llm = ScriptedLLM(
+        [
+            _tool_turn(
+                _sub_call("c1", "换模型", "用子模型算", model="child-model")
+            ),
+            _final("父完成"),
+        ]
+    )
+    child_llm = ScriptedLLM(
+        [_final("子模型结果", usage=TokenUsage(7, 3, 10))]
+    )
+    factory_calls: list[str] = []
+
+    def factory(name: str) -> LLM:
+        factory_calls.append(name)
+        return _llm(child_llm)
+
+    notices: list[str] = []
+    agent = _agent(
+        tmp_path,
+        parent,
+        parent_llm,
+        notices=notices,
+        model="parent-override",
+        llm_factory=factory,
+    )
+
+    answer = await agent.run(parent, "任务")
+    await agent.aclose()
+
+    assert answer == "父完成"
+    assert factory_calls == ["child-model"]
+    assert len(parent_llm.requests) == 2
+    assert len(child_llm.requests) == 1
+    assert any(
+        "子代理 subagent-1 开始：换模型（模型：child-model）" in n for n in notices
+    )
+    child = store.load(_child_files(store, parent.id)[0].stem)
+    assert child.model == "child-model"
+    events = _events(parent.path)
+    started = [e for e in events if e["type"] == "subagent/started"]
+    completed = [e for e in events if e["type"] == "subagent/completed"]
+    assert started[0]["model"] == "child-model"
+    assert completed[0]["model"] == "child-model"
+    assert parent.subagent_usage == TokenUsage(7, 3, 10)
+
+
+async def test_subagent_inherits_parent_session_model_without_factory(
+    tmp_path: Path,
+) -> None:
+    """未传 model 时继承父会话覆盖的模型；不会触发模型工厂。"""
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    parent.set_model("parent-override")
+    shared_llm = ScriptedLLM(
+        [
+            _tool_turn(_sub_call("c1", "继承模型", "做")),
+            _final("子用继承模型完成"),
+            _final("父完成"),
+        ]
+    )
+    calls: list[str] = []
+
+    def factory(name: str) -> LLM:
+        calls.append(name)
+        raise AssertionError("继承父模型不应创建新客户端")
+
+    notices: list[str] = []
+    agent = _agent(
+        tmp_path,
+        parent,
+        shared_llm,
+        notices=notices,
+        model="parent-override",
+        llm_factory=factory,
+    )
+
+    answer = await agent.run(parent, "任务")
+    await agent.aclose()
+
+    assert answer == "父完成"
+    assert calls == []
+    assert len(shared_llm.requests) == 3  # 父、子、父共用同一个客户端
+    child = store.load(_child_files(store, parent.id)[0].stem)
+    assert child.model == "parent-override"
+    assert any("（模型：parent-override）" in n for n in notices)
+
+
+async def test_subagent_explicit_model_without_factory_fails_cleanly(
+    tmp_path: Path,
+) -> None:
+    """没有模型工厂却要求切换模型：返回 SUBAGENT_MODEL_UNAVAILABLE 且不建子会话。"""
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    llm = ScriptedLLM(
+        [
+            _tool_turn(_sub_call("c1", "换不了", "做", model="other-model")),
+            _final("父完成"),
+        ]
+    )
+    agent = _agent(tmp_path, parent, llm)
+
+    answer = await agent.run(parent, "任务")
+
+    assert answer == "父完成"
+    tool_messages = [m for m in _messages(parent) if m.get("role") == "tool"]
+    assert "SUBAGENT_MODEL_UNAVAILABLE" in str(tool_messages[0]["content"])
+    assert _child_files(store, parent.id) == []
+    assert agent._subagents.active == 0
+
+
+async def test_model_pool_caches_and_closes_only_created_clients() -> None:
+    """模型池复用默认客户端、按模型名缓存新客户端，关闭时只关自己创建的。"""
+
+    class DummyLLM:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    default = DummyLLM("default")
+    created: list[DummyLLM] = []
+
+    def factory(name: str) -> LLM:
+        client = DummyLLM(name)
+        created.append(client)
+        return cast(LLM, client)
+
+    pool = ModelPool(
+        factory, default_model="m0", default_llm=cast(LLM, default)
+    )
+    assert pool.client_for(None) is default
+    assert pool.client_for("m0") is default
+    first = pool.client_for("m1")
+    assert pool.client_for("m1") is first
+    assert [client.name for client in created] == ["m1"]
+
+    await pool.aclose()
+
+    assert created[0].closed is True
+    assert default.closed is False
+
+
+def test_normalize_model_name_and_subagent_arg_validation() -> None:
+    """模型名校验：去空白、拒绝空值/超长/控制字符；subagent model 参数复用校验。"""
+    assert normalize_model_name("  gpt-x  ") == "gpt-x"
+    with pytest.raises(ValueError, match="不能为空"):
+        normalize_model_name("   ")
+    with pytest.raises(ValueError, match="不能超过"):
+        normalize_model_name("x" * (MAX_MODEL_NAME_LENGTH + 1))
+    with pytest.raises(ValueError, match="控制字符"):
+        normalize_model_name("bad\nname")
+    args = SubagentArgs.model_validate(
+        {"description": "d", "prompt": "p", "model": "  m-1 "}
+    )
+    assert args.model == "m-1"
+    assert SubagentArgs.model_validate({"description": "d", "prompt": "p"}).model is None
+    with pytest.raises(ValueError, match="model"):
+        SubagentArgs.model_validate({"description": "d", "prompt": "p", "model": " "})
+
+
+def test_session_model_event_persists_replays_and_validates(tmp_path: Path) -> None:
+    """会话模型覆盖写入 session/model 事件、可清除并随会话重放；非法值报错。"""
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    assert session.model is None
+
+    assert session.set_model("  m-1 ") is True
+    assert session.model == "m-1"
+    assert session.set_model("m-1") is False
+    events = _events(session.path)
+    assert events[-1]["type"] == "session/model"
+    assert events[-1]["model"] == "m-1"
+    assert store.load(session.id).model == "m-1"
+
+    assert session.set_model(None) is True
+    assert session.model is None
+    assert store.load(session.id).model is None
+
+    with pytest.raises(ValueError, match="不能为空"):
+        session.set_model("  ")
+    with pytest.raises(ValueError, match="控制字符"):
+        session.set_model("bad\tname")
+
+    corrupt = store.create(tmp_path)
+    store.append_event(corrupt.id, {"type": "session/model", "model": 123})
+    with pytest.raises(SessionError, match="模型名不合法"):
+        store.load(corrupt.id)
+
+
 class CLIFakeLLM:
     """CLI 端到端测试用：自动回答标题请求，其余按 ScriptedLLM 剧本走。"""
 
@@ -741,3 +949,105 @@ def test_cli_run_uses_one_shot_subagent(
     assert len(children) == 1
     assert children[0]["label"] == "subagent-1"
     assert children[0]["depth"] == 1
+
+
+def test_cli_model_slash_command_sets_session_and_uses_it(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """/model 查看/切换当前会话模型：持久化到 session/model，下一次请求用新模型。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: False)
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="test-model",
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    fake = CLIFakeLLM([_final("模型切换后的回复")])
+    seen_models: list[str] = []
+
+    def make_llm(turn_settings: Settings) -> Any:
+        seen_models.append(turn_settings.model)
+        return fake
+
+    monkeypatch.setattr(cli, "LLM", make_llm)
+    lines = iter(["/model", "/model alt-model", "/session", "hi", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "当前模型：test-model（来源：全局默认" in result.output
+    assert "会话模型已切换为：alt-model" in result.output
+    assert "模型：alt-model（会话指定；全局默认：test-model）" in result.output
+    assert "模型切换后的回复" in result.output
+    assert seen_models == ["alt-model"]
+
+    store = SessionStore(Path(os.environ["XSGENT_HOME"]) / "sessions")
+    summaries = store.list_sessions()
+    assert len(summaries) == 1
+    loaded = store.load(summaries[0].id)
+    assert loaded.model == "alt-model"
+    model_events = [e for e in _events(loaded.path) if e["type"] == "session/model"]
+    assert [e["model"] for e in model_events] == ["alt-model"]
+
+
+def test_cli_child_session_chat_sets_subagent_model(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """在子代理自己的聊天对话里用 /model 指定模型，覆盖并持久化到该子会话。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: False)
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="test-model",
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+
+    run_fake = CLIFakeLLM(
+        [
+            _tool_turn(_sub_call("c1", "子任务", "做")),
+            _final("子结果"),
+            _final("父完成"),
+        ]
+    )
+    monkeypatch.setattr(cli, "LLM", lambda _settings: run_fake)
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "任务"])
+    assert first.exit_code == 0, first.output
+
+    sessions_dir = Path(os.environ["XSGENT_HOME"]) / "sessions"
+    child_id = ""
+    for path in sessions_dir.glob("*.jsonl"):
+        meta = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+        if meta.get("parent_id"):
+            child_id = path.stem
+            break
+    assert child_id
+
+    chat_fake = CLIFakeLLM([_final("子会话继续完成")])
+    seen_models: list[str] = []
+
+    def make_chat_llm(turn_settings: Settings) -> Any:
+        seen_models.append(turn_settings.model)
+        return chat_fake
+
+    monkeypatch.setattr(cli, "LLM", make_chat_llm)
+    lines = iter(["/model child-chat-model", "继续", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+
+    second = CliRunner().invoke(
+        cli.main, ["chat", "--cwd", str(tmp_path), "--session", child_id]
+    )
+
+    assert second.exit_code == 0, second.output
+    assert "会话模型已切换为：child-chat-model" in second.output
+    assert "子会话继续完成" in second.output
+    assert seen_models == ["child-chat-model"]
+    store = SessionStore(sessions_dir)
+    child = store.load(child_id)
+    assert child.model == "child-chat-model"
+    assert any(
+        e["type"] == "session/model" and e["model"] == "child-chat-model"
+        for e in _events(child.path)
+    )

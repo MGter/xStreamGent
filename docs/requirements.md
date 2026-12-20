@@ -37,9 +37,10 @@
 | R-0021 | 2026-12-21 | 用 Textual 自建整屏 TUI 前端（流式输出不方便，想要类 GUI 的命令行交互），不引入 TUI-Chat / CliChat 等现成项目，保留行模式 | 已完成（T0–T2；T3 打磨未做） | [设计稿 0002](designs/0002-tui.md)、`src/xsgent/tui/{app,widgets,screens,renderer,formatting}.py`、`src/xsgent/cli.py`（`tui` 子命令、`_run_agent_turn` 的 `responders`、`_handle_slash_command` 改 async）、`src/xsgent/render.py`（`ChatRenderer` 协议、`tool_result_preview_parts`）、`tests/test_tui.py`（含 `/goal` 斜杠命令接入）；验证：261 passed / 8 skipped、ruff、pyright 0 errors；已合并 `master` |
 | R-0022 | 2026-12-21 | 调研各类 coding agent 的 `/goal`（长任务目标）机制是怎么做的（完成判定、续跑、预算、持久化、与压缩的关系） | 已完成（调研） | [调研报告](research/goal-mechanisms.md) |
 | R-0023 | 2026-12-21 | 设计并初步实现 xsgent 的长任务目标 `/goal`：独立评估器、自动续跑、轮数/token 预算/无工具回合/评估失败护栏、JSONL 持久化、`/goal` 命令与系统提示词注入（在独立 workspace 分支 `feat/goal` 开发） | 已完成（初步实现） | [设计稿 0003](designs/0003-goal.md)、`src/xsgent/agent/{goal,loop,session}.py`、`src/xsgent/{cli,config,prompt}.py`、`tests/test_goal.py`；验证：pytest、ruff、pyright |
-| R-0024 | 2026-12-21 | 调研各 coding agent 的任务状态显示（思考中、调用工具、spinner、计时器等），并按 grill 确认的 P1 范围实现行模式活动状态：阶段状态机、Rich Live 单行忙碌行、审批暂停并排除耗时、结束/取消耗时、阶段压缩与目标评估、手动 `/compact` 状态、`--no-status` / `XSGENT_STATUS=off` 开关（独立 worktree 分支 `feat/status`，未 push/merge） | 已完成（P1；P2 打磨未做） | [调研报告](research/activity-status.md)、[设计稿 0004](designs/0004-activity-status.md)、`src/xsgent/status.py`、`src/xsgent/{render,cli}.py`、`src/xsgent/agent/loop.py`、`src/xsgent/tui/renderer.py`、`tests/test_status.py`、`tests/test_{agent,render,cli,subagent}.py`；验证：291 passed / 8 skipped、ruff、pyright 0 errors |
+| R-0024 | 2026-12-21 | 调研各 coding agent 的任务状态显示（思考中、调用工具、spinner、计时器等），并按 grill 确认的 P1 范围实现行模式活动状态：阶段状态机、Rich Live 单行忙碌行、审批暂停并排除耗时、结束/取消耗时、阶段压缩与目标评估、手动 `/compact` 状态、`--no-status` / `XSGENT_STATUS=off` 开关（独立 worktree 分支 `feat/status`，未 push/merge） | 已完成（P1；P2 打磨未做） | [调研报告](research/activity-status.md)、[设计稿 0004](designs/0004-activity-status.md)、`src/xsgent/status.py`、`src/xsgent/{render,cli}.py`、`src/xsgent/agent/loop.py`、`src/xsgent/tui/renderer.py`、`tests/test_status.py`、`tests/test_{agent,render,cli,subagent}.py`；验证：299 passed / 8 skipped、ruff、pyright 0 errors |
 | R-0025 | 2026-12-21 | 分析子 Agent 与看板领取任务的实现方案（DSH Agent Teams/社区 taskboard、Claude Code、Codex、Antigravity 等），给出 xsgent 的分阶段落点（一次性子代理 → 工作区任务板 → 常驻 worker → worktree 隔离） | 已完成（调研与方案分析，未实现） | [调研报告](research/subagents-and-task-board.md) |
 | R-0026 | 2026-12-21 | 实现一次性子代理 S0：`subagent` 工具、独立子会话 JSONL 与元信息、权限快照、审批冒泡与来源标签、深度/并发/超时上限、同轮并发、审计事件与子代理用量汇总 | 已完成 | [决策 0014](decisions/0014-subagent-s0.md)、`src/xsgent/agent/{subagent,loop,session,approval}.py`、`src/xsgent/{prompt,config,cli}.py`、`tests/test_subagent.py`、`tests/test_agent.py`；验证：276 passed / 8 skipped、ruff、pyright |
+| R-0027 | 2026-12-21 | 子代理模型选择：`subagent` 参数表新增可选 `model` 显式指定子代理模型；新增会话级 `/model [模型名\|default]`（`session/model` 事件持久化），可在父会话或 resume 后的子代理聊天对话中指定该会话模型 | 已完成 | [决策 0015](decisions/0015-subagent-model-selection.md)、`src/xsgent/agent/{subagent,session,loop}.py`、`src/xsgent/{config,cli}.py`、`src/xsgent/tui/app.py`、`tests/test_subagent.py`；验证：284 passed / 8 skipped、ruff、pyright |
 
 ## 历史决策索引
 
@@ -57,4 +58,5 @@
 - [0012 上下文压缩（/compact 与自动压缩）](decisions/0012-context-compaction.md)
 - [0013 Windows ACL 受限令牌沙箱](decisions/0013-windows-acl-sandbox.md)
 - [0014 一次性子代理（S0）](decisions/0014-subagent-s0.md)
+- [0015 子代理模型选择与会话级 /model](decisions/0015-subagent-model-selection.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

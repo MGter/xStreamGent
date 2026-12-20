@@ -30,6 +30,8 @@ DEFAULT_MAX_SUBAGENT_DEPTH = 1
 DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
 # 子代理：单次执行超时（秒），超时后取消子会话
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
+# 模型名最大长度（会话内 `/model` 与子代理 `model` 参数共用）
+MAX_MODEL_NAME_LENGTH = 200
 # 聊天里的默认显示名称
 DEFAULT_AGENT_NAME = "xSgent"
 DEFAULT_USER_NAME = "user"
@@ -80,6 +82,18 @@ def normalize_display_name(value: str, field_name: str = "名称") -> str:
         raise ValueError(f"{field_name}不能为空")
     if len(cleaned) > MAX_NAME_LENGTH:
         raise ValueError(f"{field_name}不能超过 {MAX_NAME_LENGTH} 个字符")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{field_name}不能包含控制字符")
+    return cleaned
+
+
+def normalize_model_name(value: str, field_name: str = "模型名") -> str:
+    """去掉首尾空白并校验模型名：非空、不超长、不含控制字符。"""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name}不能为空")
+    if len(cleaned) > MAX_MODEL_NAME_LENGTH:
+        raise ValueError(f"{field_name}不能超过 {MAX_MODEL_NAME_LENGTH} 个字符")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"{field_name}不能包含控制字符")
     return cleaned

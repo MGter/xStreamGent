@@ -44,7 +44,13 @@ from xsgent.agent.subagent import (  # 一次性子代理：/tools 展示与提�
 )
 from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
 from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
-from xsgent.config import ConfigError, Settings, load_settings, xsgent_home  # 配置加载
+from xsgent.config import (  # 配置加载与模型名校验
+    ConfigError,
+    Settings,
+    load_settings,
+    normalize_model_name,
+    xsgent_home,
+)
 from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
 from xsgent.render import (  # 终端输出的角色化排版
     ChatRenderer,
@@ -69,13 +75,18 @@ async def _run_agent_turn(
     responders 为 None 时沿用终端逻辑（真 TTY 才挂 y/n 应答者）；
     传入序列时只用这些应答者（TUI 传自己的弹窗应答者）。
     """
-    llm = LLM(settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
-    # 配了 judge_model 时评估器单独用一个模型客户端；否则复用主模型客户端
+    # 会话显式指定了模型就用会话模型，否则用全局默认配置
+    model = session.model or settings.model
+    turn_settings = (
+        settings.model_copy(update={"model": model}) if model != settings.model else settings
+    )
+    llm = LLM(turn_settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
+    # 配了 judge_model 且与当前有效模型不同时，评估器单独用一个模型客户端；否则复用主客户端
     judge_llm: LLM | None = None
-    if settings.judge_model and settings.judge_model != settings.model:
-        judge_llm = LLM(settings.model_copy(update={"model": settings.judge_model}))
+    if settings.judge_model and settings.judge_model != model:
+        judge_llm = LLM(turn_settings.model_copy(update={"model": settings.judge_model}))
     printer.set_context(
-        model=settings.model, permission=session.permission.describe()
+        model=model, permission=session.permission.describe()
     )
     approval_responders: list[ApprovalResponder] = []
     if responders is None:
@@ -95,6 +106,10 @@ async def _run_agent_turn(
         max_subagent_depth=settings.max_subagent_depth,  # 子代理最大嵌套深度
         max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
         subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
+        model=model,  # 当前有效模型（子代理默认继承）
+        llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
+            turn_settings.model_copy(update={"model": child_model})
+        ),
         on_text=printer.text,  # 模型文本 → 直接打印
         on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
@@ -118,9 +133,12 @@ async def _run_agent_turn(
                 if title:
                     printer.info(f"会话标题：{title}")
         finally:
-            if judge_llm is not None:
-                await judge_llm.aclose()  # 单独的评估器客户端也要关闭
-            await llm.aclose()  # 关闭 HTTP 客户端，释放连接
+            try:
+                await agent.aclose()  # 关闭子代理切模型时由工厂创建的额外客户端
+            finally:
+                if judge_llm is not None:
+                    await judge_llm.aclose()  # 单独的评估器客户端也要关闭
+                await llm.aclose()  # 关闭 HTTP 客户端，释放连接
 
 
 async def _compact_session_turn(
@@ -130,7 +148,11 @@ async def _compact_session_turn(
     instruction: str,
 ) -> None:
     """手动 /compact：用一次模型调用把较早历史压成交接摘要。"""
-    llm = LLM(settings)
+    model = session.model or settings.model
+    turn_settings = (
+        settings.model_copy(update={"model": model}) if model != settings.model else settings
+    )
+    llm = LLM(turn_settings)
     renderer.start_status()
     renderer.status(StatusPhase.COMPACTING, "")
     succeeded = False
@@ -327,6 +349,7 @@ SLASH_COMMANDS = (
     "/tools",
     "/permission",
     "/name",
+    "/model",
     "/session",
     "/compact",
     "/goal",
@@ -579,6 +602,7 @@ async def _handle_slash_command(
         renderer.info(
             "命令：/tools 列出工具；/permission [预设] 查看或切换权限；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
+            "/model [模型名|default] 查看或设置当前会话模型；"
             "/session 查看当前会话；/compact [关注点] 把较早上下文压缩为摘要；"
             "/goal [条件|pause|resume|clear|budget <N>] 设置或管理长任务目标；"
             "/clear 开始新会话；/exit 退出。"
@@ -651,6 +675,48 @@ async def _handle_slash_command(
             )
         return session, True
 
+    if name == "/model":
+        current = session.model or settings.model
+        if not argument:
+            source = "会话指定" if session.model is not None else "全局默认"
+            renderer.info(
+                f"当前模型：{current}（来源：{source}；全局默认：{settings.model}）"
+            )
+            renderer.info(
+                "用法：/model <模型名> 为当前会话指定模型；"
+                "/model default 清除指定，回到全局默认。"
+            )
+            return session, True
+        if argument.lower() in ("default", "reset", "clear", "inherit"):
+            try:
+                changed = session.set_model(None)
+            except ValueError as exc:
+                renderer.info(str(exc))
+                return session, True
+        else:
+            try:
+                new_model = normalize_model_name(argument, "模型名")
+            except ValueError as exc:
+                renderer.info(str(exc))
+                return session, True
+            try:
+                changed = session.set_model(new_model)
+            except ValueError as exc:
+                renderer.info(str(exc))
+                return session, True
+        effective = session.model or settings.model
+        renderer.set_context(
+            model=effective, permission=session.permission.describe()
+        )
+        if changed:
+            suffix = (
+                f"（全局默认：{settings.model}）" if session.model is None else ""
+            )
+            renderer.info(f"会话模型已切换为：{effective}{suffix}")
+        else:
+            renderer.info(f"会话模型未变化：{effective}")
+        return session, True
+
     if name == "/tools":
         labels = {
             PermissionDecision.ALLOW: "允许",
@@ -706,7 +772,13 @@ async def _handle_slash_command(
                 f" / 合计 {format_count(session.subagent_usage.total_tokens)}"
             )
         renderer.info(f"创建时工作目录：{session.cwd}")
-        renderer.info(f"模型：{settings.model}")
+        effective_model = session.model or settings.model
+        if session.model is not None:
+            renderer.info(
+                f"模型：{effective_model}（会话指定；全局默认：{settings.model}）"
+            )
+        else:
+            renderer.info(f"模型：{effective_model}（全局默认）")
         renderer.info(
             f"用户名称：{session.user_name}；助手名称：{session.agent_name}"
         )
@@ -732,6 +804,8 @@ async def _handle_slash_command(
         new_session.set_names(  # 新会话继承当前名称
             user_name=session.user_name, agent_name=session.agent_name
         )
+        if session.model is not None:  # 新会话继承当前会话的模型指定
+            new_session.set_model(session.model)
         renderer.info(f"已开始新会话：{new_session.id}")
         return new_session, True
 
@@ -1051,7 +1125,10 @@ def run(
         agent_name=session.agent_name,
         status_enabled=_status_enabled(console, no_status),
     )
-    renderer.set_context(model=settings.model, permission=session.permission.describe())
+    renderer.set_context(
+        model=session.model or settings.model,
+        permission=session.permission.describe(),
+    )
     provider = select_sandbox_provider()
     _print_permission_warning(session.permission, renderer, provider)
     if resumed:

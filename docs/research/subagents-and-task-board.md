@@ -362,7 +362,10 @@ Plan（「审阅中间产物」而非盯每一步）。配额是硬约束：每�
 > 审批经 `ApprovalService.child` 共享应答者与分发锁并带 `[subagent-N]` 来源；
 > 树内共享 `SubagentManager`（默认深度 1、活跃 4 不排队、超时 600 秒）；同轮多个
 > `subagent` 调用 `asyncio.gather` 并发且结果保序；父会话记录 `subagent/started`、
-> `subagent/completed` 审计并把子用量累计到 `subagent_usage`。下文是最初的方案描述。
+> `subagent/completed` 审计并把子用量累计到 `subagent_usage`。后续补充了模型选择
+> （[决策 0015](../decisions/0015-subagent-model-selection.md)）：`subagent` 参数可选
+> `model`，以及任何会话（含子代理会话）可用 `/model <模型名>` 指定自己的模型。
+> 下文是最初的方案描述。
 
 - 新工具 `subagent`：`{description, prompt}`（后续再加 `name`、`background`、`fork`、`model`）。
   在子会话里跑一个 `Agent.run`，只把最终文本回传父会话作为工具结果；子代理的工具集不含
