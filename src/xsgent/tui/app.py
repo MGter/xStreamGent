@@ -193,7 +193,8 @@ class XsgentApp(App[None]):
         status = Text()
         status.append(f" {title}  ", style="bold")
         status.append(
-            f"· 模型 {self._settings.model}  · 权限 {session.permission.describe()}  "
+            f"· 模型 {session.model or self._settings.model}  "
+            f"· 权限 {session.permission.describe()}  "
             f"· 沙箱 {_sandbox_backend_text(self._provider)}  "
             f"· 用量 {format_count(session.usage.total_tokens)}",
             style="dim",
