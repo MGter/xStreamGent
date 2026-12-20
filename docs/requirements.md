@@ -35,6 +35,7 @@
 | R-0018 | 2026-12-21 | 做 Windows 平台适配并测试通过：cmd.exe shell、超时 taskkill 杀进程树、OEM 编码回退、非 Linux fail-closed 提示、目录读取报错统一、测试平台化与文档记录 | 已完成 | [决策 0011](decisions/0011-windows-adaptation.md)、`src/xsgent/agent/{tools,sandbox_linux,sandbox_landlock_exec}.py`、`src/xsgent/{prompt,cli}.py`、`tests/test_{tools,sandbox,prompt}.py`、`README.md`；验证（Windows）：193 passed / 7 skipped、ruff、pyright 0 errors |
 | R-0020 | 2026-12-21 | 补 Windows 沙箱后端：受限令牌 + Low 完整性 + NTFS ACL + Job Object 限制写，工作区/临时目录可写、越界拒绝，测试并提交推送 | 已完成 | [决策 0013](decisions/0013-windows-acl-sandbox.md)、`src/xsgent/agent/{sandbox_windows,sandbox_windows_exec,sandbox_linux,tools,cli}.py`、`tests/test_sandbox_windows.py`、`README.md`；验证（Windows）：225 passed / 8 skipped、ruff、pyright 0 errors |
 | R-0021 | 2026-12-21 | 用 Textual 自建整屏 TUI 前端（流式输出不方便，想要类 GUI 的命令行交互），不引入 TUI-Chat / CliChat 等现成项目，保留行模式 | 设计中（未实现） | [设计稿 0002](designs/0002-tui.md) |
+| R-0022 | 2026-12-21 | 调研各类 coding agent 的 `/goal`（长任务目标）机制是怎么做的（完成判定、续跑、预算、持久化、与压缩的关系） | 已完成（调研） | [调研报告](research/goal-mechanisms.md) |
 
 ## 历史决策索引
 
