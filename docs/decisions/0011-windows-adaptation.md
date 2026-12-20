@@ -65,3 +65,10 @@
   终止（子进程延迟写文件未出现）；默认预设下 `run_command` 返回带平台原因的
   fail-closed 错误与升权提示。
 - POSIX 分支保持原逻辑；本机为 Windows，未重跑真实 Linux 沙箱集成测试。
+
+## 后续
+
+2026-12-21 补充了 [决策 0013](0013-windows-acl-sandbox.md)：Windows 不再只有
+fail-closed，新增受限令牌 + Low 完整性 + NTFS ACL + Job Object 的写隔离后端；
+本文第 4 条“非 Linux 平台返回 None / Windows 命令只能 fail-closed”的内容由 0013
+取代。

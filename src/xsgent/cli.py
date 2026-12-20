@@ -213,16 +213,16 @@ def _print_permission_warning(
     backend = provider.describe() if provider is not None else None
     if backend is None:
         renderer.warning(
-            "沙箱后端不可用（仅 Linux 支持 bwrap/Landlock；Windows/macOS 暂无沙箱）："
+            "沙箱后端不可用（Linux bwrap/Landlock、Windows ACL 探测失败）："
             "受约束模式下的命令会 fail-closed，拒绝执行；"
-            "可在 WSL 中运行，或在单次调用中申请 danger-full-access 升权。"
+            "可在单次调用中申请 danger-full-access 升权。"
         )
         return
     renderer.info(f"沙箱后端：{backend.label}")
     if backend.enforcement != "full":
         renderer.warning(
             f"沙箱后端 {backend.label} 只能部分强制执行："
-            "旧 ABI 缺少 REFER/TRUNCATE 等写限制。"
+            "硬链接别名、共享可写目录等边界可能绕过写限制。"
         )
 
 

@@ -286,20 +286,25 @@ _cached_provider: SandboxProvider | None = None
 
 
 def select_sandbox_provider() -> SandboxProvider | None:
-    """探测并缓存后端：bwrap 优先，其次 Landlock；都不可用返回 None。
+    """探测并缓存后端。
 
-    非 Linux 平台（Windows / macOS）暂无可用的 OS 沙箱实现，直接返回 None，
-    由调用方 fail-closed 并提示升权或改用 WSL。
+    Linux 上 bwrap 优先、其次 Landlock；Windows 上返回受限令牌后端
+    （``sandbox_windows``）；其他平台（macOS 等）暂无可用的 OS 沙箱实现，返回 None。
     """
     global _probe_ready, _cached_provider
     if not _probe_ready:
-        if sys.platform != "linux":
-            _cached_provider = None
-        elif probe_bwrap():
-            _cached_provider = BwrapProvider()
+        if sys.platform == "linux":
+            if probe_bwrap():
+                _cached_provider = BwrapProvider()
+            else:
+                abi = probe_landlock()
+                _cached_provider = LandlockProvider(abi) if abi is not None else None
+        elif sys.platform == "win32":
+            from xsgent.agent.sandbox_windows import select_windows_provider
+
+            _cached_provider = select_windows_provider()
         else:
-            abi = probe_landlock()
-            _cached_provider = LandlockProvider(abi) if abi is not None else None
+            _cached_provider = None
         _probe_ready = True
     return _cached_provider
 

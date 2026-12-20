@@ -147,8 +147,10 @@ def test_probe_selection_order_and_cache(monkeypatch: Any) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "linux", reason="Linux 上由后端探测决定")
-def test_non_linux_has_no_sandbox_provider() -> None:
-    """Windows/macOS 暂无 OS 沙箱后端，选择结果为 None。"""
+def test_non_linux_platform_without_backend_returns_none(monkeypatch: Any) -> None:
+    """既不是 Linux 也不是 Windows 的平台（如 macOS）暂无沙箱后端。"""
+    if sys.platform == "win32":
+        pytest.skip("Windows 已有受限令牌后端")
     reset_sandbox_probe_cache()
     try:
         assert select_sandbox_provider() is None

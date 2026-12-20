@@ -13,8 +13,8 @@
 - 升权参数由 Agent 循环校验并审批，工具层只消费最终的策略。
 
 跨平台说明：POSIX 用 ``bash -c`` 与进程组杀命令；Windows 用 ``cmd.exe /c`` 与
-``taskkill /T`` 杀进程树，目前只有 Linux 具备 OS 沙箱后端，Windows 上受约束命令
-fail-closed，需升权到 ``danger-full-access`` 才会直接执行。
+``taskkill /T`` 杀进程树，沙箱后端为受限令牌 + Low 完整性 + NTFS ACL + Job Object
+（仅限制写，读与网络不隔离，enforcement 为 partial）。
 """
 
 from __future__ import annotations
@@ -325,6 +325,21 @@ async def _spawn_command(
     return await asyncio.create_subprocess_exec(*argv, **common)
 
 
+def _restore_windows_labels(context: ToolContext) -> None:
+    """helper 被超时强杀后，父进程尽力把 Windows 可写根的 Low 标签恢复为 Medium。"""
+    policy = context.effective_policy
+    if policy.mode is not SandboxMode.WORKSPACE_WRITE:
+        return
+    try:
+        from xsgent.agent.sandbox_windows_exec import restore_labels
+    except ImportError:
+        return
+    roots = [policy.workspace_root.resolve()]
+    with contextlib.suppress(SandboxUnavailable):
+        roots.extend(validated_additional_writable_roots(policy))
+    restore_labels(roots)
+
+
 async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
     """run_command 工具的实现：沙箱包装、超时杀进程树、输出分类。"""
     policy = context.effective_policy
@@ -333,14 +348,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
         provider = context.provider
         if provider is None:
-            reason = (
-                "当前平台没有可用的沙箱后端（仅 Linux 支持 bwrap/Landlock）"
-                if IS_WINDOWS
-                else "没有可用的沙箱后端（bwrap/Landlock）"
-            )
             raise ToolError(
                 f"[sandbox: unavailable under {policy.mode.value}] "
-                f"{reason}，命令未执行。"
+                "没有可用的沙箱后端（bwrap/Landlock/Windows ACL），命令未执行。"
                 + escalation_hint(policy.mode, tool_name="run_command")
             )
         try:
@@ -363,6 +373,8 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     except TimeoutError as exc:
         await _terminate_process_tree(proc)
         await proc.wait()  # 回收子进程，避免留下僵尸进程
+        if IS_WINDOWS and context.provider is not None:
+            _restore_windows_labels(context)
         raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止") from exc
 
     stdout = _decode(raw_stdout)
@@ -371,7 +383,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     returncode = proc.returncode if proc.returncode is not None else 1
 
     if returncode != 0 and confined is not None:
-        failure = classify_failure(confined, returncode, stderr)
+        # Windows 的 cmd 会把重定向失败等拒绝信息打到 stdout，分类时合并两路输出
+        detail_text = output if IS_WINDOWS else stderr
+        failure = classify_failure(confined, returncode, detail_text)
         if failure is ConfinedFailure.RUNNER_FAILURE:
             detail = stderr.strip() or f"退出码 {returncode}"
             raise ToolError(f"沙箱启动失败，命令未执行：{detail}")
@@ -553,9 +567,8 @@ def build_default_registry(
     if IS_WINDOWS:
         shell_label = "cmd.exe /c"
         sandbox_desc = (
-            "当前平台没有 OS 沙箱后端：workspace-write / read-only 下命令会 fail-closed，"
-            "需要提供 sandbox_permissions 与 justification 升权到 danger-full-access 后"
-            "才会在本机直接执行。"
+            "workspace-write 下可写工作区、额外可写根与私有临时目录，其他路径写入被拒绝；"
+            "read-only 下命令仍可执行但写入被拒绝（Windows ACL 沙箱，部分强制执行）。"
         )
     else:
         shell_label = "bash -c"

@@ -92,6 +92,7 @@
 - [x] 没有可用后端时 fail-closed；runner 失败与沙箱拒绝可区分
 - [x] 宿主可用的真实 Landlock 集成测试
 - [x] Windows 平台适配：`cmd.exe` 命令执行、`taskkill /T` 超时杀进程树、OEM 编码回退、非 Linux 平台明确的 fail-closed 提示
+- [x] Windows 沙箱后端：受限令牌（`WRITE_RESTRICTED`）+ Low 完整性 + NTFS ACL + Job Object，工作区/临时目录可写、越界写入与删除被拒绝
 
 **验收：** 工作区内写文件与 `bash -c 'echo x > inside'` 不询问即成功；写 `$HOME`
 被拒绝并返回统一标记；带理由升权获批后只成功一次；没有后端时受约束命令明确失败。
@@ -233,11 +234,12 @@ xsgent sessions                    # 按最近使用倒序列出会话
 `approval/asked` / `approval/decided` 审计事件（不进入模型上下文）。只有真正的终端
 才启用 y/n 应答者；非交互 stdin 没有审批通道。
 
-**沙箱行为：** 启动时按 `bwrap` → `Landlock` 顺序探测并在进程内缓存结果，启动信息和
-`/permission` 会显示当前后端与 enforcement（完整/部分强制执行）。`workspace-write`
-下工作区内的 `write_file` 和 `run_command` 写入不再逐次询问；`read-only` 下命令仍可
-执行（读取宿主文件不受沙箱限制），但所有文件写入由内核拒绝。没有可用后端时，受约束
-模式的命令 fail-closed，不会静默无隔离执行。
+**沙箱行为：** 启动时按平台探测并在进程内缓存结果（Linux 为 `bwrap` → `Landlock`，
+Windows 为受限令牌 ACL 后端），启动信息和 `/permission` 会显示当前后端与
+enforcement（完整/部分强制执行）。`workspace-write` 下工作区内的 `write_file` 和
+`run_command` 写入不再逐次询问；`read-only` 下命令仍可执行（读取宿主文件不受沙箱
+限制），但所有文件写入被沙箱拒绝。没有可用后端时，受约束模式的命令 fail-closed，
+不会静默无隔离执行。
 
 模型可同时提供 `sandbox_permissions` 与 `justification` 申请更宽的模式，只有获得
 `allowed-once` 才对这个当前调用生效；参数必须成对、理由非空，申请当前或更窄模式是
@@ -326,12 +328,24 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 
 - `run_command` 在 POSIX 上走 `bash -c`，在 Windows 上走 `%COMSPEC% /d /s /c`
   （默认 `cmd.exe`）；模型会从系统提示词和工具描述里得知当前 shell 方言。
-- Windows / macOS 暂无 OS 沙箱后端：`workspace-write` / `read-only` 下
-  `run_command` 会 fail-closed 拒绝执行，需要单次升权到 `danger-full-access` 才会在
-  本机直接执行；需要沙箱隔离时建议在 WSL 中运行。文件工具的路径限制与审批不受影响。
+- **Windows 沙箱后端（`windows-acl`，partial）**：每次命令由 helper 派生
+  `WRITE_RESTRICTED` 受限令牌、降为 Low 完整性，并用 NTFS ACL 只给工作区、额外可写根
+  和每次运行创建的私有临时目录授予 capability SID 写权限；所有写入和删除都要求同时
+  通过普通检查与 capability SID 检查，目录完整性标签在命令结束后恢复为 Medium。
+  命令进程放进 `KILL_ON_JOB_CLOSE` 的 Job Object，helper 退出或超时被杀时残留子进程
+  一并终止。
+  - `workspace-write`：工作区与 `%TEMP%\xsgent-sbx-*` 私有临时目录可写，越界写入和
+    删除返回 `command-write-denied` 标记；`read-only` 下命令可执行但所有写入被拒绝。
+  - 与 Linux 后端一样**只限制写**，不限制读取和网络；enforcement 为 `partial`：硬链接
+    别名、所有用户可写的 Low 标签目录等边界可能绕过。工作区会留下一个指向不存在
+    会话 SID 的持久 ACE（下次复用，避免反复遍历目录树）。
+  - 超时强杀或异常退出时可能残留 `%TEMP%\xsgent-sbx-*` 目录；正常结束会清理。
+- macOS 等其它平台暂无 OS 沙箱后端，受约束模式下 `run_command` fail-closed，需要
+  单次升权到 `danger-full-access`，或改用 WSL / Linux。
 - 超时命令在 Windows 上用 `taskkill /T /F` 终止整棵进程树；Windows 自带 Python 没有
   `readline` 模块，输入历史与斜杠命令补全会自动降级为不可用。
-- 设计记录见 [docs/decisions/0011-windows-adaptation.md](docs/decisions/0011-windows-adaptation.md)。
+- 设计记录见 [docs/decisions/0011-windows-adaptation.md](docs/decisions/0011-windows-adaptation.md)
+  与 [docs/decisions/0013-windows-acl-sandbox.md](docs/decisions/0013-windows-acl-sandbox.md)。
 
 ### 运行数据
 
@@ -439,8 +453,8 @@ uv run pyright                           # 类型检查
 - `read-only` 拒绝 `write_file`，命令仍可执行但写入被沙箱拒绝；`danger-full-access`
   跳过沙箱与审批并放开路径限制，仅用于信任环境。
 - 没有可用沙箱后端时，受约束模式的 `run_command` fail-closed；不会静默无隔离执行。
-  沙箱后端目前仅 Linux 提供（bwrap/Landlock），Windows/macOS 上默认预设的
-  `run_command` 会明确报错并提示升权或改用 WSL。
+  目前 Linux 提供 bwrap/Landlock，Windows 提供受限令牌 ACL 后端（partial）；macOS 等
+  其它平台默认预设的 `run_command` 会明确报错并提示升权或改用 WSL。
 - 命令带超时，输出有长度上限。
 - API key 只从环境变量或配置文件读取，不进仓库、不打印。
 - 会话文件可能包含敏感内容（包括 `approval/*` 里的命令片段），默认放在 `~/.xsgent/sessions/`，`sessions/` 已在 `.gitignore` 中。
