@@ -16,6 +16,7 @@ from textual.widget import Widget
 from textual.widgets import Markdown
 
 from xsgent.llm import TokenUsage, ToolCall
+from xsgent.status import StatusPhase
 from xsgent.tui.widgets import (
     AssistantMessage,
     SystemLine,
@@ -122,7 +123,18 @@ class TuiRenderer:
     def info(self, message: str, *, style: str = "dim") -> None:
         self._queue.put_nowait(("info", (message, style)))
 
-    def finish(self) -> None:
+    def start_status(self) -> None:
+        """行模式瞬态状态行的生命周期方法；TUI 状态栏后续接入。"""
+
+    def status(self, phase: StatusPhase, detail: str = "") -> None:
+        """TUI 暂不消费阶段事件；保留与 TerminalRenderer 相同的接口。"""
+
+    def stop_status(
+        self, *, completed: bool = True, show_elapsed: bool = True
+    ) -> None:
+        """行模式状态行的收尾方法；TUI 无瞬态行。"""
+
+    def finish(self, *, completed: bool = True) -> None:
         self._queue.put_nowait(("finish", None))
 
     # ---- 消费与渲染 -------------------------------------------------------

@@ -1038,3 +1038,27 @@ def test_chat_name_command_updates_prompt_and_session(
         event["type"] == "identity/agent" and event["name"] == "助手B"
         for event in events
     )
+
+
+def test_no_status_flag_controls_elapsed_footnote(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """--no-status 关闭耗时脚注；启用状态时正常完成的回合带耗时行。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "_status_enabled", lambda console, no_status: not no_status)
+
+    fake = FakeLLM([_final("你好")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    enabled = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "你好"]
+    )
+    assert enabled.exit_code == 0, enabled.output
+    assert "  · 耗时  " in enabled.output
+
+    fake_disabled = FakeLLM([_final("你好")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake_disabled)
+    disabled = CliRunner().invoke(
+        cli.main, ["run", "--no-status", "--cwd", str(tmp_path), "你好"]
+    )
+    assert disabled.exit_code == 0, disabled.output
+    assert "耗时" not in disabled.output

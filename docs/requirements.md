@@ -37,6 +37,7 @@
 | R-0021 | 2026-12-21 | 用 Textual 自建整屏 TUI 前端（流式输出不方便，想要类 GUI 的命令行交互），不引入 TUI-Chat / CliChat 等现成项目，保留行模式 | 已完成（T0–T2；T3 打磨未做） | [设计稿 0002](designs/0002-tui.md)、`src/xsgent/tui/{app,widgets,screens,renderer,formatting}.py`、`src/xsgent/cli.py`（`tui` 子命令、`_run_agent_turn` 的 `responders`、`_handle_slash_command` 改 async）、`src/xsgent/render.py`（`ChatRenderer` 协议、`tool_result_preview_parts`）、`tests/test_tui.py`（含 `/goal` 斜杠命令接入）；验证：261 passed / 8 skipped、ruff、pyright 0 errors；已合并 `master` |
 | R-0022 | 2026-12-21 | 调研各类 coding agent 的 `/goal`（长任务目标）机制是怎么做的（完成判定、续跑、预算、持久化、与压缩的关系） | 已完成（调研） | [调研报告](research/goal-mechanisms.md) |
 | R-0023 | 2026-12-21 | 设计并初步实现 xsgent 的长任务目标 `/goal`：独立评估器、自动续跑、轮数/token 预算/无工具回合/评估失败护栏、JSONL 持久化、`/goal` 命令与系统提示词注入（在独立 workspace 分支 `feat/goal` 开发） | 已完成（初步实现） | [设计稿 0003](designs/0003-goal.md)、`src/xsgent/agent/{goal,loop,session}.py`、`src/xsgent/{cli,config,prompt}.py`、`tests/test_goal.py`；验证：pytest、ruff、pyright |
+| R-0024 | 2026-12-21 | 调研各 coding agent 的任务状态显示（思考中、调用工具、spinner、计时器等），并按 grill 确认的 P1 范围实现行模式活动状态：阶段状态机、Rich Live 单行忙碌行、审批暂停并排除耗时、结束/取消耗时、阶段压缩与目标评估、手动 `/compact` 状态、`--no-status` / `XSGENT_STATUS=off` 开关（独立 worktree 分支 `feat/status`，未 push/merge） | 已完成（P1；P2 打磨未做） | [调研报告](research/activity-status.md)、[设计稿 0004](designs/0004-activity-status.md)、`src/xsgent/status.py`、`src/xsgent/{render,cli}.py`、`src/xsgent/agent/loop.py`、`src/xsgent/tui/renderer.py`、`tests/test_status.py`、`tests/test_{agent,render,cli}.py`；验证：276 passed / 8 skipped、ruff、pyright 0 errors |
 
 ## 历史决策索引
 

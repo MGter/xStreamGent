@@ -34,6 +34,7 @@ from xsgent.llm import (  # 流式事件与数据结构
     TurnComplete,
 )
 from xsgent.prompt import build_system_prompt  # 用于计算上下文预算
+from xsgent.status import StatusPhase  # 任务活动阶段
 
 
 class ScriptedLLM:
@@ -721,3 +722,71 @@ async def test_escalation_fields_follow_sandbox_mode_in_schema(tmp_path: Path) -
     assert "justification" in schema_dumps[0]
     assert "sandbox_permissions" not in schema_dumps[1]
     assert "justification" not in schema_dumps[1]
+
+
+async def test_status_events_follow_thinking_tool_and_responding(
+    tmp_path: Path,
+) -> None:
+    """状态回调按 思考中 → 调用工具 → 思考中 → 生成中 顺序触发，且相邻重复合并。"""
+    call = ToolCall(
+        id="c1",
+        name="read_file",
+        arguments=json.dumps({"path": "missing.txt"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="文件不存在。")])
+    session = _session(tmp_path)
+    events: list[tuple[StatusPhase, str]] = []
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+        on_status=lambda phase, detail: events.append((phase, detail)),
+    )
+
+    await agent.run(session, "读文件")
+
+    assert events == [
+        (StatusPhase.THINKING, ""),
+        (StatusPhase.TOOL_RUNNING, "read_file"),
+        (StatusPhase.THINKING, ""),
+        (StatusPhase.RESPONDING, ""),
+    ]
+
+
+async def test_status_events_include_approval_wait(tmp_path: Path) -> None:
+    """升权审批期间发出等待审批事件，允许后回到调用工具。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps(
+            {
+                "path": "ok.txt",
+                "content": "hi",
+                "sandbox_permissions": "danger-full-access",
+                "justification": "需要放宽权限验证审批状态",
+            }
+        ),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session = _session(tmp_path)
+    service, requests = _service(session, ApprovalOutcome.ALLOWED_ONCE)
+    events: list[tuple[StatusPhase, str]] = []
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=service,
+        on_status=lambda phase, detail: events.append((phase, detail)),
+    )
+
+    answer = await agent.run(session, "写文件")
+
+    assert answer == "写好了。"
+    assert len(requests) == 1
+    assert events == [
+        (StatusPhase.THINKING, ""),
+        (StatusPhase.TOOL_RUNNING, "write_file"),
+        (StatusPhase.AWAITING_APPROVAL, "write_file"),
+        (StatusPhase.TOOL_RUNNING, "write_file"),
+        (StatusPhase.THINKING, ""),
+        (StatusPhase.RESPONDING, ""),
+    ]

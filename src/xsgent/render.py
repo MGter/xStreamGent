@@ -11,15 +11,27 @@ rich 的 Text 输出，终端不支持颜色时会自动退化成纯文本标签
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from typing import Protocol
 
 from rich.console import Console
+from rich.live import Live
 from rich.markdown import Markdown
 from rich.text import Text
 
 from xsgent.agent.approval import format_tool_call
 from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME
 from xsgent.llm import TokenUsage, ToolCall
+from xsgent.status import (
+    StatusPhase,
+    StatusTracker,
+    format_elapsed,
+    format_status_line,
+    phase_label,
+    spinner_glyph,
+)
 
 # 工具结果默认只展开前 3 行；完整结果仍然回传给模型
 TOOL_RESULT_PREVIEW_LINES = 3
@@ -59,7 +71,128 @@ class ChatRenderer(Protocol):
 
     def info(self, message: str, *, style: str = "dim") -> None: ...
 
-    def finish(self) -> None: ...
+    def start_status(self) -> None: ...
+
+    def status(self, phase: StatusPhase, detail: str = "") -> None: ...
+
+    def stop_status(
+        self, *, completed: bool = True, show_elapsed: bool = True
+    ) -> None: ...
+
+    def finish(self, *, completed: bool = True) -> None: ...
+
+
+def default_status_enabled(console: Console) -> bool:
+    """状态行默认开关：真实终端且非 dumb / 未被 XSGENT_STATUS=off 关闭。"""
+    if not console.is_terminal:
+        return False
+    if os.environ.get("TERM", "").strip().lower() == "dumb":
+        return False
+    disabled = os.environ.get("XSGENT_STATUS", "").strip().lower()
+    return disabled not in {"off", "0", "false", "no"}
+
+
+def _supports_unicode_spinner(console: Console) -> bool:
+    """终端编码能表示 braille 字符时用 Unicode spinner，否则退化 ASCII。"""
+    encoding = getattr(console.file, "encoding", None) or getattr(
+        sys.stdout, "encoding", None
+    )
+    if not encoding:
+        return True
+    try:
+        "⠋".encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
+class StatusDisplay(Protocol):
+    """瞬态状态行的生命周期接口；非 TTY 或测试可注入空实现。"""
+
+    def start(self) -> None: ...
+
+    def pause(self) -> None: ...
+
+    def resume(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+
+class StatusLine:
+    """Rich 可渲染对象：每次刷新读取最新快照并现算耗时与 spinner 帧。"""
+
+    def __init__(self, tracker: StatusTracker, *, unicode: bool = True) -> None:
+        self._tracker = tracker
+        self._unicode = unicode
+
+    def __rich__(self) -> Text:
+        now = time.monotonic()
+        snapshot = self._tracker.snapshot(now)
+        frame = int(now * 10)  # 10Hz 刷新，正好每帧换一个 glyph
+        plain = format_status_line(snapshot, frame=frame, unicode=self._unicode)
+        if not plain:
+            return Text("")
+        label = phase_label(snapshot.phase, snapshot.detail)
+        prefix = f"{spinner_glyph(frame, unicode=self._unicode)} {label}"
+        rest = plain[len(prefix) :] if plain.startswith(prefix) else plain
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append(prefix, style="bold cyan")
+        line.append(rest, style="dim")
+        return line
+
+
+class TerminalStatusDisplay:
+    """行模式状态行：Rich Live 单行瞬态输出，审批时暂停、结束时清除。"""
+
+    def __init__(
+        self, console: Console, tracker: StatusTracker, *, enabled: bool
+    ) -> None:
+        self._console = console
+        self._tracker = tracker
+        self._enabled = enabled
+        self._unicode = _supports_unicode_spinner(console)
+        self._live: Live | None = None
+        self._paused = False
+
+    def start(self) -> None:
+        if not self._enabled:
+            return
+        self._paused = False
+        self._start_live()
+
+    def pause(self) -> None:
+        if not self._enabled:
+            return
+        self._paused = True
+        self._stop_live()
+
+    def resume(self) -> None:
+        if not self._enabled or not self._paused:
+            return
+        self._paused = False
+        self._start_live()
+
+    def stop(self) -> None:
+        self._paused = False
+        self._stop_live()
+
+    def _start_live(self) -> None:
+        if self._live is not None or not self._console.is_terminal:
+            return
+        live = Live(
+            StatusLine(self._tracker, unicode=self._unicode),
+            console=self._console,
+            transient=True,
+            refresh_per_second=10,
+            auto_refresh=True,
+        )
+        self._live = live
+        live.start(refresh=True)
+
+    def _stop_live(self) -> None:
+        live, self._live = self._live, None
+        if live is not None:
+            live.stop()
 
 
 def format_count(value: int) -> str:
@@ -170,6 +303,9 @@ class TerminalRenderer:
         *,
         user_name: str = DEFAULT_USER_NAME,
         agent_name: str = DEFAULT_AGENT_NAME,
+        status_enabled: bool | None = None,
+        status_display: StatusDisplay | None = None,
+        status_tracker: StatusTracker | None = None,
     ) -> None:
         self._console = console
         self.user_name = user_name
@@ -182,6 +318,23 @@ class TerminalRenderer:
         self._last_blank = False  # 上一行是否已经是空行，避免连续空行
         self._assistant_open = False  # 模型文本是否正在流式输出中
         self._text_buffer = ""  # 还没凑成完整 Markdown 块的模型文本
+        # ---- 任务活动状态 ----
+        self._status_enabled = (
+            default_status_enabled(console)
+            if status_enabled is None
+            else status_enabled
+        )
+        self._tracker = status_tracker if status_tracker is not None else StatusTracker()
+        self._status_display: StatusDisplay = (
+            status_display
+            if status_display is not None
+            else TerminalStatusDisplay(
+                console, self._tracker, enabled=self._status_enabled
+            )
+        )
+        self._status_running = False  # start_status 之后、stop_status 之前
+        self._status_paused = False  # 是否正因等待审批而暂停
+        self._last_elapsed: float | None = None  # 最近结束的回合主动耗时
 
     def set_names(self, *, user_name: str | None = None, agent_name: str | None = None) -> None:
         """更新聊天双方的显示名称。"""
@@ -230,6 +383,56 @@ class TerminalRenderer:
         if separate and self._section != section:
             self._blank_line()
         self._section = section
+
+    # ---- 任务活动状态 -----------------------------------------------------
+
+    def start_status(self) -> None:
+        """开始一轮任务的瞬态状态行（由 _run_agent_turn 在回合开始前调用）。"""
+        self._last_elapsed = None
+        self._status_running = True
+        self._status_paused = False
+        self._tracker.begin_turn()
+        self._status_display.start()
+
+    def status(self, phase: StatusPhase, detail: str = "") -> None:
+        """接收 Agent 阶段事件：更新快照；审批等待期间暂停状态行。"""
+        if not self._status_running:
+            return
+        self._tracker.enter(phase, detail)
+        if phase is StatusPhase.AWAITING_APPROVAL:
+            if not self._status_paused:
+                self._status_paused = True
+                self._status_display.pause()
+        elif self._status_paused:
+            self._status_paused = False
+            self._status_display.resume()
+
+    def stop_status(
+        self, *, completed: bool = True, show_elapsed: bool = True
+    ) -> None:
+        """收掉状态行并冻结耗时；成功结束时可选打印暗色耗时脚注。"""
+        if not self._status_running:
+            return
+        elapsed = self._tracker.finish()
+        self._last_elapsed = elapsed
+        self._status_running = False
+        self._status_paused = False
+        self._status_display.stop()
+        if show_elapsed and completed and self._status_enabled:
+            self._write(
+                Text(
+                    f"  · 耗时  {format_elapsed(elapsed, precise=True)}",
+                    style="dim",
+                )
+            )
+
+    def cancel_message(self, *, include_round: bool = True) -> str:
+        """取消时的提示；启用状态行且有本轮耗时时附上耗时。"""
+        base = "已取消本轮" if include_round else "已取消"
+        if self._status_enabled and self._last_elapsed is not None:
+            elapsed = format_elapsed(self._last_elapsed, precise=True)
+            return f"{base}（耗时 {elapsed}）。"
+        return f"{base}。"
 
     # ---- Markdown 缓冲 ----------------------------------------------------
 
@@ -394,9 +597,10 @@ class TerminalRenderer:
 
     # ---- 回合结束 ---------------------------------------------------------
 
-    def finish(self) -> None:
-        """结束本轮：把未收尾的 Markdown 渲染掉，收好行尾并留一个空行。"""
+    def finish(self, *, completed: bool = True) -> None:
+        """结束本轮：渲染残余 Markdown、收掉状态行并留一个空行。"""
         self._flush_markdown()
         self._assistant_open = False
         self._ensure_newline()
+        self.stop_status(completed=completed, show_elapsed=True)
         self._blank_line()

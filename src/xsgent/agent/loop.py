@@ -48,6 +48,7 @@ from xsgent.llm import (  # 模型客户端和流式事件类型
     TurnComplete,
 )
 from xsgent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
+from xsgent.status import StatusPhase  # 任务活动阶段（展示派生状态）
 
 # 文本增量回调：模型每输出一段文字就调用一次
 OnText = Callable[[str], None]
@@ -59,6 +60,8 @@ OnToolResult = Callable[[ToolCall, str], None]
 OnUsage = Callable[[TokenUsage, TokenUsage], None]
 # 通知回调：打印上下文裁剪等提示信息
 OnNotice = Callable[[str], None]
+# 状态回调：阶段变化或工具切换时通知展示层（detail 目前只放工具名）
+OnStatus = Callable[[StatusPhase, str], None]
 
 
 def _ignore_text(text: str) -> None:
@@ -79,6 +82,10 @@ def _ignore_usage(turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
 
 def _ignore_notice(message: str) -> None:
     """默认的通知回调：什么都不做。"""
+
+
+def _ignore_status(phase: StatusPhase, detail: str) -> None:
+    """默认的状态回调：什么都不做。"""
 
 
 class AgentError(RuntimeError):
@@ -210,6 +217,7 @@ class Agent:
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
         on_usage: OnUsage = _ignore_usage,  # Token 用量回调
         on_notice: OnNotice = _ignore_notice,  # 提示信息回调
+        on_status: OnStatus = _ignore_status,  # 阶段/工具状态回调
     ) -> None:
         # 开头的 * 表示后面的参数都必须按名字传（如 Agent(llm=..., registry=...)）
         self._llm = llm
@@ -228,6 +236,16 @@ class Agent:
         self._on_tool_result = on_tool_result
         self._on_usage = on_usage
         self._on_notice = on_notice
+        self._on_status = on_status
+        self._last_status: tuple[StatusPhase, str] | None = None
+
+    def _emit_status(self, phase: StatusPhase, detail: str = "") -> None:
+        """发状态事件；相邻重复的（阶段, detail）不重复通知。"""
+        key = (phase, detail)
+        if self._last_status == key:
+            return
+        self._last_status = key
+        self._on_status(phase, detail)
 
     async def run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。
@@ -236,12 +254,14 @@ class Agent:
         评估器判断目标是否达成；未达成且护栏允许时自动注入续跑消息进入下一轮。
         """
         prompt = question
+        self._last_status = None
         while True:
             text, tool_call_count = await self._run_round(session, prompt)
             goal = session.goal
             if goal is None or goal.status is not GoalStatus.ACTIVE:
                 return text
 
+            self._emit_status(StatusPhase.EVALUATING, "")
             try:
                 evaluation = await evaluate_goal(
                     self._judge_llm,
@@ -298,6 +318,7 @@ class Agent:
 
     async def _run_round(self, session: Session, question: str) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
+        self._emit_status(StatusPhase.THINKING, "")
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         sandbox_backend = (
             self._registry.provider.describe()
@@ -344,6 +365,7 @@ class Agent:
                         session, system_prompt, self._max_context_tokens
                     )
                 ):
+                    self._emit_status(StatusPhase.COMPACTING, "")
                     try:
                         compacted = await compact_session(
                             self._llm,
@@ -365,6 +387,9 @@ class Agent:
                                 f"（{compacted.summary_chars} 字符），"
                                 f"保留最近 {compacted.kept_messages} 条消息原文。"
                             )
+
+                # 压缩结束或无需压缩：下一轮模型请求前回到“思考中”
+                self._emit_status(StatusPhase.THINKING, "")
 
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
                 trimmed = build_request_messages(
@@ -410,6 +435,8 @@ class Agent:
                     session.append_message(
                         {"role": "tool", "tool_call_id": call.id, "content": result}
                     )
+                # 工具批次结束，下一轮模型请求前回到“思考中”
+                self._emit_status(StatusPhase.THINKING, "")
 
             # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
             raise AgentError(f"已达到最大轮数 {self._max_turns}，停止执行。")
@@ -423,9 +450,13 @@ class Agent:
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
         complete: TurnComplete | None = None  # 保存最终事件
+        responded = False  # 本轮首个可见文本到达时切到“生成中”
         # stream_turn 产出两种事件：文本增量、轮次完成
         async for event in self._llm.stream_turn(messages, tools=tools):
             if isinstance(event, TextDelta):  # 文本增量
+                if not responded:
+                    responded = True
+                    self._emit_status(StatusPhase.RESPONDING, "")
                 self._on_text(event.text)  # 交给回调立即打印
             elif isinstance(event, TurnComplete):  # 这一轮结束
                 complete = event
@@ -435,6 +466,7 @@ class Agent:
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
+        self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
         permission = session.permission
         mode = permission.sandbox
         try:
@@ -452,10 +484,12 @@ class Agent:
                 display_reason=escalation.justification,
                 requested_mode=escalation.target,
             )
+            self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
             outcome = await self._approval.request(request)
             if outcome is not ApprovalOutcome.ALLOWED_ONCE:
                 return approval_denied_message(call.name, outcome)
             mode = escalation.target
+            self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
 
         try:
             policy = SandboxExecutionPolicy(

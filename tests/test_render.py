@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 from io import StringIO
+from typing import Any
 
 from rich.console import Console
 
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.render import (
+    StatusLine,
     TerminalRenderer,
+    TerminalStatusDisplay,
+    default_status_enabled,
     format_count,
     format_tool_result_preview,
 )
+from xsgent.status import StatusPhase, StatusTracker
 
 
 def _renderer(
@@ -199,3 +204,184 @@ def test_custom_names_are_used_in_labels() -> None:
     renderer.set_names(user_name="新用户", agent_name="新助手")
     renderer.user("换名字了")
     assert "新用户 › 换名字了" in stream.getvalue()
+
+
+class _FakeClock:
+    """可手动推进的假时钟。"""
+
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+    def advance(self, seconds: float) -> None:
+        self.value += seconds
+
+
+class _RecordingDisplay:
+    """记录生命周期调用顺序的假状态行显示。"""
+
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def start(self) -> None:
+        self.events.append("start")
+
+    def pause(self) -> None:
+        self.events.append("pause")
+
+    def resume(self) -> None:
+        self.events.append("resume")
+
+    def stop(self) -> None:
+        self.events.append("stop")
+
+
+def _status_renderer(
+    *, enabled: bool = True
+) -> tuple[TerminalRenderer, StringIO, _RecordingDisplay, _FakeClock]:
+    """造一个注入假状态显示与假时钟的渲染器，便于断言耗时与暂停顺序。"""
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        width=120,
+        markup=False,
+        highlight=False,
+        soft_wrap=True,
+        force_terminal=False,
+        color_system=None,
+    )
+    display = _RecordingDisplay()
+    clock = _FakeClock()
+    renderer = TerminalRenderer(
+        console,
+        status_enabled=enabled,
+        status_display=display,
+        status_tracker=StatusTracker(now=clock),
+    )
+    return renderer, stream, display, clock
+
+
+def test_status_lifecycle_pauses_during_approval() -> None:
+    """审批等待开始暂停状态行，离开审批后恢复，回合结束收尾。"""
+    renderer, _stream, display, _clock = _status_renderer()
+    renderer.start_status()
+    renderer.status(StatusPhase.THINKING)
+    renderer.status(StatusPhase.TOOL_RUNNING, "write_file")
+    renderer.status(StatusPhase.AWAITING_APPROVAL, "write_file")
+    renderer.status(StatusPhase.TOOL_RUNNING, "write_file")
+    renderer.finish(completed=True)
+
+    assert display.events == ["start", "pause", "resume", "stop"]
+
+
+def test_finish_prints_elapsed_footnote_only_for_completed_tty_turn() -> None:
+    """启用状态行且正常完成时，finish 打印独立耗时行；非 TTY 不打印。"""
+    renderer, stream, _display, clock = _status_renderer()
+    renderer.start_status()
+    renderer.status(StatusPhase.THINKING)
+    clock.advance(4.2)
+    renderer.finish(completed=True)
+    assert stream.getvalue().endswith("  · 耗时  4.2s\n\n")
+    assert renderer.cancel_message() == "已取消本轮（耗时 4.2s）。"
+
+    # 默认非终端渲染器：即使调用了 start_status，也不输出耗时
+    plain_renderer, plain_stream = _renderer()
+    plain_renderer.start_status()
+    plain_renderer.finish(completed=True)
+    assert plain_stream.getvalue() == ""
+    assert plain_renderer.cancel_message() == "已取消本轮。"
+
+
+def test_cancel_and_error_do_not_print_elapsed_footnote() -> None:
+    """取消或出错时 finish 不打印耗时行；取消提示可单独附上耗时。"""
+    renderer, stream, _display, clock = _status_renderer()
+    renderer.start_status()
+    clock.advance(12.3)
+    renderer.finish(completed=False)
+
+    output = stream.getvalue()
+    assert "耗时" not in output
+    assert renderer.cancel_message() == "已取消本轮（耗时 12.3s）。"
+    assert renderer.cancel_message(include_round=False) == "已取消（耗时 12.3s）。"
+
+
+def test_manual_compact_can_stop_status_and_print_elapsed() -> None:
+    """手动压缩复用状态行：先打印结果信息，再收掉状态行并附耗时。"""
+    renderer, stream, display, clock = _status_renderer()
+    renderer.start_status()
+    renderer.status(StatusPhase.COMPACTING)
+    renderer.info("已压缩上下文：2 条消息 → 摘要")
+    clock.advance(2.5)
+    renderer.stop_status(completed=True)
+
+    output = stream.getvalue()
+    assert "已压缩上下文：2 条消息 → 摘要\n" in output
+    assert "  · 耗时  2.5s\n" in output
+    assert display.events == ["start", "stop"]
+
+
+def test_status_line_renders_rich_text() -> None:
+    """StatusLine 渲染为不换行的 Text，spinner 与阶段词加粗青色。"""
+    tracker = StatusTracker()
+    tracker.begin_turn()
+    line = StatusLine(tracker, unicode=False).__rich__()
+
+    assert line.plain[0] in "|/-\\"
+    assert "思考中" in line.plain
+    assert "本轮" in line.plain
+    assert "Ctrl-C 取消" in line.plain
+    assert line.no_wrap is True
+    assert line.spans[0].style == "bold cyan"
+
+
+def test_default_status_enabled_requires_terminal_and_respects_env(
+    monkeypatch: Any,
+) -> None:
+    """状态行只默认在真实终端开启，并尊重 XSGENT_STATUS 与 TERM=dumb。"""
+    monkeypatch.delenv("XSGENT_STATUS", raising=False)
+    monkeypatch.delenv("TERM", raising=False)
+    tty = Console(file=StringIO(), force_terminal=True, width=80)
+    assert default_status_enabled(tty) is True
+
+    monkeypatch.setenv("XSGENT_STATUS", "off")
+    assert default_status_enabled(tty) is False
+    monkeypatch.delenv("XSGENT_STATUS")
+
+    monkeypatch.setenv("TERM", "dumb")
+    assert default_status_enabled(tty) is False
+    monkeypatch.delenv("TERM")
+
+    plain = Console(file=StringIO(), force_terminal=False)
+    assert default_status_enabled(plain) is False
+
+
+def test_terminal_status_display_disabled_writes_nothing() -> None:
+    """关闭状态行时不写任何字符；终端 Live 生命周期可正常启停。"""
+    stream = StringIO()
+    console = Console(file=stream, force_terminal=False, width=80)
+    tracker = StatusTracker()
+    tracker.begin_turn()
+    display = TerminalStatusDisplay(console, tracker, enabled=False)
+    display.start()
+    display.pause()
+    display.resume()
+    display.stop()
+    assert stream.getvalue() == ""
+
+    tty_stream = StringIO()
+    tty_console = Console(
+        file=tty_stream,
+        force_terminal=True,
+        width=80,
+        color_system=None,
+        _environ={"TERM": "xterm-256color"},
+    )
+    live_display = TerminalStatusDisplay(tty_console, tracker, enabled=True)
+    live_display.start()
+    tty_console.print("正文")
+    live_display.stop()
+    output = tty_stream.getvalue()
+    assert "正文" in output
+    assert "思考中" in output

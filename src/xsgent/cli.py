@@ -42,7 +42,13 @@ from xsgent.agent.title import ensure_session_title  # 首次对话后生成会�
 from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
 from xsgent.config import ConfigError, Settings, load_settings, xsgent_home  # 配置加载
 from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
-from xsgent.render import ChatRenderer, TerminalRenderer, format_count  # 终端输出的角色化排版
+from xsgent.render import (  # 终端输出的角色化排版
+    ChatRenderer,
+    TerminalRenderer,
+    default_status_enabled,
+    format_count,
+)
+from xsgent.status import StatusPhase  # 任务活动阶段
 
 
 async def _run_agent_turn(
@@ -87,13 +93,15 @@ async def _run_agent_turn(
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
         on_usage=printer.usage,  # Token 用量 → 打印本次/累计
         on_notice=printer.notice,  # 上下文裁剪等提示
+        on_status=printer.status,  # 阶段/工具状态 → 瞬态状态行
     )
     completed = False
+    printer.start_status()  # 开始本轮状态行与计时
     try:
         await agent.run(session, question)  # 跑完整的多轮循环
         completed = True
     finally:
-        printer.finish()  # 出错或被取消时也把行尾收好
+        printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
         try:
             if completed and session.title is None:
                 try:
@@ -116,35 +124,42 @@ async def _compact_session_turn(
 ) -> None:
     """手动 /compact：用一次模型调用把较早历史压成交接摘要。"""
     llm = LLM(settings)
+    renderer.start_status()
+    renderer.status(StatusPhase.COMPACTING, "")
+    succeeded = False
     try:
         try:
-            result = await compact_session(
-                llm,
-                session,
-                max_context_tokens=settings.max_context_tokens,
-                keep_tokens=settings.compact_keep_tokens,
-                trigger="manual",
-                instruction=instruction or None,
-                force=True,
-            )
-        except (CompactionError, ValueError) as exc:
-            renderer.error(f"压缩失败：{exc}")
-            return
-        if result is None:
-            renderer.info("没有可压缩的对话历史。")
-            return
-        focus = f"（关注点：{instruction.strip()}）" if instruction.strip() else ""
-        renderer.info(
-            f"已压缩上下文：{result.summarized_messages} 条消息 → 摘要"
-            f"（{result.summary_chars} 字符），保留最近 {result.kept_messages} 条消息原文。"
-            f"{focus}"
-        )
-        if result.usage is not None:
+            try:
+                result = await compact_session(
+                    llm,
+                    session,
+                    max_context_tokens=settings.max_context_tokens,
+                    keep_tokens=settings.compact_keep_tokens,
+                    trigger="manual",
+                    instruction=instruction or None,
+                    force=True,
+                )
+            except (CompactionError, ValueError) as exc:
+                renderer.error(f"压缩失败：{exc}")
+                return
+            if result is None:
+                renderer.info("没有可压缩的对话历史。")
+                return
+            focus = f"（关注点：{instruction.strip()}）" if instruction.strip() else ""
             renderer.info(
-                f"压缩用量：输入 {format_count(result.usage.prompt_tokens)} / "
-                f"输出 {format_count(result.usage.completion_tokens)} / "
-                f"合计 {format_count(result.usage.total_tokens)}"
+                f"已压缩上下文：{result.summarized_messages} 条消息 → 摘要"
+                f"（{result.summary_chars} 字符），保留最近 {result.kept_messages} 条消息原文。"
+                f"{focus}"
             )
+            if result.usage is not None:
+                renderer.info(
+                    f"压缩用量：输入 {format_count(result.usage.prompt_tokens)} / "
+                    f"输出 {format_count(result.usage.completion_tokens)} / "
+                    f"合计 {format_count(result.usage.total_tokens)}"
+                )
+            succeeded = True
+        finally:
+            renderer.stop_status(completed=succeeded, show_elapsed=succeeded)
     finally:
         await llm.aclose()
 
@@ -780,7 +795,7 @@ def _chat_loop(
             except AgentError as exc:  # 达到最大轮数等循环错误
                 renderer.error(f"错误：{exc}")
             except KeyboardInterrupt:  # 本轮执行中按 Ctrl-C：取消本轮，回到输入提示
-                renderer.info("已取消本轮。", style="yellow")
+                renderer.info(renderer.cancel_message(), style="yellow")
     finally:
         _save_input_history(readline_module)  # /exit、Ctrl-D、异常退出都保存历史
 
@@ -793,10 +808,14 @@ def _start_chat(
     console: Console,
     *,
     resumed: bool,
+    status_enabled: bool,
 ) -> None:
     """打印会话信息并进入交互循环；chat / resume 共用。"""
     renderer = TerminalRenderer(
-        console, user_name=session.user_name, agent_name=session.agent_name
+        console,
+        user_name=session.user_name,
+        agent_name=session.agent_name,
+        status_enabled=status_enabled,
     )
     provider = select_sandbox_provider()
     _print_permission_warning(session.permission, renderer, provider)
@@ -805,8 +824,24 @@ def _start_chat(
     _chat_loop(settings, cwd, store, session, renderer, provider)
 
 
+def _status_enabled(console: Console, no_status: bool) -> bool:
+    """CLI 的状态行开关：--no-status 优先，其余按终端能力判断。"""
+    if no_status:
+        return False
+    return default_status_enabled(console)
+
+
 def _common_options(func: Any) -> Any:
     """给子命令加上公共的 --cwd / --permission / 名称选项。"""
+    func = click.option(
+        "--no-status",
+        is_flag=True,
+        default=False,
+        help=(
+            "关闭任务运行状态行与耗时脚注（仅行模式 TTY 生效；"
+            "也可设 XSGENT_STATUS=off）。"
+        ),
+    )(func)
     func = click.option(
         "--agent-name",
         default=None,
@@ -886,6 +921,7 @@ def chat(
     session_id: str | None,
     resume_id: str | None,
     continue_latest: bool,
+    no_status: bool,
 ) -> None:
     """进入交互对话模式；不带会话选项时新建会话。"""
     settings = _load_settings()
@@ -907,7 +943,15 @@ def chat(
         user_name=user_name,
         agent_name=agent_name,
     )
-    _start_chat(settings, cwd, store, session, console, resumed=resumed)
+    _start_chat(
+        settings,
+        cwd,
+        store,
+        session,
+        console,
+        resumed=resumed,
+        status_enabled=_status_enabled(console, no_status),
+    )
 
 
 @main.command()
@@ -919,6 +963,7 @@ def resume(
     user_name: str | None,
     agent_name: str | None,
     session_id: str,
+    no_status: bool,
 ) -> None:
     """恢复指定会话并进入交互模式。"""
     settings = _load_settings()
@@ -933,7 +978,15 @@ def resume(
         user_name=user_name,
         agent_name=agent_name,
     )
-    _start_chat(settings, cwd, store, session, console, resumed=True)
+    _start_chat(
+        settings,
+        cwd,
+        store,
+        session,
+        console,
+        resumed=True,
+        status_enabled=_status_enabled(console, no_status),
+    )
 
 
 @main.command()
@@ -949,6 +1002,7 @@ def run(
     session_id: str | None,
     resume_id: str | None,
     continue_latest: bool,
+    no_status: bool,
 ) -> None:
     """单次提问，流式输出后退出。"""
     settings = _load_settings()
@@ -975,7 +1029,10 @@ def run(
         agent_name=agent_name,
     )
     renderer = TerminalRenderer(
-        console, user_name=session.user_name, agent_name=session.agent_name
+        console,
+        user_name=session.user_name,
+        agent_name=session.agent_name,
+        status_enabled=_status_enabled(console, no_status),
     )
     renderer.set_context(model=settings.model, permission=session.permission.describe())
     provider = select_sandbox_provider()
@@ -998,7 +1055,7 @@ def run(
     except AgentError as exc:  # 达到最大轮数、响应异常等
         raise click.ClickException(str(exc)) from exc
     except KeyboardInterrupt:  # 用户按了 Ctrl-C（终端发出 SIGINT 信号）
-        renderer.info("已取消。", style="yellow")
+        renderer.info(renderer.cancel_message(include_round=False), style="yellow")
         sys.exit(130)  # 130 是“被 SIGINT 终止”的惯例退出码
 
     # 打印会话 id，方便之后用 resume / --session 继续
@@ -1016,8 +1073,10 @@ def tui(
     session_id: str | None,
     resume_id: str | None,
     continue_latest: bool,
+    no_status: bool,
 ) -> None:
     """进入全屏文本界面（Textual TUI）；不带会话选项时新建会话。"""
+    del no_status  # TUI 有独立状态栏，此开关只影响行模式
     from xsgent.tui.app import XsgentApp  # 惰性导入：不让其他子命令背负 TUI 依赖
 
     settings = _load_settings()
