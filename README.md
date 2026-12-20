@@ -72,7 +72,7 @@
 ### M2 日常可用的 CLI
 
 - [x] 交互模式：`gent chat`，多轮对话
-- [x] 斜杠命令：`/tools`、`/clear`、`/session`、`/exit`（另外提供 `/help`）
+- [x] 斜杠命令：`/tools`、`/clear`、`/session`、`/exit`（另外提供 `/help`、`/permission`）
 - [x] 会话持久化到本地（JSONL），支持恢复
 - [x] 打印每轮/累计 Token 用量
 - [x] 工具输出截断策略；上下文过长时的处理方案
@@ -135,7 +135,8 @@ Session store (JSONL)
 | `cli.py` | 参数解析、交互循环、终端渲染 |
 | `agent/loop.py` | 主循环、消息拼装、轮数控制 |
 | `agent/tools.py` | 工具注册、schema、执行 |
-| `agent/approval.py` | 审批策略与交互 |
+| `agent/permissions.py` | 沙箱/审批两条轴与预设 |
+| `agent/approval.py` | 审批服务、应答者链与终端交互 |
 | `agent/session.py` | 会话读写与恢复 |
 | `llm.py` | 模型接口、流式解析、重试 |
 | `config.py` | 配置与凭据 |
@@ -178,28 +179,38 @@ gent sessions                    # 按最近使用倒序列出会话
 ```
 
 公共选项：`--cwd <path>` 指定工作目录；`--permission <name>` 指定权限预设
-（`read-only` / `workspace-write` / `danger-full-access`）。
+（`read-only` / `workspace-write` / `danger-full-access`）。未指定时新会话用
+`workspace-write`，恢复会话沿用会话里保存的权限状态；显式指定会切换并写入会话日志。
 
 ## 权限预设
 
-参考 DSH 的思路（沙箱范围 + 审批策略打包成预设），当前提供三档：
+参考 DSH 的思路，权限拆成 `sandbox`（文件写范围）和 `approval`（`ask` / `never`）
+两条轴，再打包成三档预设：
 
-| 预设 | read_file | write_file | run_command | 文件路径范围 |
-|---|---|---|---|---|
-| `read-only` | 允许 | 拒绝（不询问） | 拒绝（不询问） | 限制在 `--cwd` |
-| `workspace-write`（默认） | 允许 | 每次询问 | 每次询问 | 限制在 `--cwd` |
-| `danger-full-access` | 允许 | 允许 | 允许 | 不限制 |
+| 预设 | sandbox | approval | 阶段 1 下的实际行为 |
+|---|---|---|---|
+| `read-only` | `read-only` | `ask` | 写文件和执行命令直接拒绝，不询问 |
+| `workspace-write`（默认） | `workspace-write` | `ask` | 写文件/执行命令每次询问，文件路径限制在 `--cwd` |
+| `danger-full-access` | `danger-full-access` | `never` | 跳过审批并放开路径限制 |
 
-拒绝某次工具调用时，返回给模型的是“当前权限模式不允许”，而不是“用户拒绝”。
-只有 `ask` 流程会进入终端 y/n 审批；审批结果只对这一次调用有效（allowed-once）。
+权限状态保存在会话日志中（`sandbox/mode`、`approval/policy`，另记
+`permission/preset` 审计），恢复会话时可重放；`custom` 表示两条轴的组合不匹配任何
+内置预设。`gent chat` 里用 `/permission` 查看，`/permission <preset>` 切换。
+
+审批结果封闭为 `allowed-once` / `rejected` / `cancelled` / `unavailable`，只有
+`allowed-once` 继续执行；`approval=never` 不询问任何应答者，直接返回 `rejected`；
+没有可用审批通道时 fail-closed 为 `unavailable`。每次审批按 `request_id` 写入成对的
+`approval/asked` / `approval/decided` 审计事件（不进入模型上下文）。只有真正的终端
+才启用 y/n 应答者；非交互 stdin 没有审批通道。
 
 **注意：** `read-only` 下为了让 shell 无法绕过只读限制，`run_command` 也一并禁用；
 要让 `workspace-write` 对 shell 真正生效，需要操作系统级沙箱（bwrap/Landlock 等），
-目前 `run_command` 的边界靠审批而不是沙箱。`danger-full-access` 仅用于信任环境。
+阶段 1 只完成权限状态与审批语义，`run_command` 的边界仍靠审批而不是沙箱。
+`danger-full-access` 仅用于信任环境。
 
 下一步“沙箱先行 + 升权审批”的设计见
 [docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)
-（设计稿已按 M2 现状定稿，未实现）。
+（阶段 1 已实现，阶段 2 Linux 沙箱与升权待实现）。
 
 ## 配置
 
@@ -241,9 +252,11 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   `gent chat --session <id>` 的快捷写法。
 - `gent sessions`：列出会话 id、消息数、创建时间与工作目录，按最近使用时间倒序。
 - 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
-  `/clear` 新建会话，`/exit` 退出，`/help` 列出命令。
+  `/permission [预设]` 查看或切换权限，`/clear` 新建会话（继承当前权限），
+  `/exit` 退出，`/help` 列出命令。
 - 会话文件：`$XDG_DATA_HOME/gent/sessions/<id>.jsonl`（默认 `~/.local/share/gent/sessions/`），
-  一行一个事件（`meta` / `message` / `usage`），只追加，加载时按顺序重放。
+  一行一个事件（`meta` / `message` / `usage` / `sandbox/mode` / `approval/policy` /
+  `permission/preset` / `approval/asked` / `approval/decided`），只追加，加载时按顺序重放。
 - Token 用量：每次模型调用后打印本次与累计用量，恢复会话后累计值继续累加。
 - 上下文：默认预算 128000（启发式估算 Token）。超出时优先丢弃较早轮次，
   再截断/省略工具输出；完整历史仍保留在会话文件里。
@@ -264,11 +277,11 @@ uv run pyright                           # 类型检查
 
 ## 安全约定
 
-- 默认预设 `workspace-write`：文件工具限定在 `--cwd` 下，越界路径直接拒绝；读操作放行，写文件和执行命令必须确认。
+- 默认预设 `workspace-write`：文件工具限定在 `--cwd` 下，越界路径直接拒绝；读操作放行，写文件和执行命令必须确认（沙箱在阶段 2 接入）。
 - `read-only` 拒绝写文件和执行命令；`danger-full-access` 跳过审批并放开路径限制，仅用于信任环境。
 - 命令带超时，输出有长度上限。
 - API key 只从环境变量或配置文件读取，不进仓库、不打印。
-- 会话文件可能包含敏感内容，默认放在 XDG 数据目录，`sessions/` 已在 `.gitignore` 中。
+- 会话文件可能包含敏感内容（包括 `approval/*` 里的命令片段），默认放在 XDG 数据目录，`sessions/` 已在 `.gitignore` 中。
 
 ## 学习路线
 

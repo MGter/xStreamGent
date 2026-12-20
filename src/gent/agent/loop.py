@@ -7,10 +7,10 @@ from collections.abc import Callable  # 回调函数的类型标注
 # 消息和工具参数在 OpenAI SDK 里的类型
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
+from gent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
 from gent.agent.context import build_request_messages  # 上下文预算裁剪
-from gent.agent.permissions import (  # 权限预设与单次调用的处理决定
+from gent.agent.permissions import (  # 权限状态与单次调用的处理决定
     PermissionDecision,
-    PermissionMode,
     decide_permission,
 )
 from gent.agent.session import Session  # 会话：历史、用量、持久化
@@ -24,10 +24,8 @@ from gent.llm import (  # 模型客户端和流式事件类型
     ToolCall,
     TurnComplete,
 )
-from gent.prompt import build_system_prompt  # 系统提示词（含当前权限模式说明）
+from gent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
 
-# 审批回调：输入工具调用，返回是否允许执行
-ApprovalCallback = Callable[[ToolCall], bool]
 # 文本增量回调：模型每输出一段文字就调用一次
 OnText = Callable[[str], None]
 # 工具调用开始时的回调（用于展示给用户）
@@ -62,6 +60,15 @@ def _ignore_notice(message: str) -> None:
 
 class AgentError(RuntimeError):
     """Agent 循环无法继续时抛出的错误，例如达到最大轮数。"""
+
+
+def approval_denied_message(tool_name: str, outcome: ApprovalOutcome) -> str:
+    """把非 allowed-once 的审批结果变成回传给模型的错误文本。"""
+    if outcome is ApprovalOutcome.REJECTED:
+        return f"错误：审批被拒绝（rejected），{tool_name} 没有执行，不要绕路重试。"
+    if outcome is ApprovalOutcome.CANCELLED:
+        return f"错误：审批被取消（cancelled），{tool_name} 没有执行。"
+    return f"错误：审批通道不可用（unavailable），{tool_name} 没有执行。"
 
 
 def assistant_message(turn: AssistantTurn) -> ChatCompletionMessageParam:
@@ -102,8 +109,7 @@ class Agent:
         *,
         llm: LLM,  # 模型客户端（测试时可换成假对象）
         registry: ToolRegistry,  # 工具注册表
-        approve: ApprovalCallback,  # 审批回调：是否允许执行某个工具
-        permission_mode: PermissionMode = PermissionMode.WORKSPACE_WRITE,  # 权限预设
+        approval_service: ApprovalService,  # 审批服务（按会话策略分发）
         max_turns: int = 20,  # 最多调用模型多少轮，防止无限循环
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算 Token）
         on_text: OnText = _ignore_text,  # 流式文本回调
@@ -115,8 +121,7 @@ class Agent:
         # 开头的 * 表示后面的参数都必须按名字传（如 Agent(llm=..., registry=...)）
         self._llm = llm
         self._registry = registry
-        self._approve = approve
-        self._permission_mode = permission_mode
+        self._approval = approval_service
         self._max_turns = max_turns
         self._max_context_tokens = max_context_tokens
         self._on_text = on_text
@@ -127,8 +132,8 @@ class Agent:
 
     async def run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。"""
-        # 系统提示词不存进会话文件：每次运行按当前权限模式重新生成
-        system_prompt = build_system_prompt(self._permission_mode)
+        # 系统提示词不存进会话文件：每次运行按当前权限状态重新生成
+        system_prompt = build_system_prompt(session.permission)
         # 把用户这次的问题记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
 
@@ -136,54 +141,58 @@ class Agent:
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
 
-        # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
-        for _ in range(self._max_turns):
-            # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
-            trimmed = build_request_messages(
-                system_prompt, session.messages, self._max_context_tokens
-            )
-            if (
-                trimmed.dropped_turns
-                or trimmed.shortened_tool_messages
-                or trimmed.dropped_messages
-            ) and not notified_trim:
-                self._on_notice(
-                    "上下文接近预算：省略了 "
-                    f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
-                    f"{trimmed.shortened_tool_messages} 条工具输出，丢弃了 "
-                    f"{trimmed.dropped_messages} 条较早消息。"
+        self._approval.begin_turn()  # 本回合内才允许发起审批
+        try:
+            # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
+            for _ in range(self._max_turns):
+                # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
+                trimmed = build_request_messages(
+                    system_prompt, session.messages, self._max_context_tokens
                 )
-                notified_trim = True
+                if (
+                    trimmed.dropped_turns
+                    or trimmed.shortened_tool_messages
+                    or trimmed.dropped_messages
+                ) and not notified_trim:
+                    self._on_notice(
+                        "上下文接近预算：省略了 "
+                        f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
+                        f"{trimmed.shortened_tool_messages} 条工具输出，丢弃了 "
+                        f"{trimmed.dropped_messages} 条较早消息。"
+                    )
+                    notified_trim = True
 
-            # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量）
-            turn, usage = await self._collect_turn(trimmed.messages, tools)
+                # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量）
+                turn, usage = await self._collect_turn(trimmed.messages, tools)
 
-            if usage is not None:
-                session.record_usage(usage)  # 累加到会话并写入 usage 事件
-                self._on_usage(usage, session.usage)  # 打印本轮/累计用量
-            elif not notified_usage_missing:
-                # 服务端没有返回用量时只提示一次，不猜数字
-                self._on_notice("服务端没有返回 Token 用量。")
-                notified_usage_missing = True
+                if usage is not None:
+                    session.record_usage(usage)  # 累加到会话并写入 usage 事件
+                    self._on_usage(usage, session.usage)  # 打印本轮/累计用量
+                elif not notified_usage_missing:
+                    # 服务端没有返回用量时只提示一次，不猜数字
+                    self._on_notice("服务端没有返回 Token 用量。")
+                    notified_usage_missing = True
 
-            # 把模型回复记入会话历史（同时落盘）
-            session.append_message(assistant_message(turn))
+                # 把模型回复记入会话历史（同时落盘）
+                session.append_message(assistant_message(turn))
 
-            if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
-                return turn.content  # 结束循环，把最终文本交给调用方
+                if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
+                    return turn.content  # 结束循环，把最终文本交给调用方
 
-            # 按模型给出的顺序逐个执行工具（审批也在其中进行）
-            for call in turn.tool_calls:
-                self._on_tool_call(call)  # 先展示“要调用什么”
-                result = await self._execute_tool(call)  # 审批 + 执行，返回文本结果或错误
-                self._on_tool_result(call, result)  # 展示结果
-                # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-                session.append_message(
-                    {"role": "tool", "tool_call_id": call.id, "content": result}
-                )
+                # 按模型给出的顺序逐个执行工具（审批也在其中进行）
+                for call in turn.tool_calls:
+                    self._on_tool_call(call)  # 先展示“要调用什么”
+                    result = await self._execute_tool(call, session)  # 审批 + 执行
+                    self._on_tool_result(call, result)  # 展示结果
+                    # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
+                    session.append_message(
+                        {"role": "tool", "tool_call_id": call.id, "content": result}
+                    )
 
-        # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
-        raise AgentError(f"已达到最大轮数 {self._max_turns}，停止执行。")
+            # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
+            raise AgentError(f"已达到最大轮数 {self._max_turns}，停止执行。")
+        finally:
+            self._approval.end_turn()  # 回合结束，关闭审批窗口
 
     async def _collect_turn(
         self,
@@ -202,22 +211,30 @@ class Agent:
             raise AgentError("模型响应意外结束：没有收到完整结果")
         return complete.turn, complete.usage
 
-    async def _execute_tool(self, call: ToolCall) -> str:
+    async def _execute_tool(self, call: ToolCall, session: Session) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
-        # 先按当前权限模式和工具本身的性质，决定 允许 / 询问 / 拒绝
+        # 按会话当前权限状态和工具本身的性质，决定 允许 / 询问 / 拒绝
+        permission = session.permission
         decision = decide_permission(
-            self._permission_mode,
+            permission,
             requires_approval=self._registry.requires_approval(call.name),
         )
         if decision is PermissionDecision.DENY:
-            # 当前模式不允许：不询问用户，直接把拒绝原因告诉模型
+            # 当前模式不允许：不询问，直接把拒绝原因告诉模型
             return (
-                f"错误：当前权限模式 {self._permission_mode.value} "
+                f"错误：当前权限模式 {permission.describe()} "
                 f"不允许执行 {call.name}，工具没有执行。"
             )
-        # 需要询问时再问用户；用户拒绝时工具不执行，但循环继续（把拒绝告诉模型）
-        if decision is PermissionDecision.ASK and not self._approve(call):
-            return "错误：用户拒绝了这次工具调用，工具没有执行。"
+        # 需要询问时交给审批服务；只有 allowed-once 才继续执行
+        if decision is PermissionDecision.ASK:
+            request = self._approval.create_request(
+                session_id=session.id,
+                tool_name=call.name,
+                call_id=call.id,
+            )
+            outcome = await self._approval.request(request)
+            if outcome is not ApprovalOutcome.ALLOWED_ONCE:
+                return approval_denied_message(call.name, outcome)
 
         try:
             return await self._registry.execute(call.name, call.arguments)

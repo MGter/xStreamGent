@@ -10,6 +10,11 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 import pytest  # 测试框架
 from openai.types.chat import ChatCompletionMessageParam  # 消息类型
 
+from gent.agent.permissions import (
+    ApprovalPolicy,
+    PermissionState,
+    SandboxMode,
+)
 from gent.agent.session import (  # 被测对象
     SESSION_ID_PATTERN,
     Session,
@@ -209,3 +214,135 @@ def test_list_sessions_without_directory(tmp_path: Path) -> None:
     """会话目录还不存在时返回空列表。"""
     store = SessionStore(tmp_path / "missing")
     assert store.list_sessions() == []
+
+
+def _append_events(session: Session, events: list[dict[str, Any]]) -> None:
+    """把测试事件手工追加到会话文件。"""
+    assert session.path is not None
+    with session.path.open("a", encoding="utf-8") as fh:
+        for event in events:
+            fh.write(json.dumps(event) + "\n")
+
+
+def test_permission_defaults_and_roundtrip(tmp_path: Path) -> None:
+    """切换预设写轴事件和 preset 审计事件，重新加载后状态一致。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    assert session.permission == PermissionState()
+
+    assert session.set_permission("read-only") is True
+    assert session.set_permission("read-only") is False  # 不重复写事件
+    assert session.permission == PermissionState(
+        SandboxMode.READ_ONLY, ApprovalPolicy.ASK
+    )
+
+    loaded = store.load(session.id)
+    assert loaded.permission == session.permission
+    assert session.path is not None
+    events = [
+        json.loads(line)
+        for line in session.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["type"] for event in events] == [
+        "meta",
+        "sandbox/mode",
+        "permission/preset",
+    ]
+    assert events[1]["mode"] == "read-only"
+    assert events[2]["preset"] == "read-only"
+    assert "at" in events[1] and "at" in events[2]
+
+
+def test_switching_to_danger_writes_both_axes_in_order(tmp_path: Path) -> None:
+    """两条轴都变化时先写轴事件，再写 preset 审计事件；重放按轴生效。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    session.set_permission("danger-full-access")
+    assert session.path is not None
+    events = [
+        json.loads(line)
+        for line in session.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [event["type"] for event in events] == [
+        "meta",
+        "sandbox/mode",
+        "approval/policy",
+        "permission/preset",
+    ]
+    assert store.load(session.id).permission == PermissionState(
+        SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER
+    )
+
+
+def test_permission_events_are_projected_from_axes(tmp_path: Path) -> None:
+    """preset 事件不参与投影；轴事件的重放结果可能是 custom。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    _append_events(
+        session,
+        [
+            {"type": "sandbox/mode", "mode": "workspace-write"},
+            {"type": "approval/policy", "policy": "never"},
+            {"type": "permission/preset", "preset": "danger-full-access"},
+        ],
+    )
+    loaded = store.load(session.id)
+    assert loaded.permission == PermissionState(
+        SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER
+    )
+    assert loaded.permission.preset_name == "custom"
+
+    # 只有 preset 事件、没有轴事件时仍是默认状态
+    store2 = SessionStore(tmp_path / "other")
+    other = store2.create(tmp_path)
+    _append_events(other, [{"type": "permission/preset", "preset": "danger-full-access"}])
+    assert store2.load(other.id).permission == PermissionState()
+
+
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [
+        ({"type": "sandbox/mode", "mode": "unknown"}, "沙箱模式不合法"),
+        ({"type": "approval/policy", "policy": "always"}, "审批策略不合法"),
+        ({"type": "permission/preset", "preset": "custom"}, "预设名不合法"),
+    ],
+)
+def test_invalid_permission_events_raise(
+    tmp_path: Path, event: dict[str, Any], message: str
+) -> None:
+    """已知权限事件取值不合法时加载报错，不静默回退到更宽权限。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    _append_events(session, [event])
+    with pytest.raises(SessionError, match=message):
+        store.load(session.id)
+
+
+def test_set_permission_state_custom_and_unknown_preset(tmp_path: Path) -> None:
+    """自定义轴状态也能写入/重放；未知预设名直接报错。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    custom = PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER)
+    assert session.set_permission_state(custom) is True
+    assert store.load(session.id).permission == custom
+
+    with pytest.raises(ValueError, match="未知权限预设"):
+        session.set_permission("no-such-preset")
+
+
+def test_audit_event_appends_timestamp(tmp_path: Path) -> None:
+    """append_audit_event 追加事件并补 at 字段，不进入消息历史。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    session.append_audit_event(
+        {"type": "approval/asked", "request_id": "apr_1", "tool": "write_file"}
+    )
+    assert session.messages == []
+    assert session.path is not None
+    events = [
+        json.loads(line)
+        for line in session.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert events[-1]["type"] == "approval/asked"
+    assert events[-1]["request_id"] == "apr_1"
+    assert "at" in events[-1]

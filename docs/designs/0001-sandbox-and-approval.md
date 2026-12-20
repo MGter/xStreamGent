@@ -1,7 +1,7 @@
 # 0001 沙箱与升权审批（设计稿，待实现）
 
 日期：2026-12-20（M2 会话持久化完成后的修订）
-状态：设计稿，尚未实现。本文是后续阶段 1、2 的实现约定。
+状态：阶段 1 已实现（2026-12-20）；阶段 2 待实现。本文是后续阶段的实现约定。
 
 > 现行行为仍是 README「权限预设」里的三档：`read-only` 拒绝写文件和执行命令，
 > `workspace-write` 每次写文件/执行命令都询问，`danger-full-access` 跳过审批并放开
@@ -184,8 +184,9 @@ class ApprovalResponder(Protocol):
     async def __call__(self, request: ApprovalRequest) -> ApprovalOutcome | None: ...
 ```
 
-`ApprovalService(session, policy_getter, responders)`：
+`ApprovalService(session, responders)`：
 
+- 策略在每次请求时从 `session.permission.approval` 读取；
 - `request(req) -> ApprovalOutcome`，只有 `allowed-once` 表示继续执行；调用方对
   `rejected` / `cancelled` / `unavailable` 一律拒绝；
 - `policy == never` 在任何应答者分发**之前**直接返回 `rejected`，不能被后来注册的应答者
@@ -197,7 +198,7 @@ class ApprovalResponder(Protocol):
   提示挂到已经流式展示的工具调用上；
 - 请求字段**不复制**工具参数：审批界面应展示已渲染的真实工具调用（命令、路径），
   `display_reason` 只补充“为什么需要审批/升权”；
-- 发出前追加 `approval/asked`，在 `finally` 路径追加对应的 `approval/decided`，包括
+- 发出前追加 `approval/asked`，所有返回路径（含取消）追加对应的 `approval/decided`，包括
   `rejected`、`cancelled`、`unavailable`；任一审计事件写入失败都按 fail-closed 处理（不
   分发/不返回允许）；
 - 任务取消（`asyncio.CancelledError`）时追加 `decided(outcome="cancelled")` 后继续抛出，
@@ -373,11 +374,11 @@ shell 工具（`run_command`）：
 
 ## 5. 实施阶段
 
-### 阶段 0：设计（当前）
+### 阶段 0：设计（已完成）
 
 不改代码。本文档即阶段 0 的交付物。
 
-### 阶段 1：权限状态与审批语义
+### 阶段 1：权限状态与审批语义（已完成）
 
 改动文件与内容：
 

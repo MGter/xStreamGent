@@ -22,6 +22,11 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 from openai.types.chat import ChatCompletionMessageParam  # 消息的类型标注
 
+from gent.agent.permissions import (
+    ApprovalPolicy,
+    PermissionState,
+    SandboxMode,
+)
 from gent.llm import TokenUsage  # Token 用量数据结构
 
 
@@ -31,6 +36,11 @@ class SessionError(Exception):
 
 # 会话 id 只允许字母、数字、下划线和连字符，防止被当作路径拼进文件路径
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _now_iso() -> str:
+    """当前本地时间的 ISO 字符串，带时区偏移。"""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def default_sessions_dir() -> Path:
@@ -57,6 +67,7 @@ class Session:
     # 对话历史（不含 system）
     messages: list[ChatCompletionMessageParam] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
+    permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
     # 负责落盘的仓库；None 表示只放内存（单元测试用）
     store: SessionStore | None = field(default=None, repr=False, compare=False)
     path: Path | None = field(default=None, repr=False, compare=False)  # 会话文件路径
@@ -80,6 +91,53 @@ class Session:
                     "total_tokens": usage.total_tokens,
                 },
             )
+
+    def append_audit_event(self, event: dict[str, Any]) -> None:
+        """追加一条只用于审计的事件（带时间戳），不进入模型 transcript。"""
+        payload = dict(event)
+        payload.setdefault("at", _now_iso())
+        if self.store is not None:
+            self.store.append_event(self.id, payload)
+
+    def set_permission_state(self, new_state: PermissionState) -> bool:
+        """把两条轴更新到 new_state，追加事件；状态没变化时返回 False。
+
+        追加顺序：先写实际变化的轴事件，再写 preset 审计事件。重放只认轴事件，
+        所以即使两条写入之间崩溃，文件里的有效状态也已经是完整的新轴。
+        """
+        current = self.permission
+        if new_state == current:
+            return False
+
+        timestamp = _now_iso()
+        events: list[dict[str, Any]] = []
+        if new_state.sandbox is not current.sandbox:
+            events.append(
+                {"type": "sandbox/mode", "mode": new_state.sandbox.value, "at": timestamp}
+            )
+        if new_state.approval is not current.approval:
+            events.append(
+                {
+                    "type": "approval/policy",
+                    "policy": new_state.approval.value,
+                    "at": timestamp,
+                }
+            )
+        new_preset = new_state.preset_name
+        if new_preset != "custom" and new_preset != current.preset_name:
+            events.append(
+                {"type": "permission/preset", "preset": new_preset, "at": timestamp}
+            )
+
+        if self.store is not None:
+            for event in events:
+                self.store.append_event(self.id, event)
+        self.permission = new_state
+        return True
+
+    def set_permission(self, preset_name: str) -> bool:
+        """按预设名切换权限；未知预设名抛 ValueError。"""
+        return self.set_permission_state(PermissionState.from_preset(preset_name))
 
 
 @dataclass(frozen=True)
@@ -192,6 +250,7 @@ class SessionStore:
         meta: dict[str, Any] | None = None  # 第一条 meta 事件
         messages: list[ChatCompletionMessageParam] = []  # 重放出来的消息
         usage = TokenUsage()  # 重放出来的累计用量
+        permission = PermissionState()  # 重放出来的权限状态（默认 workspace-write + ask）
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -229,6 +288,39 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行用量格式不对"
                             ) from exc
+                    elif kind == "sandbox/mode":
+                        try:
+                            sandbox = SandboxMode(event.get("mode"))
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行沙箱模式不合法"
+                            ) from exc
+                        permission = PermissionState(
+                            sandbox=sandbox, approval=permission.approval
+                        )
+                    elif kind == "approval/policy":
+                        try:
+                            policy = ApprovalPolicy(event.get("policy"))
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行审批策略不合法"
+                            ) from exc
+                        permission = PermissionState(
+                            sandbox=permission.sandbox, approval=policy
+                        )
+                    elif kind == "permission/preset":
+                        preset_name = event.get("preset")
+                        if not isinstance(preset_name, str):
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行预设名不合法"
+                            )
+                        try:
+                            PermissionState.from_preset(preset_name)
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行预设名不合法"
+                            ) from exc
+                        # preset 事件只做审计，不参与投影（有效预设由两条轴推导）
                     # 其他未知事件类型留给未来版本，先忽略
         except OSError as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
@@ -246,6 +338,7 @@ class SessionStore:
             cwd=cwd,
             messages=messages,
             usage=usage,
+            permission=permission,
             store=self,
             path=path,
         )

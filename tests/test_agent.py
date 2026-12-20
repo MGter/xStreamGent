@@ -10,9 +10,18 @@ from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 import pytest  # 测试框架
 
+from gent.agent.approval import (
+    ApprovalOutcome,
+    ApprovalRequest,
+    ApprovalService,
+)
 from gent.agent.context import estimate_messages_tokens  # 估算上下文 Token
 from gent.agent.loop import Agent, AgentError  # 被测类与错误类型
-from gent.agent.permissions import PermissionMode  # 权限预设
+from gent.agent.permissions import (  # 权限状态
+    ApprovalPolicy,
+    PermissionState,
+    SandboxMode,
+)
 from gent.agent.session import Session, SessionStore  # 会话与持久化
 from gent.agent.tools import build_default_registry  # 工具注册表
 from gent.llm import (  # 流式事件与数据结构
@@ -74,13 +83,37 @@ def _llm(scripted: ScriptedLLM) -> LLM:
     return cast(LLM, scripted)
 
 
-def _session(tmp_path: Path) -> Session:
+def _session(tmp_path: Path, permission: PermissionState | None = None) -> Session:
     """造一个只存在于内存里的测试会话。"""
     return Session(
         id="test-session",
         created_at="2026-12-20T00:00:00+08:00",
         cwd=str(tmp_path),
+        permission=permission if permission is not None else PermissionState(),
     )
+
+
+def _service(
+    session: Session, *outcomes: ApprovalOutcome
+) -> tuple[ApprovalService, list[ApprovalRequest]]:
+    """造一个按顺序返回结果的审批服务，并记录收到的审批请求。"""
+    requests: list[ApprovalRequest] = []
+    queue = list(outcomes) or [ApprovalOutcome.ALLOWED_ONCE]
+
+    async def respond(request: ApprovalRequest) -> ApprovalOutcome:
+        requests.append(request)
+        return queue.pop(0) if queue else ApprovalOutcome.ALLOWED_ONCE
+
+    return ApprovalService(session, [respond]), requests
+
+
+def _forbidden_service(session: Session) -> ApprovalService:
+    """造一个不该被询问的审批服务：一旦被调用就测试失败。"""
+
+    async def respond(request: ApprovalRequest) -> ApprovalOutcome:
+        raise AssertionError("不应该触发审批")
+
+    return ApprovalService(session, [respond])
 
 
 async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
@@ -92,12 +125,8 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="已经写好。")])
     registry = build_default_registry(tmp_path)
-
-    approvals: list[ToolCall] = []  # 记录审批回调收到的调用
-
-    def approve(call: ToolCall) -> bool:
-        approvals.append(call)
-        return True  # 本次测试始终批准
+    session = _session(tmp_path)
+    service, approvals = _service(session)
 
     texts: list[str] = []
     tool_calls_seen: list[ToolCall] = []
@@ -106,18 +135,18 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
     agent = Agent(
         llm=_llm(scripted),
         registry=registry,
-        approve=approve,
+        approval_service=service,
         on_text=texts.append,
         on_tool_call=tool_calls_seen.append,
         on_tool_result=lambda call, result: tool_results_seen.append(result),
     )
-    answer = await agent.run(_session(tmp_path), "创建 a.txt")
+    answer = await agent.run(session, "创建 a.txt")
 
     # 最终回答和文件内容都符合预期
     assert answer == "已经写好。"
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "hi"
-    # 审批只发生一次（write_file 需要审批）
-    assert approvals == [call]
+    # 审批只发生一次（write_file 需要审批），请求带上了工具名和调用 id
+    assert [(r.tool_name, r.call_id) for r in approvals] == [("write_file", "c1")]
     # 回调被正确触发
     assert texts == ["已经写好。"]
     assert tool_calls_seen == [call]
@@ -139,7 +168,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
 
 
 async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> None:
-    """用户拒绝审批：工具不执行，拒绝信息作为 tool 结果回传给模型。"""
+    """审批被拒绝：工具不执行，拒绝信息作为 tool 结果回传给模型。"""
     call = ToolCall(
         id="c1",
         name="write_file",
@@ -147,12 +176,11 @@ async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> Non
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="好的，没有写入。")])
     registry = build_default_registry(tmp_path)
+    session = _session(tmp_path)
+    service, _ = _service(session, ApprovalOutcome.REJECTED)
 
-    def deny(call: ToolCall) -> bool:
-        return False  # 始终拒绝
-
-    agent = Agent(llm=_llm(scripted), registry=registry, approve=deny)
-    answer = await agent.run(_session(tmp_path), "写一个文件")
+    agent = Agent(llm=_llm(scripted), registry=registry, approval_service=service)
+    answer = await agent.run(session, "写一个文件")
 
     assert answer == "好的，没有写入。"
     assert not (tmp_path / "denied.txt").exists()  # 文件确实没有创建
@@ -170,12 +198,14 @@ async def test_tool_failure_is_sent_back_to_model(tmp_path: Path) -> None:
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="文件不存在。")])
     registry = build_default_registry(tmp_path)
+    session = _session(tmp_path)
 
-    def approve(call: ToolCall) -> bool:
-        raise AssertionError("read_file 不应该触发审批")
-
-    agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
-    answer = await agent.run(_session(tmp_path), "读一下 missing.txt")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approval_service=_forbidden_service(session),
+    )
+    answer = await agent.run(session, "读一下 missing.txt")
 
     assert answer == "文件不存在。"
     tool_message = scripted.requests[1]["messages"][-1]
@@ -199,14 +229,11 @@ async def test_multiple_tool_calls_in_one_turn(tmp_path: Path) -> None:
         [_turn(tool_calls=[call1, call2]), _turn(text="第一个写了，第二个被拒绝。")]
     )
     registry = build_default_registry(tmp_path)
+    session = _session(tmp_path)
+    service, _ = _service(session, ApprovalOutcome.ALLOWED_ONCE, ApprovalOutcome.REJECTED)
 
-    answers = iter([True, False])  # 第一次批准、第二次拒绝
-
-    def approve(call: ToolCall) -> bool:
-        return next(answers)
-
-    agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
-    answer = await agent.run(_session(tmp_path), "写两个文件")
+    agent = Agent(llm=_llm(scripted), registry=registry, approval_service=service)
+    answer = await agent.run(session, "写两个文件")
 
     assert answer == "第一个写了，第二个被拒绝。"
     assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "1"
@@ -221,12 +248,14 @@ async def test_unknown_tool_is_reported_without_approval(tmp_path: Path) -> None
     call = ToolCall(id="c1", name="delete_everything", arguments="{}")
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="那个工具不可用。")])
     registry = build_default_registry(tmp_path)
+    session = _session(tmp_path)
 
-    def approve(call: ToolCall) -> bool:
-        raise AssertionError("未知工具不应该触发审批")
-
-    agent = Agent(llm=_llm(scripted), registry=registry, approve=approve)
-    await agent.run(_session(tmp_path), "试试未知工具")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approval_service=_forbidden_service(session),
+    )
+    await agent.run(session, "试试未知工具")
 
     tool_message = scripted.requests[1]["messages"][-1]
     assert "未知工具" in tool_message["content"]
@@ -238,16 +267,17 @@ async def test_max_turns_raises_agent_error(tmp_path: Path) -> None:
     call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(tool_calls=[call])])
     registry = build_default_registry(tmp_path)
+    session = _session(tmp_path)
 
     agent = Agent(
         llm=_llm(scripted),
         registry=registry,
-        approve=lambda call: True,
+        approval_service=_forbidden_service(session),
         max_turns=2,
     )
 
     with pytest.raises(AgentError, match="最大轮数 2"):
-        await agent.run(_session(tmp_path), "一直读文件")
+        await agent.run(session, "一直读文件")
     assert len(scripted.requests) == 2  # 只请求了两次，没有无限循环
 
 
@@ -264,9 +294,14 @@ async def test_unexpected_tool_exception_is_returned_to_model(
     call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="工具出错了。")])
     registry = build_default_registry(tmp_path)
+    session = _session(tmp_path)
 
-    agent = Agent(llm=_llm(scripted), registry=registry, approve=lambda call: True)
-    answer = await agent.run(_session(tmp_path), "读文件")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=registry,
+        approval_service=_forbidden_service(session),
+    )
+    answer = await agent.run(session, "读文件")
 
     assert answer == "工具出错了。"
     tool_message = scripted.requests[1]["messages"][-1]
@@ -275,7 +310,7 @@ async def test_unexpected_tool_exception_is_returned_to_model(
 
 
 async def test_read_only_denies_write_without_asking(tmp_path: Path) -> None:
-    """只读模式：write_file 被直接拒绝，不触发审批回调，也不写文件。"""
+    """只读模式：write_file 被直接拒绝，不触发审批，也不写文件。"""
     call = ToolCall(
         id="c1",
         name="write_file",
@@ -283,17 +318,14 @@ async def test_read_only_denies_write_without_asking(tmp_path: Path) -> None:
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="当前是只读模式。")])
     registry = build_default_registry(tmp_path)
-
-    def approve(call: ToolCall) -> bool:
-        raise AssertionError("read-only 模式下不应该询问用户")
+    session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY))
 
     agent = Agent(
         llm=_llm(scripted),
         registry=registry,
-        approve=approve,
-        permission_mode=PermissionMode.READ_ONLY,
+        approval_service=_forbidden_service(session),
     )
-    answer = await agent.run(_session(tmp_path), "写文件")
+    answer = await agent.run(session, "写文件")
 
     assert answer == "当前是只读模式。"
     assert not (tmp_path / "a.txt").exists()  # 文件没有被写入
@@ -308,24 +340,21 @@ async def test_read_only_allows_read_file(tmp_path: Path) -> None:
     call = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "a.txt"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="读到了 hi。")])
     registry = build_default_registry(tmp_path)
-
-    def approve(call: ToolCall) -> bool:
-        raise AssertionError("read_file 不需要审批")
+    session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY))
 
     agent = Agent(
         llm=_llm(scripted),
         registry=registry,
-        approve=approve,
-        permission_mode=PermissionMode.READ_ONLY,
+        approval_service=_forbidden_service(session),
     )
-    answer = await agent.run(_session(tmp_path), "读文件")
+    answer = await agent.run(session, "读文件")
 
     assert answer == "读到了 hi。"
     assert scripted.requests[1]["messages"][-1]["content"] == "hi"
 
 
 async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
-    """危险模式：write_file 直接执行，不调用审批回调。"""
+    """危险模式：write_file 直接执行，不请求审批。"""
     call = ToolCall(
         id="c1",
         name="write_file",
@@ -333,20 +362,42 @@ async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
     registry = build_default_registry(tmp_path, confine_to_root=False)
-
-    def approve(call: ToolCall) -> bool:
-        raise AssertionError("danger-full-access 不应该询问用户")
+    session = _session(tmp_path, PermissionState(SandboxMode.DANGER_FULL_ACCESS))
 
     agent = Agent(
         llm=_llm(scripted),
         registry=registry,
-        approve=approve,
-        permission_mode=PermissionMode.DANGER_FULL_ACCESS,
+        approval_service=_forbidden_service(session),
     )
-    answer = await agent.run(_session(tmp_path), "写文件")
+    answer = await agent.run(session, "写文件")
 
     assert answer == "写好了。"
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+
+
+async def test_never_approval_policy_rejects_without_asking(tmp_path: Path) -> None:
+    """workspace-write + approval=never：审批被自动拒绝，工具不执行。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="审批被拒绝。")])
+    session = _session(
+        tmp_path,
+        PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER),
+    )
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+    )
+
+    answer = await agent.run(session, "写文件")
+
+    assert answer == "审批被拒绝。"
+    assert not (tmp_path / "a.txt").exists()
+    assert "拒绝" in scripted.requests[1]["messages"][-1]["content"]
 
 
 async def test_usage_is_recorded_and_reported(tmp_path: Path) -> None:
@@ -364,13 +415,13 @@ async def test_usage_is_recorded_and_reported(tmp_path: Path) -> None:
     def on_usage(turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
         seen.append((turn_usage, total_usage))
 
+    session = _session(tmp_path)
     agent = Agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
-        approve=lambda call: True,
+        approval_service=_forbidden_service(session),
         on_usage=on_usage,
     )
-    session = _session(tmp_path)
     await agent.run(session, "读文件")
 
     # 第一次回调：本次=累计=first；第二次回调：累计=first+second
@@ -381,12 +432,12 @@ async def test_usage_is_recorded_and_reported(tmp_path: Path) -> None:
 async def test_session_history_is_reused_across_runs(tmp_path: Path) -> None:
     """同一个会话跑两次：第二次请求能看到第一轮的问答历史。"""
     scripted = ScriptedLLM([_turn(text="第一次回答"), _turn(text="第二次回答")])
+    session = _session(tmp_path)
     agent = Agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
-        approve=lambda call: True,
+        approval_service=_forbidden_service(session),
     )
-    session = _session(tmp_path)
 
     assert await agent.run(session, "第一次问题") == "第一次回答"
     assert await agent.run(session, "第二次问题") == "第二次回答"
@@ -418,7 +469,7 @@ async def test_context_trim_notice_while_session_keeps_history(tmp_path: Path) -
 
     # 预算刚好只够 system + 当前这一条 user，第一轮会被整轮裁掉
     system_message = cast(
-        Any, {"role": "system", "content": build_system_prompt(PermissionMode.WORKSPACE_WRITE)}
+        Any, {"role": "system", "content": build_system_prompt(PermissionState())}
     )
     current_user = cast(Any, {"role": "user", "content": "第二次问题"})
     budget = estimate_messages_tokens([system_message, current_user])
@@ -426,7 +477,7 @@ async def test_context_trim_notice_while_session_keeps_history(tmp_path: Path) -
     agent = Agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
-        approve=lambda call: True,
+        approval_service=_forbidden_service(session),
         max_context_tokens=budget,
         on_notice=notices.append,
     )
@@ -449,7 +500,7 @@ async def test_messages_are_persisted_with_session_store(tmp_path: Path) -> None
     agent = Agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
-        approve=lambda call: True,
+        approval_service=_forbidden_service(session),
     )
 
     await agent.run(session, "持久化问题")

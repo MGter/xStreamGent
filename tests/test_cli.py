@@ -41,6 +41,8 @@ def _isolated_sessions(monkeypatch: Any, tmp_path: Path) -> None:
     """每个测试用独立的 XDG_DATA_HOME，会话文件写到临时目录，不碰真实用户目录。"""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    # CliRunner 的标准输入不是终端；审批相关测试默认模拟成可交互终端
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: True)
 
 
 class FakeLLM:
@@ -607,3 +609,188 @@ def test_input_history_path_uses_xdg_state(monkeypatch: Any, tmp_path: Path) -> 
     expected = tmp_path / "xdg-state" / "gent" / "history"
     assert cli._input_history_path() == expected
     assert cli._load_input_history() is None
+
+
+def test_permission_is_persisted_across_resume(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """--permission read-only 写入会话；之后不带 --permission 恢复仍保持只读。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    first_fake = FakeLLM([_final("只读会话")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
+    first = CliRunner().invoke(
+        cli.main,
+        ["run", "--cwd", str(tmp_path), "--permission", "read-only", "第一次"],
+    )
+    assert first.exit_code == 0, first.output
+    session_id = _session_id(first.output)
+
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    second_fake = FakeLLM([_tool_turn(call), _final("没有权限写入。")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: second_fake)
+    second = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "--session", session_id, "写文件"]
+    )
+
+    assert second.exit_code == 0, second.output
+    assert not (tmp_path / "a.txt").exists()
+    assert "允许执行 write_file？" not in second.output
+    tool_message = second_fake.requests[1][-1]
+    assert "read-only" in tool_message["content"]
+    assert "不允许执行 write_file" in tool_message["content"]
+
+
+def test_explicit_permission_overrides_resumed_session(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """恢复会话时显式 --permission 覆盖已保存状态并写新事件。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    first_fake = FakeLLM([_final("只读会话")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: first_fake)
+    first = CliRunner().invoke(
+        cli.main,
+        ["run", "--cwd", str(tmp_path), "--permission", "read-only", "第一次"],
+    )
+    assert first.exit_code == 0, first.output
+    session_id = _session_id(first.output)
+
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "b.txt", "content": "ok"}),
+    )
+    second_fake = FakeLLM([_tool_turn(call), _final("写好了。")])
+    monkeypatch.setattr(cli, "LLM", lambda settings: second_fake)
+    second = CliRunner().invoke(
+        cli.main,
+        [
+            "run",
+            "--cwd",
+            str(tmp_path),
+            "--session",
+            session_id,
+            "--permission",
+            "workspace-write",
+            "写文件",
+        ],
+        input="y\n",
+    )
+
+    assert second.exit_code == 0, second.output
+    assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "ok"
+    assert "允许执行 write_file？" in second.output
+
+
+def test_approval_events_are_persisted(monkeypatch: Any, tmp_path: Path) -> None:
+    """终端批准后会写 approval/asked + approval/decided 审计事件。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "hi"}),
+    )
+    fake = FakeLLM([_tool_turn(call), _final("已经写好。")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "写文件"], input="y\n"
+    )
+    assert result.exit_code == 0, result.output
+    session_id = _session_id(result.output)
+    path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
+    events = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    asked = [event for event in events if event["type"] == "approval/asked"]
+    decided = [event for event in events if event["type"] == "approval/decided"]
+    assert len(asked) == len(decided) == 1
+    assert asked[0]["request_id"] == decided[0]["request_id"]
+    assert asked[0]["tool"] == "write_file"
+    assert decided[0]["outcome"] == "allowed-once"
+
+
+def test_permission_command_shows_and_switches(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """chat 里 /permission 查看和切换预设，/session 显示切换后的状态。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    lines = iter(
+        [
+            "/permission",
+            "/permission read-only",
+            "/permission",
+            "/session",
+            "/exit",
+        ]
+    )
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "当前权限预设：workspace-write" in result.output
+    assert "权限已切换为：read-only" in result.output
+    assert "沙箱模式：read-only；审批策略：ask" in result.output
+    assert "当前权限模式：read-only" in result.output
+
+
+def test_chat_clear_inherits_permission(monkeypatch: Any, tmp_path: Path) -> None:
+    """/clear 创建的新会话继承当前权限状态。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    lines = iter(["/permission read-only", "/clear", "/session", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "已开始新会话" in result.output
+    assert "当前权限模式：read-only" in result.output
+
+
+def test_permission_switch_applies_to_next_turn(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """chat 中切换到只读后，下一次工具调用立刻按只读状态处理。"""
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    fake = FakeLLM([_tool_turn(call), _final("只读，不能写。")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    lines = iter(["/permission read-only", "写文件", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert not (tmp_path / "a.txt").exists()
+    assert "允许执行 write_file？" not in result.output
+    assert "不允许执行 write_file" in fake.requests[1][-1]["content"]
+
+
+def test_non_interactive_stdin_has_no_approval_channel(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """非交互 stdin 不注册终端应答者，审批请求 fail-closed 为 unavailable。"""
+    monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: False)
+    call = ToolCall(
+        id="c1",
+        name="write_file",
+        arguments=json.dumps({"path": "a.txt", "content": "x"}),
+    )
+    fake = FakeLLM([_tool_turn(call), _final("没有审批通道。")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "写文件"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not (tmp_path / "a.txt").exists()
+    assert "允许执行 write_file？" not in result.output
+    assert "unavailable" in fake.requests[1][-1]["content"]
