@@ -11,10 +11,12 @@ from pathlib import Path  # 临时工作目录类型
 from typing import Any  # monkeypatch 等“任意类型”
 
 import pytest  # 测试框架（autouse fixture）
+from click.shell_completion import ShellComplete  # 测试 Click 的补全协议
 from click.testing import CliRunner  # 在测试里模拟执行 Click 命令并抓取输出
 from pydantic import SecretStr  # 构造测试配置
 
 from xsgent import cli  # 被测模块；monkeypatch 会替换它里面的名字
+from xsgent.agent.session import SessionStore  # 造几个会话供补全测试使用
 from xsgent.config import ConfigError, Settings  # 配置异常与配置对象
 from xsgent.llm import (  # 流式事件与数据结构
     AssistantTurn,
@@ -650,6 +652,62 @@ def test_input_prompt_is_plain_text() -> None:
     """交互提示符不带 ANSI 转义，避免被终端/readline 原样显示出来。"""
     assert cli._input_prompt("user") == "user › "
     assert "\033" not in cli._input_prompt("user")
+
+
+def test_completion_lists_session_ids(tmp_path: Path) -> None:
+    """resume 参数及 --session / --resume 选项能按前缀补全会话 id。"""
+    store = SessionStore()
+    first = store.create(tmp_path)
+    second = store.create(tmp_path)
+    completion = ShellComplete(cli.main, {}, "xsgent", "_XSGENT_COMPLETE")
+
+    values = {item.value for item in completion.get_completions(["resume"], "")}
+    assert {first.id, second.id} <= values
+    narrowed = {
+        item.value for item in completion.get_completions(["resume"], first.id[:-1])
+    }
+    assert narrowed == {first.id}
+
+    for option in ("--session", "--resume"):
+        values = {
+            item.value
+            for item in completion.get_completions(
+                ["chat", option], second.id[:-1]
+            )
+        }
+        assert values == {second.id}
+
+
+def test_slash_candidates() -> None:
+    """斜杠命令补全只给出当前词位置上的候选。"""
+    assert cli._slash_candidates("/perm") == ["/permission"]
+    assert cli._slash_candidates("/permission ") == list(cli.PRESETS)
+    assert cli._slash_candidates("/permission re") == ["read-only"]
+    assert cli._slash_candidates("/permission readonly") == []
+    assert cli._slash_candidates("/name ") == ["user", "agent"]
+    assert cli._slash_candidates("/name u") == ["user"]
+    assert cli._slash_candidates("/name user ") == []
+    assert cli._slash_candidates("/tool") == ["/tools"]
+    assert cli._slash_candidates("hello") == []
+
+
+class _FakeReadline:
+    """只提供补全器需要的 get_line_buffer。"""
+
+    def __init__(self, line: str) -> None:
+        self.line = line
+
+    def get_line_buffer(self) -> str:
+        return self.line
+
+
+def test_slash_completer_returns_matches_and_then_none() -> None:
+    """readline 依次用 state=0,1,... 取候选，取完后返回 None。"""
+    complete = cli._make_slash_completer(_FakeReadline("/permission "))  # type: ignore[arg-type]
+    assert complete("", 0) == "read-only"
+    assert complete("", 1) == "workspace-write"
+    assert complete("", 2) == "danger-full-access"
+    assert complete("", 3) is None
 
 
 def test_permission_is_persisted_across_resume(

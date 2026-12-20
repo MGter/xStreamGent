@@ -258,6 +258,34 @@ uv 为当前用户创建独立工具环境，和仓库的 `.venv` 分开。用 `
 `uv tool install --force --editable .` 替换入口。保留旧环境时，可在卸载 uv 工具后用
 `ln -s ~/.xsgent/bin/xsgent ~/.local/bin/xsgent` 恢复旧入口。
 
+### Shell 补全
+
+xsgent 使用 Click 自带的补全协议，安装后把补全脚本接入 shell（每个 shell 配置只需一次）：
+
+```bash
+# bash（~/.bashrc）
+eval "$(_XSGENT_COMPLETE=bash_source xsgent)"
+
+# zsh（~/.zshrc）
+eval "$(_XSGENT_COMPLETE=zsh_source xsgent)"
+
+# fish（~/.config/fish/config.fish）
+_XSGENT_COMPLETE=fish_source xsgent | source
+```
+
+支持补全子命令、选项、`--permission` 预设、`--cwd` 路径，以及 `resume <id>`、
+`--session`、`--resume` 的会话 id（只读会话目录，不解析会话内容）。
+交互模式里 `/permission`、`/name` 等斜杠命令也支持 Tab 补全。
+
+bash 也可以借助 bash-completion 按需加载，而不是每次启动 shell 都执行一次 xsgent：
+
+```bash
+_XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions/xsgent
+```
+
+注意：按 Tab 时 shell 会重新启动一次 xsgent 来取候选，因此补全延迟约等于一次
+`xsgent` 的 Python 启动时间（当前约 0.8 秒，因为入口导入了全部依赖）。
+
 ### 运行数据
 
 配置和会话默认保存在 `~/.xsgent/` 下，独立于 uv 工具环境。

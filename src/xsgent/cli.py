@@ -115,6 +115,20 @@ def _select_session(
         raise click.ClickException(str(exc)) from exc
 
 
+def _complete_session_id(
+    _ctx: click.Context, _param: click.Parameter, incomplete: str
+) -> list[str]:
+    """Tab 补全会话 id：按前缀过滤，失败时静默返回空列表（不让补全报错）。"""
+    try:
+        return [
+            session_id
+            for session_id in SessionStore().list_ids()
+            if session_id.startswith(incomplete)
+        ]
+    except Exception:  # 补全只是辅助功能，任何异常都当“没有候选”
+        return []
+
+
 def _announce_session(
     session: Session, renderer: TerminalRenderer, *, resumed: bool
 ) -> None:
@@ -190,13 +204,76 @@ def _read_line(user_name: str) -> str:
     return input(_input_prompt(user_name))
 
 
+# 交互模式里 /help 列出的斜杠命令；补全候选按这个顺序展示
+SLASH_COMMANDS = (
+    "/tools",
+    "/permission",
+    "/name",
+    "/session",
+    "/clear",
+    "/exit",
+    "/help",
+)
+
+
+def _slash_candidates(line: str) -> list[str]:
+    """按当前输入行给出要替换“当前词”的斜杠命令候选。"""
+    if not line.startswith("/"):
+        return []  # 普通聊天内容不补全，留给 readline 的默认行为
+    if " " not in line:
+        return [command for command in SLASH_COMMANDS if command.startswith(line)]
+
+    command, _, rest = line.partition(" ")
+    arguments = rest.split()
+    if line.endswith(" "):  # 光标在空格后：正在输入下一个全新参数
+        prefix = ""
+    else:
+        prefix = arguments[-1] if arguments else ""
+        arguments = arguments[:-1]
+    if arguments:
+        return []  # 暂不补全第二个及之后的参数
+    if command == "/permission":
+        return [preset for preset in PRESETS if preset.startswith(prefix)]
+    if command == "/name":
+        return [target for target in ("user", "agent") if target.startswith(prefix)]
+    return []
+
+
+def _make_slash_completer(readline_module: Any) -> Any:
+    """创建 readline 补全器：state==0 时按整行重算候选，后续 state 依次返回。"""
+    matches: list[str] = []
+
+    def complete(text: str, state: int) -> str | None:
+        nonlocal matches
+        if state == 0:
+            matches = [
+                candidate
+                for candidate in _slash_candidates(readline_module.get_line_buffer())
+                if candidate.startswith(text)
+            ]
+        return matches[state] if state < len(matches) else None
+
+    return complete
+
+
+def _enable_slash_completion(readline_module: Any) -> None:
+    """在交互输入里启用斜杠命令补全；失败只影响体验，不影响聊天。"""
+    try:
+        # 只按空白切词，否则默认分隔符会把 / 和 - 当成词边界
+        readline_module.set_completer_delims(" \t\n")
+        readline_module.set_completer(_make_slash_completer(readline_module))
+        readline_module.parse_and_bind("tab: complete")
+    except (AttributeError, ValueError):
+        pass
+
+
 def _input_history_path() -> Path:
     """readline 历史文件：~/.xsgent/history。"""
     return xsgent_home() / "history"
 
 
 def _load_input_history() -> Any | None:
-    """在真正的终端里启用 readline 输入历史；非终端或平台不支持时返回 None。"""
+    """在真正的终端里启用 readline 输入历史和斜杠命令补全；否则返回 None。"""
     if not sys.stdin.isatty():
         return None  # 管道 / 测试环境不需要行编辑，也不碰用户的历史文件
     try:
@@ -210,6 +287,7 @@ def _load_input_history() -> Any | None:
     except OSError:
         pass  # 第一次运行还没有历史文件，忽略即可
     readline.set_history_length(1000)
+    _enable_slash_completion(readline)
     return readline
 
 
@@ -494,12 +572,14 @@ def _add_session_options(func: Any) -> Any:
         "--resume",
         "resume_id",
         default=None,
+        shell_complete=_complete_session_id,
         help="--session 的别名：恢复指定会话。",
     )(func)
     func = click.option(
         "--session",
         "session_id",
         default=None,
+        shell_complete=_complete_session_id,
         help="恢复已有会话：传入之前显示的会话 id。",
     )(func)
     return func
@@ -550,7 +630,7 @@ def chat(
 
 @main.command()
 @_common_options
-@click.argument("session_id")
+@click.argument("session_id", shell_complete=_complete_session_id)
 def resume(
     cwd: Path,
     permission: str | None,

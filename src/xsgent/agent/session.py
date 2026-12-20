@@ -311,6 +311,22 @@ class SessionStore:
         summaries.sort(key=lambda summary: summary.modified_at, reverse=True)
         return summaries
 
+    def list_ids(self) -> list[str]:
+        """只列会话 id（按最近使用时间倒序）：只读目录项，不解析 JSONL 内容。"""
+        if not self.directory.is_dir():
+            return []
+        entries: list[tuple[float, str]] = []
+        for path in self.directory.glob("*.jsonl"):
+            if not SESSION_ID_PATTERN.fullmatch(path.stem):
+                continue  # 非法文件名不参与补全
+            try:
+                modified_at = path.stat().st_mtime
+            except OSError:
+                continue
+            entries.append((modified_at, path.stem))
+        entries.sort(reverse=True)  # 修改时间新的在前，id 作为同时间的稳定次序
+        return [session_id for _, session_id in entries]
+
     def latest(self, cwd: Path | None = None) -> SessionSummary:
         """找最近使用的会话；给了 cwd 就只找创建时工作目录相同的会话。"""
         summaries = self.list_sessions()
