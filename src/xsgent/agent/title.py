@@ -13,8 +13,8 @@ from xsgent.llm import LLM, TextDelta, TurnComplete
 
 TITLE_SYSTEM_PROMPT = (
     "You create a concise session title for a command-line coding agent conversation. "
-    "Summarize what the user asked for or the main topic of the conversation, "
-    "not the assistant's self-introduction or capability list. "
+    "Summarize the user's request or the main topic of the conversation; "
+    "do not describe the assistant or its capabilities. "
     f"Return only the title, at most {MAX_SESSION_TITLE_CHARS} characters, "
     "in the same language as the user's message. "
     "If the user only greets or makes small talk, use a short natural label for that. "
@@ -32,29 +32,14 @@ def _message_text(message: ChatCompletionMessageParam) -> str:
 
 
 def _conversation_excerpt(session: Session) -> str:
-    """拼出首次对话的用户问题 + 首个非空助手回复，作为标题生成的输入。"""
-    user_text = ""
-    assistant_text = ""
+    """取首条用户消息作为标题生成的输入（不用助手自我介绍污染主题）。"""
     for message in session.messages:
-        role = message.get("role")
-        text = _message_text(message)
-        if not text:
+        if message.get("role") != "user":
             continue
-        if role == "user" and not user_text:
-            user_text = text
-        elif role == "assistant" and user_text and not assistant_text:
-            assistant_text = text
-        if user_text and assistant_text:
-            break
-    if not user_text:
-        return ""
-    parts = [f"User request: {user_text[:_SOURCE_CHARS]}"]
-    if assistant_text:
-        parts.append(
-            f"Assistant reply (context only, do not title from its self-description): "
-            f"{assistant_text[:_SOURCE_CHARS]}"
-        )
-    return "\n".join(parts)
+        text = _message_text(message)
+        if text:
+            return f"User request: {text[:_SOURCE_CHARS]}"
+    return ""
 
 
 def clean_title(raw: str) -> str:
