@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
-import os  # 读取 NO_COLOR / TERM 等终端环境变量
 import sys  # 用来指定进程退出码、判断是否为终端
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
@@ -182,16 +181,8 @@ def _apply_name_options(
 
 
 def _input_prompt(user_name: str) -> str:
-    """交互输入的提示符；终端里用青色，管道和 NO_COLOR 下保持纯文本。"""
-    prompt = f"{user_name} › "
-    if (
-        sys.stdin.isatty()
-        and sys.stdout.isatty()
-        and os.environ.get("NO_COLOR") is None
-        and os.environ.get("TERM") != "dumb"
-    ):
-        return f"\033[1;36m{prompt}\033[0m"
-    return prompt
+    """交互输入的纯文本提示符，避免终端/readline 把 ANSI 转义显示成字符。"""
+    return f"{user_name} › "
 
 
 def _read_line(user_name: str) -> str:

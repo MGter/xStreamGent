@@ -233,19 +233,43 @@ xsgent sessions                    # 按最近使用倒序列出会话
 ## 安装与运行数据
 
 命令名、Python 包名和环境变量前缀统一为 `xsgent` / `XSGENT_`；聊天里默认显示名仍是
-助手 `xSgent`、用户 `user`。安装环境和所有运行数据都放在 `~/.xsgent/` 下：
+助手 `xSgent`、用户 `user`。
+
+### 当前用户开发安装
+
+在仓库根目录执行以下命令。需要 uv 和 Python 3.12 或更高版本，uv 可按需下载解释器。
+
+```bash
+uv tool install --editable .
+uv tool list
+(cd /tmp && xsgent --help)
+```
+
+uv 为当前用户创建独立工具环境，和仓库的 `.venv` 分开。用 `uv tool dir` 查看环境根目录，
+用 `uv tool dir --bin` 查看命令目录（Linux 默认 `~/.local/bin`）。若命令目录未加入
+`PATH`，执行 `uv tool update-shell` 后重新打开终端。
+
+在其他项目目录运行 `xsgent` 时，工作目录保持不变，Python 从本仓库的 `src` 加载代码。
+修改 Python 源码后重启命令即可生效。修改依赖、命令入口或移动仓库后，在仓库根目录执行
+`uv tool install --reinstall --editable .`。删除仓库前用 `uv tool uninstall xsgent` 卸载。
+
+旧版手工安装使用 `~/.xsgent/venv`。若 `~/.local/bin/xsgent` 已被占用，先用
+`ls -l ~/.local/bin/xsgent` 确认它指向 `~/.xsgent/bin/xsgent`，再执行
+`uv tool install --force --editable .` 替换入口。保留旧环境时，可在卸载 uv 工具后用
+`ln -s ~/.xsgent/bin/xsgent ~/.local/bin/xsgent` 恢复旧入口。
+
+### 运行数据
+
+配置和会话默认保存在 `~/.xsgent/` 下，独立于 uv 工具环境。
 
 ```text
 ~/.xsgent/
 ├── config.toml       # 配置文件
 ├── sessions/         # 会话 JSONL
-├── history           # 聊天输入历史
-├── venv/             # 安装用的虚拟环境（editable 安装指向本仓库源码）
-└── bin/xsgent        # 安装的命令入口（~/.local/bin/xsgent 指向它）
+└── history           # 聊天输入历史
 ```
 
-`~/.local/bin/xsgent` 只是为了让 `PATH` 里能找到命令的符号链接；安装本身在
-`~/.xsgent/venv`。运行数据根目录可以用环境变量 `XSGENT_HOME` 覆盖（测试和临时
+运行数据根目录可以用环境变量 `XSGENT_HOME` 覆盖（测试和临时
 环境使用）。旧版 `~/.config/gent`、`~/.local/share/gent`、`~/.local/state/gent`
 里的配置、会话和历史已迁移到 `~/.xsgent/`，旧的 XDG 路径不再读取。
 

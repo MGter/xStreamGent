@@ -13,8 +13,11 @@ from xsgent.llm import LLM, TextDelta, TurnComplete
 
 TITLE_SYSTEM_PROMPT = (
     "You create a concise session title for a command-line coding agent conversation. "
+    "Summarize what the user asked for or the main topic of the conversation, "
+    "not the assistant's self-introduction or capability list. "
     f"Return only the title, at most {MAX_SESSION_TITLE_CHARS} characters, "
     "in the same language as the user's message. "
+    "If the user only greets or makes small talk, use a short natural label for that. "
     "No quotes, no markdown, no leading label, and no trailing punctuation."
 )
 _SOURCE_CHARS = 800  # 摘要输入最多取每个角色多少字符，避免标题调用太长
@@ -45,9 +48,12 @@ def _conversation_excerpt(session: Session) -> str:
             break
     if not user_text:
         return ""
-    parts = [f"User: {user_text[:_SOURCE_CHARS]}"]
+    parts = [f"User request: {user_text[:_SOURCE_CHARS]}"]
     if assistant_text:
-        parts.append(f"Assistant: {assistant_text[:_SOURCE_CHARS]}")
+        parts.append(
+            f"Assistant reply (context only, do not title from its self-description): "
+            f"{assistant_text[:_SOURCE_CHARS]}"
+        )
     return "\n".join(parts)
 
 

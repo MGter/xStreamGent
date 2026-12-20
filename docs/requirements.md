@@ -29,6 +29,7 @@
 | R-0013 | 2026-12-20 | 会话列表/会话信息展示标题、创建日期、最新更新日期和 Token 用量 | 已完成 | [0008](decisions/0008-session-titles-and-metadata.md)、`src/xsgent/agent/session.py`、`src/xsgent/cli.py`、`tests/test_{session,cli}.py` |
 | R-0014 | 2026-12-20 | 项目命令/包/环境变量统一改名为 xsgent / XSGENT_，消除 gent 旧品牌 | 已完成 | [0009](decisions/0009-xsgent-brand-and-home.md)、`pyproject.toml`、`src/xsgent/`、`tests/`、`README.md`；验证：168 tests、ruff、pyright |
 | R-0015 | 2026-12-20 | 所有运行数据与安装集中到 ~/.xsgent（config/sessions/history/venv/bin）并迁移旧数据 | 已完成 | [0009](decisions/0009-xsgent-brand-and-home.md)、`src/xsgent/{config,cli}.py`、`src/xsgent/agent/session.py`；实际迁移见 `~/.xsgent/`；验证：`xsgent sessions` 可见迁移后的 5 个会话 |
+| R-0016 | 2026-12-20 | 修复聊天输入提示符的 ANSI 转义被原样显示；标题生成聚焦用户需求而不是助手自我介绍 | 已完成 | `src/xsgent/cli.py`、`src/xsgent/agent/title.py`、`tests/test_{cli,title}.py` |
 
 ## 历史决策索引
 

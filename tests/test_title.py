@@ -93,6 +93,8 @@ async def test_ensure_title_uses_model_and_records_usage(tmp_path: Path) -> None
     request = fake.requests[0]
     assert request[0]["role"] == "system"
     assert "session title" in request[0]["content"]
+    assert "self-introduction" in request[0]["content"]
+    assert "User request:" in request[1]["content"]
     assert "帮我修一下登录 bug" in request[1]["content"]
     assert "已定位到登录逻辑的问题。" in request[1]["content"]
 

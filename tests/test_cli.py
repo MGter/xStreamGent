@@ -646,6 +646,12 @@ def test_input_history_path_uses_xsgent_home(monkeypatch: Any, tmp_path: Path) -
     assert cli._load_input_history() is None
 
 
+def test_input_prompt_is_plain_text() -> None:
+    """交互提示符不带 ANSI 转义，避免被终端/readline 原样显示出来。"""
+    assert cli._input_prompt("user") == "user › "
+    assert "\033" not in cli._input_prompt("user")
+
+
 def test_permission_is_persisted_across_resume(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
