@@ -11,6 +11,8 @@ rich 的 Text 输出，终端不支持颜色时会自动退化成纯文本标签
 
 from __future__ import annotations
 
+from typing import Protocol
+
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.text import Text
@@ -23,6 +25,41 @@ from xsgent.llm import TokenUsage, ToolCall
 TOOL_RESULT_PREVIEW_LINES = 3
 # 预览最多保留的字符数（防止单行超长内容刷屏）
 TOOL_RESULT_PREVIEW_CHARS = 300
+
+
+class ChatRenderer(Protocol):
+    """聊天输出接口：行模式 TerminalRenderer 与 TUI 渲染器都实现同一组方法。"""
+
+    user_name: str
+    agent_name: str
+
+    def set_names(
+        self, *, user_name: str | None = None, agent_name: str | None = None
+    ) -> None: ...
+
+    def set_context(
+        self, *, model: str | None = None, permission: str | None = None
+    ) -> None: ...
+
+    def user(self, message: str) -> None: ...
+
+    def text(self, chunk: str) -> None: ...
+
+    def tool_call(self, call: ToolCall) -> None: ...
+
+    def tool_result(self, call: ToolCall, result: str) -> None: ...
+
+    def usage(self, turn_usage: TokenUsage, total_usage: TokenUsage) -> None: ...
+
+    def notice(self, message: str) -> None: ...
+
+    def warning(self, message: str) -> None: ...
+
+    def error(self, message: str) -> None: ...
+
+    def info(self, message: str, *, style: str = "dim") -> None: ...
+
+    def finish(self) -> None: ...
 
 
 def format_count(value: int) -> str:

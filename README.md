@@ -222,12 +222,21 @@ xsgent run "修复这个空指针"         # 单次任务，输出后退出
 xsgent run --resume <id> "问题"     # 在指定会话里续问一次
 xsgent run -c "问题"               # 在当前工作目录最近会话里续问一次
 xsgent sessions                    # 按最近使用倒序列出会话
+xsgent tui                         # Textual 全屏界面（新会话）
+xsgent tui -c                      # 用全屏界面继续最近会话
 ```
 
 公共选项：`--cwd <path>` 指定工作目录；`--permission <name>` 指定权限预设
 （`read-only` / `workspace-write` / `danger-full-access`）。未指定时新会话用
 `workspace-write`，恢复会话沿用会话里保存的权限状态；显式指定会切换并写入会话日志。
 `--agent-name <name>` / `--user-name <name>` 设置聊天双方的显示名称。
+
+`xsgent tui` 是 Textual 写的全屏界面：顶部状态栏（标题、模型、权限、沙箱后端、累计用量）、
+消息气泡、工具调用/结果块、审批弹窗、斜杠命令补全与输入历史；同样支持
+`--session` / `--resume` / `-c` / `--permission` / `--cwd` / `--agent-name` /
+`--user-name`。`Ctrl+C` 中断当前回合（空闲时清空输入行），`Ctrl+Q` 或 `/exit` 退出。
+行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
+[设计稿 0002](docs/designs/0002-tui.md)。
 
 ## 权限预设
 

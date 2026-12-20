@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
 import sys  # 用来指定进程退出码、判断是否为终端
+from collections.abc import Sequence  # responders 参数类型
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
 from typing import Any  # readline 模块等“任意类型”
@@ -41,7 +42,7 @@ from xsgent.agent.title import ensure_session_title  # 首次对话后生成会�
 from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
 from xsgent.config import ConfigError, Settings, load_settings, xsgent_home  # 配置加载
 from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
-from xsgent.render import TerminalRenderer, format_count  # 终端输出的角色化排版
+from xsgent.render import ChatRenderer, TerminalRenderer, format_count  # 终端输出的角色化排版
 
 
 async def _run_agent_turn(
@@ -49,9 +50,15 @@ async def _run_agent_turn(
     question: str,
     registry: ToolRegistry,
     session: Session,
-    printer: TerminalRenderer,
+    printer: ChatRenderer,
+    *,
+    responders: Sequence[ApprovalResponder] | None = None,
 ) -> None:
-    """运行一次用户提问（一个 Agent 回合），共用传入的会话。"""
+    """运行一次用户提问（一个 Agent 回合），共用传入的会话。
+
+    responders 为 None 时沿用终端逻辑（真 TTY 才挂 y/n 应答者）；
+    传入序列时只用这些应答者（TUI 传自己的弹窗应答者）。
+    """
     llm = LLM(settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
     # 配了 judge_model 时评估器单独用一个模型客户端；否则复用主模型客户端
     judge_llm: LLM | None = None
@@ -60,10 +67,13 @@ async def _run_agent_turn(
     printer.set_context(
         model=settings.model, permission=session.permission.describe()
     )
-    responders: list[ApprovalResponder] = []
-    if _stdin_is_interactive():
-        responders.append(terminal_responder())
-    approval = ApprovalService(session, responders=responders)
+    approval_responders: list[ApprovalResponder] = []
+    if responders is None:
+        if _stdin_is_interactive():
+            approval_responders.append(terminal_responder())
+    else:
+        approval_responders.extend(responders)
+    approval = ApprovalService(session, responders=approval_responders)
     agent = Agent(
         llm=llm,
         judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
@@ -101,7 +111,7 @@ async def _run_agent_turn(
 async def _compact_session_turn(
     settings: Settings,
     session: Session,
-    renderer: TerminalRenderer,
+    renderer: ChatRenderer,
     instruction: str,
 ) -> None:
     """手动 /compact：用一次模型调用把较早历史压成交接摘要。"""
@@ -191,7 +201,7 @@ def _complete_session_id(
 
 
 def _announce_session(
-    session: Session, renderer: TerminalRenderer, *, resumed: bool
+    session: Session, renderer: ChatRenderer, *, resumed: bool
 ) -> None:
     """启动时显示会话 id；恢复时附带消息数。"""
     if resumed:
@@ -214,7 +224,7 @@ def _format_time(value: str) -> str:
 
 def _print_permission_warning(
     state: PermissionState,
-    renderer: TerminalRenderer,
+    renderer: ChatRenderer,
     provider: SandboxProvider | None,
 ) -> None:
     """启动时说明危险模式、沙箱后端缺失或部分强制执行。"""
@@ -398,7 +408,7 @@ GOAL_CLEAR_ALIASES = frozenset({"clear", "stop", "off", "reset", "none", "cancel
 GOAL_ARGUMENT_COMPLETIONS = ("clear", "pause", "resume", "budget")
 
 
-def _print_goal_status(session: Session, renderer: TerminalRenderer) -> None:
+def _print_goal_status(session: Session, renderer: ChatRenderer) -> None:
     """展示当前 /goal 目标的状态、轮数、用量与最近评估。"""
     goal = session.goal
     if goal is None:
@@ -430,7 +440,7 @@ def _handle_goal_command(
     argument: str,
     *,
     session: Session,
-    renderer: TerminalRenderer,
+    renderer: ChatRenderer,
     max_rounds: int,
 ) -> str | None:
     """处理 /goal 命令；返回要立即运行的提问文本（条件或续跑消息），否则 None。"""
@@ -526,14 +536,14 @@ def _handle_goal_command(
     return goal.objective
 
 
-def _handle_slash_command(
+async def _handle_slash_command(
     command: str,
     *,
     settings: Settings,
     session: Session,
     store: SessionStore,
     root: Path,
-    renderer: TerminalRenderer,
+    renderer: ChatRenderer,
     provider: SandboxProvider | None,
 ) -> tuple[Session, bool]:
     """处理 /tools、/session、/clear、/exit 等命令，返回 (会话, 是否继续)。"""
@@ -555,9 +565,7 @@ def _handle_slash_command(
 
     if name == "/compact":
         try:
-            asyncio.run(
-                _compact_session_turn(settings, session, renderer, argument)
-            )
+            await _compact_session_turn(settings, session, renderer, argument)
         except KeyboardInterrupt:
             renderer.info("已取消压缩。", style="yellow")
         return session, True
@@ -736,14 +744,16 @@ def _chat_loop(
                         max_rounds=settings.goal_max_rounds,
                     )
                 else:
-                    session, keep_going = _handle_slash_command(
-                        text,
-                        settings=settings,
-                        session=session,
-                        store=store,
-                        root=root,
-                        renderer=renderer,
-                        provider=provider,
+                    session, keep_going = asyncio.run(
+                        _handle_slash_command(
+                            text,
+                            settings=settings,
+                            session=session,
+                            store=store,
+                            root=root,
+                            renderer=renderer,
+                            provider=provider,
+                        )
                     )
                     if not keep_going:
                         return
@@ -860,7 +870,8 @@ def _add_session_options(func: Any) -> Any:
 def main() -> None:
     """从零实现的命令行 agent。
 
-    子命令：chat 交互对话；run 单次提问；resume 恢复指定会话；sessions 列出会话。
+    子命令：chat 交互对话；run 单次提问；resume 恢复指定会话；sessions 列出会话；
+    tui 进入全屏文本界面。
     """
 
 
@@ -992,6 +1003,51 @@ def run(
 
     # 打印会话 id，方便之后用 resume / --session 继续
     renderer.info(f"会话：{session.id}（用 xsgent resume {session.id} 继续）")
+
+
+@main.command()
+@_common_options
+@_add_session_options
+def tui(
+    cwd: Path,
+    permission: str | None,
+    user_name: str | None,
+    agent_name: str | None,
+    session_id: str | None,
+    resume_id: str | None,
+    continue_latest: bool,
+) -> None:
+    """进入全屏文本界面（Textual TUI）；不带会话选项时新建会话。"""
+    from xsgent.tui.app import XsgentApp  # 惰性导入：不让其他子命令背负 TUI 依赖
+
+    settings = _load_settings()
+    store = SessionStore()
+    session = _select_session(
+        store,
+        cwd,
+        session_id=session_id,
+        resume_id=resume_id,
+        continue_latest=continue_latest,
+    )
+    resumed = session_id is not None or resume_id is not None or continue_latest
+    _apply_permission_option(session, permission)
+    _apply_name_options(
+        session,
+        settings,
+        is_new=not resumed,
+        user_name=user_name,
+        agent_name=agent_name,
+    )
+    provider = select_sandbox_provider()
+    app = XsgentApp(
+        settings=settings,
+        root=cwd,
+        store=store,
+        session=session,
+        resumed=resumed,
+        provider=provider,
+    )
+    app.run()
 
 
 @main.command()
