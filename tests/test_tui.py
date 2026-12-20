@@ -463,3 +463,36 @@ async def test_tui_read_file_result_is_syntax_highlighted(
         assert len(syntax_parts) == 1
         assert "def hello" in syntax_parts[0].code
         assert "def hello" in _plain(block)
+
+
+async def test_slash_goal_sets_goal_and_runs_turn(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """合并 /goal 后 TUI 也能设置目标，并立即把目标条件作为问题跑一轮。"""
+    app, session = _make_app(monkeypatch, tmp_path)
+    asked: list[str] = []
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        asked.append(question)
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/goal 完成 TUI 与 /goal 的合并"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        assert session.goal is not None
+        assert session.goal.objective == "完成 TUI 与 /goal 的合并"
+        assert asked == ["完成 TUI 与 /goal 的合并"]

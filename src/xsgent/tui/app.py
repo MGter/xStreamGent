@@ -30,6 +30,7 @@ from xsgent.agent.session import Session, SessionStore, is_checkpoint_message
 from xsgent.agent.tools import build_default_registry
 from xsgent.cli import (
     _announce_session,
+    _handle_goal_command,
     _handle_slash_command,
     _print_permission_warning,
     _run_agent_turn,
@@ -252,8 +253,8 @@ class XsgentApp(App[None]):
 
     # ---- 回合与命令 -------------------------------------------------------
 
-    @work(exclusive=True, group="turn")
-    async def _run_turn(self, question: str) -> None:
+    async def _execute_turn(self, question: str) -> None:
+        """跑一个 Agent 回合；busy 状态与收尾由调用方的 worker 负责。"""
         renderer = self._renderer
         renderer.user(question)
         try:
@@ -277,28 +278,45 @@ class XsgentApp(App[None]):
         except asyncio.CancelledError:
             renderer.info("已取消本轮。", style="yellow")
             raise
+
+    @work(exclusive=True, group="turn")
+    async def _run_turn(self, question: str) -> None:
+        try:
+            await self._execute_turn(question)
         finally:
-            await renderer.idle()
+            await self._renderer.idle()
             self._end_busy()
 
     @work(exclusive=True, group="turn")
     async def _run_slash(self, text: str) -> None:
         keep_going = True
         try:
-            session, keep_going = await _handle_slash_command(
-                text,
-                settings=self._settings,
-                session=self._session,
-                store=self._store,
-                root=self._root,
-                renderer=self._renderer,
-                provider=self._provider,
-            )
-            if session is not self._session:
-                self._session = session
-                self._renderer.set_names(
-                    user_name=session.user_name, agent_name=session.agent_name
+            name, _, argument = text.partition(" ")
+            if name == "/goal":
+                # 与行模式一致：/goal 设置/恢复时返回要立即运行的提问文本
+                question = _handle_goal_command(
+                    argument.strip(),
+                    session=self._session,
+                    renderer=self._renderer,
+                    max_rounds=self._settings.goal_max_rounds,
                 )
+                if question is not None:
+                    await self._execute_turn(question)
+            else:
+                session, keep_going = await _handle_slash_command(
+                    text,
+                    settings=self._settings,
+                    session=self._session,
+                    store=self._store,
+                    root=self._root,
+                    renderer=self._renderer,
+                    provider=self._provider,
+                )
+                if session is not self._session:
+                    self._session = session
+                    self._renderer.set_names(
+                        user_name=session.user_name, agent_name=session.agent_name
+                    )
         finally:
             await self._renderer.idle()
             if keep_going:
