@@ -21,8 +21,8 @@ DEFAULT_MODEL = "gpt-4o-mini"
 # 默认上下文预算（估算 Token 数）；超过后 Agent 会裁剪较早的对话
 DEFAULT_MAX_CONTEXT_TOKENS = 128_000
 # 聊天里的默认显示名称
-DEFAULT_AGENT_NAME = "gent"
-DEFAULT_USER_NAME = "你"
+DEFAULT_AGENT_NAME = "xSgent"
+DEFAULT_USER_NAME = "user"
 MAX_NAME_LENGTH = 40
 
 # 环境变量名按顺序查找，取第一个非空的值。

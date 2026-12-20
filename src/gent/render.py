@@ -279,13 +279,19 @@ class TerminalRenderer:
             context_parts.append(f"模型 {self._model}")
         if self._permission:
             context_parts.append(f"权限 {self._permission}")
-        context = f"{' · '.join(context_parts)} · " if context_parts else ""
+        if context_parts:
+            self._write(Text(f"  · {' · '.join(context_parts)}", style="dim"))
         self._write(
             Text(
-                f"  · {context}用量  本次 输入 {format_count(turn_usage.prompt_tokens)} / "
+                f"  · 用量  本次  输入 {format_count(turn_usage.prompt_tokens)} / "
                 f"输出 {format_count(turn_usage.completion_tokens)} / "
-                f"合计 {format_count(turn_usage.total_tokens)}；"
-                f"累计 输入 {format_count(total_usage.prompt_tokens)} / "
+                f"合计 {format_count(turn_usage.total_tokens)}",
+                style="dim",
+            )
+        )
+        self._write(
+            Text(
+                f"{' ' * 10}累计  输入 {format_count(total_usage.prompt_tokens)} / "
                 f"输出 {format_count(total_usage.completion_tokens)} / "
                 f"合计 {format_count(total_usage.total_tokens)}",
                 style="dim",

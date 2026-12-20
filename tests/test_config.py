@@ -69,6 +69,8 @@ def test_missing_file_uses_defaults(tmp_path: Path) -> None:
     assert settings.max_context_tokens == DEFAULT_MAX_CONTEXT_TOKENS
     assert settings.agent_name == DEFAULT_AGENT_NAME
     assert settings.user_name == DEFAULT_USER_NAME
+    assert settings.agent_name == "xSgent"
+    assert settings.user_name == "user"
 
 
 def test_openai_key_is_fallback(tmp_path: Path) -> None:

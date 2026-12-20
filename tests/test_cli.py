@@ -313,11 +313,9 @@ def test_usage_is_printed(monkeypatch: Any, tmp_path: Path) -> None:
     result = CliRunner().invoke(cli.main, ["run", "--cwd", str(tmp_path), "hi"])
 
     assert result.exit_code == 0, result.output
-    expected = (
-        "模型 test-model · 权限 workspace-write · 用量  本次 输入 10 / 输出 5 / 合计 15；"
-        "累计 输入 10 / 输出 5 / 合计 15"
-    )
-    assert expected in result.output
+    assert "  · 模型 test-model · 权限 workspace-write\n" in result.output
+    assert "  · 用量  本次  输入 10 / 输出 5 / 合计 15\n" in result.output
+    assert (" " * 10 + "累计  输入 10 / 输出 5 / 合计 15\n") in result.output
 
 
 def test_one_shot_session_can_be_resumed(monkeypatch: Any, tmp_path: Path) -> None:
@@ -855,7 +853,7 @@ def test_chat_name_command_updates_prompt_and_session(
     lines = iter(
         [
             "/name user 用户A",
-            "/name agent xSgent",
+            "/name agent 助手B",
             "/name",
             "/session",
             "/exit",
@@ -870,10 +868,10 @@ def test_chat_name_command_updates_prompt_and_session(
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    assert names_seen[0] == "你"
+    assert names_seen[0] == "user"
     assert names_seen[1] == "用户A"
-    assert "名称已更新：用户 用户A；助手 xSgent" in result.output
-    assert "用户名称：用户A；助手名称：xSgent" in result.output
+    assert "名称已更新：用户 用户A；助手 助手B" in result.output
+    assert "用户名称：用户A；助手名称：助手B" in result.output
 
     session_id = _session_id(result.output)
     path = tmp_path / "xdg-data" / "gent" / "sessions" / f"{session_id}.jsonl"
@@ -886,6 +884,6 @@ def test_chat_name_command_updates_prompt_and_session(
         for event in events
     )
     assert any(
-        event["type"] == "identity/agent" and event["name"] == "xSgent"
+        event["type"] == "identity/agent" and event["name"] == "助手B"
         for event in events
     )

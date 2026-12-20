@@ -30,15 +30,19 @@
 
 `TerminalRenderer.set_context(model=..., permission=...)` 保存当前上下文；CLI 每回合
 在跑 Agent 前设置（模型来自 `Settings.model`，权限用 `session.permission.describe()`）。
-用量脚注变为：
+用量脚注改为分行对齐：
 
-`· 模型 gpt-x · 权限 workspace-write · 用量  本次 输入 ...；累计 ...`
+```text
+  · 模型 gpt-x · 权限 workspace-write
+  · 用量  本次  输入 ... / 输出 ... / 合计 ...
+          累计  输入 ... / 输出 ... / 合计 ...
+```
 
 `/session` 也显示模型名和当前权限。
 
 ### 4. 聊天名称
 
-- 默认助手名 `gent`、用户名 `你`；配置项 `agent_name` / `user_name`，环境变量
+- 默认助手名 `xSgent`、用户名 `user`；配置项 `agent_name` / `user_name`，环境变量
   `GENT_AGENT_NAME` / `GENT_USER_NAME`，配置文件同名键；CLI 选项 `--agent-name` /
   `--user-name`。
 - `gent chat` 支持 `/name` 查看、`/name user <名字>`、`/name agent <名字>` 修改。

@@ -23,6 +23,8 @@
 | R-0007 | 2026-12-20 | 每次模型输出带上当前模型名与权限模式等上下文 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`src/gent/cli.py`、`tests/test_render.py`、`tests/test_cli.py` |
 | R-0008 | 2026-12-20 | 聊天支持设置双方名称（默认助手 gent、用户“你”），可配置并持久化到会话 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/{config,session,cli,prompt,render}.py`、`tests/test_{config,session,cli,prompt,render}.py` |
 | R-0009 | 2026-12-20 | 助手 Markdown 输出做终端排版，并尽量在流式输出中按完成块渲染 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_render.py` |
+| R-0010 | 2026-12-20 | 默认聊天名称改为助手 xSgent、用户 user（取代 R-0008 中的默认值） | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/config.py`、`tests/test_{config,session,render,cli}.py` |
+| R-0011 | 2026-12-20 | 模型/权限/用量统计分行对齐排版 | 已完成 | [0007](decisions/0007-ux-rendering-and-names.md)、`src/gent/render.py`、`tests/test_{render,cli}.py` |
 
 ## 历史决策索引
 

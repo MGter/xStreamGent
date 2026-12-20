@@ -352,16 +352,16 @@ def test_names_roundtrip_and_noop(tmp_path: Path) -> None:
     """名称更新写 identity 事件；重新加载后保留，重复设置不写事件。"""
     store = SessionStore(tmp_path)
     session = store.create(tmp_path)
-    assert session.user_name == "你"
-    assert session.agent_name == "gent"
+    assert session.user_name == "user"
+    assert session.agent_name == "xSgent"
 
     assert session.set_names(user_name="用户A") is True
-    assert session.set_names(agent_name="xSgent") is True
-    assert session.set_names(user_name="用户A", agent_name="xSgent") is False
+    assert session.set_names(agent_name="助手B") is True
+    assert session.set_names(user_name="用户A", agent_name="助手B") is False
 
     loaded = store.load(session.id)
     assert loaded.user_name == "用户A"
-    assert loaded.agent_name == "xSgent"
+    assert loaded.agent_name == "助手B"
     assert session.path is not None
     events = [
         json.loads(line)
@@ -373,7 +373,7 @@ def test_names_roundtrip_and_noop(tmp_path: Path) -> None:
         "identity/agent",
     ]
     assert events[1]["name"] == "用户A"
-    assert events[2]["name"] == "xSgent"
+    assert events[2]["name"] == "助手B"
 
 
 def test_invalid_names_raise(tmp_path: Path) -> None:

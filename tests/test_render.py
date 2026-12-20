@@ -16,7 +16,7 @@ from gent.render import (
 
 
 def _renderer(
-    *, user_name: str = "你", agent_name: str = "gent"
+    *, user_name: str = "user", agent_name: str = "xSgent"
 ) -> tuple[TerminalRenderer, StringIO]:
     """造一个不带颜色的渲染器，方便直接检查纯文本布局。"""
     stream = StringIO()
@@ -58,14 +58,12 @@ def test_roles_are_labeled_and_ordered() -> None:
     renderer.finish()
 
     output = stream.getvalue()
-    assert output.startswith("你 › 修复 bug\n\n● gent\n先看一下\n")
-    assert output.count("● gent") == 1  # 同一次回答的多个流式片段只有一个标签
+    assert output.startswith("user › 修复 bug\n\n● xSgent\n先看一下\n")
+    assert output.count("● xSgent") == 1  # 同一次回答的多个流式片段只有一个标签
     assert "  ▸ 工具调用  write_file " in output
     assert "  ↳ 工具结果  退出码：0\n              全部通过\n" in output
-    assert (
-        "  · 用量  本次 输入 10 / 输出 5 / 合计 15；"
-        "累计 输入 20 / 输出 8 / 合计 28\n" in output
-    )
+    assert "  · 用量  本次  输入 10 / 输出 5 / 合计 15\n" in output
+    assert (" " * 10 + "累计  输入 20 / 输出 8 / 合计 28\n") in output
     assert output.endswith("\n\n")  # finish 收好行尾并留一个空行
 
 
@@ -133,7 +131,7 @@ def test_incomplete_markdown_is_flushed_on_finish() -> None:
 
 
 def test_text_after_tool_gets_a_new_assistant_label() -> None:
-    """工具调用前后的两段模型文本各有一个 `● gent` 标签。"""
+    """工具调用前后的两段模型文本各有一个 `● xSgent` 标签。"""
     renderer, stream = _renderer()
     renderer.text("先调用工具")
     renderer.tool_call(_call())
@@ -142,9 +140,9 @@ def test_text_after_tool_gets_a_new_assistant_label() -> None:
     renderer.finish()
 
     output = stream.getvalue()
-    assert output.count("● gent") == 2
+    assert output.count("● xSgent") == 2
     assert "先调用工具\n\n  ▸ 工具调用" in output
-    assert "  ↳ 工具结果  已写入 a.txt（2 字符）\n\n● gent\n完成了。" in output
+    assert "  ↳ 工具结果  已写入 a.txt（2 字符）\n\n● xSgent\n完成了。" in output
 
 
 def test_notice_and_warning_use_distinct_labels() -> None:
@@ -169,9 +167,9 @@ def test_usage_includes_model_permission_and_humanized_counts() -> None:
         TokenUsage(prompt_tokens=125_100, completion_tokens=2_500, total_tokens=127_600),
     )
     output = stream.getvalue()
-    assert "模型 gpt-x · 权限 read-only · 用量" in output
-    assert "本次 输入 17.2K / 输出 170 / 合计 17.3K" in output
-    assert "累计 输入 125.1K / 输出 2.5K / 合计 127.6K" in output
+    assert "  · 模型 gpt-x · 权限 read-only\n" in output
+    assert "  · 用量  本次  输入 17.2K / 输出 170 / 合计 17.3K\n" in output
+    assert (" " * 10 + "累计  输入 125.1K / 输出 2.5K / 合计 127.6K\n") in output
 
 
 def test_format_count_units() -> None:

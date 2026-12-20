@@ -220,9 +220,9 @@ gent sessions                    # 按最近使用倒序列出会话
   补渲染。代码围栏要等闭合后整体渲染，因此长代码块不会逐 token 出现。
 - 工具结果默认只显示前 3 行（最多 300 字符），超出时提示还有多少行/后续省略；
   完整结果仍会回传给模型。
-- Token 用量使用 K/M/B 等递进单位（例如 `17165` 显示为 `17.2K`）；每次用量脚注
-  带上当前模型与权限模式，`/session` 也会显示模型和名称。
-- 聊天双方名称默认助手 `gent`、用户 `你`。可通过配置文件 `agent_name` / `user_name`、
+- Token 用量使用 K/M/B 等递进单位（例如 `17165` 显示为 `17.2K`）；每次输出按
+  “模型/权限”一行、“本次用量”和“累计用量”两行对齐排版，`/session` 也会显示模型和名称。
+- 聊天双方名称默认助手 `xSgent`、用户 `user`。可通过配置文件 `agent_name` / `user_name`、
   环境变量 `GENT_AGENT_NAME` / `GENT_USER_NAME` 或 CLI 选项
   `--agent-name` / `--user-name` 设置；`gent chat` 里用 `/name` 查看，
   `/name user <名字>`、`/name agent <名字>` 修改。
@@ -240,8 +240,8 @@ gent sessions                    # 按最近使用倒序列出会话
 | Base URL | `GENT_BASE_URL`（回退 `OPENAI_BASE_URL`） | `base_url` | `https://api.openai.com/v1` |
 | 模型 | `GENT_MODEL` | `model` | `gpt-4o-mini` |
 | 上下文预算（估算 Token） | `GENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `128000` |
-| 助手名称 | `GENT_AGENT_NAME` | `agent_name` | `gent` |
-| 用户名称 | `GENT_USER_NAME` | `user_name` | `你` |
+| 助手名称 | `GENT_AGENT_NAME` | `agent_name` | `xSgent` |
+| 用户名称 | `GENT_USER_NAME` | `user_name` | `user` |
 
 配置文件路径为 `$XDG_CONFIG_HOME/gent/config.toml`（未设置时为 `~/.config/gent/config.toml`），TOML 顶层键：
 
@@ -250,8 +250,8 @@ api_key = "..."
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
 max_context_tokens = 128000
-agent_name = "gent"
-user_name = "你"
+agent_name = "xSgent"
+user_name = "user"
 ```
 
 API key 只从环境变量或本地配置文件读取，不写进仓库。本地联调时可将 `GENT_BASE_URL` 指向 Magpie 网关、`GENT_MODEL=group/swam`（见 `docs/decisions/0001-m0-choices.md`）。
@@ -264,7 +264,7 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 
 ## 会话与交互模式（M2）
 
-- `gent chat`：交互模式，提示符 `你 ›`，输入 `/help` 查看命令；默认新建会话。
+- `gent chat`：交互模式，提示符 `user ›`（名称可配置），输入 `/help` 查看命令；默认新建会话。
 - `gent run "问题"`：单次任务，同样会创建会话，结束时打印会话 id。
 - 输出排版：用户问题以 `你 ›` 回显，模型正文前有 `● gent`，工具调用/结果缩进显示
   为 `▸ 工具调用` / `↳ 工具结果`，用量是暗色脚注；非终端环境自动退化为纯文本标签。
