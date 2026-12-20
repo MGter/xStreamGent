@@ -237,8 +237,7 @@ xsgent tui -c                      # 用全屏界面继续最近会话
 `--user-name`。`Ctrl+C` 中断当前回合（空闲时清空输入行），`Ctrl+Q` 或 `/exit` 退出。
 工具结果支持 Markdown / 行内样式、`git diff` 红绿高亮（diff 结果预览放宽到 12 行）与
 `read_file` 结果的语法着色；审批弹窗用 Rich Panel 展示调用参数和 `write_file` 的
-+N/-M 行变更统计。行模式（`chat` / `run` / `resume`）保持不变。示例图见
-[docs/designs/0002-tui-demo.png](docs/designs/0002-tui-demo.png)，实现取舍见
++N/-M 行变更统计。行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
 [设计稿 0002](docs/designs/0002-tui.md)。
 
 ## 权限预设
