@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import os  # 环境变量
 from collections.abc import Callable, Iterable, Mapping  # 类型标注
-from dataclasses import dataclass, field  # 结果对象
+from dataclasses import dataclass, field, replace  # 结果对象
 from importlib.metadata import entry_points  # 第三方插件发现
 from pathlib import Path  # 工作区
 
+from xsgent.agent.tools import Tool
 from xsgent.config import McpServerConfig, Settings, xsgent_home
 from xsgent.extensions.api import Plugin, PluginContext, PluginContribution, PluginError
 
@@ -27,13 +28,15 @@ class PluginStatus:
     error: str | None = None
     summary: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()  # 贡献的本地工具名
 
 
 @dataclass
 class LoadedExtensions:
-    """合并后的结果：最终的 MCP 服务器列表、插件提示词、插件状态与提示信息。"""
+    """合并后的结果：最终的 MCP 服务器列表、插件工具、插件提示词、插件状态与提示信息。"""
 
     mcp_servers: list[McpServerConfig] = field(default_factory=list)
+    tools: list[Tool] = field(default_factory=list)  # 插件贡献的本地工具（source=plugin:<名字>）
     prompt_notes: list[str] = field(default_factory=list)
     plugins: list[PluginStatus] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
@@ -91,7 +94,7 @@ def load_extensions(
     env: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> LoadedExtensions:
-    """按配置激活插件，合并它们贡献的 MCP 服务器与提示词；失败的插件只记提示。"""
+    """按配置激活插件，合并它们贡献的 MCP 服务器、工具与提示词；失败的插件只记提示。"""
     result = LoadedExtensions()
     if available is None:
         available = discover_plugins(notices=result.notices) if settings.plugins else {}
@@ -100,6 +103,7 @@ def load_extensions(
 
     configured = {plugin.name: plugin for plugin in settings.plugins}
     plugin_servers: list[McpServerConfig] = []
+    tool_owner: dict[str, str] = {}  # 工具名 → 插件名：插件之间重名先到先得
     for name in sorted(set(available) | set(configured)):
         config = configured.get(name)
         entry = available.get(name)
@@ -144,6 +148,18 @@ def load_extensions(
         )
         status.mcp_servers = tuple(server.name for server in servers)
         plugin_servers.extend(servers)
+        accepted: list[str] = []
+        for tool in contribution.tools:
+            if tool.name in tool_owner:
+                result.notices.append(
+                    f"插件 {name} 提供的工具 {tool.name} 与插件 {tool_owner[tool.name]} 重名，"
+                    "已忽略。"
+                )
+                continue
+            tool_owner[tool.name] = name
+            accepted.append(tool.name)
+            result.tools.append(replace(tool, source=f"plugin:{name}"))
+        status.tools = tuple(accepted)
         result.prompt_notes.extend(note for note in contribution.prompt_notes if note.strip())
 
     # 合并：用户手写的 [mcp_servers.X] 优先；插件之间重名先到先得

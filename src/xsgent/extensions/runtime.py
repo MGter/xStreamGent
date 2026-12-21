@@ -43,9 +43,15 @@ class ExtensionRuntime:
         return notices
 
     async def prepare_turn(self, registry: ToolRegistry, notice: Notice) -> list[str]:
-        """回合开始：报告新问题、注册 MCP 工具，返回要追加的系统提示词片段。"""
+        """回合开始：报告新问题、注册插件工具与 MCP 工具，返回要追加的系统提示词片段。
+
+        已注册的同名工具（内置工具或上一回合注册过的）优先，插件工具不覆盖它们。
+        """
         for message in self.take_notices():
             notice(message)
+        for tool in self._loaded.tools:
+            if registry.get(tool.name) is None:
+                registry.register(tool)
         notes = list(self._loaded.prompt_notes)
         if self.mcp is None:
             return notes
