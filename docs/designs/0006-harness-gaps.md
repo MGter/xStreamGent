@@ -205,17 +205,30 @@ PTC 批处理工具的收益大部分由 H10.5 的并发只读调用覆盖。
 - [ ] Hooks：PreToolUse / PostToolUse / UserPromptSubmit / Stop。
 - [ ] Skills 与自定义斜杠命令。
 - [ ] 后台命令（`run_command` 的 `background=true` + 输出读取工具）与实时输出流。
-- [ ] 符号导航更多语言：用 `tree-sitter-language-pack`（2.x，预编译 400+ 语法）把 H1.6 扩展到
-  TS、Rust、Go、HTML 等。
-- [ ] C/C++ 语义导航（按需）：需要“查找引用 / 跳转到真实定义 / 宏展开后的结果 / 改名”时再做。
+- [x] 符号导航更多语言：TypeScript/TSX、JavaScript、Rust、Go、Java（`symbols/generic_lang.py`，
+  按“节点类型 → 规则”表驱动的通用遍历；限定名、impl/trait、Go 接收者方法、装饰器/属性算进范围）。
+  - 实测：`tree-sitter-language-pack` 1.x 起 wheel 不再内置语法，首次使用某语言时从 GitHub
+    下载并缓存（离线/受限网络下不可用）。所以可选依赖组 `langs` 用各语言独立的语法 wheel
+    （tree-sitter-typescript/-javascript/-rust/-go/-java，离线可用）；只装了 language pack 时
+    自动改用它，下载失败给出可操作的错误。
+- [x] C/C++ 语义导航（clangd）：`agent/lsp/` 最小异步 LSP 客户端（Content-Length 分帧、
+  initialize、didOpen/didChange、definition、references、workspace/symbol、shutdown/exit），
+  后台线程事件循环里每个 (命令, 工作区) 一个进程，首次调用才启动，挂了自动重启，退出时关闭。
+  工具 `lsp_definition` / `lsp_references`（只读）只在找到 clangd 时注册（`XSGENT_CLANGD` 可指定
+  路径或设为 off）；位置可用 line/column 或 symbol（借 tree-sitter 符号表定位）；
+  没有 `compile_commands.json` 时结果里提示生成方法。
+- [ ] C/C++ 语义导航（其余）：宏展开结果、改名。原始方案记录：需要“查找引用 / 跳转到真实定义 / 宏展开后的结果 / 改名”时再做。
   两条路：`clangd`（LSP，需要 `compile_commands.json`，CMake 用 `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`
   生成）或 `libclang` Python 绑定（PyPI `libclang` 18.x，自带 libclang，同样需要编译参数才准）。
   也可以直接配置 Serena 这类基于 LSP 的现成 MCP 服务器，不自己实现。
 
 ### H8 评测（P1，待排期）
 
-- [ ] `evals/`：10–20 条固定任务（临时目录 + 检查脚本），基于 H5 的 json 输出统计通过率、平均 token、
+- [x] `evals/`：10–20 条固定任务（临时目录 + 检查脚本），基于 H5 的 json 输出统计通过率、平均 token、
   平均轮数，支持改动前后对比。
+  - 实现：`evals/run.py` + 12 条任务（Python 与 C/C++ 混合），每条带参考解；`--dry-run` 不联网，
+    验证检查脚本对参考解通过、对初始文件失败（`tests/test_evals.py` 在 CI 里跑同样的校验）。
+    轮数 / 工具调用数从会话文件统计。见 `evals/README.md`。
 
 ## 3. 实施顺序
 

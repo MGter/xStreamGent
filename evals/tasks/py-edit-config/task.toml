@@ -1,0 +1,4 @@
+title = "用 edit_file 精确修改配置"
+prompt = "用 edit_file 修改 config/settings.ini：把 [database] 段的 max_connections 改为 64（[cache] 段里同名的配置保持不变），把 [server] 段的 debug 改为 false。其他内容（包括注释、空行、缩进）一律不动。"
+timeout = 300
+check = "{python} {task_dir}/check.py"

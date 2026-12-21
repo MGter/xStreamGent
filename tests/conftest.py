@@ -48,6 +48,8 @@ def _isolated_xsgent_home(
     home = tmp_path_factory.mktemp("xsgent-home")
     monkeypatch.setenv("XSGENT_HOME", str(home))
     monkeypatch.delenv("XSGENT_LOG_LEVEL", raising=False)
+    # 装了 clangd 的机器上默认工具列表会多出 lsp_*：测试默认关掉，需要的测试自己打开
+    monkeypatch.setenv("XSGENT_CLANGD", "off")
 
     # 设置页、启动预取都会请求 /models：测试里默认不联网，需要的测试用 fake_models_client
     monkeypatch.setattr("xsgent.model_catalog._client", lambda *a, **k: FakeModelsClient(None))

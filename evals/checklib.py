@@ -1,0 +1,117 @@
+"""检查脚本的公共小工具：读取回答、比较文件、运行命令、报告结果。
+
+检查脚本在工作区里运行（当前目录 = 工作区），用法::
+
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from checklib import answer, fail, passed, run, same_as_original
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import NoReturn
+
+WORKSPACE = Path.cwd()
+
+
+def task_dir() -> Path:
+    return Path(os.environ.get("EVAL_TASK_DIR", Path(sys.argv[0]).resolve().parent))
+
+
+def answer() -> str:
+    """模型的最终回答（dry-run 时是参考解的 ANSWER.txt，或空串）。"""
+    path = os.environ.get("EVAL_ANSWER_FILE")
+    if not path or not Path(path).is_file():
+        return ""
+    return Path(path).read_text(encoding="utf-8")
+
+
+def answer_line(prefix: str = "ANSWER:") -> str | None:
+    """回答里最后一个以 prefix 开头的行（去掉前缀与首尾空白、反引号和加粗符号）。"""
+    found = None
+    for line in answer().splitlines():
+        cleaned = line.strip().strip("`*").strip()
+        if cleaned.upper().startswith(prefix.upper()):
+            found = cleaned[len(prefix) :].strip().strip("`*").strip()
+    return found
+
+
+def fail(message: str) -> NoReturn:
+    print(f"FAIL: {message}")
+    sys.exit(1)
+
+
+def passed(message: str = "ok") -> NoReturn:
+    print(f"PASS: {message}")
+    sys.exit(0)
+
+
+def read(rel: str) -> str:
+    path = WORKSPACE / rel
+    if not path.is_file():
+        fail(f"缺少文件 {rel}")
+    return path.read_text(encoding="utf-8")
+
+
+def same_as_original(*rels: str) -> None:
+    """这些文件必须和任务初始文件一模一样（防止改测试、改题目）。"""
+    for rel in rels:
+        original = (task_dir() / "files" / rel).read_text(encoding="utf-8")
+        if read(rel) != original:
+            fail(f"{rel} 不应被修改")
+
+
+def run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120) -> tuple[int, str]:
+    """运行命令，返回 (退出码, stdout+stderr)。"""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd or WORKSPACE,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return 124, f"命令超时：{cmd}"
+    except OSError as exc:
+        return 127, f"无法运行 {cmd}：{exc}"
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def python(*args: str, cwd: Path | None = None, timeout: int = 120) -> tuple[int, str]:
+    return run([sys.executable, *args], cwd=cwd, timeout=timeout)
+
+
+def no_match(pattern: str, *globs: str) -> None:
+    """工作区里匹配 globs 的文件都不能出现 pattern（正则）。"""
+    regex = re.compile(pattern)
+    for glob in globs:
+        for path in WORKSPACE.glob(glob):
+            if ".git" in path.parts or not path.is_file():
+                continue
+            if regex.search(path.read_text(encoding="utf-8", errors="replace")):
+                fail(f"{path.relative_to(WORKSPACE)} 里仍然出现 {pattern!r}")
+
+
+def cmake_build_and_run(binary: str) -> str:
+    """cmake 配置 + 构建（构建目录是工作区里的 .eval-build），返回运行 binary 的输出。"""
+    build = WORKSPACE / ".eval-build"
+    code, out = run(["cmake", "-S", ".", "-B", str(build), "-DCMAKE_BUILD_TYPE=Release"])
+    if code != 0:
+        fail(f"cmake 配置失败：\n{out[-1500:]}")
+    code, out = run(["cmake", "--build", str(build), "-j", "4"], timeout=300)
+    if code != 0:
+        fail(f"编译失败：\n{out[-1500:]}")
+    code, out = run([str(build / binary)])
+    if code != 0:
+        fail(f"{binary} 运行失败（退出码 {code}）：\n{out[-1500:]}")
+    return out

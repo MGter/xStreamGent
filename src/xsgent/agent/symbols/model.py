@@ -35,6 +35,7 @@ class Symbol:
     qualname: str = ""
     signature: str = ""  # 名字之后的一行签名，例如 "(int x) const"
     decl: bool = False  # True 表示只是声明（函数原型、类内方法声明）
+    secondary: bool = False  # 附属块（Rust 的 impl）：同档匹配时排在正式定义之后
     aliases: tuple[str, ...] = ()
     children: list[Symbol] = field(default_factory=list)
 
@@ -100,5 +101,6 @@ def find_matches(result: ParseResult, query: str, line: int | None = None) -> li
             # 嵌套时取范围最小的那个
             return [min(containing, key=lambda s: s.end - s.start)]
         return []
+    primary = [s for s in best if not s.decl and not s.secondary]
     definitions = [s for s in best if not s.decl]
-    return definitions or best
+    return primary or definitions or best

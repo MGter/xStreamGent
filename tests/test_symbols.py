@@ -38,6 +38,16 @@ needs_web = pytest.mark.skipif(
     reason="没有安装 xsgent[web]",
 )
 
+
+def _lang_ready(key: str) -> bool:
+    lang = next(lang for lang in languages.LANGUAGES if lang.key == key)
+    return lang.dedicated_available()  # language pack 首次使用要联网，测试只认独立语法
+
+
+def needs_lang(key: str) -> pytest.MarkDecorator:
+    return pytest.mark.skipif(not _lang_ready(key), reason=f"没有安装 {key} 语法（xsgent[langs]）")
+
+
 PY_SOURCE = """
 import functools
 
@@ -334,6 +344,345 @@ async def test_css_outline_selectors_and_keyframes(tmp_path: Path) -> None:
     # 精确等于选择器的规则优先于选择器列表里包含它的规则
     exact = await _call(tmp_path, "read_symbol", path="site.css", name=".btn")
     assert exact.splitlines()[0] == "site.css:5 rule .btn"
+
+
+# ---------------- TypeScript / JavaScript / Rust / Go / Java（xsgent[langs]） ----------------
+
+TS_SOURCE = """
+export interface Shape {
+  area(): number;
+}
+
+type Id = string | number;
+
+export enum Color { Red, Green }
+
+namespace Geo {
+  export function dist(a: number, b: number): number {
+    return Math.abs(a - b);
+  }
+}
+
+@sealed
+export class Circle implements Shape {
+  constructor(private r: number) {}
+
+  area(): number {
+    return Math.PI * this.r ** 2;
+  }
+
+  scale = (k: number) => new Circle(this.r * k);
+}
+
+export const makeCircle = async (r: number): Promise<Circle> => {
+  return new Circle(r);
+};
+
+function helper(x: string): string {
+  return x;
+}
+"""
+
+
+@needs_lang("typescript")
+async def test_typescript_outline_and_read(tmp_path: Path) -> None:
+    _write(tmp_path, "src/shapes.ts", TS_SOURCE)
+    rows = _outline_rows(await _call(tmp_path, "outline", path="src/shapes.ts"))
+    assert rows == [
+        "interface Shape  [1-3]",
+        "method area(): number  [2 decl]",
+        "type Id = string | number  [5]",
+        "enum Color  [7]",
+        "namespace Geo  [9-13]",
+        "function dist(a: number, b: number): number  [10-12]",
+        "class Circle implements Shape  [15-24]",
+        "method constructor(private r: number)  [17]",
+        "method area(): number  [19-21]",
+        "method scale = (k: number)  [23]",
+        "function makeCircle = async (r: number): Promise<Circle>  [26-28]",
+        "function helper(x: string): string  [30-32]",
+    ]
+    # 装饰器与 export 都算进范围；限定名用 .
+    area = await _call(tmp_path, "read_symbol", path="src/shapes.ts", name="Circle.area")
+    assert area.splitlines()[0] == "src/shapes.ts:19-21 method Circle.area(): number"
+    circle = await _call(tmp_path, "read_symbol", path="src/shapes.ts", name="Circle")
+    assert "@sealed" in circle and "scale = " in circle
+    dist = await _call(tmp_path, "read_symbol", path="src/shapes.ts", name="Geo.dist")
+    assert "Math.abs" in dist
+    found = await _call(tmp_path, "find_symbol", name="makeCircle")
+    assert found.startswith("src/shapes.ts:26-28  function makeCircle")
+
+
+@needs_lang("tsx")
+async def test_tsx_components(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "App.tsx",
+        """
+        export function App() {
+          return <div className="app" />;
+        }
+
+        const Badge = ({ n }: { n: number }) => <span>{n}</span>;
+        """,
+    )
+    rows = _outline_rows(await _call(tmp_path, "outline", path="App.tsx"))
+    assert rows == ["function App()  [1-3]", "function Badge = ({ n }: { n: number })  [5]"]
+
+
+@needs_lang("javascript")
+async def test_javascript_classes_and_function_values(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "lib.js",
+        """
+        class Store extends Base {
+          constructor() {
+            super();
+          }
+          get(key) {
+            return this.data[key];
+          }
+          #secret() {}
+        }
+
+        function* ids() {}
+
+        export const handler = function (req) {
+          return req;
+        };
+
+        let notAFunction = 42;
+        """,
+    )
+    rows = _outline_rows(await _call(tmp_path, "outline", path="lib.js"))
+    assert rows == [
+        "class Store extends Base  [1-9]",
+        "method constructor()  [2-4]",
+        "method get(key)  [5-7]",
+        "method #secret()  [8]",
+        "function ids()  [11]",
+        "function handler = function (req)  [13-15]",
+    ]
+    get = await _call(tmp_path, "read_symbol", path="lib.js", name="Store.get")
+    assert "this.data[key]" in get
+
+
+RUST_SOURCE = """
+pub mod geom {
+    #[derive(Debug, Clone)]
+    pub struct Point<T> {
+        x: T,
+        y: T,
+    }
+
+    impl<T: Copy> Point<T> {
+        pub fn new(x: T, y: T) -> Self {
+            Point { x, y }
+        }
+    }
+
+    pub trait Area {
+        fn area(&self) -> f64;
+        fn describe(&self) -> String {
+            String::from("shape")
+        }
+    }
+
+    impl Area for Point<f64> {
+        fn area(&self) -> f64 {
+            0.0
+        }
+    }
+}
+
+pub enum Shape { Circle(f64), Square(f64) }
+
+type Pair = (i32, i32);
+
+fn main() {}
+"""
+
+
+@needs_lang("rust")
+async def test_rust_impls_traits_and_qualnames(tmp_path: Path) -> None:
+    _write(tmp_path, "src/lib.rs", RUST_SOURCE)
+    rows = _outline_rows(await _call(tmp_path, "outline", path="src/lib.rs"))
+    assert rows == [
+        "mod geom  [1-26]",
+        "struct Point<T>  [2-6]",
+        "impl Point (impl<T: Copy> Point<T>)  [8-12]",
+        "method new(x: T, y: T) -> Self  [9-11]",
+        "trait Area  [14-19]",
+        "method area(&self) -> f64  [15 decl]",
+        "method describe(&self) -> String  [16-18]",
+        "impl Area for Point (impl Area for Point<f64>)  [21-25]",
+        "method area(&self) -> f64  [22-24]",
+        "enum Shape  [28]",
+        "type Pair = (i32, i32)  [30]",
+        "function main()  [32]",
+    ]
+    # 方法挂在目标类型下：geom::Point::new；#[derive] 算进 struct 范围
+    new = await _call(tmp_path, "read_symbol", path="src/lib.rs", name="Point::new")
+    assert new.splitlines()[0] == "src/lib.rs:9-11 method geom::Point::new(x: T, y: T) -> Self"
+    point = await _call(tmp_path, "read_symbol", path="src/lib.rs", name="Point")
+    assert point.splitlines()[0].startswith("src/lib.rs:2-6 struct geom::Point")
+    assert "#[derive(Debug, Clone)]" in point
+    # trait 里的声明与 impl 里的定义同名：定义优先
+    area = await _call(tmp_path, "read_symbol", path="src/lib.rs", name="Point::area")
+    assert "0.0" in area
+    found = await _call(tmp_path, "find_symbol", name="area")
+    assert found.splitlines()[0].startswith("src/lib.rs:22-24  method geom::Point::area")
+
+
+@needs_lang("go")
+async def test_go_methods_types_and_interfaces(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "stack.go",
+        """
+        package stack
+
+        type Stack[T any] struct {
+            items []T
+        }
+
+        type Pusher interface {
+            Push(v int)
+        }
+
+        type (
+            ID   int
+            Name = string
+        )
+
+        func (s *Stack[T]) Push(v T) {
+            s.items = append(s.items, v)
+        }
+
+        func New[T any]() *Stack[T] {
+            return &Stack[T]{}
+        }
+        """,
+    )
+    rows = _outline_rows(await _call(tmp_path, "outline", path="stack.go"))
+    assert rows == [
+        "struct Stack[T any]  [3-5]",
+        "interface Pusher  [7-9]",
+        "method Push(v int)  [8 decl]",
+        "type ID int  [12]",
+        "type Name = string  [13]",
+        "method Stack.Push(v T)  [16-18]",
+        "function New[T any]() *Stack[T]  [20-22]",
+    ]
+    push = await _call(tmp_path, "read_symbol", path="stack.go", name="Stack.Push")
+    assert push.splitlines()[0] == "stack.go:16-18 method Stack.Push(v T)"
+    # 只给短名也能找到（限定名后缀匹配），定义排在接口声明前面
+    found = await _call(tmp_path, "find_symbol", name="Push")
+    assert found.splitlines()[0].startswith("stack.go:16-18  method Stack.Push")
+
+
+@needs_lang("java")
+async def test_java_nested_classes_and_overloads(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "src/App.java",
+        """
+        package demo;
+
+        @Service
+        public class App {
+            public App() {}
+
+            public int add(int a, int b) {
+                return a + b;
+            }
+
+            public double add(double a, double b) {
+                return a + b;
+            }
+
+            static class Helper {
+                void run() {}
+            }
+
+            enum Mode {
+                FAST, SLOW;
+                boolean quick() { return this == FAST; }
+            }
+        }
+
+        interface Greeter {
+            String greet(String name);
+        }
+
+        record Pair(int a, int b) {}
+        """,
+    )
+    rows = _outline_rows(await _call(tmp_path, "outline", path="src/App.java"))
+    assert rows == [
+        "class App  [3-23]",
+        "constructor App()  [5]",
+        "method add(int a, int b)  [7-9]",
+        "method add(double a, double b)  [11-13]",
+        "class Helper  [15-17]",
+        "method run()  [16]",
+        "enum Mode  [19-22]",
+        "method quick()  [21]",
+        "interface Greeter  [25-27]",
+        "method greet(String name)  [26 decl]",
+        "record Pair(int a, int b)  [29]",
+    ]
+    overloads = await _call(tmp_path, "read_symbol", path="src/App.java", name="App.add")
+    assert "2 个符号匹配" in overloads
+    second = await _call(tmp_path, "read_symbol", path="src/App.java", name="add", line=12)
+    assert "double a" in second
+    run = await _call(tmp_path, "read_symbol", path="src/App.java", name="App.Helper.run")
+    assert run.splitlines()[0] == "src/App.java:16 method App.Helper.run()"
+
+
+async def test_language_pack_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """独立语法没装、装了 tree-sitter-language-pack 时用它；加载失败给出可操作的错误。"""
+    import sys
+    import types
+
+    rust = next(lang for lang in languages.LANGUAGES if lang.key == "rust")
+    monkeypatch.setattr(Language, "dedicated_available", lambda self: False)
+    monkeypatch.setattr(Language, "pack_available", lambda self: self.pack_name is not None)
+    monkeypatch.setattr(languages, "_PARSERS", {})
+    assert rust.available()
+    assert "tree-sitter-language-pack" in rust.install_hint()
+
+    def failing(name: str) -> Any:
+        raise RuntimeError(f"Download error: {name}")
+
+    fake = types.ModuleType("tree_sitter_language_pack")
+    fake.get_language = failing  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", fake)
+    with pytest.raises(SymbolError, match=r"联网下载.*xsgent\[langs\]"):
+        languages.parse_source(rust, b"fn main() {}\n")
+
+    if _lang_ready("rust"):
+        import tree_sitter_rust
+        from tree_sitter import Language as TsLanguage
+
+        fake.get_language = lambda name: TsLanguage(tree_sitter_rust.language())  # type: ignore[attr-defined]
+        result = languages.parse_source(rust, b"fn main() {}\n")
+        assert [s.qualname for s, _ in result.walk()] == ["main"]
+
+
+def test_langs_registered_with_extensions() -> None:
+    for ext, key in {
+        ".ts": "typescript",
+        ".tsx": "tsx",
+        ".mjs": "javascript",
+        ".jsx": "javascript",
+        ".rs": "rust",
+        ".go": "go",
+        ".java": "java",
+    }.items():
+        lang = languages.language_for(Path(f"x{ext}"))
+        assert lang is not None and lang.key == key and lang.extra == "langs"
 
 
 # ---------------- 按需加载 ----------------

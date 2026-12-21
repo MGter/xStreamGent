@@ -1,0 +1,5 @@
+title = "C++ 跨文件重构：返回类型 int → double"
+prompt = "Shape::area() 现在返回 int，面积被截断了。把它改成返回 double，并更新所有派生类的实现和所有调用处，让 build/shapes 输出精确面积：每行格式为 `<名字> <面积，保留两位小数>`，最后一行是 `total <总面积，保留两位小数>`。项目用 CMake 构建（cmake -S . -B build && cmake --build build）。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "c++"]

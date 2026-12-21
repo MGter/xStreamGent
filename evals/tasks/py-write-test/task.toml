@@ -1,0 +1,4 @@
+title = "为已有函数编写单元测试"
+prompt = "为 interval.py 里的 merge_intervals 写单元测试，放在 tests/test_interval.py（用标准库 unittest，在项目根目录运行 python -m unittest discover -s tests 能跑通）。至少覆盖：有重叠的区间、首尾相接的区间（如 [1,2] 和 [2,3] 要合并）、乱序输入、一个区间完全包含另一个、空输入。不要修改 interval.py。"
+timeout = 600
+check = "{python} {task_dir}/check.py"
