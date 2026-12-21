@@ -56,9 +56,7 @@ def test_file_is_used_when_env_missing(tmp_path: Path) -> None:
     """环境变量没有提供时，应该使用配置文件里的值。"""
     path = _write(
         tmp_path,
-        'api_key = "file-key"\n'
-        'base_url = "http://file.example/v1"\n'
-        'model = "file-model"\n',
+        'api_key = "file-key"\nbase_url = "http://file.example/v1"\nmodel = "file-model"\n',
     )
     settings = load_settings(env={}, path=path)  # env={} 表示一个环境变量都没有
     assert settings.api_key.get_secret_value() == "file-key"
@@ -186,9 +184,7 @@ def test_names_from_env_and_file(tmp_path: Path) -> None:
     """名称支持环境变量覆盖配置文件，也允许中文和空格。"""
     path = _write(
         tmp_path,
-        'api_key = "k"\n'
-        'agent_name = "文件助手"\n'
-        'user_name = "文件用户"\n',
+        'api_key = "k"\nagent_name = "文件助手"\nuser_name = "文件用户"\n',
     )
     from_file = load_settings(env={}, path=path)
     assert from_file.agent_name == "文件助手"
@@ -215,9 +211,7 @@ def test_invalid_names_raise_config_error(tmp_path: Path) -> None:
         ("XSGENT_USER_NAME", "a\nb"),
     ):
         with pytest.raises(ConfigError, match="不能"):
-            load_settings(
-                env={"XSGENT_API_KEY": "k", key: value}, path=tmp_path / "nope.toml"
-            )
+            load_settings(env={"XSGENT_API_KEY": "k", key: value}, path=tmp_path / "nope.toml")
 
 
 def test_model_picker_from_file(tmp_path: Path) -> None:
@@ -241,9 +235,7 @@ def test_model_picker_from_file(tmp_path: Path) -> None:
         ),
         ModelOption(model="gpt-mini", label="gpt-mini", description=""),
     )
-    assert model_display(settings, "group/swam[1m]") == (
-        "swarm · routing group（group/swam[1m]）"
-    )
+    assert model_display(settings, "group/swam[1m]") == ("swarm · routing group（group/swam[1m]）")
     assert model_display(settings, "gpt-mini") == "gpt-mini"
     assert model_display(settings, "other") == "other"
     found = find_model_option(settings, "group/swam[1m]")
@@ -263,10 +255,33 @@ def test_model_picker_from_file(tmp_path: Path) -> None:
         ('[[model_picker]]\nmodel = "m"\nlabel = "' + "x" * 81 + '"\n', "label"),
     ],
 )
-def test_invalid_model_picker_raises(
-    tmp_path: Path, body: str, message: str
-) -> None:
+def test_invalid_model_picker_raises(tmp_path: Path, body: str, message: str) -> None:
     """模型选择器配置非法时给出带定位信息的 ConfigError。"""
     path = _write(tmp_path, 'api_key = "k"\n' + body)
     with pytest.raises(ConfigError, match=message):
         load_settings(env={}, path=path)
+
+
+def test_loop_and_llm_limits_from_env_and_file(tmp_path: Path) -> None:
+    """max_turns / llm_max_retries / llm_timeout_seconds：默认值、配置文件与环境变量。"""
+    from xsgent.config import (
+        DEFAULT_LLM_MAX_RETRIES,
+        DEFAULT_LLM_TIMEOUT_SECONDS,
+        DEFAULT_MAX_TURNS,
+    )
+
+    settings = load_settings(env={"XSGENT_API_KEY": "k"}, path=tmp_path / "missing.toml")
+    assert (settings.max_turns, settings.llm_max_retries, settings.llm_timeout_seconds) == (
+        DEFAULT_MAX_TURNS,
+        DEFAULT_LLM_MAX_RETRIES,
+        DEFAULT_LLM_TIMEOUT_SECONDS,
+    )
+    path = _write(tmp_path, 'api_key = "k"\nmax_turns = 50\nllm_max_retries = 2\n')
+    settings = load_settings(env={"XSGENT_LLM_TIMEOUT_SECONDS": "90"}, path=path)
+    assert (settings.max_turns, settings.llm_max_retries, settings.llm_timeout_seconds) == (
+        50,
+        2,
+        90,
+    )
+    with pytest.raises(ConfigError, match="max_turns"):
+        load_settings(env={}, path=_write(tmp_path, 'api_key = "k"\nmax_turns = 0\n'))

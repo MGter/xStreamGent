@@ -3,6 +3,9 @@
 `Agent` / `_run_agent_turn` 的回调都是同步函数（`text(chunk)` 等），而挂载控件、
 写 `MarkdownStream` 都要 `await`。所以回调只把事件放进 asyncio 队列；App 启动一个
 后台消费任务，按入队顺序逐个渲染。`idle()` 等待队列清空，用于测试和回合收尾。
+
+每个会话有自己的渲染器和对话区（``scroll``）：后台会话的回合照常渲染到它自己的
+对话区（只是不显示），切回来时内容完整。
 """
 
 from __future__ import annotations
@@ -20,15 +23,16 @@ from xsgent.status import StatusPhase, StatusSnapshot, StatusTracker, format_ela
 from xsgent.tui.widgets import (
     AssistantMessage,
     SystemLine,
-    ToolCallLine,
     ToolResultBlock,
     UsageFooter,
     UserMessage,
 )
 
 if TYPE_CHECKING:
+    from textual.containers import VerticalScroll
     from textual.widgets._markdown import MarkdownStream
 
+    from xsgent.agent.session import Session
     from xsgent.tui.app import XsgentApp
 
 _STOP = "stop"
@@ -39,15 +43,19 @@ _SCROLL_INTERVAL = 0.08
 class TuiRenderer:
     """与 TerminalRenderer 同名的方法集合，供 `_run_agent_turn` 直接调用。"""
 
-    def __init__(self, app: XsgentApp) -> None:
+    def __init__(
+        self, app: XsgentApp, session: Session, scroll: VerticalScroll | None = None
+    ) -> None:
         self._app = app
-        self.user_name = app.session.user_name
-        self.agent_name = app.session.agent_name
+        self.scroll = scroll  # 这个会话的对话区；None 表示挂到当前显示的对话区
+        self.user_name = session.user_name
+        self.agent_name = session.agent_name
         self._queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         self._task: asyncio.Task[None] | None = None
         self._stream: MarkdownStream | None = None
+        self._stream_widget: AssistantMessage | None = None  # 正在流式写入的消息块
         self._last_call: ToolCall | None = None
-        self._pending_tools: dict[str, tuple[ToolCallLine, float]] = {}
+        self._pending_tools: dict[str, tuple[ToolResultBlock, float]] = {}
         self._last_usage_footer: UsageFooter | None = None
         self._tracker = StatusTracker()
         self._last_elapsed: float | None = None
@@ -92,17 +100,13 @@ class TuiRenderer:
 
     # ---- 与 TerminalRenderer 同名的同步回调（只入队/更内存状态） ------------
 
-    def set_names(
-        self, *, user_name: str | None = None, agent_name: str | None = None
-    ) -> None:
+    def set_names(self, *, user_name: str | None = None, agent_name: str | None = None) -> None:
         if user_name is not None:
             self.user_name = user_name
         if agent_name is not None:
             self.agent_name = agent_name
 
-    def set_context(
-        self, *, model: str | None = None, permission: str | None = None
-    ) -> None:
+    def set_context(self, *, model: str | None = None, permission: str | None = None) -> None:
         if model is not None:
             self._model = model
         if permission is not None:
@@ -149,9 +153,7 @@ class TuiRenderer:
         self._tracker.enter(phase, detail)
         self._app.refresh_activity()
 
-    def stop_status(
-        self, *, completed: bool = True, show_elapsed: bool = True
-    ) -> None:
+    def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         """冻结本轮耗时并收起实时活动行。"""
         del completed, show_elapsed
         if self._tracker.active:
@@ -186,27 +188,22 @@ class TuiRenderer:
         elif kind == "tool_call":
             await self._close_stream()
             call: ToolCall = payload
-            line = ToolCallLine(call, status="running")
+            line = ToolResultBlock(call, status="running")
             key = call.id or f"_anon_{id(call)}"
             self._pending_tools[key] = (line, time.monotonic())
             await self._mount(line)
         elif kind == "tool_result":
             call, result = payload
             await self._close_stream()
-            is_error = result.startswith("错误：")
             key = call.id or f"_anon_{id(call)}"
             pending = self._pending_tools.pop(key, None)
             if pending is not None:
                 line_widget, started_at = pending
-                line_widget.mark_finished(
-                    is_error=is_error,
-                    elapsed=max(0.0, time.monotonic() - started_at),
-                )
-            await self._mount(
-                ToolResultBlock(
-                    result, call, dark=self._app.current_theme.dark
-                )
-            )
+                line_widget.mark_finished(result, elapsed=max(0.0, time.monotonic() - started_at))
+            else:
+                line = ToolResultBlock(call)
+                line.mark_finished(result)
+                await self._mount(line)
         elif kind == "usage":
             turn_usage, total_usage = payload
             await self._close_stream()
@@ -247,20 +244,24 @@ class TuiRenderer:
             message = AssistantMessage(self.agent_name)
             await self._mount(message)
             self._stream = Markdown.get_stream(message.markdown)
+            self._stream_widget = message
+        if self._stream_widget is not None:
+            self._stream_widget.text += chunk
         await self._stream.write(chunk)
         self._scroll_throttled()
 
     async def _close_stream(self) -> None:
         if self._stream is not None:
             stream, self._stream = self._stream, None
+            self._stream_widget = None
             await stream.stop()
 
     async def _mount(self, widget: Widget) -> None:
-        await self._app.mount_message(widget)
+        await self._app.mount_message(widget, scroll=self.scroll)
         self._last_scroll = time.monotonic()
 
     def _scroll_throttled(self) -> None:
         now = time.monotonic()
         if now - self._last_scroll >= _SCROLL_INTERVAL:
             self._last_scroll = now
-            self._app.scroll_to_end()
+            self._app.scroll_to_end(self.scroll)

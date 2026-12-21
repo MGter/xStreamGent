@@ -52,21 +52,14 @@ class RunnerFailureRule:
     def matches(self, returncode: int, stderr: str) -> bool:
         if returncode == 0:
             return False
-        if (
-            self.allowed_exit_codes is not None
-            and returncode not in self.allowed_exit_codes
-        ):
+        if self.allowed_exit_codes is not None and returncode not in self.allowed_exit_codes:
             return False
         ignored = {line.casefold() for line in self.informational_lines}
         lines = [
-            line.strip()
-            for line in stderr.splitlines()
-            if line.strip().casefold() not in ignored
+            line.strip() for line in stderr.splitlines() if line.strip().casefold() not in ignored
         ]
         text = "\n".join(lines).casefold()
-        return any(
-            signature.casefold() in text for signature in self.fatal_signatures
-        )
+        return any(signature.casefold() in text for signature in self.fatal_signatures)
 
 
 @dataclass(frozen=True)
@@ -141,10 +134,7 @@ def classify_failure(
     """非零退出时先判 runner 失败，再判该后端的拒绝方言。"""
     if returncode == 0:
         return ConfinedFailure.COMMAND_FAILED
-    if any(
-        rule.matches(returncode, stderr)
-        for rule in confined.runner_failure_rules
-    ):
+    if any(rule.matches(returncode, stderr) for rule in confined.runner_failure_rules):
         return ConfinedFailure.RUNNER_FAILURE
     folded = stderr.casefold()
     if any(signature.casefold() in folded for signature in confined.denial_signatures):
@@ -203,9 +193,7 @@ class LandlockProvider:
     def __init__(self, abi: int) -> None:
         self._abi = abi
         self._enforcement = enforcement_for_abi(abi)
-        self._backend = SandboxBackend(
-            "landlock", self._enforcement, detail=f"ABI {abi}"
-        )
+        self._backend = SandboxBackend("landlock", self._enforcement, detail=f"ABI {abi}")
         self._runner_failure = RunnerFailureRule(
             fatal_signatures=(HELPER_ERROR_PREFIX,),
             allowed_exit_codes=(HELPER_FAILURE_EXIT,),

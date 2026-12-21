@@ -1,0 +1,150 @@
+"""TUI-only settings and per-workspace recovery state."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, Field, ValidationError
+
+from xsgent.agent.session import Session, SessionError, SessionStore
+from xsgent.config import Settings, normalize_model_name, xsgent_home
+
+
+def _write(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf8", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+write_json = _write  # 原子写入 JSON（先写临时文件再替换），供其他 TUI 设置复用
+
+
+def _state_path(root: Path) -> Path:
+    key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()
+    return xsgent_home() / "tui" / f"{key}.json"
+
+
+class WorkspaceState(BaseModel):
+    session_id: str = ""
+    panels: list[str] = Field(default_factory=list)
+    chat_visible: bool = True
+    session_view: str = "active"
+    session_sort: str = "time"
+    folders: dict[str, str] = Field(default_factory=dict)
+    staged: bool = False
+    drafts: dict[str, str] = Field(default_factory=dict)
+    widths: dict[str, int] = Field(default_factory=dict)
+
+    @classmethod
+    def load(cls, root: Path) -> "WorkspaceState":
+        try:
+            return cls.model_validate_json(_state_path(root).read_bytes())
+        except (OSError, ValidationError):
+            return cls()
+
+    def save(self, root: Path) -> None:
+        _write(_state_path(root), self.model_dump())
+
+
+def _collapsed_path() -> Path:
+    return xsgent_home() / "tui" / "collapsed-workspaces.json"
+
+
+def load_collapsed_workspaces() -> set[str]:
+    """会话列表按工作区分组时折叠起来的工作区（全局，跨工作区共享）。"""
+    try:
+        data = json.loads(_collapsed_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {item for item in data if isinstance(item, str)}
+
+
+def save_collapsed_workspaces(collapsed: set[str]) -> None:
+    _write(_collapsed_path(), sorted(collapsed))
+
+
+def last_session(store: SessionStore, root: Path) -> Session | None:
+    session_id = WorkspaceState.load(root).session_id
+    if session_id:
+        try:
+            session = store.load(session_id)
+            if Path(session.cwd).resolve() == root.resolve() and session.parent_id is None:
+                return session
+        except (SessionError, OSError):
+            pass
+    return None
+
+
+def _address(value: str, *, proxy: bool = False) -> str:
+    error = "请输入有效的 HTTP(S) 代理地址" if proxy else "请输入有效的 HTTP(S) API 地址"
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.port == 0
+            or parsed.username is not None
+            or parsed.query
+            or parsed.fragment
+            or any(ch.isspace() or ord(ch) < 32 for ch in value)
+            or (proxy and parsed.path not in ("", "/"))
+        ):
+            raise ValueError(error)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    return value
+
+
+def edited_settings(
+    base: Settings, model: str, base_url: str, proxy: str, judge_model: str
+) -> Settings:
+    return base.model_copy(
+        update={
+            "model": normalize_model_name(model),
+            "base_url": _address(base_url.strip()),
+            "proxy": _address(proxy.strip(), proxy=True) if proxy.strip() else None,
+            "judge_model": normalize_model_name(judge_model) if judge_model.strip() else None,
+        }
+    )
+
+
+_BOOL_FIELDS = ("suggest_next",)  # 开关类设置：JSON 里存 true/false
+
+
+def save_settings(base: Settings, settings: Settings) -> None:
+    fields = ("model", "base_url", "proxy", "judge_model", *_BOOL_FIELDS)
+    changes = {k: getattr(settings, k) for k in fields if getattr(settings, k) != getattr(base, k)}
+    _write(xsgent_home() / "tui-settings.json", changes)
+
+
+def load_tui_settings(base: Settings) -> Settings:
+    try:
+        data = json.loads((xsgent_home() / "tui-settings.json").read_text(encoding="utf8"))
+        if not isinstance(data, dict) or not data:
+            return base
+        flags = {k: data.pop(k) for k in _BOOL_FIELDS if k in data}
+        if any(not isinstance(v, bool) for v in flags.values()) or any(
+            v is not None and not isinstance(v, str) for v in data.values()
+        ):
+            return base
+        settings = edited_settings(
+            base,
+            data.get("model", base.model) or "",
+            data.get("base_url", base.base_url) or "",
+            data.get("proxy", base.proxy) or "",
+            data.get("judge_model", base.judge_model) or "",
+        )
+        return settings.model_copy(update=flags) if flags else settings
+    except (ValueError, OSError):
+        return base

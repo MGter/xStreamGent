@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pygments.lexers import get_lexer_for_filename
 from pygments.util import ClassNotFound
@@ -15,18 +15,20 @@ from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Vertical
-from textual.events import Click
+from textual.containers import Vertical, VerticalScroll
+from textual.events import Click, MouseDown, MouseMove, MouseUp
+from textual.message import Message
 from textual.suggester import Suggester
-from textual.widgets import Input, Markdown, Static
+from textual.widget import Widget
+from textual.widgets import Input, Markdown, OptionList, Static
 
 from xsgent import __version__
 from xsgent.agent.approval import format_tool_call
-from xsgent.agent.session import Session
+from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.cli import SLASH_COMMANDS, _slash_candidates
-from xsgent.config import Settings, model_display
+from xsgent.config import DEFAULT_USER_NAME, Settings, model_display
 from xsgent.llm import TokenUsage, ToolCall
-from xsgent.render import format_count, tool_result_preview_parts
+from xsgent.render import format_count
 from xsgent.status import (
     StatusPhase,
     StatusSnapshot,
@@ -34,15 +36,12 @@ from xsgent.status import (
     phase_label,
     spinner_glyph,
 )
-from xsgent.tui.formatting import diff_line_style, looks_like_diff
+from xsgent.tui.formatting import diff_line_style, looks_like_diff, split_numbered_lines
 from xsgent.tui.theme import goal_badge, permission_badge, shorten_path
 
-# TUI 里 diff 结果放宽预览：显示前 12 行 / 1200 字符，才能看到实际增删行
-DIFF_PREVIEW_LINES = 12
-DIFF_PREVIEW_CHARS = 1200
-# 点击展开长工具结果时的预览上限，避免超大输出卡死界面
-EXPANDED_PREVIEW_LINES = 80
-EXPANDED_PREVIEW_CHARS = 6000
+if TYPE_CHECKING:  # openai 导入较慢，只在类型检查时需要
+    from openai.types.chat import ChatCompletionMessageParam
+
 # 斜杠补全浮层一次最多展示的候选项数
 SLASH_MENU_MAX_ROWS = 8
 
@@ -52,9 +51,12 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/permission": ("[预设]", "查看或切换沙箱与审批预设"),
     "/goal": ("[条件|pause|resume|clear]", "设置或管理长任务自动推进目标"),
     "/compact": ("[关注点]", "把较早对话历史压缩成交接摘要"),
-    "/session": ("", "查看当前会话 ID、时间与累计用量"),
+    "/session": ("[rename <标题>]", "查看当前会话或修改标题"),
     "/tools": ("", "列出可用工具及当前权限下的策略"),
-    "/name": ("[user|agent <名称>]", "查看或修改用户与助手显示名称"),
+    "/prompt": ("", "查看当前会话的系统提示词（点击展开全文）"),
+    "/mcp": ("[restart [名字]]", "查看 MCP 服务器状态与工具，或重新连接"),
+    "/plugins": ("", "查看插件的启用状态与贡献的 MCP 服务器"),
+    "/name": ("[user|agent <名称>]", "查看或修改本会话的显示名称（全局请到设置页）"),
     "/clear": ("", "开启新会话（继承权限、名称与模型）"),
     "/help": ("", "在对话区输出完整命令说明"),
     "/exit": ("", "退出 xSgent"),
@@ -115,7 +117,11 @@ class WelcomeBanner(Static):
         model = session.model or settings.model
         perm_glyph, perm_style = permission_badge(session.permission)
         body = Text()
-        headline = "已恢复工作区会话" if resumed else "欢迎使用 xSgent"
+        named = session.user_name != DEFAULT_USER_NAME
+        if resumed:
+            headline = f"欢迎回来，{session.user_name}" if named else "已恢复工作区会话"
+        else:
+            headline = f"你好，{session.user_name}" if named else "欢迎使用 xSgent"
         body.append(headline, style="bold")
         body.append("  ·  本地命令行 Coding Agent\n", style="dim")
 
@@ -138,7 +144,7 @@ class WelcomeBanner(Static):
         body.append("\n")
 
         body.append(
-            "提示  输入 / 浏览命令 · Shift+Tab 切换读写权限 · F1 快捷键帮助 · 双击 Ctrl+C 退出",
+            "提示  输入 / 浏览命令 · Shift+Tab 切换读写权限 · F12 快捷键帮助 · 双击 Ctrl+C 退出",
             style="dim",
         )
         self.update(body)
@@ -150,6 +156,9 @@ class UserMessage(Static):
     can_focus = False
 
     def __init__(self, name: str, message: str) -> None:
+        self.text = message  # 原文：右键菜单复制/引用/分支用
+        # 对应的会话消息对象（回放时填入）；实时渲染的为 None，分支时按原文匹配
+        self.message: ChatCompletionMessageParam | None = None
         lines = message.splitlines() or [message]
         body = Text()
         body.append("❯ ", style="bold #e5a93c")
@@ -166,75 +175,208 @@ class AssistantMessage(Vertical):
 
     can_focus = False
 
-    def __init__(self, agent_name: str) -> None:
+    def __init__(self, agent_name: str, text: str = "") -> None:
         super().__init__(classes="message assistant")
         self.agent_name = agent_name
-        self.markdown = Markdown()
+        self.text = text  # 流式写入时累积的原文：右键菜单复制/引用/分支用
+        self.message: ChatCompletionMessageParam | None = None
+        self.markdown = Markdown(text)
 
     def compose(self) -> ComposeResult:
         yield Static(
-            Text.assemble(("✦ ", "bold #d97757"), (self.agent_name, "bold #d97757")),
+            Text.assemble(
+                ("✦ ", "bold #d97757"),
+                (self.agent_name, "bold #d97757"),
+                ("  ⋯", "dim"),  # 点名称行弹出操作菜单（复制/引用/分支）
+            ),
             classes="assistant-name",
         )
         yield self.markdown
 
 
-class ToolCallLine(Static):
-    """工具调用行：状态圆点（运行中 ◐ → 成功 ● 绿 / 失败 ● 红）+ 工具名 + 参数摘要 + 耗时。"""
+_SUBAGENT_STATES: dict[str, tuple[str, str]] = {
+    "running": ("运行中", "yellow"),
+    "completed": ("已完成", "green"),
+    "timeout": ("超时", "red"),
+    "failed": ("失败", "red"),
+    "cancelled": ("已取消", "dim"),
+}
 
-    can_focus = False
 
-    def __init__(
-        self,
-        call: ToolCall,
-        *,
-        status: str = "done",
-        elapsed: float | None = None,
-    ) -> None:
-        self._call = call
-        self._status = status
-        self._elapsed = elapsed
-        super().__init__(self._render_line(), classes="message tool-call")
+def subagent_state(row: dict[str, Any]) -> tuple[str, str]:
+    """子代理记录的展示状态：(文字, 颜色)；运行中带实时阶段。"""
+    label, color = _SUBAGENT_STATES.get(str(row.get("status")), ("无结束记录", "dim"))
+    if isinstance(row.get("phase"), StatusPhase) and row.get("status") == "running":
+        label = phase_label(row["phase"], row.get("detail", ""))
+    return label, color
 
-    def mark_finished(
-        self, *, is_error: bool = False, elapsed: float | None = None
-    ) -> None:
-        """工具返回结果后把圆点状态更新为成功/失败并附上耗时。"""
-        self._status = "error" if is_error else "success"
-        if elapsed is not None:
-            self._elapsed = elapsed
-        self.update(self._render_line())
 
-    def _render_line(self) -> Text:
-        rendered = format_tool_call(self._call)
-        name = self._call.name
-        args = rendered[len(name) :].lstrip() if rendered.startswith(name) else ""
-        if self._status == "running":
-            dot, dot_style = "◐ ", "bold #e5a93c"
-        elif self._status == "error":
-            dot, dot_style = "● ", "bold #f85149"
-        elif self._status == "success":
-            dot, dot_style = "● ", "bold #3fb950"
+class SubagentRow(Static):
+    """子代理面板里的一行：点击或 Enter 打开内部调用详情。"""
+
+    can_focus = True
+    DEFAULT_CSS = """
+    SubagentRow { height: auto; margin-top: 1; padding: 0 1; }
+    SubagentRow:hover { background: $surface; }
+    SubagentRow:focus { background: $boost; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("enter", "open", "查看"),
+        Binding("up", "move(-1)", "上一个", show=False),
+        Binding("down", "move(1)", "下一个", show=False),
+    ]
+
+    def __init__(self, child_id: str) -> None:
+        super().__init__(markup=False)
+        self.child_id = child_id
+
+    def show(self, row: dict[str, Any]) -> None:
+        label, color = subagent_state(row)
+        text = Text()
+        text.append(f"● {label}  ", style=color)
+        text.append(str(row.get("label", "")))
+        text.append(f"\n{row.get('description', '')}", style="not bold")
+        if row.get("model"):
+            text.append(f"\n{row['model']}", style="dim")
+        usage = row.get("usage")
+        if isinstance(usage, dict):
+            text.append(f" · {usage.get('total_tokens', 0)} tokens", style="dim")
+        if row.get("error"):
+            text.append(f"\n{row['error']}", style="red")
+        if self.content != text:
+            self.update(text)
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.action_open()
+
+    def action_open(self) -> None:
+        self.post_message(SubagentPanel.Open(self.child_id))
+
+    def action_move(self, step: int) -> None:
+        rows = list(self.parent.query_children(SubagentRow)) if self.parent else []
+        index = rows.index(self) + step if self in rows else 0
+        if 0 <= index < len(rows):
+            rows[index].focus()
+            rows[index].scroll_visible()
+
+
+class SubagentPanel(VerticalScroll):
+    DEFAULT_CSS = """
+    SubagentPanel { display: none; width: 1fr; height: 1fr; border: round $panel; padding: 0 1; }
+    SubagentPanel:focus { border: round $primary; }
+    SubagentPanel:focus-within { border: round $primary; }
+    SubagentPanel > #agents-summary { height: auto; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("escape", "close", "关闭"),
+        Binding("down", "first", "选择", show=False),
+        Binding("enter", "first", "选择", show=False),
+    ]
+
+    class Open(Message):
+        """请求打开某个子代理的内部调用详情。"""
+
+        def __init__(self, child_id: str) -> None:
+            super().__init__()
+            self.child_id = child_id
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rows: dict[str, SubagentRow] = {}
+
+    def compose(self) -> ComposeResult:
+        yield Static(markup=False, id="agents-summary")
+
+    async def action_close(self) -> None:
+        await self.run_action("app.explore('agents')")
+
+    def action_first(self) -> None:
+        rows = list(self.query_children(SubagentRow))
+        if rows:
+            rows[0].focus()
+
+    def show_session(self, session: Session) -> None:
+        records = session.subagents
+        running = sum(row.get("status") == "running" for row in records.values())
+        text = Text(f"子代理 · {running} 运行中 / 共 {len(records)}", style="bold")
+        if records:
+            text.append("   点击或 Enter 查看内部调用", style="dim not bold")
         else:
-            dot, dot_style = "● ", "bold #6cb6ff"
+            text.append("\n\n当前会话暂无子代理任务", style="dim")
+        summary = self.query_one("#agents-summary", Static)
+        if summary.content != text:
+            summary.update(text)
+        for child_id in [key for key in self._rows if key not in records]:
+            self._rows.pop(child_id).remove()
+        for child_id, row in records.items():  # 新记录插到标题下方：最新的在最上
+            widget = self._rows.get(child_id)
+            if widget is None:
+                widget = self._rows[child_id] = SubagentRow(child_id)
+                widget.show(row)
+                self.mount(widget, after=summary)
+            else:
+                widget.show(row)
 
-        line = Text()
-        line.append(dot, style=dot_style)
-        line.append(name, style="bold")
-        if args:
-            line.append("  ")
-            line.append(args, style="dim")
-        if self._elapsed is not None and self._elapsed >= 0.05:
-            line.append(
-                f"  · {format_elapsed(self._elapsed, precise=True)}",
-                style="dim",
+
+def transcript_widgets(
+    message: ChatCompletionMessageParam,
+    pending_calls: dict[str, ToolResultBlock],
+    *,
+    user_name: str,
+    agent_name: str,
+    running: bool = False,
+) -> list[Widget]:
+    """把一条历史消息转成对话区控件；工具结果回填到 pending_calls 里对应的调用行。
+
+    running=True 时还没拿到结果的工具调用显示为执行中（实时查看子代理用）。
+    """
+    data = cast(dict[str, Any], message)
+    role = data.get("role")
+    content = data.get("content")
+    text = content if isinstance(content, str) else ""
+    widgets: list[Widget] = []
+    if role == "user":
+        if is_checkpoint_message(message):
+            widgets.append(SystemLine("（更早的对话已压缩为检查点摘要）"))
+        elif text:
+            user_widget = UserMessage(user_name, text)
+            user_widget.message = message
+            widgets.append(user_widget)
+    elif role == "assistant":
+        if text:
+            assistant_widget = AssistantMessage(agent_name, text)
+            assistant_widget.message = message
+            widgets.append(assistant_widget)
+        for raw_call in data.get("tool_calls") or []:
+            if not isinstance(raw_call, dict):
+                continue
+            function = raw_call.get("function")
+            if not isinstance(function, dict):
+                continue
+            call = ToolCall(
+                id=str(raw_call.get("id", "")),
+                name=str(function.get("name", "")),
+                arguments=str(function.get("arguments", "")),
             )
-        return line
+            line = ToolResultBlock(call, status="running" if running else "done")
+            if call.id:
+                pending_calls[call.id] = line
+            widgets.append(line)
+    elif role == "tool":
+        matched = pending_calls.pop(str(data.get("tool_call_id", "")), None)
+        if matched is not None:
+            matched.mark_finished(text)
+        else:
+            line = ToolResultBlock(None)
+            line.mark_finished(text)
+            widgets.append(line)
+    return widgets
 
 
 def _read_file_lexer(call: ToolCall | None) -> str | None:
-    """read_file 调用按文件后缀挑 Pygments lexer；猜不到返回 None。"""
-    if call is None or call.name != "read_file":
+    """read_file / read_symbol 调用按文件后缀挑 Pygments lexer；猜不到返回 None。"""
+    if call is None or call.name not in ("read_file", "read_symbol"):
         return None
     try:
         args = json.loads(call.arguments or "{}")
@@ -255,109 +397,86 @@ def _read_file_lexer(call: ToolCall | None) -> str | None:
 
 
 class ToolResultBlock(Static):
-    """工具结果预览：采用 Claude Code 风格 `⎿` / `│` 导轨，支持点击展开/收起长结果。
+    """每次调用只占一行，结果原地更新，详情按需渲染。"""
 
-    - 普通结果默认折叠为 3 行 / 300 字符；
-    - unified diff 结果默认展开前 12 行，并按 +（绿）/ -（红）/ @@（青）着色；
-    - read_file 结果按文件后缀识别语言，用 rich.syntax.Syntax 透明背景语法高亮。
-    """
-
-    can_focus = False
-
-    def __init__(
-        self,
-        result: str,
-        call: ToolCall | None = None,
-        *,
-        dark: bool = True,
-    ) -> None:
-        self._result = result
+    def __init__(self, call: ToolCall | None, *, status: str = "done") -> None:
         self._call = call
-        self._dark = dark
+        self._result: str | None = None
         self._expanded = False
-        self._collapsible = False
-        content = self._build_content()
-        classes = "message tool-result collapsible" if self._collapsible else "message tool-result"
-        super().__init__(content, classes=classes)
+        self._status = status
+        self._elapsed: float | None = None
+        super().__init__(self._summary(), classes="message tool-call")
+
+    def mark_finished(self, result: str, *, elapsed: float | None = None) -> None:
+        self._result = result
+        self._status = "error" if result.startswith("错误：") else "success"
+        self._elapsed = elapsed
+        self.update(self._summary())
+
+    def _summary(self) -> Text:
+        color = {"running": "yellow", "error": "red", "success": "green"}.get(self._status, "cyan")
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append("◐ " if self._status == "running" else "● ", style=color)
+        name = self._call.name if self._call else "工具结果"
+        line.append(name, style="bold")
+        if self._result is not None:
+            line.append(" [点击收起]" if self._expanded else " [点击展开]", style="dim")
+        if self._elapsed is not None and self._elapsed >= 0.05:
+            line.append(f" {format_elapsed(self._elapsed, precise=True)}", style="dim")
+        if self._call:
+            args = format_tool_call(self._call).removeprefix(name).strip()
+            line.append(" " + " ".join(args.splitlines())[:48], style="dim")
+        if self._result is not None and not self._expanded:
+            first = self._result[:200].strip().splitlines()
+            line.append("  · " + (first[0] if first else "（空输出）"), style=color)
+        return line
 
     def on_click(self, event: Click) -> None:
-        """被截断的工具输出支持鼠标点击在折叠预览与展开视图之间切换。"""
-        if not self._collapsible:
+        if self._result is None:
             return
         event.stop()
         self._expanded = not self._expanded
-        self.update(self._build_content())
+        self.set_class(self._expanded, "expanded")
+        if self._expanded:
+            self.update(Group(self._summary(), self._details(self._result)))
+        else:
+            self.update(self._summary())
 
-    def _build_content(self) -> RenderableType:
-        result = self._result
+    def _details(self, result: str) -> RenderableType:
         is_error = result.startswith("错误：")
         is_diff = not is_error and looks_like_diff(result)
-        if self._expanded:
-            max_lines = EXPANDED_PREVIEW_LINES
-            max_chars = EXPANDED_PREVIEW_CHARS
-        elif is_diff:
-            max_lines = DIFF_PREVIEW_LINES
-            max_chars = DIFF_PREVIEW_CHARS
-        else:
-            max_lines = 3
-            max_chars = 300
-
-        if not self._expanded and is_diff:
-            preview, suffix = tool_result_preview_parts(
-                result, max_lines=max_lines, max_chars=max_chars
-            )
-        elif not self._expanded:
-            preview, suffix = tool_result_preview_parts(result)
-        else:
-            preview, suffix = tool_result_preview_parts(
-                result, max_lines=max_lines, max_chars=max_chars
-            )
-
-        note = suffix.lstrip("\n")
-        if note:
-            self._collapsible = True
-        if self._collapsible:
-            if self._expanded:
-                note = f"{note}  [点击收起]" if note else "…（已展开）  [点击收起]"
-            elif note:
-                note = f"{note}  [点击展开]"
-
         lexer = None if (is_error or is_diff) else _read_file_lexer(self._call)
         if lexer is not None:
-            children: list[RenderableType] = [
-                Syntax(
-                    preview,
-                    lexer,
-                    theme="monokai" if self._dark else "friendly",
-                    line_numbers=False,
-                    word_wrap=True,
-                    background_color="default",
-                ),
-            ]
-            if note:
-                children.append(Text(f"⎿ {note}", style="dim"))
-            return Group(*children)
+            # read_file 输出自带行号：拆出来交给 Syntax 自己画行号，避免行号被当成代码着色
+            numbered = split_numbered_lines(result)
+            header, code, start = numbered if numbered is not None else ("", result, 1)
+            syntax = Syntax(
+                code,
+                lexer,
+                theme="monokai" if self.app.current_theme.dark else "friendly",
+                line_numbers=numbered is not None,
+                start_line=start,
+                word_wrap=True,
+                background_color="default",
+            )
+            return Group(Text(header, style="dim"), syntax) if header else syntax
 
         if is_diff:
             body = Text()
-            for index, line in enumerate(preview.splitlines() or [""]):
+            for index, line in enumerate(result.splitlines() or [""]):
                 body.append("⎿ " if index == 0 else "\n│ ", style="dim")
                 body.append(line, style=diff_line_style(line) or "dim")
-            if note:
-                body.append(f"\n  {note}", style="dim")
             return body
 
         rail_style = "red" if is_error else "dim"
         text_style = "red" if is_error else "dim"
-        lines = preview.splitlines() or ["（空输出）"]
+        lines = result.splitlines() or ["（空输出）"]
         body = Text()
         body.append("⎿ ", style=rail_style)
         body.append(lines[0], style=text_style)
         for continuation in lines[1:]:
             body.append("\n│ ", style=rail_style)
             body.append(continuation, style=text_style)
-        if note:
-            body.append(f"\n  {note}", style=rail_style)
         return body
 
 
@@ -425,15 +544,94 @@ class SystemLine(Static):
         "error": "bold #f85149",
     }
 
-    def __init__(
-        self, message: str, *, kind: str = "info", style: str | None = None
-    ) -> None:
+    def __init__(self, message: str, *, kind: str = "info", style: str | None = None) -> None:
         text_style = style if style is not None else self.STYLES.get(kind, "dim")
         prefix = self.PREFIXES.get(kind, "◈ ")
+        self._details = Text("▾ " + prefix + message, style=text_style)
+        self._summary = Text(
+            "▸ " + prefix + message.partition("\n")[0],
+            style=text_style,
+            no_wrap=True,
+            overflow="ellipsis",
+        )
         super().__init__(
-            Text(prefix + message, style=text_style),
+            self._summary,
             classes=f"message system {kind}",
         )
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.toggle_class("expanded")
+        self.update(self._details if self.has_class("expanded") else self._summary)
+
+
+class ResizeHandle(Static):
+    """btop 风格的可拖动分隔线。"""
+
+    DEFAULT_CSS = """
+    ResizeHandle { width: 1; height: 1fr; background: $panel; }
+    ResizeHandle:hover { background: $primary; }
+    """
+
+    def __init__(
+        self, target: str, *, side: str = "left", minimum: int = 18, id: str | None = None
+    ) -> None:
+        super().__init__("│", markup=False, id=id)
+        self.target = target
+        self.side = side
+        self.minimum = minimum
+        self._dragging = False
+
+    def on_mouse_down(self, event: MouseDown) -> None:
+        self._dragging = True
+        self.capture_mouse()
+        event.stop()
+
+    def on_mouse_move(self, event: MouseMove) -> None:
+        if not self._dragging:
+            return
+        self.resize_to(event.screen_x)
+        event.stop()
+
+    def on_mouse_up(self, event: MouseUp) -> None:
+        self._dragging = False
+        self.release_mouse()
+        save = getattr(self.app, "_save_workspace_state", None)
+        if callable(save):
+            save()
+        event.stop()
+
+    def resize_to(self, screen_x: int) -> None:
+        """按容器边界计算尺寸，保持右侧面板贴住最右边。"""
+        main = self.app.query_one("#main")
+        session = self.app.query_one("#session-pane")
+        chat = self.app.query_one("#chat")
+        right = self.app.query_one("#right")
+        target = self.app.query_one(self.target)
+        container = main.region
+        handles = [
+            child for child in main.children if isinstance(child, ResizeHandle) and child.display
+        ]
+        reserved = len(handles)
+        chat_min = 24
+        right_min = 20
+        if self.side == "left":
+            other = chat_min if chat.display else 0
+            if right.display:
+                other += right.region.width if chat.display else right_min
+            max_width = max(self.minimum, container.width - other - reserved)
+            width = max(self.minimum, min(screen_x - container.x, max_width))
+            target.styles.width = width
+            key = "session-pane"
+        else:
+            other = chat_min if chat.display else 0
+            if session.display:
+                other += session.region.width
+            max_width = max(self.minimum, container.width - other - reserved)
+            width = max(self.minimum, min(container.right - (screen_x + 1), max_width))
+            target.styles.width = width
+            key = "right"
+        cast(Any, self.app)._panel_widths[key] = width
 
 
 class GoalBar(Static):
@@ -453,11 +651,7 @@ class GoalBar(Static):
             return
         glyph, badge_style = goal_badge(goal.status)
         used = format_count(session.goal_tokens_used)
-        budget_part = (
-            f"/{format_count(goal.token_budget)}"
-            if goal.token_budget is not None
-            else ""
-        )
+        budget_part = f"/{format_count(goal.token_budget)}" if goal.token_budget is not None else ""
         line = Text(no_wrap=True, overflow="ellipsis")
         line.append(f"{glyph} 目标 ({goal.status.value})", style=badge_style)
         line.append(
@@ -467,6 +661,56 @@ class GoalBar(Static):
         line.append(goal.objective, style="")
         self.update(line)
         self.display = True
+
+
+class SuggestionBar(Static):
+    """输入区上方的下一问建议（每行一条）；点击填入输入框，空输入时 Tab 依次填入。"""
+
+    can_focus = False
+
+    class Picked(Message):
+        def __init__(self, text: str) -> None:
+            super().__init__()
+            self.text = text
+
+    def __init__(self) -> None:
+        super().__init__("", id="suggestion-bar")
+        self.suggestions: list[str] = []
+        self.display = False
+
+    def show_pending(self) -> None:
+        self.suggestions = []
+        self.update(Text("✦ 正在生成下一问建议…", style="dim italic"))
+        self.display = True
+
+    def set_suggestions(self, suggestions: list[str], *, active: str | None = None) -> None:
+        self.suggestions = list(suggestions)
+        if not self.suggestions:
+            self.clear_suggestions()
+            return
+        lines: list[Text] = []
+        for index, text in enumerate(self.suggestions):
+            line = Text(no_wrap=True, overflow="ellipsis")
+            selected = text == active
+            line.append("✦ " if index == 0 else "  ", style="#e5a93c")
+            line.append(f"{index + 1}. ", style="bold #e5a93c" if selected else "dim")
+            line.append(text, style="bold" if selected else "")
+            if index == 0:
+                line.append("  · Tab 填入 / 点击选择", style="dim")
+            lines.append(line)
+        self.update(Text("\n").join(lines))
+        self.display = True
+
+    def clear_suggestions(self) -> None:
+        self.suggestions = []
+        self.update("")
+        self.display = False
+
+    def on_click(self, event: Click) -> None:
+        index = event.y
+        if 0 <= index < len(self.suggestions):
+            event.stop()
+            self.post_message(self.Picked(self.suggestions[index]))
 
 
 class ActivityBar(Static):
@@ -553,9 +797,7 @@ def build_slash_menu_items(
     )
     current_perm = session.permission.preset_name if session is not None else ""
     options_by_id = (
-        {opt.model: opt for opt in settings.model_picker}
-        if settings is not None
-        else {}
+        {opt.model: opt for opt in settings.model_picker} if settings is not None else {}
     )
 
     result: list[tuple[str, str, str]] = []
@@ -575,12 +817,16 @@ def build_slash_menu_items(
                 label = opt.label if opt.label != opt.model else ""
                 parts = [p for p in (label, opt.description) if p]
                 desc = " · ".join(parts) if parts else "配置的模型选项"
+            else:
+                desc = "接口提供的模型"
             if cand == current_model:
                 desc = f"{desc}（当前）" if desc else "当前模型"
         elif command == "/goal":
             desc = _GOAL_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
         elif command == "/name":
             desc = _NAME_TARGET_DESCRIPTIONS.get(cand, "")
+        elif command == "/mcp" and cand == "restart":
+            desc = "重新连接全部或指定的 MCP 服务器"
         result.append((full_value, cand, desc))
     return result
 
@@ -704,6 +950,7 @@ class PromptInput(Input):
         self._completion_candidates: list[str] = []
         self._completion_index = 0
         self._completion_last: str | None = None
+        self.suggestions: list[str] = []  # 下一问建议：空输入时 Tab 循环填入
 
     @property
     def active_completion(self) -> str | None:
@@ -731,10 +978,20 @@ class PromptInput(Input):
         if self._completion_last is not None and line == self._completion_last:
             if not self._completion_candidates:
                 return
-            self._completion_index = (
-                self._completion_index + 1
-            ) % len(self._completion_candidates)
+            self._completion_index = (self._completion_index + 1) % len(self._completion_candidates)
         else:
+            if not line and self.suggestions:
+                # 空输入：Tab 依次填入下一问建议
+                self._completion_prefix = ""
+                self._completion_candidates = list(self.suggestions)
+                self._completion_index = 0
+                value = self._completion_candidates[0]
+                self.value = value
+                self.cursor_position = len(value)
+                self._completion_last = value
+                if self._on_completion_state is not None:
+                    self._on_completion_state(value)
+                return
             if not line.startswith("/"):
                 self._reset_completion()
                 return
@@ -743,27 +1000,18 @@ class PromptInput(Input):
                 prefix = line[: len(line) - len(token)]
                 all_candidates = _slash_candidates(prefix, self._settings)
                 candidates = [
-                    candidate
-                    for candidate in all_candidates
-                    if candidate.startswith(token)
+                    candidate for candidate in all_candidates if candidate.startswith(token)
                 ]
             else:
                 prefix = ""
-                candidates = [
-                    command
-                    for command in SLASH_COMMANDS
-                    if command.startswith(line)
-                ]
+                candidates = [command for command in SLASH_COMMANDS if command.startswith(line)]
             if not candidates:
                 self._reset_completion()
                 return
             self._completion_prefix = prefix
             self._completion_candidates = candidates
             self._completion_index = 0
-        value = (
-            self._completion_prefix
-            + self._completion_candidates[self._completion_index]
-        )
+        value = self._completion_prefix + self._completion_candidates[self._completion_index]
         self.value = value
         self.cursor_position = len(value)
         self._completion_last = value
@@ -802,3 +1050,27 @@ class PromptInput(Input):
         self._reset_completion()
         self.value = value
         self.cursor_position = len(value)
+
+
+WORKSPACE_OPTION_PREFIX = "workspace:"
+
+
+class SessionList(OptionList):
+    """会话列表：按工作区分组时，标题行左键折叠、右键展开；右键不切换会话。"""
+
+    class WorkspaceToggled(Message):
+        def __init__(self, cwd: str, *, collapsed: bool) -> None:
+            super().__init__()
+            self.cwd = cwd
+            self.collapsed = collapsed
+
+    async def _on_click(self, event: Click) -> None:
+        index = event.style.meta.get("option")
+        option = self.get_option_at_index(index) if index is not None else None
+        if option is not None and (option.id or "").startswith(WORKSPACE_OPTION_PREFIX):
+            event.prevent_default()  # 不走 OptionList 的“点击即选中”
+            self.highlighted = index
+            cwd = (option.id or "").removeprefix(WORKSPACE_OPTION_PREFIX)
+            self.post_message(self.WorkspaceToggled(cwd, collapsed=event.button != 3))
+        elif event.button != 1:
+            event.prevent_default()

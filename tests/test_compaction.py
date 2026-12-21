@@ -539,8 +539,8 @@ def _basic_turn(
 async def test_agent_auto_compacts_before_request(tmp_path: Path) -> None:
     """历史达到阈值时，Agent 在请求前自动压缩并保留最新用户问题原文。"""
     session = Session(id="auto", created_at="2026-12-21T00:00:00+08:00", cwd=str(tmp_path))
-    session.append_message(_msg("user", "旧问题" + "a" * 400))
-    session.append_message(_msg("assistant", "旧回答" + "b" * 400))
+    session.append_message(_msg("user", "旧问题" + "a" * 3000))
+    session.append_message(_msg("assistant", "旧回答" + "b" * 3000))
     summary_usage = TokenUsage(5, 2, 7)
     answer_usage = TokenUsage(10, 4, 14)
     fake = AgentScriptedLLM(
@@ -554,7 +554,7 @@ async def test_agent_auto_compacts_before_request(tmp_path: Path) -> None:
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
-        max_context_tokens=800,
+        max_context_tokens=3000,
         compact_keep_tokens=1,
         on_notice=notices.append,
     )
@@ -581,15 +581,15 @@ async def test_agent_auto_compacts_before_request(tmp_path: Path) -> None:
 async def test_agent_auto_compaction_failure_falls_back_to_trim(tmp_path: Path) -> None:
     """自动压缩失败只提示一次，继续用请求裁剪并正常得到回答。"""
     session = Session(id="fail", created_at="2026-12-21T00:00:00+08:00", cwd=str(tmp_path))
-    session.append_message(_msg("user", "旧问题" + "a" * 400))
-    session.append_message(_msg("assistant", "旧回答" + "b" * 400))
+    session.append_message(_msg("user", "旧问题" + "a" * 3000))
+    session.append_message(_msg("assistant", "旧回答" + "b" * 3000))
     fake = AgentScriptedLLM([_basic_turn("回退回答")], fail_summary=True)
     notices: list[str] = []
     agent = Agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
-        max_context_tokens=800,
+        max_context_tokens=3000,
         compact_keep_tokens=1,
         on_notice=notices.append,
     )

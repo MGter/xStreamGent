@@ -698,6 +698,7 @@ def test_goal_slash_commands_and_immediate_run(monkeypatch: Any, tmp_path: Path)
         registry: Any,
         session: Session,
         printer: Any,
+        extensions: Any = None,
     ) -> None:
         questions.append(question)
 

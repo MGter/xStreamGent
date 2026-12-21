@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json  # 把工具调用参数序列化后参与 Token 估算
 from dataclasses import dataclass  # 裁剪结果的数据类
-from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
+from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
 
-from openai.types.chat import ChatCompletionMessageParam  # 消息类型
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionMessageParam
+
 
 # 单条工具输出在这个长度以内不截断；超过时在请求里只保留前这么多字符
 TOOL_KEEP_CHARS = 2000
@@ -91,18 +93,13 @@ def _copy_with_content(
     """复制一条消息并替换 content；不修改会话里的原始消息。"""
     data = dict(_as_dict(message))
     data["content"] = content
-    return cast(ChatCompletionMessageParam, data)
+    return cast("ChatCompletionMessageParam", data)
 
 
 def _content_of(message: ChatCompletionMessageParam) -> str | None:
     """取消息的 content（只处理字符串；其他情况返回 None）。"""
     content = _as_dict(message).get("content")
     return content if isinstance(content, str) else None
-
-
-def _tool_content_length(message: ChatCompletionMessageParam) -> int:
-    """工具消息正文的长度；不是字符串 content 时当 0。"""
-    return len(_content_of(message) or "")
 
 
 def _shorten_tool_messages(
@@ -179,7 +176,7 @@ def build_request_messages(
 ) -> TrimResult:
     """构造发给模型的消息：system + 预算内的历史（必要时裁剪）。"""
     system_message = cast(
-        ChatCompletionMessageParam, {"role": "system", "content": system_prompt}
+        "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
     )
     turns = _split_turns(history)
     if not turns:

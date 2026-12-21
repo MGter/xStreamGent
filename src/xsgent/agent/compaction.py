@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import json  # 工具调用参数、非文本内容的展示
 from dataclasses import dataclass  # 结果数据结构
-from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
-
-from openai.types.chat import ChatCompletionMessageParam  # 消息类型
+from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
 
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
 from xsgent.agent.goal import GoalStatus
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.config import DEFAULT_COMPACT_KEEP_TOKENS
 from xsgent.llm import LLM, TextDelta, TokenUsage, TurnComplete
+
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionMessageParam  # 消息类型
 
 # 历史估算达到预算的这个比例时触发自动压缩（对齐 OpenCode 的 ~80% 触发点）
 AUTO_COMPACT_TRIGGER_RATIO = 0.8
@@ -122,31 +123,21 @@ def _message_preview(message: ChatCompletionMessageParam) -> str:
                 arguments = function.get("arguments", "")
                 if not isinstance(arguments, str):
                     arguments = json.dumps(arguments, ensure_ascii=False, default=str)
-                parts.append(
-                    f"[tool call] {name}({_truncate(arguments, SUMMARY_TOOL_ARGS_CHARS)})"
-                )
+                parts.append(f"[tool call] {name}({_truncate(arguments, SUMMARY_TOOL_ARGS_CHARS)})")
         return "Assistant:\n" + ("\n".join(parts) if parts else "(no text)")
     if role == "tool":
         call_id = data.get("tool_call_id", "")
-        return (
-            f"Tool result ({call_id}):\n"
-            f"{_truncate(content, SUMMARY_TOOL_OUTPUT_CHARS)}"
-        )
+        return f"Tool result ({call_id}):\n{_truncate(content, SUMMARY_TOOL_OUTPUT_CHARS)}"
     return f"{role or 'Message'}:\n{_truncate(content, SUMMARY_TEXT_CHARS)}"
 
 
-def render_transcript(
-    messages: list[ChatCompletionMessageParam], max_tokens: int
-) -> str:
+def render_transcript(messages: list[ChatCompletionMessageParam], max_tokens: int) -> str:
     """把要摘要的消息渲染成文本，并按需要裁剪以适配摘要请求预算。"""
     parts = [_message_preview(message) for message in messages]
     if not parts:
         return ""
     # 先逐条截断（已在 _message_preview 做）；仍超预算时从最早的消息开始丢
-    while (
-        len(parts) > 1
-        and estimate_tokens("\n\n".join(parts)) > max_tokens
-    ):
+    while len(parts) > 1 and estimate_tokens("\n\n".join(parts)) > max_tokens:
         parts.pop(0)
     text = "\n\n".join(parts)
     # 最后一条仍过长：按字符硬截断（非 ASCII 1 字符≈1 token，按字符数截断是安全上界）
@@ -206,14 +197,12 @@ def effective_keep_tokens(max_context_tokens: int, keep_tokens: int) -> int:
     return max(0, min(keep_tokens, cap))
 
 
-def needs_auto_compaction(
-    session: Session, system_prompt: str, max_context_tokens: int
-) -> bool:
+def needs_auto_compaction(session: Session, system_prompt: str, max_context_tokens: int) -> bool:
     """判断历史是否达到自动压缩阈值（system + 全部逻辑消息的估算 Token）。"""
     if max_context_tokens <= 0 or len(session.messages) <= 1:
         return False
     system_message = cast(
-        ChatCompletionMessageParam, {"role": "system", "content": system_prompt}
+        "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
     )
     total = estimate_messages_tokens([system_message, *session.messages])
     threshold = max(1, int(max_context_tokens * AUTO_COMPACT_TRIGGER_RATIO))
@@ -262,9 +251,7 @@ async def compact_session(
     system_prompt = COMPACTION_SYSTEM_PROMPT
     cleaned_instruction = (instruction or "").strip()
     if cleaned_instruction:
-        system_prompt += (
-            "\n\nAdditional focus requested by the user: " + cleaned_instruction
-        )
+        system_prompt += "\n\nAdditional focus requested by the user: " + cleaned_instruction
     goal = session.goal
     if goal is not None and goal.status is GoalStatus.ACTIVE:
         # 压缩后系统提示词仍会重新注入目标；摘要里也原样保留一份，避免 Objective 漂移
@@ -279,9 +266,7 @@ async def compact_session(
         {
             "role": "user",
             "content": (
-                "Transcript to summarize:\n\n"
-                f"{transcript}\n\n"
-                "Write the handoff summary now."
+                f"Transcript to summarize:\n\n{transcript}\n\nWrite the handoff summary now."
             ),
         },
     ]

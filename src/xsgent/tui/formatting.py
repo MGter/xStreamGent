@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,36 @@ from xsgent.llm import ToolCall
 _CHANGE_DIFF_LINES = 8
 # 审批弹窗里调用参数的最大展示字符数（超出截断）
 _ARGS_MAX_CHARS = 600
+
+
+_NUMBERED_LINE = re.compile(r"^ *(\d+)\t")
+
+
+def split_numbered_lines(text: str) -> tuple[str, str, int] | None:
+    """拆开 read_file / read_symbol 的 ``行号\t内容`` 输出。
+
+    返回 (标题行, 去掉行号的正文, 起始行号)；标题行是正文前不带行号的说明
+    （read_symbol 的 ``路径:范围 种类 名字``），没有时为空串。不是这种格式时返回 None。
+    """
+    lines = text.splitlines()
+    header: list[str] = []
+    body: list[str] = []
+    start: int | None = None
+    for line in lines:
+        match = _NUMBERED_LINE.match(line)
+        if match is None:
+            if start is None and not header:  # 正文前最多一行标题
+                header.append(line)
+                continue
+            if line.startswith("...[") and body:  # 末尾的分页/截断提示
+                break
+            return None
+        if start is None:
+            start = int(match.group(1))
+        body.append(line[match.end() :])
+    if start is None:
+        return None
+    return "\n".join(header), "\n".join(body), start
 
 
 def looks_like_diff(text: str) -> bool:
@@ -78,12 +109,12 @@ class FileChange:
 
 
 def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
-    """按 write_file 的参数计算新旧内容差异。
+    """按 write_file / edit_file 的参数计算新旧内容差异。
 
-    非 write_file、参数不合法、文件在工作区外或读取失败时返回 None；
+    其他工具、参数不合法、文件在工作区外或读取失败时返回 None；
     工作区外的文件绝不读取旧内容，避免借审批弹窗探测文件。
     """
-    if call is None or call.name != "write_file":
+    if call is None or call.name not in ("write_file", "edit_file"):
         return None
     try:
         args = json.loads(call.arguments or "{}")
@@ -93,6 +124,8 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
         return None
     raw_path = args.get("path")
     content = args.get("content")
+    if call.name == "edit_file":
+        content = ""  # 占位，读到旧内容后再按替换规则算出新内容
     if not isinstance(raw_path, str) or not isinstance(content, str) or not raw_path:
         return None
     try:
@@ -107,6 +140,15 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
         old_text = resolved.read_text(encoding="utf-8") if existed else ""
     except (OSError, UnicodeDecodeError, RuntimeError):
         return None
+    if call.name == "edit_file":
+        old_string = args.get("old_string")
+        new_string = args.get("new_string")
+        if not existed or not isinstance(old_string, str) or not isinstance(new_string, str):
+            return None
+        if not old_string or old_string not in old_text:
+            return None
+        count = -1 if args.get("replace_all") is True else 1
+        content = old_text.replace(old_string, new_string, count)
     old_lines = old_text.splitlines()
     new_lines = content.splitlines()
     diff = list(
@@ -119,12 +161,8 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
             n=2,
         )
     )
-    added = sum(
-        1 for line in diff if line.startswith("+") and not line.startswith("+++")
-    )
-    removed = sum(
-        1 for line in diff if line.startswith("-") and not line.startswith("---")
-    )
+    added = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
     body = [
         line
         for line in diff

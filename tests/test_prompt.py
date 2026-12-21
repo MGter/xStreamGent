@@ -67,3 +67,27 @@ def test_prompt_mentions_platform_shell() -> None:
     prompt = build_system_prompt(PermissionState())
     expected = "cmd.exe /c" if os.name == "nt" else "bash -c"
     assert expected in prompt
+
+
+def test_prompt_orders_stable_sections_before_volatile_ones() -> None:
+    """稳定片段在前、易变片段在后：基础 → 项目 → 人设 → 扩展 → 环境 → 权限 → 目标。"""
+    prompt = build_system_prompt(
+        PermissionState(),
+        project_note="\n\n# Project instructions\nP",
+        persona_note="\n\n# Persona\nS",
+        extension_notes=["E"],
+        environment_note="\n\n# Environment\nV",
+        goal_note="\n\n# Goal\nG",
+    )
+    order = [
+        "# How to work",
+        "# Project instructions",
+        "# Persona",
+        "# Extensions",
+        "# Environment",
+        "# Permissions",
+        "# Goal",
+    ]
+    positions = [prompt.index(marker) for marker in order]
+    assert positions == sorted(positions)
+    assert "edit_file" in prompt and "grep" in prompt and "todo_write" in prompt

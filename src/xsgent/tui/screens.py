@@ -2,22 +2,56 @@
 
 from __future__ import annotations
 
-from typing import ClassVar
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.syntax import Syntax
 from rich.text import Text
+from textual import events, on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.geometry import Offset
 from textual.screen import ModalScreen
-from textual.widgets import Button, Static
+from textual.widgets import (
+    Button,
+    Input,
+    OptionList,
+    Select,
+    Static,
+    Switch,
+    TabbedContent,
+    TabPane,
+    TextArea,
+)
+from textual.widgets.option_list import Option
 
+from xsgent import model_catalog, persona
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.session import Session, SessionError
+from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME, Settings, normalize_display_name
 from xsgent.llm import ToolCall
+from xsgent.model_catalog import ModelListError, cache_age, model_choices
 from xsgent.tui.formatting import FileChange, diff_line_style, prettify_arguments
-from xsgent.tui.widgets import SLASH_COMMAND_DESCRIPTIONS
+from xsgent.tui.keymap import (
+    ACTIONS,
+    DEFAULT_KEYS,
+    FIXED_KEYS,
+    key_display,
+    save_keymap,
+    validate_key,
+)
+from xsgent.tui.preferences import edited_settings, save_settings
+from xsgent.tui.widgets import (
+    SLASH_COMMAND_DESCRIPTIONS,
+    AssistantMessage,
+    ToolResultBlock,
+    subagent_state,
+    transcript_widgets,
+)
 
 
 class ApprovalScreen(ModalScreen[ApprovalOutcome]):
@@ -124,6 +158,10 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
         else:
             header.append("动作        ", style="dim")
             header.append("执行该工具")
+            if request.display_reason:
+                header.append("\n")
+                header.append("说明        ", style="dim")
+                header.append(request.display_reason)
 
         parts: list[RenderableType] = [header]
 
@@ -155,9 +193,7 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
         summary.append("新增文件" if change.new_file else "修改文件", style="bold")
         summary.append(f"  +{change.added} 行", style="bold green")
         summary.append(f"  -{change.removed} 行", style="bold red")
-        summary.append(
-            f"  （原 {change.old_lines} 行 → 新 {change.new_lines} 行）", style="dim"
-        )
+        summary.append(f"  （原 {change.old_lines} 行 → 新 {change.new_lines} 行）", style="dim")
         lines: list[RenderableType] = [divider, summary]
         if change.diff_lines:
             diff_block = Text()
@@ -178,9 +214,7 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         allowed = event.button.id == "allow"
-        self.dismiss(
-            ApprovalOutcome.ALLOWED_ONCE if allowed else ApprovalOutcome.REJECTED
-        )
+        self.dismiss(ApprovalOutcome.ALLOWED_ONCE if allowed else ApprovalOutcome.REJECTED)
 
     def action_allow(self) -> None:
         self.dismiss(ApprovalOutcome.ALLOWED_ONCE)
@@ -189,8 +223,441 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
         self.dismiss(ApprovalOutcome.REJECTED)
 
 
+class RenameScreen(ModalScreen[bool]):
+    DEFAULT_CSS = """
+    RenameScreen { align: center middle; }
+    RenameScreen.floating { background: transparent; }
+    RenameScreen > Vertical { width: 62; max-width: 94%; height: auto;
+        border: round $primary; background: $surface; padding: 1 2; }
+    RenameScreen Horizontal { height: 3; align: right middle; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [("escape", "dismiss", "取消")]
+
+    def __init__(self, session: Session) -> None:
+        super().__init__(classes="floating")
+        self.session = session
+
+    def compose(self) -> ComposeResult:
+        with Vertical() as card:
+            card.border_title = "重命名会话"
+            yield Input(self.session.title or "", placeholder="输入新标题", id="rename-title")
+            with Horizontal():
+                yield Button("取消", id="cancel")
+                yield Button("保存", variant="primary", id="save")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._save()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "save":
+            self._save()
+        else:
+            self.dismiss(False)
+
+    def _save(self) -> None:
+        try:
+            self.session.set_title(self.query_one(Input).value)
+        except (SessionError, ValueError) as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.dismiss(True)
+
+
+@dataclass(frozen=True)
+class SettingsResult:
+    """设置页保存后的结果：模型/网络配置与快捷键。"""
+
+    settings: Settings
+    keys: dict[str, str]
+
+
+class KeyButton(Button):
+    """显示一个动作当前按键的按钮；点击后进入录制状态，下一次按键即为新快捷键。"""
+
+    def __init__(self, action_id: str, key: str) -> None:
+        super().__init__(key_display(key), id=f"key-{action_id.replace('.', '-')}", compact=True)
+        self.action_id = action_id
+        self.key = key
+        self.capturing = False
+
+    def set_key(self, key: str) -> None:
+        self.key = key
+        self.capturing = False
+        self.label = key_display(key)
+        self.remove_class("capturing")
+
+    def start_capture(self) -> None:
+        self.capturing = True
+        self.label = "请按新快捷键…（Esc 取消）"
+        self.add_class("capturing")
+
+    def cancel_capture(self) -> None:
+        self.set_key(self.key)
+
+    def on_key(self, event: events.Key) -> None:
+        if not self.capturing:
+            return
+        event.stop()
+        event.prevent_default()
+        if event.key == "escape":
+            self.cancel_capture()
+            return
+        screen = self.screen
+        if isinstance(screen, SettingsScreen):
+            screen.assign_key(self, event.key)
+
+    def on_blur(self) -> None:
+        if self.capturing:
+            self.cancel_capture()
+
+
+class SettingsScreen(ModalScreen[SettingsResult]):
+    """设置弹窗：按分页组织，新增设置项时加一个 TabPane 或在现有分页里加一行即可。"""
+
+    DEFAULT_CSS = """
+    SettingsScreen { align: center middle; }
+    SettingsScreen.floating { background: transparent; }
+    SettingsScreen > Vertical { width: 80; max-width: 96%; height: 30; max-height: 96%;
+        border: round $primary; background: $surface; padding: 0 2; }
+    SettingsScreen TabbedContent { height: 1fr; }
+    SettingsScreen TabPane { padding: 0; }
+    SettingsScreen #settings-buttons { height: 3; align: right middle; }
+    SettingsScreen #settings-buttons Button { min-width: 10; margin-left: 1; }
+    SettingsScreen Static { height: auto; }
+    SettingsScreen .key-row { height: 1; margin-bottom: 1; }
+    SettingsScreen .key-name { width: 14; text-style: bold; }
+    SettingsScreen .key-desc { width: 1fr; color: $text-muted; }
+    SettingsScreen KeyButton { width: 30; }
+    SettingsScreen KeyButton.capturing { background: $warning 40%; }
+    SettingsScreen .model-row { height: auto; }
+    SettingsScreen #model-pick { width: 1fr; }
+    SettingsScreen #refresh-models { width: auto; margin: 1 0 0 1; }
+    SettingsScreen .models-status { height: 1; }
+    SettingsScreen .key-note { color: $text-muted; margin-top: 1; }
+    SettingsScreen .persona-label { margin-top: 1; }
+    SettingsScreen TextArea { height: 8; }
+    SettingsScreen .switch-row { height: auto; margin-top: 1; }
+    SettingsScreen .switch-row Static { width: 1fr; padding: 1 0 0 1; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("escape", "dismiss", "取消"),
+        ("ctrl+s", "save", "保存"),
+    ]
+
+    def __init__(
+        self,
+        base: Settings,
+        current: Settings,
+        override: str | None,
+        keys: Mapping[str, str] | None = None,
+        *,
+        title: str = "F6",
+    ) -> None:
+        super().__init__(classes="floating")
+        self.base = base
+        self.current = current
+        self.override = override
+        self.keys = dict(keys or DEFAULT_KEYS)
+        self.title_key = title
+
+    @property
+    def capturing_key(self) -> bool:
+        """正在录制快捷键时，App 暂停全局快捷键，让按键交给录制按钮。"""
+        return any(button.capturing for button in self.query(KeyButton))
+
+    def compose(self) -> ComposeResult:
+        with Vertical() as card:
+            card.border_title = f"{self.title_key} · TUI 设置"
+            card.border_subtitle = "Ctrl+S 保存 · Esc 取消"
+            with TabbedContent(id="settings-tabs"):
+                with TabPane("模型与网络", id="tab-model"), VerticalScroll():
+                    yield from self._compose_model()
+                with TabPane("对话", id="tab-chat"), VerticalScroll():
+                    yield from self._compose_chat()
+                with TabPane("身份", id="tab-identity"), VerticalScroll():
+                    yield from self._compose_identity()
+                with TabPane("快捷键", id="tab-keys"), VerticalScroll():
+                    yield from self._compose_keys()
+            with Horizontal(id="settings-buttons"):
+                yield Button("恢复默认", id="reset")
+                yield Button("取消", id="cancel")
+                yield Button("保存", variant="primary", id="save")
+
+    def _compose_model(self) -> ComposeResult:
+        if self.override:
+            note = f"本会话指定了 {self.override}，/model default 可跟随默认值"
+            yield Static(Text(note, style="yellow"))
+        yield Static("默认模型 · 从列表选择，或直接输入")
+        with Horizontal(classes="model-row"):
+            yield Select[str]([], prompt="从接口获取的模型…", id="model-pick")
+            yield Button("↻ 刷新列表", id="refresh-models", compact=True)
+        yield Input(self.current.model, id="model")
+        yield Static("", id="models-status", classes="models-status")
+        yield Static("API Base URL · 请求会携带当前 API Key，请只填可信地址")
+        yield Input(self.current.base_url, id="base-url")
+        yield Static("HTTP(S) 代理 · 留空使用系统代理")
+        yield Input(self.current.proxy or "", placeholder="http://127.0.0.1:7890", id="proxy")
+        yield Static("目标评估模型 · 留空跟随主模型")
+        yield Select[str]([], prompt="跟随主模型", id="judge-pick")
+        yield Input(self.current.judge_model or "", id="judge-model")
+
+    def _compose_chat(self) -> ComposeResult:
+        with Horizontal(classes="switch-row"):
+            yield Switch(self.current.suggest_next, id="suggest-next")
+            yield Static("下一问建议 · 每次回答后额外请求一次模型，给出 3-5 个可能的后续提问")
+        yield Static(
+            "建议显示在输入框上方：输入框为空时按 Tab 依次填入，或直接点击；会多消耗少量 Token。",
+            classes="key-note",
+        )
+
+    def _compose_identity(self) -> ComposeResult:
+        yield Static("你的名字 · 欢迎卡片和对话里的称呼，新会话默认使用")
+        yield Input(self.current.user_name, placeholder=DEFAULT_USER_NAME, id="user-name")
+        yield Static("助手名字")
+        yield Input(self.current.agent_name, placeholder=DEFAULT_AGENT_NAME, id="agent-name")
+        yield Static(
+            f"SOUL.md · 助手的人设、语气与习惯（{persona.soul_path()}）", classes="persona-label"
+        )
+        yield TextArea(persona.read_text(persona.soul_path()), soft_wrap=True, id="soul")
+        yield Static(
+            f"USER.md · 关于你的信息与偏好（{persona.user_profile_path()}）",
+            classes="persona-label",
+        )
+        yield TextArea(persona.read_text(persona.user_profile_path()), soft_wrap=True, id="user-md")
+        yield Static(
+            "名字全局保存到 identity.json；两份 Markdown 每轮注入系统提示词，留空即不设置。",
+            classes="key-note",
+        )
+
+    # ---- 模型列表 -----------------------------------------------------------
+
+    def on_mount(self) -> None:
+        base_url = self.current.base_url
+        self._fill_model_options(model_choices(self.current, base_url))
+        age = cache_age(base_url)
+        if age is None or age > 600:  # 没有缓存或超过 10 分钟：后台刷新一次
+            self._load_models(base_url, self.current.proxy or "")
+        else:
+            self._set_models_status(
+                f"{len(model_choices(self.current, base_url))} 个可选模型（缓存）"
+            )
+
+    def _fill_model_options(self, models: list[str]) -> None:
+        current = self.query_one("#model", Input).value.strip()
+        judge = self.query_one("#judge-model", Input).value.strip()
+        pick = self.query_one("#model-pick", Select)
+        judge_pick = self.query_one("#judge-pick", Select)
+        labels = {opt.model: opt.label for opt in self.current.model_picker}
+
+        def label(model: str) -> str:
+            text = labels.get(model)
+            return f"{text} · {model}" if text and text != model else model
+
+        pick.set_options((label(m), m) for m in models)
+        judge_pick.set_options((label(m), m) for m in models)
+        for select, value in ((pick, current), (judge_pick, judge)):
+            with select.prevent(Select.Changed):
+                if value in models:
+                    select.value = value
+                else:
+                    select.clear()
+
+    def _set_models_status(self, text: str, *, error: bool = False) -> None:
+        self.query_one("#models-status", Static).update(
+            Text(text, style="#d29922" if error else "dim")
+        )
+
+    @work(exclusive=True, group="models")
+    async def _load_models(self, base_url: str, proxy: str) -> None:
+        """请求 /models（用页面上正在编辑的地址与代理），完成后刷新下拉框。"""
+        self._set_models_status("正在获取模型列表…")
+        try:
+            await model_catalog.fetch_models(self.base, base_url=base_url, proxy=proxy)
+        except ModelListError as exc:
+            self._set_models_status(f"获取模型列表失败：{exc}；可直接输入模型名", error=True)
+            return
+        models = model_choices(self.current, base_url)
+        self._fill_model_options(models)
+        self._set_models_status(f"{len(models)} 个可选模型")
+
+    @on(Select.Changed, "#model-pick")
+    def _model_picked(self, event: Select.Changed) -> None:
+        if isinstance(event.value, str):
+            self.query_one("#model", Input).value = event.value
+
+    @on(Select.Changed, "#judge-pick")
+    def _judge_picked(self, event: Select.Changed) -> None:
+        self.query_one("#judge-model", Input).value = (
+            event.value if isinstance(event.value, str) else ""
+        )
+
+    def _compose_keys(self) -> ComposeResult:
+        for action in ACTIONS:
+            with Horizontal(classes="key-row"):
+                yield Static(action.label, classes="key-name")
+                yield Static(action.description, classes="key-desc")
+                yield KeyButton(action.id, self.keys[action.id])
+        fixed = " · ".join(f"{key_display(k)} {v}" for k, v in FIXED_KEYS.items())
+        yield Static(
+            "点击按键后直接按下新的组合键；只能用 F 键或 Ctrl / Alt 组合键。\n"
+            f"固定键不可修改：{fixed}",
+            classes="key-note",
+        )
+
+    def assign_key(self, button: KeyButton, key: str) -> None:
+        """录制到新按键：校验可用性和冲突，通过后写入按钮（保存时才真正生效）。"""
+        try:
+            validate_key(key)
+        except ValueError as exc:
+            self.notify(str(exc), severity="warning")
+            return  # 保持录制状态，让用户换一个键
+        for other in self.query(KeyButton):
+            if other is not button and other.key == key:
+                label = next(a.label for a in ACTIONS if a.id == other.action_id)
+                self.notify(f"{key_display(key)} 已分配给「{label}」", severity="warning")
+                return
+        button.set_key(key)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.focus_next()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if isinstance(event.button, KeyButton):
+            event.stop()
+            for other in self.query(KeyButton):
+                if other is not event.button and other.capturing:
+                    other.cancel_capture()
+            event.button.start_capture()
+        elif event.button.id == "refresh-models":
+            base_url = self.query_one("#base-url", Input).value.strip()
+            if not base_url.startswith(("http://", "https://")):
+                self._set_models_status("请先填写有效的 API Base URL", error=True)
+                return
+            self._load_models(base_url, self.query_one("#proxy", Input).value.strip())
+        elif event.button.id == "reset":
+            self._reset_active_tab()
+        elif event.button.id == "save":
+            self.action_save()
+        else:
+            self.dismiss()
+
+    def _reset_active_tab(self) -> None:
+        if self.query_one(TabbedContent).active == "tab-chat":
+            self.query_one("#suggest-next", Switch).value = self.base.suggest_next
+            return
+        if self.query_one(TabbedContent).active == "tab-identity":
+            # 只重置名字；人设文本不自动清空，避免误删
+            self.query_one("#user-name", Input).value = DEFAULT_USER_NAME
+            self.query_one("#agent-name", Input).value = DEFAULT_AGENT_NAME
+            return
+        if self.query_one(TabbedContent).active == "tab-keys":
+            for button in self.query(KeyButton):
+                button.set_key(DEFAULT_KEYS[button.action_id])
+            return
+        self.query_one("#model", Input).value = self.base.model
+        self.query_one("#base-url", Input).value = self.base.base_url
+        self.query_one("#proxy", Input).value = self.base.proxy or ""
+        self.query_one("#judge-model", Input).value = self.base.judge_model or ""
+
+    def action_save(self) -> None:
+        keys = {button.action_id: button.key for button in self.query(KeyButton)}
+        try:
+            settings = edited_settings(
+                self.base,
+                self.query_one("#model", Input).value,
+                self.query_one("#base-url", Input).value,
+                self.query_one("#proxy", Input).value,
+                self.query_one("#judge-model", Input).value,
+            )
+            user_name = normalize_display_name(
+                self.query_one("#user-name", Input).value, "用户名称"
+            )
+            agent_name = normalize_display_name(
+                self.query_one("#agent-name", Input).value, "助手名称"
+            )
+            settings = settings.model_copy(
+                update={
+                    "user_name": user_name,
+                    "agent_name": agent_name,
+                    "suggest_next": self.query_one("#suggest-next", Switch).value,
+                }
+            )
+            save_keymap(keys)
+            save_settings(self.base, settings)
+            if (user_name, agent_name) != (self.current.user_name, self.current.agent_name):
+                persona.save_identity(user_name=user_name, agent_name=agent_name)
+            persona.write_text(persona.soul_path(), self.query_one("#soul", TextArea).text)
+            persona.write_text(
+                persona.user_profile_path(), self.query_one("#user-md", TextArea).text
+            )
+        except (ValueError, OSError) as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.dismiss(SettingsResult(settings, keys))
+
+
+MESSAGE_MENU_ACTIONS: dict[str, dict[str, str]] = {
+    "assistant": {
+        "copy": "复制",
+        "quote": "引用到输入框",
+        "fork": "从这里分支新会话",
+    },
+    "user": {
+        "copy": "复制",
+        "paste": "填回输入框",
+        "fork": "从这里分支（重新提问）",
+    },
+}
+
+
+class MessageMenu(ModalScreen[str | None]):
+    """对话消息的右键菜单：在鼠标位置弹出，返回所选动作 id；Esc 或点外面取消。"""
+
+    DEFAULT_CSS = """
+    MessageMenu { background: transparent; }
+    MessageMenu > OptionList {
+        width: auto;
+        min-width: 22;
+        height: auto;
+        border: round $primary;
+        background: $surface;
+        padding: 0;
+    }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [("escape", "dismiss(None)", "取消")]
+
+    def __init__(self, kind: str, at: Offset) -> None:
+        super().__init__()
+        self.kind = kind
+        self.at = at
+
+    def compose(self) -> ComposeResult:
+        actions = MESSAGE_MENU_ACTIONS[self.kind]
+        yield OptionList(*(Option(label, id=key) for key, label in actions.items()))
+
+    def on_mount(self) -> None:
+        menu = self.query_one(OptionList)
+        menu.highlighted = 0
+        menu.focus()
+        size = self.app.size
+        width, height = 26, len(MESSAGE_MENU_ACTIONS[self.kind]) + 2
+        x = max(0, min(self.at.x, size.width - width))
+        y = max(0, min(self.at.y, size.height - height))
+        menu.styles.offset = (x, y)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self.dismiss(event.option_id)
+
+    def on_click(self, event: events.Click) -> None:
+        if event.widget is self:  # 点到菜单外面
+            self.dismiss(None)
+
+
 class HelpScreen(ModalScreen[None]):
-    """快捷键与斜杠命令速查弹窗（F1 打开，Esc / Enter / F1 / q 关闭）。"""
+    """快捷键与斜杠命令速查弹窗（F12 打开/关闭，可改键；Esc / Enter / q 关闭）。"""
 
     DEFAULT_CSS = """
     HelpScreen {
@@ -219,32 +686,41 @@ class HelpScreen(ModalScreen[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "close", "关闭", show=False),
         Binding("enter", "close", "关闭", show=False),
-        Binding("f1", "close", "关闭", show=False),
         Binding("q", "close", "关闭", show=False),
     ]
+
+    def __init__(self, keys: Mapping[str, str] | None = None) -> None:
+        super().__init__()
+        self.keys = dict(keys or DEFAULT_KEYS)
 
     def compose(self) -> ComposeResult:
         card = Vertical(id="help-card")
         card.border_title = " ✦ 快捷键与命令速查 "
+        help_key = key_display(self.keys["help"])
         with card:
             with VerticalScroll(id="help-scroll"):
-                yield Static(self._build_content())
+                yield Static(self._build_content(self.keys))
             yield Static(
-                Text("── 按 Esc / Enter / F1 / q 关闭 ──", style="dim"),
+                Text(f"── 按 Esc / Enter / {help_key} / q 关闭 ──", style="dim"),
                 id="help-footer",
             )
 
     @staticmethod
-    def _build_content() -> Text:
+    def _build_content(keys: Mapping[str, str] | None = None) -> Text:
+        current = dict(keys or DEFAULT_KEYS)
         hotkeys = [
             ("Enter", "发送消息或执行当前斜杠命令"),
+            *((key_display(current[a.id]), a.description) for a in ACTIONS),
+            ("r / s", "目录与 Git 面板：刷新 / 切换暂存区"),
+            ("L", "Git 面板：切换提交历史（log --graph），Enter 查看提交"),
+            ("j k g G / Ctrl+D Ctrl+U", "文件面板与预览中移动、翻页"),
+            ("v", "用 $VISUAL / $EDITOR（默认 vim）编辑文件"),
             ("Tab", "接受幽灵补全，或在斜杠命令/参数候选之间循环"),
-            ("Shift+Tab", "在 read-only 与 workspace-write 安全权限间快速切换"),
             ("↑ / ↓", "浏览已发送的输入历史"),
-            ("点击工具结果", "展开或收起被折叠的长工具输出"),
+            ("点击工具行", "展开或收起执行详情"),
+            ("子代理面板 点击 / Enter", "查看该子代理的内部调用（运行中实时刷新）"),
             ("Ctrl+C", "运行中中断当前回合；空闲清空草稿；空输入双击退出"),
             ("Ctrl+Q", "立即退出 xSgent"),
-            ("F1", "打开或关闭本快捷键与命令速查面板"),
         ]
         body = Text()
         body.append("键盘与交互\n", style="bold #d97757")
@@ -267,6 +743,148 @@ class HelpScreen(ModalScreen[None]):
             body.append(f"  {label}{pad}", style="bold #6cb6ff")
             body.append(desc, style="dim")
         return body
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
+class SubagentDetailScreen(ModalScreen[None]):
+    """子代理内部调用详情：回放子会话消息，运行中实时追加并逐字显示生成中的回复（Esc / q 关闭）。"""
+
+    DEFAULT_CSS = """
+    SubagentDetailScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.58);
+    }
+    SubagentDetailScreen > #subagent-card {
+        width: 90%;
+        height: 90%;
+        background: $background;
+        border: round $primary;
+        padding: 0 1;
+    }
+    SubagentDetailScreen #subagent-header { height: auto; padding-bottom: 1; }
+    SubagentDetailScreen #subagent-log { height: 1fr; }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "close", "关闭", show=False),
+        Binding("q", "close", "关闭", show=False),
+    ]
+
+    def __init__(
+        self,
+        child_id: str,
+        *,
+        record: Callable[[], dict[str, Any] | None],
+        load: Callable[[], Session | None],
+    ) -> None:
+        super().__init__()
+        self.child_id = child_id
+        self._record = record  # 父会话里该子代理的最新记录（状态、阶段、用量）
+        self._load = load  # 取子会话：运行中是内存里的同一个对象，否则从磁盘加载
+        self._session: Session | None = None
+        self._messages: list[Any] | None = None  # 已回放的消息列表对象（压缩后会换新）
+        self._shown = 0
+        self._pending: dict[str, ToolResultBlock] = {}
+        self._draft: AssistantMessage | None = None  # 正在逐字生成的回复
+        self._draft_text = ""
+
+    def compose(self) -> ComposeResult:
+        card = Vertical(id="subagent-card")
+        row = self._record() or {}
+        card.border_title = f" ✦ {row.get('label') or '子代理'} 内部调用 "
+        card.border_subtitle = " Esc / q 关闭 · 点击工具行展开结果 "
+        with card:
+            yield Static(markup=False, id="subagent-header")
+            yield VerticalScroll(id="subagent-log")
+
+    async def on_mount(self) -> None:
+        await self._refresh()
+        self.query_one("#subagent-log").focus()
+        self.set_interval(0.1, self._refresh)  # 10Hz：逐字文本足够顺滑
+
+    def _child_running(self) -> bool:
+        row = self._record()
+        return bool(row) and row.get("status") == "running"
+
+    async def _refresh(self) -> None:
+        row = self._record() or {}
+        running = self._child_running()
+        header = Text()
+        label, color = subagent_state(row)
+        header.append(f"● {label}  ", style=color)
+        header.append(str(row.get("description", "")), style="bold")
+        if row.get("model"):
+            header.append(f"  {row['model']}", style="dim")
+        if self._session is None:
+            try:
+                self._session = self._load()
+            except SessionError as exc:
+                header.append(f"\n无法读取子会话：{exc}", style="red")
+        log = self.query_one("#subagent-log", VerticalScroll)
+        session = self._session
+        if session is None:
+            self._set_header(header)
+            return
+        usage = session.usage.total_tokens or (row.get("usage") or {}).get("total_tokens", 0)
+        header.append(f" · {len(session.messages)} 条消息 · {usage} tokens", style="dim")
+        self._set_header(header)
+        messages = session.messages
+        agent_name = str(row.get("label") or session.label or "subagent")
+        if messages is not self._messages or len(messages) < self._shown:
+            await log.remove_children()  # 首次或子会话压缩后换了消息列表：整体重建
+            self._messages, self._shown, self._pending, self._draft = messages, 0, {}, None
+        at_bottom = log.scroll_y >= log.max_scroll_y - 1
+        new: list[Any] = []
+        for message in messages[self._shown :]:
+            new.extend(
+                transcript_widgets(
+                    message,
+                    self._pending,
+                    user_name="委派任务",
+                    agent_name=agent_name,
+                    running=running,
+                )
+            )
+        self._shown = len(messages)
+        if not running:  # 子代理已结束：仍没结果的调用不再显示执行中
+            for block in self._pending.values():
+                block.mark_finished("（没有记录到结果）")
+            self._pending = {}
+        if new:
+            await log.mount_all(new, before=self._draft)  # 正式消息排在草稿前
+        changed = bool(new) or await self._update_draft(log, row, running, agent_name)
+        if changed and at_bottom:
+            log.scroll_end(animate=False)
+
+    async def _update_draft(
+        self, log: VerticalScroll, row: dict[str, Any], running: bool, agent_name: str
+    ) -> bool:
+        """正在生成的回复显示为草稿块；整条落入子会话（消息数变化）后移除。"""
+        stream = row.get("stream")
+        text = ""
+        if running and isinstance(stream, tuple) and stream[0] == self._shown:
+            text = str(stream[1])
+        if not text:
+            if self._draft is None:
+                return False
+            await self._draft.remove()
+            self._draft, self._draft_text = None, ""
+            return True
+        if text == self._draft_text:
+            return False
+        if self._draft is None:
+            self._draft = AssistantMessage(agent_name)
+            await log.mount(self._draft)
+        self._draft_text = text
+        await self._draft.markdown.update(text)
+        return True
+
+    def _set_header(self, header: Text) -> None:
+        widget = self.query_one("#subagent-header", Static)
+        if widget.content != header:
+            widget.update(header)
 
     def action_close(self) -> None:
         self.dismiss(None)

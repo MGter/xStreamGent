@@ -45,13 +45,9 @@ class ChatRenderer(Protocol):
     user_name: str
     agent_name: str
 
-    def set_names(
-        self, *, user_name: str | None = None, agent_name: str | None = None
-    ) -> None: ...
+    def set_names(self, *, user_name: str | None = None, agent_name: str | None = None) -> None: ...
 
-    def set_context(
-        self, *, model: str | None = None, permission: str | None = None
-    ) -> None: ...
+    def set_context(self, *, model: str | None = None, permission: str | None = None) -> None: ...
 
     def user(self, message: str) -> None: ...
 
@@ -75,9 +71,7 @@ class ChatRenderer(Protocol):
 
     def status(self, phase: StatusPhase, detail: str = "") -> None: ...
 
-    def stop_status(
-        self, *, completed: bool = True, show_elapsed: bool = True
-    ) -> None: ...
+    def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None: ...
 
     def finish(self, *, completed: bool = True) -> None: ...
 
@@ -94,9 +88,7 @@ def default_status_enabled(console: Console) -> bool:
 
 def _supports_unicode_spinner(console: Console) -> bool:
     """终端编码能表示 braille 字符时用 Unicode spinner，否则退化 ASCII。"""
-    encoding = getattr(console.file, "encoding", None) or getattr(
-        sys.stdout, "encoding", None
-    )
+    encoding = getattr(console.file, "encoding", None) or getattr(sys.stdout, "encoding", None)
     if not encoding:
         return True
     try:
@@ -144,9 +136,7 @@ class StatusLine:
 class TerminalStatusDisplay:
     """行模式状态行：Rich Live 单行瞬态输出，审批时暂停、结束时清除。"""
 
-    def __init__(
-        self, console: Console, tracker: StatusTracker, *, enabled: bool
-    ) -> None:
+    def __init__(self, console: Console, tracker: StatusTracker, *, enabled: bool) -> None:
         self._console = console
         self._tracker = tracker
         self._enabled = enabled
@@ -320,17 +310,13 @@ class TerminalRenderer:
         self._text_buffer = ""  # 还没凑成完整 Markdown 块的模型文本
         # ---- 任务活动状态 ----
         self._status_enabled = (
-            default_status_enabled(console)
-            if status_enabled is None
-            else status_enabled
+            default_status_enabled(console) if status_enabled is None else status_enabled
         )
         self._tracker = status_tracker if status_tracker is not None else StatusTracker()
         self._status_display: StatusDisplay = (
             status_display
             if status_display is not None
-            else TerminalStatusDisplay(
-                console, self._tracker, enabled=self._status_enabled
-            )
+            else TerminalStatusDisplay(console, self._tracker, enabled=self._status_enabled)
         )
         self._status_running = False  # start_status 之后、stop_status 之前
         self._status_paused = False  # 是否正因等待审批而暂停
@@ -407,9 +393,7 @@ class TerminalRenderer:
             self._status_paused = False
             self._status_display.resume()
 
-    def stop_status(
-        self, *, completed: bool = True, show_elapsed: bool = True
-    ) -> None:
+    def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         """收掉状态行并冻结耗时；成功结束时可选打印暗色耗时脚注。"""
         if not self._status_running:
             return
@@ -454,9 +438,7 @@ class TerminalRenderer:
         if not self._status_enabled or not message:
             return
         self._ensure_newline()
-        self._console.print(
-            Text(f"  · {message}", style="dim"), highlight=False, markup=False
-        )
+        self._console.print(Text(f"  · {message}", style="dim"), highlight=False, markup=False)
         self._at_line_start = True
         self._has_output = True
         self._last_blank = False

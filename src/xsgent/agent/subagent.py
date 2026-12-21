@@ -11,7 +11,8 @@ Agent 循环跑完，只把最终文本作为工具结果回传父会话。子�
 
 from __future__ import annotations
 
-from openai.types.chat import ChatCompletionToolParam
+from typing import TYPE_CHECKING
+
 from pydantic import BaseModel, Field, field_validator
 
 from xsgent.config import (
@@ -20,6 +21,9 @@ from xsgent.config import (
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     normalize_model_name,
 )
+
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionToolParam
 
 # 面向模型的工具名
 SUBAGENT_TOOL_NAME = "subagent"
@@ -53,8 +57,7 @@ class SubagentArgs(BaseModel):
     )
     prompt: str = Field(
         description=(
-            "子代理要执行的完整任务指令。子代理看不到父会话历史，"
-            "必须自包含，并写清期望的最终输出。"
+            "子代理要执行的完整任务指令。子代理看不到父会话历史，必须自包含，并写清期望的最终输出。"
         )
     )
     model: str | None = Field(
@@ -79,9 +82,7 @@ class SubagentArgs(BaseModel):
         if not cleaned:
             raise ValueError("description 不能为空")
         if len(cleaned) > MAX_SUBAGENT_DESCRIPTION_CHARS:
-            raise ValueError(
-                f"description 不能超过 {MAX_SUBAGENT_DESCRIPTION_CHARS} 个字符"
-            )
+            raise ValueError(f"description 不能超过 {MAX_SUBAGENT_DESCRIPTION_CHARS} 个字符")
         return cleaned
 
     @field_validator("prompt")

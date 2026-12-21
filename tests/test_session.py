@@ -153,9 +153,7 @@ def test_in_memory_session_without_store() -> None:
     assert session.path is None
 
 
-def test_default_sessions_dir_uses_xsgent_home(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_default_sessions_dir_uses_xsgent_home(monkeypatch: Any, tmp_path: Path) -> None:
     """设置了 XSGENT_HOME 时，默认会话目录在它下面。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     assert default_sessions_dir() == tmp_path / "xsgent-home" / "sessions"
@@ -234,17 +232,12 @@ def test_permission_defaults_and_roundtrip(tmp_path: Path) -> None:
 
     assert session.set_permission("read-only") is True
     assert session.set_permission("read-only") is False  # 不重复写事件
-    assert session.permission == PermissionState(
-        SandboxMode.READ_ONLY, ApprovalPolicy.ASK
-    )
+    assert session.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
 
     loaded = store.load(session.id)
     assert loaded.permission == session.permission
     assert session.path is not None
-    events = [
-        json.loads(line)
-        for line in session.path.read_text(encoding="utf-8").splitlines()
-    ]
+    events = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
     assert [event["type"] for event in events] == [
         "meta",
         "sandbox/mode",
@@ -261,10 +254,7 @@ def test_switching_to_danger_writes_both_axes_in_order(tmp_path: Path) -> None:
     session = store.create(tmp_path)
     session.set_permission("danger-full-access")
     assert session.path is not None
-    events = [
-        json.loads(line)
-        for line in session.path.read_text(encoding="utf-8").splitlines()
-    ]
+    events = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
     assert [event["type"] for event in events] == [
         "meta",
         "sandbox/mode",
@@ -289,9 +279,7 @@ def test_permission_events_are_projected_from_axes(tmp_path: Path) -> None:
         ],
     )
     loaded = store.load(session.id)
-    assert loaded.permission == PermissionState(
-        SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER
-    )
+    assert loaded.permission == PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER)
     assert loaded.permission.preset_name == "custom"
 
     # 只有 preset 事件、没有轴事件时仍是默认状态
@@ -341,10 +329,7 @@ def test_audit_event_appends_timestamp(tmp_path: Path) -> None:
     )
     assert session.messages == []
     assert session.path is not None
-    events = [
-        json.loads(line)
-        for line in session.path.read_text(encoding="utf-8").splitlines()
-    ]
+    events = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
     assert events[-1]["type"] == "approval/asked"
     assert events[-1]["request_id"] == "apr_1"
     assert "at" in events[-1]
@@ -365,10 +350,7 @@ def test_names_roundtrip_and_noop(tmp_path: Path) -> None:
     assert loaded.user_name == "用户A"
     assert loaded.agent_name == "助手B"
     assert session.path is not None
-    events = [
-        json.loads(line)
-        for line in session.path.read_text(encoding="utf-8").splitlines()
-    ]
+    events = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
     assert [event["type"] for event in events] == [
         "meta",
         "identity/user",
@@ -411,10 +393,7 @@ def test_title_roundtrip_truncation_and_noop(tmp_path: Path) -> None:
     assert len(session.title) <= 30
     assert session.title.endswith("…")
     assert session.path is not None
-    events = [
-        json.loads(line)
-        for line in session.path.read_text(encoding="utf-8").splitlines()
-    ]
+    events = [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
     assert [event["type"] for event in events].count("session/title") == 2
     assert events[-1]["title"] == session.title
 
@@ -447,3 +426,61 @@ def test_session_updated_at_and_summary_metadata(tmp_path: Path) -> None:
     assert summary.usage == TokenUsage(10, 5, 15)
     assert session.path is not None
     assert summary.modified_at == session.path.stat().st_mtime
+
+
+def _fork_history() -> list[Any]:
+    return [
+        {"role": "user", "content": "q1"},
+        {
+            "role": "assistant",
+            "content": "a1",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "x", "arguments": "{}"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+        {"role": "assistant", "content": "a2"},
+        {"role": "user", "content": "q2"},
+    ]
+
+
+def test_fork_cut_keeps_tool_results() -> None:
+    from xsgent.agent.session import fork_cut
+
+    history = _fork_history()
+    assert fork_cut(history, 1) == 3
+    assert fork_cut(history, 3) == 4
+    with pytest.raises(ValueError):
+        fork_cut(history, 5)
+
+
+def test_fork_session_copies_prefix_and_persists(tmp_path: Path) -> None:
+    from xsgent.agent.session import fork_session
+
+    store = SessionStore(tmp_path)
+    source = store.create(tmp_path)
+    source.set_names(user_name="Me", agent_name="Bot")
+    source.set_title("原会话")
+    for message in _fork_history():
+        source.append_message(message)
+    fork = fork_session(source, 4)
+    assert fork.id != source.id
+    assert fork.messages == _fork_history()[:4]
+    loaded = store.load(fork.id)
+    assert loaded.messages == _fork_history()[:4]
+    assert loaded.title == "⑂ 原会话"
+    assert (loaded.user_name, loaded.agent_name) == ("Me", "Bot")
+    assert len(store.load(source.id).messages) == 5  # 原会话不变
+
+
+def test_fork_session_drops_unanswered_tool_calls(tmp_path: Path) -> None:
+    from xsgent.agent.session import fork_session
+
+    source = SessionStore(tmp_path).create(tmp_path)
+    for message in _fork_history()[:2]:  # 工具结果还没回来
+        source.append_message(message)
+    fork = fork_session(source, 2)
+    assert fork.messages == [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1"},
+    ]

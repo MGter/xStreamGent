@@ -8,7 +8,9 @@
 - {"type": "compaction", ...} 上下文压缩检查点（摘要 + 替换掉的原始消息边界）
 - {"type": "goal", ...}       长任务目标快照（/goal，最近一条生效）
 - {"type": "goal/cleared", ...} 目标被清除
+- {"type": "todos", ...}      任务清单快照（todo_write，最近一条生效）
 - {"type": "session/model", ...} 会话显式指定的模型（null 表示回到全局默认）
+- {"type": "session/fork", ...} 本会话从哪个会话的第几条消息处分支而来（仅审计）
 - {"type": "subagent/started" | "subagent/completed", ...} 子代理派发审计与用量
 
 只追加、不覆盖。加载时按顺序重放事件，就能恢复消息列表和累计用量。
@@ -18,15 +20,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json  # 序列化/解析 JSONL 的每一行
 import re  # 校验会话 id 的格式
 import secrets  # 生成随机的会话 id 后缀
 from dataclasses import dataclass, field  # 定义数据类
 from datetime import datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
-from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
-
-from openai.types.chat import ChatCompletionMessageParam  # 消息的类型标注
+from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
 
 from xsgent.agent.goal import (
     GoalState,
@@ -41,6 +42,7 @@ from xsgent.agent.permissions import (
     PermissionState,
     SandboxMode,
 )
+from xsgent.agent.todo import TodoItem, parse_todos, todos_to_dicts
 from xsgent.config import (
     DEFAULT_AGENT_NAME,
     DEFAULT_USER_NAME,
@@ -49,6 +51,9 @@ from xsgent.config import (
     xsgent_home,
 )
 from xsgent.llm import TokenUsage  # Token 用量数据结构
+
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionMessageParam
 
 
 class SessionError(Exception):
@@ -91,7 +96,7 @@ def checkpoint_message(summary: str) -> ChatCompletionMessageParam:
         f"<summary>\n{summary.strip()}\n</summary>"
         f"{CHECKPOINT_SUFFIX}"
     )
-    return cast(ChatCompletionMessageParam, {"role": "user", "content": content})
+    return cast("ChatCompletionMessageParam", {"role": "user", "content": content})
 
 
 def is_checkpoint_message(message: ChatCompletionMessageParam) -> bool:
@@ -118,11 +123,13 @@ class Session:
     created_at: str  # 创建时间（ISO 格式字符串）
     cwd: str  # 创建时的工作目录，仅用于展示
     title: str | None = None  # 自动生成的可读标题（首次对话后写入）
+    archived: bool = False  # 归档后默认不出现在活动会话列表
     # 对话历史（不含 system）
     messages: list[ChatCompletionMessageParam] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
     goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
+    todos: list[TodoItem] = field(default_factory=list)  # 任务清单（todo_write）
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 子会话元信息：根会话的 parent_id/root_id 为 None、depth=0
@@ -134,6 +141,10 @@ class Session:
     model: str | None = None
     # 本会话派生的子代理累计用量（从 subagent/completed 事件重放）
     subagent_usage: TokenUsage = field(default_factory=TokenUsage)
+    # 委派树共享的最新状态。只在内存更新阶段，不把高频进度写入日志。
+    subagents: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
+    # 委派树共享的子会话对象（child_id -> Session），供 TUI 实时查看子代理内部调用；只在内存
+    subagent_sessions: dict[str, Session] = field(default_factory=dict, repr=False, compare=False)
     # 压缩状态：逻辑消息 = [检查点摘要] + 原始消息[boundary:]，原始日志不删除
     raw_message_count: int = field(default=0, repr=False, compare=False)
     compaction_boundary: int = field(default=0, repr=False, compare=False)
@@ -232,6 +243,11 @@ class Session:
         if self.store is not None:
             self.store.append_event(self.id, payload)
 
+    def set_todos(self, todos: list[TodoItem]) -> None:
+        """整表覆盖任务清单并写入 todos 事件。"""
+        self.append_audit_event({"type": "todos", "todos": todos_to_dicts(todos)})
+        self.todos = list(todos)
+
     def set_model(self, model: str | None) -> bool:
         """设置或清除本会话的模型覆盖并追加 session/model 事件；无变化返回 False。
 
@@ -262,6 +278,7 @@ class Session:
         if model:
             event["model"] = model
         self.append_audit_event(event)
+        self.subagents[child_id] = {**event, "status": "running"}
 
     def record_subagent_result(
         self,
@@ -295,6 +312,7 @@ class Session:
         if error:
             event["error"] = error
         self.append_audit_event(event)
+        self.subagents[child_id] = event
         self.subagent_usage = self.subagent_usage + usage
 
     def set_permission_state(self, new_state: PermissionState) -> bool:
@@ -323,9 +341,7 @@ class Session:
             )
         new_preset = new_state.preset_name
         if new_preset != "custom" and new_preset != current.preset_name:
-            events.append(
-                {"type": "permission/preset", "preset": new_preset, "at": timestamp}
-            )
+            events.append({"type": "permission/preset", "preset": new_preset, "at": timestamp})
 
         if self.store is not None:
             for event in events:
@@ -344,6 +360,13 @@ class Session:
             return False
         self.append_audit_event({"type": "session/title", "title": normalized})
         self.title = normalized
+        return True
+
+    def set_archived(self, archived: bool = True) -> bool:
+        if self.archived == archived:
+            return False
+        self.append_audit_event({"type": "session/archive", "archived": archived})
+        self.archived = archived
         return True
 
     @property
@@ -373,9 +396,7 @@ class Session:
         self._write_goal(goal)
         return goal
 
-    def set_goal_status(
-        self, status: GoalStatus, *, reason: str | None = None
-    ) -> GoalState:
+    def set_goal_status(self, status: GoalStatus, *, reason: str | None = None) -> GoalState:
         """修改目标状态并写快照；没有目标时抛 ValueError。"""
         goal = self._require_goal()
         changes: dict[str, Any] = {"status": status}
@@ -435,9 +456,7 @@ class Session:
     ) -> bool:
         """更新聊天双方的显示名称并追加 identity 事件；没有变化返回 False。"""
         new_user = (
-            self.user_name
-            if user_name is None
-            else normalize_display_name(user_name, "用户名称")
+            self.user_name if user_name is None else normalize_display_name(user_name, "用户名称")
         )
         new_agent = (
             self.agent_name
@@ -473,6 +492,7 @@ class SessionSummary:
     message_count: int
     usage: TokenUsage
     modified_at: float  # 会话文件的最后修改时间（Unix 时间戳），用于排序和 --continue
+    archived: bool = False
 
 
 class SessionStore:
@@ -550,7 +570,7 @@ class SessionStore:
         self.append_event(session_id, meta_event)
         return session
 
-    def list_sessions(self) -> list[SessionSummary]:
+    def list_sessions(self, *, include_archived: bool = False) -> list[SessionSummary]:
         """列出所有能读取的会话，按最近使用时间倒序；损坏的文件跳过。"""
         if not self.directory.is_dir():
             return []
@@ -560,14 +580,14 @@ class SessionStore:
                 session = self.load(path.stem)
                 modified_at = path.stat().st_mtime
                 updated_at = (
-                    datetime.fromtimestamp(modified_at)
-                    .astimezone()
-                    .isoformat(timespec="seconds")
+                    datetime.fromtimestamp(modified_at).astimezone().isoformat(timespec="seconds")
                 )
             except (SessionError, OSError):
                 continue  # 单个文件损坏不应该让整个列表失败
             if session.parent_id is not None:
                 continue  # 子代理会话不出现在会话列表/继续最近会话的候选里
+            if session.archived and not include_archived:
+                continue
             summaries.append(
                 SessionSummary(
                     id=session.id,
@@ -578,6 +598,7 @@ class SessionStore:
                     message_count=len(session.messages),
                     usage=session.usage,
                     modified_at=modified_at,
+                    archived=session.archived,
                 )
             )
         summaries.sort(key=lambda summary: summary.modified_at, reverse=True)
@@ -623,16 +644,19 @@ class SessionStore:
         user_name = DEFAULT_USER_NAME
         agent_name = DEFAULT_AGENT_NAME
         title: str | None = None
+        archived = False
         compaction_boundary = 0
         compaction_summary: str | None = None
         compaction_count = 0
         goal: GoalState | None = None  # 重放出来的目标状态（最后一个 goal 快照生效）
+        todos: list[TodoItem] = []  # 重放出来的任务清单（最后一个 todos 快照生效）
         parent_id: str | None = None
         root_id: str | None = None
         depth = 0
         label: str | None = None
         model: str | None = None  # 重放出来的会话模型覆盖（None = 全局默认）
         subagent_usage = TokenUsage()  # 子代理累计用量
+        subagents: dict[str, dict[str, Any]] = {}
 
         try:
             with path.open("r", encoding="utf-8") as fh:
@@ -654,11 +678,9 @@ class SessionStore:
                     elif kind == "message":
                         message = event.get("message")
                         if not isinstance(message, dict) or "role" not in message:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行消息格式不对"
-                            )
+                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行消息格式不对")
                         # 运行时就是 OpenAI 的消息字典，类型检查器需要 cast
-                        raw_messages.append(cast(ChatCompletionMessageParam, message))
+                        raw_messages.append(cast("ChatCompletionMessageParam", message))
                     elif kind == "compaction":
                         raw_summary = event.get("summary")
                         raw_boundary = event.get("boundary")
@@ -701,9 +723,7 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行沙箱模式不合法"
                             ) from exc
-                        permission = PermissionState(
-                            sandbox=sandbox, approval=permission.approval
-                        )
+                        permission = PermissionState(sandbox=sandbox, approval=permission.approval)
                     elif kind == "approval/policy":
                         try:
                             policy = ApprovalPolicy(event.get("policy"))
@@ -711,15 +731,11 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行审批策略不合法"
                             ) from exc
-                        permission = PermissionState(
-                            sandbox=permission.sandbox, approval=policy
-                        )
+                        permission = PermissionState(sandbox=permission.sandbox, approval=policy)
                     elif kind == "permission/preset":
                         preset_name = event.get("preset")
                         if not isinstance(preset_name, str):
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行预设名不合法"
-                            )
+                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行预设名不合法")
                         try:
                             PermissionState.from_preset(preset_name)
                         except ValueError as exc:
@@ -730,9 +746,7 @@ class SessionStore:
                     elif kind in ("identity/user", "identity/agent"):
                         raw_name = event.get("name")
                         if not isinstance(raw_name, str):
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行名称不合法"
-                            )
+                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行名称不合法")
                         try:
                             name = normalize_display_name(raw_name, "名称")
                         except ValueError as exc:
@@ -743,12 +757,12 @@ class SessionStore:
                             user_name = name
                         else:
                             agent_name = name
+                    elif kind == "session/archive":
+                        archived = bool(event.get("archived", True))
                     elif kind == "session/title":
                         raw_title = event.get("title")
                         if not isinstance(raw_title, str):
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行标题不合法"
-                            )
+                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行标题不合法")
                         try:
                             title = normalize_session_title(raw_title)
                         except ValueError as exc:
@@ -764,6 +778,13 @@ class SessionStore:
                             ) from exc
                     elif kind == "goal/cleared":
                         goal = None
+                    elif kind == "todos":
+                        try:
+                            todos = parse_todos(event.get("todos"))
+                        except ValueError as exc:
+                            raise SessionError(
+                                f"会话文件损坏：{path} 第 {line_no} 行任务清单不合法"
+                            ) from exc
                     elif kind == "session/model":
                         raw_model = event.get("model")
                         if raw_model is None:
@@ -776,18 +797,19 @@ class SessionStore:
                                     f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
                                 ) from exc
                         else:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
-                            )
+                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行模型名不合法")
+                    elif kind == "subagent/started":
+                        if isinstance(event.get("child_id"), str):
+                            subagents[event["child_id"]] = {**event, "status": "unknown"}
                     elif kind == "subagent/completed":
+                        if isinstance(event.get("child_id"), str):
+                            subagents[event["child_id"]] = event
                         raw_usage = event.get("usage")
                         if isinstance(raw_usage, dict):
                             try:
                                 subagent_usage = subagent_usage + TokenUsage(
                                     prompt_tokens=int(raw_usage.get("prompt_tokens", 0)),
-                                    completion_tokens=int(
-                                        raw_usage.get("completion_tokens", 0)
-                                    ),
+                                    completion_tokens=int(raw_usage.get("completion_tokens", 0)),
                                     total_tokens=int(raw_usage.get("total_tokens", 0)),
                                 )
                             except (TypeError, ValueError) as exc:
@@ -806,9 +828,7 @@ class SessionStore:
             raise SessionError(f"会话文件 meta 记录不完整：{path}")
         raw_parent = meta.get("parent_id")
         if raw_parent is not None:
-            if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(
-                raw_parent
-            ):
+            if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
                 raise SessionError(f"会话文件 meta 记录的 parent_id 不合法：{path}")
             parent_id = raw_parent
             raw_root = meta.get("root_id", raw_parent)
@@ -840,10 +860,12 @@ class SessionStore:
             created_at=created_at,
             cwd=cwd,
             title=title,
+            archived=archived,
             messages=messages,
             usage=usage,
             permission=permission,
             goal=goal,
+            todos=todos,
             user_name=user_name,
             agent_name=agent_name,
             parent_id=parent_id,
@@ -852,6 +874,7 @@ class SessionStore:
             label=label,
             model=model,
             subagent_usage=subagent_usage,
+            subagents=subagents,
             raw_message_count=raw_count,
             compaction_boundary=compaction_boundary,
             compaction_summary=compaction_summary,
@@ -889,5 +912,74 @@ def create_child_session(parent: Session, *, label: str | None = None) -> Sessio
         )
     # 继承父级当前权限快照（只相同、不更宽）；非默认状态会写入子会话事件
     child.set_permission_state(parent.permission)
+    child.subagents = parent.subagents
+    child.subagent_sessions = parent.subagent_sessions
     child.set_names(user_name=parent.user_name, agent_name=parent.agent_name)
     return child
+
+
+def fork_cut(messages: list[ChatCompletionMessageParam], index: int) -> int:
+    """在第 index 条消息处分支时应保留的消息数：带上紧随其后的工具结果。
+
+    助手消息发起的工具调用要和对应的 tool 消息成对出现，否则模型接口会拒绝；
+    所以分支点落在助手消息上时，继续吞掉后面连续的 tool 消息。
+    """
+    if not 0 <= index < len(messages):
+        raise ValueError(f"分支位置越界：{index}")
+    cut = index + 1
+    while cut < len(messages) and cast(dict[str, Any], messages[cut]).get("role") == "tool":
+        cut += 1
+    return cut
+
+
+def _paired_history(messages: list[ChatCompletionMessageParam]) -> list[ChatCompletionMessageParam]:
+    """去掉没有拿到结果的工具调用（例如回合还在跑时分支），保证历史能直接发给模型。"""
+    answered = {
+        str(cast(dict[str, Any], message).get("tool_call_id", ""))
+        for message in messages
+        if cast(dict[str, Any], message).get("role") == "tool"
+    }
+    cleaned: list[ChatCompletionMessageParam] = []
+    for message in messages:
+        data = cast(dict[str, Any], message)
+        calls = data.get("tool_calls")
+        if data.get("role") == "assistant" and calls:
+            kept = [call for call in calls if str(call.get("id", "")) in answered]
+            if len(kept) != len(calls):
+                data = {key: value for key, value in data.items() if key != "tool_calls"}
+                if kept:
+                    data["tool_calls"] = kept
+                if not kept and not data.get("content"):
+                    continue
+                message = cast("ChatCompletionMessageParam", data)
+        cleaned.append(message)
+    return cleaned
+
+
+def fork_session(source: Session, upto: int, *, cwd: Path | None = None) -> Session:
+    """从 source 的前 upto 条（逻辑）消息分出一个独立的新会话。
+
+    新会话复制这些消息（压缩过的会话连同检查点摘要一起复制）、显示名称、模型与
+    权限状态；之后两边各自继续，互不影响。meta 里记录 forked_from 方便追溯。
+    """
+    if not 0 <= upto <= len(source.messages):
+        raise ValueError(f"分支位置越界：{upto}")
+    history = _paired_history(list(source.messages[:upto]))
+    workdir = cwd if cwd is not None else Path(source.cwd)
+    if source.store is not None:
+        fork = source.store.create(workdir)
+        source.store.append_event(
+            fork.id, {"type": "session/fork", "from": source.id, "messages": upto}
+        )
+    else:
+        fork = Session(id=_new_session_id(), created_at=_now_iso(), cwd=str(workdir))
+    fork.set_names(user_name=source.user_name, agent_name=source.agent_name)
+    fork.set_permission_state(source.permission)
+    if source.model is not None:
+        fork.set_model(source.model)
+    for message in history:
+        fork.append_message(message)
+    base = source.title or source.id
+    with contextlib.suppress(SessionError, ValueError):
+        fork.set_title(f"⑂ {base}")
+    return fork

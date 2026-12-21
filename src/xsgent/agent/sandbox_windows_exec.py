@@ -350,9 +350,7 @@ def _token_info_buffer(handle: int, info_class: int) -> ctypes.Array:
     _advapi32.GetTokenInformation(handle, info_class, None, 0, ctypes.byref(needed))
     size = needed.value or 64
     buffer = ctypes.create_string_buffer(size)
-    if not _advapi32.GetTokenInformation(
-        handle, info_class, buffer, size, ctypes.byref(needed)
-    ):
+    if not _advapi32.GetTokenInformation(handle, info_class, buffer, size, ctypes.byref(needed)):
         raise _win_error("读取令牌信息失败")
     return buffer
 
@@ -366,9 +364,7 @@ def _logon_sid(token: int) -> tuple[int, ctypes.Array]:
     for index in range(count):
         base = offset + index * entry_size
         sid_ptr = ctypes.c_void_p.from_buffer(buffer, base).value
-        attrs = ctypes.c_uint32.from_buffer(
-            buffer, base + ctypes.sizeof(ctypes.c_void_p)
-        ).value
+        attrs = ctypes.c_uint32.from_buffer(buffer, base + ctypes.sizeof(ctypes.c_void_p)).value
         if attrs & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID and sid_ptr is not None:
             return int(sid_ptr), buffer
     raise _SetupError("当前令牌里没有登录 SID")
@@ -472,9 +468,7 @@ def _grant_write_ace(root: Path, sid_ptr: int) -> None:
         entry.Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN
         entry.Trustee.ptstrName = sid_ptr
         new_acl = ctypes.c_void_p()
-        err = _advapi32.SetEntriesInAclW(
-            1, ctypes.byref(entry), p_dacl, ctypes.byref(new_acl)
-        )
+        err = _advapi32.SetEntriesInAclW(1, ctypes.byref(entry), p_dacl, ctypes.byref(new_acl))
         if err:
             raise _SetupError(f"构造新 ACL 失败：{root}（错误 {err}）")
         try:

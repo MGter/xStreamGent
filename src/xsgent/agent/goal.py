@@ -14,12 +14,12 @@ from datetime import datetime  # 生成 ISO 时间戳
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-from openai.types.chat import ChatCompletionMessageParam
-
 from xsgent.config import DEFAULT_GOAL_MAX_ROUNDS, DEFAULT_MAX_CONTEXT_TOKENS
 from xsgent.llm import LLM, TextDelta, TurnComplete
 
 if TYPE_CHECKING:  # 只在类型检查时引用，避免和 session 循环导入
+    from openai.types.chat import ChatCompletionMessageParam
+
     from xsgent.agent.session import Session
 
 # 完成条件的最大长度（对齐 Claude Code / Codex 的 4000 字符上限）
@@ -201,9 +201,7 @@ def goal_prompt_note(goal: GoalState, total_tokens: int) -> str:
     """系统提示词里的当前目标说明（每轮重新生成，不受压缩影响）。"""
     used = goal.tokens_used(total_tokens)
     budget = (
-        f" / budget {goal.token_budget}"
-        if goal.token_budget is not None
-        else " / no token budget"
+        f" / budget {goal.token_budget}" if goal.token_budget is not None else " / no token budget"
     )
     return (
         "\nActive goal (set by the user; an independent evaluator checks it after each turn):\n"
@@ -255,8 +253,8 @@ GOAL_EVALUATION_SYSTEM_PROMPT = (
     "conversation (file contents, command output, test results). Do not accept claims "
     "without supporting evidence from tool results or observed outputs. If the condition "
     "includes a turn or time bound, judge it from the conversation.\n\n"
-    "Return only a JSON object with keys \"verdict\" and \"reason\":\n"
-    "{\"verdict\": \"met\" | \"not_met\" | \"impossible\", \"reason\": \"<one short sentence>\"}\n"
+    'Return only a JSON object with keys "verdict" and "reason":\n'
+    '{"verdict": "met" | "not_met" | "impossible", "reason": "<one short sentence>"}\n'
     "- met: the condition is satisfied according to the evidence.\n"
     "- not_met: not yet satisfied, but progress is still possible.\n"
     "- impossible: the condition can never be satisfied as stated.\n"
@@ -324,9 +322,7 @@ async def evaluate_goal(
     # 延迟导入：compaction 依赖 session，而 session 在模块加载时依赖本模块
     from xsgent.agent.compaction import render_transcript
 
-    transcript_budget = min(
-        GOAL_TRANSCRIPT_MAX_TOKENS, max(512, max_context_tokens // 3)
-    )
+    transcript_budget = min(GOAL_TRANSCRIPT_MAX_TOKENS, max(512, max_context_tokens // 3))
     transcript = render_transcript(session.messages, transcript_budget)
     request: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": GOAL_EVALUATION_SYSTEM_PROMPT},

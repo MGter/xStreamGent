@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
+    "mcp>=2.4",
     "openai>=1.0",
     "pydantic>=2.0",
     "rich>=13.0",
@@ -15,6 +16,18 @@ dependencies = [
 [project.scripts]
 xsgent = "xsgent.cli:main"
 
+[project.optional-dependencies]
+cpp = [
+    "tree-sitter>=0.25",
+    "tree-sitter-c>=0.24",
+    "tree-sitter-cpp>=0.23",
+]
+web = [
+    "tree-sitter>=0.25",
+    "tree-sitter-css>=0.23",
+    "tree-sitter-html>=0.23",
+]
+
 [dependency-groups]
 dev = [
     "httpx2>=2.0",
@@ -22,6 +35,7 @@ dev = [
     "pytest-asyncio>=0.23",
     "pyright>=1.1.380",
     "ruff>=0.5",
+    "hypothesis>=6.177.1",
 ]
 
 [build-system]

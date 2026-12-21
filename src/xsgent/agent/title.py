@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from openai.types.chat import ChatCompletionMessageParam
+from typing import TYPE_CHECKING
 
 from xsgent.agent.session import (
     MAX_SESSION_TITLE_CHARS,
@@ -11,6 +11,9 @@ from xsgent.agent.session import (
     normalize_session_title,
 )
 from xsgent.llm import LLM, TextDelta, TurnComplete
+
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionMessageParam
 
 TITLE_SYSTEM_PROMPT = (
     "You create a concise session title for a command-line coding agent conversation. "

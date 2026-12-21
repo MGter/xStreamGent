@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os  # 读取环境变量、获取用户主目录
+import re  # 校验 MCP 服务器名
 import tomllib  # 标准库：解析 TOML 格式的配置文件
 from collections.abc import Mapping  # 只读字典的类型，用来标注“环境变量字典”
 from pathlib import Path  # 面向对象的文件路径
@@ -24,6 +25,12 @@ DEFAULT_MAX_CONTEXT_TOKENS = 128_000
 DEFAULT_COMPACT_KEEP_TOKENS = 15_000
 # 一个 /goal 目标最多自动推进多少轮
 DEFAULT_GOAL_MAX_ROUNDS = 10
+# 单个回合内最多请求模型多少次（工具循环上限）
+DEFAULT_MAX_TURNS = 200
+# 模型请求失败（429/5xx/连接错误）时 SDK 自动重试的次数（指数退避，遵守 retry-after）
+DEFAULT_LLM_MAX_RETRIES = 4
+# 单次模型请求超时（秒）；推理模型与长输出需要较长时间
+DEFAULT_LLM_TIMEOUT_SECONDS = 600
 # 子代理：默认允许派生的最大深度（根会话深度 0，默认只允许一层）
 DEFAULT_MAX_SUBAGENT_DEPTH = 1
 # 子代理：同一委派树同时活跃的上限（满了直接拒绝，不排队）
@@ -35,6 +42,11 @@ MAX_MODEL_NAME_LENGTH = 200
 # 模型选择器标签与说明的最大长度
 MAX_MODEL_LABEL_LENGTH = 80
 MAX_MODEL_DESCRIPTION_LENGTH = 200
+# MCP：连接（启动 + 握手 + 列工具）超时与单次工具调用超时（秒）
+DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS = 30.0
+DEFAULT_MCP_TOOL_TIMEOUT_SECONDS = 120.0
+# MCP 服务器名：只允许字母、数字、下划线和连字符（会拼进工具名 mcp__<server>__<tool>）
+MCP_SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 # 聊天里的默认显示名称
 DEFAULT_AGENT_NAME = "xSgent"
 DEFAULT_USER_NAME = "user"
@@ -47,6 +59,9 @@ MODEL_ENV = ("XSGENT_MODEL",)
 MAX_CONTEXT_TOKENS_ENV = ("XSGENT_MAX_CONTEXT_TOKENS",)
 COMPACT_KEEP_TOKENS_ENV = ("XSGENT_COMPACT_KEEP_TOKENS",)
 GOAL_MAX_ROUNDS_ENV = ("XSGENT_GOAL_MAX_ROUNDS",)
+MAX_TURNS_ENV = ("XSGENT_MAX_TURNS",)
+LLM_MAX_RETRIES_ENV = ("XSGENT_LLM_MAX_RETRIES",)
+LLM_TIMEOUT_ENV = ("XSGENT_LLM_TIMEOUT_SECONDS",)
 JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
 MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
 MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
@@ -69,6 +84,59 @@ class ModelOption(BaseModel):
     description: str = ""
 
 
+class McpServerConfig(BaseModel):
+    """一个 MCP 服务器的配置：stdio（command）或 Streamable HTTP（url）二选一。
+
+    密钥不直接写进配置：``env_vars`` 列出要从当前环境转发给 stdio 服务器的变量名，
+    ``bearer_token_env_var`` 指定 HTTP 服务器的 Bearer token 所在的环境变量；
+    两者都在连接时才读取。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    command: str | None = None  # stdio：可执行文件
+    args: tuple[str, ...] = ()  # stdio：参数
+    env: tuple[tuple[str, str], ...] = ()  # stdio：额外环境变量（明文值）
+    env_vars: tuple[str, ...] = ()  # stdio：从当前环境转发的变量名
+    cwd: str | None = None  # stdio：工作目录；None 表示 xsgent 的工作目录
+    url: str | None = None  # Streamable HTTP 端点
+    headers: tuple[tuple[str, str], ...] = ()  # HTTP：额外请求头
+    bearer_token_env_var: str | None = None  # HTTP：Authorization: Bearer $VAR
+    enabled: bool = True
+    trust: bool = False  # True：该服务器所有工具调用都不逐次审批
+    trusted_tools: tuple[str, ...] = ()  # 不逐次审批的工具（原始工具名）
+    enabled_tools: tuple[str, ...] | None = None  # 只暴露这些工具；None 表示全部
+    disabled_tools: tuple[str, ...] = ()  # 不暴露这些工具
+    startup_timeout_seconds: float = DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS
+    tool_timeout_seconds: float = DEFAULT_MCP_TOOL_TIMEOUT_SECONDS
+    instructions: str | None = None  # 服务器就绪时注入系统提示词的使用说明
+    # 以下两项只能由插件代码设置，配置文件不接受：
+    bearer_token: SecretStr | None = None  # 插件从产品自己的配置里读到的 token
+    source: str | None = None  # 贡献该服务器的插件名；None 表示用户手写
+
+    @property
+    def transport(self) -> str:
+        """传输方式：``stdio`` 或 ``http``。"""
+        return "http" if self.url is not None else "stdio"
+
+    def describe_target(self) -> str:
+        """给用户看的连接目标（不含环境变量与请求头的值）。"""
+        if self.url is not None:
+            return self.url
+        return " ".join([self.command or "", *self.args]).strip()
+
+
+class PluginConfig(BaseModel):
+    """配置文件里的一个 [plugins.<名字>] 表：是否启用 + 交给插件自己校验的选项。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    enabled: bool = True
+    options: dict[str, object] = {}
+
+
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
 
@@ -76,17 +144,24 @@ class Settings(BaseModel):
 
     api_key: SecretStr  # 用 SecretStr 包住密钥：打印/日志里只会显示星号
     base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
+    proxy: str | None = None  # 未指定时由 SDK 读取系统代理
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（估算 Token）
     compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩后保留的最近对话量
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
+    max_turns: int = DEFAULT_MAX_TURNS  # 单个回合内最多请求模型多少次
+    llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES  # 模型请求自动重试次数
+    llm_timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS  # 单次模型请求超时（秒）
     judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
+    suggest_next: bool = True  # TUI：每次回答后生成 3-5 条下一问建议
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
     max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS  # 同时活跃的子代理上限
     subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
+    mcp_servers: tuple[McpServerConfig, ...] = ()  # 配置的 MCP 服务器（按名字排序）
+    plugins: tuple[PluginConfig, ...] = ()  # 配置里启用/禁用的插件（按名字排序）
 
 
 def normalize_display_name(value: str, field_name: str = "名称") -> str:
@@ -125,9 +200,7 @@ def _parse_model_picker(file_cfg: Mapping[str, object]) -> tuple[ModelOption, ..
     if raw is None:
         return ()
     if not isinstance(raw, list):
-        raise ConfigError(
-            "配置文件中的 model_picker 必须是 [[model_picker]] 表数组"
-        )
+        raise ConfigError("配置文件中的 model_picker 必须是 [[model_picker]] 表数组")
     options: list[ModelOption] = []
     for index, item in enumerate(raw, start=1):
         prefix = f"model_picker 第 {index} 项"
@@ -174,6 +247,163 @@ def _parse_model_picker(file_cfg: Mapping[str, object]) -> tuple[ModelOption, ..
                 raise ConfigError(str(exc)) from exc
         options.append(ModelOption(model=model, label=label, description=description))
     return tuple(options)
+
+
+def _mcp_str(item: Mapping[str, object], key: str, prefix: str) -> str | None:
+    """取 MCP 配置里的可选非空字符串。"""
+    value = item.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{prefix}的 {key} 必须是非空字符串")
+    return value.strip()
+
+
+def _mcp_str_list(item: Mapping[str, object], key: str, prefix: str) -> tuple[str, ...] | None:
+    """取 MCP 配置里的字符串数组；未配置返回 None。"""
+    value = item.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ConfigError(f"{prefix}的 {key} 必须是字符串数组")
+    return tuple(value)
+
+
+def _mcp_str_table(
+    item: Mapping[str, object], key: str, prefix: str
+) -> tuple[tuple[str, str], ...]:
+    """取 MCP 配置里的字符串表（env / headers），按键排序。"""
+    value = item.get(key)
+    if value is None:
+        return ()
+    if not isinstance(value, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+    ):
+        raise ConfigError(f"{prefix}的 {key} 必须是“字符串 = 字符串”的表")
+    return tuple(sorted(value.items()))
+
+
+def _mcp_timeout(item: Mapping[str, object], key: str, prefix: str, default: float) -> float:
+    """取 MCP 配置里的正数超时（秒）。"""
+    value = item.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ConfigError(f"{prefix}的 {key} 必须是正数（秒）")
+    return float(value)
+
+
+_MCP_KNOWN_KEYS = frozenset(
+    {
+        "command",
+        "args",
+        "env",
+        "env_vars",
+        "cwd",
+        "url",
+        "headers",
+        "bearer_token_env_var",
+        "enabled",
+        "trust",
+        "trusted_tools",
+        "enabled_tools",
+        "disabled_tools",
+        "startup_timeout_seconds",
+        "tool_timeout_seconds",
+        "instructions",
+    }
+)
+
+
+def _parse_mcp_servers(file_cfg: Mapping[str, object]) -> tuple[McpServerConfig, ...]:
+    """解析配置文件里的 [mcp_servers.<名字>] 表。"""
+    raw = file_cfg.get("mcp_servers")
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件中的 mcp_servers 必须是表（用 [mcp_servers.<名字>] 定义）")
+    servers: list[McpServerConfig] = []
+    for name in sorted(raw):
+        item = raw[name]
+        prefix = f"mcp_servers.{name} "
+        if not MCP_SERVER_NAME_PATTERN.fullmatch(name):
+            raise ConfigError(
+                f"MCP 服务器名 {name!r} 不合法：只能包含字母、数字、_ 和 -，最长 32 个字符"
+            )
+        if not isinstance(item, dict):
+            raise ConfigError(f"{prefix}必须是表")
+        unknown = sorted(set(item) - _MCP_KNOWN_KEYS)
+        if unknown:
+            raise ConfigError(f"{prefix}有未知配置项：{'、'.join(unknown)}")
+        command = _mcp_str(item, "command", prefix)
+        url = _mcp_str(item, "url", prefix)
+        if (command is None) == (url is None):
+            raise ConfigError(f"{prefix}必须且只能配置 command（stdio）或 url（HTTP）之一")
+        if url is not None and not url.startswith(("http://", "https://")):
+            raise ConfigError(f"{prefix}的 url 必须以 http:// 或 https:// 开头")
+        stdio_only = ("args", "env", "env_vars", "cwd")
+        http_only = ("headers", "bearer_token_env_var")
+        wrong = [k for k in (stdio_only if url is not None else http_only) if k in item]
+        if wrong:
+            kind = "HTTP" if url is not None else "stdio"
+            raise ConfigError(f"{prefix}是 {kind} 服务器，不支持：{'、'.join(wrong)}")
+        flags: dict[str, bool] = {}
+        for key, default in (("enabled", True), ("trust", False)):
+            value = item.get(key, default)
+            if not isinstance(value, bool):
+                raise ConfigError(f"{prefix}的 {key} 必须是 true 或 false")
+            flags[key] = value
+        servers.append(
+            McpServerConfig(
+                name=name,
+                command=command,
+                args=_mcp_str_list(item, "args", prefix) or (),
+                env=_mcp_str_table(item, "env", prefix),
+                env_vars=_mcp_str_list(item, "env_vars", prefix) or (),
+                cwd=_mcp_str(item, "cwd", prefix),
+                url=url,
+                headers=_mcp_str_table(item, "headers", prefix),
+                bearer_token_env_var=_mcp_str(item, "bearer_token_env_var", prefix),
+                enabled=flags["enabled"],
+                trust=flags["trust"],
+                trusted_tools=_mcp_str_list(item, "trusted_tools", prefix) or (),
+                enabled_tools=_mcp_str_list(item, "enabled_tools", prefix),
+                disabled_tools=_mcp_str_list(item, "disabled_tools", prefix) or (),
+                startup_timeout_seconds=_mcp_timeout(
+                    item,
+                    "startup_timeout_seconds",
+                    prefix,
+                    DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS,
+                ),
+                tool_timeout_seconds=_mcp_timeout(
+                    item, "tool_timeout_seconds", prefix, DEFAULT_MCP_TOOL_TIMEOUT_SECONDS
+                ),
+                instructions=_mcp_str(item, "instructions", prefix),
+            )
+        )
+    return tuple(servers)
+
+
+def _parse_plugins(file_cfg: Mapping[str, object]) -> tuple[PluginConfig, ...]:
+    """解析 [plugins.<名字>]：只校验名字与 enabled，其余选项交给插件自己校验。"""
+    raw = file_cfg.get("plugins")
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件中的 plugins 必须是表（用 [plugins.<名字>] 定义）")
+    plugins: list[PluginConfig] = []
+    for name in sorted(raw):
+        item = raw[name]
+        if not MCP_SERVER_NAME_PATTERN.fullmatch(name):
+            raise ConfigError(f"插件名 {name!r} 不合法：只能包含字母、数字、_ 和 -，最长 32 个字符")
+        if not isinstance(item, dict):
+            raise ConfigError(f"plugins.{name} 必须是表")
+        options = dict(item)
+        enabled = options.pop("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ConfigError(f"plugins.{name} 的 enabled 必须是 true 或 false")
+        plugins.append(PluginConfig(name=name, enabled=enabled, options=options))
+    return tuple(plugins)
 
 
 def find_model_option(settings: Settings, model: str) -> ModelOption | None:
@@ -298,7 +528,10 @@ def load_settings(
     env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
     path: Path | None = None,
 ) -> Settings:
-    """加载配置。优先级：环境变量 > 配置文件 > 默认值。"""
+    """加载配置。优先级：环境变量 > 配置文件 > 默认值。
+
+    显示名称例外：设置界面保存的 ~/.xsgent/identity.json 介于环境变量与配置文件之间。
+    """
     env = os.environ if env is None else env  # 默认用进程真实的环境变量
     path = config_path() if path is None else path  # 默认用标准配置路径
     file_cfg = _load_config_file(path)  # 先把配置文件读进字典
@@ -329,6 +562,13 @@ def load_settings(
         "goal_max_rounds",
         DEFAULT_GOAL_MAX_ROUNDS,
     )
+    max_turns = _pick_int(env, MAX_TURNS_ENV, file_cfg, "max_turns", DEFAULT_MAX_TURNS)
+    llm_max_retries = _pick_int(
+        env, LLM_MAX_RETRIES_ENV, file_cfg, "llm_max_retries", DEFAULT_LLM_MAX_RETRIES
+    )
+    llm_timeout_seconds = _pick_int(
+        env, LLM_TIMEOUT_ENV, file_cfg, "llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS
+    )
     judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
     max_subagent_depth = _pick_int(
         env,
@@ -351,9 +591,14 @@ def load_settings(
         "subagent_timeout_seconds",
         DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     )
-    agent_name_raw = _pick(env, AGENT_NAME_ENV, file_cfg, "agent_name", DEFAULT_AGENT_NAME)
-    user_name_raw = _pick(env, USER_NAME_ENV, file_cfg, "user_name", DEFAULT_USER_NAME)
+    from xsgent.persona import load_identity  # 延迟导入：persona 依赖本模块的 xsgent_home
+
+    name_cfg = {**file_cfg, **load_identity()}
+    agent_name_raw = _pick(env, AGENT_NAME_ENV, name_cfg, "agent_name", DEFAULT_AGENT_NAME)
+    user_name_raw = _pick(env, USER_NAME_ENV, name_cfg, "user_name", DEFAULT_USER_NAME)
     model_picker = _parse_model_picker(file_cfg)
+    mcp_servers = _parse_mcp_servers(file_cfg)
+    plugins = _parse_plugins(file_cfg)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
     assert model is not None  # 同上
     assert agent_name_raw is not None  # 同上
@@ -374,6 +619,9 @@ def load_settings(
         max_context_tokens=max_context_tokens,
         compact_keep_tokens=compact_keep_tokens,
         goal_max_rounds=goal_max_rounds,
+        max_turns=max_turns,
+        llm_max_retries=llm_max_retries,
+        llm_timeout_seconds=llm_timeout_seconds,
         judge_model=judge_model,
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,
@@ -381,4 +629,6 @@ def load_settings(
         agent_name=agent_name,
         user_name=user_name,
         model_picker=model_picker,
+        mcp_servers=mcp_servers,
+        plugins=plugins,
     )

@@ -145,11 +145,7 @@ def _build_rules(mode: str, writable_roots: list[str], handled: int) -> list[_Ru
     if handled & FS_TRUNCATE:
         file_rights |= FS_TRUNCATE
 
-    rules = [
-        _Rule(path, file_rights, False)
-        for path in _READ_ONLY_SINKS
-        if os.path.exists(path)
-    ]
+    rules = [_Rule(path, file_rights, False) for path in _READ_ONLY_SINKS if os.path.exists(path)]
 
     if mode == "workspace-write":
         for path in _WORKSPACE_WRITABLE_DIRS:
@@ -180,7 +176,8 @@ def _install_rules(handled: int, rules: list[_Rule]) -> None:
             try:
                 # O_PATH / O_CLOEXEC 仅 Linux 定义；类型存根在非 Linux 平台可能缺失
                 parent_fd = os.open(  # pyright: ignore[reportAttributeAccessIssue]
-                    rule.path, os.O_PATH | os.O_CLOEXEC  # pyright: ignore[reportAttributeAccessIssue]
+                    rule.path,
+                    os.O_PATH | os.O_CLOEXEC,  # pyright: ignore[reportAttributeAccessIssue]
                 )
             except OSError as exc:
                 raise OSError(exc.errno, f"无法打开可写根 {rule.path}：{exc.strerror}") from exc

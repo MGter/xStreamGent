@@ -232,3 +232,107 @@ async def test_initial_request_error_is_wrapped() -> None:
         async for _ in llm.stream_turn(MESSAGES):  # type: ignore[arg-type]
             pass  # 不会走到这里
     assert "bad key" in str(exc_info.value)  # 原始错误信息也要保留
+
+
+# ---------- H4：断流重试与推理内容 ----------
+
+
+class FlakyStream(FakeStream):
+    """先吐出 chunks，再抛 error（模拟流读到一半断开）。"""
+
+    def __init__(self, chunks: list[Any], error: Exception) -> None:
+        super().__init__(chunks)
+        self._error = error
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        for chunk in self._chunks:
+            yield chunk
+        raise self._error
+
+
+class SequenceCompletions:
+    """每次 create() 依次返回下一个流。"""
+
+    def __init__(self, streams: list[FakeStream]) -> None:
+        self.streams = list(streams)
+        self.calls = 0
+
+    async def create(self, **kwargs: Any) -> FakeStream:
+        self.calls += 1
+        return self.streams.pop(0)
+
+
+def _seq_llm(streams: list[FakeStream]) -> tuple[LLM, SequenceCompletions]:
+    completions = SequenceCompletions(streams)
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    return LLM(_settings(), client=cast(AsyncOpenAI, fake)), completions
+
+
+def _conn_error() -> Exception:
+    from openai import APIConnectionError
+
+    return APIConnectionError(request=httpx2.Request("POST", "http://test.example/v1"))
+
+
+def _status_error(code: int) -> Exception:
+    request = httpx2.Request("POST", "http://test.example/v1/chat/completions")
+    return APIStatusError("boom", response=httpx2.Response(code, request=request), body=None)
+
+
+@pytest.fixture(autouse=False)
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    import xsgent.llm
+
+    monkeypatch.setattr(xsgent.llm, "STREAM_RETRY_BASE_DELAY", 0.0)
+
+
+async def test_stream_retries_when_interrupted_before_output(no_backoff: None) -> None:
+    # 第一次只收到工具调用片段（尚未向上层产出）就断开，可以安全重试
+    partial = [_chunk(tool_calls=[_tool_delta(0, call_id="c1", name="read_file")])]
+    llm, completions = _seq_llm([FlakyStream(partial, _conn_error()), FakeStream([_chunk("好")])])
+    events = [event async for event in llm.stream_turn(MESSAGES)]  # type: ignore[arg-type]
+    assert completions.calls == 2
+    final = events[-1]
+    assert isinstance(final, TurnComplete)
+    assert final.turn == AssistantTurn(content="好")
+
+
+async def test_stream_does_not_retry_after_text_or_on_client_error(no_backoff: None) -> None:
+    llm, completions = _seq_llm(
+        [FlakyStream([_chunk("半句")], _conn_error()), FakeStream([_chunk("x")])]
+    )
+    with pytest.raises(LLMError):
+        async for _ in llm.stream_turn(MESSAGES):  # type: ignore[arg-type]
+            pass
+    assert completions.calls == 1  # 已经展示过文本，不重试
+
+    llm, completions = _seq_llm([FlakyStream([], _status_error(400)), FakeStream([_chunk("x")])])
+    with pytest.raises(LLMError, match="HTTP 400"):
+        async for _ in llm.stream_turn(MESSAGES):  # type: ignore[arg-type]
+            pass
+    assert completions.calls == 1  # 4xx 不重试
+
+
+async def test_stream_gives_up_after_retry_budget(no_backoff: None) -> None:
+    streams: list[FakeStream] = [FlakyStream([], _status_error(503)) for _ in range(3)]
+    llm, completions = _seq_llm(streams)
+    with pytest.raises(LLMError, match="HTTP 503"):
+        async for _ in llm.stream_turn(MESSAGES):  # type: ignore[arg-type]
+            pass
+    assert completions.calls == 3  # 首次 + 2 次重试
+
+
+async def test_reasoning_content_is_streamed_but_not_in_content() -> None:
+    from xsgent.llm import ReasoningDelta
+
+    def chunk(reasoning: str | None, content: str | None) -> Any:
+        delta = SimpleNamespace(content=content, tool_calls=None, reasoning_content=reasoning)
+        return SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None)
+
+    llm, _ = _llm(FakeCompletions([chunk("先想", None), chunk("一下", None), chunk(None, "答案")]))
+    events = [event async for event in llm.stream_turn(MESSAGES)]  # type: ignore[arg-type]
+    assert [e.text for e in events if isinstance(e, ReasoningDelta)] == ["先想", "一下"]
+    final = events[-1]
+    assert isinstance(final, TurnComplete)
+    assert final.turn.content == "答案"
+    assert final.turn.reasoning == "先想一下"

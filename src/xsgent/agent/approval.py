@@ -92,9 +92,7 @@ class ApprovalService:
         self._responders = list(responders)
         self._turn_open = False  # 只有 Agent 回合打开时才允许审批
         # 同一个委派树共用分发锁：并发子代理同时请求审批时一次只弹一个提示
-        self._dispatch_lock = (
-            _dispatch_lock if _dispatch_lock is not None else asyncio.Lock()
-        )
+        self._dispatch_lock = _dispatch_lock if _dispatch_lock is not None else asyncio.Lock()
 
     def child(self, session: Session) -> ApprovalService:
         """为子会话创建独立回合窗口、共用应答者与分发锁的审批服务。"""
@@ -217,6 +215,8 @@ def terminal_responder() -> ApprovalResponder:
         # 子代理的审批请求带来源标签，避免用户不知道是谁在申请
         source = f"[{request.agent}] " if request.agent not in ("", "main") else ""
         prompt = f"{source}允许执行 {request.tool_name}？"
+        if request.requested_mode is None and request.display_reason:
+            prompt = f"{source}{request.display_reason}。{prompt}"
         if request.requested_mode is not None:
             reason = request.display_reason or request.reason or "未说明理由"
             prompt = (

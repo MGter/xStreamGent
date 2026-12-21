@@ -8,27 +8,37 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import os
+import shutil
+import subprocess
+import threading
 import time
+from collections import deque
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from openai.types.chat import ChatCompletionMessageParam
 from rich.text import Text
-from textual import work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
+from textual.geometry import Offset
+from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import Input, Static
+from textual.widgets import Input, OptionList, Static
 from textual.worker import Worker
 
 from xsgent import __version__
+from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider
-from xsgent.agent.session import Session, SessionStore, is_checkpoint_message
+from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
 from xsgent.agent.tools import build_default_registry
 from xsgent.cli import (
     _handle_goal_command,
@@ -36,13 +46,33 @@ from xsgent.cli import (
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
+    system_prompt_preview,
 )
 from xsgent.config import Settings, model_display
-from xsgent.llm import LLMError, ToolCall
+from xsgent.extensions.runtime import ExtensionRuntime
+from xsgent.llm import LLMError, ToolCall, preload_sdk
+from xsgent.logs import get_logger, install_asyncio_handler, preview
 from xsgent.render import format_count
+from xsgent.tui.explorer import Explorer
 from xsgent.tui.formatting import write_file_change
+from xsgent.tui.keymap import ACTIONS as KEY_ACTIONS
+from xsgent.tui.keymap import DEFAULT_KEYS, key_display, load_keymap
+from xsgent.tui.preferences import (
+    WorkspaceState,
+    load_collapsed_workspaces,
+    load_tui_settings,
+    save_collapsed_workspaces,
+)
 from xsgent.tui.renderer import TuiRenderer
-from xsgent.tui.screens import ApprovalScreen, HelpScreen
+from xsgent.tui.screens import (
+    ApprovalScreen,
+    HelpScreen,
+    MessageMenu,
+    RenameScreen,
+    SettingsResult,
+    SettingsScreen,
+    SubagentDetailScreen,
+)
 from xsgent.tui.theme import (
     XSGENT_DARK_THEME,
     XSGENT_LIGHT_THEME,
@@ -50,17 +80,27 @@ from xsgent.tui.theme import (
     shorten_path,
 )
 from xsgent.tui.widgets import (
+    WORKSPACE_OPTION_PREFIX,
     ActivityBar,
     AssistantMessage,
     GoalBar,
     PromptInput,
+    ResizeHandle,
+    SessionList,
     SlashMenu,
+    SubagentPanel,
+    SuggestionBar,
     SystemLine,
-    ToolCallLine,
     ToolResultBlock,
     UserMessage,
     WelcomeBanner,
+    transcript_widgets,
 )
+
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionMessageParam
+
+_log = get_logger(__name__)
 
 # 恢复会话时最多重放的消息条数，避免超长历史拖慢启动
 _REPLAY_LIMIT = 50
@@ -68,6 +108,60 @@ _REPLAY_LIMIT = 50
 _EXIT_CONFIRM_SECONDS = 2.0
 # 实时任务状态行的动画刷新间隔（10Hz）
 _ACTIVITY_TICK_SECONDS = 0.1
+# 最多保留多少个空闲会话的对话区（切走后再切回来不用重放）；运行中的会话不受限制
+_MAX_IDLE_VIEWS = 6
+
+
+@dataclass(eq=False)
+class _PendingApproval:
+    """后台会话的审批请求：等用户切到该会话时再弹窗，结果通过 future 交回 Agent。"""
+
+    request: ApprovalRequest
+    call: ToolCall | None
+    change: Any
+    future: asyncio.Future[ApprovalOutcome]
+
+
+@dataclass(eq=False)
+class SessionView:
+    """一个会话在界面里的全部运行时状态：对话区、渲染器、正在跑的回合与排队输入。
+
+    任务与“当前看的会话”解耦：回合在 worker 里跑，渲染到自己的对话区（切走后只是隐藏），
+    所以输入框随时可用、随时可以切换会话；左侧会话列表展示每个会话的任务状态。
+    """
+
+    session: Session
+    root: Path
+    renderer: TuiRenderer
+    resumed: bool = False
+    scroll: VerticalScroll | None = None
+    worker: Worker[None] | None = None
+    queue: deque[str] = field(default_factory=deque)
+    approvals: list[_PendingApproval] = field(default_factory=list)
+    state: str = "idle"  # idle / running / done / failed / cancelled
+    started_at: float | None = None
+    unread: bool = False  # 后台完成后还没切过来看
+    last_active: float = field(default_factory=time.monotonic)
+    asked: bool = False  # 本次任务是提问（而非斜杠命令）：结束后才生成下一问建议
+    suggestions: list[str] = field(default_factory=list)  # 下一问建议
+    suggest_worker: Worker[None] | None = None  # 正在生成建议的后台任务
+
+    @property
+    def running(self) -> bool:
+        return self.worker is not None
+
+    def badge(self) -> tuple[str, str] | None:
+        """会话列表里的状态标记（文字, 样式）；空闲且已读时返回 None。"""
+        if self.approvals:
+            return "⚠ 待审批", "bold #d29922"
+        if self.running:
+            queued = f" · 排队 {len(self.queue)}" if self.queue else ""
+            return f"⟳ 运行中{queued}", "bold #6cb6ff"
+        if self.unread:
+            if self.state == "failed":
+                return "✗ 出错", "bold red"
+            return "✓ 已完成", "bold green"
+        return None
 
 
 class XsgentApp(App[None]):
@@ -79,15 +173,47 @@ class XsgentApp(App[None]):
         background: $background;
         color: $foreground;
     }
+    .floating {
+        background: transparent;
+    }
 
-    #status {
+    #topbar {
         dock: top;
         height: 1;
         background: $surface;
-        padding: 0 2;
+        padding: 0 1;
     }
+    #status {
+        width: 1fr;
+        height: 1;
+        padding: 0 2;
+        background: $background;
+    }
+    .panel-toggle { width: auto; height: 1; color: $primary; text-style: bold; }
+    .panel-toggle:hover { background: $boost; }
+    .panel-toggle.active { background: $primary; color: $background; }
 
+    #main { height: 1fr; }
+    #chat { width: 1fr; height: 1fr; min-width: 24; border: round $panel; }
+    #chat:focus-within { border: round $primary; }
+    #right { display: none; width: 31%; height: 1fr; }
+    #session-pane { display: none; width: 21%; height: 1fr; border: round $panel; }
+    #session-pane:focus-within { border: round $primary; }
+    #sessions { width: 1fr; height: 1fr; border: none; padding: 0; }
+    #session-controls { height: 3; background: $surface; }
+    .session-row { height: 1; background: $surface; }
+    .session-button {
+        width: auto; height: 1; padding: 0 1; color: $primary; text-style: bold;
+    }
+    .session-button:hover { background: $boost; }
+    .session-button.active { background: $primary; color: $background; }
+    #settings:hover { background: $panel; }
     #transcript {
+        width: 1fr;
+        height: 1fr;
+    }
+    .session-transcript {
+        width: 1fr;
         height: 1fr;
         padding: 0 2 1 2;
         scrollbar-size-vertical: 1;
@@ -108,7 +234,7 @@ class XsgentApp(App[None]):
     .user {
         margin-top: 1;
         padding: 0 1;
-        background: $panel;
+        background: $surface;
         border-left: thick $primary;
     }
 
@@ -127,15 +253,9 @@ class XsgentApp(App[None]):
         padding: 0;
     }
 
-    .tool-call {
-        margin-top: 0;
-        padding-left: 2;
-    }
-
-    .tool-result {
-        margin-bottom: 1;
-        padding-left: 4;
-    }
+    .tool-call { height: 1; padding-left: 2; }
+    .tool-call.expanded { height: auto; }
+    .tool-call:hover { background: $surface; }
 
     .usage {
         margin-top: 1;
@@ -143,9 +263,11 @@ class XsgentApp(App[None]):
     }
 
     .system {
-        margin-top: 1;
+        height: 1;
         padding-left: 2;
     }
+    .system.expanded { height: auto; }
+    .system:hover { background: $surface; }
 
     .system.notice {
         border-left: tall $warning;
@@ -162,6 +284,12 @@ class XsgentApp(App[None]):
         padding: 0 1;
         background: $surface;
         border: round $primary 60%;
+    }
+
+    #suggestion-bar {
+        height: auto;
+        max-height: 5;
+        padding: 0 2;
     }
 
     #goal-bar {
@@ -216,11 +344,19 @@ class XsgentApp(App[None]):
     }
     """
 
+    # Ctrl+O 最大化面板时仍然显示的屏幕级组件（顶部栏、状态栏、提示行）
+    ALLOW_IN_MAXIMIZED_VIEW = "#topbar, #status, #hint"
+    # Esc 在各面板里已有“返回/关闭”含义，不让 Textual 拿它来还原最大化（用 Ctrl+O 还原）
+    ESCAPE_TO_MINIMIZE = False
+
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "interrupt", "中断当前回合/退出", priority=True),
         Binding("ctrl+q", "quit_app", "退出", priority=True),
-        Binding("shift+tab", "cycle_permission", "切换读写权限", priority=True),
-        Binding("f1", "show_help", "快捷键与命令", priority=True),
+        # 可在设置里改键的绑定：带 id，由 set_keymap 覆盖默认键（见 tui/keymap.py）
+        *(
+            Binding(item.default, item.action, item.label, priority=True, id=item.id)
+            for item in KEY_ACTIONS
+        ),
     ]
 
     def __init__(
@@ -232,48 +368,238 @@ class XsgentApp(App[None]):
         session: Session,
         resumed: bool = False,
         provider: SandboxProvider | None = None,
+        extensions: ExtensionRuntime | None = None,
     ) -> None:
         super().__init__()
         self.register_theme(XSGENT_DARK_THEME)
         self.register_theme(XSGENT_LIGHT_THEME)
         self.theme = "xsgent-dark"
-        self._settings = settings
+        self._base_settings = settings
+        self._settings = load_tui_settings(settings)
         self._root = root
         self._store = store
-        self._session = session
         self._resumed = resumed
+        self._views: dict[str, SessionView] = {}
+        self._view = self._new_view(session, root, resumed=resumed)
+        self._state = WorkspaceState.load(root)
+        self._drafts = self._state.drafts
+        self._show_archived = self._state.session_view == "archived"
+        self._session_sort = (
+            self._state.session_sort
+            if self._state.session_sort in ("time", "workspace")
+            else "time"
+        )
+        self._collapsed_workspaces = load_collapsed_workspaces()  # 按工作区分组时折叠起来的工作区
+        self._focus_workspace: str | None = None  # 折叠/展开后让高亮停在该工作区标题上
+        self._panels: dict[str, Widget] = {}
+        self._panel_widths: dict[str, int] = {}
         self._provider = provider
-        self._renderer = TuiRenderer(self)
-        self._busy = False
-        self._active_worker: Worker[None] | None = None
+        self._extensions = extensions
         self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
+        self._armed_panel: str | None = None  # 第一次 F 键定位，第二次才开关
+        self._keys = load_keymap()  # 动作 id → 按键（用户自定义 + 默认）
+        self.set_keymap(self._keys)
+
+    def key_label(self, action_id: str) -> str:
+        """某个可改键动作当前的按键显示名，如 "F3"、"Ctrl+O"。"""
+        return key_display(self._keys[action_id])
+
+    def apply_keymap(self, keys: dict[str, str]) -> None:
+        """应用新的键位，并刷新界面上所有写着按键名的地方。"""
+        self._keys = dict(keys)
+        self.set_keymap(self._keys)
+        self._refresh_key_labels()
+
+    def _refresh_key_labels(self) -> None:
+        with contextlib.suppress(NoMatches):
+            for view, toggle in (
+                ("sessions", "sessions-toggle"),
+                ("chat", "chat-toggle"),
+                ("files", "files-toggle"),
+                ("git", "git-toggle"),
+                ("agents", "agents-toggle"),
+            ):
+                label = next(a.label for a in KEY_ACTIONS if a.id == f"panel.{view}")
+                self.query_one(f"#{toggle}", Static).update(
+                    f" [{self.key_label(f'panel.{view}')} {label}] "
+                )
+            self.query_one("#settings", Static).update(f" [{self.key_label('settings')} 设置] ")
+            self.query_one("#chat").border_title = f"{self.key_label('panel.chat')} 对话"
+            self.query_one("#agents").border_title = f"{self.key_label('panel.agents')} 子代理"
+            for panel in self.query(Explorer):
+                panel.refresh_header()
+        self._update_session_controls()
+        if not self._busy:
+            self._set_idle_hint()
 
     @property
     def session(self) -> Session:
-        return self._session
+        return self._view.session
+
+    # 这些动作每次都记 info；其余（光标移动、滚动等）只在 debug 级记录，避免刷屏
+    _LOGGED_ACTIONS = frozenset(
+        {
+            "explore",
+            "settings",
+            "toggle_maximize",
+            "cycle_permission",
+            "show_help",
+            "interrupt",
+            "quit_app",
+            "edit",
+            "upload",
+            "download",
+            "stage_view",
+            "find",
+            "full_text_search",
+        }
+    )
+
+    async def run_action(
+        self, action: Any, default_namespace: Any = None, namespaces: Any = None
+    ) -> bool:
+        """所有按键绑定、点击动作都经过这里：顺手记一笔，便于复盘“按了什么之后出的问题”。"""
+        name = action if isinstance(action, str) else str(action)
+        base = name.split("(", 1)[0].rsplit(".", 1)[-1]
+        level = logging.INFO if base in self._LOGGED_ACTIONS else logging.DEBUG
+        if _log.isEnabledFor(level):
+            target = type(default_namespace).__name__ if default_namespace is not None else "app"
+            _log.log(
+                level,
+                "动作 %s 目标=%s 焦点=%s 会话=%s",
+                name,
+                target,
+                self._focus_label(),
+                self._session.id,
+            )
+        return await super().run_action(action, default_namespace, namespaces)
+
+    def _focus_label(self) -> str:
+        """焦点位置的可读描述：组件类型 + 最近一个带 id 的祖先（如 OptionList@files）。"""
+        focused = self.focused
+        if focused is None:
+            return "无"
+        if focused.id:
+            return focused.id
+        node = focused.parent
+        while node is not None and not getattr(node, "id", None):
+            node = node.parent
+        owner = getattr(node, "id", None)
+        return f"{type(focused).__name__}@{owner}" if owner else type(focused).__name__
+
+    def _handle_exception(self, error: Exception) -> None:
+        """界面层未捕获的异常（Textual 会因此退出）：先完整记进日志。"""
+        _log.critical("界面未捕获的异常，程序即将退出", exc_info=error)
+        super()._handle_exception(error)
+
+    @property
+    def _session(self) -> Session:
+        """当前显示的会话（后台会话各有自己的 SessionView）。"""
+        return self._view.session
+
+    @property
+    def _renderer(self) -> TuiRenderer:
+        return self._view.renderer
+
+    @property
+    def _busy(self) -> bool:
+        """当前显示的会话是否有回合在跑（其他会话在后台跑不影响当前会话）。"""
+        return self._view.running
+
+    @property
+    def any_task_running(self) -> bool:
+        return any(view.running for view in self._views.values())
+
+    def _new_view(self, session: Session, root: Path, *, resumed: bool) -> SessionView:
+        view = SessionView(session, root, TuiRenderer(self, session), resumed=resumed)
+        self._views[session.id] = view
+        return view
+
+    def _attach_scroll(self, view: SessionView) -> VerticalScroll:
+        """给会话创建自己的对话区（由调用方挂到 #transcript 里）。"""
+        scroll = VerticalScroll(classes="session-transcript")
+        view.scroll = scroll
+        view.renderer.scroll = scroll
+        return scroll
 
     # ---- 生命周期 ---------------------------------------------------------
 
     def compose(self) -> ComposeResult:
+        with Horizontal(id="topbar"):
+            yield Static(" [F1 会话] ", markup=False, id="sessions-toggle", classes="panel-toggle")
+            yield Static(" [F2 对话] ", markup=False, id="chat-toggle", classes="panel-toggle")
+            yield Static(" [F3 目录] ", markup=False, id="files-toggle", classes="panel-toggle")
+            yield Static(" [F4 Git] ", markup=False, id="git-toggle", classes="panel-toggle")
+            yield Static(" [F5 子代理] ", markup=False, id="agents-toggle", classes="panel-toggle")
+            yield Static(" [F6 设置] ", markup=False, id="settings", classes="panel-toggle")
+        with Horizontal(id="main"):
+            with Vertical(id="session-pane"):
+                yield SessionList(id="sessions")
+                # 每个按钮都带快捷字母：焦点在会话列表时直接按字母即可
+                with Vertical(id="session-controls"):
+                    with Horizontal(classes="session-row"):
+                        yield Static(
+                            "[n新建]", markup=False, id="new-session", classes="session-button"
+                        )
+                        yield Static("[r改名]", markup=False, id="rename", classes="session-button")
+                    with Horizontal(classes="session-row"):
+                        yield Static(
+                            "[a归档]",
+                            markup=False,
+                            id="archive-action",
+                            classes="session-button",
+                        )
+                        yield Static(
+                            "[t看归档]", markup=False, id="archive-view", classes="session-button"
+                        )
+                    with Horizontal(classes="session-row"):
+                        yield Static(
+                            "[o按时间]", markup=False, id="session-sort", classes="session-button"
+                        )
+            yield ResizeHandle("#session-pane", side="left", id="handle-left")
+            with Vertical(id="chat"):
+                with Vertical(id="transcript"):  # 每个会话一个对话区，只显示当前会话的
+                    yield self._attach_scroll(self._view)
+                yield SlashMenu()
+                yield SuggestionBar()
+                yield GoalBar()
+                yield ActivityBar()
+                with Horizontal(id="composer"):
+                    yield Static(Text("❯ ", style="bold #e5a93c"), id="prompt-prefix")
+                    yield PromptInput(
+                        settings=self._settings,
+                        on_completion_state=self._on_prompt_completion_state,
+                        placeholder="输入问题，或输入 / 查看命令…",
+                        id="prompt",
+                    )
+            yield ResizeHandle("#right", side="right", id="handle-right")
+            with Vertical(id="right"):
+                yield Explorer(self._root)
+                yield Explorer(self._root, git=True)
+                yield SubagentPanel(id="agents")
         yield Static("", id="status")
-        yield VerticalScroll(id="transcript")
-        yield SlashMenu()
-        yield GoalBar()
-        yield ActivityBar()
-        with Horizontal(id="composer"):
-            yield Static(Text("❯ ", style="bold #e5a93c"), id="prompt-prefix")
-            yield PromptInput(
-                settings=self._settings,
-                on_completion_state=self._on_prompt_completion_state,
-                placeholder="输入问题，或输入 / 查看命令…",
-                id="prompt",
-            )
         yield Static("", id="hint")
 
     async def on_mount(self) -> None:
+        install_asyncio_handler(asyncio.get_running_loop(), echo=False)
+        _log.info(
+            "TUI 启动 session=%s root=%s resumed=%s 终端=%sx%s 自定义键位=%s",
+            self._session.id,
+            self._root,
+            self._resumed,
+            self.size.width,
+            self.size.height,
+            {k: v for k, v in self._keys.items() if v != DEFAULT_KEYS[k]} or "无",
+        )
+        self._refresh_key_labels()
         self._renderer.start()
         self.set_interval(_ACTIVITY_TICK_SECONDS, self.refresh_activity)
         self.refresh_status()
+        # 首帧画出来之后再在后台导入 openai SDK（约 0.45 s）：不拖慢启动，第一次请求也不用等
+        self.call_after_refresh(
+            lambda: threading.Thread(target=preload_sdk, name="preload-sdk", daemon=True).start()
+        )
+        self.call_after_refresh(self._prefetch_models)
         await self.mount_message(
             WelcomeBanner(
                 settings=self._settings,
@@ -289,30 +615,129 @@ class XsgentApp(App[None]):
         await self._renderer.idle()
         if self._resumed:
             await self._replay()
+        else:
+            await self._mount_system_prompt()
+        self._prompt = self.query_one(PromptInput)
+        self._panels = {
+            "sessions": self.query_one("#session-pane"),
+            "chat": self.query_one("#chat"),
+            "files": self.query_one("#files"),
+            "git": self.query_one("#git"),
+            "agents": self.query_one("#agents"),
+        }
+        self._panel_widths = {
+            name: width
+            for name, width in self._state.widths.items()
+            if name in ("session-pane", "right") and isinstance(width, int)
+        }
+        for name in ("files", "git"):
+            panel = self._panels[name]
+            assert isinstance(panel, Explorer)
+            try:
+                folder = (panel.root / self._state.folders.get(name, ".")).resolve()
+                if folder.is_relative_to(panel.root) and folder.is_dir():
+                    panel.folder = folder
+            except (OSError, ValueError, RuntimeError):
+                pass
+            panel.staged = panel.git and self._state.staged
+        chat = self._panels["chat"]
+        chat.display = self._state.chat_visible
+        self.query_one("#chat-toggle").set_class(chat.display, "active")
+        for name in ("sessions", "files", "git", "agents"):
+            panel = self._panels[name]
+            visible = name in self._state.panels
+            panel.display = visible
+            self.query_one(f"#{name}-toggle").set_class(visible, "active")
+            if visible:
+                if isinstance(panel, Explorer):
+                    panel.action_reload()
+                elif name == "sessions":
+                    self.refresh_sessions()
+        self._sync_layout()
+        self._update_session_controls()
+        self._prompt.value = self._drafts.get(self._session.id, "")
+        self._prompt.cursor_position = len(self._prompt.value)
         self._set_idle_hint()
-        self.query_one("#prompt", PromptInput).focus()
+        if chat.display:
+            self._prompt.focus()
+        else:
+            self._focus_fallback()
 
     async def on_unmount(self) -> None:
-        await self._renderer.aclose()
+        running = [view.session.id for view in self._views.values() if view.running]
+        _log.info("TUI 退出 session=%s 仍在运行的会话=%s", self._session.id, running or "无")
+        for view in list(self._views.values()):
+            await view.renderer.aclose()
+        if self._extensions is not None:
+            await self._extensions.aclose()
+        if not self._panels:
+            self._panels = {
+                "sessions": self.query_one("#session-pane"),
+                "chat": self.query_one("#chat"),
+                "files": self.query_one("#files"),
+                "git": self.query_one("#git"),
+                "agents": self.query_one("#agents"),
+            }
+            self._prompt = self.query_one(PromptInput)
+        self._save_workspace_state(keep_visibility=True)
+
+    def _sync_layout(self) -> None:
+        if not self._panels:
+            return
+        session = self._panels["sessions"]
+        chat = self._panels["chat"]
+        right = self.query_one("#right")
+        right.display = any(self._panels[name].display for name in ("files", "git", "agents"))
+        session.styles.width = self._panel_widths.get("session-pane", "21%")
+        if chat.display:
+            right.styles.width = self._panel_widths.get("right", "31%")
+        elif right.display:
+            right.styles.width = "1fr"
+        elif session.display:
+            session.styles.width = "1fr"
+        left = self.query_one("#handle-left", ResizeHandle)
+        right_handle = self.query_one("#handle-right", ResizeHandle)
+        left.display = bool(session.display and (chat.display or right.display))
+        right_handle.display = bool(chat.display and right.display)
+
+    def _focus_fallback(self) -> None:
+        if not self._panels:
+            return
+        if self._panels["chat"].display:
+            self._prompt.focus()
+            return
+        for name in ("sessions", "files", "git", "agents"):
+            panel = self._panels[name]
+            if not panel.display:
+                continue
+            if isinstance(panel, Explorer):
+                panel.options.focus()
+            elif isinstance(panel, SubagentPanel):
+                panel.focus()
+            else:
+                self.query_one("#sessions").focus()
+            return
+        self.screen.set_focus(None)
 
     # ---- 布局与状态刷新 ---------------------------------------------------
 
-    async def mount_message(self, widget: Widget) -> None:
-        """把一条消息挂到对话区并滚到底部。"""
-        transcript = self.query_one("#transcript", VerticalScroll)
-        await transcript.mount(widget)
-        self.scroll_to_end()
-
-    def scroll_to_end(self) -> None:
-        try:
-            transcript = self.query_one("#transcript", VerticalScroll)
-        except NoMatches:
+    async def mount_message(self, widget: Widget, *, scroll: VerticalScroll | None = None) -> None:
+        """把一条消息挂到对话区（默认当前会话的）并滚到底部。"""
+        target = scroll or self._view.scroll
+        if target is None:
             return
-        transcript.scroll_end(animate=False)
-        self.call_after_refresh(transcript.scroll_end, animate=False)
+        await target.mount(widget)
+        self.scroll_to_end(target)
+
+    def scroll_to_end(self, scroll: VerticalScroll | None = None) -> None:
+        target = scroll or self._view.scroll
+        if target is None or target is not self._view.scroll:
+            return  # 后台会话的对话区不可见，切回来时再滚到底
+        target.scroll_end(animate=False)
+        self.call_after_refresh(target.scroll_end, animate=False)
 
     def refresh_status(self) -> None:
-        """刷新顶部状态栏与底部常驻目标条：版本、标题、模型、权限、用量、目录与沙箱。"""
+        """刷新底部状态栏与常驻目标条：版本、标题、模型、权限、用量、目录与沙箱。"""
         session = self._session
         title = session.title or "新会话"
         model = session.model or self._settings.model
@@ -332,18 +757,37 @@ class XsgentApp(App[None]):
             f"· 沙箱 {_sandbox_backend_text(self._provider)}",
             style="dim",
         )
+        background = sum(
+            1 for view in self._views.values() if view.running and view is not self._view
+        )
+        if background:
+            status.append(f" · ⟳ 后台任务 {background}", style="bold #6cb6ff")
         with contextlib.suppress(NoMatches):
             self.query_one("#status", Static).update(status)
-        with contextlib.suppress(NoMatches):
-            self.query_one(GoalBar).refresh_goal(
-                session, max_rounds=self._settings.goal_max_rounds
+        scroll = self._view.scroll
+        banners = list(scroll.query(WelcomeBanner)) if scroll is not None else []
+        if banners:
+            banners[0].refresh_banner(
+                settings=self._settings,
+                session=session,
+                cwd=self._root,
+                sandbox_text=_sandbox_backend_text(self._provider),
+                resumed=self._resumed,
             )
+        with contextlib.suppress(NoMatches):
+            self.query_one(GoalBar).refresh_goal(session, max_rounds=self._settings.goal_max_rounds)
 
     def refresh_activity(self) -> None:
         """10Hz 与阶段切换时刷新输入区上方的实时活动状态行。"""
         now = time.monotonic()
+        with contextlib.suppress(NoMatches):
+            agents = self.query_one(SubagentPanel)
+            if agents.display:
+                agents.show_session(self._session)
         snapshot = self._renderer.status_snapshot(now)
         frame = int(now * 10)
+        if self._view.approvals:
+            self._pump_approvals()  # 当前会话有挂起审批：别的弹窗一关就接着弹
         with contextlib.suppress(NoMatches):
             self.query_one(ActivityBar).refresh_snapshot(snapshot, frame=frame)
 
@@ -363,6 +807,71 @@ class XsgentApp(App[None]):
 
     def _on_prompt_completion_state(self, active_value: str | None) -> None:
         self._refresh_slash_menu(active_value)
+        self._refresh_suggestions(active_value)
+
+    # ---- 下一问建议 -------------------------------------------------------
+
+    def _refresh_suggestions(self, active_value: str | None = None) -> None:
+        """按当前会话的建议刷新输入区上方的建议条与输入框的 Tab 候选。"""
+        try:
+            prompt = self.query_one("#prompt", PromptInput)
+            bar = self.query_one(SuggestionBar)
+        except NoMatches:
+            return
+        view = self._view
+        prompt.suggestions = list(view.suggestions)
+        if view.suggest_worker is not None:
+            bar.show_pending()
+        else:
+            active = active_value if active_value is not None else prompt.active_completion
+            bar.set_suggestions(view.suggestions, active=active)
+
+    def _clear_suggestions(self, view: SessionView) -> None:
+        if view.suggest_worker is not None:
+            view.suggest_worker.cancel()
+            view.suggest_worker = None
+        view.suggestions = []
+        if view is self._view:
+            self._refresh_suggestions()
+
+    def _start_suggestions(self, view: SessionView) -> None:
+        """回答结束后在后台再请求一次模型，生成 3-5 条下一问建议。"""
+        self._clear_suggestions(view)
+        settings = self._settings
+
+        async def run() -> None:
+            items: list[str] = []
+            try:
+                items = await suggest.suggest_followups(settings, view.session)
+            except Exception:  # 建议只是锦上添花：失败不打扰用户
+                _log.exception("生成下一问建议失败 session=%s", view.session.id)
+            finally:
+                view.suggest_worker = None
+            if view.running:
+                return  # 生成期间又开始了新回合：建议已过时
+            view.suggestions = items
+            _log.info("下一问建议 session=%s %d 条", view.session.id, len(items))
+            if view is self._view:
+                self._refresh_suggestions()
+                self.refresh_status()
+
+        view.suggest_worker = self.run_worker(
+            run(),
+            name=f"suggest:{view.session.id}",
+            group=f"suggest:{view.session.id}",
+            exclusive=True,
+            exit_on_error=False,
+        )
+        if view is self._view:
+            self._refresh_suggestions()
+
+    def on_suggestion_bar_picked(self, event: SuggestionBar.Picked) -> None:
+        with contextlib.suppress(NoMatches):
+            prompt = self.query_one("#prompt", PromptInput)
+            prompt._reset_completion()
+            prompt.value = event.text
+            prompt.cursor_position = len(event.text)
+            prompt.focus()
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "prompt":
@@ -374,18 +883,12 @@ class XsgentApp(App[None]):
         self._refresh_slash_menu(prompt.active_completion)
 
     def _set_prompt_prefix(self, *, busy: bool) -> None:
-        glyph = (
-            Text("… ", style="dim")
-            if busy
-            else Text("❯ ", style="bold #e5a93c")
-        )
+        glyph = Text("… ", style="dim") if busy else Text("❯ ", style="bold #e5a93c")
         with contextlib.suppress(NoMatches):
             self.query_one("#prompt-prefix", Static).update(glyph)
 
     def _set_hint(self, content: Text | str) -> None:
-        renderable = (
-            content if isinstance(content, Text) else Text(content, style="dim")
-        )
+        renderable = content if isinstance(content, Text) else Text(content, style="dim")
         with contextlib.suppress(NoMatches):
             self.query_one("#hint", Static).update(renderable)
 
@@ -393,16 +896,688 @@ class XsgentApp(App[None]):
         """底部常驻提示行：效仿 Claude Code 在左下角突出当前权限档位与快捷提示。"""
         perm_glyph, perm_style = permission_badge(self._session.permission)
         hint = Text(no_wrap=True, overflow="ellipsis")
+        if self.screen.maximized is not None:  # 放最前面：提示行过长时从末尾截断
+            hint.append(f"已最大化 · {self.key_label('maximize')} 还原  ", style="bold #e5a93c")
         hint.append(
             f"{perm_glyph} {self._session.permission.describe()}",
             style=perm_style,
         )
-        hint.append(" (Shift+Tab) ", style="dim")
+        hint.append(f" ({self.key_label('permission')}) ", style="dim")
         hint.append(
-            "· /model 切换模型 · /help 命令 · F1 快捷键 · Ctrl+C 中断/连按退出",
+            f"· /model 切换模型 · /help 命令 · {self.key_label('help')} 快捷键"
+            " · Ctrl+C 中断/连按退出",
             style="dim",
         )
         self._set_hint(hint)
+
+    def action_settings(self) -> None:
+        if isinstance(self.screen, SettingsScreen):
+            self.screen.dismiss()
+        elif not isinstance(self.screen, ModalScreen):
+            # 运行中的回合用的是开始时的配置快照，改设置只影响之后的请求，所以不必拦
+            self.push_screen(
+                SettingsScreen(
+                    self._base_settings,
+                    self._settings,
+                    self._session.model,
+                    self._keys,
+                    title=self.key_label("settings"),
+                ),
+                self._apply_settings,
+            )
+
+    def _prefetch_models(self) -> None:
+        """后台刷新 /models 缓存（超过 10 分钟才真正请求），供 /model 补全使用。"""
+        from xsgent.model_catalog import refresh_in_background
+
+        async def refresh() -> None:
+            await refresh_in_background(self._settings)
+            self._refresh_slash_menu()
+
+        self.run_worker(refresh(), group="models", exclusive=True, exit_on_error=False)
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        # 设置页正在录制快捷键：暂停全局快捷键，让按下的键交给录制按钮
+        if getattr(self.screen, "capturing_key", False):
+            return False
+        return super().check_action(action, parameters)
+
+    def _apply_settings(self, result: SettingsResult | None) -> None:
+        if result is not None:
+            settings = result.settings
+            _log.info(
+                "设置已保存 model=%s judge=%s proxy=%s",
+                settings.model,
+                settings.judge_model or "-",
+                "有" if settings.proxy else "无",
+            )
+            if result.keys != self._keys:
+                changed = {k: v for k, v in result.keys.items() if self._keys.get(k) != v}
+                _log.info("快捷键已修改：%s", changed)
+                self.apply_keymap(result.keys)
+            if settings.base_url != self._settings.base_url:
+                self._settings = settings
+                self._prefetch_models()  # 换了 API 地址：模型列表也要换
+            names = (settings.user_name, settings.agent_name)
+            if names != (self._settings.user_name, self._settings.agent_name):
+                # 全局名称改了：当前会话也跟着改，欢迎卡片与消息前缀随之刷新
+                session = self._session
+                session.set_names(user_name=names[0], agent_name=names[1])
+                self._view.renderer.set_names(user_name=names[0], agent_name=names[1])
+            if not settings.suggest_next:
+                for view in self._views.values():
+                    self._clear_suggestions(view)
+            self._settings = settings
+            self.query_one(PromptInput)._settings = settings
+            self.refresh_status()
+            self._refresh_slash_menu()
+            self.notify("设置已保存，下次请求生效")
+
+    def on_key(self, event: events.Key) -> None:
+        if self.focused is None or self.focused.id != "sessions":
+            return
+        if event.key == "r":
+            event.stop()
+            self.rename_session()
+        elif event.key == "a":
+            event.stop()
+            self.archive_session()
+        elif event.key == "n":
+            event.stop()
+            self.run_worker(self.new_session(), exclusive=True, group="session-switch")
+        elif event.key == "t":
+            event.stop()
+            self.toggle_archived_view()
+        elif event.key == "o":
+            event.stop()
+            self.toggle_session_sort()
+        elif event.key in ("left", "right"):
+            cwd = self._highlighted_workspace()
+            if cwd is not None:
+                event.stop()
+                self.set_workspace_collapsed(cwd, collapsed=event.key == "left")
+
+    def _highlighted_workspace(self) -> str | None:
+        """高亮行所属的工作区（标题行本身或其下的会话）；不按工作区分组时为 None。"""
+        listing = self.query_one("#sessions", OptionList)
+        index = listing.highlighted
+        while index is not None and index >= 0:
+            option_id = listing.get_option_at_index(index).id or ""
+            if option_id.startswith(WORKSPACE_OPTION_PREFIX):
+                return option_id.removeprefix(WORKSPACE_OPTION_PREFIX)
+            index -= 1
+        return None
+
+    def set_workspace_collapsed(self, cwd: str, *, collapsed: bool) -> None:
+        self._focus_workspace = cwd
+        if collapsed:
+            self._collapsed_workspaces.add(cwd)
+        else:
+            self._collapsed_workspaces.discard(cwd)
+        try:
+            save_collapsed_workspaces(self._collapsed_workspaces)
+        except OSError as exc:
+            _log.warning("保存工作区折叠状态失败：%s", exc)
+        self.refresh_sessions()
+
+    @on(SessionList.WorkspaceToggled)
+    def _workspace_toggled(self, event: SessionList.WorkspaceToggled) -> None:
+        self.set_workspace_collapsed(event.cwd, collapsed=event.collapsed)
+
+    def _loaded_session(self, session_id: str) -> Session:
+        """取会话对象：已经打开过（可能正在后台运行）的用内存里那份，避免两份互相覆盖。"""
+        view = self._views.get(session_id)
+        return view.session if view is not None else self._store.load(session_id)
+
+    def rename_session(self) -> None:
+        listing = self.query_one("#sessions", OptionList)
+        if listing.highlighted is None:
+            return
+        target = listing.get_option_at_index(listing.highlighted).id
+        if not target or target.startswith(WORKSPACE_OPTION_PREFIX):
+            return
+        try:
+            session = self._loaded_session(target)
+        except SessionError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        old_title = session.title
+        self.push_screen(RenameScreen(session), partial(self._renamed, session, old_title))
+
+    def archive_session(self) -> None:
+        listing = self.query_one("#sessions", OptionList)
+        if listing.highlighted is None:
+            return
+        target = listing.get_option_at_index(listing.highlighted).id
+        if not target or target.startswith(WORKSPACE_OPTION_PREFIX):
+            return
+        view = self._views.get(target)
+        if view is not None and view.running:
+            self.notify("会话正在运行，结束后再归档")
+            return
+        try:
+            session = self._loaded_session(target)
+            restored = session.archived
+            session.set_archived(not session.archived)
+        except (SessionError, OSError) as exc:
+            self.notify(str(exc), severity="error")
+            return
+        _log.info("%s会话 %s", "恢复" if restored else "归档", session.id)
+        self.notify("会话已恢复" if restored else "会话已归档")
+        self.refresh_sessions()
+
+    @on(events.Click, ".session-button")
+    def _session_button_clicked(self, event: events.Click) -> None:
+        event.stop()
+        if event.widget is None:
+            return
+        button = event.widget.id
+        if button == "new-session":
+            self.run_worker(self.new_session(), exclusive=True, group="session-switch")
+        elif button == "archive-view":
+            self.toggle_archived_view()
+        elif button == "session-sort":
+            self.toggle_session_sort()
+        elif button == "rename":
+            self.rename_session()
+        elif button == "archive-action":
+            self.archive_session()
+
+    def toggle_archived_view(self) -> None:
+        self._show_archived = not self._show_archived
+        self._update_session_controls()
+        self.refresh_sessions()
+        self._save_workspace_state()
+
+    def toggle_session_sort(self) -> None:
+        self._session_sort = "workspace" if self._session_sort == "time" else "time"
+        self._update_session_controls()
+        self.refresh_sessions()
+        self._save_workspace_state()
+
+    def _update_session_controls(self) -> None:
+        with contextlib.suppress(NoMatches):
+            pane = self.query_one("#session-pane")
+            title = f"{self.key_label('panel.sessions')} 会话"
+            pane.border_title = Text(f"{title} · 归档" if self._show_archived else title)
+            archive_view = self.query_one("#archive-view", Static)
+            archive_view.update("[t看活动]" if self._show_archived else "[t看归档]")
+            archive_view.set_class(self._show_archived, "active")
+            self.query_one("#session-sort", Static).update(
+                "[o按时间]" if self._session_sort == "time" else "[o按工作区]"
+            )
+            self.query_one("#archive-action", Static).update(
+                "[a恢复]" if self._show_archived else "[a归档]"
+            )
+
+    def _renamed(self, session: Session, old_title: str | None, changed: bool | None) -> None:
+        if changed:
+            _log.info("会话改名 session=%s %r → %r", session.id, old_title, session.title)
+            self.refresh_sessions()
+            self.refresh_status()
+
+    @on(events.Click, ".panel-toggle")
+    def toggle_panel(self, event: events.Click) -> None:
+        if event.widget and event.widget.id:
+            view = event.widget.id.removesuffix("-toggle")
+            if view == "settings":
+                self.action_settings()
+            elif view in ("sessions", "chat", "files", "git", "agents"):
+                self.action_explore(view)
+
+    def on_click(self, event: events.Click) -> None:
+        """点击面板任意位置时跳转到该面板并聚焦。"""
+        if self._message_menu_click(event):
+            return
+        if (
+            event.widget is None
+            or isinstance(event.widget, ResizeHandle)
+            or event.widget.has_class("session-button")
+            or event.widget.has_class("transfer-button")
+            or event.widget.has_class("panel-toggle")
+        ):
+            return
+        view_names = {
+            "session-pane": "sessions",
+            "chat": "chat",
+            "files": "files",
+            "git": "git",
+            "agents": "agents",
+        }
+        widget: Any = event.widget
+        view: str | None = None
+        while widget is not None:
+            if widget.id in view_names:
+                view = view_names[widget.id]
+                break
+            widget = widget.parent
+        if view is None or not self._panels:
+            return
+        self._armed_panel = view
+        self._focus_panel(view, self._panels[view], reload=False)
+
+    # ---- 消息右键菜单：复制 / 引用 / 分支 ----------------------------------
+
+    @staticmethod
+    def _message_block(widget: Widget | None) -> UserMessage | AssistantMessage | None:
+        """从被点中的控件往上找所属的消息块。"""
+        while widget is not None and not isinstance(widget, (UserMessage, AssistantMessage)):
+            parent = widget.parent
+            widget = parent if isinstance(parent, Widget) else None
+        return widget
+
+    def _open_message_menu(self, target: UserMessage | AssistantMessage, at: Offset) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        kind = "assistant" if isinstance(target, AssistantMessage) else "user"
+        self.push_screen(MessageMenu(kind, at), partial(self._message_menu_chosen, target))
+
+    def _message_menu_click(self, event: events.Click) -> bool:
+        """消息块的操作菜单：右键；或者左键单击助手名称行（✦ 名称 ⋯）、双击任意消息。
+
+        右键常被终端/SSH 客户端截走（粘贴或它自己的菜单），所以左键入口必须保留。
+        注意：真实终端里冒泡到 App 的 MouseDown 不带 widget，这里统一用 Click 处理。
+        """
+        if event.button not in (1, 3):
+            return False
+        target = self._message_block(event.widget)
+        if target is None:
+            return False
+        if event.button == 3:
+            self._open_message_menu(target, event.screen_offset)
+            return True
+        on_header = event.widget is not None and event.widget.has_class("assistant-name")
+        if not on_header and event.chain < 2:
+            return False
+        self._open_message_menu(target, event.screen_offset)
+        return True
+
+    def _message_menu_chosen(
+        self, target: UserMessage | AssistantMessage, action: str | None
+    ) -> None:
+        text = target.text.strip()
+        if action is None:
+            return
+        if action == "copy":
+            self.notify(self._copy_text(text))
+        elif action in ("quote", "paste"):
+            prompt = self.query_one(PromptInput)
+            flat = " ".join(text.split())
+            insert = f"「{flat}」 " if action == "quote" else flat
+            prompt.value = (prompt.value.rstrip() + " " + insert).lstrip()
+            prompt.cursor_position = len(prompt.value)
+            prompt.focus()
+        elif action == "fork":
+            self.run_worker(self._fork_from(target), exclusive=False)
+
+    def _copy_text(self, text: str) -> str:
+        """复制文本，返回给用户的提示。
+
+        在 tmux 里写进 tmux 缓冲区而不发 OSC 52：tmux 会把 OSC 52 转发给外层终端，
+        不认识它的 SSH 客户端会花屏/黑屏，而 tmux 只发增量，黑屏会一直留着。
+        """
+        tmux = shutil.which("tmux") if os.environ.get("TMUX") else None
+        if tmux is not None:
+            try:
+                subprocess.run(
+                    [tmux, "load-buffer", "-"],
+                    input=text.encode("utf-8"),
+                    capture_output=True,
+                    timeout=2,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                _log.warning("写入 tmux 缓冲区失败，改用 OSC 52：%s", exc)
+            else:
+                self._clipboard = text  # 应用内粘贴（Ctrl+V）也能拿到
+                return "已复制到 tmux 缓冲区（Ctrl+b ] 粘贴）"
+        self.copy_to_clipboard(text)
+        return "已复制到剪贴板"
+
+    @staticmethod
+    def _message_index(session: Session, target: UserMessage | AssistantMessage) -> int | None:
+        """消息块对应会话历史里的第几条；回放的按对象认，实时渲染的按原文认（从后往前）。"""
+        messages = session.messages
+        if target.message is not None:
+            for index, message in enumerate(messages):
+                if message is target.message:
+                    return index
+        role = "assistant" if isinstance(target, AssistantMessage) else "user"
+        wanted = target.text.strip()
+        for index in range(len(messages) - 1, -1, -1):
+            data = cast(dict[str, Any], messages[index])
+            content = data.get("content")
+            if data.get("role") == role and isinstance(content, str) and content.strip() == wanted:
+                return index
+        return None
+
+    async def _fork_from(self, target: UserMessage | AssistantMessage) -> None:
+        """从这条消息分出新会话并切过去：助手消息保留到它为止；用户消息保留到它之前，
+        原问题填回输入框方便改了重问。原会话不受影响（在跑的继续在后台跑）。"""
+        source = self._session
+        index = self._message_index(source, target)
+        if index is None:
+            self.notify("这条回复还没写完或已不在历史里，稍后再分支", severity="warning")
+            return
+        is_user = isinstance(target, UserMessage)
+        upto = index if is_user else fork_cut(source.messages, index)
+        try:
+            fork = fork_session(source, upto, cwd=self._root)
+        except (SessionError, ValueError) as exc:
+            self.notify(f"分支失败：{exc}", severity="error")
+            return
+        _log.info("会话分支 %s[:%d] → %s", source.id, upto, fork.id)
+        self._drafts[fork.id] = target.text.strip() if is_user else ""
+        self._show_archived = False
+        self._update_session_controls()
+        await self._activate_session(fork, resumed=True)
+        self.notify(f"已分支为新会话（保留 {upto} 条消息），原会话不受影响")
+
+    def action_explore(self, view: str) -> None:
+        if isinstance(self.screen, ModalScreen):
+            return
+        if not self._panels:
+            self._panels = {
+                "sessions": self.query_one("#session-pane"),
+                "chat": self.query_one("#chat"),
+                "files": self.query_one("#files"),
+                "git": self.query_one("#git"),
+                "agents": self.query_one("#agents"),
+            }
+            self._prompt = self.query_one(PromptInput)
+        panel = self._panels[view]
+        if self.screen.maximized is not None and self.screen.maximized is not panel:
+            self.screen.minimize()  # 最大化时切到别的面板：先还原布局，免得目标面板看不见
+        focused = panel.has_focus or panel.has_focus_within
+        if self._armed_panel != view or not focused:
+            # 第一次按 F 键：定位到面板（隐藏时先打开），不直接关闭。
+            if not panel.display:
+                panel.display = True
+                self.query_one(f"#{view}-toggle").add_class("active")
+                self._sync_layout()
+            self._focus_panel(view, panel)
+            self._armed_panel = view
+        else:
+            # 同一个面板上再次按键：执行开关。
+            if self.screen.maximized is panel:
+                self.screen.minimize()
+            panel.display = False
+            self.query_one(f"#{view}-toggle").remove_class("active")
+            self._armed_panel = None
+            self._sync_layout()
+            self._focus_fallback()
+        self._save_workspace_state()
+
+    def _focused_panel(self) -> Widget | None:
+        """焦点所在的面板（会话 / 对话 / 目录 / Git / 子代理），没有则返回 None。"""
+        focused = self.screen.focused
+        panels = set(self._panels.values())
+        node = focused
+        while node is not None:
+            if node in panels:
+                return cast(Widget, node)
+            node = node.parent
+        return None
+
+    def action_toggle_maximize(self) -> None:
+        """Ctrl+O：把焦点所在的面板铺满主区域，再按一次还原。"""
+        if isinstance(self.screen, ModalScreen) or not self._panels:
+            return
+        if self.screen.maximized is not None:
+            self.screen.minimize()
+            self._set_idle_hint()
+            return
+        panel = self._focused_panel()
+        if panel is None or not panel.display:
+            return
+        self.screen.maximized = panel  # 面板是容器，Screen.maximize 默认不接受，直接设置
+        self._set_idle_hint()
+
+    def _focus_panel(self, view: str, panel: Widget, *, reload: bool = True) -> None:
+        if view == "chat":
+            self._prompt.focus()
+        elif isinstance(panel, Explorer):
+            if reload:
+                panel.action_reload()
+            panel.options.focus()
+        elif isinstance(panel, SubagentPanel):
+            if reload:
+                panel.show_session(self._session)
+            panel.focus()
+        else:
+            if reload:
+                self.refresh_sessions()
+            self.query_one("#sessions").focus()
+
+    def _save_workspace_state(self, *, keep_visibility: bool = False) -> None:
+        if not self._panels:
+            return
+        prompt = getattr(self, "_prompt", None)
+        if prompt is not None:
+            self._drafts[self._session.id] = prompt.value
+        self._state.drafts = {k: v for k, v in self._drafts.items() if v}
+        self._state.session_id = self._session.id
+        self._state.session_view = "archived" if self._show_archived else "active"
+        self._state.session_sort = self._session_sort
+        if not keep_visibility:
+            self._state.chat_visible = self._panels["chat"].display
+            self._state.panels = [
+                name
+                for name in ("sessions", "files", "git", "agents")
+                if self._panels[name].display
+            ]
+        self._state.widths = dict(self._panel_widths)
+        for name in ("files", "git"):
+            panel = self._panels.get(name)
+            if isinstance(panel, Explorer):
+                self._state.folders[name] = str(panel.folder.relative_to(panel.root))
+                if panel.git:
+                    self._state.staged = panel.staged
+        with contextlib.suppress(OSError):
+            self._state.save(self._root)
+
+    @work(exclusive=True, group="sessions")
+    async def refresh_sessions(self) -> None:
+        from textual.widgets.option_list import Option
+
+        listing = self.query_one("#sessions", OptionList)
+        if not self.query_one("#session-pane").display:
+            return
+        rows = await asyncio.to_thread(self._store.list_sessions, include_archived=True)
+        rows = [row for row in rows if row.archived == self._show_archived]
+        if self._session_sort == "workspace":
+            rows.sort(key=lambda row: (str(Path(row.cwd).resolve()), -row.modified_at))
+        else:
+            rows.sort(key=lambda row: -row.modified_at)
+        listing.clear_options()
+        current_index: int | None = None
+        focus_index: int | None = None
+        last_cwd: str | None = None
+        counts: dict[str, int] = {}
+        for row in rows:
+            cwd = str(Path(row.cwd).resolve())
+            counts[cwd] = counts.get(cwd, 0) + 1
+        for row in rows:
+            cwd = str(Path(row.cwd).resolve())
+            if self._session_sort == "workspace":
+                collapsed = cwd in self._collapsed_workspaces
+                if cwd != last_cwd:
+                    header = Text(
+                        f"{'▸' if collapsed else '▾'} {shorten_path(Path(cwd), max_chars=20)}",
+                        style="bold dim",
+                    )
+                    if collapsed:
+                        header.append(f"  ({counts[cwd]})", style="dim")
+                    listing.add_option(Option(header, id=f"{WORKSPACE_OPTION_PREFIX}{cwd}"))
+                    if cwd == self._focus_workspace:
+                        focus_index = listing.option_count - 1
+                    last_cwd = cwd
+                if collapsed:
+                    continue
+            current = row.id == self._session.id
+            view = self._views.get(row.id)
+            title = (view.session.title if view is not None else row.title) or row.id[-8:]
+            label = Text(("● " if current else "  ") + title, style="bold cyan" if current else "")
+            badge = view.badge() if view is not None else None
+            if badge is not None:
+                label.append(f"  {badge[0]}", style=badge[1])
+            stamp = row.updated_at[5:16].replace("T", " ")
+            if self._session_sort == "workspace":
+                label.append(f"\n  {stamp}" + (" · 已归档" if row.archived else ""), style="dim")
+            else:
+                label.append(
+                    f"\n  {stamp} · {shorten_path(Path(cwd), max_chars=18)}"
+                    + (" · 已归档" if row.archived else ""),
+                    style="dim",
+                )
+            listing.add_option(Option(label, id=row.id))
+            if current:
+                current_index = listing.option_count - 1
+        self._focus_workspace = None
+        if focus_index is not None:
+            listing.highlighted = focus_index
+        elif current_index is not None:
+            listing.highlighted = current_index
+        self._update_session_controls()
+
+    @on(OptionList.OptionSelected, "#sessions")
+    async def select_session(self, event: OptionList.OptionSelected) -> None:
+        option_id = event.option_id or ""
+        if option_id.startswith(WORKSPACE_OPTION_PREFIX):  # 回车切换工作区折叠
+            cwd = option_id.removeprefix(WORKSPACE_OPTION_PREFIX)
+            self.set_workspace_collapsed(cwd, collapsed=cwd not in self._collapsed_workspaces)
+            return
+        prompt = self.query_one(PromptInput)
+        if not event.option_id or event.option_id == self._session.id:
+            prompt.focus()
+            return
+        try:
+            session = self._loaded_session(event.option_id)
+        except SessionError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        await self._activate_session(session, resumed=True)
+
+    async def new_session(self) -> None:
+        self._save_workspace_state()
+        session = self._store.create(self._root)
+        # 新会话采用全局名称（配置文件 / 设置页保存的 identity.json）
+        session.set_names(user_name=self._settings.user_name, agent_name=self._settings.agent_name)
+        self._show_archived = False
+        self._update_session_controls()
+        await self._activate_session(session, resumed=False)
+
+    async def _activate_session(self, session: Session, *, resumed: bool) -> None:
+        """切到另一个会话：只切换显示，原会话正在跑的回合继续在后台执行。"""
+        _log.info(
+            "切换会话 %s → %s（%s）原会话%s",
+            self._session.id,
+            session.id,
+            "恢复" if resumed else "新建",
+            "在后台继续运行" if self._view.running else "空闲",
+        )
+        prompt = self.query_one(PromptInput)
+        self._drafts[self._session.id] = prompt.value
+        new_root = Path(session.cwd).resolve()
+        if not new_root.is_dir():
+            self.notify(f"工作区不存在：{new_root}", severity="error")
+            return
+        if new_root != self._root.resolve():
+            self._save_workspace_state()
+            self._root = new_root
+            self._state = WorkspaceState.load(new_root)
+            self._drafts.update(self._state.drafts)
+            for name in ("files", "git"):
+                panel = self._panels.get(name)
+                if not isinstance(panel, Explorer):
+                    continue
+                panel.root = new_root
+                panel.folder = new_root
+                try:
+                    folder = (new_root / self._state.folders.get(name, ".")).resolve()
+                    if folder.is_relative_to(new_root) and folder.is_dir():
+                        panel.folder = folder
+                except (OSError, ValueError, RuntimeError):
+                    pass
+                panel.mode = "list"
+                panel.view_path = None
+                panel.options.display = True
+                panel.preview.display = False
+                panel.selection.clear()
+                panel.action_reload()
+        view = self._views.get(session.id)
+        fresh = view is None or view.scroll is None
+        if view is None:
+            view = self._new_view(session, new_root, resumed=resumed)
+        if view.scroll is None:
+            scroll = self._attach_scroll(view)
+            scroll.display = False
+            await self.query_one("#transcript").mount(scroll)
+            view.renderer.start()
+        previous = self._view
+        if previous.scroll is not None and previous is not view:
+            previous.scroll.display = False
+        assert view.scroll is not None
+        view.scroll.display = True
+        previous.last_active = time.monotonic()
+        self._view = view
+        view.unread = False
+        view.last_active = time.monotonic()
+        self._resumed = view.resumed
+        prompt.history.clear()
+        prompt.remember("")
+        prompt.value = self._drafts.get(session.id, "")
+        prompt.cursor_position = len(prompt.value)
+        view.renderer.set_names(user_name=session.user_name, agent_name=session.agent_name)
+        if fresh:
+            await self._reset_transcript_for_new_session(resumed=resumed)
+        else:
+            self.scroll_to_end()
+        await self._prune_views()
+        self._set_prompt_prefix(busy=view.running)
+        self._refresh_hint()
+        self.refresh_status()
+        self.refresh_activity()
+        self.refresh_sessions()
+        self._update_session_controls()
+        self._refresh_slash_menu()
+        self._refresh_suggestions()
+        if self._panels["chat"].display:
+            prompt.focus()
+        self._save_workspace_state()
+        self._pump_approvals()
+
+    async def _prune_views(self) -> None:
+        """空闲会话的对话区只保留最近几个；运行中、待审批、有排队或未读的一律保留。"""
+        idle = sorted(
+            (
+                view
+                for view in self._views.values()
+                if view is not self._view
+                and not view.running
+                and not view.approvals
+                and not view.queue
+                and not view.unread
+            ),
+            key=lambda view: view.last_active,
+        )
+        for view in idle[: max(0, len(idle) - _MAX_IDLE_VIEWS)]:
+            self._views.pop(view.session.id, None)
+            await view.renderer.aclose()
+            if view.scroll is not None:
+                await view.scroll.remove()
+
+    def _refresh_hint(self) -> None:
+        if self._busy:
+            self._set_running_hint()
+        else:
+            self._set_idle_hint()
+
+    def _set_running_hint(self) -> None:
+        self._set_hint(
+            f"正在执行…  可继续输入（排队执行）、切换会话 · Ctrl+C 中断当前会话的回合"
+            f" · {self.key_label('help')} 快捷键"
+        )
 
     def _disarm_exit_confirm(self) -> None:
         """退出确认窗口过期后撤销待确认状态并恢复空闲提示。"""
@@ -412,27 +1587,49 @@ class XsgentApp(App[None]):
         if not self._busy:
             self._set_idle_hint()
 
-    def _end_busy(self) -> None:
-        self._busy = False
-        self._active_worker = None
-        self._exit_armed_at = None
-        self._set_prompt_prefix(busy=False)
-        try:
-            prompt = self.query_one("#prompt", PromptInput)
-        except NoMatches:
+    def _turn_finished(self, view: SessionView, *, keep_going: bool = True) -> None:
+        """一个回合（或斜杠命令）结束：更新状态，执行排队输入，刷新当前会话的界面。"""
+        _log.info(
+            "任务结束 session=%s 状态=%s 耗时%.2fs 后台=%s 剩余排队=%d",
+            view.session.id,
+            view.state,
+            time.monotonic() - (view.started_at or time.monotonic()),
+            view is not self._view,
+            len(view.queue),
+        )
+        if not keep_going:
+            self.exit()
             return
-        prompt.disabled = False
-        prompt.focus()
-        self._refresh_slash_menu()
+        background = view is not self._view
+        if background and view.state in ("done", "failed"):
+            view.unread = True
+            title = view.session.title or view.session.id[-8:]
+            verdict = "出错" if view.state == "failed" else "已完成"
+            self.notify(f"后台会话「{title}」{verdict}")
+        if view.queue and view.state != "cancelled":
+            self._start_input(view, view.queue.popleft())
+        elif view.asked and view.state == "done" and self._settings.suggest_next:
+            self._start_suggestions(view)
+        if not background:
+            self._exit_armed_at = None
+            self._set_prompt_prefix(busy=view.running)
+            with contextlib.suppress(NoMatches):
+                prompt = self.query_one("#prompt", PromptInput)
+                if not (
+                    self.query_one("#right").has_focus_within
+                    or self.query_one("#sessions").has_focus
+                    or self.query_one("#chat").has_focus_within
+                ):
+                    prompt.focus()
+            self._refresh_slash_menu()
+            self._refresh_hint()
+        self.refresh_sessions()
         self.refresh_activity()
         self.refresh_status()
-        self._set_idle_hint()
 
     # ---- 输入与快捷键 -----------------------------------------------------
 
     async def on_input_submitted(self, event: PromptInput.Submitted) -> None:
-        if self._busy:
-            return
         text = event.value.strip()
         if not text:
             return
@@ -440,16 +1637,50 @@ class XsgentApp(App[None]):
         prompt.value = ""
         prompt.remember(text)
         self._exit_armed_at = None
-        self._busy = True
-        prompt.disabled = True
-        self._set_prompt_prefix(busy=True)
         with contextlib.suppress(NoMatches):
             self.query_one(SlashMenu).hide()
-        self._set_hint("正在执行…  Ctrl+C 中断当前回合 · F1 快捷键")
-        if text.startswith("/"):
-            self._active_worker = self._run_slash(text)
-        else:
-            self._active_worker = self._run_turn(text)
+        view = self._view
+        _log.info(
+            "提交输入 session=%s %s %d字%s",
+            view.session.id,
+            "命令" if text.startswith("/") else "提问",
+            len(text),
+            f"（排队第{len(view.queue) + 1}条）" if view.running else "",
+        )
+        _log.debug("输入全文 session=%s：%s", view.session.id, text)
+        if view.running:
+            # 当前会话有回合在跑：排队，跑完自动执行（和 Claude Code 一样）
+            view.queue.append(text)
+            view.renderer.info(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
+            self.refresh_sessions()
+            return
+        self._start_input(view, text)
+
+    def _start_input(self, view: SessionView, text: str) -> None:
+        """在 view 的会话里开始执行一条输入（提问或斜杠命令），不阻塞界面。"""
+        _log.info(
+            "任务开始 session=%s %s 后台=%s 同时运行=%d",
+            view.session.id,
+            preview(text, 40),
+            view is not self._view,
+            sum(1 for item in self._views.values() if item.running) + 1,
+        )
+        view.state = "running"
+        view.started_at = time.monotonic()
+        view.asked = not text.startswith("/")
+        self._clear_suggestions(view)
+        view.worker = self.run_worker(
+            self._run_input(view, text),
+            name=f"turn:{view.session.id}",
+            group=f"turn:{view.session.id}",
+            exit_on_error=False,
+        )
+        if view is self._view:
+            self._set_prompt_prefix(busy=True)
+            self._set_running_hint()
+            self._refresh_slash_menu()
+        self.refresh_sessions()
+        self.refresh_status()
 
     def action_cycle_permission(self) -> None:
         """Shift+Tab：空闲时在 read-only 与 workspace-write 两档安全预设间切换。
@@ -457,7 +1688,7 @@ class XsgentApp(App[None]):
         不会通过快捷键意外切入 danger-full-access（后者需显式执行 /permission danger-full-access）；
         若当前处于 danger-full-access 或 custom，按 Shift+Tab 会安全收回到 workspace-write。
         """
-        if self._busy or isinstance(self.screen, (ApprovalScreen, HelpScreen)):
+        if self._busy or isinstance(self.screen, ModalScreen):
             return
         current = self._session.permission
         target = (
@@ -472,18 +1703,27 @@ class XsgentApp(App[None]):
         self._refresh_slash_menu()
 
     def action_show_help(self) -> None:
-        """F1：打开快捷键与斜杠命令速查弹窗。"""
-        if isinstance(self.screen, (ApprovalScreen, HelpScreen)):
+        """F12（可改键）：打开快捷键与斜杠命令速查弹窗；已打开时关闭。"""
+        if isinstance(self.screen, HelpScreen):
+            self.screen.dismiss()
             return
-        self.push_screen(HelpScreen())
+        if isinstance(self.screen, ModalScreen):
+            return
+        self.push_screen(HelpScreen(self._keys))
 
     def action_interrupt(self) -> None:
         """Ctrl+C：运行中取消回合；空闲有输入清空；空输入连按两次退出。"""
-        if self._busy:
-            if self._active_worker is not None:
-                self._active_worker.cancel()
+        view = self._view
+        if view.running:
+            dropped = len(view.queue)
+            _log.info("中断 session=%s 丢弃排队=%d", view.session.id, dropped)
+            view.queue.clear()  # 中断时一并丢弃排队输入，避免中断后又自动跑起来
+            if view.worker is not None:
+                view.worker.cancel()
+            if dropped:
+                self.notify(f"已中断，并丢弃 {dropped} 条排队输入")
             return
-        if isinstance(self.screen, HelpScreen):
+        if isinstance(self.screen, (HelpScreen, SettingsScreen, RenameScreen)):
             self.pop_screen()
             return
         try:
@@ -498,15 +1738,17 @@ class XsgentApp(App[None]):
             self._set_idle_hint()
             return
         now = time.monotonic()
-        if (
-            self._exit_armed_at is not None
-            and now - self._exit_armed_at <= _EXIT_CONFIRM_SECONDS
-        ):
+        if self._exit_armed_at is not None and now - self._exit_armed_at <= _EXIT_CONFIRM_SECONDS:
             self.exit()
             return
         self._exit_armed_at = now
+        running = sum(1 for item in self._views.values() if item.running)
+        warning = f"后台还有 {running} 个任务，" if running else ""
         self._set_hint(
-            Text("⚠ 再按一次 Ctrl+C 退出 · Ctrl+Q 或 /exit 退出", style="bold #d29922")
+            Text(
+                f"⚠ {warning}再按一次 Ctrl+C 退出 · Ctrl+Q 或 /exit 退出",
+                style="bold #d29922",
+            )
         )
         self.set_timer(_EXIT_CONFIRM_SECONDS, self._disarm_exit_confirm)
 
@@ -515,119 +1757,204 @@ class XsgentApp(App[None]):
 
     # ---- 回合与命令 -------------------------------------------------------
 
-    async def _execute_turn(self, question: str) -> None:
-        """跑一个 Agent 回合；busy 状态与收尾由调用方的 worker 负责。"""
-        renderer = self._renderer
+    async def _execute_turn(self, view: SessionView, question: str) -> None:
+        """在 view 的会话里跑一个 Agent 回合（渲染到它自己的对话区）。"""
+        renderer = view.renderer
         renderer.user(question)
         try:
             registry = build_default_registry(
-                self._root,
-                confine_to_root=confines_to_workspace(self._session.permission),
+                view.root,
+                confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider,
             )
             await _run_agent_turn(
                 self._settings,
                 question,
                 registry,
-                self._session,
+                view.session,
                 renderer,
-                responders=[self._respond],
+                responders=[partial(self._respond, view)],
+                extensions=self._extensions,
             )
         except LLMError as exc:
+            view.state = "failed"
             renderer.error(f"错误：{exc}")
         except AgentError as exc:
+            view.state = "failed"
             renderer.error(f"错误：{exc}")
         except asyncio.CancelledError:
             renderer.info(renderer.cancel_message(), style="#d29922")
             raise
 
-    @work(exclusive=True, group="turn")
-    async def _run_turn(self, question: str) -> None:
-        try:
-            await self._execute_turn(question)
-        finally:
-            await self._renderer.idle()
-            self._end_busy()
-
-    @work(exclusive=True, group="turn")
-    async def _run_slash(self, text: str) -> None:
+    async def _run_input(self, view: SessionView, text: str) -> None:
+        """worker 主体：执行一条输入，结束后收尾（排队的下一条由 _turn_finished 启动）。"""
         keep_going = True
-        previous_session = self._session
         try:
-            name, _, argument = text.partition(" ")
-            if name == "/goal":
-                # 与行模式一致：/goal 设置/恢复时返回要立即运行的提问文本
-                question = _handle_goal_command(
-                    argument.strip(),
-                    session=self._session,
-                    renderer=self._renderer,
-                    max_rounds=self._settings.goal_max_rounds,
-                )
-                self.refresh_status()
-                if question is not None:
-                    await self._execute_turn(question)
+            if text.startswith("/"):
+                keep_going = await self._execute_slash(view, text)
             else:
-                session, keep_going = await _handle_slash_command(
-                    text,
-                    settings=self._settings,
-                    session=self._session,
-                    store=self._store,
-                    root=self._root,
-                    renderer=self._renderer,
-                    provider=self._provider,
-                )
-                if session is not previous_session:
-                    self._session = session
-                    self._renderer.set_names(
-                        user_name=session.user_name, agent_name=session.agent_name
-                    )
-                    await self._renderer.idle()
-                    await self._reset_transcript_for_new_session()
+                await self._execute_turn(view, text)
+            if view.state == "running":
+                view.state = "done"
+        except asyncio.CancelledError:
+            view.state = "cancelled"
+            raise
+        except Exception as exc:  # 不能让一个会话的异常弄挂整个界面
+            view.state = "failed"
+            _log.exception("任务内部错误 session=%s", view.session.id)
+            view.renderer.error(f"内部错误：{exc!r}，详情见 ~/.xsgent/logs/xsgent.log")
         finally:
-            await self._renderer.idle()
-            if keep_going:
-                self._end_busy()
-            else:
-                self.exit()
+            await view.renderer.idle()
+            view.worker = None
+            self._turn_finished(view, keep_going=keep_going)
 
-    async def _reset_transcript_for_new_session(self) -> None:
-        """/clear 开启新会话后清屏并重新挂载欢迎卡片，保持界面整洁。"""
-        try:
-            transcript = self.query_one("#transcript", VerticalScroll)
-        except NoMatches:
+    async def _execute_slash(self, view: SessionView, text: str) -> bool:
+        """执行斜杠命令；返回 False 表示要退出程序。"""
+        previous_session = view.session
+        name, _, argument = text.partition(" ")
+        if name == "/goal":
+            # 与行模式一致：/goal 设置/恢复时返回要立即运行的提问文本
+            question = _handle_goal_command(
+                argument.strip(),
+                session=view.session,
+                renderer=view.renderer,
+                max_rounds=self._settings.goal_max_rounds,
+            )
+            self.refresh_status()
+            if question is not None:
+                await self._execute_turn(view, question)
+            return True
+        session, keep_going = await _handle_slash_command(
+            text,
+            settings=self._settings,
+            session=view.session,
+            store=self._store,
+            root=view.root,
+            renderer=view.renderer,
+            provider=self._provider,
+            extensions=self._extensions,
+        )
+        if session is not previous_session:
+            # /clear 等命令换了新会话：这个 view 改为承载新会话
+            self._views.pop(previous_session.id, None)
+            view.session = session
+            view.resumed = False
+            self._views[session.id] = view
+            view.renderer.set_names(user_name=session.user_name, agent_name=session.agent_name)
+            await view.renderer.idle()
+            if view is self._view:
+                self._resumed = False
+                await self._reset_transcript_for_new_session()
+        return keep_going
+
+    async def _reset_transcript_for_new_session(self, *, resumed: bool = False) -> None:
+        """切到新会话或 /clear 后清空当前会话的对话区，重新挂载欢迎卡片。"""
+        scroll = self._view.scroll
+        if scroll is None:
             return
-        await transcript.remove_children()
+        await scroll.remove_children()
         await self.mount_message(
             WelcomeBanner(
                 settings=self._settings,
                 session=self._session,
                 cwd=self._root,
                 sandbox_text=_sandbox_backend_text(self._provider),
-                resumed=False,
+                resumed=resumed,
             )
         )
-        await self.mount_message(
-            SystemLine(f"已开始新会话：{self._session.id}", kind="info")
-        )
+        if resumed:
+            await self._replay()
+            _print_permission_warning(
+                self._session.permission, self._renderer, self._provider, show_backend=False
+            )
+            return
+        await self.mount_message(SystemLine(f"已开始新会话：{self._session.id}", kind="info"))
+        await self._mount_system_prompt()
 
-    async def _respond(self, request: ApprovalRequest) -> ApprovalOutcome:
-        """审批应答者：弹模态框等结果；取消回合或直接关闭弹窗都按拒绝处理。"""
-        call = self._renderer.last_call
+    async def _mount_system_prompt(self) -> None:
+        """新会话开头挂一条折叠的系统提示词，点击展开看全文；拼装失败不影响会话。"""
+        try:
+            # 采集环境信息要跑 git：放到线程里，不卡界面
+            preview = await asyncio.to_thread(
+                system_prompt_preview,
+                self._settings,
+                self._session,
+                self._root,
+                self._provider,
+                self._extensions,
+                hint="；点击展开",
+            )
+        except Exception as exc:  # 预览只是展示，失败只记一条提示
+            _log.warning("系统提示词预览失败：%s", exc)
+            return
+        await self.mount_message(SystemLine(preview, kind="info"))
+
+    async def _respond(self, view: SessionView, request: ApprovalRequest) -> ApprovalOutcome:
+        """审批应答者：当前会话直接弹窗；后台会话先挂起，切到该会话时再弹。
+
+        取消回合或直接关闭弹窗都按拒绝处理（fail-closed）。
+        """
+        call = view.renderer.last_call
         change = (
-            write_file_change(call, self._root)
-            if request.tool_name == "write_file"
+            write_file_change(call, view.root)
+            if request.tool_name in ("write_file", "edit_file")
             else None
         )
-        screen = ApprovalScreen(request, call=call, change=change)
+        immediate = view is self._view and not isinstance(self.screen, ModalScreen)
+        _log.info(
+            "审批请求 session=%s 工具=%s 原因=%s %s",
+            view.session.id,
+            request.tool_name,
+            preview(request.display_reason or "", 80),
+            "立即弹窗" if immediate else "挂起，等用户切到该会话",
+        )
+        if immediate:
+            screen = ApprovalScreen(request, call=call, change=change)
+            try:
+                outcome = await self.push_screen_wait(screen)
+            except asyncio.CancelledError:
+                _log.info("审批取消（回合被中断）session=%s", view.session.id)
+                if screen is self.screen:
+                    self.pop_screen()
+                raise
+            result = outcome if isinstance(outcome, ApprovalOutcome) else ApprovalOutcome.REJECTED
+            _log.info("审批结果 session=%s %s", view.session.id, result.value)
+            return result
+        pending = _PendingApproval(
+            request, call, change, asyncio.get_running_loop().create_future()
+        )
+        view.approvals.append(pending)
+        if view is not self._view:
+            title = view.session.title or view.session.id[-8:]
+            self.notify(f"后台会话「{title}」等待审批：{request.tool_name}", severity="warning")
+        self.refresh_sessions()
         try:
-            outcome = await self.push_screen_wait(screen)
-        except asyncio.CancelledError:
-            if screen is self.screen:
-                self.pop_screen()
-            raise
-        if isinstance(outcome, ApprovalOutcome):
-            return outcome
-        return ApprovalOutcome.REJECTED
+            result = await pending.future
+            _log.info("审批结果 session=%s %s", view.session.id, result.value)
+            return result
+        finally:
+            if pending in view.approvals:
+                view.approvals.remove(pending)
+            self.refresh_sessions()
+
+    def _pump_approvals(self) -> None:
+        """当前会话有挂起的审批且没有别的弹窗时，弹出下一个审批框。"""
+        if isinstance(self.screen, ModalScreen):
+            return
+        pending = next((p for p in self._view.approvals if not p.future.done()), None)
+        if pending is None:
+            return
+
+        def done(outcome: ApprovalOutcome | None) -> None:
+            if not pending.future.done():
+                pending.future.set_result(
+                    outcome if isinstance(outcome, ApprovalOutcome) else ApprovalOutcome.REJECTED
+                )
+            self.call_after_refresh(self._pump_approvals)
+
+        self.push_screen(
+            ApprovalScreen(pending.request, call=pending.call, change=pending.change), done
+        )
 
     # ---- 会话恢复重放 -----------------------------------------------------
 
@@ -642,53 +1969,36 @@ class XsgentApp(App[None]):
                     f"只显示最近 {len(messages) - start} 条消息（共 {len(messages)} 条历史）。"
                 )
             )
-        replayed_calls: dict[str, tuple[ToolCall, ToolCallLine]] = {}
+        replayed_calls: dict[str, ToolResultBlock] = {}
         for message in messages[start:]:
             await self._replay_message(message, replayed_calls)
 
     async def _replay_message(
         self,
         message: ChatCompletionMessageParam,
-        replayed_calls: dict[str, tuple[ToolCall, ToolCallLine]],
+        replayed_calls: dict[str, ToolResultBlock],
     ) -> None:
-        data = cast(dict[str, Any], message)
-        role = data.get("role")
-        content = data.get("content")
-        text = content if isinstance(content, str) else ""
-        if role == "user":
-            if is_checkpoint_message(message):
-                await self.mount_message(SystemLine("（更早的对话已压缩为检查点摘要）"))
-            elif text:
-                await self.mount_message(UserMessage(self._session.user_name, text))
-        elif role == "assistant":
-            if text:
-                block = AssistantMessage(self._session.agent_name)
-                await self.mount_message(block)
-                await block.markdown.update(text)
-            for raw_call in data.get("tool_calls") or []:
-                if not isinstance(raw_call, dict):
-                    continue
-                function = raw_call.get("function")
-                if not isinstance(function, dict):
-                    continue
-                call = ToolCall(
-                    id=str(raw_call.get("id", "")),
-                    name=str(function.get("name", "")),
-                    arguments=str(function.get("arguments", "")),
-                )
-                line = ToolCallLine(call, status="done")
-                if call.id:
-                    replayed_calls[call.id] = (call, line)
-                await self.mount_message(line)
-        elif role == "tool":
-            call_id = str(data.get("tool_call_id", ""))
-            matched = replayed_calls.get(call_id)
-            matched_call: ToolCall | None = None
-            if matched is not None:
-                matched_call, line_widget = matched
-                line_widget.mark_finished(is_error=text.startswith("错误："))
-            await self.mount_message(
-                ToolResultBlock(
-                    text, matched_call, dark=self.current_theme.dark
-                )
+        for widget in transcript_widgets(
+            message,
+            replayed_calls,
+            user_name=self._session.user_name,
+            agent_name=self._session.agent_name,
+        ):
+            await self.mount_message(widget)
+
+    def on_subagent_panel_open(self, event: SubagentPanel.Open) -> None:
+        """点开子代理：弹窗回放它的内部调用，运行中实时追加。"""
+        event.stop()
+        session, child_id = self._session, event.child_id
+
+        def load() -> Session | None:
+            live = session.subagent_sessions.get(child_id)
+            if live is not None:
+                return live
+            return self._store.load(child_id)  # 恢复的历史会话：子会话在磁盘上
+
+        self.push_screen(
+            SubagentDetailScreen(
+                child_id, record=lambda: session.subagents.get(child_id), load=load
             )
+        )

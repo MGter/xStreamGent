@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio  # 同一轮的多个一次性子代理并发执行
 import json  # 解析模型给的原始参数以校验升权字段
-from collections.abc import Callable  # 回调函数的类型标注
+import logging  # 运行日志（见 xsgent/logs.py）
+import time  # 回合、模型请求与工具的耗时
+from collections.abc import Callable, Sequence  # 回调函数与提示词片段的类型标注
+from typing import TYPE_CHECKING
 
 # 消息和工具参数在 OpenAI SDK 里的类型
-from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 from pydantic import ValidationError  # 校验 subagent 参数
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
@@ -39,32 +41,53 @@ from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池�
     SubagentManager,
     subagent_tool_schema,
 )
+from xsgent.agent.todo import (  # 会话级任务清单
+    TODO_TOOL_NAME,
+    TodoWriteArgs,
+    render_todos,
+    todo_tool_schema,
+)
 from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参数限制
     MAX_JUSTIFICATION_CHARS,
     ToolError,
     ToolRegistry,
     truncate_output,
 )
-from xsgent.config import (  # 默认上下文预算、压缩保留量与子代理限制
+from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与子代理限制
     DEFAULT_COMPACT_KEEP_TOKENS,
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
+    DEFAULT_MAX_TURNS,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
 )
 from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
     AssistantTurn,
+    ReasoningDelta,
     TextDelta,
     TokenUsage,
     ToolCall,
     TurnComplete,
 )
+from xsgent.logs import get_logger, preview  # 运行日志
+from xsgent.persona import persona_prompt_note  # ~/.xsgent/SOUL.md 与 USER.md
+from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
+    environment_note,
+    project_instructions_note,
+)
 from xsgent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
 from xsgent.status import StatusPhase  # 任务活动阶段（展示派生状态）
 
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+
+_log = get_logger(__name__)
+
 # 文本增量回调：模型每输出一段文字就调用一次
 OnText = Callable[[str], None]
+# 推理模型思考过程的回调（只展示，不进入会话历史）
+OnReasoning = Callable[[str], None]
 # 工具调用开始时的回调（用于展示给用户）
 OnToolCall = Callable[[ToolCall], None]
 # 工具执行结束时的回调（用于展示结果）
@@ -79,6 +102,10 @@ OnStatus = Callable[[StatusPhase, str], None]
 
 def _ignore_text(text: str) -> None:
     """默认的文本回调：什么都不做。"""
+
+
+def _ignore_reasoning(text: str) -> None:
+    """默认的思考过程回调：什么都不做。"""
 
 
 def _ignore_tool_call(call: ToolCall) -> None:
@@ -146,6 +173,43 @@ class AgentError(RuntimeError):
     """Agent 循环无法继续时抛出的错误，例如达到最大轮数。"""
 
 
+# 卡死循环时补给模型的工具结果前缀（用于识别并停止回合）
+_STUCK_PREFIX = "错误：[repeat-stop] "
+# 同一 (工具, 参数) 连续出现第几次时提醒模型换思路 / 直接停止回合
+REPEAT_WARN_AT = 3
+REPEAT_STOP_AT = 5
+
+
+class RepeatGuard:
+    """检测模型在一个回合内用完全相同的参数反复调用同一个工具（典型的“卡死循环”）。"""
+
+    def __init__(self) -> None:
+        self._last: tuple[str, str] | None = None
+        self.count = 0
+
+    @staticmethod
+    def _signature(call: ToolCall) -> tuple[str, str]:
+        try:  # 参数按 JSON 规范化，键顺序/空白不同也算同一次调用
+            normalized = json.dumps(json.loads(call.arguments or "{}"), sort_keys=True)
+        except json.JSONDecodeError:
+            normalized = call.arguments
+        return call.name, normalized
+
+    def observe(self, call: ToolCall) -> int:
+        """记录一次调用，返回它是连续第几次出现。"""
+        signature = self._signature(call)
+        self.count = self.count + 1 if signature == self._last else 1
+        self._last = signature
+        return self.count
+
+    @staticmethod
+    def warning(call: ToolCall, count: int) -> str:
+        return (
+            f"\n\n[xsgent] 注意：你已连续 {count} 次用完全相同的参数调用 {call.name}，"
+            "结果不会改变。换一种方法，或停下来向用户说明遇到的问题。"
+        )
+
+
 def approval_denied_message(tool_name: str, outcome: ApprovalOutcome) -> str:
     """把非 allowed-once 的审批结果变成回传给模型的错误文本。"""
     if outcome is ApprovalOutcome.REJECTED:
@@ -169,7 +233,7 @@ class EscalationRequest:
         self.justification = justification
 
 
-ESCALATION_TOOLS = frozenset({"write_file", "run_command"})
+ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "run_command"})
 
 
 def parse_escalation(
@@ -194,19 +258,13 @@ def parse_escalation(
     if not has_mode and not has_reason:
         return None
     if has_mode != has_reason:
-        raise EscalationError(
-            "sandbox_permissions 和 justification 必须成对出现，工具没有执行。"
-        )
+        raise EscalationError("sandbox_permissions 和 justification 必须成对出现，工具没有执行。")
     if not isinstance(raw_mode, str):
-        raise EscalationError(
-            f"sandbox_permissions 不合法：{raw_mode!r}，工具没有执行。"
-        )
+        raise EscalationError(f"sandbox_permissions 不合法：{raw_mode!r}，工具没有执行。")
     try:
         target = SandboxMode(raw_mode)
     except ValueError as exc:
-        raise EscalationError(
-            f"sandbox_permissions 不合法：{raw_mode!r}，工具没有执行。"
-        ) from exc
+        raise EscalationError(f"sandbox_permissions 不合法：{raw_mode!r}，工具没有执行。") from exc
     if not isinstance(raw_reason, str):
         raise EscalationError("justification 必须是字符串，工具没有执行。")
     justification = raw_reason.strip()
@@ -219,6 +277,46 @@ def parse_escalation(
     if not is_wider_mode(target, current):
         return None  # 当前模式或更窄模式：no-op，不审批也不缩权
     return EscalationRequest(target, justification)
+
+
+def compose_system_prompt(
+    session: Session,
+    registry: ToolRegistry,
+    *,
+    extension_notes: Sequence[str] = (),
+    can_delegate: bool = False,
+    environment: str | None = None,
+) -> str:
+    """按会话当前状态拼出系统提示词。Agent 每轮用它，TUI / ``/prompt`` 预览也用它，保证一致。
+
+    environment 为 None 时现场采集一次环境信息（Agent 会在会话内缓存后传入）。
+    """
+    sandbox_backend = (
+        registry.provider.describe()
+        if registry.provider is not None
+        and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+        else None
+    )
+    goal = session.goal
+    goal_note = (
+        goal_prompt_note(goal, session.usage.total_tokens)
+        if goal is not None and goal.status is GoalStatus.ACTIVE
+        else None
+    )
+    return build_system_prompt(
+        session.permission,
+        agent_name=session.agent_name,
+        user_name=session.user_name,
+        sandbox_backend=sandbox_backend,
+        goal_note=goal_note,
+        subagent_note=SUBAGENT_SYSTEM_NOTE if can_delegate else None,
+        extension_notes=extension_notes,
+        persona_note=persona_prompt_note(),  # 每轮重读 SOUL.md / USER.md，改完即生效
+        project_note=project_instructions_note(registry.root),  # 每轮重读 AGENTS.md
+        environment_note=environment
+        if environment is not None
+        else environment_note(registry.root),
+    )
 
 
 def assistant_message(turn: AssistantTurn) -> ChatCompletionMessageParam:
@@ -260,7 +358,7 @@ class Agent:
         llm: LLM,  # 模型客户端（测试时可换成假对象）
         registry: ToolRegistry,  # 工具注册表
         approval_service: ApprovalService,  # 审批服务（按会话策略分发）
-        max_turns: int = 20,  # 最多调用模型多少轮，防止无限循环
+        max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算 Token）
         compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS,  # 压缩后保留的最近原文量
         auto_compact: bool = True,  # 接近预算时是否自动压缩历史
@@ -274,7 +372,9 @@ class Agent:
         model: str | None = None,  # 当前执行者使用的模型名（用于子代理继承/切换）
         llm_factory: Callable[[str], LLM] | None = None,  # 按模型名创建客户端的工厂
         model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
+        extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/MCP）追加的系统提示词片段
         on_text: OnText = _ignore_text,  # 流式文本回调
+        on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
         on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
         on_usage: OnUsage = _ignore_usage,  # Token 用量回调
@@ -304,24 +404,25 @@ class Agent:
         )
         self._agent_label = agent_label
         self._model = model
+        self._extra_prompt_notes = tuple(extra_prompt_notes)
         if model_pool is not None:
             self._model_pool: ModelPool | None = model_pool
             self._owns_model_pool = False
         elif llm_factory is not None:
-            self._model_pool = ModelPool(
-                llm_factory, default_model=model, default_llm=llm
-            )
+            self._model_pool = ModelPool(llm_factory, default_model=model, default_llm=llm)
             self._owns_model_pool = True
         else:
             self._model_pool = None
             self._owns_model_pool = False
         self._on_text = on_text
+        self._on_reasoning = on_reasoning
         self._on_tool_call = on_tool_call
         self._on_tool_result = on_tool_result
         self._on_usage = on_usage
         self._on_notice = on_notice
         self._on_status = on_status
         self._last_status: tuple[StatusPhase, str] | None = None
+        self._environment_note: str | None = None  # 首次回合时采集一次并缓存
 
     def _emit_status(self, phase: StatusPhase, detail: str = "") -> None:
         """发状态事件；相邻重复的（阶段, detail）不重复通知。"""
@@ -337,6 +438,40 @@ class Agent:
             await self._model_pool.aclose()
 
     async def run(self, session: Session, question: str) -> str:
+        """运行一个用户任务并记录日志（开始、结束、耗时、失败原因）。"""
+        started = time.monotonic()
+        _log.info(
+            "回合开始 session=%s agent=%s 输入%d字：%s",
+            session.id,
+            self._agent_label or "main",
+            len(question),
+            preview(question),
+        )
+        _log.debug("回合输入全文 session=%s：%s", session.id, question)
+        try:
+            text = await self._run(session, question)
+        except asyncio.CancelledError:
+            _log.info("回合取消 session=%s 耗时%.2fs", session.id, time.monotonic() - started)
+            raise
+        except Exception as exc:
+            _log.warning(
+                "回合失败 session=%s 耗时%.2fs：%s",
+                session.id,
+                time.monotonic() - started,
+                exc,
+                exc_info=not isinstance(exc, AgentError),
+            )
+            raise
+        _log.info(
+            "回合结束 session=%s 耗时%.2fs 回答%d字 累计tokens=%d",
+            session.id,
+            time.monotonic() - started,
+            len(text),
+            session.usage.total_tokens,
+        )
+        return text
+
+    async def _run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。
 
         如果会话里有 active 的 /goal 目标，每轮（一次完整的工具循环）结束后由独立
@@ -409,43 +544,29 @@ class Agent:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
-        sandbox_backend = (
-            self._registry.provider.describe()
-            if self._registry.provider is not None
-            and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-            else None
-        )
-        goal = session.goal
-        note = (
-            goal_prompt_note(goal, session.usage.total_tokens)
-            if goal is not None and goal.status is GoalStatus.ACTIVE
-            else None
-        )
-        subagent_note = (
-            SUBAGENT_SYSTEM_NOTE if self._subagents.can_delegate(session.depth) else None
-        )
-        system_prompt = build_system_prompt(
-            session.permission,
-            agent_name=session.agent_name,
-            user_name=session.user_name,
-            sandbox_backend=sandbox_backend,
-            goal_note=note,
-            subagent_note=subagent_note,
+        if self._environment_note is None:
+            self._environment_note = environment_note(self._registry.root)
+        system_prompt = compose_system_prompt(
+            session,
+            self._registry,
+            extension_notes=self._extra_prompt_notes,
+            can_delegate=self._subagents.can_delegate(session.depth),
+            environment=self._environment_note,
         )
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
 
         tools: list[ChatCompletionToolParam] = self._registry.schemas(  # 工具描述，发给模型
-            include_escalation=(
-                session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-            )
+            include_escalation=(session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS)
         )
+        tools.append(todo_tool_schema())
         if self._subagents.can_delegate(session.depth):
             tools.append(subagent_tool_schema())
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
+        repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
 
         self._approval.begin_turn()  # 本轮内才允许发起审批
         try:
@@ -456,9 +577,7 @@ class Agent:
                 if (
                     self._auto_compact
                     and not auto_compact_disabled
-                    and needs_auto_compaction(
-                        session, system_prompt, self._max_context_tokens
-                    )
+                    and needs_auto_compaction(session, system_prompt, self._max_context_tokens)
                 ):
                     self._emit_status(StatusPhase.COMPACTING, "")
                     try:
@@ -521,73 +640,198 @@ class Agent:
                     return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
 
                 calls = turn.tool_calls
-                if len(calls) > 1 and all(
-                    call.name == SUBAGENT_TOOL_NAME for call in calls
-                ):
-                    # 同一条回复里的多个一次性子代理并发执行；结果仍按原顺序回传
-                    async def _run_one(call: ToolCall) -> str:
-                        self._on_tool_call(call)
-                        result = await self._execute_tool(call, session)
-                        self._on_tool_result(call, result)
-                        return result
-
-                    results = await asyncio.gather(*(_run_one(call) for call in calls))
-                    for call, result in zip(calls, results, strict=True):
-                        tool_call_count += 1
-                        session.append_message(
-                            {"role": "tool", "tool_call_id": call.id, "content": result}
-                        )
-                else:
-                    # 按模型给出的顺序逐个执行工具（审批也在其中进行）
-                    for call in calls:
-                        self._on_tool_call(call)  # 先展示“要调用什么”
-                        result = await self._execute_tool(call, session)  # 审批 + 执行
-                        self._on_tool_result(call, result)  # 展示结果
-                        tool_call_count += 1
-                        # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-                        session.append_message(
-                            {"role": "tool", "tool_call_id": call.id, "content": result}
-                        )
+                tool_call_count += len(calls)
+                results = await self._run_tool_batch(calls, session, repeats)
+                for call, result in zip(calls, results, strict=True):
+                    # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
+                    session.append_message(
+                        {"role": "tool", "tool_call_id": call.id, "content": result}
+                    )
+                stuck = next(
+                    (
+                        call
+                        for call, result in zip(calls, results, strict=True)
+                        if result.startswith(_STUCK_PREFIX)
+                    ),
+                    None,
+                )
+                if stuck is not None:
+                    raise AgentError(
+                        f"模型用相同参数连续 {REPEAT_STOP_AT} 次调用 {stuck.name}，"
+                        "疑似卡在循环里，已停止本回合。可以补充信息后继续。"
+                    )
                 # 工具批次结束，下一轮模型请求前回到“思考中”
                 self._emit_status(StatusPhase.THINKING, "")
 
             # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
-            raise AgentError(f"已达到最大轮数 {self._max_turns}，停止执行。")
+            raise AgentError(
+                f"已达到单回合最大模型请求次数 {self._max_turns}，停止执行；"
+                "发一条消息（例如“继续”）即可接着做，或在配置里调大 max_turns。"
+            )
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
+
+    def _parallel_safe(self, call: ToolCall) -> bool:
+        """只读工具与一次性子代理可以和相邻的同类调用并发执行。"""
+        if call.name == SUBAGENT_TOOL_NAME:
+            return True
+        tool = self._registry.get(call.name)
+        return tool is not None and tool.read_only
+
+    async def _run_tool_batch(
+        self, calls: list[ToolCall], session: Session, repeats: RepeatGuard
+    ) -> list[str]:
+        """执行同一条回复里的工具调用，按原顺序返回结果。
+
+        相邻的只读调用（read_file / grep / outline / calculate …）和子代理并发执行，
+        其余调用（写文件、命令、MCP、todo）按顺序逐个执行（审批也在其中进行）。
+        """
+        counts = [repeats.observe(call) for call in calls]
+        stuck_from = next(
+            (index for index, count in enumerate(counts) if count >= REPEAT_STOP_AT), len(calls)
+        )
+
+        async def run_one(index: int) -> str:
+            call = calls[index]
+            self._on_tool_call(call)  # 先展示“要调用什么”
+            if index >= stuck_from:
+                # 卡死循环：不再执行，但仍要给每个调用补上结果，保持消息成对
+                result = (
+                    f"{_STUCK_PREFIX}{call.name} 已用相同参数连续调用 {counts[index]} 次，"
+                    "xsgent 停止了本回合。"
+                )
+            else:
+                result = await self._execute_tool(call, session)  # 审批 + 执行
+                if counts[index] >= REPEAT_WARN_AT:
+                    result += RepeatGuard.warning(call, counts[index])
+            self._on_tool_result(call, result)  # 展示结果
+            return result
+
+        results: list[str] = []
+        index = 0
+        while index < len(calls):
+            end = index + 1
+            if self._parallel_safe(calls[index]):
+                while end < len(calls) and self._parallel_safe(calls[end]):
+                    end += 1
+            if end - index > 1:
+                results.extend(await asyncio.gather(*(run_one(i) for i in range(index, end))))
+            else:
+                results.append(await run_one(index))
+            index = end
+        return results
 
     async def _collect_turn(
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam],
     ) -> tuple[AssistantTurn, TokenUsage | None]:
+        """请求一轮模型回复并记录：消息数、首字延迟、总耗时、用量、工具调用。"""
+        started = time.monotonic()
+        _log.info("模型请求 消息%d条 工具%d个", len(messages), len(tools))
+        try:
+            turn, usage = await self._collect_turn_inner(messages, tools)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _log.warning("模型请求失败 耗时%.2fs：%s", time.monotonic() - started, exc)
+            raise
+        _log.info(
+            "模型回复 耗时%.2fs 文本%d字 工具调用%s tokens=%s",
+            time.monotonic() - started,
+            len(turn.content),
+            [call.name for call in turn.tool_calls] or "无",
+            usage.total_tokens if usage is not None else "未知",
+        )
+        return turn, usage
+
+    async def _collect_turn_inner(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam],
+    ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
+        started = time.monotonic()
         complete: TurnComplete | None = None  # 保存最终事件
         responded = False  # 本轮首个可见文本到达时切到“生成中”
         # stream_turn 产出两种事件：文本增量、轮次完成
         async for event in self._llm.stream_turn(messages, tools=tools):
             if isinstance(event, TextDelta):  # 文本增量
                 if not responded:
+                    _log.debug("模型首字延迟 %.2fs", time.monotonic() - started)
                     responded = True
                     self._emit_status(StatusPhase.RESPONDING, "")
                 self._on_text(event.text)  # 交给回调立即打印
+            elif isinstance(event, ReasoningDelta):  # 推理模型的思考过程（不回传模型）
+                self._on_reasoning(event.text)
             elif isinstance(event, TurnComplete):  # 这一轮结束
                 complete = event
+                if event.turn.reasoning:
+                    _log.debug(
+                        "模型思考过程 %d 字：%s",
+                        len(event.turn.reasoning),
+                        preview(event.turn.reasoning, 200),
+                    )
         if complete is None:  # 正常不应发生：流结束却没有完整结果
             raise AgentError("模型响应意外结束：没有收到完整结果")
         return complete.turn, complete.usage
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
+        """执行工具并记录：名称、参数大小、耗时、结果大小与是否出错。"""
+        started = time.monotonic()
+        _log.info("工具开始 session=%s %s 参数%d字节", session.id, call.name, len(call.arguments))
+        _log.debug("工具参数 %s：%s", call.name, call.arguments)
+        try:
+            result = await self._execute_tool_inner(call, session)
+        except asyncio.CancelledError:
+            _log.info("工具取消 %s 耗时%.2fs", call.name, time.monotonic() - started)
+            raise
+        level = logging.WARNING if result.startswith("错误") else logging.INFO
+        _log.log(
+            level,
+            "工具结束 session=%s %s 耗时%.2fs 结果%d字%s",
+            session.id,
+            call.name,
+            time.monotonic() - started,
+            len(result),
+            f"：{preview(result, 120)}" if level == logging.WARNING else "",
+        )
+        return result
+
+    async def _execute_tool_inner(self, call: ToolCall, session: Session) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
         self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
         permission = session.permission
         mode = permission.sandbox
         if call.name == SUBAGENT_TOOL_NAME:
             return await self._run_subagent(call, session)
+        if call.name == TODO_TOOL_NAME:
+            return self._write_todos(call, session)
         try:
             escalation = parse_escalation(call.name, call.arguments, mode)
         except EscalationError as exc:
             return f"错误：{exc}"
+
+        tool = self._registry.get(call.name)
+        if (
+            tool is not None
+            and tool.requires_approval
+            and mode is not SandboxMode.DANGER_FULL_ACCESS
+        ):
+            # 外部工具（MCP）不经过本地沙箱：非 danger 模式下每次调用都要用户放行
+            request = self._approval.create_request(
+                session_id=session.id,
+                tool_name=call.name,
+                call_id=call.id,
+                reason=tool.approval_reason,
+                display_reason=tool.approval_reason,
+                agent=self._agent_label,
+            )
+            self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            outcome = await self._approval.request(request)
+            if outcome is not ApprovalOutcome.ALLOWED_ONCE:
+                return approval_denied_message(call.name, outcome)
+            self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
 
         if escalation is not None:
             # 只有 allowed-once 才把策略临时放宽到目标模式
@@ -613,13 +857,21 @@ class Agent:
                 workspace_root=self._registry.root,
                 session_id=session.id,
             )
-            return await self._registry.execute(
-                call.name, call.arguments, policy=policy
-            )
+            return await self._registry.execute(call.name, call.arguments, policy=policy)
         except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
             return f"错误：{exc}"
         except Exception as exc:  # 工具实现里的意外 bug 也不能让整个 Agent 崩掉
+            _log.exception("工具 %s 执行时出现异常", call.name)
             return f"错误：工具执行时出现异常（{type(exc).__name__}）：{exc}"
+
+    def _write_todos(self, call: ToolCall, session: Session) -> str:
+        """todo_write：校验并整表覆盖会话任务清单，返回渲染后的清单。"""
+        try:
+            args = TodoWriteArgs.model_validate_json(call.arguments or "{}")
+        except ValidationError as exc:
+            return f"错误：todo_write 的参数不合法：{exc}"
+        session.set_todos(args.todos)
+        return render_todos(args.todos)
 
     async def _run_subagent(self, call: ToolCall, session: Session) -> str:
         """执行一次一次性子代理调用：独立子会话，只把最终回答回传给父级。"""
@@ -671,6 +923,7 @@ class Agent:
             # 显式参数或父会话覆盖会写进子会话日志，之后继续与该子会话聊天仍用它
             if inherited_model is not None:
                 child.set_model(inherited_model)
+            session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
             session.record_subagent_started(
                 child_id=child.id,
                 label=label,
@@ -679,12 +932,26 @@ class Agent:
             )
             # 子代理复用同一个工具注册表、容量池和模型客户端池，但有自己的会话与审批窗口；
             # 权限沿用父会话当前状态（只相同、不更宽），审批请求带来源标签冒泡到父级。
+            progress = session.subagents[child.id]
+
             def child_status(phase: StatusPhase, detail: str) -> None:
                 """子代理内部阶段不覆盖父级；只有审批等待需要暂停父级状态行。"""
+                progress.update(phase=phase, detail=detail)
                 if phase is StatusPhase.AWAITING_APPROVAL:
                     self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
                 else:
                     self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
+
+            def child_text(chunk: str) -> None:
+                """子代理逐字文本只记进内存记录，供 TUI 详情窗实时显示。
+
+                stream=(生成时子会话消息数, 累计文本)：消息数变了说明上一条回复已落入
+                子会话，新的增量属于下一条回复，从头累计。
+                """
+                base = len(child.messages) if child is not None else 0
+                current = progress.get("stream")
+                text = current[1] if isinstance(current, tuple) and current[0] == base else ""
+                progress["stream"] = (base, text + chunk)
 
             child_agent = Agent(
                 llm=child_llm,
@@ -700,8 +967,10 @@ class Agent:
                 agent_label=label,
                 model=child_model,
                 model_pool=self._model_pool,
+                extra_prompt_notes=self._extra_prompt_notes,
                 on_notice=lambda message: self._on_notice(f"[{label}] {message}"),
                 on_status=child_status,
+                on_text=child_text,
             )
             try:
                 async with asyncio.timeout(self._subagents.timeout_seconds):

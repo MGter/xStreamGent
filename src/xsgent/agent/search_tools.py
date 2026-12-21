@@ -1,0 +1,296 @@
+"""只读搜索工具：grep（内容搜索）与 glob（按文件名模式查找）。
+
+两者都不经过 shell，也不需要沙箱：只读、路径受工作区 fence 约束（danger 模式除外）。
+有 ripgrep（``rg``）时用它（尊重 .gitignore，速度快）；没有时退回纯 Python 实现，
+跳过常见的依赖/缓存目录与二进制文件。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fnmatch
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from xsgent.agent.tools import (
+    MAX_LINE_CHARS,
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolRegistry,
+    truncate_output,
+)
+
+# Python 回退实现里不进入的目录
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".hypothesis",
+        "dist",
+        "build",
+        "target",
+    }
+)
+MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024  # 回退实现跳过超过 2 MiB 的文件
+SEARCH_TIMEOUT_SECONDS = 30.0
+MAX_GLOB_RESULTS = 500
+DEFAULT_HEAD_LIMIT = 200
+
+OutputMode = Literal["files", "content", "count"]
+
+
+class GrepArgs(BaseModel):
+    """按正则表达式搜索文件内容。"""
+
+    pattern: str = Field(description="正则表达式（ripgrep / Python re 语法）")
+    path: str = Field(default=".", description="搜索的文件或目录，相对工作目录；默认整个工作区")
+    glob: str | None = Field(
+        default=None, description="只搜索匹配该模式的文件，例如 '*.py' 或 'src/**/*.ts'"
+    )
+    ignore_case: bool = Field(default=False, description="是否忽略大小写")
+    output_mode: OutputMode = Field(
+        default="files",
+        description="files=只列出匹配的文件；content=列出匹配行（带行号）；count=每个文件的匹配数",
+    )
+    context: int = Field(default=0, ge=0, le=10, description="content 模式下每个匹配前后附带的行数")
+    head_limit: int = Field(
+        default=DEFAULT_HEAD_LIMIT, ge=1, le=2000, description="最多返回多少行结果"
+    )
+
+
+class GlobArgs(BaseModel):
+    """按文件名模式查找文件。"""
+
+    pattern: str = Field(description="glob 模式，例如 '**/*.py'、'src/*.toml'")
+    path: str = Field(default=".", description="从哪个目录开始找，相对工作目录；默认工作区根")
+
+
+def _ripgrep() -> str | None:
+    """rg 可执行文件路径；测试里可替换成返回 None 以走 Python 回退。"""
+    return shutil.which("rg")
+
+
+def _relative_arg(path: Path, context: ToolContext) -> str | None:
+    """传给 rg 的路径参数：工作区根返回 None（rg 默认搜索 cwd，输出更短）。"""
+    if path == context.root:
+        return None
+    return context.display_path(path).as_posix()
+
+
+def _limit_lines(lines: list[str], head_limit: int) -> str:
+    if len(lines) > head_limit:
+        omitted = len(lines) - head_limit
+        lines = [
+            *lines[:head_limit],
+            f"...[还有 {omitted} 行结果未显示；缩小范围或调大 head_limit]",
+        ]
+    return truncate_output("\n".join(lines))
+
+
+async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=SEARCH_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise ToolError(f"搜索超时（{SEARCH_TIMEOUT_SECONDS:g} 秒），请缩小搜索范围") from exc
+    code = proc.returncode if proc.returncode is not None else 2
+    return code, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+
+
+async def _grep_rg(rg: str, args: GrepArgs, target: Path, context: ToolContext) -> list[str]:
+    # --no-require-git：不在 git 仓库里也尊重 .gitignore
+    argv = [rg, "--no-config", "--color=never", "--no-heading", "--no-require-git"]
+    if args.ignore_case:
+        argv.append("-i")
+    if args.glob:
+        argv += ["--glob", args.glob]
+    if args.output_mode == "files":
+        argv.append("--files-with-matches")
+    elif args.output_mode == "count":
+        argv.append("--count")
+    else:
+        argv += ["--line-number", f"--max-columns={MAX_LINE_CHARS}"]
+        if args.context:
+            argv += ["-C", str(args.context)]
+    argv += ["-e", args.pattern]
+    rel = _relative_arg(target, context)
+    if rel is not None:
+        argv += ["--", rel]
+    code, out, err = await _run_rg(argv, context.root)
+    if code == 1:
+        return []
+    if code != 0:
+        raise ToolError(f"搜索失败：{err.strip() or f'rg 退出码 {code}'}")
+    lines = out.splitlines()
+    if args.output_mode == "files":
+        lines.sort()
+    return lines
+
+
+def _iter_files(base: Path) -> list[Path]:
+    """遍历目录下的普通文件，跳过 SKIP_DIRS 与隐藏目录。"""
+    if base.is_file():
+        return [base]
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        for name in sorted(filenames):
+            found.append(Path(dirpath) / name)
+    return found
+
+
+def _path_match(rel_posix: str, pattern: str) -> bool:
+    """按相对路径匹配 glob：* 和 ? 不跨目录，** 可跨任意层目录。"""
+    regex = re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
+    regex = regex.replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+    return re.fullmatch(regex, rel_posix) is not None
+
+
+def _glob_match(rel_posix: str, pattern: str) -> bool:
+    """rg --glob 语义：不含 / 时只比文件名，含 / 时比相对路径。"""
+    if "/" not in pattern:
+        return fnmatch.fnmatch(rel_posix.rsplit("/", 1)[-1], pattern)
+    return _path_match(rel_posix, pattern)
+
+
+def _grep_python(args: GrepArgs, target: Path, context: ToolContext) -> list[str]:
+    try:
+        regex = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
+    except re.error as exc:
+        raise ToolError(f"正则表达式不合法：{exc}") from exc
+    results: list[str] = []
+    for file in _iter_files(target):
+        shown = context.display_path(file).as_posix()
+        if args.glob and not _glob_match(shown, args.glob):
+            continue
+        try:
+            if file.stat().st_size > MAX_SCAN_FILE_BYTES:
+                continue
+            data = file.read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:  # 二进制文件
+            continue
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        hits = [index for index, line in enumerate(lines) if regex.search(line)]
+        if not hits:
+            continue
+        if args.output_mode == "files":
+            results.append(shown)
+        elif args.output_mode == "count":
+            results.append(f"{shown}:{len(hits)}")
+        else:
+            wanted: set[int] = set()
+            for index in hits:
+                wanted.update(
+                    range(max(0, index - args.context), min(len(lines), index + args.context + 1))
+                )
+            previous = -2
+            hit_set = set(hits)
+            for index in sorted(wanted):
+                if args.context and previous >= 0 and index != previous + 1:
+                    results.append("--")
+                sep = ":" if index in hit_set else "-"
+                results.append(f"{shown}{sep}{index + 1}{sep}{lines[index][:MAX_LINE_CHARS]}")
+                previous = index
+    return results
+
+
+async def _grep(args: GrepArgs, context: ToolContext) -> str:
+    target = context.resolve_path(args.path)
+    if not target.exists():
+        raise ToolError(f"路径不存在：{args.path}")
+    rg = _ripgrep()
+    if rg is not None:
+        lines = await _grep_rg(rg, args, target, context)
+    else:
+        lines = await asyncio.to_thread(_grep_python, args, target, context)
+    if not lines:
+        return "没有匹配。"
+    return _limit_lines(lines, args.head_limit)
+
+
+def _glob_python(pattern: str, base: Path, context: ToolContext) -> list[Path]:
+    matches: list[Path] = []
+    for file in _iter_files(base):
+        rel = file.relative_to(base).as_posix()
+        if _path_match(rel, pattern):
+            matches.append(file)
+    return matches
+
+
+async def _glob(args: GlobArgs, context: ToolContext) -> str:
+    base = context.resolve_path(args.path)
+    if not base.is_dir():
+        raise ToolError(f"不是目录：{args.path}")
+    matches = await asyncio.to_thread(_glob_python, args.pattern, base, context)
+    if not matches:
+        return "没有匹配的文件。"
+
+    def mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    matches.sort(key=mtime, reverse=True)  # 最近修改的排前面
+    lines = [context.display_path(path).as_posix() for path in matches[:MAX_GLOB_RESULTS]]
+    if len(matches) > MAX_GLOB_RESULTS:
+        lines.append(f"...[共 {len(matches)} 个文件，只显示最近修改的 {MAX_GLOB_RESULTS} 个]")
+    return "\n".join(lines)
+
+
+def register_search_tools(registry: ToolRegistry) -> None:
+    """把 grep / glob 注册进工具表。"""
+    registry.register(
+        Tool(
+            name="grep",
+            description=(
+                "按正则搜索文件内容（有 ripgrep 时用 rg，尊重 .gitignore）。"
+                "output_mode=files 列出文件（默认），"
+                "content 列出 '路径:行号:内容'，count 统计次数。"
+                "搜索代码时优先用它而不是 run_command 里的 grep/find。只读，不需要审批。"
+            ),
+            args_model=GrepArgs,
+            handler=_grep,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="glob",
+            description=(
+                "按 glob 模式查找文件（例如 '**/*.py'），按修改时间从新到旧列出相对路径，"
+                f"最多 {MAX_GLOB_RESULTS} 个；跳过 .git、node_modules、.venv 等目录。"
+                "只读，不需要审批。"
+            ),
+            args_model=GlobArgs,
+            handler=_glob,
+            read_only=True,
+        )
+    )

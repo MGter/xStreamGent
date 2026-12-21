@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os  # 判断平台以说明 shell 方言
+from collections.abc import Sequence  # 扩展提示词片段
 
 from xsgent.agent.permissions import PermissionState, SandboxMode  # 权限状态
 from xsgent.agent.sandbox_linux import SandboxBackend  # 后端展示信息
@@ -11,15 +12,53 @@ from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME  # 默认显示�
 # 作为 messages 中第一条（role=system）发送，用来约定模型的身份、能力和行事规则。
 # 具体权限随会话状态变化，放在下面的 permission_note 里。
 SYSTEM_PROMPT = (
-    "You are {agent_name}, a command-line coding agent. "
-    "The user's display name is {user_name}. "
-    "You can call tools to read files, write files, and run shell commands. "
-    "Inspect files with tools before changing them; never invent file contents you have not read. "
-    "Prefer small, targeted changes. "
-    "If the user denies a call or a tool returns an error, do not retry blindly; "
-    "explain the problem or choose another approach. "
-    "Paths passed to file tools are relative to the workspace root unless stated otherwise. "
-    "When the task is complete, reply with a concise summary in the language the user uses."
+    "You are {agent_name}, a command-line coding agent working in the user's workspace. "
+    "The user's display name is {user_name}.\n"
+    "\n"
+    "# How to work\n"
+    "- Understand before changing: inspect the relevant files and code with tools first; "
+    "never invent file contents, APIs, or command output you have not seen.\n"
+    "- Prefer small, targeted changes that follow the existing style and conventions of the "
+    "codebase. Do not refactor or reformat unrelated code.\n"
+    "- For tasks with three or more steps, keep a plan with todo_write and update it as you go.\n"
+    "- After changing code, verify it: run the relevant tests, type checks or the program "
+    "itself when that is feasible, and report honestly what passed, failed, or was not run.\n"
+    "- If the user denies a call or a tool returns an error, do not retry blindly; "
+    "explain the problem or choose another approach. Do not repeat an identical failing call.\n"
+    "- Ask the user when a requirement is genuinely ambiguous or a choice is theirs to make; "
+    "otherwise pick a sensible default and say which one you chose.\n"
+    "- git is the source of truth for versions, history and recovery. To learn how code got "
+    "to its current state, read the history with git (git log, git show, git blame, git diff) "
+    "instead of guessing. Check git status before larger changes so they can be reviewed and "
+    "reverted with git.\n"
+    "- Never commit, push, delete branches, rewrite history (reset --hard, rebase, force push) "
+    "or run other hard-to-reverse operations unless the user asked for them.\n"
+    "\n"
+    "# Tools\n"
+    "- read_file returns numbered lines (number + tab + text); the numbers are not part of the "
+    "file. Use offset/limit to page through large files.\n"
+    "- To modify an existing file, use edit_file with an exact, unique old_string; use "
+    "write_file only to create new files or to rewrite a file completely. A file must be read "
+    "before it is edited or overwritten.\n"
+    "- Use grep to search file contents and glob to find files by name instead of running "
+    "grep/find/ls through run_command.\n"
+    "- To locate code by function, class, method, HTML element or CSS rule, prefer outline "
+    "(file structure with line ranges), read_symbol (one symbol's full source) and "
+    "find_symbol (where a symbol is defined) over grep plus guessing line ranges. They cover "
+    "Python always, C/C++ and HTML/CSS when their optional parsers are installed; otherwise "
+    "fall back to grep + read_file.\n"
+    "- Never do non-trivial arithmetic, unit or base conversions, or date/time differences "
+    "in your head: use calculate (exact=true for decimal-sensitive values). For anything "
+    "longer than one expression, write a short Python script and run it with run_command. "
+    "The date and time in the Environment section are from session start; call calculate "
+    "with now() when the exact current time matters.\n"
+    "- Independent read-only lookups can be issued together in one reply.\n"
+    "- Paths passed to file tools are relative to the workspace root unless stated otherwise.\n"
+    "\n"
+    "# Answering\n"
+    "Be concise and direct. When the task is complete, reply with a short summary of what "
+    "changed and how it was verified, in the language the user uses. Reference code as "
+    "path:line."
 )
 
 
@@ -77,8 +116,7 @@ def _shell_note() -> str:
     """告诉模型 run_command 实际用哪种 shell 方言。"""
     if os.name == "nt":
         return (
-            " Shell: run_command executes commands via cmd.exe /c on Windows; "
-            "use cmd.exe syntax."
+            " Shell: run_command executes commands via cmd.exe /c on Windows; use cmd.exe syntax."
         )
     return " Shell: run_command executes commands via bash -c on POSIX."
 
@@ -91,12 +129,28 @@ def build_system_prompt(
     sandbox_backend: SandboxBackend | None = None,
     goal_note: str | None = None,
     subagent_note: str | None = None,
+    extension_notes: Sequence[str] = (),
+    persona_note: str | None = None,
+    project_note: str | None = None,
+    environment_note: str | None = None,
 ) -> str:
-    """拼接基础提示词（含双方名称）、权限状态说明与可选的目标/子代理说明。"""
-    base = SYSTEM_PROMPT.format(agent_name=agent_name, user_name=user_name)
-    prompt = f"{base}\n{_permission_note(state, sandbox_backend)}"
-    if goal_note:
-        prompt += goal_note
+    """按“稳定 → 易变”的顺序拼接系统提示词，让前缀尽量在多轮之间保持不变（利于提示词缓存）。
+
+    基础规范 → 项目指令 → 人设 → 扩展说明 → 子代理说明 → 环境信息 → 权限状态 → 目标。
+    """
+    prompt = SYSTEM_PROMPT.format(agent_name=agent_name, user_name=user_name)
+    if project_note:
+        prompt += project_note
+    if persona_note:
+        prompt += persona_note
+    notes = [note.strip() for note in extension_notes if note and note.strip()]
+    if notes:
+        prompt += "\n\n# Extensions\n" + "\n\n".join(notes)
     if subagent_note:
         prompt += subagent_note
+    if environment_note:
+        prompt += environment_note
+    prompt += f"\n\n# Permissions\n{_permission_note(state, sandbox_backend)}"
+    if goal_note:
+        prompt += goal_note
     return prompt

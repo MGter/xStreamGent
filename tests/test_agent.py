@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio  # 并发测试
 import copy  # 深拷贝，保存请求时的消息快照
 import json  # 构造工具参数
 from collections.abc import AsyncIterator  # 假 LLM 的返回类型
@@ -9,6 +10,7 @@ from pathlib import Path  # 临时工作目录类型
 from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 import pytest  # 测试框架
+from pydantic import BaseModel  # 测试工具参数
 
 from xsgent.agent.approval import (
     ApprovalOutcome,
@@ -162,10 +164,22 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "tool_call_id": "c1",
         "content": "已写入 a.txt（2 字符）",
     }
-    # 每次请求都把三个内置工具 + 一次性 subagent 的 Schema 一起发给模型
-    assert len(scripted.requests[0]["tools"]) == 4
+    # 每次请求都把内置工具 + todo_write + 一次性 subagent 的 Schema 一起发给模型
     tool_names = [tool["function"]["name"] for tool in scripted.requests[0]["tools"]]
-    assert tool_names == ["read_file", "write_file", "run_command", "subagent"]
+    assert tool_names == [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "grep",
+        "glob",
+        "outline",
+        "read_symbol",
+        "find_symbol",
+        "calculate",
+        "todo_write",
+        "subagent",
+    ]
 
 
 async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> None:
@@ -233,9 +247,7 @@ async def test_multiple_tool_calls_in_one_turn(tmp_path: Path) -> None:
         name="write_file",
         arguments=json.dumps({"path": "two.txt", "content": "2"}),
     )
-    scripted = ScriptedLLM(
-        [_turn(tool_calls=[call1, call2]), _turn(text="两个都写了。")]
-    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call1, call2]), _turn(text="两个都写了。")])
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
 
@@ -287,7 +299,7 @@ async def test_max_turns_raises_agent_error(tmp_path: Path) -> None:
         max_turns=2,
     )
 
-    with pytest.raises(AgentError, match="最大轮数 2"):
+    with pytest.raises(AgentError, match="最大模型请求次数 2"):
         await agent.run(session, "一直读文件")
     assert len(scripted.requests) == 2  # 只请求了两次，没有无限循环
 
@@ -297,9 +309,7 @@ async def test_unexpected_tool_exception_is_returned_to_model(
 ) -> None:
     """工具实现里的意外异常也会变成错误文本，而不是让循环崩掉。"""
 
-    async def broken_execute(
-        self: Any, name: str, arguments: str, *, policy: Any = None
-    ) -> str:
+    async def broken_execute(self: Any, name: str, arguments: str, *, policy: Any = None) -> str:
         raise RuntimeError("boom")
 
     # monkeypatch 临时替换注册表的 execute 方法
@@ -363,7 +373,7 @@ async def test_read_only_allows_read_file(tmp_path: Path) -> None:
     answer = await agent.run(session, "读文件")
 
     assert answer == "读到了 hi。"
-    assert scripted.requests[1]["messages"][-1]["content"] == "hi"
+    assert scripted.requests[1]["messages"][-1]["content"] == "     1\thi"
 
 
 async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
@@ -633,9 +643,7 @@ async def test_read_only_escalation_to_workspace_write(tmp_path: Path) -> None:
     await agent.run(session, "写文件")
 
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
-    assert [request.requested_mode for request in approvals] == [
-        SandboxMode.WORKSPACE_WRITE
-    ]
+    assert [request.requested_mode for request in approvals] == [SandboxMode.WORKSPACE_WRITE]
 
 
 async def test_invalid_escalation_pair_is_rejected_without_approval(
@@ -715,8 +723,7 @@ async def test_escalation_fields_follow_sandbox_mode_in_schema(tmp_path: Path) -
         await agent.run(session, "hi")
         tools = cast(list[dict[str, Any]], scripted.requests[0]["tools"])
         properties = {
-            tool["function"]["name"]: tool["function"]["parameters"]["properties"]
-            for tool in tools
+            tool["function"]["name"]: tool["function"]["parameters"]["properties"] for tool in tools
         }
         schema_dumps.append(json.dumps(properties))
 
@@ -792,3 +799,90 @@ async def test_status_events_include_approval_wait(tmp_path: Path) -> None:
         (StatusPhase.THINKING, ""),
         (StatusPhase.RESPONDING, ""),
     ]
+
+
+async def test_repeated_identical_calls_warn_then_stop(tmp_path: Path) -> None:
+    """同一 (工具, 参数) 连续第 3 次带警告，第 5 次不再执行并停止回合。"""
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+
+    def call(index: int, arguments: str) -> ToolCall:
+        return ToolCall(id=f"c{index}", name="read_file", arguments=arguments)
+
+    # 参数键顺序/空白不同也算同一次调用
+    variants = ['{"path": "a.txt"}', '{ "path":"a.txt" }']
+    scripted = ScriptedLLM([_turn(tool_calls=[call(i, variants[i % 2])]) for i in range(1, 6)])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+    )
+
+    with pytest.raises(AgentError, match="连续 5 次调用 read_file"):
+        await agent.run(session, "一直读")
+
+    results = [str(m["content"]) for m in session.messages if m["role"] == "tool"]
+    assert len(results) == 5
+    assert "连续" not in results[1]
+    assert "连续 3 次" in results[2] and results[2].startswith("     1\tx")
+    assert results[4].startswith("错误：[repeat-stop] read_file 已用相同参数连续调用 5 次")
+
+
+async def test_repeat_counter_resets_on_different_call(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "b.txt").write_text("y", encoding="utf-8")
+    a = json.dumps({"path": "a.txt"})
+    b = json.dumps({"path": "b.txt"})
+    turns = [
+        _turn(tool_calls=[ToolCall(id=f"c{i}", name="read_file", arguments=args)])
+        for i, args in enumerate([a, a, b, a, a])
+    ]
+    scripted = ScriptedLLM([*turns, _turn(text="完成")])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+    )
+    assert await agent.run(session, "读") == "完成"
+    results = [str(m["content"]) for m in session.messages if m["role"] == "tool"]
+    assert not any("xsgent] 注意" in r for r in results)
+
+
+async def test_adjacent_read_only_calls_run_concurrently(tmp_path: Path) -> None:
+    """同一条回复里相邻的只读调用并发执行，结果仍按原顺序回传；写操作保持串行。"""
+    from xsgent.agent.tools import Tool
+
+    registry = build_default_registry(tmp_path)
+    running = 0
+    peak = 0
+    order: list[str] = []
+
+    class SlowArgs(BaseModel):
+        tag: str
+
+    async def slow(args: SlowArgs, context: Any) -> str:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.05)
+        running -= 1
+        order.append(args.tag)
+        return f"done {args.tag}"
+
+    registry.register(
+        Tool(name="slow_read", description="x", args_model=SlowArgs, handler=slow, read_only=True)
+    )
+    calls = [
+        ToolCall(id=f"c{i}", name="slow_read", arguments=json.dumps({"tag": str(i)}))
+        for i in range(3)
+    ]
+    scripted = ScriptedLLM([_turn(tool_calls=calls), _turn(text="好了")])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted), registry=registry, approval_service=_forbidden_service(session)
+    )
+    assert await agent.run(session, "并发读") == "好了"
+    assert peak == 3
+    results = [str(m["content"]) for m in session.messages if m["role"] == "tool"]
+    assert results == ["done 0", "done 1", "done 2"]

@@ -139,9 +139,34 @@
 模型选择见 [docs/decisions/0015-subagent-model-selection.md](docs/decisions/0015-subagent-model-selection.md)，
 调研见 [docs/research/subagents-and-task-board.md](docs/research/subagents-and-task-board.md)。
 
+### M2.9 对照成熟 harness 补齐（进行中）
+
+计划与验收见 [docs/designs/0006-harness-gaps.md](docs/designs/0006-harness-gaps.md)。
+
+- [x] 工具：`read_file` 行号 + 分页、`edit_file` 精确替换、`grep` / `glob`、`todo_write` 任务清单；
+  已有文件必须先读后改，读后被外部修改则拒绝
+- [x] 提示词：项目指令 `AGENTS.md` / `XSGENT.md`（全局 + 仓库根到工作区逐级）、环境信息、行为规范；
+  按“稳定 → 易变”排序利于提示词缓存
+- [x] 循环：`max_turns` 可配置（默认 200）；相同调用连续第 3 次警告、第 5 次停止
+- [x] 模型层：`llm_max_retries` / `llm_timeout_seconds` 可配置；首字前断流自动重试；解析 `reasoning_content`
+- [x] 无头：`run --output-format json`、stdin 输入、规范退出码
+- [x] 符号导航 `outline` / `read_symbol` / `find_symbol`：Python 内置（ast）；C/C++、HTML/CSS 按需安装
+  可选依赖（`uv sync --extra cpp --extra web` 或 `pip install 'xsgent[cpp,web]'`），`xsgent langs` 查看状态
+- [x] 确定性能力：`calculate` 计算器（精确整数/分数/日期时间）；环境信息含日期、星期、本地时间；
+  系统提示词在 TUI 新会话开头折叠显示，`/prompt` 随时查看
+- [ ] 确定性能力（续）：编辑后语法检查、命令输出精简 + 留底回读、`/goal --check`、项目指纹、
+  只读工具并发、重复读去重、`/stats` 效率报告（见计划 H10）
+- [ ] 审批记忆、基于 git 的检查点 `/rewind` 与 worktree 并行子代理、回合中插话、hooks、skills、评测
+
 ### M3 扩展
 
-- [ ] MCP 客户端：连接一个现成 MCP server 并把其工具加入注册表
+- [x] MCP 客户端：连接配置的 MCP server（stdio / Streamable HTTP），工具以 `mcp__<server>__<tool>` 加入注册表
+  - 后台线程常驻连接，行模式与 TUI 跨回合复用；启动时后台预连接，失败只提示一次且不影响其它服务器
+  - 非 danger 模式下每次调用都需审批（服务器/工具可在配置里标为可信）；`/mcp` 查看状态，`/mcp restart [名字]` 重连
+- [x] 扩展分层（E1）：传输层（MCP）/ 扩展层（插件）/ 配置层分离；插件通过 `PluginContribution` 贡献 MCP 服务器、
+  工具策略与系统提示词；内置 + entry point（`xsgent.plugins`）发现；`/plugins`；内置 OpenViking 插件
+  （设计见 [docs/designs/0005-extensions-and-plugins.md](docs/designs/0005-extensions-and-plugins.md)）
+- [ ] 扩展 E2–E4：声明式 `plugin.toml`、`xsgent plugins` 子命令、钩子（自动召回/写入记忆）、插件斜杠命令与 skill
 - [ ] 10～20 条固定任务的评测脚本，改动前后可对比
 - [ ] 可选：自定义 skill 机制（按需加载的说明文件）
 
@@ -240,6 +265,8 @@ xsgent resume <id>                 # 恢复指定会话并进入交互（chat --
 xsgent run "修复这个空指针"         # 单次任务，输出后退出
 xsgent run --resume <id> "问题"     # 在指定会话里续问一次
 xsgent run -c "问题"               # 在当前工作目录最近会话里续问一次
+xsgent run --output-format json "问题"   # stdout 只输出一个 JSON（result/usage/is_error…）
+git diff | xsgent run "审查这段改动" -     # 参数是指令，stdin 是材料
 xsgent sessions                    # 按最近使用倒序列出会话
 xsgent tui                         # Textual 全屏界面（新会话）
 xsgent tui -c                      # 用全屏界面继续最近会话
@@ -251,15 +278,45 @@ xsgent tui -c                      # 用全屏界面继续最近会话
 `--agent-name <name>` / `--user-name <name>` 设置聊天双方的显示名称。
 
 `xsgent tui` 是 Textual 写的全屏界面（参照 Claude Code 与 Hermes TUI 设计）：提供定制暖黑/暖白主题、
-圆角启动欢迎卡片、顶部状态栏（版本、标题、模型标签、带色权限徽标、累计用量、工作目录与沙箱后端）、
+圆角启动欢迎卡片、底部状态栏（版本、标题、模型标签、带色权限徽标、累计用量、工作目录与沙箱后端）、
 无框 `❯` 输入栏、输入 `/` 时自动弹出的命令与参数说明浮层、`/goal` 常驻目标条，以及实时阶段动画活动行
 （思考中 / 生成中 / 调用工具 / 等待审批 / 压缩上下文 / 评估目标 + 耗时）；`Tab` 接受幽灵建议并对斜杠命令
 与参数（`/permission`、`/model`、`/name`、`/goal` 及选择器模型 id）补全/循环候选，`Shift+Tab` 在
-`read-only` 与 `workspace-write` 两档安全权限间快速切换，`F1` 打开快捷键与命令速查面板，`Enter` 提交执行；
-同样支持 `--session` / `--resume` / `-c` / `--permission` / `--cwd` / `--agent-name` / `--user-name`。
+`read-only` 与 `workspace-write` 两档安全权限间快速切换，`F12` 打开快捷键与命令速查面板，`Enter` 提交执行；
+同样支持 `--session` / `--resume` / `--continue` / `--new` / `--permission` / `--cwd` / `--agent-name` / `--user-name`。
+顶部只保留 `[F1 会话] [F2 对话] [F3 目录] [F4 Git] [F5 子代理] [F6 设置]`，从左到右、从上到下按编号排列。
+每个面板独立开关，可以同时显示；对话面板包含消息和输入栏，也通过 F2 独立开关。
+按 F1–F6 或点击顶部按钮时，第一次定位并聚焦面板（隐藏时先打开），第二次才关闭或重新打开当前面板。
+直接点击面板边框、标题或内容区也会定位并聚焦该面板。
+
+- `F1 会话` 在左侧列出会话，空闲时点选或按 `Enter` 恢复，草稿随会话保留。底部按钮提供 `[+新建]`、`[归档]`/`[活动]` 视图切换、
+  `[时间]`/`[工作区]` 排序、`[r改名]` 和 `[a归档]`/`[a恢复]`；聚焦列表时也可用 `n/t/o/r/a`。
+  归档视图可查看并恢复归档会话；按工作区排序会分组显示所有工作区，选择其他工作区的会话会同步切换文件、Git 和工具执行目录。
+  聊天中也可以用 `/session rename <标题>`、`/session archive` 和 `/session unarchive`。
+- `F2 对话` 在中间显示消息和输入栏。
+- `F3 目录` 在右侧浏览文件。点击或按 `Enter` 进入目录或打开 UTF-8 文本、Markdown 和代码。
+  文件预览和编辑都在当前文件面板内完成，不会自动全屏或遮盖其他面板。预览按 `v` 进入内置编辑，`Ctrl+S` 保存、`Esc` 返回预览。
+  超过 128 KiB 或非 UTF-8 文件仅支持预览。
+  选中普通文件后，文件面板右下角显示 `[↑ 上传] [↓ 下载]`：上传调用 `rz` 把文件接收到当前目录，下载调用 `sz` 发送选中的文件。
+  两者使用 ZMODEM（需安装 lrzsz 且终端支持 ZMODEM），传输期间暂停 TUI，结束后恢复并刷新列表。
+  目录中支持 Vim/yazi 风格按键。`h` 返回上级，`l` 进入目录或打开文件，`j/k` 上下移动，`g/G` 跳到首尾，
+  `/` 只过滤当前目录的文件名，输入关键词后按 `Enter` 直接打开匹配文件，`Esc` 取消，`q` 关闭目录面板。
+  `Ctrl+U/D` 半页上下翻，`Ctrl+B/F` 上下翻一页。
+  `Ctrl+Shift+F` 才执行工作区全文搜索，结果显示文件和命中行号。
+- `F4 Git` 在右侧按目录列出变更。`s` 切换未暂存和已暂存，选中文件查看 diff，未跟踪文件打开内容。
+- `F5 子代理` 显示子任务描述、模型、实时阶段、结束状态和用量。
+- `F6 设置` 打开常用设置，包括默认模型、API Base URL、HTTP(S) 代理和目标评估模型。
+  设置保存到 TUI 私有配置，API Key 不会写入该文件。命令行显式参数和会话模型覆盖仍优先。
+
+面板之间的竖线可以拖动，聊天区自动填充剩余宽度，右侧面板始终贴住最右边缘；调整宽度会在退出 TUI 时保存。
+每个工作区分别保存会话、面板开关、目录位置、暂存区视图、草稿和面板尺寸。
+再次运行 `xsgent tui` 会恢复上次状态。使用 `xsgent tui --new` 可以跳过恢复并新建会话。
+
+文件和 Git 面板中 `r` 刷新，`Esc` 返回列表或上级目录，在根目录返回输入框。预览最多显示前 128 KiB。
+
 `Ctrl+C` 中断当前回合；空闲时有草稿先清空，空输入在 2 秒内连按两次 `Ctrl+C` 退出（首次提示确认），也可用
-`Ctrl+Q` 或 `/exit` 退出。工具调用带实时状态圆点与耗时，结果采用 `⎿` / `│` 导轨，支持 `git diff` 红绿高亮
-（放宽到 12 行）、`read_file` 透明底语法着色与鼠标点击展开/收起长输出；审批弹窗以单层圆角卡片展示 JSON
+`Ctrl+Q` 或 `/exit` 退出。每次工具调用与结果合并为一行，命令输出和系统提示也默认单行。
+点击展开或收起详情，支持 `git diff` 红绿高亮和 `read_file` 语法着色。审批弹窗以单层圆角卡片展示 JSON
 参数着色与 `write_file` 的 +N/-M 行 diff 预览。行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
 [设计稿 0002](docs/designs/0002-tui.md) 与 [决策 0017](docs/decisions/0017-tui-ui-redesign.md)。
 
@@ -313,7 +370,12 @@ no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access
 - 聊天双方名称默认助手 `xSgent`、用户 `user`。可通过配置文件 `agent_name` / `user_name`、
   环境变量 `XSGENT_AGENT_NAME` / `XSGENT_USER_NAME` 或 CLI 选项
   `--agent-name` / `--user-name` 设置；`xsgent chat` 里用 `/name` 查看，
-  `/name user <名字>`、`/name agent <名字>` 修改。
+  `/name user <名字>`、`/name agent <名字>` 修改（只改当前会话，不影响全局）。
+- 全局身份设定：TUI 设置页（F6）的「身份」分页可修改用户名/助手名，保存到
+  `~/.xsgent/identity.json`（优先级：环境变量 > identity.json > config.toml），新会话默认采用，
+  并同步到当前会话；设了名字后欢迎卡片会显示「你好，<名字>」。同页还能编辑
+  `~/.xsgent/SOUL.md`（助手人设与语气）和 `~/.xsgent/USER.md`（关于你的信息），两者每轮
+  重新读取并注入系统提示词（各最多 8000 字符），清空即删除。
 - 名称写入会话日志（`identity/user` / `identity/agent` 事件），恢复会话沿用，
   `/clear` 继承当前名称。设计记录见
   [docs/decisions/0007-ux-rendering-and-names.md](docs/decisions/0007-ux-rendering-and-names.md)。
@@ -431,6 +493,8 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 | 助手名称 | `XSGENT_AGENT_NAME` | `agent_name` | `xSgent` |
 | 用户名称 | `XSGENT_USER_NAME` | `user_name` | `user` |
 | 模型选择器 | —（仅配置文件的 `[[model_picker]]` 数组） | `model_picker` | 空 |
+| MCP 服务器 | —（仅配置文件的 `[mcp_servers.<名字>]` 表） | `mcp_servers` | 空 |
+| 插件 | —（仅配置文件的 `[plugins.<名字>]` 表） | `plugins` | 空 |
 
 所有运行数据默认放在 `~/.xsgent/`（可用环境变量 `XSGENT_HOME` 覆盖根目录）：
 配置文件为 `~/.xsgent/config.toml`，TOML 顶层键：
@@ -455,6 +519,51 @@ model = "group/swam[1m]"
 label = "swarm · routing group"
 description = "via magpie"
 ```
+
+MCP 服务器同样只从配置文件读取（设计见
+[docs/decisions/0018-mcp-client.md](docs/decisions/0018-mcp-client.md)）：
+
+```toml
+# stdio 服务器：command + args；stderr 写入 ~/.xsgent/logs/mcp/<名字>.log
+[mcp_servers.fs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { LOG_LEVEL = "info" }        # 可选：额外明文环境变量
+env_vars = ["GITHUB_TOKEN"]         # 可选：从当前环境转发的变量名（服务器默认只继承安全白名单）
+cwd = "."                           # 可选：相对 --cwd；默认就是 --cwd
+trusted_tools = ["read_text_file"]  # 可选：这些工具不逐次审批
+# trust = true                      # 可选：整个服务器的工具都不逐次审批
+# enabled_tools = ["..."]           # 可选：只暴露这些工具
+# disabled_tools = ["..."]          # 可选：不暴露这些工具
+# enabled = false                   # 可选：暂时禁用
+startup_timeout_seconds = 30        # 可选：启动 + 握手 + 列工具超时
+tool_timeout_seconds = 120          # 可选：单次工具调用超时
+
+# Streamable HTTP 服务器：url；token 放环境变量，不写进配置
+[mcp_servers.remote]
+url = "https://example.com/mcp"
+bearer_token_env_var = "REMOTE_MCP_TOKEN"
+headers = { "X-Client" = "xsgent" }
+```
+
+插件把“某个产品怎么接”的知识（凭据发现、工具分档、使用规范）封装起来，用户只写开关和选项。
+内置插件 `openviking`：
+
+```toml
+[plugins.openviking]                 # 写了表就是启用；地址/key 按 选项 > OPENVIKING_URL/OPENVIKING_API_KEY > ~/.openviking/ovcli.conf
+# url = "http://127.0.0.1:1933"
+# account = "default"
+# user = "default"
+# server_name = "openviking"         # 工具名 mcp__openviking__*
+# auto_approve_reads = true          # search/find/read/grep 等只读工具免逐次审批
+# privacy_tools = false              # privacy_* 默认隐藏（privacy_resolve 会把明文 token 交给模型）
+# admin_tools = false                # ACL/用户管理默认隐藏
+# extra_instructions = "..."         # 追加给模型的使用说明
+```
+
+第三方插件可以作为 Python 包发布，在 `pyproject.toml` 声明
+`[project.entry-points."xsgent.plugins"] <名字> = "pkg.module:PluginClass"`，安装后在配置里
+`[plugins.<名字>]` 启用；插件契约见 `src/xsgent/extensions/api.py`。`/plugins` 查看插件状态。
 
 `[[model_picker]]` 只从配置文件读取；`/model` 会列出带序号、标签和说明的选项，
 可用 `/model <序号>`、`/model <标签>` 或 `/model <模型名>` 切换（`/model default` 清除）。
@@ -493,6 +602,7 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   （配置 `[[model_picker]]` 时展示带说明的可选列表，支持序号/标签/模型名与补全），
   `/compact [关注点]` 把较早上下文压缩为交接摘要，
   `/goal [条件|pause|resume|clear|budget <N>]` 设置或管理长任务目标，
+  `/mcp [restart [名字]]` 查看 MCP 服务器状态与工具或重新连接，`/plugins` 查看插件，
   `/clear` 新建会话（继承当前权限、名称与模型指定），`/name` 查看或修改双方名称，`/exit` 退出，
   `/help` 列出命令。
 - 长任务目标：`/goal <条件>` 设置一个可判定的完成条件并立即开始推进；每轮结束由独立
@@ -562,6 +672,9 @@ uv run pyright                           # 类型检查
   目前 Linux 提供 bwrap/Landlock，Windows 提供受限令牌 ACL 后端（partial）；macOS 等
   其它平台默认预设的 `run_command` 会明确报错并提示升权或改用 WSL。
 - 命令带超时，输出有长度上限。
+- MCP 服务器是用户配置的外部进程/远程服务，**不经过 xsgent 沙箱**：非 danger 模式下每次
+  调用 MCP 工具都要审批（除非配置 `trust` / `trusted_tools`）；stdio 服务器只继承 SDK 的
+  安全环境变量白名单加上配置里显式列出的变量，拿不到 xsgent 的 API key。
 - API key 只从环境变量或配置文件读取，不进仓库、不打印。
 - 会话文件可能包含敏感内容（包括 `approval/*` 里的命令片段），默认放在 `~/.xsgent/sessions/`，`sessions/` 已在 `.gitignore` 中。
 

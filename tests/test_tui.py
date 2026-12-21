@@ -3,34 +3,58 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 from pydantic import SecretStr
 from rich.console import Console, Group
+from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
-from textual.widgets import Button, Static
+from textual import events
+from textual.widgets import Button, Input, OptionList, Static, TabbedContent
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.permissions import SandboxMode
-from xsgent.agent.session import Session, SessionStore
+from xsgent.agent.session import Session, SessionStore, create_child_session
 from xsgent.config import ModelOption, Settings
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import StatusPhase
 from xsgent.tui import app as tui_app
+from xsgent.tui import explorer as explorer_module
 from xsgent.tui.app import XsgentApp
-from xsgent.tui.screens import ApprovalScreen, HelpScreen
+from xsgent.tui.explorer import Explorer, FileSearch
+from xsgent.tui.preferences import (
+    WorkspaceState,
+    last_session,
+    load_collapsed_workspaces,
+    load_tui_settings,
+)
+from xsgent.tui.screens import (
+    ApprovalScreen,
+    HelpScreen,
+    MessageMenu,
+    RenameScreen,
+    SettingsScreen,
+    SubagentDetailScreen,
+)
+from xsgent.tui.theme import XSGENT_DARK_THEME
 from xsgent.tui.widgets import (
+    WORKSPACE_OPTION_PREFIX,
     ActivityBar,
     AssistantMessage,
     GoalBar,
     PromptInput,
+    ResizeHandle,
     SlashMenu,
+    SubagentPanel,
+    SubagentRow,
     SystemLine,
-    ToolCallLine,
     ToolResultBlock,
     UsageFooter,
     UserMessage,
@@ -61,6 +85,808 @@ def _make_app(
         provider=None,
     )
     return app, session
+
+
+def _panel_text(panel: SubagentPanel) -> str:
+    return "\n".join(_plain(widget) for widget in panel.query(Static))
+
+
+async def test_subagent_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    app, session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test() as pilot:
+        panel = app.query_one(SubagentPanel)
+        await pilot.press("f5")
+        assert panel.display and panel.has_focus
+        assert "暂无" in _panel_text(panel)
+        session.record_subagent_started(child_id="a", label="worker", description="检查日志")
+        session.subagents["a"].update(phase=StatusPhase.TOOL_RUNNING, detail="read_file")
+        await pilot.pause(0.2)
+        assert "调用工具 read_file" in _panel_text(panel)
+        session.record_subagent_result(
+            child_id="a",
+            label="worker",
+            description="检查日志",
+            status="failed",
+            usage=TokenUsage(total_tokens=33),
+            error="测试失败",
+        )
+        await pilot.pause(0.2)
+        assert "测试失败" in _panel_text(panel) and "33 tokens" in _panel_text(panel)
+        await pilot.press("f3")
+        assert panel.display and app.query_one("#files").display
+        await pilot.click("#agents-toggle")
+        assert panel.display and panel.has_focus
+        await pilot.click("#agents-toggle")
+        assert not panel.display and app.query_one("#files").display
+        await pilot.press("f5", "escape")
+        assert not panel.display and app.query_one(PromptInput).has_focus
+        session.record_subagent_started(child_id="b", label="other", description="中断")
+        restored = SessionStore().load(session.id)
+        assert restored.subagents["a"]["status"] == "failed"
+        assert restored.subagents["b"]["status"] == "unknown"
+
+
+async def test_subagent_detail(monkeypatch: Any, tmp_path: Path) -> None:
+    app, session = _make_app(monkeypatch, tmp_path)
+    child = create_child_session(session, label="subagent-1")
+    session.subagent_sessions[child.id] = child
+    session.record_subagent_started(child_id=child.id, label="subagent-1", description="查日志")
+    child.append_message({"role": "user", "content": "读一下 app.log"})
+    child.append_message(
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path": "app.log"}'},
+                }
+            ],
+        }
+    )
+    async with app.run_test() as pilot:
+        panel = app.query_one(SubagentPanel)
+        await pilot.press("f5")
+        await pilot.pause(0.2)
+        await pilot.press("down", "enter")
+        await pilot.pause(0.2)
+        screen = app.screen
+        assert isinstance(screen, SubagentDetailScreen)
+        assert any("读一下 app.log" in _plain(w) for w in screen.query(UserMessage))
+        (call,) = screen.query(ToolResultBlock)
+        assert "◐" in _plain(call)  # 运行中、还没有结果
+        child.append_message({"role": "tool", "tool_call_id": "c1", "content": "ERROR boom"})
+        record = session.subagents[child.id]
+        record["stream"] = (len(child.messages), "日志里")  # 正在逐字生成
+        await pilot.pause(0.3)
+        assert "ERROR boom" in _plain(call)
+        (draft,) = screen.query(AssistantMessage)
+        assert "日志里" in draft.markdown.source
+        record["stream"] = (len(child.messages), "日志里有 boom")
+        await pilot.pause(0.3)
+        assert draft.markdown.source == "日志里有 boom"
+        child.append_message({"role": "assistant", "content": "日志里有 boom 错误"})
+        await pilot.pause(0.3)
+        (final,) = screen.query(AssistantMessage)  # 落入子会话后草稿被正式消息替换
+        assert final is not draft and final.markdown.source == "日志里有 boom 错误"
+        await pilot.press("escape")
+        assert not app.screen.is_modal and panel.display
+
+        # 历史会话：内存里没有子会话对象时从磁盘加载
+        session.record_subagent_result(
+            child_id=child.id,
+            label="subagent-1",
+            description="查日志",
+            status="completed",
+            usage=TokenUsage(total_tokens=5),
+        )
+        session.subagent_sessions.clear()
+        await pilot.pause(0.2)
+        panel.query_one(SubagentRow).action_open()
+        await pilot.pause(0.2)
+        assert isinstance(app.screen, SubagentDetailScreen)
+        assert "ERROR boom" in _plain(app.screen.query_one(ToolResultBlock))
+
+
+async def test_explorer(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.md").write_text("# 示例", encoding="utf8")
+    (folder / "b.py").write_text("print(1)")
+    async with app.run_test() as pilot:
+        panel = app.query_one("#files", Explorer)
+        assert not panel.display
+        await pilot.press("x")
+        await pilot.click("#files-toggle")
+        await pilot.pause()
+        assert panel.options.has_focus and app.query_one("#files-toggle").has_class("active")
+        await pilot.press("enter", "down", "enter")
+        await pilot.pause()
+        assert panel.mode == "preview"
+        assert panel.preview.kind == "markdown"
+        assert not app.screen.is_modal and panel.has_focus_within
+        await pilot.press("escape", "down", "enter")
+        await pilot.pause()
+        assert panel.mode == "preview"
+        assert panel.preview.kind == "code"
+        await pilot.press("escape", "f3")
+        assert not panel.display and app.query_one(PromptInput).value == "x"
+
+
+async def test_explorer_single_click_moves_double_click_opens(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("# 示例", encoding="utf8")
+    async with app.run_test() as pilot:
+        panel = app.query_one("#files", Explorer)
+        await pilot.press("f3")
+        await pilot.pause()
+        index = next(i for i, (p, _) in enumerate(panel.items) if p.name == "docs")
+        panel.options.highlighted = None
+
+        def click(chain: int) -> None:
+            # 真实终端的点击事件带 option 元数据；pilot.click 不带，这里手动构造
+            style = Style(meta={"option": index})
+            event = events.Click(
+                panel.options, 2, index, 0, 0, 1, False, False, False, style=style, chain=chain
+            )
+            panel.options.post_message(event)
+
+        click(1)
+        await pilot.pause()
+        assert panel.options.highlighted == index and panel.folder == tmp_path.resolve()
+        click(2)
+        await pilot.pause()
+        assert panel.folder == (tmp_path / "docs").resolve()
+        # ← 返回上一层；到了工作区根目录再按 ← 不动，也不离开面板
+        panel.options.focus()
+        await pilot.press("left")
+        await pilot.pause()
+        assert panel.folder == tmp_path.resolve()
+        await pilot.press("left", "backspace", "h")
+        await pilot.pause()
+        assert panel.folder == tmp_path.resolve() and panel.options.has_focus
+        await pilot.press("escape")  # Esc 仍回到输入框
+        assert not panel.has_focus_within
+
+
+async def test_file_search_is_recursive(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    deep = tmp_path / "src" / "pkg" / "inner"
+    deep.mkdir(parents=True)
+    (deep / "target_file.py").write_text("x = 1", encoding="utf8")
+    (tmp_path / "src" / "other.py").write_text("y = 2", encoding="utf8")
+    (tmp_path / ".gitignore").write_text("ignored/\n", encoding="utf8")
+    (tmp_path / "ignored").mkdir()
+    (tmp_path / "ignored" / "target_skip.py").write_text("", encoding="utf8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    async with app.run_test() as pilot:
+        panel = app.query_one("#files", Explorer)
+        await pilot.press("f3")
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.pause()
+        search = app.screen
+        assert isinstance(search, FileSearch)
+        found = await search._filter_folder("target")  # pyright: ignore[reportPrivateUsage]
+        assert [path for path, _ in found] == [deep / "target_file.py"]  # 跨多层，且遵循 .gitignore
+        # 空格 = 多个条件同时满足（逐层收窄），!词 = 排除
+        found = await search._filter_folder("src py")  # pyright: ignore[reportPrivateUsage]
+        assert {path for path, _ in found} == {deep / "target_file.py", tmp_path / "src/other.py"}
+        found = await search._filter_folder("src py !inner")  # pyright: ignore[reportPrivateUsage]
+        assert [path for path, _ in found] == [tmp_path / "src/other.py"]
+        found = await search._filter_folder("pkg target")  # pyright: ignore[reportPrivateUsage]
+        assert [path for path, _ in found] == [deep / "target_file.py"]
+        assert await search._filter_folder("!x") != []  # pyright: ignore[reportPrivateUsage]
+        found = await search._filter_folder("inner")  # pyright: ignore[reportPrivateUsage]
+        assert found[0] == (deep, "目录")
+        search.results = found
+        search._open(0)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        assert panel.folder == deep and panel.mode == "list"
+
+
+async def test_file_view_and_editor_stay_inside_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    target = tmp_path / "demo.py"
+    target.write_text("x = 1\n", encoding="utf8")
+    async with app.run_test(size=(160, 42)) as pilot:
+        await pilot.press("f1", "f3", "f4", "f5")
+        await asyncio.sleep(0.15)
+        await pilot.pause()
+        panel = app.query_one("#files", Explorer)
+        panel.options.focus()
+        panel.options.highlighted = panel.items.index((target, False))
+        await pilot.pause()
+        original_size = panel.size
+        await pilot.press("enter")
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        assert panel.mode == "preview"
+        assert panel.preview.kind == "code"
+        assert not app.screen.is_modal
+        assert panel.size == original_size
+        for selector in ("#session-pane", "#chat", "#git", "#agents"):
+            assert app.query_one(selector).display
+
+        # v：挂起 TUI，调用外部编辑器（$VISUAL/$EDITOR，默认 vim）编辑文件
+        calls: list[list[str]] = []
+
+        def fake_run(command: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            calls.append(command)
+            Path(command[-1]).write_text("x = 2\n", encoding="utf8")
+            return subprocess.CompletedProcess(command, 0)
+
+        monkeypatch.setattr(explorer_module.subprocess, "run", fake_run)
+        monkeypatch.setattr(explorer_module, "_editor_command", lambda: ["vim"])
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        await pilot.press("v")
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        assert calls == [["vim", str(target.resolve())]]
+        assert panel.mode == "preview" and "x = 2" in panel.preview.plain_text()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert panel.mode == "list" and panel.options.display
+        assert app.query_one("#git").display and app.query_one("#agents").display
+
+
+async def test_git_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    path = tmp_path / "example.txt"
+    path.write_text("old\n")
+    subprocess.run(["git", "add", "example.txt"], cwd=tmp_path, check=True)
+    path.write_text("new\n")
+    async with app.run_test() as pilot:
+        panel = app.query_one("#git", Explorer)
+        await pilot.press("f3", "f4")
+        await pilot.pause()
+        assert panel.display and app.query_one("#files").display
+        panel.options.highlighted = panel.items.index((path, False))
+        await pilot.press("enter")
+        await pilot.pause()
+        assert panel.mode == "preview" and "+new" in panel.preview.plain_text()
+        await pilot.press("escape", "s")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert panel.mode == "preview" and "+old" in panel.preview.plain_text()
+        await pilot.press("escape")
+        await pilot.click("#git-toggle")
+        assert not panel.display and app.query_one("#files").display
+
+
+async def test_git_panel_branch_and_history(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_path, check=True)
+    (tmp_path / "a.txt").write_text("one\n")
+    subprocess.run(["git", "add", "a.txt"], cwd=tmp_path, check=True)
+    subprocess.run([*git, "commit", "-qm", "first commit"], cwd=tmp_path, check=True)
+    (tmp_path / "a.txt").write_text("two\n")
+    subprocess.run([*git, "commit", "-qam", "second commit"], cwd=tmp_path, check=True)
+    head = subprocess.run(
+        ["git", "rev-parse", "--short=7", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    async with app.run_test() as pilot:
+        panel = app.query_one("#git", Explorer)
+        await pilot.press("f4")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert f"main@{head}" in str(panel.border_title)
+        await pilot.press("L")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert panel.history and "提交历史" in str(panel.border_title)
+        assert next(sha for sha in panel.commits if sha) == head
+        await pilot.press("enter")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert panel.mode == "preview" and panel.view_commit == head
+        text = panel.preview.plain_text()
+        assert "second commit" in text and "+two" in text
+        await pilot.press("escape")
+        await pilot.pause()
+        assert panel.mode == "list" and panel.history
+        await pilot.press("escape")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert not panel.history and "未暂存" in str(panel.border_title)
+
+
+def test_parse_branch_and_log() -> None:
+    from xsgent.tui.explorer import _parse_branch, _parse_log
+
+    raw = (
+        b"# branch.oid bade6b1efec66b977fedab37b63f1fac5e9e06b4\0"
+        b"# branch.head master\0# branch.upstream origin/master\0# branch.ab +2 -1\0"
+    )
+    assert _parse_branch(raw) == "master@bade6b1 ↑2↓1"
+    assert _parse_branch(b"# branch.oid (initial)\0# branch.head main\0") == "main@无提交"
+    assert _parse_branch(b"# branch.oid abcdef0123\0# branch.head (detached)\0") == (
+        "(detached)@abcdef0"
+    )
+    rows = _parse_log(b"* \x1fabc1234\x1fHEAD -> main\x1fmsg\n|\\  \n")
+    assert rows == [("* ", "abc1234", "HEAD -> main", "msg"), ("|\\  ", None, "", "")]
+
+
+async def test_session_controls_new_archive_restore_sort_and_workspace(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    root = tmp_path / "ws-a"
+    other_root = tmp_path / "ws-b"
+    root.mkdir()
+    other_root.mkdir()
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    store = SessionStore()
+    first = store.create(root)
+    other = store.create(other_root)
+    app = XsgentApp(
+        settings=_settings(),
+        root=root,
+        store=store,
+        session=first,
+        provider=None,
+    )
+
+    async def wait_for(predicate: Callable[[], bool]) -> None:
+        for _ in range(150):
+            await pilot.pause(0.02)
+            if predicate():
+                return
+        raise AssertionError("等待会话面板更新超时")
+
+    async with app.run_test(size=(150, 42)) as pilot:
+        await pilot.press("f1")
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        listing = app.query_one("#sessions", OptionList)
+        old_id = app.session.id
+        await pilot.click("#new-session")
+        await wait_for(lambda: app.session.id != old_id)
+        new_id = app.session.id
+        await wait_for(lambda: any(opt.id == new_id for opt in listing.options if opt.id))
+        listing.highlighted = listing.get_option_index(new_id)
+        await pilot.click("#archive-action")
+        await wait_for(lambda: store.load(new_id).archived)
+        await wait_for(
+            lambda: all(
+                listing.get_option_at_index(index).id != new_id
+                for index in range(listing.option_count)
+            )
+        )
+        await pilot.click("#archive-view")
+        await wait_for(lambda: app._show_archived)  # pyright: ignore[reportPrivateUsage]
+        await wait_for(lambda: any(opt.id == new_id for opt in listing.options if opt.id))
+        assert str(cast(Static, app.query_one("#archive-view")).content) == "[t看活动]"
+        listing.highlighted = listing.get_option_index(new_id)
+        await pilot.click("#archive-action")
+        await wait_for(lambda: not store.load(new_id).archived)
+        await wait_for(
+            lambda: all(
+                listing.get_option_at_index(index).id != new_id
+                for index in range(listing.option_count)
+            )
+        )
+        await pilot.click("#archive-view")
+        await wait_for(lambda: not app._show_archived)  # pyright: ignore[reportPrivateUsage]
+        await pilot.click("#session-sort")
+        await wait_for(lambda: app._session_sort == "workspace")  # pyright: ignore[reportPrivateUsage]
+        assert str(cast(Static, app.query_one("#session-sort")).content) == "[o按工作区]"
+        first_header = listing.get_option_at_index(0).id or ""
+        assert first_header.startswith(WORKSPACE_OPTION_PREFIX)
+        first_cwd = first_header.removeprefix(WORKSPACE_OPTION_PREFIX)
+        size = listing.option_count
+        # 工作区标题：左键折叠、右键展开
+        await pilot.click("#sessions", offset=(2, 0))
+        await wait_for(lambda: listing.option_count < size)
+        assert first_cwd in app._collapsed_workspaces  # pyright: ignore[reportPrivateUsage]
+        assert "▸" in str(listing.get_option_at_index(0).prompt)
+        assert load_collapsed_workspaces() == {first_cwd}  # 重启后仍保持折叠
+        await pilot.click("#sessions", offset=(2, 0), button=3)
+        await wait_for(lambda: listing.option_count == size)
+        assert load_collapsed_workspaces() == set()
+        # 键盘：← 折叠、→ 展开当前高亮所在的工作区
+        listing.focus()
+        listing.highlighted = 1
+        await pilot.press("left")
+        await wait_for(lambda: listing.option_count < size)
+        assert listing.highlighted == 0
+        await pilot.press("right")
+        await wait_for(lambda: listing.option_count == size)
+        listing.highlighted = listing.get_option_index(other.id)
+        await pilot.press("enter")
+        await wait_for(lambda: app.session.id == other.id)
+        assert app._root == other_root.resolve()  # pyright: ignore[reportPrivateUsage]
+        assert app.query_one("#files", Explorer).root == other_root.resolve()
+
+
+async def test_independent_panels_and_sessions(monkeypatch: Any, tmp_path: Path) -> None:
+    app, first = _make_app(monkeypatch, tmp_path)
+    other = SessionStore().create(tmp_path)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.press("x", "f3", "f4", "f5", "f1")
+        await pilot.pause()
+        listing = app.query_one("#sessions", OptionList)
+        chat = app.query_one("#chat")
+        assert listing.region.right <= chat.region.x
+        assert chat.query_one(PromptInput) and chat.query_one("#transcript")
+        for name in ("files", "git", "agents"):
+            pane = app.query_one(f"#{name}")
+            assert pane.display and pane.region.x >= chat.region.right and pane.size.height > 0
+        for target in (other, first):
+            listing.focus()
+            listing.highlighted = listing.get_option_index(target.id)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.session.id == target.id
+            assert app.query_one(PromptInput).value == ("x" if target is first else "")
+        await pilot.press("f4", "f4", "f1", "f1")
+        assert not app.query_one("#session-pane").display and not app.query_one("#git").display
+        assert app.query_one("#files").display and app.query_one("#agents").display
+
+
+async def test_panel_order_chat_toggle_and_bottom_info(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(150, 42)) as pilot:
+        await pilot.pause()
+        toggles = list(app.query(".panel-toggle"))
+        assert [widget.id for widget in toggles] == [
+            "sessions-toggle",
+            "chat-toggle",
+            "files-toggle",
+            "git-toggle",
+            "agents-toggle",
+            "settings",
+        ]
+        labels = ["".join(_plain(cast(Static, widget)).split()) for widget in toggles]
+        assert labels == [
+            "[F1会话]",
+            "[F2对话]",
+            "[F3目录]",
+            "[F4Git]",
+            "[F5子代理]",
+            "[F6设置]",
+        ]
+        chat = app.query_one("#chat")
+        assert chat.display and chat.border_title == "F2 对话"
+        assert app.query_one("#chat-toggle").has_class("active")
+        assert app.query_one(PromptInput).has_focus
+
+        await pilot.press("f1", "f3", "f4", "f5")
+        await pilot.pause()
+        session = app.query_one("#session-pane")
+        right = app.query_one("#right")
+        files = app.query_one("#files")
+        git = app.query_one("#git")
+        agents = app.query_one("#agents")
+        assert session.region.right <= chat.region.x < chat.region.right <= right.region.x
+        assert files.region.y < git.region.y < agents.region.y
+        assert app.query_one("#topbar").children
+        assert all(child.id != "status" for child in app.query_one("#topbar").children)
+        main = app.query_one("#main")
+        status = cast(Static, app.query_one("#status"))
+        hint = cast(Static, app.query_one("#hint"))
+        assert status.region.y >= main.region.bottom
+        assert hint.region.y >= status.region.bottom
+        assert "新会话" in _plain(status)
+        assert "/model 切换模型" in _plain(hint)
+        topbar_rgb = app.query_one("#topbar").styles.background.rgb
+        assert max(topbar_rgb) - min(topbar_rgb) <= 4
+        assert app.query_one("#status").styles.background.rgb == (0, 0, 0)
+
+        await pilot.press("f2")
+        await pilot.pause()
+        assert chat.display and app.query_one(PromptInput).has_focus
+        assert app.query_one("#chat-toggle").has_class("active")
+        await pilot.press("f2")
+        await pilot.pause()
+        assert not chat.display
+        assert not app.query_one("#chat-toggle").has_class("active")
+        assert right.display
+        await pilot.press("f2")
+        await pilot.pause()
+        assert chat.display and app.query_one("#chat-toggle").has_class("active")
+        assert app.query_one(PromptInput).has_focus
+
+
+async def test_function_key_first_focuses_then_toggles(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+        assert chat.display and app.query_one(PromptInput).has_focus
+        await pilot.press("f2")
+        await pilot.pause()
+        assert chat.display and app.query_one(PromptInput).has_focus
+        await pilot.press("f2")
+        await pilot.pause()
+        assert not chat.display
+        await pilot.press("f2")
+        await pilot.pause()
+        assert chat.display and app.query_one(PromptInput).has_focus
+        await pilot.press("f2")
+        await pilot.pause()
+        assert not chat.display
+
+        targets = [
+            ("f1", "#session-pane"),
+            ("f3", "#files"),
+            ("f4", "#git"),
+            ("f5", "#agents"),
+        ]
+        for key, selector in targets:
+            panel = app.query_one(selector)
+            assert not panel.display
+            await pilot.press(key)
+            await pilot.pause()
+            assert panel.display
+            assert panel.has_focus or panel.has_focus_within
+            await pilot.press(key)
+            await pilot.pause()
+            assert not panel.display
+            await pilot.press(key)
+            await pilot.pause()
+            assert panel.display and (panel.has_focus or panel.has_focus_within)
+
+
+async def test_clicking_panels_and_topbar_focuses_then_toggles(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(150, 42)) as pilot:
+        await pilot.press("f1", "f3", "f4", "f5")
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        targets = [
+            ("#session-pane", "sessions"),
+            ("#chat", "chat"),
+            ("#files", "files"),
+            ("#git", "git"),
+            ("#agents", "agents"),
+        ]
+        for selector, view in targets:
+            await pilot.click(selector, offset=(2, 0))
+            await pilot.pause()
+            panel = app.query_one(selector)
+            assert panel.has_focus or panel.has_focus_within
+            assert app._armed_panel == view  # pyright: ignore[reportPrivateUsage]
+
+        await pilot.click("#files-toggle")
+        await pilot.pause()
+        assert app.query_one("#files").display
+        await pilot.click("#files-toggle")
+        await pilot.pause()
+        assert not app.query_one("#files").display
+        await pilot.click("#files-toggle")
+        await pilot.pause()
+        files = app.query_one("#files")
+        assert files.display and files.has_focus_within
+
+
+async def test_resize_handle_keeps_right_panels_docked(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(160, 40)) as pilot:
+        await pilot.press("f1", "f3", "f4", "f5")
+        await pilot.pause()
+        main = app.query_one("#main")
+        session = app.query_one("#session-pane")
+        chat = app.query_one("#chat")
+        right = app.query_one("#right")
+        right_handle = app.query_one("#handle-right", ResizeHandle)
+        left_handle = app.query_one("#handle-left", ResizeHandle)
+
+        right_handle.resize_to(100)
+        await pilot.pause()
+        assert right.region.right == main.region.right
+        assert chat.region.right + 1 == right.region.x
+        assert right.region.width == main.region.right - 101
+        assert chat.size.width >= 24
+
+        left_handle.resize_to(40)
+        await pilot.pause()
+        assert session.region.width == 40
+        assert right.region.right == main.region.right
+        assert chat.region.right + 1 == right.region.x
+
+        right_handle.resize_to(main.region.right - 1)
+        await pilot.pause()
+        assert right.region.width >= 18
+        assert right.region.right == main.region.right
+
+        await pilot.press("f2")
+        await pilot.pause()
+        assert app.query_one("#right").region.right == main.region.right
+        await pilot.press("f2")
+        await pilot.pause()
+        assert app.query_one("#right").region.right == main.region.right
+
+
+def test_dark_theme_is_brighter_and_readable() -> None:
+    theme = XSGENT_DARK_THEME
+    background = theme.background
+    surface = theme.surface
+    panel = theme.panel
+    boost = theme.boost
+    foreground = theme.foreground
+    assert background and surface and panel and boost and foreground
+
+    def brightness(value: str) -> float:
+        red, green, blue = (int(value[index : index + 2], 16) for index in (1, 3, 5))
+        return (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255
+
+    def channels(value: str) -> tuple[int, int, int]:
+        red, green, blue = (int(value[index : index + 2], 16) for index in (1, 3, 5))
+        return red, green, blue
+
+    assert background == "#000000"
+    assert max(channels(surface)) - min(channels(surface)) <= 4
+    assert max(channels(boost)) - min(channels(boost)) <= 8
+    assert max(channels(panel)) - min(channels(panel)) >= 20
+    assert brightness(panel) >= 0.19
+    assert brightness(surface) > brightness(background)
+    assert brightness(foreground) - brightness(panel) >= 0.6
+
+
+async def test_file_panel_zmodem_transfer_buttons(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    target = tmp_path / "a.txt"
+    target.write_text("hello", encoding="utf8")
+    calls: list[tuple[list[str], Any]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.press("f3")
+        await pilot.pause()
+        panel = app.query_one("#files", Explorer)
+        bar = app.query_one("#transfer-bar")
+        assert not bar.display
+        await pilot.press("j")
+        await pilot.pause()
+        assert bar.display
+        await pilot.click("#download-button")
+        await pilot.pause()
+        assert calls[-1] == (
+            ["sz", "-b", "a.txt"],
+            {"cwd": tmp_path, "check": False},
+        )
+        await pilot.click("#upload-button")
+        await pilot.pause()
+        assert calls[-1] == (
+            ["rz", "-b"],
+            {"cwd": tmp_path, "check": False},
+        )
+        panel.options.highlighted = 0
+        await pilot.pause()
+        assert not bar.display
+
+
+async def test_rename_session(monkeypatch: Any, tmp_path: Path) -> None:
+    app, first = _make_app(monkeypatch, tmp_path)
+    other = SessionStore().create(tmp_path)
+    async with app.run_test(size=(110, 35)) as pilot:
+        await pilot.press("f1")
+        await pilot.pause()
+        listing = app.query_one("#sessions", OptionList)
+        listing.highlighted = listing.get_option_index(other.id)
+        await pilot.press("r")
+        assert isinstance(app.screen, RenameScreen)
+        app.screen.query_one(Input).value = "另一个任务"
+        await pilot.press("enter")
+        assert SessionStore().load(other.id).title == "另一个任务"
+        assert app.session.id == first.id
+        await pilot.click("#rename")
+        await pilot.press("escape", "f1")
+        prompt = app.query_one(PromptInput)
+        prompt.focus()
+        prompt.value = "/session rename 排查 RTSP 卡顿"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        assert SessionStore().load(first.id).title == "排查 RTSP 卡顿"
+        assert "排查 RTSP 卡顿" in _plain(app.query_one("#status", Static))
+
+
+async def test_workspace_reopen(monkeypatch: Any, tmp_path: Path) -> None:
+    app, session = _make_app(monkeypatch, tmp_path)
+    (tmp_path / "docs").mkdir()
+    async with app.run_test() as pilot:
+        await pilot.press("x", "f3", "enter", "f4", "s", "f1")
+        await pilot.pause()
+    state = WorkspaceState.load(tmp_path)
+    assert set(state.panels) == {"sessions", "files", "git"}
+    store = SessionStore()
+    store.create(tmp_path)
+    restored = last_session(store, tmp_path)
+    assert restored is not None and restored.id == session.id
+    reopened = XsgentApp(
+        settings=_settings(), root=tmp_path, store=store, session=restored, resumed=True
+    )
+    async with reopened.run_test() as pilot:
+        await pilot.pause()
+        assert reopened.query_one("#session-pane").display
+        assert reopened.query_one("#files", Explorer).folder == tmp_path / "docs"
+        assert reopened.query_one("#git", Explorer).staged
+        assert reopened.query_one(PromptInput).value == "x"
+
+
+async def test_settings_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.click("#settings")
+        assert isinstance(app.screen, SettingsScreen)
+        assert app.screen.styles.background.is_transparent
+        app.screen.query_one("#model", Input).value = "custom-model"
+        app.screen.query_one("#base-url", Input).value = "file:///tmp"
+        await pilot.press("ctrl+s")
+        assert isinstance(app.screen, SettingsScreen)
+        assert load_tui_settings(_settings()) == _settings()
+        app.screen.query_one("#base-url", Input).value = "https://gateway.test/v1"
+        app.screen.query_one("#proxy", Input).value = "http://127.0.0.1:7890"
+        await pilot.press("ctrl+s")
+        saved = load_tui_settings(_settings())
+        assert saved.model == "custom-model" and saved.base_url == "https://gateway.test/v1"
+        assert saved.proxy == "http://127.0.0.1:7890"
+        assert "custom-model" in _plain(app.query_one("#status", Static))
+        assert "test-key" not in (tmp_path / "xsgent-home/tui-settings.json").read_text()
+        await pilot.press("f6")
+        await pilot.click("#reset")
+        await pilot.click("#save")
+        assert load_tui_settings(_settings()) == _settings()
+
+
+async def test_floating_dialogs_keep_workspace_visible(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _ = _make_app(monkeypatch, tmp_path)
+    (tmp_path / "demo.py").write_text("print(1)", encoding="utf8")
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("f3")
+        await pilot.pause()
+        await pilot.press("slash")
+        await pilot.pause()
+        search = app.screen
+        assert isinstance(search, FileSearch)
+        assert search.styles.background.is_transparent
+        rendered = _render_screen(app)
+        assert "递归搜索当前目录" in rendered
+        assert "F3 目录" in rendered and "对话" in rendered
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("f1")
+        await pilot.pause()
+        listing = app.query_one("#sessions", OptionList)
+        listing.focus()
+        await pilot.press("r")
+        await pilot.pause()
+        rename = app.screen
+        assert isinstance(rename, RenameScreen)
+        assert rename.styles.background.is_transparent
+        rendered = _render_screen(app)
+        assert "重命名会话" in rendered
+        assert "F3 目录" in rendered and "对话" in rendered
+
+
+def _render_screen(app: XsgentApp) -> str:
+    width, height = app.size
+    render = app.screen._compositor.render_update(  # pyright: ignore[reportPrivateUsage]
+        full=True, screen_stack=app._background_screens
+    )
+    console = Console(width=width, height=height, force_terminal=False, color_system=None)
+    with console.capture() as capture:
+        console.print(render)
+    return capture.get()
 
 
 def _plain(widget: Static) -> str:
@@ -103,6 +929,7 @@ def _approval_turn(outcomes: list[ApprovalOutcome]) -> FakeTurn:
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         assert responders is not None
         call = ToolCall(
@@ -135,9 +962,7 @@ def _approval_turn(outcomes: list[ApprovalOutcome]) -> FakeTurn:
     return fake_turn
 
 
-async def test_tui_streams_answer_and_usage(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_streams_answer_and_usage(monkeypatch: Any, tmp_path: Path) -> None:
     """提交问题后，流式文本进入同一个助手消息块，用量脚注出现，输入框恢复可用。"""
     app, _session = _make_app(monkeypatch, tmp_path)
 
@@ -149,10 +974,9 @@ async def test_tui_streams_answer_and_usage(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
-        renderer.set_context(
-            model=settings.model, permission=session.permission.describe()
-        )
+        renderer.set_context(model=settings.model, permission=session.permission.describe())
         renderer.text("hello ")
         renderer.text("**world**")
         renderer.usage(TokenUsage(2, 3, 5), TokenUsage(2, 3, 5))
@@ -183,9 +1007,7 @@ async def test_tui_streams_answer_and_usage(
         assert prompt.has_focus
 
 
-async def test_tui_renders_tool_call_and_result(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_renders_tool_call_and_result(monkeypatch: Any, tmp_path: Path) -> None:
     """工具调用与结果各自成块，工具名和结果预览出现在对话区。"""
     app, _session = _make_app(monkeypatch, tmp_path)
 
@@ -197,6 +1019,7 @@ async def test_tui_renders_tool_call_and_result(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
         renderer.tool_call(call)
@@ -213,20 +1036,16 @@ async def test_tui_renders_tool_call_and_result(
         await _wait_idle(app, pilot)
         await pilot.pause()
 
-        calls = list(app.query(ToolCallLine))
-        assert len(calls) == 1
-        assert "read_file" in _plain(calls[0])
-
         results = list(app.query(ToolResultBlock))
         assert len(results) == 1
+        assert results[0].size.height == 1
         result_text = _plain(results[0])
+        assert "read_file" in result_text
         assert "line1" in result_text
-        assert "还有 1 行未显示" in result_text
+        assert "line2" not in result_text
 
 
-async def test_approval_enter_rejects_by_default(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_approval_enter_rejects_by_default(monkeypatch: Any, tmp_path: Path) -> None:
     """审批弹窗默认焦点在「拒绝」：按 Enter 得到 rejected，面板展示参数与 diff 统计。"""
     (tmp_path / "note.txt").write_text("old line\n", encoding="utf-8")
     app, _session = _make_app(monkeypatch, tmp_path)
@@ -299,6 +1118,7 @@ async def test_ctrl_c_cancels_running_turn(monkeypatch: Any, tmp_path: Path) -> 
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         renderer.text("开始生成")
         started.set()
@@ -323,9 +1143,7 @@ async def test_ctrl_c_cancels_running_turn(monkeypatch: Any, tmp_path: Path) -> 
         assert any("已取消本轮" in line for line in lines)
 
 
-async def test_slash_permission_updates_status(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_slash_permission_updates_status(monkeypatch: Any, tmp_path: Path) -> None:
     """斜杠命令复用行模式实现：/permission read-only 切换权限并刷新状态栏。"""
     app, session = _make_app(monkeypatch, tmp_path)
 
@@ -344,9 +1162,7 @@ async def test_slash_permission_updates_status(
         assert any("权限已切换为" in line for line in lines)
 
 
-async def test_resumed_session_replays_recent_messages(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_resumed_session_replays_recent_messages(monkeypatch: Any, tmp_path: Path) -> None:
     """恢复会话时把最近的用户/助手消息重放到对话区。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     store = SessionStore()
@@ -373,10 +1189,8 @@ async def test_resumed_session_replays_recent_messages(
         assert "之前的回答" in assistants[0].markdown.source
 
 
-async def test_tui_diff_result_is_highlighted(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
-    """run_command 的 diff 结果：放宽到前 12 行，+ 行绿色、- 行红色、@@ 青色。"""
+async def test_tui_diff_result_is_highlighted(monkeypatch: Any, tmp_path: Path) -> None:
+    """展开 diff 结果后，+ 行绿色、- 行红色、@@ 青色。"""
     app, _session = _make_app(monkeypatch, tmp_path)
     diff_text = "\n".join(
         [
@@ -400,6 +1214,7 @@ async def test_tui_diff_result_is_highlighted(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="run_command", arguments='{"command": "git diff"}')
         renderer.tool_call(call)
@@ -417,21 +1232,22 @@ async def test_tui_diff_result_is_highlighted(
         await pilot.pause()
 
         block = next(iter(app.query(ToolResultBlock)))
-        content = block.content
+        assert block.size.height == 1
+        await pilot.click(block)
+        assert isinstance(block.content, Group)
+        content = block.content.renderables[1]
         assert isinstance(content, Text)
         rendered = _plain(block)
         assert '-    return "old"' in rendered
         assert '+    return "new"' in rendered
-        assert "还有" not in rendered  # 8 行都在 12 行预览上限内
+        assert "还有" not in rendered
         styles = {str(span.style) for span in content.spans}
         assert "green" in styles
         assert "red" in styles
         assert "cyan" in styles
 
 
-async def test_tui_read_file_result_is_syntax_highlighted(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_read_file_result_is_syntax_highlighted(monkeypatch: Any, tmp_path: Path) -> None:
     """read_file 结果按后缀挑 lexer，用 rich Syntax 着色。"""
     app, _session = _make_app(monkeypatch, tmp_path)
 
@@ -443,6 +1259,7 @@ async def test_tui_read_file_result_is_syntax_highlighted(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="read_file", arguments='{"path": "demo.py"}')
         renderer.tool_call(call)
@@ -460,19 +1277,17 @@ async def test_tui_read_file_result_is_syntax_highlighted(
         await pilot.pause()
 
         block = next(iter(app.query(ToolResultBlock)))
+        assert block.size.height == 1
+        await pilot.click(block)
         content = block.content
         assert isinstance(content, Group)
-        syntax_parts = [
-            part for part in content.renderables if isinstance(part, Syntax)
-        ]
+        syntax_parts = [part for part in content.renderables if isinstance(part, Syntax)]
         assert len(syntax_parts) == 1
         assert "def hello" in syntax_parts[0].code
         assert "def hello" in _plain(block)
 
 
-async def test_slash_goal_sets_goal_and_runs_turn(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_slash_goal_sets_goal_and_runs_turn(monkeypatch: Any, tmp_path: Path) -> None:
     """合并 /goal 后 TUI 也能设置目标，并立即把目标条件作为问题跑一轮。"""
     app, session = _make_app(monkeypatch, tmp_path)
     asked: list[str] = []
@@ -485,6 +1300,7 @@ async def test_slash_goal_sets_goal_and_runs_turn(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         asked.append(question)
 
@@ -608,9 +1424,7 @@ async def test_tui_tab_cycles_permission_argument_and_ignores_plain_text(
         assert app.focused is prompt
 
 
-async def test_tui_tab_cycles_configured_model_candidates(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_tab_cycles_configured_model_candidates(monkeypatch: Any, tmp_path: Path) -> None:
     """Tab 对 /model 参数补全使用配置的选择器模型 id 并循环。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     settings = Settings(
@@ -654,9 +1468,7 @@ async def test_tui_tab_cycles_configured_model_candidates(
         assert app.focused is prompt
 
 
-async def test_tui_double_ctrl_c_on_empty_prompt_exits(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_double_ctrl_c_on_empty_prompt_exits(monkeypatch: Any, tmp_path: Path) -> None:
     """空闲空输入第一次 Ctrl+C 只提示确认，确认窗口内再按一次退出。"""
     app, _session = _make_app(monkeypatch, tmp_path)
 
@@ -676,9 +1488,7 @@ async def test_tui_double_ctrl_c_on_empty_prompt_exits(
         assert not app.is_running
 
 
-async def test_tui_ctrl_c_clears_draft_before_arming_exit(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_ctrl_c_clears_draft_before_arming_exit(monkeypatch: Any, tmp_path: Path) -> None:
     """空闲有草稿时 Ctrl+C 清空草稿，不提示退出也不退出。"""
     app, _session = _make_app(monkeypatch, tmp_path)
 
@@ -698,9 +1508,7 @@ async def test_tui_ctrl_c_clears_draft_before_arming_exit(
         assert "Ctrl+C 中断/连按退出" in hint
 
 
-async def test_tui_ctrl_c_after_cancelling_turn_can_exit(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_ctrl_c_after_cancelling_turn_can_exit(monkeypatch: Any, tmp_path: Path) -> None:
     """运行中 Ctrl+C 取消回合；空闲空输入连按两次 Ctrl+C 可退出。"""
     app, _session = _make_app(monkeypatch, tmp_path)
     started = asyncio.Event()
@@ -713,6 +1521,7 @@ async def test_tui_ctrl_c_after_cancelling_turn_can_exit(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         renderer.text("开始生成")
         started.set()
@@ -755,6 +1564,7 @@ async def test_tui_mounts_welcome_banner_and_clear_resets_transcript(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         renderer.text("第一轮回答")
         renderer.finish()
@@ -838,9 +1648,7 @@ async def test_tui_slash_menu_appears_for_commands_and_arguments_and_hides(
         assert not menu.display
 
 
-async def test_tui_shift_tab_cycles_safe_permissions(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+async def test_tui_shift_tab_cycles_safe_permissions(monkeypatch: Any, tmp_path: Path) -> None:
     """Shift+Tab 在 workspace-write 与 read-only 之间切换，不误切入 danger-full-access。"""
     app, session = _make_app(monkeypatch, tmp_path)
 
@@ -881,6 +1689,7 @@ async def test_tui_activity_bar_and_goal_bar_reflect_live_turn_state(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         renderer.start_status()
         renderer.status(StatusPhase.TOOL_RUNNING, "pytest")
@@ -936,6 +1745,7 @@ async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
         renderer: Any,
         *,
         responders: Any = None,
+        extensions: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="run_command", arguments='{"command": "ls"}')
         renderer.tool_call(call)
@@ -969,15 +1779,13 @@ async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
         assert "row4" not in _plain(block)
 
 
-async def test_tui_f1_opens_and_closes_help_screen(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
-    """按 F1 打开快捷键与命令速查面板，按 Esc 关闭并回到输入框。"""
+async def test_tui_f12_opens_and_closes_help_screen(monkeypatch: Any, tmp_path: Path) -> None:
+    """按 F12 打开快捷键与命令速查面板，按 Esc 关闭并回到输入框。"""
     app, _session = _make_app(monkeypatch, tmp_path)
 
     async with app.run_test(size=(104, 32)) as pilot:
         await pilot.pause()
-        await pilot.press("f1")
+        await pilot.press("f12")
         await pilot.pause()
         assert isinstance(app.screen, HelpScreen)
 
@@ -985,3 +1793,556 @@ async def test_tui_f1_opens_and_closes_help_screen(
         await pilot.pause()
         assert not isinstance(app.screen, HelpScreen)
         assert app.query_one("#prompt", PromptInput).has_focus
+
+
+async def test_tui_ctrl_o_maximizes_focused_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    """Ctrl+O 把焦点所在面板铺满主区域，再按还原；切到别的面板时自动还原。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf8")
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        chat = app.query_one("#chat")
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert app.screen.maximized is chat
+        assert chat.region.width == 120  # 铺满整个宽度
+        assert app.query_one("#topbar").region.height == 1  # 顶部栏仍然可见
+        assert "Ctrl+O 还原" in str(cast(Static, app.query_one("#hint")).content)
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert app.screen.maximized is None
+        assert "Ctrl+O 还原" not in str(cast(Static, app.query_one("#hint")).content)
+
+        panel = app.query_one("#files", Explorer)
+        await pilot.press("f3")
+        await pilot.pause()
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert app.screen.maximized is panel
+        panel.options.highlighted = panel.items.index((tmp_path / "a.py", False))
+        await pilot.press("enter")  # 预览文件、Esc 返回：都在最大化状态下进行
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        assert panel.mode == "preview" and app.screen.maximized is panel
+        await pilot.press("escape")
+        await pilot.pause()
+        assert panel.mode == "list" and app.screen.maximized is panel
+
+        await pilot.press("f1")  # 切到别的面板：先还原，目标面板才看得见
+        await pilot.pause()
+        assert app.screen.maximized is None
+        assert app.query_one("#session-pane").display
+
+        await pilot.press("f12")
+        await pilot.pause()
+        await pilot.press("ctrl+o")  # 弹窗上不生效
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen) and app.screen.maximized is None
+
+
+async def test_settings_rebinds_keys(monkeypatch: Any, tmp_path: Path) -> None:
+    """在设置页录制新快捷键：无效/冲突的键被拒绝，保存后立即生效并持久化。"""
+    from xsgent.tui.screens import KeyButton
+
+    app, _session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await pilot.press("f6")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-keys"
+        await pilot.pause()
+        button = screen.query_one("#key-maximize", KeyButton)
+        await pilot.click("#key-maximize")
+        await pilot.pause()
+        assert button.capturing
+        await pilot.press("f1")  # 已分配给「会话」：拒绝，且不触发全局快捷键
+        await pilot.pause()
+        assert button.capturing and app.screen is screen
+        await pilot.press("ctrl+m")  # 终端里等于回车：拒绝
+        await pilot.pause()
+        assert button.capturing and button.key == "ctrl+o"
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert not button.capturing and button.key == "ctrl+g"
+
+        files = screen.query_one("#key-panel-files", KeyButton)
+        await pilot.click("#key-panel-files")
+        await pilot.press("f7")
+        await pilot.pause()
+        assert files.key == "f7"
+
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert not isinstance(app.screen, SettingsScreen)
+        saved = json.loads((tmp_path / "xsgent-home/tui-keys.json").read_text())
+        assert saved == {"maximize": "ctrl+g", "panel.files": "f7"}
+
+        await pilot.press("ctrl+o")  # 旧键失效
+        await pilot.pause()
+        assert app.screen.maximized is None
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert app.screen.maximized is app.query_one("#chat")
+        await pilot.press("ctrl+g")
+        await pilot.press("f7")
+        await pilot.pause()
+        assert app.query_one("#files").display
+        assert "F7" in _plain(app.query_one("#files-toggle", Static))
+        assert "F7 目录" in str(app.query_one("#files", Explorer).border_title)
+
+    reopened, _ = _make_app(monkeypatch, tmp_path)  # 重启后保持
+    async with reopened.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        assert reopened.key_label("maximize") == "Ctrl+G"
+
+
+def _gated_turn(gates: dict[str, asyncio.Event], log: list[str]) -> FakeTurn:
+    """假回合：按提问文本找到对应的 Event，等它被 set 才结束，模拟长时间运行的任务。"""
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+        extensions: Any = None,
+    ) -> None:
+        log.append(f"start:{question}")
+        renderer.text(f"answer to {question}")
+        gate = gates.get(question)
+        if gate is not None:
+            await gate.wait()
+        log.append(f"end:{question}")
+        renderer.finish()
+
+    return fake_turn
+
+
+async def _until(pilot: Any, predicate: Callable[[], bool], timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.02)):
+        if predicate():
+            return
+        await pilot.pause(0.02)
+    raise AssertionError("条件在超时前没有满足")
+
+
+async def test_tasks_run_in_background_while_switching_sessions(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """回合在后台跑：输入框始终可用，可以新建/切换会话并同时跑别的会话。"""
+    app, first = _make_app(monkeypatch, tmp_path)
+    gates = {"slow": asyncio.Event(), "other": asyncio.Event()}
+    log: list[str] = []
+    monkeypatch.setattr(tui_app, "_run_agent_turn", _gated_turn(gates, log))
+
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "slow"
+        await pilot.press("enter")
+        await _until(pilot, lambda: "start:slow" in log)
+        assert app._busy and not prompt.disabled  # pyright: ignore[reportPrivateUsage]
+
+        await app.new_session()  # 运行中照样可以新建会话
+        await pilot.pause()
+        second = app.session
+        assert second.id != first.id and not app._busy  # pyright: ignore[reportPrivateUsage]
+        assert app.any_task_running
+        assert "后台任务 1" in _plain(app.query_one("#status", Static))
+
+        prompt.value = "other"  # 第二个会话同时跑
+        await pilot.press("enter")
+        await _until(pilot, lambda: "start:other" in log)
+        gates["other"].set()
+        await _until(pilot, lambda: "end:other" in log and not app._busy)  # pyright: ignore[reportPrivateUsage]
+        assert "end:slow" not in log
+
+        gates["slow"].set()  # 后台会话完成：标记为未读
+        await _until(pilot, lambda: not app.any_task_running)
+        assert app._views[first.id].unread  # pyright: ignore[reportPrivateUsage]
+
+        await app._activate_session(first, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        assert app.session is first and not app._views[first.id].unread  # pyright: ignore[reportPrivateUsage]
+        scroll = app._views[first.id].scroll  # pyright: ignore[reportPrivateUsage]
+        assert scroll is not None and scroll.display
+        texts = [m.markdown.source for m in scroll.query(AssistantMessage)]
+        assert texts == ["answer to slow"]  # 后台渲染的内容完整保留
+
+
+async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_path: Path) -> None:
+    """当前会话在跑时继续输入：排队，上一轮结束后按顺序执行；Ctrl+C 中断并丢弃排队。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    gates = {"one": asyncio.Event(), "three": asyncio.Event()}
+    log: list[str] = []
+    monkeypatch.setattr(tui_app, "_run_agent_turn", _gated_turn(gates, log))
+
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        for text in ("one", "two"):
+            prompt.value = text
+            await pilot.press("enter")
+            await pilot.pause()
+        view = app._view  # pyright: ignore[reportPrivateUsage]
+        assert list(view.queue) == ["two"] and log == ["start:one"]
+        gates["one"].set()
+        await _until(pilot, lambda: "end:two" in log)
+        assert log == ["start:one", "end:one", "start:two", "end:two"]
+
+        for text in ("three", "four"):
+            prompt.value = text
+            await pilot.press("enter")
+            await pilot.pause()
+        await _until(pilot, lambda: "start:three" in log)
+        await pilot.press("ctrl+c")
+        await _until(pilot, lambda: not app._busy)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause(0.1)
+        assert "start:four" not in log and not view.queue
+
+
+async def test_background_approval_waits_for_user(monkeypatch: Any, tmp_path: Path) -> None:
+    """后台会话需要审批时不打断当前会话；切过去才弹窗，结果交回后台回合。"""
+    app, first = _make_app(monkeypatch, tmp_path)
+    outcomes: list[ApprovalOutcome] = []
+    approval_turn = _approval_turn(outcomes)
+    gate = asyncio.Event()
+
+    async def fake_turn(*args: Any, **kwargs: Any) -> None:
+        await gate.wait()  # 等用户切走以后再请求审批
+        await approval_turn(*args, **kwargs)
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "write"
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.new_session()
+        await pilot.pause()
+        gate.set()
+        view = app._views[first.id]  # pyright: ignore[reportPrivateUsage]
+        await _until(pilot, lambda: bool(view.approvals))
+        assert not isinstance(app.screen, ApprovalScreen)  # 不打断当前会话
+        badge = view.badge()
+        assert badge is not None and "待审批" in badge[0]
+
+        await app._activate_session(first, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        screen = await _wait_for_screen(app, pilot)
+        assert screen is app.screen
+        await pilot.press("y")
+        await _until(pilot, lambda: not app.any_task_running)
+        assert outcomes == [ApprovalOutcome.ALLOWED_ONCE] and not view.approvals
+
+
+async def test_operations_are_logged_with_session_ids(monkeypatch: Any, tmp_path: Path) -> None:
+    """提交、任务开始/结束、切换、改名都写进日志，并带上会话 id，方便按会话排查。"""
+    from xsgent.logs import load_log_config, setup_logging
+
+    app, first = _make_app(monkeypatch, tmp_path)
+    setup_logging(load_log_config(env={}))
+    gates: dict[str, asyncio.Event] = {}
+    log_calls: list[str] = []
+    monkeypatch.setattr(tui_app, "_run_agent_turn", _gated_turn(gates, log_calls))
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "hello"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await app.new_session()
+        second = app.session
+        await pilot.press("f1")
+        await pilot.pause()
+        listing = app.query_one("#sessions", OptionList)
+        listing.highlighted = listing.get_option_index(first.id)
+        await pilot.press("r")
+        app.screen.query_one(Input).value = "新名字"
+        await pilot.press("enter")
+        await pilot.pause()
+
+    text = (tmp_path / "xsgent-home" / "logs" / "xsgent.log").read_text(encoding="utf8")
+    assert f"提交输入 session={first.id} 提问 5字" in text
+    assert f"任务开始 session={first.id}" in text
+    assert f"任务结束 session={first.id} 状态=done" in text
+    assert f"切换会话 {first.id} → {second.id}" in text
+    assert f"会话改名 session={first.id}" in text and "'新名字'" in text
+    assert "动作 explore('sessions')" in text
+    assert "hello" not in text.split("提交输入", 1)[1].split("\n", 1)[0]  # info 级不记全文
+
+
+async def test_settings_model_dropdown_fetches_list(monkeypatch: Any, tmp_path: Path) -> None:
+    """设置页从 /models 获取模型：下拉选择写入输入框；获取失败时提示手动输入。"""
+    from conftest import FakeModelsClient
+    from textual.widgets import Select
+
+    from xsgent import model_catalog
+
+    calls: list[str] = []
+
+    def make(settings: Settings, base_url: str, proxy: str | None) -> FakeModelsClient:
+        calls.append(base_url)
+        return FakeModelsClient(None if "broken" in base_url else ["model-x", "test-model"])
+
+    monkeypatch.setattr(model_catalog, "_client", make)
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.press("f6")
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        pick = screen.query_one("#model-pick", Select)
+        await _until(pilot, lambda: len(pick._options) > 2)  # pyright: ignore[reportPrivateUsage]
+        assert calls == ["http://test.example/v1"]
+        assert pick.value == "test-model"  # 当前模型在列表里时自动选中
+        assert "2 个可选模型" in _plain(screen.query_one("#models-status", Static))
+
+        pick.value = "model-x"
+        await pilot.pause()
+        assert screen.query_one("#model", Input).value == "model-x"
+        judge = screen.query_one("#judge-pick", Select)
+        judge.value = "test-model"
+        await pilot.pause()
+        assert screen.query_one("#judge-model", Input).value == "test-model"
+
+        screen.query_one("#base-url", Input).value = "http://broken.test/v1"
+        await pilot.click("#refresh-models")
+        await _until(
+            pilot, lambda: "获取模型列表失败" in _plain(screen.query_one("#models-status", Static))
+        )
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        saved = load_tui_settings(_settings())
+        assert saved.model == "model-x" and saved.judge_model == "test-model"
+
+
+async def test_settings_identity_tab_saves_globally(monkeypatch: Any, tmp_path: Path) -> None:
+    """身份页：名字写入 identity.json 并作用于当前会话与欢迎卡片；人设写入 SOUL.md / USER.md。"""
+    from textual.widgets import TextArea
+
+    from xsgent import persona
+
+    app, session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        assert "欢迎使用 xSgent" in _plain(app.query_one(WelcomeBanner))
+        await pilot.press("f6")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-identity"
+        await pilot.pause()
+        screen.query_one("#user-name", Input).value = "MGter"
+        screen.query_one("#soul", TextArea).text = "Be terse."
+        screen.query_one("#user-md", TextArea).text = "Prefers Chinese."
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert not isinstance(app.screen, SettingsScreen)
+
+        assert persona.load_identity() == {"user_name": "MGter", "agent_name": "xSgent"}
+        assert persona.read_text(persona.soul_path()) == "Be terse.\n"
+        assert persona.read_text(persona.user_profile_path()) == "Prefers Chinese.\n"
+        assert session.user_name == "MGter"
+        assert "你好，MGter" in _plain(app.query_one(WelcomeBanner))
+
+        await app.new_session()  # 新会话沿用全局名称
+        await pilot.pause()
+        assert app._session.user_name == "MGter"
+
+
+async def test_message_context_menu_copy_quote_and_fork(monkeypatch: Any, tmp_path: Path) -> None:
+    """右键消息：复制、引用到输入框；从助手回复/用户提问处分支出新会话。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    store = SessionStore()
+    session = store.create(tmp_path)
+    session.append_message({"role": "user", "content": "第一问"})
+    session.append_message({"role": "assistant", "content": "第一答"})
+    session.append_message({"role": "user", "content": "第二问"})
+    session.append_message({"role": "assistant", "content": "第二答"})
+    app = XsgentApp(settings=_settings(), root=tmp_path, store=store, session=session, resumed=True)
+    copied: list[str] = []
+    monkeypatch.delenv("TMUX", raising=False)  # 走 OSC 52 分支，别碰真实 tmux
+    monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+
+    async def choose(widget: Any, action: str) -> None:
+        await pilot.click(widget, button=3)
+        await pilot.pause()
+        assert isinstance(app.screen, MessageMenu)
+        menu = app.screen.query_one(OptionList)
+        menu.highlighted = menu.get_option_index(action)
+        await pilot.press("enter")
+        await pilot.pause()
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        first_answer = next(iter(app.query(AssistantMessage)))
+        await choose(first_answer, "copy")
+        assert copied == ["第一答"]
+        await choose(first_answer, "quote")
+        assert app.query_one(PromptInput).value == "「第一答」 "
+        app.query_one(PromptInput).value = ""
+
+        await choose(first_answer, "fork")
+        await _until(pilot, lambda: app.session.id != session.id)
+        fork = app.session
+        assert [m["content"] for m in fork.messages] == ["第一问", "第一答"]  # type: ignore[typeddict-item]
+        assert len(session.messages) == 4  # 原会话不受影响
+        view_scroll = app._view.scroll  # pyright: ignore[reportPrivateUsage]
+        assert view_scroll is not None
+        assert [w.text for w in view_scroll.query(AssistantMessage)] == ["第一答"]
+
+        await app._activate_session(session, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        second_question = next(w for w in app.query(UserMessage) if w.text == "第二问")
+        await choose(second_question, "fork")
+        await _until(pilot, lambda: app.session.id not in (session.id, fork.id))
+        assert [m["content"] for m in app.session.messages] == ["第一问", "第一答"]  # type: ignore[typeddict-item]
+        assert app.query_one(PromptInput).value == "第二问"
+
+
+async def test_message_menu_left_click_fallbacks(monkeypatch: Any, tmp_path: Path) -> None:
+    """右键被终端截走时的兜底：单击助手名称行、双击任意消息都能弹出菜单。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    store = SessionStore()
+    session = store.create(tmp_path)
+    session.append_message({"role": "user", "content": "问题"})
+    session.append_message({"role": "assistant", "content": "回答"})
+    app = XsgentApp(settings=_settings(), root=tmp_path, store=store, session=session, resumed=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        answer = app.query_one(AssistantMessage)
+        await pilot.click(answer.query_one(".assistant-name"))
+        await pilot.pause()
+        assert isinstance(app.screen, MessageMenu) and app.screen.kind == "assistant"
+        await pilot.press("escape")
+        await pilot.pause()
+
+        question = app.query_one(UserMessage)
+        await pilot.click(question)  # 单击用户消息不弹菜单
+        await pilot.pause()
+        assert not isinstance(app.screen, MessageMenu)
+        await pilot.click(question, times=2)
+        await pilot.pause()
+        assert isinstance(app.screen, MessageMenu) and app.screen.kind == "user"
+
+
+def test_copy_inside_tmux_uses_buffer_not_osc52(monkeypatch: Any, tmp_path: Path) -> None:
+    """tmux 里复制写 tmux 缓冲区，不发 OSC 52（外层终端不认会黑屏）。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    monkeypatch.setenv("TMUX", "/tmp/fake,1,0")
+    monkeypatch.setattr(tui_app.shutil, "which", lambda name: "/usr/bin/tmux")
+    calls: list[tuple[list[str], bytes]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> Any:
+        calls.append((args, kwargs["input"]))
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(tui_app.subprocess, "run", fake_run)
+    osc: list[str] = []
+    monkeypatch.setattr(app, "copy_to_clipboard", osc.append)
+    message = app._copy_text("回答")  # pyright: ignore[reportPrivateUsage]
+    assert calls == [(["/usr/bin/tmux", "load-buffer", "-"], "回答".encode())]
+    assert osc == [] and app.clipboard == "回答" and "tmux" in message
+
+
+async def test_next_question_suggestions(monkeypatch: Any, tmp_path: Path) -> None:
+    """回答结束后生成下一问建议：Tab 循环填入、点击填入；设置里关掉后不再生成。"""
+    from textual.widgets import Switch
+
+    from xsgent.agent import suggest
+    from xsgent.tui.widgets import SuggestionBar
+
+    app, _ = _make_app(monkeypatch, tmp_path)
+    calls: list[str] = []
+
+    async def fake_turn(settings: Settings, question: str, *args: Any, **kwargs: Any) -> None:
+        args[2].finish()
+
+    async def fake_suggest(settings: Settings, session: Session) -> list[str]:
+        calls.append(session.id)
+        return ["跑测试", "写文档", "提交代码"]
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+    monkeypatch.setattr(suggest, "suggest_followups", fake_suggest)
+    async with app.run_test(size=(110, 34)) as pilot:
+        bar = app.query_one(SuggestionBar)
+        prompt = app.query_one("#prompt", PromptInput)
+        assert not bar.display
+        prompt.value = "/help"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert calls == [] and not bar.display  # 斜杠命令不生成建议
+
+        prompt.value = "hi"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await _until(pilot, lambda: bar.suggestions == ["跑测试", "写文档", "提交代码"])
+        assert bar.display and "写文档" in _plain(bar)
+        await pilot.press("tab")
+        assert prompt.value == "跑测试"
+        await pilot.press("tab")
+        assert prompt.value == "写文档"
+        prompt.value = ""
+        await pilot.click(SuggestionBar, offset=(10, 2))
+        assert prompt.value == "提交代码"
+
+        await pilot.press("enter")  # 提交后旧建议立即清掉
+        await pilot.pause()
+        await _wait_idle(app, pilot)
+        await _until(pilot, lambda: len(calls) == 2 and bar.display)
+
+        await pilot.press("f6")
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-chat"
+        await pilot.pause()
+        switch = screen.query_one("#suggest-next", Switch)
+        assert switch.value
+        switch.value = False
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert not load_tui_settings(_settings()).suggest_next
+        assert not bar.display
+        prompt.value = "again"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert len(calls) == 2 and not bar.display
+
+
+def test_editor_command_prefers_visual_then_editor(monkeypatch: Any) -> None:
+    monkeypatch.setattr(explorer_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setenv("VISUAL", "nvim -u NONE")
+    monkeypatch.setenv("EDITOR", "nano")
+    assert explorer_module._editor_command() == ["nvim", "-u", "NONE"]  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.delenv("VISUAL")
+    assert explorer_module._editor_command() == ["nano"]  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.delenv("EDITOR")
+    assert explorer_module._editor_command() == ["vim"]  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_new_session_mounts_folded_system_prompt(monkeypatch: Any, tmp_path: Path) -> None:
+    """新会话开头有一条折叠的系统提示词，点击后展开全文。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        lines = [w for w in app.query(SystemLine) if "系统提示词（" in _plain(w)]
+        assert len(lines) == 1
+        line = lines[0]
+        assert "You are" not in _plain(line)  # 默认折叠，只显示首行
+        line.on_click(cast(Any, SimpleNamespace(stop=lambda: None)))
+        await pilot.pause()
+        assert "You are" in _plain(line)
+
+
+async def test_resumed_session_has_no_prompt_block(monkeypatch: Any, tmp_path: Path) -> None:
+    app, _session = _make_app(monkeypatch, tmp_path, resumed=True)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.3)
+        assert not [w for w in app.query(SystemLine) if "系统提示词（" in _plain(w)]

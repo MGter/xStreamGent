@@ -22,14 +22,15 @@ from xsgent.agent.sandbox_linux import (
     reset_sandbox_probe_cache,
     select_sandbox_provider,
 )
+from xsgent.agent.tools import ToolError, build_default_registry
+
+if sys.platform != "win32":
+    pytest.skip("Windows 受限令牌沙箱仅在 Windows 上运行", allow_module_level=True)
+
+# 导入时会加载 advapi32，必须先完成平台判断。
 from xsgent.agent.sandbox_windows import (
     WindowsRestrictedTokenProvider,
     probe_windows_sandbox,
-)
-from xsgent.agent.tools import ToolError, build_default_registry
-
-pytestmark = pytest.mark.skipif(
-    sys.platform != "win32", reason="Windows 受限令牌沙箱仅在 Windows 上运行"
 )
 
 

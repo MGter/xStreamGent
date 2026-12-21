@@ -21,16 +21,16 @@ from __future__ import annotations
 
 import asyncio  # 异步执行 shell 命令、等待超时
 import contextlib  # contextlib.suppress：忽略指定的异常
+import difflib  # edit_file 返回变更片段
+import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import signal  # SIGKILL 信号（仅 POSIX）
 import subprocess  # CREATE_NEW_PROCESS_GROUP 常量（仅 Windows）
 from collections.abc import Awaitable, Callable  # 处理函数的类型标注
 from dataclasses import dataclass, replace  # 定义简单的数据类
 from pathlib import Path  # 文件路径
-from typing import Any  # 任意类型
+from typing import TYPE_CHECKING, Any  # 任意类型
 
-# ChatCompletionToolParam 是 OpenAI SDK 里 tools 参数每一项的类型
-from openai.types.chat import ChatCompletionToolParam
 from pydantic import BaseModel, Field, ValidationError  # 参数校验
 
 from xsgent.agent.permissions import SandboxMode  # 沙箱模式
@@ -44,6 +44,10 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     validated_additional_writable_roots,
 )
 
+if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
+    # ChatCompletionToolParam 是 OpenAI SDK 里 tools 参数每一项的类型
+    from openai.types.chat import ChatCompletionToolParam
+
 # 工具输出最多保留多少字符；超过就截断，避免上下文被撑爆
 MAX_OUTPUT_CHARS = 20_000
 # shell 命令的默认超时时间（秒）
@@ -52,6 +56,14 @@ COMMAND_TIMEOUT_SECONDS = 30.0
 MAX_JUSTIFICATION_CHARS = 500
 # 是否运行在 Windows 上（决定 shell、进程终止与编码方式）
 IS_WINDOWS = os.name == "nt"
+# read_file 默认一次最多返回多少行
+DEFAULT_READ_LIMIT = 2000
+# read_file 单次返回的字符上限（比通用工具输出上限宽，2000 行普通代码能一次读完）
+READ_OUTPUT_CHARS = 40_000
+# read_file 单行最多保留多少字符（压缩后的 JS、长 JSON 行）
+MAX_LINE_CHARS = 2000
+# edit_file 结果里附带的 diff 最多多少行
+MAX_EDIT_DIFF_LINES = 80
 
 
 class ToolError(Exception):
@@ -83,9 +95,16 @@ def escalation_hint(mode: SandboxMode, *, tool_name: str) -> str:
 
 
 class ReadFileArgs(BaseModel):
-    """读取工作目录内的文本文件。"""
+    """读取工作目录内的文本文件（带行号，可分页）。"""
 
     path: str = Field(description="文件路径，相对工作目录；也可以写工作目录内的绝对路径")
+    offset: int = Field(default=1, ge=1, description="从第几行开始读（1 起）；默认 1")
+    limit: int = Field(
+        default=DEFAULT_READ_LIMIT,
+        ge=1,
+        le=DEFAULT_READ_LIMIT,
+        description=f"最多读多少行；默认 {DEFAULT_READ_LIMIT}",
+    )
 
 
 class WriteFileArgs(BaseModel):
@@ -93,6 +112,33 @@ class WriteFileArgs(BaseModel):
 
     path: str = Field(description="文件路径，相对工作目录")
     content: str = Field(description="写入文件的完整内容（会覆盖原文件）")
+    sandbox_permissions: SandboxMode | None = Field(
+        default=None,
+        description=(
+            "仅当需要越过当前沙箱时提供：申请本次调用使用的更宽模式。"
+            "必须与 justification 成对出现。"
+        ),
+    )
+    justification: str | None = Field(
+        default=None,
+        description="申请升权的一句话理由，会展示给用户并写入审计日志。",
+    )
+
+
+class EditFileArgs(BaseModel):
+    """在已有文件里做精确字符串替换；可选地申请一次性升权。"""
+
+    path: str = Field(description="文件路径，相对工作目录")
+    old_string: str = Field(
+        description=(
+            "要被替换的原文，必须与文件内容逐字一致（含缩进与空白）；"
+            "不要带上 read_file 输出的行号前缀。默认必须在文件里唯一。"
+        )
+    )
+    new_string: str = Field(description="替换后的新文本，必须与 old_string 不同")
+    replace_all: bool = Field(
+        default=False, description="为 true 时替换所有匹配；默认 false 要求匹配唯一"
+    )
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
         description=(
@@ -123,6 +169,50 @@ class RunCommandArgs(BaseModel):
     )
 
 
+class FileStateTracker:
+    """记录模型读过/写过的文件状态，防止盲写或覆盖外部修改。
+
+    已存在的文件必须先被 read_file 读过，且磁盘上的 (mtime, size) 与当时一致，
+    write_file / edit_file 才能修改它；新建文件不受限制。
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[Path, tuple[int, int]] = {}
+
+    @staticmethod
+    def _stamp(path: Path) -> tuple[int, int]:
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size
+
+    def record(self, path: Path) -> None:
+        """读或写成功后记下文件当前状态。"""
+        with contextlib.suppress(OSError):
+            self._seen[path] = self._stamp(path)
+
+    def check_writable(self, path: Path, raw_path: str) -> None:
+        """修改已有文件前检查：读过且读后没被改过。"""
+        if not path.exists():
+            return
+        seen = self._seen.get(path)
+        if seen is None:
+            raise ToolError(
+                f"{raw_path} 已存在，但本会话还没有读过它：先用 read_file 读取，再修改。"
+            )
+        try:
+            current = self._stamp(path)
+        except OSError as exc:
+            raise ToolError(f"无法检查文件状态：{exc}") from exc
+        if current != seen:
+            raise ToolError(
+                f"{raw_path} 在上次读取后被修改过（可能是用户或命令改的）："
+                "请重新 read_file 后再修改。"
+            )
+
+    def forget(self) -> None:
+        """清空记录（例如切换会话）。"""
+        self._seen.clear()
+
+
 @dataclass(frozen=True)
 class ToolContext:
     """工具执行时的环境：工作目录、逐调用策略与后端。"""
@@ -131,17 +221,29 @@ class ToolContext:
     confine: bool = True  # True=只允许访问工作目录内；False=允许任意路径
     policy: SandboxExecutionPolicy | None = None
     provider: SandboxProvider | None = None
+    files: FileStateTracker | None = None  # 读写状态跟踪；None 表示不检查
+
+    def record_file(self, path: Path) -> None:
+        if self.files is not None:
+            self.files.record(path)
+
+    def check_writable(self, path: Path, raw_path: str) -> None:
+        if self.files is not None:
+            self.files.check_writable(path, raw_path)
+
+    def display_path(self, path: Path) -> Path:
+        """工作区内显示相对路径，工作区外显示绝对路径。"""
+        try:
+            return path.relative_to(self.root)
+        except ValueError:
+            return path
 
     @property
     def effective_policy(self) -> SandboxExecutionPolicy:
         """没有显式策略时，按 confine 开关推导默认策略（兼容直接调用）。"""
         if self.policy is not None:
             return self.policy
-        mode = (
-            SandboxMode.WORKSPACE_WRITE
-            if self.confine
-            else SandboxMode.DANGER_FULL_ACCESS
-        )
+        mode = SandboxMode.WORKSPACE_WRITE if self.confine else SandboxMode.DANGER_FULL_ACCESS
         return SandboxExecutionPolicy(mode=mode, workspace_root=self.root)
 
     def resolve_path(self, raw_path: str, *, for_write: bool = False) -> Path:
@@ -162,9 +264,7 @@ class ToolContext:
                 raise ToolError(str(exc)) from exc
             allowed.extend(root.resolve() for root in extra)
         if not any(resolved.is_relative_to(root) for root in allowed):
-            raise ToolError(
-                f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件"
-            )
+            raise ToolError(f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件")
         return resolved
 
 
@@ -174,12 +274,31 @@ ToolHandler = Callable[[Any, ToolContext], Awaitable[str]]
 
 @dataclass(frozen=True)
 class Tool:
-    """一个工具的全部信息。"""
+    """一个工具的全部信息。
+
+    内置工具用 Pydantic 模型（``args_model``）校验参数并生成 Schema；外部工具（MCP）
+    没有 Pydantic 模型，``args_model`` 为 None，改用 ``parameters`` 里的原始 JSON
+    Schema，处理函数收到解析后的参数字典，由外部服务器自己校验。
+    """
 
     name: str  # 工具名，模型调用时用这个名字
     description: str  # 给模型看的说明：这个工具做什么
-    args_model: type[BaseModel]  # Pydantic 模型，用来校验和生成参数 Schema
+    args_model: type[BaseModel] | None  # Pydantic 模型；None 表示用 parameters
     handler: ToolHandler  # 真正干活儿的异步函数
+    parameters: dict[str, Any] | None = None  # 原始 JSON Schema（args_model 为 None 时）
+    source: str = "builtin"  # 来源：builtin 或 mcp:<服务器名>
+    requires_approval: bool = False  # 非 danger 模式下每次调用前是否需要审批
+    approval_reason: str | None = None  # 审批时展示的说明
+    read_only: bool = False  # 只读、无副作用：同一回复里相邻的只读调用可以并发执行
+
+    def parameters_schema(self) -> dict[str, Any]:
+        """发给模型的参数 JSON Schema。"""
+        if self.args_model is not None:
+            # model_json_schema() 会根据 Pydantic 模型自动生成参数说明
+            return self.args_model.model_json_schema()
+        if self.parameters is not None:
+            return dict(self.parameters)
+        return {"type": "object", "properties": {}}
 
 
 def shell_argv(command: str) -> list[str]:
@@ -204,7 +323,7 @@ def _spawn_options() -> dict[str, Any]:
 
 
 async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
-    """read_file 工具的实现。"""
+    """read_file 工具的实现：带行号、按 offset/limit 分页。"""
     path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
     if path.is_dir():  # Windows 对目录 open() 报 PermissionError，统一先按目录处理
         raise ToolError(f"目标是目录，不是文件：{args.path}")
@@ -218,7 +337,42 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         raise ToolError(f"文件不是 UTF-8 文本：{args.path}") from exc
     except OSError as exc:  # 权限不足等其他 I/O 错误
         raise ToolError(f"读取文件失败：{exc}") from exc
-    return truncate_output(text)  # 结果过长时截断
+    context.record_file(path)
+    return format_numbered_lines(text, offset=args.offset, limit=args.limit)
+
+
+def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) -> str:
+    """把文本按 ``cat -n`` 风格加行号，取 [offset, offset+limit) 行，并控制总字符数。"""
+    lines = text.splitlines()
+    total = len(lines)
+    if total == 0:
+        return "（空文件）"
+    if offset > total:
+        raise ToolError(f"offset={offset} 超出文件总行数 {total}")
+    out: list[str] = []
+    used = 0
+    budget = max(READ_OUTPUT_CHARS - 200, 0)  # 给末尾的分页提示留出空间
+    end = offset - 1
+    for number in range(offset, min(total, offset - 1 + limit) + 1):
+        line = lines[number - 1]
+        if len(line) > MAX_LINE_CHARS:
+            line = line[:MAX_LINE_CHARS] + f"…[本行共 {len(lines[number - 1])} 字符，已截断]"
+        rendered = f"{number:>6}\t{line}"
+        if out and used + len(rendered) + 1 > budget:
+            break
+        out.append(rendered)
+        used += len(rendered) + 1
+        end = number
+    result = "\n".join(out)
+    if end < total:
+        result += (
+            f"\n...[文件共 {total} 行，本次显示第 {offset}-{end} 行；继续读取请传 offset={end + 1}]"
+        )
+    if len(result) > READ_OUTPUT_CHARS:  # 单行仍超长（或上限被调小）时兜底
+        result = (
+            result[:READ_OUTPUT_CHARS] + f"\n...[输出过长，已截断；原始长度 {len(result)} 字符]"
+        )
+    return result
 
 
 async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
@@ -231,17 +385,88 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
             f"[sandbox: file-write denied under read-only mode] {args.path}。"
             + escalation_hint(policy.mode, tool_name="write_file")
         )
+    if path.is_dir():
+        raise ToolError(f"目标是目录，不是文件：{args.path}")
+    context.check_writable(path, args.path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)  # 自动创建不存在的父目录
         path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
+    context.record_file(path)
     # 显示相对路径更短；danger 模式下文件可能在根目录之外，这时直接显示绝对路径
+    return f"已写入 {context.display_path(path)}（{len(args.content)} 字符）"
+
+
+def _edit_diff(old_text: str, new_text: str, shown: str) -> str:
+    """生成带 3 行上下文的 unified diff；过长时截断。"""
+    diff = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            new_text.splitlines(),
+            fromfile=f"a/{shown}",
+            tofile=f"b/{shown}",
+            lineterm="",
+            n=3,
+        )
+    )
+    if len(diff) > MAX_EDIT_DIFF_LINES:
+        omitted = len(diff) - MAX_EDIT_DIFF_LINES
+        diff = [*diff[:MAX_EDIT_DIFF_LINES], f"...[diff 还有 {omitted} 行未显示]"]
+    return "\n".join(diff)
+
+
+async def _edit_file(args: EditFileArgs, context: ToolContext) -> str:
+    """edit_file 工具的实现：精确字符串替换，保留原有换行风格。"""
+    policy = context.effective_policy
+    path = context.resolve_path(args.path, for_write=True)
+    if policy.mode is SandboxMode.READ_ONLY:
+        raise ToolError(
+            f"[sandbox: file-write denied under read-only mode] {args.path}。"
+            + escalation_hint(policy.mode, tool_name="edit_file")
+        )
+    if path.is_dir():
+        raise ToolError(f"目标是目录，不是文件：{args.path}")
+    if not path.exists():
+        raise ToolError(f"文件不存在：{args.path}；新建文件请用 write_file")
+    if args.old_string == "":
+        raise ToolError("old_string 不能为空；新建或整体重写文件请用 write_file")
+    if args.old_string == args.new_string:
+        raise ToolError("old_string 与 new_string 相同，没有需要修改的内容")
+    context.check_writable(path, args.path)
     try:
-        shown = path.relative_to(context.root)
-    except ValueError:
-        shown = path
-    return f"已写入 {shown}（{len(args.content)} 字符）"
+        # 按字节读写，保留原文件的 \r\n 等换行风格
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ToolError(f"文件不是 UTF-8 文本：{args.path}") from exc
+    except OSError as exc:
+        raise ToolError(f"读取文件失败：{exc}") from exc
+
+    old, new = args.old_string, args.new_string
+    count = text.count(old)
+    if count == 0 and "\r\n" in text and "\r\n" not in old:
+        # Windows 换行文件：模型给的是 \n，按文件风格换算后再试
+        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+        count = text.count(old)
+    if count == 0:
+        raise ToolError(
+            f"在 {args.path} 里没有找到 old_string。请确认缩进、空白与文件完全一致"
+            "（read_file 输出的行号前缀不属于文件内容），必要时重新 read_file。"
+        )
+    if count > 1 and not args.replace_all:
+        raise ToolError(
+            f"old_string 在 {args.path} 里匹配到 {count} 处：加入更多上下文使其唯一，"
+            "或设置 replace_all=true 全部替换。"
+        )
+    updated = text.replace(old, new) if args.replace_all else text.replace(old, new, 1)
+    try:
+        path.write_bytes(updated.encode("utf-8"))
+    except OSError as exc:
+        raise ToolError(f"写入文件失败：{exc}") from exc
+    context.record_file(path)
+    shown = context.display_path(path).as_posix()
+    replaced = count if args.replace_all else 1
+    return f"已编辑 {shown}（替换 {replaced} 处）\n{_edit_diff(text, updated, shown)}"
 
 
 def _windows_oem_encoding() -> str:
@@ -428,7 +653,7 @@ def _prune_unused_defs(schema: dict[str, Any]) -> None:
 
 
 ESCALATION_FIELDS = ("sandbox_permissions", "justification")
-ESCALATION_TOOLS = frozenset({"write_file", "run_command"})
+ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "run_command"})
 
 
 class ToolRegistry:
@@ -443,7 +668,8 @@ class ToolRegistry:
     ) -> None:
         # 固定工作目录和路径限制开关；逐调用策略在执行时传入
         self.root = root.resolve()
-        self.context = ToolContext(root=self.root, confine=confine_to_root)
+        self.files = FileStateTracker()  # 读写状态跟踪（同一注册表内共享）
+        self.context = ToolContext(root=self.root, confine=confine_to_root, files=self.files)
         self.provider = provider
         self._confine_to_root = confine_to_root
         self._tools: dict[str, Tool] = {}  # 工具名 → 工具对象
@@ -453,6 +679,10 @@ class ToolRegistry:
         if tool.name in self._tools:
             raise ValueError(f"工具重复注册：{tool.name}")
         self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        """按名字取工具；不存在返回 None。"""
+        return self._tools.get(name)
 
     def list_tools(self) -> list[Tool]:
         """按注册顺序返回所有工具（用于 /tools 命令展示）。"""
@@ -465,8 +695,7 @@ class ToolRegistry:
         """
         result: list[ChatCompletionToolParam] = []
         for tool in self._tools.values():
-            # model_json_schema() 会根据 Pydantic 模型自动生成参数说明
-            schema = tool.args_model.model_json_schema()
+            schema = tool.parameters_schema()
             if (
                 not include_escalation
                 and tool.name in ESCALATION_TOOLS
@@ -509,11 +738,20 @@ class ToolRegistry:
         tool = self._tools.get(name)
         if tool is None:
             raise ToolError(f"未知工具：{name}")
-        try:
-            # 把模型给的 JSON 字符串解析并校验成对应的 Pydantic 对象
-            args = tool.args_model.model_validate_json(arguments or "{}")
-        except ValidationError as exc:
-            raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
+        args: Any
+        if tool.args_model is not None:
+            try:
+                # 把模型给的 JSON 字符串解析并校验成对应的 Pydantic 对象
+                args = tool.args_model.model_validate_json(arguments or "{}")
+            except ValidationError as exc:
+                raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
+        else:
+            try:
+                args = json.loads(arguments or "{}")
+            except json.JSONDecodeError as exc:
+                raise ToolError(f"工具 {name} 的参数不是合法 JSON：{exc}") from exc
+            if not isinstance(args, dict):
+                raise ToolError(f"工具 {name} 的参数必须是 JSON 对象")
         effective = policy if policy is not None else self.default_policy()
         context = replace(
             self.context,
@@ -531,32 +769,51 @@ def build_default_registry(
     confine_to_root: bool = True,
     provider: SandboxProvider | None = None,
 ) -> ToolRegistry:
-    """创建带三个内置工具的注册表；confine_to_root=False 时允许访问工作目录外。"""
-    registry = ToolRegistry(
-        root, confine_to_root=confine_to_root, provider=provider
-    )
+    """创建带内置工具（读/写/编辑/命令/搜索）的注册表。
+
+    confine_to_root=False 时允许访问工作目录外。
+    """
+    registry = ToolRegistry(root, confine_to_root=confine_to_root, provider=provider)
 
     registry.register(
         Tool(
             name="read_file",
             description=(
-                "读取 UTF-8 文本文件，返回文件内容。读操作限制在活跃工作区内"
+                "读取 UTF-8 文本文件，返回带行号的内容"
+                "（格式：行号 + Tab + 原文，行号不属于文件内容）。"
+                f"默认从第 1 行起最多 {DEFAULT_READ_LIMIT} 行；大文件用 offset/limit 分页。"
+                "修改已有文件前必须先读过它。读操作限制在活跃工作区内"
                 "（danger-full-access 除外），不需要审批。"
             ),
             args_model=ReadFileArgs,
             handler=_read_file,
+            read_only=True,
         )
     )
     registry.register(
         Tool(
             name="write_file",
             description=(
-                "创建或覆盖文件，返回写入结果；content 必须是完整文件内容。"
+                "创建新文件或整体覆盖文件，返回写入结果；content 必须是完整文件内容。"
+                "覆盖已有文件前必须先 read_file；局部修改请用 edit_file。"
                 "workspace-write 下工作区内直接写入；read-only 拒绝写入。"
                 "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
             ),
             args_model=WriteFileArgs,
             handler=_write_file,
+        )
+    )
+    registry.register(
+        Tool(
+            name="edit_file",
+            description=(
+                "在已有文件里把 old_string 精确替换为 new_string，返回替换次数和 diff。"
+                "修改已有文件时优先用它而不是 write_file。old_string 必须与文件内容逐字一致且唯一"
+                "（或设置 replace_all=true）；调用前必须先 read_file 读过该文件。"
+                "沙箱规则与 write_file 相同。"
+            ),
+            args_model=EditFileArgs,
+            handler=_edit_file,
         )
     )
 
@@ -590,4 +847,12 @@ def build_default_registry(
             handler=run_command_handler,
         )
     )
+    # grep / glob 在单独模块里（它依赖本模块的 Tool 等类型），这里延迟导入避免循环
+    from xsgent.agent.calc_tool import register_calc_tool
+    from xsgent.agent.search_tools import register_search_tools
+    from xsgent.agent.symbols.tools import register_symbol_tools
+
+    register_search_tools(registry)
+    register_symbol_tools(registry)
+    register_calc_tool(registry)
     return registry

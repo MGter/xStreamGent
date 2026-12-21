@@ -31,12 +31,23 @@ def _registry(root: Path, **kwargs: Any) -> Any:
 
 
 def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
-    """三个内置工具都生成了 Schema，升权字段按需公布。"""
+    """内置工具都生成了 Schema，升权字段按需公布。"""
     registry = _registry(tmp_path)
     schemas = registry.schemas()
 
     names = {schema["function"]["name"] for schema in schemas}
-    assert names == {"read_file", "write_file", "run_command"}
+    assert names == {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "grep",
+        "glob",
+        "outline",
+        "read_symbol",
+        "find_symbol",
+        "calculate",
+    }
 
     # read_file 的参数 Schema 里有 path 字段
     read_schema = next(s for s in schemas if s["function"]["name"] == "read_file")
@@ -62,7 +73,7 @@ async def test_read_file_returns_content(tmp_path: Path) -> None:
 
     result = await registry.execute("read_file", json.dumps({"path": "a.txt"}))
 
-    assert result == "hello 世界"
+    assert result == "     1\thello 世界"
 
 
 async def test_read_file_rejects_path_outside_workspace(tmp_path: Path) -> None:
@@ -125,7 +136,9 @@ async def test_confine_false_allows_outside_workspace(tmp_path: Path) -> None:
     registry = build_default_registry(workspace, confine_to_root=False)
 
     # 读工作目录之外的文件：之前会“路径越界”，现在可以读
-    assert await registry.execute("read_file", json.dumps({"path": "../outside.txt"})) == "out"
+    assert await registry.execute("read_file", json.dumps({"path": "../outside.txt"})) == (
+        "     1\tout"
+    )
     # 写工作目录之外的文件也可以
     await registry.execute(
         "write_file", json.dumps({"path": str(tmp_path / "new.txt"), "content": "x"})
@@ -215,13 +228,13 @@ def test_truncate_output(monkeypatch: Any) -> None:
 
 async def test_read_file_output_is_truncated(tmp_path: Path, monkeypatch: Any) -> None:
     """read_file 的返回值同样受输出上限约束。"""
-    monkeypatch.setattr(tools, "MAX_OUTPUT_CHARS", 5)
+    monkeypatch.setattr(tools, "READ_OUTPUT_CHARS", 5)
     (tmp_path / "big.txt").write_text("0123456789", encoding="utf-8")
     registry = _registry(tmp_path)
 
     result = await registry.execute("read_file", json.dumps({"path": "big.txt"}))
 
-    assert result.startswith("01234")
+    assert result.startswith("     ")
     assert "已截断" in result
 
 

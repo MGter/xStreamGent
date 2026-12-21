@@ -1,0 +1,960 @@
+"""Workspace browser for the conversation screen."""
+
+import asyncio
+import codecs
+import contextlib
+import os
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, ClassVar, cast
+
+from rich.text import Text
+from textual import events, on, work
+from textual.app import ComposeResult, SuspendNotSupported
+from textual.binding import BindingType
+from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
+from textual.screen import ModalScreen
+from textual.timer import Timer
+from textual.widgets import Input, OptionList, Static
+
+from xsgent.tui.preview import (
+    DocumentCache,
+    PreviewDocument,
+    PreviewView,
+    build_document,
+    message_document,
+    warm,
+)
+
+_PREVIEW_LIMIT = 1024 * 1024  # 预览读取上限：预览已虚拟化，大文件也不会卡界面
+_PREFETCH_DELAY = 0.12  # 光标停稳多久后预读（防抖，快速滚动列表时不做无用功）
+
+
+def _entries(root: Path, folder: Path) -> list[tuple[Path, bool]]:
+    if not folder.resolve().is_relative_to(root):
+        raise ValueError("目录超出工作区")
+    items = [(p, p.is_dir()) for p in folder.iterdir() if not p.is_symlink()]
+    items.sort(key=lambda item: (not item[1], item[0].name.casefold()))
+    if folder != root:
+        items.insert(0, (folder.parent, True))
+    return items
+
+
+def _search_terms(query: str) -> tuple[list[str], list[str]]:
+    """把搜索框内容拆成（必须包含的词, 排除的词）：空格分隔，`!` 开头为排除，忽略大小写。"""
+    include: list[str] = []
+    exclude: list[str] = []
+    for term in query.casefold().split():
+        if term.startswith("!"):
+            if term[1:]:
+                exclude.append(term[1:])
+        else:
+            include.append(term)
+    return include, exclude
+
+
+def _editor_command() -> list[str] | None:
+    """外部编辑器命令：$VISUAL → $EDITOR → vim → vi；找不到可执行文件返回 None。"""
+    for candidate in (os.environ.get("VISUAL"), os.environ.get("EDITOR"), "vim", "vi"):
+        if not candidate:
+            continue
+        try:
+            command = shlex.split(candidate)
+        except ValueError:
+            continue
+        if command and shutil.which(command[0]):
+            return command
+    return None
+
+
+def _walk_files(root: Path, base: Path, limit: int = 50_000) -> list[Path]:
+    """没有 rg 时的递归文件列表：跳过 .git 和符号链接，最多 limit 个。"""
+    if not base.resolve().is_relative_to(root):
+        raise ValueError("目录超出工作区")
+    result: list[Path] = []
+    for current, dirs, names in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d != ".git" and not Path(current, d).is_symlink())
+        for name in sorted(names):
+            path = Path(current, name)
+            if not path.is_symlink():
+                result.append(path)
+                if len(result) >= limit:
+                    return result
+    return result
+
+
+_CacheKey = tuple[Path, int, int]
+
+
+def _cache_key(root: Path, path: Path) -> _CacheKey:
+    target = path.resolve(strict=True)
+    if not target.is_relative_to(root) or not target.is_file():
+        raise ValueError("仅预览工作区内的普通文件")
+    stat = target.stat()
+    return target, stat.st_mtime_ns, stat.st_size
+
+
+def _load_file(root: Path, key: _CacheKey) -> PreviewDocument:
+    """后台线程：读文件、切行，并预先高亮第一屏（打开时不会先闪一下纯文本）。"""
+    target = key[0]
+    if not target.is_relative_to(root):
+        raise ValueError("仅预览工作区内的普通文件")
+    with target.open("rb") as stream:
+        data = stream.read(_PREVIEW_LIMIT + 1)
+    return _document(data, target)
+
+
+async def _git(root: Path, *command: str) -> bytes:
+    args = ["git", "--literal-pathspecs", "-c", "core.fsmonitor=false", *command]
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=root,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    assert process.stdout is not None
+    try:
+        async with asyncio.timeout(10):
+            try:
+                return await process.stdout.readexactly(_PREVIEW_LIMIT + 1)
+            except asyncio.IncompleteReadError as end:
+                if await process.wait():
+                    raise ValueError("Git 读取失败，请检查当前目录是否属于 Git 仓库") from None
+                return end.partial
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
+
+
+def _document(data: bytes, path: Path | None) -> PreviewDocument:
+    """把读到的字节变成预览文档；path 为 None 表示 git diff 输出。"""
+    truncated = len(data) > _PREVIEW_LIMIT
+    if b"\0" in data:
+        return message_document("二进制文件，无法预览")
+    try:
+        content = codecs.getincrementaldecoder("utf8")(
+            errors="strict" if path else "replace"
+        ).decode(data[:_PREVIEW_LIMIT], final=not truncated)
+    except UnicodeDecodeError:
+        return message_document("无法按 UTF-8 解码")
+    if not content:
+        return message_document("空文件" if path else "没有变更")
+    if path is None:
+        kind = "diff"
+    elif path.suffix.lower() in (".md", ".markdown"):
+        kind = "markdown"
+    else:
+        kind = "code"
+    doc = build_document(content, path, kind=kind)
+    doc.truncated = truncated
+    warm(doc)
+    return doc
+
+
+_DIFF = ("diff", "--relative", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color")
+
+
+async def _changes(root: Path, staged: bool) -> dict[Path, str]:
+    args = (*_DIFF, "--cached") if staged else _DIFF
+    raw = await _git(root, *args, "--name-status", "-z", "--", ".")
+    fields = raw.split(b"\0")[:-1]
+    changes = {
+        root / os.fsdecode(name): status.decode("ascii")
+        for status, name in zip(fields[::2], fields[1::2], strict=False)
+    }
+    if not staged:
+        others = await _git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
+        changes.update({root / os.fsdecode(name): "?" for name in others.split(b"\0")[:-1]})
+    return changes
+
+
+_STATUS = ("status", "--porcelain=v2", "--branch", "--untracked-files=no", "-z")
+_LOG_LIMIT = 200
+_LOG = (
+    "log",
+    "--graph",
+    "--all",
+    "--decorate=short",
+    "--no-color",
+    "-n",
+    str(_LOG_LIMIT),
+    "--format=%x1f%h%x1f%D%x1f%s",
+)
+_SHOW = ("show", "--no-color", "--no-ext-diff", "--no-textconv", "--stat", "--patch")
+
+
+def _parse_branch(raw: bytes) -> str:
+    """把 `git status --porcelain=v2 --branch` 的头部变成 `master@bade6b1 ↑0↓0`。"""
+    info: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        if not entry.startswith(b"# branch."):
+            continue
+        key, _, value = entry[len(b"# branch.") :].decode("utf8", "replace").partition(" ")
+        info[key] = value
+    head = info.get("head", "")
+    oid = info.get("oid", "")
+    if not head:
+        return ""
+    label = f"{head}@{'无提交' if oid == '(initial)' else oid[:7]}"
+    ahead, _, behind = info.get("ab", "").partition(" ")
+    if ahead and behind:
+        label += f" ↑{ahead.lstrip('+')}↓{behind.lstrip('-')}"
+    return label
+
+
+def _parse_log(raw: bytes) -> list[tuple[str, str | None, str, str]]:
+    """解析带 --graph 的 log：返回 (图形前缀, 短 hash 或 None, 引用, 标题)。"""
+    rows: list[tuple[str, str | None, str, str]] = []
+    for line in raw.decode("utf8", "replace").splitlines():
+        graph, sep, rest = line.partition("\x1f")
+        if not sep:
+            rows.append((line, None, "", ""))
+            continue
+        sha, _, rest = rest.partition("\x1f")
+        refs, _, subject = rest.partition("\x1f")
+        rows.append((graph, sha, refs, subject))
+    return rows
+
+
+def _log_label(graph: str, sha: str | None, refs: str, subject: str) -> Text:
+    label = Text(graph, style="magenta")
+    if sha is None:
+        return label
+    label.append(sha, style="yellow")
+    if refs:
+        label.append(f" ({refs})", style="bold green")
+    label.append(f" {subject}")
+    return label
+
+
+class _EntryList(OptionList):
+    """目录列表：单击只移动光标，双击才进入目录/打开文件（键盘 Enter 不受影响）。"""
+
+    async def _on_click(self, event: events.Click) -> None:
+        if event.chain < 2:
+            event.prevent_default()
+            index = event.style.meta.get("option")
+            if index is not None and not self.get_option_at_index(index).disabled:
+                self.highlighted = index
+
+
+class Explorer(Vertical):
+    DEFAULT_CSS = """
+    Explorer { display: none; width: 1fr; height: 1fr; border: round $panel; }
+    Explorer:focus-within { border: round $primary; }
+    Explorer > OptionList { height: 1fr; border: none; padding: 0; scrollbar-size-vertical: 1; }
+    Explorer > #file-preview { display: none; height: 1fr; padding: 0 1; }
+    Explorer > #transfer-bar {
+        display: none; height: 1; background: $surface; align: right middle;
+    }
+    .transfer-button {
+        width: auto; height: 1; padding: 0 1; color: $primary; text-style: bold;
+    }
+    .transfer-button:hover { background: $boost; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        ("escape", "back", "返回"),
+        ("left,backspace", "parent", "上级目录"),
+        ("right,enter", "open_selected", "进入目录/打开文件"),
+        ("slash", "find", "递归搜索当前目录"),
+        ("ctrl+shift+f", "full_text_search", "全文搜索"),
+        ("h", "parent", "上级目录"),
+        ("l", "open_selected", "进入目录/打开文件"),
+        ("j", "cursor_down", "下一项"),
+        ("k", "cursor_up", "上一项"),
+        ("ctrl+u", "page_up", "上翻半页"),
+        ("ctrl+d", "page_down", "下翻半页"),
+        ("ctrl+b", "page_up", "上翻一页"),
+        ("ctrl+f", "page_down", "下翻一页"),
+        ("g", "top", "顶部"),
+        ("shift+g", "bottom", "底部"),
+        ("q", "close_panel", "关闭面板"),
+        ("r", "reload", "刷新"),
+        ("s", "stage_view", "暂存区"),
+        ("L,shift+l", "history", "提交历史"),
+        ("v", "edit", "用 $EDITOR 编辑"),
+    ]
+
+    def __init__(self, root: Path, *, git: bool = False) -> None:
+        super().__init__(id="git" if git else "files")
+        self.root = self.folder = root.resolve()
+        self.git, self.staged = git, False
+        self.items: list[tuple[Path, bool]] = []
+        self.changes: dict[Path, str] = {}
+        self.selection: dict[Path, int] = {}
+        self.options = _EntryList()
+        self.preview = PreviewView(id="file-preview")
+        self._cache = DocumentCache()
+        self._prefetch_timer: Timer | None = None
+        self.mode = "list"
+        self.view_path: Path | None = None
+        self.view_diff = False
+        self.view_staged = False
+        self.view_commit: str | None = None
+        self.branch = ""
+        self.history = False
+        self.commits: list[str | None] = []
+        self.history_index = 0
+
+    def compose(self) -> ComposeResult:
+        yield self.options
+        yield self.preview
+        with Horizontal(id="transfer-bar"):
+            yield Static(" [↑ 上传] ", markup=False, id="upload-button", classes="transfer-button")
+            yield Static(
+                " [↓ 下载] ", markup=False, id="download-button", classes="transfer-button"
+            )
+
+    def on_mount(self) -> None:
+        self._update_transfer_bar()
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if self.mode == "preview":
+            return action in (
+                "back",
+                "parent",
+                "reload",
+                "edit",
+                "close_panel",
+                "cursor_down",
+                "cursor_up",
+                "page_down",
+                "page_up",
+                "top",
+                "bottom",
+            )
+        return True
+
+    def _key(self, action_id: str, fallback: str) -> str:
+        """当前键位的显示名（键位可在设置里修改）；脱离 XsgentApp 使用时退回默认。"""
+        label = getattr(self.app, "key_label", None)
+        return str(label(action_id)) if callable(label) else fallback
+
+    def refresh_header(self) -> None:
+        self._update_header()
+
+    def _update_header(self) -> None:
+        files = f"{self._key('panel.files', 'F3')} 目录"
+        git = f"{self._key('panel.git', 'F4')} Git"
+        branch = f"{self.branch} · " if self.branch else ""
+        if self.mode == "preview" and self.view_commit is not None:
+            self.border_title = Text(f"{git} · {branch}提交 {self.view_commit}")
+            self.border_subtitle = "r 刷新 · Esc 返回"
+        elif self.mode == "preview" and self.view_path is not None:
+            prefix = f"{git} · " if self.view_diff else f"{files} · "
+            self.border_title = Text(f"{prefix}{self.view_path.relative_to(self.root)}")
+            self.border_subtitle = (
+                "r 刷新 · Esc 返回" if self.view_diff else "v 编辑 · r 刷新 · Esc 返回"
+            )
+        elif self.git and self.history:
+            self.border_title = Text(f"{git} · {branch}提交历史")
+            self.border_subtitle = "Enter 查看 · L/Esc 返回变更 · r 刷新"
+        else:
+            title = (
+                f"{git} · {branch}" + ("已暂存" if self.staged else "未暂存") if self.git else files
+            )
+            self.border_title = Text(f"{title}  {self.folder.relative_to(self.root)}")
+            self.border_subtitle = (
+                "s 切换 · L 历史 · r 刷新" if self.git else "Enter 打开 · v 编辑 · r 刷新"
+            )
+
+    @work(exclusive=True)
+    async def action_reload(self) -> None:
+        if self.mode == "preview" and self.view_commit is not None:
+            await self._load_commit(self.view_commit)
+            return
+        if self.mode == "preview" and self.view_path is not None:
+            await self._load_preview(self.view_path, self.view_diff, self.view_staged)
+            return
+        if self.mode != "list":
+            return
+        if self.options.highlighted is not None:
+            if self.history:
+                self.history_index = self.options.highlighted
+            else:
+                self.selection[self.folder] = self.options.highlighted
+        self.options.clear_options()
+        self._update_header()
+        if self.git:
+            await self._load_branch()
+            if self.mode != "list":
+                return
+        if self.git and self.history:
+            await self._load_history()
+            return
+        try:
+            if self.git:
+                self.changes = await _changes(self.root, self.staged)
+                if self.mode != "list":
+                    return
+                children = set()
+                for path in self.changes:
+                    if path.is_relative_to(self.folder) and path != self.folder:
+                        parts = path.relative_to(self.folder).parts
+                        children.add((self.folder / parts[0], len(parts) > 1))
+                self.items = sorted(
+                    children, key=lambda pair: (not pair[1], pair[0].name.casefold())
+                )
+                if self.folder != self.root:
+                    self.items.insert(0, (self.folder.parent, True))
+            else:
+                self.items = await asyncio.to_thread(_entries, self.root, self.folder)
+                if self.mode != "list":
+                    return
+            for path, directory in self.items:
+                name = (
+                    "../" if path == self.folder.parent else path.name + ("/" if directory else "")
+                )
+                status = self.changes.get(path, "")
+                label = Text(
+                    f"{status} " if status else "",
+                    style={"D": "red", "M": "yellow", "A": "green", "?": "cyan"}.get(status, ""),
+                )
+                label.append(name, style="bold cyan" if directory else "")
+                self.options.add_option(label)
+            if self.items:
+                self.options.highlighted = min(
+                    self.selection.get(self.folder, 0), len(self.items) - 1
+                )
+            else:
+                self.border_subtitle = "无变更 · s 切换" if self.git else "空目录"
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.border_subtitle = Text(str(exc) or "读取超时")
+        if self.mode == "list":
+            self._update_transfer_bar()
+
+    async def _load_branch(self) -> None:
+        """读当前分支、HEAD 短 hash 与相对上游的领先/落后数，显示在面板标题里。"""
+        try:
+            self.branch = _parse_branch(await _git(self.root, *_STATUS))
+        except (OSError, ValueError, RuntimeError):
+            self.branch = ""
+        self._update_header()
+
+    async def _load_history(self) -> None:
+        self.items = []
+        self.commits = []
+        try:
+            raw = await _git(self.root, *_LOG)
+        except (OSError, ValueError, RuntimeError) as exc:
+            if self.mode == "list" and self.history:
+                self.border_subtitle = Text(
+                    "暂无提交" if "无提交" in self.branch else (str(exc) or "读取超时")
+                )
+            return
+        if self.mode != "list" or not self.history:
+            return
+        for graph, sha, refs, subject in _parse_log(raw):
+            self.commits.append(sha)
+            self.options.add_option(_log_label(graph, sha, refs, subject))
+        if self.commits:
+            self.options.highlighted = min(self.history_index, len(self.commits) - 1)
+        else:
+            self.border_subtitle = "暂无提交 · L 返回"
+
+    async def _load_commit(self, sha: str) -> None:
+        try:
+            data = await _git(self.root, *_SHOW, sha)
+            doc = await asyncio.to_thread(_document, data, None)
+            if self.mode != "preview" or self.view_commit != sha:
+                return
+            self.preview.show(doc)
+            if doc.truncated:
+                self.border_title = Text(f"已截断 · 提交 {sha}")
+        except (OSError, ValueError, RuntimeError) as exc:
+            if self.mode == "preview" and self.view_commit == sha:
+                self.preview.show_message(str(exc) or "读取超时")
+
+    async def _load_preview(self, path: Path, diff: bool, staged: bool) -> None:
+        try:
+            if diff:
+                args = (*_DIFF, "--cached") if staged else _DIFF
+                data = await _git(self.root, *args, "--", str(path.relative_to(self.root)))
+                doc = await asyncio.to_thread(_document, data, None)
+            else:
+                doc = await self._file_document(path)
+            if self.mode != "preview" or self.view_path != path:
+                return
+            self.preview.show(doc)
+            if doc.truncated:
+                self.border_title = Text(f"已截断 · {path.name}")
+        except (OSError, ValueError, RuntimeError) as exc:
+            if self.mode == "preview" and self.view_path == path:
+                self.preview.show_message(str(exc) or "读取超时")
+
+    async def _file_document(self, path: Path) -> PreviewDocument:
+        """按 (路径, mtime, 大小) 命中缓存就直接复用，否则后台读取并放进缓存。"""
+        key = await asyncio.to_thread(_cache_key, self.root, path)
+        doc = self._cache.get(key)
+        if doc is None:
+            doc = await asyncio.to_thread(_load_file, self.root, key)
+            self._cache.put(key, doc)
+        return doc
+
+    @work(exclusive=True, group="prefetch")
+    async def _prefetch(self) -> None:
+        """光标停在文件上时预读并预高亮第一屏，按 Enter 时直接显示（yazi 的 preload）。"""
+        path = self._selected_file()
+        if path is None or self.mode != "list":
+            return
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            await self._file_document(path)
+
+    def _open_preview(self, path: Path, *, diff: bool, staged: bool) -> None:
+        try:
+            target = path.resolve(strict=True)
+            if not target.is_relative_to(self.root) or not target.is_file():
+                raise ValueError("仅预览工作区内的普通文件")
+        except (OSError, ValueError) as exc:
+            self.notify(str(exc), severity="error")
+            return
+        self.view_path = target
+        self.view_commit = None
+        self.view_diff = diff
+        self.view_staged = staged
+        self._enter_preview()
+
+    def _open_commit(self, sha: str) -> None:
+        self.view_path = None
+        self.view_commit = sha
+        self.view_diff = True
+        self._enter_preview()
+
+    def _enter_preview(self) -> None:
+        self.mode = "preview"
+        self.options.display = False
+        with contextlib.suppress(NoMatches):
+            self.query_one("#transfer-bar", Horizontal).display = False
+        self.preview.display = True
+        self.preview.show_message("读取中…")
+        self._update_header()
+        self.preview.focus()
+        self.action_reload()
+
+    def _show_list(self) -> None:
+        self.mode = "list"
+        self.view_path = None
+        self.view_commit = None
+        self.preview.display = False
+        self.options.display = True
+        self._update_header()
+        self.options.focus()
+        self.action_reload()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._open_selected(event.option_index)
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        event.stop()
+        self._update_transfer_bar()
+        if self._prefetch_timer is not None:
+            self._prefetch_timer.stop()
+        if not self.git:
+            self._prefetch_timer = self.set_timer(_PREFETCH_DELAY, self._prefetch)
+
+    def _selected_file(self) -> Path | None:
+        if self.git or self.options.highlighted is None:
+            return None
+        index = self.options.highlighted
+        if index >= len(self.items):
+            return None
+        path, directory = self.items[index]
+        if directory or not path.is_file():
+            return None
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            return None
+        return resolved if resolved.is_relative_to(self.root) else None
+
+    def _update_transfer_bar(self) -> None:
+        with contextlib.suppress(NoMatches):
+            self.query_one("#transfer-bar", Horizontal).display = (
+                self.mode == "list" and self._selected_file() is not None
+            )
+
+    @on(events.Click, ".transfer-button")
+    def _transfer_clicked(self, event: events.Click) -> None:
+        event.stop()
+        if event.widget is not None and event.widget.id == "upload-button":
+            self.action_upload()
+        else:
+            self.action_download()
+
+    def action_upload(self) -> None:
+        if self.git or self.mode != "list":
+            return
+        if getattr(self.app, "any_task_running", False):
+            self.notify("任务结束后再传输文件")
+            return
+        self._transfer(["rz", "-b"], self.folder, "上传")
+        self.action_reload()
+
+    def action_download(self) -> None:
+        if self.mode != "list":
+            return
+        path = self._selected_file()
+        if path is None:
+            return
+        if getattr(self.app, "any_task_running", False):
+            self.notify("任务结束后再传输文件")
+            return
+        name = path.name
+        if name.startswith("-"):
+            name = f"./{name}"
+        self._transfer(["sz", "-b", name], path.parent, "下载")
+        self.action_reload()
+
+    def _transfer(self, command: list[str], cwd: Path, label: str) -> None:
+        try:
+            with self.app.suspend():
+                result = subprocess.run(command, cwd=cwd, check=False)
+        except (OSError, SuspendNotSupported) as exc:
+            self.notify(f"{label}失败：{exc}", severity="error")
+            return
+        if result.returncode != 0:
+            self.notify(f"{label}结束，退出码 {result.returncode}", severity="warning")
+        else:
+            self.notify(f"{label}完成")
+
+    def _count(self) -> int:
+        return len(self.commits) if self.history else len(self.items)
+
+    def action_open_selected(self) -> None:
+        if self.options.highlighted is None or not self._count():
+            return
+        self._open_selected(self.options.highlighted)
+
+    def _open_selected(self, index: int) -> None:
+        if self.history:
+            sha = self.commits[index] if index < len(self.commits) else None
+            if sha:
+                self._open_commit(sha)
+            return
+        path, directory = self.items[index]
+        if directory:
+            self._navigate(path)
+        else:
+            diff = self.git and self.changes.get(path) != "?"
+            self._open_preview(path, diff=diff, staged=self.staged)
+
+    def action_cursor_down(self) -> None:
+        if self.mode == "preview":
+            self.preview.scroll_down(animate=False)
+        else:
+            self.options.action_cursor_down()
+
+    def action_cursor_up(self) -> None:
+        if self.mode == "preview":
+            self.preview.scroll_up(animate=False)
+        else:
+            self.options.action_cursor_up()
+
+    def action_page_down(self) -> None:
+        if self.mode == "preview":
+            self.preview.scroll_page_down(animate=False)
+        else:
+            self.options.action_page_down()
+
+    def action_page_up(self) -> None:
+        if self.mode == "preview":
+            self.preview.scroll_page_up(animate=False)
+        else:
+            self.options.action_page_up()
+
+    def action_top(self) -> None:
+        if self.mode == "preview":
+            self.preview.scroll_home(animate=False)
+        elif self._count():
+            self.options.highlighted = 0
+
+    def action_bottom(self) -> None:
+        if self.mode == "preview":
+            self.preview.scroll_end(animate=False)
+        elif self._count():
+            self.options.highlighted = self._count() - 1
+
+    def action_close_panel(self) -> None:
+        cast(Any, self.app).action_explore("git" if self.git else "files")
+
+    def action_find(self) -> None:
+        if not self.git:
+            self.app.push_screen(FileSearch(self.root, self, full_text=False))
+
+    def action_full_text_search(self) -> None:
+        if not self.git:
+            self.app.push_screen(FileSearch(self.root, self, full_text=True))
+
+    def _after_read(self, _: None) -> None:
+        for panel in self.app.query(Explorer):
+            if panel.display and panel.git:
+                panel.action_reload()
+
+    def action_edit(self) -> None:
+        """用外部编辑器（$VISUAL / $EDITOR，默认 vim）打开预览中或列表里选中的文件。"""
+        if self.mode == "preview" and not self.view_diff:
+            path = self.view_path
+        elif self.mode == "list" and not self.git:
+            path = self._selected_file()
+        else:
+            return
+        if path is None:
+            return
+        try:
+            target = path.resolve(strict=True)
+            if not target.is_relative_to(self.root) or not target.is_file():
+                raise ValueError("只能编辑工作区内的普通文件")
+        except (OSError, ValueError) as exc:
+            self.notify(f"无法编辑：{exc}", severity="error")
+            return
+        if getattr(self.app, "any_task_running", False):
+            self.notify("任务结束后再编辑文件")
+            return
+        command = _editor_command()
+        if command is None:
+            self.notify("找不到编辑器：请设置 $EDITOR 或安装 vim", severity="error")
+            return
+        try:
+            with self.app.suspend():
+                subprocess.run([*command, str(target)], cwd=target.parent, check=False)
+        except (OSError, SuspendNotSupported) as exc:
+            self.notify(f"打开编辑器失败：{exc}", severity="error")
+            return
+        self.action_reload()  # 预览缓存按 mtime/大小失效，改过的内容会重新读取
+        self._after_read(None)  # 同步刷新 Git 面板
+
+    def _navigate(self, folder: Path) -> None:
+        self.selection[self.folder] = self.options.highlighted or 0
+        self.options.clear_options()
+        self.folder = folder
+        self.action_reload()
+
+    def action_stage_view(self) -> None:
+        if not self.git or self.mode != "list":
+            return
+        if self.history:
+            self._leave_history()
+        else:
+            self.staged = not self.staged
+            self._navigate(self.root)
+
+    def action_history(self) -> None:
+        """在 Git 面板里切换“变更文件”与“提交历史（log --graph）”。"""
+        if not self.git or self.mode != "list":
+            return
+        if self.history:
+            self._leave_history()
+            return
+        if self.options.highlighted is not None:
+            self.selection[self.folder] = self.options.highlighted
+        self.history = True
+        self.options.clear_options()
+        self.action_reload()
+
+    def _leave_history(self) -> None:
+        if self.options.highlighted is not None:
+            self.history_index = self.options.highlighted
+        self.history = False
+        self.commits = []
+        self.options.clear_options()
+        self.action_reload()
+
+    def action_parent(self) -> None:
+        """← / h / Backspace：返回上一层；已在工作区根目录时不动（不离开面板）。"""
+        if self.mode == "list" and not self.history and self.folder == self.root:
+            return
+        self.action_back()
+
+    def action_back(self) -> None:
+        if self.mode == "preview":
+            self._show_list()
+            return
+        if self.history:
+            self._leave_history()
+        elif self.folder == self.root:
+            self.app.query_one("#prompt").focus()
+        else:
+            self._navigate(self.folder.parent)
+
+
+class FileSearch(ModalScreen[None]):
+    DEFAULT_CSS = """
+    FileSearch { align: center middle; }
+    FileSearch.floating { background: transparent; }
+    FileSearch > Vertical { width: 72; max-width: 94%; height: 24; border: round $primary;
+        background: $surface; padding: 1; }
+    FileSearch OptionList { height: 1fr; border: none; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [("escape", "dismiss", "关闭")]
+
+    def __init__(self, root: Path, explorer: Explorer, *, full_text: bool) -> None:
+        super().__init__(classes="floating")
+        self.root = root
+        self.explorer = explorer
+        self.full_text = full_text
+        self.results: list[tuple[Path, str]] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical() as card:
+            card.border_title = (
+                "Ctrl+Shift+F · 全文搜索" if self.full_text else "/ · 递归搜索当前目录"
+            )
+            card.border_subtitle = (
+                "实时过滤 · Enter 打开 · Esc 关闭"
+                if self.full_text
+                else "空格=多条件 · !词=排除 · Enter 打开 · Esc 关闭"
+            )
+            yield Input(
+                placeholder="输入内容关键词"
+                if self.full_text
+                else "文件名/路径，如：src test !snap",
+                id="query",
+            )
+            yield OptionList(id="results")
+
+    def on_mount(self) -> None:
+        self.query_one("#query", Input).focus()
+
+    @work(exclusive=True)
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        query = event.value.casefold().strip()
+        listing = self.query_one("#results", OptionList)
+        listing.clear_options()
+        if not query:
+            self.results = []
+            return
+
+        self.results = (
+            await self._search_rg(query) if self.full_text else await self._filter_folder(query)
+        )
+        listing.add_options(
+            [f"[{kind}] {path.relative_to(self.root)}" for path, kind in self.results]
+        )
+        if self.results:
+            listing.highlighted = 0
+
+    async def _filter_folder(self, query: str) -> list[tuple[Path, str]]:
+        """类 Everything 的递归搜索：当前目录下逐层查找（遵循 .gitignore，跳过 .git）。
+
+        空格分隔多个词，须全部出现在相对路径里（AND，逐层收窄）；`!词` 表示排除。
+        文件名命中的词越多越靠前，其次层级浅的在前；匹配的目录也会列出。
+        """
+        include, exclude = _search_terms(query)
+        if not include and not exclude:
+            return []
+        base = self.explorer.folder
+        files = await self._list_files(base)
+        candidates: dict[Path, bool] = {}
+        for path in files:
+            candidates.setdefault(path, False)
+            parent = path.parent
+            while parent != base and parent.is_relative_to(base) and parent not in candidates:
+                candidates[parent] = True
+                parent = parent.parent
+        matches: list[tuple[tuple[int, int, str], Path, bool]] = []
+        for path, directory in candidates.items():
+            relative = path.relative_to(base).as_posix().casefold()
+            if not all(term in relative for term in include):
+                continue
+            if any(term in relative for term in exclude):
+                continue
+            name = path.name.casefold()
+            missed = sum(term not in name for term in include)
+            matches.append(((missed, len(path.relative_to(base).parts), relative), path, directory))
+        matches.sort(key=lambda item: item[0])
+        return [(path, "目录" if directory else "文件名") for _, path, directory in matches[:200]]
+
+    async def _list_files(self, base: Path) -> list[Path]:
+        """列出 base 下所有文件：优先 rg（可取消、遵循忽略规则），没有 rg 时退回 os.walk。"""
+        command = ["rg", "--files", "--hidden", "--glob", "!.git", "--", str(base)]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+        except FileNotFoundError:
+            return await asyncio.to_thread(_walk_files, self.root, base)
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+        except (asyncio.CancelledError, TimeoutError):
+            process.kill()
+            await process.communicate()
+            raise
+        result: list[Path] = []
+        for raw in stdout.splitlines():
+            path = Path(os.fsdecode(raw))
+            if path.is_relative_to(base):
+                result.append(path)
+        return result
+
+    async def _search_rg(self, query: str) -> list[tuple[Path, str]]:
+        """用可取消的 rg 进程搜索，避免 Ctrl+C 等待不可取消的线程。"""
+        results: dict[Path, str] = {}
+        commands = [
+            ["rg", "--files", "--hidden", "--glob", "!.git", str(self.root)],
+            [
+                "rg",
+                "-il",
+                "--hidden",
+                "--glob",
+                "!.git",
+                "--max-filesize",
+                "128K",
+                "--",
+                query,
+                str(self.root),
+            ],
+        ]
+        try:
+            for index, command in enumerate(commands):
+                process = await asyncio.create_subprocess_exec(
+                    *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                try:
+                    stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+                except (asyncio.CancelledError, TimeoutError):
+                    process.kill()
+                    await process.communicate()
+                    raise
+                if process.returncode not in (0, 1, 2):
+                    continue
+                for raw in stdout.splitlines():
+                    path = Path(os.fsdecode(raw)).resolve()
+                    if not path.is_file() or not path.is_relative_to(self.root):
+                        continue
+                    if index == 0:
+                        if query not in str(path.relative_to(self.root)).casefold():
+                            continue
+                        results.setdefault(path, "文件名")
+                    else:
+                        results.setdefault(path, "全文")
+                    if len(results) >= 200:
+                        return list(results.items())
+        except FileNotFoundError:
+            return []
+        return sorted(results.items(), key=lambda item: str(item[0]).casefold())
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._open()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._open(event.option_index)
+
+    def _open(self, index: int | None = None) -> None:
+        listing = self.query_one("#results", OptionList)
+        index = listing.highlighted if index is None else index
+        if index is None or not self.results:
+            return
+        path, kind = self.results[index]
+        if kind == "目录":
+            self.explorer._navigate(path)
+        else:
+            self.explorer.folder = path.parent
+            self.explorer._open_preview(path, diff=False, staged=False)
+        self.dismiss()

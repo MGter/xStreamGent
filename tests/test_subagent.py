@@ -1051,3 +1051,51 @@ def test_cli_child_session_chat_sets_subagent_model(
         e["type"] == "session/model" and e["model"] == "child-chat-model"
         for e in _events(child.path)
     )
+
+
+class StreamProbeLLM(ScriptedLLM):
+    """每个文本增量被消费后，记录父会话里子代理记录的 stream 快照。"""
+
+    def __init__(self, turns: list[Any], parent: Session) -> None:
+        super().__init__(turns)
+        self.parent = parent
+        self.snapshots: list[Any] = []
+
+    async def stream_turn(
+        self, messages: list[Any], tools: list[Any] | None = None
+    ) -> AsyncIterator[StreamEvent]:
+        async for event in super().stream_turn(messages, tools):
+            yield event
+            if isinstance(event, TextDelta):
+                records = list(self.parent.subagents.values())
+                self.snapshots.append(records[0].get("stream") if records else None)
+
+
+async def test_subagent_streaming_text_recorded_per_reply(tmp_path: Path) -> None:
+    """子代理逐字文本累计进内存记录；下一条回复按子会话消息数从头累计，且不落盘。"""
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    (tmp_path / "a.txt").write_text("A", encoding="utf-8")
+    read = ToolCall(id="r1", name="read_file", arguments='{"path": "a.txt"}')
+    llm = StreamProbeLLM(
+        [
+            _tool_turn(_sub_call("c1", "读文件", "读 a.txt")),
+            [
+                TextDelta("先"),
+                TextDelta("读"),
+                TurnComplete(AssistantTurn(content="先读", tool_calls=[read]), usage=None),
+            ],
+            [TextDelta("内容"), TextDelta("是A"), *_final("内容是A")[1:]],
+            _final("完成"),
+        ],
+        parent,
+    )
+    await _agent(tmp_path, parent, llm).run(parent, "go")
+
+    # 子会话：委派任务(1) → 第一条回复基于 1 条消息；工具结果后基于 3 条消息
+    # 最后一个是父代理自己的“完成”：父的文本不写进子代理记录，结束后记录已换成完成事件
+    assert llm.snapshots == [(1, "先"), (1, "先读"), (3, "内容"), (3, "内容是A"), None]
+    (child_id,) = parent.subagent_sessions
+    assert parent.subagents[child_id]["status"] == "completed"
+    assert "stream" not in parent.subagents[child_id]
+    assert all("stream" not in event for event in _events(parent.path))

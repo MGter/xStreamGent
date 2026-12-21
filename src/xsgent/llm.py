@@ -8,15 +8,31 @@
 # 让类型注解延迟求值，不必担心类名还没定义。
 from __future__ import annotations
 
+import asyncio  # 断流重试前的退避等待
+import logging
 from collections.abc import AsyncIterator  # 异步迭代器类型，表示可用 async for 遍历
 from dataclasses import dataclass, field  # 定义数据结构的小工具
-
-from openai import APIStatusError, AsyncOpenAI, OpenAIError  # SDK 的客户端与异常类
-
-# 消息和工具参数的类型标注（只用于类型检查，不影响运行）
-from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+from typing import TYPE_CHECKING
 
 from xsgent.config import Settings
+
+# openai SDK 导入约 0.45 s，占冷启动的大头：模块加载时只导入类型，
+# 真正的 SDK 在第一次发请求时才导入（TUI 启动后还会在后台线程预热，见 preload_sdk）。
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI, OpenAIError
+    from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
+
+
+_log = logging.getLogger(__name__)
+
+# 流在产出任何可见内容之前断开时，自动重新请求的次数与首次退避（秒，指数增长）
+STREAM_RETRIES = 2
+STREAM_RETRY_BASE_DELAY = 1.0
+
+
+def preload_sdk() -> None:
+    """提前导入 openai SDK，让第一次请求不必等导入；适合放在后台线程里调用。"""
+    import openai  # noqa: F401
 
 
 class LLMError(RuntimeError):
@@ -55,11 +71,20 @@ class AssistantTurn:
 
     content: str  # 这一轮模型输出的文本（没有时为空串）
     tool_calls: list[ToolCall] = field(default_factory=list)  # 要调用的工具列表
+    # 推理模型（DeepSeek-R1、Qwen 等）的思考过程；只用于展示/日志，不回传给模型
+    reasoning: str = ""
 
 
 @dataclass(frozen=True)
 class TextDelta:
     """流式文本的一小段：模型每生成一段，就产生一个这个事件。"""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ReasoningDelta:
+    """推理模型思考过程（``reasoning_content``）的一小段；不进入会话历史。"""
 
     text: str
 
@@ -73,7 +98,27 @@ class TurnComplete:
 
 
 # 一轮流式回复可能产出的事件类型
-StreamEvent = TextDelta | TurnComplete
+StreamEvent = TextDelta | ReasoningDelta | TurnComplete
+
+
+class _StreamInterrupted(Exception):
+    """流读到一半出错：带上转换好的 LLMError 和原始 SDK 异常，供重试判断。"""
+
+    def __init__(self, error: LLMError, cause: Exception) -> None:
+        super().__init__(str(error))
+        self.error = error
+        self.cause = cause
+
+
+def _is_retryable(exc: Exception) -> bool:
+    """连接中断、超时、限流与 5xx 可以重试；4xx（参数/鉴权错误）不重试。"""
+    from openai import APIConnectionError, APIStatusError
+
+    if isinstance(exc, APIConnectionError):  # 包含 APITimeoutError
+        return True
+    if isinstance(exc, APIStatusError):
+        return exc.status_code == 429 or exc.status_code >= 500
+    return False
 
 
 @dataclass
@@ -87,6 +132,8 @@ class _PendingToolCall:
 
 def _format_error(exc: OpenAIError) -> str:
     """把 SDK 抛出的异常翻译成一行中文提示。"""
+    from openai import APIStatusError
+
     if isinstance(exc, APIStatusError):  # HTTP 层错误，例如 401、500，带状态码
         return f"API 请求失败（HTTP {exc.status_code}）：{exc.message}"
     return f"API 请求失败：{exc}"  # 其他错误（网络断开、超时等）
@@ -98,23 +145,67 @@ class LLM:
         self._settings = settings  # 记住配置，后面每次请求都要用模型名
         # 自己创建的客户端要由自己关闭；测试注入的假客户端不归我们管
         self._owns_client = client is None
-        # client 为空就创建真正的客户端；不为空就直接使用传入的（测试用）
-        self._client = client or AsyncOpenAI(
-            api_key=settings.api_key.get_secret_value(),  # SecretStr 转回明文 key
-            base_url=settings.base_url,  # 可指向任意 OpenAI 兼容网关
-            max_retries=2,  # 网络错误或 5xx 时 SDK 自动重试 2 次
-            timeout=60.0,  # 单次请求超时 60 秒
-        )
+        # 测试注入的客户端直接用；真正的客户端等第一次请求时再创建（见 _api）
+        self._client: AsyncOpenAI | None = client
+
+    def _api(self) -> AsyncOpenAI:
+        """返回 SDK 客户端，第一次调用时才导入 openai 并创建。"""
+        if self._client is None:
+            from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+
+            settings = self._settings
+            self._client = AsyncOpenAI(
+                api_key=settings.api_key.get_secret_value(),  # SecretStr 转回明文 key
+                base_url=settings.base_url,  # 可指向任意 OpenAI 兼容网关
+                http_client=(
+                    DefaultAsyncHttpxClient(proxy=settings.proxy) if settings.proxy else None
+                ),
+                # 429/5xx/连接错误时 SDK 自动指数退避重试，并遵守 retry-after
+                max_retries=settings.llm_max_retries,
+                timeout=float(settings.llm_timeout_seconds),  # 单次请求超时
+            )
+        return self._client
 
     async def stream_turn(
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """请求一轮回复：文本增量边到边产出，最后产出拼装好的 TurnComplete。"""
+        """请求一轮回复：文本增量边到边产出，最后产出拼装好的 TurnComplete。
+
+        建连阶段的 429/5xx/连接错误由 SDK 自己退避重试；流读到一半断开时，如果还没有
+        向上层产出任何可见内容（文本或思考过程），这里再重新请求最多 STREAM_RETRIES 次。
+        已经产出内容的流断开就直接报错，避免重复展示。
+        """
+        attempt = 0
+        while True:
+            emitted = False
+            try:
+                async for event in self._stream_once(messages, tools):
+                    if isinstance(event, TextDelta | ReasoningDelta):
+                        emitted = True
+                    yield event
+                return
+            except _StreamInterrupted as exc:
+                if emitted or attempt >= STREAM_RETRIES or not _is_retryable(exc.cause):
+                    raise exc.error from exc.cause
+                delay = STREAM_RETRY_BASE_DELAY * (2**attempt)
+                attempt += 1
+                _log.warning("模型流中断，%.1fs 后重试（第 %d 次）：%s", delay, attempt, exc.error)
+                await asyncio.sleep(delay)
+
+    async def _stream_once(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam] | None,
+    ) -> AsyncIterator[StreamEvent]:
+        """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
+        from openai import OpenAIError
+
+        client = self._api()
         try:
             if tools:  # 有工具时把工具描述一起发给模型
-                stream = await self._client.chat.completions.create(
+                stream = await client.chat.completions.create(
                     model=self._settings.model,
                     messages=messages,
                     tools=tools,  # 告诉模型它有哪些工具可用
@@ -122,17 +213,18 @@ class LLM:
                     stream_options={"include_usage": True},  # 最后一块带上 Token 用量
                 )
             else:  # 不传 tools 字段（有些接口不接受空的 tools 列表）
-                stream = await self._client.chat.completions.create(
+                stream = await client.chat.completions.create(
                     model=self._settings.model,
                     messages=messages,
                     stream=True,
                     stream_options={"include_usage": True},  # 最后一块带上 Token 用量
                 )
-        except OpenAIError as exc:  # 建立连接、发请求阶段失败
+        except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
             # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
             raise LLMError(_format_error(exc)) from exc
 
         text_parts: list[str] = []  # 收集这一轮的所有文本片段
+        reasoning_parts: list[str] = []  # 推理模型的思考过程
         pending: dict[int, _PendingToolCall] = {}  # 下标 → 拼装中的工具调用
         usage: TokenUsage | None = None  # 这一轮的 Token 用量（服务端返回才有）
         try:
@@ -147,6 +239,12 @@ class LLM:
                 if not chunk.choices:  # 有些块只有元信息、没有候选回答，跳过
                     continue
                 delta = chunk.choices[0].delta  # 这一块里的增量内容
+
+                # DeepSeek / Qwen 等 OpenAI 兼容接口把思考过程放在非标准字段里
+                reasoning = getattr(delta, "reasoning_content", None)
+                if isinstance(reasoning, str) and reasoning:
+                    reasoning_parts.append(reasoning)
+                    yield ReasoningDelta(reasoning)
 
                 if delta.content:  # 有文本内容
                     text_parts.append(delta.content)  # 记下来
@@ -163,8 +261,8 @@ class LLM:
                             slot.name += function.name
                         if function.arguments:  # 参数是一段段 JSON 文本，先收集
                             slot.arguments.append(function.arguments)
-        except OpenAIError as exc:  # 读取流的过程中出错
-            raise LLMError(_format_error(exc)) from exc
+        except OpenAIError as exc:  # 读取流的过程中出错：交给 stream_turn 决定是否重试
+            raise _StreamInterrupted(LLMError(_format_error(exc)), exc) from exc
         finally:  # 无论正常结束、抛出异常还是被取消，都会执行
             await stream.close()  # 关闭 HTTP 流，释放连接
 
@@ -181,11 +279,15 @@ class LLM:
             )
         # 产出“本轮完成”事件，带上完整文本和工具调用
         yield TurnComplete(
-            AssistantTurn(content="".join(text_parts), tool_calls=tool_calls),
+            AssistantTurn(
+                content="".join(text_parts),
+                tool_calls=tool_calls,
+                reasoning="".join(reasoning_parts),
+            ),
             usage=usage,
         )
 
     async def aclose(self) -> None:
         """关闭自己创建的 HTTP 客户端，释放连接。"""
-        if self._owns_client:
+        if self._owns_client and self._client is not None:  # 没发过请求就没有客户端
             await self._client.close()

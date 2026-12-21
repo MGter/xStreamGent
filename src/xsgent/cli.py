@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
+import json  # run --output-format json
 import sys  # 用来指定进程退出码、判断是否为终端
+import time  # run 的耗时统计
 from collections.abc import Sequence  # responders 参数类型
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
@@ -24,7 +26,11 @@ from xsgent.agent.goal import (  # 长任务目标状态与续跑消息
     GoalStatus,
     continuation_message,
 )
-from xsgent.agent.loop import Agent, AgentError  # Agent 主循环与循环错误
+from xsgent.agent.loop import (  # Agent 主循环、循环错误与系统提示词
+    Agent,
+    AgentError,
+    compose_system_prompt,
+)
 from xsgent.agent.permissions import (  # 权限状态、预设与单次调用的处理决定
     PRESETS,
     PermissionDecision,
@@ -54,6 +60,8 @@ from xsgent.config import (  # 配置加载与模型名校验
     normalize_model_name,
     xsgent_home,
 )
+from xsgent.extensions.mcp_client import McpManager, McpServerState  # MCP 连接状态
+from xsgent.extensions.runtime import ExtensionRuntime  # 插件与 MCP 扩展运行时
 from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
 from xsgent.render import (  # 终端输出的角色化排版
     ChatRenderer,
@@ -72,12 +80,18 @@ async def _run_agent_turn(
     printer: ChatRenderer,
     *,
     responders: Sequence[ApprovalResponder] | None = None,
-) -> None:
-    """运行一次用户提问（一个 Agent 回合），共用传入的会话。
+    extensions: ExtensionRuntime | None = None,
+) -> str | None:
+    """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
     responders 为 None 时沿用终端逻辑（真 TTY 才挂 y/n 应答者）；
     传入序列时只用这些应答者（TUI 传自己的弹窗应答者）。
+    extensions 不为 None 时先确保 MCP 服务器已连接，把它们的工具加入本回合的注册表，
+    并把插件/服务器的使用说明追加到系统提示词。
     """
+    extension_notes: list[str] = []
+    if extensions is not None:
+        extension_notes = await extensions.prepare_turn(registry, printer.notice)
     # 会话显式指定了模型就用会话模型，否则用全局默认配置
     model = session.model or settings.model
     turn_settings = (
@@ -88,9 +102,7 @@ async def _run_agent_turn(
     judge_llm: LLM | None = None
     if settings.judge_model and settings.judge_model != model:
         judge_llm = LLM(turn_settings.model_copy(update={"model": settings.judge_model}))
-    printer.set_context(
-        model=model, permission=session.permission.describe()
-    )
+    printer.set_context(model=model, permission=session.permission.describe())
     approval_responders: list[ApprovalResponder] = []
     if responders is None:
         if _stdin_is_interactive():
@@ -106,10 +118,12 @@ async def _run_agent_turn(
         max_context_tokens=settings.max_context_tokens,  # 上下文预算
         compact_keep_tokens=settings.compact_keep_tokens,  # 压缩后保留的最近原文量
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
+        max_turns=settings.max_turns,  # 单个回合内最多请求模型多少次
         max_subagent_depth=settings.max_subagent_depth,  # 子代理最大嵌套深度
         max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
         subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
         model=model,  # 当前有效模型（子代理默认继承）
+        extra_prompt_notes=extension_notes,  # 插件/MCP 服务器的使用说明
         llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
             turn_settings.model_copy(update={"model": child_model})
         ),
@@ -121,9 +135,10 @@ async def _run_agent_turn(
         on_status=printer.status,  # 阶段/工具状态 → 瞬态状态行
     )
     completed = False
+    answer: str | None = None
     printer.start_status()  # 开始本轮状态行与计时
     try:
-        await agent.run(session, question)  # 跑完整的多轮循环
+        answer = await agent.run(session, question)  # 跑完整的多轮循环
         completed = True
     finally:
         printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
@@ -142,6 +157,104 @@ async def _run_agent_turn(
                 if judge_llm is not None:
                     await judge_llm.aclose()  # 单独的评估器客户端也要关闭
                 await llm.aclose()  # 关闭 HTTP 客户端，释放连接
+    return answer
+
+
+_MCP_STATE_LABELS = {
+    McpServerState.DISABLED: "已禁用",
+    McpServerState.PENDING: "未连接",
+    McpServerState.CONNECTING: "连接中",
+    McpServerState.READY: "已连接",
+    McpServerState.FAILED: "失败",
+}
+
+
+def _print_mcp_status(mcp: McpManager | None, renderer: ChatRenderer) -> None:
+    """/mcp：列出 MCP 服务器、状态与工具。"""
+    if mcp is None:
+        renderer.info(
+            f"没有配置 MCP 服务器。在 {xsgent_home() / 'config.toml'} 中添加 "
+            "[mcp_servers.<名字>]（command/args 或 url）后重新启动。"
+        )
+        return
+    for status in mcp.statuses():
+        label = _MCP_STATE_LABELS[status.state]
+        info = f"；{status.server_info}" if status.server_info else ""
+        origin = f"（来自插件 {status.source}）" if status.source else ""
+        renderer.info(f"{status.name} [{label}]{origin} {status.transport}：{status.target}{info}")
+        if status.error:
+            renderer.info(f"  错误：{status.error}")
+        if status.state is McpServerState.FAILED and status.log_path is not None:
+            renderer.info(f"  日志：{status.log_path}")
+        for tool in status.tools:
+            approval = "免审批" if tool.trusted else "需确认"
+            renderer.info(
+                f"  - {tool.qualified_name} [{approval}]：{_first_line(tool.description)}"
+            )
+    renderer.info("用法：/mcp 查看状态；/mcp restart [名字] 重新连接。")
+
+
+def _first_line(text: str, limit: int = 120) -> str:
+    """列表展示用：只取描述的首行并截断（MCP 工具描述常有多段）。"""
+    line = text.strip().splitlines()[0] if text.strip() else ""
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
+def _print_plugins(extensions: ExtensionRuntime | None, renderer: ChatRenderer) -> None:
+    """/plugins：列出可用/启用的插件、激活状态与贡献的 MCP 服务器。"""
+    plugins = extensions.plugins if extensions is not None else []
+    if not plugins:
+        renderer.info(
+            f"没有启用任何插件。在 {xsgent_home() / 'config.toml'} 中添加 "
+            "[plugins.<名字>] 启用，例如 [plugins.openviking]。"
+        )
+        return
+    for plugin in plugins:
+        if plugin.active:
+            state = "已启用"
+        elif plugin.error:
+            state = "失败" if plugin.enabled else "不可用"
+        else:
+            state = "未启用"
+        renderer.info(f"{plugin.name} [{state}] {plugin.source}：{plugin.description}")
+        if plugin.error:
+            renderer.info(f"  错误：{plugin.error}")
+        if plugin.mcp_servers:
+            renderer.info(f"  MCP 服务器：{'、'.join(plugin.mcp_servers)}（/mcp 查看连接）")
+        for line in plugin.summary:
+            renderer.info(f"  {line}")
+
+
+async def _handle_mcp_command(
+    argument: str, mcp: McpManager | None, renderer: ChatRenderer
+) -> None:
+    """处理 /mcp 与 /mcp restart [名字]。"""
+    if not argument:
+        if mcp is not None:
+            await mcp.start()
+        _print_mcp_status(mcp, renderer)
+        return
+    action, _, target = argument.partition(" ")
+    target = target.strip()
+    if action != "restart":
+        renderer.info("用法：/mcp 查看状态；/mcp restart [名字] 重新连接。")
+        return
+    if mcp is None:
+        _print_mcp_status(mcp, renderer)
+        return
+    try:
+        statuses = await mcp.restart(target or None)
+    except KeyError:
+        renderer.info(f"未知 MCP 服务器：{target}")
+        return
+    except ValueError as exc:
+        renderer.info(str(exc))
+        return
+    for status in statuses:
+        if status.state is McpServerState.READY:
+            renderer.info(f"MCP 服务器 {status.name} 已重新连接：{len(status.tools)} 个工具")
+        else:
+            renderer.info(f"MCP 服务器 {status.name} 重连失败：{status.error or '未知错误'}")
 
 
 async def _compact_session_turn(
@@ -203,10 +316,26 @@ def _stdin_is_interactive() -> bool:
 
 def _load_settings() -> Settings:
     """读取配置；失败时转成 Click 的错误（退出码 1）。"""
+    from urllib.parse import urlsplit
+
+    from xsgent.logs import get_logger
+
+    log = get_logger("cli")
     try:
-        return load_settings()
+        settings = load_settings()
     except ConfigError as exc:
+        log.error("配置加载失败：%s", exc)
         raise click.ClickException(str(exc)) from exc
+    log.info(
+        "配置 model=%s api=%s proxy=%s judge=%s mcp=%s plugins=%s",
+        settings.model,
+        urlsplit(settings.base_url).hostname,  # 只记主机名，不记完整地址与密钥
+        "有" if settings.proxy else "无",
+        settings.judge_model or "-",
+        [server.name for server in settings.mcp_servers if server.enabled] or "-",
+        [plugin.name for plugin in settings.plugins] or "-",
+    )
+    return settings
 
 
 def _select_session(
@@ -247,14 +376,10 @@ def _complete_session_id(
         return []
 
 
-def _announce_session(
-    session: Session, renderer: ChatRenderer, *, resumed: bool
-) -> None:
+def _announce_session(session: Session, renderer: ChatRenderer, *, resumed: bool) -> None:
     """启动时显示会话 id；恢复时附带消息数。"""
     if resumed:
-        renderer.info(
-            f"已恢复会话：{session.id}（{len(session.messages)} 条消息）"
-        )
+        renderer.info(f"已恢复会话：{session.id}（{len(session.messages)} 条消息）")
     else:
         renderer.info(f"会话：{session.id}")
     if session.title:
@@ -307,33 +432,40 @@ def _idle_hint_text(settings: Settings, session: Session) -> str:
 
 
 def _format_model_picker(settings: Settings, current: str) -> list[str]:
-    """把配置的模型选择器格式化成带序号的列表文本行。"""
+    """把可选模型格式化成带序号的列表：配置的 [[model_picker]] 在前，其后是接口返回的。"""
+    from xsgent.model_catalog import model_choices
+
+    options = {option.model: option for option in settings.model_picker}
     lines: list[str] = []
-    for index, option in enumerate(settings.model_picker, start=1):
+    for index, model in enumerate(model_choices(settings), start=1):
+        option = options.get(model)
+        marker = "（当前）" if model == current else ""
+        if option is None:
+            lines.append(f"  {index}. {model}{marker}")
+            continue
         label = option.label if option.label != option.model else option.model
         model_part = f" [{option.model}]" if option.label != option.model else ""
         description = f" — {option.description}" if option.description else ""
-        marker = "（当前）" if option.model == current else ""
         lines.append(f"  {index}. {label}{model_part}{description}{marker}")
     return lines
 
 
 def _resolve_model_argument(settings: Settings, argument: str) -> str:
-    """解析 /model 参数：原始模型名 > 选择器标签 > 选择器序号。"""
+    """解析 /model 参数：原始模型名 > 选择器标签 > 列表序号（与 /model 的列表一致）。"""
+    from xsgent.model_catalog import model_choices
+
     text = argument.strip()
-    for option in settings.model_picker:
-        if option.model == text:
-            return option.model
+    choices = model_choices(settings)
+    if text in choices:
+        return text
     for option in settings.model_picker:
         if option.label == text:
             return option.model
-    if settings.model_picker and text.isdigit():
+    if choices and text.isdigit():
         index = int(text)
-        if 1 <= index <= len(settings.model_picker):
-            return settings.model_picker[index - 1].model
-        raise ValueError(
-            f"模型序号超出范围：{text}（可选 1-{len(settings.model_picker)}）"
-        )
+        if 1 <= index <= len(choices):
+            return choices[index - 1]
+        raise ValueError(f"模型序号超出范围：{text}（可选 1-{len(choices)}）")
     return text
 
 
@@ -346,9 +478,7 @@ def _print_permission_warning(
 ) -> None:
     """启动时说明危险模式、沙箱后端缺失或部分强制执行。"""
     if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
-        renderer.warning(
-            f"{state.describe()}：已跳过所有审批，工具可以访问工作目录外的路径。"
-        )
+        renderer.warning(f"{state.describe()}：已跳过所有审批，工具可以访问工作目录外的路径。")
         return
     backend = provider.describe() if provider is not None else None
     if backend is None:
@@ -394,11 +524,9 @@ def _apply_name_options(
     agent_name: str | None,
 ) -> None:
     """应用 CLI 名称选项；新会话还会采用配置里的默认名称。"""
-    target_user = user_name if user_name is not None else (
-        settings.user_name if is_new else None
-    )
-    target_agent = agent_name if agent_name is not None else (
-        settings.agent_name if is_new else None
+    target_user = user_name if user_name is not None else (settings.user_name if is_new else None)
+    target_agent = (
+        agent_name if agent_name is not None else (settings.agent_name if is_new else None)
     )
     if target_user is None and target_agent is None:
         return
@@ -418,15 +546,44 @@ def _read_line(user_name: str) -> str:
     return input(_input_prompt(user_name))
 
 
+def system_prompt_preview(
+    settings: Settings,
+    session: Session,
+    root: Path,
+    provider: SandboxProvider | None,
+    extensions: ExtensionRuntime | None,
+    *,
+    hint: str = "",
+) -> str:
+    """当前会话此刻会发给模型的系统提示词：首行是摘要，其余是全文（TUI 里首行折叠显示）。"""
+    from xsgent.agent.context import estimate_tokens
+
+    registry = build_default_registry(
+        root, confine_to_root=confines_to_workspace(session.permission), provider=provider
+    )
+    notes = extensions.current_prompt_notes() if extensions is not None else []
+    prompt = compose_system_prompt(
+        session,
+        registry,
+        extension_notes=notes,
+        can_delegate=session.depth < settings.max_subagent_depth,
+    )
+    summary = f"系统提示词（{len(prompt)} 字符，约 {estimate_tokens(prompt)} tokens{hint}）"
+    return f"{summary}\n{prompt}"
+
+
 # 交互模式里 /help 列出的斜杠命令；补全候选按这个顺序展示
 SLASH_COMMANDS = (
     "/tools",
+    "/prompt",
     "/permission",
     "/name",
     "/model",
     "/session",
     "/compact",
     "/goal",
+    "/mcp",
+    "/plugins",
     "/clear",
     "/exit",
     "/help",
@@ -453,21 +610,23 @@ def _slash_candidates(line: str, settings: Settings | None = None) -> list[str]:
         return [preset for preset in PRESETS if preset.startswith(prefix)]
     if command == "/name":
         return [target for target in ("user", "agent") if target.startswith(prefix)]
+    if command == "/session" and "rename".startswith(prefix):
+        return ["rename"]
     if command == "/goal":
         return [sub for sub in GOAL_ARGUMENT_COMPLETIONS if sub.startswith(prefix)]
+    if command == "/mcp" and "restart".startswith(prefix):
+        return ["restart"]
     if command == "/model":
         models = ["default"]
         if settings is not None:
-            for option in settings.model_picker:
-                if option.model not in models:
-                    models.append(option.model)
+            from xsgent.model_catalog import model_choices
+
+            models.extend(m for m in model_choices(settings) if m != "default")
         return [model for model in models if model.startswith(prefix)]
     return []
 
 
-def _make_slash_completer(
-    readline_module: Any, settings: Settings | None = None
-) -> Any:
+def _make_slash_completer(readline_module: Any, settings: Settings | None = None) -> Any:
     """创建 readline 补全器：state==0 时按整行重算候选，后续 state 依次返回。"""
     matches: list[str] = []
 
@@ -476,9 +635,7 @@ def _make_slash_completer(
         if state == 0:
             matches = [
                 candidate
-                for candidate in _slash_candidates(
-                    readline_module.get_line_buffer(), settings
-                )
+                for candidate in _slash_candidates(readline_module.get_line_buffer(), settings)
                 if candidate.startswith(text)
             ]
         return matches[state] if state < len(matches) else None
@@ -486,16 +643,12 @@ def _make_slash_completer(
     return complete
 
 
-def _enable_slash_completion(
-    readline_module: Any, settings: Settings | None = None
-) -> None:
+def _enable_slash_completion(readline_module: Any, settings: Settings | None = None) -> None:
     """在交互输入里启用斜杠命令补全；失败只影响体验，不影响聊天。"""
     try:
         # 只按空白切词，否则默认分隔符会把 / 和 - 当成词边界
         readline_module.set_completer_delims(" \t\n")
-        readline_module.set_completer(
-            _make_slash_completer(readline_module, settings)
-        )
+        readline_module.set_completer(_make_slash_completer(readline_module, settings))
         readline_module.parse_and_bind("tab: complete")
     except (AttributeError, ValueError):
         pass
@@ -547,15 +700,12 @@ def _print_goal_status(session: Session, renderer: ChatRenderer) -> None:
     goal = session.goal
     if goal is None:
         renderer.info(
-            "当前没有目标。用法：/goal <完成条件>、/goal pause|resume|clear、"
-            "/goal budget <正整数>"
+            "当前没有目标。用法：/goal <完成条件>、/goal pause|resume|clear、/goal budget <正整数>"
         )
         return
     used = session.goal_tokens_used
     budget = (
-        f"预算 {format_count(goal.token_budget)}"
-        if goal.token_budget is not None
-        else "未设预算"
+        f"预算 {format_count(goal.token_budget)}" if goal.token_budget is not None else "未设预算"
     )
     renderer.info(f"目标：{goal.objective}")
     renderer.info(
@@ -565,8 +715,7 @@ def _print_goal_status(session: Session, renderer: ChatRenderer) -> None:
     if goal.last_verdict is not None:
         renderer.info(f"最近评估：{goal.last_verdict.value}：{goal.last_reason or '（无说明）'}")
     renderer.info(
-        f"创建时间：{_format_time(goal.created_at)}；"
-        f"更新时间：{_format_time(goal.updated_at)}"
+        f"创建时间：{_format_time(goal.created_at)}；更新时间：{_format_time(goal.updated_at)}"
     )
 
 
@@ -611,9 +760,7 @@ def _handle_goal_command(
             renderer.info("当前没有目标。")
             return None
         if goal.status in TERMINAL_GOAL_STATUSES:
-            renderer.info(
-                f"目标已处于终态 {goal.status.value}，请用 /goal <新条件> 重新设置。"
-            )
+            renderer.info(f"目标已处于终态 {goal.status.value}，请用 /goal <新条件> 重新设置。")
             return None
         if goal.status is GoalStatus.PAUSED:
             goal = session.set_goal_status(GoalStatus.ACTIVE)
@@ -664,9 +811,7 @@ def _handle_goal_command(
     except ValueError as exc:
         renderer.info(str(exc))
         return None
-    renderer.info(
-        f"目标已设置（active）：{goal.objective}；最多自动推进 {max_rounds} 轮。"
-    )
+    renderer.info(f"目标已设置（active）：{goal.objective}；最多自动推进 {max_rounds} 轮。")
     return goal.objective
 
 
@@ -679,23 +824,39 @@ async def _handle_slash_command(
     root: Path,
     renderer: ChatRenderer,
     provider: SandboxProvider | None,
+    extensions: ExtensionRuntime | None = None,
 ) -> tuple[Session, bool]:
     """处理 /tools、/session、/clear、/exit 等命令，返回 (会话, 是否继续)。"""
     name, _, argument = command.partition(" ")  # 取命令名和参数，例如 /tools
     argument = argument.strip()
+    mcp = extensions.mcp if extensions is not None else None
 
     if name == "/exit":
         return session, False  # 结束聊天循环
 
     if name == "/help":
         renderer.info(
-            "命令：/tools 列出工具；/permission [预设] 查看或切换权限；"
+            "命令：/tools 列出工具；/prompt 查看当前系统提示词；/permission [预设] 查看或切换权限；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"
-            "/session 查看当前会话；/compact [关注点] 把较早上下文压缩为摘要；"
+            "/session 查看当前会话；/session rename <标题> 改名；/session archive 归档；"
+            "/compact [关注点] 把较早上下文压缩为摘要；"
             "/goal [条件|pause|resume|clear|budget <N>] 设置或管理长任务目标；"
+            "/mcp [restart [名字]] 查看或重连 MCP 服务器；/plugins 查看插件；"
             "/clear 开始新会话；/exit 退出。"
         )
+        return session, True
+
+    if name == "/mcp":
+        await _handle_mcp_command(argument, mcp, renderer)
+        return session, True
+
+    if name == "/plugins":
+        _print_plugins(extensions, renderer)
+        return session, True
+
+    if name == "/prompt":
+        renderer.info(system_prompt_preview(settings, session, root, provider, extensions))
         return session, True
 
     if name == "/compact":
@@ -709,9 +870,7 @@ async def _handle_slash_command(
         state = session.permission
         if not argument:
             renderer.info(f"当前权限预设：{state.describe()}")
-            renderer.info(
-                f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}"
-            )
+            renderer.info(f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}")
             renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
             renderer.info(f"可选预设：{'、'.join(PRESETS)}")
             return session, True
@@ -728,9 +887,7 @@ async def _handle_slash_command(
 
     if name == "/name":
         if not argument:
-            renderer.info(
-                f"用户名称：{session.user_name}；助手名称：{session.agent_name}"
-            )
+            renderer.info(f"用户名称：{session.user_name}；助手名称：{session.agent_name}")
             renderer.info("用法：/name user <名字> 或 /name agent <名字>")
             return session, True
         parts = argument.split(maxsplit=1)
@@ -744,49 +901,39 @@ async def _handle_slash_command(
             elif target in ("agent", "bot"):
                 changed = session.set_names(agent_name=new_name)
             else:
-                renderer.info(
-                    f"未知对象：{target}；用法：/name user <名字> 或 /name agent <名字>"
-                )
+                renderer.info(f"未知对象：{target}；用法：/name user <名字> 或 /name agent <名字>")
                 return session, True
         except ValueError as exc:
             renderer.info(str(exc))
             return session, True
         if changed:
-            renderer.set_names(
-                user_name=session.user_name, agent_name=session.agent_name
-            )
-            renderer.info(
-                f"名称已更新：用户 {session.user_name}；助手 {session.agent_name}"
-            )
+            renderer.set_names(user_name=session.user_name, agent_name=session.agent_name)
+            renderer.info(f"名称已更新：用户 {session.user_name}；助手 {session.agent_name}")
         else:
-            renderer.info(
-                f"名称未变化：用户 {session.user_name}；助手 {session.agent_name}"
-            )
+            renderer.info(f"名称未变化：用户 {session.user_name}；助手 {session.agent_name}")
         return session, True
 
     if name == "/model":
         current = session.model or settings.model
         if not argument:
             source = "会话指定" if session.model is not None else "全局默认"
-            renderer.info(
-                f"当前模型：{current}（来源：{source}；全局默认：{settings.model}）"
-            )
+            renderer.info(f"当前模型：{current}（来源：{source}；全局默认：{settings.model}）")
             display = model_display(settings, current)
             if display != current:
                 renderer.info(f"模型显示名：{display}")
                 renderer.info(f"模型标签：{model_label(settings, current)}")
-            if settings.model_picker:
+            lines = _format_model_picker(settings, current)
+            if lines:
                 renderer.info(
-                    "可选模型（/model <序号|模型名|标签> 切换；"
-                    "/model default 清除会话指定）："
+                    "可选模型（/model <序号|模型名|标签> 切换；/model default 清除会话指定）："
                 )
-                for line in _format_model_picker(settings, current):
+                for line in lines:
                     renderer.info(line)
             else:
                 renderer.info(
                     "用法：/model <模型名> 为当前会话指定模型；"
                     "/model default 清除指定，回到全局默认。"
-                    "（可在 config.toml 配置 [[model_picker]] 提供带说明的模型列表）"
+                    "（接口不提供 /models 时，可在 config.toml 配置 [[model_picker]]）"
                 )
             return session, True
         if argument.lower() in ("default", "reset", "clear", "inherit"):
@@ -808,16 +955,12 @@ async def _handle_slash_command(
                 renderer.info(str(exc))
                 return session, True
         effective = session.model or settings.model
-        renderer.set_context(
-            model=effective, permission=session.permission.describe()
-        )
+        renderer.set_context(model=effective, permission=session.permission.describe())
         display = model_display(settings, effective)
         label = model_label(settings, effective)
         label_suffix = f"（{label}）" if label != effective else ""
         if changed:
-            suffix = (
-                f"（全局默认：{settings.model}）" if session.model is None else ""
-            )
+            suffix = f"（全局默认：{settings.model}）" if session.model is None else ""
             renderer.info(f"会话模型已切换为：{effective}{label_suffix}{suffix}")
         else:
             renderer.info(f"会话模型未变化：{effective}{label_suffix}")
@@ -836,27 +979,52 @@ async def _handle_slash_command(
             provider=provider,
         )
         renderer.info(f"当前权限模式：{state.describe()}")
-        renderer.info(
-            f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}"
-        )
+        renderer.info(f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}")
         renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
         for tool in registry.list_tools():
             decision = decide_permission(state, tool_name=tool.name)
-            renderer.info(
-                f"  - {tool.name} [{labels[decision]}]：{tool.description}"
-            )
+            renderer.info(f"  - {tool.name} [{labels[decision]}]：{tool.description}")
         if session.depth < settings.max_subagent_depth:
-            renderer.info(
-                f"  - {SUBAGENT_TOOL_NAME} [允许]：{SUBAGENT_TOOL_DESCRIPTION}"
+            renderer.info(f"  - {SUBAGENT_TOOL_NAME} [允许]：{SUBAGENT_TOOL_DESCRIPTION}")
+        if mcp is not None:
+            await mcp.start()
+            mcp_label = (
+                labels[PermissionDecision.ALLOW]
+                if state.sandbox is SandboxMode.DANGER_FULL_ACCESS
+                else None
             )
+            for tool in mcp.registry_tools():
+                label = mcp_label or (
+                    labels[PermissionDecision.ASK]
+                    if tool.requires_approval
+                    else labels[PermissionDecision.ALLOW]
+                )
+                renderer.info(f"  - {tool.name} [{label}]：{_first_line(tool.description)}")
+            failed = [s.name for s in mcp.statuses() if s.state is McpServerState.FAILED]
+            if failed:
+                renderer.info(f"  （MCP 服务器连接失败：{'、'.join(failed)}；/mcp 查看详情）")
         return session, True
 
     if name == "/session":
+        if argument in ("archive", "unarchive"):
+            session.set_archived(argument == "archive")
+            renderer.info("会话已归档" if argument == "archive" else "会话已恢复")
+            return session, True
+        if argument:
+            action, _, title = argument.partition(" ")
+            if action != "rename" or not title.strip():
+                renderer.error("用法：/session rename <新标题>")
+                return session, True
+            try:
+                session.set_title(title)
+            except (SessionError, ValueError) as exc:
+                renderer.error(str(exc))
+            else:
+                renderer.info(f"会话标题已更新：{session.title}")
+            return session, True
         renderer.info(f"会话：{session.id}")
         renderer.info(f"标题：{session.title or '（未命名）'}")
-        renderer.info(
-            f"文件：{session.path if session.path is not None else '（未持久化）'}"
-        )
+        renderer.info(f"文件：{session.path if session.path is not None else '（未持久化）'}")
         renderer.info(f"创建时间：{_format_time(session.created_at)}")
         renderer.info(f"最新更新：{_format_time(session.updated_at)}")
         renderer.info(f"消息数：{len(session.messages)}")
@@ -880,14 +1048,10 @@ async def _handle_slash_command(
         renderer.info(f"创建时工作目录：{session.cwd}")
         effective_model = session.model or settings.model
         if session.model is not None:
-            renderer.info(
-                f"模型：{effective_model}（会话指定；全局默认：{settings.model}）"
-            )
+            renderer.info(f"模型：{effective_model}（会话指定；全局默认：{settings.model}）")
         else:
             renderer.info(f"模型：{effective_model}（全局默认）")
-        renderer.info(
-            f"用户名称：{session.user_name}；助手名称：{session.agent_name}"
-        )
+        renderer.info(f"用户名称：{session.user_name}；助手名称：{session.agent_name}")
         renderer.info(f"当前权限模式：{session.permission.describe()}")
         renderer.info(
             f"沙箱模式：{session.permission.sandbox.value}；"
@@ -926,6 +1090,7 @@ def _chat_loop(
     session: Session,
     renderer: TerminalRenderer,
     provider: SandboxProvider | None,
+    extensions: ExtensionRuntime | None = None,
 ) -> None:
     """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
     readline_module = _load_input_history(settings)
@@ -966,6 +1131,7 @@ def _chat_loop(
                             root=root,
                             renderer=renderer,
                             provider=provider,
+                            extensions=extensions,
                         )
                     )
                     if not keep_going:
@@ -985,7 +1151,7 @@ def _chat_loop(
                 )
                 asyncio.run(
                     _run_agent_turn(
-                        settings, question, registry, session, renderer
+                        settings, question, registry, session, renderer, extensions=extensions
                     )
                 )
             except LLMError as exc:  # 模型请求失败：打印错误，聊天继续
@@ -1020,10 +1186,16 @@ def _start_chat(
         _banner_headline(settings, session, cwd, provider),
         _banner_session_line(session, resumed=resumed),
     )
-    _print_permission_warning(
-        session.permission, renderer, provider, show_backend=False
-    )
-    _chat_loop(settings, cwd, store, session, renderer, provider)
+    _print_permission_warning(session.permission, renderer, provider, show_backend=False)
+    extensions = ExtensionRuntime.create(settings, cwd)
+    if extensions is not None:
+        for message in extensions.take_notices():  # 插件激活失败等启动提示
+            renderer.notice(message)
+    try:
+        _chat_loop(settings, cwd, store, session, renderer, provider, extensions)
+    finally:
+        if extensions is not None:
+            extensions.close()  # 关闭 MCP 服务器子进程与连接
 
 
 def _status_enabled(console: Console, no_status: bool) -> bool:
@@ -1039,10 +1211,7 @@ def _common_options(func: Any) -> Any:
         "--no-status",
         is_flag=True,
         default=False,
-        help=(
-            "关闭任务运行状态行与耗时脚注（仅行模式 TTY 生效；"
-            "也可设 XSGENT_STATUS=off）。"
-        ),
+        help=("关闭任务运行状态行与耗时脚注（仅行模式 TTY 生效；也可设 XSGENT_STATUS=off）。"),
     )(func)
     func = click.option(
         "--agent-name",
@@ -1104,12 +1273,30 @@ def _add_session_options(func: Any) -> Any:
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
-def main() -> None:
+@click.pass_context
+def main(ctx: click.Context) -> None:
     """从零实现的命令行 agent。
 
     子命令：chat 交互对话；run 单次提问；resume 恢复指定会话；sessions 列出会话；
     tui 进入全屏文本界面。
+
+    运行日志在 ~/.xsgent/logs/xsgent.log，级别与大小上限见 config.toml 的 [log]。
     """
+    import os
+
+    from xsgent.logs import get_logger, setup_logging
+
+    config = setup_logging()
+    get_logger("cli").info(
+        "启动 xsgent %s 子命令=%s 参数=%s pid=%d cwd=%s 日志上限=%.1fMB×%d",
+        __version__,
+        ctx.invoked_subcommand,
+        sys.argv[2:],
+        os.getpid(),
+        Path.cwd(),
+        config.max_bytes / 1024 / 1024,
+        config.backup_count + 1,
+    )
 
 
 @main.command()
@@ -1191,10 +1378,32 @@ def resume(
     )
 
 
+def _read_run_prompt(prompt: tuple[str, ...]) -> str:
+    """拼出 run 的问题：参数里有 ``-`` 时读 stdin；没有参数且 stdin 是管道时也读 stdin。
+
+    参数和管道内容同时存在时拼成“参数 + 空行 + 管道内容”，便于模型区分指令和材料。
+    """
+    parts = [part for part in prompt if part != "-"]
+    wants_stdin = len(parts) != len(prompt) or (not prompt and not sys.stdin.isatty())
+    piped = sys.stdin.read().strip() if wants_stdin else ""
+    instruction = " ".join(parts).strip()
+    return "\n\n".join(text for text in (instruction, piped) if text)
+
+
 @main.command()
 @_common_options
 @_add_session_options
-@click.argument("prompt", nargs=-1, required=True)
+@click.option(
+    "--output-format",
+    type=click.Choice(["text", "json"]),
+    default="text",
+    show_default=True,
+    help=(
+        "text：流式打印到终端；json：过程输出走 stderr，"
+        "stdout 只输出一个 JSON 对象（session_id、result、usage、is_error、error）。"
+    ),
+)
+@click.argument("prompt", nargs=-1, required=False)
 def run(
     cwd: Path,
     permission: str | None,
@@ -1205,13 +1414,21 @@ def run(
     resume_id: str | None,
     continue_latest: bool,
     no_status: bool,
+    output_format: str,
 ) -> None:
-    """单次提问，流式输出后退出。"""
+    """单次提问，流式输出后退出。
+
+    \b
+    问题来源：命令行参数；参数写 - 时替换为 stdin 内容；没有参数且 stdin 是管道时读 stdin。
+    退出码：0 成功；1 模型/Agent 错误；2 用法错误；130 被 Ctrl-C 中断。
+    """
+    as_json = output_format == "json"
     settings = _load_settings()
-    console = Console(markup=False, highlight=False, soft_wrap=True)
-    question = " ".join(prompt).strip()  # 多个词用空格拼成一句，并去掉首尾空白
+    # json 模式下渲染输出全部走 stderr，stdout 只留给最终的 JSON 对象
+    console = Console(markup=False, highlight=False, soft_wrap=True, stderr=as_json)
+    question = _read_run_prompt(prompt)
     if not question:
-        raise click.UsageError("问题不能为空")
+        raise click.UsageError("问题不能为空（可以写在参数里，或通过管道传给 stdin）")
 
     store = SessionStore()
     session = _select_session(
@@ -1251,18 +1468,48 @@ def run(
         provider=provider,
     )
 
+    usage_before = session.usage
+    started = time.monotonic()
+
+    def emit_json(result: str | None, error: str | None) -> None:
+        """json 模式：把本次运行结果写成一个 JSON 对象到 stdout。"""
+        used = session.usage
+        payload = {
+            "session_id": session.id,
+            "result": result,
+            "is_error": error is not None,
+            "error": error,
+            "usage": {
+                "prompt_tokens": used.prompt_tokens - usage_before.prompt_tokens,
+                "completion_tokens": used.completion_tokens - usage_before.completion_tokens,
+                "total_tokens": used.total_tokens - usage_before.total_tokens,
+            },
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
+        click.echo(json.dumps(payload, ensure_ascii=False))
+
+    extensions = ExtensionRuntime.create(settings, cwd)
     try:
-        asyncio.run(
-            _run_agent_turn(settings, question, registry, session, renderer)
+        answer = asyncio.run(
+            _run_agent_turn(settings, question, registry, session, renderer, extensions=extensions)
         )
-    except LLMError as exc:  # 模型请求失败
-        raise click.ClickException(str(exc)) from exc
-    except AgentError as exc:  # 达到最大轮数、响应异常等
+    except (LLMError, AgentError) as exc:  # 模型请求失败 / 达到上限、响应异常等
+        if as_json:
+            emit_json(None, str(exc))
+            sys.exit(1)
         raise click.ClickException(str(exc)) from exc
     except KeyboardInterrupt:  # 用户按了 Ctrl-C（终端发出 SIGINT 信号）
         renderer.info(renderer.cancel_message(include_round=False), style="yellow")
+        if as_json:
+            emit_json(None, "cancelled")
         sys.exit(130)  # 130 是“被 SIGINT 终止”的惯例退出码
+    finally:
+        if extensions is not None:
+            extensions.close()  # 关闭 MCP 服务器子进程与连接
 
+    if as_json:
+        emit_json(answer or "", None)
+        return
     # 打印会话 id，方便之后用 resume / --session 继续
     renderer.info(f"会话：{session.id}（用 xsgent resume {session.id} 继续）")
 
@@ -1270,6 +1517,7 @@ def run(
 @main.command()
 @_common_options
 @_add_session_options
+@click.option("--new", "fresh", is_flag=True, help="新建会话，跳过上次的会话恢复。")
 def tui(
     cwd: Path,
     permission: str | None,
@@ -1279,21 +1527,27 @@ def tui(
     resume_id: str | None,
     continue_latest: bool,
     no_status: bool,
+    fresh: bool,
 ) -> None:
-    """进入全屏文本界面（Textual TUI）；不带会话选项时新建会话。"""
+    """进入全屏文本界面，默认恢复当前目录上次打开的会话和布局。"""
     del no_status  # TUI 有独立状态栏，此开关只影响行模式
     from xsgent.tui.app import XsgentApp  # 惰性导入：不让其他子命令背负 TUI 依赖
+    from xsgent.tui.preferences import last_session
 
+    explicit = session_id is not None or resume_id is not None or continue_latest
+    if fresh and explicit:
+        raise click.UsageError("--new 不能和 --session/--resume/--continue 同时使用")
     settings = _load_settings()
     store = SessionStore()
-    session = _select_session(
+    previous = None if explicit or fresh else last_session(store, cwd)
+    session = previous or _select_session(
         store,
         cwd,
         session_id=session_id,
         resume_id=resume_id,
         continue_latest=continue_latest,
     )
-    resumed = session_id is not None or resume_id is not None or continue_latest
+    resumed = previous is not None or explicit
     _apply_permission_option(session, permission)
     _apply_name_options(
         session,
@@ -1310,8 +1564,25 @@ def tui(
         session=session,
         resumed=resumed,
         provider=provider,
+        extensions=ExtensionRuntime.create(settings, cwd),
     )
     app.run()
+
+
+@main.command()
+def langs() -> None:
+    """列出符号导航（outline / read_symbol / find_symbol）支持的语言与安装状态。"""
+    from xsgent.agent.symbols.languages import LANGUAGES
+
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    for lang in LANGUAGES:
+        exts = " ".join(lang.extensions)
+        if lang.available():
+            source = "内置" if lang.extra is None else f"可选依赖 xsgent[{lang.extra}]"
+            console.print(f"✓ {lang.label:<7} {source}  {exts}")
+        else:
+            console.print(f"✗ {lang.label:<7} 未安装  {exts}", style="yellow")
+            console.print(f"    {lang.install_hint()}", style="dim")
 
 
 @main.command()

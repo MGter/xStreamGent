@@ -46,9 +46,7 @@ class Preset:
 
 PRESETS: dict[str, Preset] = {
     "read-only": Preset("read-only", SandboxMode.READ_ONLY, ApprovalPolicy.ASK),
-    "workspace-write": Preset(
-        "workspace-write", SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.ASK
-    ),
+    "workspace-write": Preset("workspace-write", SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.ASK),
     "danger-full-access": Preset(
         "danger-full-access", SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER
     ),
@@ -108,7 +106,7 @@ def decide_permission(
     """
     if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
         return PermissionDecision.ALLOW
-    if state.sandbox is SandboxMode.READ_ONLY and tool_name == "write_file":
+    if state.sandbox is SandboxMode.READ_ONLY and tool_name in ("write_file", "edit_file"):
         return PermissionDecision.DENY
     return PermissionDecision.ALLOW
 
