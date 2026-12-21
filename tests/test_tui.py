@@ -533,3 +533,204 @@ async def test_tui_status_bar_shows_version_label_and_idle_hint(
         hint = _plain(app.query_one("#hint", Static))
         assert "/model 切换模型" in hint
         assert "/help 命令" in hint
+
+
+async def test_tui_tab_completes_command_and_enter_runs_it(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Tab 补全斜杠命令并保持焦点；随后 Enter 能提交执行该命令。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/he"
+        prompt.cursor_position = 3
+        await pilot.pause()
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/help"
+        assert app.focused is prompt
+
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        assert prompt.value == ""
+        assert app.focused is prompt
+        lines = [_plain(widget) for widget in app.query(SystemLine)]
+        assert any("命令：" in line for line in lines)
+
+
+async def test_tui_tab_cycles_permission_argument_and_ignores_plain_text(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Tab 对参数候选循环；普通文本按 Tab 不移动焦点也不改内容。"""
+    app, session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+
+        prompt.value = "/permission "
+        prompt.cursor_position = len(prompt.value)
+        await pilot.pause()
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/permission read-only"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/permission workspace-write"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/permission danger-full-access"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/permission read-only"
+        assert app.focused is prompt
+
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert session.permission.sandbox is SandboxMode.READ_ONLY
+
+        prompt.value = "普通文本"
+        prompt.cursor_position = len(prompt.value)
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "普通文本"
+        assert app.focused is prompt
+
+
+async def test_tui_tab_cycles_configured_model_candidates(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Tab 对 /model 参数补全使用配置的选择器模型 id 并循环。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="m1",
+        model_picker=(
+            ModelOption(model="m1", label="模型一"),
+            ModelOption(model="m2", label="模型二"),
+        ),
+    )
+    store = SessionStore()
+    session = store.create(tmp_path)
+    app = XsgentApp(
+        settings=settings,
+        root=tmp_path,
+        store=store,
+        session=session,
+        provider=None,
+    )
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/model "
+        prompt.cursor_position = len(prompt.value)
+        await pilot.pause()
+
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/model default"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/model m1"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/model m2"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/model default"
+        assert app.focused is prompt
+
+
+async def test_tui_double_ctrl_c_on_empty_prompt_exits(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """空闲空输入第一次 Ctrl+C 只提示确认，确认窗口内再按一次退出。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        assert prompt.value == ""
+
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app.is_running
+        hint = _plain(app.query_one("#hint", Static))
+        assert "再按一次 Ctrl+C 退出" in hint
+
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert not app.is_running
+
+
+async def test_tui_ctrl_c_clears_draft_before_arming_exit(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """空闲有草稿时 Ctrl+C 清空草稿，不提示退出也不退出。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "未发送的草稿"
+        prompt.cursor_position = len(prompt.value)
+        await pilot.pause()
+
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert prompt.value == ""
+        assert app.is_running
+        hint = _plain(app.query_one("#hint", Static))
+        assert "再按一次 Ctrl+C 退出" not in hint
+        assert "Ctrl+C 中断/连按退出" in hint
+
+
+async def test_tui_ctrl_c_after_cancelling_turn_can_exit(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """运行中 Ctrl+C 取消回合；空闲空输入连按两次 Ctrl+C 可退出。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    started = asyncio.Event()
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        renderer.text("开始生成")
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "hi"
+        await pilot.press("enter")
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        await pilot.pause()
+
+        await pilot.press("ctrl+c")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert app.is_running
+
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert app.is_running
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+        assert not app.is_running

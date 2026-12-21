@@ -18,7 +18,8 @@ from textual.suggester import Suggester
 from textual.widgets import Input, Markdown, Static
 
 from xsgent.agent.approval import format_tool_call
-from xsgent.cli import SLASH_COMMANDS
+from xsgent.cli import SLASH_COMMANDS, _slash_candidates
+from xsgent.config import Settings
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.render import format_count, tool_result_preview_parts
 from xsgent.tui.formatting import diff_line_style, looks_like_diff
@@ -235,18 +236,82 @@ class SlashSuggester(Suggester):
 
 
 class PromptInput(Input):
-    """带上下键历史与斜杠命令提示的输入框。"""
+    """带上下键历史、Tab 补全与斜杠命令提示的输入框。"""
 
     BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("tab", "complete", "补全", show=False, priority=True),
         Binding("up", "history_previous", "上一条历史", show=False),
         Binding("down", "history_next", "下一条历史", show=False),
     ]
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(
+        self, *, settings: Settings | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(suggester=SlashSuggester(), **kwargs)
+        self._settings = settings
         self.history: list[str] = []
         self._history_index: int | None = None
         self._draft = ""
+        self._completion_prefix = ""
+        self._completion_candidates: list[str] = []
+        self._completion_index = 0
+        self._completion_last: str | None = None
+
+    def _reset_completion(self) -> None:
+        """清空 Tab 补全的候选与循环状态。"""
+        self._completion_prefix = ""
+        self._completion_candidates = []
+        self._completion_index = 0
+        self._completion_last = None
+
+    def action_complete(self) -> None:
+        """Tab：接受幽灵建议，或补全 / 循环当前斜杠命令与参数候选。"""
+        if self.disabled:
+            return
+        if self.cursor_at_end and self._suggestion:
+            self.action_cursor_right()
+            self._reset_completion()
+            return
+        line = self.value
+        if self._completion_last is not None and line == self._completion_last:
+            if not self._completion_candidates:
+                return
+            self._completion_index = (
+                self._completion_index + 1
+            ) % len(self._completion_candidates)
+        else:
+            if not line.startswith("/"):
+                self._reset_completion()
+                return
+            if " " in line:
+                _, _, token = line.rpartition(" ")
+                prefix = line[: len(line) - len(token)]
+                all_candidates = _slash_candidates(prefix, self._settings)
+                candidates = [
+                    candidate
+                    for candidate in all_candidates
+                    if candidate.startswith(token)
+                ]
+            else:
+                prefix = ""
+                candidates = [
+                    command
+                    for command in SLASH_COMMANDS
+                    if command.startswith(line)
+                ]
+            if not candidates:
+                self._reset_completion()
+                return
+            self._completion_prefix = prefix
+            self._completion_candidates = candidates
+            self._completion_index = 0
+        value = (
+            self._completion_prefix
+            + self._completion_candidates[self._completion_index]
+        )
+        self.value = value
+        self.cursor_position = len(value)
+        self._completion_last = value
 
     def remember(self, text: str) -> None:
         """把一条已提交输入放进历史，并重置浏览位置。"""

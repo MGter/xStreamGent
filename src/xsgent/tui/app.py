@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -54,6 +55,8 @@ from xsgent.tui.widgets import (
 
 # 恢复会话时最多重放的消息条数，避免超长历史拖慢启动
 _REPLAY_LIMIT = 50
+# 空闲时连按两次 Ctrl+C 退出的确认窗口（秒）
+_EXIT_CONFIRM_SECONDS = 2.0
 
 
 class XsgentApp(App[None]):
@@ -118,7 +121,7 @@ class XsgentApp(App[None]):
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("ctrl+c", "interrupt", "中断当前回合", priority=True),
+        Binding("ctrl+c", "interrupt", "中断当前回合/退出", priority=True),
         Binding("ctrl+q", "quit_app", "退出", priority=True),
     ]
 
@@ -142,6 +145,7 @@ class XsgentApp(App[None]):
         self._renderer = TuiRenderer(self)
         self._busy = False
         self._active_worker: Worker[None] | None = None
+        self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
 
     @property
     def session(self) -> Session:
@@ -154,6 +158,7 @@ class XsgentApp(App[None]):
         yield VerticalScroll(id="transcript")
         yield Static("", id="hint")
         yield PromptInput(
+            settings=self._settings,
             placeholder="输入问题，或 /help 查看命令；Ctrl+C 中断当前回合",
             id="prompt",
         )
@@ -215,13 +220,22 @@ class XsgentApp(App[None]):
     def _set_idle_hint(self) -> None:
         """空闲提示行：常用快捷键；模型/权限由顶部状态栏常驻展示。"""
         self._set_hint(
-            "Enter 发送 · ↑↓ 历史 · Ctrl+C 中断 · /model 切换模型 · "
+            "Enter 发送 · ↑↓ 历史 · Ctrl+C 中断/连按退出 · /model 切换模型 · "
             "/permission 切换权限 · /help 命令"
         )
+
+    def _disarm_exit_confirm(self) -> None:
+        """退出确认窗口过期后撤销待确认状态并恢复空闲提示。"""
+        if self._exit_armed_at is None:
+            return
+        self._exit_armed_at = None
+        if not self._busy:
+            self._set_idle_hint()
 
     def _end_busy(self) -> None:
         self._busy = False
         self._active_worker = None
+        self._exit_armed_at = None
         try:
             prompt = self.query_one("#prompt", PromptInput)
         except NoMatches:
@@ -242,6 +256,7 @@ class XsgentApp(App[None]):
         prompt = self.query_one("#prompt", PromptInput)
         prompt.value = ""
         prompt.remember(text)
+        self._exit_armed_at = None
         self._busy = True
         prompt.disabled = True
         self._set_hint("生成中…  Ctrl+C 中断当前回合")
@@ -251,7 +266,7 @@ class XsgentApp(App[None]):
             self._active_worker = self._run_turn(text)
 
     def action_interrupt(self) -> None:
-        """运行中中断当前回合；空闲时清空输入行。"""
+        """Ctrl+C：运行中取消回合；空闲有输入清空；空输入连按两次退出。"""
         if self._busy:
             if self._active_worker is not None:
                 self._active_worker.cancel()
@@ -260,7 +275,21 @@ class XsgentApp(App[None]):
             prompt = self.query_one("#prompt", PromptInput)
         except NoMatches:
             return
-        prompt.value = ""
+        if prompt.value:
+            prompt.value = ""
+            self._exit_armed_at = None
+            self._set_idle_hint()
+            return
+        now = time.monotonic()
+        if (
+            self._exit_armed_at is not None
+            and now - self._exit_armed_at <= _EXIT_CONFIRM_SECONDS
+        ):
+            self.exit()
+            return
+        self._exit_armed_at = now
+        self._set_hint("再按一次 Ctrl+C 退出 · Ctrl+Q 或 /exit 退出")
+        self.set_timer(_EXIT_CONFIRM_SECONDS, self._disarm_exit_confirm)
 
     def action_quit_app(self) -> None:
         self.exit()
