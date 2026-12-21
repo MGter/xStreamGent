@@ -33,8 +33,19 @@ MAX_SHADOW_FILES = 5000
 CHECKPOINT_REF_PREFIX = "refs/xsgent/checkpoints"
 WORKTREE_DIR = ".xsgent/worktrees"
 _SHADOW_EXCLUDES = (
-    ".git/", "node_modules/", ".venv/", "venv/", "__pycache__/", "build/", "dist/",
-    "target/", ".cache/", "*.o", "*.so", "*.a", "*.pyc",
+    ".git/",
+    "node_modules/",
+    ".venv/",
+    "venv/",
+    "__pycache__/",
+    "build/",
+    "dist/",
+    "target/",
+    ".cache/",
+    "*.o",
+    "*.so",
+    "*.a",
+    "*.pyc",
 )
 _AUTHOR = {
     "GIT_AUTHOR_NAME": "xsgent",
@@ -146,8 +157,10 @@ def _ensure_excluded(repo: Repo, pattern: str) -> None:
         text = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
         if pattern not in text.splitlines():
             exclude.parent.mkdir(parents=True, exist_ok=True)
-            exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n")
-                               + pattern + "\n", encoding="utf-8")
+            exclude.write_text(
+                text + ("" if text.endswith("\n") or not text else "\n") + pattern + "\n",
+                encoding="utf-8",
+            )
     except OSError:
         pass
 
@@ -237,8 +250,13 @@ def history(root: Path, since: str, limit: int = 20) -> str:
     if repo is None:
         return ""
     return repo.run(
-        "log", f"--since={since}", f"-n{limit}", "--stat", "--date=format:%m-%d %H:%M",
-        "--pretty=format:%h %ad %s", check=False,
+        "log",
+        f"--since={since}",
+        f"-n{limit}",
+        "--stat",
+        "--date=format:%m-%d %H:%M",
+        "--pretty=format:%h %ad %s",
+        check=False,
     ).strip()
 
 

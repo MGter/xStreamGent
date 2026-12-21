@@ -11,7 +11,7 @@ Agent 循环跑完，只把最终文本作为工具结果回传父会话。子�
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -65,6 +65,21 @@ class SubagentArgs(BaseModel):
         description=(
             "可选：子代理使用的模型名/ID（与当前配置同一接口和 base_url）。"
             "省略时继承父会话当前模型。"
+        ),
+    )
+
+    role: str | None = Field(
+        default=None,
+        description=(
+            "可选：常驻专家名（见系统提示词 Experts 段），子代理带上该专家的角色设定、"
+            "默认 skill、工具范围与模型。"
+        ),
+    )
+    isolation: Literal["none", "worktree"] | None = Field(
+        default=None,
+        description=(
+            "可选：worktree = 在独立 git worktree（分支 xsgent/<label>）里工作，适合与其他"
+            "子代理并行改文件；完成后返回 diff 摘要与应用命令。省略时用专家默认值（通常 none）。"
         ),
     )
 

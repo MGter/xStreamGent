@@ -93,6 +93,14 @@ async def _run_agent_turn(
     extension_notes: list[str] = []
     if extensions is not None:
         extension_notes = await extensions.prepare_turn(registry, printer.notice)
+    # skill / 钩子 / 专家：每回合按文件重新装配，设置界面改完下一回合生效
+    from xsgent.extensions.features import load_features
+
+    features = load_features(registry.root)
+    for tool in features.tools:
+        if registry.get(tool.name) is None:
+            registry.register(tool)
+    extension_notes = [*extension_notes, *features.notes]
     # 会话显式指定了模型就用会话模型，否则用全局默认配置
     model = session.model or settings.model
     turn_settings = (
@@ -127,6 +135,7 @@ async def _run_agent_turn(
         extra_prompt_notes=extension_notes,  # 插件/MCP 服务器的使用说明
         take_interjections=take_interjections,  # 回合中用户插话（TUI）
         checkpoints=settings.checkpoints,  # 回合前 git 检查点（/rewind）
+        features=features.agent,  # 专家、skill 加载器、钩子
         llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
             turn_settings.model_copy(update={"model": child_model})
         ),
@@ -551,6 +560,27 @@ def _read_line(user_name: str) -> str:
     return input(_input_prompt(user_name))
 
 
+def _preview_notes(
+    settings: Settings,
+    session: Session,
+    root: Path,
+    registry: ToolRegistry,
+    extensions: ExtensionRuntime | None,
+) -> tuple[list[str], bool]:
+    """预览用的扩展提示词片段（与回合里拼装的一致），并注册 skill 工具。"""
+    from xsgent.extensions.features import load_features
+
+    features = load_features(root)
+    for tool in features.tools:
+        if registry.get(tool.name) is None:
+            registry.register(tool)
+    notes = extensions.current_prompt_notes() if extensions is not None else []
+    can_delegate = session.depth < settings.max_subagent_depth
+    expert_note = features.agent.expert_note() if can_delegate else None
+    notes = [*notes, *features.notes, *([expert_note] if expert_note else [])]
+    return notes, can_delegate
+
+
 def system_prompt_preview(
     settings: Settings,
     session: Session,
@@ -566,12 +596,9 @@ def system_prompt_preview(
     registry = build_default_registry(
         root, confine_to_root=confines_to_workspace(session.permission), provider=provider
     )
-    notes = extensions.current_prompt_notes() if extensions is not None else []
+    notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
     prompt = compose_system_prompt(
-        session,
-        registry,
-        extension_notes=notes,
-        can_delegate=session.depth < settings.max_subagent_depth,
+        session, registry, extension_notes=notes, can_delegate=can_delegate
     )
     summary = f"系统提示词（{len(prompt)} 字符，约 {estimate_tokens(prompt)} tokens{hint}）"
     return f"{summary}\n{prompt}"
@@ -608,11 +635,13 @@ def _git_state_command(
             return
         if name == "/checkpoints" or not argument:
             lines = [
-                f"  #{cp['index']}  {str(cp.get('at', ''))[5:16]}  {cp['commit'][:8]}  {cp['label']}"
+                f"  #{cp['index']}  {str(cp.get('at', ''))[5:16]}  "
+                f"{cp['commit'][:8]}  {cp['label']}"
                 for cp in checkpoints[-30:]
             ]
             renderer.info(
-                "检查点（回合开始前的工作区快照）：\n" + "\n".join(lines)
+                "检查点（回合开始前的工作区快照）：\n"
+                + "\n".join(lines)
                 + "\n/rewind <#序号> 把文件恢复到该回合开始前；恢复前的状态会另存为 rewind-backup。"
             )
             return
@@ -651,8 +680,7 @@ def session_stats_text(
     registry = build_default_registry(
         root, confine_to_root=confines_to_workspace(session.permission), provider=provider
     )
-    notes = extensions.current_prompt_notes() if extensions is not None else []
-    can_delegate = session.depth < settings.max_subagent_depth
+    notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
     prompt = compose_system_prompt(
         session, registry, extension_notes=notes, can_delegate=can_delegate
     )
@@ -665,11 +693,6 @@ def session_stats_text(
 # 交互模式里 /help 列出的斜杠命令；补全候选按这个顺序展示
 SLASH_COMMANDS = (
     "/tools",
-    "/prompt",
-    "/stats",
-    "/checkpoints",
-    "/rewind",
-    "/history",
     "/permission",
     "/name",
     "/model",
@@ -681,6 +704,11 @@ SLASH_COMMANDS = (
     "/clear",
     "/exit",
     "/help",
+    "/prompt",
+    "/stats",
+    "/checkpoints",
+    "/rewind",
+    "/history",
 )
 
 
@@ -931,7 +959,8 @@ async def _handle_slash_command(
     if name == "/help":
         renderer.info(
             "命令：/tools 列出工具；/prompt 查看当前系统提示词；/stats 效率统计；"
-            "/checkpoints 列出检查点；/rewind <#n> 恢复文件到第 n 回合前；/history 会话期间的 git 历史；"
+            "/checkpoints 列出检查点；/rewind <#n> 恢复文件到第 n 回合前；"
+            "/history 会话期间的 git 历史；"
             "/permission [预设|forget <序号|all>] 查看或切换权限、撤销审批记忆；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"

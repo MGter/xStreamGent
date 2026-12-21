@@ -8,7 +8,7 @@ import logging  # 运行日志（见 xsgent/logs.py）
 import time  # 回合、模型请求与工具的耗时
 from collections.abc import Callable, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 # 消息和工具参数在 OpenAI SDK 里的类型
 from pydantic import ValidationError  # 校验 subagent 参数
@@ -25,6 +25,7 @@ from xsgent.agent.compaction import (  # 上下文自动压缩
     needs_auto_compaction,
 )
 from xsgent.agent.context import build_request_messages  # 上下文预算裁剪
+from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、钩子契约
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     DEFAULT_GOAL_MAX_ROUNDS,
     GoalEvaluationError,
@@ -181,6 +182,8 @@ class AgentError(RuntimeError):
     """Agent 循环无法继续时抛出的错误，例如达到最大轮数。"""
 
 
+# Stop 钩子最多让同一回合续跑几次（防止钩子与模型互相打转）
+MAX_STOP_HOOK_ROUNDS = 3
 # 卡死循环时补给模型的工具结果前缀（用于识别并停止回合）
 _STUCK_PREFIX = "错误：[repeat-stop] "
 # 同一 (工具, 参数) 连续出现第几次时提醒模型换思路 / 直接停止回合
@@ -383,6 +386,7 @@ class Agent:
         extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/MCP）追加的系统提示词片段
         take_interjections: Callable[[], list[str]] | None = None,  # 回合中用户插话（H6）
         checkpoints: bool = False,  # 每个用户回合开始前给工作区打 git 检查点（H9）
+        features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
@@ -417,6 +421,7 @@ class Agent:
         self._extra_prompt_notes = tuple(extra_prompt_notes)
         self._take_interjections = take_interjections
         self._checkpoints = checkpoints
+        self._features = features if features is not None else AgentFeatures()
         # 重复读取去重（H10.6）：(路径, offset, limit) → (mtime_ns, size, 首次读取的 call id)。
         # 只在本 Agent 回合内有效；压缩或请求裁剪丢过内容后清空，保证“上次结果仍在上下文里”。
         self._read_cache: dict[tuple[str, int, int | None], tuple[int, int, str]] = {}
@@ -496,8 +501,24 @@ class Agent:
         """
         prompt = question
         self._last_status = None
+        hooks = self._features.hooks
+        if hooks is not None:
+            decision = await hooks.user_prompt(session.id, question)
+            if decision.block:
+                raise AgentError(f"UserPromptSubmit 钩子拦截了这条输入：{decision.text}")
+            if decision.text:
+                prompt = f"{question}\n\n[hook 补充上下文]\n{decision.text}"
+        stop_rounds = 0
         while True:
             text, tool_call_count = await self._run_round(session, prompt)
+            if hooks is not None and stop_rounds < MAX_STOP_HOOK_ROUNDS:
+                decision = await hooks.stop(session.id, text)
+                if decision.block:
+                    # Stop 钩子要求继续（例如检查脚本失败）：把原因交给模型接着做
+                    stop_rounds += 1
+                    self._on_notice(f"Stop 钩子要求继续：{preview(decision.text, 80)}")
+                    prompt = f"[Stop hook] 任务还不能结束：{decision.text}"
+                    continue
             goal = session.goal
             if goal is None or goal.status is not GoalStatus.ACTIVE:
                 return text
@@ -568,10 +589,17 @@ class Agent:
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         if self._environment_note is None:
             self._environment_note = environment_note(self._registry.root)
+        expert_note = (
+            self._features.expert_note() if self._subagents.can_delegate(session.depth) else None
+        )
         system_prompt = compose_system_prompt(
             session,
             self._registry,
-            extension_notes=self._extra_prompt_notes,
+            extension_notes=(
+                (*self._extra_prompt_notes, expert_note)
+                if expert_note
+                else self._extra_prompt_notes
+            ),
             can_delegate=self._subagents.can_delegate(session.depth),
             environment=self._environment_note,
         )
@@ -704,6 +732,37 @@ class Agent:
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
 
+    def _expert_prompt(self, spec: ExpertSpec) -> str:
+        """专家的角色设定 + 默认 skill 正文，追加到子代理系统提示词。"""
+        parts = [f"\n\n# Role: {spec.title}\n{spec.persona or spec.description}"]
+        loader = self._features.skill_loader
+        for name in spec.skills:
+            body = loader(name) if loader is not None else None
+            if body:
+                parts.append(f"\n\n# Skill: {name}\n{body}")
+        return "".join(parts)
+
+    async def _close_worktree(self, worktree: Any, label: str, description: str) -> str:
+        """子代理结束：把 worktree 里的改动提交到它的分支，返回给父代理的合并说明。"""
+        from xsgent.agent.git_state import GitStateError, finish_worktree, remove_worktree
+
+        try:
+            stat = await asyncio.to_thread(
+                finish_worktree, worktree, f"xsgent {label}: {description}"
+            )
+        except (GitStateError, OSError) as exc:
+            return f"\n\n[worktree] 提交 {worktree.branch} 失败：{exc}；目录保留在 {worktree.path}"
+        if not stat:
+            await asyncio.to_thread(remove_worktree, worktree, delete_branch=True)
+            return "\n\n[worktree] 子代理没有改动文件，已清理 worktree。"
+        return (
+            f"\n\n[worktree] 改动已提交到分支 {worktree.branch}（未合入当前工作区）：\n{stat}\n"
+            f"审阅：git diff {worktree.base[:12]} {worktree.branch}\n"
+            "应用到当前工作区："
+            f"git diff {worktree.base[:12]} {worktree.branch} | git apply --3way\n"
+            f"清理：git worktree remove --force {worktree.path} && git branch -D {worktree.branch}"
+        )
+
     async def _checkpoint(self, session: Session, question: str) -> None:
         """回合开始前的 git 检查点；失败只记日志，不影响回合。"""
         from xsgent.agent.git_state import GitStateError, create_checkpoint
@@ -718,7 +777,10 @@ class Agent:
             return
         if checkpoint is not None:
             session.record_checkpoint(
-                index=index, ref=checkpoint.ref, commit=checkpoint.commit, label=preview(question, 60)
+                index=index,
+                ref=checkpoint.ref,
+                commit=checkpoint.commit,
+                label=preview(question, 60),
             )
 
     def _read_key(
@@ -867,8 +929,19 @@ class Agent:
         started = time.monotonic()
         _log.info("工具开始 session=%s %s 参数%d字节", session.id, call.name, len(call.arguments))
         _log.debug("工具参数 %s：%s", call.name, call.arguments)
+        hooks = self._features.hooks
         try:
+            if hooks is not None:
+                decision = await hooks.pre_tool(session.id, call.name, call.arguments)
+                if decision.block:
+                    result = f"错误：PreToolUse 钩子拦截了 {call.name}：{decision.text or '未说明'}"
+                    stats_for(session).record_tool(call.name, result, 0.0)
+                    return result
             result = await self._execute_tool_inner(call, session)
+            if hooks is not None:
+                after = await hooks.post_tool(session.id, call.name, call.arguments, result)
+                if after.text:
+                    result += f"\n\n[PostToolUse 钩子] {after.text}"
         except asyncio.CancelledError:
             _log.info("工具取消 %s 耗时%.2fs", call.name, time.monotonic() - started)
             raise
@@ -991,8 +1064,16 @@ class Agent:
         except ValidationError as exc:
             return f"错误：subagent 的参数不合法：{exc}"
 
-        # 模型解析：显式 model 参数 > 父会话的模型覆盖 > 当前执行者实际模型
-        inherited_model = args.model or session.model
+        spec: ExpertSpec | None = None
+        if args.role:
+            spec = self._features.experts.get(args.role)
+            if spec is None:
+                known = "、".join(self._features.experts) or "（未配置专家）"
+                return f"错误：SUBAGENT_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
+        isolation = args.isolation or (spec.isolation if spec is not None else "none")
+
+        # 模型解析：显式 model 参数 > 专家指定 > 父会话的模型覆盖 > 当前执行者实际模型
+        inherited_model = args.model or (spec.model if spec is not None else None) or session.model
         child_model = inherited_model if inherited_model is not None else self._model
         child_llm = self._llm
         if self._model_pool is not None:
@@ -1013,6 +1094,30 @@ class Agent:
         if not self._subagents.try_acquire():
             return self._subagents.limit_error()
         label = self._subagents.next_label()
+        if spec is not None:
+            label = f"{spec.name}-{label.rsplit('-', 1)[-1]}"
+        child_notes = list(self._extra_prompt_notes)
+        if spec is not None:
+            child_notes.append(self._expert_prompt(spec))
+        child_registry = self._registry
+        if spec is not None and spec.tools == "read_only":
+            child_registry = child_registry.fork(include=lambda tool: tool.read_only)
+        worktree = None
+        if isolation == "worktree":
+            from xsgent.agent.git_state import (
+                GitStateError,
+                create_worktree,
+                subpath_in_worktree,
+            )
+
+            try:
+                worktree = await asyncio.to_thread(create_worktree, self._registry.root, label)
+            except (GitStateError, OSError) as exc:
+                self._subagents.release()
+                return f"错误：SUBAGENT_WORKTREE_FAILED：{exc}；可改用 isolation=none。"
+            child_registry = child_registry.fork(
+                root=subpath_in_worktree(worktree, self._registry.root)
+            )
         model_note = f"（模型：{child_model}）" if child_model else ""
         self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
 
@@ -1062,7 +1167,7 @@ class Agent:
             child_agent = Agent(
                 llm=child_llm,
                 judge_llm=self._judge_llm,
-                registry=self._registry,
+                registry=child_registry,
                 approval_service=self._approval.child(child),
                 max_turns=self._max_turns,
                 max_context_tokens=self._max_context_tokens,
@@ -1073,7 +1178,8 @@ class Agent:
                 agent_label=label,
                 model=child_model,
                 model_pool=self._model_pool,
-                extra_prompt_notes=self._extra_prompt_notes,
+                extra_prompt_notes=child_notes,
+                features=self._features,
                 on_notice=lambda message: self._on_notice(f"[{label}] {message}"),
                 on_status=child_status,
                 on_text=child_text,
@@ -1119,17 +1225,20 @@ class Agent:
             finally:
                 self._subagents.release()
 
+        worktree_note = ""
+        if worktree is not None:
+            worktree_note = await self._close_worktree(worktree, label, args.description)
         if status == "completed":
             self._on_notice(f"子代理 {label} 完成：{args.description}")
-            return truncate_output(answer)
+            return truncate_output(answer) + worktree_note
         if status == "timeout":
             self._on_notice(f"子代理 {label} 超时：{args.description}")
             return (
                 f"错误：SUBAGENT_TIMEOUT：子代理 {label}（{args.description}）{error}，"
                 "本次调用没有结果。可以把任务拆小后重试。"
-            )
+            ) + worktree_note
         self._on_notice(f"子代理 {label} 失败：{args.description}")
         return (
             f"错误：SUBAGENT_FAILED：子代理 {label}（{args.description}）执行失败："
             f"{error or '未知错误'}；本次调用没有结果。"
-        )
+        ) + worktree_note

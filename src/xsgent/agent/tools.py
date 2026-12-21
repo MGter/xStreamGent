@@ -26,7 +26,7 @@ import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import signal  # SIGKILL 信号（仅 POSIX）
 import subprocess  # CREATE_NEW_PROCESS_GROUP 常量（仅 Windows）
-from collections.abc import Awaitable, Callable  # 处理函数的类型标注
+from collections.abc import Awaitable, Callable, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace  # 定义简单的数据类
 from pathlib import Path  # 文件路径
 from typing import TYPE_CHECKING, Any  # 任意类型
@@ -703,6 +703,31 @@ class ToolRegistry:
         if tool.name in self._tools:
             raise ValueError(f"工具重复注册：{tool.name}")
         self._tools[tool.name] = tool
+
+    def fork(
+        self,
+        *,
+        root: Path | None = None,
+        include: Callable[[Tool], bool] | None = None,
+        extra: Sequence[Tool] = (),
+    ) -> ToolRegistry:
+        """派生一个注册表：可换工作区根（worktree）、按条件保留工具（只读专家）、追加工具。
+
+        工具对象共享；换了根时文件读写状态重新跟踪，否则沿用（同一份文件的读后写校验）。
+        """
+        new_root = (root or self.root).resolve()
+        clone = ToolRegistry(
+            new_root, confine_to_root=self._confine_to_root, provider=self.provider
+        )
+        if new_root == self.root:
+            clone.files = self.files
+        clone.context = replace(self.context, root=new_root, files=clone.files)
+        clone._tools = {
+            name: tool for name, tool in self._tools.items() if include is None or include(tool)
+        }
+        for tool in extra:
+            clone._tools[tool.name] = tool
+        return clone
 
     def get(self, name: str) -> Tool | None:
         """按名字取工具；不存在返回 None。"""
