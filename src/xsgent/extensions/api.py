@@ -1,7 +1,8 @@
 """插件契约：插件是什么、能拿到什么、能贡献什么。
 
 插件只做“读配置、拼配置”，不做网络 I/O，也不直接改注册表、会话或 CLI；它把要
-提供的东西放进 ``PluginContribution`` 交给 loader 合并。以后新增贡献点（钩子、
+提供的东西（MCP 服务器、本地工具、提示词片段）放进 ``PluginContribution`` 交给
+loader 合并，由运行时在回合开始时注册。以后新增贡献点（钩子、
 斜杠命令、skill）只给 ``PluginContribution`` 加字段，不改已有字段的语义。
 """
 
@@ -12,6 +13,7 @@ from dataclasses import dataclass, field  # 契约数据类
 from pathlib import Path  # 工作区与 xsgent 主目录
 from typing import Protocol, runtime_checkable  # 插件协议
 
+from xsgent.agent.tools import Tool  # 插件贡献的本地工具
 from xsgent.config import McpServerConfig  # 插件贡献的 MCP 服务器
 
 
@@ -55,6 +57,7 @@ class PluginContribution:
     """插件贡献给 xsgent 的东西；全部可选。"""
 
     mcp_servers: tuple[McpServerConfig, ...] = ()  # 要连接的 MCP 服务器
+    tools: tuple[Tool, ...] = ()  # 进程内的本地工具（启用插件后才注册，不占默认工具 schema）
     prompt_notes: tuple[str, ...] = ()  # 与具体服务器无关的系统提示词片段
     summary: tuple[str, ...] = field(default=())  # 给 /plugins 展示的说明行（不含密钥）
 

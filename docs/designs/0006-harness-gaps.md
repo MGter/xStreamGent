@@ -184,20 +184,25 @@ PTC 批处理工具的收益大部分由 H10.5 的并发只读调用覆盖。
 | 结果确定，但依赖外部程序、领域专用 | **可选插件工具**（与 `cpp` / `web` 同样按需加载） | 见 H11.1–H11.3 |
 | 经验、流程、参数取舍 | **skill**（依赖 H7 的 skill 机制） | 见 H11.4 |
 
-- [ ] **H11.1 `media_probe(path)`**：调用 ffprobe（`-show_streams -show_format -of json`），返回简短摘要：
+- [x] **H11.1 `media_probe(path)`**：调用 ffprobe（`-show_streams -show_format -of json`），返回简短摘要：
   容器、时长、总码率；每路流的编码/profile/level、分辨率、帧率（区分 r_frame_rate / avg_frame_rate）、
   像素格式、色彩空间、采样率/声道布局、timebase、起始 PTS。比让模型读原始 JSON 省 token、不出错。
   没有 ffprobe 时返回安装提示；也接受 URL（受网络权限约束）。
-- [ ] **H11.2 `media_frames(path, stream, …)`**：基于 `ffprobe -show_frames/-show_packets` 的确定性分析：
+- [x] **H11.2 `media_frames(path, stream, …)`**：基于 `ffprobe -show_frames/-show_packets` 的确定性分析：
   关键帧间隔（GOP 分布）、PTS/DTS 跳变与回退、帧间隔抖动、音视频起始时间差、丢帧/重复时间戳区间，
   输出统计 + 异常区间列表，原始数据留底可回读（复用 H10.2 的 ref 机制）。
-- [ ] **H11.3 时间戳换算进 `calculate`**：`pts_to_seconds(pts, "1/90000")`、`seconds_to_pts`、
+  已实现统计与异常区间（`mode=frames/packets`、`read_intervals`），原始数据留底待 H10.2；
+  音视频起始时间差放在 `media_probe` 里。
+- [x] **H11.3 时间戳换算进 `calculate`**：`pts_to_seconds(pts, "1/90000")`、`seconds_to_pts`、
   `timecode("01:02:03:04", 25)` / `to_timecode(seconds, fps)`、`rescale(value, from_tb, to_tb)`
   （等价 av_rescale_q，整数精确）、码率/文件大小/时长互算。
 - [ ] **H11.4 音视频 skill**（H7 之后）：滤镜图写法与常见配方、编码参数取舍（CRF/码控/预设/
   profile）、硬件加速（NVENC / VAAPI / QSV）、HLS/DASH 切片、音画不同步与花屏的排查流程、
   xStream 系列服务的日志与配置约定。
-- 打包：H11.1–H11.2 作为内置插件 `media`（启用后才注册工具，不占默认工具 schema），
+  内容已写好：`src/xsgent/extensions/builtin/skills/ffmpeg/SKILL.md`（另有 `cpp-build`），
+  等 skill 加载器接入；xStream 服务约定待补。
+- 打包：H11.1–H11.2 作为内置插件 `media`（`[plugins.media]` 启用后才注册工具，不占默认工具 schema；
+  为此 `PluginContribution` 新增 `tools` 贡献点），
   外部依赖只有 ffmpeg/ffprobe 可执行文件；`xsgent langs` 一类的状态命令里显示是否可用。
 
 ### H7 扩展（P2，待排期，与 0005 的 E2–E4 合并）

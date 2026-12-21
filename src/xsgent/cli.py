@@ -221,6 +221,8 @@ def _print_plugins(extensions: ExtensionRuntime | None, renderer: ChatRenderer) 
             renderer.info(f"  错误：{plugin.error}")
         if plugin.mcp_servers:
             renderer.info(f"  MCP 服务器：{'、'.join(plugin.mcp_servers)}（/mcp 查看连接）")
+        if plugin.tools:
+            renderer.info(f"  工具：{'、'.join(plugin.tools)}")
         for line in plugin.summary:
             renderer.info(f"  {line}")
 
