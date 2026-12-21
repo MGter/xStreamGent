@@ -126,6 +126,7 @@ async def _run_agent_turn(
         model=model,  # 当前有效模型（子代理默认继承）
         extra_prompt_notes=extension_notes,  # 插件/MCP 服务器的使用说明
         take_interjections=take_interjections,  # 回合中用户插话（TUI）
+        checkpoints=settings.checkpoints,  # 回合前 git 检查点（/rewind）
         llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
             turn_settings.model_copy(update={"model": child_model})
         ),
@@ -576,6 +577,65 @@ def system_prompt_preview(
     return f"{summary}\n{prompt}"
 
 
+def _git_state_command(
+    name: str, argument: str, session: Session, root: Path, renderer: ChatRenderer
+) -> None:
+    """/checkpoints、/rewind、/history：基于 git 的检查点与历史（H9）。"""
+    from xsgent.agent.git_state import GitStateError, changed_files, history, restore
+
+    checkpoints = session.checkpoints
+    try:
+        if name == "/history":
+            text = history(root, session.created_at)
+            renderer.info(
+                "本会话期间的提交（git log --stat）：\n" + text
+                if text
+                else "本会话期间没有新的提交（或工作区不是 git 仓库）。"
+            )
+            if checkpoints:
+                first = checkpoints[0]
+                files = changed_files(root, str(first["commit"]))
+                renderer.info(
+                    f"相对会话第一个检查点（#{first['index']}）工作区变化 {len(files)} 个文件"
+                    + ("：\n  " + "\n  ".join(files[:40]) if files else "。")
+                )
+            return
+        if not checkpoints:
+            renderer.info(
+                "本会话还没有检查点（每个回合开始前自动创建；需要安装 git，"
+                "配置 checkpoints = false 或 XSGENT_CHECKPOINTS=0 会关闭）。"
+            )
+            return
+        if name == "/checkpoints" or not argument:
+            lines = [
+                f"  #{cp['index']}  {str(cp.get('at', ''))[5:16]}  {cp['commit'][:8]}  {cp['label']}"
+                for cp in checkpoints[-30:]
+            ]
+            renderer.info(
+                "检查点（回合开始前的工作区快照）：\n" + "\n".join(lines)
+                + "\n/rewind <#序号> 把文件恢复到该回合开始前；恢复前的状态会另存为 rewind-backup。"
+            )
+            return
+        target = argument.strip().lstrip("#")
+        chosen = next((cp for cp in checkpoints if str(cp["index"]) == target), None)
+        if chosen is None:
+            renderer.info(f"没有检查点 #{target}；/checkpoints 查看。")
+            return
+        backup, changes = restore(root, str(chosen["commit"]), session.id)
+        renderer.info(
+            f"已把工作区文件恢复到检查点 #{chosen['index']}（{chosen['label']}）之前，"
+            f"涉及 {len(changes)} 个文件"
+            + ("：\n  " + "\n  ".join(changes[:40]) if changes else "。")
+            + f"\n恢复前的状态已保存为提交 {backup[:10]}，"
+            f"需要撤销可执行：git checkout {backup[:10]} -- .（对话历史不变）"
+        )
+        session.append_audit_event(
+            {"type": "rewind", "checkpoint": chosen["index"], "backup": backup}
+        )
+    except GitStateError as exc:
+        renderer.info(f"git 操作失败：{exc}")
+
+
 def session_stats_text(
     settings: Settings,
     session: Session,
@@ -607,6 +667,9 @@ SLASH_COMMANDS = (
     "/tools",
     "/prompt",
     "/stats",
+    "/checkpoints",
+    "/rewind",
+    "/history",
     "/permission",
     "/name",
     "/model",
@@ -868,6 +931,7 @@ async def _handle_slash_command(
     if name == "/help":
         renderer.info(
             "命令：/tools 列出工具；/prompt 查看当前系统提示词；/stats 效率统计；"
+            "/checkpoints 列出检查点；/rewind <#n> 恢复文件到第 n 回合前；/history 会话期间的 git 历史；"
             "/permission [预设|forget <序号|all>] 查看或切换权限、撤销审批记忆；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"
@@ -889,6 +953,10 @@ async def _handle_slash_command(
 
     if name == "/prompt":
         renderer.info(system_prompt_preview(settings, session, root, provider, extensions))
+        return session, True
+
+    if name in ("/checkpoints", "/rewind", "/history"):
+        await asyncio.to_thread(_git_state_command, name, argument, session, root, renderer)
         return session, True
 
     if name == "/stats":

@@ -154,6 +154,7 @@ class Settings(BaseModel):
     llm_timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS  # 单次模型请求超时（秒）
     judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
     suggest_next: bool = True  # TUI：每次回答后生成 3-5 条下一问建议
+    checkpoints: bool = True  # 每个用户回合开始前打 git 检查点（/rewind）；XSGENT_CHECKPOINTS=0 关闭
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
     max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS  # 同时活跃的子代理上限
     subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
@@ -570,6 +571,8 @@ def load_settings(
         env, LLM_TIMEOUT_ENV, file_cfg, "llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS
     )
     judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
+    checkpoints_raw = env.get("XSGENT_CHECKPOINTS", file_cfg.get("checkpoints", True))
+    checkpoints = str(checkpoints_raw).strip().lower() not in ("0", "false", "no", "off")
     max_subagent_depth = _pick_int(
         env,
         MAX_SUBAGENT_DEPTH_ENV,
@@ -623,6 +626,7 @@ def load_settings(
         llm_max_retries=llm_max_retries,
         llm_timeout_seconds=llm_timeout_seconds,
         judge_model=judge_model,
+        checkpoints=checkpoints,
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,
         subagent_timeout_seconds=subagent_timeout_seconds,

@@ -382,6 +382,7 @@ class Agent:
         model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
         extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/MCP）追加的系统提示词片段
         take_interjections: Callable[[], list[str]] | None = None,  # 回合中用户插话（H6）
+        checkpoints: bool = False,  # 每个用户回合开始前给工作区打 git 检查点（H9）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
@@ -415,6 +416,7 @@ class Agent:
         self._model = model
         self._extra_prompt_notes = tuple(extra_prompt_notes)
         self._take_interjections = take_interjections
+        self._checkpoints = checkpoints
         # 重复读取去重（H10.6）：(路径, offset, limit) → (mtime_ns, size, 首次读取的 call id)。
         # 只在本 Agent 回合内有效；压缩或请求裁剪丢过内容后清空，保证“上次结果仍在上下文里”。
         self._read_cache: dict[tuple[str, int, int | None], tuple[int, int, str]] = {}
@@ -461,6 +463,8 @@ class Agent:
             preview(question),
         )
         _log.debug("回合输入全文 session=%s：%s", session.id, question)
+        if self._checkpoints and session.depth == 0:
+            await self._checkpoint(session, question)
         try:
             text = await self._run(session, question)
         except asyncio.CancelledError:
@@ -699,6 +703,23 @@ class Agent:
             )
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
+
+    async def _checkpoint(self, session: Session, question: str) -> None:
+        """回合开始前的 git 检查点；失败只记日志，不影响回合。"""
+        from xsgent.agent.git_state import GitStateError, create_checkpoint
+
+        index = len(session.checkpoints) + 1
+        try:
+            checkpoint = await asyncio.to_thread(
+                create_checkpoint, self._registry.root, session.id, index, question
+            )
+        except (GitStateError, OSError) as exc:
+            _log.info("检查点跳过 session=%s：%s", session.id, exc)
+            return
+        if checkpoint is not None:
+            session.record_checkpoint(
+                index=index, ref=checkpoint.ref, commit=checkpoint.commit, label=preview(question, 60)
+            )
 
     def _read_key(
         self, call: ToolCall

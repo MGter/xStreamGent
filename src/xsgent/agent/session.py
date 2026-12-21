@@ -10,6 +10,7 @@
 - {"type": "goal/cleared", ...} 目标被清除
 - {"type": "todos", ...}      任务清单快照（todo_write，最近一条生效）
 - {"type": "approval/rule", "action": "add"|"remove", "rule": ...}  审批记忆
+- {"type": "checkpoint", "index", "ref", "commit", "label"}  回合开始前的 git 检查点
 - {"type": "session/model", ...} 会话显式指定的模型（null 表示回到全局默认）
 - {"type": "session/fork", ...} 本会话从哪个会话的第几条消息处分支而来（仅审计）
 - {"type": "subagent/started" | "subagent/completed", ...} 子代理派发审计与用量
@@ -133,6 +134,8 @@ class Session:
     todos: list[TodoItem] = field(default_factory=list)  # 任务清单（todo_write）
     # 审批记忆：“本会话始终允许”的规则（工具 / 命令前缀 / 升权目标），见 approval_rule_for
     approval_rules: list[str] = field(default_factory=list)
+    # git 检查点（H9）：每个用户回合开始前的工作区快照，dict(index, ref, commit, label, at)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
@@ -254,6 +257,13 @@ class Session:
         """整表覆盖任务清单并写入 todos 事件。"""
         self.append_audit_event({"type": "todos", "todos": todos_to_dicts(todos)})
         self.todos = list(todos)
+
+    def record_checkpoint(self, *, index: int, ref: str, commit: str, label: str) -> None:
+        """记一个检查点并写入 checkpoint 事件。"""
+        event = {"type": "checkpoint", "index": index, "ref": ref, "commit": commit,
+                 "label": label, "at": _now_iso()}
+        self.append_audit_event(event)
+        self.checkpoints.append({k: v for k, v in event.items() if k != "type"})
 
     def add_approval_rule(self, rule: str) -> None:
         """记住一条“本会话始终允许”规则并写入 approval/rule 事件。"""
@@ -677,6 +687,7 @@ class SessionStore:
         goal: GoalState | None = None  # 重放出来的目标状态（最后一个 goal 快照生效）
         todos: list[TodoItem] = []  # 重放出来的任务清单（最后一个 todos 快照生效）
         approval_rules: list[str] = []  # 重放出来的审批记忆
+        checkpoints: list[dict[str, Any]] = []  # 重放出来的 git 检查点
         parent_id: str | None = None
         root_id: str | None = None
         depth = 0
@@ -814,6 +825,9 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行任务清单不合法"
                             ) from exc
+                    elif kind == "checkpoint":
+                        if isinstance(event.get("commit"), str):
+                            checkpoints.append({k: v for k, v in event.items() if k != "type"})
                     elif kind == "approval/rule":
                         rule = event.get("rule")
                         if isinstance(rule, str) and rule:
@@ -904,6 +918,7 @@ class SessionStore:
             goal=goal,
             todos=todos,
             approval_rules=approval_rules,
+            checkpoints=checkpoints,
             user_name=user_name,
             agent_name=agent_name,
             parent_id=parent_id,
