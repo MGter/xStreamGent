@@ -1,4 +1,4 @@
-"""TUI 渲染器：把 Agent 的同步回调变成按序执行的异步渲染操作。
+"""TUI 渲染器：把 Agent 的同步回调变成按序执行的异步渲染操作，并驱动实时活动状态。
 
 `Agent` / `_run_agent_turn` 的回调都是同步函数（`text(chunk)` 等），而挂载控件、
 写 `MarkdownStream` 都要 `await`。所以回调只把事件放进 asyncio 队列；App 启动一个
@@ -16,7 +16,7 @@ from textual.widget import Widget
 from textual.widgets import Markdown
 
 from xsgent.llm import TokenUsage, ToolCall
-from xsgent.status import StatusPhase
+from xsgent.status import StatusPhase, StatusSnapshot, StatusTracker, format_elapsed
 from xsgent.tui.widgets import (
     AssistantMessage,
     SystemLine,
@@ -47,6 +47,10 @@ class TuiRenderer:
         self._task: asyncio.Task[None] | None = None
         self._stream: MarkdownStream | None = None
         self._last_call: ToolCall | None = None
+        self._pending_tools: dict[str, tuple[ToolCallLine, float]] = {}
+        self._last_usage_footer: UsageFooter | None = None
+        self._tracker = StatusTracker()
+        self._last_elapsed: float | None = None
         self._model = ""
         self._permission = ""
         self._last_scroll = 0.0
@@ -76,7 +80,17 @@ class TuiRenderer:
         """最近一次工具调用，供审批弹窗展示参数。"""
         return self._last_call
 
-    # ---- 与 TerminalRenderer 同名的同步回调（只入队） ---------------------
+    def status_snapshot(self, now: float | None = None) -> StatusSnapshot:
+        """读取当前回合的活动阶段与耗时快照。"""
+        return self._tracker.snapshot(now)
+
+    def cancel_message(self) -> str:
+        """取消回合时的提示文案；已记录本轮主动耗时时一并展示。"""
+        if self._last_elapsed is not None and self._last_elapsed >= 0.05:
+            return f"已取消本轮（耗时 {format_elapsed(self._last_elapsed, precise=True)}）。"
+        return "已取消本轮。"
+
+    # ---- 与 TerminalRenderer 同名的同步回调（只入队/更内存状态） ------------
 
     def set_names(
         self, *, user_name: str | None = None, agent_name: str | None = None
@@ -95,6 +109,7 @@ class TuiRenderer:
             self._permission = permission
 
     def user(self, message: str) -> None:
+        self._last_usage_footer = None
         self._queue.put_nowait(("user", message))
 
     def text(self, chunk: str) -> None:
@@ -124,18 +139,28 @@ class TuiRenderer:
         self._queue.put_nowait(("info", (message, style)))
 
     def start_status(self) -> None:
-        """行模式瞬态状态行的生命周期方法；TUI 状态栏后续接入。"""
+        """开始一轮任务或手动压缩的实时活动状态与计时。"""
+        self._last_elapsed = None
+        self._tracker.begin_turn()
+        self._app.refresh_activity()
 
     def status(self, phase: StatusPhase, detail: str = "") -> None:
-        """TUI 暂不消费阶段事件；保留与 TerminalRenderer 相同的接口。"""
+        """切换活动阶段（思考中 / 生成中 / 调用工具 / 等待审批 / 压缩 / 评估目标）。"""
+        self._tracker.enter(phase, detail)
+        self._app.refresh_activity()
 
     def stop_status(
         self, *, completed: bool = True, show_elapsed: bool = True
     ) -> None:
-        """行模式状态行的收尾方法；TUI 无瞬态行。"""
+        """冻结本轮耗时并收起实时活动行。"""
+        del completed, show_elapsed
+        if self._tracker.active:
+            self._last_elapsed = self._tracker.finish()
+            self._app.refresh_activity()
 
     def finish(self, *, completed: bool = True) -> None:
-        self._queue.put_nowait(("finish", None))
+        self.stop_status(completed=completed, show_elapsed=completed)
+        self._queue.put_nowait(("finish", (completed, self._last_elapsed)))
 
     # ---- 消费与渲染 -------------------------------------------------------
 
@@ -160,10 +185,23 @@ class TuiRenderer:
             await self._write_text(payload)
         elif kind == "tool_call":
             await self._close_stream()
-            await self._mount(ToolCallLine(payload))
+            call: ToolCall = payload
+            line = ToolCallLine(call, status="running")
+            key = call.id or f"_anon_{id(call)}"
+            self._pending_tools[key] = (line, time.monotonic())
+            await self._mount(line)
         elif kind == "tool_result":
             call, result = payload
             await self._close_stream()
+            is_error = result.startswith("错误：")
+            key = call.id or f"_anon_{id(call)}"
+            pending = self._pending_tools.pop(key, None)
+            if pending is not None:
+                line_widget, started_at = pending
+                line_widget.mark_finished(
+                    is_error=is_error,
+                    elapsed=max(0.0, time.monotonic() - started_at),
+                )
             await self._mount(
                 ToolResultBlock(
                     result, call, dark=self._app.current_theme.dark
@@ -172,17 +210,18 @@ class TuiRenderer:
         elif kind == "usage":
             turn_usage, total_usage = payload
             await self._close_stream()
-            await self._mount(
-                UsageFooter(
-                    turn_usage,
-                    total_usage,
-                    model=self._model,
-                    permission=self._permission,
-                )
+            footer = UsageFooter(
+                turn_usage,
+                total_usage,
+                model=self._model,
+                permission=self._permission,
             )
+            self._last_usage_footer = footer
+            await self._mount(footer)
             self._app.refresh_status()
         elif kind == "notice":
             await self._mount(SystemLine(payload, kind="notice"))
+            self._app.refresh_status()
         elif kind == "warning":
             await self._mount(SystemLine(payload, kind="warning"))
         elif kind == "error":
@@ -191,7 +230,17 @@ class TuiRenderer:
             message, style = payload
             await self._mount(SystemLine(message, kind="info", style=style))
         elif kind == "finish":
+            completed, elapsed = payload
             await self._close_stream()
+            if (
+                completed
+                and elapsed is not None
+                and elapsed >= 0.05
+                and self._last_usage_footer is not None
+            ):
+                self._last_usage_footer.set_elapsed(elapsed)
+            self._pending_tools.clear()
+            self._app.refresh_status()
 
     async def _write_text(self, chunk: str) -> None:
         if self._stream is None:

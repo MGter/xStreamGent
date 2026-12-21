@@ -19,17 +19,22 @@ from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore
 from xsgent.config import ModelOption, Settings
 from xsgent.llm import TokenUsage, ToolCall
+from xsgent.status import StatusPhase
 from xsgent.tui import app as tui_app
 from xsgent.tui.app import XsgentApp
-from xsgent.tui.screens import ApprovalScreen
+from xsgent.tui.screens import ApprovalScreen, HelpScreen
 from xsgent.tui.widgets import (
+    ActivityBar,
     AssistantMessage,
+    GoalBar,
     PromptInput,
+    SlashMenu,
     SystemLine,
     ToolCallLine,
     ToolResultBlock,
     UsageFooter,
     UserMessage,
+    WelcomeBanner,
 )
 
 
@@ -734,3 +739,249 @@ async def test_tui_ctrl_c_after_cancelling_turn_can_exit(
         await pilot.press("ctrl+c")
         await pilot.pause()
         assert not app.is_running
+
+
+async def test_tui_mounts_welcome_banner_and_clear_resets_transcript(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """启动时展示圆角欢迎卡片；执行 /clear 后清空旧对话并更新为新会话欢迎卡。"""
+    app, first_session = _make_app(monkeypatch, tmp_path)
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        renderer.text("第一轮回答")
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(104, 32)) as pilot:
+        await pilot.pause()
+        banners = list(app.query(WelcomeBanner))
+        assert len(banners) == 1
+        assert first_session.id in _plain(banners[0])
+
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "你好"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert len(list(app.query(UserMessage))) == 1
+
+        prompt.value = "/clear"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        assert app.session.id != first_session.id
+        assert len(list(app.query(UserMessage))) == 0
+        new_banners = list(app.query(WelcomeBanner))
+        assert len(new_banners) == 1
+        assert app.session.id in _plain(new_banners[0])
+
+
+async def test_tui_slash_menu_appears_for_commands_and_arguments_and_hides(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """输入 / 与 /model 时弹出带说明的候选浮层，普通文本自动收起。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="m1",
+        model_picker=(
+            ModelOption(model="m1", label="主力模型", description="via magpie"),
+            ModelOption(model="m2", label="快速模型", description="low latency"),
+        ),
+    )
+    store = SessionStore()
+    session = store.create(tmp_path)
+    app = XsgentApp(
+        settings=settings,
+        root=tmp_path,
+        store=store,
+        session=session,
+        provider=None,
+    )
+
+    async with app.run_test(size=(104, 32)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        menu = app.query_one(SlashMenu)
+        assert not menu.display
+
+        prompt.value = "/"
+        prompt.cursor_position = 1
+        await pilot.pause()
+        assert menu.display
+        menu_text = _plain(menu)
+        assert "/model" in menu_text
+        assert "查看或切换当前会话模型" in menu_text
+
+        prompt.value = "/model "
+        prompt.cursor_position = len(prompt.value)
+        await pilot.pause()
+        assert menu.display
+        arg_text = _plain(menu)
+        assert "主力模型" in arg_text
+        assert "via magpie" in arg_text
+
+        prompt.value = "普通提问"
+        prompt.cursor_position = len(prompt.value)
+        await pilot.pause()
+        assert not menu.display
+
+
+async def test_tui_shift_tab_cycles_safe_permissions(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Shift+Tab 在 workspace-write 与 read-only 之间切换，不误切入 danger-full-access。"""
+    app, session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(104, 30)) as pilot:
+        await pilot.pause()
+        assert session.permission.sandbox is SandboxMode.WORKSPACE_WRITE
+
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert session.permission.sandbox is SandboxMode.READ_ONLY
+        assert "read-only" in _plain(app.query_one("#status", Static))
+        assert "read-only" in _plain(app.query_one("#hint", Static))
+
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert session.permission.sandbox is SandboxMode.WORKSPACE_WRITE
+
+        session.set_permission("danger-full-access")
+        app.refresh_status()
+        await pilot.press("shift+tab")
+        await pilot.pause()
+        assert session.permission.sandbox is SandboxMode.WORKSPACE_WRITE
+
+
+async def test_tui_activity_bar_and_goal_bar_reflect_live_turn_state(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """运行中实时活动状态栏展示阶段与工具名，回合结束自动收起；/goal 常驻栏随目标显隐。"""
+    app, session = _make_app(monkeypatch, tmp_path)
+    in_tool = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        renderer.start_status()
+        renderer.status(StatusPhase.TOOL_RUNNING, "pytest")
+        in_tool.set()
+        await release.wait()
+        renderer.usage(TokenUsage(10, 5, 15), TokenUsage(10, 5, 15))
+        renderer.finish(completed=True)
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(104, 32)) as pilot:
+        await pilot.pause()
+        activity = app.query_one(ActivityBar)
+        goal_bar = app.query_one(GoalBar)
+        assert not activity.display
+        assert not goal_bar.display
+
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/goal 跑通全部单测"
+        await pilot.press("enter")
+        await asyncio.wait_for(in_tool.wait(), timeout=5.0)
+        await pilot.pause()
+
+        assert goal_bar.display
+        assert "跑通全部单测" in _plain(goal_bar)
+        assert activity.display
+        assert "调用工具 pytest" in _plain(activity)
+
+        release.set()
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert not activity.display
+        assert session.goal is not None
+
+        prompt.value = "/goal clear"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert not goal_bar.display
+
+
+async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """长工具结果默认折叠并提示可展开；鼠标点击可展开查看隐藏行并再次收起。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+    ) -> None:
+        call = ToolCall(id="c1", name="run_command", arguments='{"command": "ls"}')
+        renderer.tool_call(call)
+        renderer.tool_result(call, "row1\nrow2\nrow3\nrow4\nrow5")
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(104, 32)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "列出文件"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        block = next(iter(app.query(ToolResultBlock)))
+        collapsed_text = _plain(block)
+        assert "row4" not in collapsed_text
+        assert "[点击展开]" in collapsed_text
+
+        await pilot.click(ToolResultBlock)
+        await pilot.pause()
+        expanded_text = _plain(block)
+        assert "row4" in expanded_text
+        assert "row5" in expanded_text
+        assert "[点击收起]" in expanded_text
+
+        await pilot.click(ToolResultBlock)
+        await pilot.pause()
+        assert "row4" not in _plain(block)
+
+
+async def test_tui_f1_opens_and_closes_help_screen(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """按 F1 打开快捷键与命令速查面板，按 Esc 关闭并回到输入框。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(104, 32)) as pilot:
+        await pilot.pause()
+        await pilot.press("f1")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, HelpScreen)
+        assert app.query_one("#prompt", PromptInput).has_focus

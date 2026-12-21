@@ -44,6 +44,7 @@
 | R-0028 | 2026-12-21 | 学习 Claude Code 的启动界面/选择器：行模式 `chat`/`resume` 紧凑启动横幅（版本/模型标签/权限/沙箱/目录/会话/标题）与空闲提示行；TUI 状态栏加版本与模型标签、空闲快捷键提示；配置 `[[model_picker]]`（model/label/description 校验），`/model` 展示带说明列表并支持序号/模型名/标签/default 切换与补全 | 已完成 | [决策 0016](decisions/0016-banner-status-and-model-picker.md)、`src/xsgent/{config,cli,render}.py`、`src/xsgent/tui/app.py`、`tests/test_{config,cli,render,tui}.py`；验证：314 passed / 8 skipped、ruff、pyright 0 errors |
 | R-0029 | 2026-12-21 | 修复 TUI 输入框按 Tab 时焦点被移走、无法补全且随后 Enter 命令无效：Tab 接受幽灵建议并补全/循环斜杠命令与参数候选（权限、模型选择器等），保持焦点；Enter 正常提交执行 | 已完成 | `src/xsgent/tui/{widgets,app}.py`、`README.md`、`tests/test_tui.py`；验证：317 passed / 8 skipped、ruff、pyright 0 errors |
 | R-0030 | 2026-12-21 | 修复 TUI 多次 Ctrl+C 无法退出：空闲有草稿先清空；空输入首次 Ctrl+C 进入 2 秒退出确认并提示，窗口内再按一次退出（超时自动撤销确认）；运行中 Ctrl+C 仍取消回合 | 已完成 | `src/xsgent/tui/app.py`、`README.md`、`tests/test_tui.py`；验证：320 passed / 8 skipped、ruff、pyright 0 errors |
+| R-0031 | 2026-12-21 | TUI 界面参照 Claude Code 与 `win-wsl` WSL 版 Hermes `ui-tui` 更新 UI 设计：定制暖黑/暖白主题、圆角欢迎卡片、无框 `❯` 输入栏、斜杠命令与参数说明浮层、`/goal` 常驻条、接入 `StatusTracker` 的实时阶段动画状态行、工具状态圆点与 `⎿`/`│` 可点击折叠结果块、单行紧凑用量脚注、单层圆角审批框、`Shift+Tab` 安全权限切换与 `F1` 快捷键帮助面板 | 已完成 | [决策 0017](decisions/0017-tui-ui-redesign.md)、[设计稿 0002](designs/0002-tui.md)、`src/xsgent/tui/{theme,app,widgets,screens,renderer}.py`、`README.md`、`tests/test_tui.py` |
 
 ## 历史决策索引
 
@@ -63,4 +64,5 @@
 - [0014 一次性子代理（S0）](decisions/0014-subagent-s0.md)
 - [0015 子代理模型选择与会话级 /model](decisions/0015-subagent-model-selection.md)
 - [0016 启动横幅、常驻状态与配置化模型选择器](decisions/0016-banner-status-and-model-picker.md)
+- [0017 TUI 界面重设计（参照 Claude Code 与 Hermes WSL TUI）](decisions/0017-tui-ui-redesign.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

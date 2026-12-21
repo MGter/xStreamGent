@@ -117,7 +117,7 @@
 - [x] 护栏：轮数上限 `goal_max_rounds`、token 预算 `budget_limited`、无工具回合抑制、评估失败停止、暂停不评估
 - [x] 每轮系统提示词重新注入 active 目标，压缩后不丢目标
 - [x] 模型不能创建/修改/暂停/清除目标，也不能自己宣布完成（只由用户命令、评估器与运行时改状态）
-- [ ] 后续：确定性检查命令、无头入口、`blocked` 与模型侧 goal 工具、墙钟超时/check-in、TUI 状态展示
+- [ ] 后续：确定性检查命令、无头入口、`blocked` 与模型侧 goal 工具、墙钟超时/check-in（TUI 常驻 `/goal` 目标条已实现）
 
 **验收：** 在 `chat` 里 `/goal <可判定条件>` 后自动推进多轮直到评估器判 met 或触发护栏；重启后目标、轮数、用量基线仍在。
 设计见 [docs/designs/0003-goal.md](docs/designs/0003-goal.md)，调研见 [docs/research/goal-mechanisms.md](docs/research/goal-mechanisms.md)。
@@ -250,17 +250,18 @@ xsgent tui -c                      # 用全屏界面继续最近会话
 `workspace-write`，恢复会话沿用会话里保存的权限状态；显式指定会切换并写入会话日志。
 `--agent-name <name>` / `--user-name <name>` 设置聊天双方的显示名称。
 
-`xsgent tui` 是 Textual 写的全屏界面：顶部状态栏（版本、标题、模型、权限、沙箱后端、累计用量）、
-消息气泡、工具调用/结果块、审批弹窗、斜杠命令补全（含 `/goal` 长任务目标）与输入历史；
-`Tab` 接受输入框幽灵建议，并对斜杠命令及其参数（`/permission`、`/model`、`/name`、`/goal`
-及选择器模型 id）补全/循环候选，`Enter` 提交执行；同样支持
-`--session` / `--resume` / `-c` / `--permission` / `--cwd` / `--agent-name` /
-`--user-name`。`Ctrl+C` 中断当前回合；空闲时有草稿先清空，空输入在 2 秒内连按两次
-`Ctrl+C` 退出（首次会提示确认），也可用 `Ctrl+Q` 或 `/exit` 退出。
-工具结果支持 Markdown / 行内样式、`git diff` 红绿高亮（diff 结果预览放宽到 12 行）与
-`read_file` 结果的语法着色；审批弹窗用 Rich Panel 展示调用参数和 `write_file` 的
-+N/-M 行变更统计。行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
-[设计稿 0002](docs/designs/0002-tui.md)。
+`xsgent tui` 是 Textual 写的全屏界面（参照 Claude Code 与 Hermes TUI 设计）：提供定制暖黑/暖白主题、
+圆角启动欢迎卡片、顶部状态栏（版本、标题、模型标签、带色权限徽标、累计用量、工作目录与沙箱后端）、
+无框 `❯` 输入栏、输入 `/` 时自动弹出的命令与参数说明浮层、`/goal` 常驻目标条，以及实时阶段动画活动行
+（思考中 / 生成中 / 调用工具 / 等待审批 / 压缩上下文 / 评估目标 + 耗时）；`Tab` 接受幽灵建议并对斜杠命令
+与参数（`/permission`、`/model`、`/name`、`/goal` 及选择器模型 id）补全/循环候选，`Shift+Tab` 在
+`read-only` 与 `workspace-write` 两档安全权限间快速切换，`F1` 打开快捷键与命令速查面板，`Enter` 提交执行；
+同样支持 `--session` / `--resume` / `-c` / `--permission` / `--cwd` / `--agent-name` / `--user-name`。
+`Ctrl+C` 中断当前回合；空闲时有草稿先清空，空输入在 2 秒内连按两次 `Ctrl+C` 退出（首次提示确认），也可用
+`Ctrl+Q` 或 `/exit` 退出。工具调用带实时状态圆点与耗时，结果采用 `⎿` / `│` 导轨，支持 `git diff` 红绿高亮
+（放宽到 12 行）、`read_file` 透明底语法着色与鼠标点击展开/收起长输出；审批弹窗以单层圆角卡片展示 JSON
+参数着色与 `write_file` 的 +N/-M 行 diff 预览。行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
+[设计稿 0002](docs/designs/0002-tui.md) 与 [决策 0017](docs/decisions/0017-tui-ui-redesign.md)。
 
 ## 权限预设
 
