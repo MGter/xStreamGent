@@ -32,6 +32,9 @@ DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
 # 模型名最大长度（会话内 `/model` 与子代理 `model` 参数共用）
 MAX_MODEL_NAME_LENGTH = 200
+# 模型选择器标签与说明的最大长度
+MAX_MODEL_LABEL_LENGTH = 80
+MAX_MODEL_DESCRIPTION_LENGTH = 200
 # 聊天里的默认显示名称
 DEFAULT_AGENT_NAME = "xSgent"
 DEFAULT_USER_NAME = "user"
@@ -56,6 +59,16 @@ class ConfigError(Exception):
     """配置缺失或无效时抛出的异常。"""
 
 
+class ModelOption(BaseModel):
+    """模型选择器的一项：实际模型 id、可读标签与可选说明。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+    label: str
+    description: str = ""
+
+
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
 
@@ -73,6 +86,7 @@ class Settings(BaseModel):
     subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
+    model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
 
 
 def normalize_display_name(value: str, field_name: str = "名称") -> str:
@@ -85,6 +99,105 @@ def normalize_display_name(value: str, field_name: str = "名称") -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"{field_name}不能包含控制字符")
     return cleaned
+
+
+def _normalize_picker_text(
+    value: str,
+    field_name: str,
+    *,
+    max_length: int,
+    allow_empty: bool,
+) -> str:
+    """清理模型选择器的标签/说明：去空白、校验长度与控制字符。"""
+    cleaned = value.strip()
+    if not cleaned and not allow_empty:
+        raise ValueError(f"{field_name}不能为空")
+    if len(cleaned) > max_length:
+        raise ValueError(f"{field_name}不能超过 {max_length} 个字符")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{field_name}不能包含控制字符")
+    return cleaned
+
+
+def _parse_model_picker(file_cfg: Mapping[str, object]) -> tuple[ModelOption, ...]:
+    """解析配置文件里的 [[model_picker]] 数组；label 省略时用模型名。"""
+    raw = file_cfg.get("model_picker")
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(
+            "配置文件中的 model_picker 必须是 [[model_picker]] 表数组"
+        )
+    options: list[ModelOption] = []
+    for index, item in enumerate(raw, start=1):
+        prefix = f"model_picker 第 {index} 项"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{prefix}必须是表（用 [[model_picker]] 定义）")
+        raw_model = item.get("model")
+        if not isinstance(raw_model, str):
+            raise ConfigError(f"{prefix}的 model 必须是字符串")
+        try:
+            model = normalize_model_name(raw_model, f"{prefix}的 model")
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+
+        raw_label = item.get("label")
+        if raw_label is None:
+            label = model
+        elif not isinstance(raw_label, str):
+            raise ConfigError(f"{prefix}的 label 必须是字符串")
+        else:
+            try:
+                label = _normalize_picker_text(
+                    raw_label,
+                    f"{prefix}的 label",
+                    max_length=MAX_MODEL_LABEL_LENGTH,
+                    allow_empty=False,
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+
+        raw_description = item.get("description")
+        if raw_description is None:
+            description = ""
+        elif not isinstance(raw_description, str):
+            raise ConfigError(f"{prefix}的 description 必须是字符串")
+        else:
+            try:
+                description = _normalize_picker_text(
+                    raw_description,
+                    f"{prefix}的 description",
+                    max_length=MAX_MODEL_DESCRIPTION_LENGTH,
+                    allow_empty=True,
+                )
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
+        options.append(ModelOption(model=model, label=label, description=description))
+    return tuple(options)
+
+
+def find_model_option(settings: Settings, model: str) -> ModelOption | None:
+    """按实际模型 id 查配置的选择器项；重复时取第一项。"""
+    for option in settings.model_picker:
+        if option.model == model:
+            return option
+    return None
+
+
+def model_label(settings: Settings, model: str) -> str:
+    """模型的可读标签；未配置选择器项或标签与 id 相同时返回模型名。"""
+    option = find_model_option(settings, model)
+    if option is not None and option.label != option.model:
+        return option.label
+    return model
+
+
+def model_display(settings: Settings, model: str) -> str:
+    """给用户看的模型名：配置了可读标签时显示「标签（模型 id）」。"""
+    label = model_label(settings, model)
+    if label != model:
+        return f"{label}（{model}）"
+    return model
 
 
 def normalize_model_name(value: str, field_name: str = "模型名") -> str:
@@ -240,6 +353,7 @@ def load_settings(
     )
     agent_name_raw = _pick(env, AGENT_NAME_ENV, file_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, file_cfg, "user_name", DEFAULT_USER_NAME)
+    model_picker = _parse_model_picker(file_cfg)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
     assert model is not None  # 同上
     assert agent_name_raw is not None  # 同上
@@ -266,4 +380,5 @@ def load_settings(
         subagent_timeout_seconds=subagent_timeout_seconds,
         agent_name=agent_name,
         user_name=user_name,
+        model_picker=model_picker,
     )

@@ -426,6 +426,7 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 | 单次子代理超时（秒） | `XSGENT_SUBAGENT_TIMEOUT_SECONDS` | `subagent_timeout_seconds` | `600` |
 | 助手名称 | `XSGENT_AGENT_NAME` | `agent_name` | `xSgent` |
 | 用户名称 | `XSGENT_USER_NAME` | `user_name` | `user` |
+| 模型选择器 | —（仅配置文件的 `[[model_picker]]` 数组） | `model_picker` | 空 |
 
 所有运行数据默认放在 `~/.xsgent/`（可用环境变量 `XSGENT_HOME` 覆盖根目录）：
 配置文件为 `~/.xsgent/config.toml`，TOML 顶层键：
@@ -443,7 +444,17 @@ max_active_subagents = 4
 subagent_timeout_seconds = 600
 agent_name = "xSgent"
 user_name = "user"
+
+# 可选：/model 选择器选项（按顺序展示；label 省略时用 model，description 可选）
+[[model_picker]]
+model = "group/swam[1m]"
+label = "swarm · routing group"
+description = "via magpie"
 ```
+
+`[[model_picker]]` 只从配置文件读取；`/model` 会列出带序号、标签和说明的选项，
+可用 `/model <序号>`、`/model <标签>` 或 `/model <模型名>` 切换（`/model default` 清除）。
+启动横幅与 TUI 状态栏会用「标签（模型 id）」展示当前模型。
 
 API key 只从环境变量或本地配置文件读取，不写进仓库。本地联调时可将 `XSGENT_BASE_URL` 指向 Magpie 网关、`XSGENT_MODEL=group/swam`（见 `docs/decisions/0001-m0-choices.md`）。
 
@@ -456,6 +467,10 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 ## 会话与交互模式（M2）
 
 - `xsgent chat`：交互模式，提示符 `user ›`（名称可配置），输入 `/help` 查看命令；默认新建会话。
+  启动时打印紧凑横幅（版本、当前模型及选择器标签、权限、沙箱后端、目录与会话/标题）；
+  启用状态行的 TTY 下，每次输入前常驻一行暗色提示（模型、权限、累计用量及
+  `/model`、`/permission`、`/help` 快捷键），`run` 与 `--no-status` / 非 TTY 不打印提示行。
+  TUI 顶部状态栏常驻版本、标题、模型、权限、沙箱与用量，空闲时 `#hint` 显示快捷键。
 - `xsgent run "问题"`：单次任务，同样会创建会话，结束时打印会话 id。
 - 输出排版：用户问题以 `user ›` 回显，模型正文前有 `● xSgent`（名称可配置），工具调用/结果缩进显示
   为 `▸ 工具调用` / `↳ 工具结果`，用量是暗色脚注；非终端环境自动退化为纯文本标签。
@@ -470,7 +485,8 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   也会显示标题、创建时间和最新更新时间。设计见
   [docs/decisions/0008-session-titles-and-metadata.md](docs/decisions/0008-session-titles-and-metadata.md)。
 - 斜杠命令：`/tools` 列出工具及当前权限下的处理方式，`/session` 查看会话信息，
-  `/permission [预设]` 查看或切换权限，`/model [模型名|default]` 查看或指定当前会话模型，
+  `/permission [预设]` 查看或切换权限，`/model [模型名|序号|标签|default]` 查看或切换当前会话模型
+  （配置 `[[model_picker]]` 时展示带说明的可选列表，支持序号/标签/模型名与补全），
   `/compact [关注点]` 把较早上下文压缩为交接摘要，
   `/goal [条件|pause|resume|clear|budget <N>]` 设置或管理长任务目标，
   `/clear` 新建会话（继承当前权限、名称与模型指定），`/name` 查看或修改双方名称，`/exit` 退出，

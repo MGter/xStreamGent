@@ -12,6 +12,7 @@ from typing import Any  # readline 模块等“任意类型”
 import click  # 命令行参数解析、子命令、错误提示
 from rich.console import Console  # 终端输出（这里主要用来安全地打印文本）
 
+from xsgent import __version__  # 启动横幅显示的版本号
 from xsgent.agent.approval import (  # 审批服务与终端应答者
     ApprovalResponder,
     ApprovalService,
@@ -48,6 +49,8 @@ from xsgent.config import (  # 配置加载与模型名校验
     ConfigError,
     Settings,
     load_settings,
+    model_display,
+    model_label,
     normalize_model_name,
     xsgent_home,
 )
@@ -266,10 +269,80 @@ def _format_time(value: str) -> str:
         return value
 
 
+def _banner_headline(
+    settings: Settings,
+    session: Session,
+    cwd: Path,
+    provider: SandboxProvider | None,
+) -> str:
+    """启动横幅第一行：版本、当前模型、权限、沙箱与目录。"""
+    model = session.model or settings.model
+    return (
+        f"v{__version__} · 模型 {model_display(settings, model)}"
+        f" · 权限 {session.permission.describe()}"
+        f" · 沙箱 {_sandbox_backend_text(provider)}"
+        f" · 目录 {cwd}"
+    )
+
+
+def _banner_session_line(session: Session, *, resumed: bool) -> str:
+    """启动横幅第二行：会话 id、消息数（恢复时）与标题。"""
+    if resumed:
+        text = f"已恢复会话：{session.id}（{len(session.messages)} 条消息）"
+    else:
+        text = f"会话：{session.id}"
+    if session.title:
+        text += f" · 标题：{session.title}"
+    return text
+
+
+def _idle_hint_text(settings: Settings, session: Session) -> str:
+    """行模式空闲提示行：模型、权限、累计用量与常用斜杠快捷键。"""
+    model = session.model or settings.model
+    return (
+        f"模型 {model_display(settings, model)} · 权限 {session.permission.describe()}"
+        f" · 用量 {format_count(session.usage.total_tokens)}"
+        " · /model 模型 · /permission 权限 · /help 命令"
+    )
+
+
+def _format_model_picker(settings: Settings, current: str) -> list[str]:
+    """把配置的模型选择器格式化成带序号的列表文本行。"""
+    lines: list[str] = []
+    for index, option in enumerate(settings.model_picker, start=1):
+        label = option.label if option.label != option.model else option.model
+        model_part = f" [{option.model}]" if option.label != option.model else ""
+        description = f" — {option.description}" if option.description else ""
+        marker = "（当前）" if option.model == current else ""
+        lines.append(f"  {index}. {label}{model_part}{description}{marker}")
+    return lines
+
+
+def _resolve_model_argument(settings: Settings, argument: str) -> str:
+    """解析 /model 参数：原始模型名 > 选择器标签 > 选择器序号。"""
+    text = argument.strip()
+    for option in settings.model_picker:
+        if option.model == text:
+            return option.model
+    for option in settings.model_picker:
+        if option.label == text:
+            return option.model
+    if settings.model_picker and text.isdigit():
+        index = int(text)
+        if 1 <= index <= len(settings.model_picker):
+            return settings.model_picker[index - 1].model
+        raise ValueError(
+            f"模型序号超出范围：{text}（可选 1-{len(settings.model_picker)}）"
+        )
+    return text
+
+
 def _print_permission_warning(
     state: PermissionState,
     renderer: ChatRenderer,
     provider: SandboxProvider | None,
+    *,
+    show_backend: bool = True,
 ) -> None:
     """启动时说明危险模式、沙箱后端缺失或部分强制执行。"""
     if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
@@ -285,7 +358,8 @@ def _print_permission_warning(
             "可在单次调用中申请 danger-full-access 升权。"
         )
         return
-    renderer.info(f"沙箱后端：{backend.label}")
+    if show_backend:
+        renderer.info(f"沙箱后端：{backend.label}")
     if backend.enforcement != "full":
         renderer.warning(
             f"沙箱后端 {backend.label} 只能部分强制执行："
@@ -359,7 +433,7 @@ SLASH_COMMANDS = (
 )
 
 
-def _slash_candidates(line: str) -> list[str]:
+def _slash_candidates(line: str, settings: Settings | None = None) -> list[str]:
     """按当前输入行给出要替换“当前词”的斜杠命令候选。"""
     if not line.startswith("/"):
         return []  # 普通聊天内容不补全，留给 readline 的默认行为
@@ -381,10 +455,19 @@ def _slash_candidates(line: str) -> list[str]:
         return [target for target in ("user", "agent") if target.startswith(prefix)]
     if command == "/goal":
         return [sub for sub in GOAL_ARGUMENT_COMPLETIONS if sub.startswith(prefix)]
+    if command == "/model":
+        models = ["default"]
+        if settings is not None:
+            for option in settings.model_picker:
+                if option.model not in models:
+                    models.append(option.model)
+        return [model for model in models if model.startswith(prefix)]
     return []
 
 
-def _make_slash_completer(readline_module: Any) -> Any:
+def _make_slash_completer(
+    readline_module: Any, settings: Settings | None = None
+) -> Any:
     """创建 readline 补全器：state==0 时按整行重算候选，后续 state 依次返回。"""
     matches: list[str] = []
 
@@ -393,7 +476,9 @@ def _make_slash_completer(readline_module: Any) -> Any:
         if state == 0:
             matches = [
                 candidate
-                for candidate in _slash_candidates(readline_module.get_line_buffer())
+                for candidate in _slash_candidates(
+                    readline_module.get_line_buffer(), settings
+                )
                 if candidate.startswith(text)
             ]
         return matches[state] if state < len(matches) else None
@@ -401,12 +486,16 @@ def _make_slash_completer(readline_module: Any) -> Any:
     return complete
 
 
-def _enable_slash_completion(readline_module: Any) -> None:
+def _enable_slash_completion(
+    readline_module: Any, settings: Settings | None = None
+) -> None:
     """在交互输入里启用斜杠命令补全；失败只影响体验，不影响聊天。"""
     try:
         # 只按空白切词，否则默认分隔符会把 / 和 - 当成词边界
         readline_module.set_completer_delims(" \t\n")
-        readline_module.set_completer(_make_slash_completer(readline_module))
+        readline_module.set_completer(
+            _make_slash_completer(readline_module, settings)
+        )
         readline_module.parse_and_bind("tab: complete")
     except (AttributeError, ValueError):
         pass
@@ -417,7 +506,7 @@ def _input_history_path() -> Path:
     return xsgent_home() / "history"
 
 
-def _load_input_history() -> Any | None:
+def _load_input_history(settings: Settings | None = None) -> Any | None:
     """在真正的终端里启用 readline 输入历史和斜杠命令补全；否则返回 None。"""
     if not sys.stdin.isatty():
         return None  # 管道 / 测试环境不需要行编辑，也不碰用户的历史文件
@@ -433,7 +522,7 @@ def _load_input_history() -> Any | None:
         pass  # 第一次运行还没有历史文件，忽略即可
     # Windows 没有内置 readline，运行时不会走到这里；类型存根只声明 POSIX 属性
     readline.set_history_length(1000)  # pyright: ignore[reportAttributeAccessIssue]
-    _enable_slash_completion(readline)
+    _enable_slash_completion(readline, settings)
     return readline
 
 
@@ -602,7 +691,7 @@ async def _handle_slash_command(
         renderer.info(
             "命令：/tools 列出工具；/permission [预设] 查看或切换权限；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
-            "/model [模型名|default] 查看或设置当前会话模型；"
+            "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"
             "/session 查看当前会话；/compact [关注点] 把较早上下文压缩为摘要；"
             "/goal [条件|pause|resume|clear|budget <N>] 设置或管理长任务目标；"
             "/clear 开始新会话；/exit 退出。"
@@ -682,10 +771,23 @@ async def _handle_slash_command(
             renderer.info(
                 f"当前模型：{current}（来源：{source}；全局默认：{settings.model}）"
             )
-            renderer.info(
-                "用法：/model <模型名> 为当前会话指定模型；"
-                "/model default 清除指定，回到全局默认。"
-            )
+            display = model_display(settings, current)
+            if display != current:
+                renderer.info(f"模型显示名：{display}")
+                renderer.info(f"模型标签：{model_label(settings, current)}")
+            if settings.model_picker:
+                renderer.info(
+                    "可选模型（/model <序号|模型名|标签> 切换；"
+                    "/model default 清除会话指定）："
+                )
+                for line in _format_model_picker(settings, current):
+                    renderer.info(line)
+            else:
+                renderer.info(
+                    "用法：/model <模型名> 为当前会话指定模型；"
+                    "/model default 清除指定，回到全局默认。"
+                    "（可在 config.toml 配置 [[model_picker]] 提供带说明的模型列表）"
+                )
             return session, True
         if argument.lower() in ("default", "reset", "clear", "inherit"):
             try:
@@ -695,7 +797,8 @@ async def _handle_slash_command(
                 return session, True
         else:
             try:
-                new_model = normalize_model_name(argument, "模型名")
+                resolved = _resolve_model_argument(settings, argument)
+                new_model = normalize_model_name(resolved, "模型名")
             except ValueError as exc:
                 renderer.info(str(exc))
                 return session, True
@@ -708,13 +811,16 @@ async def _handle_slash_command(
         renderer.set_context(
             model=effective, permission=session.permission.describe()
         )
+        display = model_display(settings, effective)
+        label = model_label(settings, effective)
+        label_suffix = f"（{label}）" if label != effective else ""
         if changed:
             suffix = (
                 f"（全局默认：{settings.model}）" if session.model is None else ""
             )
-            renderer.info(f"会话模型已切换为：{effective}{suffix}")
+            renderer.info(f"会话模型已切换为：{effective}{label_suffix}{suffix}")
         else:
-            renderer.info(f"会话模型未变化：{effective}")
+            renderer.info(f"会话模型未变化：{effective}{label_suffix}")
         return session, True
 
     if name == "/tools":
@@ -822,9 +928,10 @@ def _chat_loop(
     provider: SandboxProvider | None,
 ) -> None:
     """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
-    readline_module = _load_input_history()
+    readline_module = _load_input_history(settings)
     try:
         while True:
+            renderer.idle_status(_idle_hint_text(settings, session))
             try:
                 line = _read_line(session.user_name)  # 阻塞等待用户输入
             except EOFError:  # Ctrl-D：标准输入结束
@@ -909,9 +1016,13 @@ def _start_chat(
         status_enabled=status_enabled,
     )
     provider = select_sandbox_provider()
-    _print_permission_warning(session.permission, renderer, provider)
-    _announce_session(session, renderer, resumed=resumed)
-    renderer.info("输入 /help 查看命令，/exit 退出。")
+    renderer.banner(
+        _banner_headline(settings, session, cwd, provider),
+        _banner_session_line(session, resumed=resumed),
+    )
+    _print_permission_warning(
+        session.permission, renderer, provider, show_backend=False
+    )
     _chat_loop(settings, cwd, store, session, renderer, provider)
 
 

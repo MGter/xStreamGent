@@ -434,6 +434,33 @@ class TerminalRenderer:
             return f"{base}（耗时 {elapsed}）。"
         return f"{base}。"
 
+    # ---- 启动横幅与空闲提示 -----------------------------------------------
+
+    def banner(self, headline: str, details: str) -> None:
+        """启动横幅：两行紧凑信息（版本/模型/权限/沙箱与目录、会话与标题）。"""
+        self._flush_markdown()
+        self._begin_block("banner")
+        self._write(
+            Text.assemble(
+                ("▌ ", "bold cyan"),
+                ("xSgent ", "bold cyan"),
+                (headline, "dim"),
+            )
+        )
+        self._write(Text.assemble(("▌ ", "bold cyan"), (details, "")))
+
+    def idle_status(self, message: str) -> None:
+        """空闲提示行：仅启用状态行时打印模型、权限与快捷键。"""
+        if not self._status_enabled or not message:
+            return
+        self._ensure_newline()
+        self._console.print(
+            Text(f"  · {message}", style="dim"), highlight=False, markup=False
+        )
+        self._at_line_start = True
+        self._has_output = True
+        self._last_blank = False
+
     # ---- Markdown 缓冲 ----------------------------------------------------
 
     def _print_markdown_block(self, text: str) -> None:

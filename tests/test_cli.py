@@ -17,7 +17,7 @@ from pydantic import SecretStr  # 构造测试配置
 
 from xsgent import cli  # 被测模块；monkeypatch 会替换它里面的名字
 from xsgent.agent.session import SessionStore  # 造几个会话供补全测试使用
-from xsgent.config import ConfigError, Settings  # 配置异常与配置对象
+from xsgent.config import ConfigError, ModelOption, Settings  # 配置异常与配置对象
 from xsgent.llm import (  # 流式事件与数据结构
     AssistantTurn,
     LLMError,
@@ -1062,3 +1062,97 @@ def test_no_status_flag_controls_elapsed_footnote(
     )
     assert disabled.exit_code == 0, disabled.output
     assert "耗时" not in disabled.output
+
+
+def _picker_settings() -> Settings:
+    """带三个模型选择器选项的测试配置。"""
+    return Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="base-model",
+        model_picker=(
+            ModelOption(model="m1", label="模型一", description="快"),
+            ModelOption(model="m2", label="模型二", description="强"),
+        ),
+    )
+
+
+def test_chat_startup_banner_and_idle_footer(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """chat 启动打印紧凑横幅；启用状态时提示行常驻模型、权限与快捷键。"""
+    settings = _picker_settings()
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(cli, "_status_enabled", lambda console, no_status: True)
+    monkeypatch.setattr(cli, "_read_line", lambda _name: "/exit")
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "▌ xSgent v0.1.0" in result.output
+    assert "· 模型 base-model" in result.output
+    assert "· 权限 workspace-write" in result.output
+    assert f"· 目录 {tmp_path.resolve()}" in result.output
+    assert "会话：" in result.output
+    assert "· 模型 base-model · 权限 workspace-write" in result.output
+    assert "/model 模型 · /permission 权限 · /help 命令" in result.output
+
+
+def test_startup_banner_uses_model_picker_label(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """启动横幅和权限警告共用紧凑输出；选择器标签与模型 id 同时展示。"""
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="group/swam[1m]",
+        model_picker=(
+            ModelOption(
+                model="group/swam[1m]",
+                label="swarm · routing group",
+                description="via magpie",
+            ),
+        ),
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(cli, "_read_line", lambda _name: "/exit")
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "swarm · routing group（group/swam[1m]）" in result.output
+
+
+def test_model_slash_picker_lists_and_resolves_choice(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """/model 列出带说明的选择器；支持序号、标签、模型名与 default 清除。"""
+    settings = _picker_settings()
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    lines = iter(
+        ["/model", "/model 2", "/session", "/model 模型一", "/model 99", "/model default", "/exit"]
+    )
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    output = result.output
+    assert "当前模型：base-model（来源：全局默认；全局默认：base-model）" in output
+    assert "可选模型（/model <序号|模型名|标签> 切换" in output
+    assert "  1. 模型一 [m1] — 快" in output
+    assert "  2. 模型二 [m2] — 强" in output
+    assert "会话模型已切换为：m2（模型二）" in output
+    assert "模型：m2（会话指定；全局默认：base-model）" in output
+    assert "会话模型已切换为：m1（模型一）" in output
+    assert "模型序号超出范围：99（可选 1-2）" in output
+    assert "会话模型已切换为：base-model（全局默认：base-model）" in output
+
+
+def test_model_completion_includes_picker_models() -> None:
+    """/model 参数补全包含 default 与配置的模型 id。"""
+    settings = _picker_settings()
+    assert cli._slash_candidates("/model ") == ["default"]
+    assert cli._slash_candidates("/model ", settings) == ["default", "m1", "m2"]
+    assert cli._slash_candidates("/model m", settings) == ["m1", "m2"]
+    assert cli._slash_candidates("/model d", settings) == ["default"]

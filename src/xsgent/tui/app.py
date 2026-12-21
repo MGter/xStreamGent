@@ -22,6 +22,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 from textual.worker import Worker
 
+from xsgent import __version__
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import confines_to_workspace
@@ -36,7 +37,7 @@ from xsgent.cli import (
     _run_agent_turn,
     _sandbox_backend_text,
 )
-from xsgent.config import Settings
+from xsgent.config import Settings, model_display
 from xsgent.llm import LLMError, ToolCall
 from xsgent.render import format_count
 from xsgent.tui.formatting import write_file_change
@@ -160,12 +161,15 @@ class XsgentApp(App[None]):
     async def on_mount(self) -> None:
         self._renderer.start()
         self.refresh_status()
-        _print_permission_warning(self._session.permission, self._renderer, self._provider)
+        _print_permission_warning(
+            self._session.permission, self._renderer, self._provider, show_backend=False
+        )
         _announce_session(self._session, self._renderer, resumed=self._resumed)
         self._renderer.info("输入 /help 查看命令，/exit 或 Ctrl+Q 退出。")
         await self._renderer.idle()
         if self._resumed:
             await self._replay()
+        self._set_idle_hint()
         self.query_one("#prompt", PromptInput).focus()
 
     async def on_unmount(self) -> None:
@@ -187,13 +191,15 @@ class XsgentApp(App[None]):
         transcript.scroll_end(animate=False)
 
     def refresh_status(self) -> None:
-        """刷新顶部状态栏：标题、模型、权限、沙箱后端、累计用量。"""
+        """刷新顶部状态栏：版本、标题、模型、权限、沙箱后端、累计用量。"""
         session = self._session
         title = session.title or "（未命名）"
+        model = session.model or self._settings.model
         status = Text()
-        status.append(f" {title}  ", style="bold")
+        status.append(f" xSgent v{__version__}  ", style="bold cyan")
+        status.append(f"· {title}  ", style="bold")
         status.append(
-            f"· 模型 {session.model or self._settings.model}  "
+            f"· 模型 {model_display(self._settings, model)}  "
             f"· 权限 {session.permission.describe()}  "
             f"· 沙箱 {_sandbox_backend_text(self._provider)}  "
             f"· 用量 {format_count(session.usage.total_tokens)}",
@@ -206,6 +212,13 @@ class XsgentApp(App[None]):
         with contextlib.suppress(NoMatches):
             self.query_one("#hint", Static).update(Text(message, style="dim"))
 
+    def _set_idle_hint(self) -> None:
+        """空闲提示行：常用快捷键；模型/权限由顶部状态栏常驻展示。"""
+        self._set_hint(
+            "Enter 发送 · ↑↓ 历史 · Ctrl+C 中断 · /model 切换模型 · "
+            "/permission 切换权限 · /help 命令"
+        )
+
     def _end_busy(self) -> None:
         self._busy = False
         self._active_worker = None
@@ -215,7 +228,7 @@ class XsgentApp(App[None]):
             return
         prompt.disabled = False
         prompt.focus()
-        self._set_hint("")
+        self._set_idle_hint()
         self.refresh_status()
 
     # ---- 输入与快捷键 -----------------------------------------------------

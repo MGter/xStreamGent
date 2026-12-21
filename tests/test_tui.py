@@ -17,7 +17,7 @@ from textual.widgets import Button, Static
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore
-from xsgent.config import Settings
+from xsgent.config import ModelOption, Settings
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.tui import app as tui_app
 from xsgent.tui.app import XsgentApp
@@ -496,3 +496,40 @@ async def test_slash_goal_sets_goal_and_runs_turn(
         assert session.goal is not None
         assert session.goal.objective == "完成 TUI 与 /goal 的合并"
         assert asked == ["完成 TUI 与 /goal 的合并"]
+
+
+async def test_tui_status_bar_shows_version_label_and_idle_hint(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """TUI 顶部状态栏常驻版本、模型标签；空闲提示行给出快捷键。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    settings = Settings(
+        api_key=SecretStr("test-key"),
+        base_url="http://test.example/v1",
+        model="group/swam[1m]",
+        model_picker=(
+            ModelOption(
+                model="group/swam[1m]",
+                label="swarm · routing group",
+                description="via magpie",
+            ),
+        ),
+    )
+    store = SessionStore()
+    session = store.create(tmp_path)
+    app = XsgentApp(
+        settings=settings,
+        root=tmp_path,
+        store=store,
+        session=session,
+        provider=None,
+    )
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        status = _plain(app.query_one("#status", Static))
+        assert "xSgent v0.1.0" in status
+        assert "swarm · routing group（group/swam[1m]）" in status
+        hint = _plain(app.query_one("#hint", Static))
+        assert "/model 切换模型" in hint
+        assert "/help 命令" in hint

@@ -15,8 +15,11 @@ from xsgent.config import (
     DEFAULT_MODEL,  # 默认模型名常量
     DEFAULT_USER_NAME,  # 默认用户名
     ConfigError,  # 配置错误异常
+    ModelOption,  # 模型选择器项
     config_path,  # 配置文件路径
+    find_model_option,
     load_settings,  # 被测函数
+    model_display,
 )
 
 
@@ -215,3 +218,55 @@ def test_invalid_names_raise_config_error(tmp_path: Path) -> None:
             load_settings(
                 env={"XSGENT_API_KEY": "k", key: value}, path=tmp_path / "nope.toml"
             )
+
+
+def test_model_picker_from_file(tmp_path: Path) -> None:
+    """[[model_picker]] 解析成有序选项；省略 label 时用模型名。"""
+    path = _write(
+        tmp_path,
+        'api_key = "k"\n'
+        "[[model_picker]]\n"
+        'model = "group/swam[1m]"\n'
+        'label = "swarm · routing group"\n'
+        'description = "via magpie"\n'
+        "[[model_picker]]\n"
+        'model = "gpt-mini"\n',
+    )
+    settings = load_settings(env={}, path=path)
+    assert settings.model_picker == (
+        ModelOption(
+            model="group/swam[1m]",
+            label="swarm · routing group",
+            description="via magpie",
+        ),
+        ModelOption(model="gpt-mini", label="gpt-mini", description=""),
+    )
+    assert model_display(settings, "group/swam[1m]") == (
+        "swarm · routing group（group/swam[1m]）"
+    )
+    assert model_display(settings, "gpt-mini") == "gpt-mini"
+    assert model_display(settings, "other") == "other"
+    found = find_model_option(settings, "group/swam[1m]")
+    assert found is not None and found.label == "swarm · routing group"
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ('model_picker = "x"\n', "model_picker"),
+        ('[[model_picker]]\nlabel = "无模型"\n', "model"),
+        ("[[model_picker]]\nmodel = 123\n", "model"),
+        ('[[model_picker]]\nmodel = "m"\nlabel = 123\n', "label"),
+        ('[[model_picker]]\nmodel = "m"\nlabel = "   "\n', "label"),
+        ('[[model_picker]]\nmodel = "m"\nlabel = "a\\nb"\n', "label"),
+        ('[[model_picker]]\nmodel = "m"\ndescription = 123\n', "description"),
+        ('[[model_picker]]\nmodel = "m"\nlabel = "' + "x" * 81 + '"\n', "label"),
+    ],
+)
+def test_invalid_model_picker_raises(
+    tmp_path: Path, body: str, message: str
+) -> None:
+    """模型选择器配置非法时给出带定位信息的 ConfigError。"""
+    path = _write(tmp_path, 'api_key = "k"\n' + body)
+    with pytest.raises(ConfigError, match=message):
+        load_settings(env={}, path=path)

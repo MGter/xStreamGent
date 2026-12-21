@@ -41,6 +41,7 @@
 | R-0025 | 2026-12-21 | 分析子 Agent 与看板领取任务的实现方案（DSH Agent Teams/社区 taskboard、Claude Code、Codex、Antigravity 等），给出 xsgent 的分阶段落点（一次性子代理 → 工作区任务板 → 常驻 worker → worktree 隔离） | 已完成（调研与方案分析，未实现） | [调研报告](research/subagents-and-task-board.md) |
 | R-0026 | 2026-12-21 | 实现一次性子代理 S0：`subagent` 工具、独立子会话 JSONL 与元信息、权限快照、审批冒泡与来源标签、深度/并发/超时上限、同轮并发、审计事件与子代理用量汇总 | 已完成 | [决策 0014](decisions/0014-subagent-s0.md)、`src/xsgent/agent/{subagent,loop,session,approval}.py`、`src/xsgent/{prompt,config,cli}.py`、`tests/test_subagent.py`、`tests/test_agent.py`；验证：276 passed / 8 skipped、ruff、pyright |
 | R-0027 | 2026-12-21 | 子代理模型选择：`subagent` 参数表新增可选 `model` 显式指定子代理模型；新增会话级 `/model [模型名\|default]`（`session/model` 事件持久化），可在父会话或 resume 后的子代理聊天对话中指定该会话模型 | 已完成 | [决策 0015](decisions/0015-subagent-model-selection.md)、`src/xsgent/agent/{subagent,session,loop}.py`、`src/xsgent/{config,cli}.py`、`src/xsgent/tui/app.py`、`tests/test_subagent.py`；验证：284 passed / 8 skipped、ruff、pyright |
+| R-0028 | 2026-12-21 | 学习 Claude Code 的启动界面/选择器：行模式 `chat`/`resume` 紧凑启动横幅（版本/模型标签/权限/沙箱/目录/会话/标题）与空闲提示行；TUI 状态栏加版本与模型标签、空闲快捷键提示；配置 `[[model_picker]]`（model/label/description 校验），`/model` 展示带说明列表并支持序号/模型名/标签/default 切换与补全 | 已完成 | [决策 0016](decisions/0016-banner-status-and-model-picker.md)、`src/xsgent/{config,cli,render}.py`、`src/xsgent/tui/app.py`、`tests/test_{config,cli,render,tui}.py`；验证：314 passed / 8 skipped、ruff、pyright 0 errors |
 
 ## 历史决策索引
 
@@ -59,4 +60,5 @@
 - [0013 Windows ACL 受限令牌沙箱](decisions/0013-windows-acl-sandbox.md)
 - [0014 一次性子代理（S0）](decisions/0014-subagent-s0.md)
 - [0015 子代理模型选择与会话级 /model](decisions/0015-subagent-model-selection.md)
+- [0016 启动横幅、常驻状态与配置化模型选择器](decisions/0016-banner-status-and-model-picker.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)

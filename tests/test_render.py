@@ -385,3 +385,23 @@ def test_terminal_status_display_disabled_writes_nothing() -> None:
     output = tty_stream.getvalue()
     assert "正文" in output
     assert "思考中" in output
+
+
+def test_startup_banner_and_idle_status() -> None:
+    """启动横幅始终打印；空闲提示行只在启用状态行时打印。"""
+    renderer, stream, _display, _clock = _status_renderer(enabled=True)
+    renderer.banner("v0.1.0 · 模型 m · 权限 workspace-write", "会话：s1 · 标题：测试")
+    renderer.idle_status("模型 m · 权限 workspace-write · /help 命令")
+
+    output = stream.getvalue()
+    assert "▌ xSgent v0.1.0 · 模型 m · 权限 workspace-write\n" in output
+    assert "▌ 会话：s1 · 标题：测试\n" in output
+    assert "  · 模型 m · 权限 workspace-write · /help 命令\n" in output
+
+    # 关闭状态行时横幅仍保留（启动信息），空闲提示行不打印
+    plain_renderer, plain_stream = _renderer()
+    plain_renderer.banner("v0.1.0", "会话：s2")
+    plain_renderer.idle_status("不应出现")
+    plain_output = plain_stream.getvalue()
+    assert "▌ xSgent v0.1.0" in plain_output
+    assert "不应出现" not in plain_output
