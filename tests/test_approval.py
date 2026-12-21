@@ -146,9 +146,7 @@ async def test_allowed_once_and_audit_pair(tmp_path: Path) -> None:
         ApprovalOutcome.UNAVAILABLE,
     ],
 )
-async def test_non_allowed_outcomes_are_audited(
-    tmp_path: Path, outcome: ApprovalOutcome
-) -> None:
+async def test_non_allowed_outcomes_are_audited(tmp_path: Path, outcome: ApprovalOutcome) -> None:
     """除 allowed-once 外的结果都原样返回并留下 decided 记录。"""
     session = _session(tmp_path)
     service = ApprovalService(session, [_responder(outcome)])
@@ -252,9 +250,7 @@ async def test_request_outside_turn_is_unavailable_without_events(tmp_path: Path
 
     assert await service.request(request) is ApprovalOutcome.UNAVAILABLE
     assert responder.requests == []
-    assert not any(
-        event.get("type", "").startswith("approval/") for event in _events(session)
-    )
+    assert not any(event.get("type", "").startswith("approval/") for event in _events(session))
 
 
 async def test_cancellation_writes_decided_cancelled(tmp_path: Path) -> None:
@@ -282,9 +278,7 @@ async def test_cancellation_writes_decided_cancelled(tmp_path: Path) -> None:
     assert decided[-1]["outcome"] == "cancelled"
 
 
-async def test_asked_audit_failure_prevents_dispatch(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+async def test_asked_audit_failure_prevents_dispatch(tmp_path: Path, monkeypatch: Any) -> None:
     """asked 审计写不进去时不分发应答者，也不返回允许。"""
     session = _session(tmp_path)
 

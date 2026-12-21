@@ -8,7 +8,7 @@ import os  # 调整会话文件修改时间，确保 --continue 选到预期的�
 import re  # 从输出里提取会话 id
 from collections.abc import AsyncIterator  # 假 LLM 返回的事件流类型
 from pathlib import Path  # 临时工作目录类型
-from typing import Any  # monkeypatch 等“任意类型”
+from typing import Any, cast  # monkeypatch 等“任意类型”
 
 import pytest  # 测试框架（autouse fixture）
 from click.shell_completion import ShellComplete  # 测试 Click 的补全协议
@@ -1164,3 +1164,29 @@ def test_prompt_command_shows_current_system_prompt(monkeypatch: Any, tmp_path: 
     assert summary.startswith("系统提示词（") and "tokens" in summary
     assert body.startswith("You are xSgent")
     assert "# Environment" in body and "# Permissions" in body
+
+
+def test_skill_slash_command_and_reasoning_folder(tmp_path: Path) -> None:
+    question = cli.skill_command("/ffmpeg", "把 a.mp4 转成 720p", tmp_path)
+    assert question is not None and "[使用 skill：ffmpeg]" in question
+    assert question.endswith("任务：把 a.mp4 转成 720p")
+    assert cli.skill_command("/nope", "", tmp_path) is None
+
+    infos: list[str] = []
+    texts: list[str] = []
+
+    class Printer:
+        def info(self, message: str, **kwargs: Any) -> None:
+            infos.append(message)
+
+        def text(self, chunk: str) -> None:
+            texts.append(chunk)
+
+    folder = cli._ReasoningFolder(cast(Any, Printer()))  # pyright: ignore[reportPrivateUsage]
+    on_text = folder.wrap(Printer().text)
+    folder.add("先想")
+    folder.add("一下")
+    on_text("答")
+    on_text("案")
+    assert infos == ["💭 思考过程（4 字，点击展开）\n先想一下"]
+    assert texts == ["答", "案"]

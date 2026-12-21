@@ -262,8 +262,14 @@ class Session:
 
     def record_checkpoint(self, *, index: int, ref: str, commit: str, label: str) -> None:
         """记一个检查点并写入 checkpoint 事件。"""
-        event = {"type": "checkpoint", "index": index, "ref": ref, "commit": commit,
-                 "label": label, "at": _now_iso()}
+        event = {
+            "type": "checkpoint",
+            "index": index,
+            "ref": ref,
+            "commit": commit,
+            "label": label,
+            "at": _now_iso(),
+        }
         self.append_audit_event(event)
         self.checkpoints.append({k: v for k, v in event.items() if k != "type"})
 
@@ -279,9 +285,7 @@ class Session:
         removed: list[str] = []
         for rule in rules:
             if rule in self.approval_rules:
-                self.append_audit_event(
-                    {"type": "approval/rule", "action": "remove", "rule": rule}
-                )
+                self.append_audit_event({"type": "approval/rule", "action": "remove", "rule": rule})
                 self.approval_rules.remove(rule)
                 removed.append(rule)
         return removed
@@ -424,12 +428,19 @@ class Session:
             raise ValueError("当前会话没有目标")
         return self.goal
 
-    def set_goal(self, objective: str, *, token_budget: int | None = None) -> GoalState:
+    def set_goal(
+        self,
+        objective: str,
+        *,
+        token_budget: int | None = None,
+        check_command: str | None = None,
+    ) -> GoalState:
         """新建或替换目标：重置轮数与用量基线，状态为 active。"""
         goal = new_goal(
             objective,
             token_budget=token_budget,
             usage_baseline=self.usage.total_tokens,
+            check_command=check_command,
         )
         self._write_goal(goal)
         return goal

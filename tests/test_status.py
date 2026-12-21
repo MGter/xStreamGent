@@ -149,9 +149,7 @@ def test_format_status_line_phases_and_truncation() -> None:
     tracker.begin_turn()
     clock.advance(3)
     snapshot = tracker.snapshot()
-    assert format_status_line(snapshot, frame=0) == (
-        "⠋ 思考中 3s · 本轮 3s · Ctrl-C 取消"
-    )
+    assert format_status_line(snapshot, frame=0) == ("⠋ 思考中 3s · 本轮 3s · Ctrl-C 取消")
     assert format_status_line(snapshot, frame=1, unicode=False) == (
         "/ 思考中 3s · 本轮 3s · Ctrl-C 取消"
     )
@@ -172,9 +170,7 @@ def test_format_status_line_phases_and_truncation() -> None:
     tracker.enter(StatusPhase.EVALUATING)
     clock.advance(1)
     snapshot = tracker.snapshot()
-    assert format_status_line(snapshot, frame=0) == (
-        "⠋ 评估目标 1s · 本轮 7s · Ctrl-C 取消"
-    )
+    assert format_status_line(snapshot, frame=0) == ("⠋ 评估目标 1s · 本轮 7s · Ctrl-C 取消")
 
     truncated = format_status_line(snapshot, width=10)
     assert len(truncated) == 10

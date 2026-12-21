@@ -1,0 +1,145 @@
+"""后台命令（H7）：``run_command(background=true)`` 启动，``command_output`` 读输出，
+``command_kill`` 结束。
+
+适合开发服务器、长时间编译/测试、``tail -f`` 一类不会自己结束的命令：调用立即返回 job id，
+输出持续收集在内存环形缓冲里（只保留最近 MAX_BUFFER_LINES 行，另全量写到临时文件），
+模型可随时读取增量或等待一段时间看新输出。进程沿用 run_command 的沙箱包装。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+MAX_BUFFER_LINES = 5000
+MAX_JOBS = 32
+MAX_READ_CHARS = 30_000
+
+
+@dataclass
+class Job:
+    id: str
+    command: str
+    proc: asyncio.subprocess.Process
+    log_path: Path
+    started: float = field(default_factory=time.monotonic)
+    lines: deque[tuple[int, str]] = field(default_factory=lambda: deque(maxlen=MAX_BUFFER_LINES))
+    total: int = 0  # 收到的总行数（行号从 1 开始）
+    reader: asyncio.Task[None] | None = None
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def returncode(self) -> int | None:
+        return self.proc.returncode
+
+    def status(self) -> str:
+        elapsed = time.monotonic() - self.started
+        state = "运行中" if self.returncode is None else f"已退出（退出码 {self.returncode}）"
+        return f"{self.id} {state}，{elapsed:.0f}s，{self.total} 行输出：{self.command}"
+
+
+class JobManager:
+    def __init__(self) -> None:
+        self.jobs: dict[str, Job] = {}
+        self._seq = 0
+        self._dir = Path(tempfile.mkdtemp(prefix="xsgent-jobs-"))
+
+    async def start(self, command: str, proc: asyncio.subprocess.Process) -> Job:
+        running = [job for job in self.jobs.values() if job.returncode is None]
+        if len(running) >= MAX_JOBS:
+            proc.kill()
+            raise RuntimeError(f"后台命令已达上限 {MAX_JOBS}，先用 command_kill 结束一些")
+        self._seq += 1
+        job_id = f"job-{self._seq}"
+        job = Job(job_id, command, proc, self._dir / f"{job_id}.log")
+        job.reader = asyncio.create_task(self._pump(job), name=f"xsgent:{job_id}")
+        self.jobs[job_id] = job
+        return job
+
+    async def _pump(self, job: Job) -> None:
+        async def read(stream: asyncio.StreamReader | None, prefix: str) -> None:
+            if stream is None:
+                return
+            with job.log_path.open("a", encoding="utf-8") as log:
+                while True:
+                    raw = await stream.readline()
+                    if not raw:
+                        return
+                    text = prefix + raw.decode("utf-8", "replace").rstrip("\n")
+                    job.total += 1
+                    job.lines.append((job.total, text))
+                    log.write(text + "\n")
+                    log.flush()
+                    job.changed.set()
+
+        await asyncio.gather(read(job.proc.stdout, ""), read(job.proc.stderr, "[stderr] "))
+        await job.proc.wait()
+        job.changed.set()
+
+    def get(self, job_id: str) -> Job:
+        job = self.jobs.get(job_id)
+        if job is None:
+            known = ", ".join(self.jobs) or "无"
+            raise KeyError(f"没有后台命令 {job_id}（现有：{known}）")
+        return job
+
+    async def output(self, job_id: str, *, since: int, wait: float, tail: int) -> str:
+        job = self.get(job_id)
+        if wait > 0 and job.returncode is None and job.total <= since:
+            job.changed.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(job.changed.wait(), timeout=wait)
+        lines = [(n, text) for n, text in job.lines if n > since]
+        dropped = ""
+        if since == 0 and lines and lines[0][0] > 1:
+            dropped = f"（更早的 {lines[0][0] - 1} 行只在日志文件 {job.log_path}）\n"
+        if tail and len(lines) > tail:
+            dropped += f"（省略 {len(lines) - tail} 行，只显示最后 {tail} 行）\n"
+            lines = lines[-tail:]
+        body = "\n".join(f"{n:>6}\t{text}" for n, text in lines)[-MAX_READ_CHARS:]
+        hint = f"\n下次增量读取传 since={job.total}" if job.returncode is None else ""
+        return f"{job.status()}\n{dropped}{body or '（没有新输出）'}{hint}"
+
+    async def kill(self, job_id: str) -> str:
+        job = self.get(job_id)
+        if job.returncode is None:
+            from xsgent.agent.tools import _terminate_process_tree  # 复用进程树终止逻辑
+
+            await _terminate_process_tree(job.proc)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(job.proc.wait(), timeout=5)
+        return job.status()
+
+    def summary(self) -> str:
+        if not self.jobs:
+            return "没有后台命令。"
+        return "\n".join(job.status() for job in self.jobs.values())
+
+    async def close(self) -> None:
+        for job in list(self.jobs.values()):
+            if job.returncode is None:
+                with contextlib.suppress(Exception):
+                    await self.kill(job.id)
+
+
+JOBS = JobManager()
+
+
+class CommandOutputArgs(BaseModel):
+    job_id: str
+    since: int = Field(default=0, description="只返回行号大于 since 的输出（增量读取）")
+    wait_seconds: float = Field(
+        default=0, description="没有新输出时最多等多少秒（≤120），适合等服务启动或编译推进"
+    )
+    tail: int = Field(default=200, description="最多返回最后多少行")
+
+
+class CommandKillArgs(BaseModel):
+    job_id: str

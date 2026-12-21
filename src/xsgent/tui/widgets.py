@@ -58,6 +58,7 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/checkpoints": ("", "列出本会话的 git 检查点（每个回合开始前的工作区快照）"),
     "/rewind": ("<#序号>", "把工作区文件恢复到某个回合开始前（恢复前状态另存备份）"),
     "/history": ("", "本会话期间的 git 提交与工作区变化"),
+    "/jobs": ("[kill <job-id>]", "后台命令列表（run_command background=true），可结束"),
     "/swarm": ("[-n 人数] <目标>|board", "蜂群：任务板 + 常驻 worker 领取执行 + 验收员复核"),
     "/mcp": ("[restart [名字]]", "查看 MCP 服务器状态与工具，或重新连接"),
     "/plugins": ("", "查看插件的启用状态与贡献的 MCP 服务器"),

@@ -35,12 +35,10 @@ def test_preset_name_is_derived_from_axes() -> None:
     assert PermissionState().preset_name == "workspace-write"
     assert PermissionState(SandboxMode.READ_ONLY).preset_name == "read-only"
     assert (
-        PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER).preset_name
-        == "custom"
+        PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER).preset_name == "custom"
     )
     assert (
-        PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK).preset_name
-        == "custom"
+        PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK).preset_name == "custom"
     )
 
 
@@ -53,15 +51,9 @@ def test_unknown_preset_raises() -> None:
 def test_read_only_denies_side_effects() -> None:
     """只读模式：write_file 拒绝；命令仍放行，由沙箱拒绝写入。"""
     state = PermissionState(SandboxMode.READ_ONLY)
-    assert (
-        decide_permission(state, tool_name="read_file") is PermissionDecision.ALLOW
-    )
-    assert (
-        decide_permission(state, tool_name="run_command") is PermissionDecision.ALLOW
-    )
-    assert (
-        decide_permission(state, tool_name="write_file") is PermissionDecision.DENY
-    )
+    assert decide_permission(state, tool_name="read_file") is PermissionDecision.ALLOW
+    assert decide_permission(state, tool_name="run_command") is PermissionDecision.ALLOW
+    assert decide_permission(state, tool_name="write_file") is PermissionDecision.DENY
 
 
 def test_workspace_write_allows_sandboxed_tools() -> None:
@@ -82,9 +74,7 @@ def test_confinement_by_sandbox_mode() -> None:
     """只有危险模式不限制文件路径；另外两档都限制在工作目录内。"""
     assert confines_to_workspace(PermissionState(SandboxMode.READ_ONLY)) is True
     assert confines_to_workspace(PermissionState(SandboxMode.WORKSPACE_WRITE)) is True
-    assert (
-        confines_to_workspace(PermissionState(SandboxMode.DANGER_FULL_ACCESS)) is False
-    )
+    assert confines_to_workspace(PermissionState(SandboxMode.DANGER_FULL_ACCESS)) is False
 
 
 def test_mode_widening_order() -> None:

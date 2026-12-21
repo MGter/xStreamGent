@@ -120,6 +120,7 @@ async def _run_agent_turn(
     else:
         approval_responders.extend(responders)
     approval = ApprovalService(session, responders=approval_responders)
+    reasoning = _ReasoningFolder(printer)
     agent = Agent(
         llm=llm,
         judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
@@ -140,8 +141,9 @@ async def _run_agent_turn(
         llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
             turn_settings.model_copy(update={"model": child_model})
         ),
-        on_text=printer.text,  # 模型文本 → 直接打印
-        on_tool_call=printer.tool_call,  # 工具调用 → 打印提示
+        on_text=reasoning.wrap(printer.text),  # 模型文本 → 直接打印（先收起思考过程）
+        on_reasoning=reasoning.add,  # 推理模型的思考过程 → 折叠成一条
+        on_tool_call=reasoning.wrap(printer.tool_call),  # 工具调用 → 打印提示
         on_tool_result=printer.tool_result,  # 工具结果 → 打印预览
         on_usage=printer.usage,  # Token 用量 → 打印本次/累计
         on_notice=printer.notice,  # 上下文裁剪等提示
@@ -714,6 +716,7 @@ SLASH_COMMANDS = (
     "/rewind",
     "/history",
     "/swarm",
+    "/jobs",
 )
 
 
@@ -846,6 +849,43 @@ def _print_goal_status(session: Session, renderer: ChatRenderer) -> None:
     )
 
 
+class _ReasoningFolder:
+    """把推理模型的思考过程攒起来，在正文/工具调用出现前折叠成一条提示（TUI 点击展开）。"""
+
+    def __init__(self, printer: ChatRenderer) -> None:
+        self._printer = printer
+        self._parts: list[str] = []
+
+    def add(self, chunk: str) -> None:
+        self._parts.append(chunk)
+
+    def flush(self) -> None:
+        if not self._parts:
+            return
+        text = "".join(self._parts).strip()
+        self._parts.clear()
+        if text:
+            self._printer.info(f"💭 思考过程（{len(text)} 字，点击展开）\n{text}")
+
+    def wrap(self, fn: Callable[..., None]) -> Callable[..., None]:
+        def wrapped(*args: Any) -> None:
+            self.flush()
+            fn(*args)
+
+        return wrapped
+
+
+def skill_command(name: str, argument: str, root: Path) -> str | None:
+    """``/<skill 名> [要求]``：带上该 skill 的正文作为本次提问；不是 skill 返回 None。"""
+    from xsgent.extensions.features import discover_skills
+
+    skill = next((s for s in discover_skills(root) if s.enabled and f"/{s.name}" == name), None)
+    if skill is None:
+        return None
+    request = argument.strip() or "按这个 skill 的流程开始，先确认需要的信息。"
+    return f"[使用 skill：{skill.name}]\n{skill.body()}\n\n---\n任务：{request}"
+
+
 def _swarm_kwargs(workers: int | None) -> dict[str, Any]:
     """只在 /swarm 时才传 swarm_workers（保持普通回合的调用形状不变）。"""
     return {"swarm_workers": workers} if workers else {}
@@ -958,12 +998,22 @@ def _handle_goal_command(
                 )
             return None
 
+    from xsgent.agent.goal import split_check_option
+
+    objective, check = split_check_option(text)
     try:
-        goal = session.set_goal(text)
+        goal = session.set_goal(objective, check_command=check)
     except ValueError as exc:
         renderer.info(str(exc))
         return None
-    renderer.info(f"目标已设置（active）：{goal.objective}；最多自动推进 {max_rounds} 轮。")
+    check_note = (
+        f"；验收命令：{goal.check_command}（退出码 0 才算达成）" if goal.check_command else ""
+    )
+    renderer.info(
+        f"目标已设置（active）：{goal.objective}{check_note}；最多自动推进 {max_rounds} 轮。"
+    )
+    if goal.check_command:
+        return f"{goal.objective}\n\n完成标准：命令 `{goal.check_command}` 退出码为 0。"
     return goal.objective
 
 
@@ -1017,6 +1067,18 @@ async def _handle_slash_command(
 
     if name in ("/checkpoints", "/rewind", "/history"):
         await asyncio.to_thread(_git_state_command, name, argument, session, root, renderer)
+        return session, True
+
+    if name == "/jobs":
+        from xsgent.agent.background import JOBS
+
+        if argument.startswith("kill "):
+            try:
+                renderer.info(await JOBS.kill(argument.split(maxsplit=1)[1].strip()))
+            except KeyError as exc:
+                renderer.info(str(exc.args[0]))
+        else:
+            renderer.info(JOBS.summary() + "\n/jobs kill <job-id> 结束一个后台命令。")
         return session, True
 
     if name == "/stats":
@@ -1310,6 +1372,10 @@ def _chat_loop(
                 elif name == "/swarm":
                     parsed = swarm_command(argument, session, renderer)
                     question, swarm_workers = parsed if parsed is not None else (None, None)
+                elif name not in SLASH_COMMANDS and (
+                    skill_question := skill_command(name, argument, root)
+                ):
+                    question = skill_question
                 else:
                     session, keep_going = asyncio.run(
                         _handle_slash_command(

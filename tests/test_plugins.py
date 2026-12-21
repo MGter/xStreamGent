@@ -172,8 +172,9 @@ def test_entry_point_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
                 raise obj
             return obj
 
-        return SimpleNamespace(name=name, value=f"pkg:{name}", dist=SimpleNamespace(name="pkg"),
-                               load=load)
+        return SimpleNamespace(
+            name=name, value=f"pkg:{name}", dist=SimpleNamespace(name="pkg"), load=load
+        )
 
     eps = [
         ep("ext", good),

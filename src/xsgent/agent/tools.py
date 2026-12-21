@@ -156,6 +156,13 @@ class RunCommandArgs(BaseModel):
     """在工作目录中执行一条 shell 命令；可选地申请一次性升权。"""
 
     command: str = Field(description="要执行的 shell 命令")
+    background: bool = Field(
+        default=False,
+        description=(
+            "true 时在后台启动并立即返回 job id（开发服务器、长编译、不会自己结束的命令），"
+            "之后用 command_output 读输出、command_kill 结束"
+        ),
+    )
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
         description=(
@@ -615,6 +622,19 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     except OSError as exc:  # 无法启动进程
         raise ToolError(f"无法启动命令：{exc}") from exc
 
+    if args.background:
+        from xsgent.agent.background import JOBS
+
+        try:
+            job = await JOBS.start(args.command, proc)
+        except RuntimeError as exc:
+            raise ToolError(str(exc)) from exc
+        return (
+            f"已在后台启动 {job.id}（pid {proc.pid}）：{args.command}\n"
+            f'用 command_output(job_id="{job.id}", wait_seconds=10) 查看输出，'
+            f'command_kill(job_id="{job.id}") 结束。'
+        )
+
     try:
         # wait_for 等待最多 timeout 秒；超时会取消等待并抛出 TimeoutError
         raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -811,6 +831,48 @@ class ToolRegistry:
         return await tool.handler(args, context)
 
 
+def register_background_tools(registry: ToolRegistry) -> None:
+    """后台命令的读取与结束工具（启动走 run_command 的 background=true）。"""
+    from xsgent.agent.background import JOBS, CommandKillArgs, CommandOutputArgs
+
+    async def output(args: CommandOutputArgs, context: ToolContext) -> str:
+        del context
+        try:
+            return await JOBS.output(
+                args.job_id,
+                since=max(0, args.since),
+                wait=max(0.0, min(args.wait_seconds, 120.0)),
+                tail=max(1, min(args.tail, 2000)),
+            )
+        except KeyError as exc:
+            raise ToolError(str(exc.args[0])) from exc
+
+    async def kill(args: CommandKillArgs, context: ToolContext) -> str:
+        del context
+        try:
+            return await JOBS.kill(args.job_id)
+        except KeyError as exc:
+            raise ToolError(str(exc.args[0])) from exc
+
+    registry.register(
+        Tool(
+            name="command_output",
+            description="读取后台命令（run_command background=true）的输出；支持增量与等待。只读。",
+            args_model=CommandOutputArgs,
+            handler=output,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="command_kill",
+            description="结束一个后台命令（连同它的子进程）。",
+            args_model=CommandKillArgs,
+            handler=kill,
+        )
+    )
+
+
 def build_default_registry(
     root: Path,
     command_timeout: float = COMMAND_TIMEOUT_SECONDS,
@@ -907,5 +969,6 @@ def build_default_registry(
     register_symbol_tools(registry)
     register_calc_tool(registry)
     register_result_tools(registry)
+    register_background_tools(registry)
     register_lsp_tools(registry)  # 只有 PATH 里有 clangd 时才注册
     return registry

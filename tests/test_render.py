@@ -86,9 +86,7 @@ def test_tool_result_preview_defaults_to_three_lines() -> None:
     """工具结果默认只显示 3 行，并说明还有多少行没显示。"""
     result = "\n".join(f"第 {index} 行" for index in range(1, 6))
     preview = format_tool_result_preview(result)
-    assert preview == (
-        "第 1 行\n第 2 行\n第 3 行\n…（还有 2 行未显示，完整结果已传给模型）"
-    )
+    assert preview == ("第 1 行\n第 2 行\n第 3 行\n…（还有 2 行未显示，完整结果已传给模型）")
 
     renderer, stream = _renderer()
     renderer.tool_result(_call(), result)

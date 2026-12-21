@@ -97,6 +97,7 @@ class GoalState:
     updated_at: str  # 最近更新时间（ISO）
     last_verdict: Verdict | None = None  # 最近一次评估裁决
     last_reason: str | None = None  # 最近一次评估理由
+    check_command: str | None = None  # 确定性验收命令（H10.3）：退出码 0 才算达成
 
     def tokens_used(self, total_tokens: int) -> int:
         """本目标已用的会话 Token（包含评估、压缩等真实模型调用）。"""
@@ -115,6 +116,7 @@ class GoalState:
             "updated_at": self.updated_at,
             "last_verdict": self.last_verdict.value if self.last_verdict else None,
             "last_reason": self.last_reason,
+            "check_command": self.check_command,
         }
 
     @classmethod
@@ -171,6 +173,7 @@ class GoalState:
             updated_at=updated_at,
             last_verdict=last_verdict,
             last_reason=last_reason,
+            check_command=check if isinstance(check := data.get("check_command"), str) else None,
         )
 
 
@@ -179,6 +182,7 @@ def new_goal(
     *,
     token_budget: int | None = None,
     usage_baseline: int = 0,
+    check_command: str | None = None,
 ) -> GoalState:
     """创建一个新的 active 目标；条件/预算不合法抛 ValueError。"""
     cleaned = validate_objective(objective)
@@ -194,6 +198,7 @@ def new_goal(
         rounds=0,
         created_at=timestamp,
         updated_at=timestamp,
+        check_command=(check_command or "").strip() or None,
     )
 
 
@@ -359,3 +364,11 @@ def updated_goal(goal: GoalState, **changes: Any) -> GoalState:
     """返回带新时间戳的变更副本（供 Session 写快照用）。"""
     changes["updated_at"] = current_timestamp()
     return replace(goal, **changes)
+
+
+def split_check_option(text: str) -> tuple[str, str | None]:
+    """``<条件> --check <命令>`` → (条件, 命令)；没有 --check 时命令为 None。"""
+    head, sep, command = text.partition(" --check ")
+    if not sep:
+        return text, None
+    return head.strip(), command.strip().strip("'\"") or None

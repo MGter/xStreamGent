@@ -115,6 +115,19 @@ while True:
             found = [{"targetUri": f["uri"], "targetRange": f["range"],
                       "targetSelectionRange": f["range"]} for f in found[:1]]
         send({"id": mid, "result": found})
+    elif method == "textDocument/hover":
+        pos = params["position"]
+        word = word_at(params["textDocument"]["uri"], pos["line"], pos["character"])
+        send({"id": mid, "result": {"contents": {"kind": "markdown",
+                                                  "value": "hover: " + str(word)}}})
+    elif method == "textDocument/rename":
+        pos = params["position"]
+        word = word_at(params["textDocument"]["uri"], pos["line"], pos["character"])
+        changes = {}
+        for u, r, c, line in occurrences(word or ""):
+            changes.setdefault(u, []).append(
+                {"range": loc(u, r, c, len(word))["range"], "newText": params["newName"]})
+        send({"id": mid, "result": {"changes": changes}})
     elif method == "workspace/symbol":
         send({"id": mid, "result": [{"name": params["query"], "kind": 12,
                                       "containerName": "ns",
@@ -437,5 +450,26 @@ async def test_real_clangd_cross_file_definition(
         # clangd 跳到声明或定义都算对（取决于索引是否建好）
         assert "util.h:2:5" in result or "util.cpp:3:5" in result
         assert "compile_commands" not in result
+    finally:
+        manager.close()
+
+
+async def test_lsp_hover_and_rename(tmp_path: Path, fake_server: list[str]) -> None:
+    _write(tmp_path, "src/main.cpp", CPP_MAIN)
+    manager = LspManager()
+    registry = _registry(tmp_path, fake_server, manager)
+    position = {"path": "src/main.cpp", "line": 9, "column": 14}
+    try:
+        hover = await registry.execute("lsp_hover", json.dumps(position))
+        assert hover.startswith("hover: add")
+        preview = await registry.execute("lsp_rename", json.dumps({**position, "new_name": "sum2"}))
+        assert "src/main.cpp：3 处" in preview and "预览" in preview
+        assert "sum2" not in (tmp_path / "src/main.cpp").read_text(encoding="utf-8")
+        applied = await registry.execute(
+            "lsp_rename", json.dumps({**position, "new_name": "sum2", "apply": True})
+        )
+        assert "已应用" in applied
+        text = (tmp_path / "src/main.cpp").read_text(encoding="utf-8")
+        assert text.count("sum2") == 3 and "add(" not in text
     finally:
         manager.close()

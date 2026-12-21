@@ -94,7 +94,7 @@
 - [x] **H4.3 推理内容**：解析 `delta.reasoning_content`（DeepSeek/Qwen 等），产出 `ReasoningDelta`
   并记入 `AssistantTurn.reasoning` 与 debug 日志，**不**回传给模型（这类接口要求不回传）；
   Agent 提供 `on_reasoning` 回调。
-  - [ ] 后续：行模式 / TUI 展示思考过程（可折叠）。
+  - [x] 后续：行模式 / TUI 展示思考过程（可折叠）。
 
 ### H5 无头与自动化（P1）
 
@@ -104,24 +104,24 @@
   参数与 `-` 同时给时拼接为“参数 + 空行 + 管道内容”（只给参数时不读 stdin，避免 CI 里挂住）。
 - [x] **H5.3 退出码**：成功 0；模型/Agent 错误 1；用法错误 2；Ctrl-C 130。
 
-### H6 安全与可恢复（P1，待排期）
+### H6 安全与可恢复（P1，已完成）
 
-- [ ] 审批“本会话始终允许”（按工具名 / 命令前缀），写入会话事件，`/permission` 可查看与撤销。
-- [ ] 文件检查点与 `/rewind`：改为基于 git 实现，见 H9。
-- [ ] 回合中插话：生成/执行时输入的消息排队，在下一次模型请求前注入。
+- [x] 审批“本会话始终允许”（按工具名 / 命令前缀），写入会话事件，`/permission` 可查看与撤销。
+- [x] 文件检查点与 `/rewind`：改为基于 git 实现，见 H9。
+- [x] 回合中插话：生成/执行时输入的消息排队，在下一次模型请求前注入。
 
-### H9 以 git 为中心的版本管理与并行（P1，待排期）
+### H9 以 git 为中心的版本管理与并行（P1，已完成）
 
 原则：git 是默认的版本管理、历史查看与恢复手段；能用 git 表达的状态不另造一套。
 
 - [x] 系统提示词：查历史用 git log / show / blame / diff；较大改动前看 git status；
   未经要求不 commit / push / 改写历史。
-- [ ] 检查点基于 git（取代 H6 里“自存原内容快照”的方案）：每个回合开始前若工作区是 git 仓库，
+- [x] 检查点基于 git（取代 H6 里“自存原内容快照”的方案）：每个回合开始前若工作区是 git 仓库，
   用 `git stash create` 生成快照提交，挂到 `refs/xsgent/checkpoints/<会话>/<回合>`
   （不动用户的分支、暂存区和 stash 列表）；`/rewind` 用它恢复，`/checkpoints` 列出；
   非 git 目录退回文件快照。
-- [ ] `/history`：在 TUI / 行模式里按 git log 展示本会话期间的提交与改动（`git log --stat`）。
-- [ ] 并行子代理用 git worktree 隔离（即子代理路线图 S3）：可写的并行子代理各自在
+- [x] `/history`：在 TUI / 行模式里按 git log 展示本会话期间的提交与改动（`git log --stat`）。
+- [x] 并行子代理用 git worktree 隔离（即子代理路线图 S3）：可写的并行子代理各自在
   `git worktree add <仓库>/.xsgent/worktrees/<label> -b xsgent/<label>` 里工作，
   注册表的工作区根指向自己的 worktree；完成后由父代理审阅 diff，再用 git merge / cherry-pick
   合回，冲突交给用户；结束后清理 worktree 与分支。只读子代理不建 worktree。
@@ -139,10 +139,10 @@ agent-efficiency（DSH 插件，`~/dsh-plugin/agent-efficiency`）里已在真�
 - [x] 系统提示词可见：TUI 新会话开头折叠显示（点击展开全文），`/prompt` 随时查看当前版本。
 
 待做（按收益排序）：
-- [ ] **H10.1 编辑后即时语法检查**：`edit_file` / `write_file` 成功后对 .py（ast）、C/C++/HTML/CSS
+- [x] **H10.1 编辑后即时语法检查**：`edit_file` / `write_file` 成功后对 .py（ast）、C/C++/HTML/CSS
   （tree-sitter `has_error`）、.json / .toml / .yaml 做解析，把“第 N 行语法错误”直接附在工具结果里，
   不用等模型自己跑编译才发现。毫秒级，零模型成本。
-- [ ] **H10.2 命令输出精简 + 留底回读**（agent-efficiency B1）：`run_command` 现在超过 20K 字符只保留开头，
+- [x] **H10.2 命令输出精简 + 留底回读**（agent-efficiency B1）：`run_command` 现在超过 20K 字符只保留开头，
   而编译/测试的关键错误常在结尾。改为：完整输出留底到会话目录，交给模型的是结构化摘要 +
   `ref`；新增 `result_read(ref, offset, limit)` / `result_search(ref, pattern)` 回读。
   规则包优先做 `compile-log`（GCC/Clang/CMake/Ninja/Make：保留首个 error 完整诊断块、
@@ -154,27 +154,27 @@ agent-efficiency（DSH 插件，`~/dsh-plugin/agent-efficiency`）里已在真�
   `decode_slice_header`、`no frame!` 等高频刷屏，大 JSON 压成关键字段）；
   单趟线性扫描、耗时预算熔断，失败一律回退原文。
   敏感信息（password/token/Authorization/cookie）自动脱敏。
-- [ ] **H10.3 确定性的目标验收**：`/goal <条件> --check "<命令>"`，每轮结束先跑检查命令，
+- [x] **H10.3 确定性的目标验收**：`/goal <条件> --check "<命令>"`，每轮结束先跑检查命令，
   退出码 0 才算达成（例如 `ctest` / `pytest -q` / `cmake --build`）；LLM 评估器只在没有检查命令时使用。
-- [ ] **H10.4 项目指纹**：识别构建系统与常用命令（CMakeLists.txt / Makefile / meson.build /
+- [x] **H10.4 项目指纹**：识别构建系统与常用命令（CMakeLists.txt / Makefile / meson.build /
   compile_commands.json / pyproject.toml / package.json），把“构建、测试、格式化命令”写进环境信息，
   模型不用自己摸索。
-- [ ] **H10.5 只读工具并发执行**：同一回复里的 read_file / grep / glob / outline / read_symbol /
+- [x] **H10.5 只读工具并发执行**：同一回复里的 read_file / grep / glob / outline / read_symbol /
   find_symbol / calculate 并发执行（现在只有 subagent 并发），结果按原顺序回传；
   提示词鼓励一次发出多个独立的只读调用（agent-efficiency 的 A/B 实验里收益最高的一项）。
-- [ ] **H10.6 重复读取去重**（agent-efficiency B3）：同一会话内对未改动文件、相同范围的重复 read，
+- [x] **H10.6 重复读取去重**（agent-efficiency B3）：同一会话内对未改动文件、相同范围的重复 read，
   且上次结果仍在当前上下文里（没被压缩/裁剪）时，返回“与第 N 轮读取的内容相同”而不是全文。
-- [ ] **H10.7 精确计量与效率报告**：解析 `prompt_tokens_details.cached_tokens`（缓存命中）；
+- [x] **H10.7 精确计量与效率报告**：解析 `prompt_tokens_details.cached_tokens`（缓存命中）；
   `/stats` 按工具统计调用次数、输出字节、估算 token、最大的几次输出、重复读取；
   每轮记录系统提示词各段的哈希，前缀缓存失效时说明是哪一段变了（agent-efficiency 的 prefix 诊断）。
   可选依赖 `tiktoken` 时用真实分词器代替字符估算。
-- [ ] **H10.8 格式化交给工具**：项目有 clang-format / ruff format / prettier 配置时，
+- [x] **H10.8 格式化交给工具**：项目有 clang-format / ruff format / prettier 配置时，
   提示词要求用它们格式化，而不是让模型手工调整空白。
 
 暂不移植：agent-efficiency 的 Skill 精简引擎（B2）等 xsgent 有 skill 机制（H7）后再做；
 PTC 批处理工具的收益大部分由 H10.5 的并发只读调用覆盖。
 
-### H11 音视频领域能力（P1，待排期）
+### H11 音视频领域能力（P1，已完成）
 
 用户主业是音视频开发（FFmpeg 等）。按“能让计算机做的不交给模型”分三层放，不全塞进核心：
 
@@ -196,20 +196,20 @@ PTC 批处理工具的收益大部分由 H10.5 的并发只读调用覆盖。
 - [x] **H11.3 时间戳换算进 `calculate`**：`pts_to_seconds(pts, "1/90000")`、`seconds_to_pts`、
   `timecode("01:02:03:04", 25)` / `to_timecode(seconds, fps)`、`rescale(value, from_tb, to_tb)`
   （等价 av_rescale_q，整数精确）、码率/文件大小/时长互算。
-- [ ] **H11.4 音视频 skill**（H7 之后）：滤镜图写法与常见配方、编码参数取舍（CRF/码控/预设/
+- [x] **H11.4 音视频 skill**（H7 之后）：滤镜图写法与常见配方、编码参数取舍（CRF/码控/预设/
   profile）、硬件加速（NVENC / VAAPI / QSV）、HLS/DASH 切片、音画不同步与花屏的排查流程、
   xStream 系列服务的日志与配置约定。
-  内容已写好：`src/xsgent/extensions/builtin/skills/ffmpeg/SKILL.md`（另有 `cpp-build`），
-  等 skill 加载器接入；xStream 服务约定待补。
+  `src/xsgent/extensions/builtin/skills/ffmpeg/SKILL.md`（另有 `cpp-build`），已由 skill 加载器接入，
+  默认挂给 `av-expert` 专家；xStream 服务约定可写进 `~/.xsgent/skills/` 下的自定义 skill。
 - 打包：H11.1–H11.2 作为内置插件 `media`（`[plugins.media]` 启用后才注册工具，不占默认工具 schema；
   为此 `PluginContribution` 新增 `tools` 贡献点），
   外部依赖只有 ffmpeg/ffprobe 可执行文件；`xsgent langs` 一类的状态命令里显示是否可用。
 
-### H7 扩展（P2，待排期，与 0005 的 E2–E4 合并）
+### H7 扩展（P2，已完成）
 
-- [ ] Hooks：PreToolUse / PostToolUse / UserPromptSubmit / Stop。
-- [ ] Skills 与自定义斜杠命令。
-- [ ] 后台命令（`run_command` 的 `background=true` + 输出读取工具）与实时输出流。
+- [x] Hooks：PreToolUse / PostToolUse / UserPromptSubmit / Stop。
+- [x] Skills 与自定义斜杠命令。
+- [x] 后台命令（`run_command` 的 `background=true` + 输出读取工具）与实时输出流。
 - [x] 符号导航更多语言：TypeScript/TSX、JavaScript、Rust、Go、Java（`symbols/generic_lang.py`，
   按“节点类型 → 规则”表驱动的通用遍历；限定名、impl/trait、Go 接收者方法、装饰器/属性算进范围）。
   - 实测：`tree-sitter-language-pack` 1.x 起 wheel 不再内置语法，首次使用某语言时从 GitHub
@@ -222,18 +222,45 @@ PTC 批处理工具的收益大部分由 H10.5 的并发只读调用覆盖。
   工具 `lsp_definition` / `lsp_references`（只读）只在找到 clangd 时注册（`XSGENT_CLANGD` 可指定
   路径或设为 off）；位置可用 line/column 或 symbol（借 tree-sitter 符号表定位）；
   没有 `compile_commands.json` 时结果里提示生成方法。
-- [ ] C/C++ 语义导航（其余）：宏展开结果、改名。原始方案记录：需要“查找引用 / 跳转到真实定义 / 宏展开后的结果 / 改名”时再做。
+- [x] C/C++ 语义导航（其余）：宏展开结果、改名。已实现：`lsp_hover`（类型/文档/宏展开，只读）、
+  `lsp_rename`（默认预览，`apply=true` 才写入；改到工作区外的文件直接拒绝）。原始方案记录：需要“查找引用 / 跳转到真实定义 / 宏展开后的结果 / 改名”时再做。
   两条路：`clangd`（LSP，需要 `compile_commands.json`，CMake 用 `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`
   生成）或 `libclang` Python 绑定（PyPI `libclang` 18.x，自带 libclang，同样需要编译参数才准）。
   也可以直接配置 Serena 这类基于 LSP 的现成 MCP 服务器，不自己实现。
 
-### H8 评测（P1，待排期）
+### H8 评测（P1，已完成）
 
 - [x] `evals/`：10–20 条固定任务（临时目录 + 检查脚本），基于 H5 的 json 输出统计通过率、平均 token、
   平均轮数，支持改动前后对比。
   - 实现：`evals/run.py` + 12 条任务（Python 与 C/C++ 混合），每条带参考解；`--dry-run` 不联网，
     验证检查脚本对参考解通过、对初始文件失败（`tests/test_evals.py` 在 CI 里跑同样的校验）。
     轮数 / 工具调用数从会话文件统计。见 `evals/README.md`。
+
+### H12 专家、设置分页与 /swarm 蜂群（已完成）
+
+- [x] **专家（expert）**：常驻的子代理类型 = 角色设定（persona）+ 挂载的 skill + 工具范围（全部 / 只读）
+  + 可选模型 + 隔离方式（worktree / 无）。内置 `av-expert`（ffmpeg skill）、`cpp-expert`（cpp-build，只读）、
+  `explorer`、`reviewer`、`verifier`；`~/.xsgent/experts.json` 增删改（可隐藏内置）。
+  `task(role=...)` 把调研放进专家自己的上下文，主上下文只收到结论。
+- [x] **分层**：契约（`ExpertSpec` / `HookRunner` / `AgentFeatures`）在核心 `agent/experts.py`，
+  存储与发现（skills / hooks / experts）在 `extensions/features.py`；核心不 import 扩展层。
+- [x] **Skills**：`SKILL.md`（frontmatter：name / description）按内置 → `~/.xsgent/skills` →
+  `<repo>/.xsgent/skills` 覆盖；系统提示里只放目录，正文用 `skill(name)` 按需加载；
+  `/<skill 名> [要求]` 直接带着 skill 正文提问。
+- [x] **Hooks**：`~/.xsgent/hooks.json`，事件 user_prompt / pre_tool / post_tool / stop，shell 命令从 stdin
+  收 JSON，退出码 2 = 阻止（pre_tool / user_prompt）或继续（stop，最多 3 轮），stdout 作为反馈。
+- [x] **设置界面**：TUI 设置页新增「专家」「Skills」「Hooks」三个独立分页，Ctrl+S 一起保存。
+- [x] **/swarm 蜂群**（参考 dsh 任务板与 Antigravity 的 Agent Manager：领取任务，而不是“主等子跑完”）：
+  - 任务板 `agent/board.py`：任务有 revision（CAS）、attempt、`blocked_by` 依赖、写入范围提示、
+    状态 pending → in_progress → in_review → completed / cancelled；共享消息板支持 `@worker`。
+  - 常驻 worker：宿主循环“领取下一个就绪任务 → 跑 → 提交结果”，空闲时挂在板的变更条件上休眠
+    （零 token），有新任务或被 @ 时唤醒；worker 出错由宿主自动释放任务（attempt+1）给别人重领。
+  - 协调者 = 主 agent 加上 `task_create / task_update / board_post / swarm_spawn / swarm_wait /
+    swarm_merge` 等工具：拆任务、按需增减 worker、看板上的进展与讨论、最后合并。
+  - 验收：`verifier` 领取 in_review 的任务，`task_review` 通过或打回。
+  - 隔离：可写 worker 各自一个 git worktree，每个任务一次提交，`swarm_merge` 用 `git apply --3way`
+    应用回主工作区；任务板落盘到会话目录 `swarm/<时间>.jsonl`，可回放。
+  - 用法：`/swarm [-n 4] <目标>`。
 
 ## 3. 实施顺序
 

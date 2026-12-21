@@ -139,7 +139,7 @@
 模型选择见 [docs/decisions/0015-subagent-model-selection.md](docs/decisions/0015-subagent-model-selection.md)，
 调研见 [docs/research/subagents-and-task-board.md](docs/research/subagents-and-task-board.md)。
 
-### M2.9 对照成熟 harness 补齐（进行中）
+### M2.9 对照成熟 harness 补齐（已完成）
 
 计划与验收见 [docs/designs/0006-harness-gaps.md](docs/designs/0006-harness-gaps.md)。
 
@@ -158,9 +158,18 @@
 - [x] 评测 `evals/`：12 条固定任务，`uv run python evals/run.py [--dry-run | --compare a.json b.json]`
 - [x] 确定性能力：`calculate` 计算器（精确整数/分数/日期时间）；环境信息含日期、星期、本地时间；
   系统提示词在 TUI 新会话开头折叠显示，`/prompt` 随时查看
-- [ ] 确定性能力（续）：编辑后语法检查、命令输出精简 + 留底回读、`/goal --check`、项目指纹、
-  只读工具并发、重复读去重、`/stats` 效率报告（见计划 H10）
-- [ ] 审批记忆、基于 git 的检查点 `/rewind` 与 worktree 并行子代理、回合中插话、hooks、skills、评测
+- [x] 确定性能力（续）：编辑后语法检查、命令输出精简 + 留底回读（`result_read` / `result_search`）、
+  `/goal <条件> --check "<命令>"`（退出码 0 才算达成）、项目指纹、只读工具并发、重复读去重、
+  `/stats` 效率报告（缓存命中率、前缀哈希）
+- [x] 审批“始终允许”（`/permission forget` 撤销）、基于 git 的检查点 `/checkpoints` `/rewind` `/history`、
+  worktree 隔离的并行子代理、回合中插话（运行中直接输入）
+- [x] 后台命令：`run_command(background=true)` + `command_output` / `command_kill`，`/jobs` 查看
+- [x] C/C++：`lsp_hover`（宏展开）、`lsp_rename`（预览 / 应用）
+- [x] 音视频：内置插件 `media`（`media_probe` / `media_frames`），`calculate` 的时间戳/timebase 换算，ffmpeg skill
+- [x] 专家子代理（`av-expert` / `cpp-expert` / `explorer` / `reviewer` / `verifier`，可自定义）、
+  skills（`/<skill 名>` 直接调用）、hooks；TUI 设置页「专家」「Skills」「Hooks」分页
+- [x] `/swarm [-n 4] <目标>` 蜂群：共享任务板 + 常驻 worker 领取任务（空闲零 token、@ 唤醒、
+  失败自动释放重领）+ verifier 验收 + worktree 隔离与合并
 
 ### M3 扩展
 
@@ -171,8 +180,8 @@
   工具策略与系统提示词；内置 + entry point（`xsgent.plugins`）发现；`/plugins`；内置 OpenViking 插件
   （设计见 [docs/designs/0005-extensions-and-plugins.md](docs/designs/0005-extensions-and-plugins.md)）
 - [ ] 扩展 E2–E4：声明式 `plugin.toml`、`xsgent plugins` 子命令、钩子（自动召回/写入记忆）、插件斜杠命令与 skill
-- [ ] 10～20 条固定任务的评测脚本，改动前后可对比
-- [ ] 可选：自定义 skill 机制（按需加载的说明文件）
+- [x] 10～20 条固定任务的评测脚本，改动前后可对比（`evals/`）
+- [x] 自定义 skill 机制（按需加载的说明文件，见 M2.9）
 
 **验收：** 评测脚本输出通过率与平均 Token，不必每次手工判断有没有变差。
 

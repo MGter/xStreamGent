@@ -41,9 +41,7 @@ def test_prompt_mentions_never_approval_policy() -> None:
 
 def test_prompt_uses_custom_names() -> None:
     """基础提示词里使用会话的助手和用户名。"""
-    prompt = build_system_prompt(
-        PermissionState(), agent_name="xSgent", user_name="用户A"
-    )
+    prompt = build_system_prompt(PermissionState(), agent_name="xSgent", user_name="用户A")
     assert prompt.startswith("You are xSgent")
     assert "用户A" in prompt
 

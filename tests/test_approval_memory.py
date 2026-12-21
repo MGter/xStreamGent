@@ -31,9 +31,7 @@ def test_rule_for() -> None:
         "run_command:git push"
     )
     assert (
-        approval_rule_for(
-            "run_command", '{"command": "git push"}', SandboxMode.DANGER_FULL_ACCESS
-        )
+        approval_rule_for("run_command", '{"command": "git push"}', SandboxMode.DANGER_FULL_ACCESS)
         == "run_command@danger-full-access:git push"
     )
     assert approval_rule_for("run_command", '{"command": "a | b"}', None) is None

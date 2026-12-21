@@ -308,6 +308,52 @@ class LspClient:
         params["context"] = {"includeDeclaration": include_declaration}
         return _locations(await self.request("textDocument/references", params))
 
+    async def hover(self, path: Path, line: int, character: int) -> str:
+        """悬停信息：类型、文档，宏会给出展开结果（clangd）。"""
+        result = await self.request("textDocument/hover", self._position(path, line, character))
+        if not isinstance(result, dict):
+            return ""
+        contents = result.get("contents")
+        if isinstance(contents, dict):
+            return str(contents.get("value", ""))
+        if isinstance(contents, list):
+            return "\n".join(
+                str(item.get("value", "")) if isinstance(item, dict) else str(item)
+                for item in contents
+            )
+        return str(contents or "")
+
+    async def rename(
+        self, path: Path, line: int, character: int, new_name: str
+    ) -> dict[Path, list[tuple[int, int, int, int, str]]]:
+        """语义改名：返回 {文件: [(起行, 起列, 止行, 止列, 新文本)]}（UTF-16 列）。"""
+        params = self._position(path, line, character)
+        params["newName"] = new_name
+        result = await self.request("textDocument/rename", params)
+        edits: dict[Path, list[tuple[int, int, int, int, str]]] = {}
+
+        def add(uri: str, items: Any) -> None:
+            for item in items or []:
+                rng = item.get("range", {}) if isinstance(item, dict) else {}
+                start, end = rng.get("start", {}), rng.get("end", {})
+                edits.setdefault(uri_to_path(uri), []).append(
+                    (
+                        int(start.get("line", 0)),
+                        int(start.get("character", 0)),
+                        int(end.get("line", 0)),
+                        int(end.get("character", 0)),
+                        str(item.get("newText", "")),
+                    )
+                )
+
+        if isinstance(result, dict):
+            for uri, items in (result.get("changes") or {}).items():
+                add(uri, items)
+            for change in result.get("documentChanges") or []:
+                if isinstance(change, dict) and "textDocument" in change:
+                    add(change["textDocument"].get("uri", ""), change.get("edits"))
+        return edits
+
     async def workspace_symbol(self, query: str) -> list[tuple[str, Location]]:
         result = await self.request("workspace/symbol", {"query": query})
         found: list[tuple[str, Location]] = []

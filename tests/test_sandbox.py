@@ -98,18 +98,9 @@ def test_classify_failure_prefers_runner_failure_over_denial() -> None:
         classify_failure(confined, 125, "runner boom: permission denied")
         is ConfinedFailure.RUNNER_FAILURE
     )
-    assert (
-        classify_failure(confined, 125, "permission denied")
-        is ConfinedFailure.DENIED
-    )
-    assert (
-        classify_failure(confined, 2, "ordinary failure")
-        is ConfinedFailure.COMMAND_FAILED
-    )
-    assert (
-        classify_failure(confined, 0, "runner boom")
-        is ConfinedFailure.COMMAND_FAILED
-    )
+    assert classify_failure(confined, 125, "permission denied") is ConfinedFailure.DENIED
+    assert classify_failure(confined, 2, "ordinary failure") is ConfinedFailure.COMMAND_FAILED
+    assert classify_failure(confined, 0, "runner boom") is ConfinedFailure.COMMAND_FAILED
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="沙箱探测仅在 Linux 上启用")
@@ -173,9 +164,7 @@ def test_bwrap_confine_builds_mounts(tmp_path: Path) -> None:
     """bwrap profile：只读挂载宿主树，workspace-write 额外挂 tmpfs 和可写根。"""
     provider = BwrapProvider()
     argv = ["bash", "-c", "echo hi"]
-    read_only = provider.confine(
-        argv, _policy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path)
-    )
+    read_only = provider.confine(argv, _policy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path))
     assert read_only.argv[:3] == ["bwrap", "--ro-bind", "/"]
     assert "--tmpfs" not in read_only.argv
     assert read_only.argv[-3:] == argv
@@ -201,9 +190,7 @@ class _FakeProvider:
         self.runner_rules = runner_rules
         self.seen: list[tuple[list[str], SandboxExecutionPolicy]] = []
 
-    def confine(
-        self, argv: list[str], policy: SandboxExecutionPolicy
-    ) -> ConfinedArgv:
+    def confine(self, argv: list[str], policy: SandboxExecutionPolicy) -> ConfinedArgv:
         self.seen.append((list(argv), policy))
         return ConfinedArgv(
             argv=self.argv,
@@ -230,9 +217,7 @@ async def test_fake_provider_hit_is_reported_as_denied(tmp_path: Path) -> None:
 
 async def test_fake_provider_runner_failure_is_distinct(tmp_path: Path) -> None:
     """runner 失败不会被误报成沙箱拒绝。"""
-    rule = RunnerFailureRule(
-        fatal_signatures=("runner boom",), allowed_exit_codes=(125,)
-    )
+    rule = RunnerFailureRule(fatal_signatures=("runner boom",), allowed_exit_codes=(125,))
     boom = "import sys; sys.stderr.write('runner boom: permission denied\\n'); sys.exit(125)"
     provider = _FakeProvider([sys.executable, "-c", boom], runner_rules=(rule,))
     registry = build_default_registry(tmp_path, provider=provider)
@@ -249,9 +234,7 @@ def test_landlock_available() -> None:
 
 
 landlock_abi = probe_landlock()
-requires_landlock = pytest.mark.skipif(
-    landlock_abi is None, reason="本机没有可用的 Landlock"
-)
+requires_landlock = pytest.mark.skipif(landlock_abi is None, reason="本机没有可用的 Landlock")
 
 
 @requires_landlock
@@ -265,9 +248,7 @@ async def test_landlock_workspace_write_and_outside_denial(tmp_path: Path) -> No
     outside = Path.home() / f".xsgent-sandbox-outside-{uuid.uuid4().hex}.txt"
     provider = LandlockProvider(landlock_abi)
     registry = build_default_registry(workspace, provider=provider)
-    policy = _policy(
-        mode=SandboxMode.WORKSPACE_WRITE, workspace_root=workspace
-    )
+    policy = _policy(mode=SandboxMode.WORKSPACE_WRITE, workspace_root=workspace)
 
     result = await registry.execute(
         "run_command",
@@ -318,14 +299,8 @@ async def test_landlock_timeout_kills_process_group(tmp_path: Path) -> None:
     """沙箱包装后的超时命令仍会被整组杀掉。"""
     assert landlock_abi is not None
     provider = LandlockProvider(landlock_abi)
-    registry = build_default_registry(
-        tmp_path, command_timeout=0.2, provider=provider
-    )
-    policy = _policy(
-        mode=SandboxMode.WORKSPACE_WRITE, workspace_root=tmp_path
-    )
+    registry = build_default_registry(tmp_path, command_timeout=0.2, provider=provider)
+    policy = _policy(mode=SandboxMode.WORKSPACE_WRITE, workspace_root=tmp_path)
 
     with pytest.raises(ToolError, match="超时"):
-        await registry.execute(
-            "run_command", json.dumps({"command": "sleep 5"}), policy=policy
-        )
+        await registry.execute("run_command", json.dumps({"command": "sleep 5"}), policy=policy)

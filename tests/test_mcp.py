@@ -168,9 +168,7 @@ def manager_factory(tmp_path: Path) -> Iterator[Any]:
         manager.close()
 
 
-async def test_manager_connects_lists_and_calls_tools(
-    tmp_path: Path, manager_factory: Any
-) -> None:
+async def test_manager_connects_lists_and_calls_tools(tmp_path: Path, manager_factory: Any) -> None:
     manager: McpManager = manager_factory(_echo_config())
     assert await manager.start() == []
     (status,) = manager.statuses()

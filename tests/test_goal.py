@@ -400,9 +400,7 @@ async def test_agent_continues_after_not_met_and_then_completes(tmp_path: Path) 
     assert "user-provided data" in continuation["content"]
     # 续跑消息持久化在会话历史里
     contents = [
-        message.get("content")
-        for message in session.messages
-        if message.get("role") == "user"
+        message.get("content") for message in session.messages if message.get("role") == "user"
     ]
     assert any(
         isinstance(content, str) and "Continue working toward the active goal" in content
@@ -881,9 +879,7 @@ def test_chat_goal_resume_from_disk_continues_after_message(
     lines = iter(["继续", "/exit"])
     monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
-    result = CliRunner().invoke(
-        cli.main, ["chat", "--cwd", str(tmp_path), "--session", session_id]
-    )
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path), "--session", session_id])
 
     assert result.exit_code == 0, result.output
     # 启动时没有自动跑评估
@@ -948,3 +944,38 @@ def test_judge_model_uses_separate_llm_client(monkeypatch: Any, tmp_path: Path) 
     reloaded = store.load(session.id)
     assert reloaded.goal is not None
     assert reloaded.goal.status is GoalStatus.COMPLETE
+
+
+async def test_goal_check_command_decides_without_judge(tmp_path: Path) -> None:
+    """H10.3：/goal --check：检查命令退出码决定达成与否，不调用评估模型。"""
+    from xsgent.agent.goal import split_check_option
+
+    assert split_check_option("测试全过 --check 'pytest -q'") == ("测试全过", "pytest -q")
+    assert split_check_option("只有条件") == ("只有条件", None)
+
+    session = Session(
+        id="goal-check",
+        created_at="2026-12-21T00:00:00+08:00",
+        cwd=str(tmp_path),
+        permission=PermissionState(),
+    )
+    session.set_goal("生成 done.flag", check_command="test -f done.flag")
+    session.set_permission("danger-full-access")  # 测试环境没有沙箱后端
+    main = ScriptedLLM(
+        [
+            _turn(tool_calls=[_write_call("w0", "other.txt")]),
+            _turn(text="先写了别的"),
+            _turn(tool_calls=[_write_call("w1", "done.flag")]),
+            _turn(text="好了"),
+        ]
+    )
+    agent = Agent(
+        llm=_llm(main),
+        judge_llm=_llm(ScriptedLLM([])),  # 评估模型不应被调用
+        registry=build_default_registry(tmp_path),
+        approval_service=_no_approval(session),
+    )
+    assert await agent.run(session, "开始") == "好了"
+    goal = session.goal
+    assert goal is not None and goal.status.value == "complete"
+    assert goal.rounds == 2 and "通过" in (goal.last_reason or "")

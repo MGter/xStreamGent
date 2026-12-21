@@ -49,6 +49,8 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "calculate",
         "result_read",
         "result_search",
+        "command_output",
+        "command_kill",
     }
 
     # read_file 的参数 Schema 里有 path 字段
@@ -123,9 +125,7 @@ async def test_write_file_rejects_outside_path(tmp_path: Path) -> None:
     registry = _registry(workspace)
 
     with pytest.raises(ToolError, match="路径越界"):
-        await registry.execute(
-            "write_file", json.dumps({"path": "../evil.txt", "content": "x"})
-        )
+        await registry.execute("write_file", json.dumps({"path": "../evil.txt", "content": "x"}))
     assert not (tmp_path / "evil.txt").exists()
 
 
@@ -183,17 +183,13 @@ async def test_run_command_returns_exit_code_and_output(tmp_path: Path) -> None:
 
 async def test_run_command_timeout_kills_process(tmp_path: Path) -> None:
     """命令超时后会被终止，并在短时间内返回错误。"""
-    registry = build_default_registry(
-        tmp_path, command_timeout=0.2, confine_to_root=False
-    )
+    registry = build_default_registry(tmp_path, command_timeout=0.2, confine_to_root=False)
 
     start = time.monotonic()
     with pytest.raises(ToolError, match="超时"):
         await registry.execute(
             "run_command",
-            json.dumps(
-                {"command": _shell_command("ping -n 6 127.0.0.1 >nul", "sleep 5")}
-            ),
+            json.dumps({"command": _shell_command("ping -n 6 127.0.0.1 >nul", "sleep 5")}),
         )
     elapsed = time.monotonic() - start
 
@@ -243,9 +239,7 @@ async def test_read_file_output_is_truncated(tmp_path: Path, monkeypatch: Any) -
 async def test_write_file_read_only_returns_sandbox_marker(tmp_path: Path) -> None:
     """read-only 下文件工具写入被拒，并带上统一标记和升权提示。"""
     registry = _registry(tmp_path)
-    policy = SandboxExecutionPolicy(
-        mode=SandboxMode.READ_ONLY, workspace_root=tmp_path
-    )
+    policy = SandboxExecutionPolicy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path)
 
     with pytest.raises(ToolError, match="file-write denied under read-only mode"):
         await registry.execute(

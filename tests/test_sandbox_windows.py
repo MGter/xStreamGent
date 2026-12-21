@@ -66,9 +66,7 @@ def _policy(
 
 def _has_low_label(path: Path) -> bool:
     """检查文件是否还带着 Low 完整性标签（英文或中文系统输出）。"""
-    completed = subprocess.run(
-        ["icacls", str(path)], capture_output=True, check=False
-    )
+    completed = subprocess.run(["icacls", str(path)], capture_output=True, check=False)
     text = completed.stdout.decode("mbcs", "replace")
     return "Low Mandatory Level" in text or "低强制级别" in text
 
@@ -98,9 +96,7 @@ def test_provider_confines_and_danger_passthrough(win_workspace: tuple[Path, Pat
     assert "--mode" in confined.argv and "workspace-write" in confined.argv
     assert confined.argv[-len(argv) :] == argv
 
-    danger = provider.confine(
-        argv, _policy(workspace, mode=SandboxMode.DANGER_FULL_ACCESS)
-    )
+    danger = provider.confine(argv, _policy(workspace, mode=SandboxMode.DANGER_FULL_ACCESS))
     assert danger.argv == argv
     assert danger.enforcement == "none"
 
@@ -109,9 +105,7 @@ def test_provider_rejects_missing_workspace(tmp_path: Path) -> None:
     """工作区不存在时在启动前就报不可用，而不是静默放行。"""
     provider = WindowsRestrictedTokenProvider()
     with pytest.raises(SandboxUnavailable, match="工作区不存在"):
-        provider.confine(
-            ["cmd.exe", "/c", "echo hi"], _policy(tmp_path / "missing")
-        )
+        provider.confine(["cmd.exe", "/c", "echo hi"], _policy(tmp_path / "missing"))
 
 
 async def test_workspace_write_allows_inside_and_blocks_outside(
@@ -122,9 +116,7 @@ async def test_workspace_write_allows_inside_and_blocks_outside(
     (workspace / "existing.txt").write_text("old", encoding="utf-8")
     outside = base / "outside.txt"
     outside.write_text("out", encoding="utf-8")
-    registry = build_default_registry(
-        workspace, provider=WindowsRestrictedTokenProvider()
-    )
+    registry = build_default_registry(workspace, provider=WindowsRestrictedTokenProvider())
 
     created = await registry.execute(
         "run_command", json.dumps({"command": "echo inside>inside.txt & type inside.txt"})
@@ -142,15 +134,11 @@ async def test_workspace_write_allows_inside_and_blocks_outside(
     assert (workspace / "existing.txt").read_text(encoding="utf-8").strip() == "new"
 
     with pytest.raises(ToolError, match="command-write-denied under workspace-write"):
-        await registry.execute(
-            "run_command", json.dumps({"command": f'echo bad>"{outside}"'})
-        )
+        await registry.execute("run_command", json.dumps({"command": f'echo bad>"{outside}"'}))
     assert outside.read_text(encoding="utf-8") == "out"
 
     # cmd 的 del 拒绝时退出码仍是 0，但文件必须还在且输出里有拒绝提示
-    deleted = await registry.execute(
-        "run_command", json.dumps({"command": f'del "{outside}"'})
-    )
+    deleted = await registry.execute("run_command", json.dumps({"command": f'del "{outside}"'}))
     assert outside.exists()
     assert outside.read_text(encoding="utf-8") == "out"
     assert ("拒绝访问" in deleted) or ("access is denied" in deleted.casefold())
@@ -166,14 +154,10 @@ async def test_read_only_runs_command_but_blocks_writes(
     base, workspace = win_workspace
     outside = base / "outside.txt"
     outside.write_text("out", encoding="utf-8")
-    registry = build_default_registry(
-        workspace, provider=WindowsRestrictedTokenProvider()
-    )
+    registry = build_default_registry(workspace, provider=WindowsRestrictedTokenProvider())
     policy = _policy(workspace, mode=SandboxMode.READ_ONLY)
 
-    ok = await registry.execute(
-        "run_command", json.dumps({"command": "echo ok"}), policy=policy
-    )
+    ok = await registry.execute("run_command", json.dumps({"command": "echo ok"}), policy=policy)
     assert ok.startswith("退出码：0")
     assert "ok" in ok
 
@@ -199,9 +183,7 @@ async def test_additional_writable_root_is_allowed(
     base, workspace = win_workspace
     extra = base / "extra"
     extra.mkdir()
-    registry = build_default_registry(
-        workspace, provider=WindowsRestrictedTokenProvider()
-    )
+    registry = build_default_registry(workspace, provider=WindowsRestrictedTokenProvider())
     policy = _policy(workspace, additional_writable_roots=(extra,))
 
     result = await registry.execute(
@@ -218,13 +200,9 @@ async def test_private_temp_dir_is_writable_and_cleaned(
 ) -> None:
     """子进程看到私有 TMP/TEMP，可写且命令结束后目录被清理。"""
     _, workspace = win_workspace
-    registry = build_default_registry(
-        workspace, provider=WindowsRestrictedTokenProvider()
-    )
+    registry = build_default_registry(workspace, provider=WindowsRestrictedTokenProvider())
 
-    result = await registry.execute(
-        "run_command", json.dumps({"command": "echo %TEMP%"})
-    )
+    result = await registry.execute("run_command", json.dumps({"command": "echo %TEMP%"}))
     match = re.search(r"([A-Za-z]:\\[^\r\n]*xsgent-sbx-[^\r\n]+)", result)
     assert match is not None, result
     temp_path = Path(match.group(1).strip())
@@ -249,9 +227,7 @@ async def test_timeout_terminates_tree_via_helper(
 
     start = time.monotonic()
     with pytest.raises(ToolError, match="超时"):
-        await registry.execute(
-            "run_command", json.dumps({"command": "ping -n 6 127.0.0.1 >nul"})
-        )
+        await registry.execute("run_command", json.dumps({"command": "ping -n 6 127.0.0.1 >nul"}))
     assert time.monotonic() - start < 3
     # helper 被强杀后父进程要把 Low 标签恢复回去
     assert not _has_low_label(workspace / "existing.txt")

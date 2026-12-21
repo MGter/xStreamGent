@@ -6,6 +6,7 @@ import asyncio  # 同一轮的多个一次性子代理并发执行
 import contextlib  # 蜂群收尾时忽略记录失败
 import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
+import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
 from collections.abc import Callable, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
@@ -622,12 +623,15 @@ class Agent:
 
             self._emit_status(StatusPhase.EVALUATING, "")
             try:
-                evaluation = await evaluate_goal(
-                    self._judge_llm,
-                    session,
-                    goal,
-                    max_context_tokens=self._max_context_tokens,
-                )
+                if goal.check_command:
+                    evaluation = await self._check_goal(session, goal.check_command)
+                else:
+                    evaluation = await evaluate_goal(
+                        self._judge_llm,
+                        session,
+                        goal,
+                        max_context_tokens=self._max_context_tokens,
+                    )
             except GoalEvaluationError as exc:
                 self._on_notice(f"目标评估失败：{exc}；停止自动续跑，目标保持 active。")
                 return text
@@ -828,6 +832,32 @@ class Agent:
             )
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
+
+    async def _check_goal(self, session: Session, command: str) -> Any:
+        """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 = 达成。"""
+        from xsgent.agent.goal import GoalEvaluation
+
+        policy = SandboxExecutionPolicy(
+            mode=session.permission.sandbox,
+            workspace_root=self._registry.root,
+            session_id=session.id,
+        )
+        self._on_notice(f"运行验收命令：{command}")
+        try:
+            output = await self._registry.execute(
+                "run_command", json.dumps({"command": command}), policy=policy
+            )
+        except ToolError as exc:
+            output = f"错误：{exc}"
+        match = re.search(r"退出码：(-?\d+)", output)
+        code = int(match.group(1)) if match else None
+        if code == 0:
+            return GoalEvaluation(Verdict.MET, f"验收命令 `{command}` 通过（退出码 0）")
+        tail = output[-1500:]
+        return GoalEvaluation(
+            Verdict.NOT_MET,
+            f"验收命令 `{command}` 未通过（退出码 {code}）。输出末尾：\n{tail}",
+        )
 
     def _expert_prompt(self, spec: ExpertSpec) -> str:
         """专家的角色设定 + 默认 skill 正文，追加到子代理系统提示词。"""

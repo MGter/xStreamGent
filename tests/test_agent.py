@@ -179,6 +179,8 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "calculate",
         "result_read",
         "result_search",
+        "command_output",
+        "command_kill",
         "todo_write",
         "subagent",
     ]

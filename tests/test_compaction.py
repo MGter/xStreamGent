@@ -110,10 +110,7 @@ def _append_basic(session: Session) -> None:
 
 def _events(session: Session) -> list[dict[str, Any]]:
     assert session.path is not None
-    return [
-        json.loads(line)
-        for line in session.path.read_text(encoding="utf-8").splitlines()
-    ]
+    return [json.loads(line) for line in session.path.read_text(encoding="utf-8").splitlines()]
 
 
 async def test_manual_compaction_replaces_history_and_persists_checkpoint(
@@ -212,9 +209,7 @@ async def test_compaction_prompt_includes_tool_results_and_instruction(
     session = _store_session(tmp_path)
     session.append_message(_msg("user", "读一下 README.md"))
     session.append_message(_tool_call_msg("c1"))
-    session.append_message(
-        _msg("tool", "README 内容：项目约定", tool_call_id="c1")
-    )
+    session.append_message(_msg("tool", "README 内容：项目约定", tool_call_id="c1"))
     session.append_message(_msg("assistant", "README 说要测试。"))
     fake = FakeSummaryLLM("总结完成")
 
@@ -248,12 +243,7 @@ async def test_compaction_without_history_is_noop(tmp_path: Path) -> None:
     """空历史或只剩检查点时不调用模型。"""
     session = _store_session(tmp_path)
     fake = FakeSummaryLLM()
-    assert (
-        await compact_session(
-            _llm(fake), session, max_context_tokens=1000, force=True
-        )
-        is None
-    )
+    assert await compact_session(_llm(fake), session, max_context_tokens=1000, force=True) is None
     assert fake.requests == []
 
     _append_basic(session)
@@ -261,18 +251,8 @@ async def test_compaction_without_history_is_noop(tmp_path: Path) -> None:
         _llm(FakeSummaryLLM("摘要")), session, max_context_tokens=1000, force=True
     )
     fake2 = FakeSummaryLLM("再来一次")
-    assert (
-        await compact_session(
-            _llm(fake2), session, max_context_tokens=1000, force=False
-        )
-        is None
-    )
-    assert (
-        await compact_session(
-            _llm(fake2), session, max_context_tokens=1000, force=True
-        )
-        is None
-    )
+    assert await compact_session(_llm(fake2), session, max_context_tokens=1000, force=False) is None
+    assert await compact_session(_llm(fake2), session, max_context_tokens=1000, force=True) is None
     assert fake2.requests == []
 
 
@@ -450,15 +430,11 @@ def test_decreasing_compaction_boundary_raises(tmp_path: Path) -> None:
     assert session.path is not None
     with session.path.open("a", encoding="utf-8") as fh:
         fh.write(
-            json.dumps(
-                {"type": "compaction", "summary": "a", "boundary": 2, "trigger": "manual"}
-            )
+            json.dumps({"type": "compaction", "summary": "a", "boundary": 2, "trigger": "manual"})
             + "\n"
         )
         fh.write(
-            json.dumps(
-                {"type": "compaction", "summary": "b", "boundary": 1, "trigger": "manual"}
-            )
+            json.dumps({"type": "compaction", "summary": "b", "boundary": 1, "trigger": "manual"})
             + "\n"
         )
     with pytest.raises(SessionError, match="边界不合法"):
@@ -490,9 +466,7 @@ def test_needs_auto_compaction_threshold() -> None:
 
 def test_fallback_title_skips_checkpoint_message() -> None:
     """自动标题兜底不会把压缩检查点当成首个用户问题。"""
-    session = Session(
-        id="t", created_at="2026-12-21T00:00:00+08:00", cwd="/tmp"
-    )
+    session = Session(id="t", created_at="2026-12-21T00:00:00+08:00", cwd="/tmp")
     session.append_message(checkpoint_message("旧摘要"))
     session.append_message(_msg("user", "真实用户问题"))
     assert fallback_title(session) == "真实用户问题"
@@ -527,9 +501,7 @@ class AgentScriptedLLM:
             yield event
 
 
-def _basic_turn(
-    text: str, usage: TokenUsage | None = None
-) -> list[StreamEvent]:
+def _basic_turn(text: str, usage: TokenUsage | None = None) -> list[StreamEvent]:
     return [
         TextDelta(text),
         TurnComplete(AssistantTurn(content=text), usage=usage),
@@ -639,9 +611,7 @@ class CliFakeLLM:
         pass
 
 
-def test_cli_compact_command_and_help(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_cli_compact_command_and_help(monkeypatch: Any, tmp_path: Path) -> None:
     """/compact 在聊天里压缩历史，输出提示；/session 展示压缩信息。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: True)
@@ -655,9 +625,7 @@ def test_cli_compact_command_and_help(
     lines = iter(["/help", "/session", "/compact 保留登录决策", "/session", "/exit"])
     monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
-    result = CliRunner().invoke(
-        cli.main, ["chat", "--cwd", str(tmp_path), "--session", session.id]
-    )
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path), "--session", session.id])
 
     assert result.exit_code == 0, result.output
     assert "/compact [关注点]" in result.output

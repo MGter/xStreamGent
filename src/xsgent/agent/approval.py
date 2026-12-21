@@ -53,8 +53,27 @@ def is_allowed(outcome: ApprovalOutcome) -> bool:
 
 # 命令前缀取到第几个词：git status / cmake --build 这类常见“程序 + 子命令”
 _SUBCOMMAND_PROGRAMS = {
-    "git", "cargo", "npm", "pnpm", "yarn", "uv", "pip", "docker", "kubectl", "go", "make",
-    "cmake", "ctest", "meson", "ninja", "python", "python3", "pytest", "apt", "brew", "systemctl",
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "uv",
+    "pip",
+    "docker",
+    "kubectl",
+    "go",
+    "make",
+    "cmake",
+    "ctest",
+    "meson",
+    "ninja",
+    "python",
+    "python3",
+    "pytest",
+    "apt",
+    "brew",
+    "systemctl",
 }
 
 

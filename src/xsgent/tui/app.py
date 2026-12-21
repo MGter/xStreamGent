@@ -41,11 +41,13 @@ from xsgent.agent.sandbox_linux import SandboxProvider
 from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
 from xsgent.agent.tools import build_default_registry
 from xsgent.cli import (
+    SLASH_COMMANDS,
     _handle_goal_command,
     _handle_slash_command,
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
+    skill_command,
     swarm_command,
     system_prompt_preview,
 )
@@ -1847,6 +1849,11 @@ class XsgentApp(App[None]):
             self.refresh_status()
             if question is not None:
                 await self._execute_turn(view, question)
+            return True
+        if name not in SLASH_COMMANDS and (
+            skill_question := skill_command(name, argument, view.root)
+        ):
+            await self._execute_turn(view, skill_question)
             return True
         if name == "/swarm":
             parsed = swarm_command(argument, view.session, view.renderer)

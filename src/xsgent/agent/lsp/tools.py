@@ -54,6 +54,11 @@ class LspPositionArgs(BaseModel):
     )
 
 
+class LspRenameArgs(LspPositionArgs):
+    new_name: str = Field(description="新名字")
+    apply: bool = Field(default=False, description="false 只预览改动范围；true 写入文件")
+
+
 class LspReferencesArgs(LspPositionArgs):
     """查找一个符号在整个工程里的所有引用。"""
 
@@ -232,6 +237,87 @@ class LspTools:
             body = "没有找到引用（clangd 后台索引可能还没建完，稍后可以再试一次）。"
         return truncate_output(body + (f"\n\n{note}" if note else ""))
 
+    async def _with_client(
+        self,
+        args: LspPositionArgs,
+        context: ToolContext,
+        call: Callable[[LspClient, Path, int, int], Awaitable[object]],
+    ) -> tuple[object, str]:
+        """在打开该文件的 clangd 上执行任意请求（hover / rename）。"""
+        path = context.resolve_path(args.path)
+        if not path.is_file():
+            raise ToolError(f"文件不存在：{args.path}")
+        language_id = _language_id(path)
+        row, col = _resolve_position(args, path)
+        root = context.root
+        note = "" if find_compile_commands(root) is not None else COMPILE_COMMANDS_HINT
+
+        async def action(client: LspClient) -> object:
+            await client.sync_document(path, language_id)
+            return await call(client, path, row, col)
+
+        try:
+            result = await self.manager.with_client(self.command_factory(root), root, action)
+        except LspError as exc:
+            raise ToolError(f"clangd 查询失败：{exc}") from exc
+        return result, note
+
+    async def hover(self, args: LspPositionArgs, context: ToolContext) -> str:
+        result, note = await self._with_client(args, context, lambda c, p, r, k: c.hover(p, r, k))
+        text = str(result).strip() or "没有悬停信息（位置可能不在标识符上）。"
+        return truncate_output(text + (f"\n\n{note}" if note else ""))
+
+    async def rename(self, args: LspRenameArgs, context: ToolContext) -> str:
+        from xsgent.agent.permissions import SandboxMode
+
+        result, note = await self._with_client(
+            args, context, lambda c, p, r, k: c.rename(p, r, k, args.new_name)
+        )
+        edits = result if isinstance(result, dict) else {}
+        if not edits:
+            return "clangd 没有给出改名结果（位置不在可改名的符号上，或符号来自系统头文件）。" + (
+                f"\n\n{note}" if note else ""
+            )
+        root = context.root
+        outside = [path for path in edits if not path.resolve().is_relative_to(root)]
+        if outside:
+            raise ToolError(
+                "改名会改到工作区之外的文件，已拒绝：" + ", ".join(str(p) for p in outside[:5])
+            )
+        summary = [
+            f"  {path.relative_to(root).as_posix()}：{len(items)} 处"
+            for path, items in sorted(edits.items())
+        ]
+        total = sum(len(items) for items in edits.values())
+        header = f"改名为 {args.new_name}：{len(edits)} 个文件 {total} 处\n" + "\n".join(summary)
+        if not args.apply:
+            return header + "\n（预览；确认后用 apply=true 应用）" + (f"\n\n{note}" if note else "")
+        if context.effective_policy.mode is SandboxMode.READ_ONLY:
+            raise ToolError("只读模式下不能应用改名")
+        for path, items in edits.items():
+            _apply_text_edits(path, items)
+            context.record_file(path)
+        return header + "\n已应用。建议随后编译确认。"
+
+
+def _apply_text_edits(path: Path, edits: list[tuple[int, int, int, int, str]]) -> None:
+    """按 LSP TextEdit（UTF-16 列）改写文件；从后往前应用避免位置漂移。"""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+
+    def index(row: int, col16: int) -> int:
+        if row >= len(lines):
+            return len(text)
+        return offsets[row] + char_column(lines[row], col16)
+
+    for start_row, start_col, end_row, end_col, new_text in sorted(edits, reverse=True):
+        start, end = index(start_row, start_col), index(end_row, end_col)
+        text = text[:start] + new_text + text[end:]
+    path.write_text(text, encoding="utf-8")
+
 
 def _unique(locations: list[Location]) -> list[Location]:
     seen: set[tuple[Path, int, int]] = set()
@@ -293,6 +379,30 @@ def register_lsp_tools(
             args_model=LspReferencesArgs,
             handler=tools.references,
             read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="lsp_hover",
+            description=(
+                "C/C++ 悬停信息（clangd）：类型、签名、文档；对宏给出展开后的结果。"
+                + position_help
+                + "只读。"
+            ),
+            args_model=LspPositionArgs,
+            handler=tools.hover,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="lsp_rename",
+            description=(
+                "C/C++ 语义改名（clangd）：跨文件改名一个符号，不误伤注释/字符串/同名符号。"
+                "默认只预览，apply=true 才写入。" + position_help
+            ),
+            args_model=LspRenameArgs,
+            handler=tools.rename,
         )
     )
     return True
