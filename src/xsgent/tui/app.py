@@ -46,6 +46,7 @@ from xsgent.cli import (
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
+    swarm_command,
     system_prompt_preview,
 )
 from xsgent.config import Settings, model_display
@@ -924,6 +925,7 @@ class XsgentApp(App[None]):
                     self._session.model,
                     self._keys,
                     title=self.key_label("settings"),
+                    root=self._root,
                 ),
                 self._apply_settings,
             )
@@ -1775,7 +1777,9 @@ class XsgentApp(App[None]):
 
     # ---- 回合与命令 -------------------------------------------------------
 
-    async def _execute_turn(self, view: SessionView, question: str) -> None:
+    async def _execute_turn(
+        self, view: SessionView, question: str, *, swarm_workers: int | None = None
+    ) -> None:
         """在 view 的会话里跑一个 Agent 回合（渲染到它自己的对话区）。"""
         renderer = view.renderer
         renderer.user(question)
@@ -1794,6 +1798,7 @@ class XsgentApp(App[None]):
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
+                **({"swarm_workers": swarm_workers} if swarm_workers else {}),
             )
         except LLMError as exc:
             view.state = "failed"
@@ -1842,6 +1847,12 @@ class XsgentApp(App[None]):
             self.refresh_status()
             if question is not None:
                 await self._execute_turn(view, question)
+            return True
+        if name == "/swarm":
+            parsed = swarm_command(argument, view.session, view.renderer)
+            if parsed is not None:
+                goal, workers = parsed
+                await self._execute_turn(view, goal, swarm_workers=workers)
             return True
         session, keep_going = await _handle_slash_command(
             text,

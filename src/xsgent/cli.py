@@ -82,6 +82,7 @@ async def _run_agent_turn(
     responders: Sequence[ApprovalResponder] | None = None,
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
+    swarm_workers: int | None = None,
 ) -> str | None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
@@ -150,7 +151,10 @@ async def _run_agent_turn(
     answer: str | None = None
     printer.start_status()  # 开始本轮状态行与计时
     try:
-        answer = await agent.run(session, question)  # 跑完整的多轮循环
+        if swarm_workers is not None:  # /swarm：协调者 + 常驻 worker + 任务板
+            answer = await agent.run_swarm(session, question, max_workers=swarm_workers)
+        else:
+            answer = await agent.run(session, question)  # 跑完整的多轮循环
         completed = True
     finally:
         printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
@@ -709,6 +713,7 @@ SLASH_COMMANDS = (
     "/checkpoints",
     "/rewind",
     "/history",
+    "/swarm",
 )
 
 
@@ -841,6 +846,31 @@ def _print_goal_status(session: Session, renderer: ChatRenderer) -> None:
     )
 
 
+def _swarm_kwargs(workers: int | None) -> dict[str, Any]:
+    """只在 /swarm 时才传 swarm_workers（保持普通回合的调用形状不变）。"""
+    return {"swarm_workers": workers} if workers else {}
+
+
+def swarm_command(
+    argument: str, session: Session, renderer: ChatRenderer
+) -> tuple[str, int] | None:
+    """解析 /swarm；查看类子命令直接输出并返回 None，否则返回 (目标, worker 上限)。"""
+    from xsgent.agent.swarm import parse_swarm_args
+
+    argument = argument.strip()
+    if argument in ("", "board", "status"):
+        runtime = session.swarm
+        if runtime is None:
+            renderer.info(
+                "用法：/swarm [-n 人数] <目标>——当前会话作为协调者拆任务、派常驻 worker "
+                "领取执行、验收员复核；/swarm board 查看最近一次蜂群的任务板。"
+            )
+        else:
+            renderer.info(runtime.status())
+        return None
+    return parse_swarm_args(argument)
+
+
 def _handle_goal_command(
     argument: str,
     *,
@@ -961,6 +991,7 @@ async def _handle_slash_command(
             "命令：/tools 列出工具；/prompt 查看当前系统提示词；/stats 效率统计；"
             "/checkpoints 列出检查点；/rewind <#n> 恢复文件到第 n 回合前；"
             "/history 会话期间的 git 历史；"
+            "/swarm [-n 人数] <目标> 蜂群协作（/swarm board 看任务板）；"
             "/permission [预设|forget <序号|all>] 查看或切换权限、撤销审批记忆；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"
@@ -1267,6 +1298,7 @@ def _chat_loop(
             question: str | None
             if text.startswith("/"):  # 斜杠命令不发给模型
                 name, _, argument = text.partition(" ")
+                swarm_workers = None
                 if name == "/goal":
                     # /goal 设置/恢复时会返回要立即运行的提问文本
                     question = _handle_goal_command(
@@ -1275,6 +1307,9 @@ def _chat_loop(
                         renderer=renderer,
                         max_rounds=settings.goal_max_rounds,
                     )
+                elif name == "/swarm":
+                    parsed = swarm_command(argument, session, renderer)
+                    question, swarm_workers = parsed if parsed is not None else (None, None)
                 else:
                     session, keep_going = asyncio.run(
                         _handle_slash_command(
@@ -1295,6 +1330,7 @@ def _chat_loop(
                     continue
             else:
                 question = text
+                swarm_workers = None
 
             # 一轮对话：每次 asyncio.run 使用新的事件循环和新的 LLM 客户端
             try:
@@ -1305,7 +1341,13 @@ def _chat_loop(
                 )
                 asyncio.run(
                     _run_agent_turn(
-                        settings, question, registry, session, renderer, extensions=extensions
+                        settings,
+                        question,
+                        registry,
+                        session,
+                        renderer,
+                        extensions=extensions,
+                        **_swarm_kwargs(swarm_workers),
                     )
                 )
             except LLMError as exc:  # 模型请求失败：打印错误，聊天继续

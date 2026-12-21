@@ -138,6 +138,8 @@ class Session:
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
+    # 最近一次 /swarm 的运行时（任务板 + 成员），供 /swarm board 查看；只在内存
+    swarm: Any = field(default=None, repr=False, compare=False)
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 子会话元信息：根会话的 parent_id/root_id 为 None、depth=0

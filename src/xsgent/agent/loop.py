@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio  # 同一轮的多个一次性子代理并发执行
+import contextlib  # 蜂群收尾时忽略记录失败
 import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
 import time  # 回合、模型请求与工具的耗时
@@ -456,6 +457,102 @@ class Agent:
         """关闭本 Agent 拥有的额外模型客户端（根会话创建的才会被关闭）。"""
         if self._owns_model_pool and self._model_pool is not None:
             await self._model_pool.aclose()
+
+    async def run_swarm(self, session: Session, goal: str, *, max_workers: int) -> str:
+        """/swarm：本 Agent 作为协调者，带一组常驻 worker 围绕任务板完成目标。"""
+        from xsgent.agent.board import TaskBoard
+        from xsgent.agent.swarm import COORDINATOR_NOTE, SwarmRuntime
+
+        board_path = None
+        if session.path is not None:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            board_path = session.path.with_suffix("") / "swarm" / f"{stamp}.jsonl"
+        board = TaskBoard(board_path)
+        started: list[tuple[str, Session, str | None]] = []
+
+        async def factory(
+            name: str, spec: ExpertSpec | None, registry: ToolRegistry, note: str
+        ) -> tuple[Agent, Session]:
+            label = f"swarm-{name}"
+            child = create_child_session(session, label=label)
+            model = (spec.model if spec is not None else None) or session.model
+            if model is not None:
+                child.set_model(model)
+            llm = self._llm
+            if self._model_pool is not None and model is not None:
+                llm = self._model_pool.client_for(model)
+            session.subagent_sessions[child.id] = child
+            session.record_subagent_started(
+                child_id=child.id,
+                label=label,
+                description=f"蜂群成员 @{name}" + (f"（{spec.title}）" if spec else ""),
+                model=model or self._model,
+            )
+            started.append((label, child, model or self._model))
+            progress = session.subagents[child.id]
+
+            def status(phase: StatusPhase, detail: str) -> None:
+                progress.update(phase=phase, detail=detail)
+                if phase is StatusPhase.AWAITING_APPROVAL:
+                    self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
+
+            notes = [*self._extra_prompt_notes, note]
+            if spec is not None:
+                notes.append(self._expert_prompt(spec))
+            agent = Agent(
+                llm=llm,
+                judge_llm=self._judge_llm,
+                registry=registry,
+                approval_service=self._approval.child(child),
+                max_turns=self._max_turns,
+                max_context_tokens=self._max_context_tokens,
+                compact_keep_tokens=self._compact_keep_tokens,
+                auto_compact=self._auto_compact,
+                subagent_manager=self._subagents,
+                agent_label=label,
+                model=model or self._model,
+                model_pool=self._model_pool,
+                extra_prompt_notes=notes,
+                features=self._features,
+                on_notice=lambda message: self._on_notice(f"[@{name}] {message}"),
+                on_status=status,
+            )
+            return agent, child
+
+        runtime = SwarmRuntime(
+            board=board,
+            registry=self._registry,
+            experts=self._features.experts,
+            factory=factory,
+            max_workers=max_workers,
+            on_notice=self._on_notice,
+        )
+        session.swarm = runtime
+        saved_registry, saved_notes = self._registry, self._extra_prompt_notes
+        self._registry = self._registry.fork(extra=runtime.coordinator_tools())
+        experts = ", ".join(self._features.experts) or "(none configured)"
+        self._extra_prompt_notes = (
+            *saved_notes,
+            COORDINATOR_NOTE
+            + f"\nAvailable expert roles for swarm_spawn: {experts}. "
+            + f"At most {runtime.max_workers} workers.",
+        )
+        try:
+            answer = await self.run(session, f"[/swarm] 目标：{goal}")
+        finally:
+            self._registry, self._extra_prompt_notes = saved_registry, saved_notes
+            leftover = await runtime.close()
+            for label, child, model in started:
+                with contextlib.suppress(Exception):
+                    session.record_subagent_result(
+                        child_id=child.id,
+                        label=label,
+                        description=f"蜂群成员 {label}",
+                        status="completed",
+                        usage=child.usage,
+                        model=model,
+                    )
+        return answer + (f"\n\n{leftover}" if leftover else "")
 
     async def run(self, session: Session, question: str) -> str:
         """运行一个用户任务并记录日志（开始、结束、耗时、失败原因）。"""

@@ -440,9 +440,7 @@ def save_experts(experts: list[ExpertConfig]) -> None:
     names = {config.name for config in experts}
     payload = {
         "experts": [
-            config.model_dump()
-            for config in experts
-            if builtin.get(config.name) != config
+            config.model_dump() for config in experts if builtin.get(config.name) != config
         ],
         "removed_builtin": sorted(set(builtin) - names),
     }

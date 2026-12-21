@@ -1,0 +1,683 @@
+"""/swarm 蜂群：协调者 + 常驻 worker + 验收员，围绕任务板“领取 → 执行 → 提交 → 验收”。
+
+与一次性 subagent 的区别：
+
+- 协调者（主代理）不是派完就等：它建任务、按需加人、``swarm_wait`` 等任务板事件、
+  看结果、补任务或退回、合并 worktree 改动，最后给出结论；
+- worker 是**常驻**的：宿主循环替它领取下一个就绪任务（原子 claim，带 attempt），
+  它在自己的子会话里干活并用 ``task_complete`` 提交；一个任务做完自动领下一个；
+  没有可领的任务就**休眠**（不调用模型、零 token），任务板有新任务或被 @ 时唤醒；
+- worker 出错/超时由宿主 ``release``，任务回到 pending 让别人重领；
+- 有验收员时 worker 提交进入 in_review，验收员领取复核：通过 completed，不通过退回并附意见；
+- 可写 worker 默认各自一个 git worktree（分支 ``xsgent/<名字>``），每完成一个任务提交一次，
+  协调者用 ``swarm_merge`` 把改动应用回主工作区。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from xsgent.agent.board import BoardError, BoardTask, TaskBoard
+from xsgent.agent.experts import ExpertSpec
+from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
+
+if TYPE_CHECKING:
+    from xsgent.agent.git_state import Worktree
+    from xsgent.agent.loop import Agent
+    from xsgent.agent.session import Session
+
+WorkerState = Literal["starting", "active", "asleep", "stopped", "failed"]
+DEFAULT_WORKERS = 3
+MAX_WORKERS = 8
+WORKER_TASK_TIMEOUT = 1800.0
+SWARM_WAIT_MAX = 900.0
+_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
+
+COORDINATOR_NOTE = """
+
+# Swarm coordinator
+You are the coordinator of a swarm working on a shared task board. You do not wait for one
+helper at a time; you run a team:
+1. Break the goal into concrete, independently verifiable tasks with `task_create`
+   (clear subject, description with the completion criteria, `blocked_by` for ordering,
+   `write_scopes` for files it will touch, optional `role` naming an expert).
+2. Add workers with `swarm_spawn` (name, expert role, isolation). Writers that may touch the
+   same files should use isolation="worktree". Workers claim ready tasks themselves, one after
+   another, and sleep when nothing is ready. A verifier reviews submitted work if present.
+3. Loop: `swarm_wait` for board events → read results (`task_get`) → create follow-up tasks,
+   `task_update` (edit / cancel / reopen with feedback) or `board_post` instructions
+   (`@name` wakes a worker). Keep the board the single source of truth.
+4. When everything is completed, apply worktree changes with `swarm_merge` (review the diff
+   first), run the project's checks, and give the final answer with evidence.
+Do not do the workers' tasks yourself unless the swarm is stuck."""
+
+WORKER_NOTE = """
+
+# Swarm worker @{name}
+You are @{name}, a worker in a swarm. The host claims tasks for you from the shared board.
+For the task in front of you: do it completely, verify it (build/tests when relevant), then
+call `task_complete` with a concise result (what changed, where, evidence). If you cannot
+finish, call `task_release` with the reason. Use `board_post` to ask the coordinator
+(@coordinator) or other workers; read `board_read` for instructions. Create follow-up tasks
+with `task_create` if you discover separate work. Stay inside the task's write scopes."""
+
+VERIFIER_NOTE = """
+
+# Swarm verifier @{name}
+You verify submitted tasks. Read the task (`task_get`), inspect the diff (git diff in the
+worker's worktree if given), run the relevant build/tests, and check the completion criteria.
+Then call `task_review` with approve=true, or approve=false and concrete feedback the author
+can act on. Do not fix the code yourself."""
+
+
+@dataclass
+class Worker:
+    name: str
+    spec: ExpertSpec | None
+    verifier: bool
+    agent: Agent
+    session: Session
+    worktree: Worktree | None = None
+    state: WorkerState = "starting"
+    current: str | None = None
+    completed: int = 0
+    last_post_seq: int = 0
+    loop: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def line(self) -> str:
+        role = self.spec.name if self.spec else "general"
+        doing = f" → {self.current}" if self.current else ""
+        where = f" worktree:{self.worktree.branch}" if self.worktree else ""
+        return f"@{self.name} [{role}] {self.state}{doing} 完成 {self.completed}{where}"
+
+
+# 宿主提供的 worker 工厂：(名字, 专家, 注册表, 是否验收员) → (Agent, 子会话)
+WorkerFactory = Callable[
+    [str, ExpertSpec | None, ToolRegistry, str], Awaitable[tuple["Agent", "Session"]]
+]
+
+
+class SwarmRuntime:
+    """一次 /swarm 回合的蜂群：任务板、worker 与协调者工具。"""
+
+    def __init__(
+        self,
+        *,
+        board: TaskBoard,
+        registry: ToolRegistry,
+        experts: dict[str, ExpertSpec],
+        factory: WorkerFactory,
+        max_workers: int = DEFAULT_WORKERS,
+        on_notice: Callable[[str], None] = lambda _: None,
+        task_timeout: float = WORKER_TASK_TIMEOUT,
+    ) -> None:
+        self.board = board
+        self.registry = registry
+        self.experts = experts
+        self.factory = factory
+        self.max_workers = max(1, min(max_workers, MAX_WORKERS))
+        self.workers: dict[str, Worker] = {}
+        self.notice = on_notice
+        self.task_timeout = task_timeout
+        self._spawn_lock = asyncio.Lock()
+
+    # ---- worker 生命周期 ---------------------------------------------------------
+
+    @property
+    def has_verifier(self) -> bool:
+        return any(worker.verifier for worker in self.workers.values())
+
+    async def spawn(self, name: str, role: str | None, isolation: str | None) -> Worker:
+        name = name.strip().lstrip("@").lower()
+        if not _NAME.match(name) or name in ("coordinator", "all"):
+            raise ToolError(f"worker 名不合法：{name}（小写字母开头，字母数字 - _）")
+        async with self._spawn_lock:
+            if name in self.workers:
+                raise ToolError(f"已经有 @{name}")
+            if len(self.workers) >= self.max_workers:
+                raise ToolError(f"worker 已达上限 {self.max_workers}")
+            spec = self.experts.get(role) if role else None
+            if role and spec is None:
+                raise ToolError(f"没有专家 {role}；可用：{', '.join(self.experts) or '无'}")
+            verifier = role == "verifier"
+            mode = isolation or (spec.isolation if spec else "none")
+            registry = self.registry
+            if spec is not None and spec.tools == "read_only":
+                registry = registry.fork(include=lambda tool: tool.read_only)
+            worktree = None
+            if mode == "worktree" and not verifier:
+                from xsgent.agent.git_state import (
+                    GitStateError,
+                    create_worktree,
+                    subpath_in_worktree,
+                )
+
+                try:
+                    worktree = await asyncio.to_thread(
+                        create_worktree, self.registry.root, f"swarm-{name}"
+                    )
+                except (GitStateError, OSError) as exc:
+                    raise ToolError(f"创建 worktree 失败：{exc}；可改用 isolation=none") from exc
+                registry = registry.fork(root=subpath_in_worktree(worktree, self.registry.root))
+            registry = registry.fork(extra=self._worker_tools(name, verifier))
+            note = (VERIFIER_NOTE if verifier else WORKER_NOTE).format(name=name)
+            agent, session = await self.factory(name, spec, registry, note)
+            worker = Worker(name, spec, verifier, agent, session, worktree)
+            self.workers[name] = worker
+            worker.loop = asyncio.create_task(self._run_worker(worker), name=f"swarm:{name}")
+        self.notice(f"蜂群加入 @{name}（{spec.title if spec else '通用'}）")
+        return worker
+
+    def _next_job(self, worker: Worker) -> BoardTask | None:
+        if worker.verifier:
+            reviews = self.board.in_review()
+            return reviews[0] if reviews else None
+        ready = self.board.ready(worker.spec.name if worker.spec else None)
+        return ready[0] if ready else None
+
+    async def _run_worker(self, worker: Worker) -> None:
+        try:
+            while not self.board.closed:
+                since = self.board.version
+                mentions = self.board.posts_since(worker.last_post_seq, mention=worker.name)
+                job = self._next_job(worker)
+                if job is None and not mentions:
+                    worker.state = "asleep"  # 零 token：不调用模型，等任务板事件
+                    await self.board.wait_for_change(since, timeout=None)
+                    continue
+                worker.state = "active"
+                if mentions:
+                    worker.last_post_seq = mentions[-1].seq
+                if job is None:
+                    await self._answer_mentions(worker, mentions)
+                    continue
+                await self._work_on(worker, job, mentions)
+        except asyncio.CancelledError:
+            worker.state = "stopped"
+            raise
+        except Exception as exc:  # worker 自身崩溃：标记失败，不拖垮蜂群
+            worker.state = "failed"
+            self.notice(f"@{worker.name} 异常退出：{exc}")
+            with contextlib.suppress(BoardError):
+                await self.board.post(worker.name, f"我异常退出了：{exc} @coordinator")
+        else:
+            worker.state = "stopped"
+
+    async def _answer_mentions(self, worker: Worker, mentions: list[Any]) -> None:
+        text = "\n".join(f"#{p.seq} @{p.author}: {p.text}" for p in mentions)
+        reply = await worker.agent.run(
+            worker.session,
+            f"任务板上有人 @ 了你：\n{text}\n\n需要回复就用 board_post；有可做的任务会再分配给你。",
+        )
+        del reply
+
+    async def _work_on(self, worker: Worker, job: BoardTask, mentions: list[Any]) -> None:
+        if worker.verifier:
+            task = job
+            attempt = None
+        else:
+            try:
+                task = await self.board.claim(job.id, worker.name)
+            except BoardError:
+                return  # 被别人抢先领走：回到循环看下一个
+            attempt = task.attempt
+        worker.current = task.id
+        extra = ""
+        if mentions:
+            extra = "\n\n最近 @ 你的消息：\n" + "\n".join(
+                f"#{p.seq} @{p.author}: {p.text}" for p in mentions
+            )
+        where = ""
+        if worker.worktree is not None:
+            wt_self = worker.worktree
+            where = f"\n你在独立 worktree 里工作：{wt_self.path}（分支 {wt_self.branch}）。"
+        if worker.verifier:
+            owner_worker = self.workers.get(task.owner or "")
+            if owner_worker is not None and owner_worker.worktree is not None:
+                wt = owner_worker.worktree
+                where = (
+                    f"\n作者的改动在 worktree {wt.path}（git -C {wt.path} diff {wt.base[:12]}）。"
+                )
+            prompt = (
+                f"请验收 {task.id}（作者 @{task.owner}）。\n"
+                f"{self.board.detail(task.id)}{where}{extra}\n\n"
+                "完成后调用 task_review。"
+            )
+        else:
+            prompt = (
+                f"你已领取 {task.id}（attempt {attempt}）。\n"
+                f"{self.board.detail(task.id)}{where}{extra}\n\n"
+                f'完成后调用 task_complete(task_id="{task.id}", ...)。'
+            )
+        try:
+            answer = await asyncio.wait_for(
+                worker.agent.run(worker.session, prompt), timeout=self.task_timeout
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if not worker.verifier:
+                with contextlib.suppress(BoardError):
+                    await self.board.release(
+                        task.id, worker.name, f"执行失败：{exc}", attempt=attempt
+                    )
+            self.notice(f"@{worker.name} 处理 {task.id} 失败：{exc}")
+            worker.current = None
+            return
+        current = self.board.tasks[task.id]
+        if worker.verifier:
+            if current.status == "in_review":  # 没调 task_review：按回答文字判断
+                approve = "验收通过" in answer or "approve" in answer.lower()
+                with contextlib.suppress(BoardError):
+                    await self.board.review(
+                        task.id, worker.name, approve=approve, feedback=answer[-1500:]
+                    )
+        else:
+            if worker.worktree is not None:
+                await self._commit_worktree(worker, task)
+            if current.status == "in_progress" and current.owner == worker.name:
+                # 模型忘了提交：用最终回答作为结果代为提交
+                with contextlib.suppress(BoardError):
+                    await self.board.complete(
+                        task.id,
+                        worker.name,
+                        answer,
+                        attempt=attempt,
+                        review=self.has_verifier,
+                    )
+            worker.completed += 1
+        worker.current = None
+
+    async def _commit_worktree(self, worker: Worker, task: BoardTask) -> None:
+        from xsgent.agent.git_state import GitStateError, finish_worktree
+
+        assert worker.worktree is not None
+        try:
+            await asyncio.to_thread(finish_worktree, worker.worktree, f"{task.id}: {task.subject}")
+        except (GitStateError, OSError) as exc:
+            self.notice(f"@{worker.name} 提交 worktree 失败：{exc}")
+
+    async def close(self) -> str:
+        """结束蜂群：停掉所有 worker，返回 worktree 去向说明。"""
+        await self.board.close()
+        loops = [w.loop for w in self.workers.values() if w.loop is not None]
+        for loop in loops:
+            loop.cancel()
+        for loop in loops:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await loop
+        for worker in self.workers.values():
+            with contextlib.suppress(Exception):
+                await worker.agent.aclose()
+        kept = [w.worktree for w in self.workers.values() if w.worktree is not None]
+        if not kept:
+            return ""
+        lines = "\n".join(
+            f"  {wt.branch}：{wt.path}（清理：git worktree remove --force {wt.path} && "
+            f"git branch -D {wt.branch}）"
+            for wt in kept
+        )
+        return f"蜂群的 worktree 仍保留（未合并的改动不会丢）：\n{lines}"
+
+    def status(self) -> str:
+        people = (
+            "\n".join(f"  {worker.line()}" for worker in self.workers.values())
+            or "  （还没有 worker）"
+        )
+        return f"{self.board.render()}\n成员：\n{people}"
+
+    # ---- 工具 ---------------------------------------------------------------------
+
+    def _common_tools(self, actor: str) -> list[Tool]:
+        board = self.board
+
+        async def task_list(args: TaskListArgs, context: ToolContext) -> str:
+            del context
+            if args.ready_only:
+                tasks = board.ready()
+                return "\n".join(task.line() for task in tasks) or "没有可领取的任务"
+            return board.render(posts=0)
+
+        async def task_get(args: TaskIdArgs, context: ToolContext) -> str:
+            del context
+            return _board_call(lambda: board.detail(args.task_id))
+
+        async def task_create(args: TaskCreateArgs, context: ToolContext) -> str:
+            del context
+            try:
+                task = await board.create(
+                    args.subject,
+                    description=args.description,
+                    blocked_by=args.blocked_by,
+                    write_scopes=args.write_scopes,
+                    role=args.role,
+                    actor=actor,
+                )
+            except BoardError as exc:
+                raise ToolError(str(exc)) from exc
+            ready = "，已就绪" if board.is_ready(task) else "，等待依赖完成"
+            return f"已创建 {task.line()}{ready}"
+
+        async def board_post(args: PostArgs, context: ToolContext) -> str:
+            del context
+            try:
+                post = await board.post(actor, args.text)
+            except BoardError as exc:
+                raise ToolError(str(exc)) from exc
+            return f"已发布 #{post.seq}" + (
+                f"（提醒 {', '.join('@' + m for m in post.mentions)}）" if post.mentions else ""
+            )
+
+        async def board_read(args: ReadArgs, context: ToolContext) -> str:
+            del context
+            posts = board.posts_since(args.since)
+            if not posts:
+                return "没有新消息"
+            return "\n".join(f"#{p.seq} @{p.author}: {p.text}" for p in posts[-50:])
+
+        return [
+            Tool(
+                "task_list",
+                "列出任务板（ready_only=true 只看可领取的）。只读。",
+                TaskListArgs,
+                task_list,
+                read_only=True,
+            ),
+            Tool(
+                "task_get",
+                "查看一个任务的完整说明、依赖、结果与退回意见。只读。",
+                TaskIdArgs,
+                task_get,
+                read_only=True,
+            ),
+            Tool(
+                "task_create",
+                "在任务板上新建任务（可设依赖 blocked_by、写入范围、期望专家）。",
+                TaskCreateArgs,
+                task_create,
+            ),
+            Tool(
+                "board_post",
+                "在共享消息板发言；@名字 唤醒对应成员，@all 提醒所有人。",
+                PostArgs,
+                board_post,
+            ),
+            Tool(
+                "board_read",
+                "读取共享消息板 since 之后的消息。只读。",
+                ReadArgs,
+                board_read,
+                read_only=True,
+            ),
+        ]
+
+    def _worker_tools(self, name: str, verifier: bool) -> list[Tool]:
+        board = self.board
+        tools = self._common_tools(name)
+
+        async def task_complete(args: CompleteArgs, context: ToolContext) -> str:
+            del context
+            task = board.tasks.get(args.task_id)
+            attempt = task.attempt if task is not None else None
+            try:
+                done = await board.complete(
+                    args.task_id, name, args.result, attempt=attempt, review=self.has_verifier
+                )
+            except BoardError as exc:
+                raise ToolError(str(exc)) from exc
+            return f"已提交 {done.line()}"
+
+        async def task_release(args: ReleaseArgs, context: ToolContext) -> str:
+            del context
+            task = board.tasks.get(args.task_id)
+            try:
+                await board.release(
+                    args.task_id,
+                    name,
+                    args.reason,
+                    attempt=task.attempt if task is not None else None,
+                )
+            except BoardError as exc:
+                raise ToolError(str(exc)) from exc
+            return f"已释放 {args.task_id}，它会回到 pending 由别人领取"
+
+        async def task_review(args: ReviewArgs, context: ToolContext) -> str:
+            del context
+            try:
+                task = await board.review(
+                    args.task_id, name, approve=args.approve, feedback=args.feedback
+                )
+            except BoardError as exc:
+                raise ToolError(str(exc)) from exc
+            return f"已{'通过' if args.approve else '退回'} {task.line()}"
+
+        if verifier:
+            tools.append(
+                Tool(
+                    "task_review",
+                    "验收结论：approve=true 通过，false 退回并写明意见。",
+                    ReviewArgs,
+                    task_review,
+                )
+            )
+        else:
+            tools.append(
+                Tool(
+                    "task_complete",
+                    "提交你名下的任务结果（做了什么、在哪、证据）。",
+                    CompleteArgs,
+                    task_complete,
+                )
+            )
+            tools.append(
+                Tool(
+                    "task_release",
+                    "放弃你名下的任务并说明原因（回到 pending）。",
+                    ReleaseArgs,
+                    task_release,
+                )
+            )
+        return tools
+
+    def coordinator_tools(self) -> list[Tool]:
+        board = self.board
+        tools = self._common_tools("coordinator")
+
+        async def task_update(args: UpdateArgs, context: ToolContext) -> str:
+            del context
+            try:
+                task = await board.update(
+                    args.task_id,
+                    "coordinator",
+                    action=args.action,
+                    expected_revision=args.expected_revision,
+                    subject=args.subject,
+                    description=args.description,
+                )
+            except BoardError as exc:
+                raise ToolError(str(exc)) from exc
+            return f"已{args.action} {task.line()}"
+
+        async def swarm_spawn(args: SpawnArgs, context: ToolContext) -> str:
+            del context
+            worker = await self.spawn(args.name, args.role, args.isolation)
+            return f"已加入 {worker.line()}"
+
+        async def swarm_wait(args: WaitArgs, context: ToolContext) -> str:
+            del context
+            since = board.version
+            if not board.all_done():
+                await board.wait_for_change(
+                    since, timeout=min(args.timeout_seconds, SWARM_WAIT_MAX)
+                )
+                # 合并紧接着的一串事件，避免每个小变化都唤醒一次协调者
+                await asyncio.sleep(0.2)
+            notes = []
+            if board.all_done():
+                notes.append("全部任务已完成或取消。")
+            stuck = board.stuck()
+            if stuck:
+                notes.append(
+                    "这些任务依赖了已取消的任务，永远不会就绪：" + ", ".join(t.id for t in stuck)
+                )
+            if (
+                self.workers
+                and all(w.state == "asleep" for w in self.workers.values())
+                and not (board.all_done() or board.ready() or board.in_review())
+            ):
+                notes.append(
+                    "所有 worker 都在休眠，且没有可领取/待验收的任务：需要你创建任务或处理阻塞。"
+                )
+            if not self.workers:
+                notes.append("还没有 worker：用 swarm_spawn 加人。")
+            return "\n".join([self.status(), *notes])
+
+        async def swarm_merge(args: MergeArgs, context: ToolContext) -> str:
+            del context
+            worker = self.workers.get(args.worker.lstrip("@"))
+            if worker is None or worker.worktree is None:
+                raise ToolError(f"@{args.worker} 不存在或没有 worktree")
+            return await asyncio.to_thread(
+                _apply_worktree, worker.worktree, self.registry.root, args.check_only
+            )
+
+        tools += [
+            Tool(
+                "task_update",
+                "管理任务：edit 改内容 / cancel 取消 / reopen 重开（description 写退回意见）。",
+                UpdateArgs,
+                task_update,
+            ),
+            Tool(
+                "swarm_spawn",
+                "加入一个 worker：name、role（专家名，verifier 为验收员）、isolation。",
+                SpawnArgs,
+                swarm_spawn,
+            ),
+            Tool(
+                "swarm_wait",
+                "等待任务板事件（任务完成/提交/退回/新消息），返回最新看板与成员状态。",
+                WaitArgs,
+                swarm_wait,
+                read_only=True,
+            ),
+            Tool(
+                "swarm_merge",
+                "把某个 worker 的 worktree 改动应用到主工作区（check_only=true 只预览 diff）。",
+                MergeArgs,
+                swarm_merge,
+            ),
+        ]
+        return tools
+
+
+def _board_call(fn: Callable[[], str]) -> str:
+    try:
+        return fn()
+    except BoardError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+def _apply_worktree(worktree: Worktree, root: Path, check_only: bool) -> str:
+    from xsgent.agent.git_state import GitStateError, Repo
+
+    repo = Repo(worktree.repo_root)
+    try:
+        diff = repo.run("diff", "--binary", worktree.base, worktree.branch)
+    except GitStateError as exc:
+        raise ToolError(str(exc)) from exc
+    if not diff.strip():
+        return f"{worktree.branch} 没有改动"
+    stat = repo.run("diff", "--stat", worktree.base, worktree.branch).strip()
+    if check_only:
+        return f"{worktree.branch} 的改动：\n{stat}\n\n{diff[:12000]}"
+    try:
+        repo.run("apply", "--3way", "--whitespace=nowarn", input_text=diff)
+    except GitStateError as exc:
+        raise ToolError(
+            f"应用失败（可能有冲突，主工作区未改动或部分改动见 git status）：{exc}"
+        ) from exc
+    del root
+    return f"已把 {worktree.branch} 的改动应用到主工作区：\n{stat}"
+
+
+# ---- 工具参数 ---------------------------------------------------------------------
+
+
+class TaskListArgs(BaseModel):
+    ready_only: bool = False
+
+
+class TaskIdArgs(BaseModel):
+    task_id: str
+
+
+class TaskCreateArgs(BaseModel):
+    subject: str = Field(description="一句话任务标题")
+    description: str = Field(default="", description="要做什么、完成标准、注意事项")
+    blocked_by: list[str] = Field(default_factory=list, description="依赖的任务 id")
+    write_scopes: list[str] = Field(default_factory=list, description="会改动的路径前缀（提示）")
+    role: str | None = Field(default=None, description="期望由哪个专家领取（可选）")
+
+
+class PostArgs(BaseModel):
+    text: str
+
+
+class ReadArgs(BaseModel):
+    since: int = 0
+
+
+class CompleteArgs(BaseModel):
+    task_id: str
+    result: str = Field(description="做了什么、改了哪些文件、怎么验证的")
+
+
+class ReleaseArgs(BaseModel):
+    task_id: str
+    reason: str
+
+
+class ReviewArgs(BaseModel):
+    task_id: str
+    approve: bool
+    feedback: str = ""
+
+
+class UpdateArgs(BaseModel):
+    task_id: str
+    action: Literal["edit", "cancel", "reopen"]
+    expected_revision: int | None = None
+    subject: str | None = None
+    description: str | None = None
+
+
+class SpawnArgs(BaseModel):
+    name: str = Field(description="worker 名，例如 parser、tests、fix-1")
+    role: str | None = Field(default=None, description="专家名；verifier = 验收员")
+    isolation: Literal["none", "worktree"] | None = None
+
+
+class WaitArgs(BaseModel):
+    timeout_seconds: float = Field(default=300, description="最多等多少秒")
+
+
+class MergeArgs(BaseModel):
+    worker: str
+    check_only: bool = False
+
+
+def parse_swarm_args(argument: str) -> tuple[str, int]:
+    """``/swarm [-n N] <目标>`` → (目标, worker 上限)。"""
+    match = re.match(r"^\s*-n\s+(\d+)\s+(.*)$", argument, re.S)
+    if match:
+        return match.group(2).strip(), max(1, min(int(match.group(1)), MAX_WORKERS))
+    return argument.strip(), DEFAULT_WORKERS

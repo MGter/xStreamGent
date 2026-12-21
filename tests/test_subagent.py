@@ -61,20 +61,12 @@ def _final(text: str, usage: TokenUsage | None = None) -> list[StreamEvent]:
     events: list[StreamEvent] = []
     if text:
         events.append(TextDelta(text))
-    events.append(
-        TurnComplete(AssistantTurn(content=text, tool_calls=[]), usage=usage)
-    )
+    events.append(TurnComplete(AssistantTurn(content=text, tool_calls=[]), usage=usage))
     return events
 
 
-def _tool_turn(
-    *calls: ToolCall, usage: TokenUsage | None = None
-) -> list[StreamEvent]:
-    return [
-        TurnComplete(
-            AssistantTurn(content="", tool_calls=list(calls)), usage=usage
-        )
-    ]
+def _tool_turn(*calls: ToolCall, usage: TokenUsage | None = None) -> list[StreamEvent]:
+    return [TurnComplete(AssistantTurn(content="", tool_calls=list(calls)), usage=usage)]
 
 
 def _sub_call(
@@ -97,18 +89,14 @@ def _sub_call(
 class ScriptedLLM:
     """按剧本返回的假 LLM；剧本条目可以是事件列表、异常或 HANG。"""
 
-    def __init__(
-        self, turns: list[list[StreamEvent] | Exception | Literal["HANG"]]
-    ) -> None:
+    def __init__(self, turns: list[list[StreamEvent] | Exception | Literal["HANG"]]) -> None:
         self._turns = list(turns)
         self.requests: list[dict[str, Any]] = []
 
     async def stream_turn(
         self, messages: list[Any], tools: list[Any] | None = None
     ) -> AsyncIterator[StreamEvent]:
-        self.requests.append(
-            {"messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)}
-        )
+        self.requests.append({"messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)})
         await asyncio.sleep(0)  # 让并发任务有机会在取剧本前交错
         item = self._turns.pop(0)
         if item == "HANG":
@@ -154,18 +142,12 @@ def _messages(session: Session) -> list[dict[str, Any]]:
 def _events(path: Path | None) -> list[dict[str, Any]]:
     assert path is not None
     return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
 
 
 def _child_files(store: SessionStore, parent_id: str) -> list[Path]:
-    return [
-        path
-        for path in store.directory.glob("*.jsonl")
-        if path.stem != parent_id
-    ]
+    return [path for path in store.directory.glob("*.jsonl") if path.stem != parent_id]
 
 
 async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
@@ -179,9 +161,7 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     parent_usage_2 = TokenUsage(prompt_tokens=30, completion_tokens=20, total_tokens=50)
     llm = ScriptedLLM(
         [
-            _tool_turn(
-                _sub_call("c1", "检查配置", "读取 a.txt 并总结"), usage=parent_usage_1
-            ),
+            _tool_turn(_sub_call("c1", "检查配置", "读取 a.txt 并总结"), usage=parent_usage_1),
             _final("子代理结果：A", usage=child_usage),
             _final("父最终：子代理结果：A", usage=parent_usage_2),
         ]
@@ -217,9 +197,7 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     assert child.usage == child_usage
     # 子会话看不到父会话历史，只看到自己的子任务指令
     child_messages = _messages(child)
-    child_contents = [
-        m.get("content") for m in child_messages if m.get("role") == "user"
-    ]
+    child_contents = [m.get("content") for m in child_messages if m.get("role") == "user"]
     assert child_contents == ["读取 a.txt 并总结"]
     assert all(m.get("content") != "帮我看看" for m in child_messages)
 
@@ -345,9 +323,7 @@ class BarrierLLM:
             self.child_active -= 1
         prompt = str(messages[-1].get("content"))
         yield TextDelta(f"结果:{prompt}")
-        yield TurnComplete(
-            AssistantTurn(content=f"结果:{prompt}", tool_calls=[])
-        )
+        yield TurnComplete(AssistantTurn(content=f"结果:{prompt}", tool_calls=[]))
 
 
 async def test_same_turn_concurrent_subagents_overlap(tmp_path: Path) -> None:
@@ -453,9 +429,7 @@ async def test_child_approval_service_shares_dispatch_lock(tmp_path: Path) -> No
     parent_service.begin_turn()
     child_service.begin_turn()
     parent_req = parent_service.create_request(tool_name="write_file")
-    child_req = child_service.create_request(
-        tool_name="write_file", agent="subagent-1"
-    )
+    child_req = child_service.create_request(tool_name="write_file", agent="subagent-1")
     outcomes = await asyncio.gather(
         parent_service.request(parent_req), child_service.request(child_req)
     )
@@ -698,15 +672,11 @@ async def test_subagent_explicit_model_uses_factory_and_persists(
     parent.set_model("parent-override")
     parent_llm = ScriptedLLM(
         [
-            _tool_turn(
-                _sub_call("c1", "换模型", "用子模型算", model="child-model")
-            ),
+            _tool_turn(_sub_call("c1", "换模型", "用子模型算", model="child-model")),
             _final("父完成"),
         ]
     )
-    child_llm = ScriptedLLM(
-        [_final("子模型结果", usage=TokenUsage(7, 3, 10))]
-    )
+    child_llm = ScriptedLLM([_final("子模型结果", usage=TokenUsage(7, 3, 10))])
     factory_calls: list[str] = []
 
     def factory(name: str) -> LLM:
@@ -730,9 +700,7 @@ async def test_subagent_explicit_model_uses_factory_and_persists(
     assert factory_calls == ["child-model"]
     assert len(parent_llm.requests) == 2
     assert len(child_llm.requests) == 1
-    assert any(
-        "子代理 subagent-1 开始：换模型（模型：child-model）" in n for n in notices
-    )
+    assert any("子代理 subagent-1 开始：换模型（模型：child-model）" in n for n in notices)
     child = store.load(_child_files(store, parent.id)[0].stem)
     assert child.model == "child-model"
     events = _events(parent.path)
@@ -826,9 +794,7 @@ async def test_model_pool_caches_and_closes_only_created_clients() -> None:
         created.append(client)
         return cast(LLM, client)
 
-    pool = ModelPool(
-        factory, default_model="m0", default_llm=cast(LLM, default)
-    )
+    pool = ModelPool(factory, default_model="m0", default_llm=cast(LLM, default))
     assert pool.client_for(None) is default
     assert pool.client_for("m0") is default
     first = pool.client_for("m1")
@@ -850,9 +816,7 @@ def test_normalize_model_name_and_subagent_arg_validation() -> None:
         normalize_model_name("x" * (MAX_MODEL_NAME_LENGTH + 1))
     with pytest.raises(ValueError, match="控制字符"):
         normalize_model_name("bad\nname")
-    args = SubagentArgs.model_validate(
-        {"description": "d", "prompt": "p", "model": "  m-1 "}
-    )
+    args = SubagentArgs.model_validate({"description": "d", "prompt": "p", "model": "  m-1 "})
     assert args.model == "m-1"
     assert SubagentArgs.model_validate({"description": "d", "prompt": "p"}).model is None
     with pytest.raises(ValueError, match="model"):
@@ -913,9 +877,7 @@ class CLIFakeLLM:
         pass
 
 
-def test_cli_run_uses_one_shot_subagent(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_cli_run_uses_one_shot_subagent(monkeypatch: Any, tmp_path: Path) -> None:
     """xsgent run 走一次性子代理；子会话独立落盘且能从默认配置启用。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     settings = Settings(
@@ -941,19 +903,14 @@ def test_cli_run_uses_one_shot_subagent(
     sessions_dir = Path(os.environ["XSGENT_HOME"]) / "sessions"
     files = list(sessions_dir.glob("*.jsonl"))
     assert len(files) == 2
-    metas = [
-        json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-        for path in files
-    ]
+    metas = [json.loads(path.read_text(encoding="utf-8").splitlines()[0]) for path in files]
     children = [meta for meta in metas if meta.get("parent_id")]
     assert len(children) == 1
     assert children[0]["label"] == "subagent-1"
     assert children[0]["depth"] == 1
 
 
-def test_cli_model_slash_command_sets_session_and_uses_it(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_cli_model_slash_command_sets_session_and_uses_it(monkeypatch: Any, tmp_path: Path) -> None:
     """/model 查看/切换当前会话模型：持久化到 session/model，下一次请求用新模型。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: False)
@@ -992,9 +949,7 @@ def test_cli_model_slash_command_sets_session_and_uses_it(
     assert [e["model"] for e in model_events] == ["alt-model"]
 
 
-def test_cli_child_session_chat_sets_subagent_model(
-    monkeypatch: Any, tmp_path: Path
-) -> None:
+def test_cli_child_session_chat_sets_subagent_model(monkeypatch: Any, tmp_path: Path) -> None:
     """在子代理自己的聊天对话里用 /model 指定模型，覆盖并持久化到该子会话。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
     monkeypatch.setattr(cli, "_stdin_is_interactive", lambda: False)
@@ -1036,9 +991,7 @@ def test_cli_child_session_chat_sets_subagent_model(
     lines = iter(["/model child-chat-model", "继续", "/exit"])
     monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
 
-    second = CliRunner().invoke(
-        cli.main, ["chat", "--cwd", str(tmp_path), "--session", child_id]
-    )
+    second = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path), "--session", child_id])
 
     assert second.exit_code == 0, second.output
     assert "会话模型已切换为：child-chat-model" in second.output
@@ -1099,3 +1052,52 @@ async def test_subagent_streaming_text_recorded_per_reply(tmp_path: Path) -> Non
     assert parent.subagents[child_id]["status"] == "completed"
     assert "stream" not in parent.subagents[child_id]
     assert all("stream" not in event for event in _events(parent.path))
+
+
+async def test_subagent_role_applies_expert_scope_and_persona(tmp_path: Path) -> None:
+    """subagent(role=...)：只读专家看不到写工具，系统提示词带角色设定与默认 skill。"""
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+
+    spec = ExpertSpec(
+        name="cpp-expert",
+        title="C/C++ 专家",
+        description="分析",
+        persona="你只做分析。",
+        skills=("cpp-build",),
+        tools="read_only",
+    )
+    features = AgentFeatures(
+        experts={"cpp-expert": spec}, skill_loader=lambda name: f"{name} 手册正文"
+    )
+    call = ToolCall(
+        id="s1",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps({"description": "分析", "prompt": "看看", "role": "cpp-expert"}),
+    )
+    llm = ScriptedLLM([_tool_turn(call), _final("子结论"), _final("父结论")])
+    session = SessionStore().create(tmp_path)
+    agent = _agent(tmp_path, session, llm, features=features)
+    assert await agent.run(session, "委派") == "父结论"
+    parent_prompt = llm.requests[0]["messages"][0]["content"]
+    assert "# Experts" in parent_prompt and "`cpp-expert`" in parent_prompt
+    child = llm.requests[1]
+    child_tools = {tool["function"]["name"] for tool in child["tools"]}
+    assert "read_file" in child_tools and "write_file" not in child_tools
+    assert "run_command" not in child_tools
+    system = child["messages"][0]["content"]
+    assert "# Role: C/C++ 专家" in system and "cpp-build 手册正文" in system
+    assert any(info["label"].startswith("cpp-expert-") for info in session.subagents.values())
+
+
+async def test_subagent_unknown_role(tmp_path: Path) -> None:
+    call = ToolCall(
+        id="s1",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps({"description": "x", "prompt": "y", "role": "nobody"}),
+    )
+    llm = ScriptedLLM([_tool_turn(call), _final("好")])
+    session = SessionStore().create(tmp_path)
+    agent = _agent(tmp_path, session, llm)
+    await agent.run(session, "委派")
+    results = [m for m in session.messages if m["role"] == "tool"]
+    assert "SUBAGENT_UNKNOWN_ROLE" in str(results[0]["content"])

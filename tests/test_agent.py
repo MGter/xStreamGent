@@ -907,7 +907,7 @@ async def test_interjection_injected_before_next_request(tmp_path: Path) -> None
     await agent.run(session, "读 a")
     roles = [m["role"] for m in session.messages]
     assert roles == ["user", "assistant", "tool", "user", "assistant"]
-    assert "顺便也看看 b.txt" in str(session.messages[3]["content"])
+    assert "顺便也看看 b.txt" in str(cast(dict[str, Any], session.messages[3])["content"])
 
 
 async def test_repeated_read_is_deduplicated_until_file_changes(tmp_path: Path) -> None:
@@ -937,3 +937,44 @@ async def test_repeated_read_is_deduplicated_until_file_changes(tmp_path: Path) 
     assert results[0].startswith("     1\tone")
     assert results[1].startswith("（未重复读取）") and "r1" in results[1]
     assert results[3].startswith("     1\ttwo")
+
+
+async def test_hooks_block_tool_and_stop_continues(tmp_path: Path) -> None:
+    """PreToolUse 拦截返回错误结果；Stop 钩子要求继续时再跑一轮。"""
+    from xsgent.agent.experts import AgentFeatures, HookDecision
+
+    class Hooks:
+        def __init__(self) -> None:
+            self.stops = 0
+
+        async def user_prompt(self, session_id: str, prompt: str) -> HookDecision:
+            return HookDecision(text="额外上下文")
+
+        async def pre_tool(self, session_id: str, tool: str, arguments: str) -> HookDecision:
+            return HookDecision(block=tool == "read_file", text="禁止读")
+
+        async def post_tool(
+            self, session_id: str, tool: str, arguments: str, result: str
+        ) -> HookDecision:
+            return HookDecision()
+
+        async def stop(self, session_id: str, answer: str) -> HookDecision:
+            self.stops += 1
+            return HookDecision(block=self.stops == 1, text="还没跑测试")
+
+    call = ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="第一次"), _turn(text="第二次")])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+        features=AgentFeatures(hooks=Hooks()),
+    )
+    assert await agent.run(session, "读") == "第二次"
+    tool_result = next(m for m in session.messages if m["role"] == "tool")
+    assert "PreToolUse 钩子拦截" in str(cast(dict[str, Any], tool_result)["content"])
+    users = [
+        str(cast(dict[str, Any], m)["content"]) for m in session.messages if m["role"] == "user"
+    ]
+    assert "额外上下文" in users[0] and "还没跑测试" in users[1]

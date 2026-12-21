@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar
 
 from rich.cells import cell_len
@@ -35,6 +36,7 @@ from xsgent.agent.session import Session, SessionError
 from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME, Settings, normalize_display_name
 from xsgent.llm import ToolCall
 from xsgent.model_catalog import ModelListError, cache_age, model_choices
+from xsgent.tui.feature_settings import ExpertsEditor, HooksEditor, SkillsEditor
 from xsgent.tui.formatting import FileChange, diff_line_style, prettify_arguments
 from xsgent.tui.keymap import (
     ACTIONS,
@@ -333,7 +335,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     DEFAULT_CSS = """
     SettingsScreen { align: center middle; }
     SettingsScreen.floating { background: transparent; }
-    SettingsScreen > Vertical { width: 80; max-width: 96%; height: 30; max-height: 96%;
+    SettingsScreen > Vertical { width: 96; max-width: 96%; height: 34; max-height: 96%;
         border: round $primary; background: $surface; padding: 0 2; }
     SettingsScreen TabbedContent { height: 1fr; }
     SettingsScreen TabPane { padding: 0; }
@@ -368,8 +370,10 @@ class SettingsScreen(ModalScreen[SettingsResult]):
         keys: Mapping[str, str] | None = None,
         *,
         title: str = "F6",
+        root: Path | None = None,
     ) -> None:
         super().__init__(classes="floating")
+        self.root = root
         self.base = base
         self.current = current
         self.override = override
@@ -394,6 +398,17 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                     yield from self._compose_identity()
                 with TabPane("快捷键", id="tab-keys"), VerticalScroll():
                     yield from self._compose_keys()
+                with TabPane("专家", id="tab-experts"), VerticalScroll():
+                    yield Static(
+                        "常驻子代理角色：subagent(role=名字) 委派，"
+                        "在独立上下文里研究，只交回结论。",
+                        classes="key-note",
+                    )
+                    yield ExpertsEditor(id="experts-editor")
+                with TabPane("Skills", id="tab-skills"), VerticalScroll():
+                    yield SkillsEditor(self.root, id="skills-editor")
+                with TabPane("Hooks", id="tab-hooks"), VerticalScroll():
+                    yield HooksEditor(id="hooks-editor")
             with Horizontal(id="settings-buttons"):
                 yield Button("恢复默认", id="reset")
                 yield Button("取消", id="cancel")
@@ -599,6 +614,9 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                     "suggest_next": self.query_one("#suggest-next", Switch).value,
                 }
             )
+            self.query_one(ExpertsEditor).save()
+            self.query_one(SkillsEditor).save()
+            self.query_one(HooksEditor).save()
             save_keymap(keys)
             save_settings(self.base, settings)
             if (user_name, agent_name) != (self.current.user_name, self.current.agent_name):

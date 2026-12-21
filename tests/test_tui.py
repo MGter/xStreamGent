@@ -2359,3 +2359,53 @@ async def test_resumed_session_has_no_prompt_block(monkeypatch: Any, tmp_path: P
     async with app.run_test(size=(160, 50)) as pilot:
         await pilot.pause(0.3)
         assert not [w for w in app.query(SystemLine) if "系统提示词（" in _plain(w)]
+
+
+async def test_settings_feature_tabs_save_experts_hooks_skills(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """设置页的专家 / Skills / Hooks 分页：编辑后 Ctrl+S 写入各自的文件。"""
+    from textual.widgets import Switch
+
+    from xsgent.extensions import features as feat
+    from xsgent.tui.feature_settings import ExpertsEditor, HooksEditor
+
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(140, 44)) as pilot:
+        await pilot.click("#settings")
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        tabs = screen.query_one(TabbedContent)
+
+        tabs.active = "tab-experts"
+        await pilot.pause()
+        experts = screen.query_one(ExpertsEditor)
+        assert any(item.name == "av-expert" for item in experts.items)
+        screen.query_one("#expert-add", Button).press()
+        await pilot.pause()
+        screen.query_one("#expert-name", Input).value = "dsp"
+        screen.query_one("#expert-title", Input).value = "DSP 专家"
+        screen.query_one("#expert-skills", Input).value = "ffmpeg"
+
+        tabs.active = "tab-hooks"
+        await pilot.pause()
+        screen.query_one("#hook-add", Button).press()
+        await pilot.pause()
+        screen.query_one("#hook-command", Input).value = "true"
+        screen.query_one("#hook-matcher", Input).value = "run_command"
+        assert screen.query_one(HooksEditor).items
+
+        tabs.active = "tab-skills"
+        await pilot.pause()
+        names = [skill.name for skill in feat.discover_skills(tmp_path)]
+        screen.query_one(f"#skill-{names.index('cpp-build')}", Switch).value = False
+
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert not isinstance(app.screen, SettingsScreen)
+
+    experts = feat.load_experts()
+    assert experts["dsp"].title == "DSP 专家" and experts["dsp"].skills == ("ffmpeg",)
+    hooks = feat.load_hooks()
+    assert hooks[0].command == "true" and hooks[0].matcher == "run_command"
+    assert "cpp-build" not in [s.name for s in feat.load_features(tmp_path).skills]
