@@ -137,6 +137,8 @@ class SessionView:
     scroll: VerticalScroll | None = None
     worker: Worker[None] | None = None
     queue: deque[str] = field(default_factory=deque)
+    # 回合中插话：运行时输入的普通消息，在下一次模型请求前交给模型（H6）
+    interjections: deque[str] = field(default_factory=deque)
     approvals: list[_PendingApproval] = field(default_factory=list)
     state: str = "idle"  # idle / running / done / failed / cancelled
     started_at: float | None = None
@@ -1587,8 +1589,18 @@ class XsgentApp(App[None]):
         if not self._busy:
             self._set_idle_hint()
 
+    def _take_interjections(self, view: SessionView) -> list[str]:
+        items = list(view.interjections)
+        view.interjections.clear()
+        return items
+
     def _turn_finished(self, view: SessionView, *, keep_going: bool = True) -> None:
         """一个回合（或斜杠命令）结束：更新状态，执行排队输入，刷新当前会话的界面。"""
+        if view.interjections:
+            # 回合结束前没来得及送达的插话：按顺序排到队首，作为下一条输入
+            if view.state != "cancelled":
+                view.queue.extendleft(reversed(view.interjections))
+            view.interjections.clear()
         _log.info(
             "任务结束 session=%s 状态=%s 耗时%.2fs 后台=%s 剩余排队=%d",
             view.session.id,
@@ -1648,8 +1660,13 @@ class XsgentApp(App[None]):
             f"（排队第{len(view.queue) + 1}条）" if view.running else "",
         )
         _log.debug("输入全文 session=%s：%s", view.session.id, text)
+        if view.running and not text.startswith("/") and view.asked:
+            # 回合中插话：普通消息在下一次模型请求前交给正在工作的模型
+            view.interjections.append(text)
+            view.renderer.info(f"插话（下一次模型请求前送达）：{text}")
+            return
         if view.running:
-            # 当前会话有回合在跑：排队，跑完自动执行（和 Claude Code 一样）
+            # 斜杠命令等：排队，跑完自动执行（和 Claude Code 一样）
             view.queue.append(text)
             view.renderer.info(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
             self.refresh_sessions()
@@ -1718,6 +1735,7 @@ class XsgentApp(App[None]):
             dropped = len(view.queue)
             _log.info("中断 session=%s 丢弃排队=%d", view.session.id, dropped)
             view.queue.clear()  # 中断时一并丢弃排队输入，避免中断后又自动跑起来
+            view.interjections.clear()
             if view.worker is not None:
                 view.worker.cancel()
             if dropped:
@@ -1775,6 +1793,7 @@ class XsgentApp(App[None]):
                 renderer,
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
+                take_interjections=partial(self._take_interjections, view),
             )
         except LLMError as exc:
             view.state = "failed"

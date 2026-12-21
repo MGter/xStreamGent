@@ -128,6 +128,9 @@ def environment_note(cwd: Path, *, today: date | None = None, now: datetime | No
         f"- Platform: {platform.system()} {platform.release()}",
         f"- Workspace root: {workspace}",
     ]
+    from xsgent.agent.fingerprint import detect_project
+
+    lines.extend(detect_project(workspace).lines())
     repo = find_repo_root(workspace)
     if repo is None:
         lines.append("- Git repository: no")

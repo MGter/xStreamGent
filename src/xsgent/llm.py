@@ -12,7 +12,7 @@ import asyncio  # 断流重试前的退避等待
 import logging
 from collections.abc import AsyncIterator  # 异步迭代器类型，表示可用 async for 遍历
 from dataclasses import dataclass, field  # 定义数据结构的小工具
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from xsgent.config import Settings
 
@@ -46,6 +46,8 @@ class TokenUsage:
     prompt_tokens: int = 0  # 输入（提示词 + 历史）消耗
     completion_tokens: int = 0  # 输出（模型生成）消耗
     total_tokens: int = 0  # 两者之和
+    cached_tokens: int = 0  # 输入里命中服务端前缀缓存的部分（prompt_tokens_details）
+    reasoning_tokens: int = 0  # 输出里推理/思考的部分（completion_tokens_details）
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
         """两个用量相加，用来累计会话总量。"""
@@ -53,7 +55,31 @@ class TokenUsage:
             prompt_tokens=self.prompt_tokens + other.prompt_tokens,
             completion_tokens=self.completion_tokens + other.completion_tokens,
             total_tokens=self.total_tokens + other.total_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
         )
+
+    @property
+    def cache_hit_rate(self) -> float | None:
+        """输入 token 的缓存命中率；没有输入时为 None。"""
+        return self.cached_tokens / self.prompt_tokens if self.prompt_tokens else None
+
+
+def _parse_usage(raw: Any) -> TokenUsage:
+    """解析 OpenAI 兼容的 usage；缓存/推理明细不同服务商位置不一，取得到就记。"""
+    prompt_details = getattr(raw, "prompt_tokens_details", None)
+    completion_details = getattr(raw, "completion_tokens_details", None)
+    cached = getattr(prompt_details, "cached_tokens", None)
+    if cached is None:  # DeepSeek 等：prompt_cache_hit_tokens
+        cached = getattr(raw, "prompt_cache_hit_tokens", None)
+    reasoning = getattr(completion_details, "reasoning_tokens", None)
+    return TokenUsage(
+        prompt_tokens=raw.prompt_tokens or 0,
+        completion_tokens=raw.completion_tokens or 0,
+        total_tokens=raw.total_tokens or 0,
+        cached_tokens=int(cached or 0),
+        reasoning_tokens=int(reasoning or 0),
+    )
 
 
 @dataclass(frozen=True)
@@ -231,11 +257,7 @@ class LLM:
             async for chunk in stream:  # 服务器每送来一块数据，就进入一次循环
                 # 用量通常在最后一个只有 usage、没有 choices 的块里
                 if chunk.usage is not None:
-                    usage = TokenUsage(
-                        prompt_tokens=chunk.usage.prompt_tokens,
-                        completion_tokens=chunk.usage.completion_tokens,
-                        total_tokens=chunk.usage.total_tokens,
-                    )
+                    usage = _parse_usage(chunk.usage)
                 if not chunk.choices:  # 有些块只有元信息、没有候选回答，跳过
                     continue
                 delta = chunk.choices[0].delta  # 这一块里的增量内容

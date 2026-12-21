@@ -47,6 +47,8 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "read_symbol",
         "find_symbol",
         "calculate",
+        "result_read",
+        "result_search",
     }
 
     # read_file 的参数 Schema 里有 path 字段

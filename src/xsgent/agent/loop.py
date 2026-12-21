@@ -7,12 +7,18 @@ import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
 import time  # 回合、模型请求与工具的耗时
 from collections.abc import Callable, Sequence  # 回调函数与提示词片段的类型标注
+from dataclasses import replace  # 更新工具上下文（留底目录）
 from typing import TYPE_CHECKING
 
 # 消息和工具参数在 OpenAI SDK 里的类型
 from pydantic import ValidationError  # 校验 subagent 参数
 
-from xsgent.agent.approval import ApprovalOutcome, ApprovalService  # 审批服务与结果
+from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
+    ApprovalOutcome,
+    ApprovalService,
+    approval_rule_for,
+    is_allowed,
+)
 from xsgent.agent.compaction import (  # 上下文自动压缩
     CompactionError,
     compact_session,
@@ -32,8 +38,10 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
     is_wider_mode,
 )
+from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
+from xsgent.agent.stats import stats_for  # /stats 效率统计
 from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
     SUBAGENT_SYSTEM_NOTE,
     SUBAGENT_TOOL_NAME,
@@ -373,6 +381,7 @@ class Agent:
         llm_factory: Callable[[str], LLM] | None = None,  # 按模型名创建客户端的工厂
         model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
         extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/MCP）追加的系统提示词片段
+        take_interjections: Callable[[], list[str]] | None = None,  # 回合中用户插话（H6）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
@@ -405,6 +414,10 @@ class Agent:
         self._agent_label = agent_label
         self._model = model
         self._extra_prompt_notes = tuple(extra_prompt_notes)
+        self._take_interjections = take_interjections
+        # 重复读取去重（H10.6）：(路径, offset, limit) → (mtime_ns, size, 首次读取的 call id)。
+        # 只在本 Agent 回合内有效；压缩或请求裁剪丢过内容后清空，保证“上次结果仍在上下文里”。
+        self._read_cache: dict[tuple[str, int, int | None], tuple[int, int, str]] = {}
         if model_pool is not None:
             self._model_pool: ModelPool | None = model_pool
             self._owns_model_pool = False
@@ -543,6 +556,11 @@ class Agent:
     async def _run_round(self, session: Session, question: str) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
+        if session.depth == 0 and session.path is not None:
+            # 长命令输出留底到主会话目录；子代理共用注册表，ref 在整棵委派树内通用
+            self._registry.context = replace(
+                self._registry.context, spill_dir=session_spill_dir(session.path)
+            )
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         if self._environment_note is None:
             self._environment_note = environment_note(self._registry.root)
@@ -572,6 +590,7 @@ class Agent:
         try:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
+                self._inject_interjections(session)
                 # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
                 # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
                 if (
@@ -595,6 +614,7 @@ class Agent:
                         if compacted is None:
                             auto_compact_disabled = True
                         else:
+                            self._read_cache.clear()
                             self._on_notice(
                                 "上下文接近预算：已将较早的 "
                                 f"{compacted.summarized_messages} 条消息压缩为交接摘要"
@@ -613,6 +633,12 @@ class Agent:
                     trimmed.dropped_turns
                     or trimmed.shortened_tool_messages
                     or trimmed.dropped_messages
+                ):
+                    self._read_cache.clear()
+                if (
+                    trimmed.dropped_turns
+                    or trimmed.shortened_tool_messages
+                    or trimmed.dropped_messages
                 ) and not notified_trim:
                     self._on_notice(
                         "上下文接近预算：省略了 "
@@ -623,6 +649,9 @@ class Agent:
                     notified_trim = True
 
                 # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量）
+                cache_note = stats_for(session).record_prompt(system_prompt, tools)
+                if cache_note is not None:
+                    _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
                 turn, usage = await self._collect_turn(trimmed.messages, tools)
 
                 if usage is not None:
@@ -670,6 +699,42 @@ class Agent:
             )
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
+
+    def _read_key(
+        self, call: ToolCall
+    ) -> tuple[tuple[str, int, int | None], tuple[int, int]] | None:
+        """read_file 调用的去重键与文件当前 (mtime_ns, size)；不适用时返回 None。"""
+        if call.name != "read_file":
+            return None
+        try:
+            args = json.loads(call.arguments or "{}")
+            path = (self._registry.root / str(args["path"])).resolve()
+            stat = path.stat()
+        except (ValueError, KeyError, TypeError, OSError):
+            return None
+        offset = args.get("offset") or 1
+        limit = args.get("limit")
+        if not isinstance(offset, int) or not (limit is None or isinstance(limit, int)):
+            return None
+        return (str(path), offset, limit), (stat.st_mtime_ns, stat.st_size)
+
+    @staticmethod
+    def _has_tool_result(session: Session, call_id: str) -> bool:
+        return any(
+            message.get("role") == "tool" and message.get("tool_call_id") == call_id
+            for message in reversed(session.messages)
+        )
+
+    def _inject_interjections(self, session: Session) -> None:
+        """把回合中用户新输入的消息作为 user 消息插到下一次模型请求之前。
+
+        只能插在“工具结果之后、下一次请求之前”：tool_calls 与 tool 结果必须成对相邻。
+        """
+        if self._take_interjections is None:
+            return
+        for text in self._take_interjections():
+            session.append_message({"role": "user", "content": f"[用户在你工作时补充] {text}"})
+            self._on_notice(f"已把插话交给模型：{preview(text, 60)}")
 
     def _parallel_safe(self, call: ToolCall) -> bool:
         """只读工具与一次性子代理可以和相邻的同类调用并发执行。"""
@@ -786,6 +851,7 @@ class Agent:
         except asyncio.CancelledError:
             _log.info("工具取消 %s 耗时%.2fs", call.name, time.monotonic() - started)
             raise
+        stats_for(session).record_tool(call.name, result, time.monotonic() - started)
         level = logging.WARNING if result.startswith("错误") else logging.INFO
         _log.log(
             level,
@@ -826,10 +892,11 @@ class Agent:
                 reason=tool.approval_reason,
                 display_reason=tool.approval_reason,
                 agent=self._agent_label,
+                rule=approval_rule_for(call.name, call.arguments, None),
             )
             self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
             outcome = await self._approval.request(request)
-            if outcome is not ApprovalOutcome.ALLOWED_ONCE:
+            if not is_allowed(outcome):
                 return approval_denied_message(call.name, outcome)
             self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
 
@@ -843,21 +910,39 @@ class Agent:
                 display_reason=escalation.justification,
                 requested_mode=escalation.target,
                 agent=self._agent_label,
+                rule=approval_rule_for(call.name, call.arguments, escalation.target),
             )
             self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
             outcome = await self._approval.request(request)
-            if outcome is not ApprovalOutcome.ALLOWED_ONCE:
+            if not is_allowed(outcome):
                 return approval_denied_message(call.name, outcome)
             mode = escalation.target
             self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
 
+        read_key = self._read_key(call) if escalation is None else None
+        if read_key is not None:
+            cached = self._read_cache.get(read_key[0])
+            if (
+                cached is not None
+                and cached[:2] == read_key[1]
+                and self._has_tool_result(session, cached[2])
+            ):
+                return (
+                    f"（未重复读取）{json.loads(call.arguments).get('path')} 自上次读取后没有变化，"
+                    f"与本回合调用 {cached[2]} 的结果完全相同，内容仍在上下文中，直接引用即可。"
+                )
         try:
             policy = SandboxExecutionPolicy(
                 mode=mode,
                 workspace_root=self._registry.root,
                 session_id=session.id,
             )
-            return await self._registry.execute(call.name, call.arguments, policy=policy)
+            result = await self._registry.execute(call.name, call.arguments, policy=policy)
+            if read_key is not None and not result.startswith("错误"):
+                self._read_cache[read_key[0]] = (*read_key[1], call.id)
+            elif call.name in ("write_file", "edit_file"):
+                self._read_cache.clear()  # 写过文件：保守起见全部失效
+            return result
         except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
             return f"错误：{exc}"
         except Exception as exc:  # 工具实现里的意外 bug 也不能让整个 Agent 崩掉

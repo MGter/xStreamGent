@@ -1,0 +1,1030 @@
+"""命令输出精简：把冗长的编译/测试/媒体/普通日志压成给模型看的结构化摘要。
+
+全部是纯函数，不碰文件系统。入口 :func:`compact_output`：
+
+1. 先对全文脱敏（password=、token=、Authorization: Bearer、api_key、cookie、AWS key 等 → ``***``）；
+2. 输出不长（≤ 阈值）时原样返回（已脱敏）；
+3. 否则按命令与内容自动选规则包：
+
+   - ``compile-log``：GCC/Clang/CMake/Ninja/Make/MSVC。首个 error 的完整诊断块（含
+     ``In file included from``、模板实例化链、note、源码与插入符行）、全部不同的 error（有上限）、
+     去重计数的 warning、折叠进度行、保留结尾摘要与 ``make: *** ... Error N``；
+   - ``test-output``：pytest / ctest / GoogleTest 的失败用例、失败回溯（有上限）与摘要行；
+   - ``media-log``：FFmpeg 与媒体服务日志。流拓扑、每类 ERROR/WARN 首次出现、受影响任务 UUID，
+     合并 ``non-existing PPS`` 之类高频刷屏、进度行只留最后一行、大 JSON 压成关键字段；
+   - ``generic-log-fold``：时间戳/序号/地址/十六进制/UUID 归一化后折叠重复模板，
+     ERROR/FATAL/panic/Traceback 原样保留；
+
+4. 规则包输出仍超预算、超时（耗时预算熔断）或出现任何异常时，回退为“开头 + 结尾”
+   （中间用 ``…省略 N 行…`` 标注），不会只保留开头。
+
+每个规则包只对输入做一趟线性扫描。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass
+
+# 超过任一阈值才精简；小输出原样返回（仍然脱敏）
+COMPACT_THRESHOLD_CHARS = 4000
+COMPACT_THRESHOLD_LINES = 120
+# 精简后交给模型的文本预算（字符）
+DEFAULT_BUDGET_CHARS = 12_000
+# 单个规则包的耗时预算（秒），超时熔断回退开头 + 结尾
+DEFAULT_TIME_BUDGET = 0.2
+# 摘要里单行最多保留的字符数
+MAX_KEPT_LINE_CHARS = 400
+# 每扫描多少行检查一次耗时
+_DEADLINE_STRIDE = 256
+
+PACK_COMPILE = "compile-log"
+PACK_TEST = "test-output"
+PACK_MEDIA = "media-log"
+PACK_GENERIC = "generic-log-fold"
+PACK_HEAD_TAIL = "head-tail"
+
+
+@dataclass(frozen=True)
+class FilterResult:
+    """精简结果。``pack`` 为 None 表示原文（已脱敏）原样返回。"""
+
+    text: str  # 交给模型的文本
+    pack: str | None  # 使用的规则包名；None=未精简；"head-tail"=回退
+    original_chars: int  # 原文字符数
+    original_lines: int  # 原文行数
+    omitted_lines: int = 0  # 摘要里没有原样出现的行数（估算）
+    fallback_reason: str | None = None  # 回退原因（超时/异常/超预算）
+
+    @property
+    def compacted(self) -> bool:
+        """是否做过精简（是则应把原文留底）。"""
+        return self.pack is not None
+
+
+class _BudgetExceeded(Exception):
+    """规则包耗时超过预算。"""
+
+
+class _Deadline:
+    """耗时预算熔断：每扫描若干行检查一次 time.monotonic()。"""
+
+    def __init__(self, seconds: float) -> None:
+        self._end = time.monotonic() + seconds
+        self._tick = 0
+
+    def check(self) -> None:
+        self._tick += 1
+        if self._tick % _DEADLINE_STRIDE == 0 and time.monotonic() > self._end:
+            raise _BudgetExceeded
+
+
+# ---------------------------------------------------------------------------
+# 脱敏
+# ---------------------------------------------------------------------------
+
+_SECRET_KEY = (
+    r"[\w.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|"
+    r"access[_-]?key|private[_-]?key|credential|cookie|session[_-]?id)[\w.-]*"
+)
+# key=value / key: value / "key": "value"（值为纯数字时不脱敏，避免误伤 max_tokens=4096）
+_RE_KEY_VALUE = re.compile(
+    rf"""(?ix)
+    (?P<key>["']?{_SECRET_KEY}["']?)
+    (?P<sep>\s*[=:]\s*)
+    (?P<quote>["']?)
+    (?P<value>(?!\d+(?:[\s"',;&)}}\]]|$))(?!\*\*\*)(?![=\w.]*\()[^\s"',;&)}}\]=][^\s"',;&)}}\]]*)
+    """
+)
+_RE_AUTH_HEADER = re.compile(
+    r"(?i)(?P<head>\b(?:proxy-)?authorization\b[\"']?\s*[:=]\s*[\"']?)"
+    r"(?P<scheme>(?:bearer|basic|token|digest)\s+)?(?P<value>[^\s\"',]+)"
+)
+_RE_BEARER = re.compile(r"(?i)\b(?P<head>bearer\s+)(?!\*\*\*)[A-Za-z0-9._~+/=-]{8,}")
+_RE_COOKIE_HEADER = re.compile(r"(?im)^(?P<head>\s*(?:set-)?cookie\s*:\s*)(?!\*\*\*)\S.*$")
+_RE_AWS_KEY = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
+_RE_URL_CREDENTIAL = re.compile(r"(?P<head>\b[a-zA-Z][\w+.-]*://[^\s:/@]+:)[^\s@/]+(?=@)")
+
+
+def redact(text: str) -> str:
+    """把常见敏感信息替换为 ``***``。"""
+    if not text:
+        return text
+    text = _RE_AUTH_HEADER.sub(
+        lambda m: f"{m.group('head')}{m.group('scheme') or ''}***",
+        text,
+    )
+    text = _RE_COOKIE_HEADER.sub(lambda m: f"{m.group('head')}***", text)
+    text = _RE_BEARER.sub(lambda m: f"{m.group('head')}***", text)
+    text = _RE_KEY_VALUE.sub(
+        lambda m: f"{m.group('key')}{m.group('sep')}{m.group('quote')}***",
+        text,
+    )
+    text = _RE_AWS_KEY.sub("***", text)
+    return _RE_URL_CREDENTIAL.sub(lambda m: f"{m.group('head')}***", text)
+
+
+# ---------------------------------------------------------------------------
+# 通用工具
+# ---------------------------------------------------------------------------
+
+_RE_EXIT_LINE = re.compile(
+    r"(?i)(退出码|exit (?:code|status)|exited with|returned \d+ exit status|"
+    r"\*\*\* .*Error \d+|build stopped|Error \d+\s*$)"
+)
+_RE_ISO_TS = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+_RE_TIME = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b")
+_RE_DATE = re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b")
+_RE_UUID = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_RE_HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_RE_LONG_HEX = re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}\b")
+_RE_NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?")
+_RE_SPACES = re.compile(r"\s+")
+_RE_IMPORTANT = re.compile(
+    r"(?i)\b(error|errors|fatal|panic|critical|crit|exception|traceback|segmentation fault|"
+    r"core dumped|abort(?:ed)?|assert(?:ion)?|failed|failure)\b|\bERR\b|\bE\d{4}\b"
+)
+_RE_WARN = re.compile(r"(?i)\b(warn|warning)\b")
+
+
+def normalize_template(line: str) -> str:
+    """把一行日志归一化成模板：时间戳/UUID/地址/十六进制/数字替换为占位符。"""
+    line = _RE_ISO_TS.sub("<TS>", line)
+    line = _RE_DATE.sub("<DATE>", line)
+    line = _RE_TIME.sub("<TIME>", line)
+    line = _RE_UUID.sub("<UUID>", line)
+    line = _RE_HEX.sub("<HEX>", line)
+    line = _RE_LONG_HEX.sub("<HEX>", line)
+    line = _RE_NUMBER.sub("<N>", line)
+    return _RE_SPACES.sub(" ", line).strip()
+
+
+def _clip(line: str, limit: int = MAX_KEPT_LINE_CHARS) -> str:
+    """单行过长时截断并注明原长度。"""
+    if len(line) <= limit:
+        return line
+    return line[:limit] + f"…[本行共 {len(line)} 字符]"
+
+
+def _with_count(line: str, count: int) -> str:
+    return f"{line}  (×{count})" if count > 1 else line
+
+
+def _cap_block(lines: list[str], limit: int, *, head: int | None = None) -> list[str]:
+    """块超过 limit 行时保留开头 head 行 + 结尾，中间标注省略行数。"""
+    if len(lines) <= limit:
+        return lines
+    head_n = head if head is not None else limit // 3
+    tail_n = max(limit - head_n, 1)
+    omitted = len(lines) - head_n - tail_n
+    return [*lines[:head_n], f"…省略 {omitted} 行…", *lines[-tail_n:]]
+
+
+def _head_tail_lines(lines: list[str], limit: int) -> list[str]:
+    """行列表超过 limit 时保留开头一半与结尾一半。"""
+    if len(lines) <= limit:
+        return lines
+    head_n = limit // 2
+    return _cap_block(lines, limit, head=head_n)
+
+
+def head_tail(text: str, budget: int = DEFAULT_BUDGET_CHARS) -> tuple[str, int]:
+    """回退策略：保留开头约 40% 与结尾约 60% 预算的行，中间标注省略行数。
+
+    中间段里的退出码/构建失败行（如 ``make: *** ... Error 2``）也会保留，避免丢失。
+    返回 (文本, 省略的行数)。
+    """
+    if len(text) <= budget:
+        return text, 0
+    lines = text.splitlines()
+    if len(lines) <= 2:  # 极少数超长行：按字符截头尾
+        head_chars = budget * 2 // 5
+        tail_chars = budget - head_chars
+        omitted_chars = len(text) - head_chars - tail_chars
+        return (
+            f"{text[:head_chars]}\n…省略 {omitted_chars} 字符…\n{text[-tail_chars:]}",
+            0,
+        )
+    head_budget = budget * 2 // 5
+    tail_budget = budget - head_budget - 200
+    head: list[str] = []
+    used = 0
+    index = 0
+    while index < len(lines):
+        line = _clip(lines[index], max(head_budget // 4, 80))
+        if head and used + len(line) + 1 > head_budget:
+            break
+        head.append(line)
+        used += len(line) + 1
+        index += 1
+    tail: list[str] = []
+    used = 0
+    back = len(lines) - 1
+    while back >= index:
+        line = _clip(lines[back], max(tail_budget // 4, 80))
+        if tail and used + len(line) + 1 > tail_budget:
+            break
+        tail.append(line)
+        used += len(line) + 1
+        back -= 1
+    tail.reverse()
+    middle = lines[index : back + 1]
+    if not middle:
+        return "\n".join([*head, *tail]), 0
+    rescued = [_clip(line) for line in middle if _RE_EXIT_LINE.search(line)][-5:]
+    omitted = len(middle) - len(rescued)
+    out = [*head, f"…省略 {omitted} 行…", *rescued]
+    if rescued:
+        out.append("…")
+    out.extend(tail)
+    return "\n".join(out), omitted
+
+
+# ---------------------------------------------------------------------------
+# 规则包选择
+# ---------------------------------------------------------------------------
+
+_RE_CMD_TEST = re.compile(
+    r"(?i)(\bpy\.?test\b|-m\s+pytest|\bctest\b|\bgtest\b|_tests?\b|\btests?_\w+|"
+    r"\bunittest\b|\bgo\s+test\b|\bcargo\s+test\b|\bmake\s+(?:test|check)\b|"
+    r"\bninja\s+(?:test|check)\b|--gtest_|\bnpm\s+(?:run\s+)?test\b)"
+)
+_RE_CMD_COMPILE = re.compile(
+    r"(?i)(\bc?make\b|\bninja\b|\bgcc\b|\bg\+\+|\bclang(?:\+\+)?\b|\bc\+\+\b|\bcc\b|"
+    r"\bcl(?:\.exe)?\s|\bmsbuild\b|\bmeson\b|\bscons\b|\bbazel\s+build\b|\bcargo\s+build\b|"
+    r"\bcolcon\b|\bnvcc\b)"
+)
+_RE_CMD_MEDIA = re.compile(r"(?i)(\bffmpeg\b|\bffprobe\b|\bgst-launch|xstreamtool|xstreamdog)")
+
+_RE_SIG_COMPILE = re.compile(
+    r"(\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|ipp|inl|cu|m|mm)(?::\d+){1,2}: "
+    r"(?:fatal error|error|warning|note):|"
+    r"^\[\s*\d+%\]|^\[\d+/\d+\]|make(?:\[\d+\])?: \*\*\*|\berror C\d{4}\b|\bwarning C\d{4}\b|"
+    r"^CMake (?:Error|Warning)|undefined reference to|^collect2: )"
+)
+_RE_SIG_TEST = re.compile(
+    r"(^=+ .*(?:passed|failed|error|test session starts|FAILURES|short test summary).* =+$|"
+    r"^(?:FAILED|ERROR|PASSED) \S+::|^\[ +(?:RUN|OK|FAILED|PASSED|SKIPPED) +\]|^\[=+\]|"
+    r"\d+% tests passed|^\s*\d+/\d+ Test +#\d+:|^The following tests FAILED:|"
+    r"^\S+\.py [.FEsxX]+)"
+)
+_RE_SIG_MEDIA = re.compile(
+    r"(^\s*(?:Input|Output) #\d+|^\s*Stream #\d+:\d+|^\s*Duration: |frame=\s*\d+ +fps=|"
+    r"non-existing PPS|decode_slice_header|no frame!|^\[(?:h264|hevc|aac|rtsp|mpegts|flv|"
+    r"libx264|mp4|mov,mp4[^\]]*) @ 0x|\bmax delay reached\b|\bRTP: )"
+)
+
+
+def detect_pack(command: str | None, text: str) -> str:
+    """按命令与内容特征选择规则包。没有明显特征时用 generic-log-fold。"""
+    scores = {PACK_COMPILE: 0, PACK_TEST: 0, PACK_MEDIA: 0}
+    if command:
+        if _RE_CMD_TEST.search(command):
+            scores[PACK_TEST] += 20
+        elif _RE_CMD_MEDIA.search(command):
+            scores[PACK_MEDIA] += 20
+        elif _RE_CMD_COMPILE.search(command):
+            scores[PACK_COMPILE] += 20
+    for line in text.splitlines():
+        if _RE_SIG_TEST.search(line):
+            scores[PACK_TEST] += 1
+        if _RE_SIG_MEDIA.search(line):
+            scores[PACK_MEDIA] += 1
+        if _RE_SIG_COMPILE.search(line):
+            scores[PACK_COMPILE] += 1
+    best = max(scores, key=lambda name: scores[name])
+    if scores[best] >= 3:
+        return best
+    return PACK_GENERIC
+
+
+# ---------------------------------------------------------------------------
+# compile-log
+# ---------------------------------------------------------------------------
+
+_RE_DIAG = re.compile(
+    r"^(?P<loc>\S.*?):(?P<line>\d+)(?::(?P<col>\d+))?: "
+    r"(?P<sev>fatal error|error|warning|note|remark): (?P<msg>.*)$"
+)
+_RE_MSVC_DIAG = re.compile(
+    r"^(?P<loc>\S.*?)\((?P<line>\d+)(?:,(?P<col>\d+))?\)\s*: "
+    r"(?P<sev>fatal error|error|warning|note) (?P<code>[A-Z]+\d+)\s*: (?P<msg>.*)$"
+)
+_RE_TOOL_DIAG = re.compile(
+    r"^(?P<loc>(?:/\S*/)?(?:ld|ld\.lld|ld\.gold|lld|collect2|cc1plus|cc1|clang|gcc|g\+\+|"
+    r"c\+\+|nvcc|ar|link|LINK)(?:\.exe)?)\s*: (?P<sev>fatal error|error|warning|note)\s*"
+    r"(?:[A-Z]+\d+\s*)?: ?(?P<msg>.*)$"
+)
+_RE_UNDEFINED_REF = re.compile(r"(?:undefined reference to|multiple definition of|cannot find -l)")
+_RE_CMAKE_DIAG = re.compile(r"^CMake (?P<sev>Error|Warning)(?: \(dev\))?(?: at (?P<loc>.*))?:")
+_RE_CONTEXT = re.compile(
+    r"^(?:In file included from |\s+from \S+:\d+[:,]|\S.*: In (?:function|member function|"
+    r"static member function|constructor|destructor|instantiation of|substitution of|"
+    r"lambda function|copy constructor)|\S.*: At (?:global|top level)|\S.*:\d+:\d+:\s+"
+    r"(?:required|recursively required) (?:from|by))"
+)
+_RE_CONTINUATION = re.compile(r"^(?:\s+\S|\s*\d+\s*\||\s*\|\s|\s*\^|\s*~+\^?~*)")
+_RE_PROGRESS = re.compile(
+    r"^(?:\[\s*\d+%\]|\[\d+/\d+\]|Scanning dependencies of target|"
+    r"Consolidate compiler generated dependencies|make(?:\[\d+\])?: (?:Entering|Leaving) "
+    r"directory|-- (?!Configuring incomplete|Build files have been written|Configuring done|"
+    r"Generating done)|\s*(?:CC|CXX|LD|AR|AS|CCLD|CXXLD|GEN)\s+\S)"
+)
+_RE_COMPILE_SUMMARY = re.compile(
+    r"(?:^make(?:\[\d+\])?: \*\*\*|^g?make(?:\[\d+\])?: .*Error \d+|^ninja: (?:build stopped|"
+    r"error)|^FAILED: |^collect2: |^\d+ (?:errors?|warnings?)(?: and \d+ (?:errors?|warnings?))?"
+    r" generated|Build (?:FAILED|succeeded)|^-- (?:Configuring incomplete|Build files have been "
+    r"written|Configuring done|Generating done)|^\s*\d+ (?:Warning|Error)\(s\)|"
+    r"error: ld returned|^Error: |^ERROR: |\bexited with code\b|\bfailed with exit code\b)"
+)
+_RE_WFLAG = re.compile(r"\[-W[^\]]+\]")
+
+_MAX_FIRST_ERROR_LINES = 60
+_MAX_OTHER_ERROR_LINES = 12
+_MAX_DISTINCT_ERRORS = 30
+_MAX_DISTINCT_WARNINGS = 25
+_MAX_OTHER_LINES = 40
+_MAX_SUMMARY_LINES = 30
+
+
+class _Block:
+    """一个诊断块：前置上下文 + 头行 + 后续 note/源码/插入符行。"""
+
+    __slots__ = ("count", "header", "header_index", "key", "lines", "severity")
+
+    def __init__(self, severity: str, key: str, header: str, lines: list[str]) -> None:
+        self.severity = severity
+        self.key = key
+        self.header = header
+        self.lines = lines
+        self.header_index = len(lines) - 1  # 头行在 lines 里的位置（前面是上下文行）
+        self.count = 1
+
+    def rendered(self, limit: int, head: int) -> list[str]:
+        """头行带上重复次数，整体按行数上限截断。"""
+        lines = list(self.lines)
+        lines[self.header_index] = _with_count(lines[self.header_index], self.count)
+        return _cap_block(lines, limit, head=head)
+
+
+def _diag_header(line: str) -> tuple[str, str] | None:
+    """识别诊断头行，返回 (严重级别, 去重键)；不是诊断头返回 None。"""
+    match = _RE_DIAG.match(line) or _RE_MSVC_DIAG.match(line)
+    if match:
+        sev = match.group("sev")
+        sev = "error" if sev == "fatal error" else sev
+        msg = match.group("msg")
+        if sev == "warning":
+            # warning 按“消息模板 + -W 标志”去重，位置不同也算同类
+            flag = _RE_WFLAG.search(msg)
+            return sev, f"{normalize_template(msg)}|{flag.group(0) if flag else ''}"
+        return sev, f"{match.group('loc')}:{match.group('line')}:{msg}"
+    match = _RE_TOOL_DIAG.match(line)
+    if match:
+        sev = match.group("sev")
+        return ("error" if sev == "fatal error" else sev), line
+    match = _RE_CMAKE_DIAG.match(line)
+    if match:
+        return match.group("sev").lower(), line
+    if _RE_UNDEFINED_REF.search(line):
+        return "error", normalize_template(line)
+    return None
+
+
+def _pack_compile(lines: list[str], deadline: _Deadline) -> list[str]:
+    blocks: list[_Block] = []
+    by_key: dict[tuple[str, str], _Block] = {}
+    pending: list[str] = []  # 尚未归属的上下文行（In file included from / 实例化链）
+    current: _Block | None = None
+    progress = 0
+    last_progress = ""
+    others: list[str] = []
+    other_seen: set[str] = set()
+    other_dupes = 0
+    summary: list[str] = []
+    summary_seen: set[str] = set()
+
+    def close() -> None:
+        nonlocal current
+        if current is None:
+            return
+        key = (current.severity, current.key)
+        existing = by_key.get(key)
+        if existing is not None:
+            existing.count += 1
+        else:
+            by_key[key] = current
+            blocks.append(current)
+        current = None
+
+    for raw in lines:
+        deadline.check()
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        if _RE_COMPILE_SUMMARY.search(line):
+            close()
+            pending.clear()
+            if line not in summary_seen:
+                summary_seen.add(line)
+                summary.append(_clip(line))
+            continue
+        header = _diag_header(line)
+        if header is not None:
+            severity, key = header
+            if severity in {"note", "remark"} and current is not None:
+                current.lines.append(_clip(line))
+                continue
+            close()
+            current = _Block(severity, key, _clip(line), [*pending, _clip(line)])
+            pending = []
+            continue
+        if _RE_CONTEXT.match(line):
+            close()
+            pending.append(_clip(line))
+            continue
+        if _RE_PROGRESS.match(line):
+            close()
+            progress += 1
+            last_progress = line
+            continue
+        if _RE_CONTINUATION.match(line):
+            if current is not None:
+                current.lines.append(_clip(line))
+            elif pending:
+                pending.append(_clip(line))
+            else:
+                others.append(_clip(line))
+            continue
+        close()
+        if pending:  # 上下文后面没跟诊断：当普通输出处理
+            others.extend(pending)
+            pending = []
+        if line in other_seen:
+            other_dupes += 1
+            continue
+        other_seen.add(line)
+        others.append(_clip(line))
+    close()
+    others.extend(pending)
+
+    errors = [block for block in blocks if block.severity == "error"]
+    warnings = [block for block in blocks if block.severity == "warning"]
+    notes = [block for block in blocks if block.severity not in {"error", "warning"}]
+    error_total = sum(block.count for block in errors)
+    warning_total = sum(block.count for block in warnings)
+
+    out = [
+        f"[compile-log 摘要] error {error_total} 处（不同 {len(errors)} 类），"
+        f"warning {warning_total} 处（不同 {len(warnings)} 类），进度行 {progress} 行已折叠"
+    ]
+    if errors:
+        first = errors[0]
+        out.append("== 首个错误（完整诊断）==")
+        out.extend(first.rendered(_MAX_FIRST_ERROR_LINES, _MAX_FIRST_ERROR_LINES // 2))
+        rest = errors[1:_MAX_DISTINCT_ERRORS]
+        if rest:
+            out.append("== 其他错误 ==")
+            for block in rest:
+                out.extend(block.rendered(_MAX_OTHER_ERROR_LINES, _MAX_OTHER_ERROR_LINES - 4))
+        if len(errors) > _MAX_DISTINCT_ERRORS:
+            out.append(f"…另有 {len(errors) - _MAX_DISTINCT_ERRORS} 类错误未列出…")
+    if warnings:
+        out.append("== 警告（按类去重）==")
+        for block in warnings[:_MAX_DISTINCT_WARNINGS]:
+            out.append(_with_count(_clip(block.header), block.count))
+        if len(warnings) > _MAX_DISTINCT_WARNINGS:
+            rest_count = sum(block.count for block in warnings[_MAX_DISTINCT_WARNINGS:])
+            rest_kinds = len(warnings) - _MAX_DISTINCT_WARNINGS
+            out.append(f"…另有 {rest_kinds} 类 warning（{rest_count} 处）未列出…")
+    if notes:
+        out.append("== 其他诊断 ==")
+        out.extend(_with_count(_clip(block.header), block.count) for block in notes[:10])
+    if others:
+        out.append("== 其他输出 ==")
+        out.extend(_head_tail_lines(others, _MAX_OTHER_LINES))
+        if other_dupes:
+            out.append(f"（另有 {other_dupes} 行重复输出已省略）")
+    if last_progress:
+        out.append(f"[进度行 {progress} 行已折叠；最后一行：{_clip(last_progress)}]")
+    if summary:
+        out.append("== 结尾摘要 ==")
+        out.extend(_head_tail_lines(summary, _MAX_SUMMARY_LINES))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# test-output
+# ---------------------------------------------------------------------------
+
+_RE_PYTEST_BANNER = re.compile(r"^=+ (?P<title>.+?) =+$")
+_RE_PYTEST_CASE = re.compile(r"^_{3,} (?P<name>.+?) _{3,}$")
+_RE_PYTEST_CAPTURED = re.compile(r"^-{3,} (?:Captured|captured) .+ -{3,}$")
+_RE_PYTEST_PROGRESS = re.compile(r"^\S+\.py\s+[.FEsxXp]+\s*(?:\[\s*\d+%\])?$")
+_RE_PYTEST_RESULT = re.compile(
+    r"\b(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)|"
+    r"no tests ran)\b.* in [\d.]+s"
+)
+_RE_GTEST_RUN = re.compile(r"^\[ RUN +\] (?P<name>\S+)")
+_RE_GTEST_OK = re.compile(r"^\[ +(?:OK|SKIPPED) +\] ")
+_RE_GTEST_FAILED = re.compile(r"^\[  FAILED  \] ")
+_RE_GTEST_SUMMARY = re.compile(r"^\[(?:=+|  PASSED  |-{10})\]|^\s*\d+ FAILED TESTS?|^  YOU HAVE")
+_RE_CTEST_CASE = re.compile(r"^\s*\d+/\d+ Test +#\d+: (?P<name>\S+) .*?(?P<status>\*{3}\w+|Passed)")
+_RE_CTEST_SUMMARY = re.compile(
+    r"(\d+% tests passed|^The following tests FAILED:|^Total Test time|^Errors while running "
+    r"CTest|^Test project )"
+)
+_RE_TEST_ERRORISH = re.compile(
+    r"(?i)(traceback|error|exception|assert|fail|panic|segmentation fault|abort|timeout)"
+)
+
+_MAX_FAILURES = 10
+_MAX_FAILURE_LINES = 50
+_MAX_CAPTURED_LINES = 10
+_MAX_TEST_SUMMARY = 100
+_MAX_GTEST_FAILURE_LINES = 30
+
+
+def _pack_test(lines: list[str], deadline: _Deadline) -> list[str]:
+    out: list[str] = []
+    section = "header"  # header / failures / summary / warnings / other
+    failures: list[list[str]] = []
+    failure: list[str] | None = None
+    failures_skipped = 0
+    captured_left = -1  # >=0 表示正在 Captured 段内，剩余可保留行数
+    captured_omitted = 0
+    summary_kept = 0
+    warnings_lines = 0
+    progress = 0
+    progress_marks = Counter[str]()
+    gtest_buffer: list[str] | None = None
+    gtest_passed = 0
+    ctest_passed = 0
+    others: list[str] = []
+
+    def flush_failure() -> None:
+        nonlocal failure, captured_left, captured_omitted
+        if failure is not None:
+            if captured_omitted:
+                failure.append(f"（Captured 输出另有 {captured_omitted} 行已省略）")
+            failures.append(_cap_block(failure, _MAX_FAILURE_LINES, head=15))
+        failure = None
+        captured_left = -1
+        captured_omitted = 0
+
+    for raw in lines:
+        deadline.check()
+        line = raw.rstrip()
+        # ---- GoogleTest ----
+        if _RE_GTEST_RUN.match(line):
+            gtest_buffer = []
+            continue
+        if _RE_GTEST_OK.match(line):
+            gtest_buffer = None
+            gtest_passed += 1
+            continue
+        if _RE_GTEST_FAILED.match(line):
+            if gtest_buffer:
+                out.extend(_cap_block(gtest_buffer, _MAX_GTEST_FAILURE_LINES, head=20))
+            gtest_buffer = None
+            out.append(_clip(line))
+            continue
+        if _RE_GTEST_SUMMARY.match(line):
+            if not line.startswith("[----------]") or "Global" in line:
+                out.append(_clip(line))
+            continue
+        if gtest_buffer is not None:
+            gtest_buffer.append(_clip(line))
+            continue
+        # ---- CTest ----
+        ctest = _RE_CTEST_CASE.match(line)
+        if ctest:
+            if ctest.group("status") == "Passed":
+                ctest_passed += 1
+            else:
+                out.append(_clip(line))
+            continue
+        if _RE_CTEST_SUMMARY.search(line):
+            section = "ctest-summary" if "FAILED" in line else section
+            out.append(_clip(line))
+            continue
+        # ---- pytest ----
+        banner = _RE_PYTEST_BANNER.match(line)
+        if banner:
+            flush_failure()
+            title = banner.group("title").lower()
+            if title in {"failures", "errors"}:
+                section = "failures"
+                out.append(line)
+            elif "short test summary" in title:
+                section = "summary"
+                out.append(line)
+            elif "warnings summary" in title:
+                section = "warnings"
+            elif _RE_PYTEST_RESULT.search(line) or "no tests ran" in title:
+                section = "other"
+                out.append(line)
+            else:
+                section = "header"
+                out.append(_clip(line))
+            continue
+        if section == "failures":
+            case = _RE_PYTEST_CASE.match(line)
+            if case:
+                flush_failure()
+                if len(failures) < _MAX_FAILURES:
+                    failure = [line]
+                else:
+                    failures_skipped += 1
+                continue
+            if failure is None:
+                continue
+            if _RE_PYTEST_CAPTURED.match(line):
+                captured_left = _MAX_CAPTURED_LINES
+                failure.append(line)
+                continue
+            if captured_left == 0:
+                captured_omitted += 1
+                continue
+            if captured_left > 0:
+                captured_left -= 1
+            failure.append(_clip(line))
+            continue
+        if section == "summary":
+            if summary_kept < _MAX_TEST_SUMMARY:
+                out.append(_clip(line))
+            summary_kept += 1
+            continue
+        if section == "warnings":
+            warnings_lines += 1
+            continue
+        if section == "ctest-summary" and line.strip():
+            out.append(_clip(line))
+            continue
+        if _RE_PYTEST_PROGRESS.match(line):
+            progress += 1
+            for mark in "FEsxX":
+                progress_marks[mark] += line.split(" ", 1)[-1].count(mark)
+            continue
+        if not line.strip():
+            continue
+        if section == "header" and line.startswith(
+            ("platform ", "rootdir", "collected", "configfile")
+        ):
+            out.append(_clip(line))
+            continue
+        if _RE_TEST_ERRORISH.search(line) or _RE_PYTEST_RESULT.search(line):
+            out.append(_clip(line))
+            continue
+        others.append(_clip(line))
+    flush_failure()
+    if gtest_buffer:  # 用例中途崩溃，没有 OK/FAILED 行
+        out.append("== 未结束的用例输出（可能崩溃）==")
+        out.extend(_cap_block(gtest_buffer, _MAX_GTEST_FAILURE_LINES, head=10))
+
+    result = ["[test-output 摘要]"]
+    folded = []
+    if progress:
+        marks = "，".join(f"{mark}={count}" for mark, count in progress_marks.items() if count)
+        folded.append(f"pytest 进度行 {progress} 行" + (f"（{marks}）" if marks else ""))
+    if gtest_passed:
+        folded.append(f"GoogleTest 通过用例 {gtest_passed} 个")
+    if ctest_passed:
+        folded.append(f"CTest 通过用例 {ctest_passed} 个")
+    if warnings_lines:
+        folded.append(f"warnings summary {warnings_lines} 行")
+    if folded:
+        result.append("已折叠：" + "；".join(folded))
+    # 失败回溯插在 FAILURES 横幅之后
+    inserted = False
+    for line in out:
+        result.append(line)
+        if (
+            not inserted
+            and _RE_PYTEST_BANNER.match(line)
+            and line.strip("= ").lower()
+            in {
+                "failures",
+                "errors",
+            }
+        ):
+            for block in failures:
+                result.extend(block)
+            if failures_skipped:
+                result.append(f"…另有 {failures_skipped} 个失败用例的回溯未列出…")
+            inserted = True
+    if not inserted and failures:
+        for block in failures:
+            result.extend(block)
+    if summary_kept > _MAX_TEST_SUMMARY:
+        result.append(f"…short test summary 另有 {summary_kept - _MAX_TEST_SUMMARY} 行…")
+    if others:
+        result.append("== 其他输出 ==")
+        result.extend(_head_tail_lines(others, 30))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# media-log
+# ---------------------------------------------------------------------------
+
+_RE_TOPOLOGY = re.compile(
+    r"^\s*(?:Input #\d+|Output #\d+|Stream #\d+|Duration: |Stream mapping:|Press \[q\]|"
+    r"\S.* -> #\d+:\d+)"
+)
+_RE_MEDIA_PROGRESS = re.compile(
+    r"^\s*(?:frame=\s*\d+.*\bfps=|size=\s*\S+\s+time=|\[\w+ @ 0x[0-9a-f]+\]\s*frame=)"
+)
+_RE_JSON_START = re.compile(r"[\[{]")
+_JSON_KEYS = (
+    "id",
+    "uuid",
+    "taskid",
+    "task_id",
+    "task",
+    "jobid",
+    "job_id",
+    "deviceid",
+    "device_id",
+    "channel",
+    "status",
+    "state",
+    "code",
+    "errcode",
+    "error",
+    "err",
+    "msg",
+    "message",
+    "reason",
+    "result",
+    "type",
+    "name",
+    "stream",
+    "url",
+    "codec",
+    "width",
+    "height",
+    "fps",
+    "bitrate",
+)
+_MAX_JSON_LINE = 300
+_MAX_UUIDS = 20
+
+
+def _compress_json_line(line: str) -> str:
+    """一行里嵌着大 JSON 时压成关键字段；解析失败就截断。"""
+    if len(line) <= _MAX_JSON_LINE:
+        return line
+    match = _RE_JSON_START.search(line)
+    if match is None:
+        return _clip(line, _MAX_JSON_LINE)
+    start = match.start()
+    end = max(line.rfind("}"), line.rfind("]"))
+    if end <= start:
+        return _clip(line, _MAX_JSON_LINE)
+    try:
+        data = json.loads(line[start : end + 1])
+    except ValueError:
+        return _clip(line, _MAX_JSON_LINE)
+    if isinstance(data, list):
+        first = data[0] if data else None
+        inner = _json_key_fields(first) if isinstance(first, dict) else ""
+        summary = f"[JSON 数组 {len(data)} 项" + (f"，首项 {inner}" if inner else "") + "]"
+    elif isinstance(data, dict):
+        summary = f"[JSON {_json_key_fields(data)}]"
+    else:
+        return _clip(line, _MAX_JSON_LINE)
+    return f"{line[:start]}{summary}{_clip(line[end + 1 :], 80)}"
+
+
+def _json_key_fields(data: dict[object, object]) -> str:
+    picked: list[str] = []
+    for key, value in data.items():
+        if str(key).lower() in _JSON_KEYS and not isinstance(value, (dict, list)):
+            picked.append(f"{key}={_clip(str(value), 80)}")
+        if len(picked) >= 12:
+            break
+    rest = len(data) - len(picked)
+    text = ", ".join(picked) if picked else "无关键字段"
+    return f"{{{text}}}" + (f" (+{rest} 个字段)" if rest > 0 else "")
+
+
+class _Entry:
+    """折叠后的一行：文本、模板、出现次数、是否重要。"""
+
+    __slots__ = ("count", "important", "template", "text")
+
+    def __init__(self, text: str, template: str | None, *, important: bool = False) -> None:
+        self.text = text
+        self.template = template
+        self.important = important
+        self.count = 1
+
+    def render(self) -> str:
+        return _with_count(self.text, self.count)
+
+
+def _pack_media(lines: list[str], deadline: _Deadline) -> list[str]:
+    entries: list[_Entry] = []
+    index_of: dict[str, _Entry] = {}
+    topology = 0
+    progress = 0
+    last_progress = ""
+    uuids: dict[str, None] = {}
+    level_counts = Counter[str]()
+    for raw in lines:
+        deadline.check()
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        if _RE_MEDIA_PROGRESS.match(line):
+            progress += 1
+            last_progress = line.strip()
+            continue
+        if _RE_TOPOLOGY.match(line):
+            topology += 1
+            entries.append(_Entry(_clip(line), None, important=True))
+            continue
+        important = bool(_RE_IMPORTANT.search(line))
+        warn = not important and bool(_RE_WARN.search(line))
+        if important or warn:
+            level_counts["error" if important else "warn"] += 1
+            for uuid in _RE_UUID.findall(line):
+                if len(uuids) < _MAX_UUIDS * 5:
+                    uuids.setdefault(uuid.lower(), None)
+        template = normalize_template(line)
+        existing = index_of.get(template)
+        if existing is not None:
+            existing.count += 1
+            continue
+        entry = _Entry(_clip(_compress_json_line(line)), template, important=important or warn)
+        index_of[template] = entry
+        entries.append(entry)
+
+    total_templates = len(index_of)
+    out = [
+        f"[media-log 摘要] 流拓扑 {topology} 行；ERROR {level_counts['error']} 行、"
+        f"WARN {level_counts['warn']} 行；不同模板 {total_templates} 类；进度行 {progress} 行已折叠"
+    ]
+    normal = [entry for entry in entries if not entry.important]
+    keep_normal = {
+        id(entry) for entry in (normal if len(normal) <= 60 else normal[:30] + normal[-30:])
+    }
+    dropped = len(normal) - len(keep_normal)
+    out.extend(entry.render() for entry in entries if entry.important or id(entry) in keep_normal)
+    if dropped:
+        # 没列出的普通模板里，挑出现次数最多的几类（高频刷屏）给出计数
+        hidden = [entry for entry in normal if id(entry) not in keep_normal]
+        hidden.sort(key=lambda entry: entry.count, reverse=True)
+        out.append(f"== 另有 {dropped} 类普通日志模板未列出，其中最频繁的 ==")
+        out.extend(f"×{entry.count}  {entry.text}" for entry in hidden[:10])
+    if uuids:
+        shown = list(uuids)[:_MAX_UUIDS]
+        more = len(uuids) - len(shown)
+        out.append(
+            "受影响任务 UUID：" + ", ".join(shown) + (f" 等 {len(uuids)} 个" if more else "")
+        )
+    if last_progress:
+        out.append(f"[进度行 {progress} 行已折叠；最后一行：{_clip(last_progress)}]")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# generic-log-fold
+# ---------------------------------------------------------------------------
+
+_RE_TRACEBACK_START = re.compile(
+    r"^(?:Traceback \(most recent call last\):|panic: |goroutine \d+ \[)"
+)
+_MAX_REPEAT_NORMAL = 3  # 普通模板最多原样保留几次（不连续出现时）
+_MAX_REPEAT_IMPORTANT = 5  # ERROR/FATAL 模板最多原样保留几次
+
+
+def _pack_generic(lines: list[str], deadline: _Deadline) -> list[str]:
+    entries: list[_Entry] = []
+    seen = Counter[str]()
+    suppressed = Counter[str]()
+    suppressed_example: dict[str, str] = {}
+    prev_template: str | None = None
+    in_traceback = False
+    for raw in lines:
+        deadline.check()
+        line = raw.rstrip()
+        if _RE_TRACEBACK_START.match(line):
+            in_traceback = True
+            entries.append(_Entry(_clip(line), None))
+            prev_template = None
+            continue
+        if in_traceback:
+            if line.startswith((" ", "\t")) or not line.strip():
+                entries.append(_Entry(_clip(line), None))  # 回溯帧原样保留
+                continue
+            in_traceback = False
+            entries.append(_Entry(_clip(line), None))  # 异常行
+            prev_template = None
+            continue
+        template = normalize_template(line)
+        if template == prev_template and entries:
+            entries[-1].count += 1
+            continue
+        seen[template] += 1
+        important = bool(_RE_IMPORTANT.search(line))
+        cap = _MAX_REPEAT_IMPORTANT if important else _MAX_REPEAT_NORMAL
+        if seen[template] > cap:
+            suppressed[template] += 1
+            suppressed_example.setdefault(template, line)
+            prev_template = None
+            continue
+        entries.append(_Entry(_clip(line), template))
+        prev_template = template
+
+    out = [
+        f"[generic-log-fold 摘要] 不同模板 {len(seen)} 类；连续重复已合并为 (×N)，"
+        "同一模板多次出现只保留前几次"
+    ]
+    out.extend(entry.render() for entry in entries)
+    if suppressed:
+        out.append("== 折叠统计（后续重复出现已省略）==")
+        for template, count in suppressed.most_common(15):
+            out.append(f"×{count}  {_clip(suppressed_example[template], 200)}")
+        if len(suppressed) > 15:
+            out.append(f"…另有 {len(suppressed) - 15} 类模板的重复行已省略…")
+    return out
+
+
+_PACKS: dict[str, Callable[[list[str], _Deadline], list[str]]] = {
+    PACK_COMPILE: _pack_compile,
+    PACK_TEST: _pack_test,
+    PACK_MEDIA: _pack_media,
+    PACK_GENERIC: _pack_generic,
+}
+
+
+def _count_lines(text: str) -> int:
+    return len(text.splitlines())
+
+
+def compact_output(
+    text: str,
+    *,
+    command: str | None = None,
+    budget: int = DEFAULT_BUDGET_CHARS,
+    threshold_chars: int = COMPACT_THRESHOLD_CHARS,
+    threshold_lines: int = COMPACT_THRESHOLD_LINES,
+    time_budget: float = DEFAULT_TIME_BUDGET,
+    pack: str | None = None,
+) -> FilterResult:
+    """精简一段命令输出。
+
+    ``pack`` 可以强制指定规则包（测试/调试用）；默认按 ``command`` 与内容自动选择。
+    """
+    redacted = redact(text)
+    original_chars = len(text)
+    lines = redacted.splitlines()
+    original_lines = len(lines)
+    if len(redacted) <= threshold_chars and original_lines <= threshold_lines:
+        return FilterResult(redacted, None, original_chars, original_lines)
+
+    reason: str | None = None
+    try:
+        name = pack if pack is not None else detect_pack(command, redacted)
+        packer = _PACKS[name]
+        out = packer(lines, _Deadline(time_budget))
+        compacted = "\n".join(out)
+        if len(compacted) >= len(redacted) and len(redacted) <= budget:
+            # 精简没有效果且原文不超预算：原样返回，不必留底
+            return FilterResult(redacted, None, original_chars, original_lines)
+        kept = len(out)
+        if len(compacted) > budget:
+            compacted, _ = head_tail(compacted, budget)
+            reason = "规则包输出超预算，再取开头 + 结尾"
+            kept = _count_lines(compacted)
+        return FilterResult(
+            compacted,
+            name,
+            original_chars,
+            original_lines,
+            omitted_lines=max(original_lines - kept, 0),
+            fallback_reason=reason,
+        )
+    except _BudgetExceeded:
+        reason = "规则包超时，回退开头 + 结尾"
+    except Exception as exc:  # 精简失败绝不能影响工具结果
+        reason = f"规则包异常（{type(exc).__name__}），回退开头 + 结尾"
+    fallback, omitted = head_tail(redacted, budget)
+    return FilterResult(
+        fallback,
+        PACK_HEAD_TAIL,
+        original_chars,
+        original_lines,
+        omitted_lines=omitted,
+        fallback_reason=reason,
+    )

@@ -9,6 +9,7 @@
 - {"type": "goal", ...}       长任务目标快照（/goal，最近一条生效）
 - {"type": "goal/cleared", ...} 目标被清除
 - {"type": "todos", ...}      任务清单快照（todo_write，最近一条生效）
+- {"type": "approval/rule", "action": "add"|"remove", "rule": ...}  审批记忆
 - {"type": "session/model", ...} 会话显式指定的模型（null 表示回到全局默认）
 - {"type": "session/fork", ...} 本会话从哪个会话的第几条消息处分支而来（仅审计）
 - {"type": "subagent/started" | "subagent/completed", ...} 子代理派发审计与用量
@@ -130,6 +131,10 @@ class Session:
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
     goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
     todos: list[TodoItem] = field(default_factory=list)  # 任务清单（todo_write）
+    # 审批记忆：“本会话始终允许”的规则（工具 / 命令前缀 / 升权目标），见 approval_rule_for
+    approval_rules: list[str] = field(default_factory=list)
+    # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
+    stats: Any = field(default=None, repr=False, compare=False)
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 子会话元信息：根会话的 parent_id/root_id 为 None、depth=0
@@ -233,6 +238,8 @@ class Session:
                     "prompt_tokens": usage.prompt_tokens,
                     "completion_tokens": usage.completion_tokens,
                     "total_tokens": usage.total_tokens,
+                    "cached_tokens": usage.cached_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
                 },
             )
 
@@ -247,6 +254,25 @@ class Session:
         """整表覆盖任务清单并写入 todos 事件。"""
         self.append_audit_event({"type": "todos", "todos": todos_to_dicts(todos)})
         self.todos = list(todos)
+
+    def add_approval_rule(self, rule: str) -> None:
+        """记住一条“本会话始终允许”规则并写入 approval/rule 事件。"""
+        if rule in self.approval_rules:
+            return
+        self.append_audit_event({"type": "approval/rule", "action": "add", "rule": rule})
+        self.approval_rules.append(rule)
+
+    def remove_approval_rules(self, rules: list[str]) -> list[str]:
+        """撤销若干规则，返回实际撤销的。"""
+        removed: list[str] = []
+        for rule in rules:
+            if rule in self.approval_rules:
+                self.append_audit_event(
+                    {"type": "approval/rule", "action": "remove", "rule": rule}
+                )
+                self.approval_rules.remove(rule)
+                removed.append(rule)
+        return removed
 
     def set_model(self, model: str | None) -> bool:
         """设置或清除本会话的模型覆盖并追加 session/model 事件；无变化返回 False。
@@ -650,6 +676,7 @@ class SessionStore:
         compaction_count = 0
         goal: GoalState | None = None  # 重放出来的目标状态（最后一个 goal 快照生效）
         todos: list[TodoItem] = []  # 重放出来的任务清单（最后一个 todos 快照生效）
+        approval_rules: list[str] = []  # 重放出来的审批记忆
         parent_id: str | None = None
         root_id: str | None = None
         depth = 0
@@ -711,6 +738,8 @@ class SessionStore:
                                 prompt_tokens=int(event.get("prompt_tokens", 0)),
                                 completion_tokens=int(event.get("completion_tokens", 0)),
                                 total_tokens=int(event.get("total_tokens", 0)),
+                                cached_tokens=int(event.get("cached_tokens", 0)),
+                                reasoning_tokens=int(event.get("reasoning_tokens", 0)),
                             )
                         except (TypeError, ValueError) as exc:
                             raise SessionError(
@@ -785,6 +814,14 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行任务清单不合法"
                             ) from exc
+                    elif kind == "approval/rule":
+                        rule = event.get("rule")
+                        if isinstance(rule, str) and rule:
+                            if event.get("action") == "remove":
+                                if rule in approval_rules:
+                                    approval_rules.remove(rule)
+                            elif rule not in approval_rules:
+                                approval_rules.append(rule)
                     elif kind == "session/model":
                         raw_model = event.get("model")
                         if raw_model is None:
@@ -866,6 +903,7 @@ class SessionStore:
             permission=permission,
             goal=goal,
             todos=todos,
+            approval_rules=approval_rules,
             user_name=user_name,
             agent_name=agent_name,
             parent_id=parent_id,

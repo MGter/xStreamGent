@@ -177,6 +177,8 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "read_symbol",
         "find_symbol",
         "calculate",
+        "result_read",
+        "result_search",
         "todo_write",
         "subagent",
     ]
@@ -824,7 +826,8 @@ async def test_repeated_identical_calls_warn_then_stop(tmp_path: Path) -> None:
     results = [str(m["content"]) for m in session.messages if m["role"] == "tool"]
     assert len(results) == 5
     assert "连续" not in results[1]
-    assert "连续 3 次" in results[2] and results[2].startswith("     1\tx")
+    assert results[0].startswith("     1\tx")
+    assert "连续 3 次" in results[2] and results[2].startswith("（未重复读取）")
     assert results[4].startswith("错误：[repeat-stop] read_file 已用相同参数连续调用 5 次")
 
 
@@ -886,3 +889,51 @@ async def test_adjacent_read_only_calls_run_concurrently(tmp_path: Path) -> None
     assert peak == 3
     results = [str(m["content"]) for m in session.messages if m["role"] == "tool"]
     assert results == ["done 0", "done 1", "done 2"]
+
+
+async def test_interjection_injected_before_next_request(tmp_path: Path) -> None:
+    """回合中插话：在工具结果之后、下一次模型请求之前作为 user 消息送达。"""
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    pending = ["顺便也看看 b.txt"]
+    call = ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="好")])
+    session = _session(tmp_path)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+        take_interjections=lambda: [pending.pop()] if pending and session.messages[1:] else [],
+    )
+    await agent.run(session, "读 a")
+    roles = [m["role"] for m in session.messages]
+    assert roles == ["user", "assistant", "tool", "user", "assistant"]
+    assert "顺便也看看 b.txt" in str(session.messages[3]["content"])
+
+
+async def test_repeated_read_is_deduplicated_until_file_changes(tmp_path: Path) -> None:
+    """H10.6：同一回合内未变化文件的相同范围重复读取只回一句引用；文件变了重新读。"""
+    target = tmp_path / "a.txt"
+    target.write_text("one\n", encoding="utf-8")
+    read = '{"path": "a.txt"}'
+    edit = json.dumps({"path": "a.txt", "old_string": "one", "new_string": "two"})
+    scripted = ScriptedLLM(
+        [
+            _turn(tool_calls=[ToolCall(id="r1", name="read_file", arguments=read)]),
+            _turn(tool_calls=[ToolCall(id="r2", name="read_file", arguments=read)]),
+            _turn(tool_calls=[ToolCall(id="e1", name="edit_file", arguments=edit)]),
+            _turn(tool_calls=[ToolCall(id="r3", name="read_file", arguments=read)]),
+            _turn(text="完成"),
+        ]
+    )
+    session = _session(tmp_path)
+    session.set_permission("danger-full-access")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+    )
+    await agent.run(session, "读两次")
+    results = [str(m["content"]) for m in session.messages if m["role"] == "tool"]
+    assert results[0].startswith("     1\tone")
+    assert results[1].startswith("（未重复读取）") and "r1" in results[1]
+    assert results[3].startswith("     1\ttwo")

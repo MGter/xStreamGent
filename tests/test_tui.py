@@ -930,6 +930,7 @@ def _approval_turn(outcomes: list[ApprovalOutcome]) -> FakeTurn:
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         assert responders is not None
         call = ToolCall(
@@ -975,6 +976,7 @@ async def test_tui_streams_answer_and_usage(monkeypatch: Any, tmp_path: Path) ->
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         renderer.set_context(model=settings.model, permission=session.permission.describe())
         renderer.text("hello ")
@@ -1020,6 +1022,7 @@ async def test_tui_renders_tool_call_and_result(monkeypatch: Any, tmp_path: Path
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
         renderer.tool_call(call)
@@ -1119,6 +1122,7 @@ async def test_ctrl_c_cancels_running_turn(monkeypatch: Any, tmp_path: Path) -> 
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         renderer.text("开始生成")
         started.set()
@@ -1215,6 +1219,7 @@ async def test_tui_diff_result_is_highlighted(monkeypatch: Any, tmp_path: Path) 
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="run_command", arguments='{"command": "git diff"}')
         renderer.tool_call(call)
@@ -1260,6 +1265,7 @@ async def test_tui_read_file_result_is_syntax_highlighted(monkeypatch: Any, tmp_
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="read_file", arguments='{"path": "demo.py"}')
         renderer.tool_call(call)
@@ -1301,6 +1307,7 @@ async def test_slash_goal_sets_goal_and_runs_turn(monkeypatch: Any, tmp_path: Pa
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         asked.append(question)
 
@@ -1522,6 +1529,7 @@ async def test_tui_ctrl_c_after_cancelling_turn_can_exit(monkeypatch: Any, tmp_p
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         renderer.text("开始生成")
         started.set()
@@ -1565,6 +1573,7 @@ async def test_tui_mounts_welcome_banner_and_clear_resets_transcript(
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         renderer.text("第一轮回答")
         renderer.finish()
@@ -1690,6 +1699,7 @@ async def test_tui_activity_bar_and_goal_bar_reflect_live_turn_state(
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         renderer.start_status()
         renderer.status(StatusPhase.TOOL_RUNNING, "pytest")
@@ -1746,6 +1756,7 @@ async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         call = ToolCall(id="c1", name="run_command", arguments='{"command": "ls"}')
         renderer.tool_call(call)
@@ -1911,6 +1922,7 @@ def _gated_turn(gates: dict[str, asyncio.Event], log: list[str]) -> FakeTurn:
         *,
         responders: Any = None,
         extensions: Any = None,
+        take_interjections: Any = None,
     ) -> None:
         log.append(f"start:{question}")
         renderer.text(f"answer to {question}")
@@ -1976,7 +1988,8 @@ async def test_tasks_run_in_background_while_switching_sessions(
 
 
 async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_path: Path) -> None:
-    """当前会话在跑时继续输入：排队，上一轮结束后按顺序执行；Ctrl+C 中断并丢弃排队。"""
+    """当前会话在跑时继续输入：作为插话交给模型；回合结束前没送达的按顺序接着执行；
+    Ctrl+C 中断并丢弃插话与排队。"""
     app, _ = _make_app(monkeypatch, tmp_path)
     gates = {"one": asyncio.Event(), "three": asyncio.Event()}
     log: list[str] = []
@@ -1990,7 +2003,7 @@ async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_pat
             await pilot.press("enter")
             await pilot.pause()
         view = app._view  # pyright: ignore[reportPrivateUsage]
-        assert list(view.queue) == ["two"] and log == ["start:one"]
+        assert list(view.interjections) == ["two"] and log == ["start:one"]
         gates["one"].set()
         await _until(pilot, lambda: "end:two" in log)
         assert log == ["start:one", "end:one", "start:two", "end:two"]
@@ -2003,7 +2016,7 @@ async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_pat
         await pilot.press("ctrl+c")
         await _until(pilot, lambda: not app._busy)  # pyright: ignore[reportPrivateUsage]
         await pilot.pause(0.1)
-        assert "start:four" not in log and not view.queue
+        assert "start:four" not in log and not view.queue and not view.interjections
 
 
 async def test_background_approval_waits_for_user(monkeypatch: Any, tmp_path: Path) -> None:

@@ -6,7 +6,7 @@ import asyncio  # asyncio.run：创建事件循环并运行异步函数
 import json  # run --output-format json
 import sys  # 用来指定进程退出码、判断是否为终端
 import time  # run 的耗时统计
-from collections.abc import Sequence  # responders 参数类型
+from collections.abc import Callable, Sequence  # 回调与 responders 参数类型
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
 from typing import Any  # readline 模块等“任意类型”
@@ -81,6 +81,7 @@ async def _run_agent_turn(
     *,
     responders: Sequence[ApprovalResponder] | None = None,
     extensions: ExtensionRuntime | None = None,
+    take_interjections: Callable[[], list[str]] | None = None,
 ) -> str | None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
@@ -124,6 +125,7 @@ async def _run_agent_turn(
         subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
         model=model,  # 当前有效模型（子代理默认继承）
         extra_prompt_notes=extension_notes,  # 插件/MCP 服务器的使用说明
+        take_interjections=take_interjections,  # 回合中用户插话（TUI）
         llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
             turn_settings.model_copy(update={"model": child_model})
         ),
@@ -572,10 +574,37 @@ def system_prompt_preview(
     return f"{summary}\n{prompt}"
 
 
+def session_stats_text(
+    settings: Settings,
+    session: Session,
+    root: Path,
+    provider: SandboxProvider | None,
+    extensions: ExtensionRuntime | None,
+) -> str:
+    """/stats：用量与缓存命中、上下文构成、工具输出量、前缀缓存诊断。"""
+    from xsgent.agent.stats import format_stats
+    from xsgent.agent.subagent import subagent_tool_schema
+    from xsgent.agent.todo import todo_tool_schema
+
+    registry = build_default_registry(
+        root, confine_to_root=confines_to_workspace(session.permission), provider=provider
+    )
+    notes = extensions.current_prompt_notes() if extensions is not None else []
+    can_delegate = session.depth < settings.max_subagent_depth
+    prompt = compose_system_prompt(
+        session, registry, extension_notes=notes, can_delegate=can_delegate
+    )
+    schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
+    if can_delegate:
+        schemas.append(subagent_tool_schema())
+    return format_stats(session, prompt, schemas)
+
+
 # 交互模式里 /help 列出的斜杠命令；补全候选按这个顺序展示
 SLASH_COMMANDS = (
     "/tools",
     "/prompt",
+    "/stats",
     "/permission",
     "/name",
     "/model",
@@ -836,7 +865,8 @@ async def _handle_slash_command(
 
     if name == "/help":
         renderer.info(
-            "命令：/tools 列出工具；/prompt 查看当前系统提示词；/permission [预设] 查看或切换权限；"
+            "命令：/tools 列出工具；/prompt 查看当前系统提示词；/stats 效率统计；"
+            "/permission [预设|forget <序号|all>] 查看或切换权限、撤销审批记忆；"
             "/name [user|agent <名字>] 查看或设置聊天名称；"
             "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"
             "/session 查看当前会话；/session rename <标题> 改名；/session archive 归档；"
@@ -859,6 +889,10 @@ async def _handle_slash_command(
         renderer.info(system_prompt_preview(settings, session, root, provider, extensions))
         return session, True
 
+    if name == "/stats":
+        renderer.info(session_stats_text(settings, session, root, provider, extensions))
+        return session, True
+
     if name == "/compact":
         try:
             await _compact_session_turn(settings, session, renderer, argument)
@@ -873,6 +907,27 @@ async def _handle_slash_command(
             renderer.info(f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}")
             renderer.info(f"沙箱后端：{_sandbox_backend_text(provider)}")
             renderer.info(f"可选预设：{'、'.join(PRESETS)}")
+            if session.approval_rules:
+                rules = "\n".join(
+                    f"  {index}. {rule}" for index, rule in enumerate(session.approval_rules, 1)
+                )
+                renderer.info(
+                    f"本会话始终允许的规则（{len(session.approval_rules)} 条）：\n{rules}\n"
+                    "撤销：/permission forget <序号|all>"
+                )
+            return session, True
+        if argument.split()[0] == "forget":
+            target = argument.split(maxsplit=1)[1].strip() if " " in argument else ""
+            rules = list(session.approval_rules)
+            if target == "all":
+                chosen = rules
+            elif target.isdigit() and 1 <= int(target) <= len(rules):
+                chosen = [rules[int(target) - 1]]
+            else:
+                renderer.info("用法：/permission forget <序号|all>（/permission 查看序号）")
+                return session, True
+            removed = session.remove_approval_rules(chosen)
+            renderer.info(f"已撤销 {len(removed)} 条审批规则。")
             return session, True
         try:
             changed = session.set_permission(argument)

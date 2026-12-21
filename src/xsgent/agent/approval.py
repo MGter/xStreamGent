@@ -3,6 +3,7 @@
 一次审批请求由 ApprovalService 发给应答者链，结果是封闭枚举：
 
 - allowed-once：只授权当前这一次工具调用；
+- allowed-session：允许，并记住规则（同一工具 / 命令前缀 / 升权目标），本会话后续直接放行；
 - rejected：被拒绝；
 - cancelled：请求被取消；
 - unavailable：没有应答者、应答者异常或返回了非法值（fail-closed）。
@@ -34,6 +35,7 @@ class ApprovalOutcome(StrEnum):
     """审批的封闭结果；只有 allowed-once 表示继续执行。"""
 
     ALLOWED_ONCE = "allowed-once"
+    ALLOWED_SESSION = "allowed-session"  # 允许，并在本会话内记住同类调用（审批记忆）
     REJECTED = "rejected"
     CANCELLED = "cancelled"
     UNAVAILABLE = "unavailable"
@@ -42,6 +44,60 @@ class ApprovalOutcome(StrEnum):
 def _new_request_id() -> str:
     """每次审批请求一个独立 id，用来配对 asked / decided 审计事件。"""
     return f"apr_{secrets.token_hex(6)}"
+
+
+def is_allowed(outcome: ApprovalOutcome) -> bool:
+    """allowed-once 与 allowed-session 都表示放行本次调用。"""
+    return outcome in (ApprovalOutcome.ALLOWED_ONCE, ApprovalOutcome.ALLOWED_SESSION)
+
+
+# 命令前缀取到第几个词：git status / cmake --build 这类常见“程序 + 子命令”
+_SUBCOMMAND_PROGRAMS = {
+    "git", "cargo", "npm", "pnpm", "yarn", "uv", "pip", "docker", "kubectl", "go", "make",
+    "cmake", "ctest", "meson", "ninja", "python", "python3", "pytest", "apt", "brew", "systemctl",
+}
+
+
+def command_prefix(command: str) -> str:
+    """把一条 shell 命令归一成审批记忆用的前缀：程序名（+ 子命令）。
+
+    含管道、重定向、命令替换、多条命令连接时返回空串：这类命令不做记忆，每次都问。
+    """
+    import shlex
+
+    if any(token in command for token in ("|", ";", "&&", "||", "`", "$(", ">", "<", "\n")):
+        return ""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return ""
+    # 跳过开头的环境变量赋值 FOO=1
+    while words and "=" in words[0] and not words[0].startswith("-"):
+        words = words[1:]
+    if not words:
+        return ""
+    program = words[0].rsplit("/", 1)[-1]
+    if program in _SUBCOMMAND_PROGRAMS and len(words) > 1 and not words[1].startswith("/"):
+        return f"{program} {words[1]}"
+    return program
+
+
+def approval_rule_for(
+    tool_name: str, arguments: str, requested_mode: SandboxMode | None
+) -> str | None:
+    """为一次调用生成审批记忆规则；返回 None 表示这类调用不提供“始终允许”。
+
+    规则格式：``工具名[@升权目标][:命令前缀]``，例如 ``run_command@danger-full-access:git push``。
+    """
+    target = f"@{requested_mode.value}" if requested_mode is not None else ""
+    if tool_name == "run_command":
+        try:
+            command = json.loads(arguments or "{}").get("command", "")
+        except (json.JSONDecodeError, AttributeError):
+            return None
+        prefix = command_prefix(command) if isinstance(command, str) else ""
+        return f"run_command{target}:{prefix}" if prefix else None
+    return f"{tool_name}{target}"
 
 
 @dataclass(frozen=True)
@@ -56,6 +112,7 @@ class ApprovalRequest:
     reason: str | None = None
     display_reason: str | None = None
     requested_mode: SandboxMode | None = None  # 升权目标；普通审批为 None
+    rule: str | None = None  # 可记住的审批规则；None 表示不提供“本会话始终允许”
 
 
 class ApprovalResponder(Protocol):
@@ -120,6 +177,7 @@ class ApprovalService:
         requested_mode: SandboxMode | None = None,
         session_id: str | None = None,
         agent: str = "main",
+        rule: str | None = None,
     ) -> ApprovalRequest:
         """构造一条带新 request_id 的审批请求。"""
         return ApprovalRequest(
@@ -131,6 +189,7 @@ class ApprovalService:
             reason=reason,
             display_reason=display_reason,
             requested_mode=requested_mode,
+            rule=rule,
         )
 
     def _append_audit(self, event: dict[str, object]) -> None:
@@ -163,6 +222,13 @@ class ApprovalService:
         }
         if request.requested_mode is not None:
             asked["requested_mode"] = request.requested_mode.value
+        remembered = (
+            request.rule is not None
+            and request.rule in self._session.approval_rules
+            and self._session.permission.approval is not ApprovalPolicy.NEVER
+        )
+        if remembered:
+            asked["rule"] = request.rule
         try:
             self._append_audit(asked)
         except SessionError:
@@ -170,6 +236,13 @@ class ApprovalService:
             return ApprovalOutcome.UNAVAILABLE
 
         outcome: ApprovalOutcome | None = None
+        if remembered:
+            # 审批记忆命中：不打扰用户，直接放行（审计里记为 allowed-session）
+            try:
+                self._decide_event(request, ApprovalOutcome.ALLOWED_SESSION)
+            except SessionError:
+                return ApprovalOutcome.UNAVAILABLE
+            return ApprovalOutcome.ALLOWED_SESSION
         try:
             if self._session.permission.approval is ApprovalPolicy.NEVER:
                 # 策略在应答者分发之前生效，后来的应答者也无法绕过
@@ -203,8 +276,15 @@ class ApprovalService:
             self._decide_event(request, outcome)
         except SessionError:
             # 失败时只影响“允许”：写不下决定就不能放行
-            if outcome is ApprovalOutcome.ALLOWED_ONCE:
+            if is_allowed(outcome):
                 return ApprovalOutcome.UNAVAILABLE
+        if outcome is ApprovalOutcome.ALLOWED_SESSION:
+            if request.rule is None:
+                outcome = ApprovalOutcome.ALLOWED_ONCE  # 没有可记的规则：只放行这一次
+            else:
+                # 记不住只影响以后，本次仍然放行
+                with contextlib.suppress(SessionError):
+                    self._session.add_approval_rule(request.rule)
         return outcome
 
 
@@ -223,15 +303,31 @@ def terminal_responder() -> ApprovalResponder:
                 f"{source}申请将 {request.tool_name} 的权限提升到 "
                 f"{request.requested_mode.value}：{reason}。{prompt}"
             )
+        if request.rule is None:
+            try:
+                approved = await asyncio.to_thread(click.confirm, prompt, default=False)
+            except (click.Abort, EOFError, OSError):
+                # 标准输入关闭或不是可交互终端：没有可用的审批通道
+                return ApprovalOutcome.UNAVAILABLE
+            except KeyboardInterrupt:
+                return ApprovalOutcome.CANCELLED
+            return ApprovalOutcome.ALLOWED_ONCE if approved else ApprovalOutcome.REJECTED
+        prompt += f"（y 允许一次 / a 本会话始终允许「{request.rule}」 / n 拒绝）"
         try:
-            approved = await asyncio.to_thread(click.confirm, prompt, default=False)
+            answer = await asyncio.to_thread(
+                click.prompt,
+                prompt,
+                default="n",
+                type=click.Choice(["y", "a", "n"], case_sensitive=False),
+                show_choices=False,
+            )
         except (click.Abort, EOFError, OSError):
-            # 标准输入关闭或不是可交互终端：没有可用的审批通道
             return ApprovalOutcome.UNAVAILABLE
         except KeyboardInterrupt:
             return ApprovalOutcome.CANCELLED
-        if approved:
-            return ApprovalOutcome.ALLOWED_ONCE
-        return ApprovalOutcome.REJECTED
+        return {
+            "y": ApprovalOutcome.ALLOWED_ONCE,
+            "a": ApprovalOutcome.ALLOWED_SESSION,
+        }.get(str(answer).lower(), ApprovalOutcome.REJECTED)
 
     return respond

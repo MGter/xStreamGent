@@ -222,6 +222,7 @@ class ToolContext:
     policy: SandboxExecutionPolicy | None = None
     provider: SandboxProvider | None = None
     files: FileStateTracker | None = None  # 读写状态跟踪；None 表示不检查
+    spill_dir: Path | None = None  # 长输出留底目录（会话目录）；None 用本进程临时目录
 
     def record_file(self, path: Path) -> None:
         if self.files is not None:
@@ -395,7 +396,10 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
         raise ToolError(f"写入文件失败：{exc}") from exc
     context.record_file(path)
     # 显示相对路径更短；danger 模式下文件可能在根目录之外，这时直接显示绝对路径
-    return f"已写入 {context.display_path(path)}（{len(args.content)} 字符）"
+    from xsgent.agent.syntax_check import syntax_note
+
+    shown = context.display_path(path)
+    return f"已写入 {shown}（{len(args.content)} 字符）" + syntax_note(path, args.content)
 
 
 def _edit_diff(old_text: str, new_text: str, shown: str) -> str:
@@ -466,7 +470,10 @@ async def _edit_file(args: EditFileArgs, context: ToolContext) -> str:
     context.record_file(path)
     shown = context.display_path(path).as_posix()
     replaced = count if args.replace_all else 1
-    return f"已编辑 {shown}（替换 {replaced} 处）\n{_edit_diff(text, updated, shown)}"
+    from xsgent.agent.syntax_check import syntax_note
+
+    diff = _edit_diff(text, updated, shown)
+    return f"已编辑 {shown}（替换 {replaced} 处）\n{diff}" + syntax_note(path, updated)
 
 
 def _windows_oem_encoding() -> str:
@@ -565,6 +572,22 @@ def _restore_windows_labels(context: ToolContext) -> None:
     restore_labels(roots)
 
 
+def _compact_command_output(text: str, command: str, context: ToolContext) -> str:
+    """长输出精简为摘要（全部脱敏），完整原文留底并附上回读提示。"""
+    # 延迟导入：result_tools 依赖本模块的 Tool 等类型
+    from xsgent.agent.output_filter import compact_output, redact
+    from xsgent.agent.result_tools import save_spill, spill_notice
+
+    result = compact_output(text, command=command)
+    if not result.compacted:
+        return result.text
+    try:
+        ref = save_spill(context, redact(text))
+    except OSError:  # 留底失败不影响结果
+        return result.text
+    return f"{result.text}\n{spill_notice(ref, result.original_lines)}"
+
+
 async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
     """run_command 工具的实现：沙箱包装、超时杀进程树、输出分类。"""
     policy = context.effective_policy
@@ -604,12 +627,13 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
 
     stdout = _decode(raw_stdout)
     stderr = _decode(raw_stderr)
-    output = truncate_output(_combine_output(stdout, stderr))
+    combined = _combine_output(stdout, stderr)
+    output = await asyncio.to_thread(_compact_command_output, combined, args.command, context)
     returncode = proc.returncode if proc.returncode is not None else 1
 
     if returncode != 0 and confined is not None:
         # Windows 的 cmd 会把重定向失败等拒绝信息打到 stdout，分类时合并两路输出
-        detail_text = output if IS_WINDOWS else stderr
+        detail_text = combined if IS_WINDOWS else stderr
         failure = classify_failure(confined, returncode, detail_text)
         if failure is ConfinedFailure.RUNNER_FAILURE:
             detail = stderr.strip() or f"退出码 {returncode}"
@@ -849,10 +873,12 @@ def build_default_registry(
     )
     # grep / glob 在单独模块里（它依赖本模块的 Tool 等类型），这里延迟导入避免循环
     from xsgent.agent.calc_tool import register_calc_tool
+    from xsgent.agent.result_tools import register_result_tools
     from xsgent.agent.search_tools import register_search_tools
     from xsgent.agent.symbols.tools import register_symbol_tools
 
     register_search_tools(registry)
     register_symbol_tools(registry)
     register_calc_tool(registry)
+    register_result_tools(registry)
     return registry

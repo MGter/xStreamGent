@@ -87,3 +87,24 @@ def test_environment_note_with_git(tmp_path: Path) -> None:
     assert "- Current branch: main" in note
     assert "?? new.txt" in note
     assert "first commit" in note
+
+
+def test_fingerprint_cmake_and_python(tmp_path: Path) -> None:
+    from xsgent.agent.fingerprint import detect_project
+
+    (tmp_path / "CMakeLists.txt").write_text("project(x)\nenable_testing()\n", encoding="utf-8")
+    (tmp_path / ".clang-format").write_text("BasedOnStyle: LLVM\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[tool.ruff]\nline-length = 100\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("", encoding="utf-8")
+    text = "\n".join(detect_project(tmp_path).lines())
+    assert "CMake (C/C++)" in text and "Python" in text
+    assert "ctest --test-dir build" in text
+    assert "clang-format -i" in text and "uv run ruff format" in text
+    note = environment_note(tmp_path)
+    assert "- Build:" in note
+
+
+def test_fingerprint_empty(tmp_path: Path) -> None:
+    from xsgent.agent.fingerprint import detect_project
+
+    assert detect_project(tmp_path).lines() == []

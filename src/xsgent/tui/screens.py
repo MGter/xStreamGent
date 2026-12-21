@@ -105,6 +105,7 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", "allow", "允许一次"),
+        Binding("a", "allow_session", "本会话始终允许"),
         Binding("n", "reject", "拒绝"),
         Binding("escape", "reject", "拒绝", show=False),
     ]
@@ -128,11 +129,13 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
             with VerticalScroll(id="approval-scroll"):
                 yield Static(self._build_body(dark=dark), id="approval-body")
             with Horizontal(id="approval-actions"):
-                yield Static(
-                    Text("y 允许一次 · n / Esc / Enter（默认焦点）拒绝", style="dim"),
-                    id="approval-keys",
-                )
+                keys = "y 允许一次 · n / Esc / Enter（默认焦点）拒绝"
+                if self.request.rule is not None:
+                    keys = "y 允许一次 · a 本会话始终允许 · n / Esc / Enter（默认焦点）拒绝"
+                yield Static(Text(keys, style="dim"), id="approval-keys")
                 yield Button("允许一次 (y)", id="allow", variant="success")
+                if self.request.rule is not None:
+                    yield Button("始终允许 (a)", id="allow-session", variant="primary")
                 yield Button("拒绝 (n)", id="reject", variant="error")
 
     def _build_body(self, *, dark: bool = True) -> RenderableType:
@@ -162,6 +165,11 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
                 header.append("\n")
                 header.append("说明        ", style="dim")
                 header.append(request.display_reason)
+
+        if request.rule is not None:
+            header.append("\n")
+            header.append("始终允许时  ", style="dim")
+            header.append(f"本会话内记住「{request.rule}」", style="#8b949e")
 
         parts: list[RenderableType] = [header]
 
@@ -213,11 +221,18 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
         self.query_one("#reject", Button).focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        allowed = event.button.id == "allow"
-        self.dismiss(ApprovalOutcome.ALLOWED_ONCE if allowed else ApprovalOutcome.REJECTED)
+        outcome = {
+            "allow": ApprovalOutcome.ALLOWED_ONCE,
+            "allow-session": ApprovalOutcome.ALLOWED_SESSION,
+        }.get(event.button.id or "", ApprovalOutcome.REJECTED)
+        self.dismiss(outcome)
 
     def action_allow(self) -> None:
         self.dismiss(ApprovalOutcome.ALLOWED_ONCE)
+
+    def action_allow_session(self) -> None:
+        if self.request.rule is not None:
+            self.dismiss(ApprovalOutcome.ALLOWED_SESSION)
 
     def action_reject(self) -> None:
         self.dismiss(ApprovalOutcome.REJECTED)
