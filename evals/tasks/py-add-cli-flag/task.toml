@@ -1,0 +1,4 @@
+title = "给命令行工具加一个参数"
+prompt = "给 wc.py 加一个 --lines（短选项 -l）参数：给出时输出 \"lines: <行数>\" 而不是单词数；不给时行为不变。顺便把用法写进 --help。"
+timeout = 600
+check = "{python} {task_dir}/check.py"

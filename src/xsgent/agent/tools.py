@@ -898,6 +898,7 @@ def build_default_registry(
     )
     # grep / glob 在单独模块里（它依赖本模块的 Tool 等类型），这里延迟导入避免循环
     from xsgent.agent.calc_tool import register_calc_tool
+    from xsgent.agent.lsp.tools import register_lsp_tools
     from xsgent.agent.result_tools import register_result_tools
     from xsgent.agent.search_tools import register_search_tools
     from xsgent.agent.symbols.tools import register_symbol_tools
@@ -906,4 +907,5 @@ def build_default_registry(
     register_symbol_tools(registry)
     register_calc_tool(registry)
     register_result_tools(registry)
+    register_lsp_tools(registry)  # 只有 PATH 里有 clangd 时才注册
     return registry

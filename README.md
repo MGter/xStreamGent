@@ -151,7 +151,11 @@
 - [x] 模型层：`llm_max_retries` / `llm_timeout_seconds` 可配置；首字前断流自动重试；解析 `reasoning_content`
 - [x] 无头：`run --output-format json`、stdin 输入、规范退出码
 - [x] 符号导航 `outline` / `read_symbol` / `find_symbol`：Python 内置（ast）；C/C++、HTML/CSS 按需安装
-  可选依赖（`uv sync --extra cpp --extra web` 或 `pip install 'xsgent[cpp,web]'`），`xsgent langs` 查看状态
+  可选依赖（`uv sync --extra cpp --extra web` 或 `pip install 'xsgent[cpp,web]'`），`xsgent langs` 查看状态；
+  TypeScript/TSX/JavaScript/Rust/Go/Java 用 `xsgent[langs]`（也可改用 tree-sitter-language-pack）
+- [x] C/C++ 语义导航 `lsp_definition` / `lsp_references`：PATH 里有 clangd 时自动启用（按需启动，
+  需要 `compile_commands.json`：`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build`）
+- [x] 评测 `evals/`：12 条固定任务，`uv run python evals/run.py [--dry-run | --compare a.json b.json]`
 - [x] 确定性能力：`calculate` 计算器（精确整数/分数/日期时间）；环境信息含日期、星期、本地时间；
   系统提示词在 TUI 新会话开头折叠显示，`/prompt` 随时查看
 - [ ] 确定性能力（续）：编辑后语法检查、命令输出精简 + 留底回读、`/goal --check`、项目指纹、

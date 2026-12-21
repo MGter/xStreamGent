@@ -1,0 +1,5 @@
+title = "按规格实现 C 函数"
+prompt = "按 duration.h 里的规格实现 duration.c 中的 parse_duration（目前只是返回 -1 的占位实现）。用 cc 编译验证，只用 C 标准库。"
+timeout = 600
+check = "{python} {task_dir}/check.py"
+requires = ["cc"]

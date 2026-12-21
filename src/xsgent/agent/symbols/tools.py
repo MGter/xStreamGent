@@ -191,7 +191,9 @@ def _find(args: FindSymbolArgs, base: Path, context: ToolContext) -> str:
     lines: list[str] = []
     if hits:
         # 搜索要全：所有匹配都列出，按匹配程度 → 定义优先于声明 → 路径 → 行号排序
-        hits.sort(key=lambda item: (item[0], item[2].decl, item[1], item[2].start))
+        hits.sort(
+            key=lambda item: (item[0], item[2].decl, item[2].secondary, item[1], item[2].start)
+        )
         chosen = [(shown, s) for _, shown, s in hits]
         lines = [f"{shown}:{_range(s)}  {s.label()}" for shown, s in chosen[:MAX_FIND_RESULTS]]
         if len(chosen) > MAX_FIND_RESULTS:

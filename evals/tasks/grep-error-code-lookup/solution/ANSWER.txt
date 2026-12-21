@@ -1,0 +1,3 @@
+E4721 在 services/orders/worker.py 里定义（ORDERS_WORKER_RETRY_EXHAUSTED）；services/orders/api.py 只是引用，docs/oncall.md 只是提到。
+
+ANSWER: services/orders/worker.py

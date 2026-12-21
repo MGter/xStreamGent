@@ -1,0 +1,5 @@
+title = "修复 CMake 项目的编译错误"
+prompt = "这个 CMake 项目编译不过（cmake -S . -B build && cmake --build build）。找出编译错误并修复，不要修改 src/main.cpp。修好后运行 build/counter_app 应输出 total=6 和 max=3。"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+requires = ["cmake", "c++"]

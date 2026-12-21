@@ -1,0 +1,4 @@
+title = "修复失败的单元测试"
+prompt = "运行 test_stats.py 里的单元测试（python -m unittest test_stats），有测试失败。找到 stats.py 里的 bug 并修复，不要修改测试文件。"
+timeout = 600
+check = "{python} {task_dir}/check.py"

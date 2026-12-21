@@ -1,0 +1,4 @@
+缓冲区满（count == RB_CAPACITY）时，rb_push 先把 tail 前移一格、count 减一，相当于丢弃最旧的那条数据，
+然后照常把新值写到 head 位置并前移 head，最后返回 true 表示有旧数据被挤掉。
+
+ANSWER: overwrite

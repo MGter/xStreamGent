@@ -1,0 +1,14 @@
+2026-12-01 03:12:00,101 INFO app.server latency avg=120.50 p95=180.00
+2026-12-01 03:12:00,102 INFO app.server cpu avg=0.42 p95=0.77
+2026-12-01 03:13:00,087 ERROR app.scheduler flush failed
+Traceback (most recent call last):
+  File "/srv/app/scheduler.py", line 41, in tick
+    server.flush(collector.drain())
+  File "/srv/app/server.py", line 13, in flush
+    for name, values in summarize(report).items():
+  File "/srv/app/metrics.py", line 21, in summarize
+    name: {"avg": average(samples), "p95": percentile(samples, 95)}
+  File "/srv/app/metrics.py", line 7, in average
+    return sum(samples) / len(samples)
+ZeroDivisionError: division by zero
+2026-12-01 03:13:00,088 DEBUG app.scheduler report keys=['latency', 'cpu', 'errors'] sizes=[57, 60, 0]

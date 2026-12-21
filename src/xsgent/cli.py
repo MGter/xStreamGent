@@ -1733,10 +1733,20 @@ def langs() -> None:
         exts = " ".join(lang.extensions)
         if lang.available():
             source = "内置" if lang.extra is None else f"可选依赖 xsgent[{lang.extra}]"
-            console.print(f"✓ {lang.label:<7} {source}  {exts}")
+            if lang.extra is not None and not lang.dedicated_available():
+                source = "tree-sitter-language-pack"
+            console.print(f"✓ {lang.label:<10} {source}  {exts}")
         else:
-            console.print(f"✗ {lang.label:<7} 未安装  {exts}", style="yellow")
+            console.print(f"✗ {lang.label:<10} 未安装  {exts}", style="yellow")
             console.print(f"    {lang.install_hint()}", style="dim")
+    from xsgent.agent.lsp.tools import find_clangd
+
+    clangd = find_clangd()
+    if clangd is not None:
+        console.print(f"✓ {'clangd':<10} C/C++ 语义导航 lsp_definition / lsp_references  {clangd}")
+    else:
+        console.print(f"✗ {'clangd':<10} 未找到（可选：C/C++ 语义导航 lsp_*）", style="yellow")
+        console.print("    安装 clangd 并放进 PATH（或用 XSGENT_CLANGD 指定路径）", style="dim")
 
 
 @main.command()
