@@ -39,7 +39,6 @@ from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider
 from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
-from xsgent.agent.tools import build_default_registry
 from xsgent.cli import (
     SLASH_COMMANDS,
     _handle_goal_command,
@@ -55,6 +54,7 @@ from xsgent.config import Settings, model_display
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.llm import LLMError, ToolCall, preload_sdk
 from xsgent.logs import get_logger, install_asyncio_handler, preview
+from xsgent.remote.active import workspace_registry
 from xsgent.render import format_count
 from xsgent.tui.explorer import Explorer
 from xsgent.tui.formatting import write_file_change
@@ -99,6 +99,15 @@ from xsgent.tui.widgets import (
     WelcomeBanner,
     transcript_widgets,
 )
+
+
+def _is_remote_root(root: Path) -> bool:
+    """root 是当前远程工作区（--remote）的根：它不在本机磁盘上。"""
+    from xsgent.remote.active import active
+
+    workspace = active()
+    return workspace is not None and root == workspace.root
+
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam
@@ -1485,7 +1494,7 @@ class XsgentApp(App[None]):
         prompt = self.query_one(PromptInput)
         self._drafts[self._session.id] = prompt.value
         new_root = Path(session.cwd).resolve()
-        if not new_root.is_dir():
+        if not new_root.is_dir() and not _is_remote_root(new_root):
             self.notify(f"工作区不存在：{new_root}", severity="error")
             return
         if new_root != self._root.resolve():
@@ -1786,7 +1795,7 @@ class XsgentApp(App[None]):
         renderer = view.renderer
         renderer.user(question)
         try:
-            registry = build_default_registry(
+            registry = workspace_registry(
                 view.root,
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider,

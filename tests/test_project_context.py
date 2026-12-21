@@ -108,3 +108,25 @@ def test_fingerprint_empty(tmp_path: Path) -> None:
     from xsgent.agent.fingerprint import detect_project
 
     assert detect_project(tmp_path).lines() == []
+
+
+def test_agents_md_bootstrap_note_only_when_missing(tmp_path: Path) -> None:
+    from xsgent.project_context import agents_md_bootstrap_note
+
+    repo = tmp_path / "repo"
+    sub = repo / "pkg"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    note = agents_md_bootstrap_note(sub)
+    assert note is not None and str(repo / "AGENTS.md") in note  # 写到仓库根
+    (sub / "XSGENT.md").write_text("rules", "utf-8")
+    assert agents_md_bootstrap_note(sub) is None
+
+
+def test_bootstrap_note_only_for_top_level_agent(tmp_path: Path) -> None:
+    from xsgent.agent.loop import _project_note
+
+    top = _project_note(tmp_path, 0) or ""
+    child = _project_note(tmp_path, 1) or ""
+    assert "AGENTS.md first" in top
+    assert "AGENTS.md first" not in child

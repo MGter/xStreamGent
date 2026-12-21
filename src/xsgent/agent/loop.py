@@ -10,6 +10,7 @@ import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
 from collections.abc import Callable, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
+from pathlib import Path  # 工作区根目录
 from typing import TYPE_CHECKING, Any
 
 # 消息和工具参数在 OpenAI SDK 里的类型
@@ -84,6 +85,7 @@ from xsgent.llm import (  # 模型客户端和流式事件类型
 from xsgent.logs import get_logger, preview  # 运行日志
 from xsgent.persona import persona_prompt_note  # ~/.xsgent/SOUL.md 与 USER.md
 from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
+    agents_md_bootstrap_note,
     environment_note,
     project_instructions_note,
 )
@@ -292,6 +294,41 @@ def parse_escalation(
     return EscalationRequest(target, justification)
 
 
+def _project_note(root: Path, depth: int, registry: ToolRegistry | None = None) -> str | None:
+    """项目指令；顶层代理在项目缺 AGENTS.md 时追加“先写 AGENTS.md”的要求（子代理不管）。
+
+    远程工作区时两者都由远端宿主采集（读的是远端的 AGENTS.md）。
+    """
+    remote = registry.remote if registry is not None else None
+    if remote is not None:
+        try:
+            notes = remote.context_notes(environment=False)
+        except Exception as exc:  # 远端暂时不可用：本轮不带项目指令，不让回合失败
+            _log.info("远端项目指令采集失败：%s", exc)
+            return None
+        note = notes.get("project_note")
+        bootstrap = notes.get("bootstrap_note") if depth == 0 else None
+    else:
+        note = project_instructions_note(root)
+        bootstrap = agents_md_bootstrap_note(root) if depth == 0 else None
+    if note and bootstrap:
+        return note + bootstrap
+    return note or bootstrap
+
+
+def _environment_for(registry: ToolRegistry) -> str:
+    """环境信息：本地工作区现场采集；远程工作区取远端宿主采集的（会话内缓存）。"""
+    if registry.remote is not None:
+        try:
+            return registry.remote.environment_note()
+        except Exception as exc:
+            _log.info("远端环境信息采集失败：%s", exc)
+            return (
+                f"\n\n# Environment\n- Remote workspace via SSH: {registry.remote.target.display()}"
+            )
+    return environment_note(registry.root)
+
+
 def compose_system_prompt(
     session: Session,
     registry: ToolRegistry,
@@ -325,10 +362,8 @@ def compose_system_prompt(
         subagent_note=SUBAGENT_SYSTEM_NOTE if can_delegate else None,
         extension_notes=extension_notes,
         persona_note=persona_prompt_note(),  # 每轮重读 SOUL.md / USER.md，改完即生效
-        project_note=project_instructions_note(registry.root),  # 每轮重读 AGENTS.md
-        environment_note=environment
-        if environment is not None
-        else environment_note(registry.root),
+        project_note=_project_note(registry.root, session.depth, registry),  # 每轮重读 AGENTS.md
+        environment_note=environment if environment is not None else _environment_for(registry),
     )
 
 
@@ -689,7 +724,7 @@ class Agent:
             )
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         if self._environment_note is None:
-            self._environment_note = environment_note(self._registry.root)
+            self._environment_note = _environment_for(self._registry)
         expert_note = (
             self._features.expert_note() if self._subagents.can_delegate(session.depth) else None
         )
@@ -892,14 +927,17 @@ class Agent:
 
     async def _checkpoint(self, session: Session, question: str) -> None:
         """回合开始前的 git 检查点；失败只记日志，不影响回合。"""
-        from xsgent.agent.git_state import GitStateError, create_checkpoint
+        from xsgent.agent.git_state import create_checkpoint
 
         index = len(session.checkpoints) + 1
         try:
-            checkpoint = await asyncio.to_thread(
-                create_checkpoint, self._registry.root, session.id, index, question
-            )
-        except (GitStateError, OSError) as exc:
+            if self._registry.remote is not None:
+                checkpoint = await self._remote_checkpoint(session.id, index, question)
+            else:
+                checkpoint = await asyncio.to_thread(
+                    create_checkpoint, self._registry.root, session.id, index, question
+                )
+        except Exception as exc:  # 检查点失败（含远端错误）不影响回合
             _log.info("检查点跳过 session=%s：%s", session.id, exc)
             return
         if checkpoint is not None:
@@ -910,6 +948,20 @@ class Agent:
                 label=preview(question, 60),
             )
 
+    async def _remote_checkpoint(self, session_id: str, index: int, question: str) -> Any:
+        """远程工作区：检查点在远端仓库里创建。"""
+        from types import SimpleNamespace
+
+        remote = self._registry.remote
+        assert remote is not None
+        data = await remote.call(
+            "checkpoint",
+            {"session_id": session_id, "index": index, "label": question},
+        )
+        if not isinstance(data, dict):
+            return None
+        return SimpleNamespace(ref=str(data["ref"]), commit=str(data["commit"]))
+
     def _read_key(
         self, call: ToolCall
     ) -> tuple[tuple[str, int, int | None], tuple[int, int]] | None:
@@ -919,14 +971,22 @@ class Agent:
         try:
             args = json.loads(call.arguments or "{}")
             path = (self._registry.root / str(args["path"])).resolve()
-            stat = path.stat()
-        except (ValueError, KeyError, TypeError, OSError):
+            remote = self._registry.remote
+            if remote is not None:
+                stamp = remote.call_sync("stat", {"path": str(path)})
+                if not isinstance(stamp, list):
+                    return None
+                mtime_ns, size = int(stamp[0]), int(stamp[1])
+            else:
+                stat = path.stat()
+                mtime_ns, size = stat.st_mtime_ns, stat.st_size
+        except Exception:
             return None
         offset = args.get("offset") or 1
         limit = args.get("limit")
         if not isinstance(offset, int) or not (limit is None or isinstance(limit, int)):
             return None
-        return (str(path), offset, limit), (stat.st_mtime_ns, stat.st_size)
+        return (str(path), offset, limit), (mtime_ns, size)
 
     @staticmethod
     def _has_tool_result(session: Session, call_id: str) -> bool:
@@ -1230,6 +1290,10 @@ class Agent:
         if spec is not None and spec.tools == "read_only":
             child_registry = child_registry.fork(include=lambda tool: tool.read_only)
         worktree = None
+        if isolation == "worktree" and self._registry.remote is not None:
+            # 远程工作区暂不支持 worktree：降级为共享工作区并告知
+            isolation = "none"
+            self._on_notice(f"子代理 {label}：远程工作区不支持 worktree 隔离，改为共享工作区")
         if isolation == "worktree":
             from xsgent.agent.git_state import (
                 GitStateError,

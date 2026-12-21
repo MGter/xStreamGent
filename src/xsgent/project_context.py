@@ -114,6 +114,37 @@ def project_instructions_note(cwd: Path, home: Path | None = None) -> str | None
     return "".join(parts)
 
 
+def has_project_instructions(cwd: Path) -> bool:
+    """仓库根（无 git 时为工作区）到工作区路径上是否已有 AGENTS.md / XSGENT.md（不算全局那份）。"""
+    workspace = cwd.resolve()
+    top = find_repo_root(workspace) or workspace
+    chain = [workspace, *workspace.parents]
+    return any(
+        (directory / name).is_file()
+        for directory in chain[: chain.index(top) + 1]
+        for name in INSTRUCTION_FILENAMES
+    )
+
+
+def agents_md_bootstrap_note(cwd: Path) -> str | None:
+    """项目还没有 AGENTS.md 时，要求代理在动手执行任务之前先写一份；已有则返回 None。"""
+    if has_project_instructions(cwd):
+        return None
+    target = (find_repo_root(cwd.resolve()) or cwd.resolve()) / "AGENTS.md"
+    return (
+        "\n\n# AGENTS.md first\n"
+        f"This project has no AGENTS.md yet. Before carrying out the user's first task that "
+        f"works on the codebase (changing code, running builds or tests, multi-step work), "
+        f"first create {target}: explore the repository with tools, then write a concise "
+        "file covering what the project is, its layout (key directories and entry points), "
+        "the exact build / test / lint / format commands, and the coding conventions you "
+        "observed. Only write what you verified in the files; do not invent commands. Keep it "
+        "short (well under 200 lines), tell the user in one line that you created it, then "
+        "continue with the task. Skip this for pure questions or chat that need no work on "
+        "the codebase, and if the user declines it, do not bring it up again."
+    )
+
+
 def environment_note(cwd: Path, *, today: date | None = None, now: datetime | None = None) -> str:
     """采集运行环境：日期时间（会话开始时）、平台、工作区与 git 状态摘要。"""
     workspace = cwd.resolve()

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
+import functools  # --remote 包装子命令
 import json  # run --output-format json
+import os  # --remote 的密码环境变量
 import sys  # 用来指定进程退出码、判断是否为终端
 import time  # run 的耗时统计
 from collections.abc import Callable, Sequence  # 回调与 responders 参数类型
@@ -50,7 +52,7 @@ from xsgent.agent.subagent import (  # 一次性子代理：/tools 展示与提�
     SUBAGENT_TOOL_NAME,
 )
 from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
-from xsgent.agent.tools import ToolRegistry, build_default_registry  # 工具注册表
+from xsgent.agent.tools import ToolRegistry  # 工具注册表
 from xsgent.config import (  # 配置加载与模型名校验
     ConfigError,
     Settings,
@@ -63,6 +65,7 @@ from xsgent.config import (  # 配置加载与模型名校验
 from xsgent.extensions.mcp_client import McpManager, McpServerState  # MCP 连接状态
 from xsgent.extensions.runtime import ExtensionRuntime  # 插件与 MCP 扩展运行时
 from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
+from xsgent.remote.active import workspace_registry  # 本地或远程（--remote）工作区
 from xsgent.render import (  # 终端输出的角色化排版
     ChatRenderer,
     TerminalRenderer,
@@ -599,7 +602,7 @@ def system_prompt_preview(
     """当前会话此刻会发给模型的系统提示词：首行是摘要，其余是全文（TUI 里首行折叠显示）。"""
     from xsgent.agent.context import estimate_tokens
 
-    registry = build_default_registry(
+    registry = workspace_registry(
         root, confine_to_root=confines_to_workspace(session.permission), provider=provider
     )
     notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
@@ -683,7 +686,7 @@ def session_stats_text(
     from xsgent.agent.subagent import subagent_tool_schema
     from xsgent.agent.todo import todo_tool_schema
 
-    registry = build_default_registry(
+    registry = workspace_registry(
         root, confine_to_root=confines_to_workspace(session.permission), provider=provider
     )
     notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
@@ -1220,7 +1223,7 @@ async def _handle_slash_command(
             PermissionDecision.DENY: "拒绝",
         }
         state = session.permission
-        registry = build_default_registry(
+        registry = workspace_registry(
             root,
             confine_to_root=confines_to_workspace(state),
             provider=provider,
@@ -1400,7 +1403,7 @@ def _chat_loop(
 
             # 一轮对话：每次 asyncio.run 使用新的事件循环和新的 LLM 客户端
             try:
-                registry = build_default_registry(
+                registry = workspace_registry(
                     root,
                     confine_to_root=confines_to_workspace(session.permission),
                     provider=provider,
@@ -1443,7 +1446,7 @@ def _start_chat(
         agent_name=session.agent_name,
         status_enabled=status_enabled,
     )
-    provider = select_sandbox_provider()
+    provider = workspace_provider()
     renderer.banner(
         _banner_headline(settings, session, cwd, provider),
         _banner_session_line(session, resumed=resumed),
@@ -1467,8 +1470,81 @@ def _status_enabled(console: Console, no_status: bool) -> bool:
     return default_status_enabled(console)
 
 
+def workspace_provider() -> SandboxProvider | None:
+    """沙箱后端：远程模式下报告远端宿主的后端，否则探测本机。"""
+    from xsgent.remote.active import active
+
+    if active() is not None:
+        from xsgent.remote.active import workspace_provider as remote_provider
+
+        return remote_provider()
+    return select_sandbox_provider()
+
+
+def _connect_remote(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
+    """--remote：解析参数时就连上远端（部署宿主、认证），登记为当前工作区。"""
+    del ctx, param
+    if not value:
+        return
+    from xsgent.remote.active import set_active
+    from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
+    from xsgent.remote.protocol import RemoteError
+    from xsgent.remote.target import RemoteTarget
+
+    try:
+        target = RemoteTarget.parse(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--remote") from exc
+
+    def notice(text: str) -> None:
+        click.echo(text, err=True)
+
+    password = os.environ.get(PASSWORD_ENV)
+    notice(f"连接远程工作区 {target.display()} …")
+    workspace = RemoteWorkspace(target, password=password, notice=notice)
+    try:
+        workspace.start()
+    except RemoteError as exc:
+        workspace.close()
+        denied = "Permission denied" in str(exc) or "Too many authentication" in str(exc)
+        if password is not None or not denied or not _stdin_is_interactive():
+            raise click.ClickException(f"无法连接远程工作区：{exc}") from exc
+        password = click.prompt(f"{target.destination} 的密码", hide_input=True, err=True)
+        workspace = RemoteWorkspace(target, password=password, notice=notice)
+        try:
+            workspace.start()
+        except RemoteError as retry:
+            workspace.close()
+            raise click.ClickException(f"无法连接远程工作区：{retry}") from retry
+    set_active(workspace)
+    notice(f"已连接：{workspace.describe()}")
+
+
 def _common_options(func: Any) -> Any:
-    """给子命令加上公共的 --cwd / --permission / 名称选项。"""
+    """给子命令加上公共的 --cwd / --permission / 名称 / --remote 选项。"""
+
+    command = func  # 下面 func 会被重新赋值，闭包里固定住原始命令函数
+
+    @functools.wraps(command)
+    def with_workspace(*args: Any, **kwargs: Any) -> Any:
+        from xsgent.remote.active import workspace_root
+
+        if isinstance(kwargs.get("cwd"), Path):
+            kwargs["cwd"] = workspace_root(kwargs["cwd"])  # --remote 时换成远端工作区根
+        return command(*args, **kwargs)
+
+    func = click.option(
+        "--remote",
+        metavar="USER@HOST:PATH",
+        envvar="XSGENT_REMOTE",
+        expose_value=False,
+        callback=_connect_remote,
+        help=(
+            "远程工作区：通过 SSH 在另一台机器上执行所有工作区操作（文件、搜索、命令、git），"
+            "例如 user@10.0.0.5:~/proj 或 ssh://user@host:2222/path。"
+            "沿用 ~/.ssh 配置与密钥；需要密码时交互输入或设置 XSGENT_SSH_PASSWORD。"
+        ),
+    )(with_workspace)
     func = click.option(
         "--no-status",
         is_flag=True,
@@ -1719,12 +1795,12 @@ def run(
         model=session.model or settings.model,
         permission=session.permission.describe(),
     )
-    provider = select_sandbox_provider()
+    provider = workspace_provider()
     _print_permission_warning(session.permission, renderer, provider)
     if resumed:
         _announce_session(session, renderer, resumed=True)
     renderer.user(question)
-    registry = build_default_registry(
+    registry = workspace_registry(
         cwd,
         confine_to_root=confines_to_workspace(session.permission),
         provider=provider,
@@ -1818,7 +1894,7 @@ def tui(
         user_name=user_name,
         agent_name=agent_name,
     )
-    provider = select_sandbox_provider()
+    provider = workspace_provider()
     app = XsgentApp(
         settings=settings,
         root=cwd,
@@ -1882,3 +1958,71 @@ def sessions() -> None:
             f"合计 {format_count(summary.usage.total_tokens)} · 目录 {summary.cwd}",
             highlight=False,
         )
+
+
+@main.group()
+def remote() -> None:
+    """远程工作区（--remote）的部署与自检。"""
+
+
+@remote.command("check")
+@click.argument("target", metavar="USER@HOST:PATH")
+def remote_check(target: str) -> None:
+    """连接远程工作区并做一轮只读自检：宿主信息、glob、read_file、grep、run_command。"""
+    from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
+    from xsgent.agent.tools import ToolError
+    from xsgent.remote.active import active
+
+    _connect_remote(click.get_current_context(), click.Argument(["target"]), target)
+    workspace = active()
+    assert workspace is not None
+    info = workspace.hello
+    click.echo(f"宿主：{info.get('user')}@{info.get('hostname')}  {info.get('platform')}")
+    click.echo(f"Python：{info.get('python')}  工作区：{workspace.root}")
+    click.echo(f"沙箱后端：{_sandbox_backend_text(workspace_provider())}")
+    if workspace.uploaded:
+        click.echo(f"本次上传：{', '.join(workspace.uploaded)}")
+    click.echo(f"远端工具：{', '.join(workspace.tool_names)}")
+    registry = workspace_registry(workspace.root)
+    policy = SandboxExecutionPolicy(SandboxMode.READ_ONLY, workspace.root)
+
+    async def step(label: str, name: str, arguments: dict[str, Any]) -> str | None:
+        started = time.monotonic()
+        try:
+            output = await registry.execute(name, json.dumps(arguments), policy=policy)
+        except ToolError as exc:
+            click.echo(f"✗ {label}（{name}）：{exc}")
+            return None
+        lines = output.strip().splitlines()
+        head = lines[0][:120] if lines else ""
+        elapsed = (time.monotonic() - started) * 1000
+        click.echo(f"✓ {label}（{name}，{elapsed:.0f} ms）：{head}")
+        return output
+
+    async def run_checks() -> bool:
+        ok = True
+        listing = await step("列出文件", "glob", {"pattern": "*"})
+        ok &= listing is not None
+        candidates = [
+            line.strip()
+            for line in (listing or "").splitlines()
+            if line.strip() and not line.startswith(("共", "（", "("))
+        ][:5]
+        for candidate in candidates:  # 跳过二进制等读不了的文件，读到一个文本文件即可
+            try:
+                await registry.execute(
+                    "read_file", json.dumps({"path": candidate, "limit": 1}), policy=policy
+                )
+            except ToolError:
+                continue
+            ok &= await step("读取文件", "read_file", {"path": candidate, "limit": 5}) is not None
+            break
+        ok &= await step("搜索内容", "grep", {"pattern": ".", "head_limit": 3}) is not None
+        ok &= await step("执行命令", "run_command", {"command": "uname -a"}) is not None
+        return ok
+
+    passed = asyncio.run(run_checks())
+    workspace.close()
+    if not passed:
+        raise SystemExit(1)
+    click.echo("远程工作区自检通过。")

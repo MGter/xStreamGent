@@ -1,0 +1,500 @@
+"""本地的远程工作区客户端：一条 SSH 连接上跑远端宿主，按请求 id 复用并发。
+
+连接跑在后台线程的事件循环里（同 LSP/MCP 管理器）：行模式每回合 ``asyncio.run`` 换新循环，
+TUI 用自己的循环，都能共用同一条连接。连接断开后，下一次调用自动重连一次。
+
+认证沿用系统 ssh：``~/.ssh/config``、密钥、ssh-agent、known_hosts（首次连接 accept-new）。
+需要密码时通过临时 ``SSH_ASKPASS`` 脚本从子进程环境变量交给 ssh，密码不落盘、不进日志；
+同一目标的多次 ssh（探测、上传、宿主）通过 ControlMaster 复用，只认证一次。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import base64
+import contextlib
+import itertools
+import os
+import shlex
+import subprocess
+import tempfile
+import threading
+from collections import deque
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future as ConcurrentFuture
+from pathlib import Path
+from typing import Any, TypeVar
+
+from xsgent.agent.sandbox_linux import SandboxBackend
+from xsgent.agent.tools import ToolError
+from xsgent.config import xsgent_home
+from xsgent.logs import get_logger
+from xsgent.remote.protocol import (
+    MAX_LINE_BYTES,
+    PROTOCOL_VERSION,
+    RemoteError,
+    backend_from_json,
+    decode,
+    encode,
+)
+from xsgent.remote.target import RemoteTarget
+
+T = TypeVar("T")
+_log = get_logger("remote")
+
+CONNECT_TIMEOUT = 60.0
+CALL_TIMEOUT = 3600.0  # 单次调用上限；命令自己的超时由远端工具控制
+SYNC_CALL_TIMEOUT = 60.0
+STDERR_TAIL_LINES = 30
+PASSWORD_ENV = "XSGENT_SSH_PASSWORD"
+CONTROL_DIR_MAX = 40  # 目录 + "/" + 40 + 17 不超过 sun_path 上限
+
+# 测试与“本机模拟”用：返回启动宿主的 argv（不经 ssh、不部署）
+Launcher = Callable[[], list[str]]
+
+
+class RemoteWorkspace:
+    """一个远端工作区的连接。线程安全；任意事件循环里都可以 await 它的方法。"""
+
+    def __init__(
+        self,
+        target: RemoteTarget,
+        *,
+        password: str | None = None,
+        launcher: Launcher | None = None,
+        notice: Callable[[str], None] | None = None,
+    ) -> None:
+        self.target = target
+        self._password = password
+        self._launcher = launcher
+        self._notice = notice
+        self._host_command: list[str] | None = None
+        self.hello: dict[str, Any] = {}
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._proc: asyncio.subprocess.Process | None = None
+        self._pending: dict[int, asyncio.Future[Any]] = {}
+        self._ids = itertools.count(1)
+        self._stderr: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
+        self._connecting: asyncio.Future[None] | None = None
+        self._askpass_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._environment: str | None = None
+        self.uploaded: tuple[str, ...] = ()
+        self._readers: set[asyncio.Task[None]] = set()
+
+    # ---- 公共接口 ----------------------------------------------------------------
+
+    @property
+    def root(self) -> Path:
+        """远端工作区的绝对路径（宿主 resolve 后的结果；连接前为目标里的原样路径）。"""
+        return Path(str(self.hello.get("root") or self.target.path))
+
+    @property
+    def backend(self) -> SandboxBackend | None:
+        return backend_from_json(self.hello.get("backend"))
+
+    @property
+    def tool_names(self) -> list[str]:
+        return [str(name) for name in self.hello.get("tools") or []]
+
+    def describe(self) -> str:
+        info = self.hello
+        if not info:
+            return self.target.display()
+        return (
+            f"{self.target.display()}（{info.get('user')}@{info.get('hostname')}，"
+            f"{info.get('platform')}，Python {info.get('python')}）"
+        )
+
+    def start(self) -> dict[str, Any]:
+        """同步：部署（如需要）并连接，返回宿主的 hello 信息。"""
+        self._submit(self._ensure_connected()).result(CONNECT_TIMEOUT + 900)
+        return self.hello
+
+    async def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        """在任意事件循环里调用一个远端方法。"""
+        return await asyncio.wrap_future(self._submit(self._call(method, params or {})))
+
+    def call_sync(
+        self, method: str, params: dict[str, Any] | None = None, timeout: float = SYNC_CALL_TIMEOUT
+    ) -> Any:
+        """同步调用（用于系统提示词拼装等同步代码）；不能在后台循环线程里调用。"""
+        return self._submit(self._call(method, params or {})).result(timeout)
+
+    async def execute(self, name: str, arguments: str, policy: dict[str, Any] | None) -> str:
+        """执行远端工具；工具错误还原成 ToolError，连接错误也包装成 ToolError 交给模型。"""
+        try:
+            result = await self.call(
+                "execute", {"name": name, "arguments": arguments, "policy": policy}
+            )
+        except _RemoteCallError as exc:
+            if exc.kind == "ToolError":
+                raise ToolError(exc.message) from None
+            raise ToolError(f"远端错误（{exc.kind}）：{exc.message}") from None
+        except RemoteError as exc:
+            raise ToolError(f"远程连接错误：{exc}") from exc
+        return str(result)
+
+    def context_notes(self, *, environment: bool) -> dict[str, str | None]:
+        """项目指令、缺 AGENTS.md 提示与（可选）环境信息，都从远端采集。"""
+        data = self.call_sync("context", {"environment": environment})
+        notes = {key: (str(value) if value else None) for key, value in dict(data).items()}
+        env = notes.get("environment")
+        if env:
+            notes["environment"] = env + (
+                f"\n- Remote workspace via SSH: {self.target.display()}. Every tool (files, "
+                "search, commands, git) runs on that machine; paths are remote paths."
+            )
+        return notes
+
+    def environment_note(self) -> str:
+        """会话内缓存的远端环境信息（首次调用时采集）。"""
+        if self._environment is None:
+            self._environment = self.context_notes(environment=True).get("environment") or ""
+        return self._environment
+
+    # ---- 界面（TUI 文件浏览器）用的同步辅助 -----------------------------------------
+
+    def stat(self, path: Path) -> tuple[int, int, bool, bool] | None:
+        """(mtime_ns, size, 是否普通文件, 是否目录)；不存在返回 None。"""
+        data = self.call_sync("stat", {"path": str(path)})
+        if not isinstance(data, list) or len(data) < 4:
+            return None
+        return int(data[0]), int(data[1]), bool(data[2]), bool(data[3])
+
+    def listdir(self, folder: Path) -> list[tuple[str, bool]]:
+        data = self.call_sync("listdir", {"path": str(folder)})
+        return [(str(name), bool(is_dir)) for name, is_dir in data]
+
+    def read_bytes(self, path: Path, limit: int) -> bytes:
+        return base64.b64decode(self.call_sync("read_bytes", {"path": str(path), "limit": limit}))
+
+    async def exec(
+        self, argv: list[str], *, limit: int = 1 << 20, timeout: float = 15
+    ) -> tuple[int, bytes]:
+        """在远端工作区根执行 git / rg（只读辅助命令），返回 (退出码, stdout)。"""
+        data = await self.call("exec", {"argv": argv, "limit": limit, "timeout": timeout})
+        return int(data["code"]), base64.b64decode(data["stdout"])
+
+    def editor_argv(self, path: Path) -> list[str]:
+        """在远端用 $EDITOR（没有则 vim / vi）打开文件：ssh -t 交互会话。"""
+        script = (
+            f"cd {shlex.quote(str(path.parent))} && "
+            "${VISUAL:-${EDITOR:-$(command -v vim || echo vi)}} "
+            f"{shlex.quote(path.name)}"
+        )
+        argv = self.ssh_argv(script)
+        argv.insert(1, "-t")
+        argv.remove("-T")
+        return argv
+
+    def close(self) -> None:
+        with self._lock:
+            loop, thread = self._loop, self._thread
+            self._loop = None
+            self._thread = None
+        if loop is not None:
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self._shutdown(), loop).result(10)
+            loop.call_soon_threadsafe(loop.stop)
+            if thread is not None:
+                thread.join(timeout=10)
+            with contextlib.suppress(RuntimeError):
+                loop.close()
+        if self._askpass_dir is not None:
+            self._askpass_dir.cleanup()
+            self._askpass_dir = None
+
+    # ---- ssh ----------------------------------------------------------------------
+
+    def _control_path(self) -> str:
+        """ControlMaster socket 路径。Unix socket 路径上限约 104 字节，ssh 还要在 %C（40 字符）
+        后面加 17 字符的临时后缀：目录太长时退回临时目录下按 uid 区分的私有短目录。"""
+        directory = xsgent_home() / "remote" / "cm"
+        if len(str(directory)) > CONTROL_DIR_MAX:
+            directory = Path(tempfile.gettempdir()) / f"xsgent-cm-{os.getuid()}"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        info = directory.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            with contextlib.suppress(OSError):
+                directory.chmod(0o700)
+            if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+                raise RemoteError(f"ControlMaster 目录不安全（属主或权限不对）：{directory}")
+        return str(directory / "%C")
+
+    def ssh_argv(self, remote_command: str) -> list[str]:
+        argv = [
+            "ssh",
+            "-T",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=4",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPath={self._control_path()}",
+            "-o",
+            "ControlPersist=120",
+        ]
+        if self._password is None:
+            argv += ["-o", "BatchMode=yes"]
+        else:
+            argv += ["-o", "NumberOfPasswordPrompts=1"]
+        if self.target.port:
+            argv += ["-p", str(self.target.port)]
+        argv += [self.target.destination, remote_command]
+        return argv
+
+    def ssh_env(self) -> dict[str, str]:
+        """ssh 子进程的环境（含密码认证所需的 SSH_ASKPASS）；给界面里的 ssh -t 用。"""
+        return self._ssh_env()
+
+    def _ssh_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        if self._password is None:
+            return env
+        if self._askpass_dir is None:
+            self._askpass_dir = tempfile.TemporaryDirectory(prefix="xsgent-askpass-")
+            script = Path(self._askpass_dir.name) / "askpass.sh"
+            # 脚本本身不含密码：密码只在 ssh 子进程的环境变量里
+            script.write_text(f'#!/bin/sh\nprintf "%s\\n" "${PASSWORD_ENV}"\n', "utf-8")
+            script.chmod(0o700)
+        env["SSH_ASKPASS"] = str(Path(self._askpass_dir.name) / "askpass.sh")
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env.setdefault("DISPLAY", ":0")
+        env[PASSWORD_ENV] = self._password
+        return env
+
+    def run_script(self, script: str, stdin_file: Path | None, timeout: float) -> str:
+        """同步执行一段远端 sh 脚本（部署用）。"""
+        argv = self.ssh_argv(f"sh -c {shlex.quote(script)}")
+        try:
+            if stdin_file is not None:
+                with stdin_file.open("rb") as handle:
+                    result = subprocess.run(
+                        argv,
+                        stdin=handle,
+                        capture_output=True,
+                        timeout=timeout,
+                        env=self._ssh_env(),
+                    )
+            else:
+                result = subprocess.run(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=timeout,
+                    env=self._ssh_env(),
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise RemoteError(f"连接 {self.target.display()} 超时（{timeout:g} 秒）") from exc
+        except OSError as exc:
+            raise RemoteError(f"无法执行 ssh：{exc}") from exc
+        if result.returncode != 0:
+            detail = result.stderr.decode("utf-8", "replace").strip()[-800:]
+            raise RemoteError(
+                f"ssh {self.target.destination} 失败（退出码 {result.returncode}）：{detail}"
+            )
+        return result.stdout.decode("utf-8", "replace")
+
+    # ---- 后台循环 -----------------------------------------------------------------
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                thread = threading.Thread(
+                    target=loop.run_forever, name="xsgent-remote", daemon=True
+                )
+                thread.start()
+                self._loop, self._thread = loop, thread
+                atexit.register(self.close)
+            return self._loop
+
+    def _submit(self, coro: Coroutine[Any, Any, T]) -> ConcurrentFuture[T]:
+        return asyncio.run_coroutine_threadsafe(coro, self._ensure_loop())
+
+    async def _ensure_connected(self) -> None:
+        if self._proc is not None and self._proc.returncode is None:
+            return
+        if self._connecting is not None:
+            await asyncio.shield(self._connecting)
+            return
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._connecting = future
+        try:
+            await self._connect()
+            future.set_result(None)
+        except BaseException as exc:
+            future.set_exception(exc if isinstance(exc, Exception) else RemoteError("连接被取消"))
+            future.exception()
+            raise
+        finally:
+            self._connecting = None
+
+    def _command(self) -> list[str]:
+        if self._launcher is not None:
+            return self._launcher()
+        if self._host_command is None:
+            from xsgent.remote.bundle import deploy
+
+            deployment = deploy(self.run_script, notice=self._notice)
+            self.uploaded = deployment.uploaded
+            self._host_command = self.ssh_argv(deployment.host_command(self.target.remote_path))
+        return self._host_command
+
+    async def _connect(self) -> None:
+        argv = await asyncio.to_thread(self._command)
+        _log.info("远程宿主启动：%s", self.target.display())
+        self._stderr.clear()
+        env = self._ssh_env() if self._launcher is None else None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=MAX_LINE_BYTES,
+                env=env,
+            )
+        except OSError as exc:
+            raise RemoteError(f"无法启动远程连接：{exc}") from exc
+        self._proc = proc
+        for reader in (self._read_stdout(proc), self._read_stderr(proc)):
+            task = asyncio.create_task(reader)
+            self._readers.add(task)
+            task.add_done_callback(self._readers.discard)
+        try:
+            hello = await asyncio.wait_for(self._request(proc, "hello", {}), CONNECT_TIMEOUT)
+        except (TimeoutError, RemoteError, _RemoteCallError) as exc:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            raise RemoteError(f"远端宿主没有正常启动：{exc}{self._stderr_tail()}") from exc
+        if hello.get("protocol") != PROTOCOL_VERSION:
+            proc.kill()
+            raise RemoteError(
+                f"远端宿主协议版本 {hello.get('protocol')} 与本地 {PROTOCOL_VERSION} 不一致"
+            )
+        self.hello = dict(hello)
+
+    def _stderr_tail(self) -> str:
+        lines = [line for line in self._stderr if line.strip()]
+        return ("\n远端输出：\n" + "\n".join(lines[-10:])) if lines else ""
+
+    async def _read_stdout(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout is not None
+        try:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    message = decode(line)
+                except ValueError:
+                    self._stderr.append(line.decode("utf-8", "replace").rstrip())
+                    continue
+                future = self._pending.pop(int(message.get("id") or 0), None)
+                if future is None or future.done():
+                    continue
+                if "error" in message:
+                    error = message.get("error") or {}
+                    future.set_exception(
+                        _RemoteCallError(str(error.get("type")), str(error.get("message")))
+                    )
+                else:
+                    future.set_result(message.get("result"))
+        except (ValueError, asyncio.LimitOverrunError) as exc:
+            self._stderr.append(f"协议读取错误：{exc}")
+        finally:
+            await proc.wait()
+            failure = RemoteError(
+                f"与 {self.target.display()} 的连接已断开（退出码 {proc.returncode}）"
+                f"{self._stderr_tail()}"
+            )
+            for request_id, future in list(self._pending.items()):
+                if not future.done():
+                    future.set_exception(failure)
+                self._pending.pop(request_id, None)
+
+    async def _read_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stderr is not None
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                return
+            text = line.decode("utf-8", "replace").rstrip()
+            self._stderr.append(text)
+            _log.debug("remote stderr: %s", text)
+
+    async def _request(
+        self, proc: asyncio.subprocess.Process, method: str, params: dict[str, Any]
+    ) -> Any:
+        assert proc.stdin is not None
+        request_id = next(self._ids)
+        future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self._pending[request_id] = future
+        try:
+            proc.stdin.write(encode({"id": request_id, "method": method, "params": params}))
+            await proc.stdin.drain()
+        except (ConnectionError, RuntimeError) as exc:
+            self._pending.pop(request_id, None)
+            raise RemoteError(f"发送请求失败：{exc}") from exc
+        try:
+            return await asyncio.wait_for(future, CALL_TIMEOUT)
+        finally:
+            self._pending.pop(request_id, None)
+
+    async def _call(self, method: str, params: dict[str, Any]) -> Any:
+        for attempt in (1, 2):
+            await self._ensure_connected()
+            proc = self._proc
+            assert proc is not None
+            try:
+                return await self._request(proc, method, params)
+            except RemoteError:
+                # 连接在调用中断开：重连后重试一次（execute 只在请求没送达时才安全，
+                # 这里宿主已死，未完成的调用本就没有结果；写操作由模型看到错误后自行判断）
+                if attempt == 2 or method == "execute":
+                    raise
+                _log.info("远程连接断开，重连：%s", self.target.display())
+        raise AssertionError("unreachable")
+
+    async def _shutdown(self) -> None:
+        proc = self._proc
+        if proc is None or proc.returncode is not None:
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self._request(proc, "shutdown", {}), 5)
+        with contextlib.suppress(Exception):
+            if proc.stdin is not None:
+                proc.stdin.close()
+            await asyncio.wait_for(proc.wait(), 5)
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+
+    def kill_connection_for_test(self) -> None:
+        """测试用：直接杀掉宿主进程，模拟断线。"""
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
+            self._submit(_kill(proc)).result(10)
+
+
+async def _kill(proc: asyncio.subprocess.Process) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    await proc.wait()
+
+
+class _RemoteCallError(Exception):
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(f"{kind}: {message}")
+        self.kind = kind
+        self.message = message

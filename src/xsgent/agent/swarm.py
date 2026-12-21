@@ -153,6 +153,8 @@ class SwarmRuntime:
             if spec is not None and spec.tools == "read_only":
                 registry = registry.fork(include=lambda tool: tool.read_only)
             worktree = None
+            if mode == "worktree" and self.registry.remote is not None:
+                mode = "none"  # 远程工作区暂不支持 worktree，降级为共享工作区
             if mode == "worktree" and not verifier:
                 from xsgent.agent.git_state import (
                     GitStateError,

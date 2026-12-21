@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from rich.text import Text
 from textual import events, on, work
@@ -29,11 +29,56 @@ from xsgent.tui.preview import (
     warm,
 )
 
+if TYPE_CHECKING:
+    from xsgent.remote.client import RemoteWorkspace
+
 _PREVIEW_LIMIT = 1024 * 1024  # 预览读取上限：预览已虚拟化，大文件也不会卡界面
 _PREFETCH_DELAY = 0.12  # 光标停稳多久后预读（防抖，快速滚动列表时不做无用功）
 
 
+def _remote(root: Path) -> "RemoteWorkspace | None":
+    """root 属于当前的远程工作区（--remote）时返回它：浏览、预览、git 都改在远端执行。"""
+    from xsgent.remote.active import active
+
+    workspace = active()
+    if workspace is not None and Path(os.path.normpath(root)).is_relative_to(workspace.root):
+        return workspace
+    return None
+
+
+def _norm(path: Path) -> Path:
+    """远程路径只做字面规范化（本机 resolve 会去碰本地同名路径的符号链接）。"""
+    return Path(os.path.normpath(path))
+
+
+def _regular_file(root: Path, path: Path, message: str) -> Path:
+    """确认 path 是工作区内的普通文件并返回规范路径；本地看磁盘，远程问宿主。"""
+    workspace = _remote(root)
+    if workspace is None:
+        target = path.resolve(strict=True)
+        if not target.is_relative_to(root) or not target.is_file():
+            raise ValueError(message)
+        return target
+    target = _norm(path)
+    info = workspace.stat(target)
+    if info is None:
+        raise FileNotFoundError(f"文件不存在：{target}")
+    if not target.is_relative_to(root) or not info[2]:
+        raise ValueError(message)
+    return target
+
+
 def _entries(root: Path, folder: Path) -> list[tuple[Path, bool]]:
+    workspace = _remote(root)
+    if workspace is not None:
+        folder = _norm(folder)
+        if not folder.is_relative_to(root):
+            raise ValueError("目录超出工作区")
+        items = [(folder / name, is_dir) for name, is_dir in workspace.listdir(folder)]
+        items.sort(key=lambda item: (not item[1], item[0].name.casefold()))
+        if folder != root:
+            items.insert(0, (folder.parent, True))
+        return items
     if not folder.resolve().is_relative_to(root):
         raise ValueError("目录超出工作区")
     items = [(p, p.is_dir()) for p in folder.iterdir() if not p.is_symlink()]
@@ -90,6 +135,15 @@ _CacheKey = tuple[Path, int, int]
 
 
 def _cache_key(root: Path, path: Path) -> _CacheKey:
+    workspace = _remote(root)
+    if workspace is not None:
+        target = _norm(path)
+        info = workspace.stat(target)
+        if info is None:
+            raise FileNotFoundError(f"文件不存在：{target}")
+        if not target.is_relative_to(root) or not info[2]:
+            raise ValueError("仅预览工作区内的普通文件")
+        return target, info[0], info[1]
     target = path.resolve(strict=True)
     if not target.is_relative_to(root) or not target.is_file():
         raise ValueError("仅预览工作区内的普通文件")
@@ -102,6 +156,9 @@ def _load_file(root: Path, key: _CacheKey) -> PreviewDocument:
     target = key[0]
     if not target.is_relative_to(root):
         raise ValueError("仅预览工作区内的普通文件")
+    workspace = _remote(root)
+    if workspace is not None:
+        return _document(workspace.read_bytes(target, _PREVIEW_LIMIT + 1), target)
     with target.open("rb") as stream:
         data = stream.read(_PREVIEW_LIMIT + 1)
     return _document(data, target)
@@ -109,6 +166,12 @@ def _load_file(root: Path, key: _CacheKey) -> PreviewDocument:
 
 async def _git(root: Path, *command: str) -> bytes:
     args = ["git", "--literal-pathspecs", "-c", "core.fsmonitor=false", *command]
+    workspace = _remote(root)
+    if workspace is not None:
+        code, data = await workspace.exec(args, limit=_PREVIEW_LIMIT + 1, timeout=10)
+        if code and len(data) <= _PREVIEW_LIMIT:
+            raise ValueError("Git 读取失败，请检查当前目录是否属于 Git 仓库")
+        return data
     process = await asyncio.create_subprocess_exec(
         *args,
         cwd=root,
@@ -506,9 +569,7 @@ class Explorer(Vertical):
 
     def _open_preview(self, path: Path, *, diff: bool, staged: bool) -> None:
         try:
-            target = path.resolve(strict=True)
-            if not target.is_relative_to(self.root) or not target.is_file():
-                raise ValueError("仅预览工作区内的普通文件")
+            target = _regular_file(self.root, path, "仅预览工作区内的普通文件")
         except (OSError, ValueError) as exc:
             self.notify(str(exc), severity="error")
             return
@@ -564,6 +625,10 @@ class Explorer(Vertical):
         if index >= len(self.items):
             return None
         path, directory = self.items[index]
+        if _remote(self.root) is not None:
+            # 列表来自远端 listdir，已经区分了目录；不为每次光标移动再问一次远端
+            target = _norm(path)
+            return None if directory or not target.is_relative_to(self.root) else target
         if directory or not path.is_file():
             return None
         try:
@@ -706,14 +771,25 @@ class Explorer(Vertical):
         if path is None:
             return
         try:
-            target = path.resolve(strict=True)
-            if not target.is_relative_to(self.root) or not target.is_file():
-                raise ValueError("只能编辑工作区内的普通文件")
+            target = _regular_file(self.root, path, "只能编辑工作区内的普通文件")
         except (OSError, ValueError) as exc:
             self.notify(f"无法编辑：{exc}", severity="error")
             return
         if getattr(self.app, "any_task_running", False):
             self.notify("任务结束后再编辑文件")
+            return
+        workspace = _remote(self.root)
+        if workspace is not None:
+            try:
+                with self.app.suspend():  # 在远端用它的 $EDITOR 打开（ssh -t）
+                    subprocess.run(
+                        workspace.editor_argv(target), env=workspace.ssh_env(), check=False
+                    )
+            except (OSError, SuspendNotSupported) as exc:
+                self.notify(f"打开远端编辑器失败：{exc}", severity="error")
+                return
+            self.action_reload()
+            self._after_read(None)
             return
         command = _editor_command()
         if command is None:
@@ -872,6 +948,17 @@ class FileSearch(ModalScreen[None]):
     async def _list_files(self, base: Path) -> list[Path]:
         """列出 base 下所有文件：优先 rg（可取消、遵循忽略规则），没有 rg 时退回 os.walk。"""
         command = ["rg", "--files", "--hidden", "--glob", "!.git", "--", str(base)]
+        workspace = _remote(self.root)
+        if workspace is not None:
+            try:
+                _, stdout = await workspace.exec(command, limit=64 << 20)
+            except Exception:  # 远端没有 rg 等：浏览器里搜索不到即可，不让界面报错
+                return []
+            return [
+                path
+                for raw in stdout.splitlines()
+                if (path := Path(os.fsdecode(raw))).is_relative_to(base)
+            ]
         try:
             process = await asyncio.create_subprocess_exec(
                 *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
@@ -910,22 +997,35 @@ class FileSearch(ModalScreen[None]):
             ],
         ]
         try:
+            workspace = _remote(self.root)
             for index, command in enumerate(commands):
-                process = await asyncio.create_subprocess_exec(
-                    *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-                )
-                try:
-                    stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-                except (asyncio.CancelledError, TimeoutError):
-                    process.kill()
-                    await process.communicate()
-                    raise
-                if process.returncode not in (0, 1, 2):
+                if workspace is not None:
+                    try:
+                        returncode, stdout = await workspace.exec(command, limit=64 << 20)
+                    except Exception:
+                        continue
+                else:
+                    process = await asyncio.create_subprocess_exec(
+                        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                    )
+                    try:
+                        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+                    except (asyncio.CancelledError, TimeoutError):
+                        process.kill()
+                        await process.communicate()
+                        raise
+                    returncode = process.returncode
+                if returncode not in (0, 1, 2):
                     continue
                 for raw in stdout.splitlines():
-                    path = Path(os.fsdecode(raw)).resolve()
-                    if not path.is_file() or not path.is_relative_to(self.root):
-                        continue
+                    if workspace is not None:  # rg 只输出文件，远程路径不在本机 resolve
+                        path = _norm(Path(os.fsdecode(raw)))
+                        if not path.is_relative_to(self.root):
+                            continue
+                    else:
+                        path = Path(os.fsdecode(raw)).resolve()
+                        if not path.is_file() or not path.is_relative_to(self.root):
+                            continue
                     if index == 0:
                         if query not in str(path.relative_to(self.root)).casefold():
                             continue

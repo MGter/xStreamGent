@@ -170,6 +170,32 @@
   skills（`/<skill 名>` 直接调用）、hooks；TUI 设置页「专家」「Skills」「Hooks」分页
 - [x] `/swarm [-n 4] <目标>` 蜂群：共享任务板 + 常驻 worker 领取任务（空闲零 token、@ 唤醒、
   失败自动释放重领）+ verifier 验收 + worktree 隔离与合并
+- [x] 项目还没有 `AGENTS.md` 时，系统提示词要求顶层代理在动手做第一个改代码的任务前先探索仓库、
+  写一份 `AGENTS.md`（项目概况、目录、构建/测试命令、约定）；纯问答不触发，子代理不触发
+
+### M2.10 远程工作区（已完成）
+
+设计与验收见 [docs/designs/0007-remote-workspace.md](docs/designs/0007-remote-workspace.md)。
+
+模型、会话、审批、TUI 留在本机，**工作区在另一台机器上**：文件读写编辑、grep/glob、符号导航、
+clangd、命令与后台命令、git 状态/检查点、AGENTS.md 与环境信息都在远端原生执行，模型看到的工具与
+本地完全一致。
+
+```bash
+xsgent remote check user@10.0.0.5:~/proj      # 部署 + 只读自检
+xsgent run  --remote user@10.0.0.5:~/proj "修复 make test 的失败"
+xsgent chat --remote ssh://user@host:2222/srv/repo
+xsgent tui  --remote user@10.0.0.5:~/proj     # 文件浏览/预览/Git 面板也走远端，编辑器用 ssh -t
+```
+
+- 认证沿用系统 ssh（`~/.ssh/config`、密钥、ssh-agent，首次连接 accept-new）；需要密码时交互输入
+  或设置 `XSGENT_SSH_PASSWORD`（经 `SSH_ASKPASS` 交给 ssh，不落盘）；ControlMaster 复用连接
+- 远端不需要预装任何东西：远端没有 Python ≥3.12 时自动上传独立 CPython（约 28 MB，仅首次），
+  xsgent 源码 + pydantic（及本机已装的 tree-sitter 可选依赖）按内容哈希缓存在
+  `~/.cache/xsgent-host/`，未变化时秒连
+- 沙箱在远端执行（远端的 bwrap / Landlock），审批仍在本地；也可设 `XSGENT_REMOTE` 代替 `--remote`
+- 暂不支持：Windows/macOS 远端、子代理 worktree 隔离（远程模式自动降级为共享工作区）、
+  `/rewind` 等本地 git 命令
 
 ### M3 扩展
 

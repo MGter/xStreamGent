@@ -48,6 +48,8 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
     # ChatCompletionToolParam 是 OpenAI SDK 里 tools 参数每一项的类型
     from openai.types.chat import ChatCompletionToolParam
 
+    from xsgent.remote.client import RemoteWorkspace
+
 # 工具输出最多保留多少字符；超过就截断，避免上下文被撑爆
 MAX_OUTPUT_CHARS = 20_000
 # shell 命令的默认超时时间（秒）
@@ -717,12 +719,18 @@ class ToolRegistry:
         self.provider = provider
         self._confine_to_root = confine_to_root
         self._tools: dict[str, Tool] = {}  # 工具名 → 工具对象
+        # 远程工作区（xsgent.remote.client.RemoteWorkspace）；None 表示工作区在本机
+        self.remote: RemoteWorkspace | None = None
 
     def register(self, tool: Tool) -> None:
         """注册一个工具；名字重复说明代码有问题，直接报错。"""
         if tool.name in self._tools:
             raise ValueError(f"工具重复注册：{tool.name}")
         self._tools[tool.name] = tool
+
+    def replace_tools(self, tools: dict[str, Tool]) -> None:
+        """整体替换工具表（远程注册表把 handler 换成转发时用）。"""
+        self._tools = dict(tools)
 
     def fork(
         self,
@@ -741,6 +749,7 @@ class ToolRegistry:
         )
         if new_root == self.root:
             clone.files = self.files
+        clone.remote = self.remote
         clone.context = replace(self.context, root=new_root, files=clone.files)
         clone._tools = {
             name: tool for name, tool in self._tools.items() if include is None or include(tool)
