@@ -37,7 +37,7 @@ from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
-from xsgent.agent.sandbox_linux import SandboxProvider
+from xsgent.agent.sandbox_linux import SandboxProvider, select_sandbox_provider
 from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
 from xsgent.cli import (
     SLASH_COMMANDS,
@@ -46,6 +46,7 @@ from xsgent.cli import (
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
+    remote_status_text,
     skill_command,
     swarm_command,
     system_prompt_preview,
@@ -54,7 +55,11 @@ from xsgent.config import Settings, model_display
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.llm import LLMError, ToolCall, preload_sdk
 from xsgent.logs import get_logger, install_asyncio_handler, preview
-from xsgent.remote.active import workspace_registry
+from xsgent.remote import active as remote_active
+from xsgent.remote.active import origin_for, workspace_for, workspace_registry
+from xsgent.remote.client import RemoteWorkspace
+from xsgent.remote.registry import RemoteSandboxInfo
+from xsgent.remote.target import RemoteTarget
 from xsgent.render import format_count
 from xsgent.tui.explorer import Explorer
 from xsgent.tui.formatting import write_file_change
@@ -65,6 +70,11 @@ from xsgent.tui.preferences import (
     load_collapsed_workspaces,
     load_tui_settings,
     save_collapsed_workspaces,
+)
+from xsgent.tui.remote_screens import (
+    RemoteConnectScreen,
+    RemoteFolderScreen,
+    close_in_background,
 )
 from xsgent.tui.renderer import TuiRenderer
 from xsgent.tui.screens import (
@@ -100,15 +110,6 @@ from xsgent.tui.widgets import (
     transcript_widgets,
 )
 
-
-def _is_remote_root(root: Path) -> bool:
-    """root 是当前远程工作区（--remote）的根：它不在本机磁盘上。"""
-    from xsgent.remote.active import active
-
-    workspace = active()
-    return workspace is not None and root == workspace.root
-
-
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam
 
@@ -122,6 +123,11 @@ _EXIT_CONFIRM_SECONDS = 2.0
 _ACTIVITY_TICK_SECONDS = 0.1
 # 最多保留多少个空闲会话的对话区（切走后再切回来不用重放）；运行中的会话不受限制
 _MAX_IDLE_VIEWS = 6
+
+
+def _shorten_remote(path: str) -> str:
+    """远端路径过长时只留最后一级目录名（不按本机主目录折叠成 ~）。"""
+    return path if len(path) <= 18 else f"…/{path.rstrip('/').rpartition('/')[2]}"
 
 
 @dataclass(eq=False)
@@ -247,9 +253,7 @@ class XsgentApp(App[None]):
 
     .user {
         margin-top: 1;
-        padding: 0 1;
         background: $surface;
-        border-left: thick $primary;
     }
 
     AssistantMessage {
@@ -407,7 +411,10 @@ class XsgentApp(App[None]):
         self._focus_workspace: str | None = None  # 折叠/展开后让高亮停在该工作区标题上
         self._panels: dict[str, Widget] = {}
         self._panel_widths: dict[str, int] = {}
-        self._provider = provider
+        # 本机沙箱后端；以 --remote 启动时传入的是远端的，断开后再探测本机
+        self._local_provider = provider
+        self._local_session: tuple[str, Path] | None = None  # /remote off 后回到的本机会话
+        self._remote_busy = False  # /remote 正在进行，避免重入
         self._extensions = extensions
         self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
         self._armed_panel: str | None = None  # 第一次 F 键定位，第二次才开关
@@ -445,6 +452,19 @@ class XsgentApp(App[None]):
         self._update_session_controls()
         if not self._busy:
             self._set_idle_hint()
+
+    def _provider_for(self, root: Path) -> SandboxProvider | None:
+        """root 所在机器的沙箱后端：远端会话与本机会话可以同时存在，各用各的。"""
+        workspace = workspace_for(root)
+        if workspace is not None:
+            return RemoteSandboxInfo(workspace.backend, workspace.target.display())
+        if isinstance(self._local_provider, RemoteSandboxInfo):
+            self._local_provider = select_sandbox_provider()
+        return self._local_provider
+
+    @property
+    def _provider(self) -> SandboxProvider | None:
+        return self._provider_for(self._root)
 
     @property
     def session(self) -> Session:
@@ -765,6 +785,9 @@ class XsgentApp(App[None]):
         status.append(f"{model_display(self._settings, model)} ", style="#6cb6ff")
         status.append("· ", style="dim")
         status.append(f"{perm_glyph} {session.permission.describe()} ", style=perm_style)
+        remote = workspace_for(self._root)
+        if remote is not None:
+            status.append(f"· ⇄ {remote.target.destination} ", style="bold #6cb6ff")
         status.append(
             f"· 用量 {format_count(session.usage.total_tokens)} "
             f"· {shorten_path(self._root, max_chars=24)} "
@@ -1401,7 +1424,7 @@ class XsgentApp(App[None]):
         rows = await asyncio.to_thread(self._store.list_sessions, include_archived=True)
         rows = [row for row in rows if row.archived == self._show_archived]
         if self._session_sort == "workspace":
-            rows.sort(key=lambda row: (str(Path(row.cwd).resolve()), -row.modified_at))
+            rows.sort(key=lambda row: (row.workspace_key, -row.modified_at))
         else:
             rows.sort(key=lambda row: -row.modified_at)
         listing.clear_options()
@@ -1410,17 +1433,25 @@ class XsgentApp(App[None]):
         last_cwd: str | None = None
         counts: dict[str, int] = {}
         for row in rows:
-            cwd = str(Path(row.cwd).resolve())
+            cwd = row.workspace_key
             counts[cwd] = counts.get(cwd, 0) + 1
         for row in rows:
-            cwd = str(Path(row.cwd).resolve())
+            cwd = row.workspace_key
+            if row.remote is not None:  # 远端路径不在本机 resolve；带上主机名
+                host = RemoteTarget.parse(row.remote).host
+                place = _shorten_remote(row.cwd)
+            else:
+                host = ""
+                place = shorten_path(Path(cwd), max_chars=18)
             if self._session_sort == "workspace":
                 collapsed = cwd in self._collapsed_workspaces
                 if cwd != last_cwd:
-                    header = Text(
-                        f"{'▸' if collapsed else '▾'} {shorten_path(Path(cwd), max_chars=20)}",
-                        style="bold dim",
-                    )
+                    header = Text(f"{'▸' if collapsed else '▾'} ", style="bold dim")
+                    if host:
+                        header.append("[remote] ", style="bold #6cb6ff")
+                        header.append(f"{host}\n  {place}")
+                    else:
+                        header.append(shorten_path(Path(cwd), max_chars=20))
                     if collapsed:
                         header.append(f"  ({counts[cwd]})", style="dim")
                     listing.add_option(Option(header, id=f"{WORKSPACE_OPTION_PREFIX}{cwd}"))
@@ -1432,7 +1463,10 @@ class XsgentApp(App[None]):
             current = row.id == self._session.id
             view = self._views.get(row.id)
             title = (view.session.title if view is not None else row.title) or row.id[-8:]
-            label = Text(("● " if current else "  ") + title, style="bold cyan" if current else "")
+            label = Text("● " if current else "  ", style="bold cyan" if current else "")
+            if host:
+                label.append("[remote] ", style="bold #6cb6ff")
+            label.append(title)
             badge = view.badge() if view is not None else None
             if badge is not None:
                 label.append(f"  {badge[0]}", style=badge[1])
@@ -1441,10 +1475,11 @@ class XsgentApp(App[None]):
                 label.append(f"\n  {stamp}" + (" · 已归档" if row.archived else ""), style="dim")
             else:
                 label.append(
-                    f"\n  {stamp} · {shorten_path(Path(cwd), max_chars=18)}"
-                    + (" · 已归档" if row.archived else ""),
+                    f"\n  {stamp} · {place}" + (" · 已归档" if row.archived else ""),
                     style="dim",
                 )
+                if host:
+                    label.append(f"\n  {host}", style="dim")
             listing.add_option(Option(label, id=row.id))
             if current:
                 current_index = listing.option_count - 1
@@ -1475,7 +1510,7 @@ class XsgentApp(App[None]):
 
     async def new_session(self) -> None:
         self._save_workspace_state()
-        session = self._store.create(self._root)
+        session = self._store.create(self._root, remote=origin_for(self._root))
         # 新会话采用全局名称（配置文件 / 设置页保存的 identity.json）
         session.set_names(user_name=self._settings.user_name, agent_name=self._settings.agent_name)
         self._show_archived = False
@@ -1491,13 +1526,17 @@ class XsgentApp(App[None]):
             "恢复" if resumed else "新建",
             "在后台继续运行" if self._view.running else "空闲",
         )
+        problem = self._workspace_problem(session)
+        if problem is not None:
+            self.notify(problem, severity="error", timeout=10)
+            return
         prompt = self.query_one(PromptInput)
         self._drafts[self._session.id] = prompt.value
-        new_root = Path(session.cwd).resolve()
-        if not new_root.is_dir() and not _is_remote_root(new_root):
-            self.notify(f"工作区不存在：{new_root}", severity="error")
-            return
-        if new_root != self._root.resolve():
+        # 远端路径不能在本机 resolve（会碰到本机同名路径的符号链接）
+        remote = session.remote is not None
+        new_root = Path(session.cwd) if remote else Path(session.cwd).resolve()
+        same_root = new_root in (self._root, self._root.resolve())
+        if not same_root or session.remote != self._session.remote:
             self._save_workspace_state()
             self._root = new_root
             self._state = WorkspaceState.load(new_root)
@@ -1509,6 +1548,8 @@ class XsgentApp(App[None]):
                 panel.root = new_root
                 panel.folder = new_root
                 try:
+                    if remote:
+                        raise ValueError("远端目录不在本机恢复")
                     folder = (new_root / self._state.folders.get(name, ".")).resolve()
                     if folder.is_relative_to(new_root) and folder.is_dir():
                         panel.folder = folder
@@ -1561,6 +1602,159 @@ class XsgentApp(App[None]):
             prompt.focus()
         self._save_workspace_state()
         self._pump_approvals()
+
+    # ---- 远程工作区（/remote） ---------------------------------------------------
+
+    @staticmethod
+    def _workspace_problem(session: Session) -> str | None:
+        """会话的工作区现在能不能用；不能用时返回原因。
+
+        会话记录了自己属于哪台机器：连着别的机器（或没连）时拒绝打开，
+        本机与远端路径同名时也不会在错误的机器上执行。
+        """
+        root = Path(session.cwd)
+        workspace = workspace_for(root if session.remote is not None else root.resolve())
+        if session.remote is not None:
+            if workspace is not None and workspace.target.origin == session.remote:
+                return None
+            target = f"{session.remote}{'' if session.cwd.startswith('/') else '/'}{session.cwd}"
+            return f"该会话在远程工作区，请先连接：/remote {target}"
+        if workspace is not None:
+            return f"本机会话与当前远程工作区路径相同（{root}），请先 /remote off"
+        return None if root.is_dir() else f"工作区不存在：{root}"
+
+    def _remote_conflict(self, new_root: Path | None = None) -> str | None:
+        """切换或断开远端会影响到的运行中会话；没有时返回 None。"""
+        for view in self._views.values():
+            if view.running and (view.session.remote is not None or view.root == new_root):
+                title = view.session.title or view.session.id[-8:]
+                return f"会话「{title}」还在运行，请等它结束或中断后再切换远程工作区"
+        return None
+
+    async def _remote_command(self, view: SessionView, argument: str) -> None:
+        """/remote：不属于任何回合，当前会话在跑时也能用（连接后是在新会话里工作）。"""
+        if self._remote_busy:
+            return
+        self._remote_busy = True
+        try:
+            await self._run_remote_command(view, argument)
+        except Exception as exc:
+            _log.exception("/remote 失败")
+            view.renderer.error(f"远程工作区操作失败：{exc}")
+        finally:
+            self._remote_busy = False
+        self._pump_approvals()  # 弹窗期间挂起的审批（退出程序时会被取消，走不到这里）
+
+    async def _run_remote_command(self, view: SessionView, argument: str) -> None:
+        renderer = view.renderer
+        current = remote_active.active()
+        action, _, rest = argument.partition(" ")
+        rest = rest.strip()
+        if action == "status":
+            renderer.info(remote_status_text())
+            return
+        if action in ("off", "cd") and current is None:
+            renderer.info("当前没有远程连接；/remote 连接。")
+            return
+        if current is not None and (conflict := self._remote_conflict()):
+            renderer.error(conflict)
+            return
+        if action == "off":
+            await self._leave_remote()
+            return
+        if action == "cd":
+            assert current is not None
+            path = (await current.browse(rest))[0] if rest else await self._pick_folder(current)
+            if path is not None and path != str(current.root):
+                await self._enter_remote(await self._moved(current, path))
+            return
+        target = current.target if current is not None else None
+        if argument:
+            target = RemoteTarget.parse_login(argument)
+        workspace = await self.push_screen_wait(RemoteConnectScreen(target))
+        if workspace is None:
+            return
+        if workspace.target.path == "~":  # 没指定工作区：现在选；取消则用主目录
+            try:
+                path = await self._pick_folder(workspace)
+                if path is not None and path != str(workspace.root):
+                    home, workspace = workspace, await self._moved(workspace, path)
+                    close_in_background(home)
+            except BaseException:
+                close_in_background(workspace)
+                raise
+        await self._enter_remote(workspace)
+
+    async def _pick_folder(self, workspace: RemoteWorkspace) -> str | None:
+        return await self.push_screen_wait(RemoteFolderScreen(workspace))
+
+    @staticmethod
+    async def _moved(workspace: RemoteWorkspace, path: str) -> RemoteWorkspace:
+        moved = workspace.moved(path)
+        try:
+            await moved.start_async()
+        except BaseException:
+            close_in_background(moved)
+            raise
+        return moved
+
+    async def _enter_remote(self, workspace: RemoteWorkspace) -> None:
+        """把已连接的 workspace 设为当前远端，并在其中开一个新会话。"""
+        # 弹窗期间排队的输入可能又跑了起来，切换前再确认一次
+        if conflict := self._remote_conflict(workspace.root):
+            close_in_background(workspace)
+            self._renderer.error(conflict)
+            return
+        previous = remote_active.active()
+        if self._session.remote is None and workspace_for(self._root) is None:
+            self._local_session = (self._session.id, self._root)
+        remote_active.set_active(workspace)
+        _log.info("进入远程工作区 %s", workspace.target.display())
+        session = self._store.create(workspace.root, remote=workspace.target.origin)
+        session.set_names(user_name=self._settings.user_name, agent_name=self._settings.agent_name)
+        self._show_archived = False
+        await self._activate_session(session, resumed=False)
+        await self._drop_remote_views()
+        if previous is not None:
+            close_in_background(previous)
+        self._renderer.info(
+            f"已连接：{workspace.describe()}\n工作区：{workspace.root}；"
+            "/remote cd 更换目录，/remote off 断开。"
+        )
+
+    async def _leave_remote(self) -> None:
+        """断开远端；当前显示的是远端会话时回到之前的本机会话。"""
+        workspace = remote_active.active()
+        assert workspace is not None
+        in_remote = workspace_for(self._root) is not None
+        remote_active.set_active(None)
+        close_in_background(workspace)
+        _log.info("断开远程工作区 %s", workspace.target.display())
+        if in_remote:
+            session_id, root = self._local_session or (None, Path.cwd())
+            session: Session | None = None
+            if session_id is not None:
+                with contextlib.suppress(SessionError):
+                    session = self._loaded_session(session_id)
+            resumed = session is not None
+            if session is None:
+                session = self._store.create(root)
+            await self._activate_session(session, resumed=resumed)
+        await self._drop_remote_views()
+        self._renderer.info(f"已断开 {workspace.target.origin}，当前为本机工作区：{self._root}")
+
+    async def _drop_remote_views(self) -> None:
+        """丢掉已不属于当前远端的会话界面；会话文件保留，重新连接后可再打开。"""
+        for view in list(self._views.values()):
+            if view is self._view or view.running or view.session.remote is None:
+                continue
+            if self._workspace_problem(view.session) is None:
+                continue
+            self._views.pop(view.session.id, None)
+            await view.renderer.aclose()
+            if view.scroll is not None:
+                await view.scroll.remove()
+        self.refresh_sessions()
 
     async def _prune_views(self) -> None:
         """空闲会话的对话区只保留最近几个；运行中、待审批、有排队或未读的一律保留。"""
@@ -1673,6 +1867,10 @@ class XsgentApp(App[None]):
             f"（排队第{len(view.queue) + 1}条）" if view.running else "",
         )
         _log.debug("输入全文 session=%s：%s", view.session.id, text)
+        command, _, argument = text.partition(" ")
+        if command == "/remote":
+            self.run_worker(self._remote_command(view, argument.strip()), group="remote")
+            return
         if view.running and not text.startswith("/") and view.asked:
             # 回合中插话：普通消息在下一次模型请求前交给正在工作的模型
             view.interjections.append(text)
@@ -1754,6 +1952,9 @@ class XsgentApp(App[None]):
             if dropped:
                 self.notify(f"已中断，并丢弃 {dropped} 条排队输入")
             return
+        if isinstance(self.screen, (RemoteConnectScreen, RemoteFolderScreen)):
+            self.screen.action_cancel()  # 要把“取消”交还给等待结果的 /remote
+            return
         if isinstance(self.screen, (HelpScreen, SettingsScreen, RenameScreen)):
             self.pop_screen()
             return
@@ -1798,7 +1999,7 @@ class XsgentApp(App[None]):
             registry = workspace_registry(
                 view.root,
                 confine_to_root=confines_to_workspace(view.session.permission),
-                provider=self._provider,
+                provider=self._provider_for(view.root),
             )
             await _run_agent_turn(
                 self._settings,
@@ -1877,7 +2078,7 @@ class XsgentApp(App[None]):
             store=self._store,
             root=view.root,
             renderer=view.renderer,
-            provider=self._provider,
+            provider=self._provider_for(view.root),
             extensions=self._extensions,
         )
         if session is not previous_session:

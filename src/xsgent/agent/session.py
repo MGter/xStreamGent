@@ -124,6 +124,7 @@ class Session:
     id: str  # 会话 id，也是文件名主干
     created_at: str  # 创建时间（ISO 格式字符串）
     cwd: str  # 创建时的工作目录，仅用于展示
+    remote: str | None = None  # 工作区所在的远端机器（ssh://user@host）；本机为 None
     title: str | None = None  # 自动生成的可读标题（首次对话后写入）
     archived: bool = False  # 归档后默认不出现在活动会话列表
     # 对话历史（不含 system）
@@ -542,6 +543,14 @@ class SessionSummary:
     usage: TokenUsage
     modified_at: float  # 会话文件的最后修改时间（Unix 时间戳），用于排序和 --continue
     archived: bool = False
+    remote: str | None = None  # 工作区所在的远端机器（ssh://user@host）；本机为 None
+
+    @property
+    def workspace_key(self) -> str:
+        """区分工作区的键：本机为规范路径，远端带上机器（路径同名也不混在一起）。"""
+        if self.remote is not None:
+            return f"{self.remote}{self.cwd}"
+        return str(Path(self.cwd).resolve())
 
 
 class SessionStore:
@@ -577,6 +586,7 @@ class SessionStore:
         root_id: str | None = None,
         depth: int = 0,
         label: str | None = None,
+        remote: str | None = None,
     ) -> Session:
         """创建一个新会话，写入 meta 行，返回 Session 对象。
 
@@ -596,6 +606,7 @@ class SessionStore:
             id=session_id,
             created_at=created_at,
             cwd=str(cwd),
+            remote=remote,
             store=self,
             path=path,
             parent_id=parent_id,
@@ -610,6 +621,8 @@ class SessionStore:
             "created_at": created_at,
             "cwd": str(cwd),
         }
+        if remote is not None:
+            meta_event["remote"] = remote
         if parent_id is not None:
             meta_event["parent_id"] = parent_id
             meta_event["root_id"] = root_id if root_id is not None else parent_id
@@ -648,6 +661,7 @@ class SessionStore:
                     usage=session.usage,
                     modified_at=modified_at,
                     archived=session.archived,
+                    remote=session.remote,
                 )
             )
         summaries.sort(key=lambda summary: summary.modified_at, reverse=True)
@@ -669,12 +683,12 @@ class SessionStore:
         entries.sort(reverse=True)  # 修改时间新的在前，id 作为同时间的稳定次序
         return [session_id for _, session_id in entries]
 
-    def latest(self, cwd: Path | None = None) -> SessionSummary:
-        """找最近使用的会话；给了 cwd 就只找创建时工作目录相同的会话。"""
+    def latest(self, cwd: Path | None = None, *, remote: str | None = None) -> SessionSummary:
+        """找最近使用的会话；给了 cwd 就只找创建时机器与工作目录都相同的会话。"""
         summaries = self.list_sessions()
         if cwd is not None:
-            wanted = cwd.resolve()
-            summaries = [summary for summary in summaries if Path(summary.cwd).resolve() == wanted]
+            wanted = f"{remote}{cwd}" if remote is not None else str(cwd.resolve())
+            summaries = [summary for summary in summaries if summary.workspace_key == wanted]
         if not summaries:
             where = f"（工作目录 {cwd}）" if cwd is not None else ""
             raise SessionError(f"没有可恢复的会话{where}")
@@ -890,6 +904,9 @@ class SessionStore:
         cwd = meta.get("cwd")
         if not isinstance(created_at, str) or not isinstance(cwd, str):
             raise SessionError(f"会话文件 meta 记录不完整：{path}")
+        remote = meta.get("remote")
+        if remote is not None and not isinstance(remote, str):
+            raise SessionError(f"会话文件 meta 记录的 remote 不合法：{path}")
         raw_parent = meta.get("parent_id")
         if raw_parent is not None:
             if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
@@ -923,6 +940,7 @@ class SessionStore:
             id=session_id,
             created_at=created_at,
             cwd=cwd,
+            remote=remote,
             title=title,
             archived=archived,
             messages=messages,
@@ -965,12 +983,14 @@ def create_child_session(parent: Session, *, label: str | None = None) -> Sessio
             root_id=root_id,
             depth=depth,
             label=label,
+            remote=parent.remote,
         )
     else:
         child = Session(
             id=f"{parent.id}-sub-{secrets.token_hex(3)}",
             created_at=_now_iso(),
             cwd=parent.cwd,
+            remote=parent.remote,
             parent_id=parent.id,
             root_id=root_id,
             depth=depth,
@@ -1033,12 +1053,14 @@ def fork_session(source: Session, upto: int, *, cwd: Path | None = None) -> Sess
     history = _paired_history(list(source.messages[:upto]))
     workdir = cwd if cwd is not None else Path(source.cwd)
     if source.store is not None:
-        fork = source.store.create(workdir)
+        fork = source.store.create(workdir, remote=source.remote)
         source.store.append_event(
             fork.id, {"type": "session/fork", "from": source.id, "messages": upto}
         )
     else:
-        fork = Session(id=_new_session_id(), created_at=_now_iso(), cwd=str(workdir))
+        fork = Session(
+            id=_new_session_id(), created_at=_now_iso(), cwd=str(workdir), remote=source.remote
+        )
     fork.set_names(user_name=source.user_name, agent_name=source.agent_name)
     fork.set_permission_state(source.permission)
     if source.model is not None:

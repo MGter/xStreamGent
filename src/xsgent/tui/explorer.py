@@ -37,13 +37,10 @@ _PREFETCH_DELAY = 0.12  # 光标停稳多久后预读（防抖，快速滚动列
 
 
 def _remote(root: Path) -> "RemoteWorkspace | None":
-    """root 属于当前的远程工作区（--remote）时返回它：浏览、预览、git 都改在远端执行。"""
-    from xsgent.remote.active import active
+    """root 属于当前的远程工作区（--remote 或 /remote）时返回它：浏览、预览、git 都改在远端执行。"""
+    from xsgent.remote.active import workspace_for
 
-    workspace = active()
-    if workspace is not None and Path(os.path.normpath(root)).is_relative_to(workspace.root):
-        return workspace
-    return None
+    return workspace_for(_norm(root))
 
 
 def _norm(path: Path) -> Path:

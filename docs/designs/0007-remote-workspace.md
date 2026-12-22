@@ -79,12 +79,18 @@ ToolRegistry: 工作区工具 handler ────┼──► ssh user@host pyt
   一回合真实模型对话（读文件、grep、改文件、跑命令）。
   验收：记录在本文 §5。
 - [x] **R10 文档**：README 增加远程工作区用法；本文标记完成状态。
+- [x] **R11 会话中连接（`/remote`）**：TUI 弹表单（主机、账号必填；密码、端口、工作区可留空），
+  未填工作区时连上后用目录选择框挑选；`chat` 模式逐项询问，密钥被拒才问密码。
+  `/remote cd [目录]` 换目录，`/remote off` 断开回到本机，`/remote status` 查看。
+  连接后总是新开会话；远端会话正在运行时不允许切换或断开。
+  *随之调整*：`workspace_registry(root)` 按 root 判断走远端还是本机（此前连着远端时一律走远端，
+  本机会话会被误送到远端）；会话 meta 增加 `remote`（`ssh://user@host`），打开会话前核对机器。
 
 ## 4. 协议
 
 一行一个 JSON 对象（UTF-8）。请求 `{"id": 1, "method": "execute", "params": {...}}`；
 响应 `{"id": 1, "result": ...}` 或 `{"id": 1, "error": {"type": "ToolError", "message": "..."}}`。
-界面辅助方法：`listdir`、`read_bytes`（base64）、`exec`（`argv[0]` 只能是 git / rg，cwd 为工作区根）。
+界面辅助方法：`browse`（选工作区用，任意目录的子目录名，不限工作区内）、`listdir`、`read_bytes`（base64）、`exec`（`argv[0]` 只能是 git / rg，cwd 为工作区根）。
 `ToolError` 在本地还原成 `ToolError`，其他错误包装成 `ToolError("远端错误：…")`。
 `execute.params`：`name`、`arguments`（JSON 字符串）、`policy`（`mode`、`workspace_root`、
 `additional_writable_roots`、`session_id`）。协议版本不一致时 `hello` 报错并提示重新部署。

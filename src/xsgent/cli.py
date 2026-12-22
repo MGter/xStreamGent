@@ -11,7 +11,7 @@ import time  # run 的耗时统计
 from collections.abc import Callable, Sequence  # 回调与 responders 参数类型
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
-from typing import Any  # readline 模块等“任意类型”
+from typing import TYPE_CHECKING, Any  # readline 模块等“任意类型”
 
 import click  # 命令行参数解析、子命令、错误提示
 from rich.console import Console  # 终端输出（这里主要用来安全地打印文本）
@@ -65,7 +65,11 @@ from xsgent.config import (  # 配置加载与模型名校验
 from xsgent.extensions.mcp_client import McpManager, McpServerState  # MCP 连接状态
 from xsgent.extensions.runtime import ExtensionRuntime  # 插件与 MCP 扩展运行时
 from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
-from xsgent.remote.active import workspace_registry  # 本地或远程（--remote）工作区
+from xsgent.remote.active import (  # 本地或远程（--remote、/remote）工作区
+    origin_for,
+    workspace_for,
+    workspace_registry,
+)
 from xsgent.render import (  # 终端输出的角色化排版
     ChatRenderer,
     TerminalRenderer,
@@ -73,6 +77,10 @@ from xsgent.render import (  # 终端输出的角色化排版
     format_count,
 )
 from xsgent.status import StatusPhase  # 任务活动阶段
+
+if TYPE_CHECKING:
+    from xsgent.remote.client import RemoteWorkspace
+    from xsgent.remote.target import RemoteTarget
 
 
 async def _run_agent_turn(
@@ -379,8 +387,10 @@ def _select_session(
         if target is not None:
             return store.load(target)  # 从 JSONL 重放历史
         if continue_latest:
-            return store.load(store.latest(root).id)  # 当前目录最近使用的会话
-        return store.create(root)  # 新建并写入 meta 行
+            return store.load(
+                store.latest(root, remote=origin_for(root)).id
+            )  # 当前目录最近使用的会话
+        return store.create(root, remote=origin_for(root))  # 新建并写入 meta 行
     except SessionError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -619,6 +629,10 @@ def _git_state_command(
     """/checkpoints、/rewind、/history：基于 git 的检查点与历史（H9）。"""
     from xsgent.agent.git_state import GitStateError, changed_files, history, restore
 
+    if workspace_for(root) is not None:
+        # 这些命令在本机跑 git；本机碰巧有同名路径时绝不能去改它
+        renderer.info(f"{name} 暂不支持远程工作区。")
+        return
     checkpoints = session.checkpoints
     try:
         if name == "/history":
@@ -720,7 +734,9 @@ SLASH_COMMANDS = (
     "/history",
     "/swarm",
     "/jobs",
+    "/remote",
 )
+REMOTE_SUBCOMMANDS = ("cd", "status", "off")
 
 
 def _slash_candidates(line: str, settings: Settings | None = None) -> list[str]:
@@ -749,6 +765,8 @@ def _slash_candidates(line: str, settings: Settings | None = None) -> list[str]:
         return [sub for sub in GOAL_ARGUMENT_COMPLETIONS if sub.startswith(prefix)]
     if command == "/mcp" and "restart".startswith(prefix):
         return ["restart"]
+    if command == "/remote":
+        return [sub for sub in REMOTE_SUBCOMMANDS if sub.startswith(prefix)]
     if command == "/model":
         models = ["default"]
         if settings is not None:
@@ -1052,6 +1070,8 @@ async def _handle_slash_command(
             "/compact [关注点] 把较早上下文压缩为摘要；"
             "/goal [条件|pause|resume|clear|budget <N>] 设置或管理长任务目标；"
             "/mcp [restart [名字]] 查看或重连 MCP 服务器；/plugins 查看插件；"
+            "/remote [账号@IP[:目录]] 连接远程工作区，/remote cd <目录> 换工作区，"
+            "/remote off 断开；"
             "/clear 开始新会话；/exit 退出。"
         )
         return session, True
@@ -1319,18 +1339,88 @@ async def _handle_slash_command(
         return session, True
 
     if name == "/clear":
-        new_session = store.create(root)  # 旧会话文件保留在磁盘上
-        new_session.set_permission_state(session.permission)  # 新会话继承当前权限
-        new_session.set_names(  # 新会话继承当前名称
-            user_name=session.user_name, agent_name=session.agent_name
-        )
-        if session.model is not None:  # 新会话继承当前会话的模型指定
-            new_session.set_model(session.model)
+        new_session = _successor_session(store, root, session)  # 旧会话文件保留在磁盘上
         renderer.info(f"已开始新会话：{new_session.id}")
         return new_session, True
 
     renderer.info(f"未知命令：{name}；输入 /help 查看可用命令。")
     return session, True
+
+
+def _successor_session(store: SessionStore, root: Path, session: Session) -> Session:
+    """在 root 开一个新会话，继承当前会话的权限、名称与模型指定。"""
+    new_session = store.create(root, remote=origin_for(root))
+    new_session.set_permission_state(session.permission)
+    new_session.set_names(user_name=session.user_name, agent_name=session.agent_name)
+    if session.model is not None:
+        new_session.set_model(session.model)
+    return new_session
+
+
+def remote_status_text() -> str:
+    """/remote status：当前远程连接。"""
+    from xsgent.remote.active import active
+
+    workspace = active()
+    if workspace is None:
+        return "当前没有远程连接；/remote 连接。"
+    return f"远程工作区：{workspace.describe()}\n目录：{workspace.root}"
+
+
+def _chat_remote_command(argument: str, local_root: Path, renderer: ChatRenderer) -> Path | None:
+    """行模式的 /remote：连接、换目录或断开；返回新的工作区根，没有切换时返回 None。"""
+    from xsgent.remote.active import active, set_active
+    from xsgent.remote.protocol import RemoteError
+    from xsgent.remote.target import RemoteTarget
+
+    current = active()
+    action, _, rest = argument.partition(" ")
+    rest = rest.strip()
+    if action == "status":
+        renderer.info(remote_status_text())
+        return None
+    if action in ("off", "cd") and current is None:
+        renderer.info("当前没有远程连接；/remote 连接。")
+        return None
+    if action == "off":
+        assert current is not None
+        set_active(None)
+        current.close()
+        renderer.info(f"已断开 {current.target.origin}，回到本机工作区：{local_root}")
+        return local_root
+    try:
+        if action == "cd":
+            assert current is not None
+            path, folders = asyncio.run(current.browse(rest or "."))
+            if not rest:
+                names = "\n".join(f"  {name}/" for name in folders if not name.startswith("."))
+                renderer.info(f"{path} 下的目录：\n{names}\n/remote cd <目录> 切换工作区。")
+                return None
+            workspace = current.moved(path)
+            try:
+                workspace.start()
+            except BaseException:
+                workspace.close()
+                raise
+        else:
+            if not argument:
+                if not _stdin_is_interactive():
+                    renderer.error("用法：/remote 账号@IP[:目录]")
+                    return None
+                argument = click.prompt("账号@IP（可加 :目录）")
+            workspace = _open_remote(RemoteTarget.parse_login(argument), renderer.info)
+    except (KeyboardInterrupt, click.Abort):
+        renderer.info("已取消。")
+        return None
+    except (RemoteError, ValueError) as exc:
+        renderer.error(str(exc))
+        return None
+    set_active(workspace)
+    if current is not None:
+        current.close()
+    renderer.info(f"已连接：{workspace.describe()}")
+    renderer.info(f"工作区：{workspace.root}；/remote cd <目录> 更换，/remote off 断开。")
+    return workspace.root
 
 
 def _chat_loop(
@@ -1343,6 +1433,8 @@ def _chat_loop(
     extensions: ExtensionRuntime | None = None,
 ) -> None:
     """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
+    # 启动时就是 --remote 的话，断开后回到启动命令所在的目录
+    local_root = root if workspace_for(root) is None else Path.cwd()
     readline_module = _load_input_history(settings)
     try:
         while True:
@@ -1375,6 +1467,13 @@ def _chat_loop(
                 elif name == "/swarm":
                     parsed = swarm_command(argument, session, renderer)
                     question, swarm_workers = parsed if parsed is not None else (None, None)
+                elif name == "/remote":
+                    question = None
+                    new_root = _chat_remote_command(argument.strip(), local_root, renderer)
+                    if new_root is not None:
+                        root, provider = new_root, workspace_provider()
+                        session = _successor_session(store, root, session)
+                        renderer.info(f"已开始新会话：{session.id}")
                 elif name not in SLASH_COMMANDS and (
                     skill_question := skill_command(name, argument, root)
                 ):
@@ -1481,13 +1580,35 @@ def workspace_provider() -> SandboxProvider | None:
     return select_sandbox_provider()
 
 
+def _open_remote(target: RemoteTarget, notice: Callable[[str], None]) -> RemoteWorkspace:
+    """连接远端：先用密钥（或环境变量里的密码），被拒绝且在终端里时才询问密码。"""
+    from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
+    from xsgent.remote.protocol import RemoteError
+
+    password = os.environ.get(PASSWORD_ENV)
+    notice(f"连接远程工作区 {target.display()} …")
+    while True:
+        workspace = RemoteWorkspace(target, password=password, notice=notice)
+        try:
+            workspace.start()
+            return workspace
+        except RemoteError as exc:
+            workspace.close()
+            denied = "Permission denied" in str(exc) or "Too many authentication" in str(exc)
+            if password is not None or not denied or not _stdin_is_interactive():
+                raise RemoteError(f"无法连接远程工作区：{exc}") from exc
+        except BaseException:  # 连接中按 Ctrl-C：不留下半开的连接
+            workspace.close()
+            raise
+        password = click.prompt(f"{target.destination} 的密码", hide_input=True, err=True)
+
+
 def _connect_remote(ctx: click.Context, param: click.Parameter, value: str | None) -> None:
     """--remote：解析参数时就连上远端（部署宿主、认证），登记为当前工作区。"""
     del ctx, param
     if not value:
         return
     from xsgent.remote.active import set_active
-    from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
     from xsgent.remote.protocol import RemoteError
     from xsgent.remote.target import RemoteTarget
 
@@ -1499,23 +1620,10 @@ def _connect_remote(ctx: click.Context, param: click.Parameter, value: str | Non
     def notice(text: str) -> None:
         click.echo(text, err=True)
 
-    password = os.environ.get(PASSWORD_ENV)
-    notice(f"连接远程工作区 {target.display()} …")
-    workspace = RemoteWorkspace(target, password=password, notice=notice)
     try:
-        workspace.start()
+        workspace = _open_remote(target, notice)
     except RemoteError as exc:
-        workspace.close()
-        denied = "Permission denied" in str(exc) or "Too many authentication" in str(exc)
-        if password is not None or not denied or not _stdin_is_interactive():
-            raise click.ClickException(f"无法连接远程工作区：{exc}") from exc
-        password = click.prompt(f"{target.destination} 的密码", hide_input=True, err=True)
-        workspace = RemoteWorkspace(target, password=password, notice=notice)
-        try:
-            workspace.start()
-        except RemoteError as retry:
-            workspace.close()
-            raise click.ClickException(f"无法连接远程工作区：{retry}") from retry
+        raise click.ClickException(str(exc)) from exc
     set_active(workspace)
     notice(f"已连接：{workspace.describe()}")
 
@@ -1955,7 +2063,8 @@ def sessions() -> None:
         console.print(
             f"  用量 输入 {format_count(summary.usage.prompt_tokens)} / "
             f"输出 {format_count(summary.usage.completion_tokens)} / "
-            f"合计 {format_count(summary.usage.total_tokens)} · 目录 {summary.cwd}",
+            f"合计 {format_count(summary.usage.total_tokens)} · 目录 "
+            f"{f'[remote] {summary.remote}:' if summary.remote else ''}{summary.cwd}",
             highlight=False,
         )
 

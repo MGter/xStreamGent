@@ -60,6 +60,7 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/history": ("", "本会话期间的 git 提交与工作区变化"),
     "/jobs": ("[kill <job-id>]", "后台命令列表（run_command background=true），可结束"),
     "/swarm": ("[-n 人数] <目标>|board", "蜂群：任务板 + 常驻 worker 领取执行 + 验收员复核"),
+    "/remote": ("[账号@IP[:目录]|cd|off]", "连接远程工作区（密码可选），连上后可再选目录"),
     "/mcp": ("[restart [名字]]", "查看 MCP 服务器状态与工具，或重新连接"),
     "/plugins": ("", "查看插件的启用状态与贡献的 MCP 服务器"),
     "/name": ("[user|agent <名称>]", "查看或修改本会话的显示名称（全局请到设置页）"),
@@ -72,6 +73,12 @@ _PERMISSION_DESCRIPTIONS: dict[str, str] = {
     "read-only": "只读沙箱：禁止写文件，命令写入由内核拦截",
     "workspace-write": "工作区可写：默认安全模式，越界需升权审批",
     "danger-full-access": "完全访问：跳过沙箱与审批（仅限受信任环境）",
+}
+
+_REMOTE_SUBCOMMAND_DESCRIPTIONS: dict[str, str] = {
+    "cd": "在当前远端机器上更换工作区目录",
+    "status": "查看当前远程连接",
+    "off": "断开远端，回到本机工作区",
 }
 
 _GOAL_SUBCOMMAND_DESCRIPTIONS: dict[str, str] = {
@@ -157,7 +164,7 @@ class WelcomeBanner(Static):
 
 
 class UserMessage(Static):
-    """用户提问块：左侧暖色竖线 + 浅底色高亮，多轮对话中一眼定位提问边界。"""
+    """用户提问块：与助手消息同样的“图标 名称”行 + 缩进正文，浅底色区分提问边界。"""
 
     can_focus = False
 
@@ -165,14 +172,12 @@ class UserMessage(Static):
         self.text = message  # 原文：右键菜单复制/引用/分支用
         # 对应的会话消息对象（回放时填入）；实时渲染的为 None，分支时按原文匹配
         self.message: ChatCompletionMessageParam | None = None
-        lines = message.splitlines() or [message]
+        # 与助手消息同一版式：图标 + 名称一行，正文另起并缩进两格
         body = Text()
-        body.append("❯ ", style="bold #e5a93c")
-        if name and name != "user":
-            body.append(f"{name} › ", style="bold #6cb6ff")
-        body.append(lines[0])
-        for continuation in lines[1:]:
-            body.append(f"\n  {continuation}")
+        body.append("● ", style="bold #6cb6ff")
+        body.append(name or "user", style="bold #6cb6ff")
+        for line in message.splitlines() or [message]:
+            body.append(f"\n  {line}")
         super().__init__(body, classes="message user")
 
 
@@ -829,6 +834,8 @@ def build_slash_menu_items(
                 desc = f"{desc}（当前）" if desc else "当前模型"
         elif command == "/goal":
             desc = _GOAL_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
+        elif command == "/remote":
+            desc = _REMOTE_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
         elif command == "/name":
             desc = _NAME_TARGET_DESCRIPTIONS.get(cand, "")
         elif command == "/mcp" and cand == "restart":
@@ -973,12 +980,12 @@ class PromptInput(Input):
             self._on_completion_state(None)
 
     def action_complete(self) -> None:
-        """Tab：接受幽灵建议，或补全 / 循环当前斜杠命令与参数候选。"""
+        """Tab：补全 / 循环当前斜杠命令与参数候选。
+
+        上次 Tab 之后没改过输入 → 切到下一个候选；改过（如补了空格）→ 按新输入重新补全。
+        幽灵提示就是候选里的第一个，不单独“接受”，否则会打断循环。
+        """
         if self.disabled:
-            return
-        if self.cursor_at_end and self._suggestion:
-            self.action_cursor_right()
-            self._reset_completion()
             return
         line = self.value
         if self._completion_last is not None and line == self._completion_last:

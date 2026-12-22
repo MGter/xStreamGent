@@ -1,7 +1,7 @@
-"""当前进程的远程工作区（``--remote`` 连接后登记在这里），以及统一的注册表入口。
+"""当前进程的远程工作区（``--remote`` 或 ``/remote`` 连接后登记在这里），以及统一的注册表入口。
 
 CLI / TUI 里所有“为当前工作区构建工具注册表”的地方都走 ``workspace_registry``：
-有远程工作区时返回远程注册表，否则返回本地默认注册表。
+root 是远程工作区时返回远程注册表，否则返回本地默认注册表：TUI 里远端会话与本地会话可以并存。
 """
 
 from __future__ import annotations
@@ -27,6 +27,20 @@ def active() -> RemoteWorkspace | None:
     return _active
 
 
+def workspace_for(root: Path) -> RemoteWorkspace | None:
+    """root 就是当前远程工作区的根时返回它；其他目录（包括远端根的子路径）都算本机。
+
+    只认完全相等：远端根常是 /home/<user>，按前缀匹配会把本机同名主目录下的项目误当成远端。
+    """
+    return _active if _active is not None and root == _active.root else None
+
+
+def origin_for(root: Path) -> str | None:
+    """新会话要记录的来源机器（``ssh://user@host``）；本地工作区为 None。"""
+    workspace = workspace_for(root)
+    return workspace.target.origin if workspace is not None else None
+
+
 def workspace_root(local: Path) -> Path:
     """远程模式下工作区根是远端路径，否则是本地目录。"""
     return _active.root if _active is not None else local
@@ -44,8 +58,9 @@ def workspace_provider() -> SandboxProvider | None:
 def workspace_registry(
     root: Path, *, confine_to_root: bool = True, provider: SandboxProvider | None = None
 ) -> ToolRegistry:
-    if _active is not None:
+    workspace = workspace_for(root)
+    if workspace is not None:
         from xsgent.remote.registry import build_remote_registry
 
-        return build_remote_registry(_active, confine_to_root=confine_to_root)
+        return build_remote_registry(workspace, confine_to_root=confine_to_root)
     return build_default_registry(root, confine_to_root=confine_to_root, provider=provider)

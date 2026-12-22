@@ -21,6 +21,11 @@ class RemoteTarget:
     user: str | None = None
     port: int | None = None
 
+    def __post_init__(self) -> None:
+        # 以 - 开头的目的地会被 ssh 当成选项（如 -oProxyCommand=…）
+        if self.destination.startswith("-"):
+            raise ValueError(f"主机或账号不合法：{self.destination!r}")
+
     @classmethod
     def parse(cls, spec: str) -> RemoteTarget:
         text = spec.strip()
@@ -39,6 +44,17 @@ class RemoteTarget:
             )
         path = scp.group("path").strip() or "~"
         return cls(host=scp.group("host"), path=path, user=scp.group("user"))
+
+    @classmethod
+    def parse_login(cls, spec: str) -> RemoteTarget:
+        """同 parse，但允许只写 ``user@host``（工作区留空即主目录，连上后再选）。"""
+        text = spec.strip()
+        return cls.parse(text if ":" in text else f"{text}:")
+
+    @property
+    def origin(self) -> str:
+        """机器标识（不含工作区路径）：``ssh://user@host[:port]``。"""
+        return f"ssh://{self.destination}{f':{self.port}' if self.port else ''}"
 
     @property
     def destination(self) -> str:

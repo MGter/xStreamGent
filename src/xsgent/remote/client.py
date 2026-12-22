@@ -23,6 +23,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future as ConcurrentFuture
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -112,6 +113,25 @@ class RemoteWorkspace:
         """同步：部署（如需要）并连接，返回宿主的 hello 信息。"""
         self._submit(self._ensure_connected()).result(CONNECT_TIMEOUT + 900)
         return self.hello
+
+    async def start_async(self) -> dict[str, Any]:
+        """同 start，但不占线程等待；取消时连接过程一并取消（之后仍需 close）。"""
+        await asyncio.wrap_future(self._submit(self._ensure_connected()))
+        return self.hello
+
+    def moved(self, path: str) -> RemoteWorkspace:
+        """同一台机器、同样的凭据，换一个工作区目录；返回尚未连接的新对象。"""
+        return RemoteWorkspace(
+            replace(self.target, path=path), password=self._password, notice=self._notice
+        )
+
+    async def browse(self, path: str) -> tuple[str, list[str]]:
+        """远端任意目录的规范路径与子目录名（选择工作区用）。"""
+        try:
+            data = await self.call("browse", {"path": path})
+        except _RemoteCallError as exc:
+            raise RemoteError(f"无法打开目录 {path}：{exc.message}") from exc
+        return str(data["path"]), [str(name) for name in data["dirs"]]
 
     async def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         """在任意事件循环里调用一个远端方法。"""

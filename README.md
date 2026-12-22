@@ -188,6 +188,18 @@ xsgent chat --remote ssh://user@host:2222/srv/repo
 xsgent tui  --remote user@10.0.0.5:~/proj     # 文件浏览/预览/Git 面板也走远端，编辑器用 ssh -t
 ```
 
+会话中途也可以连接（TUI 与 `chat`）：`/remote` 填主机 / IP 与账号即可，密码、端口、工作区都可留空——
+没有密码时用 SSH 密钥，没填工作区则连上后再选目录。连接后在远端开一个新会话，原本机会话不受影响。
+
+```text
+/remote                      # TUI 弹出连接表单；chat 模式逐项询问
+/remote user@10.0.0.5:~/proj # 直接带入主机、账号与目录
+/remote cd [目录]            # 同一台机器上换工作区（TUI 不带参数时弹出目录选择）
+/remote status               # 当前连接
+/remote off                  # 断开，回到本机会话
+```
+
+- 会话列表里远端会话标注 `[remote]` 与主机；会话文件记录所属机器：没连着那台机器时不能打开远端会话，避免在错误的机器上执行
 - 认证沿用系统 ssh（`~/.ssh/config`、密钥、ssh-agent，首次连接 accept-new）；需要密码时交互输入
   或设置 `XSGENT_SSH_PASSWORD`（经 `SSH_ASKPASS` 交给 ssh，不落盘）；ControlMaster 复用连接
 - 远端不需要预装任何东西：远端没有 Python ≥3.12 时自动上传独立 CPython（约 28 MB，仅首次），

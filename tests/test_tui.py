@@ -1391,6 +1391,38 @@ async def test_tui_tab_completes_command_and_enter_runs_it(
         assert any("命令：" in line for line in lines)
 
 
+async def test_tui_tab_cycles_commands_then_space_completes_arguments(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """只输入 / 时连按 Tab 依次切换命令；补空格后再按 Tab 改为补全参数。"""
+    from xsgent.cli import SLASH_COMMANDS
+
+    app, _session = _make_app(monkeypatch, tmp_path)
+
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "/"
+        prompt.cursor_position = 1
+        await pilot.pause()
+
+        for expected in SLASH_COMMANDS[:3]:
+            await pilot.press("tab")
+            await pilot.pause()
+            assert prompt.value == expected
+
+        prompt.value = "/permission"
+        prompt.cursor_position = len(prompt.value)
+        await pilot.pause()
+        await pilot.press("space")
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/permission read-only"
+        await pilot.press("tab")
+        await pilot.pause()
+        assert prompt.value == "/permission workspace-write"
+
+
 async def test_tui_tab_cycles_permission_argument_and_ignores_plain_text(
     monkeypatch: Any, tmp_path: Path
 ) -> None:

@@ -64,6 +64,8 @@ class Host:
             return await asyncio.to_thread(self._checkpoint, params)
         if method == "listdir":
             return await asyncio.to_thread(self._listdir, str(params["path"]))
+        if method == "browse":
+            return await asyncio.to_thread(self._browse, str(params["path"]))
         if method == "read_bytes":
             return await asyncio.to_thread(
                 self._read_bytes, str(params["path"]), int(params.get("limit") or 1 << 20)
@@ -129,6 +131,13 @@ class Host:
         return [
             [entry.name, entry.is_dir()] for entry in os.scandir(folder) if not entry.is_symlink()
         ]
+
+    def _browse(self, raw: str) -> dict[str, Any]:
+        """选择工作区用：任意目录的规范路径与子目录名（只有名字，不读文件，因此不限工作区内）。"""
+        folder = (self.root / Path(raw).expanduser()).resolve()
+        with os.scandir(folder) as entries:
+            names = [entry.name for entry in entries if entry.is_dir()]
+        return {"path": str(folder), "dirs": sorted(names, key=str.casefold)}
 
     def _read_bytes(self, raw: str, limit: int) -> str:
         path = self._inside(raw)
