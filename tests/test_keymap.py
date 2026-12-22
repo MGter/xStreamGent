@@ -33,6 +33,7 @@ def test_accepts_function_and_modifier_keys(key: str) -> None:
         ("ctrl+a", "行首"),  # 会盖住输入框编辑键
         ("ctrl+s", "保存"),
         ("a", "单个字符"),
+        ("alt+f", "识别成"),
         ("escape", "Esc"),
         ("up", "方向"),
     ],
@@ -43,7 +44,7 @@ def test_rejects_unusable_keys(key: str, reason: str) -> None:
 
 
 def test_rejects_duplicate_assignment() -> None:
-    keys = {**DEFAULT_KEYS, "maximize": "f1"}
+    keys = {**DEFAULT_KEYS, "maximize": "alt+s"}
     with pytest.raises(ValueError, match="同时分配"):
         validate_keymap(keys)
 

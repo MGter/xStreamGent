@@ -370,7 +370,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
         override: str | None,
         keys: Mapping[str, str] | None = None,
         *,
-        title: str = "F6",
+        title: str = "Alt+P",
         root: Path | None = None,
     ) -> None:
         super().__init__(classes="floating")
@@ -531,7 +531,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                 yield KeyButton(action.id, self.keys[action.id])
         fixed = " · ".join(f"{key_display(k)} {v}" for k, v in FIXED_KEYS.items())
         yield Static(
-            "点击按键后直接按下新的组合键；只能用 F 键或 Ctrl / Alt 组合键。\n"
+            "点击按键后直接按下新的组合键；只能用 Alt / Ctrl 组合键或 F 键。\n"
             f"固定键不可修改：{fixed}",
             classes="key-note",
         )
@@ -744,7 +744,7 @@ class ThemeScreen(ModalScreen[str]):
 
 
 class HelpScreen(ModalScreen[None]):
-    """快捷键与斜杠命令速查弹窗（F12 打开/关闭，可改键；Esc / Enter / q 关闭）。"""
+    """快捷键与斜杠命令速查弹窗（默认 Alt+H 打开/关闭，可改键；Esc / Enter / q 关闭）。"""
 
     DEFAULT_CSS = """
     HelpScreen {
@@ -801,6 +801,7 @@ class HelpScreen(ModalScreen[None]):
         current = dict(keys or DEFAULT_KEYS)
         hotkeys = [
             ("Enter", "发送消息或执行当前斜杠命令"),
+            ("Esc 再按 f", "给看得见的按钮和列表贴字母，按字母跳转；i 回到输入框"),
             *((key_display(current[a.id]), a.description) for a in ACTIONS),
             ("r / s", "目录与 Git 面板：刷新 / 切换暂存区"),
             ("L", "Git 面板：切换提交历史（log --graph），Enter 查看提交"),

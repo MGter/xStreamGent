@@ -133,9 +133,9 @@ def test_emulator_alternate_screen_history_and_split_sequences() -> None:
 
 
 def test_new_default_key_yields_to_user_binding(_isolated_xsgent_home: Path) -> None:
-    write_json(_isolated_xsgent_home / "tui-keys.json", {"panel.files": "f7"})
+    write_json(_isolated_xsgent_home / "tui-keys.json", {"panel.files": "alt+j"})
     keys = load_keymap()
-    assert keys["panel.files"] == "f7" and keys["panel.terminal"] == "f9"
+    assert keys["panel.files"] == "alt+j" and keys["panel.terminal"] == "alt+x"
 
 
 async def _screen_has(pilot: Any, view: TerminalView, text: str) -> None:
@@ -147,7 +147,7 @@ async def _screen_has(pilot: Any, view: TerminalView, text: str) -> None:
 
 
 async def test_tui_terminal_panel(monkeypatch: Any, tmp_path: Path) -> None:
-    """F7 在对话框下方打开终端；聚焦时 Ctrl+C 归终端，F 键仍可离开；关掉再开程序还在。"""
+    """Alt+J 在对话框下方打开终端；聚焦时 Ctrl+C 归终端，定位键仍可离开；关掉再开程序还在。"""
     from test_tui import _make_app
 
     monkeypatch.setenv("SHELL", "/bin/sh")
@@ -155,7 +155,7 @@ async def test_tui_terminal_panel(monkeypatch: Any, tmp_path: Path) -> None:
     async with app.run_test(size=(120, 40)) as pilot:
         panel = app.query_one(TerminalPanel)
         assert not panel.display
-        await pilot.press("f7")
+        await pilot.press("alt+j")
         await pilot.pause(0.2)
         view = panel.view
         assert panel.display and view.has_focus
@@ -169,11 +169,11 @@ async def test_tui_terminal_panel(monkeypatch: Any, tmp_path: Path) -> None:
         await pilot.press(*"echo ok-$((2+2))", "enter")
         await _screen_has(pilot, view, "ok-4")
         assert app.is_running and not app.query_one(PromptInput).value
-        await pilot.press("f7")
+        await pilot.press("alt+j")
         assert not panel.display and app.query_one(PromptInput).has_focus
-        await pilot.press("f7")
+        await pilot.press("alt+j")
         await _screen_has(pilot, view, "ok-4")
-        await pilot.press("f2")
+        await pilot.press("alt+i")
         assert app.query_one(PromptInput).has_focus
         app.query_one(PromptInput).value = "/ssh local"
         await pilot.press("enter")

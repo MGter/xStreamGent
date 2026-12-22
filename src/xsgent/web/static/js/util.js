@@ -42,8 +42,8 @@ export function icon(name) {
 }
 
 /** 只有图标的按钮：label 同时作为悬停提示与读屏名称。 */
-export const iconButton = (name, label, onclick, className = "") =>
-  h("button", { type: "button", title: label, ariaLabel: label, onclick, className: `icon-button ${className}`.trim() }, icon(name));
+export const iconButton = (name, label, onclick, className = "", hint = null) =>
+  h("button", { type: "button", "data-hint": hint, title: label, ariaLabel: label, onclick, className: `icon-button ${className}`.trim() }, icon(name));
 
 /**
  * 从按钮弹出的菜单；items：{label, hint, icon, checked, danger, onclick}，null 为分隔线。
@@ -212,6 +212,9 @@ export const keyLabel = (key) =>
   key.split("+").map((part) => (part.length <= 3 && !["alt", "tab"].includes(part) ? part.toUpperCase() : part[0].toUpperCase() + part.slice(1))).join("+");
 
 export const isFunctionKey = (key) => /(^|\+)f\d+$/.test(key);
+
+/** 焦点在终端里时这个键是否仍归界面：只留定位面板与最大化（与 tui/keymap.py 的 works_in_terminal 一致）。 */
+export const worksInTerminal = (id, key) => isFunctionKey(key) || (key.startsWith("alt+") && (id.startsWith("panel.") || id === "maximize"));
 
 export function store(key, value) {
   if (value === undefined) {

@@ -20,19 +20,31 @@ class KeyAction:
     id: str  # Binding id，也是 tui-keys.json 里的键名
     action: str  # Textual action 字符串
     label: str  # 设置页与顶部栏里的短名称
-    default: str  # 默认按键（Textual 键名，如 "f1"、"ctrl+o"）
+    default: str  # 默认按键（Textual 键名，如 "alt+s"、"ctrl+o"）
     description: str  # 设置页与帮助页里的一句话说明（设置页单行显示，宜短）
 
 
+# 默认用 Alt+字母，两端通用：VS Code 的 Ctrl+Shift+E、Ctrl+`、Ctrl+, 在多数终端里发不出来。
+# 避开 Alt+B / Alt+F（Textual 解析成 Ctrl+←/→）和 Alt+标点（丢掉 Alt）。
 ACTIONS: tuple[KeyAction, ...] = (
-    KeyAction("panel.sessions", "explore('sessions')", "会话", "f1", "定位会话列表；再按一次开关"),
-    KeyAction("panel.chat", "explore('chat')", "对话", "f2", "定位对话面板；再按一次开关"),
-    KeyAction("panel.files", "explore('files')", "目录", "f3", "定位目录面板；再按一次开关"),
-    KeyAction("panel.git", "explore('git')", "Git", "f4", "定位 Git 面板；再按一次开关"),
-    KeyAction("panel.agents", "explore('agents')", "子代理", "f5", "定位子代理面板；再按一次开关"),
-    KeyAction("settings", "settings", "设置", "f6", "模型、网络与快捷键设置"),
     KeyAction(
-        "panel.terminal", "explore('terminal')", "终端", "f7", "定位终端（SSH）面板；再按一次开关"
+        "panel.sessions", "explore('sessions')", "会话", "alt+s", "定位会话列表；再按一次开关"
+    ),
+    KeyAction(
+        "panel.chat", "explore('chat')", "对话", "alt+i", "定位对话面板；再按一次开关"
+    ),
+    KeyAction(
+        "panel.files", "explore('files')", "目录", "alt+e", "定位目录面板；再按一次开关"
+    ),
+    KeyAction(
+        "panel.git", "explore('git')", "Git", "alt+g", "定位 Git 面板；再按一次开关"
+    ),
+    KeyAction(
+        "panel.agents", "explore('agents')", "子代理", "alt+a", "定位子代理面板；再按一次开关"
+    ),
+    KeyAction("settings", "settings", "设置", "alt+p", "模型、网络与快捷键设置"),
+    KeyAction(
+        "panel.terminal", "explore('terminal')", "终端", "alt+j", "定位终端面板；再按一次开关"
     ),
     KeyAction(
         "expand",
@@ -41,7 +53,7 @@ ACTIONS: tuple[KeyAction, ...] = (
         "ctrl+o",
         "展开或收起当前对话里的工具结果与长提示",
     ),
-    KeyAction("maximize", "toggle_maximize", "最大化", "f8", "最大化当前面板；再按一次还原"),
+    KeyAction("maximize", "toggle_maximize", "最大化", "alt+z", "最大化当前面板；再按一次还原"),
     KeyAction(
         "permission",
         "cycle_permission",
@@ -50,7 +62,7 @@ ACTIONS: tuple[KeyAction, ...] = (
         "read-only ⇄ workspace-write",
     ),
     KeyAction("theme", "pick_theme", "配色", "alt+t", "选择配色（TUI）；Web 切换深浅"),
-    KeyAction("help", "show_help", "快捷键速查", "f12", "打开或关闭本速查面板"),
+    KeyAction("help", "show_help", "快捷键速查", "alt+h", "打开或关闭本速查面板"),
 )
 ACTION_IDS = frozenset(action.id for action in ACTIONS)
 DEFAULT_KEYS: dict[str, str] = {action.id: action.default for action in ACTIONS}
@@ -60,6 +72,8 @@ FIXED_KEYS = {"ctrl+c": "中断 / 退出", "ctrl+q": "退出"}
 
 # 终端里与其他键无法区分的组合（Ctrl+M 就是回车，Ctrl+I 就是 Tab……）以及基础编辑键
 _UNUSABLE = {
+    "alt+f": "Alt+F 在终端里会被识别成 Ctrl+→",
+    "alt+b": "Alt+B 在终端里会被识别成 Ctrl+←",
     "ctrl+m": "Ctrl+M 在终端里就是回车，无法和 Enter 区分",
     "ctrl+j": "Ctrl+J 在终端里就是换行，无法和 Enter 区分",
     "ctrl+i": "Ctrl+I 在终端里就是 Tab，无法区分",
@@ -126,6 +140,19 @@ def is_function_key(key: str) -> bool:
     return base.startswith("f") and base[1:].isdigit()
 
 
+def works_in_terminal(action_id: str, key: str) -> bool:
+    """焦点在终端面板里时这个键是否仍归界面：只留定位面板与最大化，其余都给终端里的程序。"""
+    if is_function_key(key):
+        return True
+    return key.startswith("alt+") and (action_id.startswith("panel.") or action_id == "maximize")
+
+
+def short_label(key: str) -> str:
+    """顶栏用的短名：Alt+S 只写 S（顶栏开头统一标了 Alt+）。"""
+    base = key.removeprefix("alt+")
+    return base.upper() if key != base and len(base) == 1 else key_display(key)
+
+
 def validate_key(key: str) -> None:
     """检查一个按键能否用作全局快捷键；不行时抛出带原因的 ValueError。"""
     if not key or "," in key or " " in key:
@@ -141,7 +168,7 @@ def validate_key(key: str) -> None:
         raise ValueError("方向和翻页键用于浏览，请换一个")
     if key == "shift+tab" or is_function_key(key) or key.startswith(_MODIFIERS):
         return
-    raise ValueError("单个字符键会影响正常输入，请用 F 键或 Ctrl / Alt 组合键")
+    raise ValueError("单个字符键会影响正常输入，请用 Alt / Ctrl 组合键或 F 键")
 
 
 def validate_keymap(keys: Mapping[str, str]) -> None:
@@ -180,7 +207,8 @@ def load_keymap() -> dict[str, str]:
     # 以后新增的动作可能正好用了用户早先分配出去的键：让新动作避让，不作废用户的键位
     for action in ACTIONS:
         if action.id not in custom and action.default in custom.values():
-            free = (f"f{n}" for n in range(7, 25) if f"f{n}" not in keys.values())
+            letters = "xwyunkolqrdcvm"
+            free = (f"alt+{c}" for c in letters if f"alt+{c}" not in keys.values())
             keys[action.id] = next(free, action.default)
     try:
         validate_keymap(keys)

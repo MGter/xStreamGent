@@ -294,7 +294,8 @@ export function helpDialog() {
     table([["Enter / Shift+Enter", "发送 / 换行"],
       ...state.hello.actions.map((action) => [keyLabel(state.keys[action.id]), action.description]),
       ["Tab", "补全斜杠命令；输入框为空时填入下一问建议"], ["↑ / ↓", "选择候选，或浏览输入历史"],
-      ["Ctrl+C", "没有选中文字时中断当前回合"], ["终端内", "除 F 键外都交给终端；Ctrl+Shift+C / V 复制粘贴"]]),
+      ["Ctrl+C", "没有选中文字时中断当前回合"], ["Esc 再按 f", "给看得见的按钮和列表贴字母，按字母跳转；i 回到输入框，? 打开本页"],
+      ["终端内", "除定位面板的键外都交给终端；Ctrl+Shift+C / V 复制粘贴"]]),
     h("h3", {}, "斜杠命令"),
     table(state.hello.commands.map((command) => [`${command.name} ${command.usage}`, command.description])),
   ], { className: "wide help", dismiss: true });
@@ -462,7 +463,7 @@ function keyEditor(data) {
       if (key === "escape") return stop();
       const owner = state.hello.actions.find((other) => other.id !== action.id && data.keys[other.id] === key);
       if (owner) return toast(`${keyLabel(key)} 已分配给「${owner.label}」`, "warning");
-      if (key !== "shift+tab" && !isFunctionKey(key) && !/^(ctrl|alt|meta)\+/.test(key)) return toast("请用 F 键或 Ctrl / Alt 组合键", "warning");
+      if (key !== "shift+tab" && !isFunctionKey(key) && !/^(ctrl|alt|meta)\+/.test(key)) return toast("请用 Alt / Ctrl 组合键或 F 键", "warning");
       data.keys[action.id] = key;
       stop();
     };

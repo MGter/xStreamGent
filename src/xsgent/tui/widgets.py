@@ -1144,6 +1144,7 @@ class PromptInput(TextArea):
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("tab", "complete", "补全", show=False, priority=True),
+        Binding("escape", "leave", "离开输入框", show=False),
         Binding("up", "history_previous", "上一条历史", show=False),
         Binding("down", "history_next", "下一条历史", show=False),
         Binding("shift+enter,alt+enter,ctrl+j", "newline", "换行", show=False, priority=True),
@@ -1231,6 +1232,12 @@ class PromptInput(TextArea):
                 self.post_message(self.Submitted(self, self.text))
             return
         await super()._on_key(event)
+
+    class Left(Message):
+        """按了 Esc：请求离开输入框。"""
+
+    def action_leave(self) -> None:
+        self.post_message(self.Left())
 
     def action_newline(self) -> None:
         if not self.disabled:

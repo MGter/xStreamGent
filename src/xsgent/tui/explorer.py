@@ -463,6 +463,8 @@ class Explorer(Vertical):
         height: 1fr; border: none; padding: 0; background: $background;
         scrollbar-size-vertical: 1;
     }
+    /* 默认样式聚焦时会加边框，让列表往下跳一行 */
+    Explorer > OptionList:focus { border: none; }
     Explorer > #file-preview { display: none; height: 1fr; padding: 0 1; }
     Explorer > #transfer-bar {
         display: none; height: 1; background: $surface; align: right middle;
@@ -554,8 +556,8 @@ class Explorer(Vertical):
         self._update_header()
 
     def _update_header(self) -> None:
-        files = f"{self._key('panel.files', 'F3')} 目录"
-        git = f"{self._key('panel.git', 'F4')} Git"
+        files = f"{self._key('panel.files', 'Alt+E')} 目录"
+        git = f"{self._key('panel.git', 'Alt+G')} Git"
         branch = f"{self.branch} · " if self.branch else ""
         if self.mode == "preview" and self.view_commit is not None:
             self.border_title = Text(f"{git} · {branch}提交 {self.view_commit}")

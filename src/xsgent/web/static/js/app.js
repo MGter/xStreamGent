@@ -7,12 +7,13 @@ import { addApproval, dropApprovals, helpDialog, pickRemote, remoteDialog, remov
 import { Layout } from "./layout.js";
 import { agentsPanel, filesPanel, gitPanel, hasUnsavedFile, initPanels, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
-import { $, attempt, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast } from "./util.js";
+import { hintsOpen, isEditable, showHints } from "./hints.js";
+import { $, attempt, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
 let activeChat = null;
-let armed = null; // 第一次按 F 键定位面板，第二次才关闭
+let armed = null; // 第一次按键定位面板，第二次才关闭
 let root = null; // 目录面板正在显示的工作区
 let ready = false; // 已经从服务端取到 hello
 
@@ -123,7 +124,7 @@ function drawTopbar() {
   const toggle = ([type, glyph]) => {
     const id = `panel.${type}`, active = layout.ofType(type).some((pane) => pane.instance.el.isConnected), { label } = types[type];
     return h("button.toggle" + (active ? ".active" : ""), {
-      type: "button", title: labelled(id, `${label}面板`), ariaLabel: `${label}面板`, ariaPressed: String(active), onclick: () => runAction(id, true),
+      type: "button", "data-hint": id, title: labelled(id, `${label}面板`), ariaLabel: `${label}面板`, ariaPressed: String(active), onclick: () => runAction(id, true),
     }, icon(glyph), h("span", {}, label));
   };
   const dark = document.documentElement.dataset.theme === "dark";
@@ -138,9 +139,9 @@ function drawTopbar() {
       null,
       { icon: "refresh", label: "恢复默认布局", onclick: resetLayout },
     ])),
-    iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme),
-    iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true)),
-    iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true)));
+    iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "", "theme"),
+    iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true), "", "help"),
+    iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"));
 }
 
 async function resetLayout() {
@@ -201,7 +202,7 @@ function runAction(id, clicked = false) {
   armed = type;
 }
 
-// 捕获阶段处理：F1、F3、F5 等要赶在浏览器默认行为之前
+// 捕获阶段处理：Alt+E 等要赶在浏览器菜单之前
 addEventListener("keydown", (event) => {
   if (!state.hello || event.isComposing || event.target.dataset?.recording) return;
   const key = keyName(event);
@@ -209,7 +210,7 @@ addEventListener("keydown", (event) => {
   const action = Object.keys(state.keys).find((id) => state.keys[id] === key);
   // Shift+Tab 只在输入框里切换权限，别处仍用于移动焦点
   const allowed = key === "shift+tab" ? event.target.classList?.contains("prompt") : true;
-  if (action && allowed && (!inTerminal || /(^|\+)f\d+$/.test(key))) {
+  if (action && allowed && (!inTerminal || worksInTerminal(action, key))) {
     event.preventDefault();
     if (!event.repeat) runAction(action);
   } else if (key === "ctrl+c" && !inTerminal && !document.querySelector("dialog[open]")) {
@@ -220,6 +221,34 @@ addEventListener("keydown", (event) => {
     if (!selected) { event.preventDefault(); chat.interrupt(); }
   }
 }, true);
+
+// Vimium 式：Esc 离开输入框，之后 f 贴字母标签、i 回到输入框、? 看帮助
+addEventListener("keydown", (event) => {
+  if (!state.hello || event.isComposing || event.defaultPrevented || event.repeat || hintsOpen()) return;
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  const { target } = event, dialog = document.querySelector("dialog[open]");
+  if (target.dataset?.recording || target.closest?.(".term .screen, .menu") || dialog?.classList.contains("approval")) return;
+  if (isEditable(target)) {
+    if (event.key !== "Escape" || dialog || (target.type === "search" && target.value)) return;
+    armed = null; // 接着按对话的定位键是回到输入框，不是关掉面板
+    return target.blur();
+  }
+  if (event.key === "f") {
+    event.preventDefault();
+    showHints({
+      letterOf: (el) => { const key = state.keys[el.dataset.hint] ?? ""; return /^alt\+[a-z]$/.test(key) ? key[4] : null; },
+      activate: (el) => {
+        const { hint } = el.dataset;
+        if (hint?.startsWith("panel.") && !isEditable(el)) armed = null, runAction(hint); // 只负责跳过去，不会把已打开的面板关掉
+        else if (el.matches(".screen")) layout.focus(el.closest(".pane").dataset.pane);
+        else return false;
+        return true;
+      },
+    });
+  } else if (dialog) return;
+  else if (event.key === "i") { event.preventDefault(); const chat = targetChat(); layout.focus(chat.pane.id); }
+  else if (event.key === "?") { event.preventDefault(); runAction("help"); }
+});
 
 document.addEventListener("pointerdown", (event) => {
   const frame = event.target.closest?.(".pane");

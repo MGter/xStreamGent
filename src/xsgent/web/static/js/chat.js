@@ -141,7 +141,7 @@ export class ChatPane {
     this.goal = h("div.goal", { hidden: true });
     this.activity = h("div.activity", { role: "status", hidden: true });
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
-    this.prompt = h("textarea.prompt", { rows: 1, ariaLabel: "输入消息", placeholder: "描述任务，或输入 / 使用命令" });
+    this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息", placeholder: "描述任务，或输入 / 使用命令" });
     this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
     this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
@@ -569,6 +569,7 @@ export class ChatPane {
       event.preventDefault();
       this.toBottom();
     } else if (event.key === "Escape" && this.menu.length) {
+      event.preventDefault(); // 只收起菜单，留在输入框
       this.showMenu([]);
     } else if (plain && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       const step = event.key === "ArrowUp" ? -1 : 1;

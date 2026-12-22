@@ -82,8 +82,15 @@ from xsgent.render import format_count
 from xsgent.terminal import ssh_spec
 from xsgent.tui.explorer import Explorer
 from xsgent.tui.formatting import write_file_change
+from xsgent.tui.hints import HintScreen, HintTarget
 from xsgent.tui.keymap import ACTIONS as KEY_ACTIONS
-from xsgent.tui.keymap import DEFAULT_KEYS, is_function_key, key_display, load_keymap
+from xsgent.tui.keymap import (
+    DEFAULT_KEYS,
+    key_display,
+    load_keymap,
+    short_label,
+    works_in_terminal,
+)
 from xsgent.tui.preferences import (
     WorkspaceState,
     load_collapsed_workspaces,
@@ -130,6 +137,7 @@ from xsgent.tui.widgets import (
     SessionList,
     SlashMenu,
     SubagentPanel,
+    SubagentRow,
     SuggestionBar,
     SystemLine,
     ToolResultBlock,
@@ -263,6 +271,7 @@ class XsgentApp(App[None]):
     .panel-toggle, .topbar-action { width: auto; height: 1; color: $text-muted; }
     .panel-toggle:hover, .topbar-action:hover { background: $boost; color: $foreground; }
     .panel-toggle.active { background: $boost; color: $foreground; text-style: bold; }
+    #topbar-lead { width: auto; height: 1; }
     #topbar-gap { width: 1fr; height: 1; }
 
     #main { height: 1fr; }
@@ -455,6 +464,9 @@ class XsgentApp(App[None]):
         Binding("ctrl+c", "interrupt", "中断当前回合/退出", priority=True),
         Binding("ctrl+q", "quit_app", "退出", priority=True),
         Binding("ctrl+end", "jump_to_latest", "回到最新", show=False),
+        # 焦点不在输入框时才轮得到（输入框会先吃掉可打印字符）：同 Vimium / vim
+        Binding("f", "hints", "字母标签跳转", show=False),
+        Binding("i", "focus_prompt", "回到输入框", show=False),
         # 可在设置里改键的绑定：带 id，由 set_keymap 覆盖默认键（见 tui/keymap.py）
         *(
             Binding(item.default, item.action, item.label, priority=True, id=item.id)
@@ -504,7 +516,7 @@ class XsgentApp(App[None]):
         self._remote_busy = False  # /remote 正在进行，避免重入
         self._extensions = extensions
         self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
-        self._armed_panel: str | None = None  # 第一次 F 键定位，第二次才开关
+        self._armed_panel: str | None = None  # 第一次按键定位，第二次才开关
         self._transcript_expanded = False  # Ctrl+O 全展开：之后到达的工具结果也保持展开
         self._keys = load_keymap()  # 动作 id → 按键（用户自定义 + 默认）
         self.set_keymap(self._keys)
@@ -551,7 +563,7 @@ class XsgentApp(App[None]):
         return self._transcript_expanded
 
     def key_label(self, action_id: str) -> str:
-        """某个可改键动作当前的按键显示名，如 "F3"、"Ctrl+O"。"""
+        """某个可改键动作当前的按键显示名，如 "Alt+E"、"Ctrl+O"。"""
         return key_display(self._keys[action_id])
 
     def apply_keymap(self, keys: dict[str, str]) -> None:
@@ -572,13 +584,13 @@ class XsgentApp(App[None]):
             ):
                 label = next(a.label for a in KEY_ACTIONS if a.id == f"panel.{view}")
                 self.query_one(f"#{toggle}", Static).update(
-                    key_button(self.key_label(f"panel.{view}"), label)
+                    key_button(short_label(self._keys[f"panel.{view}"]), label)
                 )
             self.query_one("#settings", Static).update(
-                key_button(self.key_label("settings"), "设置")
+                key_button(short_label(self._keys["settings"]), "设置")
             )
             self.query_one("#help-button", Static).update(
-                key_button(self.key_label("help"), "帮助")
+                key_button(short_label(self._keys["help"]), "帮助")
             )
             self.query_one("#chat").border_title = f"{self.key_label('panel.chat')} 对话"
             self.query_one("#agents").border_title = f"{self.key_label('panel.agents')} 子代理"
@@ -696,6 +708,7 @@ class XsgentApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="topbar"):
+            yield Static(Text(" Alt+", style="dim"), id="topbar-lead")
             # 文字由 _refresh_key_labels 填：键位可改，写在一处
             for name in ("sessions", "chat", "files", "git", "agents"):
                 yield Static("", id=f"{name}-toggle", classes="panel-toggle")
@@ -1119,11 +1132,103 @@ class XsgentApp(App[None]):
         )
         hint.append(f" ({self.key_label('permission')}) ", style="dim")
         hint.append(
-            f"· /model 切换模型 · /help 命令 · {self.key_label('help')} 快捷键"
+            f"· Esc f 跳转 · /model 切换模型 · /help 命令 · {self.key_label('help')} 快捷键"
             " · Ctrl+C 中断/连按退出",
             style="dim",
         )
         self._set_hint(hint)
+
+    def action_focus_prompt(self) -> None:
+        if not isinstance(self.screen, ModalScreen) and self.query_one("#chat").display:
+            self.query_one(PromptInput).focus()
+
+    def on_prompt_input_left(self) -> None:
+        """输入框里按 Esc：先收起命令菜单；没有菜单时离开输入框，之后可以按 f / i。"""
+        menu = self.query_one(SlashMenu)
+        if menu.display:
+            menu.hide()
+            return
+        self._armed_panel = None  # 接着按对话的定位键是回到输入框，不是关掉面板
+        if self._view.scroll is not None:
+            self._view.scroll.focus(scroll_visible=False)
+
+    def action_hints(self) -> None:
+        """给看得见的按钮和列表项贴字母（同 Vimium 的 f）。"""
+        if isinstance(self.screen, ModalScreen):
+            return
+        targets = self._hint_targets()
+
+        def chosen(index: int | None) -> None:
+            if index is not None:
+                targets[index].activate()
+
+        self.push_screen(HintScreen(targets), chosen)
+
+    def _hint_targets(self) -> list[HintTarget]:
+        screen = self.screen
+        targets: list[HintTarget] = []
+
+        def letter(action_id: str) -> str | None:
+            label = short_label(self._keys[action_id]).lower()
+            return label if len(label) == 1 else None
+
+        def jump(view: str) -> Callable[[], None]:
+            def go() -> None:
+                self._armed_panel = None  # 标签只负责跳过去，不会把已打开的面板关掉
+                self.action_explore(view)
+
+            return go
+
+        def click(widget: Widget, y: int = 0) -> Callable[[], None]:
+            def go() -> None:
+                if widget.is_attached:
+                    event = events.Click(widget, 0, y, 0, 0, 1, False, False, False)
+                    widget.post_message(event)
+
+            return go
+
+        def pick(options: OptionList, index: int) -> Callable[[], None]:
+            def go() -> None:
+                if options.is_attached and index < options.option_count:
+                    options.focus()
+                    options.highlighted = index
+                    options.action_select()
+
+            return go
+
+        for widget in screen.query("*"):
+            if not widget.is_on_screen or widget.disabled:
+                continue
+            area = screen.find_widget(widget).visible_region.intersection(screen.region)
+            if not area:  # 滚出去了
+                continue
+            name = widget.id or ""
+            text_at = Offset(area.x + 1, area.y)  # 按钮文字前有一格空白：标签盖在按键字母上
+            if widget.has_class("panel-toggle") and name != "settings":
+                view = name.removesuffix("-toggle")
+                targets.append(HintTarget(text_at, jump(view), letter(f"panel.{view}")))
+            elif widget.has_class("panel-toggle") or widget.has_class("topbar-action"):
+                action = {"settings": "settings", "help-button": "help"}.get(name, "theme")
+                targets.append(HintTarget(text_at, click(widget), letter(action)))
+            elif isinstance(widget, OptionList):
+                seen: set[int] = set()
+                for y in range(area.y, area.bottom):
+                    index = screen.get_style_at(area.x + 1, y).meta.get("option")
+                    if index is None or index in seen:
+                        continue
+                    seen.add(index)
+                    if not widget.get_option_at_index(index).disabled:
+                        targets.append(HintTarget(Offset(area.x, y), pick(widget, index)))
+            elif isinstance(widget, SuggestionBar):
+                rows = range(min(area.height, len(widget.suggestions)))
+                targets.extend(
+                    HintTarget(Offset(area.x, area.y + y), click(widget, y)) for y in rows
+                )
+            elif isinstance(
+                widget, (PanelCloseButton, ToolResultBlock, SubagentRow, JumpToLatest)
+            ) or (widget.has_class("session-button") or widget.has_class("transfer-button")):
+                targets.append(HintTarget(area.offset, click(widget)))
+        return targets
 
     def action_settings(self) -> None:
         if isinstance(self.screen, SettingsScreen):
@@ -1157,11 +1262,11 @@ class XsgentApp(App[None]):
         if getattr(self.screen, "capturing_key", False):
             return False
         if isinstance(self.focused, TerminalView):
-            # 终端里 Ctrl+C、Shift+Tab、Ctrl+P 等都归终端里的程序，只有 F 键仍是全局快捷键
+            # 终端里 Ctrl+C、Shift+Tab 等都归终端里的程序，只留定位面板的键（works_in_terminal）
             if action in {"interrupt", "quit_app", "command_palette"}:
                 return False
             item_id = self._key_action_id(action, parameters)
-            if item_id is not None and not is_function_key(self._keys[item_id]):
+            if item_id is not None and not works_in_terminal(item_id, self._keys[item_id]):
                 return False
         return super().check_action(action, parameters)
 
@@ -1532,7 +1637,7 @@ class XsgentApp(App[None]):
             self.screen.minimize()  # 最大化时切到别的面板：先还原布局，免得目标面板看不见
         focused = panel.has_focus or panel.has_focus_within
         if self._armed_panel != view or not focused:
-            # 第一次按 F 键：定位到面板（隐藏时先打开），不直接关闭。
+            # 第一次按键：定位到面板（隐藏时先打开），不直接关闭。
             if not panel.display:
                 panel.display = True
                 self.query_one(f"#{view}-toggle").add_class("active")
@@ -1556,7 +1661,7 @@ class XsgentApp(App[None]):
         self._focus_fallback()
 
     def close_panel(self, view: str) -> None:
-        """点面板右上角的 ✕：关闭该面板（同再按一次它的 F 键）。"""
+        """点面板右上角的 ✕：关闭该面板（同再按一次它的快捷键）。"""
         if isinstance(self.screen, ModalScreen) or view not in self._panels:
             return
         if self._panels[view].display:
@@ -1621,7 +1726,7 @@ class XsgentApp(App[None]):
             widget.set_transcript_expanded(expand)
 
     def action_toggle_maximize(self) -> None:
-        """F8：把焦点所在的面板铺满主区域，再按一次还原。"""
+        """把焦点所在的面板铺满主区域，再按一次还原。"""
         if isinstance(self.screen, ModalScreen) or not self._panels:
             return
         if self.screen.maximized is not None:
@@ -2301,7 +2406,7 @@ class XsgentApp(App[None]):
         self._refresh_slash_menu()
 
     def action_show_help(self) -> None:
-        """F12（可改键）：打开快捷键与斜杠命令速查弹窗；已打开时关闭。"""
+        """打开快捷键与斜杠命令速查弹窗；已打开时关闭。"""
         if isinstance(self.screen, HelpScreen):
             self.screen.dismiss()
             return

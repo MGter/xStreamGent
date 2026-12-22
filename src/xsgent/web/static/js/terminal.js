@@ -3,7 +3,7 @@
 import { Terminal } from "../vendor/xterm.mjs";
 import { FitAddon } from "../vendor/addon-fit.mjs";
 import { api, socketUrl, state } from "./api.js";
-import { attempt, copyText, h, isFunctionKey, keyName } from "./util.js";
+import { attempt, copyText, h, keyName, worksInTerminal } from "./util.js";
 
 const THEMES = {
   dark: { background: "#1b1a18", foreground: "#ece9e3", cursor: "#d97757", selectionBackground: "#4a443c" },
@@ -75,8 +75,8 @@ export class TerminalPane {
         return false;
       }
       if (key === "ctrl+shift+v") return false; // 交给浏览器粘贴
-      // 只有绑定了面板动作的 F 键留给页面，其余（含 Ctrl+C、Shift+Tab）都归终端里的程序
-      return !(isFunctionKey(key) && Object.values(state.keys).includes(key));
+      // 只有定位面板的键留给页面，其余（含 Ctrl+C、Shift+Tab、Esc）都归终端里的程序
+      return !Object.entries(state.keys).some(([id, bound]) => bound === key && worksInTerminal(id, key));
     });
     const send = (bytes) => { if (!this.muted && this.socket?.readyState === WebSocket.OPEN) this.socket.send(bytes); };
     term.onData((data) => {

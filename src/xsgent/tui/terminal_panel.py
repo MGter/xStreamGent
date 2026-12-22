@@ -1,7 +1,7 @@
 """TUI 终端面板：对话框下方的交互终端（本机 shell 或 SSH），用 pyte 解释转义序列。
 
-面板聚焦时，除 F 键外的按键（包括 Ctrl+C、Shift+Tab）都交给终端里的程序；
-按 F2 等定位键即可离开。终端由 ``TerminalPool`` 按目标复用，关掉面板不影响正在跑的程序。
+面板聚焦时，除定位面板的键（默认 Alt+字母）外都交给终端里的程序（包括 Ctrl+C、Esc）；
+按 Alt+I 等定位键即可离开。终端由 ``TerminalPool`` 按目标复用，关掉面板不影响正在跑的程序。
 """
 
 from __future__ import annotations
@@ -361,7 +361,7 @@ class TerminalPanel(Vertical):
         self.view.offset_lines = 0
         self._output = terminal.attach()
         self.border_title = spec.title.replace("[", r"\[")
-        self.border_subtitle = r"滚轮翻历史 · F 键离开 · /ssh 账号@主机"
+        self.border_subtitle = r"滚轮翻历史 · Alt+I 回到对话 · /ssh 账号@主机"
         self._pump_task = asyncio.create_task(
             self._pump(terminal, self._output, self.view.emulator), name="xsgent-terminal-view"
         )
