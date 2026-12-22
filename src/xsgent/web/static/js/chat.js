@@ -2,8 +2,11 @@
 // 每个对话面板是一个 ChatPane 实例，各看一个会话；几个面板看同一个会话时，事件同时更新它们，
 // 从任一面板输入都进同一个会话的队列（像 tmux 的多个窗格挂在同一会话上）。
 import { api, state } from "./api.js";
-import { $, attempt, codeView, copyText, diffView, formatElapsed, h, markdown, store, toast } from "./util.js";
+import { confirmBox } from "./dialogs.js";
+import { $, attempt, codeView, copyText, diffView, formatElapsed, h, icon, iconButton, keyLabel, markdown, openMenu, store, toast } from "./util.js";
 
+// 空会话里的起手建议：点一下填进输入框，不直接发送
+const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
 const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 /** 工具行的展开内容；load 返回服务端给的完整参数与结果。 */
@@ -17,32 +20,60 @@ function toolDetails(details) {
     header ? h("div.dim", {}, header) : null, body);
 }
 
-/** 改文件的增删：像 Claude Code 那样随工具行直接展开。 */
-function changeDetails(change) {
-  return h("div.tool-details.change", {}, diffView(change.lines.join("\n")),
-    change.truncated ? h("p.dim", {}, "…只显示开头；完整改动见 Git 面板") : null);
+/** 当前“展开/收起”快捷键的显示名（与 TUI 共用键位设置，默认 Ctrl+O）。 */
+const expandKey = () => keyLabel(state.keys?.expand ?? "ctrl+o");
+
+/** 改文件的增删：像 Claude Code 那样随工具行直接展开；full 时用完整 diff。 */
+function changeDetails(change, full = false) {
+  const lines = full && change.fullLines ? change.fullLines : change.lines;
+  const hidden = change.fullLines ? change.fullLines.length - change.lines.length : change.hiddenLines ?? 0;
+  const note = change.truncated && !full
+    ? h("p.dim", {}, hidden > 0 ? `… 还有 ${hidden} 行（${expandKey()} 展开）` : "…只显示开头；完整改动见 Git 面板")
+    : null;
+  return h("div.tool-details.change", {}, diffView(lines.join("\n")), note);
+}
+
+/** 打开或收起一个工具条目；打开时按需加载详情。 */
+async function setToolOpen(node, item, load, folded, open, full = false) {
+  const existing = $(".tool-details", node);
+  const change = item.change;
+  if (!open) {
+    if (!existing) return;
+    existing.remove();
+    if (change) folded?.add(item.id);
+    return;
+  }
+  if (change) {
+    if (existing && (!full || !change.fullLines || existing.dataset.full === "1")) return;
+    existing?.remove();
+    folded?.delete(item.id);
+    const box = changeDetails(change, full);
+    box.dataset.full = full && change.fullLines ? "1" : "";
+    node.append(box);
+    return;
+  }
+  if (existing) return;
+  if (item.status === "running") return;
+  const details = await attempt(load(item.id));
+  if (details && !$(".tool-details", node)) node.append(toolDetails(details));
 }
 
 function toolNode(item, load, folded) {
   const change = item.change;
-  const open = async () => {
-    const existing = $(".tool-details", node);
-    if (change) folded?.[existing ? "add" : "delete"](item.id);
-    if (existing) return existing.remove();
-    if (change) return node.append(changeDetails(change));
-    if (item.status === "running") return;
-    const details = await attempt(load(item.id));
-    if (details && !$(".tool-details", node)) node.append(toolDetails(details));
-  };
-  const node = h("div.tool." + (item.status || "idle"), {},
-    h("button.tool-line", { type: "button", onclick: open, title: "点击展开或收起" },
-      h("span.dot", {}, item.status === "running" ? "◐" : "●"),
-      h("b", {}, item.name),
-      item.elapsed ? h("span.dim", {}, item.elapsed) : null,
-      h("span.dim.args", {}, item.args),
-      change ? h("span.stats", {}, h("span.add", {}, `+${change.added}`), " ", h("span.del", {}, `-${change.removed}`), change.newFile ? h("span.dim", {}, " 新文件") : null)
-        : item.summary ? h("span.summary", {}, "· " + item.summary) : null));
-  if (change && !folded?.has(item.id)) node.append(changeDetails(change));
+  const node = h("div.tool." + (item.status || "idle"), {});
+  const hidden = change ? change.hiddenLines ?? 0 : item.hiddenLines ?? 0;
+  node._setDetailsOpen = (open, full = false) => setToolOpen(node, item, load, folded, open, full);
+  node._detailsOpen = () => Boolean($(".tool-details", node));
+  const button = h("button.tool-line", { type: "button", onclick: () => node._setDetailsOpen(!node._detailsOpen(), true), title: "点击展开或收起" },
+    h("span.dot", {}, item.status === "running" ? "◐" : "●"),
+    h("b", {}, item.name),
+    item.elapsed ? h("span.dim", {}, item.elapsed) : null,
+    h("span.dim.args", {}, item.args),
+    change ? h("span.stats", {}, h("span.add", {}, `+${change.added}`), " ", h("span.del", {}, `-${change.removed}`), change.newFile ? h("span.dim", {}, " 新文件") : null)
+      : item.summary ? h("span.summary", {}, "· " + item.summary) : null,
+    hidden > 0 ? h("span.dim.hint", {}, `… +${hidden} 行（${expandKey()} 展开）`) : null);
+  node.append(button);
+  if (change && !folded?.has(item.id)) node.append(changeDetails(change, false));
   return node;
 }
 
@@ -64,11 +95,11 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
   if (item.kind === "system") return systemNode(item);
   const user = item.kind === "user";
   const tools = chat && h("span.actions", {},
-    h("button", { type: "button", onclick: () => copyText(item.text) }, "复制"),
-    h("button", { type: "button", onclick: () => chat.insertText(user ? item.text : quote(item.text)) }, user ? "填回输入框" : "引用"),
-    h("button", { type: "button", onclick: () => chat.fork(item.id) }, user ? "从这里重新提问" : "从这里分支"));
+    iconButton("copy", "复制", () => copyText(item.text)),
+    iconButton(user ? "edit" : "quote", user ? "填回输入框" : "引用到输入框", () => chat.insertText(user ? item.text : quote(item.text))),
+    iconButton(user ? "refresh" : "branch", user ? "从这里重新提问（新会话，原会话保留）" : "从这里分支（新会话，原会话保留）", () => chat.fork(item.id)));
   const body = user ? h("div.body.plain", {}, item.text) : h("div.body.markdown", { innerHTML: markdown(item.text) });
-  return h("article." + item.kind, {}, h("header", {}, user ? "● " : "✦ ", h("b", {}, item.name), tools), body);
+  return h("article." + item.kind, {}, h("header", {}, item.name), body, tools);
 }
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
@@ -101,7 +132,7 @@ export class ChatPane {
   }
 
   build() {
-    this.head = h("div.chat-head");
+    this.head = h("div.welcome");
     this.transcript = h("div.transcript", { tabIndex: -1 });
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
@@ -110,14 +141,21 @@ export class ChatPane {
     this.goal = h("div.goal", { hidden: true });
     this.activity = h("div.activity", { role: "status", hidden: true });
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
-    this.prefix = h("span.prefix", { ariaHidden: "true" }, "❯");
-    this.prompt = h("textarea.prompt", { rows: 1, ariaLabel: "输入消息", placeholder: "输入问题，或输入 / 查看命令…（Shift+Enter 换行）" });
-    this.stop = h("button.danger", { type: "button", hidden: true, onclick: () => this.interrupt() }, "中断");
+    this.prompt = h("textarea.prompt", { rows: 1, ariaLabel: "输入消息", placeholder: "描述任务，或输入 / 使用命令" });
+    this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
+    this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
+    this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
+    this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit(); } },
-      this.prefix, this.prompt, this.stop, h("button.primary", {}, "发送"));
+      h("div.composer-box", {}, this.prompt, h("div.composer-bar", {},
+        iconButton("slash", "命令", () => this.toggleCommands()), this.model, this.permission,
+        h("span.spacer"), h("span.key-hint", {}, "Shift+Enter 换行"), this.stop, this.send)));
     const body = h("div.transcript-wrap", {}, this.transcript, this.jump);
     this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, form);
-    this.prompt.addEventListener("input", () => { this.historyIndex = null; this.onEdited(); });
+    this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
+    this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
+    // 点菜单（含滚动条）和“/”按钮不抢走输入框的焦点
+    for (const el of [this.slash, $("[aria-label=命令]", form)]) el.addEventListener("mousedown", (event) => event.preventDefault());
     this.prompt.addEventListener("keydown", (event) => this.onKey(event));
   }
 
@@ -190,7 +228,7 @@ export class ChatPane {
     const finished = this.meta?.running && !meta.running;
     this.meta = meta;
     this.refreshChat();
-    if (same) this.refreshBanner();
+    if (same) this.refreshWelcome();
     this.hooks.changed(this, { finished });
   }
 
@@ -236,23 +274,23 @@ export class ChatPane {
   showTranscript(items) {
     this.nodes.clear();
     this.dirty.clear();
-    this.refreshBanner();
     this.transcript.replaceChildren();
     for (const item of items) this.upsertItem(item);
+    this.refreshWelcome();
     this.toBottom();
     this.resetInput();
   }
 
-  refreshBanner() {
+  /** 还没有对话时显示引导页；一旦有了消息就让位给消息流。 */
+  refreshWelcome() {
     const { meta } = this;
-    const { hello } = state;
-    const row = (label, ...content) => h("div", {}, h("span.dim", {}, label), ...content);
-    this.head.replaceChildren(h("section.banner", {},
-      h("h2", {}, `✦ xSgent v${hello.version}`),
-      row("模型", h("b", {}, meta.model)),
-      row("权限", h("span.perm." + meta.permission.level, {}, meta.permission.label), h("span.dim", {}, ` · 沙箱 ${meta.sandbox}`)),
-      row("目录", h("span.blue", {}, (meta.remote ? `⇄ ${meta.remote}:` : "") + meta.place)),
-      row("会话", meta.id + (meta.title ? ` · ${meta.title}` : ""))));
+    const blank = ![...this.nodes.values()].some(({ item }) => item.kind === "user" || item.kind === "assistant");
+    this.el.classList.toggle("blank", blank);
+    if (!blank) return;
+    this.head.replaceChildren(
+      h("h2", {}, "要做点什么？"),
+      h("p.dim", { title: meta.root }, `${meta.remote ? `${meta.remote}:` : ""}${meta.place}`),
+      h("div.starters", {}, ...STARTERS.map((text) => h("button", { type: "button", onclick: () => this.suggest(text, STARTERS) }, text))));
   }
 
   upsertItem(item) {
@@ -263,6 +301,7 @@ export class ChatPane {
       else this.transcript.append(node);
       this.nodes.set(item.id, { item, node });
     });
+    if (item.kind === "user" || item.kind === "assistant") this.el.classList.remove("blank");
     if (!stuck && !existing) this.drawJump(this.unseen + 1);
   }
 
@@ -312,22 +351,82 @@ export class ChatPane {
         : ` ${formatElapsed(status.phase + passed)} · 本轮 ${formatElapsed(status.turn + passed)}`));
   }
 
+  /** 是否有收起的工具详情或长提示（供全局 Ctrl+O 判断展开还是收起）。 */
+  hasCollapsed() {
+    for (const { item, node } of this.nodes.values()) {
+      if (item.kind === "tool" && item.status !== "running" && node._detailsOpen && !node._detailsOpen()) return true;
+      if (item.kind === "system" && node.matches?.("details") && !node.open) return true;
+    }
+    return false;
+  }
+
+  /** Ctrl+O：一次展开或收起本面板的全部工具详情与长提示。 */
+  setExpanded(expand) {
+    for (const { item, node } of this.nodes.values()) {
+      if (item.kind === "tool" && item.status !== "running") node._setDetailsOpen?.(expand, true);
+      if (item.kind === "system" && node.matches?.("details")) node.open = expand;
+    }
+  }
+
   refreshChat() {
     const { goal, running, suggesting, suggestions: items } = this.meta;
     this.goal.hidden = !goal;
     if (goal) this.goal.replaceChildren(h("b", {}, `⊙ 目标（${goal.status}）`), h("span.dim", {}, ` ${goal.detail} · `), goal.text);
-    this.stop.hidden = !running;
-    this.prefix.textContent = running ? "…" : "❯";
+    const { model, permission } = this.meta;
+    this.model.replaceChildren(h("span", {}, model), icon("chevron"));
+    this.permission.className = `chip perm ${permission.level}`;
+    this.permission.title = `读写权限（${keyLabel(state.keys.permission)} 快速切换）`;
+    this.permission.replaceChildren(icon("shield"), h("span", {}, permission.label), icon("chevron"));
+    this.drawSend();
     this.suggestions.hidden = !suggesting && !items.length;
     this.suggestions.replaceChildren(...(suggesting ? [h("span.dim", {}, "✦ 正在生成下一问建议…")]
-      : items.map((text) => h("button", { type: "button", onclick: () => this.setPrompt(text) }, text))));
+      : items.map((text) => h("button", { type: "button", onclick: () => this.suggest(text, items) }, text))));
   }
 
   // ---- 输入框 --------------------------------------------------------------------
 
+  /** 运行中且没有输入时，发送按钮让位给停止；有输入时两个都在（发送即排队 / 插话）。 */
+  drawSend() {
+    const running = Boolean(this.meta?.running);
+    const empty = !this.prompt.value.trim();
+    this.stop.hidden = !running;
+    this.send.hidden = running && empty;
+    this.send.disabled = empty;
+  }
+
+  /** 模型、权限菜单：候选与斜杠补全同源，选中即执行对应命令。 */
+  async pick(line, anchor) {
+    if (this.picking) return; // 连点时只开一个菜单
+    this.picking = true;
+    const items = await attempt(this.call("complete", { line }));
+    this.picking = false;
+    if (!items) return;
+    if (!items.length) return toast("没有可选项");
+    openMenu(anchor, items.map((item) => ({
+      label: item.label, hint: item.text.replace(/（当前）$|^当前(模型|预设)$/, ""), checked: /（当前）$|^当前/.test(item.text), danger: item.value.endsWith("danger-full-access"),
+      onclick: async () => {
+        if (item.value.endsWith("danger-full-access") && !await confirmBox("完全访问会跳过沙箱与审批：助手可以不经确认修改任何文件、执行任何命令。\n仅在你信任的环境里使用。", "切换到完全访问")) return;
+        await attempt(this.call("input", { text: item.value }));
+        this.prompt.focus();
+      },
+    })));
+  }
+
   resize() {
     this.prompt.style.height = "auto";
     this.prompt.style.height = `${Math.min(this.prompt.scrollHeight, innerHeight * 0.4)}px`;
+  }
+
+  /** “/”按钮：展开命令列表，再点收回，并还原展开前写到一半的内容。 */
+  toggleCommands() {
+    if (this.prompt.value === "/" && this.menu.length) {
+      this.setPrompt(this.beforeSlash ?? "");
+      this.beforeSlash = "";
+      return;
+    }
+    if (this.prompt.value === "/") return this.setPrompt("/"); // 菜单被 Esc 收起过：重新展开
+    this.beforeSlash = this.prompt.value;
+    this.setPrompt("/");
   }
 
   setPrompt(text) {
@@ -335,6 +434,13 @@ export class ChatPane {
     this.prompt.focus();
     this.prompt.setSelectionRange(text.length, text.length);
     this.onEdited();
+  }
+
+  /** 点了一条建议：替换空输入或另一条建议；自己写的内容不覆盖，接在后面。 */
+  suggest(text, choices) {
+    const { value } = this.prompt;
+    if (!value.trim() || choices.includes(value)) this.setPrompt(text);
+    else this.insertText(text);
   }
 
   insertText(text) {
@@ -350,6 +456,7 @@ export class ChatPane {
 
   onEdited() {
     this.resize();
+    this.drawSend();
     this.cycled = null;
     if (this.session) store("draft:" + this.session, this.prompt.value);
     this.refreshMenu();
@@ -359,7 +466,7 @@ export class ChatPane {
     const line = this.prompt.value;
     if (!line.startsWith("/") || line.includes("\n")) return this.showMenu([]);
     const items = await this.call("complete", { line }).catch(() => []);
-    if (this.prompt.value !== line) return; // 等结果时又输入了内容：以新的为准
+    if (this.prompt.value !== line || document.activeElement !== this.prompt) return; // 等结果时又输入了内容：以新的为准
     this.showMenu(items.length === 1 && items[0].value === line ? [] : items);
   }
 
@@ -385,6 +492,7 @@ export class ChatPane {
   accept(index) {
     this.picked = index;
     this.prompt.value = this.cycled = this.menu[index].value;
+    this.drawSend();
     this.resize();
     store("draft:" + this.session, this.prompt.value);
     this.drawMenu();
@@ -395,6 +503,7 @@ export class ChatPane {
     if (!this.prompt.value || (this.cycled !== null && items.includes(this.cycled))) {
       if (!items.length) return;
       this.prompt.value = this.cycled = items[(items.indexOf(this.cycled) + 1) % items.length];
+      this.drawSend();
       this.resize();
     } else if (this.menu.length) {
       this.accept(this.cycled === null ? this.picked : (this.picked + 1) % this.menu.length);
@@ -411,19 +520,23 @@ export class ChatPane {
     if (next < 0) return true;
     this.historyIndex = next >= this.history.length ? null : next;
     this.prompt.value = this.historyIndex === null ? this.draft : this.history[this.historyIndex];
+    this.drawSend();
     this.resize();
     return true;
   }
 
   async submit() {
     const text = this.prompt.value.trim();
-    if (!text || !this.session) return;
+    if (!text || !this.session || this.sending) return; // 上一条还没发完：连按回车不重复发送
     const session = this.session;
+    this.sending = true;
     let result;
     try {
       result = await api.call("input", { session, text });
     } catch (error) {
       return toast(error.message, "error"); // 没发出去：原文留在输入框
+    } finally {
+      this.sending = false;
     }
     if (this.session === session && this.prompt.value.trim() === text) {
       this.prompt.value = "";
@@ -445,7 +558,10 @@ export class ChatPane {
     const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      this.submit();
+      const { value } = this.prompt;
+      // 命令还没打完（如 /perm）：先补全成选中的候选，再按一次才执行
+      if (this.menu.length && this.cycled === null && !/\s$/.test(value) && !this.menu.some((item) => item.value.trim() === value)) this.accept(this.picked);
+      else this.submit();
     } else if (event.key === "Tab" && plain) {
       event.preventDefault();
       this.complete();

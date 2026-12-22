@@ -47,6 +47,11 @@
 | R-0031 | 2026-12-21 | TUI 界面参照 Claude Code 与 `win-wsl` WSL 版 Hermes `ui-tui` 更新 UI 设计：定制暖黑/暖白主题、圆角欢迎卡片、无框 `❯` 输入栏、斜杠命令与参数说明浮层、`/goal` 常驻条、接入 `StatusTracker` 的实时阶段动画状态行、工具状态圆点与 `⎿`/`│` 可点击折叠结果块、单行紧凑用量脚注、单层圆角审批框、`Shift+Tab` 安全权限切换与 `F1` 快捷键帮助面板 | 已完成 | [决策 0017](decisions/0017-tui-ui-redesign.md)、[设计稿 0002](designs/0002-tui.md)、`src/xsgent/tui/{theme,app,widgets,screens,renderer}.py`、`README.md`、`tests/test_tui.py` |
 | R-0032 | 2026-12-21 | 接入 MCP（M3）：配置 `[mcp_servers.<名字>]`（stdio / Streamable HTTP），后台线程常驻连接并跨回合复用，工具以 `mcp__<server>__<tool>` 注册（原始 JSON Schema），非 danger 模式逐次审批（`trust` / `trusted_tools` 豁免），`/mcp` 状态与 `/mcp restart`，`/tools` 列出 MCP 工具 | 已完成 | [决策 0018](decisions/0018-mcp-client.md)、`src/xsgent/agent/{mcp_client,tools,loop,approval}.py`、`src/xsgent/{config,cli}.py`、`src/xsgent/tui/{app,screens,widgets}.py`、`tests/test_mcp.py`、`tests/fixtures/mcp_echo_server.py`；验证：391 passed / 2 skipped、ruff、pyright |
 | R-0033 | 2026-12-21 | 接入本地 OpenViking MCP，并把 MCP 与插件做分层设计方便以后扩展：传输层（`extensions/mcp_client.py`）/ 扩展层（插件契约、内置 + entry point 发现、`[plugins.*]` 配置、提示词注入）/ 配置层；内置 OpenViking 插件（ovcli.conf 凭据发现、只读免审批、隐私与管理工具默认隐藏、使用规范注入）；`/plugins` | 已完成（E1；E2–E4 待做） | [设计稿 0005](designs/0005-extensions-and-plugins.md)、`src/xsgent/extensions/`、`src/xsgent/{config,prompt,cli}.py`、`src/xsgent/agent/loop.py`、`tests/test_plugins.py`；验证：pytest 全量、ruff、pyright；真实 OpenViking 0.5.9 端到端对话 |
+| R-0034 | 2026-12-22 | 将整理的 Agent 开发知识栈路线图存入仓库，并记录与 xsgent 的对照落点 | 已完成 | `docs/learning/agent-knowledge-stack.md` |
+| R-0035 | 2026-12-22 | 补 L0/L1 缺口：统一异常三分类（可重试/不可重试/需要人工介入）、20 并发受限工具与单点失败隔离、FastAPI + SSE 服务、Redis 幂等与 MySQL 用量台账、Docker 编排；多轮 Token/费用核算、JSON Schema 结构化输出与重试上限、模型参数校验与重试上限 | 已完成 | [决策 0023](decisions/0023-l0-l1-gaps.md)、`src/xsgent/errors.py`、`src/xsgent/agent/{parallel,cost,structured}.py`、`src/xsgent/service/`、`deploy/`、`src/xsgent/{config,llm,cli}.py`、`src/xsgent/agent/{loop,stats}.py`、`tests/test_{errors,parallel,cost,structured,service}.py`；验证：新增 22 项测试、pytest/ruff/pyright 全量 |
+| R-0036 | 2026-12-22 | 做类似 Claude Code `(ctrl+o to expand)` 的折叠输出：折叠时显示剩余行数与快捷键，Ctrl+O 展开/收起完整工具输出与长提示（TUI 与 Web），原最大化改默认 F8 | 已完成 | [决策 0024](decisions/0024-ctrl-o-expand.md)、`src/xsgent/tui/{widgets,app,formatting,keymap}.py`、`src/xsgent/web/{transcript.py,static/js/chat.js,static/js/app.js,static/app.css}`、`tests/test_tui.py`、`tests/test_change_view.py`、`tests/test_keymap.py`；验证：TUI/前端测试通过 |
+| R-0037 | 2026-12-22 | 新增可配置联网搜索工具 `web_search`：优先接入 DeepSeek Search API（默认提供方），兼容 Tavily / Brave / Serper / SearXNG（`[web_search]` 与 `XSGENT_WEB_SEARCH_*`），默认不注册，只读免审批，支持自建 base_url 与各提供方默认 key 环境变量 | 已完成 | [决策 0025](decisions/0025-web-search.md)、`src/xsgent/agent/web_search.py`、`src/xsgent/config.py`、`src/xsgent/agent/tools.py`、`src/xsgent/remote/active.py`、`src/xsgent/{cli,tui/app,web/hub}.py`、`tests/test_web_search.py`；验证：新增 21 项测试，相关 pytest 与 ruff 通过；全量 pytest 仅余 1 项缺少可选 tree-sitter 的环境失败 |
+| R-0038 | 2026-12-22 | 用 ui-skills 优化 TUI 与 Web（功能、易用、常识按钮、配色、排版）；TUI 深色保持黑底并参照 btop 提供一批配色，Web 自由设计 | 已完成 | [决策 0026](decisions/0026-ui-polish-and-themes.md)、`src/xsgent/tui/{theme,app,widgets,screens,explorer,formatting,keymap,preferences}.py`、`src/xsgent/web/{transcript.py,static/}`、`tests/test_{tui,change_view}.py` |
 
 ## 历史决策索引
 
@@ -69,5 +74,12 @@
 - [0017 TUI 界面重设计（参照 Claude Code 与 Hermes WSL TUI）](decisions/0017-tui-ui-redesign.md)
 - [0018 MCP 客户端](decisions/0018-mcp-client.md)
 - [0019 Web 界面与终端面板](decisions/0019-web-ui-and-terminal.md)
+- [0020 项目指令清洗](decisions/0020-instruction-cleaning.md)
+- [0021 多客户端会话隔离](decisions/0021-multi-client-session-isolation.md)
+- [0022 自由面板布局、一页多会话与内核方向](decisions/0022-pane-layout-and-core-shell.md)
+- [0023 补 L0/L1 缺口：错误分类、受限并发、SSE 服务、费用与结构化输出](decisions/0023-l0-l1-gaps.md)
+- [0024 类似 Claude Code 的 (Ctrl+O 展开) 折叠输出](decisions/0024-ctrl-o-expand.md)
+- [0025 联网搜索 web_search](decisions/0025-web-search.md)
+- [0026 TUI / Web 界面打磨与 btop 风格配色](decisions/0026-ui-polish-and-themes.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)
 - [设计稿 0005：扩展体系（MCP 与插件分层）](designs/0005-extensions-and-plugins.md)

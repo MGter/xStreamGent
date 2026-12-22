@@ -135,7 +135,7 @@ def test_emulator_alternate_screen_history_and_split_sequences() -> None:
 def test_new_default_key_yields_to_user_binding(_isolated_xsgent_home: Path) -> None:
     write_json(_isolated_xsgent_home / "tui-keys.json", {"panel.files": "f7"})
     keys = load_keymap()
-    assert keys["panel.files"] == "f7" and keys["panel.terminal"] == "f8"
+    assert keys["panel.files"] == "f7" and keys["panel.terminal"] == "f9"
 
 
 async def _screen_has(pilot: Any, view: TerminalView, text: str) -> None:

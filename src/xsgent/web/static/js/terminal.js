@@ -6,9 +6,9 @@ import { api, socketUrl, state } from "./api.js";
 import { attempt, copyText, h, isFunctionKey, keyName } from "./util.js";
 
 const THEMES = {
-  dark: { background: "#000000", foreground: "#e6edf3", cursor: "#d97757", selectionBackground: "#2a3a4d" },
+  dark: { background: "#1b1a18", foreground: "#ece9e3", cursor: "#d97757", selectionBackground: "#4a443c" },
   light: {
-    background: "#faf8f5", foreground: "#1f2328", cursor: "#c45a38", selectionBackground: "#ddd6c9",
+    background: "#fbfaf7", foreground: "#1f2328", cursor: "#c45a38", selectionBackground: "#ddd6c9",
     white: "#6e7781", brightWhite: "#57606a", yellow: "#9a6700", brightYellow: "#7d4e00",
   },
 };

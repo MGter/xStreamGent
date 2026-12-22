@@ -23,7 +23,6 @@ from textual.widget import Widget
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from xsgent import __version__
-from xsgent.agent.approval import format_tool_call
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.cli import SLASH_COMMANDS, _slash_candidates
 from xsgent.config import DEFAULT_USER_NAME, Settings, model_display
@@ -38,6 +37,7 @@ from xsgent.status import (
 )
 from xsgent.tui.formatting import (
     ChangeView,
+    call_brief,
     change_view,
     diff_line_style,
     looks_like_diff,
@@ -117,6 +117,7 @@ class WelcomeBanner(Static):
         resumed: bool = False,
     ) -> None:
         super().__init__("", classes="welcome-banner")
+        self.started = ""  # 刚开始第一轮的会话：消息还没写进历史，也按“有对话”显示
         self.border_title = f" ✦ xSgent v{__version__} "
         self.refresh_banner(
             settings=settings,
@@ -135,39 +136,39 @@ class WelcomeBanner(Static):
         sandbox_text: str,
         resumed: bool = False,
     ) -> None:
+        body = Text(no_wrap=True, overflow="ellipsis")
+        # 有了对话就收成一行，把空间让给消息；模型、权限、用量在底部状态栏
+        compact = bool(session.messages) or session.id == self.started
+        self.set_class(compact, "compact")
+        if compact:
+            body.append("✦ ", style="#d97757")
+            body.append(session.title or "新会话", style="bold")
+            body.append(
+                f"  {session.id} · {len(session.messages)} 条消息 · "
+                f"{shorten_path(cwd, max_chars=40)}",
+                style="dim",
+            )
+            self.update(body)
+            return
+
         model = session.model or settings.model
         perm_glyph, perm_style = permission_badge(session.permission)
-        body = Text()
         named = session.user_name != DEFAULT_USER_NAME
         if resumed:
             headline = f"欢迎回来，{session.user_name}" if named else "已恢复工作区会话"
         else:
             headline = f"你好，{session.user_name}" if named else "欢迎使用 xSgent"
-        body.append(headline, style="bold")
-        body.append("  ·  本地命令行 Coding Agent\n", style="dim")
-
-        body.append("模型  ", style="dim")
-        body.append(f"{model_display(settings, model)}\n", style="bold")
-
-        body.append("权限  ", style="dim")
-        body.append(f"{perm_glyph} {session.permission.describe()}", style=perm_style)
-        body.append(f"  ·  沙箱 {sandbox_text}\n", style="dim")
+        body.append(f"{headline}\n\n", style="bold")
 
         body.append("目录  ", style="dim")
         body.append(f"{shorten_path(cwd, max_chars=72)}\n", style="#6cb6ff")
-
+        body.append("模型  ", style="dim")
+        body.append(f"{model_display(settings, model)}\n")
+        body.append("权限  ", style="dim")
+        body.append(f"{perm_glyph} {session.permission.describe()}", style=perm_style)
+        body.append(f"  沙箱 {sandbox_text}\n", style="dim")
         body.append("会话  ", style="dim")
-        body.append(session.id, style="")
-        if resumed:
-            body.append(f"（{len(session.messages)} 条历史消息）", style="dim")
-        if session.title:
-            body.append(f"  ·  {session.title}", style="bold")
-        body.append("\n")
-
-        body.append(
-            "提示  输入 / 浏览命令 · Shift+Tab 切换读写权限 · F12 快捷键帮助 · 双击 Ctrl+C 退出",
-            style="dim",
-        )
+        body.append(session.id, style="dim")
         self.update(body)
 
 
@@ -214,10 +215,10 @@ class AssistantMessage(Vertical):
 
 
 _SUBAGENT_STATES: dict[str, tuple[str, str]] = {
-    "running": ("运行中", "yellow"),
-    "completed": ("已完成", "green"),
-    "timeout": ("超时", "red"),
-    "failed": ("失败", "red"),
+    "running": ("运行中", "#d29922"),
+    "completed": ("已完成", "#3fb950"),
+    "timeout": ("超时", "#f85149"),
+    "failed": ("失败", "#f85149"),
     "cancelled": ("已取消", "dim"),
 }
 
@@ -261,7 +262,7 @@ class SubagentRow(Static):
         if isinstance(usage, dict):
             text.append(f" · {usage.get('total_tokens', 0)} tokens", style="dim")
         if row.get("error"):
-            text.append(f"\n{row['error']}", style="red")
+            text.append(f"\n{row['error']}", style="#f85149")
         if self.content != text:
             self.update(text)
 
@@ -282,7 +283,10 @@ class SubagentRow(Static):
 
 class SubagentPanel(VerticalScroll):
     DEFAULT_CSS = """
-    SubagentPanel { display: none; width: 1fr; height: 1fr; border: round $panel; padding: 0 1; }
+    SubagentPanel {
+        display: none; width: 1fr; height: 1fr; border: round $panel; padding: 0 1;
+        border-title-color: $text-muted;
+    }
     SubagentPanel:focus { border: round $primary; }
     SubagentPanel:focus-within { border: round $primary; }
     SubagentPanel > #agents-summary { height: auto; }
@@ -422,18 +426,46 @@ class ToolResultBlock(Static):
         self._call = call
         self._result: str | None = None
         self._expanded = False
+        self._full = False  # 是否显示完整改动（Ctrl+O 全展开时不受默认行数上限限制）
         self._status = status
         self._elapsed: float | None = None
         self._change: ChangeView | None = None
         super().__init__(self._summary(), classes="message tool-call")
+
+    @property
+    def expandable(self) -> bool:
+        """是否有被折叠的详情可以展开。"""
+        if self._result is None:
+            return False
+        if self._change is not None:
+            return True
+        return len(self._result.splitlines()) > 1
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded and self._result is not None
+
+    def set_transcript_expanded(self, expanded: bool) -> None:
+        """Ctrl+O 全展开/全收起时由 App 调用。"""
+        if not self.expandable:
+            return
+        self._expanded = expanded
+        self._full = expanded
+        self.set_class(self._expanded, "expanded")
+        self._refresh_view()
 
     def mark_finished(self, result: str, *, elapsed: float | None = None) -> None:
         self._result = result
         self._status = "error" if result.startswith("错误：") else "success"
         self._elapsed = elapsed
         self._change = change_view(self._call, result)
-        # 改文件的调用默认展开增删，其余只占一行
-        self._expanded = self._change is not None
+        # 改文件的调用默认展开增删；对话处于 Ctrl+O 全展开状态时新结果也直接展开
+        try:
+            force = bool(getattr(self.app, "transcript_expanded", False))
+        except Exception:  # 还没挂载（回放历史时）没有 app
+            force = False
+        self._expanded = self._change is not None or force
+        self._full = force
         self.set_class(self._expanded, "expanded")
         self._refresh_view()
 
@@ -443,27 +475,47 @@ class ToolResultBlock(Static):
         else:
             self.update(self._summary())
 
+    def _expand_key(self) -> str:
+        """当前「展开/收起」快捷键的显示名（可在设置里改键）。"""
+        try:
+            label = getattr(self.app, "key_label", None)
+            return str(label("expand")) if callable(label) else "Ctrl+O"
+        except Exception:
+            return "Ctrl+O"
+
+    def _hidden_lines(self) -> int:
+        if self._result is None:
+            return 0
+        if self._change is not None:
+            return self._change.hidden_lines if self._change.truncated else 0
+        return max(0, len(self._result.splitlines()) - 1)
+
     def _summary(self) -> Text:
-        color = {"running": "yellow", "error": "red", "success": "green"}.get(self._status, "cyan")
+        colors = {"running": "#d29922", "error": "#f85149", "success": "#3fb950"}
+        color = colors.get(self._status, "#6cb6ff")
         line = Text(no_wrap=True, overflow="ellipsis")
         line.append("◐ " if self._status == "running" else "● ", style=color)
         name = self._call.name if self._call else "工具结果"
         line.append(name, style="bold")
-        if self._result is not None:
-            line.append(" [点击收起]" if self._expanded else " [点击展开]", style="dim")
+        hidden = self._hidden_lines()
+        if self._call and (args := call_brief(self._call, max_chars=60)):
+            line.append(f" {args}")
         if self._elapsed is not None and self._elapsed >= 0.05:
-            line.append(f" {format_elapsed(self._elapsed, precise=True)}", style="dim")
-        if self._call:
-            args = format_tool_call(self._call).removeprefix(name).strip()
-            line.append(" " + " ".join(args.splitlines())[:48], style="dim")
+            line.append(f"  {format_elapsed(self._elapsed, precise=True)}", style="dim")
         if self._change is not None:
-            line.append(f"  +{self._change.added}", style="green")
-            line.append(f" -{self._change.removed}", style="red")
+            line.append(f"  +{self._change.added}", style="#3fb950")
+            line.append(f" -{self._change.removed}", style="#f85149")
             if self._change.new_file:
                 line.append(" 新文件", style="dim")
-        elif self._result is not None and not self._expanded:
+        # 收起时先写还有多少行、按什么键展开，再写结果首行：窄屏截断时提示仍然看得到
+        if self._expanded and self._change is None:
+            line.append("  [点击收起]", style="dim")
+        if hidden > 0 and not self._full:
+            line.append(f"  … +{hidden} 行 ({self._expand_key()} 展开)", style="dim")
+        if self._result is not None and self._change is None and not self._expanded:
             first = self._result[:200].strip().splitlines()
-            line.append("  · " + (first[0] if first else "（空输出）"), style=color)
+            style = color if self._status == "error" else "dim"
+            line.append("  · " + (first[0] if first else "（空输出）"), style=style)
         return line
 
     def on_click(self, event: Click) -> None:
@@ -471,12 +523,13 @@ class ToolResultBlock(Static):
             return
         event.stop()
         self._expanded = not self._expanded
+        self._full = self._expanded
         self.set_class(self._expanded, "expanded")
         self._refresh_view()
 
     def _details(self, result: str) -> RenderableType:
         if self._change is not None:
-            return change_text(self._change)
+            return change_text(self._change, full=self._full, expand_key=self._expand_key())
         is_error = result.startswith("错误：")
         is_diff = not is_error and looks_like_diff(result)
         lexer = None if (is_error or is_diff) else read_file_lexer(self._call)
@@ -502,8 +555,8 @@ class ToolResultBlock(Static):
                 body.append(line, style=diff_line_style(line) or "dim")
             return body
 
-        rail_style = "red" if is_error else "dim"
-        text_style = "red" if is_error else "dim"
+        rail_style = "#f85149" if is_error else "dim"
+        text_style = "#f85149" if is_error else "dim"
         lines = result.splitlines() or ["（空输出）"]
         body = Text()
         body.append("⎿ ", style=rail_style)
@@ -514,14 +567,18 @@ class ToolResultBlock(Static):
         return body
 
 
-def change_text(change: ChangeView) -> Text:
+def change_text(change: ChangeView, *, full: bool = False, expand_key: str = "Ctrl+O") -> Text:
     """改文件的增删：按 diff 着色，左侧竖线与其他工具结果一致。"""
+    lines = change.full_lines if full and change.full_lines else change.lines
     body = Text()
-    for index, line in enumerate(change.lines or ("（无改动）",)):
+    for index, line in enumerate(lines or ("（无改动）",)):
         body.append("⎿ " if index == 0 else "\n│ ", style="dim")
         body.append(line, style=diff_line_style(line) or "dim")
-    if change.truncated:
-        body.append("\n│ …（只显示开头；完整改动见调用参数或 Git 面板）", style="dim")
+    if change.truncated and not full:
+        if change.hidden_lines > 0:
+            body.append(f"\n│ … 还有 {change.hidden_lines} 行（{expand_key} 展开）", style="dim")
+        else:
+            body.append("\n│ …（只显示开头；完整改动见调用参数或 Git 面板）", style="dim")
     return body
 
 
@@ -662,6 +719,7 @@ class SystemLine(Static):
     def __init__(self, message: str, *, kind: str = "info", style: str | None = None) -> None:
         text_style = style if style is not None else self.STYLES.get(kind, "dim")
         prefix = self.PREFIXES.get(kind, "◈ ")
+        self._message = message
         self._details = Text("▾ " + prefix + message, style=text_style)
         self._summary = Text(
             "▸ " + prefix + message.partition("\n")[0],
@@ -669,30 +727,50 @@ class SystemLine(Static):
             no_wrap=True,
             overflow="ellipsis",
         )
-        expanded = "\n" in message and opens_by_default(message)
+        self._expanded = "\n" in message and opens_by_default(message)
         super().__init__(
-            self._details if expanded else self._summary,
-            classes=f"message system {kind}" + (" expanded" if expanded else ""),
+            self._details if self._expanded else self._summary,
+            classes=f"message system {kind}" + (" expanded" if self._expanded else ""),
         )
+
+    @property
+    def expandable(self) -> bool:
+        return "\n" in self._message
+
+    @property
+    def is_expanded(self) -> bool:
+        return not self.expandable or self._expanded
+
+    def set_transcript_expanded(self, expanded: bool) -> None:
+        """Ctrl+O 全展开/全收起时由 App 调用。"""
+        if not self.expandable:
+            return
+        self._expanded = expanded
+        self.set_class(expanded, "expanded")
+        self.update(self._details if expanded else self._summary)
 
     def on_click(self, event: Click) -> None:
         event.stop()
-        self.toggle_class("expanded")
-        self.update(self._details if self.has_class("expanded") else self._summary)
+        self._expanded = not self._expanded
+        self.set_class(self._expanded, "expanded")
+        self.update(self._details if self._expanded else self._summary)
 
 
 class ResizeHandle(Static):
     """btop 风格的可拖动分隔线。"""
 
     DEFAULT_CSS = """
-    ResizeHandle { width: 1; height: 1fr; background: $panel; }
-    ResizeHandle:hover { background: $primary; }
+    ResizeHandle {
+        width: 1; height: 1fr; background: $background; color: $text-muted;
+        content-align: center middle;
+    }
+    ResizeHandle:hover { background: $primary; color: $background; }
     """
 
     def __init__(
         self, target: str, *, side: str = "left", minimum: int = 18, id: str | None = None
     ) -> None:
-        super().__init__("│", markup=False, id=id)
+        super().__init__("⋮", markup=False, id=id)
         self.target = target
         self.side = side
         self.minimum = minimum

@@ -23,6 +23,7 @@ from xsgent.agent.approval import (  # 审批服务与终端应答者
     terminal_responder,
 )
 from xsgent.agent.compaction import CompactionError, compact_session  # 手动压缩上下文
+from xsgent.agent.cost import calculate_cost, cost_to_dict  # Token 费用折算
 from xsgent.agent.goal import (  # 长任务目标状态与续跑消息
     TERMINAL_GOAL_STATUSES,
     GoalStatus,
@@ -56,6 +57,7 @@ from xsgent.agent.tools import ToolRegistry  # 工具注册表
 from xsgent.config import (  # 配置加载与模型名校验
     ConfigError,
     Settings,
+    find_model_price,
     load_settings,
     model_display,
     model_label,
@@ -64,7 +66,7 @@ from xsgent.config import (  # 配置加载与模型名校验
 )
 from xsgent.extensions.mcp_client import McpManager, McpServerState  # MCP 连接状态
 from xsgent.extensions.runtime import ExtensionRuntime  # 插件与 MCP 扩展运行时
-from xsgent.llm import LLM, LLMError  # 模型客户端与请求错误
+from xsgent.llm import LLM, LLMError, TokenUsage  # 模型客户端、请求错误与用量结构
 from xsgent.remote.active import (  # 本地或远程（--remote、/remote）工作区
     origin_for,
     workspace_for,
@@ -95,6 +97,7 @@ async def _run_agent_turn(
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
+    output_schema: dict[str, Any] | None = None,
 ) -> str | None:
     """运行一个回合前先占住会话（跨进程租约），并同步别处（TUI / Web / 命令行）写入的改动。
 
@@ -114,6 +117,7 @@ async def _run_agent_turn(
             responders=responders,
             extensions=extensions,
             take_interjections=take_interjections,
+            output_schema=output_schema,
             **_swarm_kwargs(swarm_workers),
         )
     finally:
@@ -132,6 +136,7 @@ async def _run_agent_turn_unlocked(
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
+    output_schema: dict[str, Any] | None = None,
 ) -> str | None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
@@ -141,6 +146,10 @@ async def _run_agent_turn_unlocked(
     并把插件/服务器的使用说明追加到系统提示词。
     """
     extension_notes: list[str] = []
+    if settings.web_search is not None and registry.get("web_search") is None:
+        from xsgent.agent.web_search import register_web_search_tool
+
+        register_web_search_tool(registry, settings.web_search)
     if extensions is not None:
         extension_notes = await extensions.prepare_turn(registry, printer.notice)
     # skill / 钩子 / 专家：每回合按文件重新装配，设置界面改完下一回合生效
@@ -189,6 +198,9 @@ async def _run_agent_turn_unlocked(
         max_subagent_depth=settings.max_subagent_depth,  # 子代理最大嵌套深度
         max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
         subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
+        max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
+        output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
+        structured_max_attempts=settings.structured_max_attempts,  # 结构化输出最多尝试次数
         model=model,  # 当前有效模型（子代理默认继承）
         extra_prompt_notes=extension_notes,  # 插件/MCP 服务器的使用说明
         take_interjections=take_interjections,  # 回合中用户插话（TUI）
@@ -670,7 +682,10 @@ def system_prompt_preview(
     from xsgent.agent.context import estimate_tokens
 
     registry = workspace_registry(
-        root, confine_to_root=confines_to_workspace(session.permission), provider=provider
+        root,
+        confine_to_root=confines_to_workspace(session.permission),
+        provider=provider,
+        web_search=settings.web_search,
     )
     notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
     prompt = compose_system_prompt(
@@ -762,7 +777,10 @@ def session_stats_text(
     from xsgent.agent.todo import todo_tool_schema
 
     registry = workspace_registry(
-        root, confine_to_root=confines_to_workspace(session.permission), provider=provider
+        root,
+        confine_to_root=confines_to_workspace(session.permission),
+        provider=provider,
+        web_search=settings.web_search,
     )
     notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
     prompt = compose_system_prompt(
@@ -775,7 +793,8 @@ def session_stats_text(
     schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
     if can_delegate:
         schemas.append(subagent_tool_schema())
-    return format_stats(session, prompt, schemas)
+    price = find_model_price(settings, session.model or settings.model)
+    return format_stats(session, prompt, schemas, price=price)
 
 
 # 交互模式里 /help 列出的斜杠命令；补全候选按这个顺序展示
@@ -1345,6 +1364,7 @@ async def _handle_slash_command(
             root,
             confine_to_root=confines_to_workspace(state),
             provider=provider,
+            web_search=settings.web_search,
         )
         renderer.info(f"当前权限模式：{state.describe()}")
         renderer.info(f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}")
@@ -1608,6 +1628,7 @@ def _chat_loop(
                     root,
                     confine_to_root=confines_to_workspace(session.permission),
                     provider=provider,
+                    web_search=settings.web_search,
                 )
                 asyncio.run(
                     _run_agent_turn(
@@ -1996,6 +2017,12 @@ def _read_run_prompt(prompt: tuple[str, ...]) -> str:
         "stdout 只输出一个 JSON 对象（session_id、result、usage、is_error、error）。"
     ),
 )
+@click.option(
+    "--output-schema",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="最终回答必须是符合该 JSON Schema 文件的 JSON；不合法时让模型修正，重试次数有上限。",
+)
 @click.argument("prompt", nargs=-1, required=False)
 def run(
     cwd: Path,
@@ -2008,6 +2035,7 @@ def run(
     continue_latest: bool,
     no_status: bool,
     output_format: str,
+    output_schema: Path | None,
 ) -> None:
     """单次提问，流式输出后退出。
 
@@ -2017,6 +2045,15 @@ def run(
     """
     as_json = output_format == "json"
     settings = _load_settings()
+    schema: dict[str, Any] | None = None
+    if output_schema is not None:
+        try:
+            loaded = json.loads(output_schema.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise click.UsageError(f"读取 --output-schema 失败：{exc}") from exc
+        if not isinstance(loaded, dict):
+            raise click.UsageError("--output-schema 文件必须是 JSON Schema 对象")
+        schema = loaded
     # json 模式下渲染输出全部走 stderr，stdout 只留给最终的 JSON 对象
     console = Console(markup=False, highlight=False, soft_wrap=True, stderr=as_json)
     question = _read_run_prompt(prompt)
@@ -2060,6 +2097,7 @@ def run(
         cwd,
         confine_to_root=confines_to_workspace(session.permission),
         provider=provider,
+        web_search=settings.web_search,
     )
 
     usage_before = session.usage
@@ -2068,16 +2106,26 @@ def run(
     def emit_json(result: str | None, error: str | None) -> None:
         """json 模式：把本次运行结果写成一个 JSON 对象到 stdout。"""
         used = session.usage
+        delta = TokenUsage(
+            prompt_tokens=used.prompt_tokens - usage_before.prompt_tokens,
+            completion_tokens=used.completion_tokens - usage_before.completion_tokens,
+            total_tokens=used.total_tokens - usage_before.total_tokens,
+            cached_tokens=used.cached_tokens - usage_before.cached_tokens,
+            reasoning_tokens=used.reasoning_tokens - usage_before.reasoning_tokens,
+        )
+        price = find_model_price(settings, session.model or settings.model)
+        cost = cost_to_dict(calculate_cost(delta, price)) if price is not None else None
         payload = {
             "session_id": session.id,
             "result": result,
             "is_error": error is not None,
             "error": error,
             "usage": {
-                "prompt_tokens": used.prompt_tokens - usage_before.prompt_tokens,
-                "completion_tokens": used.completion_tokens - usage_before.completion_tokens,
-                "total_tokens": used.total_tokens - usage_before.total_tokens,
+                "prompt_tokens": delta.prompt_tokens,
+                "completion_tokens": delta.completion_tokens,
+                "total_tokens": delta.total_tokens,
             },
+            "cost": cost,
             "duration_ms": int((time.monotonic() - started) * 1000),
         }
         click.echo(json.dumps(payload, ensure_ascii=False))
@@ -2085,7 +2133,15 @@ def run(
     extensions = ExtensionRuntime.create(settings, cwd)
     try:
         answer = asyncio.run(
-            _run_agent_turn(settings, question, registry, session, renderer, extensions=extensions)
+            _run_agent_turn(
+                settings,
+                question,
+                registry,
+                session,
+                renderer,
+                extensions=extensions,
+                output_schema=schema,
+            )
         )
     except (LLMError, AgentError) as exc:  # 模型请求失败 / 达到上限、响应异常等
         if as_json:

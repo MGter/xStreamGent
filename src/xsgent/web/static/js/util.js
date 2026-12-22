@@ -18,6 +18,92 @@ export function h(spec, props = {}, ...children) {
   return node;
 }
 
+// 图标：24×24 线条图形，颜色随文字；只用在按钮里，文字说明由按钮的 title / aria-label 给出。
+const ICONS = {
+  plus: "M12 5v14M5 12h14", close: "M6 6l12 12M18 6L6 18", check: "M5 12.5l4.5 4.5L19 7.5", more: "M5 12h.01M12 12h.01M19 12h.01",
+  up: "M12 19V5M6 11l6-6 6 6", down: "M12 5v14M6 13l6 6 6-6", back: "M19 12H5M11 6l-6 6 6 6", chevron: "M7 10l5 5 5-5",
+  chat: "M4 5h16v11H10l-5 4v-4H4z", sessions: "M4 6h16M4 12h16M4 18h10", folder: "M3 6h6l2 2h10v11H3z", file: "M6 3h8l4 4v14H6zM14 3v4h4",
+  git: "M6 8v8M8 6h4a4 4 0 0 1 4 4v0M6 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM6 20a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM16 14a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
+  agents: "M12 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM5 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 8v4M5 15v-3h14v3",
+  terminal: "M3 4h18v16H3zM7 9l3 3-3 3M13 15h4", layout: "M3 4h18v16H3zM12 4v16M12 12h9", copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  settings: "M4 7h10M18 7h2M4 17h2M10 17h10M16 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM8 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4z",
+  help: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7M12 17h.01",
+  sun: "M12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6L19 19M19 5l-1.4 1.4M6.4 17.6L5 19",
+  moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z", refresh: "M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5",
+  upload: "M12 16V4M7 9l5-5 5 5M4 20h16", download: "M12 4v12M7 11l5 5 5-5M4 20h16", edit: "M4 20h4L20 8l-4-4L4 16zM13.5 6.5l4 4",
+  quote: "M5 6v12M10 8h10M10 12h10M10 16h6", branch: "M6 4v16M6 14c8 0 12-2 12-8M15 8l3-3 3 3", archive: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
+  maximize: "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5", restore: "M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5", swap: "M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4",
+  shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", sort: "M7 5v14M3.5 15.5L7 19l3.5-3.5M13 6h8M13 12h6M13 18h4", slash: "M15 4L9 20",
+};
+
+export function icon(name) {
+  const filled = name === "stop" ? '<rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none"/>' : `<path d="${ICONS[name]}"/>`;
+  return h("span.icon", { ariaHidden: "true", innerHTML: `<svg viewBox="0 0 24 24">${filled}</svg>` });
+}
+
+/** 只有图标的按钮：label 同时作为悬停提示与读屏名称。 */
+export const iconButton = (name, label, onclick, className = "") =>
+  h("button", { type: "button", title: label, ariaLabel: label, onclick, className: `icon-button ${className}`.trim() }, icon(name));
+
+/**
+ * 从按钮弹出的菜单；items：{label, hint, icon, checked, danger, onclick}，null 为分隔线。
+ * 用浏览器原生 popover：再点一次按钮、点外面或按 Esc 关闭；↑↓ Home End 移动。
+ */
+export function openMenu(anchor, items) {
+  const box = h("div.menu", { popover: "auto", role: "menu" }, ...items.map((item) => (item === null ? h("hr") :
+    h("button" + (item.danger ? ".danger" : ""), {
+      type: "button", role: "menuitem", onclick: () => { box.hidePopover(); item.onclick(); },
+    }, item.icon ? icon(item.icon) : null,
+    h("span.menu-text", {}, h("span", {}, item.label), item.hint ? h("small", {}, item.hint) : null),
+    item.checked ? icon("check") : null))));
+  const entries = [...box.querySelectorAll("button")];
+  box.addEventListener("keydown", (event) => {
+    const at = entries.indexOf(document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: entries.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    entries[(next + entries.length) % entries.length].focus();
+  });
+  // 打开期间把按钮登记为它的开关：浏览器不再把点按钮算作“点外面”，由下面这次点击负责收回，
+  // 并拦住按钮自己的 onclick，否则会关掉又立刻重新打开
+  const collapse = (event) => { event.preventDefault(); event.stopImmediatePropagation(); box.hidePopover(); };
+  // 推迟登记：此刻可能还在处理打开菜单的那次点击，马上登记会被浏览器当场切回关闭
+  setTimeout(() => {
+    if (!box.matches(":popover-open")) return;
+    anchor.popoverTargetElement = box;
+    anchor.addEventListener("click", collapse, true);
+  });
+  box.addEventListener("beforetoggle", (event) => {
+    anchor.ariaExpanded = String(event.newState === "open");
+    if (event.newState === "open") return;
+    anchor.removeEventListener("click", collapse, true);
+    anchor.popoverTargetElement = null;
+  });
+  box.addEventListener("toggle", (event) => {
+    if (event.newState !== "closed") return;
+    if (box.contains(document.activeElement) || document.activeElement === document.body) anchor.focus();
+    box.remove();
+  });
+  document.body.append(box);
+  box.showPopover();
+  const at = anchor.getBoundingClientRect(), { offsetWidth: width, offsetHeight: height } = box;
+  const below = at.bottom + 4 + height <= innerHeight || at.top < height + 4;
+  box.style.left = `${Math.max(8, Math.min(at.left, innerWidth - width - 8))}px`;
+  box.style.top = `${Math.max(8, below ? Math.min(at.bottom + 4, innerHeight - height - 8) : at.top - height - 4)}px`;
+  entries[0]?.focus();
+}
+
+/** 时间戳（秒）→ “刚刚 / 5 分钟前 / 14:20 / 12-20”。 */
+export function relativeTime(seconds) {
+  const date = new Date(seconds * 1000), passed = Date.now() / 1000 - seconds;
+  if (passed < 60) return "刚刚";
+  if (passed < 3600) return `${Math.floor(passed / 60)} 分钟前`;
+  const two = (value) => String(value).padStart(2, "0");
+  if (date.toDateString() === new Date().toDateString()) return `${two(date.getHours())}:${two(date.getMinutes())}`;
+  const day = `${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+  return date.getFullYear() === new Date().getFullYear() ? day : `${date.getFullYear()}-${day}`;
+}
+
 export function toast(text, level = "info") {
   const node = h("div.toast." + level, { onclick: () => node.remove() }, text);
   $("#toasts").append(node);
@@ -68,6 +154,16 @@ md.renderer.rules.link_open = (tokens, i, ...rest) => {
   tokens[i].attrSet("rel", "noopener noreferrer");
   return openLink(tokens, i, ...rest);
 };
+// 代码块：标题栏写语言名并带“复制”按钮（点击由下面的全局监听处理，流式重排后仍有效）
+md.renderer.rules.fence = (tokens, i) => {
+  const language = tokens[i].info.trim().split(/\s+/)[0];
+  return `<div class="codeblock"><div class="codebar"><span>${escapeHtml(language || "文本")}</span><button type="button" data-copy-code>复制</button></div>` +
+    `<pre><code>${highlight(tokens[i].content, language)}</code></pre></div>`;
+};
+document.addEventListener("click", (event) => {
+  const button = event.target.closest?.("[data-copy-code]");
+  if (button) copyText($("pre", button.closest(".codeblock")).textContent.replace(/\n$/, ""));
+});
 export const markdown = (text) => md.render(text);
 
 /** 带行号的代码块。 */
@@ -75,7 +171,7 @@ export function codeView(text, path, start = 1) {
   const body = text.replace(/\n$/, "");
   const count = body.split("\n").length;
   const numbers = Array.from({ length: count }, (_, i) => start + i).join("\n");
-  return h("div.code", {}, start ? h("pre.gutter", { ariaHidden: "true" }, numbers) : null,
+  return h("div.code", {}, start ? h("pre.line-numbers", { ariaHidden: "true" }, numbers) : null,
     h("pre.hljs", { innerHTML: highlight(body, languageOf(path)) }));
 }
 

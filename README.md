@@ -336,7 +336,8 @@ xsgent web                         # 浏览器界面（http://127.0.0.1:5080）
 无框 `❯` 输入栏、输入 `/` 时自动弹出的命令与参数说明浮层、`/goal` 常驻目标条，以及实时阶段动画活动行
 （思考中 / 生成中 / 调用工具 / 等待审批 / 压缩上下文 / 评估目标 + 耗时）；`Tab` 接受幽灵建议并对斜杠命令
 与参数（`/permission`、`/model`、`/name`、`/goal` 及选择器模型 id）补全/循环候选，`Shift+Tab` 在
-`read-only` 与 `workspace-write` 两档安全权限间快速切换，`F12` 打开快捷键与命令速查面板，`Enter` 提交执行；
+`read-only` 与 `workspace-write` 两档安全权限间快速切换，`Ctrl+O` 展开/收起对话里的折叠工具输出与长提示，
+`F8` 最大化当前面板，`Alt+T` 选择配色（移动即预览；含 btop、dracula、gruvbox、nord 等，深色均为黑底），`F12` 打开快捷键与命令速查面板，`Enter` 提交执行；
 同样支持 `--session` / `--resume` / `--continue` / `--new` / `--permission` / `--cwd` / `--agent-name` / `--user-name`。
 顶部只保留 `[F1 会话] [F2 对话] [F3 目录] [F4 Git] [F5 子代理] [F6 设置] [F7 终端]`，从左到右、从上到下按编号排列。
 每个面板独立开关，可以同时显示；对话面板包含消息和输入栏，也通过 F2 独立开关。
@@ -373,10 +374,13 @@ xsgent web                         # 浏览器界面（http://127.0.0.1:5080）
 文件和 Git 面板中 `r` 刷新，`Esc` 返回列表或上级目录，在根目录返回输入框。预览最多显示前 128 KiB。
 
 `Ctrl+C` 中断当前回合；空闲时有草稿先清空，空输入在 2 秒内连按两次 `Ctrl+C` 退出（首次提示确认），也可用
-`Ctrl+Q` 或 `/exit` 退出。每次工具调用与结果合并为一行，命令输出和系统提示也默认单行。
-点击展开或收起详情，支持 `git diff` 红绿高亮和 `read_file` 语法着色。审批弹窗以单层圆角卡片展示 JSON
-参数着色与 `write_file` 的 +N/-M 行 diff 预览。行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
-[设计稿 0002](docs/designs/0002-tui.md) 与 [决策 0017](docs/decisions/0017-tui-ui-redesign.md)。
+`Ctrl+Q` 或 `/exit` 退出。每次工具调用与结果合并为一行，命令输出和系统提示也默认单行；折叠时显示
+`… +N 行 (Ctrl+O 展开)`，按 `Ctrl+O` 可一次展开/收起当前对话里的全部工具输出与长提示（Web 共用同一快捷键），
+也可点击单条展开或收起详情，支持 `git diff` 红绿高亮和 `read_file` 语法着色；长改文件默认显示前 120 行，
+`Ctrl+O` 展开完整内容。审批弹窗以单层圆角卡片展示 JSON 参数着色与 `write_file` 的 +N/-M 行 diff 预览。
+行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
+[设计稿 0002](docs/designs/0002-tui.md)、[决策 0017](docs/decisions/0017-tui-ui-redesign.md) 与
+[决策 0024](docs/decisions/0024-ctrl-o-expand.md)。
 
 ### Web 界面
 
@@ -420,6 +424,71 @@ API key 写在 `~/.xsgent/config.toml` 里，服务可以直接读到。更新�
 `sudo ufw allow from 192.168.1.0/24 to any port 5080 proto tcp`。
 
 设计取舍见[决策 0019](docs/decisions/0019-web-ui-and-terminal.md)。
+
+### 可选 HTTP 服务（L0/L1 示例）
+
+`xsgent-service` 是一个独立的 FastAPI + SSE 参考服务（不替换 `xsgent web` 的会话中枢），安装可选依赖后启动：
+
+```bash
+uv sync --extra service
+xsgent-service                                   # 默认 127.0.0.1:8000，可用 XSGENT_SERVICE_HOST/PORT 修改
+docker compose -f deploy/docker-compose.yml up --build   # app + Redis + MySQL
+```
+
+- `POST /v1/tools/batch`：并发执行一批异步工具（默认最多 20 并发，单调用超时），单个失败或超时不影响
+  其他调用，结果带统一三分类 `retryable / non_retryable / needs_human`（`src/xsgent/errors.py`、
+  `src/xsgent/agent/parallel.py`）。
+- `POST /v1/chat/stream`：SSE 流式对话（`delta / reasoning / usage / cost / done / error`）；带
+  `idempotency_key` 时命中 Redis（`XSGENT_REDIS_URL`）或内存缓存后重放，不重复调用模型。
+- `POST /v1/chat/structured`：按 JSON Schema 校验结构化输出，校验失败把错误反馈给模型重试，最多
+  `structured_max_attempts` 次（默认 3）。
+- `GET /v1/usage`：最近用量台账；配置 `XSGENT_MYSQL_HOST/PORT/USER/PASSWORD/DATABASE` 时写入 MySQL，
+  未配置时退回进程内记录。`GET /healthz` / `GET /readyz` 用于健康检查。
+
+费用按每个模型的每百万 Token 价格折算（未配置时不猜价格）：
+
+```toml
+# ~/.xsgent/config.toml
+max_parallel_tools = 20        # 并发工具上限（env: XSGENT_MAX_PARALLEL_TOOLS）
+structured_max_attempts = 3    # 结构化输出最多尝试次数（env: XSGENT_STRUCTURED_MAX_ATTEMPTS）
+
+[pricing.gpt-4o-mini]
+input_per_million = 0.15
+output_per_million = 0.60
+cached_input_per_million = 0.075
+currency = "USD"
+```
+
+`/stats` 与 `run --output-format json` 会显示估算费用；`xsgent run --output-schema schema.json "..."`
+要求最终回答是符合给定 JSON Schema 的 JSON，不合法时反馈模型修正并受重试上限约束。
+模型请求本身仍受 `max_turns`、`llm_max_retries`、`llm_timeout_seconds` 约束。
+实现与边界见[决策 0023](docs/decisions/0023-l0-l1-gaps.md)，学习路线存档见
+[docs/learning/agent-knowledge-stack.md](docs/learning/agent-knowledge-stack.md)。
+
+### 联网搜索 web_search
+
+默认没有 `web_search`（只有本地 `grep` / `glob` / `outline` 等和 MCP 工具）。在
+`~/.xsgent/config.toml` 配置 `[web_search]` 或设置环境变量后才会自动注册；它是只读工具，
+不需要审批，可与其它只读工具并发执行，远端工作区下也由本地发起搜索。优先接入 DeepSeek
+官方 Search API（`POST https://api.deepseek.com/v1/tools/search`，Bearer 鉴权，返回
+`summary` 长摘要），也兼容 tavily / brave / serper / searxng：
+
+```toml
+# ~/.xsgent/config.toml
+[web_search]
+provider = "deepseek"              # 默认 deepseek；可选 tavily / brave / serper / searxng
+api_key = "sk-..."                 # 也可用 DEEPSEEK_API_KEY / TAVILY_API_KEY / BRAVE_SEARCH_API_KEY / SERPER_API_KEY
+# base_url = "https://api.deepseek.com"  # 自建或代理时覆盖；searxng 必须填（如 http://127.0.0.1:8080）
+max_results = 5                    # 1–10（DeepSeek count 支持 1–50，这里统一限制到 10）
+timeout_seconds = 20
+```
+
+也可只用环境变量：`XSGENT_WEB_SEARCH_PROVIDER`、`XSGENT_WEB_SEARCH_API_KEY`、
+`XSGENT_WEB_SEARCH_BASE_URL`、`XSGENT_WEB_SEARCH_MAX_RESULTS`、`XSGENT_WEB_SEARCH_TIMEOUT_SECONDS`。
+只设置提供方默认 key（如 `DEEPSEEK_API_KEY`）时会自动推断对应提供方，否则默认 DeepSeek。
+`searxng` 不需要 key，但必须配置 `base_url`。工具返回编号的标题、链接与摘要（单条摘要最多 500 字符），
+401/403、402 余额不足、408/429 超时或限流、5xx、非法 JSON 会转成中文错误说明返回给模型。
+没有配置时 `web_search` 不会出现在工具表里。实现见[决策 0025](docs/decisions/0025-web-search.md)。
 
 ## 权限预设
 

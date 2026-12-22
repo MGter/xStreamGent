@@ -304,7 +304,8 @@ class TerminalPanel(Vertical):
     """对话框下方的终端面板；第一次显示时才真正启动终端。"""
 
     DEFAULT_CSS = """
-    TerminalPanel { display: none; height: 40%; min-height: 6; border: round $panel; }
+    TerminalPanel { display: none; height: 40%; min-height: 6; border: round $panel;
+        border-title-color: $text-muted; border-subtitle-color: $text-muted; }
     TerminalPanel:focus-within { border: round $primary; }
     """
 

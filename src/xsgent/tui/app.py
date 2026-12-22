@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -27,8 +27,10 @@ from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
+from textual.filter import LineFilter
 from textual.geometry import Offset
 from textual.screen import ModalScreen
+from textual.theme import Theme
 from textual.widget import Widget
 from textual.widgets import OptionList, Static, TextArea
 from textual.worker import Worker
@@ -55,6 +57,7 @@ from xsgent.cli import (
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
+    _swarm_kwargs,
     remote_status_text,
     skill_command,
     swarm_command,
@@ -84,8 +87,10 @@ from xsgent.tui.keymap import DEFAULT_KEYS, is_function_key, key_display, load_k
 from xsgent.tui.preferences import (
     WorkspaceState,
     load_collapsed_workspaces,
+    load_theme,
     load_tui_settings,
     save_collapsed_workspaces,
+    save_theme,
 )
 from xsgent.tui.remote_screens import (
     RemoteConnectScreen,
@@ -101,11 +106,15 @@ from xsgent.tui.screens import (
     SettingsResult,
     SettingsScreen,
     SubagentDetailScreen,
+    ThemeScreen,
 )
 from xsgent.tui.terminal_panel import TerminalPanel, TerminalView
 from xsgent.tui.theme import (
+    DEFAULT_VARIABLES,
+    THEMES,
     XSGENT_DARK_THEME,
-    XSGENT_LIGHT_THEME,
+    ThemePalette,
+    key_button,
     permission_badge,
     shorten_path,
 )
@@ -209,8 +218,8 @@ class SessionView:
             return f"⟳ 运行中{queued}", "bold #6cb6ff"
         if self.unread:
             if self.state == "failed":
-                return "✗ 出错", "bold red"
-            return "✓ 已完成", "bold green"
+                return "✗ 出错", "bold #f85149"
+            return "✓ 已完成", "bold #3fb950"
         return None
 
 
@@ -224,6 +233,8 @@ class XsgentApp(App[None]):
         background: $background;
         color: $foreground;
     }
+    /* 上面的 Screen 规则会盖过各弹窗 DEFAULT_CSS 里的半透明底：这里统一给弹窗压暗、不遮死 */
+    ModalScreen { background: $background 60%; }
     .panel-close {
         layer: overlay;
         position: absolute;
@@ -249,25 +260,52 @@ class XsgentApp(App[None]):
         padding: 0 2;
         background: $background;
     }
-    .panel-toggle { width: auto; height: 1; color: $primary; text-style: bold; }
-    .panel-toggle:hover { background: $boost; }
-    .panel-toggle.active { background: $primary; color: $background; }
+    .panel-toggle, .topbar-action { width: auto; height: 1; color: $text-muted; }
+    .panel-toggle:hover, .topbar-action:hover { background: $boost; color: $foreground; }
+    .panel-toggle.active { background: $boost; color: $foreground; text-style: bold; }
+    #topbar-gap { width: 1fr; height: 1; }
 
     #main { height: 1fr; }
     #center { width: 1fr; height: 1fr; min-width: 24; }
-    #chat { width: 1fr; height: 1fr; border: round $panel; }
-    #chat:focus-within { border: round $primary; }
-    #right { display: none; width: 31%; height: 1fr; }
-    #session-pane { display: none; width: 21%; height: 1fr; border: round $panel; }
-    #session-pane:focus-within { border: round $primary; }
-    #sessions { width: 1fr; height: 1fr; border: none; padding: 0; }
-    #session-controls { height: 3; background: $surface; }
-    .session-row { height: 1; background: $surface; }
-    .session-button {
-        width: auto; height: 1; padding: 0 1; color: $primary; text-style: bold;
+    #chat {
+        width: 1fr; height: 1fr; border: round $box-chat; border-title-color: $text-muted;
     }
-    .session-button:hover { background: $boost; }
-    .session-button.active { background: $primary; color: $background; }
+    #chat:focus-within {
+        border: round $box-chat-focus; border-title-color: $box-chat-focus;
+    }
+    #right { display: none; width: 31%; height: 1fr; }
+    #session-pane {
+        display: none; width: 21%; min-width: 18; height: 1fr; border: round $box-sessions;
+        border-title-color: $text-muted;
+    }
+    #session-pane:focus-within {
+        border: round $box-sessions-focus; border-title-color: $box-sessions-focus;
+    }
+    #files { border: round $box-files; }
+    #files:focus-within {
+        border: round $box-files-focus; border-title-color: $box-files-focus;
+    }
+    #git { border: round $box-git; }
+    #git:focus-within { border: round $box-git-focus; border-title-color: $box-git-focus; }
+    #agents { border: round $box-agents; }
+    #agents:focus, #agents:focus-within {
+        border: round $box-agents-focus; border-title-color: $box-agents-focus;
+    }
+    #terminal { border: round $box-terminal; }
+    #terminal:focus-within {
+        border: round $box-terminal-focus; border-title-color: $box-terminal-focus;
+    }
+    #sessions {
+        width: 1fr; height: 1fr; border: none; padding: 0; background: $background;
+        text-wrap: nowrap; text-overflow: ellipsis; scrollbar-size-vertical: 1;
+    }
+    #session-controls { height: 3; }
+    .session-row { height: 1; }
+    .session-button {
+        width: auto; height: 1; color: $text-muted;
+    }
+    .session-button:hover { background: $boost; color: $foreground; }
+    .session-button.active { background: $boost; color: $foreground; text-style: bold; }
     #settings:hover { background: $panel; }
     #transcript {
         width: 1fr;
@@ -286,7 +324,11 @@ class XsgentApp(App[None]):
         margin: 1 2 0 2;
         padding: 0 2;
         background: $surface;
-        border: round $primary 55%;
+        border: round $panel;
+        border-title-color: $primary;
+    }
+    .welcome-banner.compact {
+        height: 1; margin: 0 2; padding: 0; border: none; background: $background;
     }
 
     .message {
@@ -343,7 +385,7 @@ class XsgentApp(App[None]):
         margin: 0 2;
         padding: 0 1;
         background: $surface;
-        border: round $primary 60%;
+        border: round $panel;
     }
 
     #suggestion-bar {
@@ -366,12 +408,11 @@ class XsgentApp(App[None]):
     #composer {
         height: auto;
         min-height: 3;
-        background: $surface;
-        border-top: solid $panel;
-        border-bottom: solid $panel;
-        padding: 0 2;
+        border: round $panel;
+        padding: 0 1;
         align: left middle;
     }
+    #composer:focus-within { border: round $primary; }
 
     #prompt-prefix {
         width: auto;
@@ -433,9 +474,11 @@ class XsgentApp(App[None]):
         extensions: ExtensionRuntime | None = None,
     ) -> None:
         super().__init__()
-        self.register_theme(XSGENT_DARK_THEME)
-        self.register_theme(XSGENT_LIGHT_THEME)
-        self.theme = "xsgent-dark"
+        for theme in THEMES:
+            self.register_theme(theme)
+        self._palette = ThemePalette(XSGENT_DARK_THEME)
+        saved_theme = load_theme()
+        self.theme = saved_theme if saved_theme in self.available_themes else "xsgent-dark"
         self._base_settings = settings
         self._settings = load_tui_settings(settings)
         self._root = root
@@ -462,8 +505,50 @@ class XsgentApp(App[None]):
         self._extensions = extensions
         self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
         self._armed_panel: str | None = None  # 第一次 F 键定位，第二次才开关
+        self._transcript_expanded = False  # Ctrl+O 全展开：之后到达的工具结果也保持展开
         self._keys = load_keymap()  # 动作 id → 按键（用户自定义 + 默认）
         self.set_keymap(self._keys)
+
+    def get_theme_variable_defaults(self) -> dict[str, str]:
+        return DEFAULT_VARIABLES
+
+    def get_line_filters(self) -> Sequence[LineFilter]:
+        """把写死在文字里的默认配色换成当前主题的（见 theme.ThemePalette）。"""
+        filters = super().get_line_filters()
+        theme = self.current_theme
+        if theme.name == XSGENT_DARK_THEME.name:
+            return filters
+        if self._palette.theme is not theme:
+            self._palette = ThemePalette(theme)
+        return [*filters, self._palette]
+
+    def action_pick_theme(self) -> None:
+        """打开配色选择；已打开时关闭并还原。"""
+        if isinstance(self.screen, ThemeScreen):
+            self.screen.action_cancel()
+        elif not isinstance(self.screen, ModalScreen):
+            self.push_screen(ThemeScreen(self.theme), self._theme_picked)
+
+    def _theme_picked(self, name: str | None) -> None:
+        if name is None:
+            return
+        self.theme = name
+        self._remember_theme(name)
+
+    def _theme_changed(self, theme: Theme) -> None:
+        if not isinstance(self.screen, ThemeScreen):  # 预览中的不记，选定后再记
+            self._remember_theme(theme.name)
+
+    def _remember_theme(self, name: str) -> None:
+        try:
+            save_theme(name)
+        except OSError as exc:
+            _log.warning("保存配色失败：%s", exc)
+
+    @property
+    def transcript_expanded(self) -> bool:
+        """当前是否处于 Ctrl+O 全展开状态（供新挂载的消息块读取）。"""
+        return self._transcript_expanded
 
     def key_label(self, action_id: str) -> str:
         """某个可改键动作当前的按键显示名，如 "F3"、"Ctrl+O"。"""
@@ -487,9 +572,14 @@ class XsgentApp(App[None]):
             ):
                 label = next(a.label for a in KEY_ACTIONS if a.id == f"panel.{view}")
                 self.query_one(f"#{toggle}", Static).update(
-                    f" [{self.key_label(f'panel.{view}')} {label}] "
+                    key_button(self.key_label(f"panel.{view}"), label)
                 )
-            self.query_one("#settings", Static).update(f" [{self.key_label('settings')} 设置] ")
+            self.query_one("#settings", Static).update(
+                key_button(self.key_label("settings"), "设置")
+            )
+            self.query_one("#help-button", Static).update(
+                key_button(self.key_label("help"), "帮助")
+            )
             self.query_one("#chat").border_title = f"{self.key_label('panel.chat')} 对话"
             self.query_one("#agents").border_title = f"{self.key_label('panel.agents')} 子代理"
             for panel in self.query(Explorer):
@@ -521,6 +611,7 @@ class XsgentApp(App[None]):
             "explore",
             "settings",
             "toggle_maximize",
+            "toggle_expand",
             "cycle_permission",
             "show_help",
             "interrupt",
@@ -605,13 +696,16 @@ class XsgentApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="topbar"):
-            yield Static(" [F1 会话] ", markup=False, id="sessions-toggle", classes="panel-toggle")
-            yield Static(" [F2 对话] ", markup=False, id="chat-toggle", classes="panel-toggle")
-            yield Static(" [F3 目录] ", markup=False, id="files-toggle", classes="panel-toggle")
-            yield Static(" [F4 Git] ", markup=False, id="git-toggle", classes="panel-toggle")
-            yield Static(" [F5 子代理] ", markup=False, id="agents-toggle", classes="panel-toggle")
-            yield Static(" [F6 设置] ", markup=False, id="settings", classes="panel-toggle")
-            yield Static(" [F7 终端] ", markup=False, id="terminal-toggle", classes="panel-toggle")
+            # 文字由 _refresh_key_labels 填：键位可改，写在一处
+            for name in ("sessions", "chat", "files", "git", "agents"):
+                yield Static("", id=f"{name}-toggle", classes="panel-toggle")
+            yield Static("", id="settings", classes="panel-toggle")
+            yield Static("", id="terminal-toggle", classes="panel-toggle")
+            yield Static("", id="topbar-gap")
+            yield Static("", id="help-button", classes="topbar-action")
+            theme_button = Static(" ◐ ", id="theme-button", classes="topbar-action")
+            theme_button.tooltip = "选择配色"
+            yield theme_button
         with Horizontal(id="main"):
             with Vertical(id="session-pane"):
                 yield SessionList(id="sessions")
@@ -619,23 +713,16 @@ class XsgentApp(App[None]):
                 with Vertical(id="session-controls"):
                     with Horizontal(classes="session-row"):
                         yield Static(
-                            "[n新建]", markup=False, id="new-session", classes="session-button"
-                        )
-                        yield Static("[r改名]", markup=False, id="rename", classes="session-button")
-                    with Horizontal(classes="session-row"):
-                        yield Static(
-                            "[a归档]",
-                            markup=False,
-                            id="archive-action",
-                            classes="session-button",
+                            key_button("n", "新建"), id="new-session", classes="session-button"
                         )
                         yield Static(
-                            "[t看归档]", markup=False, id="archive-view", classes="session-button"
+                            key_button("r", "改名"), id="rename", classes="session-button"
                         )
                     with Horizontal(classes="session-row"):
-                        yield Static(
-                            "[o按时间]", markup=False, id="session-sort", classes="session-button"
-                        )
+                        yield Static("", id="archive-action", classes="session-button")
+                        yield Static("", id="archive-view", classes="session-button")
+                    with Horizontal(classes="session-row"):
+                        yield Static("", id="session-sort", classes="session-button")
             yield ResizeHandle("#session-pane", side="left", id="handle-left")
             with Vertical(id="center"):
                 with Vertical(id="chat"):
@@ -686,6 +773,7 @@ class XsgentApp(App[None]):
             {k: v for k, v in self._keys.items() if v != DEFAULT_KEYS[k]} or "无",
         )
         self._refresh_key_labels()
+        self.theme_changed_signal.subscribe(self, self._theme_changed)
         self._renderer.start()
         self.set_interval(_ACTIVITY_TICK_SECONDS, self.refresh_activity)
         self.set_interval(_CLOSE_BUTTON_TICK_SECONDS, self._place_close_buttons)
@@ -828,6 +916,8 @@ class XsgentApp(App[None]):
         if target is None:
             return
         await target.mount(widget)
+        if self._transcript_expanded and isinstance(widget, (SystemLine, ToolResultBlock)):
+            widget.set_transcript_expanded(True)
         if not force and target is self._view.scroll and not _following(target):
             bar = self.query_one(JumpToLatest)
             bar.show(visible=True, unseen=bar.unseen + 1)
@@ -842,7 +932,8 @@ class XsgentApp(App[None]):
             return
         if isinstance(target, TranscriptScroll):
             target.following = True
-        self.query_one(JumpToLatest).show(visible=False, unseen=0)
+        with contextlib.suppress(NoMatches):  # 退出时定时器可能还在同步外部改动，界面已拆掉
+            self.query_one(JumpToLatest).show(visible=False, unseen=0)
         target.scroll_end(animate=False)
         self.call_after_refresh(target.scroll_end, animate=False)
 
@@ -867,30 +958,27 @@ class XsgentApp(App[None]):
         session = self._session
         title = session.title or "新会话"
         model = session.model or self._settings.model
-        perm_glyph, perm_style = permission_badge(session.permission)
-
+        # 权限档位在下面的提示行（带切换键），这里不重复；窄屏从末尾截断，重要的放前面
         status = Text(no_wrap=True, overflow="ellipsis")
-        status.append(f"✦ xSgent v{__version__} ", style="bold #d97757")
-        status.append("· ", style="dim")
-        status.append(f"{title} ", style="bold")
-        status.append("· ", style="dim")
-        status.append(f"{model_display(self._settings, model)} ", style="#6cb6ff")
-        status.append("· ", style="dim")
-        status.append(f"{perm_glyph} {session.permission.describe()} ", style=perm_style)
+        status.append(title, style="bold")
+        status.append("  ")
+        status.append(model_display(self._settings, model), style="#6cb6ff")
         remote = workspace_for(self._root)
         if remote is not None:
-            status.append(f"· ⇄ {remote.target.destination} ", style="bold #6cb6ff")
+            status.append(f"  ⇄ {remote.target.destination}", style="bold #6cb6ff")
         status.append(
-            f"· 用量 {format_count(session.usage.total_tokens)} "
-            f"· {shorten_path(self._root, max_chars=24)} "
-            f"· 沙箱 {_sandbox_backend_text(self._provider)}",
+            f"  {shorten_path(self._root, max_chars=24)}"
+            f" · {format_count(session.usage.total_tokens)} tokens"
+            f" · 沙箱 {_sandbox_backend_text(self._provider)} · xSgent v{__version__}",
             style="dim",
         )
         background = sum(
             1 for view in self._views.values() if view.running and view is not self._view
         )
         if background:
-            status.append(f" · ⟳ 后台任务 {background}", style="bold #6cb6ff")
+            running = Text(f"⟳ 后台任务 {background}  ", style="bold #e5a93c")
+            running.no_wrap, running.overflow = True, "ellipsis"
+            status = running.append_text(status)
         with contextlib.suppress(NoMatches):
             self.query_one("#status", Static).update(status)
         with contextlib.suppress(NoMatches):
@@ -1242,13 +1330,15 @@ class XsgentApp(App[None]):
             title = f"{self.key_label('panel.sessions')} 会话"
             pane.border_title = Text(f"{title} · 归档" if self._show_archived else title)
             archive_view = self.query_one("#archive-view", Static)
-            archive_view.update("[t看活动]" if self._show_archived else "[t看归档]")
+            archive_view.update(
+                key_button("t", "看活动" if self._show_archived else "看归档")
+            )
             archive_view.set_class(self._show_archived, "active")
             self.query_one("#session-sort", Static).update(
-                "[o按时间]" if self._session_sort == "time" else "[o按工作区]"
+                key_button("o", "按时间" if self._session_sort == "time" else "按工作区")
             )
             self.query_one("#archive-action", Static).update(
-                "[a恢复]" if self._show_archived else "[a归档]"
+                key_button("a", "恢复" if self._show_archived else "归档")
             )
 
     def _renamed(self, session: Session, old_title: str | None, changed: bool | None) -> None:
@@ -1266,6 +1356,14 @@ class XsgentApp(App[None]):
             elif view in ("sessions", "chat", "files", "git", "agents", "terminal"):
                 self.action_explore(view)
 
+    @on(events.Click, "#help-button")
+    def help_clicked(self) -> None:
+        self.action_show_help()
+
+    @on(events.Click, "#theme-button")
+    def theme_clicked(self) -> None:
+        self.action_pick_theme()
+
     def on_click(self, event: events.Click) -> None:
         """点击面板任意位置时跳转到该面板并聚焦。"""
         if self._message_menu_click(event):
@@ -1276,6 +1374,7 @@ class XsgentApp(App[None]):
             or event.widget.has_class("session-button")
             or event.widget.has_class("transfer-button")
             or event.widget.has_class("panel-toggle")
+            or event.widget.has_class("topbar-action")
         ):
             return
         view_names = {
@@ -1467,7 +1566,7 @@ class XsgentApp(App[None]):
 
     def _place_close_buttons(self) -> None:
         """把每个 ✕ 放到对应面板边框的右上角；面板隐藏或被别的面板最大化时隐藏。"""
-        if not self._panels:
+        if not self._panels or not self.screen_stack:
             return
         maximized = self.screen_stack[0].maximized  # 弹窗打开时也按主界面判断
         for button in self.query(PanelCloseButton):
@@ -1502,8 +1601,27 @@ class XsgentApp(App[None]):
             node = node.parent
         return None
 
+    def action_toggle_expand(self) -> None:
+        """Ctrl+O：像 Claude Code 那样展开/收起当前对话里的全部折叠输出。"""
+        if isinstance(self.screen, ModalScreen):
+            return
+        scroll = self._view.scroll
+        if scroll is None:
+            return
+        widgets: list[ToolResultBlock | SystemLine] = [
+            *scroll.query(ToolResultBlock),
+            *scroll.query(SystemLine),
+        ]
+        expandable = [widget for widget in widgets if widget.expandable]
+        if not expandable:
+            return
+        expand = not all(widget.is_expanded for widget in expandable)
+        self._transcript_expanded = expand
+        for widget in expandable:
+            widget.set_transcript_expanded(expand)
+
     def action_toggle_maximize(self) -> None:
-        """Ctrl+O：把焦点所在的面板铺满主区域，再按一次还原。"""
+        """F8：把焦点所在的面板铺满主区域，再按一次还原。"""
         if isinstance(self.screen, ModalScreen) or not self._panels:
             return
         if self.screen.maximized is not None:
@@ -1614,10 +1732,11 @@ class XsgentApp(App[None]):
             current = row.id == self._session.id
             view = self._views.get(row.id)
             title = (view.session.title if view is not None else row.title) or row.id[-8:]
-            label = Text("● " if current else "  ", style="bold cyan" if current else "")
+            label = Text()
+            label.append("● " if current else "  ", style="bold #d97757")
             if host:
                 label.append("[remote] ", style="bold #6cb6ff")
-            label.append(title)
+            label.append(title, style="bold" if current else "")
             badge = view.badge() if view is not None else None
             if badge is not None:
                 label.append(f"  {badge[0]}", style=badge[1])
@@ -2250,11 +2369,15 @@ class XsgentApp(App[None]):
         if change is not None:
             await self._apply_external(view, change)
         renderer.user(question)
+        with contextlib.suppress(NoMatches):
+            self.query_one(WelcomeBanner).started = view.session.id
+        self.refresh_status()  # 开始对话：顶部状态卡收成一行
         try:
             registry = workspace_registry(
                 view.root,
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider_for(view.root),
+                web_search=self._settings.web_search,
             )
             await _run_agent_turn(
                 self._settings,
@@ -2265,7 +2388,7 @@ class XsgentApp(App[None]):
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
-                **({"swarm_workers": swarm_workers} if swarm_workers else {}),
+                **_swarm_kwargs(swarm_workers),
             )
         except LLMError as exc:
             view.state = "failed"

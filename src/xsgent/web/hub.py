@@ -21,7 +21,7 @@ from xsgent import __version__, model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
-from xsgent.agent.permissions import SandboxMode, confines_to_workspace
+from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider
 from xsgent.agent.session import (
     ExternalChange,
@@ -39,6 +39,7 @@ from xsgent.cli import (
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
+    _swarm_kwargs,
     remote_status_text,
     skill_command,
     swarm_command,
@@ -140,6 +141,7 @@ class View:
     task: asyncio.Task[None] | None = None
     queue: deque[str] = field(default_factory=deque)
     interjections: deque[str] = field(default_factory=deque)
+    permission_note: str = ""  # 回合中途切换了权限，下一次模型请求前告诉模型
     approvals: list[PendingApproval] = field(default_factory=list)
     state: str = "idle"  # idle / running / done / failed / cancelled
     unread: bool = False
@@ -641,7 +643,9 @@ class Hub:
                 "Web 服务在后台运行，直接关闭网页即可；停止服务请到启动它的终端按 Ctrl+C。"
             )
             return {}
-        if view.running and not text.startswith("/") and view.asked:
+        if view.running and command == "/permission" and argument in PRESETS:
+            self._switch_permission(view, argument)  # 排队的话整个回合仍按旧权限跑
+        elif view.running and not text.startswith("/") and view.asked:
             view.interjections.append(text)
             view.renderer.aside(f"插话（下一次模型请求前送达）：{text}")
         elif view.running:
@@ -692,6 +696,7 @@ class Hub:
             if view.state != "cancelled":  # 没来得及送达的插话作为下一条输入
                 view.queue.extendleft(reversed(view.interjections))
             view.interjections.clear()
+        view.permission_note = ""  # 下一回合的系统提示词自带新权限
         view.last_active = time.monotonic()
         view.synced_size = view.file_size()
         _log.info("任务结束 session=%s 状态=%s", view.session.id, view.state)
@@ -726,6 +731,9 @@ class Hub:
     def _take_interjections(self, view: View) -> list[str]:
         items = list(view.interjections)
         view.interjections.clear()
+        if view.permission_note:
+            items.insert(0, view.permission_note)
+            view.permission_note = ""
         return items
 
     async def _execute_turn(
@@ -742,6 +750,7 @@ class Hub:
                 view.root,
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider_for(view.root),
+                web_search=self.settings.web_search,
             )
             await _run_agent_turn(
                 self.settings,
@@ -752,7 +761,7 @@ class Hub:
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
-                **({"swarm_workers": swarm_workers} if swarm_workers else {}),
+                **_swarm_kwargs(swarm_workers),
             )
         except (LLMError, AgentError) as exc:
             view.state = "failed"
@@ -826,10 +835,18 @@ class Hub:
         """与 Shift+Tab 相同：只在两档安全预设之间切换，不会切入 danger-full-access。"""
         del client
         view = self._view(args)
-        if view.running:
-            raise HubError("回合运行中不能切换权限")
         writable = view.session.permission.preset_name == "workspace-write"
-        view.session.set_permission("read-only" if writable else "workspace-write")
+        self._switch_permission(view, "read-only" if writable else "workspace-write")
+
+    def _switch_permission(self, view: View, preset: str) -> None:
+        """立即切换权限；回合运行中也生效：每次工具调用都现读会话权限。"""
+        if view.session.set_permission(preset) and view.running:
+            label = view.session.permission.describe()
+            view.renderer.aside(f"权限已切换为：{label}（从下一次工具调用起生效）")
+            view.permission_note = (
+                f"我已把本会话权限切换为 {preset}，立即生效；"
+                "系统提示词里关于沙箱与审批模式的说明以此为准。"
+            )
         self._synced(view.session)
 
     async def op_complete(self, client: Client, args: dict[str, Any]) -> list[dict[str, str]]:

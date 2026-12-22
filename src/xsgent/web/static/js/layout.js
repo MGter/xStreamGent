@@ -1,7 +1,7 @@
 // 面板布局：一棵分割树。叶子是面板实例，分割节点把子节点横排（row）或竖排（column）并记住各自比例。
 // 面板可以随意增删；拖标题栏把它停靠到另一个面板的上下左右，拖到正中间则互换位置；拖分隔条改大小。
 // 同一种面板可以开多个（对话、终端），几个对话面板也可以看同一个会话。整棵树存在 localStorage。
-import { h, store } from "./util.js";
+import { h, iconButton, store } from "./util.js";
 
 const MIN_FRACTION = 0.06;
 const MIN_PIXELS = 90;
@@ -16,15 +16,17 @@ export class Layout {
   #types;
   #onActivate;
   #onChange;
+  #onEmpty;
   #frames = new Map(); // 面板 id → 外框元素（换布局时复用，面板里的状态不丢）
   #dragging = null;
   #next = 1;
 
-  constructor(host, { types, onActivate = () => {}, onChange = () => {}, key = "layout2" }) {
+  constructor(host, { types, onActivate = () => {}, onChange = () => {}, onEmpty = () => {}, key = "layout2" }) {
     this.#host = host;
     this.#types = types;
     this.#onActivate = onActivate;
     this.#onChange = onChange;
+    this.#onEmpty = onEmpty;
     this.key = key;
     this.panes = new Map(); // id → {id, type, opts, instance}
     this.root = null;
@@ -104,7 +106,7 @@ export class Layout {
     this.#detach(id);
     this.#destroy(id);
     if (this.maximized === id) this.maximized = null;
-    if (this.active === id) this.active = this.panes.keys().next().value ?? null;
+    if (this.active === id) this.active = this.ofType("chat")[0]?.id ?? this.panes.keys().next().value ?? null;
     this.render();
     if (this.active) this.focus(this.active);
   }
@@ -252,10 +254,15 @@ export class Layout {
     const solo = this.maximized ?? (this.solo ? this.active : null);
     const tree = solo && this.panes.has(solo) ? { pane: solo } : this.root;
     // 先把面板从旧位置摘下来，避免重新挂载时被浏览器多次重排
-    this.#host.replaceChildren(tree ? this.#build(tree) : h("p.dim.empty-layout", {}, "没有打开的面板：点上方按钮添加"));
+    this.#host.replaceChildren(tree ? this.#build(tree) : this.#empty());
     for (const [id, frame] of this.#frames) frame.classList.toggle("active", id === this.active);
     this.save();
     this.#onChange();
+  }
+
+  #empty() {
+    return h("div.empty-layout", {}, h("p.dim", {}, "没有打开的面板"),
+      h("button.primary", { type: "button", onclick: () => this.#onEmpty() }, "打开对话"));
   }
 
   /** 面板标题或按钮变了：只重画它的标题栏。 */
@@ -297,16 +304,16 @@ export class Layout {
 
   #head(pane) {
     const type = this.#types[pane.type];
-    const button = (label, title, onclick) => h("button", { type: "button", title, ariaLabel: title, onclick: (event) => { event.stopPropagation(); onclick(); } }, label);
+    const button = (name, label, onclick) => iconButton(name, label, (event) => { event.stopPropagation(); onclick(); });
     const many = this.panes.size > 1;
     const head = h("div.pane-head", { draggable: many && !this.solo, title: many ? "拖动标题栏移动面板" : "" },
       h("span.pane-title", {}, pane.instance.title?.() || type.label),
       ...(pane.instance.tools?.() ?? []),
       h("span.spacer"),
-      this.solo && many ? button("⇆", "切换到下一个面板", () => this.#cycle()) : null,
-      type.single ? null : button("⧉", type.duplicateHint ?? "复制此面板", () => this.add(pane.type, pane.instance.serialize?.() ?? pane.opts, { near: pane.id })),
-      many && !this.solo ? button(this.maximized === pane.id ? "❐" : "⤢", this.maximized === pane.id ? "还原" : "最大化", () => this.toggleMaximize(pane.id)) : null,
-      button("✕", "关闭此面板", () => this.remove(pane.id)));
+      this.solo && many ? button("swap", "切换到下一个面板", () => this.#cycle()) : null,
+      type.single ? null : button("copy", type.duplicateHint ?? "复制此面板", () => this.add(pane.type, pane.instance.serialize?.() ?? pane.opts, { near: pane.id })),
+      many && !this.solo ? button(this.maximized === pane.id ? "restore" : "maximize", this.maximized === pane.id ? "还原" : "最大化", () => this.toggleMaximize(pane.id)) : null,
+      button("close", "关闭此面板", () => this.remove(pane.id)));
     head.addEventListener("dragstart", (event) => {
       this.#dragging = pane.id;
       event.dataTransfer.effectAllowed = "move";
@@ -367,7 +374,7 @@ export class Layout {
   }
 
   #gutter(node, index, box) {
-    const gutter = h("div.gutter.dir-" + node.dir);
+    const gutter = h("div.splitter.dir-" + node.dir);
     gutter.addEventListener("pointerdown", (event) => {
       event.preventDefault();
       gutter.setPointerCapture(event.pointerId);
@@ -377,7 +384,7 @@ export class Layout {
       const pair = node.sizes[index] + node.sizes[index + 1];
       const before = node.sizes.slice(0, index).reduce((sum, size) => sum + size, 0);
       const minimum = Math.max(MIN_FRACTION, MIN_PIXELS / total);
-      const parts = [...box.children].filter((child) => !child.classList.contains("gutter"));
+      const parts = [...box.children].filter((child) => !child.classList.contains("splitter"));
       gutter.onpointermove = (move) => {
         const at = ((horizontal ? move.clientX - rect.left : move.clientY - rect.top) / total) - before;
         const first = Math.min(Math.max(at, minimum), pair - minimum);

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 from xsgent.llm import ToolCall
-from xsgent.tui.formatting import CHANGE_VIEW_LINES, change_view, opens_by_default
+from xsgent.tui.formatting import CHANGE_VIEW_LINES, call_brief, change_view, opens_by_default
 
 
 def _call(name: str, **args: str) -> ToolCall:
@@ -33,6 +33,9 @@ def test_new_file_shows_content_as_additions() -> None:
     assert change is not None and change.new_file and change.truncated
     assert change.added == CHANGE_VIEW_LINES + 5
     assert change.lines[2] == "+行0"
+    assert change.hidden_lines == 5
+    assert len(change.full_lines) == len(change.lines) + 5
+    assert change.full_lines[-1] == "+行124"
 
 
 def test_no_change_view_for_errors_other_tools_or_unchanged_files() -> None:
@@ -49,3 +52,18 @@ def test_thinking_opens_by_default_but_long_prompts_stay_folded() -> None:
     assert opens_by_default("命令输出\n一\n二")
     assert not opens_by_default("命令输出\n" + long_text)
     assert not opens_by_default("系统提示词；点击展开\n短")
+
+
+def test_call_brief_puts_the_main_argument_first() -> None:
+    """工具行显示可读参数：主参数直接写值，其余写成 键=值，正文类参数不显示。"""
+
+    def brief(arguments: str) -> str:
+        return call_brief(ToolCall("c", "tool", arguments), max_chars=40)
+
+    assert brief('{"command": "uv run\\n pytest -q"}') == "uv run pytest -q"
+    assert brief('{"path": "src", "pattern": "a b"}') == "a b path=src"
+    assert brief('{"path": "a.py", "old_string": "x", "new_string": "y"}') == "a.py"
+    assert brief('{"path": "a.py", "limit": 20}') == "a.py limit=20"
+    assert brief("{}") == ""
+    assert brief("不是 JSON") == "不是 JSON"
+    assert len(brief('{"command": "' + "x" * 90 + '"}')) == 40

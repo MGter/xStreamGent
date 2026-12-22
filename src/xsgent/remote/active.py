@@ -14,6 +14,7 @@ from xsgent.agent.tools import ToolRegistry, build_default_registry
 
 if TYPE_CHECKING:
     from xsgent.agent.session import Session
+    from xsgent.config import WebSearchConfig
     from xsgent.remote.client import RemoteWorkspace
 
 _active: RemoteWorkspace | None = None
@@ -75,11 +76,20 @@ def workspace_provider() -> SandboxProvider | None:
 
 
 def workspace_registry(
-    root: Path, *, confine_to_root: bool = True, provider: SandboxProvider | None = None
+    root: Path,
+    *,
+    confine_to_root: bool = True,
+    provider: SandboxProvider | None = None,
+    web_search: WebSearchConfig | None = None,
 ) -> ToolRegistry:
     workspace = workspace_for(root)
     if workspace is not None:
+        from xsgent.agent.web_search import register_web_search_tool
         from xsgent.remote.registry import build_remote_registry
 
-        return build_remote_registry(workspace, confine_to_root=confine_to_root)
-    return build_default_registry(root, confine_to_root=confine_to_root, provider=provider)
+        registry = build_remote_registry(workspace, confine_to_root=confine_to_root)
+        register_web_search_tool(registry, web_search)
+        return registry
+    return build_default_registry(
+        root, confine_to_root=confine_to_root, provider=provider, web_search=web_search
+    )

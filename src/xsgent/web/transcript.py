@@ -10,11 +10,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from xsgent.agent.approval import format_tool_call
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import StatusPhase, StatusTracker, format_elapsed, phase_label
 from xsgent.tui.formatting import (
+    call_brief,
     change_view,
     looks_like_diff,
     opens_by_default,
@@ -49,17 +49,22 @@ class Item:
             status="error" if result.startswith("错误：") else "success",
             summary=first[0] if first else "（空输出）",
             elapsed=format_elapsed(elapsed, precise=True) if elapsed and elapsed >= 0.05 else "",
+            hiddenLines=max(0, len(result.splitlines()) - 1),
         )
         change = change_view(self.call, result)
         if change is not None:  # 改文件：增删随条目一起下发，浏览器默认展开
-            self.data["change"] = {
+            change_data: dict[str, Any] = {
                 "path": change.path,
                 "newFile": change.new_file,
                 "added": change.added,
                 "removed": change.removed,
                 "lines": list(change.lines),
                 "truncated": change.truncated,
+                "hiddenLines": change.hidden_lines,
             }
+            if change.hidden_lines > 0:
+                change_data["fullLines"] = list(change.full_lines)
+            self.data["change"] = change_data
 
     def details(self) -> dict[str, Any]:
         """展开工具行时才取的完整内容：参数、结果以及怎么显示它。"""
@@ -88,7 +93,7 @@ def tool_item(item_id: str, call: ToolCall | None, *, status: str) -> Item:
     name = call.name if call is not None else "工具结果"
     args = ""
     if call is not None:
-        args = " ".join(format_tool_call(call).removeprefix(name).split())[:160]
+        args = call_brief(call)
     return Item(item_id, "tool", {"name": name, "args": args, "status": status}, call=call)
 
 

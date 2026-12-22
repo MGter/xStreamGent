@@ -433,11 +433,14 @@ def _log_label(graph: str, sha: str | None, refs: str, subject: str) -> Text:
     label = Text(graph, style="magenta")
     if sha is None:
         return label
-    label.append(sha, style="yellow")
+    label.append(sha, style="#d29922")
     if refs:
-        label.append(f" ({refs})", style="bold green")
+        label.append(f" ({refs})", style="bold #3fb950")
     label.append(f" {subject}")
     return label
+
+
+_STATUS_COLORS = {"D": "#f85149", "M": "#d29922", "A": "#3fb950", "?": "#6cb6ff"}
 
 
 class _EntryList(OptionList):
@@ -453,9 +456,13 @@ class _EntryList(OptionList):
 
 class Explorer(Vertical):
     DEFAULT_CSS = """
-    Explorer { display: none; width: 1fr; height: 1fr; border: round $panel; }
+    Explorer { display: none; width: 1fr; height: 1fr; border: round $panel;
+        border-title-color: $text-muted; border-subtitle-color: $text-muted; }
     Explorer:focus-within { border: round $primary; }
-    Explorer > OptionList { height: 1fr; border: none; padding: 0; scrollbar-size-vertical: 1; }
+    Explorer > OptionList {
+        height: 1fr; border: none; padding: 0; background: $background;
+        scrollbar-size-vertical: 1;
+    }
     Explorer > #file-preview { display: none; height: 1fr; padding: 0 1; }
     Explorer > #transfer-bar {
         display: none; height: 1; background: $surface; align: right middle;
@@ -621,9 +628,9 @@ class Explorer(Vertical):
                 status = self.changes.get(path, "")
                 label = Text(
                     f"{status} " if status else "",
-                    style={"D": "red", "M": "yellow", "A": "green", "?": "cyan"}.get(status, ""),
+                    style=_STATUS_COLORS.get(status, ""),
                 )
-                label.append(name, style="bold cyan" if directory else "")
+                label.append(name, style="bold #6cb6ff" if directory else "")
                 self.options.add_option(label)
             if self.items:
                 self.options.highlighted = min(

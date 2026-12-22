@@ -52,6 +52,7 @@ from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
 from xsgent.agent.stats import stats_for  # /stats 效率统计
+from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
 from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
     SUBAGENT_SYSTEM_NOTE,
     SUBAGENT_TOOL_NAME,
@@ -75,10 +76,13 @@ from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数�
     DEFAULT_COMPACT_KEEP_TOKENS,
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_MAX_PARALLEL_TOOLS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
     DEFAULT_MAX_TURNS,
+    DEFAULT_STRUCTURED_MAX_ATTEMPTS,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
 )
+from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
 from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
     AssistantTurn,
@@ -430,6 +434,9 @@ class Agent:
         max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH,  # 子代理最大嵌套深度
         max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS,  # 同时活跃子代理上限
         subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,  # 单次子代理超时
+        max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
+        output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
+        structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
         subagent_manager: SubagentManager | None = None,  # 树内共享的容量池（子代理继承）
         agent_label: str = "main",  # 审批等事件里的执行者来源标签
         model: str | None = None,  # 当前执行者使用的模型名（用于子代理继承/切换）
@@ -474,6 +481,13 @@ class Agent:
         )
         self._agent_label = agent_label
         self._model = model
+        if max_parallel_tools < 1:
+            raise ValueError("max_parallel_tools 必须是正整数")
+        if structured_max_attempts < 1:
+            raise ValueError("structured_max_attempts 必须是正整数")
+        self._max_parallel_tools = max_parallel_tools
+        self._output_schema = dict(output_schema) if output_schema is not None else None
+        self._structured_max_attempts = structured_max_attempts
         self._extra_prompt_notes = tuple(extra_prompt_notes)
         self._take_interjections = take_interjections
         self._checkpoints = checkpoints
@@ -795,6 +809,13 @@ class Agent:
         )
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
+        if self._output_schema is not None:
+            system_prompt += (
+                "\n\n# Structured output\n"
+                "When you give the final answer (no tool calls), return only a JSON value "
+                "matching this JSON Schema:\n"
+                + json.dumps(self._output_schema, ensure_ascii=False)
+            )
 
         tools: list[ChatCompletionToolParam] = self._registry.schemas(  # 工具描述，发给模型
             include_escalation=(session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS)
@@ -806,6 +827,7 @@ class Agent:
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
+        structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
         repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
 
         self._approval.begin_turn()  # 本轮内才允许发起审批
@@ -888,7 +910,22 @@ class Agent:
                 session.append_message(assistant_message(turn))
 
                 if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
-                    return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
+                    if self._output_schema is None:
+                        return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
+                    structured_attempts += 1
+                    _, errors = parse_structured_text(turn.content, self._output_schema)
+                    if not errors:
+                        return turn.content, tool_call_count
+                    if structured_attempts >= self._structured_max_attempts:
+                        raise AgentError(
+                            f"结构化输出在 {structured_attempts} 次尝试后仍不合法：{errors[0]}"
+                        )
+                    self._on_notice(
+                        f"结构化输出校验失败（第 {structured_attempts} 次）："
+                        f"{errors[0]}，让模型修正。"
+                    )
+                    session.append_message({"role": "user", "content": repair_message(errors)})
+                    continue
 
                 calls = turn.tool_calls
                 tool_call_count += len(calls)
@@ -1079,6 +1116,7 @@ class Agent:
         stuck_from = next(
             (index for index, count in enumerate(counts) if count >= REPEAT_STOP_AT), len(calls)
         )
+        semaphore = asyncio.Semaphore(self._max_parallel_tools)
 
         async def run_one(index: int) -> str:
             call = calls[index]
@@ -1090,7 +1128,24 @@ class Agent:
                     "xsgent 停止了本回合。"
                 )
             else:
-                result = await self._execute_tool(call, session)  # 审批 + 执行
+                async with semaphore:  # 限流：同时执行的工具不超过 max_parallel_tools
+                    try:
+                        result = await self._execute_tool(call, session)  # 审批 + 执行
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # 单点失败不拖垮同批其他工具
+                        kind = classify_error(exc)
+                        _log.warning(
+                            "工具 %s 执行异常（%s）：%s",
+                            call.name,
+                            kind.value,
+                            exc,
+                            exc_info=True,
+                        )
+                        result = (
+                            f"错误：工具 {call.name} 执行异常（{kind.value}）："
+                            f"{type(exc).__name__}: {exc}"
+                        )
                 if counts[index] >= REPEAT_WARN_AT:
                     result += RepeatGuard.warning(call, counts[index])
             self._on_tool_result(call, result)  # 展示结果

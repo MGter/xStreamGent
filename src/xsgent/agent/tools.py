@@ -48,6 +48,7 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
     # ChatCompletionToolParam 是 OpenAI SDK 里 tools 参数每一项的类型
     from openai.types.chat import ChatCompletionToolParam
 
+    from xsgent.config import WebSearchConfig
     from xsgent.remote.client import RemoteWorkspace
 
 # 工具输出最多保留多少字符；超过就截断，避免上下文被撑爆
@@ -898,6 +899,7 @@ def build_default_registry(
     *,
     confine_to_root: bool = True,
     provider: SandboxProvider | None = None,
+    web_search: WebSearchConfig | None = None,
 ) -> ToolRegistry:
     """创建带内置工具（读/写/编辑/命令/搜索）的注册表。
 
@@ -990,4 +992,8 @@ def build_default_registry(
     register_result_tools(registry)
     register_background_tools(registry)
     register_lsp_tools(registry)  # 只有 PATH 里有 clangd 时才注册
+    if web_search is not None:
+        from xsgent.agent.web_search import register_web_search_tool
+
+        register_web_search_tool(registry, web_search)
     return registry

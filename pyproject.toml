@@ -19,8 +19,14 @@ dependencies = [
 
 [project.scripts]
 xsgent = "xsgent.cli:main"
+xsgent-service = "xsgent.service.api:main"
 
 [project.optional-dependencies]
+service = [
+    "fastapi>=0.115",
+    "redis>=5.0",
+    "aiomysql>=0.2",
+]
 cpp = [
     "tree-sitter>=0.25",
     "tree-sitter-c>=0.24",
@@ -42,6 +48,7 @@ langs = [
 
 [dependency-groups]
 dev = [
+    "fastapi>=0.115",
     "httpx2>=2.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",

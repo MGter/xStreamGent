@@ -305,8 +305,6 @@ async def test_interrupt_and_queue(site: Site, monkeypatch: pytest.MonkeyPatch) 
         await browser.call("input", session=session, text="慢任务")
         await browser.call("input", session=session, text="/help")
         assert site.hub.views[session].queue
-        locked = await browser.reply("permission.cycle", session=session)
-        assert "运行中" in locked["error"]
         await browser.call("interrupt", session=session)
         meta = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
         assert meta["meta"]["state"] == "cancelled" and meta["meta"]["queued"] == 0
@@ -320,6 +318,29 @@ async def test_interrupt_and_queue(site: Site, monkeypatch: pytest.MonkeyPatch) 
         gate.set()
         await browser.call("input", session=session, text="再来")
         assert (await browser.finished())["state"] == "done"
+
+
+async def test_permission_switch_applies_during_a_running_turn(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行中切换权限立即生效并告知模型，不排队到回合结束；告知内容不会变成新的提问。"""
+    gate = asyncio.Event()
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(gate=gate))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="慢任务")
+        await browser.call("input", session=session, text="/permission danger-full-access")
+        view = site.hub.views[session]
+        assert view.running and not view.queue
+        assert view.session.permission.preset_name == "danger-full-access"
+        notes = site.hub._take_interjections(view)
+        assert len(notes) == 1 and "danger-full-access" in notes[0]
+        assert site.hub._take_interjections(view) == []  # 只告诉模型一次
+        await browser.call("permission.cycle", session=session)  # 快捷键同样立即生效
+        assert view.session.permission.preset_name == "workspace-write"
+        gate.set()
+        await browser.finished()
+        assert not view.queue and not view.permission_note
 
 
 async def test_interjection_does_not_split_the_answer(site: Site) -> None:

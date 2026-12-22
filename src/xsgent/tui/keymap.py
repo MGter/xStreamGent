@@ -34,7 +34,14 @@ ACTIONS: tuple[KeyAction, ...] = (
     KeyAction(
         "panel.terminal", "explore('terminal')", "终端", "f7", "定位终端（SSH）面板；再按一次开关"
     ),
-    KeyAction("maximize", "toggle_maximize", "最大化", "ctrl+o", "最大化当前面板；再按一次还原"),
+    KeyAction(
+        "expand",
+        "toggle_expand",
+        "展开输出",
+        "ctrl+o",
+        "展开或收起当前对话里的工具结果与长提示",
+    ),
+    KeyAction("maximize", "toggle_maximize", "最大化", "f8", "最大化当前面板；再按一次还原"),
     KeyAction(
         "permission",
         "cycle_permission",
@@ -42,6 +49,7 @@ ACTIONS: tuple[KeyAction, ...] = (
         "shift+tab",
         "read-only ⇄ workspace-write",
     ),
+    KeyAction("theme", "pick_theme", "配色", "alt+t", "选择配色（TUI）；Web 切换深浅"),
     KeyAction("help", "show_help", "快捷键速查", "f12", "打开或关闭本速查面板"),
 )
 ACTION_IDS = frozenset(action.id for action in ACTIONS)

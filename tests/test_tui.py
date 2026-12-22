@@ -13,10 +13,12 @@ from typing import Any, cast
 
 from pydantic import SecretStr
 from rich.console import Console, Group
+from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
 from rich.text import Text
 from textual import events
+from textual.color import Color
 from textual.widgets import Button, Input, OptionList, Static, TabbedContent
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
@@ -33,6 +35,7 @@ from xsgent.tui.preferences import (
     WorkspaceState,
     last_session,
     load_collapsed_workspaces,
+    load_theme,
     load_tui_settings,
 )
 from xsgent.tui.screens import (
@@ -42,8 +45,9 @@ from xsgent.tui.screens import (
     RenameScreen,
     SettingsScreen,
     SubagentDetailScreen,
+    ThemeScreen,
 )
-from xsgent.tui.theme import XSGENT_DARK_THEME
+from xsgent.tui.theme import THEMES, XSGENT_DARK_THEME, ThemePalette
 from xsgent.tui.widgets import (
     WORKSPACE_OPTION_PREFIX,
     ActivityBar,
@@ -467,7 +471,7 @@ async def test_session_controls_new_archive_restore_sort_and_workspace(
         await pilot.click("#archive-view")
         await wait_for(lambda: app._show_archived)  # pyright: ignore[reportPrivateUsage]
         await wait_for(lambda: any(opt.id == new_id for opt in listing.options if opt.id))
-        assert str(cast(Static, app.query_one("#archive-view")).content) == "[t看活动]"
+        assert _plain(app.query_one("#archive-view", Static)).split() == ["t", "看活动"]
         listing.highlighted = listing.get_option_index(new_id)
         await pilot.click("#archive-action")
         await wait_for(lambda: not store.load(new_id).archived)
@@ -481,7 +485,7 @@ async def test_session_controls_new_archive_restore_sort_and_workspace(
         await wait_for(lambda: not app._show_archived)  # pyright: ignore[reportPrivateUsage]
         await pilot.click("#session-sort")
         await wait_for(lambda: app._session_sort == "workspace")  # pyright: ignore[reportPrivateUsage]
-        assert str(cast(Static, app.query_one("#session-sort")).content) == "[o按工作区]"
+        assert _plain(app.query_one("#session-sort", Static)).split() == ["o", "按工作区"]
         first_header = listing.get_option_at_index(0).id or ""
         assert first_header.startswith(WORKSPACE_OPTION_PREFIX)
         first_cwd = first_header.removeprefix(WORKSPACE_OPTION_PREFIX)
@@ -551,13 +555,13 @@ async def test_panel_order_chat_toggle_and_bottom_info(monkeypatch: Any, tmp_pat
         ]
         labels = ["".join(_plain(cast(Static, widget)).split()) for widget in toggles]
         assert labels == [
-            "[F1会话]",
-            "[F2对话]",
-            "[F3目录]",
-            "[F4Git]",
-            "[F5子代理]",
-            "[F6设置]",
-            "[F7终端]",
+            "F1会话",
+            "F2对话",
+            "F3目录",
+            "F4Git",
+            "F5子代理",
+            "F6设置",
+            "F7终端",
         ]
         chat = app.query_one("#chat")
         assert chat.display and chat.border_title == "F2 对话"
@@ -737,6 +741,92 @@ def test_dark_theme_is_brighter_and_readable() -> None:
     assert brightness(panel) >= 0.19
     assert brightness(surface) > brightness(background)
     assert brightness(foreground) - brightness(panel) >= 0.6
+
+
+def test_every_theme_is_readable_and_dark_ones_are_black() -> None:
+    """每套配色的文字色对底色都达到 WCAG AA（4.5:1）；深色一律纯黑底。"""
+
+    def luminance(value: str) -> float:
+        parts = [channel / 255 for channel in Color.parse(value).rgb]
+        red, green, blue = (
+            part / 12.92 if part <= 0.04045 else ((part + 0.055) / 1.055) ** 2.4 for part in parts
+        )
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+    def ratio(one: str, two: str) -> float:
+        low, high = sorted((luminance(one), luminance(two)))
+        return (high + 0.05) / (low + 0.05)
+
+    assert len({theme.name for theme in THEMES}) == len(THEMES) >= 15
+    for theme in THEMES:
+        background = theme.background
+        assert background is not None
+        if theme.dark:
+            assert background == "#000000", theme.name
+        for role in ("foreground", "primary", "secondary", "accent", "success", "warning", "error"):
+            value = getattr(theme, role)
+            assert ratio(value, background) >= 4.5, (theme.name, role, ratio(value, background))
+
+
+def test_theme_palette_maps_colors_by_role() -> None:
+    """写死的默认配色按角色换成当前主题的颜色；别的颜色（代码高亮等）保持原样。"""
+    dracula = next(theme for theme in THEMES if theme.name == "dracula")
+    segments = [
+        Segment("ok", Style.parse("bold #3fb950")),
+        Segment("code", Style.parse("#123456")),
+        Segment("plain"),
+    ]
+    mapped = ThemePalette(dracula).apply(segments, Color.parse("#000000"))
+    assert mapped[0].style == Style.parse("bold #50fa7b")
+    assert mapped[1:] == segments[1:]
+
+
+async def test_theme_picker_previews_restores_and_remembers(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """配色选择：移动即预览，Esc 还原且不保存，Enter 选定并在下次启动沿用。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.pause()
+        await pilot.press("alt+t")
+        await pilot.pause()
+        assert isinstance(app.screen, ThemeScreen)
+        assert app.screen.styles.background.a == 0  # 底下的界面可见，才谈得上预览
+        await pilot.press("down", "down")
+        await pilot.pause()
+        assert app.theme == THEMES[2].name
+        await pilot.press("escape")
+        await pilot.pause()
+        assert app.theme == "xsgent-dark" and load_theme() in (None, "xsgent-dark")
+
+        await pilot.click("#theme-button")
+        await pilot.pause()
+        await pilot.press("down", "down", "down", "enter")
+        await pilot.pause()
+        assert app.theme == THEMES[3].name == load_theme()
+    again, _ = _make_app(monkeypatch, tmp_path)
+    assert again.theme == THEMES[3].name
+
+
+async def test_topbar_popups_close_on_second_click(monkeypatch: Any, tmp_path: Path) -> None:
+    """配色与帮助按钮：点一下展开，再点一下（或点弹窗外面）收起；点弹窗里面不关。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.pause()
+        for selector, screen in (("#theme-button", ThemeScreen), ("#help-button", HelpScreen)):
+            region = app.query_one(selector).region
+            for _ in range(2):
+                await pilot.click(selector)
+                await pilot.pause()
+                assert isinstance(app.screen, screen)
+                await pilot.click(offset=region.offset)  # 弹窗盖在按钮上面，按坐标点
+                await pilot.pause()
+                assert not isinstance(app.screen, screen)
+        await pilot.click("#help-button")
+        await pilot.pause()
+        await pilot.click("#help-card")
+        await pilot.pause()
+        assert isinstance(app.screen, HelpScreen)
 
 
 async def test_file_panel_zmodem_transfer_buttons(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1164,8 +1254,7 @@ async def test_slash_permission_updates_status(monkeypatch: Any, tmp_path: Path)
         await pilot.pause()
 
         assert session.permission.sandbox is SandboxMode.READ_ONLY
-        status = _plain(app.query_one("#status", Static))
-        assert session.permission.describe() in status
+        assert session.permission.describe() in _plain(app.query_one("#hint", Static))
         lines = [_plain(widget) for widget in app.query(SystemLine)]
         assert any("权限已切换为" in line for line in lines)
 
@@ -1251,9 +1340,9 @@ async def test_tui_diff_result_is_highlighted(monkeypatch: Any, tmp_path: Path) 
         assert '+    return "new"' in rendered
         assert "还有" not in rendered
         styles = {str(span.style) for span in content.spans}
-        assert "green" in styles
-        assert "red" in styles
-        assert "cyan" in styles
+        assert "#3fb950" in styles
+        assert "#f85149" in styles
+        assert "#6cb6ff" in styles
 
 
 async def test_tui_read_file_result_is_syntax_highlighted(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1704,7 +1793,6 @@ async def test_tui_shift_tab_cycles_safe_permissions(monkeypatch: Any, tmp_path:
         await pilot.press("shift+tab")
         await pilot.pause()
         assert session.permission.sandbox is SandboxMode.READ_ONLY
-        assert "read-only" in _plain(app.query_one("#status", Static))
         assert "read-only" in _plain(app.query_one("#hint", Static))
 
         await pilot.press("shift+tab")
@@ -1812,7 +1900,7 @@ async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
         block = next(iter(app.query(ToolResultBlock)))
         collapsed_text = _plain(block)
         assert "row4" not in collapsed_text
-        assert "[点击展开]" in collapsed_text
+        assert "… +4 行 (Ctrl+O 展开)" in collapsed_text
 
         await pilot.click(ToolResultBlock)
         await pilot.pause()
@@ -1824,6 +1912,70 @@ async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
         await pilot.click(ToolResultBlock)
         await pilot.pause()
         assert "row4" not in _plain(block)
+
+
+async def test_tui_ctrl_o_expands_and_collapses_all_outputs(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Ctrl+O 像 Claude Code 一样展开/收起全部折叠输出；长改文件可展开完整内容。"""
+    from xsgent.tui.formatting import CHANGE_VIEW_LINES
+
+    app, _session = _make_app(monkeypatch, tmp_path)
+    content = "\n".join(f"内容{n}" for n in range(CHANGE_VIEW_LINES + 5))
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+        extensions: Any = None,
+        take_interjections: Any = None,
+    ) -> None:
+        run_call = ToolCall(id="c1", name="run_command", arguments='{"command": "seq"}')
+        renderer.tool_call(run_call)
+        renderer.tool_result(run_call, "row1\nrow2\nrow3\nrow4\nrow5")
+        write_call = ToolCall(
+            id="c2",
+            name="write_file",
+            arguments=json.dumps({"path": "big.txt", "content": content}, ensure_ascii=False),
+        )
+        renderer.tool_call(write_call)
+        renderer.tool_result(write_call, "已写入 big.txt（100 字符）")
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "跑一下"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        blocks = list(app.query(ToolResultBlock))
+        assert len(blocks) == 2
+        run_block, write_block = blocks
+        assert "row1" in _plain(run_block) and "row4" not in _plain(run_block)
+        assert "Ctrl+O 展开" in _plain(run_block)
+        write_shown = _plain(write_block)
+        assert "内容0" in write_shown and "内容119" in write_shown
+        assert "内容120" not in write_shown and "还有 5 行（Ctrl+O 展开）" in write_shown
+
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert "row5" in _plain(run_block)
+        full_write = _plain(write_block)
+        assert "内容124" in full_write and "还有 5 行" not in full_write
+
+        await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert "row4" not in _plain(run_block)
+        assert "内容119" not in _plain(write_block)
+        assert "Ctrl+O 展开" in _plain(write_block)
 
 
 async def test_tui_f12_opens_and_closes_help_screen(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1842,29 +1994,29 @@ async def test_tui_f12_opens_and_closes_help_screen(monkeypatch: Any, tmp_path: 
         assert app.query_one("#prompt", PromptInput).has_focus
 
 
-async def test_tui_ctrl_o_maximizes_focused_panel(monkeypatch: Any, tmp_path: Path) -> None:
-    """Ctrl+O 把焦点所在面板铺满主区域，再按还原；切到别的面板时自动还原。"""
+async def test_tui_f8_maximizes_focused_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    """F8 把焦点所在面板铺满主区域，再按还原；切到别的面板时自动还原。"""
     app, _session = _make_app(monkeypatch, tmp_path)
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf8")
 
     async with app.run_test(size=(120, 32)) as pilot:
         await pilot.pause()
         chat = app.query_one("#chat")
-        await pilot.press("ctrl+o")
+        await pilot.press("f8")
         await pilot.pause()
         assert app.screen.maximized is chat
         assert chat.region.width == 120  # 铺满整个宽度
         assert app.query_one("#topbar").region.height == 1  # 顶部栏仍然可见
-        assert "Ctrl+O 还原" in str(cast(Static, app.query_one("#hint")).content)
-        await pilot.press("ctrl+o")
+        assert "F8 还原" in str(cast(Static, app.query_one("#hint")).content)
+        await pilot.press("f8")
         await pilot.pause()
         assert app.screen.maximized is None
-        assert "Ctrl+O 还原" not in str(cast(Static, app.query_one("#hint")).content)
+        assert "F8 还原" not in str(cast(Static, app.query_one("#hint")).content)
 
         panel = app.query_one("#files", Explorer)
         await pilot.press("f3")
         await pilot.pause()
-        await pilot.press("ctrl+o")
+        await pilot.press("f8")
         await pilot.pause()
         assert app.screen.maximized is panel
         panel.options.highlighted = panel.items.index((tmp_path / "a.py", False))
@@ -1883,7 +2035,7 @@ async def test_tui_ctrl_o_maximizes_focused_panel(monkeypatch: Any, tmp_path: Pa
 
         await pilot.press("f12")
         await pilot.pause()
-        await pilot.press("ctrl+o")  # 弹窗上不生效
+        await pilot.press("f8")  # 弹窗上不生效
         await pilot.pause()
         assert isinstance(app.screen, HelpScreen) and app.screen.maximized is None
 
@@ -1910,7 +2062,7 @@ async def test_settings_rebinds_keys(monkeypatch: Any, tmp_path: Path) -> None:
         assert button.capturing and app.screen is screen
         await pilot.press("ctrl+m")  # 终端里等于回车：拒绝
         await pilot.pause()
-        assert button.capturing and button.key == "ctrl+o"
+        assert button.capturing and button.key == "f8"
         await pilot.press("ctrl+g")
         await pilot.pause()
         assert not button.capturing and button.key == "ctrl+g"
@@ -2482,8 +2634,10 @@ async def test_welcome_banner_is_pinned_above_transcript(monkeypatch: Any, tmp_p
         banner = app.query_one(WelcomeBanner)
         assert banner.parent is app.query_one("#chat")
         assert not list(app.query_one("#transcript").query(WelcomeBanner))
+        assert banner.region.height == 1 and first.id in _plain(banner)  # 有对话时收成一行
         await app.new_session()
         await pilot.pause()
+        assert banner.region.height > 1
         assert app.query_one(WelcomeBanner) is banner
         assert app.session.id in _plain(banner)
 

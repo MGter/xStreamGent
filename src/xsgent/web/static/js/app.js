@@ -5,9 +5,9 @@ import { api, callHere, state } from "./api.js";
 import { ChatPane } from "./chat.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
 import { Layout } from "./layout.js";
-import { agentsPanel, filesPanel, gitPanel, initPanels, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, gitPanel, hasUnsavedFile, initPanels, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
-import { $, attempt, h, keyLabel, keyName, store, toast } from "./util.js";
+import { $, attempt, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast } from "./util.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
@@ -18,7 +18,7 @@ let ready = false; // 已经从服务端取到 hello
 
 const chats = () => layout.ofType("chat").map((pane) => pane.instance);
 const terminals = () => layout.ofType("terminal").map((pane) => pane.instance);
-state.titleOf = (id) => chats().find((chat) => chat.session === id)?.meta?.title ?? id?.slice(-8);
+state.titleOf = (id) => chats().find((chat) => chat.session === id)?.meta?.title ?? "新会话";
 
 // ---- 面板类型 -------------------------------------------------------------------
 
@@ -85,6 +85,7 @@ const layout = new Layout($("#main"), {
       applyActive(true);
     }
   },
+  onEmpty: () => targetChat(),
   onChange() {
     drawTopbar();
     for (const terminal of terminals()) terminal.sync();
@@ -98,7 +99,9 @@ narrow.addEventListener("change", () => { layout.solo = narrow.matches; layout.r
 
 /** 新开一个对话面板；session 为空串时打开本目录上次的会话。 */
 function addChat(session = "", options = {}) {
-  const pane = layout.add("chat", { session }, options);
+  // 默认分在当前对话旁边：焦点可能正停在窄窄的会话列表上
+  const near = chats().includes(activeChat) ? activeChat.pane.id : layout.active;
+  const pane = layout.add("chat", { session }, { near, ...options });
   if (ready) pane.instance.open(session);
   return pane.instance;
 }
@@ -112,25 +115,32 @@ function targetChat() {
 
 // ---- 顶栏 -----------------------------------------------------------------------
 
+const PANEL_BUTTONS = [["sessions", "sessions"], ["files", "folder"], ["git", "git"], ["agents", "agents"], ["terminal", "terminal"]];
+
 function drawTopbar() {
   if (!state.hello) return;
-  const items = state.hello.actions.filter(({ id }) => id.startsWith("panel.") || id === "settings" || id === "help");
-  const button = (label, title, onclick, active = false) => h("button" + (active ? ".active" : ""), { type: "button", title, onclick }, label);
-  $("#topbar").replaceChildren(h("b.brand", {}, "✦ xSgent"),
-    ...items.map(({ id, label }) => {
-      const type = id.replace("panel.", "");
-      const active = id.startsWith("panel.") && layout.ofType(type).length > 0;
-      const node = button([h("kbd", {}, keyLabel(state.keys[id])), ` ${label}`], "", () => runAction(id, true), active);
-      if (id.startsWith("panel.")) node.ariaPressed = String(active);
-      return node;
-    }),
-    h("span.sep"),
-    button("＋ 对话", "新开一个对话面板，并新建会话", () => { const chat = addChat(state.meta?.id ?? ""); chat.newSession(); }),
-    button("⧉ 同会话", "再开一个面板看当前会话：两处输入都进同一个会话，输出同步", () => { if (state.meta) addChat(state.meta.id); }),
-    button("＋ 终端", "新开一个终端面板（独立的 shell）", () => layout.add("terminal", {})),
-    button("↺ 布局", "恢复默认布局", resetLayout),
+  const labelled = (id, text) => `${text}（${keyLabel(state.keys[id])}）`;
+  const toggle = ([type, glyph]) => {
+    const id = `panel.${type}`, active = layout.ofType(type).some((pane) => pane.instance.el.isConnected), { label } = types[type];
+    return h("button.toggle" + (active ? ".active" : ""), {
+      type: "button", title: labelled(id, `${label}面板`), ariaLabel: `${label}面板`, ariaPressed: String(active), onclick: () => runAction(id, true),
+    }, icon(glyph), h("span", {}, label));
+  };
+  const dark = document.documentElement.dataset.theme === "dark";
+  $("#topbar").replaceChildren(h("span.brand", {}, "xSgent"),
+    h("button.primary", { type: "button", title: "新对话", ariaLabel: "新对话", onclick: () => { const chat = targetChat(); layout.focus(chat.pane.id); chat.newSession(); } }, icon("plus"), h("span", {}, "新对话")),
+    ...PANEL_BUTTONS.map(toggle),
     h("span.spacer"),
-    button(document.documentElement.dataset.theme === "dark" ? "☀ 浅色" : "☾ 深色", "切换明暗主题", toggleTheme));
+    iconButton("layout", "分屏与布局", (event) => openMenu(event.currentTarget, [
+      { icon: "chat", label: "分屏：新对话", hint: "旁边再开一个对话面板", onclick: () => addChat(state.meta?.id ?? "").newSession() },
+      { icon: "copy", label: "分屏：当前会话", hint: "两处看同一会话，输入输出同步", onclick: () => { if (state.meta) addChat(state.meta.id); } },
+      { icon: "terminal", label: "分屏：新终端", hint: "独立的 shell", onclick: () => layout.add("terminal", {}) },
+      null,
+      { icon: "refresh", label: "恢复默认布局", onclick: resetLayout },
+    ])),
+    iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme),
+    iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true)),
+    iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true)));
 }
 
 async function resetLayout() {
@@ -149,15 +159,25 @@ function toggleTheme() {
 
 // ---- 动作与快捷键 ---------------------------------------------------------------
 
+let opening = false;
+
 function runAction(id, clicked = false) {
   const dialog = document.querySelector("dialog[open]");
   if (id === "settings" || id === "help") {
-    if (dialog?.dataset.action === id) return dialog.close();
-    if (dialog) return;
-    Promise.resolve(id === "help" ? helpDialog() : settingsDialog()).then((box) => { if (box) box.dataset.action = id; });
+    if (dialog?.dataset.action === id) return void dialog.leave();
+    if (dialog || opening) return;
+    opening = true; // 设置要先取数据：连点时只开一个
+    Promise.resolve(id === "help" ? helpDialog() : settingsDialog()).then((box) => { if (box) box.dataset.action = id; }).finally(() => { opening = false; });
     return;
   }
   if (dialog) return;
+  if (id === "expand") {
+    const panes = chats();
+    const expand = panes.some((chat) => chat.hasCollapsed());
+    for (const chat of panes) chat.setExpanded(expand);
+    return;
+  }
+  if (id === "theme") return toggleTheme();
   if (id === "maximize") return layout.toggleMaximize();
   if (id === "permission") return void attempt(callHere("permission.cycle"));
   const type = id.replace("panel.", "");
@@ -171,8 +191,10 @@ function runAction(id, clicked = false) {
   }
   // 同类有多个面板（多个对话 / 终端）：依次切换；已定位在唯一的那个上时再按一次就关掉
   const at = panes.findIndex((pane) => pane.id === layout.active);
-  if (at >= 0 && (armed === type || clicked) && panes.length === 1 && !narrow.matches) {
+  if (panes.length === 1 && (clicked ? panes[0].instance.el.isConnected : at >= 0 && armed === type)) {
     armed = null;
+    // 窄屏一次只显示一个面板：收起就是回到对话
+    if (narrow.matches) return type === "chat" ? undefined : layout.focus(targetChat().pane.id);
     return layout.remove(panes[0].id);
   }
   layout.focus(panes[(at + 1) % panes.length].id);
@@ -207,7 +229,7 @@ document.addEventListener("pointerdown", (event) => {
 // ---- 当前会话 -------------------------------------------------------------------
 
 function loadRoot() {
-  if (!state.meta) return;
+  if (!state.meta || hasUnsavedFile()) return; // 编辑到一半：留着，保存或取消后再跟上
   root = state.meta.root;
   openFolder("");
 }
@@ -223,13 +245,16 @@ function applyActive(sessionChanged) {
     return;
   }
   document.title = `${meta.running ? "⟳ " : ""}${meta.title ?? "新会话"} · xSgent`;
-  const part = (content, className = "") => h("span", { className }, content);
+  // 标题、模型、权限各在对话面板自己的标题栏和输入区里；这里只放工作区与运行环境
+  const part = (content, { glyph, className = "", title = "" } = {}) => h("span", { className, title }, glyph ? icon(glyph) : null, content);
+  const noSandbox = meta.sandbox.includes("不可用");
   $("#status").replaceChildren(
-    part(meta.title ?? "新会话", "title"), part(meta.model, "blue"),
-    h("button.perm." + meta.permission.level, { type: "button", title: `切换权限（${keyLabel(state.keys.permission)}）`, onclick: () => runAction("permission") }, meta.permission.label),
-    meta.remote ? part(`⇄ ${meta.remote}`, "blue") : "", part(`用量 ${meta.usage}`), part(meta.place), part(`沙箱 ${meta.sandbox}`),
-    meta.queued ? part(`排队 ${meta.queued}`, "warning") : "",
-    chats().length > 1 ? part(`${chats().length} 个对话面板`, "dim") : "");
+    part(meta.place, { glyph: "folder", title: meta.root }),
+    meta.remote ? part(`远程 ${meta.remote}`, { glyph: "terminal", className: "blue" }) : "",
+    part(noSandbox ? "沙箱不可用" : `沙箱 ${meta.sandbox}`, { glyph: "shield", className: noSandbox ? "warning" : "", title: noSandbox ? "受限模式下的命令会被拒绝执行，可在单次调用中申请升权" : "" }),
+    h("span.spacer"),
+    meta.queued ? part(`排队 ${meta.queued}`, { className: "warning" }) : "",
+    part(`${meta.usage} tokens`, { title: "本会话累计用量" }), part(`v${state.hello.version}`));
   if (!sessionChanged && previous?.id === meta.id) return;
   if (location.hash.slice(1) !== meta.id) history.replaceState(null, "", `#${meta.id}`);
   showSubagents(subagents.get(meta.id) ?? []);
@@ -269,6 +294,7 @@ initPanels({
     layout.focus(chat.pane.id);
     chat.newSession(cwd);
   },
+  openBeside: (id) => addChat(id),
   openSessions: () => new Set(chats().map((chat) => chat.session)),
 });
 
@@ -319,10 +345,15 @@ api.addEventListener("open", async () => {
   if (!list.length) drawTopbar();
 });
 
+// 文件拖偏了没落在目录面板上：浏览器默认会离开本页去打开它
+for (const type of ["dragover", "drop"]) addEventListener(type, (event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); });
+addEventListener("beforeunload", (event) => { if (hasUnsavedFile()) event.preventDefault(); });
+
 addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
   if (id && id !== state.meta?.id) targetChat().open(id);
 });
 
-document.documentElement.dataset.theme = store("theme") ?? "dark";
+// 没有手动选过主题时跟随系统
+document.documentElement.dataset.theme = store("theme") ?? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 api.connect();

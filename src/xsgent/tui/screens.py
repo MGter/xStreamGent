@@ -47,6 +47,7 @@ from xsgent.tui.keymap import (
     validate_key,
 )
 from xsgent.tui.preferences import edited_settings, save_settings
+from xsgent.tui.theme import THEMES
 from xsgent.tui.widgets import (
     SLASH_COMMAND_DESCRIPTIONS,
     AssistantMessage,
@@ -201,8 +202,8 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
         divider = Text("\n── 文件变更 ────────────────────────────────────────", style="dim")
         summary = Text()
         summary.append("新增文件" if change.new_file else "修改文件", style="bold")
-        summary.append(f"  +{change.added} 行", style="bold green")
-        summary.append(f"  -{change.removed} 行", style="bold red")
+        summary.append(f"  +{change.added} 行", style="bold #3fb950")
+        summary.append(f"  -{change.removed} 行", style="bold #f85149")
         summary.append(f"  （原 {change.old_lines} 行 → 新 {change.new_lines} 行）", style="dim")
         lines: list[RenderableType] = [divider, summary]
         if change.diff_lines:
@@ -417,7 +418,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     def _compose_model(self) -> ComposeResult:
         if self.override:
             note = f"本会话指定了 {self.override}，/model default 可跟随默认值"
-            yield Static(Text(note, style="yellow"))
+            yield Static(Text(note, style="#d29922"))
         yield Static("默认模型 · 从列表选择，或直接输入")
         with Horizontal(classes="model-row"):
             yield Select[str]([], prompt="从接口获取的模型…", id="model-pick")
@@ -689,6 +690,59 @@ class MessageMenu(ModalScreen[str | None]):
             self.dismiss(None)
 
 
+class ThemeScreen(ModalScreen[str]):
+    """配色选择：移动高亮即时预览，Enter / 点击确定，Esc 还原。返回最终使用的主题名。"""
+
+    DEFAULT_CSS = """
+    ThemeScreen { align: right top; background: transparent; }
+    ThemeScreen > OptionList {
+        width: 38; height: auto; max-height: 90%; margin: 1 1 0 0;
+        background: $surface; border: round $primary; padding: 0 1;
+        border-subtitle-color: $text-muted;
+    }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [("escape", "cancel", "取消")]
+
+    def __init__(self, current: str) -> None:
+        super().__init__(classes="floating")  # 不压暗：要看得见预览效果
+        self.original = current
+
+    def compose(self) -> ComposeResult:
+        options: list[Option] = []
+        for theme in THEMES:
+            label = Text("● " if theme.name == self.original else "  ")
+            label.append(f"{theme.name:<18}")
+            colors = (theme.primary, theme.success, theme.warning, theme.error, theme.secondary)
+            for color in colors:  # 色样必须是主题自己的颜色：用背景色画，不经过前景色的换色
+                label.append(" ", style=f"on {color}")
+            options.append(Option(label, id=theme.name))
+        picker = OptionList(*options)
+        picker.border_title = "配色"
+        picker.border_subtitle = "↑↓ 预览 · Enter 确定 · Esc 取消"
+        yield picker
+
+    def on_mount(self) -> None:
+        names = [theme.name for theme in THEMES]
+        picker = self.query_one(OptionList)
+        picker.highlighted = names.index(self.original) if self.original in names else 0
+        picker.focus()
+
+    def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_id:
+            self.app.theme = event.option_id
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option_id or self.original)
+
+    def on_click(self, event: events.Click) -> None:
+        if event.widget is self:  # 点到弹窗外面（含再点一次打开它的按钮）
+            self.action_cancel()
+
+    def action_cancel(self) -> None:
+        self.dismiss(self.original)
+
+
 class HelpScreen(ModalScreen[None]):
     """快捷键与斜杠命令速查弹窗（F12 打开/关闭，可改键；Esc / Enter / q 关闭）。"""
 
@@ -725,6 +779,10 @@ class HelpScreen(ModalScreen[None]):
     def __init__(self, keys: Mapping[str, str] | None = None) -> None:
         super().__init__()
         self.keys = dict(keys or DEFAULT_KEYS)
+
+    def on_click(self, event: events.Click) -> None:
+        if event.widget is self:  # 点到弹窗外面（含再点一次打开它的按钮）
+            self.dismiss()
 
     def compose(self) -> ComposeResult:
         card = Vertical(id="help-card")
@@ -823,6 +881,10 @@ class SubagentDetailScreen(ModalScreen[None]):
         self._draft: AssistantMessage | None = None  # 正在逐字生成的回复
         self._draft_text = ""
 
+    def on_click(self, event: events.Click) -> None:
+        if event.widget is self:  # 点到弹窗外面（含再点一次打开它的按钮）
+            self.dismiss()
+
     def compose(self) -> ComposeResult:
         card = Vertical(id="subagent-card")
         row = self._record() or {}
@@ -854,7 +916,7 @@ class SubagentDetailScreen(ModalScreen[None]):
             try:
                 self._session = self._load()
             except SessionError as exc:
-                header.append(f"\n无法读取子会话：{exc}", style="red")
+                header.append(f"\n无法读取子会话：{exc}", style="#f85149")
         log = self.query_one("#subagent-log", VerticalScroll)
         session = self._session
         if session is None:

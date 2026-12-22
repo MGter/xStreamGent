@@ -74,11 +74,11 @@ def diff_line_style(line: str) -> str | None:
     ):
         return "bold"
     if line.startswith("@@"):
-        return "cyan"
+        return "#6cb6ff"
     if line.startswith("+"):
-        return "green"
+        return "#3fb950"
     if line.startswith("-"):
-        return "red"
+        return "#f85149"
     return None
 
 
@@ -109,8 +109,10 @@ class ChangeView:
     new_file: bool
     added: int
     removed: int
-    lines: tuple[str, ...]  # 可直接按 diff 着色的行（含 ---/+++/@@ 头）
+    lines: tuple[str, ...]  # 默认展开时显示的 diff 行（含 ---/+++/@@ 头），超出上限截断
     truncated: bool
+    full_lines: tuple[str, ...] = ()  # 完整 diff 行；Ctrl+O 全展开时使用
+    hidden_lines: int = 0  # lines 之外还剩多少行
 
 
 def change_view(call: ToolCall | None, result: str | None) -> ChangeView | None:
@@ -138,17 +140,57 @@ def change_view(call: ToolCall | None, result: str | None) -> ChangeView | None:
         omitted = any(line.startswith("...[diff 还有") for line in body)
         added = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
         removed = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
-        truncated = omitted or len(diff) > CHANGE_VIEW_LINES
-        return ChangeView(path, False, added, removed, tuple(diff[:CHANGE_VIEW_LINES]), truncated)
+        full = tuple(diff)
+        shown = full[:CHANGE_VIEW_LINES]
+        hidden = max(0, len(full) - len(shown))
+        truncated = omitted or hidden > 0
+        return ChangeView(
+            path, False, added, removed, shown, truncated, full_lines=full, hidden_lines=hidden
+        )
     content = args.get("content")
     if call.name != "write_file" or not isinstance(content, str) or "覆盖原文件" in result:
         return None
     if "内容与原文件相同" in result:
         return None
     rows = content.splitlines()
-    lines = [f"+++ b/{path}", f"@@ -0,0 +1,{len(rows)} @@"]
-    lines += ["+" + row for row in rows[:CHANGE_VIEW_LINES]]
-    return ChangeView(path, True, len(rows), 0, tuple(lines), len(rows) > CHANGE_VIEW_LINES)
+    headers = [f"+++ b/{path}", f"@@ -0,0 +1,{len(rows)} @@"]
+    full = tuple(headers + ["+" + row for row in rows])
+    shown = full[: CHANGE_VIEW_LINES + len(headers)]
+    hidden = max(0, len(full) - len(shown))
+    return ChangeView(
+        path,
+        True,
+        len(rows),
+        0,
+        shown,
+        hidden > 0,
+        full_lines=full,
+        hidden_lines=hidden,
+    )
+
+
+# 工具行里排在最前、不写参数名的主参数；正文类参数（内容在展开后看）不上工具行
+_MAIN_ARGUMENTS = ("command", "pattern", "path", "query", "url", "symbol", "name", "description")
+_BODY_ARGUMENTS = frozenset({"content", "old_string", "new_string", "prompt"})
+
+
+def call_brief(call: ToolCall, *, max_chars: int = 160) -> str:
+    """工具行上的一行参数：主参数直接写值，其余写成 键=值；解析不了时退回原文。"""
+    try:
+        arguments = json.loads(call.arguments or "{}")
+    except json.JSONDecodeError:
+        arguments = None
+    if not isinstance(arguments, dict):
+        return " ".join(call.arguments.split())[:max_chars]
+    main = next((key for key in _MAIN_ARGUMENTS if arguments.get(key)), None)
+    parts = [str(arguments[main])] if main else []
+    for key, value in arguments.items():
+        if key == main or key in _BODY_ARGUMENTS or value is None:
+            continue
+        shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        parts.append(f"{key}={shown}")
+    text = " ".join(" ".join(parts).split())
+    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
 
 
 def prettify_arguments(call: ToolCall, *, max_chars: int = _ARGS_MAX_CHARS) -> str:

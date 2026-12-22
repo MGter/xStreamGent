@@ -15,6 +15,7 @@ from dataclasses import dataclass, field  # 定义数据结构的小工具
 from typing import TYPE_CHECKING, Any
 
 from xsgent.config import Settings
+from xsgent.errors import ErrorKind, classify_error
 
 # openai SDK 导入约 0.45 s，占冷启动的大头：模块加载时只导入类型，
 # 真正的 SDK 在第一次发请求时才导入（TUI 启动后还会在后台线程预热，见 preload_sdk）。
@@ -138,13 +139,7 @@ class _StreamInterrupted(Exception):
 
 def _is_retryable(exc: Exception) -> bool:
     """连接中断、超时、限流与 5xx 可以重试；4xx（参数/鉴权错误）不重试。"""
-    from openai import APIConnectionError, APIStatusError
-
-    if isinstance(exc, APIConnectionError):  # 包含 APITimeoutError
-        return True
-    if isinstance(exc, APIStatusError):
-        return exc.status_code == 429 or exc.status_code >= 500
-    return False
+    return classify_error(exc) is ErrorKind.RETRYABLE
 
 
 @dataclass
@@ -196,6 +191,8 @@ class LLM:
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam] | None = None,
+        *,
+        response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """请求一轮回复：文本增量边到边产出，最后产出拼装好的 TurnComplete。
 
@@ -207,7 +204,7 @@ class LLM:
         while True:
             emitted = False
             try:
-                async for event in self._stream_once(messages, tools):
+                async for event in self._stream_once(messages, tools, response_format):
                     if isinstance(event, TextDelta | ReasoningDelta):
                         emitted = True
                     yield event
@@ -224,27 +221,24 @@ class LLM:
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam] | None,
+        response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
         from openai import OpenAIError
 
         client = self._api()
+        create_kwargs: dict[str, Any] = {
+            "model": self._settings.model,
+            "messages": messages,
+            "stream": True,  # 流式模式：结果分多次返回
+            "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
+        }
+        if tools:  # 有工具时把工具描述一起发给模型（不传空列表，有些接口不接受）
+            create_kwargs["tools"] = tools
+        if response_format is not None:
+            create_kwargs["response_format"] = response_format
         try:
-            if tools:  # 有工具时把工具描述一起发给模型
-                stream = await client.chat.completions.create(
-                    model=self._settings.model,
-                    messages=messages,
-                    tools=tools,  # 告诉模型它有哪些工具可用
-                    stream=True,  # 流式模式：结果分多次返回
-                    stream_options={"include_usage": True},  # 最后一块带上 Token 用量
-                )
-            else:  # 不传 tools 字段（有些接口不接受空的 tools 列表）
-                stream = await client.chat.completions.create(
-                    model=self._settings.model,
-                    messages=messages,
-                    stream=True,
-                    stream_options={"include_usage": True},  # 最后一块带上 Token 用量
-                )
+            stream = await client.chat.completions.create(**create_kwargs)
         except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
             # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
             raise LLMError(_format_error(exc)) from exc

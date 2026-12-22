@@ -75,6 +75,24 @@ def save_collapsed_workspaces(collapsed: set[str]) -> None:
     _write(_collapsed_path(), sorted(collapsed))
 
 
+def _theme_path() -> Path:
+    return xsgent_home() / "tui" / "theme.json"
+
+
+def load_theme() -> str | None:
+    """上次选的 TUI 主题名；没选过或文件无效时返回 None。"""
+    try:
+        data = json.loads(_theme_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return None
+    name = data.get("theme") if isinstance(data, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def save_theme(name: str) -> None:
+    _write(_theme_path(), {"theme": name})
+
+
 def last_session(store: SessionStore, root: Path) -> Session | None:
     session_id = WorkspaceState.load(root).session_id
     if session_id:

@@ -1,15 +1,32 @@
 // 弹窗：审批、设置、快捷键帮助、远程连接、选目录、改名与确认。
 import { api, callHere, state } from "./api.js";
-import { $, attempt, diffView, h, highlight, isFunctionKey, keyLabel, keyName, toast } from "./util.js";
+import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, toast } from "./util.js";
 
-/** 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。 */
-export function modal(title, body, { className = "", buttons = [], onclose } = {}) {
+/**
+ * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
+ * guard() 返回 false 时不关（有未保存的修改）；dismiss 为真时点窗口外面也关闭。
+ */
+export function modal(title, body, { className = "", buttons = [], onclose, guard = null, dismiss = false } = {}) {
   const box = h("dialog" + (className && "." + className), {},
-    h("header", {}, h("b", {}, title), h("span.spacer"), h("button", { type: "button", ariaLabel: "关闭", onclick: () => box.close() }, "✕")),
+    h("header", {}, h("b", {}, title), h("span.spacer"), iconButton("close", "关闭（Esc）", () => box.leave())),
     h("div.dialog-body", {}, ...body), buttons.length ? h("footer", {}, ...buttons) : null);
+  let asking = false;
+  box.leave = async () => {
+    if (asking) return;
+    asking = true;
+    if (!guard || await guard()) box.close();
+    asking = false;
+  };
+  box.addEventListener("cancel", (event) => { if (guard && event.target === box) { event.preventDefault(); box.leave(); } });
+  if (dismiss) box.addEventListener("pointerdown", (event) => {
+    const { left, right, top, bottom } = box.getBoundingClientRect(), { clientX: x, clientY: y } = event;
+    if (event.target === box && (x < left || x > right || y < top || y > bottom)) box.leave();
+  });
   box.addEventListener("close", () => { box.remove(); onclose?.(box.returnValue); });
   document.body.append(box);
+  box.tabIndex = -1;
   box.showModal();
+  box.focus(); // 否则浏览器会聚焦右上角的关闭按钮；需要别的初始焦点的弹窗自己再设
   return box;
 }
 
@@ -20,16 +37,20 @@ export function promptText(title, value, action = "保存") {
     const input = h("input", { value, ariaLabel: title });
     const form = h("form", { onsubmit: (event) => { event.preventDefault(); box.close(input.value.trim()); } }, input);
     const box = modal(title, [form], { buttons: [button("取消", () => box.close("")), button(action, () => form.requestSubmit(), "primary")], onclose: resolve });
+    input.focus();
     input.select();
   });
 }
 
 export function confirmBox(text, action) {
   return new Promise((resolve) => {
-    const box = modal("请确认", [h("p", {}, text)], {
-      buttons: [button("取消", () => box.close("")), button(action, () => box.close("yes"), "danger")],
+    const cancel = button("取消", () => box.close(""));
+    const box = modal("请确认", [h("p.prewrap", {}, text)], {
+      className: "small",
+      buttons: [cancel, button(action, () => box.close("yes"), "danger")],
       onclose: (value) => resolve(value === "yes"),
     });
+    cancel.focus();
   });
 }
 
@@ -234,15 +255,15 @@ function nextApproval() {
     item.change.truncated ? h("p.dim", {}, "…（只显示开头，完整内容见上方参数）") : null,
   ];
   const reject = button("拒绝 (n)", () => box.close("reject"), "danger");
-  const box = modal("⚠ 需要审批", [
+  const box = modal("需要审批", [
     h("dl", {}, row("会话", state.titleOf?.(session)), row("工具", item.tool, "blue"), row("来自", item.agent), row("申请升权到", item.mode, "error"),
       row(item.mode ? "理由" : "说明", item.reason), row("始终允许时", item.rule && `本会话内记住「${item.rule}」`)),
     item.arguments ? h("pre.hljs", { innerHTML: highlight(item.arguments, "json") }) : null,
     ...(change ?? []),
   ], {
     className: "approval",
-    buttons: [h("span.dim", {}, "Esc / 关闭 = 拒绝"), h("span.spacer"), button("允许一次 (y)", () => box.close("once")),
-      item.rule ? button("本会话始终允许 (a)", () => box.close("session")) : null, reject].filter(Boolean),
+    buttons: [h("span.dim", {}, "Esc / 关闭 = 拒绝"), h("span.spacer"), reject,
+      item.rule ? button("本会话始终允许 (a)", () => box.close("session")) : null, button("允许一次 (y)", () => box.close("once"), "primary")].filter(Boolean),
     onclose: (outcome) => {
       if (box.dataset.done) return;
       approvalBox = null;
@@ -276,7 +297,7 @@ export function helpDialog() {
       ["Ctrl+C", "没有选中文字时中断当前回合"], ["终端内", "除 F 键外都交给终端；Ctrl+Shift+C / V 复制粘贴"]]),
     h("h3", {}, "斜杠命令"),
     table(state.hello.commands.map((command) => [`${command.name} ${command.usage}`, command.description])),
-  ], { className: "wide help" });
+  ], { className: "wide help", dismiss: true });
 }
 
 // ---- 远程工作区 -------------------------------------------------------------------
@@ -370,7 +391,7 @@ export async function settingsDialog() {
   const tabs = {
     模型与网络: () => [
       data.override ? h("p.warning", {}, `本会话指定了 ${data.override}，/model default 可跟随默认值`) : null,
-      modelField("model", "默认模型"), h("div", {}, button("↻ 刷新模型列表", refresh)),
+      modelField("model", "默认模型"), h("div", {}, button("刷新模型列表", refresh)),
       text("baseUrl", "API Base URL（请求会携带当前 API Key，请只填可信地址）"),
       text("proxy", "HTTP(S) 代理（留空使用系统代理）", { placeholder: "http://127.0.0.1:7890" }),
       modelField("judgeModel", "目标评估模型（留空跟随主模型）")],
@@ -417,7 +438,9 @@ export async function settingsDialog() {
     box.close();
     toast("设置已保存，下次请求生效");
   };
-  const box = modal("设置", [bar, body, models], { className: "wide settings", buttons: [button("取消", () => box.close()), button("保存", save, "primary")] });
+  const before = JSON.stringify(data);
+  const guard = () => JSON.stringify(data) === before || confirmBox("设置有未保存的修改，要放弃吗？", "放弃修改");
+  const box = modal("设置", [bar, body, models], { className: "wide settings", guard, dismiss: true, buttons: [button("取消", () => box.leave()), button("保存", save, "primary")] });
   box.addEventListener("keydown", (event) => {
     if (event.ctrlKey && event.key === "s") { event.preventDefault(); save(); }
   });

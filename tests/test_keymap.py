@@ -49,6 +49,7 @@ def test_rejects_duplicate_assignment() -> None:
 
 
 def test_display_names() -> None:
+    assert DEFAULT_KEYS["expand"] == "ctrl+o"
     assert key_display("ctrl+o") == "Ctrl+O"
     assert key_display("f12") == "F12"
     assert key_display("shift+tab") == "Shift+Tab"

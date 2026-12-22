@@ -3,7 +3,7 @@
 import { api, callHere, state } from "./api.js";
 import { itemNode } from "./chat.js";
 import { chooseFolder, confirmBox, modal, promptText } from "./dialogs.js";
-import { $, attempt, codeView, diffView, h, markdown, store, toast } from "./util.js";
+import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, markdown, openMenu, relativeTime, store, toast } from "./util.js";
 
 let hooks = {}; // app.js 提供：openSession(id)、newSession(cwd)、openSessions() → 各对话面板正看着的会话 id 集合
 export function initPanels(options) {
@@ -25,17 +25,19 @@ let sessionRows = [];
 let collapsed = null;
 const sessionList = h("div.list");
 const sessionFilter = h("input", {
-  type: "search", placeholder: "筛选会话", ariaLabel: "筛选会话",
+  type: "search", placeholder: "搜索会话", ariaLabel: "搜索会话",
   oninput: () => { sessionView.filter = sessionFilter.value.trim().toLowerCase(); drawSessions(); },
 });
-const archiveToggle = button("", () => { sessionView.archived = !sessionView.archived; drawSessions(); });
-const sortToggle = button("", () => {
-  sessionView.sort = store("session-sort", sessionView.sort === "time" ? "workspace" : "time");
-  drawSessions();
-});
+const setSort = (sort) => { sessionView.sort = store("session-sort", sort); drawSessions(); };
+const setArchived = (archived) => { sessionView.archived = archived; drawSessions(); };
+const viewMenu = iconButton("sort", "排序与归档", () => openMenu(viewMenu, [
+  { label: "按时间", checked: sessionView.sort === "time", onclick: () => setSort("time") },
+  { label: "按工作区", checked: sessionView.sort === "workspace", onclick: () => setSort("workspace") },
+  null,
+  { icon: "archive", label: "已归档的会话", checked: sessionView.archived, onclick: () => setArchived(!sessionView.archived) },
+]));
 sessionsPanel.append(
-  h("header", {}, button("＋ 新建", () => newSession(""), { className: "primary" }), button("选目录…", newSessionIn), h("span.spacer"), sortToggle, archiveToggle),
-  sessionFilter, sessionList);
+  h("div.search", {}, sessionFilter, iconButton("folder", "在其他目录新建会话…", newSessionIn), viewMenu), sessionList);
 
 const newSession = (cwd) => hooks.newSession(cwd);
 
@@ -54,29 +56,50 @@ export async function refreshSessions() {
 }
 
 function sessionRow(row) {
+  const title = row.title === row.id.slice(-8) ? "新会话" : row.title; // 还没起名时服务端给的是 ID 尾巴
   const rename = async () => {
-    const title = await promptText("重命名会话", row.title);
-    if (title) await attempt(api.call("session.rename", { session: row.id, title }));
+    const name = await promptText("重命名会话", title);
+    if (name) await attempt(api.call("session.rename", { session: row.id, title: name }));
   };
-  const archive = () => attempt(api.call("session.archive", { session: row.id, archived: !row.archived }));
-  const stamp = new Date(row.updated * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const archive = async () => {
+    const done = await attempt(api.call("session.archive", { session: row.id, archived: !row.archived }).then(() => true));
+    if (done) toast(row.archived ? "已恢复到会话列表" : "已归档；可在“排序与归档”里查看和恢复");
+  };
+  const more = iconButton("more", "更多操作", () => openMenu(more, [
+    { icon: "edit", label: "重命名", onclick: rename },
+    { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
+    { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
+    { icon: "archive", label: row.archived ? "恢复" : "归档", onclick: archive },
+  ]));
   const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";
   return h("div.row" + where, {},
-    h("button.main", { type: "button", onclick: () => hooks.openSession(row.id) },
-      h("span.title", {}, row.remote ? h("span.blue", {}, "[remote] ") : null, row.title),
-      row.badge ? h("span.badge." + row.badge.kind, {}, row.badge.text) : null,
-      h("span.dim.sub", {}, stamp + (sessionView.sort === "time" ? ` · ${row.remote ? row.remote + ":" : ""}${row.place}` : ""))),
-    h("span.actions", {}, button("改名", rename), button(row.archived ? "恢复" : "归档", archive)));
+    h("button.main", { type: "button", title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`, onclick: () => hooks.openSession(row.id) },
+      h("span.title", {}, title),
+      row.badge ? h("span.badge." + row.badge.kind, {}, row.badge.text) : h("span.dim.when", {}, relativeTime(row.updated)),
+      sessionView.sort === "time" ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, row.place.split("/").pop() || row.place) : null),
+    h("span.actions", {}, more));
+}
+
+/** 时间分组：今天 / 昨天 / 近 7 天 / 更早。 */
+function periodOf(seconds) {
+  const midnight = new Date().setHours(0, 0, 0, 0) / 1000;
+  return seconds >= midnight ? "今天" : seconds >= midnight - 86400 ? "昨天" : seconds >= midnight - 6 * 86400 ? "近 7 天" : "更早";
 }
 
 function drawSessions() {
   collapsed ??= new Set(state.hello.collapsed);
-  archiveToggle.textContent = sessionView.archived ? "看活动" : "看归档";
-  sortToggle.textContent = sessionView.sort === "time" ? "按时间" : "按工作区";
+  viewMenu.classList.toggle("active", sessionView.archived);
+  sessionFilter.placeholder = sessionView.archived ? "搜索已归档的会话" : "搜索会话";
   const rows = sessionRows.filter((row) => row.archived === sessionView.archived &&
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
   if (sessionView.sort === "time") {
-    sessionList.replaceChildren(...rows.map(sessionRow));
+    let last = "";
+    sessionList.replaceChildren(...rows.flatMap((row) => {
+      const period = periodOf(row.updated);
+      const title = period === last ? [] : [h("h4.group", {}, period)];
+      last = period;
+      return [...title, sessionRow(row)];
+    }));
   } else {
     const groups = Map.groupBy ? Map.groupBy(rows, (row) => row.workspace) : rows.reduce((map, row) => map.set(row.workspace, [...(map.get(row.workspace) ?? []), row]), new Map());
     sessionList.replaceChildren(...[...groups].sort(([a], [b]) => a.localeCompare(b)).flatMap(([workspace, members]) => {
@@ -91,7 +114,8 @@ function drawSessions() {
         ...(closed ? [] : members.map(sessionRow))];
     }));
   }
-  if (!rows.length) sessionList.append(h("p.dim.empty", {}, sessionView.archived ? "没有已归档的会话" : "没有匹配的会话"));
+  if (!rows.length) sessionList.append(h("p.dim.empty", {}, sessionView.filter ? "没有匹配的会话" : sessionView.archived ? "没有已归档的会话" : "还没有会话"),
+    sessionView.archived && !sessionView.filter ? button("返回会话列表", () => setArchived(false)) : "");
 }
 
 // ---- 目录 -----------------------------------------------------------------------
@@ -99,7 +123,7 @@ function drawSessions() {
 const files = { path: "", preview: null };
 const filesHead = h("header");
 const filesBody = h("div.list");
-const fileSearch = h("input", { type: "search", ariaLabel: "搜索文件", oninput: () => scheduleSearch() });
+const fileSearch = h("input", { type: "search", ariaLabel: "搜索文件", title: "空格分隔多个条件，!词 表示排除", oninput: () => scheduleSearch() });
 const fullText = h("input", { type: "checkbox", onchange: () => scheduleSearch() });
 const searchBar = h("div.search", {}, fileSearch, h("label", {}, fullText, "全文"));
 const uploader = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { upload([...uploader.files]); uploader.value = ""; } });
@@ -110,7 +134,7 @@ const parentOf = (path) => path.split("/").slice(0, -1).join("/");
 
 function crumbs(path) {
   const parts = path ? path.split("/") : [];
-  return h("span.crumbs", {}, button("⌂", () => openFolder("")),
+  return h("span.crumbs", {}, button(state.meta.root.split("/").filter(Boolean).pop() ?? "/", () => openFolder(""), { title: state.meta.root }),
     ...parts.map((part, index) => button(part, () => openFolder(parts.slice(0, index + 1).join("/")))));
 }
 
@@ -121,10 +145,10 @@ export async function openFolder(path) {
   if (!result || session !== state.meta.id) return;
   Object.assign(files, { path: result.path, preview: null });
   fileSearch.value = "";
-  fileSearch.placeholder = "搜索：空格=多条件，!词=排除";
+  fileSearch.placeholder = "搜索文件";
   searchBar.hidden = false;
   filesHead.replaceChildren(crumbs(result.path), h("span.spacer"),
-    state.meta.remote ? "" : button("上传", () => uploader.click()), button("刷新", () => openFolder(files.path)));
+    state.meta.remote ? "" : iconButton("upload", "上传到此目录（也可以拖进来）", () => uploader.click()), iconButton("refresh", "刷新", () => openFolder(files.path)));
   const rows = result.entries.map((entry) => fileRow(entry.path, entry.name + (entry.folder ? "/" : ""), entry.folder));
   if (result.path) rows.unshift(fileRow(parentOf(result.path), "../", true));
   filesBody.replaceChildren(...(rows.length ? rows : [h("p.dim.empty", {}, "空目录")]));
@@ -132,7 +156,7 @@ export async function openFolder(path) {
 
 const fileRow = (path, label, folder, note = "") =>
   h("button.row.file" + (folder ? ".folder" : ""), { type: "button", onclick: () => (folder ? openFolder(path) : openFile(path)) },
-    note ? h("span.dim", {}, note + " ") : null, label);
+    icon(folder ? "folder" : "file"), h("span", {}, note ? h("span.dim", {}, note + " ") : null, label));
 
 let searchTimer = 0;
 let searchRound = 0;
@@ -157,14 +181,27 @@ export async function openFile(path) {
   if (file) showFile(file);
 }
 
+/** 从预览返回：是从搜索结果点进来的就回到那次搜索。 */
+async function leaveFile(path) {
+  const query = fileSearch.value;
+  if (!query.trim()) return openFolder(parentOf(path));
+  await openFolder(files.path);
+  fileSearch.value = query;
+  scheduleSearch();
+}
+
+let unsaved = () => false;
+export const hasUnsavedFile = () => unsaved();
+
 function showFile(file, raw = false) {
+  unsaved = () => false;
   const { path, kind, text } = file;
   files.preview = path;
   searchBar.hidden = true;
-  filesHead.replaceChildren(button("← 返回", () => openFolder(parentOf(path))), h("b.path", { title: path }, path), h("span.spacer"),
+  filesHead.replaceChildren(iconButton("back", fileSearch.value.trim() ? "返回搜索结果" : "返回目录", () => leaveFile(path)), h("b.path", { title: path }, path), h("span.spacer"),
     kind === "markdown" ? button(raw ? "排版" : "源码", () => showFile(file, !raw)) : "",
     file.editable ? button("编辑", () => editFile(file)) : "",
-    h("a.button", { href: downloadUrl(path), download: "" }, "下载"), button("刷新", () => openFile(path)));
+    h("a.button.icon-button", { href: downloadUrl(path), download: "", title: "下载", ariaLabel: "下载" }, icon("download")), iconButton("refresh", "刷新", () => openFile(path)));
   const body = kind === "message" ? h("p.dim.empty", {}, text)
     : kind === "markdown" && !raw ? h("div.markdown.document", { innerHTML: markdown(text) })
     : text ? codeView(text, path) : h("p.dim.empty", {}, "空文件");
@@ -172,23 +209,29 @@ function showFile(file, raw = false) {
 }
 
 function editFile(file) {
+  const session = state.meta.id; // 编辑期间可能切到别的会话：始终存回原来的工作区
+  const finish = (result) => {
+    showFile(result);
+    if (state.meta?.id !== session) openFolder("");
+  };
   const area = h("textarea.editor", { value: file.text, spellcheck: false, ariaLabel: `编辑 ${file.path}` });
   const save = async () => {
-    const saved = await attempt(callHere("files.write", { path: file.path, text: area.value, stamp: file.stamp }));
+    const saved = await attempt(api.call("files.write", { session, path: file.path, text: area.value, stamp: file.stamp }));
     if (!saved) return;
     toast("已保存");
-    showFile(saved);
+    finish(saved);
     refreshGit();
   };
   const cancel = async () => {
-    if (area.value === file.text || await confirmBox("放弃未保存的修改？", "放弃")) showFile(file);
+    if (area.value === file.text || await confirmBox("放弃未保存的修改？", "放弃")) finish(file);
   };
   area.onkeydown = (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "s") { event.preventDefault(); save(); }
     if (event.key === "Tab" && !event.shiftKey) { event.preventDefault(); area.setRangeText("\t", area.selectionStart, area.selectionEnd, "end"); }
   };
-  filesHead.replaceChildren(h("b.path", {}, `编辑 ${file.path}`), h("span.spacer"), button("取消", cancel), button("保存 Ctrl+S", save, { className: "primary" }));
+  filesHead.replaceChildren(h("b.path", {}, `编辑 ${file.path}`), h("span.spacer"), button("取消", cancel), button("保存", save, { className: "primary", title: "Ctrl+S" }));
   filesBody.replaceChildren(area);
+  unsaved = () => area.value !== file.text;
   area.focus();
   area.setSelectionRange(0, 0);
 }
@@ -233,7 +276,7 @@ export async function refreshGit() {
   const tabs = [["changes", "未暂存"], ["staged", "已暂存"], ["history", "历史"]].map(([id, label]) =>
     button(label, () => { git.tab = id; refreshGit(); }, { className: id === tab ? "active" : "" }));
   const draw = (branch, ...rows) => {
-    gitHead.replaceChildren(...tabs, h("span.dim.path", {}, branch), h("span.spacer"), button("刷新", refreshGit));
+    gitHead.replaceChildren(h("span.segments", {}, ...tabs), h("span.dim.path", {}, branch), h("span.spacer"), iconButton("refresh", "刷新", refreshGit));
     gitBody.replaceChildren(...rows);
   };
   try {
@@ -248,7 +291,7 @@ export async function refreshGit() {
       if (git.tab !== tab || session !== state.meta.id) return;
       draw(branch, ...(changes.length ? changes.map(({ path, status }) =>
         h("button.row.file", { type: "button", onclick: () => (status === "?" ? previewUntracked(path) : showDiff({ path, staged }, path)) },
-          h("span.git-status", { "data-status": status }, status + " "), path)) : [h("p.dim.empty", {}, "无变更")]));
+          h("span.git-status", { "data-status": status }, status), h("span", {}, path))) : [h("p.dim.empty", {}, staged ? "没有已暂存的改动" : "工作区是干净的")]));
     }
   } catch (error) {
     if (session === state.meta.id) draw("", h("p.dim.empty", {}, error.message));
@@ -256,7 +299,7 @@ export async function refreshGit() {
 }
 
 function gitPreview(title, node, note) {
-  gitHead.replaceChildren(button("← 返回", refreshGit), h("b.path", { title }, title));
+  gitHead.replaceChildren(iconButton("back", "返回", refreshGit), h("b.path", { title }, title));
   gitBody.replaceChildren(note ? h("p.warning", {}, note) : "", node);
 }
 
@@ -275,13 +318,13 @@ async function previewUntracked(path) {
 export function showSubagents(rows) {
   const running = rows.filter((row) => row.status === "running").length;
   agentsPanel.replaceChildren(
-    h("header", {}, h("b", {}, `子代理 · ${running} 运行中 / 共 ${rows.length}`)),
+    rows.length ? h("header.dim", {}, `${running} 个运行中，共 ${rows.length} 个`) : "",
     h("div.list", {}, ...(rows.length ? rows.map((row) =>
       h("button.row.agent", { type: "button", onclick: () => openSubagent(row.id) },
         h("span.agent-state." + row.status, {}, `● ${row.state}`), h("b", {}, " " + row.label),
         h("div", {}, row.description),
         h("div.dim", {}, [row.model, row.tokens && `${row.tokens} tokens`].filter(Boolean).join(" · ")),
-        row.error ? h("div.error", {}, row.error) : null)) : [h("p.dim.empty", {}, "当前会话暂无子代理任务")])));
+        row.error ? h("div.error", {}, row.error) : null)) : [h("p.dim.empty", {}, "还没有子代理。助手委派子任务时会显示在这里。")])));
 }
 
 /** 子代理内部调用：运行中每半秒取一次，有变化才重画。 */
@@ -289,7 +332,7 @@ async function openSubagent(child) {
   const session = state.meta.id;
   const header = h("p.dim");
   const log = h("div.child-log");
-  const box = modal("子代理内部调用", [header, log], { className: "wide" });
+  const box = modal("子代理内部调用", [header, log], { className: "wide", dismiss: true });
   let seen = "";
   while (box.open) {
     const result = await api.call("subagent", { session, child, seen }).catch((error) => ({ failed: error.message }));

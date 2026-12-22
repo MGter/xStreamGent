@@ -7,6 +7,7 @@
 # 让类型注解延迟求值，这样注解里可以引用稍后才定义的类（Python 3.12 的兼容写法）。
 from __future__ import annotations
 
+import math  # 校验价格配置里的有限数值
 import os  # 读取环境变量、获取用户主目录
 import re  # 校验 MCP 服务器名
 import tomllib  # 标准库：解析 TOML 格式的配置文件
@@ -37,6 +38,15 @@ DEFAULT_MAX_SUBAGENT_DEPTH = 1
 DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
 # 子代理：单次执行超时（秒），超时后取消子会话
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
+# 同一批只读工具/子代理同时执行的数量上限（信号量限流）
+DEFAULT_MAX_PARALLEL_TOOLS = 20
+# 结构化输出校验失败后最多尝试多少次（含第一次）
+DEFAULT_STRUCTURED_MAX_ATTEMPTS = 3
+# 网页搜索：[web_search] 配置或 XSGENT_WEB_SEARCH_* 环境变量
+WEB_SEARCH_PROVIDERS = ("deepseek", "tavily", "brave", "serper", "searxng")
+DEFAULT_WEB_SEARCH_PROVIDER = "deepseek"
+DEFAULT_WEB_SEARCH_MAX_RESULTS = 5
+DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 20.0
 DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD = 4000  # 项目指令清洗阈值（估算 tokens）；配置 0 关闭
 # 模型名最大长度（会话内 `/model` 与子代理 `model` 参数共用）
 MAX_MODEL_NAME_LENGTH = 200
@@ -69,6 +79,13 @@ INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
 MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
 MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
 SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
+MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
+STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
+WEB_SEARCH_PROVIDER_ENV = ("XSGENT_WEB_SEARCH_PROVIDER",)
+WEB_SEARCH_API_KEY_ENV = ("XSGENT_WEB_SEARCH_API_KEY",)
+WEB_SEARCH_BASE_URL_ENV = ("XSGENT_WEB_SEARCH_BASE_URL",)
+WEB_SEARCH_MAX_RESULTS_ENV = ("XSGENT_WEB_SEARCH_MAX_RESULTS",)
+WEB_SEARCH_TIMEOUT_ENV = ("XSGENT_WEB_SEARCH_TIMEOUT_SECONDS",)
 AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
 USER_NAME_ENV = ("XSGENT_USER_NAME",)
 
@@ -142,6 +159,30 @@ class PluginConfig(BaseModel):
     options: dict[str, object] = {}
 
 
+class ModelPrice(BaseModel):
+    """一个模型的每百万 Token 价格（用于折算对话费用）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    model: str
+    input_per_million: float = 0.0  # 未命中缓存的输入价格
+    output_per_million: float = 0.0  # 输出价格
+    cached_input_per_million: float | None = None  # 命中缓存的输入价格；None 沿用输入价
+    currency: str = "USD"
+
+
+class WebSearchConfig(BaseModel):
+    """网页搜索工具配置：provider 决定调用哪个外部搜索 API。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: str = DEFAULT_WEB_SEARCH_PROVIDER
+    api_key: SecretStr | None = None
+    base_url: str = ""
+    max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
+
+
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
 
@@ -166,6 +207,10 @@ class Settings(BaseModel):
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
     max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS  # 同时活跃的子代理上限
     subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
+    max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
+    structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
+    pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
+    web_search: WebSearchConfig | None = None  # 联网搜索配置；None 表示不注册 web_search
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
@@ -415,6 +460,72 @@ def _parse_plugins(file_cfg: Mapping[str, object]) -> tuple[PluginConfig, ...]:
     return tuple(plugins)
 
 
+def find_model_price(settings: Settings, model: str) -> ModelPrice | None:
+    """按模型名查价格配置；没有配置时返回 None（不猜价格）。"""
+    for price in settings.pricing:
+        if price.model == model:
+            return price
+    return None
+
+
+def _pricing_number(
+    item: Mapping[str, object], prefix: str, key: str, *, required: bool
+) -> float | None:
+    value = item.get(key)
+    if value is None:
+        if required:
+            raise ConfigError(f"{prefix}缺少 {key}")
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(float(value))
+        or value < 0
+    ):
+        raise ConfigError(f"{prefix}的 {key} 必须是非负有限数字")
+    return float(value)
+
+
+def _parse_pricing(file_cfg: Mapping[str, object]) -> tuple[ModelPrice, ...]:
+    """解析 [pricing] 表：键是模型名，值是每百万 Token 价格。"""
+    raw = file_cfg.get("pricing")
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件中的 pricing 必须是表（用 [pricing] 下按模型名配置）")
+    allowed = {"input_per_million", "output_per_million", "cached_input_per_million", "currency"}
+    prices: list[ModelPrice] = []
+    for name in sorted(raw):
+        item = raw[name]
+        prefix = f"pricing.{name} "
+        if not isinstance(item, dict):
+            raise ConfigError(f"{prefix}必须是表")
+        unknown = sorted(set(item) - allowed)
+        if unknown:
+            raise ConfigError(f"{prefix}有未知配置项：{'、'.join(unknown)}")
+        try:
+            model = normalize_model_name(name, f"{prefix}的模型名")
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        input_price = _pricing_number(item, prefix, "input_per_million", required=True)
+        output_price = _pricing_number(item, prefix, "output_per_million", required=True)
+        assert input_price is not None and output_price is not None
+        cached_price = _pricing_number(item, prefix, "cached_input_per_million", required=False)
+        currency = item.get("currency", "USD")
+        if not isinstance(currency, str) or not currency.strip():
+            raise ConfigError(f"{prefix}的 currency 必须是非空字符串")
+        prices.append(
+            ModelPrice(
+                model=model,
+                input_per_million=input_price,
+                output_per_million=output_price,
+                cached_input_per_million=cached_price,
+                currency=currency.strip(),
+            )
+        )
+    return tuple(prices)
+
+
 def find_model_option(settings: Settings, model: str) -> ModelOption | None:
     """按实际模型 id 查配置的选择器项；重复时取第一项。"""
     for option in settings.model_picker:
@@ -556,6 +667,169 @@ def _pick_clean_threshold(env: Mapping[str, str], file_cfg: Mapping[str, object]
     return value or None
 
 
+_WEB_SEARCH_DEFAULT_BASES = {
+    "deepseek": "https://api.deepseek.com",
+    "tavily": "https://api.tavily.com",
+    "brave": "https://api.search.brave.com",
+    "serper": "https://google.serper.dev",
+    "searxng": "",
+}
+_WEB_SEARCH_KEY_ENVS = {
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "tavily": ("TAVILY_API_KEY",),
+    "brave": ("BRAVE_SEARCH_API_KEY",),
+    "serper": ("SERPER_API_KEY",),
+    "searxng": (),
+}
+_WEB_SEARCH_ALLOWED_KEYS = {"provider", "api_key", "base_url", "max_results", "timeout_seconds"}
+
+
+def _web_search_value(
+    env: Mapping[str, str],
+    raw: Mapping[str, object],
+    env_names: tuple[str, ...],
+    key: str,
+) -> str | None:
+    """按环境变量 → 配置文件取一个字符串；未设置返回 None。"""
+    for name in env_names:
+        value = env.get(name, "").strip()
+        if value:
+            return value
+    value = raw.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"配置文件中的 web_search.{key} 必须是字符串")
+    return value.strip() or None
+
+
+def _web_search_int(
+    env: Mapping[str, str], raw: Mapping[str, object], env_names: tuple[str, ...], key: str
+) -> int | None:
+    raw_value: str | int | float | None = None
+    for name in env_names:
+        if value := env.get(name, "").strip():
+            raw_value = value
+            break
+    else:
+        candidate = raw.get(key)
+        if isinstance(candidate, (str, int, float)) and not isinstance(candidate, bool):
+            raw_value = candidate
+        elif candidate is not None:
+            raise ConfigError(f"web_search.{key} 必须是正整数：{candidate!r}")
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        raise ConfigError(f"web_search.{key} 必须是正整数：{raw_value!r}")
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"web_search.{key} 必须是正整数：{raw_value!r}") from exc
+    if not 1 <= parsed <= 10:
+        raise ConfigError(f"web_search.{key} 必须在 1 到 10 之间：{parsed}")
+    return parsed
+
+
+def _web_search_float(
+    env: Mapping[str, str], raw: Mapping[str, object], env_names: tuple[str, ...], key: str
+) -> float | None:
+    raw_value: str | int | float | None = None
+    for name in env_names:
+        if value := env.get(name, "").strip():
+            raw_value = value
+            break
+    else:
+        candidate = raw.get(key)
+        if isinstance(candidate, (str, int, float)) and not isinstance(candidate, bool):
+            raw_value = candidate
+        elif candidate is not None:
+            raise ConfigError(f"web_search.{key} 必须是正数：{candidate!r}")
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        raise ConfigError(f"web_search.{key} 必须是正数：{raw_value!r}")
+    try:
+        parsed = float(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"web_search.{key} 必须是正数：{raw_value!r}") from exc
+    if not 0 < parsed <= 120:
+        raise ConfigError(f"web_search.{key} 必须在 0 到 120 秒之间：{raw_value!r}")
+    return parsed
+
+
+def _infer_web_search_provider(env: Mapping[str, str]) -> str:
+    """未显式配置提供方时，按已设置的提供方默认 API key 环境变量推断，否则用默认（DeepSeek）。"""
+    if env.get("XSGENT_WEB_SEARCH_API_KEY", "").strip():
+        return DEFAULT_WEB_SEARCH_PROVIDER
+    for provider, names in _WEB_SEARCH_KEY_ENVS.items():
+        if any(env.get(name, "").strip() for name in names):
+            return provider
+    return DEFAULT_WEB_SEARCH_PROVIDER
+
+
+def _parse_web_search(
+    env: Mapping[str, str], file_cfg: Mapping[str, object]
+) -> WebSearchConfig | None:
+    """解析 [web_search] 表与 XSGENT_WEB_SEARCH_* 环境变量；都没有时返回 None。"""
+    raw = file_cfg.get("web_search")
+    if raw is not None and not isinstance(raw, dict):
+        raise ConfigError("配置文件中的 web_search 必须是表（用 [web_search] 配置）")
+    table: Mapping[str, object] = raw if isinstance(raw, dict) else {}
+    provider_key_envs = tuple(name for names in _WEB_SEARCH_KEY_ENVS.values() for name in names)
+    env_configured = any(
+        env.get(name, "").strip()
+        for names in (
+            WEB_SEARCH_PROVIDER_ENV,
+            WEB_SEARCH_API_KEY_ENV,
+            WEB_SEARCH_BASE_URL_ENV,
+            WEB_SEARCH_MAX_RESULTS_ENV,
+            WEB_SEARCH_TIMEOUT_ENV,
+            provider_key_envs,
+        )
+        for name in names
+    )
+    if raw is None and not env_configured:
+        return None
+    unknown = sorted(set(table) - _WEB_SEARCH_ALLOWED_KEYS)
+    if unknown:
+        raise ConfigError(f"web_search 有未知配置项：{'、'.join(unknown)}")
+    configured_provider = _web_search_value(env, table, WEB_SEARCH_PROVIDER_ENV, "provider")
+    provider = (configured_provider or _infer_web_search_provider(env)).lower()
+    if provider not in WEB_SEARCH_PROVIDERS:
+        choices = "、".join(WEB_SEARCH_PROVIDERS)
+        raise ConfigError(f"web_search.provider 只能是 {choices}：{provider!r}")
+    key_envs = (*WEB_SEARCH_API_KEY_ENV, *_WEB_SEARCH_KEY_ENVS[provider])
+    api_key = _web_search_value(env, table, key_envs, "api_key")
+    base_url = (
+        _web_search_value(env, table, WEB_SEARCH_BASE_URL_ENV, "base_url")
+        or _WEB_SEARCH_DEFAULT_BASES[provider]
+    )
+    if base_url and not base_url.startswith(("http://", "https://")):
+        raise ConfigError(f"web_search.base_url 必须以 http:// 或 https:// 开头：{base_url}")
+    if provider != "searxng" and not api_key:
+        raise ConfigError(
+            f"web_search 使用 {provider} 需要 api_key（配置文件 [web_search] 或 "
+            f"环境变量 {' / '.join(key_envs)}）"
+        )
+    if provider == "searxng" and not base_url:
+        raise ConfigError("web_search 使用 searxng 需要 base_url（例如 http://127.0.0.1:8080）")
+    max_results = (
+        _web_search_int(env, table, WEB_SEARCH_MAX_RESULTS_ENV, "max_results")
+        or DEFAULT_WEB_SEARCH_MAX_RESULTS
+    )
+    timeout_seconds = (
+        _web_search_float(env, table, WEB_SEARCH_TIMEOUT_ENV, "timeout_seconds")
+        or DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
+    )
+    return WebSearchConfig(
+        provider=provider,
+        api_key=SecretStr(api_key) if api_key else None,
+        base_url=base_url.rstrip("/"),
+        max_results=max_results,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def load_settings(
     *,
     env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
@@ -630,6 +904,22 @@ def load_settings(
         "subagent_timeout_seconds",
         DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     )
+    max_parallel_tools = _pick_int(
+        env,
+        MAX_PARALLEL_TOOLS_ENV,
+        file_cfg,
+        "max_parallel_tools",
+        DEFAULT_MAX_PARALLEL_TOOLS,
+    )
+    structured_max_attempts = _pick_int(
+        env,
+        STRUCTURED_MAX_ATTEMPTS_ENV,
+        file_cfg,
+        "structured_max_attempts",
+        DEFAULT_STRUCTURED_MAX_ATTEMPTS,
+    )
+    pricing = _parse_pricing(file_cfg)
+    web_search = _parse_web_search(env, file_cfg)
     from xsgent.persona import load_identity  # 延迟导入：persona 依赖本模块的 xsgent_home
 
     name_cfg = {**file_cfg, **load_identity()}
@@ -668,6 +958,10 @@ def load_settings(
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,
         subagent_timeout_seconds=subagent_timeout_seconds,
+        max_parallel_tools=max_parallel_tools,
+        structured_max_attempts=structured_max_attempts,
+        pricing=pricing,
+        web_search=web_search,
         agent_name=agent_name,
         user_name=user_name,
         model_picker=model_picker,

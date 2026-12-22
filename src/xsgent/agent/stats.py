@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from xsgent.agent.context import estimate_tokens
+from xsgent.agent.cost import calculate_cost, format_cost
+from xsgent.config import ModelPrice
 
 if TYPE_CHECKING:
     from xsgent.agent.session import Session
@@ -96,8 +98,14 @@ def _bar(part: int, total: int, width: int = 20) -> str:
     return "█" * filled + "·" * (width - filled)
 
 
-def format_stats(session: Session, system_prompt: str, tool_schemas: list[Any]) -> str:
-    """生成 /stats 文本。"""
+def format_stats(
+    session: Session,
+    system_prompt: str,
+    tool_schemas: list[Any],
+    *,
+    price: ModelPrice | None = None,
+) -> str:
+    """生成 /stats 文本；配置了价格时附带估算费用。"""
     stats = stats_for(session)
     usage = session.usage
     lines = ["会话效率统计", ""]
@@ -109,6 +117,12 @@ def format_stats(session: Session, system_prompt: str, tool_schemas: list[Any]) 
         + (f"（推理 {usage.reasoning_tokens:,}）" if usage.reasoning_tokens else "")
         + f" · 本进程请求 {stats.requests} 次"
     )
+    if price is not None:
+        cost = calculate_cost(usage, price)
+        lines.append(
+            f"估算费用：{format_cost(cost)}（输入 {cost.input_cost:.6f}、"
+            f"缓存 {cost.cached_input_cost:.6f}、输出 {cost.output_cost:.6f}）"
+        )
     lines.append("")
     lines.append("上下文构成（估算 tokens）：")
     parts: list[tuple[str, int]] = []
