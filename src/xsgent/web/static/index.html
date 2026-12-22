@@ -12,33 +12,7 @@
 <body>
 <nav id="topbar" aria-label="面板"></nav>
 <div id="offline" hidden>连接已断开，正在重连…</div>
-<main id="main">
-  <section id="sessions" class="panel" tabindex="-1" aria-label="会话"></section>
-  <div class="handle vertical" data-resize="sessions"></div>
-  <div id="center">
-    <section id="chat" class="panel" aria-label="对话">
-      <div id="transcript" tabindex="-1"></div>
-      <div id="suggestions" hidden></div>
-      <div id="goal" hidden></div>
-      <div id="activity" role="status" hidden></div>
-      <div id="slash-menu" role="listbox" hidden></div>
-      <form id="composer">
-        <span id="prefix" aria-hidden="true">❯</span>
-        <textarea id="prompt" rows="1" aria-label="输入消息" placeholder="输入问题，或输入 / 查看命令…（Shift+Enter 换行）"></textarea>
-        <button id="stop" type="button" class="danger" hidden>中断</button>
-        <button id="send" class="primary">发送</button>
-      </form>
-    </section>
-    <div class="handle horizontal" data-resize="terminal"></div>
-    <section id="terminal" class="panel" aria-label="终端"></section>
-  </div>
-  <div class="handle vertical" data-resize="right"></div>
-  <div id="right">
-    <section id="files" class="panel" tabindex="-1" aria-label="目录"></section>
-    <section id="git" class="panel" tabindex="-1" aria-label="Git"></section>
-    <section id="agents" class="panel" tabindex="-1" aria-label="子代理"></section>
-  </div>
-</main>
+<main id="main"></main>
 <footer id="status"></footer>
 <div id="toasts" role="status"></div>
 </body>

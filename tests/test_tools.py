@@ -118,6 +118,24 @@ async def test_write_file_creates_parent_dirs(tmp_path: Path) -> None:
     assert "已写入" in result
 
 
+async def test_write_file_overwrite_reports_diff(tmp_path: Path) -> None:
+    """覆盖已有文件时结果附上 diff，界面能直接展开增删；内容没变时说明一句。"""
+    registry = _registry(tmp_path)
+    (tmp_path / "a.txt").write_text("一\n二\n", encoding="utf-8")
+    await registry.execute("read_file", json.dumps({"path": "a.txt"}))  # 改已有文件前必须先读
+
+    result = await registry.execute(
+        "write_file", json.dumps({"path": "a.txt", "content": "一\n三\n"})
+    )
+    assert "覆盖原文件" in result
+    assert "-二" in result and "+三" in result
+
+    same = await registry.execute(
+        "write_file", json.dumps({"path": "a.txt", "content": "一\n三\n"})
+    )
+    assert "内容与原文件相同" in same and "@@" not in same
+
+
 async def test_write_file_rejects_outside_path(tmp_path: Path) -> None:
     """write_file 同样不能写到工作目录之外。"""
     workspace = tmp_path / "ws"

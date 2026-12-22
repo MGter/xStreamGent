@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import hmac
@@ -305,6 +306,10 @@ def create_app(hub: Hub, token: str) -> Starlette:
             if view is None and not target:
                 raise HubError("会话还没打开，请刷新页面")
             spec = ssh_spec(target) if target else workspace_spec(view.root)  # type: ignore[union-attr]
+            # 每个终端面板一个编号：编号不同各开一个 shell，相同（复制出来的面板）就共用同一个
+            slot = socket.query_params.get("slot", "")
+            if slot:
+                spec = dataclasses.replace(spec, key=f"{spec.key}#{slot[:40]}")
             columns = int(socket.query_params.get("columns", "80"))
             lines = int(socket.query_params.get("lines", "24"))
             session = terminals.get(spec, columns=columns, lines=lines)

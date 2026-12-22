@@ -82,6 +82,75 @@ def diff_line_style(line: str) -> str | None:
     return None
 
 
+THINKING_PREFIX = "💭 "  # 思考过程那条系统行的开头
+_OPEN_LINES = 14  # 多行系统消息不超过这么多行时默认展开
+
+
+def opens_by_default(message: str) -> bool:
+    """多行系统消息是否默认展开：思考过程总是展开，标了“点击展开”的长文（系统提示词）收起。"""
+    first, _, rest = message.partition("\n")
+    if first.startswith(THINKING_PREFIX):
+        return True
+    if "点击展开" in first:
+        return False
+    return rest.count("\n") < _OPEN_LINES
+
+
+# 改文件的工具结果默认展开时最多显示的行数（新建文件按内容逐行显示为新增）
+CHANGE_VIEW_LINES = 120
+_FILE_TOOLS = ("write_file", "edit_file")
+
+
+@dataclass(frozen=True)
+class ChangeView:
+    """write_file / edit_file 结果里的增删：界面默认展开显示，像 Claude Code 那样。"""
+
+    path: str
+    new_file: bool
+    added: int
+    removed: int
+    lines: tuple[str, ...]  # 可直接按 diff 着色的行（含 ---/+++/@@ 头）
+    truncated: bool
+
+
+def change_view(call: ToolCall | None, result: str | None) -> ChangeView | None:
+    """从改文件工具的调用与结果里取出增删；不是改文件、失败或没有改动时返回 None。"""
+    if call is None or call.name not in _FILE_TOOLS or not result:
+        return None
+    if result.startswith("错误：") or not result.startswith(("已编辑", "已写入")):
+        return None
+    try:
+        args = json.loads(call.arguments or "{}")
+    except json.JSONDecodeError:
+        return None
+    path = args.get("path") if isinstance(args, dict) else None
+    if not isinstance(path, str):
+        return None
+    body = result.splitlines()[1:]
+    if looks_like_diff("\n".join(body)):
+        while body and not body[0].startswith("--- "):
+            body.pop(0)
+        diff: list[str] = []
+        for line in body:  # diff 之后可能跟着语法检查等说明，到那里为止
+            if not line.startswith((" ", "+", "-", "@", "\\")):
+                break
+            diff.append(line)
+        omitted = any(line.startswith("...[diff 还有") for line in body)
+        added = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
+        removed = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
+        truncated = omitted or len(diff) > CHANGE_VIEW_LINES
+        return ChangeView(path, False, added, removed, tuple(diff[:CHANGE_VIEW_LINES]), truncated)
+    content = args.get("content")
+    if call.name != "write_file" or not isinstance(content, str) or "覆盖原文件" in result:
+        return None
+    if "内容与原文件相同" in result:
+        return None
+    rows = content.splitlines()
+    lines = [f"+++ b/{path}", f"@@ -0,0 +1,{len(rows)} @@"]
+    lines += ["+" + row for row in rows[:CHANGE_VIEW_LINES]]
+    return ChangeView(path, True, len(rows), 0, tuple(lines), len(rows) > CHANGE_VIEW_LINES)
+
+
 def prettify_arguments(call: ToolCall, *, max_chars: int = _ARGS_MAX_CHARS) -> str:
     """把调用参数转成缩进 JSON 文本；解析失败原样显示，太长时截断。"""
     try:

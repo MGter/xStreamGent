@@ -23,7 +23,15 @@ from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider
-from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
+from xsgent.agent.session import (
+    ExternalChange,
+    Session,
+    SessionBusyError,
+    SessionError,
+    SessionStore,
+    fork_cut,
+    fork_session,
+)
 from xsgent.cli import (
     SLASH_COMMANDS,
     _handle_goal_command,
@@ -79,6 +87,7 @@ _log = get_logger(__name__)
 _MAX_IDLE_VIEWS = 12  # 没人看的空闲会话最多在内存里保留几个
 _MAX_CLIENT_QUEUE = 5000  # 浏览器跟不上时断开它，重连后拿完整快照
 _SUBAGENT_POLL_SECONDS = 0.5
+_EXTERNAL_POLL_SECONDS = 2.0  # 检查会话是否被别处（TUI / 命令行）写过的间隔
 _ARGS_MAX_CHARS = 100_000
 
 
@@ -91,11 +100,15 @@ class HubError(Exception):
 
 
 class Client:
-    """一个浏览器连接：待发送的事件队列与它正在看的会话。"""
+    """一个浏览器连接：待发送的事件队列与它正在看的会话。
+
+    一个页面可以分成多个面板，每个对话面板看一个会话，几个面板也可以看同一个会话（像 tmux
+    的多个窗格挂在同一会话上）：所以记的是会话集合，事件按会话 id 推送，由页面分发给面板。
+    """
 
     def __init__(self) -> None:
         self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        self.session_id: str | None = None
+        self.sessions: set[str] = set()
         self._dropped = False
 
     def send(self, event: dict[str, Any]) -> None:
@@ -203,6 +216,7 @@ class Hub:
 
     def start(self) -> None:
         self._spawn(self._watch_subagents(), "subagents")
+        self._spawn(self._watch_external(), "external")
         self._spawn(model_catalog.refresh_in_background(self.settings), "models")
 
     async def aclose(self) -> None:
@@ -236,11 +250,11 @@ class Hub:
 
     def _publish(self, view: View, event: dict[str, Any]) -> None:
         for client in self.clients:
-            if client.session_id == view.session.id:
+            if view.session.id in client.sessions:
                 client.send({**event, "session": view.session.id})
 
     def _viewed(self, view: View) -> bool:
-        return any(client.session_id == view.session.id for client in self.clients)
+        return any(view.session.id in client.sessions for client in self.clients)
 
     def _toast(self, text: str, level: str = "info") -> None:
         self.broadcast({"type": "toast", "text": text, "level": level})
@@ -281,11 +295,11 @@ class Hub:
 
     async def _open(self, session_id: str) -> View:
         view = self.views.get(session_id)
-        if view is not None and not view.busy and view.file_size() != view.synced_size:
-            # TUI 等其他进程写过这个会话：丢掉内存里的旧副本，否则会接着旧历史往下说
-            self._cancel_suggestions(view)
-            del self.views[session_id]
-            view = None
+        if view is not None and not view.busy:
+            # TUI 等其他进程写过这个会话：原地同步，否则会接着旧历史往下说
+            change = await asyncio.to_thread(view.session.sync_external)
+            if change is not None:
+                self._apply_external(view, change)
         if view is None:
             session = await asyncio.to_thread(self.store.load, session_id)
             problem = workspace_problem(session)
@@ -331,6 +345,13 @@ class Hub:
             _log.warning("系统提示词预览失败：%s", exc)
             return
         view.renderer.info(text)
+
+    def _discard_if_blank(self, view: View) -> None:
+        """离开一个什么都没输入过的会话时把它删掉（还有别的浏览器在看、或在忙的保留）。"""
+        if view.busy or self._viewed(view) or not self.store.discard_if_blank(view.session):
+            return
+        self._cancel_suggestions(view)
+        self.views.pop(view.session.id, None)
 
     def _prune(self) -> None:
         idle = [
@@ -447,10 +468,20 @@ class Hub:
             if not session_id:
                 session_id = self._create(self.root).id
         view = await self._open(session_id)
-        return self._show(client, view)
+        return self._show(client, view, args)
 
-    def _show(self, client: Client, view: View) -> dict[str, Any]:
-        client.session_id = view.session.id
+    def _show(
+        self, client: Client, view: View, args: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """让 client 开始接收 view 的事件并返回快照。
+
+        ``args["leave"]`` 是发起操作的面板原来看的会话：页面上没有别的面板再看它时才会带上，
+        这里停止推送，空白会话顺手删掉。
+        """
+        client.sessions.add(view.session.id)
+        leave = (args or {}).get("leave")
+        if isinstance(leave, str) and leave and leave != view.session.id:
+            self._leave(client, leave)
         view.last_active = time.monotonic()
         if view.unread:
             view.unread = False
@@ -458,9 +489,21 @@ class Hub:
         self._changed()
         return self._snapshot(view)
 
+    def _leave(self, client: Client, session_id: str) -> None:
+        client.sessions.discard(session_id)
+        previous = self.views.get(session_id)
+        if previous is not None:
+            self._discard_if_blank(previous)
+
+    async def op_session__close(self, client: Client, args: dict[str, Any]) -> None:
+        """页面上最后一个看这个会话的面板关掉了：停止推送它的事件。"""
+        self._leave(client, _text(args, "session"))
+        self._changed()
+
     async def op_session__new(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """新建会话；不给 cwd 时沿用 args.session（发起的面板正在看的会话）的工作区。"""
         cwd = _text(args, "cwd")
-        current = self.views.get(client.session_id or "")
+        current = self.views.get(_text(args, "session"))
         root = current.root if current is not None else self.root
         if cwd:
             root = Path(cwd).expanduser()
@@ -471,7 +514,7 @@ class Hub:
                 raise HubError(f"本机目录与当前远程工作区路径相同（{root}），请先断开远程")
         elif workspace_for(root) is None and not root.is_dir():
             raise HubError(f"工作区不存在：{root}")
-        return self._show(client, await self._open(self._create(root).id))
+        return self._show(client, await self._open(self._create(root).id), args)
 
     async def op_session__rename(self, client: Client, args: dict[str, Any]) -> None:
         del client
@@ -504,7 +547,7 @@ class Hub:
         is_user = item.kind == "user"
         upto = index if is_user else fork_cut(view.session.messages, index)
         fork = fork_session(view.session, upto, cwd=view.root)
-        snapshot = self._show(client, await self._open(fork.id))
+        snapshot = self._show(client, await self._open(fork.id), args)
         return {**snapshot, "draft": item.data["text"].strip() if is_user else ""}
 
     @staticmethod
@@ -542,6 +585,39 @@ class Hub:
             return {"path": str(resolved), "parent": str(resolved.parent), "folders": names}
 
         return await asyncio.to_thread(scan)
+
+    async def op_folders__create(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """在本机 parent 目录下新建一个名为 name 的子目录（新建会话前用），返回它的路径。"""
+        del client
+        name = _text(args, "name").strip()
+        if (
+            not name
+            or name in (".", "..")
+            or any(ch in name for ch in "/\\\0")
+            or len(name.encode("utf-8")) > 255
+        ):
+            raise HubError(f"目录名不合法：{name!r}（不能为空、不能含 / 或 \\，也不能是 . 或 ..）")
+        parent = Path(_text(args, "parent") or str(self.root)).expanduser()
+
+        def create() -> str:
+            base = parent.resolve(strict=True)
+            if not base.is_dir():
+                raise HubError(f"不是目录：{base}")
+            target = base / name
+            try:
+                target.mkdir()
+            except FileExistsError as exc:
+                raise HubError(f"已存在同名文件或目录：{target}") from exc
+            return str(target)
+
+        try:
+            path = await asyncio.to_thread(create)
+        except FileNotFoundError as exc:
+            raise HubError(f"目录不存在：{parent}") from exc
+        except PermissionError as exc:
+            raise HubError(f"没有权限在 {parent} 下创建目录") from exc
+        _log.info("新建目录 %s", path)
+        return {"path": path}
 
     # ---- 输入与回合 -----------------------------------------------------------------
 
@@ -656,6 +732,10 @@ class Hub:
         self, view: View, question: str, *, swarm_workers: int | None = None
     ) -> None:
         renderer = view.renderer
+        # 先同步别处写入的内容，让浏览器里看到的历史与模型看到的一致
+        change = await asyncio.to_thread(view.session.sync_external)
+        if change is not None:
+            self._apply_external(view, change)
         renderer.user(question)
         try:
             registry = workspace_registry(
@@ -677,6 +757,9 @@ class Hub:
         except (LLMError, AgentError) as exc:
             view.state = "failed"
             renderer.error(f"错误：{exc}")
+        except SessionBusyError as exc:  # 别处正在这个会话里跑回合
+            view.state = "failed"
+            renderer.error(str(exc))
         except asyncio.CancelledError:
             renderer.info(renderer.cancel_message())
             raise
@@ -719,9 +802,11 @@ class Hub:
             fresh.queue.extend(view.queue)
             view.queue.clear()
             for client in self.clients:
-                if client.session_id == previous.id:
-                    client.session_id = session.id
-                    client.send({"type": "switch", "snapshot": self._snapshot(fresh)})
+                if previous.id in client.sessions:
+                    client.sessions.discard(previous.id)
+                    client.sessions.add(session.id)
+                    event = {"type": "switch", "from": previous.id, "session": previous.id}
+                    client.send({**event, "snapshot": self._snapshot(fresh)})
             if fresh.queue:
                 self._start_input(fresh, fresh.queue.popleft())
 
@@ -848,6 +933,30 @@ class Hub:
                 }
             )
         return rows[::-1]
+
+    async def _watch_external(self) -> None:
+        """定期检查已打开的会话有没有被别处（TUI / 命令行 / 另一个 Web）写过，有就同步并提示。"""
+        while True:
+            await asyncio.sleep(_EXTERNAL_POLL_SECONDS)
+            for view in list(self.views.values()):
+                if view.busy:
+                    continue  # 本进程正在写：回合开始时已同步过，结束后再看
+                try:
+                    change = await asyncio.to_thread(view.session.sync_external)
+                except SessionError as exc:
+                    _log.info("同步会话 %s 失败：%s", view.session.id, exc)
+                    continue
+                if change is not None:
+                    self._apply_external(view, change)
+
+    def _apply_external(self, view: View, change: ExternalChange) -> None:
+        """会话已按磁盘内容原地更新：重建对话条目，推给正在看的浏览器，并说明是谁改的。"""
+        _log.info("会话 %s 在别处有更新：%s", view.session.id, change.describe())
+        view.renderer.replay(view.session)
+        view.renderer.info(f"⚠ 此会话在别处有更新，已同步：{change.describe()}")
+        view.synced_size = view.file_size()
+        self._publish(view, {"type": "switch", "snapshot": self._snapshot(view)})
+        self._changed(view)
 
     async def _watch_subagents(self) -> None:
         """子代理进度只记在内存里、没有事件：有人看着时定期比较，变了才推送。"""
@@ -1036,8 +1145,8 @@ class Hub:
     # ---- 设置 ----------------------------------------------------------------------
 
     async def op_settings__get(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        view = self.views.get(client.session_id or "")
-        del args
+        del client
+        view = self.views.get(_text(args, "session"))
         current = self.settings
         root = view.root if view is not None and workspace_for(view.root) is None else None
         experts = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
@@ -1121,7 +1230,7 @@ class Hub:
         )
         refresh_models = settings.base_url != self.settings.base_url
         self.settings = settings
-        view = self.views.get(client.session_id or "")
+        view = self.views.get(_text(args, "session"))
         if names_changed:
             persona.save_identity(user_name=user_name, agent_name=agent_name)
             if view is not None:  # 与 TUI 一致：当前会话跟着改名
@@ -1209,7 +1318,7 @@ class Hub:
                 self._drop_pending()
                 self._pending_remote = workspace
                 return {"pick": await self._browse(workspace, str(workspace.root))}
-            return await self._enter_remote(client, workspace, session)
+            return await self._enter_remote(client, workspace, session, args)
 
     @staticmethod
     async def _start_workspace(workspace: RemoteWorkspace, *, password: bool = False) -> None:
@@ -1260,14 +1369,18 @@ class Hub:
                     if pending is not None:
                         close_in_background(pending)
                 workspace = moved
-            return await self._enter_remote(client, workspace, None)
+            return await self._enter_remote(client, workspace, None, args)
 
     async def op_remote__cancel(self, client: Client, args: dict[str, Any]) -> None:
         del client, args
         self._drop_pending()
 
     async def _enter_remote(
-        self, client: Client, workspace: RemoteWorkspace, session: Session | None
+        self,
+        client: Client,
+        workspace: RemoteWorkspace,
+        session: Session | None,
+        args: dict[str, Any],
     ) -> dict[str, Any]:
         previous = remote_active.active()
         try:  # 连接期间排队的输入可能又跑了起来，切换前再确认一次
@@ -1279,40 +1392,48 @@ class Hub:
         remote_active.set_active(workspace)
         if previous is not None and previous is not workspace:
             close_in_background(previous)
-        self._drop_stale_views(keep=client)
+        self._drop_stale_views(client, _text(args, "leave"))
         session_id = session.id if session is not None else self._create(workspace.root).id
         view = await self._open(session_id)
         view.renderer.info(
             f"已连接：{workspace.describe()}\n工作区：{workspace.root}；"
             "/remote cd 更换目录，/remote off 断开。"
         )
-        return self._show(client, view)
+        return self._show(client, view, args)
 
     async def op_remote__off(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """断开远端；正在看远端会话的浏览器回到本机会话。"""
         async with self._remote_lock:
             self._remote_conflict()
             workspace = remote_active.active()
-            current = self.views.get(client.session_id or "")
+            current = self.views.get(_text(args, "session"))
             remote_active.set_active(None)
             if workspace is not None:
                 close_in_background(workspace)
-            self._drop_stale_views(keep=client)
+            self._drop_stale_views(client, _text(args, "session"))
             if current is not None and current.session.remote is None:
-                return self._show(client, current)
-            return await self.op_session__open(client, {**args, "session": ""})
+                return self._show(client, current, args)
+            return await self.op_session__open(
+                client, {**args, "session": "", "leave": _text(args, "session")}
+            )
 
-    def _drop_stale_views(self, keep: Client) -> None:
-        """丢掉已不属于当前远端的会话界面；会话文件保留，重新连接后可再打开。"""
+    def _drop_stale_views(self, origin: Client, origin_session: str) -> None:
+        """丢掉已不属于当前远端的会话界面；会话文件保留，重新连接后可再打开。
+
+        发起切换的那个面板（origin 的 origin_session）会拿到新快照，不另发“已关闭”。
+        """
         for view in list(self.views.values()):
             if view.running or workspace_problem(view.session) is None:
                 continue
             self._cancel_suggestions(view)
             del self.views[view.session.id]
             for client in self.clients:
-                if client is not keep and client.session_id == view.session.id:
-                    client.session_id = None
-                    client.send({"type": "closed", "text": "远程工作区已切换，此会话已关闭"})
+                if view.session.id not in client.sessions:
+                    continue
+                client.sessions.discard(view.session.id)
+                if client is not origin or view.session.id != origin_session:
+                    text = "远程工作区已切换，此会话已关闭"
+                    client.send({"type": "closed", "session": view.session.id, "text": text})
 
     async def op_ssh__hosts(self, client: Client, args: dict[str, Any]) -> list[str]:
         del client, args

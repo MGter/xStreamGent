@@ -181,8 +181,8 @@ class TuiRenderer:
                 self._queue.task_done()
 
     async def _dispatch(self, kind: str, payload: Any) -> None:
-        if kind == "user":
-            await self._mount(UserMessage(self.user_name, payload))
+        if kind == "user":  # 自己提问：不管翻到哪里都回到最新
+            await self._mount(UserMessage(self.user_name, payload), force=True)
         elif kind == "text":
             await self._write_text(payload)
         elif kind == "tool_call":
@@ -256,8 +256,8 @@ class TuiRenderer:
             self._stream_widget = None
             await stream.stop()
 
-    async def _mount(self, widget: Widget) -> None:
-        await self._app.mount_message(widget, scroll=self.scroll)
+    async def _mount(self, widget: Widget, *, force: bool = False) -> None:
+        await self._app.mount_message(widget, scroll=self.scroll, force=force)
         self._last_scroll = time.monotonic()
 
     def _scroll_throttled(self) -> None:

@@ -386,6 +386,8 @@ async def test_reopen_picks_up_messages_written_by_the_tui(site: Site) -> None:
         SessionStore().load(session).append_message({"role": "user", "content": "来自 TUI"})
         items = (await browser.call("session.open", session=session))["items"]
         assert any(item.get("text") == "来自 TUI" for item in items)
+        # 说明是谁改了什么
+        assert any("别处有更新" in str(item.get("text")) for item in items)
 
 
 async def test_subagent_progress_and_details(site: Site) -> None:
@@ -529,3 +531,91 @@ async def test_terminal_survives_page_reload(site: Site, monkeypatch: pytest.Mon
             while isinstance(data := await asyncio.wait_for(socket.recv(), 10), bytes):
                 pass
             assert json.loads(data) == {"exit": 3}
+
+
+async def test_blank_session_is_deleted_when_switching_away(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新开的会话一句话没说就切走：会话被删掉，不留在列表里；说过话的保留。"""
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn())
+    async with site.browser() as browser:
+        used = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=used, text="第一问")
+        await browser.finished()
+        blank = (await browser.call("session.new", session=used))["meta"]["id"]
+        # 页面上没有别的面板再看 blank：带上 leave，服务端停止推送并删掉空白会话
+        await browser.call("session.open", session=used, leave=blank)
+        ids = {row["id"] for row in await browser.call("sessions.list")}
+        assert used in ids and blank not in ids
+        assert blank not in site.hub.views
+
+
+async def test_one_page_watches_several_sessions(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一个页面分成多个对话面板：同时收到几个会话的事件；关掉最后一个看某会话的面板就不再推送。"""
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn())
+    async with site.browser() as browser:
+        first = (await browser.call("session.open", session=""))["meta"]["id"]
+        second = (await browser.call("session.new", session=first))["meta"]["id"]
+        assert first != second
+        for session in (first, second):
+            await browser.call("input", session=session, text=f"问 {session[-4:]}")
+            delta = await browser.until(
+                lambda e, s=session: e["type"] == "delta" and e["session"] == s
+            )
+            assert delta["text"] == f"问 {session[-4:]}"
+        await browser.call("session.close", session=second)
+        await browser.call("input", session=second, text="没人看")
+        await browser.call("input", session=first, text="还在看")
+        await browser.until(lambda e: e["type"] == "delta" and e["text"] == "还在看")
+        assert not any(e.get("session") == second and e["type"] == "delta" for e in browser.events)
+        assert second in site.hub.views  # 说过话的会话保留，只是不再推给这个页面
+
+
+async def test_file_changes_are_sent_expanded(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """改文件的工具条目直接带上增删，浏览器不用再点开取详情。"""
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(tool="write_file"))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="写")
+        approval = await browser.until(lambda e: e["type"] == "approval")
+        await browser.call(
+            "approve", session=session, approval=approval["approval"]["id"], outcome="once"
+        )
+        event = await browser.until(
+            lambda e: e["type"] == "item" and e["item"].get("status") == "success"
+        )
+        change = event["item"]["change"]
+        assert change["newFile"] and change["added"] == 1 and "+x" in change["lines"]
+
+
+async def test_create_folder_then_open_session_in_it(site: Site) -> None:
+    """会话栏“新建目录…”：在父目录下建目录并在其中开会话；非法名字和重名报错。"""
+    async with site.browser() as browser:
+        await browser.call("session.open", session="")
+        created = await browser.call("folders.create", parent=str(site.root), name="新项目")
+        path = Path(created["path"])
+        assert path == site.root.resolve() / "新项目" and path.is_dir()
+        snapshot = await browser.call("session.new", cwd=str(path))
+        assert snapshot["meta"]["id"] in site.hub.views
+        for bad in ("", "..", "a/b"):
+            with pytest.raises(Exception, match="目录名不合法"):
+                await browser.call("folders.create", parent=str(site.root), name=bad)
+        with pytest.raises(Exception, match="已存在"):
+            await browser.call("folders.create", parent=str(site.root), name="新项目")
+
+
+async def test_external_write_is_pushed_to_open_browser(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """浏览器开着会话、什么都不做：别处写入后，后台检查会主动推新快照并说明是谁改的。"""
+    monkeypatch.setattr(hub_module, "_EXTERNAL_POLL_SECONDS", 0.05)
+    site.hub._spawn(site.hub._watch_external(), "external-test")  # pyright: ignore[reportPrivateUsage]
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        SessionStore().load(session).append_message({"role": "user", "content": "来自命令行"})
+        event = await browser.until(lambda e: e["type"] == "switch")
+        texts = [str(item.get("text")) for item in event["snapshot"]["items"]]
+        assert "来自命令行" in texts
+        assert any("别处有更新" in text for text in texts)

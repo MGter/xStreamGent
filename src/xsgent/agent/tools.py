@@ -398,6 +398,10 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     if path.is_dir():
         raise ToolError(f"目标是目录，不是文件：{args.path}")
     context.check_writable(path, args.path)
+    previous: str | None = None
+    if path.is_file():  # 覆盖已有文件：记下旧内容，结果里附上 diff，界面直接展开增删
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            previous = path.read_text(encoding="utf-8")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)  # 自动创建不存在的父目录
         path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
@@ -408,7 +412,13 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     from xsgent.agent.syntax_check import syntax_note
 
     shown = context.display_path(path)
-    return f"已写入 {shown}（{len(args.content)} 字符）" + syntax_note(path, args.content)
+    note = syntax_note(path, args.content)
+    if previous is None:
+        return f"已写入 {shown}（{len(args.content)} 字符）" + note
+    if previous == args.content:
+        return f"已写入 {shown}（{len(args.content)} 字符，内容与原文件相同）" + note
+    diff = _edit_diff(previous, args.content, shown.as_posix())
+    return f"已写入 {shown}（{len(args.content)} 字符，覆盖原文件）\n{diff}" + note
 
 
 def _edit_diff(old_text: str, new_text: str, shown: str) -> str:

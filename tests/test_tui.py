@@ -1107,7 +1107,9 @@ async def test_approval_y_allows_once(monkeypatch: Any, tmp_path: Path) -> None:
         assert outcomes == [ApprovalOutcome.ALLOWED_ONCE]
         results = list(app.query(ToolResultBlock))
         assert len(results) == 1
-        assert "已写入" in _plain(results[0])
+        # 改文件的调用默认展开增删（新文件按内容逐行显示为新增）
+        shown = _plain(results[0])
+        assert "+2 -0" in shown and "+new line" in shown
 
 
 async def test_ctrl_c_cancels_running_turn(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1959,6 +1961,7 @@ def _gated_turn(gates: dict[str, asyncio.Event], log: list[str]) -> FakeTurn:
         take_interjections: Any = None,
     ) -> None:
         log.append(f"start:{question}")
+        session.append_message({"role": "user", "content": question})  # 同真实回合：提问入会话
         renderer.text(f"answer to {question}")
         gate = gates.get(question)
         if gate is not None:
@@ -2443,3 +2446,161 @@ async def test_settings_feature_tabs_save_experts_hooks_skills(
     hooks = feat.load_hooks()
     assert hooks[0].command == "true" and hooks[0].matcher == "run_command"
     assert "cpp-build" not in [s.name for s in feat.load_features(tmp_path).skills]
+
+
+async def test_blank_session_is_deleted_when_switching_away(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """新建会话后什么都没输入就切走：会话文件删除、列表里消失；留了草稿的保留。"""
+    app, first = _make_app(monkeypatch, tmp_path)
+    first.append_message({"role": "user", "content": "hi"})
+    store = app._store  # pyright: ignore[reportPrivateUsage]
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pilot.pause()
+        await app.new_session()
+        blank = app.session
+        await app._activate_session(first, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        assert not store.path_for(blank.id).exists()
+        assert blank.id not in app._views  # pyright: ignore[reportPrivateUsage]
+        assert store.path_for(first.id).exists()
+
+        await app.new_session()
+        drafted = app.session
+        app.query_one("#prompt", PromptInput).value = "还没发出去的话"
+        await app._activate_session(first, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        assert store.path_for(drafted.id).exists()
+
+
+async def test_welcome_banner_is_pinned_above_transcript(monkeypatch: Any, tmp_path: Path) -> None:
+    """会话状态卡固定在对话区顶部（不在滚动区里），切换会话时就地刷新为新会话。"""
+    app, first = _make_app(monkeypatch, tmp_path)
+    first.append_message({"role": "user", "content": "hi"})
+    async with app.run_test(size=(120, 34)) as pilot:
+        await pilot.pause()
+        banner = app.query_one(WelcomeBanner)
+        assert banner.parent is app.query_one("#chat")
+        assert not list(app.query_one("#transcript").query(WelcomeBanner))
+        await app.new_session()
+        await pilot.pause()
+        assert app.query_one(WelcomeBanner) is banner
+        assert app.session.id in _plain(banner)
+
+
+async def test_prompt_accepts_multiline_paste_and_grows_to_five_lines(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """输入框：粘贴多行原样保留，Ctrl+J 换行，Enter 整段发送；高度随内容增长、最多 5 行。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    sent: list[str] = []
+
+    async def fake_turn(
+        settings: Settings, question: str, registry: Any, session: Session, renderer: Any, **_: Any
+    ) -> None:
+        sent.append(question)
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", fake_turn)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.focus()
+        assert prompt.size.height == 1
+        app.post_message(events.Paste("第一行\n第二行"))  # 同真实粘贴：先到 App 再转给焦点
+        await pilot.pause()
+        assert prompt.value == "第一行\n第二行" and prompt.size.height == 2
+        await pilot.press("ctrl+j", "x")
+        await pilot.pause()
+        assert prompt.value == "第一行\n第二行\nx"
+        prompt.value = "\n".join(str(i) for i in range(9))
+        await pilot.pause()
+        assert prompt.size.height == 5  # 超过 5 行在框内滚动
+        prompt.value = "第一行\n第二行"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        assert sent == ["第一行\n第二行"] and prompt.value == ""
+
+
+async def test_prompt_arrows_move_between_lines_before_browsing_history(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """多行输入时 ↑/↓ 先在行间移动光标，到了第一行/最后一行才切换历史。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.focus()
+        prompt.remember("旧问题")
+        prompt.value = "a\nb"
+        await pilot.press("up")
+        assert prompt.value == "a\nb" and prompt.cursor_location[0] == 0
+        await pilot.press("up")
+        assert prompt.value == "旧问题"
+        await pilot.press("down")
+        assert prompt.value == "a\nb"
+
+
+async def test_panel_close_button_hides_panel(monkeypatch: Any, tmp_path: Path) -> None:
+    """每个打开的面板右上角有 ✕，点击即关闭该面板；面板关闭后 ✕ 也隐藏。"""
+    from xsgent.tui.widgets import PanelCloseButton
+
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("f3")
+        files = app.query_one("#files")
+        button = next(b for b in app.query(PanelCloseButton) if b.panel == "files")
+        await _until(pilot, lambda: button.display and button.region.width == 3)
+        assert button.region.y == files.region.y  # 压在面板顶边框上
+        assert button.region.right == files.region.right - 2
+        await pilot.click(offset=(button.region.x + 1, button.region.y))
+        await pilot.pause()
+        assert not files.display
+        await _until(pilot, lambda: not button.display)
+        chat_button = next(b for b in app.query(PanelCloseButton) if b.panel == "chat")
+        assert chat_button.display  # 对话面板仍开着，它的 ✕ 还在
+
+
+async def test_external_write_is_synced_and_explained(monkeypatch: Any, tmp_path: Path) -> None:
+    """别处（Web / 另一个 TUI）往当前会话写了消息：TUI 同步、重画对话区并说明是谁改的。"""
+    app, session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        other = app._store.load(session.id)  # pyright: ignore[reportPrivateUsage]
+        other.append_message({"role": "user", "content": "网页上问的"})
+        await app._check_external()  # pyright: ignore[reportPrivateUsage]
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+        assert [m.get("content") for m in session.messages] == ["网页上问的"]
+        assert any("网页上问的" in _plain(w) for w in app.query(UserMessage))
+        notes = [_plain(w) for w in app.query(SystemLine)]
+        assert any("别处有更新" in n and "追加了 1 条消息" in n for n in notes)
+
+
+async def test_scrolled_up_transcript_is_not_dragged_down(monkeypatch: Any, tmp_path: Path) -> None:
+    """往上翻看时新消息不把视图拽回底部，底部出现“回到最新”并计数；Ctrl+End 回到最新。"""
+    from xsgent.tui.widgets import JumpToLatest, TranscriptScroll
+
+    app, _session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        scroll = app.query_one(TranscriptScroll)
+        for index in range(40):
+            await app.mount_message(SystemLine(f"第 {index} 行"))
+        await pilot.pause()
+        assert scroll.is_vertical_scroll_end
+        bar = app.query_one(JumpToLatest)
+        assert not bar.display
+
+        scroll.scroll_home(animate=False)
+        await pilot.pause()
+        await app.mount_message(SystemLine("新来的"))
+        await app.mount_message(SystemLine("又一条"))
+        await pilot.pause()
+        assert scroll.scroll_y == 0
+        assert bar.display and bar.unseen == 2
+
+        await pilot.press("ctrl+end")
+        await pilot.pause()
+        assert scroll.is_vertical_scroll_end and not bar.display

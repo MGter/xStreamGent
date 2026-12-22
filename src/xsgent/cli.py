@@ -79,11 +79,49 @@ from xsgent.render import (  # 终端输出的角色化排版
 from xsgent.status import StatusPhase  # 任务活动阶段
 
 if TYPE_CHECKING:
+    from xsgent.agent.instruction_cleaning import InstructionCleaning
     from xsgent.remote.client import RemoteWorkspace
     from xsgent.remote.target import RemoteTarget
 
 
 async def _run_agent_turn(
+    settings: Settings,
+    question: str,
+    registry: ToolRegistry,
+    session: Session,
+    printer: ChatRenderer,
+    *,
+    responders: Sequence[ApprovalResponder] | None = None,
+    extensions: ExtensionRuntime | None = None,
+    take_interjections: Callable[[], list[str]] | None = None,
+    swarm_workers: int | None = None,
+) -> str | None:
+    """运行一个回合前先占住会话（跨进程租约），并同步别处（TUI / Web / 命令行）写入的改动。
+
+    会话正被别的进程占用时抛 SessionBusyError，不在两处同时跑回合。
+    """
+    lease = session.store.acquire_lease(session) if session.store is not None else None
+    try:
+        change = session.sync_external()
+        if change is not None:
+            printer.info(f"⚠ 此会话在别处有更新，已同步后再继续：{change.describe()}")
+        return await _run_agent_turn_unlocked(
+            settings,
+            question,
+            registry,
+            session,
+            printer,
+            responders=responders,
+            extensions=extensions,
+            take_interjections=take_interjections,
+            **_swarm_kwargs(swarm_workers),
+        )
+    finally:
+        if lease is not None:
+            lease.release()
+
+
+async def _run_agent_turn_unlocked(
     settings: Settings,
     question: str,
     registry: ToolRegistry,
@@ -123,6 +161,11 @@ async def _run_agent_turn(
     judge_llm: LLM | None = None
     if settings.judge_model and settings.judge_model != model:
         judge_llm = LLM(turn_settings.model_copy(update={"model": settings.judge_model}))
+    # 过长项目指令的清洗：模型未单独配置时跟随本回合有效模型
+    cleaning = _instruction_cleaning(settings, model)
+    cleaning_llm: LLM | None = None
+    if cleaning is not None and cleaning.model != model:
+        cleaning_llm = LLM(turn_settings.model_copy(update={"model": cleaning.model}))
     printer.set_context(model=model, permission=session.permission.describe())
     approval_responders: list[ApprovalResponder] = []
     if responders is None:
@@ -135,6 +178,8 @@ async def _run_agent_turn(
     agent = Agent(
         llm=llm,
         judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
+        instruction_cleaning=cleaning,  # 过长 AGENTS.md 先清洗再注入（None 关闭）
+        cleaning_llm=cleaning_llm,  # 清洗用客户端（None 时用 llm）
         registry=registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
         max_context_tokens=settings.max_context_tokens,  # 上下文预算
@@ -579,6 +624,18 @@ def _read_line(user_name: str) -> str:
     return input(_input_prompt(user_name))
 
 
+def _instruction_cleaning(settings: Settings, model: str) -> InstructionCleaning | None:
+    """按配置得出项目指令清洗参数；未设阈值时返回 None（关闭）。"""
+    from xsgent.agent.instruction_cleaning import InstructionCleaning
+
+    if settings.instructions_clean_threshold is None:
+        return None
+    return InstructionCleaning(
+        threshold=settings.instructions_clean_threshold,
+        model=settings.instructions_clean_model or model,
+    )
+
+
 def _preview_notes(
     settings: Settings,
     session: Session,
@@ -617,7 +674,11 @@ def system_prompt_preview(
     )
     notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
     prompt = compose_system_prompt(
-        session, registry, extension_notes=notes, can_delegate=can_delegate
+        session,
+        registry,
+        extension_notes=notes,
+        can_delegate=can_delegate,
+        instruction_cleaning=_instruction_cleaning(settings, session.model or settings.model),
     )
     summary = f"系统提示词（{len(prompt)} 字符，约 {estimate_tokens(prompt)} tokens{hint}）"
     return f"{summary}\n{prompt}"
@@ -705,7 +766,11 @@ def session_stats_text(
     )
     notes, can_delegate = _preview_notes(settings, session, root, registry, extensions)
     prompt = compose_system_prompt(
-        session, registry, extension_notes=notes, can_delegate=can_delegate
+        session,
+        registry,
+        extension_notes=notes,
+        can_delegate=can_delegate,
+        instruction_cleaning=_instruction_cleaning(settings, session.model or settings.model),
     )
     schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
     if can_delegate:
@@ -875,23 +940,50 @@ def _print_goal_status(session: Session, renderer: ChatRenderer) -> None:
     )
 
 
+_REASONING_LINE_CHARS = 80  # 状态行与折叠摘要里展示的思考过程末行长度上限
+
+
+def _last_line(text: str) -> str:
+    """最后一个非空行（过长时截断），用于不展开也能看到思考到了哪里。"""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line:
+            return (
+                line
+                if len(line) <= _REASONING_LINE_CHARS
+                else line[: _REASONING_LINE_CHARS - 1] + "…"
+            )
+    return ""
+
+
 class _ReasoningFolder:
-    """把推理模型的思考过程攒起来，在正文/工具调用出现前折叠成一条提示（TUI 点击展开）。"""
+    """把推理模型的思考过程攒起来，在正文/工具调用出现前折叠成一条提示（TUI 点击展开）。
+
+    思考进行中把最新一行实时显示在活动状态行；折叠后的摘要也带上最后一行。
+    """
 
     def __init__(self, printer: ChatRenderer) -> None:
         self._printer = printer
         self._parts: list[str] = []
+        self._shown = ""
 
     def add(self, chunk: str) -> None:
         self._parts.append(chunk)
+        line = _last_line("".join(self._parts))
+        if line and line != self._shown:
+            self._shown = line
+            self._printer.status(StatusPhase.THINKING, line)
 
     def flush(self) -> None:
         if not self._parts:
             return
         text = "".join(self._parts).strip()
         self._parts.clear()
+        self._shown = ""
         if text:
-            self._printer.info(f"💭 思考过程（{len(text)} 字，点击展开）\n{text}")
+            tail = _last_line(text)
+            # 和正文一样直接展开显示（界面里可点击收起）；摘要行留着末行，收起后也看得到想到哪了
+            self._printer.info(f"💭 思考过程（{len(text)} 字）· {tail}\n{text}")
 
     def wrap(self, fn: Callable[..., None]) -> Callable[..., None]:
         def wrapped(*args: Any) -> None:
@@ -2033,7 +2125,10 @@ def tui(
 ) -> None:
     """进入全屏文本界面，默认恢复当前目录上次打开的会话和布局。"""
     del no_status  # TUI 有独立状态栏，此开关只影响行模式
+    from xsgent.agent.session import set_writer_kind
     from xsgent.tui.app import XsgentApp  # 惰性导入：不让其他子命令背负 TUI 依赖
+
+    set_writer_kind("tui")  # 写入会话的每一行标明来自 TUI，别处据此说明“谁改了什么”
     from xsgent.tui.preferences import last_session
 
     explicit = session_id is not None or resume_id is not None or continue_latest
@@ -2113,8 +2208,10 @@ def web(
     访问需要令牌（启动时打印在地址里，保存在 ~/.xsgent/web-token）。网页可以执行命令，
     监听局域网地址时请配合 HTTPS 或可信网络（如 Tailscale）。
     """
+    from xsgent.agent.session import set_writer_kind
     from xsgent.web.server import serve  # 惰性导入：不让其他子命令背负 Web 依赖
 
+    set_writer_kind("web")  # 写入会话的每一行标明来自 Web，别处据此说明“谁改了什么”
     if (tls_cert is None) != (tls_key is None):
         raise click.UsageError("--tls-cert 与 --tls-key 要一起使用")
     settings = _load_settings()

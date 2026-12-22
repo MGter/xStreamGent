@@ -38,6 +38,12 @@ from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     evaluate_goal,
     goal_prompt_note,
 )
+from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗（缓存 + 同步生成）
+    InstructionCleaning,
+    cached_replacements,
+    describe_outcome,
+    ensure_cleaned,
+)
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
     is_wider_mode,
@@ -294,10 +300,16 @@ def parse_escalation(
     return EscalationRequest(target, justification)
 
 
-def _project_note(root: Path, depth: int, registry: ToolRegistry | None = None) -> str | None:
+def _project_note(
+    root: Path,
+    depth: int,
+    registry: ToolRegistry | None = None,
+    cleaning: InstructionCleaning | None = None,
+) -> str | None:
     """项目指令；顶层代理在项目缺 AGENTS.md 时追加“先写 AGENTS.md”的要求（子代理不管）。
 
-    远程工作区时两者都由远端宿主采集（读的是远端的 AGENTS.md）。
+    远程工作区时两者都由远端宿主采集（读的是远端的 AGENTS.md，暂不清洗）。
+    cleaning 不为 None 时，超过阈值且已有清洗缓存的文件以清洗版注入。
     """
     remote = registry.remote if registry is not None else None
     if remote is not None:
@@ -309,7 +321,7 @@ def _project_note(root: Path, depth: int, registry: ToolRegistry | None = None) 
         note = notes.get("project_note")
         bootstrap = notes.get("bootstrap_note") if depth == 0 else None
     else:
-        note = project_instructions_note(root)
+        note = project_instructions_note(root, replacements=cached_replacements(root, cleaning))
         bootstrap = agents_md_bootstrap_note(root) if depth == 0 else None
     if note and bootstrap:
         return note + bootstrap
@@ -336,10 +348,12 @@ def compose_system_prompt(
     extension_notes: Sequence[str] = (),
     can_delegate: bool = False,
     environment: str | None = None,
+    instruction_cleaning: InstructionCleaning | None = None,
 ) -> str:
     """按会话当前状态拼出系统提示词。Agent 每轮用它，TUI / ``/prompt`` 预览也用它，保证一致。
 
     environment 为 None 时现场采集一次环境信息（Agent 会在会话内缓存后传入）。
+    instruction_cleaning 只查清洗缓存，不调模型（生成由 Agent 在回合开始时完成）。
     """
     sandbox_backend = (
         registry.provider.describe()
@@ -362,7 +376,8 @@ def compose_system_prompt(
         subagent_note=SUBAGENT_SYSTEM_NOTE if can_delegate else None,
         extension_notes=extension_notes,
         persona_note=persona_prompt_note(),  # 每轮重读 SOUL.md / USER.md，改完即生效
-        project_note=_project_note(registry.root, session.depth, registry),  # 每轮重读 AGENTS.md
+        # 每轮重读 AGENTS.md；过长的文件用清洗缓存替代
+        project_note=_project_note(registry.root, session.depth, registry, instruction_cleaning),
         environment_note=environment if environment is not None else _environment_for(registry),
     )
 
@@ -424,6 +439,8 @@ class Agent:
         take_interjections: Callable[[], list[str]] | None = None,  # 回合中用户插话（H6）
         checkpoints: bool = False,  # 每个用户回合开始前给工作区打 git 检查点（H9）
         features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
+        instruction_cleaning: InstructionCleaning | None = None,  # 过长项目指令清洗（None 关闭）
+        cleaning_llm: LLM | None = None,  # 清洗用的模型客户端（默认同主循环）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
@@ -441,6 +458,8 @@ class Agent:
         self._compact_keep_tokens = compact_keep_tokens
         self._auto_compact = auto_compact
         self._judge_llm = judge_llm if judge_llm is not None else llm
+        self._instruction_cleaning = instruction_cleaning
+        self._cleaning_llm = cleaning_llm if cleaning_llm is not None else llm
         if goal_max_rounds <= 0:
             raise ValueError("goal_max_rounds 必须大于 0")
         self._goal_max_rounds = goal_max_rounds
@@ -550,6 +569,8 @@ class Agent:
                 model_pool=self._model_pool,
                 extra_prompt_notes=notes,
                 features=self._features,
+                instruction_cleaning=self._instruction_cleaning,
+                cleaning_llm=self._cleaning_llm,
                 on_notice=lambda message: self._on_notice(f"[@{name}] {message}"),
                 on_status=status,
             )
@@ -714,6 +735,37 @@ class Agent:
                 max_rounds=self._goal_max_rounds,
             )
 
+    async def _prepare_instructions(self, session: Session) -> None:
+        """过长的项目指令没有清洗缓存时，同步调模型清洗（首次稍慢，之后命中缓存）。
+
+        远程工作区的指令由远端宿主拼好送回，暂不清洗。失败时退回原文截断，不让回合失败。
+        """
+        cleaning = self._instruction_cleaning
+        if cleaning is None or self._registry.remote is not None:
+            return
+
+        def record(usage: TokenUsage) -> None:
+            session.record_usage(usage)  # 清洗也是真实模型调用，计入会话用量
+            self._on_usage(usage, session.usage)
+
+        def started(path: Path) -> None:
+            self._emit_status(StatusPhase.COMPACTING, f"清洗项目指令 {path.name}")
+
+        try:
+            outcomes = await ensure_cleaned(
+                self._registry.root,
+                cleaning,
+                self._cleaning_llm,
+                on_usage=record,
+                on_start=started,
+            )
+        finally:
+            self._emit_status(StatusPhase.THINKING, "")
+        for outcome in outcomes:
+            message = describe_outcome(outcome)
+            if message:
+                self._on_notice(message)
+
     async def _run_round(self, session: Session, question: str) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
@@ -725,6 +777,7 @@ class Agent:
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         if self._environment_note is None:
             self._environment_note = _environment_for(self._registry)
+        await self._prepare_instructions(session)
         expert_note = (
             self._features.expert_note() if self._subagents.can_delegate(session.depth) else None
         )
@@ -738,6 +791,7 @@ class Agent:
             ),
             can_delegate=self._subagents.can_delegate(session.depth),
             environment=self._environment_note,
+            instruction_cleaning=self._instruction_cleaning,
         )
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
         session.append_message({"role": "user", "content": question})
@@ -1371,6 +1425,8 @@ class Agent:
                 model_pool=self._model_pool,
                 extra_prompt_notes=child_notes,
                 features=self._features,
+                instruction_cleaning=self._instruction_cleaning,
+                cleaning_llm=self._cleaning_llm,
                 on_notice=lambda message: self._on_notice(f"[{label}] {message}"),
                 on_status=child_status,
                 on_text=child_text,

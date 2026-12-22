@@ -285,3 +285,14 @@ def test_loop_and_llm_limits_from_env_and_file(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigError, match="max_turns"):
         load_settings(env={}, path=_write(tmp_path, 'api_key = "k"\nmax_turns = 0\n'))
+
+
+def test_instructions_clean_threshold_defaults_on_and_zero_disables(tmp_path: Path) -> None:
+    """项目指令清洗默认按 4000 tokens 开启；配置 0 关闭，负数报错。"""
+    from xsgent.config import DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD, _pick_clean_threshold
+
+    assert _pick_clean_threshold({}, {}) == DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD
+    assert _pick_clean_threshold({}, {"instructions_clean_threshold": 0}) is None
+    assert _pick_clean_threshold({"XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD": "8000"}, {}) == 8000
+    with pytest.raises(ConfigError):
+        _pick_clean_threshold({}, {"instructions_clean_threshold": -1})

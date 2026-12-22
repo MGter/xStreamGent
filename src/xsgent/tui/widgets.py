@@ -13,14 +13,14 @@ from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.syntax import Syntax
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical, VerticalScroll
 from textual.events import Click, MouseDown, MouseMove, MouseUp
 from textual.message import Message
-from textual.suggester import Suggester
 from textual.widget import Widget
-from textual.widgets import Input, Markdown, OptionList, Static
+from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from xsgent import __version__
 from xsgent.agent.approval import format_tool_call
@@ -36,7 +36,14 @@ from xsgent.status import (
     phase_label,
     spinner_glyph,
 )
-from xsgent.tui.formatting import diff_line_style, looks_like_diff, split_numbered_lines
+from xsgent.tui.formatting import (
+    ChangeView,
+    change_view,
+    diff_line_style,
+    looks_like_diff,
+    opens_by_default,
+    split_numbered_lines,
+)
 from xsgent.tui.theme import goal_badge, permission_badge, shorten_path
 
 if TYPE_CHECKING:  # openai 导入较慢，只在类型检查时需要
@@ -417,13 +424,24 @@ class ToolResultBlock(Static):
         self._expanded = False
         self._status = status
         self._elapsed: float | None = None
+        self._change: ChangeView | None = None
         super().__init__(self._summary(), classes="message tool-call")
 
     def mark_finished(self, result: str, *, elapsed: float | None = None) -> None:
         self._result = result
         self._status = "error" if result.startswith("错误：") else "success"
         self._elapsed = elapsed
-        self.update(self._summary())
+        self._change = change_view(self._call, result)
+        # 改文件的调用默认展开增删，其余只占一行
+        self._expanded = self._change is not None
+        self.set_class(self._expanded, "expanded")
+        self._refresh_view()
+
+    def _refresh_view(self) -> None:
+        if self._expanded and self._result is not None:
+            self.update(Group(self._summary(), self._details(self._result)))
+        else:
+            self.update(self._summary())
 
     def _summary(self) -> Text:
         color = {"running": "yellow", "error": "red", "success": "green"}.get(self._status, "cyan")
@@ -438,7 +456,12 @@ class ToolResultBlock(Static):
         if self._call:
             args = format_tool_call(self._call).removeprefix(name).strip()
             line.append(" " + " ".join(args.splitlines())[:48], style="dim")
-        if self._result is not None and not self._expanded:
+        if self._change is not None:
+            line.append(f"  +{self._change.added}", style="green")
+            line.append(f" -{self._change.removed}", style="red")
+            if self._change.new_file:
+                line.append(" 新文件", style="dim")
+        elif self._result is not None and not self._expanded:
             first = self._result[:200].strip().splitlines()
             line.append("  · " + (first[0] if first else "（空输出）"), style=color)
         return line
@@ -449,12 +472,11 @@ class ToolResultBlock(Static):
         event.stop()
         self._expanded = not self._expanded
         self.set_class(self._expanded, "expanded")
-        if self._expanded:
-            self.update(Group(self._summary(), self._details(self._result)))
-        else:
-            self.update(self._summary())
+        self._refresh_view()
 
     def _details(self, result: str) -> RenderableType:
+        if self._change is not None:
+            return change_text(self._change)
         is_error = result.startswith("错误：")
         is_diff = not is_error and looks_like_diff(result)
         lexer = None if (is_error or is_diff) else read_file_lexer(self._call)
@@ -490,6 +512,17 @@ class ToolResultBlock(Static):
             body.append("\n│ ", style=rail_style)
             body.append(continuation, style=text_style)
         return body
+
+
+def change_text(change: ChangeView) -> Text:
+    """改文件的增删：按 diff 着色，左侧竖线与其他工具结果一致。"""
+    body = Text()
+    for index, line in enumerate(change.lines or ("（无改动）",)):
+        body.append("⎿ " if index == 0 else "\n│ ", style="dim")
+        body.append(line, style=diff_line_style(line) or "dim")
+    if change.truncated:
+        body.append("\n│ …（只显示开头；完整改动见调用参数或 Git 面板）", style="dim")
+    return body
 
 
 def usage_line(
@@ -551,6 +584,63 @@ class UsageFooter(Static):
         return Text(f"✻ {line}", style="dim")
 
 
+class TranscriptScroll(VerticalScroll):
+    """对话区：停在底部时跟随新内容；往上翻看后停止跟随，由“回到最新”条带回来（同 Claude Code）。"""
+
+    class FollowChanged(Message):
+        def __init__(self, scroll: TranscriptScroll, following: bool) -> None:
+            super().__init__()
+            self.scroll = scroll
+            self.following = following
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.following = True
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        # 只有滚动位置变了才重新判断：内容变长而位置不动时保持原来的跟随状态
+        following = new_value >= self.max_scroll_y - 1
+        if following != self.following:
+            self.following = following
+            self.post_message(self.FollowChanged(self, following))
+
+
+class JumpToLatest(Static):
+    """往上翻看时出现在对话区底部的一行：点击回到最新内容。"""
+
+    DEFAULT_CSS = """
+    JumpToLatest {
+        display: none;
+        width: 1fr;
+        height: 1;
+        content-align: center middle;
+        background: $boost;
+        color: $accent;
+        text-style: bold;
+    }
+    JumpToLatest:hover { background: $primary 30%; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__(id="jump-latest", markup=False)
+        self.unseen = 0
+
+    def show(self, *, visible: bool, unseen: int | None = None) -> None:
+        if unseen is not None:
+            self.unseen = unseen
+        self.display = visible
+        more = f" · {self.unseen} 条新内容" if self.unseen else ""
+        self.update(f"↓ 回到最新{more}（点击，或 Ctrl+End）")
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.post_message(self.Pressed())
+
+    class Pressed(Message):
+        pass
+
+
 class SystemLine(Static):
     """系统事件、命令输出、警告与错误行；kind 决定图标与左侧强调样式。"""
 
@@ -579,9 +669,10 @@ class SystemLine(Static):
             no_wrap=True,
             overflow="ellipsis",
         )
+        expanded = "\n" in message and opens_by_default(message)
         super().__init__(
-            self._summary,
-            classes=f"message system {kind}",
+            self._details if expanded else self._summary,
+            classes=f"message system {kind}" + (" expanded" if expanded else ""),
         )
 
     def on_click(self, event: Click) -> None:
@@ -736,6 +827,24 @@ class SuggestionBar(Static):
         if 0 <= index < len(self.suggestions):
             event.stop()
             self.post_message(self.Picked(self.suggestions[index]))
+
+
+class PanelCloseButton(Static):
+    """面板右上角的 ✕：点击关闭对应面板（位置由 App._place_close_buttons 维护）。"""
+
+    can_focus = False
+
+    def __init__(self, panel: str) -> None:
+        super().__init__(" ✕ ", classes="panel-close", markup=False)
+        self.panel = panel
+        self.placed: tuple[int, int] | None = None  # 上次放置的屏幕坐标
+        self.tooltip = "关闭此面板"
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        close = getattr(self.app, "close_panel", None)
+        if callable(close):
+            close(self.panel)
 
 
 class ActivityBar(Static):
@@ -938,41 +1047,64 @@ class SlashMenu(Static):
             self.update("")
 
 
-class SlashSuggester(Suggester):
-    """输入以 / 开头的命令词时，给出第一个匹配的斜杠命令幽灵提示。"""
-
-    def __init__(self) -> None:
-        super().__init__(case_sensitive=True)
-
-    async def get_suggestion(self, value: str) -> str | None:
-        if not value.startswith("/") or " " in value:
-            return None
-        for command in SLASH_COMMANDS:
-            if command.startswith(value) and command != value:
-                return command
+def slash_suggestion(value: str) -> str | None:
+    """输入以 / 开头的命令词时，给出第一个匹配的斜杠命令（完整命令名）。"""
+    if not value.startswith("/") or " " in value or "\n" in value:
         return None
+    for command in SLASH_COMMANDS:
+        if command.startswith(value) and command != value:
+            return command
+    return None
 
 
-class PromptInput(Input):
-    """带上下键历史、Tab 循环补全与候选通知的无框输入框。"""
+class PromptInput(TextArea):
+    """多行输入框：Enter 发送，Shift/Alt+Enter 或 Ctrl+J 换行，粘贴多行原样保留。
+
+    高度随内容增长，最多 5 行（app.py 中 #prompt 的 max-height），超出在框内滚动。
+    保留单行输入框时代的接口（value、cursor_position、Submitted）；上下键在第一行/最后一行时浏览历史，否则在行间移动光标。
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("tab", "complete", "补全", show=False, priority=True),
         Binding("up", "history_previous", "上一条历史", show=False),
         Binding("down", "history_next", "下一条历史", show=False),
+        Binding("shift+enter,alt+enter,ctrl+j", "newline", "换行", show=False, priority=True),
     ]
+
+    class Submitted(Message):
+        """按 Enter 提交；value 为完整输入（可含换行）。"""
+
+        def __init__(self, prompt: PromptInput, value: str) -> None:
+            super().__init__()
+            self.input = prompt
+            self.value = value
+
+        @property
+        def control(self) -> PromptInput:
+            return self.input
 
     def __init__(
         self,
         *,
         settings: Settings | None = None,
         on_completion_state: Callable[[str | None], None] | None = None,
+        placeholder: str = "",
+        id: str | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(suggester=SlashSuggester(), **kwargs)
+        super().__init__(
+            "",
+            soft_wrap=True,
+            show_line_numbers=False,
+            highlight_cursor_line=False,
+            compact=True,
+            placeholder=placeholder,
+            id=id,
+            **kwargs,
+        )
         self._settings = settings
         self._on_completion_state = on_completion_state
-        self.history: list[str] = []
+        self.input_history: list[str] = []  # 已提交输入（TextArea.history 是撤销记录，不能占用）
         self._history_index: int | None = None
         self._draft = ""
         self._completion_prefix = ""
@@ -980,6 +1112,51 @@ class PromptInput(Input):
         self._completion_index = 0
         self._completion_last: str | None = None
         self.suggestions: list[str] = []  # 下一问建议：空输入时 Tab 循环填入
+
+    # ---- 兼容单行 Input 的接口 ------------------------------------------------
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, text: str) -> None:
+        self.text = text
+        self.move_cursor(self.document.end)
+
+    @property
+    def cursor_position(self) -> int:
+        """光标在全文中的字符偏移（换行算一个字符）。"""
+        row, column = self.cursor_location
+        lines = self.text.split("\n")
+        return sum(len(line) + 1 for line in lines[:row]) + column
+
+    @cursor_position.setter
+    def cursor_position(self, offset: int) -> None:
+        offset = max(0, min(offset, len(self.text)))
+        before = self.text[:offset]
+        row = before.count("\n")
+        column = offset - (before.rfind("\n") + 1)
+        self.move_cursor((row, column))
+
+    def update_suggestion(self) -> None:
+        """光标在末尾时给出斜杠命令的幽灵提示（按 → 接受）。"""
+        command = slash_suggestion(self.text)
+        at_end = self.cursor_location == self.document.end
+        self.suggestion = command[len(self.text) :] if command and at_end else ""
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":  # Enter 发送；换行用 Shift/Alt+Enter 或 Ctrl+J
+            event.stop()
+            event.prevent_default()
+            if not self.disabled:
+                self.post_message(self.Submitted(self, self.text))
+            return
+        await super()._on_key(event)
+
+    def action_newline(self) -> None:
+        if not self.disabled:
+            self.insert("\n")
 
     @property
     def active_completion(self) -> str | None:
@@ -1049,28 +1226,34 @@ class PromptInput(Input):
 
     def remember(self, text: str) -> None:
         """把一条已提交输入放进历史，并重置浏览位置。"""
-        if text and (not self.history or self.history[-1] != text):
-            self.history.append(text)
+        if text and (not self.input_history or self.input_history[-1] != text):
+            self.input_history.append(text)
         self._history_index = None
         self._draft = ""
         self._reset_completion()
 
     def action_history_previous(self) -> None:
-        if not self.history:
+        if self.cursor_location[0] > 0:  # 多行输入时先在行间移动
+            self.action_cursor_up()
+            return
+        if not self.input_history:
             return
         if self._history_index is None:
             self._draft = self.value
-            self._history_index = len(self.history) - 1
+            self._history_index = len(self.input_history) - 1
         elif self._history_index > 0:
             self._history_index -= 1
-        self._set_value_from_history(self.history[self._history_index])
+        self._set_value_from_history(self.input_history[self._history_index])
 
     def action_history_next(self) -> None:
+        if self.cursor_location[0] < self.document.line_count - 1:
+            self.action_cursor_down()
+            return
         if self._history_index is None:
             return
-        if self._history_index < len(self.history) - 1:
+        if self._history_index < len(self.input_history) - 1:
             self._history_index += 1
-            self._set_value_from_history(self.history[self._history_index])
+            self._set_value_from_history(self.input_history[self._history_index])
         else:
             self._history_index = None
             self._set_value_from_history(self._draft)

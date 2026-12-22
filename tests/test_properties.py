@@ -257,12 +257,14 @@ async def test_bug_035e345_tab_cycles_exactly_through_candidates() -> None:
         @given(line=_SLASH_LINES, presses=st.integers(min_value=1, max_value=12))
         def check(line: str, presses: int) -> None:
             prompt.value = line
+            # 多行输入框按 splitlines 规范换行（如 \x0c、\r）：以实际写入的内容为准
+            line = prompt.value
             prompt.cursor_position = len(line)
             prompt._reset_completion()
-            prompt._suggestion = ""  # 只验证候选循环；幽灵建议另有用例
+            prompt.suggestion = ""  # 只验证候选循环；幽灵建议另有用例
             seen: list[str] = []
             for _ in range(presses):
-                prompt._suggestion = ""
+                prompt.suggestion = ""
                 prompt.action_complete()
                 seen.append(prompt.value)
             candidates = (
@@ -291,8 +293,9 @@ async def test_bug_035e345_tab_cycles_exactly_through_candidates() -> None:
         @given(line=_SLASH_LINES)
         def disabled_is_noop(line: str) -> None:
             prompt.value = line
+            before = prompt.value  # 同上：以规范换行后的实际内容为准
             prompt.action_complete()
-            assert prompt.value == line
+            assert prompt.value == before
 
         disabled_is_noop()
 
@@ -341,7 +344,8 @@ async def test_bug_035e345_ctrl_c_exits_iff_two_presses_on_empty_prompt_within_w
             expected = 0
             for kind, arg in events:
                 if kind == "type":
-                    value = prompt.value = arg
+                    prompt.value = arg
+                    value = prompt.value  # 多行输入框会规范 \x0c 等分行符：以实际内容为准
                     continue
                 clock[0] += arg
                 if value:

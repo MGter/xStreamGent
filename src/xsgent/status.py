@@ -53,10 +53,12 @@ def spinner_glyph(frame: int, *, unicode: bool = True) -> str:
 
 
 def phase_label(phase: StatusPhase, detail: str = "") -> str:
-    """阶段标签：工具阶段附带工具名，其余阶段只用固定文案。"""
+    """阶段标签：工具阶段附带工具名，思考中附带思考过程的最新一行，其余只用固定文案。"""
     label = _PHASE_LABELS[phase]
     if phase in _DETAIL_PHASES and detail:
         return f"{label} {detail}"
+    if phase is StatusPhase.THINKING and detail:  # 推理模型思考过程的最新一行
+        return f"{label} · 💭 {detail}"
     return label
 
 

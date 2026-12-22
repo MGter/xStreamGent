@@ -123,9 +123,18 @@ def test_agents_md_bootstrap_note_only_when_missing(tmp_path: Path) -> None:
     assert agents_md_bootstrap_note(sub) is None
 
 
+def test_bootstrap_note_skipped_outside_git_repo(tmp_path: Path) -> None:
+    """在多个项目的上级目录（不是 git 仓库）启动时不要求创建 AGENTS.md，免得写错位置。"""
+    from xsgent.project_context import agents_md_bootstrap_note
+
+    (tmp_path / "proj" / ".git").mkdir(parents=True)
+    assert agents_md_bootstrap_note(tmp_path) is None
+
+
 def test_bootstrap_note_only_for_top_level_agent(tmp_path: Path) -> None:
     from xsgent.agent.loop import _project_note
 
+    (tmp_path / ".git").mkdir()
     top = _project_note(tmp_path, 0) or ""
     child = _project_note(tmp_path, 1) or ""
     assert "AGENTS.md first" in top

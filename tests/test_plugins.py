@@ -223,7 +223,10 @@ def test_openviking_reads_cli_conf(tmp_path: Path) -> None:
     assert dict(server.headers) == {"X-OpenViking-Account": "acc", "X-OpenViking-User": "me"}
     assert set(server.trusted_tools) == READ_TOOLS
     assert set(server.disabled_tools) == PRIVACY_TOOLS | ADMIN_TOOLS
-    assert server.instructions is not None and "level=[1]" in server.instructions
+    assert server.instructions is not None and "viking://" in server.instructions
+    # 参数级用法不进系统提示词，挂在对应工具的 description 上
+    assert "level=[1]" not in server.instructions
+    assert "level=[1]" in dict(server.tool_notes)["find"]
     assert all("file-key" not in line for line in contribution.summary)
 
 
@@ -322,6 +325,24 @@ async def test_ready_server_instructions_become_prompt_notes(tmp_path: Path) -> 
         (note,) = manager.prompt_notes()
         assert "`echo`" in note and "mcp__echo__*" in note
         assert "Use echo only for tests." in note
+    finally:
+        manager.close()
+
+
+async def test_tool_notes_append_to_tool_description(tmp_path: Path) -> None:
+    config = McpServerConfig(
+        name="echo",
+        command=sys.executable,
+        args=(str(FIXTURE_SERVER),),
+        tool_notes=(("echo", "Usage: only for tests."),),
+        startup_timeout_seconds=60,
+    )
+    manager = McpManager([config], root=tmp_path, log_dir=tmp_path / "logs")
+    try:
+        await manager.start()
+        tools = {tool.name: tool for tool in manager.registry_tools()}
+        assert tools["mcp__echo__echo"].description.endswith("\nUsage: only for tests.")
+        assert "Usage: only for tests." not in tools["mcp__echo__add"].description
     finally:
         manager.close()
 

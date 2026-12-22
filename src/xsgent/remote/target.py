@@ -64,9 +64,7 @@ class RemoteTarget:
                 raise ValueError(f"{label}不合法：{value}")
         if port and not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
             raise ValueError("端口应为 1-65535 的数字")
-        return cls(
-            host=host, user=user, port=int(port) if port else None, path=path.strip() or "~"
-        )
+        return cls(host=host, user=user, port=int(port) if port else None, path=path.strip() or "~")
 
     @classmethod
     def at(cls, origin: str, path: str) -> RemoteTarget:

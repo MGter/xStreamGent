@@ -27,6 +27,7 @@ from xsgent.llm import (  # 流式事件与数据结构
     ToolCall,
     TurnComplete,
 )
+from xsgent.status import StatusPhase, phase_label  # 活动阶段与状态行文案
 
 
 def _settings() -> Settings:
@@ -1174,6 +1175,7 @@ def test_skill_slash_command_and_reasoning_folder(tmp_path: Path) -> None:
 
     infos: list[str] = []
     texts: list[str] = []
+    statuses: list[tuple[StatusPhase, str]] = []
 
     class Printer:
         def info(self, message: str, **kwargs: Any) -> None:
@@ -1182,11 +1184,61 @@ def test_skill_slash_command_and_reasoning_folder(tmp_path: Path) -> None:
         def text(self, chunk: str) -> None:
             texts.append(chunk)
 
+        def status(self, phase: StatusPhase, detail: str = "") -> None:
+            statuses.append((phase, detail))
+
     folder = cli._ReasoningFolder(cast(Any, Printer()))  # pyright: ignore[reportPrivateUsage]
     on_text = folder.wrap(Printer().text)
     folder.add("先想")
-    folder.add("一下")
+    folder.add("一下\n")
+    folder.add("再看文件")
     on_text("答")
     on_text("案")
-    assert infos == ["💭 思考过程（4 字，点击展开）\n先想一下"]
+    # 思考中状态行实时显示最新一行；折叠后的摘要带上最后一行
+    assert statuses == [
+        (StatusPhase.THINKING, "先想"),
+        (StatusPhase.THINKING, "先想一下"),
+        (StatusPhase.THINKING, "再看文件"),
+    ]
+    assert infos == ["💭 思考过程（9 字）· 再看文件\n先想一下\n再看文件"]
     assert texts == ["答", "案"]
+    assert phase_label(StatusPhase.THINKING, "再看文件") == "思考中 · 💭 再看文件"
+
+
+async def test_turn_takes_lease_and_syncs_external_changes_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回合开始前占住会话并同步别处写入的内容；别处正在跑回合时拒绝，不两处同时写。"""
+    from xsgent.agent.session import SessionBusyError
+
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    store.load(session.id).append_message({"role": "user", "content": "别处的提问"})
+    seen: list[list[Any]] = []
+    infos: list[str] = []
+
+    async def fake_unlocked(settings: Any, question: str, registry: Any, s: Any, *a: Any, **k: Any):
+        seen.append([m.get("content") for m in s.messages])
+        with pytest.raises(SessionBusyError):  # 回合进行中，别处拿不到租约
+            store.acquire_lease(store.load(s.id))
+        return "ok"
+
+    class Printer:
+        def info(self, message: str, **kwargs: Any) -> None:
+            infos.append(message)
+
+    monkeypatch.setattr(cli, "_run_agent_turn_unlocked", fake_unlocked)
+    result = await cli._run_agent_turn(
+        _settings(), "q", cast(Any, None), session, cast(Any, Printer())
+    )
+    assert result == "ok" and seen == [["别处的提问"]]
+    assert infos and "别处有更新" in infos[0] and "追加了 1 条消息" in infos[0]
+
+    lease = store.acquire_lease(store.load(session.id))  # 别处正在跑
+    try:
+        with pytest.raises(SessionBusyError):
+            await cli._run_agent_turn(
+                _settings(), "q", cast(Any, None), session, cast(Any, Printer())
+            )
+    finally:
+        lease.release()

@@ -2,6 +2,7 @@
 
 - 项目指令：``~/.xsgent/AGENTS.md``（全局）+ 从仓库根（没有 git 时为工作区）到工作区路径上
   每一级目录里的 ``AGENTS.md`` / ``XSGENT.md``，按“全局 → 根 → 子目录”拼接。每轮重读，改完即生效。
+  超过阈值的文件可先经模型清洗（``agent/instruction_cleaning.py``），以清洗版替代原文注入。
 - 环境信息：日期、平台、工作区、git 分支与工作树状态摘要。会话内采集一次后缓存，
   避免每轮跑 git，也让系统提示词前缀保持稳定（利于提示词缓存）。
 """
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import platform
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -28,6 +30,16 @@ class InstructionFile:
     path: Path
     text: str
     truncated: bool
+    cleaned: bool = False  # True 表示 text 是清洗后的版本（见 agent/instruction_cleaning.py）
+
+
+@dataclass(frozen=True)
+class InstructionSource:
+    """一份项目指令文件的原文（未去空白、未截断，行号与磁盘文件一致）。"""
+
+    path: Path  # 展示用路径（未 resolve）
+    resolved: Path
+    raw: str
 
 
 def _git(cwd: Path, *args: str) -> str | None:
@@ -59,8 +71,8 @@ def find_repo_root(cwd: Path) -> Path | None:
     return None
 
 
-def find_instruction_files(cwd: Path, home: Path | None = None) -> list[InstructionFile]:
-    """按“全局 → 仓库根 → … → 工作区”顺序收集项目指令文件。"""
+def collect_instruction_sources(cwd: Path, home: Path | None = None) -> list[InstructionSource]:
+    """按“全局 → 仓库根 → … → 工作区”顺序读取项目指令文件原文（跳过空文件与重复文件）。"""
     workspace = cwd.resolve()
     top = find_repo_root(workspace) or workspace
     chain = [workspace, *workspace.parents]
@@ -72,18 +84,37 @@ def find_instruction_files(cwd: Path, home: Path | None = None) -> list[Instruct
     for directory in directories:
         candidates.extend(directory / name for name in INSTRUCTION_FILENAMES)
 
-    found: list[InstructionFile] = []
+    found: list[InstructionSource] = []
     seen: set[Path] = set()
-    total = 0
     for path in candidates:
         try:
             resolved = path.resolve()
             if resolved in seen or not resolved.is_file():
                 continue
-            text = resolved.read_text(encoding="utf-8", errors="replace").strip()
+            raw = resolved.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         seen.add(resolved)
+        if raw.strip():
+            found.append(InstructionSource(path=path, resolved=resolved, raw=raw))
+    return found
+
+
+def find_instruction_files(
+    cwd: Path,
+    home: Path | None = None,
+    replacements: Mapping[Path, str] | None = None,
+) -> list[InstructionFile]:
+    """按“全局 → 仓库根 → … → 工作区”顺序收集项目指令文件。
+
+    replacements 以 resolve 后的路径为键，给出替代原文注入的清洗版本；
+    单文件与总量的截断上限在替换之后再套用。
+    """
+    found: list[InstructionFile] = []
+    total = 0
+    for source in collect_instruction_sources(cwd, home):
+        replacement = replacements.get(source.resolved) if replacements else None
+        text = (replacement if replacement is not None else source.raw).strip()
         if not text:
             continue
         limit = min(MAX_INSTRUCTION_FILE_CHARS, MAX_INSTRUCTION_TOTAL_CHARS - total)
@@ -93,13 +124,24 @@ def find_instruction_files(cwd: Path, home: Path | None = None) -> list[Instruct
         if truncated:
             text = text[:limit]
         total += len(text)
-        found.append(InstructionFile(path=path, text=text, truncated=truncated))
+        found.append(
+            InstructionFile(
+                path=source.path,
+                text=text,
+                truncated=truncated,
+                cleaned=replacement is not None,
+            )
+        )
     return found
 
 
-def project_instructions_note(cwd: Path, home: Path | None = None) -> str | None:
+def project_instructions_note(
+    cwd: Path,
+    home: Path | None = None,
+    replacements: Mapping[Path, str] | None = None,
+) -> str | None:
     """把项目指令文件拼成系统提示词的一段；没有时返回 None。"""
-    files = find_instruction_files(cwd, home)
+    files = find_instruction_files(cwd, home, replacements)
     if not files:
         return None
     parts = [
@@ -110,7 +152,8 @@ def project_instructions_note(cwd: Path, home: Path | None = None) -> str | None
     ]
     for item in files:
         suffix = "\n…[truncated]" if item.truncated else ""
-        parts.append(f"\n\n## {item.path}\n{item.text}{suffix}")
+        label = " (condensed)" if item.cleaned else ""
+        parts.append(f"\n\n## {item.path}{label}\n{item.text}{suffix}")
     return "".join(parts)
 
 
@@ -127,10 +170,15 @@ def has_project_instructions(cwd: Path) -> bool:
 
 
 def agents_md_bootstrap_note(cwd: Path) -> str | None:
-    """项目还没有 AGENTS.md 时，要求代理在动手执行任务之前先写一份；已有则返回 None。"""
-    if has_project_instructions(cwd):
+    """git 仓库还没有 AGENTS.md 时，要求代理在动手执行任务之前先在仓库根写一份。
+
+    不在 git 仓库里（例如在多个项目的上级目录启动）时返回 None：没有可靠的“项目根”，
+    写到工作区只会在错误的位置生成文件。已有指令文件时也返回 None。
+    """
+    repo = find_repo_root(cwd.resolve())
+    if repo is None or has_project_instructions(cwd):
         return None
-    target = (find_repo_root(cwd.resolve()) or cwd.resolve()) / "AGENTS.md"
+    target = repo / "AGENTS.md"
     return (
         "\n\n# AGENTS.md first\n"
         f"This project has no AGENTS.md yet. Before carrying out the user's first task that "

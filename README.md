@@ -601,6 +601,8 @@ _XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions
 | 压缩后保留的最近原文量 | `XSGENT_COMPACT_KEEP_TOKENS` | `compact_keep_tokens` | `15000` |
 | 单个目标最多自动推进轮数 | `XSGENT_GOAL_MAX_ROUNDS` | `goal_max_rounds` | `10` |
 | `/goal` 评估器模型 | `XSGENT_JUDGE_MODEL` | `judge_model` | 空（用主模型） |
+| 项目指令清洗阈值（估算 Token） | `XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD` | `instructions_clean_threshold` | `4000`（`0` 关闭） |
+| 项目指令清洗模型 | `XSGENT_INSTRUCTIONS_CLEAN_MODEL` | `instructions_clean_model` | 空（用主模型） |
 | 子代理最大嵌套深度 | `XSGENT_MAX_SUBAGENT_DEPTH` | `max_subagent_depth` | `1` |
 | 同时活跃的子代理上限 | `XSGENT_MAX_ACTIVE_SUBAGENTS` | `max_active_subagents` | `4` |
 | 单次子代理超时（秒） | `XSGENT_SUBAGENT_TIMEOUT_SECONDS` | `subagent_timeout_seconds` | `600` |
@@ -621,6 +623,9 @@ max_context_tokens = 128000
 compact_keep_tokens = 15000
 goal_max_rounds = 10
 judge_model = ""   # 留空或删除表示用主模型；例如 "gpt-4o-mini"
+# 可选：AGENTS.md 等超过阈值时先经模型清洗再注入（规则保留、其余章节留带行号的索引）
+instructions_clean_threshold = 4000   # 0 表示关闭
+instructions_clean_model = ""   # 留空表示跟随当前模型
 max_subagent_depth = 1
 max_active_subagents = 4
 subagent_timeout_seconds = 600

@@ -1,13 +1,20 @@
 // 侧边面板：会话列表、目录（浏览、搜索、预览、编辑、上传下载）、Git、子代理。
+// 这几个面板各只有一个，内容跟随“当前对话面板”（最近操作过的那个）的会话与工作区。
 import { api, callHere, state } from "./api.js";
 import { itemNode } from "./chat.js";
 import { chooseFolder, confirmBox, modal, promptText } from "./dialogs.js";
 import { $, attempt, codeView, diffView, h, markdown, store, toast } from "./util.js";
 
-let hooks = {}; // app.js 提供：openSession、showSnapshot
+let hooks = {}; // app.js 提供：openSession(id)、newSession(cwd)、openSessions() → 各对话面板正看着的会话 id 集合
 export function initPanels(options) {
   hooks = options;
 }
+
+const panel = (label) => h("section.panel", { tabIndex: -1, ariaLabel: label });
+export const sessionsPanel = panel("会话");
+export const filesPanel = panel("目录");
+export const gitPanel = panel("Git");
+export const agentsPanel = panel("子代理");
 
 const button = (label, onclick, props = {}) => h("button", { type: "button", onclick, ...props }, label);
 
@@ -26,18 +33,16 @@ const sortToggle = button("", () => {
   sessionView.sort = store("session-sort", sessionView.sort === "time" ? "workspace" : "time");
   drawSessions();
 });
-$("#sessions").append(
+sessionsPanel.append(
   h("header", {}, button("＋ 新建", () => newSession(""), { className: "primary" }), button("选目录…", newSessionIn), h("span.spacer"), sortToggle, archiveToggle),
   sessionFilter, sessionList);
 
-async function newSession(cwd) {
-  const snapshot = await attempt(api.call("session.new", { cwd }));
-  if (snapshot) hooks.showSnapshot(snapshot);
-}
+const newSession = (cwd) => hooks.newSession(cwd);
 
 async function newSessionIn() {
   const start = state.meta?.remote ? state.hello.root : state.meta?.root ?? "";
-  const path = await chooseFolder("在哪个目录新建会话（本机）", start, (folder) => api.call("folders", { path: folder }));
+  const path = await chooseFolder("在哪个目录新建会话（本机）", start, (folder) => api.call("folders", { path: folder }),
+    (parent, name) => api.call("folders.create", { parent, name }));
   if (path) newSession(path);
 }
 
@@ -55,7 +60,8 @@ function sessionRow(row) {
   };
   const archive = () => attempt(api.call("session.archive", { session: row.id, archived: !row.archived }));
   const stamp = new Date(row.updated * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-  return h("div.row" + (row.id === state.meta?.id ? ".current" : ""), {},
+  const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";
+  return h("div.row" + where, {},
     h("button.main", { type: "button", onclick: () => hooks.openSession(row.id) },
       h("span.title", {}, row.remote ? h("span.blue", {}, "[remote] ") : null, row.title),
       row.badge ? h("span.badge." + row.badge.kind, {}, row.badge.text) : null,
@@ -97,7 +103,7 @@ const fileSearch = h("input", { type: "search", ariaLabel: "搜索文件", oninp
 const fullText = h("input", { type: "checkbox", onchange: () => scheduleSearch() });
 const searchBar = h("div.search", {}, fileSearch, h("label", {}, fullText, "全文"));
 const uploader = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { upload([...uploader.files]); uploader.value = ""; } });
-$("#files").append(filesHead, searchBar, filesBody, uploader);
+filesPanel.append(filesHead, searchBar, filesBody, uploader);
 
 const join = (folder, name) => (folder ? `${folder}/${name}` : name);
 const parentOf = (path) => path.split("/").slice(0, -1).join("/");
@@ -109,6 +115,7 @@ function crumbs(path) {
 }
 
 export async function openFolder(path) {
+  if (!state.meta) return;
   const session = state.meta.id;
   const result = await attempt(callHere("files.list", { path }));
   if (!result || session !== state.meta.id) return;
@@ -204,8 +211,9 @@ async function upload(list) {
   }
   openFolder(folder);
 }
-$("#files").addEventListener("dragover", (event) => event.preventDefault());
-$("#files").addEventListener("drop", (event) => {
+filesPanel.addEventListener("dragover", (event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); });
+filesPanel.addEventListener("drop", (event) => {
+  if (!event.dataTransfer.files.length) return;
   event.preventDefault();
   if (state.meta.remote) toast("远程工作区暂不支持上传，请用 scp", "warning");
   else upload([...event.dataTransfer.files]);
@@ -216,10 +224,10 @@ $("#files").addEventListener("drop", (event) => {
 const git = { tab: "changes" };
 const gitHead = h("header");
 const gitBody = h("div.list");
-$("#git").append(gitHead, gitBody);
+gitPanel.append(gitHead, gitBody);
 
 export async function refreshGit() {
-  if (!$("#git").offsetParent) return;
+  if (!gitPanel.offsetParent || !state.meta) return;
   const tab = git.tab;
   const session = state.meta.id;
   const tabs = [["changes", "未暂存"], ["staged", "已暂存"], ["history", "历史"]].map(([id, label]) =>
@@ -266,7 +274,7 @@ async function previewUntracked(path) {
 
 export function showSubagents(rows) {
   const running = rows.filter((row) => row.status === "running").length;
-  $("#agents").replaceChildren(
+  agentsPanel.replaceChildren(
     h("header", {}, h("b", {}, `子代理 · ${running} 运行中 / 共 ${rows.length}`)),
     h("div.list", {}, ...(rows.length ? rows.map((row) =>
       h("button.row.agent", { type: "button", onclick: () => openSubagent(row.id) },
@@ -293,9 +301,9 @@ async function openSubagent(child) {
       const load = (item) => api.call("item", { session, child, item });
       const opened = new Map([...log.children].filter((node) => $(".tool-details", node)).map((node) => [node.dataset.item, $(".tool-details", node)]));
       log.replaceChildren(...result.items.map((item) => {
-        const node = itemNode(item, { load, actions: false });
+        const node = itemNode(item, { load });
         node.dataset.item = item.id;
-        if (opened.has(item.id)) node.append(opened.get(item.id));
+        if (opened.has(item.id) && !$(".tool-details", node)) node.append(opened.get(item.id));
         return node;
       }));
       if (stick) log.scrollTop = log.scrollHeight;

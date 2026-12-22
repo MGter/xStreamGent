@@ -113,19 +113,39 @@ def _editor_command() -> list[str] | None:
     return None
 
 
-def _walk_files(root: Path, base: Path, limit: int = 50_000) -> list[Path]:
-    """没有 rg 时的递归文件列表：跳过 .git 和符号链接，最多 limit 个。"""
+def _walk_files(root: Path, base: Path, limit: int = 50_000) -> list[str]:
+    """没有 rg 时的递归文件列表（相对 base 的 posix 路径）：跳过 .git 和符号链接，最多 limit 个。"""
     if not base.resolve().is_relative_to(root):
         raise ValueError("目录超出工作区")
-    result: list[Path] = []
-    for current, dirs, names in os.walk(base):
-        dirs[:] = sorted(d for d in dirs if d != ".git" and not Path(current, d).is_symlink())
+    result: list[str] = []
+    top = str(base)
+    for current, dirs, names in os.walk(top):
+        dirs[:] = sorted(
+            d for d in dirs if d != ".git" and not os.path.islink(os.path.join(current, d))
+        )
+        folder = os.path.relpath(current, top).replace(os.sep, "/")
+        prefix = "" if folder == "." else folder + "/"
         for name in sorted(names):
-            path = Path(current, name)
-            if not path.is_symlink():
-                result.append(path)
+            if not os.path.islink(os.path.join(current, name)):
+                result.append(prefix + name)
                 if len(result) >= limit:
                     return result
+    return result
+
+
+def _relative_lines(stdout: bytes, base: Path, sep: str) -> list[str]:
+    """rg 输出的路径（以 base 开头）→ 相对 base 的 posix 路径；不在 base 下的丢掉。
+
+    只做字符串切片：几万个文件逐个 ``Path.relative_to`` 要几秒，切片只要几十毫秒。
+    """
+    prefix = str(base).rstrip(sep) + sep
+    size = len(prefix)
+    result: list[str] = []
+    for raw in stdout.splitlines():
+        text = os.fsdecode(raw)
+        if text.startswith(prefix) and len(text) > size:
+            rel = text[size:]
+            result.append(rel.replace(sep, "/") if sep != "/" else rel)
     return result
 
 
@@ -134,43 +154,44 @@ async def filter_folder(root: Path, base: Path, query: str) -> list[tuple[Path, 
 
     空格分隔多个词，须全部出现在相对路径里（AND，逐层收窄）；`!词` 表示排除。
     文件名命中的词越多越靠前，其次层级浅的在前；匹配的目录也会列出。
+    全程用相对路径字符串计算，只给最终结果建 Path。
     """
     include, exclude = _search_terms(query)
     if not include and not exclude:
         return []
     files = await _list_files(root, base)
-    candidates: dict[Path, bool] = {}
-    for path in files:
-        candidates.setdefault(path, False)
-        parent = path.parent
-        while parent != base and parent.is_relative_to(base) and parent not in candidates:
+    candidates: dict[str, bool] = {}
+    for rel in files:
+        candidates.setdefault(rel, False)
+        cut = rel.rfind("/")
+        while cut > 0:  # 补上各级父目录，遇到已登记的就停
+            parent = rel[:cut]
+            if parent in candidates:
+                break
             candidates[parent] = True
-            parent = parent.parent
-    matches: list[tuple[tuple[int, int, str], Path, bool]] = []
-    for path, directory in candidates.items():
-        relative = path.relative_to(base).as_posix().casefold()
+            cut = rel.rfind("/", 0, cut)
+    matches: list[tuple[tuple[int, int, str], str, bool]] = []
+    for rel, directory in candidates.items():
+        relative = rel.casefold()
         if not all(term in relative for term in include):
             continue
         if any(term in relative for term in exclude):
             continue
-        name = path.name.casefold()
+        name = relative[relative.rfind("/") + 1 :]
         missed = sum(term not in name for term in include)
-        matches.append(((missed, len(path.relative_to(base).parts), relative), path, directory))
+        matches.append(((missed, relative.count("/") + 1, relative), rel, directory))
     matches.sort(key=lambda item: item[0])
-    return [(path, "目录" if directory else "文件名") for _, path, directory in matches[:200]]
+    return [(base / rel, "目录" if directory else "文件名") for _, rel, directory in matches[:200]]
 
 
-async def _list_files(root: Path, base: Path) -> list[Path]:
-    """列出 base 下所有文件：优先 rg（可取消、遵循忽略规则），没有 rg 时退回 os.walk。"""
+async def _list_files(root: Path, base: Path) -> list[str]:
+    """列出 base 下所有文件（相对 base 的 posix 路径）：优先 rg（可取消、遵循忽略规则），
+    没有 rg 时退回 os.walk。"""
     command = ["rg", "--files", "--hidden", "--glob", "!.git", "--", str(base)]
     workspace = _remote(root)
     if workspace is not None:
         _, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
-        return [
-            path
-            for raw in stdout.splitlines()
-            if (path := Path(os.fsdecode(raw))).is_relative_to(base)
-        ]
+        return _relative_lines(stdout, base, "/")
     try:
         process = await asyncio.create_subprocess_exec(
             *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
@@ -183,16 +204,23 @@ async def _list_files(root: Path, base: Path) -> list[Path]:
         process.kill()
         await process.communicate()
         raise
-    result: list[Path] = []
-    for raw in stdout.splitlines():
-        path = Path(os.fsdecode(raw))
-        if path.is_relative_to(base):
-            result.append(path)
-    return result
+    return _relative_lines(stdout, base, os.sep)
+
+
+def _inside_file(root: Path, rel: str) -> Path | None:
+    """本机：root 下的相对路径 → 规范路径；符号链接跳出工作区或不是普通文件时返回 None。"""
+    path = (root / rel).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        return None
+    return path
 
 
 async def search_text(root: Path, query: str) -> tuple[list[tuple[Path, str]], str]:
-    """用可取消的 rg 进程搜索文件名与内容；返回（结果, 没能完成的原因）。"""
+    """用可取消的 rg 进程搜索文件名与内容；返回（结果, 没能完成的原因）。
+
+    先用字符串过滤出命中的相对路径，只对这些候选做 resolve / is_file 检查，
+    不再对 rg 列出的每个文件都访问一次磁盘。
+    """
     problem = ""
     results: dict[Path, str] = {}
     commands = [
@@ -228,21 +256,17 @@ async def search_text(root: Path, query: str) -> tuple[list[tuple[Path, str]], s
                 returncode = process.returncode
             if returncode not in (0, 1, 2):
                 continue
-            for raw in stdout.splitlines():
+            for rel in _relative_lines(stdout, root, "/" if workspace is not None else os.sep):
+                if index == 0 and query not in rel.casefold():
+                    continue
                 if workspace is not None:  # rg 只输出文件，远程路径不在本机 resolve
-                    path = _norm(Path(os.fsdecode(raw)))
-                    if not path.is_relative_to(root):
-                        continue
+                    path = _norm(root / rel)
                 else:
-                    path = Path(os.fsdecode(raw)).resolve()
-                    if not path.is_file() or not path.is_relative_to(root):
+                    found = _inside_file(root, rel)
+                    if found is None:
                         continue
-                if index == 0:
-                    if query not in str(path.relative_to(root)).casefold():
-                        continue
-                    results.setdefault(path, "文件名")
-                else:
-                    results.setdefault(path, "全文")
+                    path = found
+                results.setdefault(path, "文件名" if index == 0 else "全文")
                 if len(results) >= 200:
                     return list(results.items()), ""
     except OSError as exc:  # 没有 rg、超时、断线：保留已有结果并说明原因

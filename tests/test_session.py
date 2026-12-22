@@ -484,3 +484,139 @@ def test_fork_session_drops_unanswered_tool_calls(tmp_path: Path) -> None:
         {"role": "user", "content": "q1"},
         {"role": "assistant", "content": "a1"},
     ]
+
+
+def test_discard_if_blank_only_removes_sessions_without_content(tmp_path: Path) -> None:
+    """离开空会话时删除：没发过消息的删掉；有消息或别的进程已写入消息的保留。"""
+    store = SessionStore(tmp_path / "sessions")
+    blank = store.create(tmp_path)
+    blank.set_names(user_name="me", agent_name="bot")  # 只改了名字仍算空会话
+    assert blank.is_blank
+    assert store.discard_if_blank(blank)
+    assert not store.path_for(blank.id).exists()
+
+    used = store.create(tmp_path)
+    used.append_message({"role": "user", "content": "hi"})
+    assert not store.discard_if_blank(used) and store.path_for(used.id).exists()
+
+    # 内存里还是空的，但另一个进程已经往文件里写了消息：以磁盘为准，不删
+    stale = store.create(tmp_path)
+    store.load(stale.id).append_message({"role": "user", "content": "from web"})
+    assert stale.is_blank and not store.discard_if_blank(stale)
+    assert store.path_for(stale.id).exists()
+
+
+# ---- 多端写入：写入者标记、外部改动检测与跨进程租约 ----------------------------------
+
+
+def test_each_line_records_its_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """写进会话文件的每一行都带写入者（by）和写入对象令牌（w）。"""
+    from xsgent.agent import session as session_module
+
+    monkeypatch.setattr(session_module, "_writer_kind", "web")
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    session.append_message(_msg("user", "hi"))
+    lines = [
+        json.loads(line) for line in store.path_for(session.id).read_text("utf-8").splitlines()
+    ]
+    assert all(line["by"].startswith("web@") for line in lines)
+    assert all(line["w"] == session.writer_token for line in lines)
+
+
+def test_external_changes_are_detected_and_synced_in_place(tmp_path: Path) -> None:
+    """另一处写入的消息和改名能被发现：说明谁改了什么，并原地更新内存里的会话。"""
+    store = SessionStore(tmp_path)
+    mine = store.create(tmp_path)
+    mine.append_message(_msg("user", "我的提问"))
+    assert mine.sync_external() is None  # 自己写的不算外部改动
+
+    other = store.load(mine.id)  # 模拟另一个进程（另一个会话对象）
+    other.append_message(_msg("user", "别处的提问"))
+    other.append_message(_msg("assistant", "别处的回答"))
+    other.set_title("别处起的名字")
+
+    same_object = mine
+    change = mine.sync_external()
+    assert change is not None
+    assert (change.user_messages, change.assistant_messages) == (1, 1)
+    assert "改了标题" in change.other
+    text = change.describe()
+    assert "追加了 2 条消息（提问 1、回答 1）" in text and "改了标题" in text
+    assert mine is same_object
+    assert [m.get("content") for m in mine.messages] == ["我的提问", "别处的提问", "别处的回答"]
+    assert mine.title == "别处起的名字"
+    assert mine.sync_external() is None  # 已同步：不会重复报告
+
+    mine.append_message(_msg("user", "接着问"))  # 同步后本地继续写，对方能看到
+    assert other.sync_external() is not None
+    assert other.messages[-1].get("content") == "接着问"
+
+
+def test_half_written_line_waits_for_completion(tmp_path: Path) -> None:
+    """别处正写到一半的行不读：等它写完整再算作改动。"""
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    path = store.path_for(session.id)
+    full = json.dumps({"type": "message", "message": {"role": "user", "content": "x"}})
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(full[:10])
+    assert session.sync_external() is None
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(full[10:] + "\n")
+    change = session.sync_external()
+    assert change is not None and change.user_messages == 1
+    assert "未知来源" in change.describe()  # 没有 by 字段：旧版本或手工修改
+
+
+def test_lease_blocks_second_holder_and_names_the_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一会话同一时间只允许一处跑回合；被拒时说明是谁、什么时候开始。"""
+    from xsgent.agent import session as session_module
+    from xsgent.agent.session import SessionBusyError
+
+    monkeypatch.setattr(session_module, "_writer_kind", "web")
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    lease = store.acquire_lease(session)
+    with pytest.raises(SessionBusyError, match=r"Web（pid \d+）里运行回合"):
+        store.acquire_lease(store.load(session.id))
+    lease.release()
+    with store.acquire_lease(session):  # 释放后可以再取
+        pass
+
+
+def test_lease_is_released_when_holder_process_dies(tmp_path: Path) -> None:
+    """持有租约的进程退出后锁自动释放（不会留下死锁）；持有期间别的进程拿不到。"""
+    import subprocess
+    import sys
+
+    store = SessionStore(tmp_path)
+    session = store.create(tmp_path)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from xsgent.agent.session import SessionStore\n"
+            "store = SessionStore(Path(sys.argv[1]))\n"
+            "lease = store.acquire_lease(store.load(sys.argv[2]))\n"
+            "print('held', flush=True)\n"
+            "time.sleep(30)\n",
+            str(tmp_path),
+            session.id,
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
+        with pytest.raises(SessionError, match="命令行"):
+            store.acquire_lease(session)
+    finally:
+        holder.kill()
+        holder.wait()
+    with store.acquire_lease(session):
+        pass

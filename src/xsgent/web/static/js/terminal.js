@@ -1,8 +1,9 @@
-// 终端面板：对话框下方的 xterm，连到工作区所在机器的 shell，或任意 SSH 主机。
+// 终端面板：xterm 连到工作区所在机器的 shell，或任意 SSH 主机。
+// 可以开多个：每个面板有自己的编号（slot），编号不同各是一个 shell；“复制此面板”沿用编号，两处看同一个 shell。
 import { Terminal } from "../vendor/xterm.mjs";
 import { FitAddon } from "../vendor/addon-fit.mjs";
 import { api, socketUrl, state } from "./api.js";
-import { $, attempt, copyText, h, isFunctionKey, keyName } from "./util.js";
+import { attempt, copyText, h, isFunctionKey, keyName } from "./util.js";
 
 const THEMES = {
   dark: { background: "#000000", foreground: "#e6edf3", cursor: "#d97757", selectionBackground: "#2a3a4d" },
@@ -11,116 +12,141 @@ const THEMES = {
     white: "#6e7781", brightWhite: "#57606a", yellow: "#9a6700", brightYellow: "#7d4e00",
   },
 };
-
-const panel = $("#terminal");
-const title = h("b");
-const hosts = h("datalist", { id: "ssh-hosts" });
-const address = h("input", { placeholder: "SSH 到 账号@主机，回车连接", ariaLabel: "SSH 目标" });
-address.setAttribute("list", "ssh-hosts");
-const screen = h("div.screen");
 const encoder = new TextEncoder();
-let term = null;
-let fit = null;
-let socket = null;
-let target = ""; // SSH 目标；空串表示跟随当前会话的工作区
-let connected = ""; // 已连接的目标标识，避免重复连接
-let ended = false;
-let muted = false; // 回放历史输出时不把终端的自动应答发回去
+const hosts = h("datalist", { id: "ssh-hosts" });
+document.body.append(hosts);
 
-panel.append(
-  h("header", {}, title, h("span.spacer"),
-    h("form", { onsubmit: (event) => { event.preventDefault(); if (address.value.trim()) openTerminal(address.value.trim()); } }, address, hosts),
-    h("button", { type: "button", onclick: () => openTerminal("") }, "工作区终端")),
-  screen);
+export class TerminalPane {
+  constructor(pane, hooks) {
+    this.pane = pane;
+    this.hooks = hooks; // titled(terminal)：标题变了
+    this.target = pane.opts.target ?? ""; // SSH 目标；空串表示跟随当前会话的工作区
+    this.slot = pane.opts.slot ?? Math.random().toString(36).slice(2, 10);
+    this.label = "";
+    this.term = null;
+    this.fit = null;
+    this.socket = null;
+    this.connected = ""; // 已连接的目标标识，避免重复连接
+    this.ended = false;
+    this.muted = false; // 回放历史输出时不把终端的自动应答发回去
+    this.address = h("input", { placeholder: "SSH 到 账号@主机，回车连接", ariaLabel: "SSH 目标", value: this.target });
+    this.address.setAttribute("list", "ssh-hosts");
+    this.screen = h("div.screen");
+    this.el = h("section.panel.term", { ariaLabel: "终端" },
+      h("header", {},
+        h("form", { onsubmit: (event) => { event.preventDefault(); if (this.address.value.trim()) this.openTarget(this.address.value.trim()); } }, this.address),
+        h("button", { type: "button", onclick: () => this.openTarget("") }, "工作区终端")),
+      this.screen);
+    this.resizer = new ResizeObserver(() => { if (this.el.offsetParent && this.fit) this.fit.fit(); this.sync(); });
+    this.resizer.observe(this.screen);
+  }
 
-function create() {
-  term = new Terminal({
-    cursorBlink: true, fontSize: 13, scrollback: 5000,
-    fontFamily: 'ui-monospace, "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", monospace',
-  });
-  fit = new FitAddon();
-  term.loadAddon(fit);
-  term.open(screen);
-  setTerminalTheme();
-  term.attachCustomKeyEventHandler((event) => {
-    if (event.type !== "keydown") return true;
-    const key = keyName(event);
-    if (key === "ctrl+shift+c") {
-      event.preventDefault();
-      if (term.hasSelection()) copyText(term.getSelection());
-      return false;
-    }
-    if (key === "ctrl+shift+v") return false; // 交给浏览器粘贴
-    // 只有绑定了面板动作的 F 键留给页面，其余（含 Ctrl+C、Shift+Tab）都归终端里的程序
-    return !(isFunctionKey(key) && Object.values(state.keys).includes(key));
-  });
-  term.onData((data) => {
-    if (ended) {
-      if (data === "\r") connect();
-    } else if (!muted && socket?.readyState === WebSocket.OPEN) socket.send(encoder.encode(data));
-  });
-  term.onBinary((data) => {
-    if (!muted && socket?.readyState === WebSocket.OPEN) socket.send(Uint8Array.from(data, (c) => c.charCodeAt(0)));
-  });
-  term.onResize(({ cols, rows }) => {
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ resize: [cols, rows] }));
-  });
-  new ResizeObserver(() => { if (panel.offsetParent) fit.fit(); }).observe(screen);
-}
+  title() {
+    return this.label ? `终端 · ${this.label}` : "终端";
+  }
 
-const identity = () => (target ? `ssh:${target}` : `${state.meta?.remote ?? ""}:${state.meta?.root}`);
+  serialize() {
+    return { target: this.target, slot: this.slot };
+  }
 
-function connect() {
-  socket?.close();
-  fit.fit();
-  term.reset();
-  ended = muted = false;
-  connected = identity();
-  const query = new URLSearchParams({ session: state.meta.id, target, columns: term.cols, lines: term.rows });
-  const current = (socket = new WebSocket(socketUrl(`/ws/terminal?${query}`)));
-  current.binaryType = "arraybuffer";
-  current.onmessage = ({ data }) => {
-    if (current !== socket) return;
-    if (typeof data !== "string") {
-      const replaying = muted;
-      return term.write(new Uint8Array(data), () => { if (replaying && current === socket) muted = false; });
-    }
-    const message = JSON.parse(data);
-    if (message.title) {
-      title.textContent = message.title;
-      muted = message.replay;
-    } else {
-      ended = true;
-      const reason = message.error ?? `已结束，退出码 ${message.exit}`;
-      term.write(`\r\n\x1b[2m[${reason}；按 Enter 重新打开]\x1b[0m\r\n`);
-    }
-  };
-  current.onclose = () => {
-    if (current === socket) connected = ""; // 断线或服务重启：恢复连接后接上原来的终端，没有就新开
-  };
-}
+  destroy() {
+    this.resizer.disconnect();
+    const socket = this.socket;
+    this.socket = null;
+    socket?.close();
+    this.term?.dispose();
+  }
 
-/** 让终端跟上当前会话与目标；面板不可见时什么都不做，第一次显示才真正启动。 */
-export function syncTerminal() {
-  if (!panel.offsetParent || !state.meta) return;
-  if (!term) create();
-  if (connected !== identity()) connect();
-}
+  create() {
+    const term = (this.term = new Terminal({
+      cursorBlink: true, fontSize: 13, scrollback: 5000,
+      fontFamily: 'ui-monospace, "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", monospace',
+    }));
+    this.fit = new FitAddon();
+    term.loadAddon(this.fit);
+    term.open(this.screen);
+    this.setTheme();
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const key = keyName(event);
+      if (key === "ctrl+shift+c") {
+        event.preventDefault();
+        if (term.hasSelection()) copyText(term.getSelection());
+        return false;
+      }
+      if (key === "ctrl+shift+v") return false; // 交给浏览器粘贴
+      // 只有绑定了面板动作的 F 键留给页面，其余（含 Ctrl+C、Shift+Tab）都归终端里的程序
+      return !(isFunctionKey(key) && Object.values(state.keys).includes(key));
+    });
+    const send = (bytes) => { if (!this.muted && this.socket?.readyState === WebSocket.OPEN) this.socket.send(bytes); };
+    term.onData((data) => {
+      if (this.ended) { if (data === "\r") this.connect(); } else send(encoder.encode(data));
+    });
+    term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0))));
+    term.onResize(({ cols, rows }) => {
+      if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify({ resize: [cols, rows] }));
+    });
+  }
 
-export async function openTerminal(next) {
-  target = next;
-  address.value = next;
-  syncTerminal();
-  term?.focus();
-}
+  identity() {
+    return this.target ? `ssh:${this.target}` : `${state.meta?.remote ?? ""}:${state.meta?.root}`;
+  }
 
-export async function focusTerminal() {
-  syncTerminal();
-  term?.focus();
-  const names = await attempt(api.call("ssh.hosts"));
-  hosts.replaceChildren(...(names ?? []).map((value) => h("option", { value })));
-}
+  connect() {
+    const { term } = this;
+    this.socket?.close();
+    this.fit.fit();
+    term.reset();
+    this.ended = this.muted = false;
+    this.connected = this.identity();
+    const query = new URLSearchParams({ session: state.meta?.id ?? "", target: this.target, slot: this.slot, columns: term.cols, lines: term.rows });
+    const current = (this.socket = new WebSocket(socketUrl(`/ws/terminal?${query}`)));
+    current.binaryType = "arraybuffer";
+    current.onmessage = ({ data }) => {
+      if (current !== this.socket) return;
+      if (typeof data !== "string") {
+        const replaying = this.muted;
+        return term.write(new Uint8Array(data), () => { if (replaying && current === this.socket) this.muted = false; });
+      }
+      const message = JSON.parse(data);
+      if (message.title) {
+        this.label = message.title;
+        this.hooks.titled(this);
+        this.muted = message.replay;
+      } else {
+        this.ended = true;
+        const reason = message.error ?? `已结束，退出码 ${message.exit}`;
+        term.write(`\r\n\x1b[2m[${reason}；按 Enter 重新打开]\x1b[0m\r\n`);
+      }
+    };
+    current.onclose = () => {
+      if (current === this.socket) this.connected = ""; // 断线或服务重启：恢复连接后接上原来的终端，没有就新开
+    };
+  }
 
-export function setTerminalTheme() {
-  if (term) term.options.theme = THEMES[document.documentElement.dataset.theme];
+  /** 跟上当前会话与目标；面板不可见时什么都不做，第一次显示才真正启动。 */
+  sync() {
+    if (!this.el.offsetParent || (!state.meta && !this.target)) return;
+    if (!this.term) this.create();
+    if (this.connected !== this.identity()) this.connect();
+  }
+
+  openTarget(next) {
+    this.target = next;
+    this.address.value = next;
+    this.hooks.titled(this);
+    this.sync();
+    this.term?.focus();
+  }
+
+  async focus() {
+    this.sync();
+    this.term?.focus();
+    const names = await attempt(api.call("ssh.hosts"));
+    hosts.replaceChildren(...(names ?? []).map((value) => h("option", { value })));
+  }
+
+  setTheme() {
+    if (this.term) this.term.options.theme = THEMES[document.documentElement.dataset.theme];
+  }
 }

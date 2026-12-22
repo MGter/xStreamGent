@@ -37,6 +37,7 @@ DEFAULT_MAX_SUBAGENT_DEPTH = 1
 DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
 # 子代理：单次执行超时（秒），超时后取消子会话
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
+DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD = 4000  # 项目指令清洗阈值（估算 tokens）；配置 0 关闭
 # 模型名最大长度（会话内 `/model` 与子代理 `model` 参数共用）
 MAX_MODEL_NAME_LENGTH = 200
 # 模型选择器标签与说明的最大长度
@@ -63,6 +64,8 @@ MAX_TURNS_ENV = ("XSGENT_MAX_TURNS",)
 LLM_MAX_RETRIES_ENV = ("XSGENT_LLM_MAX_RETRIES",)
 LLM_TIMEOUT_ENV = ("XSGENT_LLM_TIMEOUT_SECONDS",)
 JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
+INSTRUCTIONS_CLEAN_THRESHOLD_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD",)
+INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
 MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
 MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
 SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
@@ -111,7 +114,9 @@ class McpServerConfig(BaseModel):
     startup_timeout_seconds: float = DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS
     tool_timeout_seconds: float = DEFAULT_MCP_TOOL_TIMEOUT_SECONDS
     instructions: str | None = None  # 服务器就绪时注入系统提示词的使用说明
-    # 以下两项只能由插件代码设置，配置文件不接受：
+    # 以下几项只能由插件代码设置，配置文件不接受：
+    # 按原始工具名追加到该工具 description 末尾的用法说明（参数细节放这里，不占系统提示词）
+    tool_notes: tuple[tuple[str, str], ...] = ()
     bearer_token: SecretStr | None = None  # 插件从产品自己的配置里读到的 token
     source: str | None = None  # 贡献该服务器的插件名；None 表示用户手写
 
@@ -153,6 +158,9 @@ class Settings(BaseModel):
     llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES  # 模型请求自动重试次数
     llm_timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS  # 单次模型请求超时（秒）
     judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
+    # 项目指令（AGENTS.md 等）估算超过这么多 tokens 时先经模型清洗再注入；None 表示关闭
+    instructions_clean_threshold: int | None = DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD
+    instructions_clean_model: str | None = None  # 清洗用的模型；None 表示跟随主模型
     suggest_next: bool = True  # TUI：每次回答后生成 3-5 条下一问建议
     checkpoints: bool = True  # 回合开始前打 git 检查点（/rewind）；XSGENT_CHECKPOINTS=0 关闭
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
@@ -524,6 +532,30 @@ def _pick_int(
     return default
 
 
+def _pick_clean_threshold(env: Mapping[str, str], file_cfg: Mapping[str, object]) -> int | None:
+    """项目指令清洗阈值：环境变量 → 配置文件 → 默认值；0 表示关闭（返回 None）。"""
+    raw: object = None
+    source = "配置文件中的 instructions_clean_threshold"
+    for name in INSTRUCTIONS_CLEAN_THRESHOLD_ENV:
+        value = env.get(name, "").strip()
+        if value:
+            raw, source = value, f"环境变量 {name}"
+            break
+    else:
+        raw = file_cfg.get("instructions_clean_threshold")
+    if raw is None:
+        return DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ConfigError(f"{source}必须是非负整数（0 表示关闭）")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{source}必须是非负整数（0 表示关闭）：{raw!r}") from exc
+    if value < 0:
+        raise ConfigError(f"{source}必须是非负整数（0 表示关闭）：{raw!r}")
+    return value or None
+
+
 def load_settings(
     *,
     env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
@@ -571,6 +603,10 @@ def load_settings(
         env, LLM_TIMEOUT_ENV, file_cfg, "llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS
     )
     judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
+    instructions_clean_threshold = _pick_clean_threshold(env, file_cfg)
+    instructions_clean_model = _pick(
+        env, INSTRUCTIONS_CLEAN_MODEL_ENV, file_cfg, "instructions_clean_model"
+    )
     checkpoints_raw = env.get("XSGENT_CHECKPOINTS", file_cfg.get("checkpoints", True))
     checkpoints = str(checkpoints_raw).strip().lower() not in ("0", "false", "no", "off")
     max_subagent_depth = _pick_int(
@@ -626,6 +662,8 @@ def load_settings(
         llm_max_retries=llm_max_retries,
         llm_timeout_seconds=llm_timeout_seconds,
         judge_model=judge_model,
+        instructions_clean_threshold=instructions_clean_threshold,
+        instructions_clean_model=instructions_clean_model,
         checkpoints=checkpoints,
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,

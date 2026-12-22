@@ -10,9 +10,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
+import functools
 import os
 import re
 import shutil
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
@@ -152,23 +154,35 @@ async def _grep_rg(rg: str, args: GrepArgs, target: Path, context: ToolContext) 
     return lines
 
 
-def _iter_files(base: Path) -> list[Path]:
-    """遍历目录下的普通文件，跳过 SKIP_DIRS 与隐藏目录。"""
+def _iter_files(base: Path) -> Iterator[tuple[str, str]]:
+    """遍历目录下的普通文件，跳过 SKIP_DIRS 与隐藏目录；产出（完整路径, 相对 base 的 posix 路径）。
+
+    全程用字符串拼路径：几万个文件逐个建 Path、做 ``relative_to`` 会花掉好几秒。
+    base 是文件时相对路径为文件名。
+    """
     if base.is_file():
-        return [base]
-    found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(base):
+        yield str(base), base.name
+        return
+    top = str(base)
+    for dirpath, dirnames, filenames in os.walk(top):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        folder = os.path.relpath(dirpath, top).replace(os.sep, "/")
+        prefix = "" if folder == "." else folder + "/"
         for name in sorted(filenames):
-            found.append(Path(dirpath) / name)
-    return found
+            yield os.path.join(dirpath, name), prefix + name
+
+
+@functools.lru_cache(maxsize=64)
+def _path_regex(pattern: str) -> re.Pattern[str]:
+    """glob → 正则：* 和 ? 不跨目录，** 可跨任意层目录。"""
+    regex = re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
+    regex = regex.replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+    return re.compile(regex)
 
 
 def _path_match(rel_posix: str, pattern: str) -> bool:
     """按相对路径匹配 glob：* 和 ? 不跨目录，** 可跨任意层目录。"""
-    regex = re.escape(pattern).replace(r"\*\*/", "(?:.*/)?").replace(r"\*\*", ".*")
-    regex = regex.replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
-    return re.fullmatch(regex, rel_posix) is not None
+    return _path_regex(pattern).fullmatch(rel_posix) is not None
 
 
 def _glob_match(rel_posix: str, pattern: str) -> bool:
@@ -178,20 +192,29 @@ def _glob_match(rel_posix: str, pattern: str) -> bool:
     return _path_match(rel_posix, pattern)
 
 
+def _shown_prefix(target: Path, context: ToolContext) -> str:
+    """target 下的文件显示时的路径前缀（与 display_path 一致：工作区内相对、工作区外绝对）。"""
+    base = target.parent if target.is_file() else target
+    shown = context.display_path(base).as_posix()
+    return "" if shown == "." else shown + "/"
+
+
 def _grep_python(args: GrepArgs, target: Path, context: ToolContext) -> list[str]:
     try:
         regex = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
     except re.error as exc:
         raise ToolError(f"正则表达式不合法：{exc}") from exc
     results: list[str] = []
-    for file in _iter_files(target):
-        shown = context.display_path(file).as_posix()
+    prefix = _shown_prefix(target, context)
+    for file, rel in _iter_files(target):
+        shown = prefix + rel
         if args.glob and not _glob_match(shown, args.glob):
             continue
         try:
-            if file.stat().st_size > MAX_SCAN_FILE_BYTES:
+            if os.path.getsize(file) > MAX_SCAN_FILE_BYTES:
                 continue
-            data = file.read_bytes()
+            with open(file, "rb") as handle:
+                data = handle.read()
         except OSError:
             continue
         if b"\0" in data[:8192]:  # 二进制文件
@@ -236,12 +259,8 @@ async def _grep(args: GrepArgs, context: ToolContext) -> str:
 
 
 def _glob_python(pattern: str, base: Path, context: ToolContext) -> list[Path]:
-    matches: list[Path] = []
-    for file in _iter_files(base):
-        rel = file.relative_to(base).as_posix()
-        if _path_match(rel, pattern):
-            matches.append(file)
-    return matches
+    regex = _path_regex(pattern)
+    return [Path(file) for file, rel in _iter_files(base) if regex.fullmatch(rel)]
 
 
 async def _glob(args: GlobArgs, context: ToolContext) -> str:

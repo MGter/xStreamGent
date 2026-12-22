@@ -24,9 +24,12 @@ from __future__ import annotations
 
 import contextlib
 import json  # 序列化/解析 JSONL 的每一行
+import os  # 原子追加写与租约文件
 import re  # 校验会话 id 的格式
 import secrets  # 生成随机的会话 id 后缀
-from dataclasses import dataclass, field  # 定义数据类
+import socket  # 写入者身份里的主机名
+import sys  # 按平台选文件锁实现
+from dataclasses import dataclass, field, fields  # 定义数据类
 from datetime import datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
 from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
@@ -53,13 +56,235 @@ from xsgent.config import (
     xsgent_home,
 )
 from xsgent.llm import TokenUsage  # Token 用量数据结构
+from xsgent.logs import get_logger  # 运行日志
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam
 
+_log = get_logger(__name__)
+
 
 class SessionError(Exception):
     """会话不存在、文件损坏或 id 不合法。"""
+
+
+class SessionBusyError(SessionError):
+    """会话正被另一个进程（另一个 TUI / Web / 命令行）占用：不在这里同时跑回合。"""
+
+
+# ---- 多端写入：写入者身份、跨进程租约与外部改动检测 ------------------------------
+
+_WRITER_KINDS = {"tui": "TUI", "web": "Web", "cli": "命令行"}
+_writer_kind = "cli"
+
+
+def set_writer_kind(kind: str) -> None:
+    """声明本进程是哪一端（tui / web / cli）；写入会话的每一行都会带上它。"""
+    global _writer_kind
+    _writer_kind = kind
+
+
+def writer_identity() -> str:
+    """本进程的写入者标识，形如 ``web@devbox:707924``。"""
+    return f"{_writer_kind}@{socket.gethostname()}:{os.getpid()}"
+
+
+def describe_writer(identity: object) -> str:
+    """把写入者标识转成给人看的文字，如“Web（pid 707924）”；别的机器带上主机名。"""
+    if not isinstance(identity, str) or "@" not in identity:
+        return "未知来源（旧版本或手工修改）"
+    kind, _, rest = identity.partition("@")
+    host, _, pid = rest.rpartition(":")
+    name = _WRITER_KINDS.get(kind, kind)
+    where = f"pid {pid}" if host == socket.gethostname() else f"{host} pid {pid}"
+    return f"{name}（{where}）"
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _read_complete_lines(path: Path, offset: int) -> tuple[list[str], int]:
+    """从 offset 读到最后一个完整行；返回 (行列表, 读到的字节位置)。
+
+    别的进程可能正在写最后一行：不完整的尾巴留到下次再读。
+    """
+    with path.open("rb") as fh:
+        fh.seek(offset)
+        data = fh.read()
+    cut = data.rfind(b"\n") + 1
+    text = data[:cut].decode("utf-8", errors="replace")
+    return text.splitlines(), offset + cut
+
+
+@dataclass(frozen=True)
+class ExternalChange:
+    """别的进程写入的改动摘要：谁写的、改了什么。"""
+
+    writers: tuple[str, ...]  # 写入者标识（去重、按出现顺序）
+    user_messages: int = 0
+    assistant_messages: int = 0
+    tool_messages: int = 0
+    other: tuple[str, ...] = ()  # 其他改动的简短描述（改名、归档、换模型……）
+
+    @classmethod
+    def from_events(cls, events: list[dict[str, Any]]) -> ExternalChange:
+        writers: list[str] = []
+        counts = {"user": 0, "assistant": 0, "tool": 0}
+        other: list[str] = []
+        labels = {
+            "session/title": "改了标题",
+            "session/archive": "改了归档状态",
+            "session/model": "换了模型",
+            "compaction": "压缩了上下文",
+            "goal": "改了目标",
+            "goal/cleared": "清除了目标",
+            "todos": "更新了任务清单",
+            "sandbox/mode": "改了权限",
+            "approval/policy": "改了权限",
+            "approval/rule": "改了审批记忆",
+            "checkpoint": "打了检查点",
+        }
+        for event in events:
+            by = str(event.get("by", ""))
+            if by not in writers:
+                writers.append(by)
+            kind = event.get("type")
+            if kind == "message":
+                message = event.get("message")
+                role = message.get("role") if isinstance(message, dict) else None
+                if role in counts:
+                    counts[str(role)] += 1
+            elif isinstance(kind, str) and kind in labels and labels[kind] not in other:
+                other.append(labels[kind])
+        return cls(
+            writers=tuple(writers),
+            user_messages=counts["user"],
+            assistant_messages=counts["assistant"],
+            tool_messages=counts["tool"],
+            other=tuple(other),
+        )
+
+    def describe(self) -> str:
+        """一句话说明，如“Web（pid 707924）追加了 2 条消息（提问 1、回答 1），改了标题”。"""
+        who = "、".join(describe_writer(item) for item in self.writers)
+        parts: list[str] = []
+        total = self.user_messages + self.assistant_messages + self.tool_messages
+        if total:
+            detail = "、".join(
+                f"{label} {count}"
+                for label, count in (
+                    ("提问", self.user_messages),
+                    ("回答", self.assistant_messages),
+                    ("工具结果", self.tool_messages),
+                )
+                if count
+            )
+            parts.append(f"追加了 {total} 条消息（{detail}）")
+        parts.extend(self.other)
+        return f"{who}{'，'.join(parts) if parts else '写入了会话'}"
+
+
+# 重新加载时不覆盖的字段：只在本进程内存里的运行时状态与持久化位置
+_RUNTIME_ONLY_FIELDS = frozenset(
+    {"stats", "swarm", "subagents", "subagent_sessions", "store", "path", "writer_token"}
+)
+
+
+class SessionLease:
+    """会话的跨进程独占租约：锁住 ``<会话id>.lock``，文件里写着持有者，供被拒的一方说明。"""
+
+    def __init__(self, path: Path, fd: int) -> None:
+        self.path = path
+        self._fd: int | None = fd
+
+    @classmethod
+    def acquire(cls, path: Path, activity: str) -> SessionLease:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        if not _try_lock(fd):
+            raw = ""
+            try:
+                raw = os.read(fd, 4096).decode("utf-8", errors="replace")
+            except OSError:  # Windows 上被锁住的区域读不了：只是说不清持有者
+                pass
+            finally:
+                os.close(fd)
+            raise SessionBusyError(_busy_message(raw))
+        owner = {
+            "by": writer_identity(),
+            "activity": activity,
+            "since": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, json.dumps(owner, ensure_ascii=False).encode("utf-8"))
+        return cls(path, fd)
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, 0)
+        _unlock(fd)
+        os.close(fd)
+
+    def __enter__(self) -> SessionLease:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def _busy_message(raw: str) -> str:
+    try:
+        owner = json.loads(raw)
+    except ValueError:
+        owner = {}
+    if not isinstance(owner, dict):
+        owner = {}
+    who = describe_writer(owner.get("by"))
+    since = str(owner.get("since", ""))[11:16]  # HH:MM
+    activity = owner.get("activity") or "回合"
+    when = f"，{since} 开始" if since else ""
+    return (
+        f"这个会话正在{who}里运行{activity}{when}。"
+        "等那边结束或在那边中断后再发；也可以新建一个会话并行工作。"
+    )
+
+
+def _try_lock(fd: int) -> bool:
+    """非阻塞地给文件加独占锁；被别的进程占着返回 False。"""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)  # msvcrt 从当前位置起锁
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    with contextlib.suppress(OSError):
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 # 会话 id 只允许字母、数字、下划线和连字符，防止被当作路径拼进文件路径
@@ -164,6 +389,12 @@ class Session:
     # 负责落盘的仓库；None 表示只放内存（单元测试用）
     store: SessionStore | None = field(default=None, repr=False, compare=False)
     path: Path | None = field(default=None, repr=False, compare=False)  # 会话文件路径
+    # 本进程已经读过的会话文件字节数：之后出现的、不是本进程写的行就是别处的改动
+    synced_offset: int = field(default=0, repr=False, compare=False)
+    # 本对象写入时带的随机令牌：同一进程里别的会话对象写的同一文件，也能认出是“别处”
+    writer_token: str = field(
+        default_factory=lambda: secrets.token_hex(4), repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # 直接带 messages 构造的会话（测试/外部）把现有消息都当成原始消息
@@ -181,12 +412,32 @@ class Session:
             return self.created_at
         return datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds")
 
+    def sync_external(self) -> ExternalChange | None:
+        """检查别的进程（另一个 TUI / Web / 命令行）有没有写过这个会话；有就重新加载。
+
+        返回这次发现的改动摘要（谁、改了什么）；没有改动返回 None。内存对象原地更新，
+        界面与 agent 持有的引用继续有效。
+        """
+        if self.store is None or self.path is None:
+            return None
+        change = self.store.read_external_changes(self)
+        if change is None:
+            return None
+        fresh = self.store.load(self.id)
+        for item in fields(self):
+            if item.name in _RUNTIME_ONLY_FIELDS:
+                continue
+            setattr(self, item.name, getattr(fresh, item.name))
+        return change
+
     def append_message(self, message: ChatCompletionMessageParam) -> None:
         """追加一条消息到内存，并立即写入会话文件（如果有 store）。"""
         self.messages.append(message)  # 内存里的历史
         self.raw_message_count += 1  # 检查点消息不经过这里，这里只记原始消息
         if self.store is not None:  # 没有 store 的会话（单元测试用）只留在内存
-            self.store.append_event(self.id, {"type": "message", "message": message})
+            self.store.append_event(
+                self.id, {"type": "message", "message": message}, token=self.writer_token
+            )
 
     def set_compaction(
         self,
@@ -239,7 +490,8 @@ class Session:
         if self.store is not None:
             self.store.append_event(
                 self.id,
-                {
+                token=self.writer_token,
+                event={
                     "type": "usage",
                     "prompt_tokens": usage.prompt_tokens,
                     "completion_tokens": usage.completion_tokens,
@@ -254,7 +506,7 @@ class Session:
         payload = dict(event)
         payload.setdefault("at", _now_iso())
         if self.store is not None:
-            self.store.append_event(self.id, payload)
+            self.store.append_event(self.id, payload, token=self.writer_token)
 
     def set_todos(self, todos: list[TodoItem]) -> None:
         """整表覆盖任务清单并写入 todos 事件。"""
@@ -280,6 +532,19 @@ class Session:
             return
         self.append_audit_event({"type": "approval/rule", "action": "add", "rule": rule})
         self.approval_rules.append(rule)
+
+    @property
+    def is_blank(self) -> bool:
+        """没发过消息、也没有标题/目标/待办/检查点的会话：离开时可以直接删掉。"""
+        return not (
+            self.messages
+            or self.raw_message_count
+            or self.title
+            or self.goal is not None
+            or self.todos
+            or self.checkpoints
+            or self.archived
+        )
 
     def remove_approval_rules(self, rules: list[str]) -> list[str]:
         """撤销若干规则，返回实际撤销的。"""
@@ -388,7 +653,7 @@ class Session:
 
         if self.store is not None:
             for event in events:
-                self.store.append_event(self.id, event)
+                self.store.append_event(self.id, event, token=self.writer_token)
         self.permission = new_state
         return True
 
@@ -524,7 +789,7 @@ class Session:
             events.append({"type": "identity/agent", "name": new_agent, "at": timestamp})
         if self.store is not None:
             for event in events:
-                self.store.append_event(self.id, event)
+                self.store.append_event(self.id, event, token=self.writer_token)
         self.user_name = new_user
         self.agent_name = new_agent
         return True
@@ -566,17 +831,64 @@ class SessionStore:
             raise SessionError(f"会话 id 不合法：{session_id!r}")
         return self.directory / f"{session_id}.jsonl"
 
-    def append_event(self, session_id: str, event: dict[str, Any]) -> None:
-        """把一个事件作为一行 JSON 追加到会话文件末尾。"""
+    def append_event(
+        self, session_id: str, event: dict[str, Any], *, token: str | None = None
+    ) -> None:
+        """把一个事件作为一行 JSON 追加到会话文件末尾，并标上写入者（by）。
+
+        整行用一次 O_APPEND 写入：多个进程同时追加时各自的行不会互相截断、交错。
+        """
         path = self.path_for(session_id)
-        line = json.dumps(event, ensure_ascii=False)  # 中文不转义，方便直接看文件
+        stamped = {**event, "by": writer_identity()}
+        if token is not None:  # 写入的会话对象：据此区分“自己写的”和“别处写的”
+            stamped["w"] = token
+        data = (json.dumps(stamped, ensure_ascii=False) + "\n").encode("utf-8")
         try:
             path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
-            # with 结束自动关闭；追加模式 "a" 不会覆盖已有内容
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                written = os.write(fd, data)
+                while written < len(data):  # 极少见的部分写：补完剩余字节
+                    written += os.write(fd, data[written:])
+            finally:
+                os.close(fd)
         except OSError as exc:
             raise SessionError(f"无法写入会话文件 {path}：{exc}") from exc
+
+    def read_external_changes(self, session: Session) -> ExternalChange | None:
+        """读出 session.synced_offset 之后、不是本进程写的事件，汇总成改动摘要。"""
+        path = self.path_for(session.id)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        if size <= session.synced_offset:
+            return None
+        try:
+            lines, end = _read_complete_lines(path, session.synced_offset)
+        except OSError:
+            return None
+        session.synced_offset = end
+        foreign: list[dict[str, Any]] = []
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict) and event.get("w") != session.writer_token:
+                foreign.append(event)
+        return ExternalChange.from_events(foreign) if foreign else None
+
+    def lease_path(self, session_id: str) -> Path:
+        return self.directory / f"{session_id}.lock"
+
+    def acquire_lease(self, session: Session, activity: str = "回合") -> SessionLease:
+        """取得会话的独占租约（跨进程）：同一会话同一时间只允许一处在跑回合。
+
+        已被别的进程持有时抛 SessionBusyError，消息里说明是谁、从什么时候开始。
+        进程退出时操作系统自动释放锁，不会留下死锁。
+        """
+        return SessionLease.acquire(self.lease_path(session.id), activity)
 
     def create(
         self,
@@ -629,8 +941,32 @@ class SessionStore:
             meta_event["depth"] = depth
             if label is not None:
                 meta_event["label"] = label
-        self.append_event(session_id, meta_event)
+        self.append_event(session_id, meta_event, token=session.writer_token)
+        session.synced_offset = _file_size(path)
         return session
+
+    def discard_if_blank(self, session: Session) -> bool:
+        """会话没有任何内容（没发过消息）时删掉它的文件，返回是否删除。
+
+        以磁盘上的内容为准再判断一次：别的进程（TUI / Web）可能已经往这个会话写过消息。
+        子代理会话不在这里处理。
+        """
+        if session.parent_id is not None or not session.is_blank:
+            return False
+        try:
+            on_disk = self.load(session.id)
+        except SessionError:
+            return False
+        if not on_disk.is_blank:
+            return False
+        try:
+            self.path_for(session.id).unlink(missing_ok=True)
+            self.lease_path(session.id).unlink(missing_ok=True)
+        except OSError as exc:
+            _log.warning("删除空会话 %s 失败：%s", session.id, exc)
+            return False
+        _log.info("删除空会话 %s", session.id)
+        return True
 
     def list_sessions(self, *, include_archived: bool = False) -> list[SessionSummary]:
         """列出所有能读取的会话，按最近使用时间倒序；损坏的文件跳过。"""
@@ -724,7 +1060,9 @@ class SessionStore:
         subagents: dict[str, dict[str, Any]] = {}
 
         try:
-            with path.open("r", encoding="utf-8") as fh:
+            # 只读到最后一个完整行：别的进程可能正写到一半；offset 供之后检测外部改动
+            lines, synced_offset = _read_complete_lines(path, 0)
+            with contextlib.nullcontext(lines) as fh:
                 for line_no, raw_line in enumerate(fh, start=1):
                     line = raw_line.strip()
                     if not line:  # 跳过空行
@@ -936,7 +1274,7 @@ class SessionStore:
         else:
             messages = raw_messages
 
-        return Session(
+        loaded = Session(
             id=session_id,
             created_at=created_at,
             cwd=cwd,
@@ -966,6 +1304,8 @@ class SessionStore:
             store=self,
             path=path,
         )
+        loaded.synced_offset = synced_offset
+        return loaded
 
 
 def create_child_session(parent: Session, *, label: str | None = None) -> Session:

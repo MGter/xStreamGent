@@ -474,6 +474,9 @@ class McpManager:
                 description = (tool.description or "").strip()
                 if len(description) > MAX_TOOL_DESCRIPTION_CHARS:
                     description = description[:MAX_TOOL_DESCRIPTION_CHARS] + "…"
+                note = dict(config.tool_notes).get(tool.name)
+                if note:  # 插件补充的说明在截断之后追加，保证不被截掉
+                    description = f"{description}\n{note}" if description else note
                 tools.append(
                     McpToolInfo(
                         server=config.name,

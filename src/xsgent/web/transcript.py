@@ -14,7 +14,13 @@ from xsgent.agent.approval import format_tool_call
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import StatusPhase, StatusTracker, format_elapsed, phase_label
-from xsgent.tui.formatting import looks_like_diff, prettify_arguments, split_numbered_lines
+from xsgent.tui.formatting import (
+    change_view,
+    looks_like_diff,
+    opens_by_default,
+    prettify_arguments,
+    split_numbered_lines,
+)
 from xsgent.tui.widgets import read_file_lexer, usage_line
 
 REPLAY_LIMIT = 200  # 打开会话时最多回放的消息条数
@@ -44,6 +50,16 @@ class Item:
             summary=first[0] if first else "（空输出）",
             elapsed=format_elapsed(elapsed, precise=True) if elapsed and elapsed >= 0.05 else "",
         )
+        change = change_view(self.call, result)
+        if change is not None:  # 改文件：增删随条目一起下发，浏览器默认展开
+            self.data["change"] = {
+                "path": change.path,
+                "newFile": change.new_file,
+                "added": change.added,
+                "removed": change.removed,
+                "lines": list(change.lines),
+                "truncated": change.truncated,
+            }
 
     def details(self) -> dict[str, Any]:
         """展开工具行时才取的完整内容：参数、结果以及怎么显示它。"""
@@ -236,7 +252,7 @@ class WebRenderer:
 
     def _system(self, level: str, message: str) -> None:
         self._stream = None
-        self._add("system", {"level": level, "text": message})
+        self._add("system", {"level": level, "text": message, "open": opens_by_default(message)})
 
     def notice(self, message: str) -> None:
         self._system("notice", message)

@@ -124,6 +124,8 @@ async def test_connect_without_password_then_pick_folder_and_leave(
         assert active.workspace_registry(root / "sub").remote is None
 
         remote_id = app.session.id
+        # 远端会话说过话：/remote off 切走时不会被当作空会话删掉，后面还要用它
+        app.session.append_message({"role": "user", "content": "在远端"})
         app.action_explore("sessions")
         rows = app.query_one("#sessions", OptionList)
         await _until(pilot, lambda: rows.option_count == 2)

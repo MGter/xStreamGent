@@ -1,5 +1,5 @@
 // 弹窗：审批、设置、快捷键帮助、远程连接、选目录、改名与确认。
-import { api, state } from "./api.js";
+import { api, callHere, state } from "./api.js";
 import { $, attempt, diffView, h, highlight, isFunctionKey, keyLabel, keyName, toast } from "./util.js";
 
 /** 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。 */
@@ -15,11 +15,11 @@ export function modal(title, body, { className = "", buttons = [], onclose } = {
 
 const button = (label, onclick, className = "") => h("button", { type: "button", onclick, className }, label);
 
-export function promptText(title, value) {
+export function promptText(title, value, action = "保存") {
   return new Promise((resolve) => {
     const input = h("input", { value, ariaLabel: title });
     const form = h("form", { onsubmit: (event) => { event.preventDefault(); box.close(input.value.trim()); } }, input);
-    const box = modal(title, [form], { buttons: [button("取消", () => box.close("")), button("保存", () => form.requestSubmit(), "primary")], onclose: resolve });
+    const box = modal(title, [form], { buttons: [button("取消", () => box.close("")), button(action, () => form.requestSubmit(), "primary")], onclose: resolve });
     input.select();
   });
 }
@@ -33,23 +33,151 @@ export function confirmBox(text, action) {
   });
 }
 
-/** 逐级浏览目录并选定一个；取消返回空串。browse(path) → {path, parent, folders}。 */
-export function chooseFolder(title, start, browse) {
+/**
+ * 逐级浏览目录并选定一个；取消返回空串。browse(path) → {path, parent, folders}。
+ * 给了 create(parent, name) → {path} 时多一个“新建目录”按钮：在当前目录下建好后直接进入。
+ *
+ * 输入框像 shell 一样用：最后一个 / 之前是目录（输入到新目录时自动列出它），之后是过滤词（边输边筛）；
+ * Tab 补全：只剩一个候选时补全并进入，多个时先补到共同前缀，再按 Tab / Shift+Tab（或 ↑↓）依次切换；回车进入。
+ */
+export function chooseFolder(title, start, browse, create = null) {
   return new Promise((resolve) => {
-    let current = "";
-    const input = h("input", { ariaLabel: "目录路径" });
+    let listing = null; // 当前列出的目录 {path, parent, folders}
+    let listedFor = null; // 它对应输入框里的哪个目录部分
+    let shown = []; // 过滤后的子目录名
+    let cycle = null; // 正在切换候选：{items, index, base, partial}
+    let timer = 0;
+    let round = 0;
+    const input = h("input", { ariaLabel: "目录路径", autocomplete: "off", spellcheck: false });
     const list = h("div.list.folder-list");
-    const open = async (path) => {
-      const result = await attempt(browse(path));
-      if (!result) return;
-      current = input.value = result.path;
-      const entry = (label, target) => h("button.row.file.folder", { type: "button", onclick: () => open(target) }, label);
-      list.replaceChildren(result.parent !== result.path ? entry("../", result.parent) : "",
-        ...result.folders.map((name) => entry(name + "/", `${result.path.replace(/\/$/, "")}/${name}`)));
+    const slash = (path) => (path.endsWith("/") ? path : path + "/");
+    const split = (value) => {
+      const at = value.lastIndexOf("/");
+      return at < 0 ? [null, value] : [value.slice(0, at + 1), value.slice(at + 1)];
     };
-    const form = h("form", { onsubmit: (event) => { event.preventDefault(); open(input.value.trim()); } }, input);
-    const box = modal(title, [form, h("p.dim", {}, "点目录进入；也可以直接输入路径后回车"), list], {
-      buttons: [button("取消", () => box.close("")), button("使用此目录", () => current && box.close(current), "primary")],
+    const filter = (partial) => {
+      const key = partial.toLowerCase();
+      const names = listing?.folders ?? [];
+      if (!key) return names;
+      const lower = (name) => name.toLowerCase();
+      return [...names.filter((name) => lower(name).startsWith(key)),
+        ...names.filter((name) => !lower(name).startsWith(key) && lower(name).includes(key))];
+    };
+    const draw = (partial = "", problem = "") => {
+      shown = filter(partial);
+      const entry = (label, target, active = false) =>
+        h("button.row.file.folder" + (active ? ".current" : ""), { type: "button", onclick: () => open(target) }, label);
+      list.replaceChildren(
+        problem ? h("p.warning", {}, problem) : "",
+        !partial && listing && listing.parent !== listing.path ? entry("../", listing.parent) : "",
+        ...shown.map((name) => entry(name + "/", slash(listing.path) + name, cycle?.items[cycle.index] === name)),
+        shown.length || problem ? "" : h("p.dim.empty", {}, partial ? `没有匹配“${partial}”的目录` : "没有子目录"));
+      list.querySelector(".current")?.scrollIntoView({ block: "nearest" });
+    };
+    /** 进入一个目录：列出它，输入框换成它的完整路径。 */
+    const open = async (path) => {
+      cycle = null;
+      const mine = ++round;
+      const result = await attempt(browse(path));
+      if (!result || mine !== round) return;
+      listing = result;
+      input.value = listedFor = slash(result.path);
+      draw("");
+      input.focus();
+    };
+    /** 边输边过滤：目录部分变了就（防抖后）列出新目录，再按过滤词筛选。 */
+    const onInput = () => {
+      cycle = null;
+      clearTimeout(timer);
+      const [dir, partial] = split(input.value);
+      if (dir === null || dir === listedFor) return draw(partial);
+      timer = setTimeout(async () => {
+        const mine = ++round;
+        const result = await browse(dir).catch((error) => ({ error }));
+        if (mine !== round) return;
+        if (result.error) return draw(partial, `打不开 ${dir}：${result.error.message}`);
+        listing = result;
+        listedFor = dir;
+        const [, latest] = split(input.value);
+        draw(latest);
+      }, 150);
+    };
+    const commonPrefix = (names) => names.reduce((prefix, name) => {
+      let size = 0;
+      while (size < prefix.length && size < name.length && prefix[size].toLowerCase() === name[size].toLowerCase()) size++;
+      return prefix.slice(0, size);
+    });
+    const step = (direction) => {
+      if (!cycle) {
+        const [dir, partial] = split(input.value);
+        if (!shown.length || !listing) return;
+        cycle = { items: shown, index: direction > 0 ? -1 : 0, base: dir ?? slash(listing.path), partial };
+      }
+      const { items } = cycle;
+      cycle.index = (cycle.index + direction + items.length) % items.length;
+      input.value = cycle.base + items[cycle.index];
+      draw(cycle.partial);
+    };
+    const complete = (direction) => {
+      if (cycle) return step(direction);
+      const [dir, partial] = split(input.value);
+      if (!listing || !shown.length) return;
+      const base = dir ?? slash(listing.path);
+      if (shown.length === 1) return open(base + shown[0]);
+      const starts = shown.filter((name) => name.toLowerCase().startsWith(partial.toLowerCase()));
+      const prefix = starts.length ? commonPrefix(starts) : "";
+      if (prefix.length > partial.length) {
+        input.value = base + prefix;
+        return draw(prefix);
+      }
+      step(direction);
+    };
+    input.addEventListener("input", onInput);
+    input.addEventListener("keydown", (event) => {
+      if (event.isComposing) return;
+      if (event.key === "Tab") {
+        event.preventDefault();
+        complete(event.shiftKey ? -1 : 1);
+      } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        step(event.key === "ArrowDown" ? 1 : -1);
+      } else if (event.key === "Escape" && cycle) {
+        event.preventDefault(); // 退出切换，回到原来输入的过滤词
+        input.value = cycle.base + cycle.partial;
+        const { partial } = cycle;
+        cycle = null;
+        draw(partial);
+      }
+    });
+    const enter = () => {
+      const value = input.value.trim();
+      const [, partial] = split(value);
+      // 过滤词正好只剩一个目录时，回车直接进入它
+      if (!cycle && partial && shown.length === 1) return open(slash(listing.path) + shown[0]);
+      open(value || listing?.path || start);
+    };
+    const form = h("form", { onsubmit: (event) => { event.preventDefault(); enter(); } }, input);
+    const choose = async () => {
+      const value = input.value.trim();
+      const [, partial] = split(value);
+      const target = partial || cycle ? value : listing?.path;
+      if (!target) return;
+      const result = await attempt(browse(target));
+      if (result) box.close(result.path);
+    };
+    const makeFolder = async () => {
+      if (!listing) return;
+      const name = await promptText(`新目录名（建在 ${listing.path} 下）`, "", "创建");
+      if (!name) return;
+      const created = await attempt(create(listing.path, name));
+      if (created) open(created.path);
+    };
+    const box = modal(title, [form, h("p.dim", {}, "输入即过滤；Tab 补全（多个候选时继续按 Tab 切换），回车或点目录进入"), list], {
+      buttons: [
+        create ? button("新建目录…", makeFolder) : null,
+        button("取消", () => box.close("")),
+        button("使用此目录", choose, "primary"),
+      ].filter(Boolean),
       onclose: resolve,
     });
     open(start);
@@ -58,17 +186,27 @@ export function chooseFolder(title, start, browse) {
 
 // ---- 审批 -----------------------------------------------------------------------
 
+// 页面上所有对话面板的会话的待审批项，逐个弹出；每项记着自己属于哪个会话。
 let approvals = [];
 let approvalBox = null;
 
-export function setApprovals(list) {
-  approvals = [...list];
-  if (approvalBox && approvalBox.dataset.id !== approvals[0]?.id) closeApproval();
+/** 某个会话的完整待审批列表（来自快照）。 */
+export function setApprovals(session, list) {
+  const known = new Set(approvals.map((item) => item.id));
+  approvals = [...approvals.filter((item) => item.session !== session || list.some((other) => other.id === item.id)),
+    ...list.filter((item) => !known.has(item.id)).map((item) => ({ ...item, session }))];
+  if (approvalBox && !approvals.some((item) => item.id === approvalBox.dataset.id)) closeApproval();
   nextApproval();
 }
 
-export function addApproval(approval) {
-  approvals.push(approval);
+/** 页面不再看这个会话：撤下它的审批（服务端仍在等，别处打开时会再弹）。 */
+export function dropApprovals(session) {
+  setApprovals(session, []);
+}
+
+export function addApproval(session, approval) {
+  if (approvals.some((item) => item.id === approval.id)) return;
+  approvals.push({ ...approval, session });
   nextApproval();
 }
 
@@ -88,7 +226,7 @@ function closeApproval() {
 function nextApproval() {
   const item = approvals[0];
   if (approvalBox || !item) return;
-  const session = state.meta.id;
+  const { session } = item;
   const row = (label, value, className = "") => value ? [h("dt", {}, label), h("dd", { className }, value)] : [];
   const change = item.change && [
     h("p", {}, h("b", {}, item.change.newFile ? "新增文件 " : "修改文件 "), h("span.add", {}, `+${item.change.added}`), " ", h("span.del", {}, `-${item.change.removed}`)),
@@ -97,7 +235,7 @@ function nextApproval() {
   ];
   const reject = button("拒绝 (n)", () => box.close("reject"), "danger");
   const box = modal("⚠ 需要审批", [
-    h("dl", {}, row("工具", item.tool, "blue"), row("来自", item.agent), row("申请升权到", item.mode, "error"),
+    h("dl", {}, row("会话", state.titleOf?.(session)), row("工具", item.tool, "blue"), row("来自", item.agent), row("申请升权到", item.mode, "error"),
       row(item.mode ? "理由" : "说明", item.reason), row("始终允许时", item.rule && `本会话内记住「${item.rule}」`)),
     item.arguments ? h("pre.hljs", { innerHTML: highlight(item.arguments, "json") }) : null,
     ...(change ?? []),
@@ -147,7 +285,7 @@ let progress = null;
 export const showProgress = (text) => { if (progress) progress.textContent = text; };
 
 /** 连接表单；成功时返回会话快照，取消返回 null。reconnect = {session, remote, cwd} 时重新打开远端会话。 */
-export function remoteDialog(form, reconnect) {
+export function remoteDialog(form, reconnect, extra = {}) {
   return new Promise((resolve) => {
     let result = null;
     let closed = false;
@@ -169,12 +307,12 @@ export function remoteDialog(form, reconnect) {
       note.textContent = "正在连接…";
       const values = Object.fromEntries(new FormData(formNode));
       try {
-        result = await api.call("remote.connect", { ...values, session: reconnect?.session ?? "" });
+        result = await api.call("remote.connect", { ...values, ...extra, session: reconnect?.session ?? "" });
         if (result.pick) {
           const { pick } = result;
           result = null;
           if (closed) return void api.call("remote.cancel").catch(() => {});
-          result = await pickRemote(pick.path) ?? null;
+          result = await pickRemote(pick.path, extra) ?? null;
         }
         if (closed) resolve(result);
         else box.close();
@@ -194,9 +332,9 @@ export function remoteDialog(form, reconnect) {
 }
 
 /** 在已连接的远端上选目录并切过去；取消时丢弃尚未启用的连接。 */
-export async function pickRemote(start) {
+export async function pickRemote(start, extra = {}) {
   const path = await chooseFolder("选择远端工作区", start, (folder) => api.call("remote.browse", { path: folder }));
-  if (path) return attempt(api.call("remote.choose", { path }));
+  if (path) return attempt(api.call("remote.choose", { path, ...extra }));
   await attempt(api.call("remote.cancel"));
   return undefined;
 }
@@ -204,7 +342,7 @@ export async function pickRemote(start) {
 // ---- 设置 -----------------------------------------------------------------------
 
 export async function settingsDialog() {
-  const data = await attempt(api.call("settings.get"));
+  const data = await attempt(callHere("settings.get"));
   if (!data) return;
   const text = (key, label, props = {}) => {
     const input = h(props.rows ? "textarea" : "input", { value: data[key], oninput: () => { data[key] = input.value; }, ...props });
@@ -275,7 +413,7 @@ export async function settingsDialog() {
   select("模型与网络");
   const save = async () => {
     const disabledSkills = data.skills.filter((skill) => !skill.enabled).map((skill) => skill.name);
-    if (!await attempt(api.call("settings.save", { ...data, disabledSkills }))) return;
+    if (!await attempt(callHere("settings.save", { ...data, disabledSkills }))) return;
     box.close();
     toast("设置已保存，下次请求生效");
   };

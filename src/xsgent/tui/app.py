@@ -30,7 +30,7 @@ from textual.css.query import NoMatches
 from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import OptionList, Static, TextArea
 from textual.worker import Worker
 
 from xsgent import __version__
@@ -39,7 +39,15 @@ from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider, select_sandbox_provider
-from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
+from xsgent.agent.session import (
+    ExternalChange,
+    Session,
+    SessionBusyError,
+    SessionError,
+    SessionStore,
+    fork_cut,
+    fork_session,
+)
 from xsgent.cli import (
     SLASH_COMMANDS,
     _handle_goal_command,
@@ -106,6 +114,8 @@ from xsgent.tui.widgets import (
     ActivityBar,
     AssistantMessage,
     GoalBar,
+    JumpToLatest,
+    PanelCloseButton,
     PromptInput,
     ResizeHandle,
     SessionList,
@@ -114,6 +124,7 @@ from xsgent.tui.widgets import (
     SuggestionBar,
     SystemLine,
     ToolResultBlock,
+    TranscriptScroll,
     UserMessage,
     WelcomeBanner,
     transcript_widgets,
@@ -124,6 +135,12 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
 
 _log = get_logger(__name__)
 
+
+def _following(scroll: VerticalScroll) -> bool:
+    """对话区是否在跟随新内容（用户没有往上翻看）。"""
+    return not isinstance(scroll, TranscriptScroll) or scroll.following
+
+
 # 恢复会话时最多重放的消息条数，避免超长历史拖慢启动
 _REPLAY_LIMIT = 50
 # 空闲时连按两次 Ctrl+C 退出的确认窗口（秒）
@@ -132,6 +149,10 @@ _EXIT_CONFIRM_SECONDS = 2.0
 _ACTIVITY_TICK_SECONDS = 0.1
 # 最多保留多少个空闲会话的对话区（切走后再切回来不用重放）；运行中的会话不受限制
 _MAX_IDLE_VIEWS = 6
+# 右上角带 ✕ 关闭按钮的面板（与 action_explore 的面板名一致）
+_CLOSABLE_PANELS = ("sessions", "chat", "files", "git", "agents", "terminal")
+_CLOSE_BUTTON_TICK_SECONDS = 0.2  # 面板拖动、开关后 ✕ 跟随位置的刷新间隔
+_EXTERNAL_CHECK_SECONDS = 2.0  # 检查会话是否被别处（Web / 命令行 / 另一个 TUI）写过的间隔
 
 
 def _shorten_remote(path: str) -> str:
@@ -199,9 +220,19 @@ class XsgentApp(App[None]):
     CSS = """
     Screen {
         layout: vertical;
+        layers: base overlay;
         background: $background;
         color: $foreground;
     }
+    .panel-close {
+        layer: overlay;
+        position: absolute;
+        width: 3;
+        height: 1;
+        color: $text-muted;
+        display: none;
+    }
+    .panel-close:hover { color: $error; text-style: bold; background: $boost; }
     .floating {
         background: transparent;
     }
@@ -250,8 +281,9 @@ class XsgentApp(App[None]):
     }
 
     .welcome-banner {
-        width: 100%;
-        margin: 1 0 0 0;
+        width: 1fr;
+        height: auto;
+        margin: 1 2 0 2;
         padding: 0 2;
         background: $surface;
         border: round $primary 55%;
@@ -349,7 +381,8 @@ class XsgentApp(App[None]):
 
     #prompt {
         width: 1fr;
-        height: 1;
+        height: auto;
+        max-height: 5;
         border: none;
         background: transparent;
         padding: 0;
@@ -380,6 +413,7 @@ class XsgentApp(App[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+c", "interrupt", "中断当前回合/退出", priority=True),
         Binding("ctrl+q", "quit_app", "退出", priority=True),
+        Binding("ctrl+end", "jump_to_latest", "回到最新", show=False),
         # 可在设置里改键的绑定：带 id，由 set_keymap 覆盖默认键（见 tui/keymap.py）
         *(
             Binding(item.default, item.action, item.label, priority=True, id=item.id)
@@ -562,7 +596,7 @@ class XsgentApp(App[None]):
 
     def _attach_scroll(self, view: SessionView) -> VerticalScroll:
         """给会话创建自己的对话区（由调用方挂到 #transcript 里）。"""
-        scroll = VerticalScroll(classes="session-transcript")
+        scroll = TranscriptScroll(classes="session-transcript")
         view.scroll = scroll
         view.renderer.scroll = scroll
         return scroll
@@ -605,8 +639,17 @@ class XsgentApp(App[None]):
             yield ResizeHandle("#session-pane", side="left", id="handle-left")
             with Vertical(id="center"):
                 with Vertical(id="chat"):
+                    # 会话状态卡固定在对话区顶部，不随对话滚动；切换会话时就地刷新
+                    yield WelcomeBanner(
+                        settings=self._settings,
+                        session=self._session,
+                        cwd=self._root,
+                        sandbox_text=_sandbox_backend_text(self._provider),
+                        resumed=self._resumed,
+                    )
                     with Vertical(id="transcript"):  # 每个会话一个对话区，只显示当前会话的
                         yield self._attach_scroll(self._view)
+                    yield JumpToLatest()
                     yield SlashMenu()
                     yield SuggestionBar()
                     yield GoalBar()
@@ -627,6 +670,9 @@ class XsgentApp(App[None]):
                 yield SubagentPanel(id="agents")
         yield Static("", id="status")
         yield Static("", id="hint")
+        # 每个面板右上角的 ✕：浮在最上层，按面板位置定位（见 _place_close_buttons）
+        for name in _CLOSABLE_PANELS:
+            yield PanelCloseButton(name)
 
     async def on_mount(self) -> None:
         install_asyncio_handler(asyncio.get_running_loop(), echo=False)
@@ -642,21 +688,14 @@ class XsgentApp(App[None]):
         self._refresh_key_labels()
         self._renderer.start()
         self.set_interval(_ACTIVITY_TICK_SECONDS, self.refresh_activity)
+        self.set_interval(_CLOSE_BUTTON_TICK_SECONDS, self._place_close_buttons)
+        self.set_interval(_EXTERNAL_CHECK_SECONDS, self._check_external)
         self.refresh_status()
         # 首帧画出来之后再在后台导入 openai SDK（约 0.45 s）：不拖慢启动，第一次请求也不用等
         self.call_after_refresh(
             lambda: threading.Thread(target=preload_sdk, name="preload-sdk", daemon=True).start()
         )
         self.call_after_refresh(self._prefetch_models)
-        await self.mount_message(
-            WelcomeBanner(
-                settings=self._settings,
-                session=self._session,
-                cwd=self._root,
-                sandbox_text=_sandbox_backend_text(self._provider),
-                resumed=self._resumed,
-            )
-        )
         _print_permission_warning(
             self._session.permission, self._renderer, self._provider, show_backend=False
         )
@@ -781,20 +820,47 @@ class XsgentApp(App[None]):
 
     # ---- 布局与状态刷新 ---------------------------------------------------
 
-    async def mount_message(self, widget: Widget, *, scroll: VerticalScroll | None = None) -> None:
-        """把一条消息挂到对话区（默认当前会话的）并滚到底部。"""
+    async def mount_message(
+        self, widget: Widget, *, scroll: VerticalScroll | None = None, force: bool = False
+    ) -> None:
+        """把一条消息挂到对话区（默认当前会话的）并滚到底部；用户往上翻看时不打断，只提示有新内容。"""
         target = scroll or self._view.scroll
         if target is None:
             return
         await target.mount(widget)
-        self.scroll_to_end(target)
+        if not force and target is self._view.scroll and not _following(target):
+            bar = self.query_one(JumpToLatest)
+            bar.show(visible=True, unseen=bar.unseen + 1)
+        self.scroll_to_end(target, force=force)
 
-    def scroll_to_end(self, scroll: VerticalScroll | None = None) -> None:
+    def scroll_to_end(self, scroll: VerticalScroll | None = None, *, force: bool = False) -> None:
+        """滚到对话区底部；用户正往上翻看时不动（force 除外：自己提问、切换会话、点“回到最新”）。"""
         target = scroll or self._view.scroll
         if target is None or target is not self._view.scroll:
             return  # 后台会话的对话区不可见，切回来时再滚到底
+        if not force and not _following(target):
+            return
+        if isinstance(target, TranscriptScroll):
+            target.following = True
+        self.query_one(JumpToLatest).show(visible=False, unseen=0)
         target.scroll_end(animate=False)
         self.call_after_refresh(target.scroll_end, animate=False)
+
+    def action_jump_to_latest(self) -> None:
+        self.scroll_to_end(force=True)
+
+    def on_jump_to_latest_pressed(self, message: JumpToLatest.Pressed) -> None:
+        del message
+        self.scroll_to_end(force=True)
+
+    def on_transcript_scroll_follow_changed(self, message: TranscriptScroll.FollowChanged) -> None:
+        if message.scroll is not self._view.scroll:
+            return
+        bar = self.query_one(JumpToLatest)
+        if message.following:
+            bar.show(visible=False, unseen=0)
+        else:
+            bar.show(visible=True)
 
     def refresh_status(self) -> None:
         """刷新底部状态栏与常驻目标条：版本、标题、模型、权限、用量、目录与沙箱。"""
@@ -827,10 +893,8 @@ class XsgentApp(App[None]):
             status.append(f" · ⟳ 后台任务 {background}", style="bold #6cb6ff")
         with contextlib.suppress(NoMatches):
             self.query_one("#status", Static).update(status)
-        scroll = self._view.scroll
-        banners = list(scroll.query(WelcomeBanner)) if scroll is not None else []
-        if banners:
-            banners[0].refresh_banner(
+        with contextlib.suppress(NoMatches):
+            self.query_one(WelcomeBanner).refresh_banner(
                 settings=self._settings,
                 session=session,
                 cwd=self._root,
@@ -936,11 +1000,11 @@ class XsgentApp(App[None]):
             prompt.cursor_position = len(event.text)
             prompt.focus()
 
-    def on_input_changed(self, event: Input.Changed) -> None:
-        if event.input.id != "prompt":
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id != "prompt":
             return
-        prompt = cast(PromptInput, event.input)
-        if prompt.active_completion is not None and event.value != prompt.active_completion:
+        prompt = cast(PromptInput, event.text_area)
+        if prompt.active_completion is not None and prompt.text != prompt.active_completion:
             prompt._reset_completion()
             return
         self._refresh_slash_menu(prompt.active_completion)
@@ -1378,14 +1442,54 @@ class XsgentApp(App[None]):
             self._armed_panel = view
         else:
             # 同一个面板上再次按键：执行开关。
-            if self.screen.maximized is panel:
-                self.screen.minimize()
-            panel.display = False
-            self.query_one(f"#{view}-toggle").remove_class("active")
-            self._armed_panel = None
-            self._sync_layout()
-            self._focus_fallback()
+            self._hide_panel(view)
         self._save_workspace_state()
+        self._place_close_buttons()
+
+    def _hide_panel(self, view: str) -> None:
+        panel = self._panels[view]
+        if self.screen.maximized is panel:
+            self.screen.minimize()
+        panel.display = False
+        self.query_one(f"#{view}-toggle").remove_class("active")
+        self._armed_panel = None
+        self._sync_layout()
+        self._focus_fallback()
+
+    def close_panel(self, view: str) -> None:
+        """点面板右上角的 ✕：关闭该面板（同再按一次它的 F 键）。"""
+        if isinstance(self.screen, ModalScreen) or view not in self._panels:
+            return
+        if self._panels[view].display:
+            self._hide_panel(view)
+            self._save_workspace_state()
+        self._place_close_buttons()
+
+    def _place_close_buttons(self) -> None:
+        """把每个 ✕ 放到对应面板边框的右上角；面板隐藏或被别的面板最大化时隐藏。"""
+        if not self._panels:
+            return
+        maximized = self.screen_stack[0].maximized  # 弹窗打开时也按主界面判断
+        for button in self.query(PanelCloseButton):
+            panel = self._panels.get(button.panel)
+            region = panel.region if panel is not None else None
+            visible = (
+                panel is not None
+                and region is not None
+                and panel.display
+                and region.width > 6
+                and maximized in (None, panel)
+            )
+            if not visible:
+                if button.display:
+                    button.display = False
+                continue
+            assert region is not None
+            offset = (region.right - 5, region.y)
+            if not button.display or button.placed != offset:
+                button.placed = offset
+                button.styles.offset = offset
+                button.display = True
 
     def _focused_panel(self) -> Widget | None:
         """焦点所在的面板（会话 / 对话 / 目录 / Git / 子代理），没有则返回 None。"""
@@ -1637,7 +1741,7 @@ class XsgentApp(App[None]):
         view.unread = False
         view.last_active = time.monotonic()
         self._resumed = view.resumed
-        prompt.history.clear()
+        prompt.input_history.clear()
         prompt.remember("")
         prompt.value = self._drafts.get(session.id, "")
         prompt.cursor_position = len(prompt.value)
@@ -1645,7 +1749,9 @@ class XsgentApp(App[None]):
         if fresh:
             await self._reset_transcript_for_new_session(resumed=resumed)
         else:
-            self.scroll_to_end()
+            self.scroll_to_end(force=True)
+        if previous is not view:
+            await self._discard_if_blank(previous)
         await self._prune_views()
         self._set_prompt_prefix(busy=view.running)
         self._refresh_hint()
@@ -1827,6 +1933,58 @@ class XsgentApp(App[None]):
                 await view.scroll.remove()
         self.refresh_sessions()
 
+    async def _discard_if_blank(self, view: SessionView) -> None:
+        """离开一个什么都没输入过的会话时把它删掉，免得会话列表里堆满空会话。
+
+        正在运行、有排队/待审批，或输入框里还留着未发送草稿的会话保留；
+        进入远程工作区前所在的本机会话也保留（/remote off 要回到它）。
+        """
+        session = view.session
+        local = self._local_session
+        if (
+            (local is not None and local[0] == session.id)
+            or view.running
+            or view.queue
+            or view.approvals
+            or self._drafts.get(session.id, "").strip()
+            or not self._store.discard_if_blank(session)
+        ):
+            return
+        self._drafts.pop(session.id, None)
+        self._views.pop(session.id, None)
+        await view.renderer.aclose()
+        if view.scroll is not None:
+            await view.scroll.remove()
+
+    async def _check_external(self) -> None:
+        """定期检查打开的会话是否被别处写过：当前会话就地刷新并提示，后台会话下次切过去时重载。"""
+        for view in list(self._views.values()):
+            if view.running or view.queue or view.approvals:
+                continue  # 本进程正在写：回合开始时已同步过
+            try:
+                change = view.session.sync_external()
+            except SessionError as exc:
+                _log.info("同步会话 %s 失败：%s", view.session.id, exc)
+                continue
+            if change is not None:
+                await self._apply_external(view, change)
+
+    async def _apply_external(self, view: SessionView, change: ExternalChange) -> None:
+        """会话已按磁盘内容原地更新：重画对话区，并说明是谁、改了什么。"""
+        text = f"⚠ 此会话在别处有更新，已同步：{change.describe()}"
+        _log.info("会话 %s 在别处有更新：%s", view.session.id, change.describe())
+        if view is self._view:
+            await self._reset_transcript_for_new_session(resumed=True)
+            view.renderer.info(text, style="#d29922")
+            self.notify(text, severity="warning", timeout=6)
+            self.refresh_status()
+        elif view.scroll is not None:
+            # 后台会话：丢掉旧对话区，切过去时按最新内容重画
+            self._views.pop(view.session.id, None)
+            await view.renderer.aclose()
+            await view.scroll.remove()
+        self.refresh_sessions()
+
     async def _prune_views(self) -> None:
         """空闲会话的对话区只保留最近几个；运行中、待审批、有排队或未读的一律保留。"""
         idle = sorted(
@@ -1919,7 +2077,7 @@ class XsgentApp(App[None]):
 
     # ---- 输入与快捷键 -----------------------------------------------------
 
-    async def on_input_submitted(self, event: PromptInput.Submitted) -> None:
+    async def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         text = event.value.strip()
         if not text:
             return
@@ -2087,6 +2245,10 @@ class XsgentApp(App[None]):
     ) -> None:
         """在 view 的会话里跑一个 Agent 回合（渲染到它自己的对话区）。"""
         renderer = view.renderer
+        # 先同步别处（Web / 命令行 / 另一个 TUI）写入的内容，界面与模型看到的历史保持一致
+        change = view.session.sync_external()
+        if change is not None:
+            await self._apply_external(view, change)
         renderer.user(question)
         try:
             registry = workspace_registry(
@@ -2111,6 +2273,9 @@ class XsgentApp(App[None]):
         except AgentError as exc:
             view.state = "failed"
             renderer.error(f"错误：{exc}")
+        except SessionBusyError as exc:  # 别处正在这个会话里跑回合
+            view.state = "failed"
+            renderer.error(str(exc))
         except asyncio.CancelledError:
             renderer.info(renderer.cancel_message(), style="#d29922")
             raise
@@ -2188,20 +2353,19 @@ class XsgentApp(App[None]):
         return keep_going
 
     async def _reset_transcript_for_new_session(self, *, resumed: bool = False) -> None:
-        """切到新会话或 /clear 后清空当前会话的对话区，重新挂载欢迎卡片。"""
+        """切到新会话或 /clear 后清空当前会话的对话区，并刷新顶部的会话状态卡。"""
         scroll = self._view.scroll
         if scroll is None:
             return
         await scroll.remove_children()
-        await self.mount_message(
-            WelcomeBanner(
+        with contextlib.suppress(NoMatches):
+            self.query_one(WelcomeBanner).refresh_banner(
                 settings=self._settings,
                 session=self._session,
                 cwd=self._root,
                 sandbox_text=_sandbox_backend_text(self._provider),
                 resumed=resumed,
             )
-        )
         if resumed:
             await self._replay()
             _print_permission_warning(
