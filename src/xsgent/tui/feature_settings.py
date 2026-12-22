@@ -202,12 +202,7 @@ class ExpertsEditor(_ListEditor):
 
     def save(self) -> None:
         self.commit()
-        names: set[str] = set()
-        for item in self.items:
-            item.to_spec()  # 校验名字
-            if item.name in names:
-                raise ValueError(f"专家名重复：{item.name}")
-            names.add(item.name)
+        feat.check_experts(self.items)
         feat.save_experts(self.items)
 
 
@@ -279,9 +274,7 @@ class HooksEditor(_ListEditor):
 
     def save(self) -> None:
         self.commit()
-        for item in self.items:
-            if item.enabled and not item.command:
-                raise ValueError(f"钩子 {item.name} 启用了但没有命令")
+        feat.check_hooks(self.items)
         feat.save_hooks(self.items)
 
 

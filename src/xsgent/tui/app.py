@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from rich.text import Text
 from textual import events, on, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, ScreenStackError
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
@@ -57,16 +57,22 @@ from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.llm import LLMError, ToolCall, preload_sdk
 from xsgent.logs import get_logger, install_asyncio_handler, preview
 from xsgent.remote import active as remote_active
-from xsgent.remote.active import origin_for, workspace_for, workspace_registry
+from xsgent.remote.active import (
+    origin_for,
+    workspace_for,
+    workspace_problem,
+    workspace_registry,
+)
 from xsgent.remote.client import RemoteWorkspace
 from xsgent.remote.protocol import RemoteError
 from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
 from xsgent.render import format_count
+from xsgent.terminal import ssh_spec
 from xsgent.tui.explorer import Explorer
 from xsgent.tui.formatting import write_file_change
 from xsgent.tui.keymap import ACTIONS as KEY_ACTIONS
-from xsgent.tui.keymap import DEFAULT_KEYS, key_display, load_keymap
+from xsgent.tui.keymap import DEFAULT_KEYS, is_function_key, key_display, load_keymap
 from xsgent.tui.preferences import (
     WorkspaceState,
     load_collapsed_workspaces,
@@ -88,6 +94,7 @@ from xsgent.tui.screens import (
     SettingsScreen,
     SubagentDetailScreen,
 )
+from xsgent.tui.terminal_panel import TerminalPanel, TerminalView
 from xsgent.tui.theme import (
     XSGENT_DARK_THEME,
     XSGENT_LIGHT_THEME,
@@ -216,7 +223,8 @@ class XsgentApp(App[None]):
     .panel-toggle.active { background: $primary; color: $background; }
 
     #main { height: 1fr; }
-    #chat { width: 1fr; height: 1fr; min-width: 24; border: round $panel; }
+    #center { width: 1fr; height: 1fr; min-width: 24; }
+    #chat { width: 1fr; height: 1fr; border: round $panel; }
     #chat:focus-within { border: round $primary; }
     #right { display: none; width: 31%; height: 1fr; }
     #session-pane { display: none; width: 21%; height: 1fr; border: round $panel; }
@@ -441,6 +449,7 @@ class XsgentApp(App[None]):
                 ("files", "files-toggle"),
                 ("git", "git-toggle"),
                 ("agents", "agents-toggle"),
+                ("terminal", "terminal-toggle"),
             ):
                 label = next(a.label for a in KEY_ACTIONS if a.id == f"panel.{view}")
                 self.query_one(f"#{toggle}", Static).update(
@@ -568,6 +577,7 @@ class XsgentApp(App[None]):
             yield Static(" [F4 Git] ", markup=False, id="git-toggle", classes="panel-toggle")
             yield Static(" [F5 子代理] ", markup=False, id="agents-toggle", classes="panel-toggle")
             yield Static(" [F6 设置] ", markup=False, id="settings", classes="panel-toggle")
+            yield Static(" [F7 终端] ", markup=False, id="terminal-toggle", classes="panel-toggle")
         with Horizontal(id="main"):
             with Vertical(id="session-pane"):
                 yield SessionList(id="sessions")
@@ -593,21 +603,23 @@ class XsgentApp(App[None]):
                             "[o按时间]", markup=False, id="session-sort", classes="session-button"
                         )
             yield ResizeHandle("#session-pane", side="left", id="handle-left")
-            with Vertical(id="chat"):
-                with Vertical(id="transcript"):  # 每个会话一个对话区，只显示当前会话的
-                    yield self._attach_scroll(self._view)
-                yield SlashMenu()
-                yield SuggestionBar()
-                yield GoalBar()
-                yield ActivityBar()
-                with Horizontal(id="composer"):
-                    yield Static(Text("❯ ", style="bold #e5a93c"), id="prompt-prefix")
-                    yield PromptInput(
-                        settings=self._settings,
-                        on_completion_state=self._on_prompt_completion_state,
-                        placeholder="输入问题，或输入 / 查看命令…",
-                        id="prompt",
-                    )
+            with Vertical(id="center"):
+                with Vertical(id="chat"):
+                    with Vertical(id="transcript"):  # 每个会话一个对话区，只显示当前会话的
+                        yield self._attach_scroll(self._view)
+                    yield SlashMenu()
+                    yield SuggestionBar()
+                    yield GoalBar()
+                    yield ActivityBar()
+                    with Horizontal(id="composer"):
+                        yield Static(Text("❯ ", style="bold #e5a93c"), id="prompt-prefix")
+                        yield PromptInput(
+                            settings=self._settings,
+                            on_completion_state=self._on_prompt_completion_state,
+                            placeholder="输入问题，或输入 / 查看命令…",
+                            id="prompt",
+                        )
+                yield TerminalPanel(self._root)
             yield ResizeHandle("#right", side="right", id="handle-right")
             with Vertical(id="right"):
                 yield Explorer(self._root)
@@ -660,6 +672,7 @@ class XsgentApp(App[None]):
             "files": self.query_one("#files"),
             "git": self.query_one("#git"),
             "agents": self.query_one("#agents"),
+            "terminal": self.query_one("#terminal"),
         }
         self._panel_widths = {
             name: width
@@ -679,7 +692,7 @@ class XsgentApp(App[None]):
         chat = self._panels["chat"]
         chat.display = self._state.chat_visible
         self.query_one("#chat-toggle").set_class(chat.display, "active")
-        for name in ("sessions", "files", "git", "agents"):
+        for name in ("sessions", "files", "git", "agents", "terminal"):
             panel = self._panels[name]
             visible = name in self._state.panels
             panel.display = visible
@@ -706,6 +719,8 @@ class XsgentApp(App[None]):
             await view.renderer.aclose()
         if self._extensions is not None:
             await self._extensions.aclose()
+        for panel in self.query(TerminalPanel):
+            await panel.aclose()
         if not self._panels:
             self._panels = {
                 "sessions": self.query_one("#session-pane"),
@@ -713,6 +728,7 @@ class XsgentApp(App[None]):
                 "files": self.query_one("#files"),
                 "git": self.query_one("#git"),
                 "agents": self.query_one("#agents"),
+                "terminal": self.query_one("#terminal"),
             }
             self._prompt = self.query_one(PromptInput)
         self._save_workspace_state(keep_visibility=True)
@@ -722,10 +738,15 @@ class XsgentApp(App[None]):
             return
         session = self._panels["sessions"]
         chat = self._panels["chat"]
+        terminal = self._panels["terminal"]
+        center = self.query_one("#center")
+        center.display = bool(chat.display or terminal.display)
+        # 对话隐藏时终端占满中间一栏
+        terminal.styles.height = "40%" if chat.display else "1fr"
         right = self.query_one("#right")
         right.display = any(self._panels[name].display for name in ("files", "git", "agents"))
         session.styles.width = self._panel_widths.get("session-pane", "21%")
-        if chat.display:
+        if center.display:
             right.styles.width = self._panel_widths.get("right", "31%")
         elif right.display:
             right.styles.width = "1fr"
@@ -733,8 +754,8 @@ class XsgentApp(App[None]):
             session.styles.width = "1fr"
         left = self.query_one("#handle-left", ResizeHandle)
         right_handle = self.query_one("#handle-right", ResizeHandle)
-        left.display = bool(session.display and (chat.display or right.display))
-        right_handle.display = bool(chat.display and right.display)
+        left.display = bool(session.display and (center.display or right.display))
+        right_handle.display = bool(center.display and right.display)
 
     def _focus_fallback(self) -> None:
         if not self._panels:
@@ -742,10 +763,13 @@ class XsgentApp(App[None]):
         if self._panels["chat"].display:
             self._prompt.focus()
             return
-        for name in ("sessions", "files", "git", "agents"):
+        for name in ("terminal", "sessions", "files", "git", "agents"):
             panel = self._panels[name]
             if not panel.display:
                 continue
+            if isinstance(panel, TerminalPanel):
+                panel.view.focus()
+                return
             if isinstance(panel, Explorer):
                 panel.options.focus()
             elif isinstance(panel, SubagentPanel):
@@ -980,7 +1004,20 @@ class XsgentApp(App[None]):
         # 设置页正在录制快捷键：暂停全局快捷键，让按下的键交给录制按钮
         if getattr(self.screen, "capturing_key", False):
             return False
+        if isinstance(self.focused, TerminalView):
+            # 终端里 Ctrl+C、Shift+Tab、Ctrl+P 等都归终端里的程序，只有 F 键仍是全局快捷键
+            if action in {"interrupt", "quit_app", "command_palette"}:
+                return False
+            item_id = self._key_action_id(action, parameters)
+            if item_id is not None and not is_function_key(self._keys[item_id]):
+                return False
         return super().check_action(action, parameters)
+
+    @staticmethod
+    def _key_action_id(action: str, parameters: tuple[object, ...]) -> str | None:
+        """由动作与参数反查可改键动作的 id。"""
+        text = f"{action}({', '.join(map(repr, parameters))})" if parameters else action
+        return next((item.id for item in KEY_ACTIONS if item.action == text), None)
 
     def _apply_settings(self, result: SettingsResult | None) -> None:
         if result is not None:
@@ -1162,7 +1199,7 @@ class XsgentApp(App[None]):
             view = event.widget.id.removesuffix("-toggle")
             if view == "settings":
                 self.action_settings()
-            elif view in ("sessions", "chat", "files", "git", "agents"):
+            elif view in ("sessions", "chat", "files", "git", "agents", "terminal"):
                 self.action_explore(view)
 
     def on_click(self, event: events.Click) -> None:
@@ -1183,6 +1220,7 @@ class XsgentApp(App[None]):
             "files": "files",
             "git": "git",
             "agents": "agents",
+            "terminal": "terminal",
         }
         widget: Any = event.widget
         view: str | None = None
@@ -1323,6 +1361,7 @@ class XsgentApp(App[None]):
                 "files": self.query_one("#files"),
                 "git": self.query_one("#git"),
                 "agents": self.query_one("#agents"),
+                "terminal": self.query_one("#terminal"),
             }
             self._prompt = self.query_one(PromptInput)
         panel = self._panels[view]
@@ -1380,6 +1419,9 @@ class XsgentApp(App[None]):
             if reload:
                 panel.action_reload()
             panel.options.focus()
+        elif isinstance(panel, TerminalPanel):
+            panel.view.focus()
+            self.call_after_refresh(panel.sync)
         elif isinstance(panel, SubagentPanel):
             if reload:
                 panel.show_session(self._session)
@@ -1403,7 +1445,7 @@ class XsgentApp(App[None]):
             self._state.chat_visible = self._panels["chat"].display
             self._state.panels = [
                 name
-                for name in ("sessions", "files", "git", "agents")
+                for name in ("sessions", "files", "git", "agents", "terminal")
                 if self._panels[name].display
             ]
         self._state.widths = dict(self._panel_widths)
@@ -1420,7 +1462,10 @@ class XsgentApp(App[None]):
     async def refresh_sessions(self) -> None:
         from textual.widgets.option_list import Option
 
-        listing = self.query_one("#sessions", OptionList)
+        try:
+            listing = self.query_one("#sessions", OptionList)
+        except (NoMatches, ScreenStackError):  # 正在退出，界面已经拆掉
+            return
         if not self.query_one("#session-pane").display:
             return
         rows = await asyncio.to_thread(self._store.list_sessions, include_archived=True)
@@ -1508,7 +1553,7 @@ class XsgentApp(App[None]):
         except SessionError as exc:
             self.notify(str(exc), severity="error")
             return
-        if session.remote is not None and self._workspace_problem(session) is not None:
+        if session.remote is not None and workspace_problem(session) is not None:
             # 还没连着那台机器（或在它的另一个目录）：直接去连，连上后打开这个会话
             self.run_worker(
                 self._exclusive_remote(self._view, partial(self._reopen_remote, session)),
@@ -1535,7 +1580,7 @@ class XsgentApp(App[None]):
             "恢复" if resumed else "新建",
             "在后台继续运行" if self._view.running else "空闲",
         )
-        problem = self._workspace_problem(session)
+        problem = workspace_problem(session)
         if problem is not None:
             self.notify(problem, severity="error", timeout=10)
             return
@@ -1570,6 +1615,9 @@ class XsgentApp(App[None]):
                 panel.preview.display = False
                 panel.selection.clear()
                 panel.action_reload()
+            terminal = self._panels.get("terminal")
+            if isinstance(terminal, TerminalPanel):
+                terminal.show_target(new_root, terminal.ssh)
         view = self._views.get(session.id)
         fresh = view is None or view.scroll is None
         if view is None:
@@ -1613,24 +1661,6 @@ class XsgentApp(App[None]):
         self._pump_approvals()
 
     # ---- 远程工作区（/remote） ---------------------------------------------------
-
-    @staticmethod
-    def _workspace_problem(session: Session) -> str | None:
-        """会话的工作区现在能不能用；不能用时返回原因。
-
-        会话记录了自己属于哪台机器：连着别的机器（或没连）时拒绝打开，
-        本机与远端路径同名时也不会在错误的机器上执行。
-        """
-        root = Path(session.cwd)
-        workspace = workspace_for(root if session.remote is not None else root.resolve())
-        if session.remote is not None:
-            if workspace is not None and workspace.target.origin == session.remote:
-                return None
-            target = f"{session.remote}{'' if session.cwd.startswith('/') else '/'}{session.cwd}"
-            return f"该会话在远程工作区，请先连接：/remote {target}"
-        if workspace is not None:
-            return f"本机会话与当前远程工作区路径相同（{root}），请先 /remote off"
-        return None if root.is_dir() else f"工作区不存在：{root}"
 
     def _remote_conflict(self, new_root: Path | None = None) -> str | None:
         """切换或断开远端会影响到的运行中会话；没有时返回 None。"""
@@ -1789,7 +1819,7 @@ class XsgentApp(App[None]):
         for view in list(self._views.values()):
             if view is self._view or view.running or view.session.remote is None:
                 continue
-            if self._workspace_problem(view.session) is None:
+            if workspace_problem(view.session) is None:
                 continue
             self._views.pop(view.session.id, None)
             await view.renderer.aclose()
@@ -1912,6 +1942,9 @@ class XsgentApp(App[None]):
         if command == "/remote":
             self.run_worker(self._remote_command(view, argument.strip()), group="remote")
             return
+        if command == "/ssh":
+            self._ssh_command(view, argument.strip())
+            return
         if view.running and not text.startswith("/") and view.asked:
             # 回合中插话：普通消息在下一次模型请求前交给正在工作的模型
             view.interjections.append(text)
@@ -1924,6 +1957,25 @@ class XsgentApp(App[None]):
             self.refresh_sessions()
             return
         self._start_input(view, text)
+
+    def _ssh_command(self, view: SessionView, argument: str) -> None:
+        """/ssh：打开终端面板；带主机时直接连过去，local 回到当前工作区的终端。"""
+        panel = self._panels["terminal"]
+        assert isinstance(panel, TerminalPanel)
+        try:
+            spec = None if argument in ("", "local") else ssh_spec(argument)
+        except ValueError as exc:
+            view.renderer.error(str(exc))
+            return
+        if argument:
+            panel.show_target(self._root, spec)
+        if not panel.display:
+            panel.display = True
+            self.query_one("#terminal-toggle").add_class("active")
+            self._sync_layout()
+            self._save_workspace_state()
+        self._armed_panel = "terminal"
+        self._focus_panel("terminal", panel)
 
     def _start_input(self, view: SessionView, text: str) -> None:
         """在 view 的会话里开始执行一条输入（提问或斜杠命令），不阻塞界面。"""

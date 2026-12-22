@@ -1,0 +1,1319 @@
+"""Web 界面的会话中枢：会话、回合、审批、面板数据与远程工作区。
+
+与 TUI 的 ``XsgentApp`` 对应，但没有“当前会话”：每个浏览器各看各的会话，回合在后台任务里跑，
+关掉网页不影响。回合、斜杠命令、审批语义全部复用 CLI/TUI 已有实现。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from typing import Any, cast
+
+from xsgent import __version__, model_catalog, persona
+from xsgent.agent import suggest
+from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.loop import AgentError
+from xsgent.agent.permissions import SandboxMode, confines_to_workspace
+from xsgent.agent.sandbox_linux import SandboxProvider
+from xsgent.agent.session import Session, SessionError, SessionStore, fork_cut, fork_session
+from xsgent.cli import (
+    SLASH_COMMANDS,
+    _handle_goal_command,
+    _handle_slash_command,
+    _print_permission_warning,
+    _run_agent_turn,
+    _sandbox_backend_text,
+    remote_status_text,
+    skill_command,
+    swarm_command,
+    system_prompt_preview,
+)
+from xsgent.config import Settings, model_display, normalize_display_name
+from xsgent.extensions import features as feat
+from xsgent.extensions.runtime import ExtensionRuntime
+from xsgent.llm import LLMError, ToolCall
+from xsgent.logs import get_logger, preview
+from xsgent.remote import active as remote_active
+from xsgent.remote.active import (
+    origin_for,
+    workspace_for,
+    workspace_problem,
+    workspace_registry,
+)
+from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
+from xsgent.remote.protocol import RemoteError
+from xsgent.remote.registry import RemoteSandboxInfo
+from xsgent.remote.target import RemoteTarget
+from xsgent.render import format_count
+from xsgent.terminal import parse_ssh_destination, ssh_config_hosts
+from xsgent.tui import explorer
+from xsgent.tui.formatting import prettify_arguments, write_file_change
+from xsgent.tui.keymap import ACTIONS, DEFAULT_KEYS, load_keymap, save_keymap
+from xsgent.tui.preferences import (
+    edited_settings,
+    last_session,
+    load_collapsed_workspaces,
+    load_tui_settings,
+    save_collapsed_workspaces,
+    save_settings,
+)
+from xsgent.tui.remote_screens import close_in_background
+from xsgent.tui.theme import shorten_path
+from xsgent.tui.widgets import (
+    SLASH_COMMAND_DESCRIPTIONS,
+    build_slash_menu_items,
+    subagent_state,
+)
+from xsgent.web.transcript import Item, WebRenderer, relative_label, replay_items
+
+_log = get_logger(__name__)
+
+_MAX_IDLE_VIEWS = 12  # 没人看的空闲会话最多在内存里保留几个
+_MAX_CLIENT_QUEUE = 5000  # 浏览器跟不上时断开它，重连后拿完整快照
+_SUBAGENT_POLL_SECONDS = 0.5
+_ARGS_MAX_CHARS = 100_000
+
+
+class HubError(Exception):
+    """可以直接展示给用户的错误；extra 附带界面需要的结构化信息。"""
+
+    def __init__(self, message: str, **extra: Any) -> None:
+        super().__init__(message)
+        self.extra = extra
+
+
+class Client:
+    """一个浏览器连接：待发送的事件队列与它正在看的会话。"""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.session_id: str | None = None
+        self._dropped = False
+
+    def send(self, event: dict[str, Any]) -> None:
+        if self._dropped:
+            return
+        if self.queue.qsize() > _MAX_CLIENT_QUEUE:  # 丢掉积压，None 让发送方断开连接
+            self._dropped = True
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.queue.put_nowait(None)
+            return
+        self.queue.put_nowait(event)
+
+
+@dataclass(eq=False)
+class PendingApproval:
+    request: ApprovalRequest
+    payload: dict[str, Any]
+    future: asyncio.Future[ApprovalOutcome]
+
+
+@dataclass(eq=False)
+class View:
+    """一个已打开的会话及其运行状态（对应 TUI 的 SessionView）。"""
+
+    session: Session
+    root: Path
+    renderer: WebRenderer
+    task: asyncio.Task[None] | None = None
+    queue: deque[str] = field(default_factory=deque)
+    interjections: deque[str] = field(default_factory=deque)
+    approvals: list[PendingApproval] = field(default_factory=list)
+    state: str = "idle"  # idle / running / done / failed / cancelled
+    unread: bool = False
+    asked: bool = False
+    suggestions: list[str] = field(default_factory=list)
+    suggest_task: asyncio.Task[None] | None = None
+    subagents: list[dict[str, Any]] = field(default_factory=list)
+    last_active: float = field(default_factory=time.monotonic)
+    synced_size: int = 0  # 上次由本进程写完后的会话文件大小：变了说明别的进程（TUI）写过
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None
+
+    @property
+    def busy(self) -> bool:
+        return self.running or bool(self.approvals or self.queue)
+
+    def file_size(self) -> int:
+        try:
+            return self.session.path.stat().st_size if self.session.path is not None else 0
+        except OSError:
+            return 0
+
+    def badge(self) -> dict[str, str] | None:
+        if self.approvals:
+            return {"kind": "approval", "text": "待审批"}
+        if self.running:
+            queued = f" · 排队 {len(self.queue)}" if self.queue else ""
+            return {"kind": "running", "text": f"运行中{queued}"}
+        if self.unread:
+            failed = self.state == "failed"
+            return {"kind": "failed" if failed else "done", "text": "出错" if failed else "已完成"}
+        return None
+
+
+def _text(args: dict[str, Any], name: str, default: str = "") -> str:
+    value = args.get(name, default)
+    if not isinstance(value, str):
+        raise HubError(f"参数 {name} 不合法")
+    return value
+
+
+class Hub:
+    """所有浏览器共享的状态；方法都在同一个事件循环里调用。"""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        root: Path,
+        store: SessionStore,
+        provider: SandboxProvider | None = None,
+        extensions: ExtensionRuntime | None = None,
+    ) -> None:
+        self.base = settings
+        self.settings = load_tui_settings(settings)
+        self.root = root
+        self.store = store
+        self.views: dict[str, View] = {}
+        self.clients: set[Client] = set()
+        self._provider = provider
+        self._extensions = extensions
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._pending_remote: RemoteWorkspace | None = None  # 已连上、还没选工作区
+        self._remote_lock = asyncio.Lock()
+        self._ops: dict[str, Callable[[Client, dict[str, Any]], Awaitable[Any]]] = {
+            name.removeprefix("op_").replace("__", "."): getattr(self, name)
+            for name in dir(self)
+            if name.startswith("op_")
+        }
+
+    # ---- 生命周期与事件 -------------------------------------------------------------
+
+    def start(self) -> None:
+        self._spawn(self._watch_subagents(), "subagents")
+        self._spawn(model_catalog.refresh_in_background(self.settings), "models")
+
+    async def aclose(self) -> None:
+        for view in self.views.values():
+            view.queue.clear()
+        for task in list(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        if self._extensions is not None:
+            await self._extensions.aclose()
+        for workspace in (self._pending_remote, remote_active.active()):
+            if workspace is not None:
+                await asyncio.to_thread(workspace.close)
+        remote_active.set_active(None)
+
+    def _spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro, name=f"xsgent-web-{name}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def handle(self, client: Client, op: str, args: dict[str, Any]) -> Any:
+        handler = self._ops.get(op)
+        if handler is None:
+            raise HubError(f"未知操作：{op}")
+        return await handler(client, args)
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        for client in self.clients:
+            client.send(event)
+
+    def _publish(self, view: View, event: dict[str, Any]) -> None:
+        for client in self.clients:
+            if client.session_id == view.session.id:
+                client.send({**event, "session": view.session.id})
+
+    def _viewed(self, view: View) -> bool:
+        return any(client.session_id == view.session.id for client in self.clients)
+
+    def _toast(self, text: str, level: str = "info") -> None:
+        self.broadcast({"type": "toast", "text": text, "level": level})
+
+    def _changed(self, view: View | None = None) -> None:
+        """会话列表（标题、状态标记）可能变了；view 的状态栏一并刷新。"""
+        if view is not None:
+            self._publish(view, {"type": "meta", "meta": self._meta(view)})
+        self.broadcast({"type": "sessions"})
+
+    # ---- 会话 ----------------------------------------------------------------------
+
+    def _provider_for(self, root: Path) -> SandboxProvider | None:
+        workspace = workspace_for(root)
+        if workspace is not None:
+            return RemoteSandboxInfo(workspace.backend, workspace.target.display())
+        return self._provider
+
+    def _new_view(self, session: Session, root: Path) -> View:
+        holder: list[View] = []
+        renderer = WebRenderer(session, lambda event: self._publish(holder[0], event))
+        view = View(session, root, renderer)
+        holder.append(view)
+        renderer.replay(session)
+        view.synced_size = view.file_size()
+        self.views[session.id] = view
+        return view
+
+    def _view(self, args: dict[str, Any]) -> View:
+        view = self.views.get(_text(args, "session"))
+        if view is None:
+            raise HubError("会话还没打开，请刷新页面")
+        return view
+
+    def _loaded(self, session_id: str) -> Session:
+        view = self.views.get(session_id)
+        return view.session if view is not None else self.store.load(session_id)
+
+    async def _open(self, session_id: str) -> View:
+        view = self.views.get(session_id)
+        if view is not None and not view.busy and view.file_size() != view.synced_size:
+            # TUI 等其他进程写过这个会话：丢掉内存里的旧副本，否则会接着旧历史往下说
+            self._cancel_suggestions(view)
+            del self.views[session_id]
+            view = None
+        if view is None:
+            session = await asyncio.to_thread(self.store.load, session_id)
+            problem = workspace_problem(session)
+            if problem is not None:
+                extra = {}
+                if session.remote is not None:
+                    extra = {"remote": session.remote, "session": session.id, "cwd": session.cwd}
+                raise HubError(problem, **extra)
+            existing = self.views.get(session_id)  # 等待期间可能已被另一个浏览器打开
+            if existing is not None:
+                return existing
+            root = Path(session.cwd)
+            view = self._new_view(session, root if session.remote else root.resolve())
+            if session.messages:
+                _print_permission_warning(
+                    session.permission,
+                    view.renderer,
+                    self._provider_for(view.root),
+                    show_backend=False,
+                )
+            else:
+                await self._mount_system_prompt(view)
+        return view
+
+    def _create(self, root: Path) -> Session:
+        session = self.store.create(root, remote=origin_for(root))
+        session.set_names(user_name=self.settings.user_name, agent_name=self.settings.agent_name)
+        return session
+
+    async def _mount_system_prompt(self, view: View) -> None:
+        """新会话开头挂一条折叠的系统提示词；失败不影响会话。"""
+        try:
+            text = await asyncio.to_thread(
+                system_prompt_preview,
+                self.settings,
+                view.session,
+                view.root,
+                self._provider_for(view.root),
+                self._extensions,
+                hint="；点击展开",
+            )
+        except Exception as exc:
+            _log.warning("系统提示词预览失败：%s", exc)
+            return
+        view.renderer.info(text)
+
+    def _prune(self) -> None:
+        idle = [
+            view
+            for view in self.views.values()
+            if not view.busy and not view.unread and not self._viewed(view)
+        ]
+        idle.sort(key=lambda view: view.last_active)
+        for view in idle[: max(0, len(idle) - _MAX_IDLE_VIEWS)]:
+            self._cancel_suggestions(view)
+            del self.views[view.session.id]
+
+    def _meta(self, view: View) -> dict[str, Any]:
+        session, permission = view.session, view.session.permission
+        remote = workspace_for(view.root)
+        goal = session.goal
+        level = {
+            SandboxMode.READ_ONLY: "read",
+            SandboxMode.DANGER_FULL_ACCESS: "danger",
+        }.get(permission.sandbox, "write" if permission.preset_name != "custom" else "custom")
+        return {
+            "id": session.id,
+            "title": session.title,
+            "model": model_display(self.settings, session.model or self.settings.model),
+            "permission": {
+                "preset": permission.preset_name,
+                "label": permission.describe(),
+                "level": level,
+            },
+            "usage": format_count(session.usage.total_tokens),
+            "root": str(view.root),
+            "place": str(view.root) if remote else shorten_path(view.root, max_chars=48),
+            "remote": remote.target.destination if remote is not None else None,
+            "sandbox": _sandbox_backend_text(self._provider_for(view.root)),
+            "messages": len(session.messages),
+            "userName": session.user_name,
+            "agentName": session.agent_name,
+            "goal": None
+            if goal is None
+            else {
+                "status": goal.status.value,
+                "text": goal.objective,
+                "detail": f"{goal.rounds}/{self.settings.goal_max_rounds} 轮 · 用量 "
+                f"{format_count(session.goal_tokens_used)}"
+                + (f"/{format_count(goal.token_budget)}" if goal.token_budget is not None else ""),
+            },
+            "running": view.running,
+            "state": view.state,
+            "queued": len(view.queue),
+            "suggestions": view.suggestions,
+            "suggesting": view.suggest_task is not None,
+        }
+
+    def _snapshot(self, view: View) -> dict[str, Any]:
+        return {
+            "meta": self._meta(view),
+            "items": [item.payload() for item in view.renderer.items],
+            "status": view.renderer.status_payload(),
+            "approvals": [pending.payload for pending in view.approvals],
+            "subagents": self._subagent_rows(view),
+        }
+
+    async def op_hello(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        del client, args
+        return {
+            "version": __version__,
+            "root": str(self.root),
+            "home": str(Path.home()),
+            "keys": load_keymap(),
+            "actions": [
+                {"id": a.id, "label": a.label, "description": a.description} for a in ACTIONS
+            ],
+            "commands": [
+                {"name": name, "usage": usage, "description": text}
+                for name, (usage, text) in SLASH_COMMAND_DESCRIPTIONS.items()
+            ],
+            "collapsed": sorted(load_collapsed_workspaces()),
+        }
+
+    async def op_sessions__list(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
+        del client, args
+        rows = await asyncio.to_thread(self.store.list_sessions, include_archived=True)
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            view = self.views.get(row.id)
+            remote = RemoteTarget.parse(row.remote).destination if row.remote is not None else None
+            place = row.cwd if remote else shorten_path(Path(row.cwd), max_chars=40)
+            result.append(
+                {
+                    "id": row.id,
+                    "title": (view.session.title if view is not None else row.title) or row.id[-8:],
+                    "updated": row.modified_at,
+                    "workspace": row.workspace_key,
+                    "place": place,
+                    "remote": remote,
+                    "archived": row.archived,
+                    "badge": view.badge() if view is not None else None,
+                }
+            )
+        return result
+
+    async def op_session__open(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """打开会话并开始接收它的事件；不带 id 时恢复本目录上次的会话，没有就新建。"""
+        session_id = _text(args, "session")
+        if not session_id:
+            session = await asyncio.to_thread(last_session, self.store, self.root)
+            if session is None:
+                with contextlib.suppress(SessionError):
+                    row = await asyncio.to_thread(
+                        self.store.latest, self.root, remote=origin_for(self.root)
+                    )
+                    session_id = row.id
+            session_id = session.id if session is not None else session_id
+            if not session_id:
+                session_id = self._create(self.root).id
+        view = await self._open(session_id)
+        return self._show(client, view)
+
+    def _show(self, client: Client, view: View) -> dict[str, Any]:
+        client.session_id = view.session.id
+        view.last_active = time.monotonic()
+        if view.unread:
+            view.unread = False
+        self._prune()
+        self._changed()
+        return self._snapshot(view)
+
+    async def op_session__new(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        cwd = _text(args, "cwd")
+        current = self.views.get(client.session_id or "")
+        root = current.root if current is not None else self.root
+        if cwd:
+            root = Path(cwd).expanduser()
+            if not root.is_absolute() or not root.is_dir():
+                raise HubError(f"目录不存在：{cwd}")
+            root = root.resolve()
+            if workspace_for(root) is not None:
+                raise HubError(f"本机目录与当前远程工作区路径相同（{root}），请先断开远程")
+        elif workspace_for(root) is None and not root.is_dir():
+            raise HubError(f"工作区不存在：{root}")
+        return self._show(client, await self._open(self._create(root).id))
+
+    async def op_session__rename(self, client: Client, args: dict[str, Any]) -> None:
+        del client
+        session = self._loaded(_text(args, "session"))
+        session.set_title(_text(args, "title"))
+        self._synced(session)
+
+    async def op_session__archive(self, client: Client, args: dict[str, Any]) -> None:
+        del client
+        view = self.views.get(_text(args, "session"))
+        if view is not None and view.running:
+            raise HubError("会话正在运行，结束后再归档")
+        session = self._loaded(_text(args, "session"))
+        session.set_archived(bool(args.get("archived", True)))
+        self._synced(session)
+
+    def _synced(self, session: Session) -> None:
+        view = self.views.get(session.id)
+        if view is not None:
+            view.synced_size = view.file_size()
+        self._changed(view)
+
+    async def op_session__fork(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """从某条消息分支：助手消息保留到它为止；用户消息保留到它之前，原文交回输入框。"""
+        view = self._view(args)
+        item = view.renderer.find(_text(args, "item"))
+        index = self._message_index(view.session, item) if item is not None else None
+        if item is None or index is None:
+            raise HubError("这条回复还没写完或已不在历史里，稍后再分支")
+        is_user = item.kind == "user"
+        upto = index if is_user else fork_cut(view.session.messages, index)
+        fork = fork_session(view.session, upto, cwd=view.root)
+        snapshot = self._show(client, await self._open(fork.id))
+        return {**snapshot, "draft": item.data["text"].strip() if is_user else ""}
+
+    @staticmethod
+    def _message_index(session: Session, item: Item) -> int | None:
+        messages = session.messages
+        if item.message is not None:
+            return next((i for i, m in enumerate(messages) if m is item.message), None)
+        wanted = str(item.data.get("text", "")).strip()
+        for index in range(len(messages) - 1, -1, -1):
+            data = cast(dict[str, Any], messages[index])
+            content = data.get("content")
+            same_role = data.get("role") == item.kind
+            if same_role and isinstance(content, str) and content.strip() == wanted:
+                return index
+        return None
+
+    async def op_workspaces__collapse(self, client: Client, args: dict[str, Any]) -> None:
+        del client
+        collapsed = load_collapsed_workspaces()
+        key = _text(args, "workspace")
+        (collapsed.add if args.get("collapsed") else collapsed.discard)(key)
+        save_collapsed_workspaces(collapsed)
+
+    async def op_folders(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """浏览本机目录（新建会话时选工作区）。"""
+        del client
+        folder = Path(_text(args, "path") or str(self.root)).expanduser()
+
+        def scan() -> dict[str, Any]:
+            resolved = folder.resolve(strict=True)
+            names = sorted(
+                (p.name for p in resolved.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                key=str.casefold,
+            )
+            return {"path": str(resolved), "parent": str(resolved.parent), "folders": names}
+
+        return await asyncio.to_thread(scan)
+
+    # ---- 输入与回合 -----------------------------------------------------------------
+
+    async def op_input(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """提交一条输入；需要界面配合的命令返回 ``{"ui": …}`` 由浏览器打开对应窗口。"""
+        del client
+        view = self._view(args)
+        text = _text(args, "text").strip()
+        if not text:
+            return {}
+        command, _, argument = text.partition(" ")
+        argument = argument.strip()
+        if command == "/ssh":
+            if argument not in ("", "local"):
+                parse_ssh_destination(argument)
+            return {"ui": "ssh", "target": argument}
+        if command == "/remote":
+            return await self._remote_input(view, argument)
+        if command == "/exit":
+            view.renderer.info(
+                "Web 服务在后台运行，直接关闭网页即可；停止服务请到启动它的终端按 Ctrl+C。"
+            )
+            return {}
+        if view.running and not text.startswith("/") and view.asked:
+            view.interjections.append(text)
+            view.renderer.aside(f"插话（下一次模型请求前送达）：{text}")
+        elif view.running:
+            view.queue.append(text)
+            view.renderer.aside(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
+            self._changed(view)
+        else:
+            self._start_input(view, text)
+        return {}
+
+    def _start_input(self, view: View, text: str) -> None:
+        _log.info("任务开始 session=%s %s", view.session.id, preview(text, 40))
+        view.state = "running"
+        view.asked = not text.startswith("/")
+        self._cancel_suggestions(view)
+        view.task = self._spawn(self._run_input(view, text), f"turn-{view.session.id}")
+        view.task.add_done_callback(partial(self._cancelled_early, view))
+        self._changed(view)
+
+    def _cancelled_early(self, view: View, task: asyncio.Task[None]) -> None:
+        """任务还没开始执行就被取消时协程体不会运行，在这里补上收尾。"""
+        if view.task is task:
+            view.task = None
+            view.state = "cancelled"
+            self._turn_finished(view)
+
+    async def _run_input(self, view: View, text: str) -> None:
+        try:
+            if text.startswith("/"):
+                await self._execute_slash(view, text)
+            else:
+                await self._execute_turn(view, text)
+            if view.state == "running":
+                view.state = "done"
+        except asyncio.CancelledError:
+            view.state = "cancelled"
+            raise
+        except Exception as exc:  # 一个会话的异常不能影响其他会话
+            view.state = "failed"
+            _log.exception("任务内部错误 session=%s", view.session.id)
+            view.renderer.error(f"内部错误：{exc!r}，详情见 ~/.xsgent/logs/xsgent.log")
+        finally:
+            view.task = None
+            self._turn_finished(view)
+
+    def _turn_finished(self, view: View) -> None:
+        if view.interjections:
+            if view.state != "cancelled":  # 没来得及送达的插话作为下一条输入
+                view.queue.extendleft(reversed(view.interjections))
+            view.interjections.clear()
+        view.last_active = time.monotonic()
+        view.synced_size = view.file_size()
+        _log.info("任务结束 session=%s 状态=%s", view.session.id, view.state)
+        if view.state in ("done", "failed") and not self._viewed(view):
+            view.unread = True
+            title = view.session.title or view.session.id[-8:]
+            self._toast(f"会话「{title}」{'出错' if view.state == 'failed' else '已完成'}")
+        if view.queue and view.state != "cancelled":
+            self._start_input(view, view.queue.popleft())
+        elif view.asked and view.state == "done" and self.settings.suggest_next:
+            view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
+        self._changed(view)
+
+    async def _suggest(self, view: View) -> None:
+        items: list[str] = []
+        try:
+            items = await suggest.suggest_followups(self.settings, view.session)
+        except Exception:  # 建议只是锦上添花
+            _log.exception("生成下一问建议失败 session=%s", view.session.id)
+        view.suggest_task = None
+        view.suggestions = items
+        view.synced_size = view.file_size()
+        self._publish(view, {"type": "meta", "meta": self._meta(view)})
+
+    @staticmethod
+    def _cancel_suggestions(view: View) -> None:
+        if view.suggest_task is not None:
+            view.suggest_task.cancel()
+            view.suggest_task = None
+        view.suggestions = []
+
+    def _take_interjections(self, view: View) -> list[str]:
+        items = list(view.interjections)
+        view.interjections.clear()
+        return items
+
+    async def _execute_turn(
+        self, view: View, question: str, *, swarm_workers: int | None = None
+    ) -> None:
+        renderer = view.renderer
+        renderer.user(question)
+        try:
+            registry = workspace_registry(
+                view.root,
+                confine_to_root=confines_to_workspace(view.session.permission),
+                provider=self._provider_for(view.root),
+            )
+            await _run_agent_turn(
+                self.settings,
+                question,
+                registry,
+                view.session,
+                renderer,
+                responders=[partial(self._respond, view)],
+                extensions=self._extensions,
+                take_interjections=partial(self._take_interjections, view),
+                **({"swarm_workers": swarm_workers} if swarm_workers else {}),
+            )
+        except (LLMError, AgentError) as exc:
+            view.state = "failed"
+            renderer.error(f"错误：{exc}")
+        except asyncio.CancelledError:
+            renderer.info(renderer.cancel_message())
+            raise
+
+    async def _execute_slash(self, view: View, text: str) -> None:
+        name, _, argument = text.partition(" ")
+        if name == "/goal":
+            question = _handle_goal_command(
+                argument.strip(),
+                session=view.session,
+                renderer=view.renderer,
+                max_rounds=self.settings.goal_max_rounds,
+            )
+            if question is not None:
+                await self._execute_turn(view, question)
+            return
+        if name not in SLASH_COMMANDS and (
+            skill_question := skill_command(name, argument, view.root)
+        ):
+            await self._execute_turn(view, skill_question)
+            return
+        if name == "/swarm":
+            parsed = swarm_command(argument, view.session, view.renderer)
+            if parsed is not None:
+                await self._execute_turn(view, parsed[0], swarm_workers=parsed[1])
+            return
+        previous = view.session
+        session, _ = await _handle_slash_command(
+            text,
+            settings=self.settings,
+            session=previous,
+            store=self.store,
+            root=view.root,
+            renderer=view.renderer,
+            provider=self._provider_for(view.root),
+            extensions=self._extensions,
+        )
+        if session is not previous:  # /clear：正在看这个会话的浏览器一起切到新会话
+            fresh = await self._open(session.id)
+            fresh.queue.extend(view.queue)
+            view.queue.clear()
+            for client in self.clients:
+                if client.session_id == previous.id:
+                    client.session_id = session.id
+                    client.send({"type": "switch", "snapshot": self._snapshot(fresh)})
+            if fresh.queue:
+                self._start_input(fresh, fresh.queue.popleft())
+
+    async def op_interrupt(self, client: Client, args: dict[str, Any]) -> None:
+        del client
+        view = self._view(args)
+        if view.task is None:
+            return
+        dropped = len(view.queue)
+        view.queue.clear()
+        view.interjections.clear()
+        view.task.cancel()
+        if dropped:
+            self._toast(f"已中断，并丢弃 {dropped} 条排队输入")
+
+    async def op_permission__cycle(self, client: Client, args: dict[str, Any]) -> None:
+        """与 Shift+Tab 相同：只在两档安全预设之间切换，不会切入 danger-full-access。"""
+        del client
+        view = self._view(args)
+        if view.running:
+            raise HubError("回合运行中不能切换权限")
+        writable = view.session.permission.preset_name == "workspace-write"
+        view.session.set_permission("read-only" if writable else "workspace-write")
+        self._synced(view.session)
+
+    async def op_complete(self, client: Client, args: dict[str, Any]) -> list[dict[str, str]]:
+        del client
+        view = self._view(args)
+        items = build_slash_menu_items(_text(args, "line"), self.settings, view.session)
+        return [{"value": value, "label": label, "text": text} for value, label, text in items]
+
+    async def op_item(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """展开工具行：取完整参数与结果。带 child 时查子代理会话里的条目。"""
+        del client
+        view = self._view(args)
+        item_id = _text(args, "item")
+        if child := _text(args, "child"):
+            items = self._child_items(view, child)[1]
+            item = next((entry for entry in items if entry.id == item_id), None)
+        else:
+            item = view.renderer.find(item_id)
+        if item is None:
+            raise HubError("找不到这条记录")
+        return item.details()
+
+    # ---- 审批 ----------------------------------------------------------------------
+
+    async def _respond(self, view: View, request: ApprovalRequest) -> ApprovalOutcome:
+        """审批应答者：推给正在看该会话的浏览器；没人看时一直挂起，等打开会话再处理。"""
+        call: ToolCall | None = view.renderer.last_call
+        change = None
+        if request.tool_name in ("write_file", "edit_file") and workspace_for(view.root) is None:
+            change = write_file_change(call, view.root)
+        same_call = call is not None and call.name == request.tool_name
+        payload = {
+            "id": request.request_id,
+            "tool": request.tool_name,
+            "agent": request.agent if request.agent != "main" else "",
+            "mode": request.requested_mode.value if request.requested_mode is not None else "",
+            "reason": request.display_reason or request.reason or "",
+            "rule": request.rule or "",
+            "arguments": prettify_arguments(call, max_chars=_ARGS_MAX_CHARS)
+            if call is not None and same_call
+            else "",
+            "change": None
+            if change is None
+            else {
+                "newFile": change.new_file,
+                "added": change.added,
+                "removed": change.removed,
+                "lines": list(change.diff_lines),
+                "truncated": change.truncated,
+            },
+        }
+        pending = PendingApproval(request, payload, asyncio.get_running_loop().create_future())
+        view.approvals.append(pending)
+        _log.info("审批请求 session=%s 工具=%s", view.session.id, request.tool_name)
+        self._publish(view, {"type": "approval", "approval": payload})
+        if not self._viewed(view):
+            title = view.session.title or view.session.id[-8:]
+            self._toast(f"会话「{title}」等待审批：{request.tool_name}", "warning")
+        self._changed()
+        try:
+            outcome = await pending.future
+            _log.info("审批结果 session=%s %s", view.session.id, outcome.value)
+            return outcome
+        finally:  # 回合被中断时同样撤下弹窗
+            view.approvals.remove(pending)
+            self._publish(view, {"type": "approval.done", "id": request.request_id})
+            self._changed()
+
+    async def op_approve(self, client: Client, args: dict[str, Any]) -> None:
+        """只有明确的允许才放行；其余取值一律按拒绝处理。"""
+        del client
+        view = self._view(args)
+        wanted = _text(args, "approval")
+        pending = next((p for p in view.approvals if p.request.request_id == wanted), None)
+        if pending is None or pending.future.done():
+            raise HubError("这条审批已经处理过了")
+        outcome = {
+            "once": ApprovalOutcome.ALLOWED_ONCE,
+            "session": ApprovalOutcome.ALLOWED_SESSION
+            if pending.request.rule is not None
+            else ApprovalOutcome.REJECTED,
+        }.get(_text(args, "outcome"), ApprovalOutcome.REJECTED)
+        pending.future.set_result(outcome)
+
+    # ---- 子代理 --------------------------------------------------------------------
+
+    def _subagent_rows(self, view: View) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for child_id, row in view.session.subagents.items():
+            usage = row.get("usage")
+            rows.append(
+                {
+                    "id": child_id,
+                    "status": str(row.get("status", "")),
+                    "state": subagent_state(row)[0],
+                    "label": str(row.get("label", "")),
+                    "description": str(row.get("description", "")),
+                    "model": str(row.get("model") or ""),
+                    "tokens": usage.get("total_tokens", 0) if isinstance(usage, dict) else 0,
+                    "error": str(row.get("error") or ""),
+                }
+            )
+        return rows[::-1]
+
+    async def _watch_subagents(self) -> None:
+        """子代理进度只记在内存里、没有事件：有人看着时定期比较，变了才推送。"""
+        while True:
+            await asyncio.sleep(_SUBAGENT_POLL_SECONDS)
+            for view in list(self.views.values()):
+                if not self._viewed(view):
+                    continue
+                rows = self._subagent_rows(view)
+                if rows != view.subagents:
+                    view.subagents = rows
+                    self._publish(view, {"type": "subagents", "rows": rows})
+
+    def _child_items(self, view: View, child_id: str) -> tuple[Session, list[Item]]:
+        row = view.session.subagents.get(child_id)
+        if row is None:
+            raise HubError("找不到这个子代理")
+        child = view.session.subagent_sessions.get(child_id) or self.store.load(child_id)
+        running = row.get("status") == "running"
+        name = str(row.get("label") or child.label or "subagent")
+        items = replay_items(child.messages, user_name="委派任务", agent_name=name, running=running)
+        stream = row.get("stream")
+        if running and isinstance(stream, tuple) and stream[0] == len(child.messages) and stream[1]:
+            items.append(Item("draft", "assistant", {"name": name, "text": str(stream[1])}))
+        return child, items
+
+    async def op_subagent(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """子代理内部调用；``seen`` 与当前版本相同时只回版本号，供浏览器轮询。"""
+        del client
+        view = self._view(args)
+        child_id = _text(args, "child")
+        child, items = self._child_items(view, child_id)
+        row = view.session.subagents[child_id]
+        draft = len(items[-1].data["text"]) if items and items[-1].id == "draft" else 0
+        version = f"{subagent_state(row)[0]}:{len(child.messages)}:{draft}"
+        if version == _text(args, "seen"):
+            return {"version": version}
+        usage = child.usage.total_tokens or (row.get("usage") or {}).get("total_tokens", 0)
+        return {
+            "version": version,
+            "running": row.get("status") == "running",
+            "title": str(row.get("label", "")),
+            "header": f"{subagent_state(row)[0]} · {row.get('description', '')} · "
+            f"{len(child.messages)} 条消息 · {usage} tokens",
+            "items": [item.payload() for item in items],
+        }
+
+    # ---- 文件与 Git -----------------------------------------------------------------
+
+    @staticmethod
+    def _path(view: View, args: dict[str, Any], name: str = "path") -> Path:
+        """把浏览器给的相对路径拼到工作区；是否越界由各操作在解析后再确认。"""
+        path = Path(os.path.normpath(view.root / _text(args, name)))
+        if not path.is_relative_to(view.root):
+            raise HubError("路径超出工作区")
+        return path
+
+    async def op_files__list(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        del client
+        view = self._view(args)
+        folder = self._path(view, args)
+        entries = await asyncio.to_thread(explorer._entries, view.root, folder)
+        return {
+            "path": relative_label(folder, view.root),
+            "entries": [
+                {"name": path.name, "path": relative_label(path, view.root), "folder": is_dir}
+                for path, is_dir in entries
+                if path != folder.parent
+            ],
+        }
+
+    async def op_files__read(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        del client
+        view = self._view(args)
+        path = self._path(view, args)
+
+        def load() -> dict[str, Any]:
+            target, stamp, size = explorer._cache_key(view.root, path)
+            workspace = workspace_for(view.root)
+            limit = explorer._PREVIEW_LIMIT
+            if workspace is not None:
+                data = workspace.read_bytes(target, limit + 1)
+            else:
+                with target.open("rb") as stream:
+                    data = stream.read(limit + 1)
+            truncated = len(data) > limit
+            result = {
+                "path": relative_label(path, view.root),
+                "stamp": str(stamp),  # 纳秒时间戳超出 JS 整数精度，用字符串
+                "size": size,
+                "truncated": truncated,
+                "editable": False,
+            }
+            if b"\0" in data:
+                return {**result, "kind": "message", "text": "二进制文件，无法预览"}
+            try:
+                # 截断可能切断最后一个多字节字符，只有这时才忽略解码错误
+                text = data[:limit].decode("utf-8", "ignore" if truncated else "strict")
+            except UnicodeDecodeError:
+                return {**result, "kind": "message", "text": "无法按 UTF-8 解码"}
+            markdown = target.suffix.lower() in (".md", ".markdown")
+            return {
+                **result,
+                "kind": "markdown" if markdown else "code",
+                "text": text,
+                "editable": workspace is None and not truncated,
+            }
+
+        return await asyncio.to_thread(load)
+
+    async def op_files__write(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """保存网页里编辑的文件；打开后被别人（比如 Agent）改过时拒绝覆盖。"""
+        view = self._view(args)
+        if workspace_for(view.root) is not None:
+            raise HubError("远程工作区的文件请在终端里用编辑器修改")
+        path, text, stamp = self._path(view, args), _text(args, "text"), _text(args, "stamp")
+
+        def save() -> None:
+            target, current, _ = explorer._cache_key(view.root, path)
+            if str(current) != stamp:
+                raise HubError("文件在你打开之后被修改过，请重新打开再编辑")
+            body = text.replace("\r\n", "\n")
+            if b"\r\n" in target.read_bytes():  # 文本框会把换行统一成 \n：按原文件还原
+                body = body.replace("\n", "\r\n")
+            target.write_bytes(body.encode("utf-8"))  # 原地写入，保留权限与硬链接
+
+        await asyncio.to_thread(save)
+        return await self.op_files__read(client, args)
+
+    async def op_files__search(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        del client
+        view = self._view(args)
+        query = _text(args, "query").casefold().strip()
+        problem = ""
+        if not query:
+            return {"results": [], "problem": ""}
+        if args.get("text"):
+            results, problem = await explorer.search_text(view.root, query)
+        else:
+            results = await explorer.filter_folder(view.root, self._path(view, args), query)
+        return {
+            "results": [
+                {"path": relative_label(path, view.root), "kind": kind, "folder": kind == "目录"}
+                for path, kind in results
+            ],
+            "problem": problem,
+        }
+
+    async def op_git__status(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        del client
+        view = self._view(args)
+        changes = await explorer._changes(view.root, bool(args.get("staged")))
+        branch = explorer._parse_branch(await explorer._git(view.root, *explorer._STATUS))
+        return {
+            "branch": branch,
+            "changes": [
+                {"path": relative_label(path, view.root), "status": status}
+                for path, status in sorted(changes.items())
+            ],
+        }
+
+    async def op_git__log(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
+        del client
+        raw = await explorer._git(self._view(args).root, *explorer._LOG)
+        return [
+            {"graph": graph, "sha": sha or "", "refs": refs, "subject": subject}
+            for graph, sha, refs, subject in explorer._parse_log(raw)
+        ]
+
+    async def op_git__diff(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """某个文件的变更，或（带 commit 时）一次提交的完整内容。"""
+        del client
+        view = self._view(args)
+        if commit := _text(args, "commit"):
+            if not all(char in "0123456789abcdef" for char in commit):
+                raise HubError("提交号不合法")
+            data = await explorer._git(view.root, *explorer._SHOW, commit)
+        else:
+            command = (*explorer._DIFF, "--cached") if args.get("staged") else explorer._DIFF
+            name = relative_label(self._path(view, args), view.root)
+            data = await explorer._git(view.root, *command, "--", name)
+        limit = explorer._PREVIEW_LIMIT
+        text = data[:limit].decode("utf-8", "replace")
+        return {"text": text or "没有变更", "truncated": len(data) > limit}
+
+    # ---- 设置 ----------------------------------------------------------------------
+
+    async def op_settings__get(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        view = self.views.get(client.session_id or "")
+        del args
+        current = self.settings
+        root = view.root if view is not None and workspace_for(view.root) is None else None
+        experts = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
+        return {
+            "model": current.model,
+            "baseUrl": current.base_url,
+            "proxy": current.proxy or "",
+            "judgeModel": current.judge_model or "",
+            "suggestNext": current.suggest_next,
+            "userName": current.user_name,
+            "agentName": current.agent_name,
+            "soul": persona.read_text(persona.soul_path()),
+            "userProfile": persona.read_text(persona.user_profile_path()),
+            "override": view.session.model if view is not None else None,
+            "models": model_catalog.model_choices(current),
+            "keys": load_keymap(),
+            "defaultKeys": DEFAULT_KEYS,
+            "experts": [item.model_dump() for item in experts],
+            "hooks": [item.model_dump() for item in feat.load_hooks()],
+            "hookEvents": feat.HOOK_EVENT_LABELS,
+            "skills": [
+                {
+                    "name": skill.name,
+                    "description": skill.description,
+                    "source": skill.source,
+                    "enabled": skill.enabled,
+                }
+                for skill in feat.discover_skills(root)
+            ],
+            "skillDirs": [
+                f"{source}: {path}/<名字>/SKILL.md" for source, path in feat.skill_dirs(root)
+            ],
+        }
+
+    async def op_settings__models(self, client: Client, args: dict[str, Any]) -> list[str]:
+        """用设置页上正在编辑的地址与代理刷新模型列表。"""
+        del client
+        base_url = _text(args, "baseUrl").strip()
+        if not base_url.startswith(("http://", "https://")):
+            raise HubError("请先填写有效的 API Base URL")
+        await model_catalog.fetch_models(
+            self.base, base_url=base_url, proxy=_text(args, "proxy").strip()
+        )
+        return model_catalog.model_choices(self.settings, base_url)
+
+    async def op_settings__save(self, client: Client, args: dict[str, Any]) -> dict[str, str]:
+        """先校验全部内容再写文件：有一处不合法就什么都不保存。"""
+        settings = edited_settings(
+            self.base,
+            _text(args, "model"),
+            _text(args, "baseUrl"),
+            _text(args, "proxy"),
+            _text(args, "judgeModel"),
+        )
+        user_name = normalize_display_name(_text(args, "userName"), "用户名称")
+        agent_name = normalize_display_name(_text(args, "agentName"), "助手名称")
+        settings = settings.model_copy(
+            update={
+                "user_name": user_name,
+                "agent_name": agent_name,
+                "suggest_next": bool(args.get("suggestNext")),
+            }
+        )
+        experts = [feat.ExpertConfig.model_validate(item) for item in args.get("experts", [])]
+        hooks = [feat.HookConfig.model_validate(item) for item in args.get("hooks", [])]
+        feat.check_experts(experts)
+        feat.check_hooks(hooks)
+        keys = args.get("keys")
+        if not isinstance(keys, dict):
+            raise HubError("快捷键设置不合法")
+        save_keymap(keys)  # 自带校验，失败时抛 ValueError 且不写文件
+        feat.save_experts(experts)
+        feat.save_hooks(hooks)
+        feat.save_disabled_skills({str(name) for name in args.get("disabledSkills", [])})
+        save_settings(self.base, settings)
+        persona.write_text(persona.soul_path(), _text(args, "soul"))
+        persona.write_text(persona.user_profile_path(), _text(args, "userProfile"))
+        names_changed = (user_name, agent_name) != (
+            self.settings.user_name,
+            self.settings.agent_name,
+        )
+        refresh_models = settings.base_url != self.settings.base_url
+        self.settings = settings
+        view = self.views.get(client.session_id or "")
+        if names_changed:
+            persona.save_identity(user_name=user_name, agent_name=agent_name)
+            if view is not None:  # 与 TUI 一致：当前会话跟着改名
+                view.session.set_names(user_name=user_name, agent_name=agent_name)
+                view.renderer.set_names(user_name=user_name, agent_name=agent_name)
+                self._synced(view.session)
+        if refresh_models:
+            self._spawn(model_catalog.refresh_in_background(settings), "models")
+        for item in self.views.values():
+            if not settings.suggest_next:
+                self._cancel_suggestions(item)
+            self._publish(item, {"type": "meta", "meta": self._meta(item)})
+        merged = load_keymap()
+        self.broadcast({"type": "keys", "keys": merged})
+        return merged
+
+    # ---- 远程工作区 -----------------------------------------------------------------
+
+    async def _remote_input(self, view: View, argument: str) -> dict[str, Any]:
+        action, _, rest = argument.partition(" ")
+        current = remote_active.active()
+        if action == "status":
+            view.renderer.info(remote_status_text())
+            return {}
+        if action in ("off", "cd") and current is None:
+            view.renderer.info("当前没有远程连接；/remote 连接。")
+            return {}
+        if action == "off":
+            return {"ui": "remote.off"}
+        if action == "cd":
+            return {"ui": "remote.cd", "path": rest.strip()}
+        target = RemoteTarget.parse_login(argument) if argument else None
+        if target is None and current is not None:
+            target = current.target
+        form = {"host": "", "user": "", "port": "", "path": ""}
+        if target is not None:
+            form = {
+                "host": target.host,
+                "user": target.user or "",
+                "port": str(target.port or ""),
+                "path": "" if target.path == "~" else target.path,
+            }
+        return {"ui": "remote.connect", "form": form}
+
+    def _remote_conflict(self, new_root: Path | None = None) -> None:
+        for view in self.views.values():
+            if view.running and (view.session.remote is not None or view.root == new_root):
+                title = view.session.title or view.session.id[-8:]
+                raise HubError(f"会话「{title}」还在运行，请等它结束或中断后再切换远程工作区")
+
+    async def op_remote__connect(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """连接远端。带 session 时重新打开该远端会话；没指定目录时先返回目录列表供选择。"""
+        async with self._remote_lock:
+            self._remote_conflict()
+            session: Session | None = None
+            if session_id := _text(args, "session"):
+                session = self._loaded(session_id)
+                if session.remote is None:
+                    raise HubError("这不是远程会话")
+                target = RemoteTarget.at(session.remote, session.cwd)
+            else:
+                target = RemoteTarget.from_form(
+                    **{name: _text(args, name) for name in ("host", "user", "port", "path")}
+                )
+            password = _text(args, "password") or os.environ.get(PASSWORD_ENV)
+            current = remote_active.active()
+            loop = asyncio.get_running_loop()
+
+            def progress(text: str) -> None:
+                loop.call_soon_threadsafe(client.send, {"type": "progress", "text": text})
+
+            if (
+                session is not None
+                and current is not None
+                and current.target.origin == (session.remote)
+            ):
+                workspace = current.moved(session.cwd)  # 同一台机器：沿用已有凭据
+            else:
+                workspace = RemoteWorkspace(target, password=password, notice=progress)
+            await self._start_workspace(workspace, password=bool(password))
+            if session is not None and str(workspace.root) != session.cwd:
+                close_in_background(workspace)
+                raise HubError(f"会话目录 {session.cwd} 现在指向 {workspace.root}，未打开")
+            if session is None and target.path == "~":
+                self._drop_pending()
+                self._pending_remote = workspace
+                return {"pick": await self._browse(workspace, str(workspace.root))}
+            return await self._enter_remote(client, workspace, session)
+
+    @staticmethod
+    async def _start_workspace(workspace: RemoteWorkspace, *, password: bool = False) -> None:
+        try:
+            await workspace.start_async()
+        except BaseException as exc:
+            close_in_background(workspace)
+            if isinstance(exc, RemoteError) and "Permission denied" in str(exc):
+                hint = "请检查账号和密码" if password else "密钥登录被拒绝，请填写密码"
+                raise HubError(f"{hint}。\n{exc}") from exc
+            raise
+
+    def _drop_pending(self) -> None:
+        if self._pending_remote is not None:
+            close_in_background(self._pending_remote)
+            self._pending_remote = None
+
+    @staticmethod
+    async def _browse(workspace: RemoteWorkspace, path: str) -> dict[str, Any]:
+        folder, names = await workspace.browse(path)
+        return {
+            "path": folder,
+            "parent": os.path.dirname(folder) or "/",
+            "folders": [name for name in names if not name.startswith(".")],
+        }
+
+    async def op_remote__browse(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        del client
+        workspace = self._pending_remote or remote_active.active()
+        if workspace is None:
+            raise HubError("远程连接已断开，请重新连接")
+        return await self._browse(workspace, _text(args, "path") or str(workspace.root))
+
+    async def op_remote__choose(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """选定远端工作区目录（新连接，或 /remote cd 更换目录）。"""
+        async with self._remote_lock:
+            self._remote_conflict()
+            pending, self._pending_remote = self._pending_remote, None
+            workspace = pending or remote_active.active()
+            if workspace is None:
+                raise HubError("远程连接已断开，请重新连接")
+            path = _text(args, "path")
+            if path != str(workspace.root):
+                moved = workspace.moved(path)
+                try:
+                    await self._start_workspace(moved)
+                finally:
+                    if pending is not None:
+                        close_in_background(pending)
+                workspace = moved
+            return await self._enter_remote(client, workspace, None)
+
+    async def op_remote__cancel(self, client: Client, args: dict[str, Any]) -> None:
+        del client, args
+        self._drop_pending()
+
+    async def _enter_remote(
+        self, client: Client, workspace: RemoteWorkspace, session: Session | None
+    ) -> dict[str, Any]:
+        previous = remote_active.active()
+        try:  # 连接期间排队的输入可能又跑了起来，切换前再确认一次
+            self._remote_conflict(workspace.root)
+        except HubError:
+            if workspace is not previous:
+                close_in_background(workspace)
+            raise
+        remote_active.set_active(workspace)
+        if previous is not None and previous is not workspace:
+            close_in_background(previous)
+        self._drop_stale_views(keep=client)
+        session_id = session.id if session is not None else self._create(workspace.root).id
+        view = await self._open(session_id)
+        view.renderer.info(
+            f"已连接：{workspace.describe()}\n工作区：{workspace.root}；"
+            "/remote cd 更换目录，/remote off 断开。"
+        )
+        return self._show(client, view)
+
+    async def op_remote__off(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """断开远端；正在看远端会话的浏览器回到本机会话。"""
+        async with self._remote_lock:
+            self._remote_conflict()
+            workspace = remote_active.active()
+            current = self.views.get(client.session_id or "")
+            remote_active.set_active(None)
+            if workspace is not None:
+                close_in_background(workspace)
+            self._drop_stale_views(keep=client)
+            if current is not None and current.session.remote is None:
+                return self._show(client, current)
+            return await self.op_session__open(client, {**args, "session": ""})
+
+    def _drop_stale_views(self, keep: Client) -> None:
+        """丢掉已不属于当前远端的会话界面；会话文件保留，重新连接后可再打开。"""
+        for view in list(self.views.values()):
+            if view.running or workspace_problem(view.session) is None:
+                continue
+            self._cancel_suggestions(view)
+            del self.views[view.session.id]
+            for client in self.clients:
+                if client is not keep and client.session_id == view.session.id:
+                    client.session_id = None
+                    client.send({"type": "closed", "text": "远程工作区已切换，此会话已关闭"})
+
+    async def op_ssh__hosts(self, client: Client, args: dict[str, Any]) -> list[str]:
+        del client, args
+        return await asyncio.to_thread(ssh_config_hosts)

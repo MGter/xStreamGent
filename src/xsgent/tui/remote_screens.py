@@ -105,21 +105,8 @@ class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):
     def _build_target(self) -> RemoteTarget:
         if self.reconnect and self.target is not None:
             return self.target  # 原样使用：账号可能由 ~/.ssh/config 决定而留空
-        host, user, port = (self._value(f"remote-{name}") for name in ("host", "user", "port"))
-        if "@" in host and not user:  # 主机框里直接写了 user@host
-            user, _, host = host.rpartition("@")
-        for label, value in (("主机", host), ("账号", user)):
-            if not value:
-                raise ValueError(f"请填写{label}")
-            if any(char.isspace() or char in "@/" for char in value):
-                raise ValueError(f"{label}不合法：{value}")
-        if port and not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
-            raise ValueError("端口应为 1-65535 的数字")
-        return RemoteTarget(
-            host=host,
-            user=user,
-            port=int(port) if port else None,
-            path=self._value("remote-path") or "~",
+        return RemoteTarget.from_form(
+            **{name: self._value(f"remote-{name}") for name in ("host", "user", "port", "path")}
         )
 
     @on(Input.Submitted)

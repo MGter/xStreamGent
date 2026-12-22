@@ -52,6 +52,23 @@ class RemoteTarget:
         return cls.parse(text if ":" in text else f"{text}:")
 
     @classmethod
+    def from_form(cls, *, host: str, user: str, port: str, path: str) -> RemoteTarget:
+        """由连接表单的几个输入框得到目标；填写有误时抛带说明的 ValueError。"""
+        host, user, port = host.strip(), user.strip(), port.strip()
+        if "@" in host and not user:  # 主机框里直接写了 user@host
+            user, _, host = host.rpartition("@")
+        for label, value in (("主机", host), ("账号", user)):
+            if not value:
+                raise ValueError(f"请填写{label}")
+            if any(char.isspace() or char in "@/" for char in value):
+                raise ValueError(f"{label}不合法：{value}")
+        if port and not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
+            raise ValueError("端口应为 1-65535 的数字")
+        return cls(
+            host=host, user=user, port=int(port) if port else None, path=path.strip() or "~"
+        )
+
+    @classmethod
     def at(cls, origin: str, path: str) -> RemoteTarget:
         """由会话记录的机器标识（origin）和工作区目录还原目标。"""
         return replace(cls.parse(origin), path=path)

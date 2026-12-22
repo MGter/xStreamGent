@@ -13,6 +13,7 @@ from xsgent.agent.sandbox_linux import SandboxProvider, select_sandbox_provider
 from xsgent.agent.tools import ToolRegistry, build_default_registry
 
 if TYPE_CHECKING:
+    from xsgent.agent.session import Session
     from xsgent.remote.client import RemoteWorkspace
 
 _active: RemoteWorkspace | None = None
@@ -39,6 +40,24 @@ def origin_for(root: Path) -> str | None:
     """新会话要记录的来源机器（``ssh://user@host``）；本地工作区为 None。"""
     workspace = workspace_for(root)
     return workspace.target.origin if workspace is not None else None
+
+
+def workspace_problem(session: Session) -> str | None:
+    """会话的工作区现在能不能用；不能用时返回原因。
+
+    会话记录了自己属于哪台机器：连着别的机器（或没连）时拒绝打开，
+    本机与远端路径同名时也不会在错误的机器上执行。
+    """
+    root = Path(session.cwd)
+    workspace = workspace_for(root if session.remote is not None else root.resolve())
+    if session.remote is not None:
+        if workspace is not None and workspace.target.origin == session.remote:
+            return None
+        target = f"{session.remote}{'' if session.cwd.startswith('/') else '/'}{session.cwd}"
+        return f"该会话在远程工作区，请先连接：/remote {target}"
+    if workspace is not None:
+        return f"本机会话与当前远程工作区路径相同（{root}），请先 /remote off"
+    return None if root.is_dir() else f"工作区不存在：{root}"
 
 
 def workspace_root(local: Path) -> Path:

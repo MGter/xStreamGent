@@ -323,6 +323,7 @@ git diff | xsgent run "审查这段改动" -     # 参数是指令，stdin 是�
 xsgent sessions                    # 按最近使用倒序列出会话
 xsgent tui                         # Textual 全屏界面（新会话）
 xsgent tui -c                      # 用全屏界面继续最近会话
+xsgent web                         # 浏览器界面（http://127.0.0.1:5080）
 ```
 
 公共选项：`--cwd <path>` 指定工作目录；`--permission <name>` 指定权限预设
@@ -337,9 +338,9 @@ xsgent tui -c                      # 用全屏界面继续最近会话
 与参数（`/permission`、`/model`、`/name`、`/goal` 及选择器模型 id）补全/循环候选，`Shift+Tab` 在
 `read-only` 与 `workspace-write` 两档安全权限间快速切换，`F12` 打开快捷键与命令速查面板，`Enter` 提交执行；
 同样支持 `--session` / `--resume` / `--continue` / `--new` / `--permission` / `--cwd` / `--agent-name` / `--user-name`。
-顶部只保留 `[F1 会话] [F2 对话] [F3 目录] [F4 Git] [F5 子代理] [F6 设置]`，从左到右、从上到下按编号排列。
+顶部只保留 `[F1 会话] [F2 对话] [F3 目录] [F4 Git] [F5 子代理] [F6 设置] [F7 终端]`，从左到右、从上到下按编号排列。
 每个面板独立开关，可以同时显示；对话面板包含消息和输入栏，也通过 F2 独立开关。
-按 F1–F6 或点击顶部按钮时，第一次定位并聚焦面板（隐藏时先打开），第二次才关闭或重新打开当前面板。
+按 F1–F7 或点击顶部按钮时，第一次定位并聚焦面板（隐藏时先打开），第二次才关闭或重新打开当前面板。
 直接点击面板边框、标题或内容区也会定位并聚焦该面板。
 
 - `F1 会话` 在左侧列出会话，空闲时点选或按 `Enter` 恢复，草稿随会话保留。底部按钮提供 `[+新建]`、`[归档]`/`[活动]` 视图切换、
@@ -360,6 +361,10 @@ xsgent tui -c                      # 用全屏界面继续最近会话
 - `F5 子代理` 显示子任务描述、模型、实时阶段、结束状态和用量。
 - `F6 设置` 打开常用设置，包括默认模型、API Base URL、HTTP(S) 代理和目标评估模型。
   设置保存到 TUI 私有配置，API Key 不会写入该文件。命令行显式参数和会话模型覆盖仍优先。
+- `F7 终端` 在对话框下方打开终端，默认是当前工作区的 shell（远程工作区时是远端 shell）。
+  `/ssh 账号@主机` 连到任意 SSH 主机（可补全 `~/.ssh/config` 里的主机），`/ssh local` 回到工作区终端。
+  密码、主机指纹在终端里直接应答。焦点在终端时，除 F 键外的按键（含 `Ctrl+C`）都交给终端里的程序；
+  隐藏面板不会结束 shell，退出后按 `Enter` 重新打开。终端里的命令是你自己敲的，不经过沙箱和审批。
 
 面板之间的竖线可以拖动，聊天区自动填充剩余宽度，右侧面板始终贴住最右边缘；调整宽度会在退出 TUI 时保存。
 每个工作区分别保存会话、面板开关、目录位置、暂存区视图、草稿和面板尺寸。
@@ -372,6 +377,49 @@ xsgent tui -c                      # 用全屏界面继续最近会话
 点击展开或收起详情，支持 `git diff` 红绿高亮和 `read_file` 语法着色。审批弹窗以单层圆角卡片展示 JSON
 参数着色与 `write_file` 的 +N/-M 行 diff 预览。行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
 [设计稿 0002](docs/designs/0002-tui.md) 与 [决策 0017](docs/decisions/0017-tui-ui-redesign.md)。
+
+### Web 界面
+
+```bash
+xsgent web                              # 本机使用，自动打开浏览器
+xsgent web --no-open --port 3090        # 换端口；--port 0 自动选空闲端口
+xsgent web --no-open --host 127.0.0.1 --host 192.168.1.10   # 同时监听本机与内网地址（--host 可重复）
+```
+
+把 TUI 搬到浏览器：同样的会话、流式对话、斜杠命令、审批、目录、Git、子代理、设置、远程工作区与 F7 终端，
+和 TUI 共用会话文件、设置与键位。回合在服务端运行，关掉网页不会中断；重新打开会恢复完整画面和待处理的审批。
+手机宽度下一次显示一个面板。网页还可以直接编辑、上传、下载文件（远程工作区只能查看和下载，下载上限 32 MB）。
+
+在终端里启动时打印带令牌的地址（作为服务运行时不打印令牌，免得进日志），首次登录后换成 Cookie；令牌保存在 `~/.xsgent/web-token`，删除该文件并重启即可让所有设备重新登录。
+**能登录网页就等于能在这台机器上执行命令**，默认只监听本机。监听其他地址时请用可信网络，或加
+`--tls-cert` / `--tls-key` 启用 HTTPS。不要让 TUI 和网页同时在同一个会话里跑回合。
+
+需要常驻时建 systemd 用户服务 `~/.config/systemd/user/xsgent-web.service`，再执行
+`systemctl --user enable --now xsgent-web`（`loginctl enable-linger` 后无需登录也会随开机启动）：
+
+```ini
+[Unit]
+Description=xSgent Web
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/xsgent web --no-open --cwd %h/develop --host 127.0.0.1 --host <内网地址>
+Environment=LANG=zh_CN.UTF-8
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+```
+
+API key 写在 `~/.xsgent/config.toml` 里，服务可以直接读到。更新代码后要执行 `systemctl --user restart xsgent-web`，
+正在运行的回合会被中断。其他设备连不上时先检查防火墙，例如
+`sudo ufw allow from 192.168.1.0/24 to any port 5080 proto tcp`。
+
+设计取舍见[决策 0019](docs/decisions/0019-web-ui-and-terminal.md)。
 
 ## 权限预设
 
@@ -460,6 +508,19 @@ uv 为当前用户创建独立工具环境，和仓库的 `.venv` 分开。用 `
 `ls -l ~/.local/bin/xsgent` 确认它指向 `~/.xsgent/bin/xsgent`，再执行
 `uv tool install --force --editable .` 替换入口。保留旧环境时，可在卸载 uv 工具后用
 `ln -s ~/.xsgent/bin/xsgent ~/.local/bin/xsgent` 恢复旧入口。
+
+### 打包安装
+
+```bash
+scripts/package.sh              # 生成 dist/xsgent-<版本>.tar.gz
+scripts/package.sh --install    # 打包并装到本机
+```
+
+把压缩包拷到其他机器，解压后运行 `./install.sh`（需要 uv，并能访问 PyPI 下载依赖；依赖版本与 `uv.lock` 一致）。
+可选组件写在后面，例如 `./install.sh cpp,langs`。重复运行即升级，`~/.xsgent` 里的配置和会话不受影响。
+
+打包安装的是代码快照，会替换上面的 `--editable` 安装：之后改源码要重新打包才生效，想换回来再执行一次
+`uv tool install --force --editable .`。
 
 ### Shell 补全
 

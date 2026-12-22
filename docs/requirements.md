@@ -68,5 +68,6 @@
 - [0016 启动横幅、常驻状态与配置化模型选择器](decisions/0016-banner-status-and-model-picker.md)
 - [0017 TUI 界面重设计（参照 Claude Code 与 Hermes WSL TUI）](decisions/0017-tui-ui-redesign.md)
 - [0018 MCP 客户端](decisions/0018-mcp-client.md)
+- [0019 Web 界面与终端面板](decisions/0019-web-ui-and-terminal.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)
 - [设计稿 0005：扩展体系（MCP 与插件分层）](designs/0005-extensions-and-plugins.md)

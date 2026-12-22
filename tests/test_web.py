@@ -1,0 +1,531 @@
+"""Web 界面：在本机随机端口起真实服务，用 HTTP 与 WebSocket 客户端验证。"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import http.client
+import json
+import os
+import sys
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlencode
+
+import click
+import pytest
+import uvicorn
+from pydantic import SecretStr
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.session import Session, SessionStore
+from xsgent.config import Settings, xsgent_home
+from xsgent.llm import TokenUsage, ToolCall
+from xsgent.remote import active as remote_active
+from xsgent.web import hub as hub_module
+from xsgent.web.hub import Client, Hub
+from xsgent.web.server import _listen, create_app, load_token
+
+TOKEN = "t" * 40
+
+
+class Browser:
+    """一个已登录的浏览器：发操作、收事件。"""
+
+    def __init__(self, socket: ClientConnection) -> None:
+        self._socket = socket
+        self._next = 0
+        self.events: list[dict[str, Any]] = []
+
+    async def _receive(self) -> dict[str, Any]:
+        return json.loads(await asyncio.wait_for(self._socket.recv(), 10))
+
+    async def call(self, op: str, **args: Any) -> Any:
+        reply = await self.reply(op, **args)
+        assert "error" not in reply, reply
+        return reply["data"]
+
+    async def reply(self, op: str, **args: Any) -> dict[str, Any]:
+        self._next += 1
+        await self._socket.send(json.dumps({"id": self._next, "op": op, "args": args}))
+        while True:
+            message = await self._receive()
+            if message.get("re") == self._next:
+                return message
+            self.events.append(message)
+
+    async def until(self, wanted: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+        """返回第一个满足条件的事件（含之前收到、还没取走的），并丢掉它之前的。"""
+        while True:
+            while self.events:
+                event = self.events.pop(0)
+                if wanted(event):
+                    return event
+            self.events.append(await self._receive())
+
+    async def finished(self) -> dict[str, Any]:
+        event = await self.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
+        return event["meta"]
+
+
+class Site:
+    def __init__(self, hub: Hub, port: int, root: Path) -> None:
+        self.hub = hub
+        self.port = port
+        self.root = root
+        self.cookie = ""
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        signed_in: bool = True,
+        origin: str | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {"cookie": self.cookie} if signed_in else {}
+        if origin is not None:
+            headers["origin"] = origin
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            return (
+                response.status,
+                {k.lower(): v for k, v in response.getheaders()},
+                response.read(),
+            )
+        finally:
+            connection.close()
+
+    async def http(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, str], bytes]:
+        return await asyncio.to_thread(self.request, *args, **kwargs)
+
+    @property
+    def origin(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def socket(self, path: str, *, cookie: str | None = None, origin: str | None = None) -> connect:
+        return connect(
+            f"ws://127.0.0.1:{self.port}{path}",
+            origin=origin or self.origin,  # type: ignore[arg-type]
+            additional_headers={"cookie": self.cookie if cookie is None else cookie},
+            proxy=None,
+        )
+
+    @contextlib.asynccontextmanager
+    async def browser(self) -> AsyncIterator[Browser]:
+        async with self.socket("/ws") as socket:
+            yield Browser(socket)
+
+
+@pytest.fixture
+async def site(tmp_path: Path) -> AsyncIterator[Site]:
+    root = tmp_path / "work"
+    root.mkdir()
+    settings = Settings(
+        api_key=SecretStr("secret-key"), base_url="http://test.example/v1", model="test-model"
+    )
+    hub = Hub(settings=settings, root=root, store=SessionStore())
+    listener = _listen("127.0.0.1", 0)
+    config = uvicorn.Config(
+        create_app(hub, TOKEN), log_level="warning", ws="websockets-sansio", access_log=False
+    )
+    server = uvicorn.Server(config)
+    server.capture_signals = contextlib.nullcontext  # type: ignore[method-assign]
+    task = asyncio.create_task(server.serve(sockets=[listener]))
+    while not server.started:
+        await asyncio.sleep(0.01)
+    result = Site(hub, listener.getsockname()[1], root)
+    status, headers, _ = await result.http("GET", f"/?token={TOKEN}", signed_in=False)
+    assert status == 303 and headers["location"] == "/"
+    result.cookie = headers["set-cookie"].split(";")[0]
+    try:
+        yield result
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, 15)
+        remote_active.set_active(None)
+
+
+def _turn(*, gate: asyncio.Event | None = None, tool: str = "") -> Any:
+    """假回合：可选地等 gate，执行一次工具（带审批），再流式输出一段回答。"""
+
+    async def fake(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        responders: Any = None,
+        **_: Any,
+    ) -> None:
+        del settings, registry
+        session.append_message({"role": "user", "content": question})
+        renderer.start_status()
+        if gate is not None:
+            await gate.wait()
+        if tool:
+            call = ToolCall("c1", tool, json.dumps({"path": "a.txt", "content": "x\n"}))
+            renderer.tool_call(call)
+            request = ApprovalRequest(
+                request_id="apr_1",
+                session_id=session.id,
+                tool_name=tool,
+                call_id="c1",
+                reason="要写文件",
+                display_reason="要写文件",
+                requested_mode=SandboxMode.DANGER_FULL_ACCESS,
+            )
+            outcome = await responders[0](request)
+            allowed = outcome is ApprovalOutcome.ALLOWED_ONCE
+            renderer.tool_result(call, "已写入" if allowed else "错误：审批被拒绝")
+        renderer.text("回答：")
+        renderer.text(question)
+        session.append_message({"role": "assistant", "content": f"回答：{question}"})
+        renderer.usage(TokenUsage(2, 3, 5), TokenUsage(2, 3, 5))
+        renderer.finish()
+
+    return fake
+
+
+# ---- 认证 -------------------------------------------------------------------------
+
+
+async def test_everything_needs_the_token(site: Site) -> None:
+    """没有令牌时只能看到登录页；令牌换成 HttpOnly Cookie 并从地址里去掉。"""
+    status, headers, body = await site.http("GET", "/", signed_in=False)
+    assert status == 401 and "访问令牌" in body.decode()
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    assert (await site.http("GET", "/?token=wrong", signed_in=False))[0] == 401
+    assert (await site.http("GET", "/?token=" + quote("错"), signed_in=False))[0] == 401
+    assert (await site.http("GET", "/api/download?path=a", signed_in=False))[0] == 401
+    assert (await site.http("POST", "/login", body=b"token=wrong", signed_in=False))[0] == 401
+    status, headers, _ = await site.http(
+        "POST", "/login", body=f"token={TOKEN}".encode(), signed_in=False
+    )
+    assert status == 303
+    assert "httponly" in headers["set-cookie"].lower() and TOKEN not in headers["set-cookie"]
+    assert (await site.http("GET", "/"))[0] == 200
+
+
+@pytest.mark.parametrize("path", ["/ws", "/ws/terminal?target="])
+async def test_websockets_reject_other_origins_and_strangers(site: Site, path: str) -> None:
+    """同主机其他端口上的页面会带上 Cookie，必须靠 Origin 拒绝。"""
+    for options in ({"cookie": ""}, {"origin": f"http://127.0.0.1:{site.port + 1}"}):
+        with pytest.raises((InvalidStatus, ConnectionClosed)):
+            async with site.socket(path, **options) as socket:
+                await socket.recv()
+
+
+def test_token_file_is_private_and_stable() -> None:
+    token = load_token()
+    path = xsgent_home() / "web-token"
+    assert load_token() == token and len(token) >= 32
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="IP_FREEBIND 只在 Linux 上有")
+def test_listens_before_the_address_exists(capsys: pytest.CaptureFixture[str]) -> None:
+    """开机时 Tailscale 地址还没就绪也能启动，但要说明；端口被占用仍然报错。"""
+    _listen("192.0.2.1", 0).close()
+    assert "192.0.2.1" in capsys.readouterr().err
+    with _listen("127.0.0.1", 0) as taken:
+        taken.listen()
+        with pytest.raises(click.ClickException, match="无法监听"):
+            _listen("127.0.0.1", taken.getsockname()[1])
+
+
+# ---- 会话与回合 --------------------------------------------------------------------
+
+
+async def test_turn_streams_and_replays(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """回答逐块推送；重新打开时拿到完整快照，API key 不会发给浏览器。"""
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn())
+    async with site.browser() as browser:
+        opened = await browser.call("session.open", session="")
+        session = opened["meta"]["id"]
+        await browser.call("input", session=session, text="你好")
+        delta = await browser.until(lambda e: e["type"] == "delta")
+        assert delta["text"] == "你好"
+        meta = await browser.finished()
+        assert meta["state"] == "done"
+        settings = await browser.call("settings.get")
+        assert "secret-key" not in json.dumps([settings, opened, browser.events])
+    async with site.browser() as browser:
+        items = (await browser.call("session.open", session=session))["items"]
+        assert [(i["kind"], i["text"]) for i in items if i["kind"] in ("user", "assistant")] == [
+            ("user", "你好"),
+            ("assistant", "回答：你好"),
+        ]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status"), [("once", "success"), ("reject", "error"), ("??", "error")]
+)
+async def test_approval_waits_across_reconnects(
+    site: Site, monkeypatch: pytest.MonkeyPatch, outcome: str, status: str
+) -> None:
+    """关掉网页后审批继续挂起，重新打开还能看到完整内容；不认识的答复按拒绝处理。"""
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(tool="write_file"))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="写文件")
+        await browser.until(lambda e: e["type"] == "approval")
+    async with site.browser() as browser:
+        snapshot = await browser.call("session.open", session=session)
+        [approval] = snapshot["approvals"]
+        assert approval["tool"] == "write_file" and "a.txt" in approval["arguments"]
+        assert approval["change"]["newFile"] and approval["mode"] == "danger-full-access"
+        await browser.call("approve", session=session, approval="apr_1", outcome=outcome)
+        done = await browser.until(
+            lambda e: e["type"] == "item" and e["item"].get("status") in ("success", "error")
+        )
+        assert done["item"]["status"] == status
+        await browser.finished()
+        details = await browser.call("item", session=session, item=done["item"]["id"])
+        assert "a.txt" in details["arguments"]
+        again = await browser.reply("approve", session=session, approval="apr_1", outcome="once")
+        assert "已经处理" in again["error"]
+
+
+async def test_interrupt_and_queue(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """运行中提交斜杠命令会排队；中断丢弃排队并让会话恢复可用。"""
+    gate = asyncio.Event()
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(gate=gate))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="慢任务")
+        await browser.call("input", session=session, text="/help")
+        assert site.hub.views[session].queue
+        locked = await browser.reply("permission.cycle", session=session)
+        assert "运行中" in locked["error"]
+        await browser.call("interrupt", session=session)
+        meta = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
+        assert meta["meta"]["state"] == "cancelled" and meta["meta"]["queued"] == 0
+        # 任务还没真正开始就被取消，也要能恢复
+        view = site.hub.views[session]
+        site.hub._start_input(view, "立刻取消")
+        assert view.task is not None
+        view.task.cancel()
+        await browser.finished()
+        assert not view.running
+        gate.set()
+        await browser.call("input", session=session, text="再来")
+        assert (await browser.finished())["state"] == "done"
+
+
+async def test_interjection_does_not_split_the_answer(site: Site) -> None:
+    """流式输出途中的插话提示不能把一段回答切成两块，否则 Markdown 会断开。"""
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        renderer = site.hub.views[session].renderer
+        renderer.text("| a |\n")
+        renderer.aside("插话：再快点")
+        renderer.text("|---|")
+        answers = [item for item in renderer.items if item.kind == "assistant"]
+        assert [item.data["text"] for item in answers] == ["| a |\n|---|"]
+
+
+async def test_slash_commands_in_browser(site: Site) -> None:
+    """命令输出进对话；/clear 切到新会话；/ssh 交给界面；/exit 不会停掉服务。"""
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="/help")
+        shown = await browser.until(lambda e: e["type"] == "item")
+        assert shown["item"]["kind"] == "system"
+        await browser.finished()
+        assert (await browser.call("input", session=session, text="/ssh me@box")) == {
+            "ui": "ssh",
+            "target": "me@box",
+        }
+        assert "error" in await browser.reply(
+            "input", session=session, text="/ssh -oProxyCommand=x"
+        )
+        assert (await browser.call("input", session=session, text="/remote a@b"))["form"][
+            "user"
+        ] == "a"
+        assert await browser.call("input", session=session, text="/exit") == {}
+        names = [i["value"] for i in await browser.call("complete", session=session, line="/s")]
+        assert any(name.startswith("/ssh") for name in names)
+        await browser.call("input", session=session, text="/clear")
+        switched = await browser.until(lambda e: e["type"] == "switch")
+        assert switched["snapshot"]["meta"]["id"] != session
+
+
+async def test_sessions_rename_archive_fork(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn())
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        for text in ("第一问", "第二问"):
+            await browser.call("input", session=session, text=text)
+            await browser.finished()
+        items = (await browser.call("session.open", session=session))["items"]
+        second = [i for i in items if i["kind"] == "user"][1]
+        fork = await browser.call("session.fork", session=session, item=second["id"])
+        assert fork["draft"] == "第二问" and fork["meta"]["id"] != session
+        kept = [i["text"] for i in fork["items"] if i["kind"] in ("user", "assistant")]
+        assert kept == ["第一问", "回答：第一问"]
+        await browser.call("session.rename", session=session, title="新名字")
+        await browser.call("session.archive", session=session, archived=True)
+        rows = {row["id"]: row for row in await browser.call("sessions.list")}
+        assert rows[session]["title"] == "新名字" and rows[session]["archived"]
+
+
+async def test_reopen_picks_up_messages_written_by_the_tui(site: Site) -> None:
+    """TUI 往同一个会话写过内容后，网页重新打开要读到新历史，而不是接着旧副本。"""
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        SessionStore().load(session).append_message({"role": "user", "content": "来自 TUI"})
+        items = (await browser.call("session.open", session=session))["items"]
+        assert any(item.get("text") == "来自 TUI" for item in items)
+
+
+async def test_subagent_progress_and_details(site: Site) -> None:
+    """子代理状态变化自动推送；详情按版本号增量获取。"""
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        parent = site.hub.views[session].session
+        child = site.hub.store.create(site.root)
+        child.append_message({"role": "user", "content": "看看测试"})
+        parent.subagent_sessions[child.id] = child
+        parent.subagents[child.id] = {"status": "running", "label": "调研", "description": "看测试"}
+        event = await browser.until(lambda e: e["type"] == "subagents")
+        assert event["rows"][0]["label"] == "调研" and event["rows"][0]["status"] == "running"
+        detail = await browser.call("subagent", session=session, child=child.id)
+        assert detail["items"][0]["text"] == "看看测试"
+        seen = detail["version"]
+        same = await browser.call("subagent", session=session, child=child.id, seen=seen)
+        assert same == {"version": seen}
+        child.append_message({"role": "assistant", "content": "看完了"})
+        fresh = await browser.call("subagent", session=session, child=child.id, seen=seen)
+        assert fresh["items"][-1]["text"] == "看完了"
+
+
+async def test_slow_client_is_dropped_not_buffered(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hub_module, "_MAX_CLIENT_QUEUE", 3)
+    client = Client()
+    for index in range(20):
+        client.send({"type": "toast", "text": str(index)})
+    assert client.queue.qsize() == 1 and client.queue.get_nowait() is None
+
+
+# ---- 文件 -------------------------------------------------------------------------
+
+
+async def test_files_stay_inside_workspace(site: Site, tmp_path: Path) -> None:
+    """浏览、读取、下载、上传都不能越出工作区，软链接也不行。"""
+    (tmp_path / "secret.txt").write_text("secret")
+    (site.root / "link").symlink_to(tmp_path / "secret.txt")
+    (site.root / "out").symlink_to(tmp_path)
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        for path in ("../secret.txt", str(tmp_path / "secret.txt"), "link", "out/secret.txt"):
+            assert "error" in await browser.reply("files.read", session=session, path=path)
+            query = urlencode({"session": session, "path": path})
+            assert (await site.http("GET", f"/api/download?{query}"))[0] == 400
+        assert "error" in await browser.reply("files.list", session=session, path="out")
+        for folder, name in (("..", "x"), ("out", "x"), ("", "../x"), ("", "..")):
+            query = urlencode({"session": session, "path": folder, "name": name})
+            status, _, _ = await site.http(
+                "POST", f"/api/upload?{query}", body=b"x", origin=site.origin
+            )
+            assert status == 400
+    assert not (tmp_path / "x").exists()
+
+
+async def test_edit_upload_and_download(site: Site) -> None:
+    """编辑保留 CRLF 并拒绝覆盖别人改过的文件；上传同名文件要先确认。"""
+    target = site.root / "a.txt"
+    target.write_bytes(b"one\r\ntwo\r\n")
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        file = await browser.call("files.read", session=session, path="a.txt")
+        saved = await browser.call(
+            "files.write", session=session, path="a.txt", text="one\n2\n", stamp=file["stamp"]
+        )
+        assert target.read_bytes() == b"one\r\n2\r\n"
+        target.write_text("agent")
+        os.utime(target, ns=(1, 1))
+        stale = await browser.reply(
+            "files.write", session=session, path="a.txt", text="x", stamp=saved["stamp"]
+        )
+        assert "被修改过" in stale["error"] and target.read_text() == "agent"
+
+        url = "/api/upload?" + urlencode({"session": session, "path": "", "name": "a.txt"})
+        assert (await site.http("POST", url, body=b"new"))[0] == 401  # 没有 Origin
+        assert (await site.http("POST", url, body=b"new", origin=site.origin))[0] == 409
+        status, _, _ = await site.http(
+            "POST", url + "&overwrite=1", body=b"new", origin=site.origin
+        )
+        assert status == 200 and target.read_bytes() == b"new"
+        query = urlencode({"session": session, "path": "a.txt"})
+        status, headers, body = await site.http("GET", f"/api/download?{query}")
+        assert body == b"new" and headers["content-disposition"].startswith("attachment")
+        assert [p.name for p in site.root.iterdir()] == ["a.txt"]
+
+
+# ---- 设置 -------------------------------------------------------------------------
+
+
+async def test_settings_round_trip_and_validation(site: Site) -> None:
+    """有一处不合法就什么都不保存；保存后键位推送给所有浏览器。"""
+    async with site.browser() as browser:
+        await browser.call("session.open", session="")
+        data = await browser.call("settings.get")
+        data["disabledSkills"] = []
+        broken = {**data, "model": "other", "keys": {**data["keys"], "panel.git": "x"}}
+        assert "error" in await browser.reply("settings.save", **broken)
+        assert site.hub.settings.model == "test-model"
+        good = {
+            **data,
+            "model": "other",
+            "soul": "简洁",
+            "keys": {**data["keys"], "panel.git": "f9"},
+        }
+        await browser.call("settings.save", **good)
+        saved = await browser.call("settings.get")
+        assert (saved["model"], saved["soul"].strip()) == ("other", "简洁")
+        assert saved["keys"]["panel.git"] == "f9"
+
+
+# ---- 终端 -------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="终端需要 POSIX PTY")
+async def test_terminal_survives_page_reload(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """网页断开后 shell 继续运行，重新连接能看到之前的输出并接着用。"""
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        path = "/ws/terminal?" + urlencode({"session": session, "columns": 90, "lines": 20})
+
+        async def read_until(socket: ClientConnection, text: str) -> str:
+            seen = ""
+            while text not in seen:
+                data = await asyncio.wait_for(socket.recv(), 10)
+                seen += data.decode(errors="replace") if isinstance(data, bytes) else ""
+            return seen
+
+        async with site.socket(path) as socket:
+            hello = json.loads(await socket.recv())
+            assert hello["replay"] is False
+            await socket.send(b"X=kept; echo mark-$((40+2)); pwd; stty size\n")
+            assert str(site.root) in await read_until(socket, "20 90")
+        async with site.socket(path) as socket:
+            assert json.loads(await socket.recv())["replay"] is True
+            await read_until(socket, "mark-42")
+            await socket.send(json.dumps({"resize": [100, 30]}))
+            await socket.send(b"echo $X-$((1+1)); stty size\n")
+            assert "kept-2" in await read_until(socket, "30 100")
+            await socket.send(b"exit 3\n")
+            while isinstance(data := await asyncio.wait_for(socket.recv(), 10), bytes):
+                pass
+            assert json.loads(data) == {"exit": 3}

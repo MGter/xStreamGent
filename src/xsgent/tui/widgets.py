@@ -61,6 +61,7 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/jobs": ("[kill <job-id>]", "后台命令列表（run_command background=true），可结束"),
     "/swarm": ("[-n 人数] <目标>|board", "蜂群：任务板 + 常驻 worker 领取执行 + 验收员复核"),
     "/remote": ("[账号@IP[:目录]|cd|off]", "连接远程工作区（密码可选），连上后可再选目录"),
+    "/ssh": ("[账号@主机|local]", "在对话框下方的终端面板里打开 SSH，local 回到工作区终端"),
     "/mcp": ("[restart [名字]]", "查看 MCP 服务器状态与工具，或重新连接"),
     "/plugins": ("", "查看插件的启用状态与贡献的 MCP 服务器"),
     "/name": ("[user|agent <名称>]", "查看或修改本会话的显示名称（全局请到设置页）"),
@@ -385,7 +386,7 @@ def transcript_widgets(
     return widgets
 
 
-def _read_file_lexer(call: ToolCall | None) -> str | None:
+def read_file_lexer(call: ToolCall | None) -> str | None:
     """read_file / read_symbol 调用按文件后缀挑 Pygments lexer；猜不到返回 None。"""
     if call is None or call.name not in ("read_file", "read_symbol"):
         return None
@@ -456,7 +457,7 @@ class ToolResultBlock(Static):
     def _details(self, result: str) -> RenderableType:
         is_error = result.startswith("错误：")
         is_diff = not is_error and looks_like_diff(result)
-        lexer = None if (is_error or is_diff) else _read_file_lexer(self._call)
+        lexer = None if (is_error or is_diff) else read_file_lexer(self._call)
         if lexer is not None:
             # read_file 输出自带行号：拆出来交给 Syntax 自己画行号，避免行号被当成代码着色
             numbered = split_numbered_lines(result)
@@ -491,6 +492,28 @@ class ToolResultBlock(Static):
         return body
 
 
+def usage_line(
+    turn_usage: TokenUsage,
+    total_usage: TokenUsage,
+    *,
+    model: str = "",
+    permission: str = "",
+    elapsed: float | None = None,
+) -> str:
+    """回合脚注文本：耗时、本次与累计用量、模型、权限（TUI 与 Web 共用）。"""
+    segments: list[str] = []
+    if elapsed is not None and elapsed > 0:
+        segments.append(f"耗时 {format_elapsed(elapsed, precise=True)}")
+    segments.append(
+        f"本次 ↑{format_count(turn_usage.prompt_tokens)} "
+        f"↓{format_count(turn_usage.completion_tokens)} "
+        f"({format_count(turn_usage.total_tokens)})"
+    )
+    segments.append(f"累计 {format_count(total_usage.total_tokens)}")
+    segments.extend(part for part in (model, permission) if part)
+    return " · ".join(segments)
+
+
 class UsageFooter(Static):
     """单行回合元数据脚注：耗时、本次输入/输出/合计、累计 Token 与当前模型。"""
 
@@ -518,23 +541,14 @@ class UsageFooter(Static):
         self.update(self._build_line())
 
     def _build_line(self) -> Text:
-        segments: list[str] = []
-        if self._elapsed is not None and self._elapsed > 0:
-            segments.append(f"耗时 {format_elapsed(self._elapsed, precise=True)}")
-        segments.append(
-            f"本次 ↑{format_count(self._turn_usage.prompt_tokens)} "
-            f"↓{format_count(self._turn_usage.completion_tokens)} "
-            f"({format_count(self._turn_usage.total_tokens)})"
+        line = usage_line(
+            self._turn_usage,
+            self._total_usage,
+            model=self._model,
+            permission=self._permission,
+            elapsed=self._elapsed,
         )
-        segments.append(f"累计 {format_count(self._total_usage.total_tokens)}")
-        if self._model:
-            segments.append(self._model)
-        if self._permission:
-            segments.append(self._permission)
-        body = Text()
-        body.append("✻ ", style="dim")
-        body.append(" · ".join(segments), style="dim")
-        return body
+        return Text(f"✻ {line}", style="dim")
 
 
 class SystemLine(Static):
@@ -616,7 +630,7 @@ class ResizeHandle(Static):
         """按容器边界计算尺寸，保持右侧面板贴住最右边。"""
         main = self.app.query_one("#main")
         session = self.app.query_one("#session-pane")
-        chat = self.app.query_one("#chat")
+        chat = self.app.query_one("#center")
         right = self.app.query_one("#right")
         target = self.app.query_one(self.target)
         container = main.region
@@ -836,6 +850,8 @@ def build_slash_menu_items(
             desc = _GOAL_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
         elif command == "/remote":
             desc = _REMOTE_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
+        elif command == "/ssh":
+            desc = "回到当前工作区的终端" if cand == "local" else "~/.ssh/config 里的主机"
         elif command == "/name":
             desc = _NAME_TARGET_DESCRIPTIONS.get(cand, "")
         elif command == "/mcp" and cand == "restart":

@@ -221,6 +221,13 @@ class RemoteWorkspace:
         argv.remove("-T")
         return argv
 
+    def shell_argv(self) -> list[str]:
+        """在远端工作区目录里开一个交互 shell（ssh -t，复用已有连接）；给终端面板用。"""
+        argv = self.ssh_argv(f'cd {shlex.quote(str(self.root))} && exec "${{SHELL:-/bin/sh}}" -l')
+        argv.insert(1, "-t")
+        argv.remove("-T")
+        return argv
+
     def close(self) -> None:
         with self._lock:
             loop, thread = self._loop, self._thread

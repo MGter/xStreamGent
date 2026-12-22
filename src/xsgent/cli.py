@@ -735,6 +735,7 @@ SLASH_COMMANDS = (
     "/swarm",
     "/jobs",
     "/remote",
+    "/ssh",
 )
 REMOTE_SUBCOMMANDS = ("cd", "status", "off")
 
@@ -767,6 +768,10 @@ def _slash_candidates(line: str, settings: Settings | None = None) -> list[str]:
         return ["restart"]
     if command == "/remote":
         return [sub for sub in REMOTE_SUBCOMMANDS if sub.startswith(prefix)]
+    if command == "/ssh":
+        from xsgent.terminal import ssh_config_hosts
+
+        return [host for host in ("local", *ssh_config_hosts()) if host.startswith(prefix)]
     if command == "/model":
         models = ["default"]
         if settings is not None:
@@ -1072,6 +1077,7 @@ async def _handle_slash_command(
             "/mcp [restart [名字]] 查看或重连 MCP 服务器；/plugins 查看插件；"
             "/remote [账号@IP[:目录]] 连接远程工作区，/remote cd <目录> 换工作区，"
             "/remote off 断开；"
+            "/ssh [账号@主机|local] 在终端面板里打开 SSH（TUI / Web）；"
             "/clear 开始新会话；/exit 退出。"
         )
         return session, True
@@ -1336,6 +1342,10 @@ async def _handle_slash_command(
                 f"{format_count(session.goal_tokens_used)}"
             )
         renderer.info(f"恢复命令：xsgent resume {session.id}")
+        return session, True
+
+    if name == "/ssh":  # TUI 与 Web 自己处理；走到这里的只有行模式
+        renderer.info("终端面板只在 xsgent tui 和 xsgent web 里可用；行模式请另开一个终端。")
         return session, True
 
     if name == "/clear":
@@ -1767,7 +1777,7 @@ def main(ctx: click.Context) -> None:
     """从零实现的命令行 agent。
 
     子命令：chat 交互对话；run 单次提问；resume 恢复指定会话；sessions 列出会话；
-    tui 进入全屏文本界面。
+    tui 进入全屏文本界面；web 启动浏览器界面。
 
     运行日志在 ~/.xsgent/logs/xsgent.log，级别与大小上限见 config.toml 的 [log]。
     """
@@ -2060,6 +2070,62 @@ def tui(
         extensions=ExtensionRuntime.create(settings, cwd),
     )
     app.run()
+
+
+@main.command()
+@click.option(
+    "--host",
+    "hosts",
+    multiple=True,
+    default=("127.0.0.1",),
+    show_default=True,
+    help="监听地址；可重复，例如同时监听本机、局域网和 Tailscale。",
+)
+@click.option(
+    "--port",
+    type=click.IntRange(0, 65535),
+    default=5080,
+    show_default=True,
+    help="监听端口；0 表示自动选一个空闲端口。",
+)
+@click.option("--no-open", is_flag=True, help="启动后不自动打开浏览器。")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=".",
+    show_default=True,
+    help="默认工作目录；网页里可以为每个会话另选目录。",
+)
+@click.option(
+    "--tls-cert", type=click.Path(exists=True, dir_okay=False), help="HTTPS 证书链（PEM）。"
+)
+@click.option("--tls-key", type=click.Path(exists=True, dir_okay=False), help="HTTPS 私钥（PEM）。")
+def web(
+    hosts: tuple[str, ...],
+    port: int,
+    no_open: bool,
+    cwd: Path,
+    tls_cert: str | None,
+    tls_key: str | None,
+) -> None:
+    """启动 Web 界面：在浏览器里使用与 TUI 相同的会话、面板与终端。
+
+    访问需要令牌（启动时打印在地址里，保存在 ~/.xsgent/web-token）。网页可以执行命令，
+    监听局域网地址时请配合 HTTPS 或可信网络（如 Tailscale）。
+    """
+    from xsgent.web.server import serve  # 惰性导入：不让其他子命令背负 Web 依赖
+
+    if (tls_cert is None) != (tls_key is None):
+        raise click.UsageError("--tls-cert 与 --tls-key 要一起使用")
+    settings = _load_settings()
+    serve(
+        settings,
+        cwd,
+        hosts=hosts,
+        port=port,
+        open_browser=not no_open,
+        tls=(tls_cert, tls_key) if tls_cert and tls_key else None,
+    )
 
 
 @main.command()

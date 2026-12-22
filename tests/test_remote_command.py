@@ -102,7 +102,12 @@ async def test_connect_without_password_then_pick_folder_and_leave(
         assert "请填写账号" in str(app.screen.query_one("#remote-status", Static).render())
         app.screen.query_one("#remote-user", Input).value = "user"
         await pilot.press("enter")
-        await _until(pilot, lambda: isinstance(app.screen, RemoteFolderScreen))
+        await _until(
+            pilot,
+            lambda: (
+                isinstance(app.screen, RemoteFolderScreen) and bool(app.screen.query(OptionList))
+            ),
+        )
         listing = app.screen.query_one(OptionList)
         await _until(pilot, lambda: listing.option_count == 3)  # 使用此目录、../、proj/
         await pilot.press("down", "down", "enter")

@@ -207,6 +207,13 @@ def load_hooks() -> list[HookConfig]:
     return hooks
 
 
+def check_hooks(hooks: list[HookConfig]) -> None:
+    """保存前校验；有问题时抛 ValueError。"""
+    for item in hooks:
+        if item.enabled and not item.command:
+            raise ValueError(f"钩子 {item.name} 启用了但没有命令")
+
+
 def save_hooks(hooks: list[HookConfig]) -> None:
     _atomic_write(hooks_path(), {"hooks": [hook.model_dump() for hook in hooks]})
 
@@ -432,6 +439,16 @@ def load_experts() -> dict[str, ExpertSpec]:
         except ValueError as exc:
             _log.warning("experts.json 有一条配置不合法，已跳过：%s", exc)
     return experts
+
+
+def check_experts(experts: list[ExpertConfig]) -> None:
+    """保存前校验名字合法且不重复；有问题时抛 ValueError。"""
+    names: set[str] = set()
+    for item in experts:
+        item.to_spec()
+        if item.name in names:
+            raise ValueError(f"专家名重复：{item.name}")
+        names.add(item.name)
 
 
 def save_experts(experts: list[ExpertConfig]) -> None:

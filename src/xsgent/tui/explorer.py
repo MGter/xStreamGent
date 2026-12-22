@@ -129,6 +129,130 @@ def _walk_files(root: Path, base: Path, limit: int = 50_000) -> list[Path]:
     return result
 
 
+async def filter_folder(root: Path, base: Path, query: str) -> list[tuple[Path, str]]:
+    """类 Everything 的递归搜索：当前目录下逐层查找（遵循 .gitignore，跳过 .git）。
+
+    空格分隔多个词，须全部出现在相对路径里（AND，逐层收窄）；`!词` 表示排除。
+    文件名命中的词越多越靠前，其次层级浅的在前；匹配的目录也会列出。
+    """
+    include, exclude = _search_terms(query)
+    if not include and not exclude:
+        return []
+    files = await _list_files(root, base)
+    candidates: dict[Path, bool] = {}
+    for path in files:
+        candidates.setdefault(path, False)
+        parent = path.parent
+        while parent != base and parent.is_relative_to(base) and parent not in candidates:
+            candidates[parent] = True
+            parent = parent.parent
+    matches: list[tuple[tuple[int, int, str], Path, bool]] = []
+    for path, directory in candidates.items():
+        relative = path.relative_to(base).as_posix().casefold()
+        if not all(term in relative for term in include):
+            continue
+        if any(term in relative for term in exclude):
+            continue
+        name = path.name.casefold()
+        missed = sum(term not in name for term in include)
+        matches.append(((missed, len(path.relative_to(base).parts), relative), path, directory))
+    matches.sort(key=lambda item: item[0])
+    return [(path, "目录" if directory else "文件名") for _, path, directory in matches[:200]]
+
+
+async def _list_files(root: Path, base: Path) -> list[Path]:
+    """列出 base 下所有文件：优先 rg（可取消、遵循忽略规则），没有 rg 时退回 os.walk。"""
+    command = ["rg", "--files", "--hidden", "--glob", "!.git", "--", str(base)]
+    workspace = _remote(root)
+    if workspace is not None:
+        _, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
+        return [
+            path
+            for raw in stdout.splitlines()
+            if (path := Path(os.fsdecode(raw))).is_relative_to(base)
+        ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+    except FileNotFoundError:
+        return await asyncio.to_thread(_walk_files, root, base)
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+    except (asyncio.CancelledError, TimeoutError):
+        process.kill()
+        await process.communicate()
+        raise
+    result: list[Path] = []
+    for raw in stdout.splitlines():
+        path = Path(os.fsdecode(raw))
+        if path.is_relative_to(base):
+            result.append(path)
+    return result
+
+
+async def search_text(root: Path, query: str) -> tuple[list[tuple[Path, str]], str]:
+    """用可取消的 rg 进程搜索文件名与内容；返回（结果, 没能完成的原因）。"""
+    problem = ""
+    results: dict[Path, str] = {}
+    commands = [
+        ["rg", "--files", "--hidden", "--glob", "!.git", str(root)],
+        [
+            "rg",
+            "-il",
+            "--hidden",
+            "--glob",
+            "!.git",
+            "--max-filesize",
+            "128K",
+            "--",
+            query,
+            str(root),
+        ],
+    ]
+    try:
+        workspace = _remote(root)
+        for index, command in enumerate(commands):
+            if workspace is not None:
+                returncode, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
+            else:
+                process = await asyncio.create_subprocess_exec(
+                    *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                try:
+                    stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
+                except (asyncio.CancelledError, TimeoutError):
+                    process.kill()
+                    await process.communicate()
+                    raise
+                returncode = process.returncode
+            if returncode not in (0, 1, 2):
+                continue
+            for raw in stdout.splitlines():
+                if workspace is not None:  # rg 只输出文件，远程路径不在本机 resolve
+                    path = _norm(Path(os.fsdecode(raw)))
+                    if not path.is_relative_to(root):
+                        continue
+                else:
+                    path = Path(os.fsdecode(raw)).resolve()
+                    if not path.is_file() or not path.is_relative_to(root):
+                        continue
+                if index == 0:
+                    if query not in str(path.relative_to(root)).casefold():
+                        continue
+                    results.setdefault(path, "文件名")
+                else:
+                    results.setdefault(path, "全文")
+                if len(results) >= 200:
+                    return list(results.items()), ""
+    except OSError as exc:  # 没有 rg、超时、断线：保留已有结果并说明原因
+        if isinstance(exc, FileNotFoundError) and _remote(root) is None:
+            problem = "找不到 rg（ripgrep），无法全文搜索"
+        else:
+            problem = str(exc) or "搜索超时，结果可能不完整"
+    return sorted(results.items(), key=lambda item: str(item[0]).casefold()), problem
+
+
 _CacheKey = tuple[Path, int, int]
 
 
@@ -927,125 +1051,11 @@ class FileSearch(ModalScreen[None]):
             listing.highlighted = 0
 
     async def _filter_folder(self, query: str) -> list[tuple[Path, str]]:
-        """类 Everything 的递归搜索：当前目录下逐层查找（遵循 .gitignore，跳过 .git）。
-
-        空格分隔多个词，须全部出现在相对路径里（AND，逐层收窄）；`!词` 表示排除。
-        文件名命中的词越多越靠前，其次层级浅的在前；匹配的目录也会列出。
-        """
-        include, exclude = _search_terms(query)
-        if not include and not exclude:
-            return []
-        base = self.explorer.folder
-        files = await self._list_files(base)
-        candidates: dict[Path, bool] = {}
-        for path in files:
-            candidates.setdefault(path, False)
-            parent = path.parent
-            while parent != base and parent.is_relative_to(base) and parent not in candidates:
-                candidates[parent] = True
-                parent = parent.parent
-        matches: list[tuple[tuple[int, int, str], Path, bool]] = []
-        for path, directory in candidates.items():
-            relative = path.relative_to(base).as_posix().casefold()
-            if not all(term in relative for term in include):
-                continue
-            if any(term in relative for term in exclude):
-                continue
-            name = path.name.casefold()
-            missed = sum(term not in name for term in include)
-            matches.append(((missed, len(path.relative_to(base).parts), relative), path, directory))
-        matches.sort(key=lambda item: item[0])
-        return [(path, "目录" if directory else "文件名") for _, path, directory in matches[:200]]
-
-    async def _list_files(self, base: Path) -> list[Path]:
-        """列出 base 下所有文件：优先 rg（可取消、遵循忽略规则），没有 rg 时退回 os.walk。"""
-        command = ["rg", "--files", "--hidden", "--glob", "!.git", "--", str(base)]
-        workspace = _remote(self.root)
-        if workspace is not None:
-            _, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
-            return [
-                path
-                for raw in stdout.splitlines()
-                if (path := Path(os.fsdecode(raw))).is_relative_to(base)
-            ]
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-            )
-        except FileNotFoundError:
-            return await asyncio.to_thread(_walk_files, self.root, base)
-        try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-        except (asyncio.CancelledError, TimeoutError):
-            process.kill()
-            await process.communicate()
-            raise
-        result: list[Path] = []
-        for raw in stdout.splitlines():
-            path = Path(os.fsdecode(raw))
-            if path.is_relative_to(base):
-                result.append(path)
-        return result
+        return await filter_folder(self.root, self.explorer.folder, query)
 
     async def _search_rg(self, query: str) -> list[tuple[Path, str]]:
-        """用可取消的 rg 进程搜索，避免 Ctrl+C 等待不可取消的线程。"""
-        results: dict[Path, str] = {}
-        commands = [
-            ["rg", "--files", "--hidden", "--glob", "!.git", str(self.root)],
-            [
-                "rg",
-                "-il",
-                "--hidden",
-                "--glob",
-                "!.git",
-                "--max-filesize",
-                "128K",
-                "--",
-                query,
-                str(self.root),
-            ],
-        ]
-        try:
-            workspace = _remote(self.root)
-            for index, command in enumerate(commands):
-                if workspace is not None:
-                    returncode, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
-                else:
-                    process = await asyncio.create_subprocess_exec(
-                        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-                    )
-                    try:
-                        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
-                    except (asyncio.CancelledError, TimeoutError):
-                        process.kill()
-                        await process.communicate()
-                        raise
-                    returncode = process.returncode
-                if returncode not in (0, 1, 2):
-                    continue
-                for raw in stdout.splitlines():
-                    if workspace is not None:  # rg 只输出文件，远程路径不在本机 resolve
-                        path = _norm(Path(os.fsdecode(raw)))
-                        if not path.is_relative_to(self.root):
-                            continue
-                    else:
-                        path = Path(os.fsdecode(raw)).resolve()
-                        if not path.is_file() or not path.is_relative_to(self.root):
-                            continue
-                    if index == 0:
-                        if query not in str(path.relative_to(self.root)).casefold():
-                            continue
-                        results.setdefault(path, "文件名")
-                    else:
-                        results.setdefault(path, "全文")
-                    if len(results) >= 200:
-                        return list(results.items())
-        except OSError as exc:  # 没有 rg、超时、断线：保留已有结果并说明原因
-            if isinstance(exc, FileNotFoundError) and _remote(self.root) is None:
-                self.problem = "找不到 rg（ripgrep），无法全文搜索"
-            else:
-                self.problem = str(exc) or "搜索超时，结果可能不完整"
-        return sorted(results.items(), key=lambda item: str(item[0]).casefold())
+        results, self.problem = await search_text(self.root, query)
+        return results
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()

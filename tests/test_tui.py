@@ -547,6 +547,7 @@ async def test_panel_order_chat_toggle_and_bottom_info(monkeypatch: Any, tmp_pat
             "git-toggle",
             "agents-toggle",
             "settings",
+            "terminal-toggle",
         ]
         labels = ["".join(_plain(cast(Static, widget)).split()) for widget in toggles]
         assert labels == [
@@ -556,6 +557,7 @@ async def test_panel_order_chat_toggle_and_bottom_info(monkeypatch: Any, tmp_pat
             "[F4Git]",
             "[F5子代理]",
             "[F6设置]",
+            "[F7终端]",
         ]
         chat = app.query_one("#chat")
         assert chat.display and chat.border_title == "F2 对话"
@@ -1913,15 +1915,15 @@ async def test_settings_rebinds_keys(monkeypatch: Any, tmp_path: Path) -> None:
 
         files = screen.query_one("#key-panel-files", KeyButton)
         await pilot.click("#key-panel-files")
-        await pilot.press("f7")
+        await pilot.press("f9")
         await pilot.pause()
-        assert files.key == "f7"
+        assert files.key == "f9"
 
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert not isinstance(app.screen, SettingsScreen)
         saved = json.loads((tmp_path / "xsgent-home/tui-keys.json").read_text())
-        assert saved == {"maximize": "ctrl+g", "panel.files": "f7"}
+        assert saved == {"maximize": "ctrl+g", "panel.files": "f9"}
 
         await pilot.press("ctrl+o")  # 旧键失效
         await pilot.pause()
@@ -1930,11 +1932,11 @@ async def test_settings_rebinds_keys(monkeypatch: Any, tmp_path: Path) -> None:
         await pilot.pause()
         assert app.screen.maximized is app.query_one("#chat")
         await pilot.press("ctrl+g")
-        await pilot.press("f7")
+        await pilot.press("f9")
         await pilot.pause()
         assert app.query_one("#files").display
-        assert "F7" in _plain(app.query_one("#files-toggle", Static))
-        assert "F7 目录" in str(app.query_one("#files", Explorer).border_title)
+        assert "F9" in _plain(app.query_one("#files-toggle", Static))
+        assert "F9 目录" in str(app.query_one("#files", Explorer).border_title)
 
     reopened, _ = _make_app(monkeypatch, tmp_path)  # 重启后保持
     async with reopened.run_test(size=(120, 36)) as pilot:

@@ -31,6 +31,9 @@ ACTIONS: tuple[KeyAction, ...] = (
     KeyAction("panel.git", "explore('git')", "Git", "f4", "定位 Git 面板；再按一次开关"),
     KeyAction("panel.agents", "explore('agents')", "子代理", "f5", "定位子代理面板；再按一次开关"),
     KeyAction("settings", "settings", "设置", "f6", "模型、网络与快捷键设置"),
+    KeyAction(
+        "panel.terminal", "explore('terminal')", "终端", "f7", "定位终端（SSH）面板；再按一次开关"
+    ),
     KeyAction("maximize", "toggle_maximize", "最大化", "ctrl+o", "最大化当前面板；再按一次还原"),
     KeyAction(
         "permission",
@@ -110,7 +113,7 @@ def key_display(key: str) -> str:
     return "+".join(out)
 
 
-def _is_function_key(key: str) -> bool:
+def is_function_key(key: str) -> bool:
     base = key.rsplit("+", 1)[-1]
     return base.startswith("f") and base[1:].isdigit()
 
@@ -128,7 +131,7 @@ def validate_key(key: str) -> None:
     base = key.rsplit("+", 1)[-1]
     if base in _NAVIGATION and not key.startswith(_MODIFIERS):
         raise ValueError("方向和翻页键用于浏览，请换一个")
-    if key == "shift+tab" or _is_function_key(key) or key.startswith(_MODIFIERS):
+    if key == "shift+tab" or is_function_key(key) or key.startswith(_MODIFIERS):
         return
     raise ValueError("单个字符键会影响正常输入，请用 F 键或 Ctrl / Alt 组合键")
 
@@ -164,9 +167,13 @@ def load_keymap() -> dict[str, str]:
         return keys
     if not isinstance(data, dict):
         return keys
-    for action_id, key in data.items():
-        if action_id in ACTION_IDS and isinstance(key, str):
-            keys[action_id] = key
+    custom = {k: v for k, v in data.items() if k in ACTION_IDS and isinstance(v, str)}
+    keys.update(custom)
+    # 以后新增的动作可能正好用了用户早先分配出去的键：让新动作避让，不作废用户的键位
+    for action in ACTIONS:
+        if action.id not in custom and action.default in custom.values():
+            free = (f"f{n}" for n in range(7, 25) if f"f{n}" not in keys.values())
+            keys[action.id] = next(free, action.default)
     try:
         validate_keymap(keys)
     except ValueError:

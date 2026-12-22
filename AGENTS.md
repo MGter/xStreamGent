@@ -7,9 +7,12 @@
 - `src/xsgent/cli.py`：CLI 入口与斜杠命令表 `SLASH_COMMANDS`、参数候选 `_slash_candidates`。
 - `src/xsgent/agent/`：agent 循环（`loop.py`）、工具（`tools.py`、`search_tools.py`）、会话、权限/沙箱、子代理、蜂群、目标验收、压缩等。
 - `src/xsgent/tui/`：Textual TUI（`app.py`、`widgets.py`、`screens.py`、`renderer.py` …）。
+- `src/xsgent/web/`：`xsgent web` 浏览器界面（`server.py` 认证与传输、`hub.py` 会话与操作、`static/` 无构建步骤的前端，`static/vendor/` 是第三方库，不手改）。
+- `src/xsgent/terminal.py`：TUI 与 Web 共用的 PTY 终端后端。
 - `src/xsgent/extensions/`：扩展层（插件、skill、hooks、MCP 客户端）。
 - `src/xsgent/remote/`：`--remote` 经 SSH 映射远端工作区。
 - `tests/`：pytest 测试（`test_tui.py` 以无头 Textual `run_test` 驱动 TUI）。
+- `scripts/`：`package.sh` 打包、`install.sh` 随包分发的安装脚本。
 - `evals/`：评测任务与运行脚本 `evals/run.py`。
 - `docs/`：需求、决策（`decisions/`）、设计（`designs/`）、调研（`research/`）。
 
