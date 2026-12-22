@@ -19,6 +19,8 @@ from xsgent.model_catalog import (
     model_choices,
 )
 
+_REAL_CLIENT = model_catalog._client  # conftest 会替换成假客户端，这里留住真实的
+
 
 def _settings(**overrides: Any) -> Settings:
     return Settings(api_key=SecretStr("k"), base_url="http://gw.test/v1", model="m-a", **overrides)
@@ -62,6 +64,19 @@ async def test_fetch_failure_raises_and_keeps_cache(monkeypatch: Any) -> None:
     with pytest.raises(ModelListError):
         await fetch_models(_settings())
     assert cached_models("http://gw.test/v1") == ["kept"]
+
+
+@pytest.mark.parametrize(
+    ("base_url", "proxy"),
+    [("http://gw.test/v1", "127.0.0.1:7890"), ("http://gw.test:port/v1", "")],
+)
+async def test_invalid_url_or_proxy_is_model_list_error(
+    monkeypatch: Any, base_url: str, proxy: str
+) -> None:
+    """设置页里填错代理或地址：报 ModelListError，由界面提示，不让 TUI 退出。"""
+    monkeypatch.setattr(model_catalog, "_client", _REAL_CLIENT)
+    with pytest.raises(ModelListError, match="不合法"):
+        await fetch_models(_settings(), base_url=base_url, proxy=proxy)
 
 
 async def test_picker_first_then_fetched(monkeypatch: Any) -> None:

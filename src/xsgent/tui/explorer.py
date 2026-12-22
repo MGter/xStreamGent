@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from xsgent.remote.client import RemoteWorkspace
 
 _PREVIEW_LIMIT = 1024 * 1024  # 预览读取上限：预览已虚拟化，大文件也不会卡界面
+_LIST_LIMIT = 32 * 1024 * 1024  # 远端 rg 输出上限：base64 后仍须小于协议单行上限（64 MiB）
 _PREFETCH_DELAY = 0.12  # 光标停稳多久后预读（防抖，快速滚动列表时不做无用功）
 
 
@@ -673,6 +674,10 @@ class Explorer(Vertical):
         self.action_reload()
 
     def _transfer(self, command: list[str], cwd: Path, label: str) -> None:
+        if _remote(self.root) is not None:
+            # rz/sz 跑在本机：cwd 是远端路径，本机碰巧有同名目录时会传错地方
+            self.notify(f"远程工作区暂不支持{label}", severity="warning")
+            return
         try:
             with self.app.suspend():
                 result = subprocess.run(command, cwd=cwd, check=False)
@@ -871,40 +876,50 @@ class FileSearch(ModalScreen[None]):
         self.explorer = explorer
         self.full_text = full_text
         self.results: list[tuple[Path, str]] = []
+        self.problem = ""  # 本次搜索没能完成的原因（没有 rg、超时、断线），显示在边框上
 
     def compose(self) -> ComposeResult:
         with Vertical() as card:
             card.border_title = (
                 "Ctrl+Shift+F · 全文搜索" if self.full_text else "/ · 递归搜索当前目录"
             )
-            card.border_subtitle = (
-                "实时过滤 · Enter 打开 · Esc 关闭"
-                if self.full_text
-                else "空格=多条件 · !词=排除 · Enter 打开 · Esc 关闭"
-            )
+            card.border_subtitle = self._hint()
             yield Input(
                 placeholder="输入内容关键词"
                 if self.full_text
                 else "文件名/路径，如：src test !snap",
                 id="query",
             )
-            yield OptionList(id="results")
+            yield OptionList(id="results", markup=False)  # 文件名里的 [] 不是标记
 
     def on_mount(self) -> None:
         self.query_one("#query", Input).focus()
+
+    def _hint(self) -> str:
+        if self.full_text:
+            return "实时过滤 · Enter 打开 · Esc 关闭"
+        return "空格=多条件 · !词=排除 · Enter 打开 · Esc 关闭"
 
     @work(exclusive=True)
     async def on_input_changed(self, event: Input.Changed) -> None:
         query = event.value.casefold().strip()
         listing = self.query_one("#results", OptionList)
         listing.clear_options()
+        self.problem = ""
+        self.results = []
+        card = self.query_one(Vertical)
+        card.border_subtitle = self._hint()
         if not query:
-            self.results = []
             return
 
-        self.results = (
-            await self._search_rg(query) if self.full_text else await self._filter_folder(query)
-        )
+        try:
+            self.results = (
+                await self._search_rg(query) if self.full_text else await self._filter_folder(query)
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.problem = str(exc) or "搜索超时，请缩小范围"
+        if self.problem:
+            card.border_subtitle = Text(self.problem)
         listing.add_options(
             [f"[{kind}] {path.relative_to(self.root)}" for path, kind in self.results]
         )
@@ -947,10 +962,7 @@ class FileSearch(ModalScreen[None]):
         command = ["rg", "--files", "--hidden", "--glob", "!.git", "--", str(base)]
         workspace = _remote(self.root)
         if workspace is not None:
-            try:
-                _, stdout = await workspace.exec(command, limit=64 << 20)
-            except Exception:  # 远端没有 rg 等：浏览器里搜索不到即可，不让界面报错
-                return []
+            _, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
             return [
                 path
                 for raw in stdout.splitlines()
@@ -997,10 +1009,7 @@ class FileSearch(ModalScreen[None]):
             workspace = _remote(self.root)
             for index, command in enumerate(commands):
                 if workspace is not None:
-                    try:
-                        returncode, stdout = await workspace.exec(command, limit=64 << 20)
-                    except Exception:
-                        continue
+                    returncode, stdout = await workspace.exec(command, limit=_LIST_LIMIT)
                 else:
                     process = await asyncio.create_subprocess_exec(
                         *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
@@ -1031,8 +1040,11 @@ class FileSearch(ModalScreen[None]):
                         results.setdefault(path, "全文")
                     if len(results) >= 200:
                         return list(results.items())
-        except FileNotFoundError:
-            return []
+        except OSError as exc:  # 没有 rg、超时、断线：保留已有结果并说明原因
+            if isinstance(exc, FileNotFoundError) and _remote(self.root) is None:
+                self.problem = "找不到 rg（ripgrep），无法全文搜索"
+            else:
+                self.problem = str(exc) or "搜索超时，结果可能不完整"
         return sorted(results.items(), key=lambda item: str(item[0]).casefold())
 
     def on_input_submitted(self, event: Input.Submitted) -> None:

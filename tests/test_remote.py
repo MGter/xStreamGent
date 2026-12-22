@@ -16,7 +16,7 @@ from xsgent.agent.tools import ToolError, build_default_registry
 from xsgent.remote.bundle import Deployment, Probe
 from xsgent.remote.client import RemoteWorkspace
 from xsgent.remote.host import Host, serve
-from xsgent.remote.protocol import decode, encode, policy_from_json, policy_to_json
+from xsgent.remote.protocol import RemoteError, decode, encode, policy_from_json, policy_to_json
 from xsgent.remote.registry import build_remote_registry
 from xsgent.remote.target import RemoteTarget
 
@@ -276,6 +276,179 @@ def test_explorer_uses_remote_workspace(workspace: RemoteWorkspace) -> None:
     finally:
         active.set_active(None)
     assert explorer._remote(root) is None
+
+
+async def test_git_panel_survives_remote_without_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端没装 git：Git 面板显示原因，TUI 不退出；文件列表照常可用。"""
+    from textual.app import App, ComposeResult
+
+    from xsgent.remote import active
+    from xsgent.tui.explorer import Explorer
+
+    root = tmp_path / "remote-ws"
+    root.mkdir()
+    (root / "main.c").write_text("int main(void) { return 0; }\n", "utf-8")
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    ws = RemoteWorkspace(
+        RemoteTarget(host="local-test", path=str(root)),
+        launcher=lambda: [sys.executable, "-m", "xsgent.remote.host", "--root", str(root)],
+    )
+
+    class Panels(App[None]):
+        def compose(self) -> ComposeResult:
+            yield Explorer(root, git=True)
+            yield Explorer(root, git=False)
+
+    try:
+        ws.start()
+        active.set_active(ws)
+        app = Panels()
+        async with app.run_test() as pilot:
+            git, files = app.query_one("#git", Explorer), app.query_one("#files", Explorer)
+            git.action_reload()
+            files.action_reload()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert "远端找不到 git" in str(git.border_subtitle)
+            assert [path.name for path, _ in files.items] == ["main.c"]
+        with pytest.raises(OSError):
+            ws.listdir(root / "missing")
+    finally:
+        active.set_active(None)
+        ws.close()
+
+
+def test_local_io_error_while_connecting_is_remote_error(tmp_path: Path) -> None:
+    """打包、临时目录等本机 IO 错误也以 RemoteError 报出，命令行才能正常提示。"""
+
+    def broken() -> list[str]:
+        raise PermissionError("磁盘不可写")
+
+    ws = RemoteWorkspace(RemoteTarget(host="local-test", path=str(tmp_path)), launcher=broken)
+    try:
+        with pytest.raises(RemoteError, match="磁盘不可写"):
+            ws.start()
+    finally:
+        ws.close()
+
+
+def test_oversized_response_fails_instead_of_hanging(
+    workspace: RemoteWorkspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """响应超过单行上限时报错并断开，之后的调用自动重连。"""
+    from xsgent.remote import client
+
+    (workspace.root / "big").write_bytes(b"x" * 400_000)
+    monkeypatch.setattr(client, "MAX_LINE_BYTES", 100_000)
+    small = RemoteWorkspace(workspace.target, launcher=workspace._launcher)
+    try:
+        small.start()
+        with pytest.raises(RemoteError, match="协议读取错误"):
+            small.call_sync(
+                "read_bytes", {"path": str(workspace.root / "big"), "limit": 400_000}, 20
+            )
+        assert small.call_sync("ping", timeout=20) == "pong"
+    finally:
+        small.close()
+
+
+@pytest.mark.parametrize("full_text", [False, True])
+async def test_file_search_reports_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, full_text: bool
+) -> None:
+    """文件搜索：远端没有 rg、本机 rg 超时都在边框上说明原因，不让 TUI 退出。"""
+    from textual.app import App, ComposeResult
+    from textual.containers import Vertical
+    from textual.widgets import Input
+
+    from xsgent.tui import explorer
+
+    class FakeProcess:
+        returncode = None
+
+        def kill(self) -> None: ...
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    async def spawn(*args: object, **kwargs: object) -> FakeProcess:
+        return FakeProcess()
+
+    async def timed_out(awaitable: object, timeout: float) -> None:
+        awaitable.close()  # type: ignore[attr-defined]
+        raise TimeoutError
+
+    class NoRg:
+        async def exec(self, argv: list[str], **kwargs: object) -> tuple[int, bytes]:
+            raise FileNotFoundError("远端找不到 rg")
+
+        def listdir(self, folder: Path) -> list[tuple[str, bool]]:
+            return []
+
+    class Panel(App[None]):
+        def compose(self) -> ComposeResult:
+            yield explorer.Explorer(tmp_path)
+
+    async def subtitle() -> str:
+        app = Panel()
+        async with app.run_test() as pilot:
+            panel = app.query_one(explorer.Explorer)
+            search = explorer.FileSearch(tmp_path, panel, full_text=full_text)
+            await app.push_screen(search)
+            search.query_one(Input).value = "a"
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            return str(search.query_one(Vertical).border_subtitle)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(explorer, "_remote", lambda root: NoRg())
+        assert "远端找不到 rg" in await subtitle()
+    with monkeypatch.context() as patch:
+        patch.setattr(explorer.asyncio, "create_subprocess_exec", spawn)
+        patch.setattr(explorer.asyncio, "wait_for", timed_out)
+        assert "搜索超时" in await subtitle()
+
+
+async def test_file_search_lists_names_with_brackets(tmp_path: Path) -> None:
+    """文件名里的方括号按原样显示，不当作标记解析（否则会报 MarkupError 退出）。"""
+    from textual.app import App, ComposeResult
+    from textual.widgets import Input, OptionList
+
+    from xsgent.tui.explorer import Explorer, FileSearch
+
+    (tmp_path / "x[").mkdir()
+    (tmp_path / "x[" / "a]").write_text("a", "utf-8")
+
+    class Panel(App[None]):
+        def compose(self) -> ComposeResult:
+            yield Explorer(tmp_path)
+
+    app = Panel()
+    async with app.run_test() as pilot:
+        search = FileSearch(tmp_path, app.query_one(Explorer), full_text=False)
+        await app.push_screen(search)
+        search.query_one(Input).value = "a"
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        listing = search.query_one(OptionList)
+        assert str(listing.get_option_at_index(0).prompt) == "[文件名] x[/a]"
+
+
+def test_transfer_refuses_remote_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """rz/sz 跑在本机，远程工作区里不能拿远端路径当本机目录用。"""
+    from xsgent.tui import explorer
+
+    notices: list[str] = []
+    panel = explorer.Explorer(tmp_path)
+    monkeypatch.setattr(explorer, "_remote", lambda root: object())
+    monkeypatch.setattr(panel, "notify", lambda text, **kwargs: notices.append(text))
+    monkeypatch.setattr(explorer.subprocess, "run", lambda *a, **k: pytest.fail("不应执行"))
+    panel._transfer(["rz", "-b"], tmp_path, "上传")
+    assert notices == ["远程工作区暂不支持上传"]
 
 
 def test_password_goes_through_askpass_env_only(

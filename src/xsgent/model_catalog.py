@@ -131,7 +131,10 @@ async def fetch_models(
     url = _normalize_url(base_url or settings.base_url)
     proxy = settings.proxy if proxy is None else (proxy or None)
     started = time.monotonic()
-    client = _client(settings, url, proxy)
+    try:
+        client = _client(settings, url, proxy)
+    except Exception as exc:  # 代理缺协议头、端口不是数字等填写错误（类型随 HTTP 库而异）
+        raise ModelListError(f"API 地址或代理不合法：{exc}") from exc
     try:
         models: list[str] = []
         async for item in client.models.list():

@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 import threading
 from collections import deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future as ConcurrentFuture
 from dataclasses import replace
 from pathlib import Path
@@ -175,27 +175,38 @@ class RemoteWorkspace:
             self._environment = self.context_notes(environment=True).get("environment") or ""
         return self._environment
 
-    # ---- 界面（TUI 文件浏览器）用的同步辅助 -----------------------------------------
+    # ---- 界面（TUI 文件浏览器）用的辅助 ---------------------------------------------
+    # 远端与连接错误统一转成 OSError：界面按本地文件错误处理并显示，不会让整个 TUI 退出
 
     def stat(self, path: Path) -> tuple[int, int, bool, bool] | None:
         """(mtime_ns, size, 是否普通文件, 是否目录)；不存在返回 None。"""
-        data = self.call_sync("stat", {"path": str(path)})
+        with _as_os_error():
+            data = self.call_sync("stat", {"path": str(path)})
         if not isinstance(data, list) or len(data) < 4:
             return None
         return int(data[0]), int(data[1]), bool(data[2]), bool(data[3])
 
     def listdir(self, folder: Path) -> list[tuple[str, bool]]:
-        data = self.call_sync("listdir", {"path": str(folder)})
+        with _as_os_error():
+            data = self.call_sync("listdir", {"path": str(folder)})
         return [(str(name), bool(is_dir)) for name, is_dir in data]
 
     def read_bytes(self, path: Path, limit: int) -> bytes:
-        return base64.b64decode(self.call_sync("read_bytes", {"path": str(path), "limit": limit}))
+        with _as_os_error():
+            data = self.call_sync("read_bytes", {"path": str(path), "limit": limit})
+        return base64.b64decode(data)
 
     async def exec(
         self, argv: list[str], *, limit: int = 1 << 20, timeout: float = 15
     ) -> tuple[int, bytes]:
         """在远端工作区根执行 git / rg（只读辅助命令），返回 (退出码, stdout)。"""
-        data = await self.call("exec", {"argv": argv, "limit": limit, "timeout": timeout})
+        try:
+            with _as_os_error():
+                data = await self.call("exec", {"argv": argv, "limit": limit, "timeout": timeout})
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"远端找不到 {argv[0]}，请在 {self.target.display()} 上安装并确认它在 PATH 中"
+            ) from exc
         return int(data["code"]), base64.b64decode(data["stdout"])
 
     def editor_argv(self, path: Path) -> list[str]:
@@ -350,7 +361,10 @@ class RemoteWorkspace:
         future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._connecting = future
         try:
-            await self._connect()
+            try:
+                await self._connect()
+            except OSError as exc:  # 本机打包、临时目录等 IO 错误：调用方只需处理 RemoteError
+                raise RemoteError(f"准备远程连接失败：{exc}") from exc
             future.set_result(None)
         except BaseException as exc:
             future.set_exception(exc if isinstance(exc, Exception) else RemoteError("连接被取消"))
@@ -432,6 +446,9 @@ class RemoteWorkspace:
                     future.set_result(message.get("result"))
         except (ValueError, asyncio.LimitOverrunError) as exc:
             self._stderr.append(f"协议读取错误：{exc}")
+            # 响应超过单行上限，后续数据已无法对齐：结束连接，否则等待中的调用会一直挂着
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
         finally:
             await proc.wait()
             failure = RemoteError(
@@ -518,3 +535,15 @@ class _RemoteCallError(Exception):
         super().__init__(f"{kind}: {message}")
         self.kind = kind
         self.message = message
+
+
+@contextlib.contextmanager
+def _as_os_error() -> Iterator[None]:
+    """把远端方法抛出的错误与连接错误转成 OSError（远端文件不存在仍是 FileNotFoundError）。"""
+    try:
+        yield
+    except _RemoteCallError as exc:
+        kind = FileNotFoundError if exc.kind == "FileNotFoundError" else OSError
+        raise kind(exc.message or exc.kind) from exc
+    except RemoteError as exc:
+        raise OSError(str(exc)) from exc
