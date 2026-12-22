@@ -33,6 +33,9 @@ def close_in_background(workspace: RemoteWorkspace) -> None:
 class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):
     """连接表单：主机与账号必填，密码、端口、工作区可留空。成功时返回已连接的工作区。
 
+    reconnect：重新打开已有的远端会话。打开后立即按 target 连接，机器与目录不可改，
+    只有密钥被拒时才需要在这里补密码。
+
     密码只交给 RemoteWorkspace（内存 + ssh 子进程环境变量），不写日志、历史或配置。
     """
 
@@ -50,9 +53,10 @@ class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):
     """
     BINDINGS: ClassVar[list[BindingType]] = [("escape", "cancel", "取消")]
 
-    def __init__(self, target: RemoteTarget | None = None) -> None:
+    def __init__(self, target: RemoteTarget | None = None, *, reconnect: bool = False) -> None:
         super().__init__()
         self.target = target
+        self.reconnect = reconnect and target is not None
         self.connecting = False
 
     def compose(self) -> ComposeResult:
@@ -67,11 +71,17 @@ class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):
             ("工作区", "remote-path", path, "可选；留空则连上后再选", False),
         )
         with Vertical() as card:
-            card.border_title = "连接远程工作区"
+            card.border_title = "重新连接远程工作区" if self.reconnect else "连接远程工作区"
             for label, field_id, value, placeholder, secret in rows:
                 with Horizontal():
                     yield Static(label, classes="label")
-                    yield Input(value, placeholder=placeholder, password=secret, id=field_id)
+                    yield Input(
+                        value,
+                        placeholder=placeholder,
+                        password=secret,
+                        id=field_id,
+                        disabled=self.reconnect and not secret,
+                    )
             yield Static("", id="remote-status", markup=False)
             with Horizontal(id="remote-buttons"):
                 yield Button("取消", id="cancel")
@@ -79,8 +89,10 @@ class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):
 
     def on_mount(self) -> None:
         # 主机、账号已经带入时直接停在密码框，回车即可连接
-        filled = self.target is not None and self.target.user
+        filled = self.reconnect or (self.target is not None and self.target.user)
         self.query_one("#remote-password" if filled else "#remote-host", Input).focus()
+        if self.reconnect:
+            self._start()
 
     def _value(self, field_id: str) -> str:
         return self.query_one(f"#{field_id}", Input).value.strip()
@@ -91,6 +103,8 @@ class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):
             self.query_one("#remote-status", Static).update(Text(text, style=style))
 
     def _build_target(self) -> RemoteTarget:
+        if self.reconnect and self.target is not None:
+            return self.target  # 原样使用：账号可能由 ~/.ssh/config 决定而留空
         host, user, port = (self._value(f"remote-{name}") for name in ("host", "user", "port"))
         if "@" in host and not user:  # 主机框里直接写了 user@host
             user, _, host = host.rpartition("@")

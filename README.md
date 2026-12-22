@@ -199,7 +199,9 @@ xsgent tui  --remote user@10.0.0.5:~/proj     # 文件浏览/预览/Git 面板�
 /remote off                  # 断开，回到本机会话
 ```
 
-- 会话列表里远端会话标注 `[remote]` 与主机；会话文件记录所属机器：没连着那台机器时不能打开远端会话，避免在错误的机器上执行
+- 会话列表里远端会话标注 `[remote]` 与主机；会话文件记录所属机器：没连着那台机器时，
+  在列表里选中远端会话会自动连接（密钥被拒才需要填密码）并打开它，不会在错误的机器上执行；
+  命令行 `xsgent resume <会话>` 与 `chat` / `run` / `tui` 的 `--resume` / `--session` 同样自动连接
 - 认证沿用系统 ssh（`~/.ssh/config`、密钥、ssh-agent，首次连接 accept-new）；需要密码时交互输入
   或设置 `XSGENT_SSH_PASSWORD`（经 `SSH_ASKPASS` 交给 ssh，不落盘）；ControlMaster 复用连接
 - 远端不需要预装任何东西：远端没有 Python ≥3.12 时自动上传独立 CPython（约 28 MB，仅首次），

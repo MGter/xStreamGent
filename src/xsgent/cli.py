@@ -1628,6 +1628,49 @@ def _connect_remote(ctx: click.Context, param: click.Parameter, value: str | Non
     notice(f"已连接：{workspace.describe()}")
 
 
+def _session_root(session: Session, cwd: Path) -> Path:
+    """会话实际要用的工作区根：远端会话先连上它所属的机器和目录，本机会话就是 cwd。
+
+    不能拿 cwd 直接跑远端会话：那样会在本机目录里执行，改错机器上的文件。
+    """
+    if session.remote is None:
+        return cwd
+    from xsgent.remote.active import active, set_active
+    from xsgent.remote.protocol import RemoteError
+    from xsgent.remote.target import RemoteTarget
+
+    current = active()
+    target = RemoteTarget.at(session.remote, session.cwd)
+    if current is not None:
+        if current.target.origin != session.remote:
+            raise click.ClickException(
+                f"该会话属于 {target.display()}，与 --remote / XSGENT_REMOTE 指定的"
+                f" {current.target.display()} 不是同一台机器；去掉该设置即可自动连接"
+            )
+        if str(current.root) == session.cwd:
+            return current.root
+    try:
+        if current is None:
+            workspace = _open_remote(target, lambda text: click.echo(text, err=True))
+        else:  # 同一台机器的另一个目录：沿用已有凭据
+            workspace = current.moved(session.cwd)
+            try:
+                workspace.start()
+            except BaseException:
+                workspace.close()
+                raise
+    except RemoteError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if str(workspace.root) != session.cwd:
+        workspace.close()
+        raise click.ClickException(f"会话目录 {session.cwd} 现在指向 {workspace.root}，未打开")
+    set_active(workspace)
+    if current is not None:
+        current.close()
+    click.echo(f"已连接：{workspace.describe()}", err=True)
+    return workspace.root
+
+
 def _common_options(func: Any) -> Any:
     """给子命令加上公共的 --cwd / --permission / 名称 / --remote 选项。"""
 
@@ -1769,6 +1812,7 @@ def chat(
         resume_id=resume_id,
         continue_latest=continue_latest,
     )
+    cwd = _session_root(session, cwd)
     resumed = session_id is not None or resume_id is not None or continue_latest
     _apply_permission_option(session, permission)
     _apply_name_options(
@@ -1805,6 +1849,7 @@ def resume(
     console = Console(markup=False, highlight=False, soft_wrap=True)
     store = SessionStore()
     session = _select_session(store, cwd, session_id=session_id)
+    cwd = _session_root(session, cwd)
     _apply_permission_option(session, permission)
     _apply_name_options(
         session,
@@ -1884,6 +1929,7 @@ def run(
         resume_id=resume_id,
         continue_latest=continue_latest,
     )
+    cwd = _session_root(session, cwd)
     resumed = session_id is not None or resume_id is not None or continue_latest
     _apply_permission_option(session, permission)
     _apply_name_options(
@@ -1993,6 +2039,7 @@ def tui(
         resume_id=resume_id,
         continue_latest=continue_latest,
     )
+    cwd = _session_root(session, cwd)
     resumed = previous is not None or explicit
     _apply_permission_option(session, permission)
     _apply_name_options(

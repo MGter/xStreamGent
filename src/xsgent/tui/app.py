@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -58,6 +59,7 @@ from xsgent.logs import get_logger, install_asyncio_handler, preview
 from xsgent.remote import active as remote_active
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
 from xsgent.remote.client import RemoteWorkspace
+from xsgent.remote.protocol import RemoteError
 from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
 from xsgent.render import format_count
@@ -1506,6 +1508,13 @@ class XsgentApp(App[None]):
         except SessionError as exc:
             self.notify(str(exc), severity="error")
             return
+        if session.remote is not None and self._workspace_problem(session) is not None:
+            # 还没连着那台机器（或在它的另一个目录）：直接去连，连上后打开这个会话
+            self.run_worker(
+                self._exclusive_remote(self._view, partial(self._reopen_remote, session)),
+                group="remote",
+            )
+            return
         await self._activate_session(session, resumed=True)
 
     async def new_session(self) -> None:
@@ -1633,13 +1642,19 @@ class XsgentApp(App[None]):
 
     async def _remote_command(self, view: SessionView, argument: str) -> None:
         """/remote：不属于任何回合，当前会话在跑时也能用（连接后是在新会话里工作）。"""
+        await self._exclusive_remote(view, partial(self._run_remote_command, view, argument))
+
+    async def _exclusive_remote(
+        self, view: SessionView, action: Callable[[], Awaitable[None]]
+    ) -> None:
+        """同一时间只做一个远程连接操作；出错时在 view 里提示。"""
         if self._remote_busy:
             return
         self._remote_busy = True
         try:
-            await self._run_remote_command(view, argument)
+            await action()
         except Exception as exc:
-            _log.exception("/remote 失败")
+            _log.exception("远程工作区操作失败")
             view.renderer.error(f"远程工作区操作失败：{exc}")
         finally:
             self._remote_busy = False
@@ -1685,6 +1700,26 @@ class XsgentApp(App[None]):
                 raise
         await self._enter_remote(workspace)
 
+    async def _reopen_remote(self, session: Session) -> None:
+        """从会话列表打开未连接的远端会话：连上它所在的机器和目录，再切过去。"""
+        assert session.remote is not None
+        current = remote_active.active()
+        if current is not None and (conflict := self._remote_conflict()):
+            self.notify(conflict, severity="error", timeout=10)
+            return
+        if current is not None and current.target.origin == session.remote:
+            workspace = await self._moved(current, session.cwd)  # 同一台机器：沿用已有凭据
+        else:
+            target = RemoteTarget.at(session.remote, session.cwd)
+            opened = await self.push_screen_wait(RemoteConnectScreen(target, reconnect=True))
+            if opened is None:
+                return
+            workspace = opened
+        if str(workspace.root) != session.cwd:
+            close_in_background(workspace)
+            raise RemoteError(f"会话目录 {session.cwd} 现在指向 {workspace.root}，未打开")
+        await self._enter_remote(workspace, session)
+
     async def _pick_folder(self, workspace: RemoteWorkspace) -> str | None:
         return await self.push_screen_wait(RemoteFolderScreen(workspace))
 
@@ -1698,8 +1733,10 @@ class XsgentApp(App[None]):
             raise
         return moved
 
-    async def _enter_remote(self, workspace: RemoteWorkspace) -> None:
-        """把已连接的 workspace 设为当前远端，并在其中开一个新会话。"""
+    async def _enter_remote(
+        self, workspace: RemoteWorkspace, session: Session | None = None
+    ) -> None:
+        """把已连接的 workspace 设为当前远端，打开其中的 session；没给就开一个新会话。"""
         # 弹窗期间排队的输入可能又跑了起来，切换前再确认一次
         if conflict := self._remote_conflict(workspace.root):
             close_in_background(workspace)
@@ -1710,10 +1747,14 @@ class XsgentApp(App[None]):
             self._local_session = (self._session.id, self._root)
         remote_active.set_active(workspace)
         _log.info("进入远程工作区 %s", workspace.target.display())
-        session = self._store.create(workspace.root, remote=workspace.target.origin)
-        session.set_names(user_name=self._settings.user_name, agent_name=self._settings.agent_name)
-        self._show_archived = False
-        await self._activate_session(session, resumed=False)
+        resumed = session is not None
+        if session is None:
+            session = self._store.create(workspace.root, remote=workspace.target.origin)
+            session.set_names(
+                user_name=self._settings.user_name, agent_name=self._settings.agent_name
+            )
+            self._show_archived = False
+        await self._activate_session(session, resumed=resumed)
         await self._drop_remote_views()
         if previous is not None:
             close_in_background(previous)

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 from pydantic import SecretStr
 from textual.widgets import Input, OptionList, Static
 
@@ -23,6 +24,7 @@ from xsgent.remote.client import RemoteWorkspace
 from xsgent.remote.protocol import RemoteError
 from xsgent.remote.target import RemoteTarget
 from xsgent.tui.app import XsgentApp
+from xsgent.tui.preferences import WorkspaceState, last_session
 from xsgent.tui.remote_screens import RemoteConnectScreen, RemoteFolderScreen
 from xsgent.tui.widgets import PromptInput
 
@@ -163,6 +165,43 @@ async def test_denied_key_asks_for_password_and_cancel_keeps_local(
     assert saved and not any(b'"pw"' in p.read_bytes() for p in saved)
 
 
+async def test_selecting_remote_session_reconnects(remote_home: Path, tmp_path: Path) -> None:
+    """在列表里选中未连接的远端会话：自动连接并打开；同机换目录不弹表单；密钥被拒可补密码。"""
+    app = _app(tmp_path / "local")
+    (remote_home / "other").mkdir()
+    proj, other = (
+        app._store.create(remote_home / name, remote="ssh://box") for name in ("proj", "other")
+    )
+    locked = app._store.create(remote_home / "proj", remote="ssh://user@denied")
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.pause()
+
+        async def choose(session_id: str) -> None:
+            await _until(pilot, lambda: not app._remote_busy)
+            app.action_explore("sessions")
+            app.refresh_sessions()
+            rows = app.query_one("#sessions", OptionList)
+            await _until(pilot, lambda: session_id in {option.id for option in rows.options})
+            rows.highlighted = rows.get_option_index(session_id)
+            rows.action_select()
+
+        for session in (proj, other):
+            await choose(session.id)
+            await _until(pilot, lambda wanted=session.id: app.session.id == wanted)
+            workspace = active.active()
+            assert workspace is not None and str(workspace.root) == session.cwd
+            assert active.workspace_registry(app._view.root).remote is workspace
+
+        await choose(locked.id)
+        await _until(pilot, lambda: isinstance(app.screen, RemoteConnectScreen))
+        status = app.screen.query_one("#remote-status", Static)
+        await _until(pilot, lambda: "请填写密码" in str(status.render()))
+        assert app.screen.query_one("#remote-host", Input).disabled
+        assert app.session.id == other.id  # 没连上之前留在原会话
+        await pilot.press("p", "w", "enter")
+        await _until(pilot, lambda: app.session.id == locked.id)
+
+
 async def test_running_remote_session_blocks_switch(remote_home: Path, tmp_path: Path) -> None:
     """远端会话还在跑时不能断开，避免把它的连接抽走。"""
     app = _app(tmp_path / "local")
@@ -219,3 +258,73 @@ def test_chat_remote_command(
     assert active.workspace_for(remote_home / "proj") is not None
     assert cli._chat_remote_command("off", tmp_path, out) == tmp_path
     assert active.active() is None
+
+
+@pytest.mark.parametrize("command", ["resume", "chat", "run", "tui"])
+def test_cli_resume_connects_to_session_machine(
+    remote_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """命令行恢复远端会话：先连上它所在的机器和目录，工作区不会落到本机当前目录。"""
+    local = tmp_path / "local"
+    local.mkdir()
+    settings = Settings(api_key=SecretStr("k"), base_url="https://example.test/v1", model="m")
+    monkeypatch.setattr(cli, "_load_settings", lambda: settings)
+    seen: list[Path] = []
+
+    async def turn(_settings: Any, _question: str, registry: Any, *_a: Any, **_k: Any) -> str:
+        assert "on remote" in await registry.execute("read_file", '{"path": "far.txt"}')
+        seen.append(registry.remote.root)
+        return "ok"
+
+    monkeypatch.setattr(cli, "_run_agent_turn", turn)
+    monkeypatch.setattr(cli, "_start_chat", lambda _settings, cwd, *_a, **_k: seen.append(cwd))
+    monkeypatch.setattr(XsgentApp, "run", lambda self: seen.append(self._root))
+    session = SessionStore().create(remote_home / "proj", remote="ssh://user@box")
+    picked = {
+        "resume": ["resume", session.id],
+        "chat": ["chat", "--resume", session.id],
+        "run": ["run", "--session", session.id, "问题"],
+        "tui": ["tui", "--resume", session.id],
+    }[command]
+    result = CliRunner().invoke(cli.main, [*picked, "--cwd", str(local)])
+    assert result.exit_code == 0, result.output
+    assert seen == [remote_home / "proj"]
+    workspace = active.active()
+    assert workspace is not None and workspace.target.origin == "ssh://user@box"
+
+
+def test_session_root_checks_machine_and_directory(remote_home: Path, tmp_path: Path) -> None:
+    """同机换目录沿用连接；另一台机器、密钥被拒、目录不存在都报错，且不改动当前连接。"""
+    store = SessionStore()
+    (remote_home / "other").mkdir()
+
+    def session(origin: str, name: str) -> Any:
+        return store.create(remote_home / name, remote=origin)
+
+    assert cli._session_root(store.create(tmp_path), tmp_path) == tmp_path
+    with pytest.raises(cli.click.ClickException, match="Permission denied"):
+        cli._session_root(session("ssh://user@denied", "proj"), tmp_path)
+    assert active.active() is None
+    assert cli._session_root(session("ssh://box", "proj"), tmp_path) == remote_home / "proj"
+    assert cli._session_root(session("ssh://box", "other"), tmp_path) == remote_home / "other"
+    current = active.active()
+    with pytest.raises(cli.click.ClickException, match="不是同一台机器"):
+        cli._session_root(session("ssh://elsewhere", "proj"), tmp_path)
+    with pytest.raises(cli.click.ClickException):
+        cli._session_root(session("ssh://box", "missing"), tmp_path)
+    assert active.active() is current
+
+
+def test_last_session_ignores_same_path_on_other_machine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本机目录与远端目录同名时，启动 TUI 不会把远端会话当成本机上次的会话。"""
+    store = SessionStore(tmp_path / "sessions")
+    far, here = store.create(tmp_path, remote="ssh://u@h"), store.create(tmp_path)
+    state = WorkspaceState()
+    monkeypatch.setattr(WorkspaceState, "load", lambda _root: state)
+    state.session_id = far.id
+    assert last_session(store, tmp_path) is None
+    state.session_id = here.id
+    found = last_session(store, tmp_path)
+    assert found is not None and found.id == here.id

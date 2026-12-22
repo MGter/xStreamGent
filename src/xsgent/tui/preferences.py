@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from xsgent.agent.session import Session, SessionError, SessionStore
 from xsgent.config import Settings, normalize_model_name, xsgent_home
+from xsgent.remote.active import origin_for
 
 
 def _write(path: Path, payload: object) -> None:
@@ -79,7 +80,9 @@ def last_session(store: SessionStore, root: Path) -> Session | None:
     if session_id:
         try:
             session = store.load(session_id)
-            if Path(session.cwd).resolve() == root.resolve() and session.parent_id is None:
+            same_root = Path(session.cwd).resolve() == root.resolve()
+            # 本机与远端目录可能同名：机器也要一致
+            if same_root and session.remote == origin_for(root) and session.parent_id is None:
                 return session
         except (SessionError, OSError):
             pass

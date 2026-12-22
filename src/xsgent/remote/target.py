@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 _SCP_FORM = re.compile(
     r"^(?:(?P<user>[^@/:\s]+)@)?(?P<host>[^@/:\s\[\]]+|\[[0-9A-Fa-f:]+\]):(?P<path>.*)$"
@@ -50,6 +50,11 @@ class RemoteTarget:
         """同 parse，但允许只写 ``user@host``（工作区留空即主目录，连上后再选）。"""
         text = spec.strip()
         return cls.parse(text if ":" in text else f"{text}:")
+
+    @classmethod
+    def at(cls, origin: str, path: str) -> RemoteTarget:
+        """由会话记录的机器标识（origin）和工作区目录还原目标。"""
+        return replace(cls.parse(origin), path=path)
 
     @property
     def origin(self) -> str:
