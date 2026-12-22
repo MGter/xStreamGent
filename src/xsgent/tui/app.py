@@ -32,7 +32,7 @@ from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widget import Widget
-from textual.widgets import OptionList, Static, TextArea
+from textual.widgets import Input, OptionList, Static, TextArea
 from textual.worker import Worker
 
 from xsgent import __version__
@@ -516,6 +516,7 @@ class XsgentApp(App[None]):
         self._remote_busy = False  # /remote 正在进行，避免重入
         self._extensions = extensions
         self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
+        self._after_escape = False  # 上一个按键是不是 Esc
         self._armed_panel: str | None = None  # 第一次按键定位，第二次才开关
         self._transcript_expanded = False  # Ctrl+O 全展开：之后到达的工具结果也保持展开
         self._keys = load_keymap()  # 动作 id → 按键（用户自定义 + 默认）
@@ -626,6 +627,8 @@ class XsgentApp(App[None]):
             "toggle_expand",
             "cycle_permission",
             "show_help",
+            "hints",
+            "pick_theme",
             "interrupt",
             "quit_app",
             "edit",
@@ -1152,11 +1155,34 @@ class XsgentApp(App[None]):
         if self._view.scroll is not None:
             self._view.scroll.focus(scroll_visible=False)
 
+    async def on_event(self, event: events.Event) -> None:
+        """Esc 之后紧接着的 f 总是贴标签，不管 Esc 把焦点送到了哪里、按得多快。"""
+        if isinstance(event, events.Key) and not event.is_forwarded:
+            after_escape, self._after_escape = self._after_escape, event.key == "escape"
+            if self._wants_hints(event.key, after_escape):
+                self.action_hints()
+                return
+        await super().on_event(event)
+
+    def _wants_hints(self, key: str, after_escape: bool) -> bool:
+        focused = self.focused
+        if isinstance(self.screen, ModalScreen) or isinstance(focused, TerminalView):
+            return False
+        if key == "f":
+            return after_escape
+        # Esc 与 f 连得太快（以及 Alt+F）会被解析成 Ctrl+→；它在没有后文可跳时本来就什么都不做
+        if key != "ctrl+right":
+            return False
+        if isinstance(focused, TextArea):
+            return focused.cursor_location == focused.document.end
+        return not isinstance(focused, Input)
+
     def action_hints(self) -> None:
         """给看得见的按钮和列表项贴字母（同 Vimium 的 f）。"""
         if isinstance(self.screen, ModalScreen):
             return
         targets = self._hint_targets()
+        _log.info("字母标签 %d 个 焦点=%s", len(targets), self._focus_label())
 
         def chosen(index: int | None) -> None:
             if index is not None:

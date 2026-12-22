@@ -850,6 +850,31 @@ async def test_escape_f_shows_letter_hints(monkeypatch: Any, tmp_path: Path) -> 
         assert app.query_one("#chat").display and prompt.has_focus
 
 
+async def test_escape_f_works_from_any_panel_and_when_typed_fast(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """目录面板里 Esc 会回到输入框，紧接的 f 仍贴标签；连得太快变成 Ctrl+→ 也认。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one(PromptInput)
+        for keys in (("alt+e", "escape", "f"), ("alt+s", "escape", "f"), ("alt+i", "ctrl+right")):
+            await pilot.press(*keys)
+            await pilot.pause()
+            assert isinstance(app.screen, HintScreen), keys
+            assert prompt.value == ""
+            await pilot.press("escape")
+            await pilot.pause()
+        await pilot.press("i")
+        prompt.value = "one two"
+        prompt.cursor_position = 0
+        await pilot.press("ctrl+right")  # 后面还有字：照常按词移动
+        await pilot.pause()
+        assert not isinstance(app.screen, HintScreen) and prompt.cursor_position > 0
+        await pilot.press("f")
+        assert "f" in prompt.value
+
+
 def test_hint_labels_are_prefix_free() -> None:
     """标签互不为前缀；目标多时改用两个字母，固定字母保留。"""
     assert hint_labels(["s", None, "s"])[0] == "s"
