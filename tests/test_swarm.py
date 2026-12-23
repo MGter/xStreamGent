@@ -12,9 +12,11 @@ import pytest
 
 from xsgent.agent.board import BoardError, TaskBoard
 from xsgent.agent.experts import ExpertSpec
+from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.session import Session
 from xsgent.agent.swarm import SwarmRuntime, parse_swarm_args
-from xsgent.agent.tools import ToolRegistry, build_default_registry
+from xsgent.agent.tools import ToolError, ToolRegistry, build_default_registry
 
 
 async def test_claim_is_atomic_and_respects_dependencies(tmp_path: Path) -> None:
@@ -95,6 +97,21 @@ class FakeWorkerAgent:
 
     async def aclose(self) -> None:
         return None
+
+
+async def test_swarm_read_only_blocks_worktree_writes(tmp_path: Path) -> None:
+    async def unused(*args: Any) -> tuple[Any, Session]:
+        raise AssertionError("只读检查应在创建成员之前完成")
+
+    registry = build_default_registry(tmp_path)
+    runtime = SwarmRuntime(board=TaskBoard(), registry=registry, experts={}, factory=unused)
+    tools = registry.fork(extra=runtime.coordinator_tools())
+    policy = SandboxExecutionPolicy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path)
+    with pytest.raises(ToolError, match="只读模式不能创建"):
+        await tools.execute("swarm_spawn", '{"name":"a","isolation":"worktree"}', policy=policy)
+    with pytest.raises(ToolError, match="只读模式不能合并"):
+        await tools.execute("swarm_merge", '{"worker":"a","check_only":false}', policy=policy)
+    await runtime.close()
 
 
 async def test_workers_claim_tasks_in_turn_sleep_and_verify(tmp_path: Path) -> None:

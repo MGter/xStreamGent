@@ -144,7 +144,7 @@ a.file-ref { cursor: pointer; }
 .tool-details.change { max-height: 50vh; padding: 6px 0; } .tool-details.change > p { margin: 4px 12px; font-size: var(--small); }
 .system, .usage { margin-top: 8px; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; } .usage { font-size: var(--small); font-variant-numeric: tabular-nums; }
 .system.notice, .system.warning, .system.error { padding: 6px 12px; border-radius: var(--radius); background: var(--surface); } .system.notice, .system.warning { color: var(--yellow); } .system.error { color: var(--red); }
-.system.thinking { border-left: 2px solid var(--line); padding-left: 12px; } .system.thinking pre { font-family: inherit; font-size: 13px; padding-left: 0; }
+.system.thinking { border-left: 2px solid var(--line); padding-left: 12px; } .system.thinking pre { font-family: inherit; font-size: 13px; padding-left: 0; } .transcript.hide-thinking .system.thinking { display: none; }
 details.system pre { padding: 4px 0 4px 16px; } summary { cursor: pointer; }
 .goal, .activity { padding: 4px 24px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; } .goal b, .activity b { color: var(--accent); }
 /* 活动行动效：左边符号按 kind 变化，思考中文案带一道微光（减动效由 JS 输出静态符号，这里再关动画兜底） */
@@ -199,7 +199,6 @@ button.row { display: block; white-space: normal; padding: 3px 8px; overflow-wra
 .row .main { flex: 1; min-width: 0; background: none; border: none; text-align: left; padding: 6px 8px; display: grid; grid-template-columns: 1fr auto; gap: 0 8px; line-height: 1.45; } .row .main:active { transform: none; }
 .row .title, .row .sub { overflow: hidden; text-overflow: ellipsis; } .row.current .title { font-weight: 600; } .row .sub, .row .when { font-size: var(--small); } .row .when { font-variant-numeric: tabular-nums; }
 .session-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
-.session-actions > button:first-child { padding: 2px 5px; font-size: var(--small); }
 .row > .actions .icon svg { stroke-width: 2.6; } .row > .actions { position: absolute; right: 4px; top: 4px; background: var(--boost); border-radius: var(--radius); }
 .badge { font-size: var(--small); } .badge.approval { color: var(--yellow); } .badge.running { color: var(--blue); } .badge.done { color: var(--green); } .badge.failed { color: var(--red); }
 .group { width: 100%; justify-content: flex-start; background: none; border: none; color: var(--dim); font-size: var(--small); font-weight: 600; padding: 0 8px; margin-top: 8px; overflow: hidden; text-overflow: ellipsis; } h4.group { margin-bottom: 2px; }

@@ -164,7 +164,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "tool_call_id": "c1",
         "content": "已写入 a.txt（2 字符）",
     }
-    # 每次请求都把内置工具 + todo_write + 一次性 subagent 的 Schema 一起发给模型
+    # 普通主会话仅暴露蜂群入口，切换后才加载任务板工具。
     tool_names = [tool["function"]["name"] for tool in scripted.requests[0]["tools"]]
     assert tool_names == [
         "read_file",
@@ -178,12 +178,14 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "read_symbol",
         "find_symbol",
         "calculate",
+        "data_analyze",
         "result_read",
         "result_search",
         "command_output",
         "command_kill",
         "todo_write",
         "subagent",
+        "swarm_start",
     ]
 
 

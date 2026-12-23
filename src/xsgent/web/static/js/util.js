@@ -32,12 +32,15 @@ const ICONS = {
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z", refresh: "M20 11a8 8 0 0 0-14.5-3.5L4 9M4 4v5h5M4 13a8 8 0 0 0 14.5 3.5L20 15M20 20v-5h-5",
   upload: "M12 16V4M7 9l5-5 5 5M4 20h16", download: "M12 4v12M7 11l5 5 5-5M4 20h16", edit: "M4 20h4L20 8l-4-4L4 16zM13.5 6.5l4 4",
   quote: "M5 6v12M10 8h10M10 12h10M10 16h6", branch: "M6 4v16M6 14c8 0 12-2 12-8M15 8l3-3 3 3", archive: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
+  unarchive: "M3 9h4M17 9h4M5 9v11h14V9M12 14V3M8 7l4-4 4 4",
   maximize: "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5", restore: "M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5", swap: "M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4",
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", sort: "M7 5v14M3.5 15.5L7 19l3.5-3.5M13 6h8M13 12h6M13 18h4", slash: "M15 4L9 20",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
   chart: "M4 19V5M4 19h16M8 15v-4M12 15V8M16 15v-6M20 15v-3",
   metrics: "M4 20h16M7 20v-7M12 20V8M17 20v-11",
   effort: "M13 2L4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5z",
+  eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  eyeOff: "M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.5 6.9A17 17 0 0 0 2 12s4 7 10 7a10 10 0 0 0 4-.8M9.9 9.9a3 3 0 0 0 4.2 4.2",
 };
 
 export function icon(name) {

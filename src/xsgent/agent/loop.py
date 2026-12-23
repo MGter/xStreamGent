@@ -8,7 +8,7 @@ import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
 import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
-from collections.abc import Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
+from collections.abc import Awaitable, Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
 from datetime import datetime
 from pathlib import Path  # 工作区根目录
@@ -50,6 +50,7 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
     ensure_cleaned,
 )
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call
+from xsgent.agent.orchestration import StartSwarmArgs
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
     is_wider_mode,
@@ -64,7 +65,7 @@ from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池�
     SUBAGENT_TOOL_NAME,
     SubagentArgs,
     SubagentManager,
-    subagent_tool_schema,
+    delegation_schemas,
 )
 from xsgent.agent.telemetry import (  # 设计 0010 遥测模型
     ReasonCode,
@@ -511,6 +512,11 @@ def compose_system_prompt(
         sandbox_backend=sandbox_backend,
         goal_note=goal_note,
         subagent_note=SUBAGENT_SYSTEM_NOTE if can_delegate else None,
+        available_tools=(
+            {t.name for t in discovery_registry(registry).list_tools()} | {"todo_write"}
+            if session.depth or registry.get("run_command") is None
+            else None
+        ),
         extension_notes=extension_notes,
         persona_note=persona_prompt_note(),  # 每轮重读 SOUL.md / USER.md，改完即生效
         # 每轮重读 AGENTS.md；过长的文件用清洗缓存替代
@@ -697,6 +703,8 @@ class Agent:
             on_step_usage if on_step_usage is not None else (bound_usage or _ignore_step_usage)
         )
         self._visible_registry = registry
+        self._swarm_note = ""
+        self._close_swarm: Callable[[], Awaitable[str]] | None = None
         # 设计 0010 遥测状态（仅内存，单回合结束后落盘 turn/completed）
         self._turn_seq = 0
         self._active_turn: TurnAccumulator | None = None
@@ -799,8 +807,88 @@ class Agent:
         if self._owns_model_pool and self._model_pool is not None:
             await self._model_pool.aclose()
 
+    def _child_model_settings(
+        self,
+        session: Session,
+        spec: ExpertSpec | None,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> tuple[str | None, str | None, str | None, str | None]:
+        """显式参数优先，其次是专家设置，最后继承父会话。"""
+        override = model or (spec.model if spec else None) or session.model
+        effective = override or self._model
+        if effort == "auto":
+            effort = None
+        elif effort is None:
+            effort = (spec.reasoning_effort if spec else None) or self._reasoning_effort
+        notice = None
+        if self._effort_resolver is not None:
+            effort, notice = self._effort_resolver(effective, effort)
+        return override, effective, effort, notice
+
+    def _make_child_agent(
+        self,
+        child: Session,
+        *,
+        label: str,
+        llm: LLM,
+        model: str | None,
+        effort: str | None,
+        registry: ToolRegistry,
+        notes: Sequence[str],
+        mcp_notes: Mapping[str, str],
+        max_turns: int,
+        on_status: OnStatus,
+        on_text: OnText = _ignore_text,
+        notice_label: str | None = None,
+    ) -> Agent:
+        """两类成员共用权限、模型池、压缩预算及扩展配置。"""
+        same_model = model == self._model and effort == self._reasoning_effort
+        return Agent(
+            llm=llm,
+            compact_llm=self._compact_llm if same_model else llm,
+            context_budget_for=self._context_budget_for,
+            judge_llm=self._judge_llm,
+            registry=registry,
+            approval_service=self._approval.child(child),
+            max_turns=max_turns,
+            subagent_max_turns=self._subagent_max_turns,
+            max_context_tokens=self._context_budget_for_model(model),
+            compact_keep_tokens=self._compact_keep_tokens,
+            auto_compact=self._auto_compact,
+            goal_max_rounds=self._goal_max_rounds,
+            subagent_manager=self._subagents,
+            subagent_inherit_mcp=self._subagent_inherit_mcp,
+            agent_label=label,
+            model=model,
+            reasoning_effort=effort,
+            effort_resolver=self._effort_resolver,
+            model_pool=self._model_pool,
+            extra_prompt_notes=notes,
+            mcp_prompt_notes=mcp_notes,
+            features=self._features,
+            instruction_cleaning=self._instruction_cleaning,
+            cleaning_llm=self._cleaning_llm,
+            on_notice=lambda message: self._on_notice(f"[{notice_label or label}] {message}"),
+            on_status=on_status,
+            on_text=on_text,
+        )
+
     async def run_swarm(self, session: Session, goal: str, *, max_workers: int) -> str:
         """/swarm：本 Agent 作为协调者，带一组常驻 worker 围绕任务板完成目标。"""
+        return await self.run(
+            session,
+            f"[/swarm] 目标：{goal}",
+            trigger="swarm_coordinator",
+            swarm_workers=max_workers,
+        )
+
+    async def _shutdown_swarm(self) -> str:
+        close, self._close_swarm = self._close_swarm, None
+        return await close() if close else ""
+
+    def _open_swarm(self, session: Session, max_workers: int) -> None:
         from xsgent.agent.board import TaskBoard
         from xsgent.agent.swarm import COORDINATOR_NOTE, SwarmRuntime
 
@@ -816,17 +904,11 @@ class Agent:
         ) -> tuple[Agent, Session]:
             label = f"swarm-{name}"
             child = create_child_session(session, label=label)
-            model = (spec.model if spec is not None else None) or session.model
-            worker_model = model or self._model
-            worker_effort = (
-                spec.reasoning_effort
-                if spec is not None and spec.reasoning_effort is not None
-                else self._reasoning_effort
+            model, worker_model, worker_effort, effort_notice = self._child_model_settings(
+                session, spec
             )
-            if self._effort_resolver is not None:
-                worker_effort, effort_notice = self._effort_resolver(worker_model, worker_effort)
-                if effort_notice:
-                    self._on_notice(f"[@{name}] {effort_notice}")
+            if effort_notice:
+                self._on_notice(f"[@{name}] {effort_notice}")
             if model is not None:
                 child.set_model(model)
             if worker_effort is not None and worker_effort != self._reasoning_effort:
@@ -855,45 +937,26 @@ class Agent:
                     self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
 
             allowed_mcp = self._allowed_mcp_servers(spec)
+            # spawn 已先裁剪专家工具再加入任务板，重复裁剪会丢失 task_complete 等工具。
             worker_registry = self._filter_child_registry(
-                registry, spec=spec, allowed_mcp=allowed_mcp
+                registry, spec=None, allowed_mcp=allowed_mcp
             )
             notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
             notes.append(note)
             if spec is not None:
                 notes.append(self._expert_prompt(spec, session=session))
-            worker_budget = self._context_budget_for_model(worker_model)
-            worker_compact_llm = (
-                self._compact_llm
-                if (worker_model == self._model and worker_effort == self._reasoning_effort)
-                else llm
-            )
-            agent = Agent(
+            agent = self._make_child_agent(
+                child,
+                label=label,
                 llm=llm,
-                compact_llm=worker_compact_llm,
-                context_budget_for=self._context_budget_for,
-                judge_llm=self._judge_llm,
-                registry=worker_registry,
-                approval_service=self._approval.child(child),
-                max_turns=self._max_turns,
-                subagent_max_turns=self._subagent_max_turns,
-                max_context_tokens=worker_budget,
-                compact_keep_tokens=self._compact_keep_tokens,
-                auto_compact=self._auto_compact,
-                subagent_manager=self._subagents,
-                subagent_inherit_mcp=self._subagent_inherit_mcp,
-                agent_label=label,
                 model=worker_model,
-                reasoning_effort=worker_effort,
-                effort_resolver=self._effort_resolver,
-                model_pool=self._model_pool,
-                extra_prompt_notes=notes,
-                mcp_prompt_notes=child_mcp_notes,
-                features=self._features,
-                instruction_cleaning=self._instruction_cleaning,
-                cleaning_llm=self._cleaning_llm,
-                on_notice=lambda message: self._on_notice(f"[@{name}] {message}"),
+                effort=worker_effort,
+                registry=worker_registry,
+                notes=notes,
+                mcp_notes=child_mcp_notes,
+                max_turns=self._max_turns,
                 on_status=status,
+                notice_label=f"@{name}",
             )
             return agent, child
 
@@ -906,19 +969,19 @@ class Agent:
             on_notice=self._on_notice,
         )
         session.swarm = runtime
-        saved_registry, saved_notes = self._registry, self._extra_prompt_notes
+        saved_registry = self._registry
         self._registry = self._registry.fork(extra=runtime.coordinator_tools())
         experts = ", ".join(self._features.experts) or "(none configured)"
-        self._extra_prompt_notes = (
-            *saved_notes,
+        self._swarm_note = (
             COORDINATOR_NOTE
             + f"\nAvailable expert roles for swarm_spawn: {experts}. "
-            + f"At most {runtime.max_workers} workers.",
+            + f"At most {runtime.max_workers} workers."
         )
-        try:
-            answer = await self.run(session, f"[/swarm] 目标：{goal}", trigger="swarm_coordinator")
-        finally:
-            self._registry, self._extra_prompt_notes = saved_registry, saved_notes
+
+        async def close() -> str:
+            self._registry = saved_registry
+            self._swarm_note = ""
+            self._visible_registry = discovery_registry(saved_registry)
             leftover = await runtime.close()
             for label, child, model in started:
                 worker_name = label.removeprefix("swarm-")
@@ -950,7 +1013,9 @@ class Agent:
                         extra=extra,
                     )
             session.record_telemetry("swarm/completed", runtime.summary_metrics())
-        return answer + (f"\n\n{leftover}" if leftover else "")
+            return leftover
+
+        self._close_swarm = close
 
     def _record_hook_records(
         self, session: Session, records: Sequence[dict[str, object]], *, call_id: str | None = None
@@ -983,9 +1048,7 @@ class Agent:
         section_rows: list[dict[str, Any]] = []
         for idx, (title, digest) in enumerate(sections):
             body = parts[idx] if idx < len(parts) else ""
-            section_rows.append(
-                {"title": title, "hash": digest, "tokens": estimate_tokens(body)}
-            )
+            section_rows.append({"title": title, "hash": digest, "tokens": estimate_tokens(body)})
         session.record_telemetry(
             "context/snapshot",
             {
@@ -1019,7 +1082,14 @@ class Agent:
             return TurnStatus.STRUCTURED_FAILED, "STRUCTURED_FAILED"
         return TurnStatus.ERROR, type(exc).__name__
 
-    async def run(self, session: Session, question: str, *, trigger: str | None = None) -> str:
+    async def run(
+        self,
+        session: Session,
+        question: str,
+        *,
+        trigger: str | None = None,
+        swarm_workers: int | None = None,
+    ) -> str:
         """运行一个用户任务并记录日志与结构化回合遥测（开始、结束、耗时分布、失败原因）。"""
         started = time.monotonic()
         self._turn_seq += 1
@@ -1064,7 +1134,14 @@ class Agent:
         error_code: str | None = None
         error_kind: str | None = None
         try:
-            text = await self._run(session, question)
+            try:
+                if swarm_workers is not None:
+                    self._open_swarm(session, swarm_workers)
+                text = await self._run(session, question)
+            finally:
+                leftover = await self._shutdown_swarm()
+            if leftover:
+                text += f"\n\n{leftover}"
         except asyncio.CancelledError:
             turn_status = TurnStatus.CANCELLED
             error_code = "CANCELLED"
@@ -1110,6 +1187,16 @@ class Agent:
             session.usage.total_tokens,
         )
         return text
+
+    def _turn_tools(self, session: Session) -> list[ChatCompletionToolParam]:
+        self._visible_registry = discovery_registry(self._registry)
+        tools = self._visible_registry.schemas(
+            include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+        )
+        tools.append(todo_tool_schema())
+        if not self._close_swarm and self._subagents.can_delegate(session.depth):
+            tools.extend(delegation_schemas(session.depth))
+        return tools
 
     async def _run(self, session: Session, question: str) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。
@@ -1288,17 +1375,12 @@ class Agent:
             system_prompt += (
                 "\n\n# Structured output\n"
                 "When you give the final answer (no tool calls), return only a JSON value "
-                "matching this JSON Schema:\n"
-                + json.dumps(self._output_schema, ensure_ascii=False)
+                "matching this JSON Schema:\n" + json.dumps(self._output_schema, ensure_ascii=False)
             )
 
-        self._visible_registry = discovery_registry(self._registry)
-        tools: list[ChatCompletionToolParam] = self._visible_registry.schemas(  # 工具描述，发给模型
-            include_escalation=(session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS)
-        )
-        tools.append(todo_tool_schema())
-        if self._subagents.can_delegate(session.depth):
-            tools.append(subagent_tool_schema())
+        coordinating = self._close_swarm is not None
+        system_prompt += self._swarm_note
+        tools = self._turn_tools(session)
         self._emit_context_snapshot(session, system_prompt, tools)
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
@@ -1321,6 +1403,11 @@ class Agent:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
                 self._inject_interjections(session)
+                if not coordinating and self._close_swarm is not None:
+                    coordinating = True
+                    system_prompt += self._swarm_note
+                    tools = self._turn_tools(session)
+                    self._emit_context_snapshot(session, system_prompt, tools)
                 # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
                 # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
                 delta_tokens = (
@@ -1853,9 +1940,7 @@ class Agent:
                 outcomes = [await run_one(index, batch_id, batch_size)]
             raw_wall = ms_since(batch_started)
             approval_delta = (
-                (self._active_turn.approval_wait_ms - approval_before)
-                if self._active_turn
-                else 0
+                (self._active_turn.approval_wait_ms - approval_before) if self._active_turn else 0
             )
             active_wall = max(0, raw_wall - approval_delta)
             if self._active_turn is not None:
@@ -2337,7 +2422,23 @@ class Agent:
         self._emit_tool_activity(call)
         permission = session.permission
         mode = permission.sandbox
+        if call.name == "swarm_start":
+            if (
+                session.depth
+                or not self._subagents.can_delegate(session.depth)
+                or self._close_swarm
+            ):
+                return "错误：当前回合不能启动蜂群"
+            try:
+                args = StartSwarmArgs.model_validate_json(call.arguments or "{}")
+            except ValidationError as exc:
+                return f"错误：swarm_start 参数不合法：{exc}"
+            limit = min(args.max_workers, self._subagents.max_active)
+            self._open_swarm(session, limit)
+            return f"已启用任务板，最多 {limit} 名成员。请创建任务并派遣成员。"
         if call.name == SUBAGENT_TOOL_NAME:
+            if self._close_swarm:
+                return "错误：蜂群运行中，请通过任务板派遣成员"
             return await self._run_subagent(call, session, meta=meta)
         if call.name == TODO_TOOL_NAME:
             return self._write_todos(call, session)
@@ -2522,21 +2623,9 @@ class Agent:
                 return f"错误：SUBAGENT_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
         isolation = args.isolation or (spec.isolation if spec is not None else "none")
 
-        # 模型解析：显式 model 参数 > 专家指定 > 父会话的模型覆盖 > 当前执行者实际模型
-        inherited_model = args.model or (spec.model if spec is not None else None) or session.model
-        child_model = inherited_model if inherited_model is not None else self._model
-        # 思考强度解析：显式 reasoning_effort（"auto"→None）> 专家指定 > 继承父级
-        if args.reasoning_effort == "auto":
-            child_effort: str | None = None
-        elif args.reasoning_effort is not None:
-            child_effort = args.reasoning_effort
-        elif spec is not None and spec.reasoning_effort is not None:
-            child_effort = spec.reasoning_effort
-        else:
-            child_effort = self._reasoning_effort
-        effort_notice: str | None = None
-        if self._effort_resolver is not None:
-            child_effort, effort_notice = self._effort_resolver(child_model, child_effort)
+        inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
+            session, spec, model=args.model, effort=args.reasoning_effort
+        )
         child_llm = self._llm
         if self._model_pool is not None:
             if child_model is not None or child_effort != self._reasoning_effort:
@@ -2571,8 +2660,7 @@ class Agent:
             child_notes.append(
                 "\n\n# Write Scope\n"
                 "Stay strictly within these assigned file/directory paths when editing or "
-                "creating files (read-only inspection outside them is fine):\n"
-                + scope_lines
+                "creating files (read-only inspection outside them is fine):\n" + scope_lines
             )
         child_registry = self._filter_child_registry(
             self._registry, spec=spec, allowed_mcp=allowed_mcp
@@ -2678,50 +2766,30 @@ class Agent:
                 if self._subagent_max_turns is not None
                 else self._max_turns
             )
-            child_max_context = self._context_budget_for_model(child_model)
-            child_compact_llm = (
-                self._compact_llm
-                if (child_model == self._model and child_effort == self._reasoning_effort)
-                else child_llm
-            )
             effective_timeout = (
                 min(float(args.timeout_seconds), self._subagents.timeout_seconds)
                 if args.timeout_seconds is not None
                 else self._subagents.timeout_seconds
             )
-            child_agent = Agent(
+            child_agent = self._make_child_agent(
+                child,
+                label=label,
                 llm=child_llm,
-                compact_llm=child_compact_llm,
-                context_budget_for=self._context_budget_for,
-                judge_llm=self._judge_llm,
-                registry=child_registry,
-                approval_service=self._approval.child(child),
-                max_turns=child_max_turns,
-                subagent_max_turns=self._subagent_max_turns,
-                max_context_tokens=child_max_context,
-                compact_keep_tokens=self._compact_keep_tokens,
-                auto_compact=self._auto_compact,
-                goal_max_rounds=self._goal_max_rounds,
-                subagent_manager=self._subagents,
-                subagent_inherit_mcp=self._subagent_inherit_mcp,
-                agent_label=label,
                 model=child_model,
-                reasoning_effort=child_effort,
-                effort_resolver=self._effort_resolver,
-                model_pool=self._model_pool,
-                extra_prompt_notes=child_notes,
-                mcp_prompt_notes=child_mcp_notes,
-                features=self._features,
-                instruction_cleaning=self._instruction_cleaning,
-                cleaning_llm=self._cleaning_llm,
-                on_notice=lambda message: self._on_notice(f"[{label}] {message}"),
+                effort=child_effort,
+                registry=child_registry,
+                notes=child_notes,
+                mcp_notes=child_mcp_notes,
+                max_turns=child_max_turns,
                 on_status=child_status,
                 on_text=child_text,
             )
             child_agent_ref = child_agent
             try:
                 async with asyncio.timeout(effective_timeout):
-                    answer = await child_agent.run(child, args.prompt, trigger="subagent")
+                    answer = await child_agent.run(
+                        child, args.instructions(args.prompt), trigger="subagent"
+                    )
                 status = "completed"
             except TimeoutError:
                 status = "timeout"

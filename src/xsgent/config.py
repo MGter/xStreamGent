@@ -53,6 +53,10 @@ DEFAULT_SUBAGENT_INHERIT_MCP = False
 DEFAULT_MAX_PARALLEL_TOOLS = 20
 # 结构化输出校验失败后最多尝试多少次（含第一次）
 DEFAULT_STRUCTURED_MAX_ATTEMPTS = 3
+# 下一问建议：默认每次生成 3 条，设置界面可在 1-5 条之间调整
+DEFAULT_SUGGEST_COUNT = 3
+SUGGEST_COUNT_MIN = 1
+SUGGEST_COUNT_MAX = 5
 # 网页搜索：[web_search] 配置或 XSGENT_WEB_SEARCH_* 环境变量
 WEB_SEARCH_PROVIDERS = ("deepseek", "tavily", "brave", "serper", "searxng")
 DEFAULT_WEB_SEARCH_PROVIDER = "deepseek"
@@ -285,7 +289,8 @@ class Settings(BaseModel):
     # 项目指令（AGENTS.md 等）估算超过这么多 tokens 时先经模型清洗再注入；None 表示关闭
     instructions_clean_threshold: int | None = DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD
     instructions_clean_model: str | None = None  # 清洗用的模型；None 表示跟随主模型
-    suggest_next: bool = True  # TUI：每次回答后生成 3-5 条下一问建议
+    suggest_next: bool = True  # TUI/Web：每次回答后生成下一问建议
+    suggest_count: int = DEFAULT_SUGGEST_COUNT  # 每次生成几条下一问建议（1-5）
     animate_status: bool = True  # TUI：活动状态栏动画；关闭后只显示静态符号
     checkpoints: bool = True  # 回合开始前打 git 检查点（/rewind）；XSGENT_CHECKPOINTS=0 关闭
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
@@ -301,6 +306,17 @@ class Settings(BaseModel):
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
     mcp_servers: tuple[McpServerConfig, ...] = ()  # 配置的 MCP 服务器（按名字排序）
     plugins: tuple[PluginConfig, ...] = ()  # 配置里启用/禁用的插件（按名字排序）
+
+
+def normalize_suggest_count(value: object) -> int:
+    """把下一问建议条数限制在 1-5；无法解析时用默认值。"""
+    if isinstance(value, bool):
+        return DEFAULT_SUGGEST_COUNT
+    try:
+        count = int(str(value))
+    except ValueError:
+        return DEFAULT_SUGGEST_COUNT
+    return min(max(count, SUGGEST_COUNT_MIN), SUGGEST_COUNT_MAX)
 
 
 def normalize_display_name(value: str, field_name: str = "名称") -> str:

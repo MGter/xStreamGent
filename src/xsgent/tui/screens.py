@@ -45,11 +45,13 @@ from xsgent.config import (
     DEFAULT_API_KIND,
     DEFAULT_PROVIDER_ID,
     DEFAULT_USER_NAME,
+    SUGGEST_COUNT_MAX,
     ProviderConfig,
     Settings,
     normalize_base_url,
     normalize_display_name,
     normalize_reasoning_effort,
+    normalize_suggest_count,
 )
 from xsgent.llm import ToolCall
 from xsgent.model_catalog import ModelListError, cache_age, model_choices
@@ -486,7 +488,14 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     def _compose_chat(self) -> ComposeResult:
         with Horizontal(classes="switch-row"):
             yield Switch(self.current.suggest_next, id="suggest-next")
-            yield Static("下一问建议 · 每次回答后额外请求一次模型，给出 3-5 个可能的后续提问")
+            yield Static("下一问建议 · 每次回答后额外请求一次模型，生成可能的后续提问")
+        yield Static("每次生成条数（默认 3，1-5 条）")
+        yield Select(
+            [(f"{count} 条", str(count)) for count in range(1, SUGGEST_COUNT_MAX + 1)],
+            value=str(normalize_suggest_count(self.current.suggest_count)),
+            id="suggest-count",
+            allow_blank=False,
+        )
         yield Static(
             "建议显示在输入框上方：输入框为空时按 Tab 依次填入，或直接点击；会多消耗少量 Token。",
             classes="key-note",
@@ -680,6 +689,10 @@ class SettingsScreen(ModalScreen[SettingsResult]):
         active = self.query_one(TabbedContent).active
         if active == "tab-chat":
             self.query_one("#suggest-next", Switch).value = self.base.suggest_next
+            with self.query_one("#suggest-count", Select).prevent(Select.Changed):
+                self.query_one("#suggest-count", Select).value = str(
+                    normalize_suggest_count(self.base.suggest_count)
+                )
             self.query_one("#animate-status", Switch).value = self.base.animate_status
             return
         if active == "tab-identity":
@@ -786,6 +799,9 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                     "user_name": user_name,
                     "agent_name": agent_name,
                     "suggest_next": self.query_one("#suggest-next", Switch).value,
+                    "suggest_count": normalize_suggest_count(
+                        self.query_one("#suggest-count", Select).value
+                    ),
                     "animate_status": self.query_one("#animate-status", Switch).value,
                 }
             )

@@ -59,6 +59,8 @@ COMPACTION_SYSTEM_PROMPT = (
     "- Preserve exact file paths, command lines, identifiers, error messages, user "
     "preferences, and numbers.\n"
     "- Include all explicit user instructions and constraints that still apply.\n"
+    "- Preserve evidence sources, output refs, missing files, sampling and deduplication rules, "
+    "verified conclusions and unresolved hypotheses across investigation stages.\n"
     "- Record what is already done and what remains, not a play-by-play of every turn.\n"
     "- If an earlier summary is present, merge it with the newer transcript and keep "
     "facts that are still valid.\n"
@@ -239,7 +241,29 @@ def needs_auto_compaction(
             "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
         )
         total = estimate_messages_tokens([system_message, *session.messages])
-    return total >= auto_compact_threshold(max_context_tokens)
+    if total >= auto_compact_threshold(max_context_tokens):
+        return True
+    # 大窗口里工具原文可能长期堆积。阶段结束后提前整理，保留近期原文的余量。
+    if total < 96_000 or session.messages[-1]["role"] != "tool":
+        return False
+    calls = next(
+        (
+            _as_dict(m).get("tool_calls", [])
+            for m in reversed(session.messages)
+            if m["role"] == "assistant"
+        ),
+        [],
+    )
+    boundary = any(
+        c.get("function", {}).get("name")
+        in {"todo_write", "data_analyze", "task_complete", "task_review", "swarm_wait", "subagent"}
+        for c in calls or []
+    )
+    budget = 96_000 if boundary else 160_000
+    if total < budget:
+        return False
+    outputs: list[ChatCompletionMessageParam] = [m for m in session.messages if m["role"] == "tool"]
+    return len(outputs) >= 8 and estimate_messages_tokens(outputs) >= budget
 
 
 async def compact_session(

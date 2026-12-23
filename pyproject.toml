@@ -75,6 +75,9 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 [tool.pyright]
 include = ["src", "tests"]
 typeCheckingMode = "standard"
+# 固定使用项目 venv，避免 pyright 探测到系统 Python 导致依赖全部无法解析
+venvPath = "."
+venv = ".venv"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

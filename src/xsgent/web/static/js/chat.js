@@ -232,6 +232,8 @@ export class ChatPane {
   build() {
     this.head = h("div.welcome");
     this.transcript = h("div.transcript", { tabIndex: -1 });
+    this.hideThinking = Boolean(store("hideThinking"));
+    this.transcript.classList.toggle("hide-thinking", this.hideThinking);
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
     this.transcript.addEventListener("scroll", () => { if (this.atBottom()) this.drawJump(0); else this.drawJump(); });
@@ -271,6 +273,24 @@ export class ChatPane {
   }
 
   // ---- 面板接口 ------------------------------------------------------------------
+
+  /** 标题栏按钮：折叠或展开整段思考过程，折叠后只看回复。 */
+  tools() {
+    const label = () => (this.hideThinking ? "显示思考过程" : "折叠思考过程（只看回复）");
+    const button = iconButton(this.hideThinking ? "eye" : "eyeOff", label(), () => {
+      this.setThinkingHidden(!this.hideThinking);
+      button.replaceChildren(icon(this.hideThinking ? "eye" : "eyeOff"));
+      button.title = button.ariaLabel = label();
+    });
+    return [button];
+  }
+
+  /** 折叠/展开所有思考条目（💭），并记住选择。 */
+  setThinkingHidden(hidden) {
+    this.hideThinking = hidden;
+    store("hideThinking", hidden ? true : null);
+    this.transcript.classList.toggle("hide-thinking", hidden);
+  }
 
   title() {
     return this.meta ? `${this.meta.running ? "⟳ " : ""}${this.meta.title ?? "新会话"}` : "对话";

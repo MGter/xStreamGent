@@ -355,7 +355,7 @@ def _spawn_options() -> dict[str, Any]:
     """不同平台上创建独立进程组的参数。"""
     if IS_WINDOWS:
         # Windows 没有 POSIX 会话：用新进程组隔离 Ctrl+C，超时用 taskkill /T 杀整棵树
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}  # pyright: ignore[reportAttributeAccessIssue]
     # POSIX：新会话让命令和它启动的子进程组成独立进程组，方便整组杀掉
     return {"start_new_session": True}
 
@@ -547,7 +547,7 @@ def _windows_oem_encoding() -> str:
     """Windows 控制台程序（cmd 等）输出使用的 OEM 代码页，例如中文系统为 cp936。"""
     import ctypes  # 只在 Windows 分支用到，局部导入避免污染其他平台
 
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
     return f"cp{kernel32.GetOEMCP()}"
 
 
@@ -1119,6 +1119,7 @@ def build_default_registry(
     )
     # grep / glob 在单独模块里（它依赖本模块的 Tool 等类型），这里延迟导入避免循环
     from xsgent.agent.calc_tool import register_calc_tool
+    from xsgent.agent.data_tool import register_data_tool
     from xsgent.agent.lsp.tools import register_lsp_tools
     from xsgent.agent.result_tools import register_result_tools
     from xsgent.agent.search_tools import register_search_tools
@@ -1127,6 +1128,7 @@ def build_default_registry(
     register_search_tools(registry)
     register_symbol_tools(registry)
     register_calc_tool(registry)
+    register_data_tool(registry)
     register_result_tools(registry)
     register_background_tools(registry)
     register_lsp_tools(registry)  # 只有 PATH 里有 clangd 时才注册

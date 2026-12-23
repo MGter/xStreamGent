@@ -56,6 +56,8 @@ from xsgent.cli import (
 from xsgent.config import (
     API_KINDS,
     DEFAULT_PROVIDER_ID,
+    SUGGEST_COUNT_MAX,
+    SUGGEST_COUNT_MIN,
     ProviderConfig,
     Settings,
     default_provider,
@@ -1395,6 +1397,7 @@ class Hub:
                 )
             ),
             "suggestNext": current.suggest_next,
+            "suggestCount": current.suggest_count,
             "userName": current.user_name,
             "agentName": current.agent_name,
             "soul": persona.read_text(persona.soul_path()),
@@ -1491,11 +1494,21 @@ class Hub:
         settings = settings.model_copy(update=choices)
         user_name = normalize_display_name(_text(args, "userName"), "用户名称")
         agent_name = normalize_display_name(_text(args, "agentName"), "助手名称")
+        raw_suggest_count = args.get("suggestCount", self.settings.suggest_count)
+        if isinstance(raw_suggest_count, bool):
+            raise HubError("下一问建议条数不合法")
+        try:
+            suggest_count = int(raw_suggest_count)
+        except (TypeError, ValueError) as exc:
+            raise HubError("下一问建议条数不合法") from exc
+        if not SUGGEST_COUNT_MIN <= suggest_count <= SUGGEST_COUNT_MAX:
+            raise HubError(f"下一问建议条数必须在 {SUGGEST_COUNT_MIN}-{SUGGEST_COUNT_MAX} 之间")
         settings = settings.model_copy(
             update={
                 "user_name": user_name,
                 "agent_name": agent_name,
                 "suggest_next": bool(args.get("suggestNext")),
+                "suggest_count": suggest_count,
             }
         )
         experts = [feat.ExpertConfig.model_validate(item) for item in args.get("experts", [])]

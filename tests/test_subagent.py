@@ -150,6 +150,93 @@ def _child_files(store: SessionStore, parent_id: str) -> list[Path]:
     return [path for path in store.directory.glob("*.jsonl") if path.stem != parent_id]
 
 
+async def test_auto_swarm_switches_in_place_and_restores_tools(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    start = ToolCall(id="start", name="swarm_start", arguments='{"max_workers": 5}')
+    create = ToolCall(
+        id="create",
+        name="task_create",
+        arguments=json.dumps(
+            {"subject": "检查", "acceptance": "给出证据", "write_scopes": [" a ", "a"]}
+        ),
+    )
+    spawn = ToolCall(id="spawn", name="swarm_spawn", arguments='{"name":"reader","role":"audit"}')
+    wait = ToolCall(id="wait", name="swarm_wait", arguments='{"timeout_seconds":1}')
+    llm = ScriptedLLM(
+        [
+            _tool_turn(start),
+            _tool_turn(create, spawn, wait),
+            _final("检查证据"),
+            _final("完成"),
+            _final("下一轮"),
+        ]
+    )
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+
+    audit = ExpertSpec(name="audit", title="审阅", description="查证", tools="read_only")
+    features = AgentFeatures(experts={"audit": audit})
+    agent = _agent(tmp_path, session, llm, max_active_subagents=2, features=features)
+    await agent.run(session, "分阶段处理")
+    runtime = session.swarm
+    assert runtime is not None and runtime.board.closed and runtime.max_workers == 2
+    task = next(iter(runtime.board.tasks.values()))
+    assert "给出证据" in task.description and task.write_scopes == ["a"]
+    assert task.status == "completed" and task.result == "检查证据"
+    worker_messages = llm.requests[2]["messages"]
+    assert "给出证据" in worker_messages[-1]["content"]
+    assert "# Swarm coordinator" not in worker_messages[0]["content"]
+    await agent.run(session, "继续")
+    names = [{t["function"]["name"] for t in r["tools"]} for r in llm.requests]
+    assert names[0] == names[-1] and "task_create" not in names[0]
+    assert "task_complete" in names[2] and "write_file" not in names[2]
+    assert "task_create" in names[1] and not {"subagent", "swarm_start"} & names[1]
+    assert "# Swarm coordinator" in llm.requests[1]["messages"][0]["content"]
+    assert "# Swarm coordinator" not in llm.requests[-1]["messages"][0]["content"]
+
+
+async def test_one_shot_receives_acceptance_criteria(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    call = ToolCall(
+        id="one",
+        name="subagent",
+        arguments=json.dumps(
+            {"description": "检查", "prompt": "查找调用", "acceptance": "给出行号"}
+        ),
+    )
+    llm = ScriptedLLM([_tool_turn(call), _final("第 1 行"), _final("完成")])
+    await _agent(tmp_path, session, llm).run(session, "检查")
+    assert "验收标准：给出行号" in llm.requests[1]["messages"][-1]["content"]
+    assert session.swarm is None
+
+
+async def test_disabled_delegation_blocks_forged_swarm_start(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    llm = ScriptedLLM(
+        [_tool_turn(ToolCall(id="x", name="swarm_start", arguments="{}")), _final("ok")]
+    )
+    await _agent(tmp_path, session, llm, max_subagent_depth=0).run(session, "只规划")
+    assert session.swarm is None
+    assert all(t["function"]["name"] != "swarm_start" for t in llm.requests[0]["tools"])
+    assert "不能启动蜂群" in llm.requests[1]["messages"][-1]["content"]
+
+
+async def test_explicit_swarm_cleanup_on_cancel(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    llm = ScriptedLLM(["HANG", _final("ok")])
+    agent = _agent(tmp_path, session, llm)
+    running = asyncio.create_task(agent.run_swarm(session, "检查", max_workers=4))
+    async with asyncio.timeout(3):
+        while not llm.requests:
+            await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert session.swarm is not None and session.swarm.board.closed
+    assert session.swarm.max_workers == 4
+    await agent.run(session, "继续")
+    assert any(t["function"]["name"] == "swarm_start" for t in llm.requests[-1]["tools"])
+
+
 async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     tmp_path: Path,
 ) -> None:
@@ -178,7 +265,7 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
 
     # 父请求带 subagent 工具与说明；子请求不带（默认深度上限 1）也不带说明
     parent_tools = [t["function"]["name"] for t in llm.requests[0]["tools"]]
-    assert parent_tools[-1] == SUBAGENT_TOOL_NAME
+    assert parent_tools[-2:] == [SUBAGENT_TOOL_NAME, "swarm_start"]
     parent_prompt = llm.requests[0]["messages"][0]["content"]
     assert SUBAGENT_SYSTEM_NOTE in parent_prompt
     assert "decide autonomously" in parent_prompt
@@ -187,6 +274,7 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     assert "<=3 files" not in parent_prompt
     child_tools = [t["function"]["name"] for t in llm.requests[1]["tools"]]
     assert SUBAGENT_TOOL_NAME not in child_tools
+    assert "swarm_start" not in child_tools
     assert SUBAGENT_SYSTEM_NOTE not in llm.requests[1]["messages"][0]["content"]
 
     # 子会话独立文件与元信息
@@ -256,6 +344,7 @@ async def test_child_cannot_delegate_deeper(tmp_path: Path) -> None:
     # 子代理的第二次请求也没有被 advertise subagent 工具
     child_tools = [t["function"]["name"] for t in llm.requests[2]["tools"]]
     assert SUBAGENT_TOOL_NAME not in child_tools
+    assert "swarm_start" not in child_tools
 
 
 async def test_parallel_subagents_and_active_limit(tmp_path: Path) -> None:

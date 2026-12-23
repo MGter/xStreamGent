@@ -20,7 +20,8 @@ from __future__ import annotations
 import ast
 import math
 import operator
-from collections.abc import Callable
+import statistics
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
 from fractions import Fraction
 from typing import Any
@@ -36,6 +37,8 @@ MAX_SHIFT = 100_000
 MAX_FACTORIAL = 5000
 MAX_RESULT_CHARS = 5000
 MAX_NODES = 500
+MAX_ITEMS = 10_000
+_EXAMPLES = "示例：mean([1,2,3])、sorted([3,1,2])[:2]、date(2026,1,1) + weeks(1)"
 
 
 class CalculateArgs(BaseModel):
@@ -44,6 +47,7 @@ class CalculateArgs(BaseModel):
     expression: str = Field(
         description=(
             "Python 风格表达式，例如 '2**64 - 1'、'(0x1F << 4) | 3'、'sqrt(2) * pi'、"
+            "'stats(range(10))'、'percentile([1,2,3],95)'、'datetime(2026,1,1) + seconds(30)'、"
             "'comb(52, 5)'、'date(\"2026-12-31\") - today()'、'now() + hours(36)'、"
             "'pts_to_seconds(183003, \"1/90000\")'、'timecode(\"00:10:00;00\", 29.97)'"
         )
@@ -54,14 +58,18 @@ class CalculateArgs(BaseModel):
     )
 
 
-def _to_date(text: str) -> date:
+def _to_date(text: Any, *parts: int) -> date:
+    if parts or not isinstance(text, str):
+        return date(text, *parts)
     try:
         return date.fromisoformat(text.strip())
     except ValueError as exc:
         raise ToolError(f"日期格式不对：{text!r}，请用 YYYY-MM-DD") from exc
 
 
-def _to_datetime(text: str) -> datetime:
+def _to_datetime(text: Any, *parts: Any) -> datetime:
+    if parts or not isinstance(text, str):
+        return datetime(text, *parts)
     try:
         return datetime.fromisoformat(text.strip())
     except ValueError as exc:
@@ -251,19 +259,147 @@ def _duration(size_bytes: Any, bitrate_bps: Any) -> Fraction:
     return _exact_number(size_bytes, "size_bytes") * 8 / rate
 
 
+def _limit(size: int) -> None:
+    if size > MAX_ITEMS:
+        raise ToolError(f"序列过长（上限 {MAX_ITEMS}）")
+
+
+def _sequence_size(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value)
+    size = len(value)
+    for item in value:
+        if isinstance(item, list | tuple | str):
+            size += _sequence_size(item)
+            _limit(size)
+    return size
+
+
+def _sorted(values: Any) -> list[Any]:
+    _limit(len(values))
+    return sorted(values)
+
+
+def _range(*args: int) -> list[int]:
+    values = range(*args)
+    _limit(len(values))
+    return list(values)
+
+
+def _zip(*values: Any) -> list[tuple[Any, ...]]:
+    _limit(min(map(len, values), default=0) * len(values))
+    return list(zip(*values, strict=False))
+
+
+def _sum(values: Any, start: Any = 0) -> Any:
+    if isinstance(start, list | tuple):
+        _limit(len(start) + sum(len(item) for item in values))
+    return sum(values, start)
+
+
+def _numbers(values: Iterable[Any]) -> list[Any]:
+    data = []
+    for x in values:
+        if (
+            isinstance(x, bool)
+            or not isinstance(x, int | float | Fraction)
+            or (isinstance(x, float) and not math.isfinite(x))
+        ):
+            raise ToolError("统计只接受有限实数")
+        data.append(x)
+    if not data:
+        raise ToolError("统计序列不能为空")
+    return data
+
+
+def _interpolate(data: list[Any], p: Any) -> Any:
+    if not 0 <= p <= 100:
+        raise ToolError("百分位 p 必须在 0 到 100 之间")
+    if isinstance(data[0], Fraction):
+        p = Fraction(str(p))
+    pos = (len(data) - 1) * p / 100
+    i = math.floor(pos)
+    if pos == i:
+        return data[i]
+    return data[i] + (data[i + 1] - data[i]) * (pos - i)
+
+
+def percentile(values: Iterable[Any], p: Any) -> Any:
+    """按排序后位置 (n-1)*p/100 线性插值，p 取 0 到 100。"""
+    return _interpolate(sorted(_numbers(values)), _numbers([p])[0])
+
+
+def _quantiles(values: Iterable[Any], n: int = 4) -> list[Any]:
+    if not isinstance(n, int) or n < 1:
+        raise ToolError("quantiles 的分组数必须为正整数")
+    _limit(n)
+    data = sorted(_numbers(values))
+    step = Fraction(100, n) if isinstance(data[0], Fraction) else 100 / n
+    return [_interpolate(data, step * i) for i in range(1, n)]
+
+
+def stats(values: Iterable[Any]) -> dict[str, Any]:
+    """返回描述统计，单个样本的样本标准差和方差为空。"""
+    data = sorted(_numbers(values))
+    return {
+        "count": len(data),
+        "sum": sum(data),
+        "min": data[0],
+        "max": data[-1],
+        "mean": statistics.mean(data),
+        "median": statistics.median(data),
+        "stdev": statistics.stdev(data) if len(data) > 1 else None,
+        "pstdev": statistics.pstdev(data),
+        "variance": statistics.variance(data) if len(data) > 1 else None,
+        "p25": _interpolate(data, 25),
+        "p50": statistics.median(data),
+        "p75": _interpolate(data, 75),
+        "p90": _interpolate(data, 90),
+        "p95": _interpolate(data, 95),
+        "p99": _interpolate(data, 99),
+    }
+
+
+def _interval(unit: str, value: Any) -> timedelta:
+    if isinstance(value, Fraction):
+        return timedelta(
+            microseconds=round(value * (timedelta(**{unit: 1}) // timedelta(microseconds=1)))
+        )
+    return timedelta(**{unit: value})
+
+
+_STATISTICS: dict[str, Callable[..., Any]] = {
+    "mean": statistics.mean,
+    "median": statistics.median,
+    "stdev": statistics.stdev,
+    "pstdev": statistics.pstdev,
+    "variance": statistics.variance,
+    "stats": stats,
+    "percentile": percentile,
+    "quantiles": _quantiles,
+}
+
+
 FUNCTIONS: dict[str, Callable[..., Any]] = {
+    **_STATISTICS,
+    "len": len,
+    "sorted": _sorted,
+    "range": _range,
+    "zip": _zip,
+    "count": operator.countOf,
+    "unique": lambda values: list(dict.fromkeys(values)),
     "abs": abs,
     "round": _round,
     "min": min,
     "max": max,
-    "sum": sum,
+    "sum": _sum,
     "int": int,
     "float": float,
     "hex": hex,
     "bin": bin,
     "oct": oct,
     "divmod": divmod,
-    "pow": pow,
+    "pow": lambda base, exp, mod=None: _pow(base, exp) if mod is None else pow(base, exp, mod),
     "sqrt": math.sqrt,
     "isqrt": math.isqrt,
     "cbrt": lambda x: math.copysign(abs(x) ** (1 / 3), x),
@@ -297,11 +433,11 @@ FUNCTIONS: dict[str, Callable[..., Any]] = {
     "datetime": _to_datetime,
     "today": date.today,
     "now": lambda: datetime.now().replace(microsecond=0),
-    "days": lambda n: timedelta(days=n),
-    "hours": lambda n: timedelta(hours=n),
-    "minutes": lambda n: timedelta(minutes=n),
-    "seconds": lambda n: timedelta(seconds=n),
-    "weeks": lambda n: timedelta(weeks=n),
+    "days": lambda n: _interval("days", n),
+    "hours": lambda n: _interval("hours", n),
+    "minutes": lambda n: _interval("minutes", n),
+    "seconds": lambda n: _interval("seconds", n),
+    "weeks": lambda n: _interval("weeks", n),
     "pts_to_seconds": _pts_to_seconds,
     "seconds_to_pts": _seconds_to_pts,
     "rescale": _rescale,
@@ -323,12 +459,14 @@ CONSTANTS: dict[str, Any] = {
 
 
 def _pow(base: Any, exponent: Any) -> Any:
+    if isinstance(exponent, Fraction) and exponent.denominator == 1:
+        exponent = exponent.numerator
     if isinstance(base, int | Fraction) and isinstance(exponent, int):
         if abs(exponent) > MAX_POW_EXPONENT:
             raise ToolError(f"指数过大（上限 {MAX_POW_EXPONENT}）")
-        size = abs(base.numerator if isinstance(base, Fraction) else base).bit_length()
+        size = max(base.numerator.bit_length(), base.denominator.bit_length())
         if size * abs(exponent) > MAX_POW_RESULT_BITS:
-            raise ToolError("结果过大（超过 100 万位二进制），请换一种算法或用 run_command 跑脚本")
+            raise ToolError("结果过大（超过 100 万位二进制），请减小底数或指数")
     return operator.pow(base, exponent)
 
 
@@ -409,7 +547,21 @@ class _Evaluator:
             op = self.binary.get(type(node.op))
             if op is None:
                 raise ToolError(f"不支持的运算符：{type(node.op).__name__}")
-            return op(self.eval(node.left), self.eval(node.right))
+            left, right = self.eval(node.left), self.eval(node.right)
+            sequence = (list, tuple, str)
+            if isinstance(node.op, ast.Mult):
+                seq, times = (left, right) if isinstance(left, sequence) else (right, left)
+                if isinstance(seq, sequence) and isinstance(times, int):
+                    _limit(_sequence_size(seq) * times)
+            if (
+                isinstance(node.op, ast.Add)
+                and isinstance(left, sequence)
+                and isinstance(right, sequence)
+            ):
+                _limit(len(left) + len(right))
+            if isinstance(node.op, ast.Mod) and isinstance(left, str):
+                raise ToolError("不支持字符串格式化")
+            return op(left, right)
         if isinstance(node, ast.UnaryOp):
             return _UNARY[type(node.op)](self.eval(node.operand))
         if isinstance(node, ast.BoolOp):
@@ -432,6 +584,16 @@ class _Evaluator:
             return self.eval(node.body) if self.eval(node.test) else self.eval(node.orelse)
         if isinstance(node, ast.Tuple | ast.List):
             return [self.eval(item) for item in node.elts]
+        if isinstance(node, ast.Subscript):
+            seq = self.eval(node.value)
+            if not isinstance(seq, list | tuple | str):
+                raise ToolError("只能对列表、元组或字符串取下标或切片")
+            index = node.slice
+            if isinstance(index, ast.Slice):
+                parts = (index.lower, index.upper, index.step)
+                bounds = [self.eval(x) if x is not None else None for x in parts]
+                return seq[slice(*bounds)]
+            return seq[self.eval(index)]
         if isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Name) or node.func.id not in FUNCTIONS:
                 name = node.func.id if isinstance(node.func, ast.Name) else "该调用"
@@ -439,7 +601,15 @@ class _Evaluator:
             if node.keywords:
                 raise ToolError("函数不支持关键字参数")
             args = [self.eval(arg) for arg in node.args]
-            return FUNCTIONS[node.func.id](*args)
+            name = node.func.id
+            if name in _STATISTICS and args:
+                data = _numbers(args[0])
+                if self.exact:
+                    data = [Fraction(x) if isinstance(x, int) else x for x in data]
+                args[0] = data
+                if name not in {"quantiles", "percentile"} and len(args) != 1:
+                    raise ToolError(f"{name} 只接受一个数值序列")
+            return FUNCTIONS[name](*args)
         raise ToolError(f"不支持的语法：{type(node).__name__}")
 
 
@@ -479,13 +649,30 @@ def format_result(value: Any) -> str:
         return f"{value.isoformat(sep=' ')}（星期{'一二三四五六日'[value.weekday()]}）"
     if isinstance(value, date):
         return f"{value.isoformat()}（星期{'一二三四五六日'[value.weekday()]}）"
-    if isinstance(value, list):
-        return "[" + ", ".join(format_result(v).split("  (hex")[0] for v in value) + "]"
+    if isinstance(value, list | tuple | dict):
+        start, end = ("{", "}") if isinstance(value, dict) else ("[", "]")
+        text = start
+        for key, item in value.items() if isinstance(value, dict) else enumerate(value):
+            if len(text) > 1:
+                text += ", "
+            if isinstance(value, dict):
+                text += f"{key}: "
+            text += format_result(item).split("  (hex")[0]
+            if len(text) >= MAX_RESULT_CHARS - 1:
+                return text[: MAX_RESULT_CHARS - 2] + "…" + end
+        return text + end
     text = str(value)
     return text if len(text) <= MAX_RESULT_CHARS else text[:MAX_RESULT_CHARS] + "…"
 
 
 def evaluate(expression: str, *, exact: bool = False) -> Any:
+    try:
+        return _evaluate(expression, exact=exact)
+    except ToolError as exc:
+        raise ToolError(f"{exc}。{_EXAMPLES}") from exc
+
+
+def _evaluate(expression: str, *, exact: bool) -> Any:
     """解析并求值；任何问题都抛 ToolError。"""
     source = expression.strip()
     if not source:
@@ -497,14 +684,14 @@ def evaluate(expression: str, *, exact: bool = False) -> Any:
     except SyntaxError as exc:
         raise ToolError(f"表达式语法错误：{exc.msg}") from exc
     if sum(1 for _ in ast.walk(tree)) > MAX_NODES:
-        raise ToolError("表达式太复杂；复杂计算请写 Python 脚本用 run_command 执行")
+        raise ToolError("表达式太复杂，请拆成多个较短的表达式")
     try:
         return _Evaluator(source, exact).eval(tree)
     except ToolError:
         raise
     except ZeroDivisionError as exc:
         raise ToolError("除数为零") from exc
-    except (ArithmeticError, ValueError, TypeError) as exc:
+    except (ArithmeticError, ValueError, TypeError, IndexError) as exc:
         raise ToolError(f"计算失败：{exc}") from exc
 
 
@@ -520,7 +707,10 @@ def register_calc_tool(registry: ToolRegistry) -> None:
             description=(
                 "确定性计算器（Python 语义，不执行任意代码）：整数任意精度、浮点、按位运算/移位"
                 "（整数结果附 hex/bin）、math 函数（sqrt/log/sin/comb/gcd/factorial…）、"
-                "日期时间（date/datetime/today()/now()/days()/hours()，可相减求间隔）、"
+                "序列 len/sorted/下标/切片/count(values,x)/unique/zip/range（最多 10000 项），"
+                "mean/median/stdev/pstdev/variance/percentile(values,p)（0–100 线性插值）/"
+                "quantiles(values,n)/stats，日期时间（date/datetime 支持 ISO 字符串或位置参数，"
+                "today()/now()/days()/hours()/seconds()/minutes()/weeks()，可相减求间隔）、"
                 "音视频时间戳（pts_to_seconds(pts, '1/90000') 精确秒数；seconds_to_pts(s, tb)；"
                 "rescale(v, from_tb, to_tb) 等价 av_rescale_q，最近取整、半数远离零；"
                 "timecode('01:02:03:04', 25) → 秒，'HH:MM:SS;FF' 为丢帧，29.97/59.94 按 "

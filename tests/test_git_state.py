@@ -99,3 +99,17 @@ def test_worktree_lifecycle(repo: Path) -> None:
     assert "from worker" in patch and "dirty" not in patch
     git_state.remove_worktree(wt, delete_branch=True)
     assert not wt.path.exists()
+
+
+def test_worktree_copies_worktreeinclude_files(repo: Path) -> None:
+    (repo / ".gitignore").write_text(".env\nsecrets/\nignored.log\n", encoding="utf-8")
+    (repo / ".worktreeinclude").write_text("# 复制本地配置\n.env\nsecrets/\n", encoding="utf-8")
+    (repo / ".env").write_text("KEY=1\n", encoding="utf-8")
+    (repo / "secrets").mkdir()
+    (repo / "secrets" / "token.txt").write_text("t\n", encoding="utf-8")
+    (repo / "ignored.log").write_text("log\n", encoding="utf-8")
+    wt = git_state.create_worktree(repo, "with-includes")
+    assert (wt.path / ".env").read_text(encoding="utf-8") == "KEY=1\n"
+    assert (wt.path / "secrets" / "token.txt").read_text(encoding="utf-8") == "t\n"
+    assert not (wt.path / "ignored.log").exists()  # 不在 include 列表里的忽略文件不复制
+    git_state.remove_worktree(wt, delete_branch=True)

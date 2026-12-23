@@ -24,6 +24,7 @@ from xsgent.agent.background import JOBS
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
 from xsgent.agent.instruction_cleaning import InstructionCleaning, cached_replacements
 from xsgent.agent.loop import compose_system_prompt
+from xsgent.agent.orchestration import STRATEGY_GUIDE
 from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.session import (
     Session,
@@ -32,7 +33,7 @@ from xsgent.agent.session import (
     SessionSummary,
     fork_session,
 )
-from xsgent.agent.subagent import subagent_tool_schema
+from xsgent.agent.subagent import delegation_schemas
 from xsgent.agent.todo import todo_tool_schema
 from xsgent.app import downloads
 from xsgent.app import providers as provider_service
@@ -544,7 +545,7 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
     schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
     if can_delegate:
-        schemas.append(subagent_tool_schema())
+        schemas.extend(delegation_schemas(session.depth))
     prompt_tokens = estimate_tokens(prompt)
     tools_tokens = estimate_tokens(json.dumps(schemas, ensure_ascii=False))
     history_tokens = estimate_messages_tokens(session.messages)
@@ -945,6 +946,7 @@ def _prompt_plan(argument: str, root: Path) -> str:
         "**严格规则**：本回合禁止修改任何文件，也不要提前开始实施；先用只读工具"
         "（grep / glob / outline / read_symbol / find_symbol / read_file）充分摸清受影响模块、"
         "关键接口与现有测试，再输出结构化执行方案：\n"
+        f"{STRATEGY_GUIDE}\n"
         "1. **是否需要拆分**：权衡并行收益、专家需求、独立验证价值与协调成本，"
         "说明选择直接执行或委派的理由。需要拆分时按依赖关系安排有序波次"
         "（Wave 1 → Wave 2 …）。\n"
@@ -954,7 +956,7 @@ def _prompt_plan(argument: str, root: Path) -> str:
         "核心设计用 `high`）以及独立验证命令。\n"
         "3. **整体验收**：列出测试、lint、类型检查命令。若委派，说明如何审阅并合入改动。\n"
         "4. 输出方案后等待用户确认。确认后按方案直接执行，或按依赖分批调用 "
-        "`subagent`，并行处理独立任务，最后统一验证并汇总。"
+        "`subagent`，需要持续调度时使用 `swarm_start`，最后统一验证并汇总。"
     )
 
 

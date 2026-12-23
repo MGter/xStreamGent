@@ -10,13 +10,16 @@ index 把检查点里的文件写回工作区，删除检查点之后新增的�
 非 git 目录用 xsgent 主目录下的影子仓库（``GIT_DIR`` 指向影子仓库，工作树是工作区），
 同一套逻辑；文件太多（> MAX_SHADOW_FILES）时不做检查点。
 
-worktree：可写的并行子代理在 ``<仓库>/.xsgent/worktrees/<label>`` 里工作，分支
-``xsgent/<label>`` 以当前工作区快照为起点（包含未提交的改动），完成后把子代理的改动提交到
-该分支，父代理审阅 diff 后用 ``git diff <base> <branch> | git apply`` 应用回来。
+worktree：可写的并行子代理与 ``--worktree`` 会话在 ``<仓库>/.xsgent/worktrees/<label>``
+里工作，分支 ``xsgent/<label>`` 以当前工作区快照为起点（包含未提交的改动）。子代理完成后
+把改动提交到该分支，父代理审阅 diff 后用 ``git diff <base> <branch> | git apply`` 应用回来。
+仓库根目录的 ``.worktreeinclude``（.gitignore 风格）列出要一并复制进新 worktree 的忽略文件
+（例如 ``.env``）。
 """
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import os
 import re
@@ -32,6 +35,7 @@ GIT_TIMEOUT = 60
 MAX_SHADOW_FILES = 5000
 CHECKPOINT_REF_PREFIX = "refs/xsgent/checkpoints"
 WORKTREE_DIR = ".xsgent/worktrees"
+WORKTREE_INCLUDE = ".worktreeinclude"
 _SHADOW_EXCLUDES = (
     ".git/",
     "node_modules/",
@@ -279,8 +283,52 @@ class Worktree:
     repo_root: Path
 
 
+def _include_matches(path: str, pattern: str) -> bool:
+    """仓库相对路径是否匹配 .worktreeinclude 里的一行（支持通配符与目录前缀）。"""
+    anchored = pattern.startswith("/")
+    pattern = pattern.lstrip("/")
+    if pattern.endswith("/"):
+        pattern += "**"
+    candidate = path if anchored or "/" in pattern else path.rsplit("/", 1)[-1]
+    if fnmatch.fnmatchcase(candidate, pattern):
+        return True
+    return not anchored and fnmatch.fnmatchcase(path, pattern)
+
+
+def copy_worktree_includes(worktree: Worktree) -> list[str]:
+    """按仓库根目录的 .worktreeinclude 把被忽略的文件复制进 worktree，返回复制的路径。"""
+    repo = Repo(worktree.repo_root)
+    try:
+        lines = (repo.root / WORKTREE_INCLUDE).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    patterns = [
+        line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not patterns:
+        return []
+    listed = repo.run("ls-files", "--others", "--ignored", "--exclude-standard", "-z")
+    copied: list[str] = []
+    for relative in listed.split("\0"):
+        if not relative or relative.startswith((".git/", ".xsgent/")):
+            continue
+        if not any(_include_matches(relative, pattern) for pattern in patterns):
+            continue
+        source = repo.root / relative
+        if not source.is_file():
+            continue
+        target = worktree.path / relative
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        except OSError:
+            continue
+        copied.append(relative)
+    return copied
+
+
 def create_worktree(root: Path, label: str) -> Worktree:
-    """为可写子代理建 worktree：以当前工作区快照（含未提交改动）为起点。"""
+    """建 worktree（子代理或 --worktree 会话）：以当前工作区快照（含未提交改动）为起点。"""
     repo = open_repo(root, allow_shadow=False)
     if repo is None:
         raise GitStateError("工作区不是 git 仓库，不能用 worktree 隔离")
@@ -292,8 +340,10 @@ def create_worktree(root: Path, label: str) -> Worktree:
     if path.exists():
         raise GitStateError(f"worktree 已存在：{path}")
     repo.run("worktree", "add", "-q", "-b", branch, str(path), base)
-    # 子代理在 worktree 里看到的相对位置与父代理一致
-    return Worktree(path=path, branch=branch, base=base, repo_root=repo.root)
+    worktree = Worktree(path=path, branch=branch, base=base, repo_root=repo.root)
+    copy_worktree_includes(worktree)
+    # 子代理/会话在 worktree 里看到的相对位置与父工作区一致
+    return worktree
 
 
 def finish_worktree(worktree: Worktree, message: str) -> str:

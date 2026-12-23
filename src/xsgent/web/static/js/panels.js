@@ -71,7 +71,9 @@ function sessionRow(row) {
     { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
     { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
   ]));
-  const archiveButton = h("button", { type: "button", onclick: archive }, row.archived ? "恢复" : "归档");
+  const archiveButton = row.archived
+    ? iconButton("unarchive", "恢复", archive)
+    : iconButton("archive", "归档", archive);
   const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";
   return h("div.row" + where, {},
     h("button.main", { type: "button", title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`, onclick: () => hooks.openSession(row.id) },

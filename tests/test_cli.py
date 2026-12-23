@@ -121,6 +121,52 @@ def test_streams_answer_to_stdout(monkeypatch: Any, tmp_path: Path) -> None:
     assert fake.requests[0][-1] == {"role": "user", "content": "用一句话 介绍 TCP"}
 
 
+def test_run_worktree_uses_separate_branch(monkeypatch: Any, tmp_path: Path) -> None:
+    """-w/--worktree 新建独立分支与 worktree，会话工作目录落在 worktree 里。"""
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("需要 git")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@t",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t",
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "HOME": str(tmp_path),
+    }
+    for args in (["init", "-q", "-b", "main"],):
+        subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "init"], cwd=repo, env=env, check=True, capture_output=True
+    )
+    (repo / "a.txt").write_text("dirty\n", encoding="utf-8")
+
+    fake = FakeLLM([_final("好")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    result = CliRunner().invoke(cli.main, ["run", "-w", "demo", "--cwd", str(repo), "hi"])
+    assert result.exit_code == 0, result.output
+    worktree = repo / ".xsgent" / "worktrees" / "demo"
+    assert (worktree / "a.txt").read_text(encoding="utf-8") == "dirty\n"
+    assert "xsgent/demo" in result.output
+    branches = subprocess.run(
+        ["git", "branch", "--list", "xsgent/demo"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "xsgent/demo" in branches
+    session_path = tmp_path / "xsgent-home" / "sessions" / f"{_session_id(result.output)}.jsonl"
+    assert str(worktree) in session_path.read_text(encoding="utf-8")
+
+
 def test_first_turn_generates_session_title(monkeypatch: Any, tmp_path: Path) -> None:
     """第一次成功回合后生成标题并写入会话日志。"""
     fake = FakeLLM([_final("你好")])

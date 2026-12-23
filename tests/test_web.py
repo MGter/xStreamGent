@@ -679,6 +679,7 @@ async def test_settings_round_trip_and_validation(site: Site) -> None:
     async with site.browser() as browser:
         await browser.call("session.open", session="")
         data = await browser.call("settings.get")
+        assert data["suggestCount"] == 3  # 默认只生成 3 条下一问建议
         data["disabledSkills"] = []
         assert {"name": "gdb", "source": "内置"}.items() <= next(
             item for item in data["skillChoices"] if item["name"] == "gdb"
@@ -686,15 +687,20 @@ async def test_settings_round_trip_and_validation(site: Site) -> None:
         broken = {**data, "model": "other", "keys": {**data["keys"], "panel.git": "x"}}
         assert "error" in await browser.reply("settings.save", **broken)
         assert site.hub.settings.model == "test-model"
+        bad_count = {**data, "model": "other", "suggestCount": 9}
+        assert "error" in await browser.reply("settings.save", **bad_count)
+        assert site.hub.settings.suggest_count == 3
         good = {
             **data,
             "model": "other",
             "soul": "简洁",
+            "suggestCount": 4,
             "keys": {**data["keys"], "panel.git": "f9"},
         }
         await browser.call("settings.save", **good)
         saved = await browser.call("settings.get")
         assert (saved["model"], saved["soul"].strip()) == ("other", "简洁")
+        assert saved["suggestCount"] == 4
         assert saved["keys"]["panel.git"] == "f9"
 
 
@@ -857,7 +863,11 @@ async def test_provider_models_uses_unsaved_form_values(
             "providers.models",
             provider={"id": "default", "api": "gemini", "baseUrl": "https://g.test/v1/"},
         )
-        assert (seen[1].id, seen[1].api, seen[1].base_url) == ("default", "gemini", "https://g.test/v1")
+        assert (seen[1].id, seen[1].api, seen[1].base_url) == (
+            "default",
+            "gemini",
+            "https://g.test/v1",
+        )
 
         bad = await browser.reply("providers.models", provider={"id": "Bad Id"})
         assert "不合法" in bad["error"]

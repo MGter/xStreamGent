@@ -10,14 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from xsgent.agent.output_filter import redact
+from xsgent.agent.result_tools import save_spill, spill_notice
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry, truncate_output
 from xsgent.config import WebSearchConfig
 
@@ -32,6 +36,12 @@ class WebSearchArgs(BaseModel):
     """联网搜索网页，返回标题、链接与摘要。"""
 
     query: str = Field(min_length=1, max_length=500, description="搜索关键词或问题")
+    topic: str | None = Field(
+        None, max_length=200, description="同一研究主题换关键词时沿用相同主题名，默认使用查询词"
+    )
+    continue_reason: str | None = Field(
+        None, max_length=500, description="达到软预算后说明还缺什么证据、为何继续搜索"
+    )
     max_results: int | None = Field(
         default=None,
         ge=1,
@@ -172,9 +182,9 @@ def _search_tavily(config: WebSearchConfig, query: str, limit: int) -> list[Sear
         timeout=config.timeout_seconds,
     )
     data = _decode(status, body)
-    return _as_hits(
-        data.get("results"), title_key="title", url_key="url", snippet_key="content"
-    )[:limit]
+    return _as_hits(data.get("results"), title_key="title", url_key="url", snippet_key="content")[
+        :limit
+    ]
 
 
 def _search_brave(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
@@ -201,9 +211,9 @@ def _search_serper(config: WebSearchConfig, query: str, limit: int) -> list[Sear
         timeout=config.timeout_seconds,
     )
     data = _decode(status, body)
-    return _as_hits(
-        data.get("organic"), title_key="title", url_key="link", snippet_key="snippet"
-    )[:limit]
+    return _as_hits(data.get("organic"), title_key="title", url_key="link", snippet_key="snippet")[
+        :limit
+    ]
 
 
 def _search_searxng(config: WebSearchConfig, query: str, limit: int) -> list[SearchHit]:
@@ -213,9 +223,9 @@ def _search_searxng(config: WebSearchConfig, query: str, limit: int) -> list[Sea
         timeout=config.timeout_seconds,
     )
     data = _decode(status, body)
-    return _as_hits(
-        data.get("results"), title_key="title", url_key="url", snippet_key="content"
-    )[:limit]
+    return _as_hits(data.get("results"), title_key="title", url_key="url", snippet_key="content")[
+        :limit
+    ]
 
 
 _SEARCHERS = {
@@ -227,8 +237,7 @@ _SEARCHERS = {
 }
 
 
-def search_web(config: WebSearchConfig, query: str, *, max_results: int | None = None) -> str:
-    """执行一次网页搜索并格式化为给模型读的文本；同步函数，调用方放线程里跑。"""
+def _fetch(config: WebSearchConfig, query: str, max_results: int | None) -> list[SearchHit]:
     cleaned = query.strip()
     if not cleaned:
         raise ToolError("网页搜索的 query 不能为空")
@@ -236,17 +245,103 @@ def search_web(config: WebSearchConfig, query: str, *, max_results: int | None =
     searcher = _SEARCHERS.get(config.provider)
     if searcher is None:
         raise ToolError(f"不支持的网页搜索提供方：{config.provider}")
-    hits = searcher(config, cleaned, limit)
+    return searcher(config, cleaned, limit)
+
+
+def _format_hits(
+    config: WebSearchConfig,
+    cleaned: str,
+    hits: list[SearchHit],
+    *,
+    full: bool = False,
+    detail_limit: int | None = None,
+) -> str:
     if not hits:
         return f"没有找到与「{cleaned}」相关的网页结果。"
     lines = [f"网页搜索：{cleaned}（{config.provider}，共 {len(hits)} 条）"]
     for index, hit in enumerate(hits, start=1):
+        if detail_limit is not None and index == detail_limit + 1:
+            lines.append("其余新增来源（摘要见原文）")
         lines.append(f"{index}. {hit.title or hit.url}")
         lines.append(f"   {hit.url}")
-        if hit.snippet:
-            snippet = " ".join(hit.snippet.split())[:MAX_SNIPPET_CHARS]
+        if hit.snippet and (detail_limit is None or index <= detail_limit):
+            snippet = hit.snippet if full else " ".join(hit.snippet.split())[:MAX_SNIPPET_CHARS]
             lines.append(f"   {snippet}")
-    return truncate_output("\n".join(lines))
+    return "\n".join(lines)
+
+
+def search_web(config: WebSearchConfig, query: str, *, max_results: int | None = None) -> str:
+    """同步调用保留原来的无状态输出。"""
+    return truncate_output(_format_hits(config, query.strip(), _fetch(config, query, max_results)))
+
+
+def _threshold(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(f"XSGENT_WEB_SEARCH_{name}", str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _url_key(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return url.strip()
+    if not parts.hostname:
+        return url.strip()
+    host = parts.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None and port != {"http": 80, "https": 443}.get(parts.scheme):
+        host += f":{port}"
+    query = "&".join(
+        item
+        for item in parts.query.split("&")
+        if not item.lower().startswith(("utm_", "gclid=", "fbclid="))
+    )
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path.rstrip("/"), query, ""))
+
+
+@dataclass
+class _SessionSearch:
+    seen: set[str] = field(default_factory=set)
+    streaks: dict[str, int] = field(default_factory=dict)
+    calls: int = 0
+
+    def record(self, args: WebSearchArgs, hits: list[SearchHit]) -> tuple[list[SearchHit], str]:
+        fresh = []
+        for hit in hits:
+            key = _url_key(hit.url)
+            if key not in self.seen:
+                self.seen.add(key)
+                fresh.append(hit)
+        self.calls += 1
+        topic = " ".join(((args.topic or "").strip() or args.query).casefold().split())
+        low = len(fresh) < _threshold("MIN_NEW_URLS", 1)
+        streak = self.streaks.get(topic, 0) + 1 if low else 0
+        self.streaks[topic] = streak
+        notes = [
+            f"本会话第 {self.calls} 次搜索，新增 {len(fresh)} 条，"
+            f"重复 {len(hits) - len(fresh)} 条，累计 {len(self.seen)} 个唯一 URL。"
+        ]
+        if streak >= _threshold("LOW_YIELD_STREAK", 3):
+            notes.append(
+                f"主题「{topic}」连续 {streak} 次低收益，建议收敛，基于现有证据作答或更换信息源。"
+            )
+        if self.calls % _threshold("SUMMARY_INTERVAL", 10) == 0:
+            notes.append("请做阶段总结，列出已确认事实、来源和剩余疑点。")
+        if self.calls >= _threshold("REASON_AFTER", 20):
+            notes.append(
+                "已达软预算，"
+                + (
+                    "本次已提供继续理由。"
+                    if (args.continue_reason or "").strip()
+                    else "如需继续，请在 continue_reason 中说明继续理由。"
+                )
+            )
+        return fresh, "\n".join(notes)
 
 
 def register_web_search_tool(registry: ToolRegistry, config: WebSearchConfig | None) -> None:
@@ -254,18 +349,40 @@ def register_web_search_tool(registry: ToolRegistry, config: WebSearchConfig | N
     if config is None or registry.get("web_search") is not None:
         return
 
-    async def handler(args: WebSearchArgs, context: ToolContext) -> str:
-        del context
-        return await asyncio.to_thread(
-            search_web, config, args.query, max_results=args.max_results
+    sessions: dict[object, _SessionSearch] = {}
+    lock = threading.Lock()
+
+    def run(args: WebSearchArgs, context: ToolContext) -> str:
+        hits = _fetch(config, args.query, args.max_results)
+        query = args.query.strip()
+        raw = redact(_format_hits(config, query, hits, full=True))
+        limit = _threshold("DETAIL_LIMIT", 3)
+        try:
+            notice = spill_notice(save_spill(context, raw), len(raw.splitlines()))
+        except OSError:
+            notice = "原文留底失败。"
+            limit = len(hits)
+        # 网络与磁盘操作不持锁。按完成顺序原子更新去重集合与预算。
+        key = context.spill_dir or context.files or context.root
+        with lock:
+            state = sessions.setdefault(key, _SessionSearch())
+            fresh, summary = state.record(args, hits)
+        details = (
+            _format_hits(config, query, fresh, detail_limit=limit)
+            if fresh or not hits
+            else "本次结果均已出现。"
         )
+        return truncate_output(f"{summary}\n{notice}\n新增结果\n{details}")
+
+    async def handler(args: WebSearchArgs, context: ToolContext) -> str:
+        return await asyncio.to_thread(run, args, context)
 
     registry.register(
         Tool(
             name="web_search",
             description=(
                 f"联网搜索网页（提供方：{config.provider}），返回标题、链接与摘要。"
-                "需要最新信息、官方文档或仓库之外的知识时使用；"
+                "需要最新信息、官方文档或仓库之外的知识时使用；同一主题请保持 topic 一致。"
                 "回答里引用来源链接，不要把摘要当成已经验证过的事实。"
             ),
             args_model=WebSearchArgs,

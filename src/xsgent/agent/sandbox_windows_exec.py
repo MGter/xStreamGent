@@ -336,7 +336,7 @@ class _SafeHandles:
 
 
 def _win_error(message: str) -> _SetupError:
-    code = ctypes.get_last_error()
+    code = ctypes.get_last_error()  # pyright: ignore[reportAttributeAccessIssue]
     return _SetupError(f"{message}（Win32 错误 {code}）")
 
 

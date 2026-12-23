@@ -42,6 +42,7 @@ from xsgent.tui.preferences import (
     load_theme,
     load_tui_settings,
 )
+from xsgent.tui.provider_settings import ProvidersEditor
 from xsgent.tui.screens import (
     ApprovalScreen,
     HelpScreen,
@@ -2749,7 +2750,7 @@ def test_copy_inside_tmux_uses_buffer_not_osc52(monkeypatch: Any, tmp_path: Path
 
 async def test_next_question_suggestions(monkeypatch: Any, tmp_path: Path) -> None:
     """回答结束后生成下一问建议：Tab 循环填入、点击填入；设置里关掉后不再生成。"""
-    from textual.widgets import Switch
+    from textual.widgets import Select, Switch
 
     from xsgent.agent import suggest
     from xsgent.tui.widgets import SuggestionBar
@@ -2801,10 +2802,14 @@ async def test_next_question_suggestions(monkeypatch: Any, tmp_path: Path) -> No
         await pilot.pause()
         switch = screen.query_one("#suggest-next", Switch)
         assert switch.value
+        count = screen.query_one("#suggest-count", Select)
+        assert count.value == "3"
+        count.value = "5"
         switch.value = False
         await pilot.press("ctrl+s")
         await pilot.pause()
-        assert not load_tui_settings(_settings()).suggest_next
+        saved = load_tui_settings(_settings())
+        assert not saved.suggest_next and saved.suggest_count == 5
         assert not bar.display
         prompt.value = "again"
         await pilot.press("enter")
@@ -3184,10 +3189,10 @@ async def test_settings_provider_blank_key_keeps_saved_and_config_source_readonl
         await pilot.pause()
         screen = app.screen
         assert isinstance(screen, SettingsScreen)
-        screen.query_one("#providers-editor").reset(app._base_settings)  # pyright: ignore[reportPrivateUsage]
+        screen.query_one("#providers-editor", ProvidersEditor).reset(app._base_settings)  # pyright: ignore[reportPrivateUsage]
         await pilot.pause()
         # merge_providers 把 config.toml 来源排在前面：filed（config）在 0，relay（ui）在 1
-        listing = screen.query_one("#provider-list")
+        listing = screen.query_one("#provider-list", OptionList)
         labels = [str(option.prompt) for option in listing.options]
         listing.highlighted = next(i for i, label in enumerate(labels) if "relay" in label)
         await pilot.pause()

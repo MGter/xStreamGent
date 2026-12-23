@@ -13,8 +13,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import Field, field_validator
 
+from xsgent.agent.orchestration import STRATEGY_GUIDE, TaskSpec, swarm_start_schema
 from xsgent.config import (
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
@@ -39,11 +40,13 @@ SUBAGENT_TOOL_DESCRIPTION = (
     "and give each subagent one independently verifiable outcome."
 )
 # 可委派时追加到系统提示词里的说明
-SUBAGENT_SYSTEM_NOTE = """
+SUBAGENT_SYSTEM_NOTE = (
+    """
 # Autonomous task orchestration
 - Honor user constraints including plan-only and solo requests. In swarm mode follow the swarm
-  instructions. Otherwise decide autonomously whether to use `subagent` within the authorized
-  task. No separate planning command is needed. Preserve all permission and approval rules.
+  instructions and track work on the board. Otherwise decide autonomously whether to work
+  directly, delegate with `subagent`, or call `swarm_start` when available for sustained
+  coordination. No separate planning command is needed. Preserve permission and approval rules.
 - Batch independent read-only tools in one reply to map dependencies, interfaces and risks.
   Reassess after discovery and whenever dependencies change. Work directly on quick or tightly
   coupled tasks. Delegate when parallel progress, specialist knowledge, isolated investigation
@@ -60,6 +63,8 @@ SUBAGENT_SYSTEM_NOTE = """
 - Review results and diffs, apply accepted changes and run integrated checks. On failure, inspect
   the cause, narrow or reassign the task, or finish directly. Report one verified summary.
 """
+    + STRATEGY_GUIDE
+)
 # description 的最大长度（参数校验）
 MAX_SUBAGENT_DESCRIPTION_CHARS = 200
 # prompt 的最大长度，防止一次塞入离谱的大段文本
@@ -68,7 +73,7 @@ MAX_SUBAGENT_PROMPT_CHARS = 32_000
 MAX_SUBAGENT_TIMEOUT_SECONDS = 3600
 
 
-class SubagentArgs(BaseModel):
+class SubagentArgs(TaskSpec):
     """subagent 工具的参数：简短说明 + 完整的子任务指令。"""
 
     description: str = Field(
@@ -93,13 +98,6 @@ class SubagentArgs(BaseModel):
             "省略时继承专家或父会话设置。简单单测或样式改动建议用 low/medium，复杂实现用 high。"
         ),
     )
-    role: str | None = Field(
-        default=None,
-        description=(
-            "可选：常驻专家名（见系统提示词 Experts 段），子代理带上该专家的角色设定、"
-            "默认 skill、工具范围与模型。"
-        ),
-    )
     isolation: Literal["none", "worktree"] | None = Field(
         default=None,
         description=(
@@ -107,21 +105,11 @@ class SubagentArgs(BaseModel):
             "子代理并行改文件；完成后返回 diff 摘要与应用命令。省略时用专家默认值（通常 none）。"
         ),
     )
-    write_scopes: list[str] | None = Field(
-        default=None,
-        description=(
-            "可选：声明该子代理允许修改的文件或目录路径列表（例如 ['src/foo.py', "
-            "'tests/test_foo.py']）。并行委派多个可写子代理时建议显式列出且互不重叠，"
-            "宿主会注入硬边界说明并检测范围重叠。"
-        ),
-    )
     timeout_seconds: int | None = Field(
         default=None,
         ge=1,
         le=MAX_SUBAGENT_TIMEOUT_SECONDS,
-        description=(
-            "可选：本次子代理的超时上限（秒，受全局配置上限约束）；省略时使用默认超时。"
-        ),
+        description=("可选：本次子代理的超时上限（秒，受全局配置上限约束）；省略时使用默认超时。"),
     )
     mcp_servers: list[str] | None = Field(
         default=None,
@@ -143,20 +131,6 @@ class SubagentArgs(BaseModel):
         if normalized is None:
             raise ValueError("reasoning_effort 不能为空")
         return normalized
-
-    @field_validator("write_scopes")
-    @classmethod
-    def _validate_write_scopes(cls, value: list[str] | None) -> list[str] | None:
-        if value is None:
-            return None
-        cleaned: list[str] = []
-        for item in value:
-            scope = item.strip()
-            if not scope:
-                raise ValueError("write_scopes 不能包含空路径")
-            if scope not in cleaned:
-                cleaned.append(scope)
-        return cleaned
 
     @field_validator("mcp_servers")
     @classmethod
@@ -198,6 +172,11 @@ class SubagentArgs(BaseModel):
         if len(cleaned) > MAX_SUBAGENT_PROMPT_CHARS:
             raise ValueError(f"prompt 不能超过 {MAX_SUBAGENT_PROMPT_CHARS} 个字符")
         return cleaned
+
+
+def delegation_schemas(depth: int) -> list[ChatCompletionToolParam]:
+    """主会话可按需启动蜂群，子会话只可继续一次性委派。"""
+    return [subagent_tool_schema(), *([swarm_start_schema()] if depth == 0 else [])]
 
 
 def subagent_tool_schema() -> ChatCompletionToolParam:

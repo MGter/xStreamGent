@@ -52,10 +52,7 @@ from xsgent.agent.sandbox_linux import (  # 沙箱后端探测与展示
     select_sandbox_provider,
 )
 from xsgent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
-from xsgent.agent.subagent import (  # 一次性子代理：/tools 展示与提示
-    SUBAGENT_TOOL_DESCRIPTION,
-    SUBAGENT_TOOL_NAME,
-)
+from xsgent.agent.subagent import delegation_schemas
 from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
 from xsgent.agent.tools import ToolRegistry  # 工具注册表
 from xsgent.app import commands, downloads, zmodem
@@ -873,7 +870,6 @@ def session_stats_text(
 ) -> str:
     """/stats：用量与缓存命中、上下文构成、工具输出量、前缀缓存诊断。"""
     from xsgent.agent.stats import format_stats
-    from xsgent.agent.subagent import subagent_tool_schema
     from xsgent.agent.todo import todo_tool_schema
 
     registry = workspace_registry(
@@ -894,7 +890,7 @@ def session_stats_text(
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
     schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
     if can_delegate:
-        schemas.append(subagent_tool_schema())
+        schemas.extend(delegation_schemas(session.depth))
     from xsgent import model_catalog
 
     model_name = session.model or settings.model
@@ -1619,7 +1615,9 @@ async def _handle_slash_command(
             decision = decide_permission(state, tool_name=tool.name)
             renderer.info(f"  - {tool.name} [{labels[decision]}]：{tool.description}")
         if session.depth < settings.max_subagent_depth:
-            renderer.info(f"  - {SUBAGENT_TOOL_NAME} [允许]：{SUBAGENT_TOOL_DESCRIPTION}")
+            for schema in delegation_schemas(session.depth):
+                function = schema["function"]
+                renderer.info(f"  - {function['name']} [允许]：{function.get('description', '')}")
         if mcp is not None:
             await mcp.start()
             mcp_label = (
@@ -2073,10 +2071,13 @@ def _common_options(func: Any) -> Any:
 
     @functools.wraps(command)
     def with_workspace(*args: Any, **kwargs: Any) -> Any:
-        from xsgent.remote.active import workspace_root
+        from xsgent.remote.active import workspace_for, workspace_root
 
+        worktree_name = kwargs.pop("worktree_name", None)
         if isinstance(kwargs.get("cwd"), Path):
             kwargs["cwd"] = workspace_root(kwargs["cwd"])  # --remote 时换成远端工作区根
+        if worktree_name is not None:
+            _enter_session_worktree(kwargs, worktree_name, workspace_for)
         return command(*args, **kwargs)
 
     func = click.option(
@@ -2127,7 +2128,46 @@ def _common_options(func: Any) -> Any:
         show_default=True,
         help="工作目录；默认情况下工具只能访问该目录内的文件（danger-full-access 除外）。",
     )(func)
+    func = click.option(
+        "-w",
+        "--worktree",
+        "worktree_name",
+        is_flag=False,
+        flag_value="",
+        default=None,
+        metavar="[NAME]",
+        help=(
+            "在独立 git worktree（.xsgent/worktrees/<NAME>，分支 xsgent/<NAME>）中新建会话，"
+            "起始内容为当前工作区快照（含未提交改动）；不写名字时自动生成。"
+        ),
+    )(func)
     return func
+
+
+def _enter_session_worktree(
+    kwargs: dict[str, Any], name: str, workspace_for: Callable[[Path], Any]
+) -> None:
+    """--worktree：建好独立 worktree 并把本次命令的工作目录换过去。"""
+    from xsgent.agent.git_state import GitStateError, create_worktree, subpath_in_worktree
+
+    cwd: Path = kwargs["cwd"]
+    if workspace_for(cwd) is not None:
+        raise click.UsageError("--worktree 不能与远程工作区（--remote）同时使用")
+    if any(kwargs.get(key) for key in ("session_id", "resume_id", "continue_latest")):
+        raise click.UsageError(
+            "--worktree 用于新建会话，不能与 --session/--resume/--continue 同时使用"
+        )
+    label = name.strip() or f"wt-{datetime.now():%m%d-%H%M%S}"
+    try:
+        worktree = create_worktree(cwd, label)
+    except (GitStateError, OSError) as exc:
+        raise click.ClickException(f"创建 worktree 失败：{exc}") from exc
+    kwargs["cwd"] = subpath_in_worktree(worktree, cwd)
+    click.echo(
+        f"worktree：{worktree.path}（分支 {worktree.branch}）；退出后用 "
+        f"git worktree remove {worktree.path} 清理",
+        err=True,
+    )
 
 
 def _add_session_options(func: Any) -> Any:

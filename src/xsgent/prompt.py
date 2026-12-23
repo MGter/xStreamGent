@@ -41,23 +41,22 @@ SYSTEM_PROMPT = (
     "- To modify an existing file, use edit_file with an exact, unique old_string; use "
     "write_file only to create new files or to rewrite a file completely. A file must be read "
     "before it is edited or overwritten.\n"
-    "- Use grep to search file contents and glob to find files by name instead of running "
-    "grep/find/ls through run_command.\n"
+    "- Use grep to search file contents and glob to find files by name.\n"
     "- To locate code by function, class, method, HTML element or CSS rule, prefer outline "
     "(file structure with line ranges), read_symbol (one symbol's full source) and "
     "find_symbol (where a symbol is defined) over grep plus guessing line ranges. They cover "
     "Python always, C/C++ and HTML/CSS when their optional parsers are installed; otherwise "
     "fall back to grep + read_file.\n"
     "- Never do non-trivial arithmetic, unit or base conversions, or date/time differences "
-    "in your head: use calculate (exact=true for decimal-sensitive values). For anything "
-    "longer than one expression, write a short Python script and run it with run_command. "
+    "in your head: use calculate (exact=true for decimal-sensitive values). "
+    "Use stats([...]) for a single batch. {analysis_tools}"
     "The date and time in the Environment section are from session start; call calculate "
     "with now() when the exact current time matters.\n"
     "- Use the project's own build, test and format commands listed in the Environment "
     "section; format with the project's formatter (clang-format, ruff format, prettier …) "
     "instead of hand-adjusting whitespace.\n"
     "- Independent read-only lookups (read_file, grep, glob, outline, read_symbol, "
-    "calculate, and read-only shell commands like git diff/status/log, sed, grep) can be issued "
+    "calculate{shell_examples}) can be issued "
     "together in one reply; they run concurrently.\n"
     "- Paths passed to file tools are relative to the workspace root unless stated otherwise.\n"
     "\n"
@@ -139,12 +138,38 @@ def build_system_prompt(
     persona_note: str | None = None,
     project_note: str | None = None,
     environment_note: str | None = None,
+    available_tools: set[str] | None = None,
 ) -> str:
     """按“稳定 → 易变”的顺序拼接系统提示词，让前缀尽量在多轮之间保持不变（利于提示词缓存）。
 
     基础规范 → 项目指令 → 人设 → 扩展说明 → 子代理说明 → 环境信息 → 权限状态 → 目标。
     """
-    prompt = SYSTEM_PROMPT.format(agent_name=agent_name, user_name=user_name)
+    shell = available_tools is None or "run_command" in available_tools
+    analysis = ""
+    if available_tools and "data_analyze" in available_tools:
+        analysis += "Use data_analyze for file filtering, grouping and deduplication. "
+    if shell:
+        analysis += "For complex calculations, run a short Python script with run_command. "
+    prompt = SYSTEM_PROMPT.format(
+        agent_name=agent_name,
+        user_name=user_name,
+        analysis_tools=analysis,
+        shell_examples=", and read-only shell commands like git diff/status/log, sed, grep"
+        if shell
+        else "",
+    )
+    if available_tools is not None:
+        if not available_tools.intersection({"write_file", "edit_file", "multi_edit"}):
+            prompt = "\n".join(
+                line
+                for line in prompt.splitlines()
+                if not line.startswith(
+                    ("- For several replacements", "- To modify an existing file")
+                )
+            )
+        prompt += "\n\n# Available tools\nOnly call tools in the current schema. " + ", ".join(
+            sorted(available_tools)
+        )
     if project_note:
         prompt += project_note
     if persona_note:
@@ -156,7 +181,15 @@ def build_system_prompt(
         prompt += subagent_note
     if environment_note:
         prompt += environment_note
-    prompt += f"\n\n# Permissions\n{_permission_note(state, sandbox_backend)}"
+    permission = (
+        _permission_note(state, sandbox_backend)
+        if shell
+        else (
+            f"Sandbox: {state.sandbox.value}. Shell execution is unavailable. "
+            "If a required capability is missing, report it to the coordinator."
+        )
+    )
+    prompt += f"\n\n# Permissions\n{permission}"
     if goal_note:
         prompt += goal_note
     return prompt

@@ -409,6 +409,14 @@ export async function settingsDialog() {
       h("p.dim", {}, "auto 不发送思考强度参数，由服务端决定；本会话用 /effort 单独指定时以会话为准。")];
   };
 
+  const suggestCountField = () => {
+    const select = h("select", { onchange: () => { data.suggestCount = Number(select.value); } },
+      ...[1, 2, 3, 4, 5].map((count) => h("option", { value: String(count) }, `${count} 条`)));
+    select.value = String(data.suggestCount ?? 3);
+    return [h("label", {}, h("span", {}, "每次生成条数"), select),
+      h("p.dim", {}, "默认 3 条，可设 1-5 条；建议显示在输入框上方，点击填入或空输入时按 Tab 依次切换。")];
+  };
+
   const tabs = {
     模型与网络: () => [
       data.override ? h("p.warning", {}, `本会话指定了 ${data.override}，/model default 可跟随默认值`) : null,
@@ -418,7 +426,7 @@ export async function settingsDialog() {
       modelField("judgeModel", "目标评估模型（留空跟随主模型）"),
       ...effortField()],
     模型来源: () => providerEditor(data, { defaultBase, addModels }),
-    对话: () => [flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，给出 3-5 个可能的后续提问（会多消耗少量 Token）")],
+    对话: () => [flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"), ...suggestCountField()],
     身份: () => [text("userName", "你的名字"), text("agentName", "助手名字"),
       text("soul", "SOUL.md · 助手的人设、语气与习惯", { rows: 8 }), text("userProfile", "USER.md · 关于你的信息与偏好", { rows: 8 }),
       h("p.dim", {}, "两份 Markdown 每轮注入系统提示词，留空即不设置。")],

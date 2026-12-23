@@ -122,7 +122,13 @@
 **验收：** 在 `chat` 里 `/goal <可判定条件>` 后自动推进多轮直到评估器判 met 或触发护栏；重启后目标、轮数、用量基线仍在。
 设计见 [docs/designs/0003-goal.md](docs/designs/0003-goal.md)，调研见 [docs/research/goal-mechanisms.md](docs/research/goal-mechanisms.md)。
 
-### M2.8 一次性子代理（S0，初步实现）
+### M2.8 任务规划与子代理
+
+直接输入目标，主模型根据任务依赖和协作成本选择直接执行、一次性委派或蜂群。普通回合只加载 `swarm_start` 入口，调用后在同一会话切换到任务板。自动启动默认最多 3 名成员，并受 `max_active_subagents` 限制。回合结束或取消时关闭成员，保留最近的任务板供 `/swarm board` 查看。
+
+- `/plan <目标>` 只读探索并输出方案，等待确认。本回合禁止委派。
+- `/swarm [-n 人数] <目标>` 直接进入蜂群。适合多轮依赖、持续领取任务或反复验收。
+- `subagent` 与 `task_create` 共用 `role`、`write_scopes` 和 `acceptance`。一次性任务由主模型按依赖顺序派发，蜂群通过 `blocked_by` 管理依赖。
 
 - [x] `subagent` 工具（`description` / `prompt`）：全新上下文的子会话执行，只把最终文本回传父会话
 - [x] 子会话独立 JSONL（`meta` 带 `parent_id` / `root_id` / `depth` / `label`），不继承父对话历史与 `/goal`
@@ -132,7 +138,7 @@
 - [x] 父会话记录 `subagent/started` / `subagent/completed` 审计；子用量累计到 `subagent_usage`，`/session` 展示
 - [x] `subagent` 可选 `model` 参数：显式指定子代理模型（参数 > 父会话覆盖 > 父级当前模型），按需创建并复用客户端
 - [x] `/model [模型名|default]` 会话级模型切换（`session/model` 事件）；子代理会话 `resume` 后也可在聊天里 `/model` 指定自己的模型
-- [ ] 后续（S1–S3）：工作区任务板（CAS 认领/DAG/验收）、常驻可续 worker、worktree 隔离与合并
+- [x] 蜂群任务板、回合内常驻 worker、可选 worktree 隔离与合并
 
 **验收：** 父会话委派独立子任务，子会话写入自己的 JSONL 且看不到父历史；超过深度/活跃上限被拒绝；子代理越权申请被拒后工具不执行；`/session` 显示子代理累计用量。
 设计决定见 [docs/decisions/0014-subagent-s0.md](docs/decisions/0014-subagent-s0.md)，
@@ -156,7 +162,8 @@
 - [x] C/C++ 语义导航 `lsp_definition` / `lsp_references`：PATH 里有 clangd 时自动启用（按需启动，
   需要 `compile_commands.json`：`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B build`）
 - [x] 评测 `evals/`：12 条固定任务，`uv run python evals/run.py [--dry-run | --compare a.json b.json]`
-- [x] 确定性能力：`calculate` 计算器（精确整数/分数/日期时间）；环境信息含日期、星期、本地时间；
+- [x] 确定性能力：`calculate` 计算器（精确整数/分数/日期时间、统计与分位数、序列下标切片）、
+  只读 `data_analyze`（JSONL/CSV/文本提取、筛选、去重、分组聚合）；环境信息含日期、星期、本地时间；
   系统提示词在 TUI 新会话开头折叠显示，`/prompt` 随时查看
 - [x] 确定性能力（续）：编辑后语法检查、命令输出精简 + 留底回读（`result_read` / `result_search`）、
   `/goal <条件> --check "<命令>"`（退出码 0 才算达成）、项目指纹、只读工具并发、重复读去重、
