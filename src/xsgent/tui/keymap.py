@@ -30,15 +30,9 @@ ACTIONS: tuple[KeyAction, ...] = (
     KeyAction(
         "panel.sessions", "explore('sessions')", "会话", "alt+s", "定位会话列表；再按一次开关"
     ),
-    KeyAction(
-        "panel.chat", "explore('chat')", "对话", "alt+i", "定位对话面板；再按一次开关"
-    ),
-    KeyAction(
-        "panel.files", "explore('files')", "目录", "alt+e", "定位目录面板；再按一次开关"
-    ),
-    KeyAction(
-        "panel.git", "explore('git')", "Git", "alt+g", "定位 Git 面板；再按一次开关"
-    ),
+    KeyAction("panel.chat", "explore('chat')", "对话", "alt+i", "定位对话面板；再按一次开关"),
+    KeyAction("panel.files", "explore('files')", "目录", "alt+e", "定位目录面板；再按一次开关"),
+    KeyAction("panel.git", "explore('git')", "Git", "alt+g", "定位 Git 面板；再按一次开关"),
     KeyAction(
         "panel.agents", "explore('agents')", "子代理", "alt+a", "定位子代理面板；再按一次开关"
     ),

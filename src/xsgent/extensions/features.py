@@ -7,6 +7,8 @@
   工作区 ``.xsgent/skills/<名>/`` > 用户 ``~/.xsgent/skills/<名>/`` > 内置；
   ``~/.xsgent/skills.json`` 记录被停用的 skill。模型通过 ``skill(name)`` 按需加载正文，
   系统提示词里只放名字和一句话说明（渐进披露，不占上下文）。
+  本机其他 agent 的 skill（``DEVICE_SKILL_DIRS`` 与 ``skills.json`` 的 ``extra_dirs``）
+  来源记为 device：只在专家的 skill 选择器里出现，被专家选中才加载，不进主代理提示词。
 - hooks：``~/.xsgent/hooks.json``。事件 user_prompt / pre_tool / post_tool / stop；
   命令从 stdin 读 JSON。退出码 2 = 拦截（pre_tool、user_prompt）或要求继续（stop），
   stderr 作为原因；退出码 0 的 stdout 作为补充上下文。其他退出码、超时、异常都忽略。
@@ -22,6 +24,7 @@ import fnmatch
 import json
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -36,6 +39,17 @@ from xsgent.logs import get_logger
 _log = get_logger("features")
 
 BUILTIN_SKILLS_DIR = Path(__file__).parent / "builtin" / "skills"
+# 其他 agent 约定的 skill 目录：用户级与工作区内各一组，更多目录写在 skills.json 的 extra_dirs
+DEVICE_SKILL_DIRS: tuple[str, ...] = ("~/.agents/skills", "~/.claude/skills", "~/.codex/skills")
+PROJECT_DEVICE_SKILL_DIRS: tuple[str, ...] = (".agents/skills", ".claude/skills")
+SkillSource = Literal["builtin", "user", "project", "device"]
+SKILL_SOURCE_LABELS: dict[str, str] = {
+    "builtin": "内置",
+    "user": "用户",
+    "project": "项目",
+    "device": "本机",
+}
+_BLOCK_SCALARS = frozenset({">", ">-", ">+", "|", "|-", "|+"})
 MAX_SKILL_CHARS = 40_000
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
@@ -63,7 +77,7 @@ class Skill:
     name: str
     description: str
     path: Path  # SKILL.md
-    source: Literal["builtin", "user", "project"]
+    source: SkillSource
     enabled: bool = True
 
     def body(self) -> str:
@@ -90,10 +104,22 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     if end < 0:
         return {}, text
     meta: dict[str, str] = {}
-    for line in text[3:end].splitlines():
+    lines = text[3:end].splitlines()
+    for index, line in enumerate(lines):
+        if line[:1] in (" ", "\t"):  # 缩进行属于上一个键（多行说明、嵌套字段）
+            continue
         key, sep, value = line.partition(":")
-        if sep and key.strip():
-            meta[key.strip()] = value.strip().strip("'\"")
+        if not sep or not key.strip():
+            continue
+        value = value.strip()
+        if value in _BLOCK_SCALARS:  # YAML 多行文本：把后面缩进的行接成一句
+            block: list[str] = []
+            for following in lines[index + 1 :]:
+                if following.strip() and following[:1] not in (" ", "\t"):
+                    break
+                block.append(following.strip())
+            value = " ".join(part for part in block if part)
+        meta[key.strip()] = value.strip("'\"")
     return meta, text[end + 4 :].lstrip("\n")
 
 
@@ -101,8 +127,8 @@ def skills_state_path() -> Path:
     return xsgent_home() / "skills.json"
 
 
-def skill_dirs(root: Path | None) -> list[tuple[Literal["builtin", "user", "project"], Path]]:
-    dirs: list[tuple[Literal["builtin", "user", "project"], Path]] = [
+def skill_dirs(root: Path | None) -> list[tuple[SkillSource, Path]]:
+    dirs: list[tuple[SkillSource, Path]] = [
         ("builtin", BUILTIN_SKILLS_DIR),
         ("user", xsgent_home() / "skills"),
     ]
@@ -111,31 +137,71 @@ def skill_dirs(root: Path | None) -> list[tuple[Literal["builtin", "user", "proj
     return dirs
 
 
-def discover_skills(root: Path | None) -> list[Skill]:
-    """发现全部 skill（后面的来源覆盖前面的同名 skill），带启用状态。"""
-    disabled = set(_read_json(skills_state_path()).get("disabled", []))
-    found: dict[str, Skill] = {}
-    for source, base in skill_dirs(root):
-        if not base.is_dir():
+def _scan_skills(source: SkillSource, base: Path, disabled: set[str]) -> list[Skill]:
+    """读一个目录下的 ``<名字>/SKILL.md``；目录不存在或读不了时返回空。"""
+    skills: list[Skill] = []
+    try:
+        paths = sorted(base.glob("*/SKILL.md")) if base.is_dir() else []
+    except OSError:
+        return skills
+    for skill_md in paths:
+        try:
+            meta, _ = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
             continue
-        for skill_md in sorted(base.glob("*/SKILL.md")):
-            try:
-                meta, _ = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
-            except OSError:
-                continue
-            name = meta.get("name") or skill_md.parent.name
-            found[name] = Skill(
+        name = meta.get("name") or skill_md.parent.name
+        skills.append(
+            Skill(
                 name=name,
                 description=meta.get("description", "").strip() or "（无说明）",
                 path=skill_md,
                 source=source,
                 enabled=name not in disabled,
             )
+        )
+    return skills
+
+
+def discover_skills(root: Path | None) -> list[Skill]:
+    """发现 xsgent 自己的 skill（后面的来源覆盖前面的同名 skill），带启用状态。"""
+    disabled = set(_read_json(skills_state_path()).get("disabled", []))
+    found: dict[str, Skill] = {}
+    for source, base in skill_dirs(root):
+        for skill in _scan_skills(source, base, disabled):
+            found[skill.name] = skill
     return sorted(found.values(), key=lambda skill: skill.name)
 
 
+def device_skill_dirs(root: Path | None) -> list[Path]:
+    """其他 agent 的 skill 目录：约定目录、skills.json 的 extra_dirs、工作区里的约定目录。"""
+    extra = _read_json(skills_state_path()).get("extra_dirs", [])
+    names = [*DEVICE_SKILL_DIRS, *(d for d in extra if isinstance(d, str) and d.strip())]
+    dirs = [Path(name).expanduser() for name in names]
+    if root is not None:
+        dirs.extend(root / name for name in PROJECT_DEVICE_SKILL_DIRS)
+    return list(dict.fromkeys(dirs))
+
+
+def discover_device_skills(root: Path | None) -> list[Skill]:
+    """本机其他 agent 的 skill；同名时靠前的目录优先（用户级先于工作区）。"""
+    found: dict[str, Skill] = {}
+    for base in device_skill_dirs(root):
+        for skill in _scan_skills("device", base, set()):
+            found.setdefault(skill.name, skill)
+    return sorted(found.values(), key=lambda skill: skill.name)
+
+
+def skill_choices(root: Path | None) -> list[Skill]:
+    """专家可选的全部 skill：xsgent 自己的在前，其后是本机其他 agent 的（同名以前者为准）。"""
+    own = discover_skills(root)
+    names = {skill.name for skill in own}
+    return own + [skill for skill in discover_device_skills(root) if skill.name not in names]
+
+
 def save_disabled_skills(disabled: set[str]) -> None:
-    _atomic_write(skills_state_path(), {"disabled": sorted(disabled)})
+    state = _read_json(skills_state_path())  # 保留 extra_dirs 等其他键
+    state["disabled"] = sorted(disabled)
+    _atomic_write(skills_state_path(), state)
 
 
 class SkillArgs(BaseModel):
@@ -146,8 +212,25 @@ def skill_tool(skills: dict[str, Skill]) -> Tool:
     async def load(args: SkillArgs, context: ToolContext) -> str:
         skill = skills.get(args.name)
         if skill is None:
+            if context.telemetry is not None:
+                context.telemetry.skill_used = {
+                    "skill_name": args.name,
+                    "source": "unknown",
+                    "body_chars": 0,
+                    "ok": False,
+                    "error": f"没有启用的 skill：{args.name}",
+                }
             raise ToolError(f"没有启用的 skill：{args.name}；可用：{', '.join(skills) or '无'}")
-        return f"# Skill: {skill.name}\n{skill.body()}"
+        body = skill.body()
+        if context.telemetry is not None:
+            context.telemetry.skill_used = {
+                "skill_name": skill.name,
+                "source": skill.source,
+                "body_chars": len(body),
+                "ok": True,
+                "error": None,
+            }
+        return f"# Skill: {skill.name}\n{body}"
 
     return Tool(
         name="skill",
@@ -236,7 +319,10 @@ class ShellHookRunner:
             and (tool is None or fnmatch.fnmatchcase(tool, hook.matcher or "*"))
         ]
 
-    async def _run(self, hook: HookConfig, payload: dict[str, Any]) -> tuple[int, str, str]:
+    async def _run(
+        self, hook: HookConfig, payload: dict[str, Any]
+    ) -> tuple[int, str, str, bool, int]:
+        started = time.monotonic()
         env = {**os.environ, "XSGENT_HOOK_EVENT": hook.event, "XSGENT_HOOK_NAME": hook.name}
         try:
             proc = await asyncio.create_subprocess_shell(
@@ -249,7 +335,7 @@ class ShellHookRunner:
             )
         except OSError as exc:
             _log.warning("钩子 %s 启动失败：%s", hook.name, exc)
-            return -1, "", ""
+            return -1, "", "", False, round((time.monotonic() - started) * 1000)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         try:
             out, err = await asyncio.wait_for(proc.communicate(data), timeout=hook.timeout)
@@ -257,24 +343,44 @@ class ShellHookRunner:
             proc.kill()
             await proc.wait()
             _log.warning("钩子 %s 超时（%ss），已忽略", hook.name, hook.timeout)
-            return -1, "", ""
+            return -1, "", "", True, round((time.monotonic() - started) * 1000)
         code = proc.returncode if proc.returncode is not None else -1
         decode = lambda raw: raw.decode("utf-8", "replace").strip()[: self.max_output]  # noqa: E731
-        return code, decode(out), decode(err)
+        return code, decode(out), decode(err), False, round((time.monotonic() - started) * 1000)
 
     async def _dispatch(
         self, event: HookEvent, payload: dict[str, Any], tool: str | None = None
     ) -> HookDecision:
         texts: list[str] = []
+        records: list[dict[str, object]] = []
         for hook in self._matching(event, tool):
-            code, out, err = await self._run(hook, {"event": event, **payload})
-            if code == 2:
-                return HookDecision(block=True, text=err or out or f"钩子 {hook.name} 拦截")
+            code, out, err, timed_out, duration_ms = await self._run(
+                hook, {"event": event, **payload}
+            )
+            blocked = code == 2
+            records.append(
+                {
+                    "event": event,
+                    "hook_name": hook.name,
+                    "tool": tool,
+                    "exit_code": code,
+                    "blocked": blocked,
+                    "timed_out": timed_out,
+                    "duration_ms": duration_ms,
+                    "output_chars": len(out) + len(err),
+                }
+            )
+            if blocked:
+                return HookDecision(
+                    block=True,
+                    text=err or out or f"钩子 {hook.name} 拦截",
+                    records=tuple(records),
+                )
             if code == 0 and out:
                 texts.append(out)
             elif code not in (0, -1):
                 _log.info("钩子 %s 退出码 %s，忽略：%s", hook.name, code, err[:200])
-        return HookDecision(text="\n".join(texts))
+        return HookDecision(text="\n".join(texts), records=tuple(records))
 
     async def user_prompt(self, session_id: str, prompt: str) -> HookDecision:
         return await self._dispatch(
@@ -302,7 +408,7 @@ class ShellHookRunner:
             },
             tool,
         )
-        return HookDecision(text=decision.text)  # post_tool 不拦截
+        return HookDecision(text=decision.text, records=decision.records)  # post_tool 不拦截
 
     async def stop(self, session_id: str, answer: str) -> HookDecision:
         return await self._dispatch(
@@ -345,6 +451,24 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
         ),
         skills=("cpp-build",),
         tools="read_only",
+        builtin=True,
+    ),
+    ExpertSpec(
+        name="cpp-debugger",
+        title="C/C++ 调试专家",
+        description=(
+            "复现并定位 C/C++ 崩溃、卡死、死锁、内存错误：会构建并运行程序，"
+            "用 gdb 与 sanitizer 取证，不改源码"
+        ),
+        persona=(
+            "你是 C/C++ 调试专家。先让问题稳定复现，再取证：gdb 一律用批处理方式"
+            "（gdb -batch -ex … 或 -x 脚本，外面套 timeout），"
+            "越界与释放后使用优先用 ASan/UBSan 构建。"
+            "结论写清信号或现象、出错的文件:行号、当时的关键变量取值、推断的原因和你运行过的命令；"
+            "没复现就说没复现。可以新建构建目录和临时脚本，但不修改项目源码，修复建议交回主代理。"
+        ),
+        skills=("gdb", "cpp-build"),
+        tools="all",
         builtin=True,
     ),
     ExpertSpec(
@@ -395,7 +519,9 @@ class ExpertConfig(BaseModel):
     skills: list[str] = Field(default_factory=list)
     tools: Literal["all", "read_only"] = "all"
     model: str | None = None
+    reasoning_effort: str | None = None
     isolation: Literal["none", "worktree"] = "none"
+    mcp_servers: list[str] = Field(default_factory=list)
     pinned: bool = True
 
     def to_spec(self, *, builtin: bool = False) -> ExpertSpec:
@@ -409,7 +535,9 @@ class ExpertConfig(BaseModel):
             skills=tuple(s for s in self.skills if s),
             tools=self.tools,
             model=self.model or None,
+            reasoning_effort=self.reasoning_effort or None,
             isolation=self.isolation,
+            mcp_servers=tuple(s.strip() for s in self.mcp_servers if s and s.strip()),
             pinned=self.pinned,
             builtin=builtin,
         )
@@ -419,6 +547,7 @@ class ExpertConfig(BaseModel):
         data = asdict(spec)
         data.pop("builtin", None)
         data["skills"] = list(spec.skills)
+        data["mcp_servers"] = list(spec.mcp_servers)
         return cls.model_validate(data)
 
 
@@ -480,23 +609,51 @@ class Features:
 def load_features(root: Path) -> Features:
     """按当前文件状态装配；任何一项读失败都只影响那一项。"""
     try:
-        skills = [skill for skill in discover_skills(root) if skill.enabled]
+        own = discover_skills(root)
     except OSError:
-        skills = []
+        own = []
+    skills = [skill for skill in own if skill.enabled]
     by_name = {skill.name: skill for skill in skills}
+    own_names = {skill.name for skill in own}
+    device: dict[str, Skill] | None = None
 
     def loader(name: str) -> str | None:
+        """专家的默认 skill：自己的 skill 被停用就不加载；不是自己的再到本机其他目录找。"""
+        nonlocal device
         skill = by_name.get(name)
+        if skill is None and name not in own_names:
+            if device is None:  # 用到才扫描，平时每回合不多读这些目录
+                device = {item.name: item for item in discover_device_skills(root)}
+            skill = device.get(name)
         try:
             return skill.body() if skill is not None else None
         except OSError:
             return None
+
+    from xsgent.agent.context import estimate_tokens
+
+    skill_catalog = tuple(
+        {
+            "name": skill.name,
+            "source": skill.source,
+            "desc_tokens": estimate_tokens(skill.description),
+        }
+        for skill in skills
+    )
+    skill_paths: dict[str, tuple[str, str]] = {}
+    for skill in skills:
+        try:
+            skill_paths[str(skill.path.resolve())] = (skill.name, skill.source)
+        except OSError:
+            skill_paths[str(skill.path)] = (skill.name, skill.source)
 
     hooks = [hook for hook in load_hooks() if hook.enabled]
     agent = AgentFeatures(
         experts=load_experts(),
         skill_loader=loader,
         hooks=ShellHookRunner(hooks, cwd=root) if hooks else None,
+        skill_catalog=skill_catalog,
+        skill_paths=skill_paths,
     )
     note = skills_note(skills)
     return Features(

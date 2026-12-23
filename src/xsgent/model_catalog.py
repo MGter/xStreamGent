@@ -1,20 +1,36 @@
-"""模型目录：从 OpenAI 兼容接口的 ``GET {base_url}/models`` 获取可用模型列表。
+"""模型目录：向每个模型来源要它的模型列表，汇总成一份可选模型。
 
-用途：设置页的模型下拉框、``/model`` 的补全与列表。结果按 base_url 缓存到
-``~/.xsgent/cache/models.json``，下次打开先用缓存秒出，再在后台刷新；
-接口不支持 /models（部分网关）或请求失败时，调用方退回手动输入，不影响使用。
+用途：设置页的模型下拉框、``/model`` 的补全与列表。默认来源（顶层 base_url）走
+OpenAI 兼容的 ``GET {base_url}/models``；其余来源按各自的接口形式请求（见
+``xsgent.protocols.list_models``）。结果缓存到 ``~/.xsgent/cache/models.json``，下次打开先用
+缓存秒出，再在后台刷新；接口不提供列表或请求失败时，调用方退回手动填写，不影响使用。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from xsgent.config import Settings, xsgent_home
+from xsgent.config import (
+    DEFAULT_COMPACT_KEEP_TOKENS,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_PROVIDER_ID,
+    REASONING_EFFORTS,
+    ConfigError,
+    ProviderConfig,
+    Settings,
+    all_providers,
+    provider_api_key,
+    qualify_model,
+    resolve_model,
+    xsgent_home,
+)
 from xsgent.logs import get_logger
 
 if TYPE_CHECKING:
@@ -24,9 +40,57 @@ _log = get_logger(__name__)
 _TIMEOUT_SECONDS = 15.0
 _MAX_MODELS = 500  # 防御异常巨大的列表
 
-# base_url → (获取时间, 模型列表)；进程内缓存，首次访问时从磁盘加载。
+
+@dataclass(frozen=True)
+class ModelLimits:
+    """单个模型的容量与能力元数据（来自 /models 响应，可部分缺失）。"""
+
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    reasoning_levels: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if self.context_window is not None:
+            payload["context_window"] = self.context_window
+        if self.max_output_tokens is not None:
+            payload["max_output_tokens"] = self.max_output_tokens
+        if self.reasoning_levels:
+            payload["reasoning_levels"] = list(self.reasoning_levels)
+        return payload
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> ModelLimits | None:
+        if not isinstance(raw, dict):
+            return None
+        ctx = raw.get("context_window")
+        out = raw.get("max_output_tokens")
+        levels_raw = raw.get("reasoning_levels")
+        context_window = (
+            ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None
+        )
+        max_output = (
+            out if isinstance(out, int) and not isinstance(out, bool) and out > 0 else None
+        )
+        levels = (
+            tuple(s.strip().lower() for s in levels_raw if isinstance(s, str) and s.strip())
+            if isinstance(levels_raw, list)
+            else ()
+        )
+        if context_window is None and max_output is None and not levels:
+            return None
+        return cls(
+            context_window=context_window,
+            max_output_tokens=max_output,
+            reasoning_levels=levels,
+        )
+
+
+# base_url → (获取时间, 模型列表)；进程内缓存，首次访问时从磁盘加载（保持元组形状向后兼容）。
 # 记下对应的缓存文件：XSGENT_HOME 变了（测试、多配置）就重新加载
 _memory: dict[str, tuple[float, list[str]]] | None = None
+_memory_limits: dict[str, dict[str, ModelLimits]] = {}
+_memory_has_limits: set[str] = set()
 _memory_path: Path | None = None
 
 
@@ -47,6 +111,8 @@ def _load() -> dict[str, tuple[float, list[str]]]:
     path = _cache_path()
     if _memory is None or _memory_path != path:
         _memory = {}
+        _memory_limits.clear()
+        _memory_has_limits.clear()
         _memory_path = path
         try:
             data = json.loads(path.read_text(encoding="utf8"))
@@ -60,14 +126,34 @@ def _load() -> dict[str, tuple[float, list[str]]]:
                 fetched = entry.get("fetched_at", 0)
                 if isinstance(models, list) and all(isinstance(m, str) for m in models):
                     _memory[url] = (float(fetched or 0), list(models))
+                    raw_limits = entry.get("limits")
+                    if isinstance(raw_limits, dict):
+                        _memory_has_limits.add(url)
+                        limits: dict[str, ModelLimits] = {}
+                        for model_id, item in raw_limits.items():
+                            if not isinstance(model_id, str):
+                                continue
+                            parsed = ModelLimits.from_dict(item)
+                            if parsed is not None:
+                                limits[model_id] = parsed
+                        _memory_limits[url] = limits
     return _memory
 
 
 def _save() -> None:
     """原子写入缓存文件（先写临时文件再替换），写失败只记日志。"""
-    data = {
-        url: {"fetched_at": fetched, "models": models} for url, (fetched, models) in _load().items()
-    }
+    data: dict[str, Any] = {}
+    for url, (fetched, models) in _load().items():
+        record: dict[str, Any] = {
+            "fetched_at": fetched,
+            "models": models,
+            "limits": {
+                model_id: lim.to_dict()
+                for model_id, lim in sorted(_memory_limits.get(url, {}).items())
+                if lim.to_dict()
+            },
+        }
+        data[url] = record
     path = _cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,17 +180,160 @@ def cache_age(base_url: str) -> float | None:
     return None if entry is None else max(0.0, time.time() - entry[0])
 
 
+_OPENAI_KINDS = ("openai-chat", "openai-responses")
+
+
+def provider_cache_key(provider: ProviderConfig) -> str:
+    """缓存里的键：两种 OpenAI 形式共用同一个列表接口，按地址记；其余带上接口形式。"""
+    url = _normalize_url(provider.base_url)
+    return url if provider.api in _OPENAI_KINDS else f"{provider.api}|{url}"
+
+
+def provider_models(provider: ProviderConfig) -> list[str]:
+    """这个来源的可用模型 id：手动指定的优先，否则是缓存的接口列表。"""
+    if provider.models:
+        return list(provider.models)
+    entry = _load().get(provider_cache_key(provider))
+    return list(entry[1]) if entry is not None else []
+
+
+def model_limits(settings: Settings, model: str | None = None) -> ModelLimits | None:
+    """从模型目录缓存查询某个模型的容量与能力元数据；未知时返回 None。"""
+    _load()
+    target = model or settings.model
+    route = resolve_model(settings, target)
+    limits = _memory_limits.get(provider_cache_key(route.provider))
+    if not limits:
+        return None
+    return limits.get(route.model)
+
+
+def model_context_window(settings: Settings, model: str | None = None) -> int | None:
+    """查询模型目录里记录的上下文窗口（tokens）；未上报或未缓存时返回 None。"""
+    limits = model_limits(settings, model)
+    return limits.context_window if limits is not None else None
+
+
+def effective_context_budget(settings: Settings, model: str | None = None) -> tuple[int, str]:
+    """决定某次调用生效的上下文预算，返回 ``(tokens, 来源说明)``。
+
+    优先级：用户显式配置的 ``max_context_tokens`` > 模型目录上报的上下文窗口 > 兜底默认值。
+    """
+    explicit = (
+        settings.max_context_tokens_explicit
+        or settings.max_context_tokens != DEFAULT_MAX_CONTEXT_TOKENS
+    )
+    if explicit:
+        return settings.max_context_tokens, "配置"
+    window = model_context_window(settings, model)
+    if window is not None and window > 0:
+        return window, "模型目录"
+    return settings.max_context_tokens, "默认"
+
+
+def effective_compact_keep(settings: Settings, context_budget: int) -> int:
+    """决定生效的压缩保留原文量：显式配置用配置值，否则按上下文预算比例计算。"""
+    from xsgent.agent.compaction import effective_keep_tokens
+
+    explicit = (
+        settings.compact_keep_tokens_explicit
+        or settings.compact_keep_tokens != DEFAULT_COMPACT_KEEP_TOKENS
+    )
+    return effective_keep_tokens(
+        context_budget, settings.compact_keep_tokens if explicit else None
+    )
+
+
+def model_reasoning_efforts(
+    settings: Settings, model: str | None = None
+) -> tuple[str, ...]:
+    """返回该模型支持的思考强度列表；模型目录未上报时返回全部已知档位。"""
+    limits = model_limits(settings, model)
+    if limits is not None and limits.reasoning_levels:
+        known = tuple(
+            dict.fromkeys(
+                level for level in limits.reasoning_levels if level in REASONING_EFFORTS
+            )
+        )
+        if known:
+            return known
+    return REASONING_EFFORTS
+
+
+def has_model_reasoning_efforts(settings: Settings, model: str | None = None) -> bool:
+    """模型目录是否明确上报了该模型的思考强度支持列表。"""
+    limits = model_limits(settings, model)
+    return bool(
+        limits is not None
+        and any(level in REASONING_EFFORTS for level in limits.reasoning_levels)
+    )
+
+
+def resolve_effective_effort(
+    settings: Settings, model: str | None, requested: str | None
+) -> tuple[str | None, str | None]:
+    """按模型目录上报的能力校验思考强度；明确不支持时回退为 None（auto）并给出提示。"""
+    if requested is None:
+        return None, None
+    if not has_model_reasoning_efforts(settings, model):
+        return requested, None
+    supported = model_reasoning_efforts(settings, model)
+    if requested in supported:
+        return requested, None
+    target = model or settings.model
+    notice = (
+        f"模型 {target} 不支持思考强度 {requested}（支持：{' / '.join(supported)}），"
+        "本次请求已自动回退为 auto。"
+    )
+    return None, notice
+
+
+def compaction_reasoning_effort(
+    settings: Settings, model: str | None = None, current_effort: str | None = None
+) -> str | None:
+    """为摘要压缩挑一个更轻快的思考强度；只在模型明确支持 ``low`` 时降级，避免 400。"""
+    limits = model_limits(settings, model)
+    if limits is None or not limits.reasoning_levels:
+        return current_effort
+    if current_effort in ("off", "minimal", "low"):
+        return current_effort
+    if "low" in limits.reasoning_levels:
+        return "low"
+    return current_effort
+
+
+@dataclass(frozen=True)
+class ModelGroup:
+    """一个来源和它的模型：``models`` 的每一项是（全名, 模型 id）。"""
+
+    provider: ProviderConfig
+    models: tuple[tuple[str, str], ...]
+
+
+def model_groups(settings: Settings) -> list[ModelGroup]:
+    """按来源分组的全部可选模型（默认来源在前）；没有模型的来源也列出，方便提示去填。"""
+    return [
+        ModelGroup(
+            provider,
+            tuple(
+                (qualify_model(provider.id, model), model) for model in provider_models(provider)
+            ),
+        )
+        for provider in all_providers(settings)
+    ]
+
+
 def model_choices(settings: Settings, base_url: str | None = None) -> list[str]:
-    """可选模型：配置的 [[model_picker]] 在前（保持配置顺序），其后是接口返回的模型。"""
-    seen: set[str] = set()
-    result: list[str] = []
-    for model in [opt.model for opt in settings.model_picker] + cached_models(
-        base_url or settings.base_url
-    ):
-        if model not in seen:
-            seen.add(model)
-            result.append(model)
-    return result
+    """可选模型的全名：[[model_picker]] 在前（保持配置顺序），然后是默认来源，再是其余来源。
+
+    ``base_url`` 是设置页里正在编辑、还没保存的默认来源地址。
+    """
+    names = [option.model for option in settings.model_picker]
+    names += cached_models(base_url or settings.base_url)
+    for provider in settings.providers:
+        if provider.enabled:
+            names += [qualify_model(provider.id, model) for model in provider_models(provider)]
+    return list(dict.fromkeys(names))
 
 
 def _client(settings: Settings, base_url: str, proxy: str | None) -> AsyncOpenAI:
@@ -128,6 +357,8 @@ async def fetch_models(
     """
     from openai import APIStatusError, OpenAIError
 
+    from xsgent.protocols.models import extract_model_info
+
     url = _normalize_url(base_url or settings.base_url)
     proxy = settings.proxy if proxy is None else (proxy or None)
     started = time.monotonic()
@@ -137,10 +368,18 @@ async def fetch_models(
         raise ModelListError(f"API 地址或代理不合法：{exc}") from exc
     try:
         models: list[str] = []
+        limits: dict[str, ModelLimits] = {}
         async for item in client.models.list():
-            model_id = getattr(item, "id", None)
-            if isinstance(model_id, str) and model_id.strip():
-                models.append(model_id.strip())
+            info = extract_model_info(item)
+            if info is not None:
+                models.append(info.id)
+                lim = ModelLimits(
+                    context_window=info.context_window,
+                    max_output_tokens=info.max_output_tokens,
+                    reasoning_levels=info.reasoning_levels,
+                )
+                if lim.to_dict():
+                    limits[info.id] = lim
             if len(models) >= _MAX_MODELS:
                 break
     except APIStatusError as exc:
@@ -154,21 +393,117 @@ async def fetch_models(
     finally:
         await client.close()
     models = sorted(set(models), key=str.casefold)
-    _log.info("获取模型列表 url=%s %d个 耗时%.2fs", url, len(models), time.monotonic() - started)
+    _log.info(
+        "获取模型列表 url=%s %d个（含容量信息%d个）耗时%.2fs",
+        url,
+        len(models),
+        len(limits),
+        time.monotonic() - started,
+    )
     _load()[url] = (time.time(), models)
+    _memory_limits[url] = limits
+    _memory_has_limits.add(url)
     _save()
     return models
 
 
-async def refresh_in_background(settings: Settings, *, max_age: float = 600.0) -> list[str] | None:
-    """缓存过期才刷新；任何失败只记日志、返回 None（用于启动时预取）。"""
-    age = cache_age(settings.base_url)
-    if age is not None and age < max_age:
-        return cached_models(settings.base_url)
+async def fetch_provider_models(
+    settings: Settings, provider: ProviderConfig, *, proxy: str | None = None
+) -> list[str]:
+    """向一个来源要模型列表并更新缓存；失败抛 ModelListError。
+
+    ``provider`` 可以是设置页里正在编辑、还没保存的值。
+    """
+    if provider.id == DEFAULT_PROVIDER_ID and provider.api in _OPENAI_KINDS:
+        return await fetch_models(settings, base_url=provider.base_url, proxy=proxy)
+    from xsgent import protocols
+
     try:
-        return await fetch_models(settings)
+        key = provider_api_key(provider)
+    except ConfigError as exc:
+        raise ModelListError(str(exc)) from exc
+    endpoint = protocols.Endpoint(
+        api=provider.api,
+        base_url=provider.base_url,
+        api_key=key,
+        proxy=settings.proxy if proxy is None else (proxy or None),
+        timeout=_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
+    started = time.monotonic()
+    try:
+        infos = await protocols.list_model_info(endpoint)
+    except protocols.ProtocolError as exc:
+        _log.warning("获取模型列表失败 来源=%s：%s", provider.id, exc)
+        if exc.status_code == 404:
+            raise ModelListError("该接口不提供模型列表，请手动填写模型名") from exc
+        raise ModelListError(str(exc)) from exc
+    except Exception as exc:  # 地址、代理填错等（类型随 HTTP 库而异）
+        raise ModelListError(f"请求失败：{exc}") from exc
+    models = [info.id for info in infos]
+    limits = {
+        info.id: lim
+        for info in infos
+        if (
+            lim := ModelLimits(
+                context_window=info.context_window,
+                max_output_tokens=info.max_output_tokens,
+                reasoning_levels=info.reasoning_levels,
+            )
+        ).to_dict()
+    }
+    _log.info(
+        "获取模型列表 来源=%s %d个（含容量信息%d个）耗时%.2fs",
+        provider.id,
+        len(models),
+        len(limits),
+        time.monotonic() - started,
+    )
+    key = provider_cache_key(provider)
+    _load()[key] = (time.time(), models)
+    _memory_limits[key] = limits
+    _memory_has_limits.add(key)
+    _save()
+    return models
+
+
+async def _refresh_quietly(settings: Settings, provider: ProviderConfig) -> None:
+    try:
+        await fetch_provider_models(settings, provider)
     except ModelListError:
-        return None
+        pass
     except Exception:  # 预取绝不能影响主流程
-        _log.exception("后台刷新模型列表时出现异常")
-        return None
+        _log.exception("后台刷新来源 %s 的模型列表时出现异常", provider.id)
+
+
+async def refresh_in_background(settings: Settings, *, max_age: float = 600.0) -> list[str] | None:
+    """缓存过期才刷新；任何失败只记日志、返回 None（用于启动时预取）。
+
+    默认来源之外的来源同时各自刷新，互不影响；返回值仍是默认来源的列表。
+    """
+
+    def stale(key: str) -> bool:
+        entry = _load().get(key)
+        return entry is None or key not in _memory_has_limits or time.time() - entry[0] >= max_age
+
+    others = [
+        asyncio.ensure_future(_refresh_quietly(settings, provider))
+        for provider in settings.providers
+        if provider.enabled and not provider.models and stale(provider_cache_key(provider))
+    ]
+    try:
+        if not settings.api_key.get_secret_value():
+            return None
+        default_key = _normalize_url(settings.base_url)
+        if not stale(default_key):
+            return cached_models(settings.base_url)
+        try:
+            return await fetch_models(settings)
+        except ModelListError:
+            return None
+        except Exception:  # 预取绝不能影响主流程
+            _log.exception("后台刷新模型列表时出现异常")
+            return None
+    finally:
+        if others:
+            await asyncio.gather(*others)

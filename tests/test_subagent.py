@@ -628,7 +628,10 @@ def test_subagent_config_defaults_env_and_file(tmp_path: Path) -> None:
     defaults = load_settings(env={"XSGENT_API_KEY": "k"}, path=missing)
     assert defaults.max_subagent_depth == DEFAULT_MAX_SUBAGENT_DEPTH == 1
     assert defaults.max_active_subagents == DEFAULT_MAX_ACTIVE_SUBAGENTS == 4
-    assert defaults.subagent_timeout_seconds == DEFAULT_SUBAGENT_TIMEOUT_SECONDS == 600
+    assert defaults.subagent_timeout_seconds == DEFAULT_SUBAGENT_TIMEOUT_SECONDS == 1200
+    assert defaults.subagent_inherit_mcp is False
+    assert defaults.subagent_max_turns == 100
+    assert defaults.command_timeout_seconds == 120
 
     env_settings = load_settings(
         env={
@@ -1101,3 +1104,397 @@ async def test_subagent_unknown_role(tmp_path: Path) -> None:
     await agent.run(session, "委派")
     results = [m for m in session.messages if m["role"] == "tool"]
     assert "SUBAGENT_UNKNOWN_ROLE" in str(results[0]["content"])
+
+
+async def test_subagent_excludes_mcp_tools_and_notes_by_default(tmp_path: Path) -> None:
+    """子代理默认不继承外部 MCP 工具和 MCP 说明；可通过 mcp_servers 或专家白名单按需开启。"""
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+    from xsgent.agent.tools import Tool, ToolContext
+
+    async def fake_mcp(_args: Any, _ctx: ToolContext) -> str:
+        return "ok"
+
+    registry = build_default_registry(tmp_path)
+    registry.register(
+        Tool(
+            name="mcp__openviking__search",
+            description="记忆搜索",
+            args_model=None,
+            handler=fake_mcp,
+            parameters={"type": "object", "properties": {}},
+            source="mcp:openviking",
+        )
+    )
+    registry.register(
+        Tool(
+            name="mcp__github__list",
+            description="列仓库",
+            args_model=None,
+            handler=fake_mcp,
+            parameters={"type": "object", "properties": {}},
+            source="mcp:github",
+        )
+    )
+    mcp_notes = {
+        "openviking": "MCP server `openviking` (tools named `mcp__openviking__*`):\n记忆说明",
+        "github": "MCP server `github` (tools named `mcp__github__*`):\nGitHub 说明",
+    }
+    spec = ExpertSpec(
+        name="mem-researcher",
+        title="记忆调研员",
+        description="查记忆",
+        mcp_servers=("openviking",),
+    )
+    features = AgentFeatures(experts={"mem-researcher": spec})
+
+    c_default = ToolCall(
+        id="s1",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps({"description": "默认不带MCP", "prompt": "干活"}),
+    )
+    c_explicit = ToolCall(
+        id="s2",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps(
+            {"description": "只要github", "prompt": "查仓", "mcp_servers": ["github"]}
+        ),
+    )
+    c_expert = ToolCall(
+        id="s3",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps(
+            {"description": "专家要记忆", "prompt": "查记忆", "role": "mem-researcher"}
+        ),
+    )
+    llm = ScriptedLLM(
+        [
+            _tool_turn(c_default),
+            _final("默认完成"),
+            _tool_turn(c_explicit),
+            _final("显式完成"),
+            _tool_turn(c_expert),
+            _final("专家完成"),
+            _final("父完成"),
+        ]
+    )
+    session = SessionStore().create(tmp_path)
+    agent = Agent(
+        llm=_llm(llm),
+        registry=registry,
+        approval_service=ApprovalService(session, []),
+        features=features,
+        mcp_prompt_notes=mcp_notes,
+    )
+    assert await agent.run(session, "开始") == "父完成"
+
+    # req 0: 父代理同时看到两个 MCP 工具和两段说明
+    parent_tools = {t["function"]["name"] for t in llm.requests[0]["tools"]}
+    parent_sys = llm.requests[0]["messages"][0]["content"]
+    assert {"mcp__openviking__search", "mcp__github__list"} <= parent_tools
+    assert "记忆说明" in parent_sys and "GitHub 说明" in parent_sys
+
+    # req 1: 默认子代理不带任何 MCP 工具和说明
+    child1_tools = {t["function"]["name"] for t in llm.requests[1]["tools"]}
+    child1_sys = llm.requests[1]["messages"][0]["content"]
+    assert "mcp__openviking__search" not in child1_tools
+    assert "mcp__github__list" not in child1_tools
+    assert "记忆说明" not in child1_sys and "GitHub 说明" not in child1_sys
+
+    # req 3: 显式 mcp_servers=["github"] 只带 github
+    child2_tools = {t["function"]["name"] for t in llm.requests[3]["tools"]}
+    child2_sys = llm.requests[3]["messages"][0]["content"]
+    assert "mcp__github__list" in child2_tools
+    assert "mcp__openviking__search" not in child2_tools
+    assert "GitHub 说明" in child2_sys and "记忆说明" not in child2_sys
+
+    # req 5: 专家声明 mcp_servers=("openviking",) 只带 openviking
+    child3_tools = {t["function"]["name"] for t in llm.requests[5]["tools"]}
+    child3_sys = llm.requests[5]["messages"][0]["content"]
+    assert "mcp__openviking__search" in child3_tools
+    assert "mcp__github__list" not in child3_tools
+    assert "记忆说明" in child3_sys and "GitHub 说明" not in child3_sys
+
+
+async def test_subagent_compaction_stall_guard_stops_zero_write_loop(tmp_path: Path) -> None:
+    """可写子代理连续 3 次自动压缩且没有任何文件修改时提前停止，防止压缩死亡循环。"""
+    (tmp_path / "big.txt").write_text("中" * 400, encoding="utf-8")
+    read_call = ToolCall(id="r", name="read_file", arguments='{"path": "big.txt"}')
+
+    class LoopReadLLM:
+        def __init__(self) -> None:
+            self.parent_done = False
+            self.seq = 0
+
+        async def stream_turn(
+            self, messages: list[Any], tools: list[Any] | None = None
+        ) -> AsyncIterator[StreamEvent]:
+            first = str(messages[0].get("content", "")) if messages else ""
+            if "CONTEXT CHECKPOINT COMPACTION" in first:
+                yield TurnComplete(AssistantTurn(content="摘要内容"), usage=TokenUsage(10, 5, 15))
+                return
+            tool_names = {t["function"]["name"] for t in (tools or [])}
+            if SUBAGENT_TOOL_NAME in tool_names:
+                if not self.parent_done:
+                    self.parent_done = True
+                    yield TurnComplete(
+                        AssistantTurn(
+                            content="",
+                            tool_calls=[_sub_call("s1", "只读不写", "读很多遍")],
+                        )
+                    )
+                else:
+                    yield TurnComplete(AssistantTurn(content="父收到止损"))
+                return
+            self.seq += 1
+            yield TurnComplete(
+                AssistantTurn(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id=f"r{self.seq}",
+                            name="read_file",
+                            arguments='{"path": "big.txt"}',
+                        )
+                    ],
+                ),
+                usage=TokenUsage(prompt_tokens=900, completion_tokens=10, total_tokens=910),
+            )
+
+    del read_call
+    session = SessionStore().create(tmp_path)
+    agent = _agent(
+        tmp_path,
+        session,
+        LoopReadLLM(),
+        max_context_tokens=1000,
+        compact_keep_tokens=1,
+    )
+    assert await agent.run(session, "派子代理") == "父收到止损"
+    tool_msgs = [m for m in _messages(session) if m.get("role") == "tool"]
+    assert "SUBAGENT_COMPACTION_STALL" in str(tool_msgs[0]["content"])
+
+
+async def test_subagent_max_turns_caps_child_without_capping_parent(tmp_path: Path) -> None:
+    """subagent_max_turns 限制子代理轮次而不缩短父代理轮次。"""
+    (tmp_path / "a.txt").write_text("hi", encoding="utf-8")
+    r1 = ToolCall(id="r1", name="read_file", arguments='{"path": "a.txt"}')
+    r2 = ToolCall(id="r2", name="read_file", arguments='{"path": "a.txt"}')
+    llm = ScriptedLLM(
+        [
+            _tool_turn(_sub_call("s1", "超轮次", "一直读")),
+            _tool_turn(r1),
+            _tool_turn(r2),
+            _final("父仍可继续"),
+        ]
+    )
+    session = SessionStore().create(tmp_path)
+    agent = _agent(tmp_path, session, llm, max_turns=10, subagent_max_turns=2)
+    assert await agent.run(session, "任务") == "父仍可继续"
+    tool_msgs = [m for m in _messages(session) if m.get("role") == "tool"]
+    assert "SUBAGENT_FAILED" in str(tool_msgs[0]["content"])
+    assert "最大模型请求次数 2" in str(tool_msgs[0]["content"])
+
+
+async def test_subagent_reasoning_effort_override_expert_and_fallback(tmp_path: Path) -> None:
+    """子代理支持显式 reasoning_effort、auto 清除继承、专家默认档位与不支持回退。"""
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    parent_llm = ScriptedLLM(
+        [
+            _tool_turn(
+                ToolCall(
+                    id="c1",
+                    name=SUBAGENT_TOOL_NAME,
+                    arguments=json.dumps(
+                        {"description": "低档单测", "prompt": "做1", "reasoning_effort": "low"},
+                        ensure_ascii=False,
+                    ),
+                ),
+                ToolCall(
+                    id="c2",
+                    name=SUBAGENT_TOOL_NAME,
+                    arguments=json.dumps(
+                        {"description": "自动档", "prompt": "做2", "reasoning_effort": "auto"},
+                        ensure_ascii=False,
+                    ),
+                ),
+                ToolCall(
+                    id="c3",
+                    name=SUBAGENT_TOOL_NAME,
+                    arguments=json.dumps(
+                        {"description": "专家档", "prompt": "做3", "role": "fast-tester"},
+                        ensure_ascii=False,
+                    ),
+                ),
+                ToolCall(
+                    id="c4",
+                    name=SUBAGENT_TOOL_NAME,
+                    arguments=json.dumps(
+                        {"description": "不支持档", "prompt": "做4", "reasoning_effort": "ultra"},
+                        ensure_ascii=False,
+                    ),
+                ),
+            ),
+            _final("全部完成"),
+        ]
+    )
+    created: list[tuple[str, str | None]] = []
+
+    def effort_factory(model_name: str, effort_value: str | None) -> LLM:
+        created.append((model_name, effort_value))
+        return _llm(ScriptedLLM([_final(f"ok:{model_name}:{effort_value}")]))
+
+    def resolver(model_name: str, effort_value: str | None) -> tuple[str | None, str | None]:
+        if effort_value == "ultra":
+            return None, f"模型 {model_name} 不支持 ultra，已回退为服务端默认（auto）"
+        return effort_value, None
+
+    features = AgentFeatures(
+        experts={
+            "fast-tester": ExpertSpec(
+                name="fast-tester",
+                title="单测专家",
+                description="快速补测试",
+                reasoning_effort="medium",
+            )
+        }
+    )
+    notices: list[str] = []
+    agent = _agent(
+        tmp_path,
+        parent,
+        parent_llm,
+        notices=notices,
+        model="m-main",
+        reasoning_effort="high",
+        llm_effort_factory=effort_factory,
+        effort_resolver=resolver,
+        features=features,
+    )
+    assert await agent.run(parent, "并行派工") == "全部完成"
+    await agent.aclose()
+
+    assert set(created) == {
+        ("m-main", "low"),
+        ("m-main", None),
+        ("m-main", "medium"),
+    }
+    assert any("不支持 ultra" in note for note in notices)
+
+
+async def test_subagent_write_scopes_injection_and_overlap_warning(tmp_path: Path) -> None:
+    """write_scopes 注入子代理硬边界提示，同批非 worktree 重叠范围发出告警。"""
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    llm = ScriptedLLM(
+        [
+            _tool_turn(
+                ToolCall(
+                    id="s1",
+                    name=SUBAGENT_TOOL_NAME,
+                    arguments=json.dumps(
+                        {
+                            "description": "改模块A",
+                            "prompt": "修改 a.py",
+                            "write_scopes": ["src/a.py", "tests/test_a.py"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                ToolCall(
+                    id="s2",
+                    name=SUBAGENT_TOOL_NAME,
+                    arguments=json.dumps(
+                        {
+                            "description": "改模块A相关",
+                            "prompt": "修改 src 下文件",
+                            "write_scopes": ["src"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            ),
+            _final("子1完成"),
+            _final("子2完成"),
+            _final("父完成"),
+        ]
+    )
+    notices: list[str] = []
+    agent = _agent(tmp_path, parent, llm, notices=notices)
+    assert await agent.run(parent, "并行改代码") == "父完成"
+
+    # 子代理系统提示词包含 Write Scope 硬边界
+    child_sys = [
+        req["messages"][0]["content"]
+        for req in llm.requests[1:3]
+        if req["messages"] and req["messages"][0]["role"] == "system"
+    ]
+    assert any("# Write Scope" in s and "`src/a.py`" in s for s in child_sys)
+    # 同一批非 worktree 子代理存在重叠范围（src 与 src/a.py），发出警告
+    assert any("write_scopes 重叠" in n for n in notices)
+
+
+async def test_read_only_run_command_concurrent_while_mutating_serial(tmp_path: Path) -> None:
+    """只读 run_command 在同批内自动并发执行，写命令仍严格串行。"""
+    from pydantic import BaseModel
+
+    from xsgent.agent.tools import Tool, ToolRegistry
+
+    in_flight = 0
+    max_concurrent: dict[str, int] = {"readonly": 0, "mutating": 0}
+    gate = asyncio.Event()
+    ro_arrived = 0
+
+    class FakeRunArgs(BaseModel):
+        command: str
+
+    async def fake_run(args: FakeRunArgs, _ctx: Any) -> str:
+        nonlocal in_flight, ro_arrived
+        in_flight += 1
+        bucket = "readonly" if args.command.startswith("git ") else "mutating"
+        max_concurrent[bucket] = max(max_concurrent[bucket], in_flight)
+        if bucket == "readonly":
+            ro_arrived += 1
+            if ro_arrived == 2:
+                gate.set()
+            await asyncio.wait_for(gate.wait(), timeout=2.0)
+        else:
+            await asyncio.sleep(0.02)
+        in_flight -= 1
+        return f"ok:{args.command}"
+
+    registry = ToolRegistry(tmp_path)
+    registry.register(
+        Tool(
+            name="run_command",
+            description="fake run",
+            args_model=FakeRunArgs,
+            handler=fake_run,
+            read_only=False,
+        )
+    )
+    llm = ScriptedLLM(
+        [
+            _tool_turn(
+                ToolCall(id="r1", name="run_command", arguments='{"command": "git status"}'),
+                ToolCall(id="r2", name="run_command", arguments='{"command": "git diff --stat"}'),
+            ),
+            _tool_turn(
+                ToolCall(id="w1", name="run_command", arguments='{"command": "echo 1 > a.txt"}'),
+                ToolCall(id="w2", name="run_command", arguments='{"command": "echo 2 > b.txt"}'),
+            ),
+            _final("完成"),
+        ]
+    )
+    session = SessionStore().create(tmp_path)
+    agent = Agent(
+        llm=_llm(llm),
+        registry=registry,
+        approval_service=ApprovalService(session, []),
+        max_parallel_tools=4,
+    )
+    assert await agent.run(session, "测并发") == "完成"
+    assert max_concurrent["readonly"] == 2
+    assert max_concurrent["mutating"] == 1

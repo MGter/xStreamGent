@@ -3,6 +3,7 @@
 import { api, callHere, state } from "./api.js";
 import { itemNode } from "./chat.js";
 import { chooseFolder, confirmBox, modal, promptText } from "./dialogs.js";
+import { downloadPath } from "./download.js";
 import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, markdown, openMenu, relativeTime, store, toast } from "./util.js";
 
 let hooks = {}; // app.js 提供：openSession(id)、newSession(cwd)、openSessions() → 各对话面板正看着的会话 id 集合
@@ -147,16 +148,24 @@ export async function openFolder(path) {
   fileSearch.value = "";
   fileSearch.placeholder = "搜索文件";
   searchBar.hidden = false;
+  // 远程工作区只能下载单个文件：整目录打包与上传都不提供
   filesHead.replaceChildren(crumbs(result.path), h("span.spacer"),
+    state.meta.remote ? "" : iconButton("download", "打包下载此目录（zip，不含 .git）", () => downloadPath(session, result.path)),
     state.meta.remote ? "" : iconButton("upload", "上传到此目录（也可以拖进来）", () => uploader.click()), iconButton("refresh", "刷新", () => openFolder(files.path)));
   const rows = result.entries.map((entry) => fileRow(entry.path, entry.name + (entry.folder ? "/" : ""), entry.folder));
   if (result.path) rows.unshift(fileRow(parentOf(result.path), "../", true));
   filesBody.replaceChildren(...(rows.length ? rows : [h("p.dim.empty", {}, "空目录")]));
 }
 
-const fileRow = (path, label, folder, note = "") =>
-  h("button.row.file" + (folder ? ".folder" : ""), { type: "button", onclick: () => (folder ? openFolder(path) : openFile(path)) },
+/** 目录里的一行：点开进入或预览；悬停（触屏上常显）时右侧有下载按钮，目录打成 zip。 */
+function fileRow(path, label, folder, note = "") {
+  const session = state.meta.id;
+  const open = h("button.open", { type: "button", onclick: () => (folder ? openFolder(path) : openFile(path)) },
     icon(folder ? "folder" : "file"), h("span", {}, note ? h("span.dim", {}, note + " ") : null, label));
+  const downloadable = label !== "../" && !(folder && state.meta.remote);
+  return h("div.row.file" + (folder ? ".folder" : ""), {}, open,
+    downloadable ? h("span.actions", {}, iconButton("download", folder ? `打包下载 ${label}（zip）` : `下载 ${label}`, () => downloadPath(session, path))) : null);
+}
 
 let searchTimer = 0;
 let searchRound = 0;
@@ -173,8 +182,6 @@ function scheduleSearch() {
       found.results.length || found.problem ? "" : h("p.dim.empty", {}, "没有找到"));
   }, 200);
 }
-
-const downloadUrl = (path) => `/api/download?${new URLSearchParams({ session: state.meta.id, path })}`;
 
 export async function openFile(path) {
   const file = await attempt(callHere("files.read", { path }));
@@ -201,7 +208,7 @@ function showFile(file, raw = false) {
   filesHead.replaceChildren(iconButton("back", fileSearch.value.trim() ? "返回搜索结果" : "返回目录", () => leaveFile(path)), h("b.path", { title: path }, path), h("span.spacer"),
     kind === "markdown" ? button(raw ? "排版" : "源码", () => showFile(file, !raw)) : "",
     file.editable ? button("编辑", () => editFile(file)) : "",
-    h("a.button.icon-button", { href: downloadUrl(path), download: "", title: "下载", ariaLabel: "下载" }, icon("download")), iconButton("refresh", "刷新", () => openFile(path)));
+    iconButton("download", "下载", () => downloadPath(state.meta.id, path)), iconButton("refresh", "刷新", () => openFile(path)));
   const body = kind === "message" ? h("p.dim.empty", {}, text)
     : kind === "markdown" && !raw ? h("div.markdown.document", { innerHTML: markdown(text) })
     : text ? codeView(text, path) : h("p.dim.empty", {}, "空文件");
@@ -323,7 +330,7 @@ export function showSubagents(rows) {
       h("button.row.agent", { type: "button", onclick: () => openSubagent(row.id) },
         h("span.agent-state." + row.status, {}, `● ${row.state}`), h("b", {}, " " + row.label),
         h("div", {}, row.description),
-        h("div.dim", {}, [row.model, row.tokens && `${row.tokens} tokens`].filter(Boolean).join(" · ")),
+        h("div.dim", {}, [row.model, row.effort, row.elapsed != null && `${row.elapsed}s`, row.tokens && `${row.tokens} tokens`].filter(Boolean).join(" · ")),
         row.error ? h("div.error", {}, row.error) : null)) : [h("p.dim.empty", {}, "还没有子代理。助手委派子任务时会显示在这里。")])));
 }
 

@@ -495,3 +495,83 @@ def test_result_tools_are_read_only(tmp_path: Path) -> None:
     for name in ("result_read", "result_search"):
         tool = registry.get(name)
         assert tool is not None and tool.read_only
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -n '1,80p' tests/test_providers.py",
+        "git diff 646a7557^ xsgent/subagent-7 -- src/xsgent/tui/app.py tests/test_web.py",
+        "cd /repo && grep -nE 'effort|providers' tests/test_tui.py | head -120",
+        "git -C /repo show HEAD:tests/test_cli.py",
+    ],
+)
+def test_inspect_commands_on_test_files_are_not_misclassified(command: str) -> None:
+    """用 sed/grep/git diff 看 tests/test_*.py 源码时，不误判为 test-output 或 generic-log-fold。"""
+    source = "\n".join(f"def test_case_{i}(): assert {i} == {i}" for i in range(180))
+    assert detect_pack(command, source) == PACK_HEAD_TAIL
+    # 在 12K 字符与 300 行以内直接原样返回，不被折叠
+    res = compact_output(source, command=command)
+    assert res.pack is None and not res.compacted
+    assert res.text == source
+
+    # 超出 12K 预算时只走结构保真的 head-tail，不走 test-output / generic-log-fold
+    huge = "\n".join(f"line_{i:04d} = " + "x" * 60 for i in range(400))
+    res_huge = compact_output(huge, command=command)
+    assert res_huge.pack == PACK_HEAD_TAIL
+    assert "[test-output 摘要]" not in res_huge.text
+    assert "[generic-log-fold 摘要]" not in res_huge.text
+    assert "line_0000" in res_huge.text and "line_0399" in res_huge.text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "timeout 28 uv run pytest -q tests/test_tui.py",
+        "uv run pytest tests/test_tui.py | tail -40",
+        "cd /repo && python3 -m pytest tests/test_cli.py",
+        "./build/codec_tests --gtest_filter=Codec.*",
+    ],
+)
+def test_real_test_runners_still_match_test_pack(command: str) -> None:
+    """真正执行测试（哪怕前面包了 timeout / uv run / cd 或后面接 tail）依然命中 test-output。"""
+    assert detect_pack(command, "some output") == PACK_TEST
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -n '1,40p' src/xsgent/cli.py",
+        "git status --short",
+        "git diff HEAD -- src/ tests/",
+        "git log -n 5 --oneline",
+        "grep -rn 'effort' src/xsgent | head -20",
+        "ls -la src/xsgent",
+        "cat README.md 2>&1 | wc -l",
+        "rg 'ModelPool' src/xsgent/",
+    ],
+)
+def test_is_read_only_shell_command_accepts_safe_inspect_commands(command: str) -> None:
+    """纯只读源码/仓库查看命令（含安全管道与 2>&1）允许同批自动并发。"""
+    assert output_filter.is_read_only_shell_command(command) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo hi > out.txt",
+        "cat a.txt >> b.txt",
+        "sed -i 's/a/b/g' src/a.py",
+        "find . -name '*.tmp' -delete",
+        "find . -exec rm {} +",
+        "git branch -D feat",
+        "git checkout main",
+        "uv run pytest -q",
+        "echo $(whoami)",
+        "echo `id`",
+        "cat a.py && rm b.py",
+    ],
+)
+def test_is_read_only_shell_command_rejects_mutations_and_unsafe_syntax(command: str) -> None:
+    """含写重定向、命令替换、原地改写或测试/变更命令的一律保持串行。"""
+    assert output_filter.is_read_only_shell_command(command) is False

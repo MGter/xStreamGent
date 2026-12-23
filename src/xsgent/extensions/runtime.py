@@ -66,6 +66,22 @@ class ExtensionRuntime:
         notes.extend(self.mcp.prompt_notes())
         return notes
 
+    def plugin_prompt_notes(self) -> list[str]:
+        """插件自身贡献的提示词片段（不含 MCP 服务器说明）。"""
+        return list(self._loaded.prompt_notes)
+
+    def mcp_prompt_notes(self) -> dict[str, str]:
+        """已就绪 MCP 服务器的使用说明，按服务器名索引（用于主/子代理按需裁剪）。"""
+        if self.mcp is None:
+            return {}
+        return self.mcp.prompt_notes_by_server()
+
+    def mcp_catalog(self) -> tuple[dict[str, object], ...]:
+        """已配置 MCP 服务器的暴露元信息（供遥测 context/snapshot 使用）。"""
+        if self.mcp is None:
+            return ()
+        return self.mcp.catalog_for_telemetry()
+
     def current_prompt_notes(self) -> list[str]:
         """不等待连接，返回此刻已知的提示词片段（插件说明 + 已就绪 MCP 服务器的说明）；预览用。"""
         notes = list(self._loaded.prompt_notes)

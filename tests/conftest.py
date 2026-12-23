@@ -51,6 +51,9 @@ def _isolated_xsgent_home(
     # 装了 clangd 的机器上默认工具列表会多出 lsp_*：测试默认关掉，需要的测试自己打开
     monkeypatch.setenv("XSGENT_CLANGD", "off")
 
+    # 不扫描真实主目录里其他 agent 的 skill；需要的测试自己指定目录
+    monkeypatch.setattr("xsgent.extensions.features.DEVICE_SKILL_DIRS", ())
+
     # 设置页、启动预取都会请求 /models：测试里默认不联网，需要的测试用 fake_models_client
     monkeypatch.setattr("xsgent.model_catalog._client", lambda *a, **k: FakeModelsClient(None))
 

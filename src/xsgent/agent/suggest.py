@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import TYPE_CHECKING
 
 from xsgent.agent.session import Session, is_checkpoint_message
@@ -92,6 +93,7 @@ async def generate_suggestions(llm: LLM, session: Session) -> list[str]:
     final_content: str | None = None
     deltas: list[str] = []
     usage = None
+    started = time.monotonic()
     try:
         async for event in llm.stream_turn(messages):
             if isinstance(event, TextDelta):
@@ -101,8 +103,23 @@ async def generate_suggestions(llm: LLM, session: Session) -> list[str]:
                 usage = event.usage
     except Exception:
         return []
+    elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+    from xsgent.agent.telemetry import usage_to_dict
+
+    session.record_telemetry(
+        "llm/call",
+        {
+            "purpose": "suggest",
+            "status": "ok",
+            "duration_ms": elapsed_ms,
+            "ttft_ms": None,
+            "reasoning_ms": 0,
+            "generation_ms": elapsed_ms,
+            "usage": usage_to_dict(usage),
+        },
+    )
     if usage is not None:
-        session.record_usage(usage)  # 建议调用也是真实模型调用，计入会话累计用量
+        session.record_usage(usage, purpose="suggest")  # 建议调用也是真实模型调用，计入会话累计用量
     return parse_suggestions(final_content if final_content else "".join(deltas))
 
 

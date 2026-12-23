@@ -19,7 +19,14 @@ from textual.widget import Widget
 from textual.widgets import Markdown
 
 from xsgent.llm import TokenUsage, ToolCall
-from xsgent.status import StatusPhase, StatusSnapshot, StatusTracker, format_elapsed
+from xsgent.status import (
+    StatusActivity,
+    StatusPhase,
+    StatusSnapshot,
+    StatusTracker,
+    format_elapsed,
+    format_tokens,
+)
 from xsgent.tui.widgets import (
     AssistantMessage,
     SystemLine,
@@ -38,6 +45,22 @@ if TYPE_CHECKING:
 _STOP = "stop"
 # 流式文本的滚动节流：太频繁调用 scroll_end 会让长文渲染变慢
 _SCROLL_INTERVAL = 0.08
+
+
+def step_usage_text(usage: TokenUsage, elapsed: float) -> str:
+    """本步耗时与上下行 token 的小字文本（与行模式渲染器一致）。"""
+    text = (
+        f"耗时 {format_elapsed(elapsed, precise=True)} · "
+        f"↑ {format_tokens(usage.prompt_tokens)} ↓ {format_tokens(usage.completion_tokens)}"
+    )
+    extras: list[str] = []
+    if usage.cached_tokens:
+        extras.append(f"缓存命中 {format_tokens(usage.cached_tokens)}")
+    if usage.reasoning_tokens:
+        extras.append(f"思考 {format_tokens(usage.reasoning_tokens)}")
+    if extras:
+        text += f"（{'，'.join(extras)}）"
+    return text
 
 
 class TuiRenderer:
@@ -153,6 +176,28 @@ class TuiRenderer:
         self._tracker.enter(phase, detail)
         self._app.refresh_activity()
 
+    def activity(self, activity: StatusActivity, detail: str = "") -> None:
+        """切换细分活动（思考/生成/阅读/搜索/修改/执行/验证/委派/压缩/等待审批）。"""
+        self._tracker.enter_activity(activity, detail)
+        self._app.refresh_activity()
+
+    def step_start(self, tokens_up: int = 0, *, estimated: bool = True) -> None:
+        """新的模型调用开始：重置本步计时并写入估算上行 token。"""
+        self._tracker.reset_step(tokens_up, estimated=estimated)
+        self._app.refresh_activity()
+
+    def step_update(self, tokens_down: int, *, estimated: bool = True) -> None:
+        """流式输出期间更新本步已收到的下行 token 估算。"""
+        self._tracker.update_tokens_down(tokens_down, estimated=estimated)
+        self._app.refresh_activity()
+
+    def step_usage(self, usage: TokenUsage, elapsed: float) -> None:
+        """模型调用结束：快照里的 token 换成真实值，并排队留一行本步小字。"""
+        if self._tracker.active:
+            self._tracker.set_step_usage(usage.prompt_tokens, usage.completion_tokens)
+        self._app.refresh_activity()
+        self._queue.put_nowait(("step_usage", (usage, elapsed)))
+
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         """冻结本轮耗时并收起实时活动行。"""
         del completed, show_elapsed
@@ -219,6 +264,10 @@ class TuiRenderer:
         elif kind == "notice":
             await self._mount(SystemLine(payload, kind="notice"))
             self._app.refresh_status()
+        elif kind == "step_usage":
+            usage, elapsed = payload
+            await self._close_stream()
+            await self._mount(SystemLine(step_usage_text(usage, elapsed), kind="info", style="dim"))
         elif kind == "warning":
             await self._mount(SystemLine(payload, kind="warning"))
         elif kind == "error":

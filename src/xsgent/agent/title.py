@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING
 
 from xsgent.agent.session import (
@@ -91,6 +92,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
     final_content: str | None = None
     deltas: list[str] = []
     usage = None
+    started = time.monotonic()
     try:
         async for event in llm.stream_turn(messages):
             if isinstance(event, TextDelta):
@@ -100,9 +102,24 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
                 usage = event.usage
     except Exception:
         return None
+    elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+    from xsgent.agent.telemetry import usage_to_dict
+
+    session.record_telemetry(
+        "llm/call",
+        {
+            "purpose": "title",
+            "status": "ok",
+            "duration_ms": elapsed_ms,
+            "ttft_ms": None,
+            "reasoning_ms": 0,
+            "generation_ms": elapsed_ms,
+            "usage": usage_to_dict(usage),
+        },
+    )
     if usage is not None:
         # 标题调用也是真实模型调用，计入会话累计用量
-        session.record_usage(usage)
+        session.record_usage(usage, purpose="title")
     raw = final_content if final_content else "".join(deltas)
     title = clean_title(raw)
     return title or None

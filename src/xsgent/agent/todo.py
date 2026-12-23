@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionToolParam
@@ -43,21 +43,14 @@ class TodoWriteArgs(BaseModel):
     """整表覆盖写入任务清单。"""
 
     todos: list[TodoItem] = Field(
-        description="完整的任务清单（覆盖旧清单）；同一时间最多一项 in_progress",
+        description="完整的任务清单（覆盖旧清单）；并行执行多个子任务时可同时有多项 in_progress",
         max_length=MAX_TODOS,
     )
-
-    @model_validator(mode="after")
-    def _one_in_progress(self) -> TodoWriteArgs:
-        active = sum(1 for item in self.todos if item.status == "in_progress")
-        if active > 1:
-            raise ValueError("同一时间最多只能有一项 in_progress")
-        return self
 
 
 TODO_TOOL_DESCRIPTION = (
     "维护本会话的任务清单（整表覆盖）。遇到需要 3 步以上的任务时先列清单；"
-    "开始某一步前把它标为 in_progress（同一时间只能有一项），做完立刻标为 completed，"
+    "开始某一步前把它标为 in_progress（并行委派子代理时可同时标记多项），做完立刻标为 completed，"
     "发现新步骤就加进去。简单的一两步任务不要用。返回当前清单。"
 )
 

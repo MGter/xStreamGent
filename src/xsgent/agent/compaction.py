@@ -11,20 +11,27 @@
 from __future__ import annotations
 
 import json  # 工具调用参数、非文本内容的展示
+import time  # 记录压缩耗时
 from dataclasses import dataclass  # 结果数据结构
 from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
 
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
 from xsgent.agent.goal import GoalStatus
 from xsgent.agent.session import Session, is_checkpoint_message
-from xsgent.config import DEFAULT_COMPACT_KEEP_TOKENS
 from xsgent.llm import LLM, TextDelta, TokenUsage, TurnComplete
+from xsgent.logs import get_logger
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam  # 消息类型
 
-# 历史估算达到预算的这个比例时触发自动压缩（对齐 OpenCode 的 ~80% 触发点）
+_log = get_logger(__name__)
+
+# 历史占用达到上下文预算的这个比例时触发自动压缩（留出 20% 给模型输出、工具定义与波动）
 AUTO_COMPACT_TRIGGER_RATIO = 0.8
+# 未显式指定保留量时，按上下文预算的比例保留最近对话原文（留足工作上下文，减少反复重读）
+COMPACT_KEEP_RATIO = 0.15
+# 自动按比例保留原文的封顶上限，防止超大窗口（如 1M）压完后尾部仍过重
+MAX_AUTO_KEEP_TOKENS = 80_000
 # 压缩后保留的最近对话量最多占预算的 1/4，保证压缩后还有足够空间继续工作
 MAX_KEEP_TOKENS_RATIO = 0.25
 
@@ -55,7 +62,8 @@ COMPACTION_SYSTEM_PROMPT = (
     "- Record what is already done and what remains, not a play-by-play of every turn.\n"
     "- If an earlier summary is present, merge it with the newer transcript and keep "
     "facts that are still valid.\n"
-    "- Be concise but complete. Do not call tools and do not ask questions."
+    "- Be concise and structured (aim for under 4,000 characters unless critical verbatim "
+    "constraints require more). Do not call tools and do not ask questions."
 )
 
 
@@ -191,22 +199,47 @@ def plan_keep_tail(
     return tail_start
 
 
-def effective_keep_tokens(max_context_tokens: int, keep_tokens: int) -> int:
-    """把保留预算限制在上下文预算的 1/4 内，避免压缩后仍接近上限。"""
+def auto_compact_threshold(max_context_tokens: int) -> int:
+    """按上下文预算比例计算的自动压缩触发点（80% 触发，留出 20% 空间）。"""
+    return max(1, int(max_context_tokens * AUTO_COMPACT_TRIGGER_RATIO))
+
+
+def effective_keep_tokens(max_context_tokens: int, keep_tokens: int | None) -> int:
+    """计算压缩后保留的最近原文预算，始终限制在上下文预算的 1/4 内。
+
+    ``keep_tokens`` 为 None 时按模型上下文的 ``COMPACT_KEEP_RATIO``（15%，上限 80K）计算；
+    显式传入时尊重调用方指定值。
+    """
     cap = max(1, int(max_context_tokens * MAX_KEEP_TOKENS_RATIO))
+    if keep_tokens is None:
+        proportional = max(1, int(max_context_tokens * COMPACT_KEEP_RATIO))
+        return min(proportional, MAX_AUTO_KEEP_TOKENS, cap)
     return max(0, min(keep_tokens, cap))
 
 
-def needs_auto_compaction(session: Session, system_prompt: str, max_context_tokens: int) -> bool:
-    """判断历史是否达到自动压缩阈值（system + 全部逻辑消息的估算 Token）。"""
+def needs_auto_compaction(
+    session: Session,
+    system_prompt: str,
+    max_context_tokens: int,
+    *,
+    observed_prompt_tokens: int | None = None,
+    delta_tokens: int = 0,
+) -> bool:
+    """判断历史是否达到自动压缩阈值。
+
+    优先使用上一轮服务端返回的真实 ``observed_prompt_tokens`` 加上本轮新增消息估算增量
+    （自动包含工具 Schema 且避免启发式估算 ±35% 偏差）；尚无真实用量时退回全文估算。
+    """
     if max_context_tokens <= 0 or len(session.messages) <= 1:
         return False
-    system_message = cast(
-        "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
-    )
-    total = estimate_messages_tokens([system_message, *session.messages])
-    threshold = max(1, int(max_context_tokens * AUTO_COMPACT_TRIGGER_RATIO))
-    return total >= threshold
+    if observed_prompt_tokens is not None and observed_prompt_tokens > 0:
+        total = observed_prompt_tokens + max(0, delta_tokens)
+    else:
+        system_message = cast(
+            "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
+        )
+        total = estimate_messages_tokens([system_message, *session.messages])
+    return total >= auto_compact_threshold(max_context_tokens)
 
 
 async def compact_session(
@@ -230,10 +263,7 @@ async def compact_session(
         raise ValueError(f"未知触发方式：{trigger!r}")
     if max_context_tokens <= 0:
         raise ValueError("max_context_tokens 必须大于 0")
-    keep = effective_keep_tokens(
-        max_context_tokens,
-        DEFAULT_COMPACT_KEEP_TOKENS if keep_tokens is None else keep_tokens,
-    )
+    keep = effective_keep_tokens(max_context_tokens, keep_tokens)
     tail_start = plan_keep_tail(messages, keep, force=force)
     if tail_start <= 0:
         return None
@@ -274,6 +304,16 @@ async def compact_session(
     deltas: list[str] = []
     final_content: str | None = None
     usage: TokenUsage | None = None
+    started = time.monotonic()
+    _log.info(
+        "上下文压缩开始 session=%s trigger=%s 压缩%d条 保留%d条 预算=%d 保留预算=%d",
+        session.id,
+        trigger,
+        len(prefix),
+        len(kept),
+        max_context_tokens,
+        keep,
+    )
     try:
         async for event in llm.stream_turn(request_messages):
             if isinstance(event, TextDelta):
@@ -281,16 +321,49 @@ async def compact_session(
             elif isinstance(event, TurnComplete):
                 final_content = event.turn.content
                 usage = event.usage
-    except Exception as exc:  # 模型失败/网络失败都变成压缩错误
+    except Exception as exc:  # 模型失败/网络失败都变成压缩错误；不修改会话日志
+        elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+        _log.warning(
+            "上下文压缩失败 session=%s 耗时%.2fs：%s",
+            session.id,
+            elapsed_ms / 1000,
+            exc,
+        )
         raise CompactionError(f"摘要请求失败：{exc}") from exc
 
+    elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
     summary = (final_content if final_content is not None else "".join(deltas)).strip()
     if not summary:
         raise CompactionError("模型返回了空摘要")
 
+    from xsgent.agent.telemetry import usage_to_dict
+
+    session.record_telemetry(
+        "llm/call",
+        {
+            "purpose": "compaction",
+            "status": "ok",
+            "duration_ms": elapsed_ms,
+            "ttft_ms": None,
+            "reasoning_ms": 0,
+            "generation_ms": elapsed_ms,
+            "usage": usage_to_dict(usage),
+            "trigger": trigger,
+        },
+    )
     if usage is not None:
         # 摘要调用是真实模型调用，计入会话累计用量（与标题生成一致）
-        session.record_usage(usage)
+        session.record_usage(usage, purpose="compaction")
+
+    _log.info(
+        "上下文压缩完成 session=%s trigger=%s 耗时%.2fs 摘要%d字 tokens=%s reasoning=%s",
+        session.id,
+        trigger,
+        time.monotonic() - started,
+        len(summary),
+        usage.total_tokens if usage is not None else "未知",
+        usage.reasoning_tokens if usage is not None else 0,
+    )
 
     old_checkpoint = 1 if session.compaction_summary is not None else 0
     new_boundary = session.compaction_boundary + len(prefix) - old_checkpoint

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -90,6 +91,8 @@ class Worker:
     current: str | None = None
     completed: int = 0
     last_post_seq: int = 0
+    active_ms: int = 0
+    asleep_ms: int = 0
     loop: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def line(self) -> str:
@@ -128,6 +131,9 @@ class SwarmRuntime:
         self.notice = on_notice
         self.task_timeout = task_timeout
         self._spawn_lock = asyncio.Lock()
+        self.started_mono = time.monotonic()
+        self.review_approvals = 0
+        self.review_rejections = 0
 
     # ---- worker 生命周期 ---------------------------------------------------------
 
@@ -193,15 +199,19 @@ class SwarmRuntime:
                 job = self._next_job(worker)
                 if job is None and not mentions:
                     worker.state = "asleep"  # 零 token：不调用模型，等任务板事件
+                    sleep_started = time.monotonic()
                     await self.board.wait_for_change(since, timeout=None)
+                    worker.asleep_ms += max(0, round((time.monotonic() - sleep_started) * 1000))
                     continue
                 worker.state = "active"
+                work_started = time.monotonic()
                 if mentions:
                     worker.last_post_seq = mentions[-1].seq
                 if job is None:
                     await self._answer_mentions(worker, mentions)
-                    continue
-                await self._work_on(worker, job, mentions)
+                else:
+                    await self._work_on(worker, job, mentions)
+                worker.active_ms += max(0, round((time.monotonic() - work_started) * 1000))
         except asyncio.CancelledError:
             worker.state = "stopped"
             raise
@@ -336,6 +346,29 @@ class SwarmRuntime:
         )
         return f"{self.board.render()}\n成员：\n{people}"
 
+    def summary_metrics(self) -> dict[str, Any]:
+        """汇总一次蜂群运行的量化指标（供 swarm/completed 遥测使用）。"""
+        tasks = list(self.board.tasks.values())
+        wall_ms = max(0, round((time.monotonic() - self.started_mono) * 1000))
+        active_total = sum(w.active_ms for w in self.workers.values())
+        asleep_total = sum(w.asleep_ms for w in self.workers.values())
+        speedup = round(active_total / wall_ms, 2) if wall_ms > 0 else 1.0
+        return {
+            "board_log_relpath": str(self.board.path.name) if self.board.path is not None else None,
+            "wall_ms": wall_ms,
+            "workers_spawned": len(self.workers),
+            "tasks_total": len(tasks),
+            "tasks_completed": sum(1 for t in tasks if t.status == "completed"),
+            "tasks_cancelled": sum(1 for t in tasks if t.status == "cancelled"),
+            "tasks_stuck": len(self.board.stuck()),
+            "total_attempts": sum(t.attempt for t in tasks),
+            "review_approvals": self.review_approvals,
+            "review_rejections": self.review_rejections,
+            "worker_active_ms_total": active_total,
+            "worker_asleep_ms_total": asleep_total,
+            "parallel_speedup_ratio": speedup,
+        }
+
     # ---- 工具 ---------------------------------------------------------------------
 
     def _common_tools(self, actor: str) -> list[Tool]:
@@ -459,6 +492,10 @@ class SwarmRuntime:
                 )
             except BoardError as exc:
                 raise ToolError(str(exc)) from exc
+            if args.approve:
+                self.review_approvals += 1
+            else:
+                self.review_rejections += 1
             return f"已{'通过' if args.approve else '退回'} {task.line()}"
 
         if verifier:

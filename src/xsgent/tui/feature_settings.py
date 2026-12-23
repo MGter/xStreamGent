@@ -13,8 +13,18 @@ from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Input, OptionList, Select, Static, Switch, TextArea
+from textual.widgets import (
+    Button,
+    Input,
+    OptionList,
+    Select,
+    SelectionList,
+    Static,
+    Switch,
+    TextArea,
+)
 from textual.widgets.option_list import Option
+from textual.widgets.selection_list import Selection
 
 from xsgent.extensions import features as feat
 
@@ -127,11 +137,17 @@ class _ListEditor(Vertical):
 class ExpertsEditor(_ListEditor):
     """专家（常驻子代理角色）：角色设定、默认 skill、工具范围、模型、隔离、是否常驻。"""
 
+    DEFAULT_CSS = """
+    ExpertsEditor #expert-skills { width: 1fr; height: 9; margin-right: 0; }
+    """
+
     prefix = "expert"
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, root: Path | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.items = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
+        self.choices = feat.skill_choices(root)  # 本机能找到的全部 skill
+        self._picked: set[str] = set()  # 当前专家选中的 skill（含被筛选隐藏的）
 
     def label(self, item: feat.ExpertConfig) -> str:
         pin = "★" if item.pinned else "·"
@@ -153,8 +169,12 @@ class ExpertsEditor(_ListEditor):
         yield Input(id="expert-description")
         yield Static("角色设定（追加到它的系统提示词）", classes="field-label")
         yield TextArea(id="expert-persona", soft_wrap=True)
-        yield Static("默认 skill（逗号分隔，见 Skills 页）", classes="field-label")
-        yield Input(id="expert-skills", placeholder="ffmpeg, cpp-build")
+        yield Static(
+            f"默认 skill（共 {len(self.choices)} 个，点一下或按空格勾选；已选的排在最前）",
+            classes="field-label",
+        )
+        yield Input(id="expert-skill-filter", placeholder="筛选：输入 skill 名或说明里的词")
+        yield SelectionList[str](id="expert-skills")
         yield Static("工具范围 / 隔离方式", classes="field-label")
         with Horizontal(classes="model-row"):
             yield Select(
@@ -178,21 +198,27 @@ class ExpertsEditor(_ListEditor):
         self.query_one("#expert-title", Input).value = item.title
         self.query_one("#expert-description", Input).value = item.description
         self.query_one("#expert-persona", TextArea).text = item.persona
-        self.query_one("#expert-skills", Input).value = ", ".join(item.skills)
+        self._picked = set(item.skills)
+        skill_filter = self.query_one("#expert-skill-filter", Input)
+        with skill_filter.prevent(Input.Changed):
+            skill_filter.value = ""
+        self._fill_skills()
         self.query_one("#expert-tools", Select).value = item.tools
         self.query_one("#expert-isolation", Select).value = item.isolation
         self.query_one("#expert-model", Input).value = item.model or ""
         self.query_one("#expert-pinned", Switch).value = item.pinned
 
     def read_form(self, item: feat.ExpertConfig) -> feat.ExpertConfig:
-        skills = [s.strip() for s in self.query_one("#expert-skills", Input).value.split(",")]
+        self._sync_picked()
+        kept = [name for name in item.skills if name in self._picked]  # 原有顺序不变
+        skills = kept + sorted(self._picked - set(kept))
         return item.model_copy(
             update={
                 "name": self.query_one("#expert-name", Input).value.strip(),
                 "title": self.query_one("#expert-title", Input).value.strip(),
                 "description": self.query_one("#expert-description", Input).value.strip(),
                 "persona": self.query_one("#expert-persona", TextArea).text.strip(),
-                "skills": [s for s in skills if s],
+                "skills": skills,
                 "tools": self.query_one("#expert-tools", Select).value,
                 "isolation": self.query_one("#expert-isolation", Select).value,
                 "model": self.query_one("#expert-model", Input).value.strip() or None,
@@ -200,10 +226,54 @@ class ExpertsEditor(_ListEditor):
             }
         )
 
+    def _fill_skills(self) -> None:
+        """按筛选词重画 skill 列表：已选的在前；选了但本机找不到的也列出来，方便取消。"""
+        needle = self.query_one("#expert-skill-filter", Input).value.strip().lower()
+        known = {skill.name for skill in self.choices}
+        rows: list[tuple[str, feat.Skill | None]] = [
+            (name, None) for name in sorted(self._picked - known)
+        ]
+        rows.extend((skill.name, skill) for skill in self.choices)
+        if needle:
+            rows = [
+                (name, skill)
+                for name, skill in rows
+                if needle in name.lower() or (skill and needle in skill.description.lower())
+            ]
+        rows.sort(key=lambda row: row[0] not in self._picked)  # 稳定排序：组内顺序不变
+        box = self.query_one("#expert-skills", SelectionList)
+        box.clear_options()
+        box.add_options(
+            Selection(_skill_label(name, skill), name, name in self._picked) for name, skill in rows
+        )
+
+    def _sync_picked(self) -> None:
+        """把列表里看得见的勾选状态并回 _picked（被筛选隐藏的保持原样）。"""
+        box = self.query_one("#expert-skills", SelectionList)
+        visible = {box.get_option_at_index(i).value for i in range(box.option_count)}
+        self._picked = (self._picked - visible) | set(box.selected)
+
+    @on(Input.Changed, "#expert-skill-filter")
+    def _filter_skills(self, event: Input.Changed) -> None:
+        event.stop()
+        self._sync_picked()
+        self._fill_skills()
+
     def save(self) -> None:
         self.commit()
         feat.check_experts(self.items)
         feat.save_experts(self.items)
+
+
+def _skill_label(name: str, skill: feat.Skill | None) -> Text:
+    text = Text(no_wrap=True, overflow="ellipsis")
+    text.append(name, style="bold")
+    if skill is None:
+        text.append("  [未找到]", style="dim")
+        return text
+    text.append(f"  [{feat.SKILL_SOURCE_LABELS[skill.source]}] ", style="dim")
+    text.append(skill.description[:80])
+    return text
 
 
 class HooksEditor(_ListEditor):
@@ -308,7 +378,9 @@ class SkillsEditor(Vertical):
         )
         yield Static(
             "新增 skill：在下列目录建 <名字>/SKILL.md（开头 --- name / description ---），"
-            f"同名时后者覆盖前者：\n{dirs}",
+            f"同名时后者覆盖前者：\n{dirs}\n"
+            "本机其他 agent 的 skill 只在「专家」页供勾选，被专家选中才加载；"
+            f'要多扫描几个目录，在 {feat.skills_state_path()} 里加 "extra_dirs": ["目录"]。',
             classes="key-note",
         )
 

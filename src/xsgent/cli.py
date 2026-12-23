@@ -9,6 +9,7 @@ import os  # --remote 的密码环境变量
 import sys  # 用来指定进程退出码、判断是否为终端
 import time  # run 的耗时统计
 from collections.abc import Callable, Sequence  # 回调与 responders 参数类型
+from dataclasses import replace  # 补全上下文合并 settings
 from datetime import datetime  # 会话时间展示
 from pathlib import Path  # 工作目录路径类型
 from typing import TYPE_CHECKING, Any  # readline 模块等“任意类型”
@@ -16,7 +17,10 @@ from typing import TYPE_CHECKING, Any  # readline 模块等“任意类型”
 import click  # 命令行参数解析、子命令、错误提示
 from rich.console import Console  # 终端输出（这里主要用来安全地打印文本）
 
-from xsgent import __version__  # 启动横幅显示的版本号
+from xsgent import (
+    __version__,  # 启动横幅显示的版本号
+    persona,  # /name 保存全局名称
+)
 from xsgent.agent.approval import (  # 审批服务与终端应答者
     ApprovalResponder,
     ApprovalService,
@@ -54,14 +58,20 @@ from xsgent.agent.subagent import (  # 一次性子代理：/tools 展示与提�
 )
 from xsgent.agent.title import ensure_session_title  # 首次对话后生成会话标题
 from xsgent.agent.tools import ToolRegistry  # 工具注册表
+from xsgent.app import commands, downloads, zmodem
+from xsgent.app import providers as provider_service
+from xsgent.app.zmodem import TransferResult
 from xsgent.config import (  # 配置加载与模型名校验
+    DEFAULT_PROVIDER_ID,
     ConfigError,
     Settings,
+    all_providers,
     find_model_price,
     load_settings,
     model_display,
     model_label,
     normalize_model_name,
+    resolve_model,
     xsgent_home,
 )
 from xsgent.extensions.mcp_client import McpManager, McpServerState  # MCP 连接状态
@@ -98,6 +108,7 @@ async def _run_agent_turn(
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
     output_schema: dict[str, Any] | None = None,
+    read_only_turn: bool = False,
 ) -> str | None:
     """运行一个回合前先占住会话（跨进程租约），并同步别处（TUI / Web / 命令行）写入的改动。
 
@@ -108,6 +119,9 @@ async def _run_agent_turn(
         change = session.sync_external()
         if change is not None:
             printer.info(f"⚠ 此会话在别处有更新，已同步后再继续：{change.describe()}")
+        extra_kwargs: dict[str, Any] = _swarm_kwargs(swarm_workers)
+        if read_only_turn:
+            extra_kwargs["read_only_turn"] = True
         return await _run_agent_turn_unlocked(
             settings,
             question,
@@ -118,7 +132,7 @@ async def _run_agent_turn(
             extensions=extensions,
             take_interjections=take_interjections,
             output_schema=output_schema,
-            **_swarm_kwargs(swarm_workers),
+            **extra_kwargs,
         )
     finally:
         if lease is not None:
@@ -137,6 +151,7 @@ async def _run_agent_turn_unlocked(
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
     output_schema: dict[str, Any] | None = None,
+    read_only_turn: bool = False,
 ) -> str | None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
@@ -146,26 +161,58 @@ async def _run_agent_turn_unlocked(
     并把插件/服务器的使用说明追加到系统提示词。
     """
     extension_notes: list[str] = []
+    mcp_notes: dict[str, str] = {}
     if settings.web_search is not None and registry.get("web_search") is None:
         from xsgent.agent.web_search import register_web_search_tool
 
         register_web_search_tool(registry, settings.web_search)
     if extensions is not None:
-        extension_notes = await extensions.prepare_turn(registry, printer.notice)
+        prepared = await extensions.prepare_turn(registry, printer.notice)
+        if hasattr(extensions, "plugin_prompt_notes") and hasattr(extensions, "mcp_prompt_notes"):
+            extension_notes = extensions.plugin_prompt_notes()
+            mcp_notes = extensions.mcp_prompt_notes()
+        else:
+            extension_notes = prepared
     # skill / 钩子 / 专家：每回合按文件重新装配，设置界面改完下一回合生效
     from xsgent.extensions.features import load_features
 
     features = load_features(registry.root)
+    if extensions is not None and hasattr(extensions, "mcp_catalog"):
+        features.agent.mcp_catalog = extensions.mcp_catalog()
     for tool in features.tools:
         if registry.get(tool.name) is None:
             registry.register(tool)
     extension_notes = [*extension_notes, *features.notes]
+    # 上下文预算与思考强度校验：依赖模型目录缓存
+    from xsgent import model_catalog
+    from xsgent.config import DEFAULT_COMPACT_KEEP_TOKENS
+
     # 会话显式指定了模型就用会话模型，否则用全局默认配置
     model = session.model or settings.model
-    turn_settings = (
-        settings.model_copy(update={"model": model}) if model != settings.model else settings
+    requested_effort = effective_effort(settings, session)
+    effort, effort_notice = model_catalog.resolve_effective_effort(
+        settings, model, requested_effort
     )
+    if effort_notice is not None:
+        printer.notice(effort_notice)
+    turn_settings = settings
+    if (model, effort) != (settings.model, settings.reasoning_effort):
+        turn_settings = settings.model_copy(update={"model": model, "reasoning_effort": effort})
     llm = LLM(turn_settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
+    # 上下文预算：显式配置 > 模型目录上报窗口 > 默认兜底；压缩保留量未显式配置时按比例计算
+    effective_max_context, _ = model_catalog.effective_context_budget(settings, model)
+    explicit_keep = (
+        settings.compact_keep_tokens
+        if (
+            settings.compact_keep_tokens_explicit
+            or settings.compact_keep_tokens != DEFAULT_COMPACT_KEEP_TOKENS
+        )
+        else None
+    )
+    compact_effort = model_catalog.compaction_reasoning_effort(settings, model, effort)
+    compact_llm: LLM | None = None
+    if compact_effort != effort:
+        compact_llm = LLM(turn_settings.model_copy(update={"reasoning_effort": compact_effort}))
     # 配了 judge_model 且与当前有效模型不同时，评估器单独用一个模型客户端；否则复用主客户端
     judge_llm: LLM | None = None
     if settings.judge_model and settings.judge_model != model:
@@ -175,7 +222,9 @@ async def _run_agent_turn_unlocked(
     cleaning_llm: LLM | None = None
     if cleaning is not None and cleaning.model != model:
         cleaning_llm = LLM(turn_settings.model_copy(update={"model": cleaning.model}))
-    printer.set_context(model=model, permission=session.permission.describe())
+    printer.set_context(
+        model=model_with_effort(model, effort), permission=session.permission.describe()
+    )
     approval_responders: list[ApprovalResponder] = []
     if responders is None:
         if _stdin_is_interactive():
@@ -184,30 +233,49 @@ async def _run_agent_turn_unlocked(
         approval_responders.extend(responders)
     approval = ApprovalService(session, responders=approval_responders)
     reasoning = _ReasoningFolder(printer)
+    effective_registry = (
+        registry.fork(include=lambda tool: tool.read_only) if read_only_turn else registry
+    )
     agent = Agent(
         llm=llm,
+        compact_llm=compact_llm,  # 上下文压缩用客户端（模型支持 low 思考时自动降级提速）
+        context_budget_for=lambda child_model: model_catalog.effective_context_budget(
+            settings, child_model
+        )[0],
         judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
         instruction_cleaning=cleaning,  # 过长 AGENTS.md 先清洗再注入（None 关闭）
         cleaning_llm=cleaning_llm,  # 清洗用客户端（None 时用 llm）
-        registry=registry,
+        registry=effective_registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
-        max_context_tokens=settings.max_context_tokens,  # 上下文预算
-        compact_keep_tokens=settings.compact_keep_tokens,  # 压缩后保留的最近原文量
+        max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
+        compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
         max_turns=settings.max_turns,  # 单个回合内最多请求模型多少次
-        max_subagent_depth=settings.max_subagent_depth,  # 子代理最大嵌套深度
+        subagent_max_turns=settings.subagent_max_turns,  # 子代理单回合上限
+        max_subagent_depth=0 if read_only_turn else settings.max_subagent_depth,
         max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
         subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
+        subagent_inherit_mcp=settings.subagent_inherit_mcp,  # 子代理默认不传 MCP
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
         output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
         structured_max_attempts=settings.structured_max_attempts,  # 结构化输出最多尝试次数
         model=model,  # 当前有效模型（子代理默认继承）
-        extra_prompt_notes=extension_notes,  # 插件/MCP 服务器的使用说明
+        reasoning_effort=effort,  # 当前有效思考强度（子代理可继承或单独指定）
+        extra_prompt_notes=extension_notes,  # 插件/skill 说明
+        mcp_prompt_notes=mcp_notes,  # MCP 服务器说明（按服务器隔离，子代理默认不继承）
         take_interjections=take_interjections,  # 回合中用户插话（TUI）
-        checkpoints=settings.checkpoints,  # 回合前 git 检查点（/rewind）
+        checkpoints=False if read_only_turn else settings.checkpoints,  # 回合前 git 检查点
         features=features.agent,  # 专家、skill 加载器、钩子
         llm_factory=lambda child_model: LLM(  # 子代理按需切换模型时创建客户端
             turn_settings.model_copy(update={"model": child_model})
+        ),
+        llm_effort_factory=lambda child_model, child_effort: LLM(
+            turn_settings.model_copy(
+                update={"model": child_model, "reasoning_effort": child_effort}
+            )
+        ),
+        effort_resolver=lambda child_model, child_effort: model_catalog.resolve_effective_effort(
+            settings, child_model, child_effort
         ),
         on_text=reasoning.wrap(printer.text),  # 模型文本 → 直接打印（先收起思考过程）
         on_reasoning=reasoning.add,  # 推理模型的思考过程 → 折叠成一条
@@ -240,8 +308,12 @@ async def _run_agent_turn_unlocked(
             try:
                 await agent.aclose()  # 关闭子代理切模型时由工厂创建的额外客户端
             finally:
+                if compact_llm is not None:
+                    await compact_llm.aclose()
                 if judge_llm is not None:
                     await judge_llm.aclose()  # 单独的评估器客户端也要关闭
+                if cleaning_llm is not None:
+                    await cleaning_llm.aclose()
                 await llm.aclose()  # 关闭 HTTP 客户端，释放连接
     return answer
 
@@ -352,10 +424,18 @@ async def _compact_session_turn(
     instruction: str,
 ) -> None:
     """手动 /compact：用一次模型调用把较早历史压成交接摘要。"""
+    from xsgent import model_catalog
+
     model = session.model or settings.model
-    turn_settings = (
-        settings.model_copy(update={"model": model}) if model != settings.model else settings
-    )
+    effort = effective_effort(settings, session)
+    compact_effort = model_catalog.compaction_reasoning_effort(settings, model, effort)
+    turn_settings = settings
+    if (model, compact_effort) != (settings.model, settings.reasoning_effort):
+        turn_settings = settings.model_copy(
+            update={"model": model, "reasoning_effort": compact_effort}
+        )
+    effective_budget, _ = model_catalog.effective_context_budget(settings, model)
+    effective_keep = model_catalog.effective_compact_keep(settings, effective_budget)
     llm = LLM(turn_settings)
     renderer.start_status()
     renderer.status(StatusPhase.COMPACTING, "")
@@ -366,8 +446,8 @@ async def _compact_session_turn(
                 result = await compact_session(
                     llm,
                     session,
-                    max_context_tokens=settings.max_context_tokens,
-                    keep_tokens=settings.compact_keep_tokens,
+                    max_context_tokens=effective_budget,
+                    keep_tokens=effective_keep,
                     trigger="manual",
                     instruction=instruction or None,
                     force=True,
@@ -530,6 +610,9 @@ def _format_model_picker(settings: Settings, current: str) -> list[str]:
     for index, model in enumerate(model_choices(settings), start=1):
         option = options.get(model)
         marker = "（当前）" if model == current else ""
+        provider = resolve_model(settings, model).provider
+        if provider.id != DEFAULT_PROVIDER_ID:  # 其他来源的模型：写明来自哪里
+            marker = f" · {provider.label}{marker}"
         if option is None:
             lines.append(f"  {index}. {model}{marker}")
             continue
@@ -556,6 +639,10 @@ def _resolve_model_argument(settings: Settings, argument: str) -> str:
         if 1 <= index <= len(choices):
             return choices[index - 1]
         raise ValueError(f"模型序号超出范围：{text}（可选 1-{len(choices)}）")
+    # 只写了模型 id、而它只在一个其他来源里出现：补上来源前缀
+    owners = [name for name in choices if resolve_model(settings, name).model == text]
+    if len(owners) == 1:
+        return owners[0]
     return text
 
 
@@ -631,9 +718,22 @@ def _input_prompt(user_name: str) -> str:
     return f"{user_name} › "
 
 
+def _continues(line: str) -> bool:
+    """行尾是单个反斜杠：还没写完，接着读下一行（成对的反斜杠是想输入反斜杠本身）。"""
+    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
+
+
 def _read_line(user_name: str) -> str:
-    """读取一行聊天输入；单独成函数，测试时可以替换掉。"""
-    return input(_input_prompt(user_name))
+    """读取一条聊天输入；单独成函数，测试时可以替换掉。
+
+    行尾写一个 ``\\`` 再回车是续行：继续读下一行（提示符 ``… ``），拼成多行一起提交。
+    """
+    line = input(_input_prompt(user_name))
+    parts: list[str] = []
+    while _continues(line):
+        parts.append(line[:-1])
+        line = input("… ")
+    return "\n".join([*parts, line])
 
 
 def _instruction_cleaning(settings: Settings, model: str) -> InstructionCleaning | None:
@@ -794,76 +894,36 @@ def session_stats_text(
     if can_delegate:
         schemas.append(subagent_tool_schema())
     price = find_model_price(settings, session.model or settings.model)
-    return format_stats(session, prompt, schemas, price=price)
+    base = format_stats(session, prompt, schemas, price=price)
+    if session.store is not None and session.path is not None and session.path.is_file():
+        try:
+            from xsgent.app.audit import build_session_audit, format_audit_text
+
+            audit = build_session_audit(session.store, session.id, price=price)
+            return base + "\n\n" + format_audit_text(audit, full=False)
+        except Exception:
+            return base
+    return base
 
 
-# 交互模式里 /help 列出的斜杠命令；补全候选按这个顺序展示
-SLASH_COMMANDS = (
-    "/tools",
-    "/permission",
-    "/name",
-    "/model",
-    "/session",
-    "/compact",
-    "/goal",
-    "/mcp",
-    "/plugins",
-    "/clear",
-    "/exit",
-    "/help",
-    "/prompt",
-    "/stats",
-    "/checkpoints",
-    "/rewind",
-    "/history",
-    "/swarm",
-    "/jobs",
-    "/remote",
-    "/ssh",
-)
+# 交互模式里 /help 列出的斜杠命令；补全候选按命令表顺序展示
+SLASH_COMMANDS = commands.names()
 REMOTE_SUBCOMMANDS = ("cd", "status", "off")
 
 
-def _slash_candidates(line: str, settings: Settings | None = None) -> list[str]:
-    """按当前输入行给出要替换“当前词”的斜杠命令候选。"""
-    if not line.startswith("/"):
-        return []  # 普通聊天内容不补全，留给 readline 的默认行为
-    if " " not in line:
-        return [command for command in SLASH_COMMANDS if command.startswith(line)]
-
-    command, _, rest = line.partition(" ")
-    arguments = rest.split()
-    if line.endswith(" "):  # 光标在空格后：正在输入下一个全新参数
-        prefix = ""
+def _slash_candidates(
+    line: str,
+    settings: Settings | None = None,
+    context: commands.CompletionContext | None = None,
+) -> list[str]:
+    """按当前输入行给出要替换“当前词”的斜杠命令候选（委托命令表）。"""
+    if context is None:
+        effective = commands.CompletionContext(settings=settings)
+    elif settings is not None:
+        effective = replace(context, settings=settings)
     else:
-        prefix = arguments[-1] if arguments else ""
-        arguments = arguments[:-1]
-    if arguments:
-        return []  # 暂不补全第二个及之后的参数
-    if command == "/permission":
-        return [preset for preset in PRESETS if preset.startswith(prefix)]
-    if command == "/name":
-        return [target for target in ("user", "agent") if target.startswith(prefix)]
-    if command == "/session" and "rename".startswith(prefix):
-        return ["rename"]
-    if command == "/goal":
-        return [sub for sub in GOAL_ARGUMENT_COMPLETIONS if sub.startswith(prefix)]
-    if command == "/mcp" and "restart".startswith(prefix):
-        return ["restart"]
-    if command == "/remote":
-        return [sub for sub in REMOTE_SUBCOMMANDS if sub.startswith(prefix)]
-    if command == "/ssh":
-        from xsgent.terminal import ssh_config_hosts
-
-        return [host for host in ("local", *ssh_config_hosts()) if host.startswith(prefix)]
-    if command == "/model":
-        models = ["default"]
-        if settings is not None:
-            from xsgent.model_catalog import model_choices
-
-            models.extend(m for m in model_choices(settings) if m != "default")
-        return [model for model in models if model.startswith(prefix)]
-    return []
+        effective = context
+    return commands.candidates(line, effective)
 
 
 def _make_slash_completer(readline_module: Any, settings: Settings | None = None) -> Any:
@@ -1012,15 +1072,163 @@ class _ReasoningFolder:
         return wrapped
 
 
-def skill_command(name: str, argument: str, root: Path) -> str | None:
-    """``/<skill 名> [要求]``：带上该 skill 的正文作为本次提问；不是 skill 返回 None。"""
+def skill_command(
+    name: str, argument: str, root: Path, *, session: Session | None = None
+) -> str | None:
+    """``/<skill 名> [要求]``：带上该 skill 的正文作为本次提问；不是 skill 返回 None。
+
+    提示词命令（/init、/review、/security-review 等）先由命令表展开成提问文本。
+    """
+    prompt = commands.prompt_for(name, argument, root)
+    if prompt is not None:
+        return prompt
     from xsgent.extensions.features import discover_skills
 
     skill = next((s for s in discover_skills(root) if s.enabled and f"/{s.name}" == name), None)
     if skill is None:
         return None
+    body = skill.body()
+    if session is not None:
+        session.record_telemetry(
+            "skill/used",
+            {
+                "skill_name": skill.name,
+                "source": skill.source,
+                "channel": "slash_command",
+                "agent": "user",
+                "body_chars": len(body),
+                "ok": True,
+                "error": None,
+            },
+        )
     request = argument.strip() or "按这个 skill 的流程开始，先确认需要的信息。"
-    return f"[使用 skill：{skill.name}]\n{skill.body()}\n\n---\n任务：{request}"
+    return f"[使用 skill：{skill.name}]\n{body}\n\n---\n任务：{request}"
+
+
+EFFORT_LABELS = {
+    "auto": "自动（不指定，由服务端决定）",
+    "off": "关闭思考",
+    "minimal": "最少",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "很高",
+    "max": "最高",
+    "ultra": "超强",
+    "persistent": "持久",
+}
+
+
+def effective_effort(settings: Settings, session: Session) -> str | None:
+    """这个会话实际生效的思考强度：会话指定的优先，否则是全局设置；None 表示不发参数。"""
+    if session.reasoning_effort is None:
+        return settings.reasoning_effort
+    return None if session.reasoning_effort == "auto" else session.reasoning_effort
+
+
+def model_with_effort(model: str, effort: str | None) -> str:
+    """状态栏与脚注里的模型名：指定了思考强度时带上档位。"""
+    return f"{model} · {effort}" if effort else model
+
+
+def effort_command(
+    argument: str, *, settings: Settings, session: Session, renderer: ChatRenderer
+) -> None:
+    """/effort：查看或设置本会话的思考强度；default 清除会话指定，回到全局设置。"""
+    from xsgent import model_catalog
+
+    text = argument.strip().lower()
+    model_name = session.model or settings.model
+    supported = model_catalog.model_reasoning_efforts(settings, model_name)
+    has_caps = model_catalog.has_model_reasoning_efforts(settings, model_name)
+    if not text:
+        current = effective_effort(settings, session) or "auto"
+        source = "全局设置" if session.reasoning_effort is None else "本会话指定"
+        option_text = " / ".join(["auto", *supported])
+        cap_hint = (
+            f"当前模型 {model_name} 声明支持：{' / '.join(supported)}。"
+            if has_caps
+            else "不是所有模型都支持每个档位，服务端不接受时会原样报错。"
+        )
+        renderer.info(
+            f"思考强度：{current}（{EFFORT_LABELS.get(current, current)}；{source}）\n"
+            f"可选：{option_text}；/effort default 回到全局设置。{cap_hint}"
+        )
+        return
+    target = (
+        None if text in ("default", "reset", "inherit") else ("off" if text == "none" else text)
+    )
+    try:
+        changed = session.set_reasoning_effort(target)
+    except ValueError as exc:
+        renderer.error(str(exc))
+        return
+    current = effective_effort(settings, session) or "auto"
+    state = "已设为" if changed else "已经是"
+    renderer.info(
+        f"思考强度{state} {current}（{EFFORT_LABELS.get(current, current)}），"
+        "下一次模型请求起生效。"
+    )
+    if has_caps and current != "auto" and current not in supported:
+        renderer.warning(
+            f"注意：当前模型 {model_name} 仅声明支持 {' / '.join(supported)}，"
+            "下一次请求时将自动回退为服务端默认（auto），切换支持该档位的模型后生效。"
+        )
+
+
+async def providers_command(argument: str, *, settings: Settings, renderer: ChatRenderer) -> None:
+    """/providers：列出模型来源；``test [id]`` 做连通性测试（列模型，再真正说一句话）。"""
+    action, _, rest = argument.strip().partition(" ")
+    if action != "test":
+        renderer.info(provider_service.describe_providers(settings))
+        return
+    wanted = rest.strip()
+    targets = [
+        provider
+        for provider in all_providers(settings, include_disabled=True)
+        if not wanted or provider.id == wanted
+    ]
+    if not targets:
+        renderer.error(f"没有这个模型来源：{wanted}（/providers 查看全部）")
+        return
+    for provider in targets:
+        renderer.info(f"正在测试 {provider.id}（{provider.base_url}）…")
+        result = await provider_service.test_provider(settings, provider)
+        lines = "\n".join(f"  {step}" for step in result.steps)
+        (renderer.info if result.ok else renderer.warning)(
+            f"{provider.id}：{result.summary}\n{lines}"
+        )
+
+
+def download_command(
+    argument: str,
+    *,
+    session: Session,
+    root: Path,
+    renderer: ChatRenderer,
+    send: Callable[[Path, str], TransferResult] | None = None,
+) -> None:
+    """/download：把工作区里的文件经终端的 ZMODEM（sz）发到本机；目录先打成 zip。
+
+    不带参数时列出对话里提到的文件。``send(root, 路径)`` 由 TUI 传入（发送前要先让出终端）。
+    """
+    target, listing = downloads.choose(root, session.messages, argument)
+    if target is None:
+        renderer.info(listing)
+        return
+    try:
+        if send is not None:
+            result = send(root, target)
+        else:
+            with downloads.materialize(root, downloads.plan(root, target)) as path:
+                result = zmodem.send(path)
+    except (ValueError, OSError) as exc:
+        renderer.error(f"无法下载：{exc}")
+        return
+    if result.ok:
+        renderer.info(f"{result.message}：{target}")
+    else:
+        renderer.warning(result.message)
 
 
 def _swarm_kwargs(workers: int | None) -> dict[str, Any]:
@@ -1168,29 +1376,43 @@ async def _handle_slash_command(
     """处理 /tools、/session、/clear、/exit 等命令，返回 (会话, 是否继续)。"""
     name, _, argument = command.partition(" ")  # 取命令名和参数，例如 /tools
     argument = argument.strip()
+    canonical = commands.resolve(name)
+    context = commands.CommandContext(
+        settings=settings,
+        session=session,
+        store=store,
+        root=root,
+        renderer=renderer,
+        provider=provider,
+        extensions=extensions,
+        frontend="line",
+    )
+    result = await commands.dispatch(f"{canonical} {argument}".strip(), context)
+    if result is not None:
+        return result.session, result.keep_going
+    name = canonical  # 旧分支按正式名匹配，别名（/quit、/permissions 等）同样生效
     mcp = extensions.mcp if extensions is not None else None
 
     if name == "/exit":
         return session, False  # 结束聊天循环
 
     if name == "/help":
-        renderer.info(
-            "命令：/tools 列出工具；/prompt 查看当前系统提示词；/stats 效率统计；"
-            "/checkpoints 列出检查点；/rewind <#n> 恢复文件到第 n 回合前；"
-            "/history 会话期间的 git 历史；"
-            "/swarm [-n 人数] <目标> 蜂群协作（/swarm board 看任务板）；"
-            "/permission [预设|forget <序号|all>] 查看或切换权限、撤销审批记忆；"
-            "/name [user|agent <名字>] 查看或设置聊天名称；"
-            "/model [序号|模型名|标签|default] 查看或切换当前会话模型；"
-            "/session 查看当前会话；/session rename <标题> 改名；/session archive 归档；"
-            "/compact [关注点] 把较早上下文压缩为摘要；"
-            "/goal [条件|pause|resume|clear|budget <N>] 设置或管理长任务目标；"
-            "/mcp [restart [名字]] 查看或重连 MCP 服务器；/plugins 查看插件；"
-            "/remote [账号@IP[:目录]] 连接远程工作区，/remote cd <目录> 换工作区，"
-            "/remote off 断开；"
-            "/ssh [账号@主机|local] 在终端面板里打开 SSH（TUI / Web）；"
-            "/clear 开始新会话；/exit 退出。"
+        descriptions = commands.describe()
+        lines = ["命令："]
+        for item in commands.names():
+            summary, usage = descriptions.get(item, ("", ""))
+            label = f"{item} {usage}".strip() if usage else item
+            lines.append(f"  {label}  {summary}")
+        lines.append(
+            "别名：/new、/reset → /clear；/quit → /exit；/plugin → /plugins；"
+            "/permissions → /permission；/usage、/cost → /stats；"
+            "/tasks、/bashes → /jobs；/settings → /config；/code-review → /review。"
         )
+        renderer.info("\n".join(lines))
+        return session, True
+
+    if name == "/download":
+        download_command(argument, session=session, root=root, renderer=renderer)
         return session, True
 
     if name == "/mcp":
@@ -1284,8 +1506,10 @@ async def _handle_slash_command(
         target, new_name = parts
         try:
             if target in ("user", "me"):
+                key = "user_name"
                 changed = session.set_names(user_name=new_name)
             elif target in ("agent", "bot"):
+                key = "agent_name"
                 changed = session.set_names(agent_name=new_name)
             else:
                 renderer.info(f"未知对象：{target}；用法：/name user <名字> 或 /name agent <名字>")
@@ -1298,6 +1522,16 @@ async def _handle_slash_command(
             renderer.info(f"名称已更新：用户 {session.user_name}；助手 {session.agent_name}")
         else:
             renderer.info(f"名称未变化：用户 {session.user_name}；助手 {session.agent_name}")
+        # 会话名没变也要保存：全局默认可能还是旧的
+        try:
+            persona.update_identity(key, getattr(session, key))
+        except OSError as exc:
+            renderer.error(f"未能保存为全局默认，仅当前会话生效：{exc}")
+            return session, True
+        if env_name := persona.identity_env_override(key):
+            renderer.info(f"已保存为全局默认，但环境变量 {env_name} 优先，新会话仍用它的值。")
+        else:
+            renderer.info("已保存为全局默认，新会话也会使用。")
         return session, True
 
     if name == "/model":
@@ -1476,6 +1710,8 @@ def _successor_session(store: SessionStore, root: Path, session: Session) -> Ses
     new_session.set_names(user_name=session.user_name, agent_name=session.agent_name)
     if session.model is not None:
         new_session.set_model(session.model)
+    if session.reasoning_effort is not None:
+        new_session.set_reasoning_effort(session.reasoning_effort)
     return new_session
 
 
@@ -1575,10 +1811,12 @@ def _chat_loop(
                 continue
 
             question: str | None
+            read_only_turn = False
             if text.startswith("/"):  # 斜杠命令不发给模型
                 name, _, argument = text.partition(" ")
+                canonical = commands.resolve(name)
                 swarm_workers = None
-                if name == "/goal":
+                if canonical == "/goal":
                     # /goal 设置/恢复时会返回要立即运行的提问文本
                     question = _handle_goal_command(
                         argument.strip(),
@@ -1586,21 +1824,31 @@ def _chat_loop(
                         renderer=renderer,
                         max_rounds=settings.goal_max_rounds,
                     )
-                elif name == "/swarm":
+                elif canonical == "/swarm":
                     parsed = swarm_command(argument, session, renderer)
                     question, swarm_workers = parsed if parsed is not None else (None, None)
-                elif name == "/remote":
+                elif canonical == "/remote":
                     question = None
                     new_root = _chat_remote_command(argument.strip(), local_root, renderer)
                     if new_root is not None:
                         root, provider = new_root, workspace_provider()
                         session = _successor_session(store, root, session)
                         renderer.info(f"已开始新会话：{session.id}")
-                elif name not in SLASH_COMMANDS and (
-                    skill_question := skill_command(name, argument, root)
+                elif (
+                    spec := commands.COMMANDS.get(canonical)
+                ) is not None and spec.prompt is not None:
+                    # 提示词命令（/plan、/init、/review、/security-review 等）展开成提问交给模型
+                    question = commands.prompt_for(canonical, argument.strip(), root)
+                    if question is None:
+                        question = skill_command(canonical, argument, root, session=session)
+                    elif canonical == "/plan":
+                        read_only_turn = True
+                elif canonical not in commands.names() and (
+                    skill_question := skill_command(name, argument, root, session=session)
                 ):
                     question = skill_question
                 else:
+                    previous = session
                     session, keep_going = asyncio.run(
                         _handle_slash_command(
                             text,
@@ -1615,6 +1863,14 @@ def _chat_loop(
                     )
                     if not keep_going:
                         return
+                    if session is not previous:
+                        renderer.set_names(
+                            user_name=session.user_name, agent_name=session.agent_name
+                        )
+                        renderer.set_context(
+                            model=session.model or settings.model,
+                            permission=session.permission.describe(),
+                        )
                     question = None
                 if question is None:
                     continue
@@ -1626,10 +1882,14 @@ def _chat_loop(
             try:
                 registry = workspace_registry(
                     root,
+                    command_timeout=settings.command_timeout_seconds,
                     confine_to_root=confines_to_workspace(session.permission),
                     provider=provider,
                     web_search=settings.web_search,
                 )
+                turn_kwargs = _swarm_kwargs(swarm_workers)
+                if read_only_turn:
+                    turn_kwargs["read_only_turn"] = True
                 asyncio.run(
                     _run_agent_turn(
                         settings,
@@ -1638,7 +1898,7 @@ def _chat_loop(
                         session,
                         renderer,
                         extensions=extensions,
-                        **_swarm_kwargs(swarm_workers),
+                        **turn_kwargs,
                     )
                 )
             except LLMError as exc:  # 模型请求失败：打印错误，聊天继续
@@ -2095,6 +2355,7 @@ def run(
     renderer.user(question)
     registry = workspace_registry(
         cwd,
+        command_timeout=settings.command_timeout_seconds,
         confine_to_root=confines_to_workspace(session.permission),
         provider=provider,
         web_search=settings.web_search,
@@ -2401,3 +2662,286 @@ def remote_check(target: str) -> None:
     if not passed:
         raise SystemExit(1)
     click.echo("远程工作区自检通过。")
+
+
+@main.group()
+def audit() -> None:
+    """会话日志审计、脱敏导出、统计图表、双轨审核与 RSI 分析（设计 0010）。"""
+
+
+@audit.command("export")
+@click.argument("session_id", required=False, shell_complete=_complete_session_id)
+@click.option("--latest", is_flag=True, help="导出最近一次会话。")
+@click.option("--since", default=None, help="跨会话导出时间窗口（如 7d / 24h）。")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=None,
+    help="仅统计指定工作区。",
+)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["json", "md", "html", "bundle"]),
+    default="json",
+    show_default=True,
+    help="导出格式。",
+)
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None, help="输出路径。")
+@click.option(
+    "--redact",
+    "profile",
+    type=click.Choice(["standard", "strict"]),
+    default="standard",
+    show_default=True,
+    help="脱敏档位。",
+)
+@click.option("--unsafe-no-redact", is_flag=True, help="显式关闭脱敏（报告将打 UNREDACTED 警告）。")
+@click.option("--include-messages", is_flag=True, help="在 json/md 中包含完整对话正文。")
+@click.option("--correlate-runtime-log", is_flag=True, help="旧会话可选回补 xsgent.log 耗时。")
+@click.option("--dry-run", is_flag=True, help="仅执行脱敏预审（绝不回显明文敏感值）。")
+def audit_export(
+    session_id: str | None,
+    latest: bool,
+    since: str | None,
+    cwd: Path | None,
+    fmt: str,
+    out_path: Path | None,
+    profile: str,
+    unsafe_no_redact: bool,
+    include_messages: bool,
+    correlate_runtime_log: bool,
+    dry_run: bool,
+) -> None:
+    """导出单会话审计包或跨会话趋势报告。"""
+    from xsgent.app.audit import (
+        build_multi_session_audit,
+        export_session_audit,
+        format_multi_text,
+        parse_since_days,
+        render_multi_html,
+    )
+
+    store = SessionStore()
+    effective_profile = "none" if unsafe_no_redact else profile
+
+    if since is not None:
+        multi = build_multi_session_audit(
+            store,
+            since_days=parse_since_days(since),
+            cwd=cwd,
+            correlate_runtime_log=correlate_runtime_log,
+        )
+        if dry_run:
+            click.echo(
+                json.dumps({"dry_run": True, "scope": multi["scope"]}, ensure_ascii=False, indent=2)
+            )
+            return
+        if fmt == "html":
+            content = render_multi_html(multi)
+            target = out_path or Path(f"audit-multi-{since}.html")
+        elif fmt == "md":
+            content = format_multi_text(multi) + "\n"
+            target = out_path or Path(f"audit-multi-{since}.md")
+        else:
+            content = json.dumps(multi, ensure_ascii=False, indent=2) + "\n"
+            target = out_path or Path(f"audit-multi-{since}.json")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        click.echo(f"已导出跨会话审计报告：{target}（{multi['scope']['session_count']} 个会话）")
+        return
+
+    if latest or not session_id:
+        target_id = store.latest(cwd).id if (latest or cwd is not None) else store.latest().id
+    else:
+        target_id = session_id
+
+    price = None
+    try:
+        loaded = store.load(target_id)
+        settings = _load_settings()
+        price = find_model_price(settings, loaded.model or settings.model)
+    except Exception:
+        pass
+
+    result = export_session_audit(
+        store,
+        target_id,
+        fmt=fmt,  # type: ignore[arg-type]
+        out_path=out_path,
+        profile=effective_profile,  # type: ignore[arg-type]
+        price=price,
+        include_messages=include_messages,
+        correlate_runtime_log=correlate_runtime_log,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        click.echo(json.dumps(result["redaction"], ensure_ascii=False, indent=2))
+        return
+    red = result["redaction"]
+    click.echo(
+        f"已导出会话审计（{fmt}）：{result['output']} · "
+        f"脱敏档位 {red['profile']}（命中 {red['hits']} 处）"
+    )
+
+
+@audit.command("stats")
+@click.argument("session_id", required=False, shell_complete=_complete_session_id)
+@click.option("--since", default=None, help="跨会话统计时间窗口（如 7d / 14d）。")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=None,
+)
+@click.option("--full", is_flag=True, help="显示完整工具明细与改进建议。")
+@click.option("--correlate-runtime-log", is_flag=True, help="旧会话可选回补 xsgent.log 耗时。")
+def audit_stats(
+    session_id: str | None,
+    since: str | None,
+    cwd: Path | None,
+    full: bool,
+    correlate_runtime_log: bool,
+) -> None:
+    """在终端展示会话或跨会话的 Unicode 统计图表。"""
+    from xsgent.app.audit import (
+        build_multi_session_audit,
+        build_session_audit,
+        format_audit_text,
+        format_multi_text,
+        parse_since_days,
+    )
+
+    store = SessionStore()
+    if since is not None:
+        multi = build_multi_session_audit(
+            store,
+            since_days=parse_since_days(since),
+            cwd=cwd,
+            correlate_runtime_log=correlate_runtime_log,
+        )
+        click.echo(format_multi_text(multi))
+        return
+    target_id = session_id or (store.latest(cwd).id if cwd is not None else store.latest().id)
+    doc = build_session_audit(store, target_id, correlate_runtime_log=correlate_runtime_log)
+    click.echo(format_audit_text(doc, full=full))
+
+
+@audit.command("review")
+@click.argument("session_id", shell_complete=_complete_session_id)
+@click.option("--approve", is_flag=True, help="标记审核通过。")
+@click.option("--flag", "flag_note", default=None, help="标记问题并写明原因。")
+@click.option("--actionable", "action_note", default=None, help="标记为待 RSI 迭代改进项。")
+@click.option("--tag", "tags", multiple=True, help="附加标签（可重复）。")
+@click.option("--llm", "use_llm", is_flag=True, help="调用当前模型对脱敏审计 JSON 做二次复核。")
+@click.option("--show", is_flag=True, help="查看已有审核记录。")
+def audit_review(
+    session_id: str,
+    approve: bool,
+    flag_note: str | None,
+    action_note: str | None,
+    tags: tuple[str, ...],
+    use_llm: bool,
+    show: bool,
+) -> None:
+    """安全与质量双轨审核留痕（独立保存于 audit-review.json）。"""
+    from xsgent.app.audit import (
+        append_review_entry,
+        build_session_audit,
+        load_review,
+        run_llm_review,
+    )
+
+    store = SessionStore()
+    if show or (not approve and flag_note is None and action_note is None and not use_llm):
+        click.echo(json.dumps(load_review(store, session_id), ensure_ascii=False, indent=2))
+        return
+    if approve:
+        doc = append_review_entry(store, session_id, verdict="approved", tags=list(tags))
+        click.echo(f"已标记审核通过：{session_id}（共 {len(doc['entries'])} 条记录）")
+    if flag_note is not None:
+        doc = append_review_entry(
+            store, session_id, verdict="flagged", note=flag_note, tags=list(tags)
+        )
+        click.echo(f"已标记问题：{session_id}（共 {len(doc['entries'])} 条记录）")
+    if action_note is not None:
+        doc = append_review_entry(
+            store, session_id, verdict="actionable", note=action_note, tags=list(tags)
+        )
+        click.echo(f"已标记待改进：{session_id}（共 {len(doc['entries'])} 条记录）")
+    if use_llm:
+        settings = _load_settings()
+        audit_doc = build_session_audit(store, session_id)
+        analysis = asyncio.run(run_llm_review(settings, audit_doc))
+        append_review_entry(
+            store,
+            session_id,
+            verdict="flagged" if audit_doc["diagnostics"]["findings"] else "approved",
+            reviewer="llm",
+            note=analysis[:4000],
+            tags=["llm-review", *tags],
+        )
+        click.echo(analysis)
+
+
+@audit.command("rsi")
+@click.option("--since", default="14d", show_default=True, help="时间窗口（如 14d / 7d / all）。")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=None,
+)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["md", "json"]),
+    default="md",
+    show_default=True,
+)
+@click.option("--out", "out_path", type=click.Path(path_type=Path), default=None)
+def audit_rsi(since: str, cwd: Path | None, fmt: str, out_path: Path | None) -> None:
+    """输出跨会话 Failure Registry 失败登记表与 RSI 改进优先级。"""
+    from xsgent.app.audit import build_rsi_report, format_rsi_markdown, parse_since_days
+
+    days = None if since.lower() == "all" else parse_since_days(since)
+    report = build_rsi_report(SessionStore(), since_days=days, cwd=cwd)
+    text = (
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+        if fmt == "json"
+        else format_rsi_markdown(report) + "\n"
+    )
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(text, encoding="utf-8")
+        click.echo(f"已写入 RSI 报告：{out_path}")
+    else:
+        click.echo(text, nl=False)
+
+
+@audit.command("to-eval")
+@click.argument("session_id", shell_complete=_complete_session_id)
+@click.option("--turn", "turn_id", default=None, help="指定回合 turn_id。")
+@click.option("--name", required=True, help="新回归任务目录名（slug）。")
+@click.option("--out", "out_root", type=click.Path(path_type=Path), default=None)
+@click.option("--dry-run", is_flag=True, help="仅做脱敏预审，不写盘。")
+def audit_to_eval(
+    session_id: str,
+    turn_id: str | None,
+    name: str,
+    out_root: Path | None,
+    dry_run: bool,
+) -> None:
+    """将真实失败回合脱敏生成 evals/tasks/<name>/ 回归测试骨架。"""
+    from xsgent.app.audit import generate_eval_skeleton
+
+    result = generate_eval_skeleton(
+        SessionStore(),
+        session_id,
+        name=name,
+        turn_id=turn_id,
+        out_root=out_root,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    click.echo(f"已生成 eval 任务骨架：{result['task_dir']}")

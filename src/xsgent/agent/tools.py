@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio  # 异步执行 shell 命令、等待超时
 import contextlib  # contextlib.suppress：忽略指定的异常
+import contextvars  # 跨 asyncio 任务传递单次工具遥测上下文，不破坏 execute 签名兼容
 import difflib  # edit_file 返回变更片段
 import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
@@ -48,13 +49,15 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
     # ChatCompletionToolParam 是 OpenAI SDK 里 tools 参数每一项的类型
     from openai.types.chat import ChatCompletionToolParam
 
+    from xsgent.agent.telemetry import ToolExecMeta
     from xsgent.config import WebSearchConfig
     from xsgent.remote.client import RemoteWorkspace
 
 # 工具输出最多保留多少字符；超过就截断，避免上下文被撑爆
 MAX_OUTPUT_CHARS = 20_000
-# shell 命令的默认超时时间（秒）
-COMMAND_TIMEOUT_SECONDS = 30.0
+# shell 命令的默认超时时间（秒）与单次调用允许的最大超时（秒）
+COMMAND_TIMEOUT_SECONDS = 120.0
+MAX_COMMAND_TIMEOUT_SECONDS = 600.0
 # 升权理由的最大长度
 MAX_JUSTIFICATION_CHARS = 500
 # 是否运行在 Windows 上（决定 shell、进程终止与编码方式）
@@ -159,6 +162,15 @@ class RunCommandArgs(BaseModel):
     """在工作目录中执行一条 shell 命令；可选地申请一次性升权。"""
 
     command: str = Field(description="要执行的 shell 命令")
+    timeout_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        le=MAX_COMMAND_TIMEOUT_SECONDS,
+        description=(
+            f"可选：本次命令超时时间（秒），上限 {int(MAX_COMMAND_TIMEOUT_SECONDS)} 秒；"
+            "省略时使用默认超时（长构建/全量测试可按需调大，无需手写 timeout 包裹）。"
+        ),
+    )
     background: bool = Field(
         default=False,
         description=(
@@ -233,6 +245,8 @@ class ToolContext:
     provider: SandboxProvider | None = None
     files: FileStateTracker | None = None  # 读写状态跟踪；None 表示不检查
     spill_dir: Path | None = None  # 长输出留底目录（会话目录）；None 用本进程临时目录
+    telemetry: ToolExecMeta | None = None  # 单次工具执行的结构化元信息收集器（设计 0010）
+    on_bg_job_exit: Callable[[Any], None] | None = None  # 后台命令退出时的遥测回调
 
     def record_file(self, path: Path) -> None:
         if self.files is not None:
@@ -414,6 +428,8 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
 
     shown = context.display_path(path)
     note = syntax_note(path, args.content)
+    if context.telemetry is not None and note:
+        context.telemetry.syntax_error_detected = True
     if previous is None:
         return f"已写入 {shown}（{len(args.content)} 字符）" + note
     if previous == args.content:
@@ -493,7 +509,10 @@ async def _edit_file(args: EditFileArgs, context: ToolContext) -> str:
     from xsgent.agent.syntax_check import syntax_note
 
     diff = _edit_diff(text, updated, shown)
-    return f"已编辑 {shown}（替换 {replaced} 处）\n{diff}" + syntax_note(path, updated)
+    note = syntax_note(path, updated)
+    if context.telemetry is not None and note:
+        context.telemetry.syntax_error_detected = True
+    return f"已编辑 {shown}（替换 {replaced} 处）\n{diff}" + note
 
 
 def _windows_oem_encoding() -> str:
@@ -599,23 +618,41 @@ def _compact_command_output(text: str, command: str, context: ToolContext) -> st
     from xsgent.agent.result_tools import save_spill, spill_notice
 
     result = compact_output(text, command=command)
+    cmd = context.telemetry.cmd if context.telemetry is not None else None
+    if cmd is not None:
+        cmd.output_raw_chars = result.original_chars
+        cmd.output_compacted = result.compacted
+        cmd.filter_pack = result.pack
     if not result.compacted:
         return result.text
     try:
         ref = save_spill(context, redact(text))
     except OSError:  # 留底失败不影响结果
         return result.text
+    if cmd is not None:
+        cmd.spill_ref = ref
     return f"{result.text}\n{spill_notice(ref, result.original_lines)}"
 
 
 async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
     """run_command 工具的实现：沙箱包装、超时杀进程树、输出分类。"""
+    from xsgent.agent.telemetry import ReasonCode, ToolStatus
+
     policy = context.effective_policy
+    meta = context.telemetry
+    cmd = meta.ensure_cmd(args.command, timeout_seconds=timeout) if meta is not None else None
+    if cmd is not None:
+        cmd.sandbox_mode = policy.mode.value
+        cmd.escalated = args.sandbox_permissions is not None
+        cmd.background = args.background
     confined: ConfinedArgv | None = None
     exec_argv: list[str] | None = None
     if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
         provider = context.provider
         if provider is None:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_UNAVAILABLE
             raise ToolError(
                 f"[sandbox: unavailable under {policy.mode.value}] "
                 "没有可用的沙箱后端（bwrap/Landlock/Windows ACL），命令未执行。"
@@ -624,6 +661,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         try:
             confined = provider.confine(shell_argv(args.command), policy)
         except SandboxUnavailable as exc:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_UNAVAILABLE
             raise ToolError(
                 f"[sandbox: unavailable under {policy.mode.value}] {exc}。"
                 + escalation_hint(policy.mode, tool_name="run_command")
@@ -633,15 +673,20 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     try:
         proc = await _spawn_command(args.command, exec_argv, context)
     except OSError as exc:  # 无法启动进程
+        if meta is not None:
+            meta.status = ToolStatus.FAILED
+            meta.reason_code = ReasonCode.TOOL_EXCEPTION
         raise ToolError(f"无法启动命令：{exc}") from exc
 
     if args.background:
         from xsgent.agent.background import JOBS
 
         try:
-            job = await JOBS.start(args.command, proc)
+            job = await JOBS.start(args.command, proc, on_exit=context.on_bg_job_exit)
         except RuntimeError as exc:
             raise ToolError(str(exc)) from exc
+        if cmd is not None:
+            cmd.job_id = job.id
         return (
             f"已在后台启动 {job.id}（pid {proc.pid}）：{args.command}\n"
             f'用 command_output(job_id="{job.id}", wait_seconds=10) 查看输出，'
@@ -656,6 +701,11 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         await proc.wait()  # 回收子进程，避免留下僵尸进程
         if IS_WINDOWS and context.provider is not None:
             _restore_windows_labels(context)
+        if cmd is not None:
+            cmd.timed_out = True
+        if meta is not None:
+            meta.status = ToolStatus.TIMEOUT
+            meta.reason_code = ReasonCode.COMMAND_TIMEOUT
         raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止") from exc
 
     stdout = _decode(raw_stdout)
@@ -663,20 +713,32 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     combined = _combine_output(stdout, stderr)
     output = await asyncio.to_thread(_compact_command_output, combined, args.command, context)
     returncode = proc.returncode if proc.returncode is not None else 1
+    if cmd is not None:
+        cmd.exit_code = returncode
 
     if returncode != 0 and confined is not None:
         # Windows 的 cmd 会把重定向失败等拒绝信息打到 stdout，分类时合并两路输出
         detail_text = combined if IS_WINDOWS else stderr
         failure = classify_failure(confined, returncode, detail_text)
         if failure is ConfinedFailure.RUNNER_FAILURE:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_RUNNER_FAILURE
             detail = stderr.strip() or f"退出码 {returncode}"
             raise ToolError(f"沙箱启动失败，命令未执行：{detail}")
         if failure is ConfinedFailure.DENIED:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_DENIED
             raise ToolError(
                 f"[sandbox: command-write-denied under {policy.mode.value}] "
                 f"退出码：{returncode}\n{output}\n"
                 + escalation_hint(policy.mode, tool_name="run_command")
             )
+
+    if returncode != 0 and meta is not None:
+        meta.status = ToolStatus.FAILED
+        meta.reason_code = ReasonCode.NONZERO_EXIT
 
     if output:
         return f"退出码：{returncode}\n{output}"
@@ -711,6 +773,14 @@ def _prune_unused_defs(schema: dict[str, Any]) -> None:
 
 ESCALATION_FIELDS = ("sandbox_permissions", "justification")
 ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "run_command"})
+
+
+_CURRENT_TELEMETRY: contextvars.ContextVar[ToolExecMeta | None] = contextvars.ContextVar(
+    "xsgent_current_telemetry", default=None
+)
+_CURRENT_BG_EXIT: contextvars.ContextVar[Callable[[Any], None] | None] = contextvars.ContextVar(
+    "xsgent_current_bg_exit", default=None
+)
 
 
 class ToolRegistry:
@@ -822,31 +892,55 @@ class ToolRegistry:
         arguments: str,
         *,
         policy: SandboxExecutionPolicy | None = None,
+        telemetry: ToolExecMeta | None = None,
+        on_bg_job_exit: Callable[[Any], None] | None = None,
     ) -> str:
         """按模型给出的 JSON 参数执行工具。失败抛出 ToolError。"""
+        from xsgent.agent.telemetry import ReasonCode, ToolStatus
+
         tool = self._tools.get(name)
         if tool is None:
+            if telemetry is not None:
+                telemetry.status = ToolStatus.FAILED
+                telemetry.reason_code = ReasonCode.INVALID_ARGS
             raise ToolError(f"未知工具：{name}")
+        if telemetry is not None:
+            telemetry.source = tool.source
         args: Any
         if tool.args_model is not None:
             try:
                 # 把模型给的 JSON 字符串解析并校验成对应的 Pydantic 对象
                 args = tool.args_model.model_validate_json(arguments or "{}")
             except ValidationError as exc:
+                if telemetry is not None:
+                    telemetry.status = ToolStatus.FAILED
+                    telemetry.reason_code = ReasonCode.INVALID_ARGS
                 raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
         else:
             try:
                 args = json.loads(arguments or "{}")
             except json.JSONDecodeError as exc:
+                if telemetry is not None:
+                    telemetry.status = ToolStatus.FAILED
+                    telemetry.reason_code = ReasonCode.INVALID_ARGS
                 raise ToolError(f"工具 {name} 的参数不是合法 JSON：{exc}") from exc
             if not isinstance(args, dict):
+                if telemetry is not None:
+                    telemetry.status = ToolStatus.FAILED
+                    telemetry.reason_code = ReasonCode.INVALID_ARGS
                 raise ToolError(f"工具 {name} 的参数必须是 JSON 对象")
         effective = policy if policy is not None else self.default_policy()
+        effective_telemetry = telemetry if telemetry is not None else _CURRENT_TELEMETRY.get()
+        effective_bg_exit = on_bg_job_exit if on_bg_job_exit is not None else _CURRENT_BG_EXIT.get()
+        if effective_telemetry is not None:
+            effective_telemetry.source = tool.source
         context = replace(
             self.context,
             confine=effective.mode is not SandboxMode.DANGER_FULL_ACCESS,
             policy=effective,
             provider=self.provider,
+            telemetry=effective_telemetry,
+            on_bg_job_exit=effective_bg_exit,
         )
         return await tool.handler(args, context)
 
@@ -949,9 +1043,10 @@ def build_default_registry(
         )
     )
 
-    # run_command 需要超时参数，用一个闭包把它固定下来
+    # run_command 需要超时参数，用一个闭包把它固定下来（单次调用可通过 timeout_seconds 覆盖）
     async def run_command_handler(args: RunCommandArgs, context: ToolContext) -> str:
-        return await _run_command(args, context, command_timeout)
+        effective = args.timeout_seconds if args.timeout_seconds is not None else command_timeout
+        return await _run_command(args, context, effective)
 
     if IS_WINDOWS:
         shell_label = "cmd.exe /c"
@@ -973,7 +1068,9 @@ def build_default_registry(
                 f"执行一条 shell 命令（{shell_label}），返回退出码和输出。"
                 + sandbox_desc
                 + "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
-                + f"超过 {command_timeout:g} 秒会被终止。"
+                + f"默认超过 {command_timeout:g} 秒会被终止"
+                + f"（可通过 timeout_seconds 调整，最长 {MAX_COMMAND_TIMEOUT_SECONDS:g} 秒；"
+                + "长期运行任务用 background=true）。"
             ),
             args_model=RunCommandArgs,
             handler=run_command_handler,

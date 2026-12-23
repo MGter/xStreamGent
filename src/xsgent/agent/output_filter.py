@@ -33,6 +33,9 @@ from dataclasses import dataclass
 # 超过任一阈值才精简；小输出原样返回（仍然脱敏）
 COMPACT_THRESHOLD_CHARS = 4000
 COMPACT_THRESHOLD_LINES = 120
+# 只读源码/diff 查看命令（sed/grep/git diff 等）的放宽阈值：预算内原样保留，超限走 head-tail
+INSPECT_THRESHOLD_CHARS = 12_000
+INSPECT_THRESHOLD_LINES = 300
 # 精简后交给模型的文本预算（字符）
 DEFAULT_BUDGET_CHARS = 12_000
 # 单个规则包的耗时预算（秒），超时熔断回退开头 + 结尾
@@ -252,17 +255,355 @@ def head_tail(text: str, budget: int = DEFAULT_BUDGET_CHARS) -> tuple[str, int]:
 # 规则包选择
 # ---------------------------------------------------------------------------
 
-_RE_CMD_TEST = re.compile(
-    r"(?i)(\bpy\.?test\b|-m\s+pytest|\bctest\b|\bgtest\b|_tests?\b|\btests?_\w+|"
-    r"\bunittest\b|\bgo\s+test\b|\bcargo\s+test\b|\bmake\s+(?:test|check)\b|"
-    r"\bninja\s+(?:test|check)\b|--gtest_|\bnpm\s+(?:run\s+)?test\b)"
+_RE_CMD_TEST_EXE = re.compile(
+    r"(?i)^(?:py\.?test|ctest|gtest|unittest|.*_tests?|tests?_\w+)$"
 )
-_RE_CMD_COMPILE = re.compile(
-    r"(?i)(\bc?make\b|\bninja\b|\bgcc\b|\bg\+\+|\bclang(?:\+\+)?\b|\bc\+\+\b|\bcc\b|"
-    r"\bcl(?:\.exe)?\s|\bmsbuild\b|\bmeson\b|\bscons\b|\bbazel\s+build\b|\bcargo\s+build\b|"
-    r"\bcolcon\b|\bnvcc\b)"
+_RE_CMD_COMPILE_EXE = re.compile(
+    r"(?i)^(?:c?make|gmake|ninja|gcc|g\+\+|clang(?:\+\+)?|c\+\+|cc|cl(?:\.exe)?|"
+    r"msbuild|meson|scons|colcon|nvcc)$"
 )
-_RE_CMD_MEDIA = re.compile(r"(?i)(\bffmpeg\b|\bffprobe\b|\bgst-launch|xstreamtool|xstreamdog)")
+_RE_CMD_MEDIA_EXE = re.compile(
+    r"(?i)^(?:ffmpeg|ffprobe|gst-launch(?:-[\d.]+)?|xstreamtool|xstreamdog)$"
+)
+_NEUTRAL_COMMANDS = frozenset({"cd", "echo", "printf", "true", "false", "pwd", "export", "unset"})
+_INSPECT_COMMANDS = frozenset(
+    {
+        "cat",
+        "sed",
+        "head",
+        "tail",
+        "nl",
+        "less",
+        "more",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "ack",
+        "awk",
+        "gawk",
+        "cut",
+        "sort",
+        "uniq",
+        "wc",
+        "ls",
+        "find",
+        "tree",
+        "stat",
+        "file",
+        "jq",
+        "yq",
+        "diff",
+        "bat",
+        "which",
+        "realpath",
+    }
+)
+_GIT_INSPECT_SUBCOMMANDS = frozenset(
+    {"diff", "show", "log", "status", "blame", "grep", "ls-files", "rev-parse", "branch", "tag"}
+)
+_GIT_OPTS_WITH_ARG = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_WRAPPER_FLAGS_WITH_ARG: dict[str, frozenset[str]] = {
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "nice": frozenset({"-n"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
+}
+
+
+def _split_shell_segments(command: str) -> list[str]:
+    """按 && / || / ; / | / 换行拆分 shell 命令，跳过引号与转义内的分隔符。"""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    index = 0
+    length = len(command)
+    while index < length:
+        ch = command[index]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            index += 1
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            index += 1
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            buf.append(ch)
+            quote = ch
+            index += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            index += 1
+            continue
+        if ch in ("&", "|"):
+            # `2>&1` / `>&2` / `&>` 中的 `&` 属于流重定向，不是后台分隔符
+            if ch == "&" and (
+                (index > 0 and command[index - 1] == ">")
+                or (index + 1 < length and command[index + 1] == ">")
+            ):
+                buf.append(ch)
+                index += 1
+                continue
+            if index + 1 < length and command[index + 1] == ch:
+                index += 2
+            else:
+                index += 1
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            continue
+        buf.append(ch)
+        index += 1
+    seg = "".join(buf).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _tokenize_head(segment: str, limit: int = 12) -> list[str]:
+    """轻量切分前若干个词元（保留参数大致结构，不对奇怪引号抛异常）。"""
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in segment:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+                if len(tokens) >= limit:
+                    break
+            continue
+        buf.append(ch)
+    if buf and len(tokens) < limit:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _unwrap_command(tokens: list[str]) -> tuple[str, list[str]]:
+    """剥离前导环境赋值与常见包装器（timeout/uv run/env/sudo/python -m），返回 (程序名, 参数)。"""
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if _ENV_ASSIGN.match(tok):
+            idx += 1
+            continue
+        base = tok.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+        if base in ("sudo", "time", "command", "nohup"):
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if base in _WRAPPER_FLAGS_WITH_ARG:
+            flags_with_arg = _WRAPPER_FLAGS_WITH_ARG[base]
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                flag = tokens[idx]
+                idx += 1
+                if flag in flags_with_arg and idx < len(tokens):
+                    idx += 1
+            if base == "timeout" and idx < len(tokens):
+                idx += 1  # 跳过时长参数（如 28 / 30s）
+            continue
+        if (
+            base in ("uv", "poetry", "pipenv")
+            and idx + 1 < len(tokens)
+            and tokens[idx + 1] == "run"
+        ):
+            idx += 2
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if base == "npx":
+            idx += 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if base.startswith("python") and idx + 2 < len(tokens) and tokens[idx + 1] == "-m":
+            return tokens[idx + 2].lower(), tokens[idx + 3 :]
+        return base, tokens[idx + 1 :]
+    return "", []
+
+
+def _git_subcommand(args: list[str]) -> str:
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in _GIT_OPTS_WITH_ARG:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        return arg.lower()
+    return ""
+
+
+def _segment_pack(segment: str) -> str | None:
+    """按单个子命令的执行程序名（不含普通文件路径参数）识别规则包。"""
+    tokens = _tokenize_head(segment)
+    exe, args = _unwrap_command(tokens)
+    if not exe:
+        return None
+    if _RE_CMD_MEDIA_EXE.match(exe):
+        return PACK_MEDIA
+    if _RE_CMD_TEST_EXE.match(exe) or any(a.startswith("--gtest_") for a in args):
+        return PACK_TEST
+    sub = args[0].lower() if args else ""
+    if exe in ("go", "cargo") and sub == "test":
+        return PACK_TEST
+    if exe in ("npm", "pnpm", "yarn") and (
+        sub == "test" or (sub == "run" and len(args) > 1 and args[1].lower() == "test")
+    ):
+        return PACK_TEST
+    if exe in ("make", "gmake", "ninja") and any(a.lower() in ("test", "check") for a in args):
+        return PACK_TEST
+    if _RE_CMD_COMPILE_EXE.match(exe):
+        return PACK_COMPILE
+    if exe in ("cargo", "bazel") and sub in ("build", "check"):
+        return PACK_COMPILE
+    return None
+
+
+def _is_inspect_command(command: str | None) -> bool:
+    """整条命令是否全部由只读源码/文本/git 查看命令组成（不应走日志折叠或测试摘要）。"""
+    if not command or not command.strip():
+        return False
+    segments = _split_shell_segments(command)
+    saw_inspect = False
+    for seg in segments:
+        if _segment_pack(seg) is not None:
+            return False
+        tokens = _tokenize_head(seg)
+        exe, args = _unwrap_command(tokens)
+        if not exe or exe in _NEUTRAL_COMMANDS:
+            continue
+        if exe in _INSPECT_COMMANDS:
+            saw_inspect = True
+            continue
+        if exe == "git" and _git_subcommand(args) in _GIT_INSPECT_SUBCOMMANDS:
+            saw_inspect = True
+            continue
+        return False
+    return saw_inspect
+
+
+def _has_unsafe_shell_redirect(command: str) -> bool:
+    """检查引号外是否含文件写入重定向（> / >>），放行常见的 2>&1 / >&2 合并流。"""
+    quote: str | None = None
+    escaped = False
+    index = 0
+    length = len(command)
+    while index < length:
+        ch = command[index]
+        if escaped:
+            escaped = False
+            index += 1
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            index += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            index += 1
+            continue
+        if ch == ">":
+            # 仅放行 2>&1 / 1>&2 这类标准流合并，其余重定向均视为可能写文件
+            tail = command[index : index + 3]
+            if tail in (">&1", ">&2"):
+                index += 3
+                continue
+            return True
+        if ch == "`" or (ch == "$" and index + 1 < length and command[index + 1] == "("):
+            return True  # 命令替换内部可能包含副作用命令
+        index += 1
+    return False
+
+
+def is_read_only_shell_command(command: str | None) -> bool:
+    """严格判断一条 shell 命令是否完全无写入副作用，可用于工具批内自动并发。"""
+    if not command or not command.strip() or _has_unsafe_shell_redirect(command):
+        return False
+    segments = _split_shell_segments(command)
+    saw_inspect = False
+    for seg in segments:
+        if _segment_pack(seg) is not None:
+            return False
+        tokens = _tokenize_head(seg, limit=32)
+        exe, args = _unwrap_command(tokens)
+        if not exe or exe in _NEUTRAL_COMMANDS:
+            continue
+        if exe == "sed" and any(
+            a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
+            for a in args
+        ):
+            return False
+        if exe == "find" and any(
+            a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args
+        ):
+            return False
+        if exe == "git":
+            sub = _git_subcommand(args)
+            if sub not in _GIT_INSPECT_SUBCOMMANDS:
+                return False
+            if sub in ("branch", "tag") and any(
+                a in ("-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force")
+                for a in args
+            ):
+                return False
+            saw_inspect = True
+            continue
+        if exe in _INSPECT_COMMANDS:
+            saw_inspect = True
+            continue
+        return False
+    return saw_inspect
+
 
 _RE_SIG_COMPILE = re.compile(
     r"(\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|ipp|inl|cu|m|mm)(?::\d+){1,2}: "
@@ -284,15 +625,20 @@ _RE_SIG_MEDIA = re.compile(
 
 
 def detect_pack(command: str | None, text: str) -> str:
-    """按命令与内容特征选择规则包。没有明显特征时用 generic-log-fold。"""
+    """按命令与内容特征选择规则包。
+
+    只读源码/diff 查看命令直接走 ``head-tail``（保留原文结构，不按日志模板折叠也不误判测试日志）；
+    其余命令按执行程序名与内容特征选规则包，没有明显特征时用 ``generic-log-fold``。
+    """
+    if _is_inspect_command(command):
+        return PACK_HEAD_TAIL
     scores = {PACK_COMPILE: 0, PACK_TEST: 0, PACK_MEDIA: 0}
     if command:
-        if _RE_CMD_TEST.search(command):
-            scores[PACK_TEST] += 20
-        elif _RE_CMD_MEDIA.search(command):
-            scores[PACK_MEDIA] += 20
-        elif _RE_CMD_COMPILE.search(command):
-            scores[PACK_COMPILE] += 20
+        for seg in _split_shell_segments(command):
+            hit = _segment_pack(seg)
+            if hit is not None:
+                scores[hit] += 20
+                break
     for line in text.splitlines():
         if _RE_SIG_TEST.search(line):
             scores[PACK_TEST] += 1
@@ -990,12 +1336,28 @@ def compact_output(
     original_chars = len(text)
     lines = redacted.splitlines()
     original_lines = len(lines)
-    if len(redacted) <= threshold_chars and original_lines <= threshold_lines:
+    eff_chars = threshold_chars
+    eff_lines = threshold_lines
+    if pack is None and _is_inspect_command(command):
+        eff_chars = max(threshold_chars, min(budget, INSPECT_THRESHOLD_CHARS))
+        eff_lines = max(threshold_lines, INSPECT_THRESHOLD_LINES)
+    if len(redacted) <= eff_chars and original_lines <= eff_lines:
         return FilterResult(redacted, None, original_chars, original_lines)
 
     reason: str | None = None
     try:
         name = pack if pack is not None else detect_pack(command, redacted)
+        if name == PACK_HEAD_TAIL:
+            if len(redacted) <= budget:
+                return FilterResult(redacted, None, original_chars, original_lines)
+            truncated, omitted = head_tail(redacted, budget)
+            return FilterResult(
+                truncated,
+                PACK_HEAD_TAIL,
+                original_chars,
+                original_lines,
+                omitted_lines=omitted,
+            )
         packer = _PACKS[name]
         out = packer(lines, _Deadline(time_budget))
         compacted = "\n".join(out)

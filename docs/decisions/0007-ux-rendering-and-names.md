@@ -46,6 +46,8 @@
   `XSGENT_AGENT_NAME` / `XSGENT_USER_NAME`，配置文件同名键；CLI 选项 `--agent-name` /
   `--user-name`。
 - `xsgent chat` 支持 `/name` 查看、`/name user <名字>`、`/name agent <名字>` 修改。
+  2026-12-22 起修改会同时写入 `~/.xsgent/identity.json` 作为全局默认（只写被改的那一项），
+  之前只作用于当前会话，新会话会变回默认名。
 - 名称作为会话事件 `identity/user` / `identity/agent` 写入 JSONL，恢复会话沿用，
   `/clear` 新建会话继承；名称经过去首尾空白、非空、最长 40 字符、无控制字符校验。
 - system prompt 基础说明使用助手名和用户名；渲染器的用户提示符和 `● 名称` 标签、

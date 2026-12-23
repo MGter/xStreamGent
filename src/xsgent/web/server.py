@@ -38,6 +38,7 @@ from starlette.responses import (
     PlainTextResponse,
     RedirectResponse,
     Response,
+    StreamingResponse,
 )
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
@@ -46,6 +47,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from xsgent.agent.sandbox_linux import select_sandbox_provider
 from xsgent.agent.session import SessionError, SessionStore
+from xsgent.app import downloads
 from xsgent.config import Settings, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.logs import get_logger, install_asyncio_handler
@@ -53,7 +55,6 @@ from xsgent.model_catalog import ModelListError
 from xsgent.remote.active import workspace_for
 from xsgent.remote.protocol import RemoteError
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
-from xsgent.tui import explorer
 from xsgent.web.hub import Client, Hub, HubError, View
 
 _log = get_logger(__name__)
@@ -62,7 +63,6 @@ STATIC_DIR = Path(__file__).parent / "static"
 _IP_FREEBIND, _IPV6_FREEBIND = 15, 78  # linux/in.h、in6.h；标准库没有导出
 _COOKIE = "xsgent_web"
 _COOKIE_MAX_AGE = 30 * 24 * 3600
-_REMOTE_DOWNLOAD_LIMIT = 32 * 1024 * 1024  # 远端文件整份走 JSON 协议，太大的请用 scp
 _CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -186,28 +186,31 @@ def create_app(hub: Hub, token: str) -> Starlette:
         return view
 
     async def download(request: Request) -> Response:
+        """单个文件原样发送；目录边打包边发（zip）。能不能下由 ``downloads.plan`` 统一把关。"""
         if not auth.allowed(request):
             return PlainTextResponse("未登录", status_code=401)
         try:
             view = view_for(request)
-            path = hub._path(view, dict(request.query_params))
-            target, _, size = await asyncio.to_thread(explorer._cache_key, view.root, path)
+            plan = await asyncio.to_thread(
+                downloads.plan, view.root, request.query_params.get("path", "")
+            )
+            disposition = f"attachment; filename*=utf-8''{quote(plan.name, safe='')}"
+            headers = {"content-disposition": disposition}
+            if plan.folder:
+                return StreamingResponse(
+                    downloads.zip_chunks(plan.entries),
+                    media_type="application/zip",
+                    headers=headers,
+                )
             workspace = workspace_for(view.root)
             if workspace is None:
                 return FileResponse(
-                    target, filename=target.name, media_type="application/octet-stream"
+                    plan.path, filename=plan.name, media_type="application/octet-stream"
                 )
-            if size > _REMOTE_DOWNLOAD_LIMIT:
-                raise HubError("远端文件超过 32 MB，请用 scp 下载")
-            data = await asyncio.to_thread(workspace.read_bytes, target, size)
+            data = await asyncio.to_thread(workspace.read_bytes, plan.path, plan.size)
         except _USER_ERRORS as exc:
             return PlainTextResponse(str(exc), status_code=400)
-        disposition = f"attachment; filename*=utf-8''{quote(target.name, safe='')}"
-        return Response(
-            data,
-            media_type="application/octet-stream",
-            headers={"content-disposition": disposition},
-        )
+        return Response(data, media_type="application/octet-stream", headers=headers)
 
     async def upload(request: Request) -> Response:
         """请求体就是文件内容；先写临时文件再改名，中途断开不会留下半个文件。"""
@@ -242,6 +245,64 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
         _log.info("上传文件 %s", target)
         return JSONResponse({"name": name})
+
+    async def audit_data(request: Request) -> Response:
+        """返回脱敏后的会话审计 JSON（供 Web 端图表抽屉使用）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            view = view_for(request)
+            from xsgent.app.audit import prepare_export_audit
+
+            profile = request.query_params.get("redact", "standard")
+            if profile not in ("standard", "strict"):
+                profile = "standard"
+            audit_doc, _ = await asyncio.to_thread(
+                prepare_export_audit,
+                hub.store,
+                view.session.id,
+                profile=profile,  # type: ignore[arg-type]
+            )
+            return JSONResponse(audit_doc)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_export_route(request: Request) -> Response:
+        """导出并下载会话审计包（json / html / md / bundle）。"""
+        if not auth.allowed(request):
+            return PlainTextResponse("未登录", status_code=401)
+        try:
+            view = view_for(request)
+            from xsgent.app.audit import default_audit_filename, export_session_audit
+
+            fmt = request.query_params.get("format", "html")
+            if fmt not in ("json", "html", "md", "bundle"):
+                raise HubError(f"不支持的格式：{fmt}")
+            profile = request.query_params.get("redact", "standard")
+            if profile not in ("standard", "strict"):
+                profile = "standard"
+            filename = default_audit_filename(view.session.id, fmt)  # type: ignore[arg-type]
+            with tempfile.TemporaryDirectory(prefix="xsgent-audit-") as tmp:
+                out_file = Path(tmp) / filename
+                await asyncio.to_thread(
+                    export_session_audit,
+                    hub.store,
+                    view.session.id,
+                    fmt=fmt,  # type: ignore[arg-type]
+                    out_path=out_file,
+                    profile=profile,  # type: ignore[arg-type]
+                )
+                data = out_file.read_bytes()
+            media = {
+                "json": "application/json; charset=utf-8",
+                "html": "text/html; charset=utf-8",
+                "md": "text/markdown; charset=utf-8",
+                "bundle": "application/gzip",
+            }[fmt]
+            disposition = f"attachment; filename*=utf-8''{quote(filename, safe='')}"
+            return Response(data, media_type=media, headers={"content-disposition": disposition})
+        except _USER_ERRORS as exc:
+            return PlainTextResponse(str(exc), status_code=400)
 
     async def refuse(socket: WebSocket) -> bool:
         if auth.allowed(socket) and _same_origin(socket):
@@ -294,7 +355,10 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 task.cancel()
 
     async def terminal(socket: WebSocket) -> None:
-        """终端通道：二进制帧是终端输入/输出，文本帧是 ``{resize: [列, 行]}``。"""
+        """终端通道：二进制帧是终端输入/输出，文本帧是 ``{resize: [列, 行]}`` 或 ``{close: true}``。
+
+        ``close`` 结束这个 shell（浏览器的“重新打开”），随后同一个 key 连上来的是新的 shell。
+        """
         if await refuse(socket):
             return
         await socket.accept()
@@ -333,9 +397,12 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 if message.get("bytes") is not None:
                     session.write(message["bytes"])
                 elif message.get("text"):
-                    size = json.loads(message["text"]).get("resize")
+                    request = json.loads(message["text"])
+                    size = request.get("resize")
                     if isinstance(size, list) and len(size) == 2:
                         session.resize(int(size[0]), int(size[1]))
+                    elif request.get("close"):  # 结束这个 shell；浏览器随后按原目标重新打开
+                        await session.aclose()
         except (HubError, TerminalError, ValueError) as exc:
             with contextlib.suppress(RuntimeError, WebSocketDisconnect):
                 await socket.send_text(json.dumps({"error": str(exc)}, ensure_ascii=False))
@@ -365,6 +432,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/login", login, methods=["POST"]),
             Route("/api/download", download),
             Route("/api/upload", upload, methods=["POST"]),
+            Route("/api/audit/data", audit_data),
+            Route("/api/audit/export", audit_export_route),
             WebSocketRoute("/ws", control),
             WebSocketRoute("/ws/terminal", terminal),
             Mount("/static", StaticFiles(directory=STATIC_DIR)),

@@ -1,0 +1,1503 @@
+"""斜杠命令注册表：行模式处理、提示词命令与参数补全（设计 0009 §8）。
+
+本模块属于 L3，不依赖 ``xsgent.cli``、``xsgent.tui``、``xsgent.web``；前端只通过
+:class:`CommandContext` / :class:`CompletionContext` 注入所需状态。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
+
+from xsgent import __version__, model_catalog, persona
+from xsgent.agent.background import JOBS
+from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
+from xsgent.agent.instruction_cleaning import InstructionCleaning, cached_replacements
+from xsgent.agent.loop import compose_system_prompt
+from xsgent.agent.permissions import PRESETS, confines_to_workspace
+from xsgent.agent.session import (
+    Session,
+    SessionError,
+    SessionStore,
+    SessionSummary,
+    fork_session,
+)
+from xsgent.agent.subagent import subagent_tool_schema
+from xsgent.agent.todo import todo_tool_schema
+from xsgent.app import downloads
+from xsgent.app import providers as provider_service
+from xsgent.config import (
+    API_LABELS,
+    REASONING_EFFORTS,
+    ProviderConfig,
+    Settings,
+    all_providers,
+    config_path,
+    providers_path,
+    resolve_model,
+)
+from xsgent.extensions import features
+from xsgent.extensions.runtime import ExtensionRuntime
+from xsgent.project_context import collect_instruction_sources
+from xsgent.remote.active import origin_for, workspace_for, workspace_registry
+from xsgent.render import ChatRenderer
+
+if TYPE_CHECKING:  # 只在类型检查时引用，运行时不导入沙箱实现
+    from xsgent.agent.sandbox_linux import SandboxProvider
+
+GIT_TIMEOUT_SECONDS = 5.0
+_REMOTE_SUBCOMMANDS = ("cd", "status", "off")
+_GOAL_ARGUMENT_COMPLETIONS = ("clear", "pause", "resume", "budget")
+_EFFORT_LABELS = {
+    "auto": "自动（不指定，由服务端决定）",
+    "off": "关闭思考",
+    "minimal": "最少",
+    "low": "低",
+    "medium": "中",
+    "high": "高",
+    "xhigh": "很高",
+    "max": "最高",
+    "ultra": "超强",
+    "persistent": "持久",
+}
+
+
+@dataclass
+class CommandContext:
+    """执行斜杠命令所需的全部上下文。"""
+
+    settings: Settings
+    session: Session
+    store: SessionStore
+    root: Path
+    renderer: ChatRenderer
+    provider: SandboxProvider | None = None
+    extensions: ExtensionRuntime | None = None
+    frontend: str = "line"
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """命令执行结果：可能换到新会话，以及是否继续主循环。"""
+
+    session: Session
+    keep_going: bool = True
+
+
+@dataclass(frozen=True)
+class CompletionContext:
+    """补全所需的最小上下文（字段都可缺省，前端按需填充）。"""
+
+    settings: Settings | None = None
+    session: Session | None = None
+    store: SessionStore | None = None
+    root: Path | None = None
+    extensions: ExtensionRuntime | None = None
+    skills: tuple[str, ...] = ()
+    themes: tuple[str, ...] = ()
+
+
+CommandHandler = Callable[[CommandContext, str], Awaitable[CommandResult]]
+PromptBuilder = Callable[[str, Path], str]
+CompleteFn = Callable[[CompletionContext, list[str], str], list[str]]
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """一条斜杠命令的说明、处理函数、提示词模板与补全函数。"""
+
+    name: str
+    summary: str
+    usage: str = ""
+    handler: CommandHandler | None = None
+    prompt: PromptBuilder | None = None
+    aliases: tuple[str, ...] = ()
+    complete: CompleteFn | None = None
+
+
+# ---------------------------------------------------------------------------
+# 公共辅助
+# ---------------------------------------------------------------------------
+
+
+def _dedup(items: Sequence[str]) -> list[str]:
+    """按首次出现顺序去重。"""
+    return list(dict.fromkeys(items))
+
+
+def _filter(items: Sequence[str], prefix: str) -> list[str]:
+    """保留匹配前缀的候选并去重。"""
+    return _dedup([item for item in items if item.startswith(prefix)])
+
+
+def _instruction_cleaning(settings: Settings, model: str) -> InstructionCleaning | None:
+    """按配置得出项目指令清洗参数；未设阈值时返回 None（关闭）。"""
+    if settings.instructions_clean_threshold is None:
+        return None
+    return InstructionCleaning(
+        threshold=settings.instructions_clean_threshold,
+        model=settings.instructions_clean_model or model,
+    )
+
+
+def _preview_registry(ctx: CommandContext) -> Any:
+    """构造与当前会话一致的只读预览工具注册表。"""
+    return workspace_registry(
+        ctx.root,
+        command_timeout=ctx.settings.command_timeout_seconds,
+        confine_to_root=confines_to_workspace(ctx.session.permission),
+        provider=ctx.provider,
+        web_search=ctx.settings.web_search,
+    )
+
+
+def _preview_notes(
+    settings: Settings,
+    session: Session,
+    root: Path,
+    registry: Any,
+    extensions: ExtensionRuntime | None,
+) -> tuple[list[str], bool]:
+    """预览用的扩展提示词片段（与回合里拼装的一致），并注册 skill 工具。"""
+    loaded = features.load_features(root)
+    for tool in loaded.tools:
+        if registry.get(tool.name) is None:
+            registry.register(tool)
+    notes = extensions.current_prompt_notes() if extensions is not None else []
+    can_delegate = session.depth < settings.max_subagent_depth
+    expert_note = loaded.agent.expert_note() if can_delegate else None
+    notes = [*notes, *loaded.notes, *([expert_note] if expert_note else [])]
+    return notes, can_delegate
+
+
+def _effective_effort(settings: Settings, session: Session) -> str | None:
+    """实际生效的思考强度：会话指定的优先，否则是全局设置。"""
+    if session.reasoning_effort is None:
+        return settings.reasoning_effort
+    return None if session.reasoning_effort == "auto" else session.reasoning_effort
+
+
+def _provider_key_text(provider: ProviderConfig) -> str:
+    """来源是否有密钥（绝不输出密钥内容）。"""
+    return "有密钥" if provider.has_key else "无密钥"
+
+
+def _sandbox_backend_text(provider: SandboxProvider | None) -> str:
+    """给用户看的沙箱后端说明。"""
+    backend = provider.describe() if provider is not None else None
+    if backend is None:
+        return "不可用（命令会 fail-closed）"
+    return backend.label
+
+
+def _workspace_key(root: Path | None, session: Session | None) -> str | None:
+    """会话的工作区键：本机是规范路径，远端带机器前缀。"""
+    if session is not None:
+        if session.remote is not None:
+            return f"{session.remote}{session.cwd}"
+        return str(Path(session.cwd).resolve())
+    if root is not None:
+        remote = origin_for(root)
+        return f"{remote}{root}" if remote is not None else str(root.resolve())
+    return None
+
+
+def _recent_workspace_sessions(ctx: CommandContext) -> list[SessionSummary]:
+    """本工作区最近的其他会话（按最近使用时间倒序）。"""
+    current_key = _workspace_key(ctx.root, ctx.session)
+    summaries = ctx.store.list_sessions()
+    return [
+        summary
+        for summary in summaries
+        if summary.id != ctx.session.id and summary.workspace_key == current_key
+    ]
+
+
+def _recent_sessions_complete(ctx: CompletionContext) -> list[SessionSummary]:
+    """补全用：按补全上下文取本工作区最近会话。"""
+    if ctx.store is None:
+        return []
+    current_key = _workspace_key(ctx.root, ctx.session)
+    if current_key is None:
+        return []
+    return [
+        summary
+        for summary in ctx.store.list_sessions()
+        if (ctx.session is None or summary.id != ctx.session.id)
+        and summary.workspace_key == current_key
+    ]
+
+
+def _content_text(content: Any) -> str:
+    """把消息 content 转成纯文本（支持字符串与分段数组）。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                value = cast(dict[str, Any], part).get("text")
+                if isinstance(value, str):
+                    parts.append(value)
+        return "\n".join(parts)
+    return ""
+
+
+def _assistant_texts(session: Session) -> list[str]:
+    """会话里的助手回答文本（最近的在前）。"""
+    texts: list[str] = []
+    for message in reversed(session.messages):
+        if not isinstance(message, dict):
+            continue
+        data = cast(dict[str, Any], message)
+        if data.get("role") != "assistant":
+            continue
+        text = _content_text(data.get("content")).strip()
+        if text:
+            texts.append(text)
+    return texts
+
+
+def osc52_sequence(text: str) -> str:
+    """生成复制文本到系统剪贴板的 OSC 52 转义序列（纯函数，便于测试）。"""
+    encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return f"\x1b]52;c;{encoded}\x07"
+
+
+def _safe_file_stem(text: str) -> str:
+    """把标题清理成安全的文件名片段（不含路径分隔符、控制字符与保留符号）。"""
+    cleaned = re.sub(r'[\x00-\x1f\x7f/\\:*?"<>|]+', "-", text)
+    cleaned = re.sub(r"\s+", "-", cleaned).strip(".-_ ")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    return cleaned[:40].strip(".-_ ") or "session"
+
+
+def _default_export_name(session: Session) -> str:
+    """``/export`` 的默认文件名：``xsgent-<标题>-<时间>.md``（标题与时间都做过清理）。"""
+    title = _safe_file_stem(session.title or session.id)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"xsgent-{title}-{stamp}.md"
+
+
+def _markdown_export(session: Session) -> str:
+    """把会话渲染成 Markdown。"""
+    title = session.title or session.id
+    lines = [
+        f"# {title}",
+        "",
+        f"- 会话 ID：{session.id}",
+        f"- 创建时间：{session.created_at}",
+        f"- 工作区：{session.cwd}",
+        f"- 消息数：{len(session.messages)}",
+        "",
+    ]
+    role_labels = {
+        "user": "用户",
+        "assistant": "助手",
+        "tool": "工具",
+        "system": "系统",
+    }
+    for message in session.messages:
+        if not isinstance(message, dict):
+            continue
+        data = cast(dict[str, Any], message)
+        role = str(data.get("role", ""))
+        label = role_labels.get(role, role)
+        text = _content_text(data.get("content"))
+        calls = data.get("tool_calls")
+        lines.extend([f"## {label}", ""])
+        if text.strip():
+            lines.extend([text, ""])
+        if calls:
+            lines.extend(
+                [
+                    "工具调用：",
+                    "```json",
+                    json.dumps(calls, ensure_ascii=False, indent=2),
+                    "```",
+                    "",
+                ]
+            )
+        if not text.strip() and not calls:
+            lines.extend(["（空）", ""])
+    return "\n".join(lines)
+
+
+def _git_output(root: Path, *args: str) -> tuple[bool, str]:
+    """在 root 跑只读 git 命令；失败返回错误文本。"""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if result.returncode != 0:
+        return False, (result.stderr or result.stdout).strip()
+    return True, result.stdout.rstrip()
+
+
+def _workspace_paths(root: Path, prefix: str, limit: int = 200) -> list[str]:
+    """按前缀列出工作区里的文件与目录（跳过常见大目录）。"""
+    skip = {".git", ".xsgent", ".venv", "node_modules", "__pycache__"}
+    found: list[str] = []
+    try:
+        for current, dirs, files in os.walk(root):
+            dirs[:] = sorted(name for name in dirs if name not in skip)
+            base = Path(current)
+            entries = sorted([*dirs, *files])
+            for name in entries:
+                path = base / name
+                try:
+                    rel = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith(prefix):
+                    found.append(rel)
+                    if len(found) >= limit:
+                        return found
+    except OSError:
+        return found
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 各命令处理函数
+# ---------------------------------------------------------------------------
+
+
+async def _handle_status(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    session = ctx.session
+    settings = ctx.settings
+    model_name = session.model or settings.model
+    route = resolve_model(settings, model_name)
+    model_source = "本会话指定" if session.model is not None else "全局默认"
+    api_label = API_LABELS.get(route.provider.api, route.provider.api)
+    effort = _effective_effort(settings, session) or "auto"
+    workspace = workspace_for(ctx.root)
+    if workspace is not None:
+        remote_text = f"（远程 {workspace.describe()}）"
+    elif session.remote or origin_for(ctx.root):
+        remote_text = f"（远程 {session.remote or origin_for(ctx.root)}）"
+    else:
+        remote_text = "（本机）"
+    extensions = ctx.extensions
+    mcp_count = len(extensions.mcp.statuses()) if extensions and extensions.mcp else 0
+    plugin_count = len(extensions.plugins) if extensions is not None else 0
+    lines = [
+        f"xsgent {__version__} · 前端：{ctx.frontend}",
+        f"会话：{session.id} · 标题：{session.title or '（未命名）'} · "
+        f"{len(session.messages)} 条消息",
+        f"工作区：{ctx.root}{remote_text}",
+        f"模型：{route.name}（来源：{route.provider.label} [{route.provider.id}]，{model_source}）"
+        f" · 形式：{api_label} · 地址：{route.provider.base_url}"
+        f" · {_provider_key_text(route.provider)} · 思考强度：{effort}",
+        f"权限：{session.permission.describe()} · 沙箱模式：{session.permission.sandbox.value}"
+        f" · 审批策略：{session.permission.approval.value}"
+        f" · 沙箱后端：{_sandbox_backend_text(ctx.provider)}",
+        f"扩展：MCP 服务器 {mcp_count} 个 · 插件 {plugin_count} 个",
+        f"配置文件：{config_path()}",
+        f"模型来源文件：{providers_path()}",
+    ]
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(session)
+
+
+async def _handle_config(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    settings = ctx.settings
+    session = ctx.session
+    model_name = session.model or settings.model
+    route = resolve_model(settings, model_name)
+    effort = _effective_effort(settings, session) or "auto"
+    api_label = API_LABELS.get(route.provider.api, route.provider.api)
+    budget, budget_source = model_catalog.effective_context_budget(settings, model_name)
+    keep_budget = model_catalog.effective_compact_keep(settings, budget)
+    lines = [
+        "生效配置摘要：",
+        f"  模型：{route.name} · 来源 {route.provider.id} · {api_label}"
+        f" · {route.provider.base_url} · {_provider_key_text(route.provider)}",
+        f"  思考强度：{effort}；权限：{session.permission.describe()}；"
+        f"沙箱后端：{_sandbox_backend_text(ctx.provider)}",
+        f"  上下文预算：{budget} tokens（{budget_source}） · 压缩保留：{keep_budget} tokens",
+        f"  轮次上限：{settings.max_turns}（子代理 {settings.subagent_max_turns}） · "
+        f"命令超时：{settings.command_timeout_seconds}s · "
+        f"子代理超时：{settings.subagent_timeout_seconds}s · "
+        f"子代理继承 MCP：{'开' if settings.subagent_inherit_mcp else '关'}",
+        f"  用户名称：{session.user_name} · 助手名称：{session.agent_name}",
+        f"  配置文件：{config_path()}",
+        f"  模型来源：{providers_path()}",
+        "提示：TUI / Web 里用 /config 打开设置页；行模式请直接编辑配置文件。",
+    ]
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(session)
+
+
+async def _handle_theme(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    ctx.renderer.info("配色切换（/theme）只在 TUI / Web 里可用，行模式不适用。")
+    return CommandResult(ctx.session)
+
+
+async def _handle_effort(ctx: CommandContext, argument: str) -> CommandResult:
+    session = ctx.session
+    settings = ctx.settings
+    model_name = session.model or settings.model
+    has_catalog_levels = model_catalog.has_model_reasoning_efforts(settings, model_name)
+    supported = model_catalog.model_reasoning_efforts(settings, model_name)
+    text = argument.strip().lower()
+    if not text:
+        current = _effective_effort(settings, session) or "auto"
+        source = "全局设置" if session.reasoning_effort is None else "本会话指定"
+        choices_text = " / ".join(["auto", *supported])
+        scope_note = (
+            f"当前模型（{model_name}）支持：{choices_text}"
+            if has_catalog_levels
+            else f"可选：{choices_text}"
+        )
+        ctx.renderer.info(
+            f"思考强度：{current}（{_EFFORT_LABELS.get(current, current)}；{source}）\n"
+            f"{scope_note}；/effort default 回到全局设置。"
+            "不是所有模型都支持每个档位，模型目录已上报支持列表时会自动校验并在不兼容时回退 auto。"
+        )
+        return CommandResult(session)
+    target = (
+        None if text in ("default", "reset", "inherit") else ("off" if text == "none" else text)
+    )
+    try:
+        changed = session.set_reasoning_effort(target)
+    except ValueError as exc:
+        ctx.renderer.error(str(exc))
+        return CommandResult(session)
+    current = _effective_effort(settings, session) or "auto"
+    state = "已设为" if changed else "已经是"
+    ctx.renderer.info(
+        f"思考强度{state} {current}（{_EFFORT_LABELS.get(current, current)}），"
+        "下一次模型请求起生效。"
+    )
+    if has_catalog_levels and current != "auto" and current not in supported:
+        ctx.renderer.warning(
+            f"提示：模型目录显示 {model_name} 仅支持 {' / '.join(supported)}，"
+            f"不支持 {current}，实际发请求时将自动回退为 auto。"
+        )
+    return CommandResult(session)
+
+
+async def _handle_providers(ctx: CommandContext, argument: str) -> CommandResult:
+    settings = ctx.settings
+    action, _, rest = argument.strip().partition(" ")
+    if action != "test":
+        ctx.renderer.info(provider_service.describe_providers(settings))
+        return CommandResult(ctx.session)
+    wanted = rest.strip()
+    targets = [
+        provider
+        for provider in all_providers(settings, include_disabled=True)
+        if not wanted or provider.id == wanted
+    ]
+    if not targets:
+        ctx.renderer.error(f"没有这个模型来源：{wanted}（/providers 查看全部）")
+        return CommandResult(ctx.session)
+    for provider in targets:
+        ctx.renderer.info(f"正在测试 {provider.id}（{provider.base_url}）…")
+        result = await provider_service.test_provider(settings, provider)
+        payload = result.payload()
+        steps = "\n".join(f"  {step}" for step in payload["steps"])
+        message = f"{provider.id}：{payload['summary']}" + (f"\n{steps}" if steps else "")
+        (ctx.renderer.info if payload["ok"] else ctx.renderer.warning)(message)
+    return CommandResult(ctx.session)
+
+
+async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    settings = ctx.settings
+    session = ctx.session
+    registry = _preview_registry(ctx)
+    notes, can_delegate = _preview_notes(settings, session, ctx.root, registry, ctx.extensions)
+    prompt = compose_system_prompt(
+        session,
+        registry,
+        extension_notes=notes,
+        can_delegate=can_delegate,
+        instruction_cleaning=_instruction_cleaning(settings, session.model or settings.model),
+    )
+    schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
+    if can_delegate:
+        schemas.append(subagent_tool_schema())
+    prompt_tokens = estimate_tokens(prompt)
+    tools_tokens = estimate_tokens(json.dumps(schemas, ensure_ascii=False))
+    history_tokens = estimate_messages_tokens(session.messages)
+    used = prompt_tokens + tools_tokens + history_tokens
+    budget, budget_source = model_catalog.effective_context_budget(
+        settings, session.model or settings.model
+    )
+    remaining = max(0, budget - used)
+    lines = [
+        "上下文占用估算（启发式，可能有偏差）：",
+        f"  系统提示词：约 {prompt_tokens} tokens",
+        f"  工具定义（{len(schemas)} 个）：约 {tools_tokens} tokens",
+        f"  对话历史（{len(session.messages)} 条消息）：约 {history_tokens} tokens",
+        f"  合计：约 {used} / {budget} tokens（{budget_source}），剩余约 {remaining} tokens",
+    ]
+    if used > budget:
+        lines.append("  提示：已超出预算，下回合请求前会自动压缩较早历史。")
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(session)
+
+
+async def _handle_memory(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    settings = ctx.settings
+    cleaning = _instruction_cleaning(settings, ctx.session.model or settings.model)
+    replacements = cached_replacements(ctx.root, cleaning)
+    lines = ["项目指令文件（按生效顺序）："]
+    instruction_sources = collect_instruction_sources(ctx.root)
+    if not instruction_sources:
+        lines.append("  （没有找到 AGENTS.md / XSGENT.md）")
+    for source in instruction_sources:
+        cleaned = source.resolved in replacements
+        size = len(source.raw.encode("utf-8"))
+        state = "已清洗" if cleaned else "未清洗"
+        lines.append(f"  {source.path} · {size} 字节 · {state}")
+    lines.append("人设文件：")
+    for label, path in (
+        ("SOUL.md", persona.soul_path()),
+        ("USER.md", persona.user_profile_path()),
+    ):
+        text = persona.read_text(path)
+        if not text.strip():
+            lines.append(f"  {label}：{path} · 未设置")
+            continue
+        size = len(text.encode("utf-8"))
+        note = ""
+        if len(text) > persona.MAX_PERSONA_CHARS:
+            note = f"（超过 {persona.MAX_PERSONA_CHARS} 字符，注入时截断）"
+        lines.append(f"  {label}：{path} · {size} 字节 · 未清洗{note}")
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(ctx.session)
+
+
+async def _handle_diff(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    status_ok, status_text = await _run_git(ctx.root, "status", "--short")
+    if not status_ok:
+        ctx.renderer.warning("无法读取 git 状态：不是 git 仓库，或未安装 git。")
+        return CommandResult(ctx.session)
+    diff_ok, diff_text = await _run_git(ctx.root, "diff", "--stat")
+    lines = [
+        "工作区状态（git status --short）：",
+        status_text or "  （无改动）",
+        "",
+        "差异统计（git diff --stat）：",
+        diff_text
+        if diff_ok and diff_text
+        else ("  （没有未提交的差异）" if diff_ok else "  （无法读取 git diff）"),
+    ]
+    if ctx.frontend in ("tui", "web"):
+        lines.append("提示：TUI / Web 可在 Git 面板查看逐文件差异。")
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(ctx.session)
+
+
+async def _run_git(root: Path, *args: str) -> tuple[bool, str]:
+    """在线程里跑 git，避免阻塞事件循环。"""
+    import asyncio
+
+    return await asyncio.to_thread(_git_output, root, *args)
+
+
+async def _handle_copy(ctx: CommandContext, argument: str) -> CommandResult:
+    text = argument.strip()
+    # 用 isdecimal + int：isdigit 会把上标数字（如 "²"）也算数字，int 会抛 ValueError
+    if text:
+        try:
+            if not text.isdecimal():
+                raise ValueError(text)
+            number = int(text)
+        except ValueError:
+            ctx.renderer.error("用法：/copy [N]（N 为最近第几条助手回答，默认 1）")
+            return CommandResult(ctx.session)
+    else:
+        number = 1
+    if number < 1:
+        ctx.renderer.error("用法：/copy [N]（N 为正整数，默认 1）")
+        return CommandResult(ctx.session)
+    texts = _assistant_texts(ctx.session)
+    if number > len(texts):
+        ctx.renderer.warning(f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。")
+        return CommandResult(ctx.session)
+    chosen = texts[number - 1]
+    sys.stdout.write(osc52_sequence(chosen))
+    sys.stdout.flush()
+    ctx.renderer.info(f"已复制最近第 {number} 条助手回答（{len(chosen)} 字符）。")
+    return CommandResult(ctx.session)
+
+
+async def _handle_export(ctx: CommandContext, argument: str) -> CommandResult:
+    import shlex
+
+    root = ctx.root.resolve()
+    parts = shlex.split(argument) if argument.strip() else []
+    fmt = "md"
+    raw = ""
+    idx = 0
+    while idx < len(parts):
+        tok = parts[idx]
+        if tok == "--format" and idx + 1 < len(parts):
+            fmt = parts[idx + 1].lower()
+            idx += 2
+        elif tok.startswith("--format="):
+            fmt = tok.split("=", 1)[1].lower()
+            idx += 1
+        elif not raw:
+            raw = tok
+            idx += 1
+        else:
+            idx += 1
+    if fmt not in ("md", "json", "html", "bundle"):
+        ctx.renderer.error(f"不支持的导出格式：{fmt}（可选 md / json / html / bundle）")
+        return CommandResult(ctx.session)
+    if fmt != "md":
+        from xsgent.app.audit import default_audit_filename, export_session_audit
+
+        name = raw or default_audit_filename(ctx.session.id, fmt)  # type: ignore[arg-type]
+        candidate = Path(name).expanduser()
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved = candidate.resolve()
+        if resolved != root and root not in resolved.parents:
+            ctx.renderer.error(f"导出路径必须位于工作区内：{name}")
+            return CommandResult(ctx.session)
+        try:
+            res = export_session_audit(
+                ctx.store,
+                ctx.session.id,
+                fmt=fmt,  # type: ignore[arg-type]
+                out_path=resolved,
+            )
+        except Exception as exc:
+            ctx.renderer.error(f"导出失败：{exc}")
+            return CommandResult(ctx.session)
+        red = res["redaction"]
+        ctx.renderer.info(
+            f"已导出会话审计包（{fmt}）到 {resolved}"
+            f"（脱敏 {red['profile']}，命中 {red['hits']} 处）。"
+        )
+        return CommandResult(ctx.session)
+    raw = raw or _default_export_name(ctx.session)
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        ctx.renderer.error(f"导出路径必须位于工作区内：{raw}")
+        return CommandResult(ctx.session)
+    if resolved.exists() and resolved.is_dir():
+        ctx.renderer.error(f"导出路径是目录：{resolved}")
+        return CommandResult(ctx.session)
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(_markdown_export(ctx.session), encoding="utf-8")
+    except OSError as exc:
+        ctx.renderer.error(f"导出失败：{exc}")
+        return CommandResult(ctx.session)
+    ctx.renderer.info(f"已导出会话到 {resolved}（{len(ctx.session.messages)} 条消息）。")
+    return CommandResult(ctx.session)
+
+
+async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
+    from xsgent.app.audit import (
+        build_rsi_report,
+        build_session_audit,
+        default_audit_filename,
+        export_session_audit,
+        format_audit_text,
+        format_rsi_markdown,
+    )
+
+    sub = (argument.strip().split()[0].lower()) if argument.strip() else "summary"
+    if sub == "rsi":
+        report = build_rsi_report(ctx.store, since_days=14.0, cwd=ctx.root)
+        ctx.renderer.info(format_rsi_markdown(report))
+        return CommandResult(ctx.session)
+    if sub == "export":
+        target = ctx.root.resolve() / default_audit_filename(ctx.session.id, "html")
+        res = export_session_audit(ctx.store, ctx.session.id, fmt="html", out_path=target)
+        ctx.renderer.info(f"已导出交互 HTML 审计报告：{res['output']}")
+        return CommandResult(ctx.session)
+    try:
+        doc = build_session_audit(ctx.store, ctx.session.id)
+    except SessionError as exc:
+        ctx.renderer.error(f"读取会话审计失败：{exc}")
+        return CommandResult(ctx.session)
+    if sub == "security":
+        sec = doc["security_audit"]
+        lines = [
+            "安全与合规审计摘要：",
+            f"  权限变更：{len(sec['permission_changes'])} 次",
+            f"  升权申请：{len(sec['escalations'])} 次",
+            f"  审批记录：{len(sec['approvals'])} 次",
+            f"  沙箱拒绝：{len(sec['sandbox_denials'])} 次",
+            f"  Hook 拦截：{len(sec['hook_blocks'])} 次",
+            f"  MCP 外部调用：{sec['mcp_external_calls']} 次",
+            f"  工作区回滚：{len(sec['rewinds'])} 次",
+        ]
+        ctx.renderer.info("\n".join(lines))
+        return CommandResult(ctx.session)
+    ctx.renderer.info(format_audit_text(doc, full=(sub == "full")))
+    return CommandResult(ctx.session)
+
+
+async def _handle_resume(ctx: CommandContext, argument: str) -> CommandResult:
+    recent = _recent_workspace_sessions(ctx)
+    text = argument.strip()
+    if not text:
+        if not recent:
+            ctx.renderer.info("本工作区没有其他可恢复的会话。")
+            return CommandResult(ctx.session)
+        lines = ["本工作区最近会话（/resume <序号|id> 恢复）："]
+        for index, summary in enumerate(recent[:10], start=1):
+            title = summary.title or "（未命名）"
+            lines.append(
+                f"  {index}. {summary.id} · {title} · {summary.message_count} 条消息"
+                f" · {summary.updated_at}"
+            )
+        ctx.renderer.info("\n".join(lines))
+        return CommandResult(ctx.session)
+    target: SessionSummary | None = None
+    if text.isdigit():
+        index = int(text)
+        if 1 <= index <= min(10, len(recent)):
+            target = recent[index - 1]
+    else:
+        target = next((summary for summary in recent if summary.id == text), None)
+    if target is None:
+        ctx.renderer.warning(f"没有这个本工作区会话：{text}（/resume 查看列表）")
+        return CommandResult(ctx.session)
+    try:
+        loaded = ctx.store.load(target.id)
+    except (SessionError, OSError) as exc:
+        ctx.renderer.error(f"恢复会话失败：{exc}")
+        return CommandResult(ctx.session)
+    ctx.renderer.info(
+        f"已恢复会话：{loaded.id}（{loaded.title or '未命名'}，{len(loaded.messages)} 条消息）"
+    )
+    return CommandResult(loaded, True)
+
+
+async def _handle_rename(ctx: CommandContext, argument: str) -> CommandResult:
+    title = argument.strip()
+    if not title:
+        ctx.renderer.error("用法：/rename <新标题>")
+        return CommandResult(ctx.session)
+    try:
+        changed = ctx.session.set_title(title)
+    except (SessionError, ValueError) as exc:
+        ctx.renderer.error(str(exc))
+        return CommandResult(ctx.session)
+    if changed:
+        ctx.renderer.info(f"会话标题已更新：{ctx.session.title}")
+    else:
+        ctx.renderer.info(f"会话标题未变化：{ctx.session.title}")
+    return CommandResult(ctx.session)
+
+
+async def _handle_branch(ctx: CommandContext, argument: str) -> CommandResult:
+    try:
+        fork = fork_session(ctx.session, len(ctx.session.messages), cwd=ctx.root)
+    except (SessionError, ValueError) as exc:
+        ctx.renderer.error(f"分支失败：{exc}")
+        return CommandResult(ctx.session)
+    title = argument.strip()
+    if title:
+        try:
+            fork.set_title(title)
+        except (SessionError, ValueError) as exc:
+            ctx.renderer.error(f"设置分支标题失败：{exc}")
+    ctx.renderer.info(
+        f"已从当前会话分支：{fork.id}（{fork.title or '未命名'}，{len(fork.messages)} 条消息）"
+    )
+    return CommandResult(fork, True)
+
+
+async def _handle_hooks(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    hooks = features.load_hooks()
+    if not hooks:
+        ctx.renderer.info(f"没有配置钩子。配置文件：{features.hooks_path()}")
+        return CommandResult(ctx.session)
+    lines = [f"钩子（{features.hooks_path()}）："]
+    for hook in hooks:
+        state = "已启用" if hook.enabled else "已停用"
+        label = features.HOOK_EVENT_LABELS.get(hook.event, hook.event)
+        match = f" · 匹配：{hook.matcher}" if hook.matcher else ""
+        lines.append(f"  {hook.name} [{state}] {label}{match} · 命令：{hook.command}")
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(ctx.session)
+
+
+async def _handle_agents(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    experts = features.load_experts()
+    if not experts:
+        ctx.renderer.info("没有配置专家。")
+        return CommandResult(ctx.session)
+    lines = ["专家（subagent 的 role 参数）："]
+    for spec in experts.values():
+        origin = "内置" if spec.builtin else "自定义"
+        pinned = "，常驻" if spec.pinned else ""
+        lines.append(f"  {spec.name}（{spec.title}）[{origin}{pinned}]：{spec.description}")
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(ctx.session)
+
+
+async def _handle_skills(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    skills = features.discover_skills(ctx.root)
+    if not skills:
+        ctx.renderer.info("没有发现 skill。")
+        return CommandResult(ctx.session)
+    enabled = sum(1 for skill in skills if skill.enabled)
+    lines = [f"skill（共 {len(skills)} 个，已启用 {enabled} 个）："]
+    for skill in skills:
+        state = "已启用" if skill.enabled else "已停用"
+        source = features.SKILL_SOURCE_LABELS.get(skill.source, skill.source)
+        lines.append(f"  {skill.name} [{state}]（{source}）{skill.description}")
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(ctx.session)
+
+
+async def _handle_doctor(ctx: CommandContext, argument: str) -> CommandResult:
+    del argument
+    settings = ctx.settings
+    session = ctx.session
+    lines = [f"xsgent 诊断（v{__version__}，Python {platform.python_version()}）："]
+    config_file = config_path()
+    lines.append(f"  配置文件：{config_file}（{'存在' if config_file.is_file() else '未找到'}）")
+    provider_file = providers_path()
+    lines.append(
+        f"  模型来源文件：{provider_file}（{'存在' if provider_file.is_file() else '未找到'}）"
+    )
+    rows = provider_service.provider_rows(settings)
+    enabled_count = sum(1 for row in rows if row["enabled"])
+    lines.append(f"  模型来源：共 {len(rows)} 个，启用 {enabled_count} 个")
+    model_name = session.model or settings.model
+    route = resolve_model(settings, model_name)
+    lines.append(
+        f"  当前模型：{route.name} · 来源 {route.provider.id}"
+        f" · {_provider_key_text(route.provider)} · {route.provider.base_url}"
+    )
+    lines.append(
+        f"  权限：{session.permission.describe()} · 沙箱后端：{_sandbox_backend_text(ctx.provider)}"
+    )
+    git_ok, git_text = await _run_git(ctx.root, "--version")
+    lines.append(f"  git：{git_text if git_ok else '不可用'}")
+    extensions = ctx.extensions
+    if extensions is not None and extensions.mcp is not None:
+        statuses = extensions.mcp.statuses()
+        failed = [status.name for status in statuses if status.error]
+        summary = f"{len(statuses)} 个，失败 {len(failed)} 个"
+        if failed:
+            summary += f"（{'、'.join(failed)}）"
+        lines.append(f"  MCP 服务器：{summary}")
+    else:
+        lines.append("  MCP 服务器：0 个")
+    lines.append(f"  插件：{len(extensions.plugins) if extensions is not None else 0} 个")
+    skill_list = features.discover_skills(ctx.root)
+    lines.append(
+        f"  skill：{len(skill_list)} 个（已启用 {sum(1 for s in skill_list if s.enabled)} 个）"
+    )
+    ctx.renderer.info("\n".join(lines))
+    return CommandResult(session)
+
+
+# ---------------------------------------------------------------------------
+# 提示词命令
+# ---------------------------------------------------------------------------
+
+
+def _prompt_plan(argument: str, root: Path) -> str:
+    goal = argument.strip()
+    target = f"任务目标：{goal}" if goal else "基于当前对话里最新的需求进行规划"
+    return (
+        f"请进入只读规划模式（工作区：{root}），{target}。\n"
+        "**严格规则**：本回合禁止修改任何文件，也不要提前开始实施；先用只读工具"
+        "（grep / glob / outline / read_symbol / find_symbol / read_file）充分摸清受影响模块、"
+        "关键接口与现有测试，再输出结构化执行方案：\n"
+        "1. **是否需要拆分**：如果只涉及单一模块且 <=3 个文件，说明直接单代理完成即可；"
+        "如果涉及多个独立模块、前后端或独立测试集，按依赖关系拆分为有序波次"
+        "（Wave 1 → Wave 2 …）。\n"
+        "2. **子任务清单**（若拆分）：每项写清任务名、目标与验收标准、"
+        '**互不重叠的 `write_scopes` 文件列表**、是否使用 `isolation="worktree"`、'
+        "建议的 `role`/`model`/`reasoning_effort`（如简单单测/样式用 `low`/`medium`，"
+        "核心设计用 `high`）以及独立验证命令。\n"
+        "3. **汇总与整体验收**：写清所有子代理完成后，主代理如何审阅并合入各 worktree 改动、"
+        "运行全量验证命令（测试 / lint / 类型检查）并给出最终汇总报告。\n"
+        "4. 方案输出完毕后停下来等待用户确认；用户确认执行后，再按波次并发调用 "
+        "`subagent` 推进并汇总。"
+    )
+
+
+def _prompt_init(argument: str, root: Path) -> str:
+    del argument
+    target = root / "AGENTS.md"
+    return (
+        f"请探索当前项目（工作区：{root}），梳理项目用途、目录结构与入口点、"
+        "构建/测试/lint/format 的准确命令以及编码约定。"
+        f"如果工作区根目录已有 AGENTS.md 就在其基础上更新，否则在 {target} 新建一份"
+        "简洁的 AGENTS.md。只写你在文件中确认过的事实，不要编造命令；写完后简要说明改了什么。"
+    )
+
+
+def _prompt_review(argument: str, root: Path) -> str:
+    scope = argument.strip()
+    if scope:
+        return (
+            f"请对工作区 {root} 的以下范围代码做审查：{scope}。"
+            "重点检查正确性、边界条件、并发与资源管理、兼容性和测试覆盖，"
+            "按严重程度列出问题、位置与修改建议；只审查，不要修改文件。"
+        )
+    return (
+        f"请审查当前工作区 {root} 的未提交改动（git status / git diff）。"
+        "重点检查正确性、边界条件、并发与资源管理、兼容性和测试覆盖，"
+        "按严重程度列出问题、位置与修改建议；只审查，不要修改文件。"
+    )
+
+
+def _prompt_security_review(argument: str, root: Path) -> str:
+    scope = argument.strip()
+    target = f"指定范围：{scope}" if scope else "未提交改动（git status / git diff）"
+    return (
+        f"请对工作区 {root} 的{target}做安全审查："
+        "重点检查注入、命令执行、路径穿越、权限与沙箱绕过、密钥或敏感信息泄露、"
+        "不可信输入处理与依赖风险，按严重程度列出问题、位置、触发方式与修复建议；"
+        "只审查，不要修改文件。"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 补全函数
+# ---------------------------------------------------------------------------
+
+
+def _complete_permission(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if not args:
+        return _filter([*PRESETS, "forget"], prefix)
+    if args[0] == "forget" and len(args) == 1:
+        rules = ctx.session.approval_rules if ctx.session is not None else []
+        return _filter(["all", *(str(i) for i in range(1, len(rules) + 1))], prefix)
+    return []
+
+
+def _complete_name(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if args:
+        return []
+    return _filter(["user", "agent"], prefix)
+
+
+def _complete_session(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if not args:
+        return _filter(["rename", "archive", "unarchive"], prefix)
+    return []
+
+
+def _complete_goal(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if args:
+        return []
+    return _filter(_GOAL_ARGUMENT_COMPLETIONS, prefix)
+
+
+def _complete_mcp(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if not args:
+        return _filter(["restart"], prefix)
+    if args[0] == "restart" and len(args) == 1:
+        names: list[str] = []
+        if ctx.extensions is not None and ctx.extensions.mcp is not None:
+            names = [status.name for status in ctx.extensions.mcp.statuses()]
+        elif ctx.settings is not None:
+            names = [server.name for server in ctx.settings.mcp_servers]
+        return _filter(names, prefix)
+    return []
+
+
+def _complete_jobs(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if not args:
+        return _filter(["kill"], prefix)
+    if args[0] == "kill" and len(args) == 1:
+        return _filter(list(JOBS.jobs), prefix)
+    return []
+
+
+def _complete_swarm(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if args:
+        return []
+    return _filter(["board", "-n"], prefix)
+
+
+def _complete_remote(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if args:
+        return []
+    return _filter(_REMOTE_SUBCOMMANDS, prefix)
+
+
+def _complete_ssh(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if args:
+        return []
+    from xsgent.terminal import ssh_config_hosts
+
+    return _filter(["local", *ssh_config_hosts()], prefix)
+
+
+def _complete_effort(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if args:
+        return []
+    if ctx.settings is not None:
+        model_name = (
+            ctx.session.model
+            if ctx.session is not None and ctx.session.model
+            else ctx.settings.model
+        )
+        supported = model_catalog.model_reasoning_efforts(ctx.settings, model_name)
+    else:
+        supported = REASONING_EFFORTS
+    return _filter(["default", "auto", *supported], prefix)
+
+
+def _complete_providers(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if not args:
+        return _filter(["test"], prefix)
+    if args[0] == "test" and len(args) == 1:
+        if ctx.settings is None:
+            return []
+        ids = [str(row["id"]) for row in provider_service.provider_rows(ctx.settings)]
+        return _filter(ids, prefix)
+    return []
+
+
+def _complete_model(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if args:
+        return []
+    models = ["default"]
+    if ctx.settings is not None:
+        from xsgent.model_catalog import model_choices
+
+        models.extend(model for model in model_choices(ctx.settings) if model != "default")
+    return _filter(models, prefix)
+
+
+def _complete_download(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if args or ctx.root is None:
+        return []
+    root = ctx.root
+    messages = ctx.session.messages if ctx.session is not None else []
+    mentioned = [
+        str(item["path"])
+        for item in downloads.mentioned(root, messages)
+        if isinstance(item, dict) and "path" in item
+    ]
+    workspace = _workspace_paths(root, prefix)
+    return _filter([*mentioned, *workspace], prefix)
+
+
+def _complete_theme(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if args:
+        return []
+    return _filter(list(ctx.themes), prefix)
+
+
+def _complete_resume(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if args:
+        return []
+    recent = _recent_sessions_complete(ctx)
+    return _filter([str(i) for i in range(1, min(10, len(recent)) + 1)], prefix)
+
+
+def _complete_rewind(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if args or ctx.session is None:
+        return []
+    candidates = [f"#{item['index']}" for item in ctx.session.checkpoints if "index" in item]
+    return _filter(candidates, prefix)
+
+
+# ---------------------------------------------------------------------------
+# 命令目录
+# ---------------------------------------------------------------------------
+
+
+def _spec(
+    name: str,
+    summary: str,
+    usage: str = "",
+    *,
+    handler: CommandHandler | None = None,
+    prompt: PromptBuilder | None = None,
+    aliases: tuple[str, ...] = (),
+    complete: CompleteFn | None = None,
+) -> CommandSpec:
+    return CommandSpec(
+        name=name,
+        summary=summary,
+        usage=usage,
+        handler=handler,
+        prompt=prompt,
+        aliases=aliases,
+        complete=complete,
+    )
+
+
+_SPECS: tuple[CommandSpec, ...] = (
+    # 行模式旧命令（handler 由主线或其他模块通过 bind 挂载）
+    _spec("/tools", "列出可用工具及当前权限下的策略"),
+    _spec(
+        "/permission",
+        "查看或切换沙箱与审批预设",
+        "[预设|forget <序号|all>]",
+        aliases=("/permissions",),
+        complete=_complete_permission,
+    ),
+    _spec(
+        "/name",
+        "查看或修改显示名称（保存为全局默认）",
+        "[user|agent <名称>]",
+        complete=_complete_name,
+    ),
+    _spec(
+        "/model",
+        "查看或切换当前会话模型",
+        "[序号|名称|default]",
+        complete=_complete_model,
+    ),
+    _spec(
+        "/session",
+        "查看当前会话、修改标题或归档",
+        "[rename <标题>|archive|unarchive]",
+        complete=_complete_session,
+    ),
+    _spec("/compact", "把较早对话历史压缩成交接摘要", "[关注点]"),
+    _spec(
+        "/goal",
+        "设置或管理长任务自动推进目标",
+        "[条件|pause|resume|clear|budget <N>]",
+        complete=_complete_goal,
+    ),
+    _spec(
+        "/mcp",
+        "查看 MCP 服务器状态与工具，或重新连接",
+        "[restart [名字]]",
+        complete=_complete_mcp,
+    ),
+    _spec(
+        "/plugins",
+        "查看插件的启用状态与贡献的 MCP 服务器",
+        aliases=("/plugin",),
+    ),
+    _spec(
+        "/clear",
+        "开启新会话（继承权限、名称与模型）",
+        aliases=("/new", "/reset"),
+    ),
+    _spec("/exit", "退出 xSgent", aliases=("/quit",)),
+    _spec("/help", "输出完整命令说明"),
+    _spec("/prompt", "查看当前会话的系统提示词"),
+    _spec(
+        "/stats",
+        "效率统计：缓存命中、上下文构成、工具输出量、前缀缓存诊断",
+        aliases=("/usage", "/cost"),
+    ),
+    _spec("/checkpoints", "列出本会话的 git 检查点"),
+    _spec(
+        "/rewind",
+        "把工作区文件恢复到某个回合开始前",
+        "<#序号>",
+        complete=_complete_rewind,
+    ),
+    _spec("/history", "本会话期间的 git 提交与工作区变化"),
+    _spec(
+        "/swarm",
+        "蜂群协作：任务板 + 常驻 worker + 验收员复核",
+        "[-n 人数] <目标>|board",
+        complete=_complete_swarm,
+    ),
+    _spec(
+        "/jobs",
+        "后台命令列表，可结束",
+        "[kill <job-id>]",
+        aliases=("/tasks", "/bashes"),
+        complete=_complete_jobs,
+    ),
+    _spec(
+        "/remote",
+        "连接或管理远程工作区",
+        "[账号@IP[:目录]|cd <目录>|status|off]",
+        complete=_complete_remote,
+    ),
+    _spec(
+        "/ssh",
+        "在终端面板里打开 SSH（TUI / Web）",
+        "[账号@主机|local]",
+        complete=_complete_ssh,
+    ),
+    _spec(
+        "/download",
+        "把工作区文件下载到本机",
+        "[序号|路径]",
+        complete=_complete_download,
+    ),
+    _spec(
+        "/effort",
+        "查看或设置本会话的思考强度",
+        "[档位|auto|default]",
+        handler=_handle_effort,
+        complete=_complete_effort,
+    ),
+    _spec(
+        "/providers",
+        "查看模型来源，或测试连通性",
+        "[test [id]]",
+        handler=_handle_providers,
+        complete=_complete_providers,
+    ),
+    # 设计 0009 §8 新命令
+    _spec(
+        "/status",
+        "查看版本、会话、工作区、模型、权限与扩展状态",
+        handler=_handle_status,
+    ),
+    _spec(
+        "/config",
+        "查看生效配置摘要；TUI / Web 打开设置页",
+        handler=_handle_config,
+        aliases=("/settings",),
+    ),
+    _spec(
+        "/theme",
+        "切换 TUI / Web 配色主题",
+        "[名字]",
+        handler=_handle_theme,
+        complete=_complete_theme,
+    ),
+    _spec(
+        "/context",
+        "估算系统提示词、工具定义与历史占用的 Token",
+        handler=_handle_context,
+    ),
+    _spec(
+        "/memory",
+        "列出生效的 AGENTS.md 与人设文件",
+        handler=_handle_memory,
+    ),
+    _spec(
+        "/doctor",
+        "诊断环境、配置、模型来源与扩展状态",
+        handler=_handle_doctor,
+    ),
+    _spec(
+        "/export",
+        "导出会话（默认 Markdown，支持 --format json|html|bundle 审计包）",
+        "[文件名] [--format md|json|html|bundle]",
+        handler=_handle_export,
+    ),
+    _spec(
+        "/audit",
+        "查看会话日志审计、安全摘要、RSI 报告或导出 HTML 图表",
+        "[summary|full|security|rsi|export]",
+        handler=_handle_audit,
+        complete=lambda ctx, args, prefix: (
+            [] if args else _filter(["summary", "full", "security", "rsi", "export"], prefix)
+        ),
+    ),
+    _spec(
+        "/copy",
+        "复制最近第 N 条助手回答（OSC 52）",
+        "[N]",
+        handler=_handle_copy,
+    ),
+    _spec(
+        "/resume",
+        "恢复本工作区的其他会话",
+        "[序号|id]",
+        handler=_handle_resume,
+        complete=_complete_resume,
+    ),
+    _spec(
+        "/rename",
+        "修改当前会话标题",
+        "<标题>",
+        handler=_handle_rename,
+    ),
+    _spec(
+        "/branch",
+        "从当前会话分出新会话",
+        "[标题]",
+        handler=_handle_branch,
+    ),
+    _spec(
+        "/plan",
+        "只读调研并拆解任务方案（确认后可并行派子代理执行并汇总）",
+        "[任务目标]",
+        prompt=_prompt_plan,
+    ),
+    _spec(
+        "/init",
+        "生成或更新 AGENTS.md",
+        prompt=_prompt_init,
+    ),
+    _spec(
+        "/review",
+        "审查未提交改动或指定范围",
+        "[范围]",
+        prompt=_prompt_review,
+        aliases=("/code-review",),
+    ),
+    _spec(
+        "/security-review",
+        "对改动或指定范围做安全审查",
+        "[范围]",
+        prompt=_prompt_security_review,
+    ),
+    _spec(
+        "/diff",
+        "查看工作区 git 状态与改动统计",
+        handler=_handle_diff,
+    ),
+    _spec(
+        "/hooks",
+        "列出配置的钩子",
+        handler=_handle_hooks,
+    ),
+    _spec(
+        "/agents",
+        "列出内置与自定义专家",
+        handler=_handle_agents,
+    ),
+    _spec(
+        "/skills",
+        "列出发现的 skill 及启用状态",
+        handler=_handle_skills,
+    ),
+)
+
+COMMANDS: dict[str, CommandSpec] = {spec.name: spec for spec in _SPECS}
+
+_ALIASES: dict[str, str] = {
+    alias: spec.name for spec in COMMANDS.values() for alias in spec.aliases
+}
+
+
+# ---------------------------------------------------------------------------
+# 公共接口
+# ---------------------------------------------------------------------------
+
+
+def resolve(name: str) -> str:
+    """别名→正式名；未知或已是正式名时原样返回。"""
+    cleaned = name.strip()
+    canonical = _ALIASES.get(cleaned)
+    if canonical is not None:
+        return canonical
+    if cleaned in COMMANDS:
+        return cleaned
+    return name
+
+
+def bind(name: str, handler: CommandHandler) -> None:
+    """把 handler 装进命令表（支持传别名），供后续模块挂载实现。"""
+    canonical = resolve(name)
+    spec = COMMANDS.get(canonical)
+    if spec is None:
+        raise KeyError(f"未知命令：{name}")
+    COMMANDS[canonical] = replace(spec, handler=handler)
+
+
+async def dispatch(line: str, ctx: CommandContext) -> CommandResult | None:
+    """解析并执行斜杠命令；未知命令或未挂载 handler 时返回 None 交回旧流程。"""
+    text = line.strip()
+    name, _, argument = text.partition(" ")
+    spec = COMMANDS.get(resolve(name))
+    if spec is None or spec.handler is None:
+        return None
+    return await spec.handler(ctx, argument.strip())
+
+
+def prompt_for(name: str, argument: str, root: Path) -> str | None:
+    """提示词命令的展开结果；普通命令或未知命令返回 None。"""
+    spec = COMMANDS.get(resolve(name))
+    if spec is None or spec.prompt is None:
+        return None
+    return spec.prompt(argument, root)
+
+
+def names() -> tuple[str, ...]:
+    """全部正式命令名（不含别名，含旧命令）。"""
+    return tuple(COMMANDS)
+
+
+def describe() -> dict[str, tuple[str, str]]:
+    """正式命令名 → (summary, usage)。"""
+    return {name: (spec.summary, spec.usage) for name, spec in COMMANDS.items()}
+
+
+def _skill_names(ctx: CompletionContext) -> list[str]:
+    """补全用 skill 名：features 发现的已启用 skill 加上调用方显式传入的。"""
+    names = list(ctx.skills)
+    if ctx.root is not None:
+        try:
+            discovered = features.discover_skills(ctx.root)
+        except OSError:
+            discovered = []
+        names.extend(skill.name for skill in discovered if skill.enabled)
+    return _dedup(names)
+
+
+def candidates(line: str, ctx: CompletionContext | None = None) -> list[str]:
+    """按当前输入行给出补全候选（与 cli 兼容的 readline / 前端浮层协议）。"""
+    if not line.startswith("/"):
+        return []
+    context = ctx if ctx is not None else CompletionContext()
+    if " " not in line:
+        prefix = line
+        formal = [name for name in COMMANDS if name.startswith(prefix)]
+        skill_items = [
+            f"/{name}" for name in _skill_names(context) if f"/{name}".startswith(prefix)
+        ]
+        if formal:
+            return _dedup([*formal, *skill_items])
+        aliases = [alias for alias in _ALIASES if alias.startswith(prefix)]
+        return _dedup([*skill_items, *aliases])
+
+    command, _, rest = line.partition(" ")
+    arguments = rest.split()
+    if line.endswith(" "):
+        prefix = ""
+    else:
+        prefix = arguments[-1] if arguments else ""
+        arguments = arguments[:-1]
+    spec = COMMANDS.get(resolve(command))
+    if spec is None or spec.complete is None:
+        return []
+    return spec.complete(context, arguments, prefix)

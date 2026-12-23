@@ -229,16 +229,28 @@ def xsgent_command() -> list[str]:
     return shlex.split(override) if override else [sys.executable, "-m", "xsgent"]
 
 
-def session_stats(session_id: str | None) -> dict[str, int | None]:
-    """从会话文件统计模型调用轮数与工具调用次数（读不到时为 None）。"""
-    stats: dict[str, int | None] = {"turns": None, "tool_calls": None}
+def session_stats(session_id: str | None) -> dict[str, Any]:
+    """从会话文件统计模型调用轮数、工具调用次数与审计遥测指标（读不到时为 None）。"""
+    stats: dict[str, Any] = {
+        "turns": None,
+        "tool_calls": None,
+        "active_s": None,
+        "cache_hit_rate": None,
+        "prefix_breaks": None,
+        "cmd_fail_rate": None,
+        "tool_error_rate": None,
+        "repeat_warnings": None,
+        "skill_calls": None,
+        "mcp_calls": None,
+    }
     if not session_id:
         return stats
     try:
         from xsgent.agent.session import SessionStore
     except ImportError:
         return stats
-    path = SessionStore().path_for(session_id)
+    store = SessionStore()
+    path = store.path_for(session_id)
     if not path.is_file():
         return stats
     turns = tool_calls = 0
@@ -252,6 +264,26 @@ def session_stats(session_id: str | None) -> dict[str, int | None]:
             turns += 1
             tool_calls += len(message.get("tool_calls") or [])
     stats.update(turns=turns, tool_calls=tool_calls)
+    try:
+        from xsgent.app.audit import build_session_audit
+
+        audit = build_session_audit(store, session_id)
+        active_ms = audit["timing"]["active_ms"]
+        cmd_total = audit["commands"]["total"]
+        cmd_fail = audit["commands"]["failed"] + audit["commands"]["timeout"]
+        tool_total = audit["tools"]["total"]
+        stats.update(
+            active_s=round(active_ms / 1000, 2) if isinstance(active_ms, int | float) else None,
+            cache_hit_rate=audit["context_and_cache"]["cache_hit_rate"],
+            prefix_breaks=len(audit["context_and_cache"]["prefix_breaks"]),
+            cmd_fail_rate=round(cmd_fail / cmd_total, 4) if cmd_total else None,
+            tool_error_rate=round(audit["tools"]["errors"] / tool_total, 4) if tool_total else None,
+            repeat_warnings=audit["tools"]["repeat_warnings"],
+            skill_calls=sum(audit["skills"]["by_channel"].values()),
+            mcp_calls=sum(s["calls"] for s in audit["mcp"]["servers"]),
+        )
+    except Exception:
+        pass
     return stats
 
 
@@ -345,6 +377,19 @@ def summarize(results: list[dict]) -> dict[str, dict[str, Any]]:
                 [r["tool_calls"] for r in records if r.get("tool_calls") is not None]
             ),
             "duration_s": _mean([r["duration_s"] for r in records]),
+            "active_s": _mean([r["active_s"] for r in records if r.get("active_s") is not None]),
+            "cache_hit_rate": _mean(
+                [r["cache_hit_rate"] for r in records if r.get("cache_hit_rate") is not None]
+            ),
+            "cmd_fail_rate": _mean(
+                [r["cmd_fail_rate"] for r in records if r.get("cmd_fail_rate") is not None]
+            ),
+            "tool_error_rate": _mean(
+                [r["tool_error_rate"] for r in records if r.get("tool_error_rate") is not None]
+            ),
+            "prefix_breaks": _mean(
+                [r["prefix_breaks"] for r in records if r.get("prefix_breaks") is not None]
+            ),
         }
     return summary
 
@@ -390,12 +435,25 @@ def compare(old_path: Path, new_path: Path) -> str:
         if name not in old_summary or name not in new_summary:
             continue
         a, b = old_summary[name], new_summary[name]
+        extras: list[str] = []
+        if a.get("cache_hit_rate") is not None or b.get("cache_hit_rate") is not None:
+            extras.append(
+                f"缓存 {_delta(a.get('cache_hit_rate'), b.get('cache_hit_rate'), pct=True)}"
+            )
+        if a.get("cmd_fail_rate") is not None or b.get("cmd_fail_rate") is not None:
+            extras.append(
+                f"命令失败 {_delta(a.get('cmd_fail_rate'), b.get('cmd_fail_rate'), pct=True)}"
+            )
+        if a.get("active_s") is not None or b.get("active_s") is not None:
+            extras.append(f"主动s {_delta(a.get('active_s'), b.get('active_s'), 1)}")
+        extra_str = (" | " + " | ".join(extras)) if extras else ""
         rows.append(
             f"{('合计' if name == '__all__' else name):<28}"
             f" 通过 {_delta(a['pass_rate'], b['pass_rate'], pct=True)}"
             f" | token {_delta(a['tokens'], b['tokens'])}"
             f" | 轮数 {_delta(a['turns'], b['turns'], 1)}"
             f" | 工具 {_delta(a['tool_calls'], b['tool_calls'], 1)}"
+            f"{extra_str}"
         )
     only = sorted(set(old_summary) ^ set(new_summary))
     if only:

@@ -214,6 +214,24 @@ async def test_run_command_timeout_kills_process(tmp_path: Path) -> None:
     assert elapsed < 3  # 没有真的等 5 秒
 
 
+async def test_run_command_timeout_seconds_arg_overrides_default(tmp_path: Path) -> None:
+    """默认命令超时已放宽到 120 秒，单次调用可通过 timeout_seconds 覆盖。"""
+    assert tools.COMMAND_TIMEOUT_SECONDS == 120.0
+    registry = build_default_registry(tmp_path, confine_to_root=False)
+    start = time.monotonic()
+    with pytest.raises(ToolError, match=r"超时（0\.15 秒）"):
+        await registry.execute(
+            "run_command",
+            json.dumps(
+                {
+                    "command": _shell_command("ping -n 6 127.0.0.1 >nul", "sleep 5"),
+                    "timeout_seconds": 0.15,
+                }
+            ),
+        )
+    assert time.monotonic() - start < 3
+
+
 def test_shell_argv_uses_platform_shell(monkeypatch: Any) -> None:
     """POSIX 用 bash -c，Windows 用 COMSPEC /d /s /c。"""
     monkeypatch.setattr(tools, "IS_WINDOWS", False)

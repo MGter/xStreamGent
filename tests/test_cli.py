@@ -17,7 +17,13 @@ from pydantic import SecretStr  # 构造测试配置
 
 from xsgent import cli  # 被测模块；monkeypatch 会替换它里面的名字
 from xsgent.agent.session import SessionStore  # 造几个会话供补全测试使用
-from xsgent.config import ConfigError, ModelOption, Settings  # 配置异常与配置对象
+from xsgent.app.zmodem import TransferResult  # 假的 sz 传输结果
+from xsgent.config import (  # 配置异常与配置对象
+    ConfigError,
+    ModelOption,
+    Settings,
+    build_provider,
+)
 from xsgent.llm import (  # 流式事件与数据结构
     AssistantTurn,
     LLMError,
@@ -465,6 +471,93 @@ def test_chat_slash_commands(monkeypatch: Any, tmp_path: Path) -> None:
     assert "当前权限模式：read-only" in result.output
 
 
+def test_chat_download_command_sends_mentioned_file(monkeypatch: Any, tmp_path: Path) -> None:
+    """/download：列出回答里提到的工作区文件，按序号经 sz 发送；目录先打成 zip。"""
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "a.txt").write_text("hello", encoding="utf8")
+    fake = FakeLLM([_final("写好了：`out/a.txt`，整个目录是 `out`")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    sent: list[tuple[str, bool]] = []
+
+    def fake_send(path: Path, **_: Any) -> TransferResult:
+        sent.append((path.name, path.is_file()))
+        return TransferResult(True, "下载完成")
+
+    monkeypatch.setattr(cli.zmodem, "send", fake_send)
+    lines = iter(
+        ["写个文件", "/download", "/download 1", "/download out", "/download ../x", "/exit"]
+    )
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "1. out/a.txt（5 B）" in result.output and "2. out（目录，打成 zip）" in result.output
+    assert sent == [("a.txt", True), ("out.zip", True)]
+    assert "下载完成：out/a.txt" in result.output
+    assert "无法下载：路径超出工作区" in result.output
+
+
+def test_read_line_joins_backslash_continuations(monkeypatch: Any) -> None:
+    """行模式：行尾单个反斜杠是续行，成对的反斜杠是内容本身。"""
+    typed = iter(["第一行\\", "第二行 C:\\\\", "不会读到"])
+    prompts: list[str] = []
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(typed)
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    assert cli._read_line("me") == "第一行\n第二行 C:\\\\"
+    assert prompts[1] == "… " and len(prompts) == 2
+
+
+def test_chat_effort_and_providers_commands(monkeypatch: Any, tmp_path: Path) -> None:
+    """/effort 记在会话里并带进下一次模型请求；/providers 列出来源；/model 认其他来源的模型。"""
+    relay = build_provider(
+        {
+            "id": "relay",
+            "name": "中转",
+            "base_url": "https://relay.test/v1",
+            "api_key": "k2",
+            "models": ["big"],
+        }
+    )
+    settings = _settings().model_copy(update={"providers": (relay,)})
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    seen: list[tuple[str, str | None]] = []
+    fake = FakeLLM([_final("pong")])
+
+    def make(turn_settings: Settings) -> FakeLLM:
+        seen.append((turn_settings.model, turn_settings.reasoning_effort))
+        return fake
+
+    monkeypatch.setattr(cli, "LLM", make)
+    lines = iter(
+        [
+            "/effort",
+            "/effort high",
+            "/effort bogus",
+            "/model big",
+            "hi",
+            "/providers",
+            "/model",
+            "/exit",
+        ]
+    )
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "思考强度：auto" in result.output and "思考强度已设为 high" in result.output
+    assert "思考强度只能是" in result.output
+    assert seen[0] == ("relay/big", "high")  # 裸模型名补上了来源前缀，档位带进了请求
+    assert "relay · OpenAI Chat Completions · https://relay.test/v1 · 有密钥" in result.output
+    assert "relay/big · 中转（当前）" in result.output
+
+
 def test_chat_clear_starts_new_session(monkeypatch: Any, tmp_path: Path) -> None:
     """/clear 创建新的会话 id，旧会话文件仍保留。"""
     monkeypatch.setattr(cli, "load_settings", _settings)
@@ -477,6 +570,25 @@ def test_chat_clear_starts_new_session(monkeypatch: Any, tmp_path: Path) -> None
     assert "已开始新会话" in result.output
     ids = re.findall(r"会话：([A-Za-z0-9_-]+)", result.output)
     assert len(set(ids)) >= 2  # 至少出现了两个不同的会话 id
+
+
+def test_chat_prompt_command_alias_expands_to_question(monkeypatch: Any, tmp_path: Path) -> None:
+    """提示词命令（含别名 /code-review）展开成提问发给模型，不把命令字面量当聊天。"""
+    fake = FakeLLM([_final("审查完成")])
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    monkeypatch.setattr(cli, "LLM", lambda settings: fake)
+    lines = iter(["/code-review src", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "审查完成" in result.output
+    assert len(fake.requests) == 1
+    content = fake.requests[0][-1]["content"]
+    assert isinstance(content, str)
+    assert "审查" in content and "src" in content
+    assert not content.startswith("/code-review")
 
 
 def test_chat_recovers_from_llm_error(monkeypatch: Any, tmp_path: Path) -> None:
@@ -691,7 +803,8 @@ def test_completion_lists_session_ids(tmp_path: Path) -> None:
 def test_slash_candidates() -> None:
     """斜杠命令补全只给出当前词位置上的候选。"""
     assert cli._slash_candidates("/perm") == ["/permission"]
-    assert cli._slash_candidates("/permission ") == list(cli.PRESETS)
+    permission = cli._slash_candidates("/permission ")
+    assert set(permission) == {"forget", *cli.PRESETS}
     assert cli._slash_candidates("/permission re") == ["read-only"]
     assert cli._slash_candidates("/permission readonly") == []
     assert cli._slash_candidates("/name ") == ["user", "agent"]
@@ -713,11 +826,9 @@ class _FakeReadline:
 
 def test_slash_completer_returns_matches_and_then_none() -> None:
     """readline 依次用 state=0,1,... 取候选，取完后返回 None。"""
-    complete = cli._make_slash_completer(_FakeReadline("/permission "))  # type: ignore[arg-type]
+    complete = cli._make_slash_completer(_FakeReadline("/permission r"))  # type: ignore[arg-type]
     assert complete("", 0) == "read-only"
-    assert complete("", 1) == "workspace-write"
-    assert complete("", 2) == "danger-full-access"
-    assert complete("", 3) is None
+    assert complete("", 1) is None
 
 
 def test_permission_is_persisted_across_resume(monkeypatch: Any, tmp_path: Path) -> None:
@@ -980,6 +1091,22 @@ def test_chat_name_command_updates_prompt_and_session(monkeypatch: Any, tmp_path
     events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     assert any(event["type"] == "identity/user" and event["name"] == "用户A" for event in events)
     assert any(event["type"] == "identity/agent" and event["name"] == "助手B" for event in events)
+
+
+def test_chat_name_command_saves_only_that_name_globally(monkeypatch: Any, tmp_path: Path) -> None:
+    """/name 存为全局默认；会话名没变也保存，且不带上命令行临时指定的助手名。"""
+    from xsgent import persona
+
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    lines = iter(["/name user MGter", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+    args = ["chat", "--cwd", str(tmp_path), "--user-name", "MGter", "--agent-name", "临时"]
+    result = CliRunner().invoke(cli.main, args)
+
+    assert result.exit_code == 0, result.output
+    assert "名称未变化" in result.output
+    assert "已保存为全局默认" in result.output
+    assert persona.load_identity() == {"user_name": "MGter"}
 
 
 def test_no_status_flag_controls_elapsed_footnote(monkeypatch: Any, tmp_path: Path) -> None:

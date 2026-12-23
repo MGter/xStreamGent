@@ -7,12 +7,17 @@
 # 让类型注解延迟求值，这样注解里可以引用稍后才定义的类（Python 3.12 的兼容写法）。
 from __future__ import annotations
 
+import contextlib  # 写临时文件失败时的清理
+import json  # 界面保存的模型来源（providers.json）
 import math  # 校验价格配置里的有限数值
 import os  # 读取环境变量、获取用户主目录
 import re  # 校验 MCP 服务器名
+import tempfile  # 原子写入 providers.json
 import tomllib  # 标准库：解析 TOML 格式的配置文件
-from collections.abc import Mapping  # 只读字典的类型，用来标注“环境变量字典”
+from collections.abc import Mapping, Sequence  # 只读字典 / 序列的类型
+from dataclasses import dataclass  # 模型路由结果
 from pathlib import Path  # 面向对象的文件路径
+from urllib.parse import urlsplit  # 校验 API 地址
 
 from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结配置、密钥包装
 
@@ -27,17 +32,23 @@ DEFAULT_COMPACT_KEEP_TOKENS = 15_000
 # 一个 /goal 目标最多自动推进多少轮
 DEFAULT_GOAL_MAX_ROUNDS = 10
 # 单个回合内最多请求模型多少次（工具循环上限）
-DEFAULT_MAX_TURNS = 200
+DEFAULT_MAX_TURNS = 400
+# 一次性子代理单个回合内最多请求模型多少次（防止子代理无限空转）
+DEFAULT_SUBAGENT_MAX_TURNS = 100
 # 模型请求失败（429/5xx/连接错误）时 SDK 自动重试的次数（指数退避，遵守 retry-after）
 DEFAULT_LLM_MAX_RETRIES = 4
 # 单次模型请求超时（秒）；推理模型与长输出需要较长时间
 DEFAULT_LLM_TIMEOUT_SECONDS = 600
+# shell 命令（run_command）的默认超时（秒）
+DEFAULT_COMMAND_TIMEOUT_SECONDS = 120
 # 子代理：默认允许派生的最大深度（根会话深度 0，默认只允许一层）
 DEFAULT_MAX_SUBAGENT_DEPTH = 1
 # 子代理：同一委派树同时活跃的上限（满了直接拒绝，不排队）
 DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
 # 子代理：单次执行超时（秒），超时后取消子会话
-DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 600
+DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 1200
+# 子代理：默认不继承外部 MCP 工具与说明（避免挤占上下文；需要时由调用方显式指定）
+DEFAULT_SUBAGENT_INHERIT_MCP = False
 # 同一批只读工具/子代理同时执行的数量上限（信号量限流）
 DEFAULT_MAX_PARALLEL_TOOLS = 20
 # 结构化输出校验失败后最多尝试多少次（含第一次）
@@ -71,14 +82,17 @@ MAX_CONTEXT_TOKENS_ENV = ("XSGENT_MAX_CONTEXT_TOKENS",)
 COMPACT_KEEP_TOKENS_ENV = ("XSGENT_COMPACT_KEEP_TOKENS",)
 GOAL_MAX_ROUNDS_ENV = ("XSGENT_GOAL_MAX_ROUNDS",)
 MAX_TURNS_ENV = ("XSGENT_MAX_TURNS",)
+SUBAGENT_MAX_TURNS_ENV = ("XSGENT_SUBAGENT_MAX_TURNS",)
 LLM_MAX_RETRIES_ENV = ("XSGENT_LLM_MAX_RETRIES",)
 LLM_TIMEOUT_ENV = ("XSGENT_LLM_TIMEOUT_SECONDS",)
+COMMAND_TIMEOUT_ENV = ("XSGENT_COMMAND_TIMEOUT_SECONDS",)
 JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
 INSTRUCTIONS_CLEAN_THRESHOLD_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD",)
 INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
 MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
 MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
 SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
+SUBAGENT_INHERIT_MCP_ENV = ("XSGENT_SUBAGENT_INHERIT_MCP",)
 MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
 STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
 WEB_SEARCH_PROVIDER_ENV = ("XSGENT_WEB_SEARCH_PROVIDER",)
@@ -88,6 +102,41 @@ WEB_SEARCH_MAX_RESULTS_ENV = ("XSGENT_WEB_SEARCH_MAX_RESULTS",)
 WEB_SEARCH_TIMEOUT_ENV = ("XSGENT_WEB_SEARCH_TIMEOUT_SECONDS",)
 AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
 USER_NAME_ENV = ("XSGENT_USER_NAME",)
+API_ENV = ("XSGENT_API",)
+REASONING_EFFORT_ENV = ("XSGENT_REASONING_EFFORT",)
+
+# 模型接口的形式：内核与会话始终用 OpenAI Chat Completions 的消息格式，其余几种在线上转换
+API_KINDS = ("openai-chat", "openai-responses", "anthropic", "gemini")
+DEFAULT_API_KIND = "openai-chat"
+API_LABELS = {
+    "openai-chat": "OpenAI Chat Completions",
+    "openai-responses": "OpenAI Responses",
+    "anthropic": "Anthropic Messages",
+    "gemini": "Gemini API",
+}
+API_DEFAULT_BASE_URLS = {
+    "openai-chat": "https://api.openai.com/v1",
+    "openai-responses": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+}
+# 顶层 base_url / api_key 就是这个隐含的来源；其余来源的模型写成 “<来源 id>/<模型 id>”
+DEFAULT_PROVIDER_ID = "default"
+PROVIDER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+MAX_PROVIDER_MODELS = 500
+# 思考强度：None（界面上叫 auto）表示不发任何参数，由服务端决定
+REASONING_EFFORTS = (
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+)
 
 
 class ConfigError(Exception):
@@ -183,30 +232,66 @@ class WebSearchConfig(BaseModel):
     timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
 
 
+class ProviderConfig(BaseModel):
+    """一个模型来源：地址、密钥、接口形式与它提供的模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    id: str  # 模型全名里的前缀，小写字母、数字、连字符、下划线
+    name: str = ""  # 显示名；空则用 id
+    api: str = DEFAULT_API_KIND  # 接口形式，API_KINDS 之一
+    base_url: str
+    api_key: SecretStr | None = None
+    api_key_env: str | None = None  # 有值时优先从这个环境变量取密钥
+    models: tuple[str, ...] = ()  # 手动指定的模型；空表示用接口返回的全部
+    max_output_tokens: int | None = None  # 单次回复的输出上限（Anthropic 必填，默认 8192）
+    enabled: bool = True
+    source: str = "ui"  # "config"：写在 config.toml 里，界面只读；"ui"：设置界面管理
+
+    @property
+    def label(self) -> str:
+        return self.name or self.id
+
+    @property
+    def has_key(self) -> bool:
+        return bool(self.api_key_env) or bool(
+            self.api_key is not None and self.api_key.get_secret_value()
+        )
+
+
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
 
     model_config = ConfigDict(frozen=True)  # 创建后不允许再修改字段
 
-    api_key: SecretStr  # 用 SecretStr 包住密钥：打印/日志里只会显示星号
+    api_key: SecretStr  # 用 SecretStr 包住密钥：打印/日志里只会显示星号；只配了其他来源时为空
     base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
+    api: str = DEFAULT_API_KIND  # 默认来源（上面两项）的接口形式
+    providers: tuple[ProviderConfig, ...] = ()  # 其余模型来源（config.toml 与设置界面）
+    reasoning_effort: str | None = None  # 思考强度；None 表示不发参数
     proxy: str | None = None  # 未指定时由 SDK 读取系统代理
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
-    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（估算 Token）
-    compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩后保留的最近对话量
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（模型未上报窗口时的兜底）
+    max_context_tokens_explicit: bool = False  # True 表示用户显式指定，不跟随模型目录窗口覆盖
+    compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩保留原文量（显式配置时使用）
+    compact_keep_tokens_explicit: bool = False  # True 表示用户显式指定，否则按模型上下文比例计算
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
     max_turns: int = DEFAULT_MAX_TURNS  # 单个回合内最多请求模型多少次
+    subagent_max_turns: int = DEFAULT_SUBAGENT_MAX_TURNS  # 一次性子代理单回合最大请求次数
     llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES  # 模型请求自动重试次数
     llm_timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS  # 单次模型请求超时（秒）
+    command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS  # run_command 默认超时（秒）
     judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
     # 项目指令（AGENTS.md 等）估算超过这么多 tokens 时先经模型清洗再注入；None 表示关闭
     instructions_clean_threshold: int | None = DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD
     instructions_clean_model: str | None = None  # 清洗用的模型；None 表示跟随主模型
     suggest_next: bool = True  # TUI：每次回答后生成 3-5 条下一问建议
+    animate_status: bool = True  # TUI：活动状态栏动画；关闭后只显示静态符号
     checkpoints: bool = True  # 回合开始前打 git 检查点（/rewind）；XSGENT_CHECKPOINTS=0 关闭
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
     max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS  # 同时活跃的子代理上限
     subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
+    subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP  # 子代理默认是否继承外部 MCP 工具
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
     pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
@@ -461,10 +546,14 @@ def _parse_plugins(file_cfg: Mapping[str, object]) -> tuple[PluginConfig, ...]:
 
 
 def find_model_price(settings: Settings, model: str) -> ModelPrice | None:
-    """按模型名查价格配置；没有配置时返回 None（不猜价格）。"""
-    for price in settings.pricing:
-        if price.model == model:
-            return price
+    """按模型名查价格配置；没有配置时返回 None（不猜价格）。
+
+    其他来源的模型先按全名（``来源/模型``）找，找不到再按模型 id 找。
+    """
+    for name in dict.fromkeys((model, resolve_model(settings, model).model)):
+        for price in settings.pricing:
+            if price.model == name:
+                return price
     return None
 
 
@@ -560,6 +649,281 @@ def normalize_model_name(value: str, field_name: str = "模型名") -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"{field_name}不能包含控制字符")
     return cleaned
+
+
+# ---- 模型来源 ---------------------------------------------------------------------
+
+
+def normalize_base_url(value: str, field_name: str = "API 地址") -> str:
+    """校验接口地址：http(s)、有主机名、不带账号与查询串；去掉末尾的斜杠。"""
+    cleaned = value.strip()
+    error = f"{field_name}必须是有效的 http:// 或 https:// 地址"
+    try:
+        parsed = urlsplit(cleaned)
+        valid = (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and parsed.port != 0
+            and parsed.username is None
+            and not parsed.query
+            and not parsed.fragment
+            and not any(char.isspace() or ord(char) < 32 for char in cleaned)
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(error)
+    return cleaned.rstrip("/")
+
+
+def normalize_reasoning_effort(value: object) -> str | None:
+    """思考强度：空、auto、default 都表示不发参数（None）；其余必须是已知档位。"""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ("", "auto", "default"):
+        return None
+    if text == "none":
+        return "off"
+    if text not in REASONING_EFFORTS:
+        raise ValueError(f"思考强度只能是 auto 或 {' / '.join(REASONING_EFFORTS)}，收到：{value}")
+    return text
+
+
+def build_provider(data: Mapping[str, object], *, source: str = "ui") -> ProviderConfig:
+    """把一条来源配置（config.toml 的表、providers.json 的一项、界面表单）校验成对象。
+
+    不合法时抛 ValueError，文字直接给用户看。
+    """
+    raw_id = data.get("id")
+    provider_id = raw_id.strip() if isinstance(raw_id, str) else ""
+    if not PROVIDER_ID_PATTERN.match(provider_id):
+        raise ValueError(
+            f"来源 id“{provider_id}”不合法：只能用小写字母、数字、连字符和下划线，最长 32 个字符"
+        )
+    if provider_id == DEFAULT_PROVIDER_ID:
+        raise ValueError(f"“{DEFAULT_PROVIDER_ID}”是顶层配置那个来源的名字，请换一个 id")
+    prefix = f"来源 {provider_id} 的"
+
+    def text(key: str) -> str:
+        value = data.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError(f"{prefix} {key} 必须是字符串")
+        return value.strip()
+
+    api = text("api") or DEFAULT_API_KIND
+    if api not in API_KINDS:
+        raise ValueError(f"{prefix} api 只能是 {' / '.join(API_KINDS)}，收到：{api}")
+    base_url = normalize_base_url(text("base_url") or API_DEFAULT_BASE_URLS[api], f"{prefix}地址")
+    key_env = text("api_key_env")
+    if key_env and not _ENV_NAME_PATTERN.match(key_env):
+        raise ValueError(f"{prefix} api_key_env 不是合法的环境变量名：{key_env}")
+    raw_key = data.get("api_key")
+    if isinstance(raw_key, SecretStr):
+        raw_key = raw_key.get_secret_value()
+    if raw_key is not None and not isinstance(raw_key, str):
+        raise ValueError(f"{prefix} api_key 必须是字符串")
+    raw_models = data.get("models") or ()
+    if isinstance(raw_models, str):  # 界面里一行一个，也认逗号
+        raw_models = [part for part in re.split(r"[\n,]", raw_models)]
+    if not isinstance(raw_models, (list, tuple)):
+        raise ValueError(f"{prefix} models 必须是模型名列表")
+    models: list[str] = []
+    for item in raw_models:
+        if not isinstance(item, str):
+            raise ValueError(f"{prefix} models 必须是模型名列表")
+        if item.strip():
+            name = normalize_model_name(item, f"{prefix}模型名")
+            if name not in models:
+                models.append(name)
+    if len(models) > MAX_PROVIDER_MODELS:
+        raise ValueError(f"{prefix}模型不能超过 {MAX_PROVIDER_MODELS} 个")
+    limit = data.get("max_output_tokens")
+    if limit in ("", None):
+        limit = None
+    elif isinstance(limit, bool) or not isinstance(limit, (int, str)):
+        raise ValueError(f"{prefix} max_output_tokens 必须是正整数")
+    else:
+        try:
+            limit = int(limit)
+        except ValueError:
+            raise ValueError(f"{prefix} max_output_tokens 必须是正整数") from None
+        if limit <= 0:
+            raise ValueError(f"{prefix} max_output_tokens 必须是正整数")
+    enabled = data.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError(f"{prefix} enabled 必须是 true 或 false")
+    return ProviderConfig(
+        id=provider_id,
+        name=_normalize_picker_text(
+            text("name"), f"{prefix}名称", max_length=MAX_MODEL_LABEL_LENGTH, allow_empty=True
+        ),
+        api=api,
+        base_url=base_url,
+        api_key=SecretStr(raw_key.strip()) if raw_key and raw_key.strip() else None,
+        api_key_env=key_env or None,
+        models=tuple(models),
+        max_output_tokens=limit,
+        enabled=enabled,
+        source=source,
+    )
+
+
+def _parse_providers(file_cfg: Mapping[str, object]) -> tuple[ProviderConfig, ...]:
+    """解析 config.toml 里的 [providers.<id>] 表。"""
+    raw = file_cfg.get("providers")
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件中的 providers 必须是 [providers.<id>] 形式的表")
+    providers: list[ProviderConfig] = []
+    for provider_id, item in raw.items():
+        if not isinstance(item, dict):
+            raise ConfigError(f"providers.{provider_id} 必须是表")
+        try:
+            providers.append(build_provider({**item, "id": provider_id}, source="config"))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    return tuple(providers)
+
+
+def providers_path() -> Path:
+    """设置界面保存的模型来源（含密钥，仅本人可读）。"""
+    return xsgent_home() / "providers.json"
+
+
+def load_saved_providers() -> tuple[ProviderConfig, ...]:
+    """读取界面保存的来源；文件不存在、损坏或其中某条不合法时跳过，不影响启动。"""
+    try:
+        data = json.loads(providers_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return ()
+    items = data.get("providers") if isinstance(data, dict) else None
+    providers: list[ProviderConfig] = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict):
+            with contextlib.suppress(ValueError):
+                providers.append(build_provider(item, source="ui"))
+    return tuple(providers)
+
+
+def save_providers(providers: Sequence[ProviderConfig]) -> None:
+    """把界面管理的来源写进 providers.json（先写临时文件再替换，权限 0600）。
+
+    这是 providers.json 的唯一写入点；写在 config.toml 里的来源不归这里管，不会被写进去。
+    """
+    payload = {
+        "providers": [
+            {
+                "id": provider.id,
+                "name": provider.name,
+                "api": provider.api,
+                "base_url": provider.base_url,
+                "api_key": provider.api_key.get_secret_value() if provider.api_key else "",
+                "api_key_env": provider.api_key_env or "",
+                "models": list(provider.models),
+                "max_output_tokens": provider.max_output_tokens,
+                "enabled": provider.enabled,
+            }
+            for provider in providers
+            if provider.source != "config"
+        ]
+    }
+    path = providers_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".providers-", suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+
+
+def merge_providers(
+    from_config: Sequence[ProviderConfig], saved: Sequence[ProviderConfig]
+) -> tuple[ProviderConfig, ...]:
+    """config.toml 里的在前；界面保存的同 id 覆盖它，其余接在后面。"""
+    by_id = {provider.id: provider for provider in saved}
+    merged = [by_id.pop(provider.id, provider) for provider in from_config]
+    return (*merged, *by_id.values())
+
+
+@dataclass(frozen=True)
+class ModelRoute:
+    """一个模型名解析出来的去处。"""
+
+    provider: ProviderConfig
+    model: str  # 发给接口的模型 id
+    name: str  # 规范的全名：默认来源是裸名，其余是 “来源 id/模型 id”
+
+
+def default_provider(settings: Settings) -> ProviderConfig:
+    """顶层 base_url / api_key 对应的隐含来源。"""
+    return ProviderConfig(
+        id=DEFAULT_PROVIDER_ID,
+        name="默认",
+        api=settings.api,
+        base_url=settings.base_url,
+        api_key=settings.api_key if settings.api_key.get_secret_value() else None,
+        source="config",
+    )
+
+
+def all_providers(settings: Settings, *, include_disabled: bool = False) -> list[ProviderConfig]:
+    """全部可用的来源：默认来源（配了密钥时）在前，然后是其余启用的来源。"""
+    result = [default_provider(settings)] if settings.api_key.get_secret_value() else []
+    result += [p for p in settings.providers if include_disabled or p.enabled]
+    return result
+
+
+def find_provider(settings: Settings, provider_id: str) -> ProviderConfig | None:
+    if provider_id == DEFAULT_PROVIDER_ID:
+        return default_provider(settings)
+    return next((p for p in settings.providers if p.id == provider_id), None)
+
+
+def qualify_model(provider_id: str, model: str) -> str:
+    """模型全名：默认来源写裸名，其余来源带上 id 前缀。"""
+    return model if provider_id == DEFAULT_PROVIDER_ID else f"{provider_id}/{model}"
+
+
+def resolve_model(settings: Settings, name: str) -> ModelRoute:
+    """模型名 → 来源与模型 id。
+
+    第一个 ``/`` 之前是已知来源 id（含 ``default``）就用那个来源；否则整串交给默认来源，
+    所以 ``deepseek/deepseek-chat`` 这类本身带斜杠的模型名照常可用。
+    """
+    head, separator, rest = name.partition("/")
+    if separator and rest:
+        provider = find_provider(settings, head)
+        if provider is not None:
+            return ModelRoute(provider, rest, qualify_model(provider.id, rest))
+    return ModelRoute(default_provider(settings), name, name)
+
+
+def provider_api_key(provider: ProviderConfig, env: Mapping[str, str] | None = None) -> str:
+    """取来源的密钥：指定了环境变量就读它，否则用保存的；都没有时抛 ConfigError。"""
+    env = os.environ if env is None else env
+    if provider.api_key_env:
+        value = env.get(provider.api_key_env, "").strip()
+        if value:
+            return value
+        if provider.api_key is None:
+            raise ConfigError(
+                f"模型来源 {provider.label} 的密钥环境变量 {provider.api_key_env} 没有设置"
+            )
+    if provider.api_key is not None and provider.api_key.get_secret_value():
+        return provider.api_key.get_secret_value()
+    if provider.id == DEFAULT_PROVIDER_ID:
+        raise ConfigError(
+            "默认来源没有配置 API key：请设置 XSGENT_API_KEY，或在模型名前写上来源 id"
+        )
+    raise ConfigError(f"模型来源 {provider.label} 没有配置 API key")
 
 
 def xsgent_home() -> Path:
@@ -844,16 +1208,35 @@ def load_settings(
     file_cfg = _load_config_file(path)  # 先把配置文件读进字典
 
     api_key = _pick(env, API_KEY_ENV, file_cfg, "api_key")  # 查找 API key
-    if not api_key:  # 没有 key 无法调用模型，直接报错
+    providers = merge_providers(_parse_providers(file_cfg), load_saved_providers())
+    if not api_key and not any(provider.enabled for provider in providers):
+        # 顶层没有 key、也没有配别的模型来源：无法调用模型，直接报错
         raise ConfigError(
             "未配置 API key：请设置环境变量 XSGENT_API_KEY（或 OPENAI_API_KEY），"
-            f"或在 {path} 中写入 api_key"
+            f"或在 {path} 中写入 api_key（也可以用 [providers.<id>] 配置其他模型来源）"
         )
+    api = _pick(env, API_ENV, file_cfg, "api", DEFAULT_API_KIND)
+    if api not in API_KINDS:
+        raise ConfigError(f"api 只能是 {' / '.join(API_KINDS)}，收到：{api}")
+    try:
+        reasoning_effort = normalize_reasoning_effort(
+            _pick(env, REASONING_EFFORT_ENV, file_cfg, "reasoning_effort")
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
 
     base_url = _pick(env, BASE_URL_ENV, file_cfg, "base_url", DEFAULT_BASE_URL)
     model = _pick(env, MODEL_ENV, file_cfg, "model", DEFAULT_MODEL)
+    max_context_tokens_explicit = (
+        any(env.get(name, "").strip() for name in MAX_CONTEXT_TOKENS_ENV)
+        or "max_context_tokens" in file_cfg
+    )
     max_context_tokens = _pick_int(
         env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
+    )
+    compact_keep_tokens_explicit = (
+        any(env.get(name, "").strip() for name in COMPACT_KEEP_TOKENS_ENV)
+        or "compact_keep_tokens" in file_cfg
     )
     compact_keep_tokens = _pick_int(
         env,
@@ -870,11 +1253,25 @@ def load_settings(
         DEFAULT_GOAL_MAX_ROUNDS,
     )
     max_turns = _pick_int(env, MAX_TURNS_ENV, file_cfg, "max_turns", DEFAULT_MAX_TURNS)
+    subagent_max_turns = _pick_int(
+        env,
+        SUBAGENT_MAX_TURNS_ENV,
+        file_cfg,
+        "subagent_max_turns",
+        DEFAULT_SUBAGENT_MAX_TURNS,
+    )
     llm_max_retries = _pick_int(
         env, LLM_MAX_RETRIES_ENV, file_cfg, "llm_max_retries", DEFAULT_LLM_MAX_RETRIES
     )
     llm_timeout_seconds = _pick_int(
         env, LLM_TIMEOUT_ENV, file_cfg, "llm_timeout_seconds", DEFAULT_LLM_TIMEOUT_SECONDS
+    )
+    command_timeout_seconds = _pick_int(
+        env,
+        COMMAND_TIMEOUT_ENV,
+        file_cfg,
+        "command_timeout_seconds",
+        DEFAULT_COMMAND_TIMEOUT_SECONDS,
     )
     judge_model = _pick(env, JUDGE_MODEL_ENV, file_cfg, "judge_model")
     instructions_clean_threshold = _pick_clean_threshold(env, file_cfg)
@@ -904,6 +1301,11 @@ def load_settings(
         "subagent_timeout_seconds",
         DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     )
+    inherit_mcp_raw = env.get(
+        SUBAGENT_INHERIT_MCP_ENV[0],
+        file_cfg.get("subagent_inherit_mcp", DEFAULT_SUBAGENT_INHERIT_MCP),
+    )
+    subagent_inherit_mcp = str(inherit_mcp_raw).strip().lower() in ("1", "true", "yes", "on")
     max_parallel_tools = _pick_int(
         env,
         MAX_PARALLEL_TOOLS_ENV,
@@ -942,15 +1344,22 @@ def load_settings(
 
     # 创建配置对象；SecretStr 把明文 key 包起来，避免被意外打印出来
     return Settings(
-        api_key=SecretStr(api_key),
+        api_key=SecretStr(api_key or ""),
         base_url=base_url,
+        api=api,
+        providers=providers,
+        reasoning_effort=reasoning_effort,
         model=model,
         max_context_tokens=max_context_tokens,
+        max_context_tokens_explicit=max_context_tokens_explicit,
         compact_keep_tokens=compact_keep_tokens,
+        compact_keep_tokens_explicit=compact_keep_tokens_explicit,
         goal_max_rounds=goal_max_rounds,
         max_turns=max_turns,
+        subagent_max_turns=subagent_max_turns,
         llm_max_retries=llm_max_retries,
         llm_timeout_seconds=llm_timeout_seconds,
+        command_timeout_seconds=command_timeout_seconds,
         judge_model=judge_model,
         instructions_clean_threshold=instructions_clean_threshold,
         instructions_clean_model=instructions_clean_model,
@@ -958,6 +1367,7 @@ def load_settings(
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,
         subagent_timeout_seconds=subagent_timeout_seconds,
+        subagent_inherit_mcp=subagent_inherit_mcp,
         max_parallel_tools=max_parallel_tools,
         structured_max_attempts=structured_max_attempts,
         pricing=pricing,

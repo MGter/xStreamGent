@@ -25,12 +25,14 @@ from xsgent.agent.approval import format_tool_call
 from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import (
+    StatusActivity,
     StatusPhase,
     StatusTracker,
     format_elapsed,
     format_status_line,
-    phase_label,
-    spinner_glyph,
+    format_tokens,
+    status_glyph,
+    status_label,
 )
 
 # 工具结果默认只展开前 3 行；完整结果仍然回传给模型
@@ -40,7 +42,14 @@ TOOL_RESULT_PREVIEW_CHARS = 300
 
 
 class ChatRenderer(Protocol):
-    """聊天输出接口：行模式 TerminalRenderer 与 TUI 渲染器都实现同一组方法。"""
+    """聊天输出接口：行模式 TerminalRenderer 与 TUI 渲染器都实现同一组方法。
+
+    可选能力（不强制实现，Agent 通过回调绑定的宿主对象自动探测）：
+    - `activity(activity, detail)`：细分活动与详情变化；
+    - `step_start(tokens_up, estimated=True)`：新的模型调用开始；
+    - `step_update(tokens_down, estimated=True)`：流式接收中的下行 token 估算；
+    - `step_usage(usage, elapsed)`：模型调用结束后的本步耗时与用量（见 `StepUsageRenderer`）。
+    """
 
     user_name: str
     agent_name: str
@@ -74,6 +83,22 @@ class ChatRenderer(Protocol):
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None: ...
 
     def finish(self, *, completed: bool = True) -> None: ...
+
+
+class StepUsageRenderer(Protocol):
+    """可选协议：渲染器实现后，Agent 在每次模型调用结束回调本步耗时与用量。"""
+
+    def step_usage(self, usage: TokenUsage, elapsed: float) -> None: ...
+
+
+class ActivityStatusRenderer(Protocol):
+    """可选协议：渲染器实现后，Agent 把细分活动与 token 估算写入状态快照。"""
+
+    def activity(self, activity: StatusActivity, detail: str = "") -> None: ...
+
+    def step_start(self, tokens_up: int = 0, *, estimated: bool = True) -> None: ...
+
+    def step_update(self, tokens_down: int, *, estimated: bool = True) -> None: ...
 
 
 def default_status_enabled(console: Console) -> bool:
@@ -124,8 +149,9 @@ class StatusLine:
         plain = format_status_line(snapshot, frame=frame, unicode=self._unicode)
         if not plain:
             return Text("")
-        label = phase_label(snapshot.phase, snapshot.detail)
-        prefix = f"{spinner_glyph(frame, unicode=self._unicode)} {label}"
+        glyph = status_glyph(snapshot, frame, unicode=self._unicode)
+        label = status_label(snapshot)
+        prefix = f"{glyph} {label}"
         rest = plain[len(prefix) :] if plain.startswith(prefix) else plain
         line = Text(no_wrap=True, overflow="ellipsis")
         line.append(prefix, style="bold cyan")
@@ -385,13 +411,59 @@ class TerminalRenderer:
         if not self._status_running:
             return
         self._tracker.enter(phase, detail)
-        if phase is StatusPhase.AWAITING_APPROVAL:
+        self._sync_pause(phase is StatusPhase.AWAITING_APPROVAL)
+
+    def _sync_pause(self, waiting: bool) -> None:
+        """按是否等待审批暂停/恢复状态行（重复调用只触发一次）。"""
+        if waiting:
             if not self._status_paused:
                 self._status_paused = True
                 self._status_display.pause()
         elif self._status_paused:
             self._status_paused = False
             self._status_display.resume()
+
+    def activity(self, activity: StatusActivity, detail: str = "") -> None:
+        """接收细分活动事件：更新快照文案与动画；等待审批时暂停状态行。"""
+        if not self._status_running:
+            return
+        self._tracker.enter_activity(activity, detail)
+        self._sync_pause(activity is StatusActivity.AWAITING_APPROVAL)
+
+    def step_start(self, tokens_up: int = 0, *, estimated: bool = True) -> None:
+        """新的模型调用开始：重置本步计时并写入估算上行 token。"""
+        if not self._status_running:
+            return
+        self._tracker.reset_step(tokens_up, estimated=estimated)
+
+    def step_update(self, tokens_down: int, *, estimated: bool = True) -> None:
+        """流式输出期间更新本步已收到的下行 token 估算。"""
+        if not self._status_running:
+            return
+        self._tracker.update_tokens_down(tokens_down, estimated=estimated)
+
+    def step_usage(self, usage: TokenUsage, elapsed: float) -> None:
+        """模型调用结束后输出一行小字：耗时、上下行 token，有缓存/思考时附注。
+
+        同时把状态快照里的 token 从估算值换成真实值。
+        """
+        if self._status_running:
+            self._tracker.set_step_usage(usage.prompt_tokens, usage.completion_tokens)
+        self._flush_markdown()
+        self._assistant_open = False
+        self._begin_block("step_usage", separate=False)
+        text = (
+            f"耗时 {format_elapsed(elapsed, precise=True)} · "
+            f"↑ {format_tokens(usage.prompt_tokens)} ↓ {format_tokens(usage.completion_tokens)}"
+        )
+        extras: list[str] = []
+        if usage.cached_tokens:
+            extras.append(f"缓存命中 {format_tokens(usage.cached_tokens)}")
+        if usage.reasoning_tokens:
+            extras.append(f"思考 {format_tokens(usage.reasoning_tokens)}")
+        if extras:
+            text += f"（{'，'.join(extras)}）"
+        self._write(Text(f"  · {text}", style="dim"))
 
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         """收掉状态行并冻结耗时；成功结束时可选打印暗色耗时脚注。"""

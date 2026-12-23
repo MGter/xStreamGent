@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import http.client
+import io
 import json
 import os
 import sys
+import zipfile
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -20,15 +22,20 @@ from pydantic import SecretStr
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from xsgent import model_catalog
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore
-from xsgent.config import Settings, xsgent_home
+from xsgent.app import downloads
+from xsgent.app import providers as provider_service
+from xsgent.app.providers import ProviderTest
+from xsgent.config import ProviderConfig, Settings, xsgent_home
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.remote import active as remote_active
 from xsgent.web import hub as hub_module
 from xsgent.web.hub import Client, Hub
 from xsgent.web.server import _listen, create_app, load_token
+from xsgent.web.transcript import tool_item
 
 TOKEN = "t" * 40
 
@@ -374,11 +381,37 @@ async def test_slash_commands_in_browser(site: Site) -> None:
             "user"
         ] == "a"
         assert await browser.call("input", session=session, text="/exit") == {}
+        assert await browser.call("input", session=session, text="/config") == {"ui": "config"}
+        assert await browser.call("input", session=session, text="/settings") == {"ui": "config"}
+        assert await browser.call("input", session=session, text="/theme") == {
+            "ui": "theme",
+            "name": "",
+        }
+        assert await browser.call("input", session=session, text="/theme dark") == {
+            "ui": "theme",
+            "name": "dark",
+        }
+        assert await browser.call("input", session=session, text="/theme 深色") == {
+            "ui": "theme",
+            "name": "深色",
+        }
+        assert await browser.call("input", session=session, text="/theme 荧光绿") == {}
+        assert await browser.call("input", session=session, text="/copy") == {}
         names = [i["value"] for i in await browser.call("complete", session=session, line="/s")]
         assert any(name.startswith("/ssh") for name in names)
         await browser.call("input", session=session, text="/clear")
         switched = await browser.until(lambda e: e["type"] == "switch")
         assert switched["snapshot"]["meta"]["id"] != session
+
+
+async def test_name_command_applies_to_new_sessions(site: Site) -> None:
+    """/name 保存全局默认，浏览器里之后新建的会话直接采用。"""
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="/name user MGter")
+        await browser.finished()
+        assert site.hub.settings.user_name == "MGter"
+        assert site.hub._create(site.root).user_name == "MGter"
 
 
 async def test_sessions_rename_archive_fork(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -495,6 +528,142 @@ async def test_edit_upload_and_download(site: Site) -> None:
         assert [p.name for p in site.root.iterdir()] == ["a.txt"]
 
 
+async def test_folder_downloads_as_zip(
+    site: Site, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """目录打成 zip 下载：保留空目录，不含 .git 与软链接；空目录、太大的目录先报原因。"""
+    docs = site.root / "docs"
+    (docs / "sub").mkdir(parents=True)
+    (docs / "a.md").write_text("# a\n")
+    (docs / "sub" / "b.txt").write_text("b" * 1000)
+    (docs / "sub" / "中文.txt").write_text("你好")
+    (docs / "empty").mkdir()
+    (docs / ".git").mkdir()
+    (docs / ".git" / "HEAD").write_text("ref")
+    (tmp_path / "secret.txt").write_text("secret")
+    (docs / "leak").symlink_to(tmp_path / "secret.txt")
+    (docs / "outside").symlink_to(tmp_path)
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        info = await browser.call("files.inspect", session=session, path="docs")
+        assert info == {
+            "path": "docs",
+            "name": "docs.zip",
+            "folder": True,
+            "size": 1010,
+            "files": 3,
+        }
+        query = urlencode({"session": session, "path": "docs"})
+        status, headers, body = await site.http("GET", f"/api/download?{query}")
+        assert status == 200 and headers["content-type"] == "application/zip"
+        assert headers["content-disposition"] == "attachment; filename*=utf-8''docs.zip"
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            assert archive.testzip() is None
+            assert sorted(archive.namelist()) == [
+                "docs/a.md",
+                "docs/empty/",
+                "docs/sub/b.txt",
+                "docs/sub/中文.txt",
+            ]
+            assert archive.read("docs/sub/b.txt") == b"b" * 1000
+            assert archive.read("docs/sub/中文.txt").decode() == "你好"
+
+        file = await browser.call("files.inspect", session=session, path="docs/a.md")
+        assert file == {"path": "docs/a.md", "name": "a.md", "folder": False, "size": 4, "files": 1}
+        empty = await browser.reply("files.inspect", session=session, path="docs/empty")
+        assert "空的" in empty["error"]
+        for path in ("docs/leak", "docs/outside", "../secret.txt", "docs/nope"):
+            assert "error" in await browser.reply("files.inspect", session=session, path=path)
+            query = urlencode({"session": session, "path": path})
+            assert (await site.http("GET", f"/api/download?{query}"))[0] == 400
+
+        monkeypatch.setattr(downloads, "MAX_FOLDER_FILES", 2)
+        big = await browser.reply("files.inspect", session=session, path="docs")
+        assert "目录太大" in big["error"]
+        query = urlencode({"session": session, "path": "docs"})
+        assert (await site.http("GET", f"/api/download?{query}"))[0] == 400
+
+
+async def test_mentioned_paths_resolve_only_inside_workspace(site: Site, tmp_path: Path) -> None:
+    """对话里提到的路径：认行号后缀、引号、绝对路径；不存在的、工作区外的、网址都不认。"""
+    (site.root / "src").mkdir()
+    (site.root / "src" / "main.c").write_text("int main;\n")
+    (site.root / "Makefile").write_text("all:\n")
+    (tmp_path / "secret.txt").write_text("secret")
+    (site.root / "leak").symlink_to(tmp_path / "secret.txt")
+    absolute = str(site.root / "src" / "main.c")
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        found = await browser.call(
+            "files.locate",
+            session=session,
+            paths=[
+                "src/main.c:12",
+                "`src`",
+                "./src/main.c。",
+                "Makefile",
+                absolute,
+                "src/main.c#L3-L9",
+                "nope.c",
+                "leak",
+                "../secret.txt",
+                str(tmp_path / "secret.txt"),
+                "https://example.com/src/main.c",
+                ".",
+                "--flag",
+                12,
+            ],
+        )
+        main = {"path": "src/main.c", "folder": False, "size": 10}
+        assert found == {
+            "src/main.c:12": main,
+            "`src`": {"path": "src", "folder": True, "size": 0},
+            "./src/main.c。": main,
+            "Makefile": {"path": "Makefile", "folder": False, "size": 5},
+            absolute: main,
+            "src/main.c#L3-L9": main,
+        }
+        assert "error" in await browser.reply("files.locate", session=session, paths="src")
+
+
+async def test_download_command_hands_the_path_to_the_browser(site: Site) -> None:
+    """/download <路径|序号> 交给浏览器去下载；不带参数时列出对话里提到的文件。"""
+    (site.root / "a.txt").write_text("x")
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        reply = await browser.call("input", session=session, text="/download a.txt")
+        assert reply == {"ui": "download", "path": "a.txt"}
+        assert await browser.call("input", session=session, text="/download") == {}
+        note = await browser.until(lambda e: e["type"] == "item" and e["item"]["kind"] == "system")
+        assert "还没有提到" in note["item"]["text"]
+        site.hub.views[session].session.append_message(
+            {"role": "assistant", "content": "见 `a.txt`"}
+        )
+        reply = await browser.call("input", session=session, text="/download 1")
+        assert reply == {"ui": "download", "path": "a.txt"}
+
+
+async def test_file_tool_items_carry_their_path(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读写单个文件的工具条目带上路径，浏览器据此给这一行配下载按钮；回放时也有。"""
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(tool="write_file"))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="写")
+        started = await browser.until(lambda e: e["type"] == "item" and e["item"]["kind"] == "tool")
+        assert started["item"]["file"] == "a.txt"
+        approval = await browser.until(lambda e: e["type"] == "approval")
+        await browser.call(
+            "approve", session=session, approval=approval["approval"]["id"], outcome="once"
+        )
+        await browser.finished()
+    shell = ToolCall("c2", "run_command", json.dumps({"command": "ls", "path": "a.txt"}))
+    assert "file" not in tool_item("x", shell, status="").payload()
+    broken = ToolCall("c3", "read_file", "{not json")
+    assert "file" not in tool_item("x", broken, status="").payload()
+
+
 # ---- 设置 -------------------------------------------------------------------------
 
 
@@ -504,6 +673,9 @@ async def test_settings_round_trip_and_validation(site: Site) -> None:
         await browser.call("session.open", session="")
         data = await browser.call("settings.get")
         data["disabledSkills"] = []
+        assert {"name": "gdb", "source": "内置"}.items() <= next(
+            item for item in data["skillChoices"] if item["name"] == "gdb"
+        ).items()
         broken = {**data, "model": "other", "keys": {**data["keys"], "panel.git": "x"}}
         assert "error" in await browser.reply("settings.save", **broken)
         assert site.hub.settings.model == "test-model"
@@ -517,6 +689,186 @@ async def test_settings_round_trip_and_validation(site: Site) -> None:
         saved = await browser.call("settings.get")
         assert (saved["model"], saved["soul"].strip()) == ("other", "简洁")
         assert saved["keys"]["panel.git"] == "f9"
+
+
+async def test_model_providers_save_test_and_never_leak_keys(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模型来源：保存后进设置与模型列表，密钥不回传、留空即沿用；“测试”用表单里还没保存的值。"""
+    seen: list[tuple[str, str, str | None]] = []
+
+    async def fake_test(
+        settings: Settings, provider: ProviderConfig, model: str | None = None
+    ) -> ProviderTest:
+        seen.append((provider.id, provider.api, model))
+        return ProviderTest(True, "连通正常", ("✓ 模型列表：2 个",), 2, 120, model)
+
+    monkeypatch.setattr(provider_service, "test_provider", fake_test)
+    form = {
+        "id": "relay",
+        "name": "中转",
+        "api": "anthropic",
+        "baseUrl": "https://relay.test",
+        "apiKey": "sk-relay-0123456789abcdef",
+        "models": "c-1\nc-2",
+    }
+    async with site.browser() as browser:
+        await browser.call("session.open", session="")
+        data = await browser.call("settings.get")
+        data["disabledSkills"] = []
+        assert [row["id"] for row in data["providers"]] == ["default"]
+        assert [kind["id"] for kind in data["apiKinds"]][:2] == ["openai-chat", "openai-responses"]
+
+        result = await browser.call("providers.test", provider=form, model="c-1")
+        assert result["ok"] and result["steps"] == ["✓ 模型列表：2 个"]
+        await browser.call("providers.test", provider={"id": "default", "api": "gemini"})
+        assert seen == [("relay", "anthropic", "c-1"), ("default", "gemini", None)]
+
+        bad = {**data, "providers": [{"id": "Bad Id"}], "reasoningEffort": "high"}
+        assert "不合法" in (await browser.reply("settings.save", **bad))["error"]
+        assert site.hub.settings.reasoning_effort is None  # 有一处不合法就什么都不保存
+
+        await browser.call(
+            "settings.save", **{**data, "providers": [form], "reasoningEffort": "high"}
+        )
+        saved = await browser.call("settings.get")
+        relay = saved["providers"][1]
+        assert (relay["id"], relay["hasKey"], relay["keyPreview"]) == ("relay", True, "sk-re…cdef")
+        assert "0123456789" not in json.dumps(saved)
+        assert "relay/c-1" in saved["models"] and saved["reasoningEffort"] == "high"
+
+        relay["baseUrl"] = "https://moved.test"  # 界面把行原样交回、密钥留空：沿用保存的
+        await browser.call("settings.save", **{**saved, "disabledSkills": [], "providers": [relay]})
+        (kept,) = site.hub.settings.providers
+        assert kept.base_url == "https://moved.test" and kept.api_key is not None
+        assert kept.api_key.get_secret_value() == "sk-relay-0123456789abcdef"
+
+
+async def test_provider_editor_contract_keeps_config_sources_readonly(site: Site) -> None:
+    """设置页拿到的 config 来源标为只读；保存时只交回界面管理的来源，config 来源保持不变。"""
+    filed = ProviderConfig(
+        id="filed",
+        name="配置文件里的",
+        base_url="https://filed.test/v1",
+        api_key=SecretStr("sk-filed-0123456789"),
+        source="config",
+    )
+    site.hub.base = site.hub.base.model_copy(update={"providers": (filed,)})
+    site.hub.settings = site.hub.settings.model_copy(update={"providers": (filed,)})
+    async with site.browser() as browser:
+        await browser.call("session.open", session="")
+        data = await browser.call("settings.get")
+        rows = data["providers"]
+        assert [(row["id"], row["source"], row["readonly"]) for row in rows] == [
+            ("default", "config", True),
+            ("filed", "config", True),
+        ]
+        assert rows[0]["hasKey"] and rows[0]["keyPreview"]
+        assert rows[1]["hasKey"] and rows[1]["keyPreview"] == "sk-fi…6789"
+        assert data["reasoningEffort"] == "auto"
+        assert data["efforts"][0] == "auto" and {"off", "high", "max"} <= set(data["efforts"])
+        assert [kind["id"] for kind in data["apiKinds"]][:2] == ["openai-chat", "openai-responses"]
+
+        # 界面只提交界面管理的来源（字段与 providerForms 一致）；config 来源不传
+        form = {
+            "id": "relay",
+            "name": "中转",
+            "api": "gemini",
+            "baseUrl": "https://relay.test/v1",
+            "apiKey": "sk-relay-0123456789",
+            "apiKeyEnv": "",
+            "models": ["g-1", "g-2"],
+            "maxOutputTokens": 4096,
+            "enabled": True,
+        }
+        await browser.call(
+            "settings.save",
+            **{
+                **data,
+                "api": "anthropic",
+                "baseUrl": "https://default.test/v1",
+                "providers": [form],
+                "reasoningEffort": "high",
+            },
+        )
+        saved = await browser.call("settings.get")
+        assert [(row["id"], row["source"], row["readonly"]) for row in saved["providers"]] == [
+            ("default", "config", True),
+            ("filed", "config", True),
+            ("relay", "ui", False),
+        ]
+        filed_row = saved["providers"][1]
+        assert (filed_row["baseUrl"], filed_row["hasKey"]) == ("https://filed.test/v1", True)
+        assert (saved["api"], saved["baseUrl"], saved["reasoningEffort"]) == (
+            "anthropic",
+            "https://default.test/v1",
+            "high",
+        )
+        assert [p.id for p in site.hub.settings.providers] == ["filed", "relay"]
+
+
+async def test_provider_models_uses_unsaved_form_values(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """“获取模型”与“测试”用表单当前值（未保存、未启用的来源也能测），后端错误原样带回。"""
+    seen: list[ProviderConfig] = []
+
+    async def listing(settings: Settings, provider: ProviderConfig) -> list[str]:
+        del settings
+        seen.append(provider)
+        return ["m-a", "m-b"]
+
+    monkeypatch.setattr(model_catalog, "fetch_provider_models", listing)
+    async with site.browser() as browser:
+        await browser.call("session.open", session="")
+        reply = await browser.call(
+            "providers.models",
+            provider={
+                "id": "draft",
+                "name": "草稿",
+                "api": "anthropic",
+                "baseUrl": "https://draft.test/v1",
+                "apiKey": "sk-draft-0123456789",
+                "apiKeyEnv": "",
+                "models": "x\ny",
+                "maxOutputTokens": 2048,
+                "enabled": False,
+            },
+        )
+        assert reply == {"models": ["m-a", "m-b"]}
+        draft = seen[0]
+        assert (draft.id, draft.api, draft.base_url, draft.models) == (
+            "draft",
+            "anthropic",
+            "https://draft.test/v1",
+            ("x", "y"),
+        )
+        assert (
+            draft.api_key is not None and draft.api_key.get_secret_value() == "sk-draft-0123456789"
+        )
+        await browser.call(
+            "providers.models",
+            provider={"id": "default", "api": "gemini", "baseUrl": "https://g.test/v1/"},
+        )
+        assert (seen[1].id, seen[1].api, seen[1].base_url) == ("default", "gemini", "https://g.test/v1")
+
+        bad = await browser.reply("providers.models", provider={"id": "Bad Id"})
+        assert "不合法" in bad["error"]
+        bad_default = await browser.reply(
+            "providers.models", provider={"id": "default", "api": "gemini", "baseUrl": ""}
+        )
+        assert "API 地址" in bad_default["error"]
+
+
+async def test_meta_model_includes_effective_reasoning_effort(site: Site) -> None:
+    """Web 模型按钮显示的模型名带当前生效的思考强度档位；auto 不带后缀。"""
+    site.hub.settings = site.hub.settings.model_copy(update={"reasoning_effort": "high"})
+    async with site.browser() as browser:
+        opened = await browser.call("session.open", session="")
+        assert opened["meta"]["model"] == "test-model · high"
+        site.hub.settings = site.hub.settings.model_copy(update={"reasoning_effort": None})
+        opened = await browser.call("session.open", session="")
+        assert opened["meta"]["model"] == "test-model"
 
 
 # ---- 终端 -------------------------------------------------------------------------
@@ -552,6 +904,31 @@ async def test_terminal_survives_page_reload(site: Site, monkeypatch: pytest.Mon
             while isinstance(data := await asyncio.wait_for(socket.recv(), 10), bytes):
                 pass
             assert json.loads(data) == {"exit": 3}
+
+
+async def test_terminal_can_be_closed_and_reopened(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """“重新打开”：浏览器要求结束 shell，之后同一个面板连上的是全新的 shell。"""
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        query = {"session": session, "slot": "s1", "columns": 80, "lines": 24}
+        path = "/ws/terminal?" + urlencode(query)
+        async with site.socket(path) as socket:
+            assert json.loads(await socket.recv())["replay"] is False
+            await socket.send(b"X=old; sleep 600\n")
+            await socket.send(json.dumps({"close": True}))
+            while isinstance(data := await asyncio.wait_for(socket.recv(), 10), bytes):
+                pass
+            assert "exit" in json.loads(data)
+        async with site.socket(path) as socket:
+            assert json.loads(await socket.recv())["replay"] is False  # 新的 shell，没有历史
+            await socket.send(b"echo fresh-${X:-none}\n")
+            seen = ""
+            while "fresh-none" not in seen:
+                data = await asyncio.wait_for(socket.recv(), 10)
+                seen += data.decode(errors="replace") if isinstance(data, bytes) else ""
 
 
 async def test_blank_session_is_deleted_when_switching_away(

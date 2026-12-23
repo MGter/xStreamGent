@@ -51,6 +51,7 @@ from xsgent.agent.todo import TodoItem, parse_todos, todos_to_dicts
 from xsgent.config import (
     DEFAULT_AGENT_NAME,
     DEFAULT_USER_NAME,
+    REASONING_EFFORTS,
     normalize_display_name,
     normalize_model_name,
     xsgent_home,
@@ -190,7 +191,16 @@ class ExternalChange:
 
 # 重新加载时不覆盖的字段：只在本进程内存里的运行时状态与持久化位置
 _RUNTIME_ONLY_FIELDS = frozenset(
-    {"stats", "swarm", "subagents", "subagent_sessions", "store", "path", "writer_token"}
+    {
+        "stats",
+        "swarm",
+        "subagents",
+        "subagent_sessions",
+        "store",
+        "path",
+        "writer_token",
+        "active_turn_id",
+    }
 )
 
 
@@ -294,8 +304,8 @@ MAX_SESSION_TITLE_CHARS = 30
 
 
 def _now_iso() -> str:
-    """当前本地时间的 ISO 字符串，带时区偏移。"""
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    """当前本地时间的 ISO 字符串，带时区偏移与毫秒精度。"""
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
 def default_sessions_dir() -> Path:
@@ -375,6 +385,8 @@ class Session:
     label: str | None = None  # 子代理展示/审计标签，例如 subagent-1
     # 本会话显式指定的模型；None 表示使用全局默认模型（配置里的 model）
     model: str | None = None
+    # 本会话指定的思考强度：None 表示跟随全局设置，"auto" 表示明确不指定，其余是档位
+    reasoning_effort: str | None = None
     # 本会话派生的子代理累计用量（从 subagent/completed 事件重放）
     subagent_usage: TokenUsage = field(default_factory=TokenUsage)
     # 委派树共享的最新状态。只在内存更新阶段，不把高频进度写入日志。
@@ -395,6 +407,8 @@ class Session:
     writer_token: str = field(
         default_factory=lambda: secrets.token_hex(4), repr=False, compare=False
     )
+    # 当前正在执行的回合 ID（由 Agent.run 设置，用于把本回合的事件串成树）
+    active_turn_id: str | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # 直接带 messages 构造的会话（测试/外部）把现有消息都当成原始消息
@@ -435,9 +449,10 @@ class Session:
         self.messages.append(message)  # 内存里的历史
         self.raw_message_count += 1  # 检查点消息不经过这里，这里只记原始消息
         if self.store is not None:  # 没有 store 的会话（单元测试用）只留在内存
-            self.store.append_event(
-                self.id, {"type": "message", "message": message}, token=self.writer_token
-            )
+            event: dict[str, Any] = {"type": "message", "message": message, "at": _now_iso()}
+            if self.active_turn_id:
+                event["turn_id"] = self.active_turn_id
+            self.store.append_event(self.id, event, token=self.writer_token)
 
     def set_compaction(
         self,
@@ -484,29 +499,47 @@ class Session:
         self.compaction_summary = cleaned
         self.compaction_count += 1
 
-    def record_usage(self, usage: TokenUsage) -> None:
+    def record_usage(self, usage: TokenUsage, *, purpose: str | None = None) -> None:
         """累加一次模型调用的用量，并写入一条 usage 事件。"""
         self.usage = self.usage + usage  # 使用 TokenUsage.__add__ 得到新对象
         if self.store is not None:
-            self.store.append_event(
-                self.id,
-                token=self.writer_token,
-                event={
-                    "type": "usage",
-                    "prompt_tokens": usage.prompt_tokens,
-                    "completion_tokens": usage.completion_tokens,
-                    "total_tokens": usage.total_tokens,
-                    "cached_tokens": usage.cached_tokens,
-                    "reasoning_tokens": usage.reasoning_tokens,
-                },
-            )
+            event: dict[str, Any] = {
+                "type": "usage",
+                "at": _now_iso(),
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+                "total_tokens": usage.total_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
+            }
+            if self.active_turn_id:
+                event["turn_id"] = self.active_turn_id
+            if purpose:
+                event["purpose"] = purpose
+            self.store.append_event(self.id, token=self.writer_token, event=event)
 
     def append_audit_event(self, event: dict[str, Any]) -> None:
         """追加一条只用于审计的事件（带时间戳），不进入模型 transcript。"""
         payload = dict(event)
         payload.setdefault("at", _now_iso())
+        if self.active_turn_id and "turn_id" not in payload:
+            payload["turn_id"] = self.active_turn_id
         if self.store is not None:
             self.store.append_event(self.id, payload, token=self.writer_token)
+
+    def record_telemetry(self, event_type: str, payload: dict[str, Any]) -> None:
+        """安全写入一条结构化遥测事件（带 schema_v / at / turn_id），失败不影响主流程。"""
+        if self.store is None:
+            return
+        event: dict[str, Any] = {
+            "type": event_type,
+            "schema_v": 1,
+            **payload,
+        }
+        try:
+            self.append_audit_event(event)
+        except SessionError as exc:
+            _log.debug("写入遥测事件 %s 失败：%s", event_type, exc)
 
     def set_todos(self, todos: list[TodoItem]) -> None:
         """整表覆盖任务清单并写入 todos 事件。"""
@@ -568,6 +601,19 @@ class Session:
         self.model = new_model
         return True
 
+    def set_reasoning_effort(self, effort: str | None) -> bool:
+        """设置或清除本会话的思考强度并追加 session/effort 事件；无变化返回 False。
+
+        None 表示清除、跟随全局设置；"auto" 表示本会话明确不指定；其余必须是已知档位。
+        """
+        if effort is not None and effort != "auto" and effort not in REASONING_EFFORTS:
+            raise ValueError(f"思考强度只能是 auto 或 {' / '.join(REASONING_EFFORTS)}")
+        if effort == self.reasoning_effort:
+            return False
+        self.append_audit_event({"type": "session/effort", "effort": effort})
+        self.reasoning_effort = effort
+        return True
+
     def record_subagent_started(
         self,
         *,
@@ -575,6 +621,7 @@ class Session:
         label: str,
         description: str,
         model: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         """记录一次子代理派发的开始（审计事件，不进入模型上下文）。"""
         event: dict[str, Any] = {
@@ -585,6 +632,8 @@ class Session:
         }
         if model:
             event["model"] = model
+        if extra:
+            event.update(extra)
         self.append_audit_event(event)
         self.subagents[child_id] = {**event, "status": "running"}
 
@@ -599,8 +648,9 @@ class Session:
         summary: str | None = None,
         error: str | None = None,
         model: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
-        """记录一次子代理结束：状态、子会话用量与摘要，并累计到子代理用量。"""
+        """记录一次子代理结束：状态、子会话完整 5 维用量与摘要，并累计到子代理用量。"""
         event: dict[str, Any] = {
             "type": "subagent/completed",
             "child_id": child_id,
@@ -611,6 +661,8 @@ class Session:
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
                 "total_tokens": usage.total_tokens,
+                "cached_tokens": usage.cached_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
             },
         }
         if model:
@@ -619,6 +671,8 @@ class Session:
             event["summary"] = summary
         if error:
             event["error"] = error
+        if extra:
+            event.update(extra)
         self.append_audit_event(event)
         self.subagents[child_id] = event
         self.subagent_usage = self.subagent_usage + usage
@@ -1056,6 +1110,7 @@ class SessionStore:
         depth = 0
         label: str | None = None
         model: str | None = None  # 重放出来的会话模型覆盖（None = 全局默认）
+        effort: str | None = None  # 重放出来的思考强度覆盖（None = 跟随全局）
         subagent_usage = TokenUsage()  # 子代理累计用量
         subagents: dict[str, dict[str, Any]] = {}
 
@@ -1214,6 +1269,10 @@ class SessionStore:
                                 ) from exc
                         else:
                             raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行模型名不合法")
+                    elif kind == "session/effort":
+                        raw_effort = event.get("effort")
+                        known = raw_effort == "auto" or raw_effort in REASONING_EFFORTS
+                        effort = raw_effort if known else None  # 不认识的值当作没设过
                     elif kind == "subagent/started":
                         if isinstance(event.get("child_id"), str):
                             subagents[event["child_id"]] = {**event, "status": "unknown"}
@@ -1227,6 +1286,8 @@ class SessionStore:
                                     prompt_tokens=int(raw_usage.get("prompt_tokens", 0)),
                                     completion_tokens=int(raw_usage.get("completion_tokens", 0)),
                                     total_tokens=int(raw_usage.get("total_tokens", 0)),
+                                    cached_tokens=int(raw_usage.get("cached_tokens", 0)),
+                                    reasoning_tokens=int(raw_usage.get("reasoning_tokens", 0)),
                                 )
                             except (TypeError, ValueError) as exc:
                                 raise SessionError(
@@ -1295,6 +1356,7 @@ class SessionStore:
             depth=depth,
             label=label,
             model=model,
+            reasoning_effort=effort,
             subagent_usage=subagent_usage,
             subagents=subagents,
             raw_message_count=raw_count,

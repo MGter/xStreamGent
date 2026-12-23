@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from io import StringIO
 from typing import Any
 
@@ -17,7 +19,7 @@ from xsgent.render import (
     format_count,
     format_tool_result_preview,
 )
-from xsgent.status import StatusPhase, StatusTracker
+from xsgent.status import StatusActivity, StatusPhase, StatusTracker
 
 
 def _renderer(
@@ -237,7 +239,7 @@ class _RecordingDisplay:
 
 
 def _status_renderer(
-    *, enabled: bool = True
+    *, enabled: bool = True, tracker: StatusTracker | None = None
 ) -> tuple[TerminalRenderer, StringIO, _RecordingDisplay, _FakeClock]:
     """造一个注入假状态显示与假时钟的渲染器，便于断言耗时与暂停顺序。"""
     stream = StringIO()
@@ -256,9 +258,39 @@ def _status_renderer(
         console,
         status_enabled=enabled,
         status_display=display,
-        status_tracker=StatusTracker(now=clock),
+        status_tracker=tracker if tracker is not None else StatusTracker(now=clock),
     )
     return renderer, stream, display, clock
+
+
+def _strip_ansi(text: str) -> str:
+    """去掉 ANSI 转义序列，只留终端可读文本，便于断言状态行内容。"""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
+
+
+def _tty_status_renderer() -> tuple[TerminalRenderer, StringIO, StatusTracker]:
+    """造一个带真实终端状态行的渲染器，通过 Live 输出捕获状态行文本。"""
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        force_terminal=True,
+        width=120,
+        color_system=None,
+        _environ={"TERM": "xterm-256color"},
+    )
+    tracker = StatusTracker()
+    renderer = TerminalRenderer(console, status_enabled=True, status_tracker=tracker)
+    return renderer, stream, tracker
+
+
+def _wait_for_live_text(stream: StringIO, needle: str, *, timeout: float = 2.0) -> str:
+    """等 Live 自动刷新（10Hz）把目标文本写进流，返回去掉 ANSI 后的全部文本。"""
+    deadline = time.monotonic() + timeout
+    plain = _strip_ansi(stream.getvalue())
+    while needle not in plain and time.monotonic() < deadline:
+        time.sleep(0.02)
+        plain = _strip_ansi(stream.getvalue())
+    return plain
 
 
 def test_status_lifecycle_pauses_during_approval() -> None:
@@ -403,3 +435,73 @@ def test_startup_banner_and_idle_status() -> None:
     plain_output = plain_stream.getvalue()
     assert "▌ xSgent v0.1.0" in plain_output
     assert "不应出现" not in plain_output
+
+
+def test_terminal_renderer_activity_updates_status_line() -> None:
+    """activity 写入细分活动后，状态行输出包含活动文案与详情。"""
+    renderer, stream, tracker = _tty_status_renderer()
+    renderer.start_status()
+    renderer.activity(StatusActivity.READING, "foo.py")
+    snapshot = tracker.snapshot()
+    assert snapshot.activity is StatusActivity.READING
+    assert snapshot.activity_detail == "foo.py"
+    plain = _wait_for_live_text(stream, "阅读中 foo.py")
+    renderer.stop_status(completed=False)
+    assert "阅读中 foo.py" in plain
+    assert "阅读中 foo.py" in _strip_ansi(stream.getvalue())
+
+
+def test_terminal_renderer_step_tokens_in_status_line_and_real_usage() -> None:
+    """step_start/step_update 在状态行显示估算 token，step_usage 换成真实值并输出摘要。"""
+    renderer, stream, tracker = _tty_status_renderer()
+    renderer.start_status()
+    renderer.step_start(8200)
+    renderer.step_update(356)
+    snapshot = tracker.snapshot()
+    assert snapshot.tokens_up == 8200
+    assert snapshot.tokens_down == 356
+    assert snapshot.tokens_estimated is True
+    plain = _wait_for_live_text(stream, "↑ 8.2k ↓ 356")
+    renderer.stop_status(completed=False)
+    assert "↑ 8.2k ↓ 356" in plain
+
+    # 真实用量返回后替换估算值，并附上缓存命中与思考 token
+    tracker2 = StatusTracker()
+    renderer2, stream2, _display, _clock = _status_renderer(tracker=tracker2)
+    renderer2.start_status()
+    renderer2.step_start(9000)
+    renderer2.step_update(400)
+    usage = TokenUsage(
+        prompt_tokens=8200,
+        completion_tokens=356,
+        total_tokens=8556,
+        cached_tokens=6100,
+        reasoning_tokens=120,
+    )
+    renderer2.step_usage(usage, 3.4)
+    snapshot2 = tracker2.snapshot()
+    assert snapshot2.tokens_up == 8200
+    assert snapshot2.tokens_down == 356
+    assert snapshot2.tokens_estimated is False
+
+    output = stream2.getvalue()
+    assert "  · 耗时 3.4s · ↑ 8.2k ↓ 356（缓存命中 6.1k，思考 120）\n" in output
+    assert "9k" not in output  # 不再显示估算上行
+    renderer2.stop_status(completed=False)
+
+
+def test_terminal_renderer_step_usage_short_elapsed_and_no_extras() -> None:
+    """耗时极短时显示 0.0s，没有缓存/思考 token 时不附注括号。"""
+    tracker = StatusTracker()
+    renderer, stream, _display, _clock = _status_renderer(tracker=tracker)
+    renderer.start_status()
+    renderer.step_start(120)
+    usage = TokenUsage(prompt_tokens=120, completion_tokens=8, total_tokens=128)
+    renderer.step_usage(usage, 0.02)
+
+    output = stream.getvalue()
+    assert "  · 耗时 0.0s · ↑ 120 ↓ 8\n" in output
+    assert "（" not in output
+    assert tracker.snapshot().tokens_estimated is False
+    assert tracker.snapshot().tokens_down == 8
+    renderer.stop_status(completed=False)

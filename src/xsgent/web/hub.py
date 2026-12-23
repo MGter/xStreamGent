@@ -32,20 +32,33 @@ from xsgent.agent.session import (
     fork_cut,
     fork_session,
 )
+from xsgent.app import commands, downloads
+from xsgent.app import providers as provider_service
+from xsgent.app.commands import CompletionContext
 from xsgent.cli import (
-    SLASH_COMMANDS,
     _handle_goal_command,
     _handle_slash_command,
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
     _swarm_kwargs,
+    effective_effort,
+    model_with_effort,
     remote_status_text,
     skill_command,
     swarm_command,
     system_prompt_preview,
 )
-from xsgent.config import Settings, model_display, normalize_display_name
+from xsgent.config import (
+    API_KINDS,
+    DEFAULT_PROVIDER_ID,
+    ProviderConfig,
+    Settings,
+    default_provider,
+    model_display,
+    normalize_display_name,
+    normalize_reasoning_effort,
+)
 from xsgent.extensions import features as feat
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.llm import LLMError, ToolCall
@@ -377,7 +390,10 @@ class Hub:
         return {
             "id": session.id,
             "title": session.title,
-            "model": model_display(self.settings, session.model or self.settings.model),
+            "model": model_with_effort(
+                model_display(self.settings, session.model or self.settings.model),
+                effective_effort(self.settings, session),
+            ),
             "permission": {
                 "preset": permission.preset_name,
                 "label": permission.describe(),
@@ -632,18 +648,51 @@ class Hub:
             return {}
         command, _, argument = text.partition(" ")
         argument = argument.strip()
-        if command == "/ssh":
+        canonical = commands.resolve(command)
+        if canonical == "/ssh":
             if argument not in ("", "local"):
                 parse_ssh_destination(argument)
             return {"ui": "ssh", "target": argument}
-        if command == "/remote":
+        if canonical == "/remote":
             return await self._remote_input(view, argument)
-        if command == "/exit":
+        if canonical == "/download":
+            target, listing = await asyncio.to_thread(
+                downloads.choose, view.root, view.session.messages, argument
+            )
+            if target is None:
+                view.renderer.info(listing)
+                return {}
+            return {"ui": "download", "path": target}
+        if canonical == "/config":
+            return {"ui": "config"}
+        if canonical == "/theme":
+            name = argument.lower()
+            if name not in ("", "dark", "light", "深色", "浅色"):
+                view.renderer.error("Web 只有深色与浅色两套配色：用法 /theme [dark|light]")
+                return {}
+            return {"ui": "theme", "name": name}
+        if canonical == "/copy":
+            number = 1
+            if argument:
+                if not argument.isdecimal() or int(argument) < 1:
+                    view.renderer.error("用法：/copy [N]（N 为正整数，默认 1）")
+                    return {}
+                number = int(argument)
+            texts = commands._assistant_texts(view.session)  # pyright: ignore[reportPrivateUsage]
+            if number > len(texts):
+                view.renderer.warning(
+                    f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。"
+                )
+                return {}
+            chosen = texts[number - 1]
+            view.renderer.info(f"已复制最近第 {number} 条助手回答（{len(chosen)} 字符）。")
+            return {"ui": "copy", "text": chosen}
+        if canonical == "/exit":
             view.renderer.info(
                 "Web 服务在后台运行，直接关闭网页即可；停止服务请到启动它的终端按 Ctrl+C。"
             )
             return {}
-        if view.running and command == "/permission" and argument in PRESETS:
+        if view.running and canonical == "/permission" and argument in PRESETS:
             self._switch_permission(view, argument)  # 排队的话整个回合仍按旧权限跑
         elif view.running and not text.startswith("/") and view.asked:
             view.interjections.append(text)
@@ -737,7 +786,12 @@ class Hub:
         return items
 
     async def _execute_turn(
-        self, view: View, question: str, *, swarm_workers: int | None = None
+        self,
+        view: View,
+        question: str,
+        *,
+        swarm_workers: int | None = None,
+        read_only_turn: bool = False,
     ) -> None:
         renderer = view.renderer
         # 先同步别处写入的内容，让浏览器里看到的历史与模型看到的一致
@@ -748,10 +802,14 @@ class Hub:
         try:
             registry = workspace_registry(
                 view.root,
+                command_timeout=self.settings.command_timeout_seconds,
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider_for(view.root),
                 web_search=self.settings.web_search,
             )
+            turn_kwargs = _swarm_kwargs(swarm_workers)
+            if read_only_turn:
+                turn_kwargs["read_only_turn"] = True
             await _run_agent_turn(
                 self.settings,
                 question,
@@ -761,7 +819,7 @@ class Hub:
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
-                **_swarm_kwargs(swarm_workers),
+                **turn_kwargs,
             )
         except (LLMError, AgentError) as exc:
             view.state = "failed"
@@ -775,7 +833,8 @@ class Hub:
 
     async def _execute_slash(self, view: View, text: str) -> None:
         name, _, argument = text.partition(" ")
-        if name == "/goal":
+        canonical = commands.resolve(name)
+        if canonical == "/goal":
             question = _handle_goal_command(
                 argument.strip(),
                 session=view.session,
@@ -785,15 +844,19 @@ class Hub:
             if question is not None:
                 await self._execute_turn(view, question)
             return
-        if name not in SLASH_COMMANDS and (
-            skill_question := skill_command(name, argument, view.root)
-        ):
-            await self._execute_turn(view, skill_question)
-            return
-        if name == "/swarm":
+        if canonical == "/swarm":
             parsed = swarm_command(argument, view.session, view.renderer)
             if parsed is not None:
                 await self._execute_turn(view, parsed[0], swarm_workers=parsed[1])
+            return
+        if (prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)) is not None:
+            # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型
+            await self._execute_turn(view, prompt_text, read_only_turn=(canonical == "/plan"))
+            return
+        if canonical not in commands.names() and (
+            skill_question := skill_command(name, argument, view.root, session=view.session)
+        ):
+            await self._execute_turn(view, skill_question)
             return
         previous = view.session
         session, _ = await _handle_slash_command(
@@ -806,6 +869,8 @@ class Hub:
             provider=self._provider_for(view.root),
             extensions=self._extensions,
         )
+        if canonical == "/name":  # 名称已存为全局默认：之后新建的会话也要用上
+            self.settings = persona.with_saved_identity(self.settings)
         if session is not previous:  # /clear：正在看这个会话的浏览器一起切到新会话
             fresh = await self._open(session.id)
             fresh.queue.extend(view.queue)
@@ -852,7 +917,16 @@ class Hub:
     async def op_complete(self, client: Client, args: dict[str, Any]) -> list[dict[str, str]]:
         del client
         view = self._view(args)
-        items = build_slash_menu_items(_text(args, "line"), self.settings, view.session)
+        context = CompletionContext(
+            settings=self.settings,
+            session=view.session,
+            store=self.store,
+            root=view.root,
+            extensions=self._extensions,
+        )
+        items = build_slash_menu_items(
+            _text(args, "line"), self.settings, view.session, context=context
+        )
         return [{"value": value, "label": label, "text": text} for value, label, text in items]
 
     async def op_item(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -937,6 +1011,12 @@ class Hub:
         rows: list[dict[str, Any]] = []
         for child_id, row in view.session.subagents.items():
             usage = row.get("usage")
+            started_mono = row.get("started_mono")
+            elapsed = (
+                round(max(0.0, time.monotonic() - float(started_mono)), 1)
+                if row.get("status") == "running" and isinstance(started_mono, (int, float))
+                else None
+            )
             rows.append(
                 {
                     "id": child_id,
@@ -945,6 +1025,8 @@ class Hub:
                     "label": str(row.get("label", "")),
                     "description": str(row.get("description", "")),
                     "model": str(row.get("model") or ""),
+                    "effort": str(row.get("reasoning_effort") or ""),
+                    "elapsed": elapsed,
                     "tokens": usage.get("total_tokens", 0) if isinstance(usage, dict) else 0,
                     "error": str(row.get("error") or ""),
                 }
@@ -1122,6 +1204,22 @@ class Hub:
             "problem": problem,
         }
 
+    async def op_files__locate(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """对话里提到的一批路径里，哪些是工作区里真实存在的文件或目录（给它们配下载按钮）。"""
+        del client
+        view = self._view(args)
+        paths = args.get("paths")
+        if not isinstance(paths, list):
+            raise HubError("参数 paths 不合法")
+        return await asyncio.to_thread(downloads.locate, view.root, paths)
+
+    async def op_files__inspect(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """下载前确认：能不能下、保存成什么名字、多大；目录先数一遍，超限在这里就报错。"""
+        del client
+        view = self._view(args)
+        plan = await asyncio.to_thread(downloads.plan, view.root, _text(args, "path"))
+        return plan.summary()
+
     async def op_git__status(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         del client
         view = self._view(args)
@@ -1172,6 +1270,20 @@ class Hub:
             "baseUrl": current.base_url,
             "proxy": current.proxy or "",
             "judgeModel": current.judge_model or "",
+            # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
+            "api": current.api,
+            "apiKinds": provider_service.api_kinds(),
+            "providers": provider_service.provider_rows(current),
+            "reasoningEffort": current.reasoning_effort or "auto",
+            "efforts": list(
+                dict.fromkeys(
+                    [
+                        "auto",
+                        *model_catalog.model_reasoning_efforts(current, current.model),
+                        *([current.reasoning_effort] if current.reasoning_effort else []),
+                    ]
+                )
+            ),
             "suggestNext": current.suggest_next,
             "userName": current.user_name,
             "agentName": current.agent_name,
@@ -1193,6 +1305,14 @@ class Hub:
                 }
                 for skill in feat.discover_skills(root)
             ],
+            "skillChoices": [
+                {
+                    "name": skill.name,
+                    "description": skill.description[:200],
+                    "source": feat.SKILL_SOURCE_LABELS[skill.source],
+                }
+                for skill in feat.skill_choices(root)
+            ],
             "skillDirs": [
                 f"{source}: {path}/<名字>/SKILL.md" for source, path in feat.skill_dirs(root)
             ],
@@ -1209,6 +1329,34 @@ class Hub:
         )
         return model_catalog.model_choices(self.settings, base_url)
 
+    def _provider_form(self, args: dict[str, Any]) -> ProviderConfig:
+        """设置页里正在编辑的一个来源（可以还没保存）；默认来源只认地址与接口形式。"""
+        form = args.get("provider")
+        if not isinstance(form, dict):
+            raise HubError("参数 provider 不合法")
+        if form.get("id") == DEFAULT_PROVIDER_ID:
+            update = {
+                "api": _text(form, "api", self.settings.api),
+                "base_url": _text(form, "baseUrl", self.settings.base_url).strip().rstrip("/"),
+            }
+            if update["api"] not in API_KINDS or not update["base_url"].startswith("http"):
+                raise HubError("请先填写有效的 API 地址与接口形式")
+            return default_provider(self.settings).model_copy(update=update)
+        return provider_service.parse_provider(form, self.settings.providers)
+
+    async def op_providers__models(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """“获取模型”：用表单里当前的值向这个来源要模型列表。"""
+        del client
+        provider = self._provider_form(args)
+        return {"models": await provider_service.fetch_models(self.settings, provider)}
+
+    async def op_providers__test(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """“测试”：列模型，再用这个来源的接口形式真正说一句话；每一步的结果都带回去。"""
+        del client
+        provider = self._provider_form(args)
+        model = _text(args, "model").strip() or None
+        return (await provider_service.test_provider(self.settings, provider, model)).payload()
+
     async def op_settings__save(self, client: Client, args: dict[str, Any]) -> dict[str, str]:
         """先校验全部内容再写文件：有一处不合法就什么都不保存。"""
         settings = edited_settings(
@@ -1218,6 +1366,19 @@ class Hub:
             _text(args, "proxy"),
             _text(args, "judgeModel"),
         )
+        choices: dict[str, Any] = {}
+        if "api" in args:
+            if args["api"] not in API_KINDS:
+                raise HubError("默认来源的接口形式不合法")
+            choices["api"] = args["api"]
+        if "reasoningEffort" in args:
+            choices["reasoning_effort"] = normalize_reasoning_effort(args["reasoningEffort"])
+        managed = (
+            provider_service.parse_providers(args["providers"], self.settings.providers)
+            if "providers" in args
+            else None
+        )
+        settings = settings.model_copy(update=choices)
         user_name = normalize_display_name(_text(args, "userName"), "用户名称")
         agent_name = normalize_display_name(_text(args, "agentName"), "助手名称")
         settings = settings.model_copy(
@@ -1238,6 +1399,11 @@ class Hub:
         feat.save_experts(experts)
         feat.save_hooks(hooks)
         feat.save_disabled_skills({str(name) for name in args.get("disabledSkills", [])})
+        if managed is not None:  # 来源不随 tui-settings.json 存：有自己的文件，密钥在里面
+            self.base = provider_service.apply_providers(self.base, managed)
+            settings = settings.model_copy(update={"providers": self.base.providers})
+        else:
+            settings = settings.model_copy(update={"providers": self.settings.providers})
         save_settings(self.base, settings)
         persona.write_text(persona.soul_path(), _text(args, "soul"))
         persona.write_text(persona.user_profile_path(), _text(args, "userProfile"))
@@ -1245,7 +1411,10 @@ class Hub:
             self.settings.user_name,
             self.settings.agent_name,
         )
-        refresh_models = settings.base_url != self.settings.base_url
+        refresh_models = (settings.base_url, settings.providers) != (
+            self.settings.base_url,
+            self.settings.providers,
+        )
         self.settings = settings
         view = self.views.get(_text(args, "session"))
         if names_changed:

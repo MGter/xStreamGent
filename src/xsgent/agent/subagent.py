@@ -20,6 +20,7 @@ from xsgent.config import (
     DEFAULT_MAX_SUBAGENT_DEPTH,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     normalize_model_name,
+    normalize_reasoning_effort,
 )
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
@@ -30,23 +31,35 @@ SUBAGENT_TOOL_NAME = "subagent"
 # 工具描述（发给模型，决定它什么时候委派）
 SUBAGENT_TOOL_DESCRIPTION = (
     "Delegate one self-contained task to a one-shot subagent that starts with a fresh "
-    "context. It inherits the current permission state (never wider) and the same tools, "
-    "but cannot delegate further once the depth limit is reached. Only its final answer "
+    "context. It inherits the current permission state (never wider) and builtin tools "
+    "(external MCP tools are excluded by default to save context; pass mcp_servers if needed), "
+    "and cannot delegate further once the depth limit is reached. Only its final answer "
     "is returned as the tool result; it cannot ask the user questions. Give complete, "
-    "self-contained instructions and the expected result."
+    "self-contained instructions, declare disjoint write_scopes when running parallel writers, "
+    "and keep each subtask focused (typically 1-4 related files)."
 )
 # 可委派时追加到系统提示词里的说明
 SUBAGENT_SYSTEM_NOTE = (
-    "\nSubagents: you can call the `subagent` tool to delegate a self-contained task to a "
-    "one-shot subagent with a fresh context. It sees none of this conversation; only its "
-    "final answer comes back as the tool result. It cannot ask the user questions, and "
-    "its permissions are never wider than the current state. Use it for independent or "
-    "research-heavy subtasks where a separate context helps."
+    "\nSubagents & Task Decomposition:\n"
+    "- Before delegating, inspect the codebase with read-only tools (`outline`, `grep`, `glob`, "
+    "`read_file`) to map exact files and interfaces; never blindly split an unfamiliar codebase.\n"
+    "- Skip delegation for small single-module changes (<=3 files): do them directly to avoid "
+    "subagent cold-start overhead.\n"
+    "- For multi-module or multi-layer tasks, decompose into ordered waves (shared contracts / "
+    "core layer first, then independent implementations & tests in parallel). Keep each subagent "
+    "focused on 1-4 related files with non-overlapping `write_scopes`, use "
+    '`isolation="worktree"` for parallel writers, and pick a suitable `reasoning_effort` '
+    "(e.g. `low`/`medium` for routine tests or styling, `high` for complex design/debugging).\n"
+    "- External MCP tools are excluded by default unless listed in `mcp_servers`.\n"
+    "- After parallel subagents finish, review/apply their worktree diffs, run integrated checks "
+    "(tests, lint, typecheck), and report one concise consolidated summary."
 )
 # description 的最大长度（参数校验）
 MAX_SUBAGENT_DESCRIPTION_CHARS = 200
 # prompt 的最大长度，防止一次塞入离谱的大段文本
 MAX_SUBAGENT_PROMPT_CHARS = 32_000
+# 单次调用允许指定的最大超时（秒）；实际还会受 SubagentManager.timeout_seconds 上限约束
+MAX_SUBAGENT_TIMEOUT_SECONDS = 3600
 
 
 class SubagentArgs(BaseModel):
@@ -67,7 +80,13 @@ class SubagentArgs(BaseModel):
             "省略时继承父会话当前模型。"
         ),
     )
-
+    reasoning_effort: str | None = Field(
+        default=None,
+        description=(
+            "可选：子代理的思考强度（如 off / low / medium / high / auto）；"
+            "省略时继承专家或父会话设置。简单单测或样式改动建议用 low/medium，复杂实现用 high。"
+        ),
+    )
     role: str | None = Field(
         default=None,
         description=(
@@ -82,6 +101,70 @@ class SubagentArgs(BaseModel):
             "子代理并行改文件；完成后返回 diff 摘要与应用命令。省略时用专家默认值（通常 none）。"
         ),
     )
+    write_scopes: list[str] | None = Field(
+        default=None,
+        description=(
+            "可选：声明该子代理允许修改的文件或目录路径列表（例如 ['src/foo.py', "
+            "'tests/test_foo.py']）。并行委派多个可写子代理时建议显式列出且互不重叠，"
+            "宿主会注入硬边界说明并检测范围重叠。"
+        ),
+    )
+    timeout_seconds: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_SUBAGENT_TIMEOUT_SECONDS,
+        description=(
+            "可选：本次子代理的超时上限（秒，受全局配置上限约束）；省略时使用默认超时。"
+        ),
+    )
+    mcp_servers: list[str] | None = Field(
+        default=None,
+        description=(
+            "可选：显式允许子代理访问的 MCP 服务器名列表。默认不向子代理传外部 MCP 工具"
+            "以节省上下文；只有任务确实需要查询记忆库或外部服务时再传入对应服务器名。"
+        ),
+    )
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def _validate_reasoning_effort(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().lower()
+        if cleaned in ("auto", "default"):
+            return "auto"  # 显式要求清空思考参数（区别于 None=继承父级）
+        normalized = normalize_reasoning_effort(value)
+        if normalized is None:
+            raise ValueError("reasoning_effort 不能为空")
+        return normalized
+
+    @field_validator("write_scopes")
+    @classmethod
+    def _validate_write_scopes(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            scope = item.strip()
+            if not scope:
+                raise ValueError("write_scopes 不能包含空路径")
+            if scope not in cleaned:
+                cleaned.append(scope)
+        return cleaned
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _validate_mcp_servers(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            name = item.strip()
+            if not name:
+                raise ValueError("mcp_servers 不能包含空服务器名")
+            if name not in cleaned:
+                cleaned.append(name)
+        return cleaned
 
     @field_validator("model")
     @classmethod

@@ -10,7 +10,15 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, ValidationError
 
 from xsgent.agent.session import Session, SessionError, SessionStore
-from xsgent.config import Settings, normalize_model_name, xsgent_home
+from xsgent.config import (
+    API_KINDS,
+    Settings,
+    load_saved_providers,
+    merge_providers,
+    normalize_model_name,
+    normalize_reasoning_effort,
+    xsgent_home,
+)
 from xsgent.remote.active import origin_for
 
 
@@ -140,25 +148,41 @@ def edited_settings(
     )
 
 
-_BOOL_FIELDS = ("suggest_next",)  # 开关类设置：JSON 里存 true/false
+_BOOL_FIELDS = ("suggest_next", "animate_status")  # 开关类设置：JSON 里存 true/false
+_CHOICE_FIELDS = ("api", "reasoning_effort")  # 默认来源的接口形式、思考强度（null 表示 auto）
 
 
 def save_settings(base: Settings, settings: Settings) -> None:
-    fields = ("model", "base_url", "proxy", "judge_model", *_BOOL_FIELDS)
+    fields = ("model", "base_url", "proxy", "judge_model", *_CHOICE_FIELDS, *_BOOL_FIELDS)
     changes = {k: getattr(settings, k) for k in fields if getattr(settings, k) != getattr(base, k)}
     _write(xsgent_home() / "tui-settings.json", changes)
+
+
+def _with_saved_providers(settings: Settings) -> Settings:
+    """用 providers.json 里的界面来源覆盖设置中的 UI 来源；config.toml 里的来源保留。"""
+    saved = load_saved_providers()
+    if not saved:
+        return settings
+    fixed = tuple(provider for provider in settings.providers if provider.source == "config")
+    return settings.model_copy(update={"providers": merge_providers(fixed, saved)})
 
 
 def load_tui_settings(base: Settings) -> Settings:
     try:
         data = json.loads((xsgent_home() / "tui-settings.json").read_text(encoding="utf8"))
         if not isinstance(data, dict) or not data:
-            return base
+            return _with_saved_providers(base)
         flags = {k: data.pop(k) for k in _BOOL_FIELDS if k in data}
-        if any(not isinstance(v, bool) for v in flags.values()) or any(
+        choices = {k: data.pop(k) for k in _CHOICE_FIELDS if k in data}
+        if "api" in choices and choices["api"] not in API_KINDS:
+            return _with_saved_providers(base)
+        if "reasoning_effort" in choices:
+            choices["reasoning_effort"] = normalize_reasoning_effort(choices["reasoning_effort"])
+        flags.update(choices)
+        if any(not isinstance(flags[k], bool) for k in _BOOL_FIELDS if k in flags) or any(
             v is not None and not isinstance(v, str) for v in data.values()
         ):
-            return base
+            return _with_saved_providers(base)
         settings = edited_settings(
             base,
             data.get("model", base.model) or "",
@@ -166,6 +190,7 @@ def load_tui_settings(base: Settings) -> Settings:
             data.get("proxy", base.proxy) or "",
             data.get("judge_model", base.judge_model) or "",
         )
+        settings = _with_saved_providers(settings)
         return settings.model_copy(update=flags) if flags else settings
     except (ValueError, OSError):
-        return base
+        return _with_saved_providers(base)

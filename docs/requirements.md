@@ -53,6 +53,7 @@
 | R-0037 | 2026-12-22 | 新增可配置联网搜索工具 `web_search`：优先接入 DeepSeek Search API（默认提供方），兼容 Tavily / Brave / Serper / SearXNG（`[web_search]` 与 `XSGENT_WEB_SEARCH_*`），默认不注册，只读免审批，支持自建 base_url 与各提供方默认 key 环境变量 | 已完成 | [决策 0025](decisions/0025-web-search.md)、`src/xsgent/agent/web_search.py`、`src/xsgent/config.py`、`src/xsgent/agent/tools.py`、`src/xsgent/remote/active.py`、`src/xsgent/{cli,tui/app,web/hub}.py`、`tests/test_web_search.py`；验证：新增 21 项测试，相关 pytest 与 ruff 通过；全量 pytest 仅余 1 项缺少可选 tree-sitter 的环境失败 |
 | R-0038 | 2026-12-22 | 用 ui-skills 优化 TUI 与 Web（功能、易用、常识按钮、配色、排版）；TUI 深色保持黑底并参照 btop 提供一批配色，Web 自由设计 | 已完成 | [决策 0026](decisions/0026-ui-polish-and-themes.md)、`src/xsgent/tui/{theme,app,widgets,screens,explorer,formatting,keymap,preferences}.py`、`src/xsgent/web/{transcript.py,static/}`、`tests/test_{tui,change_view}.py` |
 | R-0039 | 2026-12-22 | 不用 F 键跳转：默认改为 Alt+字母，另加 Vimium 式 Esc → f 字母标签（TUI 与 Web） | 已完成 | [决策 0027](decisions/0027-letter-navigation.md)、`src/xsgent/tui/{hints,keymap,app,widgets}.py`、`src/xsgent/web/static/js/{hints,app}.js`、`tests/test_{tui,keymap,terminal}.py` |
+| R-0040 | 2026-12-23 | 会话日志审计、全链路运行时间分布、命令/工具/子代理/Skill/MCP 统计、双轨日志审核、自包含 HTML/字符统计图表与面向 RSI 的 Harness 迭代闭环（`xsgent audit`、`/audit`、升级 `/export`/`/stats`、Web 图表与 `evals` 指标联动） | 已完成 | [设计稿 0010](designs/0010-session-audit-and-rsi-telemetry.md)、`src/xsgent/agent/telemetry.py`、`src/xsgent/app/audit/`、`src/xsgent/cli.py`、`src/xsgent/web/`、`evals/run.py`、`tests/test_audit.py`；验证：ruff 0 issues、定向 pyright 0 errors、相关测试 313 passed（首次 311/2 失败已修复并通过 62/62 复测） |
 
 ## 历史决策索引
 
@@ -83,5 +84,6 @@
 - [0025 联网搜索 web_search](decisions/0025-web-search.md)
 - [0026 TUI / Web 界面打磨与 btop 风格配色](decisions/0026-ui-polish-and-themes.md)
 - [0027 用 Alt+字母与字母标签代替 F 键跳转](decisions/0027-letter-navigation.md)
+- [0028 /name 全局保存与专家的 skill 选择器](decisions/0028-global-name-and-expert-skill-picker.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)
 - [设计稿 0005：扩展体系（MCP 与插件分层）](designs/0005-extensions-and-plugins.md)

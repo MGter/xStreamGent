@@ -11,8 +11,18 @@ from pathlib import Path
 from typing import Any, cast
 
 from xsgent.agent.session import Session, is_checkpoint_message
+from xsgent.app.downloads import file_argument
 from xsgent.llm import TokenUsage, ToolCall
-from xsgent.status import StatusPhase, StatusTracker, format_elapsed, phase_label
+from xsgent.status import (
+    StatusActivity,
+    StatusPhase,
+    StatusSnapshot,
+    StatusTracker,
+    activity_for_phase,
+    format_elapsed,
+    format_tokens,
+    status_label,
+)
 from xsgent.tui.formatting import (
     call_brief,
     change_view,
@@ -25,6 +35,22 @@ from xsgent.tui.widgets import read_file_lexer, usage_line
 
 REPLAY_LIMIT = 200  # 打开会话时最多回放的消息条数
 _ARGS_MAX_CHARS = 100_000  # 详情与审批里展示的参数上限：审批必须看得到完整命令
+
+
+def _step_usage_text(usage: TokenUsage, elapsed: float) -> str:
+    """模型调用结束后的本步小字：耗时、上下行 token，有缓存/思考时附注。"""
+    text = (
+        f"耗时 {format_elapsed(elapsed, precise=True)} · "
+        f"↑ {format_tokens(usage.prompt_tokens)} ↓ {format_tokens(usage.completion_tokens)}"
+    )
+    extras: list[str] = []
+    if usage.cached_tokens:
+        extras.append(f"缓存命中 {format_tokens(usage.cached_tokens)}")
+    if usage.reasoning_tokens:
+        extras.append(f"思考 {format_tokens(usage.reasoning_tokens)}")
+    if extras:
+        text += f"（{'，'.join(extras)}）"
+    return text
 
 
 @dataclass(eq=False)
@@ -91,10 +117,13 @@ class Item:
 
 def tool_item(item_id: str, call: ToolCall | None, *, status: str) -> Item:
     name = call.name if call is not None else "工具结果"
-    args = ""
+    data: dict[str, Any] = {"name": name, "args": "", "status": status}
     if call is not None:
-        args = call_brief(call)
-    return Item(item_id, "tool", {"name": name, "args": args, "status": status}, call=call)
+        data["args"] = call_brief(call)
+        file = file_argument(call.name, call.arguments)
+        if file is not None:
+            data["file"] = file
+    return Item(item_id, "tool", data, call=call)
 
 
 def replay_items(
@@ -185,14 +214,44 @@ class WebRenderer:
         self._publish({"type": "item", "item": item.payload()})
 
     def status_payload(self) -> dict[str, Any]:
+        """当前回合的活动状态快照（Web 状态行用：活动种类、文案、本步耗时与上下行 token）。"""
         snapshot = self._tracker.snapshot()
+        activity = snapshot.activity
+        if snapshot.active and activity is StatusActivity.IDLE:
+            activity = activity_for_phase(snapshot.phase)  # 兼容只发旧 phase 的回调
+        detail = (
+            snapshot.activity_detail
+            if snapshot.activity is not StatusActivity.IDLE
+            else snapshot.detail
+        )
         return {
             "active": snapshot.active,
-            "label": phase_label(snapshot.phase, snapshot.detail) if snapshot.active else "",
-            "waiting": snapshot.phase is StatusPhase.AWAITING_APPROVAL,
+            "label": status_label(snapshot) if snapshot.active else "",
+            "waiting": snapshot.paused or snapshot.phase is StatusPhase.AWAITING_APPROVAL,
             "turn": snapshot.turn_elapsed,
             "phase": snapshot.phase_elapsed,
+            "kind": activity.value if snapshot.active else StatusActivity.IDLE.value,
+            "detail": detail if snapshot.active else "",
+            "step": snapshot.step_elapsed,
+            "up": snapshot.tokens_up,
+            "down": snapshot.tokens_down,
+            "estimated": snapshot.tokens_estimated,
+            "paused": snapshot.paused,
         }
+
+    @staticmethod
+    def _status_signature(snapshot: StatusSnapshot) -> tuple[Any, ...]:
+        """判断两次快照之间是否值得推一次 status 事件。"""
+        return (
+            snapshot.phase,
+            snapshot.detail,
+            snapshot.activity,
+            snapshot.activity_detail,
+            snapshot.tokens_up,
+            snapshot.tokens_down,
+            snapshot.tokens_estimated,
+            snapshot.paused,
+        )
 
     def _publish_status(self) -> None:
         self._publish({"type": "status", "status": self.status_payload()})
@@ -285,8 +344,43 @@ class WebRenderer:
         before = self._tracker.snapshot()
         self._tracker.enter(phase, detail)
         after = self._tracker.snapshot()
-        if (before.phase, before.detail) != (after.phase, after.detail):
+        if self._status_signature(before) != self._status_signature(after):
             self._publish_status()
+
+    def activity(self, activity: StatusActivity, detail: str = "") -> None:
+        """切换细分活动（思考/生成/阅读/搜索/修改/执行/验证/委派/压缩/等待审批）。"""
+        before = self._tracker.snapshot()
+        self._tracker.enter_activity(activity, detail)
+        after = self._tracker.snapshot()
+        if self._status_signature(before) != self._status_signature(after):
+            self._publish_status()
+
+    def step_start(self, tokens_up: int = 0, *, estimated: bool = True) -> None:
+        """新的模型调用开始：重置本步计时并写入估算上行 token。"""
+        if not self._tracker.active:
+            return
+        self._tracker.reset_step(tokens_up, estimated=estimated)
+        self._publish_status()
+
+    def step_update(self, tokens_down: int, *, estimated: bool = True) -> None:
+        """流式输出期间更新本步已收到的下行 token 估算。"""
+        if not self._tracker.active:
+            return
+        before = self._tracker.snapshot()
+        self._tracker.update_tokens_down(tokens_down, estimated=estimated)
+        after = self._tracker.snapshot()
+        if (before.tokens_down, before.tokens_estimated) != (
+            after.tokens_down,
+            after.tokens_estimated,
+        ):
+            self._publish_status()
+
+    def step_usage(self, usage: TokenUsage, elapsed: float) -> None:
+        """模型调用结束：token 换成真实值，并留一行耗时与用量的小字。"""
+        if self._tracker.active:
+            self._tracker.set_step_usage(usage.prompt_tokens, usage.completion_tokens)
+            self._publish_status()
+        self._system("info", _step_usage_text(usage, elapsed))
 
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         del completed, show_elapsed

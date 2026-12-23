@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from rich.text import Text
 from textual import events, on, work
-from textual.app import App, ComposeResult, ScreenStackError
+from textual.app import App, ComposeResult, ScreenStackError, SuspendNotSupported
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
@@ -35,7 +36,7 @@ from textual.widget import Widget
 from textual.widgets import Input, OptionList, Static, TextArea
 from textual.worker import Worker
 
-from xsgent import __version__
+from xsgent import __version__, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
@@ -50,6 +51,9 @@ from xsgent.agent.session import (
     fork_cut,
     fork_session,
 )
+from xsgent.app import commands
+from xsgent.app.commands import CompletionContext
+from xsgent.app.zmodem import TransferResult
 from xsgent.cli import (
     SLASH_COMMANDS,
     _handle_goal_command,
@@ -58,6 +62,9 @@ from xsgent.cli import (
     _run_agent_turn,
     _sandbox_backend_text,
     _swarm_kwargs,
+    download_command,
+    effective_effort,
+    model_with_effort,
     remote_status_text,
     skill_command,
     swarm_command,
@@ -80,7 +87,7 @@ from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
 from xsgent.render import format_count
 from xsgent.terminal import ssh_spec
-from xsgent.tui.explorer import Explorer
+from xsgent.tui.explorer import Explorer, send_to_terminal
 from xsgent.tui.formatting import write_file_change
 from xsgent.tui.hints import HintScreen, HintTarget
 from xsgent.tui.keymap import ACTIONS as KEY_ACTIONS
@@ -175,6 +182,25 @@ _EXTERNAL_CHECK_SECONDS = 2.0  # 检查会话是否被别处（Web / 命令行 /
 def _shorten_remote(path: str) -> str:
     """远端路径过长时只留最后一级目录名（不按本机主目录折叠成 ~）。"""
     return path if len(path) <= 18 else f"…/{path.rstrip('/').rpartition('/')[2]}"
+
+
+def terminal_supports_unicode() -> bool:
+    """终端编码能表示盲文/框线字符时用 Unicode 动画，否则退回 `|/-\\`。"""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if not encoding:
+        return True
+    try:
+        "⠋".encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return False
+    return True
+
+
+def status_animation_enabled(settings: Settings) -> bool:
+    """活动状态栏是否播放动画：设置开着且不是 dumb 终端。"""
+    if not settings.animate_status:
+        return False
+    return os.environ.get("TERM", "").strip().lower() != "dumb"
 
 
 @dataclass(eq=False)
@@ -731,9 +757,7 @@ class XsgentApp(App[None]):
                         yield Static(
                             key_button("n", "新建"), id="new-session", classes="session-button"
                         )
-                        yield Static(
-                            key_button("r", "改名"), id="rename", classes="session-button"
-                        )
+                        yield Static(key_button("r", "改名"), id="rename", classes="session-button")
                     with Horizontal(classes="session-row"):
                         yield Static("", id="archive-action", classes="session-button")
                         yield Static("", id="archive-view", classes="session-button")
@@ -762,7 +786,8 @@ class XsgentApp(App[None]):
                         yield PromptInput(
                             settings=self._settings,
                             on_completion_state=self._on_prompt_completion_state,
-                            placeholder="输入问题，或输入 / 查看命令…",
+                            context_provider=self._completion_context,
+                            placeholder="输入问题，或输入 / 查看命令…（Ctrl+J 或行尾 \\ 换行）",
                             id="prompt",
                         )
                 yield TerminalPanel(self._root)
@@ -978,7 +1003,10 @@ class XsgentApp(App[None]):
         status = Text(no_wrap=True, overflow="ellipsis")
         status.append(title, style="bold")
         status.append("  ")
-        status.append(model_display(self._settings, model), style="#6cb6ff")
+        effort = effective_effort(self._settings, session)
+        status.append(
+            model_with_effort(model_display(self._settings, model), effort), style="#6cb6ff"
+        )
         remote = workspace_for(self._root)
         if remote is not None:
             status.append(f"  ⇄ {remote.target.destination}", style="bold #6cb6ff")
@@ -1020,7 +1048,24 @@ class XsgentApp(App[None]):
         if self._view.approvals:
             self._pump_approvals()  # 当前会话有挂起审批：别的弹窗一关就接着弹
         with contextlib.suppress(NoMatches):
-            self.query_one(ActivityBar).refresh_snapshot(snapshot, frame=frame)
+            self.query_one(ActivityBar).refresh_snapshot(
+                snapshot,
+                frame=frame,
+                animate=status_animation_enabled(self._settings),
+                unicode=terminal_supports_unicode(),
+            )
+
+    def _completion_context(self) -> CompletionContext:
+        """当前会话的补全上下文：Tab 补全与斜杠菜单共用（主题名、检查点、工作区文件等）。"""
+        view = self._view
+        return CompletionContext(
+            settings=self._settings,
+            session=view.session,
+            store=self._store,
+            root=view.root,
+            extensions=self._extensions,
+            themes=tuple(theme.name for theme in THEMES),
+        )
 
     def _refresh_slash_menu(self, active_value: str | None = None) -> None:
         try:
@@ -1034,6 +1079,7 @@ class XsgentApp(App[None]):
             session=self._session,
             active_value=active_value if active_value is not None else prompt.active_completion,
             busy=self._busy,
+            context=self._completion_context(),
         )
 
     def _on_prompt_completion_state(self, active_value: str | None) -> None:
@@ -1315,9 +1361,13 @@ class XsgentApp(App[None]):
                 changed = {k: v for k, v in result.keys.items() if self._keys.get(k) != v}
                 _log.info("快捷键已修改：%s", changed)
                 self.apply_keymap(result.keys)
-            if settings.base_url != self._settings.base_url:
+            if (settings.base_url, settings.api, settings.providers) != (
+                self._settings.base_url,
+                self._settings.api,
+                self._settings.providers,
+            ):
                 self._settings = settings
-                self._prefetch_models()  # 换了 API 地址：模型列表也要换
+                self._prefetch_models()  # 换了地址、接口形式或来源：模型列表也要换
             names = (settings.user_name, settings.agent_name)
             if names != (self._settings.user_name, self._settings.agent_name):
                 # 全局名称改了：当前会话也跟着改，欢迎卡片与消息前缀随之刷新
@@ -1330,6 +1380,7 @@ class XsgentApp(App[None]):
             self._settings = settings
             self.query_one(PromptInput)._settings = settings
             self.refresh_status()
+            self.refresh_activity()
             self._refresh_slash_menu()
             self.notify("设置已保存，下次请求生效")
 
@@ -1461,9 +1512,7 @@ class XsgentApp(App[None]):
             title = f"{self.key_label('panel.sessions')} 会话"
             pane.border_title = Text(f"{title} · 归档" if self._show_archived else title)
             archive_view = self.query_one("#archive-view", Static)
-            archive_view.update(
-                key_button("t", "看活动" if self._show_archived else "看归档")
-            )
+            archive_view.update(key_button("t", "看活动" if self._show_archived else "看归档"))
             archive_view.set_class(self._show_archived, "active")
             self.query_one("#session-sort", Static).update(
                 key_button("o", "按时间" if self._session_sort == "time" else "按工作区")
@@ -2353,6 +2402,19 @@ class XsgentApp(App[None]):
         if command == "/ssh":
             self._ssh_command(view, argument.strip())
             return
+        if command == "/download":
+            self._download_command(view, argument.strip())
+            return
+        canonical = commands.resolve(command)
+        if canonical == "/config":
+            self.action_settings()
+            return
+        if canonical == "/theme":
+            self._theme_command(view, argument.strip())
+            return
+        if canonical == "/copy":
+            self._copy_command(view, argument.strip())
+            return
         if view.running and not text.startswith("/") and view.asked:
             # 回合中插话：普通消息在下一次模型请求前交给正在工作的模型
             view.interjections.append(text)
@@ -2365,6 +2427,68 @@ class XsgentApp(App[None]):
             self.refresh_sessions()
             return
         self._start_input(view, text)
+
+    def _theme_command(self, view: SessionView, argument: str) -> None:
+        """/theme：列出或切换 TUI 配色；名字不对时报错并列出全部可用配色。"""
+        names = [theme.name for theme in THEMES]
+        if not argument:
+            lines = [f"当前配色：{self.theme}（共 {len(names)} 套）："]
+            for name in names:
+                mark = "（当前）" if name == self.theme else ""
+                lines.append(f"  {name}{mark}")
+            lines.append("用法：/theme <名字>")
+            view.renderer.info("\n".join(lines))
+            return
+        target = next(
+            (name for name in names if name == argument or name.lower() == argument.lower()),
+            None,
+        )
+        if target is None:
+            view.renderer.error(f"未知配色：{argument}。可用配色：{'、'.join(names)}")
+            return
+        self._theme_picked(target)
+        self._refresh_slash_menu()
+        view.renderer.info(f"配色已切换为 {target}。")
+
+    def _copy_command(self, view: SessionView, argument: str) -> None:
+        """/copy [N]：把最近第 N 条助手回答放进剪贴板（与行模式同一套取文本规则）。"""
+        text = argument.strip()
+        if text:
+            try:
+                if not text.isdecimal():
+                    raise ValueError(text)
+                number = int(text)
+            except ValueError:
+                view.renderer.error("用法：/copy [N]（N 为最近第几条助手回答，默认 1）")
+                return
+        else:
+            number = 1
+        if number < 1:
+            view.renderer.error("用法：/copy [N]（N 为正整数，默认 1）")
+            return
+        texts = commands._assistant_texts(view.session)  # pyright: ignore[reportPrivateUsage]
+        if number > len(texts):
+            view.renderer.warning(f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。")
+            return
+        chosen = texts[number - 1]
+        self._copy_text(chosen)
+        view.renderer.info(f"已复制最近第 {number} 条助手回答（{len(chosen)} 字符）。")
+
+    def _download_command(self, view: SessionView, argument: str) -> None:
+        """/download：经 ZMODEM（sz）把工作区里的文件发到本机；终端不支持时超时自动取消。"""
+        if argument and self.any_task_running:
+            view.renderer.warning("任务结束后再传输文件")
+            return
+
+        def send(root: Path, target: str) -> TransferResult:
+            try:
+                return send_to_terminal(self, root, target)
+            except SuspendNotSupported as exc:
+                raise OSError(str(exc) or "这个终端里不能暂停界面") from exc
+
+        download_command(
+            argument, session=view.session, root=view.root, renderer=view.renderer, send=send
+        )
 
     def _ssh_command(self, view: SessionView, argument: str) -> None:
         """/ssh：打开终端面板；带主机时直接连过去，local 回到当前工作区的终端。"""
@@ -2491,7 +2615,12 @@ class XsgentApp(App[None]):
     # ---- 回合与命令 -------------------------------------------------------
 
     async def _execute_turn(
-        self, view: SessionView, question: str, *, swarm_workers: int | None = None
+        self,
+        view: SessionView,
+        question: str,
+        *,
+        swarm_workers: int | None = None,
+        read_only_turn: bool = False,
     ) -> None:
         """在 view 的会话里跑一个 Agent 回合（渲染到它自己的对话区）。"""
         renderer = view.renderer
@@ -2506,10 +2635,14 @@ class XsgentApp(App[None]):
         try:
             registry = workspace_registry(
                 view.root,
+                command_timeout=self._settings.command_timeout_seconds,
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider_for(view.root),
                 web_search=self._settings.web_search,
             )
+            turn_kwargs = _swarm_kwargs(swarm_workers)
+            if read_only_turn:
+                turn_kwargs["read_only_turn"] = True
             await _run_agent_turn(
                 self._settings,
                 question,
@@ -2519,7 +2652,7 @@ class XsgentApp(App[None]):
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
-                **_swarm_kwargs(swarm_workers),
+                **turn_kwargs,
             )
         except LLMError as exc:
             view.state = "failed"
@@ -2560,7 +2693,8 @@ class XsgentApp(App[None]):
         """执行斜杠命令；返回 False 表示要退出程序。"""
         previous_session = view.session
         name, _, argument = text.partition(" ")
-        if name == "/goal":
+        canonical = commands.resolve(name)
+        if canonical == "/goal":
             # 与行模式一致：/goal 设置/恢复时返回要立即运行的提问文本
             question = _handle_goal_command(
                 argument.strip(),
@@ -2572,16 +2706,20 @@ class XsgentApp(App[None]):
             if question is not None:
                 await self._execute_turn(view, question)
             return True
-        if name not in SLASH_COMMANDS and (
-            skill_question := skill_command(name, argument, view.root)
-        ):
-            await self._execute_turn(view, skill_question)
-            return True
-        if name == "/swarm":
+        if canonical == "/swarm":
             parsed = swarm_command(argument, view.session, view.renderer)
             if parsed is not None:
                 goal, workers = parsed
                 await self._execute_turn(view, goal, swarm_workers=workers)
+            return True
+        if (prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)) is not None:
+            # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型
+            await self._execute_turn(view, prompt_text, read_only_turn=(canonical == "/plan"))
+            return True
+        if name not in SLASH_COMMANDS and (
+            skill_question := skill_command(name, argument, view.root, session=view.session)
+        ):
+            await self._execute_turn(view, skill_question)
             return True
         session, keep_going = await _handle_slash_command(
             text,
@@ -2593,6 +2731,9 @@ class XsgentApp(App[None]):
             provider=self._provider_for(view.root),
             extensions=self._extensions,
         )
+        if canonical == "/name":  # 名称已存为全局默认：之后新建的会话也要用上
+            self._settings = persona.with_saved_identity(self._settings)
+            self.query_one(PromptInput)._settings = self._settings
         if session is not previous_session:
             # /clear 等命令换了新会话：这个 view 改为承载新会话
             self._views.pop(previous_session.id, None)

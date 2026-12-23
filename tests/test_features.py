@@ -37,6 +37,47 @@ def test_skill_discovery_priority_and_disable(tmp_path: Path) -> None:
     assert "正文" in (loaded.agent.skill_loader("ffmpeg") or "")
 
 
+def test_device_skills_are_only_for_experts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """其他 agent 的 skill：进专家的候选、被专家选中才加载，不进主提示词，也不盖过自己的。"""
+    codex = tmp_path / "codex-skills"
+    extra = tmp_path / "library"
+    _skill(codex, "review", "codex 版", body="codex 正文")
+    _skill(codex, "ffmpeg", "别人的 ffmpeg")
+    (extra / "notes").mkdir(parents=True)
+    (extra / "notes" / "SKILL.md").write_text(
+        "---\nname: notes\ndescription: >-\n  第一行\n  第二行\n"
+        "metadata:\n  name: 嵌套\n---\n笔记正文\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(feat, "DEVICE_SKILL_DIRS", (str(codex),))
+    feat.skills_state_path().parent.mkdir(parents=True, exist_ok=True)
+    feat.skills_state_path().write_text(json.dumps({"extra_dirs": [str(extra)]}), encoding="utf-8")
+
+    choices = {s.name: s for s in feat.skill_choices(tmp_path)}
+    assert choices["review"].source == "device" and choices["ffmpeg"].source == "builtin"
+    assert choices["notes"].description == "第一行 第二行"
+    assert [s.name for s in feat.discover_skills(tmp_path)] == ["cpp-build", "ffmpeg", "gdb"]
+
+    feat.save_disabled_skills({"ffmpeg"})  # 保存停用列表不丢 extra_dirs
+    assert "notes" in {s.name for s in feat.skill_choices(tmp_path)}
+    loaded = feat.load_features(tmp_path)
+    assert "review" not in loaded.notes[0] and "review" not in [s.name for s in loaded.skills]
+    loader = loaded.agent.skill_loader
+    assert loader is not None
+    assert "codex 正文" in (loader("review") or "") and "笔记正文" in (loader("notes") or "")
+    assert loader("ffmpeg") is None  # 自己的被停用：不会改用别人的同名 skill
+    assert loader("missing") is None
+
+
+def test_builtin_debugger_expert_uses_gdb_skill(tmp_path: Path) -> None:
+    expert = feat.load_experts()["cpp-debugger"]
+    assert expert.skills == ("gdb", "cpp-build") and expert.tools == "all"
+    loader = feat.load_features(tmp_path).agent.skill_loader
+    assert loader is not None and "gdb -batch" in (loader("gdb") or "")
+
+
 async def test_skill_tool(tmp_path: Path) -> None:
     from xsgent.agent.tools import build_default_registry
 

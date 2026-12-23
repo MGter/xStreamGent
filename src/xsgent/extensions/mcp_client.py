@@ -88,6 +88,9 @@ class McpServerStatus:
     tools: list[McpToolInfo] = field(default_factory=list)
     log_path: Path | None = None
     source: str | None = None  # 贡献该服务器的插件名；None 表示用户手写
+    startup_ms: int | None = None  # 最近一次连接耗时（毫秒）
+    instructions_chars: int = 0
+    trusted: bool = False
 
 
 def sanitize_tool_name(server: str, tool: str) -> str:
@@ -189,8 +192,10 @@ class _Connection:
         self.stop: asyncio.Event | None = None
         self.reported = False  # 失败是否已经向用户报告过
         self.server_instructions: str | None = None  # 服务器握手时返回的使用说明
+        self.startup_ms: int | None = None
 
     def snapshot(self) -> McpServerStatus:
+        inst_chars = len(self.config.instructions or "") + len(self.server_instructions or "")
         return McpServerStatus(
             name=self.config.name,
             transport=self.config.transport,
@@ -201,6 +206,9 @@ class _Connection:
             tools=list(self.tools),
             log_path=self.log_path if self.config.transport == "stdio" else None,
             source=self.config.source,
+            startup_ms=self.startup_ms,
+            instructions_chars=inst_chars,
+            trusted=self.config.trust,
         )
 
 
@@ -366,6 +374,7 @@ class McpManager:
                 conn.server_instructions = (client.instructions or "").strip() or None
                 conn.client = client
                 conn.tools = tools
+                conn.startup_ms = max(0, round((time.monotonic() - started) * 1000))
                 conn.state = McpServerState.READY
                 conn.ready.set()
                 _log.info(
@@ -542,12 +551,12 @@ class McpManager:
                 result.append(self._wrap(info))
         return result
 
-    def prompt_notes(self) -> list[str]:
-        """已就绪服务器的使用说明（配置/插件给的 + 服务器自报的），用于系统提示词。
+    def prompt_notes_by_server(self) -> dict[str, str]:
+        """按服务器名返回已就绪服务器的使用说明（配置/插件给的 + 服务器自报的）。
 
-        没连上的服务器不注入，避免模型去调用不存在的工具。
+        没连上或没有暴露工具的服务器不注入，避免模型去调用不存在的工具。
         """
-        notes: list[str] = []
+        notes: dict[str, str] = {}
         for name in sorted(self._connections):
             conn = self._connections[name]
             if conn.state is not McpServerState.READY or not conn.tools:
@@ -559,15 +568,69 @@ class McpManager:
             ]
             if parts:
                 prefix = sanitize_tool_name(name, "")
-                notes.append(f"MCP server `{name}` (tools named `{prefix}*`):\n" + "\n".join(parts))
+                notes[name] = f"MCP server `{name}` (tools named `{prefix}*`):\n" + "\n".join(parts)
         return notes
+
+    def prompt_notes(self) -> list[str]:
+        """已就绪服务器的使用说明列表，用于系统提示词。"""
+        return list(self.prompt_notes_by_server().values())
+
+    def catalog_for_telemetry(self) -> tuple[dict[str, object], ...]:
+        """导出已配置 MCP 服务器的暴露元信息（供 context/snapshot 遥测使用）。"""
+        from xsgent.agent.context import estimate_tokens
+
+        items: list[dict[str, object]] = []
+        for name in sorted(self._connections):
+            conn = self._connections[name]
+            schema_text = json.dumps(
+                [
+                    {
+                        "name": t.qualified_name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    }
+                    for t in conn.tools
+                ],
+                ensure_ascii=False,
+            ) if conn.tools else ""
+            inst_text = "\n".join(
+                t for t in (conn.config.instructions, conn.server_instructions) if t and t.strip()
+            )
+            items.append(
+                {
+                    "name": name,
+                    "state": conn.state.value,
+                    "tool_count": len(conn.tools),
+                    "schema_tokens": estimate_tokens(schema_text) if schema_text else 0,
+                    "instructions_tokens": estimate_tokens(inst_text) if inst_text else 0,
+                    "startup_ms": conn.startup_ms,
+                    "trusted": conn.config.trust,
+                }
+            )
+        return tuple(items)
 
     def _wrap(self, info: McpToolInfo) -> Tool:
         manager = self
 
         async def handler(args: dict[str, Any], context: ToolContext) -> str:
-            del context  # MCP 工具在外部进程/服务里执行，不使用本地沙箱上下文
-            return await manager.call_tool(info.server, info.name, args)
+            from xsgent.agent.telemetry import ReasonCode, ToolStatus
+
+            try:
+                return await manager.call_tool(info.server, info.name, args)
+            except ToolError as exc:
+                meta = context.telemetry
+                if meta is not None:
+                    text = str(exc)
+                    if "超时" in text:
+                        meta.status = ToolStatus.TIMEOUT
+                        meta.reason_code = ReasonCode.MCP_TIMEOUT
+                    elif "未连接" in text:
+                        meta.status = ToolStatus.FAILED
+                        meta.reason_code = ReasonCode.MCP_DISCONNECTED
+                    else:
+                        meta.status = ToolStatus.FAILED
+                        meta.reason_code = ReasonCode.MCP_TOOL_ERROR
+                raise
 
         prefix = f"[MCP 服务器 {info.server} 的工具 {info.name}，在 xsgent 沙箱之外执行]"
         description = f"{prefix} {info.description}" if info.description else prefix

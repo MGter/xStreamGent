@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json  # 解析评估器返回的 JSON 结论
 import re  # 去掉评估器输出里的代码围栏
+import time
 import uuid  # 生成 goal_id
 from dataclasses import dataclass, replace
 from datetime import datetime  # 生成 ISO 时间戳
@@ -344,6 +345,7 @@ async def evaluate_goal(
     deltas: list[str] = []
     final_content: str | None = None
     usage = None
+    started = time.monotonic()
     try:
         async for event in llm.stream_turn(request):
             if isinstance(event, TextDelta):
@@ -352,10 +354,37 @@ async def evaluate_goal(
                 final_content = event.turn.content
                 usage = event.usage
     except Exception as exc:  # 模型/网络失败都转成评估错误
+        session.record_telemetry(
+            "llm/call",
+            {
+                "purpose": "goal_eval",
+                "status": "error",
+                "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
+                "ttft_ms": None,
+                "reasoning_ms": 0,
+                "generation_ms": 0,
+                "error": str(exc)[:200],
+            },
+        )
         raise GoalEvaluationError(f"评估请求失败：{exc}") from exc
+    elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+    from xsgent.agent.telemetry import usage_to_dict
+
+    session.record_telemetry(
+        "llm/call",
+        {
+            "purpose": "goal_eval",
+            "status": "ok",
+            "duration_ms": elapsed_ms,
+            "ttft_ms": None,
+            "reasoning_ms": 0,
+            "generation_ms": elapsed_ms,
+            "usage": usage_to_dict(usage),
+        },
+    )
     if usage is not None:
         # 评估调用也是真实模型调用，计入会话累计用量（因此也算进本目标的用量）
-        session.record_usage(usage)
+        session.record_usage(usage, purpose="goal_eval")
     raw = final_content if final_content is not None else "".join(deltas)
     return parse_goal_evaluation(raw)
 

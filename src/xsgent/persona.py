@@ -1,6 +1,6 @@
 """全局身份设定：显示名称（identity.json）与人设文件（SOUL.md / USER.md），都放在 ~/.xsgent/。
 
-- identity.json：设置界面保存的用户名 / 助手名，优先级高于 config.toml、低于环境变量。
+- identity.json：设置界面或 /name 保存的用户名 / 助手名，优先级高于 config.toml、低于环境变量。
 - SOUL.md：助手的人设、语气与行事偏好。
 - USER.md：关于用户的信息（称呼、背景、习惯）。
 
@@ -14,10 +14,11 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from xsgent.config import xsgent_home
+from xsgent.config import AGENT_NAME_ENV, USER_NAME_ENV, Settings, xsgent_home
 
 MAX_PERSONA_CHARS = 8000  # 单个人设文件注入提示词的上限，防止误放大文件撑爆上下文
 IDENTITY_KEYS = ("user_name", "agent_name")
+_IDENTITY_ENV = {"user_name": USER_NAME_ENV, "agent_name": AGENT_NAME_ENV}
 
 
 def identity_path() -> Path:
@@ -58,6 +59,23 @@ def load_identity() -> dict[str, str]:
 def save_identity(*, user_name: str, agent_name: str) -> None:
     payload = {"user_name": user_name, "agent_name": agent_name}
     _atomic_write(identity_path(), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def update_identity(key: str, name: str) -> None:
+    """只改 identity.json 里的一个名称（/name 用），另一个保持原样，不把会话临时名带进去。"""
+    payload = {**load_identity(), key: name}
+    _atomic_write(identity_path(), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def identity_env_override(key: str) -> str | None:
+    """返回压过 identity.json 的环境变量名；没有设置时返回 None。"""
+    return next((name for name in _IDENTITY_ENV[key] if os.environ.get(name)), None)
+
+
+def with_saved_identity(settings: Settings) -> Settings:
+    """把 identity.json 的名称并入运行中的配置；环境变量指定的名称仍然优先。"""
+    names = {k: v for k, v in load_identity().items() if identity_env_override(k) is None}
+    return settings.model_copy(update=names)
 
 
 def read_text(path: Path) -> str:

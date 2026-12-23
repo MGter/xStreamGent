@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import subprocess
+import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,14 +20,16 @@ from rich.syntax import Syntax
 from rich.text import Text
 from textual import events
 from textual.color import Color
-from textual.widgets import Button, Input, OptionList, Static, TabbedContent
+from textual.widgets import Button, Input, OptionList, SelectionList, Static, TabbedContent
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore, create_child_session
+from xsgent.app import zmodem
+from xsgent.app.zmodem import TransferResult
 from xsgent.config import ModelOption, Settings
 from xsgent.llm import TokenUsage, ToolCall
-from xsgent.status import StatusPhase
+from xsgent.status import StatusActivity, StatusPhase, StatusSnapshot
 from xsgent.tui import app as tui_app
 from xsgent.tui import explorer as explorer_module
 from xsgent.tui.app import XsgentApp
@@ -905,41 +908,92 @@ async def test_topbar_popups_close_on_second_click(monkeypatch: Any, tmp_path: P
 
 
 async def test_file_panel_zmodem_transfer_buttons(monkeypatch: Any, tmp_path: Path) -> None:
+    """目录面板的上传 / 下载走带看门狗的 ZMODEM 传输；目录先打成 zip，“..” 没有可下的。"""
     app, _ = _make_app(monkeypatch, tmp_path)
-    target = tmp_path / "a.txt"
-    target.write_text("hello", encoding="utf8")
-    calls: list[tuple[list[str], Any]] = []
+    (tmp_path / "a.txt").write_text("hello", encoding="utf8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("# guide\n", encoding="utf8")
+    calls: list[tuple[str, str, Any]] = []
 
-    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append((command, kwargs))
-        return subprocess.CompletedProcess(command, 0)
+    def fake_send(path: Path, **_: Any) -> TransferResult:
+        names = None
+        if path.suffix == ".zip":  # 临时压缩包发完就删：趁还在记下里面有什么
+            with zipfile.ZipFile(path) as archive:
+                names = archive.namelist()
+        calls.append(("send", path.name, names if names is not None else path.parent))
+        return TransferResult(True, "下载完成")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_receive(folder: Path, **_: Any) -> TransferResult:
+        calls.append(("receive", folder.name, folder))
+        return TransferResult(False, "终端在 20 秒内没有响应 ZMODEM", "no-reply")
+
+    monkeypatch.setattr(zmodem, "send", fake_send)
+    monkeypatch.setattr(zmodem, "receive", fake_receive)
     monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    notices: list[str] = []
     async with app.run_test() as pilot:
         await pilot.press("alt+e")
         await pilot.pause()
         panel = app.query_one("#files", Explorer)
+        monkeypatch.setattr(panel, "notify", lambda text, **_: notices.append(text))
         bar = app.query_one("#transfer-bar")
-        assert not bar.display
-        await pilot.press("j")
+
+        def select(name: str) -> None:
+            panel.options.highlighted = next(
+                index for index, (path, _) in enumerate(panel.items) if path.name == name
+            )
+
+        select("a.txt")
         await pilot.pause()
         assert bar.display
         await pilot.click("#download-button")
         await pilot.pause()
-        assert calls[-1] == (
-            ["sz", "-b", "a.txt"],
-            {"cwd": tmp_path, "check": False},
-        )
+        assert calls[-1] == ("send", "a.txt", tmp_path)
         await pilot.click("#upload-button")
         await pilot.pause()
-        assert calls[-1] == (
-            ["rz", "-b"],
-            {"cwd": tmp_path, "check": False},
-        )
-        panel.options.highlighted = 0
+        assert calls[-1] == ("receive", tmp_path.name, tmp_path)
+        assert notices[-2:] == ["下载完成", "终端在 20 秒内没有响应 ZMODEM"]
+
+        select("docs")
+        await pilot.pause()
+        assert bar.display
+        await pilot.click("#download-button")
+        await pilot.pause()
+        assert calls[-1] == ("send", "docs.zip", ["docs/guide.md"])
+
+        panel._navigate(tmp_path / "docs")
+        await pilot.pause()
+        panel.options.highlighted = 0  # “..”
         await pilot.pause()
         assert not bar.display
+
+
+async def test_download_command_lists_mentions_and_sends(monkeypatch: Any, tmp_path: Path) -> None:
+    """/download：不带参数列出对话里提到的文件；带序号或路径时让出终端并用 sz 发送。"""
+    app, session = _make_app(monkeypatch, tmp_path)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "report.txt").write_text("report", encoding="utf8")
+    session.append_message({"role": "user", "content": "写个报告"})
+    session.append_message(
+        {"role": "assistant", "content": "报告在 `out/report.txt`，另见 `nope.txt`"}
+    )
+    sent: list[Path] = []
+    monkeypatch.setattr(
+        zmodem, "send", lambda path, **_: sent.append(path) or TransferResult(True, "下载完成")
+    )
+    monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        for text in ("/download", "/download 1", "/download nope.txt", "/download 9"):
+            prompt.value = text
+            await pilot.press("enter")
+            await pilot.pause()
+        log = "\n".join(_plain(widget) for widget in app.query(SystemLine))
+        assert "1. out/report.txt（6 B）" in log and "nope.txt（" not in log
+        assert sent == [tmp_path / "out" / "report.txt"]
+        assert "下载完成：out/report.txt" in log
+        assert "无法下载：工作区里没有这个文件或目录：nope.txt" in log
+        assert "没有第 9 项" in log
 
 
 async def test_rename_session(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1615,6 +1669,9 @@ async def test_tui_tab_cycles_permission_argument_and_ignores_plain_text(
         assert prompt.value == "/permission danger-full-access"
         await pilot.press("tab")
         await pilot.pause()
+        assert prompt.value == "/permission forget"
+        await pilot.press("tab")
+        await pilot.pause()
         assert prompt.value == "/permission read-only"
         assert app.focused is prompt
 
@@ -1938,6 +1995,148 @@ async def test_tui_activity_bar_and_goal_bar_reflect_live_turn_state(
         await _wait_idle(app, pilot)
         await pilot.pause()
         assert not goal_bar.display
+
+
+async def test_activity_bar_status_kernel_and_no_animation(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """ActivityBar 接状态内核：模型阶段显示耗时与上下行 token，无动画时换静态符号。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    # 停掉 10Hz 定时刷新，避免后台时钟把直接传入的快照覆盖成空闲态
+    monkeypatch.setattr(XsgentApp, "refresh_activity", lambda self: None)
+    async with app.run_test(size=(110, 34)) as pilot:
+        bar = app.query_one(ActivityBar)
+        thinking = StatusSnapshot(
+            phase=StatusPhase.THINKING,
+            activity=StatusActivity.THINKING,
+            activity_detail="推理中",
+            turn_elapsed=65.0,
+            phase_elapsed=12.0,
+            step_elapsed=12.0,
+            active=True,
+            tokens_up=8200,
+            tokens_down=356,
+            tokens_estimated=True,
+        )
+        bar.refresh_snapshot(thinking, frame=0)
+        await pilot.pause()
+        assert bar.display
+        text = _plain(bar)
+        assert text.startswith("⠁ 思考中 · 💭 推理中 12s")
+        assert "↑ 8.2k ↓ 356" in text and "本轮 1m05s" in text
+
+        bar.refresh_snapshot(thinking, frame=2, animate=False)
+        await pilot.pause()
+        assert _plain(bar).startswith("◌ 思考中")
+
+        bar.refresh_snapshot(thinking, frame=2, unicode=False, animate=False)
+        await pilot.pause()
+        assert _plain(bar).startswith("| 思考中")
+
+        reading = StatusSnapshot(
+            phase=StatusPhase.TOOL_RUNNING,
+            activity=StatusActivity.READING,
+            activity_detail="foo.py",
+            turn_elapsed=7.0,
+            step_elapsed=3.0,
+            active=True,
+            tokens_up=8200,
+            tokens_down=356,
+        )
+        bar.refresh_snapshot(reading, frame=0)
+        await pilot.pause()
+        text = _plain(bar)
+        assert text.startswith("▰▱▱▱ 阅读中 foo.py 3s")
+        assert "↑" not in text and "↓" not in text and "本轮 7s" in text
+
+        bar.refresh_snapshot(StatusSnapshot(phase=StatusPhase.IDLE, active=False), frame=0)
+        await pilot.pause()
+        assert not bar.display
+
+
+def test_status_animation_enabled_follows_setting_and_dumb_terminal(monkeypatch: Any) -> None:
+    """无动画设置与 TERM=dumb 都会关掉活动状态栏动画。"""
+    monkeypatch.delenv("TERM", raising=False)
+    assert tui_app.status_animation_enabled(_settings())
+    monkeypatch.setenv("TERM", "dumb")
+    assert not tui_app.status_animation_enabled(_settings())
+    monkeypatch.setenv("TERM", "xterm-256color")
+    no_anim = _settings().model_copy(update={"animate_status": False})
+    assert not tui_app.status_animation_enabled(no_anim)
+
+
+async def test_animate_status_setting_defaults_on_and_persists(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """无动画设置默认开启，设置页关闭后写入 tui-settings.json，恢复默认回到开启。"""
+    from textual.widgets import Switch
+
+    app, _ = _make_app(monkeypatch, tmp_path)
+    assert _settings().animate_status is True
+    assert load_tui_settings(_settings()).animate_status is True
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-chat"
+        await pilot.pause()
+        switch = screen.query_one("#animate-status", Switch)
+        assert switch.value is True
+        switch.value = False
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert load_tui_settings(_settings()).animate_status is False
+        assert app._settings.animate_status is False  # pyright: ignore[reportPrivateUsage]
+
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-chat"
+        await pilot.pause()
+        await pilot.click("#reset")
+        await pilot.pause()
+        assert screen.query_one("#animate-status", Switch).value is True
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert load_tui_settings(_settings()).animate_status is True
+
+
+async def test_tui_renderer_forwards_activity_and_step_usage(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """TUI 渲染器把细分活动与每步 token 转发给状态内核，并更新活动行与每步小字。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.pause()
+        renderer = app._renderer  # pyright: ignore[reportPrivateUsage]
+        bar = app.query_one(ActivityBar)
+        renderer.start_status()
+        renderer.step_start(8200, estimated=True)
+        renderer.activity(StatusActivity.THINKING, "推理")
+        renderer.step_update(356, estimated=True)
+        await pilot.pause()
+        snapshot = renderer.status_snapshot()
+        assert snapshot.activity is StatusActivity.THINKING
+        assert snapshot.activity_detail == "推理"
+        assert snapshot.tokens_up == 8200 and snapshot.tokens_down == 356
+        assert snapshot.tokens_estimated is True
+        text = _plain(bar)
+        assert "思考中 · 💭 推理" in text and "↑ 8.2k ↓ 356" in text
+
+        usage = TokenUsage(9200, 400, 9600, cached_tokens=100, reasoning_tokens=40)
+        renderer.step_usage(usage, 3.4)
+        await renderer.idle()
+        await pilot.pause()
+        snapshot = renderer.status_snapshot()
+        assert snapshot.tokens_up == 9200 and snapshot.tokens_down == 400
+        assert snapshot.tokens_estimated is False
+        lines = [_plain(widget) for widget in app.query(SystemLine)]
+        assert any("耗时 3.4s · ↑ 9.2k ↓ 400（缓存命中 100，思考 40）" in line for line in lines)
+        renderer.stop_status()
+        await pilot.pause()
+        assert not bar.display
 
 
 async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
@@ -2432,6 +2631,27 @@ async def test_settings_identity_tab_saves_globally(monkeypatch: Any, tmp_path: 
         assert app._session.user_name == "MGter"
 
 
+async def test_name_command_saves_globally(monkeypatch: Any, tmp_path: Path) -> None:
+    """/name 保存全局默认，不重启也作用于之后的新会话。"""
+    from xsgent import persona
+
+    app, session = _make_app(monkeypatch, tmp_path)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one(PromptInput).value = "/name user MGter"
+        await pilot.press("enter")
+        for _ in range(50):
+            await pilot.pause(0.02)
+            if app._settings.user_name == "MGter":
+                break
+        assert session.user_name == "MGter"
+        assert persona.load_identity() == {"user_name": "MGter"}
+        await app.new_session()
+        await pilot.pause()
+        assert app._session.id != session.id
+        assert app._session.user_name == "MGter"
+
+
 async def test_message_context_menu_copy_quote_and_fork(monkeypatch: Any, tmp_path: Path) -> None:
     """右键消息：复制、引用到输入框；从助手回复/用户提问处分支出新会话。"""
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
@@ -2649,7 +2869,14 @@ async def test_settings_feature_tabs_save_experts_hooks_skills(
         await pilot.pause()
         screen.query_one("#expert-name", Input).value = "dsp"
         screen.query_one("#expert-title", Input).value = "DSP 专家"
-        screen.query_one("#expert-skills", Input).value = "ffmpeg"
+        skills_box = screen.query_one("#expert-skills", SelectionList)
+        assert skills_box.selected == []  # 新专家还没选 skill
+        screen.query_one("#expert-skill-filter", Input).value = "ffm"  # 筛选后只剩 ffmpeg
+        await pilot.pause()
+        assert skills_box.option_count == 1
+        skills_box.select("ffmpeg")
+        screen.query_one("#expert-skill-filter", Input).value = "cpp"  # 换个筛选词，已选的不丢
+        await pilot.pause()
 
         tabs.active = "tab-hooks"
         await pilot.pause()
@@ -2750,6 +2977,21 @@ async def test_prompt_accepts_multiline_paste_and_grows_to_five_lines(
         await _wait_idle(app, pilot)
         assert sent == ["第一行\n第二行"] and prompt.value == ""
 
+        # 行尾一个反斜杠再回车是续行（所有终端都能用）；成对的反斜杠照常发送
+        prompt.value = "续行\\"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert prompt.value == "续行\n" and len(sent) == 1
+        await pilot.press("a", "alt+enter", "b")  # 终端发 ESC CR 时现在认成 alt+enter
+        await pilot.pause()
+        assert prompt.value == "续行\na\nb"
+        await prompt._on_key(events.Key("shift+\r", None))  # xterm modifyOtherKeys 的 Shift+Enter
+        assert prompt.value == "续行\na\nb\n"
+        prompt.value = "路径 C:\\\\"
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        assert sent[-1] == "路径 C:\\\\" and prompt.value == ""
+
 
 async def test_prompt_arrows_move_between_lines_before_browsing_history(
     monkeypatch: Any, tmp_path: Path
@@ -2833,3 +3075,285 @@ async def test_scrolled_up_transcript_is_not_dragged_down(monkeypatch: Any, tmp_
         await pilot.press("ctrl+end")
         await pilot.pause()
         assert scroll.is_vertical_scroll_end and not bar.display
+
+
+async def test_settings_provider_tab_adds_ui_source_without_leaking_key(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """模型来源页新增界面来源并保存：只写 providers.json 的 ui 来源，密钥不出现在界面文本。"""
+    from textual.widgets import Select, TabbedContent
+
+    from xsgent import model_catalog
+    from xsgent.app import providers as provider_service
+    from xsgent.config import load_saved_providers
+
+    monkeypatch.setattr(
+        model_catalog,
+        "_client",
+        lambda settings, base_url, proxy: __import__("conftest").FakeModelsClient(["test-model"]),
+    )
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        tabs = screen.query_one(TabbedContent)
+        tabs.active = "tab-providers"
+        await pilot.pause()
+        add = screen.query_one("#provider-add", Button)
+        add.scroll_visible()
+        await pilot.pause()
+        await pilot.click(add)
+        await pilot.pause()
+        screen.query_one("#provider-id", Input).value = "relay"
+        screen.query_one("#provider-name", Input).value = "中转"
+        screen.query_one("#provider-api", Select).value = "openai-chat"
+        screen.query_one("#provider-base-url", Input).value = "https://relay.example/v1"
+        screen.query_one("#provider-key", Input).value = "ui-secret-key"
+        await pilot.pause()
+        visible = "\n".join(_plain(w) for w in screen.query(Static))
+        assert "ui-secret-key" not in visible
+        save = screen.query_one("#save", Button)
+        save.scroll_visible()
+        await pilot.pause()
+        await pilot.click(save)
+        await pilot.pause()
+        saved = load_tui_settings(_settings())
+        assert [p.id for p in saved.providers] == ["relay"]
+        relay = saved.providers[0]
+        assert relay.api == "openai-chat" and relay.base_url == "https://relay.example/v1"
+        assert relay.api_key is not None and relay.api_key.get_secret_value() == "ui-secret-key"
+        on_disk = load_saved_providers()
+        assert [p.id for p in on_disk] == ["relay"]
+        assert "ui-secret-key" in (tmp_path / "xsgent-home" / "providers.json").read_text()
+        assert "ui-secret-key" not in (tmp_path / "xsgent-home" / "tui-settings.json").read_text()
+        assert provider_service.provider_rows(saved)[1]["id"] == "relay"
+
+
+async def test_settings_provider_blank_key_keeps_saved_and_config_source_readonly(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """已有密钥留空沿用；config.toml 来源只读，不被覆盖也不写入 providers.json。"""
+    from textual.widgets import Select, Static
+
+    from xsgent import model_catalog
+    from xsgent.config import ProviderConfig, load_saved_providers, save_providers
+
+    monkeypatch.setattr(
+        model_catalog,
+        "_client",
+        lambda settings, base_url, proxy: __import__("conftest").FakeModelsClient(["test-model"]),
+    )
+    app, _ = _make_app(monkeypatch, tmp_path)
+    base = _settings().model_copy(
+        update={
+            "providers": (
+                ProviderConfig(
+                    id="filed",
+                    api="openai-chat",
+                    base_url="https://filed.example/v1",
+                    api_key=SecretStr("filed-key"),
+                    source="config",
+                ),
+            )
+        }
+    )
+    provider_service = __import__("xsgent.app.providers", fromlist=["providers"])
+    managed = provider_service.parse_providers(
+        [
+            {
+                "id": "relay",
+                "name": "",
+                "api": "openai-chat",
+                "baseUrl": "https://relay.example/v1",
+                "apiKey": "old-secret",
+                "apiKeyEnv": "",
+                "models": "",
+                "maxTokens": "",
+                "enabled": True,
+            }
+        ],
+        base.providers,
+    )
+    save_providers(managed)
+    app._base_settings = provider_service.apply_providers(base, managed)  # pyright: ignore[reportPrivateUsage]
+    app._settings = app._base_settings  # pyright: ignore[reportPrivateUsage]
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one("#providers-editor").reset(app._base_settings)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        # merge_providers 把 config.toml 来源排在前面：filed（config）在 0，relay（ui）在 1
+        listing = screen.query_one("#provider-list")
+        labels = [str(option.prompt) for option in listing.options]
+        listing.highlighted = next(i for i, label in enumerate(labels) if "relay" in label)
+        await pilot.pause()
+        assert screen.query_one("#provider-key", Input).value == ""
+        hint = _plain(screen.query_one("#provider-key-hint", Static))
+        assert "已保存" in hint or "留空" in hint
+        screen.query_one("#provider-name", Input).value = "改过的中转"
+        save = screen.query_one("#save", Button)
+        save.scroll_visible()
+        await pilot.pause()
+        await pilot.click(save)
+        await pilot.pause()
+        saved = load_tui_settings(app._base_settings)  # pyright: ignore[reportPrivateUsage]
+        relay = next(p for p in saved.providers if p.id == "relay")
+        assert relay.name == "改过的中转"
+        assert relay.api_key is not None and relay.api_key.get_secret_value() == "old-secret"
+        filed = next(p for p in saved.providers if p.id == "filed")
+        assert filed.source == "config" and filed.base_url == "https://filed.example/v1"
+        on_disk = load_saved_providers()
+        assert [p.id for p in on_disk] == ["relay"]
+        assert (
+            on_disk[0].api_key is not None and on_disk[0].api_key.get_secret_value() == "old-secret"
+        )
+        assert "filed" not in (tmp_path / "xsgent-home" / "providers.json").read_text()
+        _ = Select
+
+
+async def test_settings_reasoning_effort_saves_and_shows_in_status(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """思考强度选 high/auto 保存：写入设置文件并在状态栏模型文本带档位。"""
+    from textual.widgets import Select, Static
+
+    from xsgent import model_catalog
+
+    monkeypatch.setattr(
+        model_catalog,
+        "_client",
+        lambda settings, base_url, proxy: __import__("conftest").FakeModelsClient(["test-model"]),
+    )
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        effort = screen.query_one("#reasoning-effort", Select)
+        effort.value = "high"
+        await pilot.pause()
+        save = screen.query_one("#save", Button)
+        save.scroll_visible()
+        await pilot.pause()
+        await pilot.click(save)
+        await pilot.pause()
+        saved = load_tui_settings(_settings())
+        assert saved.reasoning_effort == "high"
+        status = app.query_one("#status", Static)
+        assert "· high" in _plain(status)
+        # auto 表示不指定档位
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        effort = screen.query_one("#reasoning-effort", Select)
+        effort.value = "auto"
+        await pilot.pause()
+        save = screen.query_one("#save", Button)
+        save.scroll_visible()
+        await pilot.pause()
+        await pilot.click(save)
+        await pilot.pause()
+        assert load_tui_settings(_settings()).reasoning_effort is None
+        assert "· high" not in _plain(app.query_one("#status", Static))
+
+
+async def test_settings_provider_test_button_shows_steps(monkeypatch: Any, tmp_path: Path) -> None:
+    """测试按钮后台调用 test_provider，界面显示汇总与每步结果，不访问网络。"""
+    from textual.widgets import Select, Static
+
+    from xsgent import model_catalog
+    from xsgent.app import providers as provider_service
+
+    monkeypatch.setattr(
+        model_catalog,
+        "_client",
+        lambda settings, base_url, proxy: __import__("conftest").FakeModelsClient(["test-model"]),
+    )
+    called: list[Any] = []
+
+    async def fake_test(settings: Settings, provider: Any, model: str | None = None) -> Any:
+        called.append((provider.id, provider.base_url, model))
+        return provider_service.ProviderTest(
+            ok=True,
+            summary="测试通过：接口与对话均可用",
+            steps=("✓ 列出模型：1 个", "✓ 对话：12 ms"),
+            models=1,
+            latency_ms=12,
+            model="test-model",
+        )
+
+    monkeypatch.setattr(provider_service, "test_provider", fake_test)
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-providers"
+        await pilot.pause()
+        add = screen.query_one("#provider-add", Button)
+        add.scroll_visible()
+        await pilot.pause()
+        await pilot.click(add)
+        await pilot.pause()
+        screen.query_one("#provider-id", Input).value = "relay"
+        screen.query_one("#provider-api", Select).value = "openai-chat"
+        screen.query_one("#provider-base-url", Input).value = "https://relay.example/v1"
+        test_button = screen.query_one("#provider-test", Button)
+        test_button.scroll_visible()
+        await pilot.pause()
+        await pilot.click(test_button)
+        await _until(
+            pilot,
+            lambda: "测试通过" in _plain(screen.query_one("#provider-result", Static)),
+        )
+        text = _plain(screen.query_one("#provider-result", Static))
+        assert "✓ 列出模型" in text and "对话" in text
+        assert called == [("relay", "https://relay.example/v1", None)]
+        assert screen.query_one("#default-test", Button).label == "测试默认来源"
+
+
+async def test_settings_invalid_provider_id_notifies_and_writes_nothing(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """非法来源 id 保存时提示错误，且不落盘。"""
+    from textual.widgets import Select
+
+    from xsgent import model_catalog
+
+    monkeypatch.setattr(
+        model_catalog,
+        "_client",
+        lambda settings, base_url, proxy: __import__("conftest").FakeModelsClient(["test-model"]),
+    )
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await pilot.press("alt+p")
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, SettingsScreen)
+        screen.query_one(TabbedContent).active = "tab-providers"
+        await pilot.pause()
+        add = screen.query_one("#provider-add", Button)
+        add.scroll_visible()
+        await pilot.pause()
+        await pilot.click(add)
+        await pilot.pause()
+        screen.query_one("#provider-id", Input).value = "Bad ID"
+        screen.query_one("#provider-api", Select).value = "openai-chat"
+        screen.query_one("#provider-base-url", Input).value = "https://relay.example/v1"
+        save = screen.query_one("#save", Button)
+        save.scroll_visible()
+        await pilot.pause()
+        await pilot.click(save)
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)
+        home = tmp_path / "xsgent-home"
+        assert not (home / "providers.json").exists()
+        assert not (home / "tui-settings.json").exists()

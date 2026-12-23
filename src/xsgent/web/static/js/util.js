@@ -1,4 +1,4 @@
-// 通用小工具：建元素、提示、剪贴板、Markdown 与代码高亮、按键名。
+// 通用小工具：建元素、提示、剪贴板、存文件、Markdown 与代码高亮、按键名。
 import markdownit from "../vendor/markdown-it.esm.min.mjs";
 import hljs from "../vendor/highlight.min.js";
 
@@ -34,6 +34,7 @@ const ICONS = {
   quote: "M5 6v12M10 8h10M10 12h10M10 16h6", branch: "M6 4v16M6 14c8 0 12-2 12-8M15 8l3-3 3 3", archive: "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
   maximize: "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5", restore: "M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5", swap: "M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4",
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", sort: "M7 5v14M3.5 15.5L7 19l3.5-3.5M13 6h8M13 12h6M13 18h4", slash: "M15 4L9 20",
+  search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
 };
 
 export function icon(name) {
@@ -137,6 +138,24 @@ export async function copyText(text) {
   toast("已复制到剪贴板");
 }
 
+/** 把一段文字存成文件：内容就在页面里，不经过服务端。 */
+export function saveFile(name, text, type = "text/plain;charset=utf-8") {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const link = h("a", { href: url, download: name, hidden: true });
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+export function formatSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${value.toFixed(1)} ${units[unit]}`;
+}
+
 const escapeHtml = (text) => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const HIGHLIGHT_LIMIT = 300_000; // 超过这么多字符就不高亮，避免卡住页面
 
@@ -157,12 +176,24 @@ md.renderer.rules.link_open = (tokens, i, ...rest) => {
 // 代码块：标题栏写语言名并带“复制”按钮（点击由下面的全局监听处理，流式重排后仍有效）
 md.renderer.rules.fence = (tokens, i) => {
   const language = tokens[i].info.trim().split(/\s+/)[0];
-  return `<div class="codeblock"><div class="codebar"><span>${escapeHtml(language || "文本")}</span><button type="button" data-copy-code>复制</button></div>` +
+  return `<div class="codeblock"><div class="codebar"><span>${escapeHtml(language || "文本")}</span><span>` +
+    `<button type="button" data-save-code="${escapeHtml(language)}" title="把这段代码存成文件">下载</button><button type="button" data-copy-code>复制</button></span></div>` +
     `<pre><code>${highlight(tokens[i].content, language)}</code></pre></div>`;
 };
+// 代码块存成文件时的扩展名；围栏上直接写了文件名（```main.c）就用它
+const CODE_EXTENSIONS = {
+  python: "py", py: "py", javascript: "js", js: "js", typescript: "ts", ts: "ts", jsx: "jsx", tsx: "tsx", bash: "sh", sh: "sh", shell: "sh", zsh: "sh",
+  json: "json", yaml: "yaml", yml: "yml", toml: "toml", ini: "ini", markdown: "md", md: "md", html: "html", xml: "xml", css: "css", sql: "sql", csv: "csv",
+  c: "c", h: "h", cpp: "cpp", "c++": "cpp", cc: "cc", hpp: "hpp", cmake: "cmake", makefile: "mk", rust: "rs", rs: "rs", go: "go", java: "java", kotlin: "kt",
+  swift: "swift", ruby: "rb", php: "php", lua: "lua", perl: "pl", powershell: "ps1", diff: "diff", patch: "patch",
+};
+const codeFileName = (language) => (/^[\w.-]+\.[A-Za-z0-9]{1,8}$/.test(language) ? language : `代码片段.${CODE_EXTENSIONS[language.toLowerCase()] ?? "txt"}`);
 document.addEventListener("click", (event) => {
-  const button = event.target.closest?.("[data-copy-code]");
-  if (button) copyText($("pre", button.closest(".codeblock")).textContent.replace(/\n$/, ""));
+  const button = event.target.closest?.("[data-copy-code], [data-save-code]");
+  if (!button) return;
+  const code = $("pre", button.closest(".codeblock")).textContent;
+  if (button.dataset.saveCode === undefined) copyText(code.replace(/\n$/, ""));
+  else saveFile(codeFileName(button.dataset.saveCode), code);
 });
 export const markdown = (text) => md.render(text);
 

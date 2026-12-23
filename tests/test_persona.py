@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from xsgent import persona
 from xsgent.agent.permissions import PermissionState
 from xsgent.config import load_settings
@@ -24,6 +26,20 @@ def test_identity_overrides_config_but_not_env(tmp_path: Path) -> None:
     settings = load_settings(env={}, path=path)
     assert (settings.user_name, settings.agent_name) == ("MGter", "Bot")
     assert load_settings(env={"XSGENT_USER_NAME": "env"}, path=path).user_name == "env"
+
+
+def test_update_identity_keeps_other_name_and_env_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    persona.save_identity(user_name="old", agent_name="Bot")
+    persona.update_identity("user_name", "MGter")
+    assert persona.load_identity() == {"user_name": "MGter", "agent_name": "Bot"}
+
+    settings = load_settings(env={}, path=_config(tmp_path)).model_copy(update={"user_name": "env"})
+    assert persona.with_saved_identity(settings).user_name == "MGter"
+    monkeypatch.setenv("XSGENT_USER_NAME", "env")
+    assert persona.identity_env_override("user_name") == "XSGENT_USER_NAME"
+    assert persona.with_saved_identity(settings).user_name == "env"
 
 
 def test_broken_identity_file_is_ignored(tmp_path: Path) -> None:

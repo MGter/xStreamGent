@@ -3,11 +3,71 @@
 // 从任一面板输入都进同一个会话的队列（像 tmux 的多个窗格挂在同一会话上）。
 import { api, state } from "./api.js";
 import { confirmBox } from "./dialogs.js";
-import { $, attempt, codeView, copyText, diffView, formatElapsed, h, icon, iconButton, keyLabel, markdown, openMenu, store, toast } from "./util.js";
+import { downloadPath, downloadTitle } from "./download.js";
+import { $, attempt, codeView, copyText, diffView, formatElapsed, h, icon, iconButton, keyLabel, markdown, openMenu, saveFile, store, toast } from "./util.js";
 
 // 空会话里的起手建议：点一下填进输入框，不直接发送
 const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
-const SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+const SPINNER = "|/-\\";
+const TOUCH = matchMedia("(hover: none) and (pointer: coarse)"); // 只有触屏键盘的设备
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)");
+const TOUCH_KEY_HINT = "回车换行";
+const DESKTOP_KEY_HINT = "Shift/Alt+Enter、Ctrl+J 换行";
+// 各活动在减动效/不支持 Unicode 时的静态符号（与 status.py 的 ACTIVITY_STATIC_UNICODE 一致）
+const STATIC_GLYPHS = { idle: "·", thinking: "◌", responding: "●", reading: "▱", searching: "⌕", editing: "✎", executing: "▹", verifying: "◴", delegating: "⇢", compacting: "◌", awaiting_approval: "⏸" };
+// 旧 phase 到活动种类的回退（后端总会带 kind，这里兼容旧状态快照）
+const PHASE_KINDS = { idle: "idle", thinking: "thinking", responding: "responding", tool_running: "executing", awaiting_approval: "awaiting_approval", compacting: "compacting", evaluating: "verifying" };
+// 浏览器能显示盲文字符时用 Unicode 动效，否则退回 |/-\ 字符帧
+const UNICODE = (() => {
+  try {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return true;
+    ctx.font = "16px sans-serif";
+    return ctx.measureText("⠋").width !== ctx.measureText("\uFFFD").width;
+  } catch { return true; }
+})();
+
+/** token 数格式化成紧凑短文本：356 → 356，8200 → 8.2k（与 status.format_tokens 一致）。 */
+function formatTokens(count) {
+  const value = Math.max(0, Number(count) || 0);
+  if (value < 1000) return String(Math.round(value));
+  let scaled = value;
+  for (const unit of ["k", "m", "b", "t"]) {
+    scaled /= 1000;
+    const rounded = Math.round(scaled * 10) / 10;
+    if (rounded < 1000 || unit === "t") return `${String(rounded).replace(/\.0$/, "")}${unit}`;
+  }
+  return String(value);
+}
+
+/** 活动行左侧的动画符号：通常由 CSS 驱动；减动效用静态符号，不支持 Unicode 用 ASCII 帧。 */
+function buildGlyph(kind, mode) {
+  const staticGlyph = () => (UNICODE ? STATIC_GLYPHS[kind] ?? "·" : kind === "idle" ? "-" : "|");
+  if (mode === "static") return h("span.act.act-static", {}, staticGlyph());
+  if (mode === "ascii") return h("span.act.act-ascii", { "data-dynamic": "1" }, SPINNER[0]);
+  const dots = () => h("span.act-dots", {}, h("span.act-dot"), h("span.act-dot"), h("span.act-dot"));
+  switch (kind) {
+    case "thinking":
+    case "compacting":
+      return h("span.act.act-" + kind, {}, dots());
+    case "responding":
+      return h("span.act.act-responding", {}, h("span.act-cursor"));
+    case "reading":
+      return h("span.act.act-reading", {}, h("span.act-track", {}, h("span.act-scan")));
+    case "searching":
+      return h("span.act.act-searching", {}, icon("search"));
+    case "editing":
+      return h("span.act.act-editing", {}, h("span.act-pencil", {}, "✎"));
+    case "executing":
+      return h("span.act.act-executing", {}, ...["▹", "▹", "▹"].map((char) => h("span.act-arrow", {}, char)));
+    case "verifying":
+      return h("span.act.act-verifying", {}, h("span.act-ring"));
+    case "delegating":
+      return h("span.act.act-delegating", {}, h("span.act-node"), h("span.act-link"), h("span.act-node"));
+    default:
+      return h("span.act.act-static", {}, staticGlyph());
+  }
+}
 
 /** 工具行的展开内容；load 返回服务端给的完整参数与结果。 */
 function toolDetails(details) {
@@ -58,7 +118,7 @@ async function setToolOpen(node, item, load, folded, open, full = false) {
   if (details && !$(".tool-details", node)) node.append(toolDetails(details));
 }
 
-function toolNode(item, load, folded) {
+function toolNode(item, load, folded, downloadable = false) {
   const change = item.change;
   const node = h("div.tool." + (item.status || "idle"), {});
   const hidden = change ? change.hiddenLines ?? 0 : item.hiddenLines ?? 0;
@@ -73,6 +133,11 @@ function toolNode(item, load, folded) {
       : item.summary ? h("span.summary", {}, "· " + item.summary) : null,
     hidden > 0 ? h("span.dim.hint", {}, `… +${hidden} 行（${expandKey()} 展开）`) : null);
   node.append(button);
+  // 读写文件的调用：预留下载按钮，等确认这个文件确实在工作区里再显示（见 ChatPane.decorate）
+  if (downloadable && item.file && item.status === "success") {
+    node.classList.add("has-file");
+    node.append(h("button.icon-button.tool-download", { type: "button", hidden: true, "data-ref-candidate": item.file }, icon("download")));
+  }
   if (change && !folded?.has(item.id)) node.append(changeDetails(change, false));
   return node;
 }
@@ -90,19 +155,49 @@ function systemNode(item) {
 
 /** 一条对话条目；chat 给了才带“复制、引用、分支”等按钮。 */
 export function itemNode(item, { load, chat = null, folded = null } = {}) {
-  if (item.kind === "tool") return toolNode(item, load ?? ((id) => chat.call("item", { item: id })), folded);
+  if (item.kind === "tool") return toolNode(item, load ?? ((id) => chat.call("item", { item: id })), folded, Boolean(chat));
   if (item.kind === "usage") return h("div.usage", {}, "✻ " + item.text);
   if (item.kind === "system") return systemNode(item);
   const user = item.kind === "user";
   const tools = chat && h("span.actions", {},
     iconButton("copy", "复制", () => copyText(item.text)),
     iconButton(user ? "edit" : "quote", user ? "填回输入框" : "引用到输入框", () => chat.insertText(user ? item.text : quote(item.text))),
-    iconButton(user ? "refresh" : "branch", user ? "从这里重新提问（新会话，原会话保留）" : "从这里分支（新会话，原会话保留）", () => chat.fork(item.id)));
+    iconButton(user ? "refresh" : "branch", user ? "从这里重新提问（新会话，原会话保留）" : "从这里分支（新会话，原会话保留）", () => chat.fork(item.id)),
+    user ? null : iconButton("download", "把这条回答存成 Markdown 文件", () => saveFile(`${chat.fileStem()}.md`, item.text, "text/markdown;charset=utf-8")));
   const body = user ? h("div.body.plain", {}, item.text) : h("div.body.markdown", { innerHTML: markdown(item.text) });
   return h("article." + item.kind, {}, h("header", {}, item.name), body, tools);
 }
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
+
+/** 行内代码或链接里的写法是否值得去问服务端“这是不是工作区里的文件”；不像路径的返回 null。 */
+function refCandidate(el) {
+  if (el.dataset.refCandidate) return el.dataset.refCandidate;
+  let text = el.textContent;
+  if (el.tagName === "A") {
+    const href = el.getAttribute("href") ?? "";
+    if (/^(?!file:)([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(href)) return null; // 网址、锚点
+    try { text = decodeURIComponent(href.split(/[?#]/)[0]); } catch { return null; }
+  }
+  text = text.trim();
+  if (!text || text.length > 300 || /[\s<>"'`|*?$;&(){}=,!]/.test(text) || /^[-@]/.test(text)) return null;
+  if (/^[\d.]+$/.test(text) || !/[\p{L}\p{N}]/u.test(text)) return null; // 版本号、纯符号
+  return text;
+}
+
+/** 确认是工作区里的文件或目录：给它配上下载按钮。 */
+function markRef(el, info) {
+  const title = downloadTitle(info);
+  el.dataset.ref = info.path;
+  if (el.dataset.refCandidate) { // 工具行上预留的按钮
+    Object.assign(el, { title, ariaLabel: title, hidden: false });
+    el.dataset.download = info.path;
+    return;
+  }
+  el.classList.add("file-ref");
+  if (el.tagName === "A") Object.assign(el.dataset, { download: info.path }); // 相对链接本来会跳到不存在的页面：改成下载
+  el.after(h("button.ref-download", { type: "button", title, ariaLabel: title, "data-download": info.path }, icon("download")));
+}
 
 export class ChatPane {
   /**
@@ -118,6 +213,9 @@ export class ChatPane {
     this.nodes = new Map(); // 条目 id → {item, node}
     this.dirty = new Set();
     this.folded = new Set(); // 用户手动收起的改文件条目
+    this.refs = new Map(); // 提到的写法 → {path, folder, size}；查过但不是工作区里的文件记 null
+    this.refQueue = new Set();
+    this.refTimer = 0;
     this.status = null;
     this.statusAt = 0;
     this.menu = [];
@@ -137,9 +235,21 @@ export class ChatPane {
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
     this.transcript.addEventListener("scroll", () => { if (this.atBottom()) this.drawJump(0); else this.drawJump(); });
+    // 下载按钮随流式重排反复重建：统一在消息流上接点击
+    this.transcript.addEventListener("click", (event) => {
+      const trigger = event.target.closest?.("[data-download]");
+      if (!trigger) return;
+      event.preventDefault();
+      downloadPath(this.session, trigger.dataset.download);
+    });
     this.suggestions = h("div.suggestions", { hidden: true });
     this.goal = h("div.goal", { hidden: true });
     this.activity = h("div.activity", { role: "status", hidden: true });
+    this.statusLabel = h("b.status-label");
+    this.statusMeta = h("span.dim.status-meta");
+    this.statusGlyph = null;
+    this.statusGlyphKey = "";
+    this.statusRowReady = false;
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息", placeholder: "描述任务，或输入 / 使用命令" });
     this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
@@ -149,7 +259,7 @@ export class ChatPane {
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit(); } },
       h("div.composer-box", {}, this.prompt, h("div.composer-bar", {},
         iconButton("slash", "命令", () => this.toggleCommands()), this.model, this.permission,
-        h("span.spacer"), h("span.key-hint", {}, "Shift+Enter 换行"), this.stop, this.send)));
+        h("span.spacer"), h("span.key-hint", {}, TOUCH.matches ? TOUCH_KEY_HINT : DESKTOP_KEY_HINT), this.stop, this.send)));
     const body = h("div.transcript-wrap", {}, this.transcript, this.jump);
     this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, form);
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
@@ -171,6 +281,11 @@ export class ChatPane {
 
   focus() {
     this.prompt.focus();
+  }
+
+  /** 把回答存成文件时用的名字：会话标题去掉文件名里不能有的字符。 */
+  fileStem() {
+    return (this.meta?.title ?? "").replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").trim().slice(0, 60) || "回答";
   }
 
   destroy() {
@@ -229,6 +344,7 @@ export class ChatPane {
     this.meta = meta;
     this.refreshChat();
     if (same) this.refreshWelcome();
+    if (finished) this.recheckRefs(); // 回合里新建的文件：之前提到时还不存在
     this.hooks.changed(this, { finished });
   }
 
@@ -274,6 +390,8 @@ export class ChatPane {
   showTranscript(items) {
     this.nodes.clear();
     this.dirty.clear();
+    this.refs.clear();
+    this.refQueue.clear();
     this.transcript.replaceChildren();
     for (const item of items) this.upsertItem(item);
     this.refreshWelcome();
@@ -300,6 +418,9 @@ export class ChatPane {
       if (existing) existing.node.replaceWith(node);
       else this.transcript.append(node);
       this.nodes.set(item.id, { item, node });
+      // 工具刚把文件写出来：之前查过“不存在”的结论作废
+      if (item.kind === "tool" && item.file && item.status === "success" && this.refs.get(item.file) === null) this.recheckRefs();
+      else this.decorate(node);
     });
     if (item.kind === "user" || item.kind === "assistant") this.el.classList.remove("blank");
     if (!stuck && !existing) this.drawJump(this.unseen + 1);
@@ -317,10 +438,45 @@ export class ChatPane {
         for (const key of this.dirty) {
           const { item, node } = this.nodes.get(key);
           $(".body", node).innerHTML = markdown(item.text);
+          this.decorate(node);
         }
         this.dirty.clear();
       });
     }, 90);
+  }
+
+  // ---- 提到的文件 ----------------------------------------------------------------
+
+  /** 给消息里提到的工作区文件配下载按钮：行内代码、相对链接，以及读写文件的工具行。 */
+  decorate(node) {
+    for (const el of node.querySelectorAll(".body.markdown code, .body.markdown a[href], [data-ref-candidate]")) {
+      if (el.dataset.ref || el.closest("pre")) continue;
+      const candidate = refCandidate(el);
+      if (!candidate) continue;
+      const info = this.refs.get(candidate);
+      if (info) markRef(el, info);
+      else if (info === undefined) this.refQueue.add(candidate);
+    }
+    if (this.refQueue.size) this.refTimer ||= setTimeout(() => this.locateRefs(), 120);
+  }
+
+  /** 成批问服务端：这些写法里哪些是工作区里真实存在的文件或目录。 */
+  async locateRefs() {
+    this.refTimer = 0;
+    const session = this.session;
+    const paths = [...this.refQueue].slice(0, 200);
+    for (const path of paths) this.refQueue.delete(path);
+    if (!paths.length || !session) return;
+    const found = await api.call("files.locate", { session, paths }).catch(() => null);
+    if (session !== this.session) return; // 等结果时换了会话
+    for (const path of paths) this.refs.set(path, found?.[path] ?? null);
+    for (const { node } of this.nodes.values()) this.decorate(node);
+  }
+
+  /** 忘掉“不存在”的结论再查一遍：回合结束、工具写出新文件之后。 */
+  recheckRefs() {
+    for (const [path, info] of this.refs) if (!info) this.refs.delete(path);
+    for (const { node } of this.nodes.values()) this.decorate(node);
   }
 
   async fork(item) {
@@ -343,12 +499,38 @@ export class ChatPane {
     const { status, activity } = this;
     activity.hidden = !status?.active;
     if (activity.hidden) return;
-    const passed = status.waiting ? 0 : (performance.now() - this.statusAt) / 1000;
-    const glyph = status.waiting ? "⏸" : SPINNER[Math.floor(performance.now() / 100) % SPINNER.length];
-    activity.classList.toggle("waiting", status.waiting);
-    activity.replaceChildren(h("b", {}, `${glyph} ${status.label}`),
-      h("span.dim", {}, status.waiting ? ` · 本轮 ${formatElapsed(status.turn)} · 等待确认（计时已暂停）`
-        : ` ${formatElapsed(status.phase + passed)} · 本轮 ${formatElapsed(status.turn + passed)}`));
+    const now = performance.now();
+    const paused = Boolean(status.waiting || status.paused);
+    const kind = paused ? "awaiting_approval" : status.kind || PHASE_KINDS[status.phase] || "thinking";
+    const frame = Math.floor(now / 100);
+    const passed = paused ? 0 : (now - this.statusAt) / 1000;
+    activity.classList.toggle("waiting", paused);
+    activity.dataset.kind = kind;
+    const mode = paused || kind === "awaiting_approval" || kind === "idle" ? "static"
+      : !UNICODE ? "ascii" : REDUCED.matches ? "static" : "css";
+    if (!this.statusRowReady) {
+      activity.replaceChildren(this.statusLabel, this.statusMeta);
+      this.statusRowReady = true;
+    }
+    const glyphKey = `${kind}:${mode}`;
+    if (glyphKey !== this.statusGlyphKey || !this.statusGlyph) {
+      this.statusGlyphKey = glyphKey;
+      this.statusGlyph?.remove();
+      this.statusGlyph = buildGlyph(kind, mode);
+      activity.prepend(this.statusGlyph);
+    }
+    if (this.statusGlyph.dataset.dynamic === "1") this.statusGlyph.textContent = SPINNER[frame % SPINNER.length];
+    this.statusLabel.textContent = status.label ?? "";
+    this.statusLabel.className = "status-label" + (!paused && kind === "thinking" ? " shimmer" : "");
+    const step = Number(status.step ?? status.phase ?? 0);
+    const turn = Number(status.turn ?? 0);
+    const showTokens = (kind === "thinking" || kind === "responding") && (status.up || status.down);
+    const parts = [formatElapsed(step + passed)];
+    if (showTokens) parts.push(`↑ ${formatTokens(status.up ?? 0)} ↓ ${formatTokens(status.down ?? 0)}`);
+    parts.push(`本轮 ${formatElapsed(turn + passed)}`);
+    this.statusMeta.textContent = paused
+      ? ` · 本轮 ${formatElapsed(turn)} · 等待确认（计时已暂停）`
+      : ` ${parts.join(" · ")}`;
   }
 
   /** 是否有收起的工具详情或长提示（供全局 Ctrl+O 判断展开还是收起）。 */
@@ -556,7 +738,14 @@ export class ChatPane {
   onKey(event) {
     if (event.isComposing || event.keyCode === 229) return; // 输入法选词中
     const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
-    if (event.key === "Enter" && !event.shiftKey) {
+    const newline = (event.key === "Enter" && event.altKey) || (event.key === "j" && event.ctrlKey && !event.altKey && !event.metaKey);
+    if (newline) { // 与 TUI 相同的换行键：Alt+Enter、Ctrl+J（Shift+Enter 由浏览器自己处理）
+      event.preventDefault();
+      this.prompt.setRangeText("\n", this.prompt.selectionStart, this.prompt.selectionEnd, "end");
+      this.onEdited();
+    } else if (event.key === "Enter" && plain && TOUCH.matches && !this.menu.length) {
+      // 手机键盘没有 Shift：回车就是换行，发送用右下角的按钮
+    } else if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       const { value } = this.prompt;
       // 命令还没打完（如 /perm）：先补全成选中的候选，再按一次才执行

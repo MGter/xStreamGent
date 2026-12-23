@@ -29,7 +29,9 @@ class ExpertSpec:
     skills: tuple[str, ...] = ()  # 默认加载的 skill 名
     tools: ToolScope = "all"  # 工具范围：all 或只读工具
     model: str | None = None  # 指定模型；None 继承父级
+    reasoning_effort: str | None = None  # 指定思考强度；None 继承父级
     isolation: Isolation = "none"  # 默认隔离方式：可写专家可设 worktree
+    mcp_servers: tuple[str, ...] = ()  # 显式需要的 MCP 服务器名；空表示默认不传 MCP
     pinned: bool = True  # 常驻：列进主代理提示词与 /swarm 候选
     builtin: bool = False  # 内置专家（界面里可改，删除即恢复默认）
 
@@ -45,6 +47,8 @@ class HookDecision:
 
     block: bool = False
     text: str = ""
+    # 执行遥测（设计 0010）：每个匹配执行的钩子明细 dict（hook_name/exit_code/duration_ms/...）
+    records: tuple[dict[str, object], ...] = ()
 
 
 class HookRunner(Protocol):
@@ -68,6 +72,12 @@ class AgentFeatures:
     experts: dict[str, ExpertSpec] = field(default_factory=dict)
     skill_loader: Callable[[str], str | None] | None = None  # skill 名 → 正文
     hooks: HookRunner | None = None
+    # 遥测元信息（设计 0010）：暴露的 Skill 清单与 SKILL.md 路径映射，用于上下文税与直读检测
+    skill_catalog: tuple[dict[str, object], ...] = ()
+    skill_paths: dict[str, tuple[str, str]] = field(
+        default_factory=dict
+    )  # resolved path → (name, source)
+    mcp_catalog: tuple[dict[str, object], ...] = ()
 
     def pinned_experts(self) -> list[ExpertSpec]:
         return [spec for spec in self.experts.values() if spec.pinned]

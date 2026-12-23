@@ -1,0 +1,51 @@
+下面先给你一份设计目录，分层和边界依据的是我在这次对话里实际看到的代码结构。
+
+分层与依赖方向
+只允许上层依赖下层，同层之间只通过契约交互：
+
+层	内容	现有代码
+L4 前端	行模式 CLI、TUI、Web	cli.py、tui/、web/
+L3 应用服务	斜杠命令、会话操作、设置读写	目前散在 cli.py、web/hub.py、tui/screens.py
+L2 扩展	插件、skill、hooks、专家、MCP	extensions/
+L1 内核	agent 循环、工具、会话、权限/沙箱、子代理、蜂群、压缩	agent/
+L0 基础	配置、身份、模型客户端、日志、远程工作区、PTY	config.py、persona.py、llm.py、remote/、terminal.py
+建议的设计目录
+text
+docs/design/
+  00-总览.md          分层图、依赖规则、术语表
+  01-基础层/          配置与优先级、身份与人设、模型客户端、远程工作区
+  02-内核/            agent 循环、工具注册表、会话与事件日志、权限与沙箱、
+                      审批、子代理与蜂群、目标验收、压缩、检查点
+  03-扩展层/
+    契约.md           内核只认的数据结构与协议
+    plugin.md         插件清单、生命周期、可注册的东西
+    skill.md          SKILL.md 格式、发现目录与优先级、加载时机
+    hooks.md          事件、输入 JSON、退出码语义
+    experts.md        专家 = 角色 + skill + 工具范围
+    mcp.md            服务器配置、连接状态、工具命名
+  04-应用服务层/      斜杠命令表、设置服务、会话服务
+  05-前端/            渲染协议、CLI、TUI、Web（传输与认证）
+  90-决策记录/        现有 decisions/ 原样保留，按层打标签
+关键边界（接口）
+内核 ↔ 前端：只走 render.py 里的 ChatRenderer 协议和审批应答者。内核不 import 任何 tui/、web/。这条边界现在已经是对的，文档里把它定为唯一入口即可。
+
+内核 ↔ 扩展：只走 agent/experts.py 里的契约（ExpertSpec、HookRunner、AgentFeatures、skill_loader）。
+
+扩展的四种外挂方式，各自只有一个接入点：
+
+skill：一个目录加 SKILL.md，零代码。
+
+hook：一条 shell 命令，stdin 收 JSON，退出码表态。
+
+MCP：一段配置，工具自动以 mcp__* 命名注册。
+
+plugin：Python 代码，通过 extensions/api.py 注册工具和提示词片段。
+
+目前看到的越界点
+这些是我在本次对话里读代码时确认的，整理文档时应列为待还的债：
+
+TUI 和 Web 直接 import cli.py 的私有函数（_handle_slash_command 等）。斜杠命令应该抽成 L3 的公开服务，三个前端平等调用。
+
+设置保存逻辑写了两份：tui/screens.py 和 web/hub.py 各自实现了一遍名字、人设、专家、hooks 的保存。应该合成一个设置服务。
+
+config.py 延迟 import persona.py，而 persona.py 又依赖 config.py，是个循环依赖，说明身份这块的归属没划清。

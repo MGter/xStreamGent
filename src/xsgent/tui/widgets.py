@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pygments.lexers import get_lexer_for_filename
@@ -24,6 +27,8 @@ from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from xsgent import __version__
 from xsgent.agent.session import Session, is_checkpoint_message
+from xsgent.app import commands
+from xsgent.app.commands import CompletionContext
 from xsgent.cli import SLASH_COMMANDS, _slash_candidates
 from xsgent.config import DEFAULT_USER_NAME, Settings, model_display
 from xsgent.llm import TokenUsage, ToolCall
@@ -32,8 +37,11 @@ from xsgent.status import (
     StatusPhase,
     StatusSnapshot,
     format_elapsed,
+    format_tokens,
     phase_label,
-    spinner_glyph,
+    snapshot_shows_tokens,
+    status_glyph,
+    status_label,
 )
 from xsgent.tui.formatting import (
     ChangeView,
@@ -53,7 +61,8 @@ if TYPE_CHECKING:  # openai 导入较慢，只在类型检查时需要
 SLASH_MENU_MAX_ROWS = 8
 
 # 斜杠命令说明表（供输入 / 时的命令浮层与快捷键面板复用）
-SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+# 以命令表 describe() 为底（覆盖全部命令），再叠加 TUI 里更具体的说明与用法
+_LEGACY_SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/model": ("[序号|名称|default]", "查看或切换当前会话模型"),
     "/permission": ("[预设]", "查看或切换沙箱与审批预设"),
     "/goal": ("[条件|pause|resume|clear]", "设置或管理长任务自动推进目标"),
@@ -69,12 +78,23 @@ SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/swarm": ("[-n 人数] <目标>|board", "蜂群：任务板 + 常驻 worker 领取执行 + 验收员复核"),
     "/remote": ("[账号@IP[:目录]|cd|off]", "连接远程工作区（密码可选），连上后可再选目录"),
     "/ssh": ("[账号@主机|local]", "在对话框下方的终端面板里打开 SSH，local 回到工作区终端"),
+    "/download": ("[序号|路径]", "把工作区里的文件下载到本机（sz）；不带参数列出对话里提到的文件"),
+    "/effort": ("[档位|auto|default]", "查看或设置本会话的思考强度"),
+    "/providers": ("[test [id]]", "查看模型来源，或测试它们能不能连通"),
     "/mcp": ("[restart [名字]]", "查看 MCP 服务器状态与工具，或重新连接"),
     "/plugins": ("", "查看插件的启用状态与贡献的 MCP 服务器"),
-    "/name": ("[user|agent <名称>]", "查看或修改本会话的显示名称（全局请到设置页）"),
+    "/name": ("[user|agent <名称>]", "查看或修改显示名称（保存为全局默认）"),
     "/clear": ("", "开启新会话（继承权限、名称与模型）"),
     "/help": ("", "在对话区输出完整命令说明"),
     "/exit": ("", "退出 xSgent"),
+    "/config": ("", "打开设置页"),
+    "/theme": ("[名字]", "查看或切换配色主题"),
+    "/copy": ("[N]", "复制最近第 N 条助手回答到剪贴板"),
+}
+
+SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
+    **{name: (usage, summary) for name, (summary, usage) in commands.describe().items()},
+    **_LEGACY_SLASH_COMMAND_DESCRIPTIONS,
 }
 
 _PERMISSION_DESCRIPTIONS: dict[str, str] = {
@@ -256,11 +276,18 @@ class SubagentRow(Static):
         text.append(f"● {label}  ", style=color)
         text.append(str(row.get("label", "")))
         text.append(f"\n{row.get('description', '')}", style="not bold")
+        meta_parts: list[str] = []
         if row.get("model"):
-            text.append(f"\n{row['model']}", style="dim")
+            meta_parts.append(str(row["model"]))
+        if row.get("reasoning_effort"):
+            meta_parts.append(str(row["reasoning_effort"]))
+        if row.get("status") == "running" and isinstance(row.get("started_mono"), int | float):
+            meta_parts.append(f"{max(0, int(time.monotonic() - float(row['started_mono'])))}s")
         usage = row.get("usage")
         if isinstance(usage, dict):
-            text.append(f" · {usage.get('total_tokens', 0)} tokens", style="dim")
+            meta_parts.append(f"{usage.get('total_tokens', 0)} tokens")
+        if meta_parts:
+            text.append(f"\n{' · '.join(meta_parts)}", style="dim")
         if row.get("error"):
             text.append(f"\n{row['error']}", style="#f85149")
         if self.content != text:
@@ -926,7 +953,7 @@ class PanelCloseButton(Static):
 
 
 class ActivityBar(Static):
-    """输入区上方的实时任务状态行：spinner + 阶段文案 + 阶段/本轮耗时（空闲隐藏）。"""
+    """输入区上方的实时任务状态行：活动动画 + 活动文案 + 本步耗时与 token（空闲隐藏）。"""
 
     can_focus = False
 
@@ -934,7 +961,15 @@ class ActivityBar(Static):
         super().__init__("", id="activity-bar")
         self.display = False
 
-    def refresh_snapshot(self, snapshot: StatusSnapshot, *, frame: int) -> None:
+    def refresh_snapshot(
+        self,
+        snapshot: StatusSnapshot,
+        *,
+        frame: int,
+        animate: bool = True,
+        unicode: bool = True,
+    ) -> None:
+        """按状态快照刷新活动行；`animate=False` 或无 Unicode 时退回静态符号。"""
         if not snapshot.active or snapshot.phase is StatusPhase.IDLE:
             if self.display:
                 self.display = False
@@ -942,24 +977,28 @@ class ActivityBar(Static):
             return
 
         line = Text(no_wrap=True, overflow="ellipsis")
-        label = phase_label(snapshot.phase, snapshot.detail)
-        if snapshot.phase is StatusPhase.AWAITING_APPROVAL:
-            line.append("⏸ ", style="bold #d29922")
+        glyph = status_glyph(snapshot, frame, unicode=unicode, animate=animate)
+        label = status_label(snapshot)
+        if snapshot.paused or snapshot.phase is StatusPhase.AWAITING_APPROVAL:
+            line.append(f"{glyph} ", style="bold #d29922")
             line.append(label, style="bold #d29922")
             line.append(
                 f" · 本轮 {format_elapsed(snapshot.turn_elapsed)} · 等待确认（计时已暂停）",
                 style="dim",
             )
         else:
-            glyph = spinner_glyph(frame, unicode=True)
             line.append(f"{glyph} ", style="bold #e5a93c")
             line.append(label, style="bold #d97757")
-            line.append(
-                f" {format_elapsed(snapshot.phase_elapsed)}"
-                f" · 本轮 {format_elapsed(snapshot.turn_elapsed)}"
-                " · Ctrl+C 中断",
-                style="dim",
-            )
+            parts = [format_elapsed(snapshot.step_elapsed)]
+            if snapshot_shows_tokens(snapshot) and (
+                snapshot.tokens_up > 0 or snapshot.tokens_down > 0
+            ):
+                parts.append(
+                    f"↑ {format_tokens(snapshot.tokens_up)} ↓ {format_tokens(snapshot.tokens_down)}"
+                )
+            parts.append(f"本轮 {format_elapsed(snapshot.turn_elapsed)}")
+            parts.append("Ctrl+C 中断")
+            line.append(" " + " · ".join(parts), style="dim")
         self.update(line)
         self.display = True
 
@@ -968,10 +1007,16 @@ def build_slash_menu_items(
     line: str,
     settings: Settings | None,
     session: Session | None = None,
+    *,
+    context: CompletionContext | None = None,
 ) -> list[tuple[str, str, str]]:
     """根据当前输入构造补全浮层条目：(完整替换值, 左列显示词, 右列说明)。"""
     if not line.startswith("/"):
         return []
+    if context is None:
+        context = CompletionContext(settings=settings, session=session)
+    elif context.session is None and session is not None:
+        context = replace(context, session=session)
 
     if " " not in line:
         items: list[tuple[str, str, str]] = []
@@ -990,13 +1035,11 @@ def build_slash_menu_items(
     else:
         token_prefix = tokens[-1] if tokens else ""
         prior_tokens = tokens[:-1]
-    if prior_tokens:
-        return []
-
+    del prior_tokens  # 命令表按已输入的参数给出下一词候选，多级参数同样适用
     replace_prefix = line[: len(line) - len(token_prefix)]
     candidates = [
         cand
-        for cand in _slash_candidates(replace_prefix, settings)
+        for cand in _slash_candidates(replace_prefix, settings, context)
         if cand.startswith(token_prefix)
     ]
     if not candidates:
@@ -1064,11 +1107,12 @@ class SlashMenu(Static):
         session: Session | None,
         active_value: str | None = None,
         busy: bool = False,
+        context: CompletionContext | None = None,
     ) -> None:
         if busy or not line.startswith("/"):
             self.hide()
             return
-        items = build_slash_menu_items(line, settings, session)
+        items = build_slash_menu_items(line, settings, session, context=context)
         if not items or (len(items) == 1 and items[0][0] == line):
             self.hide()
             return
@@ -1135,8 +1179,32 @@ def slash_suggestion(value: str) -> str | None:
     return None
 
 
+def _teach_newline_sequences() -> None:
+    """让 Textual 认出两种它不认识的换行键序列。
+
+    多数终端的 Alt+Enter 发 ``ESC \\r``，Textual 把它当成普通回车，写到一半的内容就被发出去了；
+    xterm 开了 modifyOtherKeys 时 Shift+Enter 发 ``CSI 27;2;13~``，被认成没人绑定的 ``shift+\\r``。
+    这里把它们登记成 ``alt+enter`` / ``shift+enter``。表是 Textual 的内部结构：换了版本对不上
+    就算了，Ctrl+J 与行尾 ``\\`` 两种换行方式不依赖它。
+    """
+    try:
+        from textual._ansi_sequences import ANSI_SEQUENCES_KEYS
+    except ImportError:
+        return
+    extra = {"\x1b\r": "alt+enter", "\x1b\n": "alt+enter", "\x1b[27;2;13~": "shift+enter"}
+    for sequence, key in extra.items():
+        # 表里的值是“带 value 属性的键”组成的元组（Textual 自己用的是 Keys 枚举）
+        cast(Any, ANSI_SEQUENCES_KEYS)[sequence] = (SimpleNamespace(value=key),)
+
+
+_teach_newline_sequences()
+
+
 class PromptInput(TextArea):
-    """多行输入框：Enter 发送，Shift/Alt+Enter 或 Ctrl+J 换行，粘贴多行原样保留。
+    """多行输入框：Enter 发送，粘贴多行原样保留。
+
+    换行：Ctrl+J，或行尾写一个 ``\\`` 再按 Enter（这两种所有终端都行）；终端能区分时
+    Shift+Enter、Alt+Enter 也可以（kitty 键盘协议、xterm 的 modifyOtherKeys）。
 
     高度随内容增长，最多 5 行（app.py 中 #prompt 的 max-height），超出在框内滚动。
     保留单行输入框时代的接口（value、cursor_position、Submitted）；上下键在第一行/最后一行时浏览历史，否则在行间移动光标。
@@ -1167,6 +1235,7 @@ class PromptInput(TextArea):
         *,
         settings: Settings | None = None,
         on_completion_state: Callable[[str | None], None] | None = None,
+        context_provider: Callable[[], CompletionContext | None] | None = None,
         placeholder: str = "",
         id: str | None = None,
         **kwargs: Any,
@@ -1183,6 +1252,8 @@ class PromptInput(TextArea):
         )
         self._settings = settings
         self._on_completion_state = on_completion_state
+        self._context_provider = context_provider
+        self._completion_context: CompletionContext | None = None
         self.input_history: list[str] = []  # 已提交输入（TextArea.history 是撤销记录，不能占用）
         self._history_index: int | None = None
         self._draft = ""
@@ -1225,13 +1296,28 @@ class PromptInput(TextArea):
         self.suggestion = command[len(self.text) :] if command and at_end else ""
 
     async def _on_key(self, event: events.Key) -> None:
-        if event.key == "enter":  # Enter 发送；换行用 Shift/Alt+Enter 或 Ctrl+J
+        if event.key in ("shift+\r", "alt+\r", "shift+\n"):  # xterm modifyOtherKeys 的写法
             event.stop()
             event.prevent_default()
-            if not self.disabled:
+            self.action_newline()
+            return
+        if event.key == "enter":  # Enter 发送；换行用 Ctrl+J、行尾 \\，或 Shift/Alt+Enter
+            event.stop()
+            event.prevent_default()
+            if not self.disabled and not self._continue_line():
                 self.post_message(self.Submitted(self, self.text))
             return
         await super()._on_key(event)
+
+    def _continue_line(self) -> bool:
+        """光标前紧挨着单个 ``\\`` 时，Enter 去掉它并换行而不发送（与 shell 的续行一样）。"""
+        row, column = self.cursor_location
+        before = self.document.get_line(row)[:column]
+        if (len(before) - len(before.rstrip("\\"))) % 2 == 0:
+            return False  # 没有反斜杠，或是成对的（想输入的就是反斜杠本身）
+        self.delete((row, column - 1), (row, column))
+        self.insert("\n")
+        return True
 
     class Left(Message):
         """按了 Esc：请求离开输入框。"""
@@ -1242,6 +1328,24 @@ class PromptInput(TextArea):
     def action_newline(self) -> None:
         if not self.disabled:
             self.insert("\n")
+
+    def set_context(self, context: CompletionContext | None) -> None:
+        """直接指定 Tab 补全用的会话/工作区上下文（未提供 provider 时生效）。"""
+        self._completion_context = context
+
+    def _current_completion_context(self) -> CompletionContext | None:
+        context = (
+            self._context_provider()
+            if self._context_provider is not None
+            else self._completion_context
+        )
+        if context is None:
+            return (
+                CompletionContext(settings=self._settings) if self._settings is not None else None
+            )
+        if self._settings is not None and context.settings is not self._settings:
+            return replace(context, settings=self._settings)
+        return context
 
     @property
     def active_completion(self) -> str | None:
@@ -1286,16 +1390,8 @@ class PromptInput(TextArea):
             if not line.startswith("/"):
                 self._reset_completion()
                 return
-            if " " in line:
-                _, _, token = line.rpartition(" ")
-                prefix = line[: len(line) - len(token)]
-                all_candidates = _slash_candidates(prefix, self._settings)
-                candidates = [
-                    candidate for candidate in all_candidates if candidate.startswith(token)
-                ]
-            else:
-                prefix = ""
-                candidates = [command for command in SLASH_COMMANDS if command.startswith(line)]
+            prefix = line[: len(line) - len(line.rsplit(" ", 1)[-1])] if " " in line else ""
+            candidates = _slash_candidates(line, self._settings, self._current_completion_context())
             if not candidates:
                 self._reset_completion()
                 return

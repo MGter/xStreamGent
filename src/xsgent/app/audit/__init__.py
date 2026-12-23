@@ -1,0 +1,54 @@
+"""会话日志审计、脱敏、审核、图表与 RSI 分析包（设计 0010，L3 应用服务层）。"""
+
+from xsgent.app.audit.aggregator import (
+    build_multi_session_audit,
+    build_session_audit,
+    parse_since_days,
+)
+from xsgent.app.audit.charts_html import render_audit_html, render_multi_html
+from xsgent.app.audit.charts_text import format_audit_text, format_multi_text
+from xsgent.app.audit.exporter import (
+    ExportFormat,
+    default_audit_filename,
+    export_session_audit,
+    prepare_export_audit,
+    render_audit_markdown,
+)
+from xsgent.app.audit.redact import (
+    RedactProfile,
+    RedactReport,
+    dry_run_scan,
+    redact_obj,
+    redact_text,
+)
+from xsgent.app.audit.review import append_review_entry, load_review, run_llm_review
+from xsgent.app.audit.rsi import build_rsi_report, format_rsi_markdown
+from xsgent.app.audit.sensors import evaluate_findings
+from xsgent.app.audit.to_eval import generate_eval_skeleton
+
+__all__ = [
+    "ExportFormat",
+    "RedactProfile",
+    "RedactReport",
+    "append_review_entry",
+    "build_multi_session_audit",
+    "build_rsi_report",
+    "build_session_audit",
+    "default_audit_filename",
+    "dry_run_scan",
+    "evaluate_findings",
+    "export_session_audit",
+    "format_audit_text",
+    "format_multi_text",
+    "format_rsi_markdown",
+    "generate_eval_skeleton",
+    "load_review",
+    "parse_since_days",
+    "prepare_export_audit",
+    "redact_obj",
+    "redact_text",
+    "render_audit_html",
+    "render_audit_markdown",
+    "render_multi_html",
+    "run_llm_review",
+]

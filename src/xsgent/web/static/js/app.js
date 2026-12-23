@@ -3,12 +3,13 @@
 // “当前对话面板”是最近操作过的那个：状态栏、目录、Git、子代理、跟随工作区的终端都跟着它走。
 import { api, callHere, state } from "./api.js";
 import { ChatPane } from "./chat.js";
+import { downloadPath } from "./download.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
 import { Layout } from "./layout.js";
 import { agentsPanel, filesPanel, gitPanel, hasUnsavedFile, initPanels, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
-import { $, attempt, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
+import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
@@ -68,7 +69,10 @@ const types = {
   agents: { label: "子代理", single: true, create: sidePanel(agentsPanel) },
 };
 
+/** 默认布局：用户用“设为默认布局”存过的优先，否则是内置的（宽屏：会话 + 对话；窄屏：只有对话）。 */
 function defaultLayout() {
+  const saved = store("layout-default");
+  if (saved?.root && Array.isArray(saved.panes) && saved.panes.some((pane) => pane.type === "chat")) return saved;
   const chat = { id: "chat", type: "chat", opts: {} };
   if (narrow.matches) return { root: { pane: "chat" }, panes: [chat], active: "chat" };
   return {
@@ -137,11 +141,26 @@ function drawTopbar() {
       { icon: "copy", label: "分屏：当前会话", hint: "两处看同一会话，输入输出同步", onclick: () => { if (state.meta) addChat(state.meta.id); } },
       { icon: "terminal", label: "分屏：新终端", hint: "独立的 shell", onclick: () => layout.add("terminal", {}) },
       null,
-      { icon: "refresh", label: "恢复默认布局", onclick: resetLayout },
+      { icon: "check", label: "设为默认布局", hint: "记住现在的面板、方向和大小", onclick: saveDefaultLayout },
+      { icon: "refresh", label: "恢复默认布局", hint: store("layout-default") ? "回到你设的默认布局" : "", onclick: resetLayout },
+      ...(store("layout-default") ? [{ icon: "close", label: "清除自定义默认布局", hint: "之后恢复的是最初的布局", onclick: clearDefaultLayout }] : []),
     ])),
     iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "", "theme"),
     iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true), "", "help"),
     iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"));
+}
+
+/** 把现在的面板、方向和大小记为默认；对话面板不绑定具体会话，恢复时沿用当时正在看的那个。 */
+function saveDefaultLayout() {
+  layout.save();
+  const { root, panes, active } = store(layout.key);
+  store("layout-default", { root, active, panes: panes.map((pane) => (pane.type === "chat" ? { ...pane, opts: {} } : pane)) });
+  toast("已把当前布局设为默认，“恢复默认布局”会回到它");
+}
+
+function clearDefaultLayout() {
+  store("layout-default", null);
+  toast("已清除自定义的默认布局，“恢复默认布局”会回到最初的样子");
 }
 
 async function resetLayout() {
@@ -151,11 +170,15 @@ async function resetLayout() {
   for (const chat of chats()) await chat.open(state.meta?.id ?? "");
 }
 
-function toggleTheme() {
-  const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+function setTheme(theme) {
+  if (document.documentElement.dataset.theme === theme) return;
   document.documentElement.dataset.theme = store("theme", theme);
   for (const terminal of terminals()) terminal.setTheme();
   drawTopbar();
+}
+
+function toggleTheme() {
+  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 }
 
 // ---- 动作与快捷键 ---------------------------------------------------------------
@@ -296,8 +319,15 @@ function applyActive(sessionChanged) {
   refreshSessions();
 }
 
-/** 需要界面配合的命令：/remote 与 /ssh。 */
+/** 需要界面配合的命令：/remote、/ssh、/download、/config、/theme 与 /copy。 */
 async function runUi(chat, request) {
+  if (request.ui === "download") return downloadPath(chat.session, request.path);
+  if (request.ui === "config") return runAction("settings");
+  if (request.ui === "theme") {
+    const name = request.name === "深色" ? "dark" : request.name === "浅色" ? "light" : request.name;
+    return name ? setTheme(name) : toggleTheme();
+  }
+  if (request.ui === "copy") return copyText(request.text);
   if (request.ui === "ssh") {
     const pane = layout.ofType("terminal")[0] ?? layout.add("terminal", {});
     layout.focus(pane.id);

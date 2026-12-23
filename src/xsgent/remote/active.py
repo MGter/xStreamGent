@@ -78,6 +78,7 @@ def workspace_provider() -> SandboxProvider | None:
 def workspace_registry(
     root: Path,
     *,
+    command_timeout: float | None = None,
     confine_to_root: bool = True,
     provider: SandboxProvider | None = None,
     web_search: WebSearchConfig | None = None,
@@ -90,6 +91,14 @@ def workspace_registry(
         registry = build_remote_registry(workspace, confine_to_root=confine_to_root)
         register_web_search_tool(registry, web_search)
         return registry
+    if command_timeout is not None:
+        return build_default_registry(
+            root,
+            command_timeout=command_timeout,
+            confine_to_root=confine_to_root,
+            provider=provider,
+            web_search=web_search,
+        )
     return build_default_registry(
         root, confine_to_root=confine_to_root, provider=provider, web_search=web_search
     )

@@ -252,15 +252,18 @@ def test_todo_validation_and_render() -> None:
     assert render_todos(args.todos) == (
         "任务清单（1/3 已完成）：\n[x] 写测试\n[~] 实现 功能\n[ ] 更新文档"
     )
-    with pytest.raises(ValueError, match="in_progress"):
-        TodoWriteArgs.model_validate(
-            {
-                "todos": [
-                    {"content": "a", "status": "in_progress"},
-                    {"content": "b", "status": "in_progress"},
-                ]
-            }
-        )
+    # 并行推进多子代理波次时允许同时有多条 in_progress
+    parallel = TodoWriteArgs.model_validate(
+        {
+            "todos": [
+                {"content": "子任务 A", "status": "in_progress"},
+                {"content": "子任务 B", "status": "in_progress"},
+            ]
+        }
+    )
+    assert [t.status for t in parallel.todos] == ["in_progress", "in_progress"]
+    with pytest.raises(ValueError, match="空"):
+        TodoWriteArgs.model_validate({"todos": [{"content": "   ", "status": "pending"}]})
 
 
 def test_todos_persist_across_resume(tmp_path: Path) -> None:

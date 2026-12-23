@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from textual import events, on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.geometry import Offset
 from textual.screen import ModalScreen
 from textual.widgets import (
@@ -33,7 +35,22 @@ from textual.widgets.option_list import Option
 from xsgent import model_catalog, persona
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.session import Session, SessionError
-from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME, Settings, normalize_display_name
+from xsgent.app import providers as provider_service
+from xsgent.cli import EFFORT_LABELS
+from xsgent.config import (
+    API_DEFAULT_BASE_URLS,
+    API_KINDS,
+    API_LABELS,
+    DEFAULT_AGENT_NAME,
+    DEFAULT_API_KIND,
+    DEFAULT_PROVIDER_ID,
+    DEFAULT_USER_NAME,
+    ProviderConfig,
+    Settings,
+    normalize_base_url,
+    normalize_display_name,
+    normalize_reasoning_effort,
+)
 from xsgent.llm import ToolCall
 from xsgent.model_catalog import ModelListError, cache_age, model_choices
 from xsgent.tui.feature_settings import ExpertsEditor, HooksEditor, SkillsEditor
@@ -47,6 +64,7 @@ from xsgent.tui.keymap import (
     validate_key,
 )
 from xsgent.tui.preferences import edited_settings, save_settings
+from xsgent.tui.provider_settings import ProvidersEditor, format_provider_test
 from xsgent.tui.theme import THEMES
 from xsgent.tui.widgets import (
     SLASH_COMMAND_DESCRIPTIONS,
@@ -357,6 +375,9 @@ class SettingsScreen(ModalScreen[SettingsResult]):
     SettingsScreen TextArea { height: 8; }
     SettingsScreen .switch-row { height: auto; margin-top: 1; }
     SettingsScreen .switch-row Static { width: 1fr; padding: 1 0 0 1; }
+    SettingsScreen #default-test { width: auto; margin-top: 1; }
+    SettingsScreen .provider-default-buttons { height: 3; }
+    SettingsScreen #api, SettingsScreen #reasoning-effort { margin-bottom: 1; }
     """
     BINDINGS: ClassVar[list[BindingType]] = [
         ("escape", "dismiss", "取消"),
@@ -380,6 +401,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
         self.override = override
         self.keys = dict(keys or DEFAULT_KEYS)
         self.title_key = title
+        self._last_api = self.current.api if self.current.api in API_KINDS else DEFAULT_API_KIND
 
     @property
     def capturing_key(self) -> bool:
@@ -393,6 +415,12 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             with TabbedContent(id="settings-tabs"):
                 with TabPane("模型与网络", id="tab-model"), VerticalScroll():
                     yield from self._compose_model()
+                with TabPane("模型来源", id="tab-providers"), VerticalScroll():
+                    yield Static("", id="default-summary", classes="key-note")
+                    with Horizontal(classes="provider-default-buttons"):
+                        yield Button("测试默认来源", id="default-test", compact=True)
+                    yield Static("", id="default-test-result", classes="key-note")
+                    yield ProvidersEditor(self.current, id="providers-editor")
                 with TabPane("对话", id="tab-chat"), VerticalScroll():
                     yield from self._compose_chat()
                 with TabPane("身份", id="tab-identity"), VerticalScroll():
@@ -405,7 +433,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                         "在独立上下文里研究，只交回结论。",
                         classes="key-note",
                     )
-                    yield ExpertsEditor(id="experts-editor")
+                    yield ExpertsEditor(self.root, id="experts-editor")
                 with TabPane("Skills", id="tab-skills"), VerticalScroll():
                     yield SkillsEditor(self.root, id="skills-editor")
                 with TabPane("Hooks", id="tab-hooks"), VerticalScroll():
@@ -425,8 +453,30 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             yield Button("↻ 刷新列表", id="refresh-models", compact=True)
         yield Input(self.current.model, id="model")
         yield Static("", id="models-status", classes="models-status")
+        yield Static("默认来源接口形式 · 也显示在“模型来源”页的默认来源摘要里")
+        api_value = self.current.api if self.current.api in API_KINDS else DEFAULT_API_KIND
+        yield Select(
+            [(API_LABELS[kind], kind) for kind in API_KINDS],
+            value=api_value,
+            id="api",
+            allow_blank=False,
+        )
         yield Static("API Base URL · 请求会携带当前 API Key，请只填可信地址")
         yield Input(self.current.base_url, id="base-url")
+        yield Static("思考强度 · auto 表示不发送任何思考参数，由服务端决定")
+        effort_value = normalize_reasoning_effort(self.current.reasoning_effort) or "auto"
+        effort_keys: list[str] = [
+            "auto",
+            *model_catalog.model_reasoning_efforts(self.current, self.current.model),
+        ]
+        if effort_value not in effort_keys:
+            effort_keys.append(effort_value)
+        yield Select(
+            [(f"{key} · {EFFORT_LABELS.get(key, key)}", key) for key in effort_keys],
+            value=effort_value,
+            id="reasoning-effort",
+            allow_blank=False,
+        )
         yield Static("HTTP(S) 代理 · 留空使用系统代理")
         yield Input(self.current.proxy or "", placeholder="http://127.0.0.1:7890", id="proxy")
         yield Static("目标评估模型 · 留空跟随主模型")
@@ -439,6 +489,13 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             yield Static("下一问建议 · 每次回答后额外请求一次模型，给出 3-5 个可能的后续提问")
         yield Static(
             "建议显示在输入框上方：输入框为空时按 Tab 依次填入，或直接点击；会多消耗少量 Token。",
+            classes="key-note",
+        )
+        with Horizontal(classes="switch-row"):
+            yield Switch(self.current.animate_status, id="animate-status")
+            yield Static("活动状态栏动画 · 关闭后只显示静态符号（减少动态效果 / 无动画）")
+        yield Static(
+            "关闭动画不影响计时与 token；TERM=dumb 或终端编码不支持 Unicode 时也会退回静态符号。",
             classes="key-note",
         )
 
@@ -473,6 +530,49 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             self._set_models_status(
                 f"{len(model_choices(self.current, base_url))} 个可选模型（缓存）"
             )
+        self._refresh_default_summary()
+
+    def _refresh_default_summary(self) -> None:
+        """默认来源摘要：与“模型与网络”页的接口形式、Base URL 同一数据源。"""
+        with contextlib.suppress(Exception):
+            api_widget = self.query_one("#api", Select).value
+            api = (
+                api_widget
+                if isinstance(api_widget, str) and api_widget in API_KINDS
+                else DEFAULT_API_KIND
+            )
+            raw_url = self.query_one("#base-url", Input).value.strip()
+            url = raw_url or API_DEFAULT_BASE_URLS.get(api, "")
+            has_key = bool(self.current.api_key.get_secret_value())
+            key_state = "已配置（只写不读）" if has_key else "未配置"
+            self.query_one("#default-summary", Static).update(
+                Text(
+                    f"默认来源 default（顶层配置） · 接口 {API_LABELS.get(api, api)} · "
+                    f"地址 {url} · 密钥 {key_state}\n"
+                    "接口形式、地址与思考强度在“模型与网络”页修改，这里同步显示。",
+                    style="dim",
+                )
+            )
+
+    @on(Input.Changed, "#base-url")
+    def _base_url_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "base-url":
+            self._refresh_default_summary()
+
+    @on(Select.Changed, "#api")
+    def _api_changed(self, event: Select.Changed) -> None:
+        api = event.value if isinstance(event.value, str) and event.value in API_KINDS else None
+        if api is None:
+            return
+        base_input = self.query_one("#base-url", Input)
+        current_url = base_input.value.strip()
+        default_urls = set(API_DEFAULT_BASE_URLS.values())
+        old_default = API_DEFAULT_BASE_URLS.get(self._last_api)
+        # 空地址或仍是某个接口形式的默认地址时换成新接口形式的默认地址；用户手填的不覆盖
+        if not current_url or current_url == old_default or current_url.rstrip("/") in default_urls:
+            base_input.value = API_DEFAULT_BASE_URLS.get(api, "")
+        self._last_api = api
+        self._refresh_default_summary()
 
     def _fill_model_options(self, models: list[str]) -> None:
         current = self.query_one("#model", Input).value.strip()
@@ -567,6 +667,8 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                 self._set_models_status("请先填写有效的 API Base URL", error=True)
                 return
             self._load_models(base_url, self.query_one("#proxy", Input).value.strip())
+        elif event.button.id == "default-test":
+            self._start_default_test()
         elif event.button.id == "reset":
             self._reset_active_tab()
         elif event.button.id == "save":
@@ -575,26 +677,95 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             self.dismiss()
 
     def _reset_active_tab(self) -> None:
-        if self.query_one(TabbedContent).active == "tab-chat":
+        active = self.query_one(TabbedContent).active
+        if active == "tab-chat":
             self.query_one("#suggest-next", Switch).value = self.base.suggest_next
+            self.query_one("#animate-status", Switch).value = self.base.animate_status
             return
-        if self.query_one(TabbedContent).active == "tab-identity":
+        if active == "tab-identity":
             # 只重置名字；人设文本不自动清空，避免误删
             self.query_one("#user-name", Input).value = DEFAULT_USER_NAME
             self.query_one("#agent-name", Input).value = DEFAULT_AGENT_NAME
             return
-        if self.query_one(TabbedContent).active == "tab-keys":
+        if active == "tab-keys":
             for button in self.query(KeyButton):
                 button.set_key(DEFAULT_KEYS[button.action_id])
+            return
+        if active == "tab-providers":
+            self.query_one(ProvidersEditor).reset(self.base)
+            self.query_one("#default-test-result", Static).update("")
             return
         self.query_one("#model", Input).value = self.base.model
         self.query_one("#base-url", Input).value = self.base.base_url
         self.query_one("#proxy", Input).value = self.base.proxy or ""
         self.query_one("#judge-model", Input).value = self.base.judge_model or ""
+        api_value = self.base.api if self.base.api in API_KINDS else DEFAULT_API_KIND
+        with self.query_one("#api", Select).prevent(Select.Changed):
+            self.query_one("#api", Select).value = api_value
+        self._last_api = api_value
+        effort_value = normalize_reasoning_effort(self.base.reasoning_effort) or "auto"
+        with self.query_one("#reasoning-effort", Select).prevent(Select.Changed):
+            self.query_one("#reasoning-effort", Select).value = effort_value
+        self._refresh_default_summary()
+
+    def _start_default_test(self) -> None:
+        api_widget = self.query_one("#api", Select).value
+        api = (
+            api_widget
+            if isinstance(api_widget, str) and api_widget in API_KINDS
+            else DEFAULT_API_KIND
+        )
+        raw_url = self.query_one("#base-url", Input).value.strip() or API_DEFAULT_BASE_URLS.get(
+            api, ""
+        )
+        try:
+            base_url = normalize_base_url(raw_url, "默认来源地址")
+        except ValueError as exc:
+            self.notify(str(exc), severity="error")
+            return
+        has_key = bool(self.current.api_key.get_secret_value())
+        provider = ProviderConfig(
+            id=DEFAULT_PROVIDER_ID,
+            name="默认",
+            api=api,
+            base_url=base_url,
+            api_key=self.current.api_key if has_key else None,
+            source="config",
+        )
+        self._run_default_test(provider)
+
+    @work(exclusive=True, group="default-test")
+    async def _run_default_test(self, provider: ProviderConfig) -> None:
+        button = self.query_one("#default-test", Button)
+        result_widget = self.query_one("#default-test-result", Static)
+        button.disabled = True
+        button.label = "测试中…"
+        result_widget.update(Text("正在测试默认来源…", style="dim"))
+        try:
+            result = await provider_service.test_provider(self.current, provider, model=None)
+            result_widget.update(format_provider_test(result))
+        except Exception as exc:  # 测试失败显示原因，不崩页面
+            result_widget.update(Text(f"✗ 测试失败：{exc}", style="#f85149"))
+        finally:
+            with contextlib.suppress(NoMatches):
+                button.disabled = False
+                button.label = "测试默认来源"
 
     def action_save(self) -> None:
         keys = {button.action_id: button.key for button in self.query(KeyButton)}
         try:
+            api_widget = self.query_one("#api", Select).value
+            api = (
+                api_widget
+                if isinstance(api_widget, str) and api_widget in API_KINDS
+                else DEFAULT_API_KIND
+            )
+            effort_widget = self.query_one("#reasoning-effort", Select).value
+            effort = normalize_reasoning_effort(
+                effort_widget if isinstance(effort_widget, str) else "auto"
+            )
+            forms = self.query_one(ProvidersEditor).collect()
+            managed = provider_service.parse_providers(forms, self.base.providers)
             settings = edited_settings(
                 self.base,
                 self.query_one("#model", Input).value,
@@ -610,22 +781,26 @@ class SettingsScreen(ModalScreen[SettingsResult]):
             )
             settings = settings.model_copy(
                 update={
+                    "api": api,
+                    "reasoning_effort": effort,
                     "user_name": user_name,
                     "agent_name": agent_name,
                     "suggest_next": self.query_one("#suggest-next", Switch).value,
+                    "animate_status": self.query_one("#animate-status", Switch).value,
                 }
             )
             self.query_one(ExpertsEditor).save()
             self.query_one(SkillsEditor).save()
             self.query_one(HooksEditor).save()
             save_keymap(keys)
-            save_settings(self.base, settings)
             if (user_name, agent_name) != (self.current.user_name, self.current.agent_name):
                 persona.save_identity(user_name=user_name, agent_name=agent_name)
             persona.write_text(persona.soul_path(), self.query_one("#soul", TextArea).text)
             persona.write_text(
                 persona.user_profile_path(), self.query_one("#user-md", TextArea).text
             )
+            settings = provider_service.apply_providers(settings, managed)
+            save_settings(self.base, settings)
         except (ValueError, OSError) as exc:
             self.notify(str(exc), severity="error")
             return

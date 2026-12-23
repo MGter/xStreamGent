@@ -667,3 +667,64 @@ def test_slash_completion_includes_compact() -> None:
     """斜杠补全候选包含 /compact。"""
     assert cli._slash_candidates("/comp") == ["/compact"]
     assert cli._slash_candidates("/compact ") == []
+
+
+def test_needs_auto_compaction_prefers_observed_prompt_tokens() -> None:
+    """有服务端真实 prompt_tokens 时优先按真实值+增量判断，避免启发式高估误触发。"""
+    session = Session(id="obs", created_at="2026-12-21T00:00:00+08:00", cwd="/tmp")
+    # 启发式估算 > 1000（超过 1000 * 0.8 = 800），但真实观测值仅 600 + 增量 50 < 800
+    session.append_message(_msg("user", "中" * 900))
+    session.append_message(_msg("assistant", "ok"))
+    assert needs_auto_compaction(session, "sys", 1000) is True
+    assert (
+        needs_auto_compaction(session, "sys", 1000, observed_prompt_tokens=600, delta_tokens=50)
+        is False
+    )
+    assert (
+        needs_auto_compaction(session, "sys", 1000, observed_prompt_tokens=760, delta_tokens=50)
+        is True
+    )
+
+
+def test_effective_keep_tokens_scales_proportionally_when_unspecified() -> None:
+    """未显式传 keep_tokens 时按上下文预算 15% 保留，并对超大窗口封顶。"""
+    from xsgent.agent.compaction import effective_keep_tokens
+
+    assert effective_keep_tokens(128_000, None) == int(128_000 * 0.15)
+    assert effective_keep_tokens(200_000, None) == 30_000
+    assert effective_keep_tokens(1_000_000, None) == 80_000
+    assert effective_keep_tokens(128_000, 10_000) == 10_000
+
+
+async def test_agent_uses_observed_usage_to_avoid_premature_compaction(tmp_path: Path) -> None:
+    """上一轮真实 prompt_tokens 远低于 80% 时，即便启发式高估也不应误触发自动压缩。"""
+    from xsgent.llm import ToolCall
+
+    (tmp_path / "doc.txt").write_text("中" * 500, encoding="utf-8")
+    session = Session(id="real-usage", created_at="2026-12-21T00:00:00+08:00", cwd=str(tmp_path))
+    read_call = ToolCall(id="c1", name="read_file", arguments='{"path": "doc.txt"}')
+    fake = AgentScriptedLLM(
+        [
+            [
+                TurnComplete(
+                    AssistantTurn(content="", tool_calls=[read_call]),
+                    usage=TokenUsage(prompt_tokens=200, completion_tokens=10, total_tokens=210),
+                )
+            ],
+            _basic_turn(
+                "读完了",
+                usage=TokenUsage(prompt_tokens=400, completion_tokens=10, total_tokens=410),
+            ),
+        ]
+    )
+    agent = Agent(
+        llm=cast(LLM, fake),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(session, []),
+        # 80% 阈值 = 800；系统提示词+消息启发式估算 > 1500，但真实仅 200+500 < 800
+        max_context_tokens=1000,
+    )
+    # 先跳过首轮（仅 1 条 user 消息不压缩）；第二轮基于首轮真实 prompt=200 + 增量估算约 550 < 800
+    answer = await agent.run(session, "读一下 doc.txt")
+    assert answer == "读完了"
+    assert fake.summary_calls == 0

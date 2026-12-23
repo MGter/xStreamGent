@@ -166,8 +166,11 @@
 - [x] 后台命令：`run_command(background=true)` + `command_output` / `command_kill`，`/jobs` 查看
 - [x] C/C++：`lsp_hover`（宏展开）、`lsp_rename`（预览 / 应用）
 - [x] 音视频：内置插件 `media`（`media_probe` / `media_frames`），`calculate` 的时间戳/timebase 换算，ffmpeg skill
-- [x] 专家子代理（`av-expert` / `cpp-expert` / `explorer` / `reviewer` / `verifier`，可自定义）、
-  skills（`/<skill 名>` 直接调用）、hooks；TUI 设置页「专家」「Skills」「Hooks」分页
+- [x] 专家子代理（`av-expert` / `cpp-expert` / `cpp-debugger` / `explorer` / `reviewer` / `verifier`，
+  可自定义）、skills（`/<skill 名>` 直接调用）、hooks；TUI 设置页「专家」「Skills」「Hooks」分页。
+  专家的默认 skill 在设置页里点选，候选包含本机其他 agent 的 skill（`~/.agents/skills`、
+  `~/.claude/skills`、`~/.codex/skills` 及 `~/.xsgent/skills.json` 的 `extra_dirs`），
+  见 [决策 0028](docs/decisions/0028-global-name-and-expert-skill-picker.md)
 - [x] `/swarm [-n 4] <目标>` 蜂群：共享任务板 + 常驻 worker 领取任务（空闲零 token、@ 唤醒、
   失败自动释放重领）+ verifier 验收 + worktree 隔离与合并
 - [x] 项目还没有 `AGENTS.md` 时，系统提示词要求顶层代理在动手做第一个改代码的任务前先探索仓库、
@@ -408,6 +411,14 @@ xsgent web --no-open --host 127.0.0.1 --host 192.168.1.10   # 同时监听本机
 和 TUI 共用会话文件、设置与键位。回合在服务端运行，关掉网页不会中断；重新打开会恢复完整画面和待处理的审批。
 手机宽度下一次显示一个面板。网页还可以直接编辑、上传、下载文件（远程工作区只能查看和下载，下载上限 32 MB）。
 
+- **下载**：目录面板每一行悬停出现下载按钮（目录打成 zip，不含 `.git` 与软链接，上限 20 000 个文件 / 2 GiB）；
+  对话里提到的工作区文件（行内代码、相对链接）和读写文件的工具行后面也有；代码块可以存成文件，
+  整条回答可以存成 Markdown。`/download [序号|路径]` 三端通用：网页走浏览器，TUI 与行模式走 ZMODEM 的
+  `sz`（终端不支持时 20 秒内自动取消，不会卡住）。
+- **终端面板**：一个面板只连一处——顶栏切换“本机 / SSH”，SSH 先选主机再连接；要同时用两边就开两个面板。
+  支持查找（Ctrl+Shift+F）、网址可点、重新打开。
+- **布局**：“分屏与布局”菜单里的“设为默认布局”把当前面板的排布、方向和大小记为默认，“恢复默认布局”回到它。
+
 在终端里启动时打印带令牌的地址（作为服务运行时不打印令牌，免得进日志），首次登录后换成 Cookie；令牌保存在 `~/.xsgent/web-token`，删除该文件并重启即可让所有设备重新登录。
 **能登录网页就等于能在这台机器上执行命令**，默认只监听本机。监听其他地址时请用可信网络，或加
 `--tls-cert` / `--tls-key` 启用 HTTPS。不要让 TUI 和网页同时在同一个会话里跑回合。
@@ -554,7 +565,8 @@ no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access
 - 聊天双方名称默认助手 `xSgent`、用户 `user`。可通过配置文件 `agent_name` / `user_name`、
   环境变量 `XSGENT_AGENT_NAME` / `XSGENT_USER_NAME` 或 CLI 选项
   `--agent-name` / `--user-name` 设置；`xsgent chat` 里用 `/name` 查看，
-  `/name user <名字>`、`/name agent <名字>` 修改（只改当前会话，不影响全局）。
+  `/name user <名字>`、`/name agent <名字>` 修改（作用于当前会话并保存为全局默认；
+  其他已有会话不变，`--user-name` / `--agent-name` 只管当次会话）。
 - 全局身份设定：TUI 设置页（`Alt+P`）的「身份」分页可修改用户名/助手名，保存到
   `~/.xsgent/identity.json`（优先级：环境变量 > identity.json > config.toml），新会话默认采用，
   并同步到当前会话；设了名字后欢迎卡片会显示「你好，<名字>」。同页还能编辑
@@ -767,6 +779,29 @@ headers = { "X-Client" = "xsgent" }
 `[project.entry-points."xsgent.plugins"] <名字> = "pkg.module:PluginClass"`，安装后在配置里
 `[plugins.<名字>]` 启用；插件契约见 `src/xsgent/extensions/api.py`。`/plugins` 查看插件状态。
 
+模型来源可以有多个：顶层的 `base_url` + `api_key` 是默认来源，其余写成 `[providers.<id>]`
+（或在 TUI / Web 设置的“模型来源”里添加，保存在 `~/.xsgent/providers.json`，仅本人可读）。
+其他来源的模型全名是 `<来源 id>/<模型 id>`，`/model` 把所有来源的模型一起列出。
+
+```toml
+api = "openai-chat"            # 默认来源的接口形式：openai-chat / openai-responses / anthropic / gemini
+reasoning_effort = "high"      # 思考强度：off / minimal / low / medium / high / xhigh / max；不写即 auto
+
+[providers.claude]
+api = "anthropic"              # 地址省略时用该形式的官方地址
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-sonnet-4-5"] # 省略则用接口返回的全部模型
+
+[providers.relay]
+name = "公司网关"
+base_url = "https://gateway.example/v1"
+api_key = "sk-..."
+```
+
+`/providers` 查看来源，`/providers test [id]` 测试连通（列模型，再用它的接口形式真正说一句话）；
+`/effort [档位|auto|default]` 查看或设置当前会话的思考强度。设计见
+[docs/designs/0009-interaction-and-model-sources.md](docs/designs/0009-interaction-and-model-sources.md)。
+
 `[[model_picker]]` 只从配置文件读取；`/model` 会列出带序号、标签和说明的选项，
 可用 `/model <序号>`、`/model <标签>` 或 `/model <模型名>` 切换（`/model default` 清除）。
 启动横幅与 TUI 状态栏会用「标签（模型 id）」展示当前模型。
@@ -786,6 +821,10 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
   启用状态行的 TTY 下，每次输入前常驻一行暗色提示（模型、权限、累计用量及
   `/model`、`/permission`、`/help` 快捷键），`run` 与 `--no-status` / 非 TTY 不打印提示行。
   TUI 顶部状态栏常驻版本、标题、模型、权限、沙箱与用量，空闲时 `#hint` 显示快捷键。
+- 多行输入：TUI 里 Ctrl+J 换行，或行尾写一个 `\` 再按 Enter（这两种所有终端都能用）；终端能区分时
+  Shift+Enter、Alt+Enter 也可以（kitty 键盘协议、xterm 的 modifyOtherKeys；Xshell、SecureCRT、PuTTY
+  里这两个键和回车没有区别）。行模式同样支持行尾 `\` 续行。网页里 Shift+Enter、Alt+Enter、Ctrl+J 换行，
+  手机上回车就是换行、用发送按钮提交。
 - `xsgent run "问题"`：单次任务，同样会创建会话，结束时打印会话 id。
 - 输出排版：用户问题以 `user ›` 回显，模型正文前有 `● xSgent`（名称可配置），工具调用/结果缩进显示
   为 `▸ 工具调用` / `↳ 工具结果`，用量是暗色脚注；非终端环境自动退化为纯文本标签。

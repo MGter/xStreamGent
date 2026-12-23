@@ -8,7 +8,7 @@ import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
 import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
-from collections.abc import Callable, Sequence  # 回调函数与提示词片段的类型标注
+from collections.abc import Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
 from pathlib import Path  # 工作区根目录
 from typing import TYPE_CHECKING, Any
@@ -27,7 +27,11 @@ from xsgent.agent.compaction import (  # 上下文自动压缩
     compact_session,
     needs_auto_compaction,
 )
-from xsgent.agent.context import build_request_messages  # 上下文预算裁剪
+from xsgent.agent.context import (  # 上下文预算裁剪与 Token 估算
+    build_request_messages,
+    estimate_messages_tokens,
+    estimate_tokens,
+)
 from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、钩子契约
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     DEFAULT_GOAL_MAX_ROUNDS,
@@ -51,7 +55,7 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
 from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
-from xsgent.agent.stats import stats_for  # /stats 效率统计
+from xsgent.agent.stats import prompt_sections, stats_for  # /stats 效率统计
 from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
 from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
     SUBAGENT_SYSTEM_NOTE,
@@ -59,6 +63,18 @@ from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池�
     SubagentArgs,
     SubagentManager,
     subagent_tool_schema,
+)
+from xsgent.agent.telemetry import (  # 设计 0010 遥测模型
+    ReasonCode,
+    ToolExecMeta,
+    ToolStatus,
+    TurnAccumulator,
+    TurnStatus,
+    classify_tool_error_text,
+    ms_since,
+    new_batch_id,
+    new_turn_id,
+    usage_to_dict,
 )
 from xsgent.agent.todo import (  # 会话级任务清单
     TODO_TOOL_NAME,
@@ -73,13 +89,13 @@ from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参�
     truncate_output,
 )
 from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与子代理限制
-    DEFAULT_COMPACT_KEEP_TOKENS,
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_MAX_PARALLEL_TOOLS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
     DEFAULT_MAX_TURNS,
     DEFAULT_STRUCTURED_MAX_ATTEMPTS,
+    DEFAULT_SUBAGENT_INHERIT_MCP,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
 )
 from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
@@ -100,7 +116,7 @@ from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
     project_instructions_note,
 )
 from xsgent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
-from xsgent.status import StatusPhase  # 任务活动阶段（展示派生状态）
+from xsgent.status import StatusActivity, StatusPhase, activity_for_tool  # 任务活动
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
@@ -121,6 +137,14 @@ OnUsage = Callable[[TokenUsage, TokenUsage], None]
 OnNotice = Callable[[str], None]
 # 状态回调：阶段变化或工具切换时通知展示层（detail 目前只放工具名）
 OnStatus = Callable[[StatusPhase, str], None]
+# 活动回调：细分活动种类 + 详情（文件名/关键词/命令开头等）
+OnActivity = Callable[[StatusActivity, str], None]
+# 本步开始回调：估算上行 token 与“是否估算值”标志
+OnStepStart = Callable[[int, bool], None]
+# 本步流式更新回调：已收到的下行 token 估算与“是否估算值”标志
+OnStepUpdate = Callable[[int, bool], None]
+# 本步用量回调：本次真实用量 + 本步耗时（秒），与 StepUsageRenderer.step_usage 一致
+OnStepUsage = Callable[[TokenUsage, float], None]
 
 
 def _ignore_text(text: str) -> None:
@@ -151,37 +175,116 @@ def _ignore_status(phase: StatusPhase, detail: str) -> None:
     """默认的状态回调：什么都不做。"""
 
 
+def _ignore_activity(activity: StatusActivity, detail: str) -> None:
+    """默认的活动回调：什么都不做。"""
+
+
+def _ignore_step_start(tokens_up: int, estimated: bool) -> None:
+    """默认的本步开始回调：什么都不做。"""
+
+
+def _ignore_step_update(tokens_down: int, estimated: bool) -> None:
+    """默认的本步流式更新回调：什么都不做。"""
+
+
+def _ignore_step_usage(usage: TokenUsage, elapsed: float) -> None:
+    """默认的本步用量回调：什么都不做。"""
+
+
+def _bind_activity(renderer: Any) -> OnActivity | None:
+    """取渲染器的 activity(activity, detail)；没有则返回 None。"""
+    method = getattr(renderer, "activity", None)
+    if not callable(method):
+        return None
+
+    def call(activity: StatusActivity, detail: str) -> None:
+        method(activity, detail)
+
+    return call
+
+
+def _bind_step_start(renderer: Any) -> OnStepStart | None:
+    """把渲染器的 step_start(tokens_up, *, estimated=...) 适配成位置参数回调。"""
+    method = getattr(renderer, "step_start", None)
+    if not callable(method):
+        return None
+
+    def call(tokens_up: int, estimated: bool) -> None:
+        method(tokens_up, estimated=estimated)
+
+    return call
+
+
+def _bind_step_update(renderer: Any) -> OnStepUpdate | None:
+    """把渲染器的 step_update(tokens_down, *, estimated=...) 适配成位置参数回调。"""
+    method = getattr(renderer, "step_update", None)
+    if not callable(method):
+        return None
+
+    def call(tokens_down: int, estimated: bool) -> None:
+        method(tokens_down, estimated=estimated)
+
+    return call
+
+
+def _bind_step_usage(renderer: Any) -> OnStepUsage | None:
+    """取渲染器的 step_usage(usage, elapsed)；签名与 StepUsageRenderer 一致。"""
+    method = getattr(renderer, "step_usage", None)
+    if not callable(method):
+        return None
+
+    def call(usage: TokenUsage, elapsed: float) -> None:
+        method(usage, elapsed)
+
+    return call
+
+
 # 子代理完成事件里保存的最终回答摘要最多多少字符（只用于审计，不进入父上下文）
 MAX_SUBAGENT_SUMMARY_CHARS = 200
 
 
 class ModelPool:
-    """委派树内按模型名复用 LLM 客户端；默认模型直接复用根会话的客户端。
+    """委派树内按 (模型名, 思考强度) 复用 LLM 客户端；默认组合直接复用根会话客户端。
 
-    只有通过工厂创建的额外模型客户端归池管理，`aclose()` 时统一关闭；
+    只有通过工厂创建的额外客户端归池管理，`aclose()` 时统一关闭；
     根会话自己的客户端仍由创建者（CLI 回合函数）关闭。
     """
 
     def __init__(
         self,
-        factory: Callable[[str], LLM],
+        factory: Callable[[str], LLM] | None = None,
         *,
         default_model: str | None,
         default_llm: LLM,
+        default_effort: str | None = None,
+        effort_factory: Callable[[str, str | None], LLM] | None = None,
     ) -> None:
         self._factory = factory
+        self._effort_factory = effort_factory
         self._default_model = default_model
+        self._default_effort = default_effort
         self._default_llm = default_llm
-        self._clients: dict[str, LLM] = {}
+        self._clients: dict[tuple[str, str | None], LLM] = {}
 
-    def client_for(self, model: str | None) -> LLM:
-        """取某个模型的客户端：默认模型复用主客户端，其余按需创建并缓存。"""
-        if model is None or model == self._default_model:
+    def client_for(self, model: str | None, *, reasoning_effort: str | None = None) -> LLM:
+        """取某个 (模型, 思考强度) 的客户端：与根会话一致则复用主客户端，其余按需创建并缓存。"""
+        target_model = model if model is not None else self._default_model
+        if target_model is None or (
+            target_model == self._default_model and reasoning_effort == self._default_effort
+        ):
             return self._default_llm
-        client = self._clients.get(model)
+        key = (target_model, reasoning_effort)
+        client = self._clients.get(key)
         if client is None:
-            client = self._factory(model)
-            self._clients[model] = client
+            if self._effort_factory is not None:
+                client = self._effort_factory(target_model, reasoning_effort)
+            elif self._factory is not None:
+                if target_model == self._default_model:
+                    return self._default_llm
+                client = self._factory(target_model)
+            else:
+                raise RuntimeError("没有配置模型客户端工厂")
+            self._clients[key] = client
         return client
 
     async def aclose(self) -> None:
@@ -198,6 +301,10 @@ class AgentError(RuntimeError):
 
 # Stop 钩子最多让同一回合续跑几次（防止钩子与模型互相打转）
 MAX_STOP_HOOK_ROUNDS = 3
+# 子代理未产生任何文件改动时允许连续自动压缩的上限（防止压缩死亡循环空转）
+MAX_SUBAGENT_STALL_COMPACTIONS = 3
+# 识别旧接口里混入 extra_prompt_notes 的 MCP 服务器说明段落
+_MCP_NOTE_HEADER = re.compile(r"^MCP server `([^`]+)`")
 # 卡死循环时补给模型的工具结果前缀（用于识别并停止回合）
 _STUCK_PREFIX = "错误：[repeat-stop] "
 # 同一 (工具, 参数) 连续出现第几次时提醒模型换思路 / 直接停止回合
@@ -233,6 +340,14 @@ class RepeatGuard:
             f"\n\n[xsgent] 注意：你已连续 {count} 次用完全相同的参数调用 {call.name}，"
             "结果不会改变。换一种方法，或停下来向用户说明遇到的问题。"
         )
+
+
+def _approval_reason_code(outcome: ApprovalOutcome) -> ReasonCode:
+    if outcome is ApprovalOutcome.REJECTED:
+        return ReasonCode.APPROVAL_REJECTED
+    if outcome is ApprovalOutcome.CANCELLED:
+        return ReasonCode.APPROVAL_CANCELLED
+    return ReasonCode.APPROVAL_UNAVAILABLE
 
 
 def approval_denied_message(tool_name: str, outcome: ApprovalOutcome) -> str:
@@ -426,23 +541,32 @@ class Agent:
         registry: ToolRegistry,  # 工具注册表
         approval_service: ApprovalService,  # 审批服务（按会话策略分发）
         max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
-        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算 Token）
-        compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS,  # 压缩后保留的最近原文量
+        subagent_max_turns: int | None = None,  # 一次性子代理单回合上限（None 继承 max_turns）
+        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算/真实 Token）
+        compact_keep_tokens: int | None = None,  # 压缩后保留原文量；None 按上下文预算比例计算
         auto_compact: bool = True,  # 接近预算时是否自动压缩历史
+        compact_llm: LLM | None = None,  # 上下文压缩用的模型客户端（默认同主循环）
+        context_budget_for: Callable[[str | None], int] | None = None,  # 按模型名查上下文预算
         judge_llm: LLM | None = None,  # /goal 评估器用的模型客户端（默认同主循环）
         goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS,  # 单个目标最多自动推进轮数
         max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH,  # 子代理最大嵌套深度
         max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS,  # 同时活跃子代理上限
         subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,  # 单次子代理超时
+        subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP,  # 子代理默认是否继承外部 MCP
         max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
         output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
         structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
         subagent_manager: SubagentManager | None = None,  # 树内共享的容量池（子代理继承）
         agent_label: str = "main",  # 审批等事件里的执行者来源标签
         model: str | None = None,  # 当前执行者使用的模型名（用于子代理继承/切换）
-        llm_factory: Callable[[str], LLM] | None = None,  # 按模型名创建客户端的工厂
+        reasoning_effort: str | None = None,  # 当前执行者生效的思考强度（子代理可继承/覆盖）
+        llm_factory: Callable[[str], LLM] | None = None,  # 按模型名创建客户端的工厂（向后兼容）
+        llm_effort_factory: Callable[[str, str | None], LLM] | None = None,  # 按 (模型, 强度) 创建
+        effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]]
+        | None = None,  # 按模型目录校验思考强度并在不支持时回退
         model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
-        extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/MCP）追加的系统提示词片段
+        extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/skill）追加的系统提示词片段
+        mcp_prompt_notes: Mapping[str, str] | None = None,  # MCP 服务器说明（按服务器名索引）
         take_interjections: Callable[[], list[str]] | None = None,  # 回合中用户插话（H6）
         checkpoints: bool = False,  # 每个用户回合开始前给工作区打 git 检查点（H9）
         features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
@@ -455,15 +579,22 @@ class Agent:
         on_usage: OnUsage = _ignore_usage,  # Token 用量回调
         on_notice: OnNotice = _ignore_notice,  # 提示信息回调
         on_status: OnStatus = _ignore_status,  # 阶段/工具状态回调
+        on_activity: OnActivity | None = None,  # 细分活动回调（工具/阶段切换）
+        on_step_start: OnStepStart | None = None,  # 模型请求前：估算上行 token 与是否估算
+        on_step_update: OnStepUpdate | None = None,  # 流式期间：估算下行 token 与是否估算
+        on_step_usage: OnStepUsage | None = None,  # 模型调用结束：真实用量与本步耗时
     ) -> None:
         # 开头的 * 表示后面的参数都必须按名字传（如 Agent(llm=..., registry=...)）
         self._llm = llm
         self._registry = registry
         self._approval = approval_service
         self._max_turns = max_turns
+        self._subagent_max_turns = subagent_max_turns
         self._max_context_tokens = max_context_tokens
         self._compact_keep_tokens = compact_keep_tokens
         self._auto_compact = auto_compact
+        self._compact_llm = compact_llm if compact_llm is not None else llm
+        self._context_budget_for = context_budget_for
         self._judge_llm = judge_llm if judge_llm is not None else llm
         self._instruction_cleaning = instruction_cleaning
         self._cleaning_llm = cleaning_llm if cleaning_llm is not None else llm
@@ -479,8 +610,11 @@ class Agent:
                 timeout_seconds=subagent_timeout_seconds,
             )
         )
+        self._subagent_inherit_mcp = subagent_inherit_mcp
         self._agent_label = agent_label
         self._model = model
+        self._reasoning_effort = reasoning_effort
+        self._effort_resolver = effort_resolver
         if max_parallel_tools < 1:
             raise ValueError("max_parallel_tools 必须是正整数")
         if structured_max_attempts < 1:
@@ -489,6 +623,9 @@ class Agent:
         self._output_schema = dict(output_schema) if output_schema is not None else None
         self._structured_max_attempts = structured_max_attempts
         self._extra_prompt_notes = tuple(extra_prompt_notes)
+        self._mcp_prompt_notes: dict[str, str] = (
+            dict(mcp_prompt_notes) if mcp_prompt_notes is not None else {}
+        )
         self._take_interjections = take_interjections
         self._checkpoints = checkpoints
         self._features = features if features is not None else AgentFeatures()
@@ -498,8 +635,14 @@ class Agent:
         if model_pool is not None:
             self._model_pool: ModelPool | None = model_pool
             self._owns_model_pool = False
-        elif llm_factory is not None:
-            self._model_pool = ModelPool(llm_factory, default_model=model, default_llm=llm)
+        elif llm_effort_factory is not None or llm_factory is not None:
+            self._model_pool = ModelPool(
+                llm_factory,
+                default_model=model,
+                default_llm=llm,
+                default_effort=reasoning_effort,
+                effort_factory=llm_effort_factory,
+            )
             self._owns_model_pool = True
         else:
             self._model_pool = None
@@ -512,7 +655,33 @@ class Agent:
         self._on_notice = on_notice
         self._on_status = on_status
         self._last_status: tuple[StatusPhase, str] | None = None
+        self._last_activity: tuple[StatusActivity, str] | None = None
+        # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
+        # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
+        renderer_host = getattr(on_status, "__self__", None)
+        bound_activity = _bind_activity(renderer_host) if renderer_host is not None else None
+        bound_start = _bind_step_start(renderer_host) if renderer_host is not None else None
+        bound_update = _bind_step_update(renderer_host) if renderer_host is not None else None
+        bound_usage = _bind_step_usage(renderer_host) if renderer_host is not None else None
+        self._on_activity: OnActivity = (
+            on_activity if on_activity is not None else (bound_activity or _ignore_activity)
+        )
+        self._on_step_start: OnStepStart = (
+            on_step_start if on_step_start is not None else (bound_start or _ignore_step_start)
+        )
+        self._on_step_update: OnStepUpdate = (
+            on_step_update if on_step_update is not None else (bound_update or _ignore_step_update)
+        )
+        self._on_step_usage: OnStepUsage = (
+            on_step_usage if on_step_usage is not None else (bound_usage or _ignore_step_usage)
+        )
         self._environment_note: str | None = None  # 首次回合时采集一次并缓存
+        # 设计 0010 遥测状态（仅内存，单回合结束后落盘 turn/completed）
+        self._turn_seq = 0
+        self._active_turn: TurnAccumulator | None = None
+        self._current_step = 0
+        self._last_context_sig: tuple[str, str] | None = None
+        self._last_turn_summary: dict[str, Any] | None = None
 
     def _emit_status(self, phase: StatusPhase, detail: str = "") -> None:
         """发状态事件；相邻重复的（阶段, detail）不重复通知。"""
@@ -520,7 +689,84 @@ class Agent:
         if self._last_status == key:
             return
         self._last_status = key
+        # 旧阶段事件会把状态内核的活动清回 IDLE，之后同一活动必须重新通知
+        self._last_activity = None
         self._on_status(phase, detail)
+
+    def _emit_activity(self, activity: StatusActivity, detail: str = "") -> None:
+        """发细分活动事件；相邻重复的（活动, detail）不重复通知。"""
+        key = (activity, detail)
+        if self._last_activity == key:
+            return
+        self._last_activity = key
+        self._on_activity(activity, detail)
+
+    def _emit_tool_activity(self, call: ToolCall) -> None:
+        """按工具名与参数发出细分活动（阅读/搜索/修改/执行/验证/委派等）。"""
+        activity, detail = activity_for_tool(call.name, call.arguments, root=self._registry.root)
+        self._emit_activity(activity, detail)
+
+    def _allowed_mcp_servers(
+        self,
+        spec: ExpertSpec | None,
+        requested: Sequence[str] | None = None,
+    ) -> set[str] | None:
+        """决定子代理/蜂群成员可访问的 MCP 服务器集合；None 表示全部继承，空集表示不传 MCP。"""
+        if requested is not None:
+            return set(requested)
+        if spec is not None and spec.mcp_servers:
+            return set(spec.mcp_servers)
+        if self._subagent_inherit_mcp:
+            return None
+        return set()
+
+    def _filter_child_registry(
+        self,
+        base_registry: ToolRegistry,
+        *,
+        spec: ExpertSpec | None,
+        allowed_mcp: set[str] | None,
+    ) -> ToolRegistry:
+        """按专家只读范围与 MCP 白名单裁剪子代理的工具注册表。"""
+        read_only_only = spec is not None and spec.tools == "read_only"
+        has_mcp_tools = any(tool.source.startswith("mcp:") for tool in base_registry.list_tools())
+        if not read_only_only and (allowed_mcp is None or not has_mcp_tools):
+            return base_registry
+
+        def include(tool: Any) -> bool:
+            if read_only_only and not tool.read_only:
+                return False
+            if allowed_mcp is not None and tool.source.startswith("mcp:"):
+                return tool.source.removeprefix("mcp:") in allowed_mcp
+            return True
+
+        return base_registry.fork(include=include)
+
+    def _filter_child_notes(
+        self, allowed_mcp: set[str] | None
+    ) -> tuple[list[str], dict[str, str]]:
+        """过滤子代理的额外提示词与 MCP 说明，避免未暴露工具的 MCP 说明白白占上下文。"""
+        if allowed_mcp is None:
+            return list(self._extra_prompt_notes), dict(self._mcp_prompt_notes)
+        notes: list[str] = []
+        for note in self._extra_prompt_notes:
+            match = _MCP_NOTE_HEADER.match(note.lstrip())
+            if match and match.group(1) not in allowed_mcp:
+                continue
+            notes.append(note)
+        mcp_notes = {
+            server: text for server, text in self._mcp_prompt_notes.items() if server in allowed_mcp
+        }
+        return notes, mcp_notes
+
+    def _effective_prompt_notes(self, extra: Sequence[str] = ()) -> tuple[str, ...]:
+        """拼合插件说明、MCP 服务器说明与附加片段。"""
+        return (*self._extra_prompt_notes, *self._mcp_prompt_notes.values(), *extra)
+
+    def _context_budget_for_model(self, model: str | None) -> int:
+        if self._context_budget_for is not None:
+            return self._context_budget_for(model)
+        return self._max_context_tokens
 
     async def aclose(self) -> None:
         """关闭本 Agent 拥有的额外模型客户端（根会话创建的才会被关闭）。"""
@@ -545,43 +791,78 @@ class Agent:
             label = f"swarm-{name}"
             child = create_child_session(session, label=label)
             model = (spec.model if spec is not None else None) or session.model
+            worker_model = model or self._model
+            worker_effort = (
+                spec.reasoning_effort
+                if spec is not None and spec.reasoning_effort is not None
+                else self._reasoning_effort
+            )
+            if self._effort_resolver is not None:
+                worker_effort, effort_notice = self._effort_resolver(worker_model, worker_effort)
+                if effort_notice:
+                    self._on_notice(f"[@{name}] {effort_notice}")
             if model is not None:
                 child.set_model(model)
+            if worker_effort is not None and worker_effort != self._reasoning_effort:
+                child.set_reasoning_effort(worker_effort)
             llm = self._llm
-            if self._model_pool is not None and model is not None:
-                llm = self._model_pool.client_for(model)
+            if self._model_pool is not None and (
+                worker_model is not None or worker_effort != self._reasoning_effort
+            ):
+                llm = self._model_pool.client_for(worker_model, reasoning_effort=worker_effort)
             session.subagent_sessions[child.id] = child
             session.record_subagent_started(
                 child_id=child.id,
                 label=label,
                 description=f"蜂群成员 @{name}" + (f"（{spec.title}）" if spec else ""),
-                model=model or self._model,
+                model=worker_model,
             )
-            started.append((label, child, model or self._model))
+            started.append((label, child, worker_model))
             progress = session.subagents[child.id]
+            progress["started_mono"] = time.monotonic()
+            if worker_effort is not None:
+                progress["reasoning_effort"] = worker_effort
 
             def status(phase: StatusPhase, detail: str) -> None:
                 progress.update(phase=phase, detail=detail)
                 if phase is StatusPhase.AWAITING_APPROVAL:
                     self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
 
-            notes = [*self._extra_prompt_notes, note]
+            allowed_mcp = self._allowed_mcp_servers(spec)
+            worker_registry = self._filter_child_registry(
+                registry, spec=spec, allowed_mcp=allowed_mcp
+            )
+            notes, child_mcp_notes = self._filter_child_notes(allowed_mcp)
+            notes.append(note)
             if spec is not None:
-                notes.append(self._expert_prompt(spec))
+                notes.append(self._expert_prompt(spec, session=session))
+            worker_budget = self._context_budget_for_model(worker_model)
+            worker_compact_llm = (
+                self._compact_llm
+                if (worker_model == self._model and worker_effort == self._reasoning_effort)
+                else llm
+            )
             agent = Agent(
                 llm=llm,
+                compact_llm=worker_compact_llm,
+                context_budget_for=self._context_budget_for,
                 judge_llm=self._judge_llm,
-                registry=registry,
+                registry=worker_registry,
                 approval_service=self._approval.child(child),
                 max_turns=self._max_turns,
-                max_context_tokens=self._max_context_tokens,
+                subagent_max_turns=self._subagent_max_turns,
+                max_context_tokens=worker_budget,
                 compact_keep_tokens=self._compact_keep_tokens,
                 auto_compact=self._auto_compact,
                 subagent_manager=self._subagents,
+                subagent_inherit_mcp=self._subagent_inherit_mcp,
                 agent_label=label,
-                model=model or self._model,
+                model=worker_model,
+                reasoning_effort=worker_effort,
+                effort_resolver=self._effort_resolver,
                 model_pool=self._model_pool,
                 extra_prompt_notes=notes,
+                mcp_prompt_notes=child_mcp_notes,
                 features=self._features,
                 instruction_cleaning=self._instruction_cleaning,
                 cleaning_llm=self._cleaning_llm,
@@ -609,25 +890,133 @@ class Agent:
             + f"At most {runtime.max_workers} workers.",
         )
         try:
-            answer = await self.run(session, f"[/swarm] 目标：{goal}")
+            answer = await self.run(session, f"[/swarm] 目标：{goal}", trigger="swarm_coordinator")
         finally:
             self._registry, self._extra_prompt_notes = saved_registry, saved_notes
             leftover = await runtime.close()
             for label, child, model in started:
+                worker_name = label.removeprefix("swarm-")
+                worker = runtime.workers.get(worker_name)
+                if worker is not None and worker.state == "failed":
+                    w_status = "failed"
+                elif worker is not None and worker.state == "stopped" and worker.completed == 0:
+                    w_status = "cancelled"
+                else:
+                    w_status = "completed"
+                extra: dict[str, Any] = {"kind": "swarm_worker"}
+                if worker is not None:
+                    if worker.spec is not None:
+                        extra["role"] = worker.spec.name
+                    extra["isolation"] = "worktree" if worker.worktree is not None else "none"
+                    extra["active_ms"] = worker.active_ms
+                    extra["asleep_ms"] = worker.asleep_ms
+                    extra["tasks_completed"] = worker.completed
+                    if worker.worktree is not None:
+                        extra["worktree"] = {"branch": worker.worktree.branch}
                 with contextlib.suppress(Exception):
                     session.record_subagent_result(
                         child_id=child.id,
                         label=label,
                         description=f"蜂群成员 {label}",
-                        status="completed",
+                        status=w_status,
                         usage=child.usage,
                         model=model,
+                        extra=extra,
                     )
+            session.record_telemetry("swarm/completed", runtime.summary_metrics())
         return answer + (f"\n\n{leftover}" if leftover else "")
 
-    async def run(self, session: Session, question: str) -> str:
-        """运行一个用户任务并记录日志（开始、结束、耗时、失败原因）。"""
+    def _record_hook_records(
+        self, session: Session, records: Sequence[dict[str, object]], *, call_id: str | None = None
+    ) -> int:
+        total_ms = 0
+        for rec in records:
+            payload: dict[str, Any] = dict(rec)
+            if call_id is not None:
+                payload["call_id"] = call_id
+            raw_ms = payload.get("duration_ms")
+            if isinstance(raw_ms, int | float):
+                total_ms += max(0, int(raw_ms))
+            session.record_telemetry("hook/executed", payload)
+        return total_ms
+
+    def _emit_context_snapshot(
+        self, session: Session, system_prompt: str, tools: list[ChatCompletionToolParam]
+    ) -> None:
+        import hashlib
+
+        sections = prompt_sections(system_prompt)
+        tools_json = json.dumps(tools, sort_keys=True, default=str)
+        tools_hash = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()[:12]
+        prompt_hash = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:12]
+        sig = (prompt_hash, tools_hash)
+        if self._last_context_sig == sig:
+            return
+        self._last_context_sig = sig
+        parts = re.split(r"\n\n(?=# )", system_prompt)
+        section_rows: list[dict[str, Any]] = []
+        for idx, (title, digest) in enumerate(sections):
+            body = parts[idx] if idx < len(parts) else ""
+            section_rows.append(
+                {"title": title, "hash": digest, "tokens": estimate_tokens(body)}
+            )
+        session.record_telemetry(
+            "context/snapshot",
+            {
+                "prompt_hash": prompt_hash,
+                "tools_hash": tools_hash,
+                "system_prompt_tokens": estimate_tokens(system_prompt),
+                "tools_schema_tokens": estimate_tokens(tools_json),
+                "prefix_sections": section_rows,
+                "exposed_skills": list(self._features.skill_catalog),
+                "exposed_mcp_servers": list(self._features.mcp_catalog),
+            },
+        )
+
+    @staticmethod
+    def _turn_error_status(exc: BaseException) -> tuple[TurnStatus, str]:
+        text = str(exc)
+        if "UserPromptSubmit 钩子拦截" in text:
+            return TurnStatus.HOOK_BLOCKED, "HOOK_BLOCKED"
+        if "疑似卡在循环里" in text:
+            return TurnStatus.REPEAT_STOP, "REPEAT_STOP"
+        if "最大模型请求次数" in text:
+            return TurnStatus.MAX_TURNS, "MAX_TURNS"
+        if "SUBAGENT_COMPACTION_STALL" in text:
+            return TurnStatus.COMPACTION_STALL, "SUBAGENT_COMPACTION_STALL"
+        if "结构化输出在" in text:
+            return TurnStatus.STRUCTURED_FAILED, "STRUCTURED_FAILED"
+        return TurnStatus.ERROR, type(exc).__name__
+
+    async def run(self, session: Session, question: str, *, trigger: str | None = None) -> str:
+        """运行一个用户任务并记录日志与结构化回合遥测（开始、结束、耗时分布、失败原因）。"""
         started = time.monotonic()
+        self._turn_seq += 1
+        effective_trigger = trigger or ("subagent" if session.depth > 0 else "user")
+        acc = TurnAccumulator(
+            turn_id=new_turn_id(self._turn_seq),
+            trigger=effective_trigger,
+            agent=self._agent_label or "main",
+            model=self._model or session.model,
+            reasoning_effort=self._reasoning_effort,
+            started_mono=started,
+            usage_start=session.usage,
+        )
+        prev_acc = self._active_turn
+        prev_turn_id = session.active_turn_id
+        self._active_turn = acc
+        session.active_turn_id = acc.turn_id
+        self._last_turn_summary = None
+        session.record_telemetry(
+            "turn/started",
+            {
+                "trigger": acc.trigger,
+                "agent": acc.agent,
+                "model": acc.model,
+                "reasoning_effort": acc.reasoning_effort,
+                "input_chars": len(question),
+            },
+        )
         _log.info(
             "回合开始 session=%s agent=%s 输入%d字：%s",
             session.id,
@@ -637,13 +1026,22 @@ class Agent:
         )
         _log.debug("回合输入全文 session=%s：%s", session.id, question)
         if self._checkpoints and session.depth == 0:
+            cp_started = time.monotonic()
             await self._checkpoint(session, question)
+            acc.add_harness("checkpoint", ms_since(cp_started))
+        turn_status = TurnStatus.COMPLETED
+        error_code: str | None = None
+        error_kind: str | None = None
         try:
             text = await self._run(session, question)
         except asyncio.CancelledError:
+            turn_status = TurnStatus.CANCELLED
+            error_code = "CANCELLED"
             _log.info("回合取消 session=%s 耗时%.2fs", session.id, time.monotonic() - started)
             raise
         except Exception as exc:
+            turn_status, error_code = self._turn_error_status(exc)
+            error_kind = classify_error(exc).value
             _log.warning(
                 "回合失败 session=%s 耗时%.2fs：%s",
                 session.id,
@@ -652,10 +1050,31 @@ class Agent:
                 exc_info=not isinstance(exc, AgentError),
             )
             raise
+        finally:
+            wall_ms = ms_since(started)
+            timing = acc.timing_dict(wall_ms=wall_ms)
+            counts = acc.counts_dict()
+            usage_delta = acc.usage_delta(session.usage)
+            summary = {
+                "trigger": acc.trigger,
+                "agent": acc.agent,
+                "model": acc.model,
+                "reasoning_effort": acc.reasoning_effort,
+                "status": turn_status.value,
+                "error_code": error_code,
+                "error_kind": error_kind,
+                "timing_ms": timing,
+                "counts": counts,
+                "usage_delta": usage_to_dict(usage_delta),
+            }
+            self._last_turn_summary = summary
+            session.record_telemetry("turn/completed", summary)
+            self._active_turn = prev_acc
+            session.active_turn_id = prev_turn_id
         _log.info(
             "回合结束 session=%s 耗时%.2fs 回答%d字 累计tokens=%d",
             session.id,
-            time.monotonic() - started,
+            wall_ms / 1000,
             len(text),
             session.usage.total_tokens,
         )
@@ -669,9 +1088,13 @@ class Agent:
         """
         prompt = question
         self._last_status = None
+        self._last_activity = None
         hooks = self._features.hooks
         if hooks is not None:
             decision = await hooks.user_prompt(session.id, question)
+            hook_ms = self._record_hook_records(session, decision.records)
+            if self._active_turn is not None:
+                self._active_turn.add_harness("hooks", hook_ms)
             if decision.block:
                 raise AgentError(f"UserPromptSubmit 钩子拦截了这条输入：{decision.text}")
             if decision.text:
@@ -681,6 +1104,9 @@ class Agent:
             text, tool_call_count = await self._run_round(session, prompt)
             if hooks is not None and stop_rounds < MAX_STOP_HOOK_ROUNDS:
                 decision = await hooks.stop(session.id, text)
+                hook_ms = self._record_hook_records(session, decision.records)
+                if self._active_turn is not None:
+                    self._active_turn.add_harness("hooks", hook_ms)
                 if decision.block:
                     # Stop 钩子要求继续（例如检查脚本失败）：把原因交给模型接着做
                     stop_rounds += 1
@@ -692,6 +1118,8 @@ class Agent:
                 return text
 
             self._emit_status(StatusPhase.EVALUATING, "")
+            self._emit_activity(StatusActivity.VERIFYING, "")
+            eval_started = time.monotonic()
             try:
                 if goal.check_command:
                     evaluation = await self._check_goal(session, goal.check_command)
@@ -705,6 +1133,9 @@ class Agent:
             except GoalEvaluationError as exc:
                 self._on_notice(f"目标评估失败：{exc}；停止自动续跑，目标保持 active。")
                 return text
+            finally:
+                if self._active_turn is not None:
+                    self._active_turn.add_harness("goal_eval", ms_since(eval_started))
 
             verdict = evaluation.verdict
             reason_text = evaluation.reason or "（无说明）"
@@ -759,12 +1190,14 @@ class Agent:
             return
 
         def record(usage: TokenUsage) -> None:
-            session.record_usage(usage)  # 清洗也是真实模型调用，计入会话用量
+            session.record_usage(usage, purpose="instruction_cleaning")  # 清洗也是真实模型调用
             self._on_usage(usage, session.usage)
 
         def started(path: Path) -> None:
             self._emit_status(StatusPhase.COMPACTING, f"清洗项目指令 {path.name}")
+            self._emit_activity(StatusActivity.COMPACTING, "")
 
+        clean_started = time.monotonic()
         try:
             outcomes = await ensure_cleaned(
                 self._registry.root,
@@ -774,7 +1207,10 @@ class Agent:
                 on_start=started,
             )
         finally:
+            if self._active_turn is not None:
+                self._active_turn.add_harness("instruction_cleaning", ms_since(clean_started))
             self._emit_status(StatusPhase.THINKING, "")
+            self._emit_activity(StatusActivity.THINKING, "")
         for outcome in outcomes:
             message = describe_outcome(outcome)
             if message:
@@ -783,6 +1219,7 @@ class Agent:
     async def _run_round(self, session: Session, question: str) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
+        self._emit_activity(StatusActivity.THINKING, "")
         if session.depth == 0 and session.path is not None:
             # 长命令输出留底到主会话目录；子代理共用注册表，ref 在整棵委派树内通用
             self._registry.context = replace(
@@ -798,11 +1235,7 @@ class Agent:
         system_prompt = compose_system_prompt(
             session,
             self._registry,
-            extension_notes=(
-                (*self._extra_prompt_notes, expert_note)
-                if expert_note
-                else self._extra_prompt_notes
-            ),
+            extension_notes=self._effective_prompt_notes((expert_note,) if expert_note else ()),
             can_delegate=self._subagents.can_delegate(session.depth),
             environment=self._environment_note,
             instruction_cleaning=self._instruction_cleaning,
@@ -823,9 +1256,18 @@ class Agent:
         tools.append(todo_tool_schema())
         if self._subagents.can_delegate(session.depth):
             tools.append(subagent_tool_schema())
+        self._emit_context_snapshot(session, system_prompt, tools)
         notified_trim = False  # 上下文裁剪提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
+        auto_compact_count = 0  # 本回合成功触发自动压缩的次数（用于子代理防空转检测）
+        did_write = False  # 本回合是否已成功写入/编辑过文件
+        can_write_files = (
+            self._registry.get("write_file") is not None
+            or self._registry.get("edit_file") is not None
+        )
+        last_prompt_tokens: int | None = None  # 上一轮服务端返回的真实输入 token 数
+        last_prompt_msg_count = 0  # 上一轮发送请求时 session.messages 的长度
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
         structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
         repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
@@ -837,15 +1279,28 @@ class Agent:
                 self._inject_interjections(session)
                 # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
                 # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
+                delta_tokens = (
+                    estimate_messages_tokens(session.messages[last_prompt_msg_count:])
+                    if last_prompt_tokens is not None
+                    else 0
+                )
                 if (
                     self._auto_compact
                     and not auto_compact_disabled
-                    and needs_auto_compaction(session, system_prompt, self._max_context_tokens)
+                    and needs_auto_compaction(
+                        session,
+                        system_prompt,
+                        self._max_context_tokens,
+                        observed_prompt_tokens=last_prompt_tokens,
+                        delta_tokens=delta_tokens,
+                    )
                 ):
                     self._emit_status(StatusPhase.COMPACTING, "")
+                    self._emit_activity(StatusActivity.COMPACTING, "")
+                    compact_started = time.monotonic()
                     try:
                         compacted = await compact_session(
-                            self._llm,
+                            self._compact_llm,
                             session,
                             max_context_tokens=self._max_context_tokens,
                             keep_tokens=self._compact_keep_tokens,
@@ -858,32 +1313,49 @@ class Agent:
                         if compacted is None:
                             auto_compact_disabled = True
                         else:
+                            if self._active_turn is not None:
+                                self._active_turn.compactions += 1
                             self._read_cache.clear()
+                            last_prompt_tokens = None
+                            last_prompt_msg_count = 0
+                            auto_compact_count += 1
                             self._on_notice(
                                 "上下文接近预算：已将较早的 "
                                 f"{compacted.summarized_messages} 条消息压缩为交接摘要"
                                 f"（{compacted.summary_chars} 字符），"
                                 f"保留最近 {compacted.kept_messages} 条消息原文。"
                             )
+                            if (
+                                session.depth > 0
+                                and can_write_files
+                                and not did_write
+                                and auto_compact_count >= MAX_SUBAGENT_STALL_COMPACTIONS
+                            ):
+                                raise AgentError(
+                                    f"SUBAGENT_COMPACTION_STALL：子代理连续自动压缩 "
+                                    f"{auto_compact_count} 次仍未产生任何文件改动，"
+                                    "疑似任务范围过大或上下文不足，已提前停止；请把任务拆小后重试。"
+                                )
+                    finally:
+                        if self._active_turn is not None:
+                            self._active_turn.add_harness("compaction", ms_since(compact_started))
 
                 # 压缩结束或无需压缩：下一轮模型请求前回到“思考中”
                 self._emit_status(StatusPhase.THINKING, "")
+                self._emit_activity(StatusActivity.THINKING, "")
 
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
                 trimmed = build_request_messages(
                     system_prompt, session.messages, self._max_context_tokens
                 )
-                if (
+                was_trimmed = bool(
                     trimmed.dropped_turns
                     or trimmed.shortened_tool_messages
                     or trimmed.dropped_messages
-                ):
+                )
+                if was_trimmed:
                     self._read_cache.clear()
-                if (
-                    trimmed.dropped_turns
-                    or trimmed.shortened_tool_messages
-                    or trimmed.dropped_messages
-                ) and not notified_trim:
+                if was_trimmed and not notified_trim:
                     self._on_notice(
                         "上下文接近预算：省略了 "
                         f"{trimmed.dropped_turns} 个较早轮次，缩短了 "
@@ -893,14 +1365,49 @@ class Agent:
                     notified_trim = True
 
                 # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量）
+                self._current_step += 1
+                prev_hashes = list(stats_for(session).prompt_hashes)
                 cache_note = stats_for(session).record_prompt(system_prompt, tools)
+                curr_hashes = list(stats_for(session).prompt_hashes)
+                changed_sections = (
+                    [
+                        title
+                        for idx, (title, digest) in enumerate(curr_hashes)
+                        if idx >= len(prev_hashes) or prev_hashes[idx] != (title, digest)
+                    ]
+                    if prev_hashes
+                    else []
+                )
+                if prev_hashes and len(prev_hashes) > len(curr_hashes):
+                    changed_sections.append("（末尾段被移除）")
                 if cache_note is not None:
                     _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
-                turn, usage = await self._collect_turn(trimmed.messages, tools)
+                sent_msg_count = len(session.messages)
+                trimmed_info = {
+                    "dropped_turns": trimmed.dropped_turns,
+                    "shortened_tools": trimmed.shortened_tool_messages,
+                    "dropped_messages": trimmed.dropped_messages,
+                }
+                turn, usage = await self._collect_turn(
+                    trimmed.messages,
+                    tools,
+                    session_id=session.id,
+                    session=session,
+                    step=self._current_step,
+                    trimmed_info=trimmed_info,
+                    prefix_changed=bool(cache_note),
+                    prefix_changed_sections=changed_sections,
+                )
 
                 if usage is not None:
-                    session.record_usage(usage)  # 累加到会话并写入 usage 事件
+                    session.record_usage(usage, purpose="main")  # 累加到会话并写入 usage 事件
                     self._on_usage(usage, session.usage)  # 打印本轮/累计用量
+                    if not was_trimmed and usage.prompt_tokens > 0:
+                        last_prompt_tokens = usage.prompt_tokens
+                        last_prompt_msg_count = sent_msg_count
+                    else:
+                        last_prompt_tokens = None
+                        last_prompt_msg_count = 0
                 elif not notified_usage_missing:
                     # 服务端没有返回用量时只提示一次，不猜数字
                     self._on_notice("服务端没有返回 Token 用量。")
@@ -931,6 +1438,8 @@ class Agent:
                 tool_call_count += len(calls)
                 results = await self._run_tool_batch(calls, session, repeats)
                 for call, result in zip(calls, results, strict=True):
+                    if call.name in ("write_file", "edit_file") and not result.startswith("错误"):
+                        did_write = True
                     # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
                     session.append_message(
                         {"role": "tool", "tool_call_id": call.id, "content": result}
@@ -950,6 +1459,7 @@ class Agent:
                     )
                 # 工具批次结束，下一轮模型请求前回到“思考中”
                 self._emit_status(StatusPhase.THINKING, "")
+                self._emit_activity(StatusActivity.THINKING, "")
 
             # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
             raise AgentError(
@@ -985,14 +1495,27 @@ class Agent:
             f"验收命令 `{command}` 未通过（退出码 {code}）。输出末尾：\n{tail}",
         )
 
-    def _expert_prompt(self, spec: ExpertSpec) -> str:
-        """专家的角色设定 + 默认 skill 正文，追加到子代理系统提示词。"""
+    def _expert_prompt(self, spec: ExpertSpec, *, session: Session | None = None) -> str:
+        """专家的角色设定 + 默认 skill 正文，追加到子代理系统提示词并记录 skill/used。"""
         parts = [f"\n\n# Role: {spec.title}\n{spec.persona or spec.description}"]
         loader = self._features.skill_loader
         for name in spec.skills:
             body = loader(name) if loader is not None else None
             if body:
                 parts.append(f"\n\n# Skill: {name}\n{body}")
+                if session is not None:
+                    session.record_telemetry(
+                        "skill/used",
+                        {
+                            "skill_name": name,
+                            "source": "expert",
+                            "channel": "expert_auto",
+                            "agent": spec.name,
+                            "body_chars": len(body),
+                            "ok": True,
+                            "error": None,
+                        },
+                    )
         return "".join(parts)
 
     async def _close_worktree(self, worktree: Any, label: str, description: str) -> str:
@@ -1098,11 +1621,66 @@ class Agent:
             self._on_notice(f"已把插话交给模型：{preview(text, 60)}")
 
     def _parallel_safe(self, call: ToolCall) -> bool:
-        """只读工具与一次性子代理可以和相邻的同类调用并发执行。"""
+        """只读工具、纯只读 shell 命令与一次性子代理可以和相邻同类调用并发执行。"""
         if call.name == SUBAGENT_TOOL_NAME:
             return True
+        if call.name == "run_command":
+            return self._is_parallel_safe_command(call.arguments)
         tool = self._registry.get(call.name)
         return tool is not None and tool.read_only
+
+    @staticmethod
+    def _is_parallel_safe_command(arguments: str) -> bool:
+        """非后台、无升权且严格无写入副作用的 run_command 可自动并发执行。"""
+        try:
+            payload = json.loads(arguments or "{}")
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("background") or payload.get("sandbox_permissions"):
+            return False
+        command = payload.get("command")
+        if not isinstance(command, str):
+            return False
+        from xsgent.agent.output_filter import is_read_only_shell_command
+
+        return is_read_only_shell_command(command)
+
+    def _warn_overlapping_subagent_scopes(self, calls: Sequence[ToolCall]) -> None:
+        """同批并发多个非 worktree 子代理且 write_scopes 重叠时给出可见提示。"""
+        shared: list[tuple[str, list[str]]] = []
+        for call in calls:
+            if call.name != SUBAGENT_TOOL_NAME:
+                continue
+            try:
+                payload = json.loads(call.arguments or "{}")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict) or payload.get("isolation") == "worktree":
+                continue
+            raw_scopes = payload.get("write_scopes")
+            if isinstance(raw_scopes, list) and raw_scopes:
+                scopes = [str(s).strip().rstrip("/") for s in raw_scopes if str(s).strip()]
+                if scopes:
+                    shared.append((str(payload.get("description") or call.id), scopes))
+        if len(shared) < 2:
+            return
+        overlaps: list[str] = []
+        for i in range(len(shared)):
+            name_a, scopes_a = shared[i]
+            for j in range(i + 1, len(shared)):
+                name_b, scopes_b = shared[j]
+                for a in scopes_a:
+                    for b in scopes_b:
+                        if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+                            overlaps.append(f"「{name_a}」与「{name_b}」（{a} ↔ {b}）")
+                            break
+        if overlaps:
+            self._on_notice(
+                "注意：同批并发子代理未使用 worktree 且 write_scopes 重叠："
+                + "；".join(overlaps[:3])
+            )
 
     async def _run_tool_batch(
         self, calls: list[ToolCall], session: Session, repeats: RepeatGuard
@@ -1118,19 +1696,58 @@ class Agent:
         )
         semaphore = asyncio.Semaphore(self._max_parallel_tools)
 
-        async def run_one(index: int) -> str:
+        async def run_one(index: int, batch_id: str, batch_size: int) -> tuple[str, str, int]:
             call = calls[index]
             self._on_tool_call(call)  # 先展示“要调用什么”
+            if counts[index] >= REPEAT_WARN_AT and self._active_turn is not None:
+                self._active_turn.repeat_warnings += 1
+            activity_key = self._activity_bucket(call)
+            item_started = time.monotonic()
+            exec_ms = 0
             if index >= stuck_from:
                 # 卡死循环：不再执行，但仍要给每个调用补上结果，保持消息成对
                 result = (
                     f"{_STUCK_PREFIX}{call.name} 已用相同参数连续调用 {counts[index]} 次，"
                     "xsgent 停止了本回合。"
                 )
+                session.record_telemetry(
+                    "tool/executed",
+                    {
+                        "step": self._current_step,
+                        "batch_id": batch_id,
+                        "parallel_batch_size": batch_size,
+                        "call_id": call.id,
+                        "tool": call.name,
+                        "source": "builtin",
+                        "activity": activity_key,
+                        "status": ToolStatus.BLOCKED.value,
+                        "reason_code": ReasonCode.REPEAT_STOP.value,
+                        "error_kind": "non_retryable",
+                        "duration_ms": 0,
+                        "exec_ms": 0,
+                        "approval_wait_ms": 0,
+                        "pre_hook_ms": 0,
+                        "post_hook_ms": 0,
+                        "args_bytes": len(call.arguments),
+                        "output_chars": len(result),
+                        "repeat_count": counts[index],
+                        "dedup_hit": False,
+                        "syntax_error_detected": False,
+                    },
+                )
+                if self._active_turn is not None:
+                    self._active_turn.tool_calls += 1
+                    self._active_turn.tool_errors += 1
             else:
                 async with semaphore:  # 限流：同时执行的工具不超过 max_parallel_tools
                     try:
-                        result = await self._execute_tool(call, session)  # 审批 + 执行
+                        result, exec_ms = await self._execute_tool_with_meta(
+                            call,
+                            session,
+                            batch_id=batch_id,
+                            batch_size=batch_size,
+                            repeat_count=counts[index],
+                        )  # 审批 + 执行
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # 单点失败不拖垮同批其他工具
@@ -1146,67 +1763,250 @@ class Agent:
                             f"错误：工具 {call.name} 执行异常（{kind.value}）："
                             f"{type(exc).__name__}: {exc}"
                         )
+                        exec_ms = ms_since(item_started)
                 if counts[index] >= REPEAT_WARN_AT:
                     result += RepeatGuard.warning(call, counts[index])
             self._on_tool_result(call, result)  # 展示结果
-            return result
+            return result, activity_key, exec_ms
 
         results: list[str] = []
         index = 0
+        batch_seq = 0
         while index < len(calls):
             end = index + 1
             if self._parallel_safe(calls[index]):
                 while end < len(calls) and self._parallel_safe(calls[end]):
                     end += 1
-            if end - index > 1:
-                results.extend(await asyncio.gather(*(run_one(i) for i in range(index, end))))
+            batch_seq += 1
+            batch_id = new_batch_id(self._current_step, batch_seq)
+            batch_size = end - index
+            approval_before = self._active_turn.approval_wait_ms if self._active_turn else 0
+            batch_started = time.monotonic()
+            if batch_size > 1:
+                self._warn_overlapping_subagent_scopes(calls[index:end])
+                outcomes = list(
+                    await asyncio.gather(
+                        *(run_one(i, batch_id, batch_size) for i in range(index, end))
+                    )
+                )
             else:
-                results.append(await run_one(index))
+                outcomes = [await run_one(index, batch_id, batch_size)]
+            raw_wall = ms_since(batch_started)
+            approval_delta = (
+                (self._active_turn.approval_wait_ms - approval_before)
+                if self._active_turn
+                else 0
+            )
+            active_wall = max(0, raw_wall - approval_delta)
+            if self._active_turn is not None:
+                self._active_turn.add_tool_batch(
+                    active_wall, [(act, ems) for _, act, ems in outcomes]
+                )
+            results.extend(res for res, _, _ in outcomes)
             index = end
         return results
+
+    def _activity_bucket(self, call: ToolCall) -> str:
+        """把工具调用归入设计 0010 的时间分布桶。"""
+        tool = self._registry.get(call.name)
+        if tool is not None and tool.source.startswith("mcp:"):
+            return "mcp"
+        activity, _ = activity_for_tool(call.name, call.arguments, root=self._registry.root)
+        mapping = {
+            StatusActivity.READING: "reading",
+            StatusActivity.SEARCHING: "searching",
+            StatusActivity.EDITING: "editing",
+            StatusActivity.EXECUTING: "executing",
+            StatusActivity.VERIFYING: "verifying",
+            StatusActivity.DELEGATING: "delegating",
+        }
+        return mapping.get(activity, "other")
 
     async def _collect_turn(
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam],
+        *,
+        session_id: str = "",
+        session: Session | None = None,
+        step: int = 0,
+        trimmed_info: dict[str, int] | None = None,
+        prefix_changed: bool = False,
+        prefix_changed_sections: Sequence[str] = (),
     ) -> tuple[AssistantTurn, TokenUsage | None]:
-        """请求一轮模型回复并记录：消息数、首字延迟、总耗时、用量、工具调用。"""
+        """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
-        _log.info("模型请求 消息%d条 工具%d个", len(messages), len(tools))
+        agent_tag = self._agent_label or "main"
+        _log.info(
+            "模型请求 session=%s agent=%s 消息%d条 工具%d个",
+            session_id or "-",
+            agent_tag,
+            len(messages),
+            len(tools),
+        )
+        # 请求发出前先按估算器给出上行 token（消息 + 工具定义），用量返回后换成真实值
+        up_tokens = estimate_messages_tokens(messages)
+        if tools:
+            up_tokens += estimate_tokens(json.dumps(tools, ensure_ascii=False))
+        self._emit_activity(StatusActivity.THINKING, "")
+        self._on_step_start(up_tokens, True)
+        timings: dict[str, int | None] = {
+            "ttft_ms": None,
+            "reasoning_ms": 0,
+            "generation_ms": 0,
+        }
         try:
-            turn, usage = await self._collect_turn_inner(messages, tools)
+            turn, usage = await self._collect_turn_inner(messages, tools, timings=timings)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            _log.warning("模型请求失败 耗时%.2fs：%s", time.monotonic() - started, exc)
+            elapsed_ms = ms_since(started)
+            http_status = getattr(exc, "status_code", None) or getattr(
+                exc.__cause__, "status_code", None
+            )
+            if session is not None:
+                session.record_telemetry(
+                    "llm/call",
+                    {
+                        "step": step,
+                        "purpose": "main",
+                        "model": self._model or session.model,
+                        "reasoning_effort": self._reasoning_effort,
+                        "status": "error",
+                        "http_status": http_status if isinstance(http_status, int) else None,
+                        "error_kind": classify_error(exc).value,
+                        "duration_ms": elapsed_ms,
+                        "ttft_ms": timings["ttft_ms"],
+                        "reasoning_ms": timings["reasoning_ms"] or 0,
+                        "generation_ms": timings["generation_ms"] or 0,
+                        "retry_count": 0,
+                        "retry_backoff_ms": 0,
+                        "estimated_prompt_tokens": up_tokens,
+                        "message_count": len(messages),
+                        "tool_schema_count": len(tools),
+                        "error": str(exc)[:200],
+                    },
+                )
+            if self._active_turn is not None:
+                self._active_turn.add_llm(
+                    duration_ms=elapsed_ms,
+                    ttft_ms=timings["ttft_ms"],
+                    reasoning_ms=timings["reasoning_ms"] or 0,
+                    generation_ms=timings["generation_ms"] or 0,
+                )
+            _log.warning(
+                "模型请求失败 session=%s agent=%s 耗时%.2fs：%s",
+                session_id or "-",
+                agent_tag,
+                elapsed_ms / 1000,
+                exc,
+            )
             raise
+        elapsed = time.monotonic() - started
+        elapsed_ms = max(0, round(elapsed * 1000))
+        ttft_ms = timings["ttft_ms"]
+        reasoning_ms = timings["reasoning_ms"] or 0
+        generation_ms = timings["generation_ms"] or 0
+        if self._active_turn is not None:
+            self._active_turn.add_llm(
+                duration_ms=elapsed_ms,
+                ttft_ms=ttft_ms,
+                reasoning_ms=reasoning_ms,
+                generation_ms=generation_ms,
+            )
+        if session is not None:
+            session.record_telemetry(
+                "llm/call",
+                {
+                    "step": step,
+                    "purpose": "main",
+                    "model": self._model or session.model,
+                    "reasoning_effort": self._reasoning_effort,
+                    "status": "ok",
+                    "http_status": None,
+                    "error_kind": None,
+                    "duration_ms": elapsed_ms,
+                    "ttft_ms": ttft_ms,
+                    "reasoning_ms": reasoning_ms,
+                    "generation_ms": generation_ms,
+                    "retry_count": 0,
+                    "retry_backoff_ms": 0,
+                    "usage": usage_to_dict(usage),
+                    "estimated_prompt_tokens": up_tokens,
+                    "message_count": len(messages),
+                    "tool_schema_count": len(tools),
+                    "tool_calls_emitted": [call.name for call in turn.tool_calls],
+                    "context_trimmed": trimmed_info
+                    or {"dropped_turns": 0, "shortened_tools": 0, "dropped_messages": 0},
+                    "prefix_changed": prefix_changed,
+                    "prefix_changed_sections": list(prefix_changed_sections),
+                },
+            )
         _log.info(
-            "模型回复 耗时%.2fs 文本%d字 工具调用%s tokens=%s",
-            time.monotonic() - started,
+            "模型回复 session=%s agent=%s 耗时%.2fs 文本%d字 工具调用%s "
+            "tokens=%s cached=%s reasoning=%s",
+            session_id or "-",
+            agent_tag,
+            elapsed,
             len(turn.content),
             [call.name for call in turn.tool_calls] or "无",
             usage.total_tokens if usage is not None else "未知",
+            usage.cached_tokens if usage is not None else 0,
+            usage.reasoning_tokens if usage is not None else 0,
         )
+        if usage is not None:
+            self._on_step_usage(usage, elapsed)
         return turn, usage
 
     async def _collect_turn_inner(
         self,
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam],
+        *,
+        timings: dict[str, int | None] | None = None,
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
         started = time.monotonic()
         complete: TurnComplete | None = None  # 保存最终事件
         responded = False  # 本轮首个可见文本到达时切到“生成中”
+        first_token_at: float | None = None
+        first_reasoning_at: float | None = None
+        first_text_at: float | None = None
+        down_chars = 0  # 已收到的正文 + 思考过程的字符总数
+        down_ascii = 0  # 其中 ASCII 字符数（下行 token 估算用）
+        last_down_tokens = 0  # 上次通知渲染器的下行估算值
+
+        def update_down(chunk: str) -> None:
+            """按累计字符更新下行估算（公式同 estimate_tokens），值变化时才回调。"""
+            nonlocal down_chars, down_ascii, last_down_tokens
+            down_chars += len(chunk)
+            down_ascii += len(chunk.encode("ascii", "ignore"))
+            estimated = (down_ascii // 3 + (down_chars - down_ascii) + 1) if down_chars else 0
+            if estimated != last_down_tokens:
+                last_down_tokens = estimated
+                self._on_step_update(estimated, True)
+
         # stream_turn 产出两种事件：文本增量、轮次完成
         async for event in self._llm.stream_turn(messages, tools=tools):
             if isinstance(event, TextDelta):  # 文本增量
+                now = time.monotonic()
+                if first_token_at is None:
+                    first_token_at = now
                 if not responded:
-                    _log.debug("模型首字延迟 %.2fs", time.monotonic() - started)
+                    first_text_at = now
+                    _log.debug("模型首字延迟 %.2fs", now - started)
                     responded = True
                     self._emit_status(StatusPhase.RESPONDING, "")
+                    self._emit_activity(StatusActivity.RESPONDING, "")
+                update_down(event.text)
                 self._on_text(event.text)  # 交给回调立即打印
             elif isinstance(event, ReasoningDelta):  # 推理模型的思考过程（不回传模型）
+                now = time.monotonic()
+                if first_token_at is None:
+                    first_token_at = now
+                if first_reasoning_at is None:
+                    first_reasoning_at = now
+                update_down(event.text)
                 self._on_reasoning(event.text)
             elif isinstance(event, TurnComplete):  # 这一轮结束
                 complete = event
@@ -1216,56 +2016,267 @@ class Agent:
                         len(event.turn.reasoning),
                         preview(event.turn.reasoning, 200),
                     )
+        if timings is not None:
+            finished = time.monotonic()
+            if first_token_at is not None:
+                timings["ttft_ms"] = max(0, round((first_token_at - started) * 1000))
+            if first_reasoning_at is not None:
+                r_end = first_text_at if first_text_at is not None else finished
+                timings["reasoning_ms"] = max(0, round((r_end - first_reasoning_at) * 1000))
+            if first_text_at is not None:
+                timings["generation_ms"] = max(0, round((finished - first_text_at) * 1000))
+            elif first_token_at is None:
+                # 纯工具调用且无流式文本增量时，总耗时归入 generation 尾段以避免空洞
+                total_ms = max(0, round((finished - started) * 1000))
+                timings["ttft_ms"] = total_ms
+                timings["generation_ms"] = 0
         if complete is None:  # 正常不应发生：流结束却没有完整结果
             raise AgentError("模型响应意外结束：没有收到完整结果")
         return complete.turn, complete.usage
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
-        """执行工具并记录：名称、参数大小、耗时、结果大小与是否出错。"""
+        """执行工具并记录遥测与日志（向后兼容入口）。"""
+        result, _ = await self._execute_tool_with_meta(call, session)
+        return result
+
+    async def _execute_tool_with_meta(
+        self,
+        call: ToolCall,
+        session: Session,
+        *,
+        batch_id: str = "",
+        batch_size: int = 1,
+        repeat_count: int = 1,
+    ) -> tuple[str, int]:
+        """执行工具并写入结构化 ``tool/executed`` 遥测（精确剥离审批等待与钩子耗时）。"""
         started = time.monotonic()
         _log.info("工具开始 session=%s %s 参数%d字节", session.id, call.name, len(call.arguments))
         _log.debug("工具参数 %s：%s", call.name, call.arguments)
         hooks = self._features.hooks
+        meta = ToolExecMeta()
+        tool = self._registry.get(call.name)
+        if tool is not None:
+            meta.source = tool.source
+        pre_hook_ms = 0
+        post_hook_ms = 0
+        activity_key = self._activity_bucket(call)
         try:
             if hooks is not None:
+                h_start = time.monotonic()
                 decision = await hooks.pre_tool(session.id, call.name, call.arguments)
+                pre_hook_ms = self._record_hook_records(
+                    session, decision.records, call_id=call.id
+                ) or ms_since(h_start)
+                if self._active_turn is not None:
+                    self._active_turn.add_harness("hooks", pre_hook_ms)
                 if decision.block:
+                    meta.status = ToolStatus.BLOCKED
+                    meta.reason_code = ReasonCode.HOOK_BLOCKED
                     result = f"错误：PreToolUse 钩子拦截了 {call.name}：{decision.text or '未说明'}"
                     stats_for(session).record_tool(call.name, result, 0.0)
-                    return result
-            result = await self._execute_tool_inner(call, session)
+                    self._emit_tool_telemetry(
+                        session,
+                        call,
+                        meta,
+                        result,
+                        activity_key=activity_key,
+                        batch_id=batch_id,
+                        batch_size=batch_size,
+                        repeat_count=repeat_count,
+                        duration_ms=ms_since(started),
+                        exec_ms=0,
+                        pre_hook_ms=pre_hook_ms,
+                        post_hook_ms=0,
+                    )
+                    return result, 0
+            result = await self._execute_tool_inner(call, session, meta=meta)
             if hooks is not None:
+                h_start = time.monotonic()
                 after = await hooks.post_tool(session.id, call.name, call.arguments, result)
+                post_hook_ms = self._record_hook_records(
+                    session, after.records, call_id=call.id
+                ) or ms_since(h_start)
+                if self._active_turn is not None:
+                    self._active_turn.add_harness("hooks", post_hook_ms)
                 if after.text:
                     result += f"\n\n[PostToolUse 钩子] {after.text}"
         except asyncio.CancelledError:
+            meta.status = ToolStatus.CANCELLED
+            meta.reason_code = ReasonCode.CANCELLED
+            self._emit_tool_telemetry(
+                session,
+                call,
+                meta,
+                "",
+                activity_key=activity_key,
+                batch_id=batch_id,
+                batch_size=batch_size,
+                repeat_count=repeat_count,
+                duration_ms=ms_since(started),
+                exec_ms=max(0, ms_since(started) - meta.approval_wait_ms - pre_hook_ms),
+                pre_hook_ms=pre_hook_ms,
+                post_hook_ms=post_hook_ms,
+            )
             _log.info("工具取消 %s 耗时%.2fs", call.name, time.monotonic() - started)
             raise
-        stats_for(session).record_tool(call.name, result, time.monotonic() - started)
-        level = logging.WARNING if result.startswith("错误") else logging.INFO
+        duration_ms = ms_since(started)
+        exec_ms = max(0, duration_ms - meta.approval_wait_ms - pre_hook_ms - post_hook_ms)
+        if meta.status is ToolStatus.OK and result.startswith("错误"):
+            meta.status, meta.reason_code = classify_tool_error_text(call.name, result)
+        stats_for(session).record_tool(call.name, result, exec_ms / 1000)
+        self._detect_direct_skill_read(call, session, result)
+        if meta.skill_used is not None:
+            session.record_telemetry(
+                "skill/used",
+                {
+                    "call_id": call.id,
+                    "channel": "tool_call",
+                    "agent": self._agent_label or "main",
+                    **meta.skill_used,
+                },
+            )
+        self._emit_tool_telemetry(
+            session,
+            call,
+            meta,
+            result,
+            activity_key=activity_key,
+            batch_id=batch_id,
+            batch_size=batch_size,
+            repeat_count=repeat_count,
+            duration_ms=duration_ms,
+            exec_ms=exec_ms,
+            pre_hook_ms=pre_hook_ms,
+            post_hook_ms=post_hook_ms,
+        )
+        level = (
+            logging.WARNING
+            if meta.status not in (ToolStatus.OK, ToolStatus.DEDUP_HIT)
+            else logging.INFO
+        )
         _log.log(
             level,
-            "工具结束 session=%s %s 耗时%.2fs 结果%d字%s",
+            "工具结束 session=%s %s 耗时%.2fs 状态=%s 结果%d字%s",
             session.id,
             call.name,
-            time.monotonic() - started,
+            exec_ms / 1000,
+            meta.reason_code.value,
             len(result),
             f"：{preview(result, 120)}" if level == logging.WARNING else "",
         )
-        return result
+        return result, exec_ms
 
-    async def _execute_tool_inner(self, call: ToolCall, session: Session) -> str:
+    def _detect_direct_skill_read(self, call: ToolCall, session: Session, result: str) -> None:
+        """检测模型是否绕过 ``skill()`` 直接 ``read_file`` 了某个 ``SKILL.md``。"""
+        if call.name != "read_file" or not self._features.skill_paths:
+            return
+        if result.startswith("错误"):
+            return
+        try:
+            args = json.loads(call.arguments or "{}")
+            raw_path = args.get("path")
+            if not isinstance(raw_path, str):
+                return
+            candidate = Path(raw_path)
+            if not candidate.is_absolute():
+                candidate = self._registry.root / candidate
+            resolved = str(candidate.resolve())
+        except Exception:
+            return
+        hit = self._features.skill_paths.get(resolved)
+        if hit is not None:
+            skill_name, source = hit
+            session.record_telemetry(
+                "skill/used",
+                {
+                    "call_id": call.id,
+                    "skill_name": skill_name,
+                    "source": source,
+                    "channel": "direct_file_read",
+                    "agent": self._agent_label or "main",
+                    "body_chars": len(result),
+                    "ok": True,
+                    "error": None,
+                },
+            )
+
+    def _emit_tool_telemetry(
+        self,
+        session: Session,
+        call: ToolCall,
+        meta: ToolExecMeta,
+        result: str,
+        *,
+        activity_key: str,
+        batch_id: str,
+        batch_size: int,
+        repeat_count: int,
+        duration_ms: int,
+        exec_ms: int,
+        pre_hook_ms: int,
+        post_hook_ms: int,
+    ) -> None:
+        acc = self._active_turn
+        if acc is not None:
+            acc.tool_calls += 1
+            if meta.dedup_hit:
+                acc.dedup_reads += 1
+            if meta.status not in (ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED):
+                acc.tool_errors += 1
+            if meta.cmd is not None:
+                acc.command_calls += 1
+                if meta.status is ToolStatus.TIMEOUT:
+                    acc.command_timeouts += 1
+                elif meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED):
+                    acc.command_failures += 1
+        payload: dict[str, Any] = {
+            "step": self._current_step,
+            "batch_id": batch_id,
+            "parallel_batch_size": batch_size,
+            "call_id": call.id,
+            "tool": call.name,
+            "source": meta.source,
+            "activity": activity_key,
+            "status": meta.status.value,
+            "reason_code": meta.reason_code.value,
+            "error_kind": meta.error_kind,
+            "duration_ms": duration_ms,
+            "exec_ms": exec_ms,
+            "approval_wait_ms": meta.approval_wait_ms,
+            "pre_hook_ms": pre_hook_ms,
+            "post_hook_ms": post_hook_ms,
+            "args_bytes": len(call.arguments),
+            "output_chars": len(result),
+            "repeat_count": repeat_count,
+            "dedup_hit": meta.dedup_hit,
+            "syntax_error_detected": meta.syntax_error_detected,
+        }
+        if meta.cmd is not None:
+            payload["cmd"] = meta.cmd.to_dict()
+        session.record_telemetry("tool/executed", payload)
+
+    async def _execute_tool_inner(
+        self,
+        call: ToolCall,
+        session: Session,
+        *,
+        meta: ToolExecMeta | None = None,
+    ) -> str:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
         self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
+        self._emit_tool_activity(call)
         permission = session.permission
         mode = permission.sandbox
         if call.name == SUBAGENT_TOOL_NAME:
-            return await self._run_subagent(call, session)
+            return await self._run_subagent(call, session, meta=meta)
         if call.name == TODO_TOOL_NAME:
             return self._write_todos(call, session)
         try:
             escalation = parse_escalation(call.name, call.arguments, mode)
         except EscalationError as exc:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ESCALATION_INVALID
             return f"错误：{exc}"
 
         tool = self._registry.get(call.name)
@@ -1285,10 +2296,23 @@ class Agent:
                 rule=approval_rule_for(call.name, call.arguments, None),
             )
             self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            appr_started = time.monotonic()
             outcome = await self._approval.request(request)
+            waited = ms_since(appr_started)
+            if meta is not None:
+                meta.approval_wait_ms += waited
+            if self._active_turn is not None:
+                self._active_turn.approval_wait_ms += waited
+                self._active_turn.approvals_asked += 1
+                if not is_allowed(outcome):
+                    self._active_turn.approvals_denied += 1
             if not is_allowed(outcome):
+                if meta is not None:
+                    meta.status = ToolStatus.DENIED
+                    meta.reason_code = _approval_reason_code(outcome)
                 return approval_denied_message(call.name, outcome)
             self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
+            self._emit_tool_activity(call)
 
         if escalation is not None:
             # 只有 allowed-once 才把策略临时放宽到目标模式
@@ -1303,11 +2327,24 @@ class Agent:
                 rule=approval_rule_for(call.name, call.arguments, escalation.target),
             )
             self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            appr_started = time.monotonic()
             outcome = await self._approval.request(request)
+            waited = ms_since(appr_started)
+            if meta is not None:
+                meta.approval_wait_ms += waited
+            if self._active_turn is not None:
+                self._active_turn.approval_wait_ms += waited
+                self._active_turn.approvals_asked += 1
+                if not is_allowed(outcome):
+                    self._active_turn.approvals_denied += 1
             if not is_allowed(outcome):
+                if meta is not None:
+                    meta.status = ToolStatus.DENIED
+                    meta.reason_code = _approval_reason_code(outcome)
                 return approval_denied_message(call.name, outcome)
             mode = escalation.target
             self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
+            self._emit_tool_activity(call)
 
         read_key = self._read_key(call) if escalation is None else None
         if read_key is not None:
@@ -1317,27 +2354,65 @@ class Agent:
                 and cached[:2] == read_key[1]
                 and self._has_tool_result(session, cached[2])
             ):
+                if meta is not None:
+                    meta.status = ToolStatus.DEDUP_HIT
+                    meta.reason_code = ReasonCode.READ_DEDUP_HIT
+                    meta.dedup_hit = True
                 return (
-                    f"（未重复读取）{json.loads(call.arguments).get('path')} 自上次读取后没有变化，"
-                    f"与本回合调用 {cached[2]} 的结果完全相同，内容仍在上下文中，直接引用即可。"
+                    f"（未重复读取）{json.loads(call.arguments).get('path')} "
+                    f"自上次读取后没有变化，与本回合调用 {cached[2]} 的结果完全相同，"
+                    "内容仍在上下文中，直接引用即可。"
                 )
+
+        def on_bg_exit(job: Any) -> None:
+            session.record_telemetry(
+                "bg_job/completed",
+                {
+                    "job_id": job.id,
+                    "command_preview": " ".join(str(job.command).split())[:160],
+                    "exit_code": job.returncode,
+                    "duration_ms": ms_since(job.started),
+                    "total_lines": job.total,
+                    "killed_by_user": bool(getattr(job, "killed_by_user", False)),
+                },
+            )
+
+        from xsgent.agent.tools import _CURRENT_BG_EXIT, _CURRENT_TELEMETRY
+
+        tok_meta = _CURRENT_TELEMETRY.set(meta)
+        tok_bg = _CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
         try:
             policy = SandboxExecutionPolicy(
                 mode=mode,
                 workspace_root=self._registry.root,
                 session_id=session.id,
             )
-            result = await self._registry.execute(call.name, call.arguments, policy=policy)
+            result = await self._registry.execute(
+                call.name,
+                call.arguments,
+                policy=policy,
+            )
             if read_key is not None and not result.startswith("错误"):
                 self._read_cache[read_key[0]] = (*read_key[1], call.id)
             elif call.name in ("write_file", "edit_file"):
                 self._read_cache.clear()  # 写过文件：保守起见全部失效
             return result
         except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
-            return f"错误：{exc}"
+            msg = f"错误：{exc}"
+            if meta is not None and meta.status is ToolStatus.OK:
+                meta.status, meta.reason_code = classify_tool_error_text(call.name, msg)
+                meta.error_kind = classify_error(exc).value
+            return msg
         except Exception as exc:  # 工具实现里的意外 bug 也不能让整个 Agent 崩掉
             _log.exception("工具 %s 执行时出现异常", call.name)
+            if meta is not None:
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.TOOL_EXCEPTION
+                meta.error_kind = classify_error(exc).value
             return f"错误：工具执行时出现异常（{type(exc).__name__}）：{exc}"
+        finally:
+            _CURRENT_TELEMETRY.reset(tok_meta)
+            _CURRENT_BG_EXIT.reset(tok_bg)
 
     def _write_todos(self, call: ToolCall, session: Session) -> str:
         """todo_write：校验并整表覆盖会话任务清单，返回渲染后的清单。"""
@@ -1348,9 +2423,14 @@ class Agent:
         session.set_todos(args.todos)
         return render_todos(args.todos)
 
-    async def _run_subagent(self, call: ToolCall, session: Session) -> str:
+    async def _run_subagent(
+        self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None
+    ) -> str:
         """执行一次一次性子代理调用：独立子会话，只把最终回答回传给父级。"""
         if not self._subagents.can_delegate(session.depth):
+            if meta is not None:
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.SUBAGENT_DEPTH
             return (
                 f"错误：SUBAGENT_DEPTH_EXCEEDED：当前深度 {session.depth} 已达上限 "
                 f"{self._subagents.max_depth}，不能继续派生；请自己完成任务。"
@@ -1358,6 +2438,9 @@ class Agent:
         try:
             args = SubagentArgs.model_validate_json(call.arguments or "{}")
         except ValidationError as exc:
+            if meta is not None:
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.INVALID_ARGS
             return f"错误：subagent 的参数不合法：{exc}"
 
         spec: ExpertSpec | None = None
@@ -1371,11 +2454,25 @@ class Agent:
         # 模型解析：显式 model 参数 > 专家指定 > 父会话的模型覆盖 > 当前执行者实际模型
         inherited_model = args.model or (spec.model if spec is not None else None) or session.model
         child_model = inherited_model if inherited_model is not None else self._model
+        # 思考强度解析：显式 reasoning_effort（"auto"→None）> 专家指定 > 继承父级
+        if args.reasoning_effort == "auto":
+            child_effort: str | None = None
+        elif args.reasoning_effort is not None:
+            child_effort = args.reasoning_effort
+        elif spec is not None and spec.reasoning_effort is not None:
+            child_effort = spec.reasoning_effort
+        else:
+            child_effort = self._reasoning_effort
+        effort_notice: str | None = None
+        if self._effort_resolver is not None:
+            child_effort, effort_notice = self._effort_resolver(child_model, child_effort)
         child_llm = self._llm
         if self._model_pool is not None:
-            if child_model is not None:
+            if child_model is not None or child_effort != self._reasoning_effort:
                 try:
-                    child_llm = self._model_pool.client_for(child_model)
+                    child_llm = self._model_pool.client_for(
+                        child_model, reasoning_effort=child_effort
+                    )
                 except Exception as exc:
                     return (
                         f"错误：SUBAGENT_MODEL_UNAVAILABLE：无法为模型 {child_model} "
@@ -1392,12 +2489,23 @@ class Agent:
         label = self._subagents.next_label()
         if spec is not None:
             label = f"{spec.name}-{label.rsplit('-', 1)[-1]}"
-        child_notes = list(self._extra_prompt_notes)
+        if effort_notice:
+            self._on_notice(f"[{label}] {effort_notice}")
+        allowed_mcp = self._allowed_mcp_servers(spec, args.mcp_servers)
+        child_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp)
         if spec is not None:
-            child_notes.append(self._expert_prompt(spec))
-        child_registry = self._registry
-        if spec is not None and spec.tools == "read_only":
-            child_registry = child_registry.fork(include=lambda tool: tool.read_only)
+            child_notes.append(self._expert_prompt(spec, session=session))
+        if args.write_scopes:
+            scope_lines = "\n".join(f"- `{scope}`" for scope in args.write_scopes)
+            child_notes.append(
+                "\n\n# Write Scope\n"
+                "Stay strictly within these assigned file/directory paths when editing or "
+                "creating files (read-only inspection outside them is fine):\n"
+                + scope_lines
+            )
+        child_registry = self._filter_child_registry(
+            self._registry, spec=spec, allowed_mcp=allowed_mcp
+        )
         worktree = None
         if isolation == "worktree" and self._registry.remote is not None:
             # 远程工作区暂不支持 worktree：降级为共享工作区并告知
@@ -1418,13 +2526,20 @@ class Agent:
             child_registry = child_registry.fork(
                 root=subpath_in_worktree(worktree, self._registry.root)
             )
-        model_note = f"（模型：{child_model}）" if child_model else ""
+        model_parts: list[str] = []
+        if child_model:
+            model_parts.append(f"模型：{child_model}")
+        if child_effort:
+            model_parts.append(f"思考：{child_effort}")
+        model_note = f"（{' · '.join(model_parts)}）" if model_parts else ""
         self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
 
         child: Session | None = None
         answer = ""
         status = "failed"
         error: str | None = None
+        child_agent_ref: Agent | None = None
+        sub_started_mono = time.monotonic()
         try:
             try:
                 child = create_child_session(session, label=label)
@@ -1434,16 +2549,39 @@ class Agent:
             # 显式参数或父会话覆盖会写进子会话日志，之后继续与该子会话聊天仍用它
             if inherited_model is not None:
                 child.set_model(inherited_model)
+            if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
+                child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
             session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
+            sub_started_mono = time.monotonic()
+            started_extra: dict[str, Any] = {
+                "parent_call_id": call.id,
+                "kind": "subagent",
+                "isolation": isolation,
+                "depth": child.depth,
+                "reasoning_effort": child_effort,
+                "write_scopes": list(args.write_scopes or ()),
+                "allowed_mcp": sorted(allowed_mcp) if allowed_mcp is not None else None,
+            }
+            if spec is not None:
+                started_extra["role"] = spec.name
+                started_extra["injected_skills"] = list(spec.skills)
             session.record_subagent_started(
                 child_id=child.id,
                 label=label,
                 description=args.description,
                 model=child_model,
+                extra=started_extra,
             )
+            if self._active_turn is not None:
+                self._active_turn.subagents_spawned += 1
             # 子代理复用同一个工具注册表、容量池和模型客户端池，但有自己的会话与审批窗口；
             # 权限沿用父会话当前状态（只相同、不更宽），审批请求带来源标签冒泡到父级。
             progress = session.subagents[child.id]
+            progress["started_mono"] = time.monotonic()
+            if child_effort is not None:
+                progress["reasoning_effort"] = child_effort
+            if args.write_scopes:
+                progress["write_scopes"] = list(args.write_scopes)
 
             def child_status(phase: StatusPhase, detail: str) -> None:
                 """子代理内部阶段不覆盖父级；只有审批等待需要暂停父级状态行。"""
@@ -1464,21 +2602,44 @@ class Agent:
                 text = current[1] if isinstance(current, tuple) and current[0] == base else ""
                 progress["stream"] = (base, text + chunk)
 
+            child_max_turns = (
+                min(self._max_turns, self._subagent_max_turns)
+                if self._subagent_max_turns is not None
+                else self._max_turns
+            )
+            child_max_context = self._context_budget_for_model(child_model)
+            child_compact_llm = (
+                self._compact_llm
+                if (child_model == self._model and child_effort == self._reasoning_effort)
+                else child_llm
+            )
+            effective_timeout = (
+                min(float(args.timeout_seconds), self._subagents.timeout_seconds)
+                if args.timeout_seconds is not None
+                else self._subagents.timeout_seconds
+            )
             child_agent = Agent(
                 llm=child_llm,
+                compact_llm=child_compact_llm,
+                context_budget_for=self._context_budget_for,
                 judge_llm=self._judge_llm,
                 registry=child_registry,
                 approval_service=self._approval.child(child),
-                max_turns=self._max_turns,
-                max_context_tokens=self._max_context_tokens,
+                max_turns=child_max_turns,
+                subagent_max_turns=self._subagent_max_turns,
+                max_context_tokens=child_max_context,
                 compact_keep_tokens=self._compact_keep_tokens,
                 auto_compact=self._auto_compact,
                 goal_max_rounds=self._goal_max_rounds,
                 subagent_manager=self._subagents,
+                subagent_inherit_mcp=self._subagent_inherit_mcp,
                 agent_label=label,
                 model=child_model,
+                reasoning_effort=child_effort,
+                effort_resolver=self._effort_resolver,
                 model_pool=self._model_pool,
                 extra_prompt_notes=child_notes,
+                mcp_prompt_notes=child_mcp_notes,
                 features=self._features,
                 instruction_cleaning=self._instruction_cleaning,
                 cleaning_llm=self._cleaning_llm,
@@ -1486,13 +2647,14 @@ class Agent:
                 on_status=child_status,
                 on_text=child_text,
             )
+            child_agent_ref = child_agent
             try:
-                async with asyncio.timeout(self._subagents.timeout_seconds):
-                    answer = await child_agent.run(child, args.prompt)
+                async with asyncio.timeout(effective_timeout):
+                    answer = await child_agent.run(child, args.prompt, trigger="subagent")
                 status = "completed"
             except TimeoutError:
                 status = "timeout"
-                error = f"超过 {self._subagents.timeout_seconds:g} 秒被取消"
+                error = f"超过 {effective_timeout:g} 秒被取消"
             except asyncio.CancelledError:
                 status = "cancelled"
                 error = "调用被取消"
@@ -1509,6 +2671,37 @@ class Agent:
             try:
                 if child is not None:
                     summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
+                    wall_ms = ms_since(sub_started_mono)
+                    child_summary = (
+                        child_agent_ref._last_turn_summary if child_agent_ref is not None else None
+                    )
+                    done_extra: dict[str, Any] = {
+                        "parent_call_id": call.id,
+                        "kind": "subagent",
+                        "isolation": isolation,
+                        "reasoning_effort": child_effort,
+                        "wall_ms": wall_ms,
+                    }
+                    if spec is not None:
+                        done_extra["role"] = spec.name
+                    if isinstance(child_summary, dict):
+                        t_info = child_summary.get("timing_ms")
+                        if isinstance(t_info, dict):
+                            done_extra["active_ms"] = t_info.get("active", wall_ms)
+                            done_extra["approval_wait_ms"] = t_info.get("approval_wait", 0)
+                            done_extra["llm_ms"] = t_info.get("llm_total", 0)
+                            done_extra["tool_wall_ms"] = t_info.get("tool_wall", 0)
+                        c_info = child_summary.get("counts")
+                        if isinstance(c_info, dict):
+                            done_extra["counts"] = c_info
+                        if child_summary.get("error_code"):
+                            done_extra["failure_code"] = child_summary["error_code"]
+                    if status == "timeout":
+                        done_extra["failure_code"] = ReasonCode.SUBAGENT_TIMEOUT.value
+                    elif status == "failed" and "failure_code" not in done_extra:
+                        done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
+                    if worktree is not None:
+                        done_extra["worktree"] = {"branch": worktree.branch}
                     try:
                         session.record_subagent_result(
                             child_id=child.id,
@@ -1519,6 +2712,7 @@ class Agent:
                             summary=summary_text,
                             error=error,
                             model=child_model,
+                            extra=done_extra,
                         )
                     except Exception:
                         # 取消/超时路径上记录失败不能掩盖原始取消；完成路径照常上抛
@@ -1534,11 +2728,17 @@ class Agent:
             self._on_notice(f"子代理 {label} 完成：{args.description}")
             return truncate_output(answer) + worktree_note
         if status == "timeout":
+            if meta is not None:
+                meta.status = ToolStatus.TIMEOUT
+                meta.reason_code = ReasonCode.SUBAGENT_TIMEOUT
             self._on_notice(f"子代理 {label} 超时：{args.description}")
             return (
                 f"错误：SUBAGENT_TIMEOUT：子代理 {label}（{args.description}）{error}，"
                 "本次调用没有结果。可以把任务拆小后重试。"
             ) + worktree_note
+        if meta is not None:
+            meta.status = ToolStatus.FAILED
+            meta.reason_code = ReasonCode.SUBAGENT_FAILED
         self._on_notice(f"子代理 {label} 失败：{args.description}")
         return (
             f"错误：SUBAGENT_FAILED：子代理 {label}（{args.description}）执行失败："

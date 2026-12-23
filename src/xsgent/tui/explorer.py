@@ -20,6 +20,7 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Input, OptionList, Static
 
+from xsgent.app import downloads, zmodem
 from xsgent.tui.preview import (
     DocumentCache,
     PreviewDocument,
@@ -84,6 +85,16 @@ def _entries(root: Path, folder: Path) -> list[tuple[Path, bool]]:
     if folder != root:
         items.insert(0, (folder.parent, True))
     return items
+
+
+def send_to_terminal(app: Any, root: Path, text: str) -> zmodem.TransferResult:
+    """把工作区里的文件或目录经 ZMODEM（sz）发到本机：目录先打成 zip，远端文件先取回来。
+
+    界面先让出终端；路径不能下载时抛 ``downloads.DownloadError``。
+    """
+    item = downloads.plan(root, text)
+    with downloads.materialize(root, item) as path, app.suspend():
+        return zmodem.send(path)
 
 
 def _search_terms(query: str) -> tuple[list[str], list[str]]:
@@ -792,10 +803,21 @@ class Explorer(Vertical):
             return None
         return resolved if resolved.is_relative_to(self.root) else None
 
+    def _selected_download(self) -> Path | None:
+        """光标所在的可以下载的东西：文件，或目录（打成 zip）；“..” 不算。"""
+        file = self._selected_file()
+        if file is not None:
+            return file
+        index = self.options.highlighted
+        if self.git or self.history or index is None or index >= len(self.items):
+            return None
+        path, directory = self.items[index]
+        return path if directory and path != self.folder.parent else None
+
     def _update_transfer_bar(self) -> None:
         with contextlib.suppress(NoMatches):
             self.query_one("#transfer-bar", Horizontal).display = (
-                self.mode == "list" and self._selected_file() is not None
+                self.mode == "list" and self._selected_download() is not None
             )
 
     @on(events.Click, ".transfer-button")
@@ -807,44 +829,45 @@ class Explorer(Vertical):
             self.action_download()
 
     def action_upload(self) -> None:
+        """经 ZMODEM（rz）把本机的文件收进当前目录；终端不支持时会超时取消。"""
         if self.git or self.mode != "list":
+            return
+        if _remote(self.root) is not None:
+            # rz 跑在本机：目录是远端路径，本机碰巧有同名目录时会传错地方
+            self.notify("远程工作区暂不支持上传", severity="warning")
             return
         if getattr(self.app, "any_task_running", False):
             self.notify("任务结束后再传输文件")
             return
-        self._transfer(["rz", "-b"], self.folder, "上传")
+        try:
+            with self.app.suspend():
+                result = zmodem.receive(self.folder)
+        except (OSError, SuspendNotSupported) as exc:
+            self.notify(f"上传失败：{exc}", severity="error")
+            return
+        self._report(result)
         self.action_reload()
 
     def action_download(self) -> None:
+        """经 ZMODEM 把光标所在的文件发到本机；目录先打成 zip。终端不支持时会超时取消。"""
         if self.mode != "list":
             return
-        path = self._selected_file()
+        path = self._selected_download()
         if path is None:
             return
         if getattr(self.app, "any_task_running", False):
             self.notify("任务结束后再传输文件")
             return
-        name = path.name
-        if name.startswith("-"):
-            name = f"./{name}"
-        self._transfer(["sz", "-b", name], path.parent, "下载")
+        try:
+            result = send_to_terminal(self.app, self.root, str(path))
+        except (ValueError, OSError, SuspendNotSupported) as exc:
+            self.notify(f"下载失败：{exc}", severity="error")
+            return
+        self._report(result)
         self.action_reload()
 
-    def _transfer(self, command: list[str], cwd: Path, label: str) -> None:
-        if _remote(self.root) is not None:
-            # rz/sz 跑在本机：cwd 是远端路径，本机碰巧有同名目录时会传错地方
-            self.notify(f"远程工作区暂不支持{label}", severity="warning")
-            return
-        try:
-            with self.app.suspend():
-                result = subprocess.run(command, cwd=cwd, check=False)
-        except (OSError, SuspendNotSupported) as exc:
-            self.notify(f"{label}失败：{exc}", severity="error")
-            return
-        if result.returncode != 0:
-            self.notify(f"{label}结束，退出码 {result.returncode}", severity="warning")
-        else:
-            self.notify(f"{label}完成")
+    def _report(self, result: zmodem.TransferResult) -> None:
+        self.notify(result.message, severity="information" if result.ok else "warning")
 
     def _count(self) -> int:
         return len(self.commits) if self.history else len(self.items)

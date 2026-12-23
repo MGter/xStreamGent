@@ -438,16 +438,16 @@ async def test_file_search_lists_names_with_brackets(tmp_path: Path) -> None:
         assert str(listing.get_option_at_index(0).prompt) == "[文件名] x[/a]"
 
 
-def test_transfer_refuses_remote_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """rz/sz 跑在本机，远程工作区里不能拿远端路径当本机目录用。"""
+def test_upload_refuses_remote_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """rz 跑在本机，远程工作区里不能拿远端路径当本机目录用。"""
     from xsgent.tui import explorer
 
     notices: list[str] = []
     panel = explorer.Explorer(tmp_path)
     monkeypatch.setattr(explorer, "_remote", lambda root: object())
     monkeypatch.setattr(panel, "notify", lambda text, **kwargs: notices.append(text))
-    monkeypatch.setattr(explorer.subprocess, "run", lambda *a, **k: pytest.fail("不应执行"))
-    panel._transfer(["rz", "-b"], tmp_path, "上传")
+    monkeypatch.setattr(explorer.zmodem, "receive", lambda *a, **k: pytest.fail("不应执行"))
+    panel.action_upload()
     assert notices == ["远程工作区暂不支持上传"]
 
 

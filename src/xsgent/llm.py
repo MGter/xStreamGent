@@ -1,8 +1,13 @@
-"""OpenAI 兼容接口的流式客户端。
+"""模型接口的流式客户端。
 
-对外只有 LLM 类：调用 OpenAI SDK 请求流式回复，并把两类东西交给上层：
+对外只有 LLM 类：按模型名找到它所属的来源（``config.resolve_model``），请求流式回复，并把
+两类东西交给上层：
 - 模型边生成边到达的文本片段（TextDelta）；
 - 一轮结束时拼装好的完整回复（TurnComplete），其中可能包含工具调用请求。
+
+消息与工具始终是 OpenAI Chat Completions 的格式：来源的接口形式是 ``openai-chat`` 时直接用
+OpenAI SDK；其余形式（OpenAI Responses、Anthropic Messages、Gemini）交给 ``xsgent.protocols``
+在线上转换。
 """
 
 # 让类型注解延迟求值，不必担心类名还没定义。
@@ -12,9 +17,16 @@ import asyncio  # 断流重试前的退避等待
 import logging
 from collections.abc import AsyncIterator  # 异步迭代器类型，表示可用 async for 遍历
 from dataclasses import dataclass, field  # 定义数据结构的小工具
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
-from xsgent.config import Settings
+from xsgent.config import (
+    DEFAULT_API_KIND,
+    ConfigError,
+    ModelRoute,
+    Settings,
+    provider_api_key,
+    resolve_model,
+)
 from xsgent.errors import ErrorKind, classify_error
 
 # openai SDK 导入约 0.45 s，占冷启动的大头：模块加载时只导入类型，
@@ -139,7 +151,16 @@ class _StreamInterrupted(Exception):
 
 def _is_retryable(exc: Exception) -> bool:
     """连接中断、超时、限流与 5xx 可以重试；4xx（参数/鉴权错误）不重试。"""
-    return classify_error(exc) is ErrorKind.RETRYABLE
+    if classify_error(exc) is ErrorKind.RETRYABLE:
+        return True
+    # 协议适配器读流时连接断开：原始异常是 HTTP 库的传输错误（类名里不一定带 connection）
+    cause = exc.__cause__
+    return (
+        getattr(exc, "status_code", None) is None
+        and cause is not None
+        and type(cause).__module__.split(".")[0] == "httpx2"
+        and not hasattr(cause, "response")
+    )
 
 
 @dataclass
@@ -164,6 +185,10 @@ class LLM:
     def __init__(self, settings: Settings, client: AsyncOpenAI | None = None) -> None:
         """保存配置并创建 SDK 客户端；client 参数用于测试时注入假客户端。"""
         self._settings = settings  # 记住配置，后面每次请求都要用模型名
+        # 模型名 → 来源与模型 id：默认来源是顶层 base_url / api_key，其余写作 “来源 id/模型 id”
+        self._route: ModelRoute = resolve_model(settings, settings.model)
+        # 协议适配器在这一回合的工具循环里要记住的东西（如 Gemini 的 thought signature）
+        self._protocol_state: dict[str, Any] = {}
         # 自己创建的客户端要由自己关闭；测试注入的假客户端不归我们管
         self._owns_client = client is None
         # 测试注入的客户端直接用；真正的客户端等第一次请求时再创建（见 _api）
@@ -176,8 +201,8 @@ class LLM:
 
             settings = self._settings
             self._client = AsyncOpenAI(
-                api_key=settings.api_key.get_secret_value(),  # SecretStr 转回明文 key
-                base_url=settings.base_url,  # 可指向任意 OpenAI 兼容网关
+                api_key=self._api_key(),
+                base_url=self._route.provider.base_url,  # 可指向任意 OpenAI 兼容网关
                 http_client=(
                     DefaultAsyncHttpxClient(proxy=settings.proxy) if settings.proxy else None
                 ),
@@ -186,6 +211,16 @@ class LLM:
                 timeout=float(settings.llm_timeout_seconds),  # 单次请求超时
             )
         return self._client
+
+    def _api_key(self) -> str:
+        """这次请求所用来源的密钥；来源停用或没有密钥时给出能看懂的错误。"""
+        provider = self._route.provider
+        if not provider.enabled:
+            raise LLMError(f"模型来源 {provider.label} 已停用：请在设置里启用它，或换一个模型")
+        try:
+            return provider_api_key(provider)
+        except ConfigError as exc:
+            raise LLMError(str(exc)) from exc
 
     async def stream_turn(
         self,
@@ -224,15 +259,23 @@ class LLM:
         response_format: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
+        # 注入了假客户端的测试一律走 SDK 路径；真实请求按来源的接口形式分发
+        if self._route.provider.api != DEFAULT_API_KIND and self._owns_client:
+            async for event in self._stream_protocol(messages, tools, response_format):
+                yield event
+            return
         from openai import OpenAIError
 
         client = self._api()
         create_kwargs: dict[str, Any] = {
-            "model": self._settings.model,
+            "model": self._route.model,
             "messages": messages,
             "stream": True,  # 流式模式：结果分多次返回
             "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
         }
+        effort = self._settings.reasoning_effort
+        if effort is not None:  # 只在用户选了档位时才发：不认识这个参数的网关会报错
+            create_kwargs["reasoning_effort"] = {"off": "none", "max": "xhigh"}.get(effort, effort)
         if tools:  # 有工具时把工具描述一起发给模型（不传空列表，有些接口不接受）
             create_kwargs["tools"] = tools
         if response_format is not None:
@@ -302,6 +345,41 @@ class LLM:
             ),
             usage=usage,
         )
+
+    async def _stream_protocol(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam] | None,
+        response_format: dict[str, Any] | None,
+    ) -> AsyncIterator[StreamEvent]:
+        """OpenAI Chat Completions 之外的接口形式：交给协议适配器转换并请求。"""
+        from xsgent import protocols
+
+        provider, settings = self._route.provider, self._settings
+        endpoint = protocols.Endpoint(
+            api=provider.api,
+            base_url=provider.base_url,
+            api_key=self._api_key(),
+            model=self._route.model,
+            proxy=settings.proxy,
+            timeout=float(settings.llm_timeout_seconds),
+            max_retries=settings.llm_max_retries,
+            max_output_tokens=provider.max_output_tokens,
+            reasoning_effort=settings.reasoning_effort,
+        )
+        try:
+            async for event in protocols.stream_turn(
+                endpoint,
+                cast("list[dict[str, Any]]", messages),
+                cast("list[dict[str, Any]] | None", tools),
+                response_format=response_format,
+                state=self._protocol_state,
+            ):
+                yield event
+        except protocols.ProtocolStreamError as exc:  # 读流途中出错：交给 stream_turn 决定是否重试
+            raise _StreamInterrupted(LLMError(str(exc)), exc) from exc
+        except protocols.ProtocolError as exc:  # 请求阶段失败（适配器已按次数重试过）
+            raise LLMError(str(exc)) from exc
 
     async def aclose(self) -> None:
         """关闭自己创建的 HTTP 客户端，释放连接。"""

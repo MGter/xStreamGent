@@ -366,6 +366,13 @@ export async function pickRemote(start, extra = {}) {
 export async function settingsDialog() {
   const data = await attempt(callHere("settings.get"));
   if (!data) return;
+  const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
+  const defaultBase = (api) => kinds.find((kind) => kind.id === api)?.baseUrl ?? "";
+  data.providers = data.providers ?? [];
+  for (const provider of data.providers) {
+    // 密钥只写不读：界面管理的来源从空输入开始，绝不回填服务端的任何密钥字段
+    if (provider.id !== "default" && provider.source !== "config") provider.apiKey = "";
+  }
   const text = (key, label, props = {}) => {
     const input = h(props.rows ? "textarea" : "input", { value: data[key], oninput: () => { data[key] = input.value; }, ...props });
     return h("label", {}, h("span", {}, label), input);
@@ -376,6 +383,11 @@ export async function settingsDialog() {
   };
   const models = h("datalist", { id: "model-list" });
   const fillModels = (names) => models.replaceChildren(...names.map((value) => h("option", { value })));
+  const addModels = (names) => {
+    const have = new Set([...models.children].map((node) => node.value));
+    const extra = [...new Set(names)].filter((name) => name && !have.has(name));
+    if (extra.length) models.append(...extra.map((value) => h("option", { value })));
+  };
   fillModels(data.models);
   const modelField = (key, label, placeholder = "") => {
     const field = text(key, label, { placeholder });
@@ -389,13 +401,23 @@ export async function settingsDialog() {
     if (names) { fillModels(names); toast(`${names.length} 个可选模型`); }
   };
 
+  const effortField = () => {
+    const select = h("select", { onchange: () => { data.reasoningEffort = select.value; } },
+      ...(data.efforts ?? ["auto"]).map((value) => h("option", { value }, `${value} · ${EFFORT_LABELS[value] ?? value}`)));
+    select.value = data.reasoningEffort ?? "auto";
+    return [h("label", {}, h("span", {}, "思考强度"), select),
+      h("p.dim", {}, "auto 不发送思考强度参数，由服务端决定；本会话用 /effort 单独指定时以会话为准。")];
+  };
+
   const tabs = {
     模型与网络: () => [
       data.override ? h("p.warning", {}, `本会话指定了 ${data.override}，/model default 可跟随默认值`) : null,
       modelField("model", "默认模型"), h("div", {}, button("刷新模型列表", refresh)),
       text("baseUrl", "API Base URL（请求会携带当前 API Key，请只填可信地址）"),
       text("proxy", "HTTP(S) 代理（留空使用系统代理）", { placeholder: "http://127.0.0.1:7890" }),
-      modelField("judgeModel", "目标评估模型（留空跟随主模型）")],
+      modelField("judgeModel", "目标评估模型（留空跟随主模型）"),
+      ...effortField()],
+    模型来源: () => providerEditor(data, { defaultBase, addModels }),
     对话: () => [flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，给出 3-5 个可能的后续提问（会多消耗少量 Token）")],
     身份: () => [text("userName", "你的名字"), text("agentName", "助手名字"),
       text("soul", "SOUL.md · 助手的人设、语气与习惯", { rows: 8 }), text("userProfile", "USER.md · 关于你的信息与偏好", { rows: 8 }),
@@ -409,7 +431,7 @@ export async function settingsDialog() {
         return { name: `expert-${index}`, title: "新专家", description: "", persona: "", skills: [], tools: "all", model: null, isolation: "none", pinned: true };
       },
       fields: [["name", "名字（subagent 的 role 参数，小写字母/数字/-）"], ["title", "显示名"], ["description", "什么时候找它（一句话，进主代理提示词）"],
-        ["persona", "角色设定", { rows: 5 }], ["skills", "默认 skill（逗号分隔）", { list: true }],
+        ["persona", "角色设定", { rows: 5 }], ["skills", "默认 skill（点一下选中，再点取消）", { choices: data.skillChoices }],
         ["tools", "工具范围", { options: { all: "全部工具", read_only: "只读工具" } }],
         ["isolation", "隔离方式", { options: { none: "共享工作区", worktree: "独立 worktree" } }],
         ["model", "模型（留空继承父代理）", { nullable: true }], ["pinned", "常驻：列进主代理提示词，/swarm 优先使用", { flag: true }]],
@@ -418,7 +440,7 @@ export async function settingsDialog() {
       const row = flag(skill, "enabled", "");
       $("span", row).append(h("b", {}, skill.name), h("span.dim", {}, ` [${skill.source}] `), skill.description);
       return row;
-    }), h("p.dim.prewrap", {}, `新增 skill：在下列目录建 SKILL.md，同名时后者覆盖前者\n${data.skillDirs.join("\n")}`)],
+    }), h("p.dim.prewrap", {}, `新增 skill：在下列目录建 SKILL.md，同名时后者覆盖前者\n${data.skillDirs.join("\n")}\n本机其他 agent 的 skill 只在「专家」页供选择，被专家选中才加载。`)],
     Hooks: () => [...listEditor(data.hooks, {
       label: (item) => `${item.enabled ? "●" : "○"} ${item.name} · ${item.event}`,
       create: () => ({ name: `hook-${data.hooks.length + 1}`, event: "pre_tool", matcher: "*", command: "", timeout: 30, enabled: true }),
@@ -433,9 +455,23 @@ export async function settingsDialog() {
     body.replaceChildren(...tabs[name]().filter(Boolean));
   };
   select("模型与网络");
+  // 只交回界面管理的来源：默认来源并进顶层 api/baseUrl，config.toml 里的来源不传、保持原样
+  const providerForms = () => data.providers
+    .filter((provider) => provider.id !== "default" && provider.source !== "config")
+    .map((provider) => ({
+      id: provider.id,
+      name: provider.name ?? "",
+      api: provider.api,
+      baseUrl: provider.baseUrl ?? "",
+      apiKey: provider.apiKey ?? "",
+      apiKeyEnv: provider.apiKeyEnv ?? "",
+      models: Array.isArray(provider.models) ? provider.models : splitModelNames(provider.models ?? ""),
+      maxOutputTokens: provider.maxOutputTokens === "" ? null : provider.maxOutputTokens ?? null,
+      enabled: Boolean(provider.enabled),
+    }));
   const save = async () => {
     const disabledSkills = data.skills.filter((skill) => !skill.enabled).map((skill) => skill.name);
-    if (!await attempt(callHere("settings.save", { ...data, disabledSkills }))) return;
+    if (!await attempt(callHere("settings.save", { ...data, providers: providerForms(), disabledSkills }))) return;
     box.close();
     toast("设置已保存，下次请求生效");
   };
@@ -447,6 +483,339 @@ export async function settingsDialog() {
   });
   return box;
 }
+
+/** 模型来源编辑器：默认来源 + 其他来源（界面管理的可编辑，config.toml 里的只读）。 */
+function providerEditor(data, { defaultBase, addModels }) {
+  const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
+  const providers = (data.providers = data.providers ?? []);
+  const apiLabel = (id) => kinds.find((kind) => kind.id === id)?.label ?? id ?? "";
+  const isDefault = (provider) => provider.id === "default";
+  const isConfig = (provider) => !isDefault(provider) && provider.source === "config";
+  const editable = (provider) => !isDefault(provider) && provider.source !== "config";
+  const results = new Map(); // provider → 最近一次获取模型 / 测试的结果（不放进 data，免得触发未保存提示）
+  const busy = new Map(); // provider → 正在进行的操作集合
+  const refsByProvider = new Map();
+  let editing = null;
+
+  const busyWith = (provider, kind) => busy.get(provider)?.has(kind) ?? false;
+  const setBusy = (provider, kind, on) => {
+    const set = busy.get(provider) ?? new Set();
+    if (on) set.add(kind); else set.delete(kind);
+    if (set.size) busy.set(provider, set); else busy.delete(provider);
+  };
+  const providerLabel = (provider) => provider.name?.trim() || provider.id || "未命名";
+  const baseUrlOf = (provider) => (isDefault(provider) ? data.baseUrl ?? "" : provider.baseUrl ?? "");
+  const keyStatus = (provider) => {
+    if (isDefault(provider)) {
+      return provider.hasKey
+        ? `密钥：沿用配置${provider.keyPreview ? `（${provider.keyPreview}）` : "（已设置）"}`
+        : "密钥：沿用配置（未设置）";
+    }
+    if (provider.apiKey) return "密钥：将保存新填写的密钥";
+    if (provider.apiKeyEnv) return `密钥：环境变量 ${provider.apiKeyEnv}`;
+    if (provider.hasKey) return `密钥：已保存（${provider.keyPreview || "••••"}）`;
+    return "密钥：未设置";
+  };
+  const modelsSummary = (provider) => {
+    const models = Array.isArray(provider.models) ? provider.models : [];
+    if (models.length) {
+      const head = models.slice(0, 3).join("、");
+      return `模型：手动指定 ${models.length} 个（${head}${models.length > 3 ? "…" : ""}）`;
+    }
+    const available = provider.available ?? 0;
+    return `模型：使用接口返回的全部${available ? `（可用 ${available} 个）` : ""}`;
+  };
+  const summaryText = (provider) => {
+    const fallback = defaultBase(provider.api);
+    const base = baseUrlOf(provider) || (fallback ? `默认地址 ${fallback}` : "未填写地址");
+    return `${base} · ${keyStatus(provider)} · ${modelsSummary(provider)}`;
+  };
+  const formPayload = (provider) => {
+    if (isDefault(provider)) return { id: "default", api: data.api, baseUrl: data.baseUrl ?? "" };
+    return {
+      id: provider.id ?? "",
+      name: provider.name ?? "",
+      api: provider.api ?? "",
+      baseUrl: provider.baseUrl ?? "",
+      apiKey: provider.apiKey ?? "",
+      apiKeyEnv: provider.apiKeyEnv ?? "",
+      models: Array.isArray(provider.models) ? [...provider.models] : splitModelNames(provider.models),
+      maxOutputTokens: provider.maxOutputTokens === "" ? null : provider.maxOutputTokens ?? null,
+      enabled: Boolean(provider.enabled),
+    };
+  };
+
+  const renderResult = (entry) => {
+    if (!entry) return null;
+    if (entry.pending) return h("p.dim", {}, entry.pending);
+    if (entry.error) return h("p.error.prewrap", {}, `✗ ${entry.error}`);
+    if (entry.kind === "models") {
+      const names = entry.models ?? [];
+      return h("div.provider-result.ok", {},
+        h("b", {}, `✓ 获取到 ${names.length} 个模型`),
+        names.length ? h("div.provider-models.dim", {}, names.join("、")) : null);
+    }
+    const payload = entry.payload ?? {};
+    const extra = [
+      payload.model ? `测试模型：${payload.model}` : "",
+      payload.latencyMs !== null && payload.latencyMs !== undefined ? `首个回复：${payload.latencyMs} ms` : "",
+      payload.models !== null && payload.models !== undefined ? `模型列表：${payload.models} 个` : "",
+    ].filter(Boolean).join(" · ");
+    return h("div.provider-result." + (payload.ok ? "ok" : "fail"), {},
+      h("b", {}, `${payload.ok ? "✓" : "✗"} ${payload.summary ?? "测试完成"}`),
+      ...(payload.steps ?? []).map((step) => h("div.provider-step", {}, String(step))),
+      extra ? h("div.dim", {}, extra) : null);
+  };
+  const paint = (provider) => {
+    const refs = refsByProvider.get(provider);
+    if (!refs) return;
+    refs.result.replaceChildren();
+    const node = renderResult(results.get(provider));
+    if (node) refs.result.append(node);
+    refs.modelsBtn.disabled = busyWith(provider, "models");
+    refs.testBtn.disabled = busyWith(provider, "test");
+  };
+  const paintSummary = (provider) => {
+    const refs = refsByProvider.get(provider);
+    if (!refs) return;
+    refs.summary.textContent = summaryText(provider);
+    refs.apiTag.textContent = apiLabel(isDefault(provider) ? data.api : provider.api);
+  };
+
+  const runModels = async (provider) => {
+    if (busyWith(provider, "models")) return;
+    setBusy(provider, "models", true);
+    results.set(provider, { kind: "models", pending: "正在获取模型列表…" });
+    paint(provider);
+    try {
+      const reply = await callHere("providers.models", { provider: formPayload(provider) });
+      const names = Array.isArray(reply?.models) ? reply.models : [];
+      results.set(provider, { kind: "models", models: names });
+      if (providers.includes(provider)) {
+        const prefix = provider.id && !isDefault(provider) ? `${provider.id}/` : "";
+        addModels(names.map((name) => `${prefix}${name}`));
+      }
+      toast(`获取到 ${names.length} 个模型`);
+    } catch (error) {
+      results.set(provider, { kind: "models", error: error.message });
+      toast(error.message, "error");
+    } finally {
+      setBusy(provider, "models", false);
+      paint(provider);
+    }
+  };
+  const runTest = async (provider) => {
+    if (busyWith(provider, "test")) return;
+    setBusy(provider, "test", true);
+    results.set(provider, { kind: "test", pending: "正在测试连通性（列模型并对话一次，可能需要几十秒）…" });
+    paint(provider);
+    try {
+      const payload = await callHere("providers.test", { provider: formPayload(provider) });
+      results.set(provider, { kind: "test", payload });
+      toast(`连通性测试：${payload.summary ?? (payload.ok ? "通过" : "失败")}`, payload.ok ? "info" : "error");
+    } catch (error) {
+      results.set(provider, { kind: "test", error: error.message });
+      toast(error.message, "error");
+    } finally {
+      setBusy(provider, "test", false);
+      paint(provider);
+    }
+  };
+  const remove = async (provider) => {
+    const ok = await confirmBox(`删除模型来源「${providerLabel(provider)}」？保存后它的密钥也会一起删除。`, "删除");
+    if (!ok) return;
+    const at = providers.indexOf(provider);
+    if (at >= 0) providers.splice(at, 1);
+    results.delete(provider);
+    busy.delete(provider);
+    refsByProvider.delete(provider);
+    if (editing === provider) editing = null;
+    draw();
+  };
+
+  const defaultControls = (provider) => {
+    const select = h("select", {}, ...kinds.map((kind) => h("option", { value: kind.id }, `${kind.label}（${kind.id}）`)));
+    select.value = data.api ?? kinds[0]?.id ?? "";
+    const baseInput = h("input", {
+      value: data.baseUrl ?? "", placeholder: defaultBase(select.value),
+      oninput: () => {
+        data.baseUrl = baseInput.value;
+        provider.baseUrl = baseInput.value;
+        paintSummary(provider);
+      },
+    });
+    select.onchange = () => {
+      const oldDefault = defaultBase(data.api);
+      const next = select.value;
+      const nextDefault = defaultBase(next);
+      const current = baseInput.value.trim();
+      data.api = next;
+      provider.api = next;
+      if (nextDefault && (!current || current.replace(/\/+$/, "") === oldDefault)) {
+        baseInput.value = nextDefault;
+        data.baseUrl = nextDefault;
+        provider.baseUrl = nextDefault;
+      }
+      baseInput.placeholder = nextDefault;
+      paintSummary(provider);
+    };
+    return h("div.fields.provider-form", {},
+      h("div.provider-form-row", {},
+        h("label", {}, h("span", {}, "接口形式"), select),
+        h("label", {}, h("span", {}, "API Base URL（与“模型与网络”里的地址是同一项）"), baseInput)),
+      h("p.dim", {}, "默认来源的密钥沿用配置文件里的 api_key / api_key_env；界面不显示明文，也不提供读取。"));
+  };
+
+  const editForm = (provider) => {
+    const idInput = h("input", {
+      value: provider.id ?? "", placeholder: "relay",
+      oninput: () => { provider.id = idInput.value; paintSummary(provider); },
+    });
+    const nameInput = h("input", {
+      value: provider.name ?? "", placeholder: "留空显示 id",
+      oninput: () => { provider.name = nameInput.value; paintSummary(provider); },
+    });
+    const apiSelect = h("select", {}, ...kinds.map((kind) => h("option", { value: kind.id }, `${kind.label}（${kind.id}）`)));
+    apiSelect.value = provider.api ?? kinds[0]?.id ?? "";
+    const baseInput = h("input", {
+      value: provider.baseUrl ?? "", placeholder: defaultBase(apiSelect.value),
+      oninput: () => { provider.baseUrl = baseInput.value; paintSummary(provider); },
+    });
+    apiSelect.onchange = () => {
+      const oldDefault = defaultBase(provider.api);
+      const next = apiSelect.value;
+      const nextDefault = defaultBase(next);
+      const current = baseInput.value.trim();
+      provider.api = next;
+      if (nextDefault && (!current || current.replace(/\/+$/, "") === oldDefault)) {
+        baseInput.value = nextDefault;
+        provider.baseUrl = nextDefault;
+      }
+      baseInput.placeholder = nextDefault;
+      paintSummary(provider);
+    };
+    const keyPlaceholder = provider.hasKey
+      ? `已保存${provider.keyPreview ? `（${provider.keyPreview}）` : ""}，留空沿用`
+      : "未设置密钥；填写后保存（或改用环境变量）";
+    const keyInput = h("input", {
+      type: "password", autocomplete: "off", value: provider.apiKey ?? "", placeholder: keyPlaceholder,
+      oninput: () => { provider.apiKey = keyInput.value; paintSummary(provider); },
+    });
+    const envInput = h("input", {
+      value: provider.apiKeyEnv ?? "", placeholder: "例如 RELAY_API_KEY",
+      oninput: () => { provider.apiKeyEnv = envInput.value; paintSummary(provider); },
+    });
+    const modelsInput = h("textarea", {
+      rows: 3,
+      value: Array.isArray(provider.models) ? provider.models.join("\n") : String(provider.models ?? ""),
+      placeholder: "每行或逗号分隔一个模型名；留空使用接口返回的全部模型",
+      oninput: () => { provider.models = splitModelNames(modelsInput.value); paintSummary(provider); },
+    });
+    const maxInput = h("input", {
+      type: "number", min: "1", value: provider.maxOutputTokens ?? "",
+      placeholder: "留空使用默认（Anthropic 默认 8192）",
+      oninput: () => { provider.maxOutputTokens = maxInput.value === "" ? null : maxInput.value; },
+    });
+    const enabledInput = h("input", {
+      type: "checkbox", checked: Boolean(provider.enabled),
+      onchange: () => { provider.enabled = enabledInput.checked; },
+    });
+    return h("div.fields.provider-form", {},
+      h("label", {}, h("span", {}, "来源 id（小写字母、数字、连字符、下划线；也是模型名前缀）"), idInput),
+      h("label", {}, h("span", {}, "显示名（留空显示 id）"), nameInput),
+      h("div.provider-form-row", {},
+        h("label", {}, h("span", {}, "接口形式"), apiSelect),
+        h("label", {}, h("span", {}, "API Base URL（留空用该接口默认地址）"), baseInput)),
+      h("div.provider-form-row", {},
+        h("label", {}, h("span", {}, "API Key（只写不读，留空沿用已保存的）"), keyInput),
+        h("label", {}, h("span", {}, "API Key 环境变量名（可选，优先于上面的密钥）"), envInput)),
+      h("label", {}, h("span", {}, "模型列表"), modelsInput),
+      h("div.provider-form-row", {},
+        h("label", {}, h("span", {}, "最大输出 Token（可选）"), maxInput),
+        h("label.check", {}, enabledInput, h("span", {}, "启用这个来源"))),
+      h("p.dim", {}, "密钥只写不读：界面不会回显已保存的密钥，留空即沿用；保存或测试时用上面表单当前的值。"));
+  };
+
+  const renderCard = (provider, { defaultCard = false } = {}) => {
+    const canEdit = editable(provider);
+    const apiTag = h("span.badge", {}, apiLabel(defaultCard ? data.api : provider.api));
+    const sourceTag = h("span.badge", {},
+      defaultCard ? "默认 · 沿用配置文件密钥" : isConfig(provider) ? "config.toml · 只读" : "界面管理");
+    const summary = h("div.provider-summary.dim");
+    const toggle = canEdit
+      ? h("input", {
+        type: "checkbox", checked: Boolean(provider.enabled), title: "启用/停用这个来源", ariaLabel: "启用这个来源",
+        onchange: () => { provider.enabled = toggle.checked; },
+      })
+      : h("span.badge", {}, provider.enabled ? "已启用" : "已停用");
+    const modelsBtn = button("获取模型", () => runModels(provider));
+    const testBtn = button("测试", () => runTest(provider));
+    const actions = h("div.provider-actions", {},
+      canEdit ? button(editing === provider ? "收起" : "编辑", () => { editing = editing === provider ? null : provider; draw(); }) : null,
+      modelsBtn, testBtn,
+      canEdit ? button("删除", () => remove(provider), "danger") : null);
+    const result = h("div.provider-result-wrap");
+    const card = h("div.provider-card", {},
+      h("div.provider-head", {},
+        toggle,
+        h("b", {}, defaultCard ? "默认来源" : providerLabel(provider)),
+        !defaultCard && provider.name && provider.name !== provider.id ? h("span.dim", {}, `（${provider.id}）`) : null,
+        apiTag, sourceTag, h("span.spacer"), actions),
+      summary,
+      defaultCard ? defaultControls(provider) : canEdit && editing === provider ? editForm(provider) : null,
+      canEdit && editing !== provider ? h("div.dim", {}, "来源 id 同时是模型名前缀（例如 relay/model）；默认来源直接写模型名。") : null,
+      result);
+    refsByProvider.set(provider, { summary, apiTag, result, modelsBtn, testBtn });
+    paintSummary(provider);
+    paint(provider);
+    return card;
+  };
+
+  const addProvider = () => {
+    let index = 1;
+    while (providers.some((item) => item.id === `provider-${index}`)) index++;
+    const api = kinds[0]?.id ?? "openai-chat";
+    const draft = {
+      id: `provider-${index}`, name: "", api, apiLabel: apiLabel(api), baseUrl: defaultBase(api),
+      hasKey: false, keyPreview: "", apiKey: "", apiKeyEnv: "", models: [], available: 0,
+      maxOutputTokens: null, enabled: true, source: "ui", readonly: false,
+    };
+    providers.push(draft);
+    editing = draft;
+    draw();
+  };
+
+  const root = h("div.providers");
+  function draw() {
+    refsByProvider.clear();
+    const defaultRow = providers.find((provider) => isDefault(provider));
+    const others = providers.filter((provider) => !isDefault(provider));
+    root.replaceChildren(
+      h("p.dim", {}, "模型全名是「来源 id/模型名」（默认来源直接写模型名）。可以添加多个来源并在「默认模型」里选择；密钥只写不读，留空沿用。config.toml 里的来源在这里只读，保存不会改动它们。"),
+      defaultRow ? renderCard(defaultRow, { defaultCard: true }) : null,
+      h("div.provider-section-head", {}, h("b", {}, "其他来源"), h("span.spacer"), button("新增来源", addProvider)),
+      others.length
+        ? h("div.provider-list", {}, others.map((provider) => renderCard(provider)))
+        : h("p.dim", {}, "还没有其他模型来源。点「新增来源」添加。"));
+  }
+  draw();
+  return [root];
+}
+
+const EFFORT_LABELS = {
+  auto: "自动（不指定，由服务端决定）",
+  off: "关闭思考",
+  minimal: "最少",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "很高",
+  max: "最高",
+  ultra: "超强",
+  persistent: "持久",
+};
+
+const splitModelNames = (value) => String(value ?? "").split(/[\n,]/).map((part) => part.trim()).filter(Boolean);
 
 /** 录制快捷键：点按钮后按下新的组合键；合法性与 TUI 共用服务端规则，保存时校验。 */
 function keyEditor(data) {
@@ -473,6 +842,29 @@ function keyEditor(data) {
   return [...rows, h("p.dim", {}, "与 TUI 共用一份键位；部分 Ctrl 组合键（如 Ctrl+T、Ctrl+W）会被浏览器占用。"), reset];
 }
 
+/** 多选按钮：每个候选一个按钮，点一下选中、再点取消；已选的排在最前，可按名字或说明筛选。 */
+function chipPicker(item, key, title, choices) {
+  const missing = item[key].filter((name) => !choices.some((choice) => choice.name === name))
+    .map((name) => ({ name, description: "本机找不到这个 skill", source: "未找到" }));
+  const all = [...missing, ...choices].sort((a, b) => item[key].includes(b.name) - item[key].includes(a.name));
+  const count = h("span", {});
+  const box = h("div.chips");
+  const filter = h("input", { type: "search", placeholder: "筛选：输入 skill 名或说明里的词", oninput: () => draw() });
+  const draw = () => {
+    const needle = filter.value.trim().toLowerCase();
+    count.textContent = `${title} · 已选 ${item[key].length} / 共 ${all.length}`;
+    box.replaceChildren(...all.filter((choice) => !needle || `${choice.name} ${choice.description}`.toLowerCase().includes(needle)).map((choice) => {
+      const on = item[key].includes(choice.name);
+      return h("button.chip" + (on ? ".active" : ""), {
+        type: "button", title: `[${choice.source}] ${choice.description}`, "aria-pressed": String(on),
+        onclick: () => { item[key] = on ? item[key].filter((name) => name !== choice.name) : [...item[key], choice.name]; draw(); },
+      }, choice.name);
+    }));
+  };
+  draw();
+  return h("div.picker", {}, count, filter, box);
+}
+
 /** 左列表右表单的编辑器：专家与 Hooks 共用。 */
 function listEditor(items, { label, create, fields }) {
   let index = items.length ? 0 : -1;
@@ -486,6 +878,7 @@ function listEditor(items, { label, create, fields }) {
       const input = h("input", { type: "checkbox", checked: item[key], onchange: () => set(input.checked) });
       return h("label.check", {}, input, h("span", {}, title));
     }
+    if (options.choices) return chipPicker(item, key, title, options.choices);
     let input;
     if (options.options) {
       input = h("select", { onchange: () => set(input.value) }, ...Object.entries(options.options).map(([value, text]) => h("option", { value }, text)));
