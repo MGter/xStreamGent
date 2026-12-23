@@ -2862,7 +2862,7 @@ class XsgentApp(App[None]):
         call = view.renderer.last_call
         change = (
             write_file_change(call, view.root)
-            if request.tool_name in ("write_file", "edit_file")
+            if request.tool_name in ("write_file", "edit_file", "multi_edit")
             else None
         )
         immediate = view is self._view and not isinstance(self.screen, ModalScreen)

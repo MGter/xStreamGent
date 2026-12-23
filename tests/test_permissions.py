@@ -53,7 +53,8 @@ def test_read_only_denies_side_effects() -> None:
     state = PermissionState(SandboxMode.READ_ONLY)
     assert decide_permission(state, tool_name="read_file") is PermissionDecision.ALLOW
     assert decide_permission(state, tool_name="run_command") is PermissionDecision.ALLOW
-    assert decide_permission(state, tool_name="write_file") is PermissionDecision.DENY
+    for name in ("write_file", "edit_file", "multi_edit"):
+        assert decide_permission(state, tool_name=name) is PermissionDecision.DENY
 
 
 def test_workspace_write_allows_sandboxed_tools() -> None:

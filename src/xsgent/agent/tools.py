@@ -131,10 +131,9 @@ class WriteFileArgs(BaseModel):
     )
 
 
-class EditFileArgs(BaseModel):
-    """在已有文件里做精确字符串替换；可选地申请一次性升权。"""
+class FileEdit(BaseModel):
+    """一次精确字符串替换。"""
 
-    path: str = Field(description="文件路径，相对工作目录")
     old_string: str = Field(
         description=(
             "要被替换的原文，必须与文件内容逐字一致（含缩进与空白）；"
@@ -145,6 +144,10 @@ class EditFileArgs(BaseModel):
     replace_all: bool = Field(
         default=False, description="为 true 时替换所有匹配；默认 false 要求匹配唯一"
     )
+
+
+class _EditTarget(BaseModel):
+    path: str = Field(description="文件路径，相对工作目录")
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
         description=(
@@ -156,6 +159,16 @@ class EditFileArgs(BaseModel):
         default=None,
         description="申请升权的一句话理由，会展示给用户并写入审计日志。",
     )
+
+
+class EditFileArgs(_EditTarget, FileEdit):
+    """在已有文件里做精确字符串替换；可选地申请一次性升权。"""
+
+
+class MultiEditArgs(_EditTarget):
+    """对同一文件按顺序应用替换。"""
+
+    edits: list[FileEdit] = Field(min_length=1, description="每项匹配上一项替换后的内容")
 
 
 class RunCommandArgs(BaseModel):
@@ -456,23 +469,45 @@ def _edit_diff(old_text: str, new_text: str, shown: str) -> str:
     return "\n".join(diff)
 
 
-async def _edit_file(args: EditFileArgs, context: ToolContext) -> str:
-    """edit_file 工具的实现：精确字符串替换，保留原有换行风格。"""
+def _apply_edit(text: str, path: str, args: FileEdit) -> tuple[str, int]:
+    if args.old_string == "":
+        raise ToolError("old_string 不能为空；新建或整体重写文件请用 write_file")
+    if args.old_string == args.new_string:
+        raise ToolError("old_string 与 new_string 相同，没有需要修改的内容")
+    old, new = args.old_string, args.new_string
+    count = text.count(old)
+    if count == 0 and "\r\n" in text and "\r\n" not in old:
+        # Windows 换行文件：模型给的是 \n，按文件风格换算后再试
+        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
+        count = text.count(old)
+    if count == 0:
+        raise ToolError(
+            f"在 {path} 里没有找到 old_string。请确认缩进、空白与文件完全一致"
+            "（read_file 输出的行号前缀不属于文件内容），必要时重新 read_file。"
+        )
+    if count > 1 and not args.replace_all:
+        raise ToolError(
+            f"old_string 在 {path} 里匹配到 {count} 处：加入更多上下文使其唯一，"
+            "或设置 replace_all=true 全部替换。"
+        )
+    updated = text.replace(old, new) if args.replace_all else text.replace(old, new, 1)
+    return updated, count
+
+
+async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -> str:
+    """在内存中依次替换，全部成功后写一次并生成最终差异。"""
+    multi = isinstance(args, MultiEditArgs)
     policy = context.effective_policy
     path = context.resolve_path(args.path, for_write=True)
     if policy.mode is SandboxMode.READ_ONLY:
         raise ToolError(
             f"[sandbox: file-write denied under read-only mode] {args.path}。"
-            + escalation_hint(policy.mode, tool_name="edit_file")
+            + escalation_hint(policy.mode, tool_name="multi_edit" if multi else "edit_file")
         )
     if path.is_dir():
         raise ToolError(f"目标是目录，不是文件：{args.path}")
     if not path.exists():
         raise ToolError(f"文件不存在：{args.path}；新建文件请用 write_file")
-    if args.old_string == "":
-        raise ToolError("old_string 不能为空；新建或整体重写文件请用 write_file")
-    if args.old_string == args.new_string:
-        raise ToolError("old_string 与 new_string 相同，没有需要修改的内容")
     context.check_writable(path, args.path)
     try:
         # 按字节读写，保留原文件的 \r\n 等换行风格
@@ -482,30 +517,23 @@ async def _edit_file(args: EditFileArgs, context: ToolContext) -> str:
     except OSError as exc:
         raise ToolError(f"读取文件失败：{exc}") from exc
 
-    old, new = args.old_string, args.new_string
-    count = text.count(old)
-    if count == 0 and "\r\n" in text and "\r\n" not in old:
-        # Windows 换行文件：模型给的是 \n，按文件风格换算后再试
-        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
-        count = text.count(old)
-    if count == 0:
-        raise ToolError(
-            f"在 {args.path} 里没有找到 old_string。请确认缩进、空白与文件完全一致"
-            "（read_file 输出的行号前缀不属于文件内容），必要时重新 read_file。"
-        )
-    if count > 1 and not args.replace_all:
-        raise ToolError(
-            f"old_string 在 {args.path} 里匹配到 {count} 处：加入更多上下文使其唯一，"
-            "或设置 replace_all=true 全部替换。"
-        )
-    updated = text.replace(old, new) if args.replace_all else text.replace(old, new, 1)
+    updated = text
+    replaced = 0
+    edits = args.edits if isinstance(args, MultiEditArgs) else [args]
+    for index, edit in enumerate(edits, 1):
+        try:
+            updated, count = _apply_edit(updated, args.path, edit)
+        except ToolError as exc:
+            if multi:
+                raise ToolError(f"第 {index} 项替换失败，未写入文件：{exc}") from exc
+            raise
+        replaced += count
     try:
         path.write_bytes(updated.encode("utf-8"))
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
     context.record_file(path)
     shown = context.display_path(path).as_posix()
-    replaced = count if args.replace_all else 1
     from xsgent.agent.syntax_check import syntax_note
 
     diff = _edit_diff(text, updated, shown)
@@ -772,7 +800,7 @@ def _prune_unused_defs(schema: dict[str, Any]) -> None:
 
 
 ESCALATION_FIELDS = ("sandbox_permissions", "justification")
-ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "run_command"})
+ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command"})
 
 
 _CURRENT_TELEMETRY: contextvars.ContextVar[ToolExecMeta | None] = contextvars.ContextVar(
@@ -1039,6 +1067,19 @@ def build_default_registry(
                 "沙箱规则与 write_file 相同。"
             ),
             args_model=EditFileArgs,
+            handler=_edit_file,
+        )
+    )
+
+    registry.register(
+        Tool(
+            name="multi_edit",
+            description=(
+                "先 read_file 读取文件，再按 edits 顺序对同一文件做精确替换。"
+                "每项默认必须唯一，可设 replace_all=true。全部成功才写入一次，"
+                "返回总替换次数和合并 diff。沙箱规则与 edit_file 相同。"
+            ),
+            args_model=MultiEditArgs,
             handler=_edit_file,
         )
     )

@@ -44,7 +44,6 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
     timing = audit.get("timing", {})
     ctx = audit.get("context_and_cache", {})
     subagents = audit.get("subagents", {})
-    skills = audit.get("skills", {})
     mcp = audit.get("mcp", {})
     tokens_cost = audit.get("tokens_and_cost", {})
 
@@ -134,7 +133,7 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
     }
     by_reason = tools.get("by_reason_code", {})
     for row in tools.get("by_tool", ()):
-        if row.get("tool") in ("edit_file", "write_file"):
+        if row.get("tool") in ("edit_file", "multi_edit", "write_file"):
             edit_calls += int(row.get("calls", 0))
             edit_errors += int(row.get("errors", 0))
     friction_count = sum(int(by_reason.get(code, 0)) for code in edit_reasons)
@@ -145,7 +144,7 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
                 "medium",
                 "tool_ux",
                 "C-tool",
-                f"edit_file/write_file 失败 {edit_errors}/{edit_calls}"
+                f"edit_file/multi_edit/write_file 失败 {edit_errors}/{edit_calls}"
                 f"（摩擦码 {friction_count} 次）。",
                 "加强先读后改提示或优化符号级编辑与行号引导。",
                 count=max(edit_errors, friction_count),
@@ -172,11 +171,14 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
         )
 
     # R06: 前缀缓存抖动或命中率偏低
-    prefix_breaks = list(ctx.get("prefix_breaks", ()))
+    prefix_breaks = [b for b in ctx.get("prefix_breaks", ()) if b.get("scope") == "within_turn"]
+    cold = ctx.get("same_model_cold_starts", [])
     cache_rate = ctx.get("cache_hit_rate")
     main_calls = int(tokens_cost.get("by_purpose", {}).get("main", {}).get("calls", 0))
-    if len(prefix_breaks) >= 2 or (
-        isinstance(cache_rate, int | float) and main_calls >= 5 and cache_rate < 0.4
+    if (
+        len(cold) >= 2
+        or len(prefix_breaks) >= 2
+        or (isinstance(cache_rate, int | float) and main_calls >= 5 and cache_rate < 0.4)
     ):
         rate_str = f"{cache_rate:.0%}" if isinstance(cache_rate, int | float) else "未知"
         findings.append(
@@ -185,10 +187,12 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
                 "medium",
                 "cost",
                 "C-tool",
-                f"前缀缓存命中率偏低（{rate_str}），前缀变化 {len(prefix_breaks)} 次。",
+                f"整体缓存命中率 {rate_str}，同轮前缀变化 {len(prefix_breaks)} 次，"
+                f"跨轮同模型冷启动 {len(cold)} 次。",
                 "检查变动段（如动态注入内容）是否破坏了系统提示词从稳定到易变的排序。",
-                evidence_refs=[str(b.get("sections", "")) for b in prefix_breaks[:5]],
-                count=max(len(prefix_breaks), 1),
+                evidence_refs=[str(b.get("sections", "")) for b in prefix_breaks[:5]]
+                + [str(c.get("turn_id")) for c in cold[:5]],
+                count=max(len(prefix_breaks) + len(cold), 1),
             )
         )
 
@@ -230,40 +234,28 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
-    # R09: 零使用暴露税（Skill / MCP）
-    unused_skills = list(skills.get("unused_exposed", ()))
-    unused_mcp = list(mcp.get("unused_servers", ()))
-    total_mcp_tax = int(mcp.get("total_schema_tokens_avg", 0)) + int(
-        mcp.get("total_instructions_tokens_avg", 0)
-    )
-    if main_calls >= 5 and (unused_mcp or len(unused_skills) >= 3):
-        if unused_mcp:
-            findings.append(
-                _finding(
-                    "R09_DEAD_CONTEXT_TAX",
-                    "medium" if total_mcp_tax >= 800 else "low",
-                    "context",
-                    "B-mcp",
-                    f"{len(unused_mcp)} 个已连接 MCP 服务器零调用：{', '.join(unused_mcp[:5])}。",
-                    "按需启用或拆分子代理 mcp_servers 白名单，减少每轮固定 Schema 上下文税。",
-                    evidence_refs=unused_mcp,
-                    count=len(unused_mcp),
-                )
+    # R09：旧日志缺少逐服务器成本时，不用全量成本替代。
+    unused = set(mcp.get("unused_servers", ()))
+    costs = {
+        row["name"]: int(row.get("schema_tokens") or 0) + int(row.get("instructions_tokens") or 0)
+        for row in mcp.get("servers", ())
+        if row.get("name") in unused and not row.get("calls")
+    }
+    names = sorted((n for n in costs if costs[n] > 0), key=lambda n: -costs[n])
+    tax = sum(costs[n] for n in names)
+    if main_calls >= 5 and tax >= 800:
+        findings.append(
+            _finding(
+                "R09_DEAD_CONTEXT_TAX",
+                "medium",
+                "cost",
+                "B-mcp",
+                f"{len(names)} 个零调用 MCP 服务器合计 {tax} tokens：{', '.join(names[:5])}。",
+                "按需启用或拆分子代理 mcp_servers 白名单。",
+                evidence_refs=names,
+                count=len(names),
             )
-        if len(unused_skills) >= 3:
-            findings.append(
-                _finding(
-                    "R09_DEAD_CONTEXT_TAX",
-                    "low",
-                    "context",
-                    "B-skill",
-                    f"{len(unused_skills)} 个暴露的 Skill 零使用"
-                    f"（示例：{', '.join(unused_skills[:5])}）。",
-                    "优化 Skill description 触发词，或停用长期不用的 Skill 精简目录。",
-                    evidence_refs=unused_skills[:8],
-                    count=len(unused_skills),
-                )
-            )
+        )
 
     # R10: 子代理负 ROI（失败/超时/极短冷启动）
     sub_summary = subagents.get("summary", {})
@@ -324,3 +316,39 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
     penalty = sum(_SEVERITY_PENALTY.get(item["severity"], 0) for item in findings)
     score = max(0, min(100, 100 - penalty))
     return {"health_score": score, "findings": findings}
+
+
+SKILL_WINDOW = 30
+
+
+def evaluate_skill_window(skills: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按修改时间从新到旧传入各会话的 skills，要求完整窗口内持续暴露。"""
+    window = skills[:SKILL_WINDOW]
+    if len(window) < SKILL_WINDOW:
+        return []
+    used = {row["name"] for doc in window for row in doc.get("used", ())}
+    totals: dict[str, int] = {}
+    for index, doc in enumerate(window):
+        exposed = {row["name"]: int(row.get("desc_tokens") or 0) for row in doc.get("exposed", ())}
+        totals = {
+            name: totals.get(name, 0) + cost
+            for name, cost in exposed.items()
+            if cost > 0 and name not in used and (not index or name in totals)
+        }
+    tax = sum(totals.values()) / SKILL_WINDOW
+    if tax < 300:
+        return []
+    names = sorted(totals, key=lambda name: -totals[name])
+    return [
+        _finding(
+            "R09_DEAD_CONTEXT_TAX",
+            "low",
+            "cost",
+            "B-skill",
+            f"最近 {SKILL_WINDOW} 个会话持续暴露且从未使用的 Skill 共 {len(names)} 个，"
+            f"描述平均占用 {tax:.0f} tokens（{', '.join(names[:5])}）。",
+            "缩短描述或按项目启用 Skill。",
+            evidence_refs=names,
+            count=len(names),
+        )
+    ]

@@ -106,7 +106,11 @@ def decide_permission(
     """
     if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
         return PermissionDecision.ALLOW
-    if state.sandbox is SandboxMode.READ_ONLY and tool_name in ("write_file", "edit_file"):
+    if state.sandbox is SandboxMode.READ_ONLY and tool_name in (
+        "write_file",
+        "edit_file",
+        "multi_edit",
+    ):
         return PermissionDecision.DENY
     return PermissionDecision.ALLOW
 

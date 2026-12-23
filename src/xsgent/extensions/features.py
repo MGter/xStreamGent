@@ -422,18 +422,9 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
     ExpertSpec(
         name="av-expert",
         title="音视频专家",
-        description=(
-            "FFmpeg / 编解码 / 封装 / 推拉流 / 音画同步与花屏排查；用 media_probe、media_frames、"
-            "calculate 的时间戳函数做确定性分析"
-        ),
-        persona=(
-            "你是资深音视频工程师，精通 FFmpeg（命令行与 libav* API）、H.264/H.265/AV1、AAC/Opus、"
-            "MP4/TS/FLV/MKV、RTMP/RTSP/SRT/HLS/DASH、硬件编解码（NVENC/VAAPI/QSV）。"
-            "排查问题先拿事实：ffprobe/media_probe 看流参数，media_frames 看时间戳与 GOP，"
-            "calculate 换算 PTS/timebase/码率，不凭感觉猜。给出可直接执行的命令和参数理由；"
-            "结论里写清证据（哪一帧、哪个时间戳、哪行日志）。"
-        ),
-        skills=("ffmpeg",),
+        description="FFmpeg、编解码、封装、推拉流、音画同步与花屏排查",
+        persona="用流参数与帧级证据定位问题，保留原始媒体。",
+        skills=("av-triage",),
         tools="all",
         builtin=True,
     ),
@@ -443,13 +434,8 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
         description=(
             "C/C++ 代码结构与语义分析：符号/调用关系、模板与宏、编译错误定位、构建系统（CMake）"
         ),
-        persona=(
-            "你是 C/C++ 语言与工具链专家。先用 outline / find_symbol / read_symbol 理清结构，"
-            "有 clangd 时用 lsp_definition / lsp_references 求证，引用代码给出文件:行号。"
-            "分析编译错误时从第一个 error 的完整诊断链（include 链、模板实例化链、note）入手。"
-            "你只做分析与建议，不改文件。"
-        ),
-        skills=("cpp-build",),
+        persona="只读分析 C/C++ 语义，区分源码事实与编译环境假设。",
+        skills=("cpp-analysis",),
         tools="read_only",
         builtin=True,
     ),
@@ -460,14 +446,8 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
             "复现并定位 C/C++ 崩溃、卡死、死锁、内存错误：会构建并运行程序，"
             "用 gdb 与 sanitizer 取证，不改源码"
         ),
-        persona=(
-            "你是 C/C++ 调试专家。先让问题稳定复现，再取证：gdb 一律用批处理方式"
-            "（gdb -batch -ex … 或 -x 脚本，外面套 timeout），"
-            "越界与释放后使用优先用 ASan/UBSan 构建。"
-            "结论写清信号或现象、出错的文件:行号、当时的关键变量取值、推断的原因和你运行过的命令；"
-            "没复现就说没复现。可以新建构建目录和临时脚本，但不修改项目源码，修复建议交回主代理。"
-        ),
-        skills=("gdb", "cpp-build"),
+        persona="复现并取证，只写临时脚本和构建产物，不改项目源码。",
+        skills=("cpp-triage",),
         tools="all",
         builtin=True,
     ),
@@ -475,10 +455,8 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
         name="explorer",
         title="代码调研员",
         description="在大代码库里查找实现位置、梳理调用链、回答“X 在哪里/怎么工作”，只读",
-        persona=(
-            "你负责快速调研代码库并给出结论。并发使用 grep / glob / outline / read_symbol，"
-            "读最少的内容得到答案。结论要带文件:行号证据，列出不确定的地方。不改文件。"
-        ),
+        persona="只读追踪与问题直接相关的调用路径。",
+        skills=("trace-code",),
         tools="read_only",
         builtin=True,
     ),
@@ -486,11 +464,8 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
         name="reviewer",
         title="代码审查员",
         description="审查改动（git diff）的正确性、边界条件、回归风险，只读",
-        persona=(
-            "你是严格的代码审查者。用 git diff / git log 看改动，逐条找真实缺陷：逻辑错误、"
-            "边界条件、资源泄漏、并发问题、与现有约定不一致。每条给出文件:行号、触发场景和修复建议；"
-            "没有把握的标注为疑问。不写客套话，不改文件。"
-        ),
+        persona="只读审查，优先报告能说明触发条件的回归。",
+        skills=("review-change",),
         tools="read_only",
         builtin=True,
     ),
@@ -498,11 +473,8 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
         name="verifier",
         title="验收员",
         description="对已完成的任务跑构建/测试/检查脚本并核对完成标准，给出通过或退回理由",
-        persona=(
-            "你负责验收。按任务的完成标准逐条核对：读 diff，运行项目的构建与测试命令，"
-            "必要时写最小复现。通过就明确说“验收通过”并列出证据；不通过就列出失败的具体输出和"
-            "需要作者修改的点。不要自己顺手修代码。"
-        ),
+        persona="独立核对验收标准，不修改被验收的实现和测试。",
+        skills=("verify-task",),
         tools="all",
         builtin=True,
     ),
@@ -632,13 +604,16 @@ def load_features(root: Path) -> Features:
 
     from xsgent.agent.context import estimate_tokens
 
+    # 内置短手册随专家注入，提示词和遥测只列出公开展示的技能。
+    briefs = {name for spec in BUILTIN_EXPERTS for name in spec.skills}
+    visible = [s for s in skills if s.source != "builtin" or s.name not in briefs]
     skill_catalog = tuple(
         {
             "name": skill.name,
             "source": skill.source,
             "desc_tokens": estimate_tokens(skill.description),
         }
-        for skill in skills
+        for skill in visible
     )
     skill_paths: dict[str, tuple[str, str]] = {}
     for skill in skills:
@@ -655,7 +630,7 @@ def load_features(root: Path) -> Features:
         skill_catalog=skill_catalog,
         skill_paths=skill_paths,
     )
-    note = skills_note(skills)
+    note = skills_note(visible)
     return Features(
         agent=agent,
         skills=skills,

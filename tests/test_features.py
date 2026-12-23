@@ -58,7 +58,9 @@ def test_device_skills_are_only_for_experts(
     choices = {s.name: s for s in feat.skill_choices(tmp_path)}
     assert choices["review"].source == "device" and choices["ffmpeg"].source == "builtin"
     assert choices["notes"].description == "第一行 第二行"
-    assert [s.name for s in feat.discover_skills(tmp_path)] == ["cpp-build", "ffmpeg", "gdb"]
+    names = {s.name for s in feat.discover_skills(tmp_path)}
+    assert {"cpp-build", "ffmpeg", "gdb"} <= names
+    assert names.isdisjoint({"notes", "review"})
 
     feat.save_disabled_skills({"ffmpeg"})  # 保存停用列表不丢 extra_dirs
     assert "notes" in {s.name for s in feat.skill_choices(tmp_path)}
@@ -71,11 +73,16 @@ def test_device_skills_are_only_for_experts(
     assert loader("missing") is None
 
 
-def test_builtin_debugger_expert_uses_gdb_skill(tmp_path: Path) -> None:
-    expert = feat.load_experts()["cpp-debugger"]
-    assert expert.skills == ("gdb", "cpp-build") and expert.tools == "all"
-    loader = feat.load_features(tmp_path).agent.skill_loader
-    assert loader is not None and "gdb -batch" in (loader("gdb") or "")
+def test_builtin_experts_load_one_short_skill_each(tmp_path: Path) -> None:
+    loaded = feat.load_features(tmp_path)
+    loader = loaded.agent.skill_loader
+    assert loader is not None
+    assert "gdb -batch" in (loader("gdb") or "")
+    for expert in feat.BUILTIN_EXPERTS:
+        (name,) = expert.skills
+        assert 0 < len(loader(name) or "") <= 250
+        assert f"`{name}`" not in loaded.notes[0]
+    assert loaded.agent.experts["cpp-debugger"].tools == "all"
 
 
 async def test_skill_tool(tmp_path: Path) -> None:
@@ -134,7 +141,7 @@ async def test_hook_timeout_is_ignored(tmp_path: Path) -> None:
 def test_experts_store_roundtrip() -> None:
     experts = feat.load_experts()
     assert {"av-expert", "cpp-expert", "verifier"} <= set(experts)
-    assert experts["av-expert"].skills == ("ffmpeg",)
+    assert experts["av-expert"].skills == ("av-triage",)
     configs = [feat.ExpertConfig.from_spec(spec) for spec in experts.values()]
     configs = [c for c in configs if c.name != "explorer"]
     for config in configs:

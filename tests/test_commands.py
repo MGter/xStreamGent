@@ -597,6 +597,8 @@ async def test_plan_command_registration_and_prompt(tmp_path: Path) -> None:
     assert prompt is not None
     assert "只读规划模式" in prompt
     assert "拆分网关并发能力" in prompt
+    assert "直接执行或委派" in prompt and "等待用户确认" in prompt
+    assert "<=3" not in prompt
     assert "write_scopes" in prompt
     assert 'isolation="worktree"' in prompt
     assert "git status" not in prompt

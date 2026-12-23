@@ -98,7 +98,7 @@ def opens_by_default(message: str) -> bool:
 
 # 改文件的工具结果默认展开时最多显示的行数（新建文件按内容逐行显示为新增）
 CHANGE_VIEW_LINES = 120
-_FILE_TOOLS = ("write_file", "edit_file")
+_FILE_TOOLS = ("write_file", "edit_file", "multi_edit")
 
 
 @dataclass(frozen=True)
@@ -225,7 +225,7 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
     其他工具、参数不合法、文件在工作区外或读取失败时返回 None；
     工作区外的文件绝不读取旧内容，避免借审批弹窗探测文件。
     """
-    if call is None or call.name not in ("write_file", "edit_file"):
+    if call is None or call.name not in ("write_file", "edit_file", "multi_edit"):
         return None
     try:
         args = json.loads(call.arguments or "{}")
@@ -235,7 +235,7 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
         return None
     raw_path = args.get("path")
     content = args.get("content")
-    if call.name == "edit_file":
+    if call.name in ("edit_file", "multi_edit"):
         content = ""  # 占位，读到旧内容后再按替换规则算出新内容
     if not isinstance(raw_path, str) or not isinstance(content, str) or not raw_path:
         return None
@@ -248,10 +248,22 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
         if not resolved.is_relative_to(base):
             return None
         existed = resolved.is_file()
-        old_text = resolved.read_text(encoding="utf-8") if existed else ""
+        if call.name == "multi_edit":
+            old_text = resolved.read_bytes().decode("utf-8")
+        else:
+            old_text = resolved.read_text(encoding="utf-8") if existed else ""
     except (OSError, UnicodeDecodeError, RuntimeError):
         return None
-    if call.name == "edit_file":
+    if call.name == "multi_edit":
+        from xsgent.agent.tools import MultiEditArgs, ToolError, _apply_edit
+
+        try:
+            content = old_text
+            for edit in MultiEditArgs.model_validate(args).edits:
+                content, _ = _apply_edit(content, raw_path, edit)
+        except (ValueError, ToolError):
+            return None
+    elif call.name == "edit_file":
         old_string = args.get("old_string")
         new_string = args.get("new_string")
         if not existed or not isinstance(old_string, str) or not isinstance(new_string, str):

@@ -418,7 +418,7 @@ _READ_TOOLS = frozenset({"read_file", "outline", "read_symbol", "result_read"})
 _SEARCH_TOOLS = frozenset(
     {"grep", "glob", "list_dir", "web_search", "find_symbol", "result_search"}
 )
-_EDIT_TOOLS = frozenset({"write_file", "edit_file", "lsp_rename"})
+_EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "lsp_rename"})
 _DELEGATE_TOOLS = frozenset({"subagent", "swarm"})
 
 

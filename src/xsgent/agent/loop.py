@@ -10,6 +10,7 @@ import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
 from collections.abc import Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
+from datetime import datetime
 from pathlib import Path  # 工作区根目录
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +49,7 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
     describe_outcome,
     ensure_cleaned,
 )
+from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
     is_wider_mode,
@@ -373,7 +375,7 @@ class EscalationRequest:
         self.justification = justification
 
 
-ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "run_command"})
+ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command"})
 
 
 def parse_escalation(
@@ -447,7 +449,7 @@ def _project_note(
     return note or bootstrap
 
 
-def _environment_for(registry: ToolRegistry) -> str:
+def _environment_for(registry: ToolRegistry, session: Session) -> str:
     """环境信息：本地工作区现场采集；远程工作区取远端宿主采集的（会话内缓存）。"""
     if registry.remote is not None:
         try:
@@ -457,7 +459,23 @@ def _environment_for(registry: ToolRegistry) -> str:
             return (
                 f"\n\n# Environment\n- Remote workspace via SSH: {registry.remote.target.display()}"
             )
-    return environment_note(registry.root)
+    now = None
+    with contextlib.suppress(ValueError):
+        now = datetime.fromisoformat(session.created_at)
+    return environment_note(registry.root, now=now)
+
+
+def _session_environment(registry: ToolRegistry, session: Session, *, persist: bool) -> str:
+    """预览只读，正式回合首次采集后跨 Agent 和进程复用同一工作区的快照。"""
+    workspace = registry.remote.target.display() if registry.remote else str(registry.root)
+    snapshot = session.environment_snapshot
+    if snapshot is not None and snapshot[0] == workspace:
+        return snapshot[1]
+    note = _environment_for(registry, session)
+    if persist:
+        session.environment_snapshot = (workspace, note)
+        session.record_telemetry("session/environment", {"workspace": workspace, "note": note})
+    return note
 
 
 def compose_system_prompt(
@@ -471,7 +489,7 @@ def compose_system_prompt(
 ) -> str:
     """按会话当前状态拼出系统提示词。Agent 每轮用它，TUI / ``/prompt`` 预览也用它，保证一致。
 
-    environment 为 None 时现场采集一次环境信息（Agent 会在会话内缓存后传入）。
+    environment 为 None 时优先复用会话快照，尚无快照时现场采集。
     instruction_cleaning 只查清洗缓存，不调模型（生成由 Agent 在回合开始时完成）。
     """
     sandbox_backend = (
@@ -497,7 +515,9 @@ def compose_system_prompt(
         persona_note=persona_prompt_note(),  # 每轮重读 SOUL.md / USER.md，改完即生效
         # 每轮重读 AGENTS.md；过长的文件用清洗缓存替代
         project_note=_project_note(registry.root, session.depth, registry, instruction_cleaning),
-        environment_note=environment if environment is not None else _environment_for(registry),
+        environment_note=environment
+        if environment is not None
+        else _session_environment(registry, session, persist=False),
     )
 
 
@@ -676,7 +696,7 @@ class Agent:
         self._on_step_usage: OnStepUsage = (
             on_step_usage if on_step_usage is not None else (bound_usage or _ignore_step_usage)
         )
-        self._environment_note: str | None = None  # 首次回合时采集一次并缓存
+        self._visible_registry = registry
         # 设计 0010 遥测状态（仅内存，单回合结束后落盘 turn/completed）
         self._turn_seq = 0
         self._active_turn: TurnAccumulator | None = None
@@ -744,19 +764,24 @@ class Agent:
         return base_registry.fork(include=include)
 
     def _filter_child_notes(
-        self, allowed_mcp: set[str] | None
+        self, allowed_mcp: set[str] | None, *, spec: ExpertSpec | None = None
     ) -> tuple[list[str], dict[str, str]]:
-        """过滤子代理的额外提示词与 MCP 说明，避免未暴露工具的 MCP 说明白白占上下文。"""
-        if allowed_mcp is None:
-            return list(self._extra_prompt_notes), dict(self._mcp_prompt_notes)
+        """子会话不继承父角色，专家只预加载自己的技能，保留写入边界和插件规则。"""
         notes: list[str] = []
         for note in self._extra_prompt_notes:
-            match = _MCP_NOTE_HEADER.match(note.lstrip())
-            if match and match.group(1) not in allowed_mcp:
+            text = note.lstrip()
+            if text.startswith("# Role: "):
+                continue
+            if spec is not None and text.startswith("# Skills\nDomain playbooks"):
+                continue
+            match = _MCP_NOTE_HEADER.match(text)
+            if allowed_mcp is not None and match and match.group(1) not in allowed_mcp:
                 continue
             notes.append(note)
         mcp_notes = {
-            server: text for server, text in self._mcp_prompt_notes.items() if server in allowed_mcp
+            server: text
+            for server, text in self._mcp_prompt_notes.items()
+            if allowed_mcp is None or server in allowed_mcp
         }
         return notes, mcp_notes
 
@@ -833,7 +858,7 @@ class Agent:
             worker_registry = self._filter_child_registry(
                 registry, spec=spec, allowed_mcp=allowed_mcp
             )
-            notes, child_mcp_notes = self._filter_child_notes(allowed_mcp)
+            notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
             notes.append(note)
             if spec is not None:
                 notes.append(self._expert_prompt(spec, session=session))
@@ -970,7 +995,12 @@ class Agent:
                 "tools_schema_tokens": estimate_tokens(tools_json),
                 "prefix_sections": section_rows,
                 "exposed_skills": list(self._features.skill_catalog),
-                "exposed_mcp_servers": list(self._features.mcp_catalog),
+                "exposed_mcp_servers": [
+                    {**row, "schema_tokens": 0, "deferred": True}
+                    if self._visible_registry is not self._registry
+                    else row
+                    for row in self._features.mcp_catalog
+                ],
             },
         )
 
@@ -1227,8 +1257,7 @@ class Agent:
                 self._registry.context, spill_dir=session_spill_dir(session.path)
             )
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
-        if self._environment_note is None:
-            self._environment_note = _environment_for(self._registry)
+        environment = _session_environment(self._registry, session, persist=True)
         await self._prepare_instructions(session)
         expert_note = (
             self._features.expert_note() if self._subagents.can_delegate(session.depth) else None
@@ -1238,7 +1267,7 @@ class Agent:
             self._registry,
             extension_notes=self._effective_prompt_notes((expert_note,) if expert_note else ()),
             can_delegate=self._subagents.can_delegate(session.depth),
-            environment=self._environment_note,
+            environment=environment,
             instruction_cleaning=self._instruction_cleaning,
         )
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
@@ -1251,7 +1280,8 @@ class Agent:
                 + json.dumps(self._output_schema, ensure_ascii=False)
             )
 
-        tools: list[ChatCompletionToolParam] = self._registry.schemas(  # 工具描述，发给模型
+        self._visible_registry = discovery_registry(self._registry)
+        tools: list[ChatCompletionToolParam] = self._visible_registry.schemas(  # 工具描述，发给模型
             include_escalation=(session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS)
         )
         tools.append(todo_tool_schema())
@@ -1266,6 +1296,7 @@ class Agent:
         can_write_files = (
             self._registry.get("write_file") is not None
             or self._registry.get("edit_file") is not None
+            or self._registry.get("multi_edit") is not None
         )
         last_prompt_tokens: int | None = None  # 上一轮服务端返回的真实输入 token 数
         last_prompt_msg_count = 0  # 上一轮发送请求时 session.messages 的长度
@@ -1444,10 +1475,16 @@ class Agent:
                     continue
 
                 calls = turn.tool_calls
+                if self._visible_registry is not self._registry:
+                    calls = [resolve_mcp_call(self._registry, call) for call in calls]
                 tool_call_count += len(calls)
                 results = await self._run_tool_batch(calls, session, repeats)
                 for call, result in zip(calls, results, strict=True):
-                    if call.name in ("write_file", "edit_file") and not result.startswith("错误"):
+                    if call.name in (
+                        "write_file",
+                        "edit_file",
+                        "multi_edit",
+                    ) and not result.startswith("错误"):
                         did_write = True
                     # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
                     session.append_message(
@@ -1635,7 +1672,7 @@ class Agent:
             return True
         if call.name == "run_command":
             return self._is_parallel_safe_command(call.arguments)
-        tool = self._registry.get(call.name)
+        tool = self._registry.get(call.name) or self._visible_registry.get(call.name)
         return tool is not None and tool.read_only
 
     @staticmethod
@@ -2403,14 +2440,15 @@ class Agent:
                 workspace_root=self._registry.root,
                 session_id=session.id,
             )
-            result = await self._registry.execute(
+            executor = self._registry if tool is not None else self._visible_registry
+            result = await executor.execute(
                 call.name,
                 call.arguments,
                 policy=policy,
             )
             if read_key is not None and not result.startswith("错误"):
                 self._read_cache[read_key[0]] = (*read_key[1], call.id)
-            elif call.name in ("write_file", "edit_file"):
+            elif call.name in ("write_file", "edit_file", "multi_edit"):
                 self._read_cache.clear()  # 写过文件：保守起见全部失效
             return result
         except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
@@ -2508,7 +2546,7 @@ class Agent:
         if effort_notice:
             self._on_notice(f"[{label}] {effort_notice}")
         allowed_mcp = self._allowed_mcp_servers(spec, args.mcp_servers)
-        child_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp)
+        child_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
         if spec is not None:
             child_notes.append(self._expert_prompt(spec, session=session))
         if args.write_scopes:

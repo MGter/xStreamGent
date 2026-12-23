@@ -44,7 +44,7 @@ _PRECOMPRESSED_SUFFIXES = frozenset(
         ".pdf", ".docx", ".xlsx", ".pptx", ".woff", ".woff2",
     }
 )  # fmt: skip
-_SINGLE_FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file"})
+_SINGLE_FILE_TOOLS = frozenset({"read_file", "write_file", "edit_file", "multi_edit"})
 _INLINE_CODE = re.compile(r"`([^`\n]{1,300})`")
 _LINK_TARGET = re.compile(r"\]\(([^)\s]{1,300})\)")
 _LINE_SUFFIX = re.compile(r"(?::\d+(?:[:-]\d+)?|#L\d+(?:-L?\d+)?)$")

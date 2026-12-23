@@ -29,7 +29,7 @@ from xsgent.agent.telemetry import (
     summarize_percentiles,
 )
 from xsgent.app.audit.review import load_review
-from xsgent.app.audit.sensors import evaluate_findings
+from xsgent.app.audit.sensors import evaluate_findings, evaluate_skill_window
 from xsgent.config import ModelPrice, xsgent_home
 from xsgent.llm import TokenUsage
 from xsgent.status import is_verify_command
@@ -391,7 +391,8 @@ def build_session_audit(
 
     is_legacy = not turn_events and not tool_events and not llm_events
     if is_legacy:
-        tool_events, skill_events = _build_legacy_tool_records(events)
+        tool_events, legacy_skills = _build_legacy_tool_records(events)
+        skill_events = skill_events or legacy_skills
 
     # 基础会话信息
     title = None
@@ -561,11 +562,14 @@ def build_session_audit(
 
     # Token 与费用
     main_usage = _empty_usage()
+    cache_counts_complete = True
     by_purpose: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
     for ev in events:
         if ev.get("type") == "usage":
             _usage_add(main_usage, ev)
+            if ev.get("prompt_tokens") and ev.get("cached_tokens") is None:
+                cache_counts_complete = False
             p = str(ev.get("purpose") or "main")
             entry = by_purpose.setdefault(p, {"calls": 0, **_empty_usage()})
             entry["calls"] += 1
@@ -858,6 +862,7 @@ def build_session_audit(
                 "instructions_tokens": in_tok,
                 "startup_ms": srv.get("startup_ms"),
                 "trusted": bool(srv.get("trusted")),
+                "deferred": bool(srv.get("deferred")),
             }
         if mc_list:
             mcp_schema_samples.append(s_tax)
@@ -966,15 +971,37 @@ def build_session_audit(
         for ev in events
         if ev.get("type") == "compaction"
     ]
-    prefix_breaks = [
-        {
-            "at": ev.get("at"),
-            "step": ev.get("step"),
-            "sections": ev.get("prefix_changed_sections") or [],
-        }
-        for ev in llm_events
-        if ev.get("prefix_changed")
-    ]
+    prefix_breaks = []
+    cold_starts = []
+    previous = None
+    for ev in llm_events:
+        if ev.get("purpose", "main") != "main" or ev.get("status", "ok") != "ok":
+            continue
+        turn = ev.get("turn_id")
+        scope = "unknown"
+        if previous and previous.get("turn_id") and turn:
+            scope = "within_turn" if previous["turn_id"] == turn else "cross_turn"
+            usage = ev.get("usage") or {}
+            # 排除首次请求、模型切换、短提示和缺少缓存计数的旧记录。
+            if (
+                scope == "cross_turn"
+                and ev.get("model")
+                and ev["model"] == previous.get("model")
+                and int(usage.get("prompt_tokens") or 0) >= 1024
+                and usage.get("cached_tokens") == 0
+            ):
+                cold_starts.append({"turn_id": turn, "model": ev["model"], "at": ev.get("at")})
+        if ev.get("prefix_changed"):
+            prefix_breaks.append(
+                {
+                    "at": ev.get("at"),
+                    "step": ev.get("step"),
+                    "turn_id": turn,
+                    "scope": scope,
+                    "sections": ev.get("prefix_changed_sections") or [],
+                }
+            )
+        previous = ev
     step_curve = [
         {
             "step": idx,
@@ -1045,7 +1072,11 @@ def build_session_audit(
         swarm_info = _load_swarm_board_stats(store, session_id)
 
     total_prompt = main_usage["prompt_tokens"]
-    cache_hit_rate = round(main_usage["cached_tokens"] / total_prompt, 4) if total_prompt else None
+    cache_hit_rate = (
+        round(main_usage["cached_tokens"] / total_prompt, 4)
+        if total_prompt and cache_counts_complete
+        else None
+    )
 
     tool_speedup = round(tool_cumulative_ms / tool_wall_ms, 2) if tool_wall_ms > 0 else 1.0
     sub_wait_ms = tool_activity["delegating"]
@@ -1190,6 +1221,7 @@ def build_session_audit(
             "cache_hit_rate": cache_hit_rate,
             "compactions": compactions,
             "prefix_breaks": prefix_breaks,
+            "same_model_cold_starts": cold_starts,
             "step_curve": step_curve,
         },
         "security_audit": {
@@ -1345,6 +1377,9 @@ def build_multi_session_audit(
                 mrow["calls"] += int(ms["calls"])
                 mrow["errors"] += int(ms.get("errors", 0))
 
+    findings = evaluate_skill_window([doc["skills"] for doc in audits])
+    for fd in findings:
+        rule_totals[fd["rule_id"]] += fd["count"]
     trend = []
     for day in sorted(by_day):
         d = by_day[day]
@@ -1375,6 +1410,7 @@ def build_multi_session_audit(
         "scope": {"since_days": since_days, "cwd": cwd_key, "session_count": len(audits)},
         "trend": trend,
         "top_reason_codes": dict(reason_totals.most_common(20)),
+        "cross_session_findings": findings,
         "top_rules": dict(rule_totals.most_common(20)),
         "skills": sorted(skill_stats.values(), key=lambda x: (-x["calls"], -x["tax_tokens"])),
         "mcp": sorted(mcp_stats.values(), key=lambda x: (-x["calls"], -x["tax_tokens"])),

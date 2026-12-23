@@ -24,7 +24,7 @@ from xsgent.agent.background import JOBS
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
 from xsgent.agent.instruction_cleaning import InstructionCleaning, cached_replacements
 from xsgent.agent.loop import compose_system_prompt
-from xsgent.agent.permissions import PRESETS, confines_to_workspace
+from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.session import (
     Session,
     SessionError,
@@ -47,7 +47,7 @@ from xsgent.config import (
     resolve_model,
 )
 from xsgent.extensions import features
-from xsgent.extensions.runtime import ExtensionRuntime
+from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.project_context import collect_instruction_sources
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
 from xsgent.render import ChatRenderer
@@ -540,7 +540,9 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
         can_delegate=can_delegate,
         instruction_cleaning=_instruction_cleaning(settings, session.model or settings.model),
     )
-    schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
+    visible = preview_registry(registry, ctx.extensions)
+    escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+    schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
     if can_delegate:
         schemas.append(subagent_tool_schema())
     prompt_tokens = estimate_tokens(prompt)
@@ -943,17 +945,16 @@ def _prompt_plan(argument: str, root: Path) -> str:
         "**严格规则**：本回合禁止修改任何文件，也不要提前开始实施；先用只读工具"
         "（grep / glob / outline / read_symbol / find_symbol / read_file）充分摸清受影响模块、"
         "关键接口与现有测试，再输出结构化执行方案：\n"
-        "1. **是否需要拆分**：如果只涉及单一模块且 <=3 个文件，说明直接单代理完成即可；"
-        "如果涉及多个独立模块、前后端或独立测试集，按依赖关系拆分为有序波次"
+        "1. **是否需要拆分**：权衡并行收益、专家需求、独立验证价值与协调成本，"
+        "说明选择直接执行或委派的理由。需要拆分时按依赖关系安排有序波次"
         "（Wave 1 → Wave 2 …）。\n"
         "2. **子任务清单**（若拆分）：每项写清任务名、目标与验收标准、"
         '**互不重叠的 `write_scopes` 文件列表**、是否使用 `isolation="worktree"`、'
         "建议的 `role`/`model`/`reasoning_effort`（如简单单测/样式用 `low`/`medium`，"
         "核心设计用 `high`）以及独立验证命令。\n"
-        "3. **汇总与整体验收**：写清所有子代理完成后，主代理如何审阅并合入各 worktree 改动、"
-        "运行全量验证命令（测试 / lint / 类型检查）并给出最终汇总报告。\n"
-        "4. 方案输出完毕后停下来等待用户确认；用户确认执行后，再按波次并发调用 "
-        "`subagent` 推进并汇总。"
+        "3. **整体验收**：列出测试、lint、类型检查命令。若委派，说明如何审阅并合入改动。\n"
+        "4. 输出方案后等待用户确认。确认后按方案直接执行，或按依赖分批调用 "
+        "`subagent`，并行处理独立任务，最后统一验证并汇总。"
     )
 
 

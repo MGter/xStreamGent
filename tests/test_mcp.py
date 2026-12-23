@@ -460,3 +460,77 @@ async def test_runtime_reports_failures_and_registers_tools(
 def test_slash_completion_includes_mcp() -> None:
     assert "/mcp" in cli._slash_candidates("/m")
     assert cli._slash_candidates("/mcp re") == ["restart"]
+
+
+@pytest.mark.parametrize("allow", [True, False])
+async def test_deferred_mcp_uses_original_approval(tmp_path: Path, allow: bool) -> None:
+    from xsgent.agent.mcp_discovery import CALL, SEARCH, discovery_registry, resolve_mcp_call
+    from xsgent.agent.tools import Tool, ToolContext
+
+    registry = build_default_registry(tmp_path)
+    executed: list[dict[str, Any]] = []
+    approvals: list[str] = []
+
+    async def execute(args: dict[str, Any], context: ToolContext) -> str:
+        executed.append(args)
+        return "执行成功"
+
+    async def respond(request: ApprovalRequest) -> ApprovalOutcome:
+        approvals.append(request.tool_name)
+        return ApprovalOutcome.ALLOWED_ONCE if allow else ApprovalOutcome.REJECTED
+
+    for i in range(6):
+        registry.register(
+            Tool(
+                f"mcp__demo__test{i}",
+                "目录测试",
+                None,
+                execute,
+                source="mcp:demo",
+                requires_approval=True,
+            )
+        )
+    target = "mcp__demo__test5"
+    small = registry.fork(include=lambda t: t.name != target)
+    assert discovery_registry(small) is small
+    wrapped = ToolCall("c2", CALL, json.dumps({"name": target, "arguments": {"item": "内容"}}))
+    assert resolve_mcp_call(small, wrapped) == wrapped
+    invalid = ToolCall("bad", CALL, json.dumps({"name": "run_command", "arguments": {}}))
+    assert resolve_mcp_call(registry, invalid) == invalid
+    lookup = ToolCall("c1", SEARCH, json.dumps({"query": "demo", "limit": 2, "offset": 4}))
+    scripted = ScriptedLLM(
+        [
+            [TurnComplete(AssistantTurn("", [lookup]))],
+            [TurnComplete(AssistantTurn("", [wrapped]))],
+            [TurnComplete(AssistantTurn("done"))],
+        ]
+    )
+    from xsgent.agent.experts import AgentFeatures
+    from xsgent.agent.session import SessionStore
+    from xsgent.app.audit.aggregator import build_session_audit
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    session.permission = PermissionState.from_preset("workspace-write")
+    features = AgentFeatures(mcp_catalog=({"name": "demo", "schema_tokens": 9000},))
+    agent = Agent(
+        llm=cast(LLM, scripted),
+        registry=registry,
+        features=features,
+        approval_service=ApprovalService(session, [respond]),
+    )
+    await agent.run(session, "查询")
+    tools = scripted.requests[0]["tools"]
+    names = {t["function"]["name"] for t in tools}
+    assert {CALL, SEARCH} <= names and target not in names
+    assert tools == scripted.requests[2]["tools"]
+    result = json.loads(scripted.requests[1]["messages"][-1]["content"])
+    assert result["total"] == 6 and result["next_offset"] is None
+    assert result["tools"][1]["name"] == target
+    assert approvals == [target]
+    assert executed == ([{"item": "内容"}] if allow else [])
+    assert scripted.requests[2]["messages"][-1]["tool_call_id"] == "c2"
+    report = build_session_audit(store, session.id)
+    (server,) = report["mcp"]["servers"]
+    assert server["deferred"] and server["schema_tokens"] == 0
+    assert server["calls"] == 1

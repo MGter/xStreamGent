@@ -37,6 +37,7 @@ SYSTEM_PROMPT = (
     "# Tools\n"
     "- read_file returns numbered lines (number + tab + text); the numbers are not part of the "
     "file. Use offset/limit to page through large files.\n"
+    "- For several replacements in one file, use multi_edit with ordered edits.\n"
     "- To modify an existing file, use edit_file with an exact, unique old_string; use "
     "write_file only to create new files or to rewrite a file completely. A file must be read "
     "before it is edited or overwritten.\n"

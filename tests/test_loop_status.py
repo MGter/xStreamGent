@@ -207,3 +207,29 @@ async def test_activity_and_step_callbacks_auto_bound_from_on_status_host(tmp_pa
     start_event = next(event for event in renderer.events if event[0] == "step_start")
     assert start_event[1] > 0
     assert start_event[2] is True
+
+
+async def test_environment_survives_agent_and_session_reload(tmp_path: Path) -> None:
+    from xsgent.agent.session import SessionStore
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    scripted = ScriptedLLM([[TurnComplete(AssistantTurn("ok"))] for _ in range(2)])
+    for _ in range(2):
+        agent = Agent(
+            llm=_llm(scripted),
+            registry=build_default_registry(tmp_path),
+            approval_service=_forbidden_service(session),
+        )
+        await agent.run(session, "测试环境")
+        session = store.load(session.id)
+        assert session.environment_snapshot and str(tmp_path) in session.environment_snapshot[1]
+    assert scripted.requests[0]["messages"][0] == scripted.requests[1]["messages"][0]
+    assert store.path_for(session.id).read_text().count('"session/environment"') == 1
+    from xsgent.agent.loop import compose_system_prompt
+
+    other = tmp_path / "other"
+    other.mkdir()
+    preview = compose_system_prompt(session, build_default_registry(other))
+    assert f"Workspace root: {other}" in preview
+    assert session.environment_snapshot and session.environment_snapshot[0] == str(tmp_path)

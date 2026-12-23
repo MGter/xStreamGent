@@ -9,6 +9,7 @@ from typing import Any
 
 from xsgent.agent.session import SessionError, SessionStore
 from xsgent.app.audit.aggregator import build_session_audit
+from xsgent.app.audit.sensors import SKILL_WINDOW, evaluate_skill_window
 
 
 def build_rsi_report(
@@ -26,6 +27,7 @@ def build_rsi_report(
     cwd_key = str(cwd.resolve()) if cwd is not None else None
 
     registry: dict[str, dict[str, Any]] = {}
+    window: dict[str, dict[str, Any]] = {}
     scanned = 0
     for summary in store.list_sessions(include_archived=True):
         if cutoff is not None and summary.modified_at < cutoff:
@@ -42,6 +44,9 @@ def build_rsi_report(
             continue
         scanned += 1
         sid = doc["session"]["id"]
+
+        if len(window) < SKILL_WINDOW:
+            window[sid] = doc["skills"]
 
         for fd in doc["diagnostics"]["findings"]:
             key = f"{fd['rule_id']}:{fd['rsi_class']}"
@@ -92,6 +97,18 @@ def build_rsi_report(
             row["occurrences"] += cnt
             if len(row["samples"]) < 5:
                 row["samples"].append({"session_id": sid, "prefix": prefix})
+
+    for fd in evaluate_skill_window(list(window.values())):
+        key = f"{fd['rule_id']}:{fd['rsi_class']}"
+        registry[key] = {
+            **fd,
+            "key": key,
+            "sessions": set(window),
+            "occurrences": fd["count"],
+            "samples": [
+                {"session_id": sid, "evidence": fd["evidence_refs"][:3]} for sid in list(window)[:5]
+            ],
+        }
 
     sev_weight = {"high": 3.0, "medium": 2.0, "low": 1.0}
     items: list[dict[str, Any]] = []

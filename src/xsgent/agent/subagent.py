@@ -36,24 +36,30 @@ SUBAGENT_TOOL_DESCRIPTION = (
     "and cannot delegate further once the depth limit is reached. Only its final answer "
     "is returned as the tool result; it cannot ask the user questions. Give complete, "
     "self-contained instructions, declare disjoint write_scopes when running parallel writers, "
-    "and keep each subtask focused (typically 1-4 related files)."
+    "and give each subagent one independently verifiable outcome."
 )
 # 可委派时追加到系统提示词里的说明
-SUBAGENT_SYSTEM_NOTE = (
-    "\nSubagents & Task Decomposition:\n"
-    "- Before delegating, inspect the codebase with read-only tools (`outline`, `grep`, `glob`, "
-    "`read_file`) to map exact files and interfaces; never blindly split an unfamiliar codebase.\n"
-    "- Skip delegation for small single-module changes (<=3 files): do them directly to avoid "
-    "subagent cold-start overhead.\n"
-    "- For multi-module or multi-layer tasks, decompose into ordered waves (shared contracts / "
-    "core layer first, then independent implementations & tests in parallel). Keep each subagent "
-    "focused on 1-4 related files with non-overlapping `write_scopes`, use "
-    '`isolation="worktree"` for parallel writers, and pick a suitable `reasoning_effort` '
-    "(e.g. `low`/`medium` for routine tests or styling, `high` for complex design/debugging).\n"
-    "- External MCP tools are excluded by default unless listed in `mcp_servers`.\n"
-    "- After parallel subagents finish, review/apply their worktree diffs, run integrated checks "
-    "(tests, lint, typecheck), and report one concise consolidated summary."
-)
+SUBAGENT_SYSTEM_NOTE = """
+# Autonomous task orchestration
+- Honor user constraints including plan-only and solo requests. In swarm mode follow the swarm
+  instructions. Otherwise decide autonomously whether to use `subagent` within the authorized
+  task. No separate planning command is needed. Preserve all permission and approval rules.
+- Batch independent read-only tools in one reply to map dependencies, interfaces and risks.
+  Reassess after discovery and whenever dependencies change. Work directly on quick or tightly
+  coupled tasks. Delegate when parallel progress, specialist knowledge, isolated investigation
+  or independent verification outweigh startup and integration costs. File count and todo length
+  alone never determine delegation.
+- Track delegated outcomes, dependencies and acceptance checks in `todo_write`. Send independent
+  read-only investigations together. Resolve shared contracts first, then dispatch ready
+  implementations and independent tests together in one reply. Review and integrate prerequisites
+  before starting dependent tasks. Serialize overlapping edits.
+- Choose `role` by expert description and tool scope. Prefer read-only experts for investigation
+  or review. Omit role if no expert fits. Include context, boundaries, checks and expected evidence.
+  Match reasoning_effort to difficulty. Pass mcp_servers only when needed. Give parallel writers
+  disjoint `write_scopes` and isolation="worktree". If isolation is unavailable, serialize writes.
+- Review results and diffs, apply accepted changes and run integrated checks. On failure, inspect
+  the cause, narrow or reassign the task, or finish directly. Report one verified summary.
+"""
 # description 的最大长度（参数校验）
 MAX_SUBAGENT_DESCRIPTION_CHARS = 200
 # prompt 的最大长度，防止一次塞入离谱的大段文本

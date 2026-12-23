@@ -179,7 +179,12 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     # 父请求带 subagent 工具与说明；子请求不带（默认深度上限 1）也不带说明
     parent_tools = [t["function"]["name"] for t in llm.requests[0]["tools"]]
     assert parent_tools[-1] == SUBAGENT_TOOL_NAME
-    assert SUBAGENT_SYSTEM_NOTE in llm.requests[0]["messages"][0]["content"]
+    parent_prompt = llm.requests[0]["messages"][0]["content"]
+    assert SUBAGENT_SYSTEM_NOTE in parent_prompt
+    assert "decide autonomously" in parent_prompt
+    assert "Serialize overlapping edits" in parent_prompt
+    assert "Omit role if no expert fits" in parent_prompt
+    assert "<=3 files" not in parent_prompt
     child_tools = [t["function"]["name"] for t in llm.requests[1]["tools"]]
     assert SUBAGENT_TOOL_NAME not in child_tools
     assert SUBAGENT_SYSTEM_NOTE not in llm.requests[1]["messages"][0]["content"]
@@ -1079,9 +1084,13 @@ async def test_subagent_role_applies_expert_scope_and_persona(tmp_path: Path) ->
     )
     llm = ScriptedLLM([_tool_turn(call), _final("子结论"), _final("父结论")])
     session = SessionStore().create(tmp_path)
-    agent = _agent(tmp_path, session, llm, features=features)
+    notes = ("# Skills\nDomain playbooks unrelated", "# Role: 父专家", "# Write Scope\n限定范围")
+    agent = _agent(tmp_path, session, llm, features=features, extra_prompt_notes=notes)
     assert await agent.run(session, "委派") == "父结论"
     parent_prompt = llm.requests[0]["messages"][0]["content"]
+    assert all(note in parent_prompt for note in notes)
+    child_prompt = llm.requests[1]["messages"][0]["content"]
+    assert notes[2] in child_prompt and not any(note in child_prompt for note in notes[:2])
     assert "# Experts" in parent_prompt and "`cpp-expert`" in parent_prompt
     child = llm.requests[1]
     child_tools = {tool["function"]["name"] for tool in child["tools"]}

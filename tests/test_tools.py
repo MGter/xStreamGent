@@ -40,6 +40,7 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "read_file",
         "write_file",
         "edit_file",
+        "multi_edit",
         "run_command",
         "grep",
         "glob",
@@ -68,6 +69,64 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
     properties = write_with_escalation["function"]["parameters"]["properties"]
     assert "sandbox_permissions" in properties
     assert "justification" in properties
+
+
+async def test_multi_edit_sequential_single_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"a\r\nb\r\n")
+    registry = _registry(tmp_path)
+    await registry.execute("read_file", json.dumps({"path": path.name}))
+    writes: list[bytes] = []
+    original = Path.write_bytes
+
+    def track_write(target: Path, data: bytes) -> int:
+        writes.append(data)
+        return original(target, data)
+
+    monkeypatch.setattr(Path, "write_bytes", track_write)
+    edits = [
+        {"old_string": "a\nb", "new_string": "temp\ntemp"},
+        {"old_string": "temp", "new_string": "done", "replace_all": True},
+    ]
+    result = await registry.execute("multi_edit", json.dumps({"path": path.name, "edits": edits}))
+    assert writes == [b"done\r\ndone\r\n"]
+    assert "替换 3 处" in result and "temp" not in result
+    assert result.count("--- a/a.txt") == 1 and "-a\n-b\n+done\n+done" in result
+    await registry.execute(
+        "edit_file", json.dumps({"path": path.name, "old_string": "done\ndone", "new_string": "ok"})
+    )
+
+
+@pytest.mark.parametrize("old, new", [("missing", "x"), ("b", "x"), ("", "x"), ("b", "b")])
+async def test_multi_edit_failure_preserves_file(tmp_path: Path, old: str, new: str) -> None:
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"a b")
+    registry = _registry(tmp_path)
+    await registry.execute("read_file", json.dumps({"path": path.name}))
+    edits = [{"old_string": "a", "new_string": "b"}, {"old_string": old, "new_string": new}]
+    with pytest.raises(ToolError, match="第 2 项"):
+        await registry.execute("multi_edit", json.dumps({"path": path.name, "edits": edits}))
+    assert path.read_bytes() == b"a b"
+
+
+async def test_multi_edit_guards(tmp_path: Path) -> None:
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"a")
+    registry = _registry(tmp_path)
+    args = json.dumps({"path": path.name, "edits": [{"old_string": "a", "new_string": "b"}]})
+    with pytest.raises(ToolError, match="参数不合法"):
+        await registry.execute("multi_edit", json.dumps({"path": path.name, "edits": []}))
+    with pytest.raises(ToolError, match="read_file"):
+        await registry.execute("multi_edit", args)
+    await registry.execute("read_file", json.dumps({"path": path.name}))
+    policy = SandboxExecutionPolicy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path)
+    with pytest.raises(ToolError, match="read-only"):
+        await registry.execute("multi_edit", args, policy=policy)
+    path.write_bytes(b"aa")
+    with pytest.raises(ToolError, match="重新 read_file"):
+        await registry.execute("multi_edit", args)
 
 
 async def test_read_file_returns_content(tmp_path: Path) -> None:
@@ -313,3 +372,21 @@ async def test_additional_writable_root_is_allowed_for_write(tmp_path: Path) -> 
         policy=policy,
     )
     assert (extra / "a.txt").read_text(encoding="utf-8") == "x"
+
+
+def test_multi_edit_approval_shows_only_final_diff(tmp_path: Path) -> None:
+    from xsgent.llm import ToolCall
+    from xsgent.tui.formatting import write_file_change
+
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"first\r\nlast\r\n")
+    edits = [
+        {"old_string": "first\r\nlast", "new_string": "middle"},
+        {"old_string": "middle", "new_string": "final"},
+    ]
+    args = json.dumps({"path": path.name, "edits": edits})
+    change = write_file_change(ToolCall("c1", "multi_edit", args), tmp_path)
+    assert change and change.diff_lines == ("-first", "-last", "+final")
+    assert path.read_bytes() == b"first\r\nlast\r\n"
+    invalid = args.replace('"old_string": "middle"', '"old_string": "missing"')
+    assert write_file_change(ToolCall("c2", "multi_edit", invalid), tmp_path) is None

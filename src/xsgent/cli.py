@@ -75,7 +75,7 @@ from xsgent.config import (  # 配置加载与模型名校验
     xsgent_home,
 )
 from xsgent.extensions.mcp_client import McpManager, McpServerState  # MCP 连接状态
-from xsgent.extensions.runtime import ExtensionRuntime  # 插件与 MCP 扩展运行时
+from xsgent.extensions.runtime import ExtensionRuntime, preview_registry  # 插件与 MCP 扩展运行时
 from xsgent.llm import LLM, LLMError, TokenUsage  # 模型客户端、请求错误与用量结构
 from xsgent.remote.active import (  # 本地或远程（--remote、/remote）工作区
     origin_for,
@@ -890,7 +890,9 @@ def session_stats_text(
         can_delegate=can_delegate,
         instruction_cleaning=_instruction_cleaning(settings, session.model or settings.model),
     )
-    schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
+    visible = preview_registry(registry, extensions)
+    escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+    schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
     if can_delegate:
         schemas.append(subagent_tool_schema())
     from xsgent import model_catalog

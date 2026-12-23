@@ -384,6 +384,7 @@ class Session:
     approval_rules: list[str] = field(default_factory=list)
     # git 检查点（H9）：每个用户回合开始前的工作区快照，dict(index, ref, commit, label, at)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    environment_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
     # 最近一次 /swarm 的运行时（任务板 + 成员），供 /swarm board 查看；只在内存
@@ -1158,6 +1159,7 @@ class SessionStore:
         effort: str | None = None  # 重放出来的思考强度覆盖（None = 跟随全局）
         subagent_usage = TokenUsage()  # 子代理累计用量
         subagents: dict[str, dict[str, Any]] = {}
+        environment_snapshot: tuple[str, str] | None = None
 
         try:
             # 只读到最后一个完整行：别的进程可能正写到一半；offset 供之后检测外部改动
@@ -1178,6 +1180,10 @@ class SessionStore:
                     kind = event.get("type")
                     if kind == "meta":
                         meta = event
+                    elif kind == "session/environment":
+                        root, note = event.get("workspace"), event.get("note")
+                        if isinstance(root, str) and isinstance(note, str):
+                            environment_snapshot = (root, note)
                     elif kind == "message":
                         message = event.get("message")
                         if not isinstance(message, dict) or "role" not in message:
@@ -1427,6 +1433,7 @@ class SessionStore:
             messages = raw_messages
 
         loaded = Session(
+            environment_snapshot=environment_snapshot,
             id=session_id,
             created_at=created_at,
             cwd=cwd,

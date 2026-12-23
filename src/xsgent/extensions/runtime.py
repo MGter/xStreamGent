@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable  # 通知回调
 from pathlib import Path  # 工作区
 
+from xsgent.agent.mcp_discovery import discovery_registry
 from xsgent.agent.tools import ToolRegistry  # 每回合的工具注册表
 from xsgent.config import Settings
 from xsgent.extensions.loader import LoadedExtensions, PluginStatus, load_extensions
@@ -96,3 +97,11 @@ class ExtensionRuntime:
     async def aclose(self) -> None:
         if self.mcp is not None:
             await self.mcp.aclose()
+
+
+def preview_registry(registry: ToolRegistry, extensions: ExtensionRuntime | None) -> ToolRegistry:
+    """仅取已就绪的 MCP 工具，预览时不等待网络或启动连接。"""
+    if extensions is None or extensions.mcp is None:
+        return registry
+    ready = [t for t in extensions.mcp.registry_tools() if registry.get(t.name) is None]
+    return discovery_registry(registry.fork(extra=ready))

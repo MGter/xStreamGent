@@ -65,7 +65,7 @@ from xsgent.config import (
     normalize_reasoning_effort,
 )
 from xsgent.extensions import features as feat
-from xsgent.extensions.runtime import ExtensionRuntime
+from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.llm import LLMError, ToolCall
 from xsgent.logs import get_logger, preview
 from xsgent.remote import active as remote_active
@@ -439,7 +439,9 @@ class Hub:
                 self.settings, session.model or self.settings.model
             ),
         )
-        schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
+        visible = preview_registry(registry, self._extensions)
+        escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+        schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
         if can_delegate:
             schemas.append(subagent_tool_schema())
         return prompt, schemas
@@ -1048,7 +1050,10 @@ class Hub:
         """审批应答者：推给正在看该会话的浏览器；没人看时一直挂起，等打开会话再处理。"""
         call: ToolCall | None = view.renderer.last_call
         change = None
-        if request.tool_name in ("write_file", "edit_file") and workspace_for(view.root) is None:
+        if (
+            request.tool_name in ("write_file", "edit_file", "multi_edit")
+            and workspace_for(view.root) is None
+        ):
             change = write_file_change(call, view.root)
         same_call = call is not None and call.name == request.tool_name
         payload = {

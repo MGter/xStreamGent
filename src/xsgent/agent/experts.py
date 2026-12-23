@@ -88,7 +88,7 @@ class AgentFeatures:
             return None
         lines = "\n".join(spec.prompt_line() for spec in pinned)
         return (
-            "\n\n# Experts\nStanding expert subagents. Delegate with "
-            '`subagent(role="<name>", ...)` when a task matches; they research in their own '
-            "context and return only conclusions, keeping this conversation focused.\n" + lines
+            "\n\n# Experts\nWhen delegation is useful, select a matching expert with "
+            '`subagent(role="<name>", ...)`. Experts work in separate contexts and return '
+            "only their conclusions.\n" + lines
         )

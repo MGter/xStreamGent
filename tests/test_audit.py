@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import tarfile
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -384,6 +386,7 @@ def test_sensors_review_rsi_to_eval_and_cli(tmp_path: Path, monkeypatch: Any) ->
         "skills": {"unused_exposed": ["s1", "s2", "s3"]},
         "mcp": {
             "unused_servers": ["m1"],
+            "servers": [{"name": "m1", "schema_tokens": 1200}],
             "total_schema_tokens_avg": 1200,
             "total_instructions_tokens_avg": 0,
         },
@@ -436,3 +439,99 @@ def test_sensors_review_rsi_to_eval_and_cli(tmp_path: Path, monkeypatch: Any) ->
     assert res_dry.exit_code == 0 and "profile" in res_dry.output
     res_rsi = runner.invoke(main, ["audit", "rsi", "--since", "all"])
     assert res_rsi.exit_code == 0 and "Failure Registry" in res_rsi.output
+
+
+def test_cache_scope_and_cold_starts(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+
+    def call(turn: str, model: str, cached: int) -> None:
+        session.record_usage(
+            TokenUsage(
+                prompt_tokens=2000, cached_tokens=cached, completion_tokens=1, total_tokens=2001
+            )
+        )
+        session.record_telemetry(
+            "llm/call",
+            {
+                "turn_id": turn,
+                "model": model,
+                "prefix_changed": True,
+                "usage": {"prompt_tokens": 2000, "cached_tokens": cached},
+            },
+        )
+
+    def check(expected: int) -> dict[str, Any]:
+        doc = build_session_audit(store, session.id)
+        rows = [f for f in doc["diagnostics"]["findings"] if f["rule_id"].startswith("R06")]
+        assert [f["count"] for f in rows] == ([expected] if expected else [])
+        return doc["context_and_cache"]
+
+    for i in range(6):
+        call(str(i), "a", 1900)
+    ctx = check(0)
+    assert ctx["cache_hit_rate"] == 0.95
+    assert [b["scope"] for b in ctx["prefix_breaks"]] == ["unknown"] + ["cross_turn"] * 5
+    call("6", "b", 0)
+    call("7", "b", 0)
+    assert len(check(0)["same_model_cold_starts"]) == 1
+    call("8", "b", 0)
+    check(2)
+    session = store.create(tmp_path)
+    for _ in range(3):
+        call("one", "a", 1900)
+    check(2)
+
+
+def test_legacy_prefix_multi_edit_and_unused_mcp_cost() -> None:
+    idle = {"name": "idle", "schema_tokens": 799, "instructions_tokens": 0}
+    doc: dict[str, Any] = {
+        "tools": {"by_tool": [{"tool": "multi_edit", "calls": 3, "errors": 1}]},
+        "tokens_and_cost": {"by_purpose": {"main": {"calls": 5}}},
+        "context_and_cache": {"cache_hit_rate": 0.95, "prefix_breaks": [{}, {}]},
+        "skills": {"unused_exposed": ["a", "b", "c"]},
+        "mcp": {
+            "servers": [idle, {"name": "busy", "calls": 1, "schema_tokens": 5000}],
+            "unused_servers": ["idle"],
+            "total_schema_tokens_avg": 5799,
+        },
+    }
+    assert [f["rule_id"] for f in evaluate_findings(doc)["findings"]] == ["R04_EDIT_FRICTION"]
+    idle["instructions_tokens"] = 1
+    rows = [f for f in evaluate_findings(doc)["findings"] if f["rule_id"].startswith("R09")]
+    assert [f["evidence_refs"] for f in rows] == [["idle"]]
+
+
+def test_skill_window_and_registry(tmp_path: Path) -> None:
+    from xsgent.app.audit.sensors import evaluate_skill_window
+
+    small = {"exposed": [{"name": "small", "desc_tokens": 299}]}
+    assert not evaluate_skill_window([small] * 30)
+    store = SessionStore(tmp_path / "sessions")
+    store_epoch = int(time.time()) - 60
+    for index in range(31):
+        session = store.create(tmp_path)
+        session.record_telemetry(
+            "context/snapshot", {"exposed_skills": [{"name": "large", "desc_tokens": 300}]}
+        )
+        if index == 0:
+            session.record_telemetry("skill/used", {"skill_name": "large"})
+        os.utime(store.path_for(session.id), (store_epoch + index, store_epoch + index))
+        if index in (28, 29):
+            assert not build_multi_session_audit(store)["cross_session_findings"]
+    multi = build_multi_session_audit(store)
+    assert multi["cross_session_findings"][0]["evidence_refs"] == ["large"]
+    assert multi["top_rules"]["R09_DEAD_CONTEXT_TAX"] == 1
+    rows = build_rsi_report(store)["failure_registry"]
+    assert [row["affected_sessions"] for row in rows if row["rsi_class"] == "B-skill"] == [30]
+
+
+def test_missing_cache_counts_are_unknown(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    for _ in range(5):
+        session.record_telemetry("usage", {"prompt_tokens": 2000})
+        session.record_telemetry("llm/call", {"prefix_changed": True})
+    doc = build_session_audit(store, session.id)
+    assert doc["context_and_cache"]["cache_hit_rate"] is None
+    assert not any(f["rule_id"].startswith("R06") for f in doc["diagnostics"]["findings"])
