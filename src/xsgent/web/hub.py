@@ -32,12 +32,15 @@ from xsgent.agent.session import (
     fork_cut,
     fork_session,
 )
+from xsgent.agent.stats import build_metrics_snapshot
 from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app.commands import CompletionContext
 from xsgent.cli import (
     _handle_goal_command,
     _handle_slash_command,
+    _instruction_cleaning,
+    _preview_notes,
     _print_permission_warning,
     _run_agent_turn,
     _sandbox_backend_text,
@@ -55,6 +58,7 @@ from xsgent.config import (
     ProviderConfig,
     Settings,
     default_provider,
+    find_model_price,
     model_display,
     normalize_display_name,
     normalize_reasoning_effort,
@@ -275,9 +279,10 @@ class Hub:
         self.broadcast({"type": "toast", "text": text, "level": level})
 
     def _changed(self, view: View | None = None) -> None:
-        """会话列表（标题、状态标记）可能变了；view 的状态栏一并刷新。"""
+        """会话列表（标题、状态标记）可能变了；view 的状态栏与统计面板一并刷新。"""
         if view is not None:
             self._publish(view, {"type": "meta", "meta": self._meta(view)})
+            self._publish(view, {"type": "metrics", "metrics": self._metrics_payload(view)})
         self.broadcast({"type": "sessions"})
 
     # ---- 会话 ----------------------------------------------------------------------
@@ -290,7 +295,19 @@ class Hub:
 
     def _new_view(self, session: Session, root: Path) -> View:
         holder: list[View] = []
-        renderer = WebRenderer(session, lambda event: self._publish(holder[0], event))
+
+        def on_usage_updated() -> None:
+            if not holder:
+                return
+            current = holder[0]
+            self._publish(current, {"type": "meta", "meta": self._meta(current)})
+            self._publish(current, {"type": "metrics", "metrics": self._metrics_payload(current)})
+
+        renderer = WebRenderer(
+            session,
+            lambda event: self._publish(holder[0], event),
+            on_usage_updated=on_usage_updated,
+        )
         view = View(session, root, renderer)
         holder.append(view)
         renderer.replay(session)
@@ -379,6 +396,62 @@ class Hub:
             self._cancel_suggestions(view)
             del self.views[view.session.id]
 
+    def _metrics_payload(
+        self,
+        view: View,
+        *,
+        system_prompt: str | None = None,
+        tool_schemas: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        session = view.session
+        model_name = session.model or self.settings.model
+        budget, _ = model_catalog.effective_context_budget(self.settings, model_name)
+        return build_metrics_snapshot(
+            session,
+            max_context_tokens=budget,
+            system_prompt=system_prompt,
+            tool_schemas=tool_schemas,
+            price=find_model_price(self.settings, model_name),
+        )
+
+    def _compute_context_inputs(self, view: View) -> tuple[str, list[Any]]:
+        from xsgent.agent.loop import compose_system_prompt
+        from xsgent.agent.subagent import subagent_tool_schema
+        from xsgent.agent.todo import todo_tool_schema
+
+        session = view.session
+        registry = workspace_registry(
+            view.root,
+            confine_to_root=confines_to_workspace(session.permission),
+            provider=self._provider_for(view.root),
+            web_search=self.settings.web_search,
+        )
+        notes, can_delegate = _preview_notes(
+            self.settings, session, view.root, registry, self._extensions
+        )
+        prompt = compose_system_prompt(
+            session,
+            registry,
+            extension_notes=notes,
+            can_delegate=can_delegate,
+            instruction_cleaning=_instruction_cleaning(
+                self.settings, session.model or self.settings.model
+            ),
+        )
+        schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
+        if can_delegate:
+            schemas.append(subagent_tool_schema())
+        return prompt, schemas
+
+    async def op_metrics(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """返回当前会话的完整可视化统计快照（用量、tok/s、缓存、上下文构成与工具）。"""
+        del client
+        view = self._view(args)
+        if args.get("includeContext"):
+            prompt, schemas = await asyncio.to_thread(self._compute_context_inputs, view)
+            return self._metrics_payload(view, system_prompt=prompt, tool_schemas=schemas)
+        return self._metrics_payload(view)
+
     def _meta(self, view: View) -> dict[str, Any]:
         session, permission = view.session, view.session.permission
         remote = workspace_for(view.root)
@@ -387,6 +460,11 @@ class Hub:
             SandboxMode.READ_ONLY: "read",
             SandboxMode.DANGER_FULL_ACCESS: "danger",
         }.get(permission.sandbox, "write" if permission.preset_name != "custom" else "custom")
+        history = session.usage_history
+        latest_rate = next(
+            (s.tok_per_s for s in reversed(history) if s.tok_per_s is not None), None
+        )
+        cache_rate = session.usage.cache_hit_rate
         return {
             "id": session.id,
             "title": session.title,
@@ -400,6 +478,14 @@ class Hub:
                 "level": level,
             },
             "usage": format_count(session.usage.total_tokens),
+            "metrics": {
+                "tokens": session.usage.total_tokens,
+                "cacheRate": round(cache_rate, 4)
+                if cache_rate is not None and session.usage.prompt_tokens > 0
+                else None,
+                "tokPerSec": round(latest_rate, 1) if latest_rate is not None else None,
+                "requests": len(history),
+            },
             "root": str(view.root),
             "place": str(view.root) if remote else shorten_path(view.root, max_chars=48),
             "remote": remote.target.destination if remote is not None else None,
@@ -430,6 +516,7 @@ class Hub:
             "status": view.renderer.status_payload(),
             "approvals": [pending.payload for pending in view.approvals],
             "subagents": self._subagent_rows(view),
+            "metrics": self._metrics_payload(view),
         }
 
     async def op_hello(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:

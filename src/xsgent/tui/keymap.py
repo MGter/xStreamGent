@@ -36,6 +36,13 @@ ACTIONS: tuple[KeyAction, ...] = (
     KeyAction(
         "panel.agents", "explore('agents')", "子代理", "alt+a", "定位子代理面板；再按一次开关"
     ),
+    KeyAction(
+        "panel.metrics",
+        "explore('metrics')",
+        "统计",
+        "alt+m",
+        "用量、tok/s 与缓存可视化统计面板；再按一次开关",
+    ),
     KeyAction("settings", "settings", "设置", "alt+p", "模型、网络与快捷键设置"),
     KeyAction(
         "panel.terminal", "explore('terminal')", "终端", "alt+j", "定位终端面板；再按一次开关"

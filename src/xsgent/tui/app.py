@@ -138,6 +138,7 @@ from xsgent.tui.widgets import (
     AssistantMessage,
     GoalBar,
     JumpToLatest,
+    MetricsPanel,
     PanelCloseButton,
     PromptInput,
     ResizeHandle,
@@ -174,7 +175,7 @@ _ACTIVITY_TICK_SECONDS = 0.1
 # 最多保留多少个空闲会话的对话区（切走后再切回来不用重放）；运行中的会话不受限制
 _MAX_IDLE_VIEWS = 6
 # 右上角带 ✕ 关闭按钮的面板（与 action_explore 的面板名一致）
-_CLOSABLE_PANELS = ("sessions", "chat", "files", "git", "agents", "terminal")
+_CLOSABLE_PANELS = ("sessions", "chat", "files", "git", "agents", "metrics", "terminal")
 _CLOSE_BUTTON_TICK_SECONDS = 0.2  # 面板拖动、开关后 ✕ 跟随位置的刷新间隔
 _EXTERNAL_CHECK_SECONDS = 2.0  # 检查会话是否被别处（Web / 命令行 / 另一个 TUI）写过的间隔
 
@@ -607,6 +608,7 @@ class XsgentApp(App[None]):
                 ("files", "files-toggle"),
                 ("git", "git-toggle"),
                 ("agents", "agents-toggle"),
+                ("metrics", "metrics-toggle"),
                 ("terminal", "terminal-toggle"),
             ):
                 label = next(a.label for a in KEY_ACTIONS if a.id == f"panel.{view}")
@@ -621,6 +623,7 @@ class XsgentApp(App[None]):
             )
             self.query_one("#chat").border_title = f"{self.key_label('panel.chat')} 对话"
             self.query_one("#agents").border_title = f"{self.key_label('panel.agents')} 子代理"
+            self.query_one("#metrics").border_title = f"{self.key_label('panel.metrics')} 统计"
             for panel in self.query(Explorer):
                 panel.refresh_header()
         self._update_session_controls()
@@ -744,6 +747,7 @@ class XsgentApp(App[None]):
             yield Static("", id="settings", classes="panel-toggle")
             yield Static("", id="terminal-toggle", classes="panel-toggle")
             yield Static("", id="topbar-gap")
+            yield Static("", id="metrics-toggle", classes="topbar-action")
             yield Static("", id="help-button", classes="topbar-action")
             theme_button = Static(" ◐ ", id="theme-button", classes="topbar-action")
             theme_button.tooltip = "选择配色"
@@ -796,6 +800,7 @@ class XsgentApp(App[None]):
                 yield Explorer(self._root)
                 yield Explorer(self._root, git=True)
                 yield SubagentPanel(id="agents")
+                yield MetricsPanel(id="metrics")
         yield Static("", id="status")
         yield Static("", id="hint")
         # 每个面板右上角的 ✕：浮在最上层，按面板位置定位（见 _place_close_buttons）
@@ -840,6 +845,7 @@ class XsgentApp(App[None]):
             "files": self.query_one("#files"),
             "git": self.query_one("#git"),
             "agents": self.query_one("#agents"),
+            "metrics": self.query_one("#metrics"),
             "terminal": self.query_one("#terminal"),
         }
         self._panel_widths = {
@@ -860,7 +866,7 @@ class XsgentApp(App[None]):
         chat = self._panels["chat"]
         chat.display = self._state.chat_visible
         self.query_one("#chat-toggle").set_class(chat.display, "active")
-        for name in ("sessions", "files", "git", "agents", "terminal"):
+        for name in ("sessions", "files", "git", "agents", "metrics", "terminal"):
             panel = self._panels[name]
             visible = name in self._state.panels
             panel.display = visible
@@ -868,6 +874,8 @@ class XsgentApp(App[None]):
             if visible:
                 if isinstance(panel, Explorer):
                     panel.action_reload()
+                elif isinstance(panel, MetricsPanel):
+                    self._refresh_metrics_panel(panel)
                 elif name == "sessions":
                     self.refresh_sessions()
         self._sync_layout()
@@ -896,6 +904,7 @@ class XsgentApp(App[None]):
                 "files": self.query_one("#files"),
                 "git": self.query_one("#git"),
                 "agents": self.query_one("#agents"),
+                "metrics": self.query_one("#metrics"),
                 "terminal": self.query_one("#terminal"),
             }
             self._prompt = self.query_one(PromptInput)
@@ -912,7 +921,9 @@ class XsgentApp(App[None]):
         # 对话隐藏时终端占满中间一栏
         terminal.styles.height = "40%" if chat.display else "1fr"
         right = self.query_one("#right")
-        right.display = any(self._panels[name].display for name in ("files", "git", "agents"))
+        right.display = any(
+            self._panels[name].display for name in ("files", "git", "agents", "metrics")
+        )
         session.styles.width = self._panel_widths.get("session-pane", "21%")
         if center.display:
             right.styles.width = self._panel_widths.get("right", "31%")
@@ -931,7 +942,7 @@ class XsgentApp(App[None]):
         if self._panels["chat"].display:
             self._prompt.focus()
             return
-        for name in ("terminal", "sessions", "files", "git", "agents"):
+        for name in ("terminal", "sessions", "files", "git", "agents", "metrics"):
             panel = self._panels[name]
             if not panel.display:
                 continue
@@ -940,7 +951,7 @@ class XsgentApp(App[None]):
                 return
             if isinstance(panel, Explorer):
                 panel.options.focus()
-            elif isinstance(panel, SubagentPanel):
+            elif isinstance(panel, (SubagentPanel, MetricsPanel)):
                 panel.focus()
             else:
                 self.query_one("#sessions").focus()
@@ -1010,9 +1021,24 @@ class XsgentApp(App[None]):
         remote = workspace_for(self._root)
         if remote is not None:
             status.append(f"  ⇄ {remote.target.destination}", style="bold #6cb6ff")
+        metrics_parts = [f"{format_count(session.usage.total_tokens)} tokens"]
+        if session.usage.cache_hit_rate is not None and session.usage.cached_tokens > 0:
+            metrics_parts.append(f"缓存 {session.usage.cache_hit_rate:.0%}")
+        latest_rate = next(
+            (
+                sample.tok_per_s
+                for sample in reversed(session.usage_history)
+                if sample.tok_per_s is not None
+            ),
+            None,
+        )
+        if latest_rate is not None:
+            from xsgent.status import format_rate
+
+            metrics_parts.append(format_rate(latest_rate))
         status.append(
             f"  {shorten_path(self._root, max_chars=24)}"
-            f" · {format_count(session.usage.total_tokens)} tokens"
+            f" · {' · '.join(metrics_parts)}"
             f" · 沙箱 {_sandbox_backend_text(self._provider)} · xSgent v{__version__}",
             style="dim",
         )
@@ -1035,6 +1061,25 @@ class XsgentApp(App[None]):
             )
         with contextlib.suppress(NoMatches):
             self.query_one(GoalBar).refresh_goal(session, max_rounds=self._settings.goal_max_rounds)
+        with contextlib.suppress(NoMatches):
+            metrics = self.query_one(MetricsPanel)
+            if metrics.display:
+                self._refresh_metrics_panel(metrics)
+
+    def _refresh_metrics_panel(
+        self, panel: MetricsPanel, *, live_tok_per_s: float = 0.0
+    ) -> None:
+        from xsgent import model_catalog
+        from xsgent.config import find_model_price
+
+        model_name = self._session.model or self._settings.model
+        budget, _ = model_catalog.effective_context_budget(self._settings, model_name)
+        panel.show_session(
+            self._session,
+            max_context_tokens=budget,
+            price=find_model_price(self._settings, model_name),
+            live_tok_per_s=live_tok_per_s,
+        )
 
     def refresh_activity(self) -> None:
         """10Hz 与阶段切换时刷新输入区上方的实时活动状态行。"""
@@ -1044,6 +1089,10 @@ class XsgentApp(App[None]):
             if agents.display:
                 agents.show_session(self._session)
         snapshot = self._renderer.status_snapshot(now)
+        with contextlib.suppress(NoMatches):
+            metrics = self.query_one(MetricsPanel)
+            if metrics.display:
+                self._refresh_metrics_panel(metrics, live_tok_per_s=snapshot.live_tok_per_s)
         frame = int(now * 10)
         if self._view.approvals:
             self._pump_approvals()  # 当前会话有挂起审批：别的弹窗一关就接着弹
@@ -1280,8 +1329,11 @@ class XsgentApp(App[None]):
                 view = name.removesuffix("-toggle")
                 targets.append(HintTarget(text_at, jump(view), letter(f"panel.{view}")))
             elif widget.has_class("panel-toggle") or widget.has_class("topbar-action"):
-                action = {"settings": "settings", "help-button": "help"}.get(name, "theme")
-                targets.append(HintTarget(text_at, click(widget), letter(action)))
+                if name == "metrics-toggle":
+                    targets.append(HintTarget(text_at, jump("metrics"), letter("panel.metrics")))
+                else:
+                    action = {"settings": "settings", "help-button": "help"}.get(name, "theme")
+                    targets.append(HintTarget(text_at, click(widget), letter(action)))
             elif isinstance(widget, OptionList):
                 seen: set[int] = set()
                 for y in range(area.y, area.bottom):
@@ -1536,6 +1588,14 @@ class XsgentApp(App[None]):
             elif view in ("sessions", "chat", "files", "git", "agents", "terminal"):
                 self.action_explore(view)
 
+    @on(events.Click, "#metrics-toggle")
+    def metrics_clicked(self) -> None:
+        self.action_explore("metrics")
+
+    @on(events.Click, "#status")
+    def status_clicked(self) -> None:
+        self.action_explore("metrics")
+
     @on(events.Click, "#help-button")
     def help_clicked(self) -> None:
         self.action_show_help()
@@ -1563,6 +1623,7 @@ class XsgentApp(App[None]):
             "files": "files",
             "git": "git",
             "agents": "agents",
+            "metrics": "metrics",
             "terminal": "terminal",
         }
         widget: Any = event.widget
@@ -1704,6 +1765,7 @@ class XsgentApp(App[None]):
                 "files": self.query_one("#files"),
                 "git": self.query_one("#git"),
                 "agents": self.query_one("#agents"),
+                "metrics": self.query_one("#metrics"),
                 "terminal": self.query_one("#terminal"),
             }
             self._prompt = self.query_one(PromptInput)
@@ -1828,6 +1890,10 @@ class XsgentApp(App[None]):
             if reload:
                 panel.show_session(self._session)
             panel.focus()
+        elif isinstance(panel, MetricsPanel):
+            if reload:
+                self._refresh_metrics_panel(panel)
+            panel.focus()
         else:
             if reload:
                 self.refresh_sessions()
@@ -1847,7 +1913,7 @@ class XsgentApp(App[None]):
             self._state.chat_visible = self._panels["chat"].display
             self._state.panels = [
                 name
-                for name in ("sessions", "files", "git", "agents", "terminal")
+                for name in ("sessions", "files", "git", "agents", "metrics", "terminal")
                 if self._panels[name].display
             ]
         self._state.widths = dict(self._panel_widths)

@@ -56,7 +56,7 @@ from xsgent.config import (
     normalize_model_name,
     xsgent_home,
 )
-from xsgent.llm import TokenUsage  # Token 用量数据结构
+from xsgent.llm import TokenUsage, UsageSample  # Token 用量与单次采样数据结构
 from xsgent.logs import get_logger  # 运行日志
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
@@ -99,6 +99,16 @@ def describe_writer(identity: object) -> str:
     name = _WRITER_KINDS.get(kind, kind)
     where = f"pid {pid}" if host == socket.gethostname() else f"{host} pid {pid}"
     return f"{name}（{where}）"
+
+
+def _optional_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value >= 0 else None
+    return None
 
 
 def _file_size(path: Path) -> int:
@@ -365,6 +375,8 @@ class Session:
     # 对话历史（不含 system）
     messages: list[ChatCompletionMessageParam] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
+    # 每次模型调用的用量、缓存与速率采样（从 JSONL usage 事件重放）
+    usage_history: list[UsageSample] = field(default_factory=list)
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
     goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
     todos: list[TodoItem] = field(default_factory=list)  # 任务清单（todo_write）
@@ -499,13 +511,37 @@ class Session:
         self.compaction_summary = cleaned
         self.compaction_count += 1
 
-    def record_usage(self, usage: TokenUsage, *, purpose: str | None = None) -> None:
-        """累加一次模型调用的用量，并写入一条 usage 事件。"""
+    def record_usage(
+        self,
+        usage: TokenUsage,
+        *,
+        duration_ms: int | None = None,
+        ttft_ms: int | None = None,
+        generation_ms: int | None = None,
+        model: str | None = None,
+        purpose: str | None = None,
+    ) -> None:
+        """累加一次模型调用的用量，记录耗时/速率采样，并写入一条 usage 事件。"""
         self.usage = self.usage + usage  # 使用 TokenUsage.__add__ 得到新对象
+        now = _now_iso()
+        sample = UsageSample(
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            total_tokens=usage.total_tokens,
+            cached_tokens=usage.cached_tokens,
+            reasoning_tokens=usage.reasoning_tokens,
+            duration_ms=duration_ms,
+            ttft_ms=ttft_ms,
+            generation_ms=generation_ms,
+            model=model or self.model,
+            purpose=purpose or "main",
+            at=now,
+        )
+        self.usage_history.append(sample)
         if self.store is not None:
             event: dict[str, Any] = {
                 "type": "usage",
-                "at": _now_iso(),
+                "at": now,
                 "prompt_tokens": usage.prompt_tokens,
                 "completion_tokens": usage.completion_tokens,
                 "total_tokens": usage.total_tokens,
@@ -514,6 +550,14 @@ class Session:
             }
             if self.active_turn_id:
                 event["turn_id"] = self.active_turn_id
+            if duration_ms is not None:
+                event["duration_ms"] = duration_ms
+            if ttft_ms is not None:
+                event["ttft_ms"] = ttft_ms
+            if generation_ms is not None:
+                event["generation_ms"] = generation_ms
+            if sample.model:
+                event["model"] = sample.model
             if purpose:
                 event["purpose"] = purpose
             self.store.append_event(self.id, token=self.writer_token, event=event)
@@ -1093,6 +1137,7 @@ class SessionStore:
         meta: dict[str, Any] | None = None  # 第一条 meta 事件
         raw_messages: list[ChatCompletionMessageParam] = []  # 重放出来的全部原始消息
         usage = TokenUsage()  # 重放出来的累计用量
+        usage_history: list[UsageSample] = []  # 重放出来的逐次调用采样
         permission = PermissionState()  # 重放出来的权限状态（默认 workspace-write + ask）
         user_name = DEFAULT_USER_NAME
         agent_name = DEFAULT_AGENT_NAME
@@ -1165,7 +1210,7 @@ class SessionStore:
                         compaction_count += 1
                     elif kind == "usage":
                         try:
-                            usage = usage + TokenUsage(
+                            step_usage = TokenUsage(
                                 prompt_tokens=int(event.get("prompt_tokens", 0)),
                                 completion_tokens=int(event.get("completion_tokens", 0)),
                                 total_tokens=int(event.get("total_tokens", 0)),
@@ -1176,6 +1221,52 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行用量格式不对"
                             ) from exc
+                        usage = usage + step_usage
+                        raw_model = event.get("model")
+                        raw_purpose = event.get("purpose")
+                        raw_at = event.get("at")
+                        usage_history.append(
+                            UsageSample(
+                                prompt_tokens=step_usage.prompt_tokens,
+                                completion_tokens=step_usage.completion_tokens,
+                                total_tokens=step_usage.total_tokens,
+                                cached_tokens=step_usage.cached_tokens,
+                                reasoning_tokens=step_usage.reasoning_tokens,
+                                duration_ms=_optional_nonneg_int(event.get("duration_ms")),
+                                ttft_ms=_optional_nonneg_int(event.get("ttft_ms")),
+                                generation_ms=_optional_nonneg_int(event.get("generation_ms")),
+                                model=raw_model if isinstance(raw_model, str) else None,
+                                purpose=raw_purpose if isinstance(raw_purpose, str) else "main",
+                                at=raw_at if isinstance(raw_at, str) else None,
+                            )
+                        )
+                    elif kind == "llm/call" and event.get("status") == "ok":
+                        # 兼容带独立 llm/call 遥测事件的会话：若相邻 usage 缺少耗时则顺手回填
+                        dur = _optional_nonneg_int(event.get("duration_ms"))
+                        if (
+                            dur is not None
+                            and usage_history
+                            and usage_history[-1].duration_ms is None
+                        ):
+                            last = usage_history[-1]
+                            call_model = event.get("model")
+                            call_purpose = event.get("purpose")
+                            call_at = event.get("at")
+                            usage_history[-1] = UsageSample(
+                                prompt_tokens=last.prompt_tokens,
+                                completion_tokens=last.completion_tokens,
+                                total_tokens=last.total_tokens,
+                                cached_tokens=last.cached_tokens,
+                                reasoning_tokens=last.reasoning_tokens,
+                                duration_ms=dur,
+                                ttft_ms=_optional_nonneg_int(event.get("ttft_ms")),
+                                generation_ms=_optional_nonneg_int(event.get("generation_ms")),
+                                model=call_model if isinstance(call_model, str) else last.model,
+                                purpose=(
+                                    call_purpose if isinstance(call_purpose, str) else last.purpose
+                                ),
+                                at=last.at or (call_at if isinstance(call_at, str) else None),
+                            )
                     elif kind == "sandbox/mode":
                         try:
                             sandbox = SandboxMode(event.get("mode"))
@@ -1344,6 +1435,7 @@ class SessionStore:
             archived=archived,
             messages=messages,
             usage=usage,
+            usage_history=usage_history,
             permission=permission,
             goal=goal,
             todos=todos,

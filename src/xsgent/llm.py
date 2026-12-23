@@ -77,6 +77,61 @@ class TokenUsage:
         """输入 token 的缓存命中率；没有输入时为 None。"""
         return self.cached_tokens / self.prompt_tokens if self.prompt_tokens else None
 
+    @property
+    def uncached_tokens(self) -> int:
+        """输入里未命中缓存的 token 数。"""
+        prompt = max(self.prompt_tokens, 0)
+        cached = min(max(self.cached_tokens, 0), prompt)
+        return prompt - cached
+
+
+@dataclass(frozen=True)
+class UsageSample:
+    """单次模型调用的用量、缓存与速率采样（持久化在会话 JSONL 中）。"""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    duration_ms: int | None = None
+    ttft_ms: int | None = None
+    generation_ms: int | None = None
+    model: str | None = None
+    purpose: str = "main"
+    at: str | None = None
+
+    @property
+    def uncached_tokens(self) -> int:
+        prompt = max(self.prompt_tokens, 0)
+        cached = min(max(self.cached_tokens, 0), prompt)
+        return prompt - cached
+
+    @property
+    def cache_hit_rate(self) -> float | None:
+        if self.prompt_tokens <= 0:
+            return None
+        return min(1.0, max(0.0, self.cached_tokens / self.prompt_tokens))
+
+    @property
+    def tok_per_s(self) -> float | None:
+        """生成吞吐（tok/s）：优先按流式生成窗口计算，无流式窗口时退回总耗时。"""
+        if self.completion_tokens <= 0:
+            return None
+        window_ms = self.generation_ms
+        if window_ms is None or window_ms < 50:
+            window_ms = self.duration_ms
+        if window_ms is None or window_ms < 50:
+            return None
+        return self.completion_tokens / (window_ms / 1000.0)
+
+    @property
+    def e2e_tok_per_s(self) -> float | None:
+        """端到端输出吞吐（含首字等待）。"""
+        if self.completion_tokens <= 0 or self.duration_ms is None or self.duration_ms < 50:
+            return None
+        return self.completion_tokens / (self.duration_ms / 1000.0)
+
 
 def _parse_usage(raw: Any) -> TokenUsage:
     """解析 OpenAI 兼容的 usage；缓存/推理明细不同服务商位置不一，取得到就记。"""

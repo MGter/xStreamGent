@@ -172,20 +172,29 @@ def replay_items(
 class WebRenderer:
     """与 TuiRenderer 同名的方法集合：更新条目列表，并把变化发布给正在看的浏览器。"""
 
-    def __init__(self, session: Session, publish: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(
+        self,
+        session: Session,
+        publish: Callable[[dict[str, Any]], None],
+        *,
+        on_usage_updated: Callable[[], None] | None = None,
+    ) -> None:
+        self._session = session
         self.user_name = session.user_name
         self.agent_name = session.agent_name
         self.items: list[Item] = []
         self.last_call: ToolCall | None = None
         self._publish = publish
+        self._on_usage_updated = on_usage_updated
         self._ids = itertools.count(1)
         self._stream: Item | None = None
         self._pending: dict[str, Item] = {}
-        self._usage: tuple[Item, TokenUsage, TokenUsage] | None = None
+        self._usage: tuple[Item, TokenUsage, TokenUsage, float | None] | None = None
         self._tracker = StatusTracker()
         self._elapsed: float | None = None
         self._model = ""
         self._permission = ""
+        self._last_rate_push = 0.0
 
     def replay(self, session: Session) -> None:
         """用会话历史重建条目（打开会话、/clear 之后）。"""
@@ -237,6 +246,8 @@ class WebRenderer:
             "down": snapshot.tokens_down,
             "estimated": snapshot.tokens_estimated,
             "paused": snapshot.paused,
+            "rate": round(snapshot.live_tok_per_s, 1) if snapshot.live_tok_per_s > 0 else 0.0,
+            "out": snapshot.live_output_tokens,
         }
 
     @staticmethod
@@ -304,15 +315,31 @@ class WebRenderer:
         item.finish(result, elapsed=time.monotonic() - item.started)
         self._update(item)
 
-    def _usage_text(self, turn: TokenUsage, total: TokenUsage, elapsed: float | None) -> str:
+    def _usage_text(
+        self,
+        turn: TokenUsage,
+        total: TokenUsage,
+        elapsed: float | None,
+        tok_per_s: float | None = None,
+    ) -> str:
         return usage_line(
-            turn, total, model=self._model, permission=self._permission, elapsed=elapsed
+            turn,
+            total,
+            model=self._model,
+            permission=self._permission,
+            elapsed=elapsed,
+            tok_per_s=tok_per_s,
         )
 
     def usage(self, turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
         self._stream = None
-        text = self._usage_text(turn_usage, total_usage, None)
-        self._usage = (self._add("usage", {"text": text}), turn_usage, total_usage)
+        tok_per_s = (
+            self._session.usage_history[-1].tok_per_s if self._session.usage_history else None
+        )
+        text = self._usage_text(turn_usage, total_usage, None, tok_per_s)
+        self._usage = (self._add("usage", {"text": text}), turn_usage, total_usage, tok_per_s)
+        if self._on_usage_updated is not None:
+            self._on_usage_updated()
 
     def _system(self, level: str, message: str) -> None:
         self._stream = None
@@ -359,11 +386,12 @@ class WebRenderer:
         """新的模型调用开始：重置本步计时并写入估算上行 token。"""
         if not self._tracker.active:
             return
+        self._last_rate_push = 0.0
         self._tracker.reset_step(tokens_up, estimated=estimated)
         self._publish_status()
 
     def step_update(self, tokens_down: int, *, estimated: bool = True) -> None:
-        """流式输出期间更新本步已收到的下行 token 估算。"""
+        """流式输出期间更新本步已收到的下行 token 估算与实时速率。"""
         if not self._tracker.active:
             return
         before = self._tracker.snapshot()
@@ -375,13 +403,25 @@ class WebRenderer:
         ):
             self._publish_status()
 
+    def reset_stream(self) -> None:
+        self._tracker.reset_stream()
+        self._last_rate_push = 0.0
+
+    def record_stream_tokens(self, tokens_down: int) -> None:
+        if not self._tracker.active:
+            return
+        self._tracker.record_stream_tokens(tokens_down)
+        now = time.monotonic()
+        if now - self._last_rate_push >= 0.25:
+            self._last_rate_push = now
+            self._publish_status()
+
     def step_usage(self, usage: TokenUsage, elapsed: float) -> None:
         """模型调用结束：token 换成真实值，并留一行耗时与用量的小字。"""
         if self._tracker.active:
             self._tracker.set_step_usage(usage.prompt_tokens, usage.completion_tokens)
             self._publish_status()
         self._system("info", _step_usage_text(usage, elapsed))
-
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         del completed, show_elapsed
         if self._tracker.active:
@@ -392,8 +432,8 @@ class WebRenderer:
         self.stop_status()
         self._stream = None
         if completed and self._usage is not None and (self._elapsed or 0) >= 0.05:
-            item, turn, total = self._usage
-            item.data["text"] = self._usage_text(turn, total, self._elapsed)
+            item, turn, total, tok_per_s = self._usage
+            item.data["text"] = self._usage_text(turn, total, self._elapsed, tok_per_s)
             self._update(item)
         for item in self._pending.values():  # 被中断的调用不再显示执行中
             item.finish("（没有记录到结果）")

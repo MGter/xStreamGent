@@ -632,10 +632,10 @@ def test_format_status_line_activity_tokens_hint_and_width() -> None:
     snapshot = tracker.snapshot()
     assert (
         format_status_line(snapshot, frame=0)
-        == "⠋ 思考中 3s · ↑ 8.2k ↓ 356 · 本轮 3s · Ctrl-C 取消"
+        == "⠋ 思考中 3s · ↑ 8.2k ↓ 356 · 119 tok/s · 本轮 3s · Ctrl-C 取消"
     )
     no_hint = format_status_line(snapshot, frame=0, show_hint=False)
-    assert no_hint == "⠋ 思考中 3s · ↑ 8.2k ↓ 356 · 本轮 3s"
+    assert no_hint == "⠋ 思考中 3s · ↑ 8.2k ↓ 356 · 119 tok/s · 本轮 3s"
     assert "Ctrl-C" not in no_hint
 
     # 工具阶段即使快照里还留着上一步 token，也不显示 ↑↓
@@ -664,3 +664,32 @@ def test_format_status_line_activity_tokens_hint_and_width() -> None:
 
     tracker.finish()
     assert format_status_line(tracker.snapshot(), frame=0) == ""
+
+
+def test_live_stream_tok_per_s_tracking_and_format() -> None:
+    """流式接收输出期间实时计算 tok/s，并只在有效窗口后展示在忙碌行中。"""
+    from xsgent.status import format_rate
+
+    assert format_rate(42.34) == "42.3 tok/s"
+    assert format_rate(128.7) == "129 tok/s"
+
+    clock = _Clock()
+    tracker = StatusTracker(now=clock)
+    tracker.begin_turn()
+    tracker.enter(StatusPhase.RESPONDING)
+    tracker.record_stream_tokens(5)
+    # 刚开始 0s 不显示夸张峰值
+    assert tracker.snapshot().live_tok_per_s == 0.0
+    assert "tok/s" not in format_status_line(tracker.snapshot(), frame=0)
+
+    clock.advance(2.0)
+    tracker.record_stream_tokens(100)
+    snap = tracker.snapshot()
+    assert snap.live_output_tokens == 100
+    assert snap.live_tok_per_s == 50.0
+    line = format_status_line(snap, frame=0)
+    assert "50.0 tok/s" in line
+
+    # 切到工具执行阶段清空流式速率窗口
+    tracker.enter(StatusPhase.TOOL_RUNNING, "grep")
+    assert tracker.snapshot().live_tok_per_s == 0.0

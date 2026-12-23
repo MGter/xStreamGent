@@ -437,10 +437,20 @@ class TerminalRenderer:
         self._tracker.reset_step(tokens_up, estimated=estimated)
 
     def step_update(self, tokens_down: int, *, estimated: bool = True) -> None:
-        """流式输出期间更新本步已收到的下行 token 估算。"""
+        """流式输出期间更新本步已收到的下行 token 估算与实时速率。"""
         if not self._status_running:
             return
         self._tracker.update_tokens_down(tokens_down, estimated=estimated)
+
+    def reset_stream(self) -> None:
+        """新一轮模型请求前重置实时速率窗口。"""
+        if self._status_running:
+            self._tracker.reset_stream()
+
+    def record_stream_tokens(self, tokens_down: int) -> None:
+        """流式接收输出时更新实时速率。"""
+        if self._status_running:
+            self._tracker.record_stream_tokens(tokens_down)
 
     def step_usage(self, usage: TokenUsage, elapsed: float) -> None:
         """模型调用结束后输出一行小字：耗时、上下行 token，有缓存/思考时附注。
@@ -619,22 +629,22 @@ class TerminalRenderer:
             context_parts.append(f"权限 {self._permission}")
         if context_parts:
             self._write(Text(f"  · {' · '.join(context_parts)}", style="dim"))
-        self._write(
-            Text(
-                f"  · 用量  本次  输入 {format_count(turn_usage.prompt_tokens)} / "
-                f"输出 {format_count(turn_usage.completion_tokens)} / "
-                f"合计 {format_count(turn_usage.total_tokens)}",
-                style="dim",
-            )
+        turn_line = (
+            f"  · 用量  本次  输入 {format_count(turn_usage.prompt_tokens)} / "
+            f"输出 {format_count(turn_usage.completion_tokens)} / "
+            f"合计 {format_count(turn_usage.total_tokens)}"
         )
-        self._write(
-            Text(
-                f"{' ' * 10}累计  输入 {format_count(total_usage.prompt_tokens)} / "
-                f"输出 {format_count(total_usage.completion_tokens)} / "
-                f"合计 {format_count(total_usage.total_tokens)}",
-                style="dim",
-            )
+        if turn_usage.cached_tokens > 0 and turn_usage.cache_hit_rate is not None:
+            turn_line += f"（缓存 {turn_usage.cache_hit_rate:.0%}）"
+        self._write(Text(turn_line, style="dim"))
+        total_line = (
+            f"{' ' * 10}累计  输入 {format_count(total_usage.prompt_tokens)} / "
+            f"输出 {format_count(total_usage.completion_tokens)} / "
+            f"合计 {format_count(total_usage.total_tokens)}"
         )
+        if total_usage.cached_tokens > 0 and total_usage.cache_hit_rate is not None:
+            total_line += f"（缓存 {total_usage.cache_hit_rate:.0%}）"
+        self._write(Text(total_line, style="dim"))
 
     def notice(self, message: str) -> None:
         """上下文裁剪等提示：黄色，和模型正文区分开。"""

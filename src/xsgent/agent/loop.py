@@ -655,6 +655,7 @@ class Agent:
         self._on_notice = on_notice
         self._on_status = on_status
         self._last_status: tuple[StatusPhase, str] | None = None
+        self._last_call_timings: dict[str, int | None] = {}
         self._last_activity: tuple[StatusActivity, str] | None = None
         # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
         # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
@@ -1364,7 +1365,7 @@ class Agent:
                     )
                     notified_trim = True
 
-                # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量）
+                # 请求模型并收齐这一轮结果（同时拿到这一轮的 Token 用量与耗时采样）
                 self._current_step += 1
                 prev_hashes = list(stats_for(session).prompt_hashes)
                 cache_note = stats_for(session).record_prompt(system_prompt, tools)
@@ -1400,7 +1401,15 @@ class Agent:
                 )
 
                 if usage is not None:
-                    session.record_usage(usage, purpose="main")  # 累加到会话并写入 usage 事件
+                    call_timings = self._last_call_timings
+                    session.record_usage(
+                        usage,
+                        duration_ms=call_timings.get("duration_ms"),
+                        ttft_ms=call_timings.get("ttft_ms"),
+                        generation_ms=call_timings.get("stream_gen_ms"),
+                        model=self._model or session.model,
+                        purpose="subagent" if session.depth > 0 else "main",
+                    )  # 累加到会话并写入带耗时/速率的 usage 事件
                     self._on_usage(usage, session.usage)  # 打印本轮/累计用量
                     if not was_trimmed and usage.prompt_tokens > 0:
                         last_prompt_tokens = usage.prompt_tokens
@@ -1854,6 +1863,7 @@ class Agent:
             "ttft_ms": None,
             "reasoning_ms": 0,
             "generation_ms": 0,
+            "stream_gen_ms": None,
         }
         try:
             turn, usage = await self._collect_turn_inner(messages, tools, timings=timings)
@@ -1907,6 +1917,11 @@ class Agent:
         ttft_ms = timings["ttft_ms"]
         reasoning_ms = timings["reasoning_ms"] or 0
         generation_ms = timings["generation_ms"] or 0
+        self._last_call_timings = {
+            "duration_ms": elapsed_ms,
+            "ttft_ms": ttft_ms,
+            "stream_gen_ms": timings["stream_gen_ms"],
+        }
         if self._active_turn is not None:
             self._active_turn.add_llm(
                 duration_ms=elapsed_ms,
@@ -2020,6 +2035,7 @@ class Agent:
             finished = time.monotonic()
             if first_token_at is not None:
                 timings["ttft_ms"] = max(0, round((first_token_at - started) * 1000))
+                timings["stream_gen_ms"] = max(0, round((finished - first_token_at) * 1000))
             if first_reasoning_at is not None:
                 r_end = first_text_at if first_text_at is not None else finished
                 timings["reasoning_ms"] = max(0, round((r_end - first_reasoning_at) * 1000))

@@ -7,6 +7,7 @@ import { ChatPane } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
 import { Layout } from "./layout.js";
+import { fmtRate, metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
 import { agentsPanel, filesPanel, gitPanel, hasUnsavedFile, initPanels, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
@@ -14,6 +15,7 @@ import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu,
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
+const metricsMap = new Map(); // 会话 id → 统计快照
 let activeChat = null;
 let armed = null; // 第一次按键定位面板，第二次才关闭
 let root = null; // 目录面板正在显示的工作区
@@ -32,9 +34,11 @@ const chatHooks = {
     if (snapshot) {
       setApprovals(chat.session, snapshot.approvals);
       subagents.set(chat.session, snapshot.subagents);
+      if (snapshot.metrics) metricsMap.set(chat.session, snapshot.metrics);
       if (previous && previous !== chat.session && !chats().some((other) => other.session === previous)) {
         dropApprovals(previous);
         subagents.delete(previous);
+        metricsMap.delete(previous);
       }
       refreshSessions();
     }
@@ -46,10 +50,14 @@ const chatHooks = {
     }
     layout.save();
   },
+  liveRate(chat, rate) {
+    if (chat === activeChat) setLiveRate(rate);
+  },
   closed(chat) {
     if (!chats().some((other) => other.session === chat.session)) {
       dropApprovals(chat.session);
       subagents.delete(chat.session);
+      metricsMap.delete(chat.session);
     }
     if (activeChat !== chat) return;
     const pane = layout.panes.get(layout.active);
@@ -73,6 +81,7 @@ const types = {
   git: { label: "Git", single: true, create: sidePanel(gitPanel, refreshGit) },
   agents: { label: "子代理", single: true, create: sidePanel(agentsPanel) },
   audit: { label: "审计", single: true, create: sidePanel(auditView.el, () => auditView.refresh()) },
+  metrics: { label: "统计", single: true, create: sidePanel(metricsPanel, () => refreshMetrics(true)) },
 };
 
 /** 默认布局：用户用“设为默认布局”存过的优先，否则是内置的（宽屏：会话 + 对话；窄屏：只有对话）。 */
@@ -103,6 +112,7 @@ const layout = new Layout($("#main"), {
     if (!filesPanel.isConnected) root = null;
     if (filesPanel.isConnected && root !== state.meta?.root) loadRoot();
     if (gitPanel.isConnected) refreshGit();
+    if (metricsPanel.isConnected) refreshMetrics(true);
   },
 });
 layout.solo = narrow.matches;
@@ -126,7 +136,7 @@ function targetChat() {
 
 // ---- 顶栏 -----------------------------------------------------------------------
 
-const PANEL_BUTTONS = [["sessions", "sessions"], ["files", "folder"], ["git", "git"], ["agents", "agents"], ["audit", "chart"], ["terminal", "terminal"]];
+const PANEL_BUTTONS = [["sessions", "sessions"], ["files", "folder"], ["git", "git"], ["agents", "agents"], ["metrics", "metrics"], ["audit", "chart"], ["terminal", "terminal"]];
 
 function drawTopbar() {
   if (!state.hello) return;
@@ -300,22 +310,39 @@ function applyActive(sessionChanged) {
   if (!meta) {
     $("#status").replaceChildren();
     showSubagents([]);
+    showMetrics(null);
     return;
   }
   document.title = `${meta.running ? "⟳ " : ""}${meta.title ?? "新会话"} · xSgent`;
   // 标题、模型、权限各在对话面板自己的标题栏和输入区里；这里只放工作区与运行环境
   const part = (content, { glyph, className = "", title = "" } = {}) => h("span", { className, title }, glyph ? icon(glyph) : null, content);
   const noSandbox = meta.sandbox.includes("不可用");
+  const m = meta.metrics ?? {};
+  const cacheRate = m.cacheRate;
+  const cacheCls = cacheRate === null || cacheRate === undefined ? "" : cacheRate >= 0.7 ? "add" : cacheRate >= 0.4 ? "warning" : "error";
+  const metricPills = [
+    h("span", {}, `${meta.usage} tok`),
+    m.tokPerSec ? h("span.primary-text", {}, `⚡ ${fmtRate(m.tokPerSec)}`) : null,
+    cacheRate !== null && cacheRate !== undefined ? h("span." + cacheCls, {}, `缓存 ${Math.round(cacheRate * 100)}%`) : null,
+  ].filter(Boolean);
+  const metricsButton = h("button.status-metrics", {
+    type: "button",
+    title: `打开统计可视化面板（${keyLabel(state.keys["panel.metrics"] ?? "alt+m")}）`,
+    onclick: () => runAction("panel.metrics", true),
+  }, icon("metrics"), ...metricPills);
   $("#status").replaceChildren(
     part(meta.place, { glyph: "folder", title: meta.root }),
     meta.remote ? part(`远程 ${meta.remote}`, { glyph: "terminal", className: "blue" }) : "",
     part(noSandbox ? "沙箱不可用" : `沙箱 ${meta.sandbox}`, { glyph: "shield", className: noSandbox ? "warning" : "", title: noSandbox ? "受限模式下的命令会被拒绝执行，可在单次调用中申请升权" : "" }),
     h("span.spacer"),
     meta.queued ? part(`排队 ${meta.queued}`, { className: "warning" }) : "",
-    part(`${meta.usage} tokens`, { title: "本会话累计用量" }), part(`v${state.hello.version}`));
+    metricsButton,
+    part(`v${state.hello.version}`));
   if (!sessionChanged && previous?.id === meta.id) return;
   if (location.hash.slice(1) !== meta.id) history.replaceState(null, "", `#${meta.id}`);
   showSubagents(subagents.get(meta.id) ?? []);
+  showMetrics(metricsMap.get(meta.id) ?? null);
+  if (metricsPanel.isConnected) refreshMetrics(true);
   if (previous?.root !== meta.root || previous?.remote !== meta.remote) {
     root = null;
     if (filesPanel.isConnected) loadRoot();
@@ -381,6 +408,10 @@ const global = {
   subagents: ({ session, rows }) => {
     subagents.set(session, rows);
     if (session === state.meta?.id) showSubagents(rows);
+  },
+  metrics: ({ session, metrics }) => {
+    metricsMap.set(session, metrics);
+    if (session === state.meta?.id) showMetrics(metrics);
   },
 };
 

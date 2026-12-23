@@ -27,16 +27,18 @@ from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from xsgent import __version__
 from xsgent.agent.session import Session, is_checkpoint_message
+from xsgent.agent.stats import build_metrics_snapshot, sparkline
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
 from xsgent.cli import SLASH_COMMANDS, _slash_candidates
-from xsgent.config import DEFAULT_USER_NAME, Settings, model_display
+from xsgent.config import DEFAULT_USER_NAME, ModelPrice, Settings, model_display
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.render import format_count
 from xsgent.status import (
     StatusPhase,
     StatusSnapshot,
     format_elapsed,
+    format_rate,
     format_tokens,
     phase_label,
     snapshot_shows_tokens,
@@ -369,6 +371,235 @@ class SubagentPanel(VerticalScroll):
                 widget.show(row)
 
 
+def _bar_segments(
+    segments: list[tuple[int, str, str]], *, width: int = 26
+) -> Text:
+    """把多段数值拼成带颜色的定宽堆叠条（最大余数法）。"""
+    total = sum(max(0, count) for count, _, _ in segments)
+    bar = Text()
+    if total <= 0:
+        bar.append("·" * width, style="dim")
+        return bar
+    cleaned = [(max(0, count), glyph, style) for count, glyph, style in segments]
+    raw = [width * count / total for count, _, _ in cleaned]
+    floors = [int(x) for x in raw]
+    remainder = width - sum(floors)
+    order = sorted(range(len(cleaned)), key=lambda i: raw[i] - floors[i], reverse=True)
+    for idx in order[:remainder]:
+        if cleaned[idx][0] > 0:
+            floors[idx] += 1
+    filled = 0
+    for (_, glyph, style), count in zip(cleaned, floors, strict=True):
+        if count > 0:
+            bar.append(glyph * count, style=style)
+            filled += count
+    if filled < width:
+        bar.append("·" * (width - filled), style="dim")
+    return bar
+
+
+def _cache_color(rate: float | None) -> str:
+    if rate is None:
+        return "dim"
+    if rate >= 0.7:
+        return "#3fb950"
+    if rate >= 0.4:
+        return "#d29922"
+    return "#f85149"
+
+
+class MetricsPanel(VerticalScroll):
+    """右侧可视化统计面板：用量构成、tok/s 吞吐走势、缓存命中率仪表与逐次调用明细。"""
+
+    DEFAULT_CSS = """
+    MetricsPanel {
+        display: none; width: 1fr; height: 1fr; border: round $panel; padding: 0 1;
+        border-title-color: $text-muted;
+    }
+    MetricsPanel:focus { border: round $primary; }
+    MetricsPanel:focus-within { border: round $primary; }
+    MetricsPanel > #metrics-body { height: auto; }
+    """
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "close", "关闭", show=False),
+    ]
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._last_signature: tuple[Any, ...] = ()
+
+    def compose(self) -> ComposeResult:
+        yield Static(markup=False, id="metrics-body")
+
+    async def action_close(self) -> None:
+        await self.run_action("app.explore('metrics')")
+
+    def show_session(
+        self,
+        session: Session,
+        *,
+        max_context_tokens: int | None = None,
+        price: ModelPrice | None = None,
+        live_tok_per_s: float = 0.0,
+    ) -> None:
+        """刷新统计面板内容（数据未变化时跳过重绘）。"""
+        sig = (
+            session.id,
+            session.usage,
+            session.subagent_usage,
+            len(session.usage_history),
+            session.compaction_count,
+            max_context_tokens,
+            round(live_tok_per_s, 1),
+        )
+        if sig == self._last_signature:
+            return
+        self._last_signature = sig
+        snap = build_metrics_snapshot(
+            session,
+            max_context_tokens=max_context_tokens,
+            price=price,
+        )
+        body = self._render_metrics(snap, live_tok_per_s=live_tok_per_s)
+        self.query_one("#metrics-body", Static).update(body)
+
+    @staticmethod
+    def _render_metrics(snap: dict[str, Any], *, live_tok_per_s: float = 0.0) -> Text:
+        u = snap["usage"]
+        c = snap["cache"]
+        s = snap["speed"]
+        ctx = snap["context"]
+        series = snap["series"]
+
+        text = Text()
+        text.append("用量 · tok/s · 缓存可视化", style="bold")
+        text.append(f"  （{s['requestCount']} 次请求）", style="dim")
+
+        # 1. 用量构成堆叠条
+        text.append("\n\n用量总览  ", style="bold #6cb6ff")
+        text.append(f"{format_count(u['total'])} tokens", style="bold")
+        if u["subagentTotal"] > 0:
+            text.append(
+                f" + 子代理 {format_count(u['subagentTotal'])} = {format_count(u['grandTotal'])}",
+                style="dim",
+            )
+        text.append("\n  [")
+        text.append_text(
+            _bar_segments(
+                [
+                    (u["cached"], "█", "#3fb950"),
+                    (u["uncached"], "▓", "#6cb6ff"),
+                    (u["reasoning"], "▒", "#bc8cff"),
+                    (u["visible"], "░", "#d97757"),
+                ],
+                width=26,
+            )
+        )
+        text.append("]\n  ")
+        text.append("█", style="#3fb950")
+        text.append(f" 缓存 {format_count(u['cached'])}  ", style="dim")
+        text.append("▓", style="#6cb6ff")
+        text.append(f" 新输入 {format_count(u['uncached'])}  ", style="dim")
+        if u["reasoning"] > 0:
+            text.append("▒", style="#bc8cff")
+            text.append(f" 思考 {format_count(u['reasoning'])}  ", style="dim")
+        text.append("░", style="#d97757")
+        text.append(f" 输出 {format_count(u['visible'])}", style="dim")
+        if snap["cost"] is not None:
+            cost_info = snap["cost"]
+            text.append(f"\n  费用 {cost_info['formatted']}", style="#e5a93c")
+            if cost_info["saved"] > 0:
+                text.append(f"（缓存省 ${cost_info['saved']:.5f}）", style="#3fb950")
+
+        # 2. 缓存命中仪表与走势
+        rate = c["hitRate"]
+        color = _cache_color(rate)
+        text.append("\n\n缓存命中  ", style="bold #3fb950")
+        text.append(f"{rate:.1%}" if rate is not None else "—", style=f"bold {color}")
+        text.append("\n  [")
+        text.append_text(
+            _bar_segments(
+                [(u["cached"], "█", color), (u["uncached"], "·", "dim")],
+                width=26,
+            )
+        )
+        text.append("]")
+        cache_series = [row["cacheRate"] for row in series]
+        if len(cache_series) >= 2:
+            text.append("\n  走势 ", style="dim")
+            text.append(
+                sparkline(cache_series, max_width=24, fixed_range=(0.0, 1.0)),
+                style=color,
+            )
+
+        # 3. 速率 tok/s 与 TTFT
+        text.append("\n\n生成速率  ", style="bold #d97757")
+        if live_tok_per_s > 0:
+            text.append(f"⚡ {format_rate(live_tok_per_s)}（实时）", style="bold #e5a93c")
+        elif s["latestTokPerSec"] is not None:
+            text.append(format_rate(s["latestTokPerSec"]), style="bold #d97757")
+        else:
+            text.append("—", style="dim")
+        if s["avgTokPerSec"] is not None:
+            text.append(
+                f"\n  均值 {format_rate(s['avgTokPerSec'])}"
+                f" · 峰值 {format_rate(s['peakTokPerSec'])}",
+                style="dim",
+            )
+            if s["avgTtftMs"] is not None:
+                text.append(f"\n  平均首字 {s['avgTtftMs']}ms", style="dim")
+                if s["p95TtftMs"] is not None:
+                    text.append(f" · P95 {s['p95TtftMs']}ms", style="dim")
+            speed_series = [row["tokPerSec"] for row in series]
+            if len(speed_series) >= 2:
+                text.append("\n  走势 ", style="dim")
+                text.append(sparkline(speed_series, max_width=24), style="#d97757")
+        else:
+            text.append("\n  发送一轮对话后自动记录 tok/s 与首字延迟", style="dim")
+
+        # 4. 上下文窗口占用
+        if ctx["max"] and ctx["ratio"] is not None:
+            ratio = ctx["ratio"]
+            ctx_color = "#f85149" if ratio >= 0.8 else "#d29922" if ratio >= 0.6 else "#6cb6ff"
+            text.append("\n\n上下文窗口  ", style="bold #6cb6ff")
+            text.append(f"{ratio:.1%}", style=f"bold {ctx_color}")
+            text.append(
+                f"（{format_count(ctx['current'])} / {format_count(ctx['max'])}）",
+                style="dim",
+            )
+            text.append("\n  [")
+            used_clamped = min(ctx["current"], ctx["max"])
+            text.append_text(
+                _bar_segments(
+                    [(used_clamped, "█", ctx_color), (ctx["max"] - used_clamped, "·", "dim")],
+                    width=26,
+                )
+            )
+            text.append("]")
+            if ctx["compactions"]:
+                text.append(f"  已压缩 {ctx['compactions']} 次", style="dim")
+
+        # 5. 最近请求明细
+        if series:
+            text.append("\n\n最近请求  ", style="bold")
+            text.append("#  输入(缓存)   输出    速率", style="dim")
+            for row in series[-8:]:
+                cr = f"{row['cacheRate']:.0%}" if row["cacheRate"] is not None else "—"
+                spd = format_rate(row["tokPerSec"]) if row["tokPerSec"] is not None else "—"
+                text.append(
+                    f"\n  #{row['index']:<2} {format_count(row['prompt']):>5}({cr:>3}) "
+                    f"↓{format_count(row['completion']):>5}  {spd}",
+                    style="dim",
+                )
+
+        # 6. 前缀缓存诊断
+        if c["breaks"]:
+            text.append("\n\n缓存变动：", style="bold #d29922")
+            for note in c["breaks"][-3:]:
+                text.append(f"\n  • {note}", style="dim")
+        return text
+
+
 def transcript_widgets(
     message: ChatCompletionMessageParam,
     pending_calls: dict[str, ToolResultBlock],
@@ -616,23 +847,29 @@ def usage_line(
     model: str = "",
     permission: str = "",
     elapsed: float | None = None,
+    tok_per_s: float | None = None,
 ) -> str:
-    """回合脚注文本：耗时、本次与累计用量、模型、权限（TUI 与 Web 共用）。"""
+    """回合脚注文本：耗时、速率、缓存命中、本次与累计用量、模型、权限（TUI 与 Web 共用）。"""
     segments: list[str] = []
     if elapsed is not None and elapsed > 0:
         segments.append(f"耗时 {format_elapsed(elapsed, precise=True)}")
-    segments.append(
+    if tok_per_s is not None and tok_per_s > 0:
+        segments.append(format_rate(tok_per_s))
+    turn_text = (
         f"本次 ↑{format_count(turn_usage.prompt_tokens)} "
         f"↓{format_count(turn_usage.completion_tokens)} "
         f"({format_count(turn_usage.total_tokens)})"
     )
+    if turn_usage.cached_tokens > 0 and turn_usage.cache_hit_rate is not None:
+        turn_text += f" · 缓存 {turn_usage.cache_hit_rate:.0%}"
+    segments.append(turn_text)
     segments.append(f"累计 {format_count(total_usage.total_tokens)}")
     segments.extend(part for part in (model, permission) if part)
     return " · ".join(segments)
 
 
 class UsageFooter(Static):
-    """单行回合元数据脚注：耗时、本次输入/输出/合计、累计 Token 与当前模型。"""
+    """单行回合元数据脚注：耗时、速率、本次输入/输出/缓存/合计、累计 Token 与当前模型。"""
 
     can_focus = False
 
@@ -644,12 +881,14 @@ class UsageFooter(Static):
         model: str = "",
         permission: str = "",
         elapsed: float | None = None,
+        tok_per_s: float | None = None,
     ) -> None:
         self._turn_usage = turn_usage
         self._total_usage = total_usage
         self._model = model
         self._permission = permission
         self._elapsed = elapsed
+        self._tok_per_s = tok_per_s
         super().__init__(self._build_line(), classes="message usage")
 
     def set_elapsed(self, elapsed: float) -> None:
@@ -664,6 +903,7 @@ class UsageFooter(Static):
             model=self._model,
             permission=self._permission,
             elapsed=self._elapsed,
+            tok_per_s=self._tok_per_s,
         )
         return Text(f"✻ {line}", style="dim")
 
@@ -990,12 +1230,14 @@ class ActivityBar(Static):
             line.append(f"{glyph} ", style="bold #e5a93c")
             line.append(label, style="bold #d97757")
             parts = [format_elapsed(snapshot.step_elapsed)]
-            if snapshot_shows_tokens(snapshot) and (
-                snapshot.tokens_up > 0 or snapshot.tokens_down > 0
-            ):
-                parts.append(
-                    f"↑ {format_tokens(snapshot.tokens_up)} ↓ {format_tokens(snapshot.tokens_down)}"
-                )
+            if snapshot_shows_tokens(snapshot):
+                if snapshot.tokens_up > 0 or snapshot.tokens_down > 0:
+                    parts.append(
+                        f"↑ {format_tokens(snapshot.tokens_up)}"
+                        f" ↓ {format_tokens(snapshot.tokens_down)}"
+                    )
+                if snapshot.live_tok_per_s > 0:
+                    parts.append(format_rate(snapshot.live_tok_per_s))
             parts.append(f"本轮 {format_elapsed(snapshot.turn_elapsed)}")
             parts.append("Ctrl+C 中断")
             line.append(" " + " · ".join(parts), style="dim")

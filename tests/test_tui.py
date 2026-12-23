@@ -3357,3 +3357,57 @@ async def test_settings_invalid_provider_id_notifies_and_writes_nothing(
         home = tmp_path / "xsgent-home"
         assert not (home / "providers.json").exists()
         assert not (home / "tui-settings.json").exists()
+
+
+async def test_metrics_panel_displays_usage_speed_and_cache(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Alt+M 打开统计面板，实时展示用量构成、缓存命中率、tok/s 走势与底部状态栏摘要。"""
+    from xsgent.tui.widgets import MetricsPanel
+
+    app, session = _make_app(monkeypatch, tmp_path)
+    session.record_usage(
+        TokenUsage(
+            prompt_tokens=4000,
+            completion_tokens=400,
+            total_tokens=4400,
+            cached_tokens=3200,
+            reasoning_tokens=100,
+        ),
+        duration_ms=4500,
+        ttft_ms=500,
+        generation_ms=4000,
+        model="test-model",
+    )
+    session.record_usage(
+        TokenUsage(
+            prompt_tokens=6000,
+            completion_tokens=600,
+            total_tokens=6600,
+            cached_tokens=5100,
+        ),
+        duration_ms=6400,
+        ttft_ms=400,
+        generation_ms=6000,
+        model="test-model",
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        status_text = _plain(app.query_one("#status", Static))
+        assert "缓存 83%" in status_text
+        assert "100 tok/s" in status_text
+
+        panel = app.query_one(MetricsPanel)
+        assert not panel.display
+        await pilot.press("alt+m")
+        await pilot.pause()
+        assert panel.display and panel.has_focus
+        body_text = _plain(panel.query_one("#metrics-body", Static))
+        assert "用量 · tok/s · 缓存可视化" in body_text
+        assert "83.0%" in body_text
+        assert "100 tok/s" in body_text
+        assert "走势" in body_text
+
+        await pilot.press("alt+m")
+        await pilot.pause()
+        assert not panel.display

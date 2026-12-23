@@ -269,6 +269,55 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margi
 .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-doctag, .hljs-type { color: var(--red); } .hljs-string, .hljs-regexp, .hljs-addition { color: var(--green); }
 .hljs-number, .hljs-attr, .hljs-attribute, .hljs-variable, .hljs-symbol, .hljs-meta { color: var(--blue); } .hljs-title, .hljs-section, .hljs-name { color: var(--purple); } .hljs-built_in, .hljs-bullet { color: var(--accent); } .hljs-deletion { color: var(--red); }
 
+/* 状态栏统计入口 & 统计可视化面板 */
+.status-metrics { display: inline-flex; align-items: center; gap: 8px; min-height: 20px; padding: 0 7px; border-color: transparent; background: none; font-size: var(--small); color: var(--fg); font-variant-numeric: tabular-nums; }
+.status-metrics:hover { background: var(--boost); }
+.status-metrics .primary-text { color: var(--primary); font-weight: 600; }
+.metrics-panel { display: flex; flex-direction: column; min-height: 0; }
+.metrics-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 14px; border-bottom: 1px solid var(--line-soft); flex: none; font-size: 13px; }
+.live-pill { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--primary) 18%, transparent); color: var(--primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+.metrics-body { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 10px; font-variant-numeric: tabular-nums; }
+.metrics-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
+.metric-card { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-card); padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.metric-label { font-size: 11.5px; color: var(--dim); }
+.metric-value { font-size: 20px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; }
+.metric-value.primary { color: var(--primary); }
+.metric-sub { font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.metric-sub.accent { color: var(--accent); }
+.metric-gauge-card { flex-direction: row; align-items: center; gap: 10px; }
+.gauge-svg { width: 62px; height: 62px; flex: none; }
+.metric-gauge-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.chart-card { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-card); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; }
+.chart-head .small { font-size: 11.5px; }
+.chart-readout { font-size: 11.5px; line-height: 1.4; min-height: 1.4em; font-family: var(--mono); }
+.chart-svg { width: 100%; height: auto; display: block; overflow: visible; }
+.chart-hit { cursor: pointer; }
+.bar-col.hover rect:not(.chart-hit) { filter: brightness(1.18); }
+.stacked-bar { display: flex; height: 12px; border-radius: 999px; overflow: hidden; background: var(--boost); gap: 1px; }
+.stacked-seg { min-width: 3px; transition: flex .2s ease; }
+.stacked-empty { flex: 1; background: var(--boost); }
+.legend-row { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 11.5px; }
+.legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.legend-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+.bar-list { display: flex; flex-direction: column; gap: 7px; }
+.bar-row { display: flex; flex-direction: column; gap: 3px; }
+.bar-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.bar-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-meta .mono { font-family: var(--mono); flex: none; }
+.bar-track { height: 6px; border-radius: 999px; background: var(--boost); overflow: hidden; }
+.ctx-track { margin: 3px 0; }
+.bar-fill { height: 100%; border-radius: 999px; transition: width .2s ease; }
+.breaks-list { margin: 0; padding-left: 16px; font-size: 12px; display: flex; flex-direction: column; gap: 3px; }
+.metrics-details summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--dim); }
+.metrics-details[open] summary { color: var(--fg); margin-bottom: 6px; }
+.table-wrap { overflow-x: auto; }
+.metrics-table { width: 100%; border-collapse: collapse; font: 11.5px/1.6 var(--mono); }
+.metrics-table th, .metrics-table td { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
+.metrics-table th:first-child, .metrics-table td:first-child { text-align: left; }
+.metrics-table th { color: var(--dim); font-weight: 600; }
+.tone-good { color: var(--green); } .tone-warn { color: var(--yellow); } .tone-bad { color: var(--red); }
+
 @media (max-width: 900px) {
   #topbar .toggle span:not(.icon), #topbar .brand, #topbar .primary span:not(.icon) { display: none; } #topbar .toggle, #topbar .primary, .icon-button { min-width: 34px; min-height: 36px; padding: 0; } #topbar { gap: 0; padding-inline: 6px; justify-content: space-between; } #topbar .spacer { display: none; } #topbar .primary { margin-right: 0; }
   .prompt, input:not([type="checkbox"]) { font-size: 16px; } /* 小于 16px 时 iOS 聚焦会自动放大页面 */

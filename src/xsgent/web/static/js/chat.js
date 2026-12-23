@@ -498,6 +498,7 @@ export class ChatPane {
   drawStatus() {
     const { status, activity } = this;
     activity.hidden = !status?.active;
+    this.hooks.liveRate?.(this, status?.active && !status?.waiting ? Number(status.rate || 0) : 0);
     if (activity.hidden) return;
     const now = performance.now();
     const paused = Boolean(status.waiting || status.paused);
@@ -524,9 +525,12 @@ export class ChatPane {
     this.statusLabel.className = "status-label" + (!paused && kind === "thinking" ? " shimmer" : "");
     const step = Number(status.step ?? status.phase ?? 0);
     const turn = Number(status.turn ?? 0);
-    const showTokens = (kind === "thinking" || kind === "responding") && (status.up || status.down);
+    const rate = Number(status.rate || 0);
+    const isModel = kind === "thinking" || kind === "responding";
+    const showTokens = isModel && (status.up || status.down);
     const parts = [formatElapsed(step + passed)];
     if (showTokens) parts.push(`↑ ${formatTokens(status.up ?? 0)} ↓ ${formatTokens(status.down ?? 0)}`);
+    if (isModel && rate > 0) parts.push(`${rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s`);
     parts.push(`本轮 ${formatElapsed(turn + passed)}`);
     this.statusMeta.textContent = paused
       ? ` · 本轮 ${formatElapsed(turn)} · 等待确认（计时已暂停）`

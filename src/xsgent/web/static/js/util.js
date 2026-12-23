@@ -36,6 +36,7 @@ const ICONS = {
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", sort: "M7 5v14M3.5 15.5L7 19l3.5-3.5M13 6h8M13 12h6M13 18h4", slash: "M15 4L9 20",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
   chart: "M4 19V5M4 19h16M8 15v-4M12 15V8M16 15v-6M20 15v-3",
+  metrics: "M4 20h16M7 20v-7M12 20V8M17 20v-11",
 };
 
 export function icon(name) {

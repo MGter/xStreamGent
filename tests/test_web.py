@@ -1017,3 +1017,55 @@ async def test_external_write_is_pushed_to_open_browser(
         texts = [str(item.get("text")) for item in event["snapshot"]["items"]]
         assert "来自命令行" in texts
         assert any("别处有更新" in text for text in texts)
+
+
+async def test_metrics_rpc_snapshot_and_live_push(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Web 端会话快照与 metrics RPC 返回完整用量/tok/s/缓存结构，并在用量更新时主动推送。"""
+    from xsgent.llm import TokenUsage
+
+    async def fake_turn(
+        settings: Any,
+        question: str,
+        registry: Any,
+        session: Any,
+        renderer: Any,
+        **_kwargs: Any,
+    ) -> str:
+        del settings, question, registry
+        session.record_usage(
+            TokenUsage(
+                prompt_tokens=2000,
+                completion_tokens=200,
+                total_tokens=2200,
+                cached_tokens=1600,
+                reasoning_tokens=40,
+            ),
+            duration_ms=2500,
+            ttft_ms=500,
+            generation_ms=2000,
+            model="test-model",
+        )
+        renderer.usage(session.usage, session.usage)
+        return "完成"
+
+    monkeypatch.setattr(hub_module, "_run_agent_turn", fake_turn)
+    async with site.browser() as browser:
+        snap = await browser.call("session.open", session="")
+        session = snap["meta"]["id"]
+        assert "metrics" in snap and "metrics" in snap["meta"]
+
+        await browser.call("input", session=session, text="测统计")
+        pushed = await browser.until(
+            lambda e: e["type"] == "metrics" and e["metrics"]["usage"]["total"] == 2200
+        )
+        assert pushed["metrics"]["cache"]["hitRate"] == 0.8
+        assert pushed["metrics"]["speed"]["latestTokPerSec"] == 100.0
+        assert pushed["metrics"]["speed"]["avgTtftMs"] == 500
+
+        full = await browser.call("metrics", session=session, includeContext=True)
+        assert full["usage"]["cached"] == 1600
+        assert full["usage"]["uncached"] == 400
+        assert len(full["series"]) == 1
+        assert any(part["name"].startswith("系统提示词") for part in full["context"]["parts"])

@@ -893,8 +893,18 @@ def session_stats_text(
     schemas: list[Any] = [*registry.schemas(), todo_tool_schema()]
     if can_delegate:
         schemas.append(subagent_tool_schema())
-    price = find_model_price(settings, session.model or settings.model)
-    base = format_stats(session, prompt, schemas, price=price)
+    from xsgent import model_catalog
+
+    model_name = session.model or settings.model
+    price = find_model_price(settings, model_name)
+    budget, _ = model_catalog.effective_context_budget(settings, model_name)
+    base = format_stats(
+        session,
+        prompt,
+        schemas,
+        price=price,
+        max_context_tokens=budget,
+    )
     if session.store is not None and session.path is not None and session.path.is_file():
         try:
             from xsgent.app.audit import build_session_audit, format_audit_text

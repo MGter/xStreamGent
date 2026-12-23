@@ -70,6 +70,7 @@ class TuiRenderer:
         self, app: XsgentApp, session: Session, scroll: VerticalScroll | None = None
     ) -> None:
         self._app = app
+        self._session = session
         self.scroll = scroll  # 这个会话的对话区；None 表示挂到当前显示的对话区
         self.user_name = session.user_name
         self.agent_name = session.agent_name
@@ -151,7 +152,10 @@ class TuiRenderer:
         self._queue.put_nowait(("tool_result", (call, result)))
 
     def usage(self, turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
-        self._queue.put_nowait(("usage", (turn_usage, total_usage)))
+        tok_per_s = (
+            self._session.usage_history[-1].tok_per_s if self._session.usage_history else None
+        )
+        self._queue.put_nowait(("usage", (turn_usage, total_usage, tok_per_s)))
 
     def notice(self, message: str) -> None:
         self._queue.put_nowait(("notice", message))
@@ -187,9 +191,17 @@ class TuiRenderer:
         self._app.refresh_activity()
 
     def step_update(self, tokens_down: int, *, estimated: bool = True) -> None:
-        """流式输出期间更新本步已收到的下行 token 估算。"""
+        """流式输出期间更新本步已收到的下行 token 估算与实时速率。"""
         self._tracker.update_tokens_down(tokens_down, estimated=estimated)
         self._app.refresh_activity()
+
+    def reset_stream(self) -> None:
+        """新一轮模型请求前重置实时速率窗口。"""
+        self._tracker.reset_stream()
+
+    def record_stream_tokens(self, tokens_down: int) -> None:
+        """流式接收输出时更新实时估算速率。"""
+        self._tracker.record_stream_tokens(tokens_down)
 
     def step_usage(self, usage: TokenUsage, elapsed: float) -> None:
         """模型调用结束：快照里的 token 换成真实值，并排队留一行本步小字。"""
@@ -250,13 +262,14 @@ class TuiRenderer:
                 line.mark_finished(result)
                 await self._mount(line)
         elif kind == "usage":
-            turn_usage, total_usage = payload
+            turn_usage, total_usage, tok_per_s = payload
             await self._close_stream()
             footer = UsageFooter(
                 turn_usage,
                 total_usage,
                 model=self._model,
                 permission=self._permission,
+                tok_per_s=tok_per_s,
             )
             self._last_usage_footer = footer
             await self._mount(footer)

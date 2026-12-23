@@ -531,6 +531,15 @@ def format_elapsed(seconds: float, *, precise: bool = False) -> str:
     return f"{hours}h{mins:02d}m"
 
 
+def format_rate(tok_per_s: float) -> str:
+    """把生成速率格式化成紧凑短文本，例如 ``42.5 tok/s`` 或 ``128 tok/s``。"""
+    if tok_per_s <= 0:
+        return "0 tok/s"
+    if tok_per_s >= 100:
+        return f"{tok_per_s:.0f} tok/s"
+    return f"{tok_per_s:.1f} tok/s"
+
+
 # ---- 快照 -----------------------------------------------------------------
 
 
@@ -551,6 +560,8 @@ class StatusSnapshot:
     tokens_down: int = 0  # 本次模型请求已收到的输出 token（估算或真实）
     tokens_estimated: bool = False  # 上面的 token 是否还是估算值
     paused: bool = False  # 是否因等待审批而暂停（动画停、计时冻结）
+    live_output_tokens: int = 0  # 本步流式接收中的估算输出 token
+    live_tok_per_s: float = 0.0  # 本步流式生成中的估算速率（tok/s）
 
 
 def status_label(snapshot: StatusSnapshot) -> str:
@@ -610,10 +621,13 @@ def format_status_line(
     glyph = status_glyph(snapshot, frame, unicode=unicode, animate=animate)
     label = status_label(snapshot)
     parts = [f"{glyph} {label} {format_elapsed(snapshot.step_elapsed)}"]
-    if snapshot_shows_tokens(snapshot) and (snapshot.tokens_up > 0 or snapshot.tokens_down > 0):
-        parts.append(
-            f"↑ {format_tokens(snapshot.tokens_up)} ↓ {format_tokens(snapshot.tokens_down)}"
-        )
+    if snapshot_shows_tokens(snapshot):
+        if snapshot.tokens_up > 0 or snapshot.tokens_down > 0:
+            parts.append(
+                f"↑ {format_tokens(snapshot.tokens_up)} ↓ {format_tokens(snapshot.tokens_down)}"
+            )
+        if snapshot.live_tok_per_s > 0:
+            parts.append(format_rate(snapshot.live_tok_per_s))
     parts.append(f"本轮 {format_elapsed(snapshot.turn_elapsed)}")
     if show_hint:
         parts.append("Ctrl-C 取消")
@@ -661,6 +675,8 @@ class StatusTracker:
         self._tokens_up = 0
         self._tokens_down = 0
         self._tokens_estimated = False
+        self._stream_started: float | None = None  # 当前模型步首个输出片段到达时的主动耗时
+        self._stream_tokens = 0  # 当前模型步估算已收到的输出 token 数
 
     @property
     def active(self) -> bool:
@@ -684,6 +700,8 @@ class StatusTracker:
         self._tokens_up = 0
         self._tokens_down = 0
         self._tokens_estimated = False
+        self._stream_started = None
+        self._stream_tokens = 0
 
     def enter(self, phase: StatusPhase, detail: str = "") -> None:
         """切换到指定阶段（兼容旧接口）；回合未开始或已结束时忽略。"""
@@ -763,6 +781,9 @@ class StatusTracker:
             self._activity_detail = ""
         else:
             self._activity, self._activity_detail = activity
+        if phase not in _MODEL_PHASES:
+            self._stream_started = None
+            self._stream_tokens = 0
 
     def finish(self) -> float:
         """结束当前回合，冻结最终主动耗时并回到空闲；返回最终耗时。"""
@@ -780,6 +801,8 @@ class StatusTracker:
         self._tokens_up = 0
         self._tokens_down = 0
         self._tokens_estimated = False
+        self._stream_started = None
+        self._stream_tokens = 0
         return self._final_elapsed
 
     # ---- 本步 token -------------------------------------------------------
@@ -792,6 +815,8 @@ class StatusTracker:
         self._tokens_up = max(0, tokens_up)
         self._tokens_down = 0
         self._tokens_estimated = estimated
+        self._stream_started = None
+        self._stream_tokens = 0
 
     def set_tokens_up(self, tokens_up: int, *, estimated: bool = False) -> None:
         """更新本步上行 token（估算或真实）。"""
@@ -801,11 +826,12 @@ class StatusTracker:
         self._tokens_estimated = estimated
 
     def update_tokens_down(self, tokens_down: int, *, estimated: bool = True) -> None:
-        """流式期间更新本步已收到的下行 token 估算。"""
+        """流式期间更新本步已收到的下行 token 估算，并同步实时 tok/s 窗口。"""
         if not self._active:
             return
         self._tokens_down = max(0, tokens_down)
         self._tokens_estimated = estimated
+        self.record_stream_tokens(tokens_down)
 
     def set_step_usage(self, prompt_tokens: int, completion_tokens: int) -> None:
         """真实用量返回后，用真实上下行替换本步估算值。"""
@@ -814,6 +840,24 @@ class StatusTracker:
         self._tokens_up = max(0, prompt_tokens)
         self._tokens_down = max(0, completion_tokens)
         self._tokens_estimated = False
+
+    def reset_stream(self) -> None:
+        """新一轮模型请求发出前清空流式输出速率窗口。"""
+        self._stream_started = None
+        self._stream_tokens = 0
+
+    def record_stream_tokens(self, tokens_down: int) -> None:
+        """记录当前模型请求已收到的估算输出 token，用来实时计算 tok/s。"""
+        if not self._active:
+            return
+        value = max(0, tokens_down)
+        if value == 0:
+            self._stream_started = None
+            self._stream_tokens = 0
+            return
+        if self._stream_started is None:
+            self._stream_started = self._active_elapsed(self._now())
+        self._stream_tokens = value
 
     def snapshot(self, now: float | None = None) -> StatusSnapshot:
         """取当前状态快照；`now` 可传入渲染帧时间避免重复取钟。"""
@@ -828,6 +872,11 @@ class StatusTracker:
         current = self._now() if now is None else now
         elapsed = self._active_elapsed(current)
         paused = self._paused_at is not None or self._phase is StatusPhase.AWAITING_APPROVAL
+        live_rate = 0.0
+        if self._stream_started is not None and self._stream_tokens >= 3:
+            stream_elapsed = elapsed - self._stream_started
+            if stream_elapsed >= 0.2:
+                live_rate = self._stream_tokens / stream_elapsed
         return StatusSnapshot(
             phase=self._phase,
             detail=self._detail,
@@ -841,6 +890,8 @@ class StatusTracker:
             tokens_down=self._tokens_down,
             tokens_estimated=self._tokens_estimated,
             paused=paused,
+            live_output_tokens=self._stream_tokens,
+            live_tok_per_s=live_rate,
         )
 
     def _active_elapsed(self, now: float) -> float:
