@@ -1221,7 +1221,19 @@ class Agent:
             return
 
         def record(usage: TokenUsage) -> None:
-            session.record_usage(usage, purpose="instruction_cleaning")  # 清洗也是真实模型调用
+            model = getattr(self._cleaning_llm, "model_name", None) or self._model or session.model
+            session.record_telemetry(
+                "llm/call",
+                {
+                    "model": model,
+                    "purpose": "instruction_cleaning",
+                    "status": "ok",
+                    "usage": usage_to_dict(usage),
+                },
+            )
+            session.record_usage(
+                usage, model=model, purpose="instruction_cleaning"
+            )  # 清洗也是真实模型调用
             self._on_usage(usage, session.usage)
 
         def started(path: Path) -> None:
@@ -1438,7 +1450,9 @@ class Agent:
                         duration_ms=call_timings.get("duration_ms"),
                         ttft_ms=call_timings.get("ttft_ms"),
                         generation_ms=call_timings.get("stream_gen_ms"),
-                        model=self._model or session.model,
+                        model=getattr(self._llm, "model_name", None)
+                        or self._model
+                        or session.model,
                         purpose="subagent" if session.depth > 0 else "main",
                     )  # 累加到会话并写入带耗时/速率的 usage 事件
                     self._on_usage(usage, session.usage)  # 打印本轮/累计用量
@@ -1883,10 +1897,12 @@ class Agent:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
         agent_tag = self._agent_label or "main"
+        model = getattr(self._llm, "model_name", None) or self._model or (session and session.model)
         _log.info(
-            "模型请求 session=%s agent=%s 消息%d条 工具%d个",
+            "模型请求 session=%s agent=%s model=%s 消息%d条 工具%d个",
             session_id or "-",
             agent_tag,
+            model,
             len(messages),
             len(tools),
         )
@@ -1917,7 +1933,7 @@ class Agent:
                     {
                         "step": step,
                         "purpose": "main",
-                        "model": self._model or session.model,
+                        "model": model,
                         "reasoning_effort": self._reasoning_effort,
                         "status": "error",
                         "http_status": http_status if isinstance(http_status, int) else None,
@@ -1972,7 +1988,7 @@ class Agent:
                 {
                     "step": step,
                     "purpose": "main",
-                    "model": self._model or session.model,
+                    "model": model,
                     "reasoning_effort": self._reasoning_effort,
                     "status": "ok",
                     "http_status": None,

@@ -287,6 +287,36 @@ if (!(D.diagnostics.findings||[]).length) {
 """
 
 
+def _model_table(models: dict[str, Any]) -> str:
+    if not models:
+        return ""
+    rows = []
+    for name, row in models.items():
+        c, p = row.get("cost"), row.get("price")
+        amount = f"{c['currency']} {c['total_cost']:.6f}" if c else "—"
+        rates = "未定价"
+        if p:
+            cached = p["cached_input_per_million"]
+            if cached is None:
+                cached = p["input_per_million"]
+            rates = f"{p['currency']} {p['input_per_million']:g} / {cached:g} / {p['output_per_million']:g}"
+        values = [
+            name,
+            row["calls"],
+            row.get("errors", 0),
+            row.get("tool_calls", 0),
+            row["total_tokens"],
+            rates,
+            amount,
+        ]
+        rows.append("<tr>" + "".join(f"<td>{html.escape(str(v))}</td>" for v in values) + "</tr>")
+    return (
+        '<section class="card full"><h2>模型请求统计</h2><table><tr><th>模型</th><th>请求</th><th>失败</th><th>工具调用</th><th>Token</th><th>每百万输入 / 缓存 / 输出</th><th>估算费用</th></tr>'
+        + "".join(rows)
+        + "</table></section>"
+    )
+
+
 def render_audit_html(audit: dict[str, Any]) -> str:
     """渲染单会话自包含 HTML 审计仪表盘。"""
     sess = audit["session"]
@@ -348,6 +378,7 @@ def render_audit_html(audit: dict[str, Any]) -> str:
       <h2>C7 上下文与前缀缓存曲线</h2>
       <div id="c7"></div>
     </section>
+    {_model_table(audit["tokens_and_cost"].get("by_model", {}))}
     <section class="card full">
       <h2>确定性日志审核发现（R01–R12）</h2>
       <table>
@@ -384,6 +415,7 @@ def render_multi_html(multi: dict[str, Any]) -> str:
     </div>
   </header>
   <div class="grid">
+    {_model_table(multi.get("by_model", {}))}
     <section class="card full"><h2>T1 每日趋势</h2><div id="t1"></div></section>
     <section class="card"><h2>T2 高频失败原因码</h2><div id="t2"></div></section>
     <section class="card"><h2>T3 Skill & MCP 使用率</h2><div id="t3"></div></section>

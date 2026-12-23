@@ -249,6 +249,11 @@ class LLM:
         # 测试注入的客户端直接用；真正的客户端等第一次请求时再创建（见 _api）
         self._client: AsyncOpenAI | None = client
 
+    @property
+    def model_name(self) -> str:
+        """请求使用的完整模型名，保留来源前缀。"""
+        return self._settings.model
+
     def _api(self) -> AsyncOpenAI:
         """返回 SDK 客户端，第一次调用时才导入 openai 并创建。"""
         if self._client is None:

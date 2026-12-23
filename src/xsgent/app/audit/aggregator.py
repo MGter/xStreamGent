@@ -18,6 +18,7 @@ from typing import Any
 
 from xsgent import __version__
 from xsgent.agent.cost import calculate_cost, cost_to_dict
+from xsgent.agent.magpie_prices import magpie_prices
 from xsgent.agent.session import SessionError, SessionStore
 from xsgent.agent.telemetry import (
     ACTIVITY_BUCKETS,
@@ -406,6 +407,8 @@ def build_session_audit(
             title = ev["title"]
         elif t == "session/model":
             model = ev.get("model")
+        elif t == "llm/call" and not ev.get("model"):
+            ev["model"] = model or "unknown"
         elif t == "session/effort":
             effort = ev.get("effort")
         elif t == "sandbox/mode" and isinstance(ev.get("mode"), str):
@@ -575,8 +578,21 @@ def build_session_audit(
             entry["calls"] += 1
             _usage_add(entry, ev)
     for ev in llm_events:
-        m = str(ev.get("model") or model or "default")
-        row = by_model.setdefault(m, {"calls": 0, "duration_ms": 0, **_empty_usage()})
+        m = str(ev["model"])
+        row = by_model.setdefault(
+            m,
+            {
+                "calls": 0,
+                "duration_ms": 0,
+                "errors": 0,
+                "tool_calls": 0,
+                "measured": 0,
+                **_empty_usage(),
+            },
+        )
+        row["errors"] += int(ev.get("status") == "error")
+        row["tool_calls"] += len(ev.get("tool_calls_emitted") or [])
+        row["measured"] += int(bool(ev.get("usage")))
         row["calls"] += 1
         row["duration_ms"] += int(ev.get("duration_ms", 0) or 0)
         _usage_add(row, ev.get("usage"))
@@ -594,15 +610,28 @@ def build_session_audit(
 
     combined_usage = {k: main_usage[k] + sub_usage[k] for k in main_usage}
     cost_dict = None
+    rates = dict(magpie_prices())
     if price is not None:
-        tu = TokenUsage(
-            prompt_tokens=combined_usage["prompt_tokens"],
-            completion_tokens=combined_usage["completion_tokens"],
-            total_tokens=combined_usage["total_tokens"],
-            cached_tokens=combined_usage["cached_tokens"],
-            reasoning_tokens=combined_usage["reasoning_tokens"],
+        rates[price.model] = price
+    for name, row in by_model.items():
+        rate = rates.get(name)
+        row["price"] = rate.model_dump() if rate else None
+        usage = TokenUsage(**{k: row[k] for k in _empty_usage()})
+        row["cost"] = (
+            cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
         )
-        cost_dict = cost_to_dict(calculate_cost(tu, price))
+    costs = [r["cost"] for r in by_model.values() if r["cost"]]
+    if (
+        costs
+        and len(costs) == len(by_model)
+        and len({c["currency"] for c in costs}) == 1
+        and not sub_usage["total_tokens"]
+        and sum(r["total_tokens"] for r in by_model.values()) == main_usage["total_tokens"]
+    ):
+        cost_dict = {k: sum(c[k] for c in costs) for k in costs[0] if k != "currency"}
+        cost_dict["currency"] = costs[0]["currency"]
+    elif price and not by_model:
+        cost_dict = cost_to_dict(calculate_cost(TokenUsage(**main_usage), price))
 
     # 工具与命令统计
     by_tool_map: dict[str, dict[str, Any]] = {}
@@ -1005,6 +1034,7 @@ def build_session_audit(
     step_curve = [
         {
             "step": idx,
+            "model": ev["model"],
             "at": ev.get("at"),
             "purpose": ev.get("purpose", "main"),
             "prompt_tokens": int((ev.get("usage") or {}).get("prompt_tokens", 0) or 0),
@@ -1033,6 +1063,7 @@ def build_session_audit(
                 {
                     "lane": "main",
                     "kind": "llm",
+                    "model": ev["model"],
                     "label": f"LLM ({ev.get('purpose', 'main')})",
                     "activity": "llm",
                     "start_ms": start_ms,
@@ -1235,6 +1266,23 @@ def build_session_audit(
         },
         "review": load_review(store, session_id),
         "timeline": timeline,
+        "requests": [
+            {
+                k: ev.get(k)
+                for k in (
+                    "model",
+                    "purpose",
+                    "status",
+                    "at",
+                    "duration_ms",
+                    "ttft_ms",
+                    "usage",
+                    "tool_calls_emitted",
+                    "turn_id",
+                )
+            }
+            for ev in llm_events
+        ],
     }
     audit_doc["diagnostics"] = evaluate_findings(audit_doc)
     if include_messages:
@@ -1294,7 +1342,19 @@ def build_multi_session_audit(
     skill_stats: dict[str, dict[str, Any]] = {}
     mcp_stats: dict[str, dict[str, Any]] = {}
 
+    by_model: dict[str, dict[str, Any]] = {}
     for doc in audits:
+        for name, metrics in doc["tokens_and_cost"]["by_model"].items():
+            group = by_model.setdefault(name, {"price": metrics["price"], "cost": None})
+            for key, value in metrics.items():
+                if isinstance(value, int):
+                    group[key] = group.get(key, 0) + value
+            if metrics["cost"]:
+                subtotal = group["cost"] or {"currency": metrics["cost"]["currency"]}
+                for key, value in metrics["cost"].items():
+                    if key != "currency":
+                        subtotal[key] = subtotal.get(key, 0.0) + value
+                group["cost"] = subtotal
         day = str((doc.get("session") or {}).get("created_at") or "")[:10] or "unknown"
         d = by_day.setdefault(
             day,
@@ -1409,6 +1469,7 @@ def build_multi_session_audit(
         "schema_version": "1.0",
         "scope": {"since_days": since_days, "cwd": cwd_key, "session_count": len(audits)},
         "trend": trend,
+        "by_model": by_model,
         "top_reason_codes": dict(reason_totals.most_common(20)),
         "cross_session_findings": findings,
         "top_rules": dict(rule_totals.most_common(20)),

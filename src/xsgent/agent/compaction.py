@@ -304,6 +304,7 @@ async def compact_session(
     deltas: list[str] = []
     final_content: str | None = None
     usage: TokenUsage | None = None
+    model = getattr(llm, "model_name", None) or session.model
     started = time.monotonic()
     _log.info(
         "上下文压缩开始 session=%s trigger=%s 压缩%d条 保留%d条 预算=%d 保留预算=%d",
@@ -342,6 +343,7 @@ async def compact_session(
         "llm/call",
         {
             "purpose": "compaction",
+            "model": model,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,
@@ -353,7 +355,7 @@ async def compact_session(
     )
     if usage is not None:
         # 摘要调用是真实模型调用，计入会话累计用量（与标题生成一致）
-        session.record_usage(usage, purpose="compaction")
+        session.record_usage(usage, model=model, purpose="compaction")
 
     _log.info(
         "上下文压缩完成 session=%s trigger=%s 耗时%.2fs 摘要%d字 tokens=%s reasoning=%s",

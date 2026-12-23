@@ -413,6 +413,7 @@ class Hub:
             system_prompt=system_prompt,
             tool_schemas=tool_schemas,
             price=find_model_price(self.settings, model_name),
+            pricing=self.settings.pricing,
         )
 
     def _compute_context_inputs(self, view: View) -> tuple[str, list[Any]]:

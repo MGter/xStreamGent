@@ -206,7 +206,7 @@ function usageCacheChartCard(series) {
     if (row.cacheRate !== null && row.cacheRate !== undefined) {
       rateCoords.push([cx, yPct(row.cacheRate), row]);
     }
-    const detail = `#${row.index} · 输入 ${fmtCount(row.prompt)}（缓存 ${fmtCount(row.cached)}，${fmtPct(row.cacheRate)}）· 输出 ${fmtCount(row.completion)}${row.reasoning ? `（思考 ${fmtCount(row.reasoning)}）` : ""}${row.tokPerSec ? ` · ${fmtRate(row.tokPerSec)}` : ""}`;
+    const detail = `#${row.index} · ${row.model || '未知'} · ${row.cost || '未定价'} · 输入 ${fmtCount(row.prompt)}（缓存 ${fmtCount(row.cached)}，${fmtPct(row.cacheRate)}）· 输出 ${fmtCount(row.completion)}${row.reasoning ? `（思考 ${fmtCount(row.reasoning)}）` : ""}${row.tokPerSec ? ` · ${fmtRate(row.tokPerSec)}` : ""}`;
     const hit = svgEl("rect", { x: (cx - slotW / 2).toFixed(1), y: padT, width: slotW.toFixed(1), height: plotH, fill: "transparent", class: "chart-hit", tabindex: 0 });
     const grp = svgEl("g", { class: "bar-col" },
       cachedH > 0.3 ? svgEl("rect", { x: x.toFixed(1), y: yCached.toFixed(1), width: barW.toFixed(1), height: cachedH.toFixed(1), fill: "var(--green)", rx: 1.5 }) : null,
@@ -305,10 +305,11 @@ function requestTable(series) {
     h("div.table-wrap", {},
       h("table.metrics-table", {},
         h("thead", {}, h("tr", {},
-          h("th", {}, "#"), h("th", {}, "输入"), h("th", {}, "缓存"),
+          h("th", {}, "#"), h("th", {}, "模型"), h("th", {}, "费用"), h("th", {}, "输入"), h("th", {}, "缓存"),
           h("th", {}, "输出"), h("th", {}, "TTFT"), h("th", {}, "tok/s"))),
         h("tbody", {}, ...rows.map((r) => h("tr", {},
           h("td", {}, `#${r.index}`),
+          h("td", {}, r.model || "未知"), h("td", {}, r.cost || "未定价"),
           h("td", {}, fmtCount(r.prompt)),
           h("td", { className: `tone-${cacheTone(r.cacheRate)}` }, fmtPct(r.cacheRate)),
           h("td", {}, fmtCount(r.completion)),
@@ -342,7 +343,7 @@ function draw() {
       h("b.metric-value", {}, fmtCount(usage.total)),
       h("div.metric-sub.dim", {}, `↑ ${fmtCount(usage.prompt)} · ↓ ${fmtCount(usage.completion)}`),
       usage.subagentTotal > 0 ? h("div.metric-sub.dim", {}, `子代理 +${fmtCount(usage.subagentTotal)}`) : null,
-      cost ? h("div.metric-sub.accent", {}, cost.saved > 0 ? `${cost.formatted}（省 $${cost.saved.toFixed(4)}）` : cost.formatted) : null,
+      cost ? h("div.metric-sub.accent", {}, cost.saved > 0 ? `${cost.formatted}（省 ${cost.currency} ${cost.saved.toFixed(4)}）` : cost.formatted) : null,
     ),
     h("div.metric-card", {},
       h("span.metric-label", {}, currentLiveRate > 0 ? "实时速率" : "生成速率"),
@@ -400,6 +401,12 @@ function draw() {
   body.replaceChildren(
     ...[
       kpis,
+      data.models?.length ? h("section.chart-card", {},
+        h("div.chart-head", {}, h("b", {}, "按模型估算费用")),
+        h("div.dim.small", {}, "每百万 Token 单价（输入 / 缓存读取 / 输出）"),
+        ...data.models.map(({ model, price: p, formatted, tokens }) => h("div", {},
+          h("b", {}, `${model} · ${formatted || '未定价'}`),
+          h("div.dim.small", {}, `${fmtCount(tokens)} tok${p ? ` · ${p.currency} ${[p.input_per_million, p.cached_input_per_million ?? p.input_per_million, p.output_per_million].map(n => +n.toPrecision(10)).join(' / ')}` : ''}`)))) : null,
       compositionCard(usage),
       speedChartCard(series || [], speed),
       usageCacheChartCard(series || []),

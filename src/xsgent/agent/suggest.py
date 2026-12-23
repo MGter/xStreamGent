@@ -93,6 +93,7 @@ async def generate_suggestions(llm: LLM, session: Session) -> list[str]:
     final_content: str | None = None
     deltas: list[str] = []
     usage = None
+    model = getattr(llm, "model_name", None) or session.model
     started = time.monotonic()
     try:
         async for event in llm.stream_turn(messages):
@@ -102,6 +103,15 @@ async def generate_suggestions(llm: LLM, session: Session) -> list[str]:
                 final_content = event.turn.content
                 usage = event.usage
     except Exception:
+        session.record_telemetry(
+            "llm/call",
+            {
+                "purpose": "suggest",
+                "model": model,
+                "status": "error",
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            },
+        )
         return []
     elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
     from xsgent.agent.telemetry import usage_to_dict
@@ -110,6 +120,7 @@ async def generate_suggestions(llm: LLM, session: Session) -> list[str]:
         "llm/call",
         {
             "purpose": "suggest",
+            "model": model,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,
@@ -119,7 +130,7 @@ async def generate_suggestions(llm: LLM, session: Session) -> list[str]:
         },
     )
     if usage is not None:
-        session.record_usage(usage, purpose="suggest")  # 建议调用也是真实模型调用，计入会话累计用量
+        session.record_usage(usage, model=model, purpose="suggest")  # 建议调用也是真实模型调用，计入会话累计用量
     return parse_suggestions(final_content if final_content else "".join(deltas))
 
 

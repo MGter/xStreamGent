@@ -47,6 +47,19 @@ function makeBarRow(label, valueText, ratio, color) {
   );
 }
 
+function appendModels(root, models) {
+  const rows = Object.entries(models || {});
+  if (!rows.length) return;
+  root.append(h("section.audit-card", {}, h("h4", {}, "模型请求统计"),
+    ...rows.map(([name, r]) => {
+      const p = r.price;
+      const rates = p ? [p.input_per_million, p.cached_input_per_million ?? p.input_per_million, p.output_per_million].map(n => +n.toPrecision(10)).join(" / ") : "";
+      return h("div", {}, h("b", {}, `${name} · ${r.cost ? `${r.cost.currency} ${r.cost.total_cost.toFixed(6)}` : p ? '无用量' : '未定价'}`),
+        h("div.dim", {}, `${r.calls} 次 · 失败 ${r.errors} · 工具调用 ${r.tool_calls} · ${fmtMs(r.duration_ms)} · 输入 ${r.prompt_tokens} · 缓存 ${r.cached_tokens} · 输出 ${r.completion_tokens}`),
+        h("div.dim", {}, p ? `输入 / 缓存 / 输出（${p.currency} / 百万 Token） ${rates}` : ""));
+    })));
+}
+
 function renderSingle(audit, state) {
   const root = h("div.audit-body");
   const tm = audit.timing;
@@ -96,6 +109,8 @@ function renderSingle(audit, state) {
       ...kpis.map(([k, v]) => h("div.audit-card.audit-kpi", {}, h("div.dim.audit-kpi-label", {}, k), h("div.audit-kpi-val", {}, v)))
     )
   );
+
+  appendModels(root, tc.by_model);
 
   // C2 整体运行时间分布
   const c2 = h("section.audit-card");
@@ -301,6 +316,7 @@ function renderMulti(multi) {
   root.append(
     h("div.dim.audit-meta", {}, `扫描会话：${multi.scope.session_count} · 时间窗口：${multi.scope.since_days ? `近 ${multi.scope.since_days} 天` : "全部"}`)
   );
+  appendModels(root, multi.by_model);
   const t1 = h("section.audit-card", {}, h("h4", {}, "每日趋势"));
   if ((multi.trend || []).length) {
     t1.append(

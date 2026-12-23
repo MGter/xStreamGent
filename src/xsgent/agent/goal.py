@@ -345,6 +345,7 @@ async def evaluate_goal(
     deltas: list[str] = []
     final_content: str | None = None
     usage = None
+    model = getattr(llm, "model_name", None) or session.model
     started = time.monotonic()
     try:
         async for event in llm.stream_turn(request):
@@ -358,6 +359,7 @@ async def evaluate_goal(
             "llm/call",
             {
                 "purpose": "goal_eval",
+                "model": model,
                 "status": "error",
                 "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
                 "ttft_ms": None,
@@ -374,6 +376,7 @@ async def evaluate_goal(
         "llm/call",
         {
             "purpose": "goal_eval",
+            "model": model,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,
@@ -384,7 +387,7 @@ async def evaluate_goal(
     )
     if usage is not None:
         # 评估调用也是真实模型调用，计入会话累计用量（因此也算进本目标的用量）
-        session.record_usage(usage, purpose="goal_eval")
+        session.record_usage(usage, model=model, purpose="goal_eval")
     raw = final_content if final_content is not None else "".join(deltas)
     return parse_goal_evaluation(raw)
 

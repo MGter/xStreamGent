@@ -92,6 +92,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
     final_content: str | None = None
     deltas: list[str] = []
     usage = None
+    model = getattr(llm, "model_name", None) or session.model
     started = time.monotonic()
     try:
         async for event in llm.stream_turn(messages):
@@ -101,6 +102,15 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
                 final_content = event.turn.content
                 usage = event.usage
     except Exception:
+        session.record_telemetry(
+            "llm/call",
+            {
+                "purpose": "title",
+                "model": model,
+                "status": "error",
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            },
+        )
         return None
     elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
     from xsgent.agent.telemetry import usage_to_dict
@@ -109,6 +119,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
         "llm/call",
         {
             "purpose": "title",
+            "model": model,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,
@@ -119,7 +130,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
     )
     if usage is not None:
         # 标题调用也是真实模型调用，计入会话累计用量
-        session.record_usage(usage, purpose="title")
+        session.record_usage(usage, model=model, purpose="title")
     raw = final_content if final_content else "".join(deltas)
     title = clean_title(raw)
     return title or None

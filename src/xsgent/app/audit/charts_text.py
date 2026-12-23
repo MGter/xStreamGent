@@ -125,6 +125,13 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
         f"缓存命中 {hit_text} · 前缀变动 {len(ctx['prefix_breaks'])} 次 · "
         f"压缩 {len(ctx['compactions'])} 次"
     )
+    for name, row in tc.get("by_model", {}).items():
+        cost = row.get("cost")
+        amount = f"{cost['currency']} {cost['total_cost']:.6f}" if cost else "—"
+        lines.append(
+            f"  {name} · {row['calls']} 次 · 失败 {row.get('errors', 0)} · "
+            f"工具调用 {row.get('tool_calls', 0)} · {row['total_tokens']:,} tok · {amount}"
+        )
     if tc.get("cost"):
         c = tc["cost"]
         lines.append(f"  估算费用：{c['currency']} {c['total_cost']:.6f}")

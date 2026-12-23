@@ -15,9 +15,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from xsgent.agent.context import estimate_tokens
-from xsgent.agent.cost import calculate_cost, format_cost
+from xsgent.agent.cost import CostBreakdown, calculate_cost, format_cost
+from xsgent.agent.magpie_prices import magpie_prices
 from xsgent.config import ModelPrice
-from xsgent.llm import UsageSample
+from xsgent.llm import TokenUsage, UsageSample
 
 if TYPE_CHECKING:
     from xsgent.agent.session import Session
@@ -209,6 +210,7 @@ def build_metrics_snapshot(
     system_prompt: str | None = None,
     tool_schemas: list[Any] | None = None,
     price: ModelPrice | None = None,
+    pricing: Sequence[ModelPrice] = (),
     series_limit: int = 40,
 ) -> dict[str, Any]:
     """把会话的用量、tok/s 吞吐、缓存命中、上下文与工具统计聚合成三端共用的结构化快照。"""
@@ -281,19 +283,55 @@ def build_metrics_snapshot(
 
     # 费用与缓存节省估算
     cost_payload: dict[str, Any] | None = None
-    if price is not None:
-        breakdown = calculate_cost(usage, price)
-        saved = 0.0
-        if price.cached_input_per_million is not None and cached_tokens > 0:
-            saved = max(
+    prices = {**magpie_prices(), **{p.model: p for p in pricing}}
+    if price:
+        prices[price.model] = price
+    groups: dict[str, TokenUsage] = {}
+    for sample in history:
+        name = sample.model or "unknown"
+        groups[name] = groups.get(name, TokenUsage()) + TokenUsage(
+            prompt_tokens=sample.prompt_tokens,
+            completion_tokens=sample.completion_tokens,
+            cached_tokens=sample.cached_tokens,
+            total_tokens=sample.total_tokens,
+            reasoning_tokens=sample.reasoning_tokens,
+        )
+    if not history and price:
+        groups[price.model] = usage
+    model_rows = []
+    bills: list[CostBreakdown] = []
+    saved = 0.0
+    for name, tokens in groups.items():
+        rate = prices.get(name)
+        bill = calculate_cost(tokens, rate) if rate else None
+        if bill and rate:
+            bills.append(bill)
+            saved += max(
                 0.0,
-                cached_tokens
-                / 1_000_000
-                * (price.input_per_million - price.cached_input_per_million),
+                tokens.prompt_tokens / 1_000_000 * rate.input_per_million
+                - bill.input_cost
+                - bill.cached_input_cost,
             )
+        model_rows.append(
+            {
+                "model": name,
+                "price": rate.model_dump() if rate else None,
+                "formatted": format_cost(bill) if bill else None,
+                "tokens": tokens.total_tokens,
+            }
+        )
+    if bills and len({b.currency for b in bills}) == 1:
+        breakdown = CostBreakdown(
+            sum(b.input_cost for b in bills),
+            sum(b.cached_input_cost for b in bills),
+            sum(b.output_cost for b in bills),
+            sum(b.total_cost for b in bills),
+            bills[0].currency,
+        )
         cost_payload = {
             "total": breakdown.total_cost,
-            "formatted": format_cost(breakdown),
+            "formatted": ("已定价部分 " if len(bills) < len(groups) else "")
+            + format_cost(breakdown),
             "input": breakdown.input_cost,
             "cached": breakdown.cached_input_cost,
             "output": breakdown.output_cost,
@@ -322,6 +360,18 @@ def build_metrics_snapshot(
                 "durationMs": sample.duration_ms,
                 "generationMs": sample.generation_ms,
                 "model": sample.model,
+                "cost": format_cost(
+                    calculate_cost(
+                        TokenUsage(
+                            prompt_tokens=sample.prompt_tokens,
+                            completion_tokens=sample.completion_tokens,
+                            cached_tokens=sample.cached_tokens,
+                        ),
+                        prices[sample.model],
+                    )
+                )
+                if sample.model and sample.model in prices
+                else None,
                 "purpose": sample.purpose,
                 "at": sample.at,
             }
@@ -389,6 +439,7 @@ def build_metrics_snapshot(
             "parts": context_parts,
         },
         "cost": cost_payload,
+        "models": model_rows,
         "tools": tools_payload,
         "deduplicatedReads": stats.deduplicated_reads,
         "series": series,
@@ -477,8 +528,11 @@ def format_stats(
             + (f" · 已压缩 {ctx['compactions']} 次" if ctx["compactions"] else "")
         )
 
-    if price is not None and snap["cost"] is not None:
-        cost = calculate_cost(usage, price)
+    if snap["cost"] is not None:
+        bill = snap["cost"]
+        cost = CostBreakdown(
+            bill["input"], bill["cached"], bill["output"], bill["total"], bill["currency"]
+        )
         saved_note = (
             f"，缓存节省 ${snap['cost']['saved']:.6f}"
             if snap["cost"]["saved"] > 0 and cost.currency.upper() == "USD"
@@ -489,7 +543,7 @@ def format_stats(
             )
         )
         lines.append(
-            f"估算费用：{format_cost(cost)}（输入 {cost.input_cost:.6f}、"
+            f"估算费用：{bill['formatted']}（输入 {cost.input_cost:.6f}、"
             f"缓存 {cost.cached_input_cost:.6f}、输出 {cost.output_cost:.6f}{saved_note}）"
         )
 
