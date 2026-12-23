@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from xsgent.app.audit.behavior import behavior_lines
 from xsgent.status import format_elapsed
 
 _BAR_GLYPHS = ("█", "▓", "▒", "░")
@@ -132,6 +133,7 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
             f"  {name} · {row['calls']} 次 · 失败 {row.get('errors', 0)} · "
             f"工具调用 {row.get('tool_calls', 0)} · {row['total_tokens']:,} tok · {amount}"
         )
+    lines.extend(behavior_lines(audit.get("model_behavior", {})))
     if tc.get("cost"):
         c = tc["cost"]
         lines.append(f"  估算费用：{c['currency']} {c['total_cost']:.6f}")
@@ -238,6 +240,7 @@ def format_multi_text(multi: dict[str, Any]) -> str:
         + "）",
         "",
     ]
+    lines.extend(behavior_lines(multi.get("model_behavior", {})))
     trend = multi["trend"]
     if trend:
         tokens_series = [float(t["tokens_total"]) for t in trend]

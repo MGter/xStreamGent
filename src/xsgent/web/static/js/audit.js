@@ -42,9 +42,44 @@ function makeBarRow(label, valueText, ratio, color) {
     "div.audit-bar-row",
     {},
     h("span.audit-bar-label", { title: label }, label),
-    h("div.audit-bar-track", {}, h("div", { style: `width:${Math.max(2, Math.min(100, ratio * 100))}%;background:${color}` })),
-    h("span.audit-bar-val", {}, valueText)
+    h("div.audit-bar-track", {}, h("div", { style: `width:${Math.max(0, Math.min(100, ratio * 100))}%;background:${color}` })),
+    h("span.audit-bar-val", { style: "width:auto;min-width:58px" }, valueText)
   );
+}
+
+function appendBehavior(root, models) {
+  const rows = Object.entries(models || {}).sort((a, b) => b[1].tool_requests - a[1].tool_requests);
+  if (!rows.length) return;
+  const section = h("section.audit-card", {}, h("h4", {}, "模型行为对比"),
+    h("div.dim", {}, "比例按发起工具调用的请求计算。含子代理，命令按执行模型和首个命令前缀统计。"));
+  const ranked = (counts) => Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  for (const [model, r] of rows) {
+    const n = r.tool_requests;
+    const rate = (count) => n ? `${count}/${n} · ${(100 * count / n).toFixed(1)}%` : "—";
+    section.append(h("h4", {}, model),
+      h("div.dim", {}, `决策 ${r.requests} 次（子代理 ${r.child_requests}） · 工具请求 ${n} 次`),
+      makeBarRow("发起委派", rate(r.subagent_requests), r.subagent_requests / (n || 1), "var(--blue)"),
+      makeBarRow("单次多工具", rate(r.multi_requests), r.multi_requests / (n || 1), "var(--blue)"),
+      makeBarRow("并行调度", rate(r.parallel_requests), r.parallel_requests / (n || 1), "var(--green)"),
+      h("div.dim", {}, `请求子代理 ${r.subagent_calls} 次 · 同批多个子代理 ${r.parallel_subagent_requests} 次 · 并行 ${r.parallel_batches} 批`));
+    const tools = ranked(r.tools);
+    if (tools.length) section.append(h("div", {}, tools.slice(0, 8).map(([k, v]) => `${k} ×${v}`).join(" · ")));
+    const commands = ranked(r.commands);
+    if (!commands.length) continue;
+    const table = h("table.audit-table", {}, h("thead", {}, h("tr", {},
+      ...["命令前缀", "执行", "并行批次内"].map(t => h("th", {}, t)))));
+    const body = h("tbody");
+    const addRows = entries => entries.forEach(([name, count]) => body.append(h("tr", {},
+      h("td", {}, h("code", {}, name)), h("td", {}, String(count)), h("td", {}, String(r.parallel_commands[name] ?? 0)))));
+    addRows(commands.slice(0, 8));
+    table.append(body);
+    section.append(table);
+    if (commands.length > 8) {
+      const more = h("button", { type: "button", onclick: () => { addRows(commands.slice(8)); more.remove(); } }, `展开全部 ${commands.length} 种命令`);
+      section.append(more);
+    }
+  }
+  root.append(section);
 }
 
 function appendModels(root, models) {
@@ -110,6 +145,7 @@ function renderSingle(audit, state) {
     )
   );
 
+  appendBehavior(root, audit.model_behavior);
   appendModels(root, tc.by_model);
 
   // C2 整体运行时间分布
@@ -316,6 +352,7 @@ function renderMulti(multi) {
   root.append(
     h("div.dim.audit-meta", {}, `扫描会话：${multi.scope.session_count} · 时间窗口：${multi.scope.since_days ? `近 ${multi.scope.since_days} 天` : "全部"}`)
   );
+  appendBehavior(root, multi.model_behavior);
   appendModels(root, multi.by_model);
   const t1 = h("section.audit-card", {}, h("h4", {}, "每日趋势"));
   if ((multi.trend || []).length) {

@@ -10,6 +10,8 @@ import html
 import json
 from typing import Any
 
+from xsgent.app.audit.behavior import behavior_lines
+
 _CSS = """
 :root{--bg:#0f1117;--card:#171a23;--border:#262b38;--fg:#e6e8ee;--dim:#8e95a8;--accent:#6aa6ff;--ok:#3ecf8e;--warn:#f5a623;--err:#ff5c6c;--llm:#6aa6ff;--tool:#3ecf8e;--harn:#b57aff;--appr:#f5a623;--other:#64748b}
 [data-theme=light]{--bg:#f6f7fa;--card:#ffffff;--border:#e2e6ef;--fg:#181c24;--dim:#5c6478;--accent:#2563eb;--ok:#059669;--warn:#d97706;--err:#dc2626}
@@ -287,6 +289,17 @@ if (!(D.diagnostics.findings||[]).length) {
 """
 
 
+def _behavior_section(doc: dict[str, Any]) -> str:
+    lines = behavior_lines(doc.get("model_behavior", {}))
+    if not lines:
+        return ""
+    return (
+        '<section class="card full">'
+        + "".join(f"<div>{html.escape(line)}</div>" for line in lines)
+        + "</section>"
+    )
+
+
 def _model_table(models: dict[str, Any]) -> str:
     if not models:
         return ""
@@ -378,6 +391,7 @@ def render_audit_html(audit: dict[str, Any]) -> str:
       <h2>C7 上下文与前缀缓存曲线</h2>
       <div id="c7"></div>
     </section>
+    {_behavior_section(audit)}
     {_model_table(audit["tokens_and_cost"].get("by_model", {}))}
     <section class="card full">
       <h2>确定性日志审核发现（R01–R12）</h2>
@@ -415,6 +429,7 @@ def render_multi_html(multi: dict[str, Any]) -> str:
     </div>
   </header>
   <div class="grid">
+    {_behavior_section(multi)}
     {_model_table(multi.get("by_model", {}))}
     <section class="card full"><h2>T1 每日趋势</h2><div id="t1"></div></section>
     <section class="card"><h2>T2 高频失败原因码</h2><div id="t2"></div></section>

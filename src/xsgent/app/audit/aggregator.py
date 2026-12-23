@@ -29,6 +29,7 @@ from xsgent.agent.telemetry import (
     latency_histogram,
     summarize_percentiles,
 )
+from xsgent.app.audit.behavior import collect_behavior, merge_behavior
 from xsgent.app.audit.review import load_review
 from xsgent.app.audit.sensors import evaluate_findings, evaluate_skill_window
 from xsgent.config import ModelPrice, xsgent_home
@@ -633,6 +634,8 @@ def build_session_audit(
     elif price and not by_model:
         cost_dict = cost_to_dict(calculate_cost(TokenUsage(**main_usage), price))
 
+    behavior = collect_behavior(session_id, events, lambda cid: _read_jsonl(store.path_for(cid)))
+
     # 工具与命令统计
     by_tool_map: dict[str, dict[str, Any]] = {}
     by_reason: Counter[str] = Counter()
@@ -788,6 +791,10 @@ def build_session_audit(
                     "at": ev.get("at"),
                     "turn_id": ev.get("turn_id"),
                     "call_id": ev.get("call_id"),
+                    "model": ev.get("model"),
+                    "step": ev.get("step"),
+                    "batch_id": ev.get("batch_id"),
+                    "parallel_batch_size": ev.get("parallel_batch_size"),
                     "command_prefix": prefix,
                     "command_preview": cmd.get("command_preview", ""),
                     "is_verify": is_verify,
@@ -1079,6 +1086,7 @@ def build_session_audit(
                 {
                     "lane": "main",
                     "kind": "tool",
+                    "model": ev.get("model"),
                     "label": str(ev.get("tool") or "tool"),
                     "activity": str(ev.get("activity") or "other"),
                     "start_ms": start_ms,
@@ -1266,6 +1274,7 @@ def build_session_audit(
         },
         "review": load_review(store, session_id),
         "timeline": timeline,
+        "model_behavior": behavior,
         "requests": [
             {
                 k: ev.get(k)
@@ -1277,6 +1286,8 @@ def build_session_audit(
                     "duration_ms",
                     "ttft_ms",
                     "usage",
+                    "step",
+                    "tools",
                     "tool_calls_emitted",
                     "turn_id",
                 )
@@ -1343,7 +1354,9 @@ def build_multi_session_audit(
     mcp_stats: dict[str, dict[str, Any]] = {}
 
     by_model: dict[str, dict[str, Any]] = {}
+    behavior: dict[str, Any] = {}
     for doc in audits:
+        merge_behavior(behavior, doc["model_behavior"])
         for name, metrics in doc["tokens_and_cost"]["by_model"].items():
             group = by_model.setdefault(name, {"price": metrics["price"], "cost": None})
             for key, value in metrics.items():
@@ -1469,6 +1482,7 @@ def build_multi_session_audit(
         "schema_version": "1.0",
         "scope": {"since_days": since_days, "cwd": cwd_key, "session_count": len(audits)},
         "trend": trend,
+        "model_behavior": behavior,
         "by_model": by_model,
         "top_reason_codes": dict(reason_totals.most_common(20)),
         "cross_session_findings": findings,

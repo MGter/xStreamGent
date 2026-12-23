@@ -2004,6 +2004,7 @@ class Agent:
                     "message_count": len(messages),
                     "tool_schema_count": len(tools),
                     "tool_calls_emitted": [call.name for call in turn.tool_calls],
+                    "tool_call_ids": [call.id for call in turn.tool_calls],
                     "context_trimmed": trimmed_info
                     or {"dropped_turns": 0, "shortened_tools": 0, "dropped_messages": 0},
                     "prefix_changed": prefix_changed,
