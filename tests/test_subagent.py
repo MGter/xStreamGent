@@ -1596,3 +1596,103 @@ async def test_read_only_run_command_concurrent_while_mutating_serial(tmp_path: 
     assert await agent.run(session, "测并发") == "完成"
     assert max_concurrent["readonly"] == 2
     assert max_concurrent["mutating"] == 1
+
+
+async def test_experts_section_follows_orchestration_note(tmp_path: Path) -> None:
+    """# Experts 紧跟 # Autonomous task orchestration，不被淹没在 # Extensions 里。"""
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+
+    spec = ExpertSpec(
+        name="sys-triage",
+        title="系统排查专家",
+        description="排查 Linux 与远端设备",
+        tools="all",
+    )
+    features = AgentFeatures(experts={"sys-triage": spec})
+    llm = ScriptedLLM([_final("完成")])
+    session = SessionStore().create(tmp_path)
+    agent = _agent(
+        tmp_path,
+        session,
+        llm,
+        features=features,
+        extra_prompt_notes=("# Skills\n其他技能说明",),
+    )
+    assert await agent.run(session, "排查") == "完成"
+    system = llm.requests[0]["messages"][0]["content"]
+    ext_pos = system.index("# Extensions")
+    orch_pos = system.index("# Autonomous task orchestration")
+    exp_pos = system.index("# Experts")
+    assert ext_pos < orch_pos < exp_pos
+    assert "`sys-triage`" in system[exp_pos:]
+
+
+async def test_parallel_nudge_triggers_once_for_todos_and_ssh(tmp_path: Path) -> None:
+    """待办 ≥3 项或串行 ssh_exec 接触 ≥2 主机时，单回合最多追加一次轻量并行提示。"""
+    from pydantic import BaseModel
+
+    from xsgent.agent.tools import Tool, ToolContext, ToolRegistry
+
+    class FakeSshArgs(BaseModel):
+        host: str
+        command: str
+
+    async def fake_ssh(args: FakeSshArgs, ctx: ToolContext) -> str:
+        del ctx
+        return f"ok:{args.host}:{args.command}"
+
+    todo_call = ToolCall(
+        id="t1",
+        name="todo_write",
+        arguments=json.dumps(
+            {
+                "todos": [
+                    {"content": "查主机 A", "status": "pending"},
+                    {"content": "查主机 B", "status": "pending"},
+                    {"content": "汇总结论", "status": "pending"},
+                ]
+            }
+        ),
+    )
+    todo_call_2 = ToolCall(
+        id="t2",
+        name="todo_write",
+        arguments=json.dumps(
+            {
+                "todos": [
+                    {"content": "查主机 A", "status": "pending"},
+                    {"content": "查主机 B", "status": "pending"},
+                    {"content": "汇总结论", "status": "pending"},
+                ]
+            }
+        ),
+    )
+    llm_todo = ScriptedLLM([_tool_turn(todo_call), _tool_turn(todo_call_2), _final("ok")])
+    s1 = SessionStore().create(tmp_path)
+    assert await _agent(tmp_path, s1, llm_todo).run(s1, "规划") == "ok"
+    assert "[并行提示]" in llm_todo.requests[1]["messages"][-1]["content"]
+    assert "[并行提示]" not in llm_todo.requests[2]["messages"][-1]["content"]
+
+    reg = ToolRegistry(tmp_path)
+    reg.register(
+        Tool(
+            name="ssh_exec",
+            description="fake ssh",
+            args_model=FakeSshArgs,
+            handler=fake_ssh,
+            read_only=False,
+        )
+    )
+    ssh1 = ToolCall(id="h1", name="ssh_exec", arguments='{"host": "a", "command": "uptime"}')
+    ssh2 = ToolCall(id="h2", name="ssh_exec", arguments='{"host": "b", "command": "uptime"}')
+    llm_ssh = ScriptedLLM([_tool_turn(ssh1), _tool_turn(ssh2), _final("ok")])
+    s2 = SessionStore().create(tmp_path)
+    agent = Agent(
+        llm=_llm(llm_ssh),
+        registry=reg,
+        approval_service=ApprovalService(s2, []),
+    )
+    assert await agent.run(s2, "查两台") == "ok"
+    assert "[并行提示]" not in llm_ssh.requests[1]["messages"][-1]["content"]
+    assert "[并行提示]" in llm_ssh.requests[2]["messages"][-1]["content"]
+    assert "sys-triage" in llm_ssh.requests[2]["messages"][-1]["content"]

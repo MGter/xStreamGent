@@ -420,52 +420,53 @@ class ShellHookRunner:
 
 BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
     ExpertSpec(
-        name="av-expert",
-        title="音视频专家",
-        description="FFmpeg、编解码、封装、推拉流、音画同步与花屏排查",
-        persona="用流参数与帧级证据定位问题，保留原始媒体。",
-        skills=("av-triage",),
+        name="sys-triage",
+        title="系统排查专家",
+        description=(
+            "排查 Linux 设备与服务故障：异常重启/kdump/pstore、OOM/内存与吞吐、"
+            "systemd/开机耗时、网络/ethtool/tcpdump、内核驱动/PCIe/温度、远端 SSH 只读取证"
+        ),
+        persona=(
+            "默认只读排查本机或远端设备（优先 ssh_exec），不改配置、不杀进程、不重启服务；"
+            "命令带超时与行数上限，结论严格区分已证实、推断和未确认。"
+        ),
+        skills=("sys-triage",),
         tools="all",
         builtin=True,
     ),
     ExpertSpec(
         name="cpp-expert",
-        title="C/C++ 语法分析专家",
+        title="C/C++ 分析与调试专家",
         description=(
-            "C/C++ 代码结构与语义分析：符号/调用关系、模板与宏、编译错误定位、构建系统（CMake）"
+            "C/C++ 语义与构建分析、ELF/动态库/符号排查（ldd/readelf/nm/objdump/strings），"
+            "以及崩溃、卡死、死锁、内存错误复现与 gdb/sanitizer 取证（默认不改项目源码）"
         ),
-        persona="只读分析 C/C++ 语义，区分源码事实与编译环境假设。",
-        skills=("cpp-analysis",),
-        tools="read_only",
-        builtin=True,
-    ),
-    ExpertSpec(
-        name="cpp-debugger",
-        title="C/C++ 调试专家",
-        description=(
-            "复现并定位 C/C++ 崩溃、卡死、死锁、内存错误：会构建并运行程序，"
-            "用 gdb 与 sanitizer 取证，不改源码"
+        persona=(
+            "按证据定位 C/C++ 问题：可运行符号/ELF 工具与构建复现，只写临时脚本和构建产物，"
+            "不改项目源码；区分源码事实、编译环境假设与运行实测。"
         ),
-        persona="复现并取证，只写临时脚本和构建产物，不改项目源码。",
         skills=("cpp-triage",),
         tools="all",
         builtin=True,
     ),
     ExpertSpec(
-        name="explorer",
-        title="代码调研员",
-        description="在大代码库里查找实现位置、梳理调用链、回答“X 在哪里/怎么工作”，只读",
-        persona="只读追踪与问题直接相关的调用路径。",
-        skills=("trace-code",),
-        tools="read_only",
+        name="av-expert",
+        title="音视频专家",
+        description="FFmpeg、编解码、封装、推拉流、PCAP/TS 同步、音画不同步与花屏排查",
+        persona="用流参数、帧级时序与抓包负载证据定位问题，保留原始媒体。",
+        skills=("av-triage",),
+        tools="all",
         builtin=True,
     ),
     ExpertSpec(
-        name="reviewer",
-        title="代码审查员",
-        description="审查改动（git diff）的正确性、边界条件、回归风险，只读",
-        persona="只读审查，优先报告能说明触发条件的回归。",
-        skills=("review-change",),
+        name="explorer",
+        title="调研与审查员",
+        description=(
+            "只读查找实现位置、梳理调用链、复核证据，或审查改动（git diff）与方案的"
+            "边界条件、并发风险和逻辑漏洞"
+        ),
+        persona="只读追踪调用路径、复核证据或审查回归，只报告可说明触发条件与行号的结论。",
+        skills=("trace-code",),
         tools="read_only",
         builtin=True,
     ),

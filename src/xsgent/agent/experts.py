@@ -88,7 +88,9 @@ class AgentFeatures:
             return None
         lines = "\n".join(spec.prompt_line() for spec in pinned)
         return (
-            "\n\n# Experts\nWhen delegation is useful, select a matching expert with "
-            '`subagent(role="<name>", ...)`. Experts work in separate contexts and return '
+            "\n\n# Experts\nMatch every delegated task to an expert below and pass "
+            '`subagent(role="<name>", ...)` (same role may be spawned multiple times in '
+            "parallel for different hosts, logs, hypotheses or files). Omit `role` only "
+            "for general implementation work. Experts run in separate contexts and return "
             "only their conclusions.\n" + lines
         )

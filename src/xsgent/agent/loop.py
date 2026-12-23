@@ -485,6 +485,7 @@ def compose_system_prompt(
     *,
     extension_notes: Sequence[str] = (),
     can_delegate: bool = False,
+    expert_note: str | None = None,
     environment: str | None = None,
     instruction_cleaning: InstructionCleaning | None = None,
 ) -> str:
@@ -505,13 +506,16 @@ def compose_system_prompt(
         if goal is not None and goal.status is GoalStatus.ACTIVE
         else None
     )
+    subagent_note = (
+        SUBAGENT_SYSTEM_NOTE + (expert_note or "") if can_delegate else None
+    )
     return build_system_prompt(
         session.permission,
         agent_name=session.agent_name,
         user_name=session.user_name,
         sandbox_backend=sandbox_backend,
         goal_note=goal_note,
-        subagent_note=SUBAGENT_SYSTEM_NOTE if can_delegate else None,
+        subagent_note=subagent_note,
         available_tools=(
             {t.name for t in discovery_registry(registry).list_tools()} | {"todo_write"}
             if session.depth or registry.get("run_command") is None
@@ -1358,14 +1362,14 @@ class Agent:
         # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
         environment = _session_environment(self._registry, session, persist=True)
         await self._prepare_instructions(session)
-        expert_note = (
-            self._features.expert_note() if self._subagents.can_delegate(session.depth) else None
-        )
+        can_delegate = self._subagents.can_delegate(session.depth)
+        expert_note = self._features.expert_note() if can_delegate else None
         system_prompt = compose_system_prompt(
             session,
             self._registry,
-            extension_notes=self._effective_prompt_notes((expert_note,) if expert_note else ()),
-            can_delegate=self._subagents.can_delegate(session.depth),
+            extension_notes=self._effective_prompt_notes(),
+            can_delegate=can_delegate,
+            expert_note=expert_note,
             environment=environment,
             instruction_cleaning=self._instruction_cleaning,
         )
@@ -1397,6 +1401,10 @@ class Agent:
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
         structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
         repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
+        delegated_in_turn = False  # 本回合是否已派出子代理或切入蜂群
+        ssh_hosts_in_turn: set[str] = set()  # 本回合串行接触过的 SSH 目标
+        ssh_calls_in_turn = 0  # 本回合累计 ssh_exec 调用次数
+        parallel_nudge_sent = False  # 轻量并行提醒每回合最多提示一次
 
         self._approval.begin_turn()  # 本轮内才允许发起审批
         try:
@@ -1580,16 +1588,52 @@ class Agent:
                     calls = [resolve_mcp_call(self._registry, call) for call in calls]
                 tool_call_count += len(calls)
                 results = await self._run_tool_batch(calls, session, repeats)
-                for call, result in zip(calls, results, strict=True):
+                if any(call.name in (SUBAGENT_TOOL_NAME, "swarm_start") for call in calls):
+                    delegated_in_turn = True
+                nudge = ""
+                if (
+                    can_delegate
+                    and not coordinating
+                    and not delegated_in_turn
+                    and not parallel_nudge_sent
+                ):
+                    for call, result in zip(calls, results, strict=True):
+                        if call.name == "ssh_exec" and not result.startswith("错误"):
+                            ssh_calls_in_turn += 1
+                            try:
+                                parsed_args = json.loads(call.arguments or "{}")
+                                host = str(parsed_args.get("host") or "").strip()
+                            except ValueError:
+                                host = ""
+                            if host:
+                                ssh_hosts_in_turn.add(host)
+                    pending_todos = sum(1 for item in session.todos if item.status == "pending")
+                    if any(call.name == "todo_write" for call in calls) and pending_todos >= 3:
+                        nudge = (
+                            f"\n\n[并行提示] 清单当前有 {pending_todos} 项待办：独立只读取证或"
+                            "互不重叠的修改可同轮并发调用 `subagent`（选对应 `role`）；"
+                            "≥3 项且存在依赖/共享事实时可调用 `swarm_start`。"
+                        )
+                    elif len(ssh_hosts_in_turn) >= 2 or ssh_calls_in_turn >= 3:
+                        nudge = (
+                            "\n\n[并行提示] 本回合已多次执行远端 `ssh_exec`：若涉及多台主机或"
+                            "多条独立排查假设，请同轮并发派发 `subagent(role=\"sys-triage\")` "
+                            "隔离采样并汇总结论。"
+                        )
+                for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
                     if call.name in (
                         "write_file",
                         "edit_file",
                         "multi_edit",
                     ) and not result.startswith("错误"):
                         did_write = True
+                    content = result
+                    if nudge and idx == len(results) - 1:
+                        content += nudge
+                        parallel_nudge_sent = True
                     # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
                     session.append_message(
-                        {"role": "tool", "tool_call_id": call.id, "content": result}
+                        {"role": "tool", "tool_call_id": call.id, "content": content}
                     )
                 stuck = next(
                     (

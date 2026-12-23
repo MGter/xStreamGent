@@ -13,10 +13,12 @@ DEFAULT_WORKERS = 3
 MAX_WORKERS = 8
 
 STRATEGY_GUIDE = (
-    "简单或紧耦合任务直接执行。独立、一次可交付的任务用 `subagent`。"
-    "需要多轮依赖调度、复用常驻成员或反复验收退回时才考虑蜂群。"
-    "每项任务注明目标、依赖、`role`、`write_scopes` 和验收标准 `acceptance`。"
-    "并行写入使用互不重叠的范围和独立 worktree，无法隔离时串行执行。"
+    "并行优先决策：单文件小改或单步确认直接执行；"
+    "涉及 ≥2 个独立模块/主机/日志源/根因假设，或“调查 + 修改 + 验证”可解耦时，"
+    "先用 `todo_write` 拆出波次，并在同一回复并发派发 `subagent`（并行写入必设互不重叠的 "
+    "`write_scopes` 与 `isolation=\"worktree\"`，无法隔离则串行）。"
+    "含 ≥3 个有依赖（`blocked_by`）子任务、需多专家共享去重事实板（`board_post`）、"
+    "或需 `verifier` 独立验收退回时，调用 `swarm_start` 切到任务板。"
 )
 
 
@@ -51,7 +53,11 @@ def swarm_start_schema() -> ChatCompletionToolParam:
         "type": "function",
         "function": {
             "name": "swarm_start",
-            "description": "需要持续调度时单独调用，下一轮切换为蜂群任务板。",
+            "description": (
+                "当任务含 ≥3 个有依赖（blocked_by）的可拆分子任务、需要多专家共享事实板"
+                "避免重复采样（如多机/多假设排查），或需要 verifier 反复验收退回时单独调用；"
+                "下一轮切换为蜂群任务板。"
+            ),
             "parameters": StartSwarmArgs.model_json_schema(),
         },
     }

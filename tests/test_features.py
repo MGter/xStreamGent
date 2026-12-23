@@ -78,11 +78,16 @@ def test_builtin_experts_load_one_short_skill_each(tmp_path: Path) -> None:
     loader = loaded.agent.skill_loader
     assert loader is not None
     assert "gdb -batch" in (loader("gdb") or "")
+    assert "journalctl" in (loader("linux-triage") or "")
+    assert len(feat.BUILTIN_EXPERTS) == 5
     for expert in feat.BUILTIN_EXPERTS:
         (name,) = expert.skills
         assert 0 < len(loader(name) or "") <= 250
         assert f"`{name}`" not in loaded.notes[0]
-    assert loaded.agent.experts["cpp-debugger"].tools == "all"
+    assert loaded.agent.experts["sys-triage"].tools == "all"
+    assert loaded.agent.experts["cpp-expert"].tools == "all"
+    assert loaded.agent.experts["explorer"].tools == "read_only"
+    assert loaded.agent.experts["verifier"].tools == "all"
 
 
 async def test_skill_tool(tmp_path: Path) -> None:
