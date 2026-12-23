@@ -37,6 +37,7 @@ const ICONS = {
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
   chart: "M4 19V5M4 19h16M8 15v-4M12 15V8M16 15v-6M20 15v-3",
   metrics: "M4 20h16M7 20v-7M12 20V8M17 20v-11",
+  effort: "M13 2L4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5z",
 };
 
 export function icon(name) {

@@ -1318,6 +1318,23 @@ def build_slash_menu_items(
                 desc = "接口提供的模型"
             if cand == current_model:
                 desc = f"{desc}（当前）" if desc else "当前模型"
+        elif command == "/effort":
+            from xsgent.cli import EFFORT_LABELS, effective_effort
+
+            current_effort = (
+                (effective_effort(settings, session) or "auto")
+                if (session is not None and settings is not None)
+                else "auto"
+            )
+            if cand == "default":
+                default_effort = (
+                    (settings.reasoning_effort or "auto") if settings is not None else "auto"
+                )
+                desc = f"清除会话指定，回到全局默认（{default_effort}）"
+            else:
+                desc = EFFORT_LABELS.get(cand, cand)
+            if cand == current_effort and cand != "default":
+                desc = f"{desc}（当前）" if desc else "当前档位"
         elif command == "/goal":
             desc = _GOAL_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
         elif command == "/remote":

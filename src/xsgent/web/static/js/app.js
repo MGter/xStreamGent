@@ -423,8 +423,18 @@ api.addEventListener("event", ({ detail }) => {
 });
 
 api.addEventListener("open", async () => {
+  const previousAsset = state.assetVersion;
   state.hello = await attempt(api.call("hello"));
   if (!state.hello) return;
+  const nextAsset = state.hello.assetVersion ?? "";
+  if (previousAsset && nextAsset && previousAsset !== nextAsset) {
+    if (!hasUnsavedFile() && !chats().some((chat) => chat.meta?.running)) {
+      location.reload();
+      return;
+    }
+    toast("界面已更新，请按 Ctrl+Shift+R 刷新页面以加载新功能。", "warning");
+  }
+  state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
   if (!ready) {
     layout.restore(defaultLayout());

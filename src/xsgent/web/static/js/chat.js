@@ -253,12 +253,13 @@ export class ChatPane {
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息", placeholder: "描述任务，或输入 / 使用命令" });
     this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
+    this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
     this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit(); } },
       h("div.composer-box", {}, this.prompt, h("div.composer-bar", {},
-        iconButton("slash", "命令", () => this.toggleCommands()), this.model, this.permission,
+        iconButton("slash", "命令", () => this.toggleCommands()), this.model, this.effort, this.permission,
         h("span.spacer"), h("span.key-hint", {}, TOUCH.matches ? TOUCH_KEY_HINT : DESKTOP_KEY_HINT), this.stop, this.send)));
     const body = h("div.transcript-wrap", {}, this.transcript, this.jump);
     this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, form);
@@ -558,8 +559,15 @@ export class ChatPane {
     const { goal, running, suggesting, suggestions: items } = this.meta;
     this.goal.hidden = !goal;
     if (goal) this.goal.replaceChildren(h("b", {}, `⊙ 目标（${goal.status}）`), h("span.dim", {}, ` ${goal.detail} · `), goal.text);
-    const { model, permission } = this.meta;
-    this.model.replaceChildren(h("span", {}, model), icon("chevron"));
+    const { model, effort, permission } = this.meta;
+    const effortCurrent = effort?.current ?? "auto";
+    const shownModel = effortCurrent !== "auto" && model.endsWith(` · ${effortCurrent}`)
+      ? model.slice(0, -(effortCurrent.length + 3))
+      : model;
+    this.model.replaceChildren(h("span", {}, shownModel), icon("chevron"));
+    this.effort.className = `chip effort${effortCurrent !== "auto" ? " active-effort" : ""}`;
+    this.effort.title = `思考强度：${effort?.label ?? effortCurrent}（${effort?.override ? "本会话指定" : "跟随全局"}；点击切换或输入 /effort）`;
+    this.effort.replaceChildren(icon("effort"), h("span", {}, effortCurrent === "auto" ? "自动" : effortCurrent), icon("chevron"));
     this.permission.className = `chip perm ${permission.level}`;
     this.permission.title = `读写权限（${keyLabel(state.keys.permission)} 快速切换）`;
     this.permission.replaceChildren(icon("shield"), h("span", {}, permission.label), icon("chevron"));

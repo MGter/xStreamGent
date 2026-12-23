@@ -37,6 +37,7 @@ from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app.commands import CompletionContext
 from xsgent.cli import (
+    EFFORT_LABELS,
     _handle_goal_command,
     _handle_slash_command,
     _instruction_cleaning,
@@ -465,13 +466,18 @@ class Hub:
             (s.tok_per_s for s in reversed(history) if s.tok_per_s is not None), None
         )
         cache_rate = session.usage.cache_hit_rate
+        model_name = session.model or self.settings.model
+        effort_value = effective_effort(self.settings, session)
+        effort_key = effort_value or "auto"
         return {
             "id": session.id,
             "title": session.title,
-            "model": model_with_effort(
-                model_display(self.settings, session.model or self.settings.model),
-                effective_effort(self.settings, session),
-            ),
+            "model": model_with_effort(model_display(self.settings, model_name), effort_value),
+            "effort": {
+                "current": effort_key,
+                "override": session.reasoning_effort,
+                "label": EFFORT_LABELS.get(effort_key, effort_key),
+            },
             "permission": {
                 "preset": permission.preset_name,
                 "label": permission.describe(),
@@ -521,8 +527,14 @@ class Hub:
 
     async def op_hello(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         del client, args
+        static_dir = Path(__file__).parent / "static"
+        latest_mtime = 0
+        with contextlib.suppress(OSError):
+            for path in (*static_dir.glob("*.css"), *(static_dir / "js").glob("*.js")):
+                latest_mtime = max(latest_mtime, path.stat().st_mtime_ns)
         return {
             "version": __version__,
+            "assetVersion": str(latest_mtime),
             "root": str(self.root),
             "home": str(Path.home()),
             "keys": load_keymap(),

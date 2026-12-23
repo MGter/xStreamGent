@@ -398,14 +398,16 @@ function draw() {
     : null;
 
   body.replaceChildren(
-    kpis,
-    compositionCard(usage),
-    speedChartCard(series || [], speed),
-    usageCacheChartCard(series || []),
-    contextCard,
-    toolsCard,
-    breaksCard,
-    requestTable(series || []),
+    ...[
+      kpis,
+      compositionCard(usage),
+      speedChartCard(series || [], speed),
+      usageCacheChartCard(series || []),
+      contextCard,
+      toolsCard,
+      breaksCard,
+      requestTable(series || []),
+    ].filter(Boolean),
   );
 }
 

@@ -861,14 +861,22 @@ async def test_provider_models_uses_unsaved_form_values(
 
 
 async def test_meta_model_includes_effective_reasoning_effort(site: Site) -> None:
-    """Web 模型按钮显示的模型名带当前生效的思考强度档位；auto 不带后缀。"""
+    """Web 模型按钮显示的模型名带当前生效的思考强度档位；auto 不带后缀，且 /effort 补全带说明。"""
     site.hub.settings = site.hub.settings.model_copy(update={"reasoning_effort": "high"})
     async with site.browser() as browser:
+        hello = await browser.call("hello")
+        assert hello.get("assetVersion")
         opened = await browser.call("session.open", session="")
+        session_id = opened["meta"]["id"]
         assert opened["meta"]["model"] == "test-model · high"
+        assert opened["meta"]["effort"]["current"] == "high"
+        items = await browser.call("complete", session=session_id, line="/effort ")
+        high_item = next(item for item in items if item["label"] == "high")
+        assert "（当前）" in high_item["text"]
         site.hub.settings = site.hub.settings.model_copy(update={"reasoning_effort": None})
         opened = await browser.call("session.open", session="")
         assert opened["meta"]["model"] == "test-model"
+        assert opened["meta"]["effort"]["current"] == "auto"
 
 
 # ---- 终端 -------------------------------------------------------------------------
