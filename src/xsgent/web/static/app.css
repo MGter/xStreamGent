@@ -198,6 +198,8 @@ details.system pre { padding: 4px 0 4px 16px; } summary { cursor: pointer; }
 button.row { display: block; white-space: normal; padding: 3px 8px; overflow-wrap: anywhere; }
 .row .main { flex: 1; min-width: 0; background: none; border: none; text-align: left; padding: 6px 8px; display: grid; grid-template-columns: 1fr auto; gap: 0 8px; line-height: 1.45; } .row .main:active { transform: none; }
 .row .title, .row .sub { overflow: hidden; text-overflow: ellipsis; } .row.current .title { font-weight: 600; } .row .sub, .row .when { font-size: var(--small); } .row .when { font-variant-numeric: tabular-nums; }
+.session-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.session-actions > button:first-child { padding: 2px 5px; font-size: var(--small); }
 .row > .actions .icon svg { stroke-width: 2.6; } .row > .actions { position: absolute; right: 4px; top: 4px; background: var(--boost); border-radius: var(--radius); }
 .badge { font-size: var(--small); } .badge.approval { color: var(--yellow); } .badge.running { color: var(--blue); } .badge.done { color: var(--green); } .badge.failed { color: var(--red); }
 .group { width: 100%; justify-content: flex-start; background: none; border: none; color: var(--dim); font-size: var(--small); font-weight: 600; padding: 0 8px; margin-top: 8px; overflow: hidden; text-overflow: ellipsis; } h4.group { margin-bottom: 2px; }

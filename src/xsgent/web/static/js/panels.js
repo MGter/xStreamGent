@@ -71,14 +71,14 @@ function sessionRow(row) {
     { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
     { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
   ]));
-  const archiveButton = iconButton("archive", row.archived ? "恢复" : "归档", archive);
+  const archiveButton = h("button", { type: "button", onclick: archive }, row.archived ? "恢复" : "归档");
   const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";
   return h("div.row" + where, {},
     h("button.main", { type: "button", title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`, onclick: () => hooks.openSession(row.id) },
       h("span.title", {}, title),
       row.badge ? h("span.badge." + row.badge.kind, {}, row.badge.text) : h("span.dim.when", {}, relativeTime(row.updated)),
       sessionView.sort === "time" ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, row.place.split("/").pop() || row.place) : null),
-    h("span.actions", {}, archiveButton, more));
+    h("span.session-actions", {}, archiveButton, more));
 }
 
 /** 时间分组：今天 / 昨天 / 近 7 天 / 更早。 */

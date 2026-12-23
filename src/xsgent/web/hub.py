@@ -473,6 +473,7 @@ class Hub:
         effort_key = effort_value or "auto"
         return {
             "id": session.id,
+            "archived": session.archived,
             "title": session.title,
             "model": model_with_effort(model_display(self.settings, model_name), effort_value),
             "effort": {
@@ -648,6 +649,8 @@ class Hub:
             raise HubError("会话正在运行，结束后再归档")
         session = self._loaded(_text(args, "session"))
         session.set_archived(bool(args.get("archived", True)))
+        if session.archived and view is not None:
+            self._cancel_suggestions(view)
         self._synced(session)
 
     def _synced(self, session: Session) -> None:
@@ -744,6 +747,8 @@ class Hub:
         """提交一条输入；需要界面配合的命令返回 ``{"ui": …}`` 由浏览器打开对应窗口。"""
         del client
         view = self._view(args)
+        if view.session.archived:
+            raise HubError("会话已归档，请先恢复再运行")
         text = _text(args, "text").strip()
         if not text:
             return {}

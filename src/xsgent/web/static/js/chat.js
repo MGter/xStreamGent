@@ -251,7 +251,7 @@ export class ChatPane {
     this.statusGlyphKey = "";
     this.statusRowReady = false;
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
-    this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息", placeholder: "描述任务，或输入 / 使用命令" });
+    this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
     this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
     this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
     this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
@@ -585,7 +585,10 @@ export class ChatPane {
     const empty = !this.prompt.value.trim();
     this.stop.hidden = !running;
     this.send.hidden = running && empty;
-    this.send.disabled = empty;
+    const archived = Boolean(this.meta?.archived);
+    this.prompt.readOnly = archived;
+    this.prompt.placeholder = archived ? "会话已归档，请先恢复再运行" : "描述任务，或输入 / 使用命令";
+    this.send.disabled = archived || empty;
   }
 
   /** 模型、权限菜单：候选与斜杠补全同源，选中即执行对应命令。 */
@@ -720,6 +723,7 @@ export class ChatPane {
   }
 
   async submit() {
+    if (this.meta?.archived) return toast("会话已归档，请先恢复再运行");
     const text = this.prompt.value.trim();
     if (!text || !this.session || this.sending) return; // 上一条还没发完：连按回车不重复发送
     const session = this.session;

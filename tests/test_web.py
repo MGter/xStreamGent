@@ -431,6 +431,13 @@ async def test_sessions_rename_archive_fork(site: Site, monkeypatch: pytest.Monk
         await browser.call("session.archive", session=session, archived=True)
         rows = {row["id"]: row for row in await browser.call("sessions.list")}
         assert rows[session]["title"] == "新名字" and rows[session]["archived"]
+        assert (await browser.call("session.open", session=session))["meta"]["archived"]
+        blocked = await browser.reply("input", session=session, text="继续")
+        assert "已归档" in blocked["error"]
+        await browser.call("session.archive", session=session, archived=False)
+        assert not (await browser.call("session.open", session=session))["meta"]["archived"]
+        await browser.call("input", session=session, text="恢复后继续")
+        await browser.finished()
 
 
 async def test_reopen_picks_up_messages_written_by_the_tui(site: Site) -> None:
