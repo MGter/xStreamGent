@@ -3184,7 +3184,7 @@ async def test_settings_provider_tab_adds_ui_source_without_leaking_key(
         tabs.active = "tab-providers"
         await pilot.pause()
         add = screen.query_one("#provider-add", Button)
-        add.scroll_visible()
+        add.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(add)
         await pilot.pause()
@@ -3197,7 +3197,7 @@ async def test_settings_provider_tab_adds_ui_source_without_leaking_key(
         visible = "\n".join(_plain(w) for w in screen.query(Static))
         assert "ui-secret-key" not in visible
         save = screen.query_one("#save", Button)
-        save.scroll_visible()
+        save.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(save)
         await pilot.pause()
@@ -3278,7 +3278,7 @@ async def test_settings_provider_blank_key_keeps_saved_and_config_source_readonl
         assert "已保存" in hint or "留空" in hint
         screen.query_one("#provider-name", Input).value = "改过的中转"
         save = screen.query_one("#save", Button)
-        save.scroll_visible()
+        save.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(save)
         await pilot.pause()
@@ -3320,7 +3320,7 @@ async def test_settings_reasoning_effort_saves_and_shows_in_status(
         effort.value = "high"
         await pilot.pause()
         save = screen.query_one("#save", Button)
-        save.scroll_visible()
+        save.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(save)
         await pilot.pause()
@@ -3337,7 +3337,7 @@ async def test_settings_reasoning_effort_saves_and_shows_in_status(
         effort.value = "auto"
         await pilot.pause()
         save = screen.query_one("#save", Button)
-        save.scroll_visible()
+        save.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(save)
         await pilot.pause()
@@ -3380,7 +3380,7 @@ async def test_settings_provider_test_button_shows_steps(monkeypatch: Any, tmp_p
         screen.query_one(TabbedContent).active = "tab-providers"
         await pilot.pause()
         add = screen.query_one("#provider-add", Button)
-        add.scroll_visible()
+        add.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(add)
         await pilot.pause()
@@ -3388,7 +3388,7 @@ async def test_settings_provider_test_button_shows_steps(monkeypatch: Any, tmp_p
         screen.query_one("#provider-api", Select).value = "openai-chat"
         screen.query_one("#provider-base-url", Input).value = "https://relay.example/v1"
         test_button = screen.query_one("#provider-test", Button)
-        test_button.scroll_visible()
+        test_button.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(test_button)
         await _until(
@@ -3423,7 +3423,7 @@ async def test_settings_invalid_provider_id_notifies_and_writes_nothing(
         screen.query_one(TabbedContent).active = "tab-providers"
         await pilot.pause()
         add = screen.query_one("#provider-add", Button)
-        add.scroll_visible()
+        add.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(add)
         await pilot.pause()
@@ -3431,7 +3431,7 @@ async def test_settings_invalid_provider_id_notifies_and_writes_nothing(
         screen.query_one("#provider-api", Select).value = "openai-chat"
         screen.query_one("#provider-base-url", Input).value = "https://relay.example/v1"
         save = screen.query_one("#save", Button)
-        save.scroll_visible()
+        save.scroll_visible(animate=False)
         await pilot.pause()
         await pilot.click(save)
         await pilot.pause()

@@ -26,7 +26,7 @@ from xsgent.remote.target import RemoteTarget
 from xsgent.tui.app import XsgentApp
 from xsgent.tui.preferences import WorkspaceState, last_session
 from xsgent.tui.remote_screens import RemoteConnectScreen, RemoteFolderScreen
-from xsgent.tui.widgets import PromptInput
+from xsgent.tui.widgets import WORKSPACE_OPTION_PREFIX, PromptInput
 
 
 @pytest.fixture
@@ -128,9 +128,24 @@ async def test_connect_without_password_then_pick_folder_and_leave(
         app.session.append_message({"role": "user", "content": "在远端"})
         app.action_explore("sessions")
         rows = app.query_one("#sessions", OptionList)
-        await _until(pilot, lambda: rows.option_count == 2)
+        await _until(
+            pilot,
+            lambda: (
+                sum(
+                    1
+                    for opt in rows.options
+                    if not (opt.id or "").startswith(WORKSPACE_OPTION_PREFIX)
+                )
+                == 2
+            ),
+        )
         assert "[remote]" in str(rows.get_option(remote_id).prompt)
-        assert "box" in str(rows.get_option(remote_id).prompt)
+        headers = [
+            str(opt.prompt)
+            for opt in rows.options
+            if (opt.id or "").startswith(WORKSPACE_OPTION_PREFIX)
+        ]
+        assert any("box" in h for h in headers)
         assert "[remote]" not in str(rows.get_option(local_id).prompt)
         await _until(pilot, lambda: not app._remote_busy)
         await _submit(app, pilot, "/remote off")

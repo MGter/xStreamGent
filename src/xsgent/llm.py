@@ -307,7 +307,7 @@ class LLM:
             emitted = False
             try:
                 async for event in self._stream_once(messages, tools, response_format):
-                    if isinstance(event, TextDelta | ReasoningDelta | ToolCallDelta):
+                    if isinstance(event, TextDelta | ReasoningDelta):
                         emitted = True
                     yield event
                 return
