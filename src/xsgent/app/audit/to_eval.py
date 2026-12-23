@@ -10,6 +10,7 @@ from typing import Any
 from xsgent.agent.session import SessionStore
 from xsgent.app.audit.aggregator import build_session_audit
 from xsgent.app.audit.redact import dry_run_scan, redact_text
+from xsgent.app.audit.review import append_review_entry
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
@@ -17,6 +18,45 @@ _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 def _safe_slug(raw: str) -> str:
     cleaned = _SLUG_RE.sub("-", raw.strip().lower()).strip("-_")
     return cleaned[:48] or "audit-regression"
+
+
+def _extract_turn_prompt(store: SessionStore, session_id: str, turn_id: str | None) -> str:
+    """按 ``turn_id`` 定位对应回合的用户提问；找不到时回退为首条用户提问。"""
+    first_prompt = ""
+    raw_path = store.path_for(session_id)
+    if raw_path.is_file():
+        active_turn: str | None = None
+        last_user_before_turn = ""
+        try:
+            for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = ev.get("type")
+                if ev_type == "turn/started":
+                    active_turn = str(ev.get("turn_id") or "")
+                    if turn_id and active_turn == turn_id and last_user_before_turn:
+                        return last_user_before_turn
+                elif ev_type == "message":
+                    msg = ev.get("message")
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        content = msg.get("content")
+                        if isinstance(content, str) and content.strip():
+                            text = content.strip()
+                            if not first_prompt:
+                                first_prompt = text
+                            last_user_before_turn = text
+                            if turn_id and (ev.get("turn_id") == turn_id or active_turn == turn_id):
+                                return text
+        except OSError:
+            pass
+    return first_prompt
 
 
 def generate_eval_skeleton(
@@ -28,20 +68,20 @@ def generate_eval_skeleton(
     out_root: Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """将指定会话（或回合）脱敏转化为可被 ``evals/run.py`` 识别的任务骨架。"""
+    """将指定会话（或回合）脱敏转化为可被 ``evals/run.py`` 识别的任务骨架，并回填审核关联。"""
     slug = _safe_slug(name)
     audit = build_session_audit(store, session_id, include_messages=True)
     ws = audit["session"].get("cwd") or ""
 
-    # 抽取首个匹配 turn_id 的用户提问（找不到则取首条用户提问）
-    prompt = ""
-    for item in audit.get("messages") or ():
-        msg = item.get("message") if isinstance(item, dict) else None
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            content = msg.get("content")
-            if isinstance(content, str) and content.strip():
-                prompt = content.strip()
-                break
+    prompt = _extract_turn_prompt(store, session_id, turn_id)
+    if not prompt:
+        for item in audit.get("messages") or ():
+            msg = item.get("message") if isinstance(item, dict) else None
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    prompt = content.strip()
+                    break
     if not prompt:
         prompt = "请根据脱敏后的问题描述完成修复并通过检查。"
 
@@ -102,5 +142,14 @@ def generate_eval_skeleton(
         )
         + "\n",
         encoding="utf-8",
+    )
+    append_review_entry(
+        store,
+        session_id,
+        verdict="actionable",
+        reviewer="to-eval",
+        note=f"已生成回归评测任务骨架：{slug}",
+        tags=["to-eval"],
+        linked_eval_task=slug,
     )
     return {"task_dir": str(target_dir), "redaction": report.to_dict(), "written": True}

@@ -395,8 +395,20 @@ async def test_git_panel_branch_and_history(monkeypatch: Any, tmp_path: Path) ->
         await pilot.press("L")
         await asyncio.sleep(0.2)
         await pilot.pause()
-        assert panel.history and "提交历史" in str(panel.border_title)
+        assert panel.history and "提交历史（业务分支）" in str(panel.border_title)
         assert next(sha for sha in panel.commits if sha) == head
+        await pilot.press("f")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert panel.history_scope == "head" and "当前分支" in str(panel.border_title)
+        await pilot.press("f")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert panel.history_scope == "all" and "全部（含快照）" in str(panel.border_title)
+        await pilot.press("f")
+        await asyncio.sleep(0.2)
+        await pilot.pause()
+        assert panel.history_scope == "clean"
         await pilot.press("enter")
         await asyncio.sleep(0.2)
         await pilot.pause()
@@ -488,6 +500,12 @@ async def test_session_controls_new_archive_restore_sort_and_workspace(
         )
         await pilot.click("#archive-view")
         await wait_for(lambda: not app._show_archived)  # pyright: ignore[reportPrivateUsage]
+        # 默认按工作区分组：点一次切到按时间，再点切回按工作区
+        assert app._session_sort == "workspace"  # pyright: ignore[reportPrivateUsage]
+        assert _plain(app.query_one("#session-sort", Static)).split() == ["o", "按工作区"]
+        await pilot.click("#session-sort")
+        await wait_for(lambda: app._session_sort == "time")  # pyright: ignore[reportPrivateUsage]
+        assert _plain(app.query_one("#session-sort", Static)).split() == ["o", "按时间"]
         await pilot.click("#session-sort")
         await wait_for(lambda: app._session_sort == "workspace")  # pyright: ignore[reportPrivateUsage]
         assert _plain(app.query_one("#session-sort", Static)).split() == ["o", "按工作区"]
@@ -629,6 +647,16 @@ async def test_function_key_first_focuses_then_toggles(monkeypatch: Any, tmp_pat
         await pilot.pause()
         assert not chat.display
 
+        # 左侧会话栏默认展开（类比反重力）：先按 alt+s 聚焦，再按收起，再按展开
+        sessions = app.query_one("#session-pane")
+        assert sessions.display
+        await pilot.press("alt+s")
+        await pilot.pause()
+        assert sessions.display and sessions.has_focus_within
+        await pilot.press("alt+s")
+        await pilot.pause()
+        assert not sessions.display
+
         targets = [
             ("alt+s", "#session-pane"),
             ("alt+e", "#files"),
@@ -648,6 +676,29 @@ async def test_function_key_first_focuses_then_toggles(monkeypatch: Any, tmp_pat
             await pilot.press(key)
             await pilot.pause()
             assert panel.display and (panel.has_focus or panel.has_focus_within)
+
+
+async def test_right_sidebar_expand_and_collapse(monkeypatch: Any, tmp_path: Path) -> None:
+    """右侧栏支持一键展开/收起并恢复上次打开的工具面板。"""
+    app, _ = _make_app(monkeypatch, tmp_path)
+    async with app.run_test(size=(150, 42)) as pilot:
+        await pilot.pause()
+        assert app.query_one("#session-pane").display
+        assert not app.query_one("#right").display
+        await pilot.click("#right-toggle")
+        await pilot.pause()
+        assert app.query_one("#right").display
+        assert app.query_one("#files").display
+        await pilot.click("#rtab-git")
+        await pilot.pause()
+        assert app.query_one("#git").display
+        await pilot.click("#right-collapse")
+        await pilot.pause()
+        assert not app.query_one("#right").display
+        await pilot.click("#right-toggle")
+        await pilot.pause()
+        assert app.query_one("#right").display
+        assert app.query_one("#git").display
 
 
 async def test_clicking_panels_and_topbar_focuses_then_toggles(
@@ -840,7 +891,12 @@ async def test_escape_f_shows_letter_hints(monkeypatch: Any, tmp_path: Path) -> 
         screen = cast(HintScreen, app.screen)
         names = [str(option.prompt) for option in files.options.options]
         row = files.options.region.y + names.index("hello.txt")
-        label = next(k for k, i in screen.labels.items() if screen._targets[i].at.y == row)  # pyright: ignore[reportPrivateUsage]
+        label = next(
+            k
+            for k, i in screen.labels.items()
+            if screen._targets[i].at.y == row  # pyright: ignore[reportPrivateUsage]
+            and screen._targets[i].at.x >= files.options.region.x  # pyright: ignore[reportPrivateUsage]
+        )
         await pilot.press(*label)
         await _until(pilot, lambda: files.mode == "preview")
         await pilot.press("f")
@@ -2452,8 +2508,8 @@ async def test_tasks_run_in_background_while_switching_sessions(
 
 
 async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_path: Path) -> None:
-    """当前会话在跑时继续输入：作为插话交给模型；回合结束前没送达的按顺序接着执行；
-    Ctrl+C 中断并丢弃插话与排队。"""
+    """当前会话在跑时继续输入：普通消息默认进入暂存区（不自动插话，本轮结束也不自动发送）；
+    在暂存区点 ↑ 才直接插入（或空闲时发送）；Ctrl+C 中断只丢弃排队与插话，保留暂存内容。"""
     app, _ = _make_app(monkeypatch, tmp_path)
     gates = {"one": asyncio.Event(), "three": asyncio.Event()}
     log: list[str] = []
@@ -2467,20 +2523,41 @@ async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_pat
             await pilot.press("enter")
             await pilot.pause()
         view = app._view  # pyright: ignore[reportPrivateUsage]
-        assert list(view.interjections) == ["two"] and log == ["start:one"]
-        gates["one"].set()
-        await _until(pilot, lambda: "end:two" in log)
-        assert log == ["start:one", "end:one", "start:two", "end:two"]
+        assert [item.text for item in view.staged] == ["two"]
+        assert not view.interjections and not view.queue and log == ["start:one"]
+        staged_bar = app.query_one(tui_app.StagedBar)
+        assert staged_bar.display
 
-        for text in ("three", "four"):
-            prompt.value = text
-            await pilot.press("enter")
-            await pilot.pause()
+        # 本轮正常结束：暂存消息保留，不自动发送
+        gates["one"].set()
+        await _until(pilot, lambda: "end:one" in log and not app._busy)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+        assert [item.text for item in view.staged] == ["two"] and "start:two" not in log
+
+        # 放回输入框补充后再发（模拟 ✎ 按钮）
+        staged_bar.post_message(tui_app.StagedBar.Triggered(view.staged[0].id, "take"))
+        await pilot.pause()
+        assert not view.staged and prompt.value == "two"
+
+        # 运行中：暂存一条并点 ↑ 直接插入，再暂存一条后按 Ctrl+C 中断（保留暂存）
+        prompt.value = "three"
+        await pilot.press("enter")
         await _until(pilot, lambda: "start:three" in log)
+        prompt.value = "inject-me"
+        await pilot.press("enter")
+        await pilot.pause()
+        staged_bar.post_message(tui_app.StagedBar.Triggered(view.staged[0].id, "inject"))
+        await pilot.pause()
+        assert list(view.interjections) == ["inject-me"] and not view.staged
+
+        prompt.value = "keep-me"
+        await pilot.press("enter")
+        await pilot.pause()
         await pilot.press("ctrl+c")
         await _until(pilot, lambda: not app._busy)  # pyright: ignore[reportPrivateUsage]
         await pilot.pause(0.1)
-        assert "start:four" not in log and not view.queue and not view.interjections
+        assert not view.queue and not view.interjections
+        assert [item.text for item in view.staged] == ["keep-me"]
 
 
 async def test_background_approval_waits_for_user(monkeypatch: Any, tmp_path: Path) -> None:

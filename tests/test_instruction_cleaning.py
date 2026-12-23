@@ -219,3 +219,26 @@ def test_cache_key_changes_with_model() -> None:
     assert ic.cache_key(InstructionCleaning(1, "a"), DOC) != ic.cache_key(
         InstructionCleaning(1, "b"), DOC
     )
+
+
+async def test_switching_model_reuses_cached_cleaning_without_llm_call(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path, DOC + "\n## 背景\n" + "很长的背景说明。" * 200 + "\n")
+    cache = tmp_path / "cache"
+    home = tmp_path / "nohome"
+    first = InstructionCleaning(threshold=100, model="model-a")
+    second = InstructionCleaning(threshold=100, model="model-b")
+    fake = FakeLLM(
+        [
+            "<keep>- 必须通过 EMR 下发配置，不得绕过。</keep>\n"
+            "<kept_sections>S0, S1</kept_sections>\n"
+            "<index>\nS2 | 设备状态\nS3 | 文档清单\nS4 | 背景\n</index>"
+        ]
+    )
+    outcomes = await ensure_cleaned(ws, first, _llm(fake), home=home, directory=cache)
+    assert len(outcomes) == 1 and not outcomes[0].cached
+    # 切换主模型后命中按原文索引的回退缓存，不重复调用模型且保留同一份清洗前缀
+    reused = await ensure_cleaned(ws, second, _llm(FakeLLM([])), home=home, directory=cache)
+    assert len(reused) == 1 and reused[0].cached and reused[0].cleaned_tokens
+    rep_a = cached_replacements(ws, first, home=home, directory=cache)
+    rep_b = cached_replacements(ws, second, home=home, directory=cache)
+    assert rep_a == rep_b

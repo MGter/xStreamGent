@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from xsgent.llm import ReasoningDelta, TextDelta, TokenUsage, TurnComplete
+    from xsgent.llm import ReasoningDelta, TextDelta, TokenUsage, ToolCallDelta, TurnComplete
 
 CONTINUE_TEXT = "（继续）"  # 会话必须以用户消息开头（结尾）而实际不是时，补上的一句
 MISSING_RESULT = "（没有记录到结果）"  # 工具调用没有对应结果时补的占位
@@ -316,6 +316,7 @@ class TurnCollector:
         self._llm = llm
         self._text: list[str] = []
         self._reasoning: list[str] = []
+        self._tool_started = False
         self.usage: TokenUsage | None = None
 
     @property
@@ -332,6 +333,13 @@ class TurnCollector:
         """记下一段思考过程并返回对应的增量事件。"""
         self._reasoning.append(text)
         return self._llm.ReasoningDelta(text)
+
+    def tool_started(self, index: int = 0) -> ToolCallDelta | None:
+        """首个工具调用开始时返回一次时机标记，避免后续分片重复产生事件。"""
+        if self._tool_started:
+            return None
+        self._tool_started = True
+        return self._llm.ToolCallDelta(index)
 
     def set_usage(
         self,

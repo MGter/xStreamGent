@@ -1067,15 +1067,19 @@ class SessionStore:
         _log.info("删除空会话 %s", session.id)
         return True
 
-    def list_sessions(self, *, include_archived: bool = False) -> list[SessionSummary]:
+    def list_sessions(
+        self, *, include_archived: bool = False, since_mtime: float | None = None
+    ) -> list[SessionSummary]:
         """列出所有能读取的会话，按最近使用时间倒序；损坏的文件跳过。"""
         if not self.directory.is_dir():
             return []
         summaries: list[SessionSummary] = []
         for path in self.directory.glob("*.jsonl"):
             try:
-                session = self.load(path.stem)
                 modified_at = path.stat().st_mtime
+                if since_mtime is not None and modified_at < since_mtime:
+                    continue
+                session = self.load(path.stem)
                 updated_at = (
                     datetime.fromtimestamp(modified_at).astimezone().isoformat(timespec="seconds")
                 )

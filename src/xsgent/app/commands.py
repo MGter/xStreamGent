@@ -735,11 +735,13 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
         export_session_audit,
         format_audit_text,
         format_rsi_markdown,
+        redact_audit_payload,
     )
 
     sub = (argument.strip().split()[0].lower()) if argument.strip() else "summary"
     if sub == "rsi":
-        report = build_rsi_report(ctx.store, since_days=14.0, cwd=ctx.root)
+        raw = build_rsi_report(ctx.store, since_days=14.0, cwd=ctx.root)
+        report, _ = redact_audit_payload(raw, profile="standard", workspace=str(ctx.root))
         ctx.renderer.info(format_rsi_markdown(report))
         return CommandResult(ctx.session)
     if sub == "export":

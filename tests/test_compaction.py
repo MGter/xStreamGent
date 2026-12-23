@@ -687,13 +687,17 @@ def test_needs_auto_compaction_prefers_observed_prompt_tokens() -> None:
 
 
 def test_effective_keep_tokens_scales_proportionally_when_unspecified() -> None:
-    """未显式传 keep_tokens 时按上下文预算 15% 保留，并对超大窗口封顶。"""
+    """未显式传 keep_tokens 时按上下文预算 15% 保留，封顶 48K 并支持低估校准。"""
     from xsgent.agent.compaction import effective_keep_tokens
 
     assert effective_keep_tokens(128_000, None) == int(128_000 * 0.15)
     assert effective_keep_tokens(200_000, None) == 30_000
-    assert effective_keep_tokens(1_000_000, None) == 80_000
+    assert effective_keep_tokens(1_000_000, None) == 48_000
     assert effective_keep_tokens(128_000, 10_000) == 10_000
+    # 实测比估算大 1.5 倍时收缩保留预算；低估比例 < 1 时不反向放大
+    assert effective_keep_tokens(1_000_000, None, calibration_ratio=1.5) == 32_000
+    assert effective_keep_tokens(1_000_000, None, calibration_ratio=0.5) == 48_000
+    assert effective_keep_tokens(1_000_000, None, calibration_ratio=10.0) == 19_200
 
 
 async def test_agent_uses_observed_usage_to_avoid_premature_compaction(tmp_path: Path) -> None:

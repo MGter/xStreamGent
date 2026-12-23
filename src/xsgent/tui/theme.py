@@ -22,33 +22,33 @@ from xsgent.agent.permissions import PermissionState, SandboxMode
 
 XSGENT_DARK_THEME = Theme(
     name="xsgent-dark",
-    primary="#d97757",
-    secondary="#6cb6ff",
-    accent="#e5a93c",
-    foreground="#e6edf3",
+    primary="#66a3ff",
+    secondary="#7ab3ff",
+    accent="#e0b05c",
+    foreground="#eceef2",
     background="#000000",
-    surface="#121314",
-    panel="#2a3a4d",
-    boost="#1c1f24",
-    success="#3fb950",
-    warning="#d29922",
-    error="#f85149",
+    surface="#161618",
+    panel="#2c3a4f",
+    boost="#222428",
+    success="#72c48c",
+    warning="#deb04f",
+    error="#f08078",
     dark=True,
 )
 
 XSGENT_LIGHT_THEME = Theme(
     name="xsgent-light",
-    primary="#b34d2d",
-    secondary="#0969da",
-    accent="#9a5b00",
-    foreground="#1f2328",
-    background="#faf8f5",
-    surface="#f2efe9",
-    panel="#cfc6b6",
-    boost="#e4ddd0",
-    success="#1a7f37",
-    warning="#855900",
-    error="#cf222e",
+    primary="#2563eb",
+    secondary="#1d5fd1",
+    accent="#8f5c00",
+    foreground="#181c24",
+    background="#fafbfc",
+    surface="#f2f4f7",
+    panel="#cfd5e0",
+    boost="#e7eaf0",
+    success="#1e7a3d",
+    warning="#8a5d00",
+    error="#b93329",
     dark=False,
 )
 
@@ -288,12 +288,23 @@ for _theme in (XSGENT_DARK_THEME, XSGENT_LIGHT_THEME):
 THEMES: tuple[Theme, ...] = (XSGENT_DARK_THEME, XSGENT_LIGHT_THEME, *_BTOP_STYLE_THEMES)
 
 
-# 控件里的 Rich 文本按默认深色主题的颜色写死；绘制时按“这个颜色代表什么”换成当前主题的对应色，
+# 控件里的 Rich 文本按历史默认深色主题的颜色写死；绘制时按“这个颜色代表什么”换成当前主题的对应色，
 # 这样切换配色立即生效，也不必让每个控件各自记住颜色。
+_LEGACY_ROLE_COLORS: tuple[tuple[str, str], ...] = (
+    ("#d97757", "primary"),
+    ("#6cb6ff", "secondary"),
+    ("#e5a93c", "accent"),
+    ("#3fb950", "success"),
+    ("#d29922", "warning"),
+    ("#f85149", "error"),
+)
+
+
 def _role_colors(theme: Theme) -> dict[ColorTriplet | None, RichColor]:
     base = XSGENT_DARK_THEME
     roles = ("primary", "secondary", "accent", "success", "warning", "error")
     pairs = [(getattr(base, role), getattr(theme, role)) for role in roles]
+    pairs.extend((old, getattr(theme, role)) for old, role in _LEGACY_ROLE_COLORS)
     if not theme.dark:
         pairs.append(("#8b949e", "#656d76"))
     return {

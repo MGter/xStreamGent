@@ -101,6 +101,13 @@ from xsgent.tui.widgets import (
     build_slash_menu_items,
     subagent_state,
 )
+from xsgent.web.preview import (
+    BINARY_PREVIEW_KINDS,
+    PreviewError,
+    find_libreoffice,
+    list_archive,
+    preview_kind,
+)
 from xsgent.web.transcript import Item, WebRenderer, relative_label, replay_items
 
 _log = get_logger(__name__)
@@ -151,6 +158,17 @@ class PendingApproval:
     future: asyncio.Future[ApprovalOutcome]
 
 
+@dataclass(frozen=True)
+class StagedMessage:
+    """暂存区里的一条待发送消息：不自动插话，本轮结束后保留等待用户补充或发送。"""
+
+    id: str
+    text: str
+
+    def payload(self) -> dict[str, str]:
+        return {"id": self.id, "text": self.text}
+
+
 @dataclass(eq=False)
 class View:
     """一个已打开的会话及其运行状态（对应 TUI 的 SessionView）。"""
@@ -160,6 +178,8 @@ class View:
     renderer: WebRenderer
     task: asyncio.Task[None] | None = None
     queue: deque[str] = field(default_factory=deque)
+    staged: list[StagedMessage] = field(default_factory=list)
+    staged_seq: int = 0
     interjections: deque[str] = field(default_factory=deque)
     permission_note: str = ""  # 回合中途切换了权限，下一次模型请求前告诉模型
     approvals: list[PendingApproval] = field(default_factory=list)
@@ -178,7 +198,7 @@ class View:
 
     @property
     def busy(self) -> bool:
-        return self.running or bool(self.approvals or self.queue)
+        return self.running or bool(self.approvals or self.queue or self.staged)
 
     def file_size(self) -> int:
         try:
@@ -190,11 +210,17 @@ class View:
         if self.approvals:
             return {"kind": "approval", "text": "待审批"}
         if self.running:
-            queued = f" · 排队 {len(self.queue)}" if self.queue else ""
-            return {"kind": "running", "text": f"运行中{queued}"}
+            parts = ["运行中"]
+            if self.staged:
+                parts.append(f"暂存 {len(self.staged)}")
+            if self.queue:
+                parts.append(f"排队 {len(self.queue)}")
+            return {"kind": "running", "text": " · ".join(parts)}
         if self.unread:
             failed = self.state == "failed"
             return {"kind": "failed" if failed else "done", "text": "出错" if failed else "已完成"}
+        if self.staged:
+            return {"kind": "staged", "text": f"暂存 {len(self.staged)}"}
         return None
 
 
@@ -517,6 +543,7 @@ class Hub:
             "running": view.running,
             "state": view.state,
             "queued": len(view.queue),
+            "staged": [item.payload() for item in view.staged],
             "suggestions": view.suggestions,
             "suggesting": view.suggest_task is not None,
         }
@@ -536,7 +563,11 @@ class Hub:
         static_dir = Path(__file__).parent / "static"
         latest_mtime = 0
         with contextlib.suppress(OSError):
-            for path in (*static_dir.glob("*.css"), *(static_dir / "js").glob("*.js")):
+            for path in (
+                static_dir / "index.html",
+                *static_dir.glob("*.css"),
+                *(static_dir / "js").glob("*.js"),
+            ):
                 latest_mtime = max(latest_mtime, path.stat().st_mtime_ns)
         return {
             "version": __version__,
@@ -803,9 +834,15 @@ class Hub:
             return {}
         if view.running and canonical == "/permission" and argument in PRESETS:
             self._switch_permission(view, argument)  # 排队的话整个回合仍按旧权限跑
-        elif view.running and not text.startswith("/") and view.asked:
-            view.interjections.append(text)
-            view.renderer.aside(f"插话（下一次模型请求前送达）：{text}")
+        elif view.running and not text.startswith("/"):
+            mode = _text(args, "mode", "stage")
+            if mode == "inject":
+                self._inject_or_queue(view, text)
+            elif mode == "stage":
+                item = self._stage_message(view, text)
+                return {"staged": item.payload()}
+            else:
+                raise HubError(f"不支持的发送模式：{mode}")
         elif view.running:
             view.queue.append(text)
             view.renderer.aside(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
@@ -813,6 +850,68 @@ class Hub:
         else:
             self._start_input(view, text)
         return {}
+
+    def _stage_message(self, view: View, text: str) -> StagedMessage:
+        """把消息放进暂存区：不直接插入当前回合，本轮结束后也保留供用户补充。"""
+        view.staged_seq += 1
+        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text)
+        view.staged.append(item)
+        self._changed(view)
+        return item
+
+    def _inject_or_queue(self, view: View, text: str) -> str:
+        """直接插入当前模型回合；若当前正在跑的是斜杠命令，则排到其后执行。"""
+        if view.asked:
+            view.interjections.append(text)
+            view.renderer.aside(f"直接插入（下一次模型请求前送达）：{text}")
+            self._changed(view)
+            return "injected"
+        view.queue.append(text)
+        view.renderer.aside(f"当前正在执行命令，已排队等待结束后执行：{text}")
+        self._changed(view)
+        return "queued"
+
+    def _pop_staged(self, view: View, item_id: str) -> StagedMessage:
+        for index, item in enumerate(view.staged):
+            if item.id == item_id:
+                return view.staged.pop(index)
+        raise HubError("该暂存消息不存在或已处理")
+
+    async def op_staged__inject(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """将暂存消息立即插入当前运行回合；若已空闲则直接作为新回合发送。"""
+        del client
+        view = self._view(args)
+        if view.session.archived:
+            raise HubError("会话已归档，请先恢复再运行")
+        item = self._pop_staged(view, _text(args, "id"))
+        if view.running:
+            return {"mode": self._inject_or_queue(view, item.text)}
+        self._start_input(view, item.text)
+        return {"mode": "started"}
+
+    async def op_staged__take(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """取出一条暂存消息放回输入框，方便编辑或补充。"""
+        del client
+        view = self._view(args)
+        item = self._pop_staged(view, _text(args, "id"))
+        self._changed(view)
+        return {"text": item.text}
+
+    async def op_staged__take_all(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """按顺序取出全部暂存消息，供用户在输入框里统一补充或合并发送。"""
+        del client
+        view = self._view(args)
+        texts = [item.text for item in view.staged]
+        view.staged.clear()
+        self._changed(view)
+        return {"text": "\n\n".join(texts)}
+
+    async def op_staged__remove(self, client: Client, args: dict[str, Any]) -> None:
+        """从暂存区删除一条消息。"""
+        del client
+        view = self._view(args)
+        self._pop_staged(view, _text(args, "id"))
+        self._changed(view)
 
     def _start_input(self, view: View, text: str) -> None:
         _log.info("任务开始 session=%s %s", view.session.id, preview(text, 40))
@@ -1247,6 +1346,32 @@ class Hub:
         def load() -> dict[str, Any]:
             target, stamp, size = explorer._cache_key(view.root, path)
             workspace = workspace_for(view.root)
+            rel = relative_label(path, view.root)
+            result = {
+                "path": rel,
+                "stamp": str(stamp),  # 纳秒时间戳超出 JS 整数精度，用字符串
+                "size": size,
+                "truncated": False,
+                "editable": False,
+            }
+            kind = preview_kind(target)
+            if kind in BINARY_PREVIEW_KINDS:
+                if kind == "archive":
+                    if workspace is not None:
+                        return {
+                            **result,
+                            "kind": "message",
+                            "text": "远程工作区的压缩包暂不支持在线展开，请下载后查看",
+                        }
+                    try:
+                        archive = list_archive(target)
+                    except PreviewError as exc:
+                        return {**result, "kind": "message", "text": str(exc)}
+                    return {**result, "kind": "archive", "archive": archive}
+                extra: dict[str, Any] = {}
+                if kind in ("docx", "pptx", "office", "spreadsheet"):
+                    extra["libreoffice"] = workspace is None and find_libreoffice() is not None
+                return {**result, "kind": kind, **extra}
             limit = explorer._PREVIEW_LIMIT
             if workspace is not None:
                 data = workspace.read_bytes(target, limit + 1)
@@ -1254,13 +1379,7 @@ class Hub:
                 with target.open("rb") as stream:
                     data = stream.read(limit + 1)
             truncated = len(data) > limit
-            result = {
-                "path": relative_label(path, view.root),
-                "stamp": str(stamp),  # 纳秒时间戳超出 JS 整数精度，用字符串
-                "size": size,
-                "truncated": truncated,
-                "editable": False,
-            }
+            result["truncated"] = truncated
             if b"\0" in data:
                 return {**result, "kind": "message", "text": "二进制文件，无法预览"}
             try:
@@ -1268,10 +1387,9 @@ class Hub:
                 text = data[:limit].decode("utf-8", "ignore" if truncated else "strict")
             except UnicodeDecodeError:
                 return {**result, "kind": "message", "text": "无法按 UTF-8 解码"}
-            markdown = target.suffix.lower() in (".md", ".markdown")
             return {
                 **result,
-                "kind": "markdown" if markdown else "code",
+                "kind": kind or "code",
                 "text": text,
                 "editable": workspace is None and not truncated,
             }
@@ -1345,13 +1463,26 @@ class Hub:
             ],
         }
 
-    async def op_git__log(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
+    async def op_git__log(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         del client
-        raw = await explorer._git(self._view(args).root, *explorer._LOG)
-        return [
-            {"graph": graph, "sha": sha or "", "refs": refs, "subject": subject}
-            for graph, sha, refs, subject in explorer._parse_log(raw)
-        ]
+        from xsgent.app import git_graph
+
+        view = self._view(args)
+        scope = git_graph.normalize_scope(_text(args, "scope"))
+        raw_limit = args.get("limit")
+        limit = (
+            raw_limit
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+            else git_graph.DEFAULT_LOG_LIMIT
+        )
+        command = git_graph.log_command(scope=scope, limit=limit)
+        raw, status_raw = await asyncio.gather(
+            explorer._git(view.root, *command),
+            explorer._git(view.root, *explorer._STATUS),
+        )
+        data = git_graph.build_log_page(raw, scope=scope, limit=limit).to_dict()
+        data["branch"] = explorer._parse_branch(status_raw)
+        return data
 
     async def op_git__diff(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """某个文件的变更，或（带 commit 时）一次提交的完整内容。"""

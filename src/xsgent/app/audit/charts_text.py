@@ -231,18 +231,95 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
     return "\n".join(lines)
 
 
-def format_multi_text(multi: dict[str, Any]) -> str:
-    """跨会话统计的字符趋势视图。"""
-    scope = multi["scope"]
+def _format_single_model_text(name: str, detail: dict[str, Any]) -> list[str]:
+    """渲染单个模型的请求、行为、工具与命令明细。"""
+    p_tok = int(detail.get("prompt_tokens", 0) or 0)
+    hit = detail.get("cache_hit_rate")
+    hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
+    cost = detail.get("cost")
+    cost_text = f"{cost['currency']} {cost['total_cost']:.6f}" if cost else "未定价"
     lines = [
-        f"跨会话审计总览（会话数：{scope['session_count']}"
-        + (f" · 近 {scope['since_days']:g} 天" if scope["since_days"] else "")
-        + "）",
+        f"模型详情：{name}",
+        f"  请求 {detail.get('calls', 0)} 次（失败 {detail.get('errors', 0)} · "
+        f"工具调用 {detail.get('tool_calls', 0)}） · 会话 {detail.get('sessions', 0)} · "
+        f"均耗时 {_ms(detail.get('avg_duration_ms'))}",
+        f"  Token {detail.get('total_tokens', 0):,}（输入 {p_tok:,} · "
+        f"缓存 {detail.get('cached_tokens', 0):,} · 命中 {hit_text}） · 估算费用 {cost_text}",
+    ]
+    beh = detail.get("behavior")
+    if isinstance(beh, dict):
+        lines.extend("  " + line for line in behavior_lines({name: beh})[1:])
+    reasons = detail.get("top_reason_codes") or {}
+    if reasons:
+        lines.append(
+            "  失败原因码：" + " · ".join(f"{k} ×{v}" for k, v in list(reasons.items())[:8])
+        )
+    return lines
+
+
+def format_multi_text(
+    multi: dict[str, Any],
+    *,
+    model: str | None = None,
+    by_model: bool = False,
+) -> str:
+    """跨会话统计的字符趋势视图：默认总体概览 + 模型一行对比，可按模型下钻展开。"""
+    scope = multi["scope"]
+    overall = multi.get("overall") or {}
+    details: dict[str, dict[str, Any]] = multi.get("model_details") or {}
+
+    if model is not None:
+        if model not in details:
+            known = ", ".join(details) if details else "无"
+            return f"未找到模型 `{model}` 的跨会话统计（可选：{known}）。"
+        return "\n".join(_format_single_model_text(model, details[model]))
+
+    full_n = overall.get("full_sessions")
+    legacy_n = overall.get("legacy_sessions")
+    comp_suffix = f" · full {full_n} / legacy {legacy_n}" if full_n is not None else ""
+    window_suffix = f" · 近 {scope['since_days']:g} 天" if scope["since_days"] else ""
+    lines = [
+        f"跨会话审计总览（会话数：{scope['session_count']}{comp_suffix}{window_suffix}）",
         "",
     ]
-    lines.extend(behavior_lines(multi.get("model_behavior", {})))
+    if overall:
+        hit = overall.get("cache_hit_rate")
+        hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
+        costs = overall.get("costs_by_currency") or {}
+        cost_text = ", ".join(f"{cur} {val:.4f}" for cur, val in costs.items()) if costs else "—"
+        lines.append(
+            f"  总体：主动均耗时 {_ms(overall.get('avg_active_ms'))} · "
+            f"总 Token {overall.get('tokens_total', 0):,} · 缓存命中 {hit_text} · "
+            f"命令失败率 {overall.get('cmd_fail_rate', 0.0):.0%} · 费用 {cost_text}"
+        )
+        sw = multi.get("skill_window") or {}
+        if sw:
+            lines.append(
+                f"  健康分均值：{overall.get('health_score_avg', '—')} · "
+                f"发现 {overall.get('findings_total', 0)} 条 · "
+                f"已审核 {overall.get('reviewed_sessions', 0)}/{scope['session_count']} · "
+                f"Skill 窗口 {sw.get('valid_sessions', 0)}/{sw.get('required_sessions', 30)}"
+            )
+    if details:
+        lines.append("")
+        lines.append("模型横向对比（用 --model <name> 或 --by-model 展开明细）：")
+        for mname, d in details.items():
+            beh = d.get("behavior") or {}
+            tr = int(beh.get("tool_requests", 0) or 0)
+            del_pct = f"{beh.get('subagent_requests', 0) / tr:.0%}" if tr else "—"
+            par_pct = f"{beh.get('parallel_requests', 0) / tr:.0%}" if tr else "—"
+            hit = d.get("cache_hit_rate")
+            hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
+            cost = d.get("cost")
+            cost_text = f"{cost['currency']} {cost['total_cost']:.4f}" if cost else "—"
+            lines.append(
+                f"  {mname:<26} 请求 {d.get('calls', 0):>4} · 失败 {d.get('errors', 0):>2} · "
+                f"Token {d.get('total_tokens', 0):>9,} · 缓存 {hit_text:>3} · "
+                f"委派 {del_pct:>3} · 并行 {par_pct:>3} · {cost_text}"
+            )
     trend = multi["trend"]
     if trend:
+        lines.append("")
         tokens_series = [float(t["tokens_total"]) for t in trend]
         fail_series = [float(t["cmd_fail_rate"]) * 100 for t in trend]
         lines.append(f"  Token 趋势：{_sparkline(tokens_series)}")
@@ -252,6 +329,16 @@ def format_multi_text(multi: dict[str, Any]) -> str:
             lines.append(
                 f"  {t['day']}  {t['sessions']:>2}会话 · 均主动 {_ms(t['avg_active_ms'])} · "
                 f"失败率 {t['cmd_fail_rate']:4.0%} · 缓存 {hr:>3} · 发现 {t['findings_count']}"
+            )
+    registry = multi.get("failure_registry") or []
+    if registry:
+        lines.append("")
+        lines.append("RSI 失败登记表（Top 8）：")
+        for item in registry[:8]:
+            label = item.get("label") or item["rule_id"]
+            lines.append(
+                f"  [{item['priority_score']:>5}] {item['rsi_class']:<8} {label:<26} "
+                f"({item['affected_sessions']}会话/{item['occurrences']}次) {item['summary']}"
             )
     if multi["top_reason_codes"]:
         lines.append("")
@@ -263,4 +350,8 @@ def format_multi_text(multi: dict[str, Any]) -> str:
         lines.append("高频审核规则：")
         for rule, cnt in list(multi["top_rules"].items())[:10]:
             lines.append(f"  {rule:<28} {cnt:>4}")
+    if by_model and details:
+        for mname, d in details.items():
+            lines.append("")
+            lines.extend(_format_single_model_text(mname, d))
     return "\n".join(lines)

@@ -995,7 +995,7 @@ class HelpScreen(ModalScreen[None]):
             ("Esc 再按 f", "给看得见的按钮和列表贴字母，按字母跳转；i 回到输入框"),
             *((key_display(current[a.id]), a.description) for a in ACTIONS),
             ("r / s", "目录与 Git 面板：刷新 / 切换暂存区"),
-            ("L", "Git 面板：切换提交历史（log --graph），Enter 查看提交"),
+            ("L", "Git 面板：切换提交历史，f 切换范围（业务/当前/全部），Enter 查看"),
             ("j k g G / Ctrl+D Ctrl+U", "文件面板与预览中移动、翻页"),
             ("v", "用 $VISUAL / $EDITOR（默认 vim）编辑文件"),
             ("Tab", "接受幽灵补全，或在斜杠命令/参数候选之间循环"),

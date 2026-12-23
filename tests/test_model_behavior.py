@@ -104,3 +104,41 @@ def test_model_behavior_delegation_and_child_commands(tmp_path: Path) -> None:
     assert worker["child_requests"] == 4
     assert worker["parallel_requests"] == 0
     assert "git status ×4" in render_multi_html(multi)
+
+
+def test_model_behavior_cleans_legacy_dirty_prefixes(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    s = store.create(tmp_path)
+    s.record_telemetry(
+        "llm/call",
+        dict(turn_id="t1", step=1, model="m", tool_calls_emitted=["run_command"] * 4),
+    )
+    for call_id, prefix, preview in [
+        (
+            "c1",
+            "-o",
+            'SSH="ssh -o BatchMode=yes root@10.0.0.1"; $SSH \'ls -la\'',
+        ),
+        (
+            "c2",
+            "BatchMode=yes",
+            'SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 root@10.0.0.1',
+        ),
+        ("c3", "python3 -", "python3 - <<'EOF' print(1)"),
+        ("c4", "BatchMode=yes", ""),
+    ]:
+        s.record_telemetry(
+            "tool/executed",
+            dict(
+                turn_id="t1",
+                step=1,
+                call_id=call_id,
+                tool="run_command",
+                cmd={"command_prefix": prefix, "command_preview": preview},
+                status="ok",
+            ),
+        )
+    audit = build_session_audit(store, s.id)
+    assert audit["model_behavior"]["m"]["commands"] == {"ssh": 2, "python3": 1}
+    prefixes = {row["prefix"]: row["calls"] for row in audit["commands"]["by_prefix"]}
+    assert prefixes == {"ssh": 2, "python3": 1, "cmd": 1}

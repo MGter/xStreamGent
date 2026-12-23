@@ -116,6 +116,15 @@ def approval_rule_for(
             return None
         prefix = command_prefix(command) if isinstance(command, str) else ""
         return f"run_command{target}:{prefix}" if prefix else None
+    if tool_name == "ssh_exec":
+        try:
+            host = json.loads(arguments or "{}").get("host", "")
+        except (json.JSONDecodeError, AttributeError):
+            return None
+        if not isinstance(host, str):
+            return None
+        cleaned = host.strip()
+        return f"ssh_exec{target}:{cleaned}" if cleaned and not cleaned.startswith("-") else None
     return f"{tool_name}{target}"
 
 

@@ -1,0 +1,325 @@
+"""ssh_exec 工具：执行远端 SSH 命令并自动复用 ControlMaster 连接。
+
+针对“在本地工作区临时连接多台设备排查”的场景（不同于 ``--remote`` 把整个工作区映射到单一远端）：
+- 默认开启非交互 ``BatchMode=yes``、``-T``、``-n``（stdin 接 ``/dev/null``，防止远端后台进程挂死）与
+  ``ConnectTimeout``，避免模型每次重复手写长串 SSH 参数或自建 askpass wrapper；
+- POSIX 非只读模式下自动启用 ``ControlMaster=auto`` / ``ControlPersist``（socket 放在私有临时目录
+  ``0o700``），显著降低高频多轮 SSH 排查的握手延迟；
+- ``workspace-write`` 模式下默认把 ``UserKnownHostsFile`` 指到私有临时目录，
+  避免写 ``~/.ssh/known_hosts`` 被沙箱拒绝；``read-only`` 下使用 ``/dev/null`` 并关闭连接复用；
+- 继续经过 OS 沙箱后端（``danger-full-access`` 除外），并支持按次申请升权与按 host 记忆审批规则。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from xsgent.agent.sandbox_linux import (
+    ConfinedArgv,
+    ConfinedFailure,
+    SandboxMode,
+    SandboxUnavailable,
+    classify_failure,
+)
+from xsgent.agent.tools import (
+    COMMAND_TIMEOUT_SECONDS,
+    IS_WINDOWS,
+    MAX_COMMAND_TIMEOUT_SECONDS,
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolRegistry,
+    _combine_output,
+    _compact_command_output,
+    _decode,
+    _restore_windows_labels,
+    _spawn_options,
+    _terminate_process_tree,
+    escalation_hint,
+)
+
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 8
+DEFAULT_CONTROL_PERSIST_SECONDS = 300
+_HOST_RE = re.compile(r"^[A-Za-z0-9._:@\[\]-]+$")
+
+StrictHostKeyMode = Literal["accept-new", "yes", "no"]
+
+
+class SshExecArgs(BaseModel):
+    """在远端主机上通过 SSH 执行一条命令（自动复用连接）。"""
+
+    host: str = Field(description="远端目标，例如 'root@192.0.2.20' 或 SSH config 别名")
+    command: str = Field(description="要在远端执行的 shell 命令")
+    port: int | None = Field(
+        default=None, ge=1, le=65535, description="SSH 端口；默认 22 或 config"
+    )
+    connect_timeout: int = Field(
+        default=DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        ge=1,
+        le=60,
+        description=f"建连超时（秒）；默认 {DEFAULT_CONNECT_TIMEOUT_SECONDS}",
+    )
+    timeout_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        le=MAX_COMMAND_TIMEOUT_SECONDS,
+        description=f"单次命令超时（秒）；未填时用默认超时，最长 {MAX_COMMAND_TIMEOUT_SECONDS:g}",
+    )
+    strict_host_key: StrictHostKeyMode = Field(
+        default="accept-new",
+        description="StrictHostKeyChecking 策略；默认 accept-new",
+    )
+    known_hosts_file: str | None = Field(
+        default=None,
+        description="自定义 UserKnownHostsFile（可选；默认在沙箱模式下使用私有临时文件）",
+    )
+    control_persist_seconds: int = Field(
+        default=DEFAULT_CONTROL_PERSIST_SECONDS,
+        ge=0,
+        le=3600,
+        description="POSIX 下 ControlMaster 连接复用保持秒数（0 表示关闭）；默认 300",
+    )
+    sandbox_permissions: SandboxMode | None = Field(
+        default=None,
+        description="一次性升权目标；需与 justification 同时提供",
+    )
+    justification: str | None = Field(
+        default=None,
+        description="申请一次性升权的简短理由；需与 sandbox_permissions 同时提供",
+    )
+
+
+def validate_ssh_host(host: str) -> str:
+    """校验 SSH 目标，防止选项注入或空白字符。"""
+    cleaned = host.strip()
+    if not cleaned:
+        raise ToolError("host 不能为空")
+    if cleaned.startswith("-"):
+        raise ToolError(f"host 不能以 '-' 开头：{host!r}")
+    if not _HOST_RE.fullmatch(cleaned):
+        raise ToolError(f"host 含非法字符：{host!r}（只允许主机名、IP、user@host 或别名）")
+    return cleaned
+
+
+def _ssh_state_dir() -> Path | None:
+    """返回存放 ControlMaster socket 与临时 known_hosts 的私有目录（0o700）。"""
+    if IS_WINDOWS:
+        return None
+    uid = os.getuid()  # pyright: ignore[reportAttributeAccessIssue]
+    path = Path(tempfile.gettempdir()) / f"xsgent-ssh-{uid}"
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stat = path.lstat()
+        if not path.is_dir() or path.is_symlink() or stat.st_uid != uid:
+            return None
+        if stat.st_mode & 0o077:
+            os.chmod(path, 0o700)
+    except OSError:
+        return None
+    return path
+
+
+def _build_ssh_argv(
+    args: SshExecArgs,
+    context: ToolContext,
+    *,
+    ssh_bin: str,
+    state_dir: Path | None,
+) -> list[str]:
+    """构建非交互、带连接复用与安全隔离的 ssh 参数列表。"""
+    host = validate_ssh_host(args.host)
+    policy = context.effective_policy
+    argv = [
+        ssh_bin,
+        "-T",
+        "-n",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        f"ConnectTimeout={args.connect_timeout}",
+        "-o",
+        f"StrictHostKeyChecking={args.strict_host_key}",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]
+    if args.port is not None:
+        argv += ["-p", str(args.port)]
+
+    if args.known_hosts_file is not None:
+        resolved = context.resolve_path(args.known_hosts_file)
+        argv += ["-o", f"UserKnownHostsFile={resolved}"]
+    elif policy.mode is SandboxMode.READ_ONLY:
+        argv += ["-o", f"UserKnownHostsFile={os.devnull}"]
+    elif policy.mode is SandboxMode.WORKSPACE_WRITE and state_dir is not None:
+        argv += ["-o", f"UserKnownHostsFile={state_dir / 'known_hosts'}"]
+
+    if (
+        not IS_WINDOWS
+        and args.control_persist_seconds > 0
+        and policy.mode is not SandboxMode.READ_ONLY
+        and state_dir is not None
+    ):
+        argv += [
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            f"ControlPersist={args.control_persist_seconds}",
+            "-o",
+            f"ControlPath={state_dir / 'cm-%C'}",
+        ]
+
+    argv += ["--", host, args.command]
+    return argv
+
+
+async def _spawn_ssh(exec_argv: list[str], context: ToolContext) -> asyncio.subprocess.Process:
+    common: dict[str, Any] = {
+        "cwd": context.root,
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        **_spawn_options(),
+    }
+    return await asyncio.create_subprocess_exec(*exec_argv, **common)
+
+
+async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> str:
+    from xsgent.agent.telemetry import ReasonCode, ToolStatus
+
+    if not args.command.strip():
+        raise ToolError("command 不能为空")
+
+    ssh_bin = shutil.which("ssh")
+    if ssh_bin is None:
+        raise ToolError("未在 PATH 中找到 ssh 可执行文件")
+
+    policy = context.effective_policy
+    meta = context.telemetry
+    display_cmd = f"ssh {args.host.strip()} -- {args.command}"
+    cmd = meta.ensure_cmd(display_cmd, timeout_seconds=timeout) if meta is not None else None
+    if cmd is not None:
+        cmd.sandbox_mode = policy.mode.value
+        cmd.escalated = args.sandbox_permissions is not None
+
+    state_dir = None if policy.mode is SandboxMode.READ_ONLY else _ssh_state_dir()
+    raw_argv = _build_ssh_argv(args, context, ssh_bin=ssh_bin, state_dir=state_dir)
+
+    confined: ConfinedArgv | None = None
+    exec_argv = raw_argv
+    if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
+        provider = context.provider
+        if provider is None:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_UNAVAILABLE
+            raise ToolError(
+                f"[sandbox: unavailable under {policy.mode.value}] "
+                "没有可用的沙箱后端（bwrap/Landlock/Windows ACL），ssh_exec 未执行。"
+                + escalation_hint(policy.mode, tool_name="ssh_exec")
+            )
+        try:
+            confined = provider.confine(raw_argv, policy)
+        except SandboxUnavailable as exc:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_UNAVAILABLE
+            raise ToolError(
+                f"[sandbox: unavailable under {policy.mode.value}] {exc}。"
+                + escalation_hint(policy.mode, tool_name="ssh_exec")
+            ) from exc
+        exec_argv = confined.argv
+
+    try:
+        proc = await _spawn_ssh(exec_argv, context)
+    except OSError as exc:
+        if meta is not None:
+            meta.status = ToolStatus.FAILED
+            meta.reason_code = ReasonCode.TOOL_EXCEPTION
+        raise ToolError(f"无法启动 ssh：{exc}") from exc
+
+    try:
+        raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError as exc:
+        await _terminate_process_tree(proc)
+        await proc.wait()
+        if IS_WINDOWS and context.provider is not None:
+            _restore_windows_labels(context)
+        if cmd is not None:
+            cmd.timed_out = True
+        if meta is not None:
+            meta.status = ToolStatus.TIMEOUT
+            meta.reason_code = ReasonCode.COMMAND_TIMEOUT
+        raise ToolError(f"ssh 命令执行超时（{timeout:g} 秒），已终止") from exc
+
+    stdout = _decode(raw_stdout)
+    stderr = _decode(raw_stderr)
+    combined = _combine_output(stdout, stderr)
+    output = await asyncio.to_thread(_compact_command_output, combined, args.command, context)
+    returncode = proc.returncode if proc.returncode is not None else 1
+    if cmd is not None:
+        cmd.exit_code = returncode
+
+    if returncode != 0 and confined is not None:
+        detail_text = combined if IS_WINDOWS else stderr
+        failure = classify_failure(confined, returncode, detail_text)
+        if failure is ConfinedFailure.RUNNER_FAILURE:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_RUNNER_FAILURE
+            detail = stderr.strip() or f"退出码 {returncode}"
+            raise ToolError(f"沙箱启动失败，ssh_exec 未执行：{detail}")
+        if failure is ConfinedFailure.DENIED:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.SANDBOX_DENIED
+            raise ToolError(
+                f"[sandbox: command-write-denied under {policy.mode.value}] "
+                f"退出码：{returncode}\n{output}\n"
+                + escalation_hint(policy.mode, tool_name="ssh_exec")
+            )
+
+    if returncode != 0 and meta is not None:
+        meta.status = ToolStatus.FAILED
+        meta.reason_code = ReasonCode.NONZERO_EXIT
+
+    if output:
+        return f"退出码：{returncode}\n{output}"
+    return f"退出码：{returncode}（无输出）"
+
+
+def register_ssh_tool(
+    registry: ToolRegistry,
+    *,
+    command_timeout: float = COMMAND_TIMEOUT_SECONDS,
+) -> None:
+    """把 ssh_exec 注册进工具表。"""
+
+    async def ssh_exec_handler(args: SshExecArgs, context: ToolContext) -> str:
+        effective = args.timeout_seconds if args.timeout_seconds is not None else command_timeout
+        return await _ssh_exec(args, context, effective)
+
+    registry.register(
+        Tool(
+            name="ssh_exec",
+            description=(
+                "在远端主机上通过 SSH 执行命令，内置 BatchMode=yes、ConnectTimeout、-T/-n "
+                "与 ControlMaster 连接复用（POSIX 非只读模式）。"
+                "临时连多台机器排查时优先用它，而不是在 run_command 里手写长串 "
+                "ssh 参数或 askpass wrapper。"
+                f"默认超过 {command_timeout:g} 秒会被终止"
+                f"（可通过 timeout_seconds 调整，最长 {MAX_COMMAND_TIMEOUT_SECONDS:g} 秒）。"
+            ),
+            args_model=SshExecArgs,
+            handler=ssh_exec_handler,
+        )
+    )

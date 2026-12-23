@@ -45,10 +45,11 @@ def _state_path(root: Path) -> Path:
 
 class WorkspaceState(BaseModel):
     session_id: str = ""
-    panels: list[str] = Field(default_factory=list)
+    panels: list[str] = Field(default_factory=lambda: ["sessions"])
     chat_visible: bool = True
     session_view: str = "active"
-    session_sort: str = "time"
+    session_sort: str = "workspace"
+    right_last: str = "files"
     folders: dict[str, str] = Field(default_factory=dict)
     staged: bool = False
     drafts: dict[str, str] = Field(default_factory=dict)

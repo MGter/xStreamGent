@@ -476,6 +476,11 @@ def activity_for_tool(
         return StatusActivity.EDITING, detail
     if lowered == "todo_write":
         return StatusActivity.EDITING, "任务清单"
+    if lowered == "ssh_exec":
+        host = _arg_text(args, "host")
+        command = _command_detail(_arg_text(args, "command"))
+        detail = f"{host}: {command}" if host and command else (host or command)
+        return StatusActivity.EXECUTING, shorten_detail(detail)
     if lowered in ("run_command", "command_output", "command_kill") or lowered.startswith(
         "background"
     ):

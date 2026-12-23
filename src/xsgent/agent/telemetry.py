@@ -112,7 +112,12 @@ def ms_since(started_mono: float, now_mono: float | None = None) -> int:
 
 
 _CD_STRIP_RE = re.compile(r"^(?:\(?\s*cd\s+[^;&|]+(?:\s*&&\s*|\s*;\s*))")
-_ENV_STRIP_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+")
+_ASSIGN_NAME_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
+_VAR_REF_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
+_GIT_FLAG_WITH_ARG = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_GIT_FLAG_NO_ARG = frozenset(
+    {"--no-pager", "-P", "-p", "--paginate", "--bare", "--no-optional-locks"}
+)
 _MULTI_WORD_PREFIXES = frozenset(
     {
         "git",
@@ -141,43 +146,291 @@ _MULTI_WORD_PREFIXES = frozenset(
     }
 )
 
+# 非零退出常属于正常语义或外层包装的命令（跨会话 RSI 失败聚类默认降噪）
+BENIGN_NONZERO_PREFIXES = frozenset(
+    {
+        "ls",
+        "grep",
+        "rg",
+        "egrep",
+        "fgrep",
+        "diff",
+        "cmp",
+        "test",
+        "[",
+        "which",
+        "find",
+        "stat",
+        "timeout",
+    }
+)
+
+
+def _consume_leading_assignment(text: str) -> tuple[str, str, str, str] | None:
+    """消费开头一个 Shell 变量赋值（正确处理引号与 ``$(...)``，兼容被截断的预览）。
+
+    返回 ``(var_name, value_inner, sep, rest)``；``sep`` 为 ``"inline"`` / ``"stmt"`` / ``"eof"``。
+    """
+    m = _ASSIGN_NAME_RE.match(text)
+    if not m:
+        return None
+    name = m.group(1)
+    i = m.end()
+    n = len(text)
+    quote: str | None = None
+    paren_depth = 0
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "(" and (i == m.end() or text[i - 1] == "$"):
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            i += 1
+            continue
+        if paren_depth == 0:
+            if ch in (";", "\n"):
+                raw_val = text[m.end() : i].strip()
+                if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+                    raw_val = raw_val[1:-1]
+                return name, raw_val, "stmt", text[i + 1 :].lstrip()
+            if ch == "&" and i + 1 < n and text[i + 1] == "&":
+                raw_val = text[m.end() : i].strip()
+                if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+                    raw_val = raw_val[1:-1]
+                return name, raw_val, "stmt", text[i + 2 :].lstrip()
+            if ch.isspace():
+                raw_val = text[m.end() : i].strip()
+                if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ("'", '"'):
+                    raw_val = raw_val[1:-1]
+                return name, raw_val, "inline", text[i:].lstrip()
+        i += 1
+    # 末尾或未闭合引号（例如 160 字符截断后的 command_preview）
+    raw_val = text[m.end() :].strip()
+    if raw_val and raw_val[0] in ("'", '"'):
+        raw_val = (
+            raw_val[1:-1] if len(raw_val) >= 2 and raw_val[-1] == raw_val[0] else raw_val[1:]
+        )
+    return name, raw_val, "eof", ""
+
+
+def _split_first_segment(text: str) -> str:
+    """取首个管道/逻辑连接前的片段（忽略引号与 ``$(...)`` 内的分隔符）。"""
+    quote: str | None = None
+    paren_depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "(":
+            paren_depth += 1
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            i += 1
+            continue
+        if paren_depth == 0 and ch in ("|", ";", "&", "\n"):
+            return text[:i].strip()
+        i += 1
+    return text.strip()
+
+
+def _git_subcommand(words: list[str]) -> str:
+    """跳过 ``git -C <dir>`` / ``--no-pager`` 等全局选项，提取真正子命令。"""
+    i = 1
+    while i < len(words):
+        tok = words[i]
+        if tok in _GIT_FLAG_WITH_ARG:
+            i += 2
+            continue
+        if any(tok.startswith(f"{flag}=") for flag in ("--git-dir", "--work-tree", "--namespace")):
+            i += 1
+            continue
+        if tok in _GIT_FLAG_NO_ARG:
+            i += 1
+            continue
+        if tok.startswith("-") or tok.startswith(("/", "<", ">", "$")):
+            return "git"
+        return f"git {tok}"
+    return "git"
+
 
 def extract_command_prefix(command: str) -> str:
     """提取用于统计分组的命令前缀（如 ``uv run pytest`` / ``cmake --build``）。
 
-    即使命令含管道或 `&&`，也会尽量提取第一段主程序（剥离前导 `cd ... &&` / `env` / `sudo`），
-    专供遥测聚合使用，不用于审批记忆。
+    即使命令含管道、`&&` 或前导变量赋值（如 ``SSH="ssh -o ..."; $SSH ...``），
+    也会尽量提取首个真实主程序，专供遥测聚合使用，不用于审批记忆。
     """
     text = " ".join(command.split())
+    aliases: dict[str, str] = {}
     while text:
         if text.startswith("sudo "):
             text = text[5:].lstrip()
-            continue
-        env_m = _ENV_STRIP_RE.match(text)
-        if env_m:
-            text = text[env_m.end() :]
             continue
         cd_m = _CD_STRIP_RE.match(text)
         if cd_m:
             text = text[cd_m.end() :].lstrip()
             continue
+        # 剥离开头的 `set -e;` / `set +e;` / `set -euo pipefail &&` 等 Shell 选项声明
+        set_m = re.match(r"^set\s+[-+][A-Za-z+\s]+(?:\s*;\s*|\s*&&\s*)", text)
+        if set_m:
+            text = text[set_m.end() :].lstrip()
+            continue
+        assign = _consume_leading_assignment(text)
+        if assign is not None:
+            name, val, sep, rest = assign
+            if sep == "eof":
+                # 整条命令只有赋值（或被截断的 `SSH="ssh -o ...`）：解析赋值内容
+                if val.startswith("$("):
+                    inner = val[2:].rstrip(")")
+                    text = inner.strip()
+                    continue
+                if " " in val:
+                    text = val
+                    continue
+                return ""
+            if sep == "stmt" and val and not val.startswith("$("):
+                alias_prog = val.split()[0].rsplit("/", 1)[-1]
+                if (
+                    alias_prog
+                    and not alias_prog.startswith("-")
+                    and not any(ch in alias_prog for ch in ("<", ">", "$", "="))
+                ):
+                    aliases[name] = alias_prog
+            if not rest:
+                return ""
+            text = rest
+            continue
         break
     if not text:
         return ""
-    # 只取管道/逻辑连接前的主命令
-    first = re.split(r"[|;&\n]", text, maxsplit=1)[0].strip()
+    first = _split_first_segment(text)
     words = first.split()
     if not words:
         return ""
-    prog = words[0].rsplit("/", 1)[-1]
+    # 跳过开头残留的选项/重定向/符号碎片（如 `-o`, `then` 等）
+    idx = 0
+    while idx < len(words):
+        token = words[idx]
+        if token.startswith("-") or token in ("{", "}", "(", ")", "!", "then", "do"):
+            idx += 1
+            continue
+        break
+    if idx >= len(words):
+        return ""
+    words = words[idx:]
+    raw_prog = words[0]
+    # 展开前导赋值定义过的变量命令（如 `SSH="ssh -o ..."; $SSH ...`）
+    var_m = _VAR_REF_RE.match(raw_prog)
+    if var_m and var_m.group(1) in aliases:
+        prog = aliases[var_m.group(1)]
+    else:
+        prog = raw_prog.rsplit("/", 1)[-1]
+    if (
+        not prog
+        or prog.startswith("-")
+        or "=" in prog
+        or any(ch in prog for ch in ("<", ">", "$", '"', "'"))
+    ):
+        return ""
+    if prog == "git":
+        return _git_subcommand(words)
     if prog == "uv" and len(words) >= 3 and words[1] == "run":
         sub = words[2].rsplit("/", 1)[-1]
-        return f"uv run {sub}"
+        return f"uv run {sub}" if sub and not sub.startswith("-") else "uv run"
     if prog in ("python", "python3") and len(words) >= 3 and words[1] == "-m":
         return f"{prog} -m {words[2]}"
-    if prog in _MULTI_WORD_PREFIXES and len(words) >= 2 and not words[1].startswith("/"):
-        return f"{prog} {words[1]}"
+    if prog in ("python", "python3"):
+        # 归并 `python3 - <<'PY'`、`python3 -c ...` 等脚本调用，避免产生 `python3 -` 噪声
+        return prog
+    if prog in _MULTI_WORD_PREFIXES and len(words) >= 2:
+        arg1 = words[1]
+        if arg1 != "-" and not arg1.startswith(("/", "<", ">", "$")):
+            return f"{prog} {arg1}"
     return prog
+
+
+def _is_dirty_prefix(text: str) -> bool:
+    if not text or text.startswith("-"):
+        return True
+    parts = text.split()
+    head = parts[0]
+    if "=" in head or any(ch in head for ch in ("<", ">", "$", '"', "'")):
+        return True
+    if len(parts) == 2 and head in ("python", "python3") and parts[1] == "-":
+        return True
+    return len(parts) == 2 and head == "git" and parts[1] in ("-C", "-c")
+
+
+def normalize_command_prefix(raw: object, command_preview: str = "") -> str:
+    """清洗历史日志里残存的异常命令前缀（如 `-o`、`BatchMode=yes`、`python3 -`）。
+
+    当存在 ``command_preview`` 且原前缀异常、或原预览以前导赋值/``set -e`` 开头时，
+    会按新规则从 ``command_preview`` 重新提取。
+    """
+    text = str(raw or "").strip()
+    preview = str(command_preview or "").strip()
+    if preview and (
+        _is_dirty_prefix(text)
+        or text == "set"
+        or bool(_ASSIGN_NAME_RE.match(preview))
+        or preview.startswith("set ")
+    ):
+        cleaned = extract_command_prefix(preview)
+        if cleaned:
+            return cleaned
+    if not text or text.startswith("-"):
+        return ""
+    parts = text.split()
+    if "=" in parts[0] or any(ch in parts[0] for ch in ("<", ">", "$", '"', "'")):
+        return ""
+    if len(parts) == 2 and parts[0] in ("python", "python3") and parts[1] == "-":
+        return parts[0]
+    if len(parts) == 2 and parts[0] == "git" and parts[1] in ("-C", "-c"):
+        return "git"
+    return text
 
 
 @dataclass

@@ -89,7 +89,7 @@ def escalation_hint(mode: SandboxMode, *, tool_name: str) -> str:
     if mode is SandboxMode.READ_ONLY:
         targets = (
             "workspace-write 或 danger-full-access"
-            if tool_name == "run_command"
+            if tool_name in ("run_command", "ssh_exec")
             else "workspace-write"
         )
     else:
@@ -800,7 +800,7 @@ def _prune_unused_defs(schema: dict[str, Any]) -> None:
 
 
 ESCALATION_FIELDS = ("sandbox_permissions", "justification")
-ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command"})
+ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command", "ssh_exec"})
 
 
 _CURRENT_TELEMETRY: contextvars.ContextVar[ToolExecMeta | None] = contextvars.ContextVar(
@@ -1036,6 +1036,7 @@ def build_default_registry(
                 "读取 UTF-8 文本文件，返回带行号的内容"
                 "（格式：行号 + Tab + 原文，行号不属于文件内容）。"
                 f"默认从第 1 行起最多 {DEFAULT_READ_LIMIT} 行；大文件用 offset/limit 分页。"
+                "读本地文本文件时优先用它而不是 run_command 里的 cat/sed -n/head/tail。"
                 "修改已有文件前必须先读过它。读操作限制在活跃工作区内"
                 "（danger-full-access 除外），不需要审批。"
             ),
@@ -1107,6 +1108,8 @@ def build_default_registry(
             name="run_command",
             description=(
                 f"执行一条 shell 命令（{shell_label}），返回退出码和输出。"
+                "读/搜/列本地文件优先用 read_file/grep/glob/list_dir；"
+                "连接远端主机执行命令优先用 ssh_exec（内置连接复用）。"
                 + sandbox_desc
                 + "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
                 + f"默认超过 {command_timeout:g} 秒会被终止"
@@ -1123,8 +1126,10 @@ def build_default_registry(
     from xsgent.agent.lsp.tools import register_lsp_tools
     from xsgent.agent.result_tools import register_result_tools
     from xsgent.agent.search_tools import register_search_tools
+    from xsgent.agent.ssh_tool import register_ssh_tool
     from xsgent.agent.symbols.tools import register_symbol_tools
 
+    register_ssh_tool(registry, command_timeout=command_timeout)
     register_search_tools(registry)
     register_symbol_tools(registry)
     register_calc_tool(registry)

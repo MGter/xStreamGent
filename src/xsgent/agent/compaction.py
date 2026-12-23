@@ -30,8 +30,11 @@ _log = get_logger(__name__)
 AUTO_COMPACT_TRIGGER_RATIO = 0.8
 # 未显式指定保留量时，按上下文预算的比例保留最近对话原文（留足工作上下文，减少反复重读）
 COMPACT_KEEP_RATIO = 0.15
-# 自动按比例保留原文的封顶上限，防止超大窗口（如 1M）压完后尾部仍过重
-MAX_AUTO_KEEP_TOKENS = 80_000
+# 自动按比例保留原文的封顶上限，防止大窗口压完后尾部仍过重
+MAX_AUTO_KEEP_TOKENS = 48_000
+# 实测 prompt_tokens 与本地估算比值的校准夹紧范围（仅在低估时收缩保留预算）
+MIN_CALIBRATION_RATIO = 1.0
+MAX_CALIBRATION_RATIO = 2.5
 # 压缩后保留的最近对话量最多占预算的 1/4，保证压缩后还有足够空间继续工作
 MAX_KEEP_TOKENS_RATIO = 0.25
 
@@ -206,17 +209,26 @@ def auto_compact_threshold(max_context_tokens: int) -> int:
     return max(1, int(max_context_tokens * AUTO_COMPACT_TRIGGER_RATIO))
 
 
-def effective_keep_tokens(max_context_tokens: int, keep_tokens: int | None) -> int:
+def effective_keep_tokens(
+    max_context_tokens: int,
+    keep_tokens: int | None,
+    *,
+    calibration_ratio: float = 1.0,
+) -> int:
     """计算压缩后保留的最近原文预算，始终限制在上下文预算的 1/4 内。
 
-    ``keep_tokens`` 为 None 时按模型上下文的 ``COMPACT_KEEP_RATIO``（15%，上限 80K）计算；
-    显式传入时尊重调用方指定值。
+    ``keep_tokens`` 为 None 时按模型上下文的 ``COMPACT_KEEP_RATIO``（15%，上限 48K）计算；
+    显式传入时尊重调用方指定值。``calibration_ratio`` > 1 表示本地估算低估真实用量，
+    按比例收缩估算预算，避免压完后真实尾部仍然偏大。
     """
     cap = max(1, int(max_context_tokens * MAX_KEEP_TOKENS_RATIO))
     if keep_tokens is None:
         proportional = max(1, int(max_context_tokens * COMPACT_KEEP_RATIO))
-        return min(proportional, MAX_AUTO_KEEP_TOKENS, cap)
-    return max(0, min(keep_tokens, cap))
+        base = min(proportional, MAX_AUTO_KEEP_TOKENS, cap)
+    else:
+        base = max(0, min(keep_tokens, cap))
+    ratio = min(max(calibration_ratio, MIN_CALIBRATION_RATIO), MAX_CALIBRATION_RATIO)
+    return max(0, int(base / ratio))
 
 
 def needs_auto_compaction(
@@ -272,6 +284,7 @@ async def compact_session(
     *,
     max_context_tokens: int,
     keep_tokens: int | None = None,
+    calibration_ratio: float = 1.0,
     trigger: str = "manual",
     instruction: str | None = None,
     force: bool = False,
@@ -287,7 +300,9 @@ async def compact_session(
         raise ValueError(f"未知触发方式：{trigger!r}")
     if max_context_tokens <= 0:
         raise ValueError("max_context_tokens 必须大于 0")
-    keep = effective_keep_tokens(max_context_tokens, keep_tokens)
+    keep = effective_keep_tokens(
+        max_context_tokens, keep_tokens, calibration_ratio=calibration_ratio
+    )
     tail_start = plan_keep_tail(messages, keep, force=force)
     if tail_start <= 0:
         return None

@@ -2,80 +2,226 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from xsgent.agent.session import SessionError, SessionStore
-from xsgent.app.audit.aggregator import build_session_audit
-from xsgent.app.audit.sensors import SKILL_WINDOW, evaluate_skill_window
+from xsgent.agent.telemetry import BENIGN_NONZERO_PREFIXES, normalize_command_prefix
+from xsgent.app.audit.sensors import skill_window_progress
+
+_SEV_WEIGHT = {"high": 3.0, "medium": 2.0, "low": 1.0}
+_EDIT_REASON_CODES = (
+    "EDIT_NOT_FOUND",
+    "EDIT_NOT_UNIQUE",
+    "FILE_UNREAD_BEFORE_WRITE",
+    "FILE_STALE_MTIME",
+)
 
 
-def build_rsi_report(
-    store: SessionStore,
+def _normalize_cmd_prefix(raw: object) -> str:
+    """清洗历史日志里残存的异常命令前缀（如 `-o`、`BatchMode=yes`、`python3 -`）。"""
+    return normalize_command_prefix(raw)
+
+
+def _priority_score(severity: str, affected_sessions: int, occurrences: int) -> float:
+    """用 sqrt(sessions) * log2(1 + occurrences) * severity_weight 避免平方放大高频低伤项。"""
+    if affected_sessions <= 0 or occurrences <= 0:
+        return 0.0
+    w = _SEV_WEIGHT.get(severity, 1.0)
+    return round(w * math.sqrt(affected_sessions) * math.log2(1.0 + occurrences) * 10.0, 1)
+
+
+def _top_breakdown_text(counter: Counter[str], limit: int = 4) -> str:
+    if not counter:
+        return ""
+    return "、".join(f"{name}×{cnt}" for name, cnt in counter.most_common(limit))
+
+
+def _summarize_rule(
+    rule_id: str,
+    sess_count: int,
+    occurrences: int,
+    fallback: str,
+    breakdown: Counter[str],
+) -> str:
+    """按跨会话汇总指标动态生成摘要，避免冻结在首个命中的会话文案上。"""
+    detail = _top_breakdown_text(breakdown)
+    if rule_id == "R01_CMD_TIMEOUT":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话共 {occurrences} 次命令超时或接近超时上限{suffix}。"
+    if rule_id == "R02_CMD_RETRY_LOOP":
+        suffix = f"：{detail}" if detail else ""
+        return f"{sess_count} 个会话出现 {occurrences} 次同命令连续失败 ≥3 次{suffix}。"
+    if rule_id == "R03_REPEAT_GUARD":
+        return f"{sess_count} 个会话触发重复调用警告/止损共 {occurrences} 次。"
+    if rule_id == "R04_EDIT_FRICTION":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话发生编辑摩擦共 {occurrences} 次{suffix}。"
+    if rule_id == "R05_SANDBOX_FRICTION":
+        return f"{sess_count} 个会话触发沙箱拦截/异常共 {occurrences} 次。"
+    if rule_id == "R06_CACHE_THRASHING":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话出现前缀缓存抖动/冷启动共 {occurrences} 次{suffix}。"
+    if rule_id == "R07_SPILL_RECALL_HIGH":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话精简日志回读率过高共 {occurrences} 次{suffix}。"
+    if rule_id == "R08_COMPACTION_CHURN":
+        return f"{sess_count} 个会话发生上下文压缩震荡/空转共 {occurrences} 次。"
+    if rule_id == "R09_DEAD_CONTEXT_TAX":
+        suffix = f"：{detail}" if detail else ""
+        return f"{sess_count} 个会话存在未使用暴露上下文税（{occurrences} 项次{suffix}）。"
+    if rule_id == "R10_SUBAGENT_NEG_ROI":
+        return f"{sess_count} 个会话子代理失败/超时共 {occurrences} 次。"
+    if rule_id == "R11_TOOL_OUTPUT_BLOAT":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话非命令工具输出超 12K 共 {occurrences} 次{suffix}。"
+    if rule_id == "R12_APPROVAL_BOTTLENECK":
+        return f"{sess_count} 个会话审批等待占比偏高（共 {occurrences} 次）。"
+    return fallback
+
+
+def _review_state_for_sessions(reviews: list[dict[str, Any]]) -> dict[str, Any]:
+    counts: Counter[str] = Counter()
+    eval_tasks: set[str] = set()
+    commits: set[str] = set()
+    for rev in reviews:
+        status = str(rev.get("status") or "unreviewed")
+        counts[status] += 1
+        for entry in rev.get("entries") or ():
+            if isinstance(entry, dict):
+                if entry.get("linked_eval_task"):
+                    eval_tasks.add(str(entry["linked_eval_task"]))
+                if entry.get("linked_commit"):
+                    commits.add(str(entry["linked_commit"]))
+    if commits:
+        agg_status = "resolved"
+    elif eval_tasks or counts.get("actionable"):
+        agg_status = "in_progress"
+    elif counts.get("flagged"):
+        agg_status = "flagged"
+    elif counts.get("approved") and counts["approved"] == len(reviews) and reviews:
+        agg_status = "approved"
+    else:
+        agg_status = "unreviewed"
+    return {
+        "status": agg_status,
+        "by_status": dict(counts),
+        "linked_eval_tasks": sorted(eval_tasks)[:5],
+        "linked_commits": sorted(commits)[:5],
+    }
+
+
+def compute_rsi_from_audits(
+    audits: list[dict[str, Any]],
     *,
     since_days: float | None = 14.0,
-    cwd: Path | None = None,
+    cwd: str | None = None,
+    include_benign_cmds: bool = False,
+    status_filter: str | None = None,
 ) -> dict[str, Any]:
-    """跨会话聚合失败登记表（Failure Registry），按 ROI 优先级排序。"""
-    cutoff = (
-        (datetime.now().astimezone() - timedelta(days=since_days)).timestamp()
-        if since_days is not None
-        else None
-    )
-    cwd_key = str(cwd.resolve()) if cwd is not None else None
-
+    """从已归约的单会话 ``audit`` 列表构建 Failure Registry（纯函数，不重复读盘）。"""
     registry: dict[str, dict[str, Any]] = {}
-    window: dict[str, dict[str, Any]] = {}
-    scanned = 0
-    for summary in store.list_sessions(include_archived=True):
-        if cutoff is not None and summary.modified_at < cutoff:
-            continue
-        if (
-            cwd_key is not None
-            and summary.remote is None
-            and str(Path(summary.cwd).resolve()) != cwd_key
-        ):
-            continue
-        try:
-            doc = build_session_audit(store, summary.id)
-        except (SessionError, OSError):
-            continue
-        scanned += 1
-        sid = doc["session"]["id"]
+    reviews_by_sid: dict[str, dict[str, Any]] = {}
+    completeness: Counter[str] = Counter()
+    versions: Counter[str] = Counter()
+    suppressed_cmds = 0
+    suppressed_timeout_dups = 0
 
-        if len(window) < SKILL_WINDOW:
-            window[sid] = doc["skills"]
+    for doc in audits:
+        sid = doc["session"]["id"]
+        completeness[str(doc.get("data_completeness") or "unknown")] += 1
+        versions[str(doc["session"].get("xsgent_version") or "unknown")] += 1
+        reviews_by_sid[sid] = doc.get("review") or {"status": "unreviewed", "entries": []}
+        by_reason = doc.get("tools", {}).get("by_reason_code") or {}
+        rule_ids_in_doc = {fd["rule_id"] for fd in doc["diagnostics"]["findings"]}
 
         for fd in doc["diagnostics"]["findings"]:
-            key = f"{fd['rule_id']}:{fd['rsi_class']}"
+            rule_id = fd["rule_id"]
+            key = f"{rule_id}:{fd['rsi_class']}"
             row = registry.setdefault(
                 key,
                 {
                     "key": key,
-                    "rule_id": fd["rule_id"],
+                    "rule_id": rule_id,
+                    "label": rule_id,
+                    "prefix": None,
                     "rsi_class": fd["rsi_class"],
                     "severity": fd["severity"],
                     "sessions": set(),
                     "occurrences": 0,
                     "summary": fd["summary"],
                     "suggested_fix": fd["suggested_fix"],
+                    "breakdown": Counter(),
                     "samples": [],
+                    "is_dynamic": True,
                 },
             )
             row["sessions"].add(sid)
             row["occurrences"] += int(fd.get("count", 1))
+            if rule_id == "R04_EDIT_FRICTION":
+                for rc in _EDIT_REASON_CODES:
+                    cnt = int(by_reason.get(rc, 0) or 0)
+                    if cnt:
+                        row["breakdown"][rc] += cnt
+            elif rule_id == "R01_CMD_TIMEOUT":
+                for ref in fd.get("evidence_refs") or ():
+                    prefix = _normalize_cmd_prefix(str(ref).split(":", 1)[-1])
+                    if prefix:
+                        row["breakdown"][prefix] += 1
+            elif rule_id in ("R02_CMD_RETRY_LOOP", "R07_SPILL_RECALL_HIGH", "R09_DEAD_CONTEXT_TAX"):
+                for ref in fd.get("evidence_refs") or ():
+                    name = (
+                        _normalize_cmd_prefix(ref)
+                        if rule_id == "R02_CMD_RETRY_LOOP"
+                        else str(ref)
+                    )
+                    if name:
+                        row["breakdown"][name] += 1
+            elif rule_id == "R11_TOOL_OUTPUT_BLOAT":
+                for ref in fd.get("evidence_refs") or ():
+                    if ref:
+                        row["breakdown"][str(ref)] += 1
+            elif rule_id == "R06_CACHE_THRASHING":
+                cold_cnt = len(doc.get("context_and_cache", {}).get("same_model_cold_starts") or ())
+                within_cnt = sum(
+                    1
+                    for b in doc.get("context_and_cache", {}).get("prefix_breaks") or ()
+                    if b.get("scope") == "within_turn"
+                )
+                if cold_cnt:
+                    row["breakdown"]["跨轮冷启动"] += cold_cnt
+                if within_cnt:
+                    row["breakdown"]["同轮前缀变动"] += within_cnt
             if len(row["samples"]) < 5:
                 row["samples"].append(
                     {"session_id": sid, "evidence": fd.get("evidence_refs", [])[:3]}
                 )
 
-        # 命令失败前缀额外聚类
+        # 命令失败前缀聚类：过滤脏前缀、默认降噪良性非零退出、避免与 R01 重复计数
         fail_prefixes: Counter[str] = Counter()
         for rec in doc["commands"]["records"]:
-            if rec.get("status") in ("failed", "timeout", "denied"):
-                fail_prefixes[f"{rec.get('reason_code')}:{rec.get('command_prefix')}"] += 1
+            if rec.get("status") not in ("failed", "timeout", "denied"):
+                continue
+            rc = str(rec.get("reason_code") or "NONZERO_EXIT")
+            prefix = _normalize_cmd_prefix(rec.get("command_prefix"))
+            if not prefix or prefix == "cmd":
+                suppressed_cmds += 1
+                continue
+            if rc == "COMMAND_TIMEOUT" and "R01_CMD_TIMEOUT" in rule_ids_in_doc:
+                suppressed_timeout_dups += 1
+                continue
+            if (
+                not include_benign_cmds
+                and rc == "NONZERO_EXIT"
+                and prefix in BENIGN_NONZERO_PREFIXES
+            ):
+                suppressed_cmds += 1
+                continue
+            fail_prefixes[f"{rc}:{prefix}"] += 1
+
         for fk, cnt in fail_prefixes.items():
             rc, prefix = fk.split(":", 1)
             key = f"CMD:{rc}:{prefix}"
@@ -84,13 +230,17 @@ def build_rsi_report(
                 {
                     "key": key,
                     "rule_id": f"CMD_{rc}",
+                    "label": f"CMD_{rc} · {prefix}",
+                    "prefix": prefix,
                     "rsi_class": "C-filter" if rc == "NONZERO_EXIT" else "C-tool",
                     "severity": "high" if rc == "COMMAND_TIMEOUT" else "medium",
                     "sessions": set(),
                     "occurrences": 0,
                     "summary": f"命令 `{prefix}` 触发 {rc}",
                     "suggested_fix": "审查对应命令摘要规则包、超时设置或项目指纹提示。",
+                    "breakdown": Counter(),
                     "samples": [],
+                    "is_dynamic": False,
                 },
             )
             row["sessions"].add(sid)
@@ -98,70 +248,166 @@ def build_rsi_report(
             if len(row["samples"]) < 5:
                 row["samples"].append({"session_id": sid, "prefix": prefix})
 
-    for fd in evaluate_skill_window(list(window.values())):
+    # Skill 暴露税窗口：仅使用包含 exposed 快照的有效会话，避免 legacy 稀释
+    skill_progress = skill_window_progress([doc["skills"] for doc in audits])
+    valid_skill_sids = [
+        doc["session"]["id"] for doc in audits if doc.get("skills", {}).get("exposed")
+    ][: skill_progress["required_sessions"]]
+    for fd in skill_progress["findings"]:
         key = f"{fd['rule_id']}:{fd['rsi_class']}"
         registry[key] = {
             **fd,
             "key": key,
-            "sessions": set(window),
+            "label": fd["rule_id"],
+            "prefix": None,
+            "sessions": set(valid_skill_sids),
             "occurrences": fd["count"],
+            "breakdown": Counter({name: 1 for name in fd.get("evidence_refs") or ()}),
             "samples": [
-                {"session_id": sid, "evidence": fd["evidence_refs"][:3]} for sid in list(window)[:5]
+                {"session_id": sid, "evidence": fd["evidence_refs"][:3]}
+                for sid in valid_skill_sids[:5]
             ],
+            "is_dynamic": False,
         }
 
-    sev_weight = {"high": 3.0, "medium": 2.0, "low": 1.0}
     items: list[dict[str, Any]] = []
     for row in registry.values():
-        sess_count = len(row["sessions"])
-        priority = round(sess_count * row["occurrences"] * sev_weight.get(row["severity"], 1.0), 1)
+        sess_ids = sorted(row["sessions"])
+        sess_count = len(sess_ids)
+        priority = _priority_score(row["severity"], sess_count, row["occurrences"])
+        breakdown_dict = dict(row["breakdown"].most_common(8))
+        summary = (
+            _summarize_rule(
+                row["rule_id"], sess_count, row["occurrences"], row["summary"], row["breakdown"]
+            )
+            if row["is_dynamic"]
+            else (
+                f"{sess_count} 个会话中命令 `{row['prefix']}` 触发 "
+                f"{row['rule_id'].removeprefix('CMD_')} 共 {row['occurrences']} 次"
+                if row["prefix"]
+                else row["summary"]
+            )
+        )
+        review_state = _review_state_for_sessions(
+            [reviews_by_sid[sid] for sid in sess_ids if sid in reviews_by_sid]
+        )
+        if status_filter and status_filter != "all" and review_state["status"] != status_filter:
+            continue
         items.append(
             {
                 "key": row["key"],
                 "rule_id": row["rule_id"],
+                "label": row["label"],
+                "prefix": row["prefix"],
                 "rsi_class": row["rsi_class"],
                 "severity": row["severity"],
                 "affected_sessions": sess_count,
                 "occurrences": row["occurrences"],
                 "priority_score": priority,
-                "summary": row["summary"],
+                "summary": summary,
                 "suggested_fix": row["suggested_fix"],
+                "breakdown": breakdown_dict,
+                "review_status": review_state["status"],
+                "review_summary": review_state,
                 "samples": row["samples"],
             }
         )
-    items.sort(key=lambda x: (-x["priority_score"], -x["occurrences"]))
+    items.sort(key=lambda x: (-x["priority_score"], -x["affected_sessions"], -x["occurrences"]))
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "since_days": since_days,
-        "cwd": cwd_key,
-        "sessions_scanned": scanned,
+        "cwd": cwd,
+        "sessions_scanned": len(audits),
+        "completeness": dict(completeness),
+        "versions": dict(versions),
+        "skill_window": {
+            "valid_sessions": skill_progress["valid_sessions"],
+            "available_sessions": skill_progress["available_sessions"],
+            "required_sessions": skill_progress["required_sessions"],
+        },
+        "suppressed_commands": suppressed_cmds,
+        "suppressed_timeout_dups": suppressed_timeout_dups,
+        "include_benign_cmds": include_benign_cmds,
         "failure_registry": items,
     }
+
+
+def build_rsi_report(
+    store: SessionStore,
+    *,
+    since_days: float | None = 14.0,
+    cwd: Path | None = None,
+    include_benign_cmds: bool = False,
+    status_filter: str | None = None,
+) -> dict[str, Any]:
+    """跨会话聚合失败登记表（Failure Registry），按降噪后 ROI 优先级排序。"""
+    from xsgent.app.audit.aggregator import build_session_audit
+
+    cutoff = (
+        (datetime.now().astimezone() - timedelta(days=since_days)).timestamp()
+        if since_days is not None
+        else None
+    )
+    cwd_key = str(cwd.resolve()) if cwd is not None else None
+    audits: list[dict[str, Any]] = []
+    for summary in store.list_sessions(include_archived=True, since_mtime=cutoff):
+        if (
+            cwd_key is not None
+            and summary.remote is None
+            and str(Path(summary.cwd).resolve()) != cwd_key
+        ):
+            continue
+        try:
+            audits.append(build_session_audit(store, summary.id))
+        except (SessionError, OSError):
+            continue
+    return compute_rsi_from_audits(
+        audits,
+        since_days=since_days,
+        cwd=cwd_key,
+        include_benign_cmds=include_benign_cmds,
+        status_filter=status_filter,
+    )
 
 
 def format_rsi_markdown(report: dict[str, Any]) -> str:
     since = report["since_days"]
     window = f"近 {since:g} 天" if since else "全部"
+    comp = report.get("completeness") or {}
+    full_n = comp.get("full", 0)
+    legacy_n = comp.get("partial (legacy)", 0)
+    sw = report.get("skill_window") or {}
     lines = [
         "# RSI Harness 失败登记表（Failure Registry）",
         "",
-        f"- 扫描会话数：{report['sessions_scanned']}",
+        f"- 扫描会话数：{report['sessions_scanned']}（full: {full_n} / legacy: {legacy_n}）",
         f"- 时间窗口：{window}",
-        "",
     ]
+    if sw:
+        lines.append(
+            f"- Skill 暴露税窗口：{sw.get('valid_sessions', 0)}/"
+            f"{sw.get('required_sessions', 30)} 个有效会话"
+        )
+    sup = report.get("suppressed_commands", 0)
+    sup_to = report.get("suppressed_timeout_dups", 0)
+    if sup or sup_to:
+        lines.append(f"- 已降噪：良性/无效命令 {sup} 次，与 R01 重复的超时记录 {sup_to} 次")
+    lines.append("")
     items = report["failure_registry"]
     if not items:
         lines.append("暂未发现可聚类的问题。")
         return "\n".join(lines)
     lines.extend(
         [
-            "| 优先级 | 类别 | 规则/原因 | 影响会话 | 次数 | 问题与建议 |",
-            "|---:|---|---|---:|---:|---|",
+            "| 优先级 | 类别 | 规则/前缀 | 状态 | 影响会话 | 次数 | 问题与建议 |",
+            "|---:|---|---|---|---:|---:|---|",
         ]
     )
     for item in items[:25]:
+        label = item.get("label") or item["rule_id"]
+        status = item.get("review_status") or "unreviewed"
         lines.append(
-            f"| {item['priority_score']} | `{item['rsi_class']}` | `{item['rule_id']}` | "
+            f"| {item['priority_score']} | `{item['rsi_class']}` | `{label}` | `{status}` | "
             f"{item['affected_sessions']} | {item['occurrences']} | "
             f"{item['summary']}（建议：{item['suggested_fix']}） |"
         )

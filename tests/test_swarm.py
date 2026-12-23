@@ -186,3 +186,14 @@ async def test_spawn_validation(tmp_path: Path) -> None:
         await runtime.spawn("Bad Name", None, None)
     with pytest.raises(ToolError, match="没有专家"):
         await runtime.spawn("ok", "nobody", None)
+
+
+async def test_task_get_summary_only_truncates_long_fields() -> None:
+    board = TaskBoard()
+    task = await board.create("long-task", description="d" * 600)
+    claimed = await board.claim(task.id, "w1")
+    await board.complete(task.id, "w1", "r" * 900, attempt=claimed.attempt, review=False)
+    full = board.detail(task.id)
+    summary = board.detail(task.id, summary_only=True)
+    assert len(full) > len(summary)
+    assert "summary_only=false" in summary

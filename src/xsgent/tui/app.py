@@ -144,6 +144,7 @@ from xsgent.tui.widgets import (
     ResizeHandle,
     SessionList,
     SlashMenu,
+    StagedBar,
     SubagentPanel,
     SubagentRow,
     SuggestionBar,
@@ -214,6 +215,14 @@ class _PendingApproval:
     future: asyncio.Future[ApprovalOutcome]
 
 
+@dataclass(frozen=True)
+class StagedMessage:
+    """暂存区里的一条待发送消息：不自动插话，本轮结束后保留等待用户补充或发送。"""
+
+    id: str
+    text: str
+
+
 @dataclass(eq=False)
 class SessionView:
     """一个会话在界面里的全部运行时状态：对话区、渲染器、正在跑的回合与排队输入。
@@ -229,7 +238,9 @@ class SessionView:
     scroll: VerticalScroll | None = None
     worker: Worker[None] | None = None
     queue: deque[str] = field(default_factory=deque)
-    # 回合中插话：运行时输入的普通消息，在下一次模型请求前交给模型（H6）
+    staged: list[StagedMessage] = field(default_factory=list)
+    staged_seq: int = 0
+    # 回合中插话：用户显式选择“直接插入”后，在下一次模型请求前交给模型（H6）
     interjections: deque[str] = field(default_factory=deque)
     approvals: list[_PendingApproval] = field(default_factory=list)
     state: str = "idle"  # idle / running / done / failed / cancelled
@@ -249,12 +260,18 @@ class SessionView:
         if self.approvals:
             return "⚠ 待审批", "bold #d29922"
         if self.running:
-            queued = f" · 排队 {len(self.queue)}" if self.queue else ""
-            return f"⟳ 运行中{queued}", "bold #6cb6ff"
+            parts = ["⟳ 运行中"]
+            if self.staged:
+                parts.append(f"暂存 {len(self.staged)}")
+            if self.queue:
+                parts.append(f"排队 {len(self.queue)}")
+            return " · ".join(parts), "bold #6cb6ff"
         if self.unread:
             if self.state == "failed":
                 return "✗ 出错", "bold #f85149"
             return "✓ 已完成", "bold #3fb950"
+        if self.staged:
+            return f"▣ 暂存 {len(self.staged)}", "bold #e5a93c"
         return None
 
 
@@ -309,14 +326,29 @@ class XsgentApp(App[None]):
     #chat:focus-within {
         border: round $box-chat-focus; border-title-color: $box-chat-focus;
     }
-    #right { display: none; width: 31%; height: 1fr; }
+    #right { display: none; width: 31%; height: 1fr; background: $surface; }
+    #right-header {
+        height: 1;
+        padding: 0 1;
+        background: $surface;
+        border-bottom: none;
+    }
+    .right-tab { width: auto; height: 1; color: $text-muted; padding: 0 1 0 0; }
+    .right-tab:hover { color: $foreground; background: $boost; }
+    .right-tab.active { color: $primary; text-style: bold; }
+    #right-header-gap { width: 1fr; height: 1; }
+    #right-collapse { width: auto; height: 1; color: $text-muted; }
+    #right-collapse:hover { color: $error; text-style: bold; }
     #session-pane {
-        display: none; width: 21%; min-width: 18; height: 1fr; border: round $box-sessions;
-        border-title-color: $text-muted;
+        display: none; width: 22%; min-width: 20; height: 1fr; border: round $box-sessions;
+        border-title-color: $text-muted; background: $surface;
     }
     #session-pane:focus-within {
         border: round $box-sessions-focus; border-title-color: $box-sessions-focus;
     }
+    #session-new-row { height: 1; padding: 0 1; background: $boost; margin-bottom: 0; }
+    #new-session { width: 1fr; color: $foreground; text-style: bold; }
+    #new-session:hover { color: $primary; }
     #files { border: round $box-files; }
     #files:focus-within {
         border: round $box-files-focus; border-title-color: $box-files-focus;
@@ -332,10 +364,10 @@ class XsgentApp(App[None]):
         border: round $box-terminal-focus; border-title-color: $box-terminal-focus;
     }
     #sessions {
-        width: 1fr; height: 1fr; border: none; padding: 0; background: $background;
+        width: 1fr; height: 1fr; border: none; padding: 0; background: $surface;
         text-wrap: nowrap; text-overflow: ellipsis; scrollbar-size-vertical: 1;
     }
-    #session-controls { height: 3; }
+    #session-controls { height: 2; }
     .session-row { height: 1; }
     .session-button {
         width: auto; height: 1; color: $text-muted;
@@ -531,8 +563,9 @@ class XsgentApp(App[None]):
         self._session_sort = (
             self._state.session_sort
             if self._state.session_sort in ("time", "workspace")
-            else "time"
+            else "workspace"
         )
+        self._right_last: list[str] = [self._state.right_last or "files"]
         self._collapsed_workspaces = load_collapsed_workspaces()  # 按工作区分组时折叠起来的工作区
         self._focus_workspace: str | None = None  # 折叠/展开后让高亮停在该工作区标题上
         self._panels: dict[str, Widget] = {}
@@ -748,24 +781,27 @@ class XsgentApp(App[None]):
             yield Static("", id="terminal-toggle", classes="panel-toggle")
             yield Static("", id="topbar-gap")
             yield Static("", id="metrics-toggle", classes="topbar-action")
+            right_toggle = Static(" ◨ 右栏 ", id="right-toggle", classes="topbar-action")
+            right_toggle.tooltip = "展开或收起右侧工具栏"
+            yield right_toggle
             yield Static("", id="help-button", classes="topbar-action")
             theme_button = Static(" ◐ ", id="theme-button", classes="topbar-action")
             theme_button.tooltip = "选择配色"
             yield theme_button
         with Horizontal(id="main"):
             with Vertical(id="session-pane"):
+                with Horizontal(id="session-new-row"):
+                    yield Static(
+                        key_button("n", "新建会话"), id="new-session", classes="session-button"
+                    )
                 yield SessionList(id="sessions")
-                # 每个按钮都带快捷字母：焦点在会话列表时直接按字母即可
+                # 底部次要操作：快捷字母在会话列表获得焦点时直接可用
                 with Vertical(id="session-controls"):
                     with Horizontal(classes="session-row"):
-                        yield Static(
-                            key_button("n", "新建"), id="new-session", classes="session-button"
-                        )
                         yield Static(key_button("r", "改名"), id="rename", classes="session-button")
-                    with Horizontal(classes="session-row"):
                         yield Static("", id="archive-action", classes="session-button")
-                        yield Static("", id="archive-view", classes="session-button")
                     with Horizontal(classes="session-row"):
+                        yield Static("", id="archive-view", classes="session-button")
                         yield Static("", id="session-sort", classes="session-button")
             yield ResizeHandle("#session-pane", side="left", id="handle-left")
             with Vertical(id="center"):
@@ -785,6 +821,7 @@ class XsgentApp(App[None]):
                     yield SuggestionBar()
                     yield GoalBar()
                     yield ActivityBar()
+                    yield StagedBar()
                     with Horizontal(id="composer"):
                         yield Static(Text("❯ ", style="bold #e5a93c"), id="prompt-prefix")
                         yield PromptInput(
@@ -797,6 +834,18 @@ class XsgentApp(App[None]):
                 yield TerminalPanel(self._root)
             yield ResizeHandle("#right", side="right", id="handle-right")
             with Vertical(id="right"):
+                with Horizontal(id="right-header"):
+                    for name, label in (
+                        ("files", "目录"),
+                        ("git", "Git"),
+                        ("agents", "子代理"),
+                        ("metrics", "统计"),
+                    ):
+                        yield Static(label, id=f"rtab-{name}", classes="right-tab")
+                    yield Static("", id="right-header-gap")
+                    collapse = Static("✕", id="right-collapse")
+                    collapse.tooltip = "收起右侧栏"
+                    yield collapse
                 yield Explorer(self._root)
                 yield Explorer(self._root, git=True)
                 yield SubagentPanel(id="agents")
@@ -921,9 +970,14 @@ class XsgentApp(App[None]):
         # 对话隐藏时终端占满中间一栏
         terminal.styles.height = "40%" if chat.display else "1fr"
         right = self.query_one("#right")
-        right.display = any(
+        right_open = any(
             self._panels[name].display for name in ("files", "git", "agents", "metrics")
         )
+        right.display = right_open
+        with contextlib.suppress(NoMatches):
+            self.query_one("#right-toggle").set_class(right_open, "active")
+            for name in ("files", "git", "agents", "metrics"):
+                self.query_one(f"#rtab-{name}").set_class(self._panels[name].display, "active")
         session.styles.width = self._panel_widths.get("session-pane", "21%")
         if center.display:
             right.styles.width = self._panel_widths.get("right", "31%")
@@ -1331,6 +1385,8 @@ class XsgentApp(App[None]):
             elif widget.has_class("panel-toggle") or widget.has_class("topbar-action"):
                 if name == "metrics-toggle":
                     targets.append(HintTarget(text_at, jump("metrics"), letter("panel.metrics")))
+                elif name == "right-toggle":
+                    targets.append(HintTarget(text_at, click(widget)))
                 else:
                     action = {"settings": "settings", "help-button": "help"}.get(name, "theme")
                     targets.append(HintTarget(text_at, click(widget), letter(action)))
@@ -1600,6 +1656,66 @@ class XsgentApp(App[None]):
     def help_clicked(self) -> None:
         self.action_show_help()
 
+    @on(events.Click, "#right-toggle")
+    def right_toggle_clicked(self) -> None:
+        self.action_toggle_right()
+
+    @on(events.Click, "#right-collapse")
+    def right_collapse_clicked(self) -> None:
+        if any(
+            self._panels[name].display for name in ("files", "git", "agents", "metrics")
+        ):
+            self._collapse_right()
+
+    @on(events.Click, ".right-tab")
+    def right_tab_clicked(self, event: events.Click) -> None:
+        event.stop()
+        if event.widget and event.widget.id:
+            view = event.widget.id.removeprefix("rtab-")
+            if view in ("files", "git", "agents", "metrics"):
+                self._right_last = [view]
+                self.action_explore(view)
+
+    def _collapse_right(self) -> None:
+        opened = [
+            name for name in ("files", "git", "agents", "metrics") if self._panels[name].display
+        ]
+        if opened:
+            self._right_last = opened
+        for name in opened:
+            self._panels[name].display = False
+            self.query_one(f"#{name}-toggle").remove_class("active")
+        self._armed_panel = None
+        self._sync_layout()
+        self._focus_fallback()
+        self._save_workspace_state()
+        self._place_close_buttons()
+
+    def action_toggle_right(self) -> None:
+        """一键展开或收起右侧工具栏，展开时恢复上次打开的面板。"""
+        if isinstance(self.screen, ModalScreen) or not self._panels:
+            return
+        opened = [
+            name for name in ("files", "git", "agents", "metrics") if self._panels[name].display
+        ]
+        if opened:
+            self._collapse_right()
+            return
+        targets = [
+            name for name in self._right_last if name in ("files", "git", "agents", "metrics")
+        ]
+        if not targets:
+            targets = ["files"]
+        for name in targets:
+            self._panels[name].display = True
+            self.query_one(f"#{name}-toggle").add_class("active")
+        self._sync_layout()
+        first = targets[0]
+        self._armed_panel = first
+        self._focus_panel(first, self._panels[first])
+        self._save_workspace_state()
+        self._place_close_buttons()
+
     @on(events.Click, "#theme-button")
     def theme_clicked(self) -> None:
         self.action_pick_theme()
@@ -1615,6 +1731,8 @@ class XsgentApp(App[None]):
             or event.widget.has_class("transfer-button")
             or event.widget.has_class("panel-toggle")
             or event.widget.has_class("topbar-action")
+            or event.widget.has_class("right-tab")
+            or event.widget.id == "right-collapse"
         ):
             return
         view_names = {
@@ -1909,6 +2027,7 @@ class XsgentApp(App[None]):
         self._state.session_id = self._session.id
         self._state.session_view = "archived" if self._show_archived else "active"
         self._state.session_sort = self._session_sort
+        self._state.right_last = self._right_last[0] if self._right_last else "files"
         if not keep_visibility:
             self._state.chat_visible = self._panels["chat"].display
             self._state.panels = [
@@ -1979,7 +2098,7 @@ class XsgentApp(App[None]):
             view = self._views.get(row.id)
             title = (view.session.title if view is not None else row.title) or row.id[-8:]
             label = Text()
-            label.append("● " if current else "  ", style="bold #d97757")
+            label.append("● " if current else "  ", style="bold #66a3ff")
             if host:
                 label.append("[remote] ", style="bold #6cb6ff")
             label.append(title, style="bold" if current else "")
@@ -2126,6 +2245,7 @@ class XsgentApp(App[None]):
         self._update_session_controls()
         self._refresh_slash_menu()
         self._refresh_suggestions()
+        self._refresh_staged_bar()
         if self._panels["chat"].display:
             prompt.focus()
         self._save_workspace_state()
@@ -2310,6 +2430,7 @@ class XsgentApp(App[None]):
             (local is not None and local[0] == session.id)
             or view.running
             or view.queue
+            or view.staged
             or view.approvals
             or self._drafts.get(session.id, "").strip()
             or not self._store.discard_if_blank(session)
@@ -2360,6 +2481,7 @@ class XsgentApp(App[None]):
                 and not view.running
                 and not view.approvals
                 and not view.queue
+                and not view.staged
                 and not view.unread
             ),
             key=lambda view: view.last_active,
@@ -2378,9 +2500,62 @@ class XsgentApp(App[None]):
 
     def _set_running_hint(self) -> None:
         self._set_hint(
-            f"正在执行…  可继续输入（排队执行）、切换会话 · Ctrl+C 中断当前会话的回合"
+            f"正在执行…  Enter 暂存到待发送区（点 ↑ 直接插入）· Ctrl+C 中断当前回合"
             f" · {self.key_label('help')} 快捷键"
         )
+
+    def _refresh_staged_bar(self) -> None:
+        with contextlib.suppress(NoMatches):
+            view = self._view
+            self.query_one(StagedBar).refresh_items(
+                [(item.id, item.text) for item in view.staged],
+                running=view.running,
+            )
+
+    def _stage_message(self, view: SessionView, text: str) -> StagedMessage:
+        """把消息放进暂存区：不直接插入当前回合，本轮结束后也保留供用户补充。"""
+        view.staged_seq += 1
+        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text)
+        view.staged.append(item)
+        if view is self._view:
+            self._refresh_staged_bar()
+        self.refresh_sessions()
+        return item
+
+    def _pop_staged(self, view: SessionView, item_id: str) -> StagedMessage | None:
+        for index, item in enumerate(view.staged):
+            if item.id == item_id:
+                return view.staged.pop(index)
+        return None
+
+    def on_staged_bar_triggered(self, event: StagedBar.Triggered) -> None:
+        """处理暂存区按钮点击：↑ 直接插入/发送，✎ 放回输入框编辑，✕ 删除。"""
+        view = self._view
+        item = self._pop_staged(view, event.item_id)
+        if item is None:
+            return
+        if event.action == "inject":
+            if view.running and view.asked:
+                view.interjections.append(item.text)
+                view.renderer.info(f"直接插入（下一次模型请求前送达）：{item.text}")
+            elif view.running:
+                view.queue.append(item.text)
+                view.renderer.info(f"当前正在执行命令，已排队等待结束后执行：{item.text}")
+            else:
+                self._start_input(view, item.text)
+        elif event.action == "take":
+            with contextlib.suppress(NoMatches):
+                prompt = self.query_one("#prompt", PromptInput)
+                prompt._reset_completion()
+                prompt.value = (
+                    f"{prompt.value.rstrip()}\n\n{item.text}"
+                    if prompt.value.strip()
+                    else item.text
+                )
+                prompt.cursor_position = len(prompt.value)
+                prompt.focus()
+        self._refresh_staged_bar()
+        self.refresh_sessions()
 
     def _disarm_exit_confirm(self) -> None:
         """退出确认窗口过期后撤销待确认状态并恢复空闲提示。"""
@@ -2436,6 +2611,7 @@ class XsgentApp(App[None]):
                     prompt.focus()
             self._refresh_slash_menu()
             self._refresh_hint()
+            self._refresh_staged_bar()
         self.refresh_sessions()
         self.refresh_activity()
         self.refresh_status()
@@ -2481,10 +2657,10 @@ class XsgentApp(App[None]):
         if canonical == "/copy":
             self._copy_command(view, argument.strip())
             return
-        if view.running and not text.startswith("/") and view.asked:
-            # 回合中插话：普通消息在下一次模型请求前交给正在工作的模型
-            view.interjections.append(text)
-            view.renderer.info(f"插话（下一次模型请求前送达）：{text}")
+        if view.running and not text.startswith("/"):
+            # 运行中发出的普通消息默认放入暂存区，不直接插入当前回合；用户可点 ↑ 直接插入
+            self._stage_message(view, text)
+            self.notify("已放入暂存区，点 ↑ 可直接插入当前回合")
             return
         if view.running:
             # 斜杠命令等：排队，跑完自动执行（和 Claude Code 一样）
@@ -2598,6 +2774,7 @@ class XsgentApp(App[None]):
             self._set_prompt_prefix(busy=True)
             self._set_running_hint()
             self._refresh_slash_menu()
+            self._refresh_staged_bar()
         self.refresh_sessions()
         self.refresh_status()
 

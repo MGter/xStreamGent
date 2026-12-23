@@ -29,6 +29,7 @@ _RE_PRIVATE_KEY = re.compile(
     re.S,
 )
 _RE_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_RE_SK_KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")
 _RE_PRIVATE_IP = re.compile(
     r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
     r"|192\.168\.\d{1,3}\.\d{1,3}"
@@ -40,6 +41,7 @@ _RE_WRITER_HOST = re.compile(r"\b(tui|web|cli)@([^:\s\"']+):(\d+)\b")
 _COUNT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key", _RE_PRIVATE_KEY),
     ("jwt", _RE_JWT),
+    ("api_key_sk", _RE_SK_KEY),
     (
         "auth_header",
         re.compile(
@@ -147,15 +149,19 @@ def redact_text(
         return text
 
     out = text
-    # 1. 私钥与 JWT
-    for kind, pattern in (("private_key", _RE_PRIVATE_KEY), ("jwt", _RE_JWT)):
+    # 1. 私钥、JWT 与裸 sk- 密钥
+    for kind, pattern in (
+        ("private_key", _RE_PRIVATE_KEY),
+        ("jwt", _RE_JWT),
+        ("api_key_sk", _RE_SK_KEY),
+    ):
         out, n = pattern.subn(f"<REDACTED:{kind}>", out)
         if report is not None and n:
             report.add(kind, n, location)
 
     # 2. 复用核心 output_filter.redact（先统计再替换，不回显值）
     before = out
-    for kind, pattern in _COUNT_PATTERNS[2:]:
+    for kind, pattern in _COUNT_PATTERNS[3:]:
         matches = len(pattern.findall(before))
         if report is not None and matches:
             report.add(kind, matches, location)

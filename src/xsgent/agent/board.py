@@ -169,11 +169,14 @@ class TaskBoard:
             lines.extend(f"  #{p.seq} @{p.author}: {p.text[:200]}" for p in self.posts[-posts:])
         return "\n".join(lines)
 
-    def detail(self, task_id: str) -> str:
+    def detail(self, task_id: str, *, summary_only: bool = False) -> str:
         task = self._get(task_id)
         parts = [task.line()]
         if task.description:
-            parts.append(f"说明：{task.description}")
+            desc = task.description
+            if summary_only and len(desc) > 400:
+                desc = desc[:399].rstrip() + "…（传 summary_only=false 查看全文）"
+            parts.append(f"说明：{desc}")
         if task.write_scopes:
             parts.append(f"写入范围（提示，不是锁）：{', '.join(task.write_scopes)}")
             overlap = self.scope_overlaps(task)
@@ -183,7 +186,10 @@ class TaskBoard:
         if task.feedback:
             parts.append(f"验收退回意见：{task.feedback}")
         if task.result:
-            parts.append(f"结果：{task.result}")
+            result = task.result
+            if summary_only and len(result) > 600:
+                result = result[:599].rstrip() + "…（传 summary_only=false 查看全文）"
+            parts.append(f"结果：{result}")
         return "\n".join(parts)
 
     def scope_overlaps(self, task: BoardTask) -> list[str]:

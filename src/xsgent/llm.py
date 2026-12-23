@@ -184,6 +184,13 @@ class ReasoningDelta:
 
 
 @dataclass(frozen=True)
+class ToolCallDelta:
+    """流式工具调用参数开始到达的时机标记（用于精确切分思考与生成耗时）。"""
+
+    index: int = 0
+
+
+@dataclass(frozen=True)
 class TurnComplete:
     """一轮回复结束的事件，turn 是拼装完整的回复，usage 是本次用量（可能为空）。"""
 
@@ -192,7 +199,7 @@ class TurnComplete:
 
 
 # 一轮流式回复可能产出的事件类型
-StreamEvent = TextDelta | ReasoningDelta | TurnComplete
+StreamEvent = TextDelta | ReasoningDelta | ToolCallDelta | TurnComplete
 
 
 class _StreamInterrupted(Exception):
@@ -300,7 +307,7 @@ class LLM:
             emitted = False
             try:
                 async for event in self._stream_once(messages, tools, response_format):
-                    if isinstance(event, TextDelta | ReasoningDelta):
+                    if isinstance(event, TextDelta | ReasoningDelta | ToolCallDelta):
                         emitted = True
                     yield event
                 return
@@ -349,6 +356,7 @@ class LLM:
         text_parts: list[str] = []  # 收集这一轮的所有文本片段
         reasoning_parts: list[str] = []  # 推理模型的思考过程
         pending: dict[int, _PendingToolCall] = {}  # 下标 → 拼装中的工具调用
+        tool_call_started = False  # 只在首个工具调用分片到达时发出一次时机标记
         usage: TokenUsage | None = None  # 这一轮的 Token 用量（服务端返回才有）
         try:
             async for chunk in stream:  # 服务器每送来一块数据，就进入一次循环
@@ -371,6 +379,9 @@ class LLM:
 
                 # 工具调用也可能分块到达：按 index 找到对应的调用，逐块拼接
                 for delta_call in delta.tool_calls or []:  # 没有工具调用时是 None
+                    if not tool_call_started:
+                        tool_call_started = True
+                        yield ToolCallDelta(delta_call.index)
                     slot = pending.setdefault(delta_call.index, _PendingToolCall())
                     if delta_call.id:  # 第一块通常带有 id
                         slot.id = delta_call.id

@@ -410,48 +410,264 @@ def render_audit_html(audit: dict[str, Any]) -> str:
 """
 
 
+def _model_detail_panels(multi: dict[str, Any]) -> str:
+    """为每个模型预渲染独立的视图面板（默认 hidden，由顶部标签切换展示）。"""
+    details: dict[str, dict[str, Any]] = multi.get("model_details") or {}
+    if not details:
+        return ""
+    panels: list[str] = []
+    for name, row in details.items():
+        esc_name = html.escape(name)
+        hit = row.get("cache_hit_rate")
+        hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
+        cost = row.get("cost")
+        cost_text = f"{cost['currency']} {cost['total_cost']:.6f}" if cost else "—"
+        p = row.get("price")
+        rates = "未定价"
+        if p:
+            cached = p["cached_input_per_million"]
+            if cached is None:
+                cached = p["input_per_million"]
+            rates = f"{p['currency']} {p['input_per_million']:g} / {cached:g} / {p['output_per_million']:g}"
+        avg_ms = row.get("avg_duration_ms")
+        avg_text = f"{avg_ms / 1000:.1f}s" if isinstance(avg_ms, int | float) else "—"
+        kpis = "".join(
+            f'<div class="card kpi"><div class="label">{html.escape(k)}</div><div class="val">{html.escape(str(v))}</div></div>'
+            for k, v in [
+                ("会话", row.get("sessions", 0)),
+                ("请求", row.get("calls", 0)),
+                ("失败", row.get("errors", 0)),
+                ("工具调用", row.get("tool_calls", 0)),
+                ("均耗时", avg_text),
+                ("Token", f"{int(row.get('total_tokens', 0) or 0):,}"),
+                ("缓存命中", hit_text),
+                ("估算费用", cost_text),
+            ]
+        )
+        beh = row.get("behavior") or {}
+        beh_html = ""
+        if beh:
+            tr = int(beh.get("tool_requests", 0) or 0)
+            lines = behavior_lines({name: beh})[1:]
+            bar_rows = []
+            for label, count, color in [
+                ("发起委派", beh.get("subagent_requests", 0), "var(--accent)"),
+                ("单次多工具", beh.get("multi_requests", 0), "var(--accent)"),
+                ("并行调度", beh.get("parallel_requests", 0), "var(--ok)"),
+            ]:
+                pct = (count / tr * 100) if tr else 0
+                val_txt = f"{count}/{tr} ({pct:.1f}%)" if tr else "—"
+                bar_rows.append(
+                    f'<div class="bar-row"><div class="bar-label">{label}</div>'
+                    f'<div class="bar-track"><div style="width:{pct:.1f}%;background:{color}"></div></div>'
+                    f'<div class="bar-val">{val_txt}</div></div>'
+                )
+            cmd_rows = ""
+            cmds = sorted((beh.get("commands") or {}).items(), key=lambda x: -x[1])
+            if cmds:
+                par_cmds = beh.get("parallel_commands") or {}
+                cmd_rows = (
+                    '<section class="card"><h2>命令前缀分布</h2><table>'
+                    "<thead><tr><th>命令前缀</th><th>执行</th><th>并行批次内</th></tr></thead><tbody>"
+                    + "".join(
+                        f"<tr><td><code>{html.escape(k)}</code></td><td>{v}</td><td>{par_cmds.get(k, 0)}</td></tr>"
+                        for k, v in cmds[:20]
+                    )
+                    + "</tbody></table></section>"
+                )
+            beh_html = (
+                '<section class="card"><h2>行为指标</h2>'
+                + "".join(bar_rows)
+                + '<div class="meta" style="margin-top:8px">'
+                + "<br>".join(html.escape(line) for line in lines)
+                + "</div></section>"
+                + cmd_rows
+            )
+        reasons = row.get("top_reason_codes") or {}
+        if reasons:
+            rmax = max(reasons.values()) or 1
+            reason_html = (
+                '<section class="card"><h2>该模型失败原因码</h2>'
+                + "".join(
+                    f'<div class="bar-row"><div class="bar-label">{html.escape(k)}</div>'
+                    f'<div class="bar-track"><div style="width:{v / rmax * 100:.1f}%;background:var(--err)"></div></div>'
+                    f'<div class="bar-val">{v}</div></div>'
+                    for k, v in reasons.items()
+                )
+                + "</section>"
+            )
+        else:
+            reason_html = ""
+        m_trend = row.get("trend") or []
+        trend_html = ""
+        if m_trend:
+            trend_html = (
+                '<section class="card full"><h2>每日调用趋势</h2><table>'
+                "<thead><tr><th>日期</th><th>请求</th><th>失败</th><th>Token</th><th>缓存命中</th><th>均耗时</th></tr></thead><tbody>"
+                + "".join(
+                    f"<tr><td>{html.escape(str(r['day']))}</td><td>{r['calls']}</td><td>{r['errors']}</td>"
+                    f"<td>{r['tokens_total']:,}</td>"
+                    f"<td>{f'{r['cache_hit_rate']:.0%}' if r['cache_hit_rate'] is not None else '—'}</td>"
+                    f"<td>{f'{r['avg_duration_ms']/1000:.1f}s' if r['avg_duration_ms'] is not None else '—'}</td></tr>"
+                    for r in m_trend[-14:]
+                )
+                + "</tbody></table></section>"
+            )
+        panels.append(
+            f'<div class="view-panel" data-view-panel="model:{esc_name}" hidden>'
+            f'<div class="meta" style="margin-bottom:10px">单价（每百万输入 / 缓存 / 输出）：{html.escape(rates)}</div>'
+            f'<section class="kpis">{kpis}</section>'
+            f'<div class="grid">{beh_html}{reason_html}{trend_html}</div>'
+            f"</div>"
+        )
+    return "".join(panels)
+
+
 def render_multi_html(multi: dict[str, Any]) -> str:
-    """渲染跨会话 RSI 趋势 HTML 看板。"""
+    """渲染跨会话 RSI 趋势 HTML 看板：先总体统计，再按 model 分标签下钻。"""
     data_json = json.dumps(multi, ensure_ascii=False).replace("</", "<\\/")
+    details: dict[str, dict[str, Any]] = multi.get("model_details") or {}
+    tab_buttons = ['<button type="button" class="tab-btn active" data-view="overall">总体统计</button>']
+    for mname in details:
+        esc = html.escape(mname)
+        tab_buttons.append(
+            f'<button type="button" class="tab-btn" data-view="model:{esc}">{esc}</button>'
+        )
+    tabs_html = f'<nav class="tabs">{"".join(tab_buttons)}</nav>'
+    overall = multi.get("overall") or {}
+    comp_meta = ""
+    if overall:
+        comp_meta = (
+            f" · full: {overall.get('full_sessions', 0)} / legacy: {overall.get('legacy_sessions', 0)}"
+        )
+    sw = multi.get("skill_window") or {}
+    sw_meta = (
+        f" · Skill 窗口: {sw.get('valid_sessions', 0)}/{sw.get('required_sessions', 30)}"
+        if sw
+        else ""
+    )
+    red = multi.get("redaction") or {}
+    red_meta = f" · 脱敏: {red.get('profile', 'none')}" if red else ""
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <title>xSgent 跨会话审计与 RSI 趋势</title>
-<style>{_CSS}</style>
+<style>{_CSS}
+.tabs{{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}}
+.tab-btn.active{{background:var(--accent);color:#0b1020;border-color:var(--accent);font-weight:600}}
+.click-row{{cursor:pointer}}
+.click-row:hover td{{background:rgba(106,166,255,.08)}}
+[hidden]{{display:none!important}}
+</style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <div>
       <h1>xSgent 跨会话审计与 RSI 趋势</h1>
-      <div class="meta">会话数: {multi["scope"]["session_count"]} · 窗口: {multi["scope"]["since_days"] or "全部"} 天</div>
+      <div class="meta">会话数: {multi["scope"]["session_count"]}{comp_meta} · 窗口: {multi["scope"]["since_days"] or "全部"} 天{sw_meta}{red_meta}</div>
     </div>
+    <div><button id="theme-btn" type="button">切换亮/暗</button></div>
   </header>
-  <div class="grid">
-    {_behavior_section(multi)}
-    {_model_table(multi.get("by_model", {}))}
-    <section class="card full"><h2>T1 每日趋势</h2><div id="t1"></div></section>
-    <section class="card"><h2>T2 高频失败原因码</h2><div id="t2"></div></section>
-    <section class="card"><h2>T3 Skill & MCP 使用率</h2><div id="t3"></div></section>
+  {tabs_html}
+  <div class="view-panel" data-view-panel="overall">
+    <section id="overall-kpis" class="kpis"></section>
+    <div class="grid">
+      <section class="card full"><h2>模型横向对比（点击行切换至该模型）</h2><div id="model-cmp"></div></section>
+      <section class="card full"><h2>T1 每日趋势</h2><div id="t1"></div></section>
+      <section class="card full"><h2>RSI 失败登记表（Failure Registry）</h2><div id="rsi-reg"></div></section>
+      <section class="card"><h2>T2 高频失败原因码</h2><div id="t2"></div></section>
+      <section class="card"><h2>高频审核规则</h2><div id="t-rules"></div></section>
+      <section class="card"><h2>T3 Skill 使用率与暴露税</h2><div id="t3-skill"></div></section>
+      <section class="card"><h2>MCP 使用率与暴露税</h2><div id="t3-mcp"></div></section>
+    </div>
   </div>
+  {_model_detail_panels(multi)}
 </div>
 <script id="multi-data" type="application/json">{data_json}</script>
 <script>
 const M = JSON.parse(document.getElementById('multi-data').textContent);
-const t1 = document.getElementById('t1');
-t1.innerHTML = '<table><thead><tr><th>日期</th><th>会话</th><th>均主动耗时</th><th>命令失败率</th><th>缓存命中</th><th>Token</th><th>发现</th></tr></thead><tbody>'
-  + M.trend.map(r=>`<tr><td>${{r.day}}</td><td>${{r.sessions}}</td><td>${{r.avg_active_ms!=null?(r.avg_active_ms/1000).toFixed(1)+'s':'—'}}</td><td>${{Math.round(r.cmd_fail_rate*100)}}%</td><td>${{r.cache_hit_rate!=null?Math.round(r.cache_hit_rate*100)+'%':'—'}}</td><td>${{r.tokens_total.toLocaleString()}}</td><td>${{r.findings_count}}</td></tr>`).join('')
-  + '</tbody></table>';
-const t2 = document.getElementById('t2');
-const entries = Object.entries(M.top_reason_codes);
-const maxR = entries.length ? entries[0][1] : 1;
-t2.innerHTML = entries.map(([k,v])=>`<div class="bar-row"><div class="bar-label">${{k}}</div><div class="bar-track"><div style="width:${{v/maxR*100}}%;background:var(--err)"></div></div><div class="bar-val">${{v}}</div></div>`).join('') || '<div class="meta">暂无失败原因码。</div>';
-const t3 = document.getElementById('t3');
-t3.innerHTML = '<table><thead><tr><th>类型</th><th>名称</th><th>暴露会话</th><th>调用</th><th>累计税 tok</th></tr></thead><tbody>'
-  + M.skills.map(s=>`<tr><td>Skill</td><td>${{s.name}}</td><td>${{s.exposed_sessions}}</td><td>${{s.calls}}</td><td>${{s.tax_tokens}}</td></tr>`).join('')
-  + M.mcp.map(m=>`<tr><td>MCP</td><td>${{m.name}}</td><td>${{m.exposed_sessions}}</td><td>${{m.calls}}</td><td>${{m.tax_tokens}}</td></tr>`).join('')
-  + '</tbody></table>';
+const fmtMs = v => v == null ? '—' : (v < 1000 ? Math.round(v) + 'ms' : (v < 60000 ? (v/1000).toFixed(1) + 's' : Math.floor(v/60000) + 'm' + String(Math.round((v%60000)/1000)).padStart(2,'0') + 's'));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
+document.getElementById('theme-btn').onclick = () => {{
+  const cur = document.documentElement.getAttribute('data-theme');
+  document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light');
+}};
+function selectView(view) {{
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  document.querySelectorAll('.view-panel').forEach(p => {{ p.hidden = p.dataset.viewPanel !== view; }});
+}}
+document.querySelectorAll('.tab-btn').forEach(b => b.addEventListener('click', () => selectView(b.dataset.view)));
+
+// Overall KPIs
+const O = M.overall || {{}};
+const costs = Object.entries(O.costs_by_currency || {{}}).map(([c,v]) => c + ' ' + Number(v).toFixed(4)).join(', ') || '—';
+const okpis = [
+  ['会话数', M.scope.session_count],
+  ['均主动耗时', fmtMs(O.avg_active_ms)],
+  ['合计 Token', (O.tokens_total || 0).toLocaleString()],
+  ['缓存命中率', O.cache_hit_rate != null ? Math.round(O.cache_hit_rate * 100) + '%' : '—'],
+  ['命令失败率', O.cmd_fail_rate != null ? Math.round(O.cmd_fail_rate * 100) + '%' : '—'],
+  ['估算总费用', costs],
+  ['平均健康分', O.health_score_avg != null ? O.health_score_avg + '/100' : '—'],
+  ['审核发现', (O.findings_total ?? 0) + ' 条'],
+];
+document.getElementById('overall-kpis').innerHTML = okpis.map(([k,v]) => `<div class="card kpi"><div class="label">${{esc(k)}}</div><div class="val">${{esc(v)}}</div></div>`).join('');
+
+// Model comparison table
+const cmp = document.getElementById('model-cmp');
+const mEntries = Object.entries(M.model_details || {{}});
+if (mEntries.length) {{
+  cmp.innerHTML = '<table><thead><tr><th>模型</th><th>会话</th><th>请求</th><th>失败</th><th>Token</th><th>缓存命中</th><th>委派率</th><th>并行率</th><th>费用</th></tr></thead><tbody>'
+    + mEntries.map(([name, d]) => {{
+      const beh = d.behavior || {{}};
+      const tr = beh.tool_requests || 0;
+      const del = tr ? (100 * (beh.subagent_requests || 0) / tr).toFixed(1) + '%' : '—';
+      const par = tr ? (100 * (beh.parallel_requests || 0) / tr).toFixed(1) + '%' : '—';
+      const c = d.cost ? (d.cost.currency + ' ' + Number(d.cost.total_cost).toFixed(4)) : '—';
+      return `<tr class="click-row" data-jump="${{esc(name)}}"><td><code>${{esc(name)}}</code></td><td>${{d.sessions ?? 0}}</td><td>${{d.calls ?? 0}}</td><td>${{d.errors ?? 0}}</td><td>${{(d.total_tokens || 0).toLocaleString()}}</td><td>${{d.cache_hit_rate != null ? Math.round(d.cache_hit_rate * 100) + '%' : '—'}}</td><td>${{del}}</td><td>${{par}}</td><td>${{esc(c)}}</td></tr>`;
+    }}).join('') + '</tbody></table>';
+  cmp.querySelectorAll('[data-jump]').forEach(tr => tr.addEventListener('click', () => selectView('model:' + tr.dataset.jump)));
+}} else {{
+  cmp.innerHTML = '<div class="meta">暂无模型维度统计数据。</div>';
+}}
+
+// T1 daily trend
+document.getElementById('t1').innerHTML = M.trend.length
+  ? '<table><thead><tr><th>日期</th><th>会话</th><th>均主动耗时</th><th>命令失败率</th><th>缓存命中</th><th>Token</th><th>发现</th></tr></thead><tbody>'
+    + M.trend.map(r => `<tr><td>${{esc(r.day)}}</td><td>${{r.sessions}}</td><td>${{fmtMs(r.avg_active_ms)}}</td><td>${{Math.round(r.cmd_fail_rate*100)}}%</td><td>${{r.cache_hit_rate!=null?Math.round(r.cache_hit_rate*100)+'%':'—'}}</td><td>${{r.tokens_total.toLocaleString()}}</td><td>${{r.findings_count}}</td></tr>`).join('')
+    + '</tbody></table>'
+  : '<div class="meta">窗口内暂无会话。</div>';
+
+// RSI Failure Registry
+const rsi = M.failure_registry || [];
+document.getElementById('rsi-reg').innerHTML = rsi.length
+  ? '<table><thead><tr><th>优先级</th><th>类别</th><th>规则/前缀</th><th>状态</th><th>影响会话</th><th>次数</th><th>摘要与建议</th></tr></thead><tbody>'
+    + rsi.slice(0, 20).map(item => `<tr><td>${{item.priority_score}}</td><td><code>${{esc(item.rsi_class)}}</code></td><td><code>${{esc(item.label || item.rule_id)}}</code></td><td><span class="badge ${{esc(item.severity)}}">${{esc(item.review_status || 'unreviewed')}}</span></td><td>${{item.affected_sessions}}</td><td>${{item.occurrences}}</td><td>${{esc(item.summary)}}<div class="meta">建议：${{esc(item.suggested_fix)}}</div></td></tr>`).join('')
+    + '</tbody></table>'
+  : '<div class="meta">暂未发现可聚类的问题。</div>';
+
+// T2 reason codes
+const renderBars = (elId, obj, color, emptyText) => {{
+  const entries = Object.entries(obj || {{}});
+  const maxV = entries.length ? entries[0][1] : 1;
+  document.getElementById(elId).innerHTML = entries.slice(0, 12).map(([k,v]) => `<div class="bar-row"><div class="bar-label" title="${{esc(k)}}">${{esc(k)}}</div><div class="bar-track"><div style="width:${{v/maxV*100}}%;background:${{color}}"></div></div><div class="bar-val">${{v}}</div></div>`).join('') || `<div class="meta">${{emptyText}}</div>`;
+}};
+renderBars('t2', M.top_reason_codes, 'var(--err)', '暂无失败原因码。');
+renderBars('t-rules', M.top_rules, 'var(--warn)', '暂无审核规则命中。');
+
+// T3 Skill & MCP separated
+document.getElementById('t3-skill').innerHTML = (M.skills || []).length
+  ? '<table><thead><tr><th>Skill</th><th>暴露会话</th><th>调用</th><th>累计税 tok</th></tr></thead><tbody>'
+    + M.skills.map(s => `<tr><td><code>${{esc(s.name)}}</code></td><td>${{s.exposed_sessions}}</td><td>${{s.calls}}</td><td>${{s.tax_tokens}}</td></tr>`).join('')
+    + '</tbody></table>'
+  : '<div class="meta">暂无 Skill 记录。</div>';
+document.getElementById('t3-mcp').innerHTML = (M.mcp || []).length
+  ? '<table><thead><tr><th>MCP</th><th>暴露会话</th><th>调用</th><th>错误</th><th>累计税 tok</th></tr></thead><tbody>'
+    + M.mcp.map(m => `<tr><td><code>${{esc(m.name)}}</code></td><td>${{m.exposed_sessions}}</td><td>${{m.calls}}</td><td>${{m.errors ?? 0}}</td><td>${{m.tax_tokens}}</td></tr>`).join('')
+    + '</tbody></table>'
+  : '<div class="meta">暂无 MCP 记录。</div>';
 </script>
 </body>
 </html>

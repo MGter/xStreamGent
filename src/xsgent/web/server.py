@@ -56,6 +56,7 @@ from xsgent.remote.active import workspace_for
 from xsgent.remote.protocol import RemoteError
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
 from xsgent.web.hub import Client, Hub, HubError, View
+from xsgent.web.preview import OfficePdfCache, PreviewError, inline_response_meta
 
 _log = get_logger(__name__)
 
@@ -119,13 +120,18 @@ class _SecurityHeaders:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
-                message["headers"] = [
-                    *message.get("headers", []),
+                headers = list(message.get("headers", []))
+                present = {key.lower() for key, _ in headers}
+                defaults = (
                     (b"content-security-policy", _CSP.encode()),
                     (b"x-content-type-options", b"nosniff"),
                     (b"referrer-policy", b"no-referrer"),
                     (b"cache-control", b"no-cache"),
-                ]
+                )
+                for key, value in defaults:
+                    if key not in present:
+                        headers.append((key, value))
+                message["headers"] = headers
             await send(message)
 
         await self._app(scope, receive, send_with_headers if scope["type"] == "http" else send)
@@ -144,6 +150,7 @@ _LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8">
 def create_app(hub: Hub, token: str) -> Starlette:
     auth = _Auth(token)
     terminals = TerminalPool()
+    office_pdfs = OfficePdfCache()
     new_file_mode = 0o666 & ~_umask()
 
     def signed_in(request: Request, target: str = "/") -> Response:
@@ -212,6 +219,74 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return PlainTextResponse(str(exc), status_code=400)
         return Response(data, media_type="application/octet-stream", headers=headers)
 
+    async def preview_file(request: Request) -> Response:
+        """供浏览器查看器读取工作区内的单个文件。
+
+        媒体与 PDF 内联返回（FileResponse 原生支持 Range 拖动进度）；SVG 与 HTML 强制
+        ``sandbox`` CSP 避免同源脚本执行；其余格式按附件发送，防止浏览器误执行。
+        """
+        if not auth.allowed(request):
+            return PlainTextResponse("未登录", status_code=401)
+        try:
+            view = view_for(request)
+            plan = await asyncio.to_thread(
+                downloads.plan, view.root, request.query_params.get("path", "")
+            )
+            if plan.folder:
+                raise HubError("目录不能内联预览")
+            media_type, inline, csp = inline_response_meta(plan.path)
+            kind = "inline" if inline else "attachment"
+            headers = {
+                "content-disposition": f"{kind}; filename*=utf-8''{quote(plan.name, safe='')}",
+            }
+            if csp is not None:
+                headers["content-security-policy"] = csp
+            workspace = workspace_for(view.root)
+            if workspace is None:
+                return FileResponse(
+                    plan.path,
+                    media_type=media_type,
+                    headers=headers,
+                )
+            data = await asyncio.to_thread(workspace.read_bytes, plan.path, plan.size)
+        except _USER_ERRORS as exc:
+            return PlainTextResponse(str(exc), status_code=400)
+        return Response(data, media_type=media_type, headers=headers)
+
+    async def office_pdf(request: Request) -> Response:
+        """用本机 LibreOffice 把 Office 文档转为 PDF 后内联返回（带缓存）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            view = view_for(request)
+            if workspace_for(view.root) is not None:
+                return JSONResponse(
+                    {"error": "远程工作区暂不支持服务端 LibreOffice 转换，请下载后查看"},
+                    status_code=501,
+                )
+            if not office_pdfs.available():
+                return JSONResponse(
+                    {"error": "本机未安装 LibreOffice，无法服务端转换"},
+                    status_code=501,
+                )
+            plan = await asyncio.to_thread(
+                downloads.plan, view.root, request.query_params.get("path", "")
+            )
+            if plan.folder:
+                raise HubError("目录不能转换为 PDF")
+            stat = await asyncio.to_thread(plan.path.stat)
+            pdf_path = await office_pdfs.convert(plan.path, stat.st_mtime_ns, stat.st_size)
+            pdf_name = f"{plan.path.stem}.pdf"
+            headers = {
+                "content-disposition": f"inline; filename*=utf-8''{quote(pdf_name, safe='')}",
+                "content-security-policy": "frame-ancestors 'self'; object-src 'self'",
+            }
+            return FileResponse(pdf_path, media_type="application/pdf", headers=headers)
+        except PreviewError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def upload(request: Request) -> Response:
         """请求体就是文件内容；先写临时文件再改名，中途断开不会留下半个文件。"""
         if not auth.allowed(request) or not _same_origin(request):
@@ -268,19 +343,36 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def audit_multi_data(request: Request) -> Response:
-        """返回跨会话统计与 RSI 趋势 JSON（供 Web 端审计面板使用）。"""
+        """返回脱敏后的跨会话统计与 RSI 趋势 JSON（供 Web 端审计面板使用）。"""
         if not auth.allowed(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
-            from xsgent.app.audit import build_multi_session_audit, parse_since_days
+            from xsgent.app.audit import (
+                build_multi_session_audit,
+                parse_since_days,
+                redact_audit_payload,
+            )
 
             since = request.query_params.get("since", "14d")
             days = None if since == "all" else parse_since_days(since)
-            multi = await asyncio.to_thread(
-                build_multi_session_audit,
-                hub.store,
-                since_days=days,
-            )
+            profile = request.query_params.get("redact", "standard")
+            if profile not in ("standard", "strict"):
+                profile = "standard"
+            include_benign = request.query_params.get("include_benign") in ("1", "true")
+
+            def _build() -> dict[str, Any]:
+                raw = build_multi_session_audit(
+                    hub.store,
+                    since_days=days,
+                    include_benign_cmds=include_benign,
+                )
+                cleaned, _ = redact_audit_payload(
+                    raw,
+                    profile=profile,  # type: ignore[arg-type]
+                )
+                return cleaned
+
+            multi = await asyncio.to_thread(_build)
             return JSONResponse(multi)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -441,6 +533,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         try:
             yield
         finally:
+            office_pdfs.close()
             await terminals.aclose()
             await hub.aclose()
 
@@ -449,6 +542,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/", index),
             Route("/login", login, methods=["POST"]),
             Route("/api/download", download),
+            Route("/api/file", preview_file),
+            Route("/api/office-pdf", office_pdf),
             Route("/api/upload", upload, methods=["POST"]),
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),

@@ -37,47 +37,172 @@ const svgEl = (tag, attrs = {}) => {
   return n;
 };
 
-function makeBarRow(label, valueText, ratio, color) {
+function makeBarRow(label, valueText, ratio, color, valClass = "") {
+  const pct = ratio > 0 ? Math.max(2, Math.min(100, ratio * 100)) : 0;
   return h(
     "div.audit-bar-row",
     {},
     h("span.audit-bar-label", { title: label }, label),
-    h("div.audit-bar-track", {}, h("div", { style: `width:${Math.max(0, Math.min(100, ratio * 100))}%;background:${color}` })),
-    h("span.audit-bar-val", { style: "width:auto;min-width:58px" }, valueText)
+    h("div.audit-bar-track", {}, h("div", { style: `width:${pct}%;background:${color}` })),
+    h("span.audit-bar-val" + (valClass ? `.${valClass}` : ""), {}, valueText)
   );
+}
+
+function makeToolLabel(name) {
+  if (name.startsWith("mcp__")) {
+    const rest = name.slice(5);
+    const sep = rest.indexOf("__");
+    if (sep > 0) {
+      const server = rest.slice(0, sep);
+      const tool = rest.slice(sep + 2);
+      return h(
+        "span.audit-tool-name",
+        { title: name },
+        h("span.audit-tool-ns", {}, server),
+        h("span.audit-tool-sep", {}, "/"),
+        h("span.audit-tool-short", {}, tool)
+      );
+    }
+  }
+  return h("span.audit-tool-name", { title: name }, name);
+}
+
+function makeBehaviorStats(r) {
+  const items = [
+    ["请求子代理", r.subagent_calls ?? 0],
+    ["同批多子代理", r.parallel_subagent_requests ?? 0],
+    ["并行批次", r.parallel_batches ?? 0],
+  ];
+  return h(
+    "div.audit-beh-stats",
+    {},
+    ...items.map(([k, v]) =>
+      h("div.audit-beh-stat", {}, h("span.dim", {}, k), h("strong", {}, String(v)))
+    )
+  );
+}
+
+function makeBehaviorToolList(toolsCounts, limit = 8) {
+  const entries = Object.entries(toolsCounts || {}).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return null;
+  const total = entries.reduce((sum, [, v]) => sum + v, 0) || 1;
+  const maxVal = entries[0][1] || 1;
+  const wrap = h("div.audit-beh-block");
+  wrap.append(h("div.audit-subhead", {}, `工具分布（${entries.length} 种 · ${total} 次）`));
+  const list = h("div.audit-tool-list");
+  const addRows = (slice) =>
+    slice.forEach(([name, count]) => {
+      const barPct = count > 0 ? Math.max(2, (count / maxVal) * 100) : 0;
+      const share = `${((100 * count) / total).toFixed(count / total >= 0.1 ? 0 : 1)}%`;
+      list.append(
+        h(
+          "div.audit-tool-row",
+          {},
+          makeToolLabel(name),
+          h("div.audit-tool-track", {}, h("div", { style: `width:${barPct}%` })),
+          h(
+            "span.audit-tool-val",
+            {},
+            String(count),
+            h("span.audit-tool-pct", {}, share)
+          )
+        )
+      );
+    });
+  addRows(entries.slice(0, limit));
+  wrap.append(list);
+  if (entries.length > limit) {
+    const more = h(
+      "button.audit-more",
+      { type: "button", onclick: () => { addRows(entries.slice(limit)); more.remove(); } },
+      `展开全部 ${entries.length} 种工具`
+    );
+    wrap.append(more);
+  }
+  return wrap;
+}
+
+function makeBehaviorCommandTable(commandsCounts, parallelCommands, limit = 8) {
+  const commands = Object.entries(commandsCounts || {}).sort((a, b) => b[1] - a[1]);
+  if (!commands.length) return null;
+  const total = commands.reduce((sum, [, v]) => sum + v, 0);
+  const parMap = parallelCommands || {};
+  const wrap = h("div.audit-beh-block");
+  wrap.append(h("div.audit-subhead", {}, `命令前缀（${commands.length} 种 · ${total} 次）`));
+  const table = h(
+    "table.audit-table.audit-cmd-table",
+    {},
+    h(
+      "thead",
+      {},
+      h(
+        "tr",
+        {},
+        h("th", {}, "命令前缀"),
+        h("th.num", {}, "执行"),
+        h("th.num", { title: "在并行批次内执行的次数" }, "并行批次")
+      )
+    )
+  );
+  const body = h("tbody");
+  const addRows = (entries) =>
+    entries.forEach(([name, count]) => {
+      const par = parMap[name] ?? 0;
+      body.append(
+        h(
+          "tr",
+          {},
+          h("td", {}, h("code", { title: name }, name)),
+          h("td.num", {}, String(count)),
+          h("td.num" + (par === 0 ? ".zero" : ""), {}, String(par))
+        )
+      );
+    });
+  addRows(commands.slice(0, limit));
+  table.append(body);
+  wrap.append(h("div.audit-table-wrap", {}, table));
+  if (commands.length > limit) {
+    const more = h(
+      "button.audit-more",
+      { type: "button", onclick: () => { addRows(commands.slice(limit)); more.remove(); } },
+      `展开全部 ${commands.length} 种命令`
+    );
+    wrap.append(more);
+  }
+  return wrap;
 }
 
 function appendBehavior(root, models) {
   const rows = Object.entries(models || {}).sort((a, b) => b[1].tool_requests - a[1].tool_requests);
   if (!rows.length) return;
-  const section = h("section.audit-card", {}, h("h4", {}, "模型行为对比"),
-    h("div.dim", {}, "比例按发起工具调用的请求计算。含子代理，命令按执行模型和首个命令前缀统计。"));
-  const ranked = (counts) => Object.entries(counts).sort((a, b) => b[1] - a[1]);
+  const section = h(
+    "section.audit-card",
+    {},
+    h("h4", {}, "模型行为对比"),
+    h("div.dim.audit-meta", {}, "比例按发起工具调用的请求计算 · 含子代理 · 按首个有效命令前缀统计")
+  );
   for (const [model, r] of rows) {
-    const n = r.tool_requests;
-    const rate = (count) => n ? `${count}/${n} · ${(100 * count / n).toFixed(1)}%` : "—";
-    section.append(h("h4", {}, model),
-      h("div.dim", {}, `决策 ${r.requests} 次（子代理 ${r.child_requests}） · 工具请求 ${n} 次`),
-      makeBarRow("发起委派", rate(r.subagent_requests), r.subagent_requests / (n || 1), "var(--blue)"),
-      makeBarRow("单次多工具", rate(r.multi_requests), r.multi_requests / (n || 1), "var(--blue)"),
-      makeBarRow("并行调度", rate(r.parallel_requests), r.parallel_requests / (n || 1), "var(--green)"),
-      h("div.dim", {}, `请求子代理 ${r.subagent_calls} 次 · 同批多个子代理 ${r.parallel_subagent_requests} 次 · 并行 ${r.parallel_batches} 批`));
-    const tools = ranked(r.tools);
-    if (tools.length) section.append(h("div", {}, tools.slice(0, 8).map(([k, v]) => `${k} ×${v}`).join(" · ")));
-    const commands = ranked(r.commands);
-    if (!commands.length) continue;
-    const table = h("table.audit-table", {}, h("thead", {}, h("tr", {},
-      ...["命令前缀", "执行", "并行批次内"].map(t => h("th", {}, t)))));
-    const body = h("tbody");
-    const addRows = entries => entries.forEach(([name, count]) => body.append(h("tr", {},
-      h("td", {}, h("code", {}, name)), h("td", {}, String(count)), h("td", {}, String(r.parallel_commands[name] ?? 0)))));
-    addRows(commands.slice(0, 8));
-    table.append(body);
-    section.append(table);
-    if (commands.length > 8) {
-      const more = h("button", { type: "button", onclick: () => { addRows(commands.slice(8)); more.remove(); } }, `展开全部 ${commands.length} 种命令`);
-      section.append(more);
-    }
+    const n = r.tool_requests || 0;
+    const rate = (count) => (n ? `${count}/${n} · ${((100 * count) / n).toFixed(1)}%` : "—");
+    const block = h(
+      "div.audit-beh-model",
+      {},
+      h(
+        "div.audit-beh-head",
+        {},
+        h("code.audit-beh-name", { title: model }, model),
+        h("span.dim.audit-beh-meta", {}, `决策 ${r.requests} · 子代理 ${r.child_requests} · 工具请求 ${n}`)
+      ),
+      makeBarRow("发起委派", rate(r.subagent_requests), r.subagent_requests / (n || 1), "var(--blue)", "wide"),
+      makeBarRow("单次多工具", rate(r.multi_requests), r.multi_requests / (n || 1), "var(--blue)", "wide"),
+      makeBarRow("并行调度", rate(r.parallel_requests), r.parallel_requests / (n || 1), "var(--green)", "wide"),
+      makeBehaviorStats(r)
+    );
+    const toolList = makeBehaviorToolList(r.tools, 8);
+    if (toolList) block.append(toolList);
+    const cmdTable = makeBehaviorCommandTable(r.commands, r.parallel_commands, 8);
+    if (cmdTable) block.append(cmdTable);
+    section.append(block);
   }
   root.append(section);
 }
@@ -347,42 +472,270 @@ function renderSingle(audit, state) {
   return root;
 }
 
-function renderMulti(multi) {
+function renderModelDetail(name, d) {
   const root = h("div.audit-body");
+  const hit = d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—";
+  const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "未定价";
+  const p = d.price;
+  const rates = p
+    ? `单价（${p.currency} / 百万 Token）：${[p.input_per_million, p.cached_input_per_million ?? p.input_per_million, p.output_per_million].map((n) => +n.toPrecision(10)).join(" / ")}`
+    : "单价：未定价";
+
+  root.append(h("div.dim.audit-meta", {}, `${name} · ${rates}`));
+  const kpis = [
+    ["会话数", String(d.sessions ?? 0)],
+    ["请求 / 失败", `${d.calls ?? 0} / ${d.errors ?? 0}`],
+    ["工具调用", String(d.tool_calls ?? 0)],
+    ["均耗时", fmtMs(d.avg_duration_ms)],
+    ["合计 Token", (d.total_tokens || 0).toLocaleString()],
+    ["缓存命中", hit],
+    ["估算费用", c],
+  ];
   root.append(
-    h("div.dim.audit-meta", {}, `扫描会话：${multi.scope.session_count} · 时间窗口：${multi.scope.since_days ? `近 ${multi.scope.since_days} 天` : "全部"}`)
+    h(
+      "div.audit-kpis",
+      {},
+      ...kpis.map(([k, v]) => h("div.audit-card.audit-kpi", {}, h("div.dim.audit-kpi-label", {}, k), h("div.audit-kpi-val", {}, v)))
+    )
   );
-  appendBehavior(root, multi.model_behavior);
-  appendModels(root, multi.by_model);
-  const t1 = h("section.audit-card", {}, h("h4", {}, "每日趋势"));
-  if ((multi.trend || []).length) {
-    t1.append(
+
+  const beh = d.behavior;
+  if (beh) {
+    const n = beh.tool_requests || 0;
+    const rate = (count) => (n ? `${count}/${n} · ${((100 * count) / n).toFixed(1)}%` : "—");
+    root.append(
       h(
-        "table.audit-table",
+        "section.audit-card",
         {},
-        h("thead", {}, h("tr", {}, h("th", {}, "日期"), h("th", {}, "会话"), h("th", {}, "均主动"), h("th", {}, "失败率"), h("th", {}, "缓存"), h("th", {}, "发现"))),
+        h("h4", {}, "行为调度"),
+        h("div.dim.audit-meta", {}, `决策 ${beh.requests} 次（子代理 ${beh.child_requests}） · 工具请求 ${n} 次`),
+        makeBarRow("发起委派", rate(beh.subagent_requests), beh.subagent_requests / (n || 1), "var(--blue)", "wide"),
+        makeBarRow("单次多工具", rate(beh.multi_requests), beh.multi_requests / (n || 1), "var(--blue)", "wide"),
+        makeBarRow("并行调度", rate(beh.parallel_requests), beh.parallel_requests / (n || 1), "var(--green)", "wide"),
+        makeBehaviorStats(beh)
+      )
+    );
+    const toolList = makeBehaviorToolList(beh.tools, 8);
+    if (toolList) root.append(h("section.audit-card", {}, h("h4", {}, "常用工具"), toolList));
+    const cmdTable = makeBehaviorCommandTable(beh.commands, beh.parallel_commands, 8);
+    if (cmdTable) root.append(h("section.audit-card", {}, h("h4", {}, "命令前缀分布"), cmdTable));
+  }
+
+  const rc = Object.entries(d.top_reason_codes || {});
+  if (rc.length) {
+    const rCard = h("section.audit-card", {}, h("h4", {}, "该模型关联的失败原因码"));
+    const maxC = rc[0][1];
+    for (const [k, v] of rc.slice(0, 10)) rCard.append(makeBarRow(k, `${v} 次`, v / maxC, "var(--red)"));
+    root.append(rCard);
+  }
+
+  if ((d.trend || []).length) {
+    root.append(
+      h(
+        "section.audit-card",
+        {},
+        h("h4", {}, "每日调用趋势"),
         h(
-          "tbody",
+          "div.audit-table-wrap",
           {},
-          ...multi.trend.slice(-14).map((r) =>
+          h(
+            "table.audit-table",
+            {},
+            h("thead", {}, h("tr", {}, h("th", {}, "日期"), h("th", {}, "请求"), h("th", {}, "失败"), h("th", {}, "Token"), h("th", {}, "缓存"), h("th", {}, "均耗时"))),
             h(
-              "tr",
+              "tbody",
               {},
-              h("td", {}, r.day),
-              h("td", {}, String(r.sessions)),
-              h("td", {}, fmtMs(r.avg_active_ms)),
-              h("td", {}, `${Math.round(r.cmd_fail_rate * 100)}%`),
-              h("td", {}, r.cache_hit_rate != null ? `${Math.round(r.cache_hit_rate * 100)}%` : "—"),
-              h("td", {}, String(r.findings_count))
+              ...d.trend.slice(-14).map((r) =>
+                h(
+                  "tr",
+                  {},
+                  h("td", {}, r.day),
+                  h("td", {}, String(r.calls)),
+                  h("td", {}, String(r.errors)),
+                  h("td", {}, (r.tokens_total || 0).toLocaleString()),
+                  h("td", {}, r.cache_hit_rate != null ? `${Math.round(r.cache_hit_rate * 100)}%` : "—"),
+                  h("td", {}, fmtMs(r.avg_duration_ms))
+                )
+              )
             )
           )
         )
       )
     );
-  } else {
-    t1.append(h("div.dim", {}, "窗口内暂无会话。"));
   }
-  root.append(t1);
+  return root;
+}
+
+function makeExpandableTable(title, headers, rows, mapRow, emptyText, initialCount = 8) {
+  const card = h("section.audit-card", {}, h("h4", {}, title));
+  if (!rows.length) {
+    card.append(h("div.dim", {}, emptyText));
+    return card;
+  }
+  const body = h("tbody");
+  const add = (slice) => slice.forEach((r) => body.append(mapRow(r)));
+  add(rows.slice(0, initialCount));
+  card.append(
+    h(
+      "div.audit-table-wrap",
+      {},
+      h("table.audit-table", {}, h("thead", {}, h("tr", {}, ...headers.map((t) => h("th", {}, t)))), body)
+    )
+  );
+  if (rows.length > initialCount) {
+    const more = h(
+      "button.audit-more",
+      { type: "button", onclick: () => { add(rows.slice(initialCount)); more.remove(); } },
+      `展开全部 ${rows.length} 条`
+    );
+    card.append(more);
+  }
+  return card;
+}
+
+function renderMulti(multi, state) {
+  const root = h("div.audit-body");
+  const details = multi.model_details || {};
+  const modelNames = Object.keys(details);
+  const view = state.multiView && (state.multiView === "overall" || details[state.multiView])
+    ? state.multiView
+    : "overall";
+  state.multiView = view;
+
+  // 二级视角切换：先「总体」，再按模型下钻
+  if (modelNames.length) {
+    const tabs = h(
+      "div.audit-tabs",
+      {},
+      h(
+        "button.audit-tab" + (view === "overall" ? ".active" : ""),
+        { type: "button", onclick: () => { state.multiView = "overall"; state.rerender(); } },
+        "总体"
+      ),
+      ...modelNames.map((m) =>
+        h(
+          "button.audit-tab" + (view === m ? ".active" : ""),
+          { type: "button", title: m, onclick: () => { state.multiView = m; state.rerender(); } },
+          m
+        )
+      )
+    );
+    root.append(tabs);
+  }
+
+  if (view !== "overall" && details[view]) {
+    root.append(renderModelDetail(view, details[view]));
+    return root;
+  }
+
+  const O = multi.overall || {};
+  const sw = multi.skill_window || {};
+  const metaParts = [
+    `扫描会话：${multi.scope.session_count}` + (O.full_sessions != null ? `（full ${O.full_sessions} / legacy ${O.legacy_sessions}）` : ""),
+    `窗口：${multi.scope.since_days ? `近 ${multi.scope.since_days} 天` : "全部"}`,
+  ];
+  if (sw.required_sessions) metaParts.push(`Skill 窗口：${sw.valid_sessions || 0}/${sw.required_sessions}`);
+  root.append(h("div.dim.audit-meta", {}, metaParts.join(" · ")));
+
+  const costs = Object.entries(O.costs_by_currency || {}).map(([c, v]) => `${c} ${Number(v).toFixed(4)}`).join(", ") || "—";
+  const kpis = [
+    ["均主动耗时", fmtMs(O.avg_active_ms)],
+    ["合计 Token", (O.tokens_total || 0).toLocaleString()],
+    ["缓存命中", O.cache_hit_rate != null ? `${Math.round(O.cache_hit_rate * 100)}%` : "—"],
+    ["命令失败率", O.cmd_fail_rate != null ? `${Math.round(O.cmd_fail_rate * 100)}%` : "—"],
+    ["估算总费用", costs],
+    ["平均健康分", O.health_score_avg != null ? `${O.health_score_avg}/100` : "—"],
+    ["审核发现", `${O.findings_total ?? 0} 条`],
+    ["模型数", String(O.models_count ?? modelNames.length)],
+  ];
+  root.append(
+    h(
+      "div.audit-kpis",
+      {},
+      ...kpis.map(([k, v]) => h("div.audit-card.audit-kpi", {}, h("div.dim.audit-kpi-label", {}, k), h("div.audit-kpi-val", {}, v)))
+    )
+  );
+
+  // 模型横向对比（每模型一行，点击行下钻）
+  if (modelNames.length) {
+    root.append(
+      makeExpandableTable(
+        "模型横向对比（点击查看该模型详情）",
+        ["模型", "请求", "Token", "缓存", "委派", "并行", "费用"],
+        modelNames.map((name) => [name, details[name]]),
+        ([name, d]) => {
+          const beh = d.behavior || {};
+          const tr = beh.tool_requests || 0;
+          const del = tr ? `${Math.round((100 * (beh.subagent_requests || 0)) / tr)}%` : "—";
+          const par = tr ? `${Math.round((100 * (beh.parallel_requests || 0)) / tr)}%` : "—";
+          const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "—";
+          return h(
+            "tr.audit-row-click",
+            { onclick: () => { state.multiView = name; state.rerender(); } },
+            h("td", {}, h("code", {}, name)),
+            h("td", {}, String(d.calls ?? 0)),
+            h("td", {}, (d.total_tokens || 0).toLocaleString()),
+            h("td", {}, d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—"),
+            h("td", {}, del),
+            h("td", {}, par),
+            h("td", {}, c)
+          );
+        },
+        "暂无模型记录。",
+        12
+      )
+    );
+  }
+
+  // 每日趋势
+  root.append(
+    makeExpandableTable(
+      "每日趋势",
+      ["日期", "会话", "均主动", "失败率", "缓存", "发现"],
+      (multi.trend || []).slice(-14),
+      (r) =>
+        h(
+          "tr",
+          {},
+          h("td", {}, r.day),
+          h("td", {}, String(r.sessions)),
+          h("td", {}, fmtMs(r.avg_active_ms)),
+          h("td", {}, `${Math.round(r.cmd_fail_rate * 100)}%`),
+          h("td", {}, r.cache_hit_rate != null ? `${Math.round(r.cache_hit_rate * 100)}%` : "—"),
+          h("td", {}, String(r.findings_count))
+        ),
+      "窗口内暂无会话。",
+      14
+    )
+  );
+
+  // RSI 失败登记表
+  const rsiItems = multi.failure_registry || [];
+  const rsiCard = h("section.audit-card", {}, h("h4", {}, `RSI 失败登记表（${rsiItems.length}）`));
+  if (rsiItems.length) {
+    const addRsi = (slice) =>
+      slice.forEach((item) =>
+        rsiCard.append(
+          h(
+            "div.audit-finding",
+            {},
+            h("span.audit-badge." + item.severity, {}, String(item.priority_score)),
+            h("code", {}, item.label || item.rule_id),
+            h("span.dim", {}, ` (${item.rsi_class} · ${item.affected_sessions}会话/${item.occurrences}次 · ${item.review_status || "unreviewed"}) `),
+            item.summary,
+            h("div.dim.audit-fix", {}, `建议：${item.suggested_fix}`)
+          )
+        )
+      );
+    addRsi(rsiItems.slice(0, 8));
+    if (rsiItems.length > 8) {
+      const more = h("button.audit-more", { type: "button", onclick: () => { addRsi(rsiItems.slice(8)); more.remove(); } }, `展开全部 ${rsiItems.length} 项`);
+      rsiCard.append(more);
+    }
+  } else {
+    rsiCard.append(h("div.dim", {}, "暂未发现可聚类的问题。"));
+  }
+  root.append(rsiCard);
 
   const t2 = h("section.audit-card", {}, h("h4", {}, "高频失败原因码"));
   const rc = Object.entries(multi.top_reason_codes || {});
@@ -404,6 +757,26 @@ function renderMulti(multi) {
   }
   root.append(t3);
 
+  // Skill 与 MCP 拆分为两张独立卡片
+  root.append(
+    makeExpandableTable(
+      "Skill 使用与暴露税",
+      ["Skill", "暴露会话", "调用", "税 tok"],
+      multi.skills || [],
+      (s) => h("tr", {}, h("td", {}, h("code", {}, s.name)), h("td", {}, String(s.exposed_sessions)), h("td", {}, String(s.calls)), h("td", {}, String(s.tax_tokens))),
+      "暂无 Skill 记录。"
+    )
+  );
+  root.append(
+    makeExpandableTable(
+      "MCP 使用与暴露税",
+      ["MCP", "暴露会话", "调用", "错", "税 tok"],
+      multi.mcp || [],
+      (m) => h("tr", {}, h("td", {}, h("code", {}, m.name)), h("td", {}, String(m.exposed_sessions)), h("td", {}, String(m.calls)), h("td", {}, String(m.errors ?? 0)), h("td", {}, String(m.tax_tokens))),
+      "暂无 MCP 记录。"
+    )
+  );
+
   return root;
 }
 
@@ -413,6 +786,7 @@ export function createAuditPanel(getSessionId) {
   const content = h("div.audit-scroll");
   const st = {
     mode: "single",
+    multiView: "overall",
     redact: "standard",
     since: "14d",
     includeApproval: false,
@@ -473,7 +847,7 @@ export function createAuditPanel(getSessionId) {
       else content.replaceChildren(renderSingle(st.singleData, st));
     } else {
       if (!st.multiData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无跨会话数据。"));
-      else content.replaceChildren(renderMulti(st.multiData));
+      else content.replaceChildren(renderMulti(st.multiData, st));
     }
   }
 

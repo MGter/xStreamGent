@@ -5,6 +5,7 @@ import { api, state } from "./api.js";
 import { confirmBox } from "./dialogs.js";
 import { downloadPath, downloadTitle } from "./download.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, h, icon, iconButton, keyLabel, markdown, openMenu, saveFile, store, toast } from "./util.js";
+import { isPreviewablePath } from "./viewer.js";
 
 // 空会话里的起手建议：点一下填进输入框，不直接发送
 const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
@@ -185,7 +186,7 @@ function refCandidate(el) {
   return text;
 }
 
-/** 确认是工作区里的文件或目录：给它配上下载按钮。 */
+/** 确认是工作区里的文件或目录：给它配上下载按钮；可预览文件再配预览按钮。 */
 function markRef(el, info) {
   const title = downloadTitle(info);
   el.dataset.ref = info.path;
@@ -195,8 +196,16 @@ function markRef(el, info) {
     return;
   }
   el.classList.add("file-ref");
-  if (el.tagName === "A") Object.assign(el.dataset, { download: info.path }); // 相对链接本来会跳到不存在的页面：改成下载
-  el.after(h("button.ref-download", { type: "button", title, ariaLabel: title, "data-download": info.path }, icon("download")));
+  const previewable = !info.folder && isPreviewablePath(info.path);
+  if (el.tagName === "A") {
+    Object.assign(el.dataset, previewable ? { preview: info.path } : { download: info.path });
+  }
+  const controls = [];
+  if (previewable) {
+    controls.push(h("button.ref-preview", { type: "button", title: `预览 ${info.path}`, ariaLabel: `预览 ${info.path}`, "data-preview": info.path }, icon("eye")));
+  }
+  controls.push(h("button.ref-download", { type: "button", title, ariaLabel: title, "data-download": info.path }, icon("download")));
+  el.after(...controls);
 }
 
 export class ChatPane {
@@ -225,6 +234,7 @@ export class ChatPane {
     this.historyIndex = null;
     this.draft = "";
     this.flushTimer = 0;
+    this.stagedKey = "";
     this.build();
     this.timer = setInterval(() => this.status?.active && this.drawStatus(), 100);
   }
@@ -237,8 +247,14 @@ export class ChatPane {
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
     this.transcript.addEventListener("scroll", () => { if (this.atBottom()) this.drawJump(0); else this.drawJump(); });
-    // 下载按钮随流式重排反复重建：统一在消息流上接点击
+    // 下载与预览按钮随流式重排反复重建：统一在消息流上接点击
     this.transcript.addEventListener("click", (event) => {
+      const preview = event.target.closest?.("[data-preview]");
+      if (preview) {
+        event.preventDefault();
+        this.hooks.openViewer?.(preview.dataset.preview, this.session);
+        return;
+      }
       const trigger = event.target.closest?.("[data-download]");
       if (!trigger) return;
       event.preventDefault();
@@ -253,18 +269,26 @@ export class ChatPane {
     this.statusGlyphKey = "";
     this.statusRowReady = false;
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
+    this.stagedArea = h("div.staged-area", { hidden: true, ariaLabel: "暂存区" });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
     this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
     this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
     this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
+    this.metrics = h("button.composer-metrics", {
+      type: "button",
+      title: "打开统计可视化面板",
+      onclick: () => this.hooks.openMetrics?.(),
+    });
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
+    this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后保留供补充或发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
+    this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
-    const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit(); } },
+    const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } },
       h("div.composer-box", {}, this.prompt, h("div.composer-bar", {},
         iconButton("slash", "命令", () => this.toggleCommands()), this.model, this.effort, this.permission,
-        h("span.spacer"), h("span.key-hint", {}, TOUCH.matches ? TOUCH_KEY_HINT : DESKTOP_KEY_HINT), this.stop, this.send)));
+        h("span.spacer"), this.metrics, this.stage, this.inject, this.stop, this.send)));
     const body = h("div.transcript-wrap", {}, this.transcript, this.jump);
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, form);
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, this.stagedArea, form);
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
     // 点菜单（含滚动条）和“/”按钮不抢走输入框的焦点
@@ -519,7 +543,9 @@ export class ChatPane {
   drawStatus() {
     const { status, activity } = this;
     activity.hidden = !status?.active;
-    this.hooks.liveRate?.(this, status?.active && !status?.waiting ? Number(status.rate || 0) : 0);
+    const liveRate = status?.active && !status?.waiting ? Number(status.rate || 0) : 0;
+    this.hooks.liveRate?.(this, liveRate);
+    this.drawMetrics(liveRate);
     if (activity.hidden) return;
     const now = performance.now();
     const paused = Boolean(status.waiting || status.paused);
@@ -591,24 +617,118 @@ export class ChatPane {
     this.permission.className = `chip perm ${permission.level}`;
     this.permission.title = `读写权限（${keyLabel(state.keys.permission)} 快速切换）`;
     this.permission.replaceChildren(icon("shield"), h("span", {}, permission.label), icon("chevron"));
+    this.drawMetrics();
+    this.drawStaged();
     this.drawSend();
     this.suggestions.hidden = !suggesting && !items.length;
     this.suggestions.replaceChildren(...(suggesting ? [h("span.dim", {}, "✦ 正在生成下一问建议…")]
       : items.map((text) => h("button", { type: "button", onclick: () => this.suggest(text, items) }, text))));
   }
 
+  /** 输入区右下角的轻量统计胶囊（速率、缓存命中、用量），点击打开右侧统计面板。 */
+  drawMetrics(liveRate = 0) {
+    if (!this.metrics || !this.meta) return;
+    const m = this.meta.metrics ?? {};
+    const rate = liveRate > 0 ? liveRate : Number(m.tokPerSec || 0);
+    const cacheRate = m.cacheRate;
+    const cacheCls = cacheRate === null || cacheRate === undefined ? "" : cacheRate >= 0.7 ? "good" : cacheRate >= 0.4 ? "warn" : "bad";
+    const parts = [];
+    if (rate > 0) parts.push(h("span.rate", {}, `${rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s`));
+    if (cacheRate !== null && cacheRate !== undefined) parts.push(h("span.metric-extra." + cacheCls, {}, `缓存 ${Math.round(cacheRate * 100)}%`));
+    parts.push(h("span.metric-extra", {}, `${this.meta.usage} tok`));
+    this.metrics.replaceChildren(...parts);
+  }
+
+  /** 暂存区：运行中发送的新消息先停在这里，本轮结束后也保留；点 ↑ 直接插入或发送。 */
+  drawStaged() {
+    if (!this.stagedArea) return;
+    const items = this.meta?.staged ?? [];
+    const running = Boolean(this.meta?.running);
+    const archived = Boolean(this.meta?.archived);
+    if (!items.length) {
+      this.stagedKey = "";
+      this.stagedArea.hidden = true;
+      this.stagedArea.replaceChildren();
+      return;
+    }
+    const key = JSON.stringify({ running, archived, items });
+    if (key === this.stagedKey) return;
+    this.stagedKey = key;
+    this.stagedArea.hidden = false;
+    const hint = running ? "等待本轮结束 · 点 ↑ 直接插入" : "本轮已结束 · 可补充后发送";
+    const header = h("div.staged-head", {},
+      icon("inbox"),
+      h("b", {}, "暂存区"),
+      h("span.staged-count", {}, String(items.length)),
+      h("span.dim.staged-hint", {}, hint),
+      h("span.spacer"),
+      items.length > 1 ? h("button.staged-link", { type: "button", title: "按顺序全部放回输入框", onclick: () => this.takeAllStaged() }, "全部放回") : null);
+    const list = h("div.staged-list", {}, ...items.map((item) => {
+      const injectTitle = running ? "直接插入当前回合（下一次模型请求前送达）" : "立即发送为新回合";
+      const injectBtn = h("button.staged-inject", {
+        type: "button",
+        disabled: archived,
+        title: injectTitle,
+        ariaLabel: running ? "直接插入当前回合" : "发送",
+        onclick: () => this.injectStaged(item.id),
+      }, icon("up"));
+      return h("div.staged-item", {},
+        h("div.staged-text", { title: item.text }, item.text),
+        h("div.staged-actions", {},
+          injectBtn,
+          iconButton("edit", "放回输入框编辑或补充", () => this.takeStaged(item.id)),
+          iconButton("close", "移出暂存区", () => this.removeStaged(item.id))));
+    }));
+    this.stagedArea.replaceChildren(header, list);
+  }
+
+  async injectStaged(id) {
+    const result = await attempt(this.call("staged.inject", { id }));
+    if (!result) return;
+    this.toBottom();
+    if (result.mode === "injected") toast("已加入直接插入，下一次模型请求前送达");
+    else if (result.mode === "queued") toast("当前正在执行命令，已排队等待结束后执行");
+  }
+
+  async takeStaged(id) {
+    const result = await attempt(this.call("staged.take", { id }));
+    if (!result?.text) return;
+    this.insertText(result.text);
+  }
+
+  async takeAllStaged() {
+    const result = await attempt(this.call("staged.take_all"));
+    if (!result?.text) return;
+    this.insertText(result.text);
+  }
+
+  removeStaged(id) {
+    return attempt(this.call("staged.remove", { id }));
+  }
+
   // ---- 输入框 --------------------------------------------------------------------
 
-  /** 运行中且没有输入时，发送按钮让位给停止；有输入时两个都在（发送即排队 / 插话）。 */
+  /** 运行中且有输入时给出明确选项：暂存（Enter） / 直接插入（↑ / Ctrl+Enter） / 停止。 */
   drawSend() {
     const running = Boolean(this.meta?.running);
-    const empty = !this.prompt.value.trim();
-    this.stop.hidden = !running;
-    this.send.hidden = running && empty;
+    const value = this.prompt.value.trim();
+    const empty = !value;
+    const isSlash = value.startsWith("/");
     const archived = Boolean(this.meta?.archived);
+    const dual = running && !empty && !isSlash;
+    this.stop.hidden = !running;
+    this.stage.hidden = !dual;
+    this.inject.hidden = !dual;
+    this.send.hidden = running && (empty || dual);
     this.prompt.readOnly = archived;
-    this.prompt.placeholder = archived ? "会话已归档，请先恢复再运行" : "描述任务，或输入 / 使用命令";
+    this.prompt.placeholder = archived
+      ? "会话已归档，请先恢复再运行"
+      : running
+        ? "继续输入：Enter 放入暂存区 · Ctrl+Enter 直接插入当前回合"
+        : "描述任务，或输入 / 使用命令";
     this.send.disabled = archived || empty;
+    this.stage.disabled = archived || empty;
+    this.inject.disabled = archived || empty;
   }
 
   /** 模型、权限菜单：候选与斜杠补全同源，选中即执行对应命令。 */
@@ -742,15 +862,18 @@ export class ChatPane {
     return true;
   }
 
-  async submit() {
+  async submit(mode = "stage") {
     if (this.meta?.archived) return toast("会话已归档，请先恢复再运行");
     const text = this.prompt.value.trim();
     if (!text || !this.session || this.sending) return; // 上一条还没发完：连按回车不重复发送
     const session = this.session;
+    const running = Boolean(this.meta?.running);
+    const isSlash = text.startsWith("/");
+    const effectiveMode = running && !isSlash ? mode : "stage";
     this.sending = true;
     let result;
     try {
-      result = await api.call("input", { session, text });
+      result = await api.call("input", { session, text, mode: effectiveMode });
     } catch (error) {
       return toast(error.message, "error"); // 没发出去：原文留在输入框
     } finally {
@@ -763,8 +886,12 @@ export class ChatPane {
     store("draft:" + session, null);
     if (this.history.at(-1) !== text) this.history.push(text);
     this.historyIndex = null;
-    this.toBottom(); // 自己提问：不管翻到哪里都回到最新
-    if (result.ui) this.hooks.runUi(this, result);
+    if (result?.staged) {
+      toast("已放入暂存区，本轮结束后保留；点 ↑ 可直接插入");
+    } else {
+      this.toBottom(); // 自己提问或直接插入：回到最新
+    }
+    if (result?.ui) this.hooks.runUi(this, result);
   }
 
   interrupt() {
@@ -784,9 +911,10 @@ export class ChatPane {
     } else if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       const { value } = this.prompt;
+      const inject = (event.ctrlKey || event.metaKey) && Boolean(this.meta?.running);
       // 命令还没打完（如 /perm）：先补全成选中的候选，再按一次才执行
       if (this.menu.length && this.cycled === null && !/\s$/.test(value) && !this.menu.some((item) => item.value.trim() === value)) this.accept(this.picked);
-      else this.submit();
+      else this.submit(inject ? "inject" : "stage");
     } else if (event.key === "Tab" && plain) {
       event.preventDefault();
       this.complete();

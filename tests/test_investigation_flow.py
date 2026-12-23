@@ -89,3 +89,60 @@ async def test_shared_facts_and_filtered_wait(tmp_path: Path) -> None:
     finally:
         finish.set()
         await runtime.close()
+
+
+async def test_tool_call_delta_splits_reasoning_and_generation_ms(tmp_path: Path) -> None:
+    from typing import cast
+
+    from xsgent.agent.loop import Agent
+    from xsgent.llm import (
+        LLM,
+        AssistantTurn,
+        ReasoningDelta,
+        TokenUsage,
+        ToolCall,
+        ToolCallDelta,
+        TurnComplete,
+    )
+
+    class StreamLLM:
+        model_name = "test-model"
+
+        async def stream_turn(self, messages: list[Any], tools: list[Any] | None = None) -> Any:
+            if len(messages) == 2:
+                yield ReasoningDelta("thinking")
+                await asyncio.sleep(0.03)
+                yield ToolCallDelta(0)
+                await asyncio.sleep(0.03)
+                yield TurnComplete(
+                    AssistantTurn(
+                        "",
+                        [ToolCall("c1", "glob", '{"pattern": "*"}')],
+                        reasoning="thinking",
+                    ),
+                    TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+                )
+            else:
+                yield TurnComplete(
+                    AssistantTurn("done"),
+                    TokenUsage(prompt_tokens=120, completion_tokens=10, total_tokens=130),
+                )
+
+    from xsgent.agent.approval import ApprovalService
+    from xsgent.agent.session import SessionStore
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    agent = Agent(
+        llm=cast(LLM, StreamLLM()),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(session, []),
+    )
+    await agent.run(session, "check")
+    assert session.path is not None
+    events = [json.loads(line) for line in session.path.read_text("utf-8").splitlines()]
+    llm_events = [e for e in events if e.get("type") == "llm/call"]
+    assert llm_events
+    first = llm_events[0]
+    assert first["reasoning_ms"] >= 15
+    assert first["generation_ms"] >= 15

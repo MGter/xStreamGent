@@ -274,6 +274,9 @@ class Parser:
             call = part.get("functionCall")
             if isinstance(call, dict):
                 self._add_call(call, part.get("thoughtSignature"))
+                marker = self._turn.tool_started(len(self._calls) - 1)
+                if marker is not None:
+                    events.append(marker)
                 continue
             text = part.get("text")
             if isinstance(text, str) and text:

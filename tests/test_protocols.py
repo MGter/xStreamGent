@@ -20,6 +20,7 @@ from xsgent.llm import (
     TextDelta,
     TokenUsage,
     ToolCall,
+    ToolCallDelta,
     TurnComplete,
 )
 from xsgent.protocols import (
@@ -866,6 +867,7 @@ async def test_anthropic_stream_parsing() -> None:
         ReasoningDelta("先想一想"),
         TextDelta("你"),
         TextDelta("好\u2028啊"),
+        ToolCallDelta(index=2),
         TurnComplete(
             AssistantTurn(
                 content="你好\u2028啊",
@@ -1033,7 +1035,10 @@ async def test_anthropic_tool_input_given_whole_in_block_start() -> None:
     server = Server(stream_reply(whole, {"type": "message_stop"}))
     events = await run_turn(server, ANTHROPIC, SIMPLE)
     expected = ToolCall("toolu_1", "read_file", '{"path": "a.txt"}')
-    assert events == [TurnComplete(AssistantTurn(content="", tool_calls=[expected]))]
+    assert events == [
+        ToolCallDelta(index=0),
+        TurnComplete(AssistantTurn(content="", tool_calls=[expected])),
+    ]
 
 
 # ---------------------------------------------------------------- Gemini API
@@ -1125,7 +1130,12 @@ GEMINI_TOOL_STREAM: list[dict[str, Any]] = [
 async def test_gemini_stream_parsing() -> None:
     server = Server(stream_reply(*GEMINI_TOOL_STREAM, chunk=11))
     events = await run_turn(server, GEMINI, SIMPLE)
-    assert events[:-1] == [ReasoningDelta("先想一想"), TextDelta("你"), TextDelta("好")]
+    assert events[:-1] == [
+        ReasoningDelta("先想一想"),
+        TextDelta("你"),
+        TextDelta("好"),
+        ToolCallDelta(index=0),
+    ]
     complete = final_turn(events)
     assert complete.turn.content == "你好"
     assert complete.turn.reasoning == "先想一想"
@@ -1508,6 +1518,7 @@ async def test_responses_stream_parsing() -> None:
         ReasoningDelta("再做"),
         TextDelta("你"),
         TextDelta("好"),
+        ToolCallDelta(index=3),
         TurnComplete(
             AssistantTurn(
                 content="你好",

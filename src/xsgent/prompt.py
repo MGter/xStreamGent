@@ -41,7 +41,8 @@ SYSTEM_PROMPT = (
     "- To modify an existing file, use edit_file with an exact, unique old_string; use "
     "write_file only to create new files or to rewrite a file completely. A file must be read "
     "before it is edited or overwritten.\n"
-    "- Use grep to search file contents and glob to find files by name.\n"
+    "- Use grep to search file contents, glob to find files by name, and list_dir to list "
+    "directories.{shell_guidance}\n"
     "- To locate code by function, class, method, HTML element or CSS rule, prefer outline "
     "(file structure with line ranges), read_symbol (one symbol's full source) and "
     "find_symbol (where a symbol is defined) over grep plus guessing line ranges. They cover "
@@ -55,7 +56,7 @@ SYSTEM_PROMPT = (
     "- Use the project's own build, test and format commands listed in the Environment "
     "section; format with the project's formatter (clang-format, ruff format, prettier …) "
     "instead of hand-adjusting whitespace.\n"
-    "- Independent read-only lookups (read_file, grep, glob, outline, read_symbol, "
+    "- Independent read-only lookups (read_file, grep, glob, list_dir, outline, read_symbol, "
     "calculate{shell_examples}) can be issued "
     "together in one reply; they run concurrently.\n"
     "- Paths passed to file tools are relative to the workspace root unless stated otherwise.\n"
@@ -154,7 +155,21 @@ def build_system_prompt(
         agent_name=agent_name,
         user_name=user_name,
         analysis_tools=analysis,
-        shell_examples=", and read-only shell commands like git diff/status/log, sed, grep"
+        shell_guidance=(
+            " Prefer read_file, grep, glob and list_dir (batched concurrently) over run_command "
+            "with sed/cat/head/tail/grep/find/ls for local files so reads stay deduplicated and "
+            "ignore rules are respected.\n"
+            "- For ad-hoc commands on remote SSH hosts, prefer ssh_exec (reuses ControlMaster "
+            "connections and sets BatchMode/ConnectTimeout automatically) over hand-rolled ssh "
+            "options or askpass wrappers.\n"
+            "- Avoid unbounded searches like `find /` or `grep -r ~`; scope paths and depth. "
+            "When launching background processes over SSH, redirect stdio "
+            "(`</dev/null >/dev/null 2>&1`) so the SSH command returns immediately instead of "
+            "hanging until timeout."
+            if shell
+            else ""
+        ),
+        shell_examples=", and read-only shell commands like git diff/status/log"
         if shell
         else "",
     )

@@ -82,6 +82,20 @@ def prepare_export_audit(
     return cleaned, report
 
 
+def redact_audit_payload(
+    payload: dict[str, Any],
+    *,
+    profile: RedactProfile = "standard",
+    workspace: str | None = None,
+) -> tuple[dict[str, Any], RedactReport]:
+    """对跨会话审计或 RSI 报告执行统一脱敏（默认 standard，Fail-closed）。"""
+    ws = workspace or str((payload.get("scope") or {}).get("cwd") or payload.get("cwd") or "")
+    report = RedactReport(profile=profile)
+    cleaned = redact_obj(payload, profile=profile, workspace=ws, report=report)
+    cleaned["redaction"] = report.to_dict()
+    return cleaned, report
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 

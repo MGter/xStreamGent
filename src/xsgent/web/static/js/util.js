@@ -41,6 +41,13 @@ const ICONS = {
   effort: "M13 2L4.5 13.5H11l-1 8.5 8.5-11.5H12l1-8.5z",
   eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
   eyeOff: "M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.5 6.9A17 17 0 0 0 2 12s4 7 10 7a10 10 0 0 0 4-.8M9.9 9.9a3 3 0 0 0 4.2 4.2",
+  sidebarLeft: "M3 4h18v16H3zM9 4v16",
+  sidebarRight: "M3 4h18v16H3zM15 4v16",
+  overview: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  target: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 12h.01",
+  task: "M9 11l3 3 8-8M4 12a8 8 0 1 0 16 0 8 8 0 0 0-16 0z",
+  server: "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01",
+  inbox: "M4 13h4l2 3h4l2-3h4M4 13l2-8h12l2 8v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z",
 };
 
 export function icon(name) {
@@ -100,13 +107,14 @@ export function openMenu(anchor, items) {
   entries[0]?.focus();
 }
 
-/** 时间戳（秒）→ “刚刚 / 5 分钟前 / 14:20 / 12-20”。 */
+/** 时间戳（秒）→ 紧凑相对时间：“刚刚 / 10m / 3h / 4d / 12-20”。 */
 export function relativeTime(seconds) {
-  const date = new Date(seconds * 1000), passed = Date.now() / 1000 - seconds;
+  const date = new Date(seconds * 1000), passed = Math.max(0, Date.now() / 1000 - seconds);
   if (passed < 60) return "刚刚";
-  if (passed < 3600) return `${Math.floor(passed / 60)} 分钟前`;
+  if (passed < 3600) return `${Math.floor(passed / 60)}m`;
+  if (passed < 86400) return `${Math.floor(passed / 3600)}h`;
+  if (passed < 7 * 86400) return `${Math.floor(passed / 86400)}d`;
   const two = (value) => String(value).padStart(2, "0");
-  if (date.toDateString() === new Date().toDateString()) return `${two(date.getHours())}:${two(date.getMinutes())}`;
   const day = `${two(date.getMonth() + 1)}-${two(date.getDate())}`;
   return date.getFullYear() === new Date().getFullYear() ? day : `${date.getFullYear()}-${day}`;
 }

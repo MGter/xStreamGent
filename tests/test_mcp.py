@@ -534,3 +534,57 @@ async def test_deferred_mcp_uses_original_approval(tmp_path: Path, allow: bool) 
     (server,) = report["mcp"]["servers"]
     assert server["deferred"] and server["schema_tokens"] == 0
     assert server["calls"] == 1
+
+
+async def test_mcp_search_uses_or_scoring_and_compact_schema(tmp_path: Path) -> None:
+    from xsgent.agent.mcp_discovery import SEARCH, discovery_registry
+    from xsgent.agent.tools import Tool, ToolContext
+
+    registry = build_default_registry(tmp_path)
+
+    async def noop(args: dict[str, Any], context: ToolContext) -> str:
+        return "ok"
+
+    specs = [
+        ("mcp__openviking__search", "语义检索上下文"),
+        ("mcp__openviking__read", "读取资源原文"),
+        ("mcp__openviking__find", "向量检索"),
+        ("mcp__openviking__grep", "正则匹配"),
+        ("mcp__openviking__list", "列出目录"),
+        ("mcp__openviking__write", "写入笔记"),
+    ]
+    for name, desc in specs:
+        registry.register(Tool(name, desc, None, noop, source="mcp:openviking"))
+
+    deferred = discovery_registry(registry)
+    # 多词查询不应因 AND 匹配直接归零，应按命中排序返回
+    multi = json.loads(
+        await deferred.execute(
+            SEARCH,
+            json.dumps({"query": "openviking search read remember", "limit": 3}),
+        )
+    )
+    assert multi["total"] == 6
+    names = [item["name"] for item in multi["tools"]]
+    assert names[0] == "mcp__openviking__read" or names[0] == "mcp__openviking__search"
+    assert set(names[:2]) == {"mcp__openviking__search", "mcp__openviking__read"}
+    assert "parameters" not in multi["tools"][0]
+    assert "hint" in multi
+
+    # 精确查询单个工具或显式 include_schema=true 返回完整 parameters
+    single = json.loads(
+        await deferred.execute(
+            SEARCH,
+            json.dumps({"query": "mcp__openviking__search", "limit": 3}),
+        )
+    )
+    assert single["tools"][0]["name"] == "mcp__openviking__search"
+    assert "parameters" in single["tools"][0]
+
+    full = json.loads(
+        await deferred.execute(
+            SEARCH,
+            json.dumps({"query": "openviking", "limit": 2, "include_schema": True}),
+        )
+    )
+    assert all("parameters" in item for item in full["tools"])

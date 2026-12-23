@@ -429,6 +429,9 @@ class Parser:
                 name=str(block.get("name") or ""),
                 initial=block.get("input"),
             )
+            marker = self._turn.tool_started(index)
+            if marker is not None:
+                return [marker]
         elif kind == "text" and isinstance(block.get("text"), str) and block["text"]:
             return [self._turn.text(block["text"])]
         elif kind == "thinking":
@@ -467,6 +470,9 @@ class Parser:
             partial = delta.get("partial_json")
             if tool is not None and isinstance(partial, str):
                 tool.fragments.append(partial)
+                marker = self._turn.tool_started(index)
+                if marker is not None:
+                    return [marker]
         return []
 
     def _add_usage(self, usage: Any) -> None:

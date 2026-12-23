@@ -235,6 +235,14 @@ def cache_key(cleaning: InstructionCleaning, raw: str) -> str:
     return digest.hexdigest()
 
 
+def source_cache_key(raw: str) -> str:
+    """仅按提示词版本与原文计算的缓存键，供切换主模型时跨模型复用。"""
+    digest = hashlib.sha256()
+    digest.update(f"v{CLEAN_PROMPT_VERSION}\0source\0".encode())
+    digest.update(raw.encode("utf-8", "replace"))
+    return f"by-source-{digest.hexdigest()}"
+
+
 def cache_dir() -> Path:
     return xsgent_home() / "cache" / CACHE_DIRNAME
 
@@ -245,6 +253,16 @@ def _read_cache(key: str, directory: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_cache_with_fallback(
+    cleaning: InstructionCleaning, raw: str, directory: Path
+) -> dict[str, Any] | None:
+    """优先查当前模型的精确缓存；未命中时复用同原文同版本的其他模型缓存。"""
+    data = _read_cache(cache_key(cleaning, raw), directory)
+    if data is not None:
+        return data
+    return _read_cache(source_cache_key(raw), directory)
 
 
 def _write_cache(key: str, directory: Path, data: Mapping[str, Any]) -> None:
@@ -281,7 +299,7 @@ def cached_replacements(
     for source in collect_instruction_sources(cwd, home):
         if not needs_cleaning(source, cleaning):
             continue
-        data = _read_cache(cache_key(cleaning, source.raw), folder)
+        data = _read_cache_with_fallback(cleaning, source.raw, folder)
         text = data.get("text") if data else None
         if isinstance(text, str) and text.strip():
             result[source.resolved] = text
@@ -339,7 +357,7 @@ async def ensure_cleaned(
         source_tokens = estimate_tokens(source.raw)
         if key in _FAILED_KEYS:
             continue
-        data = _read_cache(key, folder)
+        data = _read_cache_with_fallback(cleaning, source.raw, folder)
         if data is not None:
             text = data.get("text")
             cleaned_tokens = estimate_tokens(text) if isinstance(text, str) else None
@@ -359,18 +377,17 @@ async def ensure_cleaned(
             on_usage(usage)
         cleaned_tokens = estimate_tokens(text)
         worthwhile = cleaned_tokens < source_tokens * MIN_SAVING_RATIO
-        _write_cache(
-            key,
-            folder,
-            {
-                "version": CLEAN_PROMPT_VERSION,
-                "model": cleaning.model,
-                "path": str(source.resolved),
-                "source_tokens": source_tokens,
-                # 没有明显变短时记 null：下次直接用原文，也不再调模型
-                "text": text if worthwhile else None,
-            },
-        )
+        payload = {
+            "version": CLEAN_PROMPT_VERSION,
+            "model": cleaning.model,
+            "path": str(source.resolved),
+            "source_tokens": source_tokens,
+            # 没有明显变短时记 null：下次直接用原文，也不再调模型
+            "text": text if worthwhile else None,
+        }
+        _write_cache(key, folder, payload)
+        # 同步写入按原文索引的回退缓存：会话中途换模型时直接复用，避免阻塞清洗和前缀突变
+        _write_cache(source_cache_key(source.raw), folder, payload)
         outcomes.append(
             CleanOutcome(source.path, source_tokens, cleaned_tokens if worthwhile else None, False)
         )

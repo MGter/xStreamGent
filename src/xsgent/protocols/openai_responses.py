@@ -191,9 +191,17 @@ class Parser:
                 return [self._turn.reasoning("\n\n")]
         elif kind == "response.output_item.added":
             self._item(data, final=False)
+            item = data.get("item")
+            if isinstance(item, dict) and item.get("type") == "function_call":
+                marker = self._turn.tool_started(as_int(data.get("output_index")))
+                if marker is not None:
+                    return [marker]
         elif kind == "response.function_call_arguments.delta":
             if isinstance(delta, str):
                 self._call(data).fragments.append(delta)
+                marker = self._turn.tool_started(as_int(data.get("output_index")))
+                if marker is not None:
+                    return [marker]
         elif kind == "response.output_item.done":
             self._item(data, final=True)
         elif kind == "response.completed":

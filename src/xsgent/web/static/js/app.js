@@ -1,31 +1,52 @@
-// 入口：连接、面板布局、事件分发、全局快捷键与状态栏。
-// 布局是一棵可自由拆分的树（layout.js）：对话、终端可以开多个，会话列表、目录、Git、子代理各一个。
-// “当前对话面板”是最近操作过的那个：状态栏、目录、Git、子代理、跟随工作区的终端都跟着它走。
+// 入口：反重力 / DSH 风格三栏工作台。
+// 左侧：项目与会话树（可展开/收起、调整宽度、按项目新建会话、底部设置与环境）。
+// 中间：对话主画布（单对话去边框居中阅读；仍支持在中间分屏开多个对话面板）。
+// 右侧：可展开/收起、可最大化的检查器（顶部搜索栏、总览、目录与内联预览、Git、终端、子代理、统计、审计）。
 import { api, callHere, state } from "./api.js";
 import { createAuditPanel } from "./audit.js";
 import { ChatPane } from "./chat.js";
 import { downloadPath } from "./download.js";
-import { addApproval, dropApprovals, helpDialog, pickRemote, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
-import { Layout } from "./layout.js";
-import { fmtRate, metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, gitPanel, hasUnsavedFile, initPanels, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
-import { TerminalPane } from "./terminal.js";
+import { addApproval, dropApprovals, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
+import { bindSplitter, Inspector } from "./inspector.js";
+import { Layout } from "./layout.js";
+import { metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
+import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, newSessionIn, openFile, openFolder, refreshGit, refreshSessions, sessionsPanel, showSubagents } from "./panels.js";
+import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
 const metricsMap = new Map(); // 会话 id → 统计快照
 let activeChat = null;
-let armed = null; // 第一次按键定位面板，第二次才关闭
 let root = null; // 目录面板正在显示的工作区
 let ready = false; // 已经从服务端取到 hello
 
+// 三栏折叠/展开与宽度状态（记住用户偏好）
+const ui = {
+  leftOpen: store("left-open") ?? !narrow.matches,
+  rightOpen: store("right-open") ?? !narrow.matches,
+  rightMax: false,
+  leftWidth: store("left-width") ?? 268,
+  rightWidth: store("right-width") ?? 380,
+};
+
+const leftSidebar = $("#left-sidebar");
+const leftSplitter = $("#left-splitter");
+const centerStage = $("#center-stage");
+const rightSplitter = $("#right-splitter");
+const rightSidebar = $("#right-sidebar");
+const backdrop = $("#shell-backdrop");
+const shell = $("#shell");
+
 const chats = () => layout.ofType("chat").map((pane) => pane.instance);
-const terminals = () => layout.ofType("terminal").map((pane) => pane.instance);
 state.titleOf = (id) => chats().find((chat) => chat.session === id)?.meta?.title ?? "新会话";
 
-// ---- 面板类型 -------------------------------------------------------------------
+// ---- 审计面板 -------------------------------------------------------------------
+
+const auditView = createAuditPanel(() => state.meta?.id ?? activeChat?.session ?? "");
+
+// ---- 中间对话区（保留自由分屏多对话能力） ---------------------------------------
 
 const chatHooks = {
   shared: (chat) => chats().some((other) => other !== chat && other.session === chat.session),
@@ -45,7 +66,8 @@ const chatHooks = {
     activeChat ??= chat;
     if (chat === activeChat) applyActive(Boolean(snapshot));
     if (finished) {
-      refreshGit(); // 回合可能改了文件
+      refreshGit();
+      inspector.refreshGitPreview(true);
       if (auditView.el.isConnected) auditView.refresh();
     }
     layout.save();
@@ -65,40 +87,22 @@ const chatHooks = {
     applyActive(true);
   },
   runUi,
+  openViewer,
+  openMetrics: () => openRightTab("metrics", true),
   remote: (chat, extra) => remoteDialog(null, extra, chat.leaving()),
 };
 
-const auditView = createAuditPanel(() => state.meta?.id ?? activeChat?.session ?? "");
-const sidePanel = (el, onFocus) => () => ({ el, focus: () => { el.focus(); onFocus?.(); } });
 const types = {
   chat: { label: "对话", duplicateHint: "再开一个面板看同一会话（输入、输出同步）", create: (pane) => new ChatPane(pane, chatHooks) },
-  terminal: {
-    label: "终端", duplicateHint: "复制：两处共用同一个 shell",
-    create: (pane) => new TerminalPane(pane, { titled: (terminal) => layout.refreshHead(terminal.pane.id) }),
-  },
-  sessions: { label: "会话", single: true, create: sidePanel(sessionsPanel, refreshSessions) },
-  files: { label: "目录", single: true, create: sidePanel(filesPanel, () => { if (root !== state.meta?.root) loadRoot(); }) },
-  git: { label: "Git", single: true, create: sidePanel(gitPanel, refreshGit) },
-  agents: { label: "子代理", single: true, create: sidePanel(agentsPanel) },
-  audit: { label: "审计", single: true, create: sidePanel(auditView.el, () => auditView.refresh()) },
-  metrics: { label: "统计", single: true, create: sidePanel(metricsPanel, () => refreshMetrics(true)) },
 };
 
-/** 默认布局：用户用“设为默认布局”存过的优先，否则是内置的（宽屏：会话 + 对话；窄屏：只有对话）。 */
-function defaultLayout() {
-  const saved = store("layout-default");
-  if (saved?.root && Array.isArray(saved.panes) && saved.panes.some((pane) => pane.type === "chat")) return saved;
-  const chat = { id: "chat", type: "chat", opts: {} };
-  if (narrow.matches) return { root: { pane: "chat" }, panes: [chat], active: "chat" };
-  return {
-    root: { dir: "row", children: [{ pane: "sessions" }, { pane: "chat" }], sizes: [0.24, 0.76] },
-    panes: [{ id: "sessions", type: "sessions" }, chat],
-    active: "chat",
-  };
+function defaultCenterLayout() {
+  return { root: { pane: "chat" }, panes: [{ id: "chat", type: "chat", opts: {} }], active: "chat" };
 }
 
-const layout = new Layout($("#main"), {
+const layout = new Layout(centerStage, {
   types,
+  key: "layout-center",
   onActivate(pane) {
     if (pane.type === "chat" && pane.instance !== activeChat) {
       activeChat = pane.instance;
@@ -106,90 +110,266 @@ const layout = new Layout($("#main"), {
     }
   },
   onEmpty: () => targetChat(),
-  onChange() {
-    drawTopbar();
-    for (const terminal of terminals()) terminal.sync();
-    if (!filesPanel.isConnected) root = null;
-    if (filesPanel.isConnected && root !== state.meta?.root) loadRoot();
-    if (gitPanel.isConnected) refreshGit();
-    if (metricsPanel.isConnected) refreshMetrics(true);
-  },
+  onChange: () => drawTopbar(),
 });
-layout.solo = narrow.matches;
-narrow.addEventListener("change", () => { layout.solo = narrow.matches; layout.render(); });
 
-/** 新开一个对话面板；session 为空串时打开本目录上次的会话。 */
 function addChat(session = "", options = {}) {
-  // 默认分在当前对话旁边：焦点可能正停在窄窄的会话列表上
   const near = chats().includes(activeChat) ? activeChat.pane.id : layout.active;
   const pane = layout.add("chat", { session }, { near, ...options });
   if (ready) pane.instance.open(session);
   return pane.instance;
 }
 
-/** 当前对话面板；一个都没有时新开一个。 */
 function targetChat() {
   if (activeChat && chats().includes(activeChat)) return activeChat;
   activeChat = chats()[0] ?? null;
   return activeChat ?? addChat(state.meta?.id ?? "");
 }
 
-// ---- 顶栏 -----------------------------------------------------------------------
+// ---- 右侧检查器（内嵌独立 Layout，仅在右侧内部自由上下/左右拖动） --------------
 
-const PANEL_BUTTONS = [["sessions", "sessions"], ["files", "folder"], ["git", "git"], ["agents", "agents"], ["metrics", "metrics"], ["audit", "chart"], ["terminal", "terminal"]];
+const sidePanel = (el, onFocus) => () => ({ el, focus: () => { el.focus(); onFocus?.(); } });
+const rightTypes = {
+  files: { label: "目录", single: true, create: sidePanel(filesPanel, () => { if (root !== state.meta?.root) loadRoot(); }) },
+  git: { label: "Git", single: true, create: sidePanel(gitPanel, refreshGit) },
+  terminal: {
+    label: "终端",
+    duplicateHint: "在右侧再开一个共用 shell",
+    create: (pane) => new TerminalPane(pane, { titled: (t) => inspector.layout.refreshHead(t.pane.id) }),
+  },
+  agents: { label: "子代理", single: true, create: sidePanel(agentsPanel, () => showSubagents(subagents.get(state.meta?.id ?? "") ?? [])) },
+  metrics: { label: "统计", single: true, create: sidePanel(metricsPanel, () => refreshMetrics(true)) },
+  audit: { label: "审计", single: true, create: sidePanel(auditView.el, () => auditView.refresh()) },
+};
+
+const inspector = new Inspector(rightSidebar, {
+  types: rightTypes,
+  getSessions: getSessionRows,
+  getSubagents: () => subagents.get(state.meta?.id ?? "") ?? [],
+  onPanelChange() {
+    if (!filesPanel.isConnected) root = null;
+    if (filesPanel.isConnected && root !== state.meta?.root) loadRoot();
+    if (gitPanel.isConnected) refreshGit();
+    if (metricsPanel.isConnected) refreshMetrics(true);
+    if (auditView.el.isConnected) auditView.refresh();
+    if (agentsPanel.isConnected) showSubagents(subagents.get(state.meta?.id ?? "") ?? []);
+    inspector.syncTerminals();
+    drawTopbar();
+  },
+  onOpenFile(path) {
+    openViewer(path, state.meta?.id ?? "");
+  },
+  onOpenSession(id) {
+    const chat = targetChat();
+    layout.focus(chat.pane.id);
+    if (id !== chat.session) chat.open(id);
+    if (narrow.matches) setRightOpen(false);
+  },
+  onCollapse: () => setRightOpen(false),
+  onToggleMaximize: () => setRightMax(!ui.rightMax),
+});
+
+function openRightTab(tab, focusPanel = false) {
+  if (!ui.rightOpen) setRightOpen(true);
+  if (tab === "overview") inspector.addLauncher();
+  else inspector.openPanel(tab, { focus: focusPanel });
+}
+
+function openViewer(path, session = state.meta?.id ?? "") {
+  if (!path || !session || session !== state.meta?.id) return;
+  if (hasUnsavedFile()) {
+    toast("目录面板有未保存的修改，请先保存或取消", "warning");
+    return;
+  }
+  root = state.meta?.root ?? null;
+  openRightTab("files", false);
+  openFile(path);
+}
+
+// ---- 左侧栏（项目/会话 + 底部设置与环境） --------------------------------------
+
+const footerEnvDot = h("span.env-dot");
+const footerEnvText = h("span.env-text", {}, "正在连接…");
+const footerEnvBtn = h("button.side-footer-env", {
+  type: "button",
+  title: "当前工作区与运行环境",
+  onclick: () => openRightTab("metrics", true),
+}, footerEnvDot, footerEnvText);
+const sideFooter = h("div.side-footer", {},
+  h("button.side-footer-btn", { type: "button", onclick: () => runAction("settings", true) }, icon("settings"), h("span", {}, "设置")),
+  h("button.side-footer-btn", { type: "button", onclick: () => runAction("help", true) }, icon("help"), h("span", {}, "快捷键与命令")),
+  footerEnvBtn);
+
+leftSidebar.replaceChildren(sessionsPanel, sideFooter);
+
+function updateSidebarFooter() {
+  const meta = state.meta;
+  if (!meta) {
+    footerEnvText.textContent = "未打开会话";
+    footerEnvDot.className = "env-dot";
+    return;
+  }
+  const noSandbox = meta.sandbox.includes("不可用");
+  footerEnvDot.className = "env-dot" + (meta.remote ? " remote" : noSandbox ? " warn" : "");
+  const label = meta.remote ? `SSH: ${meta.remote}` : meta.place;
+  footerEnvText.textContent = label;
+  footerEnvBtn.title = `${meta.root}\n沙箱：${noSandbox ? "不可用" : meta.sandbox}\n版本：v${state.hello?.version ?? ""}`;
+}
+
+// ---- 三栏状态同步与拖动调整 -----------------------------------------------------
+
+function applyShellState() {
+  if (narrow.matches && ui.leftOpen && ui.rightOpen) {
+    ui.leftOpen = false;
+  }
+  leftSidebar.style.width = `${ui.leftWidth}px`;
+  rightSidebar.style.width = `${ui.rightWidth}px`;
+  leftSidebar.hidden = !ui.leftOpen;
+  leftSplitter.hidden = !ui.leftOpen;
+  rightSidebar.hidden = !ui.rightOpen;
+  rightSplitter.hidden = !ui.rightOpen || ui.rightMax;
+  const maxActive = ui.rightOpen && ui.rightMax && !narrow.matches;
+  shell.classList.toggle("right-max", maxActive);
+  inspector.setMaximized(maxActive);
+  backdrop.hidden = !(narrow.matches && (ui.leftOpen || ui.rightOpen));
+  if (ui.rightOpen) inspector.syncTerminals();
+  if (ui.rightOpen && filesPanel.isConnected && root !== state.meta?.root) loadRoot();
+  if (ui.rightOpen && gitPanel.isConnected) refreshGit();
+  drawTopbar();
+}
+
+function setLeftOpen(open) {
+  ui.leftOpen = store("left-open", Boolean(open));
+  if (narrow.matches && ui.leftOpen) ui.rightOpen = false;
+  applyShellState();
+}
+
+function setRightOpen(open) {
+  ui.rightOpen = store("right-open", Boolean(open));
+  if (!ui.rightOpen) ui.rightMax = false;
+  if (narrow.matches && ui.rightOpen) ui.leftOpen = false;
+  applyShellState();
+}
+
+function setRightMax(max) {
+  if (max && !ui.rightOpen) ui.rightOpen = true;
+  ui.rightMax = Boolean(max);
+  applyShellState();
+  if (ui.rightOpen) inspector.syncTerminals();
+}
+
+backdrop.addEventListener("click", () => {
+  ui.leftOpen = false;
+  ui.rightOpen = false;
+  applyShellState();
+});
+
+bindSplitter(leftSplitter, leftSidebar, {
+  side: "left",
+  min: 210,
+  max: 480,
+  storageKey: "left-width",
+  onResize: (w) => { ui.leftWidth = w; },
+});
+bindSplitter(rightSplitter, rightSidebar, {
+  side: "right",
+  min: 280,
+  max: Math.max(420, Math.floor(innerWidth * 0.72)),
+  storageKey: "right-width",
+  onResize: (w) => { ui.rightWidth = w; inspector.syncTerminals(); },
+});
+
+narrow.addEventListener("change", () => {
+  if (narrow.matches) {
+    ui.leftOpen = false;
+    ui.rightOpen = false;
+    ui.rightMax = false;
+  } else {
+    ui.leftOpen = store("left-open") ?? true;
+    ui.rightOpen = store("right-open") ?? true;
+  }
+  applyShellState();
+});
+
+// ---- 顶栏（反重力极简风格） -----------------------------------------------------
+
+function projectNameOf(meta) {
+  if (!meta) return "xSgent";
+  const parts = (meta.place || meta.root || "").split("/").filter(Boolean);
+  return parts.pop() || "xSgent";
+}
 
 function drawTopbar() {
   if (!state.hello) return;
+  const meta = state.meta;
   const labelled = (id, text) => (state.keys[id] ? `${text}（${keyLabel(state.keys[id])}）` : text);
-  const toggle = ([type, glyph]) => {
-    const id = `panel.${type}`, active = layout.ofType(type).some((pane) => pane.instance.el.isConnected), { label } = types[type];
-    return h("button.toggle" + (active ? ".active" : ""), {
-      type: "button", "data-hint": id, title: labelled(id, `${label}面板`), ariaLabel: `${label}面板`, ariaPressed: String(active), onclick: () => runAction(id, true),
-    }, icon(glyph), h("span", {}, label));
-  };
   const dark = document.documentElement.dataset.theme === "dark";
-  $("#topbar").replaceChildren(h("span.brand", {}, "xSgent"),
-    h("button.primary", { type: "button", title: "新对话", ariaLabel: "新对话", onclick: () => { const chat = targetChat(); layout.focus(chat.pane.id); chat.newSession(); } }, icon("plus"), h("span", {}, "新对话")),
-    ...PANEL_BUTTONS.map(toggle),
-    h("span.spacer"),
-    iconButton("layout", "分屏与布局", (event) => openMenu(event.currentTarget, [
-      { icon: "chat", label: "分屏：新对话", hint: "旁边再开一个对话面板", onclick: () => addChat(state.meta?.id ?? "").newSession() },
-      { icon: "copy", label: "分屏：当前会话", hint: "两处看同一会话，输入输出同步", onclick: () => { if (state.meta) addChat(state.meta.id); } },
-      { icon: "terminal", label: "分屏：新终端", hint: "独立的 shell", onclick: () => layout.add("terminal", {}) },
-      null,
-      { icon: "check", label: "设为默认布局", hint: "记住现在的面板、方向和大小", onclick: saveDefaultLayout },
-      { icon: "refresh", label: "恢复默认布局", hint: store("layout-default") ? "回到你设的默认布局" : "", onclick: resetLayout },
-      ...(store("layout-default") ? [{ icon: "close", label: "清除自定义默认布局", hint: "之后恢复的是最初的布局", onclick: clearDefaultLayout }] : []),
-    ])),
-    iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "", "theme"),
-    iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true), "", "help"),
-    iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"));
-}
+  const titleText = meta?.title ?? "新会话";
+  const renameCurrent = async () => {
+    if (!meta) return;
+    const name = await promptText("重命名会话", titleText);
+    if (name) await attempt(api.call("session.rename", { session: meta.id, title: name }));
+  };
+  const chat = activeChat;
+  const leftToggle = iconButton(
+    "sidebarLeft",
+    labelled("panel.sessions", ui.leftOpen ? "收起左侧栏" : "展开左侧栏"),
+    () => setLeftOpen(!ui.leftOpen),
+    ui.leftOpen ? "active" : "",
+    "panel.sessions"
+  );
+  const rightToggle = iconButton(
+    "sidebarRight",
+    ui.rightOpen ? "收起右侧栏" : "展开右侧栏",
+    () => setRightOpen(!ui.rightOpen),
+    ui.rightOpen ? "active" : ""
+  );
+  const splitMenu = iconButton("layout", "分屏与布局", (event) => openMenu(event.currentTarget, [
+    { icon: "plus", label: "新会话", onclick: () => { const c = targetChat(); layout.focus(c.pane.id); c.newSession(); } },
+    { icon: "folder", label: "在其他目录新建会话…", onclick: () => newSessionIn() },
+    null,
+    { icon: "chat", label: "中间分屏：新对话", hint: "旁边再开一个对话面板", onclick: () => addChat(state.meta?.id ?? "").newSession() },
+    { icon: "copy", label: "中间分屏：当前会话", hint: "两处看同一会话，输入输出同步", onclick: () => { if (state.meta) addChat(state.meta.id); } },
+    null,
+    { icon: "sidebarLeft", label: ui.leftOpen ? "收起左侧栏" : "展开左侧栏", onclick: () => setLeftOpen(!ui.leftOpen) },
+    { icon: "sidebarRight", label: ui.rightOpen ? "收起右侧栏" : "展开右侧栏", onclick: () => setRightOpen(!ui.rightOpen) },
+    { icon: "terminal", label: "打开右侧终端", onclick: () => openRightTab("terminal", true) },
+  ]), "top-hide-sm");
+  const searchBtn = iconButton("search", "搜索会话或文件", () => {
+    if (ui.rightOpen) {
+      inspector.focusSearch();
+    } else {
+      setLeftOpen(true);
+      focusSessionSearch();
+    }
+  }, "top-hide-sm");
+  const moreChat = iconButton("more", "当前对话操作", (event) => openMenu(event.currentTarget, [
+    { icon: "edit", label: "重命名会话", onclick: renameCurrent },
+    { icon: chat?.hideThinking ? "eye" : "eyeOff", label: chat?.hideThinking ? "显示思考过程" : "折叠思考过程", onclick: () => chat?.setThinkingHidden(!chat.hideThinking) },
+    { icon: "copy", label: "复制会话 ID", hint: meta?.id ?? "", onclick: () => meta && copyText(meta.id) },
+    null,
+    { icon: "refresh", label: "展开/收起工具详情", hint: keyLabel(state.keys.expand ?? "ctrl+o"), onclick: () => runAction("expand", true) },
+  ]));
 
-/** 把现在的面板、方向和大小记为默认；对话面板不绑定具体会话，恢复时沿用当时正在看的那个。 */
-function saveDefaultLayout() {
-  layout.save();
-  const { root, panes, active } = store(layout.key);
-  store("layout-default", { root, active, panes: panes.map((pane) => (pane.type === "chat" ? { ...pane, opts: {} } : pane)) });
-  toast("已把当前布局设为默认，“恢复默认布局”会回到它");
-}
-
-function clearDefaultLayout() {
-  store("layout-default", null);
-  toast("已清除自定义的默认布局，“恢复默认布局”会回到最初的样子");
-}
-
-async function resetLayout() {
-  store(layout.key, null);
-  activeChat = null;
-  layout.restore(defaultLayout());
-  for (const chat of chats()) await chat.open(state.meta?.id ?? "");
+  $("#topbar").replaceChildren(
+    h("div.top-cluster", {}, searchBtn, leftToggle, splitMenu),
+    h("div.breadcrumb", {},
+      h("span.bc-project", { title: meta?.root ?? "" }, projectNameOf(meta)),
+      h("span.bc-sep", {}, "/"),
+      meta?.running ? h("span.bc-dot", { title: "正在运行" }) : null,
+      h("button.bc-title", { type: "button", title: `${titleText}（点击重命名）`, onclick: renameCurrent }, titleText),
+      meta?.remote ? h("span.bc-remote", {}, meta.remote) : null),
+    h("div.top-cluster", {},
+      moreChat,
+      rightToggle,
+      iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "top-hide-sm", "theme"),
+      iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings")));
 }
 
 function setTheme(theme) {
   if (document.documentElement.dataset.theme === theme) return;
   document.documentElement.dataset.theme = store("theme", theme);
-  for (const terminal of terminals()) terminal.setTheme();
+  inspector.setTerminalTheme();
   drawTopbar();
 }
 
@@ -201,12 +381,12 @@ function toggleTheme() {
 
 let opening = false;
 
-function runAction(id, clicked = false) {
+function runAction(id) {
   const dialog = document.querySelector("dialog[open]");
   if (id === "settings" || id === "help") {
     if (dialog?.dataset.action === id) return void dialog.leave();
     if (dialog || opening) return;
-    opening = true; // 设置要先取数据：连点时只开一个
+    opening = true;
     Promise.resolve(id === "help" ? helpDialog() : settingsDialog()).then((box) => { if (box) box.dataset.action = id; }).finally(() => { opening = false; });
     return;
   }
@@ -218,36 +398,36 @@ function runAction(id, clicked = false) {
     return;
   }
   if (id === "theme") return toggleTheme();
-  if (id === "maximize") return layout.toggleMaximize();
   if (id === "permission") return void attempt(callHere("permission.cycle"));
-  const type = id.replace("panel.", "");
-  if (!types[type]) return;
-  const panes = layout.ofType(type);
-  if (!panes.length) {
-    if (type === "chat") addChat(state.meta?.id ?? "");
-    else layout.add(type, {});
-    armed = type;
+  if (id === "maximize") {
+    if (rightSidebar.contains(document.activeElement) || ui.rightMax) setRightMax(!ui.rightMax);
+    else layout.toggleMaximize();
     return;
   }
-  // 同类有多个面板（多个对话 / 终端）：依次切换；已定位在唯一的那个上时再按一次就关掉
-  const at = panes.findIndex((pane) => pane.id === layout.active);
-  if (panes.length === 1 && (clicked ? panes[0].instance.el.isConnected : at >= 0 && armed === type)) {
-    armed = null;
-    // 窄屏一次只显示一个面板：收起就是回到对话
-    if (narrow.matches) return type === "chat" ? undefined : layout.focus(targetChat().pane.id);
-    return layout.remove(panes[0].id);
+  const type = id.replace("panel.", "");
+  if (type === "sessions") {
+    if (!ui.leftOpen) { setLeftOpen(true); focusSessionSearch(); }
+    else if (leftSidebar.contains(document.activeElement)) { setLeftOpen(false); targetChat().focus(); }
+    else focusSessionSearch();
+    return;
   }
-  layout.focus(panes[(at + 1) % panes.length].id);
-  armed = type;
+  if (type === "chat") {
+    if (ui.rightMax) setRightMax(false);
+    const chat = targetChat();
+    layout.focus(chat.pane.id);
+    return;
+  }
+  if (["files", "git", "agents", "metrics", "terminal", "audit"].includes(type)) {
+    if (!ui.rightOpen) setRightOpen(true);
+    inspector.focusOrToggle(type);
+  }
 }
 
-// 捕获阶段处理：Alt+E 等要赶在浏览器菜单之前
 addEventListener("keydown", (event) => {
   if (!state.hello || event.isComposing || event.target.dataset?.recording) return;
   const key = keyName(event);
   const inTerminal = Boolean(event.target.closest?.(".term .screen"));
   const action = Object.keys(state.keys).find((id) => state.keys[id] === key);
-  // Shift+Tab 只在输入框里切换权限，别处仍用于移动焦点
   const allowed = key === "shift+tab" ? event.target.classList?.contains("prompt") : true;
   if (action && allowed && (!inTerminal || worksInTerminal(action, key))) {
     event.preventDefault();
@@ -269,7 +449,6 @@ addEventListener("keydown", (event) => {
   if (target.dataset?.recording || target.closest?.(".term .screen, .menu") || dialog?.classList.contains("approval")) return;
   if (isEditable(target)) {
     if (event.key !== "Escape" || dialog || (target.type === "search" && target.value)) return;
-    armed = null; // 接着按对话的定位键是回到输入框，不是关掉面板
     return target.blur();
   }
   if (event.key === "f") {
@@ -278,82 +457,60 @@ addEventListener("keydown", (event) => {
       letterOf: (el) => { const key = state.keys[el.dataset.hint] ?? ""; return /^alt\+[a-z]$/.test(key) ? key[4] : null; },
       activate: (el) => {
         const { hint } = el.dataset;
-        if (hint?.startsWith("panel.") && !isEditable(el)) armed = null, runAction(hint); // 只负责跳过去，不会把已打开的面板关掉
-        else if (el.matches(".screen")) layout.focus(el.closest(".pane").dataset.pane);
-        else return false;
+        if (hint?.startsWith("panel.") && !isEditable(el)) runAction(hint);
+        else if (el.matches(".screen")) {
+          const paneId = el.closest(".pane")?.dataset.pane;
+          if (paneId) inspector.layout.focus(paneId);
+        } else return false;
         return true;
       },
     });
   } else if (dialog) return;
-  else if (event.key === "i") { event.preventDefault(); const chat = targetChat(); layout.focus(chat.pane.id); }
+  else if (event.key === "i") { event.preventDefault(); if (ui.rightMax) setRightMax(false); const chat = targetChat(); layout.focus(chat.pane.id); }
   else if (event.key === "?") { event.preventDefault(); runAction("help"); }
-});
-
-document.addEventListener("pointerdown", (event) => {
-  const frame = event.target.closest?.(".pane");
-  if (frame) armed = layout.panes.get(frame.dataset.pane)?.type ?? armed;
 });
 
 // ---- 当前会话 -------------------------------------------------------------------
 
 function loadRoot() {
-  if (!state.meta || hasUnsavedFile()) return; // 编辑到一半：留着，保存或取消后再跟上
+  if (!state.meta || hasUnsavedFile()) return;
   root = state.meta.root;
   openFolder("");
 }
 
-/** 当前对话面板换了（或它的会话、状态变了）：状态栏与侧边面板跟上。 */
 function applyActive(sessionChanged) {
   const meta = activeChat?.meta ?? null;
   const previous = state.meta;
   state.meta = meta;
+  updateSidebarFooter();
+  drawTopbar();
   if (!meta) {
-    $("#status").replaceChildren();
     showSubagents([]);
     showMetrics(null);
+    inspector.updateCounts();
     return;
   }
   document.title = `${meta.running ? "⟳ " : ""}${meta.title ?? "新会话"} · xSgent`;
-  // 标题、模型、权限各在对话面板自己的标题栏和输入区里；这里只放工作区与运行环境
-  const part = (content, { glyph, className = "", title = "" } = {}) => h("span", { className, title }, glyph ? icon(glyph) : null, content);
-  const noSandbox = meta.sandbox.includes("不可用");
-  const m = meta.metrics ?? {};
-  const cacheRate = m.cacheRate;
-  const cacheCls = cacheRate === null || cacheRate === undefined ? "" : cacheRate >= 0.7 ? "add" : cacheRate >= 0.4 ? "warning" : "error";
-  const metricPills = [
-    h("span", {}, `${meta.usage} tok`),
-    m.tokPerSec ? h("span.primary-text", {}, `⚡ ${fmtRate(m.tokPerSec)}`) : null,
-    cacheRate !== null && cacheRate !== undefined ? h("span." + cacheCls, {}, `缓存 ${Math.round(cacheRate * 100)}%`) : null,
-  ].filter(Boolean);
-  const metricsButton = h("button.status-metrics", {
-    type: "button",
-    title: `打开统计可视化面板（${keyLabel(state.keys["panel.metrics"] ?? "alt+m")}）`,
-    onclick: () => runAction("panel.metrics", true),
-  }, icon("metrics"), ...metricPills);
-  $("#status").replaceChildren(
-    part(meta.place, { glyph: "folder", title: meta.root }),
-    meta.remote ? part(`远程 ${meta.remote}`, { glyph: "terminal", className: "blue" }) : "",
-    part(noSandbox ? "沙箱不可用" : `沙箱 ${meta.sandbox}`, { glyph: "shield", className: noSandbox ? "warning" : "", title: noSandbox ? "受限模式下的命令会被拒绝执行，可在单次调用中申请升权" : "" }),
-    h("span.spacer"),
-    meta.queued ? part(`排队 ${meta.queued}`, { className: "warning" }) : "",
-    metricsButton,
-    part(`v${state.hello.version}`));
-  if (!sessionChanged && previous?.id === meta.id) return;
+  if (!sessionChanged && previous?.id === meta.id) {
+    if (inspector.hasLauncher()) inspector.renderLaunchers();
+    return;
+  }
   if (location.hash.slice(1) !== meta.id) history.replaceState(null, "", `#${meta.id}`);
   showSubagents(subagents.get(meta.id) ?? []);
   showMetrics(metricsMap.get(meta.id) ?? null);
-  if (metricsPanel.isConnected) refreshMetrics(true);
+  inspector.updateCounts();
+  if (ui.rightOpen && metricsPanel.isConnected) refreshMetrics(true);
   if (previous?.root !== meta.root || previous?.remote !== meta.remote) {
     root = null;
     if (filesPanel.isConnected) loadRoot();
   }
   refreshGit();
+  if (ui.rightOpen && inspector.hasLauncher()) inspector.refreshGitPreview(true);
   if (auditView.el.isConnected) auditView.refresh();
-  for (const terminal of terminals()) terminal.sync();
+  inspector.syncTerminals();
   refreshSessions();
 }
 
-/** 需要界面配合的命令：/remote、/ssh、/download、/config、/theme 与 /copy。 */
 async function runUi(chat, request) {
   if (request.ui === "download") return downloadPath(chat.session, request.path);
   if (request.ui === "config") return runAction("settings");
@@ -363,9 +520,9 @@ async function runUi(chat, request) {
   }
   if (request.ui === "copy") return copyText(request.text);
   if (request.ui === "ssh") {
-    const pane = layout.ofType("terminal")[0] ?? layout.add("terminal", {});
-    layout.focus(pane.id);
-    if (request.target) pane.instance.openTarget(request.target === "local" ? "" : request.target);
+    if (!ui.rightOpen) setRightOpen(true);
+    const pane = inspector.openPanel("terminal", { focus: true });
+    if (request.target && pane) pane.instance.openTarget(request.target === "local" ? "" : request.target);
     return;
   }
   const extra = chat.leaving();
@@ -379,16 +536,25 @@ async function runUi(chat, request) {
 initPanels({
   openSession(id) {
     const chat = targetChat();
+    if (ui.rightMax) setRightMax(false);
     layout.focus(chat.pane.id);
     if (id !== chat.session) chat.open(id);
+    if (narrow.matches) setLeftOpen(false);
   },
   newSession(cwd) {
     const chat = targetChat();
+    if (ui.rightMax) setRightMax(false);
     layout.focus(chat.pane.id);
     chat.newSession(cwd);
+    if (narrow.matches) setLeftOpen(false);
   },
-  openBeside: (id) => addChat(id),
+  openBeside: (id) => {
+    if (ui.rightMax) setRightMax(false);
+    addChat(id);
+    if (narrow.matches) setLeftOpen(false);
+  },
   openSessions: () => new Set(chats().map((chat) => chat.session)),
+  sessionsUpdated: () => inspector.updateCounts(),
 });
 
 // ---- 服务端事件 -----------------------------------------------------------------
@@ -396,8 +562,7 @@ initPanels({
 let sessionsTimer = 0;
 const global = {
   sessions: () => {
-    if (!sessionsPanel.isConnected) return;
-    clearTimeout(sessionsTimer); // 状态变化常成批到来：合并成一次刷新
+    clearTimeout(sessionsTimer);
     sessionsTimer = setTimeout(refreshSessions, 250);
   },
   toast: ({ text, level }) => toast(text, level),
@@ -407,7 +572,10 @@ const global = {
   "approval.done": ({ id }) => removeApproval(id),
   subagents: ({ session, rows }) => {
     subagents.set(session, rows);
-    if (session === state.meta?.id) showSubagents(rows);
+    if (session === state.meta?.id) {
+      showSubagents(rows);
+      inspector.updateCounts();
+    }
   },
   metrics: ({ session, metrics }) => {
     metricsMap.set(session, metrics);
@@ -417,7 +585,6 @@ const global = {
 
 api.addEventListener("event", ({ detail }) => {
   if (global[detail.type]) return global[detail.type](detail);
-  // 会话事件：交给所有看着这个会话的对话面板（/clear 换新会话时用 from 找原来的面板）
   const session = detail.from ?? detail.session;
   for (const chat of chats()) if (chat.session === session) chat.handle(detail);
 });
@@ -437,11 +604,12 @@ api.addEventListener("open", async () => {
   state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
   if (!ready) {
-    layout.restore(defaultLayout());
+    layout.restore(defaultCenterLayout());
+    inspector.restore();
+    applyShellState();
     ready = true;
   }
   drawTopbar();
-  // （重新）连上后服务端不记得这个页面看着哪些会话：逐个重新打开，先打开地址里指定的
   const wanted = location.hash.slice(1);
   const list = chats();
   const first = list.find((chat) => chat.pane.id === layout.active) ?? list[0];
@@ -452,7 +620,6 @@ api.addEventListener("open", async () => {
   if (!list.length) drawTopbar();
 });
 
-// 文件拖偏了没落在目录面板上：浏览器默认会离开本页去打开它
 for (const type of ["dragover", "drop"]) addEventListener(type, (event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); });
 addEventListener("beforeunload", (event) => { if (hasUnsavedFile()) event.preventDefault(); });
 
@@ -461,6 +628,5 @@ addEventListener("hashchange", () => {
   if (id && id !== state.meta?.id) targetChat().open(id);
 });
 
-// 没有手动选过主题时跟随系统
 document.documentElement.dataset.theme = store("theme") ?? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
 api.connect();

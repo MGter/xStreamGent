@@ -94,10 +94,13 @@ class Site:
         body: bytes | None = None,
         signed_in: bool = True,
         origin: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         headers = {"cookie": self.cookie} if signed_in else {}
         if origin is not None:
             headers["origin"] = origin
+        if extra_headers is not None:
+            headers.update(extra_headers)
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             connection.request(method, path, body=body, headers=headers)
@@ -360,6 +363,62 @@ async def test_interjection_does_not_split_the_answer(site: Site) -> None:
         renderer.text("|---|")
         answers = [item for item in renderer.items if item.kind == "assistant"]
         assert [item.data["text"] for item in answers] == ["| a |\n|---|"]
+
+
+async def test_staged_messages_and_direct_inject(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行中发送普通消息默认放入暂存区（不自动插话、本轮结束也不自动发送），
+    显式直接插入或点击 ↑ 才插入当前回合；中断不丢弃暂存内容。"""
+    gate = asyncio.Event()
+    seen: list[str] = []
+
+    async def fake_turn(*args: Any, **kwargs: Any) -> None:
+        seen.append(args[1])
+        await gate.wait()
+
+    monkeypatch.setattr(hub_module, "_run_agent_turn", fake_turn)
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="第一轮")
+        # 默认不传 mode 或 mode="stage"：进暂存区，不进 interjections / queue
+        staged = await browser.call("input", session=session, text="暂存一")
+        assert "staged" in staged
+        view = site.hub.views[session]
+        assert len(view.staged) == 1 and not view.interjections and not view.queue
+        badge = view.badge()
+        assert badge is not None and "暂存 1" in badge["text"]
+
+        # 再暂存一条，然后直接插入一条（mode="inject"）
+        await browser.call("input", session=session, text="暂存二", mode="stage")
+        await browser.call("input", session=session, text="立刻插话", mode="inject")
+        assert len(view.staged) == 2
+        assert list(view.interjections) == ["立刻插话"]
+
+        # 放回一条到输入框，再清空/取出剩余，先测本轮结束后暂存保留不自动发送
+        taken = await browser.call("staged.take", session=session, id=view.staged[0].id)
+        assert taken == {"text": "暂存一"}
+        assert [item.text for item in view.staged] == ["暂存二"]
+
+        # 再放回一条测 remove 与中断保留
+        await browser.call("input", session=session, text="要删的")
+        to_delete = view.staged[-1].id
+        await browser.call("staged.remove", session=session, id=to_delete)
+        assert [item.text for item in view.staged] == ["暂存二"]
+
+        # 结束第一轮：未送达的直接插入会按顺序接着执行；暂存二仍留在暂存区等待用户处理
+        await browser.call("interrupt", session=session)
+        meta = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
+        assert meta["meta"]["state"] == "cancelled"
+        assert [item["text"] for item in meta["meta"]["staged"]] == ["暂存二"]
+        assert view.badge() == {"kind": "staged", "text": "暂存 1"}
+
+        # 空闲时点击暂存区的 ↑：直接作为新回合发送
+        gate.set()
+        res = await browser.call("staged.inject", session=session, id=view.staged[0].id)
+        assert res == {"mode": "started"}
+        await browser.finished()
+        assert not view.staged and seen == ["第一轮", "暂存二"]
 
 
 async def test_slash_commands_in_browser(site: Site) -> None:
@@ -1094,3 +1153,73 @@ async def test_metrics_rpc_snapshot_and_live_push(
         assert full["usage"]["uncached"] == 400
         assert len(full["series"]) == 1
         assert any(part["name"].startswith("系统提示词") for part in full["context"]["parts"])
+
+
+async def test_preview_file_route_and_files_read_kinds(site: Site, tmp_path: Path) -> None:
+    """/api/file 校验越界并设置安全 CSP；files.read 按扩展名返回查看器类型与压缩包清单。"""
+    import zipfile
+
+    (tmp_path / "outside.pdf").write_bytes(b"%PDF-1.4 outside")
+    (site.root / "escape.pdf").symlink_to(tmp_path / "outside.pdf")
+    (site.root / "report.pdf").write_bytes(b"%PDF-1.4 sample")
+    (site.root / "book.xlsx").write_bytes(b"PK\x03\x04\x00fake-xlsx")
+    (site.root / "note.docx").write_bytes(b"PK\x03\x04\x00fake-docx")
+    (site.root / "data.csv").write_text("name,score\nAlice,95\n", "utf-8")
+    (site.root / "page.html").write_text("<h1>Hi</h1><script>alert(1)</script>", "utf-8")
+    (site.root / "icon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", "utf-8")
+    (site.root / "raw.bin").write_bytes(b"\x00\x01\x02")
+    with zipfile.ZipFile(site.root / "pack.zip", "w") as zf:
+        zf.writestr("a.txt", b"abc")
+
+    assert (await site.http("GET", "/api/file?path=report.pdf", signed_in=False))[0] == 401
+    assert (await site.http("GET", "/api/office-pdf?path=note.docx", signed_in=False))[0] == 401
+
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+
+        bad_q = urlencode({"session": session, "path": "escape.pdf"})
+        assert (await site.http("GET", f"/api/file?{bad_q}"))[0] == 400
+
+        pdf_q = urlencode({"session": session, "path": "report.pdf"})
+        status, headers, body = await site.http("GET", f"/api/file?{pdf_q}")
+        assert status == 200 and body == b"%PDF-1.4 sample"
+        assert headers["content-type"] == "application/pdf"
+        assert headers["content-disposition"].startswith("inline;")
+        assert "frame-ancestors 'self'" in headers["content-security-policy"]
+        assert "frame-ancestors 'none'" not in headers["content-security-policy"]
+
+        # Range 请求支持音视频与大文件拖动
+        status, headers, body = await site.http(
+            "GET", f"/api/file?{pdf_q}", extra_headers={"Range": "bytes=0-3"}
+        )
+        assert status == 206 and body == b"%PDF"
+
+        for fname in ("page.html", "icon.svg"):
+            q = urlencode({"session": session, "path": fname})
+            status, headers, _ = await site.http("GET", f"/api/file?{q}")
+            assert status == 200 and "sandbox" in headers["content-security-policy"]
+
+        xlsx_q = urlencode({"session": session, "path": "book.xlsx"})
+        status, headers, _ = await site.http("GET", f"/api/file?{xlsx_q}")
+        assert status == 200 and headers["content-disposition"].startswith("attachment;")
+
+        xlsx_meta = await browser.call("files.read", session=session, path="book.xlsx")
+        assert xlsx_meta["kind"] == "spreadsheet" and not xlsx_meta["editable"]
+
+        docx_meta = await browser.call("files.read", session=session, path="note.docx")
+        assert docx_meta["kind"] == "docx" and not docx_meta["editable"]
+
+        csv_meta = await browser.call("files.read", session=session, path="data.csv")
+        assert csv_meta["kind"] == "csv" and csv_meta["editable"] and "Alice" in csv_meta["text"]
+
+        zip_meta = await browser.call("files.read", session=session, path="pack.zip")
+        assert zip_meta["kind"] == "archive"
+        assert zip_meta["archive"]["entries"][0]["name"] == "a.txt"
+
+        bin_meta = await browser.call("files.read", session=session, path="raw.bin")
+        assert bin_meta["kind"] == "message" and "二进制" in bin_meta["text"]
+
+        # 非 Office 文件拒绝服务端转换
+        (site.root / "note.txt").write_text("hi")
+        bad_lo = urlencode({"session": session, "path": "note.txt"})
+        assert (await site.http("GET", f"/api/office-pdf?{bad_lo}"))[0] == 400

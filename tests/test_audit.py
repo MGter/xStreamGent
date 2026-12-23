@@ -535,3 +535,131 @@ def test_missing_cache_counts_are_unknown(tmp_path: Path) -> None:
     doc = build_session_audit(store, session.id)
     assert doc["context_and_cache"]["cache_hit_rate"] is None
     assert not any(f["rule_id"].startswith("R06") for f in doc["diagnostics"]["findings"])
+
+
+def test_rsi_noise_reduction_dynamic_summary_and_review_links(tmp_path: Path) -> None:
+    from xsgent.agent.telemetry import extract_command_prefix
+    from xsgent.app.audit import format_multi_text, redact_audit_payload
+
+    # 前缀清洗：跳过选项碎片、归并 python3 - <<'PY'、处理前导赋值与 git -C
+    assert extract_command_prefix("-o foo") == "foo"
+    assert extract_command_prefix("python3 - <<'PY'") == "python3"
+    assert extract_command_prefix("python3 -m pytest tests") == "python3 -m pytest"
+    ssh_cmd = 'SSH="ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new h"; $SSH \'ls\''
+    assert extract_command_prefix(ssh_cmd) == "ssh"
+    assert extract_command_prefix('SSH="ssh -o BatchMode=yes root@10.0.0.1') == "ssh"
+    assert (
+        extract_command_prefix(
+            'SCRIPT=$(find /tmp/2050skills_clone -type f -name "*config.py"); echo "$SCRIPT"'
+        )
+        == "echo"
+    )
+    assert extract_command_prefix("set -e; git diff --check") == "git diff"
+    assert extract_command_prefix("git -C /tmp/repo diff --stat") == "git diff"
+    assert extract_command_prefix("git --no-pager status --short") == "git status"
+
+    store = SessionStore(tmp_path / "sessions")
+    for idx in range(2):
+        s = store.create(tmp_path)
+        s.record_telemetry(
+            "turn/started", {"turn_id": "t1", "model": "m-a"}
+        )
+        s.append_message({"role": "user", "content": f"turn1 user {idx}"})
+        s.record_telemetry(
+            "turn/started", {"turn_id": "t2", "model": "m-a"}
+        )
+        s.append_message({"role": "user", "content": "turn2 token=sk-abc1234567890123456789"})
+        s.record_telemetry(
+            "llm/call",
+            {
+                "turn_id": "t2",
+                "step": 1,
+                "model": "m-a",
+                "tool_calls_emitted": ["run_command"] * 4,
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "cached_tokens": 500,
+                    "completion_tokens": 50,
+                    "total_tokens": 1050,
+                },
+            },
+        )
+        # 良性非零（grep）、残缺前缀（-o）、重复超时（R01+COMMAND_TIMEOUT）、真实失败
+        for call_id, prefix, status, rc, timed_out in [
+            ("c1", "grep", "failed", "NONZERO_EXIT", False),
+            ("c2", "-o", "failed", "NONZERO_EXIT", False),
+            ("c3", "cargo build", "timeout", "COMMAND_TIMEOUT", True),
+            ("c4", "cargo build", "failed", "NONZERO_EXIT", False),
+        ]:
+            s.record_telemetry(
+                "tool/executed",
+                {
+                    "turn_id": "t2",
+                    "step": 1,
+                    "call_id": call_id,
+                    "tool": "run_command",
+                    "status": status,
+                    "reason_code": rc,
+                    "exec_ms": 120000 if timed_out else 1000,
+                    "cmd": {
+                        "command_prefix": prefix,
+                        "timed_out": timed_out,
+                        "timeout_seconds": 120,
+                    },
+                },
+            )
+        if idx == 0:
+            # 验证 to-eval 按 turn_id 抓取 t2 的 prompt，并回填 linked_eval_task
+            res = generate_eval_skeleton(
+                store, s.id, name="Turn2 Case", turn_id="t2", out_root=tmp_path / "ev"
+            )
+            task_toml = (Path(res["task_dir"]) / "task.toml").read_text(encoding="utf-8")
+            assert "turn2" in task_toml
+            assert "sk-abc1234567890123456789" not in task_toml
+            assert load_review(store, s.id)["entries"][-1]["linked_eval_task"] == "turn2-case"
+
+    rsi = build_rsi_report(store, since_days=None)
+    assert rsi["suppressed_commands"] == 4  # grep + -o × 2 会话
+    assert rsi["suppressed_timeout_dups"] == 2  # 已并入 R01
+    by_label = {item["label"]: item for item in rsi["failure_registry"]}
+    assert "R01_CMD_TIMEOUT" in by_label
+    assert "2 个会话共 2 次" in by_label["R01_CMD_TIMEOUT"]["summary"]
+    assert by_label["R01_CMD_TIMEOUT"]["review_status"] == "in_progress"
+    assert "CMD_NONZERO_EXIT · cargo build" in by_label
+    assert "CMD_NONZERO_EXIT · grep" not in by_label
+
+    # 跨会话聚合含 overall / model_details / failure_registry，支持按 model 渲染与脱敏
+    multi = build_multi_session_audit(store, since_days=None)
+    assert multi["overall"]["session_count"] == 2
+    assert multi["overall"]["full_sessions"] == 2
+    assert "m-a" in multi["model_details"]
+    assert multi["model_details"]["m-a"]["cache_hit_rate"] == 0.5
+    assert "failure_registry" in multi
+    html_out = render_multi_html(multi)
+    assert 'data-view="overall"' in html_out
+    assert 'data-view="model:m-a"' in html_out
+    assert "RSI 失败登记表" in html_out
+    text_overall = format_multi_text(multi)
+    assert "模型横向对比" in text_overall
+    text_model = format_multi_text(multi, model="m-a")
+    assert "模型详情：m-a" in text_model
+
+    # 脱敏 helper 生效
+    cleaned, rep = redact_audit_payload(
+        {"failure_registry": [{"summary": "leak sk-abc1234567890123456789"}]},
+        profile="standard",
+    )
+    assert "sk-abc1234567890123456789" not in str(cleaned)
+    assert rep.hits >= 1
+
+
+def test_skill_window_skips_legacy_sessions(tmp_path: Path) -> None:
+    from xsgent.app.audit.sensors import skill_window_progress
+
+    # 30 个有 exposed 的会话 + 10 个没有 exposed 的 legacy 会话
+    docs = [{"exposed": [{"name": "unused", "desc_tokens": 350}]} for _ in range(30)] + [
+        {"exposed": []} for _ in range(10)
+    ]
+    prog = skill_window_progress(docs)
+    assert prog["valid_sessions"] == 30
+    assert prog["findings"][0]["evidence_refs"] == ["unused"]

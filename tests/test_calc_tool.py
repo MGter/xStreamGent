@@ -60,6 +60,9 @@ def test_dates_and_intervals() -> None:
         ("sqrt(-1)", "计算失败"),
         ("1 +", "语法错误"),
         ('date("21/12/2026")', "日期格式不对"),
+        ("import statistics; mean([1,2])", "仅支持单个表达式"),
+        ("d=[1,2,3]; sum(d)", "仅支持单个表达式"),
+        ("gaps=[1,2]; print(gaps)", "仅支持单个表达式"),
     ],
 )
 def test_rejects_unsafe_or_invalid(expression: str, message: str) -> None:

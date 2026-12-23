@@ -12,6 +12,7 @@ from xsgent.app.audit.exporter import (
     default_audit_filename,
     export_session_audit,
     prepare_export_audit,
+    redact_audit_payload,
     render_audit_markdown,
 )
 from xsgent.app.audit.redact import (
@@ -45,6 +46,7 @@ __all__ = [
     "load_review",
     "parse_since_days",
     "prepare_export_audit",
+    "redact_audit_payload",
     "redact_obj",
     "redact_text",
     "render_audit_html",

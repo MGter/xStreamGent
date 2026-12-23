@@ -109,6 +109,7 @@ from xsgent.llm import (  # 模型客户端和流式事件类型
     TextDelta,
     TokenUsage,
     ToolCall,
+    ToolCallDelta,
     TurnComplete,
 )
 from xsgent.logs import get_logger, preview  # 运行日志
@@ -376,7 +377,7 @@ class EscalationRequest:
         self.justification = justification
 
 
-ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command"})
+ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command", "ssh_exec"})
 
 
 def parse_escalation(
@@ -1398,6 +1399,7 @@ class Agent:
         )
         last_prompt_tokens: int | None = None  # 上一轮服务端返回的真实输入 token 数
         last_prompt_msg_count = 0  # 上一轮发送请求时 session.messages 的长度
+        calibration_ratio = 1.0  # 实测 prompt_tokens / 本地估算比值，用于校准自动压缩保留预算
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
         structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
         repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
@@ -1443,6 +1445,7 @@ class Agent:
                             session,
                             max_context_tokens=self._max_context_tokens,
                             keep_tokens=self._compact_keep_tokens,
+                            calibration_ratio=calibration_ratio,
                             trigger="auto",
                         )
                     except CompactionError as exc:
@@ -1554,6 +1557,9 @@ class Agent:
                     if not was_trimmed and usage.prompt_tokens > 0:
                         last_prompt_tokens = usage.prompt_tokens
                         last_prompt_msg_count = sent_msg_count
+                        est_up = call_timings.get("estimated_prompt_tokens")
+                        if est_up and est_up > 0:
+                            calibration_ratio = usage.prompt_tokens / est_up
                     else:
                         last_prompt_tokens = None
                         last_prompt_msg_count = 0
@@ -2103,6 +2109,7 @@ class Agent:
             "duration_ms": elapsed_ms,
             "ttft_ms": ttft_ms,
             "stream_gen_ms": timings["stream_gen_ms"],
+            "estimated_prompt_tokens": up_tokens,
         }
         if self._active_turn is not None:
             self._active_turn.add_llm(
@@ -2170,6 +2177,7 @@ class Agent:
         first_token_at: float | None = None
         first_reasoning_at: float | None = None
         first_text_at: float | None = None
+        first_tool_at: float | None = None
         down_chars = 0  # 已收到的正文 + 思考过程的字符总数
         down_ascii = 0  # 其中 ASCII 字符数（下行 token 估算用）
         last_down_tokens = 0  # 上次通知渲染器的下行估算值
@@ -2206,6 +2214,12 @@ class Agent:
                     first_reasoning_at = now
                 update_down(event.text)
                 self._on_reasoning(event.text)
+            elif isinstance(event, ToolCallDelta):  # 纯工具调用时也要切分思考与生成耗时
+                now = time.monotonic()
+                if first_token_at is None:
+                    first_token_at = now
+                if first_tool_at is None:
+                    first_tool_at = now
             elif isinstance(event, TurnComplete):  # 这一轮结束
                 complete = event
                 if event.turn.reasoning:
@@ -2216,16 +2230,18 @@ class Agent:
                     )
         if timings is not None:
             finished = time.monotonic()
+            output_candidates = [t for t in (first_text_at, first_tool_at) if t is not None]
+            first_output_at = min(output_candidates) if output_candidates else None
             if first_token_at is not None:
                 timings["ttft_ms"] = max(0, round((first_token_at - started) * 1000))
                 timings["stream_gen_ms"] = max(0, round((finished - first_token_at) * 1000))
             if first_reasoning_at is not None:
-                r_end = first_text_at if first_text_at is not None else finished
+                r_end = first_output_at if first_output_at is not None else finished
                 timings["reasoning_ms"] = max(0, round((r_end - first_reasoning_at) * 1000))
-            if first_text_at is not None:
-                timings["generation_ms"] = max(0, round((finished - first_text_at) * 1000))
+            if first_output_at is not None:
+                timings["generation_ms"] = max(0, round((finished - first_output_at) * 1000))
             elif first_token_at is None:
-                # 纯工具调用且无流式文本增量时，总耗时归入 generation 尾段以避免空洞
+                # 无任何流式增量时，总耗时归入 ttft 尾段以避免空洞
                 total_ms = max(0, round((finished - started) * 1000))
                 timings["ttft_ms"] = total_ms
                 timings["generation_ms"] = 0

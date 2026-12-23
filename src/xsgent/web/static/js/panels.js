@@ -1,10 +1,12 @@
-// 侧边面板：会话列表、目录（浏览、搜索、预览、编辑、上传下载）、Git、子代理。
+// 侧边面板：会话列表（按项目分组，类比反重力左侧栏）、目录（浏览、搜索、预览、编辑、上传下载）、Git、子代理。
 // 这几个面板各只有一个，内容跟随“当前对话面板”（最近操作过的那个）的会话与工作区。
 import { api, callHere, state } from "./api.js";
 import { itemNode } from "./chat.js";
 import { chooseFolder, confirmBox, modal, promptText } from "./dialogs.js";
 import { downloadPath } from "./download.js";
-import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, markdown, openMenu, relativeTime, store, toast } from "./util.js";
+import { isEditable } from "./hints.js";
+import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, relativeTime, store, toast } from "./util.js";
+import { renderFileBody } from "./viewer.js";
 
 let hooks = {}; // app.js 提供：openSession(id)、newSession(cwd)、openSessions() → 各对话面板正看着的会话 id 集合
 export function initPanels(options) {
@@ -21,28 +23,48 @@ const button = (label, onclick, props = {}) => h("button", { type: "button", onc
 
 // ---- 会话 -----------------------------------------------------------------------
 
-const sessionView = { archived: false, sort: store("session-sort") ?? "time", filter: "" };
+const sessionView = { archived: false, sort: store("session-sort") ?? "workspace", filter: "" };
 let sessionRows = [];
 let collapsed = null;
+export const getSessionRows = () => sessionRows;
 const sessionList = h("div.list");
 const sessionFilter = h("input", {
   type: "search", placeholder: "搜索会话", ariaLabel: "搜索会话",
   oninput: () => { sessionView.filter = sessionFilter.value.trim().toLowerCase(); drawSessions(); },
 });
+export const focusSessionSearch = () => { sessionFilter.focus(); sessionFilter.select(); };
 const setSort = (sort) => { sessionView.sort = store("session-sort", sort); drawSessions(); };
 const setArchived = (archived) => { sessionView.archived = archived; drawSessions(); };
 const viewMenu = iconButton("sort", "排序与归档", () => openMenu(viewMenu, [
+  { label: "按项目", checked: sessionView.sort === "workspace", onclick: () => setSort("workspace") },
   { label: "按时间", checked: sessionView.sort === "time", onclick: () => setSort("time") },
-  { label: "按工作区", checked: sessionView.sort === "workspace", onclick: () => setSort("workspace") },
   null,
   { icon: "archive", label: "已归档的会话", checked: sessionView.archived, onclick: () => setArchived(!sessionView.archived) },
 ]));
+const newSessionBtn = h("button.side-new", {
+  type: "button",
+  title: "在当前项目新建会话",
+  onclick: () => hooks.newSession(""),
+}, icon("plus"), h("span", {}, "新建会话"));
+const newDirBtn = h("button.side-quick-btn", {
+  type: "button",
+  title: "在其他目录新建会话…",
+  onclick: newSessionIn,
+}, icon("folder"), h("span", {}, "打开项目"));
+const archivedQuickBtn = h("button.side-quick-btn", {
+  type: "button",
+  title: "查看或恢复已归档的会话",
+  onclick: () => setArchived(!sessionView.archived),
+}, icon("archive"), h("span", {}, "已归档"));
 sessionsPanel.append(
-  h("div.search", {}, sessionFilter, iconButton("folder", "在其他目录新建会话…", newSessionIn), viewMenu), sessionList);
+  h("div.side-top", {}, newSessionBtn, h("div.side-quick", {}, newDirBtn, archivedQuickBtn)),
+  h("div.search", {}, sessionFilter),
+  h("div.side-section-head", {}, h("span", { className: "side-section-label" }, "Projects"), viewMenu),
+  sessionList);
 
 const newSession = (cwd) => hooks.newSession(cwd);
 
-async function newSessionIn() {
+export async function newSessionIn() {
   const start = state.meta?.remote ? state.hello.root : state.meta?.root ?? "";
   const path = await chooseFolder("在哪个目录新建会话（本机）", start, (folder) => api.call("folders", { path: folder }),
     (parent, name) => api.call("folders.create", { parent, name }));
@@ -54,6 +76,7 @@ export async function refreshSessions() {
   if (!rows) return;
   sessionRows = rows;
   drawSessions();
+  hooks.sessionsUpdated?.(rows);
 }
 
 function sessionRow(row) {
@@ -64,7 +87,7 @@ function sessionRow(row) {
   };
   const archive = async () => {
     const done = await attempt(api.call("session.archive", { session: row.id, archived: !row.archived }).then(() => true));
-    if (done) toast(row.archived ? "已恢复到会话列表" : "已归档；可在“排序与归档”里查看和恢复");
+    if (done) toast(row.archived ? "已恢复到会话列表" : "已归档；可在“已归档”里查看和恢复");
   };
   const more = iconButton("more", "更多操作", () => openMenu(more, [
     { icon: "edit", label: "重命名", onclick: rename },
@@ -75,11 +98,19 @@ function sessionRow(row) {
     ? iconButton("unarchive", "恢复", archive)
     : iconButton("archive", "归档", archive);
   const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";
+  const indicator = row.badge?.kind === "running"
+    ? h("span.session-ring", { title: row.badge.text })
+    : row.badge
+      ? h("span.session-dot." + row.badge.kind, { title: row.badge.text })
+      : null;
+  const projectLabel = row.place.split("/").filter(Boolean).pop() || row.place;
   return h("div.row" + where, {},
     h("button.main", { type: "button", title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`, onclick: () => hooks.openSession(row.id) },
-      h("span.title", {}, title),
-      row.badge ? h("span.badge." + row.badge.kind, {}, row.badge.text) : h("span.dim.when", {}, relativeTime(row.updated)),
-      sessionView.sort === "time" ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, row.place.split("/").pop() || row.place) : null),
+      indicator,
+      h("span.main-text", {},
+        h("span.title", {}, title),
+        sessionView.sort === "time" ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, projectLabel) : null),
+      h("span.dim.when", {}, row.badge?.kind === "approval" ? "审批" : relativeTime(row.updated))),
     h("span.session-actions", {}, archiveButton, more));
 }
 
@@ -90,8 +121,11 @@ function periodOf(seconds) {
 }
 
 function drawSessions() {
-  collapsed ??= new Set(state.hello.collapsed);
+  collapsed ??= new Set(state.hello?.collapsed ?? []);
   viewMenu.classList.toggle("active", sessionView.archived);
+  archivedQuickBtn.classList.toggle("active", sessionView.archived);
+  const headLabel = $(".side-section-label", sessionsPanel);
+  if (headLabel) headLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "Projects" : "最近会话";
   sessionFilter.placeholder = sessionView.archived ? "搜索已归档的会话" : "搜索会话";
   const rows = sessionRows.filter((row) => row.archived === sessionView.archived &&
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
@@ -105,7 +139,7 @@ function drawSessions() {
     }));
   } else {
     const groups = Map.groupBy ? Map.groupBy(rows, (row) => row.workspace) : rows.reduce((map, row) => map.set(row.workspace, [...(map.get(row.workspace) ?? []), row]), new Map());
-    sessionList.replaceChildren(...[...groups].sort(([a], [b]) => a.localeCompare(b)).flatMap(([workspace, members]) => {
+    sessionList.replaceChildren(...[...groups].sort(([a], [b]) => b === state.meta?.root ? 1 : a === state.meta?.root ? -1 : a.localeCompare(b)).flatMap(([workspace, members]) => {
       const closed = collapsed.has(workspace);
       const toggle = () => {
         closed ? collapsed.delete(workspace) : collapsed.add(workspace);
@@ -113,7 +147,16 @@ function drawSessions() {
         drawSessions();
       };
       const { remote, place } = members[0];
-      return [h("button.group", { type: "button", onclick: toggle, title: workspace }, `${closed ? "▸" : "▾"} ${remote ? `${remote}:` : ""}${place}${closed ? ` (${members.length})` : ""}`),
+      const name = (remote ? `${remote}:` : "") + (place.split("/").filter(Boolean).pop() || place);
+      const addInProject = !remote
+        ? iconButton("plus", `在 ${name} 新建会话`, (event) => { event.stopPropagation(); newSession(workspace); }, "group-add")
+        : null;
+      return [h("div.group-wrap", {},
+        h("button.group", { type: "button", onclick: toggle, title: workspace },
+          h("span.group-icon", {}, icon("folder")),
+          h("span.group-name", {}, name),
+          h("span.group-count", {}, closed ? `${members.length}` : "")),
+        addInProject),
         ...(closed ? [] : members.map(sessionRow))];
     }));
   }
@@ -123,7 +166,7 @@ function drawSessions() {
 
 // ---- 目录 -----------------------------------------------------------------------
 
-const files = { path: "", preview: null };
+const files = { path: "", preview: null, editing: false };
 const filesHead = h("header");
 const filesBody = h("div.list");
 const fileSearch = h("input", { type: "search", ariaLabel: "搜索文件", title: "空格分隔多个条件，!词 表示排除", oninput: () => scheduleSearch() });
@@ -131,6 +174,20 @@ const fullText = h("input", { type: "checkbox", onchange: () => scheduleSearch()
 const searchBar = h("div.search", {}, fileSearch, h("label", {}, fullText, "全文"));
 const uploader = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { upload([...uploader.files]); uploader.value = ""; } });
 filesPanel.append(filesHead, searchBar, filesBody, uploader);
+filesPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+  if (document.querySelector("dialog[open]")) return;
+  if (files.editing) {
+    // 编辑态下按 Esc 只失焦输入框，不直接退出到功能选择面板，避免误丢修改
+    if (!isEditable(event.target)) event.stopPropagation();
+    return;
+  }
+  if (!files.preview) return;
+  if (event.target.type === "search" && event.target.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  leaveFile(files.preview);
+});
 
 const join = (folder, name) => (folder ? `${folder}/${name}` : name);
 const parentOf = (path) => path.split("/").slice(0, -1).join("/");
@@ -146,7 +203,8 @@ export async function openFolder(path) {
   const session = state.meta.id;
   const result = await attempt(callHere("files.list", { path }));
   if (!result || session !== state.meta.id) return;
-  Object.assign(files, { path: result.path, preview: null });
+  const hadFocus = filesPanel.contains(document.activeElement);
+  Object.assign(files, { path: result.path, preview: null, editing: false });
   fileSearch.value = "";
   fileSearch.placeholder = "搜索文件";
   searchBar.hidden = false;
@@ -157,6 +215,9 @@ export async function openFolder(path) {
   const rows = result.entries.map((entry) => fileRow(entry.path, entry.name + (entry.folder ? "/" : ""), entry.folder));
   if (result.path) rows.unshift(fileRow(parentOf(result.path), "../", true));
   filesBody.replaceChildren(...(rows.length ? rows : [h("p.dim.empty", {}, "空目录")]));
+  if (hadFocus && !filesPanel.contains(document.activeElement)) {
+    filesPanel.focus({ preventScroll: true });
+  }
 }
 
 /** 目录里的一行：点开进入或预览；悬停（触屏上常显）时右侧有下载按钮，目录打成 zip。 */
@@ -186,8 +247,11 @@ function scheduleSearch() {
 }
 
 export async function openFile(path) {
+  const session = state.meta?.id ?? "";
+  if (!session) return;
   const file = await attempt(callHere("files.read", { path }));
-  if (file) showFile(file);
+  if (!file || session !== state.meta?.id) return;
+  showFile(file);
 }
 
 /** 从预览返回：是从搜索结果点进来的就回到那次搜索。 */
@@ -204,22 +268,36 @@ export const hasUnsavedFile = () => unsaved();
 
 function showFile(file, raw = false) {
   unsaved = () => false;
-  const { path, kind, text } = file;
+  files.editing = false;
+  const { path, kind } = file;
+  const session = state.meta.id;
   files.preview = path;
   searchBar.hidden = true;
-  filesHead.replaceChildren(iconButton("back", fileSearch.value.trim() ? "返回搜索结果" : "返回目录", () => leaveFile(path)), h("b.path", { title: path }, path), h("span.spacer"),
-    kind === "markdown" ? button(raw ? "排版" : "源码", () => showFile(file, !raw)) : "",
+  const toggleLabel = kind === "markdown" ? (raw ? "排版" : "源码")
+    : kind === "csv" ? (raw ? "表格" : "源码")
+    : (kind === "svg" || kind === "html") ? (raw ? "预览" : "源码")
+    : "";
+  filesHead.replaceChildren(
+    iconButton("back", fileSearch.value.trim() ? "返回搜索结果（Esc）" : "返回目录（Esc）", () => leaveFile(path)),
+    h("b.path", { title: path }, path),
+    h("span.spacer"),
+    toggleLabel ? button(toggleLabel, () => showFile(file, !raw)) : "",
     file.editable ? button("编辑", () => editFile(file)) : "",
-    iconButton("download", "下载", () => downloadPath(state.meta.id, path)), iconButton("refresh", "刷新", () => openFile(path)));
-  const body = kind === "message" ? h("p.dim.empty", {}, text)
-    : kind === "markdown" && !raw ? h("div.markdown.document", { innerHTML: markdown(text) })
-    : text ? codeView(text, path) : h("p.dim.empty", {}, "空文件");
-  filesBody.replaceChildren(file.truncated ? h("p.warning", {}, "文件较大，只显示开头 1 MB；完整内容请下载") : "", body);
+    iconButton("download", "下载", () => downloadPath(session, path)),
+    iconButton("refresh", "刷新", () => openFile(path)));
+  const host = h("div.inline-viewer");
+  renderFileBody(host, file, session, { raw });
+  filesBody.replaceChildren(host);
+  if (filesPanel.isConnected && !filesPanel.contains(document.activeElement)) {
+    filesPanel.focus({ preventScroll: true });
+  }
 }
 
 function editFile(file) {
   const session = state.meta.id; // 编辑期间可能切到别的会话：始终存回原来的工作区
+  files.editing = true;
   const finish = (result) => {
+    files.editing = false;
     showFile(result);
     if (state.meta?.id !== session) openFolder("");
   };
@@ -273,27 +351,199 @@ filesPanel.addEventListener("drop", (event) => {
 
 // ---- Git ------------------------------------------------------------------------
 
-const git = { tab: "changes" };
-const gitHead = h("header");
-const gitBody = h("div.list");
-gitPanel.append(gitHead, gitBody);
+const GIT_SCOPES = [
+  ["clean", "业务分支"],
+  ["head", "当前分支"],
+  ["all", "全部（含快照）"],
+];
+const GIT_SVG_NS = "http://www.w3.org/2000/svg";
+const GIT_ROW_H = 44;
+const GIT_LANE_W = 14;
+const GIT_PAD_X = 10;
 
-export async function refreshGit() {
+const git = {
+  tab: "changes",
+  scope: GIT_SCOPES.some(([id]) => id === store("git-history-scope")) ? store("git-history-scope") : "clean",
+  limit: 100,
+  preview: false,
+};
+const gitHead = h("header.git-head");
+const gitFilter = h("div.git-filter", { hidden: true });
+const gitBody = h("div.list.git-list");
+gitPanel.append(gitHead, gitFilter, gitBody);
+gitPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+  if (!git.preview || document.querySelector("dialog[open]")) return;
+  event.preventDefault();
+  event.stopPropagation();
+  refreshGit({ keepScroll: true });
+});
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(GIT_SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs)) {
+    if (value !== undefined && value !== null) node.setAttribute(key, String(value));
+  }
+  return node;
+}
+
+function laneColor(index) {
+  const safe = Number.isFinite(index) ? Math.abs(index) % 8 : 0;
+  return `var(--git-lane-${safe})`;
+}
+
+/** 根据后端提供的泳道几何信息绘制单行 SVG DAG 节点与贝塞尔连线（无过渡空行）。 */
+function commitGraphSvg(row, maxWidth) {
+  const lanes = Math.max(1, maxWidth || 1, row.width || 1);
+  const width = lanes * GIT_LANE_W + GIT_PAD_X;
+  const cx = GIT_PAD_X + row.col * GIT_LANE_W;
+  const cy = GIT_ROW_H / 2;
+  const svg = svgEl("svg", {
+    class: "git-graph-svg",
+    width,
+    height: GIT_ROW_H,
+    viewBox: `0 0 ${width} ${GIT_ROW_H}`,
+    "aria-hidden": "true",
+  });
+  // 1) 贯穿本行的垂直泳道
+  for (const [lane, colorIdx] of row.rails ?? []) {
+    const x = GIT_PAD_X + lane * GIT_LANE_W;
+    svg.append(svgEl("line", {
+      x1: x, y1: 0, x2: x, y2: GIT_ROW_H,
+      stroke: laneColor(colorIdx), "stroke-width": 1.8,
+    }));
+  }
+  // 2) 入边：从上边界连向当前节点
+  for (const [fromLane, colorIdx] of row.incoming ?? []) {
+    const fx = GIT_PAD_X + fromLane * GIT_LANE_W;
+    const stroke = laneColor(colorIdx);
+    if (fromLane === row.col) {
+      svg.append(svgEl("line", { x1: fx, y1: 0, x2: fx, y2: cy, stroke, "stroke-width": 1.8 }));
+    } else {
+      svg.append(svgEl("path", {
+        d: `M ${fx} 0 C ${fx} ${cy * 0.6}, ${cx} ${cy * 0.4}, ${cx} ${cy}`,
+        fill: "none", stroke, "stroke-width": 1.8, "stroke-linecap": "round",
+      }));
+    }
+  }
+  // 3) 出边：从当前节点连向下边界
+  for (const [toLane, colorIdx] of row.outgoing ?? []) {
+    const tx = GIT_PAD_X + toLane * GIT_LANE_W;
+    const stroke = laneColor(colorIdx);
+    if (toLane === row.col) {
+      svg.append(svgEl("line", { x1: cx, y1: cy, x2: cx, y2: GIT_ROW_H, stroke, "stroke-width": 1.8 }));
+    } else {
+      svg.append(svgEl("path", {
+        d: `M ${cx} ${cy} C ${cx} ${cy + (GIT_ROW_H - cy) * 0.6}, ${tx} ${cy + (GIT_ROW_H - cy) * 0.4}, ${tx} ${GIT_ROW_H}`,
+        fill: "none", stroke, "stroke-width": 1.8, "stroke-linecap": "round",
+      }));
+    }
+  }
+  // 4) 节点圆点：HEAD 带外环，merge 空心环，普通实心圆
+  const nodeColor = laneColor(row.color);
+  const isHead = (row.refs ?? []).some((ref) => ref.kind === "head");
+  if (isHead) {
+    svg.append(svgEl("circle", {
+      cx, cy, r: 6.2, fill: "none", stroke: nodeColor, "stroke-width": 1.4, opacity: 0.45,
+    }));
+    svg.append(svgEl("circle", {
+      cx, cy, r: 3.6, fill: nodeColor, stroke: "var(--sidebar)", "stroke-width": 1.2,
+    }));
+  } else if (row.isMerge) {
+    svg.append(svgEl("circle", {
+      cx, cy, r: 4, fill: "var(--sidebar)", stroke: nodeColor, "stroke-width": 2,
+    }));
+  } else {
+    svg.append(svgEl("circle", {
+      cx, cy, r: 3.4, fill: nodeColor, stroke: "var(--sidebar)", "stroke-width": 1.4,
+    }));
+  }
+  return svg;
+}
+
+function refBadge(ref) {
+  const text = ref.kind === "head" && ref.name !== "HEAD" ? `HEAD→${ref.name}` : ref.name;
+  return h(`span.git-ref.${ref.kind}`, { title: text }, text);
+}
+
+function commitRow(row, maxWidth) {
+  const refs = row.refs ?? [];
+  const timeText = row.timestamp ? relativeTime(row.timestamp) : "";
+  const refSummary = refs.map((ref) => (ref.kind === "head" && ref.name !== "HEAD" ? `HEAD→${ref.name}` : ref.name)).join(", ");
+  const tip = [
+    `${row.sha}${refSummary ? ` (${refSummary})` : ""}`,
+    row.subject,
+    [row.author, timeText].filter(Boolean).join(" · "),
+  ].filter(Boolean).join("\n");
+  return h("button.row.commit-row", {
+    type: "button",
+    title: tip,
+    onclick: () => showDiff({ commit: row.sha }, `${row.sha} · ${row.subject}`),
+  },
+  commitGraphSvg(row, maxWidth),
+  h("span.commit-body", {},
+    h("span.commit-subject", {}, row.subject || "(无提交说明)"),
+    h("span.commit-meta", {},
+      h("span.sha", {}, row.sha),
+      refs.length ? h("span.commit-refs", {}, ...refs.map(refBadge)) : null,
+      h("span.spacer"),
+      row.author ? h("span.commit-author", {}, row.author) : null,
+      timeText ? h("span.commit-time", {}, timeText) : null)));
+}
+
+export async function refreshGit({ keepScroll = false } = {}) {
   if (!gitPanel.offsetParent || !state.meta) return;
   const tab = git.tab;
+  const scope = git.scope;
   const session = state.meta.id;
+  const prevScroll = keepScroll ? gitBody.scrollTop : 0;
   const tabs = [["changes", "未暂存"], ["staged", "已暂存"], ["history", "历史"]].map(([id, label]) =>
-    button(label, () => { git.tab = id; refreshGit(); }, { className: id === tab ? "active" : "" }));
+    button(label, () => { git.tab = id; git.limit = 100; refreshGit(); }, { className: id === tab ? "active" : "" }));
   const draw = (branch, ...rows) => {
-    gitHead.replaceChildren(h("span.segments", {}, ...tabs), h("span.dim.path", {}, branch), h("span.spacer"), iconButton("refresh", "刷新", refreshGit));
+    const hadFocus = gitPanel.contains(document.activeElement);
+    git.preview = false;
+    gitHead.replaceChildren(
+      h("span.segments", {}, ...tabs),
+      branch ? h("span.dim.git-branch", { title: branch }, branch) : null,
+      h("span.spacer"),
+      iconButton("refresh", "刷新", () => refreshGit({ keepScroll: true })));
     gitBody.replaceChildren(...rows);
+    if (keepScroll) gitBody.scrollTop = prevScroll;
+    if (hadFocus && !gitPanel.contains(document.activeElement)) {
+      gitPanel.focus({ preventScroll: true });
+    }
   };
+  if (tab === "history") {
+    gitFilter.hidden = false;
+    gitFilter.replaceChildren(
+      h("span.git-scopes", {}, ...GIT_SCOPES.map(([id, label]) =>
+        button(label, () => {
+          git.scope = store("git-history-scope", id);
+          git.limit = 100;
+          refreshGit();
+        }, { className: id === scope ? "active" : "" }))),
+      h("span.spacer"),
+      h("span.dim.git-count", {}, ""));
+  } else {
+    gitFilter.hidden = true;
+  }
   try {
     if (tab === "history") {
-      const log = await callHere("git.log");
-      if (git.tab !== tab || session !== state.meta.id) return;
-      draw("", ...log.map((row) => h("button.row.commit", { type: "button", disabled: !row.sha, onclick: () => showDiff({ commit: row.sha }, `提交 ${row.sha}`) },
-        h("span.graph", {}, row.graph), h("span.sha", {}, row.sha), row.refs ? h("span.refs", {}, ` (${row.refs})`) : null, " " + row.subject)));
+      const page = await callHere("git.log", { scope, limit: git.limit });
+      if (git.tab !== tab || git.scope !== scope || session !== state.meta.id) return;
+      const rows = page?.rows ?? [];
+      const countEl = gitFilter.querySelector(".git-count");
+      if (countEl) countEl.textContent = page?.hasMore ? `${rows.length}+ 条` : `${rows.length} 条`;
+      const nodes = rows.length
+        ? rows.map((row) => commitRow(row, page.maxWidth))
+        : [h("p.dim.empty", {}, scope === "clean" ? "没有业务分支提交，可切换「全部（含快照）」查看" : "暂无提交记录")];
+      if (page?.hasMore && git.limit < 500) {
+        nodes.push(h("button.git-load-more", {
+          type: "button",
+          onclick: () => { git.limit = Math.min(git.limit + 100, 500); refreshGit({ keepScroll: true }); },
+        }, "加载更多提交"));
+      }
+      draw(page?.branch ?? "", ...nodes);
     } else {
       const staged = tab === "staged";
       const { branch, changes } = await callHere("git.status", { staged });
@@ -308,8 +558,14 @@ export async function refreshGit() {
 }
 
 function gitPreview(title, node, note) {
-  gitHead.replaceChildren(iconButton("back", "返回", refreshGit), h("b.path", { title }, title));
+  const hadFocus = gitPanel.contains(document.activeElement);
+  git.preview = true;
+  gitFilter.hidden = true;
+  gitHead.replaceChildren(iconButton("back", "返回（Esc）", () => refreshGit({ keepScroll: true })), h("b.path", { title }, title));
   gitBody.replaceChildren(note ? h("p.warning", {}, note) : "", node);
+  if (hadFocus && !gitPanel.contains(document.activeElement)) {
+    gitPanel.focus({ preventScroll: true });
+  }
 }
 
 async function showDiff(args, title) {
@@ -325,6 +581,7 @@ async function previewUntracked(path) {
 // ---- 子代理 ---------------------------------------------------------------------
 
 export function showSubagents(rows) {
+  const hadFocus = agentsPanel.contains(document.activeElement);
   const running = rows.filter((row) => row.status === "running").length;
   agentsPanel.replaceChildren(
     rows.length ? h("header.dim", {}, `${running} 个运行中，共 ${rows.length} 个`) : "",
@@ -334,6 +591,9 @@ export function showSubagents(rows) {
         h("div", {}, row.description),
         h("div.dim", {}, [row.model, row.effort, row.elapsed != null && `${row.elapsed}s`, row.tokens && `${row.tokens} tokens`].filter(Boolean).join(" · ")),
         row.error ? h("div.error", {}, row.error) : null)) : [h("p.dim.empty", {}, "还没有子代理。助手委派子任务时会显示在这里。")])));
+  if (hadFocus && !agentsPanel.contains(document.activeElement)) {
+    agentsPanel.focus({ preventScroll: true });
+  }
 }
 
 /** 子代理内部调用：运行中每半秒取一次，有变化才重画。 */

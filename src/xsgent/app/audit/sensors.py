@@ -321,6 +321,17 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
 SKILL_WINDOW = 30
 
 
+def skill_window_progress(skills: list[dict[str, Any]]) -> dict[str, Any]:
+    """返回有效 Skill 暴露快照的窗口进度（跳过没有 exposed 的 legacy 会话）。"""
+    valid = [doc for doc in skills if doc.get("exposed")]
+    return {
+        "valid_sessions": min(len(valid), SKILL_WINDOW),
+        "available_sessions": len(valid),
+        "required_sessions": SKILL_WINDOW,
+        "findings": evaluate_skill_window(valid),
+    }
+
+
 def evaluate_skill_window(skills: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """按修改时间从新到旧传入各会话的 skills，要求完整窗口内持续暴露。"""
     window = skills[:SKILL_WINDOW]

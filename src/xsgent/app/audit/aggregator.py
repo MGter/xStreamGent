@@ -27,11 +27,13 @@ from xsgent.agent.telemetry import (
     extract_command_prefix,
     extract_exit_code,
     latency_histogram,
+    normalize_command_prefix,
     summarize_percentiles,
 )
 from xsgent.app.audit.behavior import collect_behavior, merge_behavior
 from xsgent.app.audit.review import load_review
-from xsgent.app.audit.sensors import evaluate_findings, evaluate_skill_window
+from xsgent.app.audit.rsi import compute_rsi_from_audits
+from xsgent.app.audit.sensors import evaluate_findings, skill_window_progress
 from xsgent.config import ModelPrice, xsgent_home
 from xsgent.llm import TokenUsage
 from xsgent.status import is_verify_command
@@ -742,7 +744,12 @@ def build_session_audit(
 
         cmd = ev.get("cmd")
         if name == "run_command" and isinstance(cmd, dict):
-            prefix = str(cmd.get("command_prefix") or "cmd")
+            prefix = (
+                normalize_command_prefix(
+                    cmd.get("command_prefix"), str(cmd.get("command_preview") or "")
+                )
+                or "cmd"
+            )
             is_verify = bool(cmd.get("is_verify"))
             if is_verify:
                 verify_count += 1
@@ -1323,17 +1330,16 @@ def build_multi_session_audit(
     since_days: float | None = None,
     cwd: Path | None = None,
     correlate_runtime_log: bool = False,
+    include_benign_cmds: bool = False,
 ) -> dict[str, Any]:
-    """跨会话聚合统计（供 T1–T3 趋势看板与 RSI 分析使用）。"""
+    """跨会话聚合统计（包含 overall 总体摘要、按 model 切片、趋势与 RSI 失败登记表）。"""
     cutoff: float | None = None
     if since_days is not None:
         cutoff = (datetime.now().astimezone() - timedelta(days=since_days)).timestamp()
     cwd_key = str(cwd.resolve()) if cwd is not None else None
 
     audits: list[dict[str, Any]] = []
-    for summary in store.list_sessions(include_archived=True):
-        if cutoff is not None and summary.modified_at < cutoff:
-            continue
+    for summary in store.list_sessions(include_archived=True, since_mtime=cutoff):
         if (
             cwd_key is not None
             and summary.remote is None
@@ -1354,21 +1360,100 @@ def build_multi_session_audit(
     mcp_stats: dict[str, dict[str, Any]] = {}
 
     by_model: dict[str, dict[str, Any]] = {}
+    model_reasons: dict[str, Counter[str]] = {}
+    model_sessions: dict[str, set[str]] = {}
+    model_days: dict[str, dict[str, dict[str, Any]]] = {}
     behavior: dict[str, Any] = {}
+
+    full_sessions = 0
+    legacy_sessions = 0
+    reviewed_sessions = 0
+    active_ms_total = 0
+    active_sessions = 0
+    tokens_total = 0
+    main_prompt_total = 0
+    main_cached_total = 0
+    cmd_total = 0
+    cmd_ok = 0
+    cmd_failed = 0
+    tool_total = 0
+    tool_errors = 0
+    health_scores: list[int] = []
+    findings_total = 0
+    costs_by_currency: dict[str, float] = {}
+
     for doc in audits:
+        sid = doc["session"]["id"]
+        if doc.get("data_completeness") == "full":
+            full_sessions += 1
+        else:
+            legacy_sessions += 1
+        if (doc.get("review") or {}).get("status", "unreviewed") != "unreviewed":
+            reviewed_sessions += 1
+        health_scores.append(int(doc["diagnostics"]["health_score"]))
+        findings_total += len(doc["diagnostics"]["findings"])
+
+        am = doc["timing"].get("active_ms")
+        if isinstance(am, int | float):
+            active_ms_total += int(am)
+            active_sessions += 1
+        tokens_total += int(doc["tokens_and_cost"]["combined"]["total_tokens"])
+        main_cached_total += int(doc["tokens_and_cost"]["main"]["cached_tokens"])
+        main_prompt_total += int(doc["tokens_and_cost"]["main"]["prompt_tokens"])
+        cmd_total += int(doc["commands"]["total"])
+        cmd_ok += int(doc["commands"]["ok"])
+        cmd_failed += int(doc["commands"]["failed"]) + int(doc["commands"]["timeout"])
+        tool_total += int(doc["tools"]["total"])
+        tool_errors += int(doc["tools"]["errors"])
+
         merge_behavior(behavior, doc["model_behavior"])
+        day = str((doc.get("session") or {}).get("created_at") or "")[:10] or "unknown"
         for name, metrics in doc["tokens_and_cost"]["by_model"].items():
             group = by_model.setdefault(name, {"price": metrics["price"], "cost": None})
+            model_sessions.setdefault(name, set()).add(sid)
             for key, value in metrics.items():
                 if isinstance(value, int):
                     group[key] = group.get(key, 0) + value
             if metrics["cost"]:
-                subtotal = group["cost"] or {"currency": metrics["cost"]["currency"]}
+                cur = str(metrics["cost"]["currency"])
+                subtotal = group["cost"] or {"currency": cur}
                 for key, value in metrics["cost"].items():
                     if key != "currency":
                         subtotal[key] = subtotal.get(key, 0.0) + value
                 group["cost"] = subtotal
-        day = str((doc.get("session") or {}).get("created_at") or "")[:10] or "unknown"
+                costs_by_currency[cur] = costs_by_currency.get(cur, 0.0) + float(
+                    metrics["cost"].get("total_cost", 0.0)
+                )
+            mday = model_days.setdefault(name, {}).setdefault(
+                day,
+                {
+                    "day": day,
+                    "calls": 0,
+                    "errors": 0,
+                    "tokens_total": 0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "duration_ms": 0,
+                },
+            )
+            mday["calls"] += int(metrics.get("calls", 0))
+            mday["errors"] += int(metrics.get("errors", 0))
+            mday["tokens_total"] += int(metrics.get("total_tokens", 0))
+            mday["prompt_tokens"] += int(metrics.get("prompt_tokens", 0))
+            mday["cached_tokens"] += int(metrics.get("cached_tokens", 0))
+            mday["duration_ms"] += int(metrics.get("duration_ms", 0))
+
+        # 从命令记录按执行模型归集失败原因码（若历史记录未关联模型则只进总体）
+        for rec in doc["commands"]["records"]:
+            mname = rec.get("model")
+            rc = rec.get("reason_code")
+            if mname and rc and rc not in ("OK", "READ_DEDUP_HIT"):
+                model_reasons.setdefault(str(mname), Counter())[str(rc)] += 1
+
+        # 补充仅在 behavior 里出现的模型（例如旧日志无 usage 但有模型标签）
+        for mname in doc["model_behavior"]:
+            model_sessions.setdefault(mname, set()).add(sid)
+
         d = by_day.setdefault(
             day,
             {
@@ -1385,7 +1470,6 @@ def build_multi_session_audit(
             },
         )
         d["sessions"] += 1
-        am = doc["timing"].get("active_ms")
         if isinstance(am, int | float):
             d["active_ms_total"] += int(am)
             d["active_sessions"] += 1
@@ -1450,9 +1534,81 @@ def build_multi_session_audit(
                 mrow["calls"] += int(ms["calls"])
                 mrow["errors"] += int(ms.get("errors", 0))
 
-    findings = evaluate_skill_window([doc["skills"] for doc in audits])
+    # 丰富每个模型切片：补齐缓存命中率、行为指标、失败原因码、每日趋势与会话数
+    model_names = sorted(
+        set(by_model) | set(behavior),
+        key=lambda n: (
+            -(by_model.get(n, {}).get("calls", 0)),
+            -(behavior.get(n, {}).get("tool_requests", 0)),
+            n,
+        ),
+    )
+    model_details: dict[str, dict[str, Any]] = {}
+    for mname in model_names:
+        bm = by_model.get(
+            mname,
+            {
+                "price": None,
+                "cost": None,
+                "calls": 0,
+                "errors": 0,
+                "tool_calls": 0,
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "duration_ms": 0,
+            },
+        )
+        p_tok = int(bm.get("prompt_tokens", 0) or 0)
+        c_tok = int(bm.get("cached_tokens", 0) or 0)
+        calls = int(bm.get("calls", 0) or 0)
+        dur = int(bm.get("duration_ms", 0) or 0)
+        hit = round(c_tok / p_tok, 4) if p_tok > 0 else None
+        bm["cache_hit_rate"] = hit
+        bm["sessions"] = len(model_sessions.get(mname, ()))
+        bm["avg_duration_ms"] = round(dur / calls) if calls else None
+        by_model[mname] = bm
+
+        m_trend = []
+        for day in sorted(model_days.get(mname, ())):
+            md = model_days[mname][day]
+            m_trend.append(
+                {
+                    "day": day,
+                    "calls": md["calls"],
+                    "errors": md["errors"],
+                    "tokens_total": md["tokens_total"],
+                    "cache_hit_rate": (
+                        round(md["cached_tokens"] / md["prompt_tokens"], 4)
+                        if md["prompt_tokens"]
+                        else None
+                    ),
+                    "avg_duration_ms": (
+                        round(md["duration_ms"] / md["calls"]) if md["calls"] else None
+                    ),
+                }
+            )
+        model_details[mname] = {
+            **bm,
+            "model": mname,
+            "behavior": behavior.get(mname),
+            "top_reason_codes": dict(model_reasons.get(mname, Counter()).most_common(12)),
+            "trend": m_trend,
+        }
+
+    skill_progress = skill_window_progress([doc["skills"] for doc in audits])
+    findings = skill_progress["findings"]
     for fd in findings:
         rule_totals[fd["rule_id"]] += fd["count"]
+
+    rsi_report = compute_rsi_from_audits(
+        audits,
+        since_days=since_days,
+        cwd=cwd_key,
+        include_benign_cmds=include_benign_cmds,
+    )
+
     trend = []
     for day in sorted(by_day):
         d = by_day[day]
@@ -1478,15 +1634,56 @@ def build_multi_session_audit(
             }
         )
 
+    overall: dict[str, Any] = {
+        "session_count": len(audits),
+        "full_sessions": full_sessions,
+        "legacy_sessions": legacy_sessions,
+        "reviewed_sessions": reviewed_sessions,
+        "active_ms_total": active_ms_total,
+        "avg_active_ms": round(active_ms_total / active_sessions) if active_sessions else None,
+        "tokens_total": tokens_total,
+        "prompt_tokens": main_prompt_total,
+        "cached_tokens": main_cached_total,
+        "cache_hit_rate": (
+            round(main_cached_total / main_prompt_total, 4) if main_prompt_total else None
+        ),
+        "cmd_total": cmd_total,
+        "cmd_ok": cmd_ok,
+        "cmd_failed": cmd_failed,
+        "cmd_fail_rate": round(cmd_failed / cmd_total, 4) if cmd_total else 0.0,
+        "tool_total": tool_total,
+        "tool_errors": tool_errors,
+        "tool_error_rate": round(tool_errors / tool_total, 4) if tool_total else 0.0,
+        "findings_total": findings_total,
+        "health_score_avg": (
+            round(sum(health_scores) / len(health_scores), 1) if health_scores else None
+        ),
+        "costs_by_currency": {k: round(v, 6) for k, v in sorted(costs_by_currency.items())},
+        "models_count": len(model_names),
+    }
+
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "scope": {"since_days": since_days, "cwd": cwd_key, "session_count": len(audits)},
+        "overall": overall,
+        "skill_window": {
+            "valid_sessions": skill_progress["valid_sessions"],
+            "available_sessions": skill_progress["available_sessions"],
+            "required_sessions": skill_progress["required_sessions"],
+        },
         "trend": trend,
         "model_behavior": behavior,
         "by_model": by_model,
+        "model_details": model_details,
         "top_reason_codes": dict(reason_totals.most_common(20)),
         "cross_session_findings": findings,
         "top_rules": dict(rule_totals.most_common(20)),
+        "failure_registry": rsi_report["failure_registry"],
+        "rsi_summary": {
+            "suppressed_commands": rsi_report["suppressed_commands"],
+            "suppressed_timeout_dups": rsi_report["suppressed_timeout_dups"],
+            "total_items": len(rsi_report["failure_registry"]),
+        },
         "skills": sorted(skill_stats.values(), key=lambda x: (-x["calls"], -x["tax_tokens"])),
         "mcp": sorted(mcp_stats.values(), key=lambda x: (-x["calls"], -x["tax_tokens"])),
         "sessions": [

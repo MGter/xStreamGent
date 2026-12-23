@@ -1,6 +1,6 @@
-"""只读搜索工具：grep（内容搜索）与 glob（按文件名模式查找）。
+"""只读搜索与目录工具：grep（内容搜索）、glob（按文件名模式查找）与 list_dir（列目录）。
 
-两者都不经过 shell，也不需要沙箱：只读、路径受工作区 fence 约束（danger 模式除外）。
+都不经过 shell，也不需要沙箱：只读、路径受工作区 fence 约束（danger 模式除外）。
 有 ripgrep（``rg``）时用它（尊重 .gitignore，速度快）；没有时退回纯 Python 实现，
 跳过常见的依赖/缓存目录与二进制文件。
 """
@@ -81,6 +81,17 @@ class GlobArgs(BaseModel):
 
     pattern: str = Field(description="glob 模式，例如 '**/*.py'、'src/*.toml'")
     path: str = Field(default=".", description="从哪个目录开始找，相对工作目录；默认工作区根")
+
+
+class ListDirArgs(BaseModel):
+    """列出目录内容（替代 run_command 里的 ls）。"""
+
+    path: str = Field(default=".", description="目录路径，相对工作目录；默认工作区根")
+    depth: int = Field(default=1, ge=1, le=3, description="递归层级（1–3）；默认 1 只列直接子项")
+    include_hidden: bool = Field(default=False, description="是否包含以 . 开头的隐藏文件/目录")
+    head_limit: int = Field(
+        default=DEFAULT_HEAD_LIMIT, ge=1, le=1000, description="最多返回多少条"
+    )
 
 
 def _ripgrep() -> str | None:
@@ -284,8 +295,68 @@ async def _glob(args: GlobArgs, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _format_size(size: int) -> str:
+    if size < 1024:
+        return f"{size}B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f}K"
+    if size < 1024 * 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f}M"
+    return f"{size / (1024 * 1024 * 1024):.1f}G"
+
+
+def _list_dir_python(base: Path, args: ListDirArgs, context: ToolContext) -> list[str]:
+    entries: list[str] = []
+
+    def walk(directory: Path, level: int) -> None:
+        try:
+            children = sorted(
+                directory.iterdir(),
+                key=lambda item: (not item.is_dir(), item.name.lower()),
+            )
+        except OSError as exc:
+            entries.append(f"{context.display_path(directory).as_posix()}/  [无法读取: {exc}]")
+            return
+        indent = "  " * (level - 1)
+        for child in children:
+            name = child.name
+            if not args.include_hidden and name.startswith("."):
+                continue
+            is_dir = child.is_dir()
+            if is_dir and level > 1 and name in SKIP_DIRS:
+                continue
+            if is_dir:
+                suffix = " [已跳过]" if name in SKIP_DIRS and level < args.depth else ""
+                entries.append(f"{indent}{name}/{suffix}")
+                if level < args.depth and name not in SKIP_DIRS:
+                    walk(child, level + 1)
+            else:
+                try:
+                    size_text = _format_size(child.lstat().st_size)
+                except OSError:
+                    size_text = "?"
+                entries.append(f"{indent}{name}  ({size_text})")
+            if len(entries) >= args.head_limit + 1:
+                return
+
+    walk(base, 1)
+    return entries
+
+
+async def _list_dir(args: ListDirArgs, context: ToolContext) -> str:
+    base = context.resolve_path(args.path)
+    if not base.exists():
+        raise ToolError(f"路径不存在：{args.path}")
+    if not base.is_dir():
+        raise ToolError(f"不是目录：{args.path}")
+    entries = await asyncio.to_thread(_list_dir_python, base, args, context)
+    if not entries:
+        return "（空目录）"
+    return _limit_lines(entries, args.head_limit)
+
+
 def register_search_tools(registry: ToolRegistry) -> None:
-    """把 grep / glob 注册进工具表。"""
+    """把 grep / glob / list_dir 注册进工具表。"""
     registry.register(
         Tool(
             name="grep",
@@ -310,6 +381,18 @@ def register_search_tools(registry: ToolRegistry) -> None:
             ),
             args_model=GlobArgs,
             handler=_glob,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            name="list_dir",
+            description=(
+                "列出目录内容（目录排前并带 '/'，文件附大小；可选 depth=1..3 递归）。"
+                "查看目录结构时优先用它而不是 run_command 里的 ls。只读，不需要审批。"
+            ),
+            args_model=ListDirArgs,
+            handler=_list_dir,
             read_only=True,
         )
     )

@@ -20,7 +20,7 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Input, OptionList, Static
 
-from xsgent.app import downloads, zmodem
+from xsgent.app import downloads, git_graph, zmodem
 from xsgent.tui.preview import (
     DocumentCache,
     PreviewDocument,
@@ -440,6 +440,44 @@ def _parse_log(raw: bytes) -> list[tuple[str, str | None, str, str]]:
     return rows
 
 
+_LANE_COLORS = (
+    "#66a3ff",
+    "#72c48c",
+    "#e0b05c",
+    "#bc9ef0",
+    "#f08078",
+    "#56d4dd",
+    "#f29e74",
+    "#a3be8c",
+)
+_REF_STYLES = {
+    "head": "bold #3fb950",
+    "branch": "bold #6cb6ff",
+    "remote": "#bc9ef0",
+    "tag": "bold #d29922",
+    "stash": "#f29e74",
+    "checkpoint": "dim #8b92a0",
+    "other": "dim",
+}
+
+
+def _graph_row_label(row: git_graph.GraphRow, *, pad_lanes: int) -> Text:
+    label = Text()
+    for chunk, color_idx in git_graph.render_unicode_graph(row, pad_lanes=pad_lanes):
+        style = _LANE_COLORS[color_idx % len(_LANE_COLORS)] if color_idx >= 0 else ""
+        label.append(chunk, style=style)
+    label.append(row.sha, style="#d29922")
+    rel = git_graph.format_relative_time(row.timestamp)
+    if rel:
+        label.append(f" {rel:>5}", style="dim")
+    for ref in row.refs:
+        style = _REF_STYLES.get(ref.kind, "dim")
+        text = f"HEAD→{ref.name}" if ref.kind == "head" and ref.name != "HEAD" else ref.name
+        label.append(f" [{text}]", style=style)
+    label.append(f" {row.subject}")
+    return label
+
+
 def _log_label(graph: str, sha: str | None, refs: str, subject: str) -> Text:
     label = Text(graph, style="magenta")
     if sha is None:
@@ -505,6 +543,7 @@ class Explorer(Vertical):
         ("r", "reload", "刷新"),
         ("s", "stage_view", "暂存区"),
         ("L,shift+l", "history", "提交历史"),
+        ("f", "history_scope", "切换历史范围"),
         ("v", "edit", "用 $EDITOR 编辑"),
     ]
 
@@ -526,6 +565,9 @@ class Explorer(Vertical):
         self.view_commit: str | None = None
         self.branch = ""
         self.history = False
+        self.history_scope: git_graph.GitLogScope = "clean"
+        self.history_limit = git_graph.DEFAULT_LOG_LIMIT
+        self.history_has_more = False
         self.commits: list[str | None] = []
         self.history_index = 0
 
@@ -556,6 +598,8 @@ class Explorer(Vertical):
                 "top",
                 "bottom",
             )
+        if action == "history_scope":
+            return self.git and self.history
         return True
 
     def _key(self, action_id: str, fallback: str) -> str:
@@ -580,8 +624,9 @@ class Explorer(Vertical):
                 "r 刷新 · Esc 返回" if self.view_diff else "v 编辑 · r 刷新 · Esc 返回"
             )
         elif self.git and self.history:
-            self.border_title = Text(f"{git} · {branch}提交历史")
-            self.border_subtitle = "Enter 查看 · L/Esc 返回变更 · r 刷新"
+            scope_text = git_graph.scope_label(self.history_scope)
+            self.border_title = Text(f"{git} · {branch}提交历史（{scope_text}）")
+            self.border_subtitle = "Enter 查看 · f 切换范围 · L/Esc 返回 · r 刷新"
         else:
             title = (
                 f"{git} · {branch}" + ("已暂存" if self.staged else "未暂存") if self.git else files
@@ -667,8 +712,10 @@ class Explorer(Vertical):
     async def _load_history(self) -> None:
         self.items = []
         self.commits = []
+        self.history_has_more = False
         try:
-            raw = await _git(self.root, *_LOG)
+            args = git_graph.log_command(scope=self.history_scope, limit=self.history_limit)
+            raw = await _git(self.root, *args)
         except (OSError, ValueError, RuntimeError) as exc:
             if self.mode == "list" and self.history:
                 self.border_subtitle = Text(
@@ -677,13 +724,23 @@ class Explorer(Vertical):
             return
         if self.mode != "list" or not self.history:
             return
-        for graph, sha, refs, subject in _parse_log(raw):
-            self.commits.append(sha)
-            self.options.add_option(_log_label(graph, sha, refs, subject))
+        page = git_graph.build_log_page(
+            raw,
+            scope=self.history_scope,
+            limit=self.history_limit,
+        )
+        self.history_has_more = page.has_more
+        pad_lanes = min(page.max_width, 8)
+        for row in page.rows:
+            self.commits.append(row.sha)
+            self.options.add_option(_graph_row_label(row, pad_lanes=pad_lanes))
+        if page.has_more and self.history_limit < git_graph.MAX_LOG_LIMIT:
+            self.commits.append(None)
+            self.options.add_option(Text("  … 加载更多提交（Enter）", style="dim #6cb6ff"))
         if self.commits:
             self.options.highlighted = min(self.history_index, len(self.commits) - 1)
         else:
-            self.border_subtitle = "暂无提交 · L 返回"
+            self.border_subtitle = "暂无提交 · f 切换范围 · L 返回"
 
     async def _load_commit(self, sha: str) -> None:
         try:
@@ -882,6 +939,10 @@ class Explorer(Vertical):
             sha = self.commits[index] if index < len(self.commits) else None
             if sha:
                 self._open_commit(sha)
+            elif self.history_has_more and self.history_limit < git_graph.MAX_LOG_LIMIT:
+                self.history_index = index
+                self.history_limit = min(self.history_limit + 100, git_graph.MAX_LOG_LIMIT)
+                self.action_reload()
             return
         path, directory = self.items[index]
         if directory:
@@ -1002,7 +1063,7 @@ class Explorer(Vertical):
             self._navigate(self.root)
 
     def action_history(self) -> None:
-        """在 Git 面板里切换“变更文件”与“提交历史（log --graph）”。"""
+        """在 Git 面板里切换“变更文件”与“提交历史”。"""
         if not self.git or self.mode != "list":
             return
         if self.history:
@@ -1011,6 +1072,16 @@ class Explorer(Vertical):
         if self.options.highlighted is not None:
             self.selection[self.folder] = self.options.highlighted
         self.history = True
+        self.options.clear_options()
+        self.action_reload()
+
+    def action_history_scope(self) -> None:
+        """在提交历史里循环切换范围：业务分支 → 当前分支 → 全部（含快照）。"""
+        if not (self.git and self.history and self.mode == "list"):
+            return
+        self.history_scope = git_graph.next_scope(self.history_scope)
+        self.history_index = 0
+        self.history_limit = git_graph.DEFAULT_LOG_LIMIT
         self.options.clear_options()
         self.action_reload()
 

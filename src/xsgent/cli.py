@@ -2768,9 +2768,11 @@ def audit_export(
     """导出单会话审计包或跨会话趋势报告。"""
     from xsgent.app.audit import (
         build_multi_session_audit,
+        dry_run_scan,
         export_session_audit,
         format_multi_text,
         parse_since_days,
+        redact_audit_payload,
         render_multi_html,
     )
 
@@ -2778,29 +2780,46 @@ def audit_export(
     effective_profile = "none" if unsafe_no_redact else profile
 
     if since is not None:
-        multi = build_multi_session_audit(
+        raw_multi = build_multi_session_audit(
             store,
             since_days=parse_since_days(since),
             cwd=cwd,
             correlate_runtime_log=correlate_runtime_log,
         )
         if dry_run:
+            scan = dry_run_scan(
+                raw_multi,
+                profile=effective_profile,  # type: ignore[arg-type]
+                workspace=str(cwd or ""),
+            )
             click.echo(
-                json.dumps({"dry_run": True, "scope": multi["scope"]}, ensure_ascii=False, indent=2)
+                json.dumps(
+                    {"dry_run": True, "scope": raw_multi["scope"], "redaction": scan.to_dict()},
+                    ensure_ascii=False,
+                    indent=2,
+                )
             )
             return
+        multi, red = redact_audit_payload(
+            raw_multi,
+            profile=effective_profile,  # type: ignore[arg-type]
+            workspace=str(cwd or ""),
+        )
         if fmt == "html":
             content = render_multi_html(multi)
             target = out_path or Path(f"audit-multi-{since}.html")
         elif fmt == "md":
-            content = format_multi_text(multi) + "\n"
+            content = format_multi_text(multi, by_model=True) + "\n"
             target = out_path or Path(f"audit-multi-{since}.md")
         else:
             content = json.dumps(multi, ensure_ascii=False, indent=2) + "\n"
             target = out_path or Path(f"audit-multi-{since}.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        click.echo(f"已导出跨会话审计报告：{target}（{multi['scope']['session_count']} 个会话）")
+        click.echo(
+            f"已导出跨会话审计报告：{target}（{multi['scope']['session_count']} 个会话） · "
+            f"脱敏档位 {red.profile}（命中 {red.hits} 处）"
+        )
         return
 
     if latest or not session_id:
@@ -2846,12 +2865,16 @@ def audit_export(
     default=None,
 )
 @click.option("--full", is_flag=True, help="显示完整工具明细与改进建议。")
+@click.option("--model", "model_filter", default=None, help="跨会话统计时仅展开指定模型。")
+@click.option("--by-model", is_flag=True, help="跨会话统计时逐模型展开明细。")
 @click.option("--correlate-runtime-log", is_flag=True, help="旧会话可选回补 xsgent.log 耗时。")
 def audit_stats(
     session_id: str | None,
     since: str | None,
     cwd: Path | None,
     full: bool,
+    model_filter: str | None,
+    by_model: bool,
     correlate_runtime_log: bool,
 ) -> None:
     """在终端展示会话或跨会话的 Unicode 统计图表。"""
@@ -2871,7 +2894,7 @@ def audit_stats(
             cwd=cwd,
             correlate_runtime_log=correlate_runtime_log,
         )
-        click.echo(format_multi_text(multi))
+        click.echo(format_multi_text(multi, model=model_filter, by_model=by_model or full))
         return
     target_id = session_id or (store.latest(cwd).id if cwd is not None else store.latest().id)
     doc = build_session_audit(store, target_id, correlate_runtime_log=correlate_runtime_log)
@@ -2949,13 +2972,56 @@ def audit_review(
     default="md",
     show_default=True,
 )
+@click.option(
+    "--redact",
+    "profile",
+    type=click.Choice(["standard", "strict"]),
+    default="standard",
+    show_default=True,
+    help="脱敏档位。",
+)
+@click.option("--unsafe-no-redact", is_flag=True, help="显式关闭脱敏。")
+@click.option("--include-benign", is_flag=True, help="包含 ls/grep 等良性非零退出命令。")
+@click.option(
+    "--status",
+    "status_filter",
+    type=click.Choice(["all", "unreviewed", "flagged", "in_progress", "resolved", "approved"]),
+    default="all",
+    show_default=True,
+    help="按审核状态筛选失败登记表。",
+)
 @click.option("--out", "out_path", type=click.Path(path_type=Path), default=None)
-def audit_rsi(since: str, cwd: Path | None, fmt: str, out_path: Path | None) -> None:
+def audit_rsi(
+    since: str,
+    cwd: Path | None,
+    fmt: str,
+    profile: str,
+    unsafe_no_redact: bool,
+    include_benign: bool,
+    status_filter: str,
+    out_path: Path | None,
+) -> None:
     """输出跨会话 Failure Registry 失败登记表与 RSI 改进优先级。"""
-    from xsgent.app.audit import build_rsi_report, format_rsi_markdown, parse_since_days
+    from xsgent.app.audit import (
+        build_rsi_report,
+        format_rsi_markdown,
+        parse_since_days,
+        redact_audit_payload,
+    )
 
     days = None if since.lower() == "all" else parse_since_days(since)
-    report = build_rsi_report(SessionStore(), since_days=days, cwd=cwd)
+    raw = build_rsi_report(
+        SessionStore(),
+        since_days=days,
+        cwd=cwd,
+        include_benign_cmds=include_benign,
+        status_filter=status_filter,
+    )
+    report, _ = redact_audit_payload(
+        raw,
+        profile="none" if unsafe_no_redact else profile,  # type: ignore[arg-type]
+        workspace=str(cwd or ""),
+    )
     text = (
         json.dumps(report, ensure_ascii=False, indent=2) + "\n"
         if fmt == "json"

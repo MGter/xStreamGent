@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
+import re
 import statistics
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta
@@ -672,6 +673,9 @@ def evaluate(expression: str, *, exact: bool = False) -> Any:
         raise ToolError(f"{exc}。{_EXAMPLES}") from exc
 
 
+_MULTI_STMT_RE = re.compile(r";|\bimport\b|\bprint\s*\(|(?<![=!<>])=(?![=])")
+
+
 def _evaluate(expression: str, *, exact: bool) -> Any:
     """解析并求值；任何问题都抛 ToolError。"""
     source = expression.strip()
@@ -682,6 +686,11 @@ def _evaluate(expression: str, *, exact: bool) -> Any:
     try:
         tree = ast.parse(source, mode="eval")
     except SyntaxError as exc:
+        if _MULTI_STMT_RE.search(source):
+            raise ToolError(
+                "仅支持单个表达式（不支持 import、分号 ;、变量赋值或 print）；"
+                "多步统计请直接用 stats([...]) 或拆成多个表达式"
+            ) from exc
         raise ToolError(f"表达式语法错误：{exc.msg}") from exc
     if sum(1 for _ in ast.walk(tree)) > MAX_NODES:
         raise ToolError("表达式太复杂，请拆成多个较短的表达式")

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from xsgent.agent.session import SessionError
+from xsgent.agent.telemetry import normalize_command_prefix
 
 Record = dict[str, Any]
 
@@ -43,7 +44,12 @@ def link_tools(events: list[Record]) -> list[Record]:
                 for k in ("call_id", "tool", "status", "batch_id", "parallel_batch_size", "exec_ms")
             }
             if ev.get("tool") == "run_command" and isinstance(ev.get("cmd"), dict):
-                tool["command_prefix"] = ev["cmd"].get("command_prefix")
+                cmd = ev["cmd"]
+                prefix = normalize_command_prefix(
+                    cmd.get("command_prefix"), str(cmd.get("command_preview") or "")
+                )
+                if prefix:
+                    tool["command_prefix"] = prefix
             req["tools"].append(tool)
     return requests
 

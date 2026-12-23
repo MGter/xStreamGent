@@ -19,7 +19,7 @@ from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Click, MouseDown, MouseMove, MouseUp
 from textual.message import Message
 from textual.widget import Widget
@@ -163,11 +163,14 @@ class WelcomeBanner(Static):
         compact = bool(session.messages) or session.id == self.started
         self.set_class(compact, "compact")
         if compact:
-            body.append("✦ ", style="#d97757")
+            project = cwd.name or str(cwd)
+            body.append("● ", style="#66a3ff")
+            body.append(project, style="dim")
+            body.append(" / ", style="dim")
             body.append(session.title or "新会话", style="bold")
             body.append(
                 f"  {session.id} · {len(session.messages)} 条消息 · "
-                f"{shorten_path(cwd, max_chars=40)}",
+                f"{shorten_path(cwd, max_chars=36)}",
                 style="dim",
             )
             self.update(body)
@@ -1172,6 +1175,114 @@ class SuggestionBar(Static):
         if 0 <= index < len(self.suggestions):
             event.stop()
             self.post_message(self.Picked(self.suggestions[index]))
+
+
+class _StagedAction(Static):
+    """暂存条右侧的单个可点击按钮（↑ 直接插入 / ✎ 放回编辑 / ✕ 删除）。"""
+
+    can_focus = False
+
+    def __init__(self, label: str, item_id: str, action: str, tooltip: str, classes: str) -> None:
+        super().__init__(label, classes=f"staged-action {classes}", markup=False)
+        self._item_id = item_id
+        self._action = action
+        self.tooltip = tooltip
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        bar = self.parent
+        while bar is not None and not isinstance(bar, StagedBar):
+            bar = bar.parent
+        if bar is not None:
+            bar.post_message(StagedBar.Triggered(self._item_id, self._action))
+
+
+class StagedBar(Vertical):
+    """输入区上方的暂存区：运行中发送的消息暂存于此，本轮结束后保留等待补充或发送。"""
+
+    can_focus = False
+
+    DEFAULT_CSS = """
+    StagedBar {
+        height: auto;
+        max-height: 7;
+        margin: 0 2;
+        padding: 0 1;
+        background: $surface;
+        border: round $panel;
+    }
+    StagedBar .staged-header {
+        height: 1;
+        color: $text-muted;
+    }
+    StagedBar .staged-row {
+        height: 1;
+    }
+    StagedBar .staged-text {
+        width: 1fr;
+        height: 1;
+    }
+    StagedBar .staged-action {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin-left: 1;
+        color: $text-muted;
+    }
+    StagedBar .staged-action:hover {
+        background: $boost;
+        color: $foreground;
+    }
+    StagedBar .staged-action.inject {
+        color: $primary;
+        text-style: bold;
+    }
+    StagedBar .staged-action.remove:hover {
+        color: $error;
+    }
+    """
+
+    class Triggered(Message):
+        def __init__(self, item_id: str, action: str) -> None:
+            super().__init__()
+            self.item_id = item_id
+            self.action = action
+
+    def __init__(self) -> None:
+        super().__init__(id="staged-bar")
+        self._signature: tuple[bool, tuple[tuple[str, str], ...]] | None = None
+        self.display = False
+
+    def refresh_items(self, items: list[tuple[str, str]], *, running: bool) -> None:
+        """按 (id, text) 列表刷新暂存区；内容未变化时跳过重建。"""
+        signature = (running, tuple(items))
+        if signature == self._signature:
+            return
+        self._signature = signature
+        self.remove_children()
+        if not items:
+            self.display = False
+            return
+        self.display = True
+        hint = "等待本轮结束 · 点 ↑ 直接插入" if running else "本轮已结束 · 可补充后发送"
+        header = Text(no_wrap=True, overflow="ellipsis")
+        header.append(f"▣ 暂存区 ({len(items)})", style="bold #e5a93c")
+        header.append(f"  {hint}", style="dim")
+        self.mount(Static(header, classes="staged-header"))
+        inject_tip = "直接插入当前回合（下一次模型请求前送达）" if running else "立即发送为新回合"
+        for index, (item_id, text) in enumerate(items, start=1):
+            preview_line = " ".join(text.splitlines()).strip()
+            line = Text(no_wrap=True, overflow="ellipsis")
+            line.append(f"{index}. ", style="dim")
+            line.append(preview_line)
+            row = Horizontal(
+                Static(line, classes="staged-text"),
+                _StagedAction("↑", item_id, "inject", inject_tip, "inject"),
+                _StagedAction("✎", item_id, "take", "放回输入框编辑或补充", "take"),
+                _StagedAction("✕", item_id, "remove", "移出暂存区", "remove"),
+                classes="staged-row",
+            )
+            self.mount(row)
 
 
 class PanelCloseButton(Static):

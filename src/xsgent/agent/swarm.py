@@ -74,7 +74,8 @@ You are @{name}, a worker in a swarm. The host claims tasks for you from the sha
 Read board_read(facts_only=true) before repeating data collection. Publish reusable facts
 with board_post(fact_key=..., source=..., text=...). Verify relevance to your worktree.
 For the task in front of you: do it completely, verify it (build/tests when relevant), then
-call `task_complete` with a concise result (what changed, where, evidence). If you cannot
+call `task_complete` with a concise result (what changed, where, evidence), then finish
+with one short sentence instead of repeating the report or extra tool calls. If you cannot
 finish, call `task_release` with the reason. Use `board_post` to ask the coordinator
 (@coordinator) or other workers; read `board_read` for instructions. Create follow-up tasks
 with `task_create` if you discover separate work. Stay inside the task's write scopes."""
@@ -398,7 +399,9 @@ class SwarmRuntime:
 
         async def task_get(args: TaskIdArgs, context: ToolContext) -> str:
             del context
-            return _board_call(lambda: board.detail(args.task_id))
+            return _board_call(
+                lambda: board.detail(args.task_id, summary_only=args.summary_only)
+            )
 
         async def task_create(args: TaskCreateArgs, context: ToolContext) -> str:
             del context
@@ -456,7 +459,7 @@ class SwarmRuntime:
             ),
             Tool(
                 "task_get",
-                "查看一个任务的完整说明、依赖、结果与退回意见。只读。",
+                "查看任务说明、依赖、结果与退回意见（summary_only=true 返回精简摘要）。只读。",
                 TaskIdArgs,
                 task_get,
                 read_only=True,
@@ -701,6 +704,10 @@ class TaskListArgs(BaseModel):
 
 class TaskIdArgs(BaseModel):
     task_id: str
+    summary_only: bool = Field(
+        default=False,
+        description="true 时截断长说明与长结果，仅返回精简摘要",
+    )
 
 
 class TaskCreateArgs(TaskSpec):

@@ -16,10 +16,47 @@ CALL = "mcp_call_tool"
 DIRECT_LIMIT = 5
 
 
+COMPACT_DESC_CHARS = 160
+
+
 class SearchArgs(BaseModel):
-    query: str = Field(default="", description="按名称、服务器或描述检索，留空浏览全部")
+    query: str = Field(default="", description="按名称、服务器或描述关键词检索，留空浏览全部")
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=3, ge=1, le=5)
+    include_schema: bool = Field(
+        default=False,
+        description="多条结果时是否内嵌完整 parameters schema（默认精简以节省上下文）",
+    )
+
+
+def _compact_description(text: str) -> str:
+    single = " ".join(text.split())
+    if len(single) <= COMPACT_DESC_CHARS:
+        return single
+    return single[: COMPACT_DESC_CHARS - 1].rstrip() + "…"
+
+
+def _format_tool_entry(tool: Tool, *, full: bool) -> dict[str, Any]:
+    if full:
+        return {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.parameters_schema(),
+            "requires_approval": tool.requires_approval,
+        }
+    schema = tool.parameters_schema()
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    required = schema.get("required") if isinstance(schema, dict) else None
+    entry: dict[str, Any] = {
+        "name": tool.name,
+        "description": _compact_description(tool.description),
+        "requires_approval": tool.requires_approval,
+    }
+    if isinstance(props, dict) and props:
+        entry["parameter_names"] = list(props)
+    if isinstance(required, list) and required:
+        entry["required"] = required
+    return entry
 
 
 class CallArgs(BaseModel):
@@ -39,31 +76,50 @@ def discovery_registry(registry: ToolRegistry) -> ToolRegistry:
     servers = ", ".join(sorted({t.source[4:] for t in catalog}))
 
     async def search(args: SearchArgs, context: ToolContext) -> str:
-        words = args.query.casefold().split()
-        matches = [
-            t
-            for t in catalog
-            if all(w in f"{t.name} {t.source} {t.description}".casefold() for w in words)
-        ]
-        matches.sort(key=lambda t: (args.query.casefold() not in t.name.casefold(), t.name))
+        phrase = args.query.strip().casefold()
+        words = list(dict.fromkeys(phrase.split()))
+        scored: list[tuple[tuple[Any, ...], Tool]] = []
+        for tool in catalog:
+            name_cf = tool.name.casefold()
+            haystack = f"{name_cf} {tool.source.casefold()} {tool.description.casefold()}"
+            if not words:
+                scored.append(((0, 0, 0, 0, name_cf), tool))
+                continue
+            hits = sum(1 for w in words if w in haystack)
+            if hits == 0:
+                continue
+            name_hits = sum(1 for w in words if w in name_cf)
+            key = (
+                phrase not in name_cf,
+                hits != len(words),
+                -name_hits,
+                -hits,
+                phrase not in haystack,
+                name_cf,
+            )
+            scored.append((key, tool))
+        scored.sort(key=lambda item: item[0])
+        matches = [tool for _, tool in scored]
         page = matches[args.offset : args.offset + args.limit]
         end = args.offset + len(page)
-        return json.dumps(
-            {
-                "total": len(matches),
-                "next_offset": end if end < len(matches) else None,
-                "tools": [
-                    {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters_schema(),
-                        "requires_approval": t.requires_approval,
-                    }
-                    for t in page
-                ],
-            },
-            ensure_ascii=False,
-        )
+        full_all = args.include_schema or len(page) == 1
+        tools_payload = [
+            _format_tool_entry(
+                tool,
+                full=full_all or (bool(phrase) and phrase == tool.name.casefold()),
+            )
+            for tool in page
+        ]
+        result: dict[str, Any] = {
+            "total": len(matches),
+            "next_offset": end if end < len(matches) else None,
+            "tools": tools_payload,
+        }
+        if not full_all and len(page) > 1:
+            result["hint"] = (
+                "以上为精简目录；精确查单个工具名或传 include_schema=true 获取完整参数 schema"
+            )
+        return json.dumps(result, ensure_ascii=False)
 
     return registry.fork(
         include=lambda t: not t.source.startswith("mcp:"),
