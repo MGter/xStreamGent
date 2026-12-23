@@ -279,3 +279,39 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margi
   .activity .act, .activity .act *, .activity b.status-label.shimmer { animation: none !important; }
   .activity b.status-label.shimmer { color: var(--accent); -webkit-text-fill-color: currentColor; background: none; }
 }
+
+/* 审计与统计面板（设计 0010） */
+.audit-panel .audit-scroll { flex: 1; overflow-y: auto; padding: 4px 12px 16px; }
+.audit-panel .audit-select { width: auto; min-height: 26px; padding: 2px 6px; font-size: 12px; }
+.audit-panel .audit-body { display: grid; gap: 10px; }
+.audit-panel .audit-downloads { display: flex; flex-wrap: wrap; gap: 6px; }
+.audit-panel .audit-dl { font-size: 12px; min-height: 26px; padding: 0 8px; }
+.audit-panel .audit-meta { font-size: 12px; }
+.audit-panel .audit-empty { padding: 24px 8px; text-align: center; font-size: 13px; }
+.audit-panel .audit-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 6px; }
+.audit-panel .audit-card { background: var(--surface); border: 1px solid var(--line-soft); border-radius: var(--radius-card); padding: 10px; }
+.audit-panel .audit-card h4 { margin: 0 0 8px; font-size: 13px; }
+.audit-panel .audit-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.audit-panel .audit-sec-head h4 { margin: 0; }
+.audit-panel .audit-sec-head button { min-height: 24px; font-size: 12px; padding: 0 8px; }
+.audit-panel .audit-kpi-label { font-size: 11px; }
+.audit-panel .audit-kpi-val { font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.audit-panel .audit-svg { width: 100%; height: auto; display: block; border-radius: 4px; overflow: hidden; }
+.audit-panel .audit-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--dim); margin-top: 6px; }
+.audit-panel .audit-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+.audit-panel .audit-bar-row { display: flex; align-items: center; gap: 6px; font-size: 12px; margin: 5px 0; }
+.audit-panel .audit-bar-label { width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); flex: none; }
+.audit-panel .audit-bar-track { flex: 1; height: 10px; background: var(--boost); border-radius: 3px; overflow: hidden; }
+.audit-panel .audit-bar-track > div { height: 100%; }
+.audit-panel .audit-bar-val { width: 58px; text-align: right; font-variant-numeric: tabular-nums; flex: none; }
+.audit-panel .audit-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.audit-panel .audit-table th, .audit-panel .audit-table td { padding: 4px 6px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; }
+.audit-panel .audit-table th { color: var(--dim); font-weight: 600; }
+.audit-panel .audit-badge { display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-right: 4px; }
+.audit-panel .audit-badge.high { background: rgb(240 133 123 / .18); color: var(--red); }
+.audit-panel .audit-badge.medium { background: rgb(222 176 79 / .18); color: var(--yellow); }
+.audit-panel .audit-badge.low { background: rgb(134 183 232 / .18); color: var(--blue); }
+.audit-panel .audit-badge.ok { background: rgb(124 192 138 / .18); color: var(--green); }
+.audit-panel .audit-finding { font-size: 12px; padding: 5px 0; border-bottom: 1px solid var(--line-soft); }
+.audit-panel .audit-finding:last-child { border-bottom: none; }
+.audit-panel .audit-fix { margin-top: 2px; font-size: 11px; }

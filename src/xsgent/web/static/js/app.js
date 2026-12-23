@@ -2,6 +2,7 @@
 // 布局是一棵可自由拆分的树（layout.js）：对话、终端可以开多个，会话列表、目录、Git、子代理各一个。
 // “当前对话面板”是最近操作过的那个：状态栏、目录、Git、子代理、跟随工作区的终端都跟着它走。
 import { api, callHere, state } from "./api.js";
+import { createAuditPanel } from "./audit.js";
 import { ChatPane } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
@@ -39,7 +40,10 @@ const chatHooks = {
     }
     activeChat ??= chat;
     if (chat === activeChat) applyActive(Boolean(snapshot));
-    if (finished) refreshGit(); // 回合可能改了文件
+    if (finished) {
+      refreshGit(); // 回合可能改了文件
+      if (auditView.el.isConnected) auditView.refresh();
+    }
     layout.save();
   },
   closed(chat) {
@@ -56,6 +60,7 @@ const chatHooks = {
   remote: (chat, extra) => remoteDialog(null, extra, chat.leaving()),
 };
 
+const auditView = createAuditPanel(() => state.meta?.id ?? activeChat?.session ?? "");
 const sidePanel = (el, onFocus) => () => ({ el, focus: () => { el.focus(); onFocus?.(); } });
 const types = {
   chat: { label: "对话", duplicateHint: "再开一个面板看同一会话（输入、输出同步）", create: (pane) => new ChatPane(pane, chatHooks) },
@@ -67,6 +72,7 @@ const types = {
   files: { label: "目录", single: true, create: sidePanel(filesPanel, () => { if (root !== state.meta?.root) loadRoot(); }) },
   git: { label: "Git", single: true, create: sidePanel(gitPanel, refreshGit) },
   agents: { label: "子代理", single: true, create: sidePanel(agentsPanel) },
+  audit: { label: "审计", single: true, create: sidePanel(auditView.el, () => auditView.refresh()) },
 };
 
 /** 默认布局：用户用“设为默认布局”存过的优先，否则是内置的（宽屏：会话 + 对话；窄屏：只有对话）。 */
@@ -120,11 +126,11 @@ function targetChat() {
 
 // ---- 顶栏 -----------------------------------------------------------------------
 
-const PANEL_BUTTONS = [["sessions", "sessions"], ["files", "folder"], ["git", "git"], ["agents", "agents"], ["terminal", "terminal"]];
+const PANEL_BUTTONS = [["sessions", "sessions"], ["files", "folder"], ["git", "git"], ["agents", "agents"], ["audit", "chart"], ["terminal", "terminal"]];
 
 function drawTopbar() {
   if (!state.hello) return;
-  const labelled = (id, text) => `${text}（${keyLabel(state.keys[id])}）`;
+  const labelled = (id, text) => (state.keys[id] ? `${text}（${keyLabel(state.keys[id])}）` : text);
   const toggle = ([type, glyph]) => {
     const id = `panel.${type}`, active = layout.ofType(type).some((pane) => pane.instance.el.isConnected), { label } = types[type];
     return h("button.toggle" + (active ? ".active" : ""), {
@@ -315,6 +321,7 @@ function applyActive(sessionChanged) {
     if (filesPanel.isConnected) loadRoot();
   }
   refreshGit();
+  if (auditView.el.isConnected) auditView.refresh();
   for (const terminal of terminals()) terminal.sync();
   refreshSessions();
 }

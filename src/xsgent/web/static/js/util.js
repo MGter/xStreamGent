@@ -35,6 +35,7 @@ const ICONS = {
   maximize: "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5", restore: "M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5", swap: "M4 8h15M15 4l4 4-4 4M20 16H5M9 12l-4 4 4 4",
   shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z", sort: "M7 5v14M3.5 15.5L7 19l3.5-3.5M13 6h8M13 12h6M13 18h4", slash: "M15 4L9 20",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
+  chart: "M4 19V5M4 19h16M8 15v-4M12 15V8M16 15v-6M20 15v-3",
 };
 
 export function icon(name) {

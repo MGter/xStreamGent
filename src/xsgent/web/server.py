@@ -267,6 +267,24 @@ def create_app(hub: Hub, token: str) -> Starlette:
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def audit_multi_data(request: Request) -> Response:
+        """返回跨会话统计与 RSI 趋势 JSON（供 Web 端审计面板使用）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            from xsgent.app.audit import build_multi_session_audit, parse_since_days
+
+            since = request.query_params.get("since", "14d")
+            days = None if since == "all" else parse_since_days(since)
+            multi = await asyncio.to_thread(
+                build_multi_session_audit,
+                hub.store,
+                since_days=days,
+            )
+            return JSONResponse(multi)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def audit_export_route(request: Request) -> Response:
         """导出并下载会话审计包（json / html / md / bundle）。"""
         if not auth.allowed(request):
@@ -433,6 +451,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/api/download", download),
             Route("/api/upload", upload, methods=["POST"]),
             Route("/api/audit/data", audit_data),
+            Route("/api/audit/multi", audit_multi_data),
             Route("/api/audit/export", audit_export_route),
             WebSocketRoute("/ws", control),
             WebSocketRoute("/ws/terminal", terminal),
