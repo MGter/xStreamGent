@@ -178,6 +178,8 @@ def _message_preview(message: ChatCompletionMessageParam) -> str:
 
 def render_transcript(messages: list[ChatCompletionMessageParam], max_tokens: int) -> str:
     """把要摘要的消息渲染成文本，并按需要裁剪以适配摘要请求预算。"""
+    if max_tokens <= 0:
+        return ""
     parts = [_message_preview(message) for message in messages]
     if not parts:
         return ""
@@ -185,10 +187,20 @@ def render_transcript(messages: list[ChatCompletionMessageParam], max_tokens: in
     while len(parts) > 1 and estimate_tokens("\n\n".join(parts)) > max_tokens:
         parts.pop(0)
     text = "\n\n".join(parts)
-    # 最后一条仍过长：按字符硬截断（非 ASCII 1 字符≈1 token，按字符数截断是安全上界）
+    # 最后一条仍过长：二分查找可放入 max_tokens 的最长前缀（超小预算时省略截断标记）
     if estimate_tokens(text) > max_tokens:
-        char_budget = max(200, max_tokens - 100)
-        text = text[:char_budget] + "\n...[transcript truncated to fit request]"
+        marker = "\n...[transcript truncated to fit request]"
+        suffix = marker if estimate_tokens(marker) <= max_tokens else ""
+        low, high = 0, len(text)
+        best = 0
+        while low <= high:
+            mid = (low + high) // 2
+            if estimate_tokens(text[:mid] + suffix) <= max_tokens:
+                best = mid
+                low = mid + 1
+            else:
+                high = mid - 1
+        text = text[:best] + suffix
     return text
 
 

@@ -181,8 +181,11 @@ def _drop_old_messages(
     """
     if not turn:
         return turn, 0
-    user_message = turn[0]  # 当前用户的提问永远保留
-    rest = turn[1:]
+    # 仅当首条是 user 消息时才硬保留；历史不以 user 开头（如以 assistant(tool_calls)+tool 开头）
+    # 时，把整段 turn 纳入配对分组，避免拆散工具调用与结果
+    leading_user = _as_dict(turn[0]).get("role") == "user"
+    kept_head: list[ChatCompletionMessageParam] = [turn[0]] if leading_user else []
+    rest = turn[1:] if leading_user else turn
     # 分组：assistant（带 tool_calls）与其后的 tool 消息算一组；其他消息单独一组
     groups: list[list[ChatCompletionMessageParam]] = []
     for message in rest:
@@ -191,14 +194,14 @@ def _drop_old_messages(
         else:
             groups.append([message])  # 新的 assistant 消息或普通消息
     group_tokens = [sum(estimate_message_tokens(message) for message in group) for group in groups]
-    total = estimate_message_tokens(user_message) + sum(group_tokens)
+    total = sum(estimate_message_tokens(message) for message in kept_head) + sum(group_tokens)
     dropped = 0
     start = 0
     while start < len(groups) and total > budget:
         total -= group_tokens[start]
         dropped += len(groups[start])
         start += 1
-    remaining = [user_message, *(message for group in groups[start:] for message in group)]
+    remaining = [*kept_head, *(message for group in groups[start:] for message in group)]
     return remaining, dropped
 
 

@@ -1,7 +1,7 @@
 # 0008 分层架构重整指导
 
 日期：2026-12-22（2026-12-24 更新进度）
-状态：进行中（S0/S1/S4 已落地，`web/` 对 `cli`/`tui` 依赖已清零；S2/S3/S5/S6 待继续）。各阶段落地后在第 8 节打勾，并补对应的决策记录。
+状态：基本完成（S0/S1/S3/S4/S6 已落地；S2 部分完成，`cli.py` 仍约 2,338 行；S5 协议已收口，`prompt.py`/`project_context.py` 迁入 `agent/` 与存量私有导入清理待后续收尾）。各阶段落地后在第 8 节打勾，并补对应的决策记录。
 输入：仓库根目录的 `design.txt`（五层划分、设计目录、三条越界点）。
 前置：[设计 0005 扩展体系](0005-extensions-and-plugins.md)、
 [决策 0022 第 3 节“内核 + 外壳”](../decisions/0022-pane-layout-and-core-shell.md)。
@@ -240,31 +240,42 @@ def save(base: Settings, patch: SettingsPatch) -> SaveOutcome: ...
 每个阶段单独一个提交序列，结束时 `uv run pytest`、`uv run ruff check .`、`uv run pyright`
 全过，行为不变（除非该阶段写明）。阶段之间可以停，任何时候主干都可用。
 
-- [x] **S0 立规矩**：`tests/test_layering.py` 已落地，守护 `agent`、`app`、`web` 边界并校验导入
-  `xsgent.web.hub` / `xsgent.web.transcript` 不触发 `textual`、`xsgent.cli`、`xsgent.tui` 加载；
-  `_WEB_LEGACY_UI_IMPORTS` 已清零为 `frozenset()`（覆盖全仓的 `LAYER` 表与 R4 检查可在 S5 补齐）。
+- [x] **S0 立规矩**：`tests/test_layering.py` 已落地并升级为全仓 AST 扫描（含函数体内延迟导入与
+  `TYPE_CHECKING`）：守护 `LAYER` 表下的 R1（禁止向上依赖）、R3（前端互不依赖，存量已清零）、
+  R4（禁止新增跨模块私有导入），并维护只减不增的 `KNOWN_R1_DEBT`（1 条）与 `KNOWN_R4_DEBT`（13 条）。
+  同时保留子进程断言 `import xsgent.web.hub; import xsgent.web.transcript` 不触发 `textual`/`cli`/`tui` 加载。
 - [x] **S1 回合编排上移**：已建 `app/renderer.py`（`ChatRenderer` / `StepUsageRenderer` /
   `ActivityStatusRenderer` 协议）和 `app/turns.py`（`run_agent_turn`、`run_agent_turn_unlocked`、
   `ReasoningFolder`、`instruction_cleaning`、`preview_notes`、`system_prompt_preview`、
   `print_permission_warning`、`sandbox_backend_text`、`swarm_kwargs`、`handle_slash_command` 等）。
+  `tui/app.py`、`tui/screens.py` 与 `web/hub.py` 已全面改从 `app/` 导入（`tui → cli` 依赖清零）。
   `render.py` 与 `cli.py` 保留向后兼容重导出/薄包装（`cli.py` 通过 `llm_cls` / `is_interactive` /
-  `unlocked_runner` 保持测试 monkeypatch 兼容）；`web/hub.py` 已全面改从 `app/` 导入。
+  `unlocked_runner` 保持测试 monkeypatch 兼容）。
 - [ ] **S2 斜杠命令表**：部分完成——`app/commands.py`、`app/view/slash_menu.py` 已就位，旧分支
-  `_handle_slash_command` 已整体迁入 `app/turns.py`，`cli.py` 从 3,601 行降至 2,328 行；
-  剩余工作：逐个把 `app/turns.handle_slash_command` 旧分支迁入 `CommandSpec` 并让 `cli.py` 降到 1500 以下。
-- [ ] **S3 设置服务与身份**：`paths.py`、`identity.py`、`app/settings.py`；TUI 三个设置页和
-  `op_settings__get / __save` 改为调服务。验收：D2、D3 清空；新增测试覆盖“校验失败时一个文件
-  都不写”和名字优先级。
+  `_handle_slash_command` 已整体迁入 `app/turns.py`，`cli.py` 约 2,338 行（尚未降到 1,500 行以下）；
+  剩余工作：逐个把 `app/turns.handle_slash_command` 旧分支迁入 `CommandSpec` 并继续瘦身 `cli.py`。
+- [x] **S3 设置服务与身份**：已新建 `src/xsgent/paths.py`（L0，含 `xsgent_home`、`AGENT_NAME_ENV`、
+  `USER_NAME_ENV`），`config.py` 重导出并顶层导入 `persona.load_identity`，`persona.py` 仅从
+  `paths.py` 运行时导入，彻底打破 `config ↔ persona` 循环依赖（D3 已清零）。已新建
+  `src/xsgent/app/settings.py`（`SettingsSaveRequest` / `save_all_settings`），采用两阶段提交
+  （纯内存全量校验 → 全部通过后原子写盘）；`tui/screens.py:action_save` 与 `web/hub.py:op_settings__save`
+  已统一切换调用该服务（D2 已清零）。`tests/test_settings_atomic.py` 覆盖校验失败零写入、
+  全量落盘与名称优先级（env > `identity.json` > `config.toml` > default）。
 - [x] **S4 Web 脱离 TUI**：`tui/formatting.py`、`tui/keymap.py`、`tui/preferences.py` 实现已迁入
   `app/view/formatting.py`、`app/view/keymap.py`、`app/preferences.py`；`tui/explorer.py` 非 UI 函数
   迁入 `app/view/files.py`；`tui/widgets.py` 斜杠菜单迁入 `app/view/slash_menu.py`；
   `shorten_path`、`subagent_state`、`read_file_lexer`、`usage_line`、`close_in_background`、
-  `format_count` 迁入 `app/view/display.py`。原 `tui/*` 保留重导出兼容既有测试与内部引用。
-  验收：`web/hub.py`、`web/transcript.py` 对 `cli`/`tui` 依赖清零，`tests/test_layering.py`
-  子进程断言 `import xsgent.web.hub; import xsgent.web.transcript` 不加载 `textual` 通过。
-- [ ] **S5 内核收口**：`prompt.py`、`project_context.py` 进 `agent/`；加 `WorkspaceBackend`，
-  `ToolRegistry.remote` 的类型改成协议。验收：D6–D8 清空，白名单为空。
-- [ ] **S6 文档归位**：按第 10 节写分层文档，更新 `AGENTS.md` 的目录一节。
+  `format_count` 迁入 `app/view/display.py`；`sparkline` / `stacked_bar` / `format_stats` 展示渲染
+  已迁入 `app/view/stats_view.py`（`app/turns.py`、`tui/widgets.py` 已切换；`agent/stats.py`
+  暂留同名兼容实现以保持既有测试兼容）。原 `tui/*` 保留重导出兼容既有测试与内部引用。
+  验收：`web/hub.py`、`web/transcript.py` 对 `cli`/`tui` 依赖清零，`commands.assistant_texts`
+  已公开并去除 `web/hub.py` 与 `tui/app.py` 上的 `reportPrivateUsage` 忽略注释。
+- [ ] **S5 内核收口**：部分完成——已新建 `src/xsgent/agent/workspace.py` 定义 `WorkspaceBackend` /
+  `WorkspaceTarget` 协议，`ToolRegistry.remote` 类型已改为 `WorkspaceBackend | None`，清除
+  `agent → remote` 直接依赖（D7 已清零）；剩余工作：`prompt.py` / `project_context.py` 迁入
+  `agent/`（D6）、清理 `KNOWN_R1_DEBT`（1 条）与 `KNOWN_R4_DEBT`（13 条）。
+- [x] **S6 文档归位**：已新建 `docs/architecture/00-总览.md`（分层图、L0–L4 模块归属表、
+  R1–R7 规则、C1–C5 契约、`docs/decisions/` 按层索引）并更新 `AGENTS.md` 目录说明。
 
 顺序的理由：S1 最机械、收益最大；S2 依赖 S1 里搬出来的辅助函数；S3 与 S2 相互独立，可以并行；
 S4 要等 S2（斜杠菜单的数据来源变了）；S5 碰内核，放最后，前面的层稳定了再动。

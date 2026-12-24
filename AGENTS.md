@@ -4,17 +4,19 @@
 `xsgent`：从零实现的命令行编码 agent（Python ≥ 3.12，src 布局）。入口 `xsgent.cli:main`（`pyproject.toml` 的 `[project.scripts]`）。
 
 ## 目录
-- `src/xsgent/cli.py`：CLI 入口与斜杠命令表 `SLASH_COMMANDS`、参数候选 `_slash_candidates`。
-- `src/xsgent/agent/`：agent 循环（`loop.py`）、工具（`tools.py`、`search_tools.py`）、会话、权限/沙箱、子代理、蜂群、目标验收、压缩等。
+- `src/xsgent/paths.py`：L0 基础路径（`xsgent_home()`）与身份环境变量常量（打破 `config ↔ persona` 循环依赖）。
+- `src/xsgent/app/`：L3 应用服务层，供 CLI/TUI/Web 共用（`turns.py` 回合编排、`commands.py` 斜杠命令、`settings.py` 两阶段原子设置保存、`preferences.py` 界面偏好、`providers.py` 模型来源、`renderer.py` 渲染协议、`scheduler.py` 调度、`audit/` 审计、`view/` 无 UI 依赖的展示辅助含 `stats_view.py`）。
+- `src/xsgent/cli.py`：CLI 入口与行模式交互循环（斜杠命令与回合编排委托 `xsgent.app`）。
+- `src/xsgent/agent/`：L1 内核（`loop.py`、`tools.py`、`workspace.py` `WorkspaceBackend` 协议、`search_tools.py`、会话、权限/沙箱、子代理、蜂群、目标验收、压缩、统计等）。
 - `src/xsgent/tui/`：Textual TUI（`app.py`、`widgets.py`、`screens.py`、`renderer.py` …）。
 - `src/xsgent/web/`：`xsgent web` 浏览器界面（`server.py` 认证与传输、`hub.py` 会话与操作、`static/` 无构建步骤的前端，`static/vendor/` 是第三方库，不手改）。
 - `src/xsgent/terminal.py`：TUI 与 Web 共用的 PTY 终端后端。
 - `src/xsgent/extensions/`：扩展层（插件、skill、hooks、MCP 客户端）。
 - `src/xsgent/remote/`：`--remote` 经 SSH 映射远端工作区。
-- `tests/`：pytest 测试（`test_tui.py` 以无头 Textual `run_test` 驱动 TUI）。
+- `tests/`：pytest 测试（`test_tui.py` 以无头 Textual `run_test` 驱动 TUI，`test_layering.py` 静态分层守卫，`test_settings_atomic.py` 原子设置测试）。
 - `scripts/`：`package.sh` 打包、`install.sh` 随包分发的安装脚本。
 - `evals/`：评测任务与运行脚本 `evals/run.py`。
-- `docs/`：需求、决策（`decisions/`）、设计（`designs/`）、调研（`research/`）。
+- `docs/`：需求、架构总览（`architecture/`）、决策（`decisions/`）、设计（`designs/`）、调研（`research/`）。
 
 ## 常用命令（在仓库根目录，uv 环境）
 - 测试：`uv run pytest`（可加文件/用例，如 `uv run pytest tests/test_tui.py`）

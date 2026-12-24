@@ -275,10 +275,15 @@ class ExpertsEditor(_ListEditor):
         self._sync_picked()
         self._fill_skills()
 
-    def save(self) -> None:
+    def collect(self) -> list[feat.ExpertConfig]:
+        """提交当前表单内容并返回内存中的专家列表（不写盘）。"""
         self.commit()
-        feat.check_experts(self.items)
-        feat.save_experts(self.items)
+        return list(self.items)
+
+    def save(self) -> None:
+        items = self.collect()
+        feat.check_experts(items)
+        feat.save_experts(items)
 
 
 def _skill_label(name: str, skill: feat.Skill | None) -> Text:
@@ -358,10 +363,15 @@ class HooksEditor(_ListEditor):
             enabled=self.query_one("#hook-enabled", Switch).value,
         )
 
-    def save(self) -> None:
+    def collect(self) -> list[feat.HookConfig]:
+        """提交当前表单内容并返回内存中的钩子列表（不写盘）。"""
         self.commit()
-        feat.check_hooks(self.items)
-        feat.save_hooks(self.items)
+        return list(self.items)
+
+    def save(self) -> None:
+        items = self.collect()
+        feat.check_hooks(items)
+        feat.save_hooks(items)
 
 
 class SkillsEditor(Vertical):
@@ -404,10 +414,13 @@ class SkillsEditor(Vertical):
     def _stop(self, event: Switch.Changed) -> None:
         event.stop()
 
-    def save(self) -> None:
-        disabled = {
+    def collect(self) -> set[str]:
+        """返回当前界面勾选后应停用的 skill 名集合（不写盘）。"""
+        return {
             skill.name
             for index, skill in enumerate(self.skills)
             if not self.query_one(f"#skill-{index}", Switch).value
         }
-        feat.save_disabled_skills(disabled)
+
+    def save(self) -> None:
+        feat.save_disabled_skills(self.collect())

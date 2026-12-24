@@ -258,7 +258,7 @@ def _content_text(content: Any) -> str:
     return ""
 
 
-def _assistant_texts(session: Session) -> list[str]:
+def assistant_texts(session: Session) -> list[str]:
     """会话里的助手回答文本（最近的在前）。"""
     texts: list[str] = []
     for message in reversed(session.messages):
@@ -271,6 +271,9 @@ def _assistant_texts(session: Session) -> list[str]:
         if text:
             texts.append(text)
     return texts
+
+
+_assistant_texts = assistant_texts  # 兼容旧引用
 
 
 def osc52_sequence(text: str) -> str:
@@ -648,7 +651,7 @@ async def _handle_copy(ctx: CommandContext, argument: str) -> CommandResult:
     if number < 1:
         ctx.renderer.error("用法：/copy [N]（N 为正整数，默认 1）")
         return CommandResult(ctx.session)
-    texts = _assistant_texts(ctx.session)
+    texts = assistant_texts(ctx.session)
     if number > len(texts):
         ctx.renderer.warning(f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。")
         return CommandResult(ctx.session)

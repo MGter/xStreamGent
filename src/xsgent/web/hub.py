@@ -38,16 +38,15 @@ from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
 from xsgent.app.commands import CompletionContext
 from xsgent.app.preferences import (
-    edited_settings,
     last_session,
     load_collapsed_workspaces,
     load_tui_settings,
     load_workspace_order,
     merge_workspace_order,
     save_collapsed_workspaces,
-    save_settings,
     save_workspace_order,
 )
+from xsgent.app.settings import SettingsSaveRequest, save_all_settings
 from xsgent.app.turns import (
     EFFORT_LABELS,
     effective_effort,
@@ -75,7 +74,7 @@ from xsgent.app.view.display import (
     subagent_state,
 )
 from xsgent.app.view.formatting import prettify_arguments, write_file_change
-from xsgent.app.view.keymap import ACTIONS, DEFAULT_KEYS, load_keymap, save_keymap
+from xsgent.app.view.keymap import ACTIONS, DEFAULT_KEYS, load_keymap
 from xsgent.app.view.slash_menu import SLASH_COMMAND_DESCRIPTIONS, build_slash_menu_items
 from xsgent.attachments import (
     MAX_ATTACHMENTS_PER_MESSAGE,
@@ -86,15 +85,11 @@ from xsgent.attachments import (
 from xsgent.config import (
     API_KINDS,
     DEFAULT_PROVIDER_ID,
-    SUGGEST_COUNT_MAX,
-    SUGGEST_COUNT_MIN,
     ProviderConfig,
     Settings,
     default_provider,
     find_model_price,
     model_display,
-    normalize_display_name,
-    normalize_reasoning_effort,
 )
 from xsgent.extensions import features as feat
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
@@ -943,7 +938,7 @@ class Hub:
                     view.renderer.error("用法：/copy [N]（N 为正整数，默认 1）")
                     return {}
                 number = int(argument)
-            texts = commands._assistant_texts(view.session)  # pyright: ignore[reportPrivateUsage]
+            texts = commands.assistant_texts(view.session)
             if number > len(texts):
                 view.renderer.warning(f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。")
                 return {}
@@ -1902,176 +1897,78 @@ class Hub:
         return (await provider_service.test_provider(self.settings, provider, model)).payload()
 
     async def op_settings__save(self, client: Client, args: dict[str, Any]) -> dict[str, str]:
-        """先校验全部内容再写文件：有一处不合法就什么都不保存。"""
-        settings = edited_settings(
-            self.base,
-            _text(args, "model"),
-            _text(args, "baseUrl"),
-            _text(args, "proxy"),
-            _text(args, "judgeModel"),
-        )
-        choices: dict[str, Any] = {}
+        """委托统一原子设置服务：先完整校验再落盘，任意一处不合法都零写入。"""
+        del client
+        request_kwargs: dict[str, Any] = {
+            "base": self.base,
+            "current": self.settings,
+            "model": _text(args, "model"),
+            "base_url": _text(args, "baseUrl"),
+            "proxy": _text(args, "proxy"),
+            "judge_model": _text(args, "judgeModel"),
+            "user_name": _text(args, "userName"),
+            "agent_name": _text(args, "agentName"),
+            "suggest_next": bool(args.get("suggestNext")),
+            "suggest_count": args.get("suggestCount", self.settings.suggest_count),
+            "experts": args.get("experts", []),
+            "hooks": args.get("hooks", []),
+            "keys": args.get("keys"),
+            "disabled_skills": args.get("disabledSkills", []),
+            "soul": _text(args, "soul"),
+            "user_profile": _text(args, "userProfile"),
+        }
         if "api" in args:
-            if args["api"] not in API_KINDS:
-                raise HubError("默认来源的接口形式不合法")
-            choices["api"] = args["api"]
+            request_kwargs["api"] = args["api"]
         if "reasoningEffort" in args:
-            choices["reasoning_effort"] = normalize_reasoning_effort(args["reasoningEffort"])
+            request_kwargs["reasoning_effort"] = args["reasoningEffort"]
         if "reasoningOffValue" in args:
-            raw_off = args.get("reasoningOffValue")
-            choices["reasoning_off_value"] = (
-                raw_off.strip() if isinstance(raw_off, str) and raw_off.strip() else None
-            )
+            request_kwargs["reasoning_off_value"] = args["reasoningOffValue"]
         if "auxModels" in args and isinstance(args["auxModels"], dict):
-            from xsgent.config import AuxModelsConfig, normalize_model_name
-
-            raw_aux = args["auxModels"]
-            aux_updates: dict[str, str | None] = {}
-            for key in ("title", "suggest", "compaction", "judge", "instructions_clean"):
-                if key in raw_aux:
-                    val = str(raw_aux[key] or "").strip()
-                    aux_updates[key] = (
-                        normalize_model_name(val, f"aux_models.{key}") if val else None
-                    )
-            if aux_updates:
-                merged_aux = self.settings.aux_models.model_copy(update=aux_updates)
-                if not isinstance(merged_aux, AuxModelsConfig):
-                    merged_aux = AuxModelsConfig(**aux_updates)
-                choices["aux_models"] = merged_aux
-                if "judge" in aux_updates:
-                    choices["judge_model"] = aux_updates["judge"]
-                if "instructions_clean" in aux_updates:
-                    choices["instructions_clean_model"] = aux_updates["instructions_clean"]
+            request_kwargs["aux_models"] = args["auxModels"]
         if "additionalDirs" in args:
-            raw_dirs = args["additionalDirs"]
-            if isinstance(raw_dirs, str):
-                lines = [part.strip() for part in raw_dirs.splitlines() if part.strip()]
-            elif isinstance(raw_dirs, list):
-                lines = [str(part).strip() for part in raw_dirs if str(part).strip()]
-            else:
-                raise HubError("额外工作区目录必须是字符串列表或换行分隔文本")
-            parsed_dirs: list[Path] = []
-            for item in lines:
-                path = Path(os.path.abspath(os.path.expanduser(item)))
-                if path not in parsed_dirs:
-                    parsed_dirs.append(path)
-            choices["additional_dirs"] = tuple(parsed_dirs)
-        managed = (
-            provider_service.parse_providers(args["providers"], self.settings.providers)
-            if "providers" in args
-            else None
-        )
-        settings = settings.model_copy(update=choices)
-        user_name = normalize_display_name(_text(args, "userName"), "用户名称")
-        agent_name = normalize_display_name(_text(args, "agentName"), "助手名称")
-        raw_suggest_count = args.get("suggestCount", self.settings.suggest_count)
-        if isinstance(raw_suggest_count, bool):
-            raise HubError("下一问建议条数不合法")
-        try:
-            suggest_count = int(raw_suggest_count)
-        except (TypeError, ValueError) as exc:
-            raise HubError("下一问建议条数不合法") from exc
-        if not SUGGEST_COUNT_MIN <= suggest_count <= SUGGEST_COUNT_MAX:
-            raise HubError(f"下一问建议条数必须在 {SUGGEST_COUNT_MIN}-{SUGGEST_COUNT_MAX} 之间")
-        subagent_updates: dict[str, Any] = {}
+            request_kwargs["additional_dirs"] = args["additionalDirs"]
+        if "providers" in args:
+            request_kwargs["providers"] = args["providers"]
+            request_kwargs["provider_existing"] = self.settings.providers
         if "subagentModel" in args:
-            raw_sm = _text(args, "subagentModel").strip()
-            subagent_updates["subagent_model"] = raw_sm or None
+            request_kwargs["subagent_model"] = _text(args, "subagentModel")
         if "subagentReasoningEffort" in args:
-            raw_se = _text(args, "subagentReasoningEffort").strip().lower()
-            subagent_updates["subagent_reasoning_effort"] = (
-                None
-                if raw_se in ("", "inherit", "auto", "default")
-                else normalize_reasoning_effort(raw_se)
-            )
+            request_kwargs["subagent_reasoning_effort"] = _text(args, "subagentReasoningEffort")
         if "subagentTimeoutSeconds" in args:
-            raw_st = args["subagentTimeoutSeconds"]
-            if isinstance(raw_st, bool):
-                raise HubError("子代理超时必须是正整数（秒）")
-            try:
-                sub_timeout = int(raw_st)
-            except (TypeError, ValueError) as exc:
-                raise HubError("子代理超时必须是正整数（秒）") from exc
-            if not 1 <= sub_timeout <= 3600:
-                raise HubError("子代理超时必须在 1-3600 秒之间")
-            subagent_updates["subagent_timeout_seconds"] = sub_timeout
+            request_kwargs["subagent_timeout_seconds"] = args["subagentTimeoutSeconds"]
         if "maxSubagentDepth" in args:
-            raw_md = args["maxSubagentDepth"]
-            if isinstance(raw_md, bool):
-                raise HubError("子代理最大深度必须是非负整数")
-            try:
-                max_depth = int(raw_md)
-            except (TypeError, ValueError) as exc:
-                raise HubError("子代理最大深度必须是非负整数") from exc
-            if not 0 <= max_depth <= 5:
-                raise HubError("子代理最大深度必须在 0-5 之间")
-            subagent_updates["max_subagent_depth"] = max_depth
+            request_kwargs["max_subagent_depth"] = args["maxSubagentDepth"]
         if "maxActiveSubagents" in args:
-            raw_ma = args["maxActiveSubagents"]
-            if isinstance(raw_ma, bool):
-                raise HubError("子代理最大并发数必须是正整数")
-            try:
-                max_active = int(raw_ma)
-            except (TypeError, ValueError) as exc:
-                raise HubError("子代理最大并发数必须是正整数") from exc
-            if not 1 <= max_active <= 32:
-                raise HubError("子代理最大并发数必须在 1-32 之间")
-            subagent_updates["max_active_subagents"] = max_active
+            request_kwargs["max_active_subagents"] = args["maxActiveSubagents"]
         if "subagentInheritMcp" in args:
-            subagent_updates["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
-        settings = settings.model_copy(
-            update={
-                "user_name": user_name,
-                "agent_name": agent_name,
-                "suggest_next": bool(args.get("suggestNext")),
-                "suggest_count": suggest_count,
-                **subagent_updates,
-            }
-        )
-        experts = [feat.ExpertConfig.model_validate(item) for item in args.get("experts", [])]
-        hooks = [feat.HookConfig.model_validate(item) for item in args.get("hooks", [])]
-        feat.check_experts(experts)
-        feat.check_hooks(hooks)
-        keys = args.get("keys")
-        if not isinstance(keys, dict):
+            request_kwargs["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
+        if not isinstance(request_kwargs["keys"], dict):
             raise HubError("快捷键设置不合法")
-        save_keymap(keys)  # 自带校验，失败时抛 ValueError 且不写文件
-        feat.save_experts(experts)
-        feat.save_hooks(hooks)
-        feat.save_disabled_skills({str(name) for name in args.get("disabledSkills", [])})
-        if managed is not None:  # 来源不随 tui-settings.json 存：有自己的文件，密钥在里面
-            self.base = provider_service.apply_providers(self.base, managed)
-            settings = settings.model_copy(update={"providers": self.base.providers})
-        else:
-            settings = settings.model_copy(update={"providers": self.settings.providers})
-        save_settings(self.base, settings)
-        persona.write_text(persona.soul_path(), _text(args, "soul"))
-        persona.write_text(persona.user_profile_path(), _text(args, "userProfile"))
-        names_changed = (user_name, agent_name) != (
-            self.settings.user_name,
-            self.settings.agent_name,
-        )
-        refresh_models = (settings.base_url, settings.providers) != (
-            self.settings.base_url,
-            self.settings.providers,
-        )
-        self.settings = settings
+        try:
+            result = save_all_settings(SettingsSaveRequest(**request_kwargs))
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
+        self.base = result.base
+        self.settings = result.settings
         view = self.views.get(_text(args, "session"))
-        if names_changed:
-            persona.save_identity(user_name=user_name, agent_name=agent_name)
-            if view is not None:  # 与 TUI 一致：当前会话跟着改名
-                view.session.set_names(user_name=user_name, agent_name=agent_name)
-                view.renderer.set_names(user_name=user_name, agent_name=agent_name)
-                self._synced(view.session)
-        if refresh_models:
-            self._spawn(model_catalog.refresh_in_background(settings), "models")
+        if result.names_changed and view is not None:  # 与 TUI 一致：当前会话跟着改名
+            view.session.set_names(
+                user_name=self.settings.user_name,
+                agent_name=self.settings.agent_name,
+            )
+            view.renderer.set_names(
+                user_name=self.settings.user_name,
+                agent_name=self.settings.agent_name,
+            )
+            self._synced(view.session)
+        if result.refresh_models:
+            self._spawn(model_catalog.refresh_in_background(self.settings), "models")
         for item in self.views.values():
-            if not settings.suggest_next:
+            if not self.settings.suggest_next:
                 self._cancel_suggestions(item)
             self._publish(item, {"type": "meta", "meta": self._meta(item)})
-        merged = load_keymap()
-        self.broadcast({"type": "keys", "keys": merged})
-        return merged
+        self.broadcast({"type": "keys", "keys": result.keys})
+        return result.keys
 
     # ---- 远程工作区 -----------------------------------------------------------------
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -700,7 +701,7 @@ def format_elapsed(seconds: float, *, precise: bool = False) -> str:
     - 结束汇总 `precise=True`：`<60s` 保留一位小数（`4.2s`）；`>=60s` 统一 `1m05s`，
       `>=1h` 统一 `1h02m`。
     """
-    if seconds < 0:
+    if not math.isfinite(seconds) or seconds < 0:
         seconds = 0.0
     if precise and seconds < 59.95:
         return f"{seconds:.1f}s"

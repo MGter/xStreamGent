@@ -1,6 +1,6 @@
 """Harness 故障注入（Fault Injection）评测套件。
 
-使用 Fake LLM、真实内置工具/运行时与临时工作区，低成本且确定性地覆盖 10 类真实故障：
+使用 Fake LLM、真实内置工具/运行时与临时工作区，低成本且确定性地覆盖 15 类真实故障：
 1. 首字前断流自动重试成功 vs 已产出部分内容后断流报错不误判完成；
 2. 工具参数 JSON 损坏 / 截断（finish_reason="length" 与非法 JSON）绝不执行副作用工具并恢复或中止；
 3. 文件未读先写（FILE_UNREAD_BEFORE_WRITE）与外部修改（FILE_STALE_MTIME）拒绝覆盖并附带行号预览；
@@ -10,15 +10,22 @@
 7. Swarm 否定验收（"未验收通过" / "do not approve" / 未调用 task_review）绝不自动放行；
 8. 任务中途取消（asyncio.CancelledError）后正确收尾且不遗留失控后台任务；
 9. 上下文压缩触发后保留关键目标/约束并继续完成，以及子代理连续无进展压缩止损；
-10. 只解释不修改任务：校验工作区文件在执行前后完全零变更（git status clean / 内容哈希一致）。
+10. 只解释不修改任务：校验工作区文件在执行前后完全零变更（git status clean / 内容哈希一致）；
+11. 磁盘写满（ENOSPC）：write_file 返回清晰错误并优雅恢复，会话落盘封装为 SessionError；
+12. 进程级信号触发回合取消：运行中命令及其子进程树被回收且回合记为 cancelled；
+13. 运行中 MCP 断线降级：首步可用、第二步断开后记录 MCP_TOOL_ERROR/MCP_DISCONNECTED 并降级完成；
+14. 端到端工具超时恢复：run_command 首次超时记为 COMMAND_TIMEOUT，下一步调整方案成功完成；
+15. 沙箱拒绝后的任务续跑：写工作区外路径触发 SANDBOX_DENIED 后改用合法替代路径继续完成。
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Sequence
@@ -42,12 +49,19 @@ from xsgent.agent.loop import (
     AgentError,
 )
 from xsgent.agent.permissions import SandboxMode
-from xsgent.agent.session import Session, SessionStore
+from xsgent.agent.sandbox_linux import ConfinedArgv, SandboxProvider
+from xsgent.agent.session import Session, SessionError, SessionStore
 from xsgent.agent.swarm import SwarmRuntime, Worker
 from xsgent.agent.telemetry import detect_masked_verify_failure
 from xsgent.agent.tools import Tool, ToolRegistry, build_default_registry
 from xsgent.app.audit.aggregator import build_session_audit
-from xsgent.config import Settings
+from xsgent.config import McpServerConfig, Settings
+from xsgent.extensions.mcp_client import (
+    McpManager,
+    McpServerState,
+    McpToolInfo,
+    sanitize_tool_name,
+)
 from xsgent.llm import (
     LLM,
     AssistantTurn,
@@ -954,3 +968,392 @@ async def test_explain_only_task_leaves_workspace_completely_clean(tmp_path: Pat
     )
     assert write_exec["status"] == "denied"
     assert write_exec["reason_code"] == "SANDBOX_DENIED"
+
+
+# ---------- (11) 磁盘写满 ENOSPC 保护与恢复 ----------
+
+
+async def test_enospc_write_file_recovers_and_session_wraps_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """write_file 遇 ENOSPC 返回清晰错误且主循环优雅恢复；会话落盘封装为 SessionError。"""
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(cwd=tmp_path)
+    registry = build_default_registry(tmp_path)
+
+    full_target = tmp_path / "full.txt"
+    orig_write_text = Path.write_text
+
+    def _enospc_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        if self.resolve() == full_target.resolve():
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_write_text(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", _enospc_write_text)
+
+    llm = _ScriptedLLM(
+        [
+            (
+                "",
+                [
+                    ToolCall(
+                        id="w_full",
+                        name="write_file",
+                        arguments=json.dumps({"path": "full.txt", "content": "payload"}),
+                    )
+                ],
+                "tool_calls",
+            ),
+            ("检测到磁盘已满（ENOSPC），已停止写入并安全结束", [], "stop"),
+        ]
+    )
+    agent = _make_agent(llm, registry, session)
+    answer = await agent.run(session, "写入 full.txt")
+
+    assert "磁盘已满" in answer
+    assert not full_target.exists()
+    events = _read_events(store, session)
+    w_exec = next(
+        ev
+        for ev in events
+        if ev.get("type") == "tool/executed" and ev.get("call_id") == "w_full"
+    )
+    assert w_exec["status"] == "failed"
+    tool_msg = next(
+        ev["message"]["content"]
+        for ev in events
+        if ev.get("type") == "message"
+        and ev["message"].get("role") == "tool"
+        and ev["message"].get("tool_call_id") == "w_full"
+    )
+    assert "写入文件失败" in tool_msg
+    assert "No space left on device" in tool_msg
+    turn_done = [ev for ev in events if ev.get("type") == "turn/completed"][-1]
+    assert turn_done["status"] == "completed"
+
+    # 验证会话落盘遇到 ENOSPC 时转换为结构化 SessionError，不裸露 OSError
+    orig_os_write = os.write
+    session_path = store.path_for(session.id).resolve()
+
+    def _enospc_os_write(fd: int, data: bytes) -> int:
+        # 仅在写入会话文件时注入 ENOSPC
+        if os.fstat(fd).st_ino == session_path.stat().st_ino:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return orig_os_write(fd, data)
+
+    monkeypatch.setattr(os, "write", _enospc_os_write)
+    with pytest.raises(SessionError, match="No space left on device"):
+        store.append_event(
+            session.id,
+            {"type": "message", "message": {"role": "user", "content": "x"}},
+        )
+
+
+# ---------- (12) 进程级信号触发回合取消并回收子进程树 ----------
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # 排除已退出但尚未 wait 的僵尸进程
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        parts = stat_path.read_text(encoding="utf-8").split()
+        if len(parts) > 2 and parts[2] == "Z":
+            return False
+    return True
+
+
+async def test_signal_cancellation_reaps_running_command_process_tree(tmp_path: Path) -> None:
+    """运行中命令被进程信号触发取消后，父子进程树均被回收且回合记为 cancelled。"""
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(cwd=tmp_path)
+    session.set_permission(SandboxMode.DANGER_FULL_ACCESS)
+    registry = build_default_registry(tmp_path)
+
+    pid_file = tmp_path / "pids.json"
+    script = (
+        "import json, os, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(pid_file)!r}, 'w').write(json.dumps([os.getpid(), child.pid])); "
+        "time.sleep(60)"
+    )
+    cmd = f"{sys.executable} -c {json.dumps(script)}"
+    llm = _ScriptedLLM(
+        [
+            (
+                "",
+                [
+                    ToolCall(
+                        id="c_long",
+                        name="run_command",
+                        arguments=json.dumps({"command": cmd, "timeout_seconds": 30}),
+                    )
+                ],
+                "tool_calls",
+            ),
+            ("不应到达", [], "stop"),
+        ]
+    )
+    agent = _make_agent(llm, registry, session)
+    task = asyncio.create_task(agent.run(session, "运行长耗时子进程"))
+
+    # 注册 SIGUSR1 处理器以模拟进程级中断信号触发回合取消
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGUSR1, task.cancel)
+    try:
+        for _ in range(100):
+            if pid_file.exists():
+                raw = pid_file.read_text(encoding="utf-8").strip()
+                if raw.endswith("]"):
+                    break
+            await asyncio.sleep(0.05)
+        assert pid_file.exists(), "测试子进程未及时写出 PID 文件"
+        parent_pid, child_pid = json.loads(pid_file.read_text(encoding="utf-8"))
+        assert _pid_alive(parent_pid) and _pid_alive(child_pid)
+
+        os.kill(os.getpid(), signal.SIGUSR1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=10)
+    finally:
+        loop.remove_signal_handler(signal.SIGUSR1)
+
+    # 等待内核完成进程树回收
+    for _ in range(50):
+        if not _pid_alive(parent_pid) and not _pid_alive(child_pid):
+            break
+        await asyncio.sleep(0.05)
+    assert not _pid_alive(parent_pid)
+    assert not _pid_alive(child_pid)
+
+    turn_done = [ev for ev in _read_events(store, session) if ev.get("type") == "turn/completed"]
+    assert turn_done and turn_done[-1]["status"] == "cancelled"
+    assert turn_done[-1]["error_code"] == "CANCELLED"
+
+
+# ---------- (13) 运行中 MCP 断线降级 ----------
+
+
+async def test_mcp_disconnect_mid_run_records_error_and_degrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MCP 首步可用、第二步中途断开后，记录 MCP_TOOL_ERROR/MCP_DISCONNECTED 并降级完成。"""
+    cfg = McpServerConfig(name="docs", command="fake-mcp", trust=True)
+    manager = McpManager([cfg], root=tmp_path, log_dir=tmp_path / "mcp-logs")
+    conn = manager._connections["docs"]
+
+    async def _direct_run(coro: Any) -> Any:
+        return await coro
+
+    monkeypatch.setattr(manager, "_run", _direct_run)
+
+    call_count = 0
+
+    class _DroppingClient:
+        async def call_tool(self, tool: str, arguments: dict[str, Any]) -> Any:
+            nonlocal call_count
+            del tool, arguments
+            call_count += 1
+            if call_count == 1:
+                return SimpleNamespace(
+                    content=[SimpleNamespace(type="text", text="doc-hit: v1")],
+                    is_error=False,
+                    structured_content=None,
+                )
+            conn.state = McpServerState.FAILED
+            conn.client = None
+            conn.error = "broken pipe"
+            raise ConnectionError("broken pipe")
+
+    qualified = sanitize_tool_name("docs", "lookup")
+    conn.state = McpServerState.READY
+    conn.client = _DroppingClient()
+    conn.tools = [
+        McpToolInfo(
+            server="docs",
+            name="lookup",
+            qualified_name=qualified,
+            description="查询文档",
+            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+            trusted=True,
+        )
+    ]
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(cwd=tmp_path)
+    registry = ToolRegistry(tmp_path)
+    for tool in manager.registry_tools():
+        registry.register(tool)
+
+    llm = _ScriptedLLM(
+        [
+            ("", [ToolCall(id="m1", name=qualified, arguments='{"q": "init"}')], "tool_calls"),
+            ("", [ToolCall(id="m2", name=qualified, arguments='{"q": "next"}')], "tool_calls"),
+            ("", [ToolCall(id="m3", name=qualified, arguments='{"q": "retry"}')], "tool_calls"),
+            ("MCP 已断开，已基于首步 doc-hit: v1 降级完成", [], "stop"),
+        ]
+    )
+    agent = _make_agent(llm, registry, session)
+    answer = await agent.run(session, "查询文档并总结")
+
+    assert "降级完成" in answer
+    assert call_count == 2
+    events = _read_events(store, session)
+    exec_by_id = {
+        ev["call_id"]: ev for ev in events if ev.get("type") == "tool/executed"
+    }
+    assert exec_by_id["m1"]["status"] == "ok"
+    assert exec_by_id["m1"]["source"] == "mcp:docs"
+    assert exec_by_id["m2"]["status"] == "failed"
+    assert exec_by_id["m2"]["reason_code"] == "MCP_TOOL_ERROR"
+    assert exec_by_id["m3"]["status"] == "failed"
+    assert exec_by_id["m3"]["reason_code"] == "MCP_DISCONNECTED"
+    turn_done = [ev for ev in events if ev.get("type") == "turn/completed"][-1]
+    assert turn_done["status"] == "completed"
+
+
+# ---------- (14) 端到端工具超时恢复 ----------
+
+
+async def test_command_timeout_recovers_on_next_step_with_telemetry(tmp_path: Path) -> None:
+    """run_command 首次超时记为 COMMAND_TIMEOUT，模型调整方案后下一步成功完成。"""
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(cwd=tmp_path)
+    session.set_permission(SandboxMode.DANGER_FULL_ACCESS)
+    registry = build_default_registry(tmp_path)
+
+    slow_cmd = f"{sys.executable} -c \"import time; time.sleep(10)\""
+    fast_cmd = f"{sys.executable} -c \"print('recovered-ok')\""
+    llm = _ScriptedLLM(
+        [
+            (
+                "",
+                [
+                    ToolCall(
+                        id="t_slow",
+                        name="run_command",
+                        arguments=json.dumps({"command": slow_cmd, "timeout_seconds": 0.25}),
+                    )
+                ],
+                "tool_calls",
+            ),
+            (
+                "",
+                [
+                    ToolCall(
+                        id="t_fast",
+                        name="run_command",
+                        arguments=json.dumps({"command": fast_cmd, "timeout_seconds": 5}),
+                    )
+                ],
+                "tool_calls",
+            ),
+            ("已从超时恢复：recovered-ok", [], "stop"),
+        ]
+    )
+    agent = _make_agent(llm, registry, session)
+    answer = await agent.run(session, "运行任务")
+
+    assert answer == "已从超时恢复：recovered-ok"
+    events = _read_events(store, session)
+    exec_by_id = {ev["call_id"]: ev for ev in events if ev.get("type") == "tool/executed"}
+    assert exec_by_id["t_slow"]["status"] == "timeout"
+    assert exec_by_id["t_slow"]["reason_code"] == "COMMAND_TIMEOUT"
+    assert exec_by_id["t_slow"]["cmd"]["timed_out"] is True
+    assert exec_by_id["t_fast"]["status"] == "ok"
+    assert exec_by_id["t_fast"]["cmd"]["exit_code"] == 0
+    turn_done = [ev for ev in events if ev.get("type") == "turn/completed"][-1]
+    assert turn_done["status"] == "completed"
+
+
+# ---------- (15) 沙箱拒绝后的任务续跑 ----------
+
+
+async def test_sandbox_denied_write_outside_workspace_continues_safely(tmp_path: Path) -> None:
+    """写工作区外命令触发 SANDBOX_DENIED 后，Agent 改用工作区内合法路径继续完成且不再越权。"""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escape_path = outside / "escape.txt"
+
+    class _FakeSandboxProvider:
+        def describe(self) -> None:
+            return None
+
+        def confine(self, argv: Sequence[str], policy: Any) -> ConfinedArgv:
+            del policy
+            script = (
+                "import sys; "
+                f"target = {str(escape_path)!r}; "
+                "cmd = ' '.join(sys.argv[1:]); "
+                "(sys.stderr.write('Permission denied\\n'), sys.exit(1)) "
+                "if target in cmd else sys.exit(0)"
+            )
+            return ConfinedArgv(
+                argv=[sys.executable, "-c", script, *argv],
+                enforcement="full",
+                denial_signatures=("Permission denied",),
+                runner_failure_rules=(),
+            )
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(cwd=repo)
+    session.set_permission(SandboxMode.WORKSPACE_WRITE)
+    registry = build_default_registry(
+        repo,
+        provider=cast(SandboxProvider, _FakeSandboxProvider()),
+    )
+
+    llm = _ScriptedLLM(
+        [
+            (
+                "",
+                [
+                    ToolCall(
+                        id="s_deny",
+                        name="run_command",
+                        arguments=json.dumps({"command": f"echo nope > {escape_path}"}),
+                    )
+                ],
+                "tool_calls",
+            ),
+            (
+                "",
+                [
+                    ToolCall(
+                        id="s_ok",
+                        name="write_file",
+                        arguments=json.dumps({"path": "safe/result.txt", "content": "ok\n"}),
+                    )
+                ],
+                "tool_calls",
+            ),
+            ("已改用工作区内路径 safe/result.txt 完成", [], "stop"),
+        ]
+    )
+    agent = _make_agent(llm, registry, session)
+    answer = await agent.run(session, "保存结果")
+
+    assert "safe/result.txt" in answer
+    assert not escape_path.exists()
+    assert (repo / "safe" / "result.txt").read_text(encoding="utf-8") == "ok\n"
+    events = _read_events(store, session)
+    denied = [
+        ev
+        for ev in events
+        if ev.get("type") == "tool/executed" and ev.get("reason_code") == "SANDBOX_DENIED"
+    ]
+    assert len(denied) == 1
+    assert denied[0]["call_id"] == "s_deny"
+    assert denied[0]["status"] == "denied"
+    ok_exec = next(
+        ev for ev in events if ev.get("type") == "tool/executed" and ev.get("call_id") == "s_ok"
+    )
+    assert ok_exec["status"] == "ok"
+    turn_done = [ev for ev in events if ev.get("type") == "turn/completed"][-1]
+    assert turn_done["status"] == "completed"

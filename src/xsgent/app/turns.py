@@ -831,8 +831,9 @@ def session_stats_text(
         multi_doc = build_multi_session_audit(store, since_days=7.0, cwd=root)
         return format_multi_text(multi_doc)
 
-    from xsgent.agent.stats import build_metrics_snapshot, format_stats
+    from xsgent.agent.stats import build_metrics_snapshot
     from xsgent.agent.todo import todo_tool_schema
+    from xsgent.app.view.stats_view import format_stats
 
     registry = workspace_registry(
         root,

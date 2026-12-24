@@ -50,8 +50,8 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
     from openai.types.chat import ChatCompletionToolParam
 
     from xsgent.agent.telemetry import ToolExecMeta
+    from xsgent.agent.workspace import WorkspaceBackend
     from xsgent.config import WebSearchConfig
-    from xsgent.remote.client import RemoteWorkspace
 
 # 工具输出最多保留多少字符；超过就截断，避免上下文被撑爆
 MAX_OUTPUT_CHARS = 20_000
@@ -962,8 +962,8 @@ class ToolRegistry:
         self.provider = provider
         self._confine_to_root = confine_to_root
         self._tools: dict[str, Tool] = {}  # 工具名 → 工具对象
-        # 远程工作区（xsgent.remote.client.RemoteWorkspace）；None 表示工作区在本机
-        self.remote: RemoteWorkspace | None = None
+        # 远程工作区后端（满足 WorkspaceBackend 协议）；None 表示工作区在本机
+        self.remote: WorkspaceBackend | None = None
 
     def register(self, tool: Tool) -> None:
         """注册一个工具；名字重复说明代码有问题，直接报错。"""

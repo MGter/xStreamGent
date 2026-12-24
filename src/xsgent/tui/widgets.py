@@ -24,7 +24,7 @@ from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from xsgent import __version__
 from xsgent.agent.session import Session, is_checkpoint_message
-from xsgent.agent.stats import build_metrics_snapshot, sparkline
+from xsgent.agent.stats import build_metrics_snapshot
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
 from xsgent.app.view.display import (
@@ -45,6 +45,7 @@ from xsgent.app.view.slash_menu import (
 from xsgent.app.view.slash_menu import (
     slash_suggestion as slash_suggestion,
 )
+from xsgent.app.view.stats_view import sparkline
 from xsgent.attachments import Attachment, extract_message_parts, format_size
 from xsgent.config import DEFAULT_USER_NAME, ModelPrice, Settings, model_display
 from xsgent.llm import TokenUsage, ToolCall

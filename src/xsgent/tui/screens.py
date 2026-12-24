@@ -36,7 +36,8 @@ from xsgent import model_catalog, persona
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.session import Session, SessionError
 from xsgent.app import providers as provider_service
-from xsgent.cli import EFFORT_LABELS
+from xsgent.app.settings import SettingsSaveRequest, save_all_settings
+from xsgent.app.turns import EFFORT_LABELS
 from xsgent.config import (
     API_DEFAULT_BASE_URLS,
     API_KINDS,
@@ -49,7 +50,6 @@ from xsgent.config import (
     ProviderConfig,
     Settings,
     normalize_base_url,
-    normalize_display_name,
     normalize_reasoning_effort,
     normalize_suggest_count,
 )
@@ -62,10 +62,8 @@ from xsgent.tui.keymap import (
     DEFAULT_KEYS,
     FIXED_KEYS,
     key_display,
-    save_keymap,
     validate_key,
 )
-from xsgent.tui.preferences import edited_settings, save_settings
 from xsgent.tui.provider_settings import ProvidersEditor, format_provider_test
 from xsgent.tui.theme import THEMES
 from xsgent.tui.widgets import (
@@ -774,53 +772,40 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                 else DEFAULT_API_KIND
             )
             effort_widget = self.query_one("#reasoning-effort", Select).value
-            effort = normalize_reasoning_effort(
-                effort_widget if isinstance(effort_widget, str) else "auto"
-            )
+            effort = effort_widget if isinstance(effort_widget, str) else "auto"
             forms = self.query_one(ProvidersEditor).collect()
-            managed = provider_service.parse_providers(forms, self.base.providers)
-            settings = edited_settings(
-                self.base,
-                self.query_one("#model", Input).value,
-                self.query_one("#base-url", Input).value,
-                self.query_one("#proxy", Input).value,
-                self.query_one("#judge-model", Input).value,
+            experts = self.query_one(ExpertsEditor).collect()
+            disabled_skills = self.query_one(SkillsEditor).collect()
+            hooks = self.query_one(HooksEditor).collect()
+            result = save_all_settings(
+                SettingsSaveRequest(
+                    base=self.base,
+                    current=self.current,
+                    model=self.query_one("#model", Input).value,
+                    base_url=self.query_one("#base-url", Input).value,
+                    proxy=self.query_one("#proxy", Input).value,
+                    judge_model=self.query_one("#judge-model", Input).value,
+                    api=api,
+                    reasoning_effort=effort,
+                    providers=forms,
+                    provider_existing=self.base.providers,
+                    user_name=self.query_one("#user-name", Input).value,
+                    agent_name=self.query_one("#agent-name", Input).value,
+                    suggest_next=self.query_one("#suggest-next", Switch).value,
+                    suggest_count=self.query_one("#suggest-count", Select).value,
+                    animate_status=self.query_one("#animate-status", Switch).value,
+                    experts=experts,
+                    hooks=hooks,
+                    keys=keys,
+                    disabled_skills=disabled_skills,
+                    soul=self.query_one("#soul", TextArea).text,
+                    user_profile=self.query_one("#user-md", TextArea).text,
+                )
             )
-            user_name = normalize_display_name(
-                self.query_one("#user-name", Input).value, "用户名称"
-            )
-            agent_name = normalize_display_name(
-                self.query_one("#agent-name", Input).value, "助手名称"
-            )
-            settings = settings.model_copy(
-                update={
-                    "api": api,
-                    "reasoning_effort": effort,
-                    "user_name": user_name,
-                    "agent_name": agent_name,
-                    "suggest_next": self.query_one("#suggest-next", Switch).value,
-                    "suggest_count": normalize_suggest_count(
-                        self.query_one("#suggest-count", Select).value
-                    ),
-                    "animate_status": self.query_one("#animate-status", Switch).value,
-                }
-            )
-            self.query_one(ExpertsEditor).save()
-            self.query_one(SkillsEditor).save()
-            self.query_one(HooksEditor).save()
-            save_keymap(keys)
-            if (user_name, agent_name) != (self.current.user_name, self.current.agent_name):
-                persona.save_identity(user_name=user_name, agent_name=agent_name)
-            persona.write_text(persona.soul_path(), self.query_one("#soul", TextArea).text)
-            persona.write_text(
-                persona.user_profile_path(), self.query_one("#user-md", TextArea).text
-            )
-            settings = provider_service.apply_providers(settings, managed)
-            save_settings(self.base, settings)
         except (ValueError, OSError) as exc:
             self.notify(str(exc), severity="error")
             return
-        self.dismiss(SettingsResult(settings, keys))
+        self.dismiss(SettingsResult(result.settings, result.keys))
 
 
 MESSAGE_MENU_ACTIONS: dict[str, dict[str, str]] = {

@@ -1,7 +1,10 @@
 """会话效率与性能统计：用量构成、tok/s 吞吐、缓存命中可视化与前缀缓存诊断。
 
 全部由会话持久化的 ``usage_history`` / ``usage`` / ``subagent_usage`` 与本进程 ``SessionStats``
-统一归约，产出结构化指标快照（供 Web SVG 面板与 TUI 统计面板复用）及 ``/stats`` 字符图表。
+统一归约，产出结构化指标快照（供 Web SVG 面板与 TUI 统计面板复用）。
+
+展示渲染（``sparkline`` / ``stacked_bar`` / ``format_stats``）已迁至
+``xsgent.app.view.stats_view``；本模块暂留同名兼容实现以保持既有测试兼容。
 """
 
 from __future__ import annotations

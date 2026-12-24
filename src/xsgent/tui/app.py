@@ -53,28 +53,29 @@ from xsgent.agent.session import (
 )
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
+from xsgent.app.turns import (
+    download_command,
+    effective_effort,
+    handle_goal_command,
+    handle_slash_command,
+    model_with_effort,
+    print_permission_warning,
+    remote_status_text,
+    sandbox_backend_text,
+    skill_command,
+    swarm_command,
+    swarm_kwargs,
+    system_prompt_preview,
+)
+from xsgent.app.turns import (
+    run_agent_turn as _run_agent_turn,  # 保留此名以兼容 tests/test_tui.py 的 monkeypatch
+)
 from xsgent.app.zmodem import TransferResult
 from xsgent.attachments import (
     MAX_ATTACHMENTS_PER_MESSAGE,
     Attachment,
     attachment_from_path,
     extract_message_parts,
-)
-from xsgent.cli import (
-    SLASH_COMMANDS,
-    _handle_goal_command,
-    _handle_slash_command,
-    _print_permission_warning,
-    _run_agent_turn,
-    _sandbox_backend_text,
-    _swarm_kwargs,
-    download_command,
-    effective_effort,
-    model_with_effort,
-    remote_status_text,
-    skill_command,
-    swarm_command,
-    system_prompt_preview,
 )
 from xsgent.config import Settings, model_display, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
@@ -851,7 +852,7 @@ class XsgentApp(App[None]):
                         settings=self._settings,
                         session=self._session,
                         cwd=self._root,
-                        sandbox_text=_sandbox_backend_text(self._provider),
+                        sandbox_text=sandbox_backend_text(self._provider),
                         resumed=self._resumed,
                     )
                     with Vertical(id="transcript"):  # 每个会话一个对话区，只显示当前会话的
@@ -920,7 +921,7 @@ class XsgentApp(App[None]):
             lambda: threading.Thread(target=preload_sdk, name="preload-sdk", daemon=True).start()
         )
         self.call_after_refresh(self._prefetch_models)
-        _print_permission_warning(
+        print_permission_warning(
             self._session.permission, self._renderer, self._provider, show_backend=False
         )
         await self._renderer.idle()
@@ -1134,7 +1135,7 @@ class XsgentApp(App[None]):
         status.append(
             f"  {shorten_path(self._root, max_chars=24)}"
             f" · {' · '.join(metrics_parts)}"
-            f" · 沙箱 {_sandbox_backend_text(self._provider)} · xSgent v{__version__}",
+            f" · 沙箱 {sandbox_backend_text(self._provider)} · xSgent v{__version__}",
             style="dim",
         )
         background = sum(
@@ -1151,7 +1152,7 @@ class XsgentApp(App[None]):
                 settings=self._settings,
                 session=session,
                 cwd=self._root,
-                sandbox_text=_sandbox_backend_text(self._provider),
+                sandbox_text=sandbox_backend_text(self._provider),
                 resumed=self._resumed,
             )
         with contextlib.suppress(NoMatches):
@@ -2867,7 +2868,7 @@ class XsgentApp(App[None]):
         if number < 1:
             view.renderer.error("用法：/copy [N]（N 为正整数，默认 1）")
             return
-        texts = commands._assistant_texts(view.session)  # pyright: ignore[reportPrivateUsage]
+        texts = commands.assistant_texts(view.session)
         if number > len(texts):
             view.renderer.warning(f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。")
             return
@@ -3052,7 +3053,7 @@ class XsgentApp(App[None]):
                 web_search=self._settings.web_search,
                 additional_roots=self._settings.additional_dirs,
             )
-            turn_kwargs = _swarm_kwargs(swarm_workers)
+            turn_kwargs = swarm_kwargs(swarm_workers)
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
             await _run_agent_turn(
@@ -3115,7 +3116,7 @@ class XsgentApp(App[None]):
         canonical = commands.resolve(name)
         if canonical == "/goal":
             # 与行模式一致：/goal 设置/恢复时返回要立即运行的提问文本
-            question = _handle_goal_command(
+            question = handle_goal_command(
                 argument.strip(),
                 session=view.session,
                 renderer=view.renderer,
@@ -3135,12 +3136,12 @@ class XsgentApp(App[None]):
             # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型
             await self._execute_turn(view, prompt_text, read_only_turn=(canonical == "/plan"))
             return True
-        if name not in SLASH_COMMANDS and (
+        if name not in commands.names() and (
             skill_question := skill_command(name, argument, view.root, session=view.session)
         ):
             await self._execute_turn(view, skill_question)
             return True
-        session, keep_going = await _handle_slash_command(
+        session, keep_going = await handle_slash_command(
             text,
             settings=self._settings,
             session=view.session,
@@ -3177,12 +3178,12 @@ class XsgentApp(App[None]):
                 settings=self._settings,
                 session=self._session,
                 cwd=self._root,
-                sandbox_text=_sandbox_backend_text(self._provider),
+                sandbox_text=sandbox_backend_text(self._provider),
                 resumed=resumed,
             )
         if resumed:
             await self._replay()
-            _print_permission_warning(
+            print_permission_warning(
                 self._session.permission, self._renderer, self._provider, show_backend=False
             )
             return

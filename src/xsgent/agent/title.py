@@ -51,15 +51,29 @@ def _conversation_excerpt(session: Session) -> str:
     return ""
 
 
+_TITLE_STRIP_CHARS = "\"'`“”‘’*_ "
+_TITLE_PREFIXES = (
+    "Title:",
+    "title:",
+    "Session title:",
+    "session title:",
+    "标题：",
+    "标题:",
+)
+
+
 def clean_title(raw: str) -> str:
     """清理模型返回的标题文本，并限制到会话标题长度；空串表示无效。"""
     text = " ".join(raw.strip().split())
-    text = text.strip("\"'`“”‘’*_ ")
-    for prefix in ("Title:", "title:", "Session title:", "session title:", "标题：", "标题:"):
-        if text.startswith(prefix):
-            text = text[len(prefix) :].strip()
+    while True:
+        prev = text
+        text = text.strip(_TITLE_STRIP_CHARS)
+        for prefix in _TITLE_PREFIXES:
+            if text.startswith(prefix):
+                text = text[len(prefix) :].strip()
+                break
+        if text == prev:
             break
-    text = text.strip("\"'`“”‘’*_ ")
     if not text:
         return ""
     try:

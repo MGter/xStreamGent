@@ -2,8 +2,7 @@
 
 结构：
 - 第一部分：每个已修复 bug 一条（或一组）性质，防止回归。
-- 第二部分：纯函数的隐含不变量。成立的写成普通性质测试；
-  hypothesis 找到反例的写成 xfail(strict=True)，反例一旦被修掉测试会提醒移除标记。
+- 第二部分：纯函数的隐含不变量与已修复反例回归。
 """
 
 from __future__ import annotations
@@ -397,10 +396,8 @@ def test_request_messages_over_budget_only_when_latest_turn_is_already_minimal(
             assert m["content"] == TOOL_PLACEHOLDER
 
 
-@pytest.mark.xfail(
-    strict=True, reason="反例：历史不以 user 开头时，裁剪会留下没有结果的 tool_calls"
-)
 def test_request_messages_pairing_without_leading_user_message() -> None:
+    """历史不以 user 开头时，裁剪仍须整组丢弃 assistant(tool_calls)+tool，保持配对合法。"""
     history = [
         cast(
             Msg,
@@ -454,10 +451,16 @@ def test_render_transcript_fits_budget_for_realistic_budgets(
     assert estimate_tokens(transcript) <= max_tokens
 
 
-@pytest.mark.xfail(strict=True, reason="反例：max_tokens<≈250 时硬截断下限 200 字符会超预算")
-def test_render_transcript_fits_tiny_budget() -> None:
-    transcript = render_transcript([_user("中" * 1000)], 128)
-    assert estimate_tokens(transcript) <= 128
+@given(
+    content=st.text(alphabet="ab中 \n", max_size=1200),
+    max_tokens=st.integers(min_value=1, max_value=299),
+)
+@example(content="中" * 1000, max_tokens=128)
+@example(content="中" * 100, max_tokens=1)
+def test_render_transcript_fits_tiny_budget(content: str, max_tokens: int) -> None:
+    """即使 max_tokens 极小（含 1 token），render_transcript 也必须严格遵守预算。"""
+    transcript = render_transcript([_user(content)], max_tokens)
+    assert estimate_tokens(transcript) <= max_tokens
 
 
 # --- I5：Token 估算 -------------------------------------------------------------
@@ -488,9 +491,17 @@ def test_clean_title_output_is_valid_or_empty(value: str) -> None:
     assert out == "" or (len(out) <= MAX_SESSION_TITLE_CHARS and out == out.strip())
 
 
-@pytest.mark.xfail(strict=True, reason="反例：clean_title 不幂等，只剥一层“Title:”前缀")
-def test_clean_title_idempotent() -> None:
-    once = title_mod.clean_title("Title: Title: x")
+@given(
+    value=st.text(
+        alphabet="abc中文Title:标题：\"'*_` ",
+        max_size=60,
+    )
+)
+@example(value="Title: Title: x")
+@example(value='标题： "Title: \'标题: hello\'"')
+def test_clean_title_idempotent(value: str) -> None:
+    """clean_title 应循环剥离外层前缀与引号直至收敛，满足严格幂等。"""
+    once = title_mod.clean_title(value)
     assert title_mod.clean_title(once) == once
 
 
@@ -533,9 +544,11 @@ def test_format_elapsed_is_monotone_in_value(seconds: float, precise: bool) -> N
     assert abs(shown - seconds) <= (60 if seconds >= 3600 else 1)
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError, reason="反例：NaN 秒数会让 round() 抛错")
-def test_format_elapsed_nan() -> None:
-    format_elapsed(float("nan"), precise=True)
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -1.5])
+@pytest.mark.parametrize("precise", [False, True])
+def test_format_elapsed_nan(bad: float, precise: bool) -> None:
+    """非有限值或负数秒数应安全兜底为 0s/0.0s，绝不抛 ValueError/OverflowError。"""
+    assert format_elapsed(bad, precise=precise) == ("0.0s" if precise else "0s")
 
 
 @given(

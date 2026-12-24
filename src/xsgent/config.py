@@ -21,6 +21,17 @@ from urllib.parse import urlsplit  # 校验 API 地址
 
 from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结配置、密钥包装
 
+from xsgent.paths import (  # 重导出路径与身份环境变量常量（打破与 persona 的循环依赖）
+    AGENT_NAME_ENV as AGENT_NAME_ENV,
+)
+from xsgent.paths import (
+    USER_NAME_ENV as USER_NAME_ENV,
+)
+from xsgent.paths import (
+    xsgent_home as xsgent_home,
+)
+from xsgent.persona import load_identity
+
 # 默认接口地址：OpenAI 官方 API。
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # 默认模型；用户可通过环境变量或配置文件覆盖。
@@ -110,8 +121,6 @@ WEB_SEARCH_API_KEY_ENV = ("XSGENT_WEB_SEARCH_API_KEY",)
 WEB_SEARCH_BASE_URL_ENV = ("XSGENT_WEB_SEARCH_BASE_URL",)
 WEB_SEARCH_MAX_RESULTS_ENV = ("XSGENT_WEB_SEARCH_MAX_RESULTS",)
 WEB_SEARCH_TIMEOUT_ENV = ("XSGENT_WEB_SEARCH_TIMEOUT_SECONDS",)
-AGENT_NAME_ENV = ("XSGENT_AGENT_NAME",)
-USER_NAME_ENV = ("XSGENT_USER_NAME",)
 API_ENV = ("XSGENT_API",)
 REASONING_EFFORT_ENV = ("XSGENT_REASONING_EFFORT",)
 
@@ -1083,12 +1092,6 @@ def provider_api_key(provider: ProviderConfig, env: Mapping[str, str] | None = N
     raise ConfigError(f"模型来源 {provider.label} 没有配置 API key")
 
 
-def xsgent_home() -> Path:
-    """xsgent 的运行数据根目录：$XSGENT_HOME，未设置时用 ~/.xsgent。"""
-    override = os.environ.get("XSGENT_HOME", "").strip()
-    return Path(override).expanduser() if override else Path.home() / ".xsgent"
-
-
 def config_path() -> Path:
     """配置文件路径：默认 ~/.xsgent/config.toml。"""
     return xsgent_home() / "config.toml"  # “/” 运算符用来拼接路径
@@ -1510,8 +1513,6 @@ def load_settings(
     )
     pricing = _parse_pricing(file_cfg)
     web_search = _parse_web_search(env, file_cfg)
-    from xsgent.persona import load_identity  # 延迟导入：persona 依赖本模块的 xsgent_home
-
     name_cfg = {**file_cfg, **load_identity()}
     agent_name_raw = _pick(env, AGENT_NAME_ENV, name_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, name_cfg, "user_name", DEFAULT_USER_NAME)

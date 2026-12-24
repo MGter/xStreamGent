@@ -13,8 +13,12 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
-from xsgent.config import AGENT_NAME_ENV, USER_NAME_ENV, Settings, xsgent_home
+from xsgent.paths import AGENT_NAME_ENV, USER_NAME_ENV, xsgent_home
+
+if TYPE_CHECKING:
+    from xsgent.config import Settings
 
 MAX_PERSONA_CHARS = 8000  # 单个人设文件注入提示词的上限，防止误放大文件撑爆上下文
 IDENTITY_KEYS = ("user_name", "agent_name")
