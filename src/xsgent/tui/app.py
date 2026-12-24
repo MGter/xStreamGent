@@ -103,8 +103,12 @@ from xsgent.tui.preferences import (
     load_collapsed_workspaces,
     load_theme,
     load_tui_settings,
+    load_workspace_order,
+    move_workspace_order,
+    order_workspaces,
     save_collapsed_workspaces,
     save_theme,
+    save_workspace_order,
 )
 from xsgent.tui.remote_screens import (
     RemoteConnectScreen,
@@ -367,7 +371,7 @@ class XsgentApp(App[None]):
         width: 1fr; height: 1fr; border: none; padding: 0; background: $surface;
         text-wrap: nowrap; text-overflow: ellipsis; scrollbar-size-vertical: 1;
     }
-    #session-controls { height: 2; }
+    #session-controls { height: auto; }
     .session-row { height: 1; }
     .session-button {
         width: auto; height: 1; color: $text-muted;
@@ -567,7 +571,9 @@ class XsgentApp(App[None]):
         )
         self._right_last: list[str] = [self._state.right_last or "files"]
         self._collapsed_workspaces = load_collapsed_workspaces()  # 按工作区分组时折叠起来的工作区
-        self._focus_workspace: str | None = None  # 折叠/展开后让高亮停在该工作区标题上
+        self._workspace_order = load_workspace_order()  # 按工作区分组时记住的项目顺序
+        self._visible_workspaces: list[str] = []  # 当前会话列表按顺序显示的工作区
+        self._focus_workspace: str | None = None  # 折叠/展开/移动后让高亮停在该工作区标题上
         self._panels: dict[str, Widget] = {}
         self._panel_widths: dict[str, int] = {}
         # 本机沙箱后端；以 --remote 启动时传入的是远端的，断开后再探测本机
@@ -803,6 +809,17 @@ class XsgentApp(App[None]):
                     with Horizontal(classes="session-row"):
                         yield Static("", id="archive-view", classes="session-button")
                         yield Static("", id="session-sort", classes="session-button")
+                    with Horizontal(id="workspace-move-row", classes="session-row"):
+                        up_btn = Static(
+                            key_button("K", "上移"), id="workspace-up", classes="session-button"
+                        )
+                        up_btn.tooltip = "上移当前项目（K / Shift+↑）"
+                        yield up_btn
+                        down_btn = Static(
+                            key_button("J", "下移"), id="workspace-down", classes="session-button"
+                        )
+                        down_btn.tooltip = "下移当前项目（J / Shift+↓）"
+                        yield down_btn
             yield ResizeHandle("#session-pane", side="left", id="handle-left")
             with Vertical(id="center"):
                 with Vertical(id="chat"):
@@ -1515,6 +1532,11 @@ class XsgentApp(App[None]):
             if cwd is not None:
                 event.stop()
                 self.set_workspace_collapsed(cwd, collapsed=event.key == "left")
+        elif event.key in ("K", "J", "shift+up", "shift+down"):
+            cwd = self._highlighted_workspace()
+            if cwd is not None:
+                event.stop()
+                self.move_workspace(cwd, -1 if event.key in ("K", "shift+up") else 1)
 
     def _highlighted_workspace(self) -> str | None:
         """高亮行所属的工作区（标题行本身或其下的会话）；不按工作区分组时为 None。"""
@@ -1537,6 +1559,22 @@ class XsgentApp(App[None]):
             save_collapsed_workspaces(self._collapsed_workspaces)
         except OSError as exc:
             _log.warning("保存工作区折叠状态失败：%s", exc)
+        self.refresh_sessions()
+
+    def move_workspace(self, cwd: str, delta: int) -> None:
+        if self._session_sort != "workspace":
+            return
+        updated = move_workspace_order(
+            self._workspace_order, self._visible_workspaces, cwd, delta
+        )
+        if updated is None:
+            return
+        self._workspace_order = updated
+        self._focus_workspace = cwd
+        try:
+            save_workspace_order(updated)
+        except OSError as exc:
+            _log.warning("保存工作区顺序失败：%s", exc)
         self.refresh_sessions()
 
     @on(SessionList.WorkspaceToggled)
@@ -1601,6 +1639,10 @@ class XsgentApp(App[None]):
             self.rename_session()
         elif button == "archive-action":
             self.archive_session()
+        elif button in ("workspace-up", "workspace-down"):
+            cwd = self._highlighted_workspace()
+            if cwd is not None:
+                self.move_workspace(cwd, -1 if button == "workspace-up" else 1)
 
     def toggle_archived_view(self) -> None:
         self._show_archived = not self._show_archived
@@ -1628,6 +1670,7 @@ class XsgentApp(App[None]):
             self.query_one("#archive-action", Static).update(
                 key_button("a", "恢复" if self._show_archived else "归档")
             )
+            self.query_one("#workspace-move-row").display = self._session_sort == "workspace"
 
     def _renamed(self, session: Session, old_title: str | None, changed: bool | None) -> None:
         if changed:
@@ -2058,9 +2101,14 @@ class XsgentApp(App[None]):
         rows = await asyncio.to_thread(self._store.list_sessions, include_archived=True)
         rows = [row for row in rows if row.archived == self._show_archived]
         if self._session_sort == "workspace":
-            rows.sort(key=lambda row: (row.workspace_key, -row.modified_at))
+            self._workspace_order = load_workspace_order()
+            ordered = order_workspaces((row.workspace_key for row in rows), self._workspace_order)
+            rank = {key: index for index, key in enumerate(ordered)}
+            rows.sort(key=lambda row: (rank[row.workspace_key], -row.modified_at))
+            self._visible_workspaces = ordered
         else:
             rows.sort(key=lambda row: -row.modified_at)
+            self._visible_workspaces = []
         listing.clear_options()
         current_index: int | None = None
         focus_index: int | None = None

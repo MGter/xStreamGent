@@ -41,6 +41,11 @@ from xsgent.tui.preferences import (
     load_collapsed_workspaces,
     load_theme,
     load_tui_settings,
+    load_workspace_order,
+    merge_workspace_order,
+    move_workspace_order,
+    order_workspaces,
+    save_workspace_order,
 )
 from xsgent.tui.provider_settings import ProvidersEditor
 from xsgent.tui.screens import (
@@ -535,6 +540,92 @@ async def test_session_controls_new_archive_restore_sort_and_workspace(
         await wait_for(lambda: app.session.id == other.id)
         assert app._root == other_root.resolve()  # pyright: ignore[reportPrivateUsage]
         assert app.query_one("#files", Explorer).root == other_root.resolve()
+
+
+def test_workspace_order_helpers_preserve_hidden_items(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """工作区顺序工具应去重持久化、未记录项按名称排在后面，并保留不可见项原槽位。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    assert load_workspace_order() == []
+    assert order_workspaces(["c", "a", "b"], []) == ["a", "b", "c"]
+    save_workspace_order(["b", "a", "b", ""])
+    assert load_workspace_order() == ["b", "a"]
+    assert order_workspaces(["c", "a", "b"], ["b", "a"]) == ["b", "a", "c"]
+    # b 不在当前可见列表中，重排 [a, c] 时 b 仍留在原槽位
+    assert merge_workspace_order(["a", "b", "c"], ["c", "a"]) == ["c", "b", "a"]
+    assert move_workspace_order(["a", "b", "c"], ["a", "c"], "c", -1) == ["c", "b", "a"]
+    assert move_workspace_order(["a", "b", "c"], ["a", "c"], "a", -1) is None
+    assert move_workspace_order(["a", "b", "c"], ["a", "c"], "c", 1) is None
+    assert move_workspace_order(["a", "b", "c"], ["a", "c"], "missing", 1) is None
+
+
+async def test_tui_workspace_reorder_persists_and_follows_highlight(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """TUI 按工作区分组时可用 K/J、Shift+↑/↓ 和按钮上移/下移项目，并记住顺序。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_c = tmp_path / "ws-c"
+    for folder in (ws_a, ws_b, ws_c):
+        folder.mkdir()
+    store = SessionStore()
+    s_a = store.create(ws_a)
+    store.create(ws_b)
+    s_c = store.create(ws_c)
+    # 即使 ws-c 会话更新时间最新，按工作区排序也不跳到最前面
+    s_c.append_message({"role": "user", "content": "最新任务"})
+    key_a, key_b, key_c = str(ws_a.resolve()), str(ws_b.resolve()), str(ws_c.resolve())
+
+    def headers(listing: OptionList) -> list[str]:
+        return [
+            (opt.id or "").removeprefix(WORKSPACE_OPTION_PREFIX)
+            for opt in listing.options
+            if (opt.id or "").startswith(WORKSPACE_OPTION_PREFIX)
+        ]
+
+    async def wait_for(pilot: Any, predicate: Callable[[], bool]) -> None:
+        for _ in range(150):
+            await pilot.pause(0.02)
+            if predicate():
+                return
+        raise AssertionError("等待工作区重排更新超时")
+
+    app = XsgentApp(settings=_settings(), root=ws_a, store=store, session=s_a, provider=None)
+    async with app.run_test(size=(150, 42)) as pilot:
+        await pilot.press("alt+s")
+        listing = app.query_one("#sessions", OptionList)
+        await wait_for(pilot, lambda: headers(listing) == [key_a, key_b, key_c])
+        assert app.query_one("#workspace-move-row").display is True
+        listing.focus()
+        # 光标停在 ws-c 的标题上，按 K 上移一次，再按 shift+up 上移到首位
+        listing.highlighted = listing.get_option_index(f"{WORKSPACE_OPTION_PREFIX}{key_c}")
+        await pilot.press("K")
+        await wait_for(pilot, lambda: headers(listing) == [key_a, key_c, key_b])
+        assert listing.get_option_at_index(listing.highlighted or 0).id == (
+            f"{WORKSPACE_OPTION_PREFIX}{key_c}"
+        )
+        await pilot.press("shift+up")
+        await wait_for(pilot, lambda: headers(listing) == [key_c, key_a, key_b])
+        assert load_workspace_order() == [key_c, key_a, key_b]
+        # 通过按钮下移回中间
+        await pilot.click("#workspace-down")
+        await wait_for(pilot, lambda: headers(listing) == [key_a, key_c, key_b])
+        assert load_workspace_order() == [key_a, key_c, key_b]
+        # 切到按时间模式时隐藏移动行
+        await pilot.click("#session-sort")
+        await wait_for(pilot, lambda: not app.query_one("#workspace-move-row").display)
+        # 切回按工作区仍然保持保存的顺序
+        await pilot.click("#session-sort")
+        await wait_for(pilot, lambda: headers(listing) == [key_a, key_c, key_b])
+
+    # 重启应用后仍记住之前的项目顺序
+    app2 = XsgentApp(settings=_settings(), root=ws_a, store=store, session=s_a, provider=None)
+    async with app2.run_test(size=(150, 42)) as pilot:
+        await pilot.press("alt+s")
+        listing2 = app2.query_one("#sessions", OptionList)
+        await wait_for(pilot, lambda: headers(listing2) == [key_a, key_c, key_b])
 
 
 async def test_independent_panels_and_sessions(monkeypatch: Any, tmp_path: Path) -> None:

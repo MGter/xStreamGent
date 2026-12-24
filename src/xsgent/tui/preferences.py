@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -87,6 +88,58 @@ def load_collapsed_workspaces() -> set[str]:
 
 def save_collapsed_workspaces(collapsed: set[str]) -> None:
     _write(_collapsed_path(), sorted(collapsed))
+
+
+def _workspace_order_path() -> Path:
+    return xsgent_home() / "tui" / "workspace-order.json"
+
+
+def load_workspace_order() -> list[str]:
+    """按工作区分组时记住的项目顺序（全局，TUI 与 Web 共享）。"""
+    try:
+        data = json.loads(_workspace_order_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return list(dict.fromkeys(item for item in data if isinstance(item, str) and item))
+
+
+def save_workspace_order(order: list[str]) -> None:
+    _write(_workspace_order_path(), list(dict.fromkeys(item for item in order if item)))
+
+
+def order_workspaces(keys: Iterable[str], saved: list[str]) -> list[str]:
+    """按保存的顺序排工作区；未记录的新工作区按名称排在后面，不随最新任务日期跳动。"""
+    present = set(keys)
+    ordered = [key for key in saved if key in present]
+    seen = set(ordered)
+    ordered.extend(sorted(present - seen))
+    return ordered
+
+
+def merge_workspace_order(saved: list[str], visible_order: list[str]) -> list[str]:
+    """用新排好的可见子集更新全局顺序；当前没显示的工作区留在原槽位。"""
+    deduped = list(dict.fromkeys(item for item in visible_order if item))
+    visible = set(deduped)
+    base = list(dict.fromkeys([*saved, *deduped]))
+    slots = iter(deduped)
+    return [next(slots) if key in visible else key for key in base]
+
+
+def move_workspace_order(
+    saved: list[str], visible_order: list[str], target: str, delta: int
+) -> list[str] | None:
+    """在可见工作区列表里把 target 移动 delta 格（-1 上移 / +1 下移），保留不可见项原位。"""
+    if target not in visible_order:
+        return None
+    index = visible_order.index(target)
+    other = index + delta
+    if not (0 <= other < len(visible_order)):
+        return None
+    reordered = list(visible_order)
+    reordered[index], reordered[other] = reordered[other], reordered[index]
+    return merge_workspace_order(saved, reordered)
 
 
 def _theme_path() -> Path:

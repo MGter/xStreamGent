@@ -11,7 +11,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, setWorkspaceOrder, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
@@ -582,6 +582,7 @@ const global = {
     if (session === state.meta?.id) showMetrics(metrics);
   },
   schedules: ({ rows }) => setSchedules(rows),
+  workspaceOrder: ({ order }) => setWorkspaceOrder(order),
 };
 
 api.addEventListener("event", ({ detail }) => {
@@ -604,6 +605,7 @@ api.addEventListener("open", async () => {
   }
   state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
+  setWorkspaceOrder(state.hello.workspaceOrder ?? []);
   if (!ready) {
     layout.restore(defaultCenterLayout());
     inspector.restore();

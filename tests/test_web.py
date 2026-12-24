@@ -1232,3 +1232,22 @@ async def test_preview_file_route_and_files_read_kinds(site: Site, tmp_path: Pat
         (site.root / "note.txt").write_text("hi")
         bad_lo = urlencode({"session": session, "path": "note.txt"})
         assert (await site.http("GET", f"/api/office-pdf?{bad_lo}"))[0] == 400
+
+
+async def test_workspaces_reorder_persists_and_broadcasts(site: Site) -> None:
+    """Web 拖动调整项目顺序：写入全局顺序、广播给所有连接、保留隐藏项目并拒绝非法参数。"""
+    async with site.browser() as browser:
+        hello = await browser.call("hello")
+        assert hello["workspaceOrder"] == []
+        saved = await browser.call("workspaces.reorder", order=["/p/a", "/p/b", "/p/c"])
+        assert saved == ["/p/a", "/p/b", "/p/c"]
+        event = await browser.until(lambda e: e["type"] == "workspaceOrder")
+        assert event["order"] == ["/p/a", "/p/b", "/p/c"]
+        # 只重排可见子集 [c, a] 时，隐藏项 b 留在原位
+        saved2 = await browser.call("workspaces.reorder", order=["/p/c", "/p/a"])
+        assert saved2 == ["/p/c", "/p/b", "/p/a"]
+        hello2 = await browser.call("hello")
+        assert hello2["workspaceOrder"] == ["/p/c", "/p/b", "/p/a"]
+        for bad in ("/p/a", [123], [""]):
+            reply = await browser.reply("workspaces.reorder", order=bad)
+            assert "无效的工作区顺序" in reply["error"]

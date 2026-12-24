@@ -26,7 +26,28 @@ const button = (label, onclick, props = {}) => h("button", { type: "button", onc
 const sessionView = { archived: false, sort: store("session-sort") ?? "workspace", filter: "" };
 let sessionRows = [];
 let collapsed = null;
+let workspaceOrder = null;
+let draggingWorkspace = null;
 export const getSessionRows = () => sessionRows;
+export function setWorkspaceOrder(order) {
+  workspaceOrder = Array.isArray(order) ? [...order] : [];
+  if (sessionRows.length) drawSessions();
+}
+function sortWorkspaceKeys(keys, order) {
+  const rank = new Map((order ?? []).map((key, index) => [key, index]));
+  return [...keys].sort((a, b) => {
+    const ra = rank.has(a) ? rank.get(a) : Infinity;
+    const rb = rank.has(b) ? rank.get(b) : Infinity;
+    return ra !== rb ? ra - rb : a.localeCompare(b);
+  });
+}
+function mergeWorkspaceOrder(saved, visibleOrder) {
+  const deduped = [...new Set(visibleOrder.filter(Boolean))];
+  const visible = new Set(deduped);
+  const base = [...new Set([...(saved ?? []), ...deduped])];
+  let index = 0;
+  return base.map((key) => (visible.has(key) ? deduped[index++] : key));
+}
 const sessionList = h("div.list");
 const sessionFilter = h("input", {
   type: "search", placeholder: "搜索会话", ariaLabel: "搜索会话",
@@ -218,6 +239,7 @@ function periodOf(seconds) {
 
 function drawSessions() {
   collapsed ??= new Set(state.hello?.collapsed ?? []);
+  workspaceOrder ??= [...(state.hello?.workspaceOrder ?? [])];
   viewMenu.classList.toggle("active", sessionView.archived);
   archivedQuickBtn.classList.toggle("active", sessionView.archived);
   const headLabel = $(".side-section-label", sessionsPanel);
@@ -235,7 +257,27 @@ function drawSessions() {
     }));
   } else {
     const groups = Map.groupBy ? Map.groupBy(rows, (row) => row.workspace) : rows.reduce((map, row) => map.set(row.workspace, [...(map.get(row.workspace) ?? []), row]), new Map());
-    sessionList.replaceChildren(...[...groups].sort(([a], [b]) => b === state.meta?.root ? 1 : a === state.meta?.root ? -1 : a.localeCompare(b)).flatMap(([workspace, members]) => {
+    const orderedKeys = sortWorkspaceKeys(groups.keys(), workspaceOrder);
+    const clearDropMarks = () => {
+      for (const el of sessionList.querySelectorAll(".drop-before, .drop-after")) {
+        el.classList.remove("drop-before", "drop-after");
+      }
+    };
+    const commitOrder = async (nextVisible) => {
+      if (nextVisible.every((key, index) => key === orderedKeys[index])) return;
+      const previous = workspaceOrder;
+      workspaceOrder = mergeWorkspaceOrder(workspaceOrder, nextVisible);
+      drawSessions();
+      const saved = await attempt(api.call("workspaces.reorder", { order: nextVisible }));
+      if (!saved) {
+        workspaceOrder = previous;
+        drawSessions();
+      } else {
+        workspaceOrder = saved;
+      }
+    };
+    sessionList.replaceChildren(...orderedKeys.flatMap((workspace) => {
+      const members = groups.get(workspace);
       const closed = collapsed.has(workspace);
       const toggle = () => {
         closed ? collapsed.delete(workspace) : collapsed.add(workspace);
@@ -247,13 +289,66 @@ function drawSessions() {
       const addInProject = !remote
         ? iconButton("plus", `在 ${name} 新建会话`, (event) => { event.stopPropagation(); newSession(workspace); }, "group-add")
         : null;
-      return [h("div.group-wrap", {},
-        h("button.group", { type: "button", onclick: toggle, title: workspace },
-          h("span.group-icon", {}, icon("folder")),
-          h("span.group-name", {}, name),
-          h("span.group-count", {}, closed ? `${members.length}` : "")),
-        addInProject),
-        ...(closed ? [] : members.map(sessionRow))];
+      const wrap = h("div.group-wrap", {
+        draggable: orderedKeys.length > 1,
+        "data-workspace": workspace,
+      },
+      h("button.group", {
+        type: "button",
+        onclick: toggle,
+        title: orderedKeys.length > 1 ? `${workspace}\n点击折叠/展开 · 拖动调整顺序` : workspace,
+      },
+      h("span.group-icon", {}, icon("folder")),
+      h("span.group-name", {}, name),
+      h("span.group-count", {}, closed ? `${members.length}` : "")),
+      addInProject);
+      wrap.addEventListener("dragstart", (event) => {
+        if (event.target.closest?.(".group-add") || orderedKeys.length <= 1) {
+          event.preventDefault();
+          return;
+        }
+        draggingWorkspace = workspace;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", workspace);
+        setTimeout(() => wrap.classList.add("dragging"), 0);
+      });
+      wrap.addEventListener("dragover", (event) => {
+        if (!draggingWorkspace || draggingWorkspace === workspace) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        const rect = wrap.getBoundingClientRect();
+        const after = event.clientY > rect.top + rect.height / 2;
+        clearDropMarks();
+        wrap.classList.toggle("drop-after", after);
+        wrap.classList.toggle("drop-before", !after);
+      });
+      wrap.addEventListener("dragleave", (event) => {
+        if (!wrap.contains(event.relatedTarget)) wrap.classList.remove("drop-before", "drop-after");
+      });
+      wrap.addEventListener("drop", (event) => {
+        if (!draggingWorkspace || draggingWorkspace === workspace) return;
+        event.preventDefault();
+        const rect = wrap.getBoundingClientRect();
+        const after = wrap.classList.contains("drop-after") || event.clientY > rect.top + rect.height / 2;
+        const source = draggingWorkspace;
+        draggingWorkspace = null;
+        clearDropMarks();
+        const nextVisible = [...orderedKeys];
+        const from = nextVisible.indexOf(source);
+        if (from === -1) return;
+        nextVisible.splice(from, 1);
+        let to = nextVisible.indexOf(workspace);
+        if (to === -1) return;
+        if (after) to += 1;
+        nextVisible.splice(to, 0, source);
+        commitOrder(nextVisible);
+      });
+      wrap.addEventListener("dragend", () => {
+        draggingWorkspace = null;
+        wrap.classList.remove("dragging");
+        clearDropMarks();
+      });
+      return [wrap, ...(closed ? [] : members.map(sessionRow))];
     }));
   }
   if (!rows.length) sessionList.append(h("p.dim.empty", {}, sessionView.filter ? "没有匹配的会话" : sessionView.archived ? "没有已归档的会话" : "还没有会话"),

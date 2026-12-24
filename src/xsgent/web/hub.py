@@ -92,8 +92,11 @@ from xsgent.tui.preferences import (
     last_session,
     load_collapsed_workspaces,
     load_tui_settings,
+    load_workspace_order,
+    merge_workspace_order,
     save_collapsed_workspaces,
     save_settings,
+    save_workspace_order,
 )
 from xsgent.tui.remote_screens import close_in_background
 from xsgent.tui.theme import shorten_path
@@ -617,6 +620,7 @@ class Hub:
                 for name, (usage, text) in SLASH_COMMAND_DESCRIPTIONS.items()
             ],
             "collapsed": sorted(load_collapsed_workspaces()),
+            "workspaceOrder": load_workspace_order(),
         }
 
     async def op_sessions__list(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -760,6 +764,16 @@ class Hub:
         key = _text(args, "workspace")
         (collapsed.add if args.get("collapsed") else collapsed.discard)(key)
         save_collapsed_workspaces(collapsed)
+
+    async def op_workspaces__reorder(self, client: Client, args: dict[str, Any]) -> list[str]:
+        del client
+        raw = args.get("order")
+        if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+            raise HubError("无效的工作区顺序")
+        saved = merge_workspace_order(load_workspace_order(), raw)
+        save_workspace_order(saved)
+        self.broadcast({"type": "workspaceOrder", "order": saved})
+        return saved
 
     async def op_folders(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """浏览本机目录（新建会话时选工作区）。"""
