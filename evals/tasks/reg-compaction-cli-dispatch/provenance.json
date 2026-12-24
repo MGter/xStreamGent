@@ -1,0 +1,12 @@
+{
+  "source_session": "20261223-001254-67ca7d",
+  "source_turn": null,
+  "redaction": {
+    "profile": "strict",
+    "hits": 0,
+    "by_kind": {},
+    "unredacted": false,
+    "sample_locations": []
+  },
+  "failed_count": 3
+}

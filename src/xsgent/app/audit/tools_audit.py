@@ -1,0 +1,615 @@
+"""工具、命令、输出精简、Skill/MCP/Hooks 聚合模块。"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from typing import Any
+
+from xsgent.agent.mcp_discovery import DEFERRED_BUILTIN_TOOLS
+from xsgent.agent.telemetry import normalize_command_prefix, summarize_percentiles
+from xsgent.app.audit.events import (
+    EDIT_TOOLS,
+    RAW_EXPLORE_TOOLS,
+    SYMBOL_NAV_TOOLS,
+    event_paths,
+    is_deferred_builtin_bypass,
+    mcp_server_from_tool,
+)
+from xsgent.status import classify_verify_level, is_verify_command
+
+
+def aggregate_tools_and_commands(
+    events: list[dict[str, Any]],
+    tool_events: list[dict[str, Any]],
+    turn_events: list[dict[str, Any]],
+    bg_events: list[dict[str, Any]],
+    call_args_by_id: dict[str, dict[str, Any]],
+    *,
+    defer_builtin_enabled: bool,
+) -> dict[str, Any]:
+    """汇总工具调用、命令统计、输出精简回读率、发现漏斗与符号导航采纳率。"""
+    by_tool_map: dict[str, dict[str, Any]] = {}
+    by_reason: Counter[str] = Counter()
+    cmd_by_exit: Counter[str] = Counter()
+    cmd_by_reason: Counter[str] = Counter()
+    cmd_by_prefix_map: dict[str, dict[str, Any]] = {}
+    cmd_records: list[dict[str, Any]] = []
+    pack_stats: dict[str, dict[str, Any]] = {}
+    spill_ref_to_pack: dict[str, str] = {}
+    recalled_refs: set[str] = set()
+    raw_chars_total = compacted_chars_total = fallback_count = 0
+    by_fallback_reason: Counter[str] = Counter()
+    dedup_reads = syntax_errors = repeat_stops = verify_count = exec_count = 0
+    repeat_warnings = sum(
+        int(e.get("counts", {}).get("repeat_warnings", 0) or 0) for e in turn_events
+    )
+    mcp_tool_stats: dict[str, dict[str, Any]] = {}
+    mcp_server_calls: Counter[str] = Counter()
+    mcp_server_errors: Counter[str] = Counter()
+    mcp_server_ms: Counter[str] = Counter()
+    search_calls = empty_searches = searches_followed_by_call = 0
+    mcp_call_invocations = deferred_builtin_calls = deferred_builtin_bypasses = 0
+    symbol_calls = raw_explore_calls = total_edits = gross_lines_changed = 0
+    edits_by_path: Counter[str] = Counter()
+
+    for ev_idx, ev in enumerate(tool_events):
+        name = str(ev.get("tool") or "")
+        status = str(ev.get("status") or "ok")
+        reason = str(ev.get("reason_code") or "OK")
+        out_chars = int(ev.get("output_chars", 0) or 0)
+        exec_ms = ev.get("exec_ms")
+        by_reason[reason] += 1
+        if status == "dedup_hit" or ev.get("dedup_hit"):
+            dedup_reads += 1
+        if ev.get("syntax_error_detected"):
+            syntax_errors += 1
+        if reason == "REPEAT_STOP":
+            repeat_stops += 1
+
+        if name in SYMBOL_NAV_TOOLS:
+            symbol_calls += 1
+        elif name in RAW_EXPLORE_TOOLS:
+            raw_explore_calls += 1
+
+        disc = ev.get("discovery") if isinstance(ev.get("discovery"), dict) else None
+        is_search = name == "mcp_search_tools" or (
+            disc is not None and disc.get("action") == "search"
+        )
+        if is_search:
+            search_calls += 1
+            is_empty_search = False
+            if disc is not None:
+                total_m = disc.get("total_matches")
+                ret_m = disc.get("returned")
+                if (isinstance(total_m, int) and total_m == 0) or (
+                    total_m is None and isinstance(ret_m, int) and ret_m == 0
+                ):
+                    empty_searches += 1
+                    is_empty_search = True
+            if not is_empty_search:
+                for nxt in tool_events[ev_idx + 1 : ev_idx + 3]:
+                    nxt_name = str(nxt.get("tool") or "")
+                    nxt_disc = (
+                        nxt.get("discovery") if isinstance(nxt.get("discovery"), dict) else None
+                    )
+                    nxt_src = str(nxt.get("source") or "")
+                    if (
+                        nxt_name == "mcp_call_tool"
+                        or (nxt_disc is not None and nxt_disc.get("action") == "call")
+                        or nxt_name in DEFERRED_BUILTIN_TOOLS
+                        or nxt_src.startswith("mcp:")
+                    ):
+                        searches_followed_by_call += 1
+                        break
+        if name == "mcp_call_tool" or (disc is not None and disc.get("action") == "call"):
+            mcp_call_invocations += 1
+        if (disc is not None and disc.get("is_deferred_builtin") is True) or (
+            name in DEFERRED_BUILTIN_TOOLS
+        ):
+            deferred_builtin_calls += 1
+
+        if name in EDIT_TOOLS and status == "ok":
+            total_edits += 1
+            for p in event_paths(ev, call_args_by_id):
+                edits_by_path[p] += 1
+            raw_edit = ev.get("edit")
+            if isinstance(raw_edit, dict):
+                gross_lines_changed += int(raw_edit.get("added_lines", 0) or 0) + int(
+                    raw_edit.get("removed_lines", 0) or 0
+                )
+
+        row = by_tool_map.setdefault(
+            name,
+            {
+                "tool": name,
+                "source": ev.get("source") or "builtin",
+                "calls": 0,
+                "ok": 0,
+                "errors": 0,
+                "timeouts": 0,
+                "denied": 0,
+                "blocked": 0,
+                "output_chars": 0,
+                "max_output_chars": 0,
+                "durations_ms": [],
+            },
+        )
+        row["calls"] += 1
+        row["output_chars"] += out_chars
+        row["max_output_chars"] = max(row["max_output_chars"], out_chars)
+        if status in ("ok", "dedup_hit"):
+            row["ok"] += 1
+        elif status == "timeout":
+            row["timeouts"] += 1
+            row["errors"] += 1
+        elif status == "denied":
+            row["denied"] += 1
+            row["errors"] += 1
+        elif status == "blocked":
+            row["blocked"] += 1
+            row["errors"] += 1
+        else:
+            row["errors"] += 1
+        if isinstance(exec_ms, int | float):
+            row["durations_ms"].append(int(exec_ms))
+
+        src = str(ev.get("source") or "")
+        srv = src.removeprefix("mcp:") if src.startswith("mcp:") else mcp_server_from_tool(name)
+        if srv:
+            mcp_server_calls[srv] += 1
+            if status not in ("ok", "dedup_hit"):
+                mcp_server_errors[srv] += 1
+            if isinstance(exec_ms, int | float):
+                mcp_server_ms[srv] += int(exec_ms)
+            mt = mcp_tool_stats.setdefault(
+                name,
+                {
+                    "server": srv,
+                    "tool": name,
+                    "calls": 0,
+                    "errors": 0,
+                    "timeouts": 0,
+                    "total_ms": 0,
+                },
+            )
+            mt["calls"] += 1
+            if status == "timeout":
+                mt["timeouts"] += 1
+            if status not in ("ok", "dedup_hit"):
+                mt["errors"] += 1
+            if isinstance(exec_ms, int | float):
+                mt["total_ms"] += int(exec_ms)
+
+        cmd = ev.get("cmd")
+        if name == "run_command" and isinstance(cmd, dict):
+            preview_text = str(cmd.get("command_preview") or "")
+            prefix = normalize_command_prefix(cmd.get("command_prefix"), preview_text) or "cmd"
+            is_verify = (
+                is_verify_command(preview_text) if preview_text else bool(cmd.get("is_verify"))
+            )
+            masked_failure = cmd.get("masked_failure")
+            verify_level = classify_verify_level(preview_text) if is_verify else "L0"
+            if is_verify:
+                verify_count += 1
+            else:
+                exec_count += 1
+            ec = cmd.get("exit_code")
+            if ec is not None:
+                cmd_by_exit[str(ec)] += 1
+            cmd_by_reason[reason] += 1
+            if cmd.get("output_compacted"):
+                pack = str(cmd.get("filter_pack") or "unknown")
+                ps = pack_stats.setdefault(pack, {"count": 0, "recalled": 0, "raw_chars": 0})
+                ps["count"] += 1
+                raw_c = int(cmd.get("output_raw_chars", 0) or 0)
+                ps["raw_chars"] += raw_c
+                comp_c = int(cmd.get("output_compacted_chars", 0) or 0)
+                if comp_c <= 0 and raw_c > 0 and 0 < out_chars <= raw_c:
+                    comp_c = out_chars
+                if raw_c > 0:
+                    raw_chars_total += raw_c
+                    compacted_chars_total += comp_c
+                if isinstance(cmd.get("spill_ref"), str):
+                    spill_ref_to_pack[cmd["spill_ref"]] = pack
+            fb_reason = cmd.get("filter_fallback_reason")
+            if isinstance(fb_reason, str) and fb_reason:
+                fallback_count += 1
+                by_fallback_reason[fb_reason] += 1
+            if defer_builtin_enabled and is_deferred_builtin_bypass(prefix, preview_text):
+                deferred_builtin_bypasses += 1
+            pr = cmd_by_prefix_map.setdefault(
+                prefix,
+                {
+                    "prefix": prefix,
+                    "is_verify": is_verify,
+                    "calls": 0,
+                    "ok": 0,
+                    "failed": 0,
+                    "timeout": 0,
+                    "denied": 0,
+                    "durations_ms": [],
+                    "exit_codes": Counter(),
+                },
+            )
+            pr["calls"] += 1
+            if status == "ok":
+                pr["ok"] += 1
+            elif status == "timeout":
+                pr["timeout"] += 1
+            elif status == "denied":
+                pr["denied"] += 1
+            else:
+                pr["failed"] += 1
+            if isinstance(exec_ms, int | float):
+                pr["durations_ms"].append(int(exec_ms))
+            if ec is not None:
+                pr["exit_codes"][str(ec)] += 1
+            cmd_records.append(
+                {
+                    "at": ev.get("at"),
+                    "turn_id": ev.get("turn_id"),
+                    "call_id": ev.get("call_id"),
+                    "model": ev.get("model"),
+                    "step": ev.get("step"),
+                    "batch_id": ev.get("batch_id"),
+                    "parallel_batch_size": ev.get("parallel_batch_size"),
+                    "command_prefix": prefix,
+                    "command_preview": cmd.get("command_preview", ""),
+                    "is_verify": is_verify,
+                    "verify_level": verify_level,
+                    "masked_failure": masked_failure,
+                    "background": bool(cmd.get("background")),
+                    "job_id": cmd.get("job_id"),
+                    "status": "failed" if (masked_failure and status == "ok") else status,
+                    "reason_code": reason,
+                    "exit_code": ec,
+                    "timed_out": bool(cmd.get("timed_out")),
+                    "timeout_seconds": cmd.get("timeout_seconds"),
+                    "exec_ms": exec_ms,
+                    "approval_wait_ms": ev.get("approval_wait_ms", 0),
+                    "output_compacted": bool(cmd.get("output_compacted")),
+                    "output_raw_chars": int(cmd.get("output_raw_chars", 0) or 0),
+                    "output_compacted_chars": int(cmd.get("output_compacted_chars", 0) or 0),
+                    "filter_pack": cmd.get("filter_pack"),
+                    "filter_fallback_reason": cmd.get("filter_fallback_reason"),
+                    "spill_ref": cmd.get("spill_ref"),
+                }
+            )
+
+    for ev in events:
+        if ev.get("type") != "message":
+            continue
+        msg = ev.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        for call in msg.get("tool_calls") or ():
+            if not isinstance(call, dict):
+                continue
+            raw_fn = call.get("function")
+            fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
+            if fn.get("name") in ("result_read", "result_search"):
+                try:
+                    args = json.loads(str(fn.get("arguments") or "{}"))
+                    ref = args.get("ref")
+                    if isinstance(ref, str) and ref in spill_ref_to_pack:
+                        recalled_refs.add(ref)
+                except json.JSONDecodeError:
+                    continue
+    for ref in recalled_refs:
+        pack = spill_ref_to_pack.get(ref)
+        if pack and pack in pack_stats:
+            pack_stats[pack]["recalled"] += 1
+
+    total_compacted = sum(p["count"] for p in pack_stats.values())
+    total_recalled = sum(p["recalled"] for p in pack_stats.values())
+    saved_chars_total = max(0, raw_chars_total - compacted_chars_total)
+    compression_ratio = (
+        round(compacted_chars_total / raw_chars_total, 4) if raw_chars_total > 0 else None
+    )
+
+    unrecalled_retry_suspects = 0
+    for idx, ev in enumerate(tool_events):
+        if ev.get("tool") != "run_command":
+            continue
+        cmd = ev.get("cmd")
+        if not isinstance(cmd, dict) or not cmd.get("output_compacted"):
+            continue
+        sref = cmd.get("spill_ref")
+        if isinstance(sref, str) and sref in recalled_refs:
+            continue
+        prefix = (
+            normalize_command_prefix(
+                cmd.get("command_prefix"), str(cmd.get("command_preview") or "")
+            )
+            or "cmd"
+        )
+        for nxt in tool_events[idx + 1 : idx + 3]:
+            if nxt.get("tool") != "run_command":
+                continue
+            ncmd = nxt.get("cmd")
+            if not isinstance(ncmd, dict):
+                continue
+            npref = (
+                normalize_command_prefix(
+                    ncmd.get("command_prefix"), str(ncmd.get("command_preview") or "")
+                )
+                or "cmd"
+            )
+            if npref == prefix and nxt.get("status") in ("failed", "timeout"):
+                unrecalled_retry_suspects += 1
+                break
+
+    by_tool_rows: list[dict[str, Any]] = []
+    for row in sorted(by_tool_map.values(), key=lambda x: (-x["calls"], -x["output_chars"])):
+        durs = row.pop("durations_ms")
+        pct = summarize_percentiles(durs)
+        row["total_ms"] = sum(durs) if durs else None
+        row["p50_ms"] = pct["p50"] if durs else None
+        row["p95_ms"] = pct["p95"] if durs else None
+        row["max_ms"] = pct["max"] if durs else None
+        by_tool_rows.append(row)
+
+    cmd_prefix_rows: list[dict[str, Any]] = []
+    for pr in sorted(cmd_by_prefix_map.values(), key=lambda x: (-x["calls"], -x["failed"])):
+        durs = pr.pop("durations_ms")
+        ecs = pr.pop("exit_codes")
+        pct = summarize_percentiles(durs)
+        pr["exit_codes"] = dict(ecs)
+        pr["p50_ms"] = pct["p50"] if durs else None
+        pr["max_ms"] = pct["max"] if durs else None
+        cmd_prefix_rows.append(pr)
+
+    return {
+        "commands": {
+            "total": len(cmd_records),
+            "ok": sum(1 for r in cmd_records if r["status"] == "ok"),
+            "failed": sum(1 for r in cmd_records if r["status"] == "failed"),
+            "timeout": sum(1 for r in cmd_records if r["status"] == "timeout"),
+            "denied": sum(1 for r in cmd_records if r["status"] == "denied"),
+            "blocked": sum(1 for r in cmd_records if r["status"] == "blocked"),
+            "by_exit_code": dict(cmd_by_exit),
+            "by_reason_code": dict(cmd_by_reason),
+            "by_prefix": cmd_prefix_rows,
+            "verify_vs_exec": {"verify": verify_count, "exec": exec_count},
+            "compaction_stats": {
+                "compacted_count": total_compacted,
+                "recalled_count": total_recalled,
+                "spill_recall_rate": (
+                    round(total_recalled / total_compacted, 4) if total_compacted else 0.0
+                ),
+                "by_pack": pack_stats,
+                "raw_chars_total": raw_chars_total,
+                "compacted_chars_total": compacted_chars_total,
+                "saved_chars_total": saved_chars_total,
+                "est_saved_tokens": saved_chars_total // 3,
+                "compression_ratio": compression_ratio,
+                "fallback_count": fallback_count,
+                "by_fallback_reason": dict(by_fallback_reason),
+                "unrecalled_retry_suspects": unrecalled_retry_suspects,
+            },
+            "background_jobs": bg_events,
+            "records": cmd_records,
+        },
+        "tools": {
+            "total": len(tool_events),
+            "ok": sum(1 for e in tool_events if e.get("status") in ("ok", "dedup_hit")),
+            "errors": sum(
+                1 for e in tool_events if e.get("status") not in ("ok", "dedup_hit", "cancelled")
+            ),
+            "by_tool": by_tool_rows,
+            "by_reason_code": dict(by_reason),
+            "dedup_reads": dedup_reads,
+            "syntax_errors_caught": syntax_errors,
+            "repeat_warnings": repeat_warnings,
+            "repeat_stops": repeat_stops,
+            "discovery_funnel": {
+                "search_calls": search_calls,
+                "empty_searches": empty_searches,
+                "empty_search_rate": (
+                    round(empty_searches / search_calls, 4) if search_calls else None
+                ),
+                "searches_followed_by_call": searches_followed_by_call,
+                "search_to_call_rate": (
+                    round(searches_followed_by_call / search_calls, 4) if search_calls else None
+                ),
+                "mcp_call_invocations": mcp_call_invocations,
+                "deferred_builtin_calls": deferred_builtin_calls,
+                "deferred_builtin_bypasses": deferred_builtin_bypasses,
+            },
+            "symbol_nav": {
+                "symbol_calls": symbol_calls,
+                "raw_explore_calls": raw_explore_calls,
+                "symbol_adoption_rate": (
+                    round(symbol_calls / (symbol_calls + raw_explore_calls), 4)
+                    if (symbol_calls + raw_explore_calls) > 0
+                    else None
+                ),
+            },
+        },
+        "_meta": {
+            "syntax_errors": syntax_errors,
+            "verify_count": verify_count,
+            "edits_by_path": edits_by_path,
+            "total_edits": total_edits,
+            "gross_lines_changed": gross_lines_changed,
+            "mcp_tool_stats": mcp_tool_stats,
+            "mcp_server_calls": mcp_server_calls,
+            "mcp_server_errors": mcp_server_errors,
+            "mcp_server_ms": mcp_server_ms,
+        },
+    }
+
+
+def aggregate_extensions(
+    ctx_events: list[dict[str, Any]],
+    skill_events: list[dict[str, Any]],
+    hook_events: list[dict[str, Any]],
+    tc_meta: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
+    """汇总 Skills、MCP 与 Hooks 暴露和使用情况。"""
+    exposed_skills_map: dict[str, dict[str, Any]] = {}
+    exposed_mcp_map: dict[str, dict[str, Any]] = {}
+    skill_tax_samples: list[int] = []
+    mcp_schema_samples: list[int] = []
+    mcp_inst_samples: list[int] = []
+    for snap in ctx_events:
+        sk_list = snap.get("exposed_skills") or ()
+        sk_tax = 0
+        for sk in sk_list:
+            if not isinstance(sk, dict) or not sk.get("name"):
+                continue
+            name = str(sk["name"])
+            tok = int(sk.get("desc_tokens", 0) or 0)
+            sk_tax += tok
+            exposed_skills_map.setdefault(
+                name, {"name": name, "source": sk.get("source") or "unknown", "desc_tokens": tok}
+            )
+        if sk_list:
+            skill_tax_samples.append(sk_tax)
+        mc_list = snap.get("exposed_mcp_servers") or ()
+        s_tax = i_tax = 0
+        for srv in mc_list:
+            if not isinstance(srv, dict) or not srv.get("name"):
+                continue
+            sname = str(srv["name"])
+            st_tok = int(srv.get("schema_tokens", 0) or 0)
+            in_tok = int(srv.get("instructions_tokens", 0) or 0)
+            s_tax += st_tok
+            i_tax += in_tok
+            exposed_mcp_map[sname] = {
+                "name": sname,
+                "state": srv.get("state"),
+                "tool_count": int(srv.get("tool_count", 0) or 0),
+                "schema_tokens": st_tok,
+                "instructions_tokens": in_tok,
+                "startup_ms": srv.get("startup_ms"),
+                "trusted": bool(srv.get("trusted")),
+                "deferred": bool(srv.get("deferred")),
+            }
+        if mc_list:
+            mcp_schema_samples.append(s_tax)
+            mcp_inst_samples.append(i_tax)
+
+    skill_used_map: dict[str, dict[str, Any]] = {}
+    skill_by_channel: Counter[str] = Counter()
+    for ev in skill_events:
+        sname = str(ev.get("skill_name") or "")
+        if not sname:
+            continue
+        ch = str(ev.get("channel") or "tool_call")
+        skill_by_channel[ch] += 1
+        row = skill_used_map.setdefault(
+            sname,
+            {
+                "name": sname,
+                "source": ev.get("source") or "unknown",
+                "calls": 0,
+                "errors": 0,
+                "channels": Counter(),
+            },
+        )
+        row["calls"] += 1
+        if ev.get("ok") is False:
+            row["errors"] += 1
+        row["channels"][ch] += 1
+
+    skill_used_rows = [
+        {**r, "channels": dict(r["channels"])}
+        for r in sorted(skill_used_map.values(), key=lambda x: -x["calls"])
+    ]
+    skills_doc = {
+        "exposed": list(exposed_skills_map.values()),
+        "used": skill_used_rows,
+        "by_channel": {
+            "tool_call": int(skill_by_channel.get("tool_call", 0)),
+            "slash_command": int(skill_by_channel.get("slash_command", 0)),
+            "expert_auto": int(skill_by_channel.get("expert_auto", 0)),
+            "direct_file_read": int(skill_by_channel.get("direct_file_read", 0)),
+        },
+        "unused_exposed": sorted(set(exposed_skills_map) - set(skill_used_map)),
+        "exposed_prompt_tokens_avg": (
+            round(sum(skill_tax_samples) / len(skill_tax_samples)) if skill_tax_samples else 0
+        ),
+    }
+
+    mcp_server_calls: Counter[str] = tc_meta["mcp_server_calls"]
+    mcp_server_errors: Counter[str] = tc_meta["mcp_server_errors"]
+    mcp_server_ms: Counter[str] = tc_meta["mcp_server_ms"]
+    mcp_server_rows: list[dict[str, Any]] = []
+    unused_mcp: list[str] = []
+    for sname in sorted(set(exposed_mcp_map) | set(mcp_server_calls)):
+        info = exposed_mcp_map.get(
+            sname,
+            {
+                "name": sname,
+                "state": "unknown",
+                "tool_count": 0,
+                "schema_tokens": 0,
+                "instructions_tokens": 0,
+                "startup_ms": None,
+                "trusted": False,
+            },
+        )
+        calls = int(mcp_server_calls.get(sname, 0))
+        errs = int(mcp_server_errors.get(sname, 0))
+        tot_ms = int(mcp_server_ms.get(sname, 0))
+        if calls == 0 and sname in exposed_mcp_map:
+            unused_mcp.append(sname)
+        mcp_server_rows.append(
+            {
+                **info,
+                "calls": calls,
+                "errors": errs,
+                "avg_ms": round(tot_ms / calls) if calls else None,
+            }
+        )
+    mcp_doc = {
+        "servers": mcp_server_rows,
+        "tools_used": sorted(tc_meta["mcp_tool_stats"].values(), key=lambda x: -x["calls"]),
+        "unused_servers": unused_mcp,
+        "total_schema_tokens_avg": (
+            round(sum(mcp_schema_samples) / len(mcp_schema_samples)) if mcp_schema_samples else 0
+        ),
+        "total_instructions_tokens_avg": (
+            round(sum(mcp_inst_samples) / len(mcp_inst_samples)) if mcp_inst_samples else 0
+        ),
+    }
+
+    hook_by_name: dict[str, dict[str, Any]] = {}
+    hook_blocks: list[dict[str, Any]] = []
+    hook_total_ms = hook_blocked_count = hook_timeout_count = 0
+    for ev in hook_events:
+        hname = str(ev.get("hook_name") or "hook")
+        dur = int(ev.get("duration_ms", 0) or 0)
+        hook_total_ms += dur
+        blocked = bool(ev.get("blocked"))
+        timed_out = bool(ev.get("timed_out"))
+        if blocked:
+            hook_blocked_count += 1
+            hook_blocks.append(
+                {
+                    "hook_name": hname,
+                    "event": ev.get("event"),
+                    "tool": ev.get("tool"),
+                    "at": ev.get("at"),
+                }
+            )
+        if timed_out:
+            hook_timeout_count += 1
+        hr = hook_by_name.setdefault(
+            hname,
+            {"hook_name": hname, "calls": 0, "blocked": 0, "timed_out": 0, "total_ms": 0},
+        )
+        hr["calls"] += 1
+        hr["blocked"] += int(blocked)
+        hr["timed_out"] += int(timed_out)
+        hr["total_ms"] += dur
+    hooks_doc = {
+        "total": len(hook_events),
+        "blocked": hook_blocked_count,
+        "timed_out": hook_timeout_count,
+        "total_ms": hook_total_ms,
+        "by_hook": sorted(hook_by_name.values(), key=lambda x: -x["calls"]),
+    }
+    return skills_doc, mcp_doc, hooks_doc, hook_blocks

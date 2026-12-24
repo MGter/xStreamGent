@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "xsgent"
 
-# 存量待迁移例外（0008 重构中）：仅限以下文件暂时允许 import cli/tui，不得扩散到其他文件
-_WEB_LEGACY_UI_IMPORTS = frozenset(
-    {
-        "web/hub.py",
-        "web/transcript.py",
-    }
-)
+# 存量待迁移例外（0008 重构中）：web 层已完全清零对 cli/tui 的直接依赖。
+_WEB_LEGACY_UI_IMPORTS: frozenset[str] = frozenset()
 
 
 def _imports_in_file(path: Path) -> set[str]:
@@ -55,8 +52,8 @@ def test_agent_does_not_import_upper_layers() -> None:
 
 
 def test_app_does_not_import_ui_layers() -> None:
-    """app 层不得反向依赖 cli / tui / web。"""
-    forbidden = ("xsgent.cli", "xsgent.tui", "xsgent.web")
+    """app 层不得反向依赖 cli / tui / web / textual。"""
+    forbidden = ("xsgent.cli", "xsgent.tui", "xsgent.web", "textual")
     violations: list[str] = []
     for rel, path in _iter_py("app"):
         for mod in _imports_in_file(path):
@@ -76,3 +73,23 @@ def test_web_does_not_add_new_cli_or_tui_dependencies() -> None:
             if _matches_prefix(mod, forbidden):
                 violations.append(f"{rel} -> {mod}")
     assert not violations, "web 层出现新增 cli/tui 依赖：\n" + "\n".join(violations)
+
+
+def test_web_imports_do_not_load_textual() -> None:
+    """在全新进程中导入 web.hub 与 web.transcript 时不得触发 textual 加载。"""
+    script = (
+        "import sys; "
+        "import xsgent.web.hub; "
+        "import xsgent.web.transcript; "
+        "assert 'textual' not in sys.modules, 'textual was unexpectedly imported'; "
+        "assert 'xsgent.cli' not in sys.modules, 'xsgent.cli was unexpectedly imported'; "
+        "assert not any(m == 'xsgent.tui' or m.startswith('xsgent.tui.') for m in sys.modules), "
+        "'xsgent.tui was unexpectedly imported'"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout

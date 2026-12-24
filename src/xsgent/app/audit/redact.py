@@ -36,6 +36,18 @@ _RE_PRIVATE_IP = re.compile(
     r"|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b"
 )
 _RE_WRITER_HOST = re.compile(r"\b(tui|web|cli)@([^:\s\"']+):(\d+)\b")
+_RE_SSH_TARGET = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    r"([A-Za-z_][A-Za-z0-9._-]{0,31})@"
+    r"(\d{1,3}(?:\.\d{1,3}){3})"
+    r"(?::(\d{1,5}))?"
+    r"(?!(?:\.\d|[A-Za-z0-9_]))"
+)
+_RE_PUBLIC_IPV4 = re.compile(
+    r"(?<![A-Za-z0-9_.])"
+    r"(\d{1,3}(?:\.\d{1,3}){3})"
+    r"(?!(?:\.\d|[A-Za-z0-9_]))"
+)
 
 # standard 档位单独统计命中的敏感模式（用于 dry-run，绝不回显原文）
 _COUNT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -130,6 +142,37 @@ def _hash_host(host: str) -> str:
     return "host-" + hashlib.sha256(host.encode("utf-8")).hexdigest()[:6]
 
 
+def _parse_ipv4_octets(ip: str) -> tuple[int, int, int, int] | None:
+    """校验 IPv4 字符串：恰好 4 段、每段 0–255 且无非法前导零。"""
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return None
+    nums: list[int] = []
+    for part in parts:
+        if not part.isdigit():
+            return None
+        if len(part) > 1 and part.startswith("0"):
+            return None
+        val = int(part)
+        if val < 0 or val > 255:
+            return None
+        nums.append(val)
+    return (nums[0], nums[1], nums[2], nums[3])
+
+
+def _is_preserved_ipv4(octets: tuple[int, int, int, int]) -> bool:
+    """保留回环、0.0.0.0 与 RFC 5737 文档保留网段，避免误杀示例/本地地址。"""
+    a, b, c, d = octets
+    if a == 127 or (a, b, c, d) == (0, 0, 0, 0):
+        return True
+    return (a, b, c) in ((192, 0, 2), (198, 51, 100), (203, 0, 113))
+
+
+def _is_private_ipv4(octets: tuple[int, int, int, int]) -> bool:
+    a, b, _, _ = octets
+    return a == 10 or (a == 172 and 16 <= b <= 31) or (a == 192 and b == 168)
+
+
 def redact_text(
     text: str,
     *,
@@ -192,9 +235,42 @@ def redact_text(
         if report is not None and n_host:
             report.add("hostname", n_host, location)
 
+        n_ssh = 0
+
+        def sub_ssh_target(m: re.Match[str]) -> str:
+            nonlocal n_ssh
+            octets = _parse_ipv4_octets(m.group(2))
+            if octets is None or _is_preserved_ipv4(octets):
+                return m.group(0)
+            port_raw = m.group(3)
+            if port_raw is not None:
+                port_val = int(port_raw)
+                if port_val < 1 or port_val > 65535:
+                    return m.group(0)
+            n_ssh += 1
+            return "<ssh_target>"
+
+        out = _RE_SSH_TARGET.sub(sub_ssh_target, out)
+        if report is not None and n_ssh:
+            report.add("ssh_target", n_ssh, location)
+
         out, n_ip = _RE_PRIVATE_IP.subn("<INTERNAL_IP>", out)
         if report is not None and n_ip:
             report.add("internal_ip", n_ip, location)
+
+        n_pub_ip = 0
+
+        def sub_public_ip(m: re.Match[str]) -> str:
+            nonlocal n_pub_ip
+            octets = _parse_ipv4_octets(m.group(1))
+            if octets is None or _is_preserved_ipv4(octets) or _is_private_ipv4(octets):
+                return m.group(0)
+            n_pub_ip += 1
+            return "<PUBLIC_IP>"
+
+        out = _RE_PUBLIC_IPV4.sub(sub_public_ip, out)
+        if report is not None and n_pub_ip:
+            report.add("public_ipv4", n_pub_ip, location)
 
         patterns = custom_patterns if custom_patterns is not None else load_custom_redact_patterns()
         for kind, pattern in patterns:

@@ -1,7 +1,7 @@
 # 0008 分层架构重整指导
 
-日期：2026-12-22
-状态：指导稿（未动代码）。各阶段落地后在第 8 节打勾，并补对应的决策记录。
+日期：2026-12-22（2026-12-24 更新进度）
+状态：进行中（S0/S1/S4 已落地，`web/` 对 `cli`/`tui` 依赖已清零；S2/S3/S5/S6 待继续）。各阶段落地后在第 8 节打勾，并补对应的决策记录。
 输入：仓库根目录的 `design.txt`（五层划分、设计目录、三条越界点）。
 前置：[设计 0005 扩展体系](0005-extensions-and-plugins.md)、
 [决策 0022 第 3 节“内核 + 外壳”](../decisions/0022-pane-layout-and-core-shell.md)。
@@ -240,20 +240,28 @@ def save(base: Settings, patch: SettingsPatch) -> SaveOutcome: ...
 每个阶段单独一个提交序列，结束时 `uv run pytest`、`uv run ruff check .`、`uv run pyright`
 全过，行为不变（除非该阶段写明）。阶段之间可以停，任何时候主干都可用。
 
-- [ ] **S0 立规矩**：加 `tests/test_layering.py`（第 9 节），把今天的越界全部登记进白名单，
-  让测试先绿。从此新增越界会红。
-- [ ] **S1 回合编排上移**：建 `app/`，搬 `run_turn` 及其辅助函数、`ChatRenderer` 协议。
-  `cli.py`、`tui/app.py`、`web/hub.py` 改 import。旧名在 `cli.py` 留一行别名，下一阶段删。
-  验收：白名单里 D1 的 `_run_agent_turn`、`_swarm_kwargs`、`_print_permission_warning`、
-  `_sandbox_backend_text` 四项清空，D5 清空。
-- [ ] **S2 斜杠命令表**：`CommandSpec` + `dispatch`，逐个命令迁出；`/help`、补全、两个菜单
-  改为从表生成。验收：加一个测试命令只需要改一处；D1、D9 清空；`cli.py` 行数降到 1500 以下。
+- [x] **S0 立规矩**：`tests/test_layering.py` 已落地，守护 `agent`、`app`、`web` 边界并校验导入
+  `xsgent.web.hub` / `xsgent.web.transcript` 不触发 `textual`、`xsgent.cli`、`xsgent.tui` 加载；
+  `_WEB_LEGACY_UI_IMPORTS` 已清零为 `frozenset()`（覆盖全仓的 `LAYER` 表与 R4 检查可在 S5 补齐）。
+- [x] **S1 回合编排上移**：已建 `app/renderer.py`（`ChatRenderer` / `StepUsageRenderer` /
+  `ActivityStatusRenderer` 协议）和 `app/turns.py`（`run_agent_turn`、`run_agent_turn_unlocked`、
+  `ReasoningFolder`、`instruction_cleaning`、`preview_notes`、`system_prompt_preview`、
+  `print_permission_warning`、`sandbox_backend_text`、`swarm_kwargs`、`handle_slash_command` 等）。
+  `render.py` 与 `cli.py` 保留向后兼容重导出/薄包装（`cli.py` 通过 `llm_cls` / `is_interactive` /
+  `unlocked_runner` 保持测试 monkeypatch 兼容）；`web/hub.py` 已全面改从 `app/` 导入。
+- [ ] **S2 斜杠命令表**：部分完成——`app/commands.py`、`app/view/slash_menu.py` 已就位，旧分支
+  `_handle_slash_command` 已整体迁入 `app/turns.py`，`cli.py` 从 3,601 行降至 2,328 行；
+  剩余工作：逐个把 `app/turns.handle_slash_command` 旧分支迁入 `CommandSpec` 并让 `cli.py` 降到 1500 以下。
 - [ ] **S3 设置服务与身份**：`paths.py`、`identity.py`、`app/settings.py`；TUI 三个设置页和
   `op_settings__get / __save` 改为调服务。验收：D2、D3 清空；新增测试覆盖“校验失败时一个文件
   都不写”和名字优先级。
-- [ ] **S4 Web 脱离 TUI**：`tui/formatting.py`、`keymap.py`、`preferences.py` 整体搬到 `app/`；
-  `tui/explorer.py`、`tui/widgets.py` 里与 Textual 无关的函数拆到 `app/view/`。
-  验收：D4 清空；`python -c "import xsgent.web.server; import sys; assert 'textual' not in sys.modules"` 通过。
+- [x] **S4 Web 脱离 TUI**：`tui/formatting.py`、`tui/keymap.py`、`tui/preferences.py` 实现已迁入
+  `app/view/formatting.py`、`app/view/keymap.py`、`app/preferences.py`；`tui/explorer.py` 非 UI 函数
+  迁入 `app/view/files.py`；`tui/widgets.py` 斜杠菜单迁入 `app/view/slash_menu.py`；
+  `shorten_path`、`subagent_state`、`read_file_lexer`、`usage_line`、`close_in_background`、
+  `format_count` 迁入 `app/view/display.py`。原 `tui/*` 保留重导出兼容既有测试与内部引用。
+  验收：`web/hub.py`、`web/transcript.py` 对 `cli`/`tui` 依赖清零，`tests/test_layering.py`
+  子进程断言 `import xsgent.web.hub; import xsgent.web.transcript` 不加载 `textual` 通过。
 - [ ] **S5 内核收口**：`prompt.py`、`project_context.py` 进 `agent/`；加 `WorkspaceBackend`，
   `ToolRegistry.remote` 的类型改成协议。验收：D6–D8 清空，白名单为空。
 - [ ] **S6 文档归位**：按第 10 节写分层文档，更新 `AGENTS.md` 的目录一节。

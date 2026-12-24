@@ -12,6 +12,15 @@ from typing import Any, cast
 
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.app.downloads import file_argument
+from xsgent.app.view.display import read_file_lexer, usage_line
+from xsgent.app.view.formatting import (
+    call_brief,
+    change_view,
+    looks_like_diff,
+    opens_by_default,
+    prettify_arguments,
+    split_numbered_lines,
+)
 from xsgent.attachments import extract_message_parts
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import (
@@ -24,15 +33,6 @@ from xsgent.status import (
     format_tokens,
     status_label,
 )
-from xsgent.tui.formatting import (
-    call_brief,
-    change_view,
-    looks_like_diff,
-    opens_by_default,
-    prettify_arguments,
-    split_numbered_lines,
-)
-from xsgent.tui.widgets import read_file_lexer, usage_line
 
 REPLAY_LIMIT = 200  # 打开会话时最多回放的消息条数
 _ARGS_MAX_CHARS = 100_000  # 详情与审批里展示的参数上限：审批必须看得到完整命令

@@ -256,7 +256,7 @@ async def test_run_agent_turn_read_only_strips_write_and_subagent_tools(
     from xsgent.agent.tools import build_default_registry
     from xsgent.llm import AssistantTurn, StreamEvent, TokenUsage, TurnComplete
 
-    seen_tools: list[set[str]] = []
+    seen_tools: list[dict[str, str]] = []
 
     class CaptureLLM:
         def __init__(self, _settings: Any) -> None:
@@ -266,7 +266,9 @@ async def test_run_agent_turn_read_only_strips_write_and_subagent_tools(
             self, messages: list[Any], tools: list[Any] | None = None
         ) -> AsyncIterator[StreamEvent]:
             del messages
-            seen_tools.append({t["function"]["name"] for t in (tools or [])})
+            seen_tools.append(
+                {t["function"]["name"]: t["function"].get("description", "") for t in (tools or [])}
+            )
             yield TurnComplete(
                 AssistantTurn(content="只读规划完成", tool_calls=[]),
                 usage=TokenUsage(10, 5, 15),
@@ -316,6 +318,24 @@ async def test_run_agent_turn_read_only_strips_write_and_subagent_tools(
     )
     assert answer == "只读规划完成"
     assert len(seen_tools) >= 1
-    tools = seen_tools[0]
-    assert {"read_file", "grep", "glob", "outline"} <= tools
+    tool_map = seen_tools[0]
+    tools = set(tool_map)
+    assert {"read_file", "grep", "glob"} <= tools
+    # 默认 defer_builtin_tools=True 时，outline 等低频只读内置工具经 mcp_search_tools 延迟暴露
+    assert "outline" in tool_map.get("mcp_search_tools", "")
     assert not ({"write_file", "edit_file", "run_command", "subagent"} & tools)
+
+    # 关闭延迟暴露时，outline 直接出现在只读工具列表中
+    seen_tools.clear()
+    await cli._run_agent_turn(
+        settings.model_copy(update={"defer_builtin_tools": False}),
+        "做个计划",
+        registry,
+        session,
+        cast(Any, TurnRenderer()),
+        responders=[],
+        read_only_turn=True,
+    )
+    direct_tools = set(seen_tools[0])
+    assert {"read_file", "grep", "glob", "outline"} <= direct_tools
+    assert not ({"write_file", "edit_file", "run_command", "subagent"} & direct_tools)

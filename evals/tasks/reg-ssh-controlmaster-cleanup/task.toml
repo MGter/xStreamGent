@@ -1,0 +1,17 @@
+title = "Regression: SSH ControlMaster cleanup self-kill"
+timeout = 300
+check = "{python} {task_dir}/check.py"
+prompt = '''
+来源：远端 SSH 会话清理卡死 ControlMaster socket 时因 `pkill -f` 自杀（退出码 -15）的脱敏回归用例。
+
+请修复 `ssh_ctl_cleanup.py` 中的 `cleanup_control_sockets(ctl_dir, target_host, *, runner=subprocess.run)`：
+1. 禁止生成或调用 `pkill -f`（会匹配当前命令行自身导致 SIGTERM/-15 自杀）。
+2. 仅扫描 `ctl_dir` 下匹配 `ssh-ctl-*@{target_host}:*` 的 socket/残留文件，不得触碰其他主机的 socket 文件。
+3. 对每个匹配到的 socket 文件：
+   - 调用 `runner(["ssh", "-S", str(path), "-O", "exit", target_host], ...)` 优雅关闭可能存活的主连接（无论退出码是否为 0，不抛异常）。
+   - 关闭后若文件仍存在（陈旧/孤儿 socket），将其删除。
+4. 返回字典 `{"exited": [...], "removed": [...], "skipped": [...]}`（元素均为文件名字符串，已排序）：
+   - `exited`：匹配到并尝试发送 `-O exit` 的文件；
+   - `removed`：最终已从磁盘移除的文件；
+   - `skipped`：目录中不匹配 `target_host` 的文件。
+'''

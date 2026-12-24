@@ -22,6 +22,12 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from xsgent.agent.approval import format_tool_call
+from xsgent.app.renderer import (
+    ActivityStatusRenderer,
+    ChatRenderer,
+    StepUsageRenderer,
+)
+from xsgent.app.view.display import format_count
 from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import (
@@ -40,65 +46,21 @@ TOOL_RESULT_PREVIEW_LINES = 3
 # 预览最多保留的字符数（防止单行超长内容刷屏）
 TOOL_RESULT_PREVIEW_CHARS = 300
 
-
-class ChatRenderer(Protocol):
-    """聊天输出接口：行模式 TerminalRenderer 与 TUI 渲染器都实现同一组方法。
-
-    可选能力（不强制实现，Agent 通过回调绑定的宿主对象自动探测）：
-    - `activity(activity, detail)`：细分活动与详情变化；
-    - `step_start(tokens_up, estimated=True)`：新的模型调用开始；
-    - `step_update(tokens_down, estimated=True)`：流式接收中的下行 token 估算；
-    - `step_usage(usage, elapsed)`：模型调用结束后的本步耗时与用量（见 `StepUsageRenderer`）。
-    """
-
-    user_name: str
-    agent_name: str
-
-    def set_names(self, *, user_name: str | None = None, agent_name: str | None = None) -> None: ...
-
-    def set_context(self, *, model: str | None = None, permission: str | None = None) -> None: ...
-
-    def user(self, message: str) -> None: ...
-
-    def text(self, chunk: str) -> None: ...
-
-    def tool_call(self, call: ToolCall) -> None: ...
-
-    def tool_result(self, call: ToolCall, result: str) -> None: ...
-
-    def usage(self, turn_usage: TokenUsage, total_usage: TokenUsage) -> None: ...
-
-    def notice(self, message: str) -> None: ...
-
-    def warning(self, message: str) -> None: ...
-
-    def error(self, message: str) -> None: ...
-
-    def info(self, message: str, *, style: str = "dim") -> None: ...
-
-    def start_status(self) -> None: ...
-
-    def status(self, phase: StatusPhase, detail: str = "") -> None: ...
-
-    def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None: ...
-
-    def finish(self, *, completed: bool = True) -> None: ...
-
-
-class StepUsageRenderer(Protocol):
-    """可选协议：渲染器实现后，Agent 在每次模型调用结束回调本步耗时与用量。"""
-
-    def step_usage(self, usage: TokenUsage, elapsed: float) -> None: ...
-
-
-class ActivityStatusRenderer(Protocol):
-    """可选协议：渲染器实现后，Agent 把细分活动与 token 估算写入状态快照。"""
-
-    def activity(self, activity: StatusActivity, detail: str = "") -> None: ...
-
-    def step_start(self, tokens_up: int = 0, *, estimated: bool = True) -> None: ...
-
-    def step_update(self, tokens_down: int, *, estimated: bool = True) -> None: ...
+__all__ = [
+    "TOOL_RESULT_PREVIEW_CHARS",
+    "TOOL_RESULT_PREVIEW_LINES",
+    "ActivityStatusRenderer",
+    "ChatRenderer",
+    "StatusDisplay",
+    "StatusLine",
+    "StepUsageRenderer",
+    "TerminalRenderer",
+    "TerminalStatusDisplay",
+    "default_status_enabled",
+    "format_count",
+    "format_tool_result_preview",
+    "tool_result_preview_parts",
+]
 
 
 def default_status_enabled(console: Console) -> bool:
@@ -209,21 +171,6 @@ class TerminalStatusDisplay:
         live, self._live = self._live, None
         if live is not None:
             live.stop()
-
-
-def format_count(value: int) -> str:
-    """把计数转成带 K/M/B/T/P 递进单位的短文本，例如 17165 -> 17.2K。"""
-    if value < 1000:
-        return str(value)
-    scaled = float(value)
-    units = ("K", "M", "B", "T", "P")
-    for index, unit in enumerate(units):
-        scaled /= 1000.0
-        rounded = round(scaled, 1)
-        if rounded < 1000.0 or index == len(units) - 1:
-            text = f"{rounded:.1f}".rstrip("0").rstrip(".")
-            return f"{text}{unit}"
-    return str(value)
 
 
 def tool_result_preview_parts(

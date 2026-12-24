@@ -1,0 +1,13 @@
+title = "Regression: swarm boot_id dedup and empty summary"
+timeout = 300
+check = "{python} {task_dir}/check.py"
+prompt = '''
+来源：蜂群巡检会话的脱敏回归用例。
+
+请修复 `reboot_audit.py` 中的 `deduplicate_boots(records)` 和 `summarize_latest(boots)`：
+1. 按 `boot_id` 去重重建唯一启动身份表（不要直接按相对序号 `boot_index` 去重，避免重叠归档导致的重复计数）。
+2. 当同一 `boot_id` 在多条记录中出现不同 `boot_index` 或不同字段时，保留最早出现的 `started_at`、合并非空的 `events`（去重保序），并将冲突的 `boot_index` 记录到 `index_conflicts`（排序后的整数列表；无冲突时为空列表 `[]`）。
+3. 按 `started_at` 升序排列返回结果，并为每条记录分配稳定的 `canonical_index`（最早为 `-N+1`，最新为 `0`）。
+4. `summarize_latest(boots)` 在输入为空列表时不要抛 `KeyError`/`IndexError`，应返回 `{"status": "empty", "boot_count": 0, "latest_boot_id": None}`。
+5. 不要修改 `boots.jsonl`。
+'''

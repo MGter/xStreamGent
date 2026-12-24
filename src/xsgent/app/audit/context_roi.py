@@ -1,0 +1,491 @@
+"""上下文驻留成本、读取消费效率、压缩后重读、前缀缓存与模型可靠性分析。"""
+
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+from xsgent.app.audit.events import (
+    EDIT_TOOLS,
+    READ_TOOLS,
+    TTL_EXPIRY_GAP_MS,
+    event_paths,
+    parse_iso,
+)
+
+
+def float_percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, round((len(ordered) - 1) * pct)))
+    return ordered[idx]
+
+
+def calibration_stats(ratios: list[float]) -> dict[str, Any]:
+    if not ratios:
+        return {"samples": 0, "ratio_p50": None, "ratio_p95": None, "mean_bias_pct": None}
+    mean_ratio = sum(ratios) / len(ratios)
+    return {
+        "samples": len(ratios),
+        "ratio_p50": round(float_percentile(ratios, 0.5), 3),
+        "ratio_p95": round(float_percentile(ratios, 0.95), 3),
+        "mean_bias_pct": round((mean_ratio - 1.0) * 100, 1),
+    }
+
+
+def analyze_prefix_and_cold_starts(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
+    """分析前缀缓存破坏、同模型跨轮冷启动与 TTL 过期区分。"""
+    prefix_breaks: list[dict[str, Any]] = []
+    cold_starts: list[dict[str, Any]] = []
+    unexpected_cold_starts_count = 0
+    ttl_cold_starts_count = 0
+    previous: dict[str, Any] | None = None
+
+    for ev in llm_events:
+        if ev.get("purpose", "main") != "main" or ev.get("status", "ok") != "ok":
+            continue
+        turn = ev.get("turn_id")
+        scope = "unknown"
+        if previous and previous.get("turn_id") and turn:
+            scope = "within_turn" if previous["turn_id"] == turn else "cross_turn"
+            usage = ev.get("usage") or {}
+            if (
+                scope == "cross_turn"
+                and ev.get("model")
+                and ev["model"] == previous.get("model")
+                and int(usage.get("prompt_tokens") or 0) >= 1024
+                and usage.get("cached_tokens") == 0
+            ):
+                raw_gap = ev.get("gap_ms")
+                gap_ms: int | None = None
+                if isinstance(raw_gap, int | float) and raw_gap >= 0:
+                    gap_ms = round(float(raw_gap))
+                else:
+                    t_prev = parse_iso(previous.get("at"))
+                    t_cur = parse_iso(ev.get("at"))
+                    if t_prev is not None and t_cur is not None:
+                        diff_ms = round((t_cur - t_prev).total_seconds() * 1000)
+                        if diff_ms >= 0:
+                            gap_ms = diff_ms
+                if gap_ms is None:
+                    cause = "unknown"
+                elif gap_ms >= TTL_EXPIRY_GAP_MS:
+                    cause = "ttl_expiry"
+                else:
+                    cause = "unexpected_miss"
+                if cause == "ttl_expiry":
+                    ttl_cold_starts_count += 1
+                else:
+                    unexpected_cold_starts_count += 1
+                cold_starts.append(
+                    {
+                        "turn_id": turn,
+                        "model": ev["model"],
+                        "at": ev.get("at"),
+                        "gap_ms": gap_ms,
+                        "cause": cause,
+                    }
+                )
+        if ev.get("prefix_changed"):
+            prefix_breaks.append(
+                {
+                    "at": ev.get("at"),
+                    "step": ev.get("step"),
+                    "turn_id": turn,
+                    "scope": scope,
+                    "sections": ev.get("prefix_changed_sections") or [],
+                }
+            )
+        previous = ev
+
+    return {
+        "prefix_breaks": prefix_breaks,
+        "same_model_cold_starts": cold_starts,
+        "unexpected_cold_starts_count": unexpected_cold_starts_count,
+        "ttl_cold_starts_count": ttl_cold_starts_count,
+    }
+
+
+def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
+    """聚合静默上下文裁剪、Token 估算校准、finish_reason 与按协议/模型重试可靠性。"""
+    calls_trimmed = 0
+    dropped_turns_total = 0
+    shortened_tools_total = 0
+    dropped_messages_total = 0
+
+    cal_ratios: list[float] = []
+    cal_by_model: dict[str, list[float]] = {}
+
+    finish_counts: Counter[str] = Counter()
+    finish_by_model: dict[str, Counter[str]] = {}
+    total_retry_count = 0
+    total_retry_backoff_ms = 0
+    retried_calls = 0
+    retries_by_protocol: dict[str, dict[str, int]] = {}
+    retries_by_model: dict[str, dict[str, int]] = {}
+    proto_acc: dict[str, dict[str, Any]] = {}
+
+    for ev in llm_events:
+        ct = ev.get("context_trimmed")
+        if isinstance(ct, dict):
+            dt = int(ct.get("dropped_turns", 0) or 0)
+            st = int(ct.get("shortened_tools", 0) or 0)
+            dm = int(ct.get("dropped_messages", 0) or 0)
+            if dt > 0 or st > 0 or dm > 0:
+                calls_trimmed += 1
+                dropped_turns_total += dt
+                shortened_tools_total += st
+                dropped_messages_total += dm
+
+        usage = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+        est_tok = ev.get("estimated_prompt_tokens")
+        act_tok = usage.get("prompt_tokens") if isinstance(usage, dict) else None
+        mname = str(ev.get("model") or "unknown")
+        if (
+            isinstance(est_tok, int | float)
+            and est_tok > 0
+            and isinstance(act_tok, int | float)
+            and act_tok > 0
+        ):
+            ratio = float(est_tok) / float(act_tok)
+            cal_ratios.append(ratio)
+            cal_by_model.setdefault(mname, []).append(ratio)
+
+        fr = ev.get("finish_reason")
+        if isinstance(fr, str) and fr.strip():
+            fr_norm = fr.strip().lower()
+            finish_counts[fr_norm] += 1
+            finish_by_model.setdefault(mname, Counter())[fr_norm] += 1
+
+        rc_val = int(ev.get("retry_count", 0) or 0)
+        rb_val = int(ev.get("retry_backoff_ms", 0) or 0)
+        total_retry_count += rc_val
+        total_retry_backoff_ms += rb_val
+        if rc_val > 0:
+            retried_calls += 1
+
+        proto = str(ev.get("protocol") or "unknown")
+        rp = retries_by_protocol.setdefault(
+            proto, {"retry_count": 0, "retry_backoff_ms": 0, "retried_calls": 0}
+        )
+        rp["retry_count"] += rc_val
+        rp["retry_backoff_ms"] += rb_val
+        if rc_val > 0:
+            rp["retried_calls"] += 1
+
+        rm = retries_by_model.setdefault(
+            mname, {"retry_count": 0, "retry_backoff_ms": 0, "retried_calls": 0}
+        )
+        rm["retry_count"] += rc_val
+        rm["retry_backoff_ms"] += rb_val
+        if rc_val > 0:
+            rm["retried_calls"] += 1
+
+        pa = proto_acc.setdefault(
+            proto,
+            {
+                "calls": 0,
+                "errors": 0,
+                "retries": 0,
+                "retry_backoff_ms": 0,
+                "ttft_sum": 0,
+                "ttft_cnt": 0,
+                "dur_sum": 0,
+                "dur_cnt": 0,
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "cache_complete": True,
+            },
+        )
+        pa["calls"] += 1
+        if ev.get("status") == "error":
+            pa["errors"] += 1
+        pa["retries"] += rc_val
+        pa["retry_backoff_ms"] += rb_val
+        if isinstance(ev.get("ttft_ms"), int | float):
+            pa["ttft_sum"] += int(ev["ttft_ms"])
+            pa["ttft_cnt"] += 1
+        if isinstance(ev.get("duration_ms"), int | float):
+            pa["dur_sum"] += int(ev["duration_ms"])
+            pa["dur_cnt"] += 1
+        if isinstance(usage, dict) and usage.get("prompt_tokens"):
+            pa["prompt_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
+            if usage.get("cached_tokens") is None:
+                pa["cache_complete"] = False
+            else:
+                pa["cached_tokens"] += int(usage.get("cached_tokens", 0) or 0)
+
+    by_protocol_summary: dict[str, dict[str, Any]] = {}
+    for proto, pa in sorted(proto_acc.items()):
+        by_protocol_summary[proto] = {
+            "calls": pa["calls"],
+            "errors": pa["errors"],
+            "retries": pa["retries"],
+            "retry_backoff_ms": pa["retry_backoff_ms"],
+            "avg_ttft_ms": round(pa["ttft_sum"] / pa["ttft_cnt"]) if pa["ttft_cnt"] else None,
+            "avg_duration_ms": round(pa["dur_sum"] / pa["dur_cnt"]) if pa["dur_cnt"] else None,
+            "cache_hit_rate": (
+                round(pa["cached_tokens"] / pa["prompt_tokens"], 4)
+                if pa["prompt_tokens"] and pa["cache_complete"]
+                else None
+            ),
+        }
+
+    return {
+        "context_trimmed": {
+            "calls_trimmed": calls_trimmed,
+            "dropped_turns_total": dropped_turns_total,
+            "shortened_tools_total": shortened_tools_total,
+            "dropped_messages_total": dropped_messages_total,
+        },
+        "token_estimator_calibration": {
+            **calibration_stats(cal_ratios),
+            "by_model": {m: calibration_stats(rs) for m, rs in sorted(cal_by_model.items())},
+        },
+        "llm_reliability": {
+            "finish_reasons": {
+                "counts": dict(finish_counts),
+                "length_truncations": int(finish_counts.get("length", 0)),
+                "by_model": {m: dict(cnt) for m, cnt in sorted(finish_by_model.items())},
+            },
+            "retries": {
+                "total_retry_count": total_retry_count,
+                "total_retry_backoff_ms": total_retry_backoff_ms,
+                "retried_calls": retried_calls,
+                "by_protocol": retries_by_protocol,
+                "by_model": retries_by_model,
+            },
+            "by_protocol": by_protocol_summary,
+        },
+    }
+
+
+def analyze_context_residency_and_reads(
+    events: list[dict[str, Any]],
+    tool_events: list[dict[str, Any]],
+    call_args_by_id: dict[str, dict[str, Any]],
+    *,
+    is_legacy: bool = False,
+) -> dict[str, Any]:
+    """分析压缩后重读率、Token-Steps 驻留成本、读取消费效率及重复读取损耗明细。"""
+    pre_read_files: set[str] = set()
+    active_reread_win: dict[str, Any] | None = None
+    compactions_analyzed = 0
+    reread_pre_total = 0
+    reread_hits_total = 0
+    reread_sample_files: set[str] = set()
+    reread_waste_events: list[dict[str, Any]] = []
+
+    residency_active: list[dict[str, Any]] = []
+    residency_totals: dict[str, dict[str, int]] = {}
+
+    all_read_files: set[str] = set()
+    read_files_used: set[str] = set()
+    read_file_chars: dict[str, int] = {}
+    read_file_ms: dict[str, int] = {}
+    read_file_turns: dict[str, str | None] = {}
+    # 重复全量读取（未编辑且非 dedup_hit）
+    active_read_since_edit: set[str] = set()
+    duplicate_read_events: list[dict[str, Any]] = []
+
+    def _flush_reread_win() -> None:
+        nonlocal active_reread_win, reread_pre_total, reread_hits_total
+        if active_reread_win is None:
+            return
+        reread_pre_total += len(active_reread_win["pre_files"])
+        reread_hits_total += len(active_reread_win["reread"])
+        reread_sample_files.update(active_reread_win["reread"])
+        active_reread_win = None
+
+    def _flush_residency() -> None:
+        for item in residency_active:
+            rt = residency_totals.setdefault(
+                item["tool"], {"token_steps": 0, "calls": 0, "surviving_steps_sum": 0}
+            )
+            rt["token_steps"] += item["est_tokens"] * item["surviving_steps"]
+            rt["calls"] += 1
+            rt["surviving_steps_sum"] += item["surviving_steps"]
+        residency_active.clear()
+
+    def _mark_text_refs(text: str) -> None:
+        if not text or not all_read_files:
+            return
+        for p in all_read_files - read_files_used:
+            base = p.rsplit("/", 1)[-1]
+            if p in text or (len(base) >= 3 and base in text):
+                read_files_used.add(p)
+
+    def _handle_tool_record(rec: dict[str, Any]) -> None:
+        nonlocal active_reread_win
+        tname = str(rec.get("tool") or "")
+        tstatus = str(rec.get("status") or "ok")
+        tpaths = event_paths(rec, call_args_by_id)
+        out_chars = int(rec.get("output_chars", 0) or 0)
+        exec_ms = int(rec["exec_ms"]) if isinstance(rec.get("exec_ms"), int | float) else 0
+        turn_id = rec.get("turn_id") if isinstance(rec.get("turn_id"), str) else None
+        is_dedup = tstatus == "dedup_hit" or bool(rec.get("dedup_hit"))
+        if out_chars > 0:
+            residency_active.append(
+                {"tool": tname, "est_tokens": max(1, out_chars // 3), "surviving_steps": 0}
+            )
+        is_read = tname in READ_TOOLS
+        if active_reread_win is not None:
+            active_reread_win["remaining"] -= 1
+            if is_read and not is_dedup:
+                hit_paths = [p for p in tpaths if p in active_reread_win["pre_files"]]
+                if hit_paths:
+                    active_reread_win["reread"].update(hit_paths)
+                    reread_waste_events.append(
+                        {
+                            "turn_id": turn_id,
+                            "paths": hit_paths,
+                            "exec_ms": exec_ms,
+                            "est_tokens": out_chars // 3 if out_chars > 0 else 0,
+                        }
+                    )
+            if active_reread_win["remaining"] <= 0:
+                _flush_reread_win()
+        if is_read:
+            for p in tpaths:
+                if p in active_read_since_edit and not is_dedup and tstatus == "ok":
+                    duplicate_read_events.append(
+                        {
+                            "turn_id": turn_id,
+                            "path": p,
+                            "exec_ms": exec_ms,
+                            "est_tokens": out_chars // 3 if out_chars > 0 else 0,
+                        }
+                    )
+                if tstatus == "ok" and not is_dedup:
+                    active_read_since_edit.add(p)
+                    read_file_chars.setdefault(p, 0)
+                    read_file_chars[p] += out_chars
+                    read_file_ms.setdefault(p, 0)
+                    read_file_ms[p] += exec_ms
+                    read_file_turns.setdefault(p, turn_id)
+            pre_read_files.update(tpaths)
+            all_read_files.update(tpaths)
+        elif tname in EDIT_TOOLS and tstatus == "ok":
+            for p in tpaths:
+                active_read_since_edit.discard(p)
+                if p in all_read_files:
+                    read_files_used.add(p)
+        elif tname == "run_command" and isinstance(rec.get("cmd"), dict):
+            cmd_preview = str(rec["cmd"].get("command_preview") or "")
+            cid = str(rec.get("call_id") or "")
+            if cid in call_args_by_id:
+                cmd_preview = f"{cmd_preview} {call_args_by_id[cid]['args'].get('command', '')}"
+            _mark_text_refs(cmd_preview)
+
+    legacy_by_cid: dict[str, dict[str, Any]] = (
+        {str(rec.get("call_id") or ""): rec for rec in tool_events if rec.get("call_id")}
+        if is_legacy
+        else {}
+    )
+
+    for ev in events:
+        et = ev.get("type")
+        if et == "compaction":
+            _flush_reread_win()
+            _flush_residency()
+            active_read_since_edit.clear()
+            compactions_analyzed += 1
+            if pre_read_files:
+                active_reread_win = {
+                    "pre_files": set(pre_read_files),
+                    "remaining": 10,
+                    "reread": set(),
+                }
+        elif et == "llm/call":
+            if ev.get("purpose", "main") == "main":
+                for item in residency_active:
+                    item["surviving_steps"] += 1
+        elif et == "tool/executed":
+            _handle_tool_record(ev)
+        elif et == "message":
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                content = msg.get("content")
+                if isinstance(content, str) and content:
+                    _mark_text_refs(content)
+            elif is_legacy and role == "tool":
+                cid = str(msg.get("tool_call_id") or "")
+                lrec = legacy_by_cid.get(cid)
+                if lrec is not None:
+                    _handle_tool_record(lrec)
+
+    _flush_reread_win()
+    _flush_residency()
+
+    residency_by_tool = [
+        {
+            "tool": tname,
+            "token_steps": rt["token_steps"],
+            "calls": rt["calls"],
+            "avg_surviving_steps": round(rt["surviving_steps_sum"] / rt["calls"], 2),
+        }
+        for tname, rt in sorted(residency_totals.items(), key=lambda kv: -kv[1]["token_steps"])[:10]
+    ]
+    wasted_files = sorted(all_read_files - read_files_used)
+    wasted_read_files = len(wasted_files)
+    wasted_read_details = [
+        {
+            "path": p,
+            "turn_id": read_file_turns.get(p),
+            "exec_ms": read_file_ms.get(p, 0),
+            "est_tokens": read_file_chars.get(p, 0) // 3,
+        }
+        for p in wasted_files
+    ]
+
+    return {
+        "post_compaction_reread": {
+            "compactions_analyzed": compactions_analyzed,
+            "pre_files": reread_pre_total,
+            "reread_files": reread_hits_total,
+            "reread_rate": (
+                round(reread_hits_total / reread_pre_total, 4) if reread_pre_total else None
+            ),
+            "sample_files": sorted(reread_sample_files)[:10],
+        },
+        "residency_cost": {
+            "total_token_steps": sum(rt["token_steps"] for rt in residency_totals.values()),
+            "by_tool": residency_by_tool,
+        },
+        "read_efficiency": {
+            "files_read": len(all_read_files),
+            "files_used": len(read_files_used),
+            "wasted_read_files": wasted_read_files,
+            "wasted_read_rate": (
+                round(wasted_read_files / len(all_read_files), 4) if all_read_files else None
+            ),
+        },
+        "_waste_details": {
+            "duplicate_reads": duplicate_read_events,
+            "wasted_reads": wasted_read_details,
+            "post_compaction_rereads": reread_waste_events,
+        },
+    }
+
+
+def build_step_curve(llm_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "step": idx,
+            "model": ev["model"],
+            "at": ev.get("at"),
+            "purpose": ev.get("purpose", "main"),
+            "prompt_tokens": int((ev.get("usage") or {}).get("prompt_tokens", 0) or 0),
+            "cached_tokens": int((ev.get("usage") or {}).get("cached_tokens", 0) or 0),
+            "completion_tokens": int((ev.get("usage") or {}).get("completion_tokens", 0) or 0),
+            "duration_ms": ev.get("duration_ms"),
+            "ttft_ms": ev.get("ttft_ms"),
+            "prefix_changed": bool(ev.get("prefix_changed")),
+        }
+        for idx, ev in enumerate(llm_events, start=1)
+        if ev.get("purpose", "main") == "main"
+    ]

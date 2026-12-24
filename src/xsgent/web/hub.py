@@ -37,28 +37,51 @@ from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
 from xsgent.app.commands import CompletionContext
+from xsgent.app.preferences import (
+    edited_settings,
+    last_session,
+    load_collapsed_workspaces,
+    load_tui_settings,
+    load_workspace_order,
+    merge_workspace_order,
+    save_collapsed_workspaces,
+    save_settings,
+    save_workspace_order,
+)
+from xsgent.app.turns import (
+    EFFORT_LABELS,
+    effective_effort,
+    handle_goal_command,
+    handle_slash_command,
+    instruction_cleaning,
+    model_with_effort,
+    preview_notes,
+    print_permission_warning,
+    remote_status_text,
+    sandbox_backend_text,
+    skill_command,
+    swarm_command,
+    swarm_kwargs,
+    system_prompt_preview,
+)
+from xsgent.app.turns import (
+    run_agent_turn as _run_agent_turn,  # 保留此名以兼容 tests/test_web.py 的 monkeypatch
+)
+from xsgent.app.view import files as app_files
+from xsgent.app.view.display import (
+    close_in_background,
+    format_count,
+    shorten_path,
+    subagent_state,
+)
+from xsgent.app.view.formatting import prettify_arguments, write_file_change
+from xsgent.app.view.keymap import ACTIONS, DEFAULT_KEYS, load_keymap, save_keymap
+from xsgent.app.view.slash_menu import SLASH_COMMAND_DESCRIPTIONS, build_slash_menu_items
 from xsgent.attachments import (
     MAX_ATTACHMENTS_PER_MESSAGE,
     Attachment,
     attachment_from_dict,
     extract_message_parts,
-)
-from xsgent.cli import (
-    EFFORT_LABELS,
-    _handle_goal_command,
-    _handle_slash_command,
-    _instruction_cleaning,
-    _preview_notes,
-    _print_permission_warning,
-    _run_agent_turn,
-    _sandbox_backend_text,
-    _swarm_kwargs,
-    effective_effort,
-    model_with_effort,
-    remote_status_text,
-    skill_command,
-    swarm_command,
-    system_prompt_preview,
 )
 from xsgent.config import (
     API_KINDS,
@@ -88,29 +111,7 @@ from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
 from xsgent.remote.protocol import RemoteError
 from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
-from xsgent.render import format_count
 from xsgent.terminal import parse_ssh_destination, ssh_config_hosts
-from xsgent.tui import explorer
-from xsgent.tui.formatting import prettify_arguments, write_file_change
-from xsgent.tui.keymap import ACTIONS, DEFAULT_KEYS, load_keymap, save_keymap
-from xsgent.tui.preferences import (
-    edited_settings,
-    last_session,
-    load_collapsed_workspaces,
-    load_tui_settings,
-    load_workspace_order,
-    merge_workspace_order,
-    save_collapsed_workspaces,
-    save_settings,
-    save_workspace_order,
-)
-from xsgent.tui.remote_screens import close_in_background
-from xsgent.tui.theme import shorten_path
-from xsgent.tui.widgets import (
-    SLASH_COMMAND_DESCRIPTIONS,
-    build_slash_menu_items,
-    subagent_state,
-)
 from xsgent.web.preview import (
     BINARY_PREVIEW_KINDS,
     PreviewError,
@@ -409,7 +410,7 @@ class Hub:
             root = Path(session.cwd)
             view = self._new_view(session, root if session.remote else root.resolve())
             if session.messages:
-                _print_permission_warning(
+                print_permission_warning(
                     session.permission,
                     view.renderer,
                     self._provider_for(view.root),
@@ -491,7 +492,7 @@ class Hub:
             web_search=self.settings.web_search,
             additional_roots=self.settings.additional_dirs,
         )
-        notes, can_delegate = _preview_notes(
+        notes, can_delegate = preview_notes(
             self.settings, session, view.root, registry, self._extensions
         )
         prompt = compose_system_prompt(
@@ -499,7 +500,7 @@ class Hub:
             registry,
             extension_notes=notes,
             can_delegate=can_delegate,
-            instruction_cleaning=_instruction_cleaning(
+            instruction_cleaning=instruction_cleaning(
                 self.settings, session.model or self.settings.model
             ),
         )
@@ -589,7 +590,7 @@ class Hub:
             "root": str(view.root),
             "place": str(view.root) if remote else shorten_path(view.root, max_chars=48),
             "remote": remote.target.destination if remote is not None else None,
-            "sandbox": _sandbox_backend_text(self._provider_for(view.root)),
+            "sandbox": sandbox_backend_text(self._provider_for(view.root)),
             "messages": len(session.messages),
             "userName": session.user_name,
             "agentName": session.agent_name,
@@ -1186,7 +1187,7 @@ class Hub:
                 web_search=self.settings.web_search,
                 additional_roots=self.settings.additional_dirs,
             )
-            turn_kwargs = _swarm_kwargs(swarm_workers)
+            turn_kwargs = swarm_kwargs(swarm_workers)
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
             await _run_agent_turn(
@@ -1215,7 +1216,7 @@ class Hub:
         name, _, argument = text.partition(" ")
         canonical = commands.resolve(name)
         if canonical == "/goal":
-            question = _handle_goal_command(
+            question = handle_goal_command(
                 argument.strip(),
                 session=view.session,
                 renderer=view.renderer,
@@ -1239,7 +1240,7 @@ class Hub:
             await self._execute_turn(view, skill_question)
             return
         previous = view.session
-        session, _ = await _handle_slash_command(
+        session, _ = await handle_slash_command(
             text,
             settings=self.settings,
             session=previous,
@@ -1589,7 +1590,7 @@ class Hub:
         del client
         view = self._view(args)
         folder = self._path(view, args)
-        entries = await asyncio.to_thread(explorer._entries, view.root, folder)
+        entries = await asyncio.to_thread(app_files.list_entries, view.root, folder)
         return {
             "path": relative_label(folder, view.root),
             "entries": [
@@ -1605,7 +1606,7 @@ class Hub:
         path = self._path(view, args)
 
         def load() -> dict[str, Any]:
-            target, stamp, size = explorer._cache_key(view.root, path)
+            target, stamp, size = app_files.cache_key(view.root, path)
             workspace = workspace_for(view.root)
             rel = relative_label(path, view.root)
             result = {
@@ -1633,7 +1634,7 @@ class Hub:
                 if kind in ("docx", "pptx", "office", "spreadsheet"):
                     extra["libreoffice"] = workspace is None and find_libreoffice() is not None
                 return {**result, "kind": kind, **extra}
-            limit = explorer._PREVIEW_LIMIT
+            limit = app_files.PREVIEW_LIMIT
             if workspace is not None:
                 data = workspace.read_bytes(target, limit + 1)
             else:
@@ -1665,7 +1666,7 @@ class Hub:
         path, text, stamp = self._path(view, args), _text(args, "text"), _text(args, "stamp")
 
         def save() -> None:
-            target, current, _ = explorer._cache_key(view.root, path)
+            target, current, _ = app_files.cache_key(view.root, path)
             if str(current) != stamp:
                 raise HubError("文件在你打开之后被修改过，请重新打开再编辑")
             body = text.replace("\r\n", "\n")
@@ -1684,9 +1685,9 @@ class Hub:
         if not query:
             return {"results": [], "problem": ""}
         if args.get("text"):
-            results, problem = await explorer.search_text(view.root, query)
+            results, problem = await app_files.search_text(view.root, query)
         else:
-            results = await explorer.filter_folder(view.root, self._path(view, args), query)
+            results = await app_files.filter_folder(view.root, self._path(view, args), query)
         return {
             "results": [
                 {"path": relative_label(path, view.root), "kind": kind, "folder": kind == "目录"}
@@ -1714,8 +1715,10 @@ class Hub:
     async def op_git__status(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         del client
         view = self._view(args)
-        changes = await explorer._changes(view.root, bool(args.get("staged")))
-        branch = explorer._parse_branch(await explorer._git(view.root, *explorer._STATUS))
+        changes = await app_files.git_changes(view.root, bool(args.get("staged")))
+        branch = app_files.parse_branch(
+            await app_files.git_bytes(view.root, *app_files.STATUS_ARGS)
+        )
         return {
             "branch": branch,
             "changes": [
@@ -1738,11 +1741,11 @@ class Hub:
         )
         command = git_graph.log_command(scope=scope, limit=limit)
         raw, status_raw = await asyncio.gather(
-            explorer._git(view.root, *command),
-            explorer._git(view.root, *explorer._STATUS),
+            app_files.git_bytes(view.root, *command),
+            app_files.git_bytes(view.root, *app_files.STATUS_ARGS),
         )
         data = git_graph.build_log_page(raw, scope=scope, limit=limit).to_dict()
-        data["branch"] = explorer._parse_branch(status_raw)
+        data["branch"] = app_files.parse_branch(status_raw)
         return data
 
     async def op_git__diff(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -1752,12 +1755,16 @@ class Hub:
         if commit := _text(args, "commit"):
             if not all(char in "0123456789abcdef" for char in commit):
                 raise HubError("提交号不合法")
-            data = await explorer._git(view.root, *explorer._SHOW, commit)
+            data = await app_files.git_bytes(view.root, *app_files.SHOW_ARGS, commit)
         else:
-            command = (*explorer._DIFF, "--cached") if args.get("staged") else explorer._DIFF
+            command = (
+                (*app_files.DIFF_ARGS, "--cached")
+                if args.get("staged")
+                else app_files.DIFF_ARGS
+            )
             name = relative_label(self._path(view, args), view.root)
-            data = await explorer._git(view.root, *command, "--", name)
-        limit = explorer._PREVIEW_LIMIT
+            data = await app_files.git_bytes(view.root, *command, "--", name)
+        limit = app_files.PREVIEW_LIMIT
         text = data[:limit].decode("utf-8", "replace")
         return {"text": text or "没有变更", "truncated": len(data) > limit}
 

@@ -1,4 +1,4 @@
-"""跨会话 RSI Failure Registry 聚类与优先级排序（设计 0010 §9.1）。"""
+"""跨会话 RSI Failure Registry 聚类、优先级排序与回归验收闭环（设计 0010 §9.1）。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 
 from xsgent.agent.session import SessionError, SessionStore
 from xsgent.agent.telemetry import BENIGN_NONZERO_PREFIXES, normalize_command_prefix
+from xsgent.app.audit.metrics import metric_envelope
 from xsgent.app.audit.sensors import skill_window_progress
 
 _SEV_WEIGHT = {"high": 3.0, "medium": 2.0, "low": 1.0}
@@ -101,35 +102,281 @@ def _summarize_rule(
     return fallback
 
 
-def _review_state_for_sessions(reviews: list[dict[str, Any]]) -> dict[str, Any]:
+def _normalize_eval_results(
+    eval_results: dict[str, Any] | list[dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """将 ``eval_results`` 归一化为 ``task_name -> {passed, commit, run_id, at}``。"""
+    normalized: dict[str, dict[str, Any]] = {}
+    if not eval_results:
+        return normalized
+    if isinstance(eval_results, dict):
+        for task_name, raw in eval_results.items():
+            key = str(task_name)
+            if isinstance(raw, bool):
+                normalized[key] = {"passed": raw, "eval_task": key}
+            elif isinstance(raw, dict):
+                passed = raw.get("passed")
+                if passed is None and isinstance(raw.get("status"), str):
+                    st = raw["status"].strip().lower()
+                    passed = st in ("passed", "pass", "ok", "verified")
+                normalized[key] = {
+                    **raw,
+                    "passed": bool(passed) if passed is not None else None,
+                    "eval_task": key,
+                }
+    elif isinstance(eval_results, list):
+        for raw in eval_results:
+            if not isinstance(raw, dict):
+                continue
+            key = str(
+                raw.get("eval_task")
+                or raw.get("task_name")
+                or raw.get("task")
+                or raw.get("id")
+                or ""
+            )
+            if not key:
+                continue
+            passed = raw.get("passed")
+            if passed is None and isinstance(raw.get("status"), str):
+                st = raw["status"].strip().lower()
+                passed = st in ("passed", "pass", "ok", "verified")
+            normalized[key] = {
+                **raw,
+                "passed": bool(passed) if passed is not None else None,
+                "eval_task": key,
+            }
+    return normalized
+
+
+def _commit_matches(ver_commit: object, commits: set[str]) -> bool:
+    if not isinstance(ver_commit, str) or not ver_commit.strip():
+        return True
+    vc = ver_commit.strip().lower()
+    return any(c.lower().startswith(vc) or vc.startswith(c.lower()) for c in commits)
+
+
+def _extract_eval_passed(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, dict):
+        if isinstance(raw.get("passed"), bool):
+            return raw["passed"]
+        st = raw.get("status")
+        if isinstance(st, str):
+            norm = st.strip().lower()
+            if norm in ("passed", "pass", "ok", "verified", "verified_pass"):
+                return True
+            if norm in ("failed", "fail", "error", "verified_fail", "reopened"):
+                return False
+    return None
+
+
+def _parse_iso_ts(raw: object) -> float | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
+
+
+def _review_state_for_sessions(
+    reviews: list[dict[str, Any]],
+    *,
+    eval_results: dict[str, Any] | list[dict[str, Any]] | None = None,
+    require_eval_for_resolved: bool = False,
+    session_created_at: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """聚合聚类审核状态，支持回归评测闭环（``verified_resolved`` / ``reopened``）。
+
+    向后兼容：仅传入 ``linked_commit`` 且无 ``flagged`` 与无强制回归要求时，
+    仍返回 ``status="resolved"``，同时通过 ``verification_state="unverified_fix"``
+    和 ``verification_note`` 明确提示“仅关联 commit 尚未经回归验证”。
+    """
     counts: Counter[str] = Counter()
     eval_tasks: set[str] = set()
     commits: set[str] = set()
+    eval_ver_records: list[dict[str, Any]] = []
+    explicit_reopened = False
+    commit_timestamps: list[float] = []
+    commit_session_ids: set[str] = set()
+
     for rev in reviews:
         status = str(rev.get("status") or "unreviewed")
         counts[status] += 1
+        if status == "reopened":
+            explicit_reopened = True
+        rev_sid = str(rev.get("session_id") or "")
+        rev_ev = rev.get("eval_verification")
+        if isinstance(rev_ev, dict | bool):
+            eval_ver_records.append(
+                rev_ev if isinstance(rev_ev, dict) else {"passed": rev_ev}
+            )
         for entry in rev.get("entries") or ():
-            if isinstance(entry, dict):
-                if entry.get("linked_eval_task"):
-                    eval_tasks.add(str(entry["linked_eval_task"]))
-                if entry.get("linked_commit"):
-                    commits.add(str(entry["linked_commit"]))
-    # 若仍存在 flagged 记录，不得因某一条关联 commit 就将整个聚类误标为 resolved
-    if counts.get("flagged"):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("verdict") == "reopened" or entry.get("recurred"):
+                explicit_reopened = True
+            if entry.get("linked_eval_task"):
+                eval_tasks.add(str(entry["linked_eval_task"]))
+            if entry.get("linked_commit"):
+                commits.add(str(entry["linked_commit"]))
+                if rev_sid:
+                    commit_session_ids.add(rev_sid)
+                ts = _parse_iso_ts(entry.get("at") or rev.get("updated_at"))
+                if ts is not None:
+                    commit_timestamps.append(ts)
+            entry_ev = entry.get("eval_verification")
+            if isinstance(entry_ev, dict | bool):
+                rec: dict[str, Any] = (
+                    dict(entry_ev) if isinstance(entry_ev, dict) else {"passed": entry_ev}
+                )
+                if entry.get("linked_eval_task") and not rec.get("eval_task"):
+                    rec["eval_task"] = str(entry["linked_eval_task"])
+                if entry.get("linked_commit") and not rec.get("commit"):
+                    rec["commit"] = str(entry["linked_commit"])
+                eval_ver_records.append(rec)
+
+    # 合并外部传入的 eval_results（按 linked_eval_task 匹配）
+    norm_results = _normalize_eval_results(eval_results)
+    matched_results: list[dict[str, Any]] = []
+    for task_name in sorted(eval_tasks):
+        if task_name in norm_results:
+            rec = norm_results[task_name]
+            matched_results.append(rec)
+            eval_ver_records.append(rec)
+
+    eval_passed_count = 0
+    eval_failed_count = 0
+    for rec in eval_ver_records:
+        passed = _extract_eval_passed(rec)
+        if passed is None:
+            continue
+        if commits and not _commit_matches(rec.get("commit"), commits):
+            continue
+        if passed:
+            eval_passed_count += 1
+        else:
+            eval_failed_count += 1
+
+    # 检测修复 commit 之后的复发会话（仅在显式提供 session_created_at 且晚于修复时间 >60s 时触发）
+    recurred_after_commit = False
+    if commits and commit_timestamps and session_created_at:
+        earliest_fix_ts = min(commit_timestamps)
+        for sid, created_iso in session_created_at.items():
+            if sid in commit_session_ids:
+                continue
+            s_ts = _parse_iso_ts(created_iso)
+            if s_ts is not None and s_ts > earliest_fix_ts + 60.0:
+                recurred_after_commit = True
+                break
+
+    has_flag = bool(counts.get("flagged")) or explicit_reopened
+    has_eval_fail = eval_failed_count > 0
+    has_eval_pass = eval_passed_count > 0 and not has_eval_fail
+    prior_resolved = bool(commits) or bool(counts.get("resolved")) or bool(
+        counts.get("verified_resolved")
+    )
+
+    verification_state: str | None = None
+    verification_note: str | None = None
+
+    if has_flag or (prior_resolved and (has_eval_fail or recurred_after_commit)):
         agg_status = "flagged"
+        if prior_resolved or has_eval_fail or explicit_reopened:
+            verification_state = "reopened"
+            if recurred_after_commit:
+                verification_note = "已关联修复 commit，但在修复后新会话中复发，已重开。"
+            elif has_eval_fail:
+                verification_note = "回归评测未通过，已重开。"
+            else:
+                verification_note = "仍存在未解决标记或复发（reopened）。"
+    elif commits and has_eval_pass:
+        agg_status = "verified_resolved"
+        verification_state = "verified_fix"
+        verification_note = "已关联修复 commit 且回归评测通过。"
     elif commits:
-        agg_status = "resolved"
+        verification_state = "unverified_fix"
+        verification_note = "仅关联 commit 尚未经回归验证"
+        agg_status = "in_progress" if require_eval_for_resolved else "resolved"
     elif eval_tasks or counts.get("actionable"):
         agg_status = "in_progress"
     elif counts.get("approved") and counts["approved"] == len(reviews) and reviews:
         agg_status = "approved"
     else:
         agg_status = "unreviewed"
+
     return {
         "status": agg_status,
         "by_status": dict(counts),
         "linked_eval_tasks": sorted(eval_tasks)[:5],
         "linked_commits": sorted(commits)[:5],
+        "verification_state": verification_state,
+        "verification_note": verification_note,
+        "recurred_after_commit": recurred_after_commit,
+        "eval_verification": {
+            "passed": eval_passed_count,
+            "failed": eval_failed_count,
+            "matched_results": len(matched_results),
+        },
+    }
+
+
+def _compute_lifecycle_metrics(items: list[dict[str, Any]]) -> dict[str, Any]:
+    total = len(items)
+    with_eval = sum(
+        1 for it in items if (it.get("review_summary") or {}).get("linked_eval_tasks")
+    )
+    verified_fix = sum(
+        1 for it in items if it.get("verification_state") == "verified_fix"
+    )
+    unverified_fix = sum(
+        1 for it in items if it.get("verification_state") == "unverified_fix"
+    )
+    reopened = sum(
+        1 for it in items if it.get("verification_state") == "reopened"
+    )
+    flagged = sum(1 for it in items if it.get("review_status") == "flagged")
+    resolved_compat = sum(
+        1
+        for it in items
+        if it.get("review_status") in ("resolved", "verified_resolved")
+    )
+    fix_clusters = verified_fix + unverified_fix + reopened
+    with_eval_rate = round(with_eval / total, 4) if total else None
+    verified_rate = round(verified_fix / total, 4) if total else None
+    fix_cov_rate = round(verified_fix / fix_clusters, 4) if fix_clusters else None
+    return {
+        "total_clusters": total,
+        "with_eval_task_count": with_eval,
+        "with_eval_task_rate": with_eval_rate,
+        "verified_fix_count": verified_fix,
+        "unverified_fix_count": unverified_fix,
+        "resolved_count": resolved_compat,
+        "verified_fix_rate": verified_rate,
+        "fix_verification_coverage_rate": fix_cov_rate,
+        "reopened_count": reopened,
+        "flagged_count": flagged,
+        "envelopes": {
+            "with_eval_task_rate": metric_envelope(
+                with_eval_rate,
+                numerator=with_eval,
+                denominator=total,
+                unknown=total == 0,
+                confidence="high" if total > 0 else "low",
+                basis="measured",
+            ),
+            "verified_fix_rate": metric_envelope(
+                verified_rate,
+                numerator=verified_fix,
+                denominator=total,
+                unknown=total == 0,
+                confidence="high" if total > 0 else "low",
+                basis="measured",
+                extra={"fix_verification_coverage_rate": fix_cov_rate},
+            ),
+        },
     }
 
 
@@ -140,10 +387,13 @@ def compute_rsi_from_audits(
     cwd: str | None = None,
     include_benign_cmds: bool = False,
     status_filter: str | None = None,
+    eval_results: dict[str, Any] | list[dict[str, Any]] | None = None,
+    require_eval_for_resolved: bool = False,
 ) -> dict[str, Any]:
     """从已归约的单会话 ``audit`` 列表构建 Failure Registry（纯函数，不重复读盘）。"""
     registry: dict[str, dict[str, Any]] = {}
     reviews_by_sid: dict[str, dict[str, Any]] = {}
+    created_by_sid: dict[str, str] = {}
     completeness: Counter[str] = Counter()
     versions: Counter[str] = Counter()
     suppressed_cmds = 0
@@ -151,6 +401,9 @@ def compute_rsi_from_audits(
 
     for doc in audits:
         sid = doc["session"]["id"]
+        created_at = doc["session"].get("created_at")
+        if isinstance(created_at, str) and created_at:
+            created_by_sid[sid] = created_at
         completeness[str(doc.get("data_completeness") or "unknown")] += 1
         versions[str(doc["session"].get("xsgent_version") or "unknown")] += 1
         reviews_by_sid[sid] = doc.get("review") or {"status": "unreviewed", "entries": []}
@@ -273,7 +526,6 @@ def compute_rsi_from_audits(
                     {"session_id": sid, "evidence": fd.get("evidence_refs", [])[:3]}
                 )
 
-        # 命令失败前缀聚类：过滤脏前缀、默认降噪良性非零退出、避免与 R01 重复计数
         fail_prefixes: Counter[str] = Counter()
         for rec in doc["commands"]["records"]:
             if rec.get("status") not in ("failed", "timeout", "denied"):
@@ -321,7 +573,6 @@ def compute_rsi_from_audits(
             if len(row["samples"]) < 5:
                 row["samples"].append({"session_id": sid, "prefix": prefix})
 
-        # 非命令工具失败聚类（按工具 + 原因码），避免漏掉 calculate 等普通工具异常
         for trow in doc.get("tools", {}).get("by_tool") or ():
             if not isinstance(trow, dict):
                 continue
@@ -353,7 +604,6 @@ def compute_rsi_from_audits(
             if len(row["samples"]) < 5:
                 row["samples"].append({"session_id": sid, "tool": tname, "errors": terrs})
 
-    # Skill 暴露税窗口：仅使用包含 exposed 快照的有效会话，避免 legacy 稀释
     skill_progress = skill_window_progress([doc["skills"] for doc in audits])
     valid_skill_sids = [
         doc["session"]["id"] for doc in audits if doc.get("skills", {}).get("exposed")
@@ -394,7 +644,12 @@ def compute_rsi_from_audits(
             )
         )
         review_state = _review_state_for_sessions(
-            [reviews_by_sid[sid] for sid in sess_ids if sid in reviews_by_sid]
+            [reviews_by_sid[sid] for sid in sess_ids if sid in reviews_by_sid],
+            eval_results=eval_results,
+            require_eval_for_resolved=require_eval_for_resolved,
+            session_created_at={
+                sid: created_by_sid[sid] for sid in sess_ids if sid in created_by_sid
+            },
         )
         if status_filter and status_filter != "all" and review_state["status"] != status_filter:
             continue
@@ -413,11 +668,14 @@ def compute_rsi_from_audits(
                 "suggested_fix": row["suggested_fix"],
                 "breakdown": breakdown_dict,
                 "review_status": review_state["status"],
+                "verification_state": review_state["verification_state"],
+                "verification_note": review_state["verification_note"],
                 "review_summary": review_state,
                 "samples": row["samples"],
             }
         )
     items.sort(key=lambda x: (-x["priority_score"], -x["affected_sessions"], -x["occurrences"]))
+    lifecycle = _compute_lifecycle_metrics(items)
     return {
         "schema_version": "1.1",
         "since_days": since_days,
@@ -433,6 +691,7 @@ def compute_rsi_from_audits(
         "suppressed_commands": suppressed_cmds,
         "suppressed_timeout_dups": suppressed_timeout_dups,
         "include_benign_cmds": include_benign_cmds,
+        "rsi_lifecycle_metrics": lifecycle,
         "failure_registry": items,
     }
 
@@ -444,6 +703,8 @@ def build_rsi_report(
     cwd: Path | None = None,
     include_benign_cmds: bool = False,
     status_filter: str | None = None,
+    eval_results: dict[str, Any] | list[dict[str, Any]] | None = None,
+    require_eval_for_resolved: bool = False,
 ) -> dict[str, Any]:
     """跨会话聚合失败登记表（Failure Registry），按降噪后 ROI 优先级排序。"""
     from xsgent.app.audit.aggregator import build_session_audit
@@ -472,6 +733,8 @@ def build_rsi_report(
         cwd=cwd_key,
         include_benign_cmds=include_benign_cmds,
         status_filter=status_filter,
+        eval_results=eval_results,
+        require_eval_for_resolved=require_eval_for_resolved,
     )
 
 
@@ -482,6 +745,7 @@ def format_rsi_markdown(report: dict[str, Any]) -> str:
     full_n = comp.get("full", 0)
     legacy_n = comp.get("partial (legacy)", 0)
     sw = report.get("skill_window") or {}
+    lc = report.get("rsi_lifecycle_metrics") or {}
     lines = [
         "# RSI Harness 失败登记表（Failure Registry）",
         "",
@@ -492,6 +756,15 @@ def format_rsi_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"- Skill 暴露税窗口：{sw.get('valid_sessions', 0)}/"
             f"{sw.get('required_sessions', 30)} 个有效会话"
+        )
+    if lc:
+        eval_rate = lc.get("with_eval_task_rate")
+        ver_rate = lc.get("verified_fix_rate")
+        lines.append(
+            f"- 回归闭环：聚类 {lc.get('total_clusters', 0)}，"
+            f"关联 eval 率 {eval_rate if eval_rate is not None else '—'}，"
+            f"回归验证通过率 {ver_rate if ver_rate is not None else '—'}，"
+            f"reopened={lc.get('reopened_count', 0)}，flagged={lc.get('flagged_count', 0)}"
         )
     sup = report.get("suppressed_commands", 0)
     sup_to = report.get("suppressed_timeout_dups", 0)
@@ -511,8 +784,10 @@ def format_rsi_markdown(report: dict[str, Any]) -> str:
     for item in items[:25]:
         label = item.get("label") or item["rule_id"]
         status = item.get("review_status") or "unreviewed"
+        vnote = item.get("verification_note")
+        status_cell = f"`{status}`（{vnote}）" if vnote else f"`{status}`"
         lines.append(
-            f"| {item['priority_score']} | `{item['rsi_class']}` | `{label}` | `{status}` | "
+            f"| {item['priority_score']} | `{item['rsi_class']}` | `{label}` | {status_cell} | "
             f"{item['affected_sessions']} | {item['occurrences']} | "
             f"{item['summary']}（建议：{item['suggested_fix']}） |"
         )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import threading
 from typing import ClassVar
 
 from rich.text import Text
@@ -16,6 +15,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from xsgent.app.view.display import close_in_background as close_in_background
 from xsgent.logs import get_logger
 from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
 from xsgent.remote.protocol import RemoteError
@@ -23,11 +23,6 @@ from xsgent.remote.target import RemoteTarget
 
 _log = get_logger(__name__)
 _USE_FOLDER = "use"
-
-
-def close_in_background(workspace: RemoteWorkspace) -> None:
-    """断开连接最多要等十几秒：放到后台线程，不卡界面。"""
-    threading.Thread(target=workspace.close, name="xsgent-remote-close", daemon=True).start()
 
 
 class RemoteConnectScreen(ModalScreen[RemoteWorkspace | None]):

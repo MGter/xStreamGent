@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -10,8 +9,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from pygments.lexers import get_lexer_for_filename
-from pygments.util import ClassNotFound
 from rich.cells import cell_len
 from rich.console import Group, RenderableType
 from rich.syntax import Syntax
@@ -30,8 +27,25 @@ from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.agent.stats import build_metrics_snapshot, sparkline
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
+from xsgent.app.view.display import (
+    read_file_lexer as read_file_lexer,
+)
+from xsgent.app.view.display import (
+    subagent_state as subagent_state,
+)
+from xsgent.app.view.display import (
+    usage_line as usage_line,
+)
+from xsgent.app.view.slash_menu import (
+    SLASH_COMMAND_DESCRIPTIONS as SLASH_COMMAND_DESCRIPTIONS,
+)
+from xsgent.app.view.slash_menu import (
+    build_slash_menu_items as build_slash_menu_items,
+)
+from xsgent.app.view.slash_menu import (
+    slash_suggestion as slash_suggestion,
+)
 from xsgent.attachments import Attachment, extract_message_parts, format_size
-from xsgent.cli import SLASH_COMMANDS, _slash_candidates
 from xsgent.config import DEFAULT_USER_NAME, ModelPrice, Settings, model_display
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.render import format_count
@@ -41,7 +55,6 @@ from xsgent.status import (
     format_elapsed,
     format_rate,
     format_tokens,
-    phase_label,
     snapshot_shows_tokens,
     status_glyph,
     status_label,
@@ -62,68 +75,6 @@ if TYPE_CHECKING:  # openai 导入较慢，只在类型检查时需要
 
 # 斜杠补全浮层一次最多展示的候选项数
 SLASH_MENU_MAX_ROWS = 8
-
-# 斜杠命令说明表（供输入 / 时的命令浮层与快捷键面板复用）
-# 以命令表 describe() 为底（覆盖全部命令），再叠加 TUI 里更具体的说明与用法
-_LEGACY_SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
-    "/model": ("[序号|名称|default]", "查看或切换当前会话模型"),
-    "/permission": ("[预设]", "查看或切换沙箱与审批预设"),
-    "/goal": ("[条件|pause|resume|clear]", "设置或管理长任务自动推进目标"),
-    "/compact": ("[关注点]", "把较早对话历史压缩成交接摘要"),
-    "/session": ("[rename <标题>]", "查看当前会话或修改标题"),
-    "/tools": ("", "列出可用工具及当前权限下的策略"),
-    "/prompt": ("", "查看当前会话的系统提示词（点击展开全文）"),
-    "/stats": ("", "效率统计：缓存命中、上下文构成、工具输出量、前缀缓存诊断"),
-    "/checkpoints": ("", "列出本会话的 git 检查点（每个回合开始前的工作区快照）"),
-    "/rewind": ("<#序号>", "把工作区文件恢复到某个回合开始前（恢复前状态另存备份）"),
-    "/history": ("", "本会话期间的 git 提交与工作区变化"),
-    "/jobs": ("[kill <job-id>]", "后台命令列表（run_command background=true），可结束"),
-    "/swarm": ("[-n 人数] <目标>|board", "蜂群：任务板 + 常驻 worker 领取执行 + 验收员复核"),
-    "/remote": ("[账号@IP[:目录]|cd|off]", "连接远程工作区（密码可选），连上后可再选目录"),
-    "/ssh": ("[账号@主机|local]", "在对话框下方的终端面板里打开 SSH，local 回到工作区终端"),
-    "/download": ("[序号|路径]", "把工作区里的文件下载到本机（sz）；不带参数列出对话里提到的文件"),
-    "/effort": ("[档位|auto|default]", "查看或设置本会话的思考强度"),
-    "/providers": ("[test [id]]", "查看模型来源，或测试它们能不能连通"),
-    "/mcp": ("[restart [名字]]", "查看 MCP 服务器状态与工具，或重新连接"),
-    "/plugins": ("", "查看插件的启用状态与贡献的 MCP 服务器"),
-    "/name": ("[user|agent <名称>]", "查看或修改显示名称（保存为全局默认）"),
-    "/clear": ("", "开启新会话（继承权限、名称与模型）"),
-    "/help": ("", "在对话区输出完整命令说明"),
-    "/exit": ("", "退出 xSgent"),
-    "/config": ("", "打开设置页"),
-    "/theme": ("[名字]", "查看或切换配色主题"),
-    "/copy": ("[N]", "复制最近第 N 条助手回答到剪贴板"),
-}
-
-SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
-    **{name: (usage, summary) for name, (summary, usage) in commands.describe().items()},
-    **_LEGACY_SLASH_COMMAND_DESCRIPTIONS,
-}
-
-_PERMISSION_DESCRIPTIONS: dict[str, str] = {
-    "read-only": "只读沙箱：禁止写文件，命令写入由内核拦截",
-    "workspace-write": "工作区可写：默认安全模式，越界需升权审批",
-    "danger-full-access": "完全访问：跳过沙箱与审批（仅限受信任环境）",
-}
-
-_REMOTE_SUBCOMMAND_DESCRIPTIONS: dict[str, str] = {
-    "cd": "在当前远端机器上更换工作区目录",
-    "status": "查看当前远程连接",
-    "off": "断开远端，回到本机工作区",
-}
-
-_GOAL_SUBCOMMAND_DESCRIPTIONS: dict[str, str] = {
-    "clear": "清除当前长任务目标",
-    "pause": "暂停目标自动评估与续跑",
-    "resume": "恢复已暂停的目标并立即推进",
-    "budget": "设置本目标的 Token 预算上限",
-}
-
-_NAME_TARGET_DESCRIPTIONS: dict[str, str] = {
-    "user": "设置用户的聊天显示名称",
-    "agent": "设置助手的聊天显示名称",
-}
-
 
 class WelcomeBanner(Static):
     """启动欢迎卡片：聚合版本、模型、权限、沙箱、工作目录、会话与快捷提示。"""
@@ -253,23 +204,6 @@ class AssistantMessage(Vertical):
             classes="assistant-name",
         )
         yield self.markdown
-
-
-_SUBAGENT_STATES: dict[str, tuple[str, str]] = {
-    "running": ("运行中", "#d29922"),
-    "completed": ("已完成", "#3fb950"),
-    "timeout": ("超时", "#f85149"),
-    "failed": ("失败", "#f85149"),
-    "cancelled": ("已取消", "dim"),
-}
-
-
-def subagent_state(row: dict[str, Any]) -> tuple[str, str]:
-    """子代理记录的展示状态：(文字, 颜色)；运行中带实时阶段。"""
-    label, color = _SUBAGENT_STATES.get(str(row.get("status")), ("无结束记录", "dim"))
-    if isinstance(row.get("phase"), StatusPhase) and row.get("status") == "running":
-        label = phase_label(row["phase"], row.get("detail", ""))
-    return label, color
 
 
 class SubagentRow(Static):
@@ -682,28 +616,6 @@ def transcript_widgets(
     return widgets
 
 
-def read_file_lexer(call: ToolCall | None) -> str | None:
-    """read_file / read_symbol 调用按文件后缀挑 Pygments lexer；猜不到返回 None。"""
-    if call is None or call.name not in ("read_file", "read_symbol"):
-        return None
-    try:
-        args = json.loads(call.arguments or "{}")
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(args, dict):
-        return None
-    raw_path = args.get("path")
-    if not isinstance(raw_path, str) or not raw_path:
-        return None
-    try:
-        lexer = get_lexer_for_filename(Path(raw_path).name)
-    except ClassNotFound:
-        return None
-    if lexer.aliases:
-        return str(lexer.aliases[0])
-    return lexer.name
-
-
 class ToolResultBlock(Static):
     """每次调用只占一行，结果原地更新，详情按需渲染。"""
 
@@ -865,34 +777,6 @@ def change_text(change: ChangeView, *, full: bool = False, expand_key: str = "Ct
         else:
             body.append("\n│ …（只显示开头；完整改动见调用参数或 Git 面板）", style="dim")
     return body
-
-
-def usage_line(
-    turn_usage: TokenUsage,
-    total_usage: TokenUsage,
-    *,
-    model: str = "",
-    permission: str = "",
-    elapsed: float | None = None,
-    tok_per_s: float | None = None,
-) -> str:
-    """回合脚注文本：耗时、速率、缓存命中、本次与累计用量、模型、权限（TUI 与 Web 共用）。"""
-    segments: list[str] = []
-    if elapsed is not None and elapsed > 0:
-        segments.append(f"耗时 {format_elapsed(elapsed, precise=True)}")
-    if tok_per_s is not None and tok_per_s > 0:
-        segments.append(format_rate(tok_per_s))
-    turn_text = (
-        f"本次 ↑{format_count(turn_usage.prompt_tokens)} "
-        f"↓{format_count(turn_usage.completion_tokens)} "
-        f"({format_count(turn_usage.total_tokens)})"
-    )
-    if turn_usage.cached_tokens > 0 and turn_usage.cache_hit_rate is not None:
-        turn_text += f" · 缓存 {turn_usage.cache_hit_rate:.0%}"
-    segments.append(turn_text)
-    segments.append(f"累计 {format_count(total_usage.total_tokens)}")
-    segments.extend(part for part in (model, permission) if part)
-    return " · ".join(segments)
 
 
 class UsageFooter(Static):
@@ -1498,110 +1382,6 @@ class ActivityBar(Static):
         self.display = True
 
 
-def build_slash_menu_items(
-    line: str,
-    settings: Settings | None,
-    session: Session | None = None,
-    *,
-    context: CompletionContext | None = None,
-) -> list[tuple[str, str, str]]:
-    """根据当前输入构造补全浮层条目：(完整替换值, 左列显示词, 右列说明)。"""
-    if not line.startswith("/"):
-        return []
-    if context is None:
-        context = CompletionContext(settings=settings, session=session)
-    elif context.session is None and session is not None:
-        context = replace(context, session=session)
-
-    if " " not in line:
-        items: list[tuple[str, str, str]] = []
-        for cmd in SLASH_COMMANDS:
-            if cmd.startswith(line):
-                usage, desc = SLASH_COMMAND_DESCRIPTIONS.get(cmd, ("", ""))
-                display = f"{cmd} {usage}".strip() if not line[1:] else cmd
-                items.append((cmd, display, desc))
-        return items
-
-    command, _, rest = line.partition(" ")
-    tokens = rest.split()
-    if line.endswith(" "):
-        token_prefix = ""
-        prior_tokens = tokens
-    else:
-        token_prefix = tokens[-1] if tokens else ""
-        prior_tokens = tokens[:-1]
-    del prior_tokens  # 命令表按已输入的参数给出下一词候选，多级参数同样适用
-    replace_prefix = line[: len(line) - len(token_prefix)]
-    candidates = [
-        cand
-        for cand in _slash_candidates(replace_prefix, settings, context)
-        if cand.startswith(token_prefix)
-    ]
-    if not candidates:
-        return []
-
-    current_model = (
-        (session.model or settings.model)
-        if (session is not None and settings is not None)
-        else (settings.model if settings is not None else "")
-    )
-    current_perm = session.permission.preset_name if session is not None else ""
-    options_by_id = (
-        {opt.model: opt for opt in settings.model_picker} if settings is not None else {}
-    )
-
-    result: list[tuple[str, str, str]] = []
-    for cand in candidates:
-        full_value = replace_prefix + cand
-        desc = ""
-        if command == "/permission":
-            desc = _PERMISSION_DESCRIPTIONS.get(cand, "")
-            if cand == current_perm:
-                desc = f"{desc}（当前）" if desc else "当前预设"
-        elif command == "/model":
-            if cand == "default":
-                default_name = settings.model if settings is not None else "默认"
-                desc = f"清除会话覆盖，回到全局默认（{default_name}）"
-            elif cand in options_by_id:
-                opt = options_by_id[cand]
-                label = opt.label if opt.label != opt.model else ""
-                parts = [p for p in (label, opt.description) if p]
-                desc = " · ".join(parts) if parts else "配置的模型选项"
-            else:
-                desc = "接口提供的模型"
-            if cand == current_model:
-                desc = f"{desc}（当前）" if desc else "当前模型"
-        elif command == "/effort":
-            from xsgent.cli import EFFORT_LABELS, effective_effort
-
-            current_effort = (
-                (effective_effort(settings, session) or "auto")
-                if (session is not None and settings is not None)
-                else "auto"
-            )
-            if cand == "default":
-                default_effort = (
-                    (settings.reasoning_effort or "auto") if settings is not None else "auto"
-                )
-                desc = f"清除会话指定，回到全局默认（{default_effort}）"
-            else:
-                desc = EFFORT_LABELS.get(cand, cand)
-            if cand == current_effort and cand != "default":
-                desc = f"{desc}（当前）" if desc else "当前档位"
-        elif command == "/goal":
-            desc = _GOAL_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
-        elif command == "/remote":
-            desc = _REMOTE_SUBCOMMAND_DESCRIPTIONS.get(cand, "")
-        elif command == "/ssh":
-            desc = "回到当前工作区的终端" if cand == "local" else "~/.ssh/config 里的主机"
-        elif command == "/name":
-            desc = _NAME_TARGET_DESCRIPTIONS.get(cand, "")
-        elif command == "/mcp" and cand == "restart":
-            desc = "重新连接全部或指定的 MCP 服务器"
-        result.append((full_value, cand, desc))
-    return result
-
-
 class SlashMenu(Static):
     """输入 `/` 时停靠在输入框上方的命令与参数候选浮层。"""
 
@@ -1679,16 +1459,6 @@ class SlashMenu(Static):
         if self.display:
             self.display = False
             self.update("")
-
-
-def slash_suggestion(value: str) -> str | None:
-    """输入以 / 开头的命令词时，给出第一个匹配的斜杠命令（完整命令名）。"""
-    if not value.startswith("/") or " " in value or "\n" in value:
-        return None
-    for command in SLASH_COMMANDS:
-        if command.startswith(value) and command != value:
-            return command
-    return None
 
 
 def _teach_newline_sequences() -> None:
@@ -1903,7 +1673,10 @@ class PromptInput(TextArea):
                 self._reset_completion()
                 return
             prefix = line[: len(line) - len(line.rsplit(" ", 1)[-1])] if " " in line else ""
-            candidates = _slash_candidates(line, self._settings, self._current_completion_context())
+            completion_ctx = self._current_completion_context() or CompletionContext(
+                settings=self._settings
+            )
+            candidates = commands.candidates(line, completion_ctx)
             if not candidates:
                 self._reset_completion()
                 return

@@ -1,0 +1,12 @@
+title = "Regression: swarm subagent worktree name collision"
+timeout = 300
+check = "{python} {task_dir}/check.py"
+prompt = '''
+来源：并发子代理 worktree 分配失败（SUBAGENT_WORKTREE_FAILED: worktree 已存在）的脱敏回归用例。
+
+请修复 `worktree_alloc.py` 中的 `allocate_worktree(worktrees_root, existing_branches, prefix="subagent")`：
+1. 现有实现只用内存递增计数器从 `1` 开始分配，当磁盘 `worktrees_root` 下已存在 `subagent-1`、`subagent-2` 目录，或 `existing_branches` 中已存在 `xsgent/subagent-N` 分支时，会直接碰撞抛 `FileExistsError`。
+2. 修复后应扫描磁盘上已存在的目录和 `existing_branches` 中已占用的分支名，跳过所有已占用的正整数编号 `N`（从 `1` 开始），选择最小可用编号。
+3. 以 `mkdir(parents=True, exist_ok=False)` 原子创建选定目录，若创建瞬时发生 `FileExistsError`（模拟并发竞争），则继续递增重试直到成功。
+4. 返回 `(name, branch, path)`，其中 `name = f"{prefix}-{n}"`，`branch = f"xsgent/{name}"`，`path = Path(worktrees_root) / name`。
+'''

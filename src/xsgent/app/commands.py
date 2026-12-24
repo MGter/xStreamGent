@@ -37,6 +37,7 @@ from xsgent.agent.subagent import delegation_schemas
 from xsgent.agent.todo import todo_tool_schema
 from xsgent.app import downloads
 from xsgent.app import providers as provider_service
+from xsgent.app.renderer import ChatRenderer
 from xsgent.config import (
     API_LABELS,
     REASONING_EFFORTS,
@@ -51,7 +52,6 @@ from xsgent.extensions import features
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.project_context import collect_instruction_sources
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
-from xsgent.render import ChatRenderer
 
 if TYPE_CHECKING:  # 只在类型检查时引用，运行时不导入沙箱实现
     from xsgent.agent.sandbox_linux import SandboxProvider

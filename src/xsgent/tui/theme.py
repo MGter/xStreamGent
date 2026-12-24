@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from rich.color import Color as RichColor
 from rich.color_triplet import ColorTriplet
 from rich.segment import Segment
@@ -19,6 +17,7 @@ from textual.theme import Theme
 
 from xsgent.agent.goal import GoalStatus
 from xsgent.agent.permissions import PermissionState, SandboxMode
+from xsgent.app.view.display import shorten_path as shorten_path
 
 XSGENT_DARK_THEME = Theme(
     name="xsgent-dark",
@@ -371,24 +370,3 @@ def goal_badge(status: GoalStatus) -> tuple[str, str]:
     return "!", "bold #f85149"
 
 
-def shorten_path(path: Path, *, max_chars: int = 44) -> str:
-    """把工作目录格式化为紧凑可读路径（优先折叠 $HOME 为 ~）。"""
-    try:
-        home = Path.home().resolve()
-        resolved = path.resolve()
-        if resolved == home:
-            text = "~"
-        elif resolved.is_relative_to(home):
-            text = f"~/{resolved.relative_to(home).as_posix()}"
-        else:
-            text = str(path)
-    except OSError:
-        text = str(path)
-
-    if len(text) <= max_chars or max_chars < 8:
-        return text
-    tail = text[-(max_chars - 2) :]
-    slash = tail.find("/")
-    if slash > 0 and len(tail) - slash >= 6:
-        return f"…{tail[slash:]}"
-    return f"…{tail}"

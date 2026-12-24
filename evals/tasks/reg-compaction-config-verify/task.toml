@@ -1,0 +1,13 @@
+title = "Regression: compaction loopback UDP config rewrite"
+timeout = 300
+check = "{python} {task_dir}/check.py"
+prompt = '''
+来源：触发自动压缩（compaction）后改写流媒体 UDP 配置的脱敏回归用例。
+
+请修复 `rewrite_udp_config.py` 中的 `rewrite_to_loopback(config)`：
+1. 以 `config.origin.json` 为基准生成纯本机回环配置，不得修改 `config.origin.json` 文件本身。
+2. 所有 `input_array[*]` 与 `output_array[*]` 项的 `ip` 必须改为 `"127.0.0.1"`，移除非本机外发字段 `local_ip` / `iface`（如果存在），保留原有 `port`（必须为有效整数端口 `1..65535`）及 `id`。
+3. 必须完整保留每个 input 的 `program_array` 及其中的 `program_number`、`pmt_pid`、`pcr_pid`、`streams`、`bitrate` 字段（不得丢失或修改原字典）。
+4. 函数不得原地修改传入的 `config`（应深拷贝后返回新字典）。
+5. 实现 CLI 入口 `python rewrite_udp_config.py config.origin.json config.json`，将结果写入 `config.json`（UTF-8、缩进 2 格）。
+'''

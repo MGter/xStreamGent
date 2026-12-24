@@ -1,0 +1,16 @@
+title = "Regression: compaction CLI slash command dispatch"
+timeout = 300
+check = "{python} {task_dir}/check.py"
+prompt = '''
+来源：触发自动压缩（compaction）的 CLI 斜杠命令接入会话脱敏回归用例。
+
+请修复 `cli_dispatch.py` 中的 `dispatch_line(line, commands)`：
+1. 若 `line.strip()` 为空，返回 `{"kind": "empty"}`。
+2. 若不以 `/` 开头，作为普通用户提示词透传，返回 `{"kind": "prompt", "text": line.strip()}`。
+3. 若以 `/` 开头：
+   - 使用 `shlex.split` 解析命令名和参数（支持带引号参数，如 `/rename "my session"`）。
+   - 如果引号未闭合（`ValueError`），返回 `{"kind": "error", "error": "invalid_quotes"}`（不得抛出未捕获异常）。
+   - 仅 `/` 或 `/   `（无命令名）时，返回 `{"kind": "error", "error": "empty_command"}`。
+   - 命令名匹配统一去掉前导 `/` 并转小写；若命令存在于 `commands` 中，调用 `commands[name](args)` 并返回 `{"kind": "command", "name": name, "args": args, "result": result}`。
+   - 若命令未知，返回 `{"kind": "unknown", "name": name, "args": args}`（不要抛 `KeyError`）。
+'''

@@ -128,7 +128,8 @@ async def test_hub_schedules_crud_and_execution(
     assert rows[0]["enabled"] is True and rows[0]["nextRunAt"] is not None
 
     # 模拟执行回合，验证 _run_schedule 会新建会话并更新状态
-    async def fake_run_input(view: Any, text: str) -> None:
+    async def fake_run_input(view: Any, text: str, *, attachments: Any = ()) -> None:
+        del attachments
         assert text == "汇报状态"
         view.state = "done"
         view.task = None
