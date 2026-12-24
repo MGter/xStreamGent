@@ -68,6 +68,7 @@ from xsgent.config import (  # 配置加载与模型名校验
     model_display,
     model_label,
     normalize_model_name,
+    resolve_aux_model,
     resolve_model,
     xsgent_home,
 )
@@ -206,14 +207,20 @@ async def _run_agent_turn_unlocked(
         )
         else None
     )
-    compact_effort = model_catalog.compaction_reasoning_effort(settings, model, effort)
+    compact_model = resolve_aux_model(settings, "compaction", fallback=model)
+    compact_effort = model_catalog.compaction_reasoning_effort(settings, compact_model, effort)
     compact_llm: LLM | None = None
-    if compact_effort != effort:
-        compact_llm = LLM(turn_settings.model_copy(update={"reasoning_effort": compact_effort}))
-    # 配了 judge_model 且与当前有效模型不同时，评估器单独用一个模型客户端；否则复用主客户端
+    if (compact_model, compact_effort) != (model, effort):
+        compact_llm = LLM(
+            turn_settings.model_copy(
+                update={"model": compact_model, "reasoning_effort": compact_effort}
+            )
+        )
+    # 配了 judge 模型且与当前有效模型不同时，评估器单独用一个模型客户端；否则复用主客户端
+    judge_model = resolve_aux_model(settings, "judge", fallback=model)
     judge_llm: LLM | None = None
-    if settings.judge_model and settings.judge_model != model:
-        judge_llm = LLM(turn_settings.model_copy(update={"model": settings.judge_model}))
+    if judge_model != model:
+        judge_llm = LLM(turn_settings.model_copy(update={"model": judge_model}))
     # 过长项目指令的清洗：模型未单独配置时跟随本回合有效模型
     cleaning = _instruction_cleaning(settings, model)
     cleaning_llm: LLM | None = None
@@ -297,10 +304,17 @@ async def _run_agent_turn_unlocked(
         printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
         try:
             if completed and session.title is None:
+                title_model = resolve_aux_model(settings, "title", fallback=model)
+                title_llm: LLM | None = None
                 try:
-                    title = await ensure_session_title(llm, session)
+                    if title_model != model:
+                        title_llm = LLM(turn_settings.model_copy(update={"model": title_model}))
+                    title = await ensure_session_title(title_llm or llm, session)
                 except Exception:
                     title = None
+                finally:
+                    if title_llm is not None:
+                        await title_llm.aclose()
                 if title:
                     printer.info(f"会话标题：{title}")
         finally:
@@ -426,12 +440,13 @@ async def _compact_session_turn(
     from xsgent import model_catalog
 
     model = session.model or settings.model
+    compact_model = resolve_aux_model(settings, "compaction", fallback=model)
     effort = effective_effort(settings, session)
-    compact_effort = model_catalog.compaction_reasoning_effort(settings, model, effort)
+    compact_effort = model_catalog.compaction_reasoning_effort(settings, compact_model, effort)
     turn_settings = settings
-    if (model, compact_effort) != (settings.model, settings.reasoning_effort):
+    if (compact_model, compact_effort) != (settings.model, settings.reasoning_effort):
         turn_settings = settings.model_copy(
-            update={"model": model, "reasoning_effort": compact_effort}
+            update={"model": compact_model, "reasoning_effort": compact_effort}
         )
     effective_budget, _ = model_catalog.effective_context_budget(settings, model)
     effective_keep = model_catalog.effective_compact_keep(settings, effective_budget)
@@ -743,7 +758,7 @@ def _instruction_cleaning(settings: Settings, model: str) -> InstructionCleaning
         return None
     return InstructionCleaning(
         threshold=settings.instructions_clean_threshold,
-        model=settings.instructions_clean_model or model,
+        model=resolve_aux_model(settings, "instructions_clean", fallback=model),
     )
 
 
@@ -1898,6 +1913,7 @@ def _chat_loop(
                     confine_to_root=confines_to_workspace(session.permission),
                     provider=provider,
                     web_search=settings.web_search,
+                    additional_roots=settings.additional_dirs,
                 )
                 turn_kwargs = _swarm_kwargs(swarm_workers)
                 if read_only_turn:
@@ -2413,6 +2429,7 @@ def run(
         confine_to_root=confines_to_workspace(session.permission),
         provider=provider,
         web_search=settings.web_search,
+        additional_roots=settings.additional_dirs,
     )
 
     usage_before = session.usage
@@ -3065,3 +3082,389 @@ def audit_to_eval(
         click.echo(json.dumps(result, ensure_ascii=False, indent=2))
         return
     click.echo(f"已生成 eval 任务骨架：{result['task_dir']}")
+
+
+# ---- 一等 Worktree 与子 Agent 控制面（设计 0012） ----------------------------------
+
+
+def _emit_envelope(
+    data: Any,
+    *,
+    ok: bool = True,
+    error: dict[str, Any] | None = None,
+    next_action: str | None = None,
+) -> None:
+    click.echo(
+        json.dumps(
+            {"ok": ok, "data": data, "error": error, "next_action": next_action},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+
+
+def _handle_control_error(exc: Exception, *, as_json: bool) -> None:
+    from xsgent.agent.runtime import AgentControlError
+    from xsgent.agent.worktrees import WorktreeError
+
+    if isinstance(exc, (WorktreeError, AgentControlError)):
+        if as_json:
+            click.echo(json.dumps(exc.to_envelope(), ensure_ascii=False, indent=2))
+        else:
+            click.echo(exc.to_tool_message(), err=True)
+        raise SystemExit(1)
+    raise exc
+
+
+@main.group()
+def worktree() -> None:
+    """一等 Git worktree 控制面（离线可读可写，支持 --json）。"""
+
+
+@worktree.command("list")
+@click.option("--all", "include_all", is_flag=True, help="包含已 merged/discarded 的记录。")
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_list_cmd(include_all: bool, cwd: Path | None, as_json: bool) -> None:
+    """列出当前仓库的 xsgent worktree。"""
+    from xsgent.agent.worktrees import WorktreeStore, _format_worktree_list
+
+    store = WorktreeStore(cwd or Path.cwd())
+    rows = store.list(include_all=include_all)
+    if as_json:
+        _emit_envelope(rows)
+    else:
+        click.echo(_format_worktree_list(rows))
+
+
+@worktree.command("create")
+@click.argument("label")
+@click.option(
+    "--base",
+    "base_source",
+    type=click.Choice(["snapshot", "HEAD"]),
+    default="snapshot",
+    show_default=True,
+)
+@click.option("--task", "task_id", default=None, help="关联任务 ID。")
+@click.option("--scope", "scopes", multiple=True, help="写入范围提示（可重复）。")
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_create_cmd(
+    label: str,
+    base_source: str,
+    task_id: str | None,
+    scopes: tuple[str, ...],
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """创建一个新的隔离 worktree。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    store = WorktreeStore(cwd or Path.cwd())
+    try:
+        rec = store.create(
+            label,
+            base_source="HEAD" if base_source == "HEAD" else "snapshot",
+            task_id=task_id,
+            write_scopes=list(scopes) if scopes else None,
+        )
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(
+            rec.to_dict(), next_action=f"完成修改后可用 xsgent worktree status {rec.id} 查看状态"
+        )
+    else:
+        click.echo(f"已创建 worktree：{rec.id}（分支 {rec.branch}，目录 {rec.path}）")
+
+
+@worktree.command("status")
+@click.argument("worktree_id")
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_status_cmd(worktree_id: str, cwd: Path | None, as_json: bool) -> None:
+    """查看单个 worktree 状态、改动与重叠检查。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    store = WorktreeStore(cwd or Path.cwd())
+    try:
+        data = store.status(worktree_id)
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data, next_action=data.get("next_action"))
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@worktree.command("diff")
+@click.argument("worktree_id")
+@click.option("--stat", "stat_only", is_flag=True, help="仅输出变更统计。")
+@click.option("--max-bytes", default=12000, show_default=True, type=int)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_diff_cmd(
+    worktree_id: str, stat_only: bool, max_bytes: int, cwd: Path | None, as_json: bool
+) -> None:
+    """查看 worktree 相对 base_commit 的 diff。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    store = WorktreeStore(cwd or Path.cwd())
+    try:
+        data = store.diff(worktree_id, stat_only=stat_only, max_bytes=max_bytes)
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data, next_action=data.get("next_action"))
+    else:
+        if data.get("stat"):
+            click.echo(data["stat"])
+        if data.get("diff"):
+            click.echo(data["diff"])
+        if data.get("truncated"):
+            click.echo(f"\n[已截断] {data.get('next_action')}")
+
+
+@worktree.command("apply")
+@click.argument("worktree_id")
+@click.option("--check", "check_only", is_flag=True, help="仅预检冲突并预览 diff。")
+@click.option("--cleanup", is_flag=True, help="合并成功后自动移除目录与分支。")
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_apply_cmd(
+    worktree_id: str, check_only: bool, cleanup: bool, cwd: Path | None, as_json: bool
+) -> None:
+    """预检并应用 worktree 改动到主工作区（自动拍 checkpoint）。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    store = WorktreeStore(cwd or Path.cwd())
+    try:
+        data = store.apply(worktree_id, check_only=check_only, cleanup=cleanup)
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data, next_action=data.get("next_action"))
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@worktree.command("rm")
+@click.argument("worktree_id")
+@click.option("--force", is_flag=True, help="强制删除含有未合并改动的 worktree。")
+@click.option("--keep-branch", is_flag=True, help="保留 git 分支。")
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_rm_cmd(
+    worktree_id: str, force: bool, keep_branch: bool, cwd: Path | None, as_json: bool
+) -> None:
+    """删除指定的 worktree。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    store = WorktreeStore(cwd or Path.cwd())
+    try:
+        data = store.rm(worktree_id, force=force, keep_branch=keep_branch)
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data)
+    else:
+        click.echo(f"已移除 worktree：{data['id']}")
+
+
+@worktree.command("prune")
+@click.option("--dry-run", is_flag=True, help="仅预览待清理项。")
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_prune_cmd(dry_run: bool, cwd: Path | None, as_json: bool) -> None:
+    """对账 git worktree 登记与元文件，清理失联/已结束/孤儿目录。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    store = WorktreeStore(cwd or Path.cwd())
+    try:
+        data = store.prune(dry_run=dry_run)
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data)
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@main.group()
+def agent() -> None:
+    """子 Agent 控制面（离线快照 list/status/logs + 在线 IPC send/wait/stop）。"""
+
+
+@agent.command("list")
+@click.option("--session", "session_id", default=None, help="仅列指定父会话的子代理。")
+@click.option("--state", default=None, help="按状态过滤。")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def agent_list_cmd(session_id: str | None, state: str | None, as_json: bool) -> None:
+    """离线读取子代理运行态快照列表。"""
+    from xsgent.agent.runtime import load_agent_snapshots
+
+    rows = load_agent_snapshots(session_id=session_id, state=state)
+    if as_json:
+        _emit_envelope(rows)
+        return
+    if not rows:
+        click.echo("没有子代理快照。")
+        return
+    for r in rows:
+        wt = f" wt:{r['worktree_id']}" if r.get("worktree_id") else ""
+        click.echo(
+            f"- {r['agent_id']} [{r['state']}] role={r.get('role') or '-'}{wt} ({r['child_id']})"
+        )
+
+
+@agent.command("status")
+@click.argument("agent_id")
+@click.option("--session", "session_id", default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def agent_status_cmd(agent_id: str, session_id: str | None, as_json: bool) -> None:
+    """离线查看子代理详情快照。"""
+    from xsgent.agent.runtime import AgentControlError, find_agent_snapshot
+
+    try:
+        data = find_agent_snapshot(agent_id, session_id=session_id)
+    except AgentControlError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data)
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@agent.command("logs")
+@click.argument("agent_id")
+@click.option("--since", default=0, type=int, show_default=True)
+@click.option("--tail", default=15, type=int, show_default=True)
+@click.option("--session", "session_id", default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def agent_logs_cmd(
+    agent_id: str, since: int, tail: int, session_id: str | None, as_json: bool
+) -> None:
+    """离线读取子代理子会话 JSONL 增量日志。"""
+    from xsgent.agent.runtime import AgentControlError, read_agent_logs_offline
+
+    try:
+        data = read_agent_logs_offline(agent_id, since=since, tail=tail, session_id=session_id)
+    except AgentControlError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data)
+        return
+    for evt in data["events"]:
+        click.echo(f"#{evt['seq']} {evt['kind']}: {evt['summary']}")
+    click.echo(f"next_since={data['next_since']}")
+
+
+def _agent_ipc_call(
+    op: str,
+    args: dict[str, Any],
+    *,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    from xsgent.agent.ipc import call_session_ipc, find_active_session_socket
+    from xsgent.agent.runtime import AgentControlError
+
+    try:
+        sock = find_active_session_socket(cwd or Path.cwd(), session_id=session_id)
+        resp = asyncio.run(call_session_ipc(sock, op, args))
+    except AgentControlError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        click.echo(json.dumps(resp, ensure_ascii=False, indent=2))
+    else:
+        click.echo(
+            json.dumps(resp.get("data") if resp.get("ok") else resp, ensure_ascii=False, indent=2)
+        )
+    if not resp.get("ok"):
+        raise SystemExit(1)
+
+
+@agent.command("send")
+@click.argument("agent_id")
+@click.argument("text")
+@click.option("--no-wake", is_flag=True, help="仅写入 inbox，不触发模型调用。")
+@click.option("--session", "session_id", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def agent_send_cmd(
+    agent_id: str,
+    text: str,
+    no_wake: bool,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """向活跃会话中的子代理发送消息（需宿主正在运行）。"""
+    _agent_ipc_call(
+        "agent.send",
+        {"agent_id": agent_id, "text": text, "wake": not no_wake},
+        session_id=session_id,
+        cwd=cwd,
+        as_json=as_json,
+    )
+
+
+@agent.command("wait")
+@click.argument("agent_ids", nargs=-1, required=True)
+@click.option(
+    "--until", type=click.Choice(["done", "idle", "any"]), default="done", show_default=True
+)
+@click.option("--timeout", "timeout_seconds", default=300, type=int, show_default=True)
+@click.option("--session", "session_id", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def agent_wait_cmd(
+    agent_ids: tuple[str, ...],
+    until: str,
+    timeout_seconds: int,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """等待活跃会话中的子代理到达稳态（需宿主正在运行）。"""
+    _agent_ipc_call(
+        "agent.wait",
+        {"agent_ids": list(agent_ids), "until": until, "timeout_seconds": timeout_seconds},
+        session_id=session_id,
+        cwd=cwd,
+        as_json=as_json,
+    )
+
+
+@agent.command("stop")
+@click.argument("agent_id")
+@click.option("--close", is_flag=True, help="彻底关闭句柄（保留有改动的 worktree）。")
+@click.option("--session", "session_id", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def agent_stop_cmd(
+    agent_id: str,
+    close: bool,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """停止或关闭活跃会话中的子代理（需宿主正在运行）。"""
+    _agent_ipc_call(
+        "agent.stop",
+        {"agent_id": agent_id, "close": close},
+        session_id=session_id,
+        cwd=cwd,
+        as_json=as_json,
+    )

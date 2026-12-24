@@ -263,9 +263,25 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     assert any("子代理 subagent-1 开始：检查配置" in n for n in notices)
     assert any("子代理 subagent-1 完成：检查配置" in n for n in notices)
 
-    # 父请求带 subagent 工具与说明；子请求不带（默认深度上限 1）也不带说明
+    # 父请求带 subagent、正交控制工具、worktree 工具与 swarm_start；子请求不带（默认深度上限 1）
     parent_tools = [t["function"]["name"] for t in llm.requests[0]["tools"]]
-    assert parent_tools[-2:] == [SUBAGENT_TOOL_NAME, "swarm_start"]
+    assert SUBAGENT_TOOL_NAME in parent_tools
+    assert "swarm_start" in parent_tools
+    assert {
+        "agent_list",
+        "agent_status",
+        "agent_logs",
+        "agent_send",
+        "agent_wait",
+        "agent_stop",
+    } <= set(parent_tools)
+    assert {
+        "worktree_list",
+        "worktree_status",
+        "worktree_diff",
+        "worktree_apply",
+        "worktree_rm",
+    } <= set(parent_tools)
     parent_prompt = llm.requests[0]["messages"][0]["content"]
     assert SUBAGENT_SYSTEM_NOTE in parent_prompt
     assert "decide autonomously" in parent_prompt

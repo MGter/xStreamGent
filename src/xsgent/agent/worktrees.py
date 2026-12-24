@@ -1,0 +1,1195 @@
+"""一等 Git Worktree 管理（设计 0012 Phase 1）。
+
+把原本散落在 ``loop.py`` 与 ``swarm.py`` 里的隐式 worktree 提升为有持久化登记表、
+完整状态机、冲突预检、合前自动 checkpoint 和对账清理能力的独立服务层：
+
+- 工作树目录：``<repo_root>/.xsgent/worktrees/<id>/``
+- 单树元文件：``<repo_root>/.xsgent/worktrees/<id>.json``（临时文件 ``os.replace`` 原子写）
+- 复用 ``git_state.py`` 的 ``open_repo`` / ``snapshot`` / ``ensure_excluded`` /
+  ``copy_worktree_includes`` / ``create_checkpoint`` / ``remove_worktree``。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import shutil
+import tempfile
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from xsgent.agent.git_state import (
+    WORKTREE_DIR,
+    GitStateError,
+    Repo,
+    Worktree,
+    copy_worktree_includes,
+    create_checkpoint,
+    ensure_excluded,
+    list_git_worktrees,
+    open_repo,
+    safe_name,
+    snapshot,
+)
+from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
+
+WorktreeState = Literal[
+    "creating", "active", "committed", "merging", "merged", "conflict", "discarded", "broken"
+]
+BaseSource = Literal["snapshot", "HEAD"]
+
+# 稳定错误码
+ERR_NOT_FOUND = "WORKTREE_NOT_FOUND"
+ERR_UNSUPPORTED_REMOTE = "WORKTREE_UNSUPPORTED_REMOTE"
+ERR_NOT_GIT_REPO = "WORKTREE_NOT_GIT_REPO"
+ERR_CONFLICT = "WORKTREE_CONFLICT"
+ERR_HAS_CHANGES = "WORKTREE_HAS_CHANGES"
+ERR_BAD_STATE = "WORKTREE_BAD_STATE"
+ERR_AMBIGUOUS = "WORKTREE_AMBIGUOUS"
+
+_DEFAULT_MAX_DIFF_BYTES = 12_000
+_CONFLICT_FILE_RE = re.compile(
+    r"(?:patch failed:\s*(.+?):\d+|error:\s*(.+?)\s*[:：]|"
+    r"Applied patch to '([^']+)' with conflicts|U\s+(.+))"
+)
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """用同目录临时文件 + ``os.replace`` 原子写入 JSON，规避并发撕裂。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+class WorktreeError(Exception):
+    """带稳定错误码、原因和恢复建议的 worktree 异常。"""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        next_action: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(f"{code}：{message}")
+        self.code = code
+        self.message = message
+        self.next_action = next_action
+        self.data = data or {}
+
+    def to_envelope(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "data": self.data,
+            "error": {"code": self.code, "message": self.message},
+            "next_action": self.next_action,
+        }
+
+    def to_tool_message(self) -> str:
+        msg = f"错误：{self.code}：{self.message}"
+        if self.next_action:
+            msg += f" 建议：{self.next_action}"
+        return msg
+
+
+@dataclass
+class WorktreeRecord:
+    id: str
+    repo_root: str
+    path: str
+    branch: str
+    base_commit: str
+    base_source: BaseSource = "snapshot"
+    head_commit: str | None = None
+    owner: dict[str, str | None] = field(default_factory=dict)
+    write_scopes: list[str] = field(default_factory=list)
+    state: WorktreeState = "creating"
+    changed_files: list[str] = field(default_factory=list)
+    out_of_scope_files: list[str] = field(default_factory=list)
+    diff_stat: str = ""
+    lines_added: int = 0
+    lines_deleted: int = 0
+    applied_checkpoint: dict[str, Any] | None = None
+    created_at: str = field(default_factory=_now_iso)
+    updated_at: str = field(default_factory=_now_iso)
+    last_error: str | None = None
+
+    def to_worktree(self) -> Worktree:
+        return Worktree(
+            path=Path(self.path),
+            branch=self.branch,
+            base=self.base_commit,
+            repo_root=Path(self.repo_root),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WorktreeRecord:
+        return cls(
+            id=str(data["id"]),
+            repo_root=str(data["repo_root"]),
+            path=str(data["path"]),
+            branch=str(data["branch"]),
+            base_commit=str(data["base_commit"]),
+            base_source="HEAD" if data.get("base_source") == "HEAD" else "snapshot",
+            head_commit=data.get("head_commit"),
+            owner=dict(data.get("owner") or {}),
+            write_scopes=list(data.get("write_scopes") or []),
+            state=data.get("state", "broken"),
+            changed_files=list(data.get("changed_files") or []),
+            out_of_scope_files=list(data.get("out_of_scope_files") or []),
+            diff_stat=str(data.get("diff_stat") or ""),
+            lines_added=int(data.get("lines_added") or 0),
+            lines_deleted=int(data.get("lines_deleted") or 0),
+            applied_checkpoint=data.get("applied_checkpoint"),
+            created_at=str(data.get("created_at") or _now_iso()),
+            updated_at=str(data.get("updated_at") or _now_iso()),
+            last_error=data.get("last_error"),
+        )
+
+
+def _normalize_scope(scope: str) -> str:
+    cleaned = scope.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/")
+
+
+def _file_in_scopes(path: str, scopes: list[str]) -> bool:
+    if not scopes:
+        return True
+    norm = path.strip().replace("\\", "/").lstrip("./")
+    for raw in scopes:
+        scope = _normalize_scope(raw)
+        if not scope or scope == ".":
+            return True
+        if norm == scope or norm.startswith(scope + "/"):
+            return True
+    return False
+
+
+def _compute_out_of_scope(changed_files: list[str], write_scopes: list[str]) -> list[str]:
+    if not write_scopes:
+        return []
+    return [path for path in changed_files if not _file_in_scopes(path, write_scopes)]
+
+
+def _parse_numstat(numstat: str) -> tuple[list[str], int, int]:
+    files: list[str] = []
+    added = 0
+    deleted = 0
+    for line in numstat.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        ins, dels, path = parts[0], parts[1], parts[-1]
+        if path and path not in files:
+            files.append(path)
+        if ins.isdigit():
+            added += int(ins)
+        if dels.isdigit():
+            deleted += int(dels)
+    return files, added, deleted
+
+
+def _extract_conflicts(output: str) -> list[str]:
+    found: list[str] = []
+    for line in output.splitlines():
+        match = _CONFLICT_FILE_RE.search(line)
+        if not match:
+            continue
+        path = next((g for g in match.groups() if g), "").strip()
+        if path and path not in found:
+            found.append(path)
+    return found
+
+
+def _parse_porcelain_files(porcelain: str) -> list[str]:
+    files: list[str] = []
+    for line in porcelain.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip()
+        if " -> " in path:
+            path = path.rsplit(" -> ", 1)[-1].strip()
+        path = path.strip('"')
+        if path and path not in files:
+            files.append(path)
+    return files
+
+
+def _truncate_diff(diff: str, max_bytes: int) -> tuple[str, bool]:
+    encoded = diff.encode("utf-8", errors="replace")
+    if max_bytes <= 0 or len(encoded) <= max_bytes:
+        return diff, False
+    cut = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return cut, True
+
+
+class WorktreeStore:
+    """仓库级一等 worktree 存储与生命周期管理服务。"""
+
+    def __init__(self, root: Path, *, repo_root: Path | None = None) -> None:
+        self.root = root.resolve()
+        self._explicit_repo_root = repo_root.resolve() if repo_root is not None else None
+        self._repo_root: Path | None = self._explicit_repo_root
+
+    def _require_repo(self, *, remote: Any | None = None) -> Repo:
+        if remote is not None:
+            raise WorktreeError(
+                ERR_UNSUPPORTED_REMOTE,
+                "远程工作区暂不支持 worktree 隔离",
+                next_action='改用 isolation="none" 串行修改',
+            )
+        base = self._explicit_repo_root or self.root
+        repo = open_repo(base, allow_shadow=False)
+        if repo is None:
+            raise WorktreeError(
+                ERR_NOT_GIT_REPO,
+                f"目录不是 git 仓库：{base}",
+                next_action="改用共享工作区或先初始化 git 仓库",
+            )
+        self._repo_root = repo.root
+        return repo
+
+    def _find_repo_optional(self) -> Repo | None:
+        base = self._explicit_repo_root or self.root
+        repo = open_repo(base, allow_shadow=False)
+        if repo is not None:
+            self._repo_root = repo.root
+        return repo
+
+    @property
+    def repo_root(self) -> Path:
+        if self._repo_root is None:
+            repo = self._find_repo_optional()
+            self._repo_root = repo.root if repo is not None else self.root
+        return self._repo_root
+
+    @property
+    def base_dir(self) -> Path:
+        return self.repo_root / WORKTREE_DIR
+
+    def meta_path(self, wt_id: str) -> Path:
+        return self.base_dir / f"{wt_id}.json"
+
+    def _save(self, record: WorktreeRecord) -> None:
+        record.updated_at = _now_iso()
+        atomic_write_json(self.meta_path(record.id), record.to_dict())
+
+    def _load(self, wt_id: str) -> WorktreeRecord | None:
+        path = self.meta_path(wt_id)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or "id" not in data:
+            return None
+        return WorktreeRecord.from_dict(data)
+
+    def _all_records(self) -> list[WorktreeRecord]:
+        if not self.base_dir.is_dir():
+            return []
+        records: list[WorktreeRecord] = []
+        for meta in sorted(self.base_dir.glob("*.json")):
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "id" in data:
+                    records.append(WorktreeRecord.from_dict(data))
+            except (OSError, json.JSONDecodeError):
+                continue
+        return records
+
+    def _unique_id(self, label: str) -> str:
+        candidate = safe_name(label)
+        if not self.meta_path(candidate).exists() and not (self.base_dir / candidate).exists():
+            return candidate
+        idx = 2
+        while (
+            self.meta_path(f"{candidate}-{idx}").exists()
+            or (self.base_dir / f"{candidate}-{idx}").exists()
+        ):
+            idx += 1
+        return f"{candidate}-{idx}"
+
+    def _branch_exists(self, repo: Repo, branch: str) -> bool:
+        out = repo.run("rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False)
+        return bool(out.strip())
+
+    def _dirty_files(self, repo: Repo) -> list[str]:
+        out = repo.run("status", "--porcelain", "-uall", check=False, isolate=True)
+        return _parse_porcelain_files(out)
+
+    def _refresh_active_stats(self, record: WorktreeRecord) -> tuple[list[str], str, int, int]:
+        wt_path = Path(record.path)
+        if not wt_path.is_dir():
+            return record.changed_files, record.diff_stat, record.lines_added, record.lines_deleted
+        wt_repo = Repo(wt_path)
+        # 含已提交改动 + 工作区未提交改动（相对 base_commit）
+        tracked_numstat = wt_repo.run("diff", "--numstat", record.base_commit, check=False)
+        tracked_stat = wt_repo.run("diff", "--stat", record.base_commit, check=False).strip()
+        files, added, deleted = _parse_numstat(tracked_numstat)
+        untracked = wt_repo.run("ls-files", "--others", "--exclude-standard", check=False)
+        for rel in untracked.splitlines():
+            rel = rel.strip()
+            if rel and rel not in files:
+                files.append(rel)
+        if untracked.strip() and not tracked_stat:
+            tracked_stat = f"{len(files)} file(s) changed (untracked)"
+        return files, tracked_stat, added, deleted
+
+    def resolve(self, ref: str) -> WorktreeRecord:
+        """支持按 worktree_id / task_id / child_id / label 自动解析为唯一记录。"""
+        needle = ref.strip()
+        if not needle:
+            raise WorktreeError(
+                ERR_NOT_FOUND,
+                "未提供 worktree_id",
+                next_action="用 worktree_list 确认有效 ID",
+            )
+        direct = self._load(needle)
+        if direct is not None:
+            return direct
+        records = self._all_records()
+        matches: list[WorktreeRecord] = []
+        for rec in records:
+            owner = rec.owner or {}
+            if needle in (
+                rec.id,
+                rec.branch,
+                owner.get("task_id"),
+                owner.get("child_id"),
+                owner.get("label"),
+            ):
+                matches.append(rec)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            candidates = [
+                {
+                    "id": m.id,
+                    "state": m.state,
+                    "task_id": m.owner.get("task_id"),
+                    "label": m.owner.get("label"),
+                }
+                for m in matches
+            ]
+            raise WorktreeError(
+                ERR_AMBIGUOUS,
+                f"标识符 {needle} 匹配到 {len(matches)} 个 worktree",
+                next_action="请改用具体的 worktree_id",
+                data={"candidates": candidates},
+            )
+        # 兼容前缀短匹配（例如仅输入 task-3 而 ID 是 wt-task-3）
+        prefixed = [rec for rec in records if rec.id == f"wt-{needle}"]
+        if len(prefixed) == 1:
+            return prefixed[0]
+        raise WorktreeError(
+            ERR_NOT_FOUND,
+            f"找不到 worktree：{needle}",
+            next_action="用 worktree_list 确认有效 ID",
+        )
+
+    def create(
+        self,
+        label: str,
+        *,
+        base_source: BaseSource = "snapshot",
+        session_id: str | None = None,
+        child_id: str | None = None,
+        task_id: str | None = None,
+        write_scopes: list[str] | None = None,
+        remote: Any | None = None,
+    ) -> WorktreeRecord:
+        repo = self._require_repo(remote=remote)
+        ensure_excluded(repo, "/.xsgent/")
+        if base_source == "HEAD":
+            base_commit = repo.run("rev-parse", "--verify", "HEAD").strip()
+        else:
+            base_commit = snapshot(repo, f"xsgent worktree base for {label}")
+        wt_id = self._unique_id(label)
+        wt_path = repo.root / WORKTREE_DIR / wt_id
+        branch = f"xsgent/{wt_id}"
+        scopes = [_normalize_scope(s) for s in (write_scopes or []) if _normalize_scope(s)]
+        record = WorktreeRecord(
+            id=wt_id,
+            repo_root=str(repo.root),
+            path=str(wt_path),
+            branch=branch,
+            base_commit=base_commit,
+            base_source=base_source,
+            owner={
+                "session_id": session_id,
+                "child_id": child_id,
+                "task_id": task_id,
+                "label": label,
+            },
+            write_scopes=scopes,
+            state="creating",
+        )
+        self._save(record)
+        try:
+            wt_path.parent.mkdir(parents=True, exist_ok=True)
+            repo.run("worktree", "add", "-q", "-b", branch, str(wt_path), base_commit)
+            copy_worktree_includes(record.to_worktree())
+        except (GitStateError, OSError) as exc:
+            record.state = "broken"
+            record.last_error = str(exc)
+            self._save(record)
+            # 回滚半成品目录与分支，不留垃圾
+            repo.run("worktree", "remove", "--force", str(wt_path), check=False)
+            repo.run("branch", "-D", branch, check=False)
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"创建 worktree 失败：{exc}",
+                next_action='检查仓库状态后重试，或改用 isolation="none"',
+                data={"id": wt_id},
+            ) from exc
+        record.state = "active"
+        self._save(record)
+        return record
+
+    def bind_owner(
+        self,
+        wt_id: str,
+        *,
+        session_id: str | None = None,
+        child_id: str | None = None,
+        task_id: str | None = None,
+        label: str | None = None,
+    ) -> WorktreeRecord:
+        record = self.resolve(wt_id)
+        if session_id is not None:
+            record.owner["session_id"] = session_id
+        if child_id is not None:
+            record.owner["child_id"] = child_id
+        if task_id is not None:
+            record.owner["task_id"] = task_id
+        if label is not None:
+            record.owner["label"] = label
+        self._save(record)
+        return record
+
+    def reopen(self, wt_id: str) -> WorktreeRecord:
+        """把 committed/conflict 的 worktree 重新置为 active，保留 base_commit 继续追改。"""
+        record = self.resolve(wt_id)
+        if record.state == "active":
+            return record
+        if record.state not in ("committed", "conflict", "merged"):
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"worktree {record.id} 当前状态 {record.state} 不支持继续修改",
+                next_action="新建 worktree",
+                data={"id": record.id, "state": record.state},
+            )
+        if not Path(record.path).is_dir():
+            record.state = "broken"
+            record.last_error = "工作树目录不存在"
+            self._save(record)
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"worktree {record.id} 目录已丢失",
+                next_action="运行 worktree prune 或新建 worktree",
+                data={"id": record.id, "state": "broken"},
+            )
+        record.state = "active"
+        record.last_error = None
+        self._save(record)
+        return record
+
+    def finish(
+        self, wt_id: str, message: str, *, auto_discard_empty: bool = True
+    ) -> WorktreeRecord:
+        """提交 worktree 改动并算出统计/越界文件；无改动时按需自动回收为 discarded。"""
+        record = self.resolve(wt_id)
+        wt_path = Path(record.path)
+        if not wt_path.is_dir():
+            record.state = "broken"
+            record.last_error = "工作树目录不存在"
+            self._save(record)
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"worktree {record.id} 目录不存在",
+                next_action="运行 worktree prune 清理记录",
+                data={"id": record.id},
+            )
+        wt_repo = Repo(wt_path)
+        wt_repo.run("add", "-A")
+        porcelain = wt_repo.run("status", "--porcelain", check=False).strip()
+        if porcelain:
+            wt_repo.run("commit", "-q", "-m", message)
+        # 比较 base_commit..HEAD（支持多次 reopen/followup 追加提交）
+        head = wt_repo.run("rev-parse", "--verify", "HEAD").strip()
+        numstat = wt_repo.run("diff", "--numstat", record.base_commit, head, check=False)
+        stat = wt_repo.run("diff", "--stat", record.base_commit, head, check=False).strip()
+        changed, added, deleted = _parse_numstat(numstat)
+        if not changed and auto_discard_empty:
+            self._remove_git_objects(record, keep_branch=False)
+            record.head_commit = head
+            record.changed_files = []
+            record.out_of_scope_files = []
+            record.diff_stat = ""
+            record.lines_added = 0
+            record.lines_deleted = 0
+            record.state = "discarded"
+            record.last_error = "no_changes"
+            self._save(record)
+            return record
+        record.head_commit = head
+        record.changed_files = changed
+        record.out_of_scope_files = _compute_out_of_scope(changed, record.write_scopes)
+        record.diff_stat = stat
+        record.lines_added = added
+        record.lines_deleted = deleted
+        record.state = "committed" if changed else "discarded"
+        record.last_error = None if changed else "no_changes"
+        self._save(record)
+        return record
+
+    def _compute_overlaps(
+        self, record: WorktreeRecord, repo: Repo | None, all_records: list[WorktreeRecord]
+    ) -> tuple[list[str], dict[str, list[str]]]:
+        changed_set = set(record.changed_files)
+        dirty_overlaps: list[str] = []
+        if repo is not None and changed_set:
+            dirty_set = set(self._dirty_files(repo))
+            dirty_overlaps = sorted(changed_set & dirty_set)
+        sibling_overlaps: dict[str, list[str]] = {}
+        if changed_set:
+            for other in all_records:
+                if other.id == record.id or other.state not in ("committed", "conflict", "active"):
+                    continue
+                other_files = set(other.changed_files)
+                overlap = sorted(changed_set & other_files)
+                if overlap:
+                    sibling_overlaps[other.id] = overlap
+        return dirty_overlaps, sibling_overlaps
+
+    def _check_apply(self, record: WorktreeRecord, repo: Repo) -> tuple[bool, str, list[str], str]:
+        """生成 base..branch patch 并严格校验是否可无冲突应用到当前主工作区。"""
+        diff = repo.run("diff", "--binary", record.base_commit, record.branch, check=False)
+        if not diff.strip():
+            return True, diff, [], ""
+        import subprocess
+
+        env = {**os.environ, "LC_ALL": "C"}
+        # 先跑不依赖 index 的严格 --check，彻底规避 racy git stat cache 误报与 3-way 冲突标记泄漏
+        proc = subprocess.run(
+            ["git", "apply", "--check", "--whitespace=nowarn"],
+            cwd=repo.root,
+            env=env,
+            input=diff,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode == 0:
+            return True, diff, [], ""
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        conflicts = _extract_conflicts(combined)
+        return False, diff, conflicts, combined[:1500]
+
+    def status(self, ref: str, *, check_applicable: bool = True) -> dict[str, Any]:
+        record = self.resolve(ref)
+        repo = self._find_repo_optional()
+        if record.state == "active":
+            files, stat, added, deleted = self._refresh_active_stats(record)
+            record.changed_files = files
+            record.out_of_scope_files = _compute_out_of_scope(files, record.write_scopes)
+            record.diff_stat = stat
+            record.lines_added = added
+            record.lines_deleted = deleted
+        all_records = self._all_records()
+        dirty_overlaps, sibling_overlaps = self._compute_overlaps(record, repo, all_records)
+        applicable: bool | None = None
+        conflicts: list[str] = []
+        if check_applicable and repo is not None and record.state in ("committed", "conflict"):
+            if self._branch_exists(repo, record.branch):
+                applicable, _, conflicts, _ = self._check_apply(record, repo)
+            else:
+                applicable = False
+        next_action = self._suggest_next_action(
+            record, dirty_overlaps, sibling_overlaps, applicable
+        )
+        return {
+            **record.to_dict(),
+            "dirty_overlaps": dirty_overlaps,
+            "sibling_overlaps": sibling_overlaps,
+            "applicable": applicable,
+            "conflicts": conflicts,
+            "next_action": next_action,
+        }
+
+    @staticmethod
+    def _suggest_next_action(
+        record: WorktreeRecord,
+        dirty_overlaps: list[str],
+        sibling_overlaps: dict[str, list[str]],
+        applicable: bool | None,
+    ) -> str | None:
+        if record.state == "active":
+            return "等待任务完成或先 finish 后再审阅/合并"
+        if record.state == "committed":
+            if applicable is False:
+                return (
+                    f'与主工作区存在冲突，先运行 worktree_diff(worktree_id="{record.id}") '
+                    "或通知作者修改"
+                )
+            if dirty_overlaps or sibling_overlaps:
+                return (
+                    "存在重叠文件，建议先 "
+                    f'worktree_apply(worktree_id="{record.id}", check_only=true)'
+                )
+            return f'可执行 worktree_apply(worktree_id="{record.id}") 合入主工作区'
+        if record.state == "conflict":
+            return "用 agent_send 通知作者基于最新主工作区修改重试，或查看 worktree_diff"
+        if record.state == "broken":
+            return "运行 xsgent worktree prune 清理失联记录"
+        return None
+
+    def list(self, *, include_all: bool = False) -> list[dict[str, Any]]:
+        records = self._all_records()
+        repo = self._find_repo_optional()
+        if not include_all:
+            records = [r for r in records if r.state not in ("discarded", "merged")]
+        all_for_overlap = self._all_records()
+        rows: list[dict[str, Any]] = []
+        for rec in records:
+            if rec.state == "active":
+                files, stat, added, deleted = self._refresh_active_stats(rec)
+                rec.changed_files = files
+                rec.out_of_scope_files = _compute_out_of_scope(files, rec.write_scopes)
+                rec.diff_stat = stat
+                rec.lines_added = added
+                rec.lines_deleted = deleted
+            dirty_ov, sib_ov = self._compute_overlaps(rec, repo, all_for_overlap)
+            rows.append(
+                {
+                    "id": rec.id,
+                    "state": rec.state,
+                    "branch": rec.branch,
+                    "path": rec.path,
+                    "owner": rec.owner,
+                    "task_id": rec.owner.get("task_id"),
+                    "changed_count": len(rec.changed_files),
+                    "out_of_scope_count": len(rec.out_of_scope_files),
+                    "diff_stat": rec.diff_stat,
+                    "lines_added": rec.lines_added,
+                    "lines_deleted": rec.lines_deleted,
+                    "overlaps": bool(dirty_ov or sib_ov),
+                    "dirty_overlaps": dirty_ov,
+                    "sibling_overlaps": list(sib_ov.keys()),
+                    "updated_at": rec.updated_at,
+                }
+            )
+        return rows
+
+    def diff(
+        self,
+        ref: str,
+        *,
+        stat_only: bool = False,
+        max_bytes: int = _DEFAULT_MAX_DIFF_BYTES,
+    ) -> dict[str, Any]:
+        record = self.resolve(ref)
+        repo = self._require_repo()
+        wt_path = Path(record.path)
+        if record.state == "active" and wt_path.is_dir():
+            wt_repo = Repo(wt_path)
+            stat = wt_repo.run("diff", "--stat", record.base_commit, check=False).strip()
+            raw_diff = "" if stat_only else wt_repo.run("diff", record.base_commit, check=False)
+            untracked = wt_repo.run(
+                "ls-files", "--others", "--exclude-standard", check=False
+            ).strip()
+            if untracked and not stat_only:
+                raw_diff = (raw_diff + "\n" if raw_diff else "") + "\n".join(
+                    f"+++ untracked: {p}" for p in untracked.splitlines() if p.strip()
+                )
+        else:
+            if not self._branch_exists(repo, record.branch):
+                raise WorktreeError(
+                    ERR_BAD_STATE,
+                    f"分支 {record.branch} 不存在，无法生成 diff",
+                    next_action="运行 worktree prune 清理失联记录",
+                    data={"id": record.id, "branch": record.branch},
+                )
+            stat = repo.run(
+                "diff", "--stat", record.base_commit, record.branch, check=False
+            ).strip()
+            raw_diff = (
+                ""
+                if stat_only
+                else repo.run("diff", record.base_commit, record.branch, check=False)
+            )
+        body, truncated = _truncate_diff(raw_diff, max_bytes)
+        return {
+            "id": record.id,
+            "state": record.state,
+            "branch": record.branch,
+            "base_commit": record.base_commit,
+            "changed_files": record.changed_files,
+            "out_of_scope_files": record.out_of_scope_files,
+            "stat": stat or record.diff_stat,
+            "diff": body,
+            "truncated": truncated,
+            "next_action": (
+                f"输出已截断，可增大 max_bytes 或运行 "
+                f"git diff {record.base_commit[:12]} {record.branch}"
+                if truncated
+                else None
+            ),
+        }
+
+    def apply(
+        self,
+        ref: str,
+        *,
+        check_only: bool = False,
+        cleanup: bool = False,
+        session_id: str = "worktree-apply",
+    ) -> dict[str, Any]:
+        record = self.resolve(ref)
+        repo = self._require_repo()
+        if record.state not in ("committed", "conflict"):
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"worktree {record.id} 当前状态是 {record.state}，不能直接应用",
+                next_action="等待任务完成或先 finish 后再 apply",
+                data={"id": record.id, "state": record.state},
+            )
+        if not self._branch_exists(repo, record.branch):
+            record.state = "broken"
+            record.last_error = f"分支 {record.branch} 不存在"
+            self._save(record)
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"分支 {record.branch} 不存在",
+                next_action="运行 worktree prune 清理记录",
+                data={"id": record.id, "branch": record.branch},
+            )
+        applicable, diff, conflicts, stderr = self._check_apply(record, repo)
+        stat = repo.run("diff", "--stat", record.base_commit, record.branch, check=False).strip()
+        preview_diff, truncated = _truncate_diff(diff, _DEFAULT_MAX_DIFF_BYTES)
+        if check_only:
+            return {
+                "id": record.id,
+                "branch": record.branch,
+                "applicable": applicable,
+                "stat": stat,
+                "changed_files": record.changed_files,
+                "out_of_scope_files": record.out_of_scope_files,
+                "conflicts": conflicts,
+                "diff_preview": preview_diff,
+                "truncated": truncated,
+                "next_action": (
+                    f'可安全执行 worktree_apply(worktree_id="{record.id}")'
+                    if applicable
+                    else "先处理冲突文件后再应用"
+                ),
+            }
+        if not diff.strip():
+            record.state = "merged"
+            if cleanup:
+                self._remove_git_objects(record, keep_branch=False)
+            self._save(record)
+            return {
+                "id": record.id,
+                "branch": record.branch,
+                "applied": True,
+                "stat": "",
+                "changed_files": [],
+                "applied_checkpoint": record.applied_checkpoint,
+                "cleaned": cleanup,
+            }
+        if not applicable:
+            record.state = "conflict"
+            record.last_error = stderr or "git apply --check 失败"
+            self._save(record)
+            raise WorktreeError(
+                ERR_CONFLICT,
+                "与主工作区存在冲突，未修改主工作区",
+                next_action="用 agent_send 通知作者基于最新改动重试，或检查 worktree_diff",
+                data={"id": record.id, "conflicts": conflicts, "detail": stderr},
+            )
+        # 真正应用前自动拍 checkpoint
+        record.state = "merging"
+        self._save(record)
+        checkpoint_info: dict[str, Any] | None = None
+        try:
+            cp = create_checkpoint(repo.root, session_id, 0, f"pre-apply {record.id}")
+            if cp is not None:
+                checkpoint_info = {"ref": cp.ref, "commit": cp.commit, "label": cp.label}
+        except GitStateError:
+            checkpoint_info = None
+        try:
+            repo.run(
+                "apply",
+                "--whitespace=nowarn",
+                env={"LC_ALL": "C"},
+                input_text=diff,
+            )
+        except GitStateError as exc:
+            record.state = "conflict"
+            record.last_error = str(exc)
+            self._save(record)
+            raise WorktreeError(
+                ERR_CONFLICT,
+                f"应用 patch 失败：{exc}",
+                next_action="检查冲突文件或用 checkpoint 回退",
+                data={
+                    "id": record.id,
+                    "conflicts": _extract_conflicts(str(exc)),
+                    "checkpoint": checkpoint_info,
+                },
+            ) from exc
+        record.state = "merged"
+        record.applied_checkpoint = checkpoint_info
+        record.last_error = None
+        cleaned = False
+        if cleanup:
+            self._remove_git_objects(record, keep_branch=False)
+            cleaned = True
+        self._save(record)
+        return {
+            "id": record.id,
+            "branch": record.branch,
+            "applied": True,
+            "stat": stat,
+            "changed_files": record.changed_files,
+            "applied_checkpoint": checkpoint_info,
+            "cleaned": cleaned,
+            "next_action": None
+            if cleaned
+            else f'确认无误后可 worktree_rm(worktree_id="{record.id}", force=true) 清理',
+        }
+
+    def _remove_git_objects(self, record: WorktreeRecord, *, keep_branch: bool) -> None:
+        repo = self._find_repo_optional()
+        if repo is None:
+            return
+        wt_path = Path(record.path)
+        if wt_path.exists():
+            repo.run("worktree", "remove", "--force", str(wt_path), check=False)
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+        repo.run("worktree", "prune", check=False)
+        if not keep_branch and self._branch_exists(repo, record.branch):
+            repo.run("branch", "-D", record.branch, check=False)
+
+    def rm(self, ref: str, *, force: bool = False, keep_branch: bool = False) -> dict[str, Any]:
+        record = self.resolve(ref)
+        if record.state in ("committed", "conflict") and not force:
+            raise WorktreeError(
+                ERR_HAS_CHANGES,
+                f"worktree {record.id} 处于 {record.state} 状态且含有未合并改动，拒绝直接删除",
+                next_action="先执行 worktree_diff 或 worktree_apply；确认丢弃再传 force=true",
+                data={
+                    "id": record.id,
+                    "state": record.state,
+                    "changed_files": record.changed_files,
+                },
+            )
+        self._remove_git_objects(record, keep_branch=keep_branch)
+        record.state = "discarded"
+        record.last_error = "removed"
+        self._save(record)
+        return {
+            "id": record.id,
+            "removed": True,
+            "keep_branch": keep_branch,
+            "branch": record.branch,
+        }
+
+    def prune(self, *, dry_run: bool = False) -> dict[str, Any]:
+        """对账 ``git worktree list --porcelain`` 与 ``.xsgent/worktrees/*.json``。"""
+        repo = self._require_repo()
+        entries = list_git_worktrees(repo)
+        registered_paths: set[str] = set()
+        for entry in entries:
+            raw_path = entry.get("worktree")
+            if raw_path:
+                registered_paths.add(str(Path(raw_path).resolve()))
+        records = self._all_records()
+        actions: list[dict[str, Any]] = []
+        known_dirs: set[str] = set()
+        for rec in records:
+            wt_path = Path(rec.path).resolve()
+            known_dirs.add(str(wt_path))
+            dir_exists = wt_path.is_dir()
+            branch_exists = self._branch_exists(repo, rec.branch)
+            in_git = str(wt_path) in registered_paths
+            reason: str | None = None
+            if rec.state in ("discarded", "merged"):
+                if dir_exists or branch_exists or in_git:
+                    reason = f"clean_{rec.state}_residue"
+                else:
+                    reason = f"remove_{rec.state}_meta"
+            elif rec.state == "broken":
+                reason = "remove_broken"
+            elif not dir_exists and not branch_exists:
+                reason = "missing_dir_and_branch"
+            elif not dir_exists or not in_git:
+                reason = "broken_mark"
+            if reason is None:
+                continue
+            actions.append({"id": rec.id, "state": rec.state, "reason": reason})
+            if not dry_run:
+                if reason == "broken_mark":
+                    rec.state = "broken"
+                    rec.last_error = "工作树目录或 git 登记失联"
+                    self._save(rec)
+                else:
+                    self._remove_git_objects(rec, keep_branch=False)
+                    with contextlib.suppress(OSError):
+                        self.meta_path(rec.id).unlink(missing_ok=True)
+        # 扫描 .xsgent/worktrees/ 下无元文件的孤儿目录
+        if self.base_dir.is_dir():
+            for child in sorted(self.base_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                resolved = str(child.resolve())
+                if resolved in known_dirs:
+                    continue
+                actions.append({"id": child.name, "state": "orphan", "reason": "orphan_dir"})
+                if not dry_run:
+                    repo.run("worktree", "remove", "--force", str(child), check=False)
+                    if child.exists():
+                        shutil.rmtree(child, ignore_errors=True)
+        if not dry_run:
+            repo.run("worktree", "prune", check=False)
+        return {"dry_run": dry_run, "actions": actions, "count": len(actions)}
+
+
+# ---- 模型工具（正交小工具，参数扁平） ------------------------------------------------
+
+
+class WorktreeListArgs(BaseModel):
+    all: bool = Field(default=False, description="true 时包含已 merged/discarded 的历史记录")
+
+
+class WorktreeIdArgs(BaseModel):
+    worktree_id: str = Field(description="worktree ID、task_id、label 或 child_id（自动解析）")
+
+
+class WorktreeDiffArgs(BaseModel):
+    worktree_id: str = Field(description="worktree ID、task_id、label 或 child_id")
+    stat_only: bool = Field(default=False, description="true 时仅返回文件变更统计")
+    max_bytes: int = Field(default=_DEFAULT_MAX_DIFF_BYTES, ge=256, le=200_000)
+
+
+class WorktreeApplyArgs(BaseModel):
+    worktree_id: str = Field(description="worktree ID、task_id、label 或 child_id")
+    check_only: bool = Field(
+        default=False, description="true 时仅做冲突预检并预览 diff，不修改主工作区"
+    )
+    cleanup: bool = Field(default=False, description="true 时合并成功后自动清理目录与分支")
+
+
+class WorktreeRmArgs(BaseModel):
+    worktree_id: str = Field(description="worktree ID、task_id、label 或 child_id")
+    force: bool = Field(default=False, description="true 时允许删除仍有未合并改动的 worktree")
+    keep_branch: bool = Field(default=False, description="true 时保留 git 分支")
+
+
+def _format_worktree_list(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "没有 worktree 记录。"
+    lines: list[str] = []
+    for r in rows:
+        task = f" task={r['task_id']}" if r.get("task_id") else ""
+        ov = " [OVERLAP]" if r.get("overlaps") else ""
+        oos = f" [越界:{r['out_of_scope_count']}]" if r.get("out_of_scope_count") else ""
+        lines.append(
+            f"- {r['id']} [{r['state']}] {r['branch']}{task} "
+            f"files={r['changed_count']} +{r['lines_added']}/-{r['lines_deleted']}{oos}{ov}"
+        )
+    return "\n".join(lines)
+
+
+def register_worktree_tools(registry: ToolRegistry, *, include_mutating: bool = True) -> None:
+    """向工具注册表注册一等 worktree 正交小工具。"""
+    store = WorktreeStore(registry.root)
+
+    async def worktree_list(args: WorktreeListArgs, context: ToolContext) -> str:
+        del context
+        rows = await asyncio.to_thread(store.list, include_all=args.all)
+        return _format_worktree_list(rows)
+
+    async def worktree_status(args: WorktreeIdArgs, context: ToolContext) -> str:
+        del context
+        try:
+            data = await asyncio.to_thread(store.status, args.worktree_id)
+        except WorktreeError as exc:
+            raise ToolError(exc.to_tool_message()) from exc
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    async def worktree_diff(args: WorktreeDiffArgs, context: ToolContext) -> str:
+        del context
+        try:
+            data = await asyncio.to_thread(
+                store.diff,
+                args.worktree_id,
+                stat_only=args.stat_only,
+                max_bytes=args.max_bytes,
+            )
+        except WorktreeError as exc:
+            raise ToolError(exc.to_tool_message()) from exc
+        parts = [f"worktree {data['id']} ({data['state']}) {data['branch']}"]
+        if data["stat"]:
+            parts.append(data["stat"])
+        if data["out_of_scope_files"]:
+            parts.append(f"⚠ 越界文件：{', '.join(data['out_of_scope_files'])}")
+        if data["diff"]:
+            parts.append(data["diff"])
+        if data["truncated"]:
+            parts.append(f"[已截断] {data['next_action']}")
+        return "\n\n".join(parts)
+
+    async def worktree_apply(args: WorktreeApplyArgs, context: ToolContext) -> str:
+        if context.effective_policy.mode is SandboxMode.READ_ONLY and not args.check_only:
+            raise ToolError("只读模式不能应用 worktree 改动，可先使用 check_only=true")
+        try:
+            data = await asyncio.to_thread(
+                store.apply,
+                args.worktree_id,
+                check_only=args.check_only,
+                cleanup=args.cleanup,
+            )
+        except WorktreeError as exc:
+            raise ToolError(exc.to_tool_message()) from exc
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    async def worktree_rm(args: WorktreeRmArgs, context: ToolContext) -> str:
+        if context.effective_policy.mode is SandboxMode.READ_ONLY:
+            raise ToolError("只读模式不能删除 worktree")
+        try:
+            data = await asyncio.to_thread(
+                store.rm,
+                args.worktree_id,
+                force=args.force,
+                keep_branch=args.keep_branch,
+            )
+        except WorktreeError as exc:
+            raise ToolError(exc.to_tool_message()) from exc
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    registry.register(
+        Tool(
+            "worktree_list",
+            "列出 xsgent 管理的 git worktree（含状态、任务绑定、改动文件数、重叠标记）。只读。",
+            WorktreeListArgs,
+            worktree_list,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            "worktree_status",
+            "查看单个 worktree 详情：改动文件、越界文件、与主工作区/兄弟树的重叠及可合并性。只读。",
+            WorktreeIdArgs,
+            worktree_status,
+            read_only=True,
+        )
+    )
+    registry.register(
+        Tool(
+            "worktree_diff",
+            "查看 worktree 相对 base_commit 的统计和受限截断 diff。只读。",
+            WorktreeDiffArgs,
+            worktree_diff,
+            read_only=True,
+        )
+    )
+    if include_mutating:
+        registry.register(
+            Tool(
+                "worktree_apply",
+                "预检并把已提交的 worktree 改动应用回主工作区"
+                "（自动拍 checkpoint；check_only=true 仅预检）。",
+                WorktreeApplyArgs,
+                worktree_apply,
+            )
+        )
+        registry.register(
+            Tool(
+                "worktree_rm",
+                "删除指定的 worktree（有未合并改动默认拒绝，防止误删）。",
+                WorktreeRmArgs,
+                worktree_rm,
+            )
+        )
+
+
+def worktree_tool_schemas(*, include_mutating: bool = True) -> list[dict[str, Any]]:
+    """返回 worktree_* 工具的 schema（用于测试或按需拼装）。"""
+    defs: list[tuple[str, str, type[BaseModel]]] = [
+        (
+            "worktree_list",
+            "列出 xsgent 管理的 git worktree（含状态、任务绑定、改动文件数、重叠标记）。只读。",
+            WorktreeListArgs,
+        ),
+        (
+            "worktree_status",
+            "查看单个 worktree 详情：改动文件、越界文件、与主工作区/兄弟树的重叠及可合并性。只读。",
+            WorktreeIdArgs,
+        ),
+        (
+            "worktree_diff",
+            "查看 worktree 相对 base_commit 的统计和受限截断 diff。只读。",
+            WorktreeDiffArgs,
+        ),
+    ]
+    if include_mutating:
+        defs.extend(
+            [
+                (
+                    "worktree_apply",
+                    "预检并把已提交的 worktree 改动应用回主工作区"
+                    "（自动拍 checkpoint；check_only=true 仅预检）。",
+                    WorktreeApplyArgs,
+                ),
+                (
+                    "worktree_rm",
+                    "删除指定的 worktree（有未合并改动默认拒绝，防止误删）。",
+                    WorktreeRmArgs,
+                ),
+            ]
+        )
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": model.model_json_schema(),
+            },
+        }
+        for name, desc, model in defs
+    ]

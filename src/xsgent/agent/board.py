@@ -49,6 +49,8 @@ class BoardTask:
     blocked_by: list[str] = field(default_factory=list)
     write_scopes: list[str] = field(default_factory=list)
     role: str | None = None  # 期望由哪类专家领取（提示，不强制）
+    isolation: Literal["none", "worktree"] | None = None  # 任务级工作树隔离偏好
+    worktree_id: str | None = None  # 绑定的唯一 worktree ID（退回重做时复用）
     result: str = ""
     feedback: str = ""  # 验收退回意见
     created_by: str = "coordinator"
@@ -58,7 +60,8 @@ class BoardTask:
         owner = f" @{self.owner}" if self.owner else ""
         blocked = f" ⟂{','.join(self.blocked_by)}" if self.blocked_by else ""
         role = f" [{self.role}]" if self.role else ""
-        return f"{self.id} {self.status}{owner}{role}{blocked} r{self.revision}: {self.subject}"
+        wt = f" wt:{self.worktree_id}" if self.worktree_id else ""
+        return f"{self.id} {self.status}{owner}{role}{blocked}{wt} r{self.revision}: {self.subject}"
 
 
 @dataclass
@@ -182,6 +185,10 @@ class TaskBoard:
             overlap = self.scope_overlaps(task)
             if overlap:
                 parts.append(f"⚠ 与进行中的任务写入范围重叠：{', '.join(overlap)}")
+        if task.worktree_id:
+            parts.append(f"worktree_id：{task.worktree_id}")
+        elif task.isolation:
+            parts.append(f"隔离偏好：{task.isolation}")
         parts.append(f"attempt：{task.attempt}")
         if task.feedback:
             parts.append(f"验收退回意见：{task.feedback}")
@@ -215,6 +222,7 @@ class TaskBoard:
         blocked_by: list[str] | None = None,
         write_scopes: list[str] | None = None,
         role: str | None = None,
+        isolation: Literal["none", "worktree"] | None = None,
         actor: str = "coordinator",
     ) -> BoardTask:
         subject = subject.strip()
@@ -234,10 +242,21 @@ class TaskBoard:
                 blocked_by=deps,
                 write_scopes=[scope.strip().lstrip("./") for scope in write_scopes or []],
                 role=role or None,
+                isolation=isolation,
                 created_by=actor,
             )
             self.tasks[task.id] = task  # 新任务只能依赖已有任务，天然无环
             self._save(task, "create", actor)
+        await self._notify()
+        return task
+
+    async def set_worktree(self, task_id: str, worktree_id: str, actor: str = "host") -> BoardTask:
+        """把工作树 ID 绑定到任务（退回重做或失败重领时复用）。"""
+        async with self._lock:
+            task = self._get(task_id)
+            task.worktree_id = worktree_id
+            task.revision += 1
+            self._save(task, "bind_worktree", actor)
         await self._notify()
         return task
 

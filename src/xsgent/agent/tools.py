@@ -193,6 +193,10 @@ class RunCommandArgs(BaseModel):
             "之后用 command_output 读输出、command_kill 结束"
         ),
     )
+    description: str | None = Field(
+        default=None,
+        description="可选：简短任务描述（如“开发服务器”“全量单测”），后台任务列表优先显示它。",
+    )
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
         description=(
@@ -297,12 +301,15 @@ class ToolContext:
 
         allowed = [self.root]
         policy = self.effective_policy
-        if for_write and policy.mode is SandboxMode.WORKSPACE_WRITE:
-            try:
-                extra = validated_additional_writable_roots(policy)
-            except SandboxUnavailable as exc:
-                raise ToolError(str(exc)) from exc
-            allowed.extend(root.resolve() for root in extra)
+        if for_write:
+            if policy.mode is SandboxMode.WORKSPACE_WRITE:
+                try:
+                    extra = validated_additional_writable_roots(policy)
+                except SandboxUnavailable as exc:
+                    raise ToolError(str(exc)) from exc
+                allowed.extend(root.resolve() for root in extra)
+        elif policy.additional_writable_roots:
+            allowed.extend(root.resolve() for root in policy.additional_writable_roots)
         if not any(resolved.is_relative_to(root) for root in allowed):
             raise ToolError(f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件")
         return resolved
@@ -718,13 +725,19 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         from xsgent.agent.background import JOBS
 
         try:
-            job = await JOBS.start(args.command, proc, on_exit=context.on_bg_job_exit)
+            job = await JOBS.start(
+                args.command,
+                proc,
+                description=(args.description or "").strip(),
+                on_exit=context.on_bg_job_exit,
+            )
         except RuntimeError as exc:
             raise ToolError(str(exc)) from exc
         if cmd is not None:
             cmd.job_id = job.id
+        shown = f"{job.description}（{args.command}）" if job.description else args.command
         return (
-            f"已在后台启动 {job.id}（pid {proc.pid}）：{args.command}\n"
+            f"已在后台启动 {job.id}（pid {proc.pid}）：{shown}\n"
             f'用 command_output(job_id="{job.id}", wait_seconds=10) 查看输出，'
             f'command_kill(job_id="{job.id}") 结束。'
         )
@@ -828,11 +841,26 @@ class ToolRegistry:
         *,
         confine_to_root: bool = True,
         provider: SandboxProvider | None = None,
+        additional_roots: tuple[Path, ...] = (),
     ) -> None:
         # 固定工作目录和路径限制开关；逐调用策略在执行时传入
         self.root = root.resolve()
+        self.additional_roots = tuple(r.resolve() for r in additional_roots)
         self.files = FileStateTracker()  # 读写状态跟踪（同一注册表内共享）
-        self.context = ToolContext(root=self.root, confine=confine_to_root, files=self.files)
+        self.context = ToolContext(
+            root=self.root,
+            confine=confine_to_root,
+            policy=SandboxExecutionPolicy(
+                mode=(
+                    SandboxMode.WORKSPACE_WRITE
+                    if confine_to_root
+                    else SandboxMode.DANGER_FULL_ACCESS
+                ),
+                workspace_root=self.root,
+                additional_writable_roots=self.additional_roots,
+            ),
+            files=self.files,
+        )
         self.provider = provider
         self._confine_to_root = confine_to_root
         self._tools: dict[str, Tool] = {}  # 工具名 → 工具对象
@@ -862,7 +890,10 @@ class ToolRegistry:
         """
         new_root = (root or self.root).resolve()
         clone = ToolRegistry(
-            new_root, confine_to_root=self._confine_to_root, provider=self.provider
+            new_root,
+            confine_to_root=self._confine_to_root,
+            provider=self.provider,
+            additional_roots=self.additional_roots,
         )
         if new_root == self.root:
             clone.files = self.files
@@ -920,6 +951,7 @@ class ToolRegistry:
                 else SandboxMode.DANGER_FULL_ACCESS
             ),
             workspace_root=self.root,
+            additional_writable_roots=self.additional_roots,
         )
 
     async def execute(
@@ -1030,12 +1062,18 @@ def build_default_registry(
     confine_to_root: bool = True,
     provider: SandboxProvider | None = None,
     web_search: WebSearchConfig | None = None,
+    additional_roots: tuple[Path, ...] = (),
 ) -> ToolRegistry:
     """创建带内置工具（读/写/编辑/命令/搜索）的注册表。
 
     confine_to_root=False 时允许访问工作目录外。
     """
-    registry = ToolRegistry(root, confine_to_root=confine_to_root, provider=provider)
+    registry = ToolRegistry(
+        root,
+        confine_to_root=confine_to_root,
+        provider=provider,
+        additional_roots=additional_roots,
+    )
 
     registry.register(
         Tool(

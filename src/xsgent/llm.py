@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio  # 断流重试前的退避等待
 import logging
+import re
 from collections.abc import AsyncIterator  # 异步迭代器类型，表示可用 async for 遍历
 from dataclasses import dataclass, field  # 定义数据结构的小工具
 from typing import TYPE_CHECKING, Any, cast
@@ -202,6 +203,76 @@ class TurnComplete:
 StreamEvent = TextDelta | ReasoningDelta | ToolCallDelta | TurnComplete
 
 
+_OUTPUT_LIMIT_HINT = re.compile(
+    r"max[_\s-](?:output[_\s-])?(?:completion[_\s-])?tokens",
+    re.IGNORECASE,
+)
+_OUTPUT_LIMIT_NUMBER = re.compile(
+    r"(?:<=|at most|maximum(?: of)?|limit(?: of| is)?|exceeds?|up to|"
+    r"less than or equal to)\s*(\d{3,6})",
+    re.IGNORECASE,
+)
+
+
+def _suggest_lower_output_tokens(message: str, current: int | None) -> int | None:
+    """当服务端报错提示 max_tokens/max_output_tokens 超出模型上限时，计算可重试的更小上限。"""
+    if not _OUTPUT_LIMIT_HINT.search(message):
+        return None
+    match = _OUTPUT_LIMIT_NUMBER.search(message)
+    if match:
+        limit = int(match.group(1))
+        if limit >= 256 and (current is None or limit < current):
+            return limit
+    if current is not None and current > 1024:
+        return max(1024, current // 2)
+    return None
+
+
+def _preprocess_message_images(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """仅在消息含 data URI 图片时做长截图/超大图片预处理；纯文本对话零拷贝。"""
+    has_image = any(
+        isinstance(msg.get("content"), list)
+        and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for part in msg["content"]  # type: ignore[union-attr]
+        )
+        for msg in messages
+    )
+    if not has_image:
+        return messages
+    from xsgent.protocols._convert import normalize_image_data_uri
+
+    result: list[ChatCompletionMessageParam] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            result.append(msg)
+            continue
+        new_parts: list[Any] = []
+        changed = False
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else None
+                if isinstance(url, str) and url.startswith("data:"):
+                    fixed = normalize_image_data_uri(url)
+                    if fixed != url:
+                        changed = True
+                        new_image = {**image, "url": fixed} if isinstance(image, dict) else fixed
+                        new_parts.append({**part, "image_url": new_image})
+                        continue
+            new_parts.append(part)
+        if changed:
+            copied = cast(dict[str, Any], dict(msg))
+            copied["content"] = new_parts
+            result.append(cast("ChatCompletionMessageParam", copied))
+        else:
+            result.append(msg)
+    return result
+
+
 class _StreamInterrupted(Exception):
     """流读到一半出错：带上转换好的 LLMError 和原始 SDK 异常，供重试判断。"""
 
@@ -336,13 +407,26 @@ class LLM:
         client = self._api()
         create_kwargs: dict[str, Any] = {
             "model": self._route.model,
-            "messages": messages,
+            "messages": _preprocess_message_images(messages),
             "stream": True,  # 流式模式：结果分多次返回
             "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
         }
         effort = self._settings.reasoning_effort
         if effort is not None:  # 只在用户选了档位时才发：不认识这个参数的网关会报错
-            create_kwargs["reasoning_effort"] = {"off": "none", "max": "xhigh"}.get(effort, effort)
+            if effort == "off":
+                off_override = (
+                    self._route.provider.reasoning_off_value
+                    if self._route.provider.reasoning_off_value is not None
+                    else self._settings.reasoning_off_value
+                )
+                if off_override is not None:
+                    cleaned = off_override.strip()
+                    if cleaned and cleaned.lower() != "omit":
+                        create_kwargs["reasoning_effort"] = cleaned
+                else:
+                    create_kwargs["reasoning_effort"] = "none"
+            else:
+                create_kwargs["reasoning_effort"] = {"max": "xhigh"}.get(effort, effort)
         if tools:  # 有工具时把工具描述一起发给模型（不传空列表，有些接口不接受）
             create_kwargs["tools"] = tools
         if response_format is not None:
@@ -427,30 +511,50 @@ class LLM:
         from xsgent import protocols
 
         provider, settings = self._route.provider, self._settings
-        endpoint = protocols.Endpoint(
-            api=provider.api,
-            base_url=provider.base_url,
-            api_key=self._api_key(),
-            model=self._route.model,
-            proxy=settings.proxy,
-            timeout=float(settings.llm_timeout_seconds),
-            max_retries=settings.llm_max_retries,
-            max_output_tokens=provider.max_output_tokens,
-            reasoning_effort=settings.reasoning_effort,
+        off_value = (
+            provider.reasoning_off_value
+            if provider.reasoning_off_value is not None
+            else settings.reasoning_off_value
         )
-        try:
-            async for event in protocols.stream_turn(
-                endpoint,
-                cast("list[dict[str, Any]]", messages),
-                cast("list[dict[str, Any]] | None", tools),
-                response_format=response_format,
-                state=self._protocol_state,
-            ):
-                yield event
-        except protocols.ProtocolStreamError as exc:  # 读流途中出错：交给 stream_turn 决定是否重试
-            raise _StreamInterrupted(LLMError(str(exc)), exc) from exc
-        except protocols.ProtocolError as exc:  # 请求阶段失败（适配器已按次数重试过）
-            raise LLMError(str(exc)) from exc
+        max_output_tokens = provider.max_output_tokens
+        for attempt in range(2):
+            endpoint = protocols.Endpoint(
+                api=provider.api,
+                base_url=provider.base_url,
+                api_key=self._api_key(),
+                model=self._route.model,
+                proxy=settings.proxy,
+                timeout=float(settings.llm_timeout_seconds),
+                max_retries=settings.llm_max_retries,
+                max_output_tokens=max_output_tokens,
+                reasoning_effort=settings.reasoning_effort,
+                reasoning_off_value=off_value,
+            )
+            try:
+                async for event in protocols.stream_turn(
+                    endpoint,
+                    cast("list[dict[str, Any]]", messages),
+                    cast("list[dict[str, Any]] | None", tools),
+                    response_format=response_format,
+                    state=self._protocol_state,
+                ):
+                    yield event
+                return
+            except protocols.ProtocolStreamError as exc:  # 读流途中出错：交给外层决定是否重试
+                raise _StreamInterrupted(LLMError(str(exc)), exc) from exc
+            except protocols.ProtocolError as exc:  # 请求阶段失败（适配器已按次数重试过）
+                if attempt == 0:
+                    lower = _suggest_lower_output_tokens(str(exc), max_output_tokens)
+                    if lower is not None:
+                        _log.warning(
+                            "输出上限被拒，调低 max_output_tokens (%s -> %d) 后重试：%s",
+                            max_output_tokens,
+                            lower,
+                            exc,
+                        )
+                        max_output_tokens = lower
+                        continue
+                raise LLMError(str(exc)) from exc
 
     async def aclose(self) -> None:
         """关闭自己创建的 HTTP 客户端，释放连接。"""

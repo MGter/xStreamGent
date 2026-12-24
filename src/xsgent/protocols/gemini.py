@@ -71,7 +71,9 @@ def _is_gemini_3_or_later(model: str) -> bool:
     return match is not None and int(match.group(1)) >= 3
 
 
-def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
+def _thinking_config(
+    model: str, effort: str | None, off_value: str | None = None
+) -> dict[str, Any] | None:
     """思考强度 → generationConfig.thinkingConfig；没有配置强度时返回 None（什么都不发）。
 
     Gemini 3 起用档位（thinkingLevel），之前的模型用预算（thinkingBudget）；两者不能同时发。
@@ -79,6 +81,13 @@ def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
     """
     if effort is None:
         return None
+    if effort == "off" and off_value is not None:
+        override = off_value.strip()
+        if not override or override.lower() == "omit":
+            return None
+        if override.isdigit():
+            return {"thinkingBudget": int(override)}
+        return {"thinkingLevel": override}
     name = model.lower()
     if _is_gemini_3_or_later(name):
         if effort == "off":
@@ -218,7 +227,11 @@ def build_body(
         schema = spec.get("schema") if isinstance(spec, Mapping) else None
         if isinstance(schema, Mapping):
             config["responseJsonSchema"] = dict(schema)
-    thinking = _thinking_config(endpoint.model, reasoning_effort(endpoint))
+    thinking = _thinking_config(
+        endpoint.model,
+        reasoning_effort(endpoint),
+        off_value=endpoint.reasoning_off_value,
+    )
     if thinking is not None:
         config["thinkingConfig"] = thinking
     if config:

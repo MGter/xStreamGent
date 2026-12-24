@@ -269,11 +269,17 @@ export class ChatPane {
     this.statusGlyphKey = "";
     this.statusRowReady = false;
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
+    this.queueBar = h("div.queue-bar", { hidden: true, ariaLabel: "排队消息" });
     this.stagedArea = h("div.staged-area", { hidden: true, ariaLabel: "暂存区" });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
     this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
     this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
     this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
+    this.ctxMeter = h("button.ctx-meter", {
+      type: "button",
+      title: "当前上下文窗口占用，点击打开统计详情",
+      onclick: () => this.hooks.openMetrics?.(),
+    });
     this.metrics = h("button.composer-metrics", {
       type: "button",
       title: "打开统计可视化面板",
@@ -286,9 +292,9 @@ export class ChatPane {
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } },
       h("div.composer-box", {}, this.prompt, h("div.composer-bar", {},
         iconButton("slash", "命令", () => this.toggleCommands()), this.model, this.effort, this.permission,
-        h("span.spacer"), this.metrics, this.stage, this.inject, this.stop, this.send)));
+        h("span.spacer"), this.ctxMeter, this.metrics, this.stage, this.inject, this.stop, this.send)));
     const body = h("div.transcript-wrap", {}, this.transcript, this.jump);
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, this.stagedArea, form);
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, form);
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
     // 点菜单（含滚动条）和“/”按钮不抢走输入框的焦点
@@ -617,12 +623,64 @@ export class ChatPane {
     this.permission.className = `chip perm ${permission.level}`;
     this.permission.title = `读写权限（${keyLabel(state.keys.permission)} 快速切换）`;
     this.permission.replaceChildren(icon("shield"), h("span", {}, permission.label), icon("chevron"));
+    this.drawContext();
     this.drawMetrics();
+    this.drawQueue();
     this.drawStaged();
     this.drawSend();
     this.suggestions.hidden = !suggesting && !items.length;
     this.suggestions.replaceChildren(...(suggesting ? [h("span.dim", {}, "✦ 正在生成下一问建议…")]
       : items.map((text) => h("button", { type: "button", onclick: () => this.suggest(text, items) }, text))));
+  }
+
+  /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击打开统计面板。 */
+  drawContext() {
+    if (!this.ctxMeter || !this.meta?.context) return;
+    const ctx = this.meta.context;
+    const max = Number(ctx.max) || 0;
+    const used = Math.max(0, Number(ctx.used) || 0);
+    const ratio = max > 0 ? Math.min(1, used / max) : 0;
+    const pct = Math.round(ratio * 100);
+    const cls = ratio >= 0.85 ? "bad" : ratio >= 0.65 ? "warn" : "good";
+    this.ctxMeter.hidden = max <= 0;
+    this.ctxMeter.className = `ctx-meter ${cls}`;
+    const prefix = ctx.estimated ? "≈" : "";
+    this.ctxMeter.title = `上下文窗口：${prefix}${used.toLocaleString()} / ${max.toLocaleString()} tokens（${pct}%）${ctx.estimated ? " · 本地估算" : " · 服务端实测"}，点击查看详情`;
+    const fill = h("span.ctx-fill");
+    fill.style.width = `${pct}%`;
+    this.ctxMeter.replaceChildren(
+      h("span.ctx-track", {}, fill),
+      h("span.ctx-text", {}, `${ctx.label} (${pct}%)`),
+    );
+  }
+
+  /** 队列暂停栏：停止回合后保留排队消息，提供一键恢复发送或清空。 */
+  drawQueue() {
+    if (!this.queueBar) return;
+    const items = this.meta?.queuedItems ?? [];
+    const paused = Boolean(this.meta?.queuePaused);
+    if (!items.length || !paused) {
+      this.queueBar.hidden = true;
+      this.queueBar.replaceChildren();
+      return;
+    }
+    const preview = items[0].length > 60 ? `${items[0].slice(0, 60)}…` : items[0];
+    this.queueBar.hidden = false;
+    this.queueBar.replaceChildren(
+      h("span.queue-label", {}, `已暂停 · 排队 ${items.length} 条`),
+      h("span.dim.queue-preview", { title: items.join("\n") }, preview),
+      h("span.spacer"),
+      h("button.staged-link", { type: "button", onclick: () => this.resumeQueue() }, "恢复发送"),
+      h("button.staged-link", { type: "button", onclick: () => this.clearQueue() }, "清空"),
+    );
+  }
+
+  resumeQueue() {
+    return attempt(this.call("queue.resume"));
+  }
+
+  clearQueue() {
+    return attempt(this.call("queue.clear"));
   }
 
   /** 输入区右下角的轻量统计胶囊（速率、缓存命中、用量），点击打开右侧统计面板。 */
@@ -726,7 +784,10 @@ export class ChatPane {
       : running
         ? "继续输入：Enter 放入暂存区 · Ctrl+Enter 直接插入当前回合"
         : "描述任务，或输入 / 使用命令";
-    this.send.disabled = archived || empty;
+    const canResumeQueue = !running && empty && Boolean(this.meta?.queuePaused) && Boolean(this.meta?.queuedItems?.length);
+    this.send.disabled = archived || (empty && !canResumeQueue);
+    this.send.title = canResumeQueue ? "恢复发送队列中的消息（Enter）" : "发送（Enter）";
+    this.send.ariaLabel = canResumeQueue ? "恢复发送队列" : "发送";
     this.stage.disabled = archived || empty;
     this.inject.disabled = archived || empty;
   }
@@ -865,6 +926,10 @@ export class ChatPane {
   async submit(mode = "stage") {
     if (this.meta?.archived) return toast("会话已归档，请先恢复再运行");
     const text = this.prompt.value.trim();
+    if (!text && !this.meta?.running && this.meta?.queuePaused && this.meta?.queuedItems?.length) {
+      await this.resumeQueue();
+      return;
+    }
     if (!text || !this.session || this.sending) return; // 上一条还没发完：连按回车不重复发送
     const session = this.session;
     const running = Boolean(this.meta?.running);

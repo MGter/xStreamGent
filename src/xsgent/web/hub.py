@@ -179,6 +179,7 @@ class View:
     renderer: WebRenderer
     task: asyncio.Task[None] | None = None
     queue: deque[str] = field(default_factory=deque)
+    queue_paused: bool = False
     staged: list[StagedMessage] = field(default_factory=list)
     staged_seq: int = 0
     interjections: deque[str] = field(default_factory=deque)
@@ -459,6 +460,7 @@ class Hub:
             confine_to_root=confines_to_workspace(session.permission),
             provider=self._provider_for(view.root),
             web_search=self.settings.web_search,
+            additional_roots=self.settings.additional_dirs,
         )
         notes, can_delegate = _preview_notes(
             self.settings, session, view.root, registry, self._extensions
@@ -504,6 +506,25 @@ class Hub:
         model_name = session.model or self.settings.model
         effort_value = effective_effort(self.settings, session)
         effort_key = effort_value or "auto"
+        budget, _ = model_catalog.effective_context_budget(self.settings, model_name)
+        last_main_prompt = next(
+            (
+                s.prompt_tokens
+                for s in reversed(history)
+                if s.prompt_tokens > 0
+                and getattr(s, "purpose", "") not in ("title", "suggest", "compaction")
+            ),
+            0,
+        )
+        if last_main_prompt > 0:
+            ctx_used = last_main_prompt
+            ctx_estimated = False
+        else:
+            from xsgent.agent.context import estimate_messages_tokens
+
+            ctx_used = estimate_messages_tokens(session.messages) if session.messages else 0
+            ctx_estimated = True
+        ctx_ratio = round(ctx_used / budget, 4) if budget > 0 else 0.0
         return {
             "id": session.id,
             "archived": session.archived,
@@ -520,6 +541,13 @@ class Hub:
                 "level": level,
             },
             "usage": format_count(session.usage.total_tokens),
+            "context": {
+                "used": ctx_used,
+                "max": budget,
+                "ratio": ctx_ratio,
+                "estimated": ctx_estimated,
+                "label": f"{format_count(ctx_used)}/{format_count(budget)}",
+            },
             "metrics": {
                 "tokens": session.usage.total_tokens,
                 "cacheRate": round(cache_rate, 4)
@@ -547,6 +575,8 @@ class Hub:
             "running": view.running,
             "state": view.state,
             "queued": len(view.queue),
+            "queuedItems": list(view.queue),
+            "queuePaused": view.queue_paused,
             "staged": [item.payload() for item in view.staged],
             "suggestions": view.suggestions,
             "suggesting": view.suggest_task is not None,
@@ -824,9 +854,7 @@ class Hub:
                 number = int(argument)
             texts = commands._assistant_texts(view.session)  # pyright: ignore[reportPrivateUsage]
             if number > len(texts):
-                view.renderer.warning(
-                    f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。"
-                )
+                view.renderer.warning(f"没有第 {number} 条助手回答（当前会话共 {len(texts)} 条）。")
                 return {}
             chosen = texts[number - 1]
             view.renderer.info(f"已复制最近第 {number} 条助手回答（{len(chosen)} 字符）。")
@@ -965,7 +993,7 @@ class Hub:
             view.unread = True
             title = view.session.title or view.session.id[-8:]
             self._toast(f"会话「{title}」{'出错' if view.state == 'failed' else '已完成'}")
-        if view.queue and view.state != "cancelled":
+        if view.queue and view.state != "cancelled" and not view.queue_paused:
             self._start_input(view, view.queue.popleft())
         elif view.asked and view.state == "done" and self.settings.suggest_next:
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
@@ -1018,6 +1046,7 @@ class Hub:
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider_for(view.root),
                 web_search=self.settings.web_search,
+                additional_roots=self.settings.additional_dirs,
             )
             turn_kwargs = _swarm_kwargs(swarm_workers)
             if read_only_turn:
@@ -1101,12 +1130,40 @@ class Hub:
         view = self._view(args)
         if view.task is None:
             return
-        dropped = len(view.queue)
-        view.queue.clear()
-        view.interjections.clear()
+        # 中断时保留排队/未送达的插话消息，置为暂停态，便于用户通过发送按钮恢复
+        if view.interjections:
+            view.queue.extendleft(reversed(view.interjections))
+            view.interjections.clear()
+        kept = len(view.queue)
+        if kept:
+            view.queue_paused = True
         view.task.cancel()
-        if dropped:
-            self._toast(f"已中断，并丢弃 {dropped} 条排队输入")
+        if kept:
+            self._toast(f"已中断，保留 {kept} 条排队消息（点击发送按钮可恢复）")
+
+    async def op_queue__resume(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """恢复发送因中断而暂停的排队消息。"""
+        del client
+        view = self._view(args)
+        if view.session.archived:
+            raise HubError("会话已归档，请先恢复再运行")
+        if not view.queue:
+            view.queue_paused = False
+            self._changed(view)
+            return {"resumed": False}
+        view.queue_paused = False
+        if not view.running:
+            self._start_input(view, view.queue.popleft())
+        self._changed(view)
+        return {"resumed": True}
+
+    async def op_queue__clear(self, client: Client, args: dict[str, Any]) -> None:
+        """清空暂停或等待中的排队消息。"""
+        del client
+        view = self._view(args)
+        view.queue.clear()
+        view.queue_paused = False
+        self._changed(view)
 
     async def op_permission__cycle(self, client: Client, args: dict[str, Any]) -> None:
         """与 Shift+Tab 相同：只在两档安全预设之间切换，不会切入 danger-full-access。"""
@@ -1232,6 +1289,9 @@ class Hub:
                 if row.get("status") == "running" and isinstance(started_mono, (int, float))
                 else None
             )
+            raw_wt = row.get("worktree")
+            wt_info = raw_wt if isinstance(raw_wt, dict) else {}
+            wt_id = str(row.get("worktree_id") or wt_info.get("id") or "")
             rows.append(
                 {
                     "id": child_id,
@@ -1241,6 +1301,9 @@ class Hub:
                     "description": str(row.get("description", "")),
                     "model": str(row.get("model") or ""),
                     "effort": str(row.get("reasoning_effort") or ""),
+                    "worktree_id": wt_id,
+                    "worktree_state": str(row.get("worktree_state") or ""),
+                    "task_id": str(row.get("task_id") or ""),
                     "elapsed": elapsed,
                     "tokens": usage.get("total_tokens", 0) if isinstance(usage, dict) else 0,
                     "error": str(row.get("error") or ""),
@@ -1317,6 +1380,53 @@ class Hub:
             f"{len(child.messages)} 条消息 · {usage} tokens",
             "items": [item.payload() for item in items],
         }
+
+    async def op_worktree(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """一等 worktree 控制面：list / status / diff / apply / rm / prune。"""
+        del client
+        from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+        view = self._view(args)
+        action = _text(args, "action") or "list"
+        store = WorktreeStore(view.root)
+        try:
+            if action == "list":
+                data: Any = await asyncio.to_thread(
+                    store.list, include_all=bool(args.get("all", False))
+                )
+            elif action == "status":
+                data = await asyncio.to_thread(store.status, _text(args, "worktree_id"))
+            elif action == "diff":
+                data = await asyncio.to_thread(
+                    store.diff,
+                    _text(args, "worktree_id"),
+                    stat_only=bool(args.get("stat_only", False)),
+                    max_bytes=int(args.get("max_bytes", 12000)),
+                )
+            elif action == "apply":
+                data = await asyncio.to_thread(
+                    store.apply,
+                    _text(args, "worktree_id"),
+                    check_only=bool(args.get("check_only", False)),
+                    cleanup=bool(args.get("cleanup", False)),
+                    session_id=view.session.id,
+                )
+            elif action == "rm":
+                data = await asyncio.to_thread(
+                    store.rm,
+                    _text(args, "worktree_id"),
+                    force=bool(args.get("force", False)),
+                    keep_branch=bool(args.get("keep_branch", False)),
+                )
+            elif action == "prune":
+                data = await asyncio.to_thread(
+                    store.prune, dry_run=bool(args.get("dry_run", False))
+                )
+            else:
+                raise HubError(f"不支持的 worktree 操作：{action}")
+        except WorktreeError as exc:
+            raise HubError(exc.to_tool_message()) from exc
+        return {"ok": True, "action": action, "data": data}
 
     # ---- 文件与 Git -----------------------------------------------------------------
 
@@ -1517,6 +1627,17 @@ class Hub:
             "baseUrl": current.base_url,
             "proxy": current.proxy or "",
             "judgeModel": current.judge_model or "",
+            "auxModels": {
+                "title": current.aux_models.title or "",
+                "suggest": current.aux_models.suggest or "",
+                "compaction": current.aux_models.compaction or "",
+                "judge": current.aux_models.judge or current.judge_model or "",
+                "instructions_clean": (
+                    current.aux_models.instructions_clean or current.instructions_clean_model or ""
+                ),
+            },
+            "additionalDirs": "\n".join(str(p) for p in current.additional_dirs),
+            "reasoningOffValue": current.reasoning_off_value or "",
             # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
             "api": current.api,
             "apiKinds": provider_service.api_kinds(),
@@ -1642,6 +1763,45 @@ class Hub:
             choices["api"] = args["api"]
         if "reasoningEffort" in args:
             choices["reasoning_effort"] = normalize_reasoning_effort(args["reasoningEffort"])
+        if "reasoningOffValue" in args:
+            raw_off = args.get("reasoningOffValue")
+            choices["reasoning_off_value"] = (
+                raw_off.strip() if isinstance(raw_off, str) and raw_off.strip() else None
+            )
+        if "auxModels" in args and isinstance(args["auxModels"], dict):
+            from xsgent.config import AuxModelsConfig, normalize_model_name
+
+            raw_aux = args["auxModels"]
+            aux_updates: dict[str, str | None] = {}
+            for key in ("title", "suggest", "compaction", "judge", "instructions_clean"):
+                if key in raw_aux:
+                    val = str(raw_aux[key] or "").strip()
+                    aux_updates[key] = (
+                        normalize_model_name(val, f"aux_models.{key}") if val else None
+                    )
+            if aux_updates:
+                merged_aux = self.settings.aux_models.model_copy(update=aux_updates)
+                if not isinstance(merged_aux, AuxModelsConfig):
+                    merged_aux = AuxModelsConfig(**aux_updates)
+                choices["aux_models"] = merged_aux
+                if "judge" in aux_updates:
+                    choices["judge_model"] = aux_updates["judge"]
+                if "instructions_clean" in aux_updates:
+                    choices["instructions_clean_model"] = aux_updates["instructions_clean"]
+        if "additionalDirs" in args:
+            raw_dirs = args["additionalDirs"]
+            if isinstance(raw_dirs, str):
+                lines = [part.strip() for part in raw_dirs.splitlines() if part.strip()]
+            elif isinstance(raw_dirs, list):
+                lines = [str(part).strip() for part in raw_dirs if str(part).strip()]
+            else:
+                raise HubError("额外工作区目录必须是字符串列表或换行分隔文本")
+            parsed_dirs: list[Path] = []
+            for item in lines:
+                path = Path(os.path.abspath(os.path.expanduser(item)))
+                if path not in parsed_dirs:
+                    parsed_dirs.append(path)
+            choices["additional_dirs"] = tuple(parsed_dirs)
         managed = (
             provider_service.parse_providers(args["providers"], self.settings.providers)
             if "providers" in args
@@ -2029,9 +2189,7 @@ class Hub:
         self._broadcast_schedules()
         return self._schedule_rows()
 
-    async def op_schedules__run(
-        self, client: Client, args: dict[str, Any]
-    ) -> dict[str, object]:
+    async def op_schedules__run(self, client: Client, args: dict[str, Any]) -> dict[str, object]:
         del client
         task_id = _text(args, "id")
         self._find_schedule(task_id)

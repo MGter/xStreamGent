@@ -58,13 +58,31 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
     is_wider_mode,
 )
 from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
+from xsgent.agent.runtime import (
+    AgentControlError,
+    AgentSnapshot,
+    SubagentRuntime,
+)
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
 from xsgent.agent.stats import prompt_sections, stats_for  # /stats 效率统计
 from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
 from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
+    AGENT_CONTROL_TOOLS,
+    AGENT_LIST_TOOL,
+    AGENT_LOGS_TOOL,
+    AGENT_SEND_TOOL,
+    AGENT_STATUS_TOOL,
+    AGENT_STOP_TOOL,
+    AGENT_WAIT_TOOL,
     SUBAGENT_SYSTEM_NOTE,
     SUBAGENT_TOOL_NAME,
+    AgentIdArgs,
+    AgentListArgs,
+    AgentLogsArgs,
+    AgentSendArgs,
+    AgentStopArgs,
+    AgentWaitArgs,
     SubagentArgs,
     SubagentManager,
     delegation_schemas,
@@ -92,6 +110,18 @@ from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参�
     ToolError,
     ToolRegistry,
     truncate_output,
+)
+from xsgent.agent.worktrees import (
+    WorktreeApplyArgs,
+    WorktreeDiffArgs,
+    WorktreeError,
+    WorktreeIdArgs,
+    WorktreeListArgs,
+    WorktreeRecord,
+    WorktreeRmArgs,
+    WorktreeStore,
+    _format_worktree_list,
+    worktree_tool_schemas,
 )
 from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与子代理限制
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
@@ -509,9 +539,7 @@ def compose_system_prompt(
         if goal is not None and goal.status is GoalStatus.ACTIVE
         else None
     )
-    subagent_note = (
-        SUBAGENT_SYSTEM_NOTE + (expert_note or "") if can_delegate else None
-    )
+    subagent_note = SUBAGENT_SYSTEM_NOTE + (expert_note or "") if can_delegate else None
     return build_system_prompt(
         session.permission,
         agent_name=session.agent_name,
@@ -645,6 +673,9 @@ class Agent:
                 timeout_seconds=subagent_timeout_seconds,
             )
         )
+        self._subagent_runtime = SubagentRuntime()
+        self._worktree_store = WorktreeStore(registry.root)
+        self._ipc_server: Any = None
         self._subagent_model = subagent_model
         self._subagent_reasoning_effort = subagent_reasoning_effort
         self._subagent_inherit_mcp = subagent_inherit_mcp
@@ -817,7 +848,13 @@ class Agent:
         return self._max_context_tokens
 
     async def aclose(self) -> None:
-        """关闭本 Agent 拥有的额外模型客户端（根会话创建的才会被关闭）。"""
+        """关闭本 Agent 拥有的额外模型客户端、子代理运行时与会话 IPC。"""
+        if self._ipc_server is not None:
+            server, self._ipc_server = self._ipc_server, None
+            with contextlib.suppress(Exception):
+                await server.aclose()
+        with contextlib.suppress(Exception):
+            await self._subagent_runtime.aclose()
         if self._owns_model_pool and self._model_pool is not None:
             await self._model_pool.aclose()
 
@@ -830,9 +867,7 @@ class Agent:
         effort: str | None = None,
     ) -> tuple[str | None, str | None, str | None, str | None]:
         """显式参数 > 专家设置 > 全局子代理默认 > 父会话。"""
-        override = (
-            model or (spec.model if spec else None) or self._subagent_model or session.model
-        )
+        override = model or (spec.model if spec else None) or self._subagent_model or session.model
         effective = override or self._model
         if effort == "auto":
             effort = None
@@ -1158,6 +1193,8 @@ class Agent:
             cp_started = time.monotonic()
             await self._checkpoint(session, question)
             acc.add_harness("checkpoint", ms_since(cp_started))
+        if session.depth == 0 and session.path is not None and self._registry.remote is None:
+            await self._ensure_ipc_server(session)
         turn_status = TurnStatus.COMPLETED
         error_code: str | None = None
         error_kind: str | None = None
@@ -1222,8 +1259,24 @@ class Agent:
             include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         )
         tools.append(todo_tool_schema())
+        is_read_only_agent = session.permission.sandbox is SandboxMode.READ_ONLY
+        include_mutating = not is_read_only_agent
         if not self._close_swarm and self._subagents.can_delegate(session.depth):
-            tools.extend(delegation_schemas(session.depth))
+            tools.extend(
+                delegation_schemas(
+                    session.depth,
+                    include_control=True,
+                    include_mutating=include_mutating,
+                )
+            )
+        if (
+            self._registry.remote is None
+            and (
+                session.depth == 0
+                or (self._subagents.can_delegate(session.depth) and not is_read_only_agent)
+            )
+        ):
+            tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
         return tools
 
     async def _run(self, session: Session, question: str) -> str:
@@ -1487,7 +1540,8 @@ class Agent:
                             skip_low_yield=early_compact,
                         )
                     except CompactionError as exc:
-                        auto_compact_disabled = True
+                        if not early_compact:
+                            auto_compact_disabled = True
                         self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
                     else:
                         if compacted is None:
@@ -1662,7 +1716,7 @@ class Agent:
                     elif len(ssh_hosts_in_turn) >= 2 or ssh_calls_in_turn >= 3:
                         nudge = (
                             "\n\n[并行提示] 本回合已多次执行远端 `ssh_exec`：若涉及多台主机或"
-                            "多条独立排查假设，请同轮并发派发 `subagent(role=\"sys-triage\")` "
+                            '多条独立排查假设，请同轮并发派发 `subagent(role="sys-triage")` '
                             "隔离采样并汇总结论。"
                         )
                 for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
@@ -1712,6 +1766,7 @@ class Agent:
         policy = SandboxExecutionPolicy(
             mode=session.permission.sandbox,
             workspace_root=self._registry.root,
+            additional_writable_roots=self._registry.additional_roots,
             session_id=session.id,
         )
         self._on_notice(f"运行验收命令：{command}")
@@ -1755,24 +1810,29 @@ class Agent:
         return "".join(parts)
 
     async def _close_worktree(self, worktree: Any, label: str, description: str) -> str:
-        """子代理结束：把 worktree 里的改动提交到它的分支，返回给父代理的合并说明。"""
-        from xsgent.agent.git_state import GitStateError, finish_worktree, remove_worktree
-
+        """子代理结束：用 WorktreeStore.finish 提交改动或回收空树，返回结构化提示。"""
+        wt_id = worktree.id if isinstance(worktree, WorktreeRecord) else worktree.path.name
         try:
-            stat = await asyncio.to_thread(
-                finish_worktree, worktree, f"xsgent {label}: {description}"
+            rec = await asyncio.to_thread(
+                self._worktree_store.finish,
+                wt_id,
+                f"xsgent {label}: {description}",
+                auto_discard_empty=True,
             )
-        except (GitStateError, OSError) as exc:
-            return f"\n\n[worktree] 提交 {worktree.branch} 失败：{exc}；目录保留在 {worktree.path}"
-        if not stat:
-            await asyncio.to_thread(remove_worktree, worktree, delete_branch=True)
-            return "\n\n[worktree] 子代理没有改动文件，已清理 worktree。"
+        except (WorktreeError, OSError) as exc:
+            return f"\n\n[worktree] 提交 {wt_id} 失败：{exc}"
+        if rec.state == "discarded":
+            return f"\n\n[worktree] {rec.id} 没有改动文件，已自动回收。"
+        oos_note = (
+            f"\n⚠ 越界文件：{', '.join(rec.out_of_scope_files)}" if rec.out_of_scope_files else ""
+        )
         return (
-            f"\n\n[worktree] 改动已提交到分支 {worktree.branch}（未合入当前工作区）：\n{stat}\n"
-            f"审阅：git diff {worktree.base[:12]} {worktree.branch}\n"
-            "应用到当前工作区："
-            f"git diff {worktree.base[:12]} {worktree.branch} | git apply --3way\n"
-            f"清理：git worktree remove --force {worktree.path} && git branch -D {worktree.branch}"
+            f"\n\n[worktree] 改动已提交：worktree_id={rec.id}"
+            f"（分支 {rec.branch}，未合入主工作区）\n"
+            f"{rec.diff_stat}{oos_note}\n"
+            f'审阅：worktree_diff(worktree_id="{rec.id}") · '
+            f'状态/重叠：worktree_status(worktree_id="{rec.id}") · '
+            f'合并：worktree_apply(worktree_id="{rec.id}", check_only=true)'
         )
 
     async def _checkpoint(self, session: Session, question: str) -> None:
@@ -1858,7 +1918,15 @@ class Agent:
 
     def _parallel_safe(self, call: ToolCall) -> bool:
         """只读工具、纯只读 shell 命令与一次性子代理可以和相邻同类调用并发执行。"""
-        if call.name == SUBAGENT_TOOL_NAME:
+        if call.name in (
+            SUBAGENT_TOOL_NAME,
+            AGENT_LIST_TOOL,
+            AGENT_STATUS_TOOL,
+            AGENT_LOGS_TOOL,
+            "worktree_list",
+            "worktree_status",
+            "worktree_diff",
+        ):
             return True
         if call.name == "run_command":
             return self._is_parallel_safe_command(call.arguments)
@@ -2539,6 +2607,16 @@ class Agent:
             if self._close_swarm:
                 return "错误：蜂群运行中，请通过任务板派遣成员"
             return await self._run_subagent(call, session, meta=meta)
+        if call.name in AGENT_CONTROL_TOOLS:
+            return await self._run_agent_control_tool(call, session)
+        if call.name in (
+            "worktree_list",
+            "worktree_status",
+            "worktree_diff",
+            "worktree_apply",
+            "worktree_rm",
+        ):
+            return await self._run_worktree_tool(call, session)
         if call.name == TODO_TOOL_NAME:
             return self._write_todos(call, session)
         try:
@@ -2655,6 +2733,7 @@ class Agent:
             policy = SandboxExecutionPolicy(
                 mode=mode,
                 workspace_root=self._registry.root,
+                additional_writable_roots=self._registry.additional_roots,
                 session_id=session.id,
             )
             executor = self._registry if tool is not None else self._visible_registry
@@ -2721,6 +2800,17 @@ class Agent:
                 known = "、".join(self._features.experts) or "（未配置专家）"
                 return f"错误：SUBAGENT_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
         isolation = args.isolation or (spec.isolation if spec is not None else "none")
+        if args.worktree_id:
+            isolation = "worktree"
+
+        if isolation == "worktree" and self._registry.remote is not None:
+            if meta is not None:
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.SUBAGENT_FAILED
+            return (
+                "错误：WORKTREE_UNSUPPORTED_REMOTE：远程工作区不支持 worktree 隔离。"
+                ' 建议：改用 isolation="none" 串行修改。'
+            )
 
         inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
             session, spec, model=args.model, effort=args.reasoning_effort
@@ -2764,25 +2854,32 @@ class Agent:
         child_registry = self._filter_child_registry(
             self._registry, spec=spec, allowed_mcp=allowed_mcp
         )
-        worktree = None
-        if isolation == "worktree" and self._registry.remote is not None:
-            # 远程工作区暂不支持 worktree：降级为共享工作区并告知
-            isolation = "none"
-            self._on_notice(f"子代理 {label}：远程工作区不支持 worktree 隔离，改为共享工作区")
+        worktree_rec: WorktreeRecord | None = None
         if isolation == "worktree":
-            from xsgent.agent.git_state import (
-                GitStateError,
-                create_worktree,
-                subpath_in_worktree,
-            )
+            from xsgent.agent.git_state import subpath_in_worktree
 
             try:
-                worktree = await asyncio.to_thread(create_worktree, self._registry.root, label)
-            except (GitStateError, OSError) as exc:
+                if args.worktree_id:
+                    worktree_rec = await asyncio.to_thread(
+                        self._worktree_store.reopen, args.worktree_id
+                    )
+                else:
+                    wt_label = f"wt-{args.task_id}" if args.task_id else f"wt-{label}"
+                    worktree_rec = await asyncio.to_thread(
+                        self._worktree_store.create,
+                        wt_label,
+                        session_id=session.id,
+                        task_id=args.task_id,
+                        write_scopes=list(args.write_scopes) if args.write_scopes else None,
+                        remote=self._registry.remote,
+                    )
+            except (WorktreeError, OSError) as exc:
                 self._subagents.release()
+                if isinstance(exc, WorktreeError):
+                    return exc.to_tool_message()
                 return f"错误：SUBAGENT_WORKTREE_FAILED：{exc}；可改用 isolation=none。"
             child_registry = child_registry.fork(
-                root=subpath_in_worktree(worktree, self._registry.root)
+                root=subpath_in_worktree(worktree_rec.to_worktree(), self._registry.root)
             )
         model_parts: list[str] = []
         if child_model:
@@ -2792,190 +2889,283 @@ class Agent:
         model_note = f"（{' · '.join(model_parts)}）" if model_parts else ""
         self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
 
-        child: Session | None = None
-        answer = ""
-        status = "failed"
-        error: str | None = None
-        child_agent_ref: Agent | None = None
-        sub_started_mono = time.monotonic()
         try:
-            try:
-                child = create_child_session(session, label=label)
-            except Exception as exc:
-                error = f"无法创建子会话（{type(exc).__name__}）：{exc}"
-                return f"错误：SUBAGENT_SESSION_ERROR：{error}"
-            # 显式参数、专家、全局子代理默认或父会话覆盖会写进子会话日志
-            if inherited_model is not None:
-                child.set_model(inherited_model)
-            if spec is not None and spec.tools == "inspect":
-                child.set_permission_state(
-                    PermissionState(
-                        sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
-                    )
+            child = create_child_session(session, label=label)
+        except Exception as exc:
+            self._subagents.release()
+            return f"错误：SUBAGENT_SESSION_ERROR：无法创建子会话（{type(exc).__name__}）：{exc}"
+        if worktree_rec is not None:
+            with contextlib.suppress(WorktreeError):
+                await asyncio.to_thread(
+                    self._worktree_store.bind_owner,
+                    worktree_rec.id,
+                    child_id=child.id,
+                    task_id=args.task_id,
+                    label=label,
                 )
-            if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
-                child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
-            session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
-            sub_started_mono = time.monotonic()
-            started_extra: dict[str, Any] = {
-                "parent_call_id": call.id,
-                "kind": "subagent",
-                "isolation": isolation,
-                "depth": child.depth,
-                "reasoning_effort": child_effort,
-                "write_scopes": list(args.write_scopes or ()),
-                "allowed_mcp": sorted(allowed_mcp) if allowed_mcp is not None else None,
-            }
-            if spec is not None:
-                started_extra["role"] = spec.name
-                started_extra["injected_skills"] = list(spec.skills)
-            session.record_subagent_started(
-                child_id=child.id,
-                label=label,
-                description=args.description,
-                model=child_model,
-                extra=started_extra,
+        # 显式参数、专家、全局子代理默认或父会话覆盖会写进子会话日志
+        if inherited_model is not None:
+            child.set_model(inherited_model)
+        if spec is not None and spec.tools == "inspect":
+            child.set_permission_state(
+                PermissionState(sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval)
             )
-            if self._active_turn is not None:
-                self._active_turn.subagents_spawned += 1
-            # 子代理复用同一个工具注册表、容量池和模型客户端池，但有自己的会话与审批窗口；
-            # 权限沿用父会话当前状态（只相同、不更宽），审批请求带来源标签冒泡到父级。
-            progress = session.subagents[child.id]
-            progress["started_mono"] = time.monotonic()
-            if child_effort is not None:
-                progress["reasoning_effort"] = child_effort
-            if args.write_scopes:
-                progress["write_scopes"] = list(args.write_scopes)
+        if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
+            child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
+        session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
+        started_extra: dict[str, Any] = {
+            "parent_call_id": call.id,
+            "kind": "subagent",
+            "isolation": isolation,
+            "depth": child.depth,
+            "reasoning_effort": child_effort,
+            "write_scopes": list(args.write_scopes or ()),
+            "allowed_mcp": sorted(allowed_mcp) if allowed_mcp is not None else None,
+            "keep_alive": args.keep_alive,
+        }
+        if worktree_rec is not None:
+            started_extra["worktree_id"] = worktree_rec.id
+            started_extra["worktree"] = {"id": worktree_rec.id, "branch": worktree_rec.branch}
+        if args.task_id:
+            started_extra["task_id"] = args.task_id
+        if spec is not None:
+            started_extra["role"] = spec.name
+            started_extra["injected_skills"] = list(spec.skills)
+        session.record_subagent_started(
+            child_id=child.id,
+            label=label,
+            description=args.description,
+            model=child_model,
+            extra=started_extra,
+        )
+        if self._active_turn is not None:
+            self._active_turn.subagents_spawned += 1
+        progress = session.subagents[child.id]
+        progress["started_mono"] = time.monotonic()
+        if child_effort is not None:
+            progress["reasoning_effort"] = child_effort
+        if args.write_scopes:
+            progress["write_scopes"] = list(args.write_scopes)
+        if worktree_rec is not None:
+            progress["worktree_id"] = worktree_rec.id
 
-            def child_status(phase: StatusPhase, detail: str) -> None:
-                """子代理内部阶段不覆盖父级；只有审批等待需要暂停父级状态行。"""
-                progress.update(phase=phase, detail=detail)
+        child_max_turns = (
+            min(self._max_turns, self._subagent_max_turns)
+            if self._subagent_max_turns is not None
+            else self._max_turns
+        )
+        requested_timeout = (
+            args.timeout_seconds
+            if args.timeout_seconds is not None
+            else (spec.timeout_seconds if spec is not None else None)
+        )
+        effective_timeout = (
+            min(float(requested_timeout), self._subagents.timeout_seconds)
+            if requested_timeout is not None
+            else self._subagents.timeout_seconds
+        )
+
+        snapshot_dir = session.path.with_suffix("") / "agents" if session.path is not None else None
+        snapshot = AgentSnapshot(
+            agent_id=label,
+            child_id=child.id,
+            parent_session_id=session.id,
+            role=spec.name if spec is not None else None,
+            description=args.description,
+            model=child_model,
+            reasoning_effort=child_effort,
+            state="starting",
+            phase="starting",
+            keep_alive=args.keep_alive,
+            worktree_id=worktree_rec.id if worktree_rec is not None else None,
+            worktree_state=worktree_rec.state if worktree_rec is not None else None,
+            task_id=args.task_id,
+            child_session_path=str(child.path) if child.path is not None else None,
+        )
+
+        handle_ref: list[Any] = []
+        last_answer_ref: list[str] = [""]
+        last_error_ref: list[str | None] = [None]
+        last_status_ref: list[str] = ["failed"]
+        last_wt_note_ref: list[str] = [""]
+
+        def child_status(phase: StatusPhase, detail: str) -> None:
+            progress.update(phase=phase, detail=detail)
+            if handle_ref:
+                h = handle_ref[0]
+                h.snapshot.phase = phase.value if hasattr(phase, "value") else str(phase)
+                h.snapshot.detail = detail
                 if phase is StatusPhase.AWAITING_APPROVAL:
-                    self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
-                else:
-                    self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
+                    h.snapshot.state = "awaiting_approval"
+                elif h.snapshot.state == "awaiting_approval":
+                    h.snapshot.state = "running"
+            if phase is StatusPhase.AWAITING_APPROVAL:
+                self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
+            else:
+                self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
 
-            def child_text(chunk: str) -> None:
-                """子代理逐字文本只记进内存记录，供 TUI 详情窗实时显示。
+        def child_text(chunk: str) -> None:
+            base = len(child.messages)
+            current = progress.get("stream")
+            text = current[1] if isinstance(current, tuple) and current[0] == base else ""
+            progress["stream"] = (base, text + chunk)
 
-                stream=(生成时子会话消息数, 累计文本)：消息数变了说明上一条回复已落入
-                子会话，新的增量属于下一条回复，从头累计。
-                """
-                base = len(child.messages) if child is not None else 0
-                current = progress.get("stream")
-                text = current[1] if isinstance(current, tuple) and current[0] == base else ""
-                progress["stream"] = (base, text + chunk)
+        child_agent = self._make_child_agent(
+            child,
+            label=label,
+            llm=child_llm,
+            model=child_model,
+            effort=child_effort,
+            registry=child_registry,
+            notes=child_notes,
+            mcp_notes=child_mcp_notes,
+            max_turns=child_max_turns,
+            on_status=child_status,
+            on_text=child_text,
+        )
 
-            child_max_turns = (
-                min(self._max_turns, self._subagent_max_turns)
-                if self._subagent_max_turns is not None
-                else self._max_turns
-            )
-            requested_timeout = (
-                args.timeout_seconds
-                if args.timeout_seconds is not None
-                else (spec.timeout_seconds if spec is not None else None)
-            )
-            effective_timeout = (
-                min(float(requested_timeout), self._subagents.timeout_seconds)
-                if requested_timeout is not None
-                else self._subagents.timeout_seconds
-            )
-            child_agent = self._make_child_agent(
-                child,
-                label=label,
-                llm=child_llm,
-                model=child_model,
-                effort=child_effort,
-                registry=child_registry,
-                notes=child_notes,
-                mcp_notes=child_mcp_notes,
-                max_turns=child_max_turns,
-                on_status=child_status,
-                on_text=child_text,
-            )
-            child_agent_ref = child_agent
+        async def run_one_turn(
+            prompt_text: str,
+        ) -> tuple[Any, str, str | None, dict[str, int]]:
+            sub_started_mono = time.monotonic()
+            answer = ""
+            t_status = "failed"
+            t_error: str | None = None
+            wt_note = ""
+            if worktree_rec is not None and handle_ref and handle_ref[0].snapshot.turns > 1:
+                with contextlib.suppress(WorktreeError):
+                    await asyncio.to_thread(self._worktree_store.reopen, worktree_rec.id)
             try:
                 async with asyncio.timeout(effective_timeout):
-                    answer = await child_agent.run(
-                        child, args.instructions(args.prompt), trigger="subagent"
-                    )
-                status = "completed"
+                    answer = await child_agent.run(child, prompt_text, trigger="subagent")
+                t_status = "completed"
             except TimeoutError:
-                status = "timeout"
-                error = f"超过 {effective_timeout:g} 秒被取消"
+                t_status = "timeout"
+                t_error = f"超过 {effective_timeout:g} 秒被取消"
             except asyncio.CancelledError:
-                status = "cancelled"
-                error = "调用被取消"
+                t_status = "cancelled"
+                t_error = "调用被取消"
                 raise
             except Exception as exc:
-                status = "failed"
-                error = f"{type(exc).__name__}：{exc}"
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            status = "failed"
-            error = f"子代理流程失败（{type(exc).__name__}）：{exc}"
-        finally:
-            try:
-                if child is not None:
-                    summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
-                    wall_ms = ms_since(sub_started_mono)
-                    child_summary = (
-                        child_agent_ref._last_turn_summary if child_agent_ref is not None else None
-                    )
-                    done_extra: dict[str, Any] = {
-                        "parent_call_id": call.id,
-                        "kind": "subagent",
-                        "isolation": isolation,
-                        "reasoning_effort": child_effort,
-                        "wall_ms": wall_ms,
-                    }
-                    if spec is not None:
-                        done_extra["role"] = spec.name
-                    if isinstance(child_summary, dict):
-                        t_info = child_summary.get("timing_ms")
-                        if isinstance(t_info, dict):
-                            done_extra["active_ms"] = t_info.get("active", wall_ms)
-                            done_extra["approval_wait_ms"] = t_info.get("approval_wait", 0)
-                            done_extra["llm_ms"] = t_info.get("llm_total", 0)
-                            done_extra["tool_wall_ms"] = t_info.get("tool_wall", 0)
-                        c_info = child_summary.get("counts")
-                        if isinstance(c_info, dict):
-                            done_extra["counts"] = c_info
-                        if child_summary.get("error_code"):
-                            done_extra["failure_code"] = child_summary["error_code"]
-                    if status == "timeout":
-                        done_extra["failure_code"] = ReasonCode.SUBAGENT_TIMEOUT.value
-                    elif status == "failed" and "failure_code" not in done_extra:
-                        done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
-                    if worktree is not None:
-                        done_extra["worktree"] = {"branch": worktree.branch}
-                    try:
-                        session.record_subagent_result(
-                            child_id=child.id,
-                            label=label,
-                            description=args.description,
-                            status=status,
-                            usage=child.usage,
-                            summary=summary_text,
-                            error=error,
-                            model=child_model,
-                            extra=done_extra,
-                        )
-                    except Exception:
-                        # 取消/超时路径上记录失败不能掩盖原始取消；完成路径照常上抛
-                        if status == "completed":
-                            raise
+                t_status = "failed"
+                t_error = f"{type(exc).__name__}：{exc}"
             finally:
-                self._subagents.release()
+                if worktree_rec is not None:
+                    wt_note = await self._close_worktree(worktree_rec, label, args.description)
+                    with contextlib.suppress(WorktreeError):
+                        cur = self._worktree_store.resolve(worktree_rec.id)
+                        if handle_ref:
+                            handle_ref[0].snapshot.worktree_state = cur.state
+                        progress["worktree_state"] = cur.state
+                last_wt_note_ref[0] = wt_note
+                last_answer_ref[0] = answer
+                last_error_ref[0] = t_error
+                last_status_ref[0] = t_status
+                summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
+                wall_ms = ms_since(sub_started_mono)
+                child_summary = child_agent._last_turn_summary
+                done_extra: dict[str, Any] = {
+                    "parent_call_id": call.id,
+                    "kind": "subagent",
+                    "isolation": isolation,
+                    "reasoning_effort": child_effort,
+                    "wall_ms": wall_ms,
+                }
+                if spec is not None:
+                    done_extra["role"] = spec.name
+                if isinstance(child_summary, dict):
+                    t_info = child_summary.get("timing_ms")
+                    if isinstance(t_info, dict):
+                        done_extra["active_ms"] = t_info.get("active", wall_ms)
+                        done_extra["approval_wait_ms"] = t_info.get("approval_wait", 0)
+                        done_extra["llm_ms"] = t_info.get("llm_total", 0)
+                        done_extra["tool_wall_ms"] = t_info.get("tool_wall", 0)
+                    c_info = child_summary.get("counts")
+                    if isinstance(c_info, dict):
+                        done_extra["counts"] = c_info
+                    if child_summary.get("error_code"):
+                        done_extra["failure_code"] = child_summary["error_code"]
+                if t_status == "timeout":
+                    done_extra["failure_code"] = ReasonCode.SUBAGENT_TIMEOUT.value
+                elif t_status == "failed" and "failure_code" not in done_extra:
+                    done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
+                if worktree_rec is not None:
+                    done_extra["worktree_id"] = worktree_rec.id
+                    done_extra["worktree"] = {
+                        "id": worktree_rec.id,
+                        "branch": worktree_rec.branch,
+                    }
+                if args.task_id:
+                    done_extra["task_id"] = args.task_id
+                with contextlib.suppress(Exception):
+                    session.record_subagent_result(
+                        child_id=child.id,
+                        label=label,
+                        description=args.description,
+                        status=t_status,
+                        usage=child.usage,
+                        summary=summary_text,
+                        error=t_error,
+                        model=child_model,
+                        extra=done_extra,
+                    )
+            usage_dict = {
+                "prompt_tokens": child.usage.prompt_tokens,
+                "completion_tokens": child.usage.completion_tokens,
+                "total_tokens": child.usage.total_tokens,
+            }
+            return t_status, answer, t_error, usage_dict
 
-        worktree_note = ""
-        if worktree is not None:
-            worktree_note = await self._close_worktree(worktree, label, args.description)
+        handle = self._subagent_runtime.register(
+            snapshot,
+            run_one_turn,
+            on_close=child_agent.aclose,
+            acquire_slot=self._subagents.try_acquire,
+            release_slot=self._subagents.release,
+            slot_held=True,
+            snapshot_dir=snapshot_dir,
+        )
+        handle_ref.append(handle)
+        task = self._subagent_runtime.start_turn(handle, args.instructions(args.prompt))
+
+        if not args.wait:
+            return json.dumps(
+                {
+                    "agent_id": label,
+                    "child_id": child.id,
+                    "worktree_id": worktree_rec.id if worktree_rec is not None else None,
+                    "state": "running",
+                    "keep_alive": args.keep_alive,
+                    "next_action": (
+                        f'可用 agent_wait(agent_ids=["{label}"]) 等待完成，'
+                        f'或用 agent_logs(agent_id="{label}") 查看增量进展'
+                    ),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            raise
+        status = last_status_ref[0]
+        answer = last_answer_ref[0]
+        error = last_error_ref[0]
+        worktree_note = last_wt_note_ref[0]
+        idle_note = (
+            f"\n\n[agent] 句柄 {label} 已进入 idle 驻留（keep_alive=true），"
+            f'可用 agent_send(agent_id="{label}", text=...) 继续追问。'
+            if args.keep_alive and status == "completed"
+            else ""
+        )
         if status == "completed":
             self._on_notice(f"子代理 {label} 完成：{args.description}")
-            return truncate_output(answer) + worktree_note
+            return truncate_output(answer) + worktree_note + idle_note
         if status == "timeout":
             if meta is not None:
                 meta.status = ToolStatus.TIMEOUT
@@ -2993,3 +3183,178 @@ class Agent:
             f"错误：SUBAGENT_FAILED：子代理 {label}（{args.description}）执行失败："
             f"{error or '未知错误'}；本次调用没有结果。"
         ) + worktree_note
+
+    async def _run_agent_control_tool(self, call: ToolCall, session: Session) -> str:
+        """执行 agent_list / status / logs / send / wait / stop 正交小工具。"""
+        del session
+        raw = call.arguments or "{}"
+        try:
+            if call.name == AGENT_LIST_TOOL:
+                args = AgentListArgs.model_validate_json(raw)
+                rows = self._subagent_runtime.list(state=args.state)
+                if not rows:
+                    return "当前会话没有子代理句柄。"
+                return json.dumps(rows, ensure_ascii=False, indent=2)
+            if call.name == AGENT_STATUS_TOOL:
+                args = AgentIdArgs.model_validate_json(raw)
+                return json.dumps(
+                    self._subagent_runtime.status(args.agent_id), ensure_ascii=False, indent=2
+                )
+            if call.name == AGENT_LOGS_TOOL:
+                args = AgentLogsArgs.model_validate_json(raw)
+                return json.dumps(
+                    self._subagent_runtime.logs(args.agent_id, since=args.since, tail=args.tail),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            if call.name == AGENT_SEND_TOOL:
+                args = AgentSendArgs.model_validate_json(raw)
+                return json.dumps(
+                    self._subagent_runtime.send(args.agent_id, args.text, wake=args.wake),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            if call.name == AGENT_WAIT_TOOL:
+                args = AgentWaitArgs.model_validate_json(raw)
+                res = await self._subagent_runtime.wait(
+                    args.agent_ids, until=args.until, timeout_seconds=float(args.timeout_seconds)
+                )
+                return json.dumps(res, ensure_ascii=False, indent=2)
+            if call.name == AGENT_STOP_TOOL:
+                args = AgentStopArgs.model_validate_json(raw)
+                res = await self._subagent_runtime.stop(args.agent_id, close=args.close)
+                return json.dumps(res, ensure_ascii=False, indent=2)
+        except ValidationError as exc:
+            return f"错误：{call.name} 的参数不合法：{exc}"
+        except AgentControlError as exc:
+            return exc.to_tool_message()
+        return f"错误：未知子代理控制工具 {call.name}"
+
+    async def _run_worktree_tool(self, call: ToolCall, session: Session) -> str:
+        """执行 worktree_list / status / diff / apply / rm 正交小工具。"""
+        raw = call.arguments or "{}"
+        mode = session.permission.sandbox
+        try:
+            if call.name == "worktree_list":
+                args = WorktreeListArgs.model_validate_json(raw)
+                rows = await asyncio.to_thread(self._worktree_store.list, include_all=args.all)
+                return _format_worktree_list(rows)
+            if call.name == "worktree_status":
+                args = WorktreeIdArgs.model_validate_json(raw)
+                data = await asyncio.to_thread(self._worktree_store.status, args.worktree_id)
+                return json.dumps(data, ensure_ascii=False, indent=2)
+            if call.name == "worktree_diff":
+                args = WorktreeDiffArgs.model_validate_json(raw)
+                data = await asyncio.to_thread(
+                    self._worktree_store.diff,
+                    args.worktree_id,
+                    stat_only=args.stat_only,
+                    max_bytes=args.max_bytes,
+                )
+                parts = [f"worktree {data['id']} ({data['state']}) {data['branch']}"]
+                if data["stat"]:
+                    parts.append(data["stat"])
+                if data["out_of_scope_files"]:
+                    parts.append(f"⚠ 越界文件：{', '.join(data['out_of_scope_files'])}")
+                if data["diff"]:
+                    parts.append(data["diff"])
+                if data["truncated"]:
+                    parts.append(f"[已截断] {data['next_action']}")
+                return "\n\n".join(parts)
+            if call.name == "worktree_apply":
+                args = WorktreeApplyArgs.model_validate_json(raw)
+                if mode is SandboxMode.READ_ONLY and not args.check_only:
+                    return "错误：只读模式不能应用 worktree 改动，可先使用 check_only=true"
+                data = await asyncio.to_thread(
+                    self._worktree_store.apply,
+                    args.worktree_id,
+                    check_only=args.check_only,
+                    cleanup=args.cleanup,
+                    session_id=session.id,
+                )
+                return json.dumps(data, ensure_ascii=False, indent=2)
+            if call.name == "worktree_rm":
+                args = WorktreeRmArgs.model_validate_json(raw)
+                if mode is SandboxMode.READ_ONLY:
+                    return "错误：只读模式不能删除 worktree"
+                data = await asyncio.to_thread(
+                    self._worktree_store.rm,
+                    args.worktree_id,
+                    force=args.force,
+                    keep_branch=args.keep_branch,
+                )
+                return json.dumps(data, ensure_ascii=False, indent=2)
+        except ValidationError as exc:
+            return f"错误：{call.name} 的参数不合法：{exc}"
+        except WorktreeError as exc:
+            return exc.to_tool_message()
+        return f"错误：未知 worktree 工具 {call.name}"
+
+    async def _ensure_ipc_server(self, session: Session) -> None:
+        if self._ipc_server is not None or session.path is None:
+            return
+        from xsgent.agent.ipc import SessionIpcServer, socket_path_for
+
+        async def _dispatch(op: str, args: dict[str, Any]) -> dict[str, Any]:
+            if op == "agent.list":
+                return {
+                    "ok": True,
+                    "data": self._subagent_runtime.list(state=args.get("state")),
+                    "error": None,
+                    "next_action": None,
+                }
+            if op == "agent.status":
+                return {
+                    "ok": True,
+                    "data": self._subagent_runtime.status(str(args["agent_id"])),
+                    "error": None,
+                    "next_action": None,
+                }
+            if op == "agent.logs":
+                return {
+                    "ok": True,
+                    "data": self._subagent_runtime.logs(
+                        str(args["agent_id"]),
+                        since=int(args.get("since", 0)),
+                        tail=int(args.get("tail", 15)),
+                    ),
+                    "error": None,
+                    "next_action": None,
+                }
+            if op == "agent.send":
+                return {
+                    "ok": True,
+                    "data": self._subagent_runtime.send(
+                        str(args["agent_id"]),
+                        str(args["text"]),
+                        wake=bool(args.get("wake", True)),
+                    ),
+                    "error": None,
+                    "next_action": None,
+                }
+            if op == "agent.wait":
+                raw_ids = args.get("agent_ids") or []
+                data = await self._subagent_runtime.wait(
+                    [str(x) for x in raw_ids],
+                    until=args.get("until", "done"),
+                    timeout_seconds=float(args.get("timeout_seconds", 300)),
+                )
+                return {"ok": True, "data": data, "error": None, "next_action": None}
+            if op == "agent.stop":
+                data = await self._subagent_runtime.stop(
+                    str(args["agent_id"]), close=bool(args.get("close", False))
+                )
+                return {"ok": True, "data": data, "error": None, "next_action": None}
+            return {
+                "ok": False,
+                "data": {},
+                "error": {"code": "UNKNOWN_OP", "message": f"未知操作 {op}"},
+                "next_action": None,
+            }
+
+        server = SessionIpcServer(socket_path_for(self._registry.root, session.id), _dispatch)
+        try:
+            await server.start()
+            self._ipc_server = server
+        except OSError as exc:
+            _log.debug("会话 IPC 启动跳过：%s", exc)

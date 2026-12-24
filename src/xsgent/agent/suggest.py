@@ -147,8 +147,11 @@ async def generate_suggestions(
 
 
 async def suggest_followups(settings: Settings, session: Session) -> list[str]:
-    """用会话当前生效的模型生成下一问建议（TUI 回合结束后调用；测试可替换此函数）。"""
-    model = session.model or settings.model
+    """用辅助模型（或会话当前生效的模型）生成下一问建议（TUI/Web 回合结束后调用；测试可替换）。"""
+    from xsgent.config import resolve_aux_model
+
+    fallback = session.model or settings.model
+    model = resolve_aux_model(settings, "suggest", fallback=fallback)
     llm = LLM(settings.model_copy(update={"model": model}) if model != settings.model else settings)
     try:
         return await generate_suggestions(llm, session, settings.suggest_count)

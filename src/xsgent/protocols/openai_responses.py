@@ -141,7 +141,12 @@ def build_body(
         body["max_output_tokens"] = endpoint.max_output_tokens
     effort = reasoning_effort(endpoint)
     if effort is not None:
-        body["reasoning"] = {"effort": _EFFORT_NAMES.get(effort, effort)}
+        if effort == "off" and endpoint.reasoning_off_value is not None:
+            override = endpoint.reasoning_off_value.strip()
+            if override and override.lower() != "omit":
+                body["reasoning"] = {"effort": override}
+        else:
+            body["reasoning"] = {"effort": _EFFORT_NAMES.get(effort, effort)}
     text_format = _text_format(response_format)
     if text_format is not None:
         body["text"] = {"format": text_format}

@@ -71,12 +71,59 @@ class Repo:
     git_dir: Path | None = None  # 影子仓库的 GIT_DIR；真实仓库为 None
     shadow: bool = False
 
+    def _filter_override_flags(self) -> list[str]:
+        """收集仓库/全局配置里的 filter.<name>.*，在快照时禁用外部过滤器执行。"""
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+        if self.git_dir is not None:
+            env["GIT_DIR"] = str(self.git_dir)
+            env["GIT_WORK_TREE"] = str(self.root)
+        proc = subprocess.run(
+            [
+                "git",
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\.",
+            ],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return []
+        names: set[str] = set()
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(".")
+            if len(parts) >= 3 and parts[0] == "filter":
+                names.add(".".join(parts[1:-1]))
+        flags: list[str] = []
+        for name in sorted(names):
+            flags.extend(
+                [
+                    "-c",
+                    f"filter.{name}.clean=",
+                    "-c",
+                    f"filter.{name}.smudge=",
+                    "-c",
+                    f"filter.{name}.process=",
+                    "-c",
+                    f"filter.{name}.required=false",
+                ]
+            )
+        return flags
+
     def run(
         self,
         *args: str,
         env: dict[str, str] | None = None,
         check: bool = True,
         input_text: str | None = None,
+        isolate: bool = False,
     ) -> str:
         merged = {**os.environ, **_AUTHOR, **(env or {})}
         if not (env and "GIT_INDEX_FILE" in env):
@@ -84,9 +131,23 @@ class Repo:
         if self.git_dir is not None:
             merged["GIT_DIR"] = str(self.git_dir)
             merged["GIT_WORK_TREE"] = str(self.root)
+        cmd = ["git"]
+        if isolate:
+            # 隔离快照/探测：禁用可选锁、文件监视器、钩子与外部 clean/smudge/process 过滤器
+            merged["GIT_OPTIONAL_LOCKS"] = "0"
+            cmd.extend(
+                [
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    f"core.hooksPath={os.devnull}",
+                    *self._filter_override_flags(),
+                ]
+            )
+        cmd.extend(args)
         try:
             proc = subprocess.run(
-                ["git", *args],
+                cmd,
                 cwd=self.root,
                 env=merged,
                 capture_output=True,
@@ -146,7 +207,7 @@ def open_repo(root: Path, *, allow_shadow: bool = True) -> Repo | None:
     return repo
 
 
-def _ensure_excluded(repo: Repo, pattern: str) -> None:
+def ensure_excluded(repo: Repo, pattern: str) -> None:
     """把 xsgent 自己的目录加入仓库本地的 info/exclude（不改用户的 .gitignore）。"""
     if repo.shadow:
         return
@@ -169,6 +230,32 @@ def _ensure_excluded(repo: Repo, pattern: str) -> None:
         pass
 
 
+_ensure_excluded = ensure_excluded
+
+
+def list_git_worktrees(repo: Repo) -> list[dict[str, str]]:
+    """解析 ``git worktree list --porcelain``，返回每个 worktree 的字段字典列表。"""
+    out = repo.run("worktree", "list", "--porcelain", check=False)
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not line:
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        key, _, val = line.partition(" ")
+        current[key] = val
+    if current:
+        entries.append(current)
+    return entries
+
+
+def safe_name(name: str) -> str:
+    return _safe(name)
+
+
 def snapshot(repo: Repo, message: str) -> str:
     """用临时 index 把工作区（含未跟踪、不含忽略文件）写成一个提交，返回提交 id。"""
     _ensure_excluded(repo, "/.xsgent/")
@@ -178,13 +265,13 @@ def snapshot(repo: Repo, message: str) -> str:
             raise GitStateError(f"工作区文件超过 {MAX_SHADOW_FILES} 个，不做检查点")
     with tempfile.TemporaryDirectory(prefix="xsgent-index-") as tmp:
         env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
-        head = repo.run("rev-parse", "--verify", "-q", "HEAD", check=False).strip()
+        head = repo.run("rev-parse", "--verify", "-q", "HEAD", check=False, isolate=True).strip()
         if head:
-            repo.run("read-tree", head, env=env)
-        repo.run("add", "-A", "--", ".", env=env)
-        tree = repo.run("write-tree", env=env).strip()
+            repo.run("read-tree", head, env=env, isolate=True)
+        repo.run("add", "-A", "--", ".", env=env, isolate=True)
+        tree = repo.run("write-tree", env=env, isolate=True).strip()
     parents = ["-p", head] if head else []
-    return repo.run("commit-tree", tree, *parents, "-m", message).strip()
+    return repo.run("commit-tree", tree, *parents, "-m", message, isolate=True).strip()
 
 
 @dataclass(frozen=True)

@@ -30,6 +30,7 @@ class Job:
     command: str
     proc: asyncio.subprocess.Process
     log_path: Path
+    description: str = ""
     started: float = field(default_factory=time.monotonic)
     lines: deque[tuple[int, str]] = field(default_factory=lambda: deque(maxlen=MAX_BUFFER_LINES))
     total: int = 0  # 收到的总行数（行号从 1 开始）
@@ -42,10 +43,33 @@ class Job:
     def returncode(self) -> int | None:
         return self.proc.returncode
 
+    @property
+    def label(self) -> str:
+        """优先显示任务描述，未填写时回退到命令原文。"""
+        return self.description.strip() or self.command
+
     def status(self) -> str:
         elapsed = time.monotonic() - self.started
         state = "运行中" if self.returncode is None else f"已退出（退出码 {self.returncode}）"
+        if self.description.strip():
+            return (
+                f"{self.id} {state}，{elapsed:.0f}s，{self.total} 行输出："
+                f"{self.description.strip()}（{self.command}）"
+            )
         return f"{self.id} {state}，{elapsed:.0f}s，{self.total} 行输出：{self.command}"
+
+    def payload(self) -> dict[str, object]:
+        """供界面展示的结构化后台任务摘要。"""
+        return {
+            "id": self.id,
+            "description": self.description.strip(),
+            "label": self.label,
+            "command": self.command,
+            "running": self.returncode is None,
+            "returncode": self.returncode,
+            "elapsed": round(time.monotonic() - self.started, 1),
+            "lines": self.total,
+        }
 
 
 class JobManager:
@@ -59,6 +83,7 @@ class JobManager:
         command: str,
         proc: asyncio.subprocess.Process,
         *,
+        description: str = "",
         on_exit: Callable[[Job], None] | None = None,
     ) -> Job:
         running = [job for job in self.jobs.values() if job.returncode is None]
@@ -67,10 +92,21 @@ class JobManager:
             raise RuntimeError(f"后台命令已达上限 {MAX_JOBS}，先用 command_kill 结束一些")
         self._seq += 1
         job_id = f"job-{self._seq}"
-        job = Job(job_id, command, proc, self._dir / f"{job_id}.log", on_exit=on_exit)
+        job = Job(
+            job_id,
+            command,
+            proc,
+            self._dir / f"{job_id}.log",
+            description=description.strip(),
+            on_exit=on_exit,
+        )
         job.reader = asyncio.create_task(self._pump(job), name=f"xsgent:{job_id}")
         self.jobs[job_id] = job
         return job
+
+    def list_jobs(self) -> list[dict[str, object]]:
+        """返回已转入后台的任务列表（优先显示 description）。"""
+        return [job.payload() for job in self.jobs.values()]
 
     async def _pump(self, job: Job) -> None:
         async def read(stream: asyncio.StreamReader | None, prefix: str) -> None:

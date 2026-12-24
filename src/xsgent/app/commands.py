@@ -145,9 +145,11 @@ def _instruction_cleaning(settings: Settings, model: str) -> InstructionCleaning
     """按配置得出项目指令清洗参数；未设阈值时返回 None（关闭）。"""
     if settings.instructions_clean_threshold is None:
         return None
+    from xsgent.config import resolve_aux_model
+
     return InstructionCleaning(
         threshold=settings.instructions_clean_threshold,
-        model=settings.instructions_clean_model or model,
+        model=resolve_aux_model(settings, "instructions_clean", fallback=model),
     )
 
 

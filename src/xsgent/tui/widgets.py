@@ -286,6 +286,14 @@ class SubagentRow(Static):
             meta_parts.append(str(row["model"]))
         if row.get("reasoning_effort"):
             meta_parts.append(str(row["reasoning_effort"]))
+        raw_wt = row.get("worktree")
+        wt_info = raw_wt if isinstance(raw_wt, dict) else {}
+        wt_id = row.get("worktree_id") or wt_info.get("id")
+        if wt_id:
+            wt_state = row.get("worktree_state")
+            meta_parts.append(f"wt:{wt_id}({wt_state})" if wt_state else f"wt:{wt_id}")
+        if row.get("task_id"):
+            meta_parts.append(f"task:{row['task_id']}")
         if row.get("status") == "running" and isinstance(row.get("started_mono"), int | float):
             meta_parts.append(f"{max(0, int(time.monotonic() - float(row['started_mono'])))}s")
         usage = row.get("usage")
@@ -374,9 +382,7 @@ class SubagentPanel(VerticalScroll):
                 widget.show(row)
 
 
-def _bar_segments(
-    segments: list[tuple[int, str, str]], *, width: int = 26
-) -> Text:
+def _bar_segments(segments: list[tuple[int, str, str]], *, width: int = 26) -> Text:
     """把多段数值拼成带颜色的定宽堆叠条（最大余数法）。"""
     total = sum(max(0, count) for count, _, _ in segments)
     bar = Text()

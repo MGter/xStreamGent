@@ -266,13 +266,23 @@ def _open_loop_lacks_thinking(messages: Sequence[Mapping[str, Any]]) -> bool:
 
 
 def _reasoning_fields(
-    model: str, effort: str | None, messages: Sequence[Mapping[str, Any]]
+    model: str,
+    effort: str | None,
+    messages: Sequence[Mapping[str, Any]],
+    off_value: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """思考强度 →（要并入请求体的字段, max_tokens 的下限）；没有配置强度时什么都不加。"""
     if effort is None:
         return {}, 0
     adaptive = uses_adaptive_thinking(model)
     if effort == "off":
+        if off_value is not None:
+            override = off_value.strip()
+            if not override or override.lower() == "omit":
+                return {}, 0
+            if override.lower() in _ADAPTIVE_EFFORT:
+                return {"output_config": {"effort": override.lower()}}, 0
+            return {"thinking": {"type": override}}, 0
         if adaptive and not _can_disable_thinking(model):
             return {"output_config": {"effort": "low"}}, 0  # 关不掉思考：退到最低强度
         return {"thinking": {"type": "disabled"}}, 0
@@ -302,7 +312,12 @@ def build_body(
     system, converted = build_messages(
         messages, keep_tools=bool(specs), thinking=_thinking_store(state)
     )
-    fields, floor = _reasoning_fields(endpoint.model, reasoning_effort(endpoint), converted)
+    fields, floor = _reasoning_fields(
+        endpoint.model,
+        reasoning_effort(endpoint),
+        converted,
+        off_value=endpoint.reasoning_off_value,
+    )
     body: dict[str, Any] = {
         "model": endpoint.model,
         "max_tokens": max(endpoint.max_output_tokens or DEFAULT_MAX_TOKENS, floor),

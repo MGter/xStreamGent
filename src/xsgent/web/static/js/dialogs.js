@@ -446,17 +446,31 @@ export async function settingsDialog() {
     ];
   };
 
+  data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "" };
+  const auxModelField = (key, label) => {
+    const input = h("input", { list: "settings-models", value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
+    return h("label.field", {}, h("span", {}, label), input);
+  };
   const tabs = {
     模型与网络: () => [
       data.override ? h("p.warning", {}, `本会话指定了 ${data.override}，/model default 可跟随默认值`) : null,
       modelField("model", "默认模型"), h("div", {}, button("刷新模型列表", refresh)),
       text("baseUrl", "API Base URL（请求会携带当前 API Key，请只填可信地址）"),
       text("proxy", "HTTP(S) 代理（留空使用系统代理）", { placeholder: "http://127.0.0.1:7890" }),
-      modelField("judgeModel", "目标评估模型（留空跟随主模型）"),
-      ...effortField()],
+      ...effortField(),
+      text("reasoningOffValue", "off 档位 API 参数覆盖（留空用协议默认；填 omit 省略字段）", { placeholder: "none / omit / minimal" }),
+      h("p.dim", {}, "辅助任务模型（留空均跟随主模型，可填便宜快速的小模型）："),
+      auxModelField("title", "会话标题模型"),
+      auxModelField("suggest", "下一问建议模型"),
+      auxModelField("compaction", "上下文压缩模型"),
+      auxModelField("judge", "目标评估模型"),
+      auxModelField("instructions_clean", "指令清洗模型")],
     子代理: subagentTab,
     模型来源: () => providerEditor(data, { defaultBase, addModels }),
-    对话: () => [flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"), ...suggestCountField()],
+    对话: () => [
+      flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"),
+      ...suggestCountField(),
+      text("additionalDirs", "额外工作区目录（每行一个路径；read-only 可读，workspace-write 可写）", { rows: 4, placeholder: "/path/to/shared-lib" })],
     身份: () => [text("userName", "你的名字"), text("agentName", "助手名字"),
       text("soul", "SOUL.md · 助手的人设、语气与习惯", { rows: 8 }), text("userProfile", "USER.md · 关于你的信息与偏好", { rows: 8 }),
       h("p.dim", {}, "两份 Markdown 每轮注入系统提示词，留空即不设置。")],
@@ -508,6 +522,7 @@ export async function settingsDialog() {
       apiKeyEnv: provider.apiKeyEnv ?? "",
       models: Array.isArray(provider.models) ? provider.models : splitModelNames(provider.models ?? ""),
       maxOutputTokens: provider.maxOutputTokens === "" ? null : provider.maxOutputTokens ?? null,
+      reasoningOffValue: provider.reasoningOffValue ?? null,
       enabled: Boolean(provider.enabled),
     }));
   const save = async () => {
@@ -582,6 +597,7 @@ function providerEditor(data, { defaultBase, addModels }) {
       apiKeyEnv: provider.apiKeyEnv ?? "",
       models: Array.isArray(provider.models) ? [...provider.models] : splitModelNames(provider.models),
       maxOutputTokens: provider.maxOutputTokens === "" ? null : provider.maxOutputTokens ?? null,
+      reasoningOffValue: provider.reasoningOffValue ?? null,
       enabled: Boolean(provider.enabled),
     };
   };

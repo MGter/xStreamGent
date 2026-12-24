@@ -46,6 +46,7 @@ _FORM_KEYS = {
     "apiKeyEnv": "api_key_env",
     "models": "models",
     "maxOutputTokens": "max_output_tokens",
+    "reasoningOffValue": "reasoning_off_value",
     "enabled": "enabled",
 }
 
@@ -82,6 +83,7 @@ def provider_row(provider: ProviderConfig) -> dict[str, Any]:
         "models": list(provider.models),
         "available": len(model_catalog.provider_models(provider)),
         "maxOutputTokens": provider.max_output_tokens,
+        "reasoningOffValue": provider.reasoning_off_value or "",
         "enabled": provider.enabled,
         "source": provider.source,
         # 默认来源的地址在“模型”一栏里改；写在 config.toml 里的来源只能在文件里改

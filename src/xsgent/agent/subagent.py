@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from xsgent.agent.orchestration import TaskSpec, swarm_start_schema
 from xsgent.config import (
@@ -34,7 +34,7 @@ SUBAGENT_TOOL_DESCRIPTION = (
     "Delegate a self-contained task to a subagent with a fresh context. Call multiple "
     "`subagent` calls in the same reply to investigate hosts, logs, hypotheses or code "
     "areas in parallel, run specialist triage, or edit disjoint `write_scopes` with "
-    "isolation=\"worktree\". Always set `role` when a listed expert matches. Give complete "
+    'isolation="worktree". Always set `role` when a listed expert matches. Give complete '
     "instructions with acceptance checks. Inherits current permissions; external MCP tools "
     "are opt-in via mcp_servers; returns only the final answer (no user prompts)."
 )
@@ -120,6 +120,29 @@ class SubagentArgs(TaskSpec):
             "以节省上下文；只有任务确实需要查询记忆库或外部服务时再传入对应服务器名。"
         ),
     )
+    wait: bool = Field(
+        default=True,
+        description=(
+            "可选：默认 true 同步等待最终结果。设为 false 时立即返回句柄 "
+            "{agent_id, worktree_id, state, next_action}，"
+            "便于并发做别的事或用 agent_wait/agent_logs 管理。"
+        ),
+    )
+    keep_alive: bool = Field(
+        default=False,
+        description=(
+            "可选：设为 true 时完成后进入 idle（零 token 驻留，不占执行槽位），"
+            "后续可用 agent_send 继续追问并复用同一上下文与 worktree。"
+        ),
+    )
+    worktree_id: str | None = Field(
+        default=None,
+        description="可选：显式绑定或复用已有的 worktree_id（如延续上一个子代理的改动）。",
+    )
+    task_id: str | None = Field(
+        default=None,
+        description="可选：关联的任务 ID，会记录到 worktree 归属与审计快照。",
+    )
 
     @field_validator("reasoning_effort")
     @classmethod
@@ -176,9 +199,124 @@ class SubagentArgs(TaskSpec):
         return cleaned
 
 
-def delegation_schemas(depth: int) -> list[ChatCompletionToolParam]:
-    """主会话可按需启动蜂群，子会话只可继续一次性委派。"""
-    return [subagent_tool_schema(), *([swarm_start_schema()] if depth == 0 else [])]
+# 6 个子 Agent 正交控制小工具
+AGENT_LIST_TOOL = "agent_list"
+AGENT_STATUS_TOOL = "agent_status"
+AGENT_LOGS_TOOL = "agent_logs"
+AGENT_SEND_TOOL = "agent_send"
+AGENT_WAIT_TOOL = "agent_wait"
+AGENT_STOP_TOOL = "agent_stop"
+AGENT_CONTROL_TOOLS: frozenset[str] = frozenset(
+    {
+        AGENT_LIST_TOOL,
+        AGENT_STATUS_TOOL,
+        AGENT_LOGS_TOOL,
+        AGENT_SEND_TOOL,
+        AGENT_WAIT_TOOL,
+        AGENT_STOP_TOOL,
+    }
+)
+
+
+class AgentListArgs(BaseModel):
+    state: str | None = Field(
+        default=None, description="可选：按状态过滤（running / idle / completed / failed 等）"
+    )
+
+
+class AgentIdArgs(BaseModel):
+    agent_id: str = Field(description="子代理短标签 agent_id、child_id 或关联的 task_id")
+
+
+class AgentLogsArgs(BaseModel):
+    agent_id: str = Field(description="子代理短标签 agent_id、child_id 或关联的 task_id")
+    since: int = Field(default=0, ge=0, description="游标：只返回 seq > since 的增量事件")
+    tail: int = Field(default=15, ge=1, le=200, description="最多返回的最新事件条数")
+
+
+class AgentSendArgs(BaseModel):
+    agent_id: str = Field(description="子代理短标签 agent_id、child_id 或关联的 task_id")
+    text: str = Field(description="要投递给子代理的指令或补充信息")
+    wake: bool = Field(
+        default=True,
+        description="true：idle 目标立即唤醒执行新轮；false：仅写入 inbox 不触发模型调用。",
+    )
+
+
+class AgentWaitArgs(BaseModel):
+    agent_ids: list[str] = Field(description="要等待的 agent_id / child_id 列表")
+    until: Literal["done", "idle", "any"] = Field(
+        default="done",
+        description="done：全员到达稳态（idle/终态）；idle：同 done；any：任一到达稳态即返回。",
+    )
+    timeout_seconds: int = Field(default=300, ge=0, le=3600, description="最多等待秒数")
+
+
+class AgentStopArgs(BaseModel):
+    agent_id: str = Field(description="子代理短标签 agent_id、child_id 或关联的 task_id")
+    close: bool = Field(
+        default=False,
+        description="true：彻底关闭 idle/活跃句柄（有改动的 worktree 保留为 committed）。",
+    )
+
+
+def agent_control_schemas(*, include_mutating: bool = True) -> list[ChatCompletionToolParam]:
+    defs: list[tuple[str, str, type[BaseModel]]] = [
+        (
+            AGENT_LIST_TOOL,
+            "列出当前会话的子代理句柄（状态、角色、worktree、inbox、耗时）。只读。",
+            AgentListArgs,
+        ),
+        (
+            AGENT_STATUS_TOOL,
+            "查看单个子代理句柄详情、token、结果摘要及关联 worktree 状态。只读。",
+            AgentIdArgs,
+        ),
+        (
+            AGENT_LOGS_TOOL,
+            "按游标读取子代理增量事件日志，返回 next_since 游标。只读。",
+            AgentLogsArgs,
+        ),
+        (
+            AGENT_WAIT_TOOL,
+            "等待一个或多个异步子代理到达稳态（done/idle/any），避免轮询。",
+            AgentWaitArgs,
+        ),
+    ]
+    if include_mutating:
+        defs.extend(
+            [
+                (
+                    AGENT_SEND_TOOL,
+                    "向 idle/running 子代理发送消息（wake=false 只入队不烧 token）。",
+                    AgentSendArgs,
+                ),
+                (AGENT_STOP_TOOL, "停止或关闭子代理句柄（保留有改动的 worktree）。", AgentStopArgs),
+            ]
+        )
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": desc,
+                "parameters": model.model_json_schema(),
+            },
+        }
+        for name, desc, model in defs
+    ]
+
+
+def delegation_schemas(
+    depth: int, *, include_control: bool = True, include_mutating: bool = True
+) -> list[ChatCompletionToolParam]:
+    """主会话可按需启动蜂群并使用正交控制小工具；子会话只可继续一次性委派。"""
+    tools: list[ChatCompletionToolParam] = [subagent_tool_schema()]
+    if include_control:
+        tools.extend(agent_control_schemas(include_mutating=include_mutating))
+    if depth == 0:
+        tools.append(swarm_start_schema())
+    return tools
 
 
 def subagent_tool_schema() -> ChatCompletionToolParam:

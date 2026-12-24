@@ -307,7 +307,7 @@ async def test_approval_waits_across_reconnects(
 
 
 async def test_interrupt_and_queue(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    """运行中提交斜杠命令会排队；中断丢弃排队并让会话恢复可用。"""
+    """运行中提交斜杠命令会排队；中断保留排队为暂停态，可清空或恢复发送并让会话恢复可用。"""
     gate = asyncio.Event()
     monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(gate=gate))
     async with site.browser() as browser:
@@ -317,7 +317,16 @@ async def test_interrupt_and_queue(site: Site, monkeypatch: pytest.MonkeyPatch) 
         assert site.hub.views[session].queue
         await browser.call("interrupt", session=session)
         meta = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
-        assert meta["meta"]["state"] == "cancelled" and meta["meta"]["queued"] == 0
+        assert (
+            meta["meta"]["state"] == "cancelled"
+            and meta["meta"]["queued"] == 1
+            and meta["meta"]["queuePaused"] is True
+        )
+        await browser.call("queue.clear", session=session)
+        cleared = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["queued"])
+        assert cleared["meta"]["queuePaused"] is False
+        assert not site.hub.views[session].queue
+        assert not site.hub.views[session].queue_paused
         # 任务还没真正开始就被取消，也要能恢复
         view = site.hub.views[session]
         site.hub._start_input(view, "立刻取消")

@@ -78,6 +78,8 @@ class Endpoint:
     headers: tuple[tuple[str, str], ...] = field(default=(), repr=False)
     # 思考强度：REASONING_EFFORTS 之一；None（默认）不发任何相关参数，由服务端决定
     reasoning_effort: str | None = None
+    # off 档位发送的 API 参数值；None 沿用各协议默认值，"omit" 表示省略思考字段
+    reasoning_off_value: str | None = None
 
 
 def reasoning_effort(endpoint: Endpoint) -> str | None:

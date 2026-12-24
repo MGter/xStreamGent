@@ -79,6 +79,27 @@ COMPACTION_SYSTEM_PROMPT = (
 )
 
 
+# 摘要请求因上下文超限失败时，按比例逐次缩小转录预算重试
+_SUMMARY_SHRINK_FACTORS = (1.0, 0.55, 0.30)
+_OVERFLOW_HINTS = (
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "too many tokens",
+    "input exceeds",
+    "request too large",
+    "token limit",
+    "payload too large",
+    "exceeds the context",
+)
+
+
+def _is_context_overflow_error(exc: BaseException) -> bool:
+    """判断异常文本是否表明摘要输入超出了模型上下文窗口。"""
+    text = str(exc).lower()
+    return any(hint in text for hint in _OVERFLOW_HINTS)
+
+
 class CompactionError(RuntimeError):
     """压缩失败：模型请求失败、返回空摘要或检查点写入被拒绝。"""
 
@@ -344,10 +365,9 @@ async def compact_session(
             )
             return None
 
-    # 摘要请求自身也要留在预算内：留出摘要输出与提示词的空间
+    # 摘要请求自身也要留在预算内：留出摘要输出与提示词的空间；超限时缩小预算重试
     summary_reserve = min(4000, max(256, max_context_tokens // 5))
-    input_budget = max(256, max_context_tokens - summary_reserve)
-    transcript = render_transcript(prefix, max(128, input_budget - 400))
+    base_input_budget = max(256, max_context_tokens - summary_reserve)
 
     system_prompt = COMPACTION_SYSTEM_PROMPT
     cleaned_instruction = (instruction or "").strip()
@@ -362,15 +382,6 @@ async def compact_session(
             "evidence status under Requirements and constraints / Work state:\n"
             f"<goal_objective>\n{goal.objective}\n</goal_objective>"
         )
-    request_messages: list[ChatCompletionMessageParam] = [
-        {"role": "system", "content": system_prompt},
-        {
-            "role": "user",
-            "content": (
-                f"Transcript to summarize:\n\n{transcript}\n\nWrite the handoff summary now."
-            ),
-        },
-    ]
 
     deltas: list[str] = []
     final_content: str | None = None
@@ -386,22 +397,53 @@ async def compact_session(
         max_context_tokens,
         keep,
     )
-    try:
-        async for event in llm.stream_turn(request_messages):
-            if isinstance(event, TextDelta):
-                deltas.append(event.text)
-            elif isinstance(event, TurnComplete):
-                final_content = event.turn.content
-                usage = event.usage
-    except Exception as exc:  # 模型失败/网络失败都变成压缩错误；不修改会话日志
+    last_exc: Exception | None = None
+    for attempt, factor in enumerate(_SUMMARY_SHRINK_FACTORS, start=1):
+        attempt_budget = max(128, int((base_input_budget - 400) * factor))
+        transcript = render_transcript(prefix, attempt_budget)
+        request_messages: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"Transcript to summarize:\n\n{transcript}\n\nWrite the handoff summary now."
+                ),
+            },
+        ]
+        deltas = []
+        final_content = None
+        usage = None
+        try:
+            async for event in llm.stream_turn(request_messages):
+                if isinstance(event, TextDelta):
+                    deltas.append(event.text)
+                elif isinstance(event, TurnComplete):
+                    final_content = event.turn.content
+                    usage = event.usage
+            last_exc = None
+            break
+        except Exception as exc:  # 超限则缩小预算重试，否则变成压缩错误且不修改会话日志
+            last_exc = exc
+            if attempt < len(_SUMMARY_SHRINK_FACTORS) and _is_context_overflow_error(exc):
+                _log.warning(
+                    "上下文压缩请求超限，缩小输入预算后重试 session=%s attempt=%d budget=%d：%s",
+                    session.id,
+                    attempt,
+                    attempt_budget,
+                    exc,
+                )
+                continue
+            break
+
+    if last_exc is not None:
         elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
         _log.warning(
             "上下文压缩失败 session=%s 耗时%.2fs：%s",
             session.id,
             elapsed_ms / 1000,
-            exc,
+            last_exc,
         )
-        raise CompactionError(f"摘要请求失败：{exc}") from exc
+        raise CompactionError(f"摘要请求失败：{last_exc}") from last_exc
 
     elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
     summary = (final_content if final_content is not None else "".join(deltas)).strip()

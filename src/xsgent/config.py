@@ -91,8 +91,12 @@ LLM_MAX_RETRIES_ENV = ("XSGENT_LLM_MAX_RETRIES",)
 LLM_TIMEOUT_ENV = ("XSGENT_LLM_TIMEOUT_SECONDS",)
 COMMAND_TIMEOUT_ENV = ("XSGENT_COMMAND_TIMEOUT_SECONDS",)
 JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
+TITLE_MODEL_ENV = ("XSGENT_TITLE_MODEL",)
+SUGGEST_MODEL_ENV = ("XSGENT_SUGGEST_MODEL",)
+COMPACTION_MODEL_ENV = ("XSGENT_COMPACTION_MODEL",)
 INSTRUCTIONS_CLEAN_THRESHOLD_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD",)
 INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
+ADDITIONAL_DIRS_ENV = ("XSGENT_ADDITIONAL_DIRS",)
 MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
 MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
 SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
@@ -238,6 +242,18 @@ class WebSearchConfig(BaseModel):
     timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
 
 
+class AuxModelsConfig(BaseModel):
+    """辅助任务模型配置：按任务指定独立的小/快模型，未配置时跟随主模型或旧字段。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    title: str | None = None
+    suggest: str | None = None
+    compaction: str | None = None
+    judge: str | None = None
+    instructions_clean: str | None = None
+
+
 class ProviderConfig(BaseModel):
     """一个模型来源：地址、密钥、接口形式与它提供的模型。"""
 
@@ -251,6 +267,7 @@ class ProviderConfig(BaseModel):
     api_key_env: str | None = None  # 有值时优先从这个环境变量取密钥
     models: tuple[str, ...] = ()  # 手动指定的模型；空表示用接口返回的全部
     max_output_tokens: int | None = None  # 单次回复的输出上限（Anthropic 必填，默认 8192）
+    reasoning_off_value: str | None = None  # off 档位发送的 API 参数值；"omit" 表示省略字段
     enabled: bool = True
     source: str = "ui"  # "config"：写在 config.toml 里，界面只读；"ui"：设置界面管理
 
@@ -275,6 +292,7 @@ class Settings(BaseModel):
     api: str = DEFAULT_API_KIND  # 默认来源（上面两项）的接口形式
     providers: tuple[ProviderConfig, ...] = ()  # 其余模型来源（config.toml 与设置界面）
     reasoning_effort: str | None = None  # 思考强度；None 表示不发参数
+    reasoning_off_value: str | None = None  # 默认来源 off 档位的 API 参数值；"omit" 表示省略
     proxy: str | None = None  # 未指定时由 SDK 读取系统代理
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（模型未上报窗口时的兜底）
@@ -287,10 +305,12 @@ class Settings(BaseModel):
     llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES  # 模型请求自动重试次数
     llm_timeout_seconds: int = DEFAULT_LLM_TIMEOUT_SECONDS  # 单次模型请求超时（秒）
     command_timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS  # run_command 默认超时（秒）
-    judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型
+    aux_models: AuxModelsConfig = AuxModelsConfig()  # 辅助任务模型统一配置
+    additional_dirs: tuple[Path, ...] = ()  # 额外加入工作区的本地目录（workspace-write 可写）
+    judge_model: str | None = None  # /goal 评估器用的模型；None 表示用主模型（兼容旧字段）
     # 项目指令（AGENTS.md 等）估算超过这么多 tokens 时先经模型清洗再注入；None 表示关闭
     instructions_clean_threshold: int | None = DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD
-    instructions_clean_model: str | None = None  # 清洗用的模型；None 表示跟随主模型
+    instructions_clean_model: str | None = None  # 清洗用的模型；None 表示跟随主模型（兼容旧字段）
     suggest_next: bool = True  # TUI/Web：每次回答后生成下一问建议
     suggest_count: int = DEFAULT_SUGGEST_COUNT  # 每次生成几条下一问建议（1-5）
     animate_status: bool = True  # TUI：活动状态栏动画；关闭后只显示静态符号
@@ -775,6 +795,13 @@ def build_provider(data: Mapping[str, object], *, source: str = "ui") -> Provide
     enabled = data.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ValueError(f"{prefix} enabled 必须是 true 或 false")
+    raw_off = data.get("reasoning_off_value")
+    if raw_off is None:
+        reasoning_off_value: str | None = None
+    elif not isinstance(raw_off, str):
+        raise ValueError(f"{prefix} reasoning_off_value 必须是字符串")
+    else:
+        reasoning_off_value = raw_off.strip()
     return ProviderConfig(
         id=provider_id,
         name=_normalize_picker_text(
@@ -786,9 +813,107 @@ def build_provider(data: Mapping[str, object], *, source: str = "ui") -> Provide
         api_key_env=key_env or None,
         models=tuple(models),
         max_output_tokens=limit,
+        reasoning_off_value=reasoning_off_value,
         enabled=enabled,
         source=source,
     )
+
+
+def _parse_aux_models(
+    env: Mapping[str, str],
+    file_cfg: Mapping[str, object],
+    *,
+    judge_model: str | None,
+    instructions_clean_model: str | None,
+) -> AuxModelsConfig:
+    """解析 [aux_models] 与环境变量；未填时回退到旧字段 judge_model / instructions_clean_model。"""
+    raw = file_cfg.get("aux_models")
+    table: Mapping[str, object] = {}
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ConfigError("配置文件中的 aux_models 必须是 [aux_models] 表")
+        table = raw
+
+    def pick_task(
+        key: str,
+        env_keys: Sequence[str],
+        legacy: str | None = None,
+    ) -> str | None:
+        for env_key in env_keys:
+            val = env.get(env_key)
+            if val is not None and val.strip():
+                return normalize_model_name(val, f"aux_models.{key}")
+        raw_val = table.get(key)
+        if raw_val is not None:
+            if not isinstance(raw_val, str):
+                raise ConfigError(f"aux_models.{key} 必须是字符串")
+            cleaned = raw_val.strip()
+            return normalize_model_name(cleaned, f"aux_models.{key}") if cleaned else None
+        if legacy is not None and legacy.strip():
+            return normalize_model_name(legacy, f"aux_models.{key}")
+        return None
+
+    try:
+        return AuxModelsConfig(
+            title=pick_task("title", TITLE_MODEL_ENV),
+            suggest=pick_task("suggest", SUGGEST_MODEL_ENV),
+            compaction=pick_task("compaction", COMPACTION_MODEL_ENV),
+            judge=pick_task("judge", JUDGE_MODEL_ENV, judge_model),
+            instructions_clean=pick_task(
+                "instructions_clean", INSTRUCTIONS_CLEAN_MODEL_ENV, instructions_clean_model
+            ),
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+
+
+def resolve_aux_model(settings: Settings, task: str, fallback: str | None = None) -> str:
+    """按辅助任务名解析模型；未单独配置时回退到 fallback 或当前主模型。"""
+    aux = settings.aux_models
+    configured: str | None = None
+    if task == "title":
+        configured = aux.title
+    elif task == "suggest":
+        configured = aux.suggest
+    elif task == "compaction":
+        configured = aux.compaction
+    elif task == "judge":
+        configured = aux.judge or settings.judge_model
+    elif task == "instructions_clean":
+        configured = aux.instructions_clean or settings.instructions_clean_model
+    if configured:
+        return configured
+    return fallback or settings.model
+
+
+def _parse_additional_dirs(
+    env: Mapping[str, str],
+    file_cfg: Mapping[str, object],
+) -> tuple[Path, ...]:
+    """解析多目录工作区配置（[workspace].additional_dirs、顶层 additional_dirs 或环境变量）。"""
+    env_raw = _pick(env, ADDITIONAL_DIRS_ENV, {}, "additional_dirs")
+    items: list[str] = []
+    if env_raw:
+        items.extend(part.strip() for part in env_raw.split(os.pathsep) if part.strip())
+    else:
+        workspace_cfg = file_cfg.get("workspace")
+        raw: object = None
+        if isinstance(workspace_cfg, dict) and "additional_dirs" in workspace_cfg:
+            raw = workspace_cfg.get("additional_dirs")
+        elif "additional_dirs" in file_cfg:
+            raw = file_cfg.get("additional_dirs")
+        if raw is not None:
+            if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+                raise ConfigError("additional_dirs 必须是字符串数组")
+            items.extend(v.strip() for v in raw if v.strip())
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for raw_dir in items:
+        path = Path(os.path.abspath(os.path.expanduser(raw_dir)))
+        if path not in seen:
+            seen.add(path)
+            resolved.append(path)
+    return tuple(resolved)
 
 
 def _parse_providers(file_cfg: Mapping[str, object]) -> tuple[ProviderConfig, ...]:
@@ -845,6 +970,7 @@ def save_providers(providers: Sequence[ProviderConfig]) -> None:
                 "api_key_env": provider.api_key_env or "",
                 "models": list(provider.models),
                 "max_output_tokens": provider.max_output_tokens,
+                "reasoning_off_value": provider.reasoning_off_value,
                 "enabled": provider.enabled,
             }
             for provider in providers
@@ -1298,6 +1424,20 @@ def load_settings(
     instructions_clean_model = _pick(
         env, INSTRUCTIONS_CLEAN_MODEL_ENV, file_cfg, "instructions_clean_model"
     )
+    aux_models = _parse_aux_models(
+        env,
+        file_cfg,
+        judge_model=judge_model,
+        instructions_clean_model=instructions_clean_model,
+    )
+    additional_dirs = _parse_additional_dirs(env, file_cfg)
+    raw_reasoning_off = file_cfg.get("reasoning_off_value")
+    if raw_reasoning_off is None:
+        reasoning_off_value: str | None = None
+    elif not isinstance(raw_reasoning_off, str):
+        raise ConfigError("reasoning_off_value 必须是字符串")
+    else:
+        reasoning_off_value = raw_reasoning_off.strip()
     checkpoints_raw = env.get("XSGENT_CHECKPOINTS", file_cfg.get("checkpoints", True))
     checkpoints = str(checkpoints_raw).strip().lower() not in ("0", "false", "no", "off")
     max_subagent_depth = _pick_int(
@@ -1381,6 +1521,7 @@ def load_settings(
         api=api,
         providers=providers,
         reasoning_effort=reasoning_effort,
+        reasoning_off_value=reasoning_off_value,
         model=model,
         max_context_tokens=max_context_tokens,
         max_context_tokens_explicit=max_context_tokens_explicit,
@@ -1392,9 +1533,11 @@ def load_settings(
         llm_max_retries=llm_max_retries,
         llm_timeout_seconds=llm_timeout_seconds,
         command_timeout_seconds=command_timeout_seconds,
-        judge_model=judge_model,
+        aux_models=aux_models,
+        additional_dirs=additional_dirs,
+        judge_model=aux_models.judge or judge_model,
         instructions_clean_threshold=instructions_clean_threshold,
-        instructions_clean_model=instructions_clean_model,
+        instructions_clean_model=aux_models.instructions_clean or instructions_clean_model,
         checkpoints=checkpoints,
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,

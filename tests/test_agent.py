@@ -187,7 +187,18 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "command_kill",
         "todo_write",
         "subagent",
+        "agent_list",
+        "agent_status",
+        "agent_logs",
+        "agent_wait",
+        "agent_send",
+        "agent_stop",
         "swarm_start",
+        "worktree_list",
+        "worktree_status",
+        "worktree_diff",
+        "worktree_apply",
+        "worktree_rm",
     ]
 
 

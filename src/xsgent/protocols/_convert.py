@@ -7,8 +7,11 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import re
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -22,6 +25,137 @@ ERROR_PREFIX = "错误："  # xsgent 的工具用这个前缀表示执行失败
 
 _SYSTEM_ROLES = ("system", "developer")
 _DATA_URI = re.compile(r"^data:([^;,]*)((?:;[^;,]*)*),(.*)$", re.DOTALL)
+
+# 发送给模型的图片预处理默认上限（防止长截图/超大原图被自定义模型服务拒绝）
+DEFAULT_IMAGE_MAX_DIM = 2048
+DEFAULT_IMAGE_MAX_ASPECT = 8.0
+DEFAULT_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def probe_image_size(data: bytes) -> tuple[int, int] | None:
+    """用标准库快速读取 PNG / JPEG / GIF / WebP 的 (width, height)，不依赖 Pillow。"""
+    if len(data) < 24:
+        return None
+    # PNG: 8 字节签名 + length + "IHDR" + width(4) + height(4)
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", data[16:24])
+        return (width, height) if width > 0 and height > 0 else None
+    # GIF: "GIF87a"/"GIF89a" + width(2 LE) + height(2 LE)
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        width, height = struct.unpack("<HH", data[6:10])
+        return (width, height) if width > 0 and height > 0 else None
+    # JPEG: 扫描 SOF 段
+    if data[:2] == b"\xff\xd8":
+        index = 2
+        length = len(data)
+        while index + 9 <= length:
+            if data[index] != 0xFF:
+                break
+            marker = data[index + 1]
+            index += 2
+            if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7):
+                continue
+            if index + 2 > length:
+                break
+            seg_len = struct.unpack(">H", data[index : index + 2])[0]
+            if marker in (
+                0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+            ):
+                if index + 7 > length:
+                    break
+                height, width = struct.unpack(">HH", data[index + 3 : index + 7])
+                return (width, height) if width > 0 and height > 0 else None
+            if seg_len < 2:
+                break
+            index += seg_len
+        return None
+    # WebP: "RIFF" + size + "WEBP"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+        chunk = data[12:16]
+        if chunk == b"VP8X":
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+            return (width, height)
+        if chunk == b"VP8L" and len(data) >= 25:
+            bits = struct.unpack("<I", data[21:25])[0]
+            return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+    return None
+
+
+def needs_image_preprocessing(
+    data: bytes,
+    *,
+    max_dim: int = DEFAULT_IMAGE_MAX_DIM,
+    max_aspect_ratio: float = DEFAULT_IMAGE_MAX_ASPECT,
+    max_bytes: int = DEFAULT_IMAGE_MAX_BYTES,
+) -> bool:
+    """判断图片是否过大、过长或长宽比极端（易被自定义多模态接口拒收）。"""
+    if len(data) > max_bytes:
+        return True
+    size = probe_image_size(data)
+    if size is None:
+        return False
+    width, height = size
+    long_side = max(width, height)
+    short_side = max(1, min(width, height))
+    return long_side > max_dim or (long_side / short_side) > max_aspect_ratio
+
+
+def normalize_image_data_uri(
+    url: str,
+    *,
+    max_dim: int = DEFAULT_IMAGE_MAX_DIM,
+    max_aspect_ratio: float = DEFAULT_IMAGE_MAX_ASPECT,
+    max_bytes: int = DEFAULT_IMAGE_MAX_BYTES,
+) -> str:
+    """对超出尺寸/体积/长宽比的 data URI 图片做等比缩放与压缩；未装 Pillow 时原样透传。"""
+    parsed = parse_data_uri(url)
+    if parsed is None:
+        return url
+    _media_type, b64_payload = parsed
+    try:
+        raw = base64.b64decode(b64_payload, validate=False)
+    except Exception:
+        return url
+    if not needs_image_preprocessing(
+        raw, max_dim=max_dim, max_aspect_ratio=max_aspect_ratio, max_bytes=max_bytes
+    ):
+        return url
+    try:
+        from PIL import Image  # pyright: ignore[reportMissingImports]  # 可选依赖
+    except ImportError:
+        return url
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                return url
+            # 极端长截图：若长宽比仍超过上限，先按安全上限裁掉超出部分或等比缩小
+            long_side = max(width, height)
+            scale = min(1.0, max_dim / long_side)
+            if scale < 1.0:
+                new_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+                img = img.resize(new_size, Image.Resampling.LANCZOS)
+            # 统一转 RGB 以便 JPEG 高效压缩；保留小 PNG 的透明通道需求则优先 JPEG 兜底
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            for quality in (85, 72, 58, 45):
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=quality, optimize=True)
+                encoded = buf.getvalue()
+                if len(encoded) <= max_bytes:
+                    new_b64 = base64.b64encode(encoded).decode("ascii")
+                    return f"data:image/jpeg;base64,{new_b64}"
+            # 仍超出体积时再做一轮尺寸减半
+            half = (max(1, img.width // 2), max(1, img.height // 2))
+            img = img.resize(half, Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=60, optimize=True)
+            new_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/jpeg;base64,{new_b64}"
+    except Exception:
+        return url
 
 
 @dataclass(frozen=True)
@@ -118,7 +252,7 @@ def _user_parts(content: Any) -> tuple[TextPart | ImagePart, ...]:
             image = part.get("image_url")
             url = image.get("url") if isinstance(image, Mapping) else image
             if isinstance(url, str) and url.strip():
-                parts.append(ImagePart(url.strip()))
+                parts.append(ImagePart(normalize_image_data_uri(url.strip())))
         elif isinstance(part.get("text"), str) and part["text"].strip():
             parts.append(TextPart(part["text"]))
     return tuple(parts)

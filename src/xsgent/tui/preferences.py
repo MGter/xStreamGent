@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, ValidationError
@@ -14,6 +15,7 @@ from xsgent.config import (
     API_KINDS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    AuxModelsConfig,
     Settings,
     load_saved_providers,
     merge_providers,
@@ -169,12 +171,19 @@ def save_settings(base: Settings, settings: Settings) -> None:
         "base_url",
         "proxy",
         "judge_model",
+        "reasoning_off_value",
         *_OPTIONAL_MODEL_FIELDS,
         *_CHOICE_FIELDS,
         *_BOOL_FIELDS,
         *_INT_FIELDS,
     )
-    changes = {k: getattr(settings, k) for k in fields if getattr(settings, k) != getattr(base, k)}
+    changes: dict[str, Any] = {
+        k: getattr(settings, k) for k in fields if getattr(settings, k) != getattr(base, k)
+    }
+    if settings.aux_models != base.aux_models:
+        changes["aux_models"] = settings.aux_models.model_dump()
+    if settings.additional_dirs != base.additional_dirs:
+        changes["additional_dirs"] = [str(p) for p in settings.additional_dirs]
     _write(xsgent_home() / "tui-settings.json", changes)
 
 
@@ -192,6 +201,8 @@ def load_tui_settings(base: Settings) -> Settings:
         data = json.loads((xsgent_home() / "tui-settings.json").read_text(encoding="utf8"))
         if not isinstance(data, dict) or not data:
             return _with_saved_providers(base)
+        aux_raw = data.pop("aux_models", None)
+        dirs_raw = data.pop("additional_dirs", None)
         flags = {k: data.pop(k) for k in _BOOL_FIELDS if k in data}
         choices = {k: data.pop(k) for k in _CHOICE_FIELDS if k in data}
         ints = {k: data.pop(k) for k in _INT_FIELDS if k in data}
@@ -230,6 +241,32 @@ def load_tui_settings(base: Settings) -> Settings:
         if "max_active_subagents" in ints:
             val = ints["max_active_subagents"]
             flags["max_active_subagents"] = val if 1 <= val <= 32 else base.max_active_subagents
+        if isinstance(aux_raw, dict):
+            aux_updates: dict[str, str | None] = {}
+            for task_key in ("title", "suggest", "compaction", "judge", "instructions_clean"):
+                if task_key in aux_raw:
+                    raw_val = aux_raw[task_key]
+                    if raw_val is None or raw_val == "":
+                        aux_updates[task_key] = None
+                    elif isinstance(raw_val, str):
+                        aux_updates[task_key] = normalize_model_name(
+                            raw_val, f"aux_models.{task_key}"
+                        )
+            if aux_updates:
+                flags["aux_models"] = base.aux_models.model_copy(update=aux_updates)
+        if isinstance(dirs_raw, list) and all(isinstance(item, str) for item in dirs_raw):
+            import os
+            from pathlib import Path
+
+            flags["additional_dirs"] = tuple(
+                Path(os.path.abspath(os.path.expanduser(item.strip())))
+                for item in dirs_raw
+                if item.strip()
+            )
+        if "reasoning_off_value" in data:
+            raw_off = data.pop("reasoning_off_value")
+            if raw_off is None or isinstance(raw_off, str):
+                flags["reasoning_off_value"] = raw_off.strip() if isinstance(raw_off, str) else None
         if any(not isinstance(flags[k], bool) for k in _BOOL_FIELDS if k in flags) or any(
             v is not None and not isinstance(v, str) for v in data.values()
         ):
@@ -241,6 +278,10 @@ def load_tui_settings(base: Settings) -> Settings:
             data.get("proxy", base.proxy) or "",
             data.get("judge_model", base.judge_model) or "",
         )
+        if isinstance(flags.get("aux_models"), AuxModelsConfig):
+            aux = flags["aux_models"]
+            if aux.judge and not settings.judge_model:
+                settings = settings.model_copy(update={"judge_model": aux.judge})
         settings = _with_saved_providers(settings)
         return settings.model_copy(update=flags) if flags else settings
     except (ValueError, OSError):

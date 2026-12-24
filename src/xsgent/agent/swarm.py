@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from xsgent.agent.git_state import Worktree
     from xsgent.agent.loop import Agent
     from xsgent.agent.session import Session
+    from xsgent.agent.worktrees import WorktreeRecord, WorktreeStore
 
 WorkerState = Literal["starting", "active", "asleep", "stopped", "failed"]
 WORKER_TASK_TIMEOUT = 1800.0
@@ -96,7 +97,9 @@ class Worker:
     verifier: bool
     agent: Agent
     session: Session
+    isolation: Literal["none", "worktree"] = "none"
     worktree: Worktree | None = None
+    active_worktree_id: str | None = None
     state: WorkerState = "starting"
     current: str | None = None
     completed: int = 0
@@ -108,7 +111,12 @@ class Worker:
     def line(self) -> str:
         role = self.spec.name if self.spec else "general"
         doing = f" → {self.current}" if self.current else ""
-        where = f" worktree:{self.worktree.branch}" if self.worktree else ""
+        if self.active_worktree_id:
+            where = f" wt:{self.active_worktree_id}"
+        elif self.worktree:
+            where = f" worktree:{self.worktree.branch}"
+        else:
+            where = ""
         return f"@{self.name} [{role}] {self.state}{doing} 完成 {self.completed}{where}"
 
 
@@ -145,6 +153,14 @@ class SwarmRuntime:
         self.started_mono = time.monotonic()
         self.review_approvals = 0
         self.review_rejections = 0
+        self._worktree_store: WorktreeStore | None = None
+
+    def worktree_store(self) -> WorktreeStore:
+        if self._worktree_store is None:
+            from xsgent.agent.worktrees import WorktreeStore
+
+            self._worktree_store = WorktreeStore(self.registry.root)
+        return self._worktree_store
 
     # ---- worker 生命周期 ---------------------------------------------------------
 
@@ -165,7 +181,8 @@ class SwarmRuntime:
             if role and spec is None:
                 raise ToolError(f"没有专家 {role}；可用：{', '.join(self.experts) or '无'}")
             verifier = role == "verifier"
-            mode = isolation or (spec.isolation if spec else "none")
+            raw_mode = isolation or (spec.isolation if spec else "none")
+            mode: Literal["none", "worktree"] = "worktree" if raw_mode == "worktree" else "none"
             registry = self.registry
             if spec is not None and spec.tools == "read_only":
                 registry = registry.fork(include=lambda tool: tool.read_only)
@@ -173,27 +190,17 @@ class SwarmRuntime:
                 registry = registry.fork(
                     include=lambda tool: tool.read_only or tool.name == "run_command"
                 )
-            worktree = None
             if mode == "worktree" and self.registry.remote is not None:
-                mode = "none"  # 远程工作区暂不支持 worktree，降级为共享工作区
-            if mode == "worktree" and not verifier:
-                from xsgent.agent.git_state import (
-                    GitStateError,
-                    create_worktree,
-                    subpath_in_worktree,
-                )
+                from xsgent.agent.worktrees import ERR_UNSUPPORTED_REMOTE
 
-                try:
-                    worktree = await asyncio.to_thread(
-                        create_worktree, self.registry.root, f"swarm-{name}"
-                    )
-                except (GitStateError, OSError) as exc:
-                    raise ToolError(f"创建 worktree 失败：{exc}；可改用 isolation=none") from exc
-                registry = registry.fork(root=subpath_in_worktree(worktree, self.registry.root))
+                raise ToolError(
+                    f"{ERR_UNSUPPORTED_REMOTE}：远程工作区不支持 worktree 隔离；"
+                    '请改用 isolation="none" 串行修改。'
+                )
             registry = registry.fork(extra=self._worker_tools(name, verifier))
             note = (VERIFIER_NOTE if verifier else WORKER_NOTE).format(name=name)
             agent, session = await self.factory(name, spec, registry, note)
-            worker = Worker(name, spec, verifier, agent, session, worktree)
+            worker = Worker(name, spec, verifier, agent, session, isolation=mode)
             self.workers[name] = worker
             worker.loop = asyncio.create_task(self._run_worker(worker), name=f"swarm:{name}")
         self.notice(f"蜂群加入 @{name}（{spec.title if spec else '通用'}）")
@@ -263,16 +270,57 @@ class SwarmRuntime:
                 f"#{p.seq} @{p.author}: {p.text}" for p in mentions
             )
         where = ""
-        if worker.worktree is not None:
-            wt_self = worker.worktree
-            where = f"\n你在独立 worktree 里工作：{wt_self.path}（分支 {wt_self.branch}）。"
-        if worker.verifier:
-            owner_worker = self.workers.get(task.owner or "")
-            if owner_worker is not None and owner_worker.worktree is not None:
-                wt = owner_worker.worktree
+        task_wt: WorktreeRecord | None = None
+        saved_agent_registry: ToolRegistry | None = None
+        if not worker.verifier:
+            need_wt = (task.isolation == "worktree") or (
+                task.isolation is None and worker.isolation == "worktree"
+            )
+            if need_wt:
+                if self.registry.remote is not None:
+                    from xsgent.agent.worktrees import ERR_UNSUPPORTED_REMOTE
+
+                    with contextlib.suppress(BoardError):
+                        await self.board.release(
+                            task.id,
+                            worker.name,
+                            f"{ERR_UNSUPPORTED_REMOTE}：远程工作区不支持 worktree",
+                            attempt=attempt,
+                        )
+                    worker.current = None
+                    return
+                try:
+                    task_wt = await self._acquire_task_worktree(worker, task)
+                except Exception as exc:
+                    with contextlib.suppress(BoardError):
+                        await self.board.release(
+                            task.id, worker.name, f"准备工作树失败：{exc}", attempt=attempt
+                        )
+                    self.notice(f"@{worker.name} 为 {task.id} 准备 worktree 失败：{exc}")
+                    worker.current = None
+                    return
+                from xsgent.agent.git_state import subpath_in_worktree
+
+                worker.active_worktree_id = task_wt.id
+                worker.worktree = task_wt.to_worktree()
+                wt_root = subpath_in_worktree(task_wt.to_worktree(), self.registry.root)
+                saved_agent_registry = worker.agent._registry
+                worker.agent._registry = saved_agent_registry.fork(root=wt_root)
                 where = (
-                    f"\n作者的改动在 worktree {wt.path}（git -C {wt.path} diff {wt.base[:12]}）。"
+                    f"\n你在任务专属 worktree 里工作：{task_wt.id}"
+                    f"（目录 {task_wt.path}，分支 {task_wt.branch}）。"
                 )
+        if worker.verifier:
+            if task.worktree_id:
+                where = await self._verifier_worktree_brief(task.worktree_id)
+            else:
+                owner_worker = self.workers.get(task.owner or "")
+                if owner_worker is not None and owner_worker.worktree is not None:
+                    wt = owner_worker.worktree
+                    where = (
+                        f"\n作者的改动在 worktree {wt.path}"
+                        f"（git -C {wt.path} diff {wt.base[:12]}）。"
+                    )
             prompt = (
                 f"请验收 {task.id}（作者 @{task.owner}）。\n"
                 f"{self.board.detail(task.id)}{where}{extra}\n\n"
@@ -293,6 +341,8 @@ class SwarmRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if task_wt is not None:
+                await self._finish_task_worktree(worker, task, task_wt)
             if not worker.verifier:
                 with contextlib.suppress(BoardError):
                     await self.board.release(
@@ -301,6 +351,10 @@ class SwarmRuntime:
             self.notice(f"@{worker.name} 处理 {task.id} 失败：{exc}")
             worker.current = None
             return
+        finally:
+            if saved_agent_registry is not None:
+                worker.agent._registry = saved_agent_registry
+            worker.active_worktree_id = None
         current = self.board.tasks[task.id]
         if worker.verifier:
             if current.status == "in_review":  # 没调 task_review：按回答文字判断
@@ -310,8 +364,8 @@ class SwarmRuntime:
                         task.id, worker.name, approve=approve, feedback=answer[-1500:]
                     )
         else:
-            if worker.worktree is not None:
-                await self._commit_worktree(worker, task)
+            if task_wt is not None:
+                await self._finish_task_worktree(worker, task, task_wt)
             if current.status == "in_progress" and current.owner == worker.name:
                 # 模型忘了提交：用最终回答作为结果代为提交
                 with contextlib.suppress(BoardError):
@@ -325,14 +379,57 @@ class SwarmRuntime:
             worker.completed += 1
         worker.current = None
 
-    async def _commit_worktree(self, worker: Worker, task: BoardTask) -> None:
-        from xsgent.agent.git_state import GitStateError, finish_worktree
+    async def _acquire_task_worktree(self, worker: Worker, task: BoardTask) -> WorktreeRecord:
+        """按任务建树或复用已有 worktree（退回重做/失败重领复用原树）。"""
+        store = self.worktree_store()
+        if task.worktree_id:
+            return await asyncio.to_thread(store.reopen, task.worktree_id)
+        rec = await asyncio.to_thread(
+            store.create,
+            f"wt-{task.id}",
+            task_id=task.id,
+            child_id=worker.session.id,
+            write_scopes=task.write_scopes or None,
+            remote=self.registry.remote,
+        )
+        await self.board.set_worktree(task.id, rec.id, actor=worker.name)
+        return rec
 
-        assert worker.worktree is not None
+    async def _finish_task_worktree(
+        self, worker: Worker, task: BoardTask, task_wt: WorktreeRecord
+    ) -> None:
+        from xsgent.agent.worktrees import WorktreeError
+
+        store = self.worktree_store()
         try:
-            await asyncio.to_thread(finish_worktree, worker.worktree, f"{task.id}: {task.subject}")
-        except (GitStateError, OSError) as exc:
-            self.notice(f"@{worker.name} 提交 worktree 失败：{exc}")
+            rec = await asyncio.to_thread(store.finish, task_wt.id, f"{task.id}: {task.subject}")
+            if rec.state == "committed":
+                worker.worktree = rec.to_worktree()
+            elif rec.state == "discarded":
+                worker.worktree = None
+        except (WorktreeError, OSError) as exc:
+            self.notice(f"@{worker.name} 提交任务 worktree {task_wt.id} 失败：{exc}")
+
+    async def _verifier_worktree_brief(self, wt_id: str) -> str:
+        from xsgent.agent.worktrees import WorktreeError
+
+        store = self.worktree_store()
+        try:
+            st = await asyncio.to_thread(store.status, wt_id)
+        except WorktreeError:
+            return f"\n任务关联 worktree：{wt_id}（读取状态失败，可用 worktree_status 检查）"
+        lines = [
+            f"\n任务 worktree：{st['id']}（分支 {st['branch']}，状态 {st['state']}）",
+            f"改动统计：{st.get('diff_stat') or '（无改动）'}",
+        ]
+        if st.get("changed_files"):
+            lines.append(f"改动文件：{', '.join(st['changed_files'][:30])}")
+        if st.get("out_of_scope_files"):
+            lines.append(f"⚠ 越界文件：{', '.join(st['out_of_scope_files'])}")
+        if st.get("dirty_overlaps"):
+            lines.append(f"⚠ 与主工作区重叠：{', '.join(st['dirty_overlaps'])}")
+        lines.append(f'可用 worktree_diff(worktree_id="{wt_id}") 查看 diff。')
+        return "\n".join(lines)
 
     async def close(self) -> str:
         """结束蜂群：停掉所有 worker，返回 worktree 去向说明。"""
@@ -346,15 +443,14 @@ class SwarmRuntime:
         for worker in self.workers.values():
             with contextlib.suppress(Exception):
                 await worker.agent.aclose()
-        kept = [w.worktree for w in self.workers.values() if w.worktree is not None]
-        if not kept:
+        kept_ids = [t.worktree_id for t in self.board.tasks.values() if t.worktree_id]
+        if not kept_ids:
             return ""
         lines = "\n".join(
-            f"  {wt.branch}：{wt.path}（清理：git worktree remove --force {wt.path} && "
-            f"git branch -D {wt.branch}）"
-            for wt in kept
+            f"  {wt_id}（审阅：worktree_diff / 合并：worktree_apply / 清理：worktree_rm）"
+            for wt_id in dict.fromkeys(kept_ids)
         )
-        return f"蜂群的 worktree 仍保留（未合并的改动不会丢）：\n{lines}"
+        return f"蜂群任务关联的 worktree 仍保留（未合并的改动不会丢）：\n{lines}"
 
     def status(self) -> str:
         people = (
@@ -403,9 +499,7 @@ class SwarmRuntime:
 
         async def task_get(args: TaskIdArgs, context: ToolContext) -> str:
             del context
-            return _board_call(
-                lambda: board.detail(args.task_id, summary_only=args.summary_only)
-            )
+            return _board_call(lambda: board.detail(args.task_id, summary_only=args.summary_only))
 
         async def task_create(args: TaskCreateArgs, context: ToolContext) -> str:
             del context
@@ -416,6 +510,7 @@ class SwarmRuntime:
                     blocked_by=args.blocked_by,
                     write_scopes=args.write_scopes,
                     role=args.role,
+                    isolation=args.isolation,
                     actor=actor,
                 )
             except BoardError as exc:
@@ -630,14 +725,33 @@ class SwarmRuntime:
             return "\n".join([self.status(), *notes])
 
         async def swarm_merge(args: MergeArgs, context: ToolContext) -> str:
+            import json as _json
+
+            from xsgent.agent.worktrees import WorktreeError
+
             if context.effective_policy.mode is SandboxMode.READ_ONLY and not args.check_only:
                 raise ToolError("只读模式不能合并 worktree")
-            worker = self.workers.get(args.worker.lstrip("@"))
-            if worker is None or worker.worktree is None:
-                raise ToolError(f"@{args.worker} 不存在或没有 worktree")
-            return await asyncio.to_thread(
-                _apply_worktree, worker.worktree, self.registry.root, args.check_only
-            )
+            target = (args.worktree_id or args.task_id or args.worker or "").strip().lstrip("@")
+            if not target:
+                raise ToolError("请提供 worktree_id、task_id 或 worker")
+            # 若传入的是 worker 名且能匹配到该 worker 最近任务的 worktree_id，优先解析
+            worker = self.workers.get(target)
+            if worker is not None and worker.worktree is not None:
+                ref = worker.worktree.path.name
+            elif target in self.board.tasks and self.board.tasks[target].worktree_id:
+                ref = str(self.board.tasks[target].worktree_id)
+            else:
+                ref = target
+            try:
+                data = await asyncio.to_thread(
+                    self.worktree_store().apply,
+                    ref,
+                    check_only=args.check_only,
+                    cleanup=args.cleanup,
+                )
+            except WorktreeError as exc:
+                raise ToolError(exc.to_tool_message()) from exc
+            return _json.dumps(data, ensure_ascii=False, indent=2)
 
         tools += [
             Tool(
@@ -718,6 +832,10 @@ class TaskCreateArgs(TaskSpec):
     subject: str = Field(description="一句话任务标题")
     description: str = Field(default="", description="要做什么、完成标准、注意事项")
     blocked_by: list[str] = Field(default_factory=list, description="依赖的任务 id")
+    isolation: Literal["none", "worktree"] | None = Field(
+        default=None,
+        description="可选：任务级工作树隔离（worktree = 独立分支，退回重做复用同树）。",
+    )
 
 
 class PostArgs(BaseModel):
@@ -774,8 +892,11 @@ class WaitArgs(BaseModel):
 
 
 class MergeArgs(BaseModel):
-    worker: str
+    worker: str = Field(default="", description="兼容旧参数：worker 名")
+    task_id: str | None = Field(default=None, description="按任务 ID 合并其绑定的 worktree")
+    worktree_id: str | None = Field(default=None, description="按 worktree_id 合并")
     check_only: bool = False
+    cleanup: bool = False
 
 
 def parse_swarm_args(argument: str) -> tuple[str, int]:

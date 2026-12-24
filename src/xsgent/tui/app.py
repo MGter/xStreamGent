@@ -2882,6 +2882,7 @@ class XsgentApp(App[None]):
                 confine_to_root=confines_to_workspace(view.session.permission),
                 provider=self._provider_for(view.root),
                 web_search=self._settings.web_search,
+                additional_roots=self._settings.additional_dirs,
             )
             turn_kwargs = _swarm_kwargs(swarm_workers)
             if read_only_turn:
