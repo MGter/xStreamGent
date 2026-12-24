@@ -1251,3 +1251,152 @@ async def test_workspaces_reorder_persists_and_broadcasts(site: Site) -> None:
         for bad in ("/p/a", [123], [""]):
             reply = await browser.reply("workspaces.reorder", order=bad)
             assert "无效的工作区顺序" in reply["error"]
+
+
+async def test_session_feedback_persists_toggles_and_replays(site: Site) -> None:
+    """Web 回答点赞/点踩：写入会话日志、广播条目更新、支持切换与取消、重开会话可恢复。"""
+    session = site.hub.store.create(site.root)
+    session.append_message({"role": "user", "content": "问题 1"})
+    session.append_message({"role": "assistant", "content": "中间播报"})
+    session.append_message({"role": "assistant", "content": "最终回答 1"})
+    session.append_message({"role": "user", "content": "问题 2"})
+    session.append_message({"role": "assistant", "content": "最终回答 2"})
+
+    async with site.browser() as browser:
+        await browser.call("hello")
+        snap = await browser.call("session.open", session=session.id)
+        assistants = [it for it in snap["items"] if it["kind"] == "assistant"]
+        assert len(assistants) == 3
+        # 仅每轮最后一条回答标记为可评价
+        assert not assistants[0].get("ratable")
+        assert assistants[1].get("ratable") is True
+        assert assistants[2].get("ratable") is True
+
+        first_final = assistants[1]["id"]
+        second_final = assistants[2]["id"]
+
+        res = await browser.call(
+            "session.feedback", session=session.id, item=first_final, rating="up"
+        )
+        assert res == {"item": first_final, "rating": "up"}
+        ev = await browser.until(
+            lambda e: e["type"] == "item" and e["item"]["id"] == first_final
+        )
+        assert ev["item"]["feedback"] == "up"
+
+        # 切到点踩，再取消评价
+        await browser.call("session.feedback", session=session.id, item=second_final, rating="down")
+        await browser.call("session.feedback", session=session.id, item=first_final, rating="down")
+        await browser.call("session.feedback", session=session.id, item=first_final, rating="")
+
+        reloaded = site.hub.store.load(session.id)
+        assert reloaded.feedback == {4: "down"}
+
+        # 重新打开会话应恢复已保存的评价状态
+        snap2 = await browser.call("session.open", session=session.id)
+        by_id = {it["id"]: it for it in snap2["items"]}
+        assert "feedback" not in by_id[first_final]
+        assert by_id[second_final]["feedback"] == "down"
+
+        # 拒绝非法评分与对用户消息评分
+        user_item = next(it["id"] for it in snap2["items"] if it["kind"] == "user")
+        bad_role = await browser.reply(
+            "session.feedback", session=session.id, item=user_item, rating="up"
+        )
+        assert "只能对助手" in bad_role["error"]
+        bad_val = await browser.reply(
+            "session.feedback", session=session.id, item=second_final, rating="star"
+        )
+        assert "不合法" in bad_val["error"]
+
+
+async def test_audit_compare_and_multi_archetype_routes(site: Site) -> None:
+    """/api/audit/compare 校验鉴权与参数、返回脱敏 Cohort 对比；/api/audit/multi 支持 archetype。"""
+
+    def seed(day: str, ver: str, sha: str, edited: bool, secret: str = "") -> str:
+        s = site.hub.store.create(site.root)
+        p = site.hub.store.path_for(s.id)
+        rows = [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line]
+        rows[0]["created_at"] = f"{day}T10:00:00+00:00"
+        rows[0]["xsgent_version"] = ver
+        rows[0]["harness_git_sha"] = sha
+        if secret:
+            rows[0]["title"] = f"leak {secret}"
+        p.write_text("\n".join(json.dumps(x) for x in rows) + "\n", encoding="utf-8")
+        with p.open("a", encoding="utf-8") as fh:
+            if edited:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "tool/executed",
+                            "turn_id": "t1",
+                            "tool": "edit_file",
+                            "status": "ok",
+                            "target_paths": ["src/a.py"],
+                            "edit": {"added_lines": 3, "removed_lines": 1},
+                        }
+                    )
+                    + "\n"
+                )
+            else:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "tool/executed",
+                            "turn_id": "t1",
+                            "tool": "read_file",
+                            "status": "ok",
+                            "target_paths": ["src/a.py"],
+                        }
+                    )
+                    + "\n"
+                )
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "turn/completed",
+                        "turn_id": "t1",
+                        "status": "completed",
+                        "timing_ms": {"wall": 1000, "active": 1000, "approval_wait": 0},
+                    }
+                )
+                + "\n"
+            )
+        return s.id
+
+    seed("2026-12-01", "0.1.0", "111aaaa", edited=True, secret="sk-WEBSECRET9999999999")
+    seed("2026-12-20", "0.2.0", "222bbbb", edited=True)
+    seed("2026-12-21", "0.2.0", "222bbbb", edited=False)
+
+    # 未登录返回 401
+    status, _, _ = await site.http(
+        "GET", "/api/audit/compare?split_date=2026-12-15", signed_in=False
+    )
+    assert status == 401
+
+    # 缺少切片参数返回 400
+    status, _, body = await site.http("GET", "/api/audit/compare")
+    assert status == 400 and "切片参数" in body.decode("utf-8")
+
+    # 非法日期返回 400
+    status, _, body = await site.http("GET", "/api/audit/compare?split_date=not-a-date")
+    assert status == 400 and "YYYY-MM-DD" in body.decode("utf-8")
+
+    # 正常 Cohort 对比 + 默认脱敏（即使传 redact=none 也回落 standard）
+    status, _, body = await site.http(
+        "GET", "/api/audit/compare?split_date=2026-12-15&archetype=single_file_edit&redact=none"
+    )
+    assert status == 200
+    text = body.decode("utf-8")
+    assert "sk-WEBSECRET9999999999" not in text
+    data = json.loads(text)
+    assert data["mode"] == "split_date"
+    assert data["before_count"] == 1 and data["after_count"] == 1
+    assert data["redaction"]["profile"] == "standard"
+
+    # /api/audit/multi?archetype=...
+    status, _, body = await site.http("GET", "/api/audit/multi?since=all&archetype=qa_research")
+    assert status == 200
+    multi = json.loads(body.decode("utf-8"))
+    assert multi["scope"]["archetype"] == "qa_research"
+    assert multi["scope"]["session_count"] == 1

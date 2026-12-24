@@ -357,11 +357,47 @@ class SwarmRuntime:
             worker.active_worktree_id = None
         current = self.board.tasks[task.id]
         if worker.verifier:
-            if current.status == "in_review":  # 没调 task_review：按回答文字判断
-                approve = "验收通过" in answer or "approve" in answer.lower()
-                with contextlib.suppress(BoardError):
-                    await self.board.review(
-                        task.id, worker.name, approve=approve, feedback=answer[-1500:]
+            if current.status == "in_review":  # 没调 task_review：严禁自然语言子串兜底放行
+                worker.session.record_telemetry(
+                    "swarm/review_missing",
+                    {"task_id": task.id, "reviewer": worker.name},
+                )
+                worker.session.record_telemetry(
+                    "swarm/review_retry",
+                    {"task_id": task.id, "reviewer": worker.name},
+                )
+                retry_prompt = (
+                    f"你尚未调用 `task_review` 提交 {task.id} 的结构化验收结论。"
+                    "系统禁止从自然语言回答推断是否通过。\n"
+                    f'请立即调用 `task_review(task_id="{task.id}", approve=true/false, '
+                    'feedback="...")` 给出明确结论。'
+                )
+                try:
+                    retry_answer = await asyncio.wait_for(
+                        worker.agent.run(worker.session, retry_prompt),
+                        timeout=self.task_timeout,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    retry_answer = f"重试失败：{exc}"
+                current = self.board.tasks[task.id]
+                if current.status == "in_review":
+                    worker.session.record_telemetry(
+                        "swarm/review_invalid",
+                        {"task_id": task.id, "reviewer": worker.name},
+                    )
+                    detail = (retry_answer or answer or "").strip()[-1200:]
+                    reject_msg = (
+                        "验收代理未调用 task_review 提交有效结构化结论，系统安全拒绝自动放行。"
+                        + (f"\n最后输出摘要：{detail}" if detail else "")
+                    )
+                    with contextlib.suppress(BoardError):
+                        await self.board.review(
+                            task.id, worker.name, approve=False, feedback=reject_msg
+                        )
+                    self.notice(
+                        f"@{worker.name} 对 {task.id} 未提交 task_review，已安全退回待重新验收。"
                     )
         else:
             if task_wt is not None:
@@ -466,6 +502,28 @@ class SwarmRuntime:
         active_total = sum(w.active_ms for w in self.workers.values())
         asleep_total = sum(w.asleep_ms for w in self.workers.values())
         speedup = round(active_total / wall_ms, 2) if wall_ms > 0 else 1.0
+        queue_waits_ms = [
+            max(0, round((t.first_claimed_mono - t.created_mono) * 1000))
+            for t in tasks
+            if t.first_claimed_mono is not None
+        ]
+        queue_wait_total = sum(queue_waits_ms)
+        queue_wait_avg = round(queue_wait_total / len(queue_waits_ms)) if queue_waits_ms else 0
+        tasks_rejected_once = sum(1 for t in tasks if t.rejected_count >= 1)
+        tasks_reapproved = sum(
+            1 for t in tasks if t.rejected_count >= 1 and t.status == "completed"
+        )
+        reapproval_rate = (
+            round(tasks_reapproved / tasks_rejected_once, 4)
+            if tasks_rejected_once > 0
+            else None
+        )
+        total_worker_ms = active_total + asleep_total
+        worker_idle_ratio = (
+            round(asleep_total / total_worker_ms, 4) if total_worker_ms > 0 else 0.0
+        )
+        total_attempts = sum(t.attempt for t in tasks)
+        avg_attempts = round(total_attempts / len(tasks), 2) if tasks else 0.0
         return {
             "board_log_relpath": str(self.board.path.name) if self.board.path is not None else None,
             "wall_ms": wall_ms,
@@ -474,11 +532,18 @@ class SwarmRuntime:
             "tasks_completed": sum(1 for t in tasks if t.status == "completed"),
             "tasks_cancelled": sum(1 for t in tasks if t.status == "cancelled"),
             "tasks_stuck": len(self.board.stuck()),
-            "total_attempts": sum(t.attempt for t in tasks),
+            "total_attempts": total_attempts,
+            "avg_attempts_per_task": avg_attempts,
             "review_approvals": self.review_approvals,
             "review_rejections": self.review_rejections,
+            "tasks_rejected_once": tasks_rejected_once,
+            "tasks_reapproved": tasks_reapproved,
+            "reapproval_rate": reapproval_rate,
+            "queue_wait_ms_total": queue_wait_total,
+            "queue_wait_ms_avg": queue_wait_avg,
             "worker_active_ms_total": active_total,
             "worker_asleep_ms_total": asleep_total,
+            "worker_idle_ratio": worker_idle_ratio,
             "parallel_speedup_ratio": speedup,
         }
 

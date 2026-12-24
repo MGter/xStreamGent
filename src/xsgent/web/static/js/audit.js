@@ -11,11 +11,34 @@ export async function fetchAuditData(sessionId, redact = "standard") {
   return res.json();
 }
 
-export async function fetchMultiAuditData(since = "14d") {
-  const res = await fetch(`/api/audit/multi?since=${encodeURIComponent(since)}`, {
+export async function fetchMultiAuditData(since = "14d", archetype = "") {
+  const q = new URLSearchParams({ since });
+  if (archetype) q.set("archetype", archetype);
+  const res = await fetch(`/api/audit/multi?${q.toString()}`, {
     credentials: "same-origin",
   });
   if (!res.ok) throw new Error(`读取跨会话统计失败（HTTP ${res.status}）`);
+  return res.json();
+}
+
+export async function fetchAuditCompare(params = {}) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v != null && String(v).trim() !== "") q.set(k, String(v).trim());
+  }
+  const res = await fetch(`/api/audit/compare?${q.toString()}`, {
+    credentials: "same-origin",
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errBody = await res.json();
+      if (errBody?.error) detail = errBody.error;
+    } catch {
+      // 忽略非 JSON 错误体
+    }
+    throw new Error(`Cohort 对比失败：${detail}`);
+  }
   return res.json();
 }
 
@@ -71,6 +94,277 @@ function fmtPct(ratio) {
   return ratio != null && Number.isFinite(ratio) ? `${(ratio * 100).toFixed(1)}%` : "—";
 }
 
+// 跨会话 RSI 6 维调优诊断六边形：全部采用固定工程刻度，方便跨时间窗口纵向验收优化效果。
+const RADAR_AXES = [
+  { key: "call_accuracy", label: "调用精准度", kind: "pct", floor: 0.90, ceil: 1.00, desc: "剔除白名单探测非零与审批/沙箱拦截后的硬错率（刻度 90%–100%）", advice: "工具参数/路径/编辑或命令语法有硬错，建议优化工具描述与报错引导" },
+  { key: "step_efficiency", label: "步骤有效率", kind: "pct", floor: 0.70, ceil: 1.00, desc: "非纯 todo_write/记账空转步占比（刻度 70%–100%）", advice: "纯记账/todo 空转步偏多，建议约束 todo_write 与业务工具同批发出" },
+  { key: "batch", label: "批量吞吐", kind: "per_step", floor: 1.00, ceil: 3.00, desc: "单次决策平均发起工具数（刻度 1.0–3.0/步）", advice: "单步工具数偏低，可强化只读合批提示或放宽只读并发白名单" },
+  { key: "thinking_restraint", label: "思考克制度", kind: "pct", floor: 0.00, ceil: 1.00, desc: "非思考输出 Token 占比（刻度 0%–100%，越低说明思考链越重）", advice: "思考 Token 占比偏高，可下调 reasoning_effort 或按场景开关思考" },
+  { key: "read_restraint", label: "取证克制度", kind: "pct", floor: 0.00, ceil: 1.00, desc: "read_file 指定行号或区间的比例（刻度 0%–100%）", advice: "整文件读取偏多，可强化 read_file 分段读取约束并控制单次输出" },
+  { key: "instruction_following", label: "指令遵循", kind: "pct", floor: 0.70, ceil: 1.00, desc: "不绕开内置专用工具与已暴露未加载 skill 的比例（刻度 70%–100%）", advice: "存在绕开专用工具或已暴露 skill 直接走 run_command 的情况，建议强化工具路由提示" },
+];
+
+function extractRadarRaw(detail) {
+  const beh = detail?.behavior || detail || {};
+  const validCalls = beh.valid_tool_calls || 0;
+  const hardErr = beh.hard_call_errors || 0;
+  const execN = beh.executed_tools || 0;
+  const toolErr = beh.tool_errors || 0;
+  const accDen = validCalls > 0 ? validCalls : execN;
+  const accErr = validCalls > 0 ? hardErr : toolErr;
+
+  const tr = beh.tool_requests || 0;
+  const metaOnly = beh.meta_only_requests ?? beh.todo_only_requests ?? 0;
+  const emitted = beh.emitted_tools || 0;
+  const compTok = beh.completion_tokens || detail?.completion_tokens || 0;
+  const reasTok = beh.reasoning_tokens || detail?.reasoning_tokens || 0;
+  const reads = beh.read_calls || 0;
+  const ranged = beh.read_ranged_calls || 0;
+  const compChecks = beh.compliance_checks || 0;
+  const bypassTotal = (beh.tool_bypass_count || 0) + (beh.skill_bypass_count || 0);
+
+  return {
+    call_accuracy: [Math.max(accDen - accErr, 0), accDen, accDen > 0 ? Math.max(accDen - accErr, 0) / accDen : null],
+    step_efficiency: [Math.max(tr - metaOnly, 0), tr, tr > 0 ? Math.max(tr - metaOnly, 0) / tr : null],
+    batch: [emitted, tr, tr > 0 ? emitted / tr : null],
+    thinking_restraint: [Math.max(compTok - reasTok, 0), compTok, compTok > 0 ? Math.max(compTok - reasTok, 0) / compTok : null],
+    read_restraint: [ranged, reads, reads > 0 ? ranged / reads : null],
+    instruction_following: [Math.max(compChecks - bypassTotal, 0), compChecks, compChecks > 0 ? Math.max(compChecks - bypassTotal, 0) / compChecks : null],
+  };
+}
+
+function sumBehaviorRows(rows) {
+  const keys = [
+    "valid_tool_calls", "hard_call_errors", "soft_nonzero_exits",
+    "completed_turns", "turn_steps_sum",
+    "main_turns", "main_llm_ms", "main_turn_steps",
+    "subagent_turns", "subagent_llm_ms", "subagent_turn_steps",
+    "plan_turns", "plan_llm_ms", "plan_turn_steps",
+    "executed_tools", "tool_errors",
+    "tool_requests", "meta_only_requests", "todo_only_requests", "emitted_tools",
+    "completion_tokens", "reasoning_tokens", "read_calls", "read_ranged_calls",
+    "generation_ms", "generation_tokens", "llm_ms",
+    "compliance_checks", "tool_bypass_count", "skill_bypass_count",
+  ];
+  const out = {};
+  for (const k of keys) out[k] = 0;
+  for (const r of rows) {
+    if (!r) continue;
+    for (const k of keys) out[k] += Number(r[k] || 0);
+  }
+  return out;
+}
+
+function packFixedRadarAxes(raw) {
+  return RADAR_AXES.map((ax) => {
+    const [num, den, val] = raw[ax.key];
+    let norm = 0;
+    if (val != null && Number.isFinite(val) && ax.ceil > ax.floor) {
+      norm = Math.max(0, Math.min(1, (val - ax.floor) / (ax.ceil - ax.floor)));
+    }
+    const lowSample = (ax.key === "call_accuracy" || ax.key === "step_efficiency" || ax.key === "read_restraint" || ax.key === "instruction_following") && den > 0 && den < 3;
+    return { ...ax, num, den, val, norm, lowSample };
+  });
+}
+
+function buildRadarCohort(modelDetails) {
+  const entries = Object.entries(modelDetails || {}).filter(
+    ([name, d]) => name !== "unknown" && d && (d.calls || d.behavior)
+  );
+  const models = Object.fromEntries(entries.map(([name, d]) => [name, packFixedRadarAxes(extractRadarRaw(d))]));
+
+  let baseline = null;
+  if (entries.length >= 2) {
+    const behSum = sumBehaviorRows(entries.map(([, d]) => d.behavior).filter(Boolean));
+    const pSum = entries.reduce((s, [, d]) => s + (d.prompt_tokens || 0), 0);
+    const cSum = entries.reduce((s, [, d]) => s + (d.cached_tokens || 0), 0);
+    baseline = packFixedRadarAxes(extractRadarRaw({
+      behavior: behSum,
+      prompt_tokens: pSum,
+      cached_tokens: cSum,
+      cache_hit_rate: pSum > 0 ? cSum / pSum : null,
+    }));
+  }
+
+  return { modelCount: entries.length, models, baseline };
+}
+
+function fmtRadarVal(v) {
+  if (v.val == null) return "—";
+  if (v.kind === "per_step") return `${v.val.toFixed(2)}/步`;
+  return `${fmtPct(v.val)}${v.lowSample ? "*" : ""}`;
+}
+
+function fmtRadarRange(v) {
+  if (v.kind === "per_step") return `${v.floor.toFixed(1)}–${v.ceil.toFixed(1)}/步`;
+  return `${Math.round(v.floor * 100)}%–${Math.round(v.ceil * 100)}%`;
+}
+
+function fmtRadarDetail(item) {
+  if (item.val == null) return "暂无样本";
+  if (item.kind === "per_step") return `${item.val.toFixed(2)} 工具/步（${item.num} 工具 / ${item.den} 请求）`;
+  if (item.key === "cache_hit" && item.den <= 1) return fmtPct(item.val);
+  if (item.key === "thinking_restraint") {
+    const thinkPct = fmtPct(1 - item.val);
+    return `非思考 ${fmtPct(item.val)}（思考占 ${thinkPct}）`;
+  }
+  return `${item.num}/${item.den}（${fmtPct(item.val)}）`;
+}
+
+function fmtBypassList(bypassCounts) {
+  const entries = Object.entries(bypassCounts || {}).sort((a, b) => b[1] - a[1]);
+  return entries.length ? entries.slice(0, 5).map(([k, v]) => `${k} ${v} 次`).join("、") : "";
+}
+
+function makeBehaviorRadar(axes, opts = {}) {
+  const { modelLabel = "当前模型", baseline = null, baselineLabel = "全模型均值", softNonzero = 0, bypassCounts = null } = opts;
+  const cx = 220, cy = 140, radius = 84;
+  const nAxes = axes.length;
+  const pt = (idx, ratio) => {
+    const angle = (-90 + idx * (360 / nAxes)) * (Math.PI / 180);
+    return [cx + Math.cos(angle) * radius * ratio, cy + Math.sin(angle) * radius * ratio];
+  };
+  const polyPts = (ratios) => ratios.map((v, i) => pt(i, v).map((c) => c.toFixed(1)).join(",")).join(" ");
+
+  const svg = svgEl("svg", { viewBox: "0 0 440 280", class: "audit-radar-svg", role: "img", "aria-label": `${modelLabel}调优诊断六边形雷达图` });
+
+  // 同心六边形网格与轴线
+  for (const level of [0.25, 0.5, 0.75, 1]) {
+    svg.append(svgEl("polygon", {
+      points: polyPts(axes.map(() => level)),
+      class: level === 1 ? "audit-radar-grid outer" : "audit-radar-grid",
+    }));
+  }
+  for (let i = 0; i < nAxes; i++) {
+    const [x, y] = pt(i, 1);
+    svg.append(svgEl("line", { x1: cx, y1: cy, x2: x.toFixed(1), y2: y.toFixed(1), class: "audit-radar-axis" }));
+  }
+
+  // 全模型均值虚线参考层
+  if (baseline && baseline.some((v) => v.val != null)) {
+    svg.append(svgEl("polygon", {
+      points: polyPts(baseline.map((v) => v.norm)),
+      class: "audit-radar-base",
+    }));
+  }
+
+  // 当前模型多边形与顶点
+  svg.append(svgEl("polygon", {
+    points: polyPts(axes.map((v) => v.norm)),
+    class: "audit-radar-area",
+  }));
+
+  axes.forEach((v, i) => {
+    const [vx, vy] = pt(i, v.norm);
+    const baseItem = baseline ? baseline[i] : null;
+    const scoreTxt = v.val != null ? `（得分 ${Math.round(v.norm * 100)}/100）` : "";
+    const tipParts = [
+      `${v.label}：${v.desc}`,
+      v.val != null ? `${modelLabel}：${fmtRadarDetail(v)}${scoreTxt}${v.lowSample ? " · 样本偏少" : ""}` : `${modelLabel}：暂无样本`,
+    ];
+    if (baseItem && baseItem.val != null) tipParts.push(`${baselineLabel}：${fmtRadarDetail(baseItem)}（${Math.round(baseItem.norm * 100)}）`);
+    tipParts.push(`固定刻度：${fmtRadarRange(v)}`);
+    if (v.key === "call_accuracy" && softNonzero > 0) {
+      tipParts.push(`已剔除正常探测非零退出：${softNonzero} 次`);
+    }
+    if (v.key === "instruction_following") {
+      const bpTxt = fmtBypassList(bypassCounts);
+      if (bpTxt) tipParts.push(`绕开明细：${bpTxt}`);
+    }
+    const tipText = tipParts.join("\n");
+
+    const dot = svgEl("circle", {
+      cx: vx.toFixed(1),
+      cy: vy.toFixed(1),
+      r: v.val != null ? 3.8 : 2.8,
+      class: v.val != null ? "audit-radar-dot" : "audit-radar-dot missing",
+    });
+    const dotTitle = svgEl("title");
+    dotTitle.textContent = tipText;
+    dot.append(dotTitle);
+    svg.append(dot);
+
+    // 6 方位标签布局
+    const [ox, oy] = pt(i, 1);
+    let lx = ox, ly = oy, anchor = "middle";
+    if (i === 0) { ly = oy - 24; }
+    else if (i === 3) { ly = oy + 19; }
+    else if (i === 1 || i === 2) { lx = ox + 13; ly = oy - 4; anchor = "start"; }
+    else { lx = ox - 13; ly = oy - 4; anchor = "end"; }
+
+    const lbl = svgEl("text", { x: lx.toFixed(1), y: ly.toFixed(1), "text-anchor": anchor, class: "audit-radar-label" });
+    lbl.textContent = v.label;
+    const lt = svgEl("title");
+    lt.textContent = tipText;
+    lbl.append(lt);
+    svg.append(lbl);
+
+    const valNode = svgEl("text", {
+      x: lx.toFixed(1),
+      y: (ly + 14).toFixed(1),
+      "text-anchor": anchor,
+      class: v.val != null ? "audit-radar-val" : "audit-radar-val missing",
+    });
+    valNode.textContent = fmtRadarVal(v);
+    if (v.val != null) {
+      const scoreSpan = svgEl("tspan", { class: "audit-radar-cap" });
+      scoreSpan.textContent = ` · ${Math.round(v.norm * 100)}`;
+      valNode.append(scoreSpan);
+    }
+    const vt = svgEl("title");
+    vt.textContent = tipText;
+    valNode.append(vt);
+    svg.append(valNode);
+  });
+
+  const wrap = h("div.audit-radar-wrap", {}, svg);
+  if (baseline && baseline.some((v) => v.val != null)) {
+    wrap.append(
+      h(
+        "div.audit-radar-legend",
+        {},
+        h("span", {}, h("span.audit-radar-swatch.cur"), modelLabel),
+        h("span", {}, h("span.audit-radar-swatch.base"), baselineLabel)
+      )
+    );
+  }
+  const hasLow = axes.some((v) => v.lowSample);
+  wrap.append(
+    h(
+      "div.dim.audit-radar-note",
+      {},
+      `固定工程刻度（可纵向对比优化前后）${hasLow ? " · * 样本<3仅供参考" : ""} · 悬停查看明细`
+    )
+  );
+
+  // 自动诊断最明显短板（最多 2 项）
+  const weak = axes
+    .filter((v) => v.val != null && !v.lowSample && v.norm < 0.70)
+    .sort((a, b) => a.norm - b.norm)
+    .slice(0, 2);
+  if (weak.length) {
+    wrap.append(
+      h(
+        "div.audit-radar-diag",
+        {},
+        ...weak.map((w) => {
+          const bpTxt = w.key === "instruction_following" ? fmtBypassList(bypassCounts) : "";
+          const tip = bpTxt ? `绕开 ${bpTxt}` : w.advice;
+          return h(
+            "div.audit-radar-diag-item",
+            {},
+            h("strong", {}, `优先优化 · ${w.label}（${fmtRadarVal(w)}）`),
+            `：${tip}`
+          );
+        })
+      )
+    );
+  } else if (axes.some((v) => v.val != null && !v.lowSample)) {
+    wrap.append(h("div.audit-radar-diag", {}, h("div.audit-radar-diag-ok", {}, "各可调优抓手均较健康（≥70 分）")));
+  }
+  return wrap;
+}
+
 function behMetrics(r) {
   const tr = r.tool_requests || 0;
   const execN = r.executed_tools || 0;
@@ -115,7 +409,11 @@ function makeBehaviorStats(r) {
   const m = behMetrics(r);
   const items = [
     ["工具/步", m.toolsPerStep != null ? m.toolsPerStep.toFixed(2) : "—"],
+    ["生成速率", m.tps != null ? `${Math.round(m.tps)} tok/s` : "—"],
     ["LLM/工具", fmtMs(m.llmMsPerTool)],
+    ["主回合耗时", (r.main_turns || 0) > 0 ? `${fmtMs((r.main_llm_ms || 0) / r.main_turns)} (${r.main_turns}轮)` : "—"],
+    ...(r.subagent_turns ? [["子代理回合", `${fmtMs((r.subagent_llm_ms || 0) / r.subagent_turns)} (${r.subagent_turns}轮)`]] : []),
+    ...(r.plan_turns ? [["Plan回合", `${fmtMs((r.plan_llm_ms || 0) / r.plan_turns)} (${r.plan_turns}轮)`]] : []),
     ["均TTFT", fmtMs(m.avgTtftMs)],
     ["均思考 / 占比", `${fmtMs(m.avgReasMs)} · ${fmtPct(m.reasTokShare)}`],
     ["纯 todo 步", `${r.todo_only_requests ?? 0} · ${fmtPct(m.todoOnlyRate)}`],
@@ -323,6 +621,275 @@ function appendModels(root, models) {
     })));
 }
 
+function fmtRatioX(val) {
+  return val != null && Number.isFinite(val) ? `${Number(val).toFixed(2)}×` : "—";
+}
+
+function makeMiniKpis(items) {
+  return h(
+    "div.audit-kpis.audit-mini-kpis",
+    {},
+    ...items.map(([k, v]) =>
+      h("div.audit-card.audit-kpi", {}, h("div.dim.audit-kpi-label", {}, k), h("div.audit-kpi-val", {}, String(v)))
+    )
+  );
+}
+
+function appendOutcomeCard(root, audit) {
+  const oc = audit.outcome_and_rework || {};
+  const evl = oc.edit_verify_loop || {};
+  const churn = oc.edit_churn || {};
+  const fr = oc.user_friction || {};
+  const hasAny =
+    evl.turns_with_edits ||
+    evl.verify_runs ||
+    churn.total_edits ||
+    fr.interjections ||
+    fr.rewinds ||
+    fr.model_escalations ||
+    fr.cancellations_total ||
+    fr.thumbs_up ||
+    fr.thumbs_down;
+  if (!hasAny) return;
+  const card = h("section.audit-card", {}, h("h4", {}, "结果质量与返工"));
+  const netTxt = churn.net_lines_changed != null ? String(churn.net_lines_changed) : "—";
+  card.append(
+    makeMiniKpis([
+      ["验证覆盖率", fmtPct(evl.verify_coverage_rate)],
+      ["首次验证通过", fmtPct(evl.first_pass_verify_rate)],
+      ["终态绿灯", fmtPct(evl.final_verify_green_rate)],
+      ["修错循环", `${evl.fix_cycles || 0} 次 (${evl.fix_cycle_steps || 0} 步)`],
+      ["Churn", fmtRatioX(churn.churn_ratio)],
+      ["毛改/净改行", `${churn.gross_lines_changed || 0}/${netTxt}`],
+      ["插话/救场", `${fr.interjections || 0}/${fr.model_escalations || 0}`],
+      ["取消(早/晚)", `${fr.cancellations_total || 0} (${fr.cancellations_early || 0}/${fr.cancellations_late || 0})`],
+    ])
+  );
+  const repeats = churn.repeat_edited_files || [];
+  if (repeats.length) {
+    card.append(
+      h(
+        "div.audit-table-wrap",
+        {},
+        h(
+          "table.audit-table",
+          {},
+          h("thead", {}, h("tr", {}, h("th", {}, "反复编辑文件"), h("th.num", {}, "编辑次数"))),
+          h(
+            "tbody",
+            {},
+            ...repeats.slice(0, 8).map((r) =>
+              h("tr", {}, h("td", {}, h("code", {}, String(r.path || ""))), h("td.num", {}, String(r.edits || 0)))
+            )
+          )
+        )
+      )
+    );
+  }
+  root.append(card);
+}
+
+function appendContextRoiCard(root, audit) {
+  const ctx = audit.context_and_cache || {};
+  const pcr = ctx.post_compaction_reread || {};
+  const res = ctx.residency_cost || {};
+  const reD = ctx.read_efficiency || {};
+  const ct = ctx.context_trimmed || {};
+  const cal = ctx.token_estimator_calibration || {};
+  const ttlN = Number(ctx.ttl_cold_starts_count || 0);
+  const unexpN = Number(ctx.unexpected_cold_starts_count || 0);
+  const hasAny =
+    pcr.compactions_analyzed ||
+    pcr.reread_files ||
+    res.total_token_steps ||
+    reD.files_read ||
+    ct.calls_trimmed ||
+    cal.samples ||
+    ttlN ||
+    unexpN;
+  if (!hasAny) return;
+  const bias = cal.mean_bias_pct != null ? `${cal.mean_bias_pct >= 0 ? "+" : ""}${Number(cal.mean_bias_pct).toFixed(1)}%` : "—";
+  const card = h("section.audit-card", {}, h("h4", {}, "上下文 ROI 与估算校准"));
+  card.append(
+    makeMiniKpis([
+      ["压缩后重读", fmtPct(pcr.reread_rate)],
+      ["未消费读取", fmtPct(reD.wasted_read_rate)],
+      ["静默裁剪", `${ct.calls_trimmed || 0} 次`],
+      ["冷启动(异/TTL)", `${unexpN}/${ttlN}`],
+      ["估算均偏", bias],
+      ["P50 / P95", `${fmtRatioX(cal.ratio_p50)} / ${fmtRatioX(cal.ratio_p95)}`],
+      ["Token-Steps", Number(res.total_token_steps || 0).toLocaleString()],
+    ])
+  );
+  const byTool = res.by_tool || [];
+  if (byTool.length) {
+    card.append(h("div.audit-subhead", {}, "驻留成本 Top 工具（Token-Steps）"));
+    const maxV = Number(byTool[0].token_steps || 1) || 1;
+    for (const row of byTool.slice(0, 6)) {
+      const ts = Number(row.token_steps || 0);
+      card.append(makeBarRow(String(row.tool || ""), `${ts.toLocaleString()}`, ts / maxV, "var(--purple)", "wide"));
+    }
+  }
+  root.append(card);
+}
+
+function appendDiscoveryFilterCard(root, audit) {
+  const tools = audit.tools || {};
+  const df = tools.discovery_funnel || {};
+  const sn = tools.symbol_nav || {};
+  const cs = (audit.commands || {}).compaction_stats || {};
+  const hasAny =
+    df.search_calls ||
+    df.mcp_call_invocations ||
+    df.deferred_builtin_calls ||
+    df.deferred_builtin_bypasses ||
+    cs.raw_chars_total ||
+    cs.fallback_count ||
+    cs.unrecalled_retry_suspects ||
+    sn.symbol_calls ||
+    sn.raw_explore_calls;
+  if (!hasAny) return;
+  const card = h("section.audit-card", {}, h("h4", {}, "工具发现、过滤漏斗与符号导航"));
+  card.append(
+    makeMiniKpis([
+      ["搜索/空搜率", `${df.search_calls || 0}/${fmtPct(df.empty_search_rate)}`],
+      ["搜索转化率", fmtPct(df.search_to_call_rate)],
+      ["延迟内置/绕行", `${df.deferred_builtin_calls || 0}/${df.deferred_builtin_bypasses || 0}`],
+      ["过滤净省 tok", Number(cs.est_saved_tokens || 0).toLocaleString()],
+      ["压缩比", fmtPct(cs.compression_ratio)],
+      ["回退/漏报嫌疑", `${cs.fallback_count || 0}/${cs.unrecalled_retry_suspects || 0}`],
+      ["符号采纳率", fmtPct(sn.symbol_adoption_rate)],
+    ])
+  );
+  const fbEntries = Object.entries(cs.by_fallback_reason || {});
+  if (fbEntries.length) {
+    card.append(h("div.dim.audit-meta", {}, `回退原因：${fbEntries.map(([k, v]) => `${k}:${v}`).join(" · ")}`));
+  }
+  root.append(card);
+}
+
+function appendLlmReliabilityCard(root, audit) {
+  const lr = audit.llm_reliability || {};
+  const fr = lr.finish_reasons || {};
+  const rt = lr.retries || {};
+  const bp = lr.by_protocol || {};
+  const counts = Object.entries(fr.counts || {}).sort((a, b) => b[1] - a[1]);
+  const protoEntries = Object.entries(bp);
+  if (!rt.total_retry_count && !counts.length && !protoEntries.length) return;
+  const card = h("section.audit-card", {}, h("h4", {}, "LLM 可靠性（重试 / 截断 / 协议）"));
+  card.append(
+    makeMiniKpis([
+      ["总重试次数", String(rt.total_retry_count || 0)],
+      ["重试调用数", String(rt.retried_calls || 0)],
+      ["退避总耗时", fmtMs(rt.total_retry_backoff_ms || 0)],
+      ["length 截断", String(fr.length_truncations || 0)],
+    ])
+  );
+  if (counts.length) {
+    card.append(h("div.audit-subhead", {}, "finish_reason 分布"));
+    const maxV = counts[0][1] || 1;
+    for (const [k, v] of counts) card.append(makeBarRow(k, `${v} 次`, v / maxV, "var(--blue)"));
+  }
+  if (protoEntries.length) {
+    card.append(
+      h(
+        "div.audit-table-wrap",
+        {},
+        h(
+          "table.audit-table",
+          {},
+          h("thead", {}, h("tr", {}, h("th", {}, "协议"), h("th.num", {}, "调用"), h("th.num", {}, "错"), h("th.num", {}, "重试"), h("th.num", {}, "退避"), h("th.num", {}, "TTFT"), h("th.num", {}, "缓存"))),
+          h(
+            "tbody",
+            {},
+            ...protoEntries.map(([proto, r]) =>
+              h(
+                "tr",
+                {},
+                h("td", {}, h("code", {}, proto)),
+                h("td.num", {}, String(r.calls || 0)),
+                h("td.num", {}, String(r.errors || 0)),
+                h("td.num", {}, String(r.retries || 0)),
+                h("td.num", {}, fmtMs(r.retry_backoff_ms || 0)),
+                h("td.num", {}, fmtMs(r.avg_ttft_ms)),
+                h("td.num", {}, fmtPct(r.cache_hit_rate))
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+  root.append(card);
+}
+
+function fmtCohortVal(val, unit) {
+  if (val == null) return "—";
+  if (unit === "pct") return `${(val * 100).toFixed(1)}%`;
+  if (unit === "ms") return fmtMs(val);
+  if (unit === "tok") return Number(val).toLocaleString();
+  if (unit === "ratio") return `${Number(val).toFixed(2)}×`;
+  if (unit === "int") return String(Math.round(val));
+  if (unit === "score") return Number(val).toFixed(1);
+  return Number(val).toFixed(2);
+}
+
+function fmtCohortDelta(item) {
+  if (item.delta == null) return "—";
+  const d = Number(item.delta);
+  const sign = d > 0 ? "+" : "";
+  if (item.unit === "pct") return `${sign}${(d * 100).toFixed(1)}pp`;
+  if (item.unit === "ms") return `${sign}${(d / 1000).toFixed(1)}s`;
+  if (item.unit === "tok") return `${sign}${Math.round(d).toLocaleString()}`;
+  if (item.unit === "ratio") return `${sign}${d.toFixed(2)}×`;
+  if (item.unit === "int") return `${sign}${Math.round(d)}`;
+  return `${sign}${d.toFixed(2)}`;
+}
+
+function renderCohortResult(report) {
+  const wrap = h("div.audit-compare-result");
+  wrap.append(
+    h(
+      "div.dim.audit-meta",
+      {},
+      `${report.before_label} (n=${report.before_count}) → ${report.after_label} (n=${report.after_count})`
+    )
+  );
+  for (const w of report.warnings || []) {
+    wrap.append(h("div.audit-compare-warn", {}, w));
+  }
+  const metrics = report.metrics || [];
+  if (metrics.length) {
+    wrap.append(
+      h(
+        "div.audit-table-wrap",
+        {},
+        h(
+          "table.audit-table",
+          {},
+          h("thead", {}, h("tr", {}, h("th", {}, "指标"), h("th.num", {}, "Before"), h("th.num", {}, "After"), h("th.num", {}, "Delta"))),
+          h(
+            "tbody",
+            {},
+            ...metrics.map((m) => {
+              const cls = m.direction === "improved" ? "audit-delta-good" : m.direction === "regressed" ? "audit-delta-bad" : "";
+              return h(
+                "tr",
+                {},
+                h("td", {}, m.label),
+                h("td.num", {}, fmtCohortVal(m.before, m.unit)),
+                h("td.num", {}, fmtCohortVal(m.after, m.unit)),
+                h("td.num" + (cls ? `.${cls}` : ""), {}, fmtCohortDelta(m))
+              );
+            })
+          )
+        )
+      )
+    );
+  }
+  return wrap;
+}
+
 function renderSingle(audit, state) {
   const root = h("div.audit-body");
   const tm = audit.timing;
@@ -346,13 +913,18 @@ function renderSingle(audit, state) {
   root.append(downloads);
 
   // 元信息提示
-  root.append(
-    h(
-      "div.audit-meta.dim",
-      {},
-      `完整度：${audit.data_completeness} · 审核：${audit.review.status} · 并发加速：${tm.speedup?.tool_parallel ?? 1}×`
-    )
-  );
+  const metaParts = [
+    `完整度：${audit.data_completeness}`,
+    `审核：${audit.review.status}`,
+    `并发加速：${tm.speedup?.tool_parallel ?? 1}×`,
+  ];
+  if (audit.session?.task_archetype) metaParts.push(`类型：${audit.session.task_archetype}`);
+  const ver = audit.session?.xsgent_version;
+  const sha = audit.session?.harness_git_sha;
+  if ((ver && ver !== "unknown") || sha) {
+    metaParts.push(`版本：${ver || "unknown"}${sha ? `@${sha}` : ""}`);
+  }
+  root.append(h("div.audit-meta.dim", {}, metaParts.join(" · ")));
 
   // C1 KPI 卡片
   const kpis = [
@@ -521,9 +1093,42 @@ function renderSingle(audit, state) {
   }
   root.append(smCard);
 
-  // 子代理
-  if ((audit.subagents.tree || []).length || audit.subagents.swarm) {
-    const subCard = h("section.audit-card", {}, h("h4", {}, "子代理与蜂群"));
+  // 0013 新增卡片（有数据时展示）
+  appendOutcomeCard(root, audit);
+  appendContextRoiCard(root, audit);
+  appendDiscoveryFilterCard(root, audit);
+  appendLlmReliabilityCard(root, audit);
+
+  // 子代理与 Worktree
+  const dup = audit.subagents?.duplicate_exploration || {};
+  const wt = audit.subagents?.worktree_outcomes || {};
+  const sw = audit.subagents?.swarm || {};
+  const hasDup = Boolean(dup.parent_reread_files || dup.sibling_overlap_files);
+  const hasWt = Boolean(wt.used);
+  const hasSwV2 =
+    sw.queue_wait_ms_avg != null ||
+    sw.tasks_rejected_once != null ||
+    sw.worker_idle_ratio != null;
+  if ((audit.subagents.tree || []).length || audit.subagents.swarm || hasDup || hasWt) {
+    const subCard = h("section.audit-card", {}, h("h4", {}, "子代理、蜂群与 Worktree"));
+    if (hasDup || hasWt || hasSwV2) {
+      const items = [];
+      if (hasDup) {
+        items.push(["父重读子文件", `${dup.parent_reread_files || 0} (${fmtPct(dup.parent_reread_rate)})`]);
+        items.push(["兄弟读重叠", `${dup.sibling_overlap_files || 0} (${fmtPct(dup.sibling_overlap_rate)})`]);
+      }
+      if (hasWt) {
+        items.push(["Worktree merged", `${wt.merged || 0}/${wt.used || 0}`]);
+        items.push(["空/冲突/弃", `${wt.empty_discarded || 0}/${wt.conflict || 0}/${wt.abandoned || 0}`]);
+        items.push(["越界文件", String(wt.out_of_scope_count || 0)]);
+      }
+      if (hasSwV2) {
+        items.push(["蜂群均排队", fmtMs(sw.queue_wait_ms_avg)]);
+        items.push(["打回再通过", fmtPct(sw.reapproval_rate)]);
+        items.push(["空闲率", fmtPct(sw.worker_idle_ratio)]);
+      }
+      subCard.append(makeMiniKpis(items));
+    }
     if ((audit.subagents.tree || []).length) {
       subCard.append(
         h(
@@ -551,8 +1156,8 @@ function renderSingle(audit, state) {
     root.append(subCard);
   }
 
-  // 确定性审核发现（R01-R12）
-  const diagCard = h("section.audit-card", {}, h("h4", {}, `日志审核发现（R01–R12 · ${audit.diagnostics.findings.length}）`));
+  // 确定性审核发现（R01-R18）
+  const diagCard = h("section.audit-card", {}, h("h4", {}, `日志审核发现（R01–R18 · ${audit.diagnostics.findings.length}）`));
   if (audit.diagnostics.findings.length) {
     diagCard.append(
       ...audit.diagnostics.findings.map((fd) =>
@@ -575,7 +1180,7 @@ function renderSingle(audit, state) {
   return root;
 }
 
-function renderModelDetail(name, d) {
+function renderModelDetail(name, d, radarCohort = null) {
   const root = h("div.audit-body");
   const hit = d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—";
   const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "未定价";
@@ -585,16 +1190,32 @@ function renderModelDetail(name, d) {
     ? `单价（${p.currency} / 百万 Token）：${[p.input_per_million, p.cached_input_per_million ?? p.input_per_million, p.output_per_million].map((n) => +n.toPrecision(10)).join(" / ")}`
     : "单价：未定价";
 
+  const beh = d.behavior;
+  const bm = beh ? behMetrics(beh) : null;
+  const mainTurns = beh ? (beh.main_turns || 0) : 0;
+  const mainLlmMs = beh ? (beh.main_llm_ms || 0) : 0;
+  const mainTurnDur = mainTurns > 0 && mainLlmMs > 0 ? fmtMs(mainLlmMs / mainTurns) : "—";
+  const mainTurnCost = d.cost && mainTurns > 0 ? `${d.cost.currency} ${(Number(d.cost.total_cost) / mainTurns).toFixed(4)}` : "—";
+  const tpsText = bm && bm.tps != null ? `${Math.round(bm.tps)} tok/s` : "—";
+  const upCnt = beh ? (beh.thumbs_up || 0) : 0;
+  const downCnt = beh ? (beh.thumbs_down || 0) : 0;
+  const fbTotal = upCnt + downCnt;
+  const fbText = fbTotal > 0 ? `👍 ${upCnt} / 👎 ${downCnt} · ${Math.round((100 * upCnt) / fbTotal)}%` : "—";
+
   root.append(h("div.dim.audit-meta", {}, `${name} · ${rates}`));
   const kpis = [
     ["会话数", String(d.sessions ?? 0)],
     ["请求 / 失败", `${d.calls ?? 0} / ${d.errors ?? 0}`],
     ["工具调用", String(d.tool_calls ?? 0)],
     ["均耗时", fmtMs(d.avg_duration_ms)],
+    ["主回合耗时", mainTurnDur],
+    ["生成速率", tpsText],
     ["合计 Token", (d.total_tokens || 0).toLocaleString()],
     ["缓存命中", hit],
     ["估算费用", c],
+    ["费用 / 主回合", mainTurnCost],
     ["费用 / 工具", cpt],
+    ["用户评价", fbText],
   ];
   root.append(
     h(
@@ -604,19 +1225,26 @@ function renderModelDetail(name, d) {
     )
   );
 
-  const beh = d.behavior;
   if (beh) {
-    const n = beh.tool_requests || 0;
-    const rate = (count) => (n ? `${count}/${n} · ${((100 * count) / n).toFixed(1)}%` : "—");
+    const modelAxes = radarCohort?.models?.[name] || null;
+    const splitParts = [`主会话 ${beh.main_turns ?? beh.completed_turns ?? 0} 轮`];
+    if (beh.subagent_turns) splitParts.push(`子代理 ${beh.subagent_turns} 轮`);
+    if (beh.plan_turns) splitParts.push(`Plan ${beh.plan_turns} 轮`);
     root.append(
       h(
         "section.audit-card",
         {},
-        h("h4", {}, "行为调度"),
-        h("div.dim.audit-meta", {}, `决策 ${beh.requests} 次（子代理 ${beh.child_requests}） · 工具请求 ${n} 次`),
-        makeBarRow("发起委派", rate(beh.subagent_requests), beh.subagent_requests / (n || 1), "var(--blue)", "wide"),
-        makeBarRow("单次多工具", rate(beh.multi_requests), beh.multi_requests / (n || 1), "var(--blue)", "wide"),
-        makeBarRow("并行调度", rate(beh.parallel_requests), beh.parallel_requests / (n || 1), "var(--green)", "wide"),
+        h("h4", {}, "调优诊断"),
+        h("div.dim.audit-meta", {}, `${splitParts.join(" · ")} · 决策 ${beh.requests} 次 · 会话 ${d.sessions ?? 0} 个${(d.sessions ?? 0) < 3 ? "（样本较少）" : ""}`),
+        modelAxes
+          ? makeBehaviorRadar(modelAxes, {
+              modelLabel: name,
+              baseline: radarCohort.baseline,
+              baselineLabel: "全模型均值",
+              softNonzero: beh.soft_nonzero_exits || 0,
+              bypassCounts: beh.bypass_counts || null,
+            })
+          : null,
         makeBehaviorStats(beh)
       )
     );
@@ -731,7 +1359,8 @@ function renderMulti(multi, state) {
   }
 
   if (view !== "overall" && details[view]) {
-    root.append(renderModelDetail(view, details[view]));
+    const radarCohort = buildRadarCohort(details);
+    root.append(renderModelDetail(view, details[view], radarCohort));
     return root;
   }
 
@@ -742,6 +1371,7 @@ function renderMulti(multi, state) {
     `窗口：${multi.scope.since_days ? `近 ${multi.scope.since_days} 天` : "全部"}`,
   ];
   if (sw.required_sessions) metaParts.push(`Skill 窗口：${sw.valid_sessions || 0}/${sw.required_sessions}`);
+  if (multi.scope?.archetype) metaParts.push(`类型：${multi.scope.archetype}`);
   root.append(h("div.dim.audit-meta", {}, metaParts.join(" · ")));
 
   const costs = Object.entries(O.costs_by_currency || {}).map(([c, v]) => `${c} ${Number(v).toFixed(4)}`).join(", ") || "—";
@@ -799,6 +1429,204 @@ function renderMulti(multi, state) {
       )
     );
   }
+
+  // 0013 结果质量与上下文 ROI 摘要
+  const ocS = multi.outcome_summary || {};
+  const cxS = multi.context_roi_summary || {};
+  const dsS = multi.discovery_summary || {};
+  const flS = multi.filter_roi_summary || {};
+  const calS = multi.estimator_calibration || {};
+  const lrS = multi.llm_reliability_summary || {};
+  const truncTotal = lrS.finish_reasons?.length_truncations || 0;
+  if (
+    ocS.turns_with_edits ||
+    cxS.pre_files ||
+    cxS.files_read ||
+    flS.raw_chars_total ||
+    dsS.symbol_calls ||
+    calS.samples ||
+    lrS.total_retry_count ||
+    truncTotal
+  ) {
+    const biasTxt = calS.mean_bias_pct != null ? `${calS.mean_bias_pct >= 0 ? "+" : ""}${Number(calS.mean_bias_pct).toFixed(1)}%` : "—";
+    root.append(
+      h(
+        "section.audit-card",
+        {},
+        h("h4", {}, "结果质量与上下文 ROI 摘要"),
+        makeMiniKpis([
+          ["验证覆盖率", fmtPct(ocS.verify_coverage_rate)],
+          ["首次验证通过", fmtPct(ocS.first_pass_verify_rate)],
+          ["Churn", fmtRatioX(ocS.churn_ratio)],
+          ["压缩后重读", fmtPct(cxS.post_compaction_reread_rate)],
+          ["未消费读取", fmtPct(cxS.wasted_read_rate)],
+          ["过滤净省 tok", Number(flS.est_saved_tokens || 0).toLocaleString()],
+          ["符号采纳率", fmtPct(dsS.symbol_adoption_rate)],
+          ["估算均偏", biasTxt],
+          ["重试 / 截断", `${lrS.total_retry_count || 0} / ${truncTotal}`],
+        ])
+      )
+    );
+  }
+
+  // 任务类型分桶（Archetype）
+  const archEntries = Object.entries(multi.by_archetype || {});
+  if (archEntries.length) {
+    root.append(
+      makeExpandableTable(
+        "任务类型分桶（Archetype）",
+        ["类型", "会话", "均耗", "验证覆盖", "首过率", "硬错率", "健康分"],
+        archEntries,
+        ([arch, r]) =>
+          h(
+            "tr",
+            {},
+            h("td", {}, h("code", {}, arch)),
+            h("td", {}, String(r.sessions ?? 0)),
+            h("td", {}, fmtMs(r.avg_active_ms)),
+            h("td", {}, fmtPct(r.verify_coverage_rate)),
+            h("td", {}, fmtPct(r.first_pass_verify_rate)),
+            h("td", {}, fmtPct(r.hard_error_rate)),
+            h("td", {}, r.health_score_avg != null ? String(r.health_score_avg) : "—")
+          ),
+        "暂无任务类型数据。",
+        12
+      )
+    );
+  }
+
+  // Harness 版本切片
+  const verEntries = Object.entries(multi.by_harness_version || {});
+  if (verEntries.length) {
+    root.append(
+      makeExpandableTable(
+        "Harness 版本切片",
+        ["版本@SHA", "会话", "缓存", "验证覆盖", "首过率", "失败率", "重试", "健康分"],
+        verEntries,
+        ([vk, r]) =>
+          h(
+            "tr",
+            {},
+            h("td", {}, h("code", {}, vk)),
+            h("td", {}, String(r.sessions ?? 0)),
+            h("td", {}, fmtPct(r.cache_hit_rate)),
+            h("td", {}, fmtPct(r.verify_coverage_rate)),
+            h("td", {}, fmtPct(r.first_pass_verify_rate)),
+            h("td", {}, fmtPct(r.cmd_fail_rate)),
+            h("td", {}, String(r.retry_count ?? 0)),
+            h("td", {}, r.health_score_avg != null ? String(r.health_score_avg) : "—")
+          ),
+        "暂无版本切片数据。",
+        12
+      )
+    );
+  }
+
+  // 协议可靠性
+  const protoEntries = Object.entries(multi.by_protocol || {});
+  if (protoEntries.length) {
+    root.append(
+      makeExpandableTable(
+        "协议可靠性",
+        ["协议", "调用", "错误", "重试", "退避", "均TTFT", "缓存"],
+        protoEntries,
+        ([proto, r]) =>
+          h(
+            "tr",
+            {},
+            h("td", {}, h("code", {}, proto)),
+            h("td", {}, String(r.calls ?? 0)),
+            h("td", {}, String(r.errors ?? 0)),
+            h("td", {}, String(r.retries ?? 0)),
+            h("td", {}, fmtMs(r.retry_backoff_ms || 0)),
+            h("td", {}, fmtMs(r.avg_ttft_ms)),
+            h("td", {}, fmtPct(r.cache_hit_rate))
+          ),
+        "暂无协议调用数据。",
+        10
+      )
+    );
+  }
+
+  // 轻量版本 / Commit / 日期 Cohort 对比折叠区
+  const knownCohortEntries = Object.entries(multi.by_harness_version || {})
+    .filter(([k]) => k && k !== "unknown")
+    .map(([k, v]) => ({
+      key: k,
+      version: v.xsgent_version || "",
+      sha: v.harness_git_sha || "",
+    }));
+  const cohortEntryMap = new Map(knownCohortEntries.map((item) => [item.key, item]));
+  const cmpBox = h("details.audit-card.audit-compare-box");
+  if (state.compareOpen) cmpBox.open = true;
+  cmpBox.addEventListener("toggle", () => { state.compareOpen = cmpBox.open; });
+  cmpBox.append(h("summary", {}, "版本 / Commit / 日期 Cohort 对比"));
+  const dateInput = h("input.audit-compare-input", {
+    type: "text",
+    placeholder: "分割日期 YYYY-MM-DD",
+    value: state.compareDate || "",
+  });
+  dateInput.addEventListener("input", () => { state.compareDate = dateInput.value; });
+  const fromSel = h(
+    "select.audit-select",
+    { title: "Before 版本/SHA" },
+    h("option", { value: "" }, "Before 版本/SHA"),
+    ...knownCohortEntries.map((item) => h("option", { value: item.key }, item.key))
+  );
+  fromSel.value = state.compareFromVer || "";
+  fromSel.addEventListener("change", () => { state.compareFromVer = fromSel.value; });
+  const toSel = h(
+    "select.audit-select",
+    { title: "After 版本/SHA" },
+    h("option", { value: "" }, "After 版本/SHA"),
+    ...knownCohortEntries.map((item) => h("option", { value: item.key }, item.key))
+  );
+  toSel.value = state.compareToVer || "";
+  toSel.addEventListener("change", () => { state.compareToVer = toSel.value; });
+  const cmpOutput = h("div.audit-compare-body");
+  if (state.compareResult) cmpOutput.append(renderCohortResult(state.compareResult));
+  else if (state.compareError) cmpOutput.append(h("div.error.audit-meta", {}, state.compareError));
+  const runBtn = h(
+    "button",
+    {
+      type: "button",
+      onclick: async () => {
+        const params = {
+          since: state.since || "all",
+        };
+        if (dateInput.value.trim()) params.split_date = dateInput.value.trim();
+        else {
+          const fromItem = cohortEntryMap.get(fromSel.value);
+          const toItem = cohortEntryMap.get(toSel.value);
+          const useCommit = Boolean((fromItem && fromItem.sha) || (toItem && toItem.sha));
+          if (useCommit) {
+            if (fromItem && fromItem.sha) params.from_commit = fromItem.sha;
+            if (toItem && toItem.sha) params.to_commit = toItem.sha;
+          } else {
+            if (fromItem && fromItem.version) params.from_version = fromItem.version;
+            if (toItem && toItem.version) params.to_version = toItem.version;
+          }
+        }
+        state.compareOpen = true;
+        cmpOutput.replaceChildren(h("div.dim.audit-meta", {}, "正在对比 Cohort…"));
+        try {
+          state.compareResult = await fetchAuditCompare(params);
+          state.compareError = "";
+          cmpOutput.replaceChildren(renderCohortResult(state.compareResult));
+        } catch (err) {
+          state.compareResult = null;
+          state.compareError = err.message || String(err);
+          cmpOutput.replaceChildren(h("div.error.audit-meta", {}, state.compareError));
+        }
+      },
+    },
+    "对比"
+  );
+  cmpBox.append(
+    h("div.audit-compare-controls", {}, dateInput, fromSel, toSel, runBtn),
+    cmpOutput
+  );
+  root.append(cmpBox);
 
   // 每日趋势
   root.append(
@@ -902,7 +1730,14 @@ export function createAuditPanel(getSessionId) {
     multiView: "overall",
     redact: "standard",
     since: "14d",
+    archetype: "",
     includeApproval: false,
+    compareOpen: false,
+    compareDate: "",
+    compareFromVer: "",
+    compareToVer: "",
+    compareResult: null,
+    compareError: "",
     singleData: null,
     multiData: null,
     rerender: draw,
@@ -975,7 +1810,7 @@ export function createAuditPanel(getSessionId) {
         }
         st.singleData = await fetchAuditData(sid, st.redact);
       } else {
-        st.multiData = await fetchMultiAuditData(st.since);
+        st.multiData = await fetchMultiAuditData(st.since, st.archetype);
       }
       draw();
     } catch (err) {

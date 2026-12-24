@@ -172,6 +172,8 @@ class Parser:
     def __init__(self, endpoint: Endpoint, state: dict[str, Any] | None) -> None:
         self._turn = TurnCollector()
         self._calls: dict[int, _Call] = {}  # output_index → 函数调用
+        self._status = ""
+        self._incomplete_reason = ""
         self.done = False  # 收到 response.completed 后为 True
 
     def feed(self, event: str, data: Any) -> list[StreamEvent]:
@@ -237,7 +239,16 @@ class Parser:
     def _completed(self, response: Any) -> list[StreamEvent]:
         """response.completed：取用量；流里没出现过的正文和函数调用从完整响应里补。"""
         if not isinstance(response, dict):
+            self._status = self._status or "completed"
             return []
+        status = response.get("status")
+        if isinstance(status, str) and status:
+            self._status = status
+        elif not self._status:
+            self._status = "completed"
+        incomplete_reason = _nested(response, "incomplete_details", "reason")
+        if isinstance(incomplete_reason, str) and incomplete_reason:
+            self._incomplete_reason = incomplete_reason
         usage = response.get("usage")
         if isinstance(usage, dict):
             prompt = as_int(usage.get("input_tokens"))
@@ -297,11 +308,20 @@ class Parser:
     def finish(self) -> TurnComplete:
         """流结束：按 output_index 的顺序给出函数调用。"""
         calls = [self._calls[index] for index in sorted(self._calls)]
+        if self._incomplete_reason:
+            finish_reason: str | None = self._incomplete_reason
+        elif self._status == "completed":
+            finish_reason = "tool_calls" if calls else "stop"
+        elif self._status:
+            finish_reason = self._status
+        else:
+            finish_reason = None
         return self._turn.complete(
             [
                 (call.call_id or f"call_{uuid.uuid4().hex[:12]}", call.name, call.arguments())
                 for call in calls
-            ]
+            ],
+            finish_reason=finish_reason,
         )
 
 

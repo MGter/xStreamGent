@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -55,6 +56,9 @@ class BoardTask:
     feedback: str = ""  # 验收退回意见
     created_by: str = "coordinator"
     updated_at: str = field(default_factory=_now)
+    created_mono: float = field(default_factory=time.monotonic)
+    first_claimed_mono: float | None = None
+    rejected_count: int = 0
 
     def line(self) -> str:
         owner = f" @{self.owner}" if self.owner else ""
@@ -276,6 +280,8 @@ class TaskBoard:
             task.status = "in_progress"
             task.owner = owner
             task.attempt += 1
+            if task.first_claimed_mono is None:
+                task.first_claimed_mono = time.monotonic()
             task.revision += 1
             self._save(task, "claim", owner)
         await self._notify()
@@ -330,6 +336,7 @@ class TaskBoard:
             else:
                 task.status = "pending"
                 task.owner = None
+                task.rejected_count += 1
                 task.feedback = f"@{reviewer} 退回：{feedback}"[:2000]
             task.revision += 1
             self._save(task, "approve" if approve else "reject", reviewer)

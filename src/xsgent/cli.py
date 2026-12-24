@@ -2763,7 +2763,9 @@ def audit() -> None:
 @audit.command("export")
 @click.argument("session_id", required=False, shell_complete=_complete_session_id)
 @click.option("--latest", is_flag=True, help="导出最近一次会话。")
-@click.option("--since", default=None, help="跨会话导出时间窗口（如 7d / 24h）。")
+@click.option("--multi", is_flag=True, help="导出跨会话统计报告（可配合 --since 与 --archetype）。")
+@click.option("--since", default=None, help="跨会话导出时间窗口（如 7d / 24h / all）。")
+@click.option("--archetype", default=None, help="跨会话导出时按任务类型过滤。")
 @click.option(
     "--cwd",
     type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
@@ -2794,7 +2796,9 @@ def audit() -> None:
 def audit_export(
     session_id: str | None,
     latest: bool,
+    multi: bool,
     since: str | None,
+    archetype: str | None,
     cwd: Path | None,
     fmt: str,
     out_path: Path | None,
@@ -2818,11 +2822,16 @@ def audit_export(
     store = SessionStore()
     effective_profile = "none" if unsafe_no_redact else profile
 
-    if since is not None:
+    if multi or since is not None:
+        since_days = (
+            None if (since is None or since.lower() == "all") else parse_since_days(since)
+        )
+        since_tag = since or "all"
         raw_multi = build_multi_session_audit(
             store,
-            since_days=parse_since_days(since),
+            since_days=since_days,
             cwd=cwd,
+            archetype=archetype,
             correlate_runtime_log=correlate_runtime_log,
         )
         if dry_run:
@@ -2839,24 +2848,24 @@ def audit_export(
                 )
             )
             return
-        multi, red = redact_audit_payload(
+        multi_doc, red = redact_audit_payload(
             raw_multi,
             profile=effective_profile,  # type: ignore[arg-type]
             workspace=str(cwd or ""),
         )
         if fmt == "html":
-            content = render_multi_html(multi)
-            target = out_path or Path(f"audit-multi-{since}.html")
+            content = render_multi_html(multi_doc)
+            target = out_path or Path(f"audit-multi-{since_tag}.html")
         elif fmt == "md":
-            content = format_multi_text(multi, by_model=True) + "\n"
-            target = out_path or Path(f"audit-multi-{since}.md")
+            content = format_multi_text(multi_doc, by_model=True) + "\n"
+            target = out_path or Path(f"audit-multi-{since_tag}.md")
         else:
-            content = json.dumps(multi, ensure_ascii=False, indent=2) + "\n"
-            target = out_path or Path(f"audit-multi-{since}.json")
+            content = json.dumps(multi_doc, ensure_ascii=False, indent=2) + "\n"
+            target = out_path or Path(f"audit-multi-{since_tag}.json")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         click.echo(
-            f"已导出跨会话审计报告：{target}（{multi['scope']['session_count']} 个会话） · "
+            f"已导出跨会话审计报告：{target}（{multi_doc['scope']['session_count']} 个会话） · "
             f"脱敏档位 {red.profile}（命中 {red.hits} 处）"
         )
         return
@@ -2897,7 +2906,9 @@ def audit_export(
 
 @audit.command("stats")
 @click.argument("session_id", required=False, shell_complete=_complete_session_id)
-@click.option("--since", default=None, help="跨会话统计时间窗口（如 7d / 14d）。")
+@click.option("--multi", is_flag=True, help="展示跨会话统计（可配合 --since 与 --archetype）。")
+@click.option("--since", default=None, help="跨会话统计时间窗口（如 7d / 14d / all）。")
+@click.option("--archetype", default=None, help="跨会话统计时按任务类型过滤。")
 @click.option(
     "--cwd",
     type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
@@ -2909,7 +2920,9 @@ def audit_export(
 @click.option("--correlate-runtime-log", is_flag=True, help="旧会话可选回补 xsgent.log 耗时。")
 def audit_stats(
     session_id: str | None,
+    multi: bool,
     since: str | None,
+    archetype: str | None,
     cwd: Path | None,
     full: bool,
     model_filter: str | None,
@@ -2926,18 +2939,115 @@ def audit_stats(
     )
 
     store = SessionStore()
-    if since is not None:
-        multi = build_multi_session_audit(
+    if multi or since is not None:
+        since_days = (
+            None if (since is None or since.lower() == "all") else parse_since_days(since)
+        )
+        multi_doc = build_multi_session_audit(
             store,
-            since_days=parse_since_days(since),
+            since_days=since_days,
             cwd=cwd,
+            archetype=archetype,
             correlate_runtime_log=correlate_runtime_log,
         )
-        click.echo(format_multi_text(multi, model=model_filter, by_model=by_model or full))
+        click.echo(format_multi_text(multi_doc, model=model_filter, by_model=by_model or full))
         return
     target_id = session_id or (store.latest(cwd).id if cwd is not None else store.latest().id)
     doc = build_session_audit(store, target_id, correlate_runtime_log=correlate_runtime_log)
     click.echo(format_audit_text(doc, full=full))
+
+
+@audit.command("compare")
+@click.option("--split-date", default=None, help="按日期切分 Cohort（格式 YYYY-MM-DD）。")
+@click.option("--from-commit", default=None, help="Before 组的 Harness Git SHA 前缀。")
+@click.option("--to-commit", default=None, help="After 组的 Harness Git SHA 前缀。")
+@click.option("--from-version", default=None, help="Before 组的 xsgent 版本号。")
+@click.option("--to-version", default=None, help="After 组的 xsgent 版本号。")
+@click.option("--since", default=None, help="限定扫描时间窗口（如 30d / 14d / all）。")
+@click.option("--model", default=None, help="仅对比包含指定模型的会话。")
+@click.option("--archetype", default=None, help="仅对比指定任务类型（Task Archetype）的会话。")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=None,
+    help="仅统计指定工作区。",
+)
+@click.option(
+    "--format",
+    "fmt",
+    type=click.Choice(["text", "json"]),
+    default="text",
+    show_default=True,
+    help="输出格式。",
+)
+@click.option(
+    "--redact",
+    "profile",
+    type=click.Choice(["standard", "strict", "none"]),
+    default="standard",
+    show_default=True,
+    help="脱敏档位（默认 standard）。",
+)
+def audit_compare(
+    split_date: str | None,
+    from_commit: str | None,
+    to_commit: str | None,
+    from_version: str | None,
+    to_version: str | None,
+    since: str | None,
+    model: str | None,
+    archetype: str | None,
+    cwd: Path | None,
+    fmt: str,
+    profile: str,
+) -> None:
+    """对比 Harness 改动前后（日期 / commit / 版本）的 Cohort 指标变化。"""
+    from xsgent.app.audit import (
+        build_cohort_comparison,
+        format_cohort_text,
+        parse_since_days,
+        redact_audit_payload,
+    )
+
+    if not any([split_date, from_commit, to_commit, from_version, to_version]):
+        raise click.UsageError(
+            "请至少提供一种 Cohort 切片参数：--split-date YYYY-MM-DD、"
+            "--from-commit/--to-commit 或 --from-version/--to-version。"
+        )
+    if split_date is not None:
+        try:
+            datetime.strptime(split_date, "%Y-%m-%d")
+        except ValueError as exc:
+            raise click.UsageError(
+                f"--split-date 格式须为 YYYY-MM-DD，收到：{split_date}"
+            ) from exc
+
+    since_days = None if (since is None or since.lower() == "all") else parse_since_days(since)
+    try:
+        raw = build_cohort_comparison(
+            SessionStore(),
+            split_date=split_date,
+            from_commit=from_commit,
+            to_commit=to_commit,
+            from_version=from_version,
+            to_version=to_version,
+            since_days=since_days,
+            cwd=cwd,
+            model=model,
+            archetype=archetype,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+    cleaned, _ = redact_audit_payload(
+        raw,
+        profile=profile,  # type: ignore[arg-type]
+        workspace=str(cwd or ""),
+    )
+    if fmt == "json":
+        click.echo(json.dumps(cleaned, ensure_ascii=False, indent=2))
+    else:
+        click.echo(format_cohort_text(cleaned))
 
 
 @audit.command("review")

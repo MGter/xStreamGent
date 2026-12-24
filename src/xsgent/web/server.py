@@ -355,6 +355,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
 
             since = request.query_params.get("since", "14d")
             days = None if since == "all" else parse_since_days(since)
+            archetype = request.query_params.get("archetype") or None
             profile = request.query_params.get("redact", "standard")
             if profile not in ("standard", "strict"):
                 profile = "standard"
@@ -364,6 +365,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 raw = build_multi_session_audit(
                     hub.store,
                     since_days=days,
+                    archetype=archetype,
                     include_benign_cmds=include_benign,
                 )
                 cleaned, _ = redact_audit_payload(
@@ -374,6 +376,77 @@ def create_app(hub: Hub, token: str) -> Starlette:
 
             multi = await asyncio.to_thread(_build)
             return JSONResponse(multi)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_compare_data(request: Request) -> Response:
+        """返回脱敏后的 Harness Cohort 对比 JSON（设计 0013 §2.4）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            from datetime import datetime
+
+            from xsgent.app.audit import (
+                build_cohort_comparison,
+                parse_since_days,
+                redact_audit_payload,
+            )
+
+            split_date = (request.query_params.get("split_date") or "").strip() or None
+            from_commit = (request.query_params.get("from_commit") or "").strip() or None
+            to_commit = (request.query_params.get("to_commit") or "").strip() or None
+            from_version = (request.query_params.get("from_version") or "").strip() or None
+            to_version = (request.query_params.get("to_version") or "").strip() or None
+            since = (request.query_params.get("since") or "").strip() or None
+            model = (request.query_params.get("model") or "").strip() or None
+            archetype = (request.query_params.get("archetype") or "").strip() or None
+            profile = request.query_params.get("redact", "standard")
+            if profile not in ("standard", "strict"):
+                profile = "standard"
+
+            if not any([split_date, from_commit, to_commit, from_version, to_version]):
+                return JSONResponse(
+                    {
+                        "error": (
+                            "缺少切片参数：请提供 split_date、from_commit/to_commit "
+                            "或 from_version/to_version 之一"
+                        )
+                    },
+                    status_code=400,
+                )
+            if split_date is not None:
+                try:
+                    datetime.strptime(split_date, "%Y-%m-%d")
+                except ValueError:
+                    return JSONResponse(
+                        {"error": f"split_date 格式须为 YYYY-MM-DD：{split_date}"},
+                        status_code=400,
+                    )
+
+            since_days = (
+                None if (since is None or since.lower() == "all") else parse_since_days(since)
+            )
+
+            def _build_compare() -> dict[str, Any]:
+                raw = build_cohort_comparison(
+                    hub.store,
+                    split_date=split_date,
+                    from_commit=from_commit,
+                    to_commit=to_commit,
+                    from_version=from_version,
+                    to_version=to_version,
+                    since_days=since_days,
+                    model=model,
+                    archetype=archetype,
+                )
+                cleaned, _ = redact_audit_payload(
+                    raw,
+                    profile=profile,  # type: ignore[arg-type]
+                )
+                return cleaned
+
+            report = await asyncio.to_thread(_build_compare)
+            return JSONResponse(report)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -547,6 +620,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/api/upload", upload, methods=["POST"]),
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),
+            Route("/api/audit/compare", audit_compare_data),
             Route("/api/audit/export", audit_export_route),
             WebSocketRoute("/ws", control),
             WebSocketRoute("/ws/terminal", terminal),

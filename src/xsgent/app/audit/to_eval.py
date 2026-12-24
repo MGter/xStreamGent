@@ -21,41 +21,71 @@ def _safe_slug(raw: str) -> str:
 
 
 def _extract_turn_prompt(store: SessionStore, session_id: str, turn_id: str | None) -> str:
-    """按 ``turn_id`` 定位对应回合的用户提问；找不到时回退为首条用户提问。"""
-    first_prompt = ""
+    """按 ``turn_id`` 定位对应回合的用户提问。
+
+    实际事件顺序是先记录 ``turn/started``，再写入本轮用户消息。
+    优先匹配消息自身携带的 ``turn_id``；旧日志缺少该字段时，按 ``turn/started``
+    之后的第一条非插话用户消息归属。指定 ``turn_id`` 但找不到时抛出 ``ValueError``。
+    """
     raw_path = store.path_for(session_id)
-    if raw_path.is_file():
-        active_turn: str | None = None
-        last_user_before_turn = ""
-        try:
-            for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                ev_type = ev.get("type")
-                if ev_type == "turn/started":
-                    active_turn = str(ev.get("turn_id") or "")
-                    if turn_id and active_turn == turn_id and last_user_before_turn:
-                        return last_user_before_turn
-                elif ev_type == "message":
-                    msg = ev.get("message")
-                    if isinstance(msg, dict) and msg.get("role") == "user":
-                        content = msg.get("content")
-                        if isinstance(content, str) and content.strip():
-                            text = content.strip()
-                            if not first_prompt:
-                                first_prompt = text
-                            last_user_before_turn = text
-                            if turn_id and (ev.get("turn_id") == turn_id or active_turn == turn_id):
-                                return text
-        except OSError:
-            pass
+    if not raw_path.is_file():
+        if turn_id:
+            raise ValueError(f"找不到会话日志：{session_id}")
+        return ""
+
+    first_prompt = ""
+    exact_prompt: str | None = None
+    in_order_prompts: dict[str, str] = {}
+    saw_target_turn = False
+    active_turn: str | None = None
+    try:
+        for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            if ev_type == "turn/started":
+                active_turn = str(ev.get("turn_id") or "")
+                if turn_id and active_turn == turn_id:
+                    saw_target_turn = True
+            elif ev_type == "message":
+                msg = ev.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    content = msg.get("content")
+                    if not isinstance(content, str) or not content.strip():
+                        continue
+                    text = content.strip()
+                    is_interjection = text.startswith("[用户在你工作时补充]")
+                    if not first_prompt and not is_interjection:
+                        first_prompt = text
+                    msg_tid = ev.get("turn_id")
+                    if turn_id and msg_tid == turn_id and not is_interjection:
+                        exact_prompt = text
+                        break
+                    if (
+                        active_turn
+                        and active_turn not in in_order_prompts
+                        and not is_interjection
+                    ):
+                        in_order_prompts[active_turn] = text
+    except OSError:
+        if turn_id:
+            raise ValueError(f"读取会话日志失败：{session_id}") from None
+
+    if turn_id:
+        if exact_prompt is not None:
+            return exact_prompt
+        if turn_id in in_order_prompts:
+            return in_order_prompts[turn_id]
+        if not saw_target_turn:
+            raise ValueError(f"找不到指定回合：{turn_id}")
+        raise ValueError(f"指定回合 {turn_id} 未记录对应的用户提问")
     return first_prompt
 
 
@@ -120,13 +150,12 @@ def generate_eval_skeleton(
     check_py = (
         '"""自动生成的回归检查脚本骨架：请补充针对最小复现的断言。"""\n'
         "from __future__ import annotations\n\n"
-        "import sys\n"
-        "from pathlib import Path\n\n"
+        "import sys\n\n"
         f"# 参考原失败命令：{check_hint}\n"
         "if __name__ == '__main__':\n"
-        "    # TODO: 替换成真实断言\n"
-        "    ok = Path('FIXED.flag').is_file()\n"
-        "    sys.exit(0 if ok else 1)\n"
+        "    # TODO: 替换成真实最小复现断言后删除下面的 SystemExit(2)\n"
+        "    sys.stderr.write('TODO: 尚未补全回归检查断言（to-eval 骨架）\\n')\n"
+        "    sys.exit(2)\n"
     )
     (target_dir / "check.py").write_text(check_py, encoding="utf-8")
     (target_dir / "provenance.json").write_text(

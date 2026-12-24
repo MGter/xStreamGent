@@ -226,11 +226,43 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
   if (item.kind === "usage") return h("div.usage", {}, "✻ " + item.text);
   if (item.kind === "system") return systemNode(item);
   const user = item.kind === "user";
+  const rating = !user ? (item.feedback || "") : "";
+  const feedbackBar = !user && chat && (item.ratable || rating)
+    ? h(
+        "span.feedback-actions",
+        {},
+        h(
+          "button.icon-button.feedback-btn" + (rating === "up" ? ".active.up" : ""),
+          {
+            type: "button",
+            title: rating === "up" ? "取消点赞" : "点赞这条回答",
+            ariaLabel: rating === "up" ? "取消点赞" : "点赞这条回答",
+            ariaPressed: String(rating === "up"),
+            onclick: () => chat.rate(item.id, rating === "up" ? "" : "up"),
+          },
+          icon("thumbUp")
+        ),
+        h(
+          "button.icon-button.feedback-btn" + (rating === "down" ? ".active.down" : ""),
+          {
+            type: "button",
+            title: rating === "down" ? "取消点踩" : "点踩这条回答",
+            ariaLabel: rating === "down" ? "取消点踩" : "点踩这条回答",
+            ariaPressed: String(rating === "down"),
+            onclick: () => chat.rate(item.id, rating === "down" ? "" : "down"),
+          },
+          icon("thumbDown")
+        )
+      )
+    : null;
   const tools = chat && h("span.actions", {},
     iconButton("copy", "复制", () => copyText(item.text)),
     iconButton(user ? "edit" : "quote", user ? "填回输入框" : "引用到输入框", () => chat.insertText(user ? item.text : quote(item.text))),
     iconButton(user ? "refresh" : "branch", user ? "从这里重新提问（新会话，原会话保留）" : "从这里分支（新会话，原会话保留）", () => chat.fork(item.id)),
     user ? null : iconButton("download", "把这条回答存成 Markdown 文件", () => saveFile(`${chat.fileStem()}.md`, item.text, "text/markdown;charset=utf-8")));
+  const foot = !user && (feedbackBar || tools)
+    ? h("div.assistant-foot", {}, feedbackBar, tools)
+    : tools;
   const body = user ? h("div.body.plain", {}, item.text) : h("div.body.markdown", { innerHTML: markdown(item.text) });
   const images = user && Array.isArray(item.images) && item.images.length
     ? h("div.user-images", {}, ...item.images.map((url, idx) =>
@@ -243,7 +275,7 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
     : null;
   if (user && !item.text) body.hidden = true;
   const avatar = user ? (item.name || "我").trim().slice(0, 1).toUpperCase() : "✦";
-  return h("article." + item.kind, { "data-avatar": avatar }, h("header", {}, item.name), images, body, tools);
+  return h("article." + item.kind, { "data-avatar": avatar }, h("header", {}, item.name), images, body, foot);
 }
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
@@ -633,6 +665,10 @@ export class ChatPane {
     this.showSnapshot(snapshot);
     if (snapshot.draft) this.setPrompt(snapshot.draft);
     toast("已分支为新会话，原会话不受影响");
+  }
+
+  async rate(item, rating) {
+    await attempt(this.call("session.feedback", { item, rating }));
   }
 
   // ---- 活动状态、目标与建议 ------------------------------------------------------

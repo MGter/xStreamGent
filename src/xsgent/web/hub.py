@@ -774,6 +774,31 @@ class Hub:
         snapshot = self._show(client, await self._open(fork.id), args)
         return {**snapshot, "draft": item.data["text"].strip() if is_user else ""}
 
+    async def op_session__feedback(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """对某条助手回答点赞（up）/ 点踩（down）/ 取消（空串），持久化进会话日志。"""
+        del client
+        view = self._view(args)
+        item = view.renderer.find(_text(args, "item"))
+        if item is None or item.kind != "assistant":
+            raise HubError("只能对助手的回答进行评价")
+        index = self._message_index(view.session, item)
+        raw_index = view.session.raw_index_for(index) if index is not None else None
+        if raw_index is None:
+            raise HubError("这条回复还没写完或已不在历史里，稍后再评价")
+        rating = _text(args, "rating")
+        if rating not in ("up", "down", ""):
+            raise HubError("评价参数不合法")
+        model = view.session.model or self.settings.model
+        view.session.set_feedback(raw_index, rating, model=model)
+        if rating:
+            item.data["feedback"] = rating
+        else:
+            item.data.pop("feedback", None)
+        item.data["ratable"] = True
+        view.renderer.update_item(item)
+        self._synced(view.session)
+        return {"item": item.id, "rating": rating}
+
     @staticmethod
     def _message_index(session: Session, item: Item) -> int | None:
         messages = session.messages
@@ -1300,7 +1325,7 @@ class Hub:
             label = view.session.permission.describe()
             view.renderer.aside(f"权限已切换为：{label}（从下一次工具调用起生效）")
             view.permission_note = (
-                f"我已把本会话权限切换为 {preset}，立即生效；"
+                f"[系统权限变更] 我已把本会话权限切换为 {preset}，立即生效；"
                 "系统提示词里关于沙箱与审批模式的说明以此为准。"
             )
         self._synced(view.session)

@@ -52,6 +52,8 @@ const ICONS = {
   play: "M8 5l11 7-11 7z",
   power: "M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0",
   image: "M4 5h16v14H4zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM20 15l-4.5-4.5L7 19",
+  thumbUp: "M7 10v11M14 9V5a3 3 0 0 0-3-3l-4 9v10h11.3a2 2 0 0 0 2-1.7l1.3-8A2 2 0 0 0 19.6 9zM3 10h4v11H3z",
+  thumbDown: "M17 14V3M10 15v4a3 3 0 0 0 3 3l4-9V3H5.7a2 2 0 0 0-2 1.7l-1.3 8A2 2 0 0 0 4.4 15zM17 3h4v11h-4z",
 };
 
 export function icon(name) {

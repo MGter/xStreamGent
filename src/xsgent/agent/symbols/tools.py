@@ -107,8 +107,11 @@ def render_outline(result: ParseResult, shown: str) -> str:
 
 async def _outline(args: OutlineArgs, context: ToolContext) -> str:
     path = context.resolve_path(args.path)
+    shown = _shown(path, context)
+    if context.telemetry is not None:
+        context.telemetry.add_target_path(shown)
     result = await asyncio.to_thread(_parse, path)
-    return spill_output(render_outline(result, _shown(path, context)), context)
+    return spill_output(render_outline(result, shown), context)
 
 
 def _candidates(matches: list[Symbol], shown: str) -> str:
@@ -123,8 +126,10 @@ def _candidates(matches: list[Symbol], shown: str) -> str:
 
 async def _read_symbol(args: ReadSymbolArgs, context: ToolContext) -> str:
     path = context.resolve_path(args.path)
-    result = await asyncio.to_thread(_parse, path)
     shown = _shown(path, context)
+    if context.telemetry is not None:
+        context.telemetry.add_target_path(shown)
+    result = await asyncio.to_thread(_parse, path)
     matches = find_matches(result, args.name, args.line)
     if not matches:
         where = f"包含第 {args.line} 行的" if args.line is not None else ""
@@ -210,6 +215,8 @@ async def _find_symbol(args: FindSymbolArgs, context: ToolContext) -> str:
     if not base.is_dir():
         if language_for(base) is None:
             raise ToolError(f"不是目录：{args.path}")
+        if context.telemetry is not None:
+            context.telemetry.add_target_path(_shown(base, context))
         base = base.parent
     return spill_output(await asyncio.to_thread(_find, args, base, context), context)
 

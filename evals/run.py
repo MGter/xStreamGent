@@ -242,6 +242,12 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
         "repeat_warnings": None,
         "skill_calls": None,
         "mcp_calls": None,
+        "verify_coverage_rate": None,
+        "first_pass_verify_rate": None,
+        "retry_count": None,
+        "finish_length_count": None,
+        "edit_churn_lines": None,
+        "cost_usd": None,
     }
     if not session_id:
         return stats
@@ -272,6 +278,16 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
         cmd_total = audit["commands"]["total"]
         cmd_fail = audit["commands"]["failed"] + audit["commands"]["timeout"]
         tool_total = audit["tools"]["total"]
+        outcome = audit.get("outcome_and_rework") or {}
+        evl = outcome.get("edit_verify_loop") or {}
+        churn = outcome.get("edit_churn") or {}
+        lr = audit.get("llm_reliability") or {}
+        cost_obj = (audit.get("tokens_and_cost") or {}).get("cost")
+        cost_usd: float | None = None
+        if isinstance(cost_obj, dict) and str(cost_obj.get("currency") or "USD").upper() == "USD":
+            raw_total = cost_obj.get("total_cost")
+            if isinstance(raw_total, int | float):
+                cost_usd = round(float(raw_total), 6)
         stats.update(
             active_s=round(active_ms / 1000, 2) if isinstance(active_ms, int | float) else None,
             cache_hit_rate=audit["context_and_cache"]["cache_hit_rate"],
@@ -281,6 +297,12 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
             repeat_warnings=audit["tools"]["repeat_warnings"],
             skill_calls=sum(audit["skills"]["by_channel"].values()),
             mcp_calls=sum(s["calls"] for s in audit["mcp"]["servers"]),
+            verify_coverage_rate=evl.get("verify_coverage_rate"),
+            first_pass_verify_rate=evl.get("first_pass_verify_rate"),
+            retry_count=(lr.get("retries") or {}).get("total_retry_count"),
+            finish_length_count=(lr.get("finish_reasons") or {}).get("length_truncations"),
+            edit_churn_lines=churn.get("gross_lines_changed"),
+            cost_usd=cost_usd,
         )
     except Exception:
         pass
@@ -335,15 +357,25 @@ def run_task(task: Task, *, attempt: int, model: str | None, permission: str, ke
         record["exit_code"] = None
         record["error"] = f"超时（{task.timeout}s）"
     record["duration_s"] = round(time.monotonic() - started, 2)
-    usage = payload.get("usage") or {}
-    record["tokens"] = {
-        key: int(usage.get(key, 0))
+    raw_usage = payload.get("usage")
+    if isinstance(raw_usage, dict) and any(
+        isinstance(raw_usage.get(key), int | float)
         for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-    }
+    ):
+        record["tokens"] = {
+            key: int(raw_usage.get(key, 0))
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        }
+    else:
+        record["tokens"] = None
     record.update(session_stats(payload.get("session_id")))
     answer = payload.get("result") or ""
     check = run_check(task, workspace, answer)
-    record["passed"] = check.passed
+    execution_ok = record.get("exit_code") == 0 and not record.get("error")
+    record["execution_ok"] = execution_ok
+    record["artifact_ok"] = check.passed
+    record["verification_ok"] = check.passed
+    record["passed"] = bool(execution_ok and check.passed)
     record["check_output"] = check.output
     record["answer"] = answer[-MAX_CHECK_OUTPUT:]
     if not keep:
@@ -360,18 +392,37 @@ def _mean(values: list[float]) -> float | None:
 
 
 def summarize(results: list[dict]) -> dict[str, dict[str, Any]]:
-    """按任务汇总：通过率、平均 token、平均轮数、平均工具调用、平均耗时；另加 __all__ 总计。"""
+    """按任务汇总：通过率、pass@k、pass^k、平均 token/费用、轮数、工具与耗时；另加 __all__。"""
     groups: dict[str, list[dict]] = {}
     for record in results:
         groups.setdefault(record["task"], []).append(record)
     summary: dict[str, dict[str, Any]] = {}
-    for name, records in [*sorted(groups.items()), ("__all__", results)]:
+    for name, records in sorted(groups.items()):
         if not records:
             continue
+        tok_vals = [
+            r["tokens"]["total_tokens"]
+            for r in records
+            if isinstance(r.get("tokens"), dict)
+            and isinstance(r["tokens"].get("total_tokens"), int | float)
+        ]
         summary[name] = {
             "runs": len(records),
             "pass_rate": sum(1 for r in records if r.get("passed")) / len(records),
-            "tokens": _mean([r["tokens"]["total_tokens"] for r in records]),
+            "execution_ok_rate": (
+                sum(1 for r in records if r.get("execution_ok", True)) / len(records)
+            ),
+            "pass_at_k": 1.0 if any(r.get("passed") for r in records) else 0.0,
+            "pass_pow_k": 1.0 if all(r.get("passed") for r in records) else 0.0,
+            "tokens": _mean(tok_vals),
+            "usage_coverage": len(tok_vals) / len(records),
+            "cost": _mean(
+                [
+                    float(r["cost_usd"])
+                    for r in records
+                    if isinstance(r.get("cost_usd"), int | float)
+                ]
+            ),
             "turns": _mean([r["turns"] for r in records if r.get("turns") is not None]),
             "tool_calls": _mean(
                 [r["tool_calls"] for r in records if r.get("tool_calls") is not None]
@@ -390,6 +441,92 @@ def summarize(results: list[dict]) -> dict[str, dict[str, Any]]:
             "prefix_breaks": _mean(
                 [r["prefix_breaks"] for r in records if r.get("prefix_breaks") is not None]
             ),
+            "verify_coverage_rate": _mean(
+                [
+                    float(r["verify_coverage_rate"])
+                    for r in records
+                    if isinstance(r.get("verify_coverage_rate"), int | float)
+                ]
+            ),
+            "retry_count": _mean(
+                [
+                    float(r["retry_count"])
+                    for r in records
+                    if isinstance(r.get("retry_count"), int | float)
+                ]
+            ),
+            "finish_length_count": _mean(
+                [
+                    float(r["finish_length_count"])
+                    for r in records
+                    if isinstance(r.get("finish_length_count"), int | float)
+                ]
+            ),
+        }
+    if results:
+        task_items = [summary[name] for name in sorted(groups) if name in summary]
+        all_tok_vals = [
+            r["tokens"]["total_tokens"]
+            for r in results
+            if isinstance(r.get("tokens"), dict)
+            and isinstance(r["tokens"].get("total_tokens"), int | float)
+        ]
+        summary["__all__"] = {
+            "runs": len(results),
+            "pass_rate": sum(1 for r in results if r.get("passed")) / len(results),
+            "execution_ok_rate": (
+                sum(1 for r in results if r.get("execution_ok", True)) / len(results)
+            ),
+            "pass_at_k": _mean([item["pass_at_k"] for item in task_items]),
+            "pass_pow_k": _mean([item["pass_pow_k"] for item in task_items]),
+            "tokens": _mean(all_tok_vals),
+            "usage_coverage": len(all_tok_vals) / len(results),
+            "cost": _mean(
+                [
+                    float(r["cost_usd"])
+                    for r in results
+                    if isinstance(r.get("cost_usd"), int | float)
+                ]
+            ),
+            "turns": _mean([r["turns"] for r in results if r.get("turns") is not None]),
+            "tool_calls": _mean(
+                [r["tool_calls"] for r in results if r.get("tool_calls") is not None]
+            ),
+            "duration_s": _mean([r["duration_s"] for r in results]),
+            "active_s": _mean([r["active_s"] for r in results if r.get("active_s") is not None]),
+            "cache_hit_rate": _mean(
+                [r["cache_hit_rate"] for r in results if r.get("cache_hit_rate") is not None]
+            ),
+            "cmd_fail_rate": _mean(
+                [r["cmd_fail_rate"] for r in results if r.get("cmd_fail_rate") is not None]
+            ),
+            "tool_error_rate": _mean(
+                [r["tool_error_rate"] for r in results if r.get("tool_error_rate") is not None]
+            ),
+            "prefix_breaks": _mean(
+                [r["prefix_breaks"] for r in results if r.get("prefix_breaks") is not None]
+            ),
+            "verify_coverage_rate": _mean(
+                [
+                    float(r["verify_coverage_rate"])
+                    for r in results
+                    if isinstance(r.get("verify_coverage_rate"), int | float)
+                ]
+            ),
+            "retry_count": _mean(
+                [
+                    float(r["retry_count"])
+                    for r in results
+                    if isinstance(r.get("retry_count"), int | float)
+                ]
+            ),
+            "finish_length_count": _mean(
+                [
+                    float(r["finish_length_count"])
+                    for r in results
+                    if isinstance(r.get("finish_length_count"), int | float)
+                ]
+            ),
         }
     return summary
 
@@ -401,15 +538,36 @@ def _fmt(value: float | None, digits: int = 0) -> str:
 
 
 def format_table(summary: dict[str, dict[str, Any]]) -> str:
-    header = f"{'任务':<28}{'次数':>6}{'通过率':>8}{'token':>10}{'轮数':>7}{'工具':>7}{'耗时s':>8}"
+    has_repeat = any(item.get("runs", 0) > 1 for k, item in summary.items() if k != "__all__")
+    has_cost = any(item.get("cost") is not None for item in summary.values())
+    header = f"{'任务':<28}{'次数':>6}{'通过率':>8}"
+    if has_repeat:
+        header += f"{'pass^k':>8}{'pass@k':>8}"
+    header += f"{'token':>10}"
+    if has_cost:
+        header += f"{'费用$':>9}"
+    header += f"{'轮数':>7}{'工具':>7}{'耗时s':>8}"
     rows = [header, "-" * len(header)]
     for name, item in summary.items():
-        rows.append(
-            f"{('合计' if name == '__all__' else name):<28}{item['runs']:>6}"
-            f"{item['pass_rate'] * 100:>7.0f}%{_fmt(item['tokens']):>10}"
+        line = (
+            f"{('合计' if name == '__all__' else name):<28}"
+            f"{item['runs']:>6}{item['pass_rate'] * 100:>7.0f}%"
+        )
+        if has_repeat:
+            pk_pow = item.get("pass_pow_k")
+            pk_at = item.get("pass_at_k")
+            line += (
+                f"{(f'{pk_pow * 100:.0f}%' if pk_pow is not None else '-'):>8}"
+                f"{(f'{pk_at * 100:.0f}%' if pk_at is not None else '-'):>8}"
+            )
+        line += f"{_fmt(item['tokens']):>10}"
+        if has_cost:
+            line += f"{_fmt(item.get('cost'), 4):>9}"
+        line += (
             f"{_fmt(item['turns'], 1):>7}{_fmt(item['tool_calls'], 1):>7}"
             f"{_fmt(item['duration_s'], 1):>8}"
         )
+        rows.append(line)
     return "\n".join(rows)
 
 
@@ -424,18 +582,31 @@ def _delta(old: float | None, new: float | None, digits: int = 0, pct: bool = Fa
 
 
 def compare(old_path: Path, new_path: Path) -> str:
-    """对比两次结果文件，逐任务打印通过率、token、轮数、工具调用的变化。"""
+    """对比两次结果文件，逐任务打印通过率、pass^k/pass@k、token、费用、轮数、工具调用的变化。"""
     old = json.loads(old_path.read_text(encoding="utf-8"))
     new = json.loads(new_path.read_text(encoding="utf-8"))
     old_summary = old.get("summary") or summarize(old.get("results", []))
     new_summary = new.get("summary") or summarize(new.get("results", []))
     names = [n for n in new_summary if n in old_summary and n != "__all__"]
+    has_repeat = any(
+        s.get("runs", 0) > 1
+        for d in (old_summary, new_summary)
+        for k, s in d.items()
+        if k != "__all__"
+    )
     rows = [f"对比：{old_path.name} → {new_path.name}"]
     for name in [*names, "__all__"]:
         if name not in old_summary or name not in new_summary:
             continue
         a, b = old_summary[name], new_summary[name]
         extras: list[str] = []
+        if has_repeat and (
+            a.get("pass_pow_k") is not None or b.get("pass_pow_k") is not None
+        ):
+            extras.append(f"pass^k {_delta(a.get('pass_pow_k'), b.get('pass_pow_k'), pct=True)}")
+            extras.append(f"pass@k {_delta(a.get('pass_at_k'), b.get('pass_at_k'), pct=True)}")
+        if a.get("cost") is not None or b.get("cost") is not None:
+            extras.append(f"费用$ {_delta(a.get('cost'), b.get('cost'), 4)}")
         if a.get("cache_hit_rate") is not None or b.get("cache_hit_rate") is not None:
             extras.append(
                 f"缓存 {_delta(a.get('cache_hit_rate'), b.get('cache_hit_rate'), pct=True)}"
@@ -446,6 +617,13 @@ def compare(old_path: Path, new_path: Path) -> str:
             )
         if a.get("active_s") is not None or b.get("active_s") is not None:
             extras.append(f"主动s {_delta(a.get('active_s'), b.get('active_s'), 1)}")
+        if a.get("verify_coverage_rate") is not None or b.get("verify_coverage_rate") is not None:
+            ver_delta = _delta(
+                a.get("verify_coverage_rate"), b.get("verify_coverage_rate"), pct=True
+            )
+            extras.append(f"验证覆盖 {ver_delta}")
+        if a.get("retry_count") is not None or b.get("retry_count") is not None:
+            extras.append(f"重试 {_delta(a.get('retry_count'), b.get('retry_count'), 1)}")
         extra_str = (" | " + " | ".join(extras)) if extras else ""
         rows.append(
             f"{('合计' if name == '__all__' else name):<28}"

@@ -544,7 +544,10 @@ class Parser:
             )
         tools = [self._tools[index] for index in sorted(self._tools)]  # 按内容块的先后
         self._remember_thinking(tools)
-        return self._turn.complete([(tool.id, tool.name, tool.arguments()) for tool in tools])
+        return self._turn.complete(
+            [(tool.id, tool.name, tool.arguments()) for tool in tools],
+            finish_reason=self._stop_reason or None,
+        )
 
     def _remember_thinking(self, tools: list[_ToolUse]) -> None:
         """这一轮发起了工具调用时，把它的思考块按第一个调用的 id 存进 state。

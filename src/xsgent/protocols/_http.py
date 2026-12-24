@@ -181,6 +181,7 @@ async def send(
     headers: dict[str, str],
     params: dict[str, str] | None = None,
     body: Any = None,
+    retry_stats: dict[str, int] | None = None,
 ) -> httpx2.Response:
     """发出请求，返回 2xx 响应；正文还没有读，调用方负责 ``aclose()``。
 
@@ -239,6 +240,11 @@ async def send(
         if delay is None:
             delay = min(RETRY_BASE_DELAY * 2**attempt, RETRY_MAX_DELAY)
         attempt += 1
+        if retry_stats is not None:
+            retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
+            retry_stats["retry_backoff_ms"] = (
+                retry_stats.get("retry_backoff_ms", 0) + round(delay * 1000)
+            )
         _log.warning("模型接口请求失败，%.1fs 后重试（第 %d 次）：%s", delay, attempt, failure)
         await _sleep(delay)
 

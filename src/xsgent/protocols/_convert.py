@@ -493,7 +493,12 @@ class TurnCollector:
             reasoning_tokens=reasoning,
         )
 
-    def complete(self, calls: Sequence[tuple[str, str, str]]) -> TurnComplete:
+    def complete(
+        self,
+        calls: Sequence[tuple[str, str, str]],
+        *,
+        finish_reason: str | None = None,
+    ) -> TurnComplete:
         """拼出最终事件；calls 是 (id, 工具名, 参数 JSON 字符串) 的列表。"""
         llm = self._llm
         turn = llm.AssistantTurn(
@@ -504,7 +509,11 @@ class TurnCollector:
             ],
             reasoning="".join(self._reasoning),
         )
-        return llm.TurnComplete(turn, usage=self.usage)
+        return llm.TurnComplete(
+            turn,
+            usage=self.usage,
+            finish_reason=llm.normalize_finish_reason(finish_reason),
+        )
 
 
 def as_int(value: Any) -> int:

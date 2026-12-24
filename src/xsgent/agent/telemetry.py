@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import secrets
@@ -17,12 +18,115 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from xsgent.llm import TokenUsage
 from xsgent.status import is_verify_command
 
 SCHEMA_VERSION = 1
+_MAX_TARGET_PATHS = 20
+
+
+def _read_git_sha_from_dir(repo_root: Path) -> str | None:
+    """轻量读取 .git/HEAD（兼容 worktree 的 gitdir 文件与 packed-refs），不依赖外部 git。"""
+    dot_git = repo_root / ".git"
+    if not dot_git.exists():
+        return None
+    git_dir = dot_git
+    try:
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw.startswith("gitdir:"):
+                return None
+            target = raw.split(":", 1)[1].strip()
+            git_dir = Path(target)
+            if not git_dir.is_absolute():
+                git_dir = (repo_root / git_dir).resolve()
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not head:
+            return None
+        if head.startswith("ref:"):
+            ref_name = head.split(":", 1)[1].strip()
+            common_dir = git_dir
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                rel_common = commondir_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if rel_common:
+                    cand = Path(rel_common)
+                    common_dir = cand if cand.is_absolute() else (git_dir / cand).resolve()
+            for base in (git_dir, common_dir):
+                ref_file = base / ref_name
+                if ref_file.is_file():
+                    sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if sha:
+                        return sha[:7]
+            packed = common_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not line or line.startswith(("#", "^")):
+                        continue
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1] == ref_name:
+                        return parts[0][:7]
+            return None
+        return head[:7] if all(ch in "0123456789abcdefABCDEF" for ch in head[:7]) else None
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
+    import hashlib
+    import subprocess
+
+    from xsgent import __version__
+
+    repo_root = Path(__file__).resolve().parents[3]
+    sha = _read_git_sha_from_dir(repo_root)
+    dirty = False
+    src_hash: str | None = None
+    if (repo_root / ".git").exists():
+        try:
+            st = subprocess.run(
+                ["git", "status", "--porcelain", "--", "src/"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if st.returncode == 0 and st.stdout.strip():
+                dirty = True
+                diff = subprocess.run(
+                    ["git", "diff", "HEAD", "--", "src/"],
+                    cwd=repo_root,
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+                if diff.returncode == 0:
+                    h = hashlib.sha256()
+                    h.update(st.stdout.encode("utf-8", errors="ignore"))
+                    h.update(diff.stdout)
+                    src_hash = h.hexdigest()[:12]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return (__version__, sha, dirty, src_hash)
+
+
+def harness_fingerprint() -> dict[str, Any]:
+    """进程级缓存的 Harness 版本指纹（含 dirty 与源码 diff 哈希，返回副本防原地修改）。"""
+    version, sha, dirty, src_hash = _cached_harness_fingerprint()
+    return {
+        "xsgent_version": version,
+        "harness_git_sha": sha,
+        "harness_dirty": dirty,
+        "harness_source_hash": src_hash,
+    }
 
 
 class TurnStatus(StrEnum):
@@ -449,8 +553,11 @@ class CommandMeta:
     escalated: bool = False
     output_raw_chars: int = 0
     output_compacted: bool = False
+    output_compacted_chars: int = 0
     filter_pack: str | None = None
+    filter_fallback_reason: str | None = None
     spill_ref: str | None = None
+    masked_failure: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -466,8 +573,11 @@ class CommandMeta:
             "escalated": self.escalated,
             "output_raw_chars": self.output_raw_chars,
             "output_compacted": self.output_compacted,
+            "output_compacted_chars": self.output_compacted_chars,
             "filter_pack": self.filter_pack,
+            "filter_fallback_reason": self.filter_fallback_reason,
             "spill_ref": self.spill_ref,
+            "masked_failure": self.masked_failure,
         }
 
 
@@ -515,6 +625,19 @@ class ToolExecMeta:
     approval_wait_ms: int = 0
     cmd: CommandMeta | None = None
     skill_used: dict[str, Any] | None = None
+    target_paths: list[str] = field(default_factory=list)
+    edit_lines_added: int = 0
+    edit_lines_removed: int = 0
+    discovery: dict[str, Any] | None = None
+
+    def add_target_path(self, path: str) -> None:
+        """记录工具访问/修改的规范化 POSIX 相对路径（去重，最多保留 20 条）。"""
+        norm = path.replace("\\", "/").strip()
+        if norm.startswith("./"):
+            norm = norm[2:]
+        if not norm or norm in self.target_paths or len(self.target_paths) >= _MAX_TARGET_PATHS:
+            return
+        self.target_paths.append(norm)
 
     def ensure_cmd(self, command: str, *, timeout_seconds: float | None = None) -> CommandMeta:
         if self.cmd is None:
@@ -531,6 +654,32 @@ class ToolExecMeta:
 
 _SYNTAX_ERROR_RE = re.compile(r"\[语法检查\]|发现语法错误|语法错误（第\s*\d+\s*行）")
 _EXIT_CODE_RE = re.compile(r"退出码[：:]\s*(-?\d+)")
+_PYTEST_FAIL_RE = re.compile(
+    r"\b([1-9]\d*)\s+(?:failed|errors?)\b.*\b(?:passed|failed|error|skipped|in\s+\d)",
+    re.IGNORECASE,
+)
+_RUFF_FAIL_RE = re.compile(r"\bFound\s+([1-9]\d*)\s+errors?\b")
+_PYRIGHT_FAIL_RE = re.compile(r"^\s*([1-9]\d*)\s+errors?,\s*\d+\s+warnings?", re.MULTILINE)
+_CARGO_FAIL_RE = re.compile(r"test result:\s*FAILED\b")
+_FAILED_HEADER_RE = re.compile(r"^=+\s*FAILURES\s*=+$", re.MULTILINE)
+
+
+def detect_masked_verify_failure(command: str, output: str) -> str | None:
+    """在退出码为 0 的验证命令输出中检测可能被管道掩盖的失败摘要。"""
+    if not output or not is_verify_command(command):
+        return None
+    for label, pattern in (
+        ("pytest", _PYTEST_FAIL_RE),
+        ("pytest", _FAILED_HEADER_RE),
+        ("ruff/mypy", _RUFF_FAIL_RE),
+        ("pyright", _PYRIGHT_FAIL_RE),
+        ("cargo", _CARGO_FAIL_RE),
+    ):
+        match = pattern.search(output)
+        if match:
+            snippet = " ".join(match.group(0).split())[:80]
+            return f"{label}: {snippet}"
+    return None
 
 
 def has_syntax_error_note(text: str) -> bool:
@@ -696,6 +845,7 @@ class TurnAccumulator:
     subagents_spawned: int = 0
     repeat_warnings: int = 0
     dedup_reads: int = 0
+    interjections: int = 0
 
     def add_llm(
         self,
@@ -781,6 +931,7 @@ class TurnAccumulator:
             "subagents_spawned": self.subagents_spawned,
             "repeat_warnings": self.repeat_warnings,
             "dedup_reads": self.dedup_reads,
+            "interjections": self.interjections,
         }
 
 

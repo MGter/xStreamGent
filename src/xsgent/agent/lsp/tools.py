@@ -198,6 +198,8 @@ class LspTools:
         path = context.resolve_path(args.path)
         if not path.is_file():
             raise ToolError(f"文件不存在：{args.path}")
+        if context.telemetry is not None:
+            context.telemetry.add_target_path(context.display_path(path).as_posix())
         language_id = _language_id(path)
         row, col = _resolve_position(args, path)
         root = context.root
@@ -248,6 +250,8 @@ class LspTools:
         path = context.resolve_path(args.path)
         if not path.is_file():
             raise ToolError(f"文件不存在：{args.path}")
+        if context.telemetry is not None:
+            context.telemetry.add_target_path(context.display_path(path).as_posix())
         language_id = _language_id(path)
         row, col = _resolve_position(args, path)
         root = context.root
@@ -298,6 +302,8 @@ class LspTools:
         for path, items in edits.items():
             _apply_text_edits(path, items)
             context.record_file(path)
+            if context.telemetry is not None:
+                context.telemetry.add_target_path(context.display_path(path).as_posix())
         return header + "\n已应用。建议随后编译确认。"
 
 

@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio  # 断流重试前的退避等待
 import contextlib
+import contextvars
 import logging
 import re
+import time
 from collections.abc import AsyncIterator, Iterator  # 异步迭代器类型，表示可用 async for 遍历
 from dataclasses import dataclass, field  # 定义数据结构的小工具
 from typing import TYPE_CHECKING, Any, cast
@@ -198,6 +200,71 @@ class TurnComplete:
 
     turn: AssistantTurn
     usage: TokenUsage | None = None
+    finish_reason: str | None = None
+    retry_count: int = 0
+    retry_backoff_ms: int = 0
+
+
+_FINISH_REASON_MAP: dict[str, str] = {
+    "stop": "stop",
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "completed": "stop",
+    "tool_calls": "tool_calls",
+    "tool_use": "tool_calls",
+    "function_call": "tool_calls",
+    "length": "length",
+    "max_tokens": "length",
+    "max_output_tokens": "length",
+    "content_filter": "content_filter",
+    "safety": "content_filter",
+    "recitation": "content_filter",
+    "blocklist": "content_filter",
+    "prohibited_content": "content_filter",
+    "refusal": "refusal",
+}
+
+
+def normalize_finish_reason(raw: str | None) -> str | None:
+    """将各协议结束原因规范化到封闭值集合；空串或 None 返回 None。"""
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().lower()
+    if not key:
+        return None
+    return _FINISH_REASON_MAP.get(key, key)
+
+
+@dataclass
+class _HttpRetryTracker:
+    """单次逻辑 HTTP 请求内，通过 httpx event_hooks 统计 SDK 内部重试次数与退避时长。"""
+
+    requests: int = 0
+    last_response_mono: float | None = None
+    backoff_ms: int = 0
+
+
+_HTTP_RETRY_TRACKER: contextvars.ContextVar[_HttpRetryTracker | None] = contextvars.ContextVar(
+    "xsgent_llm_http_retry_tracker",
+    default=None,
+)
+
+
+async def _on_http_request(_request: Any) -> None:
+    tracker = _HTTP_RETRY_TRACKER.get()
+    if tracker is None:
+        return
+    now = time.monotonic()
+    if tracker.requests > 0 and tracker.last_response_mono is not None:
+        tracker.backoff_ms += max(0, round((now - tracker.last_response_mono) * 1000))
+    tracker.requests += 1
+
+
+async def _on_http_response(_response: Any) -> None:
+    tracker = _HTTP_RETRY_TRACKER.get()
+    if tracker is None:
+        return
+    tracker.last_response_mono = time.monotonic()
 
 
 # 一轮流式回复可能产出的事件类型
@@ -333,11 +400,28 @@ class LLM:
         self._owns_client = client is None
         # 测试注入的客户端直接用；真正的客户端等第一次请求时再创建（见 _api）
         self._client: AsyncOpenAI | None = client
+        # 最近一次 stream_turn() 的真实重试次数与退避毫秒数（成功与抛错前均更新）
+        self._last_retry_stats: tuple[int, int] = (0, 0)
 
     @property
     def model_name(self) -> str:
         """请求使用的完整模型名，保留来源前缀。"""
         return self._settings.model
+
+    @property
+    def api_kind(self) -> str:
+        """当前模型路由使用的协议类型（如 openai-chat / anthropic / gemini / openai-responses）。"""
+        return self._route.provider.api
+
+    @property
+    def provider_id(self) -> str:
+        """当前模型路由所属来源 id。"""
+        return self._route.provider.id
+
+    @property
+    def last_retry_stats(self) -> tuple[int, int]:
+        """最近一次逻辑调用的重试次数与退避毫秒数 ``(retry_count, retry_backoff_ms)``。"""
+        return self._last_retry_stats
 
     def _api(self) -> AsyncOpenAI:
         """返回 SDK 客户端，第一次调用时才导入 openai 并创建。"""
@@ -345,12 +429,16 @@ class LLM:
             from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
             settings = self._settings
+            hooks = {"request": [_on_http_request], "response": [_on_http_response]}
+            http_client = (
+                DefaultAsyncHttpxClient(proxy=settings.proxy, event_hooks=hooks)
+                if settings.proxy
+                else DefaultAsyncHttpxClient(event_hooks=hooks)
+            )
             self._client = AsyncOpenAI(
                 api_key=self._api_key(),
                 base_url=self._route.provider.base_url,  # 可指向任意 OpenAI 兼容网关
-                http_client=(
-                    DefaultAsyncHttpxClient(proxy=settings.proxy) if settings.proxy else None
-                ),
+                http_client=http_client,
                 # 429/5xx/连接错误时 SDK 自动指数退避重试，并遵守 retry-after
                 max_retries=settings.llm_max_retries,
                 timeout=float(settings.llm_timeout_seconds),  # 单次请求超时
@@ -391,21 +479,59 @@ class LLM:
         已经产出内容的流断开就直接报错，避免重复展示。
         """
         attempt = 0
+        retry_stats: dict[str, int] = {"retry_count": 0, "retry_backoff_ms": 0}
+        self._last_retry_stats = (0, 0)
         while True:
             emitted = False
             try:
-                async for event in self._stream_once(messages, tools, response_format):
+                async for event in self._stream_once(
+                    messages, tools, response_format, retry_stats=retry_stats
+                ):
                     if isinstance(event, TextDelta | ReasoningDelta):
                         emitted = True
+                    elif isinstance(event, TurnComplete):
+                        count = retry_stats.get("retry_count", 0)
+                        backoff_ms = retry_stats.get("retry_backoff_ms", 0)
+                        self._last_retry_stats = (count, backoff_ms)
+                        yield TurnComplete(
+                            event.turn,
+                            usage=event.usage,
+                            finish_reason=normalize_finish_reason(event.finish_reason),
+                            retry_count=count,
+                            retry_backoff_ms=backoff_ms,
+                        )
+                        continue
                     yield event
+                self._last_retry_stats = (
+                    retry_stats.get("retry_count", 0),
+                    retry_stats.get("retry_backoff_ms", 0),
+                )
                 return
             except _StreamInterrupted as exc:
                 if emitted or attempt >= STREAM_RETRIES or not _is_retryable(exc.cause):
+                    self._last_retry_stats = (
+                        retry_stats.get("retry_count", 0),
+                        retry_stats.get("retry_backoff_ms", 0),
+                    )
                     raise exc.error from exc.cause
                 delay = STREAM_RETRY_BASE_DELAY * (2**attempt)
                 attempt += 1
+                retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
+                retry_stats["retry_backoff_ms"] = (
+                    retry_stats.get("retry_backoff_ms", 0) + round(delay * 1000)
+                )
+                self._last_retry_stats = (
+                    retry_stats["retry_count"],
+                    retry_stats["retry_backoff_ms"],
+                )
                 _log.warning("模型流中断，%.1fs 后重试（第 %d 次）：%s", delay, attempt, exc.error)
                 await asyncio.sleep(delay)
+            except LLMError:
+                self._last_retry_stats = (
+                    retry_stats.get("retry_count", 0),
+                    retry_stats.get("retry_backoff_ms", 0),
+                )
+                raise
 
     def _attach_chat_reasoning(
         self, messages: list[ChatCompletionMessageParam]
@@ -461,11 +587,15 @@ class LLM:
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam] | None,
         response_format: dict[str, Any] | None = None,
+        *,
+        retry_stats: dict[str, int] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
         # 注入了假客户端的测试一律走 SDK 路径；真实请求按来源的接口形式分发
         if self._route.provider.api != DEFAULT_API_KIND and self._owns_client:
-            async for event in self._stream_protocol(messages, tools, response_format):
+            async for event in self._stream_protocol(
+                messages, tools, response_format, retry_stats=retry_stats
+            ):
                 yield event
             return
         from openai import APIStatusError, OpenAIError
@@ -505,6 +635,8 @@ class LLM:
             create_kwargs["response_format"] = response_format
         stream = None
         for _ in range(3):  # 首次 + 最多分别剥离 parallel_tool_calls / reasoning_content 各重试一次
+            tracker = _HttpRetryTracker()
+            token = _HTTP_RETRY_TRACKER.set(tracker)
             try:
                 stream = await client.chat.completions.create(**create_kwargs)
                 break
@@ -515,6 +647,8 @@ class LLM:
                     self._parallel_tool_calls_rejected = True
                     create_kwargs.pop("parallel_tool_calls", None)
                     sent_parallel = False
+                    if retry_stats is not None:
+                        retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
                     continue
                 if exc.status_code == 400 and injected_reasoning:
                     _log.warning("网关拒绝回传 reasoning_content（HTTP 400），本会话后续不再回传")
@@ -522,17 +656,30 @@ class LLM:
                     self._chat_reasoning.clear()
                     create_kwargs["messages"] = base_messages
                     injected_reasoning = False
+                    if retry_stats is not None:
+                        retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
                     continue
                 if exc.status_code == 400 and sent_parallel:
                     _log.warning("网关拒绝 parallel_tool_calls（HTTP 400），本会话后续不再发送")
                     self._parallel_tool_calls_rejected = True
                     create_kwargs.pop("parallel_tool_calls", None)
                     sent_parallel = False
+                    if retry_stats is not None:
+                        retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
                     continue
                 raise LLMError(_format_error(exc)) from exc
             except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
                 # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
                 raise LLMError(_format_error(exc)) from exc
+            finally:
+                _HTTP_RETRY_TRACKER.reset(token)
+                if retry_stats is not None and tracker.requests > 1:
+                    retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + (
+                        tracker.requests - 1
+                    )
+                    retry_stats["retry_backoff_ms"] = (
+                        retry_stats.get("retry_backoff_ms", 0) + tracker.backoff_ms
+                    )
         assert stream is not None
 
         text_parts: list[str] = []  # 收集这一轮的所有文本片段
@@ -540,6 +687,7 @@ class LLM:
         pending: dict[int, _PendingToolCall] = {}  # 下标 → 拼装中的工具调用
         tool_call_started = False  # 只在首个工具调用分片到达时发出一次时机标记
         usage: TokenUsage | None = None  # 这一轮的 Token 用量（服务端返回才有）
+        finish_reason_raw: str | None = None
         try:
             async for chunk in stream:  # 服务器每送来一块数据，就进入一次循环
                 # 用量通常在最后一个只有 usage、没有 choices 的块里
@@ -547,7 +695,11 @@ class LLM:
                     usage = _parse_usage(chunk.usage)
                 if not chunk.choices:  # 有些块只有元信息、没有候选回答，跳过
                     continue
-                delta = chunk.choices[0].delta  # 这一块里的增量内容
+                choice = chunk.choices[0]
+                fr = getattr(choice, "finish_reason", None)
+                if isinstance(fr, str) and fr:
+                    finish_reason_raw = fr
+                delta = choice.delta  # 这一块里的增量内容
 
                 # DeepSeek / Qwen 等 OpenAI 兼容接口把思考过程放在非标准字段里
                 reasoning = getattr(delta, "reasoning_content", None)
@@ -599,6 +751,7 @@ class LLM:
                 reasoning=reasoning_text,
             ),
             usage=usage,
+            finish_reason=normalize_finish_reason(finish_reason_raw),
         )
 
     async def _stream_protocol(
@@ -606,6 +759,8 @@ class LLM:
         messages: list[ChatCompletionMessageParam],
         tools: list[ChatCompletionToolParam] | None,
         response_format: dict[str, Any] | None,
+        *,
+        retry_stats: dict[str, int] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """OpenAI Chat Completions 之外的接口形式：交给协议适配器转换并请求。"""
         from xsgent import protocols
@@ -637,6 +792,7 @@ class LLM:
                     cast("list[dict[str, Any]] | None", tools),
                     response_format=response_format,
                     state=self._protocol_state,
+                    retry_stats=retry_stats,
                 ):
                     yield event
                 return
@@ -653,6 +809,8 @@ class LLM:
                             exc,
                         )
                         max_output_tokens = lower
+                        if retry_stats is not None:
+                            retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
                         continue
                 raise LLMError(str(exc)) from exc
 

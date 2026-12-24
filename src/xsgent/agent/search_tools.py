@@ -259,6 +259,8 @@ async def _grep(args: GrepArgs, context: ToolContext) -> str:
     target = context.resolve_path(args.path)
     if not target.exists():
         raise ToolError(f"路径不存在：{args.path}")
+    if target.is_file() and context.telemetry is not None:
+        context.telemetry.add_target_path(context.display_path(target).as_posix())
     rg = _ripgrep()
     if rg is not None:
         lines = await _grep_rg(rg, args, target, context)

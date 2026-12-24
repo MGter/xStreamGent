@@ -108,3 +108,72 @@ def test_run_and_compare_with_fake_xsgent(
     text = capsys.readouterr().out
     assert "通过 100%→50% (-50)" in text
     assert "token 120→60 -50%" in text
+
+
+def test_pass_at_k_pass_pow_k_and_cost_compare(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """repeat > 1 时正确计算 pass@k / pass^k 与费用均值并在表格和对比中展示。"""
+    old_results = [
+        {
+            "task": "t1",
+            "attempt": 1,
+            "passed": True,
+            "tokens": {"total_tokens": 100},
+            "turns": 2,
+            "tool_calls": 3,
+            "duration_s": 5.0,
+            "cost_usd": 0.02,
+        },
+        {
+            "task": "t1",
+            "attempt": 2,
+            "passed": False,
+            "tokens": {"total_tokens": 120},
+            "turns": 3,
+            "tool_calls": 4,
+            "duration_s": 6.0,
+            "cost_usd": 0.04,
+        },
+    ]
+    new_results = [
+        {
+            "task": "t1",
+            "attempt": 1,
+            "passed": True,
+            "tokens": {"total_tokens": 90},
+            "turns": 2,
+            "tool_calls": 2,
+            "duration_s": 4.0,
+            "cost_usd": 0.01,
+        },
+        {
+            "task": "t1",
+            "attempt": 2,
+            "passed": True,
+            "tokens": {"total_tokens": 110},
+            "turns": 2,
+            "tool_calls": 3,
+            "duration_s": 5.0,
+            "cost_usd": 0.01,
+        },
+    ]
+    s_old = runner.summarize(old_results)
+    assert s_old["t1"]["pass_at_k"] == 1.0
+    assert s_old["t1"]["pass_pow_k"] == 0.0
+    assert s_old["t1"]["cost"] == pytest.approx(0.03)
+    assert s_old["__all__"]["pass_at_k"] == 1.0
+    assert s_old["__all__"]["pass_pow_k"] == 0.0
+
+    table = runner.format_table(s_old)
+    assert "pass^k" in table and "pass@k" in table and "费用$" in table
+
+    old_f = tmp_path / "old.json"
+    new_f = tmp_path / "new.json"
+    old_f.write_text(json.dumps({"results": old_results}), encoding="utf-8")
+    new_f.write_text(json.dumps({"results": new_results}), encoding="utf-8")
+    assert runner.main(["--compare", str(old_f), str(new_f)]) == 0
+    out = capsys.readouterr().out
+    assert "pass^k 0%→100% (+100)" in out
+    assert "pass@k 100%→100% (+0)" in out
+    assert "费用$ 0.0300→0.0100 -67%" in out

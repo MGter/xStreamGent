@@ -158,6 +158,7 @@ class ExternalChange:
             "approval/policy": "改了权限",
             "approval/rule": "改了审批记忆",
             "checkpoint": "打了检查点",
+            "feedback": "评价了回答",
         }
         for event in events:
             by = str(event.get("by", ""))
@@ -384,6 +385,8 @@ class Session:
     approval_rules: list[str] = field(default_factory=list)
     # git 检查点（H9）：每个用户回合开始前的工作区快照，dict(index, ref, commit, label, at)
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    # 用户对助手回答的点赞/点踩评价：raw_index -> "up" | "down"
+    feedback: dict[int, str] = field(default_factory=dict)
     environment_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
@@ -610,6 +613,45 @@ class Session:
             return
         self.append_audit_event({"type": "approval/rule", "action": "add", "rule": rule})
         self.approval_rules.append(rule)
+
+    def raw_index_for(self, logical_index: int) -> int | None:
+        """把当前 messages 里的逻辑下标换算成原始消息下标（跨压缩稳定）。"""
+        if logical_index < 0 or logical_index >= len(self.messages):
+            return None
+        if self.compaction_summary is None:
+            return logical_index
+        if logical_index == 0:
+            return None
+        return self.compaction_boundary + logical_index - 1
+
+    def set_feedback(
+        self,
+        raw_index: int,
+        rating: str,
+        *,
+        model: str | None = None,
+        turn_id: str | None = None,
+    ) -> str:
+        """记录或取消对某条回答的点赞（up）/ 点踩（down）评价，并写入会话日志。"""
+        if rating not in ("up", "down", ""):
+            raise ValueError(f"评价类型不合法：{rating!r}")
+        if raw_index < 0:
+            raise ValueError(f"消息下标不合法：{raw_index}")
+        if rating:
+            self.feedback[raw_index] = rating
+        else:
+            self.feedback.pop(raw_index, None)
+        event: dict[str, Any] = {
+            "type": "feedback",
+            "raw_index": raw_index,
+            "rating": rating,
+        }
+        if model:
+            event["model"] = model
+        if turn_id:
+            event["turn_id"] = turn_id
+        self.append_audit_event(event)
+        return rating
 
     @property
     def is_blank(self) -> bool:
@@ -1025,12 +1067,17 @@ class SessionStore:
             depth=depth,
             label=label,
         )
+        from xsgent.agent.telemetry import harness_fingerprint
+
+        fp = harness_fingerprint()
         meta_event: dict[str, Any] = {
             "type": "meta",
             "version": 1,  # 文件格式版本，方便以后升级
             "id": session_id,
             "created_at": created_at,
             "cwd": str(cwd),
+            "xsgent_version": fp["xsgent_version"],
+            "harness_git_sha": fp["harness_git_sha"],
         }
         if remote is not None:
             meta_event["remote"] = remote
@@ -1155,6 +1202,7 @@ class SessionStore:
         todos: list[TodoItem] = []  # 重放出来的任务清单（最后一个 todos 快照生效）
         approval_rules: list[str] = []  # 重放出来的审批记忆
         checkpoints: list[dict[str, Any]] = []  # 重放出来的 git 检查点
+        feedback: dict[int, str] = {}  # 重放出来的回答点赞/点踩评价
         parent_id: str | None = None
         root_id: str | None = None
         depth = 0
@@ -1330,6 +1378,19 @@ class SessionStore:
                             raise SessionError(
                                 f"会话文件损坏：{path} 第 {line_no} 行标题不合法"
                             ) from exc
+                    elif kind == "feedback":
+                        raw_idx = event.get("raw_index")
+                        rating = event.get("rating")
+                        if (
+                            isinstance(raw_idx, int)
+                            and not isinstance(raw_idx, bool)
+                            and raw_idx >= 0
+                            and isinstance(rating, str)
+                        ):
+                            if rating in ("up", "down"):
+                                feedback[raw_idx] = rating
+                            elif rating == "":
+                                feedback.pop(raw_idx, None)
                     elif kind == "goal":
                         try:
                             goal = GoalState.from_dict(event.get("goal"))
@@ -1452,6 +1513,7 @@ class SessionStore:
             todos=todos,
             approval_rules=approval_rules,
             checkpoints=checkpoints,
+            feedback=feedback,
             user_name=user_name,
             agent_name=agent_name,
             parent_id=parent_id,

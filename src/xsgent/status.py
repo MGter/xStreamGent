@@ -349,18 +349,196 @@ def _strip_env_assignments(text: str) -> str:
     return text[match.end() :] if match else text
 
 
-def is_verify_command(command: str) -> bool:
-    """判断一条 shell 命令是否以测试 / 构建 / lint 工具开头。"""
-    text = _strip_command_prefix(command)
+def _split_shell_segments(command: str) -> list[str]:
+    """按顶层 shell 分隔符（`;`、`&&`、`||`、`|`、换行）拆分命令，跳过引号内内容。"""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (";", "\n"):
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 1
+            continue
+        if ch == "&" and i + 1 < n and command[i + 1] == "&":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 2
+            continue
+        if ch == "|":
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            i += 2 if (i + 1 < n and command[i + 1] == "|") else 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+_UV_RUN_FLAGS_WITH_VAL = frozenset(
+    {"--package", "-p", "--directory", "--project", "--python", "--with", "--extra", "--group"}
+)
+
+
+def _normalize_verify_tokens(segment: str) -> list[str]:
+    """规范化单段命令 token：去掉前导包裹/路径与 ``uv run`` 选项，排除纯格式化写入。"""
+    text = _strip_command_prefix(segment.lstrip("( ").rstrip(") "))
     if not text:
-        return False
+        return []
     tokens = text.split()
+    while tokens and tokens[0] in ("time", "nice", "env", "exec", "command"):
+        tokens = tokens[1:]
+        if tokens and tokens[0].startswith("-") and tokens[0] != "--":
+            while tokens and tokens[0].startswith("-"):
+                tokens = tokens[1:]
+    if not tokens:
+        return []
+    # 纯环境/激活前置段
+    if tokens[0] in ("export", "source", ".", "cd", "unset", "set", "alias"):
+        return []
+    # 剥离可执行文件路径前缀（如 .venv/bin/python /path/to/pytest）
+    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
+    tokens = [exe, *tokens[1:]]
+    # uv run [--offline] [--no-sync] [--python 3.12] <cmd>
+    if len(tokens) >= 3 and tokens[0] == "uv" and tokens[1] == "run":
+        rest: list[str] = []
+        idx = 2
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                rest.extend(tokens[idx + 1 :])
+                break
+            if tok in _UV_RUN_FLAGS_WITH_VAL:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            rest.extend(tokens[idx:])
+            break
+        if rest:
+            rest[0] = rest[0].replace("\\", "/").rsplit("/", 1)[-1]
+            tokens = ["uv", "run", *rest]
+    return tokens
+
+
+def _is_format_only_write(tokens: list[str]) -> bool:
+    """排除会改写文件且不带 ``--check`` 的纯格式化命令。"""
+    if not tokens:
+        return False
+    base = tokens[2:] if len(tokens) >= 3 and tokens[0] == "uv" and tokens[1] == "run" else tokens
+    if not base:
+        return False
+    if len(base) >= 2 and base[0] == "ruff" and base[1] == "format":
+        return "--check" not in base and "--diff" not in base
+    if base[0] in ("black", "prettier"):
+        return "--check" not in base
+    return False
+
+
+def _match_verify_segment(segment: str) -> list[str] | None:
+    tokens = _normalize_verify_tokens(segment)
+    if not tokens or _is_format_only_write(tokens):
+        return None
     for prefix in _VERIFY_PREFIXES:
         if len(tokens) < len(prefix):
             continue
         if tuple(tokens[: len(prefix)]) == prefix:
+            return tokens
+    return None
+
+
+def is_verify_command(command: str) -> bool:
+    """判断一条 shell 命令（含复合命令与管道）是否包含测试 / 构建 / lint 验证段。"""
+    for segment in _split_shell_segments(command):
+        if _match_verify_segment(segment) is not None:
             return True
     return False
+
+
+def classify_verify_level(command: str) -> str:
+    """返回验证命令等级：L1（静态/格式检查）、L2（构建/类型检查）、L3（单测）、L4（全量/集成）。"""
+    best = 0
+    for segment in _split_shell_segments(command):
+        tokens = _match_verify_segment(segment)
+        if tokens is None:
+            continue
+        joined = " ".join(tokens).lower()
+        if any(
+            k in joined
+            for k in ("integration", "e2e", "all tests", "ctest", "bazel test", "tox", "nox")
+        ):
+            best = max(best, 4)
+        elif any(
+            k in joined
+            for k in (
+                "pytest",
+                "py.test",
+                "cargo test",
+                "go test",
+                "npm test",
+                "pnpm test",
+                "yarn test",
+                "meson test",
+            )
+        ):
+            best = max(best, 3)
+        elif any(
+            k in joined
+            for k in (
+                "pyright",
+                "mypy",
+                "tsc",
+                "make",
+                "cmake --build",
+                "cargo build",
+                "cargo check",
+                "go build",
+                "go vet",
+                "ninja",
+                "npm run build",
+                "pnpm build",
+                "yarn build",
+            )
+        ):
+            best = max(best, 2)
+        else:
+            best = max(best, 1)
+    return f"L{best}"
 
 
 def _parse_arguments(arguments: str | Mapping[str, Any] | None) -> dict[str, Any]:

@@ -34,13 +34,24 @@ def default_audit_filename(session_id: str, fmt: ExportFormat) -> str:
 
 def render_audit_markdown(audit: dict[str, Any]) -> str:
     """将脱敏后的审计文档渲染为 Markdown（适配 PR/周报/知识库沉淀）。"""
-    lines = [
-        f"# 会话审计报告：{audit['session'].get('title') or audit['session']['id']}",
-        "",
-        f"- 会话 ID：`{audit['session']['id']}`",
+    sess = audit["session"]
+    meta_lines = [
+        f"- 会话 ID：`{sess['id']}`",
         f"- 完整度：`{audit['data_completeness']}`",
         f"- 健康评分：**{audit['diagnostics']['health_score']}/100**",
         f"- 脱敏档位：`{(audit.get('redaction') or {}).get('profile', 'standard')}`",
+    ]
+    if sess.get("task_archetype"):
+        meta_lines.append(f"- 任务类型：`{sess['task_archetype']}`")
+    ver = sess.get("xsgent_version")
+    sha = sess.get("harness_git_sha")
+    if (ver and str(ver) != "unknown") or sha:
+        ver_str = f"{ver or 'unknown'}" + (f"@{sha}" if sha else "")
+        meta_lines.append(f"- Harness 版本：`{ver_str}`")
+    lines = [
+        f"# 会话审计报告：{sess.get('title') or sess['id']}",
+        "",
+        *meta_lines,
         "",
         "```text",
         format_audit_text(audit, full=True),

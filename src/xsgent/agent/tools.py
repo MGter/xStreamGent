@@ -230,23 +230,52 @@ class FileStateTracker:
         with contextlib.suppress(OSError):
             self._seen[path] = self._stamp(path)
 
+    @staticmethod
+    def _preview_snippet(path: Path, *, max_lines: int = 80, max_chars: int = 2400) -> str:
+        """被先读后写/stale 保护拒绝时附带简短带行号预览，减少额外 read_file 往返。"""
+        try:
+            if not path.is_file() or path.stat().st_size > 512_000:
+                return ""
+            text = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return ""
+        lines = text.splitlines()
+        shown_lines: list[str] = []
+        total_chars = 0
+        for lineno, line in enumerate(lines[:max_lines], 1):
+            entry = f"{lineno:>6}\t{line[:300]}"
+            if total_chars + len(entry) > max_chars:
+                break
+            shown_lines.append(entry)
+            total_chars += len(entry) + 1
+        if not shown_lines:
+            return ""
+        suffix = f"\n...[共 {len(lines)} 行，后续省略]" if len(lines) > len(shown_lines) else ""
+        return (
+            "\n最新内容预览（确认前仍须先 read_file 更新状态）：\n"
+            + "\n".join(shown_lines)
+            + suffix
+        )
+
     def check_writable(self, path: Path, raw_path: str) -> None:
         """修改已有文件前检查：读过且读后没被改过。"""
         if not path.exists():
             return
         seen = self._seen.get(path)
         if seen is None:
+            snippet = self._preview_snippet(path)
             raise ToolError(
-                f"{raw_path} 已存在，但本会话还没有读过它：先用 read_file 读取，再修改。"
+                f"{raw_path} 已存在，但本会话还没有读过它：先用 read_file 读取，再修改。{snippet}"
             )
         try:
             current = self._stamp(path)
         except OSError as exc:
             raise ToolError(f"无法检查文件状态：{exc}") from exc
         if current != seen:
+            snippet = self._preview_snippet(path)
             raise ToolError(
                 f"{raw_path} 在上次读取后被修改过（可能是用户或命令改的）："
-                "请重新 read_file 后再修改。"
+                f"请重新 read_file 后再修改。{snippet}"
             )
 
     def forget(self) -> None:
@@ -385,6 +414,8 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
     except OSError as exc:  # 权限不足等其他 I/O 错误
         raise ToolError(f"读取文件失败：{exc}") from exc
     context.record_file(path)
+    if context.telemetry is not None:
+        context.telemetry.add_target_path(context.display_path(path).as_posix())
     return format_numbered_lines(text, offset=args.offset, limit=args.limit)
 
 
@@ -440,6 +471,9 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
         )
     if path.is_dir():
         raise ToolError(f"目标是目录，不是文件：{args.path}")
+    shown = context.display_path(path)
+    if context.telemetry is not None:
+        context.telemetry.add_target_path(shown.as_posix())
     context.check_writable(path, args.path)
     previous: str | None = None
     if path.is_file():  # 覆盖已有文件：记下旧内容，结果里附上 diff，界面直接展开增删
@@ -454,7 +488,10 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     # 显示相对路径更短；danger 模式下文件可能在根目录之外，这时直接显示绝对路径
     from xsgent.agent.syntax_check import syntax_note
 
-    shown = context.display_path(path)
+    if context.telemetry is not None:
+        added, removed = _count_diff_lines(previous or "", args.content)
+        context.telemetry.edit_lines_added = added
+        context.telemetry.edit_lines_removed = removed
     note = syntax_note(path, args.content)
     if context.telemetry is not None and note:
         context.telemetry.syntax_error_detected = True
@@ -464,6 +501,22 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
         return f"已写入 {shown}（{len(args.content)} 字符，内容与原文件相同）" + note
     diff = _edit_diff(previous, args.content, shown.as_posix())
     return f"已写入 {shown}（{len(args.content)} 字符，覆盖原文件）\n{diff}" + note
+
+
+def _count_diff_lines(old_text: str, new_text: str) -> tuple[int, int]:
+    """按行 diff 精确统计增删行数（不受展示截断上限影响）。"""
+    if old_text == new_text:
+        return 0, 0
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    added = 0
+    removed = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes():
+        if tag in ("insert", "replace"):
+            added += j2 - j1
+        if tag in ("delete", "replace"):
+            removed += i2 - i1
+    return added, removed
 
 
 def _edit_diff(old_text: str, new_text: str, shown: str) -> str:
@@ -501,8 +554,21 @@ def _apply_edit(text: str, path: str, args: FileEdit) -> tuple[str, int]:
             "（read_file 输出的行号前缀不属于文件内容），必要时重新 read_file。"
         )
     if count > 1 and not args.replace_all:
+        line_nums: list[str] = []
+        pos = 0
+        while len(line_nums) < 8:
+            found = text.find(old, pos)
+            if found < 0:
+                break
+            line_nums.append(f"L{text.count(chr(10), 0, found) + 1}")
+            pos = found + len(old)
+        loc_hint = (
+            f"（位置：{', '.join(line_nums)}{' 等' if count > len(line_nums) else ''}）"
+            if line_nums
+            else ""
+        )
         raise ToolError(
-            f"old_string 在 {path} 里匹配到 {count} 处：加入更多上下文使其唯一，"
+            f"old_string 在 {path} 里匹配到 {count} 处{loc_hint}：加入更多上下文使其唯一，"
             "或设置 replace_all=true 全部替换。"
         )
     updated = text.replace(old, new) if args.replace_all else text.replace(old, new, 1)
@@ -521,6 +587,9 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
         )
     if path.is_dir():
         raise ToolError(f"目标是目录，不是文件：{args.path}")
+    shown = context.display_path(path).as_posix()
+    if context.telemetry is not None:
+        context.telemetry.add_target_path(shown)
     if not path.exists():
         raise ToolError(f"文件不存在：{args.path}；新建文件请用 write_file")
     context.check_writable(path, args.path)
@@ -548,9 +617,12 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
     context.record_file(path)
-    shown = context.display_path(path).as_posix()
     from xsgent.agent.syntax_check import syntax_note
 
+    if context.telemetry is not None:
+        added, removed = _count_diff_lines(text, updated)
+        context.telemetry.edit_lines_added = added
+        context.telemetry.edit_lines_removed = removed
     diff = _edit_diff(text, updated, shown)
     note = syntax_note(path, updated)
     if context.telemetry is not None and note:
@@ -665,7 +737,9 @@ def _compact_command_output(text: str, command: str, context: ToolContext) -> st
     if cmd is not None:
         cmd.output_raw_chars = result.original_chars
         cmd.output_compacted = result.compacted
+        cmd.output_compacted_chars = len(result.text)
         cmd.filter_pack = result.pack
+        cmd.filter_fallback_reason = result.fallback_reason
     if not result.compacted:
         return result.text
     try:
@@ -785,13 +859,29 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 + escalation_hint(policy.mode, tool_name="run_command")
             )
 
+    masked_failure: str | None = None
+    if returncode == 0 and cmd is not None and cmd.is_verify:
+        from xsgent.agent.telemetry import detect_masked_verify_failure
+
+        masked_failure = detect_masked_verify_failure(args.command, combined)
+        if masked_failure is not None:
+            cmd.masked_failure = masked_failure
+            if meta is not None:
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.NONZERO_EXIT
+
     if returncode != 0 and meta is not None:
         meta.status = ToolStatus.FAILED
         meta.reason_code = ReasonCode.NONZERO_EXIT
 
+    note = (
+        f"\n[提示] 命令退出码为 0，但输出检测到验证失败（可能被管道掩盖）：{masked_failure}"
+        if masked_failure is not None
+        else ""
+    )
     if output:
-        return f"退出码：{returncode}\n{output}"
-    return f"退出码：{returncode}（无输出）"
+        return f"退出码：{returncode}\n{output}{note}"
+    return f"退出码：{returncode}（无输出）{note}"
 
 
 def _prune_unused_defs(schema: dict[str, Any]) -> None:

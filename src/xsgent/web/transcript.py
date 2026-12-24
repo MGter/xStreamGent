@@ -134,10 +134,13 @@ def replay_items(
     agent_name: str,
     start: int = 0,
     running: bool = False,
+    feedback: dict[int, str] | None = None,
+    raw_index_fn: Callable[[int], int | None] | None = None,
 ) -> list[Item]:
     """历史消息 → 条目；id 由消息序号决定，重复调用结果稳定。"""
     items: list[Item] = []
     pending: dict[str, Item] = {}
+    last_assistant_in_turn: Item | None = None
     for index, message in enumerate(messages[start:], start):
         data = cast(dict[str, Any], message)
         role, content = data.get("role"), data.get("content")
@@ -150,14 +153,22 @@ def replay_items(
             note = {"level": "info", "text": "（更早的对话已压缩为检查点摘要）"}
             items.append(Item(f"m{index}", "system", note))
         elif role == "user" and (text or images):
+            if last_assistant_in_turn is not None:
+                last_assistant_in_turn.data["ratable"] = True
+                last_assistant_in_turn = None
             payload: dict[str, Any] = {"name": user_name, "text": text}
             if images:
                 payload["images"] = images
             items.append(Item(f"m{index}", "user", payload, message=message))
         elif role == "assistant" and text:
-            items.append(
-                Item(f"m{index}", "assistant", {"name": agent_name, "text": text}, message=message)
-            )
+            item_data: dict[str, Any] = {"name": agent_name, "text": text}
+            raw_idx = raw_index_fn(index) if raw_index_fn is not None else index
+            if feedback and raw_idx is not None and raw_idx in feedback:
+                item_data["feedback"] = feedback[raw_idx]
+                item_data["ratable"] = True
+            item = Item(f"m{index}", "assistant", item_data, message=message)
+            items.append(item)
+            last_assistant_in_turn = item
         if role == "assistant":
             for number, raw in enumerate(data.get("tool_calls") or []):
                 function = raw.get("function") if isinstance(raw, dict) else None
@@ -177,6 +188,8 @@ def replay_items(
                 item = tool_item(f"m{index}", None, status="")
                 items.append(item)
             item.finish(text)
+    if last_assistant_in_turn is not None and not running:
+        last_assistant_in_turn.data["ratable"] = True
     return items
 
 
@@ -212,7 +225,12 @@ class WebRenderer:
         messages = session.messages
         start = max(0, len(messages) - REPLAY_LIMIT)
         self.items = replay_items(
-            messages, user_name=session.user_name, agent_name=session.agent_name, start=start
+            messages,
+            user_name=session.user_name,
+            agent_name=session.agent_name,
+            start=start,
+            feedback=session.feedback,
+            raw_index_fn=session.raw_index_for,
         )
         if start:
             text = f"只显示最近 {len(messages) - start} 条消息（共 {len(messages)} 条历史）。"
@@ -232,6 +250,10 @@ class WebRenderer:
 
     def _update(self, item: Item) -> None:
         self._publish({"type": "item", "item": item.payload()})
+
+    def update_item(self, item: Item) -> None:
+        """推送条目最新状态（例如点赞/点踩更新）。"""
+        self._update(item)
 
     def status_payload(self) -> dict[str, Any]:
         """当前回合的活动状态快照（Web 状态行用：活动种类、文案、本步耗时与上下行 token）。"""
@@ -445,6 +467,15 @@ class WebRenderer:
     def finish(self, *, completed: bool = True) -> None:
         self.stop_status()
         self._stream = None
+        if completed:
+            for item in reversed(self.items):
+                if item.kind == "user":
+                    break
+                if item.kind == "assistant":
+                    if not item.data.get("ratable"):
+                        item.data["ratable"] = True
+                        self._update(item)
+                    break
         if completed and self._usage is not None and (self._elapsed or 0) >= 0.05:
             item, turn, total, tok_per_s = self._usage
             item.data["text"] = self._usage_text(turn, total, self._elapsed, tok_per_s)

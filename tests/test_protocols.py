@@ -329,6 +329,7 @@ OK_EVENTS: list[StreamEvent] = [
     TurnComplete(
         AssistantTurn(content="好"),
         usage=TokenUsage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+        finish_reason="stop",
     ),
 ]
 
@@ -881,6 +882,7 @@ async def test_anthropic_stream_parsing() -> None:
             usage=TokenUsage(
                 prompt_tokens=130, completion_tokens=42, total_tokens=172, cached_tokens=100
             ),
+            finish_reason="tool_calls",
         ),
     ]
 
@@ -1360,7 +1362,9 @@ async def test_gemini_empty_reply_at_token_limit_is_not_an_error() -> None:
         prompt_tokens=4, completion_tokens=16, total_tokens=20, reasoning_tokens=16
     )
     events = await run_turn(server, GEMINI, SIMPLE)
-    assert events == [TurnComplete(AssistantTurn(content=""), usage=expected)]
+    assert events == [
+        TurnComplete(AssistantTurn(content=""), usage=expected, finish_reason="length")
+    ]
 
 
 # ---------------------------------------------------------------- OpenAI Responses
@@ -1535,6 +1539,7 @@ async def test_responses_stream_parsing() -> None:
                 cached_tokens=60,
                 reasoning_tokens=12,
             ),
+            finish_reason="tool_calls",
         ),
     ]
 
@@ -1561,6 +1566,7 @@ async def test_responses_falls_back_to_completed_output_when_no_deltas_arrived()
         TurnComplete(
             AssistantTurn(content="你好", tool_calls=[expected]),
             usage=TokenUsage(prompt_tokens=7, completion_tokens=3, total_tokens=10),
+            finish_reason="tool_calls",
         ),
     ]
 
@@ -1611,7 +1617,7 @@ async def test_responses_refusal_text_is_shown_as_reply() -> None:
     assert await run_turn(server, RESPONSES, SIMPLE) == [
         TextDelta("我不能"),
         TextDelta("帮这个忙"),
-        TurnComplete(AssistantTurn(content="我不能帮这个忙")),
+        TurnComplete(AssistantTurn(content="我不能帮这个忙"), finish_reason="stop"),
     ]
 
 

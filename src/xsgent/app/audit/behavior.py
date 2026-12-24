@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Callable
 from typing import Any
@@ -16,6 +17,118 @@ _META_ONLY_TOOLS = frozenset(
     {"todo_write", "mcp_search_tools", "task_list", "task_get", "board_read"}
 )
 _MAX_MERGE_KEYS = frozenset({"final_chars_max", "ttft_max_ms"})
+# 模型自身参数/编辑/路径/语法/超时等硬错（剔除审批、沙箱与子代理长任务超时）
+_HARD_CALL_REASONS = frozenset(
+    {
+        "INVALID_ARGS",
+        "EDIT_NOT_FOUND",
+        "EDIT_NOT_UNIQUE",
+        "FILE_UNREAD_BEFORE_WRITE",
+        "FILE_STALE_MTIME",
+        "FILE_NOT_FOUND",
+        "PATH_OUT_OF_BOUNDS",
+        "ESCALATION_INVALID",
+        "COMMAND_TIMEOUT",
+        "REPEAT_STOP",
+        "SUBAGENT_UNKNOWN_ROLE",
+        "SUBAGENT_MODEL_UNAVAILABLE",
+        "TOOL_EXCEPTION",
+    }
+)
+_IGNORE_CALL_REASONS = frozenset(
+    {
+        "APPROVAL_REJECTED",
+        "APPROVAL_CANCELLED",
+        "APPROVAL_UNAVAILABLE",
+        "SANDBOX_DENIED",
+        "SANDBOX_UNAVAILABLE",
+        "SANDBOX_RUNNER_FAILURE",
+        "HOOK_BLOCKED",
+        "SUBAGENT_TIMEOUT",
+    }
+)
+_PROBE_CMD_PREFIXES = (
+    "grep",
+    "rg",
+    "diff",
+    "cmp",
+    "test",
+    "[",
+    "pytest",
+    "uv run pytest",
+    "python3 -m pytest",
+)
+_SHELL_ERR_RE = re.compile(
+    r"(command not found|syntax error|unexpected EOF|invalid option|unrecognized option|"
+    r"unknown option|usage:|No such file or directory|Permission denied|"
+    r"SyntaxError:|ModuleNotFoundError:)",
+    re.IGNORECASE,
+)
+_SSH_BYPASS_RE = re.compile(
+    r'(?:^|[;&|]\s*|\$\(\s*)(?:timeout\s+\S+\s+)?(?:ssh\s+-o\s|ssh\s+[A-Za-z0-9_.-]+@|SSH="ssh\s)',
+    re.IGNORECASE,
+)
+_DEDICATED_TOOLS = frozenset({"read_file", "grep", "glob", "list_dir", "ssh_exec", "skill"})
+
+
+def _check_tool_bypass(prefix: str, preview: str) -> str | None:
+    """识别用 run_command 直接替代内置专用工具（read_file/grep/glob/list_dir/ssh_exec）的调用。"""
+    p = (prefix or "").strip().lower()
+    s = (preview or "").strip()
+    if p in ("ssh", "-o", "batchmode=yes") and not s.startswith(
+        ("cat ", "ls ", "grep ", "echo ", "test ")
+    ):
+        return "ssh_exec"
+    if _SSH_BYPASS_RE.search(s) and not s.startswith(("cat ~/.ssh", "ls ~/.ssh", "grep ")):
+        return "ssh_exec"
+    if any(op in s for op in ("|", "&&", "||", ";", ">", "<")):
+        return None
+    if p in ("cat", "head", "tail") or p.startswith(("cat ", "head ", "tail ")):
+        return "read_file"
+    if p in ("grep", "rg", "ack", "ag") or p.startswith(("grep ", "rg ")):
+        return "grep"
+    if p in ("find", "fd") or p.startswith(("find ", "fd ")):
+        return "glob"
+    if p == "ls" or p.startswith("ls "):
+        return "list_dir"
+    return None
+
+
+def _check_skill_bypass(preview: str, exposed_unused: set[str]) -> str | None:
+    """识别会话已暴露某 skill 却未先调用 skill 工具、直接用 run_command 执行同名命令的情况。"""
+    s = (preview or "").strip()
+    for sk in sorted(exposed_unused):
+        if len(sk) < 2:
+            continue
+        if re.search(rf"(?:^|[;&|]\s*|\$\(\s*){re.escape(sk)}\b", s, re.IGNORECASE):
+            return f"skill:{sk}"
+    return None
+
+
+def _is_hard_call_error(tool: Record) -> tuple[bool, bool]:
+    """判断单次工具执行是否计入有效样本，以及是否属于模型调用硬错。
+
+    返回 ``(counts_as_valid, is_hard_error)``。
+    """
+    status = str(tool.get("status") or "")
+    rc = str(tool.get("reason_code") or "")
+    if rc in _IGNORE_CALL_REASONS or status in ("denied", "blocked", "deduped"):
+        return False, False
+    if status not in ("ok", "failed", "timeout"):
+        return False, False
+    if status == "ok":
+        return True, False
+    if rc in _HARD_CALL_REASONS:
+        return True, True
+    if rc == "NONZERO_EXIT":
+        pfx = str(tool.get("command_prefix") or "").lower()
+        ec = tool.get("exit_code")
+        err_txt = str(tool.get("error_text") or "")
+        is_probe = any(pfx == p or pfx.startswith(p + " ") for p in _PROBE_CMD_PREFIXES)
+        if ec in (126, 127) or (not is_probe and (ec == 2 or bool(_SHELL_ERR_RE.search(err_txt)))):
+            return True, True
+        return True, False
+    return True, status == "timeout"
 
 
 def _empty_effort_row() -> Record:
@@ -89,6 +202,29 @@ def _empty_row() -> Record:
         "final_requests": 0,
         "final_chars": 0,
         "final_chars_max": 0,
+        # 实战可靠性与回合计数（主会话 / 子代理 / plan 分开统计，跨会话可精确加总）
+        "valid_tool_calls": 0,
+        "hard_call_errors": 0,
+        "soft_nonzero_exits": 0,
+        "completed_turns": 0,
+        "turn_steps_sum": 0,
+        "main_turns": 0,
+        "main_llm_ms": 0,
+        "main_turn_steps": 0,
+        "subagent_turns": 0,
+        "subagent_llm_ms": 0,
+        "subagent_turn_steps": 0,
+        "plan_turns": 0,
+        "plan_llm_ms": 0,
+        "plan_turn_steps": 0,
+        # 用户对回答的点赞/点踩反馈（按每条回答最终状态累计）
+        "thumbs_up": 0,
+        "thumbs_down": 0,
+        # 指令遵循：绕开内置专用工具或已暴露未加载 skill 直接走 run_command
+        "compliance_checks": 0,
+        "tool_bypass_count": 0,
+        "skill_bypass_count": 0,
+        "bypass_counts": {},
         # 分布与推理档位分桶
         "tools": {},
         "commands": {},
@@ -215,6 +351,7 @@ def link_tools(events: list[Record]) -> list[Record]:
                     "call_id",
                     "tool",
                     "status",
+                    "reason_code",
                     "batch_id",
                     "parallel_batch_size",
                     "exec_ms",
@@ -222,8 +359,12 @@ def link_tools(events: list[Record]) -> list[Record]:
                     "repeat_count",
                 )
             }
+            if ev.get("error") or ev.get("output_preview"):
+                tool["error_text"] = str(ev.get("error") or ev.get("output_preview") or "")[:400]
             if ev.get("tool") == "run_command" and isinstance(ev.get("cmd"), dict):
                 cmd = ev["cmd"]
+                if isinstance(cmd.get("exit_code"), int):
+                    tool["exit_code"] = cmd["exit_code"]
                 prefix = normalize_command_prefix(
                     cmd.get("command_prefix"), str(cmd.get("command_preview") or "")
                 )
@@ -238,15 +379,57 @@ def collect_behavior(
 ) -> Record:
     """遍历同一委派树，子模型执行的命令只归给子模型。"""
     result: Record = {}
-    pending = [(session_id, events)]
+    pending: list[tuple[str, list[Record], str]] = [(session_id, events, "")]
     seen = {session_id}
     while pending:
-        sid, log = pending.pop()
+        sid, log, inherited_role = pending.pop()
         child = any(e.get("type") == "meta" and e.get("parent_id") for e in log)
+        meta_role = ""
+        for e in log:
+            if e.get("type") == "meta":
+                meta_role = str(e.get("role") or e.get("label") or "")
+                break
+        session_role = (inherited_role or meta_role).lower()
+        session_bucket = "plan" if "plan" in session_role else ("subagent" if child else "main")
+        turn_agents: dict[str, str] = {}
+        for e in log:
+            if e.get("type") == "turn/started" and e.get("turn_id"):
+                turn_agents[str(e["turn_id"])] = str(e.get("agent") or "").lower()
         msg_by_turn = _inspect_assistant_messages(log)
         turn_msg_cursor: Counter[str] = Counter()
         turn_seen_sigs: dict[str, set[tuple[str, str]]] = {}
         turn_prev_failed: dict[str, set[str]] = {}
+        turn_steps_by_bucket: Counter[tuple[str, str, str]] = Counter()
+        turn_llm_ms_by_bucket: Counter[tuple[str, str, str]] = Counter()
+
+        # 按日志顺序识别绕开专用工具或已暴露未加载 skill 的 run_command 调用
+        exposed_skills: set[str] = set()
+        used_skills: set[str] = set()
+        tool_bypass_by_call: dict[str, str] = {}
+        skill_bypass_by_call: dict[str, str] = {}
+        for ev in log:
+            ek = ev.get("type")
+            if ek == "context/snapshot":
+                for sk in ev.get("exposed_skills") or []:
+                    if isinstance(sk, dict) and sk.get("name"):
+                        exposed_skills.add(str(sk["name"]))
+            elif ek == "skill/used" and ev.get("skill_name"):
+                used_skills.add(str(ev["skill_name"]))
+            elif ek == "tool/executed" and ev.get("tool") == "run_command":
+                cid_call = str(ev.get("call_id") or "")
+                raw_cmd_obj = ev.get("cmd")
+                cmd_obj: Record = raw_cmd_obj if isinstance(raw_cmd_obj, dict) else {}
+                raw_pfx = str(cmd_obj.get("command_prefix") or "")
+                raw_prev = str(cmd_obj.get("command_preview") or "")
+                if not cid_call:
+                    continue
+                t_hit = _check_tool_bypass(raw_pfx, raw_prev)
+                if t_hit:
+                    tool_bypass_by_call[cid_call] = t_hit
+                else:
+                    s_hit = _check_skill_bypass(raw_prev, exposed_skills - used_skills)
+                    if s_hit:
+                        skill_bypass_by_call[cid_call] = s_hit
 
         for req in link_tools(log):
             row = result.setdefault(req["model"], _empty_row())
@@ -254,6 +437,13 @@ def collect_behavior(
             eff_row = row["by_effort"].setdefault(effort, _empty_effort_row())
 
             tid = str(req.get("turn_id") or "")
+            turn_agent = turn_agents.get(tid, "")
+            bucket = "plan" if "plan" in turn_agent else session_bucket
+            if tid:
+                turn_steps_by_bucket[(req["model"], bucket, tid)] += 1
+                raw_dur = req.get("duration_ms")
+                if isinstance(raw_dur, int | float) and raw_dur >= 0:
+                    turn_llm_ms_by_bucket[(req["model"], bucket, tid)] += int(raw_dur)
             msg_list = msg_by_turn.get(tid) or []
             msg_idx = turn_msg_cursor[tid]
             msg_info = msg_list[msg_idx] if msg_idx < len(msg_list) else None
@@ -361,6 +551,28 @@ def collect_behavior(
             for t in ran:
                 name = t["tool"] or "unknown"
                 row["tools"][name] = row["tools"].get(name, 0) + 1
+                if name == "run_command" or name in _DEDICATED_TOOLS:
+                    row["compliance_checks"] += 1
+                    cid_call = str(t.get("call_id") or "")
+                    if cid_call in tool_bypass_by_call:
+                        target_name = tool_bypass_by_call[cid_call]
+                        row["tool_bypass_count"] += 1
+                        row["bypass_counts"][target_name] = (
+                            row["bypass_counts"].get(target_name, 0) + 1
+                        )
+                    elif cid_call in skill_bypass_by_call:
+                        target_name = skill_bypass_by_call[cid_call]
+                        row["skill_bypass_count"] += 1
+                        row["bypass_counts"][target_name] = (
+                            row["bypass_counts"].get(target_name, 0) + 1
+                        )
+                is_valid, is_hard = _is_hard_call_error(t)
+                if is_valid:
+                    row["valid_tool_calls"] += 1
+                    if is_hard:
+                        row["hard_call_errors"] += 1
+                    elif t.get("reason_code") == "NONZERO_EXIT":
+                        row["soft_nonzero_exits"] += 1
                 if t["status"] in ("failed", "timeout"):
                     row["tool_errors"] += 1
                     cur_failed.add(name)
@@ -409,6 +621,48 @@ def collect_behavior(
                             row["dup_tool_calls"] += 1
                         seen_sigs.add(sig)
 
+        for (mname, bucket, tid), step_cnt in turn_steps_by_bucket.items():
+            mrow = result.setdefault(mname, _empty_row())
+            mrow["completed_turns"] += 1
+            mrow["turn_steps_sum"] += step_cnt
+            mrow[f"{bucket}_turns"] += 1
+            mrow[f"{bucket}_turn_steps"] += step_cnt
+            mrow[f"{bucket}_llm_ms"] += turn_llm_ms_by_bucket[(mname, bucket, tid)]
+
+        # 重放本会话点赞/点踩反馈：同一条回答（raw_index）以最后一次评价为准，归属到产出该消息的模型
+        msg_models: list[str] = []
+        cur_model = "unknown"
+        fb_latest: dict[int, tuple[str, str | None]] = {}
+        for ev in log:
+            kind = ev.get("type")
+            if kind == "session/model" and isinstance(ev.get("model"), str):
+                cur_model = ev["model"]
+            elif kind == "llm/call" and ev.get("purpose", "main") == "main":
+                if isinstance(ev.get("model"), str) and ev["model"]:
+                    cur_model = ev["model"]
+            elif kind == "message":
+                msg_models.append(cur_model)
+            elif kind == "feedback":
+                r_idx = ev.get("raw_index")
+                rating = str(ev.get("rating") or "")
+                ev_model = ev.get("model") if isinstance(ev.get("model"), str) else None
+                if isinstance(r_idx, int) and not isinstance(r_idx, bool) and r_idx >= 0:
+                    if rating in ("up", "down"):
+                        fb_latest[r_idx] = (rating, ev_model)
+                    elif rating == "":
+                        fb_latest.pop(r_idx, None)
+        for r_idx, (rating, ev_model) in fb_latest.items():
+            mname = (
+                msg_models[r_idx]
+                if r_idx < len(msg_models) and msg_models[r_idx] != "unknown"
+                else (ev_model or "unknown")
+            )
+            mrow = result.setdefault(mname, _empty_row())
+            if rating == "up":
+                mrow["thumbs_up"] += 1
+            else:
+                mrow["thumbs_down"] += 1
+
         for ev in log:
             cid = ev.get("child_id")
             if (
@@ -423,7 +677,8 @@ def collect_behavior(
                 continue
             if any(e.get("type") == "meta" and e.get("parent_id") == sid for e in nested):
                 seen.add(cid)
-                pending.append((cid, nested))
+                c_role = str(ev.get("role") or ev.get("label") or "")
+                pending.append((cid, nested, c_role))
     return result
 
 
@@ -446,6 +701,224 @@ def merge_behavior(target: Record, source: Record) -> None:
 
 def _safe_div(num: int | float, den: int | float) -> float | None:
     return round(num / den, 4) if den > 0 else None
+
+
+RADAR_AXES: tuple[tuple[str, str, str, float, float, str, str], ...] = (
+    (
+        "call_accuracy",
+        "调用精准度",
+        "pct",
+        0.90,
+        1.00,
+        "剔除白名单探测非零与审批/沙箱拦截后的硬错率（刻度 90%–100%）",
+        "工具参数/路径/编辑或命令语法有硬错，建议优化工具描述与报错引导",
+    ),
+    (
+        "step_efficiency",
+        "步骤有效率",
+        "pct",
+        0.70,
+        1.00,
+        "非纯 todo_write/记账空转步占比（刻度 70%–100%）",
+        "纯记账/todo 空转步偏多，建议约束 todo_write 与业务工具同批发出",
+    ),
+    (
+        "batch",
+        "批量吞吐",
+        "per_step",
+        1.00,
+        3.00,
+        "单次决策平均发起工具数（刻度 1.0–3.0/步）",
+        "单步工具数偏低，可强化只读合批提示或放宽只读并发白名单",
+    ),
+    (
+        "thinking_restraint",
+        "思考克制度",
+        "pct",
+        0.00,
+        1.00,
+        "非思考输出 Token 占比（刻度 0%–100%，越低说明思考链越重）",
+        "思考 Token 占比偏高，可下调 reasoning_effort 或按场景开关思考",
+    ),
+    (
+        "read_restraint",
+        "取证克制度",
+        "pct",
+        0.00,
+        1.00,
+        "read_file 指定行号或区间的比例（刻度 0%–100%）",
+        "整文件读取偏多，可强化 read_file 分段读取约束并控制单次输出",
+    ),
+    (
+        "instruction_following",
+        "指令遵循",
+        "pct",
+        0.70,
+        1.00,
+        (
+            "不绕开内置专用工具（read_file/grep/glob/list_dir/ssh_exec）"
+            "与已暴露未加载 skill 的比例（刻度 70%–100%）"
+        ),
+        "存在绕开专用工具或已暴露 skill 直接走 run_command 的情况，建议强化工具路由提示",
+    ),
+)
+
+
+def _extract_radar_raw(detail: Record) -> dict[str, tuple[int, int, float | None]]:
+    """从单个模型的 model_details 记录中提取 6 项可调优抓手的原始值。"""
+    raw_beh = detail.get("behavior")
+    beh: Record = raw_beh if isinstance(raw_beh, dict) else detail
+    valid_calls = int(beh.get("valid_tool_calls") or 0)
+    hard_err = int(beh.get("hard_call_errors") or 0)
+    exec_n = int(beh.get("executed_tools") or 0)
+    tool_err = int(beh.get("tool_errors") or 0)
+    acc_den = valid_calls if valid_calls > 0 else exec_n
+    acc_err = hard_err if valid_calls > 0 else tool_err
+
+    tr = int(beh.get("tool_requests") or 0)
+    meta_only = int(beh.get("meta_only_requests") or beh.get("todo_only_requests") or 0)
+    emitted = int(beh.get("emitted_tools") or 0)
+    comp_tok = int(beh.get("completion_tokens") or detail.get("completion_tokens") or 0)
+    reas_tok = int(beh.get("reasoning_tokens") or detail.get("reasoning_tokens") or 0)
+    reads = int(beh.get("read_calls") or 0)
+    ranged = int(beh.get("read_ranged_calls") or 0)
+    comp_checks = int(beh.get("compliance_checks") or 0)
+    bypass_total = int(beh.get("tool_bypass_count") or 0) + int(beh.get("skill_bypass_count") or 0)
+
+    return {
+        "call_accuracy": (
+            max(acc_den - acc_err, 0),
+            acc_den,
+            max(acc_den - acc_err, 0) / acc_den if acc_den else None,
+        ),
+        "step_efficiency": (
+            max(tr - meta_only, 0),
+            tr,
+            max(tr - meta_only, 0) / tr if tr else None,
+        ),
+        "batch": (emitted, tr, emitted / tr if tr else None),
+        "thinking_restraint": (
+            max(comp_tok - reas_tok, 0),
+            comp_tok,
+            max(comp_tok - reas_tok, 0) / comp_tok if comp_tok else None,
+        ),
+        "read_restraint": (ranged, reads, ranged / reads if reads else None),
+        "instruction_following": (
+            max(comp_checks - bypass_total, 0),
+            comp_checks,
+            max(comp_checks - bypass_total, 0) / comp_checks if comp_checks else None,
+        ),
+    }
+
+
+def _pack_fixed_radar_axes(
+    raw: dict[str, tuple[int, int, float | None]],
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for key, label, kind, floor, ceil, desc, advice in RADAR_AXES:
+        num, den, val = raw[key]
+        norm = 0.0
+        if isinstance(val, int | float) and ceil > floor:
+            norm = min(1.0, max(0.0, (val - floor) / (ceil - floor)))
+        out.append(
+            {
+                "key": key,
+                "label": label,
+                "kind": kind,
+                "num": num,
+                "den": den,
+                "value": round(val, 6) if isinstance(val, int | float) else None,
+                "floor": floor,
+                "ceil": ceil,
+                "norm": round(norm, 4),
+                "desc": desc,
+                "advice": advice,
+            }
+        )
+    return out
+
+
+def build_radar_cohort(model_details: dict[str, Record]) -> dict[str, Any]:
+    """按固定工程刻度构建跨会话 RSI 调优诊断六边形数据（绝对可比，便于纵向验收优化效果）。"""
+    active = {
+        name: d
+        for name, d in model_details.items()
+        if name != "unknown" and isinstance(d, dict) and (d.get("calls") or d.get("behavior"))
+    }
+    models_packed = {
+        name: _pack_fixed_radar_axes(_extract_radar_raw(d)) for name, d in active.items()
+    }
+
+    baseline_axes: list[dict[str, Any]] | None = None
+    if len(active) >= 2:
+        beh_sum = sum_behavior_rows(
+            [d["behavior"] for d in active.values() if isinstance(d.get("behavior"), dict)]
+        )
+        p_sum = sum(int(d.get("prompt_tokens") or 0) for d in active.values())
+        c_sum = sum(int(d.get("cached_tokens") or 0) for d in active.values())
+        base_detail: Record = {
+            "behavior": beh_sum,
+            "prompt_tokens": p_sum,
+            "cached_tokens": c_sum,
+            "cache_hit_rate": (c_sum / p_sum) if p_sum > 0 else None,
+        }
+        baseline_axes = _pack_fixed_radar_axes(_extract_radar_raw(base_detail))
+
+    return {
+        "model_count": len(active),
+        "models": models_packed,
+        "baseline": baseline_axes,
+    }
+
+
+def behavior_radar_axes(row: Record) -> list[dict[str, Any]]:
+    """单模型 6 维调优诊断雷达图数据（固定工程刻度）。"""
+    return _pack_fixed_radar_axes(_extract_radar_raw(row))
+
+
+def sum_behavior_rows(rows: list[Record]) -> Record:
+    """按计数加总多个模型的行为行，用于雷达图加权均值基线。"""
+    keys = (
+        "valid_tool_calls",
+        "hard_call_errors",
+        "soft_nonzero_exits",
+        "completed_turns",
+        "turn_steps_sum",
+        "main_turns",
+        "main_llm_ms",
+        "main_turn_steps",
+        "subagent_turns",
+        "subagent_llm_ms",
+        "subagent_turn_steps",
+        "plan_turns",
+        "plan_llm_ms",
+        "plan_turn_steps",
+        "executed_tools",
+        "tool_errors",
+        "tool_requests",
+        "meta_only_requests",
+        "todo_only_requests",
+        "emitted_tools",
+        "completion_tokens",
+        "reasoning_tokens",
+        "read_calls",
+        "read_ranged_calls",
+        "generation_ms",
+        "generation_tokens",
+        "llm_ms",
+        "thumbs_up",
+        "thumbs_down",
+        "compliance_checks",
+        "tool_bypass_count",
+        "skill_bypass_count",
+    )
+    out: Record = {k: 0 for k in keys}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        for k in keys:
+            out[k] += int(r.get(k) or 0)
+    return out
 
 
 def compute_behavior_metrics(row: Record) -> dict[str, Any]:

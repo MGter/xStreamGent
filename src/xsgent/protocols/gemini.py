@@ -349,4 +349,4 @@ class Parser:
                 cached=as_int(usage.get("cachedContentTokenCount")),
                 reasoning=thoughts,
             )
-        return self._turn.complete(self._calls)
+        return self._turn.complete(self._calls, finish_reason=self._finish_reason or None)

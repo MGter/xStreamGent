@@ -128,6 +128,14 @@ def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -
         scored.sort(key=lambda item: item[0])
         matches = [tool for _, tool in scored]
         page = matches[args.offset : args.offset + args.limit]
+        if context.telemetry is not None:
+            context.telemetry.discovery = {
+                "action": "search",
+                "query": args.query,
+                "total_matches": len(matches),
+                "returned": len(page),
+                "deferred_builtin_hits": sum(1 for t in page if t.name in DEFERRED_BUILTIN_TOOLS),
+            }
         end = args.offset + len(page)
         full_all = args.include_schema or len(page) == 1
         tools_payload = [
@@ -168,16 +176,32 @@ def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -
     )
 
 
-def resolve_mcp_call(registry: ToolRegistry, call: ToolCall) -> ToolCall:
+def resolve_mcp_call_with_meta(
+    registry: ToolRegistry, call: ToolCall
+) -> tuple[ToolCall, dict[str, Any] | None]:
     if call.name != CALL:
-        return call
+        return call, None
     try:
         args = CallArgs.model_validate_json(call.arguments)
     except ValidationError:
-        return call
+        return call, None
     target = registry.get(args.name)
     if target is None or not (
         target.source.startswith("mcp:") or target.name in DEFERRED_BUILTIN_TOOLS
     ):
-        return call
-    return replace(call, name=target.name, arguments=json.dumps(args.arguments, ensure_ascii=False))
+        return call, None
+    discovery = {
+        "action": "call",
+        "target_tool": args.name,
+        "target_source": target.source,
+        "is_deferred_builtin": args.name in DEFERRED_BUILTIN_TOOLS,
+    }
+    resolved = replace(
+        call, name=target.name, arguments=json.dumps(args.arguments, ensure_ascii=False)
+    )
+    return resolved, discovery
+
+
+def resolve_mcp_call(registry: ToolRegistry, call: ToolCall) -> ToolCall:
+    resolved, _ = resolve_mcp_call_with_meta(registry, call)
+    return resolved

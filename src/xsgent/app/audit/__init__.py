@@ -3,10 +3,16 @@
 from xsgent.app.audit.aggregator import (
     build_multi_session_audit,
     build_session_audit,
+    classify_task_archetype,
     parse_since_days,
 )
 from xsgent.app.audit.charts_html import render_audit_html, render_multi_html
 from xsgent.app.audit.charts_text import format_audit_text, format_multi_text
+from xsgent.app.audit.cohort import (
+    build_cohort_comparison,
+    compare_cohorts,
+    format_cohort_text,
+)
 from xsgent.app.audit.exporter import (
     ExportFormat,
     default_audit_filename,
@@ -32,14 +38,18 @@ __all__ = [
     "RedactProfile",
     "RedactReport",
     "append_review_entry",
+    "build_cohort_comparison",
     "build_multi_session_audit",
     "build_rsi_report",
     "build_session_audit",
+    "classify_task_archetype",
+    "compare_cohorts",
     "default_audit_filename",
     "dry_run_scan",
     "evaluate_findings",
     "export_session_audit",
     "format_audit_text",
+    "format_cohort_text",
     "format_multi_text",
     "format_rsi_markdown",
     "generate_eval_skeleton",

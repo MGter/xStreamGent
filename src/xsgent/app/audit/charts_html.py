@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from typing import Any
 
-from xsgent.app.audit.behavior import behavior_lines
+from xsgent.app.audit.behavior import behavior_lines, build_radar_cohort
 
 _CSS = """
 :root{--bg:#0f1117;--card:#171a23;--border:#262b38;--fg:#e6e8ee;--dim:#8e95a8;--accent:#6aa6ff;--ok:#3ecf8e;--warn:#f5a623;--err:#ff5c6c;--llm:#6aa6ff;--tool:#3ecf8e;--harn:#b57aff;--appr:#f5a623;--other:#64748b}
@@ -46,6 +47,26 @@ th{color:var(--dim);font-weight:600}
 .tooltip{position:fixed;pointer-events:none;background:#11141c;color:#eef1f6;border:1px solid #394053;border-radius:8px;padding:6px 10px;font-size:11px;max-width:340px;z-index:99;display:none;box-shadow:0 6px 20px rgba(0,0,0,.4)}
 .detail-box{margin-top:8px;font-size:12px;color:var(--dim);white-space:pre-wrap;background:rgba(128,128,128,.08);padding:8px;border-radius:6px;display:none}
 .svg-box{width:100%;height:auto;display:block}
+.radar-wrap{display:flex;flex-direction:column;align-items:center;gap:4px;margin:8px 0}
+.radar-svg{width:100%;max-width:440px;height:auto;display:block;overflow:visible}
+.radar-grid{fill:none;stroke:var(--border);stroke-width:1}
+.radar-grid.outer{stroke-width:1.25}
+.radar-axis{stroke:var(--border);stroke-width:1;opacity:.65}
+.radar-base{fill:rgba(142,149,168,.10);stroke:var(--dim);stroke-width:1.3;stroke-dasharray:4 3}
+.radar-area{fill:color-mix(in srgb, var(--accent) 22%, transparent);stroke:var(--accent);stroke-width:2;stroke-linejoin:round}
+.radar-dot{fill:var(--accent);stroke:var(--card);stroke-width:1.5;cursor:help}
+.radar-dot.missing{fill:var(--card);stroke:var(--dim);stroke-width:1.2}
+.radar-label{fill:var(--fg);font-size:11.5px;font-weight:600;cursor:help}
+.radar-val{fill:var(--accent);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;cursor:help}
+.radar-val.missing{fill:var(--dim);font-weight:400}
+.radar-cap{fill:var(--dim);font-size:10px;font-weight:400}
+.radar-legend{display:flex;gap:12px;flex-wrap:wrap;justify-content:center;font-size:11px;color:var(--dim)}
+.radar-swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+.radar-swatch.cur{background:color-mix(in srgb, var(--accent) 35%, transparent);border:1.5px solid var(--accent)}
+.radar-swatch.base{background:transparent;border:1.5px dashed var(--dim)}
+.radar-diag{width:100%;margin-top:4px;padding:6px 8px;border-radius:6px;background:rgba(128,128,128,.08);font-size:12px;display:grid;gap:3px}
+.radar-diag strong{color:var(--warn)}
+.radar-diag-ok{color:var(--ok)}
 """
 
 _SINGLE_JS = r"""
@@ -289,6 +310,301 @@ if (!(D.diagnostics.findings||[]).length) {
 """
 
 
+def _pct_text(val: Any, digits: int = 0) -> str:
+    if not isinstance(val, int | float):
+        return "—"
+    return f"{float(val) * 100:.{digits}f}%"
+
+
+def _ms_text(val: Any) -> str:
+    if not isinstance(val, int | float):
+        return "—"
+    ms = float(val)
+    if ms < 1000:
+        return f"{round(ms)}ms"
+    s = ms / 1000.0
+    if s < 60:
+        return f"{s:.1f}s"
+    m = int(s // 60)
+    r = round(s % 60)
+    return f"{m}m{r:02d}s"
+
+
+def _ratio_text(val: Any) -> str:
+    if not isinstance(val, int | float):
+        return "—"
+    return f"{float(val):.2f}×"
+
+
+def _mini_kpis(items: list[tuple[str, str]]) -> str:
+    return (
+        '<div class="kpis" style="margin-bottom:8px">'
+        + "".join(
+            f'<div class="card kpi" style="padding:10px">'
+            f'<div class="label">{html.escape(k)}</div>'
+            f'<div class="val" style="font-size:16px">{html.escape(v)}</div></div>'
+            for k, v in items
+        )
+        + "</div>"
+    )
+
+
+def _svg_bars_html(rows: list[tuple[str, float, str]], color: str = "var(--accent)") -> str:
+    if not rows:
+        return ""
+    max_v = max(v for _, v, _ in rows) or 1.0
+    row_h = 22
+    height = len(rows) * row_h + 8
+    svg_parts = [
+        f'<svg class="svg-box" viewBox="0 0 560 {height}" role="img" aria-label="条形分布图">'
+    ]
+    for i, (label, val, val_txt) in enumerate(rows):
+        y = 4 + i * row_h
+        bw = max(2.0, (val / max_v) * 300.0) if val > 0 else 0.0
+        lbl = html.escape(label[:22])
+        vt = html.escape(val_txt)
+        svg_parts.append(
+            f'<text x="4" y="{y + 14}" fill="var(--dim)" font-size="11">{lbl}</text>'
+            f'<rect x="155" y="{y + 4}" width="300" height="12" rx="3" fill="rgba(128,128,128,.16)"/>'
+            f'<rect x="155" y="{y + 4}" width="{bw:.1f}" height="12" rx="3" fill="{color}"/>'
+            f'<text x="464" y="{y + 14}" fill="var(--fg)" font-size="11">{vt}</text>'
+        )
+    svg_parts.append("</svg>")
+    return "".join(svg_parts)
+
+
+def _outcome_section_html(audit: dict[str, Any]) -> str:
+    oc = audit.get("outcome_and_rework") or {}
+    evl = oc.get("edit_verify_loop") or {}
+    churn = oc.get("edit_churn") or {}
+    fr = oc.get("user_friction") or {}
+    has_any = any(
+        [
+            evl.get("turns_with_edits"),
+            evl.get("verify_runs"),
+            churn.get("total_edits"),
+            fr.get("interjections"),
+            fr.get("rewinds"),
+            fr.get("model_escalations"),
+            fr.get("cancellations_total"),
+            fr.get("thumbs_up"),
+            fr.get("thumbs_down"),
+        ]
+    )
+    if not has_any:
+        return ""
+    net = churn.get("net_lines_changed")
+    items = [
+        ("验证覆盖率", _pct_text(evl.get("verify_coverage_rate"))),
+        ("首次验证通过", _pct_text(evl.get("first_pass_verify_rate"))),
+        ("终态绿灯率", _pct_text(evl.get("final_verify_green_rate"))),
+        ("修错循环", f"{evl.get('fix_cycles', 0)} 次 ({evl.get('fix_cycle_steps', 0)} 步)"),
+        ("返工比 Churn", _ratio_text(churn.get("churn_ratio"))),
+        ("毛改 / 净改行", f"{churn.get('gross_lines_changed', 0)} / {'—' if net is None else net}"),
+        ("插话 / 换模型救场", f"{fr.get('interjections', 0)} / {fr.get('model_escalations', 0)}"),
+        ("取消 (早/晚)", f"{fr.get('cancellations_total', 0)} ({fr.get('cancellations_early', 0)}/{fr.get('cancellations_late', 0)})"),
+    ]
+    repeats = churn.get("repeat_edited_files") or []
+    rep_html = ""
+    if repeats:
+        rep_html = (
+            "<table><thead><tr><th>反复编辑文件</th><th>编辑次数</th></tr></thead><tbody>"
+            + "".join(
+                f"<tr><td><code>{html.escape(str(r.get('path', '')))}</code></td><td>{int(r.get('edits', 0))}</td></tr>"
+                for r in repeats[:8]
+            )
+            + "</tbody></table>"
+        )
+    return (
+        '<section class="card full"><h2>结果质量与返工</h2>'
+        + _mini_kpis(items)
+        + rep_html
+        + "</section>"
+    )
+
+
+def _context_roi_section_html(audit: dict[str, Any]) -> str:
+    ctx = audit.get("context_and_cache") or {}
+    pcr = ctx.get("post_compaction_reread") or {}
+    res = ctx.get("residency_cost") or {}
+    re_d = ctx.get("read_efficiency") or {}
+    ct = ctx.get("context_trimmed") or {}
+    cal = ctx.get("token_estimator_calibration") or {}
+    ttl_n = int(ctx.get("ttl_cold_starts_count", 0) or 0)
+    unexp_n = int(ctx.get("unexpected_cold_starts_count", 0) or 0)
+    has_any = any(
+        [
+            pcr.get("compactions_analyzed"),
+            pcr.get("reread_files"),
+            res.get("total_token_steps"),
+            re_d.get("files_read"),
+            ct.get("calls_trimmed"),
+            cal.get("samples"),
+            ttl_n,
+            unexp_n,
+        ]
+    )
+    if not has_any:
+        return ""
+    bias = cal.get("mean_bias_pct")
+    items = [
+        ("压缩后重读率", _pct_text(pcr.get("reread_rate"))),
+        ("未消费读取率", _pct_text(re_d.get("wasted_read_rate"))),
+        ("静默裁剪调用", f"{ct.get('calls_trimmed', 0)} 次"),
+        ("冷启动 (异常/TTL)", f"{unexp_n} / {ttl_n}"),
+        ("估算偏差均偏", f"{bias:+.1f}%" if isinstance(bias, int | float) else "—"),
+        ("估算比 P50 / P95", f"{_ratio_text(cal.get('ratio_p50'))} / {_ratio_text(cal.get('ratio_p95'))}"),
+        ("Token-Steps 总计", f"{int(res.get('total_token_steps', 0)):,}"),
+    ]
+    bars = [
+        (str(r.get("tool", "")), float(r.get("token_steps", 0) or 0), f"{int(r.get('token_steps', 0)):,} ({r.get('avg_surviving_steps', 0):.1f}步)")
+        for r in (res.get("by_tool") or [])[:8]
+    ]
+    bar_html = (
+        '<div class="meta" style="margin:6px 0 4px">驻留成本 Top 工具（Token-Steps）</div>'
+        + _svg_bars_html(bars, "var(--harn)")
+        if bars
+        else ""
+    )
+    return (
+        '<section class="card full"><h2>上下文 ROI 与 Token-Steps</h2>'
+        + _mini_kpis(items)
+        + bar_html
+        + "</section>"
+    )
+
+
+def _discovery_filter_section_html(audit: dict[str, Any]) -> str:
+    tools = audit.get("tools") or {}
+    df = tools.get("discovery_funnel") or {}
+    sn = tools.get("symbol_nav") or {}
+    cs = (audit.get("commands") or {}).get("compaction_stats") or {}
+    has_any = any(
+        [
+            df.get("search_calls"),
+            df.get("mcp_call_invocations"),
+            df.get("deferred_builtin_calls"),
+            df.get("deferred_builtin_bypasses"),
+            cs.get("raw_chars_total"),
+            cs.get("fallback_count"),
+            cs.get("unrecalled_retry_suspects"),
+            sn.get("symbol_calls"),
+            sn.get("raw_explore_calls"),
+        ]
+    )
+    if not has_any:
+        return ""
+    items = [
+        ("工具搜索 / 空搜率", f"{df.get('search_calls', 0)} / {_pct_text(df.get('empty_search_rate'))}"),
+        ("搜索转化调用率", _pct_text(df.get("search_to_call_rate"))),
+        ("延迟内置调用/绕行", f"{df.get('deferred_builtin_calls', 0)} / {df.get('deferred_builtin_bypasses', 0)}"),
+        ("过滤净省 Token", f"{int(cs.get('est_saved_tokens', 0)):,}"),
+        ("压缩比", _pct_text(cs.get("compression_ratio"))),
+        ("过滤回退 / 漏报嫌疑", f"{cs.get('fallback_count', 0)} / {cs.get('unrecalled_retry_suspects', 0)}"),
+        ("符号导航采纳率", _pct_text(sn.get("symbol_adoption_rate"))),
+    ]
+    fb_reasons = cs.get("by_fallback_reason") or {}
+    fb_html = ""
+    if fb_reasons:
+        fb_html = (
+            '<div class="meta">回退原因：'
+            + html.escape(" · ".join(f"{k}: {v}" for k, v in fb_reasons.items()))
+            + "</div>"
+        )
+    return (
+        '<section class="card full"><h2>工具发现与输出过滤漏斗</h2>'
+        + _mini_kpis(items)
+        + fb_html
+        + "</section>"
+    )
+
+
+def _llm_reliability_section_html(audit: dict[str, Any]) -> str:
+    lr = audit.get("llm_reliability") or {}
+    fr = lr.get("finish_reasons") or {}
+    rt = lr.get("retries") or {}
+    bp = lr.get("by_protocol") or {}
+    counts = fr.get("counts") or {}
+    if not (rt.get("total_retry_count") or counts or bp):
+        return ""
+    items = [
+        ("总重试次数", str(rt.get("total_retry_count", 0))),
+        ("涉及重试调用", str(rt.get("retried_calls", 0))),
+        ("退避总耗时", _ms_text(rt.get("total_retry_backoff_ms", 0))),
+        ("length 截断", str(fr.get("length_truncations", 0))),
+    ]
+    bar_rows = [
+        (str(k), float(v), f"{int(v)} 次")
+        for k, v in sorted(counts.items(), key=lambda kv: -int(kv[1] or 0))
+    ]
+    bars_html = (
+        '<div class="meta" style="margin:6px 0 4px">finish_reason 分布</div>'
+        + _svg_bars_html(bar_rows, "var(--accent)")
+        if bar_rows
+        else ""
+    )
+    proto_html = ""
+    if bp:
+        proto_html = (
+            '<table style="margin-top:8px"><thead><tr><th>协议</th><th>调用</th><th>错误</th><th>重试</th><th>退避耗时</th><th>均TTFT</th><th>均耗时</th><th>缓存命中</th></tr></thead><tbody>'
+            + "".join(
+                f"<tr><td><code>{html.escape(str(p))}</code></td><td>{r.get('calls', 0)}</td>"
+                f"<td>{r.get('errors', 0)}</td><td>{r.get('retries', 0)}</td>"
+                f"<td>{_ms_text(r.get('retry_backoff_ms', 0))}</td>"
+                f"<td>{_ms_text(r.get('avg_ttft_ms'))}</td>"
+                f"<td>{_ms_text(r.get('avg_duration_ms'))}</td>"
+                f"<td>{_pct_text(r.get('cache_hit_rate'))}</td></tr>"
+                for p, r in bp.items()
+            )
+            + "</tbody></table>"
+        )
+    return (
+        '<section class="card full"><h2>LLM 可靠性（重试 / 截断 / 协议）</h2>'
+        + _mini_kpis(items)
+        + bars_html
+        + proto_html
+        + "</section>"
+    )
+
+
+def _collab_section_html(audit: dict[str, Any]) -> str:
+    subs = audit.get("subagents") or {}
+    dup = subs.get("duplicate_exploration") or {}
+    wt = subs.get("worktree_outcomes") or {}
+    sw = subs.get("swarm") or {}
+    has_dup = bool(dup.get("parent_reread_files") or dup.get("sibling_overlap_files"))
+    has_wt = bool(wt.get("used"))
+    has_sw_v2 = any(
+        sw.get(k) is not None
+        for k in (
+            "queue_wait_ms_avg",
+            "tasks_rejected_once",
+            "tasks_reapproved",
+            "worker_idle_ratio",
+            "avg_attempts_per_task",
+        )
+    )
+    if not (has_dup or has_wt or has_sw_v2):
+        return ""
+    items: list[tuple[str, str]] = []
+    if has_dup:
+        items.append(("父重读子文件", f"{dup.get('parent_reread_files', 0)} ({_pct_text(dup.get('parent_reread_rate'))})"))
+        items.append(("兄弟读重叠", f"{dup.get('sibling_overlap_files', 0)} ({_pct_text(dup.get('sibling_overlap_rate'))})"))
+    if has_wt:
+        items.append(("Worktree merged", f"{wt.get('merged', 0)}/{wt.get('used', 0)}"))
+        items.append(("空丢弃/冲突/放弃", f"{wt.get('empty_discarded', 0)}/{wt.get('conflict', 0)}/{wt.get('abandoned', 0)}"))
+        items.append(("越界文件数", str(wt.get("out_of_scope_count", 0))))
+    if has_sw_v2:
+        items.append(("蜂群均排队", _ms_text(sw.get("queue_wait_ms_avg"))))
+        items.append(("打回再通过率", _pct_text(sw.get("reapproval_rate"))))
+        items.append(("Worker 空闲率", _pct_text(sw.get("worker_idle_ratio"))))
+    return (
+        '<section class="card full"><h2>协作与 Worktree</h2>'
+        + _mini_kpis(items)
+        + "</section>"
+    )
+
+
 def _behavior_section(doc: dict[str, Any]) -> str:
     lines = behavior_lines(doc.get("model_behavior", {}))
     if not lines:
@@ -341,6 +657,24 @@ def render_audit_html(audit: dict[str, Any]) -> str:
         if unredacted
         else ""
     )
+    meta_parts = [
+        f"ID: {html.escape(str(sess['id']))}",
+        f"完整度: {html.escape(str(audit['data_completeness']))}",
+    ]
+    if sess.get("task_archetype"):
+        meta_parts.append(f"类型: {html.escape(str(sess['task_archetype']))}")
+    ver = sess.get("xsgent_version")
+    sha = sess.get("harness_git_sha")
+    if (ver and str(ver) != "unknown") or sha:
+        meta_parts.append(
+            f"版本: {html.escape(str(ver or 'unknown'))}"
+            + (f"@{html.escape(str(sha))}" if sha else "")
+        )
+    meta_parts.append(f"导出时间: {html.escape(str(audit['exported_at']))}")
+    meta_parts.append(
+        f"脱敏档位: {html.escape(str((audit.get('redaction') or {}).get('profile', 'standard')))}"
+    )
+    meta_line = " · ".join(meta_parts)
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
@@ -354,7 +688,7 @@ def render_audit_html(audit: dict[str, Any]) -> str:
   <header>
     <div>
       <h1>xSgent 会话审计：{title}</h1>
-      <div class="meta">ID: {html.escape(str(sess["id"]))} · 完整度: {html.escape(str(audit["data_completeness"]))} · 导出时间: {html.escape(str(audit["exported_at"]))} · 脱敏档位: {html.escape(str((audit.get("redaction") or {}).get("profile", "standard")))}</div>
+      <div class="meta">{meta_line}</div>
     </div>
     <div>
       <button id="theme-btn" type="button">切换亮/暗</button>
@@ -391,10 +725,15 @@ def render_audit_html(audit: dict[str, Any]) -> str:
       <h2>C7 上下文与前缀缓存曲线</h2>
       <div id="c7"></div>
     </section>
+    {_outcome_section_html(audit)}
+    {_context_roi_section_html(audit)}
+    {_discovery_filter_section_html(audit)}
+    {_llm_reliability_section_html(audit)}
+    {_collab_section_html(audit)}
     {_behavior_section(audit)}
     {_model_table(audit["tokens_and_cost"].get("by_model", {}))}
     <section class="card full">
-      <h2>确定性日志审核发现（R01–R12）</h2>
+      <h2>确定性日志审核发现（R01–R18）</h2>
       <table>
         <thead><tr><th>严重度</th><th>规则</th><th>RSI 类别</th><th>问题摘要</th><th>建议动作</th></tr></thead>
         <tbody id="diag-body"></tbody>
@@ -410,11 +749,165 @@ def render_audit_html(audit: dict[str, Any]) -> str:
 """
 
 
+def _fmt_bypass_list(bypass_counts: dict[str, Any] | None) -> str:
+    if not isinstance(bypass_counts, dict):
+        return ""
+    items = sorted(bypass_counts.items(), key=lambda kv: -int(kv[1] or 0))
+    return "、".join(f"{k} {v} 次" for k, v in items[:5] if int(v or 0) > 0)
+
+
+def _radar_svg_html(
+    axes: list[dict[str, Any]],
+    model_label: str,
+    baseline: list[dict[str, Any]] | None = None,
+    baseline_label: str = "全模型均值",
+    soft_nonzero: int = 0,
+    bypass_counts: dict[str, Any] | None = None,
+) -> str:
+    """渲染跨会话 RSI 6 维调优诊断六边形雷达图（固定工程刻度，零外部依赖）。"""
+    cx, cy, radius = 220.0, 140.0, 84.0
+    n_axes = len(axes)
+
+    def pt(idx: int, ratio: float) -> tuple[float, float]:
+        angle = math.radians(-90 + idx * (360.0 / n_axes))
+        return cx + math.cos(angle) * radius * ratio, cy + math.sin(angle) * radius * ratio
+
+    def poly(ratios: list[float]) -> str:
+        return " ".join(f"{x:.1f},{y:.1f}" for i, r in enumerate(ratios) for x, y in (pt(i, r),))
+
+    def fmt_val(item: dict[str, Any], low_sample: bool) -> str:
+        val = item["value"]
+        if not isinstance(val, int | float):
+            return "—"
+        if item["kind"] == "per_step":
+            return f"{val:.2f}/步"
+        return f"{val * 100:.1f}%" + ("*" if low_sample else "")
+
+    def fmt_range(item: dict[str, Any]) -> str:
+        if item["kind"] == "per_step":
+            return f"{item['floor']:.1f}–{item['ceil']:.1f}/步"
+        return f"{round(item['floor'] * 100)}%–{round(item['ceil'] * 100)}%"
+
+    def fmt_detail(item: dict[str, Any]) -> str:
+        val = item["value"]
+        if not isinstance(val, int | float):
+            return "暂无样本"
+        if item["kind"] == "per_step":
+            return f"{val:.2f} 工具/步（{item['num']} 工具 / {item['den']} 请求）"
+        if item["key"] == "thinking_restraint":
+            return f"非思考 {val * 100:.1f}%（思考占 {(1 - val) * 100:.1f}%）"
+        return f"{item['num']}/{item['den']}（{val * 100:.1f}%）"
+
+    has_base = bool(baseline and any(isinstance(a["value"], int | float) for a in baseline))
+    has_low = False
+
+    parts = [
+        f'<svg class="radar-svg" viewBox="0 0 440 280" role="img" aria-label="{html.escape(model_label)}调优诊断六边形雷达图">'
+    ]
+    for level in (0.25, 0.5, 0.75, 1.0):
+        cls = "radar-grid outer" if level == 1.0 else "radar-grid"
+        parts.append(f'<polygon class="{cls}" points="{poly([level] * n_axes)}"/>')
+    for i in range(n_axes):
+        ox, oy = pt(i, 1.0)
+        parts.append(
+            f'<line class="radar-axis" x1="{cx:.0f}" y1="{cy:.0f}" x2="{ox:.1f}" y2="{oy:.1f}"/>'
+        )
+    if has_base and baseline is not None:
+        parts.append(
+            f'<polygon class="radar-base" points="{poly([a["norm"] for a in baseline])}"/>'
+        )
+    parts.append(f'<polygon class="radar-area" points="{poly([a["norm"] for a in axes])}"/>')
+
+    weak: list[tuple[float, dict[str, Any], str]] = []
+    has_valid = False
+    for i, ax in enumerate(axes):
+        vx, vy = pt(i, ax["norm"])
+        raw_val = ax["value"]
+        has_val = isinstance(raw_val, int | float)
+        low_sample = (
+            ax["key"] in ("call_accuracy", "step_efficiency", "read_restraint", "instruction_following")
+            and 0 < ax["den"] < 3
+        )
+        has_low = has_low or low_sample
+        val_txt = fmt_val(ax, low_sample)
+        if has_val and not low_sample:
+            has_valid = True
+            if ax["norm"] < 0.70:
+                weak.append((ax["norm"], ax, val_txt))
+        score_txt = f"（得分 {round(ax['norm'] * 100)}/100）" if has_val else ""
+        tips = [
+            f"{ax['label']}：{ax['desc']}",
+            f"{model_label}：{fmt_detail(ax)}{score_txt}" + (" · 样本偏少" if low_sample else ""),
+        ]
+        if has_base and baseline is not None and isinstance(baseline[i]["value"], int | float):
+            b = baseline[i]
+            tips.append(f"{baseline_label}：{fmt_detail(b)}（{round(b['norm'] * 100)}）")
+        tips.append(f"固定刻度：{fmt_range(ax)}")
+        if ax["key"] == "call_accuracy" and soft_nonzero > 0:
+            tips.append(f"已剔除正常探测非零退出：{soft_nonzero} 次")
+        if ax["key"] == "instruction_following":
+            bp_txt = _fmt_bypass_list(bypass_counts)
+            if bp_txt:
+                tips.append(f"绕开明细：{bp_txt}")
+        tip_esc = html.escape("\n".join(tips))
+        r_dot = 3.8 if has_val else 2.8
+        dot_cls = "radar-dot" if has_val else "radar-dot missing"
+        parts.append(
+            f'<circle class="{dot_cls}" cx="{vx:.1f}" cy="{vy:.1f}" r="{r_dot}"><title>{tip_esc}</title></circle>'
+        )
+
+        ox, oy = pt(i, 1.0)
+        if i == 0:
+            lx, ly, anchor = ox, oy - 24, "middle"
+        elif i == 3:
+            lx, ly, anchor = ox, oy + 19, "middle"
+        elif i in (1, 2):
+            lx, ly, anchor = ox + 13, oy - 4, "start"
+        else:
+            lx, ly, anchor = ox - 13, oy - 4, "end"
+        val_cls = "radar-val" if has_val else "radar-val missing"
+        pct_span = f'<tspan class="radar-cap"> · {round(ax["norm"] * 100)}</tspan>' if has_val else ""
+        parts.append(
+            f'<text class="radar-label" x="{lx:.1f}" y="{ly:.1f}" text-anchor="{anchor}"><title>{tip_esc}</title>{html.escape(ax["label"])}</text>'
+            f'<text class="{val_cls}" x="{lx:.1f}" y="{ly + 14:.1f}" text-anchor="{anchor}"><title>{tip_esc}</title>{val_txt}{pct_span}</text>'
+        )
+    parts.append("</svg>")
+    legend = ""
+    if has_base:
+        legend = (
+            '<div class="radar-legend">'
+            f'<span><span class="radar-swatch cur"></span>{html.escape(model_label)}</span>'
+            f'<span><span class="radar-swatch base"></span>{html.escape(baseline_label)}</span>'
+            "</div>"
+        )
+    low_note = " · * 样本&lt;3仅供参考" if has_low else ""
+    note = (
+        f'<div class="meta" style="text-align:center">'
+        f"固定工程刻度（可纵向对比优化前后）{low_note} · 悬停查看明细</div>"
+    )
+    diag = ""
+    if weak:
+        weak.sort(key=lambda x: x[0])
+        diag = (
+            '<div class="radar-diag">'
+            + "".join(
+                f"<div><strong>优先优化 · {html.escape(ax['label'])}（{html.escape(vtxt)}）</strong>："
+                f"{html.escape(('绕开 ' + _fmt_bypass_list(bypass_counts)) if (ax['key'] == 'instruction_following' and _fmt_bypass_list(bypass_counts)) else ax['advice'])}</div>"
+                for _, ax, vtxt in weak[:2]
+            )
+            + "</div>"
+        )
+    elif has_valid:
+        diag = '<div class="radar-diag"><div class="radar-diag-ok">各可调优抓手均较健康（≥70 分）</div></div>'
+    return f'<div class="radar-wrap">{"".join(parts)}{legend}{note}{diag}</div>'
+
+
 def _model_detail_panels(multi: dict[str, Any]) -> str:
     """为每个模型预渲染独立的视图面板（默认 hidden，由顶部标签切换展示）。"""
     details: dict[str, dict[str, Any]] = multi.get("model_details") or {}
     if not details:
         return ""
+    cohort = build_radar_cohort(details)
     panels: list[str] = []
     for name, row in details.items():
         esc_name = html.escape(name)
@@ -433,6 +926,28 @@ def _model_detail_panels(multi: dict[str, Any]) -> str:
         avg_text = f"{avg_ms / 1000:.1f}s" if isinstance(avg_ms, int | float) else "—"
         cpt = row.get("cost_per_tool")
         cpt_text = f"{cost['currency']} {cpt:.4f}" if cost and isinstance(cpt, int | float) else "—"
+        beh = row.get("behavior") or {}
+        main_turns = int(beh.get("main_turns") or 0)
+        main_llm_ms = int(beh.get("main_llm_ms") or 0)
+        main_dur_text = (
+            f"{main_llm_ms / main_turns / 1000:.1f}s" if main_turns and main_llm_ms else "—"
+        )
+        main_cost_text = (
+            f"{cost['currency']} {cost['total_cost'] / main_turns:.4f}"
+            if cost and main_turns
+            else "—"
+        )
+        gen_ms = int(beh.get("generation_ms") or 0)
+        gen_tok = int(beh.get("generation_tokens") or 0)
+        tps_text = f"{round(gen_tok / (gen_ms / 1000))} tok/s" if gen_ms >= 100 else "—"
+        up_cnt = int(beh.get("thumbs_up") or 0)
+        down_cnt = int(beh.get("thumbs_down") or 0)
+        fb_total = up_cnt + down_cnt
+        fb_text = (
+            f"👍 {up_cnt} / 👎 {down_cnt} · {round(100 * up_cnt / fb_total)}%"
+            if fb_total > 0
+            else "—"
+        )
         kpis = "".join(
             f'<div class="card kpi"><div class="label">{html.escape(k)}</div><div class="val">{html.escape(str(v))}</div></div>'
             for k, v in [
@@ -441,30 +956,33 @@ def _model_detail_panels(multi: dict[str, Any]) -> str:
                 ("失败", row.get("errors", 0)),
                 ("工具调用", row.get("tool_calls", 0)),
                 ("均耗时", avg_text),
+                ("主回合耗时", main_dur_text),
+                ("生成速率", tps_text),
                 ("Token", f"{int(row.get('total_tokens', 0) or 0):,}"),
                 ("缓存命中", hit_text),
                 ("估算费用", cost_text),
+                ("费用/主回合", main_cost_text),
                 ("费用/工具", cpt_text),
+                ("用户评价", fb_text),
             ]
         )
-        beh = row.get("behavior") or {}
         beh_html = ""
         if beh:
-            tr = int(beh.get("tool_requests", 0) or 0)
             lines = behavior_lines({name: beh})[1:]
-            bar_rows = []
-            for label, count, color in [
-                ("发起委派", beh.get("subagent_requests", 0), "var(--accent)"),
-                ("单次多工具", beh.get("multi_requests", 0), "var(--accent)"),
-                ("并行调度", beh.get("parallel_requests", 0), "var(--ok)"),
-            ]:
-                pct = (count / tr * 100) if tr else 0
-                val_txt = f"{count}/{tr} ({pct:.1f}%)" if tr else "—"
-                bar_rows.append(
-                    f'<div class="bar-row"><div class="bar-label">{label}</div>'
-                    f'<div class="bar-track"><div style="width:{pct:.1f}%;background:{color}"></div></div>'
-                    f'<div class="bar-val">{val_txt}</div></div>'
+            model_axes = cohort["models"].get(name)
+            radar_html = (
+                _radar_svg_html(
+                    model_axes,
+                    name,
+                    cohort["baseline"],
+                    soft_nonzero=int(beh.get("soft_nonzero_exits") or 0),
+                    bypass_counts=beh.get("bypass_counts")
+                    if isinstance(beh.get("bypass_counts"), dict)
+                    else None,
                 )
+                if model_axes
+                else ""
+            )
             cmd_rows = ""
             cmds = sorted((beh.get("commands") or {}).items(), key=lambda x: -x[1])
             if cmds:
@@ -479,8 +997,8 @@ def _model_detail_panels(multi: dict[str, Any]) -> str:
                     + "</tbody></table></section>"
                 )
             beh_html = (
-                '<section class="card"><h2>行为指标</h2>'
-                + "".join(bar_rows)
+                '<section class="card"><h2>调优诊断</h2>'
+                + radar_html
                 + '<div class="meta" style="margin-top:8px">'
                 + "<br>".join(html.escape(line) for line in lines)
                 + "</div></section>"
@@ -526,6 +1044,91 @@ def _model_detail_panels(multi: dict[str, Any]) -> str:
     return "".join(panels)
 
 
+def _multi_v2_sections_html(multi: dict[str, Any]) -> str:
+    parts: list[str] = []
+
+    oc_s = multi.get("outcome_summary") or {}
+    cx_s = multi.get("context_roi_summary") or {}
+    ds_s = multi.get("discovery_summary") or {}
+    fl_s = multi.get("filter_roi_summary") or {}
+    cal_s = multi.get("estimator_calibration") or {}
+    lr_s = multi.get("llm_reliability_summary") or {}
+    trunc = int((lr_s.get("finish_reasons") or {}).get("length_truncations", 0) or 0)
+    bias = cal_s.get("mean_bias_pct")
+    if any([oc_s, cx_s, ds_s, fl_s, cal_s.get("samples"), lr_s.get("total_retry_count"), trunc]):
+        items = [
+            ("验证覆盖率", _pct_text(oc_s.get("verify_coverage_rate"))),
+            ("首次验证通过", _pct_text(oc_s.get("first_pass_verify_rate"))),
+            ("返工比 Churn", _ratio_text(oc_s.get("churn_ratio"))),
+            ("压缩后重读率", _pct_text(cx_s.get("post_compaction_reread_rate"))),
+            ("未消费读取率", _pct_text(cx_s.get("wasted_read_rate"))),
+            ("过滤净省 Token", f"{int(fl_s.get('est_saved_tokens', 0)):,}"),
+            ("符号采纳率", _pct_text(ds_s.get("symbol_adoption_rate"))),
+            ("估算偏差均偏", f"{bias:+.1f}%" if isinstance(bias, int | float) else "—"),
+            ("LLM 重试 / 截断", f"{lr_s.get('total_retry_count', 0)} / {trunc}"),
+        ]
+        parts.append(
+            '<section class="card full"><h2>结果质量 &amp; 上下文 ROI 总览</h2>'
+            + _mini_kpis(items)
+            + "</section>"
+        )
+
+    by_arch = multi.get("by_archetype") or {}
+    if by_arch:
+        rows = "".join(
+            f"<tr><td><code>{html.escape(str(a))}</code></td><td>{r.get('sessions', 0)}</td>"
+            f"<td>{_ms_text(r.get('avg_active_ms'))}</td>"
+            f"<td>{int(r.get('avg_tokens') or 0):,}</td>"
+            f"<td>{_pct_text(r.get('verify_coverage_rate'))}</td>"
+            f"<td>{_pct_text(r.get('first_pass_verify_rate'))}</td>"
+            f"<td>{_pct_text(r.get('hard_error_rate'))}</td>"
+            f"<td>{html.escape(str(r.get('health_score_avg') if r.get('health_score_avg') is not None else '—'))}</td></tr>"
+            for a, r in by_arch.items()
+        )
+        parts.append(
+            '<section class="card full"><h2>任务类型（Archetype）分布</h2>'
+            "<table><thead><tr><th>任务类型</th><th>会话</th><th>均耗时</th><th>均 Token</th><th>验证覆盖</th><th>首过率</th><th>硬错率</th><th>健康分</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></section>"
+        )
+
+    by_ver = multi.get("by_harness_version") or {}
+    if by_ver:
+        rows = "".join(
+            f"<tr><td><code>{html.escape(str(k))}</code></td><td>{r.get('sessions', 0)}</td>"
+            f"<td>{_pct_text(r.get('cache_hit_rate'))}</td>"
+            f"<td>{_pct_text(r.get('verify_coverage_rate'))}</td>"
+            f"<td>{_pct_text(r.get('first_pass_verify_rate'))}</td>"
+            f"<td>{_pct_text(r.get('cmd_fail_rate'))}</td>"
+            f"<td>{r.get('retry_count', 0)}</td>"
+            f"<td>{html.escape(str(r.get('health_score_avg') if r.get('health_score_avg') is not None else '—'))}</td></tr>"
+            for k, r in by_ver.items()
+        )
+        parts.append(
+            '<section class="card full"><h2>Harness 版本切片</h2>'
+            "<table><thead><tr><th>版本@SHA</th><th>会话</th><th>缓存命中</th><th>验证覆盖</th><th>首过率</th><th>命令失败率</th><th>重试</th><th>健康分</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></section>"
+        )
+
+    by_proto = multi.get("by_protocol") or {}
+    if by_proto:
+        rows = "".join(
+            f"<tr><td><code>{html.escape(str(p))}</code></td><td>{r.get('calls', 0)}</td>"
+            f"<td>{r.get('errors', 0)}</td><td>{r.get('retries', 0)}</td>"
+            f"<td>{_ms_text(r.get('retry_backoff_ms', 0))}</td>"
+            f"<td>{_ms_text(r.get('avg_ttft_ms'))}</td>"
+            f"<td>{_ms_text(r.get('avg_duration_ms'))}</td>"
+            f"<td>{_pct_text(r.get('cache_hit_rate'))}</td></tr>"
+            for p, r in by_proto.items()
+        )
+        parts.append(
+            '<section class="card full"><h2>协议可靠性</h2>'
+            "<table><thead><tr><th>协议</th><th>调用</th><th>错误</th><th>重试</th><th>退避耗时</th><th>均TTFT</th><th>均耗时</th><th>缓存命中</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></section>"
+        )
+
+    return "".join(parts)
+
+
 def render_multi_html(multi: dict[str, Any]) -> str:
     """渲染跨会话 RSI 趋势 HTML 看板：先总体统计，再按 model 分标签下钻。"""
     data_json = json.dumps(multi, ensure_ascii=False).replace("</", "<\\/")
@@ -550,7 +1153,9 @@ def render_multi_html(multi: dict[str, Any]) -> str:
         else ""
     )
     red = multi.get("redaction") or {}
-    red_meta = f" · 脱敏: {red.get('profile', 'none')}" if red else ""
+    red_meta = f" · 脱敏: {html.escape(str(red.get('profile', 'none')))}" if red else ""
+    arch = multi["scope"].get("archetype")
+    arch_meta = f" · 类型: {html.escape(str(arch))}" if arch else ""
     return f"""<!doctype html>
 <html lang="zh-CN" data-theme="dark">
 <head>
@@ -569,7 +1174,7 @@ def render_multi_html(multi: dict[str, Any]) -> str:
   <header>
     <div>
       <h1>xSgent 跨会话审计与 RSI 趋势</h1>
-      <div class="meta">会话数: {multi["scope"]["session_count"]}{comp_meta} · 窗口: {multi["scope"]["since_days"] or "全部"} 天{sw_meta}{red_meta}</div>
+      <div class="meta">会话数: {multi["scope"]["session_count"]}{comp_meta} · 窗口: {multi["scope"]["since_days"] or "全部"} 天{arch_meta}{sw_meta}{red_meta}</div>
     </div>
     <div><button id="theme-btn" type="button">切换亮/暗</button></div>
   </header>
@@ -578,6 +1183,7 @@ def render_multi_html(multi: dict[str, Any]) -> str:
     <section id="overall-kpis" class="kpis"></section>
     <div class="grid">
       <section class="card full"><h2>模型横向对比（点击行切换至该模型）</h2><div id="model-cmp"></div></section>
+      {_multi_v2_sections_html(multi)}
       <section class="card full"><h2>T1 每日趋势</h2><div id="t1"></div></section>
       <section class="card full"><h2>RSI 失败登记表（Failure Registry）</h2><div id="rsi-reg"></div></section>
       <section class="card"><h2>T2 高频失败原因码</h2><div id="t2"></div></section>

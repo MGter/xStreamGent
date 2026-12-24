@@ -80,6 +80,24 @@ def _summarize_rule(
         return f"{sess_count} 个会话非命令工具输出超 12K 共 {occurrences} 次{suffix}。"
     if rule_id == "R12_APPROVAL_BOTTLENECK":
         return f"{sess_count} 个会话审批等待占比偏高（共 {occurrences} 次）。"
+    if rule_id == "R13_SILENT_CONTEXT_TRIM":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话触发静默上下文裁剪共 {occurrences} 处{suffix}。"
+    if rule_id == "R14_COMPACTION_AMNESIA":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话压缩后重读已读文件共 {occurrences} 文件次{suffix}。"
+    if rule_id == "R15_OUTPUT_TRUNCATION":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话模型输出被长度上限截断共 {occurrences} 次{suffix}。"
+    if rule_id == "R16_UNVERIFIED_OR_CHURNING_EDITS":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话存在未验证编辑或高频返工共 {occurrences} 次{suffix}。"
+    if rule_id == "R17_FILTER_UNDERREPORT_SUSPECT":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话出现输出精简漏报重试/回退共 {occurrences} 次{suffix}。"
+    if rule_id == "R18_USER_STEERING_FRICTION":
+        suffix = f"（{detail}）" if detail else ""
+        return f"{sess_count} 个会话出现用户纠偏摩擦共 {occurrences} 次{suffix}。"
     return fallback
 
 
@@ -96,12 +114,13 @@ def _review_state_for_sessions(reviews: list[dict[str, Any]]) -> dict[str, Any]:
                     eval_tasks.add(str(entry["linked_eval_task"]))
                 if entry.get("linked_commit"):
                     commits.add(str(entry["linked_commit"]))
-    if commits:
+    # 若仍存在 flagged 记录，不得因某一条关联 commit 就将整个聚类误标为 resolved
+    if counts.get("flagged"):
+        agg_status = "flagged"
+    elif commits:
         agg_status = "resolved"
     elif eval_tasks or counts.get("actionable"):
         agg_status = "in_progress"
-    elif counts.get("flagged"):
-        agg_status = "flagged"
     elif counts.get("approved") and counts["approved"] == len(reviews) and reviews:
         agg_status = "approved"
     else:
@@ -185,16 +204,70 @@ def compute_rsi_from_audits(
                     if ref:
                         row["breakdown"][str(ref)] += 1
             elif rule_id == "R06_CACHE_THRASHING":
-                cold_cnt = len(doc.get("context_and_cache", {}).get("same_model_cold_starts") or ())
+                cold_cnt = sum(
+                    1
+                    for c in doc.get("context_and_cache", {}).get("same_model_cold_starts") or ()
+                    if c.get("cause") != "ttl_expiry"
+                )
                 within_cnt = sum(
                     1
                     for b in doc.get("context_and_cache", {}).get("prefix_breaks") or ()
                     if b.get("scope") == "within_turn"
                 )
                 if cold_cnt:
-                    row["breakdown"]["跨轮冷启动"] += cold_cnt
+                    row["breakdown"]["跨轮异常冷启动"] += cold_cnt
                 if within_cnt:
                     row["breakdown"]["同轮前缀变动"] += within_cnt
+            elif rule_id == "R13_SILENT_CONTEXT_TRIM":
+                ct = (doc.get("context_and_cache") or {}).get("context_trimmed") or {}
+                if ct.get("calls_trimmed"):
+                    row["breakdown"]["裁剪调用"] += int(ct["calls_trimmed"])
+                if ct.get("shortened_tools_total"):
+                    row["breakdown"]["工具缩短"] += int(ct["shortened_tools_total"])
+                if ct.get("dropped_turns_total"):
+                    row["breakdown"]["丢弃轮次"] += int(ct["dropped_turns_total"])
+            elif rule_id == "R14_COMPACTION_AMNESIA":
+                for ref in fd.get("evidence_refs") or ():
+                    if ref:
+                        row["breakdown"][str(ref)] += 1
+            elif rule_id == "R15_OUTPUT_TRUNCATION":
+                by_m = ((doc.get("llm_reliability") or {}).get("finish_reasons") or {}).get(
+                    "by_model"
+                ) or {}
+                for mname, cnts in by_m.items():
+                    if isinstance(cnts, dict) and int(cnts.get("length", 0) or 0) > 0:
+                        row["breakdown"][str(mname)] += int(cnts["length"])
+            elif rule_id == "R16_UNVERIFIED_OR_CHURNING_EDITS":
+                oc = doc.get("outcome_and_rework") or {}
+                evl = oc.get("edit_verify_loop") or {}
+                churn = oc.get("edit_churn") or {}
+                unver = max(
+                    0,
+                    int(evl.get("turns_with_edits", 0) or 0)
+                    - int(evl.get("turns_with_edits_verified", 0) or 0),
+                )
+                if unver:
+                    row["breakdown"]["未验证编辑回合"] += unver
+                if evl.get("fix_cycles"):
+                    row["breakdown"]["修错循环"] += int(evl["fix_cycles"])
+                if (churn.get("churn_ratio") or 0) >= 3.0 and (
+                    churn.get("gross_lines_changed") or 0
+                ) >= 80:
+                    row["breakdown"]["高Churn会话"] += 1
+            elif rule_id == "R17_FILTER_UNDERREPORT_SUSPECT":
+                cs = (doc.get("commands") or {}).get("compaction_stats") or {}
+                if cs.get("unrecalled_retry_suspects"):
+                    row["breakdown"]["未回读重试嫌疑"] += int(cs["unrecalled_retry_suspects"])
+                for rname, rcnt in (cs.get("by_fallback_reason") or {}).items():
+                    row["breakdown"][f"回退:{rname}"] += int(rcnt)
+            elif rule_id == "R18_USER_STEERING_FRICTION":
+                fr = (doc.get("outcome_and_rework") or {}).get("user_friction") or {}
+                if fr.get("interjections"):
+                    row["breakdown"]["回合插话"] += int(fr["interjections"])
+                if fr.get("model_escalations"):
+                    row["breakdown"]["模型升级救场"] += int(fr["model_escalations"])
+                if fr.get("cancellations_late"):
+                    row["breakdown"]["晚取消"] += int(fr["cancellations_late"])
             if len(row["samples"]) < 5:
                 row["samples"].append(
                     {"session_id": sid, "evidence": fd.get("evidence_refs", [])[:3]}
@@ -247,6 +320,38 @@ def compute_rsi_from_audits(
             row["occurrences"] += cnt
             if len(row["samples"]) < 5:
                 row["samples"].append({"session_id": sid, "prefix": prefix})
+
+        # 非命令工具失败聚类（按工具 + 原因码），避免漏掉 calculate 等普通工具异常
+        for trow in doc.get("tools", {}).get("by_tool") or ():
+            if not isinstance(trow, dict):
+                continue
+            tname = str(trow.get("tool") or "")
+            terrs = int(trow.get("errors", 0) or 0)
+            if not tname or tname == "run_command" or terrs <= 0:
+                continue
+            key = f"TOOL:{tname}"
+            row = registry.setdefault(
+                key,
+                {
+                    "key": key,
+                    "rule_id": "TOOL_ERROR",
+                    "label": f"TOOL_ERROR · {tname}",
+                    "prefix": tname,
+                    "rsi_class": "C-tool",
+                    "severity": "medium",
+                    "sessions": set(),
+                    "occurrences": 0,
+                    "summary": f"工具 `{tname}` 执行失败/报错",
+                    "suggested_fix": "检查该工具的输入校验、报错文案或内部异常处理。",
+                    "breakdown": Counter(),
+                    "samples": [],
+                    "is_dynamic": False,
+                },
+            )
+            row["sessions"].add(sid)
+            row["occurrences"] += terrs
+            if len(row["samples"]) < 5:
+                row["samples"].append({"session_id": sid, "tool": tname, "errors": terrs})
 
     # Skill 暴露税窗口：仅使用包含 exposed 快照的有效会话，避免 legacy 稀释
     skill_progress = skill_window_progress([doc["skills"] for doc in audits])

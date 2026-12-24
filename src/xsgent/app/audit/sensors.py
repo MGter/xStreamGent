@@ -36,7 +36,7 @@ def _finding(
 
 
 def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
-    """对单会话审计文档运行 R01–R12，返回 ``{health_score, findings}``。"""
+    """对单会话审计文档运行 R01–R18，返回 ``{health_score, findings}``。"""
     findings: list[dict[str, Any]] = []
     commands = audit.get("commands", {})
     cmd_records: list[dict[str, Any]] = list(commands.get("records", ()))
@@ -170,9 +170,9 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
-    # R06: 前缀缓存抖动或命中率偏低
+    # R06: 前缀缓存抖动或命中率偏低（过滤 ttl_expiry 自然过期，消除长思考误报）
     prefix_breaks = [b for b in ctx.get("prefix_breaks", ()) if b.get("scope") == "within_turn"]
-    cold = ctx.get("same_model_cold_starts", [])
+    cold = [c for c in ctx.get("same_model_cold_starts", []) if c.get("cause") != "ttl_expiry"]
     cache_rate = ctx.get("cache_hit_rate")
     main_calls = int(tokens_cost.get("by_purpose", {}).get("main", {}).get("calls", 0))
     if (
@@ -188,7 +188,7 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
                 "cost",
                 "C-tool",
                 f"整体缓存命中率 {rate_str}，同轮前缀变化 {len(prefix_breaks)} 次，"
-                f"跨轮同模型冷启动 {len(cold)} 次。",
+                f"跨轮异常冷启动 {len(cold)} 次。",
                 "检查变动段（如动态注入内容）是否破坏了系统提示词从稳定到易变的排序。",
                 evidence_refs=[str(b.get("sections", "")) for b in prefix_breaks[:5]]
                 + [str(c.get("turn_id")) for c in cold[:5]],
@@ -313,9 +313,175 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
+    # R13: 静默上下文裁剪过多
+    raw_ctx_trim = ctx.get("context_trimmed")
+    ctx_trim: dict[str, Any] = raw_ctx_trim if isinstance(raw_ctx_trim, dict) else {}
+    calls_trimmed = int(ctx_trim.get("calls_trimmed", 0) or 0)
+    shortened_tools = int(ctx_trim.get("shortened_tools_total", 0) or 0)
+    dropped_turns = int(ctx_trim.get("dropped_turns_total", 0) or 0)
+    if calls_trimmed >= 2 or shortened_tools >= 3:
+        findings.append(
+            _finding(
+                "R13_SILENT_CONTEXT_TRIM",
+                "medium",
+                "context",
+                "C-tool",
+                f"静默裁剪上下文 {calls_trimmed} 次（缩短工具输出 {shortened_tools} 处、"
+                f"丢弃轮次 {dropped_turns} 轮）。",
+                "提前触发结构化压缩或降低单工具返回体上限，避免静默丢弃导致模型丢失关键事实。",
+                count=max(calls_trimmed, shortened_tools),
+            )
+        )
+
+    # R14: 压缩失忆（压缩后立即重读大量旧文件）
+    raw_reread = ctx.get("post_compaction_reread")
+    reread: dict[str, Any] = raw_reread if isinstance(raw_reread, dict) else {}
+    reread_files = int(reread.get("reread_files", 0) or 0)
+    reread_rate = reread.get("reread_rate")
+    if reread_files >= 2 and isinstance(reread_rate, int | float) and reread_rate >= 0.4:
+        sample_files = [str(x) for x in reread.get("sample_files") or ()]
+        findings.append(
+            _finding(
+                "R14_COMPACTION_AMNESIA",
+                "medium",
+                "context",
+                "B-prompt",
+                f"压缩后 10 步内重读 {reread_files} 个已读文件（重读率 {reread_rate:.0%}）。",
+                "改进压缩摘要提示词，保留关键文件路径、行号与已验证结论，减少失忆式重读。",
+                evidence_refs=sample_files[:10],
+                count=reread_files,
+            )
+        )
+
+    # R15: 模型输出被 max_tokens 截断
+    raw_llm_rel = audit.get("llm_reliability")
+    llm_rel: dict[str, Any] = raw_llm_rel if isinstance(raw_llm_rel, dict) else {}
+    raw_fr_doc = llm_rel.get("finish_reasons")
+    fr_doc: dict[str, Any] = raw_fr_doc if isinstance(raw_fr_doc, dict) else {}
+    raw_fr_counts = fr_doc.get("counts")
+    fr_counts: dict[str, Any] = raw_fr_counts if isinstance(raw_fr_counts, dict) else {}
+    length_truncs = int(
+        fr_doc.get("length_truncations", 0)
+        or fr_counts.get("length", 0)
+        or fr_doc.get("length", 0)
+        or 0
+    )
+    if length_truncs >= 1:
+        trunc_models = [
+            m
+            for m, cnts in (fr_doc.get("by_model") or {}).items()
+            if isinstance(cnts, dict) and int(cnts.get("length", 0) or 0) > 0
+        ]
+        findings.append(
+            _finding(
+                "R15_OUTPUT_TRUNCATION",
+                "high",
+                "reliability",
+                "config",
+                f"检测到 {length_truncs} 次模型输出被长度上限截断（finish_reason=length）。",
+                "调大 max_tokens 配置，或引导模型分步写入大文件/拆分工具调用参数。",
+                evidence_refs=trunc_models[:5],
+                count=length_truncs,
+            )
+        )
+
+    # R16: 编辑未验证或高频返工 Churn
+    raw_outcome = audit.get("outcome_and_rework")
+    outcome: dict[str, Any] = raw_outcome if isinstance(raw_outcome, dict) else {}
+    raw_evl = outcome.get("edit_verify_loop")
+    evl: dict[str, Any] = raw_evl if isinstance(raw_evl, dict) else {}
+    raw_churn = outcome.get("edit_churn")
+    churn: dict[str, Any] = raw_churn if isinstance(raw_churn, dict) else {}
+    turns_with_edits = int(evl.get("turns_with_edits", 0) or 0)
+    turns_verified = int(evl.get("turns_with_edits_verified", 0) or 0)
+    verify_cov = evl.get("verify_coverage_rate")
+    fix_cycles = int(evl.get("fix_cycles", 0) or 0)
+    gross_lines = int(churn.get("gross_lines_changed", 0) or 0)
+    churn_ratio = churn.get("churn_ratio")
+
+    r16_parts: list[str] = []
+    r16_count = 0
+    if turns_with_edits >= 2 and isinstance(verify_cov, int | float) and verify_cov < 0.5:
+        r16_parts.append(f"编辑回合验证覆盖 {turns_verified}/{turns_with_edits} ({verify_cov:.0%})")
+        r16_count += max(1, turns_with_edits - turns_verified)
+    if isinstance(churn_ratio, int | float) and churn_ratio >= 3.0 and gross_lines >= 80:
+        r16_parts.append(f"返工比 Churn {churn_ratio:.2f}x（毛改 {gross_lines} 行）")
+        r16_count += 1
+    if fix_cycles >= 3:
+        r16_parts.append(f"验证失败→修改循环 {fix_cycles} 次")
+        r16_count += fix_cycles
+    if r16_parts:
+        findings.append(
+            _finding(
+                "R16_UNVERIFIED_OR_CHURNING_EDITS",
+                "medium",
+                "quality",
+                "B-prompt",
+                "；".join(r16_parts) + "。",
+                "强化先规划再修改与改后必验证提示词，必要时先定位根因再批量修改。",
+                evidence_refs=[
+                    str(item.get("path") or "")
+                    for item in (churn.get("repeat_edited_files") or ())[:5]
+                    if isinstance(item, dict) and item.get("path")
+                ],
+                count=max(r16_count, 1),
+            )
+        )
+
+    # R17: 输出过滤漏报/回退嫌疑
+    unrecalled_suspects = int(comp_stats.get("unrecalled_retry_suspects", 0) or 0)
+    fallback_count = int(comp_stats.get("fallback_count", 0) or 0)
+    if unrecalled_suspects >= 2 or fallback_count >= 2:
+        fb_reasons = [str(k) for k in (comp_stats.get("by_fallback_reason") or {})]
+        findings.append(
+            _finding(
+                "R17_FILTER_UNDERREPORT_SUSPECT",
+                "medium",
+                "context",
+                "C-filter",
+                f"命令输出精简疑似漏报重试 {unrecalled_suspects} 次，"
+                f"过滤器回退 {fallback_count} 次。",
+                "审查 output_filter 对应规则包，检查是否截断了关键报错或触发了安全回退。",
+                evidence_refs=fb_reasons[:5],
+                count=unrecalled_suspects + fallback_count,
+            )
+        )
+
+    # R18: 用户介入纠偏摩擦
+    raw_friction = outcome.get("user_friction")
+    friction: dict[str, Any] = raw_friction if isinstance(raw_friction, dict) else {}
+    interjections = int(friction.get("interjections", 0) or 0)
+    model_escalations = int(friction.get("model_escalations", 0) or 0)
+    cancellations_late = int(friction.get("cancellations_late", 0) or 0)
+    if interjections >= 2 or model_escalations >= 1 or cancellations_late >= 2:
+        parts = []
+        if interjections:
+            parts.append(f"回合中插话 {interjections} 次")
+        if model_escalations:
+            parts.append(f"出错后切模型救场 {model_escalations} 次")
+        if cancellations_late:
+            parts.append(f"晚取消（≥30s）{cancellations_late} 次")
+        findings.append(
+            _finding(
+                "R18_USER_STEERING_FRICTION",
+                "medium",
+                "ux",
+                "B-prompt",
+                "检测到明显用户纠偏摩擦：" + "、".join(parts) + "。",
+                "检查提示词对齐与默认推理档位，减少模型跑偏导致的人工插话、救场与长等待取消。",
+                count=interjections + model_escalations + cancellations_late,
+            )
+        )
+
+    # 数据不足（无 token、无工具调用、无命令记录）时无法评分，避免 0 token 会话拉高均值
+    total_tokens = int((tokens_cost.get("combined") or {}).get("total_tokens", 0) or 0)
+    tool_total = int(tools.get("total", 0) or 0)
+    cmd_total = len(cmd_records)
+    if total_tokens == 0 and tool_total == 0 and cmd_total == 0 and not findings:
+        return {"health_score": None, "unscorable": True, "findings": findings}
     penalty = sum(_SEVERITY_PENALTY.get(item["severity"], 0) for item in findings)
     score = max(0, min(100, 100 - penalty))
-    return {"health_score": score, "findings": findings}
+    return {"health_score": score, "unscorable": False, "findings": findings}
 
 
 SKILL_WINDOW = 30

@@ -50,7 +50,7 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
     describe_outcome,
     ensure_cleaned,
 )
-from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call
+from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.orchestration import StartSwarmArgs
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     PermissionState,
@@ -94,6 +94,7 @@ from xsgent.agent.telemetry import (  # 设计 0010 遥测模型
     TurnAccumulator,
     TurnStatus,
     classify_tool_error_text,
+    harness_fingerprint,
     ms_since,
     new_batch_id,
     new_turn_id,
@@ -112,6 +113,7 @@ from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参�
     truncate_output,
 )
 from xsgent.agent.worktrees import (
+    ERR_CONFLICT,
     WorktreeApplyArgs,
     WorktreeDiffArgs,
     WorktreeError,
@@ -733,6 +735,7 @@ class Agent:
         self._on_status = on_status
         self._last_status: tuple[StatusPhase, str] | None = None
         self._last_call_timings: dict[str, int | None] = {}
+        self._last_finish_reason: str | None = None
         self._last_activity: tuple[StatusActivity, str] | None = None
         # 未显式传活动/每步回调时，自动探测绑定在 on_status 上的渲染器宿主对象
         # （如 TerminalRenderer：实现 activity/step_start/step_update/step_usage）
@@ -762,6 +765,10 @@ class Agent:
         self._current_step = 0
         self._last_context_sig: tuple[str, str] | None = None
         self._last_turn_summary: dict[str, Any] | None = None
+        # 设计 0013 遥测状态（仅内存）
+        self._last_llm_done_mono: dict[str, float] = {}
+        self._pending_discovery: dict[str, dict[str, Any]] = {}
+        self._turn_did_edit = False
 
     def _emit_status(self, phase: StatusPhase, detail: str = "") -> None:
         """发状态事件；相邻重复的（阶段, detail）不重复通知。"""
@@ -1156,6 +1163,74 @@ class Agent:
             return TurnStatus.STRUCTURED_FAILED, "STRUCTURED_FAILED"
         return TurnStatus.ERROR, type(exc).__name__
 
+    def _harness_dict(self, session: Session) -> dict[str, Any]:
+        """构造当前回合的 Harness 版本与配置指纹（设计 0013）。"""
+        fp = harness_fingerprint()
+        prompt_hash, tools_hash = (
+            self._last_context_sig if self._last_context_sig is not None else (None, None)
+        )
+        return {
+            "xsgent_version": fp["xsgent_version"],
+            "harness_git_sha": fp["harness_git_sha"],
+            "protocol": getattr(self._llm, "api_kind", None),
+            "provider": getattr(self._llm, "provider_id", None),
+            "defer_builtin_tools": self._defer_builtin_tools,
+            "sandbox_mode": session.permission.sandbox.value,
+            "approval_policy": session.permission.approval.value,
+            "prompt_hash": prompt_hash,
+            "tools_hash": tools_hash,
+        }
+
+    @staticmethod
+    def _read_llm_retry_stats(llm: Any) -> tuple[int, int]:
+        raw = getattr(llm, "last_retry_stats", (0, 0))
+        if isinstance(raw, tuple) and len(raw) == 2:
+            try:
+                return int(raw[0]), int(raw[1])
+            except (TypeError, ValueError):
+                return 0, 0
+        return 0, 0
+
+    async def _compute_git_net_diff(self, commit: str) -> dict[str, int] | None:
+        """短超时计算相对检查点提交的净改动行数；失败或超时静默跳过。"""
+        if self._registry.remote is not None or not commit:
+            return None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "diff",
+                "--numstat",
+                commit,
+                cwd=self._registry.root,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+                return None
+            if proc.returncode != 0:
+                return None
+            files = 0
+            added = 0
+            removed = 0
+            for line in out.decode("utf-8", errors="replace").splitlines():
+                parts = line.split("\t", 2)
+                if len(parts) < 3:
+                    continue
+                files += 1
+                if parts[0].isdigit():
+                    added += int(parts[0])
+                if parts[1].isdigit():
+                    removed += int(parts[1])
+            return {"files": files, "added": added, "removed": removed}
+        except Exception:
+            return None
+
     async def run(
         self,
         session: Session,
@@ -1180,7 +1255,9 @@ class Agent:
         )
         prev_acc = self._active_turn
         prev_turn_id = session.active_turn_id
+        prev_did_edit = self._turn_did_edit
         self._active_turn = acc
+        self._turn_did_edit = False
         session.active_turn_id = acc.turn_id
         self._last_turn_summary = None
         session.record_telemetry(
@@ -1191,6 +1268,7 @@ class Agent:
                 "model": acc.model,
                 "reasoning_effort": acc.reasoning_effort,
                 "input_chars": len(question),
+                "harness": self._harness_dict(session),
             },
         )
         _log.info(
@@ -1201,10 +1279,17 @@ class Agent:
             preview(question),
         )
         _log.debug("回合输入全文 session=%s：%s", session.id, question)
+        cp_before = len(session.checkpoints)
         if self._checkpoints and session.depth == 0:
             cp_started = time.monotonic()
             await self._checkpoint(session, question)
             acc.add_harness("checkpoint", ms_since(cp_started))
+        last_cp = session.checkpoints[-1] if len(session.checkpoints) > cp_before else None
+        turn_cp_commit = (
+            str(last_cp.get("commit"))
+            if isinstance(last_cp, dict) and last_cp.get("commit")
+            else None
+        )
         if session.depth == 0 and session.path is not None and self._registry.remote is None:
             await self._ensure_ipc_server(session)
         turn_status = TurnStatus.COMPLETED
@@ -1236,11 +1321,20 @@ class Agent:
             )
             raise
         finally:
+            turn_did_edit = self._turn_did_edit
+            git_net_diff: dict[str, int] | None = None
+            if (
+                turn_status is not TurnStatus.CANCELLED
+                and turn_did_edit
+                and turn_cp_commit
+                and self._registry.remote is None
+            ):
+                git_net_diff = await self._compute_git_net_diff(turn_cp_commit)
             wall_ms = ms_since(started)
             timing = acc.timing_dict(wall_ms=wall_ms)
             counts = acc.counts_dict()
             usage_delta = acc.usage_delta(session.usage)
-            summary = {
+            summary: dict[str, Any] = {
                 "trigger": acc.trigger,
                 "agent": acc.agent,
                 "model": acc.model,
@@ -1251,11 +1345,17 @@ class Agent:
                 "timing_ms": timing,
                 "counts": counts,
                 "usage_delta": usage_to_dict(usage_delta),
+                "harness": self._harness_dict(session),
             }
+            if git_net_diff is not None:
+                summary["git_net_diff"] = git_net_diff
             self._last_turn_summary = summary
             session.record_telemetry("turn/completed", summary)
             self._active_turn = prev_acc
+            self._turn_did_edit = prev_did_edit
             session.active_turn_id = prev_turn_id
+            if prev_acc is None:
+                self._pending_discovery.clear()
         _log.info(
             "回合结束 session=%s 耗时%.2fs 回答%d字 累计tokens=%d",
             session.id,
@@ -1520,6 +1620,8 @@ class Agent:
         calibration_ratio = 1.0  # 实测 prompt_tokens / 本地估算比值，用于校准自动压缩保留预算
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
         structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
+        truncation_retries = 0  # 连续因 finish_reason=length 截断后的恢复重试次数
+        max_truncation_retries = 2
         repeats = RepeatGuard()  # 相同调用反复出现时提醒/止损
         delegated_in_turn = False  # 本回合是否已派出子代理或切入蜂群
         ssh_hosts_in_turn: set[str] = set()  # 本回合串行接触过的 SSH 目标
@@ -1732,7 +1834,42 @@ class Agent:
                 # 把模型回复记入会话历史（同时落盘）
                 session.append_message(assistant_message(turn))
 
+                finish_reason = self._last_finish_reason
                 if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
+                    if finish_reason == "length":
+                        kind = "structured" if self._output_schema is not None else "text"
+                        session.record_telemetry(
+                            "llm/truncation_detected",
+                            {
+                                "step": self._current_step,
+                                "kind": kind,
+                                "attempt": truncation_retries + 1,
+                            },
+                        )
+                        if self._output_schema is None:
+                            truncation_retries += 1
+                            if truncation_retries <= max_truncation_retries:
+                                self._on_notice(
+                                    f"模型输出因长度上限截断，正在尝试续写"
+                                    f"（{truncation_retries}/{max_truncation_retries}）。"
+                                )
+                                session.append_message(
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "上一条回答因输出长度上限被截断。"
+                                            "请直接从中断处继续完成，不要重复已输出内容，"
+                                            "也不要重复执行已有副作用的操作。"
+                                        ),
+                                    }
+                                )
+                                continue
+                            raise AgentError(
+                                f"模型输出在 {max_truncation_retries} 次续写后仍被长度上限截断，"
+                                "回答不完整。"
+                            )
+                    else:
+                        truncation_retries = 0
                     if self._output_schema is None:
                         return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
                     structured_attempts += 1
@@ -1750,9 +1887,49 @@ class Agent:
                     session.append_message({"role": "user", "content": repair_message(errors)})
                     continue
 
+                if finish_reason == "length":
+                    truncation_retries += 1
+                    session.record_telemetry(
+                        "llm/truncation_detected",
+                        {
+                            "step": self._current_step,
+                            "kind": "tool_call",
+                            "attempt": truncation_retries,
+                            "tool_count": len(turn.tool_calls),
+                        },
+                    )
+                    if truncation_retries <= max_truncation_retries:
+                        self._on_notice(
+                            f"工具调用因输出长度上限被截断，已跳过执行并要求重新生成"
+                            f"（{truncation_retries}/{max_truncation_retries}）。"
+                        )
+                        # 为被截断的 tool_call 补齐合法 tool 消息，保持消息序列成对
+                        for call in turn.tool_calls:
+                            session.append_message(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.id,
+                                    "content": (
+                                        "未执行：本轮模型输出因长度上限截断，"
+                                        "工具参数可能不完整。请精简回复后重新发起该调用。"
+                                    ),
+                                }
+                            )
+                        continue
+                    raise AgentError(
+                        "工具调用因输出长度上限连续被截断，已中止以避免执行不完整调用。"
+                    )
+                truncation_retries = 0
+
                 calls = turn.tool_calls
                 if self._visible_registry is not self._registry:
-                    calls = [resolve_mcp_call(self._registry, call) for call in calls]
+                    resolved_calls: list[ToolCall] = []
+                    for call in calls:
+                        resolved, disc = resolve_mcp_call_with_meta(self._registry, call)
+                        if disc is not None:
+                            self._pending_discovery[resolved.id] = disc
+                        resolved_calls.append(resolved)
+                    calls = resolved_calls
                 tool_call_count += len(calls)
                 results = await self._run_tool_batch(calls, session, repeats)
                 if any(call.name in (SUBAGENT_TOOL_NAME, "swarm_start") for call in calls):
@@ -1895,8 +2072,10 @@ class Agent:
                     )
         return "".join(parts)
 
-    async def _close_worktree(self, worktree: Any, label: str, description: str) -> str:
-        """子代理结束：用 WorktreeStore.finish 提交改动或回收空树，返回结构化提示。"""
+    async def _close_worktree(
+        self, worktree: Any, label: str, description: str
+    ) -> tuple[str, dict[str, Any] | None]:
+        """子代理结束：用 WorktreeStore.finish 提交改动或回收空树，返回 (结构化提示, 遥测摘要)。"""
         wt_id = worktree.id if isinstance(worktree, WorktreeRecord) else worktree.path.name
         try:
             rec = await asyncio.to_thread(
@@ -1906,13 +2085,23 @@ class Agent:
                 auto_discard_empty=True,
             )
         except (WorktreeError, OSError) as exc:
-            return f"\n\n[worktree] 提交 {wt_id} 失败：{exc}"
+            return f"\n\n[worktree] 提交 {wt_id} 失败：{exc}", None
+        summary: dict[str, Any] = {
+            "id": rec.id,
+            "branch": rec.branch,
+            "state": rec.state,
+            "changed_files": len(rec.changed_files),
+            "out_of_scope_files": list(rec.out_of_scope_files),
+            "merged": rec.state == "merged",
+            "conflict": rec.state == "conflict",
+            "empty_discarded": rec.state == "discarded",
+        }
         if rec.state == "discarded":
-            return f"\n\n[worktree] {rec.id} 没有改动文件，已自动回收。"
+            return f"\n\n[worktree] {rec.id} 没有改动文件，已自动回收。", summary
         oos_note = (
             f"\n⚠ 越界文件：{', '.join(rec.out_of_scope_files)}" if rec.out_of_scope_files else ""
         )
-        return (
+        note = (
             f"\n\n[worktree] 改动已提交：worktree_id={rec.id}"
             f"（分支 {rec.branch}，未合入主工作区）\n"
             f"{rec.diff_stat}{oos_note}\n"
@@ -1920,6 +2109,7 @@ class Agent:
             f'状态/重叠：worktree_status(worktree_id="{rec.id}") · '
             f'合并：worktree_apply(worktree_id="{rec.id}", check_only=true)'
         )
+        return note, summary
 
     async def _checkpoint(self, session: Session, question: str) -> None:
         """回合开始前的 git 检查点；失败只记日志，不影响回合。"""
@@ -1999,7 +2189,18 @@ class Agent:
         if self._take_interjections is None:
             return
         for text in self._take_interjections():
-            session.append_message({"role": "user", "content": f"[用户在你工作时补充] {text}"})
+            is_sys_perm = text.startswith("[系统权限变更]") or text.startswith(
+                "我已把本会话权限切换为 "
+            )
+            source = "system_permission" if is_sys_perm else "user"
+            prefix = "[系统通知]" if is_sys_perm else "[用户在你工作时补充]"
+            session.append_message({"role": "user", "content": f"{prefix} {text}"})
+            if not is_sys_perm and self._active_turn is not None:
+                self._active_turn.interjections += 1
+            session.record_telemetry(
+                "turn/interjection",
+                {"step": self._current_step, "chars": len(text), "source": source},
+            )
             self._on_notice(f"已把插话交给模型：{preview(text, 60)}")
 
     def _parallel_safe(self, call: ToolCall) -> bool:
@@ -2095,36 +2296,37 @@ class Agent:
             item_started = time.monotonic()
             exec_ms = 0
             if index >= stuck_from:
+                stuck_disc = self._pending_discovery.pop(call.id, None)
                 # 卡死循环：不再执行，但仍要给每个调用补上结果，保持消息成对
                 result = (
                     f"{_STUCK_PREFIX}{call.name} 已用相同参数连续调用 {counts[index]} 次，"
                     "xsgent 停止了本回合。"
                 )
-                session.record_telemetry(
-                    "tool/executed",
-                    {
-                        "step": self._current_step,
-                        "batch_id": batch_id,
-                        "parallel_batch_size": batch_size,
-                        "call_id": call.id,
-                        "tool": call.name,
-                        "source": "builtin",
-                        "activity": activity_key,
-                        "status": ToolStatus.BLOCKED.value,
-                        "reason_code": ReasonCode.REPEAT_STOP.value,
-                        "error_kind": "non_retryable",
-                        "duration_ms": 0,
-                        "exec_ms": 0,
-                        "approval_wait_ms": 0,
-                        "pre_hook_ms": 0,
-                        "post_hook_ms": 0,
-                        "args_bytes": len(call.arguments),
-                        "output_chars": len(result),
-                        "repeat_count": counts[index],
-                        "dedup_hit": False,
-                        "syntax_error_detected": False,
-                    },
-                )
+                stuck_payload: dict[str, Any] = {
+                    "step": self._current_step,
+                    "batch_id": batch_id,
+                    "parallel_batch_size": batch_size,
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "source": "builtin",
+                    "activity": activity_key,
+                    "status": ToolStatus.BLOCKED.value,
+                    "reason_code": ReasonCode.REPEAT_STOP.value,
+                    "error_kind": "non_retryable",
+                    "duration_ms": 0,
+                    "exec_ms": 0,
+                    "approval_wait_ms": 0,
+                    "pre_hook_ms": 0,
+                    "post_hook_ms": 0,
+                    "args_bytes": len(call.arguments),
+                    "output_chars": len(result),
+                    "repeat_count": counts[index],
+                    "dedup_hit": False,
+                    "syntax_error_detected": False,
+                }
+                if stuck_disc is not None:
+                    stuck_payload["discovery"] = stuck_disc
+                session.record_telemetry("tool/executed", stuck_payload)
                 if self._active_turn is not None:
                     self._active_turn.tool_calls += 1
                     self._active_turn.tool_errors += 1
@@ -2224,6 +2426,15 @@ class Agent:
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
+        gap_key = session.id if session is not None else (session_id or "__default__")
+        prev_done_mono = self._last_llm_done_mono.get(gap_key)
+        gap_ms = (
+            None
+            if prev_done_mono is None
+            else max(0, round((started - prev_done_mono) * 1000))
+        )
+        protocol = getattr(self._llm, "api_kind", None)
+        provider = getattr(self._llm, "provider_id", None)
         agent_tag = self._agent_label or "main"
         model = getattr(self._llm, "model_name", None) or self._model or (session and session.model)
         _log.info(
@@ -2246,12 +2457,18 @@ class Agent:
             "generation_ms": 0,
             "stream_gen_ms": None,
         }
+        call_meta: dict[str, Any] = {}
         try:
-            turn, usage = await self._collect_turn_inner(messages, tools, timings=timings)
+            turn, usage = await self._collect_turn_inner(
+                messages, tools, timings=timings, meta=call_meta
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            elapsed_ms = ms_since(started)
+            done_mono = time.monotonic()
+            self._last_llm_done_mono[gap_key] = done_mono
+            elapsed_ms = ms_since(started, done_mono)
+            retry_count, retry_backoff_ms = self._read_llm_retry_stats(self._llm)
             http_status = getattr(exc, "status_code", None) or getattr(
                 exc.__cause__, "status_code", None
             )
@@ -2262,16 +2479,20 @@ class Agent:
                         "step": step,
                         "purpose": "main",
                         "model": model,
+                        "protocol": protocol,
+                        "provider": provider,
                         "reasoning_effort": self._reasoning_effort,
                         "status": "error",
                         "http_status": http_status if isinstance(http_status, int) else None,
                         "error_kind": classify_error(exc).value,
                         "duration_ms": elapsed_ms,
+                        "gap_ms": gap_ms,
                         "ttft_ms": timings["ttft_ms"],
                         "reasoning_ms": timings["reasoning_ms"] or 0,
                         "generation_ms": timings["generation_ms"] or 0,
-                        "retry_count": 0,
-                        "retry_backoff_ms": 0,
+                        "retry_count": retry_count,
+                        "retry_backoff_ms": retry_backoff_ms,
+                        "finish_reason": None,
                         "estimated_prompt_tokens": up_tokens,
                         "message_count": len(messages),
                         "tool_schema_count": len(tools),
@@ -2284,6 +2505,7 @@ class Agent:
                     ttft_ms=timings["ttft_ms"],
                     reasoning_ms=timings["reasoning_ms"] or 0,
                     generation_ms=timings["generation_ms"] or 0,
+                    retry_backoff_ms=retry_backoff_ms,
                 )
             _log.warning(
                 "模型请求失败 session=%s agent=%s 耗时%.2fs：%s",
@@ -2293,11 +2515,18 @@ class Agent:
                 exc,
             )
             raise
-        elapsed = time.monotonic() - started
+        done_mono = time.monotonic()
+        self._last_llm_done_mono[gap_key] = done_mono
+        elapsed = done_mono - started
         elapsed_ms = max(0, round(elapsed * 1000))
         ttft_ms = timings["ttft_ms"]
         reasoning_ms = timings["reasoning_ms"] or 0
         generation_ms = timings["generation_ms"] or 0
+        fallback_count, fallback_backoff = self._read_llm_retry_stats(self._llm)
+        retry_count = int(call_meta.get("retry_count", 0)) or fallback_count
+        retry_backoff_ms = int(call_meta.get("retry_backoff_ms", 0)) or fallback_backoff
+        finish_reason = call_meta.get("finish_reason")
+        self._last_finish_reason = finish_reason if isinstance(finish_reason, str) else None
         self._last_call_timings = {
             "duration_ms": elapsed_ms,
             "ttft_ms": ttft_ms,
@@ -2310,6 +2539,7 @@ class Agent:
                 ttft_ms=ttft_ms,
                 reasoning_ms=reasoning_ms,
                 generation_ms=generation_ms,
+                retry_backoff_ms=retry_backoff_ms,
             )
         if session is not None:
             session.record_telemetry(
@@ -2318,16 +2548,20 @@ class Agent:
                     "step": step,
                     "purpose": "main",
                     "model": model,
+                    "protocol": protocol,
+                    "provider": provider,
                     "reasoning_effort": self._reasoning_effort,
                     "status": "ok",
                     "http_status": None,
                     "error_kind": None,
                     "duration_ms": elapsed_ms,
+                    "gap_ms": gap_ms,
                     "ttft_ms": ttft_ms,
                     "reasoning_ms": reasoning_ms,
                     "generation_ms": generation_ms,
-                    "retry_count": 0,
-                    "retry_backoff_ms": 0,
+                    "retry_count": retry_count,
+                    "retry_backoff_ms": retry_backoff_ms,
+                    "finish_reason": finish_reason,
                     "usage": usage_to_dict(usage),
                     "estimated_prompt_tokens": up_tokens,
                     "message_count": len(messages),
@@ -2362,6 +2596,7 @@ class Agent:
         tools: list[ChatCompletionToolParam],
         *,
         timings: dict[str, int | None] | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
         started = time.monotonic()
@@ -2440,6 +2675,10 @@ class Agent:
                 timings["generation_ms"] = 0
         if complete is None:  # 正常不应发生：流结束却没有完整结果
             raise AgentError("模型响应意外结束：没有收到完整结果")
+        if meta is not None:
+            meta["finish_reason"] = getattr(complete, "finish_reason", None)
+            meta["retry_count"] = int(getattr(complete, "retry_count", 0) or 0)
+            meta["retry_backoff_ms"] = int(getattr(complete, "retry_backoff_ms", 0) or 0)
         return complete.turn, complete.usage
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
@@ -2462,6 +2701,9 @@ class Agent:
         _log.debug("工具参数 %s：%s", call.name, call.arguments)
         hooks = self._features.hooks
         meta = ToolExecMeta()
+        pending_disc = self._pending_discovery.pop(call.id, None)
+        if pending_disc is not None:
+            meta.discovery = pending_disc
         tool = self._registry.get(call.name)
         if tool is not None:
             meta.source = tool.source
@@ -2631,6 +2873,12 @@ class Agent:
                 acc.dedup_reads += 1
             if meta.status not in (ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED):
                 acc.tool_errors += 1
+            if meta.status is ToolStatus.OK and call.name in (
+                "write_file",
+                "edit_file",
+                "multi_edit",
+            ):
+                self._turn_did_edit = True
             if meta.cmd is not None:
                 acc.command_calls += 1
                 if meta.status is ToolStatus.TIMEOUT:
@@ -2661,6 +2909,15 @@ class Agent:
         }
         if meta.cmd is not None:
             payload["cmd"] = meta.cmd.to_dict()
+        if meta.target_paths:
+            payload["target_paths"] = list(meta.target_paths[:20])
+        if meta.edit_lines_added or meta.edit_lines_removed:
+            payload["edit"] = {
+                "added_lines": meta.edit_lines_added,
+                "removed_lines": meta.edit_lines_removed,
+            }
+        if meta.discovery is not None:
+            payload["discovery"] = meta.discovery
         session.record_telemetry("tool/executed", payload)
 
     async def _execute_tool_inner(
@@ -3118,6 +3375,7 @@ class Agent:
             t_status = "failed"
             t_error: str | None = None
             wt_note = ""
+            wt_summary: dict[str, Any] | None = None
             if worktree_rec is not None and handle_ref and handle_ref[0].snapshot.turns > 1:
                 with contextlib.suppress(WorktreeError):
                     await asyncio.to_thread(self._worktree_store.reopen, worktree_rec.id)
@@ -3137,7 +3395,9 @@ class Agent:
                 t_error = f"{type(exc).__name__}：{exc}"
             finally:
                 if worktree_rec is not None:
-                    wt_note = await self._close_worktree(worktree_rec, label, args.description)
+                    wt_note, wt_summary = await self._close_worktree(
+                        worktree_rec, label, args.description
+                    )
                     with contextlib.suppress(WorktreeError):
                         cur = self._worktree_store.resolve(worktree_rec.id)
                         if handle_ref:
@@ -3177,9 +3437,15 @@ class Agent:
                     done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
                 if worktree_rec is not None:
                     done_extra["worktree_id"] = worktree_rec.id
-                    done_extra["worktree"] = {
+                    done_extra["worktree"] = wt_summary or {
                         "id": worktree_rec.id,
                         "branch": worktree_rec.branch,
+                        "state": worktree_rec.state,
+                        "changed_files": len(worktree_rec.changed_files),
+                        "out_of_scope_files": list(worktree_rec.out_of_scope_files),
+                        "merged": worktree_rec.state == "merged",
+                        "conflict": worktree_rec.state == "conflict",
+                        "empty_discarded": worktree_rec.state == "discarded",
                     }
                 if args.task_id:
                     done_extra["task_id"] = args.task_id
@@ -3257,9 +3523,29 @@ class Agent:
                 meta.status = ToolStatus.TIMEOUT
                 meta.reason_code = ReasonCode.SUBAGENT_TIMEOUT
             self._on_notice(f"子代理 {label} 超时：{args.description}")
+            partial_note = ""
+            last_assistant = ""
+            tool_steps = 0
+            for msg in child.messages:
+                if msg.get("role") == "assistant":
+                    tcs = msg.get("tool_calls")
+                    if isinstance(tcs, list):
+                        tool_steps += len(tcs)
+                    c = msg.get("content")
+                    if isinstance(c, str) and c.strip():
+                        last_assistant = c.strip()
+            if last_assistant or tool_steps:
+                excerpt = (
+                    last_assistant[-1200:] if len(last_assistant) > 1200 else last_assistant
+                )
+                partial_note = (
+                    f"\n[阶段性成果] 超时前已执行 {tool_steps} 次工具调用。"
+                    + (f"\n最后输出摘要：\n{excerpt}" if excerpt else "")
+                )
             return (
                 f"错误：SUBAGENT_TIMEOUT：子代理 {label}（{args.description}）{error}，"
-                "本次调用没有结果。可以把任务拆小后重试。"
+                "本次调用未完整结束。可以把任务拆小或参考下方阶段性成果继续。"
+                + partial_note
             ) + worktree_note
         if meta is not None:
             meta.status = ToolStatus.FAILED
@@ -3351,12 +3637,48 @@ class Agent:
                 args = WorktreeApplyArgs.model_validate_json(raw)
                 if mode is SandboxMode.READ_ONLY and not args.check_only:
                     return "错误：只读模式不能应用 worktree 改动，可先使用 check_only=true"
-                data = await asyncio.to_thread(
-                    self._worktree_store.apply,
-                    args.worktree_id,
-                    check_only=args.check_only,
-                    cleanup=args.cleanup,
-                    session_id=session.id,
+                try:
+                    data = await asyncio.to_thread(
+                        self._worktree_store.apply,
+                        args.worktree_id,
+                        check_only=args.check_only,
+                        cleanup=args.cleanup,
+                        session_id=session.id,
+                    )
+                except WorktreeError as exc:
+                    conflict_files = (
+                        list(exc.data.get("conflicts", [])) if isinstance(exc.data, dict) else []
+                    )
+                    session.record_telemetry(
+                        "worktree/applied",
+                        {
+                            "worktree_id": args.worktree_id,
+                            "check_only": args.check_only,
+                            "ok": False,
+                            "conflict": exc.code == ERR_CONFLICT,
+                            "conflict_files": conflict_files,
+                        },
+                    )
+                    raise
+                ok = (
+                    bool(data.get("applicable", True))
+                    if args.check_only
+                    else bool(data.get("applied", True))
+                )
+                conflict_files = (
+                    list(data.get("conflicts", []))
+                    if isinstance(data.get("conflicts"), list)
+                    else []
+                )
+                session.record_telemetry(
+                    "worktree/applied",
+                    {
+                        "worktree_id": str(data.get("id", args.worktree_id)),
+                        "check_only": args.check_only,
+                        "ok": ok,
+                        "conflict": bool(conflict_files) or (args.check_only and not ok),
+                        "conflict_files": conflict_files,
+                    },
                 )
                 return json.dumps(data, ensure_ascii=False, indent=2)
             if call.name == "worktree_rm":
