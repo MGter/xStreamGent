@@ -19,9 +19,10 @@ from pydantic import BaseModel, Field
 from xsgent.agent.lsp.client import Location, LspClient, LspError
 from xsgent.agent.lsp.manager import LspManager, default_manager
 from xsgent.agent.lsp.protocol import char_column, utf16_column
+from xsgent.agent.result_tools import spill_output
 from xsgent.agent.symbols.languages import SymbolError, language_for, parse_file
 from xsgent.agent.symbols.model import find_matches
-from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry, truncate_output
+from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
 
 DEFAULT_REFERENCE_LIMIT = 50
 MAX_REFERENCE_LIMIT = 500
@@ -221,7 +222,7 @@ class LspTools:
             )
         else:
             body = "没有找到定义（位置可能不在标识符上，或者 clangd 无法解析这个文件）。"
-        return truncate_output(body + (f"\n\n{note}" if note else ""))
+        return spill_output(body + (f"\n\n{note}" if note else ""), context)
 
     async def references(self, args: LspReferencesArgs, context: ToolContext) -> str:
         locations, note = await self._query(args, context, lambda c, p, r, k: c.references(p, r, k))
@@ -235,7 +236,7 @@ class LspTools:
             body = header + "\n" + "\n".join(formatter.format(loc) for loc in shown)
         else:
             body = "没有找到引用（clangd 后台索引可能还没建完，稍后可以再试一次）。"
-        return truncate_output(body + (f"\n\n{note}" if note else ""))
+        return spill_output(body + (f"\n\n{note}" if note else ""), context)
 
     async def _with_client(
         self,
@@ -265,7 +266,7 @@ class LspTools:
     async def hover(self, args: LspPositionArgs, context: ToolContext) -> str:
         result, note = await self._with_client(args, context, lambda c, p, r, k: c.hover(p, r, k))
         text = str(result).strip() or "没有悬停信息（位置可能不在标识符上）。"
-        return truncate_output(text + (f"\n\n{note}" if note else ""))
+        return spill_output(text + (f"\n\n{note}" if note else ""), context)
 
     async def rename(self, args: LspRenameArgs, context: ToolContext) -> str:
         from xsgent.agent.permissions import SandboxMode

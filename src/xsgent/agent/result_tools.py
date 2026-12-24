@@ -1,8 +1,8 @@
 """工具输出留底与回读：result_read / result_search。
 
-``run_command`` 的输出被精简（:mod:`xsgent.agent.output_filter`）时，完整原文（已脱敏）
-保存到 ``<留底目录>/tool-outputs/<ref>.txt``，ref 形如 ``out-3``。留底目录优先用
-``ToolContext.spill_dir``（Agent 按会话设置为会话目录），没有时用本进程的临时目录。
+长工具输出被精简或裁剪（:mod:`xsgent.agent.output_filter` 或 :func:`spill_output`）时，
+完整原文（已脱敏）保存到 ``<留底目录>/tool-outputs/<ref>.txt``，ref 形如 ``out-3``。
+留底目录优先用 ``ToolContext.spill_dir``（Agent 按会话设置为会话目录），没有时用本进程临时目录。
 模型通过 ref 用 ``result_read`` 分页读取、用 ``result_search`` 正则搜索原文。
 """
 
@@ -19,6 +19,7 @@ from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry, forma
 
 SPILL_SUBDIR = "tool-outputs"
 REF_PATTERN = re.compile(r"out-(\d+)")
+DEFAULT_SPILL_BUDGET_CHARS = 8_000
 MAX_SEARCH_LINE_CHARS = 500
 MAX_SEARCH_OUTPUT_CHARS = 30_000
 
@@ -80,6 +81,33 @@ def save_spill(context: ToolContext, text: str) -> str:
 def spill_notice(ref: str, line_count: int) -> str:
     """附在精简结果末尾，告诉模型如何回读原文。"""
     return f"完整输出已留底：ref={ref}（{line_count} 行），用 result_read / result_search 查看"
+
+
+def spill_output(
+    text: str,
+    context: ToolContext,
+    *,
+    budget: int = DEFAULT_SPILL_BUDGET_CHARS,
+    already_spilled: bool = False,
+) -> str:
+    """脱敏长输出，超预算时按 head-tail 裁剪并留底原文到 ``tool-outputs/``。
+
+    ``already_spilled=True`` 时仅脱敏并按 head-tail 裁剪，不重复写入第二份留底文件。
+    """
+    from xsgent.agent.output_filter import head_tail, redact
+
+    redacted = redact(text)
+    if len(redacted) <= budget:
+        return redacted
+    compacted, _ = head_tail(redacted, budget)
+    if already_spilled:
+        return compacted
+    line_count = len(redacted.splitlines())
+    try:
+        ref = save_spill(context, redacted)
+    except OSError:  # 留底失败不影响工具结果返回
+        return compacted
+    return f"{compacted}\n{spill_notice(ref, line_count)}"
 
 
 def load_spill(context: ToolContext, ref: str) -> str:
@@ -170,8 +198,8 @@ def register_result_tools(registry: ToolRegistry) -> None:
         Tool(
             name="result_read",
             description=(
-                "按 ref（如 out-3）分页读取被精简的命令输出原文，返回带行号的内容。"
-                "run_command 输出过长时只返回摘要，并给出 ref；需要看摘要里省略的部分时用它。"
+                "按 ref（如 out-3）分页读取被精简或留底的工具输出原文，返回带行号的内容。"
+                "工具输出过长时只返回摘要或首尾，并给出 ref；需要看省略部分时用它。"
                 "只读，不需要审批。"
             ),
             args_model=ResultReadArgs,

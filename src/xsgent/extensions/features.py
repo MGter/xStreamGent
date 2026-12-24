@@ -462,12 +462,16 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
         name="explorer",
         title="调研与审查员",
         description=(
-            "只读查找实现位置、梳理调用链、复核证据，或审查改动（git diff）与方案的"
-            "边界条件、并发风险和逻辑漏洞"
+            "只读查找实现位置、梳理调用链、复核证据（含只读沙箱命令：git diff/log、python3、"
+            "tar/jq/checksum），或审查改动与方案的边界条件、并发风险和逻辑漏洞"
         ),
-        persona="只读追踪调用路径、复核证据或审查回归，只报告可说明触发条件与行号的结论。",
+        persona=(
+            "只读追踪调用路径、复核证据或审查回归，只报告可说明触发条件与行号的结论；"
+            "可用 run_command 在只读沙箱里执行 git diff/log、python3 离线统计、解压查看归档，"
+            "不得修改项目文件。"
+        ),
         skills=("trace-code",),
-        tools="read_only",
+        tools="inspect",
         builtin=True,
     ),
     ExpertSpec(
@@ -490,9 +494,10 @@ class ExpertConfig(BaseModel):
     description: str = ""
     persona: str = ""
     skills: list[str] = Field(default_factory=list)
-    tools: Literal["all", "read_only"] = "all"
+    tools: Literal["all", "inspect", "read_only"] = "all"
     model: str | None = None
     reasoning_effort: str | None = None
+    timeout_seconds: int | None = None
     isolation: Literal["none", "worktree"] = "none"
     mcp_servers: list[str] = Field(default_factory=list)
     pinned: bool = True
@@ -500,6 +505,9 @@ class ExpertConfig(BaseModel):
     def to_spec(self, *, builtin: bool = False) -> ExpertSpec:
         if not NAME_RE.match(self.name):
             raise ValueError(f"专家名不合法：{self.name}（小写字母、数字、- 和 _）")
+        timeout = self.timeout_seconds
+        if timeout is not None and (isinstance(timeout, bool) or timeout < 1 or timeout > 3600):
+            raise ValueError(f"专家 {self.name} 的 timeout_seconds 必须在 1-3600 秒之间")
         return ExpertSpec(
             name=self.name,
             title=self.title or self.name,
@@ -509,6 +517,7 @@ class ExpertConfig(BaseModel):
             tools=self.tools,
             model=self.model or None,
             reasoning_effort=self.reasoning_effort or None,
+            timeout_seconds=timeout,
             isolation=self.isolation,
             mcp_servers=tuple(s.strip() for s in self.mcp_servers if s and s.strip()),
             pinned=self.pinned,

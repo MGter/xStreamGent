@@ -66,6 +66,8 @@ IS_WINDOWS = os.name == "nt"
 DEFAULT_READ_LIMIT = 2000
 # read_file 单次返回的字符上限（比通用工具输出上限宽，2000 行普通代码能一次读完）
 READ_OUTPUT_CHARS = 40_000
+# read_file 单次返回的估算 token 上限（按正文估算，2000 行短代码可一次读完；中文宽表/长行自动分页）
+READ_OUTPUT_MAX_TOKENS = 8_000
 # read_file 单行最多保留多少字符（压缩后的 JS、长 JSON 行）
 MAX_LINE_CHARS = 2000
 # edit_file 结果里附带的 diff 最多多少行
@@ -380,7 +382,9 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
 
 
 def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) -> str:
-    """把文本按 ``cat -n`` 风格加行号，取 [offset, offset+limit) 行，并控制总字符数。"""
+    """把文本按 ``cat -n`` 风格加行号，取 [offset, offset+limit) 行，受字符与估算 token 约束。"""
+    from xsgent.agent.context import estimate_tokens
+
     lines = text.splitlines()
     total = len(lines)
     if total == 0:
@@ -389,17 +393,21 @@ def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_RE
         raise ToolError(f"offset={offset} 超出文件总行数 {total}")
     out: list[str] = []
     used = 0
+    used_tokens = 0
     budget = max(READ_OUTPUT_CHARS - 200, 0)  # 给末尾的分页提示留出空间
+    token_budget = max(READ_OUTPUT_MAX_TOKENS - 60, 0)  # 给末尾分页提示留出余量
     end = offset - 1
     for number in range(offset, min(total, offset - 1 + limit) + 1):
         line = lines[number - 1]
         if len(line) > MAX_LINE_CHARS:
             line = line[:MAX_LINE_CHARS] + f"…[本行共 {len(lines[number - 1])} 字符，已截断]"
         rendered = f"{number:>6}\t{line}"
-        if out and used + len(rendered) + 1 > budget:
+        line_tokens = estimate_tokens(line)
+        if out and (used + len(rendered) + 1 > budget or used_tokens + line_tokens > token_budget):
             break
         out.append(rendered)
         used += len(rendered) + 1
+        used_tokens += line_tokens
         end = number
     result = "\n".join(out)
     if end < total:

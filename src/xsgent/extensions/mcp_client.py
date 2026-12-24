@@ -212,6 +212,17 @@ class _Connection:
         )
 
 
+# 单个 MCP 工具结果进入上下文的字符预算（超限走脱敏 + 留底 + head-tail）
+MCP_OUTPUT_BUDGET_CHARS = 8_000
+
+
+def _compact_mcp_output(text: str, context: ToolContext) -> str:
+    """对 MCP 工具返回值做脱敏、预算控制和原文留底，避免超大检索结果塞爆上下文。"""
+    from xsgent.agent.result_tools import spill_output
+
+    return spill_output(text, context, budget=MCP_OUTPUT_BUDGET_CHARS)
+
+
 class McpManager:
     """管理所有 MCP 服务器连接；线程安全，可在任意事件循环里使用。"""
 
@@ -504,14 +515,18 @@ class McpManager:
 
     # ---- 工具调用 ---------------------------------------------------------
 
-    async def call_tool(self, server: str, tool: str, arguments: dict[str, Any]) -> str:
+    async def call_tool(
+        self, server: str, tool: str, arguments: dict[str, Any], *, truncate: bool = True
+    ) -> str:
         """调用某个服务器上的工具，返回文本结果；失败抛 ToolError。"""
         conn = self._connections.get(server)
         if conn is None:
             raise ToolError(f"未知 MCP 服务器：{server}")
-        return await self._run(self._call(conn, tool, arguments))
+        return await self._run(self._call(conn, tool, arguments, truncate=truncate))
 
-    async def _call(self, conn: _Connection, tool: str, arguments: dict[str, Any]) -> str:
+    async def _call(
+        self, conn: _Connection, tool: str, arguments: dict[str, Any], *, truncate: bool = True
+    ) -> str:
         """（后台循环）真正发起 tools/call。"""
         client = conn.client
         if client is None or conn.state is not McpServerState.READY:
@@ -533,10 +548,10 @@ class McpManager:
             _log.warning("MCP %s/%s 调用失败：%s", name, tool, _short_error(exc))
             raise ToolError(f"MCP 工具 {tool} 调用失败：{_short_error(exc)}") from exc
         _log.info("MCP %s/%s 完成 耗时%.2fs", name, tool, time.monotonic() - started)
-        text = truncate_output(format_call_result(result))
+        raw_text = format_call_result(result)
         if getattr(result, "is_error", False):
-            raise ToolError(f"MCP 工具 {tool} 返回错误：{text}")
-        return text
+            raise ToolError(f"MCP 工具 {tool} 返回错误：{truncate_output(raw_text)}")
+        return truncate_output(raw_text) if truncate else raw_text
 
     # ---- 注册表集成 -------------------------------------------------------
 
@@ -616,7 +631,8 @@ class McpManager:
             from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
             try:
-                return await manager.call_tool(info.server, info.name, args)
+                raw = await manager.call_tool(info.server, info.name, args, truncate=False)
+                return _compact_mcp_output(raw, context)
             except ToolError as exc:
                 meta = context.telemetry
                 if meta is not None:

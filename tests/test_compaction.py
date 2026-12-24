@@ -732,3 +732,94 @@ async def test_agent_uses_observed_usage_to_avoid_premature_compaction(tmp_path:
     answer = await agent.run(session, "读一下 doc.txt")
     assert answer == "读完了"
     assert fake.summary_calls == 0
+
+
+def test_needs_auto_compaction_scales_early_threshold_for_large_windows() -> None:
+    """1M 大窗口下，96K/160K 绝对值不应过早打断缓存，应按窗口比例放大。"""
+    session = Session(id="large-win", created_at="2026-12-24T00:00:00+08:00", cwd="/tmp")
+    for i in range(10):
+        session.append_message(
+            _msg(
+                "assistant",
+                None,
+                tool_calls=[
+                    {
+                        "id": f"c{i}",
+                        "type": "function",
+                        "function": {"name": "todo_write", "arguments": "{}"},
+                    }
+                ],
+            )
+        )
+        # 10 条约 100K+ 估算 token 的工具输出
+        session.append_message(_msg("tool", "中" * 11_000, tool_call_id=f"c{i}"))
+    # 1M 窗口（边界线 350K）：仅 180K 真实 prompt 时不应提前压缩
+    assert (
+        needs_auto_compaction(
+            session, "sys", 1_000_000, observed_prompt_tokens=180_000, delta_tokens=500
+        )
+        is False
+    )
+    # 272K 窗口（边界线保底 96K）：180K 已超边界线，应触发提前压缩
+    assert (
+        needs_auto_compaction(
+            session, "sys", 272_000, observed_prompt_tokens=180_000, delta_tokens=500
+        )
+        is True
+    )
+
+
+async def test_compact_session_skips_low_yield_early_compaction(tmp_path: Path) -> None:
+    """开启 skip_low_yield 时，若可压前缀占比过低则跳过自动压缩，避免浪费 KV cache。"""
+    session = _store_session(tmp_path)
+    session.append_message(_msg("user", "短前缀"))
+    session.append_message(_msg("assistant", "ok"))
+    session.append_message(_msg("user", "新任务"))
+    session.append_message(_msg("assistant", "长输出" + "x" * 20_000))
+    fake = FakeSummaryLLM()
+
+    result = await compact_session(
+        _llm(fake),
+        session,
+        max_context_tokens=1_000_000,
+        keep_tokens=48_000,
+        trigger="auto",
+        skip_low_yield=True,
+    )
+    assert result is None
+    assert fake.requests == []
+
+
+def test_compaction_reasoning_effort_prefers_lightest_supported_level() -> None:
+    """摘要思考强度按 off→none→minimal→low 优先降级，且只选择模型支持的档位。"""
+    from xsgent.model_catalog import ModelLimits, compaction_reasoning_effort
+
+    settings = Settings(api_key=SecretStr("k"), model="demo")
+    original = settings.model_copy()
+
+    # 用 monkeypatch 覆盖 model_limits 更直接
+    from xsgent import model_catalog
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            model_catalog,
+            "model_limits",
+            lambda _s, _m: ModelLimits(
+                context_window=1_000_000,
+                max_output_tokens=None,
+                reasoning_levels=("none", "low", "high"),
+            ),
+        )
+        assert compaction_reasoning_effort(settings, "demo", "high") == "none"
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            model_catalog,
+            "model_limits",
+            lambda _s, _m: ModelLimits(
+                context_window=1_000_000,
+                max_output_tokens=None,
+                reasoning_levels=("low", "high"),
+            ),
+        )
+        assert compaction_reasoning_effort(original, "demo", "high") == "low"

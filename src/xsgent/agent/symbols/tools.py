@@ -12,6 +12,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from xsgent.agent.result_tools import spill_output
 from xsgent.agent.symbols.languages import (
     SymbolError,
     describe_support,
@@ -32,7 +33,6 @@ from xsgent.agent.tools import (
     ToolError,
     ToolRegistry,
     format_numbered_lines,
-    truncate_output,
 )
 
 MAX_OUTLINE_LINES = 400
@@ -108,7 +108,7 @@ def render_outline(result: ParseResult, shown: str) -> str:
 async def _outline(args: OutlineArgs, context: ToolContext) -> str:
     path = context.resolve_path(args.path)
     result = await asyncio.to_thread(_parse, path)
-    return truncate_output(render_outline(result, _shown(path, context)))
+    return spill_output(render_outline(result, _shown(path, context)), context)
 
 
 def _candidates(matches: list[Symbol], shown: str) -> str:
@@ -211,7 +211,7 @@ async def _find_symbol(args: FindSymbolArgs, context: ToolContext) -> str:
         if language_for(base) is None:
             raise ToolError(f"不是目录：{args.path}")
         base = base.parent
-    return truncate_output(await asyncio.to_thread(_find, args, base, context))
+    return spill_output(await asyncio.to_thread(_find, args, base, context), context)
 
 
 def register_symbol_tools(registry: ToolRegistry) -> None:

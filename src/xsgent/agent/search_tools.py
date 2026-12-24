@@ -20,13 +20,13 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from xsgent.agent.result_tools import spill_output
 from xsgent.agent.tools import (
     MAX_LINE_CHARS,
     Tool,
     ToolContext,
     ToolError,
     ToolRegistry,
-    truncate_output,
 )
 
 # Python 回退实现里不进入的目录
@@ -106,14 +106,14 @@ def _relative_arg(path: Path, context: ToolContext) -> str | None:
     return context.display_path(path).as_posix()
 
 
-def _limit_lines(lines: list[str], head_limit: int) -> str:
+def _limit_lines(lines: list[str], head_limit: int, context: ToolContext) -> str:
     if len(lines) > head_limit:
         omitted = len(lines) - head_limit
         lines = [
             *lines[:head_limit],
             f"...[还有 {omitted} 行结果未显示；缩小范围或调大 head_limit]",
         ]
-    return truncate_output("\n".join(lines))
+    return spill_output("\n".join(lines), context)
 
 
 async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
@@ -266,7 +266,7 @@ async def _grep(args: GrepArgs, context: ToolContext) -> str:
         lines = await asyncio.to_thread(_grep_python, args, target, context)
     if not lines:
         return "没有匹配。"
-    return _limit_lines(lines, args.head_limit)
+    return _limit_lines(lines, args.head_limit, context)
 
 
 def _glob_python(pattern: str, base: Path, context: ToolContext) -> list[Path]:
@@ -352,7 +352,7 @@ async def _list_dir(args: ListDirArgs, context: ToolContext) -> str:
     entries = await asyncio.to_thread(_list_dir_python, base, args, context)
     if not entries:
         return "（空目录）"
-    return _limit_lines(entries, args.head_limit)
+    return _limit_lines(entries, args.head_limit, context)
 
 
 def register_search_tools(registry: ToolRegistry) -> None:

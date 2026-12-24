@@ -291,14 +291,16 @@ def resolve_effective_effort(
 def compaction_reasoning_effort(
     settings: Settings, model: str | None = None, current_effort: str | None = None
 ) -> str | None:
-    """为摘要压缩挑一个更轻快的思考强度；只在模型明确支持 ``low`` 时降级，避免 400。"""
+    """为摘要压缩挑一个更轻快的思考强度；按 off→none→minimal→low 优先降级，仅选模型支持的档位。"""
     limits = model_limits(settings, model)
     if limits is None or not limits.reasoning_levels:
         return current_effort
-    if current_effort in ("off", "minimal", "low"):
-        return current_effort
-    if "low" in limits.reasoning_levels:
-        return "low"
+    levels = set(limits.reasoning_levels)
+    for candidate in ("off", "none", "minimal", "low"):
+        if current_effort == candidate:
+            return current_effort
+        if candidate in levels:
+            return candidate
     return current_effort
 
 

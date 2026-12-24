@@ -334,6 +334,18 @@ async def test_read_file_output_is_truncated(tmp_path: Path, monkeypatch: Any) -
     assert "已截断" in result
 
 
+async def test_read_file_paginates_by_token_budget_for_cjk_lines(tmp_path: Path) -> None:
+    """中文宽表未超字符上限但超出估算 token 上限时，read_file 也会自动分页。"""
+    lines = [f"第{i}行|" + "通道配置说明表格内容" * 10 for i in range(1, 150)]
+    (tmp_path / "wide.md").write_text("\n".join(lines), encoding="utf-8")
+    registry = _registry(tmp_path)
+
+    result = await registry.execute("read_file", json.dumps({"path": "wide.md", "limit": 150}))
+
+    assert "继续读取请传 offset=" in result
+    assert len(result) < tools.READ_OUTPUT_CHARS
+
+
 async def test_write_file_read_only_returns_sandbox_marker(tmp_path: Path) -> None:
     """read-only 下文件工具写入被拒，并带上统一标记和升权提示。"""
     registry = _registry(tmp_path)

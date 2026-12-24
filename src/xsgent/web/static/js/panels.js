@@ -2,7 +2,7 @@
 // 这几个面板各只有一个，内容跟随“当前对话面板”（最近操作过的那个）的会话与工作区。
 import { api, callHere, state } from "./api.js";
 import { itemNode } from "./chat.js";
-import { chooseFolder, confirmBox, modal, promptText } from "./dialogs.js";
+import { chooseFolder, confirmBox, modal, promptText, scheduleDialog } from "./dialogs.js";
 import { downloadPath } from "./download.js";
 import { isEditable } from "./hints.js";
 import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, relativeTime, store, toast } from "./util.js";
@@ -56,9 +56,108 @@ const archivedQuickBtn = h("button.side-quick-btn", {
   title: "查看或恢复已归档的会话",
   onclick: () => setArchived(!sessionView.archived),
 }, icon("archive"), h("span", {}, "已归档"));
+// ---- 定时任务（位于 Projects 上方） --------------------------------------------
+
+let scheduleRows = [];
+let schedulesOpen = store("schedules-open") ?? true;
+const scheduleCount = h("span.sched-count");
+const scheduleList = h("div.sched-list");
+const scheduleChevron = h("span.sched-chevron", {}, icon("chevron"));
+const scheduleAddBtn = iconButton("plus", "新建定时任务", (event) => {
+  event.stopPropagation();
+  scheduleDialog(null, { workspace: state.meta?.remote ? "" : state.meta?.root ?? "", sessionId: state.meta?.id ?? "" });
+}, "sched-add");
+const scheduleToggleHead = h("button.sched-head-btn", {
+  type: "button",
+  onclick: () => {
+    schedulesOpen = store("schedules-open", !schedulesOpen);
+    drawSchedules();
+  },
+}, scheduleChevron, icon("clock"), h("span.side-section-label", {}, "定时任务"), scheduleCount);
+const scheduleBox = h("div.side-schedule", {},
+  h("div.sched-head", {}, scheduleToggleHead, scheduleAddBtn),
+  scheduleList);
+
+function formatNextRun(ts) {
+  if (!ts) return "未排期";
+  const diff = Math.round(ts - Date.now() / 1000);
+  if (diff <= 0) return "即将执行";
+  if (diff < 60) return `${diff}秒后`;
+  if (diff < 3600) return `${Math.round(diff / 60)}分后`;
+  const dt = new Date(ts * 1000);
+  const now = new Date();
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  if (dt.toDateString() === now.toDateString()) return `${hh}:${mm}`;
+  return `${dt.getMonth() + 1}/${dt.getDate()} ${hh}:${mm}`;
+}
+
+export async function refreshSchedules() {
+  const rows = await api.call("schedules.list").catch(() => null);
+  if (rows) setSchedules(rows);
+}
+
+export function setSchedules(rows) {
+  scheduleRows = Array.isArray(rows) ? rows : [];
+  drawSchedules();
+}
+
+function drawSchedules() {
+  const enabledCount = scheduleRows.filter((row) => row.enabled).length;
+  scheduleCount.textContent = scheduleRows.length ? `${enabledCount}/${scheduleRows.length}` : "";
+  scheduleBox.classList.toggle("collapsed", !schedulesOpen);
+  scheduleList.hidden = !schedulesOpen;
+  if (!scheduleRows.length) {
+    scheduleList.replaceChildren(
+      h("button.sched-empty", {
+        type: "button",
+        onclick: () => scheduleDialog(null, { workspace: state.meta?.remote ? "" : state.meta?.root ?? "", sessionId: state.meta?.id ?? "" }),
+      }, "暂无定时任务，点击新建"));
+    return;
+  }
+  scheduleList.replaceChildren(...scheduleRows.map((row) => {
+    const statusClass = row.lastStatus === "running" ? "running"
+      : !row.enabled ? "paused"
+      : row.lastStatus === "failed" ? "failed"
+      : row.lastStatus === "ok" ? "ok" : "idle";
+    const statusTitle = row.lastStatus === "running" ? "运行中"
+      : !row.enabled ? "已停用"
+      : row.lastStatus === "failed" ? `上次失败：${row.lastError || ""}`
+      : row.lastStatus === "ok" ? "上次成功" : "等待触发";
+    const toggleBtn = h("button.sched-pill", {
+      type: "button",
+      title: row.enabled ? "点击停用" : "点击启用",
+      onclick: (event) => {
+        event.stopPropagation();
+        attempt(api.call("schedules.toggle", { id: row.id, enabled: !row.enabled }));
+      },
+    }, row.enabled ? "开" : "关");
+    const runBtn = iconButton("play", "立即执行一次", (event) => {
+      event.stopPropagation();
+      attempt(api.call("schedules.run", { id: row.id }));
+    }, "sched-run");
+    const metaParts = [row.summary];
+    if (row.enabled && row.nextRunAt) metaParts.push(formatNextRun(row.nextRunAt));
+    else if (!row.enabled) metaParts.push("已停用");
+    return h("div.sched-row" + (!row.enabled ? ".disabled" : ""), {},
+      h("button.sched-main", {
+        type: "button",
+        title: `${row.name}\n${row.summary}\n${row.prompt.slice(0, 120)}${row.lastError ? `\n错误：${row.lastError}` : ""}`,
+        onclick: () => scheduleDialog(row, { workspace: state.meta?.remote ? "" : state.meta?.root ?? "", sessionId: state.meta?.id ?? "" }),
+      },
+      h("span.sched-dot." + statusClass, { title: statusTitle }),
+      h("span.sched-text", {},
+        h("span.sched-name", {}, row.name),
+        h("span.dim.sched-meta", {}, metaParts.join(" · ")))),
+      h("span.sched-actions", {}, runBtn, toggleBtn));
+  }));
+}
+drawSchedules();
+
 sessionsPanel.append(
   h("div.side-top", {}, newSessionBtn, h("div.side-quick", {}, newDirBtn, archivedQuickBtn)),
   h("div.search", {}, sessionFilter),
+  scheduleBox,
   h("div.side-section-head", {}, h("span", { className: "side-section-label" }, "Projects"), viewMenu),
   sessionList);
 

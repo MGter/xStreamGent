@@ -1696,3 +1696,116 @@ async def test_parallel_nudge_triggers_once_for_todos_and_ssh(tmp_path: Path) ->
     assert "[并行提示]" not in llm_ssh.requests[1]["messages"][-1]["content"]
     assert "[并行提示]" in llm_ssh.requests[2]["messages"][-1]["content"]
     assert "sys-triage" in llm_ssh.requests[2]["messages"][-1]["content"]
+
+
+async def test_subagent_inspect_scope_allows_readonly_shell_and_locks_sandbox(
+    tmp_path: Path,
+) -> None:
+    """inspect 专家保留 run_command（强制只读沙箱），隐藏写工具与 ssh_exec。"""
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+    from xsgent.agent.permissions import SandboxMode
+
+    spec = ExpertSpec(
+        name="explorer",
+        title="调研员",
+        description="只读调研",
+        tools="inspect",
+    )
+    features = AgentFeatures(experts={"explorer": spec})
+    call = ToolCall(
+        id="i1",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps({"description": "查归档", "prompt": "只读统计", "role": "explorer"}),
+    )
+    llm = ScriptedLLM([_tool_turn(call), _final("完成"), _final("父完成")])
+    session = SessionStore().create(tmp_path)
+    agent = _agent(tmp_path, session, llm, features=features)
+    assert await agent.run(session, "调研") == "父完成"
+    child_tools = {tool["function"]["name"] for tool in llm.requests[1]["tools"]}
+    assert {"read_file", "run_command", "grep", "list_dir"} <= child_tools
+    assert not ({"write_file", "edit_file", "multi_edit", "ssh_exec"} & child_tools)
+    child_session = next(iter(session.subagent_sessions.values()))
+    assert child_session.permission.sandbox is SandboxMode.READ_ONLY
+    assert "# Experts" in llm.requests[0]["messages"][0]["content"]
+    assert "read-only + sandboxed shell" in llm.requests[0]["messages"][0]["content"]
+
+
+async def test_subagent_global_defaults_and_expert_timeout(tmp_path: Path) -> None:
+    """全局 subagent_model / subagent_reasoning_effort 默认生效，优先级低于显式参数和专家。"""
+    from xsgent.agent.experts import AgentFeatures, ExpertSpec
+
+    seen_calls: list[tuple[str, str | None]] = []
+
+    def effort_factory(model: str, effort: str | None) -> LLM:
+        seen_calls.append((model, effort))
+        return _llm(ScriptedLLM([_final("子回答")]))
+
+    spec_fast = ExpertSpec(
+        name="fast",
+        title="快",
+        description="快查",
+        model="expert-model",
+        reasoning_effort="medium",
+        timeout_seconds=1,
+    )
+    features = AgentFeatures(experts={"fast": spec_fast})
+    c1 = ToolCall(
+        id="g1",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps({"description": "默认子代理", "prompt": "干活"}),
+    )
+    c2 = ToolCall(
+        id="g2",
+        name=SUBAGENT_TOOL_NAME,
+        arguments=json.dumps({"description": "专家子代理", "prompt": "快查", "role": "fast"}),
+    )
+    llm = ScriptedLLM([_tool_turn(c1), _tool_turn(c2), _final("总结")])
+    session = SessionStore().create(tmp_path)
+    agent = Agent(
+        llm=_llm(llm),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(session, []),
+        model="parent-model",
+        reasoning_effort="xhigh",
+        subagent_model="default-sub-model",
+        subagent_reasoning_effort="low",
+        llm_effort_factory=effort_factory,
+        features=features,
+    )
+    try:
+        assert await agent.run(session, "派发") == "总结"
+    finally:
+        await agent.aclose()
+    assert seen_calls == [
+        ("default-sub-model", "low"),
+        ("expert-model", "medium"),
+    ]
+
+
+def test_subagent_settings_persistence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """config 与 tui-settings.json 持久化子代理模型、强度、超时等字段。"""
+    from pydantic import SecretStr
+
+    from xsgent.config import Settings
+    from xsgent.tui.preferences import load_tui_settings, save_settings
+
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
+    base = Settings(api_key=SecretStr("k"), base_url="http://127.0.0.1:1/v1", model="main-m")
+    updated = base.model_copy(
+        update={
+            "subagent_model": "sub-m",
+            "subagent_reasoning_effort": "low",
+            "subagent_timeout_seconds": 600,
+            "max_subagent_depth": 2,
+            "max_active_subagents": 6,
+            "subagent_inherit_mcp": True,
+        }
+    )
+    save_settings(base, updated)
+    loaded = load_tui_settings(base)
+    assert loaded.subagent_model == "sub-m"
+    assert loaded.subagent_reasoning_effort == "low"
+    assert loaded.subagent_timeout_seconds == 600
+    assert loaded.max_subagent_depth == 2
+    assert loaded.max_active_subagents == 6
+    assert loaded.subagent_inherit_mcp is True

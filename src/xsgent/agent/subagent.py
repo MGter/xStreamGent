@@ -59,8 +59,10 @@ SUBAGENT_SYSTEM_NOTE = """
   serial single-step tasks. Reassess after discovery and integrate prerequisites first.
 - Choose `role` from `# Experts` below; Omit role if no expert fits. Keep prompts
   self-contained with context, boundaries, commands/checks and expected evidence. Match
-  `reasoning_effort` to difficulty and pass `mcp_servers` only when needed. Review diffs
-  and run integrated checks before returning one verified summary.
+  `reasoning_effort` to difficulty, avoid overly short `timeout_seconds` (omit to use
+  the configured default or pass >=300s for non-trivial work), and pass `mcp_servers`
+  only when needed. Review diffs and run integrated checks before returning one verified
+  summary.
 """
 # description 的最大长度（参数校验）
 MAX_SUBAGENT_DESCRIPTION_CHARS = 200
@@ -106,7 +108,10 @@ class SubagentArgs(TaskSpec):
         default=None,
         ge=1,
         le=MAX_SUBAGENT_TIMEOUT_SECONDS,
-        description=("可选：本次子代理的超时上限（秒，受全局配置上限约束）；省略时使用默认超时。"),
+        description=(
+            "可选：本次子代理的超时上限（秒，受全局配置上限约束）；"
+            "建议省略以沿用默认超时，非极简任务不要设为 <300s，避免模型思考未完即被取消。"
+        ),
     )
     mcp_servers: list[str] | None = Field(
         default=None,

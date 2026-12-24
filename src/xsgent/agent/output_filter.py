@@ -34,10 +34,10 @@ from dataclasses import dataclass
 COMPACT_THRESHOLD_CHARS = 4000
 COMPACT_THRESHOLD_LINES = 120
 # 只读源码/diff 查看命令（sed/grep/git diff 等）的放宽阈值：预算内原样保留，超限走 head-tail
-INSPECT_THRESHOLD_CHARS = 12_000
-INSPECT_THRESHOLD_LINES = 300
+INSPECT_THRESHOLD_CHARS = 8_000
+INSPECT_THRESHOLD_LINES = 200
 # 精简后交给模型的文本预算（字符）
-DEFAULT_BUDGET_CHARS = 12_000
+DEFAULT_BUDGET_CHARS = 8_000
 # 单个规则包的耗时预算（秒），超时熔断回退开头 + 结尾
 DEFAULT_TIME_BUDGET = 0.2
 # 摘要里单行最多保留的字符数
@@ -144,11 +144,17 @@ _RE_ISO_TS = re.compile(
 )
 _RE_TIME = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b")
 _RE_DATE = re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b")
+_RE_SPACE_MS_TS = re.compile(r"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \d{3}\b")
+_RE_LOG_SEQ = re.compile(r"^\s*\[\d+\]\s+")
+_RE_THREAD_ID = re.compile(r"\bT:\d+\b")
 _RE_UUID = re.compile(
-    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+    r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"(?![0-9a-fA-F])"
 )
 _RE_HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
-_RE_LONG_HEX = re.compile(r"\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}\b")
+_RE_LONG_HEX = re.compile(
+    r"(?<![0-9a-fA-F])(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{8,}(?![0-9a-fA-F])"
+)
 _RE_NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?")
 _RE_SPACES = re.compile(r"\s+")
 _RE_IMPORTANT = re.compile(
@@ -159,10 +165,13 @@ _RE_WARN = re.compile(r"(?i)\b(warn|warning)\b")
 
 
 def normalize_template(line: str) -> str:
-    """把一行日志归一化成模板：时间戳/UUID/地址/十六进制/数字替换为占位符。"""
+    """把一行日志归一化成模板：时间戳/序号/线程/UUID/地址/十六进制/数字替换为占位符。"""
+    line = _RE_LOG_SEQ.sub("", line)
     line = _RE_ISO_TS.sub("<TS>", line)
+    line = _RE_SPACE_MS_TS.sub("<TS>", line)
     line = _RE_DATE.sub("<DATE>", line)
     line = _RE_TIME.sub("<TIME>", line)
+    line = _RE_THREAD_ID.sub("T:<N>", line)
     line = _RE_UUID.sub("<UUID>", line)
     line = _RE_HEX.sub("<HEX>", line)
     line = _RE_LONG_HEX.sub("<HEX>", line)
@@ -303,6 +312,30 @@ _INSPECT_COMMANDS = frozenset(
 _GIT_INSPECT_SUBCOMMANDS = frozenset(
     {"diff", "show", "log", "status", "blame", "grep", "ls-files", "rev-parse", "branch", "tag"}
 )
+# 结构化/表格状态命令（仅用于 detect_pack 避免误走日志折叠；不影响只读并发判定）
+_STRUCTURED_COMMANDS = frozenset(
+    {
+        "ps",
+        "top",
+        "htop",
+        "df",
+        "du",
+        "free",
+        "lsblk",
+        "lscpu",
+        "ip",
+        "ss",
+        "netstat",
+        "systemctl",
+        "uname",
+        "id",
+        "env",
+        "printenv",
+    }
+)
+_RE_STRUCTURED_START = re.compile(r"^\s*(?:[\[{]|dict_keys\(|dict_values\(|UID\s+PID|PID\s+)")
+_RE_JSON_LINE = re.compile(r'^\s*(?:"[^"]+"\s*:|[\[{}\]],?\s*$)')
+_RE_LS_LINE = re.compile(r"^(?:total \d+|[dlcbps-][rwxstST-]{9}[.+@]?\s+\d+\s+)")
 _GIT_OPTS_WITH_ARG = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
 _ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _WRAPPER_FLAGS_WITH_ARG: dict[str, frozenset[str]] = {
@@ -620,18 +653,60 @@ _RE_SIG_TEST = re.compile(
 _RE_SIG_MEDIA = re.compile(
     r"(^\s*(?:Input|Output) #\d+|^\s*Stream #\d+:\d+|^\s*Duration: |frame=\s*\d+ +fps=|"
     r"non-existing PPS|decode_slice_header|no frame!|^\[(?:h264|hevc|aac|rtsp|mpegts|flv|"
-    r"libx264|mp4|mov,mp4[^\]]*) @ 0x|\bmax delay reached\b|\bRTP: )"
+    r"libx264|mp4|mov,mp4[^\]]*) @ 0x|\bmax delay reached\b|\bRTP: |"
+    r"^\s*(?:\[\d+\]\s+)?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[ .]\d{3}:?\s+"
+    r"(?:DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\b|"
+    r"\[Antares Engine\]|plugin\[[^\]]+\]|PassbyTaskEncoder|decoder_cpu|mpegts_mux|"
+    r"ff_demuxer|FFmpegDecoder|FfmpegEncoder|FieldCombiner|shm_recv|shm_send|"
+    r"\[m\] \[(?:info|warn|error|debug)\]|C2B (?:http|status)\(|B2C B2C_TASK=|"
+    r"\bdma drop=|task run status update:|/c804/alarm)"
 )
+
+
+def _is_structured_command(command: str | None) -> bool:
+    """整条命令是否仅输出结构化/表格状态（不应按日志模板折叠）。"""
+    if not command or not command.strip():
+        return False
+    saw_structured = False
+    for seg in _split_shell_segments(command):
+        if _segment_pack(seg) is not None:
+            return False
+        exe, args = _unwrap_command(_tokenize_head(seg))
+        if not exe or exe in _NEUTRAL_COMMANDS:
+            continue
+        if exe in _STRUCTURED_COMMANDS or exe in _INSPECT_COMMANDS:
+            saw_structured = True
+            continue
+        if exe == "git" and _git_subcommand(args) in _GIT_INSPECT_SUBCOMMANDS:
+            saw_structured = True
+            continue
+        return False
+    return saw_structured
+
+
+def _looks_structured_output(text: str) -> bool:
+    """轻量识别 JSON / dict / ls -l 等结构化输出，避免 generic-log-fold 破坏字段关系。"""
+    sample = [line for line in text.splitlines() if line.strip()][:80]
+    if len(sample) < 4:
+        return False
+    if _RE_STRUCTURED_START.search(sample[0]):
+        json_hits = sum(1 for line in sample if _RE_JSON_LINE.search(line))
+        if json_hits >= max(3, int(len(sample) * 0.5)) or sample[0].lstrip().startswith(
+            ("UID ", "PID ", "dict_keys(", "dict_values(")
+        ):
+            return True
+    ls_hits = sum(1 for line in sample if _RE_LS_LINE.search(line))
+    return ls_hits >= max(4, int(len(sample) * 0.6))
 
 
 def detect_pack(command: str | None, text: str) -> str:
     """按命令与内容特征选择规则包。
 
-    只读源码/diff 查看命令直接走 ``head-tail``（保留原文结构，不按日志模板折叠也不误判测试日志）；
-    其余命令按执行程序名与内容特征选规则包，没有明显特征时用 ``generic-log-fold``。
+    只读源码/diff 查看命令默认走 ``head-tail``（保留原文结构，不误判测试日志）；
+    但若内容明确命中媒体 / 2050 日志签名（>=3 行），依然交给 ``media-log`` 做语义合并。
+    未命中 compile/test/media 时，结构化/表格状态输出同样走 ``head-tail``，
+    避免 ``generic-log-fold`` 误折 JSON、ps、ls 等内容。
     """
-    if _is_inspect_command(command):
-        return PACK_HEAD_TAIL
     scores = {PACK_COMPILE: 0, PACK_TEST: 0, PACK_MEDIA: 0}
     if command:
         for seg in _split_shell_segments(command):
@@ -639,16 +714,22 @@ def detect_pack(command: str | None, text: str) -> str:
             if hit is not None:
                 scores[hit] += 20
                 break
+    inspect_only = _is_inspect_command(command)
     for line in text.splitlines():
-        if _RE_SIG_TEST.search(line):
-            scores[PACK_TEST] += 1
         if _RE_SIG_MEDIA.search(line):
             scores[PACK_MEDIA] += 1
-        if _RE_SIG_COMPILE.search(line):
-            scores[PACK_COMPILE] += 1
+        if not inspect_only:
+            if _RE_SIG_TEST.search(line):
+                scores[PACK_TEST] += 1
+            if _RE_SIG_COMPILE.search(line):
+                scores[PACK_COMPILE] += 1
+    if inspect_only:
+        return PACK_MEDIA if scores[PACK_MEDIA] >= 3 else PACK_HEAD_TAIL
     best = max(scores, key=lambda name: scores[name])
     if scores[best] >= 3:
         return best
+    if _is_structured_command(command) or _looks_structured_output(text):
+        return PACK_HEAD_TAIL
     return PACK_GENERIC
 
 
@@ -1089,7 +1170,20 @@ _RE_TOPOLOGY = re.compile(
 _RE_MEDIA_PROGRESS = re.compile(
     r"^\s*(?:frame=\s*\d+.*\bfps=|size=\s*\S+\s+time=|\[\w+ @ 0x[0-9a-f]+\]\s*frame=)"
 )
-_RE_JSON_START = re.compile(r"[\[{]")
+_RE_PROG_FRAME = re.compile(r"\bframe=\s*(\d+)")
+_RE_PROG_FPS = re.compile(r"\bfps=\s*(\d+(?:\.\d+)?)")
+_RE_PROG_TIME = re.compile(r"\btime=\s*([0-9:.]+)")
+_RE_MEDIA_CPP_LOC = re.compile(r"(?:\.\./)+[^\s,]+:\d+,?")
+_RE_MEDIA_LOW_LEVEL = re.compile(r"\b(?:DEBUG|INFO)\b")
+_RE_MEDIA_PAIR_TAIL = re.compile(r"\s*(?:\.\.\.|successfully!?)\s*$", re.IGNORECASE)
+_RE_HTTP_BAD_STATUS = re.compile(r"<==:\s*(?:GET|POST|PUT|DELETE|PATCH)\s+(?:[45]\d\d)\b")
+_RE_JSON_BAD_CODE = re.compile(r'"code"\s*:\s*(?!0(?:\D|$))(-?\d+)')
+_RE_JSON_BAD_STATUS = re.compile(r'"status"\s*:\s*"[^"]*(?:ERROR|FAIL)[^"]*"', re.IGNORECASE)
+_RE_JSON_START = re.compile(r'\{\s*"|\[\s*(?:\{|"|-?\d|true|false|null|\])')
+_RE_JSON_KV_FALLBACK = re.compile(
+    r'"(action|code|message|msg|info|task_id|taskId|uuid|id|url|status|state)"\s*:\s*'
+    r'("(?:[^"\\]|\\.){0,60}"|-?\d+|true|false|null)'
+)
 _JSON_KEYS = (
     "id",
     "uuid",
@@ -1101,6 +1195,12 @@ _JSON_KEYS = (
     "deviceid",
     "device_id",
     "channel",
+    "action",
+    "method",
+    "uri",
+    "plugin",
+    "info",
+    "detail",
     "status",
     "state",
     "code",
@@ -1115,6 +1215,8 @@ _JSON_KEYS = (
     "name",
     "stream",
     "url",
+    "local_ip",
+    "port",
     "codec",
     "width",
     "height",
@@ -1123,10 +1225,11 @@ _JSON_KEYS = (
 )
 _MAX_JSON_LINE = 300
 _MAX_UUIDS = 20
+_MAX_ENTRY_UUIDS = 8
 
 
 def _compress_json_line(line: str) -> str:
-    """一行里嵌着大 JSON 时压成关键字段；解析失败就截断。"""
+    """一行里嵌着大 JSON 时压成关键字段；解析失败时提取关键字段或截断。"""
     if len(line) <= _MAX_JSON_LINE:
         return line
     match = _RE_JSON_START.search(line)
@@ -1136,9 +1239,21 @@ def _compress_json_line(line: str) -> str:
     end = max(line.rfind("}"), line.rfind("]"))
     if end <= start:
         return _clip(line, _MAX_JSON_LINE)
+    raw_json = line[start : end + 1]
     try:
-        data = json.loads(line[start : end + 1])
+        data = json.loads(raw_json)
     except ValueError:
+        seen_keys: set[str] = set()
+        picked: list[str] = []
+        for k, v in _RE_JSON_KV_FALLBACK.findall(raw_json):
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+            picked.append(f"{k}={v}")
+            if len(picked) >= 10:
+                break
+        if picked:
+            return f"{line[:start]}[JSON~ {{{', '.join(picked)}}}]"
         return _clip(line, _MAX_JSON_LINE)
     if isinstance(data, list):
         first = data[0] if data else None
@@ -1154,8 +1269,18 @@ def _compress_json_line(line: str) -> str:
 def _json_key_fields(data: dict[object, object]) -> str:
     picked: list[str] = []
     for key, value in data.items():
-        if str(key).lower() in _JSON_KEYS and not isinstance(value, (dict, list)):
+        lk = str(key).lower()
+        if lk in _JSON_KEYS and not isinstance(value, (dict, list)):
             picked.append(f"{key}={_clip(str(value), 80)}")
+        elif isinstance(value, list) and lk in {
+            "task_array",
+            "input_array",
+            "output_array",
+            "inputs",
+            "outputs",
+            "tasks",
+        }:
+            picked.append(f"{key}[{len(value)}]")
         if len(picked) >= 12:
             break
     rest = len(data) - len(picked)
@@ -1163,27 +1288,88 @@ def _json_key_fields(data: dict[object, object]) -> str:
     return f"{{{text}}}" + (f" (+{rest} 个字段)" if rest > 0 else "")
 
 
+def _media_template(line: str, *, important: bool) -> str:
+    """2050/媒体日志语义模板：归一化时间戳、序号、线程号、UUID 及 DEBUG/INFO 成对差异。"""
+    normalized = line
+    if not important:
+        # 2050 同一事件常紧挨着打 DEBUG(cpp:81 ... ) + INFO(cpp:99 ... successfully!)，合并为一条
+        normalized = _RE_MEDIA_CPP_LOC.sub("<LOC>", normalized)
+        normalized = _RE_MEDIA_LOW_LEVEL.sub("<LVL>", normalized)
+        normalized = _RE_MEDIA_PAIR_TAIL.sub("", normalized)
+    return normalize_template(normalized)
+
+
+def _extract_time_label(line: str) -> str | None:
+    m = _RE_TIME.search(line)
+    if m is None:
+        return None
+    return m.group(0)[:8]
+
+
 class _Entry:
-    """折叠后的一行：文本、模板、出现次数、是否重要。"""
+    """折叠后的一行：文本、模板、出现次数、首末时间窗与涉及任务 UUID。"""
 
-    __slots__ = ("count", "important", "template", "text")
+    __slots__ = ("count", "first_ts", "important", "last_ts", "template", "text", "uuids")
 
-    def __init__(self, text: str, template: str | None, *, important: bool = False) -> None:
+    def __init__(
+        self,
+        text: str,
+        template: str | None,
+        *,
+        important: bool = False,
+        ts: str | None = None,
+        uuids: list[str] | None = None,
+    ) -> None:
         self.text = text
         self.template = template
         self.important = important
         self.count = 1
+        self.first_ts = ts
+        self.last_ts = ts
+        self.uuids: dict[str, None] = {}
+        if uuids:
+            for u in uuids[:_MAX_ENTRY_UUIDS]:
+                self.uuids.setdefault(u.lower()[:8], None)
 
-    def render(self) -> str:
-        return _with_count(self.text, self.count)
+    def absorb(self, *, ts: str | None = None, uuids: list[str] | None = None) -> None:
+        self.count += 1
+        if ts is not None:
+            if self.first_ts is None:
+                self.first_ts = ts
+            self.last_ts = ts
+        if uuids and len(self.uuids) < _MAX_ENTRY_UUIDS:
+            for u in uuids:
+                if len(self.uuids) >= _MAX_ENTRY_UUIDS:
+                    break
+                self.uuids.setdefault(u.lower()[:8], None)
+
+    def render(self, *, rich: bool = False) -> str:
+        base = _with_count(self.text, self.count)
+        if not rich or self.count <= 1:
+            return base
+        notes: list[str] = []
+        if self.first_ts and self.last_ts and self.first_ts != self.last_ts:
+            notes.append(f"{self.first_ts}→{self.last_ts}")
+        if len(self.uuids) > 1:
+            sample = ", ".join(list(self.uuids)[:4])
+            suffix = "…" if len(self.uuids) > 4 else ""
+            notes.append(f"任务 {len(self.uuids)} 个: {sample}{suffix}")
+        return f"{base} [{' | '.join(notes)}]" if notes else base
 
 
 def _pack_media(lines: list[str], deadline: _Deadline) -> list[str]:
     entries: list[_Entry] = []
     index_of: dict[str, _Entry] = {}
+    topo_of: dict[str, _Entry] = {}
     topology = 0
     progress = 0
     last_progress = ""
+    first_frame: int | None = None
+    last_frame: int | None = None
+    first_ptime: str | None = None
+    last_ptime: str | None = None
+    min_fps: float | None = None
+    max_fps: float | None = None
     uuids: dict[str, None] = {}
     level_counts = Counter[str]()
     for raw in lines:
@@ -1194,38 +1380,85 @@ def _pack_media(lines: list[str], deadline: _Deadline) -> list[str]:
         if _RE_MEDIA_PROGRESS.match(line):
             progress += 1
             last_progress = line.strip()
+            fm = _RE_PROG_FRAME.search(line)
+            if fm:
+                fv = int(fm.group(1))
+                first_frame = fv if first_frame is None else first_frame
+                last_frame = fv
+            fps_m = _RE_PROG_FPS.search(line)
+            if fps_m:
+                fps_v = float(fps_m.group(1))
+                min_fps = fps_v if min_fps is None else min(min_fps, fps_v)
+                max_fps = fps_v if max_fps is None else max(max_fps, fps_v)
+            tm = _RE_PROG_TIME.search(line)
+            if tm:
+                first_ptime = tm.group(1) if first_ptime is None else first_ptime
+                last_ptime = tm.group(1)
             continue
+        ts = _extract_time_label(line)
+        line_uuids = _RE_UUID.findall(line)
         if _RE_TOPOLOGY.match(line):
             topology += 1
-            entries.append(_Entry(_clip(line), None, important=True))
+            tkey = normalize_template(line)
+            existing_topo = topo_of.get(tkey)
+            if existing_topo is not None:
+                existing_topo.absorb(ts=ts, uuids=line_uuids)
+                continue
+            topo_entry = _Entry(_clip(line), tkey, important=True, ts=ts, uuids=line_uuids)
+            topo_of[tkey] = topo_entry
+            entries.append(topo_entry)
             continue
-        important = bool(_RE_IMPORTANT.search(line))
+        compressed = _compress_json_line(line)
+        http_bad = bool(_RE_HTTP_BAD_STATUS.search(line))
+        json_bad = bool(_RE_JSON_BAD_CODE.search(line)) and "POST /c804/alarm" not in line
+        nested_bad = bool(_RE_JSON_BAD_STATUS.search(line))
+        if nested_bad and "RUN_ERROR" not in compressed and "ERROR" not in compressed.upper():
+            bad_m = _RE_JSON_BAD_STATUS.search(line)
+            if bad_m is not None:
+                compressed = f"{compressed} [!{bad_m.group(0)}]"
+        important = bool(_RE_IMPORTANT.search(line)) or http_bad or json_bad or nested_bad
         warn = not important and bool(_RE_WARN.search(line))
         if important or warn:
             level_counts["error" if important else "warn"] += 1
-            for uuid in _RE_UUID.findall(line):
+            for uuid in line_uuids:
                 if len(uuids) < _MAX_UUIDS * 5:
                     uuids.setdefault(uuid.lower(), None)
-        template = normalize_template(line)
+        template = _media_template(compressed, important=important or warn)
         existing = index_of.get(template)
         if existing is not None:
-            existing.count += 1
+            # 同一语义模板先遇到 DEBUG 后遇到 INFO 时，保留信息更完整的 INFO 文案
+            if (
+                not existing.important
+                and " DEBUG " in existing.text
+                and " INFO " in compressed
+            ):
+                existing.text = _clip(compressed)
+            existing.absorb(ts=ts, uuids=line_uuids)
             continue
-        entry = _Entry(_clip(_compress_json_line(line)), template, important=important or warn)
+        entry = _Entry(
+            _clip(compressed),
+            template,
+            important=important or warn,
+            ts=ts,
+            uuids=line_uuids,
+        )
         index_of[template] = entry
         entries.append(entry)
 
     total_templates = len(index_of)
     out = [
-        f"[media-log 摘要] 流拓扑 {topology} 行；ERROR {level_counts['error']} 行、"
-        f"WARN {level_counts['warn']} 行；不同模板 {total_templates} 类；进度行 {progress} 行已折叠"
+        f"[media-log 摘要] 流拓扑 {topology} 行（去重 {len(topo_of)} 类）；"
+        f"ERROR {level_counts['error']} 行、WARN {level_counts['warn']} 行；"
+        f"不同模板 {total_templates} 类；进度行 {progress} 行已折叠"
     ]
     normal = [entry for entry in entries if not entry.important]
     keep_normal = {
         id(entry) for entry in (normal if len(normal) <= 60 else normal[:30] + normal[-30:])
     }
     dropped = len(normal) - len(keep_normal)
-    out.extend(entry.render() for entry in entries if entry.important or id(entry) in keep_normal)
+    out.extend(
+        entry.render(rich=True) for entry in entries if entry.important or id(entry) in keep_normal
+    )
     if dropped:
         # 没列出的普通模板里，挑出现次数最多的几类（高频刷屏）给出计数
         hidden = [entry for entry in normal if id(entry) not in keep_normal]
@@ -1239,7 +1472,16 @@ def _pack_media(lines: list[str], deadline: _Deadline) -> list[str]:
             "受影响任务 UUID：" + ", ".join(shown) + (f" 等 {len(uuids)} 个" if more else "")
         )
     if last_progress:
-        out.append(f"[进度行 {progress} 行已折叠；最后一行：{_clip(last_progress)}]")
+        span_parts: list[str] = []
+        if first_frame is not None and last_frame is not None and first_frame != last_frame:
+            span_parts.append(f"帧 {first_frame}→{last_frame}")
+        if first_ptime and last_ptime and first_ptime != last_ptime:
+            span_parts.append(f"time {first_ptime}→{last_ptime}")
+        if min_fps is not None and max_fps is not None:
+            fps_text = f"{min_fps:g}" if min_fps == max_fps else f"{min_fps:g}..{max_fps:g}"
+            span_parts.append(f"fps {fps_text}")
+        span = f"（{'，'.join(span_parts)}）" if span_parts else ""
+        out.append(f"[进度行 {progress} 行已折叠{span}；最后一行：{_clip(last_progress)}]")
     return out
 
 
@@ -1277,26 +1519,28 @@ def _pack_generic(lines: list[str], deadline: _Deadline) -> list[str]:
             entries.append(_Entry(_clip(line), None))  # 异常行
             prev_template = None
             continue
-        template = normalize_template(line)
+        compressed = _compress_json_line(line)
+        ts = _extract_time_label(line)
+        template = normalize_template(compressed)
         if template == prev_template and entries:
-            entries[-1].count += 1
+            entries[-1].absorb(ts=ts)
             continue
         seen[template] += 1
         important = bool(_RE_IMPORTANT.search(line))
         cap = _MAX_REPEAT_IMPORTANT if important else _MAX_REPEAT_NORMAL
         if seen[template] > cap:
             suppressed[template] += 1
-            suppressed_example.setdefault(template, line)
+            suppressed_example.setdefault(template, compressed)
             prev_template = None
             continue
-        entries.append(_Entry(_clip(line), template))
+        entries.append(_Entry(_clip(compressed), template, ts=ts))
         prev_template = template
 
     out = [
         f"[generic-log-fold 摘要] 不同模板 {len(seen)} 类；连续重复已合并为 (×N)，"
         "同一模板多次出现只保留前几次"
     ]
-    out.extend(entry.render() for entry in entries)
+    out.extend(entry.render(rich=True) for entry in entries)
     if suppressed:
         out.append("== 折叠统计（后续重复出现已省略）==")
         for template, count in suppressed.most_common(15):
@@ -1336,18 +1580,25 @@ def compact_output(
     original_chars = len(text)
     lines = redacted.splitlines()
     original_lines = len(lines)
-    eff_chars = threshold_chars
-    eff_lines = threshold_lines
-    if pack is None and _is_inspect_command(command):
-        eff_chars = max(threshold_chars, min(budget, INSPECT_THRESHOLD_CHARS))
-        eff_lines = max(threshold_lines, INSPECT_THRESHOLD_LINES)
-    if len(redacted) <= eff_chars and original_lines <= eff_lines:
+    if len(redacted) <= threshold_chars and original_lines <= threshold_lines:
         return FilterResult(redacted, None, original_chars, original_lines)
 
     reason: str | None = None
     try:
         name = pack if pack is not None else detect_pack(command, redacted)
         if name == PACK_HEAD_TAIL:
+            eff_chars = (
+                max(threshold_chars, min(budget, INSPECT_THRESHOLD_CHARS))
+                if pack is None and _is_inspect_command(command)
+                else threshold_chars
+            )
+            eff_lines = (
+                max(threshold_lines, INSPECT_THRESHOLD_LINES)
+                if pack is None and _is_inspect_command(command)
+                else threshold_lines
+            )
+            if len(redacted) <= eff_chars and original_lines <= eff_lines:
+                return FilterResult(redacted, None, original_chars, original_lines)
             if len(redacted) <= budget:
                 return FilterResult(redacted, None, original_chars, original_lines)
             truncated, omitted = head_tail(redacted, budget)

@@ -169,6 +169,10 @@ class SwarmRuntime:
             registry = self.registry
             if spec is not None and spec.tools == "read_only":
                 registry = registry.fork(include=lambda tool: tool.read_only)
+            elif spec is not None and spec.tools == "inspect":
+                registry = registry.fork(
+                    include=lambda tool: tool.read_only or tool.name == "run_command"
+                )
             worktree = None
             if mode == "worktree" and self.registry.remote is not None:
                 mode = "none"  # 远程工作区暂不支持 worktree，降级为共享工作区

@@ -37,6 +37,13 @@ MIN_CALIBRATION_RATIO = 1.0
 MAX_CALIBRATION_RATIO = 2.5
 # 压缩后保留的最近对话量最多占预算的 1/4，保证压缩后还有足够空间继续工作
 MAX_KEEP_TOKENS_RATIO = 0.25
+# 大窗口阶段边界 / 非边界提前整理工具输出的最小下限与窗口占比
+EARLY_COMPACT_BOUNDARY_MIN_TOKENS = 96_000
+EARLY_COMPACT_BOUNDARY_RATIO = 0.35
+EARLY_COMPACT_NON_BOUNDARY_MIN_TOKENS = 160_000
+EARLY_COMPACT_NON_BOUNDARY_RATIO = 0.50
+# 自动提前整理时，若可压前缀占比低于该比例，跳过本次压缩避免白费 KV cache
+MIN_EARLY_COMPACT_PREFIX_RATIO = 0.25
 
 # 喂给摘要模型的每条消息最多保留多少字符，避免摘要请求本身超限
 SUMMARY_TEXT_CHARS = 4000
@@ -255,8 +262,16 @@ def needs_auto_compaction(
         total = estimate_messages_tokens([system_message, *session.messages])
     if total >= auto_compact_threshold(max_context_tokens):
         return True
-    # 大窗口里工具原文可能长期堆积。阶段结束后提前整理，保留近期原文的余量。
-    if total < 96_000 or session.messages[-1]["role"] != "tool":
+    # 大窗口里工具原文可能长期堆积：按窗口比例放大阈值并保留 96K/160K 下限，
+    # 避免在 1M 窗口刚到 18%–26% 时就打断高命中 KV cache。
+    boundary_budget = max(
+        EARLY_COMPACT_BOUNDARY_MIN_TOKENS, int(max_context_tokens * EARLY_COMPACT_BOUNDARY_RATIO)
+    )
+    non_boundary_budget = max(
+        EARLY_COMPACT_NON_BOUNDARY_MIN_TOKENS,
+        int(max_context_tokens * EARLY_COMPACT_NON_BOUNDARY_RATIO),
+    )
+    if total < boundary_budget or session.messages[-1]["role"] != "tool":
         return False
     calls = next(
         (
@@ -271,7 +286,7 @@ def needs_auto_compaction(
         in {"todo_write", "data_analyze", "task_complete", "task_review", "swarm_wait", "subagent"}
         for c in calls or []
     )
-    budget = 96_000 if boundary else 160_000
+    budget = boundary_budget if boundary else non_boundary_budget
     if total < budget:
         return False
     outputs: list[ChatCompletionMessageParam] = [m for m in session.messages if m["role"] == "tool"]
@@ -288,9 +303,12 @@ async def compact_session(
     trigger: str = "manual",
     instruction: str | None = None,
     force: bool = False,
+    skip_low_yield: bool = False,
 ) -> CompactionResult | None:
     """压缩会话上下文；没有可压缩的新消息时返回 None。
 
+    ``skip_low_yield`` 为 True 时（用于未达 80% 主阈值的提前整理），若待压前缀占总消息
+    估算比例过低则跳过，避免打断高命中 KV cache 却只腾出很少空间。
     失败（模型报错、空摘要、检查点非法）抛 CompactionError，且不修改会话历史。
     """
     messages = session.messages
@@ -311,6 +329,20 @@ async def compact_session(
     # 只有上一条检查点、没有任何新对话：再压一次没有意义
     if len(prefix) == 1 and is_checkpoint_message(prefix[0]):
         return None
+    if skip_low_yield and trigger == "auto":
+        prefix_tokens = estimate_messages_tokens(prefix)
+        total_msg_tokens = prefix_tokens + estimate_messages_tokens(kept)
+        if (
+            total_msg_tokens > 0
+            and prefix_tokens / total_msg_tokens < MIN_EARLY_COMPACT_PREFIX_RATIO
+        ):
+            _log.info(
+                "跳过低收益提前压缩 session=%s prefix_est=%d total_est=%d",
+                session.id,
+                prefix_tokens,
+                total_msg_tokens,
+            )
+            return None
 
     # 摘要请求自身也要留在预算内：留出摘要输出与提示词的空间
     summary_reserve = min(4000, max(256, max_context_tokens // 5))

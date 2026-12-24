@@ -417,6 +417,35 @@ export async function settingsDialog() {
       h("p.dim", {}, "默认 3 条，可设 1-5 条；建议显示在输入框上方，点击填入或空输入时按 Tab 依次切换。")];
   };
 
+  const subagentTab = () => {
+    const subEffortSelect = h("select", { onchange: () => { data.subagentReasoningEffort = subEffortSelect.value; } },
+      ...(data.subagentEfforts ?? ["inherit", "off", "low", "medium", "high", "xhigh"]).map((value) =>
+        h("option", { value }, `${value} · ${EFFORT_LABELS[value] ?? value}`)));
+    subEffortSelect.value = data.subagentReasoningEffort ?? "inherit";
+    const numInput = (key, label, { min, max, fallback }) => {
+      const input = h("input", {
+        type: "number",
+        min: String(min),
+        max: String(max),
+        value: String(data[key] ?? fallback),
+        oninput: () => {
+          const v = Number(input.value);
+          if (Number.isFinite(v)) data[key] = Math.round(v);
+        },
+      });
+      return h("label", {}, h("span", {}, label), input);
+    };
+    return [
+      modelField("subagentModel", "子代理默认模型（留空继承父会话）", "留空 = 跟随父会话模型"),
+      h("label", {}, h("span", {}, "子代理默认思考强度"), subEffortSelect),
+      h("p.dim", {}, "优先级：工具显式参数 > 专家配置 > 此处默认值 > 父会话。建议日常委派设为 low/medium 以加快速度。"),
+      numInput("subagentTimeoutSeconds", "单次子代理默认超时（秒，1-3600）", { min: 1, max: 3600, fallback: 1200 }),
+      numInput("maxActiveSubagents", "同时活跃子代理上限（1-32）", { min: 1, max: 32, fallback: 4 }),
+      numInput("maxSubagentDepth", "最大嵌套深度（0-5，0=禁止委派）", { min: 0, max: 5, fallback: 1 }),
+      flag(data, "subagentInheritMcp", "子代理默认继承外部 MCP 工具（默认关闭以节省上下文；也可按专家或调用单独指定）"),
+    ];
+  };
+
   const tabs = {
     模型与网络: () => [
       data.override ? h("p.warning", {}, `本会话指定了 ${data.override}，/model default 可跟随默认值`) : null,
@@ -425,6 +454,7 @@ export async function settingsDialog() {
       text("proxy", "HTTP(S) 代理（留空使用系统代理）", { placeholder: "http://127.0.0.1:7890" }),
       modelField("judgeModel", "目标评估模型（留空跟随主模型）"),
       ...effortField()],
+    子代理: subagentTab,
     模型来源: () => providerEditor(data, { defaultBase, addModels }),
     对话: () => [flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"), ...suggestCountField()],
     身份: () => [text("userName", "你的名字"), text("agentName", "助手名字"),
@@ -436,13 +466,16 @@ export async function settingsDialog() {
       create: () => {
         let index = 1;
         while (data.experts.some((item) => item.name === `expert-${index}`)) index++;
-        return { name: `expert-${index}`, title: "新专家", description: "", persona: "", skills: [], tools: "all", model: null, isolation: "none", pinned: true };
+        return { name: `expert-${index}`, title: "新专家", description: "", persona: "", skills: [], tools: "all", model: null, reasoning_effort: null, timeout_seconds: null, isolation: "none", pinned: true };
       },
       fields: [["name", "名字（subagent 的 role 参数，小写字母/数字/-）"], ["title", "显示名"], ["description", "什么时候找它（一句话，进主代理提示词）"],
         ["persona", "角色设定", { rows: 5 }], ["skills", "默认 skill（点一下选中，再点取消）", { choices: data.skillChoices }],
-        ["tools", "工具范围", { options: { all: "全部工具", read_only: "只读工具" } }],
+        ["tools", "工具范围", { options: { all: "全部工具", inspect: "只读 + 沙箱命令", read_only: "纯只读工具" } }],
         ["isolation", "隔离方式", { options: { none: "共享工作区", worktree: "独立 worktree" } }],
-        ["model", "模型（留空继承父代理）", { nullable: true }], ["pinned", "常驻：列进主代理提示词，/swarm 优先使用", { flag: true }]],
+        ["model", "模型（留空继承默认/父代理）", { nullable: true }],
+        ["reasoning_effort", "思考强度（如 low / medium / high，留空继承）", { nullable: true }],
+        ["timeout_seconds", "超时上限（秒，1-3600，留空继承全局）", { nullableNumber: true }],
+        ["pinned", "常驻：列进主代理提示词，/swarm 优先使用", { flag: true }]],
     }),
     Skills: () => [...data.skills.map((skill) => {
       const row = flag(skill, "enabled", "");
@@ -811,6 +844,7 @@ function providerEditor(data, { defaultBase, addModels }) {
 }
 
 const EFFORT_LABELS = {
+  inherit: "继承父会话",
   auto: "自动（不指定，由服务端决定）",
   off: "关闭思考",
   minimal: "最少",
@@ -893,8 +927,10 @@ function listEditor(items, { label, create, fields }) {
       input.value = item[key];
     } else {
       input = h(options.rows ? "textarea" : "input", {
-        value: options.list ? item[key].join(", ") : item[key] ?? "", rows: options.rows, type: options.number ? "number" : undefined,
+        value: options.list ? item[key].join(", ") : item[key] ?? "", rows: options.rows,
+        type: options.number || options.nullableNumber ? "number" : undefined,
         oninput: () => set(options.list ? input.value.split(",").map((part) => part.trim()).filter(Boolean)
+          : options.nullableNumber ? (input.value.trim() ? Number(input.value) || null : null)
           : options.number ? Number(input.value) || 30 : options.nullable ? input.value.trim() || null : input.value),
       });
     }
@@ -908,5 +944,159 @@ function listEditor(items, { label, create, fields }) {
   return [h("div.list-editor", {},
     h("div", {}, list, button("新增", () => { items.push(create()); index = items.length - 1; draw(); }),
       button("删除", () => { if (index >= 0) { items.splice(index, 1); index = Math.min(index, items.length - 1); draw(); } }, "danger")), form)];
+}
+
+// ---- 定时任务 --------------------------------------------------------------------
+
+const SCHEDULE_PRESETS = [
+  { label: "每 5 分钟", kind: "interval", intervalSeconds: 300 },
+  { label: "每 30 分钟", kind: "cron", expr: "*/30 * * * *" },
+  { label: "每小时", kind: "cron", expr: "0 * * * *" },
+  { label: "每天 09:00", kind: "cron", expr: "0 9 * * *" },
+  { label: "工作日 09:30", kind: "cron", expr: "30 9 * * 1-5" },
+];
+
+function defaultOnceLocal() {
+  const dt = new Date(Date.now() + 3600_000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+export async function scheduleDialog(existing = null, { workspace = "", sessionId = "" } = {}) {
+  const draft = {
+    id: existing?.id ?? "",
+    name: existing?.name ?? "",
+    prompt: existing?.prompt ?? "",
+    kind: existing?.kind ?? "cron",
+    expr: existing?.expr || "0 9 * * *",
+    intervalSeconds: existing?.intervalSeconds ?? 1800,
+    runAt: existing?.runAt ? existing.runAt.slice(0, 16) : defaultOnceLocal(),
+    workspace: existing?.workspace ?? workspace,
+    sessionId: existing?.sessionId ?? "",
+    model: existing?.model ?? "",
+    reasoningEffort: existing?.reasoningEffort ?? "",
+    enabled: existing?.enabled ?? true,
+  };
+  const nameInput = h("input", { value: draft.name, placeholder: "例如：巡检 card2 重启日志", oninput: () => { draft.name = nameInput.value; } });
+  const promptInput = h("textarea", { value: draft.prompt, rows: 4, placeholder: "触发时发送给助手的完整指令", oninput: () => { draft.prompt = promptInput.value; } });
+  const kindSelect = h("select", { onchange: () => { draft.kind = kindSelect.value; drawScheduleFields(); } },
+    h("option", { value: "cron" }, "Cron 表达式（分 时 日 月 周）"),
+    h("option", { value: "interval" }, "固定间隔"),
+    h("option", { value: "once" }, "单次定时"));
+  kindSelect.value = draft.kind;
+  const exprInput = h("input", { value: draft.expr, placeholder: "例如：*/30 * * * * 或 0 9 * * 1-5", oninput: () => { draft.expr = exprInput.value; } });
+  const intervalValue = h("input", { type: "number", min: "1", value: String(Math.max(1, Math.round(draft.intervalSeconds / 60))), oninput: () => syncInterval() });
+  const intervalUnit = h("select", { onchange: () => syncInterval() },
+    h("option", { value: "60" }, "分钟"),
+    h("option", { value: "3600" }, "小时"),
+    h("option", { value: "86400" }, "天"));
+  const syncInterval = () => {
+    const unit = Number(intervalUnit.value) || 60;
+    draft.intervalSeconds = Math.max(60, Math.round((Number(intervalValue.value) || 1) * unit));
+  };
+  if (draft.intervalSeconds % 86400 === 0) {
+    intervalUnit.value = "86400";
+    intervalValue.value = String(draft.intervalSeconds / 86400);
+  } else if (draft.intervalSeconds % 3600 === 0) {
+    intervalUnit.value = "3600";
+    intervalValue.value = String(draft.intervalSeconds / 3600);
+  } else {
+    intervalUnit.value = "60";
+    intervalValue.value = String(Math.max(1, Math.round(draft.intervalSeconds / 60)));
+  }
+  const runAtInput = h("input", { type: "datetime-local", value: draft.runAt, oninput: () => { draft.runAt = runAtInput.value; } });
+  const scheduleFields = h("div.sched-mode-fields");
+  const drawScheduleFields = () => {
+    if (draft.kind === "cron") {
+      scheduleFields.replaceChildren(
+        h("label", {}, h("span", {}, "Cron 表达式"), exprInput),
+        h("p.dim", {}, "5 个字段：分(0-59) 时(0-23) 日(1-31) 月(1-12) 周(0-7，0/7 为周日)，支持 * , - /。"),
+      );
+    } else if (draft.kind === "interval") {
+      scheduleFields.replaceChildren(
+        h("label", {}, h("span", {}, "每隔"), h("div.sched-interval-row", {}, intervalValue, intervalUnit)),
+      );
+    } else {
+      scheduleFields.replaceChildren(
+        h("label", {}, h("span", {}, "执行时间（本地时区）"), runAtInput),
+      );
+    }
+  };
+  drawScheduleFields();
+  const presets = h("div.sched-presets", {}, ...SCHEDULE_PRESETS.map((preset) =>
+    h("button.chip", {
+      type: "button",
+      onclick: () => {
+        draft.kind = preset.kind;
+        kindSelect.value = preset.kind;
+        if (preset.expr) { draft.expr = preset.expr; exprInput.value = preset.expr; }
+        if (preset.intervalSeconds) {
+          draft.intervalSeconds = preset.intervalSeconds;
+          intervalUnit.value = "60";
+          intervalValue.value = String(preset.intervalSeconds / 60);
+        }
+        drawScheduleFields();
+      },
+    }, preset.label)));
+  const workspaceInput = h("input", { value: draft.workspace, placeholder: "留空使用默认工作区", oninput: () => { draft.workspace = workspaceInput.value; } });
+  const targetSelect = h("select", { onchange: () => { draft.sessionId = targetSelect.value === "current" ? sessionId : ""; } },
+    h("option", { value: "new" }, "每次新建独立会话"),
+    ...(sessionId ? [h("option", { value: "current" }, `续跑当前会话（${sessionId.slice(-6)}）`)] : []));
+  targetSelect.value = draft.sessionId && draft.sessionId === sessionId ? "current" : "new";
+  if (existing?.sessionId && existing.sessionId !== sessionId) {
+    targetSelect.append(h("option", { value: "existing" }, `续跑指定会话（${existing.sessionId.slice(-6)}）`));
+    targetSelect.value = "existing";
+    targetSelect.onchange = () => {
+      draft.sessionId = targetSelect.value === "current" ? sessionId : targetSelect.value === "existing" ? existing.sessionId : "";
+    };
+  }
+  const modelInput = h("input", { value: draft.model, placeholder: "留空继承默认模型", oninput: () => { draft.model = modelInput.value; } });
+  const effortSelect = h("select", { onchange: () => { draft.reasoningEffort = effortSelect.value; } },
+    h("option", { value: "" }, "默认（继承配置）"),
+    h("option", { value: "off" }, "off · 关闭思考"),
+    h("option", { value: "low" }, "low · 低"),
+    h("option", { value: "medium" }, "medium · 中"),
+    h("option", { value: "high" }, "high · 高"),
+    h("option", { value: "xhigh" }, "xhigh · 很高"));
+  effortSelect.value = draft.reasoningEffort;
+  const enabledInput = h("input", { type: "checkbox", checked: draft.enabled, onchange: () => { draft.enabled = enabledInput.checked; } });
+
+  const save = async () => {
+    const payload = { ...draft };
+    const rows = await attempt(api.call("schedules.save", { task: payload }));
+    if (rows) {
+      box.close();
+      toast(existing ? "定时任务已更新" : "定时任务已创建");
+      return rows;
+    }
+    return null;
+  };
+  const remove = async () => {
+    if (!existing || !await confirmBox(`确定删除定时任务「${existing.name}」吗？`, "删除")) return;
+    const rows = await attempt(api.call("schedules.delete", { id: existing.id }));
+    if (rows) {
+      box.close();
+      toast("定时任务已删除");
+    }
+  };
+  const buttons = [
+    ...(existing ? [button("删除", remove, "danger")] : []),
+    button("取消", () => box.leave()),
+    button(existing ? "保存" : "创建", save, "primary"),
+  ];
+  const form = h("div.sched-form", {},
+    h("label", {}, h("span", {}, "任务名称"), nameInput),
+    h("label", {}, h("span", {}, "执行指令"), promptInput),
+    h("label", {}, h("span", {}, "触发模式"), kindSelect),
+    presets,
+    scheduleFields,
+    h("label", {}, h("span", {}, "工作区目录"), workspaceInput),
+    h("label", {}, h("span", {}, "目标会话"), targetSelect),
+    h("div.sched-row-two", {},
+      h("label", {}, h("span", {}, "模型（可选）"), modelInput),
+      h("label", {}, h("span", {}, "思考强度（可选）"), effortSelect)),
+    h("label.check", {}, enabledInput, h("span", {}, "启用此定时任务")));
+  const box = modal(existing ? "编辑定时任务" : "新建定时任务", [form], { dismiss: true, buttons });
+  return box;
 }
 

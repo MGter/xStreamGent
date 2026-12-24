@@ -442,7 +442,9 @@ async def _handle_config(ctx: CommandContext, argument: str) -> CommandResult:
         f"  上下文预算：{budget} tokens（{budget_source}） · 压缩保留：{keep_budget} tokens",
         f"  轮次上限：{settings.max_turns}（子代理 {settings.subagent_max_turns}） · "
         f"命令超时：{settings.command_timeout_seconds}s · "
-        f"子代理超时：{settings.subagent_timeout_seconds}s · "
+        f"子代理：{settings.subagent_model or '继承主模型'} / "
+        f"{settings.subagent_reasoning_effort or '继承强度'} / "
+        f"{settings.subagent_timeout_seconds}s · "
         f"子代理继承 MCP：{'开' if settings.subagent_inherit_mcp else '关'}",
         f"  用户名称：{session.user_name} · 助手名称：{session.agent_name}",
         f"  配置文件：{config_path()}",
@@ -1175,6 +1177,53 @@ def _spec(
     )
 
 
+async def _handle_schedule(ctx: CommandContext, argument: str) -> CommandResult:
+    from xsgent.app import scheduler as sched
+
+    parts = argument.strip().split(maxsplit=1)
+    action = parts[0].lower() if parts else "list"
+    target = parts[1].strip() if len(parts) > 1 else ""
+    tasks = sched.load_schedules()
+    if action in ("list", ""):
+        if not tasks:
+            ctx.renderer.info("当前没有定时任务。可在 Web 左侧栏「定时任务」框里点击 + 创建。")
+            return CommandResult(ctx.session)
+        lines = ["定时任务："]
+        for task in tasks:
+            mark = "启用" if task.enabled else "停用"
+            status = f" · 上次 {task.last_status}" if task.last_status else ""
+            lines.append(
+                f"  [{mark}] {task.name} ({task.id}) · {sched.describe_schedule(task)}{status}"
+            )
+        ctx.renderer.info("\n".join(lines))
+        return CommandResult(ctx.session)
+    if action in ("on", "enable", "off", "disable") and target:
+        enabled = action in ("on", "enable")
+        for idx, task in enumerate(tasks):
+            if task.id == target or task.name == target:
+                updated = task.model_copy(update={"enabled": enabled})
+                updated.next_run_at = sched.compute_next_run(updated) if enabled else None
+                tasks[idx] = updated
+                sched.save_schedules(tasks)
+                ctx.renderer.info(f"已{'启用' if enabled else '停用'}定时任务：{task.name}")
+                return CommandResult(ctx.session)
+        ctx.renderer.error(f"未找到定时任务：{target}")
+        return CommandResult(ctx.session)
+    if action in ("rm", "del", "delete") and target:
+        remaining = [t for t in tasks if t.id != target and t.name != target]
+        if len(remaining) == len(tasks):
+            ctx.renderer.error(f"未找到定时任务：{target}")
+            return CommandResult(ctx.session)
+        sched.save_schedules(remaining)
+        ctx.renderer.info(f"已删除定时任务：{target}")
+        return CommandResult(ctx.session)
+    ctx.renderer.info(
+        "用法：/schedule [list | enable <id> | disable <id> | delete <id>]"
+        "（新建与编辑请在 Web 左侧栏「定时任务」中进行）"
+    )
+    return CommandResult(ctx.session)
+
+
 _SPECS: tuple[CommandSpec, ...] = (
     # 行模式旧命令（handler 由主线或其他模块通过 bind 挂载）
     _spec("/tools", "列出可用工具及当前权限下的策略"),
@@ -1404,6 +1453,13 @@ _SPECS: tuple[CommandSpec, ...] = (
         "/skills",
         "列出发现的 skill 及启用状态",
         handler=_handle_skills,
+    ),
+    _spec(
+        "/schedule",
+        "查看或管理定时任务（cron / 间隔 / 单次）",
+        "[list|enable|disable|delete]",
+        handler=_handle_schedule,
+        aliases=("/cron",),
     ),
 )
 

@@ -86,7 +86,7 @@ def test_builtin_experts_load_one_short_skill_each(tmp_path: Path) -> None:
         assert f"`{name}`" not in loaded.notes[0]
     assert loaded.agent.experts["sys-triage"].tools == "all"
     assert loaded.agent.experts["cpp-expert"].tools == "all"
-    assert loaded.agent.experts["explorer"].tools == "read_only"
+    assert loaded.agent.experts["explorer"].tools == "inspect"
     assert loaded.agent.experts["verifier"].tools == "all"
 
 
@@ -164,3 +164,8 @@ def test_experts_store_roundtrip() -> None:
     assert reloaded["dsp"].tools == "read_only" and not reloaded["dsp"].builtin
     with pytest.raises(ValueError):
         feat.ExpertConfig(name="Bad Name").to_spec()
+    with pytest.raises(ValueError):
+        feat.ExpertConfig(name="ok", timeout_seconds=0).to_spec()
+    with pytest.raises(ValueError):
+        feat.ExpertConfig(name="ok", timeout_seconds=9999).to_spec()
+    assert feat.ExpertConfig(name="ok", timeout_seconds=300).to_spec().timeout_seconds == 300

@@ -35,6 +35,7 @@ from xsgent.agent.session import (
 from xsgent.agent.stats import build_metrics_snapshot
 from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
+from xsgent.app import scheduler as sched
 from xsgent.app.commands import CompletionContext
 from xsgent.cli import (
     EFFORT_LABELS,
@@ -254,6 +255,8 @@ class Hub:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._pending_remote: RemoteWorkspace | None = None  # 已连上、还没选工作区
         self._remote_lock = asyncio.Lock()
+        self.schedules: list[sched.ScheduleTask] = sched.load_schedules()
+        self._running_schedules: set[str] = set()
         self._ops: dict[str, Callable[[Client, dict[str, Any]], Awaitable[Any]]] = {
             name.removeprefix("op_").replace("__", "."): getattr(self, name)
             for name in dir(self)
@@ -265,6 +268,7 @@ class Hub:
     def start(self) -> None:
         self._spawn(self._watch_subagents(), "subagents")
         self._spawn(self._watch_external(), "external")
+        self._spawn(self._watch_schedules(), "schedules")
         self._spawn(model_catalog.refresh_in_background(self.settings), "models")
 
     async def aclose(self) -> None:
@@ -1529,6 +1533,27 @@ class Hub:
             ),
             "suggestNext": current.suggest_next,
             "suggestCount": current.suggest_count,
+            "subagentModel": current.subagent_model or "",
+            "subagentReasoningEffort": current.subagent_reasoning_effort or "inherit",
+            "subagentTimeoutSeconds": current.subagent_timeout_seconds,
+            "maxSubagentDepth": current.max_subagent_depth,
+            "maxActiveSubagents": current.max_active_subagents,
+            "subagentInheritMcp": current.subagent_inherit_mcp,
+            "subagentEfforts": list(
+                dict.fromkeys(
+                    [
+                        "inherit",
+                        *model_catalog.model_reasoning_efforts(
+                            current, current.subagent_model or current.model
+                        ),
+                        *(
+                            [current.subagent_reasoning_effort]
+                            if current.subagent_reasoning_effort
+                            else []
+                        ),
+                    ]
+                )
+            ),
             "userName": current.user_name,
             "agentName": current.agent_name,
             "soul": persona.read_text(persona.soul_path()),
@@ -1634,12 +1659,59 @@ class Hub:
             raise HubError("下一问建议条数不合法") from exc
         if not SUGGEST_COUNT_MIN <= suggest_count <= SUGGEST_COUNT_MAX:
             raise HubError(f"下一问建议条数必须在 {SUGGEST_COUNT_MIN}-{SUGGEST_COUNT_MAX} 之间")
+        subagent_updates: dict[str, Any] = {}
+        if "subagentModel" in args:
+            raw_sm = _text(args, "subagentModel").strip()
+            subagent_updates["subagent_model"] = raw_sm or None
+        if "subagentReasoningEffort" in args:
+            raw_se = _text(args, "subagentReasoningEffort").strip().lower()
+            subagent_updates["subagent_reasoning_effort"] = (
+                None
+                if raw_se in ("", "inherit", "auto", "default")
+                else normalize_reasoning_effort(raw_se)
+            )
+        if "subagentTimeoutSeconds" in args:
+            raw_st = args["subagentTimeoutSeconds"]
+            if isinstance(raw_st, bool):
+                raise HubError("子代理超时必须是正整数（秒）")
+            try:
+                sub_timeout = int(raw_st)
+            except (TypeError, ValueError) as exc:
+                raise HubError("子代理超时必须是正整数（秒）") from exc
+            if not 1 <= sub_timeout <= 3600:
+                raise HubError("子代理超时必须在 1-3600 秒之间")
+            subagent_updates["subagent_timeout_seconds"] = sub_timeout
+        if "maxSubagentDepth" in args:
+            raw_md = args["maxSubagentDepth"]
+            if isinstance(raw_md, bool):
+                raise HubError("子代理最大深度必须是非负整数")
+            try:
+                max_depth = int(raw_md)
+            except (TypeError, ValueError) as exc:
+                raise HubError("子代理最大深度必须是非负整数") from exc
+            if not 0 <= max_depth <= 5:
+                raise HubError("子代理最大深度必须在 0-5 之间")
+            subagent_updates["max_subagent_depth"] = max_depth
+        if "maxActiveSubagents" in args:
+            raw_ma = args["maxActiveSubagents"]
+            if isinstance(raw_ma, bool):
+                raise HubError("子代理最大并发数必须是正整数")
+            try:
+                max_active = int(raw_ma)
+            except (TypeError, ValueError) as exc:
+                raise HubError("子代理最大并发数必须是正整数") from exc
+            if not 1 <= max_active <= 32:
+                raise HubError("子代理最大并发数必须在 1-32 之间")
+            subagent_updates["max_active_subagents"] = max_active
+        if "subagentInheritMcp" in args:
+            subagent_updates["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
         settings = settings.model_copy(
             update={
                 "user_name": user_name,
                 "agent_name": agent_name,
                 "suggest_next": bool(args.get("suggestNext")),
                 "suggest_count": suggest_count,
+                **subagent_updates,
             }
         )
         experts = [feat.ExpertConfig.model_validate(item) for item in args.get("experts", [])]
@@ -1878,3 +1950,212 @@ class Hub:
     async def op_ssh__hosts(self, client: Client, args: dict[str, Any]) -> list[str]:
         del client, args
         return await asyncio.to_thread(ssh_config_hosts)
+
+    # ---- 定时任务 ------------------------------------------------------------------
+
+    def _schedule_rows(self) -> list[dict[str, object]]:
+        return [sched.task_payload(task) for task in self.schedules]
+
+    def _broadcast_schedules(self) -> None:
+        self.broadcast({"type": "schedules", "rows": self._schedule_rows()})
+
+    def _find_schedule(self, task_id: str) -> tuple[int, sched.ScheduleTask]:
+        for index, task in enumerate(self.schedules):
+            if task.id == task_id:
+                return index, task
+        raise HubError(f"未找到定时任务：{task_id}")
+
+    async def op_schedules__list(
+        self, client: Client, args: dict[str, Any]
+    ) -> list[dict[str, object]]:
+        del client, args
+        return self._schedule_rows()
+
+    async def op_schedules__save(
+        self, client: Client, args: dict[str, Any]
+    ) -> list[dict[str, object]]:
+        del client
+        raw = args.get("task")
+        if not isinstance(raw, dict):
+            raise HubError("参数 task 不合法")
+        task_id = str(raw.get("id", "")).strip()
+        existing_index: int | None = None
+        existing: sched.ScheduleTask | None = None
+        if task_id:
+            for idx, item in enumerate(self.schedules):
+                if item.id == task_id:
+                    existing_index = idx
+                    existing = item
+                    break
+        if existing is None and len(self.schedules) >= sched.MAX_SCHEDULES:
+            raise HubError(f"定时任务数量已达上限 {sched.MAX_SCHEDULES}")
+        try:
+            task = sched.normalize_task(raw, existing=existing)
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
+        if existing_index is not None:
+            self.schedules[existing_index] = task
+        else:
+            self.schedules.append(task)
+        sched.save_schedules(self.schedules)
+        self._broadcast_schedules()
+        return self._schedule_rows()
+
+    async def op_schedules__toggle(
+        self, client: Client, args: dict[str, Any]
+    ) -> list[dict[str, object]]:
+        del client
+        idx, task = self._find_schedule(_text(args, "id"))
+        enabled = bool(args.get("enabled", not task.enabled))
+        updated = task.model_copy(update={"enabled": enabled})
+        try:
+            updated.next_run_at = sched.compute_next_run(updated) if enabled else None
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
+        if enabled and updated.kind == "once" and updated.next_run_at is None:
+            raise HubError("单次定时时间已过期，请先修改执行时间再启用")
+        self.schedules[idx] = updated
+        sched.save_schedules(self.schedules)
+        self._broadcast_schedules()
+        return self._schedule_rows()
+
+    async def op_schedules__delete(
+        self, client: Client, args: dict[str, Any]
+    ) -> list[dict[str, object]]:
+        del client
+        idx, _ = self._find_schedule(_text(args, "id"))
+        del self.schedules[idx]
+        sched.save_schedules(self.schedules)
+        self._broadcast_schedules()
+        return self._schedule_rows()
+
+    async def op_schedules__run(
+        self, client: Client, args: dict[str, Any]
+    ) -> dict[str, object]:
+        del client
+        task_id = _text(args, "id")
+        self._find_schedule(task_id)
+        if task_id in self._running_schedules:
+            raise HubError("该定时任务正在运行")
+        self._spawn(self._run_schedule(task_id, manual=True), f"schedule-{task_id}")
+        return {"ok": True}
+
+    async def _watch_schedules(self) -> None:
+        while True:
+            try:
+                now = time.time()
+                due = [
+                    task.id
+                    for task in self.schedules
+                    if task.enabled
+                    and task.next_run_at is not None
+                    and task.next_run_at <= now
+                    and task.id not in self._running_schedules
+                ]
+                for task_id in due:
+                    self._spawn(self._run_schedule(task_id, manual=False), f"schedule-{task_id}")
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _log.exception("定时任务检查失败")
+                await asyncio.sleep(10)
+
+    async def _run_schedule(self, task_id: str, *, manual: bool) -> None:
+        if task_id in self._running_schedules:
+            return
+        self._running_schedules.add(task_id)
+        try:
+            idx, task = self._find_schedule(task_id)
+        except HubError:
+            self._running_schedules.discard(task_id)
+            return
+        now = time.time()
+        next_enabled = task.enabled
+        next_run: float | None = task.next_run_at
+        if not manual:
+            if task.kind == "once":
+                next_enabled = False
+                next_run = None
+            else:
+                try:
+                    next_run = sched.compute_next_run(task, now)
+                except ValueError as exc:
+                    _log.warning("计算下次定时失败 task=%s: %s", task.id, exc)
+                    next_run = None
+        task = task.model_copy(
+            update={
+                "enabled": next_enabled,
+                "next_run_at": next_run,
+                "last_run_at": now,
+                "last_status": "running",
+                "last_error": None,
+            }
+        )
+        self.schedules[idx] = task
+        sched.save_schedules(self.schedules)
+        self._broadcast_schedules()
+
+        final_status: sched.ScheduleStatus = "failed"
+        final_error: str | None = None
+        target_session_id: str | None = None
+        try:
+            if task.session_id:
+                view = await self._open(task.session_id)
+                if view.session.archived:
+                    raise HubError("目标会话已归档")
+            else:
+                cwd = Path(task.workspace).expanduser() if task.workspace else self.root
+                if not cwd.exists():
+                    raise HubError(f"工作区目录不存在：{cwd}")
+                session = self._create(cwd)
+                session.set_title(f"[定时] {task.name}")
+                if task.model:
+                    session.set_model(task.model)
+                if task.reasoning_effort:
+                    session.set_reasoning_effort(task.reasoning_effort)
+                view = await self._open(session.id)
+            target_session_id = view.session.id
+            if view.running:
+                final_status = "skipped"
+                final_error = "目标会话正在运行，本次跳过"
+            else:
+                self._start_input(view, task.prompt)
+                running_task = view.task
+                if running_task is not None:
+                    await asyncio.shield(running_task)
+                if view.state == "done":
+                    final_status = "ok"
+                elif view.state == "cancelled":
+                    final_status = "skipped"
+                    final_error = "任务已取消"
+                else:
+                    final_status = "failed"
+                    final_error = "会话执行失败"
+        except asyncio.CancelledError:
+            final_status = "skipped"
+            final_error = "服务停止"
+            raise
+        except Exception as exc:
+            final_status = "failed"
+            final_error = str(exc)
+            _log.exception("定时任务执行失败 task=%s", task_id)
+        finally:
+            self._running_schedules.discard(task_id)
+            try:
+                cur_idx, cur_task = self._find_schedule(task_id)
+                self.schedules[cur_idx] = cur_task.model_copy(
+                    update={
+                        "last_status": final_status,
+                        "last_error": final_error,
+                        "last_session_id": target_session_id or cur_task.last_session_id,
+                    }
+                )
+                sched.save_schedules(self.schedules)
+                self._broadcast_schedules()
+            except HubError:
+                pass
+            if final_status == "ok":
+                self._toast(f"定时任务「{task.name}」已完成")
+            elif final_status == "failed":
+                self._toast(f"定时任务「{task.name}」失败：{final_error or '未知错误'}", "error")

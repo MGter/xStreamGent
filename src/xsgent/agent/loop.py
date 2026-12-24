@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence  # 回调函�
 from dataclasses import replace  # 更新工具上下文（留底目录）
 from datetime import datetime
 from pathlib import Path  # 工作区根目录
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 # 消息和工具参数在 OpenAI SDK 里的类型
 from pydantic import ValidationError  # 校验 subagent 参数
@@ -25,6 +25,7 @@ from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
 )
 from xsgent.agent.compaction import (  # 上下文自动压缩
     CompactionError,
+    auto_compact_threshold,
     compact_session,
     needs_auto_compaction,
 )
@@ -52,6 +53,7 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call
 from xsgent.agent.orchestration import StartSwarmArgs
 from xsgent.agent.permissions import (  # 权限状态与模式比较
+    PermissionState,
     SandboxMode,
     is_wider_mode,
 )
@@ -583,6 +585,8 @@ class Agent:
         max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH,  # 子代理最大嵌套深度
         max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS,  # 同时活跃子代理上限
         subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,  # 单次子代理超时
+        subagent_model: str | None = None,  # 子代理默认模型（None 继承父会话）
+        subagent_reasoning_effort: str | None = None,  # 子代理默认思考强度（None 继承父会话）
         subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP,  # 子代理默认是否继承外部 MCP
         max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
         output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
@@ -641,6 +645,8 @@ class Agent:
                 timeout_seconds=subagent_timeout_seconds,
             )
         )
+        self._subagent_model = subagent_model
+        self._subagent_reasoning_effort = subagent_reasoning_effort
         self._subagent_inherit_mcp = subagent_inherit_mcp
         self._agent_label = agent_label
         self._model = model
@@ -761,14 +767,17 @@ class Agent:
         spec: ExpertSpec | None,
         allowed_mcp: set[str] | None,
     ) -> ToolRegistry:
-        """按专家只读范围与 MCP 白名单裁剪子代理的工具注册表。"""
+        """按专家工具范围与 MCP 白名单裁剪子代理的工具注册表。"""
         read_only_only = spec is not None and spec.tools == "read_only"
+        inspect_only = spec is not None and spec.tools == "inspect"
         has_mcp_tools = any(tool.source.startswith("mcp:") for tool in base_registry.list_tools())
-        if not read_only_only and (allowed_mcp is None or not has_mcp_tools):
+        if not read_only_only and not inspect_only and (allowed_mcp is None or not has_mcp_tools):
             return base_registry
 
         def include(tool: Any) -> bool:
             if read_only_only and not tool.read_only:
+                return False
+            if inspect_only and not tool.read_only and tool.name != "run_command":
                 return False
             if allowed_mcp is not None and tool.source.startswith("mcp:"):
                 return tool.source.removeprefix("mcp:") in allowed_mcp
@@ -820,13 +829,19 @@ class Agent:
         model: str | None = None,
         effort: str | None = None,
     ) -> tuple[str | None, str | None, str | None, str | None]:
-        """显式参数优先，其次是专家设置，最后继承父会话。"""
-        override = model or (spec.model if spec else None) or session.model
+        """显式参数 > 专家设置 > 全局子代理默认 > 父会话。"""
+        override = (
+            model or (spec.model if spec else None) or self._subagent_model or session.model
+        )
         effective = override or self._model
         if effort == "auto":
             effort = None
         elif effort is None:
-            effort = (spec.reasoning_effort if spec else None) or self._reasoning_effort
+            effort = (
+                (spec.reasoning_effort if spec else None)
+                or self._subagent_reasoning_effort
+                or self._reasoning_effort
+            )
         notice = None
         if self._effort_resolver is not None:
             effort, notice = self._effort_resolver(effective, effort)
@@ -864,6 +879,8 @@ class Agent:
             auto_compact=self._auto_compact,
             goal_max_rounds=self._goal_max_rounds,
             subagent_manager=self._subagents,
+            subagent_model=self._subagent_model,
+            subagent_reasoning_effort=self._subagent_reasoning_effort,
             subagent_inherit_mcp=self._subagent_inherit_mcp,
             agent_label=label,
             model=model,
@@ -916,6 +933,12 @@ class Agent:
                 self._on_notice(f"[@{name}] {effort_notice}")
             if model is not None:
                 child.set_model(model)
+            if spec is not None and spec.tools == "inspect":
+                child.set_permission_state(
+                    PermissionState(
+                        sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
+                    )
+                )
             if worker_effort is not None and worker_effort != self._reasoning_effort:
                 child.set_reasoning_effort(worker_effort)
             llm = self._llm
@@ -1439,6 +1462,20 @@ class Agent:
                     self._emit_status(StatusPhase.COMPACTING, "")
                     self._emit_activity(StatusActivity.COMPACTING, "")
                     compact_started = time.monotonic()
+                    est_total = (
+                        last_prompt_tokens + max(0, delta_tokens)
+                        if last_prompt_tokens is not None and last_prompt_tokens > 0
+                        else estimate_messages_tokens(
+                            [
+                                cast(
+                                    "ChatCompletionMessageParam",
+                                    {"role": "system", "content": system_prompt},
+                                ),
+                                *session.messages,
+                            ]
+                        )
+                    )
+                    early_compact = est_total < auto_compact_threshold(self._max_context_tokens)
                     try:
                         compacted = await compact_session(
                             self._compact_llm,
@@ -1447,13 +1484,15 @@ class Agent:
                             keep_tokens=self._compact_keep_tokens,
                             calibration_ratio=calibration_ratio,
                             trigger="auto",
+                            skip_low_yield=early_compact,
                         )
                     except CompactionError as exc:
                         auto_compact_disabled = True
                         self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
                     else:
                         if compacted is None:
-                            auto_compact_disabled = True
+                            if not early_compact:
+                                auto_compact_disabled = True
                         else:
                             if self._active_turn is not None:
                                 self._active_turn.compactions += 1
@@ -2765,9 +2804,15 @@ class Agent:
             except Exception as exc:
                 error = f"无法创建子会话（{type(exc).__name__}）：{exc}"
                 return f"错误：SUBAGENT_SESSION_ERROR：{error}"
-            # 显式参数或父会话覆盖会写进子会话日志，之后继续与该子会话聊天仍用它
+            # 显式参数、专家、全局子代理默认或父会话覆盖会写进子会话日志
             if inherited_model is not None:
                 child.set_model(inherited_model)
+            if spec is not None and spec.tools == "inspect":
+                child.set_permission_state(
+                    PermissionState(
+                        sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
+                    )
+                )
             if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
                 child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
             session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
@@ -2826,9 +2871,14 @@ class Agent:
                 if self._subagent_max_turns is not None
                 else self._max_turns
             )
-            effective_timeout = (
-                min(float(args.timeout_seconds), self._subagents.timeout_seconds)
+            requested_timeout = (
+                args.timeout_seconds
                 if args.timeout_seconds is not None
+                else (spec.timeout_seconds if spec is not None else None)
+            )
+            effective_timeout = (
+                min(float(requested_timeout), self._subagents.timeout_seconds)
+                if requested_timeout is not None
                 else self._subagents.timeout_seconds
             )
             child_agent = self._make_child_agent(

@@ -96,6 +96,8 @@ INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
 MAX_SUBAGENT_DEPTH_ENV = ("XSGENT_MAX_SUBAGENT_DEPTH",)
 MAX_ACTIVE_SUBAGENTS_ENV = ("XSGENT_MAX_ACTIVE_SUBAGENTS",)
 SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
+SUBAGENT_MODEL_ENV = ("XSGENT_SUBAGENT_MODEL",)
+SUBAGENT_REASONING_EFFORT_ENV = ("XSGENT_SUBAGENT_REASONING_EFFORT",)
 SUBAGENT_INHERIT_MCP_ENV = ("XSGENT_SUBAGENT_INHERIT_MCP",)
 MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
 STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
@@ -296,6 +298,8 @@ class Settings(BaseModel):
     max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH  # 子代理最大嵌套深度
     max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS  # 同时活跃的子代理上限
     subagent_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单次子代理超时（秒）
+    subagent_model: str | None = None  # 子代理默认模型；None 继承父会话模型
+    subagent_reasoning_effort: str | None = None  # 子代理默认思考强度；None 继承父会话
     subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP  # 子代理默认是否继承外部 MCP 工具
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
@@ -1317,6 +1321,18 @@ def load_settings(
         "subagent_timeout_seconds",
         DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     )
+    subagent_model_raw = _pick(env, SUBAGENT_MODEL_ENV, file_cfg, "subagent_model")
+    try:
+        subagent_model = (
+            normalize_model_name(subagent_model_raw, "subagent_model")
+            if subagent_model_raw
+            else None
+        )
+        subagent_reasoning_effort = normalize_reasoning_effort(
+            _pick(env, SUBAGENT_REASONING_EFFORT_ENV, file_cfg, "subagent_reasoning_effort")
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     inherit_mcp_raw = env.get(
         SUBAGENT_INHERIT_MCP_ENV[0],
         file_cfg.get("subagent_inherit_mcp", DEFAULT_SUBAGENT_INHERIT_MCP),
@@ -1383,6 +1399,8 @@ def load_settings(
         max_subagent_depth=max_subagent_depth,
         max_active_subagents=max_active_subagents,
         subagent_timeout_seconds=subagent_timeout_seconds,
+        subagent_model=subagent_model,
+        subagent_reasoning_effort=subagent_reasoning_effort,
         subagent_inherit_mcp=subagent_inherit_mcp,
         max_parallel_tools=max_parallel_tools,
         structured_max_attempts=structured_max_attempts,

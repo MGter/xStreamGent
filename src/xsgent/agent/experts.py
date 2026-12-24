@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-ToolScope = Literal["all", "read_only"]
+ToolScope = Literal["all", "inspect", "read_only"]
 Isolation = Literal["none", "worktree"]
 
 
@@ -27,16 +27,22 @@ class ExpertSpec:
     description: str  # 一句话：什么时候找它（进系统提示词）
     persona: str = ""  # 角色设定（追加到子代理系统提示词）
     skills: tuple[str, ...] = ()  # 默认加载的 skill 名
-    tools: ToolScope = "all"  # 工具范围：all 或只读工具
-    model: str | None = None  # 指定模型；None 继承父级
-    reasoning_effort: str | None = None  # 指定思考强度；None 继承父级
+    tools: ToolScope = "all"  # 工具范围：all、inspect（只读 + 沙箱命令）、read_only
+    model: str | None = None  # 指定模型；None 继承全局子代理默认或父级
+    reasoning_effort: str | None = None  # 指定思考强度；None 继承全局子代理默认或父级
+    timeout_seconds: int | None = None  # 默认超时上限（秒）；None 继承全局默认
     isolation: Isolation = "none"  # 默认隔离方式：可写专家可设 worktree
     mcp_servers: tuple[str, ...] = ()  # 显式需要的 MCP 服务器名；空表示默认不传 MCP
     pinned: bool = True  # 常驻：列进主代理提示词与 /swarm 候选
     builtin: bool = False  # 内置专家（界面里可改，删除即恢复默认）
 
     def prompt_line(self) -> str:
-        scope = "read-only" if self.tools == "read_only" else "read/write"
+        if self.tools == "read_only":
+            scope = "read-only"
+        elif self.tools == "inspect":
+            scope = "read-only + sandboxed shell"
+        else:
+            scope = "read/write"
         skills = f"; skills: {', '.join(self.skills)}" if self.skills else ""
         return f"- `{self.name}` ({self.title}, {scope}{skills}): {self.description}"
 

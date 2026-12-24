@@ -588,3 +588,31 @@ async def test_mcp_search_uses_or_scoring_and_compact_schema(tmp_path: Path) -> 
         )
     )
     assert all("parameters" in item for item in full["tools"])
+
+
+def test_compact_mcp_output_spills_and_redacts_large_payload(tmp_path: Path) -> None:
+    """超限 MCP 返回值先脱敏、再按 head-tail 裁剪，并落盘留底供回读。"""
+    from xsgent.agent.result_tools import load_spill
+    from xsgent.agent.tools import ToolContext
+    from xsgent.extensions.mcp_client import MCP_OUTPUT_BUDGET_CHARS, _compact_mcp_output
+
+    context = ToolContext(root=tmp_path, spill_dir=tmp_path / "session")
+    small = "ok api_key=secret-value-123"
+    small_out = _compact_mcp_output(small, context)
+    assert "secret-value-123" not in small_out
+    assert "ref=out-" not in small_out
+
+    big = "\n".join(
+        [f"HEAD-{i}" for i in range(10)]
+        + [f"row-{i}: " + ("内容" * 40) for i in range(200)]
+        + ["TAIL-MARKER-END", "password=top-secret-xyz"]
+    )
+    out = _compact_mcp_output(big, context)
+    assert "HEAD-0" in out
+    assert "TAIL-MARKER-END" in out
+    assert "top-secret-xyz" not in out
+    assert "ref=out-1" in out
+    assert len(out) < MCP_OUTPUT_BUDGET_CHARS + 500
+    raw = load_spill(context, "out-1")
+    assert "TAIL-MARKER-END" in raw
+    assert "top-secret-xyz" not in raw

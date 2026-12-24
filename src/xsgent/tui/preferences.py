@@ -12,6 +12,8 @@ from pydantic import BaseModel, Field, ValidationError
 from xsgent.agent.session import Session, SessionError, SessionStore
 from xsgent.config import (
     API_KINDS,
+    DEFAULT_MAX_SUBAGENT_DEPTH,
+    DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     Settings,
     load_saved_providers,
     merge_providers,
@@ -150,9 +152,15 @@ def edited_settings(
     )
 
 
-_BOOL_FIELDS = ("suggest_next", "animate_status")  # 开关类设置：JSON 里存 true/false
-_CHOICE_FIELDS = ("api", "reasoning_effort")  # 默认来源的接口形式、思考强度（null 表示 auto）
-_INT_FIELDS = ("suggest_count",)  # 整数设置
+_BOOL_FIELDS = ("suggest_next", "animate_status", "subagent_inherit_mcp")  # 开关类设置
+_CHOICE_FIELDS = ("api", "reasoning_effort", "subagent_reasoning_effort")  # 选择项
+_INT_FIELDS = (
+    "suggest_count",
+    "subagent_timeout_seconds",
+    "max_subagent_depth",
+    "max_active_subagents",
+)  # 整数设置
+_OPTIONAL_MODEL_FIELDS = ("subagent_model",)  # 可选模型名
 
 
 def save_settings(base: Settings, settings: Settings) -> None:
@@ -161,6 +169,7 @@ def save_settings(base: Settings, settings: Settings) -> None:
         "base_url",
         "proxy",
         "judge_model",
+        *_OPTIONAL_MODEL_FIELDS,
         *_CHOICE_FIELDS,
         *_BOOL_FIELDS,
         *_INT_FIELDS,
@@ -190,10 +199,37 @@ def load_tui_settings(base: Settings) -> Settings:
             return _with_saved_providers(base)
         if "reasoning_effort" in choices:
             choices["reasoning_effort"] = normalize_reasoning_effort(choices["reasoning_effort"])
+        if "subagent_reasoning_effort" in choices:
+            choices["subagent_reasoning_effort"] = normalize_reasoning_effort(
+                choices["subagent_reasoning_effort"]
+            )
         if any(not isinstance(value, int) or isinstance(value, bool) for value in ints.values()):
             return _with_saved_providers(base)
+        optional_models: dict[str, str | None] = {}
+        for key in _OPTIONAL_MODEL_FIELDS:
+            if key in data:
+                raw_model = data.pop(key)
+                if raw_model is None or raw_model == "":
+                    optional_models[key] = None
+                elif isinstance(raw_model, str):
+                    optional_models[key] = normalize_model_name(raw_model, key)
+                else:
+                    return _with_saved_providers(base)
         flags.update(choices)
-        flags.update({k: normalize_suggest_count(v) for k, v in ints.items()})
+        flags.update(optional_models)
+        if "suggest_count" in ints:
+            flags["suggest_count"] = normalize_suggest_count(ints["suggest_count"])
+        if "subagent_timeout_seconds" in ints:
+            val = ints["subagent_timeout_seconds"]
+            flags["subagent_timeout_seconds"] = (
+                val if 1 <= val <= 3600 else DEFAULT_SUBAGENT_TIMEOUT_SECONDS
+            )
+        if "max_subagent_depth" in ints:
+            val = ints["max_subagent_depth"]
+            flags["max_subagent_depth"] = val if 0 <= val <= 5 else DEFAULT_MAX_SUBAGENT_DEPTH
+        if "max_active_subagents" in ints:
+            val = ints["max_active_subagents"]
+            flags["max_active_subagents"] = val if 1 <= val <= 32 else base.max_active_subagents
         if any(not isinstance(flags[k], bool) for k in _BOOL_FIELDS if k in flags) or any(
             v is not None and not isinstance(v, str) for v in data.values()
         ):

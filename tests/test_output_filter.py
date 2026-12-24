@@ -575,3 +575,111 @@ def test_is_read_only_shell_command_accepts_safe_inspect_commands(command: str) 
 def test_is_read_only_shell_command_rejects_mutations_and_unsafe_syntax(command: str) -> None:
     """含写重定向、命令替换、原地改写或测试/变更命令的一律保持串行。"""
     assert output_filter.is_read_only_shell_command(command) is False
+
+
+@pytest.mark.parametrize(
+    ("command", "text"),
+    [
+        ("ps -ef", "\n".join(f"root {i} 1 0 09:00 ? 00:00:00 ./svc_{i}" for i in range(280))),
+        (
+            "systemctl list-unit-files",
+            "\n".join(f"unit-{i}.service enabled enabled" for i in range(300)),
+        ),
+        (
+            "python3 -c 'print(open(\"config.json\").read())'",
+            "{\n" + ",\n".join(f'  "key_{i}": "val_{i}"' for i in range(400)) + "\n}",
+        ),
+        (
+            "ssh root@host 'ls -la /tmp'",
+            "total 100\n"
+            + "\n".join(
+                f"-rw-r--r-- 1 root root 123 Dec 24 09:00 file_{i}.log" for i in range(200)
+            ),
+        ),
+    ],
+)
+def test_structured_outputs_use_head_tail_instead_of_generic_log_fold(
+    command: str, text: str
+) -> None:
+    """JSON / ps / systemctl / ls -l 等结构化输出走 head-tail，不误套 generic-log-fold。"""
+    assert output_filter.detect_pack(command, text) == output_filter.PACK_HEAD_TAIL
+    result = output_filter.compact_output(text, command=command)
+    assert result.pack == output_filter.PACK_HEAD_TAIL
+    assert "[generic-log-fold" not in result.text
+
+
+def test_structured_commands_are_not_auto_parallel_read_only() -> None:
+    """仅用于避开日志折叠的结构化命令不能被误判为自动并发只读命令。"""
+    assert output_filter.is_read_only_shell_command("ps -ef") is False
+    assert output_filter.is_read_only_shell_command("systemctl status foo") is False
+
+
+def test_spill_output_helper_and_already_spilled_flag(tmp_path: Path) -> None:
+    """spill_output 超限脱敏留底；already_spilled=True 仅裁剪不重复写文件。"""
+    from xsgent.agent.result_tools import load_spill, spill_output, spill_root
+    from xsgent.agent.tools import ToolContext
+
+    context = ToolContext(root=tmp_path, spill_dir=tmp_path / "sess")
+    text = "\n".join(
+        ["HEAD-LINE", *[f"match-{i}: {'x' * 60}" for i in range(200)], "token=abc-secret", "TAIL"]
+    )
+    out = spill_output(text, context)
+    assert "HEAD-LINE" in out
+    assert "TAIL" in out
+    assert "abc-secret" not in out
+    assert "ref=out-1" in out
+    assert "TAIL" in load_spill(context, "out-1")
+
+    out_no_dup = spill_output(text, context, already_spilled=True)
+    assert "ref=out-" not in out_no_dup
+    assert list(spill_root(context).glob("out-*.txt")) == [spill_root(context) / "out-1.txt"]
+
+
+def test_media_log_merges_2050_pairs_uuids_and_flags_nested_errors() -> None:
+    """2050 日志：粘连 UUID 合并、DEBUG/INFO 成对合并、嵌套 RUN_ERROR 不被 code=0 掩盖。"""
+    u1 = "16ebac84-deb7-46c1-9537-aa022b072ee7"
+    u2 = "a1503b2a-ebc5-47cb-94cd-8414505be264"
+    log = "\n".join(
+        [
+            f"[19] 2026-12-24 08:53:23 290: DEBUG ../../../../src/component/Antares_plugin.cpp:81, "
+            f"T:10231, [Antares Engine]: Create plugin=shm_recv, id=INPUT_0_{u1} ...",
+            f"[20] 2026-12-24 08:53:23 290: INFO  ../../../../src/component/Antares_plugin.cpp:99, "
+            f"T:10231, [Antares Engine]: Create plugin=shm_recv, id=INPUT_0_{u1} successfully!",
+            f"[26] 2026-12-24 08:53:24 293: DEBUG ../../../../src/component/Antares_plugin.cpp:81, "
+            f"T:10231, [Antares Engine]: Create plugin=shm_recv, id=INPUT_0_{u2} ...",
+            f"[27] 2026-12-24 08:53:24 293: INFO  ../../../../src/component/Antares_plugin.cpp:99, "
+            f"T:10231, [Antares Engine]: Create plugin=shm_recv, id=INPUT_0_{u2} successfully!",
+            "[28] 2026-12-24 08:53:25 100: INFO  [m] [info] <==: POST  200 "
+            '{"code":0,"message":"Success","data":{"taskList":[{"status":"RUN_ERROR"}]},'
+            '"pad":"' + ("x" * 320) + '"}',
+        ]
+    )
+    res = compact_output(log, command="tail -n 200 MediaTransform.log", threshold_chars=100)
+    assert res.pack == PACK_MEDIA
+    assert "  (×4)" in res.text
+    assert "任务 2 个: 16ebac84, a1503b2a" in res.text
+    assert "DEBUG " not in res.text
+    assert "INFO " in res.text
+    assert "RUN_ERROR" in res.text
+    assert "ERROR 1 行" in res.text
+
+
+def test_ffmpeg_topology_dedup_and_progress_span() -> None:
+    """FFmpeg 重复拓扑去重合并，进度行带起止帧与 fps 范围但不暴露旧 frame=     0 行。"""
+    log = "\n".join(
+        [
+            "Input #0, mpegts, from 'udp://127.0.0.1:20000':",
+            "  Stream #0:0[0x21]: Video: h264, yuv420p, 1920x1080",
+            "Input #0, mpegts, from 'udp://127.0.0.1:20001':",
+            "  Stream #0:0[0x21]: Video: h264, yuv420p, 1920x1080",
+            "frame=     0 fps= 25.0 q=0.0 size=       0kB time=00:00:00.00 bitrate=   0.0kbits/s",
+            "frame=   500 fps= 30.0 q=28.0 size=    1024kB time=00:00:20.00 bitrate= 419.4kbits/s",
+        ]
+    )
+    res = compact_output(log, command="ffmpeg -i udp://127.0.0.1:20000", threshold_chars=100)
+    assert res.pack == PACK_MEDIA
+    assert "流拓扑 4 行（去重 2 类）" in res.text
+    assert "帧 0→500" in res.text
+    assert "fps 25..30" in res.text
+    assert "frame=   500" in res.text
+    assert "frame=     0" not in res.text

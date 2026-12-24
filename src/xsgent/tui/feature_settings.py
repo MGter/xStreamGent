@@ -178,7 +178,11 @@ class ExpertsEditor(_ListEditor):
         yield Static("工具范围 / 隔离方式", classes="field-label")
         with Horizontal(classes="model-row"):
             yield Select(
-                [("全部工具", "all"), ("只读工具", "read_only")],
+                [
+                    ("全部工具", "all"),
+                    ("只读 + 沙箱命令", "inspect"),
+                    ("纯只读工具", "read_only"),
+                ],
                 id="expert-tools",
                 allow_blank=False,
             )
@@ -187,8 +191,12 @@ class ExpertsEditor(_ListEditor):
                 id="expert-isolation",
                 allow_blank=False,
             )
-        yield Static("模型（留空继承父代理）", classes="field-label")
+        yield Static("模型（留空继承默认/父代理）", classes="field-label")
         yield Input(id="expert-model")
+        yield Static("思考强度（如 low/medium/high，留空继承）", classes="field-label")
+        yield Input(id="expert-effort")
+        yield Static("超时上限（秒，1-3600，留空继承全局）", classes="field-label")
+        yield Input(id="expert-timeout")
         with Horizontal(classes="switch-row"):
             yield Switch(id="expert-pinned")
             yield Static("常驻：列进主代理提示词，/swarm 优先使用")
@@ -206,12 +214,18 @@ class ExpertsEditor(_ListEditor):
         self.query_one("#expert-tools", Select).value = item.tools
         self.query_one("#expert-isolation", Select).value = item.isolation
         self.query_one("#expert-model", Input).value = item.model or ""
+        self.query_one("#expert-effort", Input).value = item.reasoning_effort or ""
+        self.query_one("#expert-timeout", Input).value = (
+            str(item.timeout_seconds) if item.timeout_seconds is not None else ""
+        )
         self.query_one("#expert-pinned", Switch).value = item.pinned
 
     def read_form(self, item: feat.ExpertConfig) -> feat.ExpertConfig:
         self._sync_picked()
         kept = [name for name in item.skills if name in self._picked]  # 原有顺序不变
         skills = kept + sorted(self._picked - set(kept))
+        raw_timeout = self.query_one("#expert-timeout", Input).value.strip()
+        timeout_val = int(raw_timeout) if raw_timeout.isdecimal() else None
         return item.model_copy(
             update={
                 "name": self.query_one("#expert-name", Input).value.strip(),
@@ -222,6 +236,8 @@ class ExpertsEditor(_ListEditor):
                 "tools": self.query_one("#expert-tools", Select).value,
                 "isolation": self.query_one("#expert-isolation", Select).value,
                 "model": self.query_one("#expert-model", Input).value.strip() or None,
+                "reasoning_effort": self.query_one("#expert-effort", Input).value.strip() or None,
+                "timeout_seconds": timeout_val,
                 "pinned": self.query_one("#expert-pinned", Switch).value,
             }
         )

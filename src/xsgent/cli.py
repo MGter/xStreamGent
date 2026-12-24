@@ -252,6 +252,8 @@ async def _run_agent_turn_unlocked(
         max_subagent_depth=0 if read_only_turn else settings.max_subagent_depth,
         max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
         subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
+        subagent_model=settings.subagent_model,  # 子代理默认模型（None 继承父会话）
+        subagent_reasoning_effort=settings.subagent_reasoning_effort,  # 子代理默认思考强度
         subagent_inherit_mcp=settings.subagent_inherit_mcp,  # 子代理默认不传 MCP
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
         output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）

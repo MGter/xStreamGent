@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, Field
 
 from xsgent.agent.output_filter import redact
-from xsgent.agent.result_tools import save_spill, spill_notice
+from xsgent.agent.result_tools import save_spill, spill_notice, spill_output
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry, truncate_output
 from xsgent.config import WebSearchConfig
 
@@ -372,7 +372,9 @@ def register_web_search_tool(registry: ToolRegistry, config: WebSearchConfig | N
             if fresh or not hits
             else "本次结果均已出现。"
         )
-        return truncate_output(f"{summary}\n{notice}\n新增结果\n{details}")
+        return spill_output(
+            f"{summary}\n{notice}\n新增结果\n{details}", context, already_spilled=True
+        )
 
     async def handler(args: WebSearchArgs, context: ToolContext) -> str:
         return await asyncio.to_thread(run, args, context)
