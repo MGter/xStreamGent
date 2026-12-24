@@ -123,6 +123,11 @@ from xsgent.agent.worktrees import (
     _format_worktree_list,
     worktree_tool_schemas,
 )
+from xsgent.attachments import (
+    Attachment,
+    build_user_content,
+    replace_images_for_text_model,
+)
 from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与子代理限制
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_CONTEXT_TOKENS,
@@ -635,6 +640,7 @@ class Agent:
         features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
         instruction_cleaning: InstructionCleaning | None = None,  # 过长项目指令清洗（None 关闭）
         cleaning_llm: LLM | None = None,  # 清洗用的模型客户端（默认同主循环）
+        supports_vision: bool | None = None,  # 模型是否支持识图（False 时降级图片块，None 透传）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
         on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
@@ -661,6 +667,7 @@ class Agent:
         self._judge_llm = judge_llm if judge_llm is not None else llm
         self._instruction_cleaning = instruction_cleaning
         self._cleaning_llm = cleaning_llm if cleaning_llm is not None else llm
+        self._supports_vision = supports_vision
         if goal_max_rounds <= 0:
             raise ValueError("goal_max_rounds 必须大于 0")
         self._goal_max_rounds = goal_max_rounds
@@ -1150,6 +1157,7 @@ class Agent:
         session: Session,
         question: str,
         *,
+        attachments: Sequence[Attachment] = (),
         trigger: str | None = None,
         swarm_workers: int | None = None,
     ) -> str:
@@ -1202,7 +1210,7 @@ class Agent:
             try:
                 if swarm_workers is not None:
                     self._open_swarm(session, swarm_workers)
-                text = await self._run(session, question)
+                text = await self._run(session, question, attachments=attachments)
             finally:
                 leftover = await self._shutdown_swarm()
             if leftover:
@@ -1279,7 +1287,13 @@ class Agent:
             tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
         return tools
 
-    async def _run(self, session: Session, question: str) -> str:
+    async def _run(
+        self,
+        session: Session,
+        question: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+    ) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。
 
         如果会话里有 active 的 /goal 目标，每轮（一次完整的工具循环）结束后由独立
@@ -1299,8 +1313,12 @@ class Agent:
             if decision.text:
                 prompt = f"{question}\n\n[hook 补充上下文]\n{decision.text}"
         stop_rounds = 0
+        pending_attachments: Sequence[Attachment] = attachments
         while True:
-            text, tool_call_count = await self._run_round(session, prompt)
+            text, tool_call_count = await self._run_round(
+                session, prompt, attachments=pending_attachments
+            )
+            pending_attachments = ()
             if hooks is not None and stop_rounds < MAX_STOP_HOOK_ROUNDS:
                 decision = await hooks.stop(session.id, text)
                 hook_ms = self._record_hook_records(session, decision.records)
@@ -1427,7 +1445,13 @@ class Agent:
             if message:
                 self._on_notice(message)
 
-    async def _run_round(self, session: Session, question: str) -> tuple[str, int]:
+    async def _run_round(
+        self,
+        session: Session,
+        question: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+    ) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
         self._emit_activity(StatusActivity.THINKING, "")
@@ -1450,8 +1474,13 @@ class Agent:
             environment=environment,
             instruction_cleaning=self._instruction_cleaning,
         )
-        # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）
-        session.append_message({"role": "user", "content": question})
+        # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
+        session.append_message(
+            cast(
+                "ChatCompletionMessageParam",
+                {"role": "user", "content": build_user_content(question, attachments)},
+            )
+        )
         if self._output_schema is not None:
             system_prompt += (
                 "\n\n# Structured output\n"
@@ -1464,6 +1493,7 @@ class Agent:
         tools = self._turn_tools(session)
         self._emit_context_snapshot(session, system_prompt, tools)
         notified_trim = False  # 上下文裁剪提示只打印一次
+        notified_vision_drop = False  # 不支持识图时的图片降级提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
         auto_compact_count = 0  # 本回合成功触发自动压缩的次数（用于子代理防空转检测）
@@ -1583,6 +1613,31 @@ class Agent:
                 trimmed = build_request_messages(
                     system_prompt, session.messages, self._max_context_tokens
                 )
+                request_messages = trimmed.messages
+                if self._supports_vision is False:
+                    degraded: list[ChatCompletionMessageParam] = []
+                    dropped_images = 0
+                    for msg in request_messages:
+                        content = cast(dict[str, Any], msg).get("content")
+                        new_content, count = replace_images_for_text_model(
+                            content, model=self._model or session.model or ""
+                        )
+                        if count:
+                            dropped_images += count
+                            copied = dict(cast(dict[str, Any], msg))
+                            copied["content"] = new_content
+                            degraded.append(cast("ChatCompletionMessageParam", copied))
+                        else:
+                            degraded.append(msg)
+                    if dropped_images:
+                        request_messages = degraded
+                        if not notified_vision_drop:
+                            target = self._model or session.model or "当前模型"
+                            self._on_notice(
+                                f"模型 {target} 不支持识图，本次请求已将 {dropped_images} 张图片"
+                                "降级为文字占位（可用 /model 切换到支持识图的模型）。"
+                            )
+                            notified_vision_drop = True
                 was_trimmed = bool(
                     trimmed.dropped_turns
                     or trimmed.shortened_tool_messages
@@ -1624,7 +1679,7 @@ class Agent:
                     "dropped_messages": trimmed.dropped_messages,
                 }
                 turn, usage = await self._collect_turn(
-                    trimmed.messages,
+                    request_messages,
                     tools,
                     session_id=session.id,
                     session=session,

@@ -11,7 +11,7 @@ import contextlib
 import os
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -37,6 +37,12 @@ from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
 from xsgent.app.commands import CompletionContext
+from xsgent.attachments import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    Attachment,
+    attachment_from_dict,
+    extract_message_parts,
+)
 from xsgent.cli import (
     EFFORT_LABELS,
     _handle_goal_command,
@@ -163,14 +169,34 @@ class PendingApproval:
 
 
 @dataclass(frozen=True)
+class QueuedInput:
+    """排队中等待执行的一条用户输入（可附带图片/文件附件）。"""
+
+    text: str
+    attachments: tuple[Attachment, ...] = ()
+
+    def display_text(self) -> str:
+        if not self.attachments:
+            return self.text
+        count = len(self.attachments)
+        tag = f"[{count} 个附件]"
+        return f"{self.text} {tag}".strip()
+
+
+@dataclass(frozen=True)
 class StagedMessage:
     """暂存区里的一条待发送消息：不自动插话，本轮结束后保留等待用户补充或发送。"""
 
     id: str
     text: str
+    attachments: tuple[Attachment, ...] = ()
 
-    def payload(self) -> dict[str, str]:
-        return {"id": self.id, "text": self.text}
+    def payload(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"id": self.id, "text": self.text}
+        if self.attachments:
+            data["attachmentCount"] = len(self.attachments)
+            data["attachmentNames"] = [item.name for item in self.attachments]
+        return data
 
 
 @dataclass(eq=False)
@@ -181,7 +207,7 @@ class View:
     root: Path
     renderer: WebRenderer
     task: asyncio.Task[None] | None = None
-    queue: deque[str] = field(default_factory=deque)
+    queue: deque[str | QueuedInput] = field(default_factory=deque)
     queue_paused: bool = False
     staged: list[StagedMessage] = field(default_factory=list)
     staged_seq: int = 0
@@ -533,6 +559,7 @@ class Hub:
             "archived": session.archived,
             "title": session.title,
             "model": model_with_effort(model_display(self.settings, model_name), effort_value),
+            "vision": model_catalog.model_supports_vision(self.settings, model_name),
             "effort": {
                 "current": effort_key,
                 "override": session.reasoning_effort,
@@ -578,7 +605,10 @@ class Hub:
             "running": view.running,
             "state": view.state,
             "queued": len(view.queue),
-            "queuedItems": list(view.queue),
+            "queuedItems": [
+                item.display_text() if isinstance(item, QueuedInput) else item
+                for item in view.queue
+            ],
             "queuePaused": view.queue_paused,
             "staged": [item.payload() for item in view.staged],
             "suggestions": view.suggestions,
@@ -754,7 +784,13 @@ class Hub:
             data = cast(dict[str, Any], messages[index])
             content = data.get("content")
             same_role = data.get("role") == item.kind
-            if same_role and isinstance(content, str) and content.strip() == wanted:
+            if not same_role:
+                continue
+            if item.kind == "user":
+                plain, _ = extract_message_parts(content)
+                if plain.strip() == wanted:
+                    return index
+            elif isinstance(content, str) and content.strip() == wanted:
                 return index
         return None
 
@@ -832,11 +868,26 @@ class Hub:
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
         text = _text(args, "text").strip()
-        if not text:
+        raw_attachments = args.get("attachments")
+        attachments: list[Attachment] = []
+        if raw_attachments is not None:
+            if not isinstance(raw_attachments, list):
+                raise HubError("参数 attachments 不合法")
+            if len(raw_attachments) > MAX_ATTACHMENTS_PER_MESSAGE:
+                raise HubError(f"单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件")
+            for raw in raw_attachments:
+                if not isinstance(raw, dict):
+                    raise HubError("附件格式不合法")
+                try:
+                    attachments.append(attachment_from_dict(raw))
+                except ValueError as exc:
+                    raise HubError(str(exc)) from exc
+        attachment_tuple = tuple(attachments)
+        if not text and not attachment_tuple:
             return {}
         command, _, argument = text.partition(" ")
         argument = argument.strip()
-        canonical = commands.resolve(command)
+        canonical = commands.resolve(command) if text and not attachment_tuple else None
         if canonical == "/ssh":
             if argument not in ("", "local"):
                 parse_ssh_destination(argument)
@@ -880,12 +931,19 @@ class Hub:
             return {}
         if view.running and canonical == "/permission" and argument in PRESETS:
             self._switch_permission(view, argument)  # 排队的话整个回合仍按旧权限跑
-        elif view.running and not text.startswith("/"):
+        elif view.running and (attachment_tuple or not text.startswith("/")):
             mode = _text(args, "mode", "stage")
             if mode == "inject":
-                self._inject_or_queue(view, text)
+                if attachment_tuple:
+                    view.queue.append(QueuedInput(text, attachment_tuple))
+                    view.renderer.aside(
+                        f"带图片的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
+                    )
+                    self._changed(view)
+                else:
+                    self._inject_or_queue(view, text)
             elif mode == "stage":
-                item = self._stage_message(view, text)
+                item = self._stage_message(view, text, attachment_tuple)
                 return {"staged": item.payload()}
             else:
                 raise HubError(f"不支持的发送模式：{mode}")
@@ -894,13 +952,18 @@ class Hub:
             view.renderer.aside(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
             self._changed(view)
         else:
-            self._start_input(view, text)
+            self._start_input(view, text, attachments=attachment_tuple)
         return {}
 
-    def _stage_message(self, view: View, text: str) -> StagedMessage:
+    def _stage_message(
+        self,
+        view: View,
+        text: str,
+        attachments: tuple[Attachment, ...] = (),
+    ) -> StagedMessage:
         """把消息放进暂存区：不直接插入当前回合，本轮结束后也保留供用户补充。"""
         view.staged_seq += 1
-        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text)
+        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
         view.staged.append(item)
         self._changed(view)
         return item
@@ -931,8 +994,15 @@ class Hub:
             raise HubError("会话已归档，请先恢复再运行")
         item = self._pop_staged(view, _text(args, "id"))
         if view.running:
+            if item.attachments:
+                view.queue.append(QueuedInput(item.text, item.attachments))
+                view.renderer.aside(
+                    f"带图片的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
+                )
+                self._changed(view)
+                return {"mode": "queued"}
             return {"mode": self._inject_or_queue(view, item.text)}
-        self._start_input(view, item.text)
+        self._start_input(view, item.text, attachments=item.attachments)
         return {"mode": "started"}
 
     async def op_staged__take(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -941,16 +1011,23 @@ class Hub:
         view = self._view(args)
         item = self._pop_staged(view, _text(args, "id"))
         self._changed(view)
-        return {"text": item.text}
+        result: dict[str, Any] = {"text": item.text}
+        if item.attachments:
+            result["attachments"] = [att.payload() for att in item.attachments]
+        return result
 
     async def op_staged__take_all(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """按顺序取出全部暂存消息，供用户在输入框里统一补充或合并发送。"""
         del client
         view = self._view(args)
-        texts = [item.text for item in view.staged]
+        texts = [item.text for item in view.staged if item.text]
+        attachments = [att.payload() for item in view.staged for att in item.attachments]
         view.staged.clear()
         self._changed(view)
-        return {"text": "\n\n".join(texts)}
+        result: dict[str, Any] = {"text": "\n\n".join(texts)}
+        if attachments:
+            result["attachments"] = attachments
+        return result
 
     async def op_staged__remove(self, client: Client, args: dict[str, Any]) -> None:
         """从暂存区删除一条消息。"""
@@ -959,12 +1036,22 @@ class Hub:
         self._pop_staged(view, _text(args, "id"))
         self._changed(view)
 
-    def _start_input(self, view: View, text: str) -> None:
-        _log.info("任务开始 session=%s %s", view.session.id, preview(text, 40))
+    def _start_input(
+        self,
+        view: View,
+        text: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+    ) -> None:
+        att_tuple = tuple(attachments)
+        summary = f"{text} [{len(att_tuple)}附件]".strip() if att_tuple else text
+        _log.info("任务开始 session=%s %s", view.session.id, preview(summary, 40))
         view.state = "running"
-        view.asked = not text.startswith("/")
+        view.asked = bool(att_tuple) or not text.startswith("/")
         self._cancel_suggestions(view)
-        view.task = self._spawn(self._run_input(view, text), f"turn-{view.session.id}")
+        view.task = self._spawn(
+            self._run_input(view, text, attachments=att_tuple), f"turn-{view.session.id}"
+        )
         view.task.add_done_callback(partial(self._cancelled_early, view))
         self._changed(view)
 
@@ -975,12 +1062,18 @@ class Hub:
             view.state = "cancelled"
             self._turn_finished(view)
 
-    async def _run_input(self, view: View, text: str) -> None:
+    async def _run_input(
+        self,
+        view: View,
+        text: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+    ) -> None:
         try:
-            if text.startswith("/"):
+            if not attachments and text.startswith("/"):
                 await self._execute_slash(view, text)
             else:
-                await self._execute_turn(view, text)
+                await self._execute_turn(view, text, attachments=attachments)
             if view.state == "running":
                 view.state = "done"
         except asyncio.CancelledError:
@@ -1008,7 +1101,11 @@ class Hub:
             title = view.session.title or view.session.id[-8:]
             self._toast(f"会话「{title}」{'出错' if view.state == 'failed' else '已完成'}")
         if view.queue and view.state != "cancelled" and not view.queue_paused:
-            self._start_input(view, view.queue.popleft())
+            nxt = view.queue.popleft()
+            if isinstance(nxt, QueuedInput):
+                self._start_input(view, nxt.text, attachments=nxt.attachments)
+            else:
+                self._start_input(view, nxt)
         elif view.asked and view.state == "done" and self.settings.suggest_next:
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
         self._changed(view)
@@ -1044,6 +1141,7 @@ class Hub:
         view: View,
         question: str,
         *,
+        attachments: Sequence[Attachment] = (),
         swarm_workers: int | None = None,
         read_only_turn: bool = False,
     ) -> None:
@@ -1052,7 +1150,8 @@ class Hub:
         change = await asyncio.to_thread(view.session.sync_external)
         if change is not None:
             self._apply_external(view, change)
-        renderer.user(question)
+        images = [a.data_url for a in attachments if a.kind == "image" and a.data_url]
+        renderer.user(question, images=images)
         try:
             registry = workspace_registry(
                 view.root,
@@ -1071,6 +1170,7 @@ class Hub:
                 registry,
                 view.session,
                 renderer,
+                attachments=attachments,
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
@@ -1137,7 +1237,11 @@ class Hub:
                     event = {"type": "switch", "from": previous.id, "session": previous.id}
                     client.send({**event, "snapshot": self._snapshot(fresh)})
             if fresh.queue:
-                self._start_input(fresh, fresh.queue.popleft())
+                nxt = fresh.queue.popleft()
+                if isinstance(nxt, QueuedInput):
+                    self._start_input(fresh, nxt.text, attachments=nxt.attachments)
+                else:
+                    self._start_input(fresh, nxt)
 
     async def op_interrupt(self, client: Client, args: dict[str, Any]) -> None:
         del client
@@ -1167,7 +1271,11 @@ class Hub:
             return {"resumed": False}
         view.queue_paused = False
         if not view.running:
-            self._start_input(view, view.queue.popleft())
+            nxt = view.queue.popleft()
+            if isinstance(nxt, QueuedInput):
+                self._start_input(view, nxt.text, attachments=nxt.attachments)
+            else:
+                self._start_input(view, nxt)
         self._changed(view)
         return {"resumed": True}
 

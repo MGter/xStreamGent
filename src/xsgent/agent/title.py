@@ -29,10 +29,14 @@ _SOURCE_CHARS = 800  # 摘要输入最多取每个角色多少字符，避免标
 
 
 def _message_text(message: ChatCompletionMessageParam) -> str:
-    """从消息里取文本内容；非文本（例如多模态）内容忽略。"""
+    """从消息里取文本内容；含图片的多模态消息只取文本并附占位。"""
     content = message.get("content")
     if isinstance(content, str):
         return " ".join(content.split())
+    if isinstance(content, list):
+        from xsgent.attachments import content_plain_text
+
+        return " ".join(content_plain_text(content).split())
     return ""
 
 

@@ -30,6 +30,7 @@ from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.agent.stats import build_metrics_snapshot, sparkline
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
+from xsgent.attachments import Attachment, extract_message_parts, format_size
 from xsgent.cli import SLASH_COMMANDS, _slash_candidates
 from xsgent.config import DEFAULT_USER_NAME, ModelPrice, Settings, model_display
 from xsgent.llm import TokenUsage, ToolCall
@@ -198,11 +199,18 @@ class WelcomeBanner(Static):
 
 
 class UserMessage(Static):
-    """用户提问块：与助手消息同样的“图标 名称”行 + 缩进正文，浅底色区分提问边界。"""
+    """用户提问块：与助手消息同样的“图标 名称”行 + 附件标签 + 缩进正文，浅底色区分提问边界。"""
 
     can_focus = False
 
-    def __init__(self, name: str, message: str) -> None:
+    def __init__(
+        self,
+        name: str,
+        message: str,
+        *,
+        attachments: tuple[Attachment, ...] | list[Attachment] = (),
+        image_count: int = 0,
+    ) -> None:
         self.text = message  # 原文：右键菜单复制/引用/分支用
         # 对应的会话消息对象（回放时填入）；实时渲染的为 None，分支时按原文匹配
         self.message: ChatCompletionMessageParam | None = None
@@ -210,7 +218,15 @@ class UserMessage(Static):
         body = Text()
         body.append("● ", style="bold #6cb6ff")
         body.append(name or "user", style="bold #6cb6ff")
-        for line in message.splitlines() or [message]:
+        if attachments:
+            for item in attachments:
+                icon = "🖼" if item.kind == "image" else "📄"
+                size_text = f" ({format_size(item.size)})" if item.size > 0 else ""
+                body.append(f"\n  {icon} {item.name}{size_text}", style="dim #6cb6ff")
+        elif image_count > 0:
+            body.append(f"\n  🖼 [{image_count} 张图片]", style="dim #6cb6ff")
+        lines = message.splitlines() if message else ([] if (attachments or image_count) else [""])
+        for line in lines:
             body.append(f"\n  {line}")
         super().__init__(body, classes="message user")
 
@@ -629,10 +645,12 @@ def transcript_widgets(
     if role == "user":
         if is_checkpoint_message(message):
             widgets.append(SystemLine("（更早的对话已压缩为检查点摘要）"))
-        elif text:
-            user_widget = UserMessage(user_name, text)
-            user_widget.message = message
-            widgets.append(user_widget)
+        else:
+            plain, images = extract_message_parts(content)
+            if plain or images:
+                user_widget = UserMessage(user_name, plain, image_count=len(images))
+                user_widget.message = message
+                widgets.append(user_widget)
     elif role == "assistant":
         if text:
             assistant_widget = AssistantMessage(agent_name, text)
@@ -1201,6 +1219,124 @@ class _StagedAction(Static):
             bar = bar.parent
         if bar is not None:
             bar.post_message(StagedBar.Triggered(self._item_id, self._action))
+
+
+class _AttachChip(Static):
+    """单个待发送附件标签，避免动态重建时出现 Textual DuplicateIds。"""
+
+    def __init__(self, index: int, label: str, *, tooltip: str = "") -> None:
+        super().__init__(label, markup=False, classes="attach-chip")
+        self.attachment_index = index
+        if tooltip:
+            self.tooltip = tooltip
+
+
+class AttachmentBar(Horizontal):
+    """聊天输入框上方的附件栏：常驻 [↑ 上传] 按钮与待发送的图片/文件标签。"""
+
+    can_focus = False
+
+    DEFAULT_CSS = """
+    AttachmentBar {
+        height: auto;
+        min-height: 1;
+        margin: 0 2;
+        padding: 0;
+        align: left middle;
+    }
+    AttachmentBar #composer-upload-btn {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        background: $boost;
+        color: $primary;
+        text-style: bold;
+    }
+    AttachmentBar #composer-upload-btn:hover {
+        background: $primary;
+        color: $background;
+    }
+    AttachmentBar .attach-chip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin-left: 1;
+        background: $surface;
+        color: $foreground;
+    }
+    AttachmentBar .attach-chip:hover {
+        background: $boost;
+        color: $error;
+    }
+    AttachmentBar .attach-vision-warn {
+        width: auto;
+        height: 1;
+        margin-left: 1;
+        color: $warning;
+    }
+    """
+
+    class UploadRequested(Message):
+        """用户点击了输入框上方的上传按钮。"""
+
+    class RemoveRequested(Message):
+        """用户点击某个待发送附件标签以移除它。"""
+
+        def __init__(self, index: int) -> None:
+            super().__init__()
+            self.index = index
+
+    def __init__(self) -> None:
+        super().__init__(id="attachment-bar")
+        self._signature: tuple[tuple[str, ...], bool | None] | None = None
+
+    def compose(self) -> ComposeResult:
+        btn = Static("↑ 上传图片/文件", markup=False, id="composer-upload-btn")
+        btn.tooltip = "选择或输入本机图片/文件路径附加到下一条消息"
+        yield btn
+
+    def refresh_attachments(
+        self,
+        attachments: list[Attachment],
+        *,
+        vision: bool | None = None,
+    ) -> None:
+        names = tuple(item.summary() for item in attachments)
+        sig = (names, vision)
+        if sig == self._signature:
+            return
+        self._signature = sig
+        for child in list(self.children):
+            if child.id != "composer-upload-btn":
+                child.remove()
+        for index, item in enumerate(attachments):
+            icon = "🖼" if item.kind == "image" else "📄"
+            chip = _AttachChip(
+                index,
+                f"{icon} {item.name} ×",
+                tooltip=f"{item.summary()}（点击移除）",
+            )
+            self.mount(chip)
+        has_image = any(item.kind == "image" for item in attachments)
+        if has_image and vision is False:
+            self.mount(
+                Static(
+                    "⚠ 当前模型不支持识图，发送时将降级为文字占位",
+                    markup=False,
+                    classes="attach-vision-warn",
+                )
+            )
+
+    def on_click(self, event: Click) -> None:
+        widget = event.widget
+        if widget is None:
+            return
+        if widget.id == "composer-upload-btn":
+            event.stop()
+            self.post_message(self.UploadRequested())
+        elif isinstance(widget, _AttachChip):
+            event.stop()
+            self.post_message(self.RemoveRequested(widget.attachment_index))
 
 
 class StagedBar(Vertical):

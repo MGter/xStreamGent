@@ -36,7 +36,7 @@ from textual.widget import Widget
 from textual.widgets import Input, OptionList, Static, TextArea
 from textual.worker import Worker
 
-from xsgent import __version__, persona
+from xsgent import __version__, model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.loop import AgentError
@@ -54,6 +54,12 @@ from xsgent.agent.session import (
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
 from xsgent.app.zmodem import TransferResult
+from xsgent.attachments import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    Attachment,
+    attachment_from_path,
+    extract_message_parts,
+)
 from xsgent.cli import (
     SLASH_COMMANDS,
     _handle_goal_command,
@@ -70,7 +76,7 @@ from xsgent.cli import (
     swarm_command,
     system_prompt_preview,
 )
-from xsgent.config import Settings, model_display
+from xsgent.config import Settings, model_display, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.llm import LLMError, ToolCall, preload_sdk
 from xsgent.logs import get_logger, install_asyncio_handler, preview
@@ -125,6 +131,7 @@ from xsgent.tui.screens import (
     SettingsScreen,
     SubagentDetailScreen,
     ThemeScreen,
+    UploadAttachmentScreen,
 )
 from xsgent.tui.terminal_panel import TerminalPanel, TerminalView
 from xsgent.tui.theme import (
@@ -140,6 +147,7 @@ from xsgent.tui.widgets import (
     WORKSPACE_OPTION_PREFIX,
     ActivityBar,
     AssistantMessage,
+    AttachmentBar,
     GoalBar,
     JumpToLatest,
     MetricsPanel,
@@ -220,11 +228,25 @@ class _PendingApproval:
 
 
 @dataclass(frozen=True)
+class QueuedInput:
+    """排队中等待执行的用户输入（可含附件）。"""
+
+    text: str
+    attachments: tuple[Attachment, ...] = ()
+
+
+@dataclass(frozen=True)
 class StagedMessage:
     """暂存区里的一条待发送消息：不自动插话，本轮结束后保留等待用户补充或发送。"""
 
     id: str
     text: str
+    attachments: tuple[Attachment, ...] = ()
+
+    def display_text(self) -> str:
+        if not self.attachments:
+            return self.text
+        return f"{self.text} [附件×{len(self.attachments)}]".strip()
 
 
 @dataclass(eq=False)
@@ -241,9 +263,10 @@ class SessionView:
     resumed: bool = False
     scroll: VerticalScroll | None = None
     worker: Worker[None] | None = None
-    queue: deque[str] = field(default_factory=deque)
+    queue: deque[str | QueuedInput] = field(default_factory=deque)
     staged: list[StagedMessage] = field(default_factory=list)
     staged_seq: int = 0
+    pending_attachments: list[Attachment] = field(default_factory=list)
     # 回合中插话：用户显式选择“直接插入”后，在下一次模型请求前交给模型（H6）
     interjections: deque[str] = field(default_factory=deque)
     approvals: list[_PendingApproval] = field(default_factory=list)
@@ -839,6 +862,7 @@ class XsgentApp(App[None]):
                     yield GoalBar()
                     yield ActivityBar()
                     yield StagedBar()
+                    yield AttachmentBar()
                     with Horizontal(id="composer"):
                         yield Static(Text("❯ ", style="bold #e5a93c"), id="prompt-prefix")
                         yield PromptInput(
@@ -1136,6 +1160,7 @@ class XsgentApp(App[None]):
             metrics = self.query_one(MetricsPanel)
             if metrics.display:
                 self._refresh_metrics_panel(metrics)
+        self._refresh_attachment_bar()
 
     def _refresh_metrics_panel(
         self, panel: MetricsPanel, *, live_tok_per_s: float = 0.0
@@ -1889,8 +1914,14 @@ class XsgentApp(App[None]):
         wanted = target.text.strip()
         for index in range(len(messages) - 1, -1, -1):
             data = cast(dict[str, Any], messages[index])
+            if data.get("role") != role:
+                continue
             content = data.get("content")
-            if data.get("role") == role and isinstance(content, str) and content.strip() == wanted:
+            if role == "user":
+                plain, _ = extract_message_parts(content)
+                if plain.strip() == wanted:
+                    return index
+            elif isinstance(content, str) and content.strip() == wanted:
                 return index
         return None
 
@@ -2294,6 +2325,7 @@ class XsgentApp(App[None]):
         self._refresh_slash_menu()
         self._refresh_suggestions()
         self._refresh_staged_bar()
+        self._refresh_attachment_bar()
         if self._panels["chat"].display:
             prompt.focus()
         self._save_workspace_state()
@@ -2552,18 +2584,78 @@ class XsgentApp(App[None]):
             f" · {self.key_label('help')} 快捷键"
         )
 
+    def _refresh_attachment_bar(self) -> None:
+        with contextlib.suppress(NoMatches):
+            view = self._view
+            model = view.session.model or self._settings.model
+            vision = model_catalog.model_supports_vision(self._settings, model)
+            self.query_one(AttachmentBar).refresh_attachments(
+                view.pending_attachments, vision=vision
+            )
+
+    def _session_uploads_dir(self, view: SessionView) -> Path:
+        return xsgent_home() / "uploads" / view.session.id
+
+    def action_open_upload(self) -> None:
+        """打开图片/文件上传选择弹窗，选中后挂入当前会话的待发送附件栏。"""
+        if isinstance(self.screen, ModalScreen):
+            return
+        view = self._view
+        if len(view.pending_attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+            self.notify(
+                f"单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件",
+                severity="warning",
+            )
+            return
+
+        def done(picked: Path | None) -> None:
+            if picked is None:
+                return
+            try:
+                att = attachment_from_path(
+                    picked,
+                    root=view.root,
+                    session_uploads_dir=self._session_uploads_dir(view),
+                )
+            except (OSError, ValueError) as exc:
+                self.notify(f"无法添加附件：{exc}", severity="error")
+                return
+            view.pending_attachments.append(att)
+            if view is self._view:
+                self._refresh_attachment_bar()
+            kind_label = "图片" if att.kind == "image" else "文件"
+            self.notify(f"已添加{kind_label}：{att.summary()}")
+
+        self.push_screen(UploadAttachmentScreen(view.root), done)
+
+    def on_attachment_bar_upload_requested(self, event: AttachmentBar.UploadRequested) -> None:
+        event.stop()
+        self.action_open_upload()
+
+    def on_attachment_bar_remove_requested(self, event: AttachmentBar.RemoveRequested) -> None:
+        event.stop()
+        view = self._view
+        if 0 <= event.index < len(view.pending_attachments):
+            view.pending_attachments.pop(event.index)
+            self._refresh_attachment_bar()
+
     def _refresh_staged_bar(self) -> None:
         with contextlib.suppress(NoMatches):
             view = self._view
             self.query_one(StagedBar).refresh_items(
-                [(item.id, item.text) for item in view.staged],
+                [(item.id, item.display_text()) for item in view.staged],
                 running=view.running,
             )
 
-    def _stage_message(self, view: SessionView, text: str) -> StagedMessage:
+    def _stage_message(
+        self,
+        view: SessionView,
+        text: str,
+        attachments: tuple[Attachment, ...] = (),
+    ) -> StagedMessage:
         """把消息放进暂存区：不直接插入当前回合，本轮结束后也保留供用户补充。"""
         view.staged_seq += 1
-        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text)
+        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
         view.staged.append(item)
         if view is self._view:
             self._refresh_staged_bar()
@@ -2583,22 +2675,30 @@ class XsgentApp(App[None]):
         if item is None:
             return
         if event.action == "inject":
-            if view.running and view.asked:
+            if item.attachments and view.running:
+                view.queue.append(QueuedInput(item.text, item.attachments))
+                view.renderer.info(
+                    f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
+                )
+            elif view.running and view.asked:
                 view.interjections.append(item.text)
                 view.renderer.info(f"直接插入（下一次模型请求前送达）：{item.text}")
             elif view.running:
                 view.queue.append(item.text)
                 view.renderer.info(f"当前正在执行命令，已排队等待结束后执行：{item.text}")
             else:
-                self._start_input(view, item.text)
+                self._start_input(view, item.text, attachments=item.attachments)
         elif event.action == "take":
+            if item.attachments:
+                view.pending_attachments.extend(item.attachments)
+                self._refresh_attachment_bar()
             with contextlib.suppress(NoMatches):
                 prompt = self.query_one("#prompt", PromptInput)
                 prompt._reset_completion()
                 prompt.value = (
                     f"{prompt.value.rstrip()}\n\n{item.text}"
-                    if prompt.value.strip()
-                    else item.text
+                    if prompt.value.strip() and item.text
+                    else (item.text or prompt.value)
                 )
                 prompt.cursor_position = len(prompt.value)
                 prompt.focus()
@@ -2643,7 +2743,11 @@ class XsgentApp(App[None]):
             verdict = "出错" if view.state == "failed" else "已完成"
             self.notify(f"后台会话「{title}」{verdict}")
         if view.queue and view.state != "cancelled":
-            self._start_input(view, view.queue.popleft())
+            nxt = view.queue.popleft()
+            if isinstance(nxt, QueuedInput):
+                self._start_input(view, nxt.text, attachments=nxt.attachments)
+            else:
+                self._start_input(view, nxt)
         elif view.asked and view.state == "done" and self._settings.suggest_next:
             self._start_suggestions(view)
         if not background:
@@ -2668,46 +2772,53 @@ class XsgentApp(App[None]):
 
     async def on_prompt_input_submitted(self, event: PromptInput.Submitted) -> None:
         text = event.value.strip()
-        if not text:
+        view = self._view
+        attachments = tuple(view.pending_attachments)
+        if not text and not attachments:
             return
         prompt = self.query_one("#prompt", PromptInput)
         prompt.value = ""
-        prompt.remember(text)
+        if text:
+            prompt.remember(text)
+        if attachments:
+            view.pending_attachments.clear()
+            self._refresh_attachment_bar()
         self._exit_armed_at = None
         with contextlib.suppress(NoMatches):
             self.query_one(SlashMenu).hide()
-        view = self._view
         _log.info(
-            "提交输入 session=%s %s %d字%s",
+            "提交输入 session=%s %s %d字 附件%d%s",
             view.session.id,
-            "命令" if text.startswith("/") else "提问",
+            "命令" if (not attachments and text.startswith("/")) else "提问",
             len(text),
+            len(attachments),
             f"（排队第{len(view.queue) + 1}条）" if view.running else "",
         )
         _log.debug("输入全文 session=%s：%s", view.session.id, text)
-        command, _, argument = text.partition(" ")
-        if command == "/remote":
-            self.run_worker(self._remote_command(view, argument.strip()), group="remote")
-            return
-        if command == "/ssh":
-            self._ssh_command(view, argument.strip())
-            return
-        if command == "/download":
-            self._download_command(view, argument.strip())
-            return
-        canonical = commands.resolve(command)
-        if canonical == "/config":
-            self.action_settings()
-            return
-        if canonical == "/theme":
-            self._theme_command(view, argument.strip())
-            return
-        if canonical == "/copy":
-            self._copy_command(view, argument.strip())
-            return
-        if view.running and not text.startswith("/"):
+        if not attachments:
+            command, _, argument = text.partition(" ")
+            if command == "/remote":
+                self.run_worker(self._remote_command(view, argument.strip()), group="remote")
+                return
+            if command == "/ssh":
+                self._ssh_command(view, argument.strip())
+                return
+            if command == "/download":
+                self._download_command(view, argument.strip())
+                return
+            canonical = commands.resolve(command)
+            if canonical == "/config":
+                self.action_settings()
+                return
+            if canonical == "/theme":
+                self._theme_command(view, argument.strip())
+                return
+            if canonical == "/copy":
+                self._copy_command(view, argument.strip())
+                return
+        if view.running and (attachments or not text.startswith("/")):
             # 运行中发出的普通消息默认放入暂存区，不直接插入当前回合；用户可点 ↑ 直接插入
-            self._stage_message(view, text)
+            self._stage_message(view, text, attachments=attachments)
             self.notify("已放入暂存区，点 ↑ 可直接插入当前回合")
             return
         if view.running:
@@ -2716,7 +2827,7 @@ class XsgentApp(App[None]):
             view.renderer.info(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
             self.refresh_sessions()
             return
-        self._start_input(view, text)
+        self._start_input(view, text, attachments=attachments)
 
     def _theme_command(self, view: SessionView, argument: str) -> None:
         """/theme：列出或切换 TUI 配色；名字不对时报错并列出全部可用配色。"""
@@ -2799,21 +2910,29 @@ class XsgentApp(App[None]):
         self._armed_panel = "terminal"
         self._focus_panel("terminal", panel)
 
-    def _start_input(self, view: SessionView, text: str) -> None:
+    def _start_input(
+        self,
+        view: SessionView,
+        text: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+    ) -> None:
         """在 view 的会话里开始执行一条输入（提问或斜杠命令），不阻塞界面。"""
+        att_tuple = tuple(attachments)
+        summary = f"{text} [附件×{len(att_tuple)}]".strip() if att_tuple else text
         _log.info(
             "任务开始 session=%s %s 后台=%s 同时运行=%d",
             view.session.id,
-            preview(text, 40),
+            preview(summary, 40),
             view is not self._view,
             sum(1 for item in self._views.values() if item.running) + 1,
         )
         view.state = "running"
         view.started_at = time.monotonic()
-        view.asked = not text.startswith("/")
+        view.asked = bool(att_tuple) or not text.startswith("/")
         self._clear_suggestions(view)
         view.worker = self.run_worker(
-            self._run_input(view, text),
+            self._run_input(view, text, attachments=att_tuple),
             name=f"turn:{view.session.id}",
             group=f"turn:{view.session.id}",
             exit_on_error=False,
@@ -2910,6 +3029,7 @@ class XsgentApp(App[None]):
         view: SessionView,
         question: str,
         *,
+        attachments: Sequence[Attachment] = (),
         swarm_workers: int | None = None,
         read_only_turn: bool = False,
     ) -> None:
@@ -2919,7 +3039,7 @@ class XsgentApp(App[None]):
         change = view.session.sync_external()
         if change is not None:
             await self._apply_external(view, change)
-        renderer.user(question)
+        renderer.user(question, attachments=attachments)
         with contextlib.suppress(NoMatches):
             self.query_one(WelcomeBanner).started = view.session.id
         self.refresh_status()  # 开始对话：顶部状态卡收成一行
@@ -2941,6 +3061,7 @@ class XsgentApp(App[None]):
                 registry,
                 view.session,
                 renderer,
+                attachments=attachments,
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
@@ -2959,14 +3080,20 @@ class XsgentApp(App[None]):
             renderer.info(renderer.cancel_message(), style="#d29922")
             raise
 
-    async def _run_input(self, view: SessionView, text: str) -> None:
+    async def _run_input(
+        self,
+        view: SessionView,
+        text: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+    ) -> None:
         """worker 主体：执行一条输入，结束后收尾（排队的下一条由 _turn_finished 启动）。"""
         keep_going = True
         try:
-            if text.startswith("/"):
+            if not attachments and text.startswith("/"):
                 keep_going = await self._execute_slash(view, text)
             else:
-                await self._execute_turn(view, text)
+                await self._execute_turn(view, text, attachments=attachments)
             if view.state == "running":
                 view.state = "done"
         except asyncio.CancelledError:

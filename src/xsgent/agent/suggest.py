@@ -42,6 +42,10 @@ def _message_text(message: ChatCompletionMessageParam) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return " ".join(content.split())
+    if isinstance(content, list):
+        from xsgent.attachments import content_plain_text
+
+        return " ".join(content_plain_text(content).split())
     return ""
 
 

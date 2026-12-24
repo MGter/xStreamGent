@@ -13,11 +13,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from textual.widget import Widget
 from textual.widgets import Markdown
 
+from xsgent.attachments import Attachment
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import (
     StatusActivity,
@@ -136,9 +138,9 @@ class TuiRenderer:
         if permission is not None:
             self._permission = permission
 
-    def user(self, message: str) -> None:
+    def user(self, message: str, *, attachments: Sequence[Attachment] = ()) -> None:
         self._last_usage_footer = None
-        self._queue.put_nowait(("user", message))
+        self._queue.put_nowait(("user", (message, tuple(attachments))))
 
     def text(self, chunk: str) -> None:
         if chunk:
@@ -239,7 +241,13 @@ class TuiRenderer:
 
     async def _dispatch(self, kind: str, payload: Any) -> None:
         if kind == "user":  # 自己提问：不管翻到哪里都回到最新
-            await self._mount(UserMessage(self.user_name, payload), force=True)
+            if isinstance(payload, tuple):
+                text, atts = payload
+            else:
+                text, atts = payload, ()
+            await self._mount(
+                UserMessage(self.user_name, text, attachments=atts), force=True
+            )
         elif kind == "text":
             await self._write_text(payload)
         elif kind == "tool_call":

@@ -5,13 +5,14 @@ from __future__ import annotations
 import itertools
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.app.downloads import file_argument
+from xsgent.attachments import extract_message_parts
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import (
     StatusActivity,
@@ -140,13 +141,23 @@ def replay_items(
     for index, message in enumerate(messages[start:], start):
         data = cast(dict[str, Any], message)
         role, content = data.get("role"), data.get("content")
-        text = content if isinstance(content, str) else ""
+        if role == "user":
+            text, images = extract_message_parts(content)
+        else:
+            text = content if isinstance(content, str) else ""
+            images = []
         if role == "user" and is_checkpoint_message(message):
             note = {"level": "info", "text": "（更早的对话已压缩为检查点摘要）"}
             items.append(Item(f"m{index}", "system", note))
-        elif role in ("user", "assistant") and text:
-            name = user_name if role == "user" else agent_name
-            items.append(Item(f"m{index}", role, {"name": name, "text": text}, message=message))
+        elif role == "user" and (text or images):
+            payload: dict[str, Any] = {"name": user_name, "text": text}
+            if images:
+                payload["images"] = images
+            items.append(Item(f"m{index}", "user", payload, message=message))
+        elif role == "assistant" and text:
+            items.append(
+                Item(f"m{index}", "assistant", {"name": agent_name, "text": text}, message=message)
+            )
         if role == "assistant":
             for number, raw in enumerate(data.get("tool_calls") or []):
                 function = raw.get("function") if isinstance(raw, dict) else None
@@ -282,10 +293,13 @@ class WebRenderer:
         self._model = model if model is not None else self._model
         self._permission = permission if permission is not None else self._permission
 
-    def user(self, message: str) -> None:
+    def user(self, message: str, *, images: Sequence[str] = ()) -> None:
         self._stream = None
         self._usage = None
-        self._add("user", {"name": self.user_name, "text": message})
+        data: dict[str, Any] = {"name": self.user_name, "text": message}
+        if images:
+            data["images"] = list(images)
+        self._add("user", data)
 
     def text(self, chunk: str) -> None:
         if not chunk:

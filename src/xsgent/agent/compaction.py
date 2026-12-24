@@ -130,12 +130,16 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _content_text(message: ChatCompletionMessageParam) -> str:
-    """取消息正文的字符串形式；多模态等复杂结构先序列化。"""
+    """取消息正文的字符串形式；图片块替换为简短占位（不把 base64 塞进摘要请求）。"""
     content = _as_dict(message).get("content")
     if isinstance(content, str):
         return content
     if content is None:
         return ""
+    if isinstance(content, list):
+        from xsgent.attachments import content_plain_text
+
+        return content_plain_text(content)
     return json.dumps(content, ensure_ascii=False, default=str)
 
 

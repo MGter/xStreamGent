@@ -51,6 +51,7 @@ const ICONS = {
   clock: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 7v5l3.5 2",
   play: "M8 5l11 7-11 7z",
   power: "M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0",
+  image: "M4 5h16v14H4zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM20 15l-4.5-4.5L7 19",
 };
 
 export function icon(name) {

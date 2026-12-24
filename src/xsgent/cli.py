@@ -90,6 +90,7 @@ from xsgent.status import StatusPhase  # 任务活动阶段
 
 if TYPE_CHECKING:
     from xsgent.agent.instruction_cleaning import InstructionCleaning
+    from xsgent.attachments import Attachment
     from xsgent.remote.client import RemoteWorkspace
     from xsgent.remote.target import RemoteTarget
 
@@ -101,6 +102,7 @@ async def _run_agent_turn(
     session: Session,
     printer: ChatRenderer,
     *,
+    attachments: Sequence[Attachment] = (),
     responders: Sequence[ApprovalResponder] | None = None,
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
@@ -126,6 +128,7 @@ async def _run_agent_turn(
             registry,
             session,
             printer,
+            attachments=attachments,
             responders=responders,
             extensions=extensions,
             take_interjections=take_interjections,
@@ -144,6 +147,7 @@ async def _run_agent_turn_unlocked(
     session: Session,
     printer: ChatRenderer,
     *,
+    attachments: Sequence[Attachment] = (),
     responders: Sequence[ApprovalResponder] | None = None,
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
@@ -249,6 +253,7 @@ async def _run_agent_turn_unlocked(
         judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
         instruction_cleaning=cleaning,  # 过长 AGENTS.md 先清洗再注入（None 关闭）
         cleaning_llm=cleaning_llm,  # 清洗用客户端（None 时用 llm）
+        supports_vision=model_catalog.model_supports_vision(settings, model),
         registry=effective_registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
         max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
@@ -298,7 +303,7 @@ async def _run_agent_turn_unlocked(
         if swarm_workers is not None:  # /swarm：协调者 + 常驻 worker + 任务板
             answer = await agent.run_swarm(session, question, max_workers=swarm_workers)
         else:
-            answer = await agent.run(session, question)  # 跑完整的多轮循环
+            answer = await agent.run(session, question, attachments=attachments)  # 跑完整的多轮循环
         completed = True
     finally:
         printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾

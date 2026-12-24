@@ -43,12 +43,14 @@ _OUTPUT_KEYS = (
 
 @dataclass(frozen=True)
 class ModelInfo:
-    """模型列表接口返回的单条模型元数据（只保留调度与上下文预算需要的字段）。"""
+    """模型列表接口返回的单条模型元数据（只保留调度、上下文预算与识图能力需要的字段）。"""
 
     id: str
     context_window: int | None = None
     max_output_tokens: int | None = None
     reasoning_levels: tuple[str, ...] = ()
+    supports_vision: bool | None = None
+    input_modalities: tuple[str, ...] = ()
 
 
 def _positive_int(value: Any) -> int | None:
@@ -87,6 +89,57 @@ def _extract_reasoning_levels(raw: Any) -> tuple[str, ...]:
     return tuple(dict.fromkeys(levels))
 
 
+def _extract_modalities_and_vision(raw: Any) -> tuple[bool | None, tuple[str, ...]]:
+    """从各家 /models 响应中尽量识别输入模态与识图能力；未提供时返回 (None, ())。"""
+    modalities: list[str] = []
+
+    def add_modalities(value: Any) -> None:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    modalities.append(item.strip().lower())
+
+    add_modalities(_read_field(raw, "input_modalities"))
+    raw_modalities = _read_field(raw, "modalities")
+    if isinstance(raw_modalities, list):
+        add_modalities(raw_modalities)
+    elif isinstance(raw_modalities, dict):
+        add_modalities(raw_modalities.get("input"))
+    architecture = _read_field(raw, "architecture")
+    if isinstance(architecture, dict):
+        add_modalities(architecture.get("input_modalities"))
+        modality_str = architecture.get("modality")
+        if isinstance(modality_str, str) and "->" in modality_str:
+            input_side = modality_str.split("->", 1)[0].lower()
+            for token in input_side.replace(",", "+").split("+"):
+                cleaned = token.strip()
+                if cleaned:
+                    modalities.append(cleaned)
+    deduped = tuple(dict.fromkeys(modalities))
+
+    for key in ("supports_vision", "supports_images", "supports_image_input", "vision"):
+        flag = _read_field(raw, key)
+        if isinstance(flag, bool):
+            return flag, deduped
+
+    capabilities = _read_field(raw, "capabilities")
+    if isinstance(capabilities, dict):
+        for key in ("vision", "images", "image_input", "supports_vision"):
+            val = capabilities.get(key)
+            if isinstance(val, bool):
+                return val, deduped
+            if isinstance(val, dict) and isinstance(val.get("supported"), bool):
+                return val["supported"], deduped
+    elif isinstance(capabilities, list):
+        lowered = {str(item).strip().lower() for item in capabilities if isinstance(item, str)}
+        if lowered & {"vision", "image", "images", "image_input", "multimodal"}:
+            return True, deduped
+
+    if deduped:
+        return ("image" in deduped or "vision" in deduped), deduped
+    return None, ()
+
+
 def extract_model_info(raw: Any, *, model_id: str | None = None) -> ModelInfo | None:
     """从单条模型对象（dict / OpenAI SDK Model / SimpleNamespace）提取 id 与上下文信息。"""
     resolved_id = model_id
@@ -123,11 +176,14 @@ def extract_model_info(raw: Any, *, model_id: str | None = None) -> ModelInfo | 
         if isinstance(top_provider, dict):
             max_output_tokens = _positive_int(top_provider.get("max_completion_tokens"))
 
+    supports_vision, input_modalities = _extract_modalities_and_vision(raw)
     return ModelInfo(
         id=cleaned,
         context_window=context_window,
         max_output_tokens=max_output_tokens,
         reasoning_levels=_extract_reasoning_levels(raw),
+        supports_vision=supports_vision,
+        input_modalities=input_modalities,
     )
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -48,6 +49,8 @@ class ModelLimits:
     context_window: int | None = None
     max_output_tokens: int | None = None
     reasoning_levels: tuple[str, ...] = ()
+    supports_vision: bool | None = None
+    input_modalities: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -57,6 +60,10 @@ class ModelLimits:
             payload["max_output_tokens"] = self.max_output_tokens
         if self.reasoning_levels:
             payload["reasoning_levels"] = list(self.reasoning_levels)
+        if self.supports_vision is not None:
+            payload["supports_vision"] = self.supports_vision
+        if self.input_modalities:
+            payload["input_modalities"] = list(self.input_modalities)
         return payload
 
     @classmethod
@@ -66,6 +73,8 @@ class ModelLimits:
         ctx = raw.get("context_window")
         out = raw.get("max_output_tokens")
         levels_raw = raw.get("reasoning_levels")
+        vision_raw = raw.get("supports_vision")
+        modalities_raw = raw.get("input_modalities")
         context_window = (
             ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None
         )
@@ -77,12 +86,26 @@ class ModelLimits:
             if isinstance(levels_raw, list)
             else ()
         )
-        if context_window is None and max_output is None and not levels:
+        supports_vision = vision_raw if isinstance(vision_raw, bool) else None
+        input_modalities = (
+            tuple(s.strip().lower() for s in modalities_raw if isinstance(s, str) and s.strip())
+            if isinstance(modalities_raw, list)
+            else ()
+        )
+        if (
+            context_window is None
+            and max_output is None
+            and not levels
+            and supports_vision is None
+            and not input_modalities
+        ):
             return None
         return cls(
             context_window=context_window,
             max_output_tokens=max_output,
             reasoning_levels=levels,
+            supports_vision=supports_vision,
+            input_modalities=input_modalities,
         )
 
 
@@ -244,6 +267,59 @@ def effective_compact_keep(settings: Settings, context_budget: int) -> int:
     )
 
 
+_TEXT_ONLY_MODEL_RE = re.compile(
+    r"(?:^|[/:_-])(?:"
+    r"deepseek-(?:chat|reasoner|coder|r1|v3)(?:[/:_-]|$)"
+    r"|gpt-3\.5"
+    r"|o1-mini|o3-mini"
+    r"|text-embedding|embedding"
+    r")",
+    re.IGNORECASE,
+)
+_VISION_MODEL_RE = re.compile(
+    r"(?:^|[/:_-])(?:"
+    r"gpt-4o|gpt-4\.1|gpt-4\.5|gpt-4-turbo|gpt-4-vision|gpt-5"
+    r"|o1(?!-mini)|o3(?!-mini)|o4"
+    r"|claude-(?:3|4)|claude-(?:sonnet|opus|haiku)-(?:4|3)"
+    r"|gemini-(?:1\.5|2|3|4|flash|pro|omni)"
+    r"|qwen.*vl|glm-4v|glm-4\.5v|pixtral|llava|internvl|minicpm-v"
+    r"|deepseek-vl|kimi.*vl|doubao.*vision|grok-2-vision|grok-3|grok-4"
+    r"|vl|vision|omni"
+    r")(?:[/:_.-]|$)",
+    re.IGNORECASE,
+)
+
+
+def model_supports_vision(settings: Settings, model: str | None = None) -> bool | None:
+    """判断模型是否支持识图：返回 True / False / None（未知，不拦截请求）。
+
+    优先级：
+    1. ``[[model_picker]]`` 中用户显式配置的 ``vision``；
+    2. ``/models`` 缓存上报的 ``supports_vision`` 或 ``input_modalities``；
+    3. 保守的已知模型家族名称启发式；否则返回 None。
+    """
+    from xsgent.config import find_model_option
+
+    target = model or settings.model
+    route = resolve_model(settings, target)
+    for candidate in dict.fromkeys((target, route.model)):
+        option = find_model_option(settings, candidate)
+        if option is not None and option.vision is not None:
+            return option.vision
+    limits = model_limits(settings, target)
+    if limits is not None:
+        if limits.supports_vision is not None:
+            return limits.supports_vision
+        if limits.input_modalities:
+            return "image" in limits.input_modalities or "vision" in limits.input_modalities
+    name = route.model
+    if _TEXT_ONLY_MODEL_RE.search(name):
+        return False
+    if _VISION_MODEL_RE.search(name):
+        return True
+    return None
+
+
 def model_reasoning_efforts(
     settings: Settings, model: str | None = None
 ) -> tuple[str, ...]:
@@ -379,6 +455,8 @@ async def fetch_models(
                     context_window=info.context_window,
                     max_output_tokens=info.max_output_tokens,
                     reasoning_levels=info.reasoning_levels,
+                    supports_vision=info.supports_vision,
+                    input_modalities=info.input_modalities,
                 )
                 if lim.to_dict():
                     limits[info.id] = lim
@@ -451,6 +529,8 @@ async def fetch_provider_models(
                 context_window=info.context_window,
                 max_output_tokens=info.max_output_tokens,
                 reasoning_levels=info.reasoning_levels,
+                supports_vision=info.supports_vision,
+                input_modalities=info.input_modalities,
             )
         ).to_dict()
     }

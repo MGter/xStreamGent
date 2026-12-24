@@ -1175,3 +1175,212 @@ class SubagentDetailScreen(ModalScreen[None]):
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+class UploadAttachmentScreen(ModalScreen[Path | None]):
+    """选择要附加到消息的图片或文件：支持浏览目录、快捷目录与直接粘贴路径。"""
+
+    DEFAULT_CSS = """
+    UploadAttachmentScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.58);
+    }
+    UploadAttachmentScreen > #upload-card {
+        width: 82;
+        max-width: 94%;
+        height: 28;
+        max-height: 88%;
+        background: $surface;
+        border: round $primary;
+        padding: 1 2;
+    }
+    UploadAttachmentScreen #upload-title {
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    UploadAttachmentScreen #upload-path-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    UploadAttachmentScreen #upload-path-input {
+        width: 1fr;
+    }
+    UploadAttachmentScreen #upload-add-btn {
+        min-width: 10;
+        margin-left: 1;
+    }
+    UploadAttachmentScreen #upload-quick-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    UploadAttachmentScreen .upload-quick-btn {
+        min-width: 8;
+        margin-right: 1;
+        height: 1;
+    }
+    UploadAttachmentScreen #upload-dir-label {
+        height: 1;
+        color: $text-muted;
+    }
+    UploadAttachmentScreen #upload-list {
+        height: 1fr;
+        border: round $panel;
+        margin: 0 0 1 0;
+    }
+    UploadAttachmentScreen #upload-error {
+        height: auto;
+        color: $error;
+        margin-bottom: 1;
+    }
+    UploadAttachmentScreen #upload-actions {
+        height: auto;
+        align: right middle;
+    }
+    UploadAttachmentScreen #upload-cancel-btn {
+        min-width: 10;
+    }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", "取消", show=False),
+    ]
+
+    def __init__(self, root: Path, *, allow_hidden: bool = False) -> None:
+        super().__init__()
+        self._root = root.expanduser().resolve()
+        self._folder = self._root
+        self._allow_hidden = allow_hidden
+        self._entries: list[Path | None] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="upload-card"):
+            yield Static("↑ 上传图片或文件", id="upload-title")
+            with Horizontal(id="upload-path-row"):
+                yield Input(
+                    placeholder="输入或粘贴本机图片/文件路径（支持 ~ 或相对路径）",
+                    id="upload-path-input",
+                )
+                yield Button("添加", variant="primary", id="upload-add-btn")
+            with Horizontal(id="upload-quick-row"):
+                for btn_id, label, target in self._quick_targets():
+                    del target
+                    yield Button(label, id=btn_id, classes="upload-quick-btn")
+            yield Static("", markup=False, id="upload-dir-label")
+            yield OptionList(id="upload-list")
+            yield Static("", markup=False, id="upload-error")
+            with Horizontal(id="upload-actions"):
+                yield Static(
+                    "Enter 选择目录/添加文件 · Esc 取消",
+                    id="upload-hint",
+                    classes="dim",
+                )
+                yield Button("取消", id="upload-cancel-btn")
+
+    def _quick_targets(self) -> list[tuple[str, str, Path]]:
+        home = Path.home()
+        candidates: list[tuple[str, str, Path]] = [
+            ("upload-q-ws", "工作区", self._root),
+            ("upload-q-home", "主目录", home),
+            ("upload-q-dl", "下载", home / "Downloads"),
+            ("upload-q-desk", "桌面", home / "Desktop"),
+        ]
+        return [item for item in candidates if item[2].exists() and item[2].is_dir()]
+
+    def on_mount(self) -> None:
+        self._reload_list()
+        self.query_one("#upload-path-input", Input).focus()
+
+    def _reload_list(self) -> None:
+        from xsgent.attachments import format_size, is_image_path
+
+        self._entries = []
+        listing = self.query_one("#upload-list", OptionList)
+        listing.clear_options()
+        self.query_one("#upload-dir-label", Static).update(f"当前目录：{self._folder}")
+        self.query_one("#upload-error", Static).update("")
+        if self._folder.parent != self._folder:
+            self._entries.append(self._folder.parent)
+            listing.add_option(Option("../", id="parent"))
+        try:
+            children = sorted(
+                self._folder.iterdir(),
+                key=lambda p: (not p.is_dir(), p.name.casefold()),
+            )
+        except OSError as exc:
+            self.query_one("#upload-error", Static).update(f"无法读取目录：{exc}")
+            return
+        for child in children:
+            if not self._allow_hidden and child.name.startswith("."):
+                continue
+            try:
+                is_dir = child.is_dir()
+                size = 0 if is_dir else child.stat().st_size
+            except OSError:
+                continue
+            self._entries.append(child)
+            if is_dir:
+                label = Text(f"📁 {child.name}/", style="bold #6cb6ff")
+            elif is_image_path(child):
+                label = Text(f"🖼 {child.name}  ({format_size(size)})", style="#3fb950")
+            else:
+                label = Text(f"📄 {child.name}  ({format_size(size)})")
+            listing.add_option(Option(label))
+        if self._entries:
+            listing.highlighted = 0
+
+    def _resolve_input(self, raw: str) -> Path | None:
+        text = raw.strip().strip('"').strip("'")
+        if not text:
+            return None
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            candidate = self._root / candidate
+        return candidate
+
+    def _submit_path(self, candidate: Path | None) -> None:
+        err = self.query_one("#upload-error", Static)
+        if candidate is None:
+            err.update("请输入文件路径，或在下方列表选择文件")
+            return
+        if not candidate.exists():
+            err.update(f"文件或目录不存在：{candidate}")
+            return
+        if candidate.is_dir():
+            self._folder = candidate.resolve()
+            self._reload_list()
+            return
+        if not candidate.is_file():
+            err.update(f"不是普通文件：{candidate}")
+            return
+        self.dismiss(candidate.resolve())
+
+    @on(Input.Submitted, "#upload-path-input")
+    def _input_submitted(self, event: Input.Submitted) -> None:
+        event.stop()
+        self._submit_path(self._resolve_input(event.value))
+
+    @on(OptionList.OptionSelected, "#upload-list")
+    def _option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        if event.option_index < len(self._entries):
+            target = self._entries[event.option_index]
+            if target is not None:
+                self._submit_path(target)
+
+    @on(Button.Pressed)
+    def _button_pressed(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id or ""
+        if btn_id == "upload-cancel-btn":
+            self.dismiss(None)
+        elif btn_id == "upload-add-btn":
+            raw = self.query_one("#upload-path-input", Input).value
+            self._submit_path(self._resolve_input(raw))
+        elif btn_id.startswith("upload-q-"):
+            for qid, _label, target in self._quick_targets():
+                if qid == btn_id:
+                    self._folder = target.resolve()
+                    self._reload_list()
+                    break
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

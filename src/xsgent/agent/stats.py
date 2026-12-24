@@ -189,11 +189,20 @@ def _context_parts(
     for message in session.messages:
         role = str(message.get("role"))
         content = message.get("content")
-        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        extra_tokens = 0
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            from xsgent.attachments import IMAGE_ESTIMATED_TOKENS, extract_message_parts
+
+            text, images = extract_message_parts(content)
+            extra_tokens = len(images) * IMAGE_ESTIMATED_TOKENS
+        else:
+            text = json.dumps(content, ensure_ascii=False)
         calls = message.get("tool_calls")
         if calls:
             text += json.dumps(calls, ensure_ascii=False, default=str)
-        by_role[role] = by_role.get(role, 0) + estimate_tokens(text or "")
+        by_role[role] = by_role.get(role, 0) + estimate_tokens(text or "") + extra_tokens
     names = {"user": "用户消息", "assistant": "助手消息", "tool": "工具结果"}
     parts.extend((names.get(role, role), tokens) for role, tokens in by_role.items())
     total = sum(tokens for _, tokens in parts) or 1

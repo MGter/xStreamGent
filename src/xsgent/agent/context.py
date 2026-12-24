@@ -46,26 +46,46 @@ def _as_dict(message: ChatCompletionMessageParam) -> dict[str, Any]:
     return cast(dict[str, Any], message)
 
 
-def _message_text(message: ChatCompletionMessageParam) -> str:
-    """取出消息里参与估算的文字：正文 + 工具调用的名字/参数。"""
+def _message_text_and_image_tokens(message: ChatCompletionMessageParam) -> tuple[str, int]:
+    """取出消息里参与估算的文字和图片占位 Token（不展开 base64）。"""
     data = _as_dict(message)
     parts: list[str] = []
+    image_tokens = 0
     content = data.get("content")
     if isinstance(content, str):
         parts.append(content)  # 普通文本正文
+    elif isinstance(content, list):
+        from xsgent.attachments import IMAGE_ESTIMATED_TOKENS
+
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") == "image_url":
+                image_tokens += IMAGE_ESTIMATED_TOKENS
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                parts.append(json.dumps(item, ensure_ascii=False, default=str))
     elif content is not None:
-        # 多模态内容块等复杂结构：直接序列化后估算
+        # 其他复杂结构：直接序列化后估算
         parts.append(json.dumps(content, ensure_ascii=False, default=str))
     tool_calls = data.get("tool_calls")
     if tool_calls:
         # 模型请求的工具调用（名字 + JSON 参数）也占 Token
         parts.append(json.dumps(tool_calls, ensure_ascii=False))
-    return "\n".join(parts)
+    return "\n".join(parts), image_tokens
+
+
+def _message_text(message: ChatCompletionMessageParam) -> str:
+    """取出消息里参与估算的文字：正文 + 工具调用的名字/参数。"""
+    text, _ = _message_text_and_image_tokens(message)
+    return text
 
 
 def estimate_message_tokens(message: ChatCompletionMessageParam) -> int:
-    """估算一条消息的 Token 数（正文 + 每条消息固定的结构开销）。"""
-    return estimate_tokens(_message_text(message)) + 4
+    """估算一条消息的 Token 数（正文 + 图片占位 + 每条消息固定的结构开销）。"""
+    text, image_tokens = _message_text_and_image_tokens(message)
+    return estimate_tokens(text) + image_tokens + 4
 
 
 def estimate_messages_tokens(messages: list[ChatCompletionMessageParam]) -> int:

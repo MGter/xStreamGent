@@ -154,13 +154,14 @@ class ConfigError(Exception):
 
 
 class ModelOption(BaseModel):
-    """模型选择器的一项：实际模型 id、可读标签与可选说明。"""
+    """模型选择器的一项：实际模型 id、可读标签、可选说明与识图能力覆盖。"""
 
     model_config = ConfigDict(frozen=True)
 
     model: str
     label: str
     description: str = ""
+    vision: bool | None = None  # None=跟随模型目录/启发式判断；True/False=显式指定
 
 
 class McpServerConfig(BaseModel):
@@ -424,7 +425,16 @@ def _parse_model_picker(file_cfg: Mapping[str, object]) -> tuple[ModelOption, ..
                 )
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
-        options.append(ModelOption(model=model, label=label, description=description))
+        raw_vision = item.get("vision")
+        if raw_vision is None:
+            vision: bool | None = None
+        elif isinstance(raw_vision, bool):
+            vision = raw_vision
+        else:
+            raise ConfigError(f"{prefix}的 vision 必须是 true 或 false")
+        options.append(
+            ModelOption(model=model, label=label, description=description, vision=vision)
+        )
     return tuple(options)
 
 
