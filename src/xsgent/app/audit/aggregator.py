@@ -30,7 +30,11 @@ from xsgent.agent.telemetry import (
     normalize_command_prefix,
     summarize_percentiles,
 )
-from xsgent.app.audit.behavior import collect_behavior, merge_behavior
+from xsgent.app.audit.behavior import (
+    collect_behavior,
+    compute_behavior_metrics,
+    merge_behavior,
+)
 from xsgent.app.audit.review import load_review
 from xsgent.app.audit.rsi import compute_rsi_from_audits
 from xsgent.app.audit.sensors import evaluate_findings, skill_window_progress
@@ -1589,10 +1593,22 @@ def build_multi_session_audit(
                     ),
                 }
             )
+        beh = behavior.get(mname)
+        beh_metrics = compute_behavior_metrics(beh) if isinstance(beh, dict) else None
+        cost_obj = bm.get("cost")
+        cost_total = float(cost_obj["total_cost"]) if isinstance(cost_obj, dict) else None
+        exec_tools = int((beh or {}).get("executed_tools") or bm.get("tool_calls") or 0)
+        cost_per_call = round(cost_total / calls, 6) if cost_total is not None and calls else None
+        cost_per_tool = (
+            round(cost_total / exec_tools, 6) if cost_total is not None and exec_tools else None
+        )
         model_details[mname] = {
             **bm,
             "model": mname,
-            "behavior": behavior.get(mname),
+            "behavior": beh,
+            "behavior_metrics": beh_metrics,
+            "cost_per_call": cost_per_call,
+            "cost_per_tool": cost_per_tool,
             "top_reason_codes": dict(model_reasons.get(mname, Counter()).most_common(12)),
             "trend": m_trend,
         }

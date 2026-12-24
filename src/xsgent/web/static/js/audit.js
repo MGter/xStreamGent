@@ -67,11 +67,65 @@ function makeToolLabel(name) {
   return h("span.audit-tool-name", { title: name }, name);
 }
 
+function fmtPct(ratio) {
+  return ratio != null && Number.isFinite(ratio) ? `${(ratio * 100).toFixed(1)}%` : "—";
+}
+
+function behMetrics(r) {
+  const tr = r.tool_requests || 0;
+  const execN = r.executed_tools || 0;
+  const emitN = r.emitted_tools || 0;
+  const llmMs = r.llm_ms || 0;
+  const llmCalls = r.llm_ms_calls || 0;
+  const ttftMs = r.ttft_ms || 0;
+  const ttftCalls = r.ttft_calls || 0;
+  const genMs = r.generation_ms || 0;
+  const genTok = r.generation_tokens || 0;
+  const reasMs = r.reasoning_ms || 0;
+  const reasCalls = r.reasoning_ms_calls || 0;
+  const compTok = r.completion_tokens || 0;
+  const reasTok = r.reasoning_tokens || 0;
+  const reads = r.read_calls || 0;
+  const cmds = r.cmd_count || 0;
+  const finals = r.final_requests || 0;
+  const outCnt = r.tool_output_count || 0;
+  const failSteps = r.failed_steps || 0;
+  return {
+    toolsPerStep: tr ? emitN / tr : null,
+    avgLlmMs: llmCalls ? llmMs / llmCalls : null,
+    llmMsPerTool: execN ? llmMs / execN : null,
+    avgTtftMs: ttftCalls ? ttftMs / ttftCalls : null,
+    tps: genMs >= 100 ? genTok / (genMs / 1000) : null,
+    avgReasMs: reasCalls ? reasMs / reasCalls : null,
+    reasTokShare: compTok ? reasTok / compTok : null,
+    todoOnlyRate: tr ? (r.todo_only_requests || 0) / tr : null,
+    dupRate: execN ? (r.dup_tool_calls || 0) / execN : null,
+    retryRate: failSteps ? (r.retry_same_tool_steps || 0) / failSteps : null,
+    readRangedRate: reads ? (r.read_ranged_calls || 0) / reads : null,
+    avgCmdChars: cmds ? Math.round((r.cmd_chars_sum || 0) / cmds) : null,
+    cmdMultiRate: cmds ? (r.cmd_multiline || 0) / cmds : null,
+    cmdPyRate: cmds ? (r.cmd_python || 0) / cmds : null,
+    avgOutChars: outCnt ? Math.round((r.tool_output_chars || 0) / outCnt) : null,
+    narrationRate: tr ? (r.narration_requests || 0) / tr : null,
+    avgFinalChars: finals ? Math.round((r.final_chars || 0) / finals) : null,
+  };
+}
+
 function makeBehaviorStats(r) {
+  const m = behMetrics(r);
   const items = [
-    ["请求子代理", r.subagent_calls ?? 0],
-    ["同批多子代理", r.parallel_subagent_requests ?? 0],
-    ["并行批次", r.parallel_batches ?? 0],
+    ["工具/步", m.toolsPerStep != null ? m.toolsPerStep.toFixed(2) : "—"],
+    ["LLM/工具", fmtMs(m.llmMsPerTool)],
+    ["均TTFT", fmtMs(m.avgTtftMs)],
+    ["均思考 / 占比", `${fmtMs(m.avgReasMs)} · ${fmtPct(m.reasTokShare)}`],
+    ["纯 todo 步", `${r.todo_only_requests ?? 0} · ${fmtPct(m.todoOnlyRate)}`],
+    ["重复调用", `${r.dup_tool_calls ?? 0} · ${fmtPct(m.dupRate)}`],
+    ["分段读", r.read_calls ? `${r.read_ranged_calls ?? 0}/${r.read_calls} · ${fmtPct(m.readRangedRate)}` : "—"],
+    ["命令均长", m.avgCmdChars != null ? `${m.avgCmdChars}B · py ${fmtPct(m.cmdPyRate)}` : "—"],
+    ["播报率", fmtPct(m.narrationRate)],
+    ["答复均长", m.avgFinalChars != null ? `${m.avgFinalChars} 字` : "—"],
+    ["请求子代理", String(r.subagent_calls ?? 0)],
+    ["并行批次", String(r.parallel_batches ?? 0)],
   ];
   return h(
     "div.audit-beh-stats",
@@ -80,6 +134,53 @@ function makeBehaviorStats(r) {
       h("div.audit-beh-stat", {}, h("span.dim", {}, k), h("strong", {}, String(v)))
     )
   );
+}
+
+function makeEffortTable(byEffort) {
+  const entries = Object.entries(byEffort || {}).sort((a, b) => (b[1].requests || 0) - (a[1].requests || 0));
+  if (!entries.length) return null;
+  const wrap = h("div.audit-beh-block");
+  wrap.append(h("div.audit-subhead", {}, `按推理档位（${entries.length} 档）`));
+  const table = h(
+    "table.audit-table",
+    {},
+    h(
+      "thead",
+      {},
+      h(
+        "tr",
+        {},
+        h("th", {}, "档位"),
+        h("th.num", {}, "决策"),
+        h("th.num", {}, "工具/步"),
+        h("th.num", {}, "多工具"),
+        h("th.num", {}, "LLM/工具"),
+        h("th.num", {}, "思考占比"),
+        h("th.num", {}, "纯todo")
+      )
+    ),
+    h(
+      "tbody",
+      {},
+      ...entries.map(([eff, er]) => {
+        const em = behMetrics(er);
+        const tr = er.tool_requests || 0;
+        return h(
+          "tr",
+          {},
+          h("td", {}, h("code", {}, eff)),
+          h("td.num", {}, String(er.requests || 0)),
+          h("td.num", {}, em.toolsPerStep != null ? em.toolsPerStep.toFixed(2) : "—"),
+          h("td.num", {}, tr ? fmtPct((er.multi_requests || 0) / tr) : "—"),
+          h("td.num", {}, fmtMs(em.llmMsPerTool)),
+          h("td.num", {}, fmtPct(em.reasTokShare)),
+          h("td.num", {}, `${er.todo_only_requests || 0} (${fmtPct(em.todoOnlyRate)})`)
+        );
+      })
+    )
+  );
+  wrap.append(h("div.audit-table-wrap", {}, table));
+  return wrap;
 }
 
 function makeBehaviorToolList(toolsCounts, limit = 8) {
@@ -198,6 +299,8 @@ function appendBehavior(root, models) {
       makeBarRow("并行调度", rate(r.parallel_requests), r.parallel_requests / (n || 1), "var(--green)", "wide"),
       makeBehaviorStats(r)
     );
+    const effTable = makeEffortTable(r.by_effort);
+    if (effTable) block.append(effTable);
     const toolList = makeBehaviorToolList(r.tools, 8);
     if (toolList) block.append(toolList);
     const cmdTable = makeBehaviorCommandTable(r.commands, r.parallel_commands, 8);
@@ -476,6 +579,7 @@ function renderModelDetail(name, d) {
   const root = h("div.audit-body");
   const hit = d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—";
   const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "未定价";
+  const cpt = d.cost && d.cost_per_tool != null ? `${d.cost.currency} ${Number(d.cost_per_tool).toFixed(4)}` : "—";
   const p = d.price;
   const rates = p
     ? `单价（${p.currency} / 百万 Token）：${[p.input_per_million, p.cached_input_per_million ?? p.input_per_million, p.output_per_million].map((n) => +n.toPrecision(10)).join(" / ")}`
@@ -490,6 +594,7 @@ function renderModelDetail(name, d) {
     ["合计 Token", (d.total_tokens || 0).toLocaleString()],
     ["缓存命中", hit],
     ["估算费用", c],
+    ["费用 / 工具", cpt],
   ];
   root.append(
     h(
@@ -515,6 +620,8 @@ function renderModelDetail(name, d) {
         makeBehaviorStats(beh)
       )
     );
+    const effTable = makeEffortTable(beh.by_effort);
+    if (effTable) root.append(h("section.audit-card", {}, h("h4", {}, "推理档位对比"), effTable));
     const toolList = makeBehaviorToolList(beh.tools, 8);
     if (toolList) root.append(h("section.audit-card", {}, h("h4", {}, "常用工具"), toolList));
     const cmdTable = makeBehaviorCommandTable(beh.commands, beh.parallel_commands, 8);
@@ -661,24 +768,30 @@ function renderMulti(multi, state) {
     root.append(
       makeExpandableTable(
         "模型横向对比（点击查看该模型详情）",
-        ["模型", "请求", "Token", "缓存", "委派", "并行", "费用"],
+        ["模型", "请求", "工具/步", "LLM/工具", "缓存", "并行", "纯todo", "思考", "费用", "$/工具"],
         modelNames.map((name) => [name, details[name]]),
         ([name, d]) => {
           const beh = d.behavior || {};
+          const bm = behMetrics(beh);
           const tr = beh.tool_requests || 0;
-          const del = tr ? `${Math.round((100 * (beh.subagent_requests || 0)) / tr)}%` : "—";
           const par = tr ? `${Math.round((100 * (beh.parallel_requests || 0)) / tr)}%` : "—";
+          const todoPct = bm.todoOnlyRate != null ? `${Math.round(bm.todoOnlyRate * 100)}%` : "—";
+          const reasPct = bm.reasTokShare != null ? `${Math.round(bm.reasTokShare * 100)}%` : "—";
           const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "—";
+          const cpt = d.cost && d.cost_per_tool != null ? `${d.cost.currency} ${Number(d.cost_per_tool).toFixed(4)}` : "—";
           return h(
             "tr.audit-row-click",
             { onclick: () => { state.multiView = name; state.rerender(); } },
             h("td", {}, h("code", {}, name)),
             h("td", {}, String(d.calls ?? 0)),
-            h("td", {}, (d.total_tokens || 0).toLocaleString()),
+            h("td", {}, bm.toolsPerStep != null ? bm.toolsPerStep.toFixed(2) : "—"),
+            h("td", {}, fmtMs(bm.llmMsPerTool)),
             h("td", {}, d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—"),
-            h("td", {}, del),
             h("td", {}, par),
-            h("td", {}, c)
+            h("td", {}, todoPct),
+            h("td", {}, reasPct),
+            h("td", {}, c),
+            h("td", {}, cpt)
           );
         },
         "暂无模型记录。",

@@ -238,13 +238,16 @@ def _format_single_model_text(name: str, detail: dict[str, Any]) -> list[str]:
     hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
     cost = detail.get("cost")
     cost_text = f"{cost['currency']} {cost['total_cost']:.6f}" if cost else "未定价"
+    cpt = detail.get("cost_per_tool")
+    cpt_text = f"{cost['currency']} {cpt:.4f}" if cost and isinstance(cpt, int | float) else "—"
     lines = [
         f"模型详情：{name}",
         f"  请求 {detail.get('calls', 0)} 次（失败 {detail.get('errors', 0)} · "
         f"工具调用 {detail.get('tool_calls', 0)}） · 会话 {detail.get('sessions', 0)} · "
         f"均耗时 {_ms(detail.get('avg_duration_ms'))}",
         f"  Token {detail.get('total_tokens', 0):,}（输入 {p_tok:,} · "
-        f"缓存 {detail.get('cached_tokens', 0):,} · 命中 {hit_text}） · 估算费用 {cost_text}",
+        f"缓存 {detail.get('cached_tokens', 0):,} · 命中 {hit_text}） · "
+        f"估算费用 {cost_text}（$/工具 {cpt_text}）",
     ]
     beh = detail.get("behavior")
     if isinstance(beh, dict):
@@ -305,17 +308,35 @@ def format_multi_text(
         lines.append("模型横向对比（用 --model <name> 或 --by-model 展开明细）：")
         for mname, d in details.items():
             beh = d.get("behavior") or {}
+            bm = d.get("behavior_metrics") or {}
             tr = int(beh.get("tool_requests", 0) or 0)
-            del_pct = f"{beh.get('subagent_requests', 0) / tr:.0%}" if tr else "—"
             par_pct = f"{beh.get('parallel_requests', 0) / tr:.0%}" if tr else "—"
+            todo_pct = (
+                f"{bm['todo_only_rate']:.0%}" if bm.get("todo_only_rate") is not None else "—"
+            )
+            tpr = (
+                f"{bm['tools_per_tool_request']:.2f}"
+                if bm.get("tools_per_tool_request") is not None
+                else "—"
+            )
+            lpt = _ms(bm.get("llm_ms_per_tool"))
+            reas_pct = (
+                f"{bm['reasoning_token_share']:.0%}"
+                if bm.get("reasoning_token_share") is not None
+                else "—"
+            )
             hit = d.get("cache_hit_rate")
             hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
             cost = d.get("cost")
             cost_text = f"{cost['currency']} {cost['total_cost']:.4f}" if cost else "—"
+            cpt = d.get("cost_per_tool")
+            cpt_text = (
+                f"{cost['currency']} {cpt:.4f}" if cost and isinstance(cpt, int | float) else "—"
+            )
             lines.append(
-                f"  {mname:<26} 请求 {d.get('calls', 0):>4} · 失败 {d.get('errors', 0):>2} · "
-                f"Token {d.get('total_tokens', 0):>9,} · 缓存 {hit_text:>3} · "
-                f"委派 {del_pct:>3} · 并行 {par_pct:>3} · {cost_text}"
+                f"  {mname:<26} 请求 {d.get('calls', 0):>4} · 工具/步 {tpr:>4} · "
+                f"LLM/工具 {lpt:>6} · 缓存 {hit_text:>3} · 并行 {par_pct:>3} · "
+                f"纯todo {todo_pct:>3} · 思考 {reas_pct:>3} · {cost_text} ({cpt_text}/工具)"
             )
     trend = multi["trend"]
     if trend:

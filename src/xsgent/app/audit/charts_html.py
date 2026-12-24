@@ -431,6 +431,8 @@ def _model_detail_panels(multi: dict[str, Any]) -> str:
             rates = f"{p['currency']} {p['input_per_million']:g} / {cached:g} / {p['output_per_million']:g}"
         avg_ms = row.get("avg_duration_ms")
         avg_text = f"{avg_ms / 1000:.1f}s" if isinstance(avg_ms, int | float) else "—"
+        cpt = row.get("cost_per_tool")
+        cpt_text = f"{cost['currency']} {cpt:.4f}" if cost and isinstance(cpt, int | float) else "—"
         kpis = "".join(
             f'<div class="card kpi"><div class="label">{html.escape(k)}</div><div class="val">{html.escape(str(v))}</div></div>'
             for k, v in [
@@ -442,6 +444,7 @@ def _model_detail_panels(multi: dict[str, Any]) -> str:
                 ("Token", f"{int(row.get('total_tokens', 0) or 0):,}"),
                 ("缓存命中", hit_text),
                 ("估算费用", cost_text),
+                ("费用/工具", cpt_text),
             ]
         )
         beh = row.get("behavior") or {}
