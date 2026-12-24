@@ -83,7 +83,7 @@ def _extract_turn_spans(
         return rec
 
     last_model_seen: str | None = None
-    recent_ops: list[bool] = []
+    last_op_was_bad = False
     pending_rewind_for_next = False
     fb_latest: dict[int, tuple[str | None, str]] = {}
 
@@ -122,6 +122,7 @@ def _extract_turn_spans(
                     elif wall >= 30_000:
                         rec["cancellations_late"] += 1
             event_turn_by_idx[idx] = tid
+            last_op_was_bad = rec["status"] in ("failed", "timeout", "error", "cancelled")
             if current_tid == tid:
                 current_tid = None
         elif et == "tool/executed":
@@ -136,28 +137,25 @@ def _extract_turn_spans(
                 rec["sandbox_denials"] += 1
             if rc == "REPEAT_STOP":
                 rec["repeat_stops"] += 1
-            recent_ops.append(
-                st in ("failed", "timeout", "error", "denied", "blocked")
-                or rc not in ("", "OK", "READ_DEDUP_HIT")
+            last_op_was_bad = (
+                st in ("failed", "timeout", "error", "denied", "blocked", "cancelled")
+                or bool(ev.get("error_kind"))
             )
-            if len(recent_ops) > 3:
-                recent_ops.pop(0)
         elif et == "llm/call":
             tid = ev_tid or current_tid or "__session__"
             rec = _ensure_turn(tid, idx)
             rec["has_telemetry"] = True
             rec["llm_events"].append(ev)
             event_turn_by_idx[idx] = tid
-            lm = ev.get("model")
-            if isinstance(lm, str) and lm and lm != "unknown":
-                last_model_seen = lm
-            st = str(ev.get("status") or "ok")
-            recent_ops.append(
-                st in ("failed", "timeout", "error", "denied", "blocked")
-                or bool(ev.get("error_kind"))
-            )
-            if len(recent_ops) > 3:
-                recent_ops.pop(0)
+            if str(ev.get("purpose") or "main") == "main":
+                lm = ev.get("model")
+                if isinstance(lm, str) and lm and lm != "unknown":
+                    last_model_seen = lm
+                st = str(ev.get("status") or "ok")
+                last_op_was_bad = (
+                    st in ("failed", "timeout", "error", "denied", "blocked", "cancelled")
+                    or bool(ev.get("error_kind"))
+                )
         elif et == "turn/interjection":
             target_tid = ev_tid or current_tid
             if str(ev.get("source") or "user") == "user" and target_tid:
@@ -184,11 +182,12 @@ def _extract_turn_spans(
                 and new_m
                 and last_model_seen is not None
                 and new_m != last_model_seen
-                and any(recent_ops)
+                and last_op_was_bad
                 and current_tid
             ):
                 rec = _ensure_turn(current_tid, idx)
                 rec["model_escalations"] += 1
+                last_op_was_bad = False
             if isinstance(new_m, str) and new_m:
                 last_model_seen = new_m
         elif et == "feedback":

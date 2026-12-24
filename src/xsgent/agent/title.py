@@ -94,9 +94,11 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
         },
     ]
     final_content: str | None = None
+    finish_reason: str | None = None
     deltas: list[str] = []
     usage = None
     model = getattr(llm, "model_name", None) or session.model
+    protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
     try:
         async for event in llm.stream_turn(messages):
@@ -104,6 +106,7 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
                 deltas.append(event.text)
             elif isinstance(event, TurnComplete):
                 final_content = event.turn.content
+                finish_reason = getattr(event, "finish_reason", None)
                 usage = event.usage
     except Exception:
         session.record_telemetry(
@@ -111,6 +114,8 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
             {
                 "purpose": "title",
                 "model": model,
+                "protocol": protocol,
+                "finish_reason": None,
                 "status": "error",
                 "duration_ms": round((time.monotonic() - started) * 1000),
             },
@@ -124,6 +129,8 @@ async def generate_session_title(llm: LLM, session: Session) -> str | None:
         {
             "purpose": "title",
             "model": model,
+            "protocol": protocol,
+            "finish_reason": finish_reason,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,

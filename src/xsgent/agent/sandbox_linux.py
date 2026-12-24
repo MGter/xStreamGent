@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -126,19 +127,47 @@ def validated_additional_writable_roots(
     return tuple(roots)
 
 
+_GENERIC_PERMISSION_SIGNATURES = frozenset({"permission denied", "权限不够", "权限被拒绝"})
+_NON_SANDBOX_PERMISSION_RE = re.compile(
+    r"permission denied\s*\((?:publickey|password|keyboard-interactive|gssapi|hostbased)|"
+    r"permission denied,\s*please try again|"
+    r"^(?:ssh|scp|sftp|rsync|curl|wget|git@[^:]+):.*permission denied|"
+    r"connect to host .*permission denied|"
+    r"authentication failed|"
+    r"\b(?:http\s*/?\s*\d(?:\.\d)?\s+)?403\b.*permission denied|"
+    r"permission denied.*\b(?:403|unauthorized|bad credentials|api[_ ]?key|token|oauth)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_failure(
     confined: ConfinedArgv,
     returncode: int,
     stderr: str,
 ) -> ConfinedFailure:
-    """非零退出时先判 runner 失败，再判该后端的拒绝方言。"""
+    """非零退出时先判 runner 失败，再判该后端的拒绝方言。
+
+    对于通用的 ``permission denied`` 签名，按行过滤掉明显来自 SSH 认证、网络/HTTP
+    等非文件系统写限制的权限错误，避免误报 ``SANDBOX_DENIED`` 误导升权提示。
+    """
     if returncode == 0:
         return ConfinedFailure.COMMAND_FAILED
     if any(rule.matches(returncode, stderr) for rule in confined.runner_failure_rules):
         return ConfinedFailure.RUNNER_FAILURE
-    folded = stderr.casefold()
-    if any(signature.casefold() in folded for signature in confined.denial_signatures):
-        return ConfinedFailure.DENIED
+    for raw_line in stderr.splitlines() or [stderr]:
+        line = raw_line.strip()
+        if not line:
+            continue
+        folded_line = line.casefold()
+        for signature in confined.denial_signatures:
+            sig_folded = signature.casefold()
+            if sig_folded not in folded_line:
+                continue
+            if sig_folded in _GENERIC_PERMISSION_SIGNATURES and _NON_SANDBOX_PERMISSION_RE.search(
+                line
+            ):
+                continue
+            return ConfinedFailure.DENIED
     return ConfinedFailure.COMMAND_FAILED
 
 

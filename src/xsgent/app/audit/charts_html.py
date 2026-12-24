@@ -116,7 +116,7 @@ const kpis = [
   ['缓存命中率', cacheRate],
   ['工具成功率', `${toolOkRate} (${tools.ok}/${tools.total})`],
   ['命令成功率', `${cmdOkRate} (${cmds.ok}/${cmds.total})`],
-  ['健康评分', `${D.diagnostics.health_score}/100`],
+  ['健康评分', D.diagnostics.health_score != null ? `${D.diagnostics.health_score}/100` : '—'],
 ];
 const kpiRoot = document.getElementById('kpis');
 for (const [k,v] of kpis) {
@@ -1245,7 +1245,7 @@ if (mEntries.length) {{
 // T1 daily trend
 document.getElementById('t1').innerHTML = M.trend.length
   ? '<table><thead><tr><th>日期</th><th>会话</th><th>均主动耗时</th><th>命令失败率</th><th>缓存命中</th><th>Token</th><th>发现</th></tr></thead><tbody>'
-    + M.trend.map(r => `<tr><td>${{esc(r.day)}}</td><td>${{r.sessions}}</td><td>${{fmtMs(r.avg_active_ms)}}</td><td>${{Math.round(r.cmd_fail_rate*100)}}%</td><td>${{r.cache_hit_rate!=null?Math.round(r.cache_hit_rate*100)+'%':'—'}}</td><td>${{r.tokens_total.toLocaleString()}}</td><td>${{r.findings_count}}</td></tr>`).join('')
+    + M.trend.map(r => `<tr><td>${{esc(r.day)}}</td><td>${{r.sessions}}</td><td>${{fmtMs(r.avg_active_ms)}}</td><td>${{r.cmd_fail_rate!=null?Math.round(r.cmd_fail_rate*100)+'%':'—'}}</td><td>${{r.cache_hit_rate!=null?Math.round(r.cache_hit_rate*100)+'%':'—'}}</td><td>${{r.tokens_total.toLocaleString()}}</td><td>${{r.findings_count}}</td></tr>`).join('')
     + '</tbody></table>'
   : '<div class="meta">窗口内暂无会话。</div>';
 

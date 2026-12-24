@@ -26,6 +26,7 @@ from xsgent.agent.telemetry import (
 )
 from xsgent.app.audit.behavior import collect_behavior
 from xsgent.app.audit.context_roi import (
+    analyze_context_attribution,
     analyze_context_residency_and_reads,
     analyze_llm_reliability,
     analyze_prefix_and_cold_starts,
@@ -57,6 +58,11 @@ from xsgent.app.audit.multi_audit import (
 from xsgent.app.audit.outcome import build_tasks_audit, compute_waste_leaderboard
 from xsgent.app.audit.review import load_review
 from xsgent.app.audit.sensors import evaluate_findings
+from xsgent.app.audit.telemetry_insights import (
+    aggregate_approval_summary,
+    aggregate_failure_taxonomy,
+    aggregate_goal_and_compaction,
+)
 from xsgent.app.audit.tools_audit import (
     aggregate_extensions,
     aggregate_tools_and_commands,
@@ -123,6 +129,9 @@ def _aggregate_approvals_and_security(
                 "agent": ask.get("agent"),
                 "requested_mode": ask.get("requested_mode"),
                 "reason": ask.get("reason"),
+                "rule": ev.get("rule") or ask.get("rule"),
+                "remembered": bool(ev.get("remembered")),
+                "escalated": bool(ev.get("escalated")),
                 "outcome": ev.get("outcome"),
                 "wait_ms": wait_ms,
                 "at": ev.get("at"),
@@ -318,7 +327,7 @@ def _aggregate_user_friction(
                     cancellations_late += 1
 
     model_escalations = 0
-    recent_ops: list[bool] = []
+    last_op_was_bad = False
     last_model_seen: str | None = None
     for ev in events:
         et = ev.get("type")
@@ -326,21 +335,21 @@ def _aggregate_user_friction(
             tm_model = ev.get("model")
             if isinstance(tm_model, str) and tm_model and tm_model != "unknown":
                 last_model_seen = tm_model
+        elif et == "turn/completed":
+            st = str(ev.get("status") or "")
+            last_op_was_bad = st in ("failed", "timeout", "error", "cancelled")
         elif et in ("tool/executed", "llm/call"):
             if et == "llm/call":
+                if str(ev.get("purpose") or "main") != "main":
+                    continue
                 lm = ev.get("model")
                 if isinstance(lm, str) and lm and lm != "unknown":
                     last_model_seen = lm
             st = str(ev.get("status") or "ok")
-            rc = str(ev.get("reason_code") or "")
-            is_err = (
-                st in ("failed", "timeout", "error", "denied", "blocked")
+            last_op_was_bad = (
+                st in ("failed", "timeout", "error", "denied", "blocked", "cancelled")
                 or bool(ev.get("error_kind"))
-                or (et == "tool/executed" and rc not in ("", "OK", "READ_DEDUP_HIT"))
             )
-            recent_ops.append(is_err)
-            if len(recent_ops) > 3:
-                recent_ops.pop(0)
         elif et == "session/model":
             new_m = ev.get("model")
             if (
@@ -348,9 +357,10 @@ def _aggregate_user_friction(
                 and new_m
                 and last_model_seen is not None
                 and new_m != last_model_seen
-                and any(recent_ops)
+                and last_op_was_bad
             ):
                 model_escalations += 1
+                last_op_was_bad = False
             if isinstance(new_m, str) and new_m:
                 last_model_seen = new_m
 
@@ -587,6 +597,19 @@ def build_session_audit(
     residency_doc = analyze_context_residency_and_reads(
         events, tool_events, call_args_by_id, is_legacy=is_legacy
     )
+    context_attribution = analyze_context_attribution(events)
+    failure_taxonomy = aggregate_failure_taxonomy(
+        events,
+        llm_events,
+        turn_events,
+        tool_events,
+        hook_events,
+        bg_events,
+        sub_tree,
+        skill_events,
+    )
+    goal_and_compaction = aggregate_goal_and_compaction(events)
+    approval_summary = aggregate_approval_summary(approvals, escalations, turn_events)
     step_curve = build_step_curve(llm_events)
     timeline = _build_timeline(llm_events, tool_events, dt_start)
 
@@ -651,11 +674,16 @@ def build_session_audit(
         "timing": timing_doc,
         "tokens_and_cost": {
             "main": econ["main"],
+            "aux": econ["aux"],
             "subagents": econ["subagents"],
             "combined": econ["combined"],
             "by_purpose": econ["by_purpose"],
             "by_model": econ["by_model"],
+            "aux_by_model": econ["aux_by_model"],
             "cost": econ["cost"],
+            "main_cost": econ["main_cost"],
+            "subagent_cost": econ["subagent_cost"],
+            "aux_cost": econ["aux_cost"],
             "cost_coverage": econ["cost_coverage"],
         },
         "commands": tc_bundle["commands"],
@@ -679,6 +707,7 @@ def build_session_audit(
             "post_compaction_reread": residency_doc["post_compaction_reread"],
             "residency_cost": residency_doc["residency_cost"],
             "read_efficiency": residency_doc["read_efficiency"],
+            "attribution": context_attribution,
             "token_estimator_calibration": rel_doc["token_estimator_calibration"],
             "step_curve": step_curve,
         },
@@ -698,6 +727,9 @@ def build_session_audit(
             "user_friction": user_friction,
         },
         "llm_reliability": rel_doc["llm_reliability"],
+        "failure_taxonomy": failure_taxonomy,
+        "goal_and_compaction": goal_and_compaction,
+        "approval_summary": approval_summary,
         "security_audit": {
             "permission_changes": perm_changes,
             "escalations": escalations,

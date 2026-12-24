@@ -52,6 +52,16 @@ def aggregate_tools_and_commands(
     mcp_call_invocations = deferred_builtin_calls = deferred_builtin_bypasses = 0
     symbol_calls = raw_explore_calls = total_edits = gross_lines_changed = 0
     edits_by_path: Counter[str] = Counter()
+    by_error_kind: Counter[str] = Counter()
+    by_sandbox_mode: Counter[str] = Counter()
+    repeat_calls_count = 0
+    repeat_count_sum = 0
+    repeat_count_max = 0
+    pre_hook_durs: list[int] = []
+    post_hook_durs: list[int] = []
+    args_bytes_list: list[int] = []
+    escalated_calls = 0
+    spill_ref_calls = 0
 
     for ev_idx, ev in enumerate(tool_events):
         name = str(ev.get("tool") or "")
@@ -60,6 +70,33 @@ def aggregate_tools_and_commands(
         out_chars = int(ev.get("output_chars", 0) or 0)
         exec_ms = ev.get("exec_ms")
         by_reason[reason] += 1
+        err_kind = ev.get("error_kind")
+        if isinstance(err_kind, str) and err_kind.strip():
+            by_error_kind[err_kind.strip()] += 1
+        sb_mode = ev.get("sandbox_mode")
+        if isinstance(sb_mode, str) and sb_mode.strip():
+            by_sandbox_mode[sb_mode.strip()] += 1
+        rep_cnt = ev.get("repeat_count")
+        if isinstance(rep_cnt, int | float) and rep_cnt > 1:
+            rc_int = int(rep_cnt)
+            repeat_calls_count += 1
+            repeat_count_sum += rc_int
+            repeat_count_max = max(repeat_count_max, rc_int)
+        pre_hm = ev.get("pre_hook_ms")
+        if isinstance(pre_hm, int | float) and pre_hm >= 0:
+            pre_hook_durs.append(int(pre_hm))
+        post_hm = ev.get("post_hook_ms")
+        if isinstance(post_hm, int | float) and post_hm >= 0:
+            post_hook_durs.append(int(post_hm))
+        ab = ev.get("args_bytes")
+        if isinstance(ab, int | float) and ab >= 0:
+            args_bytes_list.append(int(ab))
+        if ev.get("escalated"):
+            escalated_calls += 1
+        raw_cmd = ev.get("cmd")
+        cmd_raw: dict[str, Any] = raw_cmd if isinstance(raw_cmd, dict) else {}
+        if ev.get("spill_ref") or cmd_raw.get("spill_ref"):
+            spill_ref_calls += 1
         if status == "dedup_hit" or ev.get("dedup_hit"):
             dedup_reads += 1
         if ev.get("syntax_error_detected"):
@@ -126,18 +163,41 @@ def aggregate_tools_and_commands(
                 "source": ev.get("source") or "builtin",
                 "calls": 0,
                 "ok": 0,
+                "failed": 0,
                 "errors": 0,
                 "timeouts": 0,
                 "denied": 0,
                 "blocked": 0,
+                "cancelled": 0,
                 "output_chars": 0,
                 "max_output_chars": 0,
+                "args_bytes_total": 0,
+                "repeat_calls": 0,
+                "escalated": 0,
+                "spill_refs": 0,
+                "pre_hook_ms_total": 0,
+                "post_hook_ms_total": 0,
+                "error_kinds": Counter(),
                 "durations_ms": [],
             },
         )
         row["calls"] += 1
         row["output_chars"] += out_chars
         row["max_output_chars"] = max(row["max_output_chars"], out_chars)
+        if isinstance(ab, int | float) and ab >= 0:
+            row["args_bytes_total"] += int(ab)
+        if isinstance(rep_cnt, int | float) and rep_cnt > 1:
+            row["repeat_calls"] += 1
+        if ev.get("escalated"):
+            row["escalated"] += 1
+        if ev.get("spill_ref") or cmd_raw.get("spill_ref"):
+            row["spill_refs"] += 1
+        if isinstance(pre_hm, int | float) and pre_hm >= 0:
+            row["pre_hook_ms_total"] += int(pre_hm)
+        if isinstance(post_hm, int | float) and post_hm >= 0:
+            row["post_hook_ms_total"] += int(post_hm)
+        if isinstance(err_kind, str) and err_kind.strip():
+            row["error_kinds"][err_kind.strip()] += 1
         if status in ("ok", "dedup_hit"):
             row["ok"] += 1
         elif status == "timeout":
@@ -149,7 +209,10 @@ def aggregate_tools_and_commands(
         elif status == "blocked":
             row["blocked"] += 1
             row["errors"] += 1
+        elif status == "cancelled":
+            row["cancelled"] += 1
         else:
+            row["failed"] += 1
             row["errors"] += 1
         if isinstance(exec_ms, int | float):
             row["durations_ms"].append(int(exec_ms))
@@ -228,17 +291,23 @@ def aggregate_tools_and_commands(
                     "failed": 0,
                     "timeout": 0,
                     "denied": 0,
+                    "blocked": 0,
+                    "cancelled": 0,
                     "durations_ms": [],
                     "exit_codes": Counter(),
                 },
             )
             pr["calls"] += 1
-            if status == "ok":
+            if status in ("ok", "dedup_hit"):
                 pr["ok"] += 1
             elif status == "timeout":
                 pr["timeout"] += 1
             elif status == "denied":
                 pr["denied"] += 1
+            elif status == "blocked":
+                pr["blocked"] += 1
+            elif status == "cancelled":
+                pr["cancelled"] += 1
             else:
                 pr["failed"] += 1
             if isinstance(exec_ms, int | float):
@@ -343,7 +412,9 @@ def aggregate_tools_and_commands(
     by_tool_rows: list[dict[str, Any]] = []
     for row in sorted(by_tool_map.values(), key=lambda x: (-x["calls"], -x["output_chars"])):
         durs = row.pop("durations_ms")
+        ek_cnt = row.pop("error_kinds")
         pct = summarize_percentiles(durs)
+        row["error_kinds"] = dict(ek_cnt)
         row["total_ms"] = sum(durs) if durs else None
         row["p50_ms"] = pct["p50"] if durs else None
         row["p95_ms"] = pct["p95"] if durs else None
@@ -360,14 +431,35 @@ def aggregate_tools_and_commands(
         pr["max_ms"] = pct["max"] if durs else None
         cmd_prefix_rows.append(pr)
 
+    tool_ok = sum(1 for e in tool_events if e.get("status") in ("ok", "dedup_hit"))
+    tool_timeout = sum(1 for e in tool_events if e.get("status") == "timeout")
+    tool_denied = sum(1 for e in tool_events if e.get("status") == "denied")
+    tool_blocked = sum(1 for e in tool_events if e.get("status") == "blocked")
+    tool_cancelled = sum(1 for e in tool_events if e.get("status") == "cancelled")
+    tool_failed = (
+        len(tool_events) - tool_ok - tool_timeout - tool_denied - tool_blocked - tool_cancelled
+    )
+    tool_errors = tool_failed + tool_timeout + tool_denied + tool_blocked
+
+    cmd_ok = sum(1 for r in cmd_records if r["status"] in ("ok", "dedup_hit"))
+    cmd_timeout = sum(1 for r in cmd_records if r["status"] == "timeout")
+    cmd_denied = sum(1 for r in cmd_records if r["status"] == "denied")
+    cmd_blocked = sum(1 for r in cmd_records if r["status"] == "blocked")
+    cmd_cancelled = sum(1 for r in cmd_records if r["status"] == "cancelled")
+    cmd_failed = len(cmd_records) - cmd_ok - cmd_timeout - cmd_denied - cmd_blocked - cmd_cancelled
+
+    pre_hook_pct = summarize_percentiles(pre_hook_durs)
+    post_hook_pct = summarize_percentiles(post_hook_durs)
+
     return {
         "commands": {
             "total": len(cmd_records),
-            "ok": sum(1 for r in cmd_records if r["status"] == "ok"),
-            "failed": sum(1 for r in cmd_records if r["status"] == "failed"),
-            "timeout": sum(1 for r in cmd_records if r["status"] == "timeout"),
-            "denied": sum(1 for r in cmd_records if r["status"] == "denied"),
-            "blocked": sum(1 for r in cmd_records if r["status"] == "blocked"),
+            "ok": cmd_ok,
+            "failed": cmd_failed,
+            "timeout": cmd_timeout,
+            "denied": cmd_denied,
+            "blocked": cmd_blocked,
+            "cancelled": cmd_cancelled,
             "by_exit_code": dict(cmd_by_exit),
             "by_reason_code": dict(cmd_by_reason),
             "by_prefix": cmd_prefix_rows,
@@ -376,7 +468,7 @@ def aggregate_tools_and_commands(
                 "compacted_count": total_compacted,
                 "recalled_count": total_recalled,
                 "spill_recall_rate": (
-                    round(total_recalled / total_compacted, 4) if total_compacted else 0.0
+                    round(total_recalled / total_compacted, 4) if total_compacted else None
                 ),
                 "by_pack": pack_stats,
                 "raw_chars_total": raw_chars_total,
@@ -393,12 +485,35 @@ def aggregate_tools_and_commands(
         },
         "tools": {
             "total": len(tool_events),
-            "ok": sum(1 for e in tool_events if e.get("status") in ("ok", "dedup_hit")),
-            "errors": sum(
-                1 for e in tool_events if e.get("status") not in ("ok", "dedup_hit", "cancelled")
-            ),
+            "ok": tool_ok,
+            "failed": tool_failed,
+            "timeout": tool_timeout,
+            "denied": tool_denied,
+            "blocked": tool_blocked,
+            "cancelled": tool_cancelled,
+            "errors": tool_errors,
             "by_tool": by_tool_rows,
             "by_reason_code": dict(by_reason),
+            "by_error_kind": dict(by_error_kind),
+            "by_sandbox_mode": dict(by_sandbox_mode),
+            "telemetry_details": {
+                "repeat_calls": repeat_calls_count,
+                "repeat_count_sum": repeat_count_sum,
+                "repeat_count_max": repeat_count_max,
+                "pre_hook_ms_total": sum(pre_hook_durs),
+                "pre_hook_p50_ms": pre_hook_pct["p50"] if pre_hook_durs else None,
+                "pre_hook_p95_ms": pre_hook_pct["p95"] if pre_hook_durs else None,
+                "post_hook_ms_total": sum(post_hook_durs),
+                "post_hook_p50_ms": post_hook_pct["p50"] if post_hook_durs else None,
+                "post_hook_p95_ms": post_hook_pct["p95"] if post_hook_durs else None,
+                "args_bytes_total": sum(args_bytes_list),
+                "args_bytes_avg": (
+                    round(sum(args_bytes_list) / len(args_bytes_list)) if args_bytes_list else None
+                ),
+                "args_bytes_max": max(args_bytes_list) if args_bytes_list else None,
+                "escalated_calls": escalated_calls,
+                "spill_ref_calls": spill_ref_calls,
+            },
             "dedup_reads": dedup_reads,
             "syntax_errors_caught": syntax_errors,
             "repeat_warnings": repeat_warnings,

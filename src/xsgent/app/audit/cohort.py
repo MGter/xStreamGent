@@ -48,7 +48,9 @@ def _summarize_cohort(audits: list[dict[str, Any]]) -> dict[str, Any]:
     rule_sessions: Counter[str] = Counter()
 
     for doc in audits:
-        health_scores.append(float((doc.get("diagnostics") or {}).get("health_score", 0) or 0))
+        raw_hs = (doc.get("diagnostics") or {}).get("health_score")
+        if isinstance(raw_hs, int | float) and not isinstance(raw_hs, bool):
+            health_scores.append(float(raw_hs))
         am = (doc.get("timing") or {}).get("active_ms")
         if isinstance(am, int | float):
             active_ms_vals.append(float(am))
@@ -219,8 +221,9 @@ def compare_cohorts(
     for rid in all_rules:
         bs = int(before["rule_sessions"].get(rid, 0))
         a_s = int(after["rule_sessions"].get(rid, 0))
-        br = round(bs / bn, 4) if bn else 0.0
-        ar = round(a_s / an, 4) if an else 0.0
+        br: float | None = round(bs / bn, 4) if bn else None
+        ar: float | None = round(a_s / an, 4) if an else None
+        dr: float | None = round(ar - br, 4) if (br is not None and ar is not None) else None
         findings_delta.append(
             {
                 "rule_id": rid,
@@ -228,12 +231,12 @@ def compare_cohorts(
                 "after_sessions": a_s,
                 "before_rate": br,
                 "after_rate": ar,
-                "delta_rate": round(ar - br, 4),
+                "delta_rate": dr,
             }
         )
     findings_delta.sort(
         key=lambda x: (
-            -abs(x["delta_rate"]),
+            -abs(x["delta_rate"] or 0.0),
             -abs(x["after_sessions"] - x["before_sessions"]),
             x["rule_id"],
         )
@@ -455,12 +458,15 @@ def format_cohort_text(report: dict[str, Any]) -> str:
     if fdelta:
         lines.extend(["", "Top Findings 命中率变化："])
         for row in fdelta[:10]:
+            br_s = f"{row['before_rate'] * 100:.0f}%" if row.get("before_rate") is not None else "—"
+            ar_s = f"{row['after_rate'] * 100:.0f}%" if row.get("after_rate") is not None else "—"
+            dr_s = (
+                f"{row['delta_rate'] * 100:+.0f}pp" if row.get("delta_rate") is not None else "—"
+            )
             lines.append(
                 f"  - {row['rule_id']:<34} "
-                f"{row['before_sessions']}/{report['before_count']} "
-                f"({row['before_rate'] * 100:.0f}%) "
-                f"→ {row['after_sessions']}/{report['after_count']} "
-                f"({row['after_rate'] * 100:.0f}%) "
-                f"({row['delta_rate'] * 100:+.0f}pp)"
+                f"{row['before_sessions']}/{report['before_count']} ({br_s}) "
+                f"→ {row['after_sessions']}/{report['after_count']} ({ar_s}) "
+                f"({dr_s})"
             )
     return "\n".join(lines)

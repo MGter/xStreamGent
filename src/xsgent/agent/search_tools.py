@@ -131,6 +131,12 @@ async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
             proc.kill()
         await proc.wait()
         raise ToolError(f"搜索超时（{SEARCH_TIMEOUT_SECONDS:g} 秒），请缩小搜索范围") from exc
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(ProcessLookupError, TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        raise
     code = proc.returncode if proc.returncode is not None else 2
     return code, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
 
@@ -294,7 +300,7 @@ async def _glob(args: GlobArgs, context: ToolContext) -> str:
     lines = [context.display_path(path).as_posix() for path in matches[:MAX_GLOB_RESULTS]]
     if len(matches) > MAX_GLOB_RESULTS:
         lines.append(f"...[共 {len(matches)} 个文件，只显示最近修改的 {MAX_GLOB_RESULTS} 个]")
-    return "\n".join(lines)
+    return spill_output("\n".join(lines), context)
 
 
 def _format_size(size: int) -> str:

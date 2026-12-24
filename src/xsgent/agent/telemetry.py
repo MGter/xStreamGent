@@ -629,6 +629,7 @@ class ToolExecMeta:
     edit_lines_added: int = 0
     edit_lines_removed: int = 0
     discovery: dict[str, Any] | None = None
+    spill_ref: str | None = None
 
     def add_target_path(self, path: str) -> None:
         """记录工具访问/修改的规范化 POSIX 相对路径（去重，最多保留 20 条）。"""
@@ -803,6 +804,8 @@ HARNESS_BUCKETS: tuple[str, ...] = (
     "hooks",
     "instruction_cleaning",
     "checkpoint",
+    "context_assembly",
+    "other",
 )
 
 
@@ -840,6 +843,7 @@ class TurnAccumulator:
     command_failures: int = 0
     command_timeouts: int = 0
     approvals_asked: int = 0
+    approvals_remembered: int = 0
     approvals_denied: int = 0
     compactions: int = 0
     subagents_spawned: int = 0
@@ -865,7 +869,7 @@ class TurnAccumulator:
         self.llm_retry_ms += max(0, retry_backoff_ms)
 
     def add_harness(self, bucket: str, duration_ms: int) -> None:
-        key = bucket if bucket in self.harness_breakdown else "hooks"
+        key = bucket if bucket in self.harness_breakdown else "other"
         self.harness_breakdown[key] += max(0, duration_ms)
 
     def add_tool_batch(
@@ -901,6 +905,7 @@ class TurnAccumulator:
         approval = min(wall, max(0, self.approval_wait_ms))
         active = max(0, wall - approval)
         harness_total = sum(self.harness_breakdown.values())
+        unaccounted = max(0, active - (self.llm_total_ms + self.tool_wall_ms + harness_total))
         return {
             "wall": wall,
             "active": active,
@@ -915,6 +920,7 @@ class TurnAccumulator:
             "tool_by_activity": dict(self.tool_by_activity),
             "harness_total": harness_total,
             "harness_breakdown": dict(self.harness_breakdown),
+            "unaccounted": unaccounted,
         }
 
     def counts_dict(self) -> dict[str, int]:
@@ -926,6 +932,7 @@ class TurnAccumulator:
             "command_failures": self.command_failures,
             "command_timeouts": self.command_timeouts,
             "approvals_asked": self.approvals_asked,
+            "approvals_remembered": self.approvals_remembered,
             "approvals_denied": self.approvals_denied,
             "compactions": self.compactions,
             "subagents_spawned": self.subagents_spawned,

@@ -344,8 +344,10 @@ async def evaluate_goal(
     ]
     deltas: list[str] = []
     final_content: str | None = None
+    finish_reason: str | None = None
     usage = None
     model = getattr(llm, "model_name", None) or session.model
+    protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
     try:
         async for event in llm.stream_turn(request):
@@ -353,6 +355,7 @@ async def evaluate_goal(
                 deltas.append(event.text)
             elif isinstance(event, TurnComplete):
                 final_content = event.turn.content
+                finish_reason = getattr(event, "finish_reason", None)
                 usage = event.usage
     except Exception as exc:  # 模型/网络失败都转成评估错误
         session.record_telemetry(
@@ -360,6 +363,8 @@ async def evaluate_goal(
             {
                 "purpose": "goal_eval",
                 "model": model,
+                "protocol": protocol,
+                "finish_reason": None,
                 "status": "error",
                 "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
                 "ttft_ms": None,
@@ -377,6 +382,8 @@ async def evaluate_goal(
         {
             "purpose": "goal_eval",
             "model": model,
+            "protocol": protocol,
+            "finish_reason": finish_reason,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,

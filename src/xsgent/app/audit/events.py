@@ -579,6 +579,7 @@ def collect_children(
             "isolation": isolation,
             "status": status,
             "failure_code": dn.get("failure_code"),
+            "partial_result_preserved": dn.get("partial_result_preserved"),
             "wall_ms": dn.get("wall_ms"),
             "active_ms": dn.get("active_ms"),
             "approval_wait_ms": dn.get("approval_wait_ms"),

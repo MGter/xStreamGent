@@ -86,26 +86,164 @@ def append_review_entry(
     return doc
 
 
-async def run_llm_review(settings: Settings, audit: dict[str, Any]) -> str:
-    """使用当前配置模型对 strict 脱敏后的审计摘要做可选二次复核。"""
-    redacted = redact_obj(
-        {
-            "session": audit.get("session"),
-            "timing": audit.get("timing"),
-            "tokens_and_cost": audit.get("tokens_and_cost"),
-            "commands": {k: v for k, v in audit.get("commands", {}).items() if k != "records"},
-            "tools": audit.get("tools"),
-            "subagents": audit.get("subagents"),
-            "skills": audit.get("skills"),
-            "mcp": audit.get("mcp"),
-            "context_and_cache": {
-                k: v for k, v in audit.get("context_and_cache", {}).items() if k != "step_curve"
-            },
-            "diagnostics": audit.get("diagnostics"),
+REVIEW_BUDGET_CHARS = 24_000
+
+
+def _cap_lists(obj: Any, max_len: int) -> tuple[Any, bool]:
+    """递归裁剪过长列表，返回 (裁剪后对象, 是否发生裁剪)。"""
+    changed = False
+    if isinstance(obj, list):
+        if len(obj) > max_len:
+            changed = True
+            obj = obj[:max_len]
+        new_list: list[Any] = []
+        for item in obj:
+            ni, nc = _cap_lists(item, max_len)
+            new_list.append(ni)
+            changed = changed or nc
+        return new_list, changed
+    if isinstance(obj, dict):
+        new_dict: dict[str, Any] = {}
+        for k, v in obj.items():
+            nv, nc = _cap_lists(v, max_len)
+            new_dict[k] = nv
+            changed = changed or nc
+        return new_dict, changed
+    return obj, False
+
+
+def build_review_payload(
+    audit: dict[str, Any],
+    *,
+    max_chars: int = REVIEW_BUDGET_CHARS,
+) -> tuple[dict[str, Any], str]:
+    """构建严格脱敏并按优先级/预算结构化裁剪的复核载荷（避免尾部硬截断）。"""
+    tasks_raw = audit.get("tasks") or {}
+    tasks_summary_obj: dict[str, Any] | None = None
+    if isinstance(tasks_raw, dict) and tasks_raw:
+        items = list(tasks_raw.get("items") or ())
+        bad_items = [
+            {
+                "task_id": it.get("task_id"),
+                "source": it.get("source"),
+                "delivery_status": it.get("delivery_status"),
+                "verification_status": it.get("verification_status"),
+                "constraint_reasons": it.get("constraint_reasons"),
+            }
+            for it in items
+            if isinstance(it, dict) and it.get("delivery_status") != "delivered"
+        ][:10]
+        tasks_summary_obj = {
+            "summary": tasks_raw.get("summary"),
+            "non_delivered_samples": bad_items,
+        }
+
+    ctx_raw = audit.get("context_and_cache") or {}
+    raw_whitelist: dict[str, Any] = {
+        "session": audit.get("session"),
+        "timing": audit.get("timing"),
+        "tokens_and_cost": audit.get("tokens_and_cost"),
+        "commands": {k: v for k, v in audit.get("commands", {}).items() if k != "records"},
+        "tools": audit.get("tools"),
+        "subagents": audit.get("subagents"),
+        "skills": audit.get("skills"),
+        "mcp": audit.get("mcp"),
+        "context_and_cache": {
+            k: v for k, v in ctx_raw.items() if k not in ("step_curve", "attribution")
         },
+        "context_attribution": ctx_raw.get("attribution"),
+        "outcome_and_rework": audit.get("outcome_and_rework"),
+        "llm_reliability": audit.get("llm_reliability"),
+        "tasks": tasks_summary_obj,
+        "failure_taxonomy": audit.get("failure_taxonomy"),
+        "goal_and_compaction": audit.get("goal_and_compaction"),
+        "approval_summary": audit.get("approval_summary"),
+        "diagnostics": audit.get("diagnostics"),
+    }
+    redacted = redact_obj(
+        raw_whitelist,
         profile="strict",
         workspace=(audit.get("session") or {}).get("cwd"),
     )
+    if not isinstance(redacted, dict):
+        redacted = {"data": redacted}
+
+    def _dump(payload: dict[str, Any]) -> str:
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    original_text = _dump(redacted)
+    original_chars = len(original_text)
+    if original_chars <= max_chars:
+        redacted["_review_truncation"] = {
+            "truncated": False,
+            "original_chars": original_chars,
+            "budget_chars": max_chars,
+            "trimmed_paths": [],
+        }
+        final_text = _dump(redacted)
+        if len(final_text) <= max_chars:
+            return redacted, final_text
+
+    trimmed_paths: list[str] = []
+    candidate: dict[str, Any] = dict(redacted)
+    candidate.pop("_review_truncation", None)
+
+    # 第一阶段：逐步收紧大数组样本长度，保留全部诊断章节骨架
+    for cap in (15, 8, 4, 2):
+        capped, did_cap = _cap_lists(candidate, cap)
+        if did_cap:
+            candidate = capped
+            marker = f"lists_capped_to_{cap}"
+            if marker not in trimmed_paths:
+                trimmed_paths.append(marker)
+        candidate["_review_truncation"] = {
+            "truncated": True,
+            "original_chars": original_chars,
+            "budget_chars": max_chars,
+            "trimmed_paths": list(trimmed_paths),
+        }
+        text = _dump(candidate)
+        if len(text) <= max_chars:
+            return candidate, text
+
+    # 第二阶段：按低优先级顺序移除次要明细段，绝不破坏 JSON 结构或切掉核心诊断
+    drop_order = (
+        "skills",
+        "mcp",
+        "subagents",
+        "approval_summary",
+        "goal_and_compaction",
+        "context_and_cache",
+        "tools",
+        "commands",
+        "timing",
+    )
+    for key in drop_order:
+        if key in candidate:
+            candidate.pop(key)
+            trimmed_paths.append(f"dropped:{key}")
+            candidate["_review_truncation"] = {
+                "truncated": True,
+                "original_chars": original_chars,
+                "budget_chars": max_chars,
+                "trimmed_paths": list(trimmed_paths),
+            }
+            text = _dump(candidate)
+            if len(text) <= max_chars:
+                return candidate, text
+
+    candidate["_review_truncation"] = {
+        "truncated": True,
+        "original_chars": original_chars,
+        "budget_chars": max_chars,
+        "trimmed_paths": list(trimmed_paths),
+    }
+    return candidate, json.dumps(candidate, ensure_ascii=False)
+
+
+async def run_llm_review(settings: Settings, audit: dict[str, Any]) -> str:
+    """使用当前配置模型对 strict 脱敏后的审计摘要做可选二次复核。"""
+    _payload, content = build_review_payload(audit)
     llm = LLM(settings)
     deltas: list[str] = []
     final_content: str | None = None
@@ -113,10 +251,7 @@ async def run_llm_review(settings: Settings, audit: dict[str, Any]) -> str:
         async for event in llm.stream_turn(
             [
                 {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": json.dumps(redacted, ensure_ascii=False, indent=2)[:24_000],
-                },
+                {"role": "user", "content": content},
             ]
         ):
             if isinstance(event, TextDelta):

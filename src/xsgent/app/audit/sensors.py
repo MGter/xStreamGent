@@ -447,13 +447,18 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
-    # R18: 用户介入纠偏摩擦
+    # R18: 用户介入纠偏摩擦（提高阈值，避免单次正常模型切换或单次普通补充误报）
     raw_friction = outcome.get("user_friction")
     friction: dict[str, Any] = raw_friction if isinstance(raw_friction, dict) else {}
     interjections = int(friction.get("interjections", 0) or 0)
     model_escalations = int(friction.get("model_escalations", 0) or 0)
     cancellations_late = int(friction.get("cancellations_late", 0) or 0)
-    if interjections >= 2 or model_escalations >= 1 or cancellations_late >= 2:
+    if (
+        interjections >= 3
+        or model_escalations >= 2
+        or cancellations_late >= 2
+        or (interjections + model_escalations + cancellations_late) >= 3
+    ):
         parts = []
         if interjections:
             parts.append(f"回合中插话 {interjections} 次")

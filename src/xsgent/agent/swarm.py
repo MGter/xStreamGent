@@ -138,7 +138,9 @@ class SwarmRuntime:
         factory: WorkerFactory,
         max_workers: int = DEFAULT_WORKERS,
         on_notice: Callable[[str], None] = lambda _: None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
         task_timeout: float = WORKER_TASK_TIMEOUT,
+        token_budget: int | None = None,
     ) -> None:
         self.board = board
         self.registry = registry
@@ -147,7 +149,10 @@ class SwarmRuntime:
         self.max_workers = max(1, min(max_workers, MAX_WORKERS))
         self.workers: dict[str, Worker] = {}
         self.notice = on_notice
+        self._on_event = on_event
         self.task_timeout = task_timeout
+        self.token_budget = token_budget if (token_budget is None or token_budget > 0) else None
+        self.budget_exceeded = False
         self._spawn_lock = asyncio.Lock()
         self._facts: dict[tuple[str, str], str] = {}
         self.started_mono = time.monotonic()
@@ -168,7 +173,48 @@ class SwarmRuntime:
     def has_verifier(self) -> bool:
         return any(worker.verifier for worker in self.workers.values())
 
+    def total_tokens_used(self) -> int:
+        """汇总所有 worker 子会话累计消耗的 token 数。"""
+        seen: set[int] = set()
+        total = 0
+        for worker in self.workers.values():
+            sid = id(worker.session)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            total += int(getattr(worker.session.usage, "total_tokens", 0) or 0)
+        return total
+
+    def _check_token_budget(self) -> bool:
+        """检查蜂群总 token 预算；超限时只通知并记录一次 swarm/budget_exceeded 事件。"""
+        if self.token_budget is None:
+            return False
+        if self.budget_exceeded:
+            return True
+        used = self.total_tokens_used()
+        if used < self.token_budget:
+            return False
+        self.budget_exceeded = True
+        self.notice(
+            f"蜂群总 token 预算已用尽（{used}/{self.token_budget}），停止派发新任务。"
+        )
+        payload: dict[str, Any] = {"budget": self.token_budget, "used": used}
+        if self._on_event is not None:
+            with contextlib.suppress(Exception):
+                self._on_event("swarm/budget_exceeded", payload)
+        else:
+            for worker in self.workers.values():
+                with contextlib.suppress(Exception):
+                    worker.session.record_telemetry("swarm/budget_exceeded", payload)
+                break
+        return True
+
     async def spawn(self, name: str, role: str | None, isolation: str | None) -> Worker:
+        if self._check_token_budget():
+            raise ToolError(
+                f"蜂群总 token 预算已用尽（{self.total_tokens_used()}/{self.token_budget}），"
+                "已停止新增 worker。"
+            )
         name = name.strip().lstrip("@").lower()
         if not _NAME.match(name) or name in ("coordinator", "all"):
             raise ToolError(f"worker 名不合法：{name}（小写字母开头，字母数字 - _）")
@@ -216,6 +262,8 @@ class SwarmRuntime:
     async def _run_worker(self, worker: Worker) -> None:
         try:
             while not self.board.closed:
+                if self._check_token_budget():
+                    break
                 since = self.board.version
                 mentions = self.board.posts_since(worker.last_post_seq, mention=worker.name)
                 job = self._next_job(worker)
@@ -225,6 +273,8 @@ class SwarmRuntime:
                     await self.board.wait_for_change(since, timeout=None)
                     worker.asleep_ms += max(0, round((time.monotonic() - sleep_started) * 1000))
                     continue
+                if self._check_token_budget():
+                    break
                 worker.state = "active"
                 work_started = time.monotonic()
                 if mentions:
@@ -545,6 +595,9 @@ class SwarmRuntime:
             "worker_asleep_ms_total": asleep_total,
             "worker_idle_ratio": worker_idle_ratio,
             "parallel_speedup_ratio": speedup,
+            "token_budget": self.token_budget,
+            "tokens_used": self.total_tokens_used(),
+            "budget_exceeded": self.budget_exceeded,
         }
 
     # ---- 工具 ---------------------------------------------------------------------

@@ -32,13 +32,19 @@ from xsgent.app.audit.review import append_review_entry, load_review, run_llm_re
 from xsgent.app.audit.rsi import build_rsi_report, format_rsi_markdown
 from xsgent.app.audit.sensors import evaluate_findings
 from xsgent.app.audit.to_eval import generate_eval_skeleton
+from xsgent.app.audit.view_model import (
+    build_audit_view_model,
+    build_multi_audit_view_model,
+)
 
 __all__ = [
     "ExportFormat",
     "RedactProfile",
     "RedactReport",
     "append_review_entry",
+    "build_audit_view_model",
     "build_cohort_comparison",
+    "build_multi_audit_view_model",
     "build_multi_session_audit",
     "build_rsi_report",
     "build_session_audit",

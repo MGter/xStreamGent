@@ -47,6 +47,12 @@ class TaskSpec(BaseModel):
 
 class StartSwarmArgs(BaseModel, extra="forbid"):
     max_workers: int = Field(default=DEFAULT_WORKERS, ge=1, le=MAX_WORKERS, strict=True)
+    token_budget: int | None = Field(
+        default=None,
+        ge=1,
+        strict=True,
+        description="可选：蜂群总 token 预算上限（跨所有 worker 汇总）；达到后停止派发新任务。",
+    )
 
 
 def swarm_start_schema() -> ChatCompletionToolParam:

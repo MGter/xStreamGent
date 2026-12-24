@@ -38,7 +38,9 @@ def render_audit_markdown(audit: dict[str, Any]) -> str:
     meta_lines = [
         f"- 会话 ID：`{sess['id']}`",
         f"- 完整度：`{audit['data_completeness']}`",
-        f"- 健康评分：**{audit['diagnostics']['health_score']}/100**",
+        f"- 健康评分：**{audit['diagnostics']['health_score']}/100**"
+        if audit["diagnostics"].get("health_score") is not None
+        else "- 健康评分：**—**",
         f"- 脱敏档位：`{(audit.get('redaction') or {}).get('profile', 'standard')}`",
     ]
     if sess.get("task_archetype"):

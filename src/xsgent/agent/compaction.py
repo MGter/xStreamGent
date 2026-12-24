@@ -389,8 +389,10 @@ async def compact_session(
 
     deltas: list[str] = []
     final_content: str | None = None
+    finish_reason: str | None = None
     usage: TokenUsage | None = None
     model = getattr(llm, "model_name", None) or session.model
+    protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
     _log.info(
         "上下文压缩开始 session=%s trigger=%s 压缩%d条 保留%d条 预算=%d 保留预算=%d",
@@ -416,6 +418,7 @@ async def compact_session(
         ]
         deltas = []
         final_content = None
+        finish_reason = None
         usage = None
         try:
             async for event in llm.stream_turn(request_messages):
@@ -423,6 +426,7 @@ async def compact_session(
                     deltas.append(event.text)
                 elif isinstance(event, TurnComplete):
                     final_content = event.turn.content
+                    finish_reason = getattr(event, "finish_reason", None)
                     usage = event.usage
             last_exc = None
             break
@@ -461,6 +465,8 @@ async def compact_session(
         {
             "purpose": "compaction",
             "model": model,
+            "protocol": protocol,
+            "finish_reason": finish_reason,
             "status": "ok",
             "duration_ms": elapsed_ms,
             "ttft_ms": None,

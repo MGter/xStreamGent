@@ -191,9 +191,11 @@ async def test_openai_chat_finish_reason_and_400_retry_count() -> None:
     done = events[-1]
     assert isinstance(done, TurnComplete)
     assert done.finish_reason == "stop"
-    assert done.retry_count == 1
+    assert done.retry_count == 0
     assert done.retry_backoff_ms == 0
-    assert llm.last_retry_stats == (1, 0)
+    assert done.param_fallback_count == 1
+    assert llm.last_retry_stats == (0, 0)
+    assert llm.last_param_fallback_count == 1
 
 
 async def test_stream_interrupted_updates_retry_stats_and_on_error(

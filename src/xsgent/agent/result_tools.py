@@ -107,6 +107,10 @@ def spill_output(
         ref = save_spill(context, redacted)
     except OSError:  # 留底失败不影响工具结果返回
         return compacted
+    if context.telemetry is not None:
+        context.telemetry.spill_ref = ref
+        if context.telemetry.cmd is not None and context.telemetry.cmd.spill_ref is None:
+            context.telemetry.cmd.spill_ref = ref
     return f"{compacted}\n{spill_notice(ref, line_count)}"
 
 

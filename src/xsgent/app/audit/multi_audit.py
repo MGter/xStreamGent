@@ -145,8 +145,50 @@ def aggregate_multi_audits(
 
     full_sessions = legacy_sessions = reviewed_sessions = 0
     active_ms_total = active_sessions = tokens_total = 0
-    main_prompt_total = main_cached_total = cmd_total = cmd_ok = cmd_failed = 0
+    main_prompt_total = main_cached_total = 0
+    cache_prompt_total = cache_cached_total = 0
+    prompt_sessions = cache_covered_sessions = 0
+    cmd_total = cmd_ok = cmd_failed = 0
     tool_total = tool_errors = findings_total = 0
+    # 跨会话多代理/Swarm/Worktree 收益聚合
+    ma_sub_sessions = 0
+    ma_sub_total = ma_sub_completed = ma_sub_failed = ma_sub_timeout = ma_sub_cancelled = 0
+    ma_sub_tokens = 0
+    ma_sub_failure_codes: Counter[str] = Counter()
+    ma_parent_reread_files = 0
+    ma_sibling_overlap_files = 0
+    ma_parent_reread_rates: list[float] = []
+    ma_swarm_sessions = ma_swarm_tasks = ma_swarm_tokens = 0
+    ma_swarm_approvals = ma_swarm_rejections = 0
+    ma_swarm_costs_by_cur: dict[str, float] = {}
+    ma_swarm_task_durs: list[int] = []
+    ma_wt_used = ma_wt_merged = ma_wt_empty = ma_wt_conflict = ma_wt_abandoned = ma_wt_oos = 0
+    # 跨会话 P1 摘要聚合
+    ft_http_status: Counter[str] = Counter()
+    ft_llm_err_kind: Counter[str] = Counter()
+    ft_retry_reasons: Counter[str] = Counter()
+    ft_turn_err_code: Counter[str] = Counter()
+    ft_turn_err_kind: Counter[str] = Counter()
+    ft_tool_err_kind: Counter[str] = Counter()
+    ft_param_fallback_total = 0
+    ft_llm_cancelled = 0
+    ft_trunc_total = ft_trunc_recovered = 0
+    ft_unaccounted_ms = ft_ctx_assembly_ms = 0
+    ft_hook_output_chars = 0
+    ft_bg_total = 0
+    ft_bg_by_status: Counter[str] = Counter()
+    ft_sub_partial_preserved = 0
+    gc_goal_total = gc_goal_overruns = 0
+    gc_goal_verdicts: Counter[str] = Counter()
+    gc_comp_total = gc_comp_done = gc_comp_skipped = gc_comp_failed = 0
+    gc_comp_reasons: Counter[str] = Counter()
+    gc_comp_before = gc_comp_after = 0
+    appr_total = appr_denied = appr_cancelled = appr_remembered = 0
+    appr_esc_total = appr_esc_ok = 0
+    appr_by_outcome: Counter[str] = Counter()
+    appr_by_rule: Counter[str] = Counter()
+    ca_sys_token_steps = ca_tools_token_steps = ca_prefix_changes = ca_cold_tokens = 0
+    ca_cold_by_section: dict[str, dict[str, Any]] = {}
     oc_turns_edits = oc_turns_verified = oc_first_pass_ok = oc_final_green = oc_fix_cycles = 0
     oc_gross_lines = oc_net_lines = oc_interjections = oc_rewinds = oc_escalations = 0
     oc_cancels = oc_cancels_early = oc_cancels_late = oc_thumbs_up = oc_thumbs_down = 0
@@ -187,11 +229,145 @@ def aggregate_multi_audits(
         tokens_total += tok_s
         main_cached_total += c_tok_s
         main_prompt_total += p_tok_s
+        sess_cache_rate = (doc.get("context_and_cache") or {}).get("cache_hit_rate")
+        sess_cache_complete = isinstance(sess_cache_rate, int | float)
+        if p_tok_s > 0:
+            prompt_sessions += 1
+            if sess_cache_complete:
+                cache_covered_sessions += 1
+                cache_prompt_total += p_tok_s
+                cache_cached_total += c_tok_s
         cmd_total += cmd_t_s
         cmd_ok += int(doc["commands"]["ok"])
         cmd_failed += cmd_f_s
         tool_total += int(doc["tools"]["total"])
         tool_errors += int(doc["tools"]["errors"])
+
+        # 多代理 / Swarm / Worktree 聚合
+        sub_doc = doc.get("subagents") or {}
+        sub_sum = sub_doc.get("summary") or {}
+        s_cnt = int(sub_sum.get("count", 0) or 0)
+        if s_cnt > 0:
+            ma_sub_sessions += 1
+        ma_sub_total += s_cnt
+        ma_sub_completed += int(sub_sum.get("completed", 0) or 0)
+        ma_sub_failed += int(sub_sum.get("failed", 0) or 0)
+        ma_sub_timeout += int(sub_sum.get("timeout", 0) or 0)
+        ma_sub_cancelled += int(sub_sum.get("cancelled", 0) or 0)
+        ma_sub_tokens += int(
+            (doc["tokens_and_cost"].get("subagents") or {}).get("total_tokens", 0) or 0
+        )
+        for node in sub_doc.get("tree") or ():
+            if isinstance(node, dict) and node.get("failure_code"):
+                ma_sub_failure_codes[str(node["failure_code"])] += 1
+        dup_exp = sub_doc.get("duplicate_exploration") or {}
+        ma_parent_reread_files += int(dup_exp.get("parent_reread_files", 0) or 0)
+        ma_sibling_overlap_files += int(dup_exp.get("sibling_overlap_files", 0) or 0)
+        if isinstance(dup_exp.get("parent_reread_rate"), int | float):
+            ma_parent_reread_rates.append(float(dup_exp["parent_reread_rate"]))
+        wt_out = sub_doc.get("worktree_outcomes") or {}
+        ma_wt_used += int(wt_out.get("used", 0) or 0)
+        ma_wt_merged += int(wt_out.get("merged", 0) or 0)
+        ma_wt_empty += int(wt_out.get("empty_discarded", 0) or 0)
+        ma_wt_conflict += int(wt_out.get("conflict", 0) or 0)
+        ma_wt_abandoned += int(wt_out.get("abandoned", 0) or 0)
+        ma_wt_oos += int(wt_out.get("out_of_scope_count", 0) or 0)
+        sw_info = sub_doc.get("swarm")
+        if isinstance(sw_info, dict) and sw_info:
+            ma_swarm_sessions += 1
+            ma_swarm_tasks += int(sw_info.get("tasks_total", 0) or 0)
+            ma_swarm_approvals += int(sw_info.get("review_approvals", 0) or 0)
+            ma_swarm_rejections += int(sw_info.get("review_rejections", 0) or 0)
+            ma_swarm_tokens += int(
+                (doc["tokens_and_cost"].get("subagents") or {}).get("total_tokens", 0) or 0
+            )
+            sub_cost_obj = doc["tokens_and_cost"].get("subagent_cost")
+            if isinstance(sub_cost_obj, dict) and sub_cost_obj.get("total_cost") is not None:
+                scur = str(sub_cost_obj.get("currency") or "USD")
+                ma_swarm_costs_by_cur[scur] = ma_swarm_costs_by_cur.get(scur, 0.0) + float(
+                    sub_cost_obj["total_cost"]
+                )
+            for titem in (doc.get("tasks") or {}).get("items") or ():
+                if (
+                    isinstance(titem, dict)
+                    and titem.get("source") == "swarm"
+                    and isinstance(titem.get("duration_ms"), int | float)
+                ):
+                    ma_swarm_task_durs.append(int(titem["duration_ms"]))
+
+        # P1 分类学 / 目标 / 压缩 / 审批 / 上下文归因聚合
+        ft_doc = doc.get("failure_taxonomy") or {}
+        ft_llm = ft_doc.get("llm") or {}
+        for k, v in (ft_llm.get("by_http_status") or {}).items():
+            ft_http_status[str(k)] += int(v)
+        for k, v in (ft_llm.get("by_error_kind") or {}).items():
+            ft_llm_err_kind[str(k)] += int(v)
+        for k, v in (ft_llm.get("by_retry_reason") or {}).items():
+            ft_retry_reasons[str(k)] += int(v)
+        ft_param_fallback_total += int(ft_llm.get("param_fallback_count", 0) or 0)
+        ft_llm_cancelled += int(ft_llm.get("cancelled_calls", 0) or 0)
+        ft_trunc = ft_doc.get("truncation") or {}
+        ft_trunc_total += int(ft_trunc.get("total", 0) or 0)
+        ft_trunc_recovered += int(ft_trunc.get("recovered_count", 0) or 0)
+        ft_turns = ft_doc.get("turns") or {}
+        for k, v in (ft_turns.get("by_error_code") or {}).items():
+            ft_turn_err_code[str(k)] += int(v)
+        for k, v in (ft_turns.get("by_error_kind") or {}).items():
+            ft_turn_err_kind[str(k)] += int(v)
+        ft_unaccounted_ms += int(ft_turns.get("unaccounted_ms_total", 0) or 0)
+        ft_ctx_assembly_ms += int(ft_turns.get("context_assembly_ms_total", 0) or 0)
+        for k, v in ((ft_doc.get("tools") or {}).get("by_error_kind") or {}).items():
+            ft_tool_err_kind[str(k)] += int(v)
+        ft_hook_output_chars += int((ft_doc.get("hooks") or {}).get("output_chars_total", 0) or 0)
+        ft_bg = ft_doc.get("bg_jobs") or {}
+        ft_bg_total += int(ft_bg.get("total", 0) or 0)
+        for k, v in (ft_bg.get("by_status") or {}).items():
+            ft_bg_by_status[str(k)] += int(v)
+        ft_sub_partial_preserved += int(
+            (ft_doc.get("subagents") or {}).get("partial_result_preserved_count", 0) or 0
+        )
+
+        gc_doc = doc.get("goal_and_compaction") or {}
+        ge = gc_doc.get("goal_evaluations") or {}
+        gc_goal_total += int(ge.get("total", 0) or 0)
+        gc_goal_overruns += int(ge.get("budget_overrun_count", 0) or 0)
+        for k, v in (ge.get("by_verdict") or {}).items():
+            gc_goal_verdicts[str(k)] += int(v)
+        cd = gc_doc.get("compaction_decisions") or {}
+        gc_comp_total += int(cd.get("total", 0) or 0)
+        gc_comp_done += int(cd.get("done", 0) or 0)
+        gc_comp_skipped += int(cd.get("skipped", 0) or 0)
+        gc_comp_failed += int(cd.get("failed", 0) or 0)
+        gc_comp_before += int(cd.get("tokens_before_total", 0) or 0)
+        gc_comp_after += int(cd.get("tokens_after_total", 0) or 0)
+        for k, v in (cd.get("by_reason") or {}).items():
+            gc_comp_reasons[str(k)] += int(v)
+
+        ap = doc.get("approval_summary") or {}
+        appr_total += int(ap.get("total", 0) or 0)
+        appr_denied += int(ap.get("denied_count", 0) or 0)
+        appr_cancelled += int(ap.get("cancelled_count", 0) or 0)
+        appr_remembered += int(ap.get("approvals_remembered_hits", 0) or 0)
+        appr_esc_total += int(ap.get("escalated_count", 0) or 0)
+        appr_esc_ok += int(ap.get("escalated_success_count", 0) or 0)
+        for k, v in (ap.get("by_outcome") or {}).items():
+            appr_by_outcome[str(k)] += int(v)
+        for k, v in (ap.get("by_rule") or {}).items():
+            appr_by_rule[str(k)] += int(v)
+
+        ca = (doc.get("context_and_cache") or {}).get("attribution") or {}
+        ca_sys_token_steps += int(ca.get("system_prompt_token_steps", 0) or 0)
+        ca_tools_token_steps += int(ca.get("tools_schema_token_steps", 0) or 0)
+        ca_prefix_changes += int(ca.get("prefix_change_events", 0) or 0)
+        ca_cold_tokens += int(ca.get("cold_start_tokens_attributed", 0) or 0)
+        for cs_row in ca.get("cold_start_by_section") or ():
+            if isinstance(cs_row, dict) and cs_row.get("section"):
+                sec_name = str(cs_row["section"])
+                sec_slot = ca_cold_by_section.setdefault(
+                    sec_name, {"section": sec_name, "count": 0, "uncached_tokens": 0}
+                )
+                sec_slot["count"] += int(cs_row.get("count", 0) or 0)
+                sec_slot["uncached_tokens"] += int(cs_row.get("uncached_tokens", 0) or 0)
 
         merge_behavior(behavior, doc["model_behavior"])
         day = str(sess.get("created_at") or "")[:10] or "unknown"
@@ -250,6 +426,8 @@ def aggregate_multi_audits(
                 "tokens_total": 0,
                 "cached_tokens": 0,
                 "prompt_tokens": 0,
+                "cache_cached_tokens": 0,
+                "cache_prompt_tokens": 0,
                 "findings_count": 0,
             },
         )
@@ -262,6 +440,9 @@ def aggregate_multi_audits(
         d["tokens_total"] += tok_s
         d["cached_tokens"] += c_tok_s
         d["prompt_tokens"] += p_tok_s
+        if p_tok_s > 0 and sess_cache_complete:
+            d["cache_cached_tokens"] += c_tok_s
+            d["cache_prompt_tokens"] += p_tok_s
         d["findings_count"] += len(doc["diagnostics"]["findings"])
 
         for rc, cnt in doc["tools"]["by_reason_code"].items():
@@ -332,9 +513,15 @@ def aggregate_multi_audits(
         fp_ok = int(evl.get("first_pass_verify_ok", 0) or 0)
         fg_ok = int(evl.get("final_verify_green_turns", 0) or 0)
         beh_doc = doc.get("model_behavior") or {}
-        hard_err = sum(
-            int(b.get("hard_errors", 0) or 0) for b in beh_doc.values() if isinstance(b, dict)
-        )
+        hard_err = 0
+        for b in beh_doc.values():
+            if not isinstance(b, dict):
+                continue
+            raw_hc = b.get("hard_call_errors")
+            if isinstance(raw_hc, int | float) and not isinstance(raw_hc, bool):
+                hard_err += int(raw_hc)
+            else:
+                hard_err += int(b.get("hard_errors", 0) or 0)
         valid_calls = sum(
             int(b.get("valid_tool_calls", 0) or 0) for b in beh_doc.values() if isinstance(b, dict)
         )
@@ -380,6 +567,8 @@ def aggregate_multi_audits(
                 "tokens_sum": 0,
                 "prompt_sum": 0,
                 "cached_sum": 0,
+                "cache_prompt_sum": 0,
+                "cache_cached_sum": 0,
                 "turns_edits": 0,
                 "turns_verified": 0,
                 "first_pass_ok": 0,
@@ -397,6 +586,9 @@ def aggregate_multi_audits(
         va["tokens_sum"] += tok_s
         va["prompt_sum"] += p_tok_s
         va["cached_sum"] += c_tok_s
+        if p_tok_s > 0 and sess_cache_complete:
+            va["cache_prompt_sum"] += p_tok_s
+            va["cache_cached_sum"] += c_tok_s
         va["turns_edits"] += t_edits
         va["turns_verified"] += t_ver
         va["first_pass_ok"] += fp_ok
@@ -479,6 +671,8 @@ def aggregate_multi_audits(
             rel_calls += 1
             if req.get("status") == "error":
                 rel_errors += 1
+            if str(req.get("purpose") or "main") != "main":
+                continue
             proto = str(req.get("protocol") or "unknown")
             pm = proto_multi.setdefault(
                 proto,
@@ -543,9 +737,11 @@ def aggregate_multi_audits(
             "avg_active_ms": (
                 round(d["active_ms_total"] / d["active_sessions"]) if d["active_sessions"] else None
             ),
-            "cmd_fail_rate": round(d["cmd_failed"] / d["cmd_total"], 4) if d["cmd_total"] else 0.0,
+            "cmd_fail_rate": round(d["cmd_failed"] / d["cmd_total"], 4) if d["cmd_total"] else None,
             "cache_hit_rate": (
-                round(d["cached_tokens"] / d["prompt_tokens"], 4) if d["prompt_tokens"] else None
+                round(d["cache_cached_tokens"] / d["cache_prompt_tokens"], 4)
+                if d["cache_prompt_tokens"]
+                else None
             ),
             "tokens_total": d["tokens_total"],
             "findings_count": d["findings_count"],
@@ -587,7 +783,9 @@ def aggregate_multi_audits(
             ),
             "avg_tokens": round(va["tokens_sum"] / va["sessions"]) if va["sessions"] else None,
             "cache_hit_rate": (
-                round(va["cached_sum"] / va["prompt_sum"], 4) if va["prompt_sum"] else None
+                round(va["cache_cached_sum"] / va["cache_prompt_sum"], 4)
+                if va["cache_prompt_sum"]
+                else None
             ),
             "verify_coverage_rate": (
                 round(va["turns_verified"] / va["turns_edits"], 4) if va["turns_edits"] else None
@@ -598,7 +796,7 @@ def aggregate_multi_audits(
                 else None
             ),
             "cmd_fail_rate": (
-                round(va["cmd_failed"] / va["cmd_total"], 4) if va["cmd_total"] else 0.0
+                round(va["cmd_failed"] / va["cmd_total"], 4) if va["cmd_total"] else None
             ),
             "retry_count": va["retry_count"],
             "health_score_avg": round(va["hs_sum"] / va["hs_cnt"], 1) if va["hs_cnt"] else None,
@@ -627,15 +825,21 @@ def aggregate_multi_audits(
             "prompt_tokens": main_prompt_total,
             "cached_tokens": main_cached_total,
             "cache_hit_rate": (
-                round(main_cached_total / main_prompt_total, 4) if main_prompt_total else None
+                round(cache_cached_total / cache_prompt_total, 4)
+                if cache_prompt_total
+                else None
             ),
+            "cache_covered_sessions": cache_covered_sessions,
+            "cache_complete": (cache_covered_sessions == prompt_sessions)
+            if prompt_sessions
+            else True,
             "cmd_total": cmd_total,
             "cmd_ok": cmd_ok,
             "cmd_failed": cmd_failed,
-            "cmd_fail_rate": round(cmd_failed / cmd_total, 4) if cmd_total else 0.0,
+            "cmd_fail_rate": round(cmd_failed / cmd_total, 4) if cmd_total else None,
             "tool_total": tool_total,
             "tool_errors": tool_errors,
-            "tool_error_rate": round(tool_errors / tool_total, 4) if tool_total else 0.0,
+            "tool_error_rate": round(tool_errors / tool_total, 4) if tool_total else None,
             "findings_total": findings_total,
             "health_score_avg": (
                 round(sum(health_scores) / len(health_scores), 1) if health_scores else None
@@ -714,7 +918,7 @@ def aggregate_multi_audits(
         "filter_roi_summary": {
             "compacted_count": fl_compacted,
             "recalled_count": fl_recalled,
-            "spill_recall_rate": round(fl_recalled / fl_compacted, 4) if fl_compacted else 0.0,
+            "spill_recall_rate": round(fl_recalled / fl_compacted, 4) if fl_compacted else None,
             "raw_chars_total": fl_raw_chars,
             "compacted_chars_total": fl_comp_chars,
             "saved_chars_total": fl_saved,
@@ -763,6 +967,120 @@ def aggregate_multi_audits(
         },
         "task_metrics": aggregate_multi_task_metrics(audits),
         "waste_leaderboard": aggregate_multi_waste_leaderboard(audits),
+        "multi_agent_roi": {
+            "subagent_sessions": ma_sub_sessions,
+            "subagent_total": ma_sub_total,
+            "subagent_completed": ma_sub_completed,
+            "subagent_failed": ma_sub_failed,
+            "subagent_timeout": ma_sub_timeout,
+            "subagent_cancelled": ma_sub_cancelled,
+            "subagent_tokens_total": ma_sub_tokens,
+            "subagent_failure_codes": [
+                {
+                    "failure_code": code,
+                    "count": cnt,
+                    "share": round(cnt / sum(ma_sub_failure_codes.values()), 4),
+                }
+                for code, cnt in ma_sub_failure_codes.most_common(15)
+            ],
+            "parent_reread_files_total": ma_parent_reread_files,
+            "parent_reread_rate_avg": (
+                round(sum(ma_parent_reread_rates) / len(ma_parent_reread_rates), 4)
+                if ma_parent_reread_rates
+                else None
+            ),
+            "sibling_overlap_files_total": ma_sibling_overlap_files,
+            "swarm": {
+                "sessions": ma_swarm_sessions,
+                "tasks_total": ma_swarm_tasks,
+                "total_tokens": ma_swarm_tokens,
+                "costs_by_currency": {
+                    k: round(v, 6) for k, v in sorted(ma_swarm_costs_by_cur.items())
+                },
+                "avg_task_duration_ms": (
+                    round(sum(ma_swarm_task_durs) / len(ma_swarm_task_durs))
+                    if ma_swarm_task_durs
+                    else None
+                ),
+                "review_approvals": ma_swarm_approvals,
+                "review_rejections": ma_swarm_rejections,
+            },
+            "worktree_outcomes": {
+                "used": ma_wt_used,
+                "merged": ma_wt_merged,
+                "empty_discarded": ma_wt_empty,
+                "conflict": ma_wt_conflict,
+                "abandoned": ma_wt_abandoned,
+                "out_of_scope_count": ma_wt_oos,
+                "merge_rate": round(ma_wt_merged / ma_wt_used, 4) if ma_wt_used else None,
+            },
+        },
+        "failure_taxonomy_summary": {
+            "llm": {
+                "by_http_status": dict(ft_http_status),
+                "by_error_kind": dict(ft_llm_err_kind),
+                "by_retry_reason": dict(ft_retry_reasons),
+                "param_fallback_count": ft_param_fallback_total,
+                "cancelled_calls": ft_llm_cancelled,
+            },
+            "truncation": {
+                "total": ft_trunc_total,
+                "recovered_count": ft_trunc_recovered,
+                "recovery_rate": (
+                    round(ft_trunc_recovered / ft_trunc_total, 4) if ft_trunc_total else None
+                ),
+            },
+            "turns": {
+                "by_error_code": dict(ft_turn_err_code),
+                "by_error_kind": dict(ft_turn_err_kind),
+                "unaccounted_ms_total": ft_unaccounted_ms,
+                "context_assembly_ms_total": ft_ctx_assembly_ms,
+            },
+            "tools": {"by_error_kind": dict(ft_tool_err_kind)},
+            "hooks": {"output_chars_total": ft_hook_output_chars},
+            "bg_jobs": {"total": ft_bg_total, "by_status": dict(ft_bg_by_status)},
+            "subagents": {"partial_result_preserved_count": ft_sub_partial_preserved},
+        },
+        "goal_and_compaction_summary": {
+            "goal_evaluations": {
+                "total": gc_goal_total,
+                "by_verdict": dict(gc_goal_verdicts),
+                "budget_overrun_count": gc_goal_overruns,
+            },
+            "compaction_decisions": {
+                "total": gc_comp_total,
+                "done": gc_comp_done,
+                "skipped": gc_comp_skipped,
+                "failed": gc_comp_failed,
+                "by_reason": dict(gc_comp_reasons),
+                "tokens_before_total": gc_comp_before,
+                "tokens_after_total": gc_comp_after,
+                "tokens_saved_total": max(0, gc_comp_before - gc_comp_after),
+            },
+        },
+        "approval_summary": {
+            "total": appr_total,
+            "by_outcome": dict(appr_by_outcome),
+            "by_rule": dict(appr_by_rule),
+            "denied_count": appr_denied,
+            "cancelled_count": appr_cancelled,
+            "approvals_remembered_hits": appr_remembered,
+            "escalated_count": appr_esc_total,
+            "escalated_success_count": appr_esc_ok,
+            "escalated_success_rate": (
+                round(appr_esc_ok / appr_esc_total, 4) if appr_esc_total else None
+            ),
+        },
+        "context_attribution_summary": {
+            "system_prompt_token_steps": ca_sys_token_steps,
+            "tools_schema_token_steps": ca_tools_token_steps,
+            "prefix_change_events": ca_prefix_changes,
+            "cold_start_tokens_attributed": ca_cold_tokens,
+            "cold_start_by_section": sorted(
+                ca_cold_by_section.values(),
+                key=lambda x: (-x["uncached_tokens"], -x["count"], x["section"]),
+            ),
+        },
         "skills": sorted(skill_stats.values(), key=lambda x: (-x["calls"], -x["tax_tokens"])),
         "mcp": sorted(mcp_stats.values(), key=lambda x: (-x["calls"], -x["tax_tokens"])),
         "sessions": [

@@ -37,6 +37,22 @@ def usage_add(target: dict[str, int], raw: dict[str, Any] | None) -> None:
             continue
 
 
+def _sum_cost_dicts(costs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """合并同一币种的费用字典；若为空或币种不一致则返回 None。"""
+    if not costs:
+        return None
+    currencies = {str(c["currency"]) for c in costs if c.get("currency")}
+    if len(currencies) != 1:
+        return None
+    cur = next(iter(currencies))
+    keys = [k for k in costs[0] if k != "currency"]
+    merged: dict[str, Any] = {
+        k: round(sum(float(c.get(k, 0.0) or 0.0) for c in costs), 8) for k in keys
+    }
+    merged["currency"] = cur
+    return merged
+
+
 def aggregate_tokens_and_cost(
     events: list[dict[str, Any]],
     llm_events: list[dict[str, Any]],
@@ -44,25 +60,37 @@ def aggregate_tokens_and_cost(
     *,
     price: ModelPrice | None = None,
 ) -> dict[str, Any]:
-    """汇总主会话/子代理 Token、按模型与用途切分、费用与费用覆盖率。"""
+    """汇总主会话/辅助/子代理 Token、按模型与用途切分、费用与费用覆盖率。"""
     main_usage = empty_usage()
+    aux_usage = empty_usage()
     cache_counts_complete = True
     by_purpose: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
+    aux_by_model: dict[str, dict[str, Any]] = {}
 
     for ev in events:
         if ev.get("type") == "usage":
-            usage_add(main_usage, ev)
-            if ev.get("prompt_tokens") and ev.get("cached_tokens") is None:
-                cache_counts_complete = False
             p = str(ev.get("purpose") or "main")
             entry = by_purpose.setdefault(p, {"calls": 0, **empty_usage()})
             entry["calls"] += 1
             usage_add(entry, ev)
+            if p == "main":
+                usage_add(main_usage, ev)
+                if ev.get("prompt_tokens") and ev.get("cached_tokens") is None:
+                    cache_counts_complete = False
+            else:
+                usage_add(aux_usage, ev)
 
+    rates = dict(magpie_prices())
+    if price is not None:
+        rates[price.model] = price
+
+    aux_purpose_costs: dict[str, list[dict[str, Any]]] = {}
     for ev in llm_events:
+        purpose = str(ev.get("purpose") or "main")
         m = str(ev["model"])
-        row = by_model.setdefault(
+        target_map = by_model if purpose == "main" else aux_by_model
+        row = target_map.setdefault(
             m,
             {
                 "calls": 0,
@@ -75,25 +103,23 @@ def aggregate_tokens_and_cost(
         )
         row["errors"] += int(ev.get("status") == "error")
         row["tool_calls"] += len(ev.get("tool_calls_emitted") or [])
-        row["measured"] += int(bool(ev.get("usage")))
+        ev_usage = ev.get("usage")
+        row["measured"] += int(bool(ev_usage))
         row["calls"] += 1
         row["duration_ms"] += int(ev.get("duration_ms", 0) or 0)
-        usage_add(row, ev.get("usage"))
+        usage_add(row, ev_usage)
+        if purpose != "main" and isinstance(ev_usage, dict) and ev_usage:
+            rate = rates.get(m)
+            if rate is not None:
+                bucket = empty_usage()
+                usage_add(bucket, ev_usage)
+                aux_purpose_costs.setdefault(purpose, []).append(
+                    cost_to_dict(calculate_cost(TokenUsage(**bucket), rate))
+                )
 
-    sub_usage = empty_usage()
-    sub_cum_active_ms = 0
-    for node in sub_tree:
-        usage_add(sub_usage, node["usage"])
-        if isinstance(node.get("active_ms"), int | float):
-            sub_cum_active_ms += int(node["active_ms"])
-        elif isinstance(node.get("wall_ms"), int | float):
-            sub_cum_active_ms += int(node["wall_ms"])
-
-    combined_usage = {k: main_usage[k] + sub_usage[k] for k in main_usage}
-    cost_dict: dict[str, Any] | None = None
-    rates = dict(magpie_prices())
-    if price is not None:
-        rates[price.model] = price
+    for purpose, p_costs in aux_purpose_costs.items():
+        if purpose in by_purpose:
+            by_purpose[purpose]["cost"] = _sum_cost_dicts(p_costs)
 
     for name, row in by_model.items():
         rate = rates.get(name)
@@ -103,29 +129,100 @@ def aggregate_tokens_and_cost(
             cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
         )
 
-    costs = [r["cost"] for r in by_model.values() if r["cost"]]
+    for name, row in aux_by_model.items():
+        rate = rates.get(name)
+        row["price"] = rate.model_dump() if rate else None
+        usage = TokenUsage(**{k: row[k] for k in empty_usage()})
+        row["cost"] = (
+            cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
+        )
+
+    sub_usage = empty_usage()
+    sub_cum_active_ms = 0
+    sub_costs: list[dict[str, Any]] = []
+    subagent_unpriced_tokens = 0
+    subagent_priced_models = 0
+    subagent_total_models_seen: set[str] = set()
+    for node in sub_tree:
+        n_usage = node.get("usage") or {}
+        usage_add(sub_usage, n_usage)
+        if isinstance(node.get("active_ms"), int | float):
+            sub_cum_active_ms += int(node["active_ms"])
+        elif isinstance(node.get("wall_ms"), int | float):
+            sub_cum_active_ms += int(node["wall_ms"])
+        n_tok = int(n_usage.get("total_tokens", 0) or 0)
+        if n_tok <= 0:
+            continue
+        sub_model = str(node.get("model") or "")
+        if sub_model:
+            subagent_total_models_seen.add(sub_model)
+        sub_rate = rates.get(sub_model) if sub_model else None
+        if sub_rate is not None:
+            bucket = empty_usage()
+            usage_add(bucket, n_usage)
+            sub_costs.append(cost_to_dict(calculate_cost(TokenUsage(**bucket), sub_rate)))
+            subagent_priced_models += 1
+        else:
+            subagent_unpriced_tokens += n_tok
+
+    combined_usage = {k: main_usage[k] + sub_usage[k] for k in main_usage}
+
+    main_costs = [r["cost"] for r in by_model.values() if r["cost"]]
+    main_cost: dict[str, Any] | None = None
     if (
-        costs
-        and len(costs) == len(by_model)
-        and len({c["currency"] for c in costs}) == 1
-        and not sub_usage["total_tokens"]
+        main_costs
+        and len(main_costs) == len(by_model)
+        and len({c["currency"] for c in main_costs}) == 1
         and sum(r["total_tokens"] for r in by_model.values()) == main_usage["total_tokens"]
     ):
-        cost_dict = {k: sum(c[k] for c in costs) for k in costs[0] if k != "currency"}
-        cost_dict["currency"] = costs[0]["currency"]
+        main_cost = _sum_cost_dicts(main_costs)
     elif price and not by_model:
-        cost_dict = cost_to_dict(calculate_cost(TokenUsage(**main_usage), price))
+        main_cost = cost_to_dict(calculate_cost(TokenUsage(**main_usage), price))
+
+    if main_cost is not None and "main" in by_purpose:
+        by_purpose["main"]["cost"] = main_cost
+
+    aux_costs = [r["cost"] for r in aux_by_model.values() if r["cost"]]
+    aux_cost = (
+        _sum_cost_dicts(aux_costs)
+        if aux_costs and len(aux_costs) == len(aux_by_model)
+        else None
+    )
+
+    subagent_cost = _sum_cost_dicts(sub_costs) if sub_costs else None
+    if sub_usage["total_tokens"] == 0:
+        subagent_complete = True
+    else:
+        subagent_complete = subagent_unpriced_tokens == 0 and subagent_cost is not None
+
+    main_complete = main_cost is not None
+    currency_mismatch = False
+    cost_dict: dict[str, Any] | None = None
+    if main_cost is not None:
+        if subagent_cost is not None:
+            if subagent_cost.get("currency") == main_cost.get("currency"):
+                cost_dict = _sum_cost_dicts([main_cost, subagent_cost])
+            else:
+                currency_mismatch = True
+                cost_dict = dict(main_cost)
+        else:
+            cost_dict = dict(main_cost)
 
     priced_models = sum(1 for r in by_model.values() if r["cost"])
-    unpriced_tokens = sum(
+    unpriced_main_tokens = sum(
         int(r.get("total_tokens", 0) or 0) for r in by_model.values() if not r["cost"]
     )
     cost_coverage = {
-        "complete": cost_dict is not None,
+        "complete": main_complete and subagent_complete and not currency_mismatch,
+        "main_complete": main_complete,
+        "subagent_complete": subagent_complete,
+        "currency_mismatch": currency_mismatch,
         "priced_models": priced_models,
         "total_models": len(by_model),
-        "unpriced_main_tokens": unpriced_tokens,
-        "unpriced_subagent_tokens": int(sub_usage.get("total_tokens", 0) or 0),
+        "unpriced_main_tokens": unpriced_main_tokens,
+        "unpriced_subagent_tokens": subagent_unpriced_tokens,
+        "subagent_unpriced_tokens": subagent_unpriced_tokens,
+        "unpriced_tokens": unpriced_main_tokens + subagent_unpriced_tokens,
     }
 
     total_prompt = main_usage["prompt_tokens"]
@@ -137,11 +234,16 @@ def aggregate_tokens_and_cost(
 
     return {
         "main": main_usage,
+        "aux": aux_usage,
         "subagents": sub_usage,
         "combined": combined_usage,
         "by_purpose": by_purpose,
         "by_model": by_model,
+        "aux_by_model": aux_by_model,
         "cost": cost_dict,
+        "main_cost": main_cost,
+        "subagent_cost": subagent_cost,
+        "aux_cost": aux_cost,
         "cost_coverage": cost_coverage,
         "cache_hit_rate": cache_hit_rate,
         "sub_cum_active_ms": sub_cum_active_ms,

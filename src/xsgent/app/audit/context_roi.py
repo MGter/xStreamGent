@@ -165,6 +165,8 @@ def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
         if rc_val > 0:
             retried_calls += 1
 
+        if str(ev.get("purpose") or "main") != "main":
+            continue
         proto = str(ev.get("protocol") or "unknown")
         rp = retries_by_protocol.setdefault(
             proto, {"retry_count": 0, "retry_backoff_ms": 0, "retried_calls": 0}
@@ -364,8 +366,9 @@ def analyze_context_residency_and_reads(
                     read_file_ms.setdefault(p, 0)
                     read_file_ms[p] += exec_ms
                     read_file_turns.setdefault(p, turn_id)
-            pre_read_files.update(tpaths)
-            all_read_files.update(tpaths)
+            if tstatus == "ok":
+                pre_read_files.update(tpaths)
+                all_read_files.update(tpaths)
         elif tname in EDIT_TOOLS and tstatus == "ok":
             for p in tpaths:
                 active_read_since_edit.discard(p)
@@ -397,6 +400,7 @@ def analyze_context_residency_and_reads(
                     "remaining": 10,
                     "reread": set(),
                 }
+                pre_read_files.clear()
         elif et == "llm/call":
             if ev.get("purpose", "main") == "main":
                 for item in residency_active:
@@ -469,6 +473,130 @@ def analyze_context_residency_and_reads(
             "wasted_reads": wasted_read_details,
             "post_compaction_rereads": reread_waste_events,
         },
+    }
+
+
+def analyze_context_attribution(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """消费 ``context/snapshot`` 与 ``llm/call``，计算提示词段驻留成本与冷启动归因。"""
+    snapshots_count = 0
+    main_steps = 0
+    sys_tokens_cur = 0
+    tools_tokens_cur = 0
+    sys_token_steps = 0
+    tools_token_steps = 0
+    sys_samples: list[int] = []
+    tools_samples: list[int] = []
+    cur_sections: list[dict[str, Any]] = []
+    section_hashes: dict[str, str] = {}
+    section_stats: dict[str, dict[str, Any]] = {}
+    prefix_change_events = 0
+    cold_start_tokens_attributed = 0
+    cold_start_by_section: dict[str, dict[str, Any]] = {}
+
+    for ev in events:
+        et = ev.get("type")
+        if et == "context/snapshot":
+            snapshots_count += 1
+            raw_sys = ev.get("system_prompt_tokens")
+            raw_tools = ev.get("tools_schema_tokens")
+            if isinstance(raw_sys, int | float) and raw_sys >= 0:
+                sys_tokens_cur = int(raw_sys)
+                sys_samples.append(sys_tokens_cur)
+            if isinstance(raw_tools, int | float) and raw_tools >= 0:
+                tools_tokens_cur = int(raw_tools)
+                tools_samples.append(tools_tokens_cur)
+            raw_secs = ev.get("prefix_sections")
+            if isinstance(raw_secs, list):
+                new_secs: list[dict[str, Any]] = []
+                for sec in raw_secs:
+                    if not isinstance(sec, dict):
+                        continue
+                    title = str(sec.get("title") or "").strip()
+                    if not title:
+                        continue
+                    tok = int(sec.get("tokens", 0) or 0)
+                    digest = str(sec.get("hash") or "")
+                    slot = section_stats.setdefault(
+                        title,
+                        {
+                            "title": title,
+                            "token_steps": 0,
+                            "surviving_steps": 0,
+                            "tokens_sum": 0,
+                            "samples": 0,
+                            "max_tokens": 0,
+                            "change_count": 0,
+                        },
+                    )
+                    if title in section_hashes and digest and section_hashes[title] != digest:
+                        slot["change_count"] += 1
+                    if digest:
+                        section_hashes[title] = digest
+                    slot["tokens_sum"] += tok
+                    slot["samples"] += 1
+                    slot["max_tokens"] = max(slot["max_tokens"], tok)
+                    new_secs.append({"title": title, "tokens": tok})
+                cur_sections = new_secs
+        elif et == "llm/call" and str(ev.get("purpose") or "main") == "main":
+            main_steps += 1
+            sys_token_steps += sys_tokens_cur
+            tools_token_steps += tools_tokens_cur
+            for sec in cur_sections:
+                slot = section_stats.get(sec["title"])
+                if slot is not None:
+                    slot["token_steps"] += sec["tokens"]
+                    slot["surviving_steps"] += 1
+            if ev.get("prefix_changed"):
+                prefix_change_events += 1
+                raw_u = ev.get("usage")
+                usage: dict[str, Any] = raw_u if isinstance(raw_u, dict) else {}
+                p_tok = int(usage.get("prompt_tokens", 0) or 0)
+                c_tok = int(usage.get("cached_tokens", 0) or 0)
+                uncached = max(0, p_tok - c_tok)
+                cold_start_tokens_attributed += uncached
+                changed_secs = [
+                    str(s) for s in (ev.get("prefix_changed_sections") or ()) if str(s).strip()
+                ]
+                if not changed_secs:
+                    changed_secs = ["unknown"]
+                share = round(uncached / len(changed_secs)) if uncached else 0
+                for sname in changed_secs:
+                    cs_slot = cold_start_by_section.setdefault(
+                        sname, {"section": sname, "count": 0, "uncached_tokens": 0}
+                    )
+                    cs_slot["count"] += 1
+                    cs_slot["uncached_tokens"] += share
+
+    prefix_sections_out = [
+        {
+            "title": s["title"],
+            "token_steps": s["token_steps"],
+            "surviving_steps": s["surviving_steps"],
+            "avg_tokens": round(s["tokens_sum"] / s["samples"]) if s["samples"] else None,
+            "max_tokens": s["max_tokens"],
+            "change_count": s["change_count"],
+        }
+        for s in sorted(section_stats.values(), key=lambda x: (-x["token_steps"], x["title"]))
+    ]
+    cold_start_out = sorted(
+        cold_start_by_section.values(),
+        key=lambda x: (-x["uncached_tokens"], -x["count"], x["section"]),
+    )
+    return {
+        "snapshots_count": snapshots_count,
+        "main_steps_observed": main_steps,
+        "system_prompt_token_steps": sys_token_steps,
+        "tools_schema_token_steps": tools_token_steps,
+        "avg_system_prompt_tokens": (
+            round(sum(sys_samples) / len(sys_samples)) if sys_samples else None
+        ),
+        "avg_tools_schema_tokens": (
+            round(sum(tools_samples) / len(tools_samples)) if tools_samples else None
+        ),
+        "prefix_sections": prefix_sections_out,
+        "prefix_change_events": prefix_change_events,
+        "cold_start_tokens_attributed": cold_start_tokens_attributed,
+        "cold_start_by_section": cold_start_out,
     }
 
 

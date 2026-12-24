@@ -9,9 +9,12 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
+import shutil
 import tempfile
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -77,6 +80,11 @@ class JobManager:
         self.jobs: dict[str, Job] = {}
         self._seq = 0
         self._dir = Path(tempfile.mkdtemp(prefix="xsgent-jobs-"))
+        self._finalizer = weakref.finalize(self, shutil.rmtree, self._dir, ignore_errors=True)
+
+    def _ensure_dir(self) -> Path:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        return self._dir
 
     async def start(
         self,
@@ -88,7 +96,11 @@ class JobManager:
     ) -> Job:
         running = [job for job in self.jobs.values() if job.returncode is None]
         if len(running) >= MAX_JOBS:
-            proc.kill()
+            from xsgent.agent.tools import _terminate_process_tree
+
+            await _terminate_process_tree(proc)
+            with contextlib.suppress(ProcessLookupError, TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=5)
             raise RuntimeError(f"后台命令已达上限 {MAX_JOBS}，先用 command_kill 结束一些")
         self._seq += 1
         job_id = f"job-{self._seq}"
@@ -96,7 +108,7 @@ class JobManager:
             job_id,
             command,
             proc,
-            self._dir / f"{job_id}.log",
+            self._ensure_dir() / f"{job_id}.log",
             description=description.strip(),
             on_exit=on_exit,
         )
@@ -171,14 +183,46 @@ class JobManager:
             return "没有后台命令。"
         return "\n".join(job.status() for job in self.jobs.values())
 
+    def cleanup(self, *, remove_all: bool = False) -> None:
+        """清理已结束任务（或全部任务）的日志文件；目录变空或全清时移除临时目录。"""
+        for job_id, job in list(self.jobs.items()):
+            if remove_all or job.returncode is not None:
+                with contextlib.suppress(OSError):
+                    job.log_path.unlink(missing_ok=True)
+                if remove_all:
+                    self.jobs.pop(job_id, None)
+        if remove_all or not any(job.returncode is None for job in self.jobs.values()):
+            shutil.rmtree(self._dir, ignore_errors=True)
+
     async def close(self) -> None:
         for job in list(self.jobs.values()):
             if job.returncode is None:
                 with contextlib.suppress(Exception):
                     await self.kill(job.id)
+            if job.reader is not None and not job.reader.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(job.reader), timeout=2)
+                except (TimeoutError, Exception):
+                    job.reader.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await job.reader
+        self.cleanup(remove_all=True)
+
+    async def aclose(self) -> None:
+        """异步关闭并清理全部后台任务与临时目录。"""
+        await self.close()
 
 
 JOBS = JobManager()
+
+
+def _atexit_cleanup_jobs() -> None:
+    """进程退出时兜底清理后台任务临时目录。"""
+    JOBS.cleanup(remove_all=False)
+    shutil.rmtree(JOBS._dir, ignore_errors=True)
+
+
+atexit.register(_atexit_cleanup_jobs)
 
 
 class CommandOutputArgs(BaseModel):

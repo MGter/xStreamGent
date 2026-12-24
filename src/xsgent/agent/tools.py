@@ -830,6 +830,14 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             meta.status = ToolStatus.TIMEOUT
             meta.reason_code = ReasonCode.COMMAND_TIMEOUT
         raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止") from exc
+    except BaseException:
+        # 取消（CancelledError）或任意异常退出时同样终止进程树并回收，绝不遗留孤儿进程
+        await _terminate_process_tree(proc)
+        with contextlib.suppress(ProcessLookupError, TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        if IS_WINDOWS and context.provider is not None:
+            _restore_windows_labels(context)
+        raise
 
     stdout = _decode(raw_stdout)
     stderr = _decode(raw_stderr)

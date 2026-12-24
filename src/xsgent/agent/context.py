@@ -125,11 +125,13 @@ def _content_of(message: ChatCompletionMessageParam) -> str | None:
 def _shorten_tool_messages(
     turn: list[ChatCompletionMessageParam], budget: int
 ) -> tuple[list[ChatCompletionMessageParam], int]:
-    """在单轮内逐步缩短/省略工具输出，直到估算不超过 budget。"""
+    """在单轮内逐步缩短/省略工具输出，直到估算不超过 budget（增量 O(n)）。"""
     messages = list(turn)  # 浅拷贝列表，里面的消息按需替换成副本
     shortened: set[int] = set()  # 记录被短化过的工具消息下标（同一条只算一次）
+    msg_tokens = [estimate_message_tokens(message) for message in messages]
+    total = sum(msg_tokens)
 
-    if estimate_messages_tokens(messages) <= budget:
+    if total <= budget:
         return messages, 0
 
     # 第一步：把过长的工具输出截到 TOOL_KEEP_CHARS
@@ -138,23 +140,33 @@ def _shorten_tool_messages(
             continue
         content = _content_of(message) or ""
         if len(content) > TOOL_KEEP_CHARS:
-            messages[index] = _copy_with_content(
+            replacement = _copy_with_content(
                 message,
                 content[:TOOL_KEEP_CHARS] + "\n...[工具输出过长，已截断]",
             )
+            new_tokens = estimate_message_tokens(replacement)
+            messages[index] = replacement
+            total += new_tokens - msg_tokens[index]
+            msg_tokens[index] = new_tokens
             shortened.add(index)
-    if estimate_messages_tokens(messages) <= budget:
+    if total <= budget:
         return messages, len(shortened)
 
     # 第二步：从最早的开始，把工具输出直接换成占位符
+    placeholder_tokens: int | None = None
     for index, message in enumerate(messages):
         if _as_dict(message).get("role") != "tool":
             continue
         if _content_of(message) == TOOL_PLACEHOLDER:
             continue
-        messages[index] = _copy_with_content(message, TOOL_PLACEHOLDER)
+        replacement = _copy_with_content(message, TOOL_PLACEHOLDER)
+        if placeholder_tokens is None:
+            placeholder_tokens = estimate_message_tokens(replacement)
+        messages[index] = replacement
+        total += placeholder_tokens - msg_tokens[index]
+        msg_tokens[index] = placeholder_tokens
         shortened.add(index)
-        if estimate_messages_tokens(messages) <= budget:
+        if total <= budget:
             return messages, len(shortened)
     return messages, len(shortened)
 
@@ -162,7 +174,7 @@ def _shorten_tool_messages(
 def _drop_old_messages(
     turn: list[ChatCompletionMessageParam], budget: int
 ) -> tuple[list[ChatCompletionMessageParam], int]:
-    """单轮仍超预算时，从最早的部分开始整组丢弃 assistant/tool 消息。
+    """单轮仍超预算时，从最早的部分开始整组丢弃 assistant/tool 消息（增量 O(n)）。
 
     一组是“assistant 工具调用 + 随后的全部 tool 结果”，必须一起丢，
     否则会出现 tool_calls 没有对应 tool 结果的非法消息序列。
@@ -178,14 +190,15 @@ def _drop_old_messages(
             groups[-1].append(message)  # tool 结果归到前一组
         else:
             groups.append([message])  # 新的 assistant 消息或普通消息
+    group_tokens = [sum(estimate_message_tokens(message) for message in group) for group in groups]
+    total = estimate_message_tokens(user_message) + sum(group_tokens)
     dropped = 0
-    while groups:
-        remaining_flat = [message for group in groups for message in group]
-        if estimate_messages_tokens([user_message, *remaining_flat]) <= budget:
-            break
-        removed = groups.pop(0)  # 丢掉最早的一组
-        dropped += len(removed)
-    remaining = [user_message, *(message for group in groups for message in group)]
+    start = 0
+    while start < len(groups) and total > budget:
+        total -= group_tokens[start]
+        dropped += len(groups[start])
+        start += 1
+    remaining = [user_message, *(message for group in groups[start:] for message in group)]
     return remaining, dropped
 
 
@@ -194,7 +207,7 @@ def build_request_messages(
     history: list[ChatCompletionMessageParam],
     max_tokens: int,
 ) -> TrimResult:
-    """构造发给模型的消息：system + 预算内的历史（必要时裁剪）。"""
+    """构造发给模型的消息：system + 预算内的历史（必要时裁剪，O(n)）。"""
     system_message = cast(
         "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
     )
@@ -205,25 +218,28 @@ def build_request_messages(
         raise ValueError("max_tokens 必须大于 0")
 
     # 从最新的一轮往前装，直到装不下为止；最新一轮无论如何都保留
-    kept: list[list[ChatCompletionMessageParam]] = [turns[-1]]
-    used = estimate_messages_tokens([system_message, *turns[-1]])
+    system_tokens = estimate_message_tokens(system_message)
+    kept_rev: list[list[ChatCompletionMessageParam]] = [turns[-1]]
+    used = system_tokens + sum(estimate_message_tokens(message) for message in turns[-1])
     dropped_turns = 0
     for index in range(len(turns) - 2, -1, -1):
-        turn_tokens = estimate_messages_tokens(turns[index])
+        turn_tokens = sum(estimate_message_tokens(message) for message in turns[index])
         if used + turn_tokens > max_tokens:
             dropped_turns = index + 1  # 这一轮以及更早的全部不要
             break
-        kept.insert(0, turns[index])
+        kept_rev.append(turns[index])
         used += turn_tokens
+    kept = list(reversed(kept_rev))
 
     shortened = 0
     dropped_messages = 0
     if used > max_tokens:
         # 只剩最新一轮但还超预算：先缩短工具输出，再整组丢消息
-        budget_for_turn = max(0, max_tokens - estimate_messages_tokens([system_message]))
+        budget_for_turn = max(0, max_tokens - system_tokens)
         compacted, shortened = _shorten_tool_messages(kept[-1], budget_for_turn)
         kept[-1] = compacted
-        if estimate_messages_tokens([system_message, *compacted]) > max_tokens:
+        compacted_tokens = sum(estimate_message_tokens(message) for message in compacted)
+        if system_tokens + compacted_tokens > max_tokens:
             compacted, dropped_messages = _drop_old_messages(compacted, budget_for_turn)
             kept[-1] = compacted
 

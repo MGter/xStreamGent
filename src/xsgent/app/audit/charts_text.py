@@ -346,7 +346,9 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
     title = sess.get("title") or sess["id"]
     meta_parts = [
         f"数据完整度：{audit['data_completeness']}",
-        f"健康分：{diag['health_score']}/100",
+        f"健康分：{diag['health_score']}/100"
+        if diag.get("health_score") is not None
+        else "健康分：—",
         f"审核状态：{audit['review']['status']}",
     ]
     if sess.get("task_archetype"):
@@ -447,7 +449,7 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
     if cs["compacted_count"]:
         lines.append(
             f"  输出精简：{cs['compacted_count']} 次 · 回读 {cs['recalled_count']} 次"
-            f"（{cs['spill_recall_rate']:.0%}）"
+            f"（{_pct(cs.get('spill_recall_rate'))}）"
         )
 
     # 子代理
@@ -590,12 +592,14 @@ def format_multi_text(
         lines.append(
             f"  总体：主动均耗时 {_ms(overall.get('avg_active_ms'))} · "
             f"总 Token {overall.get('tokens_total', 0):,} · 缓存命中 {hit_text} · "
-            f"命令失败率 {overall.get('cmd_fail_rate', 0.0):.0%} · 费用 {cost_text}"
+            f"命令失败率 {_pct(overall.get('cmd_fail_rate'))} · 费用 {cost_text}"
         )
         sw = multi.get("skill_window") or {}
+        hs_avg = overall.get("health_score_avg")
+        hs_text = str(hs_avg) if hs_avg is not None else "—"
         if sw:
             lines.append(
-                f"  健康分均值：{overall.get('health_score_avg', '—')} · "
+                f"  健康分均值：{hs_text} · "
                 f"发现 {overall.get('findings_total', 0)} 条 · "
                 f"已审核 {overall.get('reviewed_sessions', 0)}/{scope['session_count']} · "
                 f"Skill 窗口 {sw.get('valid_sessions', 0)}/{sw.get('required_sessions', 30)}"
@@ -639,14 +643,19 @@ def format_multi_text(
     if trend:
         lines.append("")
         tokens_series = [float(t["tokens_total"]) for t in trend]
-        fail_series = [float(t["cmd_fail_rate"]) * 100 for t in trend]
+        fail_series = [
+            float(t["cmd_fail_rate"]) * 100
+            for t in trend
+            if isinstance(t.get("cmd_fail_rate"), int | float)
+        ]
         lines.append(f"  Token 趋势：{_sparkline(tokens_series)}")
         lines.append(f"  命令失败率：{_sparkline(fail_series)}")
         for t in trend[-14:]:
             hr = f"{t['cache_hit_rate']:.0%}" if t["cache_hit_rate"] is not None else "—"
+            fr_s = _pct(t.get("cmd_fail_rate"))
             lines.append(
                 f"  {t['day']}  {t['sessions']:>2}会话 · 均主动 {_ms(t['avg_active_ms'])} · "
-                f"失败率 {t['cmd_fail_rate']:4.0%} · 缓存 {hr:>3} · 发现 {t['findings_count']}"
+                f"失败率 {fr_s:>4} · 缓存 {hr:>3} · 发现 {t['findings_count']}"
             )
     registry = multi.get("failure_registry") or []
     if registry:

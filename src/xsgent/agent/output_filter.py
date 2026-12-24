@@ -667,6 +667,271 @@ def _has_unsafe_shell_redirect(command: str) -> bool:
     return False
 
 
+def _tokenize_all(segment: str, *, max_tokens: int = 512) -> list[str] | None:
+    """完整切分一段 shell 命令的词元；超长或引号/转义未闭合时返回 None（保守拒绝）。"""
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in segment:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote is not None:
+            if ch == "\\" and quote == '"':
+                escaped = True
+            elif ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            continue
+        if ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+                if len(tokens) > max_tokens:
+                    return None
+            continue
+        buf.append(ch)
+    if escaped or quote is not None:
+        return None
+    if buf:
+        tokens.append("".join(buf))
+        if len(tokens) > max_tokens:
+            return None
+    return tokens
+
+
+_RE_AWK_UNSAFE = re.compile(
+    r"\bsystem\s*\(|\bgetline\b|>>|\|&|(?:\bprint(?:f)?\b[^;}\n]*[>|])|>\s*[\"'/]"
+)
+_FIND_UNSAFE_FLAGS = frozenset(
+    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+)
+_GIT_BRANCH_READ_ONLY_FLAGS = frozenset(
+    {
+        "-a",
+        "--all",
+        "-r",
+        "--remotes",
+        "-l",
+        "--list",
+        "-v",
+        "-vv",
+        "--verbose",
+        "--show-current",
+        "--no-color",
+        "--no-abbrev",
+        "-i",
+        "--ignore-case",
+        "--no-column",
+    }
+)
+_GIT_BRANCH_READ_ONLY_OPTS = frozenset(
+    {
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--sort",
+        "--format",
+        "--color",
+        "--abbrev",
+        "--column",
+    }
+)
+_GIT_TAG_READ_ONLY_FLAGS = frozenset(
+    {"-l", "--list", "-v", "--verify", "--no-color", "-i", "--ignore-case", "--no-column"}
+)
+_GIT_TAG_READ_ONLY_OPTS = frozenset(
+    {
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+        "--sort",
+        "--format",
+        "--color",
+        "--column",
+        "-n",
+    }
+)
+
+
+def _is_unsafe_sed_script(script: str) -> bool:
+    """检测 sed 脚本是否包含写文件（w/W）或执行命令（e）动作。"""
+    # 按行与分号粗切，再跳过地址前缀检查动作字或 s/// 标志位
+    pos = 0
+    length = len(script)
+    while pos < length:
+        while pos < length and script[pos] in " \t;\r\n":
+            pos += 1
+        if pos >= length:
+            break
+        # 跳过行号 / $ / , / ! / { / } / 正则地址 /.../
+        while pos < length:
+            ch = script[pos]
+            if ch.isdigit() or ch in "$,!{} \t":
+                pos += 1
+                continue
+            if ch == "/":
+                pos += 1
+                while pos < length and script[pos] != "/":
+                    if script[pos] == "\\":
+                        pos += 1
+                    pos += 1
+                pos += 1
+                continue
+            break
+        if pos >= length:
+            break
+        cmd = script[pos]
+        if cmd in ("w", "W", "e"):
+            return True
+        if cmd == "s" and pos + 1 < length:
+            delim = script[pos + 1]
+            pos += 2
+            seen = 0
+            while pos < length and seen < 2:
+                if script[pos] == "\\":
+                    pos += 2
+                    continue
+                if script[pos] == delim:
+                    seen += 1
+                pos += 1
+            # 检查 s 命令标志位
+            while pos < length and script[pos] not in ";\r\n}":
+                if script[pos] in ("w", "W", "e"):
+                    return True
+                pos += 1
+            continue
+        # 其他命令跳到下一个分隔符
+        while pos < length and script[pos] not in ";\r\n}":
+            pos += 1
+    return False
+
+
+def _is_unsafe_sed(args: list[str]) -> bool:
+    scripts: list[str] = []
+    has_expr_flag = False
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if (
+            arg == "-i"
+            or arg.startswith("-i")
+            or arg == "--in-place"
+            or arg.startswith("--in-place=")
+        ):
+            return True
+        if arg == "-f" or arg.startswith("-f") or arg == "--file" or arg.startswith("--file="):
+            return True
+        if arg == "-e" or arg == "--expression":
+            has_expr_flag = True
+            if idx + 1 >= len(args):
+                return True
+            scripts.append(args[idx + 1])
+            idx += 2
+            continue
+        if arg.startswith("-e") and len(arg) > 2:
+            has_expr_flag = True
+            scripts.append(arg[2:])
+            idx += 1
+            continue
+        if arg.startswith("--expression="):
+            has_expr_flag = True
+            scripts.append(arg.split("=", 1)[1])
+            idx += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            # 组合短选项（如 -ni、-ne）
+            if not arg.startswith("--") and "i" in arg[1:]:
+                return True
+            if not arg.startswith("--") and "f" in arg[1:]:
+                return True
+            idx += 1
+            continue
+        if not has_expr_flag and not scripts:
+            scripts.append(arg)
+        idx += 1
+    return any(_is_unsafe_sed_script(s) for s in scripts)
+
+
+def _is_unsafe_awk(args: list[str]) -> bool:
+    scripts: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if arg in ("-f", "--file", "-i", "--include", "-l", "--load"):
+            return True
+        if arg.startswith(("-f", "--file=", "-i", "--include=", "-l", "--load=")):
+            return True
+        if arg in ("-F", "-v", "--assign"):
+            idx += 2
+            continue
+        if arg.startswith("-") and arg != "-":
+            idx += 1
+            continue
+        scripts.append(arg)
+        break
+    return any(_RE_AWK_UNSAFE.search(s) for s in scripts)
+
+
+def _is_read_only_git_branch_or_tag(sub: str, args: list[str]) -> bool:
+    """严格白名单判断 ``git branch`` / ``git tag`` 是否纯只读（拒绝一切位置参数）。"""
+    # 跳过全局 git 选项并定位 subcommand 后的参数
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg in _GIT_OPTS_WITH_ARG:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        # 命中子命令自身
+        idx += 1
+        break
+    sub_args = args[idx:]
+    flags = _GIT_BRANCH_READ_ONLY_FLAGS if sub == "branch" else _GIT_TAG_READ_ONLY_FLAGS
+    opts = _GIT_BRANCH_READ_ONLY_OPTS if sub == "branch" else _GIT_TAG_READ_ONLY_OPTS
+    pos = 0
+    while pos < len(sub_args):
+        tok = sub_args[pos]
+        if tok in flags:
+            pos += 1
+            continue
+        if tok in opts:
+            # 必须带选项值（且不能是另一个选项）
+            if pos + 1 >= len(sub_args) or sub_args[pos + 1].startswith("-"):
+                return False
+            pos += 2
+            continue
+        if "=" in tok:
+            opt_name = tok.split("=", 1)[0]
+            if opt_name in opts:
+                pos += 1
+                continue
+        # 任何未知选项或位置参数（如 `git branch new-branch`、`git tag v1.0`）一律拒绝
+        return False
+    return True
+
+
 def is_read_only_shell_command(command: str | None) -> bool:
     """严格判断一条 shell 命令是否完全无写入副作用，可用于工具批内自动并发。"""
     if not command or not command.strip() or _has_unsafe_shell_redirect(command):
@@ -676,32 +941,28 @@ def is_read_only_shell_command(command: str | None) -> bool:
     for seg in segments:
         if _segment_pack(seg) is not None:
             return False
-        tokens = _tokenize_head(seg, limit=32)
+        tokens = _tokenize_all(seg)
+        if tokens is None:
+            return False
         exe, args = _unwrap_command(tokens)
         if not exe or exe in _NEUTRAL_COMMANDS:
             continue
-        if exe == "sed" and any(
-            a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
-            for a in args
-        ):
+        if exe == "sed" and _is_unsafe_sed(args):
             return False
-        if exe == "iconv" and any(
+        if exe in ("awk", "gawk") and _is_unsafe_awk(args):
+            return False
+        if exe in ("sort", "iconv") and any(
             a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=")
             for a in args
         ):
             return False
-        if exe == "find" and any(
-            a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args
-        ):
+        if exe == "find" and any(a in _FIND_UNSAFE_FLAGS for a in args):
             return False
         if exe == "git":
             sub = _git_subcommand(args)
             if sub not in _GIT_INSPECT_SUBCOMMANDS:
                 return False
-            if sub in ("branch", "tag") and any(
-                a in ("-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force")
-                for a in args
-            ):
+            if sub in ("branch", "tag") and not _is_read_only_git_branch_or_tag(sub, args):
                 return False
             saw_inspect = True
             continue

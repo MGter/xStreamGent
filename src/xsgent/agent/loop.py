@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio  # 同一轮的多个一次性子代理并发执行
 import contextlib  # 蜂群收尾时忽略记录失败
+import contextvars  # 并行工具批内的审批等待墙钟区间跟踪
+import hashlib  # 计算提示词与工具 Schema 哈希
 import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
 import re  # 解析验收命令的退出码
@@ -53,6 +55,7 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.orchestration import StartSwarmArgs
 from xsgent.agent.permissions import (  # 权限状态与模式比较
+    ApprovalPolicy,
     PermissionState,
     SandboxMode,
     is_wider_mode,
@@ -94,6 +97,7 @@ from xsgent.agent.telemetry import (  # 设计 0010 遥测模型
     TurnAccumulator,
     TurnStatus,
     classify_tool_error_text,
+    detect_masked_verify_failure,
     harness_fingerprint,
     ms_since,
     new_batch_id,
@@ -338,8 +342,43 @@ class ModelPool:
             await client.aclose()
 
 
+# 当前并发工具批内的审批等待时间区间（单调时钟秒）：用于按区间并集扣减真实阻塞墙钟
+_BATCH_APPROVAL_INTERVALS: contextvars.ContextVar[list[tuple[float, float]] | None] = (
+    contextvars.ContextVar("xsgent_batch_approval_intervals", default=None)
+)
+
+
+def merge_intervals_ms(intervals: Sequence[tuple[float, float]]) -> int:
+    """合并重叠的单调时钟时间区间 ``(start_mono, end_mono)`` 并返回总毫秒数。"""
+    cleaned = sorted((s, e) for s, e in intervals if e > s)
+    if not cleaned:
+        return 0
+    cur_start, cur_end = cleaned[0]
+    total_s = 0.0
+    for start, end in cleaned[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            total_s += cur_end - cur_start
+            cur_start, cur_end = start, end
+    total_s += cur_end - cur_start
+    return max(0, round(total_s * 1000))
+
+
 class AgentError(RuntimeError):
     """Agent 循环无法继续时抛出的错误，例如达到最大轮数。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: TurnStatus | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.error_code = error_code
 
 
 # Stop 钩子最多让同一回合续跑几次（防止钩子与模型互相打转）
@@ -764,7 +803,15 @@ class Agent:
         self._active_turn: TurnAccumulator | None = None
         self._current_step = 0
         self._last_context_sig: tuple[str, str] | None = None
+        self._turn_context_sig: tuple[str, str] | None = None
         self._last_turn_summary: dict[str, Any] | None = None
+        self._last_goal_masked_failure: str | None = None
+        # 工具 Schema 序列化与哈希缓存（按 tools 集合版本复用）
+        self._tools_cache_key: tuple[Any, ...] | None = None
+        self._cached_tools_list: list[ChatCompletionToolParam] | None = None
+        self._cached_tools_json: str = ""
+        self._cached_tools_hash: str = ""
+        self._cached_tools_tokens: int = 0
         # 设计 0013 遥测状态（仅内存）
         self._last_llm_done_mono: dict[str, float] = {}
         self._pending_discovery: dict[str, dict[str, Any]] = {}
@@ -940,6 +987,7 @@ class Agent:
             model_pool=self._model_pool,
             extra_prompt_notes=notes,
             mcp_prompt_notes=mcp_notes,
+            defer_builtin_tools=self._defer_builtin_tools,
             features=self._features,
             instruction_cleaning=self._instruction_cleaning,
             cleaning_llm=self._cleaning_llm,
@@ -961,7 +1009,13 @@ class Agent:
         close, self._close_swarm = self._close_swarm, None
         return await close() if close else ""
 
-    def _open_swarm(self, session: Session, max_workers: int) -> None:
+    def _open_swarm(
+        self,
+        session: Session,
+        max_workers: int,
+        *,
+        token_budget: int | None = None,
+    ) -> None:
         from xsgent.agent.board import TaskBoard
         from xsgent.agent.swarm import COORDINATOR_NOTE, SwarmRuntime
 
@@ -1046,6 +1100,8 @@ class Agent:
             factory=factory,
             max_workers=max_workers,
             on_notice=self._on_notice,
+            on_event=session.record_telemetry,
+            token_budget=token_budget,
         )
         session.swarm = runtime
         saved_registry = self._registry
@@ -1112,16 +1168,33 @@ class Agent:
             session.record_telemetry("hook/executed", payload)
         return total_ms
 
+    def _tools_meta(
+        self, tools: list[ChatCompletionToolParam]
+    ) -> tuple[str, str, int]:
+        """按工具列表版本缓存序列化结果、sha256 哈希与估算 token。"""
+        if self._cached_tools_list is tools and self._cached_tools_hash:
+            return (
+                self._cached_tools_json,
+                self._cached_tools_hash,
+                self._cached_tools_tokens,
+            )
+        tools_json = json.dumps(tools, sort_keys=True, default=str)
+        tools_hash = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()[:12]
+        tools_tokens = estimate_tokens(tools_json)
+        self._cached_tools_list = tools
+        self._cached_tools_json = tools_json
+        self._cached_tools_hash = tools_hash
+        self._cached_tools_tokens = tools_tokens
+        return tools_json, tools_hash, tools_tokens
+
     def _emit_context_snapshot(
         self, session: Session, system_prompt: str, tools: list[ChatCompletionToolParam]
     ) -> None:
-        import hashlib
-
         sections = prompt_sections(system_prompt)
-        tools_json = json.dumps(tools, sort_keys=True, default=str)
-        tools_hash = hashlib.sha256(tools_json.encode("utf-8")).hexdigest()[:12]
+        _tools_json, tools_hash, tools_tokens = self._tools_meta(tools)
         prompt_hash = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:12]
         sig = (prompt_hash, tools_hash)
+        self._turn_context_sig = sig
         if self._last_context_sig == sig:
             return
         self._last_context_sig = sig
@@ -1136,7 +1209,7 @@ class Agent:
                 "prompt_hash": prompt_hash,
                 "tools_hash": tools_hash,
                 "system_prompt_tokens": estimate_tokens(system_prompt),
-                "tools_schema_tokens": estimate_tokens(tools_json),
+                "tools_schema_tokens": tools_tokens,
                 "prefix_sections": section_rows,
                 "exposed_skills": list(self._features.skill_catalog),
                 "exposed_mcp_servers": [
@@ -1150,24 +1223,15 @@ class Agent:
 
     @staticmethod
     def _turn_error_status(exc: BaseException) -> tuple[TurnStatus, str]:
-        text = str(exc)
-        if "UserPromptSubmit 钩子拦截" in text:
-            return TurnStatus.HOOK_BLOCKED, "HOOK_BLOCKED"
-        if "疑似卡在循环里" in text:
-            return TurnStatus.REPEAT_STOP, "REPEAT_STOP"
-        if "最大模型请求次数" in text:
-            return TurnStatus.MAX_TURNS, "MAX_TURNS"
-        if "SUBAGENT_COMPACTION_STALL" in text:
-            return TurnStatus.COMPACTION_STALL, "SUBAGENT_COMPACTION_STALL"
-        if "结构化输出在" in text:
-            return TurnStatus.STRUCTURED_FAILED, "STRUCTURED_FAILED"
+        if isinstance(exc, AgentError) and exc.status is not None:
+            return exc.status, exc.error_code or exc.status.value.upper()
         return TurnStatus.ERROR, type(exc).__name__
 
     def _harness_dict(self, session: Session) -> dict[str, Any]:
         """构造当前回合的 Harness 版本与配置指纹（设计 0013）。"""
         fp = harness_fingerprint()
         prompt_hash, tools_hash = (
-            self._last_context_sig if self._last_context_sig is not None else (None, None)
+            self._turn_context_sig if self._turn_context_sig is not None else (None, None)
         )
         return {
             "xsgent_version": fp["xsgent_version"],
@@ -1190,6 +1254,17 @@ class Agent:
             except (TypeError, ValueError):
                 return 0, 0
         return 0, 0
+
+    @staticmethod
+    def _read_llm_fallback_and_reasons(llm: Any) -> tuple[int, list[str]]:
+        fb_raw = getattr(llm, "last_param_fallback_count", 0)
+        try:
+            fb_count = int(fb_raw or 0)
+        except (TypeError, ValueError):
+            fb_count = 0
+        reasons_raw = getattr(llm, "last_retry_reasons", ())
+        reasons = [str(r) for r in reasons_raw] if isinstance(reasons_raw, list | tuple) else []
+        return fb_count, reasons
 
     async def _compute_git_net_diff(self, commit: str) -> dict[str, int] | None:
         """短超时计算相对检查点提交的净改动行数；失败或超时静默跳过。"""
@@ -1256,8 +1331,10 @@ class Agent:
         prev_acc = self._active_turn
         prev_turn_id = session.active_turn_id
         prev_did_edit = self._turn_did_edit
+        prev_turn_ctx_sig = self._turn_context_sig
         self._active_turn = acc
         self._turn_did_edit = False
+        self._turn_context_sig = None
         session.active_turn_id = acc.turn_id
         self._last_turn_summary = None
         session.record_telemetry(
@@ -1353,6 +1430,7 @@ class Agent:
             session.record_telemetry("turn/completed", summary)
             self._active_turn = prev_acc
             self._turn_did_edit = prev_did_edit
+            self._turn_context_sig = prev_turn_ctx_sig
             session.active_turn_id = prev_turn_id
             if prev_acc is None:
                 self._pending_discovery.clear()
@@ -1369,21 +1447,11 @@ class Agent:
         self._visible_registry = discovery_registry(
             self._registry, defer_builtin=self._defer_builtin_tools
         )
-        tools = self._visible_registry.schemas(
-            include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-        )
-        tools.append(todo_tool_schema())
         is_read_only_agent = session.permission.sandbox is SandboxMode.READ_ONLY
         include_mutating = not is_read_only_agent
-        if not self._close_swarm and self._subagents.can_delegate(session.depth):
-            has_runs = bool(self._subagent_runtime.list())
-            tools.extend(
-                delegation_schemas(
-                    session.depth,
-                    include_control=(not self._defer_builtin_tools) or has_runs,
-                    include_mutating=include_mutating,
-                )
-            )
+        can_delegate = not self._close_swarm and self._subagents.can_delegate(session.depth)
+        has_runs = bool(self._subagent_runtime.list()) if can_delegate else False
+        include_worktrees = False
         if (
             self._registry.remote is None
             and (
@@ -1395,8 +1463,36 @@ class Agent:
             if not include_worktrees:
                 with contextlib.suppress(Exception):
                     include_worktrees = bool(self._worktree_store.list())
-            if include_worktrees:
-                tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
+        tool_names = tuple(t.name for t in self._visible_registry.list_tools())
+        cache_key = (
+            id(self._visible_registry),
+            tool_names,
+            session.permission.sandbox,
+            can_delegate,
+            has_runs,
+            session.depth,
+            include_mutating,
+            include_worktrees,
+        )
+        if cache_key == self._tools_cache_key and self._cached_tools_list is not None:
+            return self._cached_tools_list
+        tools = self._visible_registry.schemas(
+            include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+        )
+        tools.append(todo_tool_schema())
+        if can_delegate:
+            tools.extend(
+                delegation_schemas(
+                    session.depth,
+                    include_control=(not self._defer_builtin_tools) or has_runs,
+                    include_mutating=include_mutating,
+                )
+            )
+        if include_worktrees:
+            tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
+        self._tools_cache_key = cache_key
+        self._cached_tools_list = tools
+        self._cached_tools_hash = ""
         return tools
 
     async def _run(
@@ -1421,7 +1517,11 @@ class Agent:
             if self._active_turn is not None:
                 self._active_turn.add_harness("hooks", hook_ms)
             if decision.block:
-                raise AgentError(f"UserPromptSubmit 钩子拦截了这条输入：{decision.text}")
+                raise AgentError(
+                    f"UserPromptSubmit 钩子拦截了这条输入：{decision.text}",
+                    status=TurnStatus.HOOK_BLOCKED,
+                    error_code="HOOK_BLOCKED",
+                )
             if decision.text:
                 prompt = f"{question}\n\n[hook 补充上下文]\n{decision.text}"
         stop_rounds = 0
@@ -1448,6 +1548,7 @@ class Agent:
 
             self._emit_status(StatusPhase.EVALUATING, "")
             self._emit_activity(StatusActivity.VERIFYING, "")
+            self._last_goal_masked_failure = None
             eval_started = time.monotonic()
             try:
                 if goal.check_command:
@@ -1468,20 +1569,59 @@ class Agent:
 
             verdict = evaluation.verdict
             reason_text = evaluation.reason or "（无说明）"
+            masked_failure = self._last_goal_masked_failure
+            self._last_goal_masked_failure = None
             if verdict is Verdict.MET:
                 finished = session.record_goal_evaluation(
                     verdict, evaluation.reason, status=GoalStatus.COMPLETE
                 )
+                session.record_telemetry(
+                    "goal/evaluated",
+                    {
+                        "verdict": "met",
+                        "rounds": finished.rounds,
+                        "token_budget": finished.token_budget,
+                        "tokens_used": session.goal_tokens_used,
+                        "command": goal.check_command,
+                        "masked_failure": masked_failure,
+                    },
+                )
                 self._on_notice(f"目标达成（第 {finished.rounds} 轮）：{finished.objective}")
                 return text
             if verdict is Verdict.IMPOSSIBLE:
-                session.record_goal_evaluation(
+                finished = session.record_goal_evaluation(
                     verdict, evaluation.reason, status=GoalStatus.IMPOSSIBLE
+                )
+                session.record_telemetry(
+                    "goal/evaluated",
+                    {
+                        "verdict": "impossible",
+                        "rounds": finished.rounds,
+                        "token_budget": finished.token_budget,
+                        "tokens_used": session.goal_tokens_used,
+                        "command": goal.check_command,
+                        "masked_failure": masked_failure,
+                    },
                 )
                 self._on_notice(f"目标被评估为无法达成：{reason_text}；已停止自动推进。")
                 return text
 
             evaluated = session.record_goal_evaluation(verdict, evaluation.reason)
+            used = session.goal_tokens_used
+            budget_hit = evaluated.token_budget is not None and used >= evaluated.token_budget
+            if budget_hit:
+                session.set_goal_status(GoalStatus.BUDGET_LIMITED)
+            session.record_telemetry(
+                "goal/evaluated",
+                {
+                    "verdict": "budget_limited" if budget_hit else "not_met",
+                    "rounds": evaluated.rounds,
+                    "token_budget": evaluated.token_budget,
+                    "tokens_used": used,
+                    "command": goal.check_command,
+                    "masked_failure": masked_failure,
+                },
+            )
             self._on_notice(f"目标尚未达成（第 {evaluated.rounds} 轮）：{reason_text}")
             if tool_call_count == 0:
                 self._on_notice(
@@ -1495,9 +1635,7 @@ class Agent:
                     "目标保持 active，可继续发消息推进或 /goal clear 清除。"
                 )
                 return text
-            used = session.goal_tokens_used
-            if evaluated.token_budget is not None and used >= evaluated.token_budget:
-                session.set_goal_status(GoalStatus.BUDGET_LIMITED)
+            if budget_hit:
                 self._on_notice(
                     f"目标 token 预算已用尽（{used}/{evaluated.token_budget}），"
                     "停止自动续跑并标记为 budget_limited。"
@@ -1520,10 +1658,14 @@ class Agent:
 
         def record(usage: TokenUsage) -> None:
             model = getattr(self._cleaning_llm, "model_name", None) or self._model or session.model
+            protocol = getattr(self._cleaning_llm, "api_kind", None)
+            finish_reason = getattr(self._cleaning_llm, "_last_cleaning_finish_reason", None)
             session.record_telemetry(
                 "llm/call",
                 {
                     "model": model,
+                    "protocol": protocol,
+                    "finish_reason": finish_reason,
                     "purpose": "instruction_cleaning",
                     "status": "ok",
                     "usage": usage_to_dict(usage),
@@ -1608,6 +1750,7 @@ class Agent:
         notified_vision_drop = False  # 不支持识图时的图片降级提示只打印一次
         notified_usage_missing = False  # 用量缺失提示只打印一次
         auto_compact_disabled = False  # 本回合自动压缩失败/无进展后不再重试
+        early_compact_failed = False  # 本回合提前压缩已失败，不再反复尝试
         auto_compact_count = 0  # 本回合成功触发自动压缩的次数（用于子代理防空转检测）
         did_write = False  # 本回合是否已成功写入/编辑过文件
         can_write_files = (
@@ -1674,57 +1817,119 @@ class Agent:
                         )
                     )
                     early_compact = est_total < auto_compact_threshold(self._max_context_tokens)
-                    try:
-                        compacted = await compact_session(
-                            self._compact_llm,
-                            session,
-                            max_context_tokens=self._max_context_tokens,
-                            keep_tokens=self._compact_keep_tokens,
-                            calibration_ratio=calibration_ratio,
-                            trigger="auto",
-                            skip_low_yield=early_compact,
+                    if early_compact and early_compact_failed:
+                        session.record_telemetry(
+                            "compaction/decided",
+                            {
+                                "outcome": "skipped",
+                                "reason": "early_compact_previously_failed",
+                                "tokens_before": est_total,
+                                "tokens_after": None,
+                                "summary_chars": None,
+                            },
                         )
-                    except CompactionError as exc:
-                        if not early_compact:
-                            auto_compact_disabled = True
-                        self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
                     else:
-                        if compacted is None:
-                            if not early_compact:
-                                auto_compact_disabled = True
-                        else:
-                            if self._active_turn is not None:
-                                self._active_turn.compactions += 1
-                            self._read_cache.clear()
-                            last_prompt_tokens = None
-                            last_prompt_msg_count = 0
-                            auto_compact_count += 1
-                            self._on_notice(
-                                "上下文接近预算：已将较早的 "
-                                f"{compacted.summarized_messages} 条消息压缩为交接摘要"
-                                f"（{compacted.summary_chars} 字符），"
-                                f"保留最近 {compacted.kept_messages} 条消息原文。"
+                        try:
+                            compacted = await compact_session(
+                                self._compact_llm,
+                                session,
+                                max_context_tokens=self._max_context_tokens,
+                                keep_tokens=self._compact_keep_tokens,
+                                calibration_ratio=calibration_ratio,
+                                trigger="auto",
+                                skip_low_yield=early_compact,
                             )
-                            if (
-                                session.depth > 0
-                                and can_write_files
-                                and not did_write
-                                and auto_compact_count >= MAX_SUBAGENT_STALL_COMPACTIONS
-                            ):
-                                raise AgentError(
-                                    f"SUBAGENT_COMPACTION_STALL：子代理连续自动压缩 "
-                                    f"{auto_compact_count} 次仍未产生任何文件改动，"
-                                    "疑似任务范围过大或上下文不足，已提前停止；请把任务拆小后重试。"
+                        except CompactionError as exc:
+                            if early_compact:
+                                early_compact_failed = True
+                            else:
+                                auto_compact_disabled = True
+                            session.record_telemetry(
+                                "compaction/decided",
+                                {
+                                    "outcome": "failed",
+                                    "reason": str(exc)[:200],
+                                    "tokens_before": est_total,
+                                    "tokens_after": None,
+                                    "summary_chars": None,
+                                },
+                            )
+                            self._on_notice(f"自动压缩上下文失败，继续使用请求裁剪：{exc}")
+                        else:
+                            if compacted is None:
+                                if not early_compact:
+                                    auto_compact_disabled = True
+                                session.record_telemetry(
+                                    "compaction/decided",
+                                    {
+                                        "outcome": "skipped",
+                                        "reason": "low_yield"
+                                        if early_compact
+                                        else "nothing_to_compact",
+                                        "tokens_before": est_total,
+                                        "tokens_after": None,
+                                        "summary_chars": None,
+                                    },
                                 )
-                    finally:
-                        if self._active_turn is not None:
-                            self._active_turn.add_harness("compaction", ms_since(compact_started))
+                            else:
+                                if self._active_turn is not None:
+                                    self._active_turn.compactions += 1
+                                self._read_cache.clear()
+                                last_prompt_tokens = None
+                                last_prompt_msg_count = 0
+                                auto_compact_count += 1
+                                tokens_after = estimate_messages_tokens(
+                                    [
+                                        cast(
+                                            "ChatCompletionMessageParam",
+                                            {"role": "system", "content": system_prompt},
+                                        ),
+                                        *session.messages,
+                                    ]
+                                )
+                                session.record_telemetry(
+                                    "compaction/decided",
+                                    {
+                                        "outcome": "done",
+                                        "reason": "early_boundary"
+                                        if early_compact
+                                        else "auto_threshold",
+                                        "tokens_before": est_total,
+                                        "tokens_after": tokens_after,
+                                        "summary_chars": compacted.summary_chars,
+                                    },
+                                )
+                                self._on_notice(
+                                    "上下文接近预算：已将较早的 "
+                                    f"{compacted.summarized_messages} 条消息压缩为交接摘要"
+                                    f"（{compacted.summary_chars} 字符），"
+                                    f"保留最近 {compacted.kept_messages} 条消息原文。"
+                                )
+                                if (
+                                    session.depth > 0
+                                    and can_write_files
+                                    and not did_write
+                                    and auto_compact_count >= MAX_SUBAGENT_STALL_COMPACTIONS
+                                ):
+                                    raise AgentError(
+                                        f"SUBAGENT_COMPACTION_STALL：子代理连续自动压缩 "
+                                        f"{auto_compact_count} 次仍未产生任何文件改动，"
+                                        "疑似任务范围过大或上下文不足，已提前停止；请把任务拆小后重试。",
+                                        status=TurnStatus.COMPACTION_STALL,
+                                        error_code="SUBAGENT_COMPACTION_STALL",
+                                    )
+                        finally:
+                            if self._active_turn is not None:
+                                self._active_turn.add_harness(
+                                    "compaction", ms_since(compact_started)
+                                )
 
                 # 压缩结束或无需压缩：下一轮模型请求前回到“思考中”
                 self._emit_status(StatusPhase.THINKING, "")
                 self._emit_activity(StatusActivity.THINKING, "")
 
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
+                ctx_started = time.monotonic()
                 trimmed = build_request_messages(
                     system_prompt, session.messages, self._max_context_tokens
                 )
@@ -1753,6 +1958,8 @@ class Agent:
                                 "降级为文字占位（可用 /model 切换到支持识图的模型）。"
                             )
                             notified_vision_drop = True
+                if self._active_turn is not None:
+                    self._active_turn.add_harness("context_assembly", ms_since(ctx_started))
                 was_trimmed = bool(
                     trimmed.dropped_turns
                     or trimmed.shortened_tool_messages
@@ -1878,7 +2085,9 @@ class Agent:
                         return turn.content, tool_call_count
                     if structured_attempts >= self._structured_max_attempts:
                         raise AgentError(
-                            f"结构化输出在 {structured_attempts} 次尝试后仍不合法：{errors[0]}"
+                            f"结构化输出在 {structured_attempts} 次尝试后仍不合法：{errors[0]}",
+                            status=TurnStatus.STRUCTURED_FAILED,
+                            error_code="STRUCTURED_FAILED",
                         )
                     self._on_notice(
                         f"结构化输出校验失败（第 {structured_attempts} 次）："
@@ -2008,7 +2217,9 @@ class Agent:
                 if stuck is not None:
                     raise AgentError(
                         f"模型用相同参数连续 {REPEAT_STOP_AT} 次调用 {stuck.name}，"
-                        "疑似卡在循环里，已停止本回合。可以补充信息后继续。"
+                        "疑似卡在循环里，已停止本回合。可以补充信息后继续。",
+                        status=TurnStatus.REPEAT_STOP,
+                        error_code="REPEAT_STOP",
                     )
                 # 工具批次结束，下一轮模型请求前回到“思考中”
                 self._emit_status(StatusPhase.THINKING, "")
@@ -2017,14 +2228,17 @@ class Agent:
             # 循环跑满 max_turns 仍未得到最终回答：停下来并明确报错
             raise AgentError(
                 f"已达到单回合最大模型请求次数 {self._max_turns}，停止执行；"
-                "发一条消息（例如“继续”）即可接着做，或在配置里调大 max_turns。"
+                "发一条消息（例如“继续”）即可接着做，或在配置里调大 max_turns。",
+                status=TurnStatus.MAX_TURNS,
+                error_code="MAX_TURNS",
             )
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
 
     async def _check_goal(self, session: Session, command: str) -> Any:
-        """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 = 达成。"""
+        """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 且无掩盖失败才达成。"""
         from xsgent.agent.goal import GoalEvaluation
+        from xsgent.agent.tools import _CURRENT_TELEMETRY
 
         policy = SandboxExecutionPolicy(
             mode=session.permission.sandbox,
@@ -2032,17 +2246,62 @@ class Agent:
             additional_writable_roots=self._registry.additional_roots,
             session_id=session.id,
         )
+        args_json = json.dumps({"command": command})
+        meta = ToolExecMeta()
+        cmd = meta.ensure_cmd(command)
+        cmd.is_verify = True
         self._on_notice(f"运行验收命令：{command}")
+        started = time.monotonic()
+        tok = _CURRENT_TELEMETRY.set(meta)
         try:
-            output = await self._registry.execute(
-                "run_command", json.dumps({"command": command}), policy=policy
-            )
+            output = await self._registry.execute("run_command", args_json, policy=policy)
         except ToolError as exc:
             output = f"错误：{exc}"
+            if meta.status is ToolStatus.OK:
+                meta.status, meta.reason_code = classify_tool_error_text("run_command", output)
+                meta.error_kind = classify_error(exc).value
+        finally:
+            _CURRENT_TELEMETRY.reset(tok)
+        elapsed_ms = ms_since(started)
         match = re.search(r"退出码：(-?\d+)", output)
         code = int(match.group(1)) if match else None
+        if code is not None and cmd.exit_code is None:
+            cmd.exit_code = code
+        masked_failure: str | None = None
         if code == 0:
+            masked_failure = cmd.masked_failure or detect_masked_verify_failure(command, output)
+            if masked_failure is not None:
+                cmd.masked_failure = masked_failure
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.NONZERO_EXIT
+        elif meta.status is ToolStatus.OK:
+            meta.status = ToolStatus.FAILED
+            meta.reason_code = ReasonCode.NONZERO_EXIT
+        self._last_goal_masked_failure = masked_failure
+        call_id = f"goal_check_{(session.goal.rounds + 1) if session.goal else 1}"
+        fake_call = ToolCall(id=call_id, name="run_command", arguments=args_json)
+        self._emit_tool_telemetry(
+            session,
+            fake_call,
+            meta,
+            output,
+            activity_key="verifying",
+            batch_id=new_batch_id(self._current_step, 0),
+            batch_size=1,
+            repeat_count=1,
+            duration_ms=elapsed_ms,
+            exec_ms=elapsed_ms,
+            pre_hook_ms=0,
+            post_hook_ms=0,
+        )
+        if code == 0 and masked_failure is None:
             return GoalEvaluation(Verdict.MET, f"验收命令 `{command}` 通过（退出码 0）")
+        if masked_failure is not None:
+            return GoalEvaluation(
+                Verdict.NOT_MET,
+                f"验收命令 `{command}` 退出码为 0，但输出检测到验证失败（可能被管道掩盖）："
+                f"{masked_failure}",
+            )
         tail = output[-1500:]
         return GoalEvaluation(
             Verdict.NOT_MET,
@@ -2281,10 +2540,11 @@ class Agent:
         相邻的只读调用（read_file / grep / outline / calculate …）和子代理并发执行，
         其余调用（写文件、命令、MCP、todo）按顺序逐个执行（审批也在其中进行）。
         """
+        sigs = [RepeatGuard._signature(call) for call in calls]
         counts = [repeats.observe(call) for call in calls]
-        stuck_from = next(
-            (index for index, count in enumerate(counts) if count >= REPEAT_STOP_AT), len(calls)
-        )
+        stuck_sigs = {
+            sig for sig, count in zip(sigs, counts, strict=True) if count >= REPEAT_STOP_AT
+        }
         semaphore = asyncio.Semaphore(self._max_parallel_tools)
 
         async def run_one(index: int, batch_id: str, batch_size: int) -> tuple[str, str, int]:
@@ -2295,9 +2555,9 @@ class Agent:
             activity_key = self._activity_bucket(call)
             item_started = time.monotonic()
             exec_ms = 0
-            if index >= stuck_from:
+            if counts[index] >= REPEAT_STOP_AT or sigs[index] in stuck_sigs:
                 stuck_disc = self._pending_discovery.pop(call.id, None)
-                # 卡死循环：不再执行，但仍要给每个调用补上结果，保持消息成对
+                # 卡死循环：仅拦截触发重复的调用，保持同批其他正常调用照常执行
                 result = (
                     f"{_STUCK_PREFIX}{call.name} 已用相同参数连续调用 {counts[index]} 次，"
                     "xsgent 停止了本回合。"
@@ -2372,21 +2632,25 @@ class Agent:
             batch_seq += 1
             batch_id = new_batch_id(self._current_step, batch_seq)
             batch_size = end - index
-            approval_before = self._active_turn.approval_wait_ms if self._active_turn else 0
+            batch_intervals: list[tuple[float, float]] = []
+            tok_appr = _BATCH_APPROVAL_INTERVALS.set(batch_intervals)
             batch_started = time.monotonic()
-            if batch_size > 1:
-                self._warn_overlapping_subagent_scopes(calls[index:end])
-                outcomes = list(
-                    await asyncio.gather(
-                        *(run_one(i, batch_id, batch_size) for i in range(index, end))
+            try:
+                if batch_size > 1:
+                    self._warn_overlapping_subagent_scopes(calls[index:end])
+                    outcomes = list(
+                        await asyncio.gather(
+                            *(run_one(i, batch_id, batch_size) for i in range(index, end))
+                        )
                     )
-                )
-            else:
-                outcomes = [await run_one(index, batch_id, batch_size)]
+                else:
+                    outcomes = [await run_one(index, batch_id, batch_size)]
+            finally:
+                _BATCH_APPROVAL_INTERVALS.reset(tok_appr)
+                approval_delta = merge_intervals_ms(batch_intervals)
+                if self._active_turn is not None and approval_delta:
+                    self._active_turn.approval_wait_ms += approval_delta
             raw_wall = ms_since(batch_started)
-            approval_delta = (
-                (self._active_turn.approval_wait_ms - approval_before) if self._active_turn else 0
-            )
             active_wall = max(0, raw_wall - approval_delta)
             if self._active_turn is not None:
                 self._active_turn.add_tool_batch(
@@ -2445,10 +2709,11 @@ class Agent:
             len(messages),
             len(tools),
         )
-        # 请求发出前先按估算器给出上行 token（消息 + 工具定义），用量返回后换成真实值
+        # 请求发出前先按估算器给出上行 token（消息 + 工具定义），复用工具缓存避免重复序列化
         up_tokens = estimate_messages_tokens(messages)
         if tools:
-            up_tokens += estimate_tokens(json.dumps(tools, ensure_ascii=False))
+            _tools_json, _tools_hash, tools_tokens = self._tools_meta(tools)
+            up_tokens += tools_tokens
         self._emit_activity(StatusActivity.THINKING, "")
         self._on_step_start(up_tokens, True)
         timings: dict[str, int | None] = {
@@ -2463,12 +2728,47 @@ class Agent:
                 messages, tools, timings=timings, meta=call_meta
             )
         except asyncio.CancelledError:
+            done_mono = time.monotonic()
+            self._last_llm_done_mono[gap_key] = done_mono
+            elapsed_ms = ms_since(started, done_mono)
+            retry_count, retry_backoff_ms = self._read_llm_retry_stats(self._llm)
+            fb_count, retry_reasons = self._read_llm_fallback_and_reasons(self._llm)
+            if session is not None:
+                session.record_telemetry(
+                    "llm/call",
+                    {
+                        "step": step,
+                        "purpose": "main",
+                        "model": model,
+                        "protocol": protocol,
+                        "provider": provider,
+                        "reasoning_effort": self._reasoning_effort,
+                        "status": "cancelled",
+                        "http_status": None,
+                        "error_kind": "cancelled",
+                        "duration_ms": elapsed_ms,
+                        "gap_ms": gap_ms,
+                        "ttft_ms": timings["ttft_ms"],
+                        "reasoning_ms": timings["reasoning_ms"] or 0,
+                        "generation_ms": timings["generation_ms"] or 0,
+                        "retry_count": retry_count,
+                        "retry_backoff_ms": retry_backoff_ms,
+                        "param_fallback_count": fb_count,
+                        "retry_reasons": retry_reasons,
+                        "finish_reason": None,
+                        "estimated_prompt_tokens": up_tokens,
+                        "message_count": len(messages),
+                        "tool_schema_count": len(tools),
+                        "error": "cancelled",
+                    },
+                )
             raise
         except Exception as exc:
             done_mono = time.monotonic()
             self._last_llm_done_mono[gap_key] = done_mono
             elapsed_ms = ms_since(started, done_mono)
             retry_count, retry_backoff_ms = self._read_llm_retry_stats(self._llm)
+            fb_count, retry_reasons = self._read_llm_fallback_and_reasons(self._llm)
             http_status = getattr(exc, "status_code", None) or getattr(
                 exc.__cause__, "status_code", None
             )
@@ -2492,6 +2792,8 @@ class Agent:
                         "generation_ms": timings["generation_ms"] or 0,
                         "retry_count": retry_count,
                         "retry_backoff_ms": retry_backoff_ms,
+                        "param_fallback_count": fb_count,
+                        "retry_reasons": retry_reasons,
                         "finish_reason": None,
                         "estimated_prompt_tokens": up_tokens,
                         "message_count": len(messages),
@@ -2523,8 +2825,11 @@ class Agent:
         reasoning_ms = timings["reasoning_ms"] or 0
         generation_ms = timings["generation_ms"] or 0
         fallback_count, fallback_backoff = self._read_llm_retry_stats(self._llm)
+        fb_fallback_count, fb_reasons = self._read_llm_fallback_and_reasons(self._llm)
         retry_count = int(call_meta.get("retry_count", 0)) or fallback_count
         retry_backoff_ms = int(call_meta.get("retry_backoff_ms", 0)) or fallback_backoff
+        param_fallback_count = int(call_meta.get("param_fallback_count", 0)) or fb_fallback_count
+        retry_reasons = call_meta.get("retry_reasons") or fb_reasons
         finish_reason = call_meta.get("finish_reason")
         self._last_finish_reason = finish_reason if isinstance(finish_reason, str) else None
         self._last_call_timings = {
@@ -2561,6 +2866,8 @@ class Agent:
                     "generation_ms": generation_ms,
                     "retry_count": retry_count,
                     "retry_backoff_ms": retry_backoff_ms,
+                    "param_fallback_count": param_fallback_count,
+                    "retry_reasons": list(retry_reasons),
                     "finish_reason": finish_reason,
                     "usage": usage_to_dict(usage),
                     "estimated_prompt_tokens": up_tokens,
@@ -2679,6 +2986,9 @@ class Agent:
             meta["finish_reason"] = getattr(complete, "finish_reason", None)
             meta["retry_count"] = int(getattr(complete, "retry_count", 0) or 0)
             meta["retry_backoff_ms"] = int(getattr(complete, "retry_backoff_ms", 0) or 0)
+            meta["param_fallback_count"] = int(getattr(complete, "param_fallback_count", 0) or 0)
+            raw_reasons = getattr(complete, "retry_reasons", ())
+            meta["retry_reasons"] = [str(r) for r in raw_reasons] if raw_reasons else []
         return complete.turn, complete.usage
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
@@ -2918,6 +3228,8 @@ class Agent:
             }
         if meta.discovery is not None:
             payload["discovery"] = meta.discovery
+        if meta.spill_ref is not None:
+            payload["spill_ref"] = meta.spill_ref
         session.record_telemetry("tool/executed", payload)
 
     async def _execute_tool_inner(
@@ -2944,7 +3256,7 @@ class Agent:
             except ValidationError as exc:
                 return f"错误：swarm_start 参数不合法：{exc}"
             limit = min(args.max_workers, self._subagents.max_active)
-            self._open_swarm(session, limit)
+            self._open_swarm(session, limit, token_budget=args.token_budget)
             return f"已启用任务板，最多 {limit} 名成员。请创建任务并派遣成员。"
         if call.name == SUBAGENT_TOOL_NAME:
             if self._close_swarm:
@@ -2977,6 +3289,12 @@ class Agent:
             and mode is not SandboxMode.DANGER_FULL_ACCESS
         ):
             # 外部工具（MCP）不经过本地沙箱：非 danger 模式下每次调用都要用户放行
+            rule = approval_rule_for(call.name, call.arguments, None)
+            was_remembered = (
+                rule is not None
+                and rule in session.approval_rules
+                and session.permission.approval is not ApprovalPolicy.NEVER
+            )
             request = self._approval.create_request(
                 session_id=session.id,
                 tool_name=call.name,
@@ -2984,17 +3302,29 @@ class Agent:
                 reason=tool.approval_reason,
                 display_reason=tool.approval_reason,
                 agent=self._agent_label,
-                rule=approval_rule_for(call.name, call.arguments, None),
+                rule=rule,
             )
-            self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            if not was_remembered:
+                self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
             appr_started = time.monotonic()
-            outcome = await self._approval.request(request)
-            waited = ms_since(appr_started)
-            if meta is not None:
-                meta.approval_wait_ms += waited
+            try:
+                outcome = await self._approval.request(request)
+            finally:
+                appr_ended = time.monotonic()
+                waited = ms_since(appr_started, appr_ended)
+                if not was_remembered:
+                    intervals = _BATCH_APPROVAL_INTERVALS.get()
+                    if intervals is not None:
+                        intervals.append((appr_started, appr_ended))
+                    elif self._active_turn is not None:
+                        self._active_turn.approval_wait_ms += waited
+                if meta is not None and not was_remembered:
+                    meta.approval_wait_ms += waited
             if self._active_turn is not None:
-                self._active_turn.approval_wait_ms += waited
-                self._active_turn.approvals_asked += 1
+                if was_remembered:
+                    self._active_turn.approvals_remembered += 1
+                else:
+                    self._active_turn.approvals_asked += 1
                 if not is_allowed(outcome):
                     self._active_turn.approvals_denied += 1
             if not is_allowed(outcome):
@@ -3007,6 +3337,12 @@ class Agent:
 
         if escalation is not None:
             # 只有 allowed-once 才把策略临时放宽到目标模式
+            rule = approval_rule_for(call.name, call.arguments, escalation.target)
+            was_remembered = (
+                rule is not None
+                and rule in session.approval_rules
+                and session.permission.approval is not ApprovalPolicy.NEVER
+            )
             request = self._approval.create_request(
                 session_id=session.id,
                 tool_name=call.name,
@@ -3015,17 +3351,29 @@ class Agent:
                 display_reason=escalation.justification,
                 requested_mode=escalation.target,
                 agent=self._agent_label,
-                rule=approval_rule_for(call.name, call.arguments, escalation.target),
+                rule=rule,
             )
-            self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            if not was_remembered:
+                self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
             appr_started = time.monotonic()
-            outcome = await self._approval.request(request)
-            waited = ms_since(appr_started)
-            if meta is not None:
-                meta.approval_wait_ms += waited
+            try:
+                outcome = await self._approval.request(request)
+            finally:
+                appr_ended = time.monotonic()
+                waited = ms_since(appr_started, appr_ended)
+                if not was_remembered:
+                    intervals = _BATCH_APPROVAL_INTERVALS.get()
+                    if intervals is not None:
+                        intervals.append((appr_started, appr_ended))
+                    elif self._active_turn is not None:
+                        self._active_turn.approval_wait_ms += waited
+                if meta is not None and not was_remembered:
+                    meta.approval_wait_ms += waited
             if self._active_turn is not None:
-                self._active_turn.approval_wait_ms += waited
-                self._active_turn.approvals_asked += 1
+                if was_remembered:
+                    self._active_turn.approvals_remembered += 1
+                else:
+                    self._active_turn.approvals_asked += 1
                 if not is_allowed(outcome):
                     self._active_turn.approvals_denied += 1
             if not is_allowed(outcome):
@@ -3178,305 +3526,345 @@ class Agent:
 
         if not self._subagents.try_acquire():
             return self._subagents.limit_error()
-        label = self._subagents.next_label()
-        if spec is not None:
-            label = f"{spec.name}-{label.rsplit('-', 1)[-1]}"
-        if effort_notice:
-            self._on_notice(f"[{label}] {effort_notice}")
-        allowed_mcp = self._allowed_mcp_servers(spec, args.mcp_servers)
-        child_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
-        if spec is not None:
-            child_notes.append(self._expert_prompt(spec, session=session))
-        if args.write_scopes:
-            scope_lines = "\n".join(f"- `{scope}`" for scope in args.write_scopes)
-            child_notes.append(
-                "\n\n# Write Scope\n"
-                "Stay strictly within these assigned file/directory paths when editing or "
-                "creating files (read-only inspection outside them is fine):\n" + scope_lines
-            )
-        child_registry = self._filter_child_registry(
-            self._registry, spec=spec, allowed_mcp=allowed_mcp
-        )
-        worktree_rec: WorktreeRecord | None = None
-        if isolation == "worktree":
-            from xsgent.agent.git_state import subpath_in_worktree
-
-            try:
-                if args.worktree_id:
-                    worktree_rec = await asyncio.to_thread(
-                        self._worktree_store.reopen, args.worktree_id
-                    )
-                else:
-                    wt_label = f"wt-{args.task_id}" if args.task_id else f"wt-{label}"
-                    worktree_rec = await asyncio.to_thread(
-                        self._worktree_store.create,
-                        wt_label,
-                        session_id=session.id,
-                        task_id=args.task_id,
-                        write_scopes=list(args.write_scopes) if args.write_scopes else None,
-                        remote=self._registry.remote,
-                    )
-            except (WorktreeError, OSError) as exc:
-                self._subagents.release()
-                if isinstance(exc, WorktreeError):
-                    return exc.to_tool_message()
-                return f"错误：SUBAGENT_WORKTREE_FAILED：{exc}；可改用 isolation=none。"
-            child_registry = child_registry.fork(
-                root=subpath_in_worktree(worktree_rec.to_worktree(), self._registry.root)
-            )
-        model_parts: list[str] = []
-        if child_model:
-            model_parts.append(f"模型：{child_model}")
-        if child_effort:
-            model_parts.append(f"思考：{child_effort}")
-        model_note = f"（{' · '.join(model_parts)}）" if model_parts else ""
-        self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
-
+        slot_transferred = False
         try:
-            child = create_child_session(session, label=label)
-        except Exception as exc:
-            self._subagents.release()
-            return f"错误：SUBAGENT_SESSION_ERROR：无法创建子会话（{type(exc).__name__}）：{exc}"
-        if worktree_rec is not None:
-            with contextlib.suppress(WorktreeError):
-                await asyncio.to_thread(
-                    self._worktree_store.bind_owner,
-                    worktree_rec.id,
-                    child_id=child.id,
-                    task_id=args.task_id,
-                    label=label,
+            label = self._subagents.next_label()
+            if spec is not None:
+                label = f"{spec.name}-{label.rsplit('-', 1)[-1]}"
+            if effort_notice:
+                self._on_notice(f"[{label}] {effort_notice}")
+            allowed_mcp = self._allowed_mcp_servers(spec, args.mcp_servers)
+            child_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
+            if spec is not None:
+                child_notes.append(self._expert_prompt(spec, session=session))
+            if args.write_scopes:
+                scope_lines = "\n".join(f"- `{scope}`" for scope in args.write_scopes)
+                child_notes.append(
+                    "\n\n# Write Scope\n"
+                    "Stay strictly within these assigned file/directory paths when editing or "
+                    "creating files (read-only inspection outside them is fine):\n" + scope_lines
                 )
-        # 显式参数、专家、全局子代理默认或父会话覆盖会写进子会话日志
-        if inherited_model is not None:
-            child.set_model(inherited_model)
-        if spec is not None and spec.tools == "inspect":
-            child.set_permission_state(
-                PermissionState(sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval)
+            child_registry = self._filter_child_registry(
+                self._registry, spec=spec, allowed_mcp=allowed_mcp
             )
-        if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
-            child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
-        session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
-        started_extra: dict[str, Any] = {
-            "parent_call_id": call.id,
-            "kind": "subagent",
-            "isolation": isolation,
-            "depth": child.depth,
-            "reasoning_effort": child_effort,
-            "write_scopes": list(args.write_scopes or ()),
-            "allowed_mcp": sorted(allowed_mcp) if allowed_mcp is not None else None,
-            "keep_alive": args.keep_alive,
-        }
-        if worktree_rec is not None:
-            started_extra["worktree_id"] = worktree_rec.id
-            started_extra["worktree"] = {"id": worktree_rec.id, "branch": worktree_rec.branch}
-        if args.task_id:
-            started_extra["task_id"] = args.task_id
-        if spec is not None:
-            started_extra["role"] = spec.name
-            started_extra["injected_skills"] = list(spec.skills)
-        session.record_subagent_started(
-            child_id=child.id,
-            label=label,
-            description=args.description,
-            model=child_model,
-            extra=started_extra,
-        )
-        if self._active_turn is not None:
-            self._active_turn.subagents_spawned += 1
-        progress = session.subagents[child.id]
-        progress["started_mono"] = time.monotonic()
-        if child_effort is not None:
-            progress["reasoning_effort"] = child_effort
-        if args.write_scopes:
-            progress["write_scopes"] = list(args.write_scopes)
-        if worktree_rec is not None:
-            progress["worktree_id"] = worktree_rec.id
+            worktree_rec: WorktreeRecord | None = None
+            if isolation == "worktree":
+                from xsgent.agent.git_state import subpath_in_worktree
 
-        child_max_turns = (
-            min(self._max_turns, self._subagent_max_turns)
-            if self._subagent_max_turns is not None
-            else self._max_turns
-        )
-        requested_timeout = (
-            args.timeout_seconds
-            if args.timeout_seconds is not None
-            else (spec.timeout_seconds if spec is not None else None)
-        )
-        effective_timeout = (
-            min(float(requested_timeout), self._subagents.timeout_seconds)
-            if requested_timeout is not None
-            else self._subagents.timeout_seconds
-        )
+                try:
+                    if args.worktree_id:
+                        worktree_rec = await asyncio.to_thread(
+                            self._worktree_store.reopen, args.worktree_id
+                        )
+                    else:
+                        wt_label = f"wt-{args.task_id}" if args.task_id else f"wt-{label}"
+                        worktree_rec = await asyncio.to_thread(
+                            self._worktree_store.create,
+                            wt_label,
+                            session_id=session.id,
+                            task_id=args.task_id,
+                            write_scopes=list(args.write_scopes) if args.write_scopes else None,
+                            remote=self._registry.remote,
+                        )
+                except (WorktreeError, OSError) as exc:
+                    if isinstance(exc, WorktreeError):
+                        return exc.to_tool_message()
+                    return f"错误：SUBAGENT_WORKTREE_FAILED：{exc}；可改用 isolation=none。"
+                child_registry = child_registry.fork(
+                    root=subpath_in_worktree(worktree_rec.to_worktree(), self._registry.root)
+                )
+            model_parts: list[str] = []
+            if child_model:
+                model_parts.append(f"模型：{child_model}")
+            if child_effort:
+                model_parts.append(f"思考：{child_effort}")
+            model_note = f"（{' · '.join(model_parts)}）" if model_parts else ""
+            self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
 
-        snapshot_dir = session.path.with_suffix("") / "agents" if session.path is not None else None
-        snapshot = AgentSnapshot(
-            agent_id=label,
-            child_id=child.id,
-            parent_session_id=session.id,
-            role=spec.name if spec is not None else None,
-            description=args.description,
-            model=child_model,
-            reasoning_effort=child_effort,
-            state="starting",
-            phase="starting",
-            keep_alive=args.keep_alive,
-            worktree_id=worktree_rec.id if worktree_rec is not None else None,
-            worktree_state=worktree_rec.state if worktree_rec is not None else None,
-            task_id=args.task_id,
-            child_session_path=str(child.path) if child.path is not None else None,
-        )
-
-        handle_ref: list[Any] = []
-        last_answer_ref: list[str] = [""]
-        last_error_ref: list[str | None] = [None]
-        last_status_ref: list[str] = ["failed"]
-        last_wt_note_ref: list[str] = [""]
-
-        def child_status(phase: StatusPhase, detail: str) -> None:
-            progress.update(phase=phase, detail=detail)
-            if handle_ref:
-                h = handle_ref[0]
-                h.snapshot.phase = phase.value if hasattr(phase, "value") else str(phase)
-                h.snapshot.detail = detail
-                if phase is StatusPhase.AWAITING_APPROVAL:
-                    h.snapshot.state = "awaiting_approval"
-                elif h.snapshot.state == "awaiting_approval":
-                    h.snapshot.state = "running"
-            if phase is StatusPhase.AWAITING_APPROVAL:
-                self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
-            else:
-                self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
-
-        def child_text(chunk: str) -> None:
-            base = len(child.messages)
-            current = progress.get("stream")
-            text = current[1] if isinstance(current, tuple) and current[0] == base else ""
-            progress["stream"] = (base, text + chunk)
-
-        child_agent = self._make_child_agent(
-            child,
-            label=label,
-            llm=child_llm,
-            model=child_model,
-            effort=child_effort,
-            registry=child_registry,
-            notes=child_notes,
-            mcp_notes=child_mcp_notes,
-            max_turns=child_max_turns,
-            on_status=child_status,
-            on_text=child_text,
-        )
-
-        async def run_one_turn(
-            prompt_text: str,
-        ) -> tuple[Any, str, str | None, dict[str, int]]:
-            sub_started_mono = time.monotonic()
-            answer = ""
-            t_status = "failed"
-            t_error: str | None = None
-            wt_note = ""
-            wt_summary: dict[str, Any] | None = None
-            if worktree_rec is not None and handle_ref and handle_ref[0].snapshot.turns > 1:
-                with contextlib.suppress(WorktreeError):
-                    await asyncio.to_thread(self._worktree_store.reopen, worktree_rec.id)
             try:
-                async with asyncio.timeout(effective_timeout):
-                    answer = await child_agent.run(child, prompt_text, trigger="subagent")
-                t_status = "completed"
-            except TimeoutError:
-                t_status = "timeout"
-                t_error = f"超过 {effective_timeout:g} 秒被取消"
-            except asyncio.CancelledError:
-                t_status = "cancelled"
-                t_error = "调用被取消"
-                raise
+                child = create_child_session(session, label=label)
             except Exception as exc:
-                t_status = "failed"
-                t_error = f"{type(exc).__name__}：{exc}"
-            finally:
-                if worktree_rec is not None:
-                    wt_note, wt_summary = await self._close_worktree(
-                        worktree_rec, label, args.description
-                    )
-                    with contextlib.suppress(WorktreeError):
-                        cur = self._worktree_store.resolve(worktree_rec.id)
-                        if handle_ref:
-                            handle_ref[0].snapshot.worktree_state = cur.state
-                        progress["worktree_state"] = cur.state
-                last_wt_note_ref[0] = wt_note
-                last_answer_ref[0] = answer
-                last_error_ref[0] = t_error
-                last_status_ref[0] = t_status
-                summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
-                wall_ms = ms_since(sub_started_mono)
-                child_summary = child_agent._last_turn_summary
-                done_extra: dict[str, Any] = {
-                    "parent_call_id": call.id,
-                    "kind": "subagent",
-                    "isolation": isolation,
-                    "reasoning_effort": child_effort,
-                    "wall_ms": wall_ms,
-                }
-                if spec is not None:
-                    done_extra["role"] = spec.name
-                if isinstance(child_summary, dict):
-                    t_info = child_summary.get("timing_ms")
-                    if isinstance(t_info, dict):
-                        done_extra["active_ms"] = t_info.get("active", wall_ms)
-                        done_extra["approval_wait_ms"] = t_info.get("approval_wait", 0)
-                        done_extra["llm_ms"] = t_info.get("llm_total", 0)
-                        done_extra["tool_wall_ms"] = t_info.get("tool_wall", 0)
-                    c_info = child_summary.get("counts")
-                    if isinstance(c_info, dict):
-                        done_extra["counts"] = c_info
-                    if child_summary.get("error_code"):
-                        done_extra["failure_code"] = child_summary["error_code"]
-                if t_status == "timeout":
-                    done_extra["failure_code"] = ReasonCode.SUBAGENT_TIMEOUT.value
-                elif t_status == "failed" and "failure_code" not in done_extra:
-                    done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
-                if worktree_rec is not None:
-                    done_extra["worktree_id"] = worktree_rec.id
-                    done_extra["worktree"] = wt_summary or {
-                        "id": worktree_rec.id,
-                        "branch": worktree_rec.branch,
-                        "state": worktree_rec.state,
-                        "changed_files": len(worktree_rec.changed_files),
-                        "out_of_scope_files": list(worktree_rec.out_of_scope_files),
-                        "merged": worktree_rec.state == "merged",
-                        "conflict": worktree_rec.state == "conflict",
-                        "empty_discarded": worktree_rec.state == "discarded",
-                    }
-                if args.task_id:
-                    done_extra["task_id"] = args.task_id
-                with contextlib.suppress(Exception):
-                    session.record_subagent_result(
+                return (
+                    f"错误：SUBAGENT_SESSION_ERROR：无法创建子会话（{type(exc).__name__}）：{exc}"
+                )
+            if worktree_rec is not None:
+                with contextlib.suppress(WorktreeError):
+                    await asyncio.to_thread(
+                        self._worktree_store.bind_owner,
+                        worktree_rec.id,
                         child_id=child.id,
+                        task_id=args.task_id,
                         label=label,
-                        description=args.description,
-                        status=t_status,
-                        usage=child.usage,
-                        summary=summary_text,
-                        error=t_error,
-                        model=child_model,
-                        extra=done_extra,
                     )
-            usage_dict = {
-                "prompt_tokens": child.usage.prompt_tokens,
-                "completion_tokens": child.usage.completion_tokens,
-                "total_tokens": child.usage.total_tokens,
+            # 显式参数、专家、全局子代理默认或父会话覆盖会写进子会话日志
+            if inherited_model is not None:
+                child.set_model(inherited_model)
+            if spec is not None and spec.tools == "inspect":
+                child.set_permission_state(
+                    PermissionState(
+                        sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
+                    )
+                )
+            if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
+                child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
+            session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
+            started_extra: dict[str, Any] = {
+                "parent_call_id": call.id,
+                "kind": "subagent",
+                "isolation": isolation,
+                "depth": child.depth,
+                "reasoning_effort": child_effort,
+                "write_scopes": list(args.write_scopes or ()),
+                "allowed_mcp": sorted(allowed_mcp) if allowed_mcp is not None else None,
+                "keep_alive": args.keep_alive,
             }
-            return t_status, answer, t_error, usage_dict
+            if worktree_rec is not None:
+                started_extra["worktree_id"] = worktree_rec.id
+                started_extra["worktree"] = {"id": worktree_rec.id, "branch": worktree_rec.branch}
+            if args.task_id:
+                started_extra["task_id"] = args.task_id
+            if spec is not None:
+                started_extra["role"] = spec.name
+                started_extra["injected_skills"] = list(spec.skills)
+            session.record_subagent_started(
+                child_id=child.id,
+                label=label,
+                description=args.description,
+                model=child_model,
+                extra=started_extra,
+            )
+            if self._active_turn is not None:
+                self._active_turn.subagents_spawned += 1
+            progress = session.subagents[child.id]
+            progress["started_mono"] = time.monotonic()
+            if child_effort is not None:
+                progress["reasoning_effort"] = child_effort
+            if args.write_scopes:
+                progress["write_scopes"] = list(args.write_scopes)
+            if worktree_rec is not None:
+                progress["worktree_id"] = worktree_rec.id
 
-        handle = self._subagent_runtime.register(
-            snapshot,
-            run_one_turn,
-            on_close=child_agent.aclose,
-            acquire_slot=self._subagents.try_acquire,
-            release_slot=self._subagents.release,
-            slot_held=True,
-            snapshot_dir=snapshot_dir,
-        )
+            child_max_turns = (
+                min(self._max_turns, self._subagent_max_turns)
+                if self._subagent_max_turns is not None
+                else self._max_turns
+            )
+            requested_timeout = (
+                args.timeout_seconds
+                if args.timeout_seconds is not None
+                else (spec.timeout_seconds if spec is not None else None)
+            )
+            effective_timeout = (
+                min(float(requested_timeout), self._subagents.timeout_seconds)
+                if requested_timeout is not None
+                else self._subagents.timeout_seconds
+            )
+
+            snapshot_dir = (
+                session.path.with_suffix("") / "agents" if session.path is not None else None
+            )
+            snapshot = AgentSnapshot(
+                agent_id=label,
+                child_id=child.id,
+                parent_session_id=session.id,
+                role=spec.name if spec is not None else None,
+                description=args.description,
+                model=child_model,
+                reasoning_effort=child_effort,
+                state="starting",
+                phase="starting",
+                keep_alive=args.keep_alive,
+                worktree_id=worktree_rec.id if worktree_rec is not None else None,
+                worktree_state=worktree_rec.state if worktree_rec is not None else None,
+                task_id=args.task_id,
+                child_session_path=str(child.path) if child.path is not None else None,
+            )
+
+            handle_ref: list[Any] = []
+            last_answer_ref: list[str] = [""]
+            last_error_ref: list[str | None] = [None]
+            last_status_ref: list[str] = ["failed"]
+            last_wt_note_ref: list[str] = [""]
+
+            def child_status(phase: StatusPhase, detail: str) -> None:
+                progress.update(phase=phase, detail=detail)
+                if handle_ref:
+                    h = handle_ref[0]
+                    h.snapshot.phase = phase.value if hasattr(phase, "value") else str(phase)
+                    h.snapshot.detail = detail
+                    if phase is StatusPhase.AWAITING_APPROVAL:
+                        h.snapshot.state = "awaiting_approval"
+                    elif h.snapshot.state == "awaiting_approval":
+                        h.snapshot.state = "running"
+                if phase is StatusPhase.AWAITING_APPROVAL:
+                    self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
+                else:
+                    self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
+
+            def child_text(chunk: str) -> None:
+                base = len(child.messages)
+                current = progress.get("stream")
+                text = current[1] if isinstance(current, tuple) and current[0] == base else ""
+                progress["stream"] = (base, text + chunk)
+
+            child_agent = self._make_child_agent(
+                child,
+                label=label,
+                llm=child_llm,
+                model=child_model,
+                effort=child_effort,
+                registry=child_registry,
+                notes=child_notes,
+                mcp_notes=child_mcp_notes,
+                max_turns=child_max_turns,
+                on_status=child_status,
+                on_text=child_text,
+            )
+
+            def collect_partial_progress() -> tuple[str, int]:
+                last_assistant = ""
+                tool_steps = 0
+                for msg in child.messages:
+                    if msg.get("role") == "assistant":
+                        tcs = msg.get("tool_calls")
+                        if isinstance(tcs, list):
+                            tool_steps += len(tcs)
+                        c = msg.get("content")
+                        if isinstance(c, str) and c.strip():
+                            last_assistant = c.strip()
+                if not last_assistant:
+                    streamed = progress.get("stream")
+                    if (
+                        isinstance(streamed, tuple)
+                        and len(streamed) == 2
+                        and isinstance(streamed[1], str)
+                    ):
+                        last_assistant = streamed[1].strip()
+                return last_assistant, tool_steps
+
+            async def run_one_turn(
+                prompt_text: str,
+            ) -> tuple[Any, str, str | None, dict[str, int]]:
+                sub_started_mono = time.monotonic()
+                answer = ""
+                t_status = "failed"
+                t_error: str | None = None
+                wt_note = ""
+                wt_summary: dict[str, Any] | None = None
+                if worktree_rec is not None and handle_ref and handle_ref[0].snapshot.turns > 1:
+                    with contextlib.suppress(WorktreeError):
+                        await asyncio.to_thread(self._worktree_store.reopen, worktree_rec.id)
+                try:
+                    async with asyncio.timeout(effective_timeout):
+                        answer = await child_agent.run(child, prompt_text, trigger="subagent")
+                    t_status = "completed"
+                except TimeoutError:
+                    t_status = "timeout"
+                    t_error = f"超过 {effective_timeout:g} 秒被取消"
+                except asyncio.CancelledError:
+                    t_status = "cancelled"
+                    t_error = "调用被取消"
+                    raise
+                except Exception as exc:
+                    t_status = "failed"
+                    t_error = f"{type(exc).__name__}：{exc}"
+                finally:
+                    if worktree_rec is not None:
+                        wt_note, wt_summary = await self._close_worktree(
+                            worktree_rec, label, args.description
+                        )
+                        with contextlib.suppress(WorktreeError):
+                            cur = self._worktree_store.resolve(worktree_rec.id)
+                            if handle_ref:
+                                handle_ref[0].snapshot.worktree_state = cur.state
+                            progress["worktree_state"] = cur.state
+                    last_wt_note_ref[0] = wt_note
+                    last_answer_ref[0] = answer
+                    last_error_ref[0] = t_error
+                    last_status_ref[0] = t_status
+                    summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
+                    wall_ms = ms_since(sub_started_mono)
+                    child_summary = child_agent._last_turn_summary
+                    done_extra: dict[str, Any] = {
+                        "parent_call_id": call.id,
+                        "kind": "subagent",
+                        "isolation": isolation,
+                        "reasoning_effort": child_effort,
+                        "wall_ms": wall_ms,
+                    }
+                    if spec is not None:
+                        done_extra["role"] = spec.name
+                    if isinstance(child_summary, dict):
+                        t_info = child_summary.get("timing_ms")
+                        if isinstance(t_info, dict):
+                            done_extra["active_ms"] = t_info.get("active", wall_ms)
+                            done_extra["approval_wait_ms"] = t_info.get("approval_wait", 0)
+                            done_extra["llm_ms"] = t_info.get("llm_total", 0)
+                            done_extra["tool_wall_ms"] = t_info.get("tool_wall", 0)
+                        c_info = child_summary.get("counts")
+                        if isinstance(c_info, dict):
+                            done_extra["counts"] = c_info
+                        if child_summary.get("error_code"):
+                            done_extra["failure_code"] = child_summary["error_code"]
+                    if t_status == "timeout":
+                        done_extra["failure_code"] = ReasonCode.SUBAGENT_TIMEOUT.value
+                        partial_text, partial_steps = collect_partial_progress()
+                        has_wt_changes = bool(
+                            wt_summary and int(wt_summary.get("changed_files", 0) or 0) > 0
+                        )
+                        done_extra["partial_result_preserved"] = bool(
+                            partial_text or partial_steps or has_wt_changes
+                        )
+                        if not summary_text and partial_text:
+                            summary_text = partial_text[:MAX_SUBAGENT_SUMMARY_CHARS]
+                    elif t_status == "failed" and "failure_code" not in done_extra:
+                        done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
+                    if worktree_rec is not None:
+                        done_extra["worktree_id"] = worktree_rec.id
+                        done_extra["worktree"] = wt_summary or {
+                            "id": worktree_rec.id,
+                            "branch": worktree_rec.branch,
+                            "state": worktree_rec.state,
+                            "changed_files": len(worktree_rec.changed_files),
+                            "out_of_scope_files": list(worktree_rec.out_of_scope_files),
+                            "merged": worktree_rec.state == "merged",
+                            "conflict": worktree_rec.state == "conflict",
+                            "empty_discarded": worktree_rec.state == "discarded",
+                        }
+                    if args.task_id:
+                        done_extra["task_id"] = args.task_id
+                    with contextlib.suppress(Exception):
+                        session.record_subagent_result(
+                            child_id=child.id,
+                            label=label,
+                            description=args.description,
+                            status=t_status,
+                            usage=child.usage,
+                            summary=summary_text,
+                            error=t_error,
+                            model=child_model,
+                            extra=done_extra,
+                        )
+                usage_dict = {
+                    "prompt_tokens": child.usage.prompt_tokens,
+                    "completion_tokens": child.usage.completion_tokens,
+                    "total_tokens": child.usage.total_tokens,
+                }
+                return t_status, answer, t_error, usage_dict
+
+            handle = self._subagent_runtime.register(
+                snapshot,
+                run_one_turn,
+                on_close=child_agent.aclose,
+                acquire_slot=self._subagents.try_acquire,
+                release_slot=self._subagents.release,
+                slot_held=True,
+                snapshot_dir=snapshot_dir,
+            )
+            slot_transferred = True
+        finally:
+            if not slot_transferred:
+                self._subagents.release()
         handle_ref.append(handle)
         task = self._subagent_runtime.start_turn(handle, args.instructions(args.prompt))
 
@@ -3524,16 +3912,7 @@ class Agent:
                 meta.reason_code = ReasonCode.SUBAGENT_TIMEOUT
             self._on_notice(f"子代理 {label} 超时：{args.description}")
             partial_note = ""
-            last_assistant = ""
-            tool_steps = 0
-            for msg in child.messages:
-                if msg.get("role") == "assistant":
-                    tcs = msg.get("tool_calls")
-                    if isinstance(tcs, list):
-                        tool_steps += len(tcs)
-                    c = msg.get("content")
-                    if isinstance(c, str) and c.strip():
-                        last_assistant = c.strip()
+            last_assistant, tool_steps = collect_partial_progress()
             if last_assistant or tool_steps:
                 excerpt = (
                     last_assistant[-1200:] if len(last_assistant) > 1200 else last_assistant

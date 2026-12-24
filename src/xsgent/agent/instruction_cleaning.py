@@ -324,13 +324,16 @@ async def clean_source(
     ]
     deltas: list[str] = []
     final: str | None = None
+    finish_reason: str | None = None
     usage: TokenUsage | None = None
     async for event in llm.stream_turn(request):
         if isinstance(event, TextDelta):
             deltas.append(event.text)
         elif isinstance(event, TurnComplete):
             final = event.turn.content
+            finish_reason = getattr(event, "finish_reason", None)
             usage = event.usage
+    setattr(llm, "_last_cleaning_finish_reason", finish_reason)  # noqa: B010
     output = final if final is not None else "".join(deltas)
     keep, kept, index = parse_clean_output(output, sections)
     return render_cleaned(source, sections, keep, kept, index, model=cleaning.model), usage
