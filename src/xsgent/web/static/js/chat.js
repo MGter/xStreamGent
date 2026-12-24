@@ -242,7 +242,8 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
       }, h("img", { src: url, alt: `附图 ${idx + 1}`, loading: "lazy" }))))
     : null;
   if (user && !item.text) body.hidden = true;
-  return h("article." + item.kind, {}, h("header", {}, item.name), images, body, tools);
+  const avatar = user ? (item.name || "我").trim().slice(0, 1).toUpperCase() : "✦";
+  return h("article." + item.kind, { "data-avatar": avatar }, h("header", {}, item.name), images, body, tools);
 }
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
