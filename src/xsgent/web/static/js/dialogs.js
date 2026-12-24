@@ -448,7 +448,8 @@ export async function settingsDialog() {
 
   data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "" };
   const auxModelField = (key, label) => {
-    const input = h("input", { list: "settings-models", value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
+    const input = h("input", { value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
+    input.setAttribute("list", "model-list");
     return h("label.field", {}, h("span", {}, label), input);
   };
   const tabs = {

@@ -387,7 +387,10 @@ function runAction(id) {
     if (dialog?.dataset.action === id) return void dialog.leave();
     if (dialog || opening) return;
     opening = true;
-    Promise.resolve(id === "help" ? helpDialog() : settingsDialog()).then((box) => { if (box) box.dataset.action = id; }).finally(() => { opening = false; });
+    Promise.resolve(id === "help" ? helpDialog() : settingsDialog())
+      .then((box) => { if (box) box.dataset.action = id; })
+      .catch((error) => toast(`打开失败：${error?.message || error}`, "error"))
+      .finally(() => { opening = false; });
     return;
   }
   if (dialog) return;
