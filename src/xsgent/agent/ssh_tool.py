@@ -56,7 +56,12 @@ StrictHostKeyMode = Literal["accept-new", "yes", "no"]
 class SshExecArgs(BaseModel):
     """在远端主机上通过 SSH 执行一条命令（自动复用连接）。"""
 
-    host: str = Field(description="远端目标，例如 'root@192.0.2.20' 或 SSH config 别名")
+    host: str = Field(
+        description=(
+            "远端目标，支持 'root@192.0.2.20'、'user@host:2222'、"
+            "'ssh://user@host:2222'、'user@[ipv6]:2222' 或 SSH config 别名"
+        )
+    )
     command: str = Field(description="要在远端执行的 shell 命令")
     port: int | None = Field(
         default=None, ge=1, le=65535, description="SSH 端口；默认 22 或 config"
@@ -97,16 +102,87 @@ class SshExecArgs(BaseModel):
     )
 
 
-def validate_ssh_host(host: str) -> str:
-    """校验 SSH 目标，防止选项注入或空白字符。"""
-    cleaned = host.strip()
+def _validate_port(port: int) -> int:
+    if isinstance(port, bool) or not (1 <= port <= 65535):
+        raise ToolError(f"SSH 端口不合法：{port!r}（范围应为 1-65535）")
+    return port
+
+
+def parse_ssh_target(raw_host: str, port: int | None = None) -> tuple[str, int | None]:
+    """解析并校验 SSH 目标与端口。
+
+    支持 ``host``、``user@host``、``host:port``、``user@host:port``、
+    ``[ipv6]:port``、``user@[ipv6]:port`` 与 ``ssh://[user@]host[:port][/]``，
+    同时兼容裸 IPv6（如 ``::1``、``user@fe80::1``）。
+    若 ``host`` 内嵌端口与 ``port`` 参数同时存在且不一致，抛出 ``ToolError``。
+    """
+    cleaned = raw_host.strip()
     if not cleaned:
         raise ToolError("host 不能为空")
+    if port is not None:
+        port = _validate_port(port)
+
+    if cleaned.startswith("ssh://"):
+        body = cleaned[len("ssh://") :]
+        if body.endswith("/"):
+            body = body[:-1]
+        if not body or "/" in body or "?" in body or "#" in body:
+            raise ToolError(f"host 格式不合法：{raw_host!r}")
+        cleaned = body
+
     if cleaned.startswith("-"):
-        raise ToolError(f"host 不能以 '-' 开头：{host!r}")
+        raise ToolError(f"host 不能以 '-' 开头：{raw_host!r}")
     if not _HOST_RE.fullmatch(cleaned):
-        raise ToolError(f"host 含非法字符：{host!r}（只允许主机名、IP、user@host 或别名）")
-    return cleaned
+        raise ToolError(
+            f"host 含非法字符：{raw_host!r}"
+            "（只允许主机名、IP、user@host[:port] 或 ssh://user@host[:port]）"
+        )
+
+    user_prefix = ""
+    host_part = cleaned
+    if "@" in cleaned:
+        user, _, host_part = cleaned.rpartition("@")
+        if not user or "@" in user or not host_part or user.startswith("-"):
+            raise ToolError(f"host 格式不合法：{raw_host!r}")
+        user_prefix = f"{user}@"
+
+    if host_part.startswith("-"):
+        raise ToolError(f"host 不能以 '-' 开头：{raw_host!r}")
+
+    parsed_port: int | None = None
+    if host_part.startswith("["):
+        end = host_part.find("]")
+        if end == -1:
+            raise ToolError(f"IPv6 地址缺少 ']'：{raw_host!r}")
+        addr = host_part[1:end]
+        rest = host_part[end + 1 :]
+        if not addr or ":" not in addr:
+            raise ToolError(f"IPv6 地址不合法：{raw_host!r}")
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isascii() or not rest[1:].isdigit():
+                raise ToolError(f"host 端口格式不合法：{raw_host!r}")
+            parsed_port = _validate_port(int(rest[1:]))
+        host_part = addr
+    elif host_part.count(":") == 1:
+        addr, _, port_text = host_part.partition(":")
+        if not addr or not port_text or not port_text.isascii() or not port_text.isdigit():
+            raise ToolError(f"host 端口格式不合法：{raw_host!r}")
+        parsed_port = _validate_port(int(port_text))
+        host_part = addr
+
+    if not host_part:
+        raise ToolError(f"host 不能为空：{raw_host!r}")
+
+    if parsed_port is not None and port is not None and parsed_port != port:
+        raise ToolError(f"host 中的端口（{parsed_port}）与 port 参数（{port}）不一致")
+    effective_port = parsed_port if parsed_port is not None else port
+    return f"{user_prefix}{host_part}", effective_port
+
+
+def validate_ssh_host(host: str) -> str:
+    """校验 SSH 目标（去除内嵌端口/协议前缀），防止选项注入或空白字符。"""
+    normalized, _ = parse_ssh_target(host)
+    return normalized
 
 
 def _ssh_state_dir() -> Path | None:
@@ -135,7 +211,7 @@ def _build_ssh_argv(
     state_dir: Path | None,
 ) -> list[str]:
     """构建非交互、带连接复用与安全隔离的 ssh 参数列表。"""
-    host = validate_ssh_host(args.host)
+    host, port = parse_ssh_target(args.host, args.port)
     policy = context.effective_policy
     argv = [
         ssh_bin,
@@ -152,8 +228,8 @@ def _build_ssh_argv(
         "-o",
         "ServerAliveCountMax=3",
     ]
-    if args.port is not None:
-        argv += ["-p", str(args.port)]
+    if port is not None:
+        argv += ["-p", str(port)]
 
     if args.known_hosts_file is not None:
         resolved = context.resolve_path(args.known_hosts_file)
@@ -203,9 +279,11 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
     if ssh_bin is None:
         raise ToolError("未在 PATH 中找到 ssh 可执行文件")
 
+    host, port = parse_ssh_target(args.host, args.port)
     policy = context.effective_policy
     meta = context.telemetry
-    display_cmd = f"ssh {args.host.strip()} -- {args.command}"
+    port_prefix = f"-p {port} " if port is not None else ""
+    display_cmd = f"ssh {port_prefix}{host} -- {args.command}"
     cmd = meta.ensure_cmd(display_cmd, timeout_seconds=timeout) if meta is not None else None
     if cmd is not None:
         cmd.sandbox_mode = policy.mode.value

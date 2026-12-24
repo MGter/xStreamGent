@@ -29,6 +29,8 @@ def test_stage_compaction(tmp_path: Path) -> None:
     for _ in range(8):
         session.append_message({"role": "assistant", "tool_calls": calls})
         session.append_message({"role": "tool", "tool_call_id": "x", "content": "文" * 13000})
+    # ~104K tokens：在 200K 窗口（下限 96K/160K）非边界不触发；在 1M 窗口（350K/500K）不打断缓存
+    assert not needs_auto_compaction(session, "", 200_000)
     assert not needs_auto_compaction(session, "", 1_000_000)
     session.append_message(
         {
@@ -43,7 +45,29 @@ def test_stage_compaction(tmp_path: Path) -> None:
         }
     )
     session.append_message({"role": "tool", "tool_call_id": "y", "content": "结果"})
-    assert needs_auto_compaction(session, "", 1_000_000)
+    assert needs_auto_compaction(session, "", 200_000)
+    assert not needs_auto_compaction(session, "", 1_000_000)
+
+    # 1M 窗口下超过 35%（350K）但低于 50%（500K）：非边界不触发，阶段边界触发
+    big = Session(id="big", created_at="now", cwd=str(tmp_path))
+    for _ in range(8):
+        big.append_message({"role": "assistant", "tool_calls": calls})
+        big.append_message({"role": "tool", "tool_call_id": "x", "content": "文" * 45000})
+    assert not needs_auto_compaction(big, "", 1_000_000)
+    big.append_message(
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "y",
+                    "type": "function",
+                    "function": {"name": "data_analyze", "arguments": "{}"},
+                }
+            ],
+        }
+    )
+    big.append_message({"role": "tool", "tool_call_id": "y", "content": "结果"})
+    assert needs_auto_compaction(big, "", 1_000_000)
 
 
 async def test_shared_facts_and_filtered_wait(tmp_path: Path) -> None:

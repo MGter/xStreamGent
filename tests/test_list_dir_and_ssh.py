@@ -20,6 +20,7 @@ from xsgent.agent.sandbox_linux import (
 from xsgent.agent.ssh_tool import (
     SshExecArgs,
     _build_ssh_argv,
+    parse_ssh_target,
     validate_ssh_host,
 )
 from xsgent.agent.tools import ToolContext, ToolError, build_default_registry
@@ -122,11 +123,67 @@ async def test_list_dir_activity_classification(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "bad_host",
-    ["", "   ", "-oProxyCommand=id", "root@host;id", "user host", "host\nfoo"],
+    [
+        "",
+        "   ",
+        "-oProxyCommand=id",
+        "root@host;id",
+        "user host",
+        "host\nfoo",
+        "root@-bad:22",
+        "user@host:",
+        "user@host:abc",
+        "user@host:0",
+        "user@host:65536",
+        "user@[::1",
+        "ssh://user@host:22/path",
+        "ssh://-oProxyCommand=id:22",
+    ],
 )
 def test_validate_ssh_host_rejects_unsafe_values(bad_host: str) -> None:
     with pytest.raises(ToolError):
         validate_ssh_host(bad_host)
+
+
+@pytest.mark.parametrize(
+    ("raw_host", "port", "expected"),
+    [
+        ("devbox", None, ("devbox", None)),
+        ("dev@198.51.100.10:2222", None, ("dev@198.51.100.10", 2222)),
+        ("dev@198.51.100.10:2222", 2222, ("dev@198.51.100.10", 2222)),
+        ("198.51.100.10:2222", None, ("198.51.100.10", 2222)),
+        ("ssh://dev@198.51.100.10:2222", None, ("dev@198.51.100.10", 2222)),
+        ("ssh://dev@198.51.100.10:2222/", None, ("dev@198.51.100.10", 2222)),
+        ("fe80::1", None, ("fe80::1", None)),
+        ("root@2001:db8::1", None, ("root@2001:db8::1", None)),
+        ("root@[2001:db8::1]:2222", None, ("root@2001:db8::1", 2222)),
+        ("[::1]", 2200, ("::1", 2200)),
+    ],
+)
+def test_parse_ssh_target_handles_embedded_port_and_ipv6(
+    raw_host: str, port: int | None, expected: tuple[str, int | None]
+) -> None:
+    assert parse_ssh_target(raw_host, port) == expected
+
+
+def test_parse_ssh_target_rejects_conflicting_ports() -> None:
+    with pytest.raises(ToolError, match="不一致"):
+        parse_ssh_target("dev@198.51.100.10:2222", 22)
+
+
+def test_build_ssh_argv_extracts_embedded_port(tmp_path: Path) -> None:
+    state_dir = tmp_path / "ssh_state"
+    state_dir.mkdir()
+    ctx = ToolContext(
+        root=tmp_path,
+        confine=True,
+        policy=SandboxExecutionPolicy(mode=SandboxMode.WORKSPACE_WRITE, workspace_root=tmp_path),
+    )
+    args = SshExecArgs(host="dev@198.51.100.10:2222", command="hostname")
+    argv = _build_ssh_argv(args, ctx, ssh_bin="/usr/bin/ssh", state_dir=state_dir)
+    p_index = argv.index("-p")
+    assert argv[p_index + 1] == "2222"
+    assert argv[-3:] == ["--", "dev@198.51.100.10", "hostname"]
 
 
 def test_build_ssh_argv_workspace_write_enables_control_master(tmp_path: Path) -> None:
@@ -226,3 +283,68 @@ def test_ssh_exec_approval_rule_and_activity() -> None:
     )
     assert activity is StatusActivity.EXECUTING
     assert detail == "root@192.0.2.20: uptime"
+
+
+def test_ssh_exec_approval_rule_distinguishes_port() -> None:
+    assert (
+        approval_rule_for(
+            "ssh_exec",
+            json.dumps({"host": "dev@198.51.100.10", "port": 2222, "command": "uptime"}),
+            SandboxMode.DANGER_FULL_ACCESS,
+        )
+        == "ssh_exec@danger-full-access:dev@198.51.100.10:2222"
+    )
+    assert (
+        approval_rule_for(
+            "ssh_exec",
+            json.dumps({"host": "dev@198.51.100.10:2222", "command": "uptime"}),
+            SandboxMode.DANGER_FULL_ACCESS,
+        )
+        == "ssh_exec@danger-full-access:dev@198.51.100.10:2222"
+    )
+    assert (
+        approval_rule_for(
+            "ssh_exec",
+            json.dumps({"host": "root@[2001:db8::1]:2222", "command": "uptime"}),
+            None,
+        )
+        == "ssh_exec:root@[2001:db8::1]:2222"
+    )
+    assert (
+        approval_rule_for(
+            "ssh_exec",
+            json.dumps({"host": "dev@198.51.100.10:2222", "port": 22, "command": "uptime"}),
+            None,
+        )
+        is None
+    )
+
+
+async def test_ssh_exec_telemetry_preview_includes_port(tmp_path: Path) -> None:
+    from xsgent.agent.telemetry import ToolExecMeta
+
+    sandbox = _PassThroughSandbox()
+    policy = SandboxExecutionPolicy(mode=SandboxMode.WORKSPACE_WRITE, workspace_root=tmp_path)
+    meta = ToolExecMeta()
+    ctx = ToolContext(root=tmp_path, confine=True, provider=sandbox, policy=policy, telemetry=meta)
+    registry = build_default_registry(tmp_path, confine_to_root=True, provider=sandbox)
+    tool = registry.get("ssh_exec")
+    assert tool is not None
+    captured: list[tuple[str, ...]] = []
+
+    async def fake_exec(*argv: Any, **kwargs: Any) -> _FakeProcess:
+        del kwargs
+        captured.append(tuple(str(a) for a in argv))
+        return _FakeProcess(stdout=b"ok\n", stderr=b"", returncode=0)
+
+    with (
+        patch("xsgent.agent.ssh_tool.shutil.which", return_value="/usr/bin/ssh"),
+        patch("xsgent.agent.ssh_tool.asyncio.create_subprocess_exec", side_effect=fake_exec),
+    ):
+        args = SshExecArgs(host="dev@198.51.100.10:2222", command="hostname")
+        out = await tool.handler(args, ctx)
+    assert out == "退出码：0\nok\n"
+    assert meta.cmd is not None
+    assert meta.cmd.command_preview.startswith("ssh -p 2222 dev@198.51.100.10 -- hostname")
+    assert "-p" in captured[0] and "2222" in captured[0]
+    assert captured[0][-3:] == ("--", "dev@198.51.100.10", "hostname")

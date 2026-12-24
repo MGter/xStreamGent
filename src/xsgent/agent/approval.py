@@ -117,14 +117,30 @@ def approval_rule_for(
         prefix = command_prefix(command) if isinstance(command, str) else ""
         return f"run_command{target}:{prefix}" if prefix else None
     if tool_name == "ssh_exec":
+        from xsgent.agent.ssh_tool import parse_ssh_target
+        from xsgent.agent.tools import ToolError
+
         try:
-            host = json.loads(arguments or "{}").get("host", "")
+            parsed = json.loads(arguments or "{}")
+            host = parsed.get("host", "")
+            port = parsed.get("port")
         except (json.JSONDecodeError, AttributeError):
             return None
         if not isinstance(host, str):
             return None
-        cleaned = host.strip()
-        return f"ssh_exec{target}:{cleaned}" if cleaned and not cleaned.startswith("-") else None
+        if port is not None and (isinstance(port, bool) or not isinstance(port, int)):
+            return None
+        try:
+            target_host, target_port = parse_ssh_target(host, port)
+        except ToolError:
+            return None
+        if target_port is None:
+            return f"ssh_exec{target}:{target_host}"
+        user, sep, addr = target_host.rpartition("@")
+        rule_host = (
+            f"{user}{sep}[{addr}]:{target_port}" if ":" in addr else f"{target_host}:{target_port}"
+        )
+        return f"ssh_exec{target}:{rule_host}"
     return f"{tool_name}{target}"
 
 
