@@ -1513,6 +1513,7 @@ class Agent:
         ssh_hosts_in_turn: set[str] = set()  # 本回合串行接触过的 SSH 目标
         ssh_calls_in_turn = 0  # 本回合累计 ssh_exec 调用次数
         parallel_nudge_sent = False  # 轻量并行提醒每回合最多提示一次
+        todo_only_nudge_sent = False  # 单独 todo_write 效率提醒每回合最多提示一次
 
         self._approval.begin_turn()  # 本轮内才允许发起审批
         try:
@@ -1768,12 +1769,28 @@ class Agent:
                             "互不重叠的修改可同轮并发调用 `subagent`（选对应 `role`）；"
                             "≥3 项且存在依赖/共享事实时可调用 `swarm_start`。"
                         )
+                        if len(calls) == 1:
+                            nudge += "（请把 `todo_write` 与实际工具调用同批发出，勿单独占一轮。）"
+                            todo_only_nudge_sent = True
                     elif len(ssh_hosts_in_turn) >= 2 or ssh_calls_in_turn >= 3:
                         nudge = (
                             "\n\n[并行提示] 本回合已多次执行远端 `ssh_exec`：若涉及多台主机或"
                             '多条独立排查假设，请同轮并发派发 `subagent(role="sys-triage")` '
                             "隔离采样并汇总结论。"
                         )
+                todo_only_nudge = ""
+                if (
+                    not nudge
+                    and not todo_only_nudge_sent
+                    and len(calls) == 1
+                    and calls[0].name == "todo_write"
+                    and not results[0].startswith("错误")
+                ):
+                    todo_only_nudge = (
+                        "\n\n[效率提示] 下次创建或更新 `todo_write` 时，请与首批/下一步实际"
+                        "读取、搜索、编辑或验证工具同批发出，避免单独占一轮往返。"
+                    )
+                    todo_only_nudge_sent = True
                 for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
                     if call.name in (
                         "write_file",
@@ -1785,6 +1802,8 @@ class Agent:
                     if nudge and idx == len(results) - 1:
                         content += nudge
                         parallel_nudge_sent = True
+                    elif todo_only_nudge and idx == len(results) - 1:
+                        content += todo_only_nudge
                     # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
                     session.append_message(
                         {"role": "tool", "tool_call_id": call.id, "content": content}

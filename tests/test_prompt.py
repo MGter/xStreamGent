@@ -89,3 +89,5 @@ def test_prompt_orders_stable_sections_before_volatile_ones() -> None:
     positions = [prompt.index(marker) for marker in order]
     assert positions == sorted(positions)
     assert "edit_file" in prompt and "grep" in prompt and "todo_write" in prompt
+    assert "standalone turn" in prompt
+    assert "Batch independent read-only lookups" in prompt

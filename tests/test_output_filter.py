@@ -548,6 +548,14 @@ def test_real_test_runners_still_match_test_pack(command: str) -> None:
         "grep -rn 'effort' src/xsgent | head -20",
         "ls -la src/xsgent",
         "cat README.md 2>&1 | wc -l",
+        "ls -la src/xsgent 2>/dev/null | head -20",
+        "find src -name '*.py' 2> /dev/null | sort",
+        "nm -C foo.out &>/dev/null",
+        "strings -n 5 app.bin | grep -i audio | head -20",
+        "readelf -sW app.out | awk '$4==\"FUNC\"{print $8}'",
+        "objdump -d app.out | head -40",
+        "iconv -f gbk -t utf-8 README.txt | head -50",
+        "sha256sum app.bin",
         "rg 'ModelPool' src/xsgent/",
     ],
 )
@@ -560,6 +568,8 @@ def test_is_read_only_shell_command_accepts_safe_inspect_commands(command: str) 
     "command",
     [
         "echo hi > out.txt",
+        "echo hi >/dev/nullfoo",
+        "iconv -f gbk -t utf-8 -o out.txt in.txt",
         "cat a.txt >> b.txt",
         "sed -i 's/a/b/g' src/a.py",
         "find . -name '*.tmp' -delete",

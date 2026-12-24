@@ -46,7 +46,9 @@ SUBAGENT_SYSTEM_NOTE = """
   calls in one reply, or call `swarm_start` for sustained coordination.
 - Default to planning and parallel delegation when triggered:
   * 3+ steps, 2+ modules/hosts/logs, or mixed investigate/edit/verify: write waves in
-    `todo_write` first (Wave 1 read-only evidence → Wave 2 edits/verification).
+    `todo_write` alongside your first wave of read-only tool/subagent calls in the same
+    reply (Wave 1 read-only evidence → Wave 2 edits/verification); avoid standalone
+    `todo_write`-only turns.
   * 2+ independent hosts, log sources, hypotheses or code areas: dispatch multiple
     `subagent` calls together in ONE reply instead of probing serially in this context.
   * Specialist work (Linux/SSH/network/kernel, C++/ELF/gdb, FFmpeg/PCAP/TS, read-only

@@ -15,7 +15,8 @@ MAX_WORKERS = 8
 STRATEGY_GUIDE = (
     "并行优先决策：单文件小改或单步确认直接执行；"
     "涉及 ≥2 个独立模块/主机/日志源/根因假设，或“调查 + 修改 + 验证”可解耦时，"
-    "先用 `todo_write` 拆出波次，并在同一回复并发派发 `subagent`（并行写入必设互不重叠的 "
+    "在同一回复里用 `todo_write` 拆出波次并并发派发首批 `subagent` 或只读工具"
+    "（不要单独占一轮只调 `todo_write`；并行写入必设互不重叠的 "
     "`write_scopes` 与 `isolation=\"worktree\"`，无法隔离则串行）。"
     "含 ≥3 个有依赖（`blocked_by`）子任务、需多专家共享去重事实板（`board_post`）、"
     "或需 `verifier` 独立验收退回时，调用 `swarm_start` 切到任务板。"

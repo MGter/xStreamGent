@@ -301,6 +301,17 @@ _INSPECT_COMMANDS = frozenset(
         "tree",
         "stat",
         "file",
+        "strings",
+        "nm",
+        "readelf",
+        "objdump",
+        "sha256sum",
+        "md5sum",
+        "iconv",
+        "tr",
+        "readlink",
+        "dirname",
+        "basename",
         "jq",
         "yq",
         "diff",
@@ -558,8 +569,25 @@ def _is_inspect_command(command: str | None) -> bool:
     return saw_inspect
 
 
+def _is_dev_null_redirect(command: str, gt_index: int) -> int | None:
+    """若 ``gt_index`` 处的 ``>`` / ``>>`` 重定向目标是 ``/dev/null``，返回跳过后的下标。"""
+    length = len(command)
+    pos = gt_index + 1
+    if pos < length and command[pos] == ">":
+        pos += 1
+    while pos < length and command[pos] in (" ", "\t"):
+        pos += 1
+    target = "/dev/null"
+    if not command.startswith(target, pos):
+        return None
+    end = pos + len(target)
+    if end == length or command[end] in (" ", "\t", "\n", ";", "&", "|", ")"):
+        return end
+    return None
+
+
 def _has_unsafe_shell_redirect(command: str) -> bool:
-    """检查引号外是否含文件写入重定向（> / >>），放行常见的 2>&1 / >&2 合并流。"""
+    """检查引号外是否含文件写入重定向（> / >>），放行标准流合并与 /dev/null 丢弃。"""
     quote: str | None = None
     escaped = False
     index = 0
@@ -586,10 +614,14 @@ def _has_unsafe_shell_redirect(command: str) -> bool:
             index += 1
             continue
         if ch == ">":
-            # 仅放行 2>&1 / 1>&2 这类标准流合并，其余重定向均视为可能写文件
+            # 放行 2>&1 / 1>&2 流合并，以及指向 /dev/null 的丢弃重定向
             tail = command[index : index + 3]
             if tail in (">&1", ">&2"):
                 index += 3
+                continue
+            devnull_end = _is_dev_null_redirect(command, index)
+            if devnull_end is not None:
+                index = devnull_end
                 continue
             return True
         if ch == "`" or (ch == "$" and index + 1 < length and command[index + 1] == "("):
@@ -613,6 +645,11 @@ def is_read_only_shell_command(command: str | None) -> bool:
             continue
         if exe == "sed" and any(
             a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=")
+            for a in args
+        ):
+            return False
+        if exe == "iconv" and any(
+            a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=")
             for a in args
         ):
             return False

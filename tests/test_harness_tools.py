@@ -348,4 +348,70 @@ async def test_agent_todo_write_updates_session(tmp_path: Path) -> None:
     assert await agent.run(session, "开始") == "好了"
     assert [(t.content, t.status) for t in session.todos] == [("做一件事", "in_progress")]
     assert llm.requests[1][-1]["content"].startswith("任务清单（0/1 已完成）")
+    assert "[效率提示]" in llm.requests[1][-1]["content"]
     assert llm.requests[2][-1]["content"].startswith("错误：todo_write 的参数不合法")
+
+
+async def test_todo_write_only_nudge_fires_once_and_skips_batched_calls(tmp_path: Path) -> None:
+    """单独调用 todo_write 每回合仅提醒一次；与实际工具同批发出时不提醒。"""
+    from typing import cast
+
+    from xsgent.agent.approval import ApprovalService
+    from xsgent.agent.loop import Agent
+    from xsgent.agent.session import Session
+    from xsgent.llm import LLM, AssistantTurn, ToolCall, TurnComplete
+
+    class Scripted:
+        def __init__(self, turns: list[AssistantTurn]) -> None:
+            self.turns = turns
+            self.requests: list[Any] = []
+
+        async def stream_turn(self, messages: Any, tools: Any = None) -> Any:
+            self.requests.append(list(messages))
+            yield TurnComplete(self.turns.pop(0), usage=None)
+
+    todo_1 = ToolCall(
+        id="t1",
+        name="todo_write",
+        arguments=json.dumps({"todos": [{"content": "看目录", "status": "in_progress"}]}),
+    )
+    todo_2 = ToolCall(
+        id="t2",
+        name="todo_write",
+        arguments=json.dumps({"todos": [{"content": "看目录", "status": "completed"}]}),
+    )
+    ls = ToolCall(id="l1", name="list_dir", arguments="{}")
+
+    # 1) 连续两次单独 todo_write，只提醒第一次
+    llm_solo = Scripted(
+        [
+            AssistantTurn(content="", tool_calls=[todo_1]),
+            AssistantTurn(content="", tool_calls=[todo_2]),
+            AssistantTurn(content="完成", tool_calls=[]),
+        ]
+    )
+    s1 = Session(id="s1", created_at="2026-12-24T00:00:00+08:00", cwd=str(tmp_path))
+    agent1 = Agent(
+        llm=cast(LLM, llm_solo),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(s1, []),
+    )
+    assert await agent1.run(s1, "开始") == "完成"
+    assert "[效率提示]" in llm_solo.requests[1][-1]["content"]
+    assert "[效率提示]" not in llm_solo.requests[2][-1]["content"]
+
+    # 2) 与 list_dir 同批发出，不触发效率提示
+    llm_batch = Scripted(
+        [
+            AssistantTurn(content="", tool_calls=[todo_1, ls]),
+            AssistantTurn(content="完成", tool_calls=[]),
+        ]
+    )
+    s2 = Session(id="s2", created_at="2026-12-24T00:00:00+08:00", cwd=str(tmp_path))
+    agent2 = Agent(
+        llm=cast(LLM, llm_batch),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(s2, []),
+    )
+    assert await agent2.run(s2, "开始") == "完成"
+    assert all("[效率提示]" not in str(m.get("content", "")) for m in llm_batch.requests[1])
