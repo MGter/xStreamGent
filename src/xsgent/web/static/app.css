@@ -103,38 +103,40 @@ p { text-wrap: pretty; }
 .side-section-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px 2px; font-size: 11.5px; font-weight: 600; color: var(--dim); letter-spacing: .02em; flex: none; }
 .side-section-head .icon-button { width: 22px; min-height: 22px; }
 .side-section-head .icon svg { width: 13.5px; height: 13.5px; }
-/* 左侧栏定时任务框（位于 Projects 上方） */
-.side-schedule { margin: 2px 8px 6px; padding: 4px 4px 5px; background: var(--surface); border: 1px solid var(--line-soft); border-radius: 9px; flex: none; }
-.sched-head { display: flex; align-items: center; gap: 2px; }
-.sched-head-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 4px; background: none; border: none; border-radius: 6px; color: var(--dim); font-size: 11.5px; font-weight: 600; justify-content: flex-start; }
-.sched-head-btn:hover { background: var(--boost); color: var(--fg); }
-.sched-head-btn .icon svg { width: 13px; height: 13px; }
+/* 左侧栏定时任务区（位于 Projects 上方，与下方分组样式统一） */
+.side-schedule { padding: 4px 0 2px; flex: none; }
+.sched-head { display: flex; align-items: center; gap: 2px; padding: 0 12px 0 8px; }
+.sched-head-btn { flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px; min-height: 24px; padding: 0 4px; background: none; border: none; border-radius: 6px; color: var(--dim); font-size: 11.5px; font-weight: 600; letter-spacing: .02em; justify-content: flex-start; }
+.sched-head-btn:hover { background: var(--surface); color: var(--fg); }
+.sched-head-btn .icon svg { width: 13.5px; height: 13.5px; }
 .sched-chevron { display: inline-flex; transition: transform .15s; }
 .side-schedule.collapsed .sched-chevron { transform: rotate(-90deg); }
-.sched-count { margin-left: auto; font: 10.5px var(--mono); color: var(--dim); background: var(--inset); border-radius: 999px; padding: 1px 6px; }
+.sched-count { margin-left: auto; font-size: 11px; font-weight: 500; opacity: .75; font-variant-numeric: tabular-nums; color: var(--dim); }
 .sched-count:empty { display: none; }
 .sched-add { width: 22px; min-height: 22px; }
-.sched-add .icon svg { width: 13px; height: 13px; }
-.sched-list { display: flex; flex-direction: column; gap: 2px; margin-top: 3px; max-height: 180px; overflow-y: auto; }
-.sched-empty { width: 100%; justify-content: center; min-height: 28px; padding: 4px 8px; background: none; border: 1px dashed var(--line-soft); border-radius: 6px; font-size: 11.5px; color: var(--dim); }
-.sched-empty:hover { background: var(--boost); color: var(--fg); border-color: var(--line); }
-.sched-row { display: flex; align-items: center; gap: 2px; border-radius: 6px; padding-right: 2px; }
-.sched-row:hover { background: var(--boost); }
+.sched-add .icon svg { width: 13.5px; height: 13.5px; }
+.sched-list { display: flex; flex-direction: column; gap: 1px; margin-top: 2px; padding: 0 6px; max-height: 180px; overflow-y: auto; }
+.sched-empty { width: 100%; justify-content: flex-start; min-height: 28px; padding: 4px 8px; background: none; border: none; border-radius: 7px; font-size: 12px; color: var(--dim); }
+.sched-empty:hover { background: var(--surface); color: var(--fg); }
+.sched-row { display: flex; align-items: center; gap: 2px; border-radius: 7px; padding-right: 2px; }
+.sched-row:hover { background: var(--surface); }
 .sched-row.disabled { opacity: .62; }
-.sched-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 4px 6px; background: none; border: none; justify-content: flex-start; text-align: left; }
-.sched-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dim); }
+.sched-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 8px; min-height: 30px; background: none; border: none; justify-content: flex-start; text-align: left; }
+.sched-main:active { transform: none; }
+.sched-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--dim); }
 .sched-dot.ok { background: var(--green); }
 .sched-dot.failed { background: var(--red); }
 .sched-dot.paused { background: var(--line); }
 .sched-dot.running { background: var(--primary); animation: pulse 1.2s ease-in-out infinite; }
-.sched-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
-.sched-name { font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sched-meta { font-size: 10.5px; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sched-actions { display: flex; align-items: center; gap: 2px; flex: none; }
-.sched-run { width: 20px; min-height: 20px; }
-.sched-run .icon svg { width: 11px; height: 11px; }
-.sched-pill { min-height: 18px; padding: 0 5px; font-size: 10.5px; border-radius: 999px; border: 1px solid var(--line-soft); background: var(--inset); color: var(--dim); }
-.sched-pill:hover { border-color: var(--primary); color: var(--fg); }
+.sched-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.sched-name { font-size: 13px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-meta { font-size: 11px; color: var(--dim); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sched-actions { display: flex; align-items: center; gap: 0; flex-shrink: 0; opacity: 0; transition: opacity .1s; }
+.sched-row:hover .sched-actions, .sched-row:focus-within .sched-actions { opacity: .85; }
+.sched-actions:hover { opacity: 1 !important; }
+.sched-actions .icon-button { width: 22px; min-height: 22px; }
+.sched-actions .icon svg { width: 13.5px; height: 13.5px; }
+@media (hover: none) { .sched-actions { opacity: 1; } }
 .sched-form { display: flex; flex-direction: column; gap: 10px; min-width: min(480px, 82vw); }
 .sched-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .sched-form label.check { flex-direction: row; align-items: center; gap: 6px; }

@@ -124,14 +124,11 @@ function drawSchedules() {
       : !row.enabled ? "已停用"
       : row.lastStatus === "failed" ? `上次失败：${row.lastError || ""}`
       : row.lastStatus === "ok" ? "上次成功" : "等待触发";
-    const toggleBtn = h("button.sched-pill", {
-      type: "button",
-      title: row.enabled ? "点击停用" : "点击启用",
-      onclick: (event) => {
-        event.stopPropagation();
-        attempt(api.call("schedules.toggle", { id: row.id, enabled: !row.enabled }));
-      },
-    }, row.enabled ? "开" : "关");
+    const toggleBtn = iconButton("power", row.enabled ? "点击停用" : "点击启用", (event) => {
+      event.stopPropagation();
+      attempt(api.call("schedules.toggle", { id: row.id, enabled: !row.enabled }));
+    }, "sched-toggle");
+    toggleBtn.setAttribute("aria-pressed", String(Boolean(row.enabled)));
     const runBtn = iconButton("play", "立即执行一次", (event) => {
       event.stopPropagation();
       attempt(api.call("schedules.run", { id: row.id }));
