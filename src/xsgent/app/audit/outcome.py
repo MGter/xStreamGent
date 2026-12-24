@@ -531,7 +531,8 @@ def _evaluate_task_dimensions(
         or exec_status in ("failed", "timeout", "cancelled")
     )
     first_time_resolved = (
-        delivery == "delivered"
+        evaluable
+        and delivery == "delivered"
         and len(task_turns) <= 1
         and fix_cycles == 0
         and first_pass_ok is not False
@@ -583,7 +584,9 @@ def _summarize_task_collection(
         if t["delivery_status"] == "delivered" and t["verification_status"] == "verified_pass"
     )
     evaluable = sum(1 for t in tasks if t.get("evaluable"))
-    first_time_ok = sum(1 for t in tasks if t.get("first_time_resolved"))
+    first_time_ok = sum(
+        1 for t in tasks if t.get("evaluable") and t.get("first_time_resolved")
+    )
     ev_cov = round(evaluable / total, 4) if total else None
     ftr_val = round(first_time_ok / evaluable, 4) if evaluable else None
     ftr_conf = (

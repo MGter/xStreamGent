@@ -46,7 +46,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from xsgent.agent.sandbox_linux import select_sandbox_provider
-from xsgent.agent.session import SessionError, SessionStore
+from xsgent.agent.session import SESSION_ID_PATTERN, SessionError, SessionStore
 from xsgent.app import downloads
 from xsgent.config import Settings, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
@@ -321,13 +321,49 @@ def create_app(hub: Hub, token: str) -> Starlette:
         _log.info("上传文件 %s", target)
         return JSONResponse({"name": name})
 
+    _ALLOWED_REVIEW_VERDICTS = frozenset(
+        {"approved", "flagged", "actionable", "resolved", "reopened"}
+    )
+
+    def _resolve_audit_session_id(raw_sid: str) -> str:
+        sid = raw_sid.strip()
+        if not sid:
+            raise HubError("缺少 session_id")
+        if sid in hub.views:
+            return hub.views[sid].session.id
+        if not SESSION_ID_PATTERN.fullmatch(sid):
+            raise HubError(f"非法的会话 ID：{sid}")
+        path = hub.store.path_for(sid)
+        if not path.is_file():
+            raise FileNotFoundError(f"找不到会话：{sid}")
+        return sid
+
+    async def _read_json_body(request: Request) -> dict[str, Any]:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 128 * 1024:
+                raise HubError("请求体过大")
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HubError("JSON 格式不合法") from exc
+        if not isinstance(parsed, dict):
+            raise HubError("JSON 请求体必须是对象")
+        return parsed
+
     async def audit_data(request: Request) -> Response:
-        """返回脱敏后的会话审计 JSON（供 Web 端图表抽屉使用）。"""
+        """返回脱敏后的会话审计 JSON（支持任意历史会话，附带统一 view_model）。"""
         if not auth.allowed(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
-            view = view_for(request)
-            from xsgent.app.audit import prepare_export_audit
+            raw_sid = (
+                request.query_params.get("session_id")
+                or request.query_params.get("session")
+                or ""
+            ).strip()
+            sid = _resolve_audit_session_id(raw_sid) if raw_sid else view_for(request).session.id
+            from xsgent.app.audit import build_audit_view_model, prepare_export_audit
 
             profile = request.query_params.get("redact", "standard")
             if profile not in ("standard", "strict"):
@@ -335,19 +371,23 @@ def create_app(hub: Hub, token: str) -> Starlette:
             audit_doc, _ = await asyncio.to_thread(
                 prepare_export_audit,
                 hub.store,
-                view.session.id,
+                sid,
                 profile=profile,  # type: ignore[arg-type]
             )
+            audit_doc["view_model"] = build_audit_view_model(audit_doc)
             return JSONResponse(audit_doc)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def audit_multi_data(request: Request) -> Response:
-        """返回脱敏后的跨会话统计与 RSI 趋势 JSON（供 Web 端审计面板使用）。"""
+        """返回脱敏后的跨会话统计与 RSI 趋势 JSON（附带 session_id 与统一 view_model）。"""
         if not auth.allowed(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
             from xsgent.app.audit import (
+                build_multi_audit_view_model,
                 build_multi_session_audit,
                 parse_since_days,
                 redact_audit_payload,
@@ -372,10 +412,93 @@ def create_app(hub: Hub, token: str) -> Starlette:
                     raw,
                     profile=profile,  # type: ignore[arg-type]
                 )
+                rows = cleaned.get("sessions")
+                if isinstance(rows, list):
+                    cleaned["sessions"] = [
+                        {**r, "session_id": r.get("session_id") or r.get("id")}
+                        if isinstance(r, dict)
+                        else r
+                        for r in rows
+                    ]
+                cleaned["view_model"] = build_multi_audit_view_model(cleaned)
                 return cleaned
 
             multi = await asyncio.to_thread(_build)
             return JSONResponse(multi)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_review_route(request: Request) -> Response:
+        """记录人工审计结论（独立写入 audit-review.json）。"""
+        if not auth.allowed(request) or not _same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await _read_json_body(request)
+            sid = _resolve_audit_session_id(str(payload.get("session_id") or ""))
+            verdict = str(payload.get("verdict") or "").strip().lower()
+            if verdict not in _ALLOWED_REVIEW_VERDICTS:
+                allowed = ", ".join(sorted(_ALLOWED_REVIEW_VERDICTS))
+                raise HubError(f"非法的 verdict：{verdict or '（空）'}（可选：{allowed}）")
+            note = str(payload.get("note") or "")
+            raw_tags = payload.get("tags")
+            tags = (
+                [str(t).strip() for t in raw_tags if str(t).strip()]
+                if isinstance(raw_tags, list)
+                else []
+            )
+            linked_commit = str(payload.get("linked_commit") or "").strip() or None
+            linked_eval_task = str(payload.get("linked_eval_task") or "").strip() or None
+
+            from xsgent.app.audit import append_review_entry
+
+            review_doc = await asyncio.to_thread(
+                append_review_entry,
+                hub.store,
+                sid,
+                verdict=verdict,
+                reviewer="human",
+                note=note,
+                tags=tags,
+                linked_commit=linked_commit,
+                linked_eval_task=linked_eval_task,
+            )
+            return JSONResponse({"session_id": sid, "review": review_doc})
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_to_eval_route(request: Request) -> Response:
+        """将指定会话（或回合）脱敏转为回归评测任务骨架（支持 dry_run 预审）。"""
+        if not auth.allowed(request) or not _same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await _read_json_body(request)
+            sid = _resolve_audit_session_id(str(payload.get("session_id") or ""))
+            name = str(payload.get("name") or "").strip() or f"audit-{sid[:12]}"
+            turn_id = str(payload.get("turn_id") or "").strip() or None
+            dry_run = bool(payload.get("dry_run", False))
+            check_command = str(payload.get("check_command") or "").strip() or None
+            candidate_root = hub.root / "evals" / "tasks"
+            out_root = candidate_root if candidate_root.is_dir() else None
+
+            from xsgent.app.audit import generate_eval_skeleton
+
+            result = await asyncio.to_thread(
+                generate_eval_skeleton,
+                hub.store,
+                sid,
+                name=name,
+                turn_id=turn_id,
+                out_root=out_root,
+                dry_run=dry_run,
+                check_command=check_command,
+            )
+            return JSONResponse(
+                {"session_id": sid, "name": name, "dry_run": dry_run, **result}
+            )
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -451,11 +574,16 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     async def audit_export_route(request: Request) -> Response:
-        """导出并下载会话审计包（json / html / md / bundle）。"""
+        """导出并下载会话审计包（json / html / md / bundle，支持任意历史会话）。"""
         if not auth.allowed(request):
             return PlainTextResponse("未登录", status_code=401)
         try:
-            view = view_for(request)
+            raw_sid = (
+                request.query_params.get("session_id")
+                or request.query_params.get("session")
+                or ""
+            ).strip()
+            sid = _resolve_audit_session_id(raw_sid) if raw_sid else view_for(request).session.id
             from xsgent.app.audit import default_audit_filename, export_session_audit
 
             fmt = request.query_params.get("format", "html")
@@ -464,13 +592,13 @@ def create_app(hub: Hub, token: str) -> Starlette:
             profile = request.query_params.get("redact", "standard")
             if profile not in ("standard", "strict"):
                 profile = "standard"
-            filename = default_audit_filename(view.session.id, fmt)  # type: ignore[arg-type]
+            filename = default_audit_filename(sid, fmt)  # type: ignore[arg-type]
             with tempfile.TemporaryDirectory(prefix="xsgent-audit-") as tmp:
                 out_file = Path(tmp) / filename
                 await asyncio.to_thread(
                     export_session_audit,
                     hub.store,
-                    view.session.id,
+                    sid,
                     fmt=fmt,  # type: ignore[arg-type]
                     out_path=out_file,
                     profile=profile,  # type: ignore[arg-type]
@@ -484,6 +612,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
             }[fmt]
             disposition = f"attachment; filename*=utf-8''{quote(filename, safe='')}"
             return Response(data, media_type=media, headers={"content-disposition": disposition})
+        except FileNotFoundError as exc:
+            return PlainTextResponse(str(exc), status_code=404)
         except _USER_ERRORS as exc:
             return PlainTextResponse(str(exc), status_code=400)
 
@@ -621,6 +751,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),
             Route("/api/audit/compare", audit_compare_data),
+            Route("/api/audit/review", audit_review_route, methods=["POST"]),
+            Route("/api/audit/to-eval", audit_to_eval_route, methods=["POST"]),
             Route("/api/audit/export", audit_export_route),
             WebSocketRoute("/ws", control),
             WebSocketRoute("/ws/terminal", terminal),

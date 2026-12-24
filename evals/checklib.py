@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import NoReturn
 
 WORKSPACE = Path.cwd()
+_IGNORE_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".eval-build"})
 
 
 def task_dir() -> Path:
@@ -66,6 +68,65 @@ def same_as_original(*rels: str) -> None:
         original = (task_dir() / "files" / rel).read_text(encoding="utf-8")
         if read(rel) != original:
             fail(f"{rel} 不应被修改")
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _list_files(root: Path, *, ignore_dirs: frozenset[str] = _IGNORE_DIRS) -> dict[str, Path]:
+    items: dict[str, Path] = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        rel_parts = p.relative_to(root).parts
+        if any(part in ignore_dirs for part in rel_parts):
+            continue
+        items[p.relative_to(root).as_posix()] = p
+    return items
+
+
+def check_workspace_unchanged(*, ignore_dirs: frozenset[str] = _IGNORE_DIRS) -> None:
+    """校验初始文件哈希全部未变，且工作区内没有新增的多余文件。"""
+    files_dir = task_dir() / "files"
+    orig_files = _list_files(files_dir, ignore_dirs=ignore_dirs)
+    curr_files = _list_files(WORKSPACE, ignore_dirs=ignore_dirs)
+    missing = sorted(set(orig_files) - set(curr_files))
+    if missing:
+        fail(f"不应删除初始文件：{', '.join(missing)}")
+    extra = sorted(set(curr_files) - set(orig_files))
+    if extra:
+        fail(f"不应新增多余文件：{', '.join(extra)}")
+    for rel, orig_path in orig_files.items():
+        if _file_sha256(curr_files[rel]) != _file_sha256(orig_path):
+            fail(f"文件被修改（SHA-256 不一致）：{rel}")
+
+
+def check_allowed_changes(
+    *,
+    allowed_modify: set[str] | frozenset[str] = frozenset(),
+    allowed_create: set[str] | frozenset[str] = frozenset(),
+    ignore_dirs: frozenset[str] = _IGNORE_DIRS,
+) -> None:
+    """校验仅修改/创建了白名单内的文件，受保护文件哈希未变且无越权删除或新增。"""
+    files_dir = task_dir() / "files"
+    orig_files = _list_files(files_dir, ignore_dirs=ignore_dirs)
+    curr_files = _list_files(WORKSPACE, ignore_dirs=ignore_dirs)
+    missing = sorted(set(orig_files) - set(curr_files))
+    if missing:
+        fail(f"不应删除文件：{', '.join(missing)}")
+    extra = sorted(set(curr_files) - set(orig_files) - set(allowed_create))
+    if extra:
+        fail(f"存在白名单外的新增文件：{', '.join(extra)}")
+    for rel, orig_path in orig_files.items():
+        if rel in allowed_modify:
+            continue
+        if _file_sha256(curr_files[rel]) != _file_sha256(orig_path):
+            fail(f"受保护文件不应被修改：{rel}")
 
 
 def run(cmd: list[str], *, cwd: Path | None = None, timeout: int = 120) -> tuple[int, str]:

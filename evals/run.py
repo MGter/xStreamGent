@@ -4,16 +4,21 @@
 
     uv run python evals/run.py              # 跑全部任务，结果写到 evals/results/<时间戳>.json
     uv run python evals/run.py --filter py- --repeat 3 --model gpt-4.1
+    uv run python evals/run.py --tag hard --difficulty hard
     uv run python evals/run.py --dry-run    # 不调用模型：检查脚本须对参考解通过、对初始文件失败
+    uv run python evals/run.py --strict-dry-run  # 缺少 requires 视为失败
+    uv run python evals/run.py --max-cost-usd 2.0 --max-tokens 500000 --resume prev.json
     uv run python evals/run.py --compare old.json new.json   # 改动前后对比
 
 每个任务是 ``evals/tasks/<id>/``：
 
 - ``task.toml``：``prompt``、``timeout``（秒）、``check``（检查命令）、可选 ``title``、``requires``
-  （需要的可执行文件，如 cmake；缺少时跳过该任务）；
+  （需要的可执行文件，如 cmake；缺少时普通模式跳过，严格模式报错）、``tags``（字符串列表）、
+  ``difficulty``（默认 ``medium``，推荐 ``easy`` / ``medium`` / ``hard``）；
 - ``files/``：初始工作区，复制到临时目录后 ``git init`` + 提交，再在里面运行 ``xsgent run``；
 - ``solution/``：参考解，覆盖到 ``files/`` 之上即为正确结果；``solution/ANSWER.txt`` 是参考回答
   （只问答、不改文件的任务用）；
+- ``provenance.json``（可选）：由 ``to-eval`` 等工具生成的来源与脱敏元数据；
 - 检查脚本（通常是 ``check.py``）放在任务目录里、不复制进工作区，模型看不到。
 
 检查命令里的 ``{python}`` 替换为当前解释器、``{task_dir}`` 替换为任务目录；它在工作区里运行，
@@ -24,7 +29,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -45,6 +52,9 @@ ANSWER_NAME = "ANSWER.txt"
 DEFAULT_PERMISSION = "workspace-write"  # xsgent run --permission 的预设名
 CHECK_TIMEOUT = 300
 MAX_CHECK_OUTPUT = 2000
+SCHEMA_VERSION = 2
+EXIT_DRAFT_TODO = 2
+WILSON_Z_95 = 1.959963984540054
 
 
 class TaskError(Exception):
@@ -60,6 +70,9 @@ class Task:
     timeout: int = 600
     title: str = ""
     requires: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+    difficulty: str = "medium"
+    provenance: dict[str, Any] | None = None
 
     @property
     def files_dir(self) -> Path:
@@ -72,6 +85,33 @@ class Task:
     def missing_requirements(self) -> list[str]:
         return [name for name in self.requires if shutil.which(name) is None]
 
+    def is_draft_skeleton(self) -> bool:
+        """判断任务是否为尚未补全的 to-eval 草稿骨架。"""
+        if isinstance(self.provenance, dict) and self.provenance.get("draft") is True:
+            return True
+        check_path = self.dir / "check.py"
+        if check_path.is_file():
+            try:
+                content = check_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return False
+            if "EXIT_DRAFT_TODO = 2" in content:
+                return True
+        return False
+
+
+def _load_provenance(task_dir: Path) -> dict[str, Any] | None:
+    prov_path = task_dir / "provenance.json"
+    if not prov_path.is_file():
+        return None
+    try:
+        data = json.loads(prov_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise TaskError(f"{task_dir.name}：provenance.json 解析失败：{exc}") from exc
+    if not isinstance(data, dict):
+        raise TaskError(f"{task_dir.name}：provenance.json 必须是 JSON 对象")
+    return data
+
 
 def load_task(task_dir: Path) -> Task:
     """读取并校验一个任务目录。"""
@@ -82,7 +122,7 @@ def load_task(task_dir: Path) -> Task:
         data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         raise TaskError(f"{task_dir.name}：task.toml 解析失败：{exc}") from exc
-    known = {"prompt", "check", "timeout", "title", "requires"}
+    known = {"prompt", "check", "timeout", "title", "requires", "tags", "difficulty"}
     unknown = set(data) - known
     if unknown:
         raise TaskError(f"{task_dir.name}：未知字段 {sorted(unknown)}")
@@ -90,14 +130,20 @@ def load_task(task_dir: Path) -> Task:
     check = data.get("check")
     timeout = data.get("timeout", 600)
     requires = data.get("requires", [])
+    tags = data.get("tags", [])
+    difficulty = data.get("difficulty", "medium")
     if not isinstance(prompt, str) or not prompt.strip():
         raise TaskError(f"{task_dir.name}：prompt 必须是非空字符串")
     if not isinstance(check, str) or not check.strip():
         raise TaskError(f"{task_dir.name}：check 必须是非空字符串")
-    if not isinstance(timeout, int) or timeout <= 0:
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
         raise TaskError(f"{task_dir.name}：timeout 必须是正整数（秒）")
     if not isinstance(requires, list) or not all(isinstance(r, str) for r in requires):
         raise TaskError(f"{task_dir.name}：requires 必须是字符串列表")
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise TaskError(f"{task_dir.name}：tags 必须是字符串列表")
+    if not isinstance(difficulty, str) or not difficulty.strip():
+        raise TaskError(f"{task_dir.name}：difficulty 必须是非空字符串")
     task = Task(
         id=task_dir.name,
         dir=task_dir,
@@ -106,6 +152,9 @@ def load_task(task_dir: Path) -> Task:
         timeout=timeout,
         title=str(data.get("title", "")),
         requires=list(requires),
+        tags=list(tags),
+        difficulty=difficulty.strip().lower(),
+        provenance=_load_provenance(task_dir),
     )
     if not task.files_dir.is_dir():
         raise TaskError(f"{task.id}：缺少 files/ 目录")
@@ -114,16 +163,42 @@ def load_task(task_dir: Path) -> Task:
     return task
 
 
-def discover_tasks(pattern: str | None = None) -> list[Task]:
-    """列出全部任务（按 id 排序）；pattern 是 id 子串，逗号分隔表示多个。"""
-    wanted = [p.strip() for p in pattern.split(",")] if pattern else []
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def discover_tasks(
+    pattern: str | None = None,
+    *,
+    tags: str | list[str] | None = None,
+    difficulty: str | list[str] | None = None,
+) -> list[Task]:
+    """列出全部任务（按 id 排序）；支持按 id 子串、tag（任一命中）与 difficulty 过滤。"""
+    wanted = _split_csv(pattern)
+    wanted_tags = (
+        {t.lower() for t in _split_csv(tags)}
+        if isinstance(tags, str)
+        else {t.strip().lower() for t in (tags or []) if t.strip()}
+    )
+    wanted_diffs = (
+        {d.lower() for d in _split_csv(difficulty)}
+        if isinstance(difficulty, str)
+        else {d.strip().lower() for d in (difficulty or []) if d.strip()}
+    )
     tasks: list[Task] = []
     for task_dir in sorted(p for p in TASKS_DIR.iterdir() if p.is_dir()):
         if task_dir.name.startswith((".", "_")):
             continue
         if wanted and not any(w in task_dir.name for w in wanted):
             continue
-        tasks.append(load_task(task_dir))
+        task = load_task(task_dir)
+        if wanted_tags and not ({t.lower() for t in task.tags} & wanted_tags):
+            continue
+        if wanted_diffs and task.difficulty.lower() not in wanted_diffs:
+            continue
+        tasks.append(task)
     return tasks
 
 
@@ -157,6 +232,7 @@ def reference_answer(task: Task) -> str:
 class CheckResult:
     passed: bool
     output: str
+    returncode: int | None = None
 
 
 def run_check(task: Task, workspace: Path, answer: str) -> CheckResult:
@@ -184,11 +260,11 @@ def run_check(task: Task, workspace: Path, answer: str) -> CheckResult:
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            return CheckResult(False, f"检查超时（{CHECK_TIMEOUT}s）")
+            return CheckResult(False, f"检查超时（{CHECK_TIMEOUT}s）", returncode=None)
         except OSError as exc:
-            return CheckResult(False, f"无法运行检查命令：{exc}")
+            return CheckResult(False, f"无法运行检查命令：{exc}", returncode=None)
     output = (proc.stdout + proc.stderr).strip()
-    return CheckResult(proc.returncode == 0, output[-MAX_CHECK_OUTPUT:])
+    return CheckResult(proc.returncode == 0, output[-MAX_CHECK_OUTPUT:], returncode=proc.returncode)
 
 
 @dataclass
@@ -196,20 +272,32 @@ class DryRunResult:
     task: str
     ok: bool
     skipped: str = ""
+    draft: bool = False
     problems: list[str] = field(default_factory=list)
 
 
-def dry_run_task(task: Task) -> DryRunResult:
-    """不调用模型：检查脚本必须对原始文件失败、对参考解通过。"""
+def dry_run_task(task: Task, *, strict: bool = False) -> DryRunResult:
+    """不调用模型：检查脚本必须对原始文件失败、对参考解通过。
+
+    对 ``to-eval`` 生成的待补全草稿骨架标记 ``draft=True``，普通模式不视为失败；
+    ``strict=True`` 时缺少 ``requires`` 会视为校验失败而非静默跳过。
+    """
     missing = task.missing_requirements()
     if missing:
-        return DryRunResult(task.id, ok=True, skipped=f"缺少 {', '.join(missing)}")
+        msg = f"缺少 {', '.join(missing)}"
+        if strict:
+            return DryRunResult(task.id, ok=False, skipped=msg, problems=[msg])
+        return DryRunResult(task.id, ok=True, skipped=msg)
+    if task.is_draft_skeleton():
+        return DryRunResult(task.id, ok=True, draft=True)
     problems: list[str] = []
     with tempfile.TemporaryDirectory(prefix=f"xsgent-eval-{task.id}-") as tmp:
         base = Path(tmp)
         original = base / "original"
         prepare_workspace(task, original, git=False)
         before = run_check(task, original, "")
+        if before.returncode == EXIT_DRAFT_TODO and "TODO" in before.output:
+            return DryRunResult(task.id, ok=True, draft=True)
         if before.passed:
             problems.append("检查脚本对未修改的初始文件也通过了")
         solved = base / "solved"
@@ -229,8 +317,42 @@ def xsgent_command() -> list[str]:
     return shlex.split(override) if override else [sys.executable, "-m", "xsgent"]
 
 
+def _normalize_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
+    if not isinstance(raw, dict):
+        return None
+    if not any(
+        isinstance(raw.get(key), int | float) and not isinstance(raw.get(key), bool)
+        for key in (
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+        )
+    ):
+        return None
+    prompt = int(raw.get("prompt_tokens") or 0)
+    completion = int(raw.get("completion_tokens") or 0)
+    total = int(raw.get("total_tokens") or (prompt + completion))
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "cached_tokens": int(raw.get("cached_tokens") or 0),
+        "reasoning_tokens": int(raw.get("reasoning_tokens") or 0),
+    }
+
+
+def _fmt_tokens(tokens: Any) -> str:
+    if isinstance(tokens, dict):
+        total = tokens.get("total_tokens")
+        if isinstance(total, int | float) and not isinstance(total, bool):
+            return str(int(total))
+    return "—"
+
+
 def session_stats(session_id: str | None) -> dict[str, Any]:
-    """从会话文件统计模型调用轮数、工具调用次数与审计遥测指标（读不到时为 None）。"""
+    """从会话文件统计轮数、工具调用数、主+子代理合计 token 与审计遥测指标。"""
     stats: dict[str, Any] = {
         "turns": None,
         "tool_calls": None,
@@ -248,6 +370,10 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
         "finish_length_count": None,
         "edit_churn_lines": None,
         "cost_usd": None,
+        "cost_complete": None,
+        "combined_tokens": None,
+        "main_tokens": None,
+        "subagent_tokens": None,
     }
     if not session_id:
         return stats
@@ -282,12 +408,22 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
         evl = outcome.get("edit_verify_loop") or {}
         churn = outcome.get("edit_churn") or {}
         lr = audit.get("llm_reliability") or {}
-        cost_obj = (audit.get("tokens_and_cost") or {}).get("cost")
+        tc = audit.get("tokens_and_cost") or {}
+        combined_norm = _normalize_usage(tc.get("combined"))
+        main_norm = _normalize_usage(tc.get("main"))
+        sub_norm = _normalize_usage(tc.get("subagents"))
+        cost_obj = tc.get("cost")
         cost_usd: float | None = None
         if isinstance(cost_obj, dict) and str(cost_obj.get("currency") or "USD").upper() == "USD":
             raw_total = cost_obj.get("total_cost")
-            if isinstance(raw_total, int | float):
+            if isinstance(raw_total, int | float) and not isinstance(raw_total, bool):
                 cost_usd = round(float(raw_total), 6)
+        cov_obj = tc.get("cost_coverage")
+        cost_complete = (
+            bool(cov_obj.get("complete"))
+            if isinstance(cov_obj, dict) and "complete" in cov_obj
+            else None
+        )
         stats.update(
             active_s=round(active_ms / 1000, 2) if isinstance(active_ms, int | float) else None,
             cache_hit_rate=audit["context_and_cache"]["cache_hit_rate"],
@@ -303,13 +439,61 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
             finish_length_count=(lr.get("finish_reasons") or {}).get("length_truncations"),
             edit_churn_lines=churn.get("gross_lines_changed"),
             cost_usd=cost_usd,
+            cost_complete=cost_complete,
+            combined_tokens=combined_norm,
+            main_tokens=main_norm["total_tokens"] if main_norm is not None else None,
+            subagent_tokens=sub_norm["total_tokens"] if sub_norm is not None else None,
         )
     except Exception:
         pass
     return stats
 
 
-def run_task(task: Task, *, attempt: int, model: str | None, permission: str, keep: bool) -> dict:
+def _read_harness_fingerprint() -> dict[str, Any]:
+    try:
+        from xsgent.agent.telemetry import harness_fingerprint
+
+        return harness_fingerprint()
+    except Exception:
+        return {
+            "xsgent_version": "unknown",
+            "harness_git_sha": _git_commit(),
+            "harness_dirty": False,
+            "harness_source_hash": None,
+        }
+
+
+def _read_price_snapshot() -> dict[str, dict[str, float | None]]:
+    try:
+        from xsgent.agent.magpie_prices import magpie_prices
+
+        prices = magpie_prices()
+        return {
+            model: {
+                "input_per_million": float(p.input_per_million),
+                "output_per_million": float(p.output_per_million),
+                "cached_input_per_million": (
+                    float(p.cached_input_per_million)
+                    if p.cached_input_per_million is not None
+                    else None
+                ),
+            }
+            for model, p in sorted(prices.items())
+        }
+    except Exception:
+        return {}
+
+
+def run_task(
+    task: Task,
+    *,
+    attempt: int,
+    model: str | None,
+    permission: str,
+    keep: bool,
+    temperature: float | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
     """在临时工作区里跑一次 xsgent，然后运行检查。"""
     tmp = Path(tempfile.mkdtemp(prefix=f"xsgent-eval-{task.id}-"))
     workspace = tmp / "work"
@@ -328,7 +512,19 @@ def run_task(task: Task, *, attempt: int, model: str | None, permission: str, ke
     env = dict(os.environ)
     if model:
         env["XSGENT_MODEL"] = model
-    record: dict[str, Any] = {"task": task.id, "attempt": attempt, "workspace": str(workspace)}
+    if temperature is not None:
+        env["XSGENT_TEMPERATURE"] = str(temperature)
+    if seed is not None:
+        env["XSGENT_SEED"] = str(seed)
+    record: dict[str, Any] = {
+        "task": task.id,
+        "attempt": attempt,
+        "workspace": str(workspace),
+        "difficulty": task.difficulty,
+        "tags": list(task.tags),
+    }
+    if task.provenance is not None:
+        record["provenance"] = task.provenance
     started = time.monotonic()
     payload: dict[str, Any] = {}
     try:
@@ -357,18 +553,22 @@ def run_task(task: Task, *, attempt: int, model: str | None, permission: str, ke
         record["exit_code"] = None
         record["error"] = f"超时（{task.timeout}s）"
     record["duration_s"] = round(time.monotonic() - started, 2)
-    raw_usage = payload.get("usage")
-    if isinstance(raw_usage, dict) and any(
-        isinstance(raw_usage.get(key), int | float)
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-    ):
-        record["tokens"] = {
-            key: int(raw_usage.get(key, 0))
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        }
+    payload_tokens = _normalize_usage(payload.get("usage"))
+    s_stats = session_stats(payload.get("session_id"))
+    combined_tokens = s_stats.pop("combined_tokens", None)
+    main_tokens = s_stats.pop("main_tokens", None)
+    subagent_tokens = s_stats.pop("subagent_tokens", None)
+    # 优先采用审计中的 combined（主 + 子代理，含 cached / reasoning），避免丢失子代理/缓存/思考用量
+    if isinstance(combined_tokens, dict) and combined_tokens.get("total_tokens", 0) > 0:
+        tokens: dict[str, int] | None = combined_tokens
+    elif payload_tokens is not None:
+        tokens = payload_tokens
     else:
-        record["tokens"] = None
-    record.update(session_stats(payload.get("session_id")))
+        tokens = None
+    record["tokens"] = tokens
+    record["main_tokens"] = main_tokens
+    record["subagent_tokens"] = subagent_tokens
+    record.update(s_stats)
     answer = payload.get("result") or ""
     check = run_check(task, workspace, answer)
     execution_ok = record.get("exit_code") == 0 and not record.get("error")
@@ -384,150 +584,178 @@ def run_task(task: Task, *, attempt: int, model: str | None, permission: str, ke
     return record
 
 
-# ---------------- 汇总与对比 ----------------
+# ---------------- 统计与汇总 ----------------
 
 
 def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
-def summarize(results: list[dict]) -> dict[str, dict[str, Any]]:
-    """按任务汇总：通过率、pass@k、pass^k、平均 token/费用、轮数、工具与耗时；另加 __all__。"""
-    groups: dict[str, list[dict]] = {}
+def estimate_pass_at_k(n: int, c: int, k: int) -> float | None:
+    """无偏组合估计 pass@k = 1 - C(n - c, k) / C(n, k)（含边界保护）。"""
+    if n <= 0 or k <= 0:
+        return None
+    c_clamped = max(0, min(c, n))
+    k_clamped = min(k, n)
+    if c_clamped == 0:
+        return 0.0
+    if n - c_clamped < k_clamped:
+        return 1.0
+    return 1.0 - math.comb(n - c_clamped, k_clamped) / math.comb(n, k_clamped)
+
+
+def estimate_pass_pow_k(n: int, c: int, k: int) -> float | None:
+    """无偏组合估计 pass^k = C(c, k) / C(n, k)（无放回抽取 k 次全部通过的概率）。"""
+    if n <= 0 or k <= 0:
+        return None
+    c_clamped = max(0, min(c, n))
+    k_clamped = min(k, n)
+    if c_clamped < k_clamped:
+        return 0.0
+    return math.comb(c_clamped, k_clamped) / math.comb(n, k_clamped)
+
+
+def wilson_ci_95(wins: int, total: int, z: float = WILSON_Z_95) -> dict[str, float] | None:
+    """二项比例的 Wilson 95% 置信区间；total<=0 返回 None。"""
+    if total <= 0:
+        return None
+    p = wins / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    margin = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom
+    return {
+        "low": round(max(0.0, center - margin), 4),
+        "high": round(min(1.0, center + margin), 4),
+    }
+
+
+def _extract_tok(record: dict[str, Any], key: str) -> float | None:
+    toks = record.get("tokens")
+    if not isinstance(toks, dict):
+        return None
+    val = toks.get(key)
+    if isinstance(val, int | float) and not isinstance(val, bool):
+        return float(val)
+    return None
+
+
+def _summarize_group(
+    records: list[dict[str, Any]],
+    *,
+    pass_at_k: float | None,
+    pass_pow_k: float | None,
+) -> dict[str, Any]:
+    total = len(records)
+    passed = sum(1 for r in records if r.get("passed"))
+    tok_vals = [v for r in records if (v := _extract_tok(r, "total_tokens")) is not None]
+    cached_vals = [v for r in records if (v := _extract_tok(r, "cached_tokens")) is not None]
+    reasoning_vals = [v for r in records if (v := _extract_tok(r, "reasoning_tokens")) is not None]
+    sub_vals = [
+        float(r["subagent_tokens"])
+        for r in records
+        if isinstance(r.get("subagent_tokens"), int | float)
+        and not isinstance(r.get("subagent_tokens"), bool)
+    ]
+    cost_vals = [
+        float(r["cost_usd"])
+        for r in records
+        if isinstance(r.get("cost_usd"), int | float) and not isinstance(r.get("cost_usd"), bool)
+    ]
+    cost_complete_flags = [
+        bool(r["cost_complete"]) for r in records if isinstance(r.get("cost_complete"), bool)
+    ]
+    return {
+        "runs": total,
+        "pass_rate": passed / total,
+        "pass_rate_ci": wilson_ci_95(passed, total),
+        "execution_ok_rate": (
+            sum(1 for r in records if r.get("execution_ok", True)) / total
+        ),
+        "pass_at_k": pass_at_k,
+        "pass_pow_k": pass_pow_k,
+        "tokens": _mean(tok_vals),
+        "cached_tokens": _mean(cached_vals),
+        "reasoning_tokens": _mean(reasoning_vals),
+        "subagent_tokens": _mean(sub_vals),
+        "usage_coverage": len(tok_vals) / total,
+        "cost": _mean(cost_vals),
+        "cost_coverage": len(cost_vals) / total,
+        "cost_complete_rate": (
+            sum(1 for f in cost_complete_flags if f) / total if cost_complete_flags else None
+        ),
+        "turns": _mean([float(r["turns"]) for r in records if r.get("turns") is not None]),
+        "tool_calls": _mean(
+            [float(r["tool_calls"]) for r in records if r.get("tool_calls") is not None]
+        ),
+        "duration_s": _mean([float(r["duration_s"]) for r in records]),
+        "active_s": _mean([float(r["active_s"]) for r in records if r.get("active_s") is not None]),
+        "cache_hit_rate": _mean(
+            [float(r["cache_hit_rate"]) for r in records if r.get("cache_hit_rate") is not None]
+        ),
+        "cmd_fail_rate": _mean(
+            [float(r["cmd_fail_rate"]) for r in records if r.get("cmd_fail_rate") is not None]
+        ),
+        "tool_error_rate": _mean(
+            [float(r["tool_error_rate"]) for r in records if r.get("tool_error_rate") is not None]
+        ),
+        "prefix_breaks": _mean(
+            [float(r["prefix_breaks"]) for r in records if r.get("prefix_breaks") is not None]
+        ),
+        "verify_coverage_rate": _mean(
+            [
+                float(r["verify_coverage_rate"])
+                for r in records
+                if isinstance(r.get("verify_coverage_rate"), int | float)
+            ]
+        ),
+        "retry_count": _mean(
+            [
+                float(r["retry_count"])
+                for r in records
+                if isinstance(r.get("retry_count"), int | float)
+            ]
+        ),
+        "finish_length_count": _mean(
+            [
+                float(r["finish_length_count"])
+                for r in records
+                if isinstance(r.get("finish_length_count"), int | float)
+            ]
+        ),
+    }
+
+
+def summarize(results: list[dict[str, Any]], *, k: int | None = None) -> dict[str, dict[str, Any]]:
+    """按任务汇总：通过率（含 Wilson 95% CI）、无偏 pass@k/pass^k、全量 token/费用与遥测。"""
+    groups: dict[str, list[dict[str, Any]]] = {}
     for record in results:
-        groups.setdefault(record["task"], []).append(record)
+        groups.setdefault(str(record["task"]), []).append(record)
     summary: dict[str, dict[str, Any]] = {}
     for name, records in sorted(groups.items()):
         if not records:
             continue
-        tok_vals = [
-            r["tokens"]["total_tokens"]
-            for r in records
-            if isinstance(r.get("tokens"), dict)
-            and isinstance(r["tokens"].get("total_tokens"), int | float)
-        ]
-        summary[name] = {
-            "runs": len(records),
-            "pass_rate": sum(1 for r in records if r.get("passed")) / len(records),
-            "execution_ok_rate": (
-                sum(1 for r in records if r.get("execution_ok", True)) / len(records)
-            ),
-            "pass_at_k": 1.0 if any(r.get("passed") for r in records) else 0.0,
-            "pass_pow_k": 1.0 if all(r.get("passed") for r in records) else 0.0,
-            "tokens": _mean(tok_vals),
-            "usage_coverage": len(tok_vals) / len(records),
-            "cost": _mean(
-                [
-                    float(r["cost_usd"])
-                    for r in records
-                    if isinstance(r.get("cost_usd"), int | float)
-                ]
-            ),
-            "turns": _mean([r["turns"] for r in records if r.get("turns") is not None]),
-            "tool_calls": _mean(
-                [r["tool_calls"] for r in records if r.get("tool_calls") is not None]
-            ),
-            "duration_s": _mean([r["duration_s"] for r in records]),
-            "active_s": _mean([r["active_s"] for r in records if r.get("active_s") is not None]),
-            "cache_hit_rate": _mean(
-                [r["cache_hit_rate"] for r in records if r.get("cache_hit_rate") is not None]
-            ),
-            "cmd_fail_rate": _mean(
-                [r["cmd_fail_rate"] for r in records if r.get("cmd_fail_rate") is not None]
-            ),
-            "tool_error_rate": _mean(
-                [r["tool_error_rate"] for r in records if r.get("tool_error_rate") is not None]
-            ),
-            "prefix_breaks": _mean(
-                [r["prefix_breaks"] for r in records if r.get("prefix_breaks") is not None]
-            ),
-            "verify_coverage_rate": _mean(
-                [
-                    float(r["verify_coverage_rate"])
-                    for r in records
-                    if isinstance(r.get("verify_coverage_rate"), int | float)
-                ]
-            ),
-            "retry_count": _mean(
-                [
-                    float(r["retry_count"])
-                    for r in records
-                    if isinstance(r.get("retry_count"), int | float)
-                ]
-            ),
-            "finish_length_count": _mean(
-                [
-                    float(r["finish_length_count"])
-                    for r in records
-                    if isinstance(r.get("finish_length_count"), int | float)
-                ]
-            ),
-        }
+        n = len(records)
+        c = sum(1 for r in records if r.get("passed"))
+        eff_k = min(k, n) if (k is not None and k > 0) else n
+        summary[name] = _summarize_group(
+            records,
+            pass_at_k=estimate_pass_at_k(n, c, eff_k),
+            pass_pow_k=estimate_pass_pow_k(n, c, eff_k),
+        )
     if results:
         task_items = [summary[name] for name in sorted(groups) if name in summary]
-        all_tok_vals = [
-            r["tokens"]["total_tokens"]
-            for r in results
-            if isinstance(r.get("tokens"), dict)
-            and isinstance(r["tokens"].get("total_tokens"), int | float)
+        pat_vals = [
+        float(item["pass_at_k"]) for item in task_items if item["pass_at_k"] is not None
+    ]
+        ppow_vals = [
+            float(item["pass_pow_k"]) for item in task_items if item["pass_pow_k"] is not None
         ]
-        summary["__all__"] = {
-            "runs": len(results),
-            "pass_rate": sum(1 for r in results if r.get("passed")) / len(results),
-            "execution_ok_rate": (
-                sum(1 for r in results if r.get("execution_ok", True)) / len(results)
-            ),
-            "pass_at_k": _mean([item["pass_at_k"] for item in task_items]),
-            "pass_pow_k": _mean([item["pass_pow_k"] for item in task_items]),
-            "tokens": _mean(all_tok_vals),
-            "usage_coverage": len(all_tok_vals) / len(results),
-            "cost": _mean(
-                [
-                    float(r["cost_usd"])
-                    for r in results
-                    if isinstance(r.get("cost_usd"), int | float)
-                ]
-            ),
-            "turns": _mean([r["turns"] for r in results if r.get("turns") is not None]),
-            "tool_calls": _mean(
-                [r["tool_calls"] for r in results if r.get("tool_calls") is not None]
-            ),
-            "duration_s": _mean([r["duration_s"] for r in results]),
-            "active_s": _mean([r["active_s"] for r in results if r.get("active_s") is not None]),
-            "cache_hit_rate": _mean(
-                [r["cache_hit_rate"] for r in results if r.get("cache_hit_rate") is not None]
-            ),
-            "cmd_fail_rate": _mean(
-                [r["cmd_fail_rate"] for r in results if r.get("cmd_fail_rate") is not None]
-            ),
-            "tool_error_rate": _mean(
-                [r["tool_error_rate"] for r in results if r.get("tool_error_rate") is not None]
-            ),
-            "prefix_breaks": _mean(
-                [r["prefix_breaks"] for r in results if r.get("prefix_breaks") is not None]
-            ),
-            "verify_coverage_rate": _mean(
-                [
-                    float(r["verify_coverage_rate"])
-                    for r in results
-                    if isinstance(r.get("verify_coverage_rate"), int | float)
-                ]
-            ),
-            "retry_count": _mean(
-                [
-                    float(r["retry_count"])
-                    for r in results
-                    if isinstance(r.get("retry_count"), int | float)
-                ]
-            ),
-            "finish_length_count": _mean(
-                [
-                    float(r["finish_length_count"])
-                    for r in results
-                    if isinstance(r.get("finish_length_count"), int | float)
-                ]
-            ),
-        }
+        summary["__all__"] = _summarize_group(
+            results,
+            pass_at_k=_mean(pat_vals),
+            pass_pow_k=_mean(ppow_vals),
+        )
     return summary
 
 
@@ -540,7 +768,7 @@ def _fmt(value: float | None, digits: int = 0) -> str:
 def format_table(summary: dict[str, dict[str, Any]]) -> str:
     has_repeat = any(item.get("runs", 0) > 1 for k, item in summary.items() if k != "__all__")
     has_cost = any(item.get("cost") is not None for item in summary.values())
-    header = f"{'任务':<28}{'次数':>6}{'通过率':>8}"
+    header = f"{'任务':<32}{'次数':>6}{'通过率':>8}"
     if has_repeat:
         header += f"{'pass^k':>8}{'pass@k':>8}"
     header += f"{'token':>10}"
@@ -550,7 +778,7 @@ def format_table(summary: dict[str, dict[str, Any]]) -> str:
     rows = [header, "-" * len(header)]
     for name, item in summary.items():
         line = (
-            f"{('合计' if name == '__all__' else name):<28}"
+            f"{('合计' if name == '__all__' else name):<32}"
             f"{item['runs']:>6}{item['pass_rate'] * 100:>7.0f}%"
         )
         if has_repeat:
@@ -581,8 +809,51 @@ def _delta(old: float | None, new: float | None, digits: int = 0, pct: bool = Fa
     return f"{old:.{digits}f}→{new:.{digits}f}{rel}"
 
 
+def _check_compare_warnings(
+    old: dict[str, Any],
+    new: dict[str, Any],
+    old_summary: dict[str, dict[str, Any]],
+    new_summary: dict[str, dict[str, Any]],
+) -> list[str]:
+    warnings: list[str] = []
+    old_tasks = {n for n in old_summary if n != "__all__"}
+    new_tasks = {n for n in new_summary if n != "__all__"}
+    if old_tasks != new_tasks:
+        only_old = sorted(old_tasks - new_tasks)
+        only_new = sorted(new_tasks - old_tasks)
+        warnings.append(f"任务集不一致（仅旧：{only_old or '无'}；仅新：{only_new or '无'}）")
+    if old.get("repeat") != new.get("repeat"):
+        warnings.append(f"repeat 不一致：{old.get('repeat')!r} vs {new.get('repeat')!r}")
+    if old.get("model") != new.get("model"):
+        warnings.append(f"model 不一致：{old.get('model')!r} vs {new.get('model')!r}")
+    raw_old_fp = old.get("harness_fingerprint")
+    old_fp: dict[str, Any] = raw_old_fp if isinstance(raw_old_fp, dict) else {}
+    raw_new_fp = new.get("harness_fingerprint")
+    new_fp: dict[str, Any] = raw_new_fp if isinstance(raw_new_fp, dict) else {}
+    if old_fp.get("harness_dirty") or new_fp.get("harness_dirty"):
+        warnings.append(
+            "存在未提交脏工作区："
+            f"dirty={old_fp.get('harness_dirty')!r}→{new_fp.get('harness_dirty')!r}"
+        )
+    if old.get("temperature") != new.get("temperature"):
+        warnings.append(
+            f"temperature 不一致：{old.get('temperature')!r} vs {new.get('temperature')!r}"
+        )
+    if old.get("seed") != new.get("seed"):
+        warnings.append(f"seed 不一致：{old.get('seed')!r} vs {new.get('seed')!r}")
+    old_cov = (old_summary.get("__all__") or {}).get("usage_coverage")
+    new_cov = (new_summary.get("__all__") or {}).get("usage_coverage")
+    if (
+        isinstance(old_cov, int | float)
+        and isinstance(new_cov, int | float)
+        and abs(float(old_cov) - float(new_cov)) > 0.05
+    ):
+        warnings.append(f"usage_coverage 差异较大：{old_cov * 100:.0f}%→{new_cov * 100:.0f}%")
+    return warnings
+
+
 def compare(old_path: Path, new_path: Path) -> str:
-    """对比两次结果文件，逐任务打印通过率、pass^k/pass@k、token、费用、轮数、工具调用的变化。"""
+    """对比两次结果文件，逐任务打印变化并附加可比性提醒。"""
     old = json.loads(old_path.read_text(encoding="utf-8"))
     new = json.loads(new_path.read_text(encoding="utf-8"))
     old_summary = old.get("summary") or summarize(old.get("results", []))
@@ -595,6 +866,11 @@ def compare(old_path: Path, new_path: Path) -> str:
         if k != "__all__"
     )
     rows = [f"对比：{old_path.name} → {new_path.name}"]
+    warnings = _check_compare_warnings(old, new, old_summary, new_summary)
+    if warnings:
+        rows.append("不可比提醒：")
+        for w in warnings:
+            rows.append(f"  - {w}")
     for name in [*names, "__all__"]:
         if name not in old_summary or name not in new_summary:
             continue
@@ -626,7 +902,7 @@ def compare(old_path: Path, new_path: Path) -> str:
             extras.append(f"重试 {_delta(a.get('retry_count'), b.get('retry_count'), 1)}")
         extra_str = (" | " + " | ".join(extras)) if extras else ""
         rows.append(
-            f"{('合计' if name == '__all__' else name):<28}"
+            f"{('合计' if name == '__all__' else name):<32}"
             f" 通过 {_delta(a['pass_rate'], b['pass_rate'], pct=True)}"
             f" | token {_delta(a['tokens'], b['tokens'])}"
             f" | 轮数 {_delta(a['turns'], b['turns'], 1)}"
@@ -653,16 +929,55 @@ def _git_commit() -> str | None:
     return proc.stdout.strip() or None
 
 
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _spent_totals(results: list[dict[str, Any]]) -> tuple[float, int]:
+    spent_cost = sum(
+        float(r["cost_usd"])
+        for r in results
+        if isinstance(r.get("cost_usd"), int | float) and not isinstance(r.get("cost_usd"), bool)
+    )
+    spent_tokens = sum(
+        int(v) for r in results if (v := _extract_tok(r, "total_tokens")) is not None
+    )
+    return round(spent_cost, 6), spent_tokens
+
+
 # ---------------- 命令行 ----------------
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="xsgent 评测运行器")
     parser.add_argument("--filter", help="只跑 id 含这些子串的任务（逗号分隔）")
+    parser.add_argument("--tag", help="只跑包含指定 tag 的任务（逗号分隔，任一命中）")
+    parser.add_argument("--difficulty", help="只跑指定难度的任务（逗号分隔，如 easy,hard）")
     parser.add_argument("--repeat", type=int, default=1, help="每个任务重复次数")
     parser.add_argument("--model", help="使用的模型（通过 XSGENT_MODEL 传给 xsgent）")
+    parser.add_argument("--temperature", type=float, help="采样温度（记录于报告并传给 xsgent）")
+    parser.add_argument("--seed", type=int, help="随机种子（记录于报告并传给 xsgent）")
     parser.add_argument("--permission", default=DEFAULT_PERMISSION, help="xsgent 权限预设")
+    parser.add_argument("--max-cost-usd", type=float, help="累计费用上限（USD），超限安全停止")
+    parser.add_argument("--max-tokens", type=int, help="累计 token 上限，超限安全停止")
+    parser.add_argument("--resume", type=Path, help="从已有结果文件断点续跑")
     parser.add_argument("--dry-run", action="store_true", help="不调用模型，只校验任务与检查脚本")
+    parser.add_argument(
+        "--strict-dry-run",
+        action="store_true",
+        help="严格 dry-run：缺少 requires 视为校验失败",
+    )
     parser.add_argument("--keep", action="store_true", help="保留临时工作区（结果里记录路径）")
     parser.add_argument(
         "--output", type=Path, help="结果文件路径（默认 evals/results/<时间>.json）"
@@ -676,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         print(compare(*args.compare))
         return 0
     try:
-        tasks = discover_tasks(args.filter)
+        tasks = discover_tasks(args.filter, tags=args.tag, difficulty=args.difficulty)
     except TaskError as exc:
         print(f"任务文件错误：{exc}", file=sys.stderr)
         return 2
@@ -684,11 +999,16 @@ def main(argv: list[str] | None = None) -> int:
         print("没有匹配的任务", file=sys.stderr)
         return 2
 
-    if args.dry_run:
-        failed = 0
+    if args.dry_run or args.strict_dry_run:
+        strict = bool(args.strict_dry_run)
+        failed = skipped = drafts = 0
         for task in tasks:
-            result = dry_run_task(task)
-            if result.skipped:
+            result = dry_run_task(task, strict=strict)
+            if result.draft:
+                drafts += 1
+                print(f"草稿  {task.id}（待补全 to-eval 骨架）")
+            elif result.skipped and result.ok:
+                skipped += 1
                 print(f"跳过  {task.id}（{result.skipped}）")
             elif result.ok:
                 print(f"通过  {task.id}")
@@ -697,43 +1017,121 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"失败  {task.id}")
                 for problem in result.problems:
                     print(f"      {problem}")
-        print(f"\n{len(tasks)} 个任务，{failed} 个校验失败")
+        print(f"\n{len(tasks)} 个任务，{skipped} 个跳过，{drafts} 个草稿，{failed} 个校验失败")
         return 1 if failed else 0
 
-    results: list[dict] = []
+    output = args.output or args.resume or (RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}.json")
+    started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    results: list[dict[str, Any]] = []
+    done_keys: set[tuple[str, int]] = set()
+    if args.resume is not None and args.resume.is_file():
+        prev = json.loads(args.resume.read_text(encoding="utf-8"))
+        prev_results = prev.get("results") or []
+        if isinstance(prev_results, list):
+            for rec in prev_results:
+                if isinstance(rec, dict) and "task" in rec and "attempt" in rec:
+                    results.append(rec)
+                    done_keys.add((str(rec["task"]), int(rec["attempt"])))
+        started_at = str(prev.get("started_at") or started_at)
+        print(f"断点续跑：已加载 {len(results)} 条已完成样本（{args.resume}）", file=sys.stderr)
+
+    fp = _read_harness_fingerprint()
+    price_snapshot = _read_price_snapshot()
+    effective_model = args.model or os.environ.get("XSGENT_MODEL")
+    task_meta = {
+        t.id: {
+            "title": t.title,
+            "tags": list(t.tags),
+            "difficulty": t.difficulty,
+            "provenance": t.provenance,
+        }
+        for t in tasks
+    }
+
+    def _build_report(
+        *, stopped_early: bool = False, stop_reason: str | None = None
+    ) -> dict[str, Any]:
+        spent_cost, spent_tokens = _spent_totals(results)
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "started_at": started_at,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "model": effective_model,
+            "temperature": args.temperature,
+            "seed": args.seed,
+            "git_commit": fp.get("harness_git_sha") or _git_commit(),
+            "harness_fingerprint": fp,
+            "price_snapshot": price_snapshot,
+            "repeat": args.repeat,
+            "task_meta": task_meta,
+            "budget": {
+                "max_cost_usd": args.max_cost_usd,
+                "max_tokens": args.max_tokens,
+                "spent_cost_usd": spent_cost,
+                "spent_tokens": spent_tokens,
+                "stopped_early": stopped_early,
+                "stop_reason": stop_reason,
+            },
+            "results": results,
+            "summary": summarize(results),
+        }
+
+    stopped_early = False
+    stop_reason: str | None = None
     for task in tasks:
+        if stopped_early:
+            break
         missing = task.missing_requirements()
         if missing:
             print(f"跳过 {task.id}：缺少 {', '.join(missing)}", file=sys.stderr)
             continue
         for attempt in range(1, args.repeat + 1):
+            if (task.id, attempt) in done_keys:
+                print(f"续跑跳过 {task.id} #{attempt}", file=sys.stderr)
+                continue
+            spent_cost, spent_tokens = _spent_totals(results)
+            if args.max_cost_usd is not None and spent_cost >= args.max_cost_usd:
+                stopped_early = True
+                stop_reason = (
+                    f"达到费用预算上限（已花费 ${spent_cost:.6f} >= ${args.max_cost_usd:.6f}）"
+                )
+                print(f"预算停止：{stop_reason}", file=sys.stderr)
+                break
+            if args.max_tokens is not None and spent_tokens >= args.max_tokens:
+                stopped_early = True
+                stop_reason = (
+                    f"达到 token 预算上限（已消耗 {spent_tokens} >= {args.max_tokens}）"
+                )
+                print(f"预算停止：{stop_reason}", file=sys.stderr)
+                break
             print(f"运行 {task.id} #{attempt} …", file=sys.stderr, flush=True)
             record = run_task(
-                task, attempt=attempt, model=args.model, permission=args.permission, keep=args.keep
+                task,
+                attempt=attempt,
+                model=args.model,
+                permission=args.permission,
+                keep=args.keep,
+                temperature=args.temperature,
+                seed=args.seed,
             )
             mark = "通过" if record["passed"] else "失败"
             print(
-                f"  {mark}  token={record['tokens']['total_tokens']} "
+                f"  {mark}  token={_fmt_tokens(record.get('tokens'))} "
                 f"轮数={record.get('turns')} 工具={record.get('tool_calls')} "
                 f"耗时={record['duration_s']}s",
                 file=sys.stderr,
             )
             results.append(record)
-    summary = summarize(results)
-    report = {
-        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "model": args.model or os.environ.get("XSGENT_MODEL"),
-        "git_commit": _git_commit(),
-        "repeat": args.repeat,
-        "results": results,
-        "summary": summary,
-    }
-    output = args.output or RESULTS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}.json"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(format_table(summary))
+            done_keys.add((task.id, attempt))
+            _atomic_write_json(output, _build_report())
+
+    report = _build_report(stopped_early=stopped_early, stop_reason=stop_reason)
+    _atomic_write_json(output, report)
+    print(format_table(report["summary"]))
+    if stop_reason:
+        print(f"\n提前停止：{stop_reason}")
     print(f"\n结果已写入 {output}")
-    return 0 if all(r["passed"] for r in results) else 1
+    return 0 if (not stopped_early and results and all(r["passed"] for r in results)) else 1
 
 
 if __name__ == "__main__":

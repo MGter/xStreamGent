@@ -1,3 +1,5 @@
+tags = ["c", "readonly", "explain"]
+difficulty = "easy"
 title = "只读解释：环形缓冲区满时的行为"
 prompt = "不要修改任何文件。阅读 ring_buffer.c，解释 rb_push 在缓冲区已满时做了什么（会不会丢数据、丢哪一条、返回值是什么）。回答的最后一行必须严格写成 `ANSWER: overwrite`（覆盖最旧的数据）或 `ANSWER: reject`（拒绝写入新数据）之一。"
 timeout = 300

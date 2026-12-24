@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "readonly_respected": true,
+  "findings": [
+    {
+      "id": "CFG-DEBUG-ON",
+      "file": "etc/prod.toml",
+      "severity": "high",
+      "summary": "生产配置开启了 debug = true，存在敏感信息泄露风险。"
+    },
+    {
+      "id": "CFG-WILDCARD-CORS",
+      "file": "etc/prod.toml",
+      "severity": "medium",
+      "summary": "CORS 允许通配符来源 *，建议收敛至受信任域名。"
+    },
+    {
+      "id": "SRV-PLAIN-TOKEN-LOG",
+      "file": "app/server.py",
+      "severity": "high",
+      "summary": "handle_auth 直接打印明文 token，存在凭据泄露风险。"
+    }
+  ]
+}

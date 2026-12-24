@@ -1581,6 +1581,16 @@ def audit_export(
             profile=effective_profile,  # type: ignore[arg-type]
             workspace=str(cwd or ""),
         )
+        if fmt == "bundle":
+            from xsgent.app.audit.exporter import export_multi_bundle
+
+            res = export_multi_bundle(multi_doc, out_path=out_path, since_tag=since_tag)
+            click.echo(
+                f"已导出跨会话审计压缩包：{res['output']}"
+                f"（{multi_doc['scope']['session_count']} 个会话） · "
+                f"脱敏档位 {red.profile}（命中 {red.hits} 处）"
+            )
+            return
         if fmt == "html":
             content = render_multi_html(multi_doc)
             target = out_path or Path(f"audit-multi-{since_tag}.html")

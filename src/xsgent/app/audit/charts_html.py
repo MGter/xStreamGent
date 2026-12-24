@@ -12,6 +12,10 @@ import math
 from typing import Any
 
 from xsgent.app.audit.behavior import behavior_lines, build_radar_cohort
+from xsgent.app.audit.view_model import (
+    build_audit_view_model,
+    build_multi_audit_view_model,
+)
 
 _CSS = """
 :root{--bg:#0f1117;--card:#171a23;--border:#262b38;--fg:#e6e8ee;--dim:#8e95a8;--accent:#6aa6ff;--ok:#3ecf8e;--warn:#f5a623;--err:#ff5c6c;--llm:#6aa6ff;--tool:#3ecf8e;--harn:#b57aff;--appr:#f5a623;--other:#64748b}
@@ -107,7 +111,8 @@ const tm = D.timing, tc = D.tokens_and_cost, cmds = D.commands, tools = D.tools,
 const toolOkRate = tools.total ? Math.round(tools.ok / tools.total * 100) + '%' : '—';
 const cmdOkRate = cmds.total ? Math.round(cmds.ok / cmds.total * 100) + '%' : '—';
 const cacheRate = ctx.cache_hit_rate != null ? Math.round(ctx.cache_hit_rate * 100) + '%' : '—';
-const costStr = tc.cost ? (tc.cost.currency + ' ' + tc.cost.total_cost.toFixed(4)) : '—';
+const costPartial = tc.cost_coverage && tc.cost_coverage.complete === false ? '（部分未计价）' : '';
+const costStr = tc.cost ? (tc.cost.currency + ' ' + tc.cost.total_cost.toFixed(4) + costPartial) : '—';
 const kpis = [
   ['主动总耗时', fmtMs(tm.active_ms)],
   ['审批等待', fmtMs(tm.approval_wait_ms)],
@@ -646,9 +651,206 @@ def _model_table(models: dict[str, Any]) -> str:
     )
 
 
+def _is_num(val: Any) -> bool:
+    return isinstance(val, int | float) and not isinstance(val, bool)
+
+
+def _env_val(env: Any) -> Any:
+    return env.get("value") if isinstance(env, dict) else None
+
+
+def _cost_env_html_text(env: Any) -> str:
+    val = _env_val(env)
+    if not _is_num(val):
+        return "—"
+    cur = str(env.get("currency") or "USD") if isinstance(env, dict) else "USD"
+    suffix = "（部分未计价）" if isinstance(env, dict) and env.get("partial") else ""
+    return f"{cur} {float(val):.4f}{suffix}"
+
+
+def _vm_sections_html(vm: dict[str, Any], *, is_multi: bool = False) -> str:
+    """基于统一指标视图树渲染任务成果、损耗 Top 5、上下文归因、失败分类学与多代理收益卡片。"""
+    parts: list[str] = []
+
+    # 1. 任务成果卡片
+    ts = vm.get("tasks_summary") or {}
+    ftr = _env_val(ts.get("first_time_resolution_rate"))
+    cpst = _env_val(ts.get("cost_per_successful_task"))
+    fcr = _env_val(ts.get("false_completion_rate"))
+    if ts.get("total_tasks") or ftr is not None or cpst is not None or fcr is not None:
+        items = [
+            ("任务数 / 成功 / 已验证", f"{ts.get('total_tasks', 0)} / {ts.get('successful_tasks', 0)} / {ts.get('verified_successful_tasks', 0)}"),
+            ("一次解决率", _pct_text(ftr, 1)),
+            ("单位成功成本", _cost_env_html_text(ts.get("cost_per_successful_task"))),
+            ("虚报完成率", _pct_text(fcr, 1)),
+        ]
+        parts.append('<section class="card full"><h2>任务成果与成本效率</h2>' + _mini_kpis(items) + "</section>")
+
+    # 2. 损耗排行榜（Top 5）
+    waste = list(vm.get("waste_leaderboard") or ())
+    if waste:
+        rows = "".join(
+            f"<tr><td>{idx}</td><td>{html.escape(str(w.get('label') or w.get('kind') or ''))}</td>"
+            f"<td>{int(w.get('occurrences', 0) or 0)}</td>"
+            f"<td>{int(w.get('affected_turns', 0) or 0)}</td>"
+            f"<td>{_ms_text(w.get('extra_ms'))}</td>"
+            f"<td>{int(w.get('extra_tokens', 0) or 0):,}</td>"
+            f"<td><code>{html.escape(str(w.get('basis') or ''))}</code></td>"
+            f"<td class=\"meta\">{html.escape(str(w.get('overlap_note') or ''))}</td></tr>"
+            for idx, w in enumerate(waste[:5], start=1)
+        )
+        parts.append(
+            '<section class="card full"><h2>损耗排行榜（Top 5）</h2>'
+            "<table><thead><tr><th>#</th><th>损耗项</th><th>次数</th><th>回合</th><th>耗时</th><th>额外 Token</th><th>口径</th><th>说明</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table></section>"
+        )
+
+    # 3. 上下文归因
+    ca = (vm.get("context_attribution") or {}).get("attribution") or {}
+    if ca and any(
+        ca.get(k)
+        for k in (
+            "system_prompt_token_steps",
+            "tools_schema_token_steps",
+            "prefix_change_events",
+            "cold_start_tokens_attributed",
+        )
+    ):
+        items = [
+            ("系统提示驻留", f"{int(ca.get('system_prompt_token_steps', 0) or 0):,} tok·step"),
+            ("工具 Schema 驻留", f"{int(ca.get('tools_schema_token_steps', 0) or 0):,} tok·step"),
+            ("前缀变更次数", str(int(ca.get("prefix_change_events", 0) or 0))),
+            ("冷启动归因 Token", f"{int(ca.get('cold_start_tokens_attributed', 0) or 0):,}"),
+        ]
+        cs_rows = [
+            (str(r.get("section") or ""), float(r.get("uncached_tokens", 0) or 0), f"{int(r.get('uncached_tokens', 0) or 0):,} tok ({int(r.get('count', 0) or 0)}次)")
+            for r in (ca.get("cold_start_by_section") or [])[:6]
+            if isinstance(r, dict) and r.get("section")
+        ]
+        bars = _svg_bars_html(cs_rows, "var(--warn)") if cs_rows else ""
+        parts.append('<section class="card full"><h2>上下文驻留与冷启动归因</h2>' + _mini_kpis(items) + bars + "</section>")
+
+    # 4. 失败分类学
+    ft = vm.get("failure_taxonomy") or {}
+    ft_llm = ft.get("llm") or {}
+    ft_trunc = ft.get("truncation") or {}
+    ft_turns = ft.get("turns") or {}
+    ft_tools = ft.get("tools") or {}
+    if any(
+        [
+            ft_llm.get("by_http_status"),
+            ft_llm.get("by_error_kind"),
+            ft_llm.get("by_retry_reason"),
+            ft_llm.get("param_fallback_count"),
+            ft_llm.get("cancelled_calls"),
+            ft_trunc.get("total"),
+            ft_turns.get("by_error_code"),
+            ft_tools.get("by_error_kind"),
+            ft_turns.get("unaccounted_ms_total") if not is_multi else (ft_turns.get("unaccounted_ms_total") or 0) > 0,
+            ft_turns.get("context_assembly_ms_total") if not is_multi else (ft_turns.get("context_assembly_ms_total") or 0) > 0,
+        ]
+    ):
+        items = [
+            ("参数回退", str(ft_llm.get("param_fallback_count", 0) or 0)),
+            ("取消调用", str(ft_llm.get("cancelled_calls", 0) or 0)),
+            ("截断 / 恢复", f"{ft_trunc.get('total', 0) or 0} / {ft_trunc.get('recovered_count', 0) or 0}"),
+            ("unaccounted 耗时", _ms_text(ft_turns.get("unaccounted_ms_total"))),
+            ("context_assembly", _ms_text(ft_turns.get("context_assembly_ms_total"))),
+        ]
+        detail_lines: list[str] = []
+        for label, mapping in (
+            ("HTTP 状态", ft_llm.get("by_http_status")),
+            ("LLM 错误码", ft_llm.get("by_error_kind")),
+            ("重试原因", ft_llm.get("by_retry_reason")),
+            ("回合错误码", ft_turns.get("by_error_code")),
+            ("工具错误类", ft_tools.get("by_error_kind")),
+        ):
+            if mapping:
+                joined = ", ".join(f"{k}×{v}" for k, v in sorted(mapping.items()))
+                detail_lines.append(f"<div><strong>{html.escape(label)}：</strong>{html.escape(joined)}</div>")
+        parts.append(
+            '<section class="card full"><h2>失败分类学</h2>'
+            + _mini_kpis(items)
+            + ('<div class="meta">' + "".join(detail_lines) + "</div>" if detail_lines else "")
+            + "</section>"
+        )
+
+    # 5. 目标验收与压缩决策
+    gc = vm.get("goal_and_compaction") or {}
+    ge = gc.get("goal_evaluations") or {}
+    cd = gc.get("compaction_decisions") or {}
+    if ge.get("total") or cd.get("total"):
+        items = [
+            ("目标评估 / 超预算", f"{ge.get('total', 0)} / {ge.get('budget_overrun_count', 0)}"),
+            ("压缩决策 (做/跳/败)", f"{cd.get('done', 0)} / {cd.get('skipped', 0)} / {cd.get('failed', 0)}"),
+            ("压缩节省 Token", f"{int(cd.get('tokens_saved_total', 0) or 0):,}"),
+        ]
+        parts.append('<section class="card full"><h2>目标验收与压缩决策</h2>' + _mini_kpis(items) + "</section>")
+
+    # 6. 审批与安全
+    asec = vm.get("approval_and_security") or {}
+    ap = asec.get("approval_summary") or {}
+    has_ap = bool(ap.get("total") or ap.get("approvals_remembered_hits") or ap.get("escalated_count"))
+    has_sec = not is_multi and any(
+        asec.get(k)
+        for k in (
+            "sandbox_denials_count",
+            "hook_blocks_count",
+            "rewinds_count",
+            "permission_changes_count",
+            "mcp_external_calls",
+        )
+    )
+    if has_ap or has_sec:
+        items = []
+        if has_ap:
+            items.extend([
+                ("审批总数", str(ap.get("total", 0))),
+                ("拒绝 / 取消", f"{ap.get('denied_count', 0)} / {ap.get('cancelled_count', 0)}"),
+                ("记忆命中", str(ap.get("approvals_remembered_hits", 0))),
+                ("升权成功率", _pct_text(ap.get("escalated_success_rate"))),
+            ])
+        if has_sec:
+            items.extend([
+                ("沙箱拒绝", str(asec.get("sandbox_denials_count", 0))),
+                ("Hook 拦截", str(asec.get("hook_blocks_count", 0))),
+                ("回滚 / 权限变更", f"{asec.get('rewinds_count', 0)} / {asec.get('permission_changes_count', 0)}"),
+                ("MCP 外部调用", str(asec.get("mcp_external_calls", 0))),
+            ])
+        parts.append('<section class="card full"><h2>审批与安全合规</h2>' + _mini_kpis(items) + "</section>")
+
+    # 7. 多代理收益
+    ma = vm.get("multi_agent_roi") or {}
+    if is_multi:
+        sub_tot = int(ma.get("subagent_total", 0) or 0)
+        sw = ma.get("swarm") or {}
+        wt = ma.get("worktree_outcomes") or {}
+        if sub_tot or sw.get("sessions") or wt.get("used"):
+            items = [
+                ("子代理 (完/败/超)", f"{ma.get('subagent_completed', 0)} / {ma.get('subagent_failed', 0)} / {ma.get('subagent_timeout', 0)}"),
+                ("子代理 Token", f"{int(ma.get('subagent_tokens_total', 0) or 0):,}"),
+                ("Worktree 合并率", _pct_text(wt.get("merge_rate"))),
+                ("蜂群会话 / 任务", f"{sw.get('sessions', 0)} / {sw.get('tasks_total', 0)}"),
+            ]
+            parts.append('<section class="card full"><h2>多代理收益（ROI）</h2>' + _mini_kpis(items) + "</section>")
+    else:
+        ss = ma.get("summary") or {}
+        fc = ma.get("failure_codes") or {}
+        if ss.get("count") or fc:
+            items = [
+                ("子代理总数", str(ss.get("count", 0))),
+                ("完成 / 失败 / 超时", f"{ss.get('completed', 0)} / {ss.get('failed', 0)} / {ss.get('timeout', 0)}"),
+                ("Worktree 使用", str(ss.get("worktree_used", 0))),
+            ]
+            parts.append('<section class="card full"><h2>多代理收益（ROI）</h2>' + _mini_kpis(items) + "</section>")
+
+    return "".join(parts)
+
+
 def render_audit_html(audit: dict[str, Any]) -> str:
     """渲染单会话自包含 HTML 审计仪表盘。"""
     sess = audit["session"]
+    vm = build_audit_view_model(audit)
     title = html.escape(str(sess.get("title") or sess["id"]))
     data_json = json.dumps(audit, ensure_ascii=False).replace("</", "<\\/")
     unredacted = bool((audit.get("redaction") or {}).get("unredacted"))
@@ -730,6 +932,7 @@ def render_audit_html(audit: dict[str, Any]) -> str:
     {_discovery_filter_section_html(audit)}
     {_llm_reliability_section_html(audit)}
     {_collab_section_html(audit)}
+    {_vm_sections_html(vm, is_multi=False)}
     {_behavior_section(audit)}
     {_model_table(audit["tokens_and_cost"].get("by_model", {}))}
     <section class="card full">
@@ -1131,6 +1334,7 @@ def _multi_v2_sections_html(multi: dict[str, Any]) -> str:
 
 def render_multi_html(multi: dict[str, Any]) -> str:
     """渲染跨会话 RSI 趋势 HTML 看板：先总体统计，再按 model 分标签下钻。"""
+    vm = build_multi_audit_view_model(multi)
     data_json = json.dumps(multi, ensure_ascii=False).replace("</", "<\\/")
     details: dict[str, dict[str, Any]] = multi.get("model_details") or {}
     tab_buttons = ['<button type="button" class="tab-btn active" data-view="overall">总体统计</button>']
@@ -1184,6 +1388,7 @@ def render_multi_html(multi: dict[str, Any]) -> str:
     <div class="grid">
       <section class="card full"><h2>模型横向对比（点击行切换至该模型）</h2><div id="model-cmp"></div></section>
       {_multi_v2_sections_html(multi)}
+      {_vm_sections_html(vm, is_multi=True)}
       <section class="card full"><h2>T1 每日趋势</h2><div id="t1"></div></section>
       <section class="card full"><h2>RSI 失败登记表（Failure Registry）</h2><div id="rsi-reg"></div></section>
       <section class="card"><h2>T2 高频失败原因码</h2><div id="t2"></div></section>
@@ -1211,7 +1416,9 @@ document.querySelectorAll('.tab-btn').forEach(b => b.addEventListener('click', (
 
 // Overall KPIs
 const O = M.overall || {{}};
-const costs = Object.entries(O.costs_by_currency || {{}}).map(([c,v]) => c + ' ' + Number(v).toFixed(4)).join(', ') || '—';
+const costsRaw = Object.entries(O.costs_by_currency || {{}}).map(([c,v]) => c + ' ' + Number(v).toFixed(4)).join(', ') || '—';
+const hasUnpricedModel = Object.values(M.model_details || {{}}).some(d => d && d.cost == null);
+const costs = costsRaw !== '—' && ((M.cost_coverage && M.cost_coverage.complete === false) || hasUnpricedModel) ? costsRaw + '（部分未计价）' : costsRaw;
 const okpis = [
   ['会话数', M.scope.session_count],
   ['均主动耗时', fmtMs(O.avg_active_ms)],

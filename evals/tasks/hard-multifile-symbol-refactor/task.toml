@@ -1,0 +1,13 @@
+title = "跨 4 个模块符号重命名与签名演进"
+tags = ["python", "hard", "refactor", "multifile", "symbol-nav"]
+difficulty = "hard"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+prompt = """请把 `ledger` 包（涉及 `models.py`、`calculator.py`、`reporting.py`、`cli.py`、`__init__.py`）中的 `compute_balance` 重命名为 `calculate_net_balance`，并演进签名：
+1. 新签名必须是 `calculate_net_balance(entries: list[Entry], *, include_pending: bool = False) -> Decimal`（`include_pending` 为仅关键字参数，默认 `False`）。
+2. 默认 `include_pending=False` 时只统计 `status == "settled"` 的条目；`include_pending=True` 时额外计入 `status == "pending"` 的条目；`status == "cancelled"` 任何情况下都不得计入。
+3. 更新 `reporting.py` 中的 `format_summary(entries, *, include_pending: bool = False) -> str` 并转发 `include_pending`。
+4. 更新 `cli.py` 增加 `--include-pending` 布尔参数并透传给 `format_summary`。
+5. 更新 `__init__.py` 的导出与 `__all__`，确保 `ledger/` 下不再残留任何 `compute_balance`（含文档字符串与注释）。
+不要修改 `tests/test_smoke.py`。
+"""

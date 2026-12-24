@@ -13,11 +13,23 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Sync dependencies
         run: uv sync --frozen --dev
       - name: Ruff lint
         run: uv run ruff check .
       - name: Pyright type check
         run: uv run pyright
+      - name: JS syntax check
+        run: |
+          for f in src/xsgent/web/static/js/*.js; do
+            node --check "$f"
+          done
+      - name: Eval dry-run
+        run: uv run python evals/run.py --dry-run
+      - name: Paired benchmark fake smoke
+        run: uv run python evals/paired_benchmark.py --fake --repeat 2
       - name: Pytest
         run: uv run pytest -q

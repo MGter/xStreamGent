@@ -2,13 +2,377 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypeGuard
 
 from xsgent.app.audit.behavior import behavior_lines
+from xsgent.app.audit.view_model import (
+    build_audit_view_model,
+    build_multi_audit_view_model,
+)
 from xsgent.status import format_elapsed
 
 _BAR_GLYPHS = ("█", "▓", "▒", "░")
 _SPARKS = "▁▂▃▄▅▆▇█"
+
+
+def _is_num(value: Any) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _score_text(value: Any, *, with_denom: bool = False) -> str:
+    if not _is_num(value):
+        return "—"
+    body = f"{value:.1f}" if isinstance(value, float) else str(value)
+    return f"{body}/100" if with_denom else body
+
+
+def _env_val(env: Any) -> Any:
+    return env.get("value") if isinstance(env, dict) else None
+
+
+def _cost_env_text(env: Any) -> str:
+    val = _env_val(env)
+    if not _is_num(val):
+        return "—"
+    cur = str(env.get("currency") or "USD") if isinstance(env, dict) else "USD"
+    suffix = "（部分未计价）" if isinstance(env, dict) and env.get("partial") else ""
+    return f"{cur} {float(val):.4f}{suffix}"
+
+
+def _multi_cost_incomplete(multi: dict[str, Any], costs: dict[str, Any]) -> bool:
+    if not costs:
+        return False
+    cov = multi.get("cost_coverage")
+    if isinstance(cov, dict) and cov.get("complete") is False:
+        return True
+    details = multi.get("model_details") or {}
+    return any(isinstance(d, dict) and d.get("cost") is None for d in details.values())
+
+
+def _view_model_lines(vm: dict[str, Any], *, is_multi: bool = False) -> list[str]:
+    """基于统一指标视图树渲染核心区块（任务/损耗/归因/分类学/目标与压缩/审批安全/多代理）。"""
+    out: list[str] = []
+
+    # 1. 任务成果（tasks.summary）
+    ts = vm.get("tasks_summary") or {}
+    if (
+        ts.get("total_tasks")
+        or _env_val(ts.get("first_time_resolution_rate")) is not None
+        or _env_val(ts.get("cost_per_successful_task")) is not None
+        or _env_val(ts.get("false_completion_rate")) is not None
+    ):
+        out.append("")
+        out.append("任务成果与成本效率：")
+        out.append(
+            f"  任务数 {ts.get('total_tasks', 0)} · 成功 {ts.get('successful_tasks', 0)} · "
+            f"已验证 {ts.get('verified_successful_tasks', 0)} · "
+            f"一次解决率 {_pct(_env_val(ts.get('first_time_resolution_rate')), 1)} · "
+            f"单位成功成本 {_cost_env_text(ts.get('cost_per_successful_task'))} · "
+            f"虚报完成率 {_pct(_env_val(ts.get('false_completion_rate')), 1)}"
+        )
+
+    # 2. 损耗排行榜（Top 5）
+    waste = list(vm.get("waste_leaderboard") or ())
+    if waste:
+        out.append("")
+        out.append("损耗排行榜（Top 5）：")
+        for idx, item in enumerate(waste[:5], start=1):
+            label = item.get("label") or item.get("kind") or "未知"
+            occ = int(item.get("occurrences", 0) or 0)
+            ms_txt = _ms(item.get("extra_ms")) if _is_num(item.get("extra_ms")) else "—"
+            tok = int(item.get("extra_tokens", 0) or 0)
+            basis = str(item.get("basis") or "")
+            out.append(
+                f"  {idx}. {label} · {occ} 次 · 耗时 {ms_txt} · "
+                f"额外 {tok:,} tok" + (f" [{basis}]" if basis else "")
+            )
+
+    # 3. 上下文驻留与冷启动归因
+    ca = (vm.get("context_attribution") or {}).get("attribution") or {}
+    if ca and any(
+        ca.get(k)
+        for k in (
+            "system_prompt_token_steps",
+            "tools_schema_token_steps",
+            "prefix_change_events",
+            "cold_start_tokens_attributed",
+        )
+    ):
+        out.append("")
+        out.append("上下文驻留与冷启动归因：")
+        out.append(
+            f"  系统提示驻留 {int(ca.get('system_prompt_token_steps', 0) or 0):,} tok·step · "
+            f"工具 Schema 驻留 {int(ca.get('tools_schema_token_steps', 0) or 0):,} tok·step · "
+            f"前缀变更 {int(ca.get('prefix_change_events', 0) or 0)} 次 · "
+            f"冷启动归因 {int(ca.get('cold_start_tokens_attributed', 0) or 0):,} tok"
+        )
+        cs_secs = ca.get("cold_start_by_section") or []
+        if cs_secs:
+            top_secs = "、".join(
+                f"{r.get('section')}({int(r.get('uncached_tokens', 0) or 0):,} tok/"
+                f"{int(r.get('count', 0) or 0)}次)"
+                for r in cs_secs[:3]
+                if isinstance(r, dict) and r.get("section")
+            )
+            if top_secs:
+                out.append(f"  冷启动 Top 段：{top_secs}")
+
+    # 4. 失败分类学
+    ft = vm.get("failure_taxonomy") or {}
+    ft_llm = ft.get("llm") or {}
+    ft_trunc = ft.get("truncation") or {}
+    ft_turns = ft.get("turns") or {}
+    ft_tools = ft.get("tools") or {}
+    has_ft = any(
+        [
+            ft_llm.get("by_http_status"),
+            ft_llm.get("by_error_kind"),
+            ft_llm.get("by_retry_reason"),
+            ft_llm.get("param_fallback_count"),
+            ft_llm.get("cancelled_calls"),
+            ft_trunc.get("total"),
+            ft_turns.get("by_error_code"),
+            ft_turns.get("unaccounted_ms_total")
+            if is_multi
+            else ft_turns.get("unaccounted_ms_total") is not None,
+            ft_turns.get("context_assembly_ms_total")
+            if is_multi
+            else ft_turns.get("context_assembly_ms_total") is not None,
+            ft_tools.get("by_error_kind"),
+        ]
+    )
+    if has_ft:
+        out.append("")
+        out.append("失败分类学：")
+        if ft_llm.get("by_http_status"):
+            hs = ", ".join(f"{k}×{v}" for k, v in sorted(ft_llm["by_http_status"].items()))
+            out.append(f"  HTTP 状态：{hs}")
+        if ft_llm.get("by_error_kind"):
+            ek = ", ".join(f"{k}×{v}" for k, v in sorted(ft_llm["by_error_kind"].items()))
+            out.append(f"  LLM 错误码：{ek}")
+        if ft_llm.get("by_retry_reason"):
+            rr = ", ".join(f"{k}×{v}" for k, v in sorted(ft_llm["by_retry_reason"].items()))
+            out.append(f"  重试原因：{rr}")
+        llm_misc: list[str] = []
+        if ft_llm.get("param_fallback_count"):
+            llm_misc.append(f"参数回退 {ft_llm['param_fallback_count']} 次")
+        if ft_llm.get("cancelled_calls"):
+            llm_misc.append(f"取消调用 {ft_llm['cancelled_calls']} 次")
+        if ft_trunc.get("total"):
+            llm_misc.append(
+                f"截断 {ft_trunc['total']} 次（恢复 {ft_trunc.get('recovered_count', 0)}，"
+                f"{_pct(ft_trunc.get('recovery_rate'))}）"
+            )
+        if llm_misc:
+            out.append("  " + " · ".join(llm_misc))
+        if ft_turns.get("by_error_code"):
+            tc_txt = ", ".join(f"{k}×{v}" for k, v in sorted(ft_turns["by_error_code"].items()))
+            out.append(f"  回合错误码：{tc_txt}")
+        if ft_tools.get("by_error_kind"):
+            tk_txt = ", ".join(f"{k}×{v}" for k, v in sorted(ft_tools["by_error_kind"].items()))
+            out.append(f"  工具错误类：{tk_txt}")
+        timing_misc: list[str] = []
+        unacc = ft_turns.get("unaccounted_ms_total")
+        ctx_asm = ft_turns.get("context_assembly_ms_total")
+        if _is_num(unacc) and (not is_multi or unacc > 0):
+            timing_misc.append(f"unaccounted {_ms(unacc)}")
+        if _is_num(ctx_asm) and (not is_multi or ctx_asm > 0):
+            timing_misc.append(f"context_assembly {_ms(ctx_asm)}")
+        if timing_misc:
+            out.append("  未归因与组装耗时：" + " · ".join(timing_misc))
+
+    # 5. 目标验收与压缩决策
+    gc = vm.get("goal_and_compaction") or {}
+    ge = gc.get("goal_evaluations") or {}
+    cd = gc.get("compaction_decisions") or {}
+    if ge.get("total") or cd.get("total"):
+        out.append("")
+        out.append("目标验收与压缩决策：")
+        if ge.get("total"):
+            verdicts = ", ".join(
+                f"{k}×{v}" for k, v in sorted((ge.get("by_verdict") or {}).items())
+            )
+            out.append(
+                f"  目标评估：{ge['total']} 次"
+                + (f"（{verdicts}）" if verdicts else "")
+                + f" · 超预算 {ge.get('budget_overrun_count', 0)} 次"
+            )
+        if cd.get("total"):
+            out.append(
+                f"  压缩决策：共 {cd['total']} 次 · 执行 {cd.get('done', 0)} / "
+                f"跳过 {cd.get('skipped', 0)} / 失败 {cd.get('failed', 0)} · "
+                f"节省 {int(cd.get('tokens_saved_total', 0) or 0):,} tok"
+            )
+
+    # 6. 审批与安全合规
+    asec = vm.get("approval_and_security") or {}
+    ap = asec.get("approval_summary") or {}
+    has_ap = bool(
+        ap.get("total") or ap.get("approvals_remembered_hits") or ap.get("escalated_count")
+    )
+    has_sec = any(
+        asec.get(k)
+        for k in (
+            "sandbox_denials_count",
+            "hook_blocks_count",
+            "rewinds_count",
+            "permission_changes_count",
+            "mcp_external_calls",
+        )
+    )
+    if has_ap or has_sec:
+        out.append("")
+        out.append("审批与安全合规：")
+        if has_ap:
+            out.append(
+                f"  审批：{ap.get('total', 0)} 次 · 拒绝 {ap.get('denied_count', 0)} · "
+                f"取消 {ap.get('cancelled_count', 0)} · "
+                f"记忆命中 {ap.get('approvals_remembered_hits', 0)} · "
+                f"升权 {ap.get('escalated_success_count', 0)}/{ap.get('escalated_count', 0)}"
+                f"（{_pct(ap.get('escalated_success_rate'))}）"
+            )
+        if not is_multi and has_sec:
+            out.append(
+                f"  安全：沙箱拒绝 {asec.get('sandbox_denials_count', 0)} · "
+                f"Hook 拦截 {asec.get('hook_blocks_count', 0)} · "
+                f"回滚 {asec.get('rewinds_count', 0)} · "
+                f"权限变更 {asec.get('permission_changes_count', 0)} · "
+                f"MCP 外部调用 {asec.get('mcp_external_calls', 0)}"
+            )
+
+    # 7. 多代理收益（ROI）
+    ma = vm.get("multi_agent_roi") or {}
+    if is_multi:
+        sub_tot = int(ma.get("subagent_total", 0) or 0)
+        sw = ma.get("swarm") or {}
+        wt = ma.get("worktree_outcomes") or {}
+        if sub_tot or sw.get("sessions") or wt.get("used"):
+            out.append("")
+            out.append("多代理收益（ROI）：")
+            if sub_tot:
+                out.append(
+                    f"  子代理：共 {sub_tot}（{ma.get('subagent_sessions', 0)} 会话）· "
+                    f"完成 {ma.get('subagent_completed', 0)} / "
+                    f"失败 {ma.get('subagent_failed', 0)} / "
+                    f"超时 {ma.get('subagent_timeout', 0)} / "
+                    f"取消 {ma.get('subagent_cancelled', 0)} · "
+                    f"消耗 {int(ma.get('subagent_tokens_total', 0) or 0):,} tok"
+                )
+                fc = ma.get("subagent_failure_codes") or []
+                if fc:
+                    fc_txt = ", ".join(
+                        f"{r.get('failure_code')}×{r.get('count')}"
+                        for r in fc[:5]
+                        if isinstance(r, dict)
+                    )
+                    if fc_txt:
+                        out.append(f"  子代理失败码：{fc_txt}")
+            if wt.get("used"):
+                out.append(
+                    f"  Worktree：{wt.get('merged', 0)}/{wt.get('used', 0)} merged"
+                    f"（合并率 {_pct(wt.get('merge_rate'))}）· "
+                    f"越界 {wt.get('out_of_scope_count', 0)}"
+                )
+            if sw.get("sessions"):
+                out.append(
+                    f"  蜂群：{sw.get('sessions', 0)} 会话 · 任务 {sw.get('tasks_total', 0)} · "
+                    f"通过 {sw.get('review_approvals', 0)} / "
+                    f"退回 {sw.get('review_rejections', 0)} · "
+                    f"消耗 {int(sw.get('total_tokens', 0) or 0):,} tok"
+                )
+    else:
+        ss = ma.get("summary") or {}
+        wt = ma.get("worktree_outcomes") or {}
+        sw = ma.get("swarm") or {}
+        fc = ma.get("failure_codes") or {}
+        if ss.get("count") or sw or wt.get("used") or fc:
+            out.append("")
+            out.append("多代理收益（ROI）：")
+            if ss.get("count"):
+                out.append(
+                    f"  子代理：共 {ss.get('count', 0)} · 完成 {ss.get('completed', 0)} / "
+                    f"失败 {ss.get('failed', 0)} / 超时 {ss.get('timeout', 0)} · "
+                    f"Worktree {ss.get('worktree_used', 0)}"
+                )
+            if fc:
+                fc_txt = ", ".join(f"{k}×{v}" for k, v in sorted(fc.items()))
+                out.append(f"  子代理失败码：{fc_txt}")
+
+    return out
+
+
+def format_audit_increment_text(audit: dict[str, Any]) -> str:
+    """为 `/stats` 生成不重复 Token/缓存/上下文表的审计层增量摘要。"""
+    timing = audit.get("timing") or {}
+    cmds = audit.get("commands") or {}
+    tools = audit.get("tools") or {}
+    diag = audit.get("diagnostics") or {}
+    vm = build_audit_view_model(audit)
+    hs = _score_text(diag.get("health_score"), with_denom=True)
+    findings = diag.get("findings") or []
+
+    lines = [
+        f"审计增量摘要（健康分：{hs} · 审核发现：{len(findings)} 条）",
+        f"  计时分布：主动 {_ms(timing.get('active_ms'))} · "
+        f"审批等待 {_ms(timing.get('approval_wait_ms'))} · "
+        f"会话跨度 {_ms(timing.get('session_span_ms'))}",
+    ]
+    br = timing.get("exclusive_breakdown_ms") or {}
+    if br and (timing.get("active_ms") or 0) > 0:
+        llm_ms = (
+            br.get("llm_ttft", 0)
+            + br.get("llm_reasoning", 0)
+            + br.get("llm_generation", 0)
+            + br.get("llm_retry", 0)
+        )
+        tool_ms = sum(v for k, v in br.items() if k.startswith("tool_"))
+        harn_ms = sum(v for k, v in br.items() if k.startswith("harness_"))
+        lines.append(
+            f"  时间构成：LLM {_ms(llm_ms)} · 工具 {_ms(tool_ms)} "
+            f"(并发 {(timing.get('speedup') or {}).get('tool_parallel', 1.0):.2f}×) · "
+            f"Harness {_ms(harn_ms)}"
+        )
+
+    lines.append(
+        f"  命令与工具错误：命令 ✓{cmds.get('ok', 0)} ✗{cmds.get('failed', 0)} "
+        f"⏱{cmds.get('timeout', 0)} 拒{cmds.get('denied', 0)} 拦{cmds.get('blocked', 0)} · "
+        f"工具错误 {tools.get('errors', 0)}/{tools.get('total', 0)}"
+    )
+    err_tools = [
+        r
+        for r in (tools.get("by_tool") or [])
+        if isinstance(r, dict) and int(r.get("errors", 0) or 0) > 0
+    ]
+    if err_tools:
+        top_err = "、".join(f"{r['tool']}×{r['errors']}" for r in err_tools[:5])
+        lines.append(f"  高频出错工具：{top_err}")
+
+    ts = vm.get("tasks_summary") or {}
+    if (
+        ts.get("total_tasks")
+        or _env_val(ts.get("first_time_resolution_rate")) is not None
+        or _env_val(ts.get("cost_per_successful_task")) is not None
+        or _env_val(ts.get("false_completion_rate")) is not None
+    ):
+        lines.append(
+            f"  任务成果：一次解决率 {_pct(_env_val(ts.get('first_time_resolution_rate')), 1)} · "
+            f"单位成功成本 {_cost_env_text(ts.get('cost_per_successful_task'))} · "
+            f"虚报完成率 {_pct(_env_val(ts.get('false_completion_rate')), 1)}"
+        )
+
+    waste = list(vm.get("waste_leaderboard") or ())
+    if waste:
+        top_waste = "；".join(
+            f"{w.get('label') or w.get('kind')}({int(w.get('occurrences', 0) or 0)}次)"
+            for w in waste[:3]
+        )
+        lines.append(f"  损耗 Top：{top_waste}")
+
+    if findings:
+        for fd in findings[:5]:
+            sev = str(fd.get("severity", "")).upper()
+            lines.append(f"  [{sev:<6}] {fd.get('rule_id')}: {fd.get('summary')}")
+    return "\n".join(lines)
 
 
 def _ms(value: int | float | None) -> str:
@@ -343,12 +707,11 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
     ctx = audit["context_and_cache"]
     diag = audit["diagnostics"]
 
+    vm = build_audit_view_model(audit)
     title = sess.get("title") or sess["id"]
     meta_parts = [
         f"数据完整度：{audit['data_completeness']}",
-        f"健康分：{diag['health_score']}/100"
-        if diag.get("health_score") is not None
-        else "健康分：—",
+        f"健康分：{_score_text(diag.get('health_score'), with_denom=True)}",
         f"审核状态：{audit['review']['status']}",
     ]
     if sess.get("task_archetype"):
@@ -427,7 +790,9 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
     lines.extend(behavior_lines(audit.get("model_behavior", {})))
     if tc.get("cost"):
         c = tc["cost"]
-        lines.append(f"  估算费用：{c['currency']} {c['total_cost']:.6f}")
+        cost_cov = vm["overview"].get("cost_coverage") or {}
+        partial_note = "（部分未计价）" if cost_cov.get("complete") is False else ""
+        lines.append(f"  估算费用：{c['currency']} {c['total_cost']:.6f}{partial_note}")
 
     # 命令执行
     lines.append("")
@@ -497,6 +862,7 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
     lines.extend(_discovery_filter_text_lines(audit))
     lines.extend(_llm_reliability_text_lines(audit))
     lines.extend(_collab_text_lines(audit))
+    lines.extend(_view_model_lines(vm, is_multi=False))
 
     # 审核发现
     if diag["findings"]:
@@ -589,14 +955,15 @@ def format_multi_text(
         hit_text = f"{hit:.0%}" if isinstance(hit, int | float) else "—"
         costs = overall.get("costs_by_currency") or {}
         cost_text = ", ".join(f"{cur} {val:.4f}" for cur, val in costs.items()) if costs else "—"
+        if _multi_cost_incomplete(multi, costs):
+            cost_text += "（部分未计价）"
         lines.append(
             f"  总体：主动均耗时 {_ms(overall.get('avg_active_ms'))} · "
             f"总 Token {overall.get('tokens_total', 0):,} · 缓存命中 {hit_text} · "
             f"命令失败率 {_pct(overall.get('cmd_fail_rate'))} · 费用 {cost_text}"
         )
         sw = multi.get("skill_window") or {}
-        hs_avg = overall.get("health_score_avg")
-        hs_text = str(hs_avg) if hs_avg is not None else "—"
+        hs_text = _score_text(overall.get("health_score_avg"))
         if sw:
             lines.append(
                 f"  健康分均值：{hs_text} · "
@@ -690,7 +1057,7 @@ def format_multi_text(
                 f"均tok {int(row.get('avg_tokens') or 0):>8,} · "
                 f"验证覆盖 {_pct(row.get('verify_coverage_rate')):>4} · "
                 f"首过 {_pct(row.get('first_pass_verify_rate')):>4} · "
-                f"健康 {row.get('health_score_avg', '—')}"
+                f"健康 {_score_text(row.get('health_score_avg'))}"
             )
 
     by_ver = multi.get("by_harness_version") or {}
@@ -705,7 +1072,7 @@ def format_multi_text(
                 f"首过 {_pct(row.get('first_pass_verify_rate')):>4} · "
                 f"失败 {_pct(row.get('cmd_fail_rate')):>4} · "
                 f"重试 {row.get('retry_count', 0)} · "
-                f"健康 {row.get('health_score_avg', '—')}"
+                f"健康 {_score_text(row.get('health_score_avg'))}"
             )
 
     by_proto = multi.get("by_protocol") or {}
@@ -792,6 +1159,9 @@ def format_multi_text(
         lines.append("")
         lines.append("结果与上下文 ROI 总览：")
         lines.extend(roi_lines)
+
+    vm = build_multi_audit_view_model(multi)
+    lines.extend(_view_model_lines(vm, is_multi=True))
 
     if by_model and details:
         for mname, d in details.items():

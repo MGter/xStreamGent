@@ -1,3 +1,5 @@
+tags = ["python", "refactor", "multifile"]
+difficulty = "medium"
 title = "跨文件重命名函数"
 prompt = "把 inventory/store.py 里的函数 fetch_data 重命名为 load_records，并更新项目里所有引用它的地方（导入、调用、文档字符串里的提及也一起改）。改完后 python main.py 的输出应保持不变。"
 timeout = 600

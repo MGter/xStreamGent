@@ -97,8 +97,14 @@ def generate_eval_skeleton(
     turn_id: str | None = None,
     out_root: Path | None = None,
     dry_run: bool = False,
+    check_command: str | None = None,
 ) -> dict[str, Any]:
-    """将指定会话（或回合）脱敏转化为可被 ``evals/run.py`` 识别的任务骨架，并回填审核关联。"""
+    """将指定会话（或回合）脱敏转化为可被 ``evals/run.py`` 识别的任务骨架，并回填审核关联。
+
+    当传入 ``check_command`` 时生成可直接执行的回归 ``check.py``；
+    否则生成包含 ``EXIT_DRAFT_TODO = 2`` 与 ``provenance.json`` 读取逻辑的待补全骨架，
+    供 ``evals/run.py --dry-run`` 清晰识别为 ``draft`` 而非普通失败任务。
+    """
     slug = _safe_slug(name)
     audit = build_session_audit(store, session_id, include_messages=True)
     ws = audit["session"].get("cwd") or ""
@@ -121,14 +127,26 @@ def generate_eval_skeleton(
         if (turn_id is None or r.get("turn_id") == turn_id)
         and r.get("status") in ("failed", "timeout")
     ]
-    payload = {"prompt": prompt, "failed_commands": failed_cmds}
+    raw_check_cmd = check_command.strip() if isinstance(check_command, str) else ""
+    is_draft = not raw_check_cmd
+    payload: dict[str, Any] = {"prompt": prompt, "failed_commands": failed_cmds}
+    if raw_check_cmd:
+        payload["check_command"] = raw_check_cmd
     report = dry_run_scan(payload, profile="strict", workspace=ws)
     target_dir = (out_root if out_root is not None else Path("evals/tasks")) / slug
 
     if dry_run:
-        return {"task_dir": str(target_dir), "redaction": report.to_dict(), "written": False}
+        return {
+            "task_dir": str(target_dir),
+            "redaction": report.to_dict(),
+            "written": False,
+            "draft": is_draft,
+        }
 
     redacted_prompt = redact_text(prompt, profile="strict", workspace=ws)
+    redacted_check_cmd = (
+        redact_text(raw_check_cmd, profile="strict", workspace=ws) if raw_check_cmd else ""
+    )
     check_hint = failed_cmds[0]["command_prefix"] if failed_cmds else "pytest -q"
     target_dir.mkdir(parents=True, exist_ok=True)
     (target_dir / "files").mkdir(exist_ok=True)
@@ -137,6 +155,8 @@ def generate_eval_skeleton(
     task_toml = (
         f'title = "Regression: {slug}"\n'
         f"timeout = 300\n"
+        f'tags = ["regression", "to-eval"]\n'
+        f'difficulty = "hard"\n'
         f'check = "{{python}} {{task_dir}}/check.py"\n'
         f"prompt = '''\n{redacted_prompt[:2000]}\n'''\n"
     )
@@ -147,16 +167,67 @@ def generate_eval_skeleton(
     (target_dir / "solution" / "README.txt").write_text(
         "请在此放入参考解文件（覆盖 files/ 后 check.py 须通过）。\n", encoding="utf-8"
     )
-    check_py = (
-        '"""自动生成的回归检查脚本骨架：请补充针对最小复现的断言。"""\n'
-        "from __future__ import annotations\n\n"
-        "import sys\n\n"
-        f"# 参考原失败命令：{check_hint}\n"
-        "if __name__ == '__main__':\n"
-        "    # TODO: 替换成真实最小复现断言后删除下面的 SystemExit(2)\n"
-        "    sys.stderr.write('TODO: 尚未补全回归检查断言（to-eval 骨架）\\n')\n"
-        "    sys.exit(2)\n"
-    )
+    if redacted_check_cmd:
+        check_py = (
+            '"""由 to-eval 自动生成的回归检查脚本（执行显式验证命令）。"""\n'
+            "from __future__ import annotations\n\n"
+            "import json\n"
+            "import subprocess\n"
+            "import sys\n"
+            "from pathlib import Path\n\n"
+            f"CHECK_COMMAND = {redacted_check_cmd!r}\n\n"
+            "def _load_provenance() -> dict:\n"
+            "    path = Path(__file__).resolve().parent / 'provenance.json'\n"
+            "    if not path.is_file():\n"
+            "        return {}\n"
+            "    try:\n"
+            "        data = json.loads(path.read_text(encoding='utf-8'))\n"
+            "        return data if isinstance(data, dict) else {}\n"
+            "    except (OSError, json.JSONDecodeError):\n"
+            "        return {}\n\n"
+            "if __name__ == '__main__':\n"
+            "    _ = _load_provenance()\n"
+            "    proc = subprocess.run(\n"
+            "        CHECK_COMMAND,\n"
+            "        shell=True,\n"
+            "        cwd=Path.cwd(),\n"
+            "        capture_output=True,\n"
+            "        text=True,\n"
+            "        check=False,\n"
+            "    )\n"
+            "    if proc.stdout:\n"
+            "        sys.stdout.write(proc.stdout)\n"
+            "    if proc.stderr:\n"
+            "        sys.stderr.write(proc.stderr)\n"
+            "    sys.exit(proc.returncode)\n"
+        )
+    else:
+        check_py = (
+            '"""自动生成的回归检查脚本骨架：请补充针对最小复现的断言。"""\n'
+            "from __future__ import annotations\n\n"
+            "import json\n"
+            "import sys\n"
+            "from pathlib import Path\n\n"
+            "EXIT_DRAFT_TODO = 2\n\n"
+            f"# 参考原失败命令：{check_hint}\n"
+            "def _load_provenance() -> dict:\n"
+            "    path = Path(__file__).resolve().parent / 'provenance.json'\n"
+            "    if not path.is_file():\n"
+            "        return {}\n"
+            "    try:\n"
+            "        data = json.loads(path.read_text(encoding='utf-8'))\n"
+            "        return data if isinstance(data, dict) else {}\n"
+            "    except (OSError, json.JSONDecodeError):\n"
+            "        return {}\n\n"
+            "if __name__ == '__main__':\n"
+            "    prov = _load_provenance()\n"
+            "    src = prov.get('source_session', 'unknown')\n"
+            "    # TODO: 替换成真实最小复现断言后删除下面的 EXIT_DRAFT_TODO 退出逻辑\n"
+            "    sys.stderr.write(\n"
+            "        f'TODO: 尚未补全回归检查断言（to-eval 骨架，来源会话 {src}）\\n'\n"
+            "    )\n"
+            "    sys.exit(EXIT_DRAFT_TODO)\n"
+        )
     (target_dir / "check.py").write_text(check_py, encoding="utf-8")
     (target_dir / "provenance.json").write_text(
         json.dumps(
@@ -165,6 +236,8 @@ def generate_eval_skeleton(
                 "source_turn": turn_id,
                 "redaction": report.to_dict(),
                 "failed_count": len(failed_cmds),
+                "draft": is_draft,
+                "check_command": redacted_check_cmd or None,
             },
             ensure_ascii=False,
             indent=2,
@@ -177,8 +250,35 @@ def generate_eval_skeleton(
         session_id,
         verdict="actionable",
         reviewer="to-eval",
-        note=f"已生成回归评测任务骨架：{slug}",
+        note=f"已生成回归评测任务{'骨架' if is_draft else ''}：{slug}",
         tags=["to-eval"],
         linked_eval_task=slug,
     )
-    return {"task_dir": str(target_dir), "redaction": report.to_dict(), "written": True}
+    return {
+        "task_dir": str(target_dir),
+        "redaction": report.to_dict(),
+        "written": True,
+        "draft": is_draft,
+    }
+
+
+def export_session_to_eval(
+    store: SessionStore,
+    session_id: str,
+    *,
+    name: str,
+    turn_id: str | None = None,
+    out_root: Path | None = None,
+    dry_run: bool = False,
+    check_command: str | None = None,
+) -> dict[str, Any]:
+    """``generate_eval_skeleton`` 的语义化别名，便于外部评测闭环调用。"""
+    return generate_eval_skeleton(
+        store,
+        session_id,
+        name=name,
+        turn_id=turn_id,
+        out_root=out_root,
+        dry_run=dry_run,
+        check_command=check_command,
+    )

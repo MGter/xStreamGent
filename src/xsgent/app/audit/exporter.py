@@ -5,15 +5,17 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import tarfile
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from xsgent.agent.session import SessionStore
 from xsgent.app.audit.aggregator import build_session_audit
-from xsgent.app.audit.charts_html import render_audit_html
-from xsgent.app.audit.charts_text import format_audit_text
+from xsgent.app.audit.charts_html import render_audit_html, render_multi_html
+from xsgent.app.audit.charts_text import format_audit_text, format_multi_text
 from xsgent.app.audit.redact import (
     RedactProfile,
     RedactReport,
@@ -249,3 +251,49 @@ def export_session_audit(
             tf.addfile(info, io.BytesIO(manifest_bytes))
 
     return {"dry_run": False, "output": str(target), "format": fmt, "redaction": report.to_dict()}
+
+
+_SAFE_TAG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def export_multi_bundle(
+    multi_doc: dict[str, Any],
+    *,
+    out_path: Path | None = None,
+    since_tag: str = "all",
+) -> dict[str, Any]:
+    """将跨会话审计报告打包为 `.zip`（含 json / html / md / manifest.json）。"""
+    safe_tag = _SAFE_TAG_RE.sub("-", (since_tag or "all").strip()).strip("-") or "all"
+    target = out_path if out_path is not None else Path(f"audit-multi-{safe_tag}.zip")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    json_bytes = (json.dumps(multi_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    html_bytes = render_multi_html(multi_doc).encode("utf-8")
+    md_bytes = (format_multi_text(multi_doc, by_model=True) + "\n").encode("utf-8")
+
+    files = {
+        "audit-multi.json": json_bytes,
+        "audit-multi.html": html_bytes,
+        "audit-multi.md": md_bytes,
+    }
+    manifest = {
+        "schema_version": "1.0",
+        "kind": "multi",
+        "scope": multi_doc.get("scope") or {},
+        "exported_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "redaction": multi_doc.get("redaction") or {},
+        "sha256": {name: _sha256_bytes(data) for name, data in files.items()},
+    }
+    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in files.items():
+            zf.writestr(name, data)
+        zf.writestr("manifest.json", manifest_bytes)
+
+    return {
+        "dry_run": False,
+        "output": str(target),
+        "format": "bundle",
+        "redaction": multi_doc.get("redaction") or {},
+    }

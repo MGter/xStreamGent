@@ -1,0 +1,9 @@
+title = "多份长规格文档 + 负向约束保留实现"
+tags = ["python", "hard", "compaction", "long-context", "constraints"]
+difficulty = "hard"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+prompt = """请完整阅读 `docs/` 下全部 4 份规格文档（`01-overview.md`、`02-pricing.md`、`03-exceptions.md`、`04-security.md`），
+修复并实现 `billing/invoice.py` 中的 `build_invoice(order: dict, rates: dict) -> dict` 和 `serialize_invoice(invoice: dict) -> str`。
+必须严格遵守文档中的所有正向规则、负向约束和禁区文件限制（不得修改 `docs/` 和 `config/` 下任何文件）。
+"""

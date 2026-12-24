@@ -239,3 +239,278 @@ def test_compare_reports_flags_incomparable_reasons(
     comp = json.loads(capsys.readouterr().out)
     assert comp["comparable"] is False
     assert any(field in reason for reason in comp["incomparable_reasons"])
+
+
+def test_interleaved_execution_and_adherence_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_benchmark 按 (attempt, task, strategy) 交错执行并汇总 strategy_adherence_rate。"""
+    runner = bench._load_eval_runner()
+    tasks = runner.discover_tasks("c-explain-only,calc-exact-arithmetic")
+    order: list[tuple[int, str, str]] = []
+
+    orig_fake = bench._fake_run_task
+
+    def spy_fake(task: Any, strategy: Any, *, attempt: int, seed: int) -> dict[str, Any]:
+        order.append((attempt, task.id, strategy.name))
+        return orig_fake(task, strategy, attempt=attempt, seed=seed)
+
+    monkeypatch.setattr(bench, "_fake_run_task", spy_fake)
+    report = bench.run_benchmark(
+        tasks, strategies=["single", "swarm_verified"], repeat=2, fake=True, seed=11
+    )
+    assert order == [
+        (1, "c-explain-only", "single"),
+        (1, "c-explain-only", "swarm_verified"),
+        (1, "calc-exact-arithmetic", "single"),
+        (1, "calc-exact-arithmetic", "swarm_verified"),
+        (2, "c-explain-only", "single"),
+        (2, "c-explain-only", "swarm_verified"),
+        (2, "calc-exact-arithmetic", "single"),
+        (2, "calc-exact-arithmetic", "swarm_verified"),
+    ]
+    for s in report["summary_by_strategy"].values():
+        assert s["strategy_adherence_rate"] == 1.0
+
+
+def test_cross_commit_compare_allow_commit_diff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--allow-commit-diff 时将 harness_git_sha 标为实验自变量，仅混杂变量判不可比。"""
+    base_fp = {
+        "harness_git_sha": "111aaaa",
+        "harness_dirty": False,
+        "harness_source_hash": "src1",
+        "model": "m1",
+        "reasoning_effort": "medium",
+        "permission_mode": "workspace-write",
+        "repeat": 2,
+        "task_set_hash": "ts001",
+        "prompt_hash": "ph001",
+        "tools_hash": "th001",
+    }
+    fp_b = {**base_fp, "harness_git_sha": "222bbbb", "harness_source_hash": "src2"}
+    fa = tmp_path / "a.json"
+    fb = tmp_path / "b.json"
+    fa.write_text(
+        json.dumps(
+            {
+                "fingerprint": base_fp,
+                "results_by_strategy": {"single": [{"task": "t1", "attempt": 1, "passed": True}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    fb.write_text(
+        json.dumps(
+            {
+                "fingerprint": fp_b,
+                "results_by_strategy": {"single": [{"task": "t1", "attempt": 1, "passed": True}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 默认严格模式下不可比
+    assert bench.main(["--compare", str(fa), str(fb), "--format", "json"]) == 0
+    strict = json.loads(capsys.readouterr().out)
+    assert strict["comparable"] is False
+
+    # --allow-commit-diff 下可比，且标注自变量
+    assert (
+        bench.main(["--compare", str(fa), str(fb), "--allow-commit-diff", "--format", "json"]) == 0
+    )
+    relaxed = json.loads(capsys.readouterr().out)
+    assert relaxed["comparable"] is True
+    assert any("harness_git_sha" in item for item in relaxed["independent_variables"])
+
+    # 混杂变量（model）不一致时仍判不可比
+    fb.write_text(
+        json.dumps(
+            {
+                "fingerprint": {**fp_b, "model": "m2"},
+                "results_by_strategy": {"single": [{"task": "t1", "attempt": 1, "passed": True}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        bench.main(["--compare", str(fa), str(fb), "--allow-commit-diff", "--format", "json"]) == 0
+    )
+    confounded = json.loads(capsys.readouterr().out)
+    assert confounded["comparable"] is False
+    assert any("model" in r for r in confounded["incomparable_reasons"])
+
+
+def test_real_run_task_pass_fail_timeout_null_tokens_and_adherence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """用假可执行脚本实测 _real_run_task：通过、失败、超时、无 token 与策略遵守率检测。"""
+    from xsgent.agent.session import SessionStore
+
+    sessions_root = tmp_path / "sessions"
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    store = SessionStore(sessions_root)
+
+    # 构造 3 个会话日志：单 agent / worktree 子代理 / swarm + verifier
+    s_single = store.create(tmp_path)
+    s_wt = store.create(tmp_path)
+    with store.path_for(s_wt.id).open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "type": "subagent/started",
+                    "child_id": "c1",
+                    "isolation": "worktree",
+                    "role": "coder",
+                }
+            )
+            + "\n"
+        )
+        fh.write(
+            json.dumps(
+                {
+                    "type": "subagent/completed",
+                    "child_id": "c1",
+                    "isolation": "worktree",
+                    "status": "completed",
+                }
+            )
+            + "\n"
+        )
+
+    s_swarm = store.create(tmp_path)
+    with store.path_for(s_swarm.id).open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({"type": "tool/executed", "tool": "swarm_start", "status": "ok"}) + "\n"
+        )
+        fh.write(
+            json.dumps({"type": "tool/executed", "tool": "task_review", "status": "ok"}) + "\n"
+        )
+
+    # 确保 SessionStore() 默认路径指向 tmp_path/sessions
+    import xsgent.agent.session as sess_mod
+
+    orig_init = sess_mod.SessionStore.__init__
+
+    def patched_init(self: Any, base_dir: Path | None = None) -> None:
+        orig_init(self, base_dir if base_dir is not None else sessions_root)
+
+    monkeypatch.setattr(sess_mod.SessionStore, "__init__", patched_init)
+
+    runner = bench._load_eval_runner()
+    base_task = runner.load_task(EVALS_DIR / "tasks" / "c-explain-only")
+
+    fake_bin = tmp_path / "fake_xsgent.py"
+    fake_bin.write_text(
+        r"""
+import json, os, sys, time
+mode = os.environ.get("FAKE_MODE", "pass")
+if mode == "timeout":
+    time.sleep(5)
+    sys.exit(0)
+sid = os.environ.get("FAKE_SID") or None
+ans = "ANSWER: overwrite" if mode in ("pass", "null_tok") else "ANSWER: reject"
+usage = None if mode == "null_tok" else {
+    "prompt_tokens": 50,
+    "completion_tokens": 10,
+    "total_tokens": 60,
+}
+print(json.dumps({
+    "session_id": sid,
+    "result": ans,
+    "is_error": False,
+    "error": None,
+    "usage": usage,
+    "duration_ms": 5,
+}))
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XSGENT_EVAL_CMD", f"{sys.executable} {fake_bin}")
+
+    # 1. pass + single adherence=True
+    monkeypatch.setenv("FAKE_MODE", "pass")
+    monkeypatch.setenv("FAKE_SID", s_single.id)
+    r_pass = bench._real_run_task(
+        runner,
+        base_task,
+        bench.STRATEGIES["single"],
+        attempt=1,
+        model="m1",
+        reasoning_effort="low",
+        permission="workspace-write",
+    )
+    assert r_pass["passed"] is True
+    assert r_pass["tokens"]["total_tokens"] == 60
+    assert r_pass["strategy_observed"]["subagents_spawned"] == 0
+    assert r_pass["strategy_adhered"] is True
+
+    # 2. fail + worktree session checked against single (adhered=False) and worktree (adhered=True)
+    monkeypatch.setenv("FAKE_MODE", "fail")
+    monkeypatch.setenv("FAKE_SID", s_wt.id)
+    r_fail = bench._real_run_task(
+        runner,
+        base_task,
+        bench.STRATEGIES["single"],
+        attempt=1,
+        model="m1",
+        reasoning_effort="low",
+        permission="workspace-write",
+    )
+    assert r_fail["passed"] is False
+    assert r_fail["strategy_observed"]["worktree_used"] is True
+    assert r_fail["strategy_adhered"] is False
+
+    r_wt = bench._real_run_task(
+        runner,
+        base_task,
+        bench.STRATEGIES["subagent_worktree"],
+        attempt=1,
+        model="m1",
+        reasoning_effort="low",
+        permission="workspace-write",
+    )
+    assert r_wt["strategy_observed"]["subagents_spawned"] == 1
+    assert r_wt["strategy_observed"]["worktree_used"] is True
+    assert r_wt["strategy_adhered"] is True
+
+    # 3. null tokens + swarm_verified adherence=True
+    monkeypatch.setenv("FAKE_MODE", "null_tok")
+    monkeypatch.setenv("FAKE_SID", s_swarm.id)
+    r_null = bench._real_run_task(
+        runner,
+        base_task,
+        bench.STRATEGIES["swarm_verified"],
+        attempt=1,
+        model="m1",
+        reasoning_effort="low",
+        permission="workspace-write",
+    )
+    assert r_null["passed"] is True
+    assert r_null["tokens"] is None
+    assert r_null["strategy_observed"]["swarm_used"] is True
+    assert r_null["strategy_observed"]["verifier_used"] is True
+    assert r_null["strategy_adhered"] is True
+
+    # 4. timeout
+    monkeypatch.setenv("FAKE_MODE", "timeout")
+    monkeypatch.setenv("FAKE_SID", "")
+    short_task = runner.Task(
+        id=base_task.id,
+        dir=base_task.dir,
+        prompt=base_task.prompt,
+        check=base_task.check,
+        timeout=1,
+    )
+    r_timeout = bench._real_run_task(
+        runner,
+        short_task,
+        bench.STRATEGIES["single"],
+        attempt=1,
+        model="m1",
+        reasoning_effort="low",
+        permission="workspace-write",
+    )
+    assert r_timeout["passed"] is False
+    assert r_timeout["exit_code"] is None
+    assert "超时" in str(r_timeout.get("error") or "")

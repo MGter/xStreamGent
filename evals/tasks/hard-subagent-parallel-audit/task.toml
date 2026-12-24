@@ -1,0 +1,11 @@
+title = "3 个独立子系统并行排查与跨模块集成修复"
+tags = ["python", "hard", "subagent", "audit", "integration"]
+difficulty = "hard"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+prompt = """`services/` 下有 3 个独立子系统（可并行排查）以及 `gateway.py` 集成入口：
+1. `services/auth.py`：`verify_token(token, now, secret)` 存在签名校验绕过与过期时间边界错误（应接受 `now <= exp`，允许恒定时间 HMAC-SHA256 比较，拒绝篡改和过期 token）。
+2. `services/quota.py`：`QuotaTracker.consume(tenant, cost)` 在配额不足时仍然扣减余额并允许负数余额；必须保证原子性（失败时余额完全不变）且拒绝 `cost <= 0`。
+3. `services/audit_log.py`：`AuditLog.append(event)` 错误地保留了明文 `email`/`token` 字段且哈希链计算未包含前一条哈希 `prev_hash`（首条 `prev_hash="GENESIS"`）。
+修复以上 3 个子系统，确保 `services/gateway.py` 集成调用全部正确；不要修改 `services/gateway.py`。
+"""

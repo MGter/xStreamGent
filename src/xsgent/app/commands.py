@@ -731,28 +731,386 @@ async def _handle_export(ctx: CommandContext, argument: str) -> CommandResult:
     return CommandResult(ctx.session)
 
 
+_AUDIT_SUBCOMMANDS = (
+    "summary",
+    "full",
+    "security",
+    "rsi",
+    "export",
+    "multi",
+    "compare",
+    "review",
+    "to-eval",
+)
+_AUDIT_SUB_FLAGS: dict[str, tuple[str, ...]] = {
+    "multi": ("--since", "--archetype", "--by-model", "--model"),
+    "compare": (
+        "--split-date",
+        "--from-commit",
+        "--to-commit",
+        "--from-version",
+        "--to-version",
+        "--model",
+        "--archetype",
+        "--since",
+    ),
+    "review": (
+        "--approve",
+        "--flag",
+        "--actionable",
+        "--tag",
+        "--linked-commit",
+        "--linked-eval-task",
+        "--show",
+    ),
+    "to-eval": ("--name", "--turn-id", "--check-cmd", "--dry-run"),
+    "export": ("--format",),
+}
+
+
+def _complete_audit(_ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    if not args:
+        return _filter(_AUDIT_SUBCOMMANDS, prefix)
+    sub = args[0].lower()
+    flags = _AUDIT_SUB_FLAGS.get(sub, ())
+    return _filter(flags, prefix) if flags else []
+
+
 async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
+    import shlex
+
     from xsgent.app.audit import (
+        append_review_entry,
+        build_cohort_comparison,
+        build_multi_session_audit,
         build_rsi_report,
         build_session_audit,
         default_audit_filename,
         export_session_audit,
         format_audit_text,
+        format_cohort_text,
+        format_multi_text,
         format_rsi_markdown,
+        generate_eval_skeleton,
+        load_review,
+        parse_since_days,
         redact_audit_payload,
     )
 
-    sub = (argument.strip().split()[0].lower()) if argument.strip() else "summary"
+    try:
+        tokens = shlex.split(argument.strip()) if argument.strip() else []
+    except ValueError as exc:
+        ctx.renderer.error(f"参数解析失败：{exc}")
+        return CommandResult(ctx.session)
+
+    sub = tokens[0].lower() if tokens else "summary"
+    rest = tokens[1:]
+
+    def _next_val(idx: int, flag: str) -> tuple[str | None, int]:
+        if idx + 1 >= len(rest):
+            ctx.renderer.error(f"参数 {flag} 缺少取值。")
+            return None, idx + 1
+        return rest[idx + 1], idx + 2
+
     if sub == "rsi":
         raw = build_rsi_report(ctx.store, since_days=14.0, cwd=ctx.root)
         report, _ = redact_audit_payload(raw, profile="standard", workspace=str(ctx.root))
         ctx.renderer.info(format_rsi_markdown(report))
         return CommandResult(ctx.session)
+
     if sub == "export":
-        target = ctx.root.resolve() / default_audit_filename(ctx.session.id, "html")
-        res = export_session_audit(ctx.store, ctx.session.id, fmt="html", out_path=target)
-        ctx.renderer.info(f"已导出交互 HTML 审计报告：{res['output']}")
+        fmt = "html"
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--format":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                fmt = val.lower()
+            else:
+                idx += 1
+        if fmt not in ("json", "md", "html", "bundle"):
+            ctx.renderer.error(f"不支持的导出格式：{fmt}（可选 json / md / html / bundle）")
+            return CommandResult(ctx.session)
+        target = ctx.root.resolve() / default_audit_filename(ctx.session.id, fmt)  # type: ignore[arg-type]
+        res = export_session_audit(ctx.store, ctx.session.id, fmt=fmt, out_path=target)  # type: ignore[arg-type]
+        ctx.renderer.info(f"已导出会话审计报告（{fmt}）：{res['output']}")
         return CommandResult(ctx.session)
+
+    if sub == "multi":
+        since: str | None = None
+        archetype: str | None = None
+        model_filter: str | None = None
+        by_model = False
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--since":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                since = val
+            elif tok == "--archetype":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                archetype = val
+            elif tok == "--model":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                model_filter = val
+            elif tok == "--by-model":
+                by_model = True
+                idx += 1
+            else:
+                idx += 1
+        try:
+            since_days = (
+                None if (since is None or since.lower() == "all") else parse_since_days(since)
+            )
+        except ValueError:
+            ctx.renderer.error(f"无效的 --since 参数：{since}")
+            return CommandResult(ctx.session)
+        multi_doc = build_multi_session_audit(
+            ctx.store,
+            since_days=since_days,
+            cwd=ctx.root,
+            archetype=archetype,
+        )
+        ctx.renderer.info(
+            format_multi_text(multi_doc, model=model_filter, by_model=by_model)
+        )
+        return CommandResult(ctx.session)
+
+    if sub == "compare":
+        split_date: str | None = None
+        from_commit: str | None = None
+        to_commit: str | None = None
+        from_version: str | None = None
+        to_version: str | None = None
+        model_filter = None
+        archetype = None
+        since = None
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--split-date":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                split_date = val
+            elif tok == "--from-commit":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                from_commit = val
+            elif tok == "--to-commit":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                to_commit = val
+            elif tok == "--from-version":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                from_version = val
+            elif tok == "--to-version":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                to_version = val
+            elif tok == "--model":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                model_filter = val
+            elif tok == "--archetype":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                archetype = val
+            elif tok == "--since":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                since = val
+            else:
+                idx += 1
+        if not any([split_date, from_commit, to_commit, from_version, to_version]):
+            ctx.renderer.error(
+                "请至少提供一种切片参数：--split-date YYYY-MM-DD、"
+                "--from-commit/--to-commit 或 --from-version/--to-version。"
+            )
+            return CommandResult(ctx.session)
+        if split_date is not None:
+            try:
+                datetime.strptime(split_date, "%Y-%m-%d")
+            except ValueError:
+                ctx.renderer.error(f"--split-date 格式须为 YYYY-MM-DD：{split_date}")
+                return CommandResult(ctx.session)
+        try:
+            since_days = (
+                None if (since is None or since.lower() == "all") else parse_since_days(since)
+            )
+            raw_cmp = build_cohort_comparison(
+                ctx.store,
+                split_date=split_date,
+                from_commit=from_commit,
+                to_commit=to_commit,
+                from_version=from_version,
+                to_version=to_version,
+                since_days=since_days,
+                cwd=ctx.root,
+                model=model_filter,
+                archetype=archetype,
+            )
+        except ValueError as exc:
+            ctx.renderer.error(f"Cohort 对比失败：{exc}")
+            return CommandResult(ctx.session)
+        cleaned, _ = redact_audit_payload(
+            raw_cmp, profile="standard", workspace=str(ctx.root)
+        )
+        ctx.renderer.info(format_cohort_text(cleaned))
+        return CommandResult(ctx.session)
+
+    if sub == "review":
+        approve = False
+        show = False
+        flag_note: str | None = None
+        action_note: str | None = None
+        linked_commit: str | None = None
+        linked_eval_task: str | None = None
+        tags: list[str] = []
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--approve":
+                approve = True
+                idx += 1
+            elif tok == "--show":
+                show = True
+                idx += 1
+            elif tok == "--flag":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                flag_note = val
+            elif tok == "--actionable":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                action_note = val
+            elif tok == "--tag":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                tags.append(val)
+            elif tok == "--linked-commit":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                linked_commit = val
+            elif tok == "--linked-eval-task":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                linked_eval_task = val
+            else:
+                idx += 1
+        if show or (not approve and flag_note is None and action_note is None):
+            rev = load_review(ctx.store, ctx.session.id)
+            ctx.renderer.info(json.dumps(rev, ensure_ascii=False, indent=2))
+            return CommandResult(ctx.session)
+        rev_doc: dict[str, Any] | None = None
+        if approve:
+            rev_doc = append_review_entry(
+                ctx.store,
+                ctx.session.id,
+                verdict="approved",
+                tags=tags,
+                linked_commit=linked_commit,
+                linked_eval_task=linked_eval_task,
+            )
+        if flag_note is not None:
+            rev_doc = append_review_entry(
+                ctx.store,
+                ctx.session.id,
+                verdict="flagged",
+                note=flag_note,
+                tags=tags,
+                linked_commit=linked_commit,
+                linked_eval_task=linked_eval_task,
+            )
+        if action_note is not None:
+            rev_doc = append_review_entry(
+                ctx.store,
+                ctx.session.id,
+                verdict="actionable",
+                note=action_note,
+                tags=tags,
+                linked_commit=linked_commit,
+                linked_eval_task=linked_eval_task,
+            )
+        assert rev_doc is not None
+        ctx.renderer.info(
+            f"已记录审核结论：{ctx.session.id}（状态：{rev_doc['status']}，"
+            f"共 {len(rev_doc['entries'])} 条记录）"
+        )
+        return CommandResult(ctx.session)
+
+    if sub == "to-eval":
+        eval_name = f"audit-{ctx.session.id[:12]}"
+        turn_id: str | None = None
+        check_command: str | None = None
+        dry_run = False
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--name":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                eval_name = val
+            elif tok == "--turn-id":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                turn_id = val
+            elif tok == "--check-cmd":
+                val, idx = _next_val(idx, tok)
+                if val is None:
+                    return CommandResult(ctx.session)
+                check_command = val.strip() or None
+            elif tok == "--dry-run":
+                dry_run = True
+                idx += 1
+            else:
+                idx += 1
+        candidate_root = ctx.root / "evals" / "tasks"
+        out_root = candidate_root if candidate_root.is_dir() else None
+        try:
+            res = generate_eval_skeleton(
+                ctx.store,
+                ctx.session.id,
+                name=eval_name,
+                turn_id=turn_id,
+                out_root=out_root,
+                dry_run=dry_run,
+                check_command=check_command,
+            )
+        except (SessionError, ValueError, OSError) as exc:
+            ctx.renderer.error(f"生成回归评测骨架失败：{exc}")
+            return CommandResult(ctx.session)
+        red = res.get("redaction") or {}
+        mode_txt = "预审（未写盘）" if dry_run else "已生成"
+        ctx.renderer.info(
+            f"to-eval {mode_txt}：{res['task_dir']}（脱敏 {red.get('profile', 'strict')}，"
+            f"命中 {red.get('hits', 0)} 处）"
+        )
+        return CommandResult(ctx.session)
+
     try:
         doc = build_session_audit(ctx.store, ctx.session.id)
     except SessionError as exc:
@@ -1282,8 +1640,10 @@ _SPECS: tuple[CommandSpec, ...] = (
     _spec("/prompt", "查看当前会话的系统提示词"),
     _spec(
         "/stats",
-        "效率统计：缓存命中、上下文构成、工具输出量、前缀缓存诊断",
+        "效率统计：实时上下文与阈值告警 + 审计增量摘要（multi 看近 7 天总览）",
+        "[multi]",
         aliases=("/usage", "/cost"),
+        complete=lambda _ctx, args, prefix: [] if args else _filter(["multi"], prefix),
     ),
     _spec("/checkpoints", "列出本会话的 git 检查点"),
     _spec(
@@ -1380,12 +1740,10 @@ _SPECS: tuple[CommandSpec, ...] = (
     ),
     _spec(
         "/audit",
-        "查看会话日志审计、安全摘要、RSI 报告或导出 HTML 图表",
-        "[summary|full|security|rsi|export]",
+        "查看会话日志审计、安全摘要、跨会话统计、版本对比、审核留痕、转回归用例或导出报表",
+        "[summary|full|security|rsi|export|multi|compare|review|to-eval] [选项]",
         handler=_handle_audit,
-        complete=lambda ctx, args, prefix: (
-            [] if args else _filter(["summary", "full", "security", "rsi", "export"], prefix)
-        ),
+        complete=_complete_audit,
     ),
     _spec(
         "/copy",

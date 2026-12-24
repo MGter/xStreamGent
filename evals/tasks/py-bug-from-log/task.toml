@@ -1,3 +1,5 @@
+tags = ["python", "debug", "log"]
+difficulty = "medium"
 title = "根据日志定位并修复 bug"
 prompt = "线上服务崩溃了，日志在 logs/error.log。根据日志找到原因并在源码里修复：某个指标没有样本时，它的平均值应当记为 0.0，而不是让整个汇总失败。"
 timeout = 600

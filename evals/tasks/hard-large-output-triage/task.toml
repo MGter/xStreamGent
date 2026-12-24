@@ -1,0 +1,12 @@
+title = "大日志噪声中定位 3 处隐藏根因并修复"
+tags = ["python", "hard", "log", "triage", "large-output"]
+difficulty = "hard"
+timeout = 900
+check = "{python} {task_dir}/check.py"
+prompt = """`logs/pipeline.log`（超过 2500 行，含大量常规 INFO/WARN 噪声）记录了批处理流水线的异常运行。
+请排查 `pipeline/parser.py`、`pipeline/aggregator.py`、`pipeline/exporter.py`，找出日志中暴露的 3 处隐藏根因并全部修复：
+1. 解析器必须正确处理带引号字段、含逗号值以及金额负号/小数，并对损坏行或空行安全跳过且计入 `skipped_rows`（不得崩溃）。
+2. 聚合器必须按 `(region, category)` 精确使用 `Decimal` 累加并四舍五入到两位小数（避免浮点累加误差和空分组除零），同时排除 `status == "void"` 的记录。
+3. 导出器必须输出 UTF-8（无多余 BOM）的标准 CSV，字段内包含逗号或双引号时正确转义，按 `(region, category)` 升序稳定输出。
+不要修改 `logs/pipeline.log`。
+"""

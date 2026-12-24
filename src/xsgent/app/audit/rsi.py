@@ -631,18 +631,22 @@ def compute_rsi_from_audits(
         sess_count = len(sess_ids)
         priority = _priority_score(row["severity"], sess_count, row["occurrences"])
         breakdown_dict = dict(row["breakdown"].most_common(8))
-        summary = (
-            _summarize_rule(
+        if row["is_dynamic"]:
+            summary = _summarize_rule(
                 row["rule_id"], sess_count, row["occurrences"], row["summary"], row["breakdown"]
             )
-            if row["is_dynamic"]
-            else (
+        elif row["rule_id"] == "TOOL_ERROR" and row["prefix"]:
+            summary = (
+                f"{sess_count} 个会话中工具 `{row['prefix']}` 执行失败/报错"
+                f"共 {row['occurrences']} 次"
+            )
+        elif row["prefix"]:
+            summary = (
                 f"{sess_count} 个会话中命令 `{row['prefix']}` 触发 "
                 f"{row['rule_id'].removeprefix('CMD_')} 共 {row['occurrences']} 次"
-                if row["prefix"]
-                else row["summary"]
             )
-        )
+        else:
+            summary = row["summary"]
         review_state = _review_state_for_sessions(
             [reviews_by_sid[sid] for sid in sess_ids if sid in reviews_by_sid],
             eval_results=eval_results,

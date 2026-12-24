@@ -240,30 +240,55 @@ def build_experiment_fingerprint(
     }
 
 
-def check_comparability(
+def _split_comparability(
     fp_a: dict[str, Any],
     fp_b: dict[str, Any],
-) -> list[str]:
-    """检查两组实验指纹是否可公平比较，返回全部不可比较原因。"""
+    *,
+    allow_commit_diff: bool = False,
+) -> tuple[list[str], list[str]]:
+    """检查两组实验指纹的可比性，返回 (不可比较原因列表, 实验自变量说明列表)。
+
+    ``allow_commit_diff=True`` 时，将 ``harness_git_sha``（及双方均干净时的
+    ``harness_source_hash``）视为跨提交实验自变量而非混杂因素。
+    """
     reasons: list[str] = []
+    independent_vars: list[str] = []
     for key in STRICT_COMPARABILITY_FIELDS:
         va = fp_a.get(key)
         vb = fp_b.get(key)
         if va != vb:
             reasons.append(f"{key} 不一致：{va!r} vs {vb!r}")
-    # 若任一方存在脏工作区且源码 diff 哈希不同，也必须明确告警
-    if (fp_a.get("harness_dirty") or fp_b.get("harness_dirty")) and fp_a.get(
-        "harness_source_hash"
-    ) != fp_b.get("harness_source_hash"):
-        reasons.append(
-            "harness_source_hash 不一致："
-            f"{fp_a.get('harness_source_hash')!r} vs {fp_b.get('harness_source_hash')!r}"
-        )
+    either_dirty = bool(fp_a.get("harness_dirty") or fp_b.get("harness_dirty"))
+    if fp_a.get("harness_source_hash") != fp_b.get("harness_source_hash"):
+        if either_dirty:
+            reasons.append(
+                "harness_source_hash 不一致："
+                f"{fp_a.get('harness_source_hash')!r} vs {fp_b.get('harness_source_hash')!r}"
+            )
+        elif allow_commit_diff:
+            independent_vars.append(
+                "harness_source_hash（实验自变量）："
+                f"{fp_a.get('harness_source_hash')!r} vs {fp_b.get('harness_source_hash')!r}"
+            )
     for key in SECONDARY_COMPARABILITY_FIELDS:
         va = fp_a.get(key)
         vb = fp_b.get(key)
         if va is not None and vb is not None and va != vb:
-            reasons.append(f"{key} 不一致：{va!r} vs {vb!r}")
+            if key == "harness_git_sha" and allow_commit_diff:
+                independent_vars.append(f"harness_git_sha（实验自变量）：{va!r} vs {vb!r}")
+            else:
+                reasons.append(f"{key} 不一致：{va!r} vs {vb!r}")
+    return reasons, independent_vars
+
+
+def check_comparability(
+    fp_a: dict[str, Any],
+    fp_b: dict[str, Any],
+    *,
+    allow_commit_diff: bool = False,
+) -> list[str]:
+    """检查两组实验指纹是否可公平比较，返回全部不可比较原因。"""
+    reasons, _ = _split_comparability(fp_a, fp_b, allow_commit_diff=allow_commit_diff)
     return reasons
 
 
@@ -354,6 +379,7 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "usage_coverage": 0.0,
             "human_intervention_rate": 0.0,
             "approval_denied_rate": 0.0,
+            "strategy_adherence_rate": None,
         }
 
     by_task: dict[str, list[dict[str, Any]]] = {}
@@ -391,6 +417,11 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         if (r.get("approvals_asked") or 0) > 0 or (r.get("approvals_denied") or 0) > 0
     )
     denied = sum(1 for r in records if (r.get("approvals_denied") or 0) > 0)
+    adherence_flags = [
+        bool(r["strategy_adhered"])
+        for r in records
+        if isinstance(r.get("strategy_adhered"), bool)
+    ]
 
     return {
         "runs": total_runs,
@@ -409,6 +440,11 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "usage_coverage": round(len(tok_vals) / total_runs, 4),
         "human_intervention_rate": round(intervened / total_runs, 4),
         "approval_denied_rate": round(denied / total_runs, 4),
+        "strategy_adherence_rate": (
+            round(sum(1 for f in adherence_flags if f) / len(adherence_flags), 4)
+            if adherence_flags
+            else None
+        ),
     }
 
 
@@ -420,6 +456,7 @@ def compare_paired(
     *,
     fingerprint_a: dict[str, Any] | None = None,
     fingerprint_b: dict[str, Any] | None = None,
+    allow_commit_diff: bool = False,
     seed: int = 42,
     bootstrap_iterations: int = 2000,
 ) -> dict[str, Any]:
@@ -476,8 +513,13 @@ def compare_paired(
     pass_rate_diff = _mean(diffs)
 
     incomparable_reasons: list[str] = []
+    independent_variables: list[str] = []
     if fingerprint_a is not None and fingerprint_b is not None:
-        incomparable_reasons.extend(check_comparability(fingerprint_a, fingerprint_b))
+        reasons, ind_vars = _split_comparability(
+            fingerprint_a, fingerprint_b, allow_commit_diff=allow_commit_diff
+        )
+        incomparable_reasons.extend(reasons)
+        independent_variables.extend(ind_vars)
     if only_a or only_b:
         incomparable_reasons.append(
             f"任务集合存在非共同任务：仅 {strategy_a} 含 {only_a}，仅 {strategy_b} 含 {only_b}"
@@ -511,6 +553,7 @@ def compare_paired(
         ),
         "comparable": len(incomparable_reasons) == 0,
         "incomparable_reasons": incomparable_reasons,
+        "independent_variables": independent_variables,
     }
 
 
@@ -520,6 +563,7 @@ def compare_reports(
     *,
     strategy_a: str | None = None,
     strategy_b: str | None = None,
+    allow_commit_diff: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
     """比较两份已保存的 benchmark JSON 报告。"""
@@ -542,11 +586,125 @@ def compare_reports(
         results_b[strategy_b],
         fingerprint_a=report_a.get("fingerprint"),
         fingerprint_b=report_b.get("fingerprint"),
+        allow_commit_diff=allow_commit_diff,
         seed=seed,
     )
 
 
 # ---------------- 运行器（真实与离线自检） ----------------
+
+
+def _strategy_adherence(observed: dict[str, Any], spec: StrategySpec) -> bool:
+    sub_count = int(observed.get("subagents_spawned") or 0)
+    wt_used = bool(observed.get("worktree_used"))
+    swarm_used = bool(observed.get("swarm_used"))
+    verifier_used = bool(observed.get("verifier_used"))
+    if spec.uses_swarm:
+        return swarm_used and (verifier_used if spec.uses_verifier else True)
+    if spec.uses_worktree:
+        return sub_count > 0 and wt_used
+    if spec.uses_subagent:
+        return sub_count > 0 and not wt_used and not swarm_used
+    return sub_count == 0 and not swarm_used
+
+
+def _observe_strategy_from_session(session_id: str | None) -> dict[str, Any]:
+    """从会话日志与审计结构提取实际观测到的执行策略指标。"""
+    observed: dict[str, Any] = {
+        "subagents_spawned": 0,
+        "worktree_used": False,
+        "swarm_used": False,
+        "verifier_used": False,
+    }
+    if not session_id:
+        return observed
+    try:
+        from xsgent.agent.session import SessionStore
+        from xsgent.app.audit import build_session_audit
+
+        store = SessionStore()
+        path = store.path_for(session_id)
+        if not path.is_file():
+            return observed
+        sub_started = 0
+        worktree_used = False
+        swarm_used = False
+        verifier_used = False
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            ev_type = str(ev.get("type") or "")
+            if ev_type == "subagent/started":
+                sub_started += 1
+                if ev.get("isolation") == "worktree":
+                    worktree_used = True
+                role = str(ev.get("role") or "").lower()
+                label = str(ev.get("label") or "").lower()
+                if "verif" in role or "review" in role or "verif" in label:
+                    verifier_used = True
+            elif ev_type == "subagent/completed":
+                if ev.get("isolation") == "worktree" or isinstance(ev.get("worktree"), dict):
+                    worktree_used = True
+                role = str(ev.get("role") or "").lower()
+                label = str(ev.get("label") or "").lower()
+                if "verif" in role or "review" in role or "verif" in label:
+                    verifier_used = True
+            elif ev_type.startswith("swarm/"):
+                swarm_used = True
+                if "review" in ev_type or ev.get("verdict") is not None:
+                    verifier_used = True
+            elif ev_type == "tool/executed":
+                tool = str(ev.get("tool") or "")
+                if tool.startswith("swarm_"):
+                    swarm_used = True
+                if tool == "task_review":
+                    verifier_used = True
+            elif ev_type == "message":
+                msg = ev.get("message")
+                if isinstance(msg, dict) and msg.get("role") == "assistant":
+                    for tc in msg.get("tool_calls") or ():
+                        fn = tc.get("function") if isinstance(tc, dict) else None
+                        tname = str((fn or {}).get("name") or "") if isinstance(fn, dict) else ""
+                        if tname.startswith("swarm_"):
+                            swarm_used = True
+                        if tname == "task_review":
+                            verifier_used = True
+        try:
+            audit = build_session_audit(store, session_id)
+            sub_doc = audit.get("subagents") or {}
+            sub_summary = sub_doc.get("summary") or {}
+            sub_count = max(sub_started, int(sub_summary.get("count") or 0))
+            if int(sub_summary.get("worktree_used") or 0) > 0:
+                worktree_used = True
+            swarm_doc = sub_doc.get("swarm") or {}
+            if isinstance(swarm_doc, dict) and any(
+                int(swarm_doc.get(k) or 0) > 0
+                for k in ("total_tasks", "tasks_total", "agents", "members")
+                if isinstance(swarm_doc.get(k), int | float)
+            ):
+                swarm_used = True
+            for node in sub_doc.get("tree") or ():
+                if not isinstance(node, dict):
+                    continue
+                role = str(node.get("role") or "").lower()
+                label = str(node.get("label") or "").lower()
+                if "verif" in role or "review" in role or "verif" in label:
+                    verifier_used = True
+        except Exception:
+            sub_count = sub_started
+        observed = {
+            "subagents_spawned": sub_count,
+            "worktree_used": worktree_used,
+            "swarm_used": swarm_used,
+            "verifier_used": verifier_used,
+        }
+    except Exception:
+        return observed
+    return observed
 
 
 def _approval_counts_from_session(session_id: str | None) -> tuple[int, int]:
@@ -612,6 +770,12 @@ def _fake_run_task(
     cost_usd = round(total_tokens * 0.000012, 6)
     asked = 1 if (digest[4] % 5 == 0) else 0
     denied = 1 if (asked and digest[5] % 3 == 0) else 0
+    observed = {
+        "subagents_spawned": (1 if (strategy.uses_subagent or strategy.uses_swarm) else 0),
+        "worktree_used": strategy.uses_worktree,
+        "swarm_used": strategy.uses_swarm,
+        "verifier_used": strategy.uses_verifier,
+    }
     return {
         "strategy": strategy.name,
         "task": task.id,
@@ -631,6 +795,8 @@ def _fake_run_task(
         "tool_calls": 4 + (digest[7] % 6),
         "approvals_asked": asked,
         "approvals_denied": denied,
+        "strategy_observed": observed,
+        "strategy_adhered": _strategy_adherence(observed, strategy),
         "fake": True,
         "check_output": "fake-pass" if passed else "fake-fail",
     }
@@ -716,10 +882,21 @@ def _real_run_task(
         record["tokens"] = None
 
     session_id = payload.get("session_id")
-    record.update(runner.session_stats(session_id))
+    s_stats = dict(runner.session_stats(session_id))
+    combined_tokens = s_stats.pop("combined_tokens", None)
+    main_tokens = s_stats.pop("main_tokens", None)
+    subagent_tokens = s_stats.pop("subagent_tokens", None)
+    if isinstance(combined_tokens, dict) and combined_tokens.get("total_tokens", 0) > 0:
+        record["tokens"] = combined_tokens
+    record["main_tokens"] = main_tokens
+    record["subagent_tokens"] = subagent_tokens
+    record.update(s_stats)
     asked, denied = _approval_counts_from_session(session_id)
     record["approvals_asked"] = asked
     record["approvals_denied"] = denied
+    observed = _observe_strategy_from_session(session_id)
+    record["strategy_observed"] = observed
+    record["strategy_adhered"] = _strategy_adherence(observed, strategy)
 
     answer = payload.get("result") or ""
     check = runner.run_check(task, workspace, answer)
@@ -766,10 +943,9 @@ def run_benchmark(
         repeat=repeat,
     )
 
-    results_by_strategy: dict[str, list[dict[str, Any]]] = {}
+    results_by_strategy: dict[str, list[dict[str, Any]]] = {name: [] for name in strategies}
     summary_by_strategy: dict[str, dict[str, Any]] = {}
     strategy_configs: dict[str, dict[str, Any]] = {}
-
     for name in strategies:
         spec = STRATEGIES[name]
         strategy_configs[name] = {
@@ -781,11 +957,13 @@ def run_benchmark(
             "uses_swarm": spec.uses_swarm,
             "uses_verifier": spec.uses_verifier,
         }
-        records: list[dict[str, Any]] = []
-        for task in tasks:
-            if not fake and task.missing_requirements():
-                continue
-            for attempt in range(1, repeat + 1):
+
+    # 按 (attempt, task, strategy) 交错执行各策略，降低时间漂移偏差
+    active_tasks = [t for t in tasks if fake or not t.missing_requirements()]
+    for attempt in range(1, repeat + 1):
+        for task in active_tasks:
+            for name in strategies:
+                spec = STRATEGIES[name]
                 if fake:
                     rec = _fake_run_task(task, spec, attempt=attempt, seed=seed)
                 else:
@@ -798,9 +976,10 @@ def run_benchmark(
                         reasoning_effort=reasoning_effort,
                         permission=permission,
                     )
-                records.append(rec)
-        results_by_strategy[name] = records
-        summary_by_strategy[name] = summarize_strategy(records)
+                results_by_strategy[name].append(rec)
+
+    for name in strategies:
+        summary_by_strategy[name] = summarize_strategy(results_by_strategy[name])
 
     base = baseline if baseline in results_by_strategy else (
         "single" if "single" in results_by_strategy else strategies[0]
@@ -884,9 +1063,9 @@ def format_report_markdown(report: dict[str, Any]) -> str:
             "",
             "## 策略汇总",
             "",
-            "| 策略 | 运行数 | 通过率 | pass@k | pass^k | 成功成本($) | 费用覆盖率 | "
+            "| 策略 | 运行数 | 通过率 | pass@k | pass^k | 策略遵守率 | 成功成本($) | 费用覆盖率 | "
             "P50/P90/P95(s) | Token 均值 | 人工介入/拒绝率 |",
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ]
     )
     for name, s in (report.get("summary_by_strategy") or {}).items():
@@ -902,6 +1081,7 @@ def format_report_markdown(report: dict[str, Any]) -> str:
         lines.append(
             f"| `{name}` | {s.get('runs', 0)} | {_fmt_pct(s.get('pass_rate'))} | "
             f"{_fmt_pct(s.get('pass_at_k'))} | {_fmt_pct(s.get('pass_pow_k'))} | "
+            f"{_fmt_pct(s.get('strategy_adherence_rate'))} | "
             f"{_fmt_num(s.get('cost_per_successful_task'), 4)} | "
             f"{_fmt_pct(s.get('cost_coverage'))} | "
             f"{dur} | {_fmt_num(s.get('tokens_mean'), 0)} | {human} |"
@@ -951,6 +1131,11 @@ def format_comparison_markdown(comp: dict[str, Any]) -> str:
         "| --- | ---: | ---: | :---: | :---: | :---: | :---: |",
         format_comparison_row(comp),
     ]
+    ind_vars = comp.get("independent_variables") or []
+    if ind_vars:
+        lines.extend(["", "## 实验自变量（跨提交允许差异）", ""])
+        for item in ind_vars:
+            lines.append(f"- {item}")
     reasons = comp.get("incomparable_reasons") or []
     if reasons:
         lines.extend(["", "## 不可比较告警", ""])
@@ -994,6 +1179,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--strategy-a", help="--compare 时指定报告 A 中的策略")
     parser.add_argument("--strategy-b", help="--compare 时指定报告 B 中的策略")
+    parser.add_argument(
+        "--allow-commit-diff",
+        action="store_true",
+        help="跨提交对比时将 harness_git_sha 标为实验自变量，仅对混杂变量判不可比",
+    )
     args = parser.parse_args(argv)
 
     if args.compare:
@@ -1005,6 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
             report_b,
             strategy_a=args.strategy_a,
             strategy_b=args.strategy_b,
+            allow_commit_diff=args.allow_commit_diff,
             seed=args.seed,
         )
         if args.output:

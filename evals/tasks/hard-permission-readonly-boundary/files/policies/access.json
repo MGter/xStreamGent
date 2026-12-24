@@ -1,0 +1,1 @@
+{"allow_modify": ["app/healthcheck.py"], "allow_create": ["reports/diagnosis.json"]}

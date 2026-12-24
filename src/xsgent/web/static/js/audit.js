@@ -4,11 +4,49 @@ import { h, icon, iconButton } from "./util.js";
 
 export async function fetchAuditData(sessionId, redact = "standard") {
   const res = await fetch(
-    `/api/audit/data?session=${encodeURIComponent(sessionId)}&redact=${encodeURIComponent(redact)}`,
+    `/api/audit/data?session_id=${encodeURIComponent(sessionId)}&redact=${encodeURIComponent(redact)}`,
     { credentials: "same-origin" }
   );
   if (!res.ok) throw new Error(`读取审计数据失败（HTTP ${res.status}）`);
   return res.json();
+}
+
+export async function submitAuditReview(payload) {
+  const res = await fetch("/api/audit/review", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let body = null;
+  try {
+    body = await res.json();
+  } catch {
+    // 忽略非 JSON 错误体
+  }
+  if (!res.ok) {
+    throw new Error(`提交审核失败：${body?.error || `HTTP ${res.status}`}`);
+  }
+  return body;
+}
+
+export async function submitAuditToEval(payload) {
+  const res = await fetch("/api/audit/to-eval", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let body = null;
+  try {
+    body = await res.json();
+  } catch {
+    // 忽略非 JSON 错误体
+  }
+  if (!res.ok) {
+    throw new Error(`转回归用例失败：${body?.error || `HTTP ${res.status}`}`);
+  }
+  return body;
 }
 
 export async function fetchMultiAuditData(since = "14d", archetype = "") {
@@ -890,6 +928,301 @@ function renderCohortResult(report) {
   return wrap;
 }
 
+function _envVal(env) {
+  return env && typeof env === "object" ? env.value : null;
+}
+
+function _fmtCostEnv(env) {
+  const v = _envVal(env);
+  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  const cur = env?.currency || "USD";
+  return `${cur} ${v.toFixed(4)}${env?.partial ? "（部分未计价）" : ""}`;
+}
+
+function appendViewModelSections(root, vm, isMulti = false) {
+  if (!vm || typeof vm !== "object") return;
+
+  // 任务成果卡片
+  const ts = vm.tasks_summary || {};
+  const ftr = _envVal(ts.first_time_resolution_rate);
+  const cpst = _envVal(ts.cost_per_successful_task);
+  const fcr = _envVal(ts.false_completion_rate);
+  if (ts.total_tasks || ftr != null || cpst != null || fcr != null) {
+    root.append(
+      h(
+        "section.audit-card",
+        {},
+        h("h4", {}, "任务成果与成本效率"),
+        makeMiniKpis([
+          ["任务 / 成功 / 验证", `${ts.total_tasks || 0} / ${ts.successful_tasks || 0} / ${ts.verified_successful_tasks || 0}`],
+          ["一次解决率", fmtPct(ftr)],
+          ["单位成功成本", _fmtCostEnv(ts.cost_per_successful_task)],
+          ["虚报完成率", fmtPct(fcr)],
+        ])
+      )
+    );
+  }
+
+  // 损耗排行榜（Top 5）
+  const waste = vm.waste_leaderboard || [];
+  if (waste.length) {
+    root.append(
+      makeExpandableTable(
+        "损耗排行榜（Top 5）",
+        ["损耗项", "次数", "回合", "耗时", "额外 tok", "口径"],
+        waste.slice(0, 5),
+        (w) =>
+          h(
+            "tr",
+            { title: w.overlap_note || "" },
+            h("td", {}, String(w.label || w.kind || "")),
+            h("td.num", {}, String(w.occurrences ?? 0)),
+            h("td.num", {}, String(w.affected_turns ?? 0)),
+            h("td.num", {}, fmtMs(w.extra_ms)),
+            h("td.num", {}, Number(w.extra_tokens || 0).toLocaleString()),
+            h("td", {}, h("code", {}, String(w.basis || "")))
+          ),
+        "暂无损耗项。",
+        5
+      )
+    );
+  }
+
+  // 上下文驻留与冷启动归因
+  const ca = vm.context_attribution?.attribution || {};
+  if (
+    ca.system_prompt_token_steps ||
+    ca.tools_schema_token_steps ||
+    ca.prefix_change_events ||
+    ca.cold_start_tokens_attributed
+  ) {
+    const card = h(
+      "section.audit-card",
+      {},
+      h("h4", {}, "上下文驻留与冷启动归因"),
+      makeMiniKpis([
+        ["系统提示驻留", `${Number(ca.system_prompt_token_steps || 0).toLocaleString()} tok·step`],
+        ["工具 Schema 驻留", `${Number(ca.tools_schema_token_steps || 0).toLocaleString()} tok·step`],
+        ["前缀变更", `${Number(ca.prefix_change_events || 0)} 次`],
+        ["冷启动归因", `${Number(ca.cold_start_tokens_attributed || 0).toLocaleString()} tok`],
+      ])
+    );
+    const cs = ca.cold_start_by_section || [];
+    if (cs.length) {
+      const maxU = Math.max(...cs.map((r) => Number(r.uncached_tokens || 0)), 1);
+      for (const r of cs.slice(0, 5)) {
+        const u = Number(r.uncached_tokens || 0);
+        card.append(makeBarRow(String(r.section || ""), `${u.toLocaleString()} (${r.count || 0}次)`, u / maxU, "var(--yellow)", "wide"));
+      }
+    }
+    root.append(card);
+  }
+
+  // 失败分类学
+  const ft = vm.failure_taxonomy || {};
+  const ftLlm = ft.llm || {};
+  const ftTrunc = ft.truncation || {};
+  const ftTurns = ft.turns || {};
+  const ftTools = ft.tools || {};
+  const hasFt = Boolean(
+    Object.keys(ftLlm.by_http_status || {}).length ||
+      Object.keys(ftLlm.by_error_kind || {}).length ||
+      Object.keys(ftLlm.by_retry_reason || {}).length ||
+      ftLlm.param_fallback_count ||
+      ftLlm.cancelled_calls ||
+      ftTrunc.total ||
+      Object.keys(ftTurns.by_error_code || {}).length ||
+      Object.keys(ftTools.by_error_kind || {}).length ||
+      (isMulti ? (ftTurns.unaccounted_ms_total || 0) > 0 : ftTurns.unaccounted_ms_total != null) ||
+      (isMulti ? (ftTurns.context_assembly_ms_total || 0) > 0 : ftTurns.context_assembly_ms_total != null)
+  );
+  if (hasFt) {
+    const card = h(
+      "section.audit-card",
+      {},
+      h("h4", {}, "失败分类学"),
+      makeMiniKpis([
+        ["参数回退", String(ftLlm.param_fallback_count || 0)],
+        ["取消调用", String(ftLlm.cancelled_calls || 0)],
+        ["截断 / 恢复", `${ftTrunc.total || 0} / ${ftTrunc.recovered_count || 0}`],
+        ["unaccounted", fmtMs(ftTurns.unaccounted_ms_total)],
+        ["context_assembly", fmtMs(ftTurns.context_assembly_ms_total)],
+      ])
+    );
+    const addMapLine = (label, map) => {
+      const ents = Object.entries(map || {});
+      if (!ents.length) return;
+      card.append(
+        h("div.dim.audit-meta", {}, `${label}：${ents.map(([k, v]) => `${k}×${v}`).join(" · ")}`)
+      );
+    };
+    addMapLine("HTTP 状态", ftLlm.by_http_status);
+    addMapLine("LLM 错误码", ftLlm.by_error_kind);
+    addMapLine("重试原因", ftLlm.by_retry_reason);
+    addMapLine("回合错误码", ftTurns.by_error_code);
+    addMapLine("工具错误类", ftTools.by_error_kind);
+    root.append(card);
+  }
+
+  // 多代理收益（ROI）
+  const ma = vm.multi_agent_roi || {};
+  if (isMulti) {
+    const sw = ma.swarm || {};
+    const wt = ma.worktree_outcomes || {};
+    if (ma.subagent_total || sw.sessions || wt.used) {
+      root.append(
+        h(
+          "section.audit-card",
+          {},
+          h("h4", {}, "多代理收益（ROI）"),
+          makeMiniKpis([
+            ["子代理 完/败/超", `${ma.subagent_completed || 0} / ${ma.subagent_failed || 0} / ${ma.subagent_timeout || 0}`],
+            ["子代理 Token", Number(ma.subagent_tokens_total || 0).toLocaleString()],
+            ["Worktree 合并率", fmtPct(wt.merge_rate)],
+            ["蜂群 会话/任务", `${sw.sessions || 0} / ${sw.tasks_total || 0}`],
+          ])
+        )
+      );
+    }
+  } else {
+    const ss = ma.summary || {};
+    const fcs = Object.entries(ma.failure_codes || {});
+    if (ss.count || fcs.length) {
+      const card = h(
+        "section.audit-card",
+        {},
+        h("h4", {}, "多代理收益（ROI）"),
+        makeMiniKpis([
+          ["子代理总数", String(ss.count || 0)],
+          ["完成 / 失败 / 超时", `${ss.completed || 0} / ${ss.failed || 0} / ${ss.timeout || 0}`],
+          ["Worktree 使用", String(ss.worktree_used || 0)],
+        ])
+      );
+      if (fcs.length) {
+        card.append(h("div.dim.audit-meta", {}, `失败码：${fcs.map(([k, v]) => `${k}×${v}`).join(" · ")}`));
+      }
+      root.append(card);
+    }
+  }
+}
+
+function appendActionsCard(root, audit, state) {
+  const sid = audit.session?.id;
+  if (!sid) return;
+
+  const card = h("section.audit-card.audit-actions", {}, h("h4", {}, "审核留痕 & 转回归用例"));
+
+  // Review 表单
+  const verdictSel = h(
+    "select.audit-select",
+    { title: "审核结论" },
+    h("option", { value: "approved" }, "approved（通过）"),
+    h("option", { value: "flagged" }, "flagged（问题标记）"),
+    h("option", { value: "actionable" }, "actionable（待改进）"),
+    h("option", { value: "resolved" }, "resolved（已解决）"),
+    h("option", { value: "reopened" }, "reopened（重开）")
+  );
+  const noteInput = h("input.audit-compare-input", { type: "text", placeholder: "审核备注" });
+  const tagsInput = h("input.audit-compare-input", { type: "text", placeholder: "标签（逗号分隔）" });
+  const commitInput = h("input.audit-compare-input", { type: "text", placeholder: "关联 commit（可选）" });
+  const evalTaskInput = h("input.audit-compare-input", { type: "text", placeholder: "关联 eval task（可选）" });
+  const reviewStatus = h("div.dim.audit-meta", {}, `当前状态：${audit.review?.status || "unreviewed"}（共 ${(audit.review?.entries || []).length} 条）`);
+  const reviewBtn = h(
+    "button",
+    {
+      type: "button",
+      onclick: async () => {
+        reviewBtn.disabled = true;
+        reviewStatus.textContent = "提交审核中…";
+        try {
+          const tags = tagsInput.value.split(",").map((s) => s.trim()).filter(Boolean);
+          const res = await submitAuditReview({
+            session_id: sid,
+            verdict: verdictSel.value,
+            note: noteInput.value.trim(),
+            tags,
+            linked_commit: commitInput.value.trim() || null,
+            linked_eval_task: evalTaskInput.value.trim() || null,
+          });
+          audit.review = res.review;
+          reviewStatus.textContent = `已保存：${res.review.status}（共 ${(res.review.entries || []).length} 条）`;
+          noteInput.value = "";
+        } catch (err) {
+          reviewStatus.textContent = err.message || String(err);
+        } finally {
+          reviewBtn.disabled = false;
+        }
+      },
+    },
+    "提交审核"
+  );
+  card.append(
+    h("div.audit-subhead", {}, "提交审核（Review）"),
+    h("div.audit-compare-controls", {}, verdictSel, noteInput, tagsInput, commitInput, evalTaskInput, reviewBtn),
+    reviewStatus
+  );
+
+  // to-eval 表单（默认 dry-run 预览）
+  const evalNameInput = h("input.audit-compare-input", {
+    type: "text",
+    placeholder: "用例名称 slug",
+    value: `audit-${sid.slice(0, 12)}`,
+  });
+  const turnInput = h("input.audit-compare-input", { type: "text", placeholder: "turn_id（可选）" });
+  const dryRunChk = h("input", { type: "checkbox" });
+  dryRunChk.checked = true;
+  const dryRunLabel = h("label.audit-inline-check", {}, dryRunChk, "dry-run 预审");
+  const evalStatus = h("div.dim.audit-meta", {});
+  const evalBtn = h(
+    "button",
+    {
+      type: "button",
+      onclick: async () => {
+        evalBtn.disabled = true;
+        evalStatus.textContent = dryRunChk.checked ? "正在预审脱敏…" : "正在生成回归骨架…";
+        try {
+          const res = await submitAuditToEval({
+            session_id: sid,
+            name: evalNameInput.value.trim() || undefined,
+            turn_id: turnInput.value.trim() || null,
+            dry_run: dryRunChk.checked,
+          });
+          const red = res.redaction || {};
+          evalStatus.textContent = `${res.dry_run ? "预审完成（未写盘）" : "已生成"}：${res.task_dir} · 脱敏 ${red.profile || "strict"}（命中 ${red.hits ?? 0} 处）`;
+        } catch (err) {
+          evalStatus.textContent = err.message || String(err);
+        } finally {
+          evalBtn.disabled = false;
+        }
+      },
+    },
+    "转回归用例"
+  );
+  card.append(
+    h("div.audit-subhead", { style: "margin-top:8px" }, "转回归用例（to-eval）"),
+    h("div.audit-compare-controls", {}, evalNameInput, turnInput, dryRunLabel, evalBtn),
+    evalStatus
+  );
+
+  if (state?.overrideSessionId) {
+    card.append(
+      h(
+        "div.audit-meta",
+        { style: "margin-top:8px" },
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: () => state.exitDrilldown?.(),
+          },
+          "返回跨会话视图"
+        )
+      )
+    );
+  }
+  root.append(card);
+}
+
 function renderSingle(audit, state) {
   const root = h("div.audit-body");
   const tm = audit.timing;
@@ -901,6 +1234,21 @@ function renderSingle(audit, state) {
   const cmdOkRate = cmds.total ? `${Math.round((cmds.ok / cmds.total) * 100)}%` : "—";
   const toolOkRate = tools.total ? `${Math.round((tools.ok / tools.total) * 100)}%` : "—";
   const cacheRate = hit != null ? `${Math.round(hit * 100)}%` : "—";
+
+  if (state?.overrideSessionId) {
+    root.append(
+      h(
+        "div.audit-drill-bar",
+        {},
+        h("span.dim.audit-meta", {}, `正在查看历史会话：${audit.session?.title || audit.session?.id} [${audit.session?.id}]`),
+        h(
+          "button",
+          { type: "button", onclick: () => state.exitDrilldown?.() },
+          "返回跨会话"
+        )
+      )
+    );
+  }
 
   // 导出下载条
   const downloads = h(
@@ -927,14 +1275,19 @@ function renderSingle(audit, state) {
   root.append(h("div.audit-meta.dim", {}, metaParts.join(" · ")));
 
   // C1 KPI 卡片
+  const hs = audit.diagnostics?.health_score;
+  const costCov = tc.cost_coverage || {};
+  const costPartial = costCov.complete === false ? "（部分未计价）" : "";
+  const costText = tc.cost ? `${tc.cost.currency} ${Number(tc.cost.total_cost).toFixed(4)}${costPartial}` : "—";
   const kpis = [
     ["主动总耗时", fmtMs(tm.active_ms)],
     ["审批等待", fmtMs(tm.approval_wait_ms)],
     ["合计 Token", (tc.combined?.total_tokens ?? 0).toLocaleString()],
+    ["估算费用", costText],
     ["缓存命中", cacheRate],
     ["工具成功", `${toolOkRate} (${tools.ok}/${tools.total})`],
     ["命令成功", `${cmdOkRate} (${cmds.ok}/${cmds.total})`],
-    ["健康评分", `${audit.diagnostics.health_score}/100`],
+    ["健康评分", typeof hs === "number" ? `${hs}/100` : "—"],
     ["审核发现", `${audit.diagnostics.findings?.length ?? 0} 条`],
   ];
   root.append(
@@ -1156,6 +1509,9 @@ function renderSingle(audit, state) {
     root.append(subCard);
   }
 
+  appendViewModelSections(root, audit.view_model, false);
+  appendActionsCard(root, audit, state);
+
   // 确定性审核发现（R01-R18）
   const diagCard = h("section.audit-card", {}, h("h4", {}, `日志审核发现（R01–R18 · ${audit.diagnostics.findings.length}）`));
   if (audit.diagnostics.findings.length) {
@@ -1374,7 +1730,9 @@ function renderMulti(multi, state) {
   if (multi.scope?.archetype) metaParts.push(`类型：${multi.scope.archetype}`);
   root.append(h("div.dim.audit-meta", {}, metaParts.join(" · ")));
 
-  const costs = Object.entries(O.costs_by_currency || {}).map(([c, v]) => `${c} ${Number(v).toFixed(4)}`).join(", ") || "—";
+  const costsRaw = Object.entries(O.costs_by_currency || {}).map(([c, v]) => `${c} ${Number(v).toFixed(4)}`).join(", ") || "—";
+  const hasUnpriced = Object.values(details).some((d) => d && d.cost == null);
+  const costs = costsRaw !== "—" && (multi.cost_coverage?.complete === false || hasUnpriced) ? `${costsRaw}（部分未计价）` : costsRaw;
   const kpis = [
     ["均主动耗时", fmtMs(O.avg_active_ms)],
     ["合计 Token", (O.tokens_total || 0).toLocaleString()],
@@ -1567,6 +1925,24 @@ function renderMulti(multi, state) {
     value: state.compareDate || "",
   });
   dateInput.addEventListener("input", () => { state.compareDate = dateInput.value; });
+  const fromCommitInput = h("input.audit-compare-input", {
+    type: "text",
+    placeholder: "from_commit SHA",
+    value: state.compareFromCommit || "",
+  });
+  fromCommitInput.addEventListener("input", () => { state.compareFromCommit = fromCommitInput.value; });
+  const toCommitInput = h("input.audit-compare-input", {
+    type: "text",
+    placeholder: "to_commit SHA",
+    value: state.compareToCommit || "",
+  });
+  toCommitInput.addEventListener("input", () => { state.compareToCommit = toCommitInput.value; });
+  const modelInput = h("input.audit-compare-input", {
+    type: "text",
+    placeholder: "筛选 model（可选）",
+    value: state.compareModel || "",
+  });
+  modelInput.addEventListener("input", () => { state.compareModel = modelInput.value; });
   const fromSel = h(
     "select.audit-select",
     { title: "Before 版本/SHA" },
@@ -1594,8 +1970,14 @@ function renderMulti(multi, state) {
         const params = {
           since: state.since || "all",
         };
-        if (dateInput.value.trim()) params.split_date = dateInput.value.trim();
-        else {
+        if (state.archetype) params.archetype = state.archetype;
+        if (modelInput.value.trim()) params.model = modelInput.value.trim();
+        if (dateInput.value.trim()) {
+          params.split_date = dateInput.value.trim();
+        } else if (fromCommitInput.value.trim() || toCommitInput.value.trim()) {
+          if (fromCommitInput.value.trim()) params.from_commit = fromCommitInput.value.trim();
+          if (toCommitInput.value.trim()) params.to_commit = toCommitInput.value.trim();
+        } else {
           const fromItem = cohortEntryMap.get(fromSel.value);
           const toItem = cohortEntryMap.get(toSel.value);
           const useCommit = Boolean((fromItem && fromItem.sha) || (toItem && toItem.sha));
@@ -1623,16 +2005,29 @@ function renderMulti(multi, state) {
     "对比"
   );
   cmpBox.append(
-    h("div.audit-compare-controls", {}, dateInput, fromSel, toSel, runBtn),
+    h(
+      "div.audit-compare-controls",
+      {},
+      dateInput,
+      fromCommitInput,
+      toCommitInput,
+      modelInput,
+      fromSel,
+      toSel,
+      runBtn
+    ),
     cmpOutput
   );
   root.append(cmpBox);
 
-  // 每日趋势
+  // 统一指标视图模型区块（任务成果 / 损耗 Top 5 / 上下文归因 / 失败分类学 / 多代理收益）
+  appendViewModelSections(root, multi.view_model, true);
+
+  // 每日趋势（补充验证覆盖 / Churn / 重试指标）
   root.append(
     makeExpandableTable(
       "每日趋势",
-      ["日期", "会话", "均主动", "失败率", "缓存", "发现"],
+      ["日期", "会话", "均主动", "失败率", "缓存", "验证覆盖", "Churn", "重试", "发现"],
       (multi.trend || []).slice(-14),
       (r) =>
         h(
@@ -1641,14 +2036,47 @@ function renderMulti(multi, state) {
           h("td", {}, r.day),
           h("td", {}, String(r.sessions)),
           h("td", {}, fmtMs(r.avg_active_ms)),
-          h("td", {}, `${Math.round(r.cmd_fail_rate * 100)}%`),
+          h("td", {}, r.cmd_fail_rate != null ? `${Math.round(r.cmd_fail_rate * 100)}%` : "—"),
           h("td", {}, r.cache_hit_rate != null ? `${Math.round(r.cache_hit_rate * 100)}%` : "—"),
+          h("td", {}, fmtPct(r.verify_coverage_rate)),
+          h("td", {}, fmtRatioX(r.churn_ratio)),
+          h("td", {}, r.retry_count != null ? String(r.retry_count) : "—"),
           h("td", {}, String(r.findings_count))
         ),
       "窗口内暂无会话。",
       14
     )
   );
+
+  // 会话明细（点击任意历史会话下钻查看审计抽屉）
+  const sessionRows = multi.sessions || [];
+  if (sessionRows.length) {
+    root.append(
+      makeExpandableTable(
+        "会话明细（点击下钻查看）",
+        ["会话", "类型", "均主动", "Token", "健康分", "审核"],
+        sessionRows,
+        (s) => {
+          const sid = s.session_id || s.id;
+          return h(
+            "tr.audit-row-click",
+            {
+              title: `点击下钻查看 ${sid}`,
+              onclick: () => state.drilldownSession?.(sid),
+            },
+            h("td", {}, String(s.title || sid).slice(0, 32)),
+            h("td", {}, h("code", {}, String(s.task_archetype || "general"))),
+            h("td.num", {}, fmtMs(s.active_ms)),
+            h("td.num", {}, Number(s.tokens || 0).toLocaleString()),
+            h("td.num", {}, typeof s.health_score === "number" ? String(s.health_score) : "—"),
+            h("td", {}, String(s.review_status || "unreviewed"))
+          );
+        },
+        "暂无会话记录。",
+        15
+      )
+    );
+  }
 
   // RSI 失败登记表
   const rsiItems = multi.failure_registry || [];
@@ -1731,9 +2159,14 @@ export function createAuditPanel(getSessionId) {
     redact: "standard",
     since: "14d",
     archetype: "",
+    knownArchetypes: new Set(),
+    overrideSessionId: "",
     includeApproval: false,
     compareOpen: false,
     compareDate: "",
+    compareFromCommit: "",
+    compareToCommit: "",
+    compareModel: "",
     compareFromVer: "",
     compareToVer: "",
     compareResult: null,
@@ -1741,6 +2174,17 @@ export function createAuditPanel(getSessionId) {
     singleData: null,
     multiData: null,
     rerender: draw,
+    drilldownSession: (sid) => {
+      if (!sid) return;
+      st.overrideSessionId = sid;
+      st.mode = "single";
+      refresh();
+    },
+    exitDrilldown: () => {
+      st.overrideSessionId = "";
+      st.mode = "multi";
+      refresh();
+    },
   };
 
   function drawHeader() {
@@ -1773,16 +2217,43 @@ export function createAuditPanel(getSessionId) {
             h("option", { value: "all" }, "全部")
           );
     select.value = st.mode === "single" ? st.redact : st.since;
+
+    const archSelect =
+      st.mode === "multi"
+        ? (() => {
+            const knownArch = new Set(st.knownArchetypes);
+            for (const a of Object.keys(st.multiData?.by_archetype || {})) {
+              knownArch.add(a);
+            }
+            if (st.archetype) knownArch.add(st.archetype);
+            const sel = h(
+              "select.audit-select",
+              {
+                title: "任务类型筛选",
+                onchange: (e) => {
+                  st.archetype = e.target.value;
+                  refresh();
+                },
+              },
+              h("option", { value: "" }, "全部类型"),
+              ...[...knownArch].sort().map((a) => h("option", { value: a }, a))
+            );
+            sel.value = st.archetype || "";
+            return sel;
+          })()
+        : null;
+
     return h(
       "header",
       {},
       h(
         "div.segments",
         {},
-        h("button" + (st.mode === "single" ? ".active" : ""), { type: "button", onclick: () => { st.mode = "single"; refresh(); } }, "本会话"),
-        h("button" + (st.mode === "multi" ? ".active" : ""), { type: "button", onclick: () => { st.mode = "multi"; refresh(); } }, "跨会话 RSI")
+        h("button" + (st.mode === "single" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "single"; refresh(); } }, "本会话"),
+        h("button" + (st.mode === "multi" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "multi"; refresh(); } }, "跨会话 RSI")
       ),
       h("span.spacer"),
+      ...(archSelect ? [archSelect] : []),
       select,
       iconButton("refresh", "刷新审计统计", () => refresh())
     );
@@ -1803,7 +2274,7 @@ export function createAuditPanel(getSessionId) {
     content.replaceChildren(h("div.dim.audit-empty", {}, "加载审计统计中…"));
     try {
       if (st.mode === "single") {
-        const sid = getSessionId();
+        const sid = st.overrideSessionId || getSessionId();
         if (!sid) {
           st.singleData = null;
           return draw();
@@ -1811,6 +2282,9 @@ export function createAuditPanel(getSessionId) {
         st.singleData = await fetchAuditData(sid, st.redact);
       } else {
         st.multiData = await fetchMultiAuditData(st.since, st.archetype);
+        for (const a of Object.keys(st.multiData?.by_archetype || {})) {
+          st.knownArchetypes.add(a);
+        }
       }
       draw();
     } catch (err) {

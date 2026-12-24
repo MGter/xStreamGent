@@ -899,3 +899,122 @@ def test_user_friction_ignores_aux_llm_calls(tmp_path: Path) -> None:
     doc = build_session_audit(store, s.id)
     assert doc["outcome_and_rework"]["user_friction"]["model_escalations"] == 1
 
+
+def test_first_time_resolution_rate_never_exceeds_one(tmp_path: Path) -> None:
+    """大量 evaluable=False 且 delivered 的问答任务不得把一次解决率算超 100%。"""
+    from xsgent.app.audit.outcome import _summarize_task_collection
+
+    store = SessionStore(tmp_path / "sessions")
+    s = store.create(tmp_path)
+    p = store.path_for(s.id)
+    events: list[dict[str, Any]] = []
+    # 5 个普通问答回合（delivered + not_applicable -> evaluable=False）
+    for i in range(1, 6):
+        tid = f"qa-{i}"
+        events.extend(
+            [
+                {"type": "turn/started", "turn_id": tid, "model": "m1"},
+                {
+                    "type": "message",
+                    "turn_id": tid,
+                    "message": {"role": "user", "content": f"独立问题 {i} 解释一下"},
+                },
+                {
+                    "type": "llm/call",
+                    "turn_id": tid,
+                    "model": "m1",
+                    "purpose": "main",
+                    "status": "ok",
+                    "duration_ms": 100,
+                },
+                {
+                    "type": "turn/completed",
+                    "turn_id": tid,
+                    "status": "completed",
+                    "timing_ms": {"wall": 100, "active": 100, "approval_wait": 0},
+                },
+            ]
+        )
+    # 1 个可评估且失败的编辑验证回合（evaluable=True, delivered=False）
+    events.extend(
+        [
+            {"type": "turn/started", "turn_id": "edit-1", "model": "m1"},
+            {
+                "type": "message",
+                "turn_id": "edit-1",
+                "message": {"role": "user", "content": "修改 foo.py 并跑测试"},
+            },
+            {
+                "type": "tool/executed",
+                "turn_id": "edit-1",
+                "call_id": "e1",
+                "tool": "edit_file",
+                "status": "ok",
+                "target_paths": ["foo.py"],
+            },
+            {
+                "type": "tool/executed",
+                "turn_id": "edit-1",
+                "call_id": "v1",
+                "tool": "run_command",
+                "status": "failed",
+                "cmd": {"command_prefix": "pytest", "is_verify": True, "exit_code": 1},
+            },
+            {
+                "type": "turn/completed",
+                "turn_id": "edit-1",
+                "status": "completed",
+                "timing_ms": {"wall": 200, "active": 200, "approval_wait": 0},
+            },
+        ]
+    )
+    for ev in events:
+        _append_event(p, ev)
+
+    doc = build_session_audit(store, s.id)
+    tsum = doc["tasks"]["summary"]
+    ftr = tsum["first_time_resolution_rate"]
+    assert ftr["denominator"] == 1
+    assert ftr["numerator"] == 0
+    assert ftr["value"] == 0.0
+    for item in doc["tasks"]["items"]:
+        if not item["evaluable"]:
+            assert item["first_time_resolved"] is False
+
+    # 防御性校验：即使外部传入脏数据（evaluable=False, first_time_resolved=True），分子也不得越界
+    dirty_summary = _summarize_task_collection(
+        [
+            {
+                "source": "turn",
+                "execution_status": "completed",
+                "correctness": "unknown",
+                "verification_status": "not_applicable",
+                "constraint_compliance": "compliant",
+                "user_acceptance": "unknown",
+                "delivery_status": "delivered",
+                "evaluable": False,
+                "first_time_resolved": True,
+            },
+            {
+                "source": "turn",
+                "execution_status": "completed",
+                "correctness": "correct",
+                "verification_status": "verified_pass",
+                "constraint_compliance": "compliant",
+                "user_acceptance": "unknown",
+                "delivery_status": "delivered",
+                "evaluable": True,
+                "first_time_resolved": True,
+            },
+        ],
+        cost_dict=None,
+        cost_coverage={"complete": False},
+        total_tokens=0,
+        false_completion_rate={"value": None},
+    )
+    dftr = dirty_summary["first_time_resolution_rate"]
+    assert dftr["numerator"] == 1
+    assert dftr["denominator"] == 1
+    assert dftr["value"] == 1.0
+
+

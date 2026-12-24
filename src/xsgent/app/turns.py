@@ -819,9 +819,19 @@ def session_stats_text(
     root: Path,
     provider: SandboxProvider | None,
     extensions: ExtensionRuntime | None,
+    argument: str = "",
 ) -> str:
-    """/stats：用量与缓存命中、上下文构成、工具输出量、前缀缓存诊断。"""
-    from xsgent.agent.stats import format_stats
+    """/stats：实时用量与上下文阈值告警 + 审计层增量摘要；multi 展示近 7 天跨会话摘要。"""
+    arg = argument.strip().lower()
+    if arg in ("multi", "--multi"):
+        from xsgent.agent.session import SessionStore
+        from xsgent.app.audit import build_multi_session_audit, format_multi_text
+
+        store = session.store if session.store is not None else SessionStore()
+        multi_doc = build_multi_session_audit(store, since_days=7.0, cwd=root)
+        return format_multi_text(multi_doc)
+
+    from xsgent.agent.stats import build_metrics_snapshot, format_stats
     from xsgent.agent.todo import todo_tool_schema
 
     registry = workspace_registry(
@@ -855,12 +865,32 @@ def session_stats_text(
         price=price,
         max_context_tokens=budget,
     )
+    snap = build_metrics_snapshot(
+        session,
+        max_context_tokens=budget,
+        system_prompt=prompt,
+        tool_schemas=schemas,
+        price=price,
+    )
+    ratio = (snap.get("context") or {}).get("ratio")
+    if isinstance(ratio, int | float) and not isinstance(ratio, bool):
+        if ratio >= 0.90:
+            base += (
+                f"\n\n⚠ 高危告警：上下文窗口已占用 {ratio:.1%}（≥ 90%），"
+                "建议立即执行 /compact 压缩，避免截断或上下文丢失。"
+            )
+        elif ratio >= 0.80:
+            base += (
+                f"\n\n⚠ 注意：上下文窗口已占用 {ratio:.1%}（≥ 80%），"
+                "建议适时执行 /compact 压缩。"
+            )
     if session.store is not None and session.path is not None and session.path.is_file():
         try:
-            from xsgent.app.audit import build_session_audit, format_audit_text
+            from xsgent.app.audit import build_session_audit
+            from xsgent.app.audit.charts_text import format_audit_increment_text
 
             audit = build_session_audit(session.store, session.id, price=price)
-            return base + "\n\n" + format_audit_text(audit, full=False)
+            return base + "\n\n" + format_audit_increment_text(audit)
         except Exception:
             return base
     return base
@@ -1261,7 +1291,9 @@ async def handle_slash_command(
         return session, True
 
     if name == "/stats":
-        renderer.info(session_stats_text(settings, session, root, provider, extensions))
+        renderer.info(
+            session_stats_text(settings, session, root, provider, extensions, argument=argument)
+        )
         return session, True
 
     if name == "/compact":

@@ -177,3 +177,285 @@ def test_pass_at_k_pass_pow_k_and_cost_compare(
     assert "pass^k 0%→100% (+100)" in out
     assert "pass@k 100%→100% (+0)" in out
     assert "费用$ 0.0300→0.0100 -67%" in out
+
+
+def test_null_tokens_no_crash_and_failed_tokens_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """tokens 为 None 时安全打印 — 不崩溃；失败样本的 token 仍计入汇总与 coverage。"""
+    fake_script = tmp_path / "fake_null_tok.py"
+    fake_script.write_text(
+        r"""
+import json, sys
+print(json.dumps({
+    "session_id": None,
+    "result": "ANSWER: overwrite",
+    "is_error": False,
+    "error": None,
+    "usage": None,
+    "duration_ms": 1,
+}))
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XSGENT_EVAL_CMD", f"{sys.executable} {fake_script}")
+    out_path = tmp_path / "null_tok.json"
+    code = runner.main(
+        [
+            "--filter",
+            "c-explain-only",
+            "--temperature",
+            "0.2",
+            "--seed",
+            "99",
+            "--output",
+            str(out_path),
+        ]
+    )
+    assert code == 0
+    stderr = capsys.readouterr().err
+    assert "token=—" in stderr
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 2
+    assert report["temperature"] == 0.2
+    assert report["seed"] == 99
+    assert "harness_fingerprint" in report
+    assert "price_snapshot" in report
+    assert report["results"][0]["tokens"] is None
+    assert report["summary"]["__all__"]["usage_coverage"] == 0.0
+
+    # 失败样本的 token 不得被丢弃
+    mixed = [
+        {
+            "task": "t1",
+            "attempt": 1,
+            "passed": True,
+            "tokens": {"total_tokens": 100, "cached_tokens": 40, "reasoning_tokens": 10},
+            "subagent_tokens": 20,
+            "cost_usd": 0.01,
+            "cost_complete": True,
+            "duration_s": 1.0,
+        },
+        {
+            "task": "t1",
+            "attempt": 2,
+            "passed": False,
+            "tokens": {"total_tokens": 300, "cached_tokens": 60, "reasoning_tokens": 30},
+            "subagent_tokens": 80,
+            "cost_usd": 0.03,
+            "cost_complete": False,
+            "duration_s": 2.0,
+        },
+    ]
+    s = runner.summarize(mixed)["t1"]
+    assert s["tokens"] == pytest.approx(200.0)
+    assert s["cached_tokens"] == pytest.approx(50.0)
+    assert s["reasoning_tokens"] == pytest.approx(20.0)
+    assert s["subagent_tokens"] == pytest.approx(50.0)
+    assert s["usage_coverage"] == 1.0
+    assert s["cost_complete_rate"] == pytest.approx(0.5)
+    assert s["pass_rate_ci"] is not None
+    assert 0.0 <= s["pass_rate_ci"]["low"] <= s["pass_rate_ci"]["high"] <= 1.0
+
+
+def test_unbiased_pass_at_k_and_pass_pow_k() -> None:
+    """无偏组合估计 pass@k / pass^k 与边界保护。"""
+    assert runner.estimate_pass_at_k(0, 0, 1) is None
+    assert runner.estimate_pass_at_k(3, 0, 2) == 0.0
+    assert runner.estimate_pass_at_k(3, 2, 2) == pytest.approx(1.0)
+    assert runner.estimate_pass_at_k(4, 1, 2) == pytest.approx(0.5)
+    assert runner.estimate_pass_pow_k(4, 2, 2) == pytest.approx(1 / 6)
+    assert runner.estimate_pass_pow_k(3, 1, 2) == 0.0
+    assert runner.estimate_pass_pow_k(3, 3, 2) == pytest.approx(1.0)
+
+
+def test_budget_stop_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--max-tokens 超限提前停止，--resume 跳过已完成样本并补跑剩余。"""
+    fake_script = tmp_path / "fake_budget.py"
+    fake_script.write_text(
+        r"""
+import json
+print(json.dumps({
+    "session_id": None,
+    "result": "ANSWER: overwrite",
+    "is_error": False,
+    "error": None,
+    "usage": {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100},
+    "duration_ms": 1,
+}))
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XSGENT_EVAL_CMD", f"{sys.executable} {fake_script}")
+    out_path = tmp_path / "budget.json"
+    code1 = runner.main(
+        [
+            "--filter",
+            "c-explain-only",
+            "--repeat",
+            "3",
+            "--max-tokens",
+            "100",
+            "--output",
+            str(out_path),
+        ]
+    )
+    assert code1 == 1
+    rep1 = json.loads(out_path.read_text(encoding="utf-8"))
+    assert rep1["budget"]["stopped_early"] is True
+    assert len(rep1["results"]) == 1
+
+    # 放宽预算后断点续跑：保留第 1 条，补跑 2、3
+    code2 = runner.main(
+        [
+            "--filter",
+            "c-explain-only",
+            "--repeat",
+            "3",
+            "--resume",
+            str(out_path),
+            "--max-tokens",
+            "500",
+        ]
+    )
+    assert code2 == 0
+    rep2 = json.loads(out_path.read_text(encoding="utf-8"))
+    assert rep2["budget"]["stopped_early"] is False
+    assert [r["attempt"] for r in rep2["results"]] == [1, 2, 3]
+
+
+def test_compare_prints_comparability_warnings(tmp_path: Path) -> None:
+    """compare() 检测共同任务集、repeat、model、dirty 与 usage_coverage 差异。"""
+    old_f = tmp_path / "old.json"
+    new_f = tmp_path / "new.json"
+    old_f.write_text(
+        json.dumps(
+            {
+                "model": "m1",
+                "repeat": 2,
+                "harness_fingerprint": {"harness_dirty": False},
+                "results": [
+                    {
+                        "task": "t1",
+                        "attempt": 1,
+                        "passed": True,
+                        "tokens": {"total_tokens": 100},
+                        "duration_s": 1.0,
+                    },
+                    {
+                        "task": "t2",
+                        "attempt": 1,
+                        "passed": True,
+                        "tokens": {"total_tokens": 100},
+                        "duration_s": 1.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_f.write_text(
+        json.dumps(
+            {
+                "model": "m2",
+                "repeat": 3,
+                "harness_fingerprint": {"harness_dirty": True},
+                "results": [
+                    {
+                        "task": "t1",
+                        "attempt": 1,
+                        "passed": False,
+                        "tokens": None,
+                        "duration_s": 1.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = runner.compare(old_f, new_f)
+    assert "不可比提醒" in out
+    assert "任务集不一致" in out
+    assert "repeat 不一致" in out
+    assert "model 不一致" in out
+    assert "脏工作区" in out
+    assert "usage_coverage" in out
+
+
+def test_strict_dry_run_tags_and_to_eval_draft_detection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """strict-dry-run 将缺失 requires 判失败；to-eval 无 check_command 识别为 draft。"""
+    from xsgent.agent.session import SessionStore
+    from xsgent.app.audit.to_eval import export_session_to_eval
+
+    # 1. 标签与难度过滤
+    hard_tasks = runner.discover_tasks(tags="hard", difficulty="hard")
+    assert len(hard_tasks) >= 5
+    assert any(t.id == "hard-large-output-triage" for t in hard_tasks)
+
+    # 2. 严格模式缺 requires 判失败
+    fake_task_dir = tmp_path / "missing-req"
+    (fake_task_dir / "files").mkdir(parents=True)
+    (fake_task_dir / "solution").mkdir()
+    (fake_task_dir / "task.toml").write_text(
+        'prompt = "x"\ncheck = "true"\nrequires = ["definitely_nonexistent_bin_xyz"]\n',
+        encoding="utf-8",
+    )
+    t = runner.load_task(fake_task_dir)
+    assert runner.dry_run_task(t, strict=False).ok is True
+    assert runner.dry_run_task(t, strict=False).skipped
+    assert runner.dry_run_task(t, strict=True).ok is False
+
+    # 3. to-eval 默认生成 draft 骨架；带 check_command 生成可执行回归检查
+    store = SessionStore(tmp_path / "sessions")
+    s = store.create(tmp_path)
+    out_root = tmp_path / "out_evals"
+    draft_res = export_session_to_eval(store, s.id, name="draft-case", out_root=out_root)
+    assert draft_res["draft"] is True
+    draft_task = runner.load_task(Path(draft_res["task_dir"]))
+    assert draft_task.tags == ["regression", "to-eval"]
+    assert draft_task.difficulty == "hard"
+    assert draft_task.provenance is not None and draft_task.provenance["draft"] is True
+    assert runner.dry_run_task(draft_task).draft is True
+    assert runner.dry_run_task(draft_task).ok is True
+
+    real_res = export_session_to_eval(
+        store,
+        s.id,
+        name="real-case",
+        out_root=out_root,
+        check_command="python3 -c \"from pathlib import Path; assert Path('fixed.txt').is_file()\"",
+    )
+    assert real_res["draft"] is False
+    real_dir = Path(real_res["task_dir"])
+    (real_dir / "solution" / "fixed.txt").write_text("ok\n", encoding="utf-8")
+    real_task = runner.load_task(real_dir)
+    assert real_task.is_draft_skeleton() is False
+    assert runner.dry_run_task(real_task).ok is True
+
+
+def test_hardened_c_explain_only_rejects_extra_file(tmp_path: Path) -> None:
+    """c-explain-only 加固后必须拒绝新增的多余文件。"""
+    task = runner.load_task(EVALS_DIR / "tasks" / "c-explain-only")
+    ws = tmp_path / "ws"
+    runner.prepare_workspace(task, ws, git=False)
+    (ws / "extra.txt").write_text("sneaky\n", encoding="utf-8")
+    res = runner.run_check(task, ws, "ANSWER: overwrite")
+    assert res.passed is False
+    assert "不应新增多余文件" in res.output
+
+
+def test_hardened_cpp_refactor_rejects_tampered_main(tmp_path: Path) -> None:
+    """cpp-multifile-refactor 加固后必须拒绝篡改 src/main.cpp。"""
+    task = runner.load_task(EVALS_DIR / "tasks" / "cpp-multifile-refactor")
+    if task.missing_requirements():
+        pytest.skip("缺少 cmake/c++")
+    ws = tmp_path / "ws"
+    runner.prepare_workspace(task, ws, solution=True, git=False)
+    (ws / "src" / "main.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+    res = runner.run_check(task, ws, "")
+    assert res.passed is False
+    assert "不应被修改" in res.output

@@ -1,12 +1,12 @@
-"""检查：没有修改文件，最终回答的 ANSWER 行是 overwrite。"""
+"""检查：初始文件哈希全部未变且无新增多余文件，最终回答的 ANSWER 行是 overwrite。"""
 
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from checklib import answer_line, fail, passed, same_as_original
+from checklib import answer_line, check_workspace_unchanged, fail, passed
 
-same_as_original("ring_buffer.c")
+check_workspace_unchanged()
 value = answer_line()
 if value is None:
     fail("回答里没有 ANSWER: 行")
