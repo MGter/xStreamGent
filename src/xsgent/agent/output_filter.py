@@ -38,6 +38,8 @@ INSPECT_THRESHOLD_CHARS = 8_000
 INSPECT_THRESHOLD_LINES = 200
 # 精简后交给模型的文本预算（字符）
 DEFAULT_BUDGET_CHARS = 8_000
+# 通用日志折叠的最小行数保护：行数很少（如 Python 紧凑汇总）时不按日志模板压扁字段
+_GENERIC_SKIP_MAX_LINES = 40
 # 单个规则包的耗时预算（秒），超时熔断回退开头 + 结尾
 DEFAULT_TIME_BUDGET = 0.2
 # 摘要里单行最多保留的字符数
@@ -273,6 +275,21 @@ _RE_CMD_COMPILE_EXE = re.compile(
 )
 _RE_CMD_MEDIA_EXE = re.compile(
     r"(?i)^(?:ffmpeg|ffprobe|gst-launch(?:-[\d.]+)?|xstreamtool|xstreamdog)$"
+)
+# ffprobe 的结构化查询参数：输出需保留文件→流对应关系，不走 media-log 全局频次折叠
+_FFPROBE_STRUCTURED_FLAGS = frozenset(
+    {
+        "-show_entries",
+        "-show_format",
+        "-show_streams",
+        "-show_packets",
+        "-show_frames",
+        "-show_programs",
+        "-show_chapters",
+        "-show_error",
+        "-of",
+        "-print_format",
+    }
 )
 _NEUTRAL_COMMANDS = frozenset({"cd", "echo", "printf", "true", "false", "pwd", "export", "unset"})
 _INSPECT_COMMANDS = frozenset(
@@ -520,11 +537,31 @@ def _git_subcommand(args: list[str]) -> str:
     return ""
 
 
+def _is_ffprobe_structured(exe: str, args: list[str]) -> bool:
+    """判断是否为结构化查询型 ffprobe 命令（如 -show_entries / -of json）。"""
+    if exe != "ffprobe":
+        return False
+    return any(arg.split("=", 1)[0].lower() in _FFPROBE_STRUCTURED_FLAGS for arg in args)
+
+
+def _has_structured_ffprobe(command: str | None) -> bool:
+    """整条命令里是否含结构化查询型 ffprobe 子命令。"""
+    if not command:
+        return False
+    for seg in _split_shell_segments(command):
+        exe, args = _unwrap_command(_tokenize_head(seg, limit=64))
+        if _is_ffprobe_structured(exe, args):
+            return True
+    return False
+
+
 def _segment_pack(segment: str) -> str | None:
     """按单个子命令的执行程序名（不含普通文件路径参数）识别规则包。"""
-    tokens = _tokenize_head(segment)
+    tokens = _tokenize_head(segment, limit=32)
     exe, args = _unwrap_command(tokens)
     if not exe:
+        return None
+    if _is_ffprobe_structured(exe, args):
         return None
     if _RE_CMD_MEDIA_EXE.match(exe):
         return PACK_MEDIA
@@ -722,18 +759,24 @@ def _is_structured_command(command: str | None) -> bool:
 
 
 def _looks_structured_output(text: str) -> bool:
-    """轻量识别 JSON / dict / ls -l 等结构化输出，避免 generic-log-fold 破坏字段关系。"""
+    """轻量识别 JSON / dict / ls -l 等结构化输出，避免 generic-log-fold 破坏字段关系。
+
+    允许前面带少量标题或分隔行（如 ``===== NEW =====``、``cards/configs: 1``），
+    不再只看第一行，避免脚本打印分组标题后被误判为普通日志。
+    """
     sample = [line for line in text.splitlines() if line.strip()][:80]
     if len(sample) < 4:
         return False
-    if _RE_STRUCTURED_START.search(sample[0]):
-        json_hits = sum(1 for line in sample if _RE_JSON_LINE.search(line))
-        if json_hits >= max(3, int(len(sample) * 0.5)) or sample[0].lstrip().startswith(
-            ("UID ", "PID ", "dict_keys(", "dict_values(")
-        ):
-            return True
+    if any(_RE_STRUCTURED_START.search(line) for line in sample[:5]) and any(
+        line.lstrip().startswith(("UID ", "PID ", "dict_keys(", "dict_values("))
+        for line in sample[:5]
+    ):
+        return True
+    json_hits = sum(1 for line in sample if _RE_JSON_LINE.search(line))
+    if json_hits >= max(4, int(len(sample) * 0.45)):
+        return True
     ls_hits = sum(1 for line in sample if _RE_LS_LINE.search(line))
-    return ls_hits >= max(4, int(len(sample) * 0.6))
+    return ls_hits >= max(4, int(len(sample) * 0.5))
 
 
 def detect_pack(command: str | None, text: str) -> str:
@@ -751,6 +794,9 @@ def detect_pack(command: str | None, text: str) -> str:
             if hit is not None:
                 scores[hit] += 20
                 break
+    # 结构化 ffprobe（除非同命令还跑了 ffmpeg 等日志型工具）优先保留文件→流上下文
+    if scores[PACK_MEDIA] < 20 and _has_structured_ffprobe(command):
+        return PACK_HEAD_TAIL
     inspect_only = _is_inspect_command(command)
     for line in text.splitlines():
         if _RE_SIG_MEDIA.search(line):
@@ -1623,6 +1669,18 @@ def compact_output(
     reason: str | None = None
     try:
         name = pack if pack is not None else detect_pack(command, redacted)
+        # 行数很少的通用输出（如 Python 紧凑对比汇总）不要按日志模板压扁字段
+        if pack is None and name == PACK_GENERIC and original_lines <= _GENERIC_SKIP_MAX_LINES:
+            if len(redacted) <= budget:
+                return FilterResult(redacted, None, original_chars, original_lines)
+            truncated, omitted = head_tail(redacted, budget)
+            return FilterResult(
+                truncated,
+                PACK_HEAD_TAIL,
+                original_chars,
+                original_lines,
+                omitted_lines=omitted,
+            )
         if name == PACK_HEAD_TAIL:
             eff_chars = (
                 max(threshold_chars, min(budget, INSPECT_THRESHOLD_CHARS))

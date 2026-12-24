@@ -14,6 +14,19 @@ from xsgent.llm import ToolCall
 SEARCH = "mcp_search_tools"
 CALL = "mcp_call_tool"
 DIRECT_LIMIT = 5
+# 开启 defer_builtin 时默认延迟暴露的低频内置工具（仍可通过搜索/调用或直呼执行）
+DEFERRED_BUILTIN_TOOLS: frozenset[str] = frozenset(
+    {
+        "ssh_exec",
+        "data_analyze",
+        "calculate",
+        "outline",
+        "read_symbol",
+        "find_symbol",
+        "command_output",
+        "command_kill",
+    }
+)
 
 
 COMPACT_DESC_CHARS = 160
@@ -66,14 +79,28 @@ class CallArgs(BaseModel):
 
 
 async def _invalid_call(args: CallArgs, context: ToolContext) -> str:
-    raise ToolError("当前会话没有该 MCP 工具，请用 mcp_search_tools 查询完整名称")
+    raise ToolError("当前会话没有该按需工具，请用 mcp_search_tools 查询完整名称")
 
 
-def discovery_registry(registry: ToolRegistry) -> ToolRegistry:
-    catalog = [t for t in registry.list_tools() if t.source.startswith("mcp:")]
-    if len(catalog) <= DIRECT_LIMIT or registry.get(SEARCH) or registry.get(CALL):
+def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -> ToolRegistry:
+    mcp_catalog = [t for t in registry.list_tools() if t.source.startswith("mcp:")]
+    defer_mcp = len(mcp_catalog) > DIRECT_LIMIT
+    builtin_catalog = (
+        [t for t in registry.list_tools() if t.name in DEFERRED_BUILTIN_TOOLS]
+        if defer_builtin
+        else []
+    )
+    catalog = (mcp_catalog if defer_mcp else []) + builtin_catalog
+    if not catalog or registry.get(SEARCH) or registry.get(CALL):
         return registry
-    servers = ", ".join(sorted({t.source[4:] for t in catalog}))
+    deferred_names = {t.name for t in catalog}
+    hints: list[str] = []
+    if builtin_catalog:
+        hints.append("内置：" + ", ".join(sorted(t.name for t in builtin_catalog)))
+    if defer_mcp:
+        servers = ", ".join(sorted({t.source[4:] for t in mcp_catalog}))
+        hints.append("MCP：" + servers)
+    scope_desc = "；".join(hints)
 
     async def search(args: SearchArgs, context: ToolContext) -> str:
         phrase = args.query.strip().casefold()
@@ -122,18 +149,18 @@ def discovery_registry(registry: ToolRegistry) -> ToolRegistry:
         return json.dumps(result, ensure_ascii=False)
 
     return registry.fork(
-        include=lambda t: not t.source.startswith("mcp:"),
+        include=lambda t: t.name not in deferred_names,
         extra=(
             Tool(
                 SEARCH,
-                f"检索 MCP 工具定义，再用 {CALL} 调用。可用服务器：{servers}",
+                f"检索按需工具定义，再用 {CALL} 调用。可用（{scope_desc}）",
                 SearchArgs,
                 search,
                 read_only=True,
             ),
             Tool(
                 CALL,
-                "按完整名称和参数调用已检索的 MCP 工具，沿用原工具权限。",
+                "按完整名称和参数调用已检索的按需工具（内置扩展或 MCP），沿用原工具权限。",
                 CallArgs,
                 _invalid_call,
             ),
@@ -149,6 +176,8 @@ def resolve_mcp_call(registry: ToolRegistry, call: ToolCall) -> ToolCall:
     except ValidationError:
         return call
     target = registry.get(args.name)
-    if target is None or not target.source.startswith("mcp:"):
+    if target is None or not (
+        target.source.startswith("mcp:") or target.name in DEFERRED_BUILTIN_TOOLS
+    ):
         return call
     return replace(call, name=target.name, arguments=json.dumps(args.arguments, ensure_ascii=False))

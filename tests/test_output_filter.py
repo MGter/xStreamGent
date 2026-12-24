@@ -693,3 +693,69 @@ def test_ffmpeg_topology_dedup_and_progress_span() -> None:
     assert "fps 25..30" in res.text
     assert "frame=   500" in res.text
     assert "frame=     0" not in res.text
+
+
+def test_ffprobe_structured_query_uses_head_tail_not_media_log() -> None:
+    """ffprobe 结构化查询保留文件→流上下文，不走 media-log 全局频次折叠。"""
+    cmd = (
+        "for f in 01_ts_file/*.ts; do "
+        'echo "=== $f ==="; '
+        "ffprobe -v error -show_entries stream=index,codec_name,width,height,r_frame_rate "
+        '-of default=noprint_wrappers=1 "$f"; '
+        "done"
+    )
+    chunks = []
+    for i in range(8):
+        chunks.append(f"=== 01_ts_file/task0{i}.ts ===")
+        chunks.extend(
+            [
+                "index=0",
+                "codec_name=aac",
+                "r_frame_rate=0/0",
+                "index=1",
+                "codec_name=h264",
+                "width=1280",
+                "height=720",
+                "r_frame_rate=25/1",
+                f"[h264 @ 0x55f7dd75340{i}] decode_slice_header error",
+                f"[h264 @ 0x55f7dd75340{i}] no frame!",
+            ]
+        )
+    text = "\n".join(chunks) + "\n"
+    assert detect_pack(cmd, text) == PACK_HEAD_TAIL
+    res = compact_output(text, command=cmd)
+    assert res.pack in (None, PACK_HEAD_TAIL)
+    assert "[media-log" not in res.text
+
+
+def test_banner_prefixed_json_and_short_summary_not_generic_folded() -> None:
+    """带分组标题的 JSON 输出与短行数 Python 汇总不误走 generic-log-fold。"""
+    json_with_banner = "===== NEW xStream2050_Info =====\n{\n" + ",\n".join(
+        f'  "field_{i}": {i}' for i in range(180)
+    ) + "\n}\n"
+    cmd_json = "python3 - <<'EOF'\nprint('ok')\nEOF"
+    # 带标题行的 JSON 走 head-tail：预算内（≤8000 字符）原样保留，超预算走 head-tail 而非日志折叠
+    assert detect_pack(cmd_json, json_with_banner) == PACK_HEAD_TAIL
+    res_json = compact_output(json_with_banner, command=cmd_json)
+    assert res_json.pack in (None, PACK_HEAD_TAIL)
+    assert "[generic-log-fold" not in res_json.text
+    huge_json = "===== NEW xStream2050_Info =====\n{\n" + ",\n".join(
+        f'  "field_{i}": "{"v" * 40}_{i}"' for i in range(250)
+    ) + "\n}\n"
+    res_huge_json = compact_output(huge_json, command=cmd_json)
+    assert res_huge_json.pack == PACK_HEAD_TAIL
+    assert "[generic-log-fold" not in res_huge_json.text
+
+    # 模拟会话 S22：只有 15 行但字符刚超过 4000，不能把 JSON 字段压成 (+N 个字段)
+    short_lines = ["############ OLD_c3 2025-11-17"] + [
+        f'[x{i}] {{"codec": "mpeg2", "bitrate": 7500, "fps": "29.97", '
+        f'"pad": "{"a" * 260}", "gop": {16 + i}, "refine": {4 + (i % 4)}}}'
+        for i in range(14)
+    ]
+    short_text = "\n".join(short_lines) + "\n"
+    assert len(short_text) > 4000
+    res_short = compact_output(short_text, command=cmd_json)
+    assert res_short.pack is None
+    assert "(+14 个字段)" not in res_short.text
+    assert '"refine": 5' in res_short.text
+

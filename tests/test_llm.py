@@ -336,3 +336,156 @@ async def test_reasoning_content_is_streamed_but_not_in_content() -> None:
     assert isinstance(final, TurnComplete)
     assert final.turn.content == "答案"
     assert final.turn.reasoning == "先想一下"
+
+
+async def test_chat_reasoning_replayed_in_same_tool_loop_only() -> None:
+    """openai-chat 同回合工具循环内回传 reasoning_content，新用户回合不回传。"""
+
+    class CapturingCompletions:
+        def __init__(self, responses: list[list[Any]]) -> None:
+            self.responses = list(responses)
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> FakeStream:
+            self.calls.append(kwargs)
+            return FakeStream(self.responses.pop(0))
+
+    r_chunk = SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                delta=SimpleNamespace(
+                    content=None,
+                    reasoning_content="先查文件",
+                    tool_calls=[
+                        _tool_delta(0, call_id="c1", name="read_file", arguments='{"path":"a"}')
+                    ],
+                )
+            )
+        ],
+        usage=None,
+    )
+    completions = CapturingCompletions([[r_chunk], [_chunk("完成")], [_chunk("第二回合")]])
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    llm = LLM(_settings(), client=cast(AsyncOpenAI, fake))
+
+    # 第 1 步：模型发出 reasoning_content + tool_call
+    _ = [e async for e in llm.stream_turn(MESSAGES, tools=TOOLS)]  # type: ignore[arg-type]
+    # 第 2 步：同回合回传 tool 结果 -> 应自动补回 reasoning_content
+    same_turn: list[dict[str, Any]] = [
+        *MESSAGES,
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    _ = [e async for e in llm.stream_turn(same_turn, tools=TOOLS)]  # type: ignore[arg-type]
+    assert completions.calls[1]["messages"][2]["reasoning_content"] == "先查文件"
+    # 不污染调用方原消息列表
+    assert "reasoning_content" not in same_turn[2]
+
+    # 新用户回合后 -> 不再回传旧回合的 reasoning_content
+    next_turn: list[dict[str, Any]] = [
+        *same_turn,
+        {"role": "assistant", "content": "完成"},
+        {"role": "user", "content": "再问一个"},
+    ]
+    _ = [e async for e in llm.stream_turn(next_turn, tools=TOOLS)]  # type: ignore[arg-type]
+    assert "reasoning_content" not in completions.calls[2]["messages"][2]
+
+
+async def test_chat_reasoning_replay_recovers_from_400() -> None:
+    """网关若以 HTTP 400 拒绝 reasoning_content 回传，则剥离后重试且后续不再注入。"""
+
+    class RejectReasoningCompletions:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> FakeStream:
+            self.calls.append(kwargs)
+            if any(
+                isinstance(m, dict) and "reasoning_content" in m for m in kwargs["messages"]
+            ):
+                raise _status_error(400)
+            if len(self.calls) == 1:
+                delta = SimpleNamespace(
+                    content=None,
+                    reasoning_content="推理",
+                    tool_calls=[
+                        _tool_delta(0, call_id="c1", name="read_file", arguments='{"path":"a"}')
+                    ],
+                )
+                return FakeStream(
+                    [SimpleNamespace(choices=[SimpleNamespace(delta=delta)], usage=None)]
+                )
+            return FakeStream([_chunk("ok")])
+
+    completions = RejectReasoningCompletions()
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    llm = LLM(_settings(), client=cast(AsyncOpenAI, fake))
+
+    _ = [e async for e in llm.stream_turn(MESSAGES, tools=TOOLS)]  # type: ignore[arg-type]
+    same_turn: list[dict[str, Any]] = [
+        *MESSAGES,
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+    ]
+    events = [e async for e in llm.stream_turn(same_turn, tools=TOOLS)]  # type: ignore[arg-type]
+    assert any(isinstance(e, TurnComplete) and e.turn.content == "ok" for e in events)
+    assert len(completions.calls) == 3  # 首次 + 注入被 400 拒 + 剥离重试成功
+    assert "reasoning_content" in completions.calls[1]["messages"][2]
+    assert "reasoning_content" not in completions.calls[2]["messages"][2]
+    assert llm._chat_reasoning_rejected is True
+
+
+async def test_parallel_tool_calls_sent_and_recovers_from_400() -> None:
+    """带 tools 时显式发送 parallel_tool_calls=True；网关 400 拒绝后剥离重试并记住。"""
+
+    class RejectParallelCompletions:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def create(self, **kwargs: Any) -> FakeStream:
+            self.calls.append(kwargs)
+            if kwargs.get("parallel_tool_calls"):
+                req = httpx2.Request("POST", "http://test.example/v1/chat/completions")
+                raise APIStatusError(
+                    "unknown parameter parallel_tool_calls",
+                    response=httpx2.Response(400, request=req),
+                    body={"error": {"message": "unknown parameter parallel_tool_calls"}},
+                )
+            return FakeStream([_chunk("ok")])
+
+    completions = RejectParallelCompletions()
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    llm = LLM(_settings(), client=cast(AsyncOpenAI, fake))
+
+    events = [e async for e in llm.stream_turn(MESSAGES, tools=TOOLS)]  # type: ignore[arg-type]
+    assert any(isinstance(e, TurnComplete) and e.turn.content == "ok" for e in events)
+    assert len(completions.calls) == 2
+    assert completions.calls[0]["parallel_tool_calls"] is True
+    assert "parallel_tool_calls" not in completions.calls[1]
+    assert llm._parallel_tool_calls_rejected is True
+
+    # 后续请求不再发送 parallel_tool_calls
+    _ = [e async for e in llm.stream_turn(MESSAGES, tools=TOOLS)]  # type: ignore[arg-type]
+    assert "parallel_tool_calls" not in completions.calls[2]
+
+

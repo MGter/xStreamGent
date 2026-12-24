@@ -616,3 +616,34 @@ def test_compact_mcp_output_spills_and_redacts_large_payload(tmp_path: Path) -> 
     raw = load_spill(context, "out-1")
     assert "TAIL-MARKER-END" in raw
     assert "top-secret-xyz" not in raw
+
+
+async def test_defer_builtin_tools_and_resolve_call(tmp_path: Path) -> None:
+    """defer_builtin=True 时低频内置工具转入按需目录，核心工具保持直曝。"""
+    from xsgent.agent.mcp_discovery import (
+        CALL,
+        DEFERRED_BUILTIN_TOOLS,
+        SEARCH,
+        discovery_registry,
+        resolve_mcp_call,
+    )
+
+    registry = build_default_registry(tmp_path)
+    visible = discovery_registry(registry, defer_builtin=True)
+    names = {t.name for t in visible.list_tools()}
+    assert {"read_file", "edit_file", "grep", "glob", "list_dir", "run_command"} <= names
+    assert {SEARCH, CALL} <= names
+    for name in ("ssh_exec", "data_analyze", "calculate", "outline", "read_symbol"):
+        assert name in DEFERRED_BUILTIN_TOOLS
+        assert name not in names
+
+    found = json.loads(await visible.execute(SEARCH, json.dumps({"query": "ssh_exec"})))
+    assert found["tools"][0]["name"] == "ssh_exec"
+    assert "parameters" in found["tools"][0]
+
+    wrapped = ToolCall(
+        "c1", CALL, json.dumps({"name": "calculate", "arguments": {"expression": "1+1"}})
+    )
+    resolved = resolve_mcp_call(registry, wrapped)
+    assert resolved.name == "calculate"
+

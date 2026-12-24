@@ -622,6 +622,7 @@ class Agent:
         subagent_reasoning_effort: str | None = None,  # 子代理默认思考强度（None 继承父会话）
         subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP,  # 子代理默认是否继承外部 MCP
         max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
+        defer_builtin_tools: bool = False,  # 按需延迟暴露低频内置工具与空闲控制面工具
         output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
         structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
         subagent_manager: SubagentManager | None = None,  # 树内共享的容量池（子代理继承）
@@ -695,6 +696,7 @@ class Agent:
         if structured_max_attempts < 1:
             raise ValueError("structured_max_attempts 必须是正整数")
         self._max_parallel_tools = max_parallel_tools
+        self._defer_builtin_tools = defer_builtin_tools
         self._output_schema = dict(output_schema) if output_schema is not None else None
         self._structured_max_attempts = structured_max_attempts
         self._extra_prompt_notes = tuple(extra_prompt_notes)
@@ -1051,7 +1053,9 @@ class Agent:
         async def close() -> str:
             self._registry = saved_registry
             self._swarm_note = ""
-            self._visible_registry = discovery_registry(saved_registry)
+            self._visible_registry = discovery_registry(
+                saved_registry, defer_builtin=self._defer_builtin_tools
+            )
             leftover = await runtime.close()
             for label, child, model in started:
                 worker_name = label.removeprefix("swarm-")
@@ -1262,7 +1266,9 @@ class Agent:
         return text
 
     def _turn_tools(self, session: Session) -> list[ChatCompletionToolParam]:
-        self._visible_registry = discovery_registry(self._registry)
+        self._visible_registry = discovery_registry(
+            self._registry, defer_builtin=self._defer_builtin_tools
+        )
         tools = self._visible_registry.schemas(
             include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         )
@@ -1270,10 +1276,11 @@ class Agent:
         is_read_only_agent = session.permission.sandbox is SandboxMode.READ_ONLY
         include_mutating = not is_read_only_agent
         if not self._close_swarm and self._subagents.can_delegate(session.depth):
+            has_runs = bool(self._subagent_runtime.list())
             tools.extend(
                 delegation_schemas(
                     session.depth,
-                    include_control=True,
+                    include_control=(not self._defer_builtin_tools) or has_runs,
                     include_mutating=include_mutating,
                 )
             )
@@ -1284,7 +1291,12 @@ class Agent:
                 or (self._subagents.can_delegate(session.depth) and not is_read_only_agent)
             )
         ):
-            tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
+            include_worktrees = not self._defer_builtin_tools
+            if not include_worktrees:
+                with contextlib.suppress(Exception):
+                    include_worktrees = bool(self._worktree_store.list())
+            if include_worktrees:
+                tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
         return tools
 
     async def _run(

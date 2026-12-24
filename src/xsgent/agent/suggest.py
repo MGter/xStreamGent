@@ -156,7 +156,14 @@ async def suggest_followups(settings: Settings, session: Session) -> list[str]:
 
     fallback = session.model or settings.model
     model = resolve_aux_model(settings, "suggest", fallback=fallback)
-    llm = LLM(settings.model_copy(update={"model": model}) if model != settings.model else settings)
+    # 下一问建议属于轻量辅助调用：默认关闭思考，避免像主对话一样消耗推理 token 与延迟
+    updates: dict[str, object] = {}
+    if model != settings.model:
+        updates["model"] = model
+    if settings.reasoning_effort != "off":
+        updates["reasoning_effort"] = "off"
+    aux_settings = settings.model_copy(update=updates) if updates else settings
+    llm = LLM(aux_settings)
     try:
         return await generate_suggestions(llm, session, settings.suggest_count)
     finally:

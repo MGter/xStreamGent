@@ -14,9 +14,10 @@ OpenAI SDK；其余形式（OpenAI Responses、Anthropic Messages、Gemini）交
 from __future__ import annotations
 
 import asyncio  # 断流重试前的退避等待
+import contextlib
 import logging
 import re
-from collections.abc import AsyncIterator  # 异步迭代器类型，表示可用 async for 遍历
+from collections.abc import AsyncIterator, Iterator  # 异步迭代器类型，表示可用 async for 遍历
 from dataclasses import dataclass, field  # 定义数据结构的小工具
 from typing import TYPE_CHECKING, Any, cast
 
@@ -322,6 +323,12 @@ class LLM:
         self._route: ModelRoute = resolve_model(settings, settings.model)
         # 协议适配器在这一回合的工具循环里要记住的东西（如 Gemini 的 thought signature）
         self._protocol_state: dict[str, Any] = {}
+        # openai-chat（如 DeepSeek 思考模式）同回合工具循环内回传 reasoning_content：
+        # 仅保存在内存中（按该轮首个 tool_call id 索引），不写入会话历史 .jsonl
+        self._chat_reasoning: dict[str, str] = {}
+        self._chat_reasoning_rejected = False
+        # 部分 OpenAI 兼容网关不认识 parallel_tool_calls：首次 400 后本客户端不再发送
+        self._parallel_tool_calls_rejected = False
         # 自己创建的客户端要由自己关闭；测试注入的假客户端不归我们管
         self._owns_client = client is None
         # 测试注入的客户端直接用；真正的客户端等第一次请求时再创建（见 _api）
@@ -360,6 +367,16 @@ class LLM:
         except ConfigError as exc:
             raise LLMError(str(exc)) from exc
 
+    @contextlib.contextmanager
+    def override_reasoning_effort(self, effort: str | None) -> Iterator[None]:
+        """临时覆盖本次调用的思考强度（如标题生成关闭思考），复用同一 HTTP 连接。"""
+        previous = self._settings
+        self._settings = self._settings.model_copy(update={"reasoning_effort": effort})
+        try:
+            yield
+        finally:
+            self._settings = previous
+
     async def stream_turn(
         self,
         messages: list[ChatCompletionMessageParam],
@@ -390,6 +407,55 @@ class LLM:
                 _log.warning("模型流中断，%.1fs 后重试（第 %d 次）：%s", delay, attempt, exc.error)
                 await asyncio.sleep(delay)
 
+    def _attach_chat_reasoning(
+        self, messages: list[ChatCompletionMessageParam]
+    ) -> tuple[list[ChatCompletionMessageParam], bool]:
+        """在当前未结束的工具循环内，为带 tool_calls 的助手消息回填 reasoning_content。
+
+        仅作用于最后一条普通 user 消息之后的消息（符合 DeepSeek 官方 thinking+tools
+        规范：跨新用户回合不需要旧思考链）；若网关曾以 HTTP 400 拒绝则不再注入。
+        """
+        if self._chat_reasoning_rejected or not self._chat_reasoning:
+            return messages, False
+        last_user_idx = -1
+        for idx, msg in enumerate(messages):
+            if msg.get("role") == "user":
+                last_user_idx = idx
+        if last_user_idx < 0:
+            return messages, False
+        out: list[ChatCompletionMessageParam] = list(messages)
+        injected = False
+        for idx in range(last_user_idx + 1, len(messages)):
+            msg = messages[idx]
+            if msg.get("role") != "assistant":
+                continue
+            raw_msg = cast(dict[str, Any], msg)
+            if raw_msg.get("reasoning_content"):
+                continue
+            tcs = raw_msg.get("tool_calls")
+            if not isinstance(tcs, list) or not tcs:
+                continue
+            first_id = tcs[0].get("id") if isinstance(tcs[0], dict) else None
+            if not isinstance(first_id, str):
+                continue
+            saved = self._chat_reasoning.get(first_id)
+            if not saved:
+                continue
+            copied = dict(raw_msg)
+            copied["reasoning_content"] = saved
+            out[idx] = cast("ChatCompletionMessageParam", copied)
+            injected = True
+        return (out, True) if injected else (messages, False)
+
+    def _remember_chat_reasoning(self, tool_calls: list[ToolCall], reasoning: str) -> None:
+        """记住带工具调用轮次的思考内容（上限 128 条，仅内存）。"""
+        if self._chat_reasoning_rejected or not tool_calls or not reasoning:
+            return
+        self._chat_reasoning[tool_calls[0].id] = reasoning
+        while len(self._chat_reasoning) > 128:
+            oldest = next(iter(self._chat_reasoning))
+            del self._chat_reasoning[oldest]
+
     async def _stream_once(
         self,
         messages: list[ChatCompletionMessageParam],
@@ -402,12 +468,14 @@ class LLM:
             async for event in self._stream_protocol(messages, tools, response_format):
                 yield event
             return
-        from openai import OpenAIError
+        from openai import APIStatusError, OpenAIError
 
         client = self._api()
+        base_messages = _preprocess_message_images(messages)
+        wire_messages, injected_reasoning = self._attach_chat_reasoning(base_messages)
         create_kwargs: dict[str, Any] = {
             "model": self._route.model,
-            "messages": _preprocess_message_images(messages),
+            "messages": wire_messages,
             "stream": True,  # 流式模式：结果分多次返回
             "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
         }
@@ -427,15 +495,45 @@ class LLM:
                     create_kwargs["reasoning_effort"] = "none"
             else:
                 create_kwargs["reasoning_effort"] = {"max": "xhigh"}.get(effort, effort)
+        sent_parallel = False
         if tools:  # 有工具时把工具描述一起发给模型（不传空列表，有些接口不接受）
             create_kwargs["tools"] = tools
+            if not self._parallel_tool_calls_rejected:
+                create_kwargs["parallel_tool_calls"] = True
+                sent_parallel = True
         if response_format is not None:
             create_kwargs["response_format"] = response_format
-        try:
-            stream = await client.chat.completions.create(**create_kwargs)
-        except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
-            # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
-            raise LLMError(_format_error(exc)) from exc
+        stream = None
+        for _ in range(3):  # 首次 + 最多分别剥离 parallel_tool_calls / reasoning_content 各重试一次
+            try:
+                stream = await client.chat.completions.create(**create_kwargs)
+                break
+            except APIStatusError as exc:
+                err_text = f"{exc.message} {exc.body}".lower()
+                if exc.status_code == 400 and sent_parallel and "parallel_tool_calls" in err_text:
+                    _log.warning("网关拒绝 parallel_tool_calls（HTTP 400），本会话后续不再发送")
+                    self._parallel_tool_calls_rejected = True
+                    create_kwargs.pop("parallel_tool_calls", None)
+                    sent_parallel = False
+                    continue
+                if exc.status_code == 400 and injected_reasoning:
+                    _log.warning("网关拒绝回传 reasoning_content（HTTP 400），本会话后续不再回传")
+                    self._chat_reasoning_rejected = True
+                    self._chat_reasoning.clear()
+                    create_kwargs["messages"] = base_messages
+                    injected_reasoning = False
+                    continue
+                if exc.status_code == 400 and sent_parallel:
+                    _log.warning("网关拒绝 parallel_tool_calls（HTTP 400），本会话后续不再发送")
+                    self._parallel_tool_calls_rejected = True
+                    create_kwargs.pop("parallel_tool_calls", None)
+                    sent_parallel = False
+                    continue
+                raise LLMError(_format_error(exc)) from exc
+            except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
+                # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
+                raise LLMError(_format_error(exc)) from exc
+        assert stream is not None
 
         text_parts: list[str] = []  # 收集这一轮的所有文本片段
         reasoning_parts: list[str] = []  # 推理模型的思考过程
@@ -492,11 +590,13 @@ class LLM:
                 )
             )
         # 产出“本轮完成”事件，带上完整文本和工具调用
+        reasoning_text = "".join(reasoning_parts)
+        self._remember_chat_reasoning(tool_calls, reasoning_text)
         yield TurnComplete(
             AssistantTurn(
                 content="".join(text_parts),
                 tool_calls=tool_calls,
-                reasoning="".join(reasoning_parts),
+                reasoning=reasoning_text,
             ),
             usage=usage,
         )

@@ -323,6 +323,7 @@ class Settings(BaseModel):
     subagent_reasoning_effort: str | None = None  # 子代理默认思考强度；None 继承父会话
     subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP  # 子代理默认是否继承外部 MCP 工具
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
+    defer_builtin_tools: bool = True  # 按需延迟暴露低频内置与空闲控制面工具
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
     pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
     web_search: WebSearchConfig | None = None  # 联网搜索配置；None 表示不注册 web_search
@@ -1495,6 +1496,11 @@ def load_settings(
         "max_parallel_tools",
         DEFAULT_MAX_PARALLEL_TOOLS,
     )
+    defer_builtin_raw = env.get(
+        "XSGENT_DEFER_BUILTIN_TOOLS",
+        file_cfg.get("defer_builtin_tools", True),
+    )
+    defer_builtin_tools = str(defer_builtin_raw).strip().lower() in ("1", "true", "yes", "on")
     structured_max_attempts = _pick_int(
         env,
         STRUCTURED_MAX_ATTEMPTS_ENV,
@@ -1556,6 +1562,7 @@ def load_settings(
         subagent_reasoning_effort=subagent_reasoning_effort,
         subagent_inherit_mcp=subagent_inherit_mcp,
         max_parallel_tools=max_parallel_tools,
+        defer_builtin_tools=defer_builtin_tools,
         structured_max_attempts=structured_max_attempts,
         pricing=pricing,
         web_search=web_search,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
+import contextlib  # nullcontext：标题生成复用主连接时的上下文管理
 import functools  # --remote 包装子命令
 import json  # run --output-format json
 import os  # --remote 的密码环境变量
@@ -268,6 +269,7 @@ async def _run_agent_turn_unlocked(
         subagent_reasoning_effort=settings.subagent_reasoning_effort,  # 子代理默认思考强度
         subagent_inherit_mcp=settings.subagent_inherit_mcp,  # 子代理默认不传 MCP
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
+        defer_builtin_tools=settings.defer_builtin_tools,  # 按需延迟暴露低频内置工具
         output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
         structured_max_attempts=settings.structured_max_attempts,  # 结构化输出最多尝试次数
         model=model,  # 当前有效模型（子代理默认继承）
@@ -312,9 +314,22 @@ async def _run_agent_turn_unlocked(
                 title_model = resolve_aux_model(settings, "title", fallback=model)
                 title_llm: LLM | None = None
                 try:
+                    # 标题生成属于轻量辅助调用：默认关闭思考，复用主连接避免额外建连
                     if title_model != model:
-                        title_llm = LLM(turn_settings.model_copy(update={"model": title_model}))
-                    title = await ensure_session_title(title_llm or llm, session)
+                        title_llm = LLM(
+                            turn_settings.model_copy(
+                                update={"model": title_model, "reasoning_effort": "off"}
+                            )
+                        )
+                        title = await ensure_session_title(title_llm, session)
+                    else:
+                        cm = (
+                            llm.override_reasoning_effort("off")
+                            if isinstance(llm, LLM) and turn_settings.reasoning_effort != "off"
+                            else contextlib.nullcontext()
+                        )
+                        with cm:
+                            title = await ensure_session_title(llm, session)
                 except Exception:
                     title = None
                 finally:
