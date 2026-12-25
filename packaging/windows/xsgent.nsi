@@ -140,10 +140,20 @@ Function .onVerifyInstDir
 FunctionEnd
 
 ; 用同一内核句柄核对完整路径并终止，避免 PID 复用或同名程序误杀。
-; 桌面壳、服务、helper 都使用同一个映像。无法访问的进程交给文件占用检查兜底。
-!macro PrepareUpdate
-  DetailPrint "停止当前安装目录中的 ${APP_NAME}…"
+; 目标映像为当前安装目录与注册表记录的旧安装目录下的 xSgent.exe（覆盖安装/换目录安装），
+; 桌面壳、服务、helper 都使用这个映像。发现正在运行的进程时先询问用户：
+; 确定→结束进程并继续；取消→中止本次安装/卸载。静默安装（/S）由 /SD IDOK 自动确认。
+; 无法访问的进程交给文件占用检查兜底。
+!macro PrepareUpdate ACTION
+  DetailPrint "检查正在运行的 ${APP_NAME}…"
+  StrCpy $9 ""
+  ReadRegStr $8 HKCU "Software\${APP_ID}" "InstallDir"
+  ${If} $8 != ""
+    StrCpy $9 "$8\${APP_EXE}"
+  ${EndIf}
+  StrCpy $R0 0
   retry:
+    StrCpy $R1 0
     StrCpy $7 "$INSTDIR\${APP_EXE}"
     System::Alloc 65536
     Pop $0
@@ -162,8 +172,24 @@ FunctionEnd
       System::Call 'kernel32::QueryFullProcessImageNameW(p r4, i 0, w .r5, *i ${NSIS_MAX_STRLEN}) i.r6'
       StrCmp $6 0 close
       System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r7, i -1, i 1) i.r6'
-      StrCmp $6 2 0 close
+      StrCmp $6 2 found
+      StrCmp $9 "" close
+      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r9, i -1, i 1) i.r6'
+      StrCmp $6 2 found
+      Goto close
+    found:
+      StrCmp $R0 1 kill ask
+    ask:
+      MessageBox MB_OKCANCEL|MB_ICONQUESTION "检测到 ${APP_NAME} 正在运行（桌面端或后台服务）。$\r$\n${ACTION}前需要先关闭它，是否立即结束这些进程？$\r$\n$\r$\n点击“确定”：立即结束进程并继续${ACTION}$\r$\n点击“取消”：不结束进程，取消${ACTION}" /SD IDOK IDOK confirm IDCANCEL cancel
+    cancel:
+      System::Call 'kernel32::CloseHandle(p r4)'
+      System::Free $0
+      Abort "已取消${ACTION}：${APP_NAME} 仍在运行，请先手动退出后重试。"
+    confirm:
+      StrCpy $R0 1
+    kill:
       System::Call 'kernel32::TerminateProcess(p r4, i 1)'
+      IntOp $R1 $R1 + 1
     close:
       System::Call 'kernel32::CloseHandle(p r4)'
       Goto loop
@@ -172,9 +198,11 @@ FunctionEnd
       Goto busy
     done:
       System::Free $0
+      StrCmp $R1 0 +2
+        DetailPrint "已结束 $R1 个运行中的 ${APP_NAME} 进程"
       StrCpy $1 20
     wait:
-      IfFileExists "$INSTDIR\${APP_EXE}" 0 cleanup
+      IfFileExists "$7" 0 cleanup
       System::Call 'kernel32::CreateFileW(w r7, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r2'
       StrCmp $2 -1 0 unlocked
       Sleep 250
@@ -198,9 +226,7 @@ Section "xSgent 桌面端（必需）" SEC_CORE
   Call CheckDirectory
   IfErrors 0 +2
     Abort "请选择空目录或带安装标记的 xSgent 目录。"
-  ${If} ${FileExists} "$INSTDIR\${MARKER}"
-    !insertmacro PrepareUpdate
-  ${EndIf}
+  !insertmacro PrepareUpdate "安装"
 
   SetOutPath "$INSTDIR"
   ClearErrors
@@ -259,7 +285,7 @@ Section "Uninstall"
   IfFileExists "$INSTDIR\${MARKER}" +2
   invalidMarker:
     Abort "缺少有效安装标记，已停止卸载。"
-  !insertmacro PrepareUpdate
+  !insertmacro PrepareUpdate "卸载"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\xsgent-cli.exe"
   Delete "$INSTDIR\uninstall.exe"

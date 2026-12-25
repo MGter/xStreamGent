@@ -635,7 +635,9 @@ pwsh -NoProfile -File scripts\build-windows.ps1 -SkipInstaller   # 只生成免�
 
 产物在 `dist\windows\`：`xSgent\xSgent.exe`（免安装目录版）与 `xSgent-Setup-<版本>.exe`。
 安装包按当前用户装到 `%LOCALAPPDATA%\Programs\xSgent`，无需管理员，可选创建桌面快捷方式和
-开机自启（`--minimized`）。安装前若检测到系统只有 Windows PowerShell 5.1，会提示建议先升级
+开机自启（`--minimized`）。安装或卸载前会检测 xSgent 是否正在运行（桌面壳或后台服务）：
+交互模式会弹窗确认，点“确定”结束这些进程并继续，点“取消”中止操作（不会强装）；静默安装/卸载
+（`/S`）自动确认结束。安装前若检测到系统只有 Windows PowerShell 5.1，会提示建议先升级
 PowerShell 7（`winget install --id Microsoft.PowerShell`），可选择继续安装。
 
 首次运行在后台挂起本地 Web 服务（独立子进程，关掉浏览器或窗口不影响正在跑的回合），并用
