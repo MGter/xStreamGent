@@ -1268,7 +1268,16 @@ def tui(
     """进入全屏文本界面，默认恢复当前目录上次打开的会话和布局。"""
     del no_status  # TUI 有独立状态栏，此开关只影响行模式
     from xsgent.agent.session import set_writer_kind
-    from xsgent.tui.app import XsgentApp  # 惰性导入：不让其他子命令背负 TUI 依赖
+
+    try:
+        from xsgent.tui.app import XsgentApp  # 惰性导入：不让其他子命令背负 TUI 依赖
+    except ModuleNotFoundError as exc:
+        if exc.name == "textual" or (exc.name is not None and exc.name.startswith("textual.")):
+            raise click.ClickException(
+                "当前安装包未内置全屏 TUI（缺少 textual）；请使用 chat / run 等子命令，"
+                "或通过桌面端浏览器界面使用。"
+            ) from exc
+        raise
 
     set_writer_kind("tui")  # 写入会话的每一行标明来自 TUI，别处据此说明“谁改了什么”
     from xsgent.app.preferences import last_session

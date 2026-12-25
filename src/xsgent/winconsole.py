@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from typing import Any
 
 IS_WINDOWS = os.name == "nt"
@@ -46,7 +47,7 @@ def ensure_hidden_console() -> None:
     先尝试附加父进程控制台（避免在终端里重复建控制台），失败再 ``AllocConsole`` 并
     立即隐藏窗口。附加/分配可能替换标准句柄，期间保存并恢复原有重定向句柄。
     """
-    if not IS_WINDOWS:
+    if sys.platform != "win32":
         return
     import ctypes
     from ctypes import wintypes
@@ -68,8 +69,10 @@ def ensure_hidden_console() -> None:
     if kernel32.GetConsoleWindow():
         return
 
+    invalid_handle = ctypes.c_void_p(-1).value
+
     def valid(handle: int | None) -> bool:
-        return handle not in (None, 0, -1, 0xFFFFFFFFFFFFFFFF)
+        return handle not in (None, 0, -1, invalid_handle)
 
     saved = [
         (ident, kernel32.GetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF)))

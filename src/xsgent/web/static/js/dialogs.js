@@ -1,7 +1,7 @@
 // 弹窗：审批、设置、快捷键帮助、远程连接、选目录、改名与确认。
 import { api, callHere, state } from "./api.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
-import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, pathSeparatorOf, toast } from "./util.js";
+import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
 
 /**
  * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
@@ -108,15 +108,19 @@ export function chooseFolder(title, start, browse, create = null) {
       return [...names.filter((name) => lower(name).startsWith(key)),
         ...names.filter((name) => !lower(name).startsWith(key) && lower(name).includes(key))];
     };
-    /** 输入框清空或输入了盘符（如 C:）时，Windows 本机切到磁盘列表；POSIX 没有磁盘，维持原样。 */
+    /** 输入框清空或输入了盘符（如 C:），或在磁盘列表视图下输入单字母时，Windows 本机切到磁盘列表。 */
     const drivesMode = () => {
       if (!drives.length) return false;
       const value = input.value.trim();
-      return value === "" || /^[A-Za-z]:$/.test(value);
+      return value === "" || /^[A-Za-z]:$/.test(value) || (listedFor === null && /^[A-Za-z]$/.test(value));
     };
     const matchingDrives = (partial = input.value.trim()) => {
       const key = partial.toLowerCase();
       return drives.filter((drive) => drive.toLowerCase().startsWith(key));
+    };
+    let makeBtn = null;
+    const syncMakeButton = () => {
+      if (makeBtn) makeBtn.disabled = drivesMode() || !listing;
     };
     const entry = (label, target, active = false) =>
       h("button.row.file.folder" + (active ? ".current" : ""), {
@@ -124,6 +128,7 @@ export function chooseFolder(title, start, browse, create = null) {
         onclick: () => (target === "" ? openDrives() : open(target)),
       }, label);
     const drawDrives = (partial = "", problem = "") => {
+      syncMakeButton();
       const items = matchingDrives(partial);
       shown = items;
       list.replaceChildren(
@@ -133,6 +138,7 @@ export function chooseFolder(title, start, browse, create = null) {
     };
     const draw = (partial = "", problem = "") => {
       if (drivesMode()) return drawDrives(input.value.trim(), problem);
+      syncMakeButton();
       shown = filter(partial);
       const atRoot = Boolean(listing) && listing.parent === listing.path;
       const up = !partial && listing && listing.parent !== listing.path
@@ -150,6 +156,7 @@ export function chooseFolder(title, start, browse, create = null) {
     /** 进入一个目录：列出它，输入框换成它的完整路径。 */
     const open = async (path) => {
       cycle = null;
+      clearTimeout(timer);
       const mine = ++round;
       const result = await attempt(browse(path));
       if (!result || mine !== round) return;
@@ -161,7 +168,9 @@ export function chooseFolder(title, start, browse, create = null) {
     /** 回到磁盘列表（清空输入，仅 Windows 本机有磁盘时）。 */
     const openDrives = () => {
       cycle = null;
+      clearTimeout(timer);
       round++;
+      listing = null;
       input.value = "";
       listedFor = null;
       draw("");
@@ -205,8 +214,6 @@ export function chooseFolder(title, start, browse, create = null) {
       if (drivesMode()) {
         const matches = matchingDrives();
         if (matches.length === 1) return open(matches[0]);
-        const prefix = matches.length ? commonPrefix(matches) : "";
-        if (prefix.length > input.value.trim().length) input.value = prefix;
         return draw("");
       }
       if (cycle) return step(direction);
@@ -247,9 +254,11 @@ export function chooseFolder(title, start, browse, create = null) {
         if (value && matches.length === 1) return open(matches[0]);
         return;
       }
-      const [, partial] = split(value);
-      // 过滤词正好只剩一个目录时，回车直接进入它
-      if (!cycle && partial && shown.length === 1) return open(slash(listing.path) + shown[0]);
+      const [dir, partial] = split(value);
+      // 仅在当前列出的目录未切换且过滤词正好只剩一个目录时，回车直接进入它
+      if (listing && (dir === null || dir === listedFor) && !cycle && partial && shown.length === 1) {
+        return open(slash(listing.path) + shown[0]);
+      }
       open(value || listing?.path || start);
     };
     const form = h("form", { onsubmit: (event) => { event.preventDefault(); enter(); } }, input);
@@ -269,20 +278,22 @@ export function chooseFolder(title, start, browse, create = null) {
       if (result) box.close(result.path);
     };
     const makeFolder = async () => {
-      if (!listing) return;
+      if (drivesMode() || !listing) return;
       const name = await promptText(`新目录名（建在 ${listing.path} 下）`, "", "创建");
       if (!name) return;
       const created = await attempt(create(listing.path, name));
       if (created) open(created.path);
     };
+    makeBtn = create ? button("新建目录…", makeFolder) : null;
     const box = modal(title, [form, hint, list], {
       buttons: [
-        create ? button("新建目录…", makeFolder) : null,
+        makeBtn,
         button("取消", () => box.close("")),
         button("使用此目录", choose, "primary"),
       ].filter(Boolean),
       onclose: resolve,
     });
+    syncMakeButton();
     open(start);
   });
 }
@@ -466,35 +477,53 @@ export async function settingsDialog() {
     return h("label.check", {}, input, h("span", {}, label));
   };
   const models = h("datalist", { id: "model-list" });
-  const fillModels = (names) => models.replaceChildren(...names.map((value) => h("option", { value })));
+  let modelOptions = [];
+  const fillModels = (names) => {
+    modelOptions = [...new Set((names ?? []).filter(Boolean))];
+    models.replaceChildren(...modelOptions.map((value) => h("option", { value })));
+  };
   const addModels = (names) => {
-    const have = new Set([...models.children].map((node) => node.value));
+    const have = new Set(modelOptions);
     const extra = [...new Set(names)].filter((name) => name && !have.has(name));
-    if (extra.length) models.append(...extra.map((value) => h("option", { value })));
+    if (extra.length) {
+      modelOptions.push(...extra);
+      models.append(...extra.map((value) => h("option", { value })));
+    }
   };
   fillModels(data.models);
-  const bindModelList = (input) => {
+  const modelInputRow = (input, { allowEmpty = false } = {}) => {
     input.setAttribute("list", "model-list");
     input.autocomplete = "off";
-    // 浏览器 datalist 会按当前输入值过滤选项：已有模型名（尤其旧默认模型不在新来源列表里时）
-    // 聚焦后候选会被过滤到看不到其他选项。聚焦时先临时清空展示全部候选，未选择就失焦则还原原值。
-    let cleared = "";
-    input.addEventListener("focus", () => {
-      if (input.value) {
-        cleared = input.value;
-        input.value = "";
+    const setModelValue = (next) => {
+      input.value = next;
+      input.dispatchEvent(new Event("input"));
+      input.focus();
+    };
+    const pickBtn = iconButton("chevron", "展开全部可选模型", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const current = input.value.trim();
+      const items = [];
+      if (allowEmpty && current) {
+        items.push({ label: "清空（跟随默认）", onclick: () => setModelValue("") });
+        if (modelOptions.length) items.push(null);
       }
-    });
-    input.addEventListener("input", () => { cleared = ""; });
-    input.addEventListener("blur", () => {
-      if (cleared && !input.value) input.value = cleared;
-      cleared = "";
-    });
+      if (modelOptions.length) {
+        items.push(...modelOptions.map((name) => ({
+          label: name,
+          checked: name === current,
+          onclick: () => setModelValue(name),
+        })));
+      } else if (!items.length) {
+        items.push({ label: "暂无可选模型（可点击「刷新模型列表」）", onclick: () => {} });
+      }
+      openMenu(pickBtn, items);
+    }, "model-pick-btn");
+    return h("div.model-input-row", {}, input, pickBtn);
   };
-  const modelField = (key, label, placeholder = "从列表选择或直接输入模型名") => {
-    const field = text(key, label, { placeholder });
-    bindModelList($("input", field));
-    return field;
+  const modelField = (key, label, placeholder = "从列表选择或直接输入模型名", { allowEmpty = false } = {}) => {
+    const input = h("input", { value: data[key], oninput: () => { data[key] = input.value; }, placeholder });
+    return h("label", {}, h("span", {}, label), modelInputRow(input, { allowEmpty }));
   };
   const refresh = async (event) => {
     event.target.disabled = true;
@@ -538,7 +567,7 @@ export async function settingsDialog() {
       return h("label", {}, h("span", {}, label), input);
     };
     return [
-      modelField("subagentModel", "子代理默认模型（留空继承父会话）", "留空 = 跟随父会话模型"),
+      modelField("subagentModel", "子代理默认模型（留空继承父会话）", "留空 = 跟随父会话模型", { allowEmpty: true }),
       h("label", {}, h("span", {}, "子代理默认思考强度"), subEffortSelect),
       h("p.dim", {}, "优先级：工具显式参数 > 专家配置 > 此处默认值 > 父会话。建议日常委派设为 low/medium 以加快速度。"),
       numInput("subagentTimeoutSeconds", "单次子代理默认超时（秒，1-3600）", { min: 1, max: 3600, fallback: 1200 }),
@@ -551,8 +580,7 @@ export async function settingsDialog() {
   data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "" };
   const auxModelField = (key, label) => {
     const input = h("input", { value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
-    bindModelList(input);
-    return h("label.field", {}, h("span", {}, label), input);
+    return h("label.field", {}, h("span", {}, label), modelInputRow(input, { allowEmpty: true }));
   };
   const tabs = {
     模型与网络: () => [

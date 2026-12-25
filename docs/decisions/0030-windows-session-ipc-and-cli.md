@@ -16,16 +16,24 @@
      `authkey` 写入 `.xsgent/run/<session_id>.pipe`（会话结束删除），`find_active_session_socket`
      在 Windows 上按 `*.pipe` 定位。
    - 服务端用标准库 `multiprocessing.connection.Listener(..., family="AF_PIPE", authkey=...)`
-     在后台线程阻塞 `accept`，每个连接读一个请求，通过
-     `asyncio.run_coroutine_threadsafe` 调回事件循环里的 handler，再写回响应；关闭时用一次
-     已认证的空连接唤醒 `accept` 并清理描述文件。
-   - 客户端 `call_session_ipc` 在 Windows 上用 `asyncio.to_thread` 跑同步
-     `multiprocessing.connection.Client`，带 `poll(timeout)` 超时与统一 `HOST_NOT_RUNNING`
-     错误信封。`authkey` 既做挑战应答认证，也避免其他本地进程向服务端注入 pickle。
+     在后台线程只负责 `accept`，每个连接提交给 `ThreadPoolExecutor` 并发处理，避免长请求
+     （如 `agent.wait`）阻塞 `agent.stop`/`status` 或关闭流程；通过
+     `asyncio.run_coroutine_threadsafe` 调回事件循环里的 handler，再写回响应。`accept()`
+     连续异常时带可中断退避并在达到阈值后停止监听；关闭时先置停止标志并取消在途 future，
+     再用独立 daemon 线程发起已认证的空连接唤醒 `accept`（限时等待），防止关闭被挂起。
+   - 载荷统一采用 `send_bytes` / `recv_bytes` + UTF-8 JSON（带 16 MiB 上限与 15 秒读取超时），
+     完全不使用 `pickle`；`authkey` 仅用于挑战应答认证，描述文件读取时严格校验
+     `\\.\pipe\` 前缀与最小 `authkey` 长度。客户端 `call_session_ipc` 在 Windows 上用
+     `asyncio.to_thread` 跑同步 `multiprocessing.connection.Client`，带 `poll(timeout)` 超时
+     与统一 `HOST_NOT_RUNNING` 错误信封。
 2. **安装包增加控制台 CLI**：同一份 PyInstaller onedir 同时产出 `xSgent.exe`（窗口化）与
-   `xsgent-cli.exe`（控制台子系统）；`packaging/windows/launcher.py` 按 `sys.executable`
-   文件名分发到 `xsgent.desktop.app.main` 或 `xsgent.cli.main`。安装器卸载时删除该 exe；
-   不自动改写用户 PATH，文档给完整路径调用方式，避免截断/污染用户 PATH。
+   `xsgent-cli.exe`（控制台子系统）；`packaging/windows/launcher.py` 优先拦截冻结态内部 helper
+   参数（`--sandbox-helper` / `--regex-helper`）交由 `xsgent.desktop.app.main` 处理（确保
+   `xsgent-cli.exe` 通过 `sys.executable` 自调用 helper 不会误入 Click CLI），其余再按
+   `sys.executable` 文件名分发到 `xsgent.desktop.app.main` 或 `xsgent.cli.main`。安装器卸载时
+   删除该 exe；不自动改写用户 PATH，文档给完整路径调用方式，避免截断/污染用户 PATH。
+   由于安装包排除了 `textual` 以控制体积，`xsgent-cli.exe tui` 会捕获缺模块错误并给出
+   友好提示，引导使用 `chat` / `run` 或桌面端浏览器界面。
 3. **提示词随平台变化**：`src/xsgent/prompt.py` 在 Windows 下输出 cmd.exe 方言与
    `%TEMP%` 可写说明、Windows 搜索示例与任务计划程序文案，不再注入 `/tmp`、`bash -c`、
    `sed/cat/...`、`cron/systemd` 等 POSIX 文案；POSIX 保持原提示词。

@@ -22,6 +22,7 @@ Unicode true
 !define APP_NAME "xSgent"
 !define APP_PUBLISHER "xStreamGent"
 !define APP_EXE "xSgent.exe"
+!define CLI_EXE "xsgent-cli.exe"
 !define APP_DIR "xSgent"
 !define APP_ID "xSgent.Desktop"
 !define APP_URL "https://github.com/xStreamGent"
@@ -63,24 +64,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
 
 LangString DESC_CORE ${LANG_SIMPCHINESE} "xSgent 桌面端：后台挂起本地 Web 服务 + 托盘图标，点击用系统浏览器打开界面。"
 LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "在桌面创建 xSgent 快捷方式。"
-LangString DESC_AUTOSTART ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台挂起服务并常驻托盘（不弹出界面）。默认不勾选，需要时再勾上。"
-
-Function .onInit
-  ; 只支持 64 位 Windows（打包产物为 x64；ARM64 Windows 可通过 x64 仿真运行）
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "xSgent 仅支持 64 位 Windows。"
-    Abort
-  ${EndIf}
-
-  ; 安装前提示：建议升级到 PowerShell 7（探测方式参考 codex：先找 PATH 里的 pwsh.exe，再看默认安装目录）
-  SearchPath $0 "pwsh.exe"
-  ${If} $0 == ""
-    ${IfNot} ${FileExists} "$PROGRAMFILES64\PowerShell\7\pwsh.exe"
-      MessageBox MB_OKCANCEL|MB_ICONINFORMATION "未检测到 PowerShell 7（pwsh.exe），当前系统可能只有 Windows PowerShell 5.1。$\r$\n建议先升级到 PowerShell 7，在终端执行：winget install --id Microsoft.PowerShell$\r$\n$\r$\n点击“确定”继续安装，点击“取消”退出安装。" /SD IDOK IDOK +2
-      Abort
-    ${EndIf}
-  ${EndIf}
-FunctionEnd
+LangString DESC_AUTOSTART ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台挂起服务并常驻托盘（不弹出界面）。默认不勾选，升级时保留已有设置。"
 
 ; 目录页与静默安装共用校验。只接管空目录或本安装器标记过的目录。
 Function CheckDirectory
@@ -140,21 +124,49 @@ Function .onVerifyInstDir
 FunctionEnd
 
 ; 用同一内核句柄核对完整路径并终止，避免 PID 复用或同名程序误杀。
-; 目标映像为当前安装目录与注册表记录的旧安装目录下的 xSgent.exe（覆盖安装/换目录安装），
-; 桌面壳、服务、helper 都使用这个映像。发现正在运行的进程时先询问用户：
-; 确定→结束进程并继续；取消→中止本次安装/卸载。静默安装（/S）由 /SD IDOK 自动确认。
-; 无法访问的进程交给文件占用检查兜底。
+; 目标映像为当前安装目录与注册表记录的旧安装目录下的 xSgent.exe 与 xsgent-cli.exe
+; （覆盖安装/换目录安装）；桌面壳、服务、helper 与 CLI 共用 _internal 运行库。
+; 发现正在运行的进程时先询问用户：确定→结束进程并等待退出；取消→中止本次安装/卸载。
+; 静默安装（/S）由 /SD IDOK 自动确认。无法访问的进程交给文件占用检查兜底。
 !macro PrepareUpdate ACTION
   DetailPrint "检查正在运行的 ${APP_NAME}…"
-  StrCpy $9 ""
+  GetFullPathName $7 "$INSTDIR"
+  ${DoWhile} $7 != ""
+    StrCpy $9 $7 1 -1
+    ${If} $9 != "\"
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $7 $7 -1
+  ${Loop}
+  StrCpy $R2 "$7\${APP_EXE}"
+  StrCpy $R3 "$7\${CLI_EXE}"
+
+  StrCpy $R4 ""
+  StrCpy $R5 ""
+  ClearErrors
   ReadRegStr $8 HKCU "Software\${APP_ID}" "InstallDir"
+  ClearErrors
   ${If} $8 != ""
-    StrCpy $9 "$8\${APP_EXE}"
+    GetFullPathName $8 "$8"
+    ${DoWhile} $8 != ""
+      StrCpy $9 $8 1 -1
+      ${If} $9 != "\"
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $8 $8 -1
+    ${Loop}
+    ${If} $8 != ""
+      System::Call 'kernel32::CompareStringOrdinal(w r7, i -1, w r8, i -1, i 1) i.r6'
+      ${If} $6 != 2
+        StrCpy $R4 "$8\${APP_EXE}"
+        StrCpy $R5 "$8\${CLI_EXE}"
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
+
   StrCpy $R0 0
   retry:
     StrCpy $R1 0
-    StrCpy $7 "$INSTDIR\${APP_EXE}"
     System::Alloc 65536
     Pop $0
     StrCmp $0 0 busy
@@ -167,20 +179,25 @@ FunctionEnd
     inspect:
       IntOp $2 $0 + $1
       System::Call '*$2(i .r3)'
-      System::Call 'kernel32::OpenProcess(i 0x1001, i 0, i r3) p.r4'
+      ; 0x101001 = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+      System::Call 'kernel32::OpenProcess(i 0x101001, i 0, i r3) p.r4'
       StrCmp $4 0 loop
       System::Call 'kernel32::QueryFullProcessImageNameW(p r4, i 0, w .r5, *i ${NSIS_MAX_STRLEN}) i.r6'
       StrCmp $6 0 close
-      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r7, i -1, i 1) i.r6'
+      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r12, i -1, i 1) i.r6'
       StrCmp $6 2 found
-      StrCmp $9 "" close
-      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r9, i -1, i 1) i.r6'
+      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r13, i -1, i 1) i.r6'
+      StrCmp $6 2 found
+      StrCmp $R4 "" close
+      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r14, i -1, i 1) i.r6'
+      StrCmp $6 2 found
+      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r15, i -1, i 1) i.r6'
       StrCmp $6 2 found
       Goto close
     found:
       StrCmp $R0 1 kill ask
     ask:
-      MessageBox MB_OKCANCEL|MB_ICONQUESTION "检测到 ${APP_NAME} 正在运行（桌面端或后台服务）。$\r$\n${ACTION}前需要先关闭它，是否立即结束这些进程？$\r$\n$\r$\n点击“确定”：立即结束进程并继续${ACTION}$\r$\n点击“取消”：不结束进程，取消${ACTION}" /SD IDOK IDOK confirm IDCANCEL cancel
+      MessageBox MB_OKCANCEL|MB_ICONQUESTION "检测到 ${APP_NAME} 正在运行（桌面端、后台服务或命令行）。$\r$\n${ACTION}前需要先关闭它，是否立即结束这些进程？$\r$\n$\r$\n点击“确定”：立即结束进程并继续${ACTION}$\r$\n点击“取消”：不结束进程，取消${ACTION}" /SD IDOK IDOK confirm IDCANCEL cancel
     cancel:
       System::Call 'kernel32::CloseHandle(p r4)'
       System::Free $0
@@ -188,7 +205,9 @@ FunctionEnd
     confirm:
       StrCpy $R0 1
     kill:
-      System::Call 'kernel32::TerminateProcess(p r4, i 1)'
+      System::Call 'kernel32::TerminateProcess(p r4, i 1) i.r6'
+      StrCmp $6 0 close
+      System::Call 'kernel32::WaitForSingleObject(p r4, i 5000)'
       IntOp $R1 $R1 + 1
     close:
       System::Call 'kernel32::CloseHandle(p r4)'
@@ -202,13 +221,24 @@ FunctionEnd
         DetailPrint "已结束 $R1 个运行中的 ${APP_NAME} 进程"
       StrCpy $1 20
     wait:
-      IfFileExists "$7" 0 cleanup
-      System::Call 'kernel32::CreateFileW(w r7, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r2'
+      IfFileExists "$R2" 0 wait_cli_init
+      System::Call 'kernel32::CreateFileW(w r12, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r2'
       StrCmp $2 -1 0 unlocked
       Sleep 250
       IntOp $1 $1 - 1
       StrCmp $1 0 busy wait
     unlocked:
+      System::Call 'kernel32::CloseHandle(p r2)'
+    wait_cli_init:
+      StrCpy $1 20
+    wait_cli:
+      IfFileExists "$R3" 0 cleanup
+      System::Call 'kernel32::CreateFileW(w r13, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r2'
+      StrCmp $2 -1 0 unlocked_cli
+      Sleep 250
+      IntOp $1 $1 - 1
+      StrCmp $1 0 busy wait_cli
+    unlocked_cli:
       System::Call 'kernel32::CloseHandle(p r2)'
     cleanup:
       ClearErrors
@@ -216,7 +246,7 @@ FunctionEnd
       RMDir /r "$INSTDIR\_internal"
       IfErrors busy ready
     busy:
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法更新程序文件，请关闭 ${APP_NAME} 并检查目录权限后重试。" /SD IDCANCEL IDRETRY retry
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法更新程序文件，请关闭 ${APP_NAME}（含命令行）并检查目录权限后重试。" /SD IDCANCEL IDRETRY retry
       Abort
     ready:
 !macroend
@@ -261,10 +291,36 @@ Section "桌面快捷方式" SEC_DESKTOP
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
-; /o：默认不勾选，需要开机自启的用户在组件页手动勾选
+; /o：新装默认不勾选；升级时由 .onInit 保留已有的开机自启选项
 Section /o "开机自动启动（后台常驻托盘）" SEC_AUTOSTART
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
 SectionEnd
+
+; 放在 SEC_AUTOSTART 定义之后，以便引用 ${SEC_AUTOSTART} 保留老用户已有自启设置
+Function .onInit
+  ; 只支持 64 位 Windows（打包产物为 x64；ARM64 Windows 可通过 x64 仿真运行）
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "xSgent 仅支持 64 位 Windows。"
+    Abort
+  ${EndIf}
+
+  ; 升级时若已有开机自启注册表项，默认保持勾选，避免静默移除
+  ClearErrors
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  ClearErrors
+  ${If} $0 != ""
+    !insertmacro SelectSection ${SEC_AUTOSTART}
+  ${EndIf}
+
+  ; 安装前提示：建议升级到 PowerShell 7（探测方式参考 codex：先找 PATH 里的 pwsh.exe，再看默认安装目录）
+  SearchPath $0 "pwsh.exe"
+  ${If} $0 == ""
+    ${IfNot} ${FileExists} "$PROGRAMFILES64\PowerShell\7\pwsh.exe"
+      MessageBox MB_OKCANCEL|MB_ICONINFORMATION "未检测到 PowerShell 7（pwsh.exe），当前系统可能只有 Windows PowerShell 5.1。$\r$\n建议先升级到 PowerShell 7，在终端执行：winget install --id Microsoft.PowerShell$\r$\n$\r$\n点击“确定”继续安装，点击“取消”退出安装。" /SD IDOK IDOK +2
+      Abort
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} $(DESC_CORE)
@@ -287,7 +343,7 @@ Section "Uninstall"
     Abort "缺少有效安装标记，已停止卸载。"
   !insertmacro PrepareUpdate "卸载"
   Delete "$INSTDIR\${APP_EXE}"
-  Delete "$INSTDIR\xsgent-cli.exe"
+  Delete "$INSTDIR\${CLI_EXE}"
   Delete "$INSTDIR\uninstall.exe"
   IfErrors 0 +2
     Abort "无法删除程序文件，请关闭程序后重新卸载。"

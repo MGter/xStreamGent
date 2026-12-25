@@ -92,5 +92,7 @@
 - [0026 TUI / Web 界面打磨与 btop 风格配色](decisions/0026-ui-polish-and-themes.md)
 - [0027 用 Alt+字母与字母标签代替 F 键跳转](decisions/0027-letter-navigation.md)
 - [0028 /name 全局保存与专家的 skill 选择器](decisions/0028-global-name-and-expert-skill-picker.md)
+- [0029 Windows 桌面端与安装包](decisions/0029-windows-desktop-packaging.md)
+- [0030 Windows 会话 IPC 与命令行入口](decisions/0030-windows-session-ipc-and-cli.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)
 - [设计稿 0005：扩展体系（MCP 与插件分层）](designs/0005-extensions-and-plugins.md)

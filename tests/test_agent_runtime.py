@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from xsgent.agent.board import TaskBoard
 from xsgent.agent.ipc import (
     SessionIpcServer,
+    _read_pipe_meta,
     call_session_ipc,
     find_active_session_socket,
     ipc_supported,
@@ -198,6 +199,208 @@ async def test_session_ipc_without_host_reports_not_running(tmp_path: Path) -> N
     with pytest.raises(AgentControlError) as caught2:
         find_active_session_socket(tmp_path)
     assert caught2.value.code == ERR_HOST_NOT_RUNNING
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not-json",
+        "[]",
+        json.dumps({"pipe": r"\\attacker\pipe\x", "authkey": "aa" * 32}),
+        json.dumps({"pipe": "\\\\.\\pipe\\", "authkey": "aa" * 32}),
+        json.dumps({"pipe": r"\\.\pipe\sub\x", "authkey": "aa" * 32}),
+        json.dumps({"pipe": None, "authkey": "aa" * 32}),
+        json.dumps({"pipe": 123, "authkey": "aa" * 32}),
+        json.dumps({"pipe": r"\\.\pipe\xsgent-ok", "authkey": ""}),
+        json.dumps({"pipe": r"\\.\pipe\xsgent-ok", "authkey": "aa" * 8}),
+        json.dumps({"pipe": r"\\.\pipe\xsgent-ok", "authkey": "not-hex"}),
+        json.dumps({"pipe": r"\\.\pipe\xsgent-ok", "authkey": None}),
+    ],
+)
+def test_read_pipe_meta_rejects_invalid_metadata(tmp_path: Path, payload: str) -> None:
+    """命名管道描述文件必须包含合法本机管道前缀与足够长度的 authkey。"""
+    meta_file = tmp_path / "sess.pipe"
+    meta_file.write_text(payload, encoding="utf-8")
+    with pytest.raises(AgentControlError) as caught:
+        _read_pipe_meta(meta_file)
+    assert caught.value.code == ERR_HOST_NOT_RUNNING
+
+
+def test_read_pipe_meta_accepts_valid_metadata(tmp_path: Path) -> None:
+    meta_file = tmp_path / "sess.pipe"
+    key = bytes(range(32))
+    meta_file.write_text(
+        json.dumps({"pipe": r"\\.\pipe\xsgent-ok", "authkey": key.hex()}),
+        encoding="utf-8",
+    )
+    assert _read_pipe_meta(meta_file) == (r"\\.\pipe\xsgent-ok", key)
+
+
+async def test_pipe_ipc_uses_json_bytes_is_concurrent_and_closes_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """假命名管道验证：禁止 pickle、并发不阻塞 agent.stop、长请求在途也能快速关闭。"""
+    import asyncio
+    import multiprocessing.connection as mp_conn
+    import queue
+    import time
+
+    import xsgent.agent.ipc as ipc_mod
+
+    class _FakeConn:
+        def __init__(self, rx: queue.Queue[bytes], tx: queue.Queue[bytes]) -> None:
+            self._rx = rx
+            self._tx = tx
+            self.closed = False
+
+        def send(self, _obj: object) -> None:
+            raise AssertionError("禁止使用 pickle send()")
+
+        def recv(self) -> object:
+            raise AssertionError("禁止使用 pickle recv()")
+
+        def send_bytes(self, data: bytes) -> None:
+            self._tx.put(data)
+
+        def poll(self, timeout: float | None = None) -> bool:
+            if not self._rx.empty():
+                return True
+            end = None if timeout is None else time.monotonic() + timeout
+            while self._rx.empty() and not self.closed:
+                if end is not None and time.monotonic() >= end:
+                    return False
+                time.sleep(0.005)
+            return not self._rx.empty()
+
+        def recv_bytes(self, maxsize: int | None = None) -> bytes:
+            data = self._rx.get(timeout=5.0)
+            if maxsize is not None and len(data) > maxsize:
+                raise OSError("message too large")
+            return data
+
+        def close(self) -> None:
+            self.closed = True
+
+    accept_queues: dict[str, queue.Queue[_FakeConn]] = {}
+    authkeys: dict[str, bytes] = {}
+
+    class _FakeListener:
+        def __init__(self, address: str, family: str = "AF_PIPE", authkey: bytes = b"") -> None:
+            assert family == "AF_PIPE"
+            assert address.startswith("\\\\.\\pipe\\")
+            self.address = address
+            self._q: queue.Queue[_FakeConn] = queue.Queue()
+            self._closed = False
+            accept_queues[address] = self._q
+            authkeys[address] = authkey
+
+        def accept(self) -> _FakeConn:
+            if self._closed:
+                raise OSError("closed")
+            return self._q.get()
+
+        def close(self) -> None:
+            self._closed = True
+
+    def _fake_client(address: str, family: str = "AF_PIPE", authkey: bytes = b"") -> _FakeConn:
+        assert family == "AF_PIPE"
+        assert authkeys[address] == authkey
+        c2s: queue.Queue[bytes] = queue.Queue()
+        s2c: queue.Queue[bytes] = queue.Queue()
+        accept_queues[address].put(_FakeConn(c2s, s2c))
+        return _FakeConn(s2c, c2s)
+
+    monkeypatch.setattr(mp_conn, "Listener", _FakeListener)
+    monkeypatch.setattr(mp_conn, "Client", _fake_client)
+    monkeypatch.setattr(ipc_mod, "ipc_transport", lambda: "pipe")
+
+    wait_started = asyncio.Event()
+    release_wait = asyncio.Event()
+
+    async def handler(op: str, args: dict):
+        if op == "agent.wait":
+            wait_started.set()
+            await release_wait.wait()
+            return {"ok": True, "data": {"op": op}, "error": None, "next_action": None}
+        if op == "agent.stop":
+            release_wait.set()
+            return {
+                "ok": True,
+                "data": {"stopped": args["agent_id"]},
+                "error": None,
+                "next_action": None,
+            }
+        return {"ok": True, "data": {"op": op}, "error": None, "next_action": None}
+
+    pipe_file = socket_path_for(tmp_path, "sess-pipe")
+    server = SessionIpcServer(pipe_file, handler)
+    await server.start()
+    try:
+        assert pipe_file.suffix == ".pipe"
+        wait_task = asyncio.create_task(
+            call_session_ipc(pipe_file, "agent.wait", {"agent_ids": ["s1"]}, timeout=5.0)
+        )
+        await asyncio.wait_for(wait_started.wait(), timeout=2.0)
+        stop_resp = await asyncio.wait_for(
+            call_session_ipc(pipe_file, "agent.stop", {"agent_id": "s1"}, timeout=2.0),
+            timeout=2.0,
+        )
+        assert stop_resp["ok"] is True
+        assert stop_resp["data"]["stopped"] == "s1"
+        wait_resp = await asyncio.wait_for(wait_task, timeout=2.0)
+        assert wait_resp["ok"] is True
+
+        # 再发一个挂起的 wait，验证 aclose() 在长请求在途时不会永久挂起
+        wait_started.clear()
+        release_wait.clear()
+        hung_wait = asyncio.create_task(
+            call_session_ipc(pipe_file, "agent.wait", {"agent_ids": ["s2"]}, timeout=5.0)
+        )
+        await asyncio.wait_for(wait_started.wait(), timeout=2.0)
+        await asyncio.wait_for(server.aclose(), timeout=3.0)
+        assert not pipe_file.exists()
+        hung_wait.cancel()
+        with pytest.raises((asyncio.CancelledError, AgentControlError)):
+            await hung_wait
+    finally:
+        await server.aclose()
+
+
+def test_pipe_accept_thread_breaks_on_repeated_errors(tmp_path: Path) -> None:
+    """accept() 持续抛异常时应在达到阈值后退出线程，避免 100% CPU 空转。"""
+    import asyncio
+    import concurrent.futures
+    import threading
+
+    async def handler(op: str, args: dict):
+        return {"ok": True, "data": {}, "error": None, "next_action": None}
+
+    server = SessionIpcServer(tmp_path / "err.pipe", handler)
+    attempts = 0
+
+    class _BrokenListener:
+        def accept(self) -> None:
+            nonlocal attempts
+            attempts += 1
+            raise OSError("broken pipe")
+
+    stop = threading.Event()
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop = asyncio.new_event_loop()
+    try:
+        thread = threading.Thread(
+            target=server._serve_pipe_thread,
+            args=(_BrokenListener(), loop, stop, executor),
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert attempts >= 1
+    finally:
+        stop.set()
+        executor.shutdown(wait=False)
+        loop.close()
 
 
 async def test_swarm_task_scoped_worktrees_and_reuse(tmp_path: Path) -> None:

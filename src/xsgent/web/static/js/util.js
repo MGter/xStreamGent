@@ -105,12 +105,19 @@ export function openMenu(anchor, items) {
     anchor.removeEventListener("click", collapse, true);
     anchor.popoverTargetElement = null;
   });
+  // 若触发按钮位于已打开的模态 <dialog> 内，popover 必须挂进该 dialog 内部，
+  // 否则浏览器会把 dialog 外的 document.body 标为 inert，导致弹出菜单无法点击或聚焦。
+  const host = anchor?.closest?.("dialog[open]") ?? document.body;
   box.addEventListener("toggle", (event) => {
     if (event.newState !== "closed") return;
-    if (box.contains(document.activeElement) || document.activeElement === document.body) anchor.focus();
+    if (
+      box.contains(document.activeElement)
+      || document.activeElement === document.body
+      || document.activeElement === host
+    ) anchor.focus();
     box.remove();
   });
-  document.body.append(box);
+  host.append(box);
   box.showPopover();
   const at = anchor.getBoundingClientRect(), { offsetWidth: width, offsetHeight: height } = box;
   const below = at.bottom + 4 + height <= innerHeight || at.top < height + 4;

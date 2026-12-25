@@ -937,11 +937,20 @@ globalThis.document = {
       after(...nodes) { this._after = nodes; },
       closest() { return null; },
       contains() { return false; },
+      matches() { return false; },
+      showPopover() { this._popoverOpen = true; },
+      hidePopover() { this._popoverOpen = false; },
+      focus() {},
+      remove() {},
+      getBoundingClientRect() { return { left: 20, top: 20, bottom: 50, right: 80 }; },
+      offsetWidth: 160,
+      offsetHeight: 80,
       querySelector() { return null; },
       querySelectorAll() { return []; },
       addEventListener() {},
     };
   },
+  body: { children: [], append(...nodes) { this.children.push(...nodes); } },
   createElementNS(_ns, tag) {
     return this.createElement(tag);
   },
@@ -949,6 +958,8 @@ globalThis.document = {
   querySelectorAll() { return []; },
 };
 globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.innerWidth = 1280;
+globalThis.innerHeight = 800;
 globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
 globalThis.location = { protocol: "http:", host: "127.0.0.1:8000" };
 
@@ -959,6 +970,7 @@ const chat = await import(pathToFileURL(path.join(jsDir, "chat.js")).href);
 const inspector = await import(pathToFileURL(path.join(jsDir, "inspector.js")).href);
 const subagents = await import(pathToFileURL(path.join(jsDir, "subagents.js")).href);
 const panels = await import(pathToFileURL(path.join(jsDir, "panels.js")).href);
+const avatars = await import(pathToFileURL(path.join(jsDir, "avatars.js")).href);
 
 // 0. 平台路径辅助：Windows 反斜杠与 POSIX 斜杠都按所在平台处理
 assert.equal(util.pathSeparatorOf("E:\\project\\xStreamGent"), "\\");
@@ -967,6 +979,27 @@ assert.equal(util.pathSeparatorOf("/home/me/proj"), "/");
 assert.equal(util.pathBaseName("E:\\project\\xStreamGent\\"), "xStreamGent");
 assert.equal(util.pathBaseName("/home/me/proj"), "proj");
 assert.equal(util.pathBaseName("/"), "");
+
+// 0b. 通用设定示例标题判重：按整行匹配，兼容 CRLF 与行尾空白
+assert.equal(avatars.hasPersonaHeading("## 基础资料\n- 称呼：小明", "## 基础资料"), true);
+assert.equal(avatars.hasPersonaHeading("说明\r\n## 基础资料   \r\n内容", "## 基础资料"), true);
+assert.equal(avatars.hasPersonaHeading("## 基础资料补充\n内容", "## 基础资料"), false);
+assert.equal(avatars.hasPersonaHeading("正文提到 ## 基础资料 不算已添加", "## 基础资料"), false);
+assert.equal(avatars.hasPersonaHeading("", "## 基础资料"), false);
+
+// 0c. openMenu 在模态 dialog 内挂载到该 dialog（避免受 body inert 影响），普通位置挂到 body
+{
+  const modalHost = { children: [], append(...nodes) { this.children.push(...nodes); } };
+  const inModalAnchor = globalThis.document.createElement("button");
+  inModalAnchor.closest = (sel) => (sel === "dialog[open]" ? modalHost : null);
+  util.openMenu(inModalAnchor, [{ label: "gpt-5", onclick() {} }]);
+  assert.equal(modalHost.children.length, 1);
+  assert.equal(globalThis.document.body.children.length, 0);
+
+  const plainAnchor = globalThis.document.createElement("button");
+  util.openMenu(plainAnchor, [{ label: "普通项", onclick() {} }]);
+  assert.equal(globalThis.document.body.children.length, 1);
+}
 
 // 1. parseSubagentNotice
 const started = chat.parseSubagentNotice(

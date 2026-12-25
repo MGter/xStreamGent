@@ -30,6 +30,8 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from xsgent.winconsole import ensure_hidden_console, hidden_window_kwargs
+
 HELPER_ERROR_PREFIX = "xsgent-sandbox: "
 HELPER_FAILURE_EXIT = 125
 
@@ -75,7 +77,6 @@ _INVALID_HANDLE = ctypes.c_void_p(-1).value
 if TYPE_CHECKING or os.name == "nt":
     _advapi32 = ctypes.CDLL("advapi32", use_last_error=True)
     _kernel32 = ctypes.CDLL("kernel32", use_last_error=True)
-    _user32 = ctypes.CDLL("user32", use_last_error=True)
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -312,15 +313,6 @@ def _setup_apis() -> None:
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.TerminateProcess.restype = wintypes.BOOL
-    _kernel32.GetConsoleWindow.restype = wintypes.HWND
-    _kernel32.AttachConsole.argtypes = [wintypes.DWORD]
-    _kernel32.AttachConsole.restype = wintypes.BOOL
-    _kernel32.AllocConsole.argtypes = []
-    _kernel32.AllocConsole.restype = wintypes.BOOL
-    _kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
-    _kernel32.SetStdHandle.restype = wintypes.BOOL
-    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-    _user32.ShowWindow.restype = wintypes.BOOL
 
 
 if os.name == "nt":
@@ -516,8 +508,8 @@ def _set_integrity_level(path: Path, level: str) -> None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         check=False,
+        **hidden_window_kwargs(),
     )
     if completed.returncode != 0:
         raise _SetupError(f"设置目录完整性标签 {level} 失败：{path}")
@@ -817,7 +809,6 @@ def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[str]]:
 
 
 _STD_HANDLES = (-10, -11, -12)  # STD_INPUT_HANDLE / STD_OUTPUT_HANDLE / STD_ERROR_HANDLE
-_SW_HIDE = 0
 
 
 def _ensure_hidden_console() -> None:
@@ -829,24 +820,7 @@ def _ensure_hidden_console() -> None:
     """
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return
-    if _kernel32.GetConsoleWindow():
-        return
-    # 附加或分配控制台可能替换标准句柄，先保存重定向的管道句柄。
-    saved = [
-        (ident, _kernel32.GetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF)))
-        for ident in _STD_HANDLES
-    ]
-    attached = _kernel32.AttachConsole(0xFFFFFFFF)  # ATTACH_PARENT_PROCESS
-    if not attached and not _kernel32.AllocConsole():
-        return
-    for ident, handle in saved:
-        if _valid_handle(handle):
-            _kernel32.SetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF), handle)
-    if attached:
-        return  # 不隐藏父进程的控制台
-    window = _kernel32.GetConsoleWindow()
-    if window:
-        _user32.ShowWindow(window, _SW_HIDE)
+    ensure_hidden_console()
 
 
 def main(argv: list[str] | None = None) -> int:

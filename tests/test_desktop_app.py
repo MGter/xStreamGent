@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, call
 
 import pytest
+from click.testing import CliRunner
 
 from xsgent.desktop import app, instance, service, tray, window
 
@@ -198,3 +202,66 @@ def test_winforms_dispatch_and_quit_fallback(monkeypatch: pytest.MonkeyPatch) ->
     assert browser.Invoke.call_count == 4
     assert widget.method_calls == [call.show(), call.restore(), call.hide(), call.load_url("new")]
     forms.Application.Exit.assert_called_once_with()
+
+
+def _load_windows_launcher():
+    path = Path(__file__).resolve().parents[1] / "packaging" / "windows" / "launcher.py"
+    spec = importlib.util.spec_from_file_location("xsgent_windows_launcher", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    ("executable", "argv", "expected"),
+    [
+        (r"C:\xSgent\xsgent-cli.exe", ["--sandbox-helper", "--mode", "read-only"], "desktop"),
+        (r"C:\xSgent\xsgent-cli.exe", ["--regex-helper"], "desktop"),
+        (r"C:\xSgent\xsgent-cli.exe", ["run", "hi"], "cli"),
+        (r"C:\xSgent\xSgent.exe", ["--minimized"], "desktop"),
+    ],
+)
+def test_windows_launcher_dispatch_prioritizes_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+    executable: str,
+    argv: list[str],
+    expected: str,
+) -> None:
+    """冻结态 xsgent-cli.exe 自调用内部 helper 时必须走 desktop.app.main，而非 Click CLI。"""
+    launcher = _load_windows_launcher()
+    desktop_main = Mock(return_value=11)
+    cli_main = Mock(return_value=22)
+    monkeypatch.setitem(sys.modules, "xsgent.desktop.app", SimpleNamespace(main=desktop_main))
+    monkeypatch.setitem(sys.modules, "xsgent.cli", SimpleNamespace(main=cli_main))
+    code = launcher.dispatch(argv=argv, executable=executable)
+    if expected == "desktop":
+        assert code == 11
+        desktop_main.assert_called_once_with(argv)
+        cli_main.assert_not_called()
+    else:
+        assert code == 22
+        cli_main.assert_called_once_with(args=argv)
+        desktop_main.assert_not_called()
+
+
+def test_cli_tui_reports_friendly_error_when_textual_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows 安装包排除 textual 时，xsgent-cli.exe tui 应给出明确提示而非裸回溯。"""
+    import builtins
+
+    from xsgent.cli import main as cli_main
+
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "xsgent.tui.app":
+            raise ModuleNotFoundError("No module named 'textual'", name="textual")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    result = CliRunner().invoke(cli_main, ["tui"])
+    assert result.exit_code != 0
+    assert "未内置全屏 TUI" in result.output
+    assert "textual" in result.output

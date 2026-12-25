@@ -29,6 +29,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from xsgent.paths import xsgent_home
+from xsgent.winconsole import hidden_window_kwargs
 
 DEFAULT_PORT = 5080
 _LOOPBACK = "127.0.0.1"
@@ -330,15 +331,14 @@ def terminate_pid(pid: int, *, timeout: float = _STOP_TIMEOUT) -> None:
     if pid <= 0 or not pid_alive(pid):
         return
     if os.name == "nt":
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
                 timeout=timeout,
                 check=False,
+                **hidden_window_kwargs(),
             )
         return
     # 仅对独立会话的组长发送组信号，避免波及桌面壳所在的进程组。
@@ -441,11 +441,7 @@ class DesktopService:
         env["XSGENT_HOME"] = str(self.home.resolve())
         instance = secrets.token_hex(24)
         env["XSGENT_DESKTOP_INSTANCE"] = instance
-        flags = 0
-        if os.name == "nt":
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            )
+        flags = int(hidden_window_kwargs(new_process_group=True).get("creationflags", 0))
         stamp = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
         try:
             if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:

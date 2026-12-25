@@ -43,12 +43,14 @@ Windows 上直接跑 `xsgent` 需要装 Python/uv 再敲命令，不适合分发
    `packaging/windows/make_icons.py` 按 `icon.svg` 生成。
 5. **NSIS 安装包**：NSIS 3 + MUI2 简体中文，按当前用户安装到
    `%LOCALAPPDATA%\Programs\xSgent`（`RequestExecutionLevel user`，不弹 UAC），组件为
-   核心（必需）、桌面快捷方式、开机自动启动（HKCU Run 写入 `--minimized`，默认不勾选）。
-   安装/卸载的 `PrepareUpdate` 宏用 `EnumProcesses` + `QueryFullProcessImageNameW` 按映像路径
-   匹配运行中的进程（当前 `$INSTDIR\xSgent.exe` 与注册表记录的旧 `InstallDir\xSgent.exe`，
-   桌面壳、`--serve` 服务与 helper 共用同一 exe 映像）；发现运行中实例时交互模式先弹窗询问：
-   点“确定”用 `TerminateProcess` 结束进程后继续，点“取消”直接 `Abort` 不执行安装/卸载；
-   静默安装/卸载用 `/SD IDOK` 自动确认；之后等待文件解锁，失败可重试。卸载保留 `%USERPROFILE%\.xsgent` 里的
+   核心（必需）、桌面快捷方式、开机自动启动（HKCU Run 写入 `--minimized`，新装默认不勾选，
+   升级时若已有 Run 项则自动保持勾选）。
+   安装/卸载的 `PrepareUpdate` 宏用 `EnumProcesses` + `QueryFullProcessImageNameW` 按归一化后的
+   映像路径匹配运行中的进程（当前与注册表旧 `InstallDir` 下的 `xSgent.exe` 和 `xsgent-cli.exe`，
+   桌面壳、`--serve` 服务、helper 与 CLI 共用 `_internal` 运行库）；发现运行中实例时交互模式先
+   弹窗询问：点“确定”用 `TerminateProcess` 结束并 `WaitForSingleObject` 等待退出后继续，
+   点“取消”直接 `Abort` 不执行安装/卸载；静默安装/卸载用 `/SD IDOK` 自动确认；之后等待
+   `xSgent.exe` 与 `xsgent-cli.exe` 文件解锁，失败可重试。卸载保留 `%USERPROFILE%\.xsgent` 里的
    配置、会话和令牌。`.nsi` 以 UTF-8 保存，makensis 显式传 `/INPUTCHARSET UTF8`。
 6. **冻结后的沙箱 helper**：GUI 子系统 exe 没有控制台，受限令牌下的 cmd.exe 等控制台
    子进程会初始化失败（退出码 5）。`sandbox_windows_exec._ensure_hidden_console()` 在

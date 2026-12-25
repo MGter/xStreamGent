@@ -54,6 +54,14 @@ const personaSamples = {
   ],
 };
 
+/** 按整行精确匹配角色设定 Markdown 标题，兼容 CRLF 与行尾空白，避免子串误判。 */
+export function hasPersonaHeading(text, heading) {
+  const escaped = String(heading ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!escaped) return false;
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
+  return new RegExp(`^${escaped}[ \\t]*$`, "m").test(normalized);
+}
+
 const firstChar = (displayName, role) => {
   if (role === "agent") return "✦";
   return (displayName || "我").trim().slice(0, 1).toUpperCase() || "我";
@@ -324,10 +332,10 @@ export function openAvatarDialog(initialRole = "user") {
       h("span.persona-samples-label", {}, "通用设定（点击插入示例段落，可按自己的情况修改）"),
       h("div.persona-sample-chips", { role: "group", ariaLabel: "通用设定示例" },
         ...samples.map((sample) => {
-          const added = current.includes(sample.heading);
+          const added = hasPersonaHeading(current, sample.heading);
           return h("button.persona-sample-chip" + (added ? ".is-added" : ""), {
             type: "button",
-            disabled: !loaded || busy,
+            disabled: !loaded || busy || savingIdentity,
             title: added ? `「${sample.label}」已在正文中` : `插入「${sample.label}」示例段落`,
             "aria-pressed": String(added),
             onclick: () => insertPersonaSample(sample),
@@ -336,9 +344,9 @@ export function openAvatarDialog(initialRole = "user") {
   };
 
   const insertPersonaSample = (sample) => {
-    if (!loaded || busy) return;
+    if (!loaded || busy || savingIdentity) return;
     const current = currentPersona();
-    if (current.includes(sample.heading)) {
+    if (hasPersonaHeading(current, sample.heading)) {
       toast(`「${sample.label}」已在正文中`);
       return;
     }
@@ -363,7 +371,7 @@ export function openAvatarDialog(initialRole = "user") {
     resetBtn.disabled = next || !avatars[role];
     saveBtn.disabled = next || savingIdentity || !loaded;
     for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next;
-    for (const btn of personaSamplesBar.querySelectorAll("button")) btn.disabled = next || !loaded;
+    for (const btn of personaSamplesBar.querySelectorAll("button")) btn.disabled = next || !loaded || savingIdentity;
   };
 
   const saveAvatar = async (prepare, label = "头像") => {
@@ -426,6 +434,7 @@ export function openAvatarDialog(initialRole = "user") {
     if (!loaded || savingIdentity || busy) return;
     savingIdentity = true;
     saveBtn.disabled = true;
+    updatePersonaSampleChips();
     try {
       const res = await attempt(api.call("identity.save", {
         session: state.meta?.id ?? "",
@@ -441,6 +450,7 @@ export function openAvatarDialog(initialRole = "user") {
     } finally {
       savingIdentity = false;
       saveBtn.disabled = !loaded || busy;
+      updatePersonaSampleChips();
     }
   };
 

@@ -26,7 +26,6 @@ import difflib  # edit_file 返回变更片段
 import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import signal  # SIGKILL 信号（仅 POSIX）
-import subprocess  # CREATE_NEW_PROCESS_GROUP 常量（仅 Windows）
 from collections.abc import Awaitable, Callable, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace  # 定义简单的数据类
 from pathlib import Path  # 文件路径
@@ -674,10 +673,10 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
                 str(proc.pid),
                 "/T",
                 "/F",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                **hidden_window_kwargs(),
             )
             await asyncio.wait_for(killer.wait(), timeout=5)
         except (OSError, TimeoutError):

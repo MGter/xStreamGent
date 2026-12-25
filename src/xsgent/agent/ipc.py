@@ -4,15 +4,17 @@
 内存中的 ``SubagentRuntime``；不启动常驻 daemon，宿主退出后端点自动清理。
 
 传输按平台选择：
-- POSIX：Unix Domain Socket（``.xsgent/run/<session_id>.sock``）；
-- Windows：命名管道（``\\\\.\\pipe\\xsgent-...``），管道名与一次性 authkey 写入
-  ``.xsgent/run/<session_id>.pipe`` 供客户端定位；authkey 同时用于认证与防止其他本地
-  进程向服务端注入 pickle 数据。
+- POSIX：Unix Domain Socket（``.xsgent/run/<session_id>.sock``），换行分隔 JSON；
+- Windows：命名管道（``\\\\.\\pipe\\xsgent-...``），管道名与一次性随机 authkey 写入
+  ``.xsgent/run/<session_id>.pipe`` 供客户端定位。连接通过 ``authkey`` 做挑战应答认证，
+  载荷统一使用 ``send_bytes`` / ``recv_bytes`` 传输 UTF-8 JSON，完全不使用 ``pickle``；
+  服务端按连接并发处理，避免长请求（如 ``agent.wait``）阻塞 ``agent.stop`` 或关闭流程。
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import json
 import os
@@ -23,11 +25,19 @@ from pathlib import Path
 from typing import Any
 
 from xsgent.agent.runtime import ERR_HOST_NOT_RUNNING, AgentControlError
+from xsgent.logs import get_logger
 
 IpcHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
+_log = get_logger("ipc")
 _OFFLINE_ACTION = "离线可改用 xsgent agent list / status / logs 或 xsgent worktree diff / apply"
 _PIPE_META_VERSION = 1
+_MAX_IPC_BYTES = 16 * 1024 * 1024
+_PIPE_READ_TIMEOUT = 15.0
+_PIPE_NAME_PREFIX = "\\\\.\\pipe\\"
+_MIN_AUTHKEY_BYTES = 16
+_PIPE_MAX_WORKERS = 16
+_PIPE_MAX_ACCEPT_ERRORS = 10
 
 
 def ipc_transport() -> str:
@@ -73,6 +83,26 @@ def _error_response(message: str) -> dict[str, Any]:
     }
 
 
+def _encode_json(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _parse_request(raw: bytes) -> tuple[str, dict[str, Any]] | dict[str, Any]:
+    """解析 JSON 请求体；格式不合规时直接返回 ``INTERNAL_ERROR`` 信封。"""
+    try:
+        req = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return _error_response(f"请求 JSON 非法：{exc}")
+    if not isinstance(req, dict):
+        return _error_response("请求体必须是 JSON 对象")
+    raw_args = req.get("args")
+    if raw_args is not None and not isinstance(raw_args, dict):
+        return _error_response("请求参数 args 必须是 JSON 对象")
+    op = str(req.get("op") or "")
+    args = dict(raw_args) if raw_args is not None else {}
+    return op, args
+
+
 class SessionIpcServer:
     """挂载在活跃会话上的轻量本地控制服务端（Unix socket / Windows 命名管道）。"""
 
@@ -86,6 +116,9 @@ class SessionIpcServer:
         self._pipe_listener: Any = None
         self._pipe_stop: threading.Event | None = None
         self._pipe_thread: threading.Thread | None = None
+        self._pipe_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._pipe_lock = threading.Lock()
+        self._pipe_futures: set[concurrent.futures.Future[dict[str, Any]]] = set()
 
     async def _invoke(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -111,7 +144,7 @@ class SessionIpcServer:
         self._server = await start_server(self._serve_client, path=str(self.path))
 
     def _start_pipe(self) -> None:
-        """创建命名管道监听，启动后台接收线程并写入描述文件。"""
+        """创建命名管道监听，启动后台接收线程与并发线程池并写入描述文件。"""
         from multiprocessing.connection import Listener
 
         key = secrets.token_bytes(32)
@@ -124,9 +157,12 @@ class SessionIpcServer:
             raise OSError(f"无法创建会话 IPC 命名管道：{exc}") from exc
         loop = asyncio.get_running_loop()
         stop = threading.Event()
+        executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_PIPE_MAX_WORKERS, thread_name_prefix="xsgent-ipc-conn"
+        )
         thread = threading.Thread(
             target=self._serve_pipe_thread,
-            args=(listener, loop, stop),
+            args=(listener, loop, stop, executor),
             name="xsgent-ipc-pipe",
             daemon=True,
         )
@@ -140,6 +176,7 @@ class SessionIpcServer:
         try:
             self.path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         except OSError as exc:
+            executor.shutdown(wait=False, cancel_futures=True)
             with contextlib.suppress(Exception):
                 listener.close()
             raise OSError(f"无法写入会话 IPC 描述文件：{exc}") from exc
@@ -149,42 +186,106 @@ class SessionIpcServer:
         self._pipe_key = key
         self._pipe_listener = listener
         self._pipe_stop = stop
+        self._pipe_executor = executor
         self._pipe_thread = thread
-        thread.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            self._pipe_name = ""
+            self._pipe_key = b""
+            self._pipe_listener = None
+            self._pipe_stop = None
+            self._pipe_executor = None
+            self._pipe_thread = None
+            executor.shutdown(wait=False, cancel_futures=True)
+            with contextlib.suppress(Exception):
+                listener.close()
+            with contextlib.suppress(OSError):
+                self.path.unlink(missing_ok=True)
+            raise OSError(f"无法启动会话 IPC 监听线程：{exc}") from exc
 
     def _serve_pipe_thread(
         self,
         listener: Any,
         loop: asyncio.AbstractEventLoop,
         stop: threading.Event,
+        executor: concurrent.futures.ThreadPoolExecutor,
     ) -> None:
-        """在后台线程里按“一连接一请求”处理命名管道连接。"""
+        """只负责 accept 连接并提交给并发线程池，避免长 RPC 阻塞后续控制指令。"""
+        consecutive_errors = 0
         while not stop.is_set():
             try:
                 conn = listener.accept()
-            except Exception:
+            except Exception as exc:
                 if stop.is_set():
+                    break
+                consecutive_errors += 1
+                _log.debug(
+                    "会话 IPC 命名管道 accept 失败（第 %d 次）：%s",
+                    consecutive_errors,
+                    exc,
+                )
+                if consecutive_errors >= _PIPE_MAX_ACCEPT_ERRORS:
+                    _log.warning(
+                        "会话 IPC 命名管道连续 accept 失败 %d 次，停止监听",
+                        consecutive_errors,
+                    )
+                    break
+                if stop.wait(min(0.05 * consecutive_errors, 0.5)):
                     break
                 continue
-            try:
-                if stop.is_set():
-                    break
-                req = conn.recv()
-                if not isinstance(req, dict):
-                    continue
-                op = str(req.get("op") or "")
-                args = dict(req.get("args") or {})
-                future = asyncio.run_coroutine_threadsafe(self._invoke(op, args), loop)
-                resp = future.result()
-                conn.send(resp)
-            except (EOFError, OSError):
-                pass
-            except Exception as exc:
-                with contextlib.suppress(Exception):
-                    conn.send(_error_response(str(exc)))
-            finally:
+            consecutive_errors = 0
+            if stop.is_set():
                 with contextlib.suppress(Exception):
                     conn.close()
+                break
+            try:
+                executor.submit(self._handle_pipe_conn, conn, loop, stop)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    conn.close()
+                if stop.is_set():
+                    break
+
+    def _handle_pipe_conn(
+        self,
+        conn: Any,
+        loop: asyncio.AbstractEventLoop,
+        stop: threading.Event,
+    ) -> None:
+        """按“一连接一请求”处理单个命名管道连接，载荷为 UTF-8 JSON 字节帧。"""
+        future: concurrent.futures.Future[dict[str, Any]] | None = None
+        try:
+            if stop.is_set() or not conn.poll(_PIPE_READ_TIMEOUT):
+                return
+            raw = conn.recv_bytes(_MAX_IPC_BYTES)
+            parsed = _parse_request(raw)
+            if isinstance(parsed, dict):
+                if not stop.is_set():
+                    conn.send_bytes(_encode_json(parsed))
+                return
+            op, args = parsed
+            future = asyncio.run_coroutine_threadsafe(self._invoke(op, args), loop)
+            with self._pipe_lock:
+                if stop.is_set():
+                    future.cancel()
+                    return
+                self._pipe_futures.add(future)
+            resp = future.result()
+            if not stop.is_set():
+                conn.send_bytes(_encode_json(resp))
+        except (concurrent.futures.CancelledError, EOFError, OSError):
+            pass
+        except Exception as exc:
+            if not stop.is_set():
+                with contextlib.suppress(Exception):
+                    conn.send_bytes(_encode_json(_error_response(str(exc))))
+        finally:
+            if future is not None:
+                with self._pipe_lock:
+                    self._pipe_futures.discard(future)
+            with contextlib.suppress(Exception):
+                conn.close()
 
     async def _serve_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -193,11 +294,13 @@ class SessionIpcServer:
             raw = await asyncio.wait_for(reader.readline(), timeout=15.0)
             if not raw:
                 return
-            req = json.loads(raw.decode("utf-8"))
-            op = str(req.get("op") or "")
-            args = dict(req.get("args") or {})
-            resp = await self._invoke(op, args)
-            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            parsed = _parse_request(raw)
+            if isinstance(parsed, dict):
+                resp = parsed
+            else:
+                op, args = parsed
+                resp = await self._invoke(op, args)
+            writer.write(_encode_json(resp) + b"\n")
             await writer.drain()
         except Exception:
             pass
@@ -207,7 +310,7 @@ class SessionIpcServer:
                 await writer.wait_closed()
 
     async def aclose(self) -> None:
-        if self._pipe_thread is not None:
+        if self._pipe_thread is not None or self._pipe_listener is not None:
             await asyncio.to_thread(self._close_pipe)
             return
         if self._server is not None:
@@ -222,25 +325,43 @@ class SessionIpcServer:
         stop = self._pipe_stop
         thread = self._pipe_thread
         listener = self._pipe_listener
+        executor = self._pipe_executor
+        pipe_name = self._pipe_name
+        pipe_key = self._pipe_key
         if stop is not None:
             stop.set()
-        if self._pipe_name and self._pipe_key:
-            # 用一个已完成认证的空连接唤醒阻塞在 accept() 上的后台线程
-            with contextlib.suppress(Exception):
-                from multiprocessing.connection import Client
+        with self._pipe_lock:
+            futures = list(self._pipe_futures)
+            self._pipe_futures.clear()
+        for fut in futures:
+            fut.cancel()
+        if pipe_name and pipe_key:
+            # 用独立 daemon 线程发起已认证的空连接唤醒 accept()，即使异常阻塞也不拖死关闭
+            def _wake() -> None:
+                with contextlib.suppress(Exception):
+                    from multiprocessing.connection import Client
 
-                wake = Client(self._pipe_name, family="AF_PIPE", authkey=self._pipe_key)
-                wake.close()
+                    wake = Client(pipe_name, family="AF_PIPE", authkey=pipe_key)
+                    wake.close()
+
+            wake_thread = threading.Thread(target=_wake, name="xsgent-ipc-wake", daemon=True)
+            wake_thread.start()
+            wake_thread.join(timeout=1.5)
         if thread is not None:
-            thread.join(timeout=5.0)
+            thread.join(timeout=2.0)
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
         if listener is not None:
             with contextlib.suppress(Exception):
                 listener.close()
         with contextlib.suppress(OSError):
             self.path.unlink(missing_ok=True)
+        self._pipe_name = ""
+        self._pipe_key = b""
         self._pipe_thread = None
         self._pipe_listener = None
         self._pipe_stop = None
+        self._pipe_executor = None
 
 
 def _read_pipe_meta(path: Path) -> tuple[str, bytes]:
@@ -252,25 +373,58 @@ def _read_pipe_meta(path: Path) -> tuple[str, bytes]:
         )
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
-        pipe_name = str(meta["pipe"])
-        authkey = bytes.fromhex(str(meta["authkey"]))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         raise AgentControlError(
             ERR_HOST_NOT_RUNNING,
             f"无法读取活跃会话 IPC 描述文件（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
-    if not pipe_name:
+    if not isinstance(meta, dict):
         raise AgentControlError(
             ERR_HOST_NOT_RUNNING,
-            "活跃会话 IPC 描述文件缺少管道名",
+            "活跃会话 IPC 描述文件格式非法",
+            next_action=_OFFLINE_ACTION,
+        )
+    pipe_name = meta.get("pipe")
+    if not isinstance(pipe_name, str) or not pipe_name.startswith(_PIPE_NAME_PREFIX):
+        raise AgentControlError(
+            ERR_HOST_NOT_RUNNING,
+            "活跃会话 IPC 描述文件管道名非法",
+            next_action=_OFFLINE_ACTION,
+        )
+    pipe_suffix = pipe_name.removeprefix(_PIPE_NAME_PREFIX)
+    if not pipe_suffix or "\\" in pipe_suffix or "/" in pipe_suffix:
+        raise AgentControlError(
+            ERR_HOST_NOT_RUNNING,
+            "活跃会话 IPC 描述文件管道名非法",
+            next_action=_OFFLINE_ACTION,
+        )
+    authkey_raw = meta.get("authkey")
+    if not isinstance(authkey_raw, str):
+        raise AgentControlError(
+            ERR_HOST_NOT_RUNNING,
+            "活跃会话 IPC 描述文件缺少合法 authkey",
+            next_action=_OFFLINE_ACTION,
+        )
+    try:
+        authkey = bytes.fromhex(authkey_raw)
+    except ValueError as exc:
+        raise AgentControlError(
+            ERR_HOST_NOT_RUNNING,
+            f"活跃会话 IPC 描述文件 authkey 非法（{exc}）",
+            next_action=_OFFLINE_ACTION,
+        ) from exc
+    if len(authkey) < _MIN_AUTHKEY_BYTES:
+        raise AgentControlError(
+            ERR_HOST_NOT_RUNNING,
+            "活跃会话 IPC 描述文件 authkey 长度不足",
             next_action=_OFFLINE_ACTION,
         )
     return pipe_name, authkey
 
 
 def _call_pipe(path: Path, op: str, args: dict[str, Any], timeout: float) -> dict[str, Any]:
-    """阻塞版客户端：连接 Windows 命名管道并收发一次请求。"""
+    """阻塞版客户端：连接 Windows 命名管道并用 UTF-8 JSON 字节帧收发一次请求。"""
     from multiprocessing.connection import Client
 
     pipe_name, authkey = _read_pipe_meta(path)
@@ -283,14 +437,15 @@ def _call_pipe(path: Path, op: str, args: dict[str, Any], timeout: float) -> dic
             next_action=_OFFLINE_ACTION,
         ) from exc
     try:
-        conn.send({"op": op, "args": args})
+        conn.send_bytes(_encode_json({"op": op, "args": args}))
         if not conn.poll(timeout):
             raise AgentControlError(
                 ERR_HOST_NOT_RUNNING,
                 f"等待会话 IPC 响应超时（{timeout:g} 秒）",
                 next_action=_OFFLINE_ACTION,
             )
-        data = conn.recv()
+        raw = conn.recv_bytes(_MAX_IPC_BYTES)
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise AgentControlError(ERR_HOST_NOT_RUNNING, "会话 IPC 返回格式非法")
         return data
@@ -334,8 +489,7 @@ async def call_session_ipc(
             next_action=_OFFLINE_ACTION,
         ) from exc
     try:
-        payload = (json.dumps({"op": op, "args": args}, ensure_ascii=False) + "\n").encode("utf-8")
-        writer.write(payload)
+        writer.write(_encode_json({"op": op, "args": args}) + b"\n")
         await writer.drain()
         raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
         if not raw:
