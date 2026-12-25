@@ -64,7 +64,11 @@ function mergeWorkspaceOrder(saved, visibleOrder) {
 const sessionList = h("div.list");
 const sessionFilter = h("input", {
   type: "search", placeholder: "搜索会话", ariaLabel: "搜索会话",
-  oninput: () => { sessionView.filter = sessionFilter.value.trim().toLowerCase(); drawSessions(); },
+  oninput: () => {
+    sessionView.filter = sessionFilter.value.trim().toLowerCase();
+    if (sessionView.filter && !projectsOpen) projectsOpen = store("projects-open", true);
+    drawSessions();
+  },
   onkeydown: (event) => {
     if (event.key !== "Escape" || event.isComposing) return;
     event.preventDefault();
@@ -80,7 +84,11 @@ const sessionFilter = h("input", {
 });
 export const focusSessionSearch = () => { sessionFilter.focus(); sessionFilter.select(); };
 const setSort = (sort) => { sessionView.sort = store("session-sort", sort); drawSessions(); };
-const setArchived = (archived) => { sessionView.archived = archived; drawSessions(); };
+const setArchived = (archived) => {
+  sessionView.archived = archived;
+  if (archived && !projectsOpen) projectsOpen = store("projects-open", true);
+  drawSessions();
+};
 const viewMenu = iconButton("sort", "排序、归档与隐藏项目", () => {
   const hiddenEntries = [...hiddenWorkspaces].map((key) => {
     const info = knownWorkspaces.find((item) => item.workspace === key)
@@ -124,22 +132,23 @@ const archivedQuickBtn = h("button.side-quick-btn", {
 
 let scheduleRows = [];
 let schedulesOpen = store("schedules-open") ?? true;
-const scheduleCount = h("span.sched-count");
+const scheduleCount = h("span.side-section-count");
 const scheduleList = h("div.sched-list");
-const scheduleChevron = h("span.sched-chevron", {}, icon("chevron"));
+const scheduleChevron = h("span.side-section-chevron", { ariaHidden: "true" }, icon("chevron"));
 const scheduleAddBtn = iconButton("plus", "新建定时任务", (event) => {
   event.stopPropagation();
   scheduleDialog(null, { workspace: state.meta?.remote ? "" : state.meta?.root ?? "", sessionId: state.meta?.id ?? "" });
-}, "sched-add");
-const scheduleToggleHead = h("button.sched-head-btn", {
+}, "side-section-action");
+const scheduleToggleHead = h("button.side-section-toggle", {
   type: "button",
+  ariaExpanded: String(schedulesOpen),
   onclick: () => {
     schedulesOpen = store("schedules-open", !schedulesOpen);
     drawSchedules();
   },
-}, scheduleChevron, icon("clock"), h("span.side-section-label", {}, "定时任务"), scheduleCount);
-const scheduleBox = h("div.side-schedule", {},
-  h("div.sched-head", {}, scheduleToggleHead, scheduleAddBtn),
+}, icon("clock"), h("span.side-section-label", {}, "定时任务"), scheduleCount, scheduleChevron);
+const scheduleBox = h("div.side-section.side-schedule", {},
+  h("div.side-section-head", {}, scheduleToggleHead, scheduleAddBtn),
   scheduleList);
 
 function formatNextRun(ts) {
@@ -170,6 +179,7 @@ function drawSchedules() {
   const enabledCount = scheduleRows.filter((row) => row.enabled).length;
   scheduleCount.textContent = scheduleRows.length ? `${enabledCount}/${scheduleRows.length}` : "";
   scheduleBox.classList.toggle("collapsed", !schedulesOpen);
+  scheduleToggleHead.setAttribute("aria-expanded", String(schedulesOpen));
   scheduleList.hidden = !schedulesOpen;
   if (!scheduleRows.length) {
     scheduleList.replaceChildren(
@@ -215,13 +225,34 @@ function drawSchedules() {
 }
 drawSchedules();
 
+let projectsOpen = store("projects-open") ?? true;
+const projectsIcon = icon("folder");
 const projectsHeadLabel = h("span.side-section-label", {}, "Projects");
+const projectsCount = h("span.side-section-count");
+const projectsChevron = h("span.side-section-chevron", { ariaHidden: "true" }, icon("chevron"));
+const projectsToggleHead = h("button.side-section-toggle", {
+  type: "button",
+  ariaExpanded: String(projectsOpen),
+  onclick: () => {
+    projectsOpen = store("projects-open", !projectsOpen);
+    syncProjectsSection();
+  },
+}, projectsIcon, projectsHeadLabel, projectsCount, projectsChevron);
+const projectsBox = h("div.side-section.side-projects" + (!projectsOpen ? ".collapsed" : ""), {},
+  h("div.side-section-head", {}, projectsToggleHead, viewMenu),
+  sessionList);
+function syncProjectsSection(countText = null) {
+  projectsBox.classList.toggle("collapsed", !projectsOpen);
+  projectsToggleHead.setAttribute("aria-expanded", String(projectsOpen));
+  sessionList.hidden = !projectsOpen;
+  if (countText !== null) projectsCount.textContent = countText;
+}
+syncProjectsSection("");
 sessionsPanel.append(
   h("div.side-top", {}, newSessionBtn, h("div.side-quick", {}, newDirBtn, archivedQuickBtn)),
   h("div.search", {}, sessionFilter),
   scheduleBox,
-  h("div.side-section-head", {}, projectsHeadLabel, viewMenu),
-  sessionList);
+  projectsBox);
 sessionsPanel.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
   if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
@@ -294,6 +325,10 @@ export function revealSession(sessionId, { scroll = true, pulse = false } = {}) 
   }
   pendingReveal = null;
   let needsRedraw = false;
+  if (!projectsOpen) {
+    projectsOpen = store("projects-open", true);
+    needsRedraw = true;
+  }
   if (sessionView.archived !== Boolean(row.archived)) {
     sessionView.archived = Boolean(row.archived);
     needsRedraw = true;
@@ -442,6 +477,12 @@ function drawSessions() {
   viewMenu.classList.toggle("active", sessionView.archived);
   archivedQuickBtn.classList.toggle("active", sessionView.archived);
   projectsHeadLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "Projects" : "最近会话";
+  const nextIconName = sessionView.archived ? "archive" : sessionView.sort === "workspace" ? "folder" : "sessions";
+  const nextIconNode = icon(nextIconName);
+  if (projectsToggleHead.firstElementChild !== nextIconNode && projectsToggleHead.dataset.icon !== nextIconName) {
+    projectsToggleHead.dataset.icon = nextIconName;
+    projectsToggleHead.firstElementChild.replaceWith(nextIconNode);
+  }
   sessionFilter.placeholder = sessionView.archived ? "搜索已归档的会话" : "搜索会话";
   const rows = sessionRows.filter((row) => row.archived === sessionView.archived &&
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
@@ -585,6 +626,8 @@ function drawSessions() {
       return [wrap, ...(closed ? [] : members.map(sessionRow))];
     }));
   }
+  const countNum = sessionView.sort === "time" || sessionView.archived ? rows.length : renderedGroups;
+  syncProjectsSection(countNum > 0 ? String(countNum) : "");
   const hasVisibleContent = sessionView.sort === "time" ? rows.length > 0 : renderedGroups > 0;
   if (!hasVisibleContent) sessionList.append(h("p.dim.empty", {}, sessionView.filter ? "没有匹配的会话" : sessionView.archived ? "没有已归档的会话" : "还没有会话"),
     sessionView.archived && !sessionView.filter ? button("返回会话列表", () => setArchived(false)) : "");
