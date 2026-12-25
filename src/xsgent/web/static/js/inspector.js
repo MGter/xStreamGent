@@ -64,6 +64,23 @@ const TASK_PHASE_LABELS = {
   idle: "空闲",
 };
 
+/** 为任务卡顶部状态胶囊提取纯状态文案，避免把 detail 内容重复放进状态栏。 */
+export function resolveTaskPhaseLabel(live, { hasChildren = false, isRunning = false, isUnread = false } = {}) {
+  if (!isRunning && !isUnread && hasChildren) return "子代理运行中";
+  if (!live || typeof live !== "object") return isRunning ? "运行中" : "空闲";
+  if (live.state === "staged" || live.state === "cancelled" || live.fromBadge) {
+    return live.label || TASK_PHASE_LABELS[live.phaseKind] || (isRunning ? "运行中" : "空闲");
+  }
+  if (live.label === "评估目标") return "评估目标";
+  return TASK_PHASE_LABELS[live.phaseKind] || live.label || (isRunning ? "运行中" : isUnread ? "已完成" : "空闲");
+}
+
+/** 为子代理任务行顶部胶囊提取纯状态文案，与下方 detail 展示分离。 */
+export function resolveChildPhaseLabel(node) {
+  if (!node || typeof node !== "object") return "运行中";
+  return TASK_PHASE_LABELS[node.phaseKind] || node.state || "运行中";
+}
+
 function taskStatusGlyph(stateKind) {
   if (stateKind === "running") return h("span.sa-pulse.running", { ariaHidden: "true" });
   if (stateKind === "approval") return h("span.ov-task-mark.approval", { ariaHidden: "true" }, "⏸");
@@ -546,6 +563,7 @@ export class Inspector {
               phaseKind: k === "approval" ? "awaiting_approval" : k === "running" ? "thinking" : k === "failed" ? "error" : k === "done" ? "done" : "idle",
               label: row.badge.text,
               detail: k === "done" || k === "failed" ? "待查看结果" : "",
+              fromBadge: true,
               elapsed: null,
               staged: 0,
               queued: 0,
@@ -642,9 +660,7 @@ export class Inspector {
         const proj = projectTail(row);
         const displayState = !isRunning && !isUnread && hasChildren ? "running" : live.state;
         const displayPhaseKind = !isRunning && !isUnread && hasChildren ? "delegating" : live.phaseKind;
-        const label = !isRunning && !isUnread && hasChildren
-          ? "子代理运行中"
-          : (live.label || TASK_PHASE_LABELS[live.phaseKind] || (isRunning ? "运行中" : "已完成"));
+        const label = resolveTaskPhaseLabel(live, { hasChildren, isRunning, isUnread });
         const detail = live.detail || (isUnread ? "待查看结果" : "");
         const extras = [];
         if (live.staged > 0) extras.push(`暂存 ${live.staged}`);
@@ -676,7 +692,7 @@ export class Inspector {
           const masterMatch = `${group.title} ${group.proj} ${group.label} ${group.detail} 主`.toLowerCase().includes(needle);
           const matchedChildren = masterMatch
             ? group.children
-            : group.children.filter((ch) => `${ch.label} ${ch.description} ${ch.model} ${ch.role} ${ch.state} ${ch.detail} 子`.toLowerCase().includes(needle));
+            : group.children.filter((ch) => `${ch.label} ${ch.description} ${ch.model} ${ch.role} ${resolveChildPhaseLabel(ch)} ${ch.state} ${ch.detail} 子`.toLowerCase().includes(needle));
           if (!masterMatch && !matchedChildren.length) return null;
           return { ...group, children: matchedChildren, forceExpanded: !masterMatch && matchedChildren.length > 0 };
         }).filter(Boolean)
@@ -708,6 +724,7 @@ export class Inspector {
           .map((hasMore, idx) => (hasMore ? h("span.ov-tree-guide", { style: `--guide-col:${idx + 1}`, ariaHidden: "true" }) : null))
           .filter(Boolean);
         const childTitle = node.description ? `${node.label} · ${node.description}` : node.label;
+        const childStatusLabel = resolveChildPhaseLabel(node);
         const footParts = [];
         if (node.model) footParts.push(h("span.ov-task-child-model", {}, node.model));
         if (node.detail) footParts.push(h("span.ov-task-detail", {}, `› ${node.detail}`));
@@ -715,7 +732,7 @@ export class Inspector {
         const tip = [
           `子代理 ${node.label}`,
           node.description,
-          [node.model, node.state].filter(Boolean).join(" · "),
+          [node.model, childStatusLabel].filter(Boolean).join(" · "),
           node.detail,
         ].filter(Boolean).join("\n");
         return h("button.ov-box-row.ov-task-child-row" + (isLast ? ".is-last" : ""), {
@@ -731,7 +748,7 @@ export class Inspector {
           h("span.ov-task-child-title", {}, childTitle),
           h("span.ov-task-pill.is-compact.running", {},
             taskPhaseGlyph(node.phaseKind),
-            h("span", {}, node.state))),
+            h("span", {}, childStatusLabel))),
         (footParts.length || timeEl)
           ? h("div.ov-task-child-foot", {},
             h("span.ov-task-sub", {}, ...footParts),
@@ -864,7 +881,7 @@ export class Inspector {
           const title = row.title === row.id.slice(-8) ? "新会话" : row.title;
           const proj = projectTail(row);
           const extras = [];
-          if (live.staged > 0) extras.push(`暂存 ${live.staged}`);
+          if (live.staged > 0 && live.state !== "staged") extras.push(`暂存 ${live.staged}`);
           if (live.queued > 0) extras.push(`排队 ${live.queued}`);
           return {
             kind: "session",
@@ -874,7 +891,7 @@ export class Inspector {
             proj,
             state: live.state,
             phaseKind: live.phaseKind,
-            label: live.label || TASK_PHASE_LABELS[live.phaseKind] || "空闲",
+            label: resolveTaskPhaseLabel(live),
             detail: "",
             extras,
             elapsed: null,

@@ -12,7 +12,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
@@ -792,6 +792,7 @@ const global = {
   },
   schedules: ({ rows }) => setSchedules(rows),
   workspaceOrder: ({ order }) => setWorkspaceOrder(order),
+  pinnedSessions: ({ pinned }) => setPinnedSessions(pinned),
   workspaces: (payload) => setWorkspacesState(payload),
   taskStatus: ({ tasks }) => inspector.updateTaskStatus(tasks),
   avatars: ({ avatars }) => setAvatars(avatars),
@@ -820,6 +821,7 @@ api.addEventListener("open", async () => {
   state.keys = state.hello.keys;
   updateSidebarFooter();
   setWorkspaceOrder(state.hello.workspaceOrder ?? []);
+  setPinnedSessions(state.hello.pinnedSessions ?? []);
   setWorkspacesState({ known: state.hello.knownWorkspaces ?? [], hidden: state.hello.hiddenWorkspaces ?? [] });
   setAvatars(state.hello.avatars ?? {});
   inspector.hydrateSessionPanels(state.hello.sessionPanels ?? {});
