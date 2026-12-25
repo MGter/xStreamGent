@@ -370,14 +370,46 @@ function drawTopbar() {
       focusSessionSearch();
     }
   }, "top-hide-sm");
-  const moreChat = iconButton("more", "当前对话操作", (event) => openMenu(event.currentTarget, [
-    { icon: "edit", label: "重命名会话", onclick: renameCurrent },
-    { icon: "camera", label: "设置对话头像…", onclick: () => openAvatarDialog("user") },
-    { icon: chat?.hideThinking ? "eye" : "eyeOff", label: chat?.hideThinking ? "显示思考过程" : "折叠思考过程", onclick: () => chat?.setThinkingHidden(!chat.hideThinking) },
-    { icon: "copy", label: "复制会话 ID", hint: meta?.id ?? "", onclick: () => meta && copyText(meta.id) },
-    null,
-    { icon: "refresh", label: "展开/收起工具详情", hint: keyLabel(state.keys.expand ?? "ctrl+o"), onclick: () => runAction("expand", true) },
-  ]));
+  const hideProcess = Boolean(chat?.hideProcess);
+  const processToggle = h("button.top-pill" + (hideProcess ? ".active" : ""), {
+    type: "button",
+    title: hideProcess
+      ? "当前仅看对话（保留最终总结耗时与用量）；点击显示运行过程"
+      : "隐藏运行过程，只看对话（保留最终总结耗时与用量）",
+    ariaLabel: hideProcess ? "显示运行过程" : "只看对话",
+    ariaPressed: String(hideProcess),
+    onclick: () => {
+      if (!chat) return;
+      chat.setProcessHidden(!chat.hideProcess);
+    },
+  }, icon(hideProcess ? "chat" : "layers"), h("span", {}, "只看对话"));
+  const suggestState = chat?.suggestState?.() ?? { enabled: true, global: true, override: null, hasBatch: false, dismissed: false };
+  const suggestActive = suggestState.enabled && !suggestState.dismissed;
+  const suggestTitle = !suggestState.enabled
+    ? (suggestState.override === false ? "下一问建议：本会话已关闭（点击开启或调整）" : "下一问建议：已永久关闭（点击开启或调整）")
+    : suggestState.dismissed
+      ? "下一问建议：本次已隐藏（点击重新显示或调整）"
+      : "下一问建议：已开启（点击关闭或调整）";
+  const suggestToggle = h("button.top-pill" + (suggestActive ? ".active" : ".is-off"), {
+    type: "button",
+    title: suggestTitle,
+    ariaLabel: suggestTitle,
+    ariaPressed: String(suggestActive),
+    onclick: (event) => chat?.openSuggestMenu(event.currentTarget),
+  }, icon("sparkles"), h("span", {}, "预测"));
+  const moreChat = iconButton("more", "当前对话操作", (event) => {
+    const anchor = event.currentTarget;
+    openMenu(anchor, [
+      { icon: "edit", label: "重命名会话", onclick: renameCurrent },
+      { icon: "camera", label: "设置对话头像…", onclick: () => openAvatarDialog("user") },
+      { icon: chat?.hideProcess ? "layers" : "chat", label: chat?.hideProcess ? "显示运行过程" : "只看对话（隐藏运行过程）", onclick: () => chat?.setProcessHidden(!chat.hideProcess) },
+      { icon: chat?.hideThinking ? "eye" : "eyeOff", label: chat?.hideThinking ? "显示思考过程" : "折叠思考过程", onclick: () => chat?.setThinkingHidden(!chat.hideThinking) },
+      { icon: "sparkles", label: suggestActive ? "管理下一问建议（已开启）" : "打开/管理下一问建议", onclick: () => chat?.openSuggestMenu(anchor) },
+      { icon: "copy", label: "复制会话 ID", hint: meta?.id ?? "", onclick: () => meta && copyText(meta.id) },
+      null,
+      { icon: "refresh", label: "展开/收起工具详情", hint: keyLabel(state.keys.expand ?? "ctrl+o"), onclick: () => runAction("expand", true) },
+    ]);
+  });
 
   $("#topbar").replaceChildren(
     h("div.top-cluster", {}, searchBtn, leftToggle, splitMenu),
@@ -388,6 +420,8 @@ function drawTopbar() {
       h("button.bc-title", { type: "button", title: `${titleText}（点击重命名）`, onclick: renameCurrent }, titleText),
       meta?.remote ? h("span.bc-remote", {}, meta.remote) : null),
     h("div.top-cluster", {},
+      processToggle,
+      suggestToggle,
       moreChat,
       rightToggle,
       iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "top-hide-sm", "theme"),

@@ -385,6 +385,11 @@ class WebRenderer:
 
     def usage(self, turn_usage: TokenUsage, total_usage: TokenUsage) -> None:
         self._stream = None
+        if self._usage is not None:
+            prev_item = self._usage[0]
+            prev_item.data.pop("final", None)
+            prev_item.data["intermediate"] = True
+            self._update(prev_item)
         tok_per_s = (
             self._session.usage_history[-1].tok_per_s if self._session.usage_history else None
         )
@@ -473,7 +478,17 @@ class WebRenderer:
         if self._tracker.active:
             self._tracker.set_step_usage(usage.prompt_tokens, usage.completion_tokens)
             self._publish_status()
-        self._system("info", _step_usage_text(usage, elapsed))
+        self._stream = None
+        message = _step_usage_text(usage, elapsed)
+        self._add(
+            "system",
+            {
+                "level": "info",
+                "text": message,
+                "open": opens_by_default(message),
+                "stepUsage": True,
+            },
+        )
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
         del completed, show_elapsed
         if self._tracker.active:
@@ -492,9 +507,12 @@ class WebRenderer:
                         item.data["ratable"] = True
                         self._update(item)
                     break
-        if completed and self._usage is not None and (self._elapsed or 0) >= 0.05:
+        if completed and self._usage is not None:
             item, turn, total, tok_per_s = self._usage
-            item.data["text"] = self._usage_text(turn, total, self._elapsed, tok_per_s)
+            item.data["final"] = True
+            item.data.pop("intermediate", None)
+            if (self._elapsed or 0) >= 0.05:
+                item.data["text"] = self._usage_text(turn, total, self._elapsed, tok_per_s)
             self._update(item)
         for item in self._pending.values():  # 被中断的调用不再显示执行中
             item.finish("（没有记录到结果）")

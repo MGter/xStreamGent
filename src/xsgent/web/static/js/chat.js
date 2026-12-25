@@ -319,7 +319,8 @@ function systemNode(item) {
   const icon = { info: "◈", notice: "!", warning: "⚠", error: "✗" }[item.level] ?? "◈";
   const [first, ...rest] = item.text.split("\n");
   const thinking = first.startsWith("💭");
-  const kind = "system." + item.level + (thinking ? ".thinking" : "");
+  const stepUsage = Boolean(item.stepUsage) || /^耗时\s+\S+\s*·\s*↑\s*/.test(first);
+  const kind = "system." + item.level + (thinking ? ".thinking" : "") + (stepUsage ? ".step-usage" : "");
   if (!rest.length) return h("div." + kind, {}, `${icon} ${first}`);
   // 思考过程与短的命令输出直接展开；系统提示词等长文折叠
   const open = item.open ?? (rest.length <= 14 && !first.includes("点击展开"));
@@ -329,7 +330,10 @@ function systemNode(item) {
 /** 一条对话条目；chat 给了才带“复制、引用、分支”等按钮。 */
 export function itemNode(item, { load, chat = null, folded = null } = {}) {
   if (item.kind === "tool") return toolNode(item, load ?? ((id) => chat.call("item", { item: id })), folded, Boolean(chat));
-  if (item.kind === "usage") return h("div.usage", {}, "✻ " + item.text);
+  if (item.kind === "usage") {
+    const cls = "div.usage" + (item.final ? ".is-final" : "") + (item.intermediate ? ".is-intermediate" : "");
+    return h(cls, {}, "✻ " + item.text);
+  }
   if (item.kind === "system") return systemNode(item);
   const user = item.kind === "user";
   const rating = !user ? (item.feedback || "") : "";
@@ -527,6 +531,7 @@ export class ChatPane {
   #createTranscriptEl() {
     const el = h("div.transcript", { tabIndex: -1 });
     el.classList.toggle("hide-thinking", this.hideThinking);
+    el.classList.toggle("hide-process", this.hideProcess);
     el.addEventListener("scroll", () => {
       if (el !== this.transcript) return;
       if (this.pendingPrefix.length && el.scrollTop < 600) {
@@ -611,6 +616,7 @@ export class ChatPane {
     this.transcript.classList.add("transcript");
     this.transcript.removeAttribute("aria-hidden");
     this.transcript.classList.toggle("hide-thinking", this.hideThinking);
+    this.transcript.classList.toggle("hide-process", this.hideProcess);
     this.session = id;
     this.version = cached.version;
     this.meta = cached.meta;
@@ -639,6 +645,8 @@ export class ChatPane {
   build() {
     this.head = h("div.welcome");
     this.hideThinking = Boolean(store("hideThinking"));
+    this.hideProcess = Boolean(store("hideProcess"));
+    this.dismissedSuggestions = null; // 仅关闭这一次的建议批次签名（或 "__pending__"）
     this.transcript = this.#createTranscriptEl();
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
@@ -717,15 +725,31 @@ export class ChatPane {
 
   // ---- 面板接口 ------------------------------------------------------------------
 
-  /** 标题栏按钮：折叠或展开整段思考过程，折叠后只看回复。 */
+  /** 标题栏按钮：隐藏/显示运行过程（只看对话）以及折叠/展开思考过程。 */
   tools() {
+    const processLabel = () => (this.hideProcess ? "显示运行过程" : "只看对话（隐藏运行过程，保留最终耗时与用量）");
+    const processBtn = iconButton(this.hideProcess ? "chat" : "layers", processLabel(), () => {
+      this.setProcessHidden(!this.hideProcess);
+      processBtn.replaceChildren(icon(this.hideProcess ? "chat" : "layers"));
+      processBtn.title = processBtn.ariaLabel = processLabel();
+    });
     const label = () => (this.hideThinking ? "显示思考过程" : "折叠思考过程（只看回复）");
     const button = iconButton(this.hideThinking ? "eye" : "eyeOff", label(), () => {
       this.setThinkingHidden(!this.hideThinking);
       button.replaceChildren(icon(this.hideThinking ? "eye" : "eyeOff"));
       button.title = button.ariaLabel = label();
     });
-    return [button];
+    return [processBtn, button];
+  }
+
+  /** 隐藏/显示运行过程（工具行、思考过程、中间步耗时与用量），保留对话和最终总结耗时与用量。 */
+  setProcessHidden(hidden) {
+    const stick = this.transcript ? this.atBottom() : false;
+    this.hideProcess = Boolean(hidden);
+    store("hideProcess", this.hideProcess ? true : null);
+    this.transcript?.classList.toggle("hide-process", this.hideProcess);
+    if (stick) this.toBottom();
+    this.hooks.changed?.(this, {});
   }
 
   /** 折叠/展开所有思考条目（💭），并记住选择。 */
@@ -733,6 +757,143 @@ export class ChatPane {
     this.hideThinking = hidden;
     store("hideThinking", hidden ? true : null);
     this.transcript.classList.toggle("hide-thinking", hidden);
+    this.hooks.changed?.(this, {});
+  }
+
+  /** 当前会话是否启用下一问建议。 */
+  suggestState() {
+    const s = this.meta?.suggest;
+    const enabled = s ? Boolean(s.enabled) : true;
+    const global = s ? Boolean(s.global) : true;
+    const override = s?.override ?? null;
+    const items = this.meta?.suggestions ?? [];
+    const suggesting = Boolean(this.meta?.suggesting);
+    const hasBatch = suggesting || items.length > 0;
+    const dismissed = this.isSuggestionsDismissed();
+    return { enabled, global, override, items, suggesting, hasBatch, dismissed };
+  }
+
+  isSuggestionsDismissed() {
+    if (!this.dismissedSuggestions) return false;
+    if (this.meta?.suggesting) return this.dismissedSuggestions === "__pending__";
+    const items = this.meta?.suggestions ?? [];
+    return items.length > 0 && this.dismissedSuggestions === JSON.stringify(items);
+  }
+
+  dismissSuggestionsOnce() {
+    const items = this.meta?.suggestions ?? [];
+    if (this.meta?.suggesting) this.dismissedSuggestions = "__pending__";
+    else if (items.length) this.dismissedSuggestions = JSON.stringify(items);
+    this.drawSuggestions();
+    this.hooks.changed?.(this, {});
+  }
+
+  restoreSuggestionsOnce() {
+    this.dismissedSuggestions = null;
+    this.drawSuggestions();
+    this.hooks.changed?.(this, {});
+  }
+
+  async setSuggestEnabled(scope, enabled) {
+    if (!this.session) return;
+    const reply = await attempt(api.call("session.suggest", { session: this.session, scope, enabled }));
+    if (!reply) return;
+    if (enabled !== false) this.dismissedSuggestions = null;
+    if (scope === "global") {
+      toast(enabled ? "已永久开启下一问建议（全局生效）" : "已永久关闭下一问建议（全局生效）");
+    } else if (enabled === null) {
+      toast("本会话下一问建议已恢复跟随全局设置");
+    } else {
+      toast(enabled ? "已为本会话开启下一问建议" : "已为本会话关闭下一问建议");
+    }
+    this.drawSuggestions();
+    this.hooks.changed?.(this, {});
+  }
+
+  openSuggestDismissMenu(anchor) {
+    openMenu(anchor, [
+      { icon: "close", label: "仅关闭这一次", hint: "隐藏当前建议，下一轮回答后仍会生成", onclick: () => this.dismissSuggestionsOnce() },
+      { icon: "eyeOff", label: "本会话关闭", hint: "当前会话不再生成和显示建议，可在顶栏重新打开", onclick: () => this.setSuggestEnabled("session", false) },
+      { icon: "power", label: "永久关闭", hint: "全局关闭（所有会话生效，写入设置）", danger: true, onclick: () => this.setSuggestEnabled("global", false) },
+    ]);
+  }
+
+  openSuggestMenu(anchor) {
+    const st = this.suggestState();
+    const items = [];
+    if (st.dismissed && st.hasBatch) {
+      items.push({ icon: "sparkles", label: "重新显示本次建议", hint: "恢复刚才隐藏的下一问建议", onclick: () => this.restoreSuggestionsOnce() });
+      items.push(null);
+    }
+    if (st.enabled && st.hasBatch && !st.dismissed) {
+      items.push({ icon: "close", label: "仅隐藏这一次", hint: "下一轮回答后仍会生成", onclick: () => this.dismissSuggestionsOnce() });
+      items.push(null);
+    }
+    items.push(
+      {
+        icon: "sparkles",
+        label: "本会话开启",
+        hint: st.override === true ? "当前已为本会话单独开启" : "仅在当前会话启用",
+        checked: st.override === true,
+        onclick: () => this.setSuggestEnabled("session", true),
+      },
+      {
+        icon: "eyeOff",
+        label: "本会话关闭",
+        hint: st.override === false ? "当前已为本会话单独关闭" : "仅停止当前会话的下一问建议",
+        checked: st.override === false,
+        onclick: () => this.setSuggestEnabled("session", false),
+      },
+      ...(st.override !== null ? [{
+        icon: "refresh",
+        label: `跟随全局（当前${st.global ? "开启" : "关闭"}）`,
+        checked: false,
+        onclick: () => this.setSuggestEnabled("session", null),
+      }] : []),
+      null,
+      {
+        icon: st.global ? "power" : "sparkles",
+        label: st.global ? "永久关闭（全局）" : "永久开启（全局）",
+        hint: st.global ? "所有会话不再生成，可在顶栏或设置里重新打开" : "所有未单独覆盖的会话恢复生成",
+        danger: st.global,
+        onclick: () => this.setSuggestEnabled("global", !st.global),
+      },
+    );
+    openMenu(anchor, items);
+  }
+
+  drawSuggestions() {
+    if (!this.suggestions || !this.meta) return;
+    const { suggesting, suggestions: items = [] } = this.meta;
+    if (this.meta.running) {
+      this.dismissedSuggestions = null;
+      this.suggestions.hidden = true;
+      this.suggestions.replaceChildren();
+      return;
+    }
+    if (!suggesting && items.length && this.dismissedSuggestions === "__pending__") {
+      this.dismissedSuggestions = JSON.stringify(items);
+    }
+    const dismissed = this.isSuggestionsDismissed();
+    const visible = (suggesting || items.length > 0) && !dismissed;
+    this.suggestions.hidden = !visible;
+    if (!visible) {
+      this.suggestions.replaceChildren();
+      return;
+    }
+    const closeBtn = h("button.icon-button.suggestions-close", {
+      type: "button",
+      title: "关闭下一问建议（仅一次 / 本会话 / 永久）",
+      ariaLabel: "关闭下一问建议",
+      onclick: (event) => {
+        event.stopPropagation();
+        this.openSuggestDismissMenu(event.currentTarget);
+      },
+    }, icon("close"));
+    const body = suggesting
+      ? [h("span.dim.suggestions-status", {}, "✦ 正在生成下一问建议…")]
+      : items.map((text) => h("button.suggestion-chip", { type: "button", onclick: () => this.suggest(text, items) }, text));
+    this.suggestions.replaceChildren(...body, closeBtn);
   }
 
   title() {
@@ -1247,9 +1408,7 @@ export class ChatPane {
     this.drawQueue();
     this.drawStaged();
     this.drawSend();
-    this.suggestions.hidden = !suggesting && !items.length;
-    this.suggestions.replaceChildren(...(suggesting ? [h("span.dim", {}, "✦ 正在生成下一问建议…")]
-      : items.map((text) => h("button", { type: "button", onclick: () => this.suggest(text, items) }, text))));
+    this.drawSuggestions();
   }
 
   /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击打开统计面板。 */
@@ -1757,7 +1916,7 @@ export class ChatPane {
   }
 
   complete() {
-    const items = this.meta.suggestions;
+    const items = this.isSuggestionsDismissed() ? [] : (this.meta.suggestions ?? []);
     if (!this.prompt.value || (this.cycled !== null && items.includes(this.cycled))) {
       if (!items.length) return;
       this.prompt.value = this.cycled = items[(items.indexOf(this.cycled) + 1) % items.length];

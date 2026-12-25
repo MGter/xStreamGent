@@ -49,6 +49,7 @@ from xsgent.app.preferences import (
     load_workspace_order,
     merge_workspace_order,
     save_collapsed_workspaces,
+    save_settings,
     save_web_panel,
     save_workspace_order,
 )
@@ -338,9 +339,18 @@ class Hub:
         self._spawn(self._prewarm_sessions(), "prewarm")
 
     def _snapshot_settings_sig(self) -> str:
-        """影响快照展示结果的全局设置签名（切换默认模型/思考档位/定价后自动失效旧缓存）。"""
+        """影响快照展示结果的全局设置签名（切换默认模型/思考档位/定价/下一问建议后自动失效旧缓存）。"""
         s = self.settings
-        return f"{s.model}|{s.reasoning_effort or ''}|{s.max_context_tokens}|{len(s.pricing)}"
+        return (
+            f"{s.model}|{s.reasoning_effort or ''}|{s.max_context_tokens}"
+            f"|{len(s.pricing)}|{int(s.suggest_next)}"
+        )
+
+    def _suggest_enabled(self, view: View) -> bool:
+        """本会话实际生效的下一问建议开关（优先会话覆盖，否则跟随全局设置）。"""
+        if view.session.suggest_next is not None:
+            return view.session.suggest_next
+        return self.settings.suggest_next
 
     def _cache_view_snapshot(self, view: View) -> None:
         """把非空本机空闲会话的快照异步写入 SQLite，供下次冷重启秒开。"""
@@ -807,6 +817,11 @@ class Hub:
             "staged": [item.payload() for item in view.staged],
             "suggestions": view.suggestions,
             "suggesting": view.suggest_task is not None,
+            "suggest": {
+                "enabled": self._suggest_enabled(view),
+                "global": self.settings.suggest_next,
+                "override": view.session.suggest_next,
+            },
         }
 
     def _items_payload(self, view: View) -> list[dict[str, Any]]:
@@ -1188,6 +1203,38 @@ class Hub:
         self._synced(view.session)
         return {"item": item.id, "rating": rating}
 
+    async def op_session__suggest(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """切换下一问建议开关：scope=session（本会话覆盖/跟随全局）或 scope=global（永久全局）。"""
+        del client
+        scope = _text(args, "scope") or "session"
+        if scope not in ("session", "global"):
+            raise HubError("下一问建议作用域只能是 session 或 global")
+        enabled = args.get("enabled")
+        if scope == "global":
+            if not isinstance(enabled, bool):
+                raise HubError("全局开关必须为布尔值")
+            new_settings = self.settings.model_copy(update={"suggest_next": enabled})
+            save_settings(self.base, new_settings)
+            self.settings = new_settings
+            for item in self.views.values():
+                if not self._suggest_enabled(item):
+                    self._cancel_suggestions(item)
+                self._publish(item, {"type": "meta", "meta": self._meta(item)})
+            view = self.views.get(_text(args, "session"))
+            if view is not None:
+                return {"suggest": self._meta(view)["suggest"]}
+            return {"suggest": {"enabled": enabled, "global": enabled, "override": None}}
+        if enabled is not None and not isinstance(enabled, bool):
+            raise HubError("会话开关必须为布尔值或 null")
+        view = await self._ensure_view(args)
+        if view.session.set_suggest_next(enabled):
+            self._synced(view.session)
+        if not self._suggest_enabled(view):
+            self._cancel_suggestions(view)
+        meta = self._meta(view)
+        self._publish(view, {"type": "meta", "meta": meta})
+        return {"suggest": meta["suggest"]}
+
     @staticmethod
     def _message_index(session: Session, item: Item) -> int | None:
         messages = session.messages
@@ -1523,7 +1570,7 @@ class Hub:
                 self._start_input(view, nxt.text, attachments=nxt.attachments)
             else:
                 self._start_input(view, nxt)
-        elif view.asked and view.state == "done" and self.settings.suggest_next:
+        elif view.asked and view.state == "done" and self._suggest_enabled(view):
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
         self._changed(view)
 
@@ -2613,7 +2660,7 @@ class Hub:
         if result.refresh_models:
             self._spawn(model_catalog.refresh_in_background(self.settings), "models")
         for item in self.views.values():
-            if not self.settings.suggest_next:
+            if not self._suggest_enabled(item):
                 self._cancel_suggestions(item)
             self._publish(item, {"type": "meta", "meta": self._meta(item)})
         self.broadcast({"type": "keys", "keys": result.keys})

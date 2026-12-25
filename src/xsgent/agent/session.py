@@ -431,6 +431,8 @@ class Session:
     model: str | None = None
     # 本会话指定的思考强度：None 表示跟随全局设置，"auto" 表示明确不指定，其余是档位
     reasoning_effort: str | None = None
+    # 本会话是否生成下一问建议：None 表示跟随全局设置，True/False 表示本会话显式覆盖
+    suggest_next: bool | None = None
     # 本会话派生的子代理累计用量（从 subagent/completed 事件重放）
     subagent_usage: TokenUsage = field(default_factory=TokenUsage)
     # 委派树共享的最新状态。只在内存更新阶段，不把高频进度写入日志。
@@ -727,6 +729,19 @@ class Session:
             return False
         self.append_audit_event({"type": "session/effort", "effort": effort})
         self.reasoning_effort = effort
+        return True
+
+    def set_suggest_next(self, enabled: bool | None) -> bool:
+        """设置或清除本会话的下一问建议开关并追加 session/suggest 事件；无变化返回 False。
+
+        None 表示跟随全局设置；True/False 表示本会话显式开启/关闭。
+        """
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("suggest_next 必须是布尔值或 None")
+        if enabled == self.suggest_next:
+            return False
+        self.append_audit_event({"type": "session/suggest", "enabled": enabled})
+        self.suggest_next = enabled
         return True
 
     def record_subagent_started(
@@ -1214,6 +1229,7 @@ class _ReplayState:
     feedback: dict[int, str] = field(default_factory=dict)
     model: str | None = None
     reasoning_effort: str | None = None
+    suggest_next: bool | None = None
     sub_prompt: int = 0
     sub_completion: int = 0
     sub_total: int = 0
@@ -1248,6 +1264,7 @@ class _ReplayState:
             feedback=dict(self.feedback),
             model=self.model,
             reasoning_effort=self.reasoning_effort,
+            suggest_next=self.suggest_next,
             sub_prompt=self.sub_prompt,
             sub_completion=self.sub_completion,
             sub_total=self.sub_total,
@@ -1467,6 +1484,9 @@ class _ReplayState:
                 raw_effort = event.get("effort")
                 known = raw_effort == "auto" or raw_effort in REASONING_EFFORTS
                 self.reasoning_effort = raw_effort if known else None
+            elif kind == "session/suggest":
+                raw_suggest = event.get("enabled")
+                self.suggest_next = raw_suggest if isinstance(raw_suggest, bool) else None
             elif kind == "subagent/started":
                 if isinstance(event.get("child_id"), str):
                     subagents[event["child_id"]] = {**event, "status": "unknown"}
@@ -1572,6 +1592,7 @@ class _ReplayState:
             label=label,
             model=self.model,
             reasoning_effort=self.reasoning_effort,
+            suggest_next=self.suggest_next,
             subagent_usage=TokenUsage(
                 prompt_tokens=self.sub_prompt,
                 completion_tokens=self.sub_completion,

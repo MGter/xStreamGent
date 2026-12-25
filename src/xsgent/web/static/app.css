@@ -243,7 +243,10 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   font-size: 12.5px;
 }
 .top-pill:hover { background: var(--boost); color: var(--fg); }
-.top-pill.active { background: var(--boost); color: var(--fg); }
+.top-pill.active { background: color-mix(in srgb, var(--primary) 16%, var(--boost)); border-color: color-mix(in srgb, var(--primary) 32%, transparent); color: var(--fg); }
+.top-pill.is-off { opacity: .62; }
+.top-pill.is-off:hover { opacity: 1; }
+.top-pill .icon svg { width: 15px; height: 15px; }
 #offline { background: var(--yellow); color: #0b111c; text-align: center; padding: 3px; font-size: 13px; flex: none; }
 
 /* 三栏主工作台：左侧项目/会话 | 中间对话画布 | 右侧工具检查器 */
@@ -990,6 +993,10 @@ a.file-ref { cursor: pointer; }
 .system.thinking { border-left: 2px solid var(--line); padding-left: 12px; }
 .system.thinking pre { font-family: inherit; font-size: 13px; padding-left: 0; }
 .transcript.hide-thinking .system.thinking { display: none; }
+.transcript.hide-process > .tool,
+.transcript.hide-process > .system.thinking,
+.transcript.hide-process > .system.step-usage,
+.transcript.hide-process > .usage:not(.is-final) { display: none; }
 details.system pre { padding: 4px 0 4px 16px; }
 summary { cursor: pointer; }
 .goal, .activity { padding: 4px 28px; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
@@ -1031,9 +1038,13 @@ summary { cursor: pointer; }
   animation: act-shimmer 2s linear infinite;
 }
 @keyframes act-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
-.suggestions { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 28px 8px; font-size: 12.5px; flex: none; }
-.suggestions button { white-space: normal; text-align: left; border-radius: 999px; background: var(--surface); border-color: var(--line-soft); padding: 4px 13px; }
-.suggestions button:hover { background: var(--card-inner); border-color: color-mix(in srgb, var(--primary) 38%, var(--line)); }
+.suggestions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 28px 8px; font-size: 12.5px; flex: none; }
+.suggestions .suggestion-chip { white-space: normal; text-align: left; border-radius: 999px; background: var(--surface); border-color: var(--line-soft); padding: 4px 13px; }
+.suggestions .suggestion-chip:hover { background: var(--card-inner); border-color: color-mix(in srgb, var(--primary) 38%, var(--line)); }
+.suggestions .suggestions-status { margin-right: 4px; }
+.suggestions .suggestions-close { width: 24px; min-height: 24px; margin-left: auto; border-radius: 999px; color: var(--dim); opacity: .7; flex: none; }
+.suggestions .suggestions-close:hover, .suggestions .suggestions-close:focus-visible { opacity: 1; color: var(--fg); background: var(--boost); }
+.suggestions .suggestions-close .icon svg { width: 13.5px; height: 13.5px; }
 
 /* 悬浮输入区：Antigravity 圆角浮岛卡片 */
 .composer { flex: none; padding: 6px 28px max(18px, env(safe-area-inset-bottom)); }
