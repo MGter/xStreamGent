@@ -24,6 +24,8 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from xsgent import model_catalog
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.ask import AskOption, AskOutcome, AskRequest, AskResponse
+from xsgent.agent.ask_tool import ASK_TOOL_NAME, format_ask_result
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore
 from xsgent.app import downloads
@@ -32,6 +34,7 @@ from xsgent.app.providers import ProviderTest
 from xsgent.config import ProviderConfig, Settings, xsgent_home
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.remote import active as remote_active
+from xsgent.status import StatusPhase
 from xsgent.web import hub as hub_module
 from xsgent.web.hub import Client, Hub
 from xsgent.web.server import _listen, create_app, load_token
@@ -1463,3 +1466,197 @@ async def test_audit_compare_and_multi_archetype_routes(site: Site) -> None:
     multi = json.loads(body.decode("utf-8"))
     assert multi["scope"]["archetype"] == "qa_research"
     assert multi["scope"]["session_count"] == 1
+
+
+# ---- 交互式提问（设计 0019） ----------------------------------------------------
+
+
+def _ask_web_turn(
+    responses: list[AskResponse],
+    *,
+    gate: asyncio.Event | None = None,
+) -> Any:
+    """假回合：发起一次 ask_user 提问，记录结果并渲染提问工具行。"""
+
+    async def fake(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        ask_responders: Any = None,
+        **_: Any,
+    ) -> None:
+        del settings, registry
+        assert ask_responders is not None and len(ask_responders) == 1
+        session.append_message({"role": "user", "content": question})
+        renderer.start_status()
+        if gate is not None:
+            await gate.wait()
+        call = ToolCall(
+            id="ask_web_1",
+            name=ASK_TOOL_NAME,
+            arguments=json.dumps(
+                {
+                    "header": "配置存储",
+                    "question": "要把配置存储换成哪种方案？",
+                    "options": [
+                        {"label": "沿用 JSON", "description": "改动最小", "recommended": True},
+                        {"label": "迁移 SQLite", "description": "支持并发写"},
+                        {"label": "拆分成目录", "description": "便于共享"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        request = AskRequest(
+            request_id="ask_1",
+            session_id=session.id,
+            call_id=call.id,
+            header="配置存储",
+            question="要把配置存储换成哪种方案？",
+            options=(
+                AskOption("o1", "沿用 JSON", "改动最小", recommended=True),
+                AskOption("o2", "迁移 SQLite", "支持并发写"),
+                AskOption("o3", "拆分成目录", "便于共享"),
+            ),
+        )
+        renderer.tool_call(call)
+        renderer.status(StatusPhase.AWAITING_USER, ASK_TOOL_NAME)
+        response = await ask_responders[0](request)
+        responses.append(response)
+        result = format_ask_result(request, response)
+        renderer.tool_result(call, result)
+        renderer.text("继续处理")
+        session.append_message({"role": "assistant", "content": "继续处理"})
+        renderer.finish()
+
+    return fake
+
+
+@pytest.mark.parametrize(
+    ("rpc_args", "expected", "expected_summary"),
+    [
+        (
+            {"outcome": "answer", "option": "o1"},
+            AskResponse(AskOutcome.ANSWERED, option_id="o1"),
+            "已选择：沿用 JSON（推荐）",
+        ),
+        (
+            {"outcome": "custom", "text": "  用 TOML  "},
+            AskResponse(AskOutcome.CUSTOM, text="用 TOML"),
+            "自定义：用 TOML",
+        ),
+        (
+            {"outcome": "skip"},
+            AskResponse(AskOutcome.SKIPPED),
+            "已跳过",
+        ),
+    ],
+)
+async def test_ask_user_waits_across_reconnects_and_responds(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    rpc_args: dict[str, Any],
+    expected: AskResponse,
+    expected_summary: str,
+) -> None:
+    """断线重连后提问仍挂起，快照含 asks、live_payload 为 question，回答/非法/重复应答均正确。"""
+    responses: list[AskResponse] = []
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _ask_web_turn(responses))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="帮我选方案")
+        ev = await browser.until(lambda e: e["type"] == "ask")
+        assert ev["ask"]["id"] == "ask_1"
+        assert ev["ask"]["options"][0]["recommended"] is True
+
+    # 断开后重新打开会话，快照与状态均反映等待回答
+    async with site.browser() as browser:
+        snapshot = await browser.call("session.open", session=session)
+        [ask] = snapshot["asks"]
+        assert ask["id"] == "ask_1" and ask["header"] == "配置存储"
+        view = site.hub.views[session]
+        assert view.badge() == {"kind": "question", "text": "待回答"}
+        live = view.live_payload()
+        assert live["state"] == "question" and live["phaseKind"] == "awaiting_user"
+
+        # 非法选项与空自定义被拒绝，不消耗挂起提问
+        bad_opt = await browser.reply(
+            "ask.respond", session=session, ask="ask_1", outcome="answer", option="o9"
+        )
+        assert "不符合" in bad_opt["error"]
+        bad_custom = await browser.reply(
+            "ask.respond", session=session, ask="ask_1", outcome="custom", text="   "
+        )
+        assert "不符合" in bad_custom["error"]
+
+        # 合法回答让回合继续并广播 ask.done
+        await browser.call("ask.respond", session=session, ask="ask_1", **rpc_args)
+        await browser.until(lambda e: e["type"] == "ask.done" and e["id"] == "ask_1")
+        done_item = await browser.until(
+            lambda e: e["type"] == "item"
+            and e["item"].get("name") == ASK_TOOL_NAME
+            and e["item"].get("status") == "success"
+        )
+        assert done_item["item"]["summary"] == expected_summary
+        await browser.finished()
+        assert responses == [expected]
+
+        # 展开详情返回结构化 ask 视图且不暴露原始 JSON arguments
+        details = await browser.call("item", session=session, item=done_item["item"]["id"])
+        assert details["format"] == "ask"
+        assert details["question"] == "要把配置存储换成哪种方案？"
+        assert "arguments" not in details
+        if expected.outcome is AskOutcome.ANSWERED:
+            assert details["selectedLabel"] == "沿用 JSON"
+
+        # 重复提交报错
+        again = await browser.reply(
+            "ask.respond", session=session, ask="ask_1", outcome="skip"
+        )
+        assert "已经处理" in again["error"]
+
+
+async def test_ask_user_interrupt_broadcasts_done_and_clears_pending(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """等待回答时中断回合：撤下 pending、广播 ask.done，重开会话不再残留旧弹窗。"""
+    responses: list[AskResponse] = []
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _ask_web_turn(responses))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="要中断")
+        await browser.until(lambda e: e["type"] == "ask")
+        await browser.call("interrupt", session=session)
+        await browser.until(lambda e: e["type"] == "ask.done" and e["id"] == "ask_1")
+        await browser.finished()
+        snap = await browser.call("session.open", session=session)
+        assert snap["asks"] == []
+        assert not site.hub.views[session].asks
+
+
+async def test_background_ask_waits_until_session_opened(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """后台会话发起提问时不阻塞别的会话，列表显示待回答角标，切回后快照带 asks。"""
+    responses: list[AskResponse] = []
+    gate = asyncio.Event()
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _ask_web_turn(responses, gate=gate))
+    async with site.browser() as browser:
+        first = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=first, text="后台提问")
+        second = (await browser.call("session.new", leave=first))["meta"]["id"]
+        assert second != first
+        gate.set()
+        await browser.until(lambda e: e["type"] == "toast" and "等待回答" in e["text"])
+        rows = await browser.call("sessions.list")
+        first_row = next(r for r in rows if r["id"] == first)
+        assert first_row["badge"] == {"kind": "question", "text": "待回答"}
+
+        snap = await browser.call("session.open", session=first)
+        assert len(snap["asks"]) == 1 and snap["asks"][0]["id"] == "ask_1"
+        await browser.call("ask.respond", session=first, ask="ask_1", outcome="answer", option="o2")
+        await browser.finished()
+        assert responses == [AskResponse(AskOutcome.ANSWERED, option_id="o2")]

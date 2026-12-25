@@ -321,14 +321,16 @@ def test_activity_animation_frames_cycles_and_static_modes() -> None:
             assert activity_glyph(
                 activity, frame, unicode=False, animate=False
             ) == activity_static_glyph(activity, unicode=False)
-            if activity is StatusActivity.AWAITING_APPROVAL:
-                # 等待审批不随帧变化，即使 animate=True 也定格
-                assert activity_glyph(activity, frame) == "⏸"
+            if activity in (StatusActivity.AWAITING_APPROVAL, StatusActivity.AWAITING_USER):
+                # 等待审批 / 等待回答不随帧变化，即使 animate=True 也定格
                 assert activity_glyph(activity, frame, unicode=False) == "|"
+                if activity is StatusActivity.AWAITING_APPROVAL:
+                    assert activity_glyph(activity, frame) == "⏸"
             else:
                 assert activity_glyph(activity, frame, unicode=False) == ascii_frames[frame % 4]
 
     assert activity_frames(StatusActivity.AWAITING_APPROVAL, unicode=True) == ("⏸",)
+    assert activity_frames(StatusActivity.AWAITING_USER, unicode=True) == ("❓",)
     assert activity_frames(StatusActivity.RESPONDING, unicode=True)[0] == "⠋"
     assert activity_frames(StatusActivity.SEARCHING, unicode=True) == tuple("◜◝◞◟")
     assert activity_frames(StatusActivity.VERIFYING, unicode=True) == tuple("◴◷◶◵")

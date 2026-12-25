@@ -15,6 +15,11 @@ from xsgent.agent.approval import (
     ApprovalService,
     terminal_responder,
 )
+from xsgent.agent.ask import (
+    AskResponder,
+    AskService,
+    terminal_ask_responder,
+)
 from xsgent.agent.branch import (
     ContextMode,
     branch_tool_schemas,
@@ -348,6 +353,7 @@ async def run_agent_turn(
     *,
     attachments: Sequence[Attachment] = (),
     responders: Sequence[ApprovalResponder] | None = None,
+    ask_responders: Sequence[AskResponder] | None = None,
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
@@ -377,18 +383,25 @@ async def run_agent_turn(
         if on_schedules_changed is not None:
             extra_kwargs["on_schedules_changed"] = on_schedules_changed
         if unlocked_runner is not None:
+            runner_kwargs: dict[str, Any] = {
+                "attachments": attachments,
+                "responders": responders,
+                "extensions": extensions,
+                "take_interjections": take_interjections,
+                "output_schema": output_schema,
+                **extra_kwargs,
+            }
+            if ask_responders is not None:
+                # 兼容旧 hook（如 cli._run_agent_turn_unlocked）尚未声明 ask_responders 参数；
+                # ask_responders=None 时省略关键字，行为仍由 unlocked 侧回退规则决定。
+                runner_kwargs["ask_responders"] = ask_responders
             return await unlocked_runner(
                 settings,
                 question,
                 registry,
                 session,
                 printer,
-                attachments=attachments,
-                responders=responders,
-                extensions=extensions,
-                take_interjections=take_interjections,
-                output_schema=output_schema,
-                **extra_kwargs,
+                **runner_kwargs,
             )
         return await run_agent_turn_unlocked(
             settings,
@@ -398,6 +411,7 @@ async def run_agent_turn(
             printer,
             attachments=attachments,
             responders=responders,
+            ask_responders=ask_responders,
             extensions=extensions,
             take_interjections=take_interjections,
             output_schema=output_schema,
@@ -419,6 +433,7 @@ async def run_agent_turn_unlocked(
     *,
     attachments: Sequence[Attachment] = (),
     responders: Sequence[ApprovalResponder] | None = None,
+    ask_responders: Sequence[AskResponder] | None = None,
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
@@ -434,6 +449,9 @@ async def run_agent_turn_unlocked(
 
     responders 为 None 时沿用终端逻辑（真 TTY 才挂 y/n 应答者）；
     传入序列时只用这些应答者（TUI/Web 传自己的弹窗应答者）。
+    ask_responders 为 None 时只有纯行模式（既没传 responders 也没传 ask_responders）
+    且 stdin 可交互才挂终端提问应答者；传了 responders 却漏传 ask_responders 时保持空链，
+    避免终端提示污染 TUI/Web 全屏界面（ask_user 返回 unavailable）。
     extensions 不为 None 时先确保 MCP 服务器已连接，把它们的工具加入本回合的注册表，
     并把插件/服务器的使用说明追加到系统提示词。
     """
@@ -518,6 +536,15 @@ async def run_agent_turn_unlocked(
     else:
         approval_responders.extend(responders)
     approval = ApprovalService(session, responders=approval_responders)
+    ask_chain: list[AskResponder] = []
+    if ask_responders is None:
+        # 只有纯行模式（既没传审批应答者也没传提问应答者）才回退终端提示；
+        # TUI/Web 传了审批 responders 却漏传 ask_responders 时保持空链，避免污染全屏界面。
+        if responders is None and stdin_interactive():
+            ask_chain.append(terminal_ask_responder())
+    else:
+        ask_chain.extend(ask_responders)
+    ask = AskService(session, responders=ask_chain)
     reasoning = ReasoningFolder(printer)
     effective_registry = (
         registry.fork(include=lambda tool: tool.read_only) if read_only_turn else registry
@@ -534,6 +561,7 @@ async def run_agent_turn_unlocked(
         supports_vision=model_catalog.model_supports_vision(settings, model),
         registry=effective_registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
+        ask_service=ask,  # 模型调用 ask_user 时向用户提问
         max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
         compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数

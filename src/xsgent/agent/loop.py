@@ -25,6 +25,16 @@ from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     approval_rule_for,
     is_allowed,
 )
+from xsgent.agent.ask import AskOutcome, AskService  # 交互式提问服务（设计 0019）
+from xsgent.agent.ask_tool import (  # ask_user 内置提问工具
+    ASK_TOOL_NAME,
+    ASK_UNAVAILABLE_RESULT,
+    MAX_ASKS_PER_TURN,
+    AskUserArgs,
+    ask_tool_schema,
+    build_ask_options,
+    format_ask_result,
+)
 from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_DEPTH_EXCEEDED,
     BRANCH_LIST_TOOL,
@@ -382,7 +392,11 @@ class ModelPool:
 _BATCH_APPROVAL_INTERVALS: contextvars.ContextVar[list[tuple[float, float]] | None] = (
     contextvars.ContextVar("xsgent_batch_approval_intervals", default=None)
 )
-# 当前工具调用所属的批次结算器与下标：用于审批等待期间准确标注 approval_pending
+# 当前工具批内的交互式提问等待时间区间（单调时钟秒）：从 tool_wall 与 active 中扣除用户思考时间
+_BATCH_ASK_INTERVALS: contextvars.ContextVar[list[tuple[float, float]] | None] = (
+    contextvars.ContextVar("xsgent_batch_ask_intervals", default=None)
+)
+# 当前工具调用所属的批次结算器与下标：用于审批/提问等待期间准确标注 pending 状态
 _CURRENT_SETTLEMENT: contextvars.ContextVar[tuple[ToolBatchSettlement, int] | None] = (
     contextvars.ContextVar("xsgent_current_settlement", default=None)
 )
@@ -794,6 +808,7 @@ class Agent:
         llm: LLM,  # 模型客户端（测试时可换成假对象）
         registry: ToolRegistry,  # 工具注册表
         approval_service: ApprovalService,  # 审批服务（按会话策略分发）
+        ask_service: AskService | None = None,  # 交互式提问服务（None 视为不支持）
         max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
         subagent_max_turns: int | None = None,  # 一次性子代理单回合上限（None 继承 max_turns）
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算/真实 Token）
@@ -867,6 +882,8 @@ class Agent:
         self._llm = llm
         self._registry = registry
         self._approval = approval_service
+        self._ask = ask_service
+        self._asks_in_turn = 0  # 本回合已发起的提问次数（上限 MAX_ASKS_PER_TURN）
         self._max_turns = max_turns
         self._subagent_max_turns = (
             branch_max_turns if branch_max_turns is not None else subagent_max_turns
@@ -1192,6 +1209,7 @@ class Agent:
             judge_llm=self._judge_llm,
             registry=registry,
             approval_service=self._approval.child(child),
+            ask_service=self._ask.child(child) if self._ask is not None else None,
             max_turns=max_turns,
             subagent_max_turns=self._subagent_max_turns,
             max_context_tokens=self._context_budget_for_model(model),
@@ -1868,6 +1886,8 @@ class Agent:
                 with contextlib.suppress(Exception):
                     include_worktrees = bool(self._worktree_store.list())
         include_schedule = session.depth == 0
+        # 只有主会话且装配了提问服务时才暴露 ask_user，避免向模型公布不可用的交互工具
+        include_ask = session.depth == 0 and self._ask is not None
         tool_names = tuple(t.name for t in self._visible_registry.list_tools())
         cache_key = (
             id(self._visible_registry),
@@ -1879,6 +1899,7 @@ class Agent:
             include_mutating,
             include_worktrees,
             include_schedule,
+            include_ask,
         )
         if cache_key == self._tools_cache_key and self._cached_tools_list is not None:
             return self._cached_tools_list
@@ -1887,6 +1908,8 @@ class Agent:
         )
         tools.append(todo_tool_schema())
         tools.append(sleep_tool_schema())
+        if include_ask:
+            tools.append(ask_tool_schema())
         if include_schedule:
             tools.append(schedule_tool_schema())
         tools.extend(branch_tools)
@@ -2255,6 +2278,9 @@ class Agent:
         todo_only_nudge_sent = False  # 单独 todo_write 效率提醒每回合最多提示一次
 
         self._approval.begin_turn()  # 本轮内才允许发起审批
+        self._asks_in_turn = 0  # 每回合重置提问次数上限
+        if self._ask is not None:
+            self._ask.begin_turn()
         try:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
@@ -2722,6 +2748,8 @@ class Agent:
             )
         finally:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
+            if self._ask is not None:
+                self._ask.end_turn()
 
     async def _check_goal(self, session: Session, command: str) -> Any:
         """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 且无掩盖失败才达成。"""
@@ -3132,6 +3160,7 @@ class Agent:
                     "duration_ms": 0,
                     "exec_ms": 0,
                     "approval_wait_ms": 0,
+                    "ask_wait_ms": 0,
                     "pre_hook_ms": 0,
                     "post_hook_ms": 0,
                     "args_bytes": len(call.arguments),
@@ -3200,7 +3229,9 @@ class Agent:
                 batch_id = new_batch_id(self._current_step, batch_seq)
                 batch_size = end - index
                 batch_intervals: list[tuple[float, float]] = []
+                batch_ask_intervals: list[tuple[float, float]] = []
                 tok_appr = _BATCH_APPROVAL_INTERVALS.set(batch_intervals)
+                tok_ask = _BATCH_ASK_INTERVALS.set(batch_ask_intervals)
                 batch_started = time.monotonic()
                 try:
                     if batch_size > 1:
@@ -3214,11 +3245,15 @@ class Agent:
                         outcomes = [await run_one(index, batch_id, batch_size)]
                 finally:
                     _BATCH_APPROVAL_INTERVALS.reset(tok_appr)
+                    _BATCH_ASK_INTERVALS.reset(tok_ask)
                     approval_delta = merge_intervals_ms(batch_intervals)
+                    ask_delta = merge_intervals_ms(batch_ask_intervals)
                     if self._active_turn is not None and approval_delta:
                         self._active_turn.approval_wait_ms += approval_delta
+                    if self._active_turn is not None and ask_delta:
+                        self._active_turn.ask_wait_ms += ask_delta
                 raw_wall = ms_since(batch_started)
-                active_wall = max(0, raw_wall - approval_delta)
+                active_wall = max(0, raw_wall - approval_delta - ask_delta)
                 if self._active_turn is not None:
                     self._active_turn.add_tool_batch(
                         active_wall, [(act, ems) for _, act, ems in outcomes]
@@ -3720,14 +3755,20 @@ class Agent:
                 batch_size=batch_size,
                 repeat_count=repeat_count,
                 duration_ms=ms_since(started),
-                exec_ms=max(0, ms_since(started) - meta.approval_wait_ms - pre_hook_ms),
+                exec_ms=max(
+                    0,
+                    ms_since(started) - meta.approval_wait_ms - meta.ask_wait_ms - pre_hook_ms,
+                ),
                 pre_hook_ms=pre_hook_ms,
                 post_hook_ms=post_hook_ms,
             )
             _log.info("工具取消 %s 耗时%.2fs", call.name, time.monotonic() - started)
             raise
         duration_ms = ms_since(started)
-        exec_ms = max(0, duration_ms - meta.approval_wait_ms - pre_hook_ms - post_hook_ms)
+        exec_ms = max(
+            0,
+            duration_ms - meta.approval_wait_ms - meta.ask_wait_ms - pre_hook_ms - post_hook_ms,
+        )
         if meta.status is ToolStatus.OK and result.startswith("错误"):
             meta.status, meta.reason_code = classify_tool_error_text(call.name, result)
         stats_for(session).record_tool(call.name, result, exec_ms / 1000)
@@ -3856,6 +3897,7 @@ class Agent:
             "duration_ms": duration_ms,
             "exec_ms": exec_ms,
             "approval_wait_ms": meta.approval_wait_ms,
+            "ask_wait_ms": meta.ask_wait_ms,
             "pre_hook_ms": pre_hook_ms,
             "post_hook_ms": post_hook_ms,
             "args_bytes": len(call.arguments),
@@ -3889,6 +3931,8 @@ class Agent:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
         self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
         self._emit_tool_activity(call)
+        if call.name == ASK_TOOL_NAME:
+            return await self._run_ask_user_tool(call, session, meta=meta)
         permission = session.permission
         mode = permission.sandbox
         if call.name in BRANCH_TOOL_NAMES:
@@ -4106,6 +4150,82 @@ class Agent:
             return f"错误：todo_write 的参数不合法：{exc}"
         session.set_todos(args.todos)
         return render_todos(args.todos)
+
+    async def _run_ask_user_tool(
+        self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None
+    ) -> str:
+        """ask_user：向用户提一个 3–4 选项的问题，阻塞等待回答后返回结果文本。"""
+        if session.depth > 0:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ASK_UNAVAILABLE
+            return "错误：子代理不能向用户提问"
+        if self._ask is None:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ASK_UNAVAILABLE
+            return ASK_UNAVAILABLE_RESULT
+        if self._asks_in_turn >= MAX_ASKS_PER_TURN:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ASK_LIMIT
+            return (
+                f"错误：本回合提问次数已达上限（{MAX_ASKS_PER_TURN} 次），"
+                "请自行决定并说明假设，不要再调用 ask_user。"
+            )
+        try:
+            args = AskUserArgs.model_validate_json(call.arguments or "{}")
+        except ValidationError as exc:
+            if meta is not None:
+                meta.status = ToolStatus.FAILED
+                meta.reason_code = ReasonCode.INVALID_ARGS
+            return f"错误：ask_user 的参数不合法：{exc}"
+
+        self._asks_in_turn += 1
+        request = self._ask.create_request(
+            call_id=call.id,
+            agent=self._agent_label,
+            header=args.header,
+            question=args.question,
+            options=build_ask_options(args),
+        )
+        self._emit_status(StatusPhase.AWAITING_USER, ASK_TOOL_NAME)
+        settle_ctx = _CURRENT_SETTLEMENT.get()
+        if settle_ctx is not None:
+            settle_ctx[0].mark_ask_pending(settle_ctx[1])
+        if self._active_turn is not None:
+            self._active_turn.asks_asked += 1
+        started = time.monotonic()
+        try:
+            response = await self._ask.request(request)
+        finally:
+            ask_ended = time.monotonic()
+            waited = ms_since(started, ask_ended)
+            if meta is not None:
+                meta.ask_wait_ms += waited
+            ask_intervals = _BATCH_ASK_INTERVALS.get()
+            if ask_intervals is not None:
+                ask_intervals.append((started, ask_ended))
+            elif self._active_turn is not None:
+                self._active_turn.ask_wait_ms += waited
+        if settle_ctx is not None:
+            settle_ctx[0].mark_running(settle_ctx[1])
+        self._emit_status(StatusPhase.TOOL_RUNNING, ASK_TOOL_NAME)
+        self._emit_tool_activity(call)
+        if meta is not None:
+            if response.outcome in (AskOutcome.ANSWERED, AskOutcome.CUSTOM):
+                meta.status = ToolStatus.OK
+                meta.reason_code = ReasonCode.OK
+            elif response.outcome is AskOutcome.SKIPPED:
+                meta.status = ToolStatus.OK
+                meta.reason_code = ReasonCode.ASK_SKIPPED
+            elif response.outcome is AskOutcome.UNAVAILABLE:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ASK_UNAVAILABLE
+            elif response.outcome is AskOutcome.CANCELLED:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ASK_CANCELLED
+        return format_ask_result(request, response)
 
     async def _run_branch_tool(
         self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None

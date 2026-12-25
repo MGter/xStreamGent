@@ -39,6 +39,7 @@ from textual.worker import Worker
 from xsgent import __version__, model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.ask import AskOutcome, AskRequest, AskResponse
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider, select_sandbox_provider
@@ -126,6 +127,7 @@ from xsgent.tui.remote_screens import (
 from xsgent.tui.renderer import TuiRenderer
 from xsgent.tui.screens import (
     ApprovalScreen,
+    AskScreen,
     HelpScreen,
     MessageMenu,
     RenameScreen,
@@ -229,6 +231,15 @@ class _PendingApproval:
     future: asyncio.Future[ApprovalOutcome]
 
 
+@dataclass(eq=False)
+class _PendingAsk:
+    """后台会话的提问请求：等用户切到该会话时再弹窗，结果通过 future 交回 Agent。"""
+
+    request: AskRequest
+    future: asyncio.Future[AskResponse]
+    screen: AskScreen | None = None
+
+
 @dataclass(frozen=True)
 class QueuedInput:
     """排队中等待执行的用户输入（可含附件）。"""
@@ -272,6 +283,7 @@ class SessionView:
     # 回合中插话：用户显式选择“直接插入”后，在下一次模型请求前交给模型（H6）
     interjections: deque[str] = field(default_factory=deque)
     approvals: list[_PendingApproval] = field(default_factory=list)
+    asks: list[_PendingAsk] = field(default_factory=list)
     state: str = "idle"  # idle / running / done / failed / cancelled
     started_at: float | None = None
     unread: bool = False  # 后台完成后还没切过来看
@@ -288,6 +300,8 @@ class SessionView:
         """会话列表里的状态标记（文字, 样式）；空闲且已读时返回 None。"""
         if self.approvals:
             return "⚠ 待审批", "bold #d29922"
+        if self.asks:
+            return "❓ 待回答", "bold #d29922"
         if self.running:
             parts = ["⟳ 运行中"]
             if self.staged:
@@ -1192,8 +1206,8 @@ class XsgentApp(App[None]):
             if metrics.display:
                 self._refresh_metrics_panel(metrics, live_tok_per_s=snapshot.live_tok_per_s)
         frame = int(now * 10)
-        if self._view.approvals:
-            self._pump_approvals()  # 当前会话有挂起审批：别的弹窗一关就接着弹
+        if self._view.approvals or self._view.asks:
+            self._pump_interactions()  # 当前会话有挂起审批/提问：别的弹窗一关就接着弹
         with contextlib.suppress(NoMatches):
             self.query_one(ActivityBar).refresh_snapshot(
                 snapshot,
@@ -2343,7 +2357,7 @@ class XsgentApp(App[None]):
         if self._panels["chat"].display:
             prompt.focus()
         self._save_workspace_state()
-        self._pump_approvals()
+        self._pump_interactions()
 
     # ---- 远程工作区（/remote） ---------------------------------------------------
 
@@ -2373,7 +2387,7 @@ class XsgentApp(App[None]):
             view.renderer.error(f"远程工作区操作失败：{exc}")
         finally:
             self._remote_busy = False
-        self._pump_approvals()  # 弹窗期间挂起的审批（退出程序时会被取消，走不到这里）
+        self._pump_interactions()  # 弹窗期间挂起的审批/提问（退出程序时会被取消，走不到这里）
 
     async def _run_remote_command(self, view: SessionView, argument: str) -> None:
         renderer = view.renderer
@@ -2526,6 +2540,7 @@ class XsgentApp(App[None]):
             or view.queue
             or view.staged
             or view.approvals
+            or view.asks
             or self._drafts.get(session.id, "").strip()
             or not self._store.discard_if_blank(session)
         ):
@@ -2539,7 +2554,7 @@ class XsgentApp(App[None]):
     async def _check_external(self) -> None:
         """定期检查打开的会话是否被别处写过：当前会话就地刷新并提示，后台会话下次切过去时重载。"""
         for view in list(self._views.values()):
-            if view.running or view.queue or view.approvals:
+            if view.running or view.queue or view.approvals or view.asks:
                 continue  # 本进程正在写：回合开始时已同步过
             try:
                 change = view.session.sync_external()
@@ -2574,6 +2589,7 @@ class XsgentApp(App[None]):
                 if view is not self._view
                 and not view.running
                 and not view.approvals
+                and not view.asks
                 and not view.queue
                 and not view.staged
                 and not view.unread
@@ -3087,6 +3103,7 @@ class XsgentApp(App[None]):
                 renderer,
                 attachments=attachments,
                 responders=[partial(self._respond, view)],
+                ask_responders=[partial(self._respond_ask, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
                 **turn_kwargs,
@@ -3285,24 +3302,91 @@ class XsgentApp(App[None]):
                 view.approvals.remove(pending)
             self.refresh_sessions()
 
-    def _pump_approvals(self) -> None:
-        """当前会话有挂起的审批且没有别的弹窗时，弹出下一个审批框。"""
+    async def _respond_ask(self, view: SessionView, request: AskRequest) -> AskResponse:
+        """提问应答者：当前会话直接弹窗；后台会话先挂起，切到该会话时再弹。"""
+        immediate = view is self._view and not isinstance(self.screen, ModalScreen)
+        _log.info(
+            "提问请求 session=%s 标题=%s %s",
+            view.session.id,
+            preview(request.header or request.question, 80),
+            "立即弹窗" if immediate else "挂起，等用户切到该会话",
+        )
+        if immediate:
+            screen = AskScreen(request)
+            try:
+                response = await self.push_screen_wait(screen)
+            except asyncio.CancelledError:
+                _log.info("提问取消（回合被中断）session=%s", view.session.id)
+                if screen is self.screen:
+                    self.pop_screen()
+                raise
+            result = (
+                response if isinstance(response, AskResponse) else AskResponse(AskOutcome.SKIPPED)
+            )
+            _log.info("提问结果 session=%s %s", view.session.id, result.outcome.value)
+            return result
+        pending = _PendingAsk(request, asyncio.get_running_loop().create_future())
+        view.asks.append(pending)
+        if view is not self._view:
+            title = view.session.title or view.session.id[-8:]
+            self.notify(
+                f"后台会话「{title}」等待回答：{preview(request.question, 40)}",
+                severity="warning",
+            )
+        self.refresh_sessions()
+        try:
+            response = await pending.future
+            _log.info("提问结果 session=%s %s", view.session.id, response.outcome.value)
+            return response
+        finally:
+            if not pending.future.done():
+                pending.future.cancel()
+            if pending in view.asks:
+                view.asks.remove(pending)
+            if pending.screen is not None and pending.screen is self.screen:
+                self.pop_screen()
+            pending.screen = None
+            self.refresh_sessions()
+
+    def _pump_interactions(self) -> None:
+        """当前会话有挂起的审批/提问且没有别的弹窗时，按审批优先弹出下一个。"""
         if isinstance(self.screen, ModalScreen):
             return
         pending = next((p for p in self._view.approvals if not p.future.done()), None)
-        if pending is None:
+        if pending is not None:
+
+            def done(outcome: ApprovalOutcome | None) -> None:
+                if not pending.future.done():
+                    pending.future.set_result(
+                        outcome
+                        if isinstance(outcome, ApprovalOutcome)
+                        else ApprovalOutcome.REJECTED
+                    )
+                self.call_after_refresh(self._pump_interactions)
+
+            self.push_screen(
+                ApprovalScreen(pending.request, call=pending.call, change=pending.change), done
+            )
+            return
+        pending_ask = next(
+            (p for p in self._view.asks if not p.future.done() and p.screen is None), None
+        )
+        if pending_ask is None:
             return
 
-        def done(outcome: ApprovalOutcome | None) -> None:
-            if not pending.future.done():
-                pending.future.set_result(
-                    outcome if isinstance(outcome, ApprovalOutcome) else ApprovalOutcome.REJECTED
+        def ask_done(response: AskResponse | None) -> None:
+            pending_ask.screen = None
+            if not pending_ask.future.done():
+                pending_ask.future.set_result(
+                    response
+                    if isinstance(response, AskResponse)
+                    else AskResponse(AskOutcome.SKIPPED)
                 )
-            self.call_after_refresh(self._pump_approvals)
+            self.call_after_refresh(self._pump_interactions)
 
-        self.push_screen(
-            ApprovalScreen(pending.request, call=pending.call, change=pending.change), done
-        )
+        ask_screen = AskScreen(pending_ask.request)
+        pending_ask.screen = ask_screen
+        self.push_screen(ask_screen, ask_done)
 
     # ---- 会话恢复重放 -----------------------------------------------------
 

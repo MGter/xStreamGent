@@ -37,6 +37,7 @@ const PHASE_LABELS = {
   compacting: "压缩中",
   waiting: "等待中",
   awaiting_approval: "待审批",
+  awaiting_user: "等待回答",
   done: "已完成",
   error: "异常",
 };
@@ -83,6 +84,7 @@ function inferPhaseKind(raw, status, phase, stateText, detail) {
   if (status === "completed") return "done";
   if (status === "failed" || status === "timeout" || status === "cancelled") return "error";
   if (stateText.includes("审批")) return "awaiting_approval";
+  if (stateText.includes("回答")) return "awaiting_user";
   if (phase === "thinking" || stateText.includes("思考")) return "thinking";
   if (phase === "responding" || stateText.includes("输出") || stateText.includes("回复")) return "responding";
   if (phase === "tool_running" || status === "running") {
@@ -221,6 +223,8 @@ function phaseGlyph(kind) {
       return h("span.sa-wait-glyph", { ariaHidden: "true" }, "◷");
     case "awaiting_approval":
       return h("span.sa-wait-glyph", { ariaHidden: "true" }, "⏸");
+    case "awaiting_user":
+      return h("span.sa-wait-glyph", { ariaHidden: "true" }, "❓");
     case "done":
       return h("span.sa-done-glyph", { ariaHidden: "true" }, "✓");
     case "error":

@@ -1,7 +1,7 @@
-// 弹窗：审批、设置、快捷键帮助、远程连接、选目录、改名与确认。
+// 弹窗：审批、提问、设置、快捷键帮助、远程连接、选目录、改名与确认。
 import { api, callHere, state } from "./api.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
-import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
+import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
 
 /**
  * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
@@ -298,11 +298,50 @@ export function chooseFolder(title, start, browse, create = null) {
   });
 }
 
-// ---- 审批 -----------------------------------------------------------------------
+// ---- 审批与提问（共用同一模态通道：审批优先于提问） --------------------------------
 
-// 页面上所有对话面板的会话的待审批项，逐个弹出；每项记着自己属于哪个会话。
+// 页面上所有对话面板的会话的待审批 / 待回答项，逐个弹出；每项记着自己属于哪个会话。
 let approvals = [];
 let approvalBox = null;
+let asks = [];
+let askBox = null;
+
+/** 为提问弹窗选择默认选项 id：优先推荐项，否则第一项，不改动选项顺序。 */
+export function defaultAskOptionId(ask) {
+  const options = Array.isArray(ask?.options) ? ask.options : [];
+  const recommended = options.find((opt) => opt?.recommended === true && opt?.id);
+  return recommended?.id || options[0]?.id || "";
+}
+
+/** 构造 ask.respond RPC 载荷；非法或空自定义回答返回 null。 */
+export function buildAskPayload(session, ask, choice) {
+  if (!session || !ask?.id || !choice) return null;
+  if (choice.mode === "skip") {
+    if (ask.allowSkip === false) return null;
+    return { session, ask: ask.id, outcome: "skip" };
+  }
+  if (choice.mode === "custom") {
+    if (ask.allowCustom === false) return null;
+    const text = String(choice.customText ?? "").trim();
+    if (!text) return null;
+    return { session, ask: ask.id, outcome: "custom", text: text.slice(0, 500) };
+  }
+  const options = Array.isArray(ask.options) ? ask.options : [];
+  const optionId = String(choice.optionId ?? "");
+  if (!optionId || !options.some((opt) => opt?.id === optionId)) return null;
+  return { session, ask: ask.id, outcome: "answer", option: optionId };
+}
+
+function pumpDialogs() {
+  if (approvalBox || askBox) return;
+  if (approvals.length) {
+    openApproval();
+    return;
+  }
+  if (asks.length) {
+    openAsk();
+  }
+}
 
 /** 某个会话的完整待审批列表（来自快照）。 */
 export function setApprovals(session, list) {
@@ -310,7 +349,7 @@ export function setApprovals(session, list) {
   approvals = [...approvals.filter((item) => item.session !== session || list.some((other) => other.id === item.id)),
     ...list.filter((item) => !known.has(item.id)).map((item) => ({ ...item, session }))];
   if (approvalBox && !approvals.some((item) => item.id === approvalBox.dataset.id)) closeApproval();
-  nextApproval();
+  pumpDialogs();
 }
 
 /** 页面不再看这个会话：撤下它的审批（服务端仍在等，别处打开时会再弹）。 */
@@ -321,25 +360,26 @@ export function dropApprovals(session) {
 export function addApproval(session, approval) {
   if (approvals.some((item) => item.id === approval.id)) return;
   approvals.push({ ...approval, session });
-  nextApproval();
+  pumpDialogs();
 }
 
 export function removeApproval(id) {
   approvals = approvals.filter((item) => item.id !== id);
   if (approvalBox?.dataset.id === id) closeApproval();
-  nextApproval();
+  pumpDialogs();
 }
 
 function closeApproval() {
   const box = approvalBox;
+  if (!box) return;
   approvalBox = null;
   box.dataset.done = "1"; // 服务端已撤下：关闭时不要再回一次“拒绝”
   box.close();
 }
 
-function nextApproval() {
+function openApproval() {
   const item = approvals[0];
-  if (approvalBox || !item) return;
+  if (approvalBox || askBox || !item) return;
   const { session } = item;
   const row = (label, value, className = "") => value ? [h("dt", {}, label), h("dd", { className }, value)] : [];
   const change = item.change && [
@@ -362,7 +402,7 @@ function nextApproval() {
       approvalBox = null;
       approvals = approvals.filter((other) => other !== item);
       attempt(api.call("approve", { session, approval: item.id, outcome: outcome || "reject" }));
-      nextApproval();
+      pumpDialogs();
     },
   });
   approvalBox = box;
@@ -376,6 +416,240 @@ function nextApproval() {
     if (outcome) { event.preventDefault(); box.close(outcome); }
   });
   reject.focus();
+}
+
+/** 某个会话的完整待回答提问列表（来自快照）。 */
+export function setAsks(session, list) {
+  const incoming = Array.isArray(list) ? list : [];
+  const known = new Set(asks.map((item) => item.id));
+  asks = [
+    ...asks.filter((item) => item.session !== session || incoming.some((other) => other.id === item.id)),
+    ...incoming.filter((item) => !known.has(item.id)).map((item) => ({ ...item, session })),
+  ];
+  if (askBox && !asks.some((item) => item.id === askBox.dataset.id)) closeAsk();
+  pumpDialogs();
+}
+
+/** 页面不再看这个会话：撤下它的提问弹窗（服务端仍在等，切回来或别处打开时会再弹）。 */
+export function dropAsks(session) {
+  setAsks(session, []);
+}
+
+export function addAsk(session, ask) {
+  if (!ask?.id || asks.some((item) => item.id === ask.id)) return;
+  asks.push({ ...ask, session });
+  pumpDialogs();
+}
+
+export function removeAsk(id) {
+  asks = asks.filter((item) => item.id !== id);
+  if (askBox?.dataset.id === id) closeAsk();
+  pumpDialogs();
+}
+
+function closeAsk() {
+  const box = askBox;
+  if (!box) return;
+  askBox = null;
+  box.dataset.done = "1"; // 服务端已撤下或会话已切走：关闭时不再回传
+  box.close();
+}
+
+function openAsk() {
+  const item = asks[0];
+  if (approvalBox || askBox || !item) return;
+  const { session } = item;
+  const options = Array.isArray(item.options) ? item.options : [];
+  const allowCustom = item.allowCustom !== false;
+  const allowSkip = item.allowSkip !== false;
+
+  let mode = "option"; // "option" | "custom"
+  let selectedId = defaultAskOptionId(item);
+  let customOpen = false;
+  let submittedPayload = null;
+
+  const sessionTitle = state.titleOf?.(session) || "";
+  const metaRow = (item.header || sessionTitle)
+    ? h("div.ask-meta", {},
+      item.header ? h("span.ask-header-tag", {}, item.header) : null,
+      sessionTitle ? h("span.dim.ask-session", {}, sessionTitle) : null)
+    : null;
+  const questionEl = h("p.ask-question", {}, item.question || "");
+
+  const optionButtons = [];
+  const optionsGroup = h("div.ask-options", {
+    role: "radiogroup",
+    ariaLabel: item.header || item.question || "选项",
+  });
+
+  const customInput = allowCustom
+    ? h("input.ask-custom-input", {
+      type: "text",
+      maxLength: 500,
+      placeholder: "输入你的回答（Enter 提交）",
+      autocomplete: "off",
+      ariaLabel: "其他回答",
+    })
+    : null;
+  const customCount = allowCustom ? h("span.dim.ask-custom-count") : null;
+  const customWrap = allowCustom ? h("div.ask-custom-wrap", { hidden: true }, customInput, customCount) : null;
+  const customToggle = allowCustom
+    ? h("button.ask-custom-toggle", {
+      type: "button",
+      onclick: () => openCustom(true),
+    }, "其他回答…")
+    : null;
+  const customArea = allowCustom ? h("div.ask-custom", {}, customToggle, customWrap) : null;
+
+  const submitBtn = button("提交 (Enter)", () => submit(), "primary");
+  const skipBtn = allowSkip ? button("跳过 (Esc)", () => box.close("skip")) : null;
+
+  const currentPayload = () => buildAskPayload(session, item, {
+    mode,
+    optionId: selectedId,
+    customText: customInput?.value ?? "",
+  });
+
+  const syncUi = () => {
+    for (const btn of optionButtons) {
+      const active = mode === "option" && btn.dataset.optionId === selectedId;
+      btn.classList.toggle("is-selected", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+    if (allowCustom && customWrap && customToggle) {
+      customWrap.hidden = !customOpen;
+      customArea.classList.toggle("is-active", mode === "custom");
+      customToggle.classList.toggle("is-active", mode === "custom");
+      const len = (customInput.value || "").trim().length;
+      customCount.textContent = len >= 400 ? `${len}/500` : "";
+    }
+    submitBtn.disabled = !currentPayload();
+  };
+
+  const selectOption = (optionId, { focus = false } = {}) => {
+    mode = "option";
+    selectedId = optionId;
+    // 切换回预设选项时保留自定义输入框里已写的文本（不清空）
+    syncUi();
+    if (focus) {
+      const target = optionButtons.find((btn) => btn.dataset.optionId === optionId);
+      target?.focus();
+    }
+  };
+
+  const openCustom = (focusInput = true) => {
+    if (!allowCustom) return;
+    customOpen = true;
+    mode = "custom";
+    syncUi();
+    if (focusInput) customInput?.focus();
+  };
+
+  const submit = () => {
+    const payload = currentPayload();
+    if (!payload) return;
+    submittedPayload = payload;
+    box.close("submit");
+  };
+
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i];
+    const btn = h("button.ask-option" + (opt.recommended ? ".is-recommended" : ""), {
+      type: "button",
+      role: "radio",
+      "data-option-id": opt.id,
+      onclick: () => selectOption(opt.id),
+      ondblclick: () => { selectOption(opt.id); submit(); },
+    },
+      h("span.ask-idx", {}, String(i + 1)),
+      h("span.ask-opt-body", {},
+        h("span.ask-opt-head", {},
+          h("span.ask-label", {}, opt.label || ""),
+          opt.recommended ? h("span.ask-rec-badge", {}, icon("sparkles"), h("span", {}, "推荐")) : null),
+        opt.description ? h("span.ask-desc", {}, opt.description) : null));
+    optionButtons.push(btn);
+    optionsGroup.append(btn);
+  }
+
+  if (customInput) {
+    customInput.addEventListener("focus", () => {
+      mode = "custom";
+      customOpen = true;
+      syncUi();
+    });
+    customInput.addEventListener("input", () => {
+      mode = "custom";
+      syncUi();
+    });
+  }
+
+  const hintParts = ["1–4 选择", "↑↓ 移动", "Enter 提交"];
+  if (allowCustom) hintParts.push("o 其他");
+  if (allowSkip) hintParts.push("Esc 跳过");
+
+  const box = modal("需要你的选择", [metaRow, questionEl, optionsGroup, customArea].filter(Boolean), {
+    className: "ask",
+    guard: allowSkip ? null : () => Boolean(submittedPayload || box.dataset.done),
+    buttons: [h("span.dim.ask-hint", {}, hintParts.join(" · ")), h("span.spacer"), skipBtn, submitBtn].filter(Boolean),
+    onclose: (outcome) => {
+      if (box.dataset.done) return;
+      askBox = null;
+      asks = asks.filter((other) => other !== item);
+      const payload = outcome === "submit" && submittedPayload
+        ? submittedPayload
+        : buildAskPayload(session, item, { mode: "skip" });
+      if (payload) attempt(api.call("ask.respond", payload));
+      pumpDialogs();
+    },
+  });
+  askBox = box;
+  box.dataset.id = item.id;
+  syncUi();
+
+  // 刚弹出 400ms 内防误触：避免用户正在打字时误按数字或回车提交
+  const shownAt = performance.now();
+  box.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (performance.now() - shownAt < 400) return event.preventDefault();
+    const inInput = event.target === customInput;
+    if (inInput) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit(); // 空文本时 submit() 不提交，保持弹窗
+      }
+      return;
+    }
+    if (event.key >= "1" && event.key <= "4") {
+      const idx = Number(event.key) - 1;
+      if (idx < options.length) {
+        event.preventDefault();
+        selectOption(options[idx].id, { focus: true });
+      }
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!options.length) return;
+      event.preventDefault();
+      const curIdx = options.findIndex((opt) => opt.id === selectedId);
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + options.length) % options.length;
+      selectOption(options[nextIdx].id, { focus: true });
+      return;
+    }
+    if ((event.key === "o" || event.key === "O") && allowCustom) {
+      event.preventDefault();
+      openCustom(true);
+      return;
+    }
+    if (event.key === "Enter") {
+      if (event.target === skipBtn || event.target === customToggle) return;
+      event.preventDefault();
+      submit();
+    }
+  });
+
+  const initialBtn = optionButtons.find((btn) => btn.dataset.optionId === selectedId) ?? optionButtons[0];
+  initialBtn?.focus();
 }
 
 // ---- 帮助 -----------------------------------------------------------------------

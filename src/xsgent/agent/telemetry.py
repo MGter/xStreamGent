@@ -172,6 +172,10 @@ class ReasonCode(StrEnum):
     APPROVAL_REJECTED = "APPROVAL_REJECTED"
     APPROVAL_CANCELLED = "APPROVAL_CANCELLED"
     APPROVAL_UNAVAILABLE = "APPROVAL_UNAVAILABLE"
+    ASK_SKIPPED = "ASK_SKIPPED"
+    ASK_CANCELLED = "ASK_CANCELLED"
+    ASK_UNAVAILABLE = "ASK_UNAVAILABLE"
+    ASK_LIMIT = "ASK_LIMIT"
     ESCALATION_INVALID = "ESCALATION_INVALID"
     HOOK_BLOCKED = "HOOK_BLOCKED"
     REPEAT_STOP = "REPEAT_STOP"
@@ -626,6 +630,7 @@ class ToolExecMeta:
     syntax_error_detected: bool = False
     dedup_hit: bool = False
     approval_wait_ms: int = 0
+    ask_wait_ms: int = 0
     cmd: CommandMeta | None = None
     skill_used: dict[str, Any] | None = None
     target_paths: list[str] = field(default_factory=list)
@@ -825,6 +830,7 @@ class TurnAccumulator:
     usage_start: TokenUsage = field(default_factory=TokenUsage)
 
     approval_wait_ms: int = 0
+    ask_wait_ms: int = 0
     llm_total_ms: int = 0
     llm_ttft_ms: int = 0
     llm_reasoning_ms: int = 0
@@ -848,6 +854,7 @@ class TurnAccumulator:
     approvals_asked: int = 0
     approvals_remembered: int = 0
     approvals_denied: int = 0
+    asks_asked: int = 0
     compactions: int = 0
     subagents_spawned: int = 0
     repeat_warnings: int = 0
@@ -906,13 +913,15 @@ class TurnAccumulator:
     def timing_dict(self, *, wall_ms: int | None = None) -> dict[str, Any]:
         wall = ms_since(self.started_mono) if wall_ms is None else max(0, wall_ms)
         approval = min(wall, max(0, self.approval_wait_ms))
-        active = max(0, wall - approval)
+        ask = min(max(0, wall - approval), max(0, self.ask_wait_ms))
+        active = max(0, wall - approval - ask)
         harness_total = sum(self.harness_breakdown.values())
         unaccounted = max(0, active - (self.llm_total_ms + self.tool_wall_ms + harness_total))
         return {
             "wall": wall,
             "active": active,
             "approval_wait": approval,
+            "ask_wait": ask,
             "llm_total": self.llm_total_ms,
             "llm_ttft": self.llm_ttft_ms,
             "llm_reasoning": self.llm_reasoning_ms,
@@ -937,6 +946,7 @@ class TurnAccumulator:
             "approvals_asked": self.approvals_asked,
             "approvals_remembered": self.approvals_remembered,
             "approvals_denied": self.approvals_denied,
+            "asks_asked": self.asks_asked,
             "compactions": self.compactions,
             "subagents_spawned": self.subagents_spawned,
             "repeat_warnings": self.repeat_warnings,

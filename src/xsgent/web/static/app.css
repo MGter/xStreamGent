@@ -1145,11 +1145,13 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   background: color-mix(in srgb, var(--primary) 5%, transparent);
 }
 .ov-task-master.state-running:hover { background: color-mix(in srgb, var(--primary) 9%, var(--boost)); }
-.ov-task-master.state-approval {
+.ov-task-master.state-approval,
+.ov-task-master.state-question {
   box-shadow: inset 2.5px 0 0 var(--yellow);
   background: color-mix(in srgb, var(--yellow) 7%, transparent);
 }
-.ov-task-master.state-approval:hover { background: color-mix(in srgb, var(--yellow) 12%, var(--boost)); }
+.ov-task-master.state-approval:hover,
+.ov-task-master.state-question:hover { background: color-mix(in srgb, var(--yellow) 12%, var(--boost)); }
 .ov-task-master.is-unread {
   box-shadow: inset 2.5px 0 0 var(--green);
   background: color-mix(in srgb, var(--green) 5%, transparent);
@@ -1323,7 +1325,8 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   line-height: 15px;
 }
 .ov-task-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.ov-task-mark.approval { color: var(--yellow); font-size: 11px; line-height: 1; flex: none; }
+.ov-task-mark.approval,
+.ov-task-mark.question { color: var(--yellow); font-size: 11px; line-height: 1; flex: none; }
 .ov-task-title {
   flex: 1;
   min-width: 0;
@@ -1363,7 +1366,8 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   border-color: color-mix(in srgb, var(--primary) 35%, transparent);
   background: color-mix(in srgb, var(--primary) 12%, var(--inset));
 }
-.ov-task-pill.approval {
+.ov-task-pill.approval,
+.ov-task-pill.question {
   color: var(--yellow);
   border-color: color-mix(in srgb, var(--yellow) 38%, transparent);
   background: color-mix(in srgb, var(--yellow) 12%, var(--inset));
@@ -3073,7 +3077,8 @@ button.row { display: block; white-space: normal; padding: 3px 8px; overflow-wra
 .row .when { font-size: 11.5px; font-variant-numeric: tabular-nums; flex: none; color: var(--dim); }
 .session-ring { width: 10px; height: 10px; border-radius: 50%; flex: none; border: 2px solid var(--primary); border-top-color: transparent; animation: spin-ring 1s linear infinite; }
 .session-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
-.session-dot.approval { background: var(--yellow); }
+.session-dot.approval,
+.session-dot.question { background: var(--yellow); }
 .session-dot.done { background: var(--green); }
 .session-dot.failed { background: var(--red); }
 .session-dot.staged { background: var(--accent); }
@@ -3089,7 +3094,7 @@ button.row { display: block; white-space: normal; padding: 3px 8px; overflow-wra
 .row > .actions .icon svg { stroke-width: 2.4; }
 .row > .actions { position: absolute; right: 4px; top: 4px; background: var(--boost); border-radius: var(--radius); }
 .badge { font-size: 11px; flex: none; }
-.badge.approval { color: var(--yellow); } .badge.running { color: var(--primary); } .badge.done { color: var(--green); } .badge.failed { color: var(--red); }
+.badge.approval, .badge.question { color: var(--yellow); } .badge.running { color: var(--primary); } .badge.done { color: var(--green); } .badge.failed { color: var(--red); }
 
 .group { width: 100%; justify-content: flex-start; gap: 5px; background: none; border: none; border-radius: 7px; color: color-mix(in srgb, var(--fg) 84%, var(--dim)); font-size: 12.5px; font-weight: 550; padding: 2px 6px 2px 4px; min-height: 26px; margin-top: 6px; overflow: hidden; text-overflow: ellipsis; }
 .group:hover { background: var(--surface); color: var(--fg); }
@@ -3340,7 +3345,8 @@ textarea.editor { height: 100%; border: none; border-radius: 0; resize: none; fo
 .sa-phase.is-completed { color: var(--green); }
 .sa-phase.is-error { color: var(--red); }
 .sa-phase.kind-waiting { color: var(--dim); }
-.sa-phase.kind-awaiting_approval { color: var(--yellow); }
+.sa-phase.kind-awaiting_approval,
+.sa-phase.kind-awaiting_user { color: var(--yellow); }
 .sa-phase-text { overflow: hidden; text-overflow: ellipsis; max-width: 110px; }
 
 .sa-think-dots { display: inline-flex; align-items: flex-end; gap: 2px; height: 10px; }
@@ -3485,13 +3491,103 @@ dialog::backdrop { background: rgb(0 0 0 / .56); backdrop-filter: blur(4px); }
 dialog.small { width: min(420px, 94vw); }
 dialog.wide { width: min(960px, 95vw); }
 dialog.approval { width: min(820px, 95vw); border-color: var(--yellow); }
+dialog.ask { width: min(640px, 95vw); border-color: color-mix(in srgb, var(--primary) 55%, var(--line)); }
 dialog > header, dialog > footer { display: flex; align-items: center; gap: 8px; padding: 14px 14px 12px 20px; flex: none; flex-wrap: wrap; }
 dialog > header b { font-size: 15px; }
 dialog > footer { border-top: 1px solid var(--line-soft); justify-content: flex-end; padding: 12px 20px; }
 .approval > header { color: var(--yellow); }
+.ask > header { color: var(--primary); }
 dialog > footer button { min-width: 72px; min-height: 32px; border-radius: 8px; }
 .dialog-body { padding: 0 20px 20px; overflow: auto; min-height: 0; }
 .approval .dialog-body > pre { background: var(--inset); padding: 10px 12px; border-radius: 8px; max-height: 45dvh; overflow: auto; border: 1px solid var(--line-soft); }
+
+/* 交互式提问弹窗与对话提问行（设计 0019） */
+.ask-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.ask-header-tag {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 13%, var(--inset));
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
+}
+.ask-session { font-size: 12px; }
+.ask-question { margin: 0 0 14px; font-size: 14.5px; line-height: 1.55; color: var(--fg); white-space: pre-wrap; }
+.ask-options { display: flex; flex-direction: column; gap: 8px; }
+.ask-option {
+  display: flex; align-items: flex-start; gap: 10px; width: 100%;
+  padding: 10px 12px; text-align: left; border-radius: var(--radius-md);
+  background: var(--inset); border: 1px solid var(--line-soft);
+  color: var(--fg); transition: border-color .12s ease, background-color .12s ease;
+}
+.ask-option:hover { background: var(--boost); border-color: var(--line); }
+.ask-option.is-recommended {
+  background: color-mix(in srgb, var(--primary) 6%, var(--inset));
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--line-soft));
+}
+.ask-option.is-selected {
+  background: color-mix(in srgb, var(--primary) 13%, var(--inset));
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 35%, transparent);
+}
+.ask-idx {
+  flex: none; width: 22px; height: 22px; border-radius: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font: 600 12px/1 var(--mono); color: var(--dim);
+  background: var(--surface); border: 1px solid var(--line-soft);
+  margin-top: 1px;
+}
+.ask-option.is-selected .ask-idx {
+  color: var(--on-primary); background: var(--primary); border-color: transparent;
+}
+.ask-opt-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.ask-opt-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ask-label { font-size: 13.5px; font-weight: 600; color: var(--fg); line-height: 1.35; }
+.ask-desc { font-size: 12.5px; color: var(--dim); line-height: 1.45; }
+.ask-rec-badge {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
+}
+.ask-rec-badge .icon svg { width: 11px; height: 11px; }
+.ask-chosen-badge {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; color: var(--green);
+  background: color-mix(in srgb, var(--green) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--green) 32%, transparent);
+}
+.ask-custom { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.ask-custom-toggle {
+  align-self: flex-start; background: none; border: none; padding: 2px 4px;
+  min-height: 24px; font-size: 12.5px; color: var(--dim); border-radius: 6px;
+}
+.ask-custom-toggle:hover, .ask-custom-toggle.is-active { color: var(--primary); background: var(--boost); }
+.ask-custom-wrap { display: flex; align-items: center; gap: 8px; }
+.ask-custom-input { flex: 1; min-width: 0; }
+.ask-custom.is-active .ask-custom-input { border-color: var(--primary); }
+.ask-custom-count { font: 11px var(--mono); flex: none; }
+.ask-hint { font-size: 11.5px; }
+
+.ask-tool-details { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
+.ask-tool-header { font-size: 11.5px; font-weight: 600; color: var(--primary); }
+.ask-tool-question { font-size: 13px; font-weight: 600; color: var(--fg); line-height: 1.45; }
+.ask-tool-options { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.ask-tool-opt {
+  display: flex; flex-direction: column; gap: 2px; padding: 6px 8px;
+  border-radius: 6px; background: var(--inset); border: 1px solid var(--line-soft);
+}
+.ask-tool-opt.is-selected {
+  border-color: color-mix(in srgb, var(--green) 45%, var(--line));
+  background: color-mix(in srgb, var(--green) 9%, var(--inset));
+}
+.ask-tool-opt.is-dim { opacity: .58; }
+.ask-tool-opt-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; }
+.ask-tool-opt-idx { font: 600 11.5px/1 var(--mono); color: var(--dim); min-width: 16px; }
+.ask-tool-opt.is-selected .ask-tool-opt-idx { color: var(--green); }
+.ask-tool-opt-label { font-weight: 500; color: var(--fg); }
+.ask-tool-opt-desc { font-size: 12px; color: var(--dim); padding-left: 22px; }
+.ask-tool-answer { font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; padding-top: 4px; border-top: 1px solid var(--line-soft); }
+.ask-tool-answer.is-error { color: var(--red); }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 12px; }
 dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .help th { text-align: left; padding: 3px 24px 3px 0; vertical-align: top; font: 600 12.5px/22px var(--mono); }

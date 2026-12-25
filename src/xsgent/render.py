@@ -354,14 +354,14 @@ class TerminalRenderer:
         self._status_display.start()
 
     def status(self, phase: StatusPhase, detail: str = "") -> None:
-        """接收 Agent 阶段事件：更新快照；审批等待期间暂停状态行。"""
+        """接收 Agent 阶段事件：更新快照；审批或等待回答期间暂停状态行。"""
         if not self._status_running:
             return
         self._tracker.enter(phase, detail)
-        self._sync_pause(phase is StatusPhase.AWAITING_APPROVAL)
+        self._sync_pause(phase in (StatusPhase.AWAITING_APPROVAL, StatusPhase.AWAITING_USER))
 
     def _sync_pause(self, waiting: bool) -> None:
-        """按是否等待审批暂停/恢复状态行（重复调用只触发一次）。"""
+        """按是否等待审批/回答暂停/恢复状态行（重复调用只触发一次）。"""
         if waiting:
             if not self._status_paused:
                 self._status_paused = True
@@ -371,11 +371,13 @@ class TerminalRenderer:
             self._status_display.resume()
 
     def activity(self, activity: StatusActivity, detail: str = "") -> None:
-        """接收细分活动事件：更新快照文案与动画；等待审批时暂停状态行。"""
+        """接收细分活动事件：更新快照文案与动画；等待审批/回答时暂停状态行。"""
         if not self._status_running:
             return
         self._tracker.enter_activity(activity, detail)
-        self._sync_pause(activity is StatusActivity.AWAITING_APPROVAL)
+        self._sync_pause(
+            activity in (StatusActivity.AWAITING_APPROVAL, StatusActivity.AWAITING_USER)
+        )
 
     def step_start(self, tokens_up: int = 0, *, estimated: bool = True) -> None:
         """新的模型调用开始：重置本步计时并写入估算上行 token。"""

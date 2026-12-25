@@ -24,6 +24,8 @@ from textual.widgets import Button, Input, OptionList, SelectionList, Static, Ta
 
 from xsgent import __version__
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.ask import AskOption, AskOutcome, AskRequest, AskResponse
+from xsgent.agent.ask_tool import ASK_TOOL_NAME, format_ask_result
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore, create_child_session
 from xsgent.app import zmodem
@@ -51,6 +53,7 @@ from xsgent.tui.preferences import (
 from xsgent.tui.provider_settings import ProvidersEditor
 from xsgent.tui.screens import (
     ApprovalScreen,
+    AskScreen,
     HelpScreen,
     MessageMenu,
     RenameScreen,
@@ -1300,6 +1303,7 @@ def _approval_turn(outcomes: list[ApprovalOutcome]) -> FakeTurn:
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1347,6 +1351,7 @@ async def test_tui_streams_answer_and_usage(monkeypatch: Any, tmp_path: Path) ->
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1394,6 +1399,7 @@ async def test_tui_renders_tool_call_and_result(monkeypatch: Any, tmp_path: Path
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1497,6 +1503,7 @@ async def test_ctrl_c_cancels_running_turn(monkeypatch: Any, tmp_path: Path) -> 
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1594,6 +1601,7 @@ async def test_tui_diff_result_is_highlighted(monkeypatch: Any, tmp_path: Path) 
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1641,6 +1649,7 @@ async def test_tui_read_file_result_is_syntax_highlighted(monkeypatch: Any, tmp_
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1684,6 +1693,7 @@ async def test_slash_goal_sets_goal_and_runs_turn(monkeypatch: Any, tmp_path: Pa
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1942,6 +1952,7 @@ async def test_tui_ctrl_c_after_cancelling_turn_can_exit(monkeypatch: Any, tmp_p
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -1987,6 +1998,7 @@ async def test_tui_mounts_welcome_banner_and_clear_resets_transcript(
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -2113,6 +2125,7 @@ async def test_tui_activity_bar_and_goal_bar_reflect_live_turn_state(
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -2313,6 +2326,7 @@ async def test_tui_tool_result_click_toggles_collapse_and_updates_call_status(
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -2366,6 +2380,7 @@ async def test_tui_ctrl_o_expands_and_collapses_all_outputs(
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -2545,6 +2560,7 @@ def _gated_turn(gates: dict[str, asyncio.Event], log: list[str]) -> FakeTurn:
         *,
         attachments: Any = (),
         responders: Any = None,
+        ask_responders: Any = None,
         extensions: Any = None,
         take_interjections: Any = None,
     ) -> None:
@@ -3601,3 +3617,279 @@ async def test_metrics_panel_displays_usage_speed_and_cache(
         await pilot.press("alt+m")
         await pilot.pause()
         assert not panel.display
+
+
+# ---- 交互式提问弹窗（设计 0019） ------------------------------------------------
+
+
+async def _wait_for_ask_screen(app: XsgentApp, pilot: Any, timeout: float = 5.0) -> AskScreen:
+    """等交互式提问弹窗出现。"""
+    for _ in range(int(timeout / 0.02)):
+        await pilot.pause(0.02)
+        if isinstance(app.screen, AskScreen):
+            return cast(AskScreen, app.screen)
+    raise AssertionError("提问弹窗没有出现")
+
+
+def _sample_ask_request(
+    session_id: str,
+    *,
+    recommended_index: int = 1,
+    allow_custom: bool = True,
+    allow_skip: bool = True,
+) -> tuple[ToolCall, AskRequest]:
+    options_data = [
+        {"label": "沿用 JSON", "description": "改动最小", "recommended": recommended_index == 0},
+        {
+            "label": "迁移 SQLite",
+            "description": "支持并发写",
+            "recommended": recommended_index == 1,
+        },
+        {"label": "拆分成目录", "description": "便于共享", "recommended": recommended_index == 2},
+    ]
+    call = ToolCall(
+        id="ask_c1",
+        name=ASK_TOOL_NAME,
+        arguments=json.dumps(
+            {
+                "header": "配置存储",
+                "question": "要把配置存储换成哪种方案？",
+                "options": options_data,
+            },
+            ensure_ascii=False,
+        ),
+    )
+    request = AskRequest(
+        request_id="ask_tui_1",
+        session_id=session_id,
+        call_id=call.id,
+        header="配置存储",
+        question="要把配置存储换成哪种方案？",
+        options=tuple(
+            AskOption(
+                id=f"o{i}",
+                label=str(opt["label"]),
+                description=str(opt["description"]),
+                recommended=bool(opt["recommended"]),
+            )
+            for i, opt in enumerate(options_data, start=1)
+        ),
+        allow_custom=allow_custom,
+        allow_skip=allow_skip,
+    )
+    return call, request
+
+
+def _ask_turn(
+    responses: list[AskResponse],
+    *,
+    recommended_index: int = 1,
+    gate: asyncio.Event | None = None,
+) -> FakeTurn:
+    """假回合：发起一次 ask_user 提问，记录应答并渲染提问工具行。"""
+
+    async def fake_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        attachments: Any = (),
+        responders: Any = None,
+        ask_responders: Any = None,
+        extensions: Any = None,
+        take_interjections: Any = None,
+    ) -> None:
+        del settings, question, registry, attachments, responders, extensions, take_interjections
+        assert ask_responders is not None and len(ask_responders) == 1
+        if gate is not None:
+            await gate.wait()
+        call, request = _sample_ask_request(session.id, recommended_index=recommended_index)
+        renderer.tool_call(call)
+        renderer.status(StatusPhase.AWAITING_USER, ASK_TOOL_NAME)
+        response = await ask_responders[0](request)
+        responses.append(response)
+        renderer.tool_result(call, format_ask_result(request, response))
+        renderer.finish()
+
+    return fake_turn
+
+
+async def test_ask_screen_recommended_default_enter_and_tool_details(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """AskScreen 默认高亮推荐项，按 Enter 提交；提问工具行折叠摘要与展开详情标出已选项。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    responses: list[AskResponse] = []
+    monkeypatch.setattr(tui_app, "_run_agent_turn", _ask_turn(responses, recommended_index=1))
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        prompt = app.query_one("#prompt", PromptInput)
+        prompt.value = "定方案"
+        await pilot.press("enter")
+
+        screen = await _wait_for_ask_screen(app, pilot)
+        assert "要把配置存储换成哪种方案" in _plain(screen.query_one("#ask-question", Static))
+        picker = screen.query_one("#ask-options", OptionList)
+        assert picker.highlighted == 1  # 默认高亮推荐项（第二项）
+        assert "✦ 推荐" in _plain(screen.query_one("#ask-desc", Static))
+
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        await pilot.pause()
+
+        assert responses == [AskResponse(AskOutcome.ANSWERED, option_id="o2")]
+        blocks = list(app.query(ToolResultBlock))
+        assert len(blocks) == 1
+        summary = _plain(blocks[0])
+        assert "❓" in summary and "配置存储" in summary
+        assert "已选择：迁移 SQLite（推荐）" in summary
+
+        # 展开查看详情：包含完整题面、选项、推荐与 ✓ 选中标记
+        blocks[0]._expanded = True  # pyright: ignore[reportPrivateUsage]
+        blocks[0]._refresh_view()  # pyright: ignore[reportPrivateUsage]
+        detail = _plain(blocks[0])
+        assert "要把配置存储换成哪种方案" in detail
+        assert "✓ 2. 迁移 SQLite" in detail
+        assert "✦ 推荐" in detail
+
+
+async def test_ask_screen_number_shortcut_and_custom_empty_enter(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """数字键直接提交；聚焦自定义输入时，空回车保持弹窗、输入含数字的自定义文本正常提交。"""
+    app, _session = _make_app(monkeypatch, tmp_path)
+    responses: list[AskResponse] = []
+    monkeypatch.setattr(tui_app, "_run_agent_turn", _ask_turn(responses, recommended_index=0))
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        # 第一轮：按数字键 3 直接选中第 3 项
+        app.query_one("#prompt", PromptInput).value = "第一问"
+        await pilot.press("enter")
+        await _wait_for_ask_screen(app, pilot)
+        await pilot.press("3")
+        await _wait_idle(app, pilot)
+        assert responses[-1] == AskResponse(AskOutcome.ANSWERED, option_id="o3")
+
+        # 第二轮：按 o 聚焦自定义输入，空回车不误提交选项，输入 "方案2" 后回车提交 CUSTOM
+        app.query_one("#prompt", PromptInput).value = "第二问"
+        await pilot.press("enter")
+        screen = await _wait_for_ask_screen(app, pilot)
+        await pilot.press("o")
+        await pilot.pause()
+        custom = screen.query_one("#ask-custom", Input)
+        assert custom.has_focus
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert app.screen is screen  # 空回车保持弹窗，不穿透提交预设选项
+
+        await pilot.press("1", "2", "3", "enter")
+        await _wait_idle(app, pilot)
+        assert responses[-1] == AskResponse(AskOutcome.CUSTOM, text="123")
+
+
+async def test_ask_screen_escape_skips_and_interrupt_closes_screen(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Esc 返回 SKIPPED；运行中 Ctrl+C 取消回合自动关闭当前 AskScreen（含后台切回弹出路径）。"""
+    app, first = _make_app(monkeypatch, tmp_path)
+    responses: list[AskResponse] = []
+    monkeypatch.setattr(tui_app, "_run_agent_turn", _ask_turn(responses))
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#prompt", PromptInput).value = "可跳过"
+        await pilot.press("enter")
+        await _wait_for_ask_screen(app, pilot)
+        await pilot.press("escape")
+        await _wait_idle(app, pilot)
+        assert responses == [AskResponse(AskOutcome.SKIPPED)]
+
+        # 后台会话发起提问 -> 切回弹窗 -> Ctrl+C 中断回合，弹窗自动关闭且 view.asks 清空
+        gate = asyncio.Event()
+        monkeypatch.setattr(tui_app, "_run_agent_turn", _ask_turn(responses, gate=gate))
+        app.query_one("#prompt", PromptInput).value = "后台中断"
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.new_session()
+        await pilot.pause()
+        gate.set()
+        view = app._views[first.id]  # pyright: ignore[reportPrivateUsage]
+        await _until(pilot, lambda: bool(view.asks))
+        badge = view.badge()
+        assert badge is not None and "待回答" in badge[0]
+
+        await app._activate_session(first, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        await _wait_for_ask_screen(app, pilot)
+        await pilot.press("ctrl+c")
+        await _until(pilot, lambda: not isinstance(app.screen, AskScreen))
+        await _until(pilot, lambda: not view.running and not view.asks)
+
+
+async def test_background_approval_has_priority_over_ask(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """同一会话同时挂起审批与提问时，先弹审批、处理完后再弹提问。"""
+    app, first = _make_app(monkeypatch, tmp_path)
+    outcomes: list[ApprovalOutcome] = []
+    responses: list[AskResponse] = []
+    gate = asyncio.Event()
+
+    async def combo_turn(
+        settings: Settings,
+        question: str,
+        registry: Any,
+        session: Session,
+        renderer: Any,
+        *,
+        attachments: Any = (),
+        responders: Any = None,
+        ask_responders: Any = None,
+        extensions: Any = None,
+        take_interjections: Any = None,
+    ) -> None:
+        del settings, question, registry, attachments, extensions, take_interjections
+        assert responders and ask_responders
+        await gate.wait()
+        apr_req = ApprovalRequest(
+            request_id="apr_prio",
+            session_id=session.id,
+            tool_name="write_file",
+            call_id="c_apr",
+            reason="写文件",
+            display_reason="写文件",
+            requested_mode=SandboxMode.DANGER_FULL_ACCESS,
+        )
+        _, ask_req = _sample_ask_request(session.id)
+        apr_task = asyncio.create_task(responders[0](apr_req))
+        ask_task = asyncio.create_task(ask_responders[0](ask_req))
+        outcomes.append(await apr_task)
+        responses.append(await ask_task)
+        renderer.finish()
+
+    monkeypatch.setattr(tui_app, "_run_agent_turn", combo_turn)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#prompt", PromptInput).value = "并发审批和提问"
+        await pilot.press("enter")
+        await pilot.pause()
+        await app.new_session()
+        await pilot.pause()
+        gate.set()
+        view = app._views[first.id]  # pyright: ignore[reportPrivateUsage]
+        await _until(pilot, lambda: bool(view.approvals) and bool(view.asks))
+        badge = view.badge()
+        assert badge is not None and "待审批" in badge[0]
+
+        await app._activate_session(first, resumed=True)  # pyright: ignore[reportPrivateUsage]
+        await _wait_for_screen(app, pilot)  # 审批先弹
+        await pilot.press("y")
+        await _wait_for_ask_screen(app, pilot)  # 审批关闭后再弹提问
+        await pilot.press("1")
+        await _until(pilot, lambda: not app.any_task_running)
+        assert outcomes == [ApprovalOutcome.ALLOWED_ONCE]
+        assert responses == [AskResponse(AskOutcome.ANSWERED, option_id="o1")]

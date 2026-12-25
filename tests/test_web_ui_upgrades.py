@@ -1397,3 +1397,135 @@ console.log("welcome-unit-ok");
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "welcome-unit-ok" in proc.stdout
+
+
+def test_web_ask_user_frontend_wiring_and_payload_unit() -> None:
+    """Web 交互式提问弹窗、事件接线、样式与纯函数载荷校验（设计 0019）。"""
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    static_dir = repo_root / "src" / "xsgent" / "web" / "static"
+    dialogs_src = (static_dir / "js" / "dialogs.js").read_text(encoding="utf-8")
+    app_src = (static_dir / "js" / "app.js").read_text(encoding="utf-8")
+    chat_src = (static_dir / "js" / "chat.js").read_text(encoding="utf-8")
+    inspector_src = (static_dir / "js" / "inspector.js").read_text(encoding="utf-8")
+    panels_src = (static_dir / "js" / "panels.js").read_text(encoding="utf-8")
+    css_src = (static_dir / "app.css").read_text(encoding="utf-8")
+
+    # 关键接线与样式断言
+    for symbol in (
+        "export function setAsks",
+        "export function dropAsks",
+        "export function addAsk",
+        "export function removeAsk",
+        "export function defaultAskOptionId",
+        "export function buildAskPayload",
+        'api.call("ask.respond"',
+        "ask-rec-badge",
+        "pumpDialogs",
+    ):
+        assert symbol in dialogs_src, f"dialogs.js 缺少 {symbol}"
+    for snippet in (
+        "snapshot.asks != null",
+        "dropAsks(",
+        "ask: ({ session, ask }) => addAsk(session, ask)",
+        '"ask.done": ({ id }) => removeAsk(id)',
+        'dialog?.classList.contains("ask")',
+    ):
+        assert snippet in app_src, f"app.js 缺少 {snippet}"
+    assert 'awaiting_user: "❓"' in chat_src
+    assert 'awaiting_user: "awaiting_user"' in chat_src
+    assert "function askToolDetails" in chat_src
+    assert "asks: null" in chat_src
+    assert 'awaiting_user: "待回答"' in inspector_src
+    assert 'row.badge?.kind === "question"' in panels_src
+    for selector in (
+        "dialog.ask",
+        ".ask-option.is-selected",
+        ".ask-rec-badge",
+        ".ask-tool-details",
+        ".session-dot.question",
+        ".ov-task-pill.question",
+    ):
+        assert selector in css_src, f"app.css 缺少 {selector}"
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node 不可用，跳过前端纯函数单测")
+
+    script = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+globalThis.window = globalThis;
+globalThis.location = {
+  origin: "http://127.0.0.1:8000",
+  href: "http://127.0.0.1:8000/",
+  protocol: "http:",
+  host: "127.0.0.1:8000",
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.document = {
+  createElement: (tag) => ({
+    tagName: tag.toUpperCase(), className: "", style: {}, dataset: {},
+    setAttribute() {}, getAttribute: () => null, append() {}, replaceChildren() {},
+    addEventListener() {}, querySelectorAll: () => [], querySelector: () => null,
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  }),
+  createElementNS: () => ({ setAttribute() {}, append() {} }),
+  createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+  createDocumentFragment: () => ({ append() {} }),
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const dialogs = await import(pathToFileURL("./src/xsgent/web/static/js/dialogs.js").href);
+const ask = {
+  id: "ask_42",
+  header: "配置",
+  question: "选哪种？",
+  options: [
+    { id: "o1", label: "A", recommended: false },
+    { id: "o2", label: "B", recommended: true },
+    { id: "o3", label: "C", recommended: false },
+  ],
+  allowCustom: true,
+  allowSkip: true,
+};
+assert.equal(dialogs.defaultAskOptionId(ask), "o2");
+const noRec = { ...ask, options: ask.options.map((o) => ({ ...o, recommended: false })) };
+assert.equal(dialogs.defaultAskOptionId(noRec), "o1");
+assert.deepEqual(
+  dialogs.buildAskPayload("s1", ask, { mode: "option", optionId: "o2" }),
+  { session: "s1", ask: "ask_42", outcome: "answer", option: "o2" },
+);
+assert.equal(dialogs.buildAskPayload("s1", ask, { mode: "option", optionId: "o9" }), null);
+assert.deepEqual(
+  dialogs.buildAskPayload("s1", ask, { mode: "custom", customText: "  自定义答案  " }),
+  { session: "s1", ask: "ask_42", outcome: "custom", text: "自定义答案" },
+);
+assert.equal(dialogs.buildAskPayload("s1", ask, { mode: "custom", customText: "   " }), null);
+const noCustom = { ...ask, allowCustom: false };
+assert.equal(dialogs.buildAskPayload("s1", noCustom, { mode: "custom", customText: "x" }), null);
+assert.deepEqual(
+  dialogs.buildAskPayload("s1", ask, { mode: "skip" }),
+  { session: "s1", ask: "ask_42", outcome: "skip" },
+);
+assert.equal(
+  dialogs.buildAskPayload("s1", { ...ask, allowSkip: false }, { mode: "skip" }),
+  null,
+);
+console.log("ask-dialog-unit-ok");
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ask-dialog-unit-ok" in proc.stdout

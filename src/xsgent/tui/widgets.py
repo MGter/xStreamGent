@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -23,6 +24,11 @@ from textual.widget import Widget
 from textual.widgets import Markdown, OptionList, Static, TextArea
 
 from xsgent import __version__
+from xsgent.agent.ask_tool import (
+    ASK_TOOL_NAME,
+    parse_ask_selected_label,
+    summarize_ask_result,
+)
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.agent.stats import build_metrics_snapshot
 from xsgent.app import commands
@@ -650,6 +656,8 @@ class ToolResultBlock(Static):
         """是否有被折叠的详情可以展开。"""
         if self._result is None:
             return False
+        if self._call is not None and self._call.name == ASK_TOOL_NAME:
+            return True  # 提问行展开后能看完整题面、选项与回答
         if self._change is not None:
             return True
         return len(self._result.splitlines()) > 1
@@ -704,6 +712,8 @@ class ToolResultBlock(Static):
         return max(0, len(self._result.splitlines()) - 1)
 
     def _summary(self) -> Text:
+        if self._call is not None and self._call.name == ASK_TOOL_NAME:
+            return self._ask_summary()
         colors = {"running": "#d29922", "error": "#f85149", "success": "#3fb950"}
         color = colors.get(self._status, "#6cb6ff")
         line = Text(no_wrap=True, overflow="ellipsis")
@@ -741,6 +751,8 @@ class ToolResultBlock(Static):
         self._refresh_view()
 
     def _details(self, result: str) -> RenderableType:
+        if self._call is not None and self._call.name == ASK_TOOL_NAME:
+            return self._ask_details(result)
         if self._change is not None:
             return change_text(self._change, full=self._full, expand_key=self._expand_key())
         is_error = result.startswith("错误：")
@@ -777,6 +789,95 @@ class ToolResultBlock(Static):
         for continuation in lines[1:]:
             body.append("\n│ ", style=rail_style)
             body.append(continuation, style=text_style)
+        return body
+
+    def _ask_args(self) -> dict[str, Any]:
+        """解析 ask_user 调用参数；失败时返回空字典。"""
+        if self._call is None:
+            return {}
+        try:
+            parsed = json.loads(self._call.arguments or "{}")
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    @staticmethod
+    def _ask_answer_summary(result: str | None) -> str:
+        """把 ask_user 的工具结果压成短回答摘要。"""
+        return summarize_ask_result(result)
+
+    def _ask_summary(self) -> Text:
+        """提问行：❓ 题目标题 → 回答摘要，展开后看完整选项与回答。"""
+        args = self._ask_args()
+        header = str(args.get("header") or "").strip()
+        question = str(args.get("question") or "").strip()
+        title = header or question or "提问"
+        colors = {"running": "#d29922", "error": "#f85149", "success": "#3fb950"}
+        color = colors.get(self._status, "#6cb6ff")
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append("◐ " if self._status == "running" else "❓ ", style=color)
+        line.append("提问", style="bold")
+        line.append(f" · {title}")
+        if self._result is not None:
+            answer = self._ask_answer_summary(self._result)
+            if answer:
+                style = color if self._status == "error" else "dim"
+                line.append(f" → {answer}", style=style)
+        elif self._status == "running":
+            line.append(" · 等待回答", style="dim")
+        if self._elapsed is not None and self._elapsed >= 0.05:
+            line.append(f"  {format_elapsed(self._elapsed, precise=True)}", style="dim")
+        if self._result is not None:
+            line.append("  [点击收起]" if self._expanded else "  [点击展开]", style="dim")
+        return line
+
+    def _ask_details(self, result: str) -> RenderableType:
+        """提问行展开态：完整题面、选项（标注推荐与最终选中项，未选项 dim）与最终回答。"""
+        args = self._ask_args()
+        body = Text()
+        header = str(args.get("header") or "").strip()
+        question = str(args.get("question") or "").strip()
+        if header:
+            body.append(f"❓ {header}\n", style="bold #6cb6ff")
+        body.append(question or "（无题面）", style="bold")
+        options = args.get("options")
+        selected_label = parse_ask_selected_label(result)
+        has_selected = bool(
+            selected_label
+            and isinstance(options, list)
+            and any(
+                isinstance(opt, dict) and str(opt.get("label") or "").strip() == selected_label
+                for opt in options
+            )
+        )
+        if isinstance(options, list) and options:
+            body.append("\n选项：", style="dim")
+            for index, option in enumerate(options, start=1):
+                if not isinstance(option, dict):
+                    continue
+                label = str(option.get("label") or "").strip()
+                recommended = option.get("recommended") is True
+                description = str(option.get("description") or "").strip()
+                chosen = has_selected and label == selected_label
+                if chosen:
+                    body.append(f"\n  ✓ {index}. {label}", style="bold #3fb950")
+                elif has_selected:
+                    body.append(f"\n    {index}. {label}", style="dim")
+                else:
+                    body.append(f"\n  {index}. {label}", style="bold" if recommended else "")
+                if recommended:
+                    body.append(
+                        "  ✦ 推荐",
+                        style="dim" if (has_selected and not chosen) else "bold #d29922",
+                    )
+                if description:
+                    body.append(f" — {description}", style="dim")
+        body.append("\n回答：", style="dim")
+        lines = result.splitlines() or ["（空）"]
+        error = result.startswith("错误：")
+        body.append(lines[0], style="#f85149" if error else "")
+        for extra in lines[1:]:
+            body.append(f"\n  {extra}", style="dim")
         return body
 
 
@@ -1372,7 +1473,10 @@ class ActivityBar(Static):
         line = Text(no_wrap=True, overflow="ellipsis")
         glyph = status_glyph(snapshot, frame, unicode=unicode, animate=animate)
         label = status_label(snapshot)
-        if snapshot.paused or snapshot.phase is StatusPhase.AWAITING_APPROVAL:
+        if snapshot.paused or snapshot.phase in (
+            StatusPhase.AWAITING_APPROVAL,
+            StatusPhase.AWAITING_USER,
+        ):
             line.append(f"{glyph} ", style="bold #d29922")
             line.append(label, style="bold #d29922")
             line.append(

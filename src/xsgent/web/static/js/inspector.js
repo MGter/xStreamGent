@@ -59,6 +59,7 @@ const TASK_PHASE_LABELS = {
   compacting: "压缩中",
   waiting: "等待中",
   awaiting_approval: "待审批",
+  awaiting_user: "待回答",
   done: "已完成",
   error: "出错",
   idle: "空闲",
@@ -84,6 +85,7 @@ export function resolveChildPhaseLabel(node) {
 function taskStatusGlyph(stateKind) {
   if (stateKind === "running") return h("span.sa-pulse.running", { ariaHidden: "true" });
   if (stateKind === "approval") return h("span.ov-task-mark.approval", { ariaHidden: "true" }, "⏸");
+  if (stateKind === "question") return h("span.ov-task-mark.question", { ariaHidden: "true" }, "❓");
   if (stateKind === "done" || stateKind === "completed") return h("span.sa-status-mark.completed", { ariaHidden: "true" }, "✓");
   if (stateKind === "failed" || stateKind === "timeout") return h("span.sa-status-mark.error", { ariaHidden: "true" }, "✕");
   if (stateKind === "cancelled") return h("span.sa-status-mark.cancelled", { ariaHidden: "true" }, "–");
@@ -112,6 +114,8 @@ function taskPhaseGlyph(phaseKind) {
       return h("span.sa-wait-glyph", { ariaHidden: "true" }, "◷");
     case "awaiting_approval":
       return h("span.sa-wait-glyph", { ariaHidden: "true" }, "⏸");
+    case "awaiting_user":
+      return h("span.sa-wait-glyph", { ariaHidden: "true" }, "❓");
     case "done":
       return h("span.sa-done-glyph", { ariaHidden: "true" }, "✓");
     case "error":
@@ -560,7 +564,7 @@ export class Inspector {
             live: {
               state: k,
               unread: k === "done" || k === "failed",
-              phaseKind: k === "approval" ? "awaiting_approval" : k === "running" ? "thinking" : k === "failed" ? "error" : k === "done" ? "done" : "idle",
+              phaseKind: k === "approval" ? "awaiting_approval" : k === "question" ? "awaiting_user" : k === "running" ? "thinking" : k === "failed" ? "error" : k === "done" ? "done" : "idle",
               label: row.badge.text,
               detail: k === "done" || k === "failed" ? "待查看结果" : "",
               fromBadge: true,
@@ -586,6 +590,7 @@ export class Inspector {
 
       const activePriority = (st, unread, hasKids) => {
         if (st === "approval") return 0;
+        if (st === "question") return 0.5;
         if (st === "running") return 1;
         if (hasKids) return 1.5;
         if (unread && st === "failed") return 2;
@@ -612,7 +617,7 @@ export class Inspector {
         const entry = resolveLive(row);
         const live = entry.live;
         const isCurrent = row.id === currentId;
-        const isRunning = live.state === "running" || live.state === "approval";
+        const isRunning = live.state === "running" || live.state === "approval" || live.state === "question";
         const isUnread = Boolean(live.unread) && !isCurrent;
 
         // 合并后端 live.subagents 与当前会话实时 getSubagents()（按 id 去重，过滤已结束的残影）
@@ -700,6 +705,7 @@ export class Inspector {
 
       const statePillCls = (st) => (
         st === "approval" ? "approval"
+          : st === "question" ? "question"
           : st === "running" ? "running"
           : st === "failed" ? "error"
           : st === "done" ? "done"
@@ -1143,7 +1149,7 @@ export class Inspector {
       this.taskLive.set(id, { live, syncedAt: now });
     }
     for (const [id, entry] of [...this.taskLive.entries()]) {
-      if (!incoming[id] && entry.live && (entry.live.state === "running" || entry.live.state === "approval" || entry.live.unread)) {
+      if (!incoming[id] && entry.live && (entry.live.state === "running" || entry.live.state === "approval" || entry.live.state === "question" || entry.live.unread)) {
         this.taskLive.delete(id);
       }
     }

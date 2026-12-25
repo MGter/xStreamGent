@@ -35,6 +35,7 @@ from textual.widgets.option_list import Option
 
 from xsgent import model_catalog, persona
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.ask import MAX_CUSTOM_CHARS, AskOutcome, AskRequest, AskResponse
 from xsgent.agent.session import Session, SessionError
 from xsgent.app import providers as provider_service
 from xsgent.app.settings import SettingsSaveRequest, save_all_settings
@@ -258,6 +259,210 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
 
     def action_reject(self) -> None:
         self.dismiss(ApprovalOutcome.REJECTED)
+
+
+class AskScreen(ModalScreen[AskResponse]):
+    """交互式提问弹窗：题面 + 3–4 个选项（推荐项带 ✦ 推荐 并默认高亮）+ 自定义回答 + 跳过。
+
+    键盘：1–4 直接选择并提交；↑/↓ 移动、Enter 选中当前高亮；o 聚焦自定义输入；Esc 跳过。
+    默认高亮推荐项（没有则第一项），不会自动提交。
+    """
+
+    DEFAULT_CSS = """
+    AskScreen {
+        align: center middle;
+        background: rgba(0, 0, 0, 0.58);
+    }
+    AskScreen > #ask-card {
+        width: 88;
+        max-width: 94%;
+        height: auto;
+        max-height: 88%;
+        background: $surface;
+        border: round $primary;
+        padding: 1 2;
+    }
+    AskScreen #ask-scroll {
+        height: auto;
+        max-height: 24;
+    }
+    AskScreen #ask-question {
+        height: auto;
+        margin-bottom: 1;
+    }
+    AskScreen #ask-options {
+        height: auto;
+        max-height: 12;
+        background: $surface;
+    }
+    AskScreen #ask-desc {
+        height: auto;
+        min-height: 1;
+        margin-top: 1;
+    }
+    AskScreen #ask-custom {
+        margin-top: 1;
+    }
+    AskScreen #ask-actions {
+        height: auto;
+        align: right middle;
+        margin-top: 1;
+        padding-top: 1;
+        border-top: solid $panel;
+    }
+    AskScreen #ask-keys {
+        width: 1fr;
+        content-align: left middle;
+    }
+    AskScreen Button {
+        min-width: 12;
+        height: 1 !important;
+        min-height: 1 !important;
+        border: none !important;
+        padding: 0 2;
+        margin-left: 1;
+    }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "skip", "跳过"),
+        Binding("o", "focus_custom", "其他回答", show=False),
+    ]
+
+    def __init__(self, request: AskRequest) -> None:
+        super().__init__()
+        self.request = request
+
+    def compose(self) -> ComposeResult:
+        card = Vertical(id="ask-card")
+        card.border_title = (
+            f" ❓ {self.request.header} " if self.request.header else " ❓ 需要你的选择 "
+        )
+        options = [
+            Option(
+                f"{index}. {option.label}" + ("  ✦ 推荐" if option.recommended else ""),
+                id=option.id,
+            )
+            for index, option in enumerate(self.request.options, start=1)
+        ]
+        key_parts = ["1–4 直接选择", "↑↓ + Enter"]
+        if self.request.allow_custom:
+            key_parts.append("o 其他回答")
+        if self.request.allow_skip:
+            key_parts.append("Esc 跳过")
+        keys = " · ".join(key_parts)
+        with card:
+            with VerticalScroll(id="ask-scroll"):
+                yield Static(Text(self.request.question), id="ask-question")
+                yield OptionList(*options, id="ask-options")
+                yield Static("", id="ask-desc")
+                if self.request.allow_custom:
+                    yield Input(placeholder="其他回答（输入后 Enter 提交）", id="ask-custom")
+            with Horizontal(id="ask-actions"):
+                yield Static(Text(keys, style="dim"), id="ask-keys")
+                if self.request.allow_skip:
+                    yield Button("跳过 (Esc)", id="skip")
+                yield Button("提交 (Enter)", id="submit", variant="primary")
+
+    def on_mount(self) -> None:
+        picker = self.query_one("#ask-options", OptionList)
+        default = next(
+            (index for index, option in enumerate(self.request.options) if option.recommended),
+            0,
+        )
+        picker.highlighted = default
+        picker.focus()
+        self._update_desc(default)
+
+    def _update_desc(self, index: int | None) -> None:
+        """在列表下方展示当前高亮选项的序号、推荐标记与说明。"""
+        desc = self.query_one("#ask-desc", Static)
+        options = self.request.options
+        if index is None or not (0 <= index < len(options)):
+            desc.update("")
+            return
+        option = options[index]
+        parts = [f"{index + 1}/{len(options)} · {option.label}"]
+        if option.recommended:
+            parts.append("✦ 推荐")
+        if option.description:
+            parts.append(option.description)
+        desc.update(Text(" · ".join(parts), style="dim"))
+
+    def on_option_list_option_highlighted(
+        self, event: OptionList.OptionHighlighted
+    ) -> None:
+        if event.option_id:
+            ids = [option.id for option in self.request.options]
+            if event.option_id in ids:
+                self._update_desc(ids.index(event.option_id))
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_id:
+            self.dismiss(AskResponse(AskOutcome.ANSWERED, option_id=event.option_id))
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "ask-custom":
+            event.stop()
+            text = event.input.value.strip()
+            # 设计 0019 §3.1：自定义输入框空文本按 Enter 不提交并保持弹窗
+            if not text or not self.request.allow_custom:
+                return
+            self.dismiss(AskResponse(AskOutcome.CUSTOM, text=text[:MAX_CUSTOM_CHARS]))
+
+    def _custom_input(self) -> Input | None:
+        if not self.request.allow_custom:
+            return None
+        try:
+            return self.query_one("#ask-custom", Input)
+        except Exception:
+            return None
+
+    def on_key(self, event: events.Key) -> None:
+        """数字键 1–4 直接提交对应选项（在自定义输入框里输入时不拦截）。"""
+        custom = self._custom_input()
+        if custom is not None and self.focused is custom:
+            return
+        if event.key in ("1", "2", "3", "4"):
+            index = int(event.key) - 1
+            if index < len(self.request.options):
+                event.stop()
+                event.prevent_default()
+                self.dismiss(
+                    AskResponse(AskOutcome.ANSWERED, option_id=self.request.options[index].id)
+                )
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "skip":
+            self.action_skip()
+        elif event.button.id == "submit":
+            self._submit()
+
+    def _submit(self) -> None:
+        """有自定义文本时按自定义回答提交；否则提交当前高亮选项。"""
+        custom = self._custom_input()
+        if custom is not None:
+            text = custom.value.strip()
+            if text:
+                self.dismiss(
+                    AskResponse(AskOutcome.CUSTOM, text=text[:MAX_CUSTOM_CHARS])
+                )
+                return
+        picker = self.query_one("#ask-options", OptionList)
+        index = picker.highlighted
+        if index is not None and 0 <= index < len(self.request.options):
+            self.dismiss(
+                AskResponse(AskOutcome.ANSWERED, option_id=self.request.options[index].id)
+            )
+
+    def action_focus_custom(self) -> None:
+        custom = self._custom_input()
+        if custom is not None:
+            custom.focus()
+
+    def action_skip(self) -> None:
+        if self.request.allow_skip:
+            self.dismiss(AskResponse(AskOutcome.SKIPPED))
 
 
 class RenameScreen(ModalScreen[bool]):

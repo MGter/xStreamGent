@@ -25,6 +25,7 @@ from pydantic import SecretStr
 from xsgent import __version__, model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
+from xsgent.agent.ask import AskOutcome, AskRequest, AskResponse, normalize_response
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.sandbox_linux import SandboxProvider
@@ -166,6 +167,7 @@ _LIVE_PHASE_LABELS: dict[str, str] = {
     "compacting": "压缩中",
     "waiting": "等待中",
     "awaiting_approval": "待审批",
+    "awaiting_user": "等待回答",
     "done": "已完成",
     "error": "出错",
     "idle": "空闲",
@@ -209,6 +211,15 @@ class PendingApproval:
     request: ApprovalRequest
     payload: dict[str, Any]
     future: asyncio.Future[ApprovalOutcome]
+
+
+@dataclass(eq=False)
+class PendingAsk:
+    """挂起的一次交互式提问：等浏览器通过 ask.respond 作答，结果交回 Agent。"""
+
+    request: AskRequest
+    payload: dict[str, Any]
+    future: asyncio.Future[AskResponse]
 
 
 @dataclass(frozen=True)
@@ -270,6 +281,7 @@ class View:
     interjections: deque[str] = field(default_factory=deque)
     permission_note: str = ""  # 回合中途切换了权限，下一次模型请求前告诉模型
     approvals: list[PendingApproval] = field(default_factory=list)
+    asks: list[PendingAsk] = field(default_factory=list)
     state: str = "idle"  # idle / running / done / failed / cancelled
     unread: bool = False
     asked: bool = False
@@ -298,7 +310,7 @@ class View:
 
     @property
     def busy(self) -> bool:
-        return self.running or bool(self.approvals or self.queue or self.staged)
+        return self.running or bool(self.approvals or self.asks or self.queue or self.staged)
 
     def file_size(self) -> int:
         try:
@@ -309,6 +321,8 @@ class View:
     def badge(self) -> dict[str, str] | None:
         if self.approvals:
             return {"kind": "approval", "text": "待审批"}
+        if self.asks:
+            return {"kind": "question", "text": "待回答"}
         if self.running:
             parts = ["运行中"]
             if self.staged:
@@ -377,6 +391,21 @@ class View:
                 "phaseKind": "awaiting_approval",
                 "label": "待审批",
                 "detail": tool_name or "等待确认",
+                "elapsed": round(float(self.renderer.status_payload().get("turn") or 0.0), 1),
+                "staged": len(self.staged),
+                "queued": len(self.queue),
+                "runningSubagents": running_subagents,
+                "subagents": subagents,
+            }
+        if self.asks:
+            head = self.asks[0].payload
+            detail = str(head.get("header") or head.get("question") or "").strip()
+            return {
+                "state": "question",
+                "unread": False,
+                "phaseKind": "awaiting_user",
+                "label": "待回答",
+                "detail": detail[:60] or "等待选择",
                 "elapsed": round(float(self.renderer.status_payload().get("turn") or 0.0), 1),
                 "staged": len(self.staged),
                 "queued": len(self.queue),
@@ -494,6 +523,8 @@ def _infer_subagent_phase_kind(
         return StatusActivity.RESPONDING.value
     if phase_enum is StatusPhase.AWAITING_APPROVAL:
         return StatusActivity.AWAITING_APPROVAL.value
+    if phase_enum is StatusPhase.AWAITING_USER:
+        return StatusActivity.AWAITING_USER.value
     if phase_enum is StatusPhase.EVALUATING:
         return StatusActivity.VERIFYING.value
     if phase_enum is StatusPhase.TOOL_RUNNING:
@@ -626,6 +657,7 @@ class Hub:
             or not session.messages
             or view.busy
             or view.approvals
+            or view.asks
         ):
             return
         try:
@@ -1222,6 +1254,7 @@ class Hub:
             "items": self._items_payload(view),
             "status": view.renderer.status_payload(),
             "approvals": [pending.payload for pending in view.approvals],
+            "asks": [pending.payload for pending in view.asks],
             "subagents": self._subagent_rows(view),
             "metrics": self._metrics_payload(view),
         }
@@ -1235,6 +1268,7 @@ class Hub:
             "meta": self._meta(view),
             "status": view.renderer.status_payload(),
             "approvals": [pending.payload for pending in view.approvals],
+            "asks": [pending.payload for pending in view.asks],
             "subagents": self._subagent_rows(view),
         }
 
@@ -1532,6 +1566,7 @@ class Hub:
                         "meta": disk_snap["meta"],
                         "status": disk_snap["status"],
                         "approvals": disk_snap.get("approvals", []),
+                        "asks": disk_snap.get("asks", []),
                         "subagents": disk_snap.get("subagents", []),
                     }
                 return disk_snap
@@ -1565,6 +1600,7 @@ class Hub:
                         "meta": disk_snap["meta"],
                         "status": disk_snap["status"],
                         "approvals": disk_snap.get("approvals", []),
+                        "asks": disk_snap.get("asks", []),
                         "subagents": disk_snap.get("subagents", []),
                     }
                 return disk_snap
@@ -2286,6 +2322,7 @@ class Hub:
                 renderer,
                 attachments=attachments,
                 responders=[partial(self._respond, view)],
+                ask_responders=[partial(self._respond_ask, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
                 on_schedules_changed=self._on_schedules_changed,
@@ -2535,6 +2572,68 @@ class Hub:
             else ApprovalOutcome.REJECTED,
         }.get(_text(args, "outcome"), ApprovalOutcome.REJECTED)
         pending.future.set_result(outcome)
+
+    # ---- 交互式提问 ----------------------------------------------------------------
+
+    async def _respond_ask(self, view: View, request: AskRequest) -> AskResponse:
+        """提问应答者：推给正在看该会话的浏览器；没人看时一直挂起，等打开会话再处理。"""
+        payload = {
+            "id": request.request_id,
+            "header": request.header,
+            "question": request.question,
+            "options": [
+                {
+                    "id": option.id,
+                    "label": option.label,
+                    "description": option.description,
+                    "recommended": option.recommended,
+                }
+                for option in request.options
+            ],
+            "allowCustom": request.allow_custom,
+            "allowSkip": request.allow_skip,
+            "agent": request.agent if request.agent != "main" else "",
+        }
+        pending = PendingAsk(request, payload, asyncio.get_running_loop().create_future())
+        view.asks.append(pending)
+        _log.info("提问请求 session=%s 标题=%s", view.session.id, request.header or "-")
+        self._publish(view, {"type": "ask", "ask": payload})
+        if not self._viewed(view):
+            title = view.session.title or view.session.id[-8:]
+            summary = (request.header or request.question or "等待选择")[:60]
+            self._toast(f"会话「{title}」等待回答：{summary}", "warning")
+        self._changed()
+        try:
+            response = await pending.future
+            _log.info("提问结果 session=%s %s", view.session.id, response.outcome.value)
+            return response
+        finally:  # 回合被中断时同样撤下弹窗
+            if pending in view.asks:
+                view.asks.remove(pending)
+            self._publish(view, {"type": "ask.done", "id": request.request_id})
+            self._changed()
+
+    async def op_ask__respond(self, client: Client, args: dict[str, Any]) -> None:
+        """回答一次挂起的提问：answer 选项 / custom 自定义文本 / skip 跳过。"""
+        del client
+        view = await self._ensure_view(args)
+        wanted = _text(args, "ask")
+        pending = next((p for p in view.asks if p.request.request_id == wanted), None)
+        if pending is None or pending.future.done():
+            raise HubError("这条提问已经处理过了")
+        choice = _text(args, "outcome")
+        if choice == "answer":
+            response = AskResponse(AskOutcome.ANSWERED, option_id=_text(args, "option"))
+        elif choice == "custom":
+            response = AskResponse(AskOutcome.CUSTOM, text=_text(args, "text"))
+        elif choice == "skip":
+            response = AskResponse(AskOutcome.SKIPPED)
+        else:
+            raise HubError("不支持的提问回答类型")
+        normalized = normalize_response(pending.request, response)
+        if normalized is None:
+            raise HubError("回答内容不符合这道题的要求")
+        pending.future.set_result(normalized)
 
     # ---- 子代理 --------------------------------------------------------------------
 
@@ -2833,6 +2932,7 @@ class Hub:
                 if (
                     view.running
                     or view.approvals
+                    or view.asks
                     or view.unread
                     or view.staged
                     or has_running_subagent

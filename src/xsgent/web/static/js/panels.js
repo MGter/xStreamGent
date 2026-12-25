@@ -653,7 +653,7 @@ function sessionRow(row, { pinnedSection = false, pinnedIds = new Set(), draggab
       h("span.main-text", {},
         h("span.title", {}, title),
         (pinnedSection || sessionView.sort === "time") ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, projectLabel) : null),
-      h("span.dim.when", {}, row.badge?.kind === "approval" ? "审批" : relativeTime(row.updated))),
+      h("span.dim.when", {}, row.badge?.kind === "approval" ? "审批" : row.badge?.kind === "question" ? "待答" : relativeTime(row.updated))),
     h("span.session-actions", {}, ...actions));
 }
 

@@ -7,7 +7,7 @@ import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
-import { addApproval, dropApprovals, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
+import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, settingsDialog, showProgress } from "./dialogs.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
@@ -59,10 +59,12 @@ const chatHooks = {
     layout.refreshHead(chat.pane.id);
     if (snapshot) {
       if (snapshot.approvals != null) setApprovals(chat.session, snapshot.approvals);
+      if (snapshot.asks != null) setAsks(chat.session, snapshot.asks);
       if (snapshot.subagents != null) subagents.set(chat.session, snapshot.subagents);
       if (snapshot.metrics != null) metricsMap.set(chat.session, snapshot.metrics);
       if (previous && previous !== chat.session && !chats().some((other) => other.session === previous)) {
         dropApprovals(previous);
+        dropAsks(previous);
         subagents.delete(previous);
         metricsMap.delete(previous);
       }
@@ -102,6 +104,7 @@ const chatHooks = {
   closed(chat) {
     if (!chats().some((other) => other.session === chat.session)) {
       dropApprovals(chat.session);
+      dropAsks(chat.session);
       subagents.delete(chat.session);
       metricsMap.delete(chat.session);
     }
@@ -640,7 +643,7 @@ addEventListener("keydown", (event) => {
   if (!state.hello || event.isComposing || event.defaultPrevented || event.repeat || hintsOpen()) return;
   if (event.ctrlKey || event.altKey || event.metaKey) return;
   const { target } = event, dialog = document.querySelector("dialog[open]");
-  if (target.dataset?.recording || target.closest?.(".term .screen, .menu") || dialog?.classList.contains("approval")) return;
+  if (target.dataset?.recording || target.closest?.(".term .screen, .menu") || dialog?.classList.contains("approval") || dialog?.classList.contains("ask")) return;
   if (isEditable(target)) {
     if (event.key !== "Escape" || dialog || (target.type === "search" && target.value)) return;
     return target.blur();
@@ -797,6 +800,8 @@ const global = {
   keys: ({ keys }) => { state.keys = keys; syncNewSessionKeyHint(); drawTopbar(); },
   approval: ({ session, approval }) => addApproval(session, approval),
   "approval.done": ({ id }) => removeApproval(id),
+  ask: ({ session, ask }) => addAsk(session, ask),
+  "ask.done": ({ id }) => removeAsk(id),
   subagents: ({ session, rows }) => {
     subagents.set(session, rows);
     if (session === state.meta?.id) {

@@ -10,6 +10,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from xsgent.agent.ask_tool import (
+    ASK_TOOL_NAME,
+    parse_ask_selected_label,
+    summarize_ask_result,
+)
 from xsgent.agent.session import Session, UsageSample, is_checkpoint_message
 from xsgent.app.downloads import file_argument
 from xsgent.app.view.display import clean_user_replay_text, read_file_lexer, usage_line
@@ -54,6 +59,36 @@ def _step_usage_text(usage: TokenUsage, elapsed: float) -> str:
     return text
 
 
+def _parse_ask_call(call: ToolCall | None) -> dict[str, Any] | None:
+    """解析 ask_user 工具调用参数，供对话行折叠与展开展示（不直接暴露原始 JSON）。"""
+    if call is None or call.name != ASK_TOOL_NAME:
+        return None
+    try:
+        parsed = json.loads(call.arguments or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return {"header": "", "question": "", "options": []}
+    if not isinstance(parsed, dict):
+        return {"header": "", "question": "", "options": []}
+    raw_options = parsed.get("options")
+    options: list[dict[str, Any]] = []
+    if isinstance(raw_options, list):
+        for item in raw_options:
+            if not isinstance(item, dict):
+                continue
+            options.append(
+                {
+                    "label": str(item.get("label") or "").strip(),
+                    "description": str(item.get("description") or "").strip(),
+                    "recommended": item.get("recommended") is True,
+                }
+            )
+    return {
+        "header": str(parsed.get("header") or "").strip(),
+        "question": str(parsed.get("question") or "").strip(),
+        "options": options,
+    }
+
+
 @dataclass(eq=False)
 class Item:
     """对话区的一条；``data`` 直接发给浏览器，其余字段只在服务端用。"""
@@ -71,12 +106,14 @@ class Item:
 
     def finish(self, result: str, *, elapsed: float | None = None) -> None:
         self.result = result
+        is_ask = self.call is not None and self.call.name == ASK_TOOL_NAME
         first = result[:200].strip().splitlines()
+        summary = summarize_ask_result(result) if is_ask else (first[0] if first else "（空输出）")
         self.data.update(
             status="error" if result.startswith("错误：") else "success",
-            summary=first[0] if first else "（空输出）",
+            summary=summary,
             elapsed=format_elapsed(elapsed, precise=True) if elapsed and elapsed >= 0.05 else "",
-            hiddenLines=max(0, len(result.splitlines()) - 1),
+            hiddenLines=0 if is_ask else max(0, len(result.splitlines()) - 1),
         )
         if elapsed is not None and elapsed > 0:
             self.data["elapsedSec"] = round(elapsed, 3)
@@ -98,6 +135,18 @@ class Item:
     def details(self) -> dict[str, Any]:
         """展开工具行时才取的完整内容：参数、结果以及怎么显示它。"""
         result = self.result or ""
+        ask_meta = _parse_ask_call(self.call)
+        if ask_meta is not None:
+            return {
+                "format": "ask",
+                "header": ask_meta["header"],
+                "question": ask_meta["question"],
+                "options": ask_meta["options"],
+                "selectedLabel": parse_ask_selected_label(result) or "",
+                "summary": summarize_ask_result(result),
+                "text": result,
+                "isError": result.startswith("错误："),
+            }
         view: dict[str, Any] = {"format": "text", "text": result}
         if not result.startswith("错误："):
             if looks_like_diff(result):
@@ -122,10 +171,18 @@ def tool_item(item_id: str, call: ToolCall | None, *, status: str) -> Item:
     name = call.name if call is not None else "工具结果"
     data: dict[str, Any] = {"name": name, "args": "", "status": status}
     if call is not None:
-        data["args"] = call_brief(call)
-        file = file_argument(call.name, call.arguments)
-        if file is not None:
-            data["file"] = file
+        ask_meta = _parse_ask_call(call)
+        if ask_meta is not None:
+            data["args"] = ask_meta["header"] or ask_meta["question"] or "等待选择"
+            data["ask"] = {
+                "header": ask_meta["header"],
+                "question": ask_meta["question"],
+            }
+        else:
+            data["args"] = call_brief(call)
+            file = file_argument(call.name, call.arguments)
+            if file is not None:
+                data["file"] = file
     return Item(item_id, "tool", data, call=call)
 
 
@@ -381,7 +438,8 @@ class WebRenderer:
         return {
             "active": snapshot.active,
             "label": status_label(snapshot) if snapshot.active else "",
-            "waiting": snapshot.paused or snapshot.phase is StatusPhase.AWAITING_APPROVAL,
+            "waiting": snapshot.paused
+            or snapshot.phase in (StatusPhase.AWAITING_APPROVAL, StatusPhase.AWAITING_USER),
             "turn": snapshot.turn_elapsed,
             "phase": snapshot.phase_elapsed,
             "kind": activity.value if snapshot.active else StatusActivity.IDLE.value,

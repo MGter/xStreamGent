@@ -69,6 +69,7 @@ class ToolCallState(StrEnum):
 
     PENDING = "pending"
     APPROVAL_PENDING = "approval_pending"
+    ASK_PENDING = "ask_pending"
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
@@ -159,6 +160,11 @@ class ToolBatchSettlement:
         if self._states[index].value not in _TERMINAL_STATES:
             self._states[index] = ToolCallState.APPROVAL_PENDING
 
+    def mark_ask_pending(self, index: int) -> None:
+        """将尚未进入终态的调用标记为等待用户回答。"""
+        if self._states[index].value not in _TERMINAL_STATES:
+            self._states[index] = ToolCallState.ASK_PENDING
+
     def mark_running(self, index: int) -> None:
         """将尚未进入终态的调用标记为执行中。"""
         if self._states[index].value not in _TERMINAL_STATES:
@@ -181,7 +187,7 @@ class ToolBatchSettlement:
         - 已完成（``succeeded`` / ``failed`` / ``denied`` 等终态）完整保留原结果；
         - ``running`` 且可能产生副作用 -> ``unknown``；
         - ``running`` 且纯只读 -> ``cancelled``；
-        - ``pending`` / ``approval_pending`` -> ``aborted``。
+        - ``pending`` / ``approval_pending`` / ``ask_pending`` -> ``aborted``。
         """
         for idx, call in enumerate(self._calls):
             state = self._states[idx]

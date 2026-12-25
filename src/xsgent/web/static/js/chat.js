@@ -215,9 +215,9 @@ const REDUCED = matchMedia("(prefers-reduced-motion: reduce)");
 const TOUCH_KEY_HINT = "回车换行";
 const DESKTOP_KEY_HINT = "Shift/Alt+Enter、Ctrl+J 换行";
 // 各活动在减动效/不支持 Unicode 时的静态符号（与 status.py 的 ACTIVITY_STATIC_UNICODE 一致）
-const STATIC_GLYPHS = { idle: "·", thinking: "◌", responding: "●", reading: "▱", searching: "⌕", editing: "✎", executing: "▹", verifying: "◴", delegating: "⇢", compacting: "◌", waiting: "◷", awaiting_approval: "⏸" };
+const STATIC_GLYPHS = { idle: "·", thinking: "◌", responding: "●", reading: "▱", searching: "⌕", editing: "✎", executing: "▹", verifying: "◴", delegating: "⇢", compacting: "◌", waiting: "◷", awaiting_approval: "⏸", awaiting_user: "❓" };
 // 旧 phase 到活动种类的回退（后端总会带 kind，这里兼容旧状态快照）
-const PHASE_KINDS = { idle: "idle", thinking: "thinking", responding: "responding", tool_running: "executing", awaiting_approval: "awaiting_approval", compacting: "compacting", evaluating: "verifying" };
+const PHASE_KINDS = { idle: "idle", thinking: "thinking", responding: "responding", tool_running: "executing", awaiting_approval: "awaiting_approval", awaiting_user: "awaiting_user", compacting: "compacting", evaluating: "verifying" };
 // 浏览器能显示盲文字符时用 Unicode 动效，否则退回 |/-\ 字符帧
 const UNICODE = (() => {
   try {
@@ -272,8 +272,37 @@ function buildGlyph(kind, mode) {
   }
 }
 
+/** 提问工具行（ask_user）的展开内容：完整题面、选项（推荐/已选）与回答文本，不展示原始 JSON。 */
+function askToolDetails(details) {
+  const options = Array.isArray(details.options) ? details.options : [];
+  const selectedLabel = String(details.selectedLabel || "").trim();
+  const hasSelected = Boolean(selectedLabel && options.some((opt) => String(opt?.label || "").trim() === selectedLabel));
+  const list = options.length
+    ? h("ul.ask-tool-options", {}, ...options.map((opt, idx) => {
+      const label = String(opt?.label || "").trim();
+      const chosen = hasSelected && label === selectedLabel;
+      const cls = "ask-tool-opt" + (chosen ? ".is-selected" : hasSelected ? ".is-dim" : "") + (opt?.recommended ? ".is-recommended" : "");
+      return h("li." + cls, {},
+        h("span.ask-tool-opt-head", {},
+          h("span.ask-tool-opt-idx", {}, chosen ? "✓" : `${idx + 1}.`),
+          h("span.ask-tool-opt-label", {}, label),
+          opt?.recommended ? h("span.ask-rec-badge", {}, icon("sparkles"), h("span", {}, "推荐")) : null,
+          chosen ? h("span.ask-chosen-badge", {}, "已选") : null),
+        opt?.description ? h("span.ask-tool-opt-desc", {}, opt.description) : null);
+    }))
+    : null;
+  return h("div.tool-details.ask-tool-details", {},
+    details.header ? h("div.ask-tool-header", {}, details.header) : null,
+    h("div.ask-tool-question", {}, details.question || "（无题面）"),
+    list,
+    h("div.ask-tool-answer" + (details.isError ? ".is-error" : ""), {},
+      h("span.dim", {}, "回答："),
+      h("span", {}, details.text || "（空）")));
+}
+
 /** 工具行的展开内容；load 返回服务端给的完整参数与结果。 */
 function toolDetails(details) {
+  if (details?.format === "ask") return askToolDetails(details);
   const { format, text, header, path, start } = details;
   const body = format === "diff" ? diffView(text)
     : format === "code" ? codeView(text, path, start)
@@ -322,19 +351,27 @@ async function setToolOpen(node, item, load, folded, open, full = false) {
 }
 
 function toolNode(item, load, folded, downloadable = false) {
+  const isAsk = item.name === "ask_user" || Boolean(item.ask);
   const change = item.change;
-  const node = h("div.tool." + (item.status || "idle"), {});
+  const node = h("div.tool." + (item.status || "idle") + (isAsk ? ".ask-tool" : ""), {});
   const hidden = change ? change.hiddenLines ?? 0 : item.hiddenLines ?? 0;
   node._setDetailsOpen = (open, full = false) => setToolOpen(node, item, load, folded, open, full);
   node._detailsOpen = () => Boolean($(".tool-details", node));
-  const button = h("button.tool-line", { type: "button", onclick: () => node._setDetailsOpen(!node._detailsOpen(), true), title: "点击展开或收起" },
-    h("span.dot", {}, item.status === "running" ? "◐" : "●"),
-    h("b", {}, item.name),
-    item.elapsed ? h("span.dim", {}, item.elapsed) : null,
-    h("span.dim.args", {}, item.args),
-    change ? h("span.stats", {}, h("span.add", {}, `+${change.added}`), " ", h("span.del", {}, `-${change.removed}`), change.newFile ? h("span.dim", {}, " 新文件") : null)
-      : item.summary ? h("span.summary", {}, "· " + item.summary) : null,
-    hidden > 0 ? h("span.dim.hint", {}, `… +${hidden} 行（${expandKey()} 展开）`) : null);
+  const button = isAsk
+    ? h("button.tool-line", { type: "button", onclick: () => node._setDetailsOpen(!node._detailsOpen(), true), title: "点击展开或收起提问详情" },
+      h("span.dot", {}, item.status === "running" ? "◐" : "❓"),
+      h("b", {}, "提问"),
+      item.args ? h("span.dim.args", {}, item.args) : null,
+      item.summary ? h("span.summary", {}, "→ " + item.summary) : item.status === "running" ? h("span.dim", {}, "· 等待回答") : null,
+      item.elapsed ? h("span.dim", {}, item.elapsed) : null)
+    : h("button.tool-line", { type: "button", onclick: () => node._setDetailsOpen(!node._detailsOpen(), true), title: "点击展开或收起" },
+      h("span.dot", {}, item.status === "running" ? "◐" : "●"),
+      h("b", {}, item.name),
+      item.elapsed ? h("span.dim", {}, item.elapsed) : null,
+      h("span.dim.args", {}, item.args),
+      change ? h("span.stats", {}, h("span.add", {}, `+${change.added}`), " ", h("span.del", {}, `-${change.removed}`), change.newFile ? h("span.dim", {}, " 新文件") : null)
+        : item.summary ? h("span.summary", {}, "· " + item.summary) : null,
+      hidden > 0 ? h("span.dim.hint", {}, `… +${hidden} 行（${expandKey()} 展开）`) : null);
   node.append(button);
   // 读写文件的调用：预留下载按钮，等确认这个文件确实在工作区里再显示（见 ChatPane.decorate）
   if (downloadable && item.file && item.status === "success") {
@@ -1295,7 +1332,7 @@ export class ChatPane {
       this.#stashCurrentSession();
       this.#restoreCachedSession(id, cached);
       this.hooks.changed(this, {
-        snapshot: { meta: cached.meta, status: cached.status, approvals: null, subagents: null, metrics: null },
+        snapshot: { meta: cached.meta, status: cached.status, approvals: null, asks: null, subagents: null, metrics: null },
         previous,
         optimistic: true,
       });

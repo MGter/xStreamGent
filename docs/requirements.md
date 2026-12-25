@@ -96,3 +96,4 @@
 - [0030 Windows 会话 IPC 与命令行入口](decisions/0030-windows-session-ipc-and-cli.md)
 - [设计稿 0001：沙箱与审批](designs/0001-sandbox-and-approval.md)
 - [设计稿 0005：扩展体系（MCP 与插件分层）](designs/0005-extensions-and-plugins.md)
+- [设计稿 0019：交互式提问弹窗（ask_user）](designs/0019-interactive-ask-user-modal.md)

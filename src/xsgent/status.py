@@ -5,8 +5,8 @@
 
 - `StatusPhase`：旧的粗粒度阶段，保持向后兼容；
 - `StatusActivity`：按工具/动作细分的活动（思考、生成、阅读、搜索、修改、执行、
-  验证、委派、压缩、等待审批），由 `activity_for_tool` 从工具名与参数映射；
-- `StatusTracker`：单调时钟计时，审批等待期间暂停并排除出耗时；记录本步的
+  验证、委派、压缩、等待审批、等待回答），由 `activity_for_tool` 从工具名与参数映射；
+- `StatusTracker`：单调时钟计时，审批或等待回答期间暂停并排除出耗时；记录本步的
   估算/真实上下行 token 与耗时；
 - `activity_glyph` / `activity_frames` / `spinner_glyph`：按活动与帧号取动画字符，
   支持 ASCII 回退与无动画静态符号；
@@ -42,6 +42,7 @@ class StatusPhase(StrEnum):
     RESPONDING = "responding"  # 正在输出正文文本
     TOOL_RUNNING = "tool_running"  # 工具执行中
     AWAITING_APPROVAL = "awaiting_approval"  # 阻塞在用户审批（暂停计时与动画）
+    AWAITING_USER = "awaiting_user"  # 阻塞在交互式提问等待回答（暂停计时与动画）
     COMPACTING = "compacting"  # 压缩上下文
     EVALUATING = "evaluating"  # 评估长任务目标
 
@@ -61,6 +62,7 @@ class StatusActivity(StrEnum):
     COMPACTING = "compacting"  # 压缩上下文
     WAITING = "waiting"  # 回合内短等待（sleep）
     AWAITING_APPROVAL = "awaiting_approval"  # 阻塞在审批（动画停，计时暂停）
+    AWAITING_USER = "awaiting_user"  # 阻塞在等待回答（动画停，计时暂停）
 
 
 _PHASE_LABELS = {
@@ -68,6 +70,7 @@ _PHASE_LABELS = {
     StatusPhase.RESPONDING: "生成中",
     StatusPhase.TOOL_RUNNING: "调用工具",
     StatusPhase.AWAITING_APPROVAL: "等待审批",
+    StatusPhase.AWAITING_USER: "等待回答",
     StatusPhase.COMPACTING: "压缩上下文",
     StatusPhase.EVALUATING: "评估目标",
     StatusPhase.IDLE: "空闲",
@@ -86,6 +89,7 @@ _ACTIVITY_LABELS = {
     StatusActivity.COMPACTING: "压缩上下文",
     StatusActivity.WAITING: "等待中",
     StatusActivity.AWAITING_APPROVAL: "等待审批",
+    StatusActivity.AWAITING_USER: "等待回答",
 }
 
 # 活动 → 旧 StatusPhase 的默认映射（VERIFYING 在评估阶段会保留 EVALUATING）
@@ -102,6 +106,7 @@ _ACTIVITY_PHASES = {
     StatusActivity.COMPACTING: StatusPhase.COMPACTING,
     StatusActivity.WAITING: StatusPhase.TOOL_RUNNING,
     StatusActivity.AWAITING_APPROVAL: StatusPhase.AWAITING_APPROVAL,
+    StatusActivity.AWAITING_USER: StatusPhase.AWAITING_USER,
 }
 
 # 旧 StatusPhase → 活动（用于没有显式设置活动时的动画与文案）
@@ -111,6 +116,7 @@ _PHASE_ACTIVITIES = {
     StatusPhase.RESPONDING: StatusActivity.RESPONDING,
     StatusPhase.TOOL_RUNNING: StatusActivity.EXECUTING,
     StatusPhase.AWAITING_APPROVAL: StatusActivity.AWAITING_APPROVAL,
+    StatusPhase.AWAITING_USER: StatusActivity.AWAITING_USER,
     StatusPhase.COMPACTING: StatusActivity.COMPACTING,
     StatusPhase.EVALUATING: StatusActivity.VERIFYING,
 }
@@ -127,11 +133,18 @@ _ACTIVITY_DETAIL_ACTIVITIES = frozenset(
         StatusActivity.DELEGATING,
         StatusActivity.WAITING,
         StatusActivity.AWAITING_APPROVAL,
+        StatusActivity.AWAITING_USER,
     }
 )
 
 # 只有这些阶段会在标签后附加 detail（工具名），保持旧 phase_label 行为
-_DETAIL_PHASES = frozenset({StatusPhase.TOOL_RUNNING, StatusPhase.AWAITING_APPROVAL})
+_DETAIL_PHASES = frozenset(
+    {
+        StatusPhase.TOOL_RUNNING,
+        StatusPhase.AWAITING_APPROVAL,
+        StatusPhase.AWAITING_USER,
+    }
+)
 
 # 会显示上下行 token 的阶段 / 活动
 _MODEL_PHASES = frozenset({StatusPhase.THINKING, StatusPhase.RESPONDING})
@@ -165,6 +178,7 @@ ACTIVITY_FRAMES_UNICODE: dict[StatusActivity, tuple[str, ...]] = {
     StatusActivity.COMPACTING: _RESPONDING_FRAMES,
     StatusActivity.WAITING: _WAITING_FRAMES,
     StatusActivity.AWAITING_APPROVAL: ("⏸",),
+    StatusActivity.AWAITING_USER: ("❓",),
 }
 
 # 无动画 / 减少动画时的静态符号
@@ -181,6 +195,7 @@ ACTIVITY_STATIC_UNICODE: dict[StatusActivity, str] = {
     StatusActivity.COMPACTING: "◌",
     StatusActivity.WAITING: "◷",
     StatusActivity.AWAITING_APPROVAL: "⏸",
+    StatusActivity.AWAITING_USER: "❓",
 }
 
 # 验证结束时的定格符号
@@ -196,7 +211,7 @@ def activity_frames(activity: StatusActivity, *, unicode: bool = True) -> tuple[
 
 
 def activity_static_glyph(activity: StatusActivity, *, unicode: bool = True) -> str:
-    """无动画 / 减少动画 / 审批暂停时的静态符号。"""
+    """无动画 / 减少动画 / 审批或等待回答暂停时的静态符号。"""
     if not unicode:
         return "-" if activity is StatusActivity.IDLE else "|"
     return ACTIVITY_STATIC_UNICODE.get(activity, "·")
@@ -209,8 +224,11 @@ def activity_glyph(
     unicode: bool = True,
     animate: bool = True,
 ) -> str:
-    """按活动与帧号取当前帧字符；`animate=False` 时返回静态符号。"""
-    if not animate or activity is StatusActivity.AWAITING_APPROVAL:
+    """按活动与帧号取当前帧字符；`animate=False` 或等待用户时返回静态符号。"""
+    if not animate or activity in (
+        StatusActivity.AWAITING_APPROVAL,
+        StatusActivity.AWAITING_USER,
+    ):
         return activity_static_glyph(activity, unicode=unicode)
     frames = activity_frames(activity, unicode=unicode)
     return frames[frame % len(frames)]
@@ -246,7 +264,7 @@ def _shorten_path(text: str, *, limit: int = DETAIL_MAX_CHARS) -> str:
 
 
 def phase_label(phase: StatusPhase, detail: str = "") -> str:
-    """阶段标签：工具阶段附带工具名，思考中附带思考过程的最新一行，其余只用固定文案。"""
+    """阶段标签：工具与等待阶段附带工具名，思考中附带思考过程的最新一行，其余只用固定文案。"""
     label = _PHASE_LABELS[phase]
     if phase in _DETAIL_PHASES and detail:
         return f"{label} {detail}"
@@ -759,8 +777,8 @@ class StatusSnapshot:
 
     phase: StatusPhase = StatusPhase.IDLE
     detail: str = ""
-    turn_elapsed: float = 0.0  # 本轮主动耗时（排除审批等待）
-    phase_elapsed: float = 0.0  # 当前阶段耗时（排除审批等待）
+    turn_elapsed: float = 0.0  # 本轮主动耗时（排除审批与等待回答）
+    phase_elapsed: float = 0.0  # 当前阶段耗时（排除审批与等待回答）
     active: bool = False  # 是否处于一个正在运行的回合
     # ---- 0009 §10 新增 ----
     activity: StatusActivity = StatusActivity.IDLE  # 细分活动；IDLE 表示走旧 phase 文案
@@ -769,7 +787,7 @@ class StatusSnapshot:
     tokens_up: int = 0  # 本次模型请求的输入 token（估算或真实）
     tokens_down: int = 0  # 本次模型请求已收到的输出 token（估算或真实）
     tokens_estimated: bool = False  # 上面的 token 是否还是估算值
-    paused: bool = False  # 是否因等待审批而暂停（动画停、计时冻结）
+    paused: bool = False  # 是否因等待审批或等待回答而暂停（动画停、计时冻结）
     live_output_tokens: int = 0  # 本步流式接收中的估算输出 token
     live_tok_per_s: float = 0.0  # 本步流式生成中的估算速率（tok/s）
 
@@ -788,14 +806,20 @@ def status_glyph(
     unicode: bool = True,
     animate: bool = True,
 ) -> str:
-    """快照对应的当前帧字符；等待审批或 `animate=False` 时返回静态符号。"""
+    """快照对应的当前帧字符；等待审批、等待回答或 `animate=False` 时返回静态符号。"""
     active_animate = animate and not snapshot.paused
     if snapshot.activity is not StatusActivity.IDLE:
         return activity_glyph(snapshot.activity, frame, unicode=unicode, animate=active_animate)
-    if snapshot.paused or snapshot.phase is StatusPhase.AWAITING_APPROVAL:
-        return activity_glyph(
-            StatusActivity.AWAITING_APPROVAL, frame, unicode=unicode, animate=False
+    if snapshot.paused or snapshot.phase in (
+        StatusPhase.AWAITING_APPROVAL,
+        StatusPhase.AWAITING_USER,
+    ):
+        waiting = (
+            StatusActivity.AWAITING_USER
+            if snapshot.phase is StatusPhase.AWAITING_USER
+            else StatusActivity.AWAITING_APPROVAL
         )
+        return activity_glyph(waiting, frame, unicode=unicode, animate=False)
     if not animate:
         activity = activity_for_phase(snapshot.phase)
         return activity_glyph(activity, frame, unicode=unicode, animate=False)
@@ -856,8 +880,8 @@ def format_status_line(
 class StatusTracker:
     """状态迁移与计时；写入在主事件循环，读取可来自渲染线程。
 
-    耗时用单调时钟现算，不靠业务代码累加秒数；审批等待期间调用方进入
-    `AWAITING_APPROVAL`，时钟暂停，离开该阶段后继续，审批等待不计入耗时。
+    耗时用单调时钟现算，不靠业务代码累加秒数；审批等待或等待回答期间调用方进入
+    `AWAITING_APPROVAL` / `AWAITING_USER`，时钟暂停，离开该阶段后继续，等待不计入耗时。
 
     活动与 token：
     - `enter(phase, detail)` 保持旧的粗粒度阶段语义，并把活动清回 IDLE；
@@ -875,7 +899,7 @@ class StatusTracker:
         self._active = False
         self._turn_started = 0.0
         self._phase_started = 0.0  # 阶段开始时已经走过的主动耗时
-        self._paused_at: float | None = None  # 进入审批等待时的墙钟时间
+        self._paused_at: float | None = None  # 进入审批/等待回答时的墙钟时间
         self._paused_total = 0.0  # 累计被暂停的墙钟时间
         self._final_elapsed = 0.0  # 结束后保留的最终主动耗时
         # ---- 0009 §10 新增 ----
@@ -936,7 +960,7 @@ class StatusTracker:
         """阶段/活动迁移的唯一入口；保持旧 enter 的计时规则。"""
         now = self._now()
 
-        if phase is StatusPhase.AWAITING_APPROVAL:
+        if phase in (StatusPhase.AWAITING_APPROVAL, StatusPhase.AWAITING_USER):
             if self._phase is not phase:
                 self._phase = phase
                 self._detail = detail
@@ -952,7 +976,7 @@ class StatusTracker:
                 self._paused_at = now
             return
 
-        # 任何非审批阶段都表示离开审批等待，继续计时
+        # 任何非等待阶段都表示离开审批/等待回答，继续计时
         if self._paused_at is not None:
             self._paused_total += max(0.0, now - self._paused_at)
             self._paused_at = None
@@ -1081,7 +1105,10 @@ class StatusTracker:
             )
         current = self._now() if now is None else now
         elapsed = self._active_elapsed(current)
-        paused = self._paused_at is not None or self._phase is StatusPhase.AWAITING_APPROVAL
+        paused = self._paused_at is not None or self._phase in (
+            StatusPhase.AWAITING_APPROVAL,
+            StatusPhase.AWAITING_USER,
+        )
         live_rate = 0.0
         if self._stream_started is not None and self._stream_tokens >= 3:
             stream_elapsed = elapsed - self._stream_started
