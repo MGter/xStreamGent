@@ -406,6 +406,14 @@ class Session:
     usage: TokenUsage = field(default_factory=TokenUsage)  # 整个会话累计的 Token 用量
     # 每次模型调用的用量、缓存与速率采样（从 JSONL usage 事件重放）
     usage_history: list[UsageSample] = field(default_factory=list)
+    # 原始 assistant 消息下标 → usage_history 下标（供历史回放还原每步耗时与 token）
+    step_usage_indices: dict[int, int] = field(default_factory=dict)
+    # 工具调用 call_id → 执行耗时（ms，从 tool/executed 事件重放）
+    tool_durations_ms: dict[str, int] = field(default_factory=dict)
+    # 已完成回合累计 Harness 主动运行时间（ms，不含审批/等待询问）
+    active_ms: int = 0
+    has_turn_timing: bool = False
+    _pending_main_usage_idx: int | None = field(default=None, repr=False, compare=False)
     permission: PermissionState = field(default_factory=PermissionState)  # 当前有效权限状态
     goal: GoalState | None = None  # 当前长任务目标（/goal），没有时为 None
     todos: list[TodoItem] = field(default_factory=list)  # 任务清单（todo_write）
@@ -494,6 +502,9 @@ class Session:
         """追加一条消息到内存，并立即写入会话文件（如果有 store）。"""
         self.messages.append(message)  # 内存里的历史
         self.raw_message_count += 1  # 检查点消息不经过这里，这里只记原始消息
+        if message.get("role") == "assistant" and self._pending_main_usage_idx is not None:
+            self.step_usage_indices[self.raw_message_count - 1] = self._pending_main_usage_idx
+            self._pending_main_usage_idx = None
         if self.store is not None:  # 没有 store 的会话（单元测试用）只留在内存
             event: dict[str, Any] = {"type": "message", "message": message, "at": _now_iso()}
             if self.active_turn_id:
@@ -572,6 +583,8 @@ class Session:
             at=now,
         )
         self.usage_history.append(sample)
+        if purpose in (None, "", "main"):
+            self._pending_main_usage_idx = len(self.usage_history) - 1
         if self.store is not None:
             event: dict[str, Any] = {
                 "type": "usage",
@@ -607,6 +620,18 @@ class Session:
 
     def record_telemetry(self, event_type: str, payload: dict[str, Any]) -> None:
         """安全写入一条结构化遥测事件（带 schema_v / at / turn_id），失败不影响主流程。"""
+        if event_type == "tool/executed":
+            call_id = payload.get("call_id")
+            dur = _optional_nonneg_int(payload.get("duration_ms"))
+            if isinstance(call_id, str) and call_id and dur is not None:
+                self.tool_durations_ms[call_id] = dur
+        elif event_type == "turn/completed" and isinstance(payload, dict):
+            timing = payload.get("timing_ms")
+            if isinstance(timing, dict):
+                active = _optional_nonneg_int(timing.get("active"))
+                if active is not None:
+                    self.active_ms += active
+                    self.has_turn_timing = True
         if self.store is None:
             return
         event: dict[str, Any] = {
@@ -643,6 +668,23 @@ class Session:
             return
         self.append_audit_event({"type": "approval/rule", "action": "add", "rule": rule})
         self.approval_rules.append(rule)
+
+    @property
+    def harness_active_ms(self) -> int:
+        """本会话 Harness 累计主动运行时间（ms，排除审批/等待询问）；旧会话按模型与工具耗时兜底。"""
+        if self.has_turn_timing:
+            return self.active_ms
+        model_ms = sum(
+            s.duration_ms or 0 for s in self.usage_history if s.purpose in ("main", None, "")
+        )
+        return model_ms + sum(self.tool_durations_ms.values())
+
+    def step_usage_for(self, raw_index: int) -> UsageSample | None:
+        """按原始消息下标返回该步 assistant 调用的主用量采样（没有则返回 None）。"""
+        idx = self.step_usage_indices.get(raw_index)
+        if idx is None or not (0 <= idx < len(self.usage_history)):
+            return None
+        return self.usage_history[idx]
 
     def raw_index_for(self, logical_index: int) -> int | None:
         """把当前 messages 里的逻辑下标换算成原始消息下标（跨压缩稳定）。"""
@@ -1214,6 +1256,11 @@ class _ReplayState:
     cached_tokens: int = 0
     reasoning_tokens: int = 0
     usage_history: list[UsageSample] = field(default_factory=list)
+    step_usage_indices: dict[int, int] = field(default_factory=dict)
+    tool_durations_ms: dict[str, int] = field(default_factory=dict)
+    active_ms: int = 0
+    has_turn_timing: bool = False
+    pending_main_usage_idx: int | None = None
     permission: PermissionState = field(default_factory=PermissionState)
     user_name: str = DEFAULT_USER_NAME
     agent_name: str = DEFAULT_AGENT_NAME
@@ -1249,6 +1296,11 @@ class _ReplayState:
             cached_tokens=self.cached_tokens,
             reasoning_tokens=self.reasoning_tokens,
             usage_history=list(self.usage_history),
+            step_usage_indices=dict(self.step_usage_indices),
+            tool_durations_ms=dict(self.tool_durations_ms),
+            active_ms=self.active_ms,
+            has_turn_timing=self.has_turn_timing,
+            pending_main_usage_idx=self.pending_main_usage_idx,
             permission=self.permission,
             user_name=self.user_name,
             agent_name=self.agent_name,
@@ -1303,6 +1355,9 @@ class _ReplayState:
                 if not isinstance(message, dict) or "role" not in message:
                     raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行消息格式不对")
                 raw_messages.append(cast("ChatCompletionMessageParam", message))
+                if message.get("role") == "assistant" and self.pending_main_usage_idx is not None:
+                    self.step_usage_indices[len(raw_messages) - 1] = self.pending_main_usage_idx
+                    self.pending_main_usage_idx = None
             elif kind == "usage":
                 try:
                     p_tok = int(event.get("prompt_tokens", 0))
@@ -1335,6 +1390,8 @@ class _ReplayState:
                         at=raw_at if isinstance(raw_at, str) else None,
                     )
                 )
+                if raw_purpose in (None, "", "main"):
+                    self.pending_main_usage_idx = len(usage_history) - 1
             elif kind == "meta":
                 self.meta = event
             elif kind == "session/environment":
@@ -1379,6 +1436,18 @@ class _ReplayState:
                         purpose=call_purpose if isinstance(call_purpose, str) else last.purpose,
                         at=last.at or (call_at if isinstance(call_at, str) else None),
                     )
+            elif kind == "tool/executed":
+                call_id = event.get("call_id")
+                dur = _optional_nonneg_int(event.get("duration_ms"))
+                if isinstance(call_id, str) and call_id and dur is not None:
+                    self.tool_durations_ms[call_id] = dur
+            elif kind == "turn/completed":
+                timing = event.get("timing_ms")
+                if isinstance(timing, dict):
+                    active = _optional_nonneg_int(timing.get("active"))
+                    if active is not None:
+                        self.active_ms += active
+                        self.has_turn_timing = True
             elif kind == "sandbox/mode":
                 try:
                     sandbox = SandboxMode(event.get("mode"))
@@ -1578,6 +1647,11 @@ class _ReplayState:
                 reasoning_tokens=self.reasoning_tokens,
             ),
             usage_history=list(self.usage_history),
+            step_usage_indices=dict(self.step_usage_indices),
+            tool_durations_ms=dict(self.tool_durations_ms),
+            active_ms=self.active_ms,
+            has_turn_timing=self.has_turn_timing,
+            _pending_main_usage_idx=self.pending_main_usage_idx,
             permission=self.permission,
             goal=self.goal,
             todos=list(self.todos),

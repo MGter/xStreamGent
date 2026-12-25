@@ -5,12 +5,12 @@ from __future__ import annotations
 import itertools
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from xsgent.agent.session import Session, is_checkpoint_message
+from xsgent.agent.session import Session, UsageSample, is_checkpoint_message
 from xsgent.app.downloads import file_argument
 from xsgent.app.view.display import read_file_lexer, usage_line
 from xsgent.app.view.formatting import (
@@ -138,11 +138,49 @@ def replay_items(
     running: bool = False,
     feedback: dict[int, str] | None = None,
     raw_index_fn: Callable[[int], int | None] | None = None,
+    usage_for_raw_fn: Callable[[int], UsageSample | None] | None = None,
+    tool_durations_ms: Mapping[str, int] | None = None,
+    default_model: str = "",
+    permission_label: str = "",
 ) -> list[Item]:
     """历史消息 → 条目；id 由消息序号决定，重复调用结果稳定。"""
     items: list[Item] = []
     pending: dict[str, Item] = {}
     last_assistant_in_turn: Item | None = None
+    running_total = TokenUsage()
+    turn_usage = TokenUsage()
+    turn_elapsed_sec = 0.0
+    last_turn_sample: UsageSample | None = None
+    last_turn_msg_idx = -1
+
+    def flush_turn_usage() -> None:
+        nonlocal turn_usage, turn_elapsed_sec, last_turn_sample, last_turn_msg_idx
+        if last_turn_sample is None:
+            return
+        usage_data: dict[str, Any] = {
+            "final": True,
+            "text": usage_line(
+                turn_usage,
+                running_total,
+                model=last_turn_sample.model or default_model,
+                permission=permission_label,
+                elapsed=turn_elapsed_sec if turn_elapsed_sec >= 0.05 else None,
+                tok_per_s=last_turn_sample.tok_per_s,
+            ),
+            "promptTokens": turn_usage.prompt_tokens,
+            "completionTokens": turn_usage.completion_tokens,
+            "totalTokens": turn_usage.total_tokens,
+            "cachedTokens": turn_usage.cached_tokens,
+        }
+        if turn_elapsed_sec > 0:
+            usage_data["elapsedSec"] = round(turn_elapsed_sec, 3)
+        end_idx = last_turn_msg_idx if last_turn_msg_idx >= 0 else 0
+        items.append(Item(f"m{end_idx}-usage", "usage", usage_data))
+        turn_usage = TokenUsage()
+        turn_elapsed_sec = 0.0
+        last_turn_sample = None
+        last_turn_msg_idx = -1
+
     for index, message in enumerate(messages[start:], start):
         data = cast(dict[str, Any], message)
         role, content = data.get("role"), data.get("content")
@@ -158,6 +196,7 @@ def replay_items(
             if last_assistant_in_turn is not None:
                 last_assistant_in_turn.data["ratable"] = True
                 last_assistant_in_turn = None
+            flush_turn_usage()
             payload: dict[str, Any] = {"name": user_name, "text": text}
             if images:
                 payload["images"] = images
@@ -172,7 +211,47 @@ def replay_items(
             items.append(item)
             last_assistant_in_turn = item
         if role == "assistant":
-            for number, raw in enumerate(data.get("tool_calls") or []):
+            raw_idx = raw_index_fn(index) if raw_index_fn is not None else index
+            tool_calls = data.get("tool_calls") or []
+            sample = (
+                usage_for_raw_fn(raw_idx)
+                if usage_for_raw_fn is not None and raw_idx is not None
+                else None
+            )
+            if sample is not None:
+                sample_usage = TokenUsage(
+                    prompt_tokens=sample.prompt_tokens,
+                    completion_tokens=sample.completion_tokens,
+                    total_tokens=sample.total_tokens,
+                    cached_tokens=sample.cached_tokens,
+                    reasoning_tokens=sample.reasoning_tokens,
+                )
+                step_sec = (sample.duration_ms or 0) / 1000.0
+                running_total = running_total + sample_usage
+                turn_usage = turn_usage + sample_usage
+                turn_elapsed_sec += step_sec
+                last_turn_sample = sample
+                if tool_calls:
+                    items.append(
+                        Item(
+                            f"m{index}-step",
+                            "system",
+                            {
+                                "level": "info",
+                                "text": _step_usage_text(sample_usage, step_sec),
+                                "open": False,
+                                "stepUsage": True,
+                                "elapsedSec": round(max(0.0, step_sec), 3),
+                                "promptTokens": sample.prompt_tokens,
+                                "completionTokens": sample.completion_tokens,
+                                "totalTokens": sample.total_tokens,
+                                "cachedTokens": sample.cached_tokens,
+                                "reasoningTokens": sample.reasoning_tokens,
+                            },
+                        )
+                    )
+            last_turn_msg_idx = index
+            for number, raw in enumerate(tool_calls):
                 function = raw.get("function") if isinstance(raw, dict) else None
                 if not isinstance(function, dict):
                     continue
@@ -185,13 +264,21 @@ def replay_items(
                 pending[call.id] = item
                 items.append(item)
         elif role == "tool":
-            item = pending.pop(str(data.get("tool_call_id", "")), None)
+            call_id = str(data.get("tool_call_id", ""))
+            item = pending.pop(call_id, None)
             if item is None:
                 item = tool_item(f"m{index}", None, status="")
                 items.append(item)
-            item.finish(text)
+            dur_ms = tool_durations_ms.get(call_id) if tool_durations_ms is not None else None
+            tool_elapsed = dur_ms / 1000.0 if dur_ms is not None and dur_ms > 0 else None
+            item.finish(text, elapsed=tool_elapsed)
+            if tool_elapsed is not None:
+                turn_elapsed_sec += tool_elapsed
+            last_turn_msg_idx = index
     if last_assistant_in_turn is not None and not running:
         last_assistant_in_turn.data["ratable"] = True
+    if not running:
+        flush_turn_usage()
     return items
 
 
@@ -240,6 +327,10 @@ class WebRenderer:
             start=start,
             feedback=session.feedback,
             raw_index_fn=session.raw_index_for,
+            usage_for_raw_fn=session.step_usage_for,
+            tool_durations_ms=session.tool_durations_ms,
+            default_model=session.model or "",
+            permission_label=session.permission.preset_name or session.permission.sandbox.value,
         )
         if start:
             text = f"只显示最近 {len(messages) - start} 条消息（共 {len(messages)} 条历史）。"

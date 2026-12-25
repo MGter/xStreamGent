@@ -913,6 +913,7 @@ class Hub:
                 "level": level,
             },
             "usage": format_count(session.usage.total_tokens),
+            "activeSec": round(session.harness_active_ms / 1000.0, 2),
             "context": {
                 "used": ctx_used,
                 "max": budget,

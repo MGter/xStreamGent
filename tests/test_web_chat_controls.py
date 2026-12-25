@@ -349,3 +349,94 @@ async def test_web_workspaces_hide_auto_unhide_and_live_payload(
         assert ws_key in (await browser.call("hello"))["hiddenWorkspaces"]
         await browser.call("input", session=sid, text="/status")
         assert ws_key not in (await browser.call("hello"))["hiddenWorkspaces"]
+
+
+def test_replay_restores_step_usage_tool_duration_and_turn_summary() -> None:
+    """重载 JSONL 会话后还原每步耗时/token、工具耗时与回合最终 summary。"""
+    store = SessionStore()
+    session = store.create(cwd=Path("."))
+    session.append_message({"role": "user", "content": "检查项目"})
+
+    u1 = TokenUsage(prompt_tokens=1000, completion_tokens=120, total_tokens=1120, cached_tokens=800)
+    session.record_usage(u1, duration_ms=1500, model="test-model", purpose="main")
+    session.append_message(
+        {
+            "role": "assistant",
+            "content": "我先运行命令。",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "run_command", "arguments": '{"command":"ls"}'},
+                }
+            ],
+        }
+    )
+    session.record_telemetry("tool/executed", {"call_id": "call_1", "duration_ms": 2300})
+    session.append_message({"role": "tool", "tool_call_id": "call_1", "content": "退出码：0\na.py"})
+
+    # 辅助调用 usage（如 suggest）不应覆盖主 step_usage_indices
+    session.record_usage(
+        TokenUsage(prompt_tokens=50, completion_tokens=10, total_tokens=60),
+        duration_ms=200,
+        purpose="suggest",
+    )
+
+    u2 = TokenUsage(prompt_tokens=1300, completion_tokens=200, total_tokens=1500, cached_tokens=900)
+    session.record_usage(u2, duration_ms=900, model="test-model", purpose="main")
+    session.append_message({"role": "assistant", "content": "检查完成。"})
+
+    # 未落盘 turn/completed 时，fallback 应按主模型 + 工具耗时汇总（忽略 suggest）
+    assert session.harness_active_ms == 1500 + 2300 + 900
+
+    reloaded = store.load(session.id)
+    assert reloaded.step_usage_for(1) is not None
+    assert reloaded.step_usage_for(3) is not None
+    assert reloaded.tool_durations_ms == {"call_1": 2300}
+    assert reloaded.harness_active_ms == 1500 + 2300 + 900
+
+    items = WebRenderer.build_replay_items(reloaded)
+    step_items = [it for it in items if it.kind == "system" and it.data.get("stepUsage")]
+    assert len(step_items) == 1
+    assert step_items[0].data["elapsedSec"] == 1.5
+    assert step_items[0].data["totalTokens"] == 1120
+    assert step_items[0].data["cachedTokens"] == 800
+
+    tool_items = [it for it in items if it.kind == "tool"]
+    assert len(tool_items) == 1
+    assert tool_items[0].data["elapsedSec"] == 2.3
+    assert tool_items[0].data["elapsed"]
+
+    usage_items = [it for it in items if it.kind == "usage"]
+    assert len(usage_items) == 1
+    assert usage_items[0].data["final"] is True
+    assert usage_items[0].data["totalTokens"] == 1120 + 1500
+    assert usage_items[0].data["elapsedSec"] == pytest.approx(4.7, abs=0.001)
+
+
+async def test_harness_active_ms_tracks_turn_completed_excluding_wait(site: Site) -> None:
+    """turn/completed 的 timing_ms.active 累加到 activeSec，不计入 approval_wait。"""
+    async with site.browser() as browser:
+        snap = await browser.call("session.new", cwd=str(site.root))
+        sid = snap["meta"]["id"]
+        assert snap["meta"]["activeSec"] == 0.0
+
+        view = site.hub.views[sid]
+        view.session.record_telemetry(
+            "turn/completed",
+            {"timing_ms": {"wall": 15000, "approval_wait": 10000, "active": 5000}},
+        )
+        assert view.session.harness_active_ms == 5000
+        assert site.hub._meta(view)["activeSec"] == 5.0
+
+        # 重载后依然精确还原 active_ms（不受 approval_wait 影响）
+        reloaded = site.hub.store.load(sid)
+        assert reloaded.has_turn_timing is True
+        assert reloaded.harness_active_ms == 5000
+
+        reloaded.record_telemetry(
+            "turn/completed",
+            {"timing_ms": {"wall": 4200, "approval_wait": 1200, "active": 3000}},
+        )
+        assert reloaded.harness_active_ms == 8000
+        assert site.hub.store.load(sid).harness_active_ms == 8000

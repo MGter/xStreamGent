@@ -419,7 +419,7 @@ function summarizeProcessItems(items) {
     text = parts.length ? parts.join(" · ") : "运行过程";
   }
 
-  return { text, isRunning, hasError: errorTools > 0, toolCount };
+  return { text, isRunning, hasError: errorTools > 0, toolCount, thinkingCount };
 }
 
 /** 一条对话条目；chat 给了才带“复制、引用、分支”等按钮。 */
@@ -561,6 +561,7 @@ export class ChatPane {
     this.flushTimer = 0;
     this.stagedKey = "";
     this.metricsKey = "";
+    this.totalTimeKey = "";
     this.sendKey = "";
     this.attachments = []; // 待发送的图片附件
     this.attachSeq = 0;
@@ -808,11 +809,18 @@ export class ChatPane {
       title: "打开统计可视化面板",
       onclick: () => this.hooks.openMetrics?.(),
     });
+    this.totalTimeText = h("span");
+    this.totalTime = h("button.composer-elapsed", {
+      type: "button",
+      hidden: true,
+      title: "本会话 Harness 主动运行总用时（不含审批与等待询问时间），点击打开统计面板",
+      onclick: () => this.hooks.openMetrics?.(),
+    }, icon("clock"), this.totalTimeText);
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
     this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后保留供补充或发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
-    this.composerMetaBar = h("div.composer-meta-bar", {}, this.ctxMeter, this.metrics);
+    this.composerMetaBar = h("div.composer-meta-bar", {}, this.ctxMeter, this.metrics, h("span.spacer"), this.totalTime);
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.prompt, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
       iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
@@ -908,17 +916,60 @@ export class ChatPane {
     }, chevron, dot, summary);
     const body = h("div.process-body");
     const group = h("div.process-group", {}, toggle, body);
+    group._toggle = toggle;
+    group._body = body;
+    group._hasToolsOrThinking = false;
     this.#applyGroupCollapsed(group);
     return group;
+  }
+
+  #removeProcessGroup(group) {
+    group?._toggle?.remove();
+    group?.remove();
+  }
+
+  #syncProcessDock(group) {
+    if (!group?.isConnected || !group._toggle) return;
+    const prev = group.previousElementSibling;
+    if (prev?.matches?.("article.assistant")) {
+      const msgCol = prev.querySelector(".msg-col");
+      if (msgCol) {
+        let foot = msgCol.querySelector(":scope > .assistant-foot");
+        if (!foot) {
+          foot = h("div.assistant-foot");
+          msgCol.append(foot);
+        }
+        if (group._toggle.parentElement !== foot) foot.append(group._toggle);
+        group._toggle.classList.add("docked");
+        group.classList.add("is-docked");
+        return;
+      }
+    }
+    if (group._toggle.parentElement !== group) group.prepend(group._toggle);
+    group._toggle.classList.remove("docked");
+    group.classList.remove("is-docked");
+  }
+
+  #syncAllProcessDocks(container) {
+    if (!container) return;
+    for (const group of container.querySelectorAll(":scope > .process-group")) {
+      this.#syncProcessDock(group);
+      this.#applyGroupCollapsed(group);
+    }
   }
 
   #applyGroupCollapsed(group) {
     const manual = group.dataset.manual;
     const collapsed = manual === "open" ? false : manual === "closed" ? true : this.hideProcess;
     group.classList.toggle("collapsed", collapsed);
-    const toggle = group.firstElementChild;
-    if (toggle?.classList.contains("process-toggle")) {
+    const toggle = group._toggle;
+    if (toggle) {
       toggle.setAttribute("aria-expanded", String(!collapsed));
+      const next = group.nextElementSibling;
+      const redundant = !group._hasToolsOrThinking
+        && Boolean(next?.classList.contains("usage") && next?.classList.contains("is-final"))
+        && collapsed;
+      toggle.hidden = redundant;
     }
   }
 
@@ -926,28 +977,35 @@ export class ChatPane {
     if (!container) return;
     for (const group of container.querySelectorAll(":scope > .process-group")) {
       if (clearManual) delete group.dataset.manual;
+      this.#syncProcessDock(group);
       this.#applyGroupCollapsed(group);
     }
   }
 
   #refreshProcessGroup(group) {
     if (!group) return;
-    const body = group.lastElementChild;
-    if (!body?.classList.contains("process-body")) return;
+    const body = group._body;
+    if (!body) return;
     const items = [];
     for (const child of body.children) {
       const item = this.nodeItems.get(child);
       if (item) items.push(item);
     }
-    const { text, isRunning, hasError } = summarizeProcessItems(items);
+    const { text, isRunning, hasError, toolCount, thinkingCount } = summarizeProcessItems(items);
+    group._hasToolsOrThinking = toolCount > 0 || thinkingCount > 0;
     group.classList.toggle("is-running", isRunning);
     group.classList.toggle("has-error", hasError);
-    const toggle = group.firstElementChild;
+    const toggle = group._toggle;
     const dot = toggle?.querySelector(".process-dot");
     const summary = toggle?.querySelector(".process-summary");
     if (dot) dot.hidden = !isRunning;
     if (summary) summary.textContent = text;
-    if (toggle) toggle.title = isRunning ? "正在执行（点击展开或收起过程）" : "点击展开或收起运行过程";
+    if (toggle) {
+      toggle.dataset.running = isRunning ? "1" : "";
+      toggle.dataset.hasError = hasError ? "1" : "";
+      toggle.title = isRunning ? "正在执行（点击展开或收起过程）" : "点击展开或收起运行过程";
+    }
+    this.#syncProcessDock(group);
     this.#applyGroupCollapsed(group);
   }
 
@@ -956,21 +1014,17 @@ export class ChatPane {
     let target = group;
     const prev = target.previousElementSibling;
     if (prev?.classList.contains("process-group")) {
-      const prevBody = prev.lastElementChild;
-      const curBody = target.lastElementChild;
-      if (prevBody && curBody) {
-        prevBody.append(...curBody.childNodes);
-        target.remove();
+      if (prev._body && target._body) {
+        prev._body.append(...target._body.childNodes);
+        this.#removeProcessGroup(target);
         target = prev;
       }
     }
     const next = target.nextElementSibling;
     if (next?.classList.contains("process-group")) {
-      const targetBody = target.lastElementChild;
-      const nextBody = next.lastElementChild;
-      if (targetBody && nextBody) {
-        targetBody.append(...nextBody.childNodes);
-        next.remove();
+      if (target._body && next._body) {
+        target._body.append(...next._body.childNodes);
+        this.#removeProcessGroup(next);
       }
     }
     this.#refreshProcessGroup(target);
@@ -1356,7 +1410,7 @@ export class ChatPane {
           group = this.#createProcessGroup();
           frag.append(group);
         }
-        group.lastElementChild.append(node);
+        group._body.append(node);
       } else {
         if (group) {
           this.#refreshProcessGroup(group);
@@ -1395,15 +1449,16 @@ export class ChatPane {
     const existingFirst = this.transcript.firstElementChild;
     const fragLast = frag.lastElementChild;
     if (existingFirst?.classList.contains("process-group") && fragLast?.classList.contains("process-group")) {
-      const existingBody = existingFirst.lastElementChild;
-      const fragBody = fragLast.lastElementChild;
+      const existingBody = existingFirst._body;
+      const fragBody = fragLast._body;
       if (existingBody && fragBody) {
         existingBody.prepend(...fragBody.childNodes);
-        fragLast.remove();
+        this.#removeProcessGroup(fragLast);
         this.#refreshProcessGroup(existingFirst);
       }
     }
     this.transcript.prepend(frag);
+    this.#syncAllProcessDocks(this.transcript);
     if (stick) {
       this.transcript.scrollTop = this.transcript.scrollHeight;
     } else {
@@ -1443,6 +1498,7 @@ export class ChatPane {
     }
     const frag = this.#buildBatchFragment(tail);
     this.transcript.replaceChildren(frag);
+    this.#syncAllProcessDocks(this.transcript);
     this.refreshWelcome(items);
     this.toBottom();
     this.resetInput(false);
@@ -1486,6 +1542,7 @@ export class ChatPane {
           const nextSib = oldNode.nextElementSibling;
           oldNode.remove();
           if (!prevSib && !nextSib) {
+            oldGroup._toggle?.remove();
             oldGroup.replaceWith(node);
           } else if (!nextSib) {
             oldGroup.after(node);
@@ -1495,7 +1552,7 @@ export class ChatPane {
             this.#refreshProcessGroup(oldGroup);
           } else {
             const afterGroup = this.#createProcessGroup();
-            const afterBody = afterGroup.lastElementChild;
+            const afterBody = afterGroup._body;
             let cursor = nextSib;
             while (cursor) {
               const following = cursor.nextElementSibling;
@@ -1506,27 +1563,44 @@ export class ChatPane {
             this.#refreshProcessGroup(oldGroup);
             this.#refreshProcessGroup(afterGroup);
           }
+          if (node.nextElementSibling?.classList.contains("process-group")) {
+            this.#syncProcessDock(node.nextElementSibling);
+            this.#applyGroupCollapsed(node.nextElementSibling);
+          }
         } else if (!oldGroup && !nextIsProcess) {
           oldNode.replaceWith(node);
+          const nextGroup = node.nextElementSibling;
+          if (nextGroup?.classList.contains("process-group")) {
+            this.#syncProcessDock(nextGroup);
+            this.#applyGroupCollapsed(nextGroup);
+          }
+          const prevGroup = node.previousElementSibling;
+          if (prevGroup?.classList.contains("process-group")) {
+            this.#applyGroupCollapsed(prevGroup);
+          }
         } else {
           const group = this.#createProcessGroup();
-          group.lastElementChild.append(node);
+          group._body.append(node);
           oldNode.replaceWith(group);
           this.#mergeAdjacentProcessGroups(group);
         }
       } else if (nextIsProcess) {
         const last = this.transcript.lastElementChild;
         if (last?.classList.contains("process-group")) {
-          last.lastElementChild.append(node);
+          last._body.append(node);
           this.#refreshProcessGroup(last);
         } else {
           const group = this.#createProcessGroup();
-          group.lastElementChild.append(node);
-          this.#refreshProcessGroup(group);
+          group._body.append(node);
           this.transcript.append(group);
+          this.#refreshProcessGroup(group);
         }
       } else {
+        const prev = this.transcript.lastElementChild;
         this.transcript.append(node);
+        if (prev?.classList.contains("process-group")) {
+          this.#applyGroupCollapsed(prev);
+        }
       }
       this.nodes.set(item.id, { item, node });
       // 工具刚把文件写出来：之前查过“不存在”的结论作废
@@ -1629,6 +1703,7 @@ export class ChatPane {
     const liveRate = status?.active && !status?.waiting ? Number(status.rate || 0) : 0;
     this.hooks.liveRate?.(this, liveRate);
     this.drawMetrics(liveRate);
+    this.drawTotalTime();
     if (activity.hidden) return;
     const now = performance.now();
     const paused = Boolean(status.waiting || status.paused);
@@ -1721,6 +1796,7 @@ export class ChatPane {
     this.drawAttachments();
     this.drawContext();
     this.drawMetrics();
+    this.drawTotalTime();
     this.drawQueue();
     this.drawStaged();
     this.drawSend();
@@ -1793,6 +1869,30 @@ export class ChatPane {
     if (cacheRate !== null && cacheRate !== undefined) parts.push(h("span.metric-extra." + cacheCls, {}, `缓存 ${Math.round(cacheRate * 100)}%`));
     parts.push(h("span.metric-extra", {}, `${this.meta.usage} tok`));
     this.metrics.replaceChildren(...parts);
+  }
+
+  /** 对话框右上角的本会话 Harness 主动运行总用时（排除审批与等待询问时间）。 */
+  drawTotalTime() {
+    if (!this.totalTime || !this.totalTimeText) return;
+    const baseSec = Math.max(0, Number(this.meta?.activeSec || 0));
+    const active = Boolean(this.status?.active);
+    const paused = active && Boolean(this.status?.waiting || this.status?.paused);
+    const passed = active && !paused ? Math.max(0, (performance.now() - this.statusAt) / 1000) : 0;
+    const liveTurnSec = active ? Math.max(0, Number(this.status?.turn || 0) + passed) : 0;
+    const totalSec = baseSec + liveTurnSec;
+    const hidden = !active && totalSec < 0.05;
+    const label = `总用时 ${formatElapsed(totalSec)}`;
+    const running = active && !paused;
+    const key = `${hidden ? "h" : "v"}|${running ? "r" : ""}|${paused ? "p" : ""}|${label}`;
+    if (key === this.totalTimeKey) return;
+    this.totalTimeKey = key;
+    this.totalTime.hidden = hidden;
+    this.totalTime.classList.toggle("is-running", running);
+    this.totalTime.classList.toggle("is-paused", paused);
+    this.totalTime.title = paused
+      ? "本会话 Harness 主动运行总用时（等待确认中，计时已暂停），点击打开统计面板"
+      : "本会话 Harness 主动运行总用时（不含审批与等待询问时间），点击打开统计面板";
+    this.totalTimeText.textContent = label;
   }
 
   /** 暂存区：运行中发送的新消息先停在这里，本轮结束后也保留；点 ↑ 直接插入或发送。 */
