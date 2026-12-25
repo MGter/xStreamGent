@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from xsgent.agent.calc_tool import percentile
 from xsgent.agent.tools import READ_OUTPUT_CHARS, Tool, ToolContext, ToolError, ToolRegistry
+from xsgent.winconsole import hidden_window_kwargs
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ROWS = 50000
@@ -110,6 +111,7 @@ def _rows(text: str, args: DataAnalyzeArgs) -> Iterator[Row]:
                 stderr=subprocess.DEVNULL,
                 timeout=REGEX_SECONDS,
                 check=True,
+                **hidden_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             raise ToolError("正则匹配超时") from exc

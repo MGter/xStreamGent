@@ -94,7 +94,7 @@
 
 **跨进程取舍（保持轻量，不上常驻 daemon）：**
 - **离线/事后能力**（`xsgent worktree *`、`xsgent agent list|status|logs`）：直接读写文件系统（`.xsgent/worktrees/*.json` 与子会话快照/JSONL），主进程退出后仍可随时查状态、看 diff、apply、prune。
-- **在线操控能力**（外部终端的 `xsgent agent send|wait|stop`）：Phase 3 在活跃会话下可选挂轻量 Unix Domain Socket（`.xsgent/run/<session_id>.sock`）；宿主未运行时返回 `HOST_NOT_RUNNING`（并提示离线可用的命令）。
+- **在线操控能力**（外部终端的 `xsgent agent send|wait|stop`）：Phase 3 在活跃会话下可选挂轻量本地 IPC——POSIX 用 Unix Domain Socket（`.xsgent/run/<session_id>.sock`），Windows 用命名管道（`\\.\pipe\xsgent-...`，管道名与 authkey 写入 `.xsgent/run/<session_id>.pipe`）；宿主未运行时返回 `HOST_NOT_RUNNING`（并提示离线可用的命令）。
 
 ---
 
@@ -392,7 +392,7 @@ xsgent agent stop   <agent_id> [--close] [--json]                # Phase 3
 - **改动**：
   - `src/xsgent/agent/board.py`：`BoardTask` 新增 `isolation`、`worktree_id`
   - `src/xsgent/agent/swarm.py`：从 worker 级 worktree 迁移为**按任务建树**（claim 创建/复用、退回重做同树、验收员直查任务树、合并按 task/worktree）
-  - 可选本地会话 IPC（`.xsgent/run/<session_id>.sock`），打通 CLI 的在线 `xsgent agent send|wait|stop`
+  - 可选本地会话 IPC（POSIX 为 `.xsgent/run/<session_id>.sock`，Windows 为命名管道 + `.xsgent/run/<session_id>.pipe`），打通 CLI 的在线 `xsgent agent send|wait|stop`
   - TUI / Web 子代理面板与看板展示 `worktree_id`、改动文件数与一键 Diff / Apply / Discard
 - **测试验收**：
   - 同一 worker 连续执行 Task A 与 Task B，生成两棵互不干扰的 worktree
@@ -405,6 +405,6 @@ xsgent agent stop   <agent_id> [--close] [--json]                # Phase 3
 ## 9. 明确不做的事（边界）
 
 - 暂不调度外部 CLI agent（Codex / Claude Code 等），也不做黑盒 PTY `terminal send` 编排。
-- 暂不引入后台常驻 daemon；离线靠文件系统，在线靠轻量会话级 socket。
+- 暂不引入后台常驻 daemon；离线靠文件系统，在线靠轻量会话级本地 IPC（Unix socket / Windows 命名管道）。
 - 不替换 `TaskBoard` 的 `revision/attempt` CAS、`blocked_by`、`fact_key` 和 `verifier` 语义，而是让它和一等 worktree 正交协作。
 - 不强制修改用户的 `.gitignore`、`HEAD` 分支或 stash 列表（继续沿用 `git_state.py` 的无侵入约定）。

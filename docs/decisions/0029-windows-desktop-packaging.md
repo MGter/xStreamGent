@@ -17,7 +17,9 @@ Windows 上直接跑 `xsgent` 需要装 Python/uv 再敲命令，不适合分发
    壳崩溃或关窗口不影响正在跑的回合；壳退出时只停自己拉起（或通过 `state.json` 接管）的
    服务进程。端口优先级：用户指定 > 上次保存 > 5080 > 系统分配空闲端口，只监听
    `127.0.0.1`。健康检查通过访问首页判断是否为 xSgent（401 + 登录页含 `xSgent`），
-   绕开系统代理。
+   绕开系统代理。窗口化 exe 没有控制台，`--serve` 启动时调用
+   `xsgent.winconsole.ensure_hidden_console()` 分配隐藏控制台，子进程（git / rg / 命令壳 /
+   LSP 等）统一带 `CREATE_NO_WINDOW`，避免每次派生子进程都在桌面弹出黑框。
 2. **默认浏览器打开，`--window` 为可选项**：首次启动自动打开
    `http://127.0.0.1:<端口>/?token=<web-token>`，令牌从 `~/.xsgent/web-token` 现读，
    服务端换取 Cookie；托盘菜单提供“打开 xSgent / 复制访问地址 / 重启后台服务 /
@@ -32,14 +34,16 @@ Windows 上直接跑 `xsgent` 需要装 Python/uv 再敲命令，不适合分发
 3. **单实例**：Windows 命名互斥量 `Local\xsgent-desktop-mutex` 保证只有一个桌面壳；
    再次启动时设置命名事件 `Local\xsgent-desktop-show` 并立即退出，主实例监听线程收到
    后把界面重新打开或唤起窗口。非 Windows 平台退化为直通。
-4. **打包形态**：PyInstaller onedir 窗口化 exe（`xSgent.exe`），同一 exe 通过参数复用为
-   桌面壳、`--serve` 服务进程、`--sandbox-helper` 沙箱 helper。数据文件用
+4. **打包形态**：PyInstaller onedir 同时产出窗口化 `xSgent.exe`（桌面壳、`--serve` 服务进程、
+   `--sandbox-helper` 沙箱 helper 复用同一入口）与控制台 `xsgent-cli.exe`（等同 `xsgent` 命令，
+   供 cmd / PowerShell 调用；Windows 文件名不区分大小写，故加 `-cli` 后缀避免与 `xSgent.exe` 冲突）。
+   数据文件用
    `collect_data_files("xsgent")` 收 Web 静态资源、skills 与桌面图标；隐藏导入收集
    uvicorn 子模块；排除 tkinter、textual、pytest、numpy 等无关包。图标由
    `packaging/windows/make_icons.py` 按 `icon.svg` 生成。
 5. **NSIS 安装包**：NSIS 3 + MUI2 简体中文，按当前用户安装到
    `%LOCALAPPDATA%\Programs\xSgent`（`RequestExecutionLevel user`，不弹 UAC），组件为
-   核心（必需）、桌面快捷方式、开机自动启动（HKCU Run 写入 `--minimized`）。升级前用
+   核心（必需）、桌面快捷方式、开机自动启动（HKCU Run 写入 `--minimized`，默认不勾选）。升级前用
    `taskkill /IM xSgent.exe /T /F` 结束旧进程；卸载保留 `%USERPROFILE%\.xsgent` 里的
    配置、会话和令牌。`.nsi` 以 UTF-8 保存，makensis 显式传 `/INPUTCHARSET UTF8`。
 6. **冻结后的沙箱 helper**：GUI 子系统 exe 没有控制台，受限令牌下的 cmd.exe 等控制台

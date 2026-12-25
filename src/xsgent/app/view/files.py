@@ -8,6 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from xsgent.winconsole import hidden_window_kwargs
+
 if TYPE_CHECKING:
     from xsgent.remote.client import RemoteWorkspace
 
@@ -149,7 +151,10 @@ async def list_files(
         return relative_lines(stdout, base, "/")
     try:
         process = await asyncio.create_subprocess_exec(
-            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **hidden_window_kwargs(),
         )
     except FileNotFoundError:
         return await asyncio.to_thread(walk_files, root, base)
@@ -247,7 +252,10 @@ async def search_text(
                 returncode, stdout = await workspace.exec(command, limit=LIST_LIMIT)
             else:
                 process = await asyncio.create_subprocess_exec(
-                    *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                    *command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    **hidden_window_kwargs(),
                 )
                 try:
                     stdout, _ = await asyncio.wait_for(process.communicate(), timeout=15)
@@ -311,6 +319,7 @@ async def git_bytes(root: Path, *command: str) -> bytes:
         cwd=root,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
+        **hidden_window_kwargs(),
     )
     assert process.stdout is not None
     try:

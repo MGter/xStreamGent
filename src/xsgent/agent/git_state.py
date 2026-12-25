@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from xsgent.config import xsgent_home
+from xsgent.winconsole import hidden_window_kwargs
 
 GIT_TIMEOUT = 60
 MAX_SHADOW_FILES = 5000
@@ -93,6 +94,7 @@ class Repo:
             capture_output=True,
             text=True,
             timeout=10,
+            **hidden_window_kwargs(),
         )
         if proc.returncode != 0:
             return []
@@ -154,6 +156,7 @@ class Repo:
                 text=True,
                 timeout=GIT_TIMEOUT,
                 input=input_text,
+                **hidden_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitStateError(f"git {args[0]} 执行失败：{exc}") from exc
@@ -170,6 +173,7 @@ def _real_repo_root(path: Path) -> Path | None:
             capture_output=True,
             text=True,
             timeout=10,
+            **hidden_window_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -198,7 +202,10 @@ def open_repo(root: Path, *, allow_shadow: bool = True) -> Repo | None:
     if not (git_dir / "HEAD").exists():
         git_dir.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            ["git", "init", "-q", "--bare", str(git_dir)], capture_output=True, timeout=30
+            ["git", "init", "-q", "--bare", str(git_dir)],
+            capture_output=True,
+            timeout=30,
+            **hidden_window_kwargs(),
         )
         repo.run("config", "core.bare", "false")
         info = git_dir / "info"

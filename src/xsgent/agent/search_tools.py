@@ -28,6 +28,7 @@ from xsgent.agent.tools import (
     ToolError,
     ToolRegistry,
 )
+from xsgent.winconsole import hidden_window_kwargs
 
 # Python 回退实现里不进入的目录
 SKIP_DIRS = frozenset(
@@ -123,6 +124,7 @@ async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        **hidden_window_kwargs(),
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=SEARCH_TIMEOUT_SECONDS)

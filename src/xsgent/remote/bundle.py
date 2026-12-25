@@ -27,6 +27,7 @@ from pathlib import Path
 import xsgent
 from xsgent.config import xsgent_home
 from xsgent.remote.protocol import RemoteError
+from xsgent.winconsole import hidden_window_kwargs
 
 MIN_PYTHON = (3, 12)
 RUNTIME_PYTHON = "3.13"
@@ -134,7 +135,14 @@ def _uv() -> str:
 
 def _run_local(argv: list[str], timeout: float = 600) -> str:
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        result = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            **hidden_window_kwargs(),
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RemoteError(f"执行 {argv[0]} 失败：{exc}") from exc
     if result.returncode != 0:

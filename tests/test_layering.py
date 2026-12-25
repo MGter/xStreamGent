@@ -15,6 +15,7 @@ _WEB_LEGACY_UI_IMPORTS: frozenset[str] = frozenset()
 # 0008 §3 模块前缀 → 层号（service/ 为独立 HTTP 练习服务，不纳入 L0–L4）。
 LAYER: tuple[tuple[str, int], ...] = (
     ("xsgent.paths", 0),
+    ("xsgent.winconsole", 0),
     ("xsgent.config", 0),
     ("xsgent.persona", 0),
     ("xsgent.identity", 0),

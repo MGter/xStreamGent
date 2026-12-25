@@ -23,6 +23,7 @@ from xsgent.agent.lsp.protocol import (
     read_message,
     uri_to_path,
 )
+from xsgent.winconsole import hidden_window_kwargs
 
 REQUEST_TIMEOUT = 60.0  # 首次请求要等服务器解析文件（大型 C++ 翻译单元可能较慢）
 SHUTDOWN_TIMEOUT = 5.0
@@ -112,6 +113,7 @@ class LspClient:
                 stderr=stderr,
                 cwd=self.root,
                 env=os.environ.copy(),
+                **hidden_window_kwargs(),
             )
         except OSError as exc:
             self._close_log()

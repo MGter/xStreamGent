@@ -885,7 +885,8 @@ def _common_options(func: Any) -> Any:
         default=None,
         help=(
             "权限预设：read-only 只读（命令在沙箱中执行但写入被拒）；"
-            "workspace-write 工作区和 /tmp 可写（命令在沙箱中执行）；"
+            f"workspace-write 工作区和 {'%TEMP%' if os.name == 'nt' else '/tmp'} 可写"
+            "（命令在沙箱中执行）；"
             "danger-full-access 跳过沙箱与审批并放开路径限制。"
             "未指定时新会话用 workspace-write，恢复会话沿用已保存状态。"
         ),

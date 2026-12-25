@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from xsgent.logs import get_logger
+from xsgent.winconsole import hidden_window_kwargs
 
 _log = get_logger(__name__)
 
@@ -292,6 +293,7 @@ class OfficePdfCache:
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **hidden_window_kwargs(),
                 )
                 try:
                     _, stderr = await asyncio.wait_for(

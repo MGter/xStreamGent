@@ -77,6 +77,11 @@ SYSTEM_PROMPT = (
 )
 
 
+def _is_windows() -> bool:
+    """运行命令的 shell 方言、可写临时目录与示例命令都随平台变化。"""
+    return os.name == "nt"
+
+
 def _permission_note(
     state: PermissionState,
     sandbox_backend: SandboxBackend | None,
@@ -94,8 +99,9 @@ def _permission_note(
             "danger-full-access) together with justification."
         )
     elif state.sandbox is SandboxMode.WORKSPACE_WRITE:
+        temp_dir = "its private temp directory" if _is_windows() else "/tmp"
         detail = (
-            "The sandbox mode is workspace-write: writes inside the workspace and /tmp "
+            f"The sandbox mode is workspace-write: writes inside the workspace and {temp_dir} "
             "run without approval. Writes outside are blocked by the sandbox; to go beyond "
             "the workspace, request one-time escalation with sandbox_permissions "
             "(danger-full-access) and justification."
@@ -129,9 +135,10 @@ def _permission_note(
 
 def _shell_note() -> str:
     """告诉模型 run_command 实际用哪种 shell 方言。"""
-    if os.name == "nt":
+    if _is_windows():
         return (
-            " Shell: run_command executes commands via cmd.exe /c on Windows; use cmd.exe syntax."
+            " Shell: run_command executes commands via cmd.exe /c on Windows; use cmd.exe "
+            "syntax and Windows paths, not POSIX shell utilities or Unix temp paths."
         )
     return " Shell: run_command executes commands via bash -c on POSIX."
 
@@ -177,34 +184,46 @@ def build_system_prompt(
                 "command_output(job_id=..., wait_seconds=...) over sleep."
             )
     if has_schedule:
+        os_scheduler = "Windows Task Scheduler" if _is_windows() else "cron or systemd timer"
         wait_lines.append(
             "- When the user asks to run something later, periodically, or after waiting N "
             "minutes (e.g. re-check or summarize after 10 minutes), prefer the built-in schedule "
             'tool (use kind="once" with delay_seconds for one-shot delays, and '
             'session_id="current" to continue in the current session) instead of blocking the '
             "turn with a long sleep, unless the user explicitly asks to configure an OS-level "
-            "cron or systemd timer."
+            f"{os_scheduler}."
         )
     schedule_guidance = ("\n".join(wait_lines) + "\n") if wait_lines else ""
+    shell_guidance = ""
+    if shell:
+        local_read_tools = (
+            "cmd.exe built-ins (type, dir, findstr)"
+            if _is_windows()
+            else "sed/cat/head/tail/grep/find/ls"
+        )
+        unbounded_search = (
+            "`dir /s C:\\` or scanning whole drives"
+            if _is_windows()
+            else "`find /` or `grep -r ~`"
+        )
+        shell_guidance = (
+            " Prefer read_file, grep, glob and list_dir (batched concurrently) over run_command "
+            f"with {local_read_tools} for local files so reads stay deduplicated and "
+            "ignore rules are respected.\n"
+            "- For ad-hoc commands on remote SSH hosts, prefer ssh_exec (reuses ControlMaster "
+            "connections and sets BatchMode/ConnectTimeout automatically) over hand-rolled ssh "
+            "options or askpass wrappers.\n"
+            f"- Avoid unbounded searches like {unbounded_search}; scope paths and depth. "
+            "When launching background processes over SSH, redirect stdio "
+            "(`</dev/null >/dev/null 2>&1`) so the SSH command returns immediately instead of "
+            "hanging until timeout."
+        )
     prompt = SYSTEM_PROMPT.format(
         agent_name=agent_name,
         user_name=user_name,
         analysis_tools=analysis,
         schedule_guidance=schedule_guidance,
-        shell_guidance=(
-            " Prefer read_file, grep, glob and list_dir (batched concurrently) over run_command "
-            "with sed/cat/head/tail/grep/find/ls for local files so reads stay deduplicated and "
-            "ignore rules are respected.\n"
-            "- For ad-hoc commands on remote SSH hosts, prefer ssh_exec (reuses ControlMaster "
-            "connections and sets BatchMode/ConnectTimeout automatically) over hand-rolled ssh "
-            "options or askpass wrappers.\n"
-            "- Avoid unbounded searches like `find /` or `grep -r ~`; scope paths and depth. "
-            "When launching background processes over SSH, redirect stdio "
-            "(`</dev/null >/dev/null 2>&1`) so the SSH command returns immediately instead of "
-            "hanging until timeout."
-            if shell
-            else ""
-        ),
+        shell_guidance=shell_guidance,
         shell_examples=", and read-only shell commands like git diff/status/log"
         if shell
         else "",

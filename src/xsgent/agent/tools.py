@@ -44,6 +44,7 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     classify_failure,
     validated_additional_writable_roots,
 )
+from xsgent.winconsole import hidden_window_kwargs
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     # ChatCompletionToolParam 是 OpenAI SDK 里 tools 参数每一项的类型
@@ -392,8 +393,9 @@ def shell_argv(command: str) -> list[str]:
 def _spawn_options() -> dict[str, Any]:
     """不同平台上创建独立进程组的参数。"""
     if IS_WINDOWS:
-        # Windows 没有 POSIX 会话：用新进程组隔离 Ctrl+C，超时用 taskkill /T 杀整棵树
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}  # pyright: ignore[reportAttributeAccessIssue]
+        # Windows 没有 POSIX 会话：用新进程组隔离 Ctrl+C，超时用 taskkill /T 杀整棵树；
+        # CREATE_NO_WINDOW 避免 GUI 桌面端的命令子进程弹出控制台窗口。
+        return hidden_window_kwargs(new_process_group=True)
     # POSIX：新会话让命令和它启动的子进程组成独立进程组，方便整组杀掉
     return {"start_new_session": True}
 

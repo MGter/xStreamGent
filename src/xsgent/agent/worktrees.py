@@ -40,6 +40,7 @@ from xsgent.agent.git_state import (
 )
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
+from xsgent.winconsole import hidden_window_kwargs
 
 WorktreeState = Literal[
     "creating", "active", "committed", "merging", "merged", "conflict", "discarded", "broken"
@@ -609,6 +610,7 @@ class WorktreeStore:
             capture_output=True,
             text=True,
             timeout=60,
+            **hidden_window_kwargs(),
         )
         if proc.returncode == 0:
             return True, diff, [], ""

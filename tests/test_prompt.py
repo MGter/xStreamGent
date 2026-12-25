@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
+import xsgent.prompt as prompt_module
 from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
 from xsgent.agent.sandbox_linux import SandboxBackend
 from xsgent.prompt import build_system_prompt
@@ -65,6 +68,38 @@ def test_prompt_mentions_platform_shell() -> None:
     prompt = build_system_prompt(PermissionState())
     expected = "cmd.exe /c" if os.name == "nt" else "bash -c"
     assert expected in prompt
+
+
+def test_prompt_windows_uses_windows_shell_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows 提示词不出现 /tmp、bash 工具或 cron/systemd 等 POSIX 文案。"""
+    monkeypatch.setattr(prompt_module, "_is_windows", lambda: True)
+    prompt = build_system_prompt(PermissionState(SandboxMode.WORKSPACE_WRITE))
+    assert "cmd.exe /c" in prompt
+    assert "private temp directory" in prompt
+    assert "type, dir, findstr" in prompt
+    assert "dir /s" in prompt
+    assert "Windows Task Scheduler" in prompt
+    assert "/tmp" not in prompt
+    assert "bash" not in prompt
+    assert "sed/cat/head/tail/grep/find/ls" not in prompt
+    assert "find /" not in prompt
+    assert "cron or systemd timer" not in prompt
+
+
+def test_prompt_posix_uses_posix_shell_guidance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX 提示词继续使用 bash 与 /tmp 说明，不混入 Windows 文案。"""
+    monkeypatch.setattr(prompt_module, "_is_windows", lambda: False)
+    prompt = build_system_prompt(PermissionState(SandboxMode.WORKSPACE_WRITE))
+    assert "bash -c" in prompt
+    assert "workspace and /tmp" in prompt
+    assert "sed/cat/head/tail/grep/find/ls" in prompt
+    assert "cron or systemd timer" in prompt
+    assert "cmd.exe" not in prompt
+    assert "private temp directory" not in prompt
 
 
 def test_prompt_orders_stable_sections_before_volatile_ones() -> None:

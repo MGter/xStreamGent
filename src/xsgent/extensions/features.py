@@ -35,6 +35,7 @@ from xsgent.agent.experts import AgentFeatures, ExpertSpec, HookDecision
 from xsgent.agent.tools import Tool, ToolContext, ToolError
 from xsgent.config import xsgent_home
 from xsgent.logs import get_logger
+from xsgent.winconsole import hidden_window_kwargs
 
 _log = get_logger("features")
 
@@ -332,6 +333,7 @@ class ShellHookRunner:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **hidden_window_kwargs(),
             )
         except OSError as exc:
             _log.warning("钩子 %s 启动失败：%s", hook.name, exc)

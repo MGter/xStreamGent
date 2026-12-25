@@ -11,7 +11,13 @@ import pytest
 from click.testing import CliRunner
 
 from xsgent.agent.board import TaskBoard
-from xsgent.agent.ipc import SessionIpcServer, call_session_ipc, socket_path_for
+from xsgent.agent.ipc import (
+    SessionIpcServer,
+    call_session_ipc,
+    find_active_session_socket,
+    ipc_supported,
+    socket_path_for,
+)
 from xsgent.agent.runtime import (
     ERR_AGENT_NOT_RESUMABLE,
     ERR_HOST_NOT_RUNNING,
@@ -136,7 +142,13 @@ def test_agent_offline_cli_and_host_not_running(
     assert payload["error"]["code"] == ERR_HOST_NOT_RUNNING
 
 
+def test_ipc_supported_on_current_platform() -> None:
+    """POSIX 走 Unix 域套接字、Windows 走命名管道，当前平台都应支持会话 IPC。"""
+    assert ipc_supported()
+
+
 async def test_session_ipc_roundtrip(tmp_path: Path) -> None:
+    """活跃会话 IPC 在本机控制端点上收发请求，关闭后端点文件被清理。"""
     sock = socket_path_for(tmp_path, "sess-test")
 
     async def handler(op: str, args: dict):
@@ -145,12 +157,47 @@ async def test_session_ipc_roundtrip(tmp_path: Path) -> None:
     server = SessionIpcServer(sock, handler)
     await server.start()
     try:
+        assert sock.exists()
+        assert find_active_session_socket(tmp_path) == sock
         resp = await call_session_ipc(sock, "agent.send", {"agent_id": "sub-1", "text": "go"})
         assert resp["ok"] is True
         assert resp["data"]["op"] == "agent.send"
+        # 同一服务端要能连续处理多个外部连接（一连接一请求）
+        second = await call_session_ipc(sock, "agent.wait", {"agent_ids": ["sub-1"]})
+        assert second["ok"] is True
+        assert second["data"]["args"] == {"agent_ids": ["sub-1"]}
     finally:
         await server.aclose()
     assert not sock.exists()
+
+
+async def test_session_ipc_wraps_handler_errors(tmp_path: Path) -> None:
+    """handler 抛普通异常时返回 INTERNAL_ERROR 信封，不让客户端只看到断连。"""
+    sock = socket_path_for(tmp_path, "sess-err")
+
+    async def handler(op: str, args: dict):
+        raise RuntimeError("boom")
+
+    server = SessionIpcServer(sock, handler)
+    await server.start()
+    try:
+        resp = await call_session_ipc(sock, "agent.send", {})
+        assert resp["ok"] is False
+        assert resp["error"]["code"] == "INTERNAL_ERROR"
+        assert "boom" in resp["error"]["message"]
+    finally:
+        await server.aclose()
+
+
+async def test_session_ipc_without_host_reports_not_running(tmp_path: Path) -> None:
+    """没有活跃会话时在线命令返回 HOST_NOT_RUNNING，而不是抛底层异常。"""
+    sock = socket_path_for(tmp_path, "sess-test")
+    with pytest.raises(AgentControlError) as caught:
+        await call_session_ipc(sock, "agent.send", {"agent_id": "sub-1", "text": "go"})
+    assert caught.value.code == ERR_HOST_NOT_RUNNING
+    with pytest.raises(AgentControlError) as caught2:
+        find_active_session_socket(tmp_path)
+    assert caught2.value.code == ERR_HOST_NOT_RUNNING
 
 
 async def test_swarm_task_scoped_worktrees_and_reuse(tmp_path: Path) -> None:

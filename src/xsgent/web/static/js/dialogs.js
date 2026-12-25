@@ -392,9 +392,27 @@ export async function settingsDialog() {
     if (extra.length) models.append(...extra.map((value) => h("option", { value })));
   };
   fillModels(data.models);
-  const modelField = (key, label, placeholder = "") => {
+  const bindModelList = (input) => {
+    input.setAttribute("list", "model-list");
+    input.autocomplete = "off";
+    // 浏览器 datalist 会按当前输入值过滤选项：已有模型名（尤其旧默认模型不在新来源列表里时）
+    // 聚焦后候选会被过滤到看不到其他选项。聚焦时先临时清空展示全部候选，未选择就失焦则还原原值。
+    let cleared = "";
+    input.addEventListener("focus", () => {
+      if (input.value) {
+        cleared = input.value;
+        input.value = "";
+      }
+    });
+    input.addEventListener("input", () => { cleared = ""; });
+    input.addEventListener("blur", () => {
+      if (cleared && !input.value) input.value = cleared;
+      cleared = "";
+    });
+  };
+  const modelField = (key, label, placeholder = "从列表选择或直接输入模型名") => {
     const field = text(key, label, { placeholder });
-    $("input", field).setAttribute("list", "model-list");
+    bindModelList($("input", field));
     return field;
   };
   const refresh = async (event) => {
@@ -452,7 +470,7 @@ export async function settingsDialog() {
   data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "" };
   const auxModelField = (key, label) => {
     const input = h("input", { value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
-    input.setAttribute("list", "model-list");
+    bindModelList(input);
     return h("label.field", {}, h("span", {}, label), input);
   };
   const tabs = {

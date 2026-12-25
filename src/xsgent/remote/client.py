@@ -40,6 +40,7 @@ from xsgent.remote.protocol import (
     encode,
 )
 from xsgent.remote.target import RemoteTarget
+from xsgent.winconsole import hidden_window_kwargs
 
 T = TypeVar("T")
 _log = get_logger("remote")
@@ -322,6 +323,7 @@ class RemoteWorkspace:
                         capture_output=True,
                         timeout=timeout,
                         env=self._ssh_env(),
+                        **hidden_window_kwargs(),
                     )
             else:
                 result = subprocess.run(
@@ -330,6 +332,7 @@ class RemoteWorkspace:
                     capture_output=True,
                     timeout=timeout,
                     env=self._ssh_env(),
+                    **hidden_window_kwargs(),
                 )
         except subprocess.TimeoutExpired as exc:
             raise RemoteError(f"连接 {self.target.display()} 超时（{timeout:g} 秒）") from exc
@@ -404,6 +407,7 @@ class RemoteWorkspace:
                 stderr=asyncio.subprocess.PIPE,
                 limit=MAX_LINE_BYTES,
                 env=env,
+                **hidden_window_kwargs(),
             )
         except OSError as exc:
             raise RemoteError(f"无法启动远程连接：{exc}") from exc

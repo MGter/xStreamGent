@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from xsgent import __version__
 from xsgent.paths import xsgent_home
+from xsgent.winconsole import ensure_hidden_console
 
 if TYPE_CHECKING:
     from xsgent.desktop.instance import SingleInstance
@@ -151,6 +152,9 @@ def _ensure_streams(*, prefer_log: bool) -> None:
 def _run_serve(args: argparse.Namespace) -> int:
     """服务子进程模式：直接在本进程里跑 ``xsgent web``（不经过 click，也不自动开浏览器）。"""
     _ensure_streams(prefer_log=True)
+    # 冻结态是 GUI 子系统进程，没有控制台：分配隐藏控制台，让 git / rg / 命令等子进程继承，
+    # 否则每个控制台子进程都会在桌面上弹出一个黑框。
+    ensure_hidden_console()
     from xsgent.agent.session import set_writer_kind
     from xsgent.config import ConfigError, load_settings
     from xsgent.web.server import serve

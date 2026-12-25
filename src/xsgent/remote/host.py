@@ -29,6 +29,7 @@ from xsgent.remote.protocol import (
     encode,
     policy_from_json,
 )
+from xsgent.winconsole import hidden_window_kwargs
 
 EXEC_ALLOWED = frozenset({"git", "rg"})
 
@@ -158,6 +159,7 @@ class Host:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            **hidden_window_kwargs(),
         )
         try:
             stdout, _ = await asyncio.wait_for(

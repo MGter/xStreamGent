@@ -23,6 +23,7 @@ from typing import Any
 
 from xsgent.llm import TokenUsage
 from xsgent.status import is_verify_command
+from xsgent.winconsole import hidden_window_kwargs
 
 SCHEMA_VERSION = 1
 _MAX_TARGET_PATHS = 20
@@ -98,6 +99,7 @@ def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
                 text=True,
                 timeout=3,
                 check=False,
+                **hidden_window_kwargs(),
             )
             if st.returncode == 0 and st.stdout.strip():
                 dirty = True
@@ -107,6 +109,7 @@ def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
                     capture_output=True,
                     timeout=5,
                     check=False,
+                    **hidden_window_kwargs(),
                 )
                 if diff.returncode == 0:
                     h = hashlib.sha256()

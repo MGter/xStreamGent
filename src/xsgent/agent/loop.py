@@ -176,6 +176,7 @@ from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
 )
 from xsgent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool  # 任务活动
+from xsgent.winconsole import hidden_window_kwargs
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
@@ -1297,6 +1298,7 @@ class Agent:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                **hidden_window_kwargs(),
             )
             try:
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
@@ -4169,7 +4171,11 @@ class Agent:
     async def _ensure_ipc_server(self, session: Session) -> None:
         if self._ipc_server is not None or session.path is None:
             return
-        from xsgent.agent.ipc import SessionIpcServer, socket_path_for
+        from xsgent.agent.ipc import SessionIpcServer, ipc_supported, socket_path_for
+
+        if not ipc_supported():
+            _log.debug("会话 IPC 跳过：当前平台不支持本地 IPC 传输")
+            return
 
         async def _dispatch(op: str, args: dict[str, Any]) -> dict[str, Any]:
             if op == "agent.list":

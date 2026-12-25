@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from xsgent.agent.tools import Tool, ToolContext, ToolError
 from xsgent.extensions.api import PluginContext, PluginContribution, PluginError
 from xsgent.extensions.builtin import media_analysis as analysis
+from xsgent.winconsole import hidden_window_kwargs
 
 DEFAULT_FFPROBE = "ffprobe"
 DEFAULT_TIMEOUT_SECONDS = 120.0
@@ -64,6 +65,7 @@ async def run_process(argv: list[str], timeout: float) -> tuple[int, bytes, byte
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **hidden_window_kwargs(),
         )
     except FileNotFoundError as exc:
         raise ToolError(INSTALL_HINT) from exc

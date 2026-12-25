@@ -17,6 +17,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from xsgent.config import xsgent_home
+from xsgent.winconsole import hidden_window_kwargs
 
 INSTRUCTION_FILENAMES = ("AGENTS.md", "XSGENT.md")
 MAX_INSTRUCTION_FILE_CHARS = 16_000
@@ -54,6 +55,7 @@ def _git(cwd: Path, *args: str) -> str | None:
             errors="replace",
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
+            **hidden_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None

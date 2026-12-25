@@ -63,7 +63,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
 
 LangString DESC_CORE ${LANG_SIMPCHINESE} "xSgent 桌面端：后台挂起本地 Web 服务 + 托盘图标，点击用系统浏览器打开界面。"
 LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "在桌面创建 xSgent 快捷方式。"
-LangString DESC_AUTOSTART ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台挂起服务并常驻托盘（不弹出界面）。"
+LangString DESC_AUTOSTART ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台挂起服务并常驻托盘（不弹出界面）。默认不勾选，需要时再勾上。"
 
 Function .onInit
   ; 只支持 64 位 Windows（打包产物为 x64；ARM64 Windows 可通过 x64 仿真运行）
@@ -105,6 +105,14 @@ Function CheckDirectory
   StrCmp $0 "$TEMP" invalid
   IfFileExists "$0\${MARKER}\*.*" invalid
   IfFileExists "$0\${MARKER}" valid
+  ; 兼容 0.5.1 及更早版本安装的目录：当时还没有安装标记，但具备完整旧版安装结构
+  IfFileExists "$0\${APP_EXE}\*.*" not_legacy
+  ${If} ${FileExists} "$0\${APP_EXE}"
+  ${AndIf} ${FileExists} "$0\uninstall.exe"
+  ${AndIf} ${FileExists} "$0\_internal\*.*"
+    Goto valid
+  ${EndIf}
+  not_legacy:
   IfFileExists "$0\*.*" 0 valid
   ClearErrors
   FindFirst $1 $2 "$0\*.*"
@@ -227,7 +235,8 @@ Section "桌面快捷方式" SEC_DESKTOP
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
-Section "开机自动启动（后台常驻托盘）" SEC_AUTOSTART
+; /o：默认不勾选，需要开机自启的用户在组件页手动勾选
+Section /o "开机自动启动（后台常驻托盘）" SEC_AUTOSTART
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
 SectionEnd
 
@@ -252,6 +261,7 @@ Section "Uninstall"
     Abort "缺少有效安装标记，已停止卸载。"
   !insertmacro PrepareUpdate
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\xsgent-cli.exe"
   Delete "$INSTDIR\uninstall.exe"
   IfErrors 0 +2
     Abort "无法删除程序文件，请关闭程序后重新卸载。"
