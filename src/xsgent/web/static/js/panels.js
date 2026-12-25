@@ -31,14 +31,23 @@ let sessionsQueued = false;
 let hoverPrefetchTimer = 0;
 let collapsed = null;
 let workspaceOrder = null;
+let pinnedSessions = null;
 let knownWorkspaces = [];
 let hiddenWorkspaces = new Set();
 let draggingWorkspace = null;
+let draggingPinnedId = null;
 let pendingReveal = null;
 let locateTimer = 0;
 export const getSessionRows = () => sessionRows;
 export function setWorkspaceOrder(order) {
   workspaceOrder = Array.isArray(order) ? [...order] : [];
+  if (sessionRows.length || knownWorkspaces.length) drawSessions();
+}
+export function setPinnedSessions(pinned) {
+  pinnedSessions = Array.isArray(pinned)
+    ? [...new Set(pinned.filter((id) => typeof id === "string" && id))]
+    : [];
+  drawPinned();
   if (sessionRows.length || knownWorkspaces.length) drawSessions();
 }
 export function setWorkspacesState({ known, hidden } = {}) {
@@ -54,12 +63,30 @@ function sortWorkspaceKeys(keys, order) {
     return ra !== rb ? ra - rb : a.localeCompare(b);
   });
 }
-function mergeWorkspaceOrder(saved, visibleOrder) {
-  const deduped = [...new Set(visibleOrder.filter(Boolean))];
+export function mergeOrderedIds(saved, visibleOrder) {
+  const deduped = [...new Set((visibleOrder ?? []).filter(Boolean))];
   const visible = new Set(deduped);
   const base = [...new Set([...(saved ?? []), ...deduped])];
   let index = 0;
   return base.map((key) => (visible.has(key) ? deduped[index++] : key));
+}
+export function reorderIds(ids, source, target, after = false) {
+  if (!source || !target || source === target) return null;
+  const next = [...ids];
+  const from = next.indexOf(source);
+  if (from === -1) return null;
+  next.splice(from, 1);
+  let to = next.indexOf(target);
+  if (to === -1) return null;
+  if (after) to += 1;
+  next.splice(to, 0, source);
+  return next;
+}
+export function applyPinnedChange(current, sessionId, pinned) {
+  const list = [...new Set((current ?? []).filter(Boolean))];
+  if (!sessionId) return list;
+  if (pinned) return list.includes(sessionId) ? list : [...list, sessionId];
+  return list.filter((id) => id !== sessionId);
 }
 const sessionList = h("div.list");
 const sessionFilter = h("input", {
@@ -225,6 +252,135 @@ function drawSchedules() {
 }
 drawSchedules();
 
+// ---- 置顶任务（位于定时任务与项目中间，支持拖动排序，新加项排在末尾） -----------------
+
+let pinnedOpen = store("pinned-open") ?? true;
+const pinnedCount = h("span.side-section-count");
+const pinnedList = h("div.pinned-list");
+const pinnedChevron = h("span.side-section-chevron", { ariaHidden: "true" }, icon("chevron"));
+const pinnedToggleHead = h("button.side-section-toggle", {
+  type: "button",
+  ariaExpanded: String(pinnedOpen),
+  onclick: () => {
+    pinnedOpen = store("pinned-open", !pinnedOpen);
+    drawPinned();
+  },
+}, h("span.side-section-label", {}, "置顶"), pinnedCount, pinnedChevron);
+const pinnedBox = h("div.side-section.side-pinned", {},
+  h("div.side-section-head", {}, pinnedToggleHead),
+  pinnedList);
+
+async function toggleSessionPin(sessionId, pinned) {
+  const previous = [...(pinnedSessions ?? state.hello?.pinnedSessions ?? [])];
+  const next = applyPinnedChange(previous, sessionId, pinned);
+  if (next.length === previous.length && next.every((id, index) => id === previous[index])) return;
+  pinnedSessions = next;
+  drawPinned();
+  drawSessions();
+  const saved = await attempt(api.call("session.pin", { session: sessionId, pinned }));
+  if (!saved) {
+    pinnedSessions = previous;
+    drawPinned();
+    drawSessions();
+    return;
+  }
+  pinnedSessions = saved;
+  drawPinned();
+  drawSessions();
+}
+
+async function commitPinnedOrder(nextVisible, currentVisible) {
+  if (nextVisible.every((id, index) => id === currentVisible[index])) return;
+  const previous = [...(pinnedSessions ?? state.hello?.pinnedSessions ?? [])];
+  pinnedSessions = mergeOrderedIds(previous, nextVisible);
+  drawPinned();
+  const saved = await attempt(api.call("sessions.reorder_pinned", { order: nextVisible }));
+  if (!saved) {
+    pinnedSessions = previous;
+    drawPinned();
+    return;
+  }
+  pinnedSessions = saved;
+}
+
+function drawPinned() {
+  pinnedSessions ??= [...(state.hello?.pinnedSessions ?? [])];
+  const byId = new Map(sessionRows.map((row) => [row.id, row]));
+  const allPinnedRows = pinnedSessions
+    .map((id) => byId.get(id))
+    .filter((row) => row && !row.archived);
+  const visibleRows = sessionView.filter
+    ? allPinnedRows.filter((row) => `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter))
+    : allPinnedRows;
+  if (sessionView.filter && visibleRows.length && !pinnedOpen) {
+    pinnedOpen = store("pinned-open", true);
+  }
+  pinnedCount.textContent = allPinnedRows.length ? String(allPinnedRows.length) : "";
+  pinnedBox.classList.toggle("collapsed", !pinnedOpen);
+  pinnedToggleHead.setAttribute("aria-expanded", String(pinnedOpen));
+  pinnedList.hidden = !pinnedOpen;
+  if (!visibleRows.length) {
+    const emptyText = allPinnedRows.length && sessionView.filter
+      ? "没有匹配的置顶任务"
+      : "暂无置顶任务，点击任务右侧 ↑ 置顶";
+    pinnedList.replaceChildren(h("p.dim.pinned-empty", {}, emptyText));
+    return;
+  }
+  const visibleIds = visibleRows.map((row) => row.id);
+  const canDrag = visibleIds.length > 1;
+  const clearDropMarks = () => {
+    for (const el of pinnedList.querySelectorAll(".drop-before, .drop-after")) {
+      el.classList.remove("drop-before", "drop-after");
+    }
+  };
+  pinnedList.replaceChildren(...visibleRows.map((row) => {
+    const el = sessionRow(row, { pinnedSection: true, draggable: canDrag });
+    if (canDrag) {
+      el.addEventListener("dragstart", (event) => {
+        if (event.target.closest?.(".session-actions, button.icon-button")) {
+          event.preventDefault();
+          return;
+        }
+        draggingPinnedId = row.id;
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", row.id);
+        setTimeout(() => el.classList.add("dragging"), 0);
+      });
+      el.addEventListener("dragover", (event) => {
+        if (!draggingPinnedId || draggingPinnedId === row.id) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        const rect = el.getBoundingClientRect();
+        const after = event.clientY > rect.top + rect.height / 2;
+        clearDropMarks();
+        el.classList.toggle("drop-after", after);
+        el.classList.toggle("drop-before", !after);
+      });
+      el.addEventListener("dragleave", (event) => {
+        if (!el.contains(event.relatedTarget)) el.classList.remove("drop-before", "drop-after");
+      });
+      el.addEventListener("drop", (event) => {
+        if (!draggingPinnedId || draggingPinnedId === row.id) return;
+        event.preventDefault();
+        const rect = el.getBoundingClientRect();
+        const after = el.classList.contains("drop-after") || event.clientY > rect.top + rect.height / 2;
+        const source = draggingPinnedId;
+        draggingPinnedId = null;
+        clearDropMarks();
+        const nextVisible = reorderIds(visibleIds, source, row.id, after);
+        if (nextVisible) commitPinnedOrder(nextVisible, visibleIds);
+      });
+      el.addEventListener("dragend", () => {
+        draggingPinnedId = null;
+        el.classList.remove("dragging");
+        clearDropMarks();
+      });
+    }
+    return el;
+  }));
+}
+drawPinned();
+
 let projectsOpen = store("projects-open") ?? true;
 const projectsHeadLabel = h("span.side-section-label", {}, "项目");
 const projectsCount = h("span.side-section-count");
@@ -251,6 +407,7 @@ sessionsPanel.append(
   h("div.side-top", {}, newSessionBtn, h("div.side-quick", {}, newDirBtn, archivedQuickBtn)),
   h("div.search", {}, sessionFilter),
   scheduleBox,
+  pinnedBox,
   projectsBox);
 sessionsPanel.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
@@ -299,17 +456,19 @@ export function markActiveSessions() {
   const openSet = hooks.openSessions ? hooks.openSessions() : new Set();
   const currentRow = currentId ? sessionRows.find((row) => row.id === currentId) : null;
   const currentWorkspace = sessionView.sort === "workspace" ? (currentRow?.workspace ?? "") : "";
-  for (const el of sessionList.children) {
-    const sid = el.dataset?.sessionId;
-    if (sid) {
-      const isCurrent = sid === currentId;
-      el.classList.toggle("current", isCurrent);
-      el.classList.toggle("open", !isCurrent && openSet.has(sid));
-      continue;
-    }
-    const ws = el.dataset?.workspace;
-    if (ws) {
-      el.classList.toggle("has-current", Boolean(currentWorkspace) && ws === currentWorkspace);
+  for (const container of [pinnedList, sessionList]) {
+    for (const el of container.children) {
+      const sid = el.dataset?.sessionId;
+      if (sid) {
+        const isCurrent = sid === currentId;
+        el.classList.toggle("current", isCurrent);
+        el.classList.toggle("open", !isCurrent && openSet.has(sid));
+        continue;
+      }
+      const ws = el.dataset?.workspace;
+      if (ws) {
+        el.classList.toggle("has-current", Boolean(currentWorkspace) && ws === currentWorkspace);
+      }
     }
   }
 }
@@ -423,7 +582,7 @@ function scheduleHoverPrefetch(id) {
   }, 45);
 }
 
-function sessionRow(row) {
+function sessionRow(row, { pinnedSection = false, pinnedIds = new Set(), draggable = false } = {}) {
   const title = row.title === row.id.slice(-8) ? "新会话" : row.title; // 还没起名时服务端给的是 ID 尾巴
   const rename = async () => {
     const name = await promptText("重命名会话", title);
@@ -433,25 +592,53 @@ function sessionRow(row) {
     const done = await attempt(api.call("session.archive", { session: row.id, archived: !row.archived }).then(() => true));
     if (done) toast(row.archived ? "已恢复到会话列表" : "已归档；可在“已归档”里查看和恢复");
   };
-  const more = iconButton("more", "更多操作", () => openMenu(more, [
-    { icon: "edit", label: "重命名", onclick: rename },
-    { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
-    { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
-  ]));
-  const archiveButton = row.archived
-    ? iconButton("unarchive", "恢复", archive)
-    : iconButton("archive", "归档", archive);
+  const isPinned = pinnedIds.has(row.id);
+  const actions = [];
+  if (pinnedSection) {
+    actions.push(iconButton("down", "取消置顶", (event) => {
+      event.stopPropagation();
+      toggleSessionPin(row.id, false);
+    }, "session-unpin"));
+  } else {
+    if (!row.archived) {
+      actions.push(iconButton(
+        isPinned ? "down" : "up",
+        isPinned ? "取消置顶" : "置顶",
+        (event) => {
+          event.stopPropagation();
+          toggleSessionPin(row.id, !isPinned);
+        },
+        isPinned ? "session-pin is-pinned" : "session-pin",
+      ));
+    }
+    const archiveButton = row.archived
+      ? iconButton("unarchive", "恢复", archive)
+      : iconButton("archive", "归档", archive);
+    const more = iconButton("more", "更多操作", () => openMenu(more, [
+      { icon: "edit", label: "重命名", onclick: rename },
+      { icon: "layout", label: "在旁边打开", onclick: () => hooks.openBeside(row.id) },
+      { icon: "copy", label: "复制会话 ID", hint: row.id, onclick: () => copyText(row.id) },
+    ]));
+    actions.push(archiveButton, more);
+  }
   const where = row.id === state.meta?.id ? ".current" : hooks.openSessions().has(row.id) ? ".open" : "";
+  const rowCls = pinnedSection ? ".row.pinned-row" + where : ".row" + where;
   const indicator = row.badge?.kind === "running"
     ? h("span.session-ring", { title: row.badge.text })
     : row.badge
       ? h("span.session-dot." + row.badge.kind, { title: row.badge.text })
       : null;
   const projectLabel = pathBaseName(row.place) || row.place;
-  return h("div.row" + where, { "data-session-id": row.id },
+  const mainTitle = [
+    title,
+    new Date(row.updated * 1000).toLocaleString("zh-CN"),
+    `${row.remote ? row.remote + ":" : ""}${row.workspace}`,
+    pinnedSection && draggable ? "拖动调整置顶顺序" : "",
+  ].filter(Boolean).join("\n");
+  return h("div" + rowCls, { "data-session-id": row.id, draggable: pinnedSection ? draggable : undefined },
     h("button.main", {
       type: "button",
-      title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`,
+      title: mainTitle,
       onpointerenter: () => scheduleHoverPrefetch(row.id),
       onfocus: () => scheduleHoverPrefetch(row.id),
       onclick: () => hooks.openSession(row.id),
@@ -459,9 +646,9 @@ function sessionRow(row) {
       indicator,
       h("span.main-text", {},
         h("span.title", {}, title),
-        sessionView.sort === "time" ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, projectLabel) : null),
+        (pinnedSection || sessionView.sort === "time") ? h("span.dim.sub", {}, row.remote ? h("span.blue", {}, `${row.remote}:`) : null, projectLabel) : null),
       h("span.dim.when", {}, row.badge?.kind === "approval" ? "审批" : relativeTime(row.updated))),
-    h("span.session-actions", {}, archiveButton, more));
+    h("span.session-actions", {}, ...actions));
 }
 
 /** 时间分组：今天 / 昨天 / 近 7 天 / 更早。 */
@@ -473,6 +660,9 @@ function periodOf(seconds) {
 function drawSessions() {
   collapsed ??= new Set(state.hello?.collapsed ?? []);
   workspaceOrder ??= [...(state.hello?.workspaceOrder ?? [])];
+  pinnedSessions ??= [...(state.hello?.pinnedSessions ?? [])];
+  drawPinned();
+  const pinnedSet = new Set(pinnedSessions);
   viewMenu.classList.toggle("active", sessionView.archived);
   archivedQuickBtn.classList.toggle("active", sessionView.archived);
   projectsHeadLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "项目" : "最近会话";
@@ -487,7 +677,7 @@ function drawSessions() {
       const period = periodOf(row.updated);
       const title = period === last ? [] : [h("h4.group", {}, period)];
       last = period;
-      return [...title, sessionRow(row)];
+      return [...title, sessionRow(row, { pinnedIds: pinnedSet })];
     }));
   } else {
     const groups = new Map();
@@ -522,7 +712,7 @@ function drawSessions() {
     const commitOrder = async (nextVisible) => {
       if (nextVisible.every((key, index) => key === orderedKeys[index])) return;
       const previous = workspaceOrder;
-      workspaceOrder = mergeWorkspaceOrder(workspaceOrder, nextVisible);
+      workspaceOrder = mergeOrderedIds(workspaceOrder, nextVisible);
       drawSessions();
       const saved = await attempt(api.call("workspaces.reorder", { order: nextVisible }));
       if (!saved) {
@@ -610,22 +800,15 @@ function drawSessions() {
         const source = draggingWorkspace;
         draggingWorkspace = null;
         clearDropMarks();
-        const nextVisible = [...orderedKeys];
-        const from = nextVisible.indexOf(source);
-        if (from === -1) return;
-        nextVisible.splice(from, 1);
-        let to = nextVisible.indexOf(workspace);
-        if (to === -1) return;
-        if (after) to += 1;
-        nextVisible.splice(to, 0, source);
-        commitOrder(nextVisible);
+        const nextVisible = reorderIds(orderedKeys, source, workspace, after);
+        if (nextVisible) commitOrder(nextVisible);
       });
       wrap.addEventListener("dragend", () => {
         draggingWorkspace = null;
         wrap.classList.remove("dragging");
         clearDropMarks();
       });
-      return [wrap, ...(closed ? [] : members.map(sessionRow))];
+      return [wrap, ...(closed ? [] : members.map((member) => sessionRow(member, { pinnedIds: pinnedSet })))];
     }));
   }
   const countNum = sessionView.sort === "time" || sessionView.archived ? rows.length : renderedGroups;

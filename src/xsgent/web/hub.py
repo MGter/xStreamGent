@@ -49,15 +49,19 @@ from xsgent.app.preferences import (
     load_collapsed_workspaces,
     load_hidden_workspaces,
     load_known_workspaces,
+    load_pinned_sessions,
     load_tui_settings,
     load_web_panels,
     load_workspace_order,
     merge_known_workspaces,
+    merge_pinned_sessions,
     merge_workspace_order,
     save_collapsed_workspaces,
+    save_pinned_sessions,
     save_settings,
     save_web_panel,
     save_workspace_order,
+    set_session_pinned,
     set_workspace_hidden,
 )
 from xsgent.app.settings import SettingsSaveRequest, save_all_settings
@@ -143,6 +147,24 @@ _SUBAGENT_POLL_SECONDS = 0.5
 _EXTERNAL_POLL_SECONDS = 2.0  # 检查会话是否被别处（TUI / 命令行）写过的间隔
 _ARGS_MAX_CHARS = 100_000
 _PREWARM_SESSION_COUNT = 10  # 启动后后台静默预热的最近会话数
+
+
+_LIVE_PHASE_LABELS: dict[str, str] = {
+    "thinking": "思考中",
+    "responding": "输出中",
+    "reading": "读取中",
+    "searching": "检索中",
+    "editing": "编辑中",
+    "executing": "执行中",
+    "verifying": "校验中",
+    "delegating": "委派中",
+    "compacting": "压缩中",
+    "waiting": "等待中",
+    "awaiting_approval": "待审批",
+    "done": "已完成",
+    "error": "出错",
+    "idle": "空闲",
+}
 
 
 class HubError(Exception):
@@ -346,7 +368,7 @@ class View:
                 "unread": False,
                 "phaseKind": "awaiting_approval",
                 "label": "待审批",
-                "detail": f"等待审批 {tool_name}" if tool_name else "等待确认",
+                "detail": tool_name or "等待确认",
                 "elapsed": round(float(self.renderer.status_payload().get("turn") or 0.0), 1),
                 "staged": len(self.staged),
                 "queued": len(self.queue),
@@ -355,8 +377,15 @@ class View:
             }
         if self.running:
             st = self.renderer.status_payload()
-            kind = str(st.get("kind") or "thinking")
-            label = str(st.get("label") or "运行中")
+            kind = str(st.get("kind") or "")
+            if not kind or kind == "idle":
+                kind = "thinking"
+            raw_label = str(st.get("label") or "")
+            label = (
+                "评估目标"
+                if raw_label == "评估目标"
+                else _LIVE_PHASE_LABELS.get(kind, "运行中")
+            )
             detail = str(st.get("detail") or "")
             if not detail and self.renderer.last_call is not None and kind in (
                 "reading",
@@ -1153,6 +1182,7 @@ class Hub:
             "workspaceOrder": load_workspace_order(),
             "knownWorkspaces": load_known_workspaces(),
             "hiddenWorkspaces": sorted(load_hidden_workspaces()),
+            "pinnedSessions": load_pinned_sessions(),
             "avatars": persona.avatar_urls(),
             "sessionPanels": load_web_panels(),
         }
@@ -1531,6 +1561,35 @@ class Hub:
         if not session.archived:
             self._remember_workspace(session.cwd, remote=session.remote, unhide=True)
         self._synced(session)
+
+    async def op_session__pin(self, client: Client, args: dict[str, Any]) -> list[str]:
+        """置顶或取消置顶指定会话；新置顶项放到末尾并广播最新置顶顺序。"""
+        del client
+        session_id = _text(args, "session").strip()
+        if not session_id:
+            raise HubError("参数 session 不能为空")
+        pinned = bool(args.get("pinned", True))
+        if pinned:
+            session = self._loaded(session_id)
+            if session.archived:
+                raise HubError("已归档会话无法置顶，请先恢复")
+        updated, changed = set_session_pinned(session_id, pinned)
+        if changed:
+            self.broadcast({"type": "pinnedSessions", "pinned": updated})
+        return updated
+
+    async def op_sessions__reorder_pinned(
+        self, client: Client, args: dict[str, Any]
+    ) -> list[str]:
+        """更新置顶会话顺序；未显示的置顶项留在原槽位。"""
+        del client
+        raw = args.get("order")
+        if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+            raise HubError("无效的置顶会话顺序")
+        saved = merge_pinned_sessions(load_pinned_sessions(), raw)
+        save_pinned_sessions(saved)
+        self.broadcast({"type": "pinnedSessions", "pinned": saved})
+        return saved
 
     def _synced(self, session: Session) -> None:
         view = self.views.get(session.id)

@@ -34,6 +34,7 @@ const PHASE_LABELS = {
   executing: "执行中",
   verifying: "校验中",
   delegating: "委派中",
+  compacting: "压缩中",
   waiting: "等待中",
   awaiting_approval: "待审批",
   done: "已完成",
@@ -186,14 +187,17 @@ function statusGlyph(status) {
   return h("span.sa-status-mark.idle", { ariaHidden: "true" }, "·");
 }
 
-function phaseTextOf(row) {
-  if (row.state) return row.state;
-  return PHASE_LABELS[row.phaseKind] ?? STATUS_LABELS[row.status] ?? "";
+export function phaseTextOf(row) {
+  if (row.status === "running") {
+    return PHASE_LABELS[row.phaseKind] ?? (row.state || STATUS_LABELS.running);
+  }
+  return row.state || PHASE_LABELS[row.phaseKind] || STATUS_LABELS[row.status] || "";
 }
 
 function phaseGlyph(kind) {
   switch (kind) {
     case "thinking":
+    case "compacting":
       return h("span.sa-think-dots", { ariaHidden: "true" }, h("span"), h("span"), h("span"));
     case "responding":
       return h("span.sa-cursor", { ariaHidden: "true" });

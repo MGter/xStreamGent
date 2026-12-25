@@ -238,13 +238,18 @@ def order_workspaces(keys: Iterable[str], saved: list[str]) -> list[str]:
     return ordered
 
 
-def merge_workspace_order(saved: list[str], visible_order: list[str]) -> list[str]:
-    """用新排好的可见子集更新全局顺序；当前没显示的工作区留在原槽位。"""
+def _merge_ordered_ids(saved: list[str], visible_order: list[str]) -> list[str]:
+    """用新排好的可见子集更新全局顺序；当前没显示的项留在原槽位。"""
     deduped = list(dict.fromkeys(item for item in visible_order if item))
     visible = set(deduped)
     base = list(dict.fromkeys([*saved, *deduped]))
     slots = iter(deduped)
     return [next(slots) if key in visible else key for key in base]
+
+
+def merge_workspace_order(saved: list[str], visible_order: list[str]) -> list[str]:
+    """用新排好的可见子集更新全局顺序；当前没显示的工作区留在原槽位。"""
+    return _merge_ordered_ids(saved, visible_order)
 
 
 def move_workspace_order(
@@ -260,6 +265,48 @@ def move_workspace_order(
     reordered = list(visible_order)
     reordered[index], reordered[other] = reordered[other], reordered[index]
     return merge_workspace_order(saved, reordered)
+
+
+def _pinned_sessions_path() -> Path:
+    return xsgent_home() / "tui" / "pinned-sessions.json"
+
+
+def load_pinned_sessions() -> list[str]:
+    """置顶会话有序 ID 列表（全局持久化，新置顶追加在末尾）。"""
+    try:
+        data = json.loads(_pinned_sessions_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return list(dict.fromkeys(item for item in data if isinstance(item, str) and item))
+
+
+def save_pinned_sessions(pinned: list[str]) -> list[str]:
+    cleaned = list(dict.fromkeys(item for item in pinned if isinstance(item, str) and item))
+    _write(_pinned_sessions_path(), cleaned)
+    return cleaned
+
+
+def set_session_pinned(session_id: str, pinned: bool) -> tuple[list[str], bool]:
+    """置顶或取消置顶指定会话；新置顶项放到末尾，返回 (最新列表, 是否发生变化)。"""
+    current = load_pinned_sessions()
+    had = session_id in current
+    if pinned:
+        if had:
+            return current, False
+        current.append(session_id)
+    else:
+        if not had:
+            return current, False
+        current = [item for item in current if item != session_id]
+    save_pinned_sessions(current)
+    return current, True
+
+
+def merge_pinned_sessions(saved: list[str], visible_order: list[str]) -> list[str]:
+    """用拖动后的可见置顶列表更新全局置顶顺序；不可见（如已归档/被过滤）项保留原槽位。"""
+    return _merge_ordered_ids(saved, visible_order)
 
 
 def _theme_path() -> Path:

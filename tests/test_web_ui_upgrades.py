@@ -20,6 +20,7 @@ from pydantic import SecretStr
 from websockets.asyncio.client import ClientConnection, connect
 
 from xsgent import persona
+from xsgent.agent.approval import ApprovalRequest
 from xsgent.agent.session import Session, SessionStore
 from xsgent.app import preferences
 from xsgent.attachments import (
@@ -29,9 +30,9 @@ from xsgent.attachments import (
 )
 from xsgent.config import Settings, xsgent_home
 from xsgent.remote import active as remote_active
-from xsgent.status import StatusPhase
+from xsgent.status import StatusActivity, StatusPhase
 from xsgent.web import hub as hub_module
-from xsgent.web.hub import Hub, QueuedInput, StagedMessage
+from xsgent.web.hub import Hub, PendingApproval, QueuedInput, StagedMessage
 from xsgent.web.server import _listen, create_app
 
 TOKEN = "u" * 40
@@ -738,6 +739,111 @@ async def test_live_payload_subagent_tree_and_watch_signature(
                 await watcher
 
 
+async def test_live_payload_separates_status_label_and_detail(site: Site) -> None:
+    """live_payload() 顶部 label 仅保留纯状态，detail 单独放内容字段，避免上下重复。"""
+    async with site.browser() as browser:
+        session_id = (await browser.call("session.open", session=""))["meta"]["id"]
+        view = site.hub.views[session_id]
+        dummy_task = asyncio.create_task(asyncio.sleep(10))
+        view.task = dummy_task
+        try:
+            view.renderer.start_status()
+
+            view.renderer.activity(StatusActivity.THINKING, "- Maybe add a summary generation")
+            live = view.live_payload()
+            assert live["phaseKind"] == "thinking"
+            assert live["label"] == "思考中"
+            assert live["detail"] == "- Maybe add a summary generation"
+
+            view.renderer.activity(StatusActivity.EXECUTING, "mcp__openviking__search")
+            live = view.live_payload()
+            assert live["phaseKind"] == "executing"
+            assert live["label"] == "执行中"
+            assert live["detail"] == "mcp__openviking__search"
+
+            view.renderer.activity(StatusActivity.READING, "src/xsgent/web/hub.py")
+            live = view.live_payload()
+            assert live["phaseKind"] == "reading"
+            assert live["label"] == "读取中"
+            assert live["detail"] == "src/xsgent/web/hub.py"
+
+            view.renderer.status(StatusPhase.EVALUATING, "")
+            live = view.live_payload()
+            assert live["phaseKind"] == "verifying"
+            assert live["label"] == "评估目标"
+            assert live["detail"] == ""
+
+            pending = PendingApproval(
+                request=ApprovalRequest(
+                    request_id="apr_1",
+                    session_id=session_id,
+                    tool_name="write_file",
+                    reason="写入文件",
+                ),
+                payload={"tool": "write_file"},
+                future=asyncio.get_running_loop().create_future(),
+            )
+            view.approvals.append(pending)
+            try:
+                live = view.live_payload()
+                assert live["state"] == "approval"
+                assert live["phaseKind"] == "awaiting_approval"
+                assert live["label"] == "待审批"
+                assert live["detail"] == "write_file"
+            finally:
+                view.approvals.clear()
+        finally:
+            view.task = None
+            dummy_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await dummy_task
+
+
+async def test_pinned_sessions_preferences_and_hub_rpc(site: Site) -> None:
+    """置顶任务：新置顶追加到末尾、支持排序并保留不可见槽位、hello 返回并广播变更。"""
+    async with site.browser() as browser:
+        s1 = (await browser.call("session.new", cwd=str(site.root)))["meta"]["id"]
+        s2 = (await browser.call("session.new", cwd=str(site.root)))["meta"]["id"]
+        s3 = (await browser.call("session.new", cwd=str(site.root)))["meta"]["id"]
+
+        hello0 = await browser.call("hello")
+        assert hello0["pinnedSessions"] == []
+
+        # 新置顶项依次放到末尾
+        res1 = await browser.call("session.pin", session=s1, pinned=True)
+        assert res1 == [s1]
+        evt1 = await browser.until(lambda e: e["type"] == "pinnedSessions")
+        assert evt1["pinned"] == [s1]
+
+        res2 = await browser.call("session.pin", session=s2, pinned=True)
+        assert res2 == [s1, s2]
+        res3 = await browser.call("session.pin", session=s3, pinned=True)
+        assert res3 == [s1, s2, s3]
+
+        # 重复置顶不改变原有顺序
+        assert await browser.call("session.pin", session=s1, pinned=True) == [s1, s2, s3]
+
+        # hello 持久化返回
+        assert (await browser.call("hello"))["pinnedSessions"] == [s1, s2, s3]
+
+        # 拖动排序：支持仅对当前可见子集（例如归档/搜索隐藏了 s2）重排并保留原槽位
+        browser.events.clear()
+        reordered = await browser.call("sessions.reorder_pinned", order=[s3, s1])
+        assert reordered == [s3, s2, s1]
+        evt_reorder = await browser.until(lambda e: e["type"] == "pinnedSessions")
+        assert evt_reorder["pinned"] == [s3, s2, s1]
+
+        # 取消置顶
+        unpinned = await browser.call("session.pin", session=s2, pinned=False)
+        assert unpinned == [s3, s1]
+
+        # 已归档会话不能新增置顶，且空参数报错
+        await browser.call("session.archive", session=s2, archived=True)
+        err_arch = await browser.reply("session.pin", session=s2, pinned=True)
+        assert "error" in err_arch
+        assert "归档" in err_arch["error"]
+
+
 async def test_api_file_inline_image_and_svg_csp(site: Site) -> None:
     """/api/file 内联返回工作区 PNG 与含 <use xlink:href> 的 SVG，并带安全 sandbox CSP。"""
     assets = site.root / "assets"
@@ -802,21 +908,42 @@ globalThis.document = {
       className: "",
       dataset: {},
       style: {},
+      hidden: false,
+      draggable: false,
+      innerHTML: "",
+      textContent: "",
       children: [],
       attributes: new Map(),
       classList: {
         _set: new Set(),
         add(...xs) { xs.forEach((x) => this._set.add(x)); },
         remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
+        toggle(x, force) {
+          if (force === undefined) {
+            if (this._set.has(x)) { this._set.delete(x); return false; }
+            this._set.add(x);
+            return true;
+          }
+          if (force) this._set.add(x); else this._set.delete(x);
+          return Boolean(force);
+        },
         contains(x) { return this._set.has(x); },
       },
       setAttribute(k, v) { this.attributes.set(k, String(v)); },
       getAttribute(k) { return this.attributes.get(k) ?? null; },
       removeAttribute(k) { this.attributes.delete(k); },
       append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
       after(...nodes) { this._after = nodes; },
+      closest() { return null; },
+      contains() { return false; },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
       addEventListener() {},
     };
+  },
+  createElementNS(_ns, tag) {
+    return this.createElement(tag);
   },
   querySelector() { return null; },
   querySelectorAll() { return []; },
@@ -829,6 +956,9 @@ const jsDir = path.resolve("src/xsgent/web/static/js");
 const util = await import(pathToFileURL(path.join(jsDir, "util.js")).href);
 const viewer = await import(pathToFileURL(path.join(jsDir, "viewer.js")).href);
 const chat = await import(pathToFileURL(path.join(jsDir, "chat.js")).href);
+const inspector = await import(pathToFileURL(path.join(jsDir, "inspector.js")).href);
+const subagents = await import(pathToFileURL(path.join(jsDir, "subagents.js")).href);
+const panels = await import(pathToFileURL(path.join(jsDir, "panels.js")).href);
 
 // 0. 平台路径辅助：Windows 反斜杠与 POSIX 斜杠都按所在平台处理
 assert.equal(util.pathSeparatorOf("E:\\project\\xStreamGent"), "\\");
@@ -956,6 +1086,102 @@ assert.deepEqual(queriedPaths, ["docs/src/main.py"]);
 assert.equal(mdLink.dataset.preview, "docs/src/main.py");
 assert.equal(mdLink._after.length, 2);
 
+// 6. inspector & subagents 状态胶囊与 detail 内容去重
+assert.equal(
+  inspector.resolveTaskPhaseLabel(
+    {
+      state: "running",
+      phaseKind: "thinking",
+      label: "思考中 · 💭 - Maybe add...",
+      detail: "- Maybe add...",
+    },
+    { isRunning: true },
+  ),
+  "思考中",
+);
+assert.equal(
+  inspector.resolveTaskPhaseLabel(
+    {
+      state: "running",
+      phaseKind: "executing",
+      label: "执行中 mcp__openviking__search",
+      detail: "mcp__openviking__search",
+    },
+    { isRunning: true },
+  ),
+  "执行中",
+);
+assert.equal(
+  inspector.resolveTaskPhaseLabel(
+    { state: "running", phaseKind: "verifying", label: "评估目标", detail: "" },
+    { isRunning: true },
+  ),
+  "评估目标",
+);
+assert.equal(
+  inspector.resolveTaskPhaseLabel(
+    { state: "idle", phaseKind: "idle", label: "空闲", detail: "" },
+    { hasChildren: true, isRunning: false, isUnread: false },
+  ),
+  "子代理运行中",
+);
+assert.equal(
+  inspector.resolveTaskPhaseLabel({ state: "staged", phaseKind: "idle", label: "暂存 2" }),
+  "暂存 2",
+);
+assert.equal(
+  inspector.resolveChildPhaseLabel({
+    phaseKind: "searching",
+    state: "调用工具 grep foo src/",
+    detail: "grep foo src/",
+  }),
+  "检索中",
+);
+assert.equal(
+  inspector.resolveChildPhaseLabel({
+    phaseKind: "thinking",
+    state: "思考中 · 💭 规划步骤",
+    detail: "规划步骤",
+  }),
+  "思考中",
+);
+assert.equal(
+  subagents.phaseTextOf({
+    status: "running",
+    phaseKind: "verifying",
+    state: "调用工具 run_command uv run pytest",
+    detail: "run_command uv run pytest",
+  }),
+  "校验中",
+);
+assert.equal(
+  subagents.phaseTextOf({
+    status: "completed",
+    phaseKind: "done",
+    state: "已完成",
+  }),
+  "已完成",
+);
+
+// 7. panels 置顶区块顺序与纯函数（新增放最后、拖动排序、保留隐藏槽位）
+const sectionClasses = panels.sessionsPanel.children.map((node) => node.className);
+const schedIdx = sectionClasses.findIndex((c) => c.includes("side-schedule"));
+const pinnedIdx = sectionClasses.findIndex((c) => c.includes("side-pinned"));
+const projIdx = sectionClasses.findIndex((c) => c.includes("side-projects"));
+assert.ok(
+  schedIdx >= 0 && pinnedIdx === schedIdx + 1 && projIdx === pinnedIdx + 1,
+  sectionClasses.join(","),
+);
+
+assert.deepEqual(panels.applyPinnedChange(["s1", "s2"], "s3", true), ["s1", "s2", "s3"]);
+assert.deepEqual(panels.applyPinnedChange(["s1", "s2"], "s1", true), ["s1", "s2"]);
+assert.deepEqual(panels.applyPinnedChange(["s1", "s2", "s3"], "s2", false), ["s1", "s3"]);
+
+assert.deepEqual(panels.reorderIds(["s1", "s2", "s3"], "s1", "s3", true), ["s2", "s3", "s1"]);
+assert.deepEqual(panels.reorderIds(["s1", "s2", "s3"], "s3", "s1", false), ["s3", "s1", "s2"]);
+assert.equal(panels.reorderIds(["s1", "s2"], "s1", "s1", false), null);
+assert.deepEqual(panels.mergeOrderedIds(["s1", "s2", "s3"], ["s3", "s1"]), ["s3", "s2", "s1"]);
+
 console.log("node-unit-ok");
 """
     proc = subprocess.run(
@@ -979,6 +1205,12 @@ console.log("node-unit-ok");
         ".ov-task-children",
         ".ov-task-child-row",
         ".ov-tree-guide",
+        ".ov-task-detail:only-child",
+        ".side-pinned",
+        ".pinned-list",
+        ".pinned-row",
+        ".pinned-empty",
+        ".session-pin.is-pinned",
         ".markdown img.is-broken",
         ".lightbox-bar",
     ):
