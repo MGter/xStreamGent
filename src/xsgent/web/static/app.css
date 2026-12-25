@@ -1083,6 +1083,8 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 .ov-change-row {
   display: flex;
   align-items: baseline;
+  justify-content: flex-start;
+  text-align: left;
   gap: 7px;
   padding: 6px 10px;
   font-size: 12px;
@@ -1377,19 +1379,25 @@ article.assistant .markdown blockquote {
 article.user .user-images { justify-content: flex-end; margin: 0 0 6px; }
 .body { overflow-wrap: anywhere; }
 .body.plain { white-space: pre-wrap; }
-.actions { display: flex; gap: 2px; opacity: 0; transition: opacity .12s ease; }
-article .actions { margin: 4px 0 0 -6px; }
+.actions { display: flex; gap: 2px; opacity: 0; transition: opacity .14s ease; }
+article .actions { margin: 4px 0 0 -6px; opacity: .45; }
+article .actions .icon-button { width: 26px; min-height: 26px; border-radius: 6px; color: var(--dim); }
+article .actions .icon-button:hover { color: var(--fg); background: var(--boost); }
 article.user .msg-col > .actions { margin: 4px -4px 0 0; }
 article.assistant .msg-col > .assistant-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 4px; margin: 4px 0 0 -4px; }
 article.assistant .msg-col > .assistant-foot > .actions { margin: 0; }
 .feedback-actions { display: inline-flex; align-items: center; gap: 2px; }
-.feedback-btn { width: 26px; min-height: 26px; color: var(--dim); opacity: .78; border-radius: 6px; }
+.feedback-btn { width: 26px; min-height: 26px; color: var(--dim); opacity: .45; border-radius: 6px; transition: opacity .14s ease, color .14s ease, background-color .14s ease; }
 .feedback-btn:hover { opacity: 1; color: var(--fg); background: var(--boost); }
 .feedback-btn.active { opacity: 1; }
 .feedback-btn.active.up { color: var(--green); background: color-mix(in srgb, var(--green) 16%, transparent); }
 .feedback-btn.active.down { color: var(--red); background: color-mix(in srgb, var(--red) 16%, transparent); }
-article:hover .actions, article:focus-within .actions, .row:hover .actions, .row:focus-within .actions { opacity: 1; }
-@media (hover: none) { .actions { opacity: 1; } }
+article:hover .actions, article:focus-within .actions,
+article:hover .feedback-btn, article:focus-within .feedback-btn { opacity: .88; }
+article .actions:hover, article .actions:focus-within,
+.feedback-btn:hover, .feedback-btn:focus-visible, .feedback-btn.active { opacity: 1; }
+.row:hover .actions, .row:focus-within .actions { opacity: 1; }
+@media (hover: none) { .actions { opacity: 1; } article .actions, .feedback-btn { opacity: .72; } }
 
 /* Markdown 排版 */
 .markdown { line-height: 1.7; }
