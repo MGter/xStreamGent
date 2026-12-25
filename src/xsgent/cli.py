@@ -30,7 +30,12 @@ from xsgent.agent.sandbox_linux import (  # 沙箱后端探测与展示
     SandboxProvider,
     select_sandbox_provider,
 )
-from xsgent.agent.session import Session, SessionError, SessionStore  # 会话与持久化
+from xsgent.agent.session import (
+    Session,
+    SessionError,
+    SessionStore,
+    is_temp_workspace,
+)  # 会话与持久化
 from xsgent.agent.tools import ToolRegistry  # 工具注册表
 from xsgent.app import (
     commands,
@@ -1399,7 +1404,7 @@ def sessions() -> None:
     """列出会话（按最近使用时间排序）。"""
     console = Console(markup=False, highlight=False, soft_wrap=True)
     store = SessionStore()
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=is_temp_workspace(Path.cwd()))
     if not summaries:
         console.print("还没有会话。", highlight=False)
         return

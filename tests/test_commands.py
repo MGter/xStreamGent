@@ -423,7 +423,7 @@ async def test_resume_lists_and_switches_sessions(
     def broken_load(session_id: str) -> Session:
         raise SessionError(f"读不了：{session_id}")
 
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=True)
     monkeypatch.setattr(commands, "_recent_workspace_sessions", lambda ctx: summaries)
     monkeypatch.setattr(store, "load", broken_load)
     failed = await dispatch(f"/resume {other.id}", ctx)

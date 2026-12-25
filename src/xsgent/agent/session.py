@@ -29,6 +29,7 @@ import re  # 校验会话 id 的格式
 import secrets  # 生成随机的会话 id 后缀
 import socket  # 写入者身份里的主机名
 import sys  # 按平台选文件锁实现
+import tempfile  # 判断 /tmp 等临时工作区
 from dataclasses import dataclass, field, fields  # 定义数据类
 from datetime import datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
@@ -322,6 +323,16 @@ def _now_iso() -> str:
 def default_sessions_dir() -> Path:
     """默认会话目录：~/.xsgent/sessions。"""
     return xsgent_home() / "sessions"
+
+
+def is_temp_workspace(cwd: str | Path) -> bool:
+    """工作目录是否位于系统临时目录（如 /tmp）下。"""
+    try:
+        return Path(cwd).expanduser().resolve().is_relative_to(
+            Path(tempfile.gettempdir()).resolve()
+        )
+    except (OSError, RuntimeError):
+        return False
 
 
 def _new_session_id() -> str:
@@ -1115,9 +1126,17 @@ class SessionStore:
         return True
 
     def list_sessions(
-        self, *, include_archived: bool = False, since_mtime: float | None = None
+        self,
+        *,
+        include_archived: bool = False,
+        since_mtime: float | None = None,
+        include_temp: bool = False,
     ) -> list[SessionSummary]:
-        """列出所有能读取的会话，按最近使用时间倒序；损坏的文件跳过。"""
+        """列出所有能读取的会话，按最近使用时间倒序；损坏的文件跳过。
+
+        默认跳过位于系统临时目录（如 /tmp）下的本机会话，避免评测/临时工作区污染会话列表；
+        需要时传 ``include_temp=True``。
+        """
         if not self.directory.is_dir():
             return []
         summaries: list[SessionSummary] = []
@@ -1134,6 +1153,8 @@ class SessionStore:
                 continue  # 单个文件损坏不应该让整个列表失败
             if session.parent_id is not None:
                 continue  # 子代理会话不出现在会话列表/继续最近会话的候选里
+            if not include_temp and session.remote is None and is_temp_workspace(session.cwd):
+                continue
             if session.archived and not include_archived:
                 continue
             summaries.append(
@@ -1171,7 +1192,7 @@ class SessionStore:
 
     def latest(self, cwd: Path | None = None, *, remote: str | None = None) -> SessionSummary:
         """找最近使用的会话；给了 cwd 就只找创建时机器与工作目录都相同的会话。"""
-        summaries = self.list_sessions()
+        summaries = self.list_sessions(include_temp=cwd is not None and is_temp_workspace(cwd))
         if cwd is not None:
             wanted = f"{remote}{cwd}" if remote is not None else str(cwd.resolve())
             summaries = [summary for summary in summaries if summary.workspace_key == wanted]

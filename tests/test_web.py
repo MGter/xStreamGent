@@ -508,6 +508,17 @@ async def test_sessions_rename_archive_fork(site: Site, monkeypatch: pytest.Monk
         await browser.finished()
 
 
+async def test_sessions_list_hides_temp_workspaces(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """当前工作区不在临时目录时，/tmp 下的会话不出现在 sessions.list 里。"""
+    monkeypatch.setattr(hub_module, "is_temp_workspace", lambda _cwd: False)
+    async with site.browser() as browser:
+        temp_session = (await browser.call("session.open", session=""))["meta"]["id"]
+        rows = await browser.call("sessions.list")
+        assert temp_session not in {row["id"] for row in rows}
+
+
 async def test_reopen_picks_up_messages_written_by_the_tui(site: Site) -> None:
     """TUI 往同一个会话写过内容后，网页重新打开要读到新历史，而不是接着旧副本。"""
     async with site.browser() as browser:

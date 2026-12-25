@@ -296,7 +296,9 @@ def build_cohort_comparison(
     cwd_key = str(cwd.resolve()) if cwd is not None else None
 
     audits: list[dict[str, Any]] = []
-    for summary in store.list_sessions(include_archived=True, since_mtime=cutoff):
+    for summary in store.list_sessions(
+        include_archived=True, since_mtime=cutoff, include_temp=True
+    ):
         if (
             cwd_key is not None
             and summary.remote is None

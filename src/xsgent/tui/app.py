@@ -50,6 +50,7 @@ from xsgent.agent.session import (
     SessionStore,
     fork_cut,
     fork_session,
+    is_temp_workspace,
 )
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
@@ -2130,7 +2131,11 @@ class XsgentApp(App[None]):
             return
         if not self.query_one("#session-pane").display:
             return
-        rows = await asyncio.to_thread(self._store.list_sessions, include_archived=True)
+        rows = await asyncio.to_thread(
+            self._store.list_sessions,
+            include_archived=True,
+            include_temp=is_temp_workspace(self._root),
+        )
         rows = [row for row in rows if row.archived == self._show_archived]
         if self._session_sort == "workspace":
             self._workspace_order = load_workspace_order()

@@ -714,6 +714,14 @@ def test_sessions_lists_sessions(monkeypatch: Any, tmp_path: Path) -> None:
     ids = [_session_id(result.output) for result in (first, second) if result.exit_code == 0]
     assert len(ids) == 2, (first.output, second.output)
 
+    # 当前工作区不在临时目录时，默认隐藏 /tmp 下的会话
+    monkeypatch.setattr(cli, "is_temp_workspace", lambda _cwd: False)
+    hidden = CliRunner().invoke(cli.main, ["sessions"])
+    assert hidden.exit_code == 0, hidden.output
+    assert "还没有会话" in hidden.output
+
+    # 当前工作区本身在临时目录时不隐藏
+    monkeypatch.setattr(cli, "is_temp_workspace", lambda _cwd: True)
     result = CliRunner().invoke(cli.main, ["sessions"])
 
     assert result.exit_code == 0, result.output

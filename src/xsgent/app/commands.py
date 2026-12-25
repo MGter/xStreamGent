@@ -32,6 +32,7 @@ from xsgent.agent.session import (
     SessionStore,
     SessionSummary,
     fork_session,
+    is_temp_workspace,
 )
 from xsgent.agent.subagent import delegation_schemas
 from xsgent.agent.todo import todo_tool_schema
@@ -218,7 +219,9 @@ def _workspace_key(root: Path | None, session: Session | None) -> str | None:
 def _recent_workspace_sessions(ctx: CommandContext) -> list[SessionSummary]:
     """本工作区最近的其他会话（按最近使用时间倒序）。"""
     current_key = _workspace_key(ctx.root, ctx.session)
-    summaries = ctx.store.list_sessions()
+    summaries = ctx.store.list_sessions(
+        include_temp=ctx.root is not None and is_temp_workspace(ctx.root)
+    )
     return [
         summary
         for summary in summaries
@@ -235,7 +238,9 @@ def _recent_sessions_complete(ctx: CompletionContext) -> list[SessionSummary]:
         return []
     return [
         summary
-        for summary in ctx.store.list_sessions()
+        for summary in ctx.store.list_sessions(
+            include_temp=ctx.root is not None and is_temp_workspace(ctx.root)
+        )
         if (ctx.session is None or summary.id != ctx.session.id)
         and summary.workspace_key == current_key
     ]

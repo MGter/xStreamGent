@@ -330,7 +330,7 @@ async def test_subagent_runs_in_child_session_and_returns_only_final_answer(
     # 重放后汇总保持；会话列表/最近会话不包含子会话
     reloaded = store.load(parent.id)
     assert reloaded.subagent_usage == child_usage
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=True)
     assert [s.id for s in summaries] == [parent.id]
     assert store.latest(tmp_path).id == parent.id
 
@@ -694,7 +694,7 @@ def test_child_session_meta_roundtrip_and_listing(tmp_path: Path) -> None:
     assert loaded.depth == 1
     assert loaded.label == "subagent-1"
     assert loaded.permission == parent.permission == PermissionState.from_preset("read-only")
-    assert [s.id for s in store.list_sessions()] == [parent.id]
+    assert [s.id for s in store.list_sessions(include_temp=True)] == [parent.id]
 
 
 def test_invalid_child_meta_and_subagent_usage_raise(tmp_path: Path) -> None:
@@ -1054,7 +1054,7 @@ def test_cli_model_slash_command_sets_session_and_uses_it(monkeypatch: Any, tmp_
     assert seen_models == ["alt-model"]
 
     store = SessionStore(Path(os.environ["XSGENT_HOME"]) / "sessions")
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=True)
     assert len(summaries) == 1
     loaded = store.load(summaries[0].id)
     assert loaded.model == "alt-model"

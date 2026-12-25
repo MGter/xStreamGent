@@ -31,6 +31,7 @@ from xsgent.agent.session import (
     SessionStore,
     fork_cut,
     fork_session,
+    is_temp_workspace,
 )
 from xsgent.agent.stats import build_metrics_snapshot
 from xsgent.app import commands, downloads
@@ -651,7 +652,11 @@ class Hub:
 
     async def op_sessions__list(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
         del client, args
-        rows = await asyncio.to_thread(self.store.list_sessions, include_archived=True)
+        rows = await asyncio.to_thread(
+            self.store.list_sessions,
+            include_archived=True,
+            include_temp=is_temp_workspace(self.root),
+        )
         result: list[dict[str, Any]] = []
         for row in rows:
             view = self.views.get(row.id)

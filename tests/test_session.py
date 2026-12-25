@@ -21,6 +21,7 @@ from xsgent.agent.session import (  # 被测对象
     SessionError,
     SessionStore,
     default_sessions_dir,
+    is_temp_workspace,
 )
 from xsgent.llm import TokenUsage
 
@@ -170,7 +171,7 @@ def test_list_sessions_sorted_by_modified_time(tmp_path: Path) -> None:
     os.utime(first.path, (1_000_000, 1_000_000))
     os.utime(second.path, (2_000_000, 2_000_000))
 
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=True)
 
     assert [summary.id for summary in summaries] == [second.id, first.id]
     assert summaries[0].message_count == 0
@@ -184,7 +185,7 @@ def test_list_sessions_skips_corrupt_files(tmp_path: Path) -> None:
     good = store.create(tmp_path)
     store.path_for("broken").write_text("not json\n", encoding="utf-8")
 
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=True)
 
     assert [summary.id for summary in summaries] == [good.id]
     assert store.latest(tmp_path).id == good.id
@@ -214,6 +215,23 @@ def test_list_sessions_without_directory(tmp_path: Path) -> None:
     """会话目录还不存在时返回空列表。"""
     store = SessionStore(tmp_path / "missing")
     assert store.list_sessions() == []
+
+
+def test_list_sessions_hides_temp_workspaces_by_default(tmp_path: Path) -> None:
+    """默认不列出系统临时目录（/tmp）下的会话，显式 include_temp 才返回。"""
+    store = SessionStore(tmp_path / "sessions")
+    normal = store.create(Path.home() / "project")
+    temp_session = store.create(tmp_path)
+
+    assert [summary.id for summary in store.list_sessions()] == [normal.id]
+    assert {summary.id for summary in store.list_sessions(include_temp=True)} == {
+        normal.id,
+        temp_session.id,
+    }
+    # 显式按临时目录查找最近会话时不过滤
+    assert store.latest(tmp_path).id == temp_session.id
+    assert is_temp_workspace(tmp_path)
+    assert not is_temp_workspace(Path.home() / "project")
 
 
 def _append_events(session: Session, events: list[dict[str, Any]]) -> None:
@@ -415,7 +433,7 @@ def test_session_updated_at_and_summary_metadata(tmp_path: Path) -> None:
     session.record_usage(TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15))
     session.set_title("标题A")
 
-    summaries = store.list_sessions()
+    summaries = store.list_sessions(include_temp=True)
     assert len(summaries) == 1
     summary = summaries[0]
     assert summary.id == session.id
