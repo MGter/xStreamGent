@@ -222,6 +222,19 @@ export function highlight(text, language) {
 
 export const languageOf = (path) => path.split("/").pop().split(".").pop().toLowerCase();
 
+/** 本机路径按平台选显示分隔符：Windows 盘符/UNC 路径用反斜杠，其余（POSIX 或远端工作区）用正斜杠。 */
+export function pathSeparatorOf(path, fallback = "/") {
+  if (typeof path !== "string" || !path) return fallback;
+  if (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\")) return "\\";
+  return "/";
+}
+
+/** 路径最后一段，兼容 Windows 与 POSIX 分隔符；末尾分隔符忽略，根路径返回空串。 */
+export function pathBaseName(path) {
+  const text = String(path ?? "").replace(/[\\/]+$/, "");
+  return text.split(/[\\/]/).pop() || "";
+}
+
 function normalizePosixPath(path) {
   const abs = path.startsWith("/");
   const parts = [];

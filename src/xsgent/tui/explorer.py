@@ -389,7 +389,9 @@ class Explorer(Vertical):
                     return
             for path, directory in self.items:
                 name = (
-                    "../" if path == self.folder.parent else path.name + ("/" if directory else "")
+                    f"..{os.sep}"
+                    if path == self.folder.parent
+                    else path.name + (os.sep if directory else "")
                 )
                 status = self.changes.get(path, "")
                 label = Text(

@@ -2904,6 +2904,8 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .provider-head .provider-actions { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .provider-actions button { min-height: 26px; padding: 0 10px; font-size: var(--small); }
 .provider-summary { font-size: var(--small); overflow-wrap: anywhere; }
+.provider-head b.provider-toggle-edit, .provider-summary.provider-toggle-edit { cursor: pointer; }
+.provider-head b.provider-toggle-edit:hover, .provider-summary.provider-toggle-edit:hover { color: var(--accent); }
 .provider-section-head { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .provider-list { display: flex; flex-direction: column; gap: 10px; }
 .fields.provider-form { gap: 10px; border-top: 1px solid var(--line-soft); padding-top: 10px; }

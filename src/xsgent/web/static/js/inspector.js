@@ -7,7 +7,7 @@ import { api, callHere, state } from "./api.js";
 import { hintsOpen, isEditable } from "./hints.js";
 import { Layout } from "./layout.js";
 import { buildMetricsKpiGrid, fmtRate, getMetricsState } from "./metrics.js";
-import { attempt, formatElapsed, h, icon, iconButton, relativeTime, store } from "./util.js";
+import { attempt, formatElapsed, h, icon, iconButton, pathBaseName, relativeTime, store } from "./util.js";
 
 const RIGHT_PANELS_KEY = "right-panels-v1";
 const MAX_SAVED_SESSIONS = 200;
@@ -106,7 +106,7 @@ function taskPhaseGlyph(phaseKind) {
 
 function projectTail(row) {
   const place = String(row.place || row.workspace || "");
-  const name = place.split("/").filter(Boolean).pop() || place;
+  const name = pathBaseName(place) || place;
   return row.remote ? `${row.remote}:${name}` : name;
 }
 

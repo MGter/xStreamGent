@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -1285,7 +1286,7 @@ class UploadAttachmentScreen(ModalScreen[Path | None]):
         self.query_one("#upload-error", Static).update("")
         if self._folder.parent != self._folder:
             self._entries.append(self._folder.parent)
-            listing.add_option(Option("../", id="parent"))
+            listing.add_option(Option(f"..{os.sep}", id="parent"))
         try:
             children = sorted(
                 self._folder.iterdir(),
@@ -1304,7 +1305,7 @@ class UploadAttachmentScreen(ModalScreen[Path | None]):
                 continue
             self._entries.append(child)
             if is_dir:
-                label = Text(f"📁 {child.name}/", style="bold #6cb6ff")
+                label = Text(f"📁 {child.name}{os.sep}", style="bold #6cb6ff")
             elif is_image_path(child):
                 label = Text(f"🖼 {child.name}  ({format_size(size)})", style="#3fb950")
             else:

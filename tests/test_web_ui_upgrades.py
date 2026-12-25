@@ -830,6 +830,14 @@ const util = await import(pathToFileURL(path.join(jsDir, "util.js")).href);
 const viewer = await import(pathToFileURL(path.join(jsDir, "viewer.js")).href);
 const chat = await import(pathToFileURL(path.join(jsDir, "chat.js")).href);
 
+// 0. 平台路径辅助：Windows 反斜杠与 POSIX 斜杠都按所在平台处理
+assert.equal(util.pathSeparatorOf("E:\\project\\xStreamGent"), "\\");
+assert.equal(util.pathSeparatorOf("\\\\server\\share\\proj"), "\\");
+assert.equal(util.pathSeparatorOf("/home/me/proj"), "/");
+assert.equal(util.pathBaseName("E:\\project\\xStreamGent\\"), "xStreamGent");
+assert.equal(util.pathBaseName("/home/me/proj"), "proj");
+assert.equal(util.pathBaseName("/"), "");
+
 // 1. parseSubagentNotice
 const started = chat.parseSubagentNotice(
   "子代理 explorer-1 开始：查找鉴权入口（模型：codex/gpt-6.3-astra · 思考：low）",

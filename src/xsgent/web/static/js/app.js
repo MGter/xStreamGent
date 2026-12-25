@@ -14,7 +14,7 @@ import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
 import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
-import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
+import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
@@ -358,8 +358,7 @@ narrow.addEventListener("change", () => {
 
 function projectNameOf(meta) {
   if (!meta) return "xSgent";
-  const parts = (meta.place || meta.root || "").split("/").filter(Boolean);
-  return parts.pop() || "xSgent";
+  return pathBaseName(meta.place || meta.root || "") || "xSgent";
 }
 
 // 6 套精选皮肤（默认曜石深蓝）

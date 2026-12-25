@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -33,14 +34,14 @@ def format_count(value: int) -> str:
 
 
 def shorten_path(path: Path, *, max_chars: int = 44) -> str:
-    """把工作目录格式化为紧凑可读路径（优先折叠 $HOME 为 ~）。"""
+    """把工作目录格式化为紧凑可读路径（优先折叠 $HOME 为 ~，分隔符跟随平台）。"""
     try:
         home = Path.home().resolve()
         resolved = path.resolve()
         if resolved == home:
             text = "~"
         elif resolved.is_relative_to(home):
-            text = f"~/{resolved.relative_to(home).as_posix()}"
+            text = f"~{os.sep}{resolved.relative_to(home)}"
         else:
             text = str(path)
     except OSError:
@@ -49,9 +50,9 @@ def shorten_path(path: Path, *, max_chars: int = 44) -> str:
     if len(text) <= max_chars or max_chars < 8:
         return text
     tail = text[-(max_chars - 2) :]
-    slash = tail.find("/")
-    if slash > 0 and len(tail) - slash >= 6:
-        return f"…{tail[slash:]}"
+    cut = tail.find(os.sep)
+    if cut > 0 and len(tail) - cut >= 6:
+        return f"…{tail[cut:]}"
     return f"…{tail}"
 
 

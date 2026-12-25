@@ -494,6 +494,23 @@ def _subagent_parent_and_depth(
     return parent_id, depth
 
 
+def _list_drives() -> list[str]:
+    """本机可用磁盘根目录（Windows 盘符列表）；POSIX 没有“磁盘”概念，返回空列表。"""
+    if os.name != "nt":
+        return []
+    lister = getattr(os, "listdrives", None)
+    if lister is not None:
+        try:
+            return sorted(lister(), key=str.casefold)
+        except OSError:
+            pass
+    return [
+        f"{letter}:\\"
+        for letter in (chr(code) for code in range(ord("A"), ord("Z") + 1))
+        if os.path.exists(f"{letter}:\\")
+    ]
+
+
 def _text(args: dict[str, Any], name: str, default: str = "") -> str:
     value = args.get(name, default)
     if not isinstance(value, str):
@@ -1654,7 +1671,13 @@ class Hub:
                 (p.name for p in resolved.iterdir() if p.is_dir() and not p.name.startswith(".")),
                 key=str.casefold,
             )
-            return {"path": str(resolved), "parent": str(resolved.parent), "folders": names}
+            return {
+                "path": str(resolved),
+                "parent": str(resolved.parent),
+                "folders": names,
+                "sep": os.sep,
+                "drives": _list_drives(),
+            }
 
         return await asyncio.to_thread(scan)
 
@@ -3178,6 +3201,7 @@ class Hub:
             "path": folder,
             "parent": os.path.dirname(folder) or "/",
             "folders": [name for name in names if not name.startswith(".")],
+            "sep": "/",  # 远端 SSH 工作区按 POSIX 路径展示
         }
 
     async def op_remote__browse(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:

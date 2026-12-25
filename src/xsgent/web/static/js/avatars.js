@@ -8,7 +8,7 @@ let avatarVersion = 0;
 const MAX_AVATAR_BYTES = 15 * 1024 * 1024;
 const AVATAR_SIZE = 256;
 
-const defaults = { user: "/static/user-slate.png", agent: "/static/cat.png" };
+const defaults = { user: "/static/cat.png", agent: "/static/avatars/buddies/robot.png" };
 const professions = [
   ["dev", "程序员"], ["artist", "画师"], ["pilot", "飞行员"],
   ["medic", "医生"], ["detective", "侦探"], ["mage", "法师"],
@@ -18,9 +18,9 @@ const people = (gender) => professions.map(([job, label]) => ({
 }));
 const presetGroups = [
   { name: "中性与伙伴", items: [
-    { label: "石板蓝", src: defaults.user },
-    { label: "狸花猫", src: defaults.agent },
-    { label: "机器人", src: "/static/avatars/buddies/robot.png" },
+    { label: "狸花猫", src: defaults.user },
+    { label: "机器人", src: defaults.agent },
+    { label: "石板蓝", src: "/static/user-slate.png" },
     { label: "狐狸", src: "/static/avatars/buddies/fox.png" },
     { label: "熊猫", src: "/static/avatars/buddies/panda.png" },
     { label: "猫头鹰", src: "/static/avatars/buddies/owl.png" },

@@ -1,7 +1,7 @@
 // 弹窗：审批、设置、快捷键帮助、远程连接、选目录、改名与确认。
 import { api, callHere, state } from "./api.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
-import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, toast } from "./util.js";
+import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, pathSeparatorOf, toast } from "./util.js";
 
 /**
  * 打开一个模态框；返回 dialog 元素，关闭时自动移除并调用 onclose(returnValue)。
@@ -56,26 +56,49 @@ export function confirmBox(text, action) {
 }
 
 /**
- * 逐级浏览目录并选定一个；取消返回空串。browse(path) → {path, parent, folders}。
+ * 逐级浏览目录并选定一个；取消返回空串。browse(path) → {path, parent, folders, sep?, drives?}。
+ * 路径分隔符跟随目录所在平台（本机 Windows 为 \，POSIX/远端为 /），响应带 sep 时以它为准。
+ * Windows 本机响应带 drives（如 C:\、D:\）：输入框清空（或只输入盘符前缀）时列出磁盘可选，
+ * 在盘符根目录再往上（..\）也回到磁盘列表；POSIX/远端没有磁盘概念，保持原来的目录浏览。
  * 给了 create(parent, name) → {path} 时多一个“新建目录”按钮：在当前目录下建好后直接进入。
  *
- * 输入框像 shell 一样用：最后一个 / 之前是目录（输入到新目录时自动列出它），之后是过滤词（边输边筛）；
+ * 输入框像 shell 一样用：最后一个路径分隔符之前是目录（输入到新目录时自动列出它），之后是过滤词（边输边筛）；
  * Tab 补全：只剩一个候选时补全并进入，多个时先补到共同前缀，再按 Tab / Shift+Tab（或 ↑↓）依次切换；回车进入。
  */
 export function chooseFolder(title, start, browse, create = null) {
   return new Promise((resolve) => {
-    let listing = null; // 当前列出的目录 {path, parent, folders}
+    let listing = null; // 当前列出的目录 {path, parent, folders, sep, drives?}
     let listedFor = null; // 它对应输入框里的哪个目录部分
-    let shown = []; // 过滤后的子目录名
+    let shown = []; // 过滤后的子目录名（磁盘模式下是匹配的磁盘）
     let cycle = null; // 正在切换候选：{items, index, base, partial}
     let timer = 0;
     let round = 0;
+    let sep = pathSeparatorOf(start, "/"); // 当前目录树的分隔符：随浏览结果切换（本机/远端）
+    let drives = []; // 本机磁盘根（Windows 如 C:\）；POSIX/远端为空
     const input = h("input", { ariaLabel: "目录路径", autocomplete: "off", spellcheck: false });
     const list = h("div.list.folder-list");
-    const slash = (path) => (path.endsWith("/") ? path : path + "/");
+    const hint = h("p.dim", {}, "输入即过滤；Tab 补全（多个候选时继续按 Tab 切换），回车或点目录进入");
+    const slash = (path) => {
+      const text = String(path ?? "");
+      return text.endsWith("/") || (sep === "\\" && text.endsWith("\\")) ? text : text + sep;
+    };
     const split = (value) => {
-      const at = value.lastIndexOf("/");
-      return at < 0 ? [null, value] : [value.slice(0, at + 1), value.slice(at + 1)];
+      for (let i = value.length - 1; i >= 0; i--) {
+        // Windows 用户可能直接粘贴正斜杠路径，也按分隔符处理
+        if (value[i] === "/" || (sep === "\\" && value[i] === "\\")) {
+          return [value.slice(0, i + 1), value.slice(i + 1)];
+        }
+      }
+      return [null, value];
+    };
+    const applyListing = (result) => {
+      listing = result;
+      if (result.sep === "/" || result.sep === "\\") sep = result.sep;
+      else sep = pathSeparatorOf(result.path, sep);
+      if (Array.isArray(result.drives)) drives = result.drives;
+      if (drives.length) {
+        hint.textContent = "输入即过滤；清空输入可选磁盘；Tab 补全（多个候选时继续按 Tab 切换），回车或点目录进入";
+      }
     };
     const filter = (partial) => {
       const key = partial.toLowerCase();
@@ -85,14 +108,42 @@ export function chooseFolder(title, start, browse, create = null) {
       return [...names.filter((name) => lower(name).startsWith(key)),
         ...names.filter((name) => !lower(name).startsWith(key) && lower(name).includes(key))];
     };
-    const draw = (partial = "", problem = "") => {
-      shown = filter(partial);
-      const entry = (label, target, active = false) =>
-        h("button.row.file.folder" + (active ? ".current" : ""), { type: "button", onclick: () => open(target) }, label);
+    /** 输入框清空或输入了盘符（如 C:）时，Windows 本机切到磁盘列表；POSIX 没有磁盘，维持原样。 */
+    const drivesMode = () => {
+      if (!drives.length) return false;
+      const value = input.value.trim();
+      return value === "" || /^[A-Za-z]:$/.test(value);
+    };
+    const matchingDrives = (partial = input.value.trim()) => {
+      const key = partial.toLowerCase();
+      return drives.filter((drive) => drive.toLowerCase().startsWith(key));
+    };
+    const entry = (label, target, active = false) =>
+      h("button.row.file.folder" + (active ? ".current" : ""), {
+        type: "button",
+        onclick: () => (target === "" ? openDrives() : open(target)),
+      }, label);
+    const drawDrives = (partial = "", problem = "") => {
+      const items = matchingDrives(partial);
+      shown = items;
       list.replaceChildren(
         problem ? h("p.warning", {}, problem) : "",
-        !partial && listing && listing.parent !== listing.path ? entry("../", listing.parent) : "",
-        ...shown.map((name) => entry(name + "/", slash(listing.path) + name, cycle?.items[cycle.index] === name)),
+        ...items.map((drive) => entry(drive, drive)),
+        items.length || problem ? "" : h("p.dim.empty", {}, partial ? `没有匹配“${partial}”的磁盘` : "没有可用磁盘"));
+    };
+    const draw = (partial = "", problem = "") => {
+      if (drivesMode()) return drawDrives(input.value.trim(), problem);
+      shown = filter(partial);
+      const atRoot = Boolean(listing) && listing.parent === listing.path;
+      const up = !partial && listing && listing.parent !== listing.path
+        ? entry(`..${sep}`, listing.parent)
+        : !partial && atRoot && drives.length
+          ? entry(`..${sep}`, "") // 盘符根目录再往上：回到磁盘列表
+          : "";
+      list.replaceChildren(
+        problem ? h("p.warning", {}, problem) : "",
+        up,
+        ...shown.map((name) => entry(name + sep, slash(listing.path) + name, cycle?.items[cycle.index] === name)),
         shown.length || problem ? "" : h("p.dim.empty", {}, partial ? `没有匹配“${partial}”的目录` : "没有子目录"));
       list.querySelector(".current")?.scrollIntoView({ block: "nearest" });
     };
@@ -102,8 +153,17 @@ export function chooseFolder(title, start, browse, create = null) {
       const mine = ++round;
       const result = await attempt(browse(path));
       if (!result || mine !== round) return;
-      listing = result;
+      applyListing(result);
       input.value = listedFor = slash(result.path);
+      draw("");
+      input.focus();
+    };
+    /** 回到磁盘列表（清空输入，仅 Windows 本机有磁盘时）。 */
+    const openDrives = () => {
+      cycle = null;
+      round++;
+      input.value = "";
+      listedFor = null;
       draw("");
       input.focus();
     };
@@ -112,13 +172,14 @@ export function chooseFolder(title, start, browse, create = null) {
       cycle = null;
       clearTimeout(timer);
       const [dir, partial] = split(input.value);
+      if (drivesMode()) return drawDrives(input.value.trim());
       if (dir === null || dir === listedFor) return draw(partial);
       timer = setTimeout(async () => {
         const mine = ++round;
         const result = await browse(dir).catch((error) => ({ error }));
         if (mine !== round) return;
         if (result.error) return draw(partial, `打不开 ${dir}：${result.error.message}`);
-        listing = result;
+        applyListing(result);
         listedFor = dir;
         const [, latest] = split(input.value);
         draw(latest);
@@ -141,6 +202,13 @@ export function chooseFolder(title, start, browse, create = null) {
       draw(cycle.partial);
     };
     const complete = (direction) => {
+      if (drivesMode()) {
+        const matches = matchingDrives();
+        if (matches.length === 1) return open(matches[0]);
+        const prefix = matches.length ? commonPrefix(matches) : "";
+        if (prefix.length > input.value.trim().length) input.value = prefix;
+        return draw("");
+      }
       if (cycle) return step(direction);
       const [dir, partial] = split(input.value);
       if (!listing || !shown.length) return;
@@ -162,6 +230,7 @@ export function chooseFolder(title, start, browse, create = null) {
         complete(event.shiftKey ? -1 : 1);
       } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
+        if (drivesMode()) return;
         step(event.key === "ArrowDown" ? 1 : -1);
       } else if (event.key === "Escape" && cycle) {
         event.preventDefault(); // 退出切换，回到原来输入的过滤词
@@ -173,6 +242,11 @@ export function chooseFolder(title, start, browse, create = null) {
     });
     const enter = () => {
       const value = input.value.trim();
+      if (drivesMode()) {
+        const matches = matchingDrives(value);
+        if (value && matches.length === 1) return open(matches[0]);
+        return;
+      }
       const [, partial] = split(value);
       // 过滤词正好只剩一个目录时，回车直接进入它
       if (!cycle && partial && shown.length === 1) return open(slash(listing.path) + shown[0]);
@@ -181,6 +255,13 @@ export function chooseFolder(title, start, browse, create = null) {
     const form = h("form", { onsubmit: (event) => { event.preventDefault(); enter(); } }, input);
     const choose = async () => {
       const value = input.value.trim();
+      if (drivesMode()) {
+        const matches = matchingDrives(value);
+        if (matches.length !== 1) return;
+        const result = await attempt(browse(matches[0]));
+        if (result) box.close(result.path);
+        return;
+      }
       const [, partial] = split(value);
       const target = partial || cycle ? value : listing?.path;
       if (!target) return;
@@ -194,7 +275,7 @@ export function chooseFolder(title, start, browse, create = null) {
       const created = await attempt(create(listing.path, name));
       if (created) open(created.path);
     };
-    const box = modal(title, [form, h("p.dim", {}, "输入即过滤；Tab 补全（多个候选时继续按 Tab 切换），回车或点目录进入"), list], {
+    const box = modal(title, [form, hint, list], {
       buttons: [
         create ? button("新建目录…", makeFolder) : null,
         button("取消", () => box.close("")),
@@ -606,10 +687,12 @@ function providerEditor(data, { defaultBase, addModels }) {
   const isDefault = (provider) => provider.id === "default";
   const isConfig = (provider) => !isDefault(provider) && provider.source === "config";
   const editable = (provider) => !isDefault(provider) && provider.source !== "config";
+  // 默认来源也能展开表单；config.toml 里的来源只读，只展示摘要
+  const canEditForm = (provider) => !isConfig(provider);
   const results = new Map(); // provider → 最近一次获取模型 / 测试的结果（不放进 data，免得触发未保存提示）
   const busy = new Map(); // provider → 正在进行的操作集合
   const refsByProvider = new Map();
-  let editing = null;
+  let editing = null; // 正在展开表单的来源；已保存的来源默认收起，只显示基本信息和操作按钮
 
   const busyWith = (provider, kind) => busy.get(provider)?.has(kind) ?? false;
   const setBusy = (provider, kind, on) => {
@@ -854,24 +937,33 @@ function providerEditor(data, { defaultBase, addModels }) {
 
   const renderCard = (provider, { defaultCard = false } = {}) => {
     const canEdit = editable(provider);
+    const expanded = canEditForm(provider) && editing === provider;
     const apiTag = h("span.badge", {}, apiLabel(defaultCard ? data.api : provider.api));
     const sourceTag = h("span.badge", {},
       defaultCard ? "默认" : isConfig(provider) ? "config.toml · 只读" : `${provider.id}/`);
     const title = h("b");
     const summary = h("div.provider-summary.dim");
-    const toggle = canEdit && editing !== provider
+    const toggle = canEdit && !expanded
       ? h("input", {
         type: "checkbox", checked: Boolean(provider.enabled), title: "启用/停用这个来源", ariaLabel: "启用这个来源",
         onchange: () => { provider.enabled = toggle.checked; },
       })
       : isConfig(provider) ? h("span.badge", {}, provider.enabled ? "已启用" : "已停用") : null;
+    const toggleEdit = () => { editing = expanded ? null : provider; draw(); };
     const modelsBtn = button("获取模型", () => runModels(provider));
     const testBtn = button("测试连接", () => runTest(provider), "provider-test");
     const actions = h("div.provider-actions", {},
-      canEdit ? button(editing === provider ? "收起" : "编辑", () => { editing = editing === provider ? null : provider; draw(); }) : null,
+      canEditForm(provider) ? button(expanded ? "收起" : "编辑", toggleEdit) : null,
       modelsBtn, testBtn,
       canEdit ? button("删除", () => remove(provider), "danger") : null);
     const result = h("div.provider-result-wrap", { role: "status" });
+    // 已加好的来源默认收起，只留名称（标题）和地址等基本信息；点标题/摘要或“编辑”才展开输入窗口
+    if (canEditForm(provider) && !expanded) {
+      title.classList.add("provider-toggle-edit");
+      summary.classList.add("provider-toggle-edit");
+      title.title = summary.title = "点击编辑";
+      title.onclick = summary.onclick = toggleEdit;
+    }
     const card = h("div.provider-card", {
       oninput: () => { if (results.delete(provider)) paint(provider); },
     },
@@ -880,7 +972,7 @@ function providerEditor(data, { defaultBase, addModels }) {
         title,
         apiTag, sourceTag, h("span.spacer"), actions),
       summary,
-      defaultCard ? defaultControls(provider) : canEdit && editing === provider ? editForm(provider) : null,
+      expanded ? (defaultCard ? defaultControls(provider) : editForm(provider)) : null,
       result);
     refsByProvider.set(provider, { title, summary, apiTag, result, modelsBtn, testBtn });
     paintSummary(provider);
@@ -913,7 +1005,7 @@ function providerEditor(data, { defaultBase, addModels }) {
     const others = providers.filter((provider) => !isDefault(provider));
     root.replaceChildren(
       h("div.provider-section-head", {}, h("b", {}, "API Keys"), h("span.spacer"), button("＋ 添加 API Key", addProvider, "primary")),
-      h("p.dim", {}, "每个来源一把 Key，同一地址可重复添加。留空沿用原密钥，可在保存前测试。"),
+      h("p.dim", {}, "每个来源一把 Key，同一地址可重复添加；已添加的来源默认收起，点卡片或「编辑」展开，留空沿用原密钥，可在保存前测试。"),
       defaultRow ? renderCard(defaultRow, { defaultCard: true }) : null,
       ...(others.length ? [h("b", {}, "其他来源"),
         h("div.provider-list", {}, others.map((provider) => renderCard(provider)))] : []));

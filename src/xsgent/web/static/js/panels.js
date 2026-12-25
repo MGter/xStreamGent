@@ -5,7 +5,7 @@ import { chooseFolder, confirmBox, promptText, scheduleDialog } from "./dialogs.
 import { downloadPath } from "./download.js";
 import { hintsOpen, isEditable } from "./hints.js";
 import { focusSubagent as focusSubagentInPanel, showSubagents as renderSubagents } from "./subagents.js";
-import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, relativeTime, store, toast } from "./util.js";
+import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, pathBaseName, relativeTime, store, toast } from "./util.js";
 import { renderFileBody } from "./viewer.js";
 
 let hooks = {}; // app.js 提供：openSession(id)、newSession(cwd)、openSessions() → 各对话面板正看着的会话 id 集合
@@ -95,7 +95,7 @@ const viewMenu = iconButton("sort", "排序、归档与隐藏项目", () => {
       ?? sessionRows.find((row) => row.workspace === key);
     const place = info?.place || key;
     const remote = info?.remote || null;
-    const name = (remote ? `${remote}:` : "") + (place.split("/").filter(Boolean).pop() || place);
+    const name = (remote ? `${remote}:` : "") + (pathBaseName(place) || place);
     return { key, name };
   });
   const items = [
@@ -447,7 +447,7 @@ function sessionRow(row) {
     : row.badge
       ? h("span.session-dot." + row.badge.kind, { title: row.badge.text })
       : null;
-  const projectLabel = row.place.split("/").filter(Boolean).pop() || row.place;
+  const projectLabel = pathBaseName(row.place) || row.place;
   return h("div.row" + where, { "data-session-id": row.id },
     h("button.main", {
       type: "button",
@@ -543,7 +543,7 @@ function drawSessions() {
       };
       const info = metaByWorkspace.get(workspace) ?? { remote: null, place: workspace };
       const { remote, place } = info;
-      const name = (remote ? `${remote}:` : "") + (place.split("/").filter(Boolean).pop() || place);
+      const name = (remote ? `${remote}:` : "") + (pathBaseName(place) || place);
       const hideProject = !sessionView.archived
         ? iconButton(
           "eyeOff",
@@ -679,7 +679,7 @@ const parentOf = (path) => path.split("/").slice(0, -1).join("/");
 
 function crumbs(path) {
   const parts = path ? path.split("/") : [];
-  return h("span.crumbs", {}, button(state.meta.root.split("/").filter(Boolean).pop() ?? "/", () => openFolder(""), { title: state.meta.root }),
+  return h("span.crumbs", {}, button(pathBaseName(state.meta.root) || state.meta.root, () => openFolder(""), { title: state.meta.root }),
     ...parts.map((part, index) => button(part, () => openFolder(parts.slice(0, index + 1).join("/")))));
 }
 

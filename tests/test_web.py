@@ -1142,6 +1142,24 @@ async def test_create_folder_then_open_session_in_it(site: Site) -> None:
             await browser.call("folders.create", parent=str(site.root), name="新项目")
 
 
+async def test_folder_browser_reports_platform_separator(site: Site) -> None:
+    """目录选择器：浏览结果带平台分隔符，前端在 Windows 用反斜杠而不是混用正斜杠。"""
+    async with site.browser() as browser:
+        listing = await browser.call("folders", path=str(site.root))
+        assert listing["path"] == str(site.root.resolve())
+        assert listing["parent"] == str(site.root.resolve().parent)
+        assert listing["folders"] == []
+        assert listing["sep"] == os.sep
+        drives = listing["drives"]
+        assert isinstance(drives, list)
+        if os.name == "nt":
+            # Windows 清空输入时可选磁盘：返回本机盘符根
+            assert drives and all(d.endswith(":\\") for d in drives)
+        else:
+            # POSIX 没有“磁盘”概念，不列磁盘
+            assert drives == []
+
+
 async def test_external_write_is_pushed_to_open_browser(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
