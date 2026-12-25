@@ -227,7 +227,7 @@ drawSchedules();
 
 let projectsOpen = store("projects-open") ?? true;
 const projectsIcon = icon("folder");
-const projectsHeadLabel = h("span.side-section-label", {}, "Projects");
+const projectsHeadLabel = h("span.side-section-label", {}, "项目");
 const projectsCount = h("span.side-section-count");
 const projectsChevron = h("span.side-section-chevron", { ariaHidden: "true" }, icon("chevron"));
 const projectsToggleHead = h("button.side-section-toggle", {
@@ -476,7 +476,7 @@ function drawSessions() {
   workspaceOrder ??= [...(state.hello?.workspaceOrder ?? [])];
   viewMenu.classList.toggle("active", sessionView.archived);
   archivedQuickBtn.classList.toggle("active", sessionView.archived);
-  projectsHeadLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "Projects" : "最近会话";
+  projectsHeadLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "项目" : "最近会话";
   const nextIconName = sessionView.archived ? "archive" : sessionView.sort === "workspace" ? "folder" : "sessions";
   const nextIconNode = icon(nextIconName);
   if (projectsToggleHead.firstElementChild !== nextIconNode && projectsToggleHead.dataset.icon !== nextIconName) {
