@@ -348,7 +348,8 @@ def test_real_run_task_pass_fail_timeout_null_tokens_and_adherence(
     from xsgent.agent.session import SessionStore
 
     sessions_root = tmp_path / "sessions"
-    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    real_home = tmp_path / "real_home"
+    monkeypatch.setenv("XSGENT_HOME", str(real_home))
     store = SessionStore(sessions_root)
 
     # 构造 3 个会话日志：单 agent / worktree 子代理 / swarm + verifier
@@ -387,15 +388,7 @@ def test_real_run_task_pass_fail_timeout_null_tokens_and_adherence(
             json.dumps({"type": "tool/executed", "tool": "task_review", "status": "ok"}) + "\n"
         )
 
-    # 确保 SessionStore() 默认路径指向 tmp_path/sessions
-    import xsgent.agent.session as sess_mod
-
-    orig_init = sess_mod.SessionStore.__init__
-
-    def patched_init(self: Any, base_dir: Path | None = None) -> None:
-        orig_init(self, base_dir if base_dir is not None else sessions_root)
-
-    monkeypatch.setattr(sess_mod.SessionStore, "__init__", patched_init)
+    monkeypatch.setenv("FAKE_SESSIONS_SRC", str(sessions_root))
 
     runner = bench._load_eval_runner()
     base_task = runner.load_task(EVALS_DIR / "tasks" / "c-explain-only")
@@ -403,12 +396,18 @@ def test_real_run_task_pass_fail_timeout_null_tokens_and_adherence(
     fake_bin = tmp_path / "fake_xsgent.py"
     fake_bin.write_text(
         r"""
-import json, os, sys, time
+import json, os, shutil, sys, time
+from pathlib import Path
 mode = os.environ.get("FAKE_MODE", "pass")
 if mode == "timeout":
     time.sleep(5)
     sys.exit(0)
 sid = os.environ.get("FAKE_SID") or None
+src = os.environ.get("FAKE_SESSIONS_SRC")
+if sid and src:
+    dst = Path(os.environ["XSGENT_HOME"]) / "sessions" / f"{sid}.jsonl"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(Path(src) / f"{sid}.jsonl", dst)
 ans = "ANSWER: overwrite" if mode in ("pass", "null_tok") else "ANSWER: reject"
 usage = None if mode == "null_tok" else {
     "prompt_tokens": 50,
@@ -514,3 +513,5 @@ print(json.dumps({
     assert r_timeout["passed"] is False
     assert r_timeout["exit_code"] is None
     assert "超时" in str(r_timeout.get("error") or "")
+    # 隔离 home 生效：外部真实会话库未被写入
+    assert not (real_home / "sessions").exists()

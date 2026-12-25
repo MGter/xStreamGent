@@ -608,7 +608,9 @@ def _strategy_adherence(observed: dict[str, Any], spec: StrategySpec) -> bool:
     return sub_count == 0 and not swarm_used
 
 
-def _observe_strategy_from_session(session_id: str | None) -> dict[str, Any]:
+def _observe_strategy_from_session(
+    session_id: str | None, *, sessions_dir: Path | None = None
+) -> dict[str, Any]:
     """从会话日志与审计结构提取实际观测到的执行策略指标。"""
     observed: dict[str, Any] = {
         "subagents_spawned": 0,
@@ -622,7 +624,7 @@ def _observe_strategy_from_session(session_id: str | None) -> dict[str, Any]:
         from xsgent.agent.session import SessionStore
         from xsgent.app.audit import build_session_audit
 
-        store = SessionStore()
+        store = SessionStore(sessions_dir)
         path = store.path_for(session_id)
         if not path.is_file():
             return observed
@@ -707,14 +709,16 @@ def _observe_strategy_from_session(session_id: str | None) -> dict[str, Any]:
     return observed
 
 
-def _approval_counts_from_session(session_id: str | None) -> tuple[int, int]:
+def _approval_counts_from_session(
+    session_id: str | None, *, sessions_dir: Path | None = None
+) -> tuple[int, int]:
     """从会话日志提取 (approvals_asked, approvals_denied)。"""
     if not session_id:
         return 0, 0
     try:
         from xsgent.agent.session import SessionStore
 
-        store = SessionStore()
+        store = SessionStore(sessions_dir)
         path = store.path_for(session_id)
         if not path.is_file():
             return 0, 0
@@ -815,6 +819,8 @@ def _real_run_task(
     """真实执行一次 xsgent run，复用 evals/run.py 的工作区准备、检查与会话统计。"""
     tmp = Path(tempfile.mkdtemp(prefix=f"xsgent-paired-{strategy.name}-{task.id}-"))
     workspace = tmp / "work"
+    home = tmp / "home"  # 隔离评测会话，避免污染真实 ~/.xsgent/sessions
+    home.mkdir(parents=True, exist_ok=True)
     runner.prepare_workspace(task, workspace)
     prompt = f"{strategy.instruction}\n\n{task.prompt}"
     command = [
@@ -829,6 +835,7 @@ def _real_run_task(
         prompt,
     ]
     env = dict(os.environ)
+    env["XSGENT_HOME"] = str(home)
     if model:
         env["XSGENT_MODEL"] = model
     if reasoning_effort:
@@ -882,7 +889,8 @@ def _real_run_task(
         record["tokens"] = None
 
     session_id = payload.get("session_id")
-    s_stats = dict(runner.session_stats(session_id))
+    sessions_dir = home / "sessions"
+    s_stats = dict(runner.session_stats(session_id, sessions_dir=sessions_dir))
     combined_tokens = s_stats.pop("combined_tokens", None)
     main_tokens = s_stats.pop("main_tokens", None)
     subagent_tokens = s_stats.pop("subagent_tokens", None)
@@ -891,10 +899,10 @@ def _real_run_task(
     record["main_tokens"] = main_tokens
     record["subagent_tokens"] = subagent_tokens
     record.update(s_stats)
-    asked, denied = _approval_counts_from_session(session_id)
+    asked, denied = _approval_counts_from_session(session_id, sessions_dir=sessions_dir)
     record["approvals_asked"] = asked
     record["approvals_denied"] = denied
-    observed = _observe_strategy_from_session(session_id)
+    observed = _observe_strategy_from_session(session_id, sessions_dir=sessions_dir)
     record["strategy_observed"] = observed
     record["strategy_adhered"] = _strategy_adherence(observed, strategy)
 

@@ -351,8 +351,11 @@ def _fmt_tokens(tokens: Any) -> str:
     return "—"
 
 
-def session_stats(session_id: str | None) -> dict[str, Any]:
-    """从会话文件统计轮数、工具调用数、主+子代理合计 token 与审计遥测指标。"""
+def session_stats(session_id: str | None, *, sessions_dir: Path | None = None) -> dict[str, Any]:
+    """从会话文件统计轮数、工具调用数、主+子代理合计 token 与审计遥测指标。
+
+    ``sessions_dir`` 为空时读默认会话目录；评测运行会传入隔离临时目录。
+    """
     stats: dict[str, Any] = {
         "turns": None,
         "tool_calls": None,
@@ -381,7 +384,7 @@ def session_stats(session_id: str | None) -> dict[str, Any]:
         from xsgent.agent.session import SessionStore
     except ImportError:
         return stats
-    store = SessionStore()
+    store = SessionStore(sessions_dir)
     path = store.path_for(session_id)
     if not path.is_file():
         return stats
@@ -497,6 +500,8 @@ def run_task(
     """在临时工作区里跑一次 xsgent，然后运行检查。"""
     tmp = Path(tempfile.mkdtemp(prefix=f"xsgent-eval-{task.id}-"))
     workspace = tmp / "work"
+    home = tmp / "home"  # 隔离评测会话，避免污染真实 ~/.xsgent/sessions
+    home.mkdir(parents=True, exist_ok=True)
     prepare_workspace(task, workspace)
     command = [
         *xsgent_command(),
@@ -510,6 +515,7 @@ def run_task(
         task.prompt,
     ]
     env = dict(os.environ)
+    env["XSGENT_HOME"] = str(home)
     if model:
         env["XSGENT_MODEL"] = model
     if temperature is not None:
@@ -554,7 +560,7 @@ def run_task(
         record["error"] = f"超时（{task.timeout}s）"
     record["duration_s"] = round(time.monotonic() - started, 2)
     payload_tokens = _normalize_usage(payload.get("usage"))
-    s_stats = session_stats(payload.get("session_id"))
+    s_stats = session_stats(payload.get("session_id"), sessions_dir=home / "sessions")
     combined_tokens = s_stats.pop("combined_tokens", None)
     main_tokens = s_stats.pop("main_tokens", None)
     subagent_tokens = s_stats.pop("subagent_tokens", None)

@@ -258,6 +258,61 @@ print(json.dumps({
     assert 0.0 <= s["pass_rate_ci"]["low"] <= s["pass_rate_ci"]["high"] <= 1.0
 
 
+def test_run_task_isolates_xsgent_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """评测运行必须使用临时 XSGENT_HOME，会话不落入真实会话库且统计能读到隔离会话。"""
+    real_home = tmp_path / "real_home"
+    monkeypatch.setenv("XSGENT_HOME", str(real_home))
+    sid = "20261225-000000-abc123"
+    fake = tmp_path / "fake_isolated.py"
+    fake.write_text(
+        r"""
+import json, os
+from pathlib import Path
+home = Path(os.environ["XSGENT_HOME"])
+assert home != Path(os.environ["REAL_HOME_SENTINEL"]), "子进程沿用了外部 XSGENT_HOME"
+sid = "20261225-000000-abc123"
+sessions = home / "sessions"
+sessions.mkdir(parents=True, exist_ok=True)
+(sessions / f"{sid}.jsonl").write_text(
+    json.dumps({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "x", "arguments": "{}"}}
+            ],
+        },
+    }) + "\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "session_id": sid,
+    "result": "ANSWER: overwrite",
+    "is_error": False,
+    "error": None,
+    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    "duration_ms": 1,
+}))
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REAL_HOME_SENTINEL", str(real_home))
+    monkeypatch.setenv("XSGENT_EVAL_CMD", f"{sys.executable} {fake}")
+    out_path = tmp_path / "isolated.json"
+    code = runner.main(["--filter", "c-explain-only", "--keep", "--output", str(out_path)])
+    assert code == 0
+    report = json.loads(out_path.read_text(encoding="utf-8"))
+    record = report["results"][0]
+    # 会话落在临时 home 下，并且统计读到了隔离目录里的会话
+    workspace = Path(record["workspace"])
+    isolated_sessions = workspace.parent / "home" / "sessions"
+    assert (isolated_sessions / f"{sid}.jsonl").is_file()
+    assert record["turns"] == 1
+    assert record["tool_calls"] == 1
+    # 真实会话库未被写入
+    assert not (real_home / "sessions").exists()
+
+
 def test_unbiased_pass_at_k_and_pass_pow_k() -> None:
     """无偏组合估计 pass@k / pass^k 与边界保护。"""
     assert runner.estimate_pass_at_k(0, 0, 1) is None
