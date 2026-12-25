@@ -57,8 +57,14 @@ def shorten_path(path: Path, *, max_chars: int = 44) -> str:
 
 
 _SUBAGENT_STATES: dict[str, tuple[str, str]] = {
+    "queued": ("排队中", "dim"),
     "running": ("运行中", "#d29922"),
+    "awaiting_review": ("待验收", "#58a6ff"),
+    "idle": ("驻留", "#58a6ff"),
     "completed": ("已完成", "#3fb950"),
+    "closed": ("已关闭", "dim"),
+    "pruned": ("已止损", "#f0883e"),
+    "blocked": ("已阻塞", "#f85149"),
     "timeout": ("超时", "#f85149"),
     "failed": ("失败", "#f85149"),
     "cancelled": ("已取消", "dim"),

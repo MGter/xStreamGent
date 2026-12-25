@@ -143,6 +143,21 @@ def _shell_note() -> str:
     return " Shell: run_command executes commands via bash -c on POSIX."
 
 
+def permission_prompt_text(
+    state: PermissionState,
+    sandbox_backend: SandboxBackend | None,
+    *,
+    shell: bool = True,
+) -> str:
+    """生成 # Permissions 正文（含 shell 可用与不可用两分支，供冻结与增量通知共用）。"""
+    if shell:
+        return _permission_note(state, sandbox_backend)
+    return (
+        f"Sandbox: {state.sandbox.value}. Shell execution is unavailable. "
+        "If a required capability is missing, report it to the coordinator."
+    )
+
+
 def build_system_prompt(
     state: PermissionState,
     *,
@@ -155,6 +170,7 @@ def build_system_prompt(
     persona_note: str | None = None,
     project_note: str | None = None,
     environment_note: str | None = None,
+    permission_note: str | None = None,
     available_tools: set[str] | None = None,
 ) -> str:
     """按“稳定 → 易变”的顺序拼接系统提示词，让前缀尽量在多轮之间保持不变（利于提示词缓存）。
@@ -252,12 +268,9 @@ def build_system_prompt(
     if environment_note:
         prompt += environment_note
     permission = (
-        _permission_note(state, sandbox_backend)
-        if shell
-        else (
-            f"Sandbox: {state.sandbox.value}. Shell execution is unavailable. "
-            "If a required capability is missing, report it to the coordinator."
-        )
+        permission_note
+        if permission_note is not None
+        else permission_prompt_text(state, sandbox_backend, shell=shell)
     )
     prompt += f"\n\n# Permissions\n{permission}"
     if goal_note:

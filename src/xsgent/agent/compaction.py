@@ -320,7 +320,16 @@ def needs_auto_compaction(
     )
     boundary = any(
         c.get("function", {}).get("name")
-        in {"todo_write", "data_analyze", "task_complete", "task_review", "swarm_wait", "subagent"}
+        in {
+            "todo_write",
+            "data_analyze",
+            "task_complete",
+            "task_review",
+            "branch_wait",
+            "branch_spawn",
+            "swarm_wait",
+            "subagent",
+        }
         for c in calls or []
     )
     budget = boundary_budget if boundary else non_boundary_budget

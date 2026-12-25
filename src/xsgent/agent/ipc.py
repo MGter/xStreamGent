@@ -24,13 +24,19 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from xsgent.agent.runtime import ERR_HOST_NOT_RUNNING, AgentControlError
+from xsgent.agent.branch.models import (
+    HOST_NOT_RUNNING,
+    BranchControlError,
+)
 from xsgent.logs import get_logger
 
 IpcHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 _log = get_logger("ipc")
-_OFFLINE_ACTION = "离线可改用 xsgent agent list / status / logs 或 xsgent worktree diff / apply"
+_OFFLINE_ACTION = (
+    "离线可改用 xsgent branch list / status / logs / signals / graph"
+    " 或 xsgent worktree diff / apply"
+)
 _PIPE_META_VERSION = 1
 _MAX_IPC_BYTES = 16 * 1024 * 1024
 _PIPE_READ_TIMEOUT = 15.0
@@ -56,9 +62,9 @@ def ipc_supported() -> bool:
     return ipc_transport() != "none"
 
 
-def _unsupported_error() -> AgentControlError:
-    return AgentControlError(
-        ERR_HOST_NOT_RUNNING,
+def _unsupported_error() -> BranchControlError:
+    return BranchControlError(
+        HOST_NOT_RUNNING,
         "当前平台不支持会话 IPC（需要 Unix 域套接字或 Windows 命名管道）",
         next_action=_OFFLINE_ACTION,
     )
@@ -123,7 +129,7 @@ class SessionIpcServer:
     async def _invoke(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             return await self._handler(op, args)
-        except AgentControlError as exc:
+        except BranchControlError as exc:
             return exc.to_envelope()
         except Exception as exc:
             return _error_response(str(exc))
@@ -366,57 +372,57 @@ class SessionIpcServer:
 
 def _read_pipe_meta(path: Path) -> tuple[str, bytes]:
     if not path.exists():
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"活跃会话 IPC 端点不存在：{path}",
             next_action=_OFFLINE_ACTION,
         )
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError) as exc:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"无法读取活跃会话 IPC 描述文件（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
     if not isinstance(meta, dict):
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             "活跃会话 IPC 描述文件格式非法",
             next_action=_OFFLINE_ACTION,
         )
     pipe_name = meta.get("pipe")
     if not isinstance(pipe_name, str) or not pipe_name.startswith(_PIPE_NAME_PREFIX):
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             "活跃会话 IPC 描述文件管道名非法",
             next_action=_OFFLINE_ACTION,
         )
     pipe_suffix = pipe_name.removeprefix(_PIPE_NAME_PREFIX)
     if not pipe_suffix or "\\" in pipe_suffix or "/" in pipe_suffix:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             "活跃会话 IPC 描述文件管道名非法",
             next_action=_OFFLINE_ACTION,
         )
     authkey_raw = meta.get("authkey")
     if not isinstance(authkey_raw, str):
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             "活跃会话 IPC 描述文件缺少合法 authkey",
             next_action=_OFFLINE_ACTION,
         )
     try:
         authkey = bytes.fromhex(authkey_raw)
     except ValueError as exc:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"活跃会话 IPC 描述文件 authkey 非法（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
     if len(authkey) < _MIN_AUTHKEY_BYTES:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             "活跃会话 IPC 描述文件 authkey 长度不足",
             next_action=_OFFLINE_ACTION,
         )
@@ -431,29 +437,29 @@ def _call_pipe(path: Path, op: str, args: dict[str, Any], timeout: float) -> dic
     try:
         conn = Client(pipe_name, family="AF_PIPE", authkey=authkey)
     except Exception as exc:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"无法连接活跃会话 IPC（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
     try:
         conn.send_bytes(_encode_json({"op": op, "args": args}))
         if not conn.poll(timeout):
-            raise AgentControlError(
-                ERR_HOST_NOT_RUNNING,
+            raise BranchControlError(
+                HOST_NOT_RUNNING,
                 f"等待会话 IPC 响应超时（{timeout:g} 秒）",
                 next_action=_OFFLINE_ACTION,
             )
         raw = conn.recv_bytes(_MAX_IPC_BYTES)
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
-            raise AgentControlError(ERR_HOST_NOT_RUNNING, "会话 IPC 返回格式非法")
+            raise BranchControlError(HOST_NOT_RUNNING, "会话 IPC 返回格式非法")
         return data
-    except AgentControlError:
+    except BranchControlError:
         raise
     except Exception as exc:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"会话 IPC 通信失败（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
@@ -472,8 +478,8 @@ async def call_session_ipc(
     if transport == "none":
         raise _unsupported_error()
     if not path.exists():
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"活跃会话 socket 不存在：{path}",
             next_action=_OFFLINE_ACTION,
         )
@@ -483,8 +489,8 @@ async def call_session_ipc(
             raise _unsupported_error()
         reader, writer = await asyncio.wait_for(open_connection(str(path)), timeout=5.0)
     except (OSError, TimeoutError) as exc:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"无法连接活跃会话 socket（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
@@ -493,16 +499,16 @@ async def call_session_ipc(
         await writer.drain()
         raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
         if not raw:
-            raise AgentControlError(ERR_HOST_NOT_RUNNING, "会话 socket 返回空响应")
+            raise BranchControlError(HOST_NOT_RUNNING, "会话 socket 返回空响应")
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
-            raise AgentControlError(ERR_HOST_NOT_RUNNING, "会话 socket 返回格式非法")
+            raise BranchControlError(HOST_NOT_RUNNING, "会话 socket 返回格式非法")
         return data
-    except AgentControlError:
+    except BranchControlError:
         raise
     except Exception as exc:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             f"会话 IPC 通信失败（{exc}）",
             next_action=_OFFLINE_ACTION,
         ) from exc
@@ -527,8 +533,8 @@ def find_active_session_socket(root: Path, session_id: str | None = None) -> Pat
         else []
     )
     if not socks:
-        raise AgentControlError(
-            ERR_HOST_NOT_RUNNING,
+        raise BranchControlError(
+            HOST_NOT_RUNNING,
             "没有运行中的会话控制端点",
             next_action=_OFFLINE_ACTION,
         )

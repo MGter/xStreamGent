@@ -3051,6 +3051,8 @@ class XsgentApp(App[None]):
         *,
         attachments: Sequence[Attachment] = (),
         swarm_workers: int | None = None,
+        swarm_budget: int | None = None,
+        swarm_context: Any = None,
         read_only_turn: bool = False,
     ) -> None:
         """在 view 的会话里跑一个 Agent 回合（渲染到它自己的对话区）。"""
@@ -3072,7 +3074,9 @@ class XsgentApp(App[None]):
                 web_search=self._settings.web_search,
                 additional_roots=self._settings.additional_dirs,
             )
-            turn_kwargs = swarm_kwargs(swarm_workers)
+            turn_kwargs = swarm_kwargs(
+                swarm_workers, budget=swarm_budget, context=swarm_context
+            )
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
             await _run_agent_turn(
@@ -3148,8 +3152,14 @@ class XsgentApp(App[None]):
         if canonical == "/swarm":
             parsed = swarm_command(argument, view.session, view.renderer)
             if parsed is not None:
-                goal, workers = parsed
-                await self._execute_turn(view, goal, swarm_workers=workers)
+                goal, workers, budget, ctx_mode = parsed
+                await self._execute_turn(
+                    view,
+                    goal,
+                    swarm_workers=workers,
+                    swarm_budget=budget,
+                    swarm_context=ctx_mode,
+                )
             return True
         if (prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)) is not None:
             # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型

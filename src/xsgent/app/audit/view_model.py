@@ -148,6 +148,7 @@ def build_audit_view_model(doc: dict[str, Any]) -> dict[str, Any]:
         "swarm": sub.get("swarm"),
         "duplicate_exploration": sub.get("duplicate_exploration") or {},
         "worktree_outcomes": sub.get("worktree_outcomes") or {},
+        "branch_metrics": sub.get("branch_metrics") or {},
         "failure_codes": (ft.get("subagents") or {}).get("by_failure_code") or {},
     }
 

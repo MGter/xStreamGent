@@ -699,6 +699,7 @@ def build_session_audit(
             "swarm": swarm_info,
             "duplicate_exploration": sub_meta["duplicate_exploration"],
             "worktree_outcomes": sub_meta["worktree_outcomes"],
+            "branch_metrics": sub_meta["branch_metrics"],
         },
         "skills": skills_doc,
         "mcp": mcp_doc,

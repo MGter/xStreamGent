@@ -18,13 +18,17 @@ _LEGACY_SLASH_COMMAND_DESCRIPTIONS: dict[str, tuple[str, str]] = {
     "/compact": ("[关注点]", "把较早对话历史压缩成交接摘要"),
     "/session": ("[rename <标题>]", "查看当前会话或修改标题"),
     "/tools": ("", "列出可用工具及当前权限下的策略"),
-    "/prompt": ("", "查看当前会话的系统提示词（点击展开全文）"),
+    "/prompt": ("[reload]", "查看当前会话的系统提示词（reload 清空冻结快照）"),
     "/stats": ("[multi]", "效率统计：实时上下文与阈值告警、审计增量摘要；multi 看近 7 天总览"),
     "/checkpoints": ("", "列出本会话的 git 检查点（每个回合开始前的工作区快照）"),
     "/rewind": ("<#序号>", "把工作区文件恢复到某个回合开始前（恢复前状态另存备份）"),
     "/history": ("", "本会话期间的 git 提交与工作区变化"),
     "/jobs": ("[kill <job-id>]", "后台命令列表（run_command background=true），可结束"),
-    "/swarm": ("[-n 人数] <目标>|board", "蜂群：任务板 + 常驻 worker 领取执行 + 验收员复核"),
+    "/branch": ("", "查看当前会话分支树、活跃信号与路由日志摘要"),
+    "/swarm": (
+        "[-n 人数] [--budget TOKENS] [--context clean|summary|fork] <目标>|board",
+        "多分支协同快捷预设（默认 context=fork）",
+    ),
     "/remote": ("[账号@IP[:目录]|cd|off]", "连接远程工作区（密码可选），连上后可再选目录"),
     "/ssh": ("[账号@主机|local]", "在对话框下方的终端面板里打开 SSH，local 回到工作区终端"),
     "/download": ("[序号|路径]", "把工作区里的文件下载到本机（sz）；不带参数列出对话里提到的文件"),
@@ -171,6 +175,8 @@ def build_slash_menu_items(
             desc = "回到当前工作区的终端" if cand == "local" else "~/.ssh/config 里的主机"
         elif command == "/name":
             desc = _NAME_TARGET_DESCRIPTIONS.get(cand, "")
+        elif command == "/prompt" and cand == "reload":
+            desc = "清空冻结快照，下一回合重新读取指令、人设、环境与权限"
         elif command == "/mcp" and cand == "restart":
             desc = "重新连接全部或指定的 MCP 服务器"
         result.append((full_value, cand, desc))

@@ -5,11 +5,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from xsgent.agent.board import TaskBoard
+from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
 from xsgent.agent.compaction import needs_auto_compaction
 from xsgent.agent.loop import compose_system_prompt
 from xsgent.agent.session import Session
-from xsgent.agent.swarm import SwarmRuntime
 from xsgent.agent.tools import build_default_registry
 
 
@@ -75,44 +74,60 @@ async def test_shared_facts_and_filtered_wait(tmp_path: Path) -> None:
     finish = asyncio.Event()
     prompts: list[str] = []
 
-    class Agent:
-        async def run(self, session: Session, prompt: str) -> str:
-            prompts.append(prompt)
-            started.set()
-            await finish.wait()
-            return "完成"
+    async def runner(
+        handle: Any, prompt: str, seed_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        del handle, seed_messages
+        prompts.append(prompt)
+        started.set()
+        await finish.wait()
+        return BranchTurnResult(status="completed", answer="完成")
 
-        async def aclose(self) -> None:
-            pass
-
-    async def factory(*args: Any) -> tuple[Any, Session]:
-        return Agent(), Session(id="child", created_at="now", cwd=str(tmp_path))
-
-    registry = build_default_registry(tmp_path)
-    board = TaskBoard()
-    runtime = SwarmRuntime(board=board, registry=registry, experts={}, factory=factory)
-    tools = registry.fork(extra=runtime.coordinator_tools())
+    engine = BranchEngine(
+        parent_session_id="root",
+        snapshot_dir=tmp_path / "session" / "branches",
+        runner=runner,
+        max_active_branches=2,
+    )
     try:
         for value in ("old", "new"):
-            await tools.execute(
-                "board_post", json.dumps(dict(fact_key="inventory", source="data.csv", text=value))
+            engine.emit_signal(
+                source_branch="trunk",
+                kind="fact",
+                summary=value,
+                source="data.csv",
+                fact_key="inventory",
+                route="none",
             )
-        facts = await tools.execute("board_read", '{"facts_only":true}')
-        assert "new" in facts and "old" not in facts
-        await board.create("audit")
-        await runtime.spawn("audit", None, None)
+        facts = engine.read_facts(facts_only=True)
+        values = [f["value"] for f in facts["facts"]]
+        assert "new" in values and "old" not in values
+        await engine.spawn(
+            BranchSpec(
+                name="audit",
+                description="audit facts",
+                prompt="check inventory",
+                context="summary",
+                wait=False,
+            )
+        )
         await asyncio.wait_for(started.wait(), 2)
-        assert facts in prompts[0]
-        waiter = asyncio.create_task(tools.execute("swarm_wait", '{"timeout_seconds":5}'))
-        await asyncio.sleep(0)
-        await board.post("audit", "普通讨论")
+        assert "new" in prompts[0]
+        waiter = asyncio.create_task(engine.wait(until="signal", timeout_seconds=5))
         await asyncio.sleep(0.02)
         assert not waiter.done()
-        await board.post("audit", "@coordinator 需要帮助")
-        assert "需要帮助" in await asyncio.wait_for(waiter, 1)
+        engine.emit_signal(
+            source_branch="audit",
+            kind="blocker",
+            summary="@trunk 需要帮助",
+            source="audit",
+            route="trunk",
+        )
+        res = await asyncio.wait_for(waiter, 1)
+        assert any("需要帮助" in s["summary"] for s in res["new_signals"])
     finally:
         finish.set()
-        await runtime.close()
+        await engine.aclose()
 
 
 async def test_tool_call_delta_splits_reasoning_and_generation_ms(tmp_path: Path) -> None:

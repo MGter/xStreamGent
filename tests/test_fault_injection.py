@@ -40,7 +40,7 @@ from pydantic import BaseModel, SecretStr
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest, ApprovalService
 from xsgent.agent.background import JobManager
-from xsgent.agent.board import TaskBoard
+from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
 from xsgent.agent.loop import (
     MAX_SUBAGENT_STALL_COMPACTIONS,
     REPEAT_STOP_AT,
@@ -51,7 +51,6 @@ from xsgent.agent.loop import (
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_linux import ConfinedArgv, SandboxProvider
 from xsgent.agent.session import Session, SessionError, SessionStore
-from xsgent.agent.swarm import SwarmRuntime, Worker
 from xsgent.agent.telemetry import detect_masked_verify_failure
 from xsgent.agent.tools import Tool, ToolRegistry, build_default_registry
 from xsgent.app.audit.aggregator import build_session_audit
@@ -680,60 +679,72 @@ async def test_background_verify_failure_and_masked_pipe_failure_detected(tmp_pa
 # ---------- (7) Swarm 否定验收绝不自动放行 ----------
 
 
-async def test_swarm_verifier_negative_and_missing_review_never_auto_approve(
+async def test_branch_verifier_negative_and_missing_review_never_auto_approve(
     tmp_path: Path,
 ) -> None:
-    """验收代理输出否定文本但未调用 task_review 时，系统必须拒绝自动放行并记录审计事件。"""
+    """验收分支未调用 branch_review 时，系统必须拒绝自动放行并记录 branch/review_invalid。"""
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
-    board = TaskBoard(tmp_path / "board.jsonl")
-    task = await board.create("修复并发竞态", description="补充回归测试", actor="coord")
-    await board.claim(task.id, "w1")
-    await board.complete(task.id, "w1", "patch ready", attempt=1, review=True)
+    worker_runs = 0
+    verifier_runs = 0
 
-    llm = _ScriptedLLM(
-        [
-            ("未验收通过：do not approve，缺少边界测试", [], "stop"),
-            ("仍未调用 task_review 工具", [], "stop"),
-        ]
+    async def runner(
+        handle: Any, prompt: str, seed_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        nonlocal worker_runs, verifier_runs
+        del prompt, seed_messages
+        if handle.snapshot.role == "verifier":
+            verifier_runs += 1
+            return BranchTurnResult(
+                status="completed",
+                answer="未验收通过：do not approve，缺少边界测试",
+            )
+        worker_runs += 1
+        return BranchTurnResult(status="completed", answer="patch ready")
+
+    engine = BranchEngine(
+        parent_session_id=session.id,
+        snapshot_dir=tmp_path / "sessions" / session.id / "branches",
+        runner=runner,
+        on_event=lambda t, p: session.record_telemetry(t, p),
+        max_active_branches=2,
+        max_review_rounds=2,
     )
-    verifier_agent = _make_agent(llm, ToolRegistry(tmp_path), session)
-
-    async def _factory(name: str, spec: Any, reg: ToolRegistry, note: str) -> Any:
-        del name, spec, reg, note
-        return verifier_agent, session
-
-    swarm = SwarmRuntime(
-        board=board,
-        registry=ToolRegistry(tmp_path),
-        experts={},
-        factory=_factory,
-    )
-    worker = Worker(
-        name="v1",
-        spec=None,
-        verifier=True,
-        isolation="none",
-        agent=verifier_agent,
-        session=session,
-    )
-    swarm.workers["v1"] = worker
-
-    await swarm._work_on(worker, board.tasks[task.id], [])
-    assert board.tasks[task.id].status != "completed"
-    assert board.tasks[task.id].rejected_count == 1
-    ev_types = [ev.get("type") for ev in _read_events(store, session)]
-    assert "swarm/review_missing" in ev_types
-    assert "swarm/review_retry" in ev_types
-    assert "swarm/review_invalid" in ev_types
-
-    # 显式调用 task_review(approve=False) 也不得放行
-    task2 = await board.create("完善文档", description="补齐示例", actor="coord")
-    await board.claim(task2.id, "w1")
-    await board.complete(task2.id, "w1", "docs draft", attempt=1, review=True)
-    await board.review(task2.id, "v1", approve=False, feedback="未验收通过：缺少运行命令")
-    assert board.tasks[task2.id].status == "pending"
-    assert board.tasks[task2.id].rejected_count == 1
+    try:
+        await engine.spawn(
+            BranchSpec(
+                name="fix-race",
+                description="修复并发竞态",
+                prompt="patch it",
+                verify=True,
+                wait=False,
+            )
+        )
+        await engine.wait(["fix-race"], until="done", timeout_seconds=5)
+        snap = engine.resolve("fix-race").snapshot
+        assert snap.state != "completed"
+        assert snap.review_rounds >= 1
+        assert verifier_runs >= 2
+        ev_types = [ev.get("type") for ev in engine.graph.events_since(0)]
+        assert "branch/review_invalid" in ev_types
+        # 显式 submit_review(approve=False) 也不得放行
+        await engine.spawn(
+            BranchSpec(
+                name="docs",
+                description="完善文档",
+                prompt="docs draft",
+                verify=True,
+                wait=False,
+            )
+        )
+        await engine.wait(["docs"], until="review", timeout_seconds=5)
+        docs_handle = engine.resolve("docs")
+        engine.submit_review(
+            "docs", approve=False, feedback="未验收通过：缺少运行命令", reviewer="v1"
+        )
+        assert docs_handle.snapshot.state != "completed"
+    finally:
+        await engine.aclose()
 
 
 # ---------- (8) 任务中途取消收尾且无失控后台任务 ----------

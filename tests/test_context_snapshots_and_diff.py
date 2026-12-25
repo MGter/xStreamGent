@@ -378,6 +378,11 @@ async def test_agent_run_persists_context_snapshots_and_hub_diffs(
     await agent.run(session, "hello")
     session.set_permission("read-only")
     await agent.run(session, "world")
+    # ADR 0032：未清空快照前，权限切换不改写 system_prompt，不会产生新上下文快照
+    assert len(build_session_audit(store, session.id)["context_and_cache"]["snapshots"]) == 1
+    # 显式清空冻结快照（如 /prompt reload）后再跑回合，会产生带新 Permissions 的第二份快照
+    session.clear_prompt_snapshots(reason="manual")
+    await agent.run(session, "world reloaded")
 
     audit = build_session_audit(store, session.id)
     snapshots = audit["context_and_cache"]["snapshots"]

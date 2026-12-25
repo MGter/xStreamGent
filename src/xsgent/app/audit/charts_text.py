@@ -650,9 +650,33 @@ def _collab_text_lines(audit: dict[str, Any]) -> list[str]:
             "avg_attempts_per_task",
         )
     )
-    if not (has_dup or has_wt or has_sw_v2):
+    bm = subs.get("branch_metrics") or {}
+    has_bm = any(
+        int(bm.get(k) or 0) > 0
+        for k in (
+            "signals_emitted",
+            "router_calls",
+            "signals_injected",
+            "branches_marked_stale",
+            "branches_pruned",
+            "review_approvals",
+            "review_rejections",
+        )
+    )
+    if not (has_dup or has_wt or has_sw_v2 or has_bm):
         return []
     out = ["", "协作与 Worktree："]
+    if has_bm:
+        out.append(
+            f"  分支协同与路由：信号 {bm.get('signals_emitted', 0)} · "
+            f"路由 {bm.get('router_calls', 0)} 次"
+            f"（{int(bm.get('router_tokens', 0) or 0):,} tok · "
+            f"均耗 {_ms(bm.get('router_avg_latency_ms'))}）· "
+            f"投递 {bm.get('signals_delivered', 0)} / 注入 {bm.get('signals_injected', 0)} · "
+            f"stale {bm.get('branches_marked_stale', 0)} / "
+            f"止损 {bm.get('branches_pruned', 0)} · "
+            f"验收 ✓{bm.get('review_approvals', 0)}/✗{bm.get('review_rejections', 0)}"
+        )
     if has_dup:
         out.append(
             f"  重复探索：父重读子文件 {dup.get('parent_reread_files', 0)}"
@@ -855,6 +879,29 @@ def format_audit_text(audit: dict[str, Any], *, full: bool = False) -> str:
             lines.append(
                 f"  蜂群：任务 {sw.get('tasks_total', 0)} · 通过 {sw.get('review_approvals', 0)} · "
                 f"退回 {sw.get('review_rejections', 0)}"
+            )
+        bm = subs.get("branch_metrics") or {}
+        if any(
+            int(bm.get(k) or 0) > 0
+            for k in (
+                "signals_emitted",
+                "router_calls",
+                "signals_injected",
+                "branches_marked_stale",
+                "branches_pruned",
+                "review_approvals",
+                "review_rejections",
+            )
+        ):
+            lines.append(
+                f"  分支协同：信号 {bm.get('signals_emitted', 0)} · "
+                f"路由 {bm.get('router_calls', 0)} 次"
+                f"（{int(bm.get('router_tokens', 0) or 0):,} tok · "
+                f"均耗 {_ms(bm.get('router_avg_latency_ms'))}）· "
+                f"投递 {bm.get('signals_delivered', 0)} / 注入 {bm.get('signals_injected', 0)} · "
+                f"stale {bm.get('branches_marked_stale', 0)} / "
+                f"止损 {bm.get('branches_pruned', 0)} · "
+                f"验收 ✓{bm.get('review_approvals', 0)}/✗{bm.get('review_rejections', 0)}"
             )
 
     # Skill & MCP

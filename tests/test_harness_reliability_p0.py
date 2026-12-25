@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -12,10 +11,9 @@ from typing import Any
 import pytest
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.board import TaskBoard
+from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
 from xsgent.agent.loop import Agent, AgentError
 from xsgent.agent.session import SessionStore
-from xsgent.agent.swarm import SwarmRuntime, Worker
 from xsgent.agent.telemetry import detect_masked_verify_failure, harness_fingerprint
 from xsgent.agent.tools import Tool, ToolRegistry
 from xsgent.app.audit.aggregator import build_multi_session_audit, build_session_audit
@@ -114,44 +112,51 @@ def _make_agent(llm: Any, reg: ToolRegistry, session: Any) -> Agent:
     return Agent(llm=llm, registry=reg, approval_service=svc)
 
 
-async def test_swarm_verifier_negative_text_never_auto_approves(tmp_path: Path) -> None:
-    """验收代理未调用 task_review 且回答含否定词时，绝不得通过自然语言子串兜底放行。"""
+async def test_branch_verifier_negative_text_never_auto_approves(tmp_path: Path) -> None:
+    """验收分支未调用 branch_review 且回答含否定词时，绝不得自然语言放行。"""
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
-    board = TaskBoard(tmp_path / "board.jsonl")
-    task = await board.create("实现 X", description="描述", actor="coord")
-    await board.claim(task.id, "w1")
-    await board.complete(task.id, "w1", "done", attempt=1, review=True)
+    verifier_calls = 0
 
-    llm = _NegativeTextLLM(["do not approve, approve=false, 未验收通过", "仍未调用工具"])
-    verifier_agent = _make_agent(llm, ToolRegistry(tmp_path), session)
-    swarm = SwarmRuntime(
-        board=board,
-        registry=ToolRegistry(tmp_path),
-        experts={},
-        factory=lambda name, role, verifier, iso: verifier_agent,  # type: ignore[arg-type]
-    )
-    worker = Worker(
-        name="v1",
-        spec=None,
-        verifier=True,
-        isolation="none",
-        agent=verifier_agent,
-        session=session,
-    )
-    swarm.workers["v1"] = worker
+    async def runner(
+        handle: Any, prompt: str, seed_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        nonlocal verifier_calls
+        del prompt, seed_messages
+        if handle.snapshot.role == "verifier":
+            verifier_calls += 1
+            return BranchTurnResult(
+                status="completed",
+                answer="do not approve, approve=false, 未验收通过",
+            )
+        return BranchTurnResult(status="completed", answer="done")
 
-    await swarm._work_on(worker, board.tasks[task.id], [])
-    assert board.tasks[task.id].status != "completed"
-    assert board.tasks[task.id].rejected_count == 1
-    ev_types = [
-        json.loads(line)["type"]
-        for line in store.path_for(session.id).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    assert "swarm/review_missing" in ev_types
-    assert "swarm/review_retry" in ev_types
-    assert "swarm/review_invalid" in ev_types
+    engine = BranchEngine(
+        parent_session_id=session.id,
+        snapshot_dir=tmp_path / "sessions" / session.id / "branches",
+        runner=runner,
+        on_event=lambda t, p: session.record_telemetry(t, p),
+        max_active_branches=2,
+        max_review_rounds=1,
+    )
+    try:
+        await engine.spawn(
+            BranchSpec(
+                name="impl",
+                description="实现 X",
+                prompt="do it",
+                verify=True,
+                wait=False,
+            )
+        )
+        await engine.wait(["impl"], until="done", timeout_seconds=5)
+        snap = engine.resolve("impl").snapshot
+        assert snap.state != "completed"
+        assert verifier_calls >= 2
+        ev_types = [ev.get("type") for ev in engine.graph.events_since(0)]
+        assert "branch/review_invalid" in ev_types
+    finally:
+        await engine.aclose()
 
 
 # ---------- 3. to_eval 精确提取目标回合用户提问 ----------

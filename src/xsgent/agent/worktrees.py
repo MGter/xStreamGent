@@ -671,7 +671,7 @@ class WorktreeStore:
                 )
             return f'可执行 worktree_apply(worktree_id="{record.id}") 合入主工作区'
         if record.state == "conflict":
-            return "用 agent_send 通知作者基于最新主工作区修改重试，或查看 worktree_diff"
+            return "用 branch_send 通知作者基于最新主工作区修改重试，或查看 worktree_diff"
         if record.state == "broken":
             return "运行 xsgent worktree prune 清理失联记录"
         return None
@@ -837,7 +837,7 @@ class WorktreeStore:
             raise WorktreeError(
                 ERR_CONFLICT,
                 "与主工作区存在冲突，未修改主工作区",
-                next_action="用 agent_send 通知作者基于最新改动重试，或检查 worktree_diff",
+                next_action="用 branch_send 通知作者基于最新改动重试，或检查 worktree_diff",
                 data={"id": record.id, "conflicts": conflicts, "detail": stderr},
             )
         # 真正应用前自动拍 checkpoint

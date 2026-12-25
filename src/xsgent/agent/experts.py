@@ -4,7 +4,7 @@
 （``xsgent.extensions.features``），由 CLI/TUI 每回合装配后传给 Agent。
 
 专家 = 固定的角色设定 + 默认 skill + 工具范围 + 可选模型。主代理用
-``subagent(role="<专家名>", ...)`` 委派，专家在独立上下文里研究，只把结论交回，
+``branch_spawn(role="<专家名>", ...)`` 委派，专家在独立上下文里研究，只把结论交回，
 调查过程不占主会话上下文。
 """
 
@@ -22,7 +22,7 @@ Isolation = Literal["none", "worktree"]
 class ExpertSpec:
     """一个专家的设定。"""
 
-    name: str  # 唯一名（subagent 的 role 参数），小写字母/数字/连字符
+    name: str  # 唯一名（branch_spawn 的 role 参数），小写字母/数字/连字符
     title: str  # 展示名，例如“音视频专家”
     description: str  # 一句话：什么时候找它（进系统提示词）
     persona: str = ""  # 角色设定（追加到子代理系统提示词）
@@ -94,8 +94,8 @@ class AgentFeatures:
             return None
         lines = "\n".join(spec.prompt_line() for spec in pinned)
         return (
-            "\n\n# Experts\nMatch every delegated task to an expert below and pass "
-            '`subagent(role="<name>", ...)` (same role may be spawned multiple times in '
+            "\n\n# Experts\nMatch every delegated branch to an expert below and pass "
+            '`branch_spawn(role="<name>", ...)` (same role may be spawned multiple times in '
             "parallel for different hosts, logs, hypotheses or files). Omit `role` only "
             "for general implementation work. Experts run in separate contexts and return "
             "only their conclusions.\n" + lines

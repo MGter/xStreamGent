@@ -14,7 +14,7 @@ from xsgent.agent.telemetry import normalize_command_prefix
 Record = dict[str, Any]
 
 _META_ONLY_TOOLS = frozenset(
-    {"todo_write", "mcp_search_tools", "task_list", "task_get", "board_read"}
+    {"todo_write", "mcp_search_tools", "task_list", "task_get", "board_read", "facts_read"}
 )
 _MAX_MERGE_KEYS = frozenset({"final_chars_max", "ttft_max_ms"})
 # 模型自身参数/编辑/路径/语法/超时等硬错（剔除审批、沙箱与子代理长任务超时）
@@ -459,8 +459,8 @@ def collect_behavior(
             row["child_requests"] += int(child)
             row["tool_requests"] += int(is_tool_req)
             row["emitted_tools"] += emitted_n
-            row["subagent_requests"] += int("subagent" in names)
-            row["subagent_calls"] += names.count("subagent")
+            row["subagent_requests"] += int("subagent" in names or "branch_spawn" in names)
+            row["subagent_calls"] += names.count("subagent") + names.count("branch_spawn")
             row["multi_requests"] += int(is_multi)
 
             eff_row["requests"] += 1
@@ -535,7 +535,9 @@ def collect_behavior(
             eff_row["parallel_requests"] += int(is_par)
             row["parallel_batches"] += len(parallel)
             delegates = Counter(
-                t["batch_id"] for t in ran if t["tool"] == "subagent" and t["batch_id"] in parallel
+                t["batch_id"]
+                for t in ran
+                if t["tool"] in ("subagent", "branch_spawn") and t["batch_id"] in parallel
             )
             row["parallel_subagent_requests"] += int(any(n > 1 for n in delegates.values()))
 
@@ -666,7 +668,7 @@ def collect_behavior(
         for ev in log:
             cid = ev.get("child_id")
             if (
-                ev.get("type") not in ("subagent/started", "subagent/completed")
+                ev.get("type") not in ("subagent/started", "subagent/completed", "branch/spawned")
                 or not isinstance(cid, str)
                 or cid in seen
             ):

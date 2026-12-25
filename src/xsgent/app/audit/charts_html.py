@@ -589,9 +589,27 @@ def _collab_section_html(audit: dict[str, Any]) -> str:
             "avg_attempts_per_task",
         )
     )
-    if not (has_dup or has_wt or has_sw_v2):
+    bm = subs.get("branch_metrics") or {}
+    has_bm = any(
+        int(bm.get(k) or 0) > 0
+        for k in (
+            "signals_emitted",
+            "router_calls",
+            "signals_injected",
+            "branches_marked_stale",
+            "branches_pruned",
+            "review_approvals",
+            "review_rejections",
+        )
+    )
+    if not (has_dup or has_wt or has_sw_v2 or has_bm):
         return ""
     items: list[tuple[str, str]] = []
+    if has_bm:
+        items.append(("信号 / 投递 / 注入", f"{bm.get('signals_emitted', 0)} / {bm.get('signals_delivered', 0)} / {bm.get('signals_injected', 0)}"))
+        items.append(("路由调用 / Token", f"{bm.get('router_calls', 0)} / {int(bm.get('router_tokens', 0) or 0):,}"))
+        items.append(("stale / 止损", f"{bm.get('branches_marked_stale', 0)} / {bm.get('branches_pruned', 0)}"))
+        items.append(("验收 通过/退回", f"{bm.get('review_approvals', 0)} / {bm.get('review_rejections', 0)}"))
     if has_dup:
         items.append(("父重读子文件", f"{dup.get('parent_reread_files', 0)} ({_pct_text(dup.get('parent_reread_rate'))})"))
         items.append(("兄弟读重叠", f"{dup.get('sibling_overlap_files', 0)} ({_pct_text(dup.get('sibling_overlap_rate'))})"))

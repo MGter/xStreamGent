@@ -148,6 +148,11 @@ function normalizeRow(raw) {
     worktree_id: String(raw?.worktree_id ?? ""),
     worktree_state: String(raw?.worktree_state ?? ""),
     task_id: String(raw?.task_id ?? ""),
+    stale: Boolean(raw?.stale),
+    staleReason: String(raw?.stale_reason ?? ""),
+    signalsEmitted: countOrZero(raw?.signals_emitted),
+    signalsReceived: countOrZero(raw?.signals_received),
+    contextMode: String(raw?.context_mode ?? ""),
     elapsed,
     duration,
     tokens,
@@ -597,6 +602,8 @@ function createCard(ctrl, row) {
   const labelEl = h("span.sa-label");
   const roleEl = h("span.sa-pill.sa-role", { hidden: true });
   const wtEl = h("span.sa-pill.sa-wt", { hidden: true });
+  const staleEl = h("span.sa-pill.sa-stale", { hidden: true }, "stale");
+  const sigEl = h("span.sa-pill.sa-sig", { hidden: true });
   const swarmEl = h("span.sa-pill.sa-swarm-tag", { hidden: true }, "蜂群");
   const phaseEl = h("span.sa-phase");
   const elapsedEl = h("span.sa-elapsed");
@@ -614,7 +621,7 @@ function createCard(ctrl, row) {
     onclick: () => toggleExpand(ctrl, row.id),
   },
   h("div.sa-card-top", {},
-    h("div.sa-card-id", {}, statusEl, labelEl, roleEl, swarmEl, wtEl),
+    h("div.sa-card-id", {}, statusEl, labelEl, roleEl, swarmEl, wtEl, staleEl, sigEl),
     h("div.sa-card-metrics", {}, phaseEl, elapsedEl, tokensEl)),
   descEl,
   liveBar,
@@ -629,6 +636,8 @@ function createCard(ctrl, row) {
     labelEl,
     roleEl,
     wtEl,
+    staleEl,
+    sigEl,
     swarmEl,
     phaseEl,
     phaseKey: "",
@@ -667,6 +676,17 @@ function updateCard(ctrl, refs, row) {
     refs.wtEl.hidden = false;
   } else {
     refs.wtEl.hidden = true;
+  }
+  refs.staleEl.hidden = !row.stale;
+  if (row.stale) {
+    refs.staleEl.title = row.staleReason ? `假设可能已证伪：${row.staleReason}` : "假设可能已证伪";
+  }
+  if (row.signalsEmitted > 0 || row.signalsReceived > 0) {
+    refs.sigEl.textContent = `↑${row.signalsEmitted} ↓${row.signalsReceived}`;
+    refs.sigEl.title = `发射 ${row.signalsEmitted} 条信号，接收 ${row.signalsReceived} 条注入`;
+    refs.sigEl.hidden = false;
+  } else {
+    refs.sigEl.hidden = true;
   }
 
   const phaseText = phaseTextOf(row);

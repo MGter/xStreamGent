@@ -161,7 +161,7 @@ class ExpertsEditor(_ListEditor):
         return feat.ExpertConfig(name=f"expert-{index}", title="新专家", description="")
 
     def compose_form(self) -> ComposeResult:
-        yield Static("名字（subagent 的 role 参数，小写字母/数字/-）", classes="field-label")
+        yield Static("名字（branch_spawn 的 role 参数，小写字母/数字/-）", classes="field-label")
         yield Input(id="expert-name")
         yield Static("显示名", classes="field-label")
         yield Input(id="expert-title")

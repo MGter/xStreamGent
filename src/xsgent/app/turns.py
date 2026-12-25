@@ -8,12 +8,20 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from xsgent.agent.approval import (
     ApprovalResponder,
     ApprovalService,
     terminal_responder,
+)
+from xsgent.agent.branch import (
+    ContextMode,
+    branch_tool_schemas,
+    load_branch_graph_offline,
+    load_branch_signals_offline,
+    parse_swarm_preset,
+    render_graph_ascii,
 )
 from xsgent.agent.compaction import CompactionError, compact_session
 from xsgent.agent.goal import (
@@ -32,7 +40,6 @@ from xsgent.agent.permissions import (
 )
 from xsgent.agent.sandbox_linux import SandboxBackend, SandboxProvider
 from xsgent.agent.session import Session, SessionError, SessionStore
-from xsgent.agent.subagent import delegation_schemas
 from xsgent.agent.title import ensure_session_title
 from xsgent.agent.tools import ToolRegistry
 from xsgent.app import commands, downloads, zmodem
@@ -184,7 +191,7 @@ def preview_notes(
         if registry.get(tool.name) is None:
             registry.register(tool)
     notes = extensions.current_prompt_notes() if extensions is not None else []
-    can_delegate = session.depth < settings.max_subagent_depth
+    can_delegate = session.depth < settings.max_branch_depth
     expert_note = features.agent.expert_note() if can_delegate else None
     notes = [*notes, *features.notes, *([expert_note] if expert_note else [])]
     return notes, can_delegate
@@ -220,9 +227,21 @@ def system_prompt_preview(
     return f"{summary}\n{prompt}"
 
 
-def swarm_kwargs(workers: int | None) -> dict[str, Any]:
-    """只在 /swarm 时才传 swarm_workers（保持普通回合的调用形状不变）。"""
-    return {"swarm_workers": workers} if workers else {}
+def swarm_kwargs(
+    workers: int | None,
+    *,
+    budget: int | None = None,
+    context: ContextMode | None = None,
+) -> dict[str, Any]:
+    """只在 /swarm 预设时才传 swarm_* 参数（保持普通回合的调用形状不变）。"""
+    out: dict[str, Any] = {}
+    if workers is not None:
+        out["swarm_workers"] = workers
+    if budget is not None:
+        out["swarm_budget"] = budget
+    if context is not None:
+        out["swarm_context"] = context
+    return out
 
 
 def print_permission_warning(
@@ -332,6 +351,8 @@ async def run_agent_turn(
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
+    swarm_budget: int | None = None,
+    swarm_context: ContextMode | None = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
     on_schedules_changed: Callable[[], None] | None = None,
@@ -348,7 +369,9 @@ async def run_agent_turn(
         change = session.sync_external()
         if change is not None:
             printer.info(f"⚠ 此会话在别处有更新，已同步后再继续：{change.describe()}")
-        extra_kwargs: dict[str, Any] = swarm_kwargs(swarm_workers)
+        extra_kwargs: dict[str, Any] = swarm_kwargs(
+            swarm_workers, budget=swarm_budget, context=swarm_context
+        )
         if read_only_turn:
             extra_kwargs["read_only_turn"] = True
         if on_schedules_changed is not None:
@@ -399,6 +422,8 @@ async def run_agent_turn_unlocked(
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
+    swarm_budget: int | None = None,
+    swarm_context: ContextMode | None = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
     on_schedules_changed: Callable[[], None] | None = None,
@@ -513,13 +538,22 @@ async def run_agent_turn_unlocked(
         compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
         max_turns=settings.max_turns,  # 单个回合内最多请求模型多少次
-        subagent_max_turns=settings.subagent_max_turns,  # 子代理单回合上限
-        max_subagent_depth=0 if read_only_turn else settings.max_subagent_depth,
-        max_active_subagents=settings.max_active_subagents,  # 同时活跃子代理上限
-        subagent_timeout_seconds=settings.subagent_timeout_seconds,  # 子代理超时（秒）
-        subagent_model=settings.subagent_model,  # 子代理默认模型（None 继承父会话）
-        subagent_reasoning_effort=settings.subagent_reasoning_effort,  # 子代理默认思考强度
-        subagent_inherit_mcp=settings.subagent_inherit_mcp,  # 子代理默认不传 MCP
+        subagent_max_turns=settings.branch_max_turns,  # 分支单回合上限
+        max_branch_depth=0 if read_only_turn else settings.max_branch_depth,
+        max_active_branches=settings.max_active_branches,
+        max_idle_branches=settings.max_idle_branches,
+        branch_max_turns=settings.branch_max_turns,
+        branch_timeout_seconds=settings.branch_timeout_seconds,
+        branch_model=settings.branch_model,
+        branch_reasoning_effort=settings.branch_reasoning_effort,
+        branch_default_context=cast(ContextMode, settings.branch_default_context),
+        branch_inherit_mcp=settings.branch_inherit_mcp,
+        branch_router_enabled=settings.branch_router_enabled,
+        branch_router_model=settings.branch_router_model,
+        branch_router_effort=settings.branch_router_effort,
+        branch_max_active_routers=settings.branch_max_active_routers,
+        branch_router_debounce_ms=settings.branch_router_debounce_ms,
+        branch_prune_policy=cast(Any, settings.branch_prune_policy),
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
         defer_builtin_tools=settings.defer_builtin_tools,  # 按需延迟暴露低频内置工具
         output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
@@ -555,10 +589,13 @@ async def run_agent_turn_unlocked(
     answer: str | None = None
     printer.start_status()  # 开始本轮状态行与计时
     try:
-        if swarm_workers is not None:  # /swarm：协调者 + 常驻 worker + 任务板
-            answer = await agent.run_swarm(session, question, max_workers=swarm_workers)
-        else:
-            answer = await agent.run(session, question, attachments=attachments)  # 跑完整的多轮循环
+        answer = await agent.run(
+            session,
+            question,
+            attachments=attachments,
+            trigger="swarm_preset" if swarm_workers is not None else None,
+            **swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context),
+        )
         completed = True
     finally:
         printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
@@ -858,7 +895,13 @@ def session_stats_text(
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
     schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
     if can_delegate:
-        schemas.extend(delegation_schemas(session.depth))
+        schemas.extend(
+            branch_tool_schemas(
+                "trunk" if session.depth == 0 else "branch",
+                depth=session.depth,
+                max_branch_depth=settings.max_branch_depth,
+            )
+        )
     from xsgent import model_catalog
 
     model_name = session.model or settings.model
@@ -1037,22 +1080,40 @@ def download_command(
 
 def swarm_command(
     argument: str, session: Session, renderer: ChatRenderer
-) -> tuple[str, int] | None:
-    """解析 /swarm；查看类子命令直接输出并返回 None，否则返回 (目标, worker 上限)。"""
-    from xsgent.agent.swarm import parse_swarm_args
-
+) -> tuple[str, int, int | None, ContextMode] | None:
+    """解析 /swarm 预设；查看类子命令输出分支树与事实账本摘要并返回 None。"""
     argument = argument.strip()
     if argument in ("", "board", "status"):
-        runtime = session.swarm
-        if runtime is None:
+        engine = session.branch_engine or session.swarm
+        if engine is not None and hasattr(engine, "graph") and hasattr(engine, "ledger"):
+            events = engine.graph.events_since(0)
+            lines = [render_graph_ascii(events)]
+            facts_text = engine.ledger.render_summary(1500)
+            if facts_text:
+                lines.append("\n事实账本：\n" + facts_text)
+            renderer.info("\n".join(lines))
+            return None
+        graph_data = load_branch_graph_offline(session_id=session.id)
+        sig_data = load_branch_signals_offline(session_id=session.id)
+        if graph_data["event_count"] == 0:
             renderer.info(
-                "用法：/swarm [-n 人数] <目标>——当前会话作为协调者拆任务、派常驻 worker "
-                "领取执行、验收员复核；/swarm board 查看最近一次蜂群的任务板。"
+                "用法：/swarm [-n 人数] [--budget TOKENS] [--context clean|summary|fork] <目标>——"
+                "以多分支协同预设启动 Trunk（默认 context=fork）；"
+                "/swarm board 查看当前会话分支树与事实账本摘要。"
             )
         else:
-            renderer.info(runtime.status())
+            lines = [str(graph_data["ascii"])]
+            if sig_data["facts"]:
+                lines.append("\n事实账本：")
+                for fact in sig_data["facts"][-10:]:
+                    lines.append(f"- [{fact['key']}] (r{fact['revision']}) {fact['value']}")
+            renderer.info("\n".join(lines))
         return None
-    return parse_swarm_args(argument)
+    try:
+        return parse_swarm_preset(argument)
+    except ValueError as exc:
+        renderer.error(str(exc))
+        return None
 
 
 def print_goal_status(session: Session, renderer: ChatRenderer) -> None:
@@ -1277,7 +1338,20 @@ async def handle_slash_command(
         return session, True
 
     if name == "/prompt":
-        renderer.info(system_prompt_preview(settings, session, root, provider, extensions))
+        sub = argument.strip().lower()
+        if not sub:
+            renderer.info(system_prompt_preview(settings, session, root, provider, extensions))
+        elif sub == "reload":
+            session.clear_prompt_snapshots(reason="manual")
+            renderer.info(
+                "已清空本会话的系统提示词冻结快照；"
+                "下一回合将重新读取 AGENTS.md、人设、环境与权限状态并重建前缀缓存。"
+            )
+        else:
+            renderer.info(
+                "用法：/prompt 查看当前系统提示词；"
+                "/prompt reload 清空冻结快照并在下轮重新加载。"
+            )
         return session, True
 
     if name in ("/checkpoints", "/rewind", "/history"):
@@ -1475,8 +1549,13 @@ async def handle_slash_command(
             renderer.info(
                 f"  - {SCHEDULE_TOOL_NAME} [{sched_label}]：{SCHEDULE_TOOL_DESCRIPTION}"
             )
-        if session.depth < settings.max_subagent_depth:
-            for schema in delegation_schemas(session.depth):
+        if session.depth < settings.max_branch_depth:
+            for schema in branch_tool_schemas(
+                "trunk" if session.depth == 0 else "branch",
+                depth=session.depth,
+                max_branch_depth=settings.max_branch_depth,
+                read_only=state.sandbox is SandboxMode.READ_ONLY,
+            ):
                 function = schema["function"]
                 renderer.info(f"  - {function['name']} [允许]：{function.get('description', '')}")
         if mcp is not None:

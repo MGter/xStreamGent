@@ -413,15 +413,36 @@ def edited_settings(
     )
 
 
-_BOOL_FIELDS = ("suggest_next", "animate_status", "subagent_inherit_mcp")  # 开关类设置
-_CHOICE_FIELDS = ("api", "reasoning_effort", "subagent_reasoning_effort")  # 选择项
+_BOOL_FIELDS = (
+    "suggest_next",
+    "animate_status",
+    "subagent_inherit_mcp",
+    "branch_inherit_mcp",
+    "branch_router_enabled",
+)  # 开关类设置
+_CHOICE_FIELDS = (
+    "api",
+    "reasoning_effort",
+    "subagent_reasoning_effort",
+    "branch_reasoning_effort",
+    "branch_router_effort",
+    "branch_default_context",
+    "branch_prune_policy",
+)  # 选择项
 _INT_FIELDS = (
     "suggest_count",
     "subagent_timeout_seconds",
     "max_subagent_depth",
     "max_active_subagents",
+    "branch_timeout_seconds",
+    "branch_max_turns",
+    "max_branch_depth",
+    "max_active_branches",
+    "max_idle_branches",
+    "branch_max_active_routers",
+    "branch_router_debounce_ms",
 )  # 整数设置
-_OPTIONAL_MODEL_FIELDS = ("subagent_model",)  # 可选模型名
+_OPTIONAL_MODEL_FIELDS = ("subagent_model", "branch_model", "branch_router_model")  # 可选模型名
 
 
 def save_settings(base: Settings, settings: Settings) -> None:
@@ -476,12 +497,14 @@ def load_tui_settings(base: Settings) -> Settings:
         ints = {k: data.pop(k) for k in _INT_FIELDS if k in data}
         if "api" in choices and choices["api"] not in API_KINDS:
             return _with_saved_providers(base)
-        if "reasoning_effort" in choices:
-            choices["reasoning_effort"] = normalize_reasoning_effort(choices["reasoning_effort"])
-        if "subagent_reasoning_effort" in choices:
-            choices["subagent_reasoning_effort"] = normalize_reasoning_effort(
-                choices["subagent_reasoning_effort"]
-            )
+        for eff_key in (
+            "reasoning_effort",
+            "subagent_reasoning_effort",
+            "branch_reasoning_effort",
+            "branch_router_effort",
+        ):
+            if eff_key in choices:
+                choices[eff_key] = normalize_reasoning_effort(choices[eff_key])
         if any(not isinstance(value, int) or isinstance(value, bool) for value in ints.values()):
             return _with_saved_providers(base)
         optional_models: dict[str, str | None] = {}
@@ -509,6 +532,33 @@ def load_tui_settings(base: Settings) -> Settings:
         if "max_active_subagents" in ints:
             val = ints["max_active_subagents"]
             flags["max_active_subagents"] = val if 1 <= val <= 32 else base.max_active_subagents
+        if "branch_timeout_seconds" in ints:
+            val = ints["branch_timeout_seconds"]
+            flags["branch_timeout_seconds"] = (
+                val if 1 <= val <= 3600 else base.branch_timeout_seconds
+            )
+        if "branch_max_turns" in ints:
+            val = ints["branch_max_turns"]
+            flags["branch_max_turns"] = val if 1 <= val <= 1000 else base.branch_max_turns
+        if "max_branch_depth" in ints:
+            val = ints["max_branch_depth"]
+            flags["max_branch_depth"] = val if 0 <= val <= 5 else base.max_branch_depth
+        if "max_active_branches" in ints:
+            val = ints["max_active_branches"]
+            flags["max_active_branches"] = val if 1 <= val <= 32 else base.max_active_branches
+        if "max_idle_branches" in ints:
+            val = ints["max_idle_branches"]
+            flags["max_idle_branches"] = val if 1 <= val <= 64 else base.max_idle_branches
+        if "branch_max_active_routers" in ints:
+            val = ints["branch_max_active_routers"]
+            flags["branch_max_active_routers"] = (
+                val if 1 <= val <= 16 else base.branch_max_active_routers
+            )
+        if "branch_router_debounce_ms" in ints:
+            val = ints["branch_router_debounce_ms"]
+            flags["branch_router_debounce_ms"] = (
+                val if 0 <= val <= 10_000 else base.branch_router_debounce_ms
+            )
         if isinstance(aux_raw, dict):
             aux_updates: dict[str, str | None] = {}
             for task_key in ("title", "suggest", "compaction", "judge", "instructions_clean"):

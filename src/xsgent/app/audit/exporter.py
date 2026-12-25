@@ -208,7 +208,7 @@ def export_session_audit(
 
             # 留底与蜂群目录
             side_dir = main_path.with_suffix("")
-            for sub in ("swarm", "tool-outputs"):
+            for sub in ("branches", "swarm", "tool-outputs"):
                 sdir = side_dir / sub
                 if not sdir.is_dir():
                     continue

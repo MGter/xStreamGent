@@ -16,7 +16,7 @@ from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
 from xsgent import __version__, protocols
-from xsgent.agent.board import TaskBoard
+from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
 from xsgent.agent.loop import Agent
 from xsgent.agent.mcp_discovery import (
     CALL,
@@ -28,7 +28,6 @@ from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.search_tools import register_search_tools
 from xsgent.agent.session import SessionStore
-from xsgent.agent.swarm import SwarmRuntime
 from xsgent.agent.symbols.tools import register_symbol_tools
 from xsgent.agent.telemetry import (
     CommandMeta,
@@ -685,51 +684,39 @@ async def test_worktree_close_and_apply_telemetry(tmp_path: Path) -> None:
     assert applied[0]["conflict"] is False
 
 
-# ---------------------------------------------------------------- L1: board & swarm metrics
+# ---------------------------------------------------------------- L1: branch metrics
 
 
-async def test_board_and_swarm_summary_metrics(tmp_path: Path) -> None:
-    board = TaskBoard()
-    t1 = await board.create("task one")
-    t2 = await board.create("task two")
-    assert t1.created_mono > 0
-    assert t1.first_claimed_mono is None
-    assert t1.rejected_count == 0
+async def test_branch_engine_and_turn_accumulator_metrics(tmp_path: Path) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
 
-    time.sleep(0.01)
-    claimed = await board.claim(t1.id, "w1")
-    first_ts = claimed.first_claimed_mono
-    assert first_ts is not None
-    await board.complete(t1.id, "w1", "r1", attempt=1, review=True)
-    await board.review(t1.id, "v1", approve=False, feedback="fix")
-    assert t1.rejected_count == 1
-    await board.claim(t1.id, "w1")
-    assert t1.first_claimed_mono == first_ts  # 首次领取时间不覆盖
-    await board.complete(t1.id, "w1", "r2", attempt=2, review=True)
-    await board.review(t1.id, "v1", approve=True, feedback="ok")
+    async def runner(
+        handle: Any, prompt: str, seed_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        del handle, prompt, seed_messages
+        return BranchTurnResult(
+            status="completed",
+            answer="done",
+            usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+        )
 
-    await board.claim(t2.id, "w1")
-    await board.complete(t2.id, "w1", "done", attempt=1, review=False)
-
-    async def noop_factory(*_args: Any) -> Any:
-        raise AssertionError("not called")
-
-    rt = SwarmRuntime(
-        board=board,
-        registry=ToolRegistry(tmp_path),
-        experts={},
-        factory=noop_factory,
+    engine = BranchEngine(
+        parent_session_id="p1",
+        snapshot_dir=tmp_path / "sess" / "branches",
+        runner=runner,
+        on_event=lambda t, p: events.append((t, p)),
+        max_active_branches=2,
     )
-    metrics = rt.summary_metrics()
-    assert metrics["tasks_total"] == 2
-    assert metrics["tasks_completed"] == 2
-    assert metrics["queue_wait_ms_total"] >= 10
-    assert metrics["queue_wait_ms_avg"] >= 5
-    assert metrics["tasks_rejected_once"] == 1
-    assert metrics["tasks_reapproved"] == 1
-    assert metrics["reapproval_rate"] == 1.0
-    assert metrics["avg_attempts_per_task"] == 1.5
-    assert metrics["worker_idle_ratio"] == 0.0
+    try:
+        await engine.spawn(BranchSpec(name="w1", description="t1", prompt="go", wait=True))
+        engine.emit_signal(
+            source_branch="w1", kind="fact", summary="ok", source="test", fact_key="k1"
+        )
+        assert any(t == "branch/spawned" for t, _ in events)
+        assert any(t == "branch/completed" for t, _ in events)
+        assert any(t == "branch/signal" for t, _ in events)
+    finally:
+        await engine.aclose()
 
     # TurnAccumulator interjections
     acc = TurnAccumulator(

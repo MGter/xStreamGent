@@ -21,10 +21,15 @@ from typing import TYPE_CHECKING, Any, cast
 
 from xsgent import __version__, model_catalog, persona
 from xsgent.agent.background import JOBS
+from xsgent.agent.branch import (
+    STRATEGY_GUIDE,
+    branch_tool_schemas,
+    load_branch_graph_offline,
+    load_branch_signals_offline,
+)
 from xsgent.agent.context import estimate_messages_tokens, estimate_tokens
 from xsgent.agent.instruction_cleaning import InstructionCleaning, cached_replacements
 from xsgent.agent.loop import compose_system_prompt
-from xsgent.agent.orchestration import STRATEGY_GUIDE
 from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.session import (
     Session,
@@ -34,7 +39,6 @@ from xsgent.agent.session import (
     fork_session,
     is_temp_workspace,
 )
-from xsgent.agent.subagent import delegation_schemas
 from xsgent.agent.todo import todo_tool_schema
 from xsgent.app import downloads
 from xsgent.app import providers as provider_service
@@ -179,7 +183,7 @@ def _preview_notes(
         if registry.get(tool.name) is None:
             registry.register(tool)
     notes = extensions.current_prompt_notes() if extensions is not None else []
-    can_delegate = session.depth < settings.max_subagent_depth
+    can_delegate = session.depth < settings.max_branch_depth
     expert_note = loaded.agent.expert_note() if can_delegate else None
     notes = [*notes, *loaded.notes, *([expert_note] if expert_note else [])]
     return notes, can_delegate
@@ -452,12 +456,17 @@ async def _handle_config(ctx: CommandContext, argument: str) -> CommandResult:
         f"  思考强度：{effort}；权限：{session.permission.describe()}；"
         f"沙箱后端：{_sandbox_backend_text(ctx.provider)}",
         f"  上下文预算：{budget} tokens（{budget_source}） · 压缩保留：{keep_budget} tokens",
-        f"  轮次上限：{settings.max_turns}（子代理 {settings.subagent_max_turns}） · "
+        f"  轮次上限：{settings.max_turns}（分支 {settings.branch_max_turns}） · "
         f"命令超时：{settings.command_timeout_seconds}s · "
-        f"子代理：{settings.subagent_model or '继承主模型'} / "
-        f"{settings.subagent_reasoning_effort or '继承强度'} / "
-        f"{settings.subagent_timeout_seconds}s · "
-        f"子代理继承 MCP：{'开' if settings.subagent_inherit_mcp else '关'}",
+        f"分支：{settings.branch_model or '继承主模型'} / "
+        f"{settings.branch_reasoning_effort or '继承强度'} / "
+        f"{settings.branch_timeout_seconds}s / "
+        f"默认上下文 {settings.branch_default_context} · "
+        f"继承 MCP：{'开' if settings.branch_inherit_mcp else '关'} · "
+        f"路由分叉：{'开' if settings.branch_router_enabled else '关'}"
+        f"（{settings.branch_router_model or '复用主模型'}"
+        f"/{settings.branch_router_effort or 'auto'}"
+        f"，剪枝 {settings.branch_prune_policy}）",
         f"  用户名称：{session.user_name} · 助手名称：{session.agent_name}",
         f"  配置文件：{config_path()}",
         f"  模型来源：{providers_path()}",
@@ -569,7 +578,13 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
 
         schemas.append(schedule_tool_schema())
     if can_delegate:
-        schemas.extend(delegation_schemas(session.depth))
+        schemas.extend(
+            branch_tool_schemas(
+                "trunk" if session.depth == 0 else "branch",
+                depth=session.depth,
+                max_branch_depth=settings.max_branch_depth,
+            )
+        )
     prompt_tokens = estimate_tokens(prompt)
     tools_tokens = estimate_tokens(json.dumps(schemas, ensure_ascii=False))
     history_tokens = estimate_messages_tokens(session.messages)
@@ -1208,7 +1223,7 @@ async def _handle_rename(ctx: CommandContext, argument: str) -> CommandResult:
     return CommandResult(ctx.session)
 
 
-async def _handle_branch(ctx: CommandContext, argument: str) -> CommandResult:
+async def _handle_session_fork(ctx: CommandContext, argument: str) -> CommandResult:
     try:
         fork = fork_session(ctx.session, len(ctx.session.messages), cwd=ctx.root)
     except (SessionError, ValueError) as exc:
@@ -1248,7 +1263,7 @@ async def _handle_agents(ctx: CommandContext, argument: str) -> CommandResult:
     if not experts:
         ctx.renderer.info("没有配置专家。")
         return CommandResult(ctx.session)
-    lines = ["专家（subagent 的 role 参数）："]
+    lines = ["专家（branch_spawn 的 role 参数）："]
     for spec in experts.values():
         origin = "内置" if spec.builtin else "自定义"
         pinned = "，常驻" if spec.pinned else ""
@@ -1340,7 +1355,7 @@ def _prompt_plan(argument: str, root: Path) -> str:
         "核心设计用 `high`）以及独立验证命令。\n"
         "3. **整体验收**：列出测试、lint、类型检查命令。若委派，说明如何审阅并合入改动。\n"
         "4. 输出方案后等待用户确认。确认后按方案直接执行，或按依赖分批调用 "
-        "`subagent`，需要持续调度时使用 `swarm_start`，最后统一验证并汇总。"
+        "`branch_spawn`，中途发现关键证据/证伪/阻塞立即 `signal_emit`，最后统一验证并汇总。"
     )
 
 
@@ -1437,11 +1452,87 @@ def _complete_jobs(ctx: CompletionContext, args: list[str], prefix: str) -> list
     return []
 
 
+def _format_branch_overview(ctx: CommandContext) -> str:
+    """渲染当前会话分支树、活跃信号与路由日志摘要（供 /branch 与 /swarm board 共用）。"""
+    session = ctx.session
+    engine = session.branch_engine or session.swarm
+    lines: list[str] = []
+    if engine is not None and hasattr(engine, "graph") and hasattr(engine, "ledger"):
+        from xsgent.agent.branch import render_graph_ascii
+
+        events = engine.graph.events_since(0)
+        lines.append("分支树（认知 Git DAG）：")
+        lines.append(render_graph_ascii(events))
+        facts = engine.ledger.list_facts()
+        if facts:
+            lines.append(f"\n事实账本（{len(facts)} 条去重事实）：")
+            lines.append(engine.ledger.render_summary(1500))
+        sigs = engine.ledger.signals_since(0)
+        if sigs:
+            lines.append(f"\n最近信号（共 {len(sigs)} 条）：")
+            for sig in sigs[-5:]:
+                lines.append(f"  - [{sig.id}] @{sig.source_branch} {sig.kind}: {sig.summary[:100]}")
+        decided = [ev for ev in events if ev.get("type") in ("router/decided", "router/failed")]
+        if decided:
+            lines.append(f"\n最近路由日志（共 {len(decided)} 条）：")
+            for ev in decided[-5:]:
+                detail = str(ev.get("reason") or ev.get("error") or "")[:80]
+                lines.append(
+                    f"  - {ev.get('router_id', '-')} {ev.get('type')} "
+                    f"mode={ev.get('mode')} reason={detail}"
+                )
+        return "\n".join(lines)
+
+    # 离线回退读取 <session_dir>/branches/graph.jsonl
+    sessions_dir = ctx.store.directory if ctx.store is not None else None
+    graph_data = load_branch_graph_offline(session_id=session.id, sessions_dir=sessions_dir)
+    sig_data = load_branch_signals_offline(session_id=session.id, sessions_dir=sessions_dir)
+    if graph_data["event_count"] == 0 and not session.subagents:
+        return (
+            "当前会话暂无分支记录。可用 /swarm [-n 人数] [--budget TOKENS] "
+            "[--context clean|summary|fork] <目标> 启动多分支协同。"
+        )
+    lines.append("分支树（认知 Git DAG）：")
+    lines.append(str(graph_data["ascii"]))
+    if sig_data["facts"]:
+        lines.append(f"\n事实账本（{len(sig_data['facts'])} 条去重事实）：")
+        for f in sig_data["facts"][-10:]:
+            lines.append(f"  - [{f['key']}] (r{f['revision']}) {str(f['value'])[:100]}")
+    if sig_data["signals"]:
+        lines.append(f"\n最近信号（共 {len(sig_data['signals'])} 条）：")
+        for s in sig_data["signals"][-5:]:
+            summary_snip = str(s["summary"])[:100]
+            lines.append(f"  - [{s['id']}] @{s['source_branch']} {s['kind']}: {summary_snip}")
+    if graph_data["router_decisions"]:
+        lines.append(f"\n最近路由日志（共 {len(graph_data['router_decisions'])} 条）：")
+        for ev in graph_data["router_decisions"][-5:]:
+            lines.append(
+                f"  - {ev.get('router_id', '-')} mode={ev.get('mode')} "
+                f"reason={str(ev.get('reason') or '')[:80]}"
+            )
+    return "\n".join(lines)
+
+
+async def _handle_branch(ctx: CommandContext, argument: str) -> CommandResult:
+    arg = argument.strip()
+    low = arg.lower()
+    if not arg or low in ("status", "list", "tree", "graph", "signals", "board"):
+        ctx.renderer.info(_format_branch_overview(ctx))
+        return CommandResult(ctx.session)
+    if low == "fork":
+        return await _handle_session_fork(ctx, "")
+    if low.startswith("fork "):
+        return await _handle_session_fork(ctx, arg[5:].strip())
+    return await _handle_session_fork(ctx, arg)
+
+
 def _complete_swarm(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
     del ctx
-    if args:
-        return []
-    return _filter(["board", "-n"], prefix)
+    if args and args[-1] == "--context":
+        return _filter(["clean", "summary", "fork"], prefix)
+    if not args:
+        return _filter(["board", "-n", "--budget", "--context"], prefix)
+    return _filter(["-n", "--budget", "--context"], prefix)
 
 
 def _complete_remote(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
@@ -1522,6 +1613,13 @@ def _complete_resume(ctx: CompletionContext, args: list[str], prefix: str) -> li
         return []
     recent = _recent_sessions_complete(ctx)
     return _filter([str(i) for i in range(1, min(10, len(recent)) + 1)], prefix)
+
+
+def _complete_prompt(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
+    del ctx
+    if args:
+        return []
+    return _filter(["reload"], prefix)
 
 
 def _complete_rewind(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
@@ -1676,7 +1774,12 @@ _SPECS: tuple[CommandSpec, ...] = (
     ),
     _spec("/exit", "退出 xSgent", aliases=("/quit",)),
     _spec("/help", "输出完整命令说明"),
-    _spec("/prompt", "查看当前会话的系统提示词"),
+    _spec(
+        "/prompt",
+        "查看当前会话的系统提示词，或 reload 清空冻结快照",
+        "[reload]",
+        complete=_complete_prompt,
+    ),
     _spec(
         "/stats",
         "效率统计：实时上下文与阈值告警 + 审计增量摘要（multi 看近 7 天总览）",
@@ -1693,9 +1796,15 @@ _SPECS: tuple[CommandSpec, ...] = (
     ),
     _spec("/history", "本会话期间的 git 提交与工作区变化"),
     _spec(
+        "/branch",
+        "查看分支树/信号/路由日志；带标题或 fork [标题] 时从当前会话分出新会话",
+        "[status|signals|graph|fork [标题]|标题]",
+        handler=_handle_branch,
+    ),
+    _spec(
         "/swarm",
-        "蜂群协作：任务板 + 常驻 worker + 验收员复核",
-        "[-n 人数] <目标>|board",
+        "多分支协同快捷预设（默认 context=fork）",
+        "[-n 人数] [--budget TOKENS] [--context clean|summary|fork] <目标>|board",
         complete=_complete_swarm,
     ),
     _spec(
@@ -1802,12 +1911,6 @@ _SPECS: tuple[CommandSpec, ...] = (
         "修改当前会话标题",
         "<标题>",
         handler=_handle_rename,
-    ),
-    _spec(
-        "/branch",
-        "从当前会话分出新会话",
-        "[标题]",
-        handler=_handle_branch,
     ),
     _spec(
         "/plan",

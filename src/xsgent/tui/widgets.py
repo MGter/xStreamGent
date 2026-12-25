@@ -234,6 +234,10 @@ class SubagentRow(Static):
         text = Text()
         text.append(f"● {label}  ", style=color)
         text.append(str(row.get("label", "")))
+        if row.get("stale"):
+            reason = str(row.get("stale_reason") or "").strip()
+            badge = f"  [stale: {reason[:24]}]" if reason else "  [stale]"
+            text.append(badge, style="#f0883e")
         text.append(f"\n{row.get('description', '')}", style="not bold")
         meta_parts: list[str] = []
         if row.get("model"):
@@ -248,6 +252,10 @@ class SubagentRow(Static):
             meta_parts.append(f"wt:{wt_id}({wt_state})" if wt_state else f"wt:{wt_id}")
         if row.get("task_id"):
             meta_parts.append(f"task:{row['task_id']}")
+        sig_out = int(row.get("signals_emitted") or 0)
+        sig_in = int(row.get("signals_received") or 0)
+        if sig_out or sig_in:
+            meta_parts.append(f"↑{sig_out} ↓{sig_in}")
         if row.get("status") == "running" and isinstance(row.get("started_mono"), int | float):
             meta_parts.append(f"{max(0, int(time.monotonic() - float(row['started_mono'])))}s")
         usage = row.get("usage")

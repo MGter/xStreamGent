@@ -424,10 +424,15 @@ class Session:
     # 用户对助手回答的点赞/点踩评价：raw_index -> "up" | "down"
     feedback: dict[int, str] = field(default_factory=dict)
     environment_snapshot: tuple[str, str] | None = field(default=None, repr=False)
+    instructions_snapshot: tuple[str, str] | None = field(default=None, repr=False)
+    persona_snapshot: str | None = field(default=None, repr=False)
+    permission_prompt_snapshot: str | None = field(default=None, repr=False)
+    notified_permission: tuple[str, str] | None = field(default=None, repr=False)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
     stats: Any = field(default=None, repr=False, compare=False)
-    # 最近一次 /swarm 的运行时（任务板 + 成员），供 /swarm board 查看；只在内存
+    # 最近一次 /swarm 或分支引擎的运行时，供 /swarm board 与 /branch 查看；只在内存
     swarm: Any = field(default=None, repr=False, compare=False)
+    branch_engine: Any = field(default=None, repr=False, compare=False)
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 子会话元信息：根会话的 parent_id/root_id 为 None、depth=0
@@ -555,6 +560,31 @@ class Session:
         self.compaction_boundary = boundary
         self.compaction_summary = cleaned
         self.compaction_count += 1
+        # 压缩本就会重算历史前缀，同步清空冻结快照以零额外缓存成本刷新基线
+        self._reset_prompt_snapshots()
+
+    def _reset_prompt_snapshots(self) -> None:
+        self.environment_snapshot = None
+        self.instructions_snapshot = None
+        self.persona_snapshot = None
+        self.permission_prompt_snapshot = None
+        self.notified_permission = None
+
+    def record_permission_notified(self, state: PermissionState) -> None:
+        """记录已向模型通报过的权限状态（避免跨轮重复追加权限变更通知）。"""
+        key = (state.sandbox.value, state.approval.value)
+        if self.notified_permission == key:
+            return
+        self.notified_permission = key
+        self.record_telemetry(
+            "session/permission_notified",
+            {"sandbox": key[0], "approval": key[1]},
+        )
+
+    def clear_prompt_snapshots(self, *, reason: str = "manual") -> None:
+        """清空会话冻结的系统提示词快照，下一回合将重新采集并重建前缀缓存。"""
+        self._reset_prompt_snapshots()
+        self.record_telemetry("session/prompt_snapshots_cleared", {"reason": reason})
 
     def record_usage(
         self,
@@ -632,6 +662,10 @@ class Session:
                 if active is not None:
                     self.active_ms += active
                     self.has_turn_timing = True
+        elif event_type.startswith("branch/"):
+            usage_delta = _apply_branch_event_to_projection(self.subagents, event_type, payload)
+            if usage_delta is not None:
+                self.subagent_usage = self.subagent_usage + usage_delta
         if self.store is None:
             return
         event: dict[str, Any] = {
@@ -785,6 +819,11 @@ class Session:
         self.append_audit_event({"type": "session/suggest", "enabled": enabled})
         self.suggest_next = enabled
         return True
+
+    @property
+    def branches(self) -> dict[str, dict[str, Any]]:
+        """统一分支运行态内存投影（与 subagents 同源别名，兼容旧 TUI/Web 面板）。"""
+        return self.subagents
 
     def record_subagent_started(
         self,
@@ -1284,6 +1323,10 @@ class _ReplayState:
     sub_reasoning: int = 0
     subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
     environment_snapshot: tuple[str, str] | None = None
+    instructions_snapshot: tuple[str, str] | None = None
+    persona_snapshot: str | None = None
+    permission_prompt_snapshot: str | None = None
+    notified_permission: tuple[str, str] | None = None
     line_count: int = 0
 
     def clone(self) -> _ReplayState:
@@ -1324,6 +1367,10 @@ class _ReplayState:
             sub_reasoning=self.sub_reasoning,
             subagents=dict(self.subagents),
             environment_snapshot=self.environment_snapshot,
+            instructions_snapshot=self.instructions_snapshot,
+            persona_snapshot=self.persona_snapshot,
+            permission_prompt_snapshot=self.permission_prompt_snapshot,
+            notified_permission=self.notified_permission,
             line_count=self.line_count,
         )
 
@@ -1398,6 +1445,31 @@ class _ReplayState:
                 root, note = event.get("workspace"), event.get("note")
                 if isinstance(root, str) and isinstance(note, str):
                     self.environment_snapshot = (root, note)
+            elif kind == "session/instructions":
+                root, note = event.get("workspace"), event.get("note")
+                if isinstance(root, str) and isinstance(note, str):
+                    self.instructions_snapshot = (root, note)
+            elif kind == "session/persona":
+                note = event.get("note")
+                if isinstance(note, str):
+                    self.persona_snapshot = note
+            elif kind == "session/permission_snapshot":
+                note = event.get("note")
+                if isinstance(note, str):
+                    self.permission_prompt_snapshot = note
+                sandbox, approval = event.get("sandbox"), event.get("approval")
+                if isinstance(sandbox, str) and isinstance(approval, str):
+                    self.notified_permission = (sandbox, approval)
+            elif kind == "session/permission_notified":
+                sandbox, approval = event.get("sandbox"), event.get("approval")
+                if isinstance(sandbox, str) and isinstance(approval, str):
+                    self.notified_permission = (sandbox, approval)
+            elif kind == "session/prompt_snapshots_cleared":
+                self.environment_snapshot = None
+                self.instructions_snapshot = None
+                self.persona_snapshot = None
+                self.permission_prompt_snapshot = None
+                self.notified_permission = None
             elif kind == "compaction":
                 raw_summary = event.get("summary")
                 raw_boundary = event.get("boundary")
@@ -1416,6 +1488,11 @@ class _ReplayState:
                 self.compaction_summary = raw_summary.strip()
                 self.compaction_boundary = raw_boundary
                 self.compaction_count += 1
+                self.environment_snapshot = None
+                self.instructions_snapshot = None
+                self.persona_snapshot = None
+                self.permission_prompt_snapshot = None
+                self.notified_permission = None
             elif kind == "llm/call" and event.get("status") == "ok":
                 dur = _optional_nonneg_int(event.get("duration_ms"))
                 if dur is not None and usage_history and usage_history[-1].duration_ms is None:
@@ -1574,6 +1651,14 @@ class _ReplayState:
                         raise SessionError(
                             f"会话文件损坏：{path} 第 {line_no} 行子代理用量格式不对"
                         ) from exc
+            elif isinstance(kind, str) and kind.startswith("branch/"):
+                usage_delta = _apply_branch_event_to_projection(subagents, kind, event)
+                if usage_delta is not None:
+                    self.sub_prompt += usage_delta.prompt_tokens
+                    self.sub_completion += usage_delta.completion_tokens
+                    self.sub_total += usage_delta.total_tokens
+                    self.sub_cached += usage_delta.cached_tokens
+                    self.sub_reasoning += usage_delta.reasoning_tokens
         self.line_count = line_no
 
     def validate_meta(
@@ -1632,6 +1717,10 @@ class _ReplayState:
             messages = list(self.raw_messages)
         loaded = Session(
             environment_snapshot=self.environment_snapshot,
+            instructions_snapshot=self.instructions_snapshot,
+            persona_snapshot=self.persona_snapshot,
+            permission_prompt_snapshot=self.permission_prompt_snapshot,
+            notified_permission=self.notified_permission,
             id=session_id,
             created_at=created_at,
             cwd=cwd,
@@ -2079,6 +2168,7 @@ class SessionStore:
         depth: int = 0,
         label: str | None = None,
         remote: str | None = None,
+        session_id: str | None = None,
     ) -> Session:
         """创建一个新会话，写入 meta 行，返回 Session 对象。
 
@@ -2088,9 +2178,17 @@ class SessionStore:
             self.directory.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise SessionError(f"无法创建会话目录 {self.directory}：{exc}") from exc
-        session_id = _new_session_id()
-        while self.path_for(session_id).exists():  # 极小概率撞 id，重新生成
-            session_id = _new_session_id()
+        if (
+            session_id is not None
+            and SESSION_ID_PATTERN.fullmatch(session_id)
+            and not self.path_for(session_id).exists()
+        ):
+            resolved_id = session_id
+        else:
+            resolved_id = _new_session_id()
+            while self.path_for(resolved_id).exists():  # 极小概率撞 id，重新生成
+                resolved_id = _new_session_id()
+        session_id = resolved_id
         # 本地时区的 ISO 时间，带时区偏移
         created_at = datetime.now().astimezone().isoformat(timespec="seconds")
         path = self.path_for(session_id)
@@ -2406,7 +2504,127 @@ class SessionStore:
         return loaded
 
 
-def create_child_session(parent: Session, *, label: str | None = None) -> Session:
+def _find_branch_row_key(subagents: dict[str, dict[str, Any]], branch_id: str) -> str | None:
+    if branch_id in subagents:
+        return branch_id
+    for key, row in subagents.items():
+        if row.get("branch_id") == branch_id or row.get("label") == branch_id:
+            return key
+    return None
+
+
+def _apply_branch_event_to_projection(
+    subagents: dict[str, dict[str, Any]],
+    event_type: str,
+    payload: dict[str, Any],
+) -> TokenUsage | None:
+    """把 branch/* 事件增量投影到 session.subagents（别名 session.branches）。"""
+    if event_type == "branch/signal":
+        _apply_branch_signal_event(subagents, payload)
+        return None
+    bid = payload.get("branch_id")
+    if not isinstance(bid, str) or not bid:
+        return None
+    if event_type == "branch/spawned":
+        child_id = str(payload.get("child_id") or bid)
+        subagents[child_id] = {
+            **payload,
+            "child_id": child_id,
+            "branch_id": bid,
+            "label": bid,
+            "status": str(payload.get("state") or "running"),
+            "stale": False,
+            "stale_reason": None,
+            "signals_emitted": 0,
+            "signals_received": 0,
+        }
+        return None
+    key = _find_branch_row_key(subagents, bid)
+    if key is None:
+        return None
+    row = dict(subagents[key])
+    if event_type == "branch/completed":
+        row["status"] = str(payload.get("status") or "completed")
+        if payload.get("error"):
+            row["error"] = str(payload["error"])
+        if payload.get("turns") is not None:
+            row["turns"] = payload["turns"]
+        raw_usage = payload.get("usage")
+        delta: TokenUsage | None = None
+        if isinstance(raw_usage, dict):
+            prev_raw = row.get("usage")
+            prev: dict[str, Any] = prev_raw if isinstance(prev_raw, dict) else {}
+            np = _optional_nonneg_int(raw_usage.get("prompt_tokens")) or 0
+            nc = _optional_nonneg_int(raw_usage.get("completion_tokens")) or 0
+            nt = _optional_nonneg_int(raw_usage.get("total_tokens")) or 0
+            nca = _optional_nonneg_int(raw_usage.get("cached_tokens")) or 0
+            nr = _optional_nonneg_int(raw_usage.get("reasoning_tokens")) or 0
+            pp = _optional_nonneg_int(prev.get("prompt_tokens")) or 0
+            pc = _optional_nonneg_int(prev.get("completion_tokens")) or 0
+            pt = _optional_nonneg_int(prev.get("total_tokens")) or 0
+            pca = _optional_nonneg_int(prev.get("cached_tokens")) or 0
+            pr = _optional_nonneg_int(prev.get("reasoning_tokens")) or 0
+            if nt > pt or np > pp or nc > pc:
+                delta = TokenUsage(
+                    prompt_tokens=max(0, np - pp),
+                    completion_tokens=max(0, nc - pc),
+                    total_tokens=max(0, nt - pt),
+                    cached_tokens=max(0, nca - pca),
+                    reasoning_tokens=max(0, nr - pr),
+                )
+            row["usage"] = {
+                "prompt_tokens": max(np, pp),
+                "completion_tokens": max(nc, pc),
+                "total_tokens": max(nt, pt),
+                "cached_tokens": max(nca, pca),
+                "reasoning_tokens": max(nr, pr),
+            }
+        subagents[key] = row
+        return delta
+    if event_type == "branch/stopped":
+        row["status"] = str(payload.get("status") or "cancelled")
+        if payload.get("reason"):
+            row["error"] = str(payload["reason"])
+    elif event_type == "branch/blocked":
+        row["status"] = "blocked"
+        if payload.get("reason"):
+            row["error"] = str(payload["reason"])
+    elif event_type == "branch/stale":
+        row["stale"] = True
+        row["stale_reason"] = str(payload.get("reason") or "")
+        if payload.get("action") == "auto_stop":
+            row["status"] = "pruned"
+    elif event_type == "branch/injected":
+        row["signals_received"] = int(row.get("signals_received") or 0) + 1
+    elif event_type == "branch/signal":
+        # branch/signal 按 source_branch 统计，在下面统一处理
+        pass
+    elif event_type == "branch/reviewed":
+        row["last_review_approved"] = bool(payload.get("approve"))
+    subagents[key] = row
+    return None
+
+
+def _apply_branch_signal_event(
+    subagents: dict[str, dict[str, Any]], payload: dict[str, Any]
+) -> None:
+    src = payload.get("source_branch")
+    if not isinstance(src, str) or not src or src == "trunk":
+        return
+    key = _find_branch_row_key(subagents, src)
+    if key is None:
+        return
+    row = dict(subagents[key])
+    row["signals_emitted"] = int(row.get("signals_emitted") or 0) + 1
+    subagents[key] = row
+
+
+def create_child_session(
+    parent: Session,
+    *,
+    label: str | None = None,
+    session_id: str | None = None,
+) -> Session:
     """创建挂在 parent 下的子会话（独立 JSONL；父没有 store 时只留在内存）。
 
     子会话继承父会话的工作目录与委派树信息，depth = 父 depth + 1；
@@ -2422,10 +2640,16 @@ def create_child_session(parent: Session, *, label: str | None = None) -> Sessio
             depth=depth,
             label=label,
             remote=parent.remote,
+            session_id=session_id,
         )
     else:
+        resolved_id = (
+            session_id
+            if (session_id is not None and SESSION_ID_PATTERN.fullmatch(session_id))
+            else f"{parent.id}-sub-{secrets.token_hex(3)}"
+        )
         child = Session(
-            id=f"{parent.id}-sub-{secrets.token_hex(3)}",
+            id=resolved_id,
             created_at=_now_iso(),
             cwd=parent.cwd,
             remote=parent.remote,

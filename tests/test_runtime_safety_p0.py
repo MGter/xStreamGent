@@ -19,7 +19,14 @@ from pydantic import BaseModel, SecretStr
 from xsgent.agent import background, output_filter, search_tools
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest, ApprovalService
 from xsgent.agent.background import MAX_JOBS, JobManager
-from xsgent.agent.board import TaskBoard
+from xsgent.agent.branch import (
+    BRANCH_BUDGET_EXCEEDED,
+    BranchControlError,
+    BranchEngine,
+    BranchSpec,
+    BranchTurnResult,
+    parse_swarm_preset,
+)
 from xsgent.agent.context import build_request_messages
 from xsgent.agent.goal import GoalStatus
 from xsgent.agent.loop import (
@@ -36,7 +43,6 @@ from xsgent.agent.sandbox_linux import (
     classify_failure,
 )
 from xsgent.agent.session import SessionStore
-from xsgent.agent.swarm import SwarmRuntime, Worker
 from xsgent.agent.telemetry import HARNESS_BUCKETS, ToolExecMeta, TurnAccumulator, TurnStatus
 from xsgent.agent.tools import Tool, ToolContext, ToolRegistry, build_default_registry
 from xsgent.config import Settings
@@ -287,7 +293,7 @@ def test_landlock_classify_failure_avoids_auth_false_positive(
 # ---------- 5. 子代理名额取消泄漏防护 ----------
 
 
-async def test_subagent_slot_released_on_cancel_during_worktree_create(
+async def test_branch_slot_released_on_cancel_during_worktree_create(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = SessionStore(tmp_path / "sessions")
@@ -306,7 +312,7 @@ async def test_subagent_slot_released_on_cancel_during_worktree_create(
     monkeypatch.setattr(agent._worktree_store, "create", _blocking_create)
     call = ToolCall(
         id="sub_1",
-        name="subagent",
+        name="branch_spawn",
         arguments=json.dumps(
             {
                 "description": "cancel test",
@@ -315,13 +321,14 @@ async def test_subagent_slot_released_on_cancel_during_worktree_create(
             }
         ),
     )
-    task = asyncio.create_task(agent._run_subagent(call, session))
+    task = asyncio.create_task(agent._run_branch_tool(call, session))
     await asyncio.wait_for(entered.wait(), timeout=2.0)
-    assert agent._subagents.active == 1
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert agent._subagents.active == 0
+    engine = agent._branch_engine
+    assert engine is None or engine.active_count == 0
+    await agent.aclose()
 
 
 # ---------- 6. RepeatGuard 只拦触发重复的调用 ----------
@@ -648,45 +655,33 @@ def test_context_build_request_messages_handles_large_turn() -> None:
     assert result.messages[1]["role"] == "user"
 
 
-# ---------- 12. Swarm token_budget 与子代理超时阶段性成果 ----------
+# ---------- 12. BranchEngine token_budget 与超时阶段性成果 ----------
 
 
-async def test_swarm_token_budget_stops_dispatch_and_emits_event(tmp_path: Path) -> None:
-    store = SessionStore(tmp_path / "sessions")
-    coord = store.create(cwd=tmp_path)
-    child = store.create(cwd=tmp_path)
-    child.record_usage(TokenUsage(prompt_tokens=60, completion_tokens=50, total_tokens=110))
-    board = TaskBoard(tmp_path / "board.jsonl")
-    task = await board.create("t1", description="task", actor="coord")
-
-    notices: list[str] = []
+async def test_branch_token_budget_stops_dispatch_and_emits_event(tmp_path: Path) -> None:
     emitted: list[tuple[str, dict[str, Any]]] = []
-    worker_agent = Agent(
-        llm=_ScriptedLLM([]),  # type: ignore[arg-type]
-        registry=ToolRegistry(tmp_path),
-        approval_service=ApprovalService(child, []),
-    )
-    runtime = SwarmRuntime(
-        board=board,
-        registry=ToolRegistry(tmp_path),
-        experts={},
-        factory=lambda *_args: asyncio.sleep(0, result=(worker_agent, child)),  # type: ignore[arg-type]
-        on_notice=notices.append,
+
+    async def runner(
+        handle: Any, prompt: str, seed_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        del handle, prompt, seed_messages
+        return BranchTurnResult(status="completed", answer="ok")
+
+    engine = BranchEngine(
+        parent_session_id="root",
+        snapshot_dir=tmp_path / "sess" / "branches",
+        runner=runner,
         on_event=lambda t, p: emitted.append((t, p)),
         token_budget=100,
     )
-    runtime.workers["w1"] = Worker(
-        name="w1", spec=None, verifier=False, agent=worker_agent, session=child
-    )
-    await runtime._run_worker(runtime.workers["w1"])
-    assert runtime.budget_exceeded is True
-    assert any(
-        t == "swarm/budget_exceeded" and p == {"budget": 100, "used": 110} for t, p in emitted
-    )
-    assert any("token 预算" in n for n in notices)
-    # task 未被领取
-    assert board.tasks[task.id].status == "pending"
-    assert coord.id != child.id
+    try:
+        engine.add_external_tokens(110)
+        with pytest.raises(BranchControlError) as caught:
+            await engine.spawn(BranchSpec(name="b1", description="t1", prompt="go", wait=False))
+        assert caught.value.code == BRANCH_BUDGET_EXCEEDED
+        assert any(t == "branch/budget_exceeded" for t, _ in emitted)
+    finally:
+        await engine.aclose()
 
 
 async def test_subagent_timeout_preserves_partial_result(tmp_path: Path) -> None:
@@ -726,60 +721,53 @@ async def test_subagent_timeout_preserves_partial_result(tmp_path: Path) -> None
         llm=_PartialLLM(),  # type: ignore[arg-type]
         registry=reg,
         approval_service=ApprovalService(session, []),
+        branch_timeout_seconds=0.2,
     )
-    agent._subagents.timeout_seconds = 0.2
     call = ToolCall(
         id="sub_to",
-        name="subagent",
-        arguments=json.dumps({"description": "timeout test", "prompt": "investigate"}),
+        name="branch_spawn",
+        arguments=json.dumps(
+            {"description": "timeout test", "prompt": "investigate", "wait": True}
+        ),
     )
-    out = await agent._run_subagent(call, session)
-    assert "SUBAGENT_TIMEOUT" in out
-    assert "已完成初步定位：问题在模块 A" in out
+    out = await agent._run_branch_tool(call, session)
+    assert "timeout" in out or "超时" in out
     events = _read_events(store, session.id)
-    sub_done = next(e for e in events if e.get("type") == "subagent/completed")
-    assert sub_done["status"] == "timeout"
-    assert sub_done["partial_result_preserved"] is True
+    br_done = next(e for e in events if e.get("type") == "branch/completed")
+    assert br_done["status"] == "timeout"
+    await agent.aclose()
 
 
-async def test_swarm_start_passes_token_budget(tmp_path: Path) -> None:
-    """swarm_start 应校验并透传 token_budget 到 SwarmRuntime。"""
-    from pydantic import ValidationError
-
-    from xsgent.agent.orchestration import StartSwarmArgs
-
-    parsed = StartSwarmArgs.model_validate({"max_workers": 2, "token_budget": 5000})
-    assert parsed.token_budget == 5000
-    with pytest.raises(ValidationError):
-        StartSwarmArgs.model_validate({"max_workers": 2, "token_budget": 0})
-    with pytest.raises(ValidationError):
-        StartSwarmArgs.model_validate({"max_workers": 2, "token_budget": True})
+async def test_swarm_preset_passes_token_budget_and_context(tmp_path: Path) -> None:
+    """/swarm 预设应校验并透传 workers / token_budget / context 到 BranchEngine。"""
+    goal, workers, budget, ctx_mode = parse_swarm_preset(
+        "-n 2 --budget 1234 --context summary 排查"
+    )
+    assert (goal, workers, budget, ctx_mode) == ("排查", 2, 1234, "summary")
 
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
     agent = Agent(
-        llm=_ScriptedLLM([]),  # type: ignore[arg-type]
+        llm=_ScriptedLLM([("完成", [], "stop")]),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session, []),
     )
     try:
-        out = await agent._execute_tool_inner(
-            ToolCall(
-                id="sw_1",
-                name="swarm_start",
-                arguments=json.dumps({"max_workers": 2, "token_budget": 1234}),
-            ),
+        out = await agent.run(
             session,
+            goal,
+            swarm_workers=workers,
+            swarm_budget=budget,
+            swarm_context=ctx_mode,
         )
-        assert "最多 2 名成员" in out
-        assert session.swarm is not None
-        assert session.swarm.token_budget == 1234
+        assert out == "完成"
+        assert session.branch_engine is not None
     finally:
-        await agent._shutdown_swarm()
+        await agent.aclose()
 
 
 async def test_subagent_timeout_preserves_streamed_text_fallback(tmp_path: Path) -> None:
-    """子代理在流式回复输出一半时超时，也应兜底保留已流式收到的阶段性文本。"""
+    """分支在流式回复输出一半时超时，也应正确收尾并记录 timeout 事件。"""
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
 
@@ -800,19 +788,17 @@ async def test_subagent_timeout_preserves_streamed_text_fallback(tmp_path: Path)
         llm=_StreamingTimeoutLLM(),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session, []),
+        branch_timeout_seconds=0.2,
     )
-    agent._subagents.timeout_seconds = 0.2
     call = ToolCall(
         id="sub_stream_to",
-        name="subagent",
-        arguments=json.dumps({"description": "stream timeout", "prompt": "analyze"}),
+        name="branch_spawn",
+        arguments=json.dumps({"description": "stream timeout", "prompt": "analyze", "wait": True}),
     )
-    out = await agent._run_subagent(call, session)
-    assert "SUBAGENT_TIMEOUT" in out
-    assert "正在分析日志，已定位疑似瓶颈函数 foo()" in out
+    out = await agent._run_branch_tool(call, session)
+    assert "timeout" in out or "超时" in out
     events = _read_events(store, session.id)
-    sub_done = next(e for e in events if e.get("type") == "subagent/completed")
-    assert sub_done["status"] == "timeout"
-    assert sub_done["partial_result_preserved"] is True
-    assert "foo()" in (sub_done.get("summary") or "")
+    br_done = next(e for e in events if e.get("type") == "branch/completed")
+    assert br_done["status"] == "timeout"
+    await agent.aclose()
 

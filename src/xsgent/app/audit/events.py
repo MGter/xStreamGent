@@ -501,6 +501,99 @@ def load_swarm_board_stats(store: SessionStore, session_id: str) -> dict[str, An
     return stats
 
 
+def collect_branch_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """统计统一分支引擎与 SignalRouter 的协作指标（§6.4 #3）。"""
+    signals_emitted = 0
+    router_calls = 0
+    router_tokens_from_llm = 0
+    router_tokens_from_decisions = 0
+    has_router_llm_events = False
+    router_latencies: list[int] = []
+    signals_delivered = 0
+    signals_injected = 0
+    branches_marked_stale = 0
+    pruned_branch_ids: set[str] = set()
+    pruned_extra = 0
+    review_approvals = 0
+    review_rejections = 0
+
+    for ev in events:
+        et = ev.get("type")
+        if et == "branch/signal":
+            signals_emitted += 1
+        elif et == "branch/injected":
+            signals_injected += 1
+        elif et == "branch/routed":
+            mode = str(ev.get("mode") or "")
+            delivered = ev.get("delivered")
+            if isinstance(delivered, list):
+                signals_delivered += len(delivered)
+            if mode not in ("short_circuit", "budget_exceeded"):
+                router_calls += 1
+                lat = ev.get("latency_ms")
+                if isinstance(lat, int | float) and lat >= 0:
+                    router_latencies.append(int(lat))
+            tok = ev.get("tokens")
+            if isinstance(tok, int | float) and tok > 0:
+                router_tokens_from_decisions += int(tok)
+        elif et == "router/failed":
+            router_calls += 1
+            lat = ev.get("latency_ms")
+            if isinstance(lat, int | float) and lat >= 0:
+                router_latencies.append(int(lat))
+            tok = ev.get("tokens")
+            if isinstance(tok, int | float) and tok > 0:
+                router_tokens_from_decisions += int(tok)
+        elif et == "llm/call" and ev.get("purpose") == "branch_router":
+            has_router_llm_events = True
+            raw_usage = ev.get("usage")
+            if isinstance(raw_usage, dict):
+                tot = raw_usage.get("total_tokens")
+                if isinstance(tot, int | float) and tot > 0:
+                    router_tokens_from_llm += int(tot)
+        elif et == "branch/stale":
+            action = str(ev.get("action") or "mark_stale")
+            bid = ev.get("branch_id")
+            if action == "auto_stop":
+                if isinstance(bid, str) and bid:
+                    pruned_branch_ids.add(bid)
+                else:
+                    pruned_extra += 1
+            else:
+                branches_marked_stale += 1
+        elif et == "branch/stopped" and (ev.get("status") or ev.get("state")) == "pruned":
+            bid = ev.get("branch_id")
+            if isinstance(bid, str) and bid:
+                pruned_branch_ids.add(bid)
+            else:
+                pruned_extra += 1
+        elif et == "branch/reviewed":
+            if ev.get("approve") is True and not ev.get("invalid"):
+                review_approvals += 1
+            else:
+                review_rejections += 1
+
+    router_tokens = (
+        router_tokens_from_llm if has_router_llm_events else router_tokens_from_decisions
+    )
+    return {
+        "signals_emitted": signals_emitted,
+        "router_calls": router_calls,
+        "router_tokens": router_tokens,
+        "router_avg_latency_ms": (
+            round(sum(router_latencies) / len(router_latencies))
+            if router_latencies
+            else None
+        ),
+        "signals_delivered": signals_delivered,
+        "signals_injected": signals_injected,
+        "branches_marked_stale": branches_marked_stale,
+        "branches_pruned": len(pruned_branch_ids) + pruned_extra,
+        "review_approvals": review_approvals,
+        "review_rejections": review_rejections,
+    }
+
+
 def collect_children(
     store: SessionStore, events: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -508,6 +601,8 @@ def collect_children(
     completed: dict[str, dict[str, Any]] = {}
     completed_idx: dict[str, int] = {}
     applied_by_wt: dict[str, dict[str, Any]] = {}
+    branch_to_child: dict[str, str] = {}
+    branch_meta: dict[str, dict[str, Any]] = {}
     for idx, ev in enumerate(events):
         et = ev.get("type")
         if et == "worktree/applied":
@@ -523,6 +618,111 @@ def collect_children(
                     for cf in ev.get("conflict_files") or ():
                         if isinstance(cf, str) and cf not in rec["conflict_files"]:
                             rec["conflict_files"].append(cf)
+            continue
+        if et == "branch/spawned":
+            bid = ev.get("branch_id")
+            cid_raw = ev.get("child_id")
+            cid = cid_raw if isinstance(cid_raw, str) and cid_raw else (
+                bid if isinstance(bid, str) and bid else None
+            )
+            if cid is None:
+                continue
+            if isinstance(bid, str) and bid:
+                branch_to_child[bid] = cid
+            started[cid] = ev
+            bm = branch_meta.setdefault(
+                cid,
+                {
+                    "branch_id": bid if isinstance(bid, str) else cid,
+                    "stale": False,
+                    "stale_reason": "",
+                    "signals_emitted": 0,
+                    "signals_received": 0,
+                    "context_mode": ev.get("context_mode"),
+                },
+            )
+            if ev.get("context_mode"):
+                bm["context_mode"] = ev.get("context_mode")
+            continue
+        if et in ("branch/completed", "branch/stopped", "branch/blocked"):
+            bid = ev.get("branch_id")
+            cid_raw = ev.get("child_id")
+            cid = (
+                cid_raw
+                if isinstance(cid_raw, str) and cid_raw
+                else (branch_to_child.get(bid, bid) if isinstance(bid, str) and bid else None)
+            )
+            if cid is None:
+                continue
+            prev_dn = completed.get(cid, {})
+            if et == "branch/completed":
+                completed[cid] = ev
+                completed_idx[cid] = idx
+            elif et == "branch/stopped":
+                merged_dn = {
+                    **prev_dn,
+                    **ev,
+                    "status": str(ev.get("status") or ev.get("state") or "cancelled"),
+                }
+                completed[cid] = merged_dn
+                completed_idx[cid] = idx
+            elif et == "branch/blocked":
+                merged_dn = {**prev_dn, **ev, "status": "blocked"}
+                completed[cid] = merged_dn
+                completed_idx[cid] = idx
+            continue
+        if et == "branch/stale":
+            bid = ev.get("branch_id")
+            if isinstance(bid, str) and bid:
+                cid = branch_to_child.get(bid, bid)
+                bm = branch_meta.setdefault(
+                    cid,
+                    {
+                        "branch_id": bid,
+                        "stale": False,
+                        "stale_reason": "",
+                        "signals_emitted": 0,
+                        "signals_received": 0,
+                        "context_mode": None,
+                    },
+                )
+                bm["stale"] = True
+                bm["stale_reason"] = str(ev.get("reason") or bm["stale_reason"])
+            continue
+        if et == "branch/signal":
+            src = ev.get("source_branch")
+            if isinstance(src, str) and src and src != "trunk":
+                cid = branch_to_child.get(src, src)
+                if cid in started or cid in branch_meta:
+                    bm = branch_meta.setdefault(
+                        cid,
+                        {
+                            "branch_id": src,
+                            "stale": False,
+                            "stale_reason": "",
+                            "signals_emitted": 0,
+                            "signals_received": 0,
+                            "context_mode": None,
+                        },
+                    )
+                    bm["signals_emitted"] += 1
+            continue
+        if et == "branch/injected":
+            bid = ev.get("branch_id")
+            if isinstance(bid, str) and bid and bid != "trunk":
+                cid = branch_to_child.get(bid, bid)
+                bm = branch_meta.setdefault(
+                    cid,
+                    {
+                        "branch_id": bid,
+                        "stale": False,
+                        "stale_reason": "",
+                        "signals_emitted": 0,
+                        "signals_received": 0,
+                        "context_mode": None,
+                    },
+                )
+                bm["signals_received"] += 1
             continue
         cid = ev.get("child_id")
         if not isinstance(cid, str):
@@ -563,20 +763,31 @@ def collect_children(
         raw_usage = dn.get("usage")
         usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
         wt_info = dn.get("worktree") if isinstance(dn.get("worktree"), dict) else None
-        wt_id = wt_info.get("id") if isinstance(wt_info, dict) else None
+        bm = branch_meta.get(cid)
+        wt_id = (
+            wt_info.get("id")
+            if isinstance(wt_info, dict)
+            else (dn.get("worktree_id") or st.get("worktree_id"))
+        )
         applied = applied_by_wt.get(wt_id) if isinstance(wt_id, str) else None
         wt_merged = bool(
             (wt_info and wt_info.get("merged")) or (applied and applied["merged"])
         )
         node = {
             "child_id": cid,
-            "label": dn.get("label") or st.get("label") or cid,
+            "branch_id": bm["branch_id"] if bm else (dn.get("branch_id") or st.get("branch_id")),
+            "label": dn.get("label") or st.get("label") or (bm["branch_id"] if bm else cid),
             "description": dn.get("description") or st.get("description") or "",
-            "kind": dn.get("kind") or st.get("kind") or "subagent",
+            "kind": dn.get("kind") or st.get("kind") or ("branch" if bm else "subagent"),
             "role": role,
             "model": dn.get("model") or st.get("model"),
             "reasoning_effort": dn.get("reasoning_effort") or st.get("reasoning_effort"),
             "isolation": isolation,
+            "context_mode": bm["context_mode"] if bm else st.get("context_mode"),
+            "stale": bool(bm["stale"]) if bm else False,
+            "stale_reason": bm["stale_reason"] if bm else "",
+            "signals_emitted": int(bm["signals_emitted"]) if bm else 0,
+            "signals_received": int(bm["signals_received"]) if bm else 0,
             "status": status,
             "failure_code": dn.get("failure_code"),
             "partial_result_preserved": dn.get("partial_result_preserved"),
@@ -732,4 +943,5 @@ def collect_children(
         "by_role": sorted(by_role.values(), key=lambda x: -x["count"]),
         "duplicate_exploration": dup_exploration,
         "worktree_outcomes": wt_outcomes,
+        "branch_metrics": collect_branch_metrics(events),
     }

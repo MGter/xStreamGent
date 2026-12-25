@@ -60,6 +60,18 @@ DEFAULT_MAX_ACTIVE_SUBAGENTS = 4
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 1200
 # 子代理：默认不继承外部 MCP 工具与说明（避免挤占上下文；需要时由调用方显式指定）
 DEFAULT_SUBAGENT_INHERIT_MCP = False
+# 统一分支协作引擎（设计 0017 §6.2；旧 subagent_* 键继续作平滑回退）
+DEFAULT_MAX_ACTIVE_BRANCHES = 4
+DEFAULT_MAX_BRANCH_DEPTH = 2
+DEFAULT_MAX_IDLE_BRANCHES = 12
+DEFAULT_BRANCH_DEFAULT_CONTEXT = "summary"
+DEFAULT_BRANCH_ROUTER_ENABLED = True
+DEFAULT_BRANCH_ROUTER_EFFORT = "low"
+DEFAULT_BRANCH_MAX_ACTIVE_ROUTERS = 2
+DEFAULT_BRANCH_ROUTER_DEBOUNCE_MS = 800
+DEFAULT_BRANCH_PRUNE_POLICY = "mark_stale"
+BRANCH_CONTEXT_MODES = ("clean", "summary", "fork")
+BRANCH_PRUNE_POLICIES = ("mark_stale", "auto_stop", "disabled")
 # 同一批只读工具/子代理同时执行的数量上限（信号量限流）
 DEFAULT_MAX_PARALLEL_TOOLS = 20
 # 结构化输出校验失败后最多尝试多少次（含第一次）
@@ -114,6 +126,21 @@ SUBAGENT_TIMEOUT_ENV = ("XSGENT_SUBAGENT_TIMEOUT_SECONDS",)
 SUBAGENT_MODEL_ENV = ("XSGENT_SUBAGENT_MODEL",)
 SUBAGENT_REASONING_EFFORT_ENV = ("XSGENT_SUBAGENT_REASONING_EFFORT",)
 SUBAGENT_INHERIT_MCP_ENV = ("XSGENT_SUBAGENT_INHERIT_MCP",)
+MAX_ACTIVE_BRANCHES_ENV = ("XSGENT_MAX_ACTIVE_BRANCHES",)
+MAX_BRANCH_DEPTH_ENV = ("XSGENT_MAX_BRANCH_DEPTH",)
+MAX_IDLE_BRANCHES_ENV = ("XSGENT_MAX_IDLE_BRANCHES",)
+BRANCH_MAX_TURNS_ENV = ("XSGENT_BRANCH_MAX_TURNS",)
+BRANCH_TIMEOUT_ENV = ("XSGENT_BRANCH_TIMEOUT_SECONDS",)
+BRANCH_MODEL_ENV = ("XSGENT_BRANCH_MODEL",)
+BRANCH_REASONING_EFFORT_ENV = ("XSGENT_BRANCH_REASONING_EFFORT",)
+BRANCH_DEFAULT_CONTEXT_ENV = ("XSGENT_BRANCH_DEFAULT_CONTEXT",)
+BRANCH_INHERIT_MCP_ENV = ("XSGENT_BRANCH_INHERIT_MCP",)
+BRANCH_ROUTER_ENABLED_ENV = ("XSGENT_BRANCH_ROUTER_ENABLED",)
+BRANCH_ROUTER_MODEL_ENV = ("XSGENT_BRANCH_ROUTER_MODEL",)
+BRANCH_ROUTER_EFFORT_ENV = ("XSGENT_BRANCH_ROUTER_EFFORT",)
+BRANCH_MAX_ACTIVE_ROUTERS_ENV = ("XSGENT_BRANCH_MAX_ACTIVE_ROUTERS",)
+BRANCH_ROUTER_DEBOUNCE_MS_ENV = ("XSGENT_BRANCH_ROUTER_DEBOUNCE_MS",)
+BRANCH_PRUNE_POLICY_ENV = ("XSGENT_BRANCH_PRUNE_POLICY",)
 MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
 STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
 WEB_SEARCH_PROVIDER_ENV = ("XSGENT_WEB_SEARCH_PROVIDER",)
@@ -332,6 +359,21 @@ class Settings(BaseModel):
     subagent_model: str | None = None  # 子代理默认模型；None 继承父会话模型
     subagent_reasoning_effort: str | None = None  # 子代理默认思考强度；None 继承父会话
     subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP  # 子代理默认是否继承外部 MCP 工具
+    max_active_branches: int = DEFAULT_MAX_ACTIVE_BRANCHES  # 同时活跃的工作分支槽位上限
+    max_branch_depth: int = DEFAULT_MAX_BRANCH_DEPTH  # 最大嵌套切枝深度
+    max_idle_branches: int = DEFAULT_MAX_IDLE_BRANCHES  # 零 token idle 分支 LRU 上限
+    branch_max_turns: int = DEFAULT_SUBAGENT_MAX_TURNS  # 单分支单轮最大步数
+    branch_timeout_seconds: int = DEFAULT_SUBAGENT_TIMEOUT_SECONDS  # 单分支默认超时（秒）
+    branch_model: str | None = None  # 分支默认模型；None 继承父会话
+    branch_reasoning_effort: str | None = None  # 分支默认思考强度；None 继承父会话
+    branch_default_context: str = DEFAULT_BRANCH_DEFAULT_CONTEXT  # 新建分支默认记忆起点
+    branch_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP  # 分支默认是否继承外部 MCP
+    branch_router_enabled: bool = DEFAULT_BRANCH_ROUTER_ENABLED  # 是否启用异步决策分叉
+    branch_router_model: str | None = None  # 路由分叉模型；None 复用主模型
+    branch_router_effort: str | None = DEFAULT_BRANCH_ROUTER_EFFORT  # 路由分叉思考强度
+    branch_max_active_routers: int = DEFAULT_BRANCH_MAX_ACTIVE_ROUTERS  # 路由分叉独立并发槽位
+    branch_router_debounce_ms: int = DEFAULT_BRANCH_ROUTER_DEBOUNCE_MS  # 普通信号合并窗口（ms）
+    branch_prune_policy: str = DEFAULT_BRANCH_PRUNE_POLICY  # 证伪剪枝策略
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
     defer_builtin_tools: bool = True  # 按需延迟暴露低频内置与空闲控制面工具
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
@@ -1189,6 +1231,51 @@ def _pick_int(
     return default
 
 
+def _has_setting(
+    env: Mapping[str, str],
+    env_names: tuple[str, ...],
+    file_cfg: Mapping[str, object],
+    file_key: str,
+) -> bool:
+    """检查某个配置项是否在环境变量或配置文件中被显式设置。"""
+    if any(env.get(name, "").strip() for name in env_names):
+        return True
+    return file_key in file_cfg and file_cfg[file_key] is not None
+
+
+def _pick_nonneg_int(
+    env: Mapping[str, str],
+    env_names: tuple[str, ...],
+    file_cfg: Mapping[str, object],
+    file_key: str,
+    default: int,
+) -> int:
+    """按 环境变量 → 配置文件 → 默认值 取一个非负整数配置（允许 0）。"""
+    for name in env_names:
+        raw = env.get(name, "").strip()
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError as exc:
+                raise ConfigError(f"环境变量 {name} 必须是非负整数：{raw!r}") from exc
+            if value < 0:
+                raise ConfigError(f"环境变量 {name} 必须是非负整数：{raw!r}")
+            return value
+
+    file_value = file_cfg.get(file_key)
+    if file_value is not None:
+        if isinstance(file_value, bool) or not isinstance(file_value, (int, str)):
+            raise ConfigError(f"配置文件中的 {file_key} 必须是非负整数")
+        try:
+            value = int(file_value)
+        except ValueError as exc:
+            raise ConfigError(f"配置文件中的 {file_key} 必须是非负整数") from exc
+        if value < 0:
+            raise ConfigError(f"配置文件中的 {file_key} 必须是非负整数")
+        return value
+    return default
+
+
 def _pick_clean_threshold(env: Mapping[str, str], file_cfg: Mapping[str, object]) -> int | None:
     """项目指令清洗阈值：环境变量 → 配置文件 → 默认值；0 表示关闭（返回 None）。"""
     raw: object = None
@@ -1518,6 +1605,142 @@ def load_settings(
         file_cfg.get("subagent_inherit_mcp", DEFAULT_SUBAGENT_INHERIT_MCP),
     )
     subagent_inherit_mcp = str(inherit_mcp_raw).strip().lower() in ("1", "true", "yes", "on")
+    # 统一分支引擎配置（设计 0017 §6.2）：新键优先，未设置时平滑回退到旧 subagent_* 键
+    legacy_active_set = _has_setting(
+        env, MAX_ACTIVE_SUBAGENTS_ENV, file_cfg, "max_active_subagents"
+    )
+    max_active_branches = _pick_int(
+        env,
+        MAX_ACTIVE_BRANCHES_ENV,
+        file_cfg,
+        "max_active_branches",
+        max_active_subagents if legacy_active_set else DEFAULT_MAX_ACTIVE_BRANCHES,
+    )
+    legacy_depth_set = _has_setting(
+        env, MAX_SUBAGENT_DEPTH_ENV, file_cfg, "max_subagent_depth"
+    )
+    max_branch_depth = _pick_int(
+        env,
+        MAX_BRANCH_DEPTH_ENV,
+        file_cfg,
+        "max_branch_depth",
+        max_subagent_depth if legacy_depth_set else DEFAULT_MAX_BRANCH_DEPTH,
+    )
+    max_idle_branches = _pick_int(
+        env,
+        MAX_IDLE_BRANCHES_ENV,
+        file_cfg,
+        "max_idle_branches",
+        DEFAULT_MAX_IDLE_BRANCHES,
+    )
+    branch_max_turns = _pick_int(
+        env,
+        BRANCH_MAX_TURNS_ENV,
+        file_cfg,
+        "branch_max_turns",
+        subagent_max_turns,
+    )
+    branch_timeout_seconds = _pick_int(
+        env,
+        BRANCH_TIMEOUT_ENV,
+        file_cfg,
+        "branch_timeout_seconds",
+        subagent_timeout_seconds,
+    )
+    branch_model_raw = _pick(env, BRANCH_MODEL_ENV, file_cfg, "branch_model")
+    branch_router_model_raw = _pick(
+        env, BRANCH_ROUTER_MODEL_ENV, file_cfg, "branch_router_model"
+    )
+    branch_effort_set = _has_setting(
+        env, BRANCH_REASONING_EFFORT_ENV, file_cfg, "branch_reasoning_effort"
+    )
+    branch_router_effort_set = _has_setting(
+        env, BRANCH_ROUTER_EFFORT_ENV, file_cfg, "branch_router_effort"
+    )
+    try:
+        branch_model = (
+            normalize_model_name(branch_model_raw, "branch_model")
+            if branch_model_raw
+            else subagent_model
+        )
+        branch_reasoning_effort = (
+            normalize_reasoning_effort(
+                _pick(env, BRANCH_REASONING_EFFORT_ENV, file_cfg, "branch_reasoning_effort")
+            )
+            if branch_effort_set
+            else subagent_reasoning_effort
+        )
+        branch_router_model = (
+            normalize_model_name(branch_router_model_raw, "branch_router_model")
+            if branch_router_model_raw
+            else None
+        )
+        branch_router_effort = (
+            normalize_reasoning_effort(
+                _pick(env, BRANCH_ROUTER_EFFORT_ENV, file_cfg, "branch_router_effort")
+            )
+            if branch_router_effort_set
+            else DEFAULT_BRANCH_ROUTER_EFFORT
+        )
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
+    branch_default_context = (
+        _pick(
+            env,
+            BRANCH_DEFAULT_CONTEXT_ENV,
+            file_cfg,
+            "branch_default_context",
+            DEFAULT_BRANCH_DEFAULT_CONTEXT,
+        )
+        or DEFAULT_BRANCH_DEFAULT_CONTEXT
+    ).lower()
+    if branch_default_context not in BRANCH_CONTEXT_MODES:
+        raise ConfigError(
+            f"branch_default_context 只能是 {' / '.join(BRANCH_CONTEXT_MODES)}，"
+            f"收到：{branch_default_context!r}"
+        )
+    if _has_setting(env, BRANCH_INHERIT_MCP_ENV, file_cfg, "branch_inherit_mcp"):
+        branch_inherit_raw = env.get(
+            BRANCH_INHERIT_MCP_ENV[0],
+            file_cfg.get("branch_inherit_mcp", DEFAULT_SUBAGENT_INHERIT_MCP),
+        )
+        branch_inherit_mcp = str(branch_inherit_raw).strip().lower() in ("1", "true", "yes", "on")
+    else:
+        branch_inherit_mcp = subagent_inherit_mcp
+    router_enabled_raw = env.get(
+        BRANCH_ROUTER_ENABLED_ENV[0],
+        file_cfg.get("branch_router_enabled", DEFAULT_BRANCH_ROUTER_ENABLED),
+    )
+    branch_router_enabled = str(router_enabled_raw).strip().lower() in ("1", "true", "yes", "on")
+    branch_max_active_routers = _pick_int(
+        env,
+        BRANCH_MAX_ACTIVE_ROUTERS_ENV,
+        file_cfg,
+        "branch_max_active_routers",
+        DEFAULT_BRANCH_MAX_ACTIVE_ROUTERS,
+    )
+    branch_router_debounce_ms = _pick_nonneg_int(
+        env,
+        BRANCH_ROUTER_DEBOUNCE_MS_ENV,
+        file_cfg,
+        "branch_router_debounce_ms",
+        DEFAULT_BRANCH_ROUTER_DEBOUNCE_MS,
+    )
+    branch_prune_policy = (
+        _pick(
+            env,
+            BRANCH_PRUNE_POLICY_ENV,
+            file_cfg,
+            "branch_prune_policy",
+            DEFAULT_BRANCH_PRUNE_POLICY,
+        )
+        or DEFAULT_BRANCH_PRUNE_POLICY
+    ).lower()
+    if branch_prune_policy not in BRANCH_PRUNE_POLICIES:
+        raise ConfigError(
+            f"branch_prune_policy 只能是 {' / '.join(BRANCH_PRUNE_POLICIES)}，"
+            f"收到：{branch_prune_policy!r}"
+        )
     max_parallel_tools = _pick_int(
         env,
         MAX_PARALLEL_TOOLS_ENV,
@@ -1589,6 +1812,21 @@ def load_settings(
         subagent_model=subagent_model,
         subagent_reasoning_effort=subagent_reasoning_effort,
         subagent_inherit_mcp=subagent_inherit_mcp,
+        max_active_branches=max_active_branches,
+        max_branch_depth=max_branch_depth,
+        max_idle_branches=max_idle_branches,
+        branch_max_turns=branch_max_turns,
+        branch_timeout_seconds=branch_timeout_seconds,
+        branch_model=branch_model,
+        branch_reasoning_effort=branch_reasoning_effort,
+        branch_default_context=branch_default_context,
+        branch_inherit_mcp=branch_inherit_mcp,
+        branch_router_enabled=branch_router_enabled,
+        branch_router_model=branch_router_model,
+        branch_router_effort=branch_router_effort,
+        branch_max_active_routers=branch_max_active_routers,
+        branch_router_debounce_ms=branch_router_debounce_ms,
+        branch_prune_policy=branch_prune_policy,
         max_parallel_tools=max_parallel_tools,
         defer_builtin_tools=defer_builtin_tools,
         structured_max_attempts=structured_max_attempts,

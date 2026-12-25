@@ -15,7 +15,7 @@ description: 排查 Linux 主机与远端设备故障时使用：异常重启与
   date --iso-8601=seconds; hostname; uname -r; uptime -s; cat /proc/sys/kernel/random/boot_id
   ```
 - 所有采样命令加超时与行数上限（`timeout 30 ... | head -n 80` / `--no-pager`），避免刷爆上下文或挂死。
-- 涉及多台设备或多条独立假设时，分别并发派发 `subagent(role="sys-triage")`，不要在单上下文里串行逐台试探。
+- 涉及多台设备或多条独立假设时，分别并发派发 `branch_spawn(role="sys-triage", wait=false, hypothesis="...")` 并要求中途发现关键证据立即 `signal_emit`，不要在单上下文里串行逐台试探。
 
 ## 1. 异常重启 / 内核崩溃 / 看门狗
 

@@ -154,6 +154,8 @@ async def _run_agent_turn(
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
+    swarm_budget: int | None = None,
+    swarm_context: Any = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
 ) -> str | None:
@@ -169,6 +171,8 @@ async def _run_agent_turn(
         extensions=extensions,
         take_interjections=take_interjections,
         swarm_workers=swarm_workers,
+        swarm_budget=swarm_budget,
+        swarm_context=swarm_context,
         output_schema=output_schema,
         read_only_turn=read_only_turn,
         unlocked_runner=_run_agent_turn_unlocked,
@@ -187,6 +191,8 @@ async def _run_agent_turn_unlocked(
     extensions: ExtensionRuntime | None = None,
     take_interjections: Callable[[], list[str]] | None = None,
     swarm_workers: int | None = None,
+    swarm_budget: int | None = None,
+    swarm_context: Any = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
 ) -> str | None:
@@ -202,6 +208,8 @@ async def _run_agent_turn_unlocked(
         extensions=extensions,
         take_interjections=take_interjections,
         swarm_workers=swarm_workers,
+        swarm_budget=swarm_budget,
+        swarm_context=swarm_context,
         output_schema=output_schema,
         read_only_turn=read_only_turn,
         llm_cls=LLM,
@@ -596,6 +604,8 @@ def _chat_loop(
                 name, _, argument = text.partition(" ")
                 canonical = commands.resolve(name)
                 swarm_workers = None
+                swarm_budget = None
+                swarm_context = None
                 if canonical == "/goal":
                     # /goal 设置/恢复时会返回要立即运行的提问文本
                     question = _handle_goal_command(
@@ -606,7 +616,10 @@ def _chat_loop(
                     )
                 elif canonical == "/swarm":
                     parsed = swarm_command(argument, session, renderer)
-                    question, swarm_workers = parsed if parsed is not None else (None, None)
+                    if parsed is not None:
+                        question, swarm_workers, swarm_budget, swarm_context = parsed
+                    else:
+                        question = None
                 elif canonical == "/remote":
                     question = None
                     new_root = _chat_remote_command(argument.strip(), local_root, renderer)
@@ -657,6 +670,8 @@ def _chat_loop(
             else:
                 question = text
                 swarm_workers = None
+                swarm_budget = None
+                swarm_context = None
 
             # 一轮对话：每次 asyncio.run 使用新的事件循环和新的 LLM 客户端
             try:
@@ -668,7 +683,9 @@ def _chat_loop(
                     web_search=settings.web_search,
                     additional_roots=settings.additional_dirs,
                 )
-                turn_kwargs = _swarm_kwargs(swarm_workers)
+                turn_kwargs = _swarm_kwargs(
+                    swarm_workers, budget=swarm_budget, context=swarm_context
+                )
                 if read_only_turn:
                     turn_kwargs["read_only_turn"] = True
                 asyncio.run(
@@ -1994,10 +2011,10 @@ def _emit_envelope(
 
 
 def _handle_control_error(exc: Exception, *, as_json: bool) -> None:
-    from xsgent.agent.runtime import AgentControlError
+    from xsgent.agent.branch import BranchControlError
     from xsgent.agent.worktrees import WorktreeError
 
-    if isinstance(exc, (WorktreeError, AgentControlError)):
+    if isinstance(exc, (WorktreeError, BranchControlError)):
         if as_json:
             click.echo(json.dumps(exc.to_envelope(), ensure_ascii=False, indent=2))
         else:
@@ -2401,8 +2418,240 @@ def schedule_delete_cmd(target: str, as_json: bool) -> None:
 
 
 @main.group()
+def branch() -> None:
+    """统一分支协作引擎控制面（离线快照/图 + 在线 IPC，支持 --json）。"""
+
+
+@branch.command("list")
+@click.option("--session", "session_id", default=None, help="仅列指定父会话的分支。")
+@click.option("--state", default=None, help="按状态过滤。")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def branch_list_cmd(session_id: str | None, state: str | None, as_json: bool) -> None:
+    """离线读取分支运行态快照列表。"""
+    from xsgent.agent.branch import load_branch_snapshots
+
+    rows = load_branch_snapshots(session_id=session_id, state=state)
+    if as_json:
+        _emit_envelope(rows)
+        return
+    if not rows:
+        click.echo("没有分支快照。")
+        return
+    for r in rows:
+        wt = f" wt:{r['worktree_id']}" if r.get("worktree_id") else ""
+        stale = " [STALE]" if r.get("stale") else ""
+        click.echo(
+            f"- {r['branch_id']} [{r['state']}] role={r.get('role') or '-'}"
+            f"{wt}{stale} ({r['child_id']})"
+        )
+
+
+@branch.command("status")
+@click.argument("branch_id")
+@click.option("--session", "session_id", default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def branch_status_cmd(branch_id: str, session_id: str | None, as_json: bool) -> None:
+    """离线查看单个分支详情快照。"""
+    from xsgent.agent.branch import BranchControlError, find_branch_snapshot
+
+    try:
+        data = find_branch_snapshot(branch_id, session_id=session_id)
+    except BranchControlError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data)
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+@branch.command("logs")
+@click.argument("branch_id")
+@click.option("--since", default=0, type=int, show_default=True)
+@click.option("--tail", default=15, type=int, show_default=True)
+@click.option("--session", "session_id", default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def branch_logs_cmd(
+    branch_id: str, since: int, tail: int, session_id: str | None, as_json: bool
+) -> None:
+    """离线读取分支子会话 JSONL 增量日志。"""
+    from xsgent.agent.branch import BranchControlError, read_branch_logs_offline
+
+    try:
+        data = read_branch_logs_offline(branch_id, since=since, tail=tail, session_id=session_id)
+    except BranchControlError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data)
+        return
+    for evt in data["events"]:
+        click.echo(f"#{evt['seq']} {evt['kind']}: {evt['summary']}")
+    click.echo(f"next_since={data['next_since']}")
+
+
+@branch.command("signals")
+@click.option("--since", "since_signal", default=0, type=int, show_default=True)
+@click.option("--facts-only", is_flag=True, help="仅输出去重后的最新事实账本。")
+@click.option("--session", "session_id", default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def branch_signals_cmd(
+    since_signal: int, facts_only: bool, session_id: str | None, as_json: bool
+) -> None:
+    """离线查看事实账本与信号时间线。"""
+    from xsgent.agent.branch import load_branch_signals_offline
+
+    data = load_branch_signals_offline(
+        session_id=session_id, since_signal=since_signal, facts_only=facts_only
+    )
+    if as_json:
+        _emit_envelope(data)
+        return
+    if not data["facts"] and not data["signals"]:
+        click.echo("没有事实或信号记录。")
+        return
+    if data["facts"]:
+        click.echo("事实账本：")
+        for f in data["facts"]:
+            click.echo(f"- [{f['key']}] (r{f['revision']}, {f['confidence']}) {f['value']}")
+    if data["signals"]:
+        click.echo("信号时间线：")
+        for s in data["signals"]:
+            click.echo(f"- [{s['id']}] @{s['source_branch']} {s['kind']}: {s['summary']}")
+
+
+@branch.command("graph")
+@click.option("--session", "session_id", default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def branch_graph_cmd(session_id: str | None, as_json: bool) -> None:
+    """输出认知 Git DAG（ASCII 树或 JSON）。"""
+    from xsgent.agent.branch import load_branch_graph_offline
+
+    data = load_branch_graph_offline(session_id=session_id)
+    if as_json:
+        _emit_envelope(data)
+    else:
+        click.echo(str(data["ascii"]))
+
+
+def _agent_ipc_call(
+    op: str,
+    args: dict[str, Any],
+    *,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    from xsgent.agent.branch import BranchControlError
+    from xsgent.agent.ipc import call_session_ipc, find_active_session_socket
+
+    try:
+        sock = find_active_session_socket(cwd or Path.cwd(), session_id=session_id)
+        resp = asyncio.run(call_session_ipc(sock, op, args))
+    except BranchControlError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        click.echo(json.dumps(resp, ensure_ascii=False, indent=2))
+    else:
+        click.echo(
+            json.dumps(resp.get("data") if resp.get("ok") else resp, ensure_ascii=False, indent=2)
+        )
+    if not resp.get("ok"):
+        raise SystemExit(1)
+
+
+@branch.command("send")
+@click.argument("branch_id")
+@click.argument("text")
+@click.option(
+    "--urgency", type=click.Choice(["soft", "hard"]), default="soft", show_default=True
+)
+@click.option("--no-wake", is_flag=True, help="仅写入 inbox，不触发模型调用。")
+@click.option("--session", "session_id", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def branch_send_cmd(
+    branch_id: str,
+    text: str,
+    urgency: str,
+    no_wake: bool,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """向活跃会话中的分支发送消息（需宿主正在运行）。"""
+    _agent_ipc_call(
+        "branch.send",
+        {"branch_id": branch_id, "text": text, "urgency": urgency, "wake": not no_wake},
+        session_id=session_id,
+        cwd=cwd,
+        as_json=as_json,
+    )
+
+
+@branch.command("wait")
+@click.argument("branch_ids", nargs=-1)
+@click.option(
+    "--until",
+    type=click.Choice(["any", "done", "signal", "review"]),
+    default="done",
+    show_default=True,
+)
+@click.option("--timeout", "timeout_seconds", default=300, type=int, show_default=True)
+@click.option("--session", "session_id", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def branch_wait_cmd(
+    branch_ids: tuple[str, ...],
+    until: str,
+    timeout_seconds: int,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """等待活跃会话中的分支到达稳态、新信号或验收结论（需宿主正在运行）。"""
+    _agent_ipc_call(
+        "branch.wait",
+        {
+            "branch_ids": list(branch_ids) or None,
+            "until": until,
+            "timeout_seconds": timeout_seconds,
+        },
+        session_id=session_id,
+        cwd=cwd,
+        as_json=as_json,
+    )
+
+
+@branch.command("stop")
+@click.argument("branch_id")
+@click.option("--reason", default="", help="停止原因说明。")
+@click.option("--close", is_flag=True, help="彻底关闭句柄（保留有改动的 worktree）。")
+@click.option("--session", "session_id", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True)
+def branch_stop_cmd(
+    branch_id: str,
+    reason: str,
+    close: bool,
+    session_id: str | None,
+    cwd: Path | None,
+    as_json: bool,
+) -> None:
+    """停止或关闭活跃会话中的分支（需宿主正在运行）。"""
+    _agent_ipc_call(
+        "branch.stop",
+        {"branch_id": branch_id, "reason": reason, "close": close},
+        session_id=session_id,
+        cwd=cwd,
+        as_json=as_json,
+    )
+
+
+@main.group()
 def agent() -> None:
-    """子 Agent 控制面（离线快照 list/status/logs + 在线 IPC send/wait/stop）。"""
+    """子 Agent 控制面兼容别名（内部转调统一 Branch 服务）。"""
 
 
 @agent.command("list")
@@ -2410,10 +2659,13 @@ def agent() -> None:
 @click.option("--state", default=None, help="按状态过滤。")
 @click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
 def agent_list_cmd(session_id: str | None, state: str | None, as_json: bool) -> None:
-    """离线读取子代理运行态快照列表。"""
-    from xsgent.agent.runtime import load_agent_snapshots
+    """离线读取子代理运行态快照列表（兼容别名）。"""
+    from xsgent.agent.branch import load_branch_snapshots
 
-    rows = load_agent_snapshots(session_id=session_id, state=state)
+    rows = [
+        {**r, "agent_id": r["branch_id"]}
+        for r in load_branch_snapshots(session_id=session_id, state=state)
+    ]
     if as_json:
         _emit_envelope(rows)
         return
@@ -2432,12 +2684,13 @@ def agent_list_cmd(session_id: str | None, state: str | None, as_json: bool) -> 
 @click.option("--session", "session_id", default=None)
 @click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
 def agent_status_cmd(agent_id: str, session_id: str | None, as_json: bool) -> None:
-    """离线查看子代理详情快照。"""
-    from xsgent.agent.runtime import AgentControlError, find_agent_snapshot
+    """离线查看子代理详情快照（兼容别名）。"""
+    from xsgent.agent.branch import BranchControlError, find_branch_snapshot
 
     try:
-        data = find_agent_snapshot(agent_id, session_id=session_id)
-    except AgentControlError as exc:
+        raw = find_branch_snapshot(agent_id, session_id=session_id)
+        data = {**raw, "agent_id": raw["branch_id"]}
+    except BranchControlError as exc:
         _handle_control_error(exc, as_json=as_json)
         return
     if as_json:
@@ -2455,12 +2708,12 @@ def agent_status_cmd(agent_id: str, session_id: str | None, as_json: bool) -> No
 def agent_logs_cmd(
     agent_id: str, since: int, tail: int, session_id: str | None, as_json: bool
 ) -> None:
-    """离线读取子代理子会话 JSONL 增量日志。"""
-    from xsgent.agent.runtime import AgentControlError, read_agent_logs_offline
+    """离线读取子代理子会话 JSONL 增量日志（兼容别名）。"""
+    from xsgent.agent.branch import BranchControlError, read_branch_logs_offline
 
     try:
-        data = read_agent_logs_offline(agent_id, since=since, tail=tail, session_id=session_id)
-    except AgentControlError as exc:
+        data = read_branch_logs_offline(agent_id, since=since, tail=tail, session_id=session_id)
+    except BranchControlError as exc:
         _handle_control_error(exc, as_json=as_json)
         return
     if as_json:
@@ -2469,33 +2722,6 @@ def agent_logs_cmd(
     for evt in data["events"]:
         click.echo(f"#{evt['seq']} {evt['kind']}: {evt['summary']}")
     click.echo(f"next_since={data['next_since']}")
-
-
-def _agent_ipc_call(
-    op: str,
-    args: dict[str, Any],
-    *,
-    session_id: str | None,
-    cwd: Path | None,
-    as_json: bool,
-) -> None:
-    from xsgent.agent.ipc import call_session_ipc, find_active_session_socket
-    from xsgent.agent.runtime import AgentControlError
-
-    try:
-        sock = find_active_session_socket(cwd or Path.cwd(), session_id=session_id)
-        resp = asyncio.run(call_session_ipc(sock, op, args))
-    except AgentControlError as exc:
-        _handle_control_error(exc, as_json=as_json)
-        return
-    if as_json:
-        click.echo(json.dumps(resp, ensure_ascii=False, indent=2))
-    else:
-        click.echo(
-            json.dumps(resp.get("data") if resp.get("ok") else resp, ensure_ascii=False, indent=2)
-        )
-    if not resp.get("ok"):
-        raise SystemExit(1)
 
 
 @agent.command("send")

@@ -430,7 +430,7 @@ class SettingsScreen(ModalScreen[SettingsResult]):
                     yield from self._compose_keys()
                 with TabPane("专家", id="tab-experts"), VerticalScroll():
                     yield Static(
-                        "常驻子代理角色：subagent(role=名字) 委派，"
+                        "常驻分支专家角色：branch_spawn(role=名字) 委派，"
                         "在独立上下文里研究，只交回结论。",
                         classes="key-note",
                     )

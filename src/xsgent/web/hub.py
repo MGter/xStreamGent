@@ -1001,10 +1001,10 @@ class Hub:
         )
 
     def _compute_context_inputs(self, view: View) -> tuple[str, list[Any]]:
+        from xsgent.agent.branch import branch_tool_schemas
         from xsgent.agent.loop import compose_system_prompt
         from xsgent.agent.scheduler import schedule_tool_schema
         from xsgent.agent.sleep_tool import sleep_tool_schema
-        from xsgent.agent.subagent import subagent_tool_schema
         from xsgent.agent.todo import todo_tool_schema
 
         session = view.session
@@ -1037,7 +1037,13 @@ class Hub:
         if session.depth == 0:
             schemas.append(schedule_tool_schema())
         if can_delegate:
-            schemas.append(subagent_tool_schema())
+            schemas.extend(
+                branch_tool_schemas(
+                    "trunk" if session.depth == 0 else "branch",
+                    depth=session.depth,
+                    max_branch_depth=self.settings.max_branch_depth,
+                )
+            )
         return prompt, schemas
 
     async def op_metrics(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -2179,7 +2185,7 @@ class Hub:
             else:  # 没来得及送达的插话作为下一条输入
                 view.queue.extendleft(reversed(view.interjections))
             view.interjections.clear()
-        view.permission_note = ""  # 下一回合的系统提示词自带新权限
+        view.permission_note = ""  # 下一回合由 _sync_permission_notice 补发权限变更通知
         view.last_active = time.monotonic()
         view.synced_size = view.file_size()
         _log.info("任务结束 session=%s 状态=%s", view.session.id, view.state)
@@ -2247,6 +2253,8 @@ class Hub:
         *,
         attachments: Sequence[Attachment] = (),
         swarm_workers: int | None = None,
+        swarm_budget: int | None = None,
+        swarm_context: Any = None,
         read_only_turn: bool = False,
     ) -> None:
         renderer = view.renderer
@@ -2265,7 +2273,9 @@ class Hub:
                 web_search=self.settings.web_search,
                 additional_roots=self.settings.additional_dirs,
             )
-            turn_kwargs = swarm_kwargs(swarm_workers)
+            turn_kwargs = swarm_kwargs(
+                swarm_workers, budget=swarm_budget, context=swarm_context
+            )
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
             await _run_agent_turn(
@@ -2307,7 +2317,14 @@ class Hub:
         if canonical == "/swarm":
             parsed = swarm_command(argument, view.session, view.renderer)
             if parsed is not None:
-                await self._execute_turn(view, parsed[0], swarm_workers=parsed[1])
+                goal, workers, budget, ctx_mode = parsed
+                await self._execute_turn(
+                    view,
+                    goal,
+                    swarm_workers=workers,
+                    swarm_budget=budget,
+                    swarm_context=ctx_mode,
+                )
             return
         if (prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)) is not None:
             # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型
@@ -2713,6 +2730,11 @@ class Hub:
                     "effort": str(row.get("reasoning_effort") or ""),
                     "worktree_id": wt_id,
                     "worktree_state": str(row.get("worktree_state") or ""),
+                    "stale": bool(row.get("stale", False)),
+                    "stale_reason": str(row.get("stale_reason") or ""),
+                    "signals_emitted": int(row.get("signals_emitted") or 0),
+                    "signals_received": int(row.get("signals_received") or 0),
+                    "context_mode": str(row.get("context_mode") or ""),
                     "task_id": task_id,
                     "elapsed": elapsed,
                     "duration": duration,

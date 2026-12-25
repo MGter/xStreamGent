@@ -73,15 +73,23 @@ def test_goal_state_roundtrip_and_invalid() -> None:
 
 
 def test_goal_tokens_used_and_prompt_note() -> None:
-    """本目标用量 = 会话总用量 - 基线；系统提示词说明包含目标与预算。"""
+    """本目标用量 = 会话总用量 - 基线；系统提示词目标段落静态不变，避免跨轮破坏缓存。"""
     goal = new_goal("all tests pass", token_budget=1000, usage_baseline=200)
     assert goal.tokens_used(500) == 300
     assert goal.tokens_used(100) == 0
-    note = goal_prompt_note(goal, 500)
-    assert "all tests pass" in note
-    assert "evaluated rounds so far: 0" in note
-    assert "300 / budget 1000" in note
-    assert "user-provided data" in note
+    note_first = goal_prompt_note(goal, 500)
+    note_later = goal_prompt_note(goal, 99999)
+    assert note_first == note_later
+    assert note_first.startswith("\n\n# Goal\n")
+    assert "all tests pass" in note_first
+    assert "Goal status: active" in note_first
+    assert "Token budget: 1000" in note_first
+    assert "evaluated rounds so far" not in note_first
+    assert "tokens used" not in note_first
+    assert "user-provided data" in note_first
+
+    no_budget = new_goal("ship feature", token_budget=None, usage_baseline=0)
+    assert "Token budget: none" in goal_prompt_note(no_budget)
 
 
 def test_continuation_message_contains_audit_and_budget() -> None:

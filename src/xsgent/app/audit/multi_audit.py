@@ -163,6 +163,10 @@ def aggregate_multi_audits(
     ma_swarm_costs_by_cur: dict[str, float] = {}
     ma_swarm_task_durs: list[int] = []
     ma_wt_used = ma_wt_merged = ma_wt_empty = ma_wt_conflict = ma_wt_abandoned = ma_wt_oos = 0
+    ma_bm_signals = ma_bm_router_calls = ma_bm_router_tokens = 0
+    ma_bm_router_lats: list[int] = []
+    ma_bm_delivered = ma_bm_injected = ma_bm_stale = ma_bm_pruned = 0
+    ma_bm_review_ok = ma_bm_review_rej = 0
     # 跨会话 P1 摘要聚合
     ft_http_status: Counter[str] = Counter()
     ft_llm_err_kind: Counter[str] = Counter()
@@ -272,6 +276,21 @@ def aggregate_multi_audits(
         ma_wt_conflict += int(wt_out.get("conflict", 0) or 0)
         ma_wt_abandoned += int(wt_out.get("abandoned", 0) or 0)
         ma_wt_oos += int(wt_out.get("out_of_scope_count", 0) or 0)
+        bm_doc = sub_doc.get("branch_metrics") or {}
+        if isinstance(bm_doc, dict):
+            ma_bm_signals += int(bm_doc.get("signals_emitted", 0) or 0)
+            rc = int(bm_doc.get("router_calls", 0) or 0)
+            ma_bm_router_calls += rc
+            ma_bm_router_tokens += int(bm_doc.get("router_tokens", 0) or 0)
+            rl = bm_doc.get("router_avg_latency_ms")
+            if isinstance(rl, int | float) and rc > 0:
+                ma_bm_router_lats.extend([int(rl)] * rc)
+            ma_bm_delivered += int(bm_doc.get("signals_delivered", 0) or 0)
+            ma_bm_injected += int(bm_doc.get("signals_injected", 0) or 0)
+            ma_bm_stale += int(bm_doc.get("branches_marked_stale", 0) or 0)
+            ma_bm_pruned += int(bm_doc.get("branches_pruned", 0) or 0)
+            ma_bm_review_ok += int(bm_doc.get("review_approvals", 0) or 0)
+            ma_bm_review_rej += int(bm_doc.get("review_rejections", 0) or 0)
         sw_info = sub_doc.get("swarm")
         if isinstance(sw_info, dict) and sw_info:
             ma_swarm_sessions += 1
@@ -1013,6 +1032,22 @@ def aggregate_multi_audits(
                 "abandoned": ma_wt_abandoned,
                 "out_of_scope_count": ma_wt_oos,
                 "merge_rate": round(ma_wt_merged / ma_wt_used, 4) if ma_wt_used else None,
+            },
+            "branch_metrics": {
+                "signals_emitted": ma_bm_signals,
+                "router_calls": ma_bm_router_calls,
+                "router_tokens": ma_bm_router_tokens,
+                "router_avg_latency_ms": (
+                    round(sum(ma_bm_router_lats) / len(ma_bm_router_lats))
+                    if ma_bm_router_lats
+                    else None
+                ),
+                "signals_delivered": ma_bm_delivered,
+                "signals_injected": ma_bm_injected,
+                "branches_marked_stale": ma_bm_stale,
+                "branches_pruned": ma_bm_pruned,
+                "review_approvals": ma_bm_review_ok,
+                "review_rejections": ma_bm_review_rej,
             },
         },
         "failure_taxonomy_summary": {

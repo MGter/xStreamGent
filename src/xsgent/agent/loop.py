@@ -10,11 +10,11 @@ import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
 import re  # 解析验收命令的退出码
 import time  # 回合、模型请求与工具的耗时
-from collections.abc import Awaitable, Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
+from collections.abc import Callable, Mapping, Sequence  # 回调函数与提示词片段的类型标注
 from dataclasses import replace  # 更新工具上下文（留底目录）
 from datetime import datetime
 from pathlib import Path  # 工作区根目录
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 # 消息和工具参数在 OpenAI SDK 里的类型
 from pydantic import ValidationError  # 校验 subagent 参数
@@ -24,6 +24,47 @@ from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     ApprovalService,
     approval_rule_for,
     is_allowed,
+)
+from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
+    BRANCH_DEPTH_EXCEEDED,
+    BRANCH_LIST_TOOL,
+    BRANCH_LOGS_TOOL,
+    BRANCH_REVIEW_TOOL,
+    BRANCH_SEND_TOOL,
+    BRANCH_SPAWN_TOOL,
+    BRANCH_STOP_TOOL,
+    BRANCH_TOOL_NAMES,
+    BRANCH_WAIT_TOOL,
+    DEFAULT_MAX_ACTIVE_ROUTERS,
+    DEFAULT_MAX_IDLE_BRANCHES,
+    DEFAULT_ROUTER_DEBOUNCE_MS,
+    DEFAULT_ROUTER_EFFORT,
+    FACTS_READ_TOOL,
+    SIGNAL_EMIT_TOOL,
+    TRUNK_NOTE,
+    BranchControlError,
+    BranchEngine,
+    BranchHandle,
+    BranchListArgs,
+    BranchLogsArgs,
+    BranchReviewArgs,
+    BranchSendArgs,
+    BranchSpawnArgs,
+    BranchStopArgs,
+    BranchTurnResult,
+    BranchWaitArgs,
+    ContextMode,
+    FactsReadArgs,
+    InboxEnvelope,
+    PrunePolicy,
+    RoleKind,
+    SignalEmitArgs,
+    SignalRouter,
+    VerifierSignalEmitArgs,
+    allowed_worktree_tools,
+    branch_tool_schemas,
+    format_branch_note,
+    format_verifier_note,
 )
 from xsgent.agent.compaction import (  # 上下文自动压缩
     CompactionError,
@@ -54,7 +95,6 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
     ensure_cleaned,
 )
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
-from xsgent.agent.orchestration import StartSwarmArgs
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
     PermissionState,
@@ -63,11 +103,6 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
 )
 from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
-from xsgent.agent.runtime import (
-    AgentControlError,
-    AgentSnapshot,
-    SubagentRuntime,
-)
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
 from xsgent.agent.scheduler import (  # 定时任务控制面工具
     SCHEDULE_TOOL_NAME,
@@ -85,26 +120,6 @@ from xsgent.agent.sleep_tool import (  # 回合内短等待工具
 )
 from xsgent.agent.stats import prompt_sections, stats_for  # /stats 效率统计
 from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
-from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
-    AGENT_CONTROL_TOOLS,
-    AGENT_LIST_TOOL,
-    AGENT_LOGS_TOOL,
-    AGENT_SEND_TOOL,
-    AGENT_STATUS_TOOL,
-    AGENT_STOP_TOOL,
-    AGENT_WAIT_TOOL,
-    SUBAGENT_SYSTEM_NOTE,
-    SUBAGENT_TOOL_NAME,
-    AgentIdArgs,
-    AgentListArgs,
-    AgentLogsArgs,
-    AgentSendArgs,
-    AgentStopArgs,
-    AgentWaitArgs,
-    SubagentArgs,
-    SubagentManager,
-    delegation_schemas,
-)
 from xsgent.agent.telemetry import (  # 设计 0010 遥测模型
     ReasonCode,
     ToolExecMeta,
@@ -149,8 +164,13 @@ from xsgent.attachments import (
     build_user_content,
     replace_images_for_text_model,
 )
-from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与子代理限制
+from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与分支限制
+    DEFAULT_BRANCH_DEFAULT_CONTEXT,
+    DEFAULT_BRANCH_PRUNE_POLICY,
+    DEFAULT_BRANCH_ROUTER_ENABLED,
+    DEFAULT_MAX_ACTIVE_BRANCHES,
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
+    DEFAULT_MAX_BRANCH_DEPTH,
     DEFAULT_MAX_CONTEXT_TOKENS,
     DEFAULT_MAX_PARALLEL_TOOLS,
     DEFAULT_MAX_SUBAGENT_DEPTH,
@@ -177,7 +197,7 @@ from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
     environment_note,
     project_instructions_note,
 )
-from xsgent.prompt import build_system_prompt  # 系统提示词（含当前权限状态说明）
+from xsgent.prompt import build_system_prompt, permission_prompt_text  # 系统提示词与权限说明
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool  # 任务活动
 from xsgent.winconsole import hidden_window_kwargs
 
@@ -386,6 +406,10 @@ def merge_intervals_ms(intervals: Sequence[tuple[float, float]]) -> int:
     return max(0, round(total_s * 1000))
 
 
+class _HardSteerInterrupt(Exception):
+    """内部控制信号：收到 urgency=hard 信封时安全中止当前未落盘的流式生成并立即重算。"""
+
+
 class AgentError(RuntimeError):
     """Agent 循环无法继续时抛出的错误，例如达到最大轮数。"""
 
@@ -565,9 +589,38 @@ def _environment_for(registry: ToolRegistry, session: Session) -> str:
     return environment_note(registry.root, now=now)
 
 
+_UNSET: Any = object()
+
+
+def _workspace_key(registry: ToolRegistry) -> str:
+    """区分工作区快照的键：远端用 target.display()，本机用工作区根路径。"""
+    return registry.remote.target.display() if registry.remote else str(registry.root)
+
+
+def _sandbox_backend_for(session: Session, registry: ToolRegistry) -> Any:
+    """仅在非 danger-full-access 模式下查询沙箱后端描述信息。"""
+    if (
+        registry.provider is not None
+        and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
+    ):
+        return registry.provider.describe()
+    return None
+
+
+def _available_tools_for(session: Session, registry: ToolRegistry) -> set[str] | None:
+    """计算 # Available tools 段落的工具集合（主会话有 run_command 时返回 None）。"""
+    if session.depth or registry.get("run_command") is None:
+        return (
+            {t.name for t in discovery_registry(registry).list_tools()}
+            | {"todo_write", SLEEP_TOOL_NAME}
+            | ({SCHEDULE_TOOL_NAME} if session.depth == 0 else set())
+        )
+    return None
+
+
 def _session_environment(registry: ToolRegistry, session: Session, *, persist: bool) -> str:
     """预览只读，正式回合首次采集后跨 Agent 和进程复用同一工作区的快照。"""
-    workspace = registry.remote.target.display() if registry.remote else str(registry.root)
+    workspace = _workspace_key(registry)
     snapshot = session.environment_snapshot
     if snapshot is not None and snapshot[0] == workspace:
         return snapshot[1]
@@ -578,6 +631,70 @@ def _session_environment(registry: ToolRegistry, session: Session, *, persist: b
     return note
 
 
+def _session_instructions(
+    registry: ToolRegistry,
+    session: Session,
+    cleaning: InstructionCleaning | None,
+    *,
+    persist: bool,
+) -> str | None:
+    """项目指令快照：用空串显式区分“已冻结为空（无文件）”与 None（未冻结）。"""
+    workspace = _workspace_key(registry)
+    snapshot = session.instructions_snapshot
+    if snapshot is not None and snapshot[0] == workspace:
+        return snapshot[1] or None
+    note = _project_note(registry.root, session.depth, registry, cleaning)
+    if persist:
+        frozen = note or ""
+        session.instructions_snapshot = (workspace, frozen)
+        session.record_telemetry(
+            "session/instructions",
+            {"workspace": workspace, "note": frozen},
+        )
+    return note
+
+
+def _session_persona(session: Session, *, persist: bool) -> str | None:
+    """人设快照（SOUL.md / USER.md）：用空串显式区分“已冻结为空”与 None（未冻结）。"""
+    snapshot = session.persona_snapshot
+    if snapshot is not None:
+        return snapshot or None
+    note = persona_prompt_note()
+    if persist:
+        frozen = note or ""
+        session.persona_snapshot = frozen
+        session.record_telemetry("session/persona", {"note": frozen})
+    return note
+
+
+def _session_permission_prompt(
+    registry: ToolRegistry,
+    session: Session,
+    *,
+    shell: bool,
+    persist: bool,
+) -> str:
+    """# Permissions 正文快照：首轮冻结，后续权限切换改为末尾追加增量通知。"""
+    snapshot = session.permission_prompt_snapshot
+    if snapshot is not None:
+        return snapshot
+    note = permission_prompt_text(
+        session.permission,
+        _sandbox_backend_for(session, registry),
+        shell=shell,
+    )
+    if persist:
+        key = (session.permission.sandbox.value, session.permission.approval.value)
+        session.permission_prompt_snapshot = note
+        session.notified_permission = key
+        # 原子写入冻结基线与已通报权限，避免两条事件之间崩溃产生伪权限变更通知
+        session.record_telemetry(
+            "session/permission_snapshot",
+            {"sandbox": key[0], "approval": key[1], "note": note},
+        )
+    return note
+
+
 def compose_system_prompt(
     session: Session,
     registry: ToolRegistry,
@@ -585,27 +702,43 @@ def compose_system_prompt(
     extension_notes: Sequence[str] = (),
     can_delegate: bool = False,
     expert_note: str | None = None,
-    environment: str | None = None,
+    environment: str | None = _UNSET,
+    instructions: str | None = _UNSET,
+    persona: str | None = _UNSET,
+    permission_note: str | None = _UNSET,
     instruction_cleaning: InstructionCleaning | None = None,
 ) -> str:
     """按会话当前状态拼出系统提示词。Agent 每轮用它，TUI / ``/prompt`` 预览也用它，保证一致。
 
-    environment 为 None 时优先复用会话快照，尚无快照时现场采集。
+    各项快照参数未传（_UNSET）时优先复用会话冻结快照，未冻结或跨工作区时只读采集。
     instruction_cleaning 只查清洗缓存，不调模型（生成由 Agent 在回合开始时完成）。
     """
-    sandbox_backend = (
-        registry.provider.describe()
-        if registry.provider is not None
-        and session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-        else None
-    )
+    available_tools = _available_tools_for(session, registry)
+    shell = available_tools is None or "run_command" in available_tools
+    sandbox_backend = _sandbox_backend_for(session, registry)
     goal = session.goal
     goal_note = (
         goal_prompt_note(goal, session.usage.total_tokens)
         if goal is not None and goal.status is GoalStatus.ACTIVE
         else None
     )
-    subagent_note = SUBAGENT_SYSTEM_NOTE + (expert_note or "") if can_delegate else None
+    subagent_note = TRUNK_NOTE + (expert_note or "") if can_delegate else None
+    project_note = (
+        _session_instructions(registry, session, instruction_cleaning, persist=False)
+        if instructions is _UNSET
+        else instructions
+    )
+    resolved_persona = _session_persona(session, persist=False) if persona is _UNSET else persona
+    resolved_environment = (
+        _session_environment(registry, session, persist=False)
+        if environment is _UNSET
+        else environment
+    )
+    resolved_permission = (
+        _session_permission_prompt(registry, session, shell=shell, persist=False)
+        if permission_note is _UNSET
+        else permission_note
+    )
     return build_system_prompt(
         session.permission,
         agent_name=session.agent_name,
@@ -613,20 +746,12 @@ def compose_system_prompt(
         sandbox_backend=sandbox_backend,
         goal_note=goal_note,
         subagent_note=subagent_note,
-        available_tools=(
-            {t.name for t in discovery_registry(registry).list_tools()}
-            | {"todo_write", SLEEP_TOOL_NAME}
-            | ({SCHEDULE_TOOL_NAME} if session.depth == 0 else set())
-            if session.depth or registry.get("run_command") is None
-            else None
-        ),
+        available_tools=available_tools,
         extension_notes=extension_notes,
-        persona_note=persona_prompt_note(),  # 每轮重读 SOUL.md / USER.md，改完即生效
-        # 每轮重读 AGENTS.md；过长的文件用清洗缓存替代
-        project_note=_project_note(registry.root, session.depth, registry, instruction_cleaning),
-        environment_note=environment
-        if environment is not None
-        else _session_environment(registry, session, persist=False),
+        persona_note=resolved_persona,
+        project_note=project_note,
+        environment_note=resolved_environment,
+        permission_note=resolved_permission,
     )
 
 
@@ -678,17 +803,34 @@ class Agent:
         context_budget_for: Callable[[str | None], int] | None = None,  # 按模型名查上下文预算
         judge_llm: LLM | None = None,  # /goal 评估器用的模型客户端（默认同主循环）
         goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS,  # 单个目标最多自动推进轮数
-        max_subagent_depth: int = DEFAULT_MAX_SUBAGENT_DEPTH,  # 子代理最大嵌套深度
-        max_active_subagents: int = DEFAULT_MAX_ACTIVE_SUBAGENTS,  # 同时活跃子代理上限
-        subagent_timeout_seconds: float = DEFAULT_SUBAGENT_TIMEOUT_SECONDS,  # 单次子代理超时
-        subagent_model: str | None = None,  # 子代理默认模型（None 继承父会话）
-        subagent_reasoning_effort: str | None = None,  # 子代理默认思考强度（None 继承父会话）
-        subagent_inherit_mcp: bool = DEFAULT_SUBAGENT_INHERIT_MCP,  # 子代理默认是否继承外部 MCP
+        max_branch_depth: int | None = None,  # 统一分支引擎最大嵌套深度
+        max_active_branches: int | None = None,  # 同时活跃分支槽位上限
+        max_idle_branches: int = DEFAULT_MAX_IDLE_BRANCHES,  # 零 token idle 分支 LRU 上限
+        branch_max_turns: int | None = None,  # 单分支单轮上限
+        branch_timeout_seconds: float | None = None,  # 单分支超时上限（秒）
+        branch_model: str | None = None,  # 分支默认模型
+        branch_reasoning_effort: str | None = None,  # 分支默认思考强度
+        branch_default_context: ContextMode = DEFAULT_BRANCH_DEFAULT_CONTEXT,  # type: ignore[assignment]
+        branch_inherit_mcp: bool | None = None,  # 分支默认是否继承外部 MCP
+        branch_router_enabled: bool = DEFAULT_BRANCH_ROUTER_ENABLED,
+        branch_router_model: str | None = None,
+        branch_router_effort: str | None = DEFAULT_ROUTER_EFFORT,
+        branch_max_active_routers: int = DEFAULT_MAX_ACTIVE_ROUTERS,
+        branch_router_debounce_ms: int = DEFAULT_ROUTER_DEBOUNCE_MS,
+        branch_prune_policy: PrunePolicy = DEFAULT_BRANCH_PRUNE_POLICY,  # type: ignore[assignment]
+        branch_engine: BranchEngine | None = None,  # 树内共享的统一分支引擎
+        branch_id: str = "trunk",  # 当前执行者在分支树中的 ID
+        branch_role_kind: RoleKind = "trunk",  # 工具可见性角色
+        max_subagent_depth: int | None = None,  # 兼容旧参数名 -> max_branch_depth
+        max_active_subagents: int | None = None,  # 兼容旧参数名 -> max_active_branches
+        subagent_timeout_seconds: float | None = None,  # 兼容旧参数名 -> branch_timeout_seconds
+        subagent_model: str | None = None,  # 兼容旧参数名 -> branch_model
+        subagent_reasoning_effort: str | None = None,  # 兼容旧参数名 -> branch_reasoning_effort
+        subagent_inherit_mcp: bool | None = None,  # 兼容旧参数名 -> branch_inherit_mcp
         max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
         defer_builtin_tools: bool = False,  # 按需延迟暴露低频内置工具与空闲控制面工具
         output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
         structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
-        subagent_manager: SubagentManager | None = None,  # 树内共享的容量池（子代理继承）
         agent_label: str = "main",  # 审批等事件里的执行者来源标签
         model: str | None = None,  # 当前执行者使用的模型名（用于子代理继承/切换）
         reasoning_effort: str | None = None,  # 当前执行者生效的思考强度（子代理可继承/覆盖）
@@ -699,7 +841,10 @@ class Agent:
         model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
         extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/skill）追加的系统提示词片段
         mcp_prompt_notes: Mapping[str, str] | None = None,  # MCP 服务器说明（按服务器名索引）
-        take_interjections: Callable[[], list[str]] | None = None,  # 回合中用户插话（H6）
+        take_interjections: Callable[[], Sequence[str | InboxEnvelope]] | None = None,
+        hard_steer_event: asyncio.Event | None = None,  # 硬转向取消信号（设计 0017 §4.1）
+        on_envelope_injected: Callable[[InboxEnvelope, int], None] | None = None,
+        on_step_action: Callable[[int, str, str, str], None] | None = None,
         checkpoints: bool = False,  # 每个用户回合开始前给工作区打 git 检查点（H9）
         features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
         instruction_cleaning: InstructionCleaning | None = None,  # 过长项目指令清洗（None 关闭）
@@ -723,7 +868,9 @@ class Agent:
         self._registry = registry
         self._approval = approval_service
         self._max_turns = max_turns
-        self._subagent_max_turns = subagent_max_turns
+        self._subagent_max_turns = (
+            branch_max_turns if branch_max_turns is not None else subagent_max_turns
+        )
         self._max_context_tokens = max_context_tokens
         self._compact_keep_tokens = compact_keep_tokens
         self._auto_compact = auto_compact
@@ -736,21 +883,64 @@ class Agent:
         if goal_max_rounds <= 0:
             raise ValueError("goal_max_rounds 必须大于 0")
         self._goal_max_rounds = goal_max_rounds
-        self._subagents = (
-            subagent_manager
-            if subagent_manager is not None
-            else SubagentManager(
-                max_depth=max_subagent_depth,
-                max_active=max_active_subagents,
-                timeout_seconds=subagent_timeout_seconds,
+        # 统一分支引擎参数（兼容旧 subagent_* 别名，避免未迁移调用方报错）
+        self._max_branch_depth = (
+            max_branch_depth
+            if max_branch_depth is not None
+            else (
+                max_subagent_depth
+                if max_subagent_depth is not None
+                else max(DEFAULT_MAX_BRANCH_DEPTH, DEFAULT_MAX_SUBAGENT_DEPTH)
             )
         )
-        self._subagent_runtime = SubagentRuntime()
+        self._max_active_branches = (
+            max_active_branches
+            if max_active_branches is not None
+            else (
+                max_active_subagents
+                if max_active_subagents is not None
+                else max(DEFAULT_MAX_ACTIVE_BRANCHES, DEFAULT_MAX_ACTIVE_SUBAGENTS)
+            )
+        )
+        self._max_idle_branches = max_idle_branches
+        self._branch_timeout_seconds = float(
+            branch_timeout_seconds
+            if branch_timeout_seconds is not None
+            else (
+                subagent_timeout_seconds
+                if subagent_timeout_seconds is not None
+                else DEFAULT_SUBAGENT_TIMEOUT_SECONDS
+            )
+        )
+        self._subagent_model = branch_model if branch_model is not None else subagent_model
+        self._subagent_reasoning_effort = (
+            branch_reasoning_effort
+            if branch_reasoning_effort is not None
+            else subagent_reasoning_effort
+        )
+        self._subagent_inherit_mcp = (
+            branch_inherit_mcp
+            if branch_inherit_mcp is not None
+            else (
+                subagent_inherit_mcp
+                if subagent_inherit_mcp is not None
+                else DEFAULT_SUBAGENT_INHERIT_MCP
+            )
+        )
+        self._branch_default_context: ContextMode = branch_default_context
+        self._branch_router_enabled = branch_router_enabled
+        self._branch_router_model = branch_router_model
+        self._branch_router_effort = branch_router_effort
+        self._branch_max_active_routers = branch_max_active_routers
+        self._branch_router_debounce_ms = branch_router_debounce_ms
+        self._branch_prune_policy: PrunePolicy = branch_prune_policy
+        self._branch_engine: BranchEngine | None = branch_engine
+        self._owns_branch_engine = branch_engine is None
+        self._branch_id = branch_id
+        self._branch_role_kind: RoleKind = branch_role_kind
+        self._last_system_prompt = ""
         self._worktree_store = WorktreeStore(registry.root)
         self._ipc_server: Any = None
-        self._subagent_model = subagent_model
-        self._subagent_reasoning_effort = subagent_reasoning_effort
-        self._subagent_inherit_mcp = subagent_inherit_mcp
         self._agent_label = agent_label
         self._model = model
         self._reasoning_effort = reasoning_effort
@@ -768,7 +958,10 @@ class Agent:
             dict(mcp_prompt_notes) if mcp_prompt_notes is not None else {}
         )
         self._take_interjections = take_interjections
-        self._buffered_interjections: list[str] = []
+        self._buffered_interjections: list[str | InboxEnvelope] = []
+        self._hard_steer_event = hard_steer_event
+        self._on_envelope_injected = on_envelope_injected
+        self._on_step_action = on_step_action
         self._checkpoints = checkpoints
         self._features = features if features is not None else AgentFeatures()
         # 重复读取去重（H10.6）：(路径, offset, limit) → (mtime_ns, size, 首次读取的 call id)。
@@ -821,8 +1014,6 @@ class Agent:
         )
         self._on_schedules_changed = on_schedules_changed
         self._visible_registry = registry
-        self._swarm_note = ""
-        self._close_swarm: Callable[[], Awaitable[str]] | None = None
         # 设计 0010 遥测状态（仅内存，单回合结束后落盘 turn/completed）
         self._turn_seq = 0
         self._active_turn: TurnAccumulator | None = None
@@ -936,13 +1127,14 @@ class Agent:
         return self._max_context_tokens
 
     async def aclose(self) -> None:
-        """关闭本 Agent 拥有的额外模型客户端、子代理运行时与会话 IPC。"""
+        """关闭本 Agent 拥有的额外模型客户端、统一分支引擎与会话 IPC。"""
         if self._ipc_server is not None:
             server, self._ipc_server = self._ipc_server, None
             with contextlib.suppress(Exception):
                 await server.aclose()
-        with contextlib.suppress(Exception):
-            await self._subagent_runtime.aclose()
+        if self._owns_branch_engine and self._branch_engine is not None:
+            with contextlib.suppress(Exception):
+                await self._branch_engine.aclose()
         if self._owns_model_pool and self._model_pool is not None:
             await self._model_pool.aclose()
 
@@ -985,8 +1177,13 @@ class Agent:
         on_status: OnStatus,
         on_text: OnText = _ignore_text,
         notice_label: str | None = None,
+        branch_role_kind: RoleKind = "branch",
+        take_interjections: Callable[[], Sequence[str | InboxEnvelope]] | None = None,
+        hard_steer_event: asyncio.Event | None = None,
+        on_envelope_injected: Callable[[InboxEnvelope, int], None] | None = None,
+        on_step_action: Callable[[int, str, str, str], None] | None = None,
     ) -> Agent:
-        """两类成员共用权限、模型池、压缩预算及扩展配置。"""
+        """创建共享权限、模型池、压缩预算与 BranchEngine 的子分支 Agent。"""
         same_model = model == self._model and effort == self._reasoning_effort
         return Agent(
             llm=llm,
@@ -1001,10 +1198,23 @@ class Agent:
             compact_keep_tokens=self._compact_keep_tokens,
             auto_compact=self._auto_compact,
             goal_max_rounds=self._goal_max_rounds,
-            subagent_manager=self._subagents,
-            subagent_model=self._subagent_model,
-            subagent_reasoning_effort=self._subagent_reasoning_effort,
-            subagent_inherit_mcp=self._subagent_inherit_mcp,
+            max_branch_depth=self._max_branch_depth,
+            max_active_branches=self._max_active_branches,
+            max_idle_branches=self._max_idle_branches,
+            branch_timeout_seconds=self._branch_timeout_seconds,
+            branch_model=self._subagent_model,
+            branch_reasoning_effort=self._subagent_reasoning_effort,
+            branch_default_context=self._branch_default_context,
+            branch_inherit_mcp=self._subagent_inherit_mcp,
+            branch_router_enabled=self._branch_router_enabled,
+            branch_router_model=self._branch_router_model,
+            branch_router_effort=self._branch_router_effort,
+            branch_max_active_routers=self._branch_max_active_routers,
+            branch_router_debounce_ms=self._branch_router_debounce_ms,
+            branch_prune_policy=self._branch_prune_policy,
+            branch_engine=self._branch_engine,
+            branch_id=label,
+            branch_role_kind=branch_role_kind,
             agent_label=label,
             model=model,
             reasoning_effort=effort,
@@ -1012,6 +1222,10 @@ class Agent:
             model_pool=self._model_pool,
             extra_prompt_notes=notes,
             mcp_prompt_notes=mcp_notes,
+            take_interjections=take_interjections,
+            hard_steer_event=hard_steer_event,
+            on_envelope_injected=on_envelope_injected,
+            on_step_action=on_step_action,
             defer_builtin_tools=self._defer_builtin_tools,
             features=self._features,
             instruction_cleaning=self._instruction_cleaning,
@@ -1021,163 +1235,283 @@ class Agent:
             on_text=on_text,
         )
 
-    async def run_swarm(self, session: Session, goal: str, *, max_workers: int) -> str:
-        """/swarm：本 Agent 作为协调者，带一组常驻 worker 围绕任务板完成目标。"""
-        return await self.run(
-            session,
-            f"[/swarm] 目标：{goal}",
-            trigger="swarm_coordinator",
-            swarm_workers=max_workers,
-        )
+    def _ensure_branch_engine(self, session: Session) -> BranchEngine:
+        """懒加载并绑定当前会话的单一真相源 BranchEngine（可选挂载 SignalRouter）。"""
+        if self._branch_engine is not None and (
+            not self._owns_branch_engine
+            or self._branch_engine.parent_session_id == session.id
+        ):
+            if session.branch_engine is None:
+                session.branch_engine = self._branch_engine
+            if session.swarm is None:
+                session.swarm = self._branch_engine
+            return self._branch_engine
 
-    async def _shutdown_swarm(self) -> str:
-        close, self._close_swarm = self._close_swarm, None
-        return await close() if close else ""
-
-    def _open_swarm(
-        self,
-        session: Session,
-        max_workers: int,
-        *,
-        token_budget: int | None = None,
-    ) -> None:
-        from xsgent.agent.board import TaskBoard
-        from xsgent.agent.swarm import COORDINATOR_NOTE, SwarmRuntime
-
-        board_path = None
+        snapshot_dir: Path | None = None
         if session.path is not None:
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            board_path = session.path.with_suffix("") / "swarm" / f"{stamp}.jsonl"
-        board = TaskBoard(board_path)
-        started: list[tuple[str, Session, str | None]] = []
+            snapshot_dir = session.path.with_suffix("") / "branches"
 
-        async def factory(
-            name: str, spec: ExpertSpec | None, registry: ToolRegistry, note: str
-        ) -> tuple[Agent, Session]:
-            label = f"swarm-{name}"
-            child = create_child_session(session, label=label)
-            model, worker_model, worker_effort, effort_notice = self._child_model_settings(
-                session, spec
+        engine = BranchEngine(
+            parent_session_id=session.id,
+            trunk_goal="",
+            trunk_messages_provider=lambda: session.messages,
+            snapshot_dir=snapshot_dir,
+            max_active_branches=self._max_active_branches,
+            max_branch_depth=self._max_branch_depth,
+            max_idle_branches=self._max_idle_branches,
+            branch_default_context=self._branch_default_context,
+            max_context_tokens=self._max_context_tokens,
+            prune_policy=self._branch_prune_policy,
+            worktree_store=self._worktree_store,
+            on_event=session.record_telemetry,
+            on_notice=self._on_notice,
+        )
+        # Trunk 与 BranchEngine 共享同一个硬转向事件，保证 urgency="hard" 零延迟唤醒
+        if self._branch_id == "trunk":
+            if self._hard_steer_event is None:
+                self._hard_steer_event = engine.trunk_hard_steer_event
+            else:
+                engine.trunk_hard_steer_event = self._hard_steer_event
+
+        engine.set_runner(
+            lambda handle, prompt, initial_messages: self._run_branch_turn(
+                session, engine, handle, prompt, initial_messages
+            )
+        )
+        if self._branch_router_enabled:
+            router_llm_factory = None
+            if self._model_pool is not None and (
+                self._branch_router_model is not None
+                or self._branch_router_effort != self._reasoning_effort
+            ):
+
+                def _make_router_llm(model: str | None, effort: str | None) -> LLM:
+                    assert self._model_pool is not None
+                    return self._model_pool.client_for(model, reasoning_effort=effort)
+
+                router_llm_factory = _make_router_llm
+
+            def _on_router_usage(
+                usage: TokenUsage, model_name: str | None, latency_ms: int
+            ) -> None:
+                session.record_usage(
+                    usage,
+                    duration_ms=latency_ms,
+                    model=model_name or self._model or session.model,
+                    purpose="branch_router",
+                )
+                self._on_usage(usage, session.usage)
+
+            SignalRouter(
+                engine=engine,
+                llm=self._llm,
+                llm_factory=router_llm_factory,
+                router_model=self._branch_router_model,
+                router_effort=self._branch_router_effort,
+                max_active_routers=self._branch_max_active_routers,
+                debounce_ms=self._branch_router_debounce_ms,
+                max_context_tokens=self._max_context_tokens,
+                trunk_system_prompt_provider=lambda: self._last_system_prompt,
+                on_usage=_on_router_usage,
+            )
+
+        self._branch_engine = engine
+        session.branch_engine = engine
+        session.swarm = engine
+        return engine
+
+    async def _run_branch_turn(
+        self,
+        parent_session: Session,
+        engine: BranchEngine,
+        handle: BranchHandle,
+        prompt: str,
+        initial_messages: list[dict[str, Any]],
+    ) -> BranchTurnResult:
+        """在真实子会话上执行 BranchEngine 的一轮分支运行（支持复用上下文与 worktree）。"""
+        snap = handle.snapshot
+        spec = handle.spawn_spec
+        expert = self._features.experts.get(snap.role) if snap.role else None
+        is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
+
+        child_role_kind: RoleKind
+        if is_verifier:
+            child_role_kind = "verifier"
+        elif expert is not None and expert.tools == "read_only":
+            child_role_kind = "explorer"
+        else:
+            child_role_kind = "branch"
+
+        child: Session
+        if isinstance(handle.session_obj, Session):
+            child = handle.session_obj
+        else:
+            child = create_child_session(
+                parent_session, label=snap.branch_id, session_id=snap.child_id
+            )
+            if snap.context_mode == "fork" and initial_messages:
+                for msg in initial_messages:
+                    child.append_message(cast("ChatCompletionMessageParam", msg))
+            if spec is not None and spec.model:
+                child.set_model(spec.model)
+            inherited_model, child_model, child_effort, effort_notice = (
+                self._child_model_settings(
+                    parent_session,
+                    expert,
+                    model=snap.model,
+                    effort=snap.reasoning_effort,
+                )
             )
             if effort_notice:
-                self._on_notice(f"[@{name}] {effort_notice}")
-            if model is not None:
-                child.set_model(model)
-            if spec is not None and spec.tools == "inspect":
+                self._on_notice(f"[{snap.branch_id}] {effort_notice}")
+            if inherited_model is not None and not (spec and spec.model):
+                child.set_model(inherited_model)
+            if (expert is not None and expert.tools in ("inspect", "read_only")) or is_verifier:
                 child.set_permission_state(
                     PermissionState(
                         sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
                     )
                 )
-            if worker_effort is not None and worker_effort != self._reasoning_effort:
-                child.set_reasoning_effort(worker_effort)
-            llm = self._llm
-            if self._model_pool is not None and (
-                worker_model is not None or worker_effort != self._reasoning_effort
-            ):
-                llm = self._model_pool.client_for(worker_model, reasoning_effort=worker_effort)
-            session.subagent_sessions[child.id] = child
-            session.record_subagent_started(
-                child_id=child.id,
-                label=label,
-                description=f"蜂群成员 @{name}" + (f"（{spec.title}）" if spec else ""),
-                model=worker_model,
+            if child_effort != self._reasoning_effort:
+                child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
+            snap.model = child_model
+            snap.reasoning_effort = child_effort
+            if child.path is not None:
+                snap.child_session_path = str(child.path)
+            handle.session_obj = child
+            parent_session.subagent_sessions[child.id] = child
+            handle.persist()
+
+        child_model = snap.model
+        child_effort = snap.reasoning_effort
+        child_llm = self._llm
+        if self._model_pool is not None and (
+            child_model is not None or child_effort != self._reasoning_effort
+        ):
+            child_llm = self._model_pool.client_for(child_model, reasoning_effort=child_effort)
+
+        allowed_mcp = self._allowed_mcp_servers(
+            expert, list(spec.mcp_servers) if (spec and spec.mcp_servers is not None) else None
+        )
+        child_registry = self._filter_child_registry(
+            self._registry, spec=expert, allowed_mcp=allowed_mcp
+        )
+        if handle.worktree_id and self._registry.remote is None:
+            from xsgent.agent.git_state import subpath_in_worktree
+
+            try:
+                wt_rec = await asyncio.to_thread(self._worktree_store.resolve, handle.worktree_id)
+                snap.worktree_state = wt_rec.state
+                child_registry = child_registry.fork(
+                    root=subpath_in_worktree(wt_rec.to_worktree(), self._registry.root)
+                )
+            except WorktreeError:
+                pass
+
+        notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=expert)
+        if is_verifier:
+            notes.append(
+                format_verifier_note(
+                    snap.branch_id,
+                    handle.reviewer_of or snap.branch_id,
+                    acceptance=handle.acceptance,
+                )
             )
-            started.append((label, child, worker_model))
-            progress = session.subagents[child.id]
+        else:
+            notes.append(format_branch_note(snap.branch_id, hypothesis=snap.hypothesis))
+        if expert is not None:
+            notes.append(self._expert_prompt(expert, session=parent_session))
+        if snap.write_scopes and not is_verifier:
+            scope_lines = "\n".join(f"- `{scope}`" for scope in snap.write_scopes)
+            notes.append(
+                "\n\n# Write Scope\n"
+                "Stay strictly within these assigned file/directory paths when editing or "
+                "creating files (read-only inspection outside them is fine):\n" + scope_lines
+            )
+
+        progress = parent_session.subagents.get(child.id)
+        if progress is not None:
             progress["started_mono"] = time.monotonic()
-            if worker_effort is not None:
-                progress["reasoning_effort"] = worker_effort
 
-            def status(phase: StatusPhase, detail: str) -> None:
-                progress.update(phase=phase, detail=detail)
-                if phase is StatusPhase.AWAITING_APPROVAL:
-                    self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
+        def on_child_status(phase: StatusPhase, detail: str) -> None:
+            snap.phase = str(phase)
+            snap.detail = detail
+            row = parent_session.subagents.get(child.id)
+            if row is not None:
+                row.update(phase=phase, detail=detail)
+            if phase is StatusPhase.AWAITING_APPROVAL:
+                snap.state = "awaiting_approval"
+                self._emit_status(StatusPhase.AWAITING_APPROVAL, f"[{snap.branch_id}] {detail}")
+            elif snap.state == "awaiting_approval":
+                snap.state = "running"
 
-            allowed_mcp = self._allowed_mcp_servers(spec)
-            # spawn 已先裁剪专家工具再加入任务板，重复裁剪会丢失 task_complete 等工具。
-            worker_registry = self._filter_child_registry(
-                registry, spec=None, allowed_mcp=allowed_mcp
-            )
-            notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
-            notes.append(note)
-            if spec is not None:
-                notes.append(self._expert_prompt(spec, session=session))
-            agent = self._make_child_agent(
-                child,
-                label=label,
-                llm=llm,
-                model=worker_model,
-                effort=worker_effort,
-                registry=worker_registry,
-                notes=notes,
-                mcp_notes=child_mcp_notes,
-                max_turns=self._max_turns,
-                on_status=status,
-                notice_label=f"@{name}",
-            )
-            return agent, child
-
-        runtime = SwarmRuntime(
-            board=board,
-            registry=self._registry,
-            experts=self._features.experts,
-            factory=factory,
-            max_workers=max_workers,
-            on_notice=self._on_notice,
-            on_event=session.record_telemetry,
-            token_budget=token_budget,
+        child_max_turns = (
+            min(self._max_turns, self._subagent_max_turns)
+            if self._subagent_max_turns is not None
+            else self._max_turns
         )
-        session.swarm = runtime
-        saved_registry = self._registry
-        self._registry = self._registry.fork(extra=runtime.coordinator_tools())
-        experts = ", ".join(self._features.experts) or "(none configured)"
-        self._swarm_note = (
-            COORDINATOR_NOTE
-            + f"\nAvailable expert roles for swarm_spawn: {experts}. "
-            + f"At most {runtime.max_workers} workers."
+        child_agent = self._make_child_agent(
+            child,
+            label=snap.branch_id,
+            llm=child_llm,
+            model=child_model,
+            effort=child_effort,
+            registry=child_registry,
+            notes=notes,
+            mcp_notes=child_mcp_notes,
+            max_turns=child_max_turns,
+            on_status=on_child_status,
+            branch_role_kind=child_role_kind,
+            take_interjections=handle.drain_inbox,
+            hard_steer_event=handle.hard_steer_event,
+            on_envelope_injected=handle.record_envelope_injected,
+            on_step_action=handle.record_action,
         )
-
-        async def close() -> str:
-            self._registry = saved_registry
-            self._swarm_note = ""
-            self._visible_registry = discovery_registry(
-                saved_registry, defer_builtin=self._defer_builtin_tools
+        requested_timeout = (
+            spec.timeout_seconds
+            if (spec is not None and spec.timeout_seconds is not None)
+            else (expert.timeout_seconds if expert is not None else None)
+        )
+        effective_timeout = (
+            min(float(requested_timeout), self._branch_timeout_seconds)
+            if requested_timeout is not None
+            else self._branch_timeout_seconds
+        )
+        status: Literal["completed", "failed", "timeout", "cancelled"] = "completed"
+        answer = ""
+        error: str | None = None
+        try:
+            answer = await asyncio.wait_for(
+                child_agent.run(child, prompt),
+                timeout=effective_timeout,
             )
-            leftover = await runtime.close()
-            for label, child, model in started:
-                worker_name = label.removeprefix("swarm-")
-                worker = runtime.workers.get(worker_name)
-                if worker is not None and worker.state == "failed":
-                    w_status = "failed"
-                elif worker is not None and worker.state == "stopped" and worker.completed == 0:
-                    w_status = "cancelled"
-                else:
-                    w_status = "completed"
-                extra: dict[str, Any] = {"kind": "swarm_worker"}
-                if worker is not None:
-                    if worker.spec is not None:
-                        extra["role"] = worker.spec.name
-                    extra["isolation"] = "worktree" if worker.worktree is not None else "none"
-                    extra["active_ms"] = worker.active_ms
-                    extra["asleep_ms"] = worker.asleep_ms
-                    extra["tasks_completed"] = worker.completed
-                    if worker.worktree is not None:
-                        extra["worktree"] = {"branch": worker.worktree.branch}
+        except TimeoutError:
+            status = "timeout"
+            error = f"执行超时（超过 {effective_timeout:g}s）"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            status = "failed"
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if handle.worktree_id and not snap.verify and self._registry.remote is None:
                 with contextlib.suppress(Exception):
-                    session.record_subagent_result(
-                        child_id=child.id,
-                        label=label,
-                        description=f"蜂群成员 {label}",
-                        status=w_status,
-                        usage=child.usage,
-                        model=model,
-                        extra=extra,
+                    rec = await asyncio.to_thread(
+                        self._worktree_store.finish,
+                        handle.worktree_id,
+                        f"branch {snap.branch_id}: {snap.description}",
                     )
-            session.record_telemetry("swarm/completed", runtime.summary_metrics())
-            return leftover
-
-        self._close_swarm = close
+                    snap.worktree_state = rec.state
+            with contextlib.suppress(Exception):
+                await child_agent.aclose()
+        usage_dict = {
+            "prompt_tokens": child.usage.prompt_tokens,
+            "completion_tokens": child.usage.completion_tokens,
+            "cached_tokens": child.usage.cached_tokens,
+            "reasoning_tokens": child.usage.reasoning_tokens,
+            "total_tokens": child.usage.total_tokens,
+        }
+        return BranchTurnResult(status=status, answer=answer, error=error, usage=usage_dict)
 
     def _record_hook_records(
         self, session: Session, records: Sequence[dict[str, object]], *, call_id: str | None = None
@@ -1345,6 +1679,8 @@ class Agent:
         attachments: Sequence[Attachment] = (),
         trigger: str | None = None,
         swarm_workers: int | None = None,
+        swarm_budget: int | None = None,
+        swarm_context: ContextMode | None = None,
     ) -> str:
         """运行一个用户任务并记录日志与结构化回合遥测（开始、结束、耗时分布、失败原因）。"""
         started = time.monotonic()
@@ -1403,15 +1739,46 @@ class Agent:
         turn_status = TurnStatus.COMPLETED
         error_code: str | None = None
         error_kind: str | None = None
+        is_swarm_preset = (
+            swarm_workers is not None or swarm_budget is not None or swarm_context is not None
+        )
+        effective_question = question
+        prior_engine_cfg: tuple[int, int | None, ContextMode | None] | None = None
         try:
+            if session.depth == 0:
+                engine = self._ensure_branch_engine(session)
+                engine.set_trunk_goal(question)
+                if is_swarm_preset:
+                    prior_engine_cfg = (
+                        engine.max_active_branches,
+                        engine.token_budget,
+                        engine.mode_default_context,
+                    )
+                    if swarm_workers is not None:
+                        engine.max_active_branches = max(1, swarm_workers)
+                    if swarm_budget is not None:
+                        engine.token_budget = swarm_budget
+                    engine.mode_default_context = swarm_context or "fork"
+                    budget_hint = (
+                        f"，token_budget={swarm_budget}" if swarm_budget is not None else ""
+                    )
+                    effective_question = (
+                        f"[/swarm 预设：并行上限 {engine.max_active_branches}"
+                        f"，默认 context={engine.mode_default_context}{budget_hint}"
+                        "，已启用异步 SignalRouter]\n"
+                        "请优先并行调用 `branch_spawn(wait=false, ...)` 切出独立假设或任务分支，"
+                        "用 `depends_on` 串联依赖、`verify=true` 复核、`signal_emit` 实时同步"
+                        f"线索。\n目标：{question}"
+                    )
             try:
-                if swarm_workers is not None:
-                    self._open_swarm(session, swarm_workers)
-                text = await self._run(session, question, attachments=attachments)
+                text = await self._run(session, effective_question, attachments=attachments)
             finally:
-                leftover = await self._shutdown_swarm()
-            if leftover:
-                text += f"\n\n{leftover}"
+                if prior_engine_cfg is not None and self._branch_engine is not None:
+                    (
+                        self._branch_engine.max_active_branches,
+                        self._branch_engine.token_budget,
+                        self._branch_engine.mode_default_context,
+                    ) = prior_engine_cfg
         except asyncio.CancelledError:
             turn_status = TurnStatus.CANCELLED
             error_code = "CANCELLED"
@@ -1479,17 +1846,23 @@ class Agent:
             self._registry, defer_builtin=self._defer_builtin_tools
         )
         is_read_only_agent = session.permission.sandbox is SandboxMode.READ_ONLY
-        include_mutating = not is_read_only_agent
-        can_delegate = not self._close_swarm and self._subagents.can_delegate(session.depth)
-        has_runs = bool(self._subagent_runtime.list()) if can_delegate else False
+        # 仅只读子分支裁剪 mutating 工具 Schema；Trunk 保持字节稳定并在运行时按 §4.5 拦截
+        child_read_only = session.depth > 0 and is_read_only_agent
+        include_mutating = not child_read_only
+        role_kind: RoleKind = (
+            "branch"
+            if (session.depth > 0 and self._branch_role_kind == "trunk")
+            else self._branch_role_kind
+        )
+        branch_tools = branch_tool_schemas(
+            role_kind,
+            depth=session.depth,
+            max_branch_depth=self._max_branch_depth,
+            read_only=child_read_only,
+        )
         include_worktrees = False
-        if (
-            self._registry.remote is None
-            and (
-                session.depth == 0
-                or (self._subagents.can_delegate(session.depth) and not is_read_only_agent)
-            )
-        ):
+        allowed_wt = allowed_worktree_tools(role_kind, read_only=child_read_only)
+        if self._registry.remote is None and allowed_wt:
             include_worktrees = not self._defer_builtin_tools
             if not include_worktrees:
                 with contextlib.suppress(Exception):
@@ -1500,8 +1873,8 @@ class Agent:
             id(self._visible_registry),
             tool_names,
             session.permission.sandbox,
-            can_delegate,
-            has_runs,
+            self._branch_role_kind,
+            self._max_branch_depth,
             session.depth,
             include_mutating,
             include_worktrees,
@@ -1516,16 +1889,12 @@ class Agent:
         tools.append(sleep_tool_schema())
         if include_schedule:
             tools.append(schedule_tool_schema())
-        if can_delegate:
-            tools.extend(
-                delegation_schemas(
-                    session.depth,
-                    include_control=(not self._defer_builtin_tools) or has_runs,
-                    include_mutating=include_mutating,
-                )
-            )
+        tools.extend(branch_tools)
         if include_worktrees:
-            tools.extend(worktree_tool_schemas(include_mutating=include_mutating))  # type: ignore[arg-type]
+            wt_schemas = worktree_tool_schemas(include_mutating=include_mutating)
+            tools.extend(
+                [t for t in wt_schemas if str(t["function"]["name"]) in allowed_wt]  # type: ignore[index]
+            )
         self._tools_cache_key = cache_key
         self._cached_tools_list = tools
         self._cached_tools_hash = ""
@@ -1735,6 +2104,83 @@ class Agent:
             if message:
                 self._on_notice(message)
 
+    async def _build_round_system_prompt(
+        self,
+        session: Session,
+        *,
+        can_delegate: bool,
+        expert_note: str | None,
+        include_tail: bool = True,
+    ) -> str:
+        """冻结或复用会话级系统提示词快照，拼装本轮系统提示词。"""
+        workspace = _workspace_key(self._registry)
+        environment = _session_environment(self._registry, session, persist=True)
+        if session.instructions_snapshot is None or session.instructions_snapshot[0] != workspace:
+            await self._prepare_instructions(session)
+        instructions = _session_instructions(
+            self._registry, session, self._instruction_cleaning, persist=True
+        )
+        persona = _session_persona(session, persist=True)
+        available_tools = _available_tools_for(session, self._registry)
+        shell = available_tools is None or "run_command" in available_tools
+        permission_note = _session_permission_prompt(
+            self._registry, session, shell=shell, persist=True
+        )
+        prompt = compose_system_prompt(
+            session,
+            self._registry,
+            extension_notes=self._effective_prompt_notes(),
+            can_delegate=can_delegate,
+            expert_note=expert_note,
+            environment=environment,
+            instructions=instructions,
+            persona=persona,
+            permission_note=permission_note,
+            instruction_cleaning=self._instruction_cleaning,
+        )
+        if include_tail and self._output_schema is not None:
+            prompt += (
+                "\n\n# Structured output\n"
+                "When you give the final answer (no tool calls), return only a JSON value "
+                "matching this JSON Schema:\n"
+                + json.dumps(self._output_schema, ensure_ascii=False)
+            )
+        self._last_system_prompt = prompt
+        return prompt
+
+    def _sync_permission_notice(self, session: Session) -> None:
+        """权限相对上次通报值变化时，在对话末尾幂等追加完整权限变更通知。"""
+        current = session.permission
+        key = (current.sandbox.value, current.approval.value)
+        if session.notified_permission is None or session.notified_permission == key:
+            return
+        available_tools = _available_tools_for(session, self._registry)
+        shell = available_tools is None or "run_command" in available_tools
+        detail = permission_prompt_text(
+            current,
+            _sandbox_backend_for(session, self._registry),
+            shell=shell,
+        )
+        text = (
+            f"[系统权限变更] 我已把本会话权限切换为 {current.preset_name}"
+            f"（sandbox={current.sandbox.value}, approval={current.approval.value}），"
+            "立即生效；系统提示词里关于沙箱与审批模式的说明以以下内容为准：\n"
+            f"{detail}"
+        )
+        session.append_message({"role": "user", "content": f"[系统通知] {text}"})
+        session.record_permission_notified(current)
+        session.record_telemetry(
+            "turn/permission_notice",
+            {
+                "step": self._current_step,
+                "sandbox": key[0],
+                "approval": key[1],
+                "preset": current.preset_name,
+                "chars": len(text),
+            },
+        )
+        self._on_notice(f"已向模型通报权限变更：{current.describe()}")
+
     async def _run_round(
         self,
         session: Session,
@@ -1750,19 +2196,14 @@ class Agent:
             self._registry.context = replace(
                 self._registry.context, spill_dir=session_spill_dir(session.path)
             )
-        # 系统提示词不存进会话文件：每轮按当前权限状态和 active 目标重新生成
-        environment = _session_environment(self._registry, session, persist=True)
-        await self._prepare_instructions(session)
-        can_delegate = self._subagents.can_delegate(session.depth)
+        # 系统提示词不存进会话文件：首轮冻结四份快照后跨轮复用，避免破坏前缀缓存
+        can_delegate = self._branch_role_kind == "trunk" and session.depth < self._max_branch_depth
         expert_note = self._features.expert_note() if can_delegate else None
-        system_prompt = compose_system_prompt(
+        system_prompt = await self._build_round_system_prompt(
             session,
-            self._registry,
-            extension_notes=self._effective_prompt_notes(),
             can_delegate=can_delegate,
             expert_note=expert_note,
-            environment=environment,
-            instruction_cleaning=self._instruction_cleaning,
+            include_tail=True,
         )
         # 在追加新 user 消息前自动补齐上次中断遗留的悬空 tool_calls（调用方已持会话租约）
         recovery = recover_interrupted_session(session, persist=True, check_lease=False)
@@ -1776,6 +2217,8 @@ class Agent:
                 f"已自动补齐上次中断遗留的 {len(recovery.repaired_call_ids)} 条工具调用记录"
                 f"{unknown_note}。"
             )
+        # 权限切换后不重写 system_prompt，而是在末尾幂等追加一次完整权威通知
+        self._sync_permission_notice(session)
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
         session.append_message(
             cast(
@@ -1783,15 +2226,6 @@ class Agent:
                 {"role": "user", "content": build_user_content(question, attachments)},
             )
         )
-        if self._output_schema is not None:
-            system_prompt += (
-                "\n\n# Structured output\n"
-                "When you give the final answer (no tool calls), return only a JSON value "
-                "matching this JSON Schema:\n" + json.dumps(self._output_schema, ensure_ascii=False)
-            )
-
-        coordinating = self._close_swarm is not None
-        system_prompt += self._swarm_note
         tools = self._turn_tools(session)
         self._emit_context_snapshot(session, system_prompt, tools)
         notified_trim = False  # 上下文裁剪提示只打印一次
@@ -1825,11 +2259,6 @@ class Agent:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
                 self._inject_interjections(session)
-                if not coordinating and self._close_swarm is not None:
-                    coordinating = True
-                    system_prompt += self._swarm_note
-                    tools = self._turn_tools(session)
-                    self._emit_context_snapshot(session, system_prompt, tools)
                 # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
                 # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
                 delta_tokens = (
@@ -1926,6 +2355,15 @@ class Agent:
                                 last_prompt_tokens = None
                                 last_prompt_msg_count = 0
                                 auto_compact_count += 1
+                                # 压缩已重置冻结快照：立即重新采集并重拼系统提示词，补发快照
+                                system_prompt = await self._build_round_system_prompt(
+                                    session,
+                                    can_delegate=can_delegate,
+                                    expert_note=expert_note,
+                                    include_tail=True,
+                                )
+                                tools = self._turn_tools(session)
+                                self._emit_context_snapshot(session, system_prompt, tools)
                                 tokens_after = estimate_messages_tokens(
                                     [
                                         cast(
@@ -2048,16 +2486,23 @@ class Agent:
                     "shortened_tools": trimmed.shortened_tool_messages,
                     "dropped_messages": trimmed.dropped_messages,
                 }
-                turn, usage = await self._collect_turn(
-                    request_messages,
-                    tools,
-                    session_id=session.id,
-                    session=session,
-                    step=self._current_step,
-                    trimmed_info=trimmed_info,
-                    prefix_changed=bool(cache_note),
-                    prefix_changed_sections=changed_sections,
-                )
+                try:
+                    turn, usage = await self._collect_turn(
+                        request_messages,
+                        tools,
+                        session_id=session.id,
+                        session=session,
+                        step=self._current_step,
+                        trimmed_info=trimmed_info,
+                        prefix_changed=bool(cache_note),
+                        prefix_changed_sections=changed_sections,
+                    )
+                except _HardSteerInterrupt:
+                    # 未落盘任何 assistant/tool 消息：协议完整无撕裂，立即回到顶部注入 hard 信封重算
+                    self._on_notice("收到硬转向指令，已中止当前生成并在下一步重新推演。")
+                    self._emit_status(StatusPhase.THINKING, "")
+                    self._emit_activity(StatusActivity.THINKING, "")
+                    continue
 
                 if usage is not None:
                     call_timings = self._last_call_timings
@@ -2189,15 +2634,10 @@ class Agent:
                     calls = resolved_calls
                 tool_call_count += len(calls)
                 results = await self._run_tool_batch(calls, session, repeats)
-                if any(call.name in (SUBAGENT_TOOL_NAME, "swarm_start") for call in calls):
+                if any(call.name == BRANCH_SPAWN_TOOL for call in calls):
                     delegated_in_turn = True
                 nudge = ""
-                if (
-                    can_delegate
-                    and not coordinating
-                    and not delegated_in_turn
-                    and not parallel_nudge_sent
-                ):
+                if can_delegate and not delegated_in_turn and not parallel_nudge_sent:
                     for call, result in zip(calls, results, strict=True):
                         if call.name == "ssh_exec" and not result.startswith("错误"):
                             ssh_calls_in_turn += 1
@@ -2212,8 +2652,8 @@ class Agent:
                     if any(call.name == "todo_write" for call in calls) and pending_todos >= 3:
                         nudge = (
                             f"\n\n[并行提示] 清单当前有 {pending_todos} 项待办：独立只读取证或"
-                            "互不重叠的修改可同轮并发调用 `subagent`（选对应 `role`）；"
-                            "≥3 项且存在依赖/共享事实时可调用 `swarm_start`。"
+                            "互不重叠的修改可同轮并发调用 `branch_spawn(wait=false, ...)`"
+                            "（选对应 `role`）；依赖项传 `depends_on`，关键线索用 `signal_emit`。"
                         )
                         if len(calls) == 1:
                             nudge += "（请把 `todo_write` 与实际工具调用同批发出，勿单独占一轮。）"
@@ -2221,8 +2661,8 @@ class Agent:
                     elif len(ssh_hosts_in_turn) >= 2 or ssh_calls_in_turn >= 3:
                         nudge = (
                             "\n\n[并行提示] 本回合已多次执行远端 `ssh_exec`：若涉及多台主机或"
-                            '多条独立排查假设，请同轮并发派发 `subagent(role="sys-triage")` '
-                            "隔离采样并汇总结论。"
+                            '多条独立排查假设，请同轮并发派发 `branch_spawn(role="sys-triage", '
+                            'wait=false)` 隔离采样并通过 `signal_emit` 同步关键证据。'
                         )
                 todo_only_nudge = ""
                 if (
@@ -2493,34 +2933,72 @@ class Agent:
         return text.startswith("[系统权限变更]") or text.startswith("我已把本会话权限切换为 ")
 
     def _drain_new_interjections(self) -> None:
-        if self._take_interjections is None:
-            return
-        items = self._take_interjections()
-        if items:
-            self._buffered_interjections.extend(items)
+        if self._take_interjections is not None:
+            items = self._take_interjections()
+            if items:
+                self._buffered_interjections.extend(items)
+        if self._branch_id == "trunk" and self._branch_engine is not None:
+            trunk_envs = self._branch_engine.drain_trunk_inbox()
+            if trunk_envs:
+                self._buffered_interjections.extend(trunk_envs)
 
     def _has_pending_user_interjection(self) -> bool:
         self._drain_new_interjections()
-        return any(
-            not self._is_system_permission_interjection(text)
-            for text in self._buffered_interjections
-        )
+        for item in self._buffered_interjections:
+            if isinstance(item, InboxEnvelope):
+                if item.kind != "system_permission":
+                    return True
+            elif not self._is_system_permission_interjection(item):
+                return True
+        return False
 
     def _inject_interjections(self, session: Session) -> None:
-        """把回合中用户新输入的消息作为 user 消息插到下一次模型请求之前。
+        """把回合中用户新输入的消息或 InboxEnvelope 插到下一次模型请求之前。
 
         只能插在“工具结果之后、下一次请求之前”：tool_calls 与 tool 结果必须成对相邻。
         """
         self._drain_new_interjections()
+        if self._hard_steer_event is not None:
+            # 原子清空硬转向标志：待消费项已全部进入 _buffered_interjections
+            self._hard_steer_event.clear()
         if not self._buffered_interjections:
             return
         pending = self._buffered_interjections
         self._buffered_interjections = []
-        for text in pending:
+        for item in pending:
+            if isinstance(item, InboxEnvelope):
+                env = item
+                is_sys_perm = env.kind == "system_permission"
+                session.append_message({"role": "user", "content": env.format_for_prompt()})
+                if is_sys_perm and session.permission_prompt_snapshot is not None:
+                    session.record_permission_notified(session.permission)
+                if not is_sys_perm and self._active_turn is not None:
+                    self._active_turn.interjections += 1
+                session.record_telemetry(
+                    "turn/interjection",
+                    {
+                        "step": self._current_step,
+                        "chars": len(env.text),
+                        "source": env.kind,
+                        "urgency": env.urgency,
+                        "sender": env.sender,
+                        "signal_id": env.signal_id,
+                    },
+                )
+                if self._on_envelope_injected is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_envelope_injected(env, self._current_step)
+                self._on_notice(f"已把 {env.kind} 交给模型：{preview(env.text, 60)}")
+                continue
+
+            text = item
             is_sys_perm = self._is_system_permission_interjection(text)
             source = "system_permission" if is_sys_perm else "user"
             prefix = "[系统通知]" if is_sys_perm else "[用户在你工作时补充]"
             session.append_message({"role": "user", "content": f"{prefix} {text}"})
+            if is_sys_perm and session.permission_prompt_snapshot is not None:
+                # 回合中已通过插话通报当前权限，避免下一回合重复追加
+                session.record_permission_notified(session.permission)
             if not is_sys_perm and self._active_turn is not None:
                 self._active_turn.interjections += 1
             session.record_telemetry(
@@ -2530,14 +3008,15 @@ class Agent:
             self._on_notice(f"已把插话交给模型：{preview(text, 60)}")
 
     def _parallel_safe(self, call: ToolCall) -> bool:
-        """只读工具、纯只读 shell 命令与一次性子代理可以和相邻同类调用并发执行。"""
+        """只读工具、纯只读 shell 命令与统一分支协作工具可以和相邻同类调用并发执行。"""
         if call.name == SLEEP_TOOL_NAME:
             return False
         if call.name in (
-            SUBAGENT_TOOL_NAME,
-            AGENT_LIST_TOOL,
-            AGENT_STATUS_TOOL,
-            AGENT_LOGS_TOOL,
+            BRANCH_SPAWN_TOOL,
+            BRANCH_LIST_TOOL,
+            BRANCH_LOGS_TOOL,
+            FACTS_READ_TOOL,
+            SIGNAL_EMIT_TOOL,
             "worktree_list",
             "worktree_status",
             "worktree_diff",
@@ -2576,7 +3055,7 @@ class Agent:
         """同批并发多个非 worktree 子代理且 write_scopes 重叠时给出可见提示。"""
         shared: list[tuple[str, list[str]]] = []
         for call in calls:
-            if call.name != SUBAGENT_TOOL_NAME:
+            if call.name != BRANCH_SPAWN_TOOL:
                 continue
             try:
                 payload = json.loads(call.arguments or "{}")
@@ -2700,6 +3179,9 @@ class Agent:
                         _CURRENT_SETTLEMENT.reset(tok_settle)
                 if counts[index] >= REPEAT_WARN_AT:
                     result += RepeatGuard.warning(call, counts[index])
+                if self._on_step_action is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_step_action(self._current_step, call.name, call.arguments, result)
                 settlement.mark_finished(index, result)
             self._on_tool_result(call, result)  # 展示结果
             notified_results.add(index)
@@ -2820,10 +3302,78 @@ class Agent:
             "stream_gen_ms": None,
         }
         call_meta: dict[str, Any] = {}
+        hard_steer_event = self._hard_steer_event
         try:
-            turn, usage = await self._collect_turn_inner(
-                messages, tools, timings=timings, meta=call_meta
-            )
+            if hard_steer_event is None:
+                turn, usage = await self._collect_turn_inner(
+                    messages, tools, timings=timings, meta=call_meta
+                )
+            elif hard_steer_event.is_set():
+                raise _HardSteerInterrupt()
+            else:
+                llm_task = asyncio.create_task(
+                    self._collect_turn_inner(messages, tools, timings=timings, meta=call_meta)
+                )
+                steer_task = asyncio.create_task(hard_steer_event.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {llm_task, steer_task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if steer_task in done and hard_steer_event.is_set():
+                        if not llm_task.done():
+                            llm_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await llm_task
+                        else:
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                llm_task.result()
+                        raise _HardSteerInterrupt()
+                    if not steer_task.done():
+                        steer_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await steer_task
+                    turn, usage = llm_task.result()
+                except asyncio.CancelledError:
+                    for pending_task in (llm_task, steer_task):
+                        if not pending_task.done():
+                            pending_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await pending_task
+                    raise
+        except _HardSteerInterrupt:
+            done_mono = time.monotonic()
+            self._last_llm_done_mono[gap_key] = done_mono
+            elapsed_ms = ms_since(started, done_mono)
+            if session is not None:
+                session.record_telemetry(
+                    "llm/call",
+                    {
+                        "step": step,
+                        "purpose": "subagent" if session.depth > 0 else "main",
+                        "model": model,
+                        "protocol": protocol,
+                        "provider": provider,
+                        "reasoning_effort": self._reasoning_effort,
+                        "status": "cancelled",
+                        "http_status": None,
+                        "error_kind": "hard_steer",
+                        "duration_ms": elapsed_ms,
+                        "gap_ms": gap_ms,
+                        "ttft_ms": timings["ttft_ms"],
+                        "reasoning_ms": timings["reasoning_ms"] or 0,
+                        "generation_ms": timings["generation_ms"] or 0,
+                        "retry_count": 0,
+                        "retry_backoff_ms": 0,
+                        "param_fallback_count": 0,
+                        "retry_reasons": [],
+                        "finish_reason": None,
+                        "estimated_prompt_tokens": up_tokens,
+                        "message_count": len(messages),
+                        "tool_schema_count": len(tools),
+                        "error": "hard_steer",
+                    },
+                )
+            raise
         except asyncio.CancelledError:
             done_mono = time.monotonic()
             self._last_llm_done_mono[gap_key] = done_mono
@@ -3341,26 +3891,8 @@ class Agent:
         self._emit_tool_activity(call)
         permission = session.permission
         mode = permission.sandbox
-        if call.name == "swarm_start":
-            if (
-                session.depth
-                or not self._subagents.can_delegate(session.depth)
-                or self._close_swarm
-            ):
-                return "错误：当前回合不能启动蜂群"
-            try:
-                args = StartSwarmArgs.model_validate_json(call.arguments or "{}")
-            except ValidationError as exc:
-                return f"错误：swarm_start 参数不合法：{exc}"
-            limit = min(args.max_workers, self._subagents.max_active)
-            self._open_swarm(session, limit, token_budget=args.token_budget)
-            return f"已启用任务板，最多 {limit} 名成员。请创建任务并派遣成员。"
-        if call.name == SUBAGENT_TOOL_NAME:
-            if self._close_swarm:
-                return "错误：蜂群运行中，请通过任务板派遣成员"
-            return await self._run_subagent(call, session, meta=meta)
-        if call.name in AGENT_CONTROL_TOOLS:
-            return await self._run_agent_control_tool(call, session)
+        if call.name in BRANCH_TOOL_NAMES:
+            return await self._run_branch_tool(call, session, meta=meta)
         if call.name in (
             "worktree_list",
             "worktree_status",
@@ -3575,522 +4107,234 @@ class Agent:
         session.set_todos(args.todos)
         return render_todos(args.todos)
 
-    async def _run_subagent(
+    async def _run_branch_tool(
         self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None
     ) -> str:
-        """执行一次一次性子代理调用：独立子会话，只把最终回答回传给父级。"""
-        if not self._subagents.can_delegate(session.depth):
-            if meta is not None:
-                meta.status = ToolStatus.FAILED
-                meta.reason_code = ReasonCode.SUBAGENT_DEPTH
-            return (
-                f"错误：SUBAGENT_DEPTH_EXCEEDED：当前深度 {session.depth} 已达上限 "
-                f"{self._subagents.max_depth}，不能继续派生；请自己完成任务。"
-            )
+        """执行 9 个统一正交分支协作工具（设计 0017 §5.1 & §4.5）。"""
+        engine = self._ensure_branch_engine(session)
+        raw = call.arguments or "{}"
+        mode = session.permission.sandbox
+        caller = self._branch_id
         try:
-            args = SubagentArgs.model_validate_json(call.arguments or "{}")
+            if call.name == BRANCH_SPAWN_TOOL:
+                if self._branch_role_kind in ("explorer", "verifier"):
+                    return "错误：当前分支角色无权调用 branch_spawn"
+                args = BranchSpawnArgs.model_validate_json(raw)
+                spec_expert: ExpertSpec | None = None
+                if args.role:
+                    spec_expert = self._features.experts.get(args.role)
+                    if spec_expert is None:
+                        known = "、".join(self._features.experts) or "（未配置专家）"
+                        return f"错误：BRANCH_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
+                requested_model = args.model or (spec_expert.model if spec_expert else None)
+                current_model = session.model or self._model
+                if (
+                    requested_model
+                    and requested_model != current_model
+                    and self._model_pool is None
+                ):
+                    if meta is not None:
+                        meta.status = ToolStatus.FAILED
+                        meta.reason_code = ReasonCode.SUBAGENT_MODEL_UNAVAILABLE
+                    return (
+                        f"错误：BRANCH_MODEL_UNAVAILABLE：当前未配置模型工厂，"
+                        f"无法切换到 {requested_model}。"
+                    )
+                isolation: str = args.isolation or (
+                    spec_expert.isolation if spec_expert is not None else "none"
+                )
+                if args.worktree_id:
+                    isolation = "worktree"
+                if mode is SandboxMode.READ_ONLY and isolation == "worktree":
+                    if meta is not None:
+                        meta.status = ToolStatus.DENIED
+                        meta.reason_code = ReasonCode.SUBAGENT_FAILED
+                    return (
+                        "错误：只读模式禁止 isolation=worktree 或绑定写 worktree；"
+                        "请改用 isolation=\"none\" 进行只读排查。"
+                    )
+                if isolation == "worktree" and self._registry.remote is not None:
+                    if meta is not None:
+                        meta.status = ToolStatus.FAILED
+                        meta.reason_code = ReasonCode.SUBAGENT_FAILED
+                    return (
+                        "错误：WORKTREE_UNSUPPORTED_REMOTE：远程工作区不支持 worktree 隔离。"
+                        " 建议：改用 isolation=\"none\" 串行修改。"
+                    )
+                worktree_id = args.worktree_id
+                created_worktree_id: str | None = None
+                if isolation == "worktree":
+                    try:
+                        if worktree_id:
+                            wt_rec = await asyncio.to_thread(
+                                self._worktree_store.reopen, worktree_id
+                            )
+                        else:
+                            wt_label = f"wt-{args.name}" if args.name else "wt-branch"
+                            wt_rec = await asyncio.to_thread(
+                                self._worktree_store.create,
+                                wt_label,
+                                session_id=session.id,
+                                write_scopes=(
+                                    list(args.write_scopes) if args.write_scopes else None
+                                ),
+                                remote=self._registry.remote,
+                            )
+                            created_worktree_id = wt_rec.id
+                        worktree_id = wt_rec.id
+                    except (WorktreeError, OSError) as exc:
+                        if isinstance(exc, WorktreeError):
+                            return exc.to_tool_message()
+                        return f"错误：BRANCH_WORKTREE_FAILED：{exc}；可改用 isolation=none。"
+                spec_obj = engine.spec_from_args(
+                    args.model_copy(
+                        update={
+                            "isolation": "worktree" if isolation == "worktree" else "none",
+                            "worktree_id": worktree_id,
+                        }
+                    ),
+                    parent_branch_id=caller,
+                    depth=session.depth + 1,
+                )
+                if self._active_turn is not None:
+                    self._active_turn.subagents_spawned += 1
+                try:
+                    result = await engine.spawn(spec_obj)
+                except BaseException:
+                    if created_worktree_id is not None:
+                        with contextlib.suppress(WorktreeError, OSError):
+                            await asyncio.to_thread(
+                                self._worktree_store.rm, created_worktree_id, force=True
+                            )
+                    raise
+                if isinstance(result, dict):
+                    return json.dumps(result, ensure_ascii=False, indent=2)
+                return truncate_output(result)
+
+            if call.name == BRANCH_LIST_TOOL:
+                args = BranchListArgs.model_validate_json(raw)
+                rows = engine.list(state=args.state, caller_branch_id=caller)
+                payload = {
+                    "active": engine.active_count,
+                    "max_active": engine.max_active_branches,
+                    "branches": rows,
+                }
+                return json.dumps(payload, ensure_ascii=False, indent=2)
+
+            if call.name == BRANCH_LOGS_TOOL:
+                args = BranchLogsArgs.model_validate_json(raw)
+                return json.dumps(
+                    engine.logs(
+                        args.branch_id,
+                        since=args.since,
+                        tail=args.tail,
+                        caller_branch_id=caller,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+            if call.name == BRANCH_SEND_TOOL:
+                args = BranchSendArgs.model_validate_json(raw)
+                return json.dumps(
+                    engine.send(
+                        args.branch_id,
+                        args.text,
+                        sender=caller,
+                        urgency=args.urgency,
+                        wake=args.wake,
+                        caller_branch_id=caller,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+            if call.name == BRANCH_WAIT_TOOL:
+                args = BranchWaitArgs.model_validate_json(raw)
+                res = await engine.wait(
+                    args.branch_ids,
+                    until=args.until,
+                    timeout_seconds=float(args.timeout_seconds),
+                    caller_branch_id=caller,
+                )
+                return json.dumps(res, ensure_ascii=False, indent=2)
+
+            if call.name == BRANCH_STOP_TOOL:
+                args = BranchStopArgs.model_validate_json(raw)
+                res = await engine.stop(
+                    args.branch_id,
+                    reason=args.reason,
+                    close=args.close,
+                    caller_branch_id=caller,
+                )
+                return json.dumps(res, ensure_ascii=False, indent=2)
+
+            if call.name == SIGNAL_EMIT_TOOL:
+                if self._branch_role_kind == "verifier":
+                    v_args = VerifierSignalEmitArgs.model_validate_json(raw)
+                    res = engine.emit_signal(
+                        caller,
+                        kind=v_args.kind,
+                        summary=v_args.summary,
+                        source=v_args.source,
+                        fact_key=v_args.fact_key,
+                        confidence=v_args.confidence,
+                        route=v_args.route,
+                        fork_context=v_args.fork_context,
+                        target_hint=v_args.target_hint,
+                    )
+                else:
+                    s_args = SignalEmitArgs.model_validate_json(raw)
+                    res = engine.emit_signal(
+                        caller,
+                        kind=s_args.kind,
+                        summary=s_args.summary,
+                        source=s_args.source,
+                        fact_key=s_args.fact_key,
+                        confidence=s_args.confidence,
+                        route=s_args.route,
+                        fork_context=s_args.fork_context,
+                        target_hint=s_args.target_hint,
+                    )
+                return json.dumps(res, ensure_ascii=False, indent=2)
+
+            if call.name == FACTS_READ_TOOL:
+                args = FactsReadArgs.model_validate_json(raw)
+                return json.dumps(
+                    engine.read_facts(facts_only=args.facts_only, since_signal=args.since_signal),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+
+            if call.name == BRANCH_REVIEW_TOOL:
+                if self._branch_role_kind != "verifier":
+                    return "错误：仅 verifier 分支可以调用 branch_review"
+                args = BranchReviewArgs.model_validate_json(raw)
+                return json.dumps(
+                    engine.submit_review(
+                        args.branch_id,
+                        approve=args.approve,
+                        feedback=args.feedback,
+                        reviewer=caller,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
         except ValidationError as exc:
             if meta is not None:
                 meta.status = ToolStatus.FAILED
                 meta.reason_code = ReasonCode.INVALID_ARGS
-            return f"错误：subagent 的参数不合法：{exc}"
-
-        spec: ExpertSpec | None = None
-        if args.role:
-            spec = self._features.experts.get(args.role)
-            if spec is None:
-                known = "、".join(self._features.experts) or "（未配置专家）"
-                return f"错误：SUBAGENT_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
-        isolation = args.isolation or (spec.isolation if spec is not None else "none")
-        if args.worktree_id:
-            isolation = "worktree"
-
-        if isolation == "worktree" and self._registry.remote is not None:
+            return f"错误：{call.name} 的参数不合法：{exc}"
+        except BranchControlError as exc:
             if meta is not None:
                 meta.status = ToolStatus.FAILED
-                meta.reason_code = ReasonCode.SUBAGENT_FAILED
-            return (
-                "错误：WORKTREE_UNSUPPORTED_REMOTE：远程工作区不支持 worktree 隔离。"
-                ' 建议：改用 isolation="none" 串行修改。'
-            )
-
-        inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
-            session, spec, model=args.model, effort=args.reasoning_effort
-        )
-        child_llm = self._llm
-        if self._model_pool is not None:
-            if child_model is not None or child_effort != self._reasoning_effort:
-                try:
-                    child_llm = self._model_pool.client_for(
-                        child_model, reasoning_effort=child_effort
-                    )
-                except Exception as exc:
-                    return (
-                        f"错误：SUBAGENT_MODEL_UNAVAILABLE：无法为模型 {child_model} "
-                        f"创建客户端（{type(exc).__name__}）：{exc}"
-                    )
-        elif child_model is not None and child_model != self._model:
-            return (
-                f"错误：SUBAGENT_MODEL_UNAVAILABLE：当前运行没有配置模型工厂，"
-                f"不能为子代理使用模型 {child_model}；请省略 model 继承父级模型。"
-            )
-
-        if not self._subagents.try_acquire():
-            return self._subagents.limit_error()
-        slot_transferred = False
-        try:
-            label = self._subagents.next_label()
-            if spec is not None:
-                label = f"{spec.name}-{label.rsplit('-', 1)[-1]}"
-            if effort_notice:
-                self._on_notice(f"[{label}] {effort_notice}")
-            allowed_mcp = self._allowed_mcp_servers(spec, args.mcp_servers)
-            child_notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=spec)
-            if spec is not None:
-                child_notes.append(self._expert_prompt(spec, session=session))
-            if args.write_scopes:
-                scope_lines = "\n".join(f"- `{scope}`" for scope in args.write_scopes)
-                child_notes.append(
-                    "\n\n# Write Scope\n"
-                    "Stay strictly within these assigned file/directory paths when editing or "
-                    "creating files (read-only inspection outside them is fine):\n" + scope_lines
+                meta.reason_code = (
+                    ReasonCode.SUBAGENT_DEPTH
+                    if exc.code == BRANCH_DEPTH_EXCEEDED
+                    else ReasonCode.SUBAGENT_FAILED
                 )
-            child_registry = self._filter_child_registry(
-                self._registry, spec=spec, allowed_mcp=allowed_mcp
-            )
-            worktree_rec: WorktreeRecord | None = None
-            if isolation == "worktree":
-                from xsgent.agent.git_state import subpath_in_worktree
-
-                try:
-                    if args.worktree_id:
-                        worktree_rec = await asyncio.to_thread(
-                            self._worktree_store.reopen, args.worktree_id
-                        )
-                    else:
-                        wt_label = f"wt-{args.task_id}" if args.task_id else f"wt-{label}"
-                        worktree_rec = await asyncio.to_thread(
-                            self._worktree_store.create,
-                            wt_label,
-                            session_id=session.id,
-                            task_id=args.task_id,
-                            write_scopes=list(args.write_scopes) if args.write_scopes else None,
-                            remote=self._registry.remote,
-                        )
-                except (WorktreeError, OSError) as exc:
-                    if isinstance(exc, WorktreeError):
-                        return exc.to_tool_message()
-                    return f"错误：SUBAGENT_WORKTREE_FAILED：{exc}；可改用 isolation=none。"
-                child_registry = child_registry.fork(
-                    root=subpath_in_worktree(worktree_rec.to_worktree(), self._registry.root)
-                )
-            model_parts: list[str] = []
-            if child_model:
-                model_parts.append(f"模型：{child_model}")
-            if child_effort:
-                model_parts.append(f"思考：{child_effort}")
-            model_note = f"（{' · '.join(model_parts)}）" if model_parts else ""
-            self._on_notice(f"子代理 {label} 开始：{args.description}{model_note}")
-
-            try:
-                child = create_child_session(session, label=label)
-            except Exception as exc:
-                return (
-                    f"错误：SUBAGENT_SESSION_ERROR：无法创建子会话（{type(exc).__name__}）：{exc}"
-                )
-            if worktree_rec is not None:
-                with contextlib.suppress(WorktreeError):
-                    await asyncio.to_thread(
-                        self._worktree_store.bind_owner,
-                        worktree_rec.id,
-                        child_id=child.id,
-                        task_id=args.task_id,
-                        label=label,
-                    )
-            # 显式参数、专家、全局子代理默认或父会话覆盖会写进子会话日志
-            if inherited_model is not None:
-                child.set_model(inherited_model)
-            if spec is not None and spec.tools == "inspect":
-                child.set_permission_state(
-                    PermissionState(
-                        sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
-                    )
-                )
-            if args.reasoning_effort is not None or child_effort != self._reasoning_effort:
-                child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
-            session.subagent_sessions[child.id] = child  # TUI 点开子代理时实时看内部调用
-            started_extra: dict[str, Any] = {
-                "parent_call_id": call.id,
-                "kind": "subagent",
-                "isolation": isolation,
-                "depth": child.depth,
-                "reasoning_effort": child_effort,
-                "write_scopes": list(args.write_scopes or ()),
-                "allowed_mcp": sorted(allowed_mcp) if allowed_mcp is not None else None,
-                "keep_alive": args.keep_alive,
-            }
-            if worktree_rec is not None:
-                started_extra["worktree_id"] = worktree_rec.id
-                started_extra["worktree"] = {"id": worktree_rec.id, "branch": worktree_rec.branch}
-            if args.task_id:
-                started_extra["task_id"] = args.task_id
-            if spec is not None:
-                started_extra["role"] = spec.name
-                started_extra["injected_skills"] = list(spec.skills)
-            session.record_subagent_started(
-                child_id=child.id,
-                label=label,
-                description=args.description,
-                model=child_model,
-                extra=started_extra,
-            )
-            if self._active_turn is not None:
-                self._active_turn.subagents_spawned += 1
-            progress = session.subagents[child.id]
-            progress["started_mono"] = time.monotonic()
-            if child_effort is not None:
-                progress["reasoning_effort"] = child_effort
-            if args.write_scopes:
-                progress["write_scopes"] = list(args.write_scopes)
-            if worktree_rec is not None:
-                progress["worktree_id"] = worktree_rec.id
-
-            child_max_turns = (
-                min(self._max_turns, self._subagent_max_turns)
-                if self._subagent_max_turns is not None
-                else self._max_turns
-            )
-            requested_timeout = (
-                args.timeout_seconds
-                if args.timeout_seconds is not None
-                else (spec.timeout_seconds if spec is not None else None)
-            )
-            effective_timeout = (
-                min(float(requested_timeout), self._subagents.timeout_seconds)
-                if requested_timeout is not None
-                else self._subagents.timeout_seconds
-            )
-
-            snapshot_dir = (
-                session.path.with_suffix("") / "agents" if session.path is not None else None
-            )
-            snapshot = AgentSnapshot(
-                agent_id=label,
-                child_id=child.id,
-                parent_session_id=session.id,
-                role=spec.name if spec is not None else None,
-                description=args.description,
-                model=child_model,
-                reasoning_effort=child_effort,
-                state="starting",
-                phase="starting",
-                keep_alive=args.keep_alive,
-                worktree_id=worktree_rec.id if worktree_rec is not None else None,
-                worktree_state=worktree_rec.state if worktree_rec is not None else None,
-                task_id=args.task_id,
-                child_session_path=str(child.path) if child.path is not None else None,
-            )
-
-            handle_ref: list[Any] = []
-            last_answer_ref: list[str] = [""]
-            last_error_ref: list[str | None] = [None]
-            last_status_ref: list[str] = ["failed"]
-            last_wt_note_ref: list[str] = [""]
-
-            def child_status(phase: StatusPhase, detail: str) -> None:
-                progress.update(phase=phase, detail=detail)
-                if handle_ref:
-                    h = handle_ref[0]
-                    h.snapshot.phase = phase.value if hasattr(phase, "value") else str(phase)
-                    h.snapshot.detail = detail
-                    if phase is StatusPhase.AWAITING_APPROVAL:
-                        h.snapshot.state = "awaiting_approval"
-                    elif h.snapshot.state == "awaiting_approval":
-                        h.snapshot.state = "running"
-                if phase is StatusPhase.AWAITING_APPROVAL:
-                    self._emit_status(StatusPhase.AWAITING_APPROVAL, detail)
-                else:
-                    self._emit_status(StatusPhase.TOOL_RUNNING, SUBAGENT_TOOL_NAME)
-
-            def child_text(chunk: str) -> None:
-                base = len(child.messages)
-                current = progress.get("stream")
-                text = current[1] if isinstance(current, tuple) and current[0] == base else ""
-                progress["stream"] = (base, text + chunk)
-
-            child_agent = self._make_child_agent(
-                child,
-                label=label,
-                llm=child_llm,
-                model=child_model,
-                effort=child_effort,
-                registry=child_registry,
-                notes=child_notes,
-                mcp_notes=child_mcp_notes,
-                max_turns=child_max_turns,
-                on_status=child_status,
-                on_text=child_text,
-            )
-
-            def collect_partial_progress() -> tuple[str, int]:
-                last_assistant = ""
-                tool_steps = 0
-                for msg in child.messages:
-                    if msg.get("role") == "assistant":
-                        tcs = msg.get("tool_calls")
-                        if isinstance(tcs, list):
-                            tool_steps += len(tcs)
-                        c = msg.get("content")
-                        if isinstance(c, str) and c.strip():
-                            last_assistant = c.strip()
-                if not last_assistant:
-                    streamed = progress.get("stream")
-                    if (
-                        isinstance(streamed, tuple)
-                        and len(streamed) == 2
-                        and isinstance(streamed[1], str)
-                    ):
-                        last_assistant = streamed[1].strip()
-                return last_assistant, tool_steps
-
-            async def run_one_turn(
-                prompt_text: str,
-            ) -> tuple[Any, str, str | None, dict[str, int]]:
-                sub_started_mono = time.monotonic()
-                answer = ""
-                t_status = "failed"
-                t_error: str | None = None
-                wt_note = ""
-                wt_summary: dict[str, Any] | None = None
-                if worktree_rec is not None and handle_ref and handle_ref[0].snapshot.turns > 1:
-                    with contextlib.suppress(WorktreeError):
-                        await asyncio.to_thread(self._worktree_store.reopen, worktree_rec.id)
-                try:
-                    async with asyncio.timeout(effective_timeout):
-                        answer = await child_agent.run(child, prompt_text, trigger="subagent")
-                    t_status = "completed"
-                except TimeoutError:
-                    t_status = "timeout"
-                    t_error = f"超过 {effective_timeout:g} 秒被取消"
-                except asyncio.CancelledError:
-                    t_status = "cancelled"
-                    t_error = "调用被取消"
-                    raise
-                except Exception as exc:
-                    t_status = "failed"
-                    t_error = f"{type(exc).__name__}：{exc}"
-                finally:
-                    if worktree_rec is not None:
-                        wt_note, wt_summary = await self._close_worktree(
-                            worktree_rec, label, args.description
-                        )
-                        with contextlib.suppress(WorktreeError):
-                            cur = self._worktree_store.resolve(worktree_rec.id)
-                            if handle_ref:
-                                handle_ref[0].snapshot.worktree_state = cur.state
-                            progress["worktree_state"] = cur.state
-                    last_wt_note_ref[0] = wt_note
-                    last_answer_ref[0] = answer
-                    last_error_ref[0] = t_error
-                    last_status_ref[0] = t_status
-                    summary_text = answer.strip()[:MAX_SUBAGENT_SUMMARY_CHARS] or None
-                    wall_ms = ms_since(sub_started_mono)
-                    child_summary = child_agent._last_turn_summary
-                    done_extra: dict[str, Any] = {
-                        "parent_call_id": call.id,
-                        "kind": "subagent",
-                        "isolation": isolation,
-                        "reasoning_effort": child_effort,
-                        "wall_ms": wall_ms,
-                    }
-                    if spec is not None:
-                        done_extra["role"] = spec.name
-                    if isinstance(child_summary, dict):
-                        t_info = child_summary.get("timing_ms")
-                        if isinstance(t_info, dict):
-                            done_extra["active_ms"] = t_info.get("active", wall_ms)
-                            done_extra["approval_wait_ms"] = t_info.get("approval_wait", 0)
-                            done_extra["llm_ms"] = t_info.get("llm_total", 0)
-                            done_extra["tool_wall_ms"] = t_info.get("tool_wall", 0)
-                        c_info = child_summary.get("counts")
-                        if isinstance(c_info, dict):
-                            done_extra["counts"] = c_info
-                        if child_summary.get("error_code"):
-                            done_extra["failure_code"] = child_summary["error_code"]
-                    if t_status == "timeout":
-                        done_extra["failure_code"] = ReasonCode.SUBAGENT_TIMEOUT.value
-                        partial_text, partial_steps = collect_partial_progress()
-                        has_wt_changes = bool(
-                            wt_summary and int(wt_summary.get("changed_files", 0) or 0) > 0
-                        )
-                        done_extra["partial_result_preserved"] = bool(
-                            partial_text or partial_steps or has_wt_changes
-                        )
-                        if not summary_text and partial_text:
-                            summary_text = partial_text[:MAX_SUBAGENT_SUMMARY_CHARS]
-                    elif t_status == "failed" and "failure_code" not in done_extra:
-                        done_extra["failure_code"] = ReasonCode.SUBAGENT_FAILED.value
-                    if worktree_rec is not None:
-                        done_extra["worktree_id"] = worktree_rec.id
-                        done_extra["worktree"] = wt_summary or {
-                            "id": worktree_rec.id,
-                            "branch": worktree_rec.branch,
-                            "state": worktree_rec.state,
-                            "changed_files": len(worktree_rec.changed_files),
-                            "out_of_scope_files": list(worktree_rec.out_of_scope_files),
-                            "merged": worktree_rec.state == "merged",
-                            "conflict": worktree_rec.state == "conflict",
-                            "empty_discarded": worktree_rec.state == "discarded",
-                        }
-                    if args.task_id:
-                        done_extra["task_id"] = args.task_id
-                    with contextlib.suppress(Exception):
-                        session.record_subagent_result(
-                            child_id=child.id,
-                            label=label,
-                            description=args.description,
-                            status=t_status,
-                            usage=child.usage,
-                            summary=summary_text,
-                            error=t_error,
-                            model=child_model,
-                            extra=done_extra,
-                        )
-                usage_dict = {
-                    "prompt_tokens": child.usage.prompt_tokens,
-                    "completion_tokens": child.usage.completion_tokens,
-                    "total_tokens": child.usage.total_tokens,
-                }
-                return t_status, answer, t_error, usage_dict
-
-            handle = self._subagent_runtime.register(
-                snapshot,
-                run_one_turn,
-                on_close=child_agent.aclose,
-                acquire_slot=self._subagents.try_acquire,
-                release_slot=self._subagents.release,
-                slot_held=True,
-                snapshot_dir=snapshot_dir,
-            )
-            slot_transferred = True
-        finally:
-            if not slot_transferred:
-                self._subagents.release()
-        handle_ref.append(handle)
-        task = self._subagent_runtime.start_turn(handle, args.instructions(args.prompt))
-
-        if not args.wait:
-            return json.dumps(
-                {
-                    "agent_id": label,
-                    "child_id": child.id,
-                    "worktree_id": worktree_rec.id if worktree_rec is not None else None,
-                    "state": "running",
-                    "keep_alive": args.keep_alive,
-                    "next_action": (
-                        f'可用 agent_wait(agent_ids=["{label}"]) 等待完成，'
-                        f'或用 agent_logs(agent_id="{label}") 查看增量进展'
-                    ),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-
-        try:
-            await task
-        except asyncio.CancelledError:
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-            raise
-        status = last_status_ref[0]
-        answer = last_answer_ref[0]
-        error = last_error_ref[0]
-        worktree_note = last_wt_note_ref[0]
-        idle_note = (
-            f"\n\n[agent] 句柄 {label} 已进入 idle 驻留（keep_alive=true），"
-            f'可用 agent_send(agent_id="{label}", text=...) 继续追问。'
-            if args.keep_alive and status == "completed"
-            else ""
-        )
-        if status == "completed":
-            self._on_notice(f"子代理 {label} 完成：{args.description}")
-            return truncate_output(answer) + worktree_note + idle_note
-        if status == "timeout":
-            if meta is not None:
-                meta.status = ToolStatus.TIMEOUT
-                meta.reason_code = ReasonCode.SUBAGENT_TIMEOUT
-            self._on_notice(f"子代理 {label} 超时：{args.description}")
-            partial_note = ""
-            last_assistant, tool_steps = collect_partial_progress()
-            if last_assistant or tool_steps:
-                excerpt = (
-                    last_assistant[-1200:] if len(last_assistant) > 1200 else last_assistant
-                )
-                partial_note = (
-                    f"\n[阶段性成果] 超时前已执行 {tool_steps} 次工具调用。"
-                    + (f"\n最后输出摘要：\n{excerpt}" if excerpt else "")
-                )
-            return (
-                f"错误：SUBAGENT_TIMEOUT：子代理 {label}（{args.description}）{error}，"
-                "本次调用未完整结束。可以把任务拆小或参考下方阶段性成果继续。"
-                + partial_note
-            ) + worktree_note
-        if meta is not None:
-            meta.status = ToolStatus.FAILED
-            meta.reason_code = ReasonCode.SUBAGENT_FAILED
-        self._on_notice(f"子代理 {label} 失败：{args.description}")
-        return (
-            f"错误：SUBAGENT_FAILED：子代理 {label}（{args.description}）执行失败："
-            f"{error or '未知错误'}；本次调用没有结果。"
-        ) + worktree_note
-
-    async def _run_agent_control_tool(self, call: ToolCall, session: Session) -> str:
-        """执行 agent_list / status / logs / send / wait / stop 正交小工具。"""
-        del session
-        raw = call.arguments or "{}"
-        try:
-            if call.name == AGENT_LIST_TOOL:
-                args = AgentListArgs.model_validate_json(raw)
-                rows = self._subagent_runtime.list(state=args.state)
-                if not rows:
-                    return "当前会话没有子代理句柄。"
-                return json.dumps(rows, ensure_ascii=False, indent=2)
-            if call.name == AGENT_STATUS_TOOL:
-                args = AgentIdArgs.model_validate_json(raw)
-                return json.dumps(
-                    self._subagent_runtime.status(args.agent_id), ensure_ascii=False, indent=2
-                )
-            if call.name == AGENT_LOGS_TOOL:
-                args = AgentLogsArgs.model_validate_json(raw)
-                return json.dumps(
-                    self._subagent_runtime.logs(args.agent_id, since=args.since, tail=args.tail),
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            if call.name == AGENT_SEND_TOOL:
-                args = AgentSendArgs.model_validate_json(raw)
-                return json.dumps(
-                    self._subagent_runtime.send(args.agent_id, args.text, wake=args.wake),
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            if call.name == AGENT_WAIT_TOOL:
-                args = AgentWaitArgs.model_validate_json(raw)
-                res = await self._subagent_runtime.wait(
-                    args.agent_ids, until=args.until, timeout_seconds=float(args.timeout_seconds)
-                )
-                return json.dumps(res, ensure_ascii=False, indent=2)
-            if call.name == AGENT_STOP_TOOL:
-                args = AgentStopArgs.model_validate_json(raw)
-                res = await self._subagent_runtime.stop(args.agent_id, close=args.close)
-                return json.dumps(res, ensure_ascii=False, indent=2)
-        except ValidationError as exc:
-            return f"错误：{call.name} 的参数不合法：{exc}"
-        except AgentControlError as exc:
             return exc.to_tool_message()
-        return f"错误：未知子代理控制工具 {call.name}"
+        return f"错误：未知分支工具 {call.name}"
 
     async def _run_worktree_tool(self, call: ToolCall, session: Session) -> str:
         """执行 worktree_list / status / diff / apply / rm 正交小工具。"""
@@ -4234,53 +4478,90 @@ class Agent:
             return
 
         async def _dispatch(op: str, args: dict[str, Any]) -> dict[str, Any]:
-            if op == "agent.list":
+            engine = self._ensure_branch_engine(session)
+            # 统一处理一等 branch.* 与兼容别名 agent.*
+            if op in ("branch.list", "agent.list"):
                 return {
                     "ok": True,
-                    "data": self._subagent_runtime.list(state=args.get("state")),
+                    "data": engine.list(state=args.get("state")),
                     "error": None,
                     "next_action": None,
                 }
-            if op == "agent.status":
+            if op in ("branch.status", "agent.status"):
+                ref = str(args.get("branch_id") or args.get("agent_id") or "")
                 return {
                     "ok": True,
-                    "data": self._subagent_runtime.status(str(args["agent_id"])),
+                    "data": engine.status(ref),
                     "error": None,
                     "next_action": None,
                 }
-            if op == "agent.logs":
+            if op in ("branch.logs", "agent.logs"):
+                ref = str(args.get("branch_id") or args.get("agent_id") or "")
                 return {
                     "ok": True,
-                    "data": self._subagent_runtime.logs(
-                        str(args["agent_id"]),
+                    "data": engine.logs(
+                        ref,
                         since=int(args.get("since", 0)),
                         tail=int(args.get("tail", 15)),
                     ),
                     "error": None,
                     "next_action": None,
                 }
-            if op == "agent.send":
+            if op == "branch.signals":
                 return {
                     "ok": True,
-                    "data": self._subagent_runtime.send(
-                        str(args["agent_id"]),
-                        str(args["text"]),
+                    "data": engine.read_facts(
+                        facts_only=bool(args.get("facts_only", False)),
+                        since_signal=int(args.get("since_signal", 0)),
+                    ),
+                    "error": None,
+                    "next_action": None,
+                }
+            if op == "branch.graph":
+                from xsgent.agent.branch import reconstruct_branch_tree, render_graph_ascii
+
+                events = engine.graph.events_since(0)
+                return {
+                    "ok": True,
+                    "data": {
+                        **reconstruct_branch_tree(events),
+                        "ascii": render_graph_ascii(events),
+                    },
+                    "error": None,
+                    "next_action": None,
+                }
+            if op in ("branch.send", "agent.send"):
+                ref = str(args.get("branch_id") or args.get("agent_id") or "")
+                urgency = "hard" if args.get("urgency") == "hard" else "soft"
+                return {
+                    "ok": True,
+                    "data": engine.send(
+                        ref,
+                        str(args.get("text") or ""),
+                        urgency=urgency,
                         wake=bool(args.get("wake", True)),
                     ),
                     "error": None,
                     "next_action": None,
                 }
-            if op == "agent.wait":
-                raw_ids = args.get("agent_ids") or []
-                data = await self._subagent_runtime.wait(
-                    [str(x) for x in raw_ids],
-                    until=args.get("until", "done"),
+            if op in ("branch.wait", "agent.wait"):
+                raw_ids = args.get("branch_ids") or args.get("agent_ids") or None
+                ids = [str(x) for x in raw_ids] if raw_ids else None
+                raw_until = str(args.get("until") or "done")
+                if raw_until == "idle":
+                    raw_until = "done"
+                data = await engine.wait(
+                    ids,
+                    until=cast(Any, raw_until),
                     timeout_seconds=float(args.get("timeout_seconds", 300)),
                 )
                 return {"ok": True, "data": data, "error": None, "next_action": None}
-            if op == "agent.stop":
-                data = await self._subagent_runtime.stop(
-                    str(args["agent_id"]), close=bool(args.get("close", False))
+            if op in ("branch.stop", "agent.stop"):
+                ref = str(args.get("branch_id") or args.get("agent_id") or "")
+                data = await engine.stop(
+                    ref,
+                    reason=str(args.get("reason") or ""),
+                    close=bool(args.get("close", False)),
                 )
                 return {"ok": True, "data": data, "error": None, "next_action": None}
             return {
