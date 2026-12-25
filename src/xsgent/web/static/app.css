@@ -1395,29 +1395,29 @@ a.file-ref { cursor: pointer; }
   width: 100%;
   justify-content: flex-start;
   gap: 7px;
-  min-height: 30px;
-  padding: 4px 10px;
-  background: color-mix(in srgb, var(--surface) 60%, transparent);
-  border: 1px solid var(--line-soft);
-  border-radius: 8px;
+  min-height: 28px;
+  padding: 4px 8px;
+  background: transparent;
+  border: none;
+  border-radius: 7px;
   color: var(--dim);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   text-align: left;
-  transition: background-color .12s ease, border-color .12s ease, color .12s ease;
+  transition: background-color .12s ease, color .12s ease;
 }
-.process-toggle:hover {
-  background: var(--surface);
-  border-color: var(--line);
+.process-toggle:hover,
+.process-toggle:focus-visible {
+  background: color-mix(in srgb, var(--boost) 85%, transparent);
   color: var(--fg);
 }
-.process-group.is-running > .process-toggle {
-  border-color: color-mix(in srgb, var(--primary) 34%, var(--line-soft));
-  background: color-mix(in srgb, var(--primary) 6%, var(--surface));
-  color: var(--fg);
-}
+.process-group.is-running > .process-toggle { color: var(--fg); }
 .process-group.has-error > .process-toggle {
-  border-color: color-mix(in srgb, var(--red) 32%, var(--line-soft));
+  color: color-mix(in srgb, var(--red) 78%, var(--dim));
+}
+.process-group.has-error > .process-toggle:hover,
+.process-group.has-error > .process-toggle:focus-visible {
+  color: var(--fg);
 }
 .process-chevron {
   display: inline-flex;
