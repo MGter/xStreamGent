@@ -12,7 +12,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
@@ -23,6 +23,8 @@ let activeChat = null;
 let root = null; // 目录面板正在显示的工作区
 let ready = false; // 已经从服务端取到 hello
 let switchingSession = false; // 切会话期间抑制 onPanelChange / applyShellState 重复触发 RPC 与重绘
+let lastSidebarSessionId = "";
+let lastSidebarClickAt = 0;
 
 // 三栏折叠/展开与宽度状态（记住用户偏好）
 const ui = {
@@ -183,6 +185,7 @@ const inspector = new Inspector(rightSidebar, {
   onOpenSession(id) {
     const chat = targetChat();
     layout.focus(chat.pane.id);
+    revealSession(id, { scroll: true, pulse: true });
     if (id !== chat.session) chat.open(id);
     if (narrow.matches) setRightOpen(false);
   },
@@ -675,7 +678,12 @@ function applyActive(sessionChanged) {
   if (ui.rightOpen && inspector.hasLauncher()) inspector.refreshGitPreview(false);
   if (ui.rightOpen && auditView.el.isConnected) auditView.refresh();
   if (ui.rightOpen) inspector.syncTerminals();
-  markActiveSessions();
+  const fromSidebar = lastSidebarSessionId === meta.id && performance.now() - lastSidebarClickAt < 2000;
+  if (sessionChanged) {
+    revealSession(meta.id, { scroll: !fromSidebar, pulse: false });
+  } else {
+    markActiveSessions();
+  }
 }
 
 async function runUi(chat, request) {
@@ -702,6 +710,8 @@ async function runUi(chat, request) {
 
 initPanels({
   openSession(id) {
+    lastSidebarSessionId = id;
+    lastSidebarClickAt = performance.now();
     const chat = targetChat();
     if (ui.rightMax) setRightMax(false);
     layout.focus(chat.pane.id);

@@ -34,6 +34,8 @@ let workspaceOrder = null;
 let knownWorkspaces = [];
 let hiddenWorkspaces = new Set();
 let draggingWorkspace = null;
+let pendingReveal = null;
+let locateTimer = 0;
 export const getSessionRows = () => sessionRows;
 export function setWorkspaceOrder(order) {
   workspaceOrder = Array.isArray(order) ? [...order] : [];
@@ -261,16 +263,85 @@ export async function newSessionIn() {
   if (path) newSession(path);
 }
 
-/** O(1) 原地更新侧栏当前/已打开会话高亮状态，不请求后端也不重建列表 DOM。 */
+/** O(1) 原地更新侧栏当前/已打开会话高亮状态（含所属项目 .has-current），不请求后端也不重建列表 DOM。 */
 export function markActiveSessions() {
   const currentId = state.meta?.id ?? "";
   const openSet = hooks.openSessions ? hooks.openSessions() : new Set();
+  const currentRow = currentId ? sessionRows.find((row) => row.id === currentId) : null;
+  const currentWorkspace = sessionView.sort === "workspace" ? (currentRow?.workspace ?? "") : "";
   for (const el of sessionList.children) {
     const sid = el.dataset?.sessionId;
-    if (!sid) continue;
-    const isCurrent = sid === currentId;
-    el.classList.toggle("current", isCurrent);
-    el.classList.toggle("open", !isCurrent && openSet.has(sid));
+    if (sid) {
+      const isCurrent = sid === currentId;
+      el.classList.toggle("current", isCurrent);
+      el.classList.toggle("open", !isCurrent && openSet.has(sid));
+      continue;
+    }
+    const ws = el.dataset?.workspace;
+    if (ws) {
+      el.classList.toggle("has-current", Boolean(currentWorkspace) && ws === currentWorkspace);
+    }
+  }
+}
+
+/** 快速定位并展开侧栏里目标会话所属的 Project，可选平滑滚动与高亮脉冲。 */
+export function revealSession(sessionId, { scroll = true, pulse = false } = {}) {
+  if (!sessionId) return;
+  const row = sessionRows.find((item) => item.id === sessionId);
+  if (!row) {
+    pendingReveal = { sessionId, scroll, pulse };
+    return;
+  }
+  pendingReveal = null;
+  let needsRedraw = false;
+  if (sessionView.archived !== Boolean(row.archived)) {
+    sessionView.archived = Boolean(row.archived);
+    needsRedraw = true;
+  }
+  if (sessionView.filter && !`${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter)) {
+    sessionFilter.value = "";
+    sessionView.filter = "";
+    needsRedraw = true;
+  }
+  if (sessionView.sort === "workspace") {
+    collapsed ??= new Set(state.hello?.collapsed ?? []);
+    if (collapsed.has(row.workspace)) {
+      collapsed.delete(row.workspace);
+      attempt(api.call("workspaces.collapse", { workspace: row.workspace, collapsed: false }));
+      needsRedraw = true;
+    }
+  }
+  let el = [...sessionList.children].find((node) => node.dataset?.sessionId === sessionId);
+  if (needsRedraw || (!el && !(!sessionView.archived && hiddenWorkspaces.has(row.workspace)))) {
+    drawSessions();
+    el = [...sessionList.children].find((node) => node.dataset?.sessionId === sessionId);
+  } else {
+    markActiveSessions();
+  }
+  if (!el) return;
+  if (scroll) {
+    const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+    const prev = el.previousElementSibling;
+    if (prev?.classList.contains("group-wrap")) {
+      const listRect = sessionList.getBoundingClientRect();
+      const prevRect = prev.getBoundingClientRect();
+      if (prevRect.top < listRect.top) {
+        prev.scrollIntoView({ block: "nearest", behavior });
+      }
+    }
+    el.scrollIntoView({ block: "nearest", behavior });
+  }
+  if (pulse) {
+    for (const active of sessionList.querySelectorAll(".just-located")) {
+      active.classList.remove("just-located");
+    }
+    void el.offsetWidth;
+    el.classList.add("just-located");
+    clearTimeout(locateTimer);
+    locateTimer = setTimeout(() => {
+      el?.classList.remove("just-located");
+      locateTimer = 0;
+    }, 700);
   }
 }
 
@@ -290,6 +361,11 @@ export async function refreshSessions() {
       } else {
         lastSessionsSig = sig;
         drawSessions();
+      }
+      if (pendingReveal && sessionRows.some((item) => item.id === pendingReveal.sessionId)) {
+        const next = pendingReveal;
+        pendingReveal = null;
+        revealSession(next.sessionId, { scroll: next.scroll, pulse: next.pulse });
       }
       hooks.sessionsUpdated?.(rows);
     } finally {
@@ -444,7 +520,9 @@ function drawSessions() {
       const addInProject = !remote
         ? iconButton("plus", `在 ${name} 新建会话`, (event) => { event.stopPropagation(); newSession(workspace); }, "group-add")
         : null;
-      const wrap = h("div.group-wrap" + (!members.length ? ".empty-project" : ""), {
+      const currentId = state.meta?.id ?? "";
+      const hasCurrent = members.some((member) => member.id === currentId);
+      const wrap = h("div.group-wrap" + (!members.length ? ".empty-project" : "") + (hasCurrent ? ".has-current" : ""), {
         draggable: orderedKeys.length > 1,
         "data-workspace": workspace,
       },
