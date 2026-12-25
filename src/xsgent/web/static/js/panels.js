@@ -806,7 +806,96 @@ const git = {
   scope: GIT_SCOPES.some(([id]) => id === store("git-history-scope")) ? store("git-history-scope") : "clean",
   limit: 100,
   preview: false,
+  viewMode: store("git-view-mode") === "flat" ? "flat" : "tree",
+  collapsedDirs: new Set(),
+  lastChanges: null,
 };
+
+/** 把 git 改动路径列表构建成紧凑目录树（单子目录自动折叠成 a/b/c，类似 VS Code）。 */
+function buildGitTree(changes) {
+  const root = { name: "", path: "", dirs: new Map(), files: [], count: 0 };
+  for (const item of changes) {
+    const rawPath = String(item.path || "");
+    const parts = rawPath.split("/").filter(Boolean);
+    if (!parts.length) continue;
+    const fileName = parts.pop();
+    let node = root;
+    let prefix = "";
+    for (const seg of parts) {
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      let child = node.dirs.get(seg);
+      if (!child) {
+        child = { name: seg, path: prefix, dirs: new Map(), files: [], count: 0 };
+        node.dirs.set(seg, child);
+      }
+      node = child;
+    }
+    node.files.push({ name: fileName, path: rawPath, status: item.status });
+  }
+  const compact = (node, isRoot = false) => {
+    const compactedDirs = new Map();
+    let total = node.files.length;
+    for (const child of node.dirs.values()) {
+      let cur = compact(child, false);
+      if (!isRoot && node.files.length === 0 && node.dirs.size === 1) {
+        node.name = node.name ? `${node.name}/${cur.name}` : cur.name;
+        node.path = cur.path;
+        node.dirs = cur.dirs;
+        node.files = cur.files;
+        node.count = cur.count;
+        return node;
+      }
+      compactedDirs.set(cur.path, cur);
+      total += cur.count;
+    }
+    node.dirs = compactedDirs;
+    node.files.sort((a, b) => a.name.localeCompare(b.name));
+    node.count = total;
+    return node;
+  };
+  compact(root, true);
+  return root;
+}
+
+function renderGitTree(node, { tab, staged, depth = 0, rerender }) {
+  const out = [];
+  const sortedDirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
+  for (const dir of sortedDirs) {
+    const key = `${tab}:${dir.path}`;
+    const closed = git.collapsedDirs.has(key);
+    const dirRow = h("button.row.git-tree-dir" + (closed ? ".is-collapsed" : ""), {
+      type: "button",
+      title: dir.path,
+      style: `--depth:${depth}`,
+      ariaExpanded: String(!closed),
+      onclick: () => {
+        if (git.collapsedDirs.has(key)) git.collapsedDirs.delete(key);
+        else git.collapsedDirs.add(key);
+        rerender();
+      },
+    },
+    h("span.git-tree-chevron", { ariaHidden: "true" }, "▸"),
+    icon("folder"),
+    h("span.git-tree-name", {}, dir.name),
+    h("span.git-tree-count", {}, String(dir.count)));
+    out.push(dirRow);
+    if (!closed) {
+      out.push(...renderGitTree(dir, { tab, staged, depth: depth + 1, rerender }));
+    }
+  }
+  for (const file of node.files) {
+    out.push(h("button.row.git-tree-file", {
+      type: "button",
+      title: file.path,
+      style: `--depth:${depth}`,
+      onclick: () => (file.status === "?" ? previewUntracked(file.path) : showDiff({ path: file.path, staged }, file.path)),
+    },
+    icon("file"),
+    h("span.git-tree-name", {}, file.name),
+    h("span.git-status", { "data-status": file.status }, file.status)));
+  }
+  return out;
+}
 const gitHead = h("header.git-head");
 const gitFilter = h("div.git-filter", { hidden: true });
 const gitBody = h("div.list.git-list");
@@ -942,11 +1031,27 @@ export async function refreshGit({ keepScroll = false } = {}) {
   const draw = (branch, ...rows) => {
     const hadFocus = gitPanel.contains(document.activeElement);
     git.preview = false;
+    const isChangesTab = tab === "changes" || tab === "staged";
+    const modeToggle = isChangesTab
+      ? iconButton(
+        git.viewMode === "tree" ? "sessions" : "folder",
+        git.viewMode === "tree" ? "切换到平铺路径显示" : "切换到目录树显示",
+        () => {
+          git.viewMode = store("git-view-mode", git.viewMode === "tree" ? "flat" : "tree");
+          if (git.lastChanges && git.lastChanges.tab === git.tab) {
+            renderChanges(git.lastChanges.branch, git.lastChanges.changes, { keepScroll: true });
+          } else {
+            refreshGit({ keepScroll: true });
+          }
+        },
+      )
+      : null;
     gitHead.replaceChildren(
       ...[
         h("span.segments", {}, ...tabs),
         branch ? h("span.dim.git-branch", { title: branch }, branch) : null,
         h("span.spacer"),
+        modeToggle,
         iconButton("refresh", "刷新", () => refreshGit({ keepScroll: true })),
       ].filter(Boolean),
     );
@@ -955,6 +1060,28 @@ export async function refreshGit({ keepScroll = false } = {}) {
     if (hadFocus && !gitPanel.contains(document.activeElement)) {
       gitPanel.focus({ preventScroll: true });
     }
+  };
+  const renderChanges = (branch, changes, { keepScroll: keep = false } = {}) => {
+    const staged = tab === "staged";
+    const savedScroll = keep ? gitBody.scrollTop : 0;
+    let nodes;
+    if (!changes.length) {
+      nodes = [h("p.dim.empty", {}, staged ? "没有已暂存的改动" : "工作区是干净的")];
+    } else if (git.viewMode === "tree") {
+      const tree = buildGitTree(changes);
+      nodes = renderGitTree(tree, {
+        tab,
+        staged,
+        depth: 0,
+        rerender: () => renderChanges(branch, changes, { keepScroll: true }),
+      });
+    } else {
+      nodes = changes.map(({ path, status }) =>
+        h("button.row.file", { type: "button", onclick: () => (status === "?" ? previewUntracked(path) : showDiff({ path, staged }, path)) },
+          h("span.git-status", { "data-status": status }, status), h("span", {}, path)));
+    }
+    draw(branch, ...nodes);
+    if (keep) gitBody.scrollTop = savedScroll;
   };
   if (tab === "history") {
     gitFilter.hidden = false;
@@ -991,9 +1118,8 @@ export async function refreshGit({ keepScroll = false } = {}) {
       const staged = tab === "staged";
       const { branch, changes } = await callHere("git.status", { staged });
       if (git.tab !== tab || session !== state.meta.id) return;
-      draw(branch, ...(changes.length ? changes.map(({ path, status }) =>
-        h("button.row.file", { type: "button", onclick: () => (status === "?" ? previewUntracked(path) : showDiff({ path, staged }, path)) },
-          h("span.git-status", { "data-status": status }, status), h("span", {}, path))) : [h("p.dim.empty", {}, staged ? "没有已暂存的改动" : "工作区是干净的")]));
+      git.lastChanges = { tab, branch, changes };
+      renderChanges(branch, changes, { keepScroll });
     }
   } catch (error) {
     if (session === state.meta.id) draw("", h("p.dim.empty", {}, error.message));

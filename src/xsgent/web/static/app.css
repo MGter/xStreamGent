@@ -2036,6 +2036,64 @@ button.commit { white-space: pre; overflow: visible; width: max-content; min-wid
 .graph { color: var(--purple); } .sha { color: var(--yellow); } .refs { color: var(--green); font-weight: 600; }
 .git-status { color: var(--green); font-weight: 600; }
 .git-status[data-status="D"] { color: var(--red); } .git-status[data-status="M"] { color: var(--yellow); } .git-status[data-status="?"] { color: var(--blue); }
+button.row.git-tree-dir,
+button.row.git-tree-file {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 26px;
+  padding: 2px 8px 2px calc(8px + var(--depth, 0) * 14px);
+  border-radius: var(--radius);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: left;
+  white-space: nowrap;
+}
+button.row.git-tree-file { padding-left: calc(22px + var(--depth, 0) * 14px); }
+button.row.git-tree-dir:hover,
+button.row.git-tree-file:hover { background: var(--boost); }
+button.row.git-tree-dir:active,
+button.row.git-tree-file:active { transform: none; }
+.git-tree-dir .icon svg,
+.git-tree-file .icon svg { width: 14px; height: 14px; }
+.git-tree-dir > .icon { color: var(--blue); }
+.git-tree-file > .icon { color: var(--dim); }
+.git-tree-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--dim);
+  flex: none;
+  transform: rotate(90deg);
+  transition: transform .12s ease;
+}
+.git-tree-dir.is-collapsed .git-tree-chevron { transform: rotate(0deg); }
+.git-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  color: var(--fg);
+}
+.git-tree-dir .git-tree-name { font-weight: 500; }
+.git-tree-count {
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.git-tree-file .git-status {
+  flex: none;
+  font: 700 11.5px/1 var(--mono);
+  width: 14px;
+  text-align: center;
+}
 button.agent { padding: 8px; }
 .agent-state.running { color: var(--yellow); } .agent-state.completed { color: var(--green); } .agent-state.failed, .agent-state.timeout { color: var(--red); }
 .code { display: flex; width: max-content; min-width: 100%; }
@@ -2616,7 +2674,7 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) {
   button:active { transform: none; }
   .led.connecting, .session-ring, .breadcrumb .bc-dot, .process-dot, .attach-chip.uploading, .row.just-located { animation: none; }
-  .process-chevron { transition: none; }
+  .process-chevron, .git-tree-chevron { transition: none; }
   .activity .act, .activity .act *, .activity b.status-label.shimmer { animation: none !important; }
   .activity b.status-label.shimmer { color: var(--accent); -webkit-text-fill-color: currentColor; background: none; }
   .pane-body-card.pane-body-enter > * { animation: none !important; }
