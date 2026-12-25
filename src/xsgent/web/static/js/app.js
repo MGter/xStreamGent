@@ -12,7 +12,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, setWorkspaceOrder, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
@@ -186,6 +186,12 @@ const inspector = new Inspector(rightSidebar, {
     if (id !== chat.session) chat.open(id);
     if (narrow.matches) setRightOpen(false);
   },
+  onNewSession: () => {
+    const c = targetChat();
+    layout.focus(c.pane.id);
+    c.newSession();
+  },
+  onPrefetchSession: prefetchSession,
   onCollapse: ({ returnFocus } = {}) => {
     setRightOpen(false);
     if (returnFocus) targetChat().focus();
@@ -370,33 +376,8 @@ function drawTopbar() {
       focusSessionSearch();
     }
   }, "top-hide-sm");
-  const hideProcess = Boolean(chat?.hideProcess);
-  const processToggle = h("button.top-pill" + (hideProcess ? ".active" : ""), {
-    type: "button",
-    title: hideProcess
-      ? "当前仅看对话（保留最终总结耗时与用量）；点击显示运行过程"
-      : "隐藏运行过程，只看对话（保留最终总结耗时与用量）",
-    ariaLabel: hideProcess ? "显示运行过程" : "只看对话",
-    ariaPressed: String(hideProcess),
-    onclick: () => {
-      if (!chat) return;
-      chat.setProcessHidden(!chat.hideProcess);
-    },
-  }, icon(hideProcess ? "chat" : "layers"), h("span", {}, "只看对话"));
   const suggestState = chat?.suggestState?.() ?? { enabled: true, global: true, override: null, hasBatch: false, dismissed: false };
   const suggestActive = suggestState.enabled && !suggestState.dismissed;
-  const suggestTitle = !suggestState.enabled
-    ? (suggestState.override === false ? "下一问建议：本会话已关闭（点击开启或调整）" : "下一问建议：已永久关闭（点击开启或调整）")
-    : suggestState.dismissed
-      ? "下一问建议：本次已隐藏（点击重新显示或调整）"
-      : "下一问建议：已开启（点击关闭或调整）";
-  const suggestToggle = h("button.top-pill" + (suggestActive ? ".active" : ".is-off"), {
-    type: "button",
-    title: suggestTitle,
-    ariaLabel: suggestTitle,
-    ariaPressed: String(suggestActive),
-    onclick: (event) => chat?.openSuggestMenu(event.currentTarget),
-  }, icon("sparkles"), h("span", {}, "预测"));
   const moreChat = iconButton("more", "当前对话操作", (event) => {
     const anchor = event.currentTarget;
     openMenu(anchor, [
@@ -420,8 +401,6 @@ function drawTopbar() {
       h("button.bc-title", { type: "button", title: `${titleText}（点击重命名）`, onclick: renameCurrent }, titleText),
       meta?.remote ? h("span.bc-remote", {}, meta.remote) : null),
     h("div.top-cluster", {},
-      processToggle,
-      suggestToggle,
       moreChat,
       rightToggle,
       iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "top-hide-sm", "theme"),
@@ -640,7 +619,7 @@ initPanels({
   },
   prefetchSession: (id) => prefetchSession(id),
   openSessions: () => new Set(chats().map((chat) => chat.session)),
-  sessionsUpdated: () => inspector.updateCounts(),
+  sessionsUpdated: (rows) => inspector.syncSessionsLive(rows),
   collapseLeft: () => {
     setLeftOpen(false);
     targetChat().focus();
@@ -673,6 +652,8 @@ const global = {
   },
   schedules: ({ rows }) => setSchedules(rows),
   workspaceOrder: ({ order }) => setWorkspaceOrder(order),
+  workspaces: (payload) => setWorkspacesState(payload),
+  taskStatus: ({ tasks }) => inspector.updateTaskStatus(tasks),
   avatars: ({ avatars }) => setAvatars(avatars),
 };
 
@@ -697,6 +678,7 @@ api.addEventListener("open", async () => {
   state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
   setWorkspaceOrder(state.hello.workspaceOrder ?? []);
+  setWorkspacesState({ known: state.hello.knownWorkspaces ?? [], hidden: state.hello.hiddenWorkspaces ?? [] });
   setAvatars(state.hello.avatars ?? {});
   inspector.hydrateSessionPanels(state.hello.sessionPanels ?? {});
   if (!ready) {

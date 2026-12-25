@@ -44,14 +44,18 @@ from xsgent.app.commands import CompletionContext
 from xsgent.app.preferences import (
     last_session,
     load_collapsed_workspaces,
+    load_hidden_workspaces,
+    load_known_workspaces,
     load_tui_settings,
     load_web_panels,
     load_workspace_order,
+    merge_known_workspaces,
     merge_workspace_order,
     save_collapsed_workspaces,
     save_settings,
     save_web_panel,
     save_workspace_order,
+    set_workspace_hidden,
 )
 from xsgent.app.settings import SettingsSaveRequest, save_all_settings
 from xsgent.app.turns import (
@@ -285,6 +289,101 @@ class View:
             return {"kind": "staged", "text": f"暂存 {len(self.staged)}"}
         return None
 
+    def live_payload(self) -> dict[str, Any]:
+        """任务卡实时摘要（供右侧新建面板「正在运行 / 待查看 / 最近任务」展示，零磁盘开销）。"""
+        running_subagents = sum(
+            1
+            for row in self.session.subagents.values()
+            if isinstance(row, dict) and str(row.get("status", "")) == "running"
+        )
+        if self.approvals:
+            head = self.approvals[0].payload
+            tool_name = str(head.get("tool") or head.get("title") or "").strip()
+            return {
+                "state": "approval",
+                "unread": False,
+                "phaseKind": "awaiting_approval",
+                "label": "待审批",
+                "detail": f"等待审批 {tool_name}" if tool_name else "等待确认",
+                "elapsed": round(float(self.renderer.status_payload().get("turn") or 0.0), 1),
+                "staged": len(self.staged),
+                "queued": len(self.queue),
+                "runningSubagents": running_subagents,
+            }
+        if self.running:
+            st = self.renderer.status_payload()
+            kind = str(st.get("kind") or "thinking")
+            label = str(st.get("label") or "运行中")
+            detail = str(st.get("detail") or "")
+            if not detail and self.renderer.last_call is not None and kind in (
+                "reading",
+                "searching",
+                "editing",
+                "executing",
+                "verifying",
+                "delegating",
+            ):
+                detail = self.renderer.last_call.name
+            return {
+                "state": "running",
+                "unread": False,
+                "phaseKind": kind,
+                "label": label,
+                "detail": detail,
+                "elapsed": round(float(st.get("turn") or 0.0), 1),
+                "staged": len(self.staged),
+                "queued": len(self.queue),
+                "runningSubagents": running_subagents,
+            }
+        if self.unread:
+            failed = self.state == "failed"
+            return {
+                "state": "failed" if failed else "done",
+                "unread": True,
+                "phaseKind": "error" if failed else "done",
+                "label": "出错" if failed else "已完成",
+                "detail": "待查看结果",
+                "elapsed": None,
+                "staged": len(self.staged),
+                "queued": len(self.queue),
+                "runningSubagents": running_subagents,
+            }
+        if self.state in ("failed", "cancelled"):
+            return {
+                "state": self.state,
+                "unread": False,
+                "phaseKind": "error",
+                "label": "出错" if self.state == "failed" else "已取消",
+                "detail": "",
+                "elapsed": None,
+                "staged": len(self.staged),
+                "queued": len(self.queue),
+                "runningSubagents": running_subagents,
+            }
+        if self.staged:
+            return {
+                "state": "staged",
+                "unread": False,
+                "phaseKind": "idle",
+                "label": f"暂存 {len(self.staged)}",
+                "detail": "",
+                "elapsed": None,
+                "staged": len(self.staged),
+                "queued": len(self.queue),
+                "runningSubagents": running_subagents,
+            }
+        return {
+            "state": "idle",
+            "unread": False,
+            "phaseKind": "idle",
+            "label": "空闲",
+            "detail": "",
+            "elapsed": None,
+            "staged": 0,
+            "queued": len(self.queue),
+            "runningSubagents": running_subagents,
+        }
+
 
 def _text(args: dict[str, Any], name: str, default: str = "") -> str:
     value = args.get(name, default)
@@ -322,6 +421,7 @@ class Hub:
         self._git_status_inflight: dict[tuple[str, bool], asyncio.Task[dict[str, Any]]] = {}
         self._open_inflight: dict[str, asyncio.Task[View]] = {}
         self._interactive_opens = 0
+        self._last_task_status_sig: dict[str, tuple[Any, ...]] = {}
         self._snapshot_cache = WebSnapshotCache(store.directory)
         self._ops: dict[str, Callable[[Client, dict[str, Any]], Awaitable[Any]]] = {
             name.removeprefix("op_").replace("__", "."): getattr(self, name)
@@ -444,6 +544,44 @@ class Hub:
 
     def _toast(self, text: str, level: str = "info") -> None:
         self.broadcast({"type": "toast", "text": text, "level": level})
+
+    def _workspace_entry(
+        self, cwd: str | Path, *, remote: str | None = None
+    ) -> dict[str, str | None] | None:
+        """构造用于持久化展示的项目工作区条目；本机临时目录（/tmp 等）不登记。"""
+        if remote is not None:
+            cwd_str = str(cwd)
+            dest = RemoteTarget.parse(remote).destination
+            return {"workspace": f"{remote}{cwd_str}", "place": cwd_str, "remote": dest}
+        path = Path(cwd)
+        resolved = path.resolve()
+        if is_temp_workspace(resolved):
+            return None
+        return {
+            "workspace": str(resolved),
+            "place": shorten_path(resolved, max_chars=40),
+            "remote": None,
+        }
+
+    def _remember_workspace(
+        self,
+        cwd: str | Path,
+        *,
+        remote: str | None = None,
+        unhide: bool = False,
+    ) -> None:
+        """登记使用过的项目工作区；unhide=True 时若此前被隐藏则自动恢复并广播。"""
+        entry = self._workspace_entry(cwd, remote=remote)
+        if entry is None:
+            return
+        known, known_changed = merge_known_workspaces([entry])
+        hidden_changed = False
+        hidden: set[str] | None = None
+        if unhide:
+            hidden, hidden_changed = set_workspace_hidden(str(entry["workspace"]), False)
+        if known_changed or hidden_changed:
+            hidden_list = sorted(hidden if hidden is not None else load_hidden_workspaces())
+            self.broadcast({"type": "workspaces", "known": known, "hidden": hidden_list})
 
     def _changed(self, view: View | None = None) -> None:
         """会话列表（标题、状态标记）可能变了；view 的状态栏与统计面板一并刷新。"""
@@ -877,6 +1015,8 @@ class Hub:
             ],
             "collapsed": sorted(load_collapsed_workspaces()),
             "workspaceOrder": load_workspace_order(),
+            "knownWorkspaces": load_known_workspaces(),
+            "hiddenWorkspaces": sorted(load_hidden_workspaces()),
             "avatars": persona.avatar_urls(),
             "sessionPanels": load_web_panels(),
         }
@@ -954,10 +1094,15 @@ class Hub:
             if self._sessions_list_task is task and task.done():
                 self._sessions_list_task = None
         result: list[dict[str, Any]] = []
+        discovered: list[dict[str, str | None]] = []
         for row in rows:
             view = self.views.get(row.id)
             remote = RemoteTarget.parse(row.remote).destination if row.remote is not None else None
             place = row.cwd if remote else shorten_path(Path(row.cwd), max_chars=40)
+            if remote is not None or not is_temp_workspace(Path(row.cwd)):
+                discovered.append(
+                    {"workspace": row.workspace_key, "place": place, "remote": remote}
+                )
             result.append(
                 {
                     "id": row.id,
@@ -968,8 +1113,19 @@ class Hub:
                     "remote": remote,
                     "archived": row.archived,
                     "badge": view.badge() if view is not None else None,
+                    "live": view.live_payload() if view is not None else None,
                 }
             )
+        if discovered:
+            known, changed = merge_known_workspaces(discovered)
+            if changed:
+                self.broadcast(
+                    {
+                        "type": "workspaces",
+                        "known": known,
+                        "hidden": sorted(load_hidden_workspaces()),
+                    }
+                )
         return result
 
     def _try_disk_snapshot(self, session_id: str) -> dict[str, Any] | None:
@@ -1138,9 +1294,9 @@ class Hub:
                 raise HubError(f"本机目录与当前远程工作区路径相同（{root}），请先断开远程")
         elif workspace_for(root) is None and not root.is_dir():
             raise HubError(f"工作区不存在：{root}")
-        return self._show(
-            client, await self._open(self._create(root).id), args, list_changed=True
-        )
+        session = self._create(root)
+        self._remember_workspace(session.cwd, remote=session.remote, unhide=True)
+        return self._show(client, await self._open(session.id), args, list_changed=True)
 
     async def op_session__rename(self, client: Client, args: dict[str, Any]) -> None:
         del client
@@ -1157,6 +1313,8 @@ class Hub:
         session.set_archived(bool(args.get("archived", True)))
         if session.archived and view is not None:
             self._cancel_suggestions(view)
+        if not session.archived:
+            self._remember_workspace(session.cwd, remote=session.remote, unhide=True)
         self._synced(session)
 
     def _synced(self, session: Session) -> None:
@@ -1175,6 +1333,7 @@ class Hub:
         is_user = item.kind == "user"
         upto = index if is_user else fork_cut(view.session.messages, index)
         fork = fork_session(view.session, upto, cwd=view.root)
+        self._remember_workspace(fork.cwd, remote=fork.remote, unhide=True)
         snapshot = self._show(client, await self._open(fork.id), args, list_changed=True)
         return {**snapshot, "draft": item.data["text"].strip() if is_user else ""}
 
@@ -1272,6 +1431,20 @@ class Hub:
         self.broadcast({"type": "workspaceOrder", "order": saved})
         return saved
 
+    async def op_workspaces__hide(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """隐藏或恢复侧栏中的项目工作区（隐藏后在新建或继续聊该目录会话时自动复现）。"""
+        del client
+        workspace = _text(args, "workspace").strip()
+        if not workspace:
+            raise HubError("参数 workspace 不能为空")
+        hidden = bool(args.get("hidden", True))
+        updated, changed = set_workspace_hidden(workspace, hidden)
+        known = load_known_workspaces()
+        payload = {"known": known, "hidden": sorted(updated)}
+        if changed:
+            self.broadcast({"type": "workspaces", **payload})
+        return payload
+
     async def op_folders(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """浏览本机目录（新建会话时选工作区）。"""
         del client
@@ -1328,6 +1501,7 @@ class Hub:
         view = await self._ensure_view(args)
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
+        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         text = _text(args, "text").strip()
         raw_attachments = args.get("attachments")
         attachments: list[Attachment] = []
@@ -1456,6 +1630,7 @@ class Hub:
         view = await self._ensure_view(args)
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
+        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         item = self._pop_staged(view, _text(args, "id"))
         if view.running:
             if item.attachments:
@@ -1512,6 +1687,7 @@ class Hub:
         _log.info("任务开始 session=%s %s", view.session.id, preview(summary, 40))
         view.state = "running"
         view.asked = bool(att_tuple) or not text.startswith("/")
+        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         self._cancel_suggestions(view)
         view.task = self._spawn(
             self._run_input(view, text, attachments=att_tuple), f"turn-{view.session.id}"
@@ -1729,6 +1905,7 @@ class Hub:
         view = await self._ensure_view(args)
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
+        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         if not view.queue:
             view.queue_paused = False
             self._changed(view)
@@ -2157,18 +2334,36 @@ class Hub:
         view.subagent_cache.update(hydrated)
 
     async def _watch_subagents(self) -> None:
-        """子代理进度只记在内存里、没有事件：有人看着时定期比较，变了才推送。"""
+        """子代理与后台会话阶段状态轮询：有变化时轻量推送，不触发全量列表重扫。"""
         while True:
             await asyncio.sleep(_SUBAGENT_POLL_SECONDS)
+            tasks_payload: dict[str, dict[str, Any]] = {}
+            tasks_sig: dict[str, tuple[Any, ...]] = {}
             for view in list(self.views.values()):
-                if not self._viewed(view):
-                    continue
-                if view.session.subagents:
-                    await self._hydrate_subagent_cache(view)
-                rows = self._subagent_rows(view)
-                if rows != view.subagents:
-                    view.subagents = rows
-                    self._publish(view, {"type": "subagents", "rows": rows})
+                if self._viewed(view):
+                    if view.session.subagents:
+                        await self._hydrate_subagent_cache(view)
+                    rows = self._subagent_rows(view)
+                    if rows != view.subagents:
+                        view.subagents = rows
+                        self._publish(view, {"type": "subagents", "rows": rows})
+                if view.running or view.approvals or view.unread or view.staged:
+                    live = view.live_payload()
+                    tasks_payload[view.session.id] = live
+                    tasks_sig[view.session.id] = (
+                        live["state"],
+                        live["unread"],
+                        live["phaseKind"],
+                        live["label"],
+                        live["detail"],
+                        live["staged"],
+                        live["queued"],
+                        live["runningSubagents"],
+                    )
+            if tasks_sig != self._last_task_status_sig:
+                self._last_task_status_sig = tasks_sig
+                if self.clients:
+                    self.broadcast({"type": "taskStatus", "tasks": tasks_payload})
 
     def _child_items(self, view: View, child_id: str) -> tuple[Session, list[Item]]:
         row = view.session.subagents.get(child_id)

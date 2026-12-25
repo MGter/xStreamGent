@@ -93,6 +93,123 @@ def save_collapsed_workspaces(collapsed: set[str]) -> None:
     _write(_collapsed_path(), sorted(collapsed))
 
 
+def _known_workspaces_path() -> Path:
+    return xsgent_home() / "tui" / "known-workspaces.json"
+
+
+def _hidden_workspaces_path() -> Path:
+    return xsgent_home() / "tui" / "hidden-workspaces.json"
+
+
+def load_known_workspaces() -> list[dict[str, str | None]]:
+    """记录曾创建或使用过的非临时项目工作区，避免清空/归档会话后项目消失。"""
+    try:
+        data = json.loads(_known_workspaces_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    seen: set[str] = set()
+    entries: list[dict[str, str | None]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        workspace = item.get("workspace")
+        place = item.get("place")
+        remote = item.get("remote")
+        if not isinstance(workspace, str) or not workspace or workspace in seen:
+            continue
+        seen.add(workspace)
+        entries.append(
+            {
+                "workspace": workspace,
+                "place": place if isinstance(place, str) and place else workspace,
+                "remote": remote if isinstance(remote, str) and remote else None,
+            }
+        )
+    return entries
+
+
+def save_known_workspaces(entries: list[dict[str, str | None]]) -> None:
+    seen: set[str] = set()
+    cleaned: list[dict[str, str | None]] = []
+    for item in entries:
+        workspace = item.get("workspace")
+        if not isinstance(workspace, str) or not workspace or workspace in seen:
+            continue
+        seen.add(workspace)
+        place = item.get("place")
+        remote = item.get("remote")
+        cleaned.append(
+            {
+                "workspace": workspace,
+                "place": place if isinstance(place, str) and place else workspace,
+                "remote": remote if isinstance(remote, str) and remote else None,
+            }
+        )
+    _write(_known_workspaces_path(), cleaned)
+
+
+def merge_known_workspaces(
+    incoming: Iterable[dict[str, str | None]],
+) -> tuple[list[dict[str, str | None]], bool]:
+    """合并新发现的工作区到已知项目清单；返回 (合并后的列表, 是否发生了变化)。"""
+    current = load_known_workspaces()
+    by_key = {str(item["workspace"]): item for item in current}
+    changed = False
+    for raw in incoming:
+        workspace = raw.get("workspace")
+        if not isinstance(workspace, str) or not workspace:
+            continue
+        place = raw.get("place")
+        remote = raw.get("remote")
+        normalized: dict[str, str | None] = {
+            "workspace": workspace,
+            "place": place if isinstance(place, str) and place else workspace,
+            "remote": remote if isinstance(remote, str) and remote else None,
+        }
+        existing = by_key.get(workspace)
+        if existing is None:
+            current.append(normalized)
+            by_key[workspace] = normalized
+            changed = True
+        elif existing != normalized:
+            existing.update(normalized)
+            changed = True
+    if changed:
+        save_known_workspaces(current)
+    return current, changed
+
+
+def load_hidden_workspaces() -> set[str]:
+    """用户手动隐藏的项目工作区集合（全局，TUI/Web 共享）。"""
+    try:
+        data = json.loads(_hidden_workspaces_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, list):
+        return set()
+    return {item for item in data if isinstance(item, str) and item}
+
+
+def save_hidden_workspaces(hidden: set[str]) -> None:
+    _write(_hidden_workspaces_path(), sorted(hidden))
+
+
+def set_workspace_hidden(workspace: str, hidden: bool) -> tuple[set[str], bool]:
+    """隐藏或恢复指定工作区；返回 (最新集合, 是否发生变化)。"""
+    current = load_hidden_workspaces()
+    had = workspace in current
+    if hidden:
+        current.add(workspace)
+    else:
+        current.discard(workspace)
+    changed = (workspace in current) != had
+    if changed:
+        save_hidden_workspaces(current)
+    return current, changed
+
+
 def _workspace_order_path() -> Path:
     return xsgent_home() / "tui" / "workspace-order.json"
 

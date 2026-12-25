@@ -31,11 +31,18 @@ let sessionsQueued = false;
 let hoverPrefetchTimer = 0;
 let collapsed = null;
 let workspaceOrder = null;
+let knownWorkspaces = [];
+let hiddenWorkspaces = new Set();
 let draggingWorkspace = null;
 export const getSessionRows = () => sessionRows;
 export function setWorkspaceOrder(order) {
   workspaceOrder = Array.isArray(order) ? [...order] : [];
-  if (sessionRows.length) drawSessions();
+  if (sessionRows.length || knownWorkspaces.length) drawSessions();
+}
+export function setWorkspacesState({ known, hidden } = {}) {
+  if (Array.isArray(known)) knownWorkspaces = known.filter((item) => item && typeof item.workspace === "string");
+  if (Array.isArray(hidden)) hiddenWorkspaces = new Set(hidden.filter((item) => typeof item === "string" && item));
+  drawSessions();
 }
 function sortWorkspaceKeys(keys, order) {
   const rank = new Map((order ?? []).map((key, index) => [key, index]));
@@ -72,12 +79,30 @@ const sessionFilter = h("input", {
 export const focusSessionSearch = () => { sessionFilter.focus(); sessionFilter.select(); };
 const setSort = (sort) => { sessionView.sort = store("session-sort", sort); drawSessions(); };
 const setArchived = (archived) => { sessionView.archived = archived; drawSessions(); };
-const viewMenu = iconButton("sort", "排序与归档", () => openMenu(viewMenu, [
-  { label: "按项目", checked: sessionView.sort === "workspace", onclick: () => setSort("workspace") },
-  { label: "按时间", checked: sessionView.sort === "time", onclick: () => setSort("time") },
-  null,
-  { icon: "archive", label: "已归档的会话", checked: sessionView.archived, onclick: () => setArchived(!sessionView.archived) },
-]));
+const viewMenu = iconButton("sort", "排序、归档与隐藏项目", () => {
+  const hiddenEntries = [...hiddenWorkspaces].map((key) => {
+    const info = knownWorkspaces.find((item) => item.workspace === key)
+      ?? sessionRows.find((row) => row.workspace === key);
+    const place = info?.place || key;
+    const remote = info?.remote || null;
+    const name = (remote ? `${remote}:` : "") + (place.split("/").filter(Boolean).pop() || place);
+    return { key, name };
+  });
+  const items = [
+    { label: "按项目", checked: sessionView.sort === "workspace", onclick: () => setSort("workspace") },
+    { label: "按时间", checked: sessionView.sort === "time", onclick: () => setSort("time") },
+    null,
+    { icon: "archive", label: "已归档的会话", checked: sessionView.archived, onclick: () => setArchived(!sessionView.archived) },
+  ];
+  if (hiddenEntries.length) {
+    items.push(null, ...hiddenEntries.map(({ key, name }) => ({
+      icon: "eye",
+      label: `恢复隐藏项目：${name}`,
+      onclick: () => toggleWorkspaceHidden(key, false, name),
+    })));
+  }
+  openMenu(viewMenu, items);
+});
 const newSessionBtn = h("button.side-new", {
   type: "button",
   title: "在当前项目新建会话",
@@ -214,6 +239,21 @@ sessionsPanel.addEventListener("keydown", (event) => {
 
 const newSession = (cwd) => hooks.newSession(cwd);
 
+async function toggleWorkspaceHidden(workspace, hidden, name) {
+  const previous = new Set(hiddenWorkspaces);
+  if (hidden) hiddenWorkspaces.add(workspace);
+  else hiddenWorkspaces.delete(workspace);
+  drawSessions();
+  const res = await attempt(api.call("workspaces.hide", { workspace, hidden }));
+  if (!res) {
+    hiddenWorkspaces = previous;
+    drawSessions();
+    return;
+  }
+  setWorkspacesState(res);
+  toast(hidden ? `已隐藏项目 ${name}（下次在此新建或继续聊会话时自动恢复）` : `已恢复项目 ${name}`);
+}
+
 export async function newSessionIn() {
   const start = state.meta?.remote ? state.hello.root : state.meta?.root ?? "";
   const path = await chooseFolder("在哪个目录新建会话（本机）", start, (folder) => api.call("folders", { path: folder }),
@@ -329,6 +369,7 @@ function drawSessions() {
   sessionFilter.placeholder = sessionView.archived ? "搜索已归档的会话" : "搜索会话";
   const rows = sessionRows.filter((row) => row.archived === sessionView.archived &&
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
+  let renderedGroups = 0;
   if (sessionView.sort === "time") {
     let last = "";
     sessionList.replaceChildren(...rows.flatMap((row) => {
@@ -338,8 +379,30 @@ function drawSessions() {
       return [...title, sessionRow(row)];
     }));
   } else {
-    const groups = Map.groupBy ? Map.groupBy(rows, (row) => row.workspace) : rows.reduce((map, row) => map.set(row.workspace, [...(map.get(row.workspace) ?? []), row]), new Map());
+    const groups = new Map();
+    const metaByWorkspace = new Map();
+    for (const row of rows) {
+      if (!sessionView.archived && !sessionView.filter && hiddenWorkspaces.has(row.workspace)) continue;
+      if (!groups.has(row.workspace)) groups.set(row.workspace, []);
+      groups.get(row.workspace).push(row);
+      if (!metaByWorkspace.has(row.workspace)) {
+        metaByWorkspace.set(row.workspace, { remote: row.remote, place: row.place });
+      }
+    }
+    // 非归档模式下：保留所有曾经创建过的未隐藏项目，即使当前 0 个会话也不消失
+    if (!sessionView.archived) {
+      for (const known of knownWorkspaces) {
+        const ws = known.workspace;
+        if (hiddenWorkspaces.has(ws)) continue;
+        if (sessionView.filter && !`${known.place || ""} ${ws}`.toLowerCase().includes(sessionView.filter)) continue;
+        if (!groups.has(ws)) groups.set(ws, []);
+        if (!metaByWorkspace.has(ws)) {
+          metaByWorkspace.set(ws, { remote: known.remote ?? null, place: known.place || ws });
+        }
+      }
+    }
     const orderedKeys = sortWorkspaceKeys(groups.keys(), workspaceOrder);
+    renderedGroups = orderedKeys.length;
     const clearDropMarks = () => {
       for (const el of sessionList.querySelectorAll(".drop-before, .drop-after")) {
         el.classList.remove("drop-before", "drop-after");
@@ -359,33 +422,44 @@ function drawSessions() {
       }
     };
     sessionList.replaceChildren(...orderedKeys.flatMap((workspace) => {
-      const members = groups.get(workspace);
+      const members = groups.get(workspace) ?? [];
       const closed = collapsed.has(workspace);
       const toggle = () => {
+        if (!members.length) return;
         closed ? collapsed.delete(workspace) : collapsed.add(workspace);
         attempt(api.call("workspaces.collapse", { workspace, collapsed: !closed }));
         drawSessions();
       };
-      const { remote, place } = members[0];
+      const info = metaByWorkspace.get(workspace) ?? { remote: null, place: workspace };
+      const { remote, place } = info;
       const name = (remote ? `${remote}:` : "") + (place.split("/").filter(Boolean).pop() || place);
+      const hideProject = !sessionView.archived
+        ? iconButton(
+          "eyeOff",
+          `隐藏项目 ${name}（下次在此新建或继续聊会话时自动恢复）`,
+          (event) => { event.stopPropagation(); toggleWorkspaceHidden(workspace, true, name); },
+          "group-hide"
+        )
+        : null;
       const addInProject = !remote
         ? iconButton("plus", `在 ${name} 新建会话`, (event) => { event.stopPropagation(); newSession(workspace); }, "group-add")
         : null;
-      const wrap = h("div.group-wrap", {
+      const wrap = h("div.group-wrap" + (!members.length ? ".empty-project" : ""), {
         draggable: orderedKeys.length > 1,
         "data-workspace": workspace,
       },
       h("button.group", {
         type: "button",
         onclick: toggle,
-        title: orderedKeys.length > 1 ? `${workspace}\n点击折叠/展开 · 拖动调整顺序` : workspace,
+        title: orderedKeys.length > 1 ? `${workspace}\n${members.length ? "点击折叠/展开 · " : ""}拖动调整顺序` : workspace,
       },
       h("span.group-icon", {}, icon("folder")),
       h("span.group-name", {}, name),
-      h("span.group-count", {}, closed ? `${members.length}` : "")),
+      h("span.group-count", {}, closed && members.length ? `${members.length}` : "")),
+      hideProject,
       addInProject);
       wrap.addEventListener("dragstart", (event) => {
-        if (event.target.closest?.(".group-add") || orderedKeys.length <= 1) {
+        if (event.target.closest?.(".group-add, .group-hide") || orderedKeys.length <= 1) {
           event.preventDefault();
           return;
         }
@@ -433,7 +507,8 @@ function drawSessions() {
       return [wrap, ...(closed ? [] : members.map(sessionRow))];
     }));
   }
-  if (!rows.length) sessionList.append(h("p.dim.empty", {}, sessionView.filter ? "没有匹配的会话" : sessionView.archived ? "没有已归档的会话" : "还没有会话"),
+  const hasVisibleContent = sessionView.sort === "time" ? rows.length > 0 : renderedGroups > 0;
+  if (!hasVisibleContent) sessionList.append(h("p.dim.empty", {}, sessionView.filter ? "没有匹配的会话" : sessionView.archived ? "没有已归档的会话" : "还没有会话"),
     sessionView.archived && !sessionView.filter ? button("返回会话列表", () => setArchived(false)) : "");
 }
 

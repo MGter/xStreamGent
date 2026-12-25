@@ -16,7 +16,13 @@ from pydantic import SecretStr
 from websockets.asyncio.client import ClientConnection, connect
 
 from xsgent.agent.session import SessionStore
-from xsgent.app.preferences import load_tui_settings
+from xsgent.app.preferences import (
+    load_hidden_workspaces,
+    load_known_workspaces,
+    load_tui_settings,
+    merge_known_workspaces,
+    set_workspace_hidden,
+)
 from xsgent.config import Settings
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.remote import active as remote_active
@@ -150,13 +156,22 @@ def test_renderer_marks_step_usage_and_final_summary() -> None:
     step_usages = [it for it in renderer.items if it.kind == "system" and it.data.get("stepUsage")]
     assert len(step_usages) == 2
     assert all(it.data["text"].startswith("耗时 ") for it in step_usages)
+    assert step_usages[0].data["elapsedSec"] == 1.2
+    assert step_usages[0].data["totalTokens"] == 1100
+    assert step_usages[0].data["cachedTokens"] == 800
+    assert step_usages[0].data["promptTokens"] == 1000
+    assert step_usages[1].data["elapsedSec"] == 0.9
+    assert step_usages[1].data["totalTokens"] == 1350
+    assert step_usages[1].data["cachedTokens"] == 900
 
     usages = [it for it in renderer.items if it.kind == "usage"]
     assert len(usages) == 2
     assert usages[0].data.get("intermediate") is True
     assert not usages[0].data.get("final")
+    assert usages[0].data["totalTokens"] == 1100
     assert usages[1].data.get("final") is True
     assert not usages[1].data.get("intermediate")
+    assert usages[1].data["totalTokens"] == 1350
 
 
 def test_renderer_cancel_message_is_not_step_usage() -> None:
@@ -232,3 +247,105 @@ async def test_web_suggest_session_and_global_toggles(site: Site) -> None:
         res_on = await browser.call("session.suggest", session=s1, scope="global", enabled=True)
         assert res_on["suggest"] == {"enabled": True, "global": True, "override": None}
         assert load_tui_settings(site.settings).suggest_next is True
+
+
+def test_preferences_known_and_hidden_workspaces() -> None:
+    """known/hidden workspaces 持久化、去重与幂等切换。"""
+    entries, changed = merge_known_workspaces(
+        [
+            {"workspace": "/tmp/proj-a", "place": "/tmp/proj-a", "remote": None},
+            {"workspace": "/tmp/proj-a", "place": "/tmp/proj-a", "remote": None},
+            {"workspace": "ssh:/opt/proj-b", "place": "/opt/proj-b", "remote": "ssh"},
+            {"workspace": "", "place": "ignored", "remote": None},
+        ]
+    )
+    assert changed is True
+    assert len(entries) == 2
+    assert load_known_workspaces() == entries
+
+    # 再次合并相同内容不会触发变更
+    _, changed_again = merge_known_workspaces(entries)
+    assert changed_again is False
+
+    # 隐藏 / 重复隐藏 / 恢复 / 重复恢复
+    hidden, h_changed = set_workspace_hidden("/tmp/proj-a", True)
+    assert h_changed is True
+    assert "/tmp/proj-a" in hidden
+    assert load_hidden_workspaces() == {"/tmp/proj-a"}
+
+    _, h_dup = set_workspace_hidden("/tmp/proj-a", True)
+    assert h_dup is False
+
+    hidden_after, u_changed = set_workspace_hidden("/tmp/proj-a", False)
+    assert u_changed is True
+    assert "/tmp/proj-a" not in hidden_after
+    assert load_hidden_workspaces() == set()
+
+    _, u_dup = set_workspace_hidden("/tmp/proj-a", False)
+    assert u_dup is False
+
+
+async def test_web_workspaces_hide_auto_unhide_and_live_payload(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 workspaces.hide、hello 字段、自动复现与 sessions.list 的 live 字段。"""
+    monkeypatch.setattr("xsgent.agent.session.is_temp_workspace", lambda _path: False)
+    monkeypatch.setattr("xsgent.web.hub.is_temp_workspace", lambda _path: False)
+    async with site.browser() as browser:
+        hello = await browser.call("hello")
+        assert "knownWorkspaces" in hello
+        assert "hiddenWorkspaces" in hello
+
+        snap = await browser.call("session.new", cwd=str(site.root))
+        sid = snap["meta"]["id"]
+        ws_key = str(site.root.resolve())
+        hello_after_create = await browser.call("hello")
+        assert any(item["workspace"] == ws_key for item in hello_after_create["knownWorkspaces"])
+
+        # sessions.list 返回当前已打开会话的 live 快照
+        rows = await browser.call("sessions.list")
+        row = next(item for item in rows if item["id"] == sid)
+        assert isinstance(row["live"], dict)
+        assert row["live"]["state"] in {
+            "idle",
+            "running",
+            "approval",
+            "done",
+            "failed",
+            "cancelled",
+        }
+        expected_live_keys = {
+            "unread",
+            "phaseKind",
+            "label",
+            "detail",
+            "staged",
+            "queued",
+            "runningSubagents",
+        }
+        assert expected_live_keys <= set(row["live"].keys())
+
+        # 手动隐藏工作区
+        hidden_res = await browser.call("workspaces.hide", workspace=ws_key, hidden=True)
+        assert ws_key in hidden_res["hidden"]
+        hello_after_hide = await browser.call("hello")
+        assert ws_key in hello_after_hide["hiddenWorkspaces"]
+
+        # 1) 在该工作区新建会话会自动取消隐藏
+        snap2 = await browser.call("session.new", cwd=str(site.root))
+        s2 = snap2["meta"]["id"]
+        hello_after_new = await browser.call("hello")
+        assert ws_key not in hello_after_new["hiddenWorkspaces"]
+
+        # 2) 再次隐藏后，恢复归档会话会自动取消隐藏
+        await browser.call("session.archive", session=s2, archived=True)
+        await browser.call("workspaces.hide", workspace=ws_key, hidden=True)
+        assert ws_key in (await browser.call("hello"))["hiddenWorkspaces"]
+        await browser.call("session.archive", session=s2, archived=False)
+        assert ws_key not in (await browser.call("hello"))["hiddenWorkspaces"]
+
+        # 3) 再次隐藏后，向该工作区会话发输入会自动取消隐藏
+        await browser.call("workspaces.hide", workspace=ws_key, hidden=True)
+        assert ws_key in (await browser.call("hello"))["hiddenWorkspaces"]
+        await browser.call("input", session=sid, text="/status")
+        assert ws_key not in (await browser.call("hello"))["hiddenWorkspaces"]

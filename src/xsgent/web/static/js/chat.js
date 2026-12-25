@@ -327,6 +327,101 @@ function systemNode(item) {
   return h("details." + kind, { open }, h("summary", {}, thinking ? first : `${icon} ${first}`), h("pre", {}, rest.join("\n")));
 }
 
+function isProcessItem(item) {
+  if (!item) return false;
+  if (item.kind === "tool") return true;
+  if (item.kind === "usage") return !item.final;
+  if (item.kind === "system") {
+    const first = (item.text ?? "").split("\n")[0] ?? "";
+    const thinking = first.startsWith("💭");
+    const stepUsage = Boolean(item.stepUsage) || /^耗时\s+\S+\s*·\s*↑\s*/.test(first);
+    return thinking || stepUsage;
+  }
+  return false;
+}
+
+function summarizeProcessItems(items) {
+  let toolCount = 0;
+  let runningTools = 0;
+  let errorTools = 0;
+  let thinkingCount = 0;
+  let toolElapsed = 0;
+  let stepElapsed = 0;
+  let hasStepUsage = false;
+  let stepTokens = 0;
+  let stepPrompt = 0;
+  let stepCached = 0;
+  let usageTokens = 0;
+  let usagePrompt = 0;
+  let usageCached = 0;
+
+  for (const item of items) {
+    if (!item) continue;
+    if (item.kind === "tool") {
+      toolCount += 1;
+      if (item.status === "running") runningTools += 1;
+      else if (item.status === "error") errorTools += 1;
+      if (typeof item.elapsedSec === "number" && item.elapsedSec > 0) toolElapsed += item.elapsedSec;
+    } else if (item.kind === "system") {
+      const first = (item.text ?? "").split("\n")[0] ?? "";
+      if (first.startsWith("💭")) thinkingCount += 1;
+      const isStep = Boolean(item.stepUsage) || /^耗时\s+\S+\s*·\s*↑\s*/.test(first);
+      if (isStep) {
+        hasStepUsage = true;
+        if (typeof item.elapsedSec === "number" && item.elapsedSec > 0) stepElapsed += item.elapsedSec;
+        if (typeof item.totalTokens === "number" && item.totalTokens > 0) {
+          stepTokens += item.totalTokens;
+          stepPrompt += typeof item.promptTokens === "number" && item.promptTokens > 0 ? item.promptTokens : 0;
+          stepCached += typeof item.cachedTokens === "number" && item.cachedTokens > 0 ? item.cachedTokens : 0;
+        }
+      }
+    } else if (item.kind === "usage" && !item.final) {
+      if (typeof item.totalTokens === "number" && item.totalTokens > 0) {
+        usageTokens += item.totalTokens;
+        usagePrompt += typeof item.promptTokens === "number" && item.promptTokens > 0 ? item.promptTokens : 0;
+        usageCached += typeof item.cachedTokens === "number" && item.cachedTokens > 0 ? item.cachedTokens : 0;
+      }
+    }
+  }
+
+  const totalElapsed = hasStepUsage ? stepElapsed + toolElapsed : toolElapsed;
+  const totalTokens = stepTokens > 0 ? stepTokens : usageTokens;
+  const promptTokens = stepTokens > 0 ? stepPrompt : usagePrompt;
+  const cachedTokens = stepTokens > 0 ? stepCached : usageCached;
+  const cachePct = promptTokens > 0 && cachedTokens > 0
+    ? Math.min(100, Math.round((cachedTokens / promptTokens) * 100))
+    : null;
+  const isRunning = runningTools > 0;
+
+  let text;
+  if (isRunning) {
+    text = toolCount > 0 ? `正在工作 … · 已执行 ${toolCount} 次工具` : "正在处理中…";
+  } else if (toolCount > 0) {
+    if (totalElapsed > 0 || totalTokens > 0) {
+      const parts = [];
+      if (totalElapsed > 0) parts.push(`已工作 ${formatElapsed(totalElapsed)}`);
+      parts.push(`执行 ${toolCount} 次工具`);
+      if (totalTokens > 0) {
+        parts.push(`消耗 ${formatTokens(totalTokens)} token${cachePct !== null ? `（缓存 ${cachePct}%）` : ""}`);
+      }
+      if (errorTools > 0) parts.push(`${errorTools} 项失败`);
+      text = parts.join(" · ");
+    } else {
+      text = `执行 ${toolCount} 次工具${errorTools > 0 ? ` · ${errorTools} 项失败` : ""}（点击展开过程）`;
+    }
+  } else {
+    const parts = [];
+    if (totalElapsed > 0) parts.push(`已思考 ${formatElapsed(totalElapsed)}`);
+    else if (thinkingCount > 0) parts.push("思考过程");
+    if (totalTokens > 0) {
+      parts.push(`消耗 ${formatTokens(totalTokens)} token${cachePct !== null ? `（缓存 ${cachePct}%）` : ""}`);
+    }
+    text = parts.length ? parts.join(" · ") : "运行过程";
+  }
+
+  return { text, isRunning, hasError: errorTools > 0, toolCount };
+}
+
 /** 一条对话条目；chat 给了才带“复制、引用、分支”等按钮。 */
 export function itemNode(item, { load, chat = null, folded = null } = {}) {
   if (item.kind === "tool") return toolNode(item, load ?? ((id) => chat.call("item", { item: id })), folded, Boolean(chat));
@@ -448,6 +543,7 @@ export class ChatPane {
     this.version = 0;
     this.meta = null;
     this.nodes = new Map(); // 条目 id → {item, node}
+    this.nodeItems = new WeakMap(); // DOM 节点 → item（供过程分组汇总使用）
     this.dirty = new Set();
     this.folded = new Set(); // 用户手动收起的改文件条目
     this.refs = new Map(); // 提到的写法 → {path, folder, size}；查过但不是工作区里的文件记 null
@@ -617,6 +713,7 @@ export class ChatPane {
     this.transcript.removeAttribute("aria-hidden");
     this.transcript.classList.toggle("hide-thinking", this.hideThinking);
     this.transcript.classList.toggle("hide-process", this.hideProcess);
+    this.#syncProcessGroups(this.transcript);
     this.session = id;
     this.version = cached.version;
     this.meta = cached.meta;
@@ -638,6 +735,7 @@ export class ChatPane {
     }
     this.showStatus(cached.status);
     this.refreshChat();
+    this.drawQuickTools();
     this.resetInput(false);
     if (this.pendingPrefix.length) this.#schedulePrefixRender();
   }
@@ -666,6 +764,15 @@ export class ChatPane {
       downloadPath(this.session, trigger.dataset.download);
     });
     this.suggestions = h("div.suggestions", { hidden: true });
+    this.processQuickBtn = h("button.icon-button.quick-toggle", {
+      type: "button",
+      onclick: () => this.setProcessHidden(!this.hideProcess),
+    });
+    this.suggestQuickBtn = h("button.icon-button.quick-toggle", {
+      type: "button",
+      onclick: (event) => this.openSuggestMenu(event.currentTarget),
+    });
+    this.composerQuickTools = h("div.composer-quick-tools", {}, this.processQuickBtn, this.suggestQuickBtn);
     this.goal = h("div.goal", { hidden: true });
     this.activity = h("div.activity", { role: "status", hidden: true });
     this.statusLabel = h("b.status-label");
@@ -705,13 +812,15 @@ export class ChatPane {
     this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后保留供补充或发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
+    this.composerMetaBar = h("div.composer-meta-bar", {}, this.ctxMeter, this.metrics);
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.prompt, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
       iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
       this.model, this.effort, this.permission,
-      h("span.spacer"), this.ctxMeter, this.metrics, this.stage, this.inject, this.stop, this.send), this.fileInput);
-    const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerBox);
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.suggestions, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, form);
+      h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.stop, this.send), this.fileInput);
+    const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, this.suggestions, form);
+    this.drawQuickTools();
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
     this.prompt.addEventListener("paste", (event) => this.onPaste(event));
@@ -742,14 +851,130 @@ export class ChatPane {
     return [processBtn, button];
   }
 
-  /** 隐藏/显示运行过程（工具行、思考过程、中间步耗时与用量），保留对话和最终总结耗时与用量。 */
+  /** 隐藏/显示运行过程（折叠/展开内联过程摘要组），保留对话和最终总结耗时与用量。 */
   setProcessHidden(hidden) {
     const stick = this.transcript ? this.atBottom() : false;
     this.hideProcess = Boolean(hidden);
     store("hideProcess", this.hideProcess ? true : null);
     this.transcript?.classList.toggle("hide-process", this.hideProcess);
+    this.#syncProcessGroups(this.transcript, { clearManual: true });
+    this.drawQuickTools();
     if (stick) this.toBottom();
     this.hooks.changed?.(this, {});
+  }
+
+  /** 更新输入框上方的两个图标快捷开关（只看对话 / 预测下一问）。 */
+  drawQuickTools() {
+    if (this.processQuickBtn) {
+      const hp = Boolean(this.hideProcess);
+      const pTitle = hp
+        ? "当前仅看对话（已折叠运行过程，保留最终总结耗时与用量）；点击展开过程"
+        : "只看对话（点击折叠运行过程，保留最终总结耗时与用量）";
+      this.processQuickBtn.className = "icon-button quick-toggle" + (hp ? " active" : "");
+      this.processQuickBtn.title = pTitle;
+      this.processQuickBtn.setAttribute("aria-label", hp ? "显示运行过程" : "只看对话");
+      this.processQuickBtn.setAttribute("aria-pressed", String(hp));
+      this.processQuickBtn.replaceChildren(icon(hp ? "chat" : "layers"));
+    }
+    if (this.suggestQuickBtn) {
+      const st = this.suggestState();
+      const active = st.enabled && !st.dismissed;
+      const sTitle = !st.enabled
+        ? (st.override === false ? "下一问建议：本会话已关闭（点击开启或调整）" : "下一问建议：已永久关闭（点击开启或调整）")
+        : st.dismissed
+          ? "下一问建议：本次已隐藏（点击重新显示或调整）"
+          : "下一问建议：已开启（点击关闭或调整）";
+      this.suggestQuickBtn.className = "icon-button quick-toggle" + (active ? " active" : " is-off");
+      this.suggestQuickBtn.title = sTitle;
+      this.suggestQuickBtn.setAttribute("aria-label", sTitle);
+      this.suggestQuickBtn.setAttribute("aria-pressed", String(active));
+      this.suggestQuickBtn.replaceChildren(icon("sparkles"));
+    }
+  }
+
+  #createProcessGroup() {
+    const dot = h("span.process-dot", { ariaHidden: "true", hidden: true });
+    const summary = h("span.process-summary");
+    const chevron = h("span.process-chevron", { ariaHidden: "true" }, "▸");
+    const toggle = h("button.process-toggle", {
+      type: "button",
+      ariaExpanded: String(!this.hideProcess),
+      onclick: (event) => {
+        event.stopPropagation();
+        const nextCollapsed = !group.classList.contains("collapsed");
+        group.dataset.manual = nextCollapsed ? "closed" : "open";
+        this.#applyGroupCollapsed(group);
+      },
+    }, chevron, dot, summary);
+    const body = h("div.process-body");
+    const group = h("div.process-group", {}, toggle, body);
+    this.#applyGroupCollapsed(group);
+    return group;
+  }
+
+  #applyGroupCollapsed(group) {
+    const manual = group.dataset.manual;
+    const collapsed = manual === "open" ? false : manual === "closed" ? true : this.hideProcess;
+    group.classList.toggle("collapsed", collapsed);
+    const toggle = group.firstElementChild;
+    if (toggle?.classList.contains("process-toggle")) {
+      toggle.setAttribute("aria-expanded", String(!collapsed));
+    }
+  }
+
+  #syncProcessGroups(container, { clearManual = false } = {}) {
+    if (!container) return;
+    for (const group of container.querySelectorAll(":scope > .process-group")) {
+      if (clearManual) delete group.dataset.manual;
+      this.#applyGroupCollapsed(group);
+    }
+  }
+
+  #refreshProcessGroup(group) {
+    if (!group) return;
+    const body = group.lastElementChild;
+    if (!body?.classList.contains("process-body")) return;
+    const items = [];
+    for (const child of body.children) {
+      const item = this.nodeItems.get(child);
+      if (item) items.push(item);
+    }
+    const { text, isRunning, hasError } = summarizeProcessItems(items);
+    group.classList.toggle("is-running", isRunning);
+    group.classList.toggle("has-error", hasError);
+    const toggle = group.firstElementChild;
+    const dot = toggle?.querySelector(".process-dot");
+    const summary = toggle?.querySelector(".process-summary");
+    if (dot) dot.hidden = !isRunning;
+    if (summary) summary.textContent = text;
+    if (toggle) toggle.title = isRunning ? "正在执行（点击展开或收起过程）" : "点击展开或收起运行过程";
+    this.#applyGroupCollapsed(group);
+  }
+
+  #mergeAdjacentProcessGroups(group) {
+    if (!group?.isConnected) return group;
+    let target = group;
+    const prev = target.previousElementSibling;
+    if (prev?.classList.contains("process-group")) {
+      const prevBody = prev.lastElementChild;
+      const curBody = target.lastElementChild;
+      if (prevBody && curBody) {
+        prevBody.append(...curBody.childNodes);
+        target.remove();
+        target = prev;
+      }
+    }
+    const next = target.nextElementSibling;
+    if (next?.classList.contains("process-group")) {
+      const targetBody = target.lastElementChild;
+      const nextBody = next.lastElementChild;
+      if (targetBody && nextBody) {
+        targetBody.append(...nextBody.childNodes);
+        next.remove();
+      }
+    }
+    this.#refreshProcessGroup(target);
+    return target;
   }
 
   /** 折叠/展开所有思考条目（💭），并记住选择。 */
@@ -785,12 +1010,14 @@ export class ChatPane {
     if (this.meta?.suggesting) this.dismissedSuggestions = "__pending__";
     else if (items.length) this.dismissedSuggestions = JSON.stringify(items);
     this.drawSuggestions();
+    this.drawQuickTools();
     this.hooks.changed?.(this, {});
   }
 
   restoreSuggestionsOnce() {
     this.dismissedSuggestions = null;
     this.drawSuggestions();
+    this.drawQuickTools();
     this.hooks.changed?.(this, {});
   }
 
@@ -807,6 +1034,7 @@ export class ChatPane {
       toast(enabled ? "已为本会话开启下一问建议" : "已为本会话关闭下一问建议");
     }
     this.drawSuggestions();
+    this.drawQuickTools();
     this.hooks.changed?.(this, {});
   }
 
@@ -1117,12 +1345,27 @@ export class ChatPane {
 
   #buildBatchFragment(items) {
     const frag = document.createDocumentFragment();
+    let group = null;
     for (const item of items) {
       const node = itemNode(item, { chat: this, folded: this.folded });
       this.nodes.set(item.id, { item, node });
+      this.nodeItems.set(node, item);
       this.#collectRefs(node);
-      frag.append(node);
+      if (isProcessItem(item)) {
+        if (!group) {
+          group = this.#createProcessGroup();
+          frag.append(group);
+        }
+        group.lastElementChild.append(node);
+      } else {
+        if (group) {
+          this.#refreshProcessGroup(group);
+          group = null;
+        }
+        frag.append(node);
+      }
     }
+    if (group) this.#refreshProcessGroup(group);
     return frag;
   }
 
@@ -1149,6 +1392,17 @@ export class ChatPane {
     const prevHeight = stick ? 0 : this.transcript.scrollHeight;
     const prevTop = stick ? 0 : this.transcript.scrollTop;
     const frag = this.#buildBatchFragment(slice);
+    const existingFirst = this.transcript.firstElementChild;
+    const fragLast = frag.lastElementChild;
+    if (existingFirst?.classList.contains("process-group") && fragLast?.classList.contains("process-group")) {
+      const existingBody = existingFirst.lastElementChild;
+      const fragBody = fragLast.lastElementChild;
+      if (existingBody && fragBody) {
+        existingBody.prepend(...fragBody.childNodes);
+        fragLast.remove();
+        this.#refreshProcessGroup(existingFirst);
+      }
+    }
     this.transcript.prepend(frag);
     if (stick) {
       this.transcript.scrollTop = this.transcript.scrollHeight;
@@ -1216,8 +1470,64 @@ export class ChatPane {
     const existing = this.nodes.get(item.id);
     const stuck = this.keepBottom(() => {
       const node = itemNode(item, { chat: this, folded: this.folded });
-      if (existing) existing.node.replaceWith(node);
-      else this.transcript.append(node);
+      this.nodeItems.set(node, item);
+      const nextIsProcess = isProcessItem(item);
+      if (existing) {
+        const oldNode = existing.node;
+        const parent = oldNode.parentElement;
+        const oldGroup = parent?.classList.contains("process-body") && parent.parentElement?.classList.contains("process-group")
+          ? parent.parentElement
+          : null;
+        if (oldGroup && nextIsProcess) {
+          oldNode.replaceWith(node);
+          this.#refreshProcessGroup(oldGroup);
+        } else if (oldGroup && !nextIsProcess) {
+          const prevSib = oldNode.previousElementSibling;
+          const nextSib = oldNode.nextElementSibling;
+          oldNode.remove();
+          if (!prevSib && !nextSib) {
+            oldGroup.replaceWith(node);
+          } else if (!nextSib) {
+            oldGroup.after(node);
+            this.#refreshProcessGroup(oldGroup);
+          } else if (!prevSib) {
+            oldGroup.before(node);
+            this.#refreshProcessGroup(oldGroup);
+          } else {
+            const afterGroup = this.#createProcessGroup();
+            const afterBody = afterGroup.lastElementChild;
+            let cursor = nextSib;
+            while (cursor) {
+              const following = cursor.nextElementSibling;
+              afterBody.append(cursor);
+              cursor = following;
+            }
+            oldGroup.after(node, afterGroup);
+            this.#refreshProcessGroup(oldGroup);
+            this.#refreshProcessGroup(afterGroup);
+          }
+        } else if (!oldGroup && !nextIsProcess) {
+          oldNode.replaceWith(node);
+        } else {
+          const group = this.#createProcessGroup();
+          group.lastElementChild.append(node);
+          oldNode.replaceWith(group);
+          this.#mergeAdjacentProcessGroups(group);
+        }
+      } else if (nextIsProcess) {
+        const last = this.transcript.lastElementChild;
+        if (last?.classList.contains("process-group")) {
+          last.lastElementChild.append(node);
+          this.#refreshProcessGroup(last);
+        } else {
+          const group = this.#createProcessGroup();
+          group.lastElementChild.append(node);
+          this.#refreshProcessGroup(group);
+          this.transcript.append(group);
+        }
+      } else {
+        this.transcript.append(node);
+      }
       this.nodes.set(item.id, { item, node });
       // 工具刚把文件写出来：之前查过“不存在”的结论作废
       if (item.kind === "tool" && item.file && item.status === "success" && this.refs.get(item.file) === null) this.recheckRefs();
@@ -1370,6 +1680,12 @@ export class ChatPane {
   /** Ctrl+O：一次展开或收起本面板的全部工具详情与长提示。 */
   setExpanded(expand) {
     this.flushPrefix();
+    if (expand && this.transcript) {
+      for (const group of this.transcript.querySelectorAll(":scope > .process-group.collapsed")) {
+        group.dataset.manual = "open";
+        this.#applyGroupCollapsed(group);
+      }
+    }
     for (const { item, node } of this.nodes.values()) {
       if (item.kind === "tool" && item.status !== "running") node._setDetailsOpen?.(expand, true);
       if (item.kind === "system" && node.matches?.("details")) node.open = expand;
@@ -1409,6 +1725,7 @@ export class ChatPane {
     this.drawStaged();
     this.drawSend();
     this.drawSuggestions();
+    this.drawQuickTools();
   }
 
   /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击打开统计面板。 */

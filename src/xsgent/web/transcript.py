@@ -78,6 +78,8 @@ class Item:
             elapsed=format_elapsed(elapsed, precise=True) if elapsed and elapsed >= 0.05 else "",
             hiddenLines=max(0, len(result.splitlines()) - 1),
         )
+        if elapsed is not None and elapsed > 0:
+            self.data["elapsedSec"] = round(elapsed, 3)
         change = change_view(self.call, result)
         if change is not None:  # 改文件：增删随条目一起下发，浏览器默认展开
             change_data: dict[str, Any] = {
@@ -394,7 +396,14 @@ class WebRenderer:
             self._session.usage_history[-1].tok_per_s if self._session.usage_history else None
         )
         text = self._usage_text(turn_usage, total_usage, None, tok_per_s)
-        self._usage = (self._add("usage", {"text": text}), turn_usage, total_usage, tok_per_s)
+        usage_data: dict[str, Any] = {
+            "text": text,
+            "promptTokens": turn_usage.prompt_tokens,
+            "completionTokens": turn_usage.completion_tokens,
+            "totalTokens": turn_usage.total_tokens,
+            "cachedTokens": turn_usage.cached_tokens,
+        }
+        self._usage = (self._add("usage", usage_data), turn_usage, total_usage, tok_per_s)
         if self._on_usage_updated is not None:
             self._on_usage_updated()
 
@@ -487,6 +496,12 @@ class WebRenderer:
                 "text": message,
                 "open": opens_by_default(message),
                 "stepUsage": True,
+                "elapsedSec": round(max(0.0, elapsed), 3),
+                "promptTokens": usage.prompt_tokens,
+                "completionTokens": usage.completion_tokens,
+                "totalTokens": usage.total_tokens,
+                "cachedTokens": usage.cached_tokens,
+                "reasoningTokens": usage.reasoning_tokens,
             },
         )
     def stop_status(self, *, completed: bool = True, show_elapsed: bool = True) -> None:
@@ -513,6 +528,7 @@ class WebRenderer:
             item.data.pop("intermediate", None)
             if (self._elapsed or 0) >= 0.05:
                 item.data["text"] = self._usage_text(turn, total, self._elapsed, tok_per_s)
+                item.data["elapsedSec"] = round(self._elapsed or 0.0, 3)
             self._update(item)
         for item in self._pending.values():  # 被中断的调用不再显示执行中
             item.finish("（没有记录到结果）")

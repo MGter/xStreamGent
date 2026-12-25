@@ -6,7 +6,7 @@
 import { api, callHere, state } from "./api.js";
 import { hintsOpen, isEditable } from "./hints.js";
 import { Layout } from "./layout.js";
-import { attempt, h, icon, iconButton, store } from "./util.js";
+import { attempt, formatElapsed, h, icon, iconButton, relativeTime, store } from "./util.js";
 
 const RIGHT_PANELS_KEY = "right-panels-v1";
 const MAX_SAVED_SESSIONS = 200;
@@ -46,13 +46,86 @@ const PICKER_ITEMS = [
   { id: "audit", label: "审计", glyph: "chart", desc: "会话行为审计与导出" },
 ];
 
+const TASK_PHASE_LABELS = {
+  thinking: "思考中",
+  responding: "输出中",
+  reading: "读取中",
+  searching: "检索中",
+  editing: "编辑中",
+  executing: "执行中",
+  verifying: "校验中",
+  delegating: "委派中",
+  compacting: "压缩中",
+  awaiting_approval: "待审批",
+  done: "已完成",
+  error: "出错",
+  idle: "空闲",
+};
+
+function taskStatusGlyph(stateKind) {
+  if (stateKind === "running") return h("span.sa-pulse.running", { ariaHidden: "true" });
+  if (stateKind === "approval") return h("span.ov-task-mark.approval", { ariaHidden: "true" }, "⏸");
+  if (stateKind === "done" || stateKind === "completed") return h("span.sa-status-mark.completed", { ariaHidden: "true" }, "✓");
+  if (stateKind === "failed" || stateKind === "timeout") return h("span.sa-status-mark.error", { ariaHidden: "true" }, "✕");
+  if (stateKind === "cancelled") return h("span.sa-status-mark.cancelled", { ariaHidden: "true" }, "–");
+  return h("span.sa-status-mark.idle", { ariaHidden: "true" }, "·");
+}
+
+function taskPhaseGlyph(phaseKind) {
+  switch (phaseKind) {
+    case "thinking":
+    case "compacting":
+      return h("span.sa-think-dots", { ariaHidden: "true" }, h("span"), h("span"), h("span"));
+    case "responding":
+      return h("span.sa-cursor", { ariaHidden: "true" });
+    case "reading":
+      return h("span.sa-mini-scan", { ariaHidden: "true" }, h("span"));
+    case "searching":
+      return h("span.sa-search-glyph", { ariaHidden: "true" }, icon("search"));
+    case "editing":
+      return h("span.sa-edit-glyph", { ariaHidden: "true" }, "✎");
+    case "executing":
+    case "verifying":
+      return h("span.sa-spin", { ariaHidden: "true" });
+    case "delegating":
+      return h("span.sa-delegate-glyph", { ariaHidden: "true" }, "⇢");
+    case "awaiting_approval":
+      return h("span.sa-wait-glyph", { ariaHidden: "true" }, "⏸");
+    case "done":
+      return h("span.sa-done-glyph", { ariaHidden: "true" }, "✓");
+    case "error":
+      return h("span.sa-err-glyph", { ariaHidden: "true" }, "✕");
+    default:
+      return null;
+  }
+}
+
+function projectTail(row) {
+  const place = String(row.place || row.workspace || "");
+  const name = place.split("/").filter(Boolean).pop() || place;
+  return row.remote ? `${row.remote}:${name}` : name;
+}
+
 export class Inspector {
-  constructor(host, { types, onPanelChange, onOpenFile, onOpenSession, onCollapse, onToggleMaximize, getSessions, getSubagents }) {
+  constructor(host, {
+    types,
+    onPanelChange,
+    onOpenFile,
+    onOpenSession,
+    onNewSession,
+    onPrefetchSession,
+    onCollapse,
+    onToggleMaximize,
+    getSessions,
+    getSubagents,
+  }) {
     this.host = host;
     this.baseTypes = types;
     this.onPanelChange = onPanelChange;
     this.onOpenFile = onOpenFile;
     this.onOpenSession = onOpenSession;
+    this.onNewSession = onNewSession;
+    this.onPrefetchSession = onPrefetchSession;
     this.onCollapse = onCollapse;
     this.onToggleMaximize = onToggleMaximize;
     this.getSessions = getSessions;
@@ -64,6 +137,8 @@ export class Inspector {
     this.#saveTimers = new Map();
     this.#loadLocalStates();
     this.launchers = new Set(); // 当前打开的 launcher 实例
+    this.taskLive = new Map(); // sessionId -> { live, syncedAt }
+    this.taskTick = 0;
     this.gitChanges = [];
     this.gitBranch = "";
     this.gitCache = new Map(); // rootKey -> { branch, changes, at }
@@ -362,36 +437,223 @@ export class Inspector {
             h("span.ov-label", {}, hit.path)))));
       }
 
-      const sessions = (this.getSessions() ?? []).filter((row) => row.badge);
+      const allSessions = (this.getSessions() ?? []).filter((row) => !row.archived);
+      const currentId = state.meta?.id ?? "";
       const subagents = this.getSubagents() ?? [];
-      const bgRows = [
-        ...sessions.map((row) => ({
-          kind: "session",
-          label: row.title === row.id.slice(-8) ? "新会话" : row.title,
-          status: row.badge.kind,
-          meta: row.badge.text,
-          onclick: () => this.onOpenSession(row.id),
-        })),
-        ...subagents.map((row) => ({
-          kind: "agent",
-          label: `${row.label} · ${row.description}`,
-          status: row.status,
-          meta: row.state,
-          onclick: () => pick("agents"),
-        })),
-      ].filter((item) => !needle || `${item.label} ${item.meta}`.toLowerCase().includes(needle));
 
-      if (bgRows.length || !needle) {
-        sections.push(h("div.ov-group", {},
-          h("div.ov-heading", {}, h("span", {}, "后台任务"), h("span.ov-count", {}, String(bgRows.length))),
-          ...(bgRows.length
-            ? bgRows.slice(0, 8).map((row) =>
-                h("button.ov-item", { type: "button", title: row.label, onclick: row.onclick },
-                  h("span.ov-badge." + row.status),
-                  h("span.ov-label", {}, row.label),
-                  h("span.ov-meta", {}, row.meta)))
-            : [h("p.ov-empty", {}, "暂无运行中的任务或子代理")])));
+      const resolveLive = (row) => {
+        const pushed = this.taskLive.get(row.id);
+        if (pushed?.live) return pushed;
+        if (row.live) return { live: row.live, syncedAt: this.lastSessionsSyncAt || performance.now() };
+        if (row.badge) {
+          const k = row.badge.kind;
+          return {
+            live: {
+              state: k,
+              unread: k === "done" || k === "failed",
+              phaseKind: k === "approval" ? "awaiting_approval" : k === "running" ? "thinking" : k === "failed" ? "error" : k === "done" ? "done" : "idle",
+              label: row.badge.text,
+              detail: k === "done" || k === "failed" ? "待查看结果" : "",
+              elapsed: null,
+              staged: 0,
+              queued: 0,
+              runningSubagents: 0,
+            },
+            syncedAt: performance.now(),
+          };
+        }
+        return {
+          live: { state: "idle", unread: false, phaseKind: "idle", label: "空闲", detail: "", elapsed: null, staged: 0, queued: 0, runningSubagents: 0 },
+          syncedAt: performance.now(),
+        };
+      };
+
+      const activeCards = [];
+      const activeIds = new Set();
+      let hasRunning = false;
+      let hasUnread = false;
+
+      const activePriority = (st, unread) => {
+        if (st === "approval") return 0;
+        if (st === "running") return 1;
+        if (unread && st === "failed") return 2;
+        if (unread) return 3;
+        return 4;
+      };
+
+      for (const row of allSessions) {
+        const entry = resolveLive(row);
+        const live = entry.live;
+        const isRunning = live.state === "running" || live.state === "approval";
+        const isUnread = Boolean(live.unread) && row.id !== currentId;
+        if (!isRunning && !isUnread) continue;
+        if (isRunning) hasRunning = true;
+        if (isUnread) hasUnread = true;
+        activeIds.add(row.id);
+        const title = row.title === row.id.slice(-8) ? "新会话" : row.title;
+        const proj = projectTail(row);
+        const label = live.label || TASK_PHASE_LABELS[live.phaseKind] || (isRunning ? "运行中" : "已完成");
+        const detail = live.detail || (isUnread ? "待查看结果" : "");
+        const extras = [];
+        if (live.runningSubagents > 0) extras.push(`${live.runningSubagents} 子代理`);
+        if (live.staged > 0) extras.push(`暂存 ${live.staged}`);
+        if (live.queued > 0) extras.push(`排队 ${live.queued}`);
+        activeCards.push({
+          kind: "session",
+          id: row.id,
+          priority: activePriority(live.state, isUnread),
+          updated: row.updated,
+          title,
+          proj,
+          state: live.state,
+          phaseKind: live.phaseKind,
+          label,
+          detail,
+          extras,
+          elapsed: isRunning ? live.elapsed : null,
+          syncedAt: entry.syncedAt,
+          isUnread,
+          isCurrent: row.id === currentId,
+          onclick: () => this.onOpenSession(row.id),
+          onhover: () => this.onPrefetchSession?.(row.id),
+        });
       }
+
+      for (const sa of subagents) {
+        if (sa.status !== "running") continue;
+        hasRunning = true;
+        activeCards.push({
+          kind: "agent",
+          id: `sa:${sa.id}`,
+          priority: 1.5,
+          updated: Date.now() / 1000,
+          title: `${sa.label} · ${sa.description || "子代理"}`,
+          proj: "子代理",
+          state: "running",
+          phaseKind: sa.phaseKind || "executing",
+          label: sa.state || "运行中",
+          detail: sa.detail || "",
+          extras: sa.model ? [sa.model] : [],
+          elapsed: typeof sa.elapsed === "number" ? sa.elapsed : null,
+          syncedAt: performance.now(),
+          isUnread: false,
+          isCurrent: false,
+          onclick: () => pick("agents"),
+          onhover: null,
+        });
+      }
+
+      activeCards.sort((a, b) => a.priority - b.priority || b.updated - a.updated);
+      const filteredActive = needle
+        ? activeCards.filter((item) => `${item.title} ${item.proj} ${item.label} ${item.detail}`.toLowerCase().includes(needle))
+        : activeCards;
+
+      const buildTaskCard = (item, { recent = false } = {}) => {
+        const pillCls = item.state === "approval" ? "approval"
+          : item.state === "running" ? "running"
+          : item.state === "failed" ? "error"
+          : item.state === "done" ? "done"
+          : item.state === "cancelled" ? "cancelled"
+          : "idle";
+        const elapsedText = item.elapsed !== null && item.elapsed !== undefined
+          ? formatElapsed(Math.max(0, item.elapsed + (performance.now() - item.syncedAt) / 1000))
+          : "";
+        const rightMeta = recent
+          ? h("span.ov-task-time", {}, relativeTime(item.updated))
+          : elapsedText
+            ? h("span.ov-task-time", {
+              "data-elapsed-base": String(item.elapsed),
+              "data-elapsed-sync": String(item.syncedAt),
+            }, elapsedText)
+            : item.isUnread
+              ? h("span.ov-task-check", {}, "待查看")
+              : h("span.ov-task-time", {}, relativeTime(item.updated));
+        const subParts = [];
+        if (!recent && item.detail) {
+          subParts.push(h("span.ov-task-detail", {}, `› ${item.detail}`));
+        }
+        subParts.push(h("span.ov-task-proj", {}, item.proj));
+        if (item.extras?.length) {
+          subParts.push(h("span.ov-task-extra", {}, item.extras.join(" · ")));
+        }
+        const props = {
+          type: "button",
+          title: `${item.title}\n${item.proj} · ${item.label}${item.detail ? `\n${item.detail}` : ""}`,
+          onclick: item.onclick,
+        };
+        if (item.onhover) {
+          props.onpointerenter = item.onhover;
+          props.onfocus = item.onhover;
+        }
+        return h("button.ov-task-card.state-" + pillCls + (item.isUnread ? ".is-unread" : ""), props,
+          h("div.ov-task-head", {},
+            taskStatusGlyph(item.state),
+            h("span.ov-task-title", {}, item.title),
+            h("span.ov-task-pill." + pillCls, {},
+              taskPhaseGlyph(item.phaseKind),
+              h("span", {}, item.label))),
+          h("div.ov-task-foot", {},
+            h("span.ov-task-sub", {}, ...subParts),
+            rightMeta));
+      };
+
+      // 无运行且无待查看任务时自动隐藏该区块
+      if (filteredActive.length) {
+        const headingText = hasRunning && hasUnread ? "正在运行 · 待查看" : hasRunning ? "正在运行" : "待查看";
+        sections.push(h("div.ov-group.ov-tasks-active", {},
+          h("div.ov-heading", {}, h("span", {}, headingText), h("span.ov-count", {}, String(filteredActive.length))),
+          h("div.ov-task-list", {}, ...filteredActive.slice(0, 6).map((item) => buildTaskCard(item)))));
+      }
+
+      // 最近任务：排除当前会话和已在上方活跃框的会话，留 3 个快速跳转槽位
+      const recentCandidates = allSessions
+        .filter((row) => row.id !== currentId && !activeIds.has(row.id))
+        .sort((a, b) => b.updated - a.updated)
+        .map((row) => {
+          const entry = resolveLive(row);
+          const live = entry.live;
+          const title = row.title === row.id.slice(-8) ? "新会话" : row.title;
+          const proj = projectTail(row);
+          const extras = [];
+          if (live.staged > 0) extras.push(`暂存 ${live.staged}`);
+          if (live.queued > 0) extras.push(`排队 ${live.queued}`);
+          return {
+            kind: "session",
+            id: row.id,
+            updated: row.updated,
+            title,
+            proj,
+            state: live.state,
+            phaseKind: live.phaseKind,
+            label: live.label || TASK_PHASE_LABELS[live.phaseKind] || "空闲",
+            detail: "",
+            extras,
+            elapsed: null,
+            syncedAt: entry.syncedAt,
+            isUnread: false,
+            onclick: () => this.onOpenSession(row.id),
+            onhover: () => this.onPrefetchSession?.(row.id),
+          };
+        })
+        .filter((item) => !needle || `${item.title} ${item.proj} ${item.label}`.toLowerCase().includes(needle));
+
+      const recentTop = recentCandidates.slice(0, 3);
+      if (recentTop.length || !needle) {
+        const slots = recentTop.map((item) => buildTaskCard(item, { recent: true }));
+        if (!needle) {
+          while (slots.length < 3) {
+            slots.push(h("button.ov-task-slot-empty", {
+              type: "button",
+              title: "新建会话",
+              onclick: () => this.onNewSession?.(),
+            }, icon("plus"), h("span", {}, "空闲槽位 · 点击新建会话")));
+          }
+        }
+        sections.push(h("div.ov-group.ov-tasks-recent", {},
+          h("div.ov-heading", {}, h("span", {}, "最近任务"), h("span.ov-count", {}, `${recentTop.length}/3`)),
+          h("div.ov-task-list", {}, ...slots)));
+      }
+      this.#syncTaskTicker(hasRunning);
 
       const goal = state.meta?.goal;
       if (goal && (!needle || `${goal.text} 目标 goal`.toLowerCase().includes(needle))) {
@@ -425,6 +687,7 @@ export class Inspector {
       destroy: () => {
         clearTimeout(searchTimer);
         this.launchers.delete(instance);
+        if (!this.launchers.size) this.#syncTaskTicker(false);
       },
     };
     this.launchers.add(instance);
@@ -514,6 +777,62 @@ export class Inspector {
       return;
     }
     this.addLauncher();
+  }
+
+  #syncTaskTicker(active) {
+    const shouldRun = Boolean(active) && this.launchers.size > 0;
+    if (shouldRun && !this.taskTick) {
+      this.taskTick = setInterval(() => {
+        if (!this.launchers.size) {
+          this.#syncTaskTicker(false);
+          return;
+        }
+        const now = performance.now();
+        for (const launcher of this.launchers) {
+          for (const el of launcher.el.querySelectorAll("[data-elapsed-base]")) {
+            const base = Number(el.dataset.elapsedBase);
+            const sync = Number(el.dataset.elapsedSync);
+            if (Number.isFinite(base) && Number.isFinite(sync)) {
+              el.textContent = formatElapsed(Math.max(0, base + (now - sync) / 1000));
+            }
+          }
+        }
+      }, 1000);
+    } else if (!shouldRun && this.taskTick) {
+      clearInterval(this.taskTick);
+      this.taskTick = 0;
+    }
+  }
+
+  /** 收到 sessions.list 更新时同步各会话的内存实时状态并重绘新建面板。 */
+  syncSessionsLive(rows) {
+    const now = performance.now();
+    this.lastSessionsSyncAt = now;
+    const seen = new Set();
+    for (const row of rows ?? []) {
+      seen.add(row.id);
+      if (row.live) this.taskLive.set(row.id, { live: row.live, syncedAt: now });
+      else this.taskLive.delete(row.id);
+    }
+    for (const id of [...this.taskLive.keys()]) {
+      if (!seen.has(id)) this.taskLive.delete(id);
+    }
+    this.renderLaunchers();
+  }
+
+  /** 收到后端轻量 taskStatus 广播时实时刷新后台运行中/待查看会话卡片。 */
+  updateTaskStatus(tasks) {
+    const now = performance.now();
+    const incoming = tasks && typeof tasks === "object" ? tasks : {};
+    for (const [id, live] of Object.entries(incoming)) {
+      this.taskLive.set(id, { live, syncedAt: now });
+    }
+    for (const [id, entry] of [...this.taskLive.entries()]) {
+      if (!incoming[id] && entry.live && (entry.live.state === "running" || entry.live.state === "approval" || entry.live.unread)) {
+        this.taskLive.delete(id);
+      }
+    }
+    this.renderLaunchers();
   }
 
   renderLaunchers() {
