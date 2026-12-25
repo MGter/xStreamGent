@@ -11,7 +11,7 @@ import { addApproval, dropApprovals, helpDialog, pickRemote, promptText, remoteD
 import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
-import { metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
+import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
 import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
@@ -201,6 +201,8 @@ const inspector = new Inspector(rightSidebar, {
   },
   onToggleMaximize: () => setRightMax(!ui.rightMax),
 });
+
+onMetricsChange(() => inspector.updateMetrics());
 
 function openRightTab(tab, focusPanel = false) {
   if (!ui.rightOpen) setRightOpen(true);

@@ -924,6 +924,63 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 .ov-quick-tile .icon { color: var(--dim); }
 .ov-quick-tile .ov-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-quick-tile .ov-meta { font-size: 10.5px; color: var(--dim); font-variant-numeric: tabular-nums; flex: none; }
+.ov-metrics-group { container-type: inline-size; }
+.ov-metrics-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.ov-heading-link {
+  min-height: 0;
+  padding: 1px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  transition: color .12s ease, background-color .12s ease;
+}
+.ov-heading-link:hover { color: var(--fg); background: var(--boost); }
+.ov-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line-soft);
+  font-variant-numeric: tabular-nums;
+}
+.ov-metrics-grid > * + * { border-top: none; }
+.ov-metrics-card {
+  width: 100%;
+  background: var(--card-inner);
+  border: none;
+  border-radius: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 2px;
+  min-width: 0;
+  min-height: 0;
+  text-align: left;
+  color: var(--fg);
+  font-weight: 400;
+  white-space: normal;
+  transition: background-color .12s ease;
+}
+.ov-metrics-card:hover { background: var(--boost); }
+.ov-metrics-card:active { transform: none; }
+.ov-metrics-card:focus-visible { outline-offset: -2px; }
+.ov-metrics-card.metric-gauge-card { flex-direction: row; align-items: center; gap: 8px; }
+.ov-metrics-card .metric-label { font-size: 11px; }
+.ov-metrics-card .metric-value { font-size: 16px; line-height: 1.2; }
+.ov-metrics-card .metric-sub { font-size: 11px; line-height: 1.35; }
+.ov-metrics-card .gauge-svg { width: 46px; height: 46px; }
+.ov-metrics-card .ctx-track { margin: 2px 0; height: 5px; }
+@container (max-width: 260px) {
+  .ov-metrics-grid { grid-template-columns: 1fr; }
+}
+@container (min-width: 560px) {
+  .ov-metrics-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .ov-file-row {
   display: flex;
   align-items: center;

@@ -6,6 +6,7 @@
 import { api, callHere, state } from "./api.js";
 import { hintsOpen, isEditable } from "./hints.js";
 import { Layout } from "./layout.js";
+import { buildMetricsKpiGrid, fmtRate, getMetricsState } from "./metrics.js";
 import { attempt, formatElapsed, h, icon, iconButton, relativeTime, store } from "./util.js";
 
 const RIGHT_PANELS_KEY = "right-panels-v1";
@@ -400,6 +401,25 @@ export class Inspector {
       this.layout.replace(pane.id, type, {});
     };
 
+    let metricsGroup = null;
+    const METRICS_KEYWORDS = "统计 用量 速率 tok 缓存 命中 上下文 窗口 费用 metrics cache speed context";
+    const buildMetricsSection = (needle) => {
+      const { data, liveRate } = getMetricsState();
+      if (!data) return null;
+      if (needle && !METRICS_KEYWORDS.includes(needle)) return null;
+      return h("div.ov-group.ov-metrics-group", {},
+        h("div.ov-heading", {},
+          h("span.ov-metrics-title", {},
+            h("span", {}, "会话统计"),
+            liveRate > 0 ? h("span.live-pill", {}, `⚡ ${fmtRate(liveRate)}`) : null),
+          h("button.ov-heading-link", {
+            type: "button",
+            title: "打开完整统计面板（含走势图与逐次明细）",
+            onclick: () => pick("metrics"),
+          }, "详情 →")),
+        buildMetricsKpiGrid(data, liveRate, { compact: true, onOpen: () => pick("metrics") }));
+    };
+
     const render = () => {
       const needle = query.toLowerCase();
       const sections = [];
@@ -437,6 +457,9 @@ export class Inspector {
             icon(hit.folder ? "folder" : "file"),
             h("span.ov-label", {}, hit.path))))));
       }
+
+      metricsGroup = buildMetricsSection(needle);
+      if (metricsGroup) sections.push(metricsGroup);
 
       const allSessions = (this.getSessions() ?? []).filter((row) => !row.archived);
       const currentId = state.meta?.id ?? "";
@@ -719,9 +742,20 @@ export class Inspector {
       list.replaceChildren(...sections);
     };
 
+    const updateMetrics = () => {
+      const next = buildMetricsSection(query.toLowerCase());
+      if (metricsGroup?.isConnected && next) {
+        metricsGroup.replaceWith(next);
+        metricsGroup = next;
+      } else if (Boolean(metricsGroup) !== Boolean(next)) {
+        render();
+      }
+    };
+
     const instance = {
       el: view,
       render,
+      updateMetrics,
       focus: () => search.focus(),
       destroy: () => {
         clearTimeout(searchTimer);
@@ -876,6 +910,10 @@ export class Inspector {
 
   renderLaunchers() {
     for (const launcher of this.launchers) launcher.render();
+  }
+
+  updateMetrics() {
+    for (const launcher of this.launchers) launcher.updateMetrics();
   }
 
   updateCounts() {

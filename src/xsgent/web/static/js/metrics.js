@@ -12,6 +12,26 @@ metricsPanel.append(head, body);
 
 let currentData = null;
 let currentLiveRate = 0;
+const metricsListeners = new Set();
+
+function notifyMetricsListeners() {
+  for (const fn of metricsListeners) {
+    try {
+      fn(currentData, currentLiveRate);
+    } catch {
+      // 单个监听者异常不影响其他视图刷新
+    }
+  }
+}
+
+export function onMetricsChange(listener) {
+  metricsListeners.add(listener);
+  return () => metricsListeners.delete(listener);
+}
+
+export function getMetricsState() {
+  return { data: currentData, liveRate: currentLiveRate };
+}
 
 function svgEl(tag, attrs = {}, ...children) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -318,6 +338,56 @@ function requestTable(series) {
   );
 }
 
+/** 构建 4 张核心 KPI 卡片（总用量 / 速率 / 缓存命中 / 上下文窗口），供统计面板与右侧新建面板共用。 */
+export function buildMetricsKpiGrid(data, liveRate = 0, { compact = false, onOpen = null } = {}) {
+  const { usage, cache, speed, context, cost } = data;
+  const shownRate = liveRate > 0 ? liveRate : speed.latestTokPerSec;
+  const ctxPct = context.ratio !== null && context.ratio !== undefined ? Math.min(1, Math.max(0, context.ratio)) : null;
+  const ctxColor = ctxPct === null ? "var(--blue)" : ctxPct >= 0.8 ? "var(--red)" : ctxPct >= 0.6 ? "var(--yellow)" : "var(--blue)";
+
+  const cardTag = onOpen ? "button" : "div";
+  const baseCls = compact ? "ov-metrics-card" : "metric-card";
+  const makeCard = (extraCls, title, ...children) => {
+    const props = onOpen
+      ? { type: "button", title: `${title} · 点击打开统计详情`, onclick: onOpen }
+      : {};
+    return h(`${cardTag}.${baseCls}${extraCls ? `.${extraCls}` : ""}`, props, ...children);
+  };
+
+  const gridCls = compact ? "div.ov-box.ov-metrics-grid" : "div.metrics-grid";
+  return h(gridCls, {},
+    makeCard("", "总用量",
+      h("span.metric-label", {}, "总用量"),
+      h("b.metric-value", {}, fmtCount(usage.total)),
+      h("div.metric-sub.dim", {}, `↑ ${fmtCount(usage.prompt)} · ↓ ${fmtCount(usage.completion)}`),
+      usage.subagentTotal > 0 ? h("div.metric-sub.dim", {}, `子代理 +${fmtCount(usage.subagentTotal)}`) : null,
+      cost ? h("div.metric-sub.accent", {}, cost.saved > 0 ? `${cost.formatted}（省 ${cost.currency} ${cost.saved.toFixed(4)}）` : cost.formatted) : null,
+    ),
+    makeCard("", liveRate > 0 ? "实时速率" : "生成速率",
+      h("span.metric-label", {}, liveRate > 0 ? "实时速率" : "生成速率"),
+      h("b.metric-value.primary", {}, fmtRate(shownRate)),
+      h("div.metric-sub.dim", {}, `均值 ${fmtRate(speed.avgTokPerSec)} · 峰值 ${fmtRate(speed.peakTokPerSec)}`),
+      h("div.metric-sub.dim", {}, `首字 ${fmtMs(speed.avgTtftMs)}${speed.p95TtftMs !== null ? ` · P95 ${fmtMs(speed.p95TtftMs)}` : ""}`),
+    ),
+    makeCard("metric-gauge-card", "缓存命中",
+      cacheGauge(cache.hitRate),
+      h("div.metric-gauge-meta", {},
+        h("span.metric-label", {}, "缓存命中"),
+        h("div.metric-sub", {}, `命中 ${fmtCount(cache.cachedTokens)}`),
+        h("div.metric-sub.dim", {}, `新输入 ${fmtCount(cache.uncachedTokens)}`),
+        cache.breakCount > 0 ? h("div.metric-sub.warning", {}, `前缀变动 ${cache.breakCount} 次`) : h("div.metric-sub.dim", {}, "前缀稳定"),
+      ),
+    ),
+    makeCard("", "上下文窗口",
+      h("span.metric-label", {}, "上下文窗口"),
+      h("b.metric-value", {}, ctxPct !== null ? `${(ctxPct * 100).toFixed(1)}%` : fmtCount(context.current)),
+      ctxPct !== null ? h("div.bar-track.ctx-track", {}, h("div.bar-fill", { style: `width:${(ctxPct * 100).toFixed(1)}%;background:${ctxColor}` })) : null,
+      h("div.metric-sub.dim", {}, context.max ? `${fmtCount(context.current)} / ${fmtCount(context.max)}` : `估算 ${fmtCount(context.estimated)}`),
+      h("div.metric-sub.dim", {}, `${speed.requestCount} 次请求${context.compactions ? ` · 压缩 ${context.compactions} 次` : ""}`),
+    ),
+  );
+}
+
 function draw() {
   const data = currentData;
   head.replaceChildren(
@@ -330,44 +400,8 @@ function draw() {
     body.replaceChildren(h("p.dim.empty", {}, "打开会话后自动展示用量、速率与缓存可视化统计。"));
     return;
   }
-  const { usage, cache, speed, context, cost, tools, series } = data;
-
-  // 4 张 KPI 卡片
-  const shownRate = currentLiveRate > 0 ? currentLiveRate : speed.latestTokPerSec;
-  const ctxPct = context.ratio !== null && context.ratio !== undefined ? Math.min(1, Math.max(0, context.ratio)) : null;
-  const ctxColor = ctxPct === null ? "var(--blue)" : ctxPct >= 0.8 ? "var(--red)" : ctxPct >= 0.6 ? "var(--yellow)" : "var(--blue)";
-
-  const kpis = h("div.metrics-grid", {},
-    h("div.metric-card", {},
-      h("span.metric-label", {}, "总用量"),
-      h("b.metric-value", {}, fmtCount(usage.total)),
-      h("div.metric-sub.dim", {}, `↑ ${fmtCount(usage.prompt)} · ↓ ${fmtCount(usage.completion)}`),
-      usage.subagentTotal > 0 ? h("div.metric-sub.dim", {}, `子代理 +${fmtCount(usage.subagentTotal)}`) : null,
-      cost ? h("div.metric-sub.accent", {}, cost.saved > 0 ? `${cost.formatted}（省 ${cost.currency} ${cost.saved.toFixed(4)}）` : cost.formatted) : null,
-    ),
-    h("div.metric-card", {},
-      h("span.metric-label", {}, currentLiveRate > 0 ? "实时速率" : "生成速率"),
-      h("b.metric-value.primary", {}, fmtRate(shownRate)),
-      h("div.metric-sub.dim", {}, `均值 ${fmtRate(speed.avgTokPerSec)} · 峰值 ${fmtRate(speed.peakTokPerSec)}`),
-      h("div.metric-sub.dim", {}, `首字 ${fmtMs(speed.avgTtftMs)}${speed.p95TtftMs !== null ? ` · P95 ${fmtMs(speed.p95TtftMs)}` : ""}`),
-    ),
-    h("div.metric-card.metric-gauge-card", {},
-      cacheGauge(cache.hitRate),
-      h("div.metric-gauge-meta", {},
-        h("span.metric-label", {}, "缓存命中"),
-        h("div.metric-sub", {}, `命中 ${fmtCount(cache.cachedTokens)}`),
-        h("div.metric-sub.dim", {}, `新输入 ${fmtCount(cache.uncachedTokens)}`),
-        cache.breakCount > 0 ? h("div.metric-sub.warning", {}, `前缀变动 ${cache.breakCount} 次`) : h("div.metric-sub.dim", {}, "前缀稳定"),
-      ),
-    ),
-    h("div.metric-card", {},
-      h("span.metric-label", {}, "上下文窗口"),
-      h("b.metric-value", {}, ctxPct !== null ? `${(ctxPct * 100).toFixed(1)}%` : fmtCount(context.current)),
-      ctxPct !== null ? h("div.bar-track.ctx-track", {}, h("div.bar-fill", { style: `width:${(ctxPct * 100).toFixed(1)}%;background:${ctxColor}` })) : null,
-      h("div.metric-sub.dim", {}, context.max ? `${fmtCount(context.current)} / ${fmtCount(context.max)}` : `估算 ${fmtCount(context.estimated)}`),
-      h("div.metric-sub.dim", {}, `${speed.requestCount} 次请求${context.compactions ? ` · 压缩 ${context.compactions} 次` : ""}`),
-    ),
-  );
+  const { usage, cache, speed, context, tools, series } = data;
+  const kpis = buildMetricsKpiGrid(data, currentLiveRate);
 
   const contextCard = barListCard(
     "上下文构成（估算 tokens）",
@@ -421,6 +455,7 @@ function draw() {
 export function showMetrics(data) {
   currentData = data ?? null;
   draw();
+  notifyMetricsListeners();
 }
 
 export function setLiveRate(rate) {
@@ -428,6 +463,7 @@ export function setLiveRate(rate) {
   if (next === currentLiveRate) return;
   currentLiveRate = next;
   if (metricsPanel.isConnected) draw();
+  notifyMetricsListeners();
 }
 
 export async function refreshMetrics(includeContext = true) {
@@ -437,5 +473,6 @@ export async function refreshMetrics(includeContext = true) {
   if (data && state.meta?.id === session) {
     currentData = data;
     draw();
+    notifyMetricsListeners();
   }
 }
