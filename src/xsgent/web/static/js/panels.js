@@ -146,7 +146,7 @@ const scheduleToggleHead = h("button.side-section-toggle", {
     schedulesOpen = store("schedules-open", !schedulesOpen);
     drawSchedules();
   },
-}, icon("clock"), h("span.side-section-label", {}, "定时任务"), scheduleCount, scheduleChevron);
+}, h("span.side-section-label", {}, "定时任务"), scheduleCount, scheduleChevron);
 const scheduleBox = h("div.side-section.side-schedule", {},
   h("div.side-section-head", {}, scheduleToggleHead, scheduleAddBtn),
   scheduleList);
@@ -226,7 +226,6 @@ function drawSchedules() {
 drawSchedules();
 
 let projectsOpen = store("projects-open") ?? true;
-const projectsIcon = icon("folder");
 const projectsHeadLabel = h("span.side-section-label", {}, "项目");
 const projectsCount = h("span.side-section-count");
 const projectsChevron = h("span.side-section-chevron", { ariaHidden: "true" }, icon("chevron"));
@@ -237,7 +236,7 @@ const projectsToggleHead = h("button.side-section-toggle", {
     projectsOpen = store("projects-open", !projectsOpen);
     syncProjectsSection();
   },
-}, projectsIcon, projectsHeadLabel, projectsCount, projectsChevron);
+}, projectsHeadLabel, projectsCount, projectsChevron);
 const projectsBox = h("div.side-section.side-projects" + (!projectsOpen ? ".collapsed" : ""), {},
   h("div.side-section-head", {}, projectsToggleHead, viewMenu),
   sessionList);
@@ -477,12 +476,7 @@ function drawSessions() {
   viewMenu.classList.toggle("active", sessionView.archived);
   archivedQuickBtn.classList.toggle("active", sessionView.archived);
   projectsHeadLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "项目" : "最近会话";
-  const nextIconName = sessionView.archived ? "archive" : sessionView.sort === "workspace" ? "folder" : "sessions";
-  const nextIconNode = icon(nextIconName);
-  if (projectsToggleHead.firstElementChild !== nextIconNode && projectsToggleHead.dataset.icon !== nextIconName) {
-    projectsToggleHead.dataset.icon = nextIconName;
-    projectsToggleHead.firstElementChild.replaceWith(nextIconNode);
-  }
+  sessionList.dataset.mode = sessionView.sort;
   sessionFilter.placeholder = sessionView.archived ? "搜索已归档的会话" : "搜索会话";
   const rows = sessionRows.filter((row) => row.archived === sessionView.archived &&
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
@@ -563,20 +557,28 @@ function drawSessions() {
         : null;
       const currentId = state.meta?.id ?? "";
       const hasCurrent = members.some((member) => member.id === currentId);
-      const wrap = h("div.group-wrap" + (!members.length ? ".empty-project" : "") + (hasCurrent ? ".has-current" : ""), {
-        draggable: orderedKeys.length > 1,
-        "data-workspace": workspace,
-      },
-      h("button.group", {
-        type: "button",
-        onclick: toggle,
-        title: orderedKeys.length > 1 ? `${workspace}\n${members.length ? "点击折叠/展开 · " : ""}拖动调整顺序` : workspace,
-      },
-      h("span.group-icon", {}, icon("folder")),
-      h("span.group-name", {}, name),
-      h("span.group-count", {}, closed && members.length ? `${members.length}` : "")),
-      hideProject,
-      addInProject);
+      const wrap = h(
+        "div.group-wrap"
+        + (!members.length ? ".empty-project" : "")
+        + (closed && members.length ? ".collapsed" : "")
+        + (hasCurrent ? ".has-current" : ""),
+        {
+          draggable: orderedKeys.length > 1,
+          "data-workspace": workspace,
+        },
+        h("button.group", {
+          type: "button",
+          ariaExpanded: members.length ? String(!closed) : undefined,
+          onclick: toggle,
+          title: orderedKeys.length > 1 ? `${workspace}\n${members.length ? "点击折叠/展开 · " : ""}拖动调整顺序` : workspace,
+        },
+        h("span.group-chevron" + (!members.length ? ".is-empty" : ""), { ariaHidden: "true" }, members.length ? icon("chevron") : null),
+        h("span.group-icon", {}, icon("folder")),
+        h("span.group-name", {}, name),
+        h("span.group-count", {}, closed && members.length ? `${members.length}` : "")),
+        hideProject,
+        addInProject
+      );
       wrap.addEventListener("dragstart", (event) => {
         if (event.target.closest?.(".group-add, .group-hide") || orderedKeys.length <= 1) {
           event.preventDefault();
