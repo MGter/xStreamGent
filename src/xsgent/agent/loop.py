@@ -67,6 +67,12 @@ from xsgent.agent.runtime import (
     SubagentRuntime,
 )
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy  # 逐调用沙箱策略
+from xsgent.agent.scheduler import (  # 定时任务控制面工具
+    SCHEDULE_TOOL_NAME,
+    ScheduleToolArgs,
+    execute_schedule_action,
+    schedule_tool_schema,
+)
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
 from xsgent.agent.stats import prompt_sections, stats_for  # /stats 效率统计
 from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
@@ -594,7 +600,9 @@ def compose_system_prompt(
         goal_note=goal_note,
         subagent_note=subagent_note,
         available_tools=(
-            {t.name for t in discovery_registry(registry).list_tools()} | {"todo_write"}
+            {t.name for t in discovery_registry(registry).list_tools()}
+            | {"todo_write"}
+            | ({SCHEDULE_TOOL_NAME} if session.depth == 0 else set())
             if session.depth or registry.get("run_command") is None
             else None
         ),
@@ -694,6 +702,7 @@ class Agent:
         on_step_start: OnStepStart | None = None,  # 模型请求前：估算上行 token 与是否估算
         on_step_update: OnStepUpdate | None = None,  # 流式期间：估算下行 token 与是否估算
         on_step_usage: OnStepUsage | None = None,  # 模型调用结束：真实用量与本步耗时
+        on_schedules_changed: Callable[[], None] | None = None,  # schedule 工具变更后即时通知
     ) -> None:
         # 开头的 * 表示后面的参数都必须按名字传（如 Agent(llm=..., registry=...)）
         self._llm = llm
@@ -795,6 +804,7 @@ class Agent:
         self._on_step_usage: OnStepUsage = (
             on_step_usage if on_step_usage is not None else (bound_usage or _ignore_step_usage)
         )
+        self._on_schedules_changed = on_schedules_changed
         self._visible_registry = registry
         self._swarm_note = ""
         self._close_swarm: Callable[[], Awaitable[str]] | None = None
@@ -1463,6 +1473,7 @@ class Agent:
             if not include_worktrees:
                 with contextlib.suppress(Exception):
                     include_worktrees = bool(self._worktree_store.list())
+        include_schedule = session.depth == 0
         tool_names = tuple(t.name for t in self._visible_registry.list_tools())
         cache_key = (
             id(self._visible_registry),
@@ -1473,6 +1484,7 @@ class Agent:
             session.depth,
             include_mutating,
             include_worktrees,
+            include_schedule,
         )
         if cache_key == self._tools_cache_key and self._cached_tools_list is not None:
             return self._cached_tools_list
@@ -1480,6 +1492,8 @@ class Agent:
             include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         )
         tools.append(todo_tool_schema())
+        if include_schedule:
+            tools.append(schedule_tool_schema())
         if can_delegate:
             tools.extend(
                 delegation_schemas(
@@ -2474,6 +2488,12 @@ class Agent:
             "worktree_diff",
         ):
             return True
+        if call.name == SCHEDULE_TOOL_NAME:
+            try:
+                payload = json.loads(call.arguments or "{}")
+            except json.JSONDecodeError:
+                return False
+            return isinstance(payload, dict) and str(payload.get("action", "")).lower() == "list"
         if call.name == "run_command":
             return self._is_parallel_safe_command(call.arguments)
         tool = self._registry.get(call.name) or self._visible_registry.get(call.name)
@@ -3274,6 +3294,8 @@ class Agent:
             return await self._run_worktree_tool(call, session)
         if call.name == TODO_TOOL_NAME:
             return self._write_todos(call, session)
+        if call.name == SCHEDULE_TOOL_NAME:
+            return self._run_schedule_tool(call, session)
         try:
             escalation = parse_escalation(call.name, call.arguments, mode)
         except EscalationError as exc:
@@ -4076,6 +4098,30 @@ class Agent:
         except WorktreeError as exc:
             return exc.to_tool_message()
         return f"错误：未知 worktree 工具 {call.name}"
+
+    def _run_schedule_tool(self, call: ToolCall, session: Session) -> str:
+        """执行内置 schedule 工具：仅主会话可调用，只读模式下仅允许 list。"""
+        if session.depth > 0:
+            return "错误：仅主会话可以管理定时任务（子代理无此权限）。"
+        try:
+            args = ScheduleToolArgs.model_validate_json(call.arguments or "{}")
+        except ValidationError as exc:
+            return f"错误：schedule 参数不合法：{exc}"
+        is_remote = self._registry.remote is not None
+        default_workspace = "" if is_remote else str(self._registry.root)
+        result, changed = execute_schedule_action(
+            args,
+            read_only=session.permission.sandbox is SandboxMode.READ_ONLY,
+            default_workspace=default_workspace,
+            current_session_id=session.id,
+            is_remote=is_remote,
+        )
+        if changed and self._on_schedules_changed is not None:
+            try:
+                self._on_schedules_changed()
+            except Exception as exc:
+                _log.warning("通知定时任务变更失败：%s", exc)
+        return result
 
     async def _ensure_ipc_server(self, session: Session) -> None:
         if self._ipc_server is not None or session.path is None:

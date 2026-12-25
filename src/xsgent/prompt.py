@@ -59,6 +59,7 @@ SYSTEM_PROMPT = (
     "Use stats([...]) for a single batch. {analysis_tools}"
     "The date and time in the Environment section are from session start; call calculate "
     "with now() when the exact current time matters.\n"
+    "{schedule_guidance}"
     "- Use the project's own build, test and format commands listed in the Environment "
     "section; format with the project's formatter (clang-format, ruff format, prettier …) "
     "instead of hand-adjusting whitespace.\n"
@@ -154,15 +155,26 @@ def build_system_prompt(
     基础规范 → 项目指令 → 人设 → 扩展说明 → 子代理说明 → 环境信息 → 权限状态 → 目标。
     """
     shell = available_tools is None or "run_command" in available_tools
+    has_schedule = available_tools is None or "schedule" in available_tools
     analysis = ""
     if available_tools and "data_analyze" in available_tools:
         analysis += "Use data_analyze for file filtering, grouping and deduplication. "
     if shell:
         analysis += "For complex calculations, run a short Python script with run_command. "
+    schedule_guidance = (
+        "- When the user asks to run something later, periodically, or after waiting N minutes "
+        "(e.g. re-check or summarize after 10 minutes), prefer the built-in schedule tool "
+        '(use kind="once" with delay_seconds for one-shot delays, and session_id="current" '
+        "to continue in the current session) instead of blocking the turn with a long sleep, "
+        "unless the user explicitly asks to configure an OS-level cron or systemd timer.\n"
+        if has_schedule
+        else ""
+    )
     prompt = SYSTEM_PROMPT.format(
         agent_name=agent_name,
         user_name=user_name,
         analysis_tools=analysis,
+        schedule_guidance=schedule_guidance,
         shell_guidance=(
             " Prefer read_file, grep, glob and list_dir (batched concurrently) over run_command "
             "with sed/cat/head/tail/grep/find/ls for local files so reads stay deduplicated and "

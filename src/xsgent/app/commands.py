@@ -556,6 +556,10 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
     visible = preview_registry(registry, ctx.extensions)
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
     schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
+    if session.depth == 0:
+        from xsgent.agent.scheduler import schedule_tool_schema
+
+        schemas.append(schedule_tool_schema())
     if can_delegate:
         schemas.extend(delegation_schemas(session.depth))
     prompt_tokens = estimate_tokens(prompt)
@@ -1551,43 +1555,62 @@ async def _handle_schedule(ctx: CommandContext, argument: str) -> CommandResult:
     parts = argument.strip().split(maxsplit=1)
     action = parts[0].lower() if parts else "list"
     target = parts[1].strip() if len(parts) > 1 else ""
-    tasks = sched.load_schedules()
     if action in ("list", ""):
+        tasks = sched.load_schedules()
         if not tasks:
-            ctx.renderer.info("当前没有定时任务。可在 Web 左侧栏「定时任务」框里点击 + 创建。")
-            return CommandResult(ctx.session)
-        lines = ["定时任务："]
-        for task in tasks:
-            mark = "启用" if task.enabled else "停用"
-            status = f" · 上次 {task.last_status}" if task.last_status else ""
-            lines.append(
-                f"  [{mark}] {task.name} ({task.id}) · {sched.describe_schedule(task)}{status}"
+            ctx.renderer.info(
+                "当前没有定时任务。可直接让助手创建、运行 `xsgent schedule add`，"
+                "或在 Web 左侧栏「定时任务」框里点击 + 创建。"
             )
-        ctx.renderer.info("\n".join(lines))
+            return CommandResult(ctx.session)
+        ctx.renderer.info(sched.format_schedule_list(tasks))
         return CommandResult(ctx.session)
     if action in ("on", "enable", "off", "disable") and target:
         enabled = action in ("on", "enable")
-        for idx, task in enumerate(tasks):
-            if task.id == target or task.name == target:
-                updated = task.model_copy(update={"enabled": enabled})
-                updated.next_run_at = sched.compute_next_run(updated) if enabled else None
-                tasks[idx] = updated
-                sched.save_schedules(tasks)
-                ctx.renderer.info(f"已{'启用' if enabled else '停用'}定时任务：{task.name}")
-                return CommandResult(ctx.session)
-        ctx.renderer.error(f"未找到定时任务：{target}")
+
+        def _toggle(
+            tasks: list[sched.ScheduleTask],
+        ) -> tuple[list[sched.ScheduleTask], sched.ScheduleTask]:
+            idx = sched.find_schedule_index(tasks, target)
+            if idx is None:
+                raise ValueError(f"未找到定时任务：{target}")
+            task = tasks[idx]
+            updated = task.model_copy(update={"enabled": enabled})
+            updated.next_run_at = sched.compute_next_run(updated) if enabled else None
+            if enabled and updated.kind == "once" and updated.next_run_at is None:
+                raise ValueError("单次定时时间已过期，请先修改执行时间再启用")
+            tasks[idx] = updated
+            return tasks, updated
+
+        try:
+            _, updated = sched.update_schedules(_toggle)
+        except ValueError as exc:
+            ctx.renderer.error(str(exc))
+            return CommandResult(ctx.session)
+        ctx.renderer.info(f"已{'启用' if enabled else '停用'}定时任务：{updated.name}")
         return CommandResult(ctx.session)
     if action in ("rm", "del", "delete") and target:
-        remaining = [t for t in tasks if t.id != target and t.name != target]
-        if len(remaining) == len(tasks):
-            ctx.renderer.error(f"未找到定时任务：{target}")
+
+        def _delete(
+            tasks: list[sched.ScheduleTask],
+        ) -> tuple[list[sched.ScheduleTask], sched.ScheduleTask]:
+            idx = sched.find_schedule_index(tasks, target)
+            if idx is None:
+                raise ValueError(f"未找到定时任务：{target}")
+            removed = tasks.pop(idx)
+            return tasks, removed
+
+        try:
+            _, removed = sched.update_schedules(_delete)
+        except ValueError as exc:
+            ctx.renderer.error(str(exc))
             return CommandResult(ctx.session)
-        sched.save_schedules(remaining)
-        ctx.renderer.info(f"已删除定时任务：{target}")
+        ctx.renderer.info(f"已删除定时任务：{removed.name} ({removed.id})")
         return CommandResult(ctx.session)
     ctx.renderer.info(
-        "用法：/schedule [list | enable <id> | disable <id> | delete <id>]"
-        "（新建与编辑请在 Web 左侧栏「定时任务」中进行）"
+        "用法：/schedule [list | enable <id> | disable <id> | delete <id>]\n"
+        "新建与编辑可直接让助手调用 schedule 工具、使用 CLI `xsgent schedule add`，"
+        "或在 Web 左侧栏「定时任务」中进行。"
     )
     return CommandResult(ctx.session)
 

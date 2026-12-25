@@ -1016,6 +1016,14 @@ function defaultOnceLocal() {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
+function toDatetimeLocal(raw) {
+  if (!raw) return defaultOnceLocal();
+  const normalized = String(raw).trim().replace(" ", "T");
+  const match = normalized.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2}))?/);
+  if (!match) return defaultOnceLocal();
+  return match[2] && match[2] !== "00" ? `${match[1]}:${match[2]}` : match[1];
+}
+
 export async function scheduleDialog(existing = null, { workspace = "", sessionId = "" } = {}) {
   const draft = {
     id: existing?.id ?? "",
@@ -1024,7 +1032,7 @@ export async function scheduleDialog(existing = null, { workspace = "", sessionI
     kind: existing?.kind ?? "cron",
     expr: existing?.expr || "0 9 * * *",
     intervalSeconds: existing?.intervalSeconds ?? 1800,
-    runAt: existing?.runAt ? existing.runAt.slice(0, 16) : defaultOnceLocal(),
+    runAt: toDatetimeLocal(existing?.runAt),
     workspace: existing?.workspace ?? workspace,
     sessionId: existing?.sessionId ?? "",
     model: existing?.model ?? "",
@@ -1058,7 +1066,12 @@ export async function scheduleDialog(existing = null, { workspace = "", sessionI
     intervalUnit.value = "60";
     intervalValue.value = String(Math.max(1, Math.round(draft.intervalSeconds / 60)));
   }
-  const runAtInput = h("input", { type: "datetime-local", value: draft.runAt, oninput: () => { draft.runAt = runAtInput.value; } });
+  const runAtInput = h("input", {
+    type: "datetime-local",
+    ...(draft.runAt.length > 16 ? { step: "1" } : {}),
+    value: draft.runAt,
+    oninput: () => { draft.runAt = runAtInput.value; },
+  });
   const scheduleFields = h("div.sched-mode-fields");
   const drawScheduleFields = () => {
     if (draft.kind === "cron") {

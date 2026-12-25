@@ -2178,6 +2178,219 @@ def worktree_prune_cmd(dry_run: bool, cwd: Path | None, as_json: bool) -> None:
 
 
 @main.group()
+def schedule() -> None:
+    """定时任务管理（cron / 固定间隔 / 单次延迟或定时，支持 --json）。"""
+
+
+def _schedule_error(message: str, *, as_json: bool) -> None:
+    if as_json:
+        _emit_envelope(None, ok=False, error={"code": "SCHEDULE_ERROR", "message": message})
+    else:
+        click.echo(f"错误：{message}", err=True)
+    raise SystemExit(1)
+
+
+@schedule.command("list")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def schedule_list_cmd(as_json: bool) -> None:
+    """列出所有定时任务。"""
+    from xsgent.app import scheduler as sched
+
+    tasks, _, valid = sched.read_schedules_snapshot()
+    if not valid:
+        _schedule_error("schedules.json 内容损坏，无法读取定时任务", as_json=as_json)
+    if as_json:
+        _emit_envelope([sched.task_payload(task) for task in tasks])
+    else:
+        click.echo(sched.format_schedule_list(tasks))
+
+
+@schedule.command("add")
+@click.option("--name", required=True, help="任务名称（最多 80 字）。")
+@click.option("--prompt", required=True, help="触发时发送给助手的完整指令。")
+@click.option("--cron", "cron_expr", default=None, help="5 字段 cron 表达式（分 时 日 月 周）。")
+@click.option(
+    "--interval",
+    "interval_seconds",
+    type=int,
+    default=None,
+    help="固定间隔秒数（60..2592000）。",
+)
+@click.option("--at", "run_at", default=None, help="单次执行时间（ISO 8601 或 YYYY-MM-DD HH:MM）。")
+@click.option(
+    "--delay",
+    "delay_seconds",
+    type=int,
+    default=None,
+    help="单次延迟秒数（正整数，如 600）。",
+)
+@click.option("--workspace", default="", help="工作区目录（留空使用 Web 服务启动目录）。")
+@click.option("--session", "session_id", default=None, help="目标会话 ID（留空每次新建会话）。")
+@click.option("--model", default=None, help="可选模型覆盖。")
+@click.option("--effort", "reasoning_effort", default=None, help="可选思考强度覆盖。")
+@click.option("--disabled", is_flag=True, help="创建后先保持停用状态。")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def schedule_add_cmd(
+    name: str,
+    prompt: str,
+    cron_expr: str | None,
+    interval_seconds: int | None,
+    run_at: str | None,
+    delay_seconds: int | None,
+    workspace: str,
+    session_id: str | None,
+    model: str | None,
+    reasoning_effort: str | None,
+    disabled: bool,
+    as_json: bool,
+) -> None:
+    """创建一条定时任务（必须且只能指定 --cron / --interval / --at / --delay 之一）。"""
+    from xsgent.app import scheduler as sched
+
+    chosen = [
+        cron_expr is not None,
+        interval_seconds is not None,
+        run_at is not None,
+        delay_seconds is not None,
+    ]
+    if sum(chosen) != 1:
+        _schedule_error(
+            "必须且只能指定 --cron / --interval / --at / --delay 中的一个",
+            as_json=as_json,
+        )
+
+    raw: dict[str, object] = {
+        "name": name,
+        "prompt": prompt,
+        "workspace": workspace,
+        "session_id": session_id,
+        "enabled": not disabled,
+    }
+    if cron_expr is not None:
+        raw["kind"] = "cron"
+        raw["expr"] = cron_expr
+    elif interval_seconds is not None:
+        raw["kind"] = "interval"
+        raw["interval_seconds"] = interval_seconds
+    elif run_at is not None:
+        raw["kind"] = "once"
+        raw["run_at"] = run_at
+    else:
+        raw["kind"] = "once"
+        raw["delay_seconds"] = delay_seconds
+    if model is not None:
+        raw["model"] = model
+    if reasoning_effort is not None:
+        raw["reasoning_effort"] = reasoning_effort
+
+    def _create(
+        tasks: list[sched.ScheduleTask],
+    ) -> tuple[list[sched.ScheduleTask], sched.ScheduleTask]:
+        if len(tasks) >= sched.MAX_SCHEDULES:
+            raise ValueError(f"定时任务数量已达上限 {sched.MAX_SCHEDULES}")
+        task = sched.normalize_task(raw)
+        tasks.append(task)
+        return tasks, task
+
+    try:
+        _, created = sched.update_schedules(_create)
+    except ValueError as exc:
+        _schedule_error(str(exc), as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(
+            sched.task_payload(created),
+            next_action="运行 `xsgent web` 后由后台调度器自动触发",
+        )
+    else:
+        click.echo(
+            sched.format_schedule_detail(
+                created,
+                heading=f"已创建定时任务：{created.name}",
+                include_web_hint=True,
+            )
+        )
+
+
+def _toggle_schedule_cmd(target: str, *, enabled: bool, as_json: bool) -> None:
+    from xsgent.app import scheduler as sched
+
+    def _toggle(
+        tasks: list[sched.ScheduleTask],
+    ) -> tuple[list[sched.ScheduleTask], sched.ScheduleTask]:
+        idx = sched.find_schedule_index(tasks, target)
+        if idx is None:
+            raise ValueError(f"未找到定时任务：{target}")
+        task = tasks[idx]
+        updated = task.model_copy(update={"enabled": enabled})
+        updated.next_run_at = sched.compute_next_run(updated) if enabled else None
+        if enabled and updated.kind == "once" and updated.next_run_at is None:
+            raise ValueError("单次定时时间已过期，请先修改执行时间再启用")
+        tasks[idx] = updated
+        return tasks, updated
+
+    try:
+        _, updated = sched.update_schedules(_toggle)
+    except ValueError as exc:
+        _schedule_error(str(exc), as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(sched.task_payload(updated))
+    else:
+        verb = "启用" if enabled else "停用"
+        click.echo(
+            sched.format_schedule_detail(
+                updated,
+                heading=f"已{verb}定时任务：{updated.name}",
+                include_web_hint=True,
+            )
+        )
+
+
+@schedule.command("enable")
+@click.argument("target")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def schedule_enable_cmd(target: str, as_json: bool) -> None:
+    """启用指定定时任务（支持 ID 或名称）。"""
+    _toggle_schedule_cmd(target, enabled=True, as_json=as_json)
+
+
+@schedule.command("disable")
+@click.argument("target")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def schedule_disable_cmd(target: str, as_json: bool) -> None:
+    """停用指定定时任务（支持 ID 或名称）。"""
+    _toggle_schedule_cmd(target, enabled=False, as_json=as_json)
+
+
+@schedule.command("delete")
+@click.argument("target")
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def schedule_delete_cmd(target: str, as_json: bool) -> None:
+    """删除指定定时任务（支持 ID 或名称）。"""
+    from xsgent.app import scheduler as sched
+
+    def _delete(
+        tasks: list[sched.ScheduleTask],
+    ) -> tuple[list[sched.ScheduleTask], sched.ScheduleTask]:
+        idx = sched.find_schedule_index(tasks, target)
+        if idx is None:
+            raise ValueError(f"未找到定时任务：{target}")
+        removed = tasks.pop(idx)
+        return tasks, removed
+
+    try:
+        _, removed = sched.update_schedules(_delete)
+    except ValueError as exc:
+        _schedule_error(str(exc), as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope({"id": removed.id, "name": removed.name, "deleted": True})
+    else:
+        click.echo(f"已删除定时任务：{removed.name} ({removed.id})")
+
+
+@main.group()
 def agent() -> None:
     """子 Agent 控制面（离线快照 list/status/logs + 在线 IPC send/wait/stop）。"""
 

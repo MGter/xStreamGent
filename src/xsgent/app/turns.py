@@ -334,6 +334,7 @@ async def run_agent_turn(
     swarm_workers: int | None = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
+    on_schedules_changed: Callable[[], None] | None = None,
     llm_cls: LLMFactory | None = None,
     is_interactive: Callable[[], bool] | None = None,
     unlocked_runner: Callable[..., Awaitable[str | None]] | None = None,
@@ -350,6 +351,8 @@ async def run_agent_turn(
         extra_kwargs: dict[str, Any] = swarm_kwargs(swarm_workers)
         if read_only_turn:
             extra_kwargs["read_only_turn"] = True
+        if on_schedules_changed is not None:
+            extra_kwargs["on_schedules_changed"] = on_schedules_changed
         if unlocked_runner is not None:
             return await unlocked_runner(
                 settings,
@@ -398,6 +401,7 @@ async def run_agent_turn_unlocked(
     swarm_workers: int | None = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
+    on_schedules_changed: Callable[[], None] | None = None,
     llm_cls: LLMFactory | None = None,
     is_interactive: Callable[[], bool] | None = None,
 ) -> str | None:
@@ -545,6 +549,7 @@ async def run_agent_turn_unlocked(
         on_usage=printer.usage,  # Token 用量 → 打印本次/累计
         on_notice=printer.notice,  # 上下文裁剪等提示
         on_status=printer.status,  # 阶段/工具状态 → 瞬态状态行
+        on_schedules_changed=on_schedules_changed,  # schedule 工具变更后即时通知宿主
     )
     completed = False
     answer: str | None = None
@@ -1456,6 +1461,17 @@ async def handle_slash_command(
         for tool in registry.list_tools():
             decision = decide_permission(state, tool_name=tool.name)
             renderer.info(f"  - {tool.name} [{labels[decision]}]：{tool.description}")
+        if session.depth == 0:
+            from xsgent.agent.scheduler import SCHEDULE_TOOL_DESCRIPTION, SCHEDULE_TOOL_NAME
+
+            sched_label = (
+                "仅 list"
+                if state.sandbox is SandboxMode.READ_ONLY
+                else labels[PermissionDecision.ALLOW]
+            )
+            renderer.info(
+                f"  - {SCHEDULE_TOOL_NAME} [{sched_label}]：{SCHEDULE_TOOL_DESCRIPTION}"
+            )
         if session.depth < settings.max_subagent_depth:
             for schema in delegation_schemas(session.depth):
                 function = schema["function"]

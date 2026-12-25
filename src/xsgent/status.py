@@ -655,6 +655,12 @@ def activity_for_tool(
         return StatusActivity.EDITING, detail
     if lowered == "todo_write":
         return StatusActivity.EDITING, "任务清单"
+    if lowered == "schedule":
+        action = _arg_text(args, "action").lower()
+        return (
+            StatusActivity.READING if action == "list" else StatusActivity.EDITING,
+            "定时任务",
+        )
     if lowered == "ssh_exec":
         host = _arg_text(args, "host")
         command = _command_detail(_arg_text(args, "command"))

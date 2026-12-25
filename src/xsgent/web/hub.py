@@ -417,7 +417,7 @@ class Hub:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._pending_remote: RemoteWorkspace | None = None  # 已连上、还没选工作区
         self._remote_lock = asyncio.Lock()
-        self.schedules: list[sched.ScheduleTask] = sched.load_schedules()
+        self.schedules, self._schedules_sig, _ = sched.read_schedules_snapshot()
         self._running_schedules: set[str] = set()
         self._sessions_list_task: asyncio.Task[list[Any]] | None = None
         self._git_status_inflight: dict[tuple[str, bool], asyncio.Task[dict[str, Any]]] = {}
@@ -818,6 +818,7 @@ class Hub:
 
     def _compute_context_inputs(self, view: View) -> tuple[str, list[Any]]:
         from xsgent.agent.loop import compose_system_prompt
+        from xsgent.agent.scheduler import schedule_tool_schema
         from xsgent.agent.subagent import subagent_tool_schema
         from xsgent.agent.todo import todo_tool_schema
 
@@ -844,6 +845,8 @@ class Hub:
         visible = preview_registry(registry, self._extensions)
         escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
+        if session.depth == 0:
+            schemas.append(schedule_tool_schema())
         if can_delegate:
             schemas.append(subagent_tool_schema())
         return prompt, schemas
@@ -1897,6 +1900,7 @@ class Hub:
                 responders=[partial(self._respond, view)],
                 extensions=self._extensions,
                 take_interjections=partial(self._take_interjections, view),
+                on_schedules_changed=self._on_schedules_changed,
                 **turn_kwargs,
             )
         except (LLMError, AgentError) as exc:
@@ -3144,6 +3148,25 @@ class Hub:
     def _broadcast_schedules(self) -> None:
         self.broadcast({"type": "schedules", "rows": self._schedule_rows()})
 
+    def _sync_schedules_from_disk(self, *, force_broadcast: bool = False) -> bool:
+        """检测磁盘 schedules.json 外部变更；有变化则重载并在需要时广播。"""
+        sig = sched.schedules_file_signature()
+        if sig == self._schedules_sig:
+            return False
+        loaded, new_sig, valid = sched.read_schedules_snapshot()
+        if not valid:
+            _log.warning("schedules.json 内容暂不可解析，保留内存中的定时任务列表")
+            return False
+        self.schedules = loaded
+        self._schedules_sig = new_sig
+        if force_broadcast:
+            self._broadcast_schedules()
+        return True
+
+    def _on_schedules_changed(self) -> None:
+        """同进程 Agent schedule 工具变更后的即时同步与广播回调。"""
+        self._sync_schedules_from_disk(force_broadcast=True)
+
     def _find_schedule(self, task_id: str) -> tuple[int, sched.ScheduleTask]:
         for index, task in enumerate(self.schedules):
             if task.id == task_id:
@@ -3154,6 +3177,7 @@ class Hub:
         self, client: Client, args: dict[str, Any]
     ) -> list[dict[str, object]]:
         del client, args
+        self._sync_schedules_from_disk(force_broadcast=True)
         return self._schedule_rows()
 
     async def op_schedules__save(
@@ -3164,25 +3188,29 @@ class Hub:
         if not isinstance(raw, dict):
             raise HubError("参数 task 不合法")
         task_id = str(raw.get("id", "")).strip()
-        existing_index: int | None = None
-        existing: sched.ScheduleTask | None = None
-        if task_id:
-            for idx, item in enumerate(self.schedules):
-                if item.id == task_id:
-                    existing_index = idx
-                    existing = item
-                    break
-        if existing is None and len(self.schedules) >= sched.MAX_SCHEDULES:
-            raise HubError(f"定时任务数量已达上限 {sched.MAX_SCHEDULES}")
-        try:
+
+        def _mutate(tasks: list[sched.ScheduleTask]) -> tuple[list[sched.ScheduleTask], None]:
+            existing_index: int | None = None
+            existing: sched.ScheduleTask | None = None
+            if task_id:
+                for idx, item in enumerate(tasks):
+                    if item.id == task_id:
+                        existing_index = idx
+                        existing = item
+                        break
+            if existing is None and len(tasks) >= sched.MAX_SCHEDULES:
+                raise ValueError(f"定时任务数量已达上限 {sched.MAX_SCHEDULES}")
             task = sched.normalize_task(raw, existing=existing)
+            if existing_index is not None:
+                tasks[existing_index] = task
+            else:
+                tasks.append(task)
+            return tasks, None
+
+        try:
+            self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(_mutate)
         except ValueError as exc:
             raise HubError(str(exc)) from exc
-        if existing_index is not None:
-            self.schedules[existing_index] = task
-        else:
-            self.schedules.append(task)
-        sched.save_schedules(self.schedules)
         self._broadcast_schedules()
         return self._schedule_rows()
 
@@ -3190,17 +3218,26 @@ class Hub:
         self, client: Client, args: dict[str, Any]
     ) -> list[dict[str, object]]:
         del client
-        idx, task = self._find_schedule(_text(args, "id"))
-        enabled = bool(args.get("enabled", not task.enabled))
-        updated = task.model_copy(update={"enabled": enabled})
-        try:
+        task_id = _text(args, "id")
+        has_enabled = "enabled" in args
+
+        def _mutate(tasks: list[sched.ScheduleTask]) -> tuple[list[sched.ScheduleTask], None]:
+            idx = sched.find_schedule_index(tasks, task_id)
+            if idx is None:
+                raise ValueError(f"未找到定时任务：{task_id}")
+            task = tasks[idx]
+            enabled = bool(args["enabled"]) if has_enabled else not task.enabled
+            updated = task.model_copy(update={"enabled": enabled})
             updated.next_run_at = sched.compute_next_run(updated) if enabled else None
+            if enabled and updated.kind == "once" and updated.next_run_at is None:
+                raise ValueError("单次定时时间已过期，请先修改执行时间再启用")
+            tasks[idx] = updated
+            return tasks, None
+
+        try:
+            self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(_mutate)
         except ValueError as exc:
             raise HubError(str(exc)) from exc
-        if enabled and updated.kind == "once" and updated.next_run_at is None:
-            raise HubError("单次定时时间已过期，请先修改执行时间再启用")
-        self.schedules[idx] = updated
-        sched.save_schedules(self.schedules)
         self._broadcast_schedules()
         return self._schedule_rows()
 
@@ -3208,14 +3245,25 @@ class Hub:
         self, client: Client, args: dict[str, Any]
     ) -> list[dict[str, object]]:
         del client
-        idx, _ = self._find_schedule(_text(args, "id"))
-        del self.schedules[idx]
-        sched.save_schedules(self.schedules)
+        task_id = _text(args, "id")
+
+        def _mutate(tasks: list[sched.ScheduleTask]) -> tuple[list[sched.ScheduleTask], None]:
+            idx = sched.find_schedule_index(tasks, task_id)
+            if idx is None:
+                raise ValueError(f"未找到定时任务：{task_id}")
+            del tasks[idx]
+            return tasks, None
+
+        try:
+            self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(_mutate)
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
         self._broadcast_schedules()
         return self._schedule_rows()
 
     async def op_schedules__run(self, client: Client, args: dict[str, Any]) -> dict[str, object]:
         del client
+        self._sync_schedules_from_disk(force_broadcast=True)
         task_id = _text(args, "id")
         self._find_schedule(task_id)
         if task_id in self._running_schedules:
@@ -3226,6 +3274,7 @@ class Hub:
     async def _watch_schedules(self) -> None:
         while True:
             try:
+                self._sync_schedules_from_disk(force_broadcast=True)
                 now = time.time()
                 due = [
                     task.id
@@ -3237,46 +3286,57 @@ class Hub:
                 ]
                 for task_id in due:
                     self._spawn(self._run_schedule(task_id, manual=False), f"schedule-{task_id}")
-                await asyncio.sleep(10)
+                await asyncio.sleep(2)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 _log.exception("定时任务检查失败")
-                await asyncio.sleep(10)
+                await asyncio.sleep(2)
 
     async def _run_schedule(self, task_id: str, *, manual: bool) -> None:
         if task_id in self._running_schedules:
             return
         self._running_schedules.add(task_id)
+        now = time.time()
+
+        def _mark_running(
+            tasks: list[sched.ScheduleTask],
+        ) -> tuple[list[sched.ScheduleTask], sched.ScheduleTask]:
+            idx = sched.find_schedule_index(tasks, task_id)
+            if idx is None:
+                raise ValueError(f"未找到定时任务：{task_id}")
+            item = tasks[idx]
+            next_enabled = item.enabled
+            next_run: float | None = item.next_run_at
+            if not manual:
+                if item.kind == "once":
+                    next_enabled = False
+                    next_run = None
+                else:
+                    try:
+                        next_run = sched.compute_next_run(item, now)
+                    except ValueError as exc:
+                        _log.warning("计算下次定时失败 task=%s: %s", item.id, exc)
+                        next_run = None
+            updated = item.model_copy(
+                update={
+                    "enabled": next_enabled,
+                    "next_run_at": next_run,
+                    "last_run_at": now,
+                    "last_status": "running",
+                    "last_error": None,
+                }
+            )
+            tasks[idx] = updated
+            return tasks, updated
+
         try:
-            idx, task = self._find_schedule(task_id)
-        except HubError:
+            self.schedules, task, self._schedules_sig = sched.update_schedules_with_signature(
+                _mark_running
+            )
+        except ValueError:
             self._running_schedules.discard(task_id)
             return
-        now = time.time()
-        next_enabled = task.enabled
-        next_run: float | None = task.next_run_at
-        if not manual:
-            if task.kind == "once":
-                next_enabled = False
-                next_run = None
-            else:
-                try:
-                    next_run = sched.compute_next_run(task, now)
-                except ValueError as exc:
-                    _log.warning("计算下次定时失败 task=%s: %s", task.id, exc)
-                    next_run = None
-        task = task.model_copy(
-            update={
-                "enabled": next_enabled,
-                "next_run_at": next_run,
-                "last_run_at": now,
-                "last_status": "running",
-                "last_error": None,
-            }
-        )
-        self.schedules[idx] = task
-        sched.save_schedules(self.schedules)
         self._broadcast_schedules()
 
         final_status: sched.ScheduleStatus = "failed"
@@ -3325,18 +3385,29 @@ class Hub:
             _log.exception("定时任务执行失败 task=%s", task_id)
         finally:
             self._running_schedules.discard(task_id)
-            try:
-                cur_idx, cur_task = self._find_schedule(task_id)
-                self.schedules[cur_idx] = cur_task.model_copy(
+
+            def _mark_done(
+                tasks: list[sched.ScheduleTask],
+            ) -> tuple[list[sched.ScheduleTask], None]:
+                cur_idx = sched.find_schedule_index(tasks, task_id)
+                if cur_idx is None:
+                    raise ValueError(f"未找到定时任务：{task_id}")
+                cur_task = tasks[cur_idx]
+                tasks[cur_idx] = cur_task.model_copy(
                     update={
                         "last_status": final_status,
                         "last_error": final_error,
                         "last_session_id": target_session_id or cur_task.last_session_id,
                     }
                 )
-                sched.save_schedules(self.schedules)
+                return tasks, None
+
+            try:
+                self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(
+                    _mark_done
+                )
                 self._broadcast_schedules()
-            except HubError:
+            except ValueError:
                 pass
             if final_status == "ok":
                 self._toast(f"定时任务「{task.name}」已完成")
