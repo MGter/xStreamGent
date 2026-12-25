@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import base64
 import mimetypes
+import os
 import re
 import shutil
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Literal
 
 from xsgent.protocols._convert import (
@@ -57,6 +59,7 @@ class Attachment:
     width: int | None = None
     height: int | None = None
     text_content: str | None = None
+    upload_name: str | None = None
 
     def summary(self) -> str:
         """给 UI 展示的简短标签。"""
@@ -83,6 +86,8 @@ class Attachment:
             data["path"] = self.path
         if self.data_url is not None:
             data["dataUrl"] = self.data_url
+        if self.upload_name is not None:
+            data["uploadName"] = self.upload_name
         return data
 
 
@@ -211,9 +216,74 @@ def attachment_from_data_url(data_url: str, *, name: str = "image.png") -> Attac
     return _build_image_attachment(raw, name=name, declared_type=declared_type)
 
 
-def attachment_from_dict(raw: Mapping[str, Any]) -> Attachment:
-    """从 WebSocket / JSON 字典构造图片附件。"""
+def save_uploaded_attachment(
+    uploads_dir: Path,
+    name: str,
+    raw: bytes,
+    *,
+    root: Path | None = None,
+) -> Attachment:
+    """把 Web 上传的原始字节原子写入会话上传目录，并返回带 ``upload_name`` 的附件对象。"""
+    if len(raw) > MAX_EXTERNAL_COPY_BYTES:
+        raise ValueError(
+            f"文件过大（{format_size(len(raw))}），上限 {format_size(MAX_EXTERNAL_COPY_BYTES)}"
+        )
+    base_name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    dest = _unique_copy_target(uploads_dir, base_name)
+    with NamedTemporaryFile(dir=dest.parent, mode="wb", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(raw)
+            stream.close()
+            os.replace(temp, dest)
+        finally:
+            temp.unlink(missing_ok=True)
+    try:
+        attachment = attachment_from_path(dest, root=root)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+    return replace(attachment, upload_name=dest.name)
+
+
+def attachment_from_dict(
+    raw: Mapping[str, Any],
+    *,
+    uploads_dir: Path | None = None,
+    root: Path | None = None,
+) -> Attachment:
+    """从 WebSocket / JSON 字典构造图片或已上传文件附件。"""
     data_url = raw.get("dataUrl") or raw.get("data_url") or raw.get("url")
+    raw_upload_name = raw.get("uploadName") or raw.get("upload_name")
+    has_data_url = isinstance(data_url, str) and bool(data_url.strip())
+    is_file = raw.get("kind") == "file" or (
+        isinstance(raw_upload_name, str) and bool(raw_upload_name.strip()) and not has_data_url
+    )
+    if is_file:
+        if uploads_dir is None:
+            raise ValueError("缺少上传目录，无法解析文件附件")
+        upload_name = raw_upload_name.strip() if isinstance(raw_upload_name, str) else ""
+        if (
+            not upload_name
+            or "/" in upload_name
+            or "\\" in upload_name
+            or ".." in upload_name
+            or "\x00" in upload_name
+            or Path(upload_name).name != upload_name
+        ):
+            raise ValueError("附件文件名不合法")
+        resolved_dir = uploads_dir.resolve()
+        target = (resolved_dir / upload_name).resolve()
+        if target.parent != resolved_dir or not target.is_file():
+            raise ValueError("找不到已上传的附件文件")
+        attachment = attachment_from_path(target, root=root)
+        raw_name = raw.get("name")
+        display_name = (
+            _clean_filename(raw_name, attachment.name)
+            if isinstance(raw_name, str) and raw_name.strip()
+            else attachment.name
+        )
+        return replace(attachment, name=display_name, upload_name=upload_name)
     if not isinstance(data_url, str) or not data_url.strip():
         raise ValueError("附件缺少图片数据")
     raw_name = raw.get("name")

@@ -1,11 +1,41 @@
 // 右侧检查器：极简顶栏（+ 新建面板 / 展开 / 收起），不再堆一排标签按钮。
-// 点「+」会在右侧新增一个选择界面（launcher），选定后原地变成对应面板；
-// 右侧内置独立 Layout（mergeOnCenter=true）：拖到上下左右可拆分，拖到中间可合并为标签页，
-// 也可把合并后的标签拖到边缘再拆开，全程完全不影响中间对话窗口。
-import { callHere, state } from "./api.js";
+// 点「+」默认合并进当前标签组并打开选择界面（launcher），选定后原地变成对应面板；
+// 右侧内置独立 Layout（defaultAsTab=true, mergeOnCenter=true, folderTabs=true）：
+// 拖到上下左右可拆分，拖到中间可合并为标签页，全程完全不影响中间对话窗口，
+// 并按会话独立记忆打开/收起状态与面板布局（本地 localStorage + 服务端同步）。
+import { api, callHere, state } from "./api.js";
 import { hintsOpen, isEditable } from "./hints.js";
 import { Layout } from "./layout.js";
-import { attempt, h, icon, iconButton } from "./util.js";
+import { attempt, h, icon, iconButton, store } from "./util.js";
+
+const RIGHT_PANELS_KEY = "right-panels-v1";
+const MAX_SAVED_SESSIONS = 200;
+const SAVE_DEBOUNCE_MS = 300;
+
+function defaultRightLayout() {
+  return {
+    root: { pane: "home" },
+    panes: [{ id: "home", type: "launcher", opts: {} }],
+    active: "home",
+  };
+}
+
+function toMs(ts) {
+  if (typeof ts !== "number" || !Number.isFinite(ts)) return 0;
+  return ts < 1e12 ? ts * 1000 : ts;
+}
+
+function sanitizeEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const layout = raw.layout && typeof raw.layout === "object" && raw.layout.root && Array.isArray(raw.layout.panes)
+    ? raw.layout
+    : defaultRightLayout();
+  return {
+    open: Boolean(raw.open),
+    layout,
+    updatedAt: toMs(raw.updatedAt),
+  };
+}
 
 const PICKER_ITEMS = [
   { id: "files", label: "目录", glyph: "folder", desc: "浏览、搜索、编辑与预览文件" },
@@ -28,6 +58,11 @@ export class Inspector {
     this.getSessions = getSessions;
     this.getSubagents = getSubagents;
     this.maximized = false;
+    this.isOpen = true;
+    this.sessionId = "";
+    this.sessionStates = new Map();
+    this.#saveTimers = new Map();
+    this.#loadLocalStates();
     this.launchers = new Set(); // 当前打开的 launcher 实例
     this.gitChanges = [];
     this.gitBranch = "";
@@ -35,11 +70,113 @@ export class Inspector {
     this.build();
   }
 
+  #saveTimers;
+
+  #loadLocalStates() {
+    const saved = store(RIGHT_PANELS_KEY);
+    if (!saved || typeof saved !== "object") return;
+    for (const [sid, raw] of Object.entries(saved)) {
+      if (!sid) continue;
+      const entry = sanitizeEntry(raw);
+      if (entry) this.sessionStates.set(sid, entry);
+    }
+  }
+
+  #pruneStates() {
+    if (this.sessionStates.size <= MAX_SAVED_SESSIONS) return;
+    const sorted = [...this.sessionStates.entries()].sort((a, b) => (a[1].updatedAt ?? 0) - (b[1].updatedAt ?? 0));
+    const drop = sorted.length - MAX_SAVED_SESSIONS;
+    for (let i = 0; i < drop; i++) this.sessionStates.delete(sorted[i][0]);
+  }
+
+  #writeLocalStates() {
+    this.#pruneStates();
+    const out = {};
+    for (const [sid, entry] of this.sessionStates) out[sid] = entry;
+    store(RIGHT_PANELS_KEY, out);
+  }
+
+  #scheduleRemoteSave(sid, open, layout) {
+    if (!sid) return;
+    const prev = this.#saveTimers.get(sid);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.#saveTimers.delete(sid);
+      api.call("panels.save", { session: sid, open, layout }).catch(() => {});
+    }, SAVE_DEBOUNCE_MS);
+    this.#saveTimers.set(sid, timer);
+  }
+
+  #persistCurrent() {
+    if (!this.sessionId) return;
+    const layout = this.layout.exportState();
+    const entry = {
+      open: Boolean(this.isOpen),
+      layout,
+      updatedAt: Date.now(),
+    };
+    this.sessionStates.set(this.sessionId, entry);
+    this.#writeLocalStates();
+    this.#scheduleRemoteSave(this.sessionId, entry.open, entry.layout);
+  }
+
+  /** 合并服务端 hello.sessionPanels 与本地 localStorage，保留 updatedAt 较新的记录。 */
+  hydrateSessionPanels(serverMap) {
+    if (!this.sessionStates.size) this.#loadLocalStates();
+    if (!serverMap || typeof serverMap !== "object") return;
+    let changed = false;
+    for (const [sid, raw] of Object.entries(serverMap)) {
+      if (!sid) continue;
+      const incoming = sanitizeEntry(raw);
+      if (!incoming) continue;
+      const existing = this.sessionStates.get(sid);
+      if (!existing || incoming.updatedAt > existing.updatedAt) {
+        this.sessionStates.set(sid, incoming);
+        changed = true;
+      }
+    }
+    if (changed) this.#writeLocalStates();
+  }
+
+  setOpenState(open) {
+    this.isOpen = Boolean(open);
+  }
+
+  recordOpenState(open) {
+    this.isOpen = Boolean(open);
+    if (!this.sessionId) return;
+    this.#persistCurrent();
+  }
+
+  /** 切换到指定会话的右侧面板状态与布局；未保存过的新会话使用默认单 launcher + defaultOpen。 */
+  switchSession(sessionId, { defaultOpen = true } = {}) {
+    if (this.sessionId && this.sessionId !== sessionId && this.sessionStates.has(this.sessionId)) {
+      // 保留离开前会话的最新布局快照（若已建档）
+      const prevEntry = this.sessionStates.get(this.sessionId);
+      const nextLayout = this.layout.exportState();
+      this.sessionStates.set(this.sessionId, {
+        open: prevEntry.open,
+        layout: nextLayout,
+        updatedAt: Date.now(),
+      });
+      this.#writeLocalStates();
+    }
+    this.sessionId = sessionId || "";
+    const saved = this.sessionId ? this.sessionStates.get(this.sessionId) : null;
+    const entry = saved
+      ? { open: Boolean(saved.open), layout: saved.layout }
+      : { open: Boolean(defaultOpen), layout: defaultRightLayout() };
+    this.isOpen = entry.open;
+    this.layout.loadState(entry.layout, defaultRightLayout());
+    if (this.launchers.size) this.refreshGitPreview();
+    return { open: entry.open };
+  }
+
   build() {
-    this.addBtn = iconButton("plus", "新建右侧面板（打开选择界面）", () => this.addLauncher());
+    this.addBtn = iconButton("plus", "新建右侧面板（合并为标签页）", () => this.addLauncher());
     this.addBtn.classList.add("inspector-add");
     this.maxBtn = iconButton("maximize", "展开右侧栏", () => this.onToggleMaximize());
-    this.closeBtn = iconButton("close", "收起右侧栏", () => this.onCollapse());
+    this.closeBtn = iconButton("close", "收起右侧栏", () => this.onCollapse({ returnFocus: true }));
     this.top = h("div.inspector-top", {},
       h("span.inspector-label", {}, "面板"),
       h("span.spacer"),
@@ -60,18 +197,22 @@ export class Inspector {
       },
     };
 
-    // 右侧专属 Layout：仅在右侧内部拆分、调整比例、合并为标签页，与中间对话窗完全隔离
+    // 右侧专属 Layout：默认以标签页合并、Option A 凹角文件夹风格、按会话独立持久化
     let ensuring = false;
     this.layout = new Layout(this.layoutHost, {
       types: allTypes,
       key: "layout-right-v2",
       defaultSide: "bottom",
       mergeOnCenter: true,
+      defaultAsTab: true,
+      folderTabs: true,
+      persist: false,
+      onSave: () => this.#persistCurrent(),
       onChange: () => {
         if (!ensuring && !this.layout.panes.size) {
           ensuring = true;
           try {
-            this.layout.add("launcher", {}, { side: "bottom" });
+            this.layout.add("launcher", {}, { asTab: true, focus: false });
           } finally {
             ensuring = false;
           }
@@ -81,7 +222,17 @@ export class Inspector {
       },
     });
     this.layoutHost.addEventListener("drop", (event) => event.stopPropagation());
-    this.layoutHost.addEventListener("keydown", (event) => this.#onKeydown(event));
+    this.host.addEventListener("keydown", (event) => this.#onKeydown(event));
+  }
+
+  #focusPaneContainer(pane) {
+    if (!pane?.instance?.el) return;
+    const el = pane.instance.el;
+    const target = el.matches(".panel, .launcher-panel")
+      ? el
+      : el.querySelector(".panel, .launcher-panel") ?? el;
+    if (target.tabIndex < 0 && !target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
   }
 
   #onKeydown(event) {
@@ -92,13 +243,21 @@ export class Inspector {
     if (!(target instanceof Element)) return;
     if (target.dataset?.recording || target.closest?.(".term .screen, .menu")) return;
     if (isEditable(target)) return;
-    const paneId = target.closest(".pane")?.dataset.pane;
-    if (!paneId) return;
-    const pane = this.layout.panes.get(paneId);
-    if (!pane || pane.type === "launcher") return;
+    const paneId = target.closest(".pane")?.dataset.pane || this.layout.active;
+    const pane = paneId ? this.layout.panes.get(paneId) : null;
     event.preventDefault();
     event.stopPropagation();
-    this.returnToLauncher(pane.id);
+    if (this.layout.panes.size > 1 && pane) {
+      this.layout.remove(pane.id, { focusContent: false });
+      const next = this.layout.panes.get(this.layout.active);
+      if (next) this.#focusPaneContainer(next);
+      return;
+    }
+    if (pane && pane.type !== "launcher") {
+      this.returnToLauncher(pane.id, { focusInput: false });
+      return;
+    }
+    this.onCollapse?.({ returnFocus: true });
   }
 
   #createLauncher(pane) {
@@ -119,15 +278,16 @@ export class Inspector {
       },
       onkeydown: (event) => {
         if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
           if (search.value) {
-            event.preventDefault();
-            event.stopPropagation();
             search.value = "";
             query = "";
             fileHits = [];
             render();
           } else {
             search.blur();
+            view.focus({ preventScroll: true });
           }
         } else if (event.key === "Enter") {
           const first = list.querySelector("button.ov-item");
@@ -268,28 +428,25 @@ export class Inspector {
     return instance;
   }
 
-  /** 启动时恢复右侧保存过的面板布局（默认放一个选择界面）。 */
+  /** 启动时恢复右侧默认面板布局（随后由 switchSession 加载对应会话布局）。 */
   restore() {
-    this.layout.restore({
-      root: { pane: "home" },
-      panes: [{ id: "home", type: "launcher", opts: {} }],
-      active: "home",
-    });
+    this.layout.loadState(defaultRightLayout(), defaultRightLayout());
     this.refreshGitPreview();
   }
 
   /** 把右侧已打开的功能面板切回功能选择面板（保留在分割树或标签组里的位置）。 */
-  returnToLauncher(paneId) {
+  returnToLauncher(paneId, { focusInput = false } = {}) {
     const pane = this.layout.panes.get(paneId);
     if (!pane || pane.type === "launcher") return null;
-    const next = this.layout.replace(paneId, "launcher", {});
+    const next = this.layout.replace(paneId, "launcher", {}, { focus: focusInput });
+    if (next && !focusInput) this.#focusPaneContainer(next);
     this.refreshGitPreview();
     return next;
   }
 
-  /** 点「+」号：在右侧新增一个选择界面（可以和已有面板上下排列，也可以拖到中间合并成标签页）。 */
+  /** 点「+」号：默认合并进当前标签组并打开选择界面（可拖拽到边缘拆分）。 */
   addLauncher() {
-    const pane = this.layout.add("launcher", {}, { side: "bottom" });
+    const pane = this.layout.add("launcher", {}, { asTab: true, focus: true });
     this.refreshGitPreview();
     return pane;
   }
@@ -319,7 +476,11 @@ export class Inspector {
       else this.layout.setActive(target.id);
       return target;
     }
-    return this.layout.add(type, {}, { side: "bottom" });
+    const activePane = this.layout.active ? this.layout.panes.get(this.layout.active) : null;
+    if (activePane?.type === "launcher") {
+      return this.layout.replace(activePane.id, type, {}, { focus });
+    }
+    return this.layout.add(type, {}, { asTab: true, focus });
   }
 
   /** 若某类型面板已打开且获得焦点则关闭它；否则打开/定位它。 */

@@ -7,17 +7,17 @@ import { api, socketUrl, state } from "./api.js";
 import { confirmBox } from "./dialogs.js";
 import { attempt, copyText, h, icon, iconButton, keyName, store, worksInTerminal } from "./util.js";
 
-// 与界面同一套暖色底：16 色按 ANSI 顺序给全，ls、git、htop 的配色才不会掉回浏览器默认值
+// 与界面同一套深曜石 / 霜白底色：16 色按 ANSI 顺序给全，ls、git、htop 的配色才不会掉回浏览器默认值
 const THEMES = {
   dark: {
-    background: "#1b1a18", foreground: "#ece9e3", cursor: "#dd7f5f", cursorAccent: "#1b1a18", selectionBackground: "#4a443c",
-    black: "#2e2c29", red: "#f0857b", green: "#7cc08a", yellow: "#deb04f", blue: "#86b7e8", magenta: "#c3a2ec", cyan: "#79c7c2", white: "#cfc9bd",
-    brightBlack: "#857f74", brightRed: "#f7a59c", brightGreen: "#9ad6a6", brightYellow: "#ecc673", brightBlue: "#a6ccf2", brightMagenta: "#d6bdf4", brightCyan: "#9adad5", brightWhite: "#f6f3ee",
+    background: "#0a0c10", foreground: "#eef1f6", cursor: "#6aa4ff", cursorAccent: "#0a0c10", selectionBackground: "#26344a",
+    black: "#21262e", red: "#f27b73", green: "#58c98a", yellow: "#e5b754", blue: "#6aa4ff", magenta: "#b89af5", cyan: "#56d4dd", white: "#cfd6e3",
+    brightBlack: "#6d7689", brightRed: "#f79c96", brightGreen: "#7ed9a6", brightYellow: "#f0cc75", brightBlue: "#8dbbff", brightMagenta: "#cdb6f8", brightCyan: "#82e1e8", brightWhite: "#eef1f6",
   },
   light: {
-    background: "#fbfaf7", foreground: "#26241f", cursor: "#b04a2a", cursorAccent: "#fbfaf7", selectionBackground: "#ddd6c9",
-    black: "#26241f", red: "#b93329", green: "#2b7540", yellow: "#825900", blue: "#1f63a8", magenta: "#7446b8", cyan: "#17766f", white: "#6e675c",
-    brightBlack: "#857f74", brightRed: "#cf4a3f", brightGreen: "#368c4e", brightYellow: "#9a6a00", brightBlue: "#2c78c4", brightMagenta: "#8a5ad0", brightCyan: "#1f8f86", brightWhite: "#57514a",
+    background: "#f2f4f8", foreground: "#141923", cursor: "#2563eb", cursorAccent: "#f2f4f8", selectionBackground: "#cfe0fc",
+    black: "#1e2430", red: "#b93329", green: "#1e7a3d", yellow: "#8a5d00", blue: "#1d5fd1", magenta: "#6e45b8", cyan: "#0e7490", white: "#5d677a",
+    brightBlack: "#6b7485", brightRed: "#d14338", brightGreen: "#26944b", brightYellow: "#a16e00", brightBlue: "#2563eb", brightMagenta: "#8456d4", brightCyan: "#0891b2", brightWhite: "#141923",
   },
 };
 const FONT = 'ui-monospace, "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", monospace';

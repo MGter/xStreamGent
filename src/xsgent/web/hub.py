@@ -7,12 +7,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import json
 import os
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -42,9 +45,11 @@ from xsgent.app.preferences import (
     last_session,
     load_collapsed_workspaces,
     load_tui_settings,
+    load_web_panels,
     load_workspace_order,
     merge_workspace_order,
     save_collapsed_workspaces,
+    save_web_panel,
     save_workspace_order,
 )
 from xsgent.app.settings import SettingsSaveRequest, save_all_settings
@@ -91,11 +96,13 @@ from xsgent.config import (
     default_provider,
     find_model_price,
     model_display,
+    xsgent_home,
 )
 from xsgent.extensions import features as feat
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.llm import LLMError, ToolCall
 from xsgent.logs import get_logger, preview
+from xsgent.protocols._convert import parse_data_uri
 from xsgent.remote import active as remote_active
 from xsgent.remote.active import (
     origin_for,
@@ -107,6 +114,7 @@ from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
 from xsgent.remote.protocol import RemoteError
 from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
+from xsgent.status import StatusActivity, StatusPhase, activity_for_tool
 from xsgent.terminal import parse_ssh_destination, ssh_config_hosts
 from xsgent.web.preview import (
     BINARY_PREVIEW_KINDS,
@@ -172,12 +180,22 @@ class QueuedInput:
     text: str
     attachments: tuple[Attachment, ...] = ()
 
-    def display_text(self) -> str:
+    def preview(self) -> str:
+        """生成排队消息的简短预览，区分图片与文件附件数量。"""
         if not self.attachments:
             return self.text
-        count = len(self.attachments)
-        tag = f"[{count} 个附件]"
+        images = sum(1 for item in self.attachments if item.kind == "image")
+        files = len(self.attachments) - images
+        parts: list[str] = []
+        if images:
+            parts.append(f"{images} 张图片")
+        if files:
+            parts.append(f"{files} 个文件")
+        tag = f"[{' · '.join(parts)}]"
         return f"{self.text} {tag}".strip()
+
+    def display_text(self) -> str:
+        return self.preview()
 
 
 @dataclass(frozen=True)
@@ -193,6 +211,7 @@ class StagedMessage:
         if self.attachments:
             data["attachmentCount"] = len(self.attachments)
             data["attachmentNames"] = [item.name for item in self.attachments]
+            data["attachmentKinds"] = [item.kind for item in self.attachments]
         return data
 
 
@@ -217,6 +236,10 @@ class View:
     suggestions: list[str] = field(default_factory=list)
     suggest_task: asyncio.Task[None] | None = None
     subagents: list[dict[str, Any]] = field(default_factory=list)
+    subagent_cache: dict[
+        tuple[str, str],
+        tuple[int, int, list[dict[str, str]], tuple[str, Any, str] | None, str],
+    ] = field(default_factory=dict)
     last_active: float = field(default_factory=time.monotonic)
     synced_size: int = 0  # 上次由本进程写完后的会话文件大小：变了说明别的进程（TUI）写过
 
@@ -648,7 +671,64 @@ class Hub:
             ],
             "collapsed": sorted(load_collapsed_workspaces()),
             "workspaceOrder": load_workspace_order(),
+            "avatars": persona.avatar_urls(),
+            "sessionPanels": load_web_panels(),
         }
+
+    async def op_avatar__set(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """保存用户或助手头像并广播给所有已连接浏览器。"""
+        del client
+        role = _text(args, "role").strip()
+        if role not in persona.AVATAR_ROLES:
+            raise HubError(f"非法的头像角色：{role}（仅支持 user / agent）")
+        data_url = _text(args, "dataUrl").strip()
+        parsed = parse_data_uri(data_url)
+        if parsed is None:
+            raise HubError("头像数据格式不合法，需要 base64 data URI")
+        declared_type, b64_payload = parsed
+        try:
+            raw = base64.b64decode(b64_payload, validate=False)
+        except Exception as exc:
+            raise HubError("头像 base64 解码失败") from exc
+        try:
+            await asyncio.to_thread(persona.save_avatar, role, raw, declared_type)
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
+        urls = await asyncio.to_thread(persona.avatar_urls)
+        self.broadcast({"type": "avatars", "avatars": urls})
+        return {"avatars": urls}
+
+    async def op_avatar__clear(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """清除用户或助手头像并广播给所有已连接浏览器。"""
+        del client
+        role = _text(args, "role").strip()
+        if role not in persona.AVATAR_ROLES:
+            raise HubError(f"非法的头像角色：{role}（仅支持 user / agent）")
+        await asyncio.to_thread(persona.delete_avatar, role)
+        urls = await asyncio.to_thread(persona.avatar_urls)
+        self.broadcast({"type": "avatars", "avatars": urls})
+        return {"avatars": urls}
+
+    async def op_panels__save(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """持久化指定会话的右侧面板布局。"""
+        del client
+        session_id = _text(args, "session").strip()
+        if not session_id:
+            raise HubError("参数 session 不能为空")
+        open_val = args.get("open")
+        if not isinstance(open_val, bool):
+            raise HubError("参数 open 必须是布尔值")
+        layout = args.get("layout")
+        if (
+            not isinstance(layout, dict)
+            or "root" not in layout
+            or not isinstance(layout.get("panes"), list)
+        ):
+            raise HubError("参数 layout 必须包含 root 与 panes 列表")
+        await asyncio.to_thread(
+            save_web_panel, session_id, {"open": open_val, "layout": layout}
+        )
+        return {"ok": True}
 
     async def op_sessions__list(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
         del client, args
@@ -901,11 +981,14 @@ class Hub:
                 raise HubError("参数 attachments 不合法")
             if len(raw_attachments) > MAX_ATTACHMENTS_PER_MESSAGE:
                 raise HubError(f"单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件")
+            uploads_dir = xsgent_home() / "uploads" / view.session.id
             for raw in raw_attachments:
                 if not isinstance(raw, dict):
                     raise HubError("附件格式不合法")
                 try:
-                    attachments.append(attachment_from_dict(raw))
+                    attachments.append(
+                        attachment_from_dict(raw, uploads_dir=uploads_dir, root=view.root)
+                    )
                 except ValueError as exc:
                     raise HubError(str(exc)) from exc
         attachment_tuple = tuple(attachments)
@@ -963,7 +1046,7 @@ class Hub:
                 if attachment_tuple:
                     view.queue.append(QueuedInput(text, attachment_tuple))
                     view.renderer.aside(
-                        f"带图片的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
+                        f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
                     )
                     self._changed(view)
                 else:
@@ -1023,7 +1106,7 @@ class Hub:
             if item.attachments:
                 view.queue.append(QueuedInput(item.text, item.attachments))
                 view.renderer.aside(
-                    f"带图片的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
+                    f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
                 )
                 self._changed(view)
                 return {"mode": "queued"}
@@ -1427,34 +1510,230 @@ class Hub:
 
     # ---- 子代理 --------------------------------------------------------------------
 
+    @staticmethod
+    def _compact_line(text: str, limit: int = 180) -> str:
+        collapsed = " ".join(text.split())
+        if len(collapsed) <= limit:
+            return collapsed
+        return collapsed[: max(1, limit - 1)] + "…"
+
+    @classmethod
+    def _compact_tool_args(cls, raw_args: Any, limit: int = 80) -> str:
+        parsed: dict[str, Any] | None = None
+        if isinstance(raw_args, dict):
+            parsed = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            with contextlib.suppress(ValueError, TypeError):
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+        if parsed is not None:
+            for key in (
+                "path",
+                "command",
+                "pattern",
+                "query",
+                "description",
+                "role",
+                "name",
+                "url",
+            ):
+                value = parsed.get(key)
+                if isinstance(value, str) and value.strip():
+                    return cls._compact_line(value, limit)
+            return cls._compact_line(json.dumps(parsed, ensure_ascii=False), limit)
+        if isinstance(raw_args, str):
+            return cls._compact_line(raw_args, limit)
+        return ""
+
+    @staticmethod
+    def _parse_started_at(row: dict[str, Any]) -> float | None:
+        raw_ts = row.get("started_at")
+        if raw_ts is None:
+            raw_ts = row.get("ts")
+        if isinstance(raw_ts, bool):
+            return None
+        if isinstance(raw_ts, int | float):
+            return float(raw_ts)
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            with contextlib.suppress(ValueError):
+                return datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00")).timestamp()
+        return None
+
+    @staticmethod
+    def _subagent_phase_kind(
+        status: str,
+        phase: Any,
+        detail: str,
+        latest_tool: tuple[str, Any, str] | None,
+    ) -> str:
+        if status == "completed":
+            return "done"
+        if status in ("failed", "timeout"):
+            return "error"
+        if status == "cancelled":
+            return "done"
+        phase_enum: StatusPhase | None = phase if isinstance(phase, StatusPhase) else None
+        if phase_enum is None and isinstance(phase, str) and phase:
+            with contextlib.suppress(ValueError):
+                phase_enum = StatusPhase(phase)
+        if phase_enum is StatusPhase.THINKING or phase_enum is StatusPhase.COMPACTING:
+            return StatusActivity.THINKING.value
+        if phase_enum is StatusPhase.RESPONDING:
+            return StatusActivity.RESPONDING.value
+        if phase_enum is StatusPhase.AWAITING_APPROVAL:
+            return StatusActivity.AWAITING_APPROVAL.value
+        if phase_enum is StatusPhase.EVALUATING:
+            return StatusActivity.VERIFYING.value
+        if phase_enum is StatusPhase.TOOL_RUNNING:
+            if latest_tool is not None and latest_tool[2] == "running":
+                return activity_for_tool(latest_tool[0], latest_tool[1])[0].value
+            if detail.strip():
+                token = detail.strip().split()[0]
+                return activity_for_tool(token)[0].value
+            return StatusActivity.EXECUTING.value
+        return StatusActivity.THINKING.value
+
+    def _inspect_child_messages(
+        self,
+        child: Session | None,
+        status: str,
+        row: dict[str, Any],
+    ) -> tuple[int, int, list[dict[str, str]], tuple[str, Any, str] | None, str]:
+        turn_count = 0
+        tool_entries: list[tuple[str, Any, str]] = []
+        last_output = ""
+        if child is not None:
+            results: dict[str, str] = {}
+            for msg in child.messages:
+                if isinstance(msg, dict) and msg.get("role") == "tool":
+                    call_id = str(msg.get("tool_call_id") or "")
+                    if call_id:
+                        content = msg.get("content")
+                        results[call_id] = content if isinstance(content, str) else ""
+            for msg in child.messages:
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                turn_count += 1
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    last_output = self._compact_line(content, 180)
+                elif isinstance(content, list):
+                    plain, _ = extract_message_parts(content)
+                    if plain.strip():
+                        last_output = self._compact_line(plain, 180)
+                raw_calls = msg.get("tool_calls")
+                if isinstance(raw_calls, list):
+                    for tc in raw_calls:
+                        if not isinstance(tc, dict):
+                            continue
+                        func = tc.get("function")
+                        if not isinstance(func, dict):
+                            continue
+                        tc_name = str(func.get("name") or "")
+                        if not tc_name:
+                            continue
+                        tc_args = func.get("arguments")
+                        tc_id = str(tc.get("id") or "")
+                        if tc_id and tc_id in results:
+                            tc_status = (
+                                "error" if results[tc_id].startswith("错误：") else "success"
+                            )
+                        elif status == "running":
+                            tc_status = "running"
+                        elif status in ("failed", "timeout"):
+                            tc_status = "error"
+                        else:
+                            tc_status = "success"
+                        tool_entries.append((tc_name, tc_args, tc_status))
+        stream = row.get("stream")
+        if status == "running" and isinstance(stream, tuple) and len(stream) >= 2 and stream[1]:
+            last_output = self._compact_line(str(stream[1]), 180)
+        elif not last_output and row.get("summary"):
+            last_output = self._compact_line(str(row.get("summary") or ""), 180)
+        recent_tools = [
+            {
+                "name": name,
+                "args": self._compact_tool_args(raw_args),
+                "status": tc_status,
+            }
+            for name, raw_args, tc_status in tool_entries[-5:]
+        ]
+        latest_tool = tool_entries[-1] if tool_entries else None
+        return turn_count, len(tool_entries), recent_tools, latest_tool, last_output
+
     def _subagent_rows(self, view: View) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for child_id, row in view.session.subagents.items():
             usage = row.get("usage")
+            status = str(row.get("status", ""))
             started_mono = row.get("started_mono")
             elapsed = (
                 round(max(0.0, time.monotonic() - float(started_mono)), 1)
-                if row.get("status") == "running" and isinstance(started_mono, (int, float))
+                if status == "running" and isinstance(started_mono, (int, float))
                 else None
             )
             raw_wt = row.get("worktree")
             wt_info = raw_wt if isinstance(raw_wt, dict) else {}
             wt_id = str(row.get("worktree_id") or wt_info.get("id") or "")
+            raw_phase = row.get("phase")
+            phase_str = (
+                raw_phase.value if isinstance(raw_phase, StatusPhase) else str(raw_phase or "")
+            )
+            detail = str(row.get("detail") or "")
+            description = str(row.get("description", ""))
+            task_id = str(row.get("task_id") or "")
+            child = view.session.subagent_sessions.get(child_id)
+            if child is not None:
+                turn_count, tool_count, recent_tools, latest_tool, last_output = (
+                    self._inspect_child_messages(child, status, row)
+                )
+            elif status != "running":
+                cache_key = (child_id, status)
+                cached = view.subagent_cache.get(cache_key)
+                if cached is None:
+                    loaded_child: Session | None = None
+                    with contextlib.suppress(SessionError, OSError):
+                        loaded_child = self.store.load(child_id)
+                    cached = self._inspect_child_messages(loaded_child, status, row)
+                    view.subagent_cache[cache_key] = cached
+                turn_count, tool_count, recent_tools, latest_tool, last_output = cached
+            else:
+                turn_count, tool_count, recent_tools, latest_tool, last_output = (
+                    self._inspect_child_messages(None, status, row)
+                )
+            raw_duration = row.get("duration")
+            duration = (
+                round(float(raw_duration), 1)
+                if isinstance(raw_duration, int | float) and not isinstance(raw_duration, bool)
+                else elapsed
+            )
             rows.append(
                 {
                     "id": child_id,
-                    "status": str(row.get("status", "")),
+                    "status": status,
                     "state": subagent_state(row)[0],
                     "label": str(row.get("label", "")),
-                    "description": str(row.get("description", "")),
+                    "description": description,
                     "model": str(row.get("model") or ""),
                     "effort": str(row.get("reasoning_effort") or ""),
                     "worktree_id": wt_id,
                     "worktree_state": str(row.get("worktree_state") or ""),
-                    "task_id": str(row.get("task_id") or ""),
+                    "task_id": task_id,
                     "elapsed": elapsed,
+                    "duration": duration,
+                    "startedAt": self._parse_started_at(row),
                     "tokens": usage.get("total_tokens", 0) if isinstance(usage, dict) else 0,
                     "error": str(row.get("error") or ""),
+                    "role": str(row.get("role") or ""),
+                    "phase": phase_str,
+                    "phaseKind": self._subagent_phase_kind(status, raw_phase, detail, latest_tool),
+                    "detail": detail,
+                    "turnCount": turn_count,
+                    "toolCount": tool_count,
+                    "recentTools": recent_tools,
+                    "lastOutput": last_output,
+                    "isSwarm": bool(description.startswith("蜂群成员") or task_id),
                 }
             )
         return rows[::-1]

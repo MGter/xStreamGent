@@ -4,6 +4,7 @@
 // 右侧：可展开/收起、可最大化的检查器（顶部搜索栏、总览、目录与内联预览、Git、终端、子代理、统计、审计）。
 import { api, callHere, state } from "./api.js";
 import { createAuditPanel } from "./audit.js";
+import { openAvatarDialog, setAvatars } from "./avatars.js";
 import { ChatPane } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
@@ -165,7 +166,10 @@ const inspector = new Inspector(rightSidebar, {
     if (id !== chat.session) chat.open(id);
     if (narrow.matches) setRightOpen(false);
   },
-  onCollapse: () => setRightOpen(false),
+  onCollapse: ({ returnFocus } = {}) => {
+    setRightOpen(false);
+    if (returnFocus) targetChat().focus();
+  },
   onToggleMaximize: () => setRightMax(!ui.rightMax),
 });
 
@@ -248,6 +252,7 @@ function setRightOpen(open) {
   ui.rightOpen = store("right-open", Boolean(open));
   if (!ui.rightOpen) ui.rightMax = false;
   if (narrow.matches && ui.rightOpen) ui.leftOpen = false;
+  if (ready && state.meta?.id) inspector.recordOpenState(ui.rightOpen);
   applyShellState();
 }
 
@@ -345,6 +350,7 @@ function drawTopbar() {
   }, "top-hide-sm");
   const moreChat = iconButton("more", "当前对话操作", (event) => openMenu(event.currentTarget, [
     { icon: "edit", label: "重命名会话", onclick: renameCurrent },
+    { icon: "camera", label: "设置对话头像…", onclick: () => openAvatarDialog("user") },
     { icon: chat?.hideThinking ? "eye" : "eyeOff", label: chat?.hideThinking ? "显示思考过程" : "折叠思考过程", onclick: () => chat?.setThinkingHidden(!chat.hideThinking) },
     { icon: "copy", label: "复制会话 ID", hint: meta?.id ?? "", onclick: () => meta && copyText(meta.id) },
     null,
@@ -454,6 +460,12 @@ addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || dialog || (target.type === "search" && target.value)) return;
     return target.blur();
   }
+  if (event.key === "Escape" && !dialog && leftSidebar.contains(target)) {
+    event.preventDefault();
+    setLeftOpen(false);
+    targetChat().focus();
+    return;
+  }
   if (event.key === "f") {
     event.preventDefault();
     showHints({
@@ -499,6 +511,12 @@ function applyActive(sessionChanged) {
     return;
   }
   if (location.hash.slice(1) !== meta.id) history.replaceState(null, "", `#${meta.id}`);
+  if (ready && previous?.id !== meta.id) {
+    const nextState = inspector.switchSession(meta.id, { defaultOpen: store("right-open") ?? !narrow.matches });
+    ui.rightOpen = narrow.matches ? false : Boolean(nextState.open);
+    ui.rightMax = false;
+    applyShellState();
+  }
   showSubagents(subagents.get(meta.id) ?? []);
   showMetrics(metricsMap.get(meta.id) ?? null);
   inspector.updateCounts();
@@ -558,6 +576,10 @@ initPanels({
   },
   openSessions: () => new Set(chats().map((chat) => chat.session)),
   sessionsUpdated: () => inspector.updateCounts(),
+  collapseLeft: () => {
+    setLeftOpen(false);
+    targetChat().focus();
+  },
 });
 
 // ---- 服务端事件 -----------------------------------------------------------------
@@ -586,6 +608,7 @@ const global = {
   },
   schedules: ({ rows }) => setSchedules(rows),
   workspaceOrder: ({ order }) => setWorkspaceOrder(order),
+  avatars: ({ avatars }) => setAvatars(avatars),
 };
 
 api.addEventListener("event", ({ detail }) => {
@@ -609,6 +632,8 @@ api.addEventListener("open", async () => {
   state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
   setWorkspaceOrder(state.hello.workspaceOrder ?? []);
+  setAvatars(state.hello.avatars ?? {});
+  inspector.hydrateSessionPanels(state.hello.sessionPanels ?? {});
   if (!ready) {
     layout.restore(defaultCenterLayout());
     inspector.restore();

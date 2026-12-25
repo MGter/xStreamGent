@@ -1,10 +1,10 @@
 // 侧边面板：会话列表（按项目分组，类比反重力左侧栏）、目录（浏览、搜索、预览、编辑、上传下载）、Git、子代理。
 // 这几个面板各只有一个，内容跟随“当前对话面板”（最近操作过的那个）的会话与工作区。
 import { api, callHere, state } from "./api.js";
-import { itemNode } from "./chat.js";
-import { chooseFolder, confirmBox, modal, promptText, scheduleDialog } from "./dialogs.js";
+import { chooseFolder, confirmBox, promptText, scheduleDialog } from "./dialogs.js";
 import { downloadPath } from "./download.js";
-import { isEditable } from "./hints.js";
+import { hintsOpen, isEditable } from "./hints.js";
+import { showSubagents as renderSubagents } from "./subagents.js";
 import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, relativeTime, store, toast } from "./util.js";
 import { renderFileBody } from "./viewer.js";
 
@@ -52,6 +52,18 @@ const sessionList = h("div.list");
 const sessionFilter = h("input", {
   type: "search", placeholder: "搜索会话", ariaLabel: "搜索会话",
   oninput: () => { sessionView.filter = sessionFilter.value.trim().toLowerCase(); drawSessions(); },
+  onkeydown: (event) => {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (sessionFilter.value) {
+      sessionFilter.value = "";
+      sessionView.filter = "";
+      drawSessions();
+    } else {
+      sessionsPanel.focus({ preventScroll: true });
+    }
+  },
 });
 export const focusSessionSearch = () => { sessionFilter.focus(); sessionFilter.select(); };
 const setSort = (sort) => { sessionView.sort = store("session-sort", sort); drawSessions(); };
@@ -172,12 +184,29 @@ function drawSchedules() {
 }
 drawSchedules();
 
+const projectsHeadLabel = h("span.side-section-label", {}, "Projects");
 sessionsPanel.append(
   h("div.side-top", {}, newSessionBtn, h("div.side-quick", {}, newDirBtn, archivedQuickBtn)),
   h("div.search", {}, sessionFilter),
   scheduleBox,
-  h("div.side-section-head", {}, h("span", { className: "side-section-label" }, "Projects"), viewMenu),
+  h("div.side-section-head", {}, projectsHeadLabel, viewMenu),
   sessionList);
+sessionsPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
+  if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  if (hintsOpen() || document.querySelector("dialog[open]")) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (target.closest?.(".menu") || isEditable(target)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (sessionView.archived) {
+    setArchived(false);
+    sessionsPanel.focus({ preventScroll: true });
+    return;
+  }
+  hooks.collapseLeft?.();
+});
 
 const newSession = (cwd) => hooks.newSession(cwd);
 
@@ -242,8 +271,7 @@ function drawSessions() {
   workspaceOrder ??= [...(state.hello?.workspaceOrder ?? [])];
   viewMenu.classList.toggle("active", sessionView.archived);
   archivedQuickBtn.classList.toggle("active", sessionView.archived);
-  const headLabel = $(".side-section-label", sessionsPanel);
-  if (headLabel) headLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "Projects" : "最近会话";
+  projectsHeadLabel.textContent = sessionView.archived ? "已归档" : sessionView.sort === "workspace" ? "Projects" : "最近会话";
   sessionFilter.placeholder = sessionView.archived ? "搜索已归档的会话" : "搜索会话";
   const rows = sessionRows.filter((row) => row.archived === sessionView.archived &&
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
@@ -360,7 +388,21 @@ function drawSessions() {
 const files = { path: "", preview: null, editing: false };
 const filesHead = h("header");
 const filesBody = h("div.list");
-const fileSearch = h("input", { type: "search", ariaLabel: "搜索文件", title: "空格分隔多个条件，!词 表示排除", oninput: () => scheduleSearch() });
+const fileSearch = h("input", {
+  type: "search", ariaLabel: "搜索文件", title: "空格分隔多个条件，!词 表示排除",
+  oninput: () => scheduleSearch(),
+  onkeydown: (event) => {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (fileSearch.value) {
+      fileSearch.value = "";
+      scheduleSearch();
+    } else {
+      filesPanel.focus({ preventScroll: true });
+    }
+  },
+});
 const fullText = h("input", { type: "checkbox", onchange: () => scheduleSearch() });
 const searchBar = h("div.search", {}, fileSearch, h("label", {}, fullText, "全文"));
 const uploader = h("input", { type: "file", multiple: true, hidden: true, onchange: () => { upload([...uploader.files]); uploader.value = ""; } });
@@ -694,10 +736,13 @@ export async function refreshGit({ keepScroll = false } = {}) {
     const hadFocus = gitPanel.contains(document.activeElement);
     git.preview = false;
     gitHead.replaceChildren(
-      h("span.segments", {}, ...tabs),
-      branch ? h("span.dim.git-branch", { title: branch }, branch) : null,
-      h("span.spacer"),
-      iconButton("refresh", "刷新", () => refreshGit({ keepScroll: true })));
+      ...[
+        h("span.segments", {}, ...tabs),
+        branch ? h("span.dim.git-branch", { title: branch }, branch) : null,
+        h("span.spacer"),
+        iconButton("refresh", "刷新", () => refreshGit({ keepScroll: true })),
+      ].filter(Boolean),
+    );
     gitBody.replaceChildren(...rows);
     if (keepScroll) gitBody.scrollTop = prevScroll;
     if (hadFocus && !gitPanel.contains(document.activeElement)) {
@@ -772,46 +817,6 @@ async function previewUntracked(path) {
 // ---- 子代理 ---------------------------------------------------------------------
 
 export function showSubagents(rows) {
-  const hadFocus = agentsPanel.contains(document.activeElement);
-  const running = rows.filter((row) => row.status === "running").length;
-  agentsPanel.replaceChildren(
-    rows.length ? h("header.dim", {}, `${running} 个运行中，共 ${rows.length} 个`) : "",
-    h("div.list", {}, ...(rows.length ? rows.map((row) =>
-      h("button.row.agent", { type: "button", onclick: () => openSubagent(row.id) },
-        h("span.agent-state." + row.status, {}, `● ${row.state}`), h("b", {}, " " + row.label),
-        h("div", {}, row.description),
-        h("div.dim", {}, [row.model, row.effort, row.elapsed != null && `${row.elapsed}s`, row.tokens && `${row.tokens} tokens`].filter(Boolean).join(" · ")),
-        row.error ? h("div.error", {}, row.error) : null)) : [h("p.dim.empty", {}, "还没有子代理。助手委派子任务时会显示在这里。")])));
-  if (hadFocus && !agentsPanel.contains(document.activeElement)) {
-    agentsPanel.focus({ preventScroll: true });
-  }
-}
-
-/** 子代理内部调用：运行中每半秒取一次，有变化才重画。 */
-async function openSubagent(child) {
-  const session = state.meta.id;
-  const header = h("p.dim");
-  const log = h("div.child-log");
-  const box = modal("子代理内部调用", [header, log], { className: "wide", dismiss: true });
-  let seen = "";
-  while (box.open) {
-    const result = await api.call("subagent", { session, child, seen }).catch((error) => ({ failed: error.message }));
-    if (result.failed) header.textContent = result.failed;
-    if (result.items) {
-      const stick = !seen || log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-      seen = result.version;
-      header.textContent = `${result.title} · ${result.header}`;
-      const load = (item) => api.call("item", { session, child, item });
-      const opened = new Map([...log.children].filter((node) => $(".tool-details", node)).map((node) => [node.dataset.item, $(".tool-details", node)]));
-      log.replaceChildren(...result.items.map((item) => {
-        const node = itemNode(item, { load });
-        node.dataset.item = item.id;
-        if (opened.has(item.id) && !$(".tool-details", node)) node.append(opened.get(item.id));
-        return node;
-      }));
-      if (stick) log.scrollTop = log.scrollHeight;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
+  renderSubagents(rows, agentsPanel);
 }
 

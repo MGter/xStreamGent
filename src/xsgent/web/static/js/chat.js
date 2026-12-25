@@ -2,18 +2,54 @@
 // 每个对话面板是一个 ChatPane 实例，各看一个会话；几个面板看同一个会话时，事件同时更新它们，
 // 从任一面板输入都进同一个会话的队列（像 tmux 的多个窗格挂在同一会话上）。
 import { api, state } from "./api.js";
+import { renderAvatarButton } from "./avatars.js";
 import { confirmBox } from "./dialogs.js";
 import { downloadPath, downloadTitle } from "./download.js";
-import { $, attempt, codeView, copyText, diffView, formatElapsed, h, icon, iconButton, keyLabel, markdown, openMenu, saveFile, store, toast } from "./util.js";
+import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { isPreviewablePath } from "./viewer.js";
 
 // 空会话里的起手建议：点一下填进输入框，不直接发送
 const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
 const MAX_ATTACHMENTS = 10;
 const MAX_RAW_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_RAW_FILE_BYTES = 50 * 1024 * 1024;
 const CLIENT_COMPRESS_BYTES = 3.5 * 1024 * 1024;
 const CLIENT_MAX_DIM = 2048;
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
+const EXT_TO_IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+
+function isImageFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith("image/")) return true;
+  return IMAGE_EXT_RE.test(file.name || "");
+}
+
+function guessImageMime(file) {
+  if (file.type && file.type.startsWith("image/")) return file.type;
+  const match = IMAGE_EXT_RE.exec(file.name || "");
+  return match ? EXT_TO_IMAGE_MIME[match[1].toLowerCase()] || "image/png" : "image/png";
+}
+
+function bubbleTailSvg(side) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", `bubble-tail tail-${side}`);
+  svg.setAttribute("viewBox", "0 0 7 12");
+  svg.setAttribute("width", "7");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute(
+    "d",
+    side === "left"
+      ? "M7 0 L7 12 C4.5 9.6 2 7.2 0.3 5.9 C-0.1 5.6 -0.1 5.1 0.3 4.8 C2 3.5 4.5 1.8 7 0 Z"
+      : "M0 0 L0 12 C2.5 9.6 5 7.2 6.7 5.9 C7.1 5.6 7.1 5.1 6.7 4.8 C5 3.5 2.5 1.8 0 0 Z"
+  );
+  path.setAttribute("fill", "currentColor");
+  svg.append(path);
+  return svg;
+}
 
 /** 点击消息里的图片缩略图时打开全屏预览弹层。 */
 function openImageLightbox(url) {
@@ -29,7 +65,8 @@ function openImageLightbox(url) {
 
 /** 读取 File 为适合发送的 data URI；超大图或非常见格式在浏览器端转为 ≤2048px 的 JPEG/PNG。 */
 async function readImageFile(file) {
-  if (!file || !file.type.startsWith("image/")) throw new Error("只能附加图片文件");
+  if (!isImageFile(file)) throw new Error("只能附加图片文件");
+  const mediaType = guessImageMime(file);
   if (file.size > MAX_RAW_IMAGE_BYTES) throw new Error(`图片「${file.name || "图片"}」超过 20 MB 上限`);
   const dataUrl = await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -37,11 +74,12 @@ async function readImageFile(file) {
     reader.onerror = () => reject(new Error("读取图片失败"));
     reader.readAsDataURL(file);
   });
-  const supported = ALLOWED_IMAGE_MIMES.has(file.type);
+  const supported = ALLOWED_IMAGE_MIMES.has(mediaType);
   if (supported && file.size <= CLIENT_COMPRESS_BYTES) {
     return {
-      name: file.name || `image.${file.type.split("/")[1] || "png"}`,
-      mediaType: file.type,
+      kind: "image",
+      name: file.name || `image.${mediaType.split("/")[1] || "png"}`,
+      mediaType,
       size: file.size,
       dataUrl,
     };
@@ -62,10 +100,11 @@ async function readImageFile(file) {
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("浏览器不支持图片缩放");
   ctx.drawImage(img, 0, 0, width, height);
-  const outType = supported && file.type === "image/png" && file.size <= CLIENT_COMPRESS_BYTES ? "image/png" : "image/jpeg";
+  const outType = supported && mediaType === "image/png" && file.size <= CLIENT_COMPRESS_BYTES ? "image/png" : "image/jpeg";
   const compressed = canvas.toDataURL(outType, 0.85);
   const approxBytes = Math.round(((compressed.split(",")[1] || "").length * 3) / 4);
   return {
+    kind: "image",
     name: file.name || (outType === "image/jpeg" ? "image.jpg" : "image.png"),
     mediaType: outType,
     size: approxBytes,
@@ -264,6 +303,7 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
     ? h("div.assistant-foot", {}, feedbackBar, tools)
     : tools;
   const body = user ? h("div.body.plain", {}, item.text) : h("div.body.markdown", { innerHTML: markdown(item.text) });
+  const bubbleWrap = h("div.bubble-wrap", {}, bubbleTailSvg(user ? "right" : "left"), body);
   const images = user && Array.isArray(item.images) && item.images.length
     ? h("div.user-images", {}, ...item.images.map((url, idx) =>
       h("button.user-image-thumb", {
@@ -273,9 +313,16 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
         onclick: () => openImageLightbox(url),
       }, h("img", { src: url, alt: `附图 ${idx + 1}`, loading: "lazy" }))))
     : null;
-  if (user && !item.text) body.hidden = true;
-  const avatar = user ? (item.name || "我").trim().slice(0, 1).toUpperCase() : "✦";
-  return h("article." + item.kind, { "data-avatar": avatar }, h("header", {}, item.name), images, body, foot);
+  if (user && !item.text) {
+    body.hidden = true;
+    bubbleWrap.hidden = true;
+  }
+  const displayName = item.name || (user ? "我" : "xSgent");
+  const avatarBtn = renderAvatarButton(user ? "user" : "agent", displayName, { clickable: true });
+  const msgCol = h("div.msg-col", {}, h("header", {}, displayName), images, bubbleWrap, foot);
+  return user
+    ? h("article.user", {}, msgCol, avatarBtn)
+    : h("article.assistant", {}, avatarBtn, msgCol);
 }
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
@@ -382,16 +429,15 @@ export class ChatPane {
     this.slash = h("div.slash-menu", { role: "listbox", hidden: true });
     this.queueBar = h("div.queue-bar", { hidden: true, ariaLabel: "排队消息" });
     this.stagedArea = h("div.staged-area", { hidden: true, ariaLabel: "暂存区" });
-    this.attachBar = h("div.attach-bar", { hidden: true, ariaLabel: "待发送图片" });
+    this.attachBar = h("div.attach-bar", { hidden: true, ariaLabel: "待发送附件" });
     this.fileInput = h("input", {
       type: "file",
-      accept: "image/png,image/jpeg,image/gif,image/webp",
       multiple: true,
       hidden: true,
       onchange: async () => {
         const files = [...(this.fileInput.files || [])];
         this.fileInput.value = "";
-        await this.addImageFiles(files);
+        await this.addFiles(files);
       },
     });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
@@ -414,7 +460,7 @@ export class ChatPane {
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
     this.composerBox = h("div.composer-box", {}, this.attachBar, this.prompt, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
-      iconButton("image", "添加图片（也可直接粘贴截图或拖入）", () => this.fileInput.click()),
+      iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
       this.model, this.effort, this.permission,
       h("span.spacer"), this.ctxMeter, this.metrics, this.stage, this.inject, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerBox);
@@ -752,9 +798,13 @@ export class ChatPane {
     const visionHint = this.meta.vision === true ? "（支持识图）" : this.meta.vision === false ? "（不支持识图）" : "";
     this.model.title = `切换本会话的模型${visionHint}`;
     this.model.replaceChildren(
-      this.meta.vision === true ? h("span.vision-dot", { title: "支持识图", ariaHidden: "true" }, icon("eye")) : null,
-      h("span", {}, shownModel),
-      icon("chevron"),
+      ...[
+        this.meta.vision === true
+          ? h("span.vision-dot", { title: "支持识图", ariaHidden: "true" }, icon("eye"))
+          : null,
+        h("span", {}, shownModel),
+        icon("chevron"),
+      ].filter(Boolean),
     );
     this.effort.className = `chip effort${effortCurrent !== "auto" ? " active-effort" : ""}`;
     this.effort.title = `思考强度：${effort?.label ?? effortCurrent}（${effort?.override ? "本会话指定" : "跟随全局"}；点击切换或输入 /effort）`;
@@ -870,8 +920,12 @@ export class ChatPane {
         ariaLabel: running ? "直接插入当前回合" : "发送",
         onclick: () => this.injectStaged(item.id),
       }, icon("up"));
+      const names = item.attachmentNames || [];
+      const allImages = Array.isArray(item.attachmentKinds) && item.attachmentKinds.length
+        ? item.attachmentKinds.every((k) => k === "image")
+        : names.length > 0 && names.every((n) => IMAGE_EXT_RE.test(n));
       const attTag = item.attachmentCount
-        ? h("span.staged-att-tag", { title: (item.attachmentNames || []).join("、") }, `📎 ${item.attachmentCount} 张图片`)
+        ? h("span.staged-att-tag", { title: names.join("、") }, `📎 ${item.attachmentCount} ${allImages ? "张图片" : "个附件"}`)
         : null;
       return h("div.staged-item", {},
         h("div.staged-text", { title: item.text }, attTag, item.text),
@@ -894,55 +948,131 @@ export class ChatPane {
   async takeStaged(id) {
     const result = await attempt(this.call("staged.take", { id }));
     if (!result) return;
-    if (Array.isArray(result.attachments) && result.attachments.length) {
-      for (const att of result.attachments) {
-        if (this.attachments.length < MAX_ATTACHMENTS && att.dataUrl) {
-          this.attachments.push({ ...att, id: `att_${++this.attachSeq}` });
-        }
-      }
-      this.drawAttachments();
-      this.drawSend();
-    }
+    this.restoreStagedAttachments(result.attachments);
     if (result.text) this.insertText(result.text);
   }
 
   async takeAllStaged() {
     const result = await attempt(this.call("staged.take_all"));
     if (!result) return;
-    if (Array.isArray(result.attachments) && result.attachments.length) {
-      for (const att of result.attachments) {
-        if (this.attachments.length < MAX_ATTACHMENTS && att.dataUrl) {
-          this.attachments.push({ ...att, id: `att_${++this.attachSeq}` });
-        }
-      }
-      this.drawAttachments();
-      this.drawSend();
-    }
+    this.restoreStagedAttachments(result.attachments);
     if (result.text) this.insertText(result.text);
+  }
+
+  restoreStagedAttachments(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    for (const att of list) {
+      if (this.attachments.length >= MAX_ATTACHMENTS) break;
+      if (att.dataUrl) {
+        this.attachments.push({ ...att, kind: "image", id: `att_${++this.attachSeq}`, uploading: false });
+      } else if (att.kind === "file" && att.uploadName) {
+        this.attachments.push({ ...att, kind: "file", id: `att_${++this.attachSeq}`, uploading: false });
+      }
+    }
+    this.drawAttachments();
+    this.drawSend();
   }
 
   removeStaged(id) {
     return attempt(this.call("staged.remove", { id }));
   }
 
-  // ---- 图片附件（粘贴 / 拖拽 / 按钮选择） ----------------------------------------
+  // ---- 文件与图片附件（粘贴 / 拖拽 / 按钮选择） ----------------------------------
 
-  async addImageFiles(files) {
-    if (!files.length) return;
+  addImageFiles(files) {
+    return this.addFiles(files);
+  }
+
+  async addFiles(files) {
+    if (!files?.length) return;
+    const uploads = [];
     for (const file of files) {
       if (this.attachments.length >= MAX_ATTACHMENTS) {
-        toast(`单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`, "warning");
+        toast(`单条消息最多附带 ${MAX_ATTACHMENTS} 个附件`, "warning");
         break;
       }
-      try {
-        const item = await readImageFile(file);
-        this.attachments.push({ ...item, id: `att_${++this.attachSeq}` });
-      } catch (error) {
-        toast(error.message || "添加图片失败", "error");
+      if (isImageFile(file)) {
+        try {
+          const item = await readImageFile(file);
+          this.attachments.push({ ...item, id: `att_${++this.attachSeq}` });
+        } catch (error) {
+          toast(error.message || "添加图片失败", "error");
+        }
+        continue;
       }
+      if (file.size > MAX_RAW_FILE_BYTES) {
+        toast(`文件「${file.name || "文件"}」超过 50 MB 上限`, "error");
+        continue;
+      }
+      if (!this.session) {
+        toast("请先打开会话后再添加文件", "error");
+        continue;
+      }
+      const id = `att_${++this.attachSeq}`;
+      const pending = {
+        id,
+        kind: "file",
+        name: file.name || "未命名文件",
+        mediaType: file.type || "application/octet-stream",
+        size: file.size || 0,
+        uploading: true,
+      };
+      this.attachments.push(pending);
+      uploads.push({ id, file, session: this.session });
     }
     this.drawAttachments();
     this.drawSend();
+
+    if (!uploads.length) return;
+    await Promise.all(uploads.map(async ({ id, file, session }) => {
+      try {
+        const url = `/api/chat-upload?session=${encodeURIComponent(session)}&name=${encodeURIComponent(file.name || "file")}`;
+        const response = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": file.type || "application/octet-stream" },
+          body: file,
+        });
+        const rawText = await response.text();
+        let data = null;
+        try { data = rawText ? JSON.parse(rawText) : null; } catch { /* ignore */ }
+        if (!response.ok) {
+          throw new Error(data?.error || data?.message || `上传失败（HTTP ${response.status}）`);
+        }
+        if (this.session !== session) return;
+        const idx = this.attachments.findIndex((item) => item.id === id);
+        if (idx < 0) return;
+        if (data?.kind === "image" && data?.dataUrl) {
+          this.attachments[idx] = {
+            ...this.attachments[idx],
+            ...data,
+            id,
+            kind: "image",
+            name: data.name || file.name || "image.png",
+            uploading: false,
+          };
+        } else {
+          this.attachments[idx] = {
+            ...this.attachments[idx],
+            ...data,
+            id,
+            kind: "file",
+            name: data?.name || file.name || "未命名文件",
+            size: data?.size ?? file.size ?? 0,
+            uploading: false,
+          };
+        }
+      } catch (error) {
+        if (this.session === session) {
+          this.attachments = this.attachments.filter((item) => item.id !== id);
+        }
+        toast(error.message || `上传「${file.name || "文件"}」失败`, "error");
+      } finally {
+        if (this.session === session) {
+          this.drawAttachments();
+          this.drawSend();
+        }
+      }
+    }));
   }
 
   removeAttachment(id) {
@@ -959,8 +1089,26 @@ export class ChatPane {
       return;
     }
     this.attachBar.hidden = false;
-    const chips = this.attachments.map((item) =>
-      h("div.attach-chip", { title: item.name },
+    const chips = this.attachments.map((item) => {
+      if (item.kind === "file") {
+        const subParts = [item.uploading ? "上传中…" : formatSize(Number(item.size) || 0)];
+        return h("div.attach-chip.attach-file" + (item.uploading ? ".uploading" : ""), {
+          title: item.summary ? `${item.name} · ${item.summary}` : item.name,
+        },
+        h("span.attach-file-icon", { ariaHidden: "true" }, icon("file")),
+        h("span.attach-file-meta", {},
+          h("span.attach-name", {}, item.name),
+          h("span.attach-sub", {},
+            subParts.join(" · "),
+            !item.uploading && item.inlineText ? h("span.attach-inline-badge", {}, "内联") : null)),
+        h("button.attach-remove", {
+          type: "button",
+          title: "移除文件",
+          ariaLabel: `移除 ${item.name}`,
+          onclick: () => this.removeAttachment(item.id),
+        }, icon("close")));
+      }
+      return h("div.attach-chip", { title: item.name },
         h("img.attach-thumb", {
           src: item.dataUrl,
           alt: item.name,
@@ -972,31 +1120,33 @@ export class ChatPane {
           title: "移除图片",
           ariaLabel: `移除 ${item.name}`,
           onclick: () => this.removeAttachment(item.id),
-        }, icon("close"))));
-    const warn = this.meta?.vision === false
+        }, icon("close")));
+    });
+    const hasImage = this.attachments.some((item) => item.kind !== "file" && item.dataUrl);
+    const warn = hasImage && this.meta?.vision === false
       ? h("div.vision-warn", {}, "⚠ 当前模型不支持识图，发送时图片会降级为文字占位（可切换模型）")
       : null;
-    this.attachBar.replaceChildren(h("div.attach-list", {}, ...chips), warn);
+    this.attachBar.replaceChildren(...[h("div.attach-list", {}, ...chips), warn].filter(Boolean));
   }
 
   async onPaste(event) {
     const data = event.clipboardData;
     if (!data) return;
-    const imageFiles = [];
+    const files = [];
     for (const item of data.items || []) {
-      if (item.kind === "file" && item.type.startsWith("image/")) {
+      if (item.kind === "file") {
         const file = item.getAsFile();
-        if (file) imageFiles.push(file);
+        if (file) files.push(file);
       }
     }
-    if (!imageFiles.length) {
+    if (!files.length) {
       for (const file of data.files || []) {
-        if (file.type.startsWith("image/")) imageFiles.push(file);
+        if (file) files.push(file);
       }
     }
-    if (!imageFiles.length) return; // 纯文本粘贴走浏览器默认行为
+    if (!files.length) return; // 纯文本粘贴走浏览器默认行为
     event.preventDefault();
-    await this.addImageFiles(imageFiles);
+    await this.addFiles(files);
   }
 
   onDragOver(event) {
@@ -1014,10 +1164,10 @@ export class ChatPane {
 
   async onDrop(event) {
     this.composerBox.classList.remove("drag-over");
-    const files = [...(event.dataTransfer?.files || [])].filter((file) => file.type.startsWith("image/"));
+    const files = [...(event.dataTransfer?.files || [])];
     if (!files.length) return;
     event.preventDefault();
-    await this.addImageFiles(files);
+    await this.addFiles(files);
   }
 
   // ---- 输入框 --------------------------------------------------------------------
@@ -1027,6 +1177,7 @@ export class ChatPane {
     const running = Boolean(this.meta?.running);
     const value = this.prompt.value.trim();
     const hasAttachments = this.attachments.length > 0;
+    const uploading = this.attachments.some((item) => item.uploading);
     const empty = !value && !hasAttachments;
     const isSlash = value.startsWith("/") && !hasAttachments;
     const archived = Boolean(this.meta?.archived);
@@ -1039,14 +1190,14 @@ export class ChatPane {
     this.prompt.placeholder = archived
       ? "会话已归档，请先恢复再运行"
       : running
-        ? "继续输入或粘贴图片：Enter 放入暂存区 · Ctrl+Enter 直接插入"
-        : "描述任务、直接粘贴截图，或输入 / 使用命令";
+        ? "继续输入、粘贴文件或截图：Enter 放入暂存区 · Ctrl+Enter 直接插入"
+        : "描述任务、直接粘贴文件或截图，或输入 / 使用命令";
     const canResumeQueue = !running && empty && Boolean(this.meta?.queuePaused) && Boolean(this.meta?.queuedItems?.length);
-    this.send.disabled = archived || (empty && !canResumeQueue);
-    this.send.title = canResumeQueue ? "恢复发送队列中的消息（Enter）" : "发送（Enter）";
-    this.send.ariaLabel = canResumeQueue ? "恢复发送队列" : "发送";
-    this.stage.disabled = archived || empty;
-    this.inject.disabled = archived || empty;
+    this.send.disabled = archived || uploading || (empty && !canResumeQueue);
+    this.send.title = uploading ? "正在上传附件，请稍候…" : canResumeQueue ? "恢复发送队列中的消息（Enter）" : "发送（Enter）";
+    this.send.ariaLabel = uploading ? "正在上传附件" : canResumeQueue ? "恢复发送队列" : "发送";
+    this.stage.disabled = archived || uploading || empty;
+    this.inject.disabled = archived || uploading || empty;
   }
 
   /** 模型、权限菜单：候选与斜杠补全同源，选中即执行对应命令。 */
@@ -1184,6 +1335,9 @@ export class ChatPane {
 
   async submit(mode = "stage") {
     if (this.meta?.archived) return toast("会话已归档，请先恢复再运行");
+    if (this.attachments.some((item) => item.uploading)) {
+      return toast("正在上传附件，请稍候", "warning");
+    }
     const text = this.prompt.value.trim();
     const sentAttachments = this.attachments.slice();
     if (!text && !sentAttachments.length && !this.meta?.running && this.meta?.queuePaused && this.meta?.queuedItems?.length) {
@@ -1197,12 +1351,23 @@ export class ChatPane {
     const effectiveMode = running && !isSlash ? mode : "stage";
     const payload = { session, text, mode: effectiveMode };
     if (sentAttachments.length) {
-      payload.attachments = sentAttachments.map((item) => ({
-        name: item.name,
-        mediaType: item.mediaType,
-        size: item.size,
-        dataUrl: item.dataUrl,
-      }));
+      payload.attachments = sentAttachments.map((item) =>
+        item.kind === "file"
+          ? {
+              kind: "file",
+              name: item.name,
+              uploadName: item.uploadName,
+              mediaType: item.mediaType,
+              size: item.size,
+            }
+          : {
+              kind: "image",
+              name: item.name,
+              mediaType: item.mediaType,
+              size: item.size,
+              dataUrl: item.dataUrl,
+            }
+      );
     }
     this.sending = true;
     let result;

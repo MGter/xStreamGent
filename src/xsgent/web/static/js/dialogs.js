@@ -1,5 +1,6 @@
 // 弹窗：审批、设置、快捷键帮助、远程连接、选目录、改名与确认。
 import { api, callHere, state } from "./api.js";
+import { getAvatars, openAvatarDialog } from "./avatars.js";
 import { $, attempt, diffView, h, highlight, iconButton, isFunctionKey, keyLabel, keyName, toast } from "./util.js";
 
 /**
@@ -472,9 +473,32 @@ export async function settingsDialog() {
       flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"),
       ...suggestCountField(),
       text("additionalDirs", "额外工作区目录（每行一个路径；read-only 可读，workspace-write 可写）", { rows: 4, placeholder: "/path/to/shared-lib" })],
-    身份: () => [text("userName", "你的名字"), text("agentName", "助手名字"),
-      text("soul", "SOUL.md · 助手的人设、语气与习惯", { rows: 8 }), text("userProfile", "USER.md · 关于你的信息与偏好", { rows: 8 }),
-      h("p.dim", {}, "两份 Markdown 每轮注入系统提示词，留空即不设置。")],
+    身份: () => {
+      const current = getAvatars();
+      const previewCard = (role, displayName, btnLabel) => {
+        const url = current[role];
+        const fallback = role === "agent" ? "✦" : (displayName || "我").trim().slice(0, 1).toUpperCase() || "我";
+        const box = h("div.avatar-preview-box.role-" + role, {
+          "data-avatar-role": role,
+          "data-avatar-name": displayName,
+        }, url
+          ? h("img.chat-avatar-img", { src: url, alt: displayName, draggable: false })
+          : h("span.chat-avatar-fallback", {}, fallback));
+        return h("div.avatar-settings-card", {},
+          box,
+          h("div.avatar-settings-meta", {},
+            h("b", {}, role === "user" ? "我的头像" : "助手头像"),
+            button(btnLabel, () => openAvatarDialog(role))));
+      };
+      return [
+        h("div.avatar-settings-row", {},
+          previewCard("user", data.userName || "我", "更换我的头像"),
+          previewCard("agent", data.agentName || "xSgent", "更换助手头像")),
+        text("userName", "你的名字"), text("agentName", "助手名字"),
+        text("soul", "SOUL.md · 助手的人设、语气与习惯", { rows: 8 }), text("userProfile", "USER.md · 关于你的信息与偏好", { rows: 8 }),
+        h("p.dim", {}, "两份 Markdown 每轮注入系统提示词，留空即不设置。"),
+      ];
+    },
     快捷键: () => keyEditor(data),
     专家: () => listEditor(data.experts, {
       label: (item) => `${item.pinned ? "★" : "·"} ${item.title || item.name}`,

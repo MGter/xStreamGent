@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
+from xsgent.attachments import sniff_image_media_type
 from xsgent.paths import AGENT_NAME_ENV, USER_NAME_ENV, xsgent_home
 
 if TYPE_CHECKING:
@@ -23,6 +24,23 @@ if TYPE_CHECKING:
 MAX_PERSONA_CHARS = 8000  # 单个人设文件注入提示词的上限，防止误放大文件撑爆上下文
 IDENTITY_KEYS = ("user_name", "agent_name")
 _IDENTITY_ENV = {"user_name": USER_NAME_ENV, "agent_name": AGENT_NAME_ENV}
+
+AVATAR_ROLES = ("user", "agent")
+MAX_AVATAR_BYTES = 2 * 1024 * 1024  # 单张头像上限 2 MB
+_AVATAR_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+_AVATAR_MEDIA_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_MEDIA_TYPE_TO_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
 
 
 def identity_path() -> Path:
@@ -105,6 +123,85 @@ def _section(title: str, path: Path) -> str | None:
     if len(text) > MAX_PERSONA_CHARS:
         text = text[:MAX_PERSONA_CHARS] + "\n…（已截断）"
     return f"## {title} ({path.name})\n{text}"
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _validate_avatar_role(role: str) -> str:
+    if role not in AVATAR_ROLES:
+        raise ValueError(f"非法的头像角色：{role}（仅支持 user / agent）")
+    return role
+
+
+def avatars_dir() -> Path:
+    """头像文件目录（``~/.xsgent/avatars``）。"""
+    return xsgent_home() / "avatars"
+
+
+def avatar_file(role: str) -> tuple[Path, str] | None:
+    """查找指定角色已保存的头像文件，返回 ``(路径, media_type)`` 或 None。"""
+    _validate_avatar_role(role)
+    directory = avatars_dir()
+    for ext in _AVATAR_EXTENSIONS:
+        candidate = directory / f"{role}{ext}"
+        if candidate.is_file():
+            return candidate, _AVATAR_MEDIA_TYPES[ext]
+    return None
+
+
+def _avatar_url(role: str) -> str | None:
+    found = avatar_file(role)
+    if found is None:
+        return None
+    try:
+        mtime_ns = found[0].stat().st_mtime_ns
+    except OSError:
+        return None
+    return f"/api/avatar/{role}?v={mtime_ns}"
+
+
+def avatar_urls() -> dict[str, str | None]:
+    """返回用户与助手头像的带版本 URL 字典。"""
+    return {role: _avatar_url(role) for role in AVATAR_ROLES}
+
+
+def save_avatar(role: str, raw: bytes, declared_type: str | None = None) -> str:
+    """校验并原子保存指定角色头像，清理同角色旧扩展名文件，返回带版本 URL。"""
+    _validate_avatar_role(role)
+    if not raw:
+        raise ValueError("头像内容为空")
+    if len(raw) > MAX_AVATAR_BYTES:
+        raise ValueError(f"头像过大，单张上限 {MAX_AVATAR_BYTES // (1024 * 1024)} MB")
+    media_type = sniff_image_media_type(raw)
+    if media_type is None:
+        label = declared_type or "未知"
+        raise ValueError(f"不支持的头像图片格式：{label}（仅支持 PNG / JPEG / GIF / WebP）")
+    ext = _MEDIA_TYPE_TO_EXT[media_type]
+    directory = avatars_dir()
+    target = directory / f"{role}{ext}"
+    _atomic_write_bytes(target, raw)
+    for other_ext in _AVATAR_EXTENSIONS:
+        if other_ext != ext:
+            (directory / f"{role}{other_ext}").unlink(missing_ok=True)
+    return f"/api/avatar/{role}?v={target.stat().st_mtime_ns}"
+
+
+def delete_avatar(role: str) -> None:
+    """删除指定角色所有扩展名的头像文件。"""
+    _validate_avatar_role(role)
+    directory = avatars_dir()
+    for ext in _AVATAR_EXTENSIONS:
+        (directory / f"{role}{ext}").unlink(missing_ok=True)
 
 
 def persona_prompt_note() -> str | None:

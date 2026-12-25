@@ -6,6 +6,26 @@ import { h, iconButton, store } from "./util.js";
 
 const MIN_FRACTION = 0.06;
 const MIN_PIXELS = 90;
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function createTabFillet(side) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", `tab-fillet ${side === "left" ? "fillet-l" : "fillet-r"}`);
+  svg.setAttribute("viewBox", "0 0 10 10");
+  svg.setAttribute("width", "10");
+  svg.setAttribute("height", "10");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(SVG_NS, "path");
+  path.setAttribute(
+    "d",
+    side === "left"
+      ? "M0 10H10V0C10 5.523 5.523 10 0 10Z"
+      : "M10 10H0V0C0 5.523 4.477 10 10 10Z"
+  );
+  path.setAttribute("fill", "var(--surface)");
+  svg.append(path);
+  return svg;
+}
 
 /**
  * 面板类型：{label, single, create(pane) → instance}。
@@ -21,6 +41,12 @@ export class Layout {
   #defaultSide;
   #emptyView;
   #mergeOnCenter;
+  #defaultAsTab;
+  #folderTabs;
+  #persist;
+  #onSave;
+  #suppressSave = false;
+  #animatingPane = null;
   #frames = new Map(); // 面板 id → 外框元素（单面板）
   #tabFrames = new Map(); // 标签组 key → 外框元素
   #dragging = null;
@@ -34,6 +60,10 @@ export class Layout {
     defaultSide = null,
     emptyView = null,
     mergeOnCenter = false,
+    defaultAsTab = false,
+    folderTabs = false,
+    persist = true,
+    onSave = null,
     key = "layout2",
   }) {
     this.#host = host;
@@ -44,6 +74,10 @@ export class Layout {
     this.#defaultSide = defaultSide;
     this.#emptyView = emptyView;
     this.#mergeOnCenter = mergeOnCenter;
+    this.#defaultAsTab = defaultAsTab;
+    this.#folderTabs = folderTabs;
+    this.#persist = persist;
+    this.#onSave = onSave;
     this.key = key;
     this.panes = new Map(); // id → {id, type, opts, instance}
     this.root = null;
@@ -56,19 +90,55 @@ export class Layout {
 
   /** 从保存的布局恢复；没有或损坏时用 fallback（同样格式）。 */
   restore(fallback) {
+    if (!this.#persist) {
+      this.loadState(null, fallback);
+      return;
+    }
     const saved = store(this.key);
+    this.loadState(saved, fallback);
+  }
+
+  /** 导出当前布局快照（深拷贝树结构，便于按会话独立持久化）。 */
+  exportState() {
+    const panes = [...this.panes.values()].map(({ id, type, opts, instance }) => ({
+      id,
+      type,
+      opts: instance.serialize?.() ?? opts,
+    }));
+    return {
+      root: this.root ? structuredClone(this.root) : null,
+      panes,
+      active: this.active,
+    };
+  }
+
+  /** 恢复指定布局对象；恢复过程中抑制 onSave / 写盘，避免切换会话时产生多余保存。 */
+  loadState(state, fallback = null) {
+    this.#suppressSave = true;
     try {
-      if (saved?.root && Array.isArray(saved.panes)) return this.#load(saved);
+      if (state?.root && Array.isArray(state.panes)) {
+        this.#load(state);
+        return;
+      }
+      if (fallback) {
+        this.#load(fallback);
+        return;
+      }
+      this.#load({ root: null, panes: [], active: null });
     } catch (error) {
       console.warn("布局损坏，已重置", error);
+      if (fallback) this.#load(fallback);
+    } finally {
+      this.#suppressSave = false;
     }
-    this.#load(fallback);
   }
 
   #load({ root, panes, active }) {
     for (const id of [...this.panes.keys()]) this.#destroy(id);
     this.#tabFrames.clear();
     this.root = null;
+    this.maximized = null;
+    this.#animatingPane = null;
     const known = new Set();
     for (const { id, type, opts } of panes) {
       if (!this.#types[type] || known.has(id)) continue;
@@ -98,8 +168,10 @@ export class Layout {
   }
 
   save() {
-    const panes = [...this.panes.values()].map(({ id, type, opts, instance }) => ({ id, type, opts: instance.serialize?.() ?? opts }));
-    store(this.key, { root: this.root, panes, active: this.active });
+    if (this.#suppressSave) return;
+    const snapshot = this.exportState();
+    if (this.#persist) store(this.key, snapshot);
+    this.#onSave?.(snapshot);
   }
 
   // ---- 增删与移动 ------------------------------------------------------------------
@@ -112,32 +184,58 @@ export class Layout {
     return pane;
   }
 
-  /** 加一个面板，放在 near（默认当前面板）的 side 一侧；single 类型已存在时只是定位过去。 */
-  add(type, opts = {}, { near = this.active, side = null } = {}) {
+  /** 加一个面板；asTab=true 且未指定 side 时合并进当前标签组，否则按 side 分屏插入。 */
+  add(type, opts = {}, { near = this.active, side = null, asTab = this.#defaultAsTab, focus = true } = {}) {
     if (this.#types[type].single) {
       const existing = this.ofType(type)[0];
       if (existing) {
-        this.focus(existing.id);
+        if (focus) this.focus(existing.id);
+        else this.setActive(existing.id);
         return existing;
       }
     }
     const pane = this.#make(type, opts);
-    this.#insert({ pane: pane.id }, near, side ?? this.#roomySide(near));
+    let merged = false;
+    if (asTab && this.root && side == null) {
+      const targetId = (near && this.#find(near)) ? near
+        : (this.active && this.#find(this.active)) ? this.active
+          : this.#order()[0];
+      const found = targetId ? this.#find(targetId) : null;
+      if (found) {
+        if (Array.isArray(found.node.tabs)) {
+          found.node.tabs.push(pane.id);
+          found.node.active = pane.id;
+        } else {
+          found.node.tabs = [found.node.pane, pane.id];
+          found.node.active = pane.id;
+          delete found.node.pane;
+        }
+        merged = true;
+      }
+    }
+    if (!merged) {
+      this.#insert({ pane: pane.id }, near, side ?? this.#roomySide(near));
+    }
+    const prevActive = this.active;
+    this.active = pane.id;
     this.maximized = null;
+    if (merged && this.#folderTabs) this.#animatingPane = pane.id;
     this.render();
-    this.focus(pane.id);
+    if (prevActive !== pane.id) this.#onActivate(pane);
+    if (focus) pane.instance.focus?.();
     return pane;
   }
 
   /** 把 id 所在面板原地替换成 newType（保留它在分割树或标签组里的位置）。 */
-  replace(id, newType, opts = {}) {
+  replace(id, newType, opts = {}, { focus = true } = {}) {
     const pane = this.panes.get(id);
     if (!pane || !this.#types[newType]) return null;
     if (this.#types[newType].single) {
       const existing = this.ofType(newType).find((p) => p.id !== id);
       if (existing) {
-        this.remove(id);
-        this.focus(existing.id);
+        this.remove(id, { focusContent: false });
+        if (focus) this.focus(existing.id);
+        else this.setActive(existing.id);
         return existing;
       }
     }
@@ -147,19 +245,27 @@ export class Layout {
     pane.type = newType;
     pane.opts = opts;
     pane.instance = this.#types[newType].create(pane);
+    if (this.#folderTabs) this.#animatingPane = id;
     this.render();
-    this.focus(id);
+    if (focus) this.focus(id);
     return pane;
   }
 
-  remove(id) {
+  remove(id, { focusContent = true } = {}) {
     if (!this.panes.has(id)) return;
+    const prevFound = this.#find(id);
+    const sameGroupAfter = prevFound?.node.tabs?.filter((tid) => tid !== id) ?? [];
     this.#detach(id);
     this.#destroy(id);
     if (this.maximized === id) this.maximized = null;
-    if (this.active === id) this.active = this.ofType("chat")[0]?.id ?? this.panes.keys().next().value ?? null;
+    if (this.active === id) {
+      const preferredTab = prevFound?.node.active && this.panes.has(prevFound.node.active)
+        ? prevFound.node.active
+        : sameGroupAfter.find((tid) => this.panes.has(tid));
+      this.active = preferredTab ?? this.ofType("chat")[0]?.id ?? this.panes.keys().next().value ?? null;
+    }
     this.render();
-    if (this.active) this.focus(this.active);
+    if (this.active && focusContent) this.focus(this.active);
   }
 
   /** 把 id 停靠到 target 的 side（left/right/top/bottom）；center 在 mergeOnCenter 时合并为标签页，否则互换位置。 */
@@ -364,6 +470,7 @@ export class Layout {
     this.#tabFrames.clear();
     this.#host.replaceChildren(tree ? this.#build(tree) : this.#empty());
     for (const [id, frame] of this.#frames) frame.classList.toggle("active", id === this.active);
+    this.#animatingPane = null;
     this.save();
     this.#onChange();
   }
@@ -378,6 +485,22 @@ export class Layout {
   refreshHead(id) {
     const pane = this.panes.get(id);
     if (!pane) return;
+    if (this.#folderTabs) {
+      const found = this.#find(id);
+      if (!found) return;
+      const ids = Array.isArray(found.node.tabs) ? found.node.tabs : [found.node.pane];
+      const key = ids.join(",");
+      const frame = this.#tabFrames.get(key);
+      if (frame?.isConnected) {
+        const activeId = Array.isArray(found.node.tabs)
+          ? (ids.includes(found.node.active) ? found.node.active : ids[0])
+          : found.node.pane;
+        frame.firstChild.replaceWith(this.#folderHead(ids, activeId, found.node));
+        return;
+      }
+      this.render();
+      return;
+    }
     const frame = this.#frames.get(id);
     if (frame?.isConnected) {
       frame.firstChild.replaceWith(this.#head(pane));
@@ -388,8 +511,16 @@ export class Layout {
   }
 
   #build(node) {
-    if (node.pane !== undefined) return this.#frame(this.panes.get(node.pane));
-    if (Array.isArray(node.tabs)) return this.#tabFrame(node);
+    if (node.pane !== undefined) {
+      if (this.#folderTabs) return this.#folderFrame([node.pane], node.pane, null);
+      return this.#frame(this.panes.get(node.pane));
+    }
+    if (Array.isArray(node.tabs)) {
+      const activeId = node.tabs.includes(node.active) ? node.active : node.tabs[0];
+      node.active = activeId;
+      if (this.#folderTabs) return this.#folderFrame(node.tabs, activeId, node);
+      return this.#tabFrame(node);
+    }
     const box = h("div.split.dir-" + node.dir);
     node.children.forEach((child, index) => {
       if (index) box.append(this.#gutter(node, index - 1, box));
@@ -402,6 +533,7 @@ export class Layout {
 
   #bindDrag(el, paneId) {
     el.addEventListener("dragstart", (event) => {
+      event.stopPropagation();
       this.#dragging = paneId;
       event.dataTransfer.effectAllowed = "move";
       event.dataTransfer.setData("text/x-xsgent-pane", paneId);
@@ -412,6 +544,108 @@ export class Layout {
       document.body.classList.remove("dragging-pane");
       for (const zone of document.querySelectorAll(".drop-zone")) zone.remove();
     });
+  }
+
+  #folderHead(ids, activeId, groupNode) {
+    const activePane = this.panes.get(activeId);
+    const activeType = this.#types[activePane.type];
+    const many = this.panes.size > 1;
+    const isSingle = ids.length === 1;
+
+    const tabs = ids.map((id, idx) => {
+      const p = this.panes.get(id);
+      const t = this.#types[p.type];
+      const title = p.instance.title?.() || t.label;
+      const isActive = id === activeId;
+      const isFirst = idx === 0;
+      const canDrag = many && !this.solo;
+      const closeBtn = iconButton("close", `关闭 ${title}`, (event) => {
+        event.stopPropagation();
+        this.remove(id);
+      }, "pane-tab-close");
+      const tab = h(
+        "div.pane-tab" + (isActive ? ".active" : "") + (isFirst ? ".is-first" : ""),
+        {
+          draggable: canDrag,
+          title: canDrag
+            ? (isSingle ? "拖动到边缘可拆分，拖到其他面板中间可合并为标签页" : "拖动标签页可拆出到上下左右，或合并到其他面板")
+            : title,
+          onclick: (event) => {
+            event.stopPropagation();
+            if (isSingle || isActive) {
+              this.setActive(id);
+              p.instance.focus?.();
+              return;
+            }
+            groupNode.active = id;
+            this.active = id;
+            this.#animatingPane = id;
+            this.render();
+            p.instance.focus?.();
+          },
+        },
+        isActive ? createTabFillet("left") : null,
+        isActive ? createTabFillet("right") : null,
+        h("span.pane-tab-dot", { "data-type": p.type, ariaHidden: "true" }),
+        h("span.pane-tab-label", {}, title),
+        closeBtn
+      );
+      if (canDrag) this.#bindDrag(tab, id);
+      return tab;
+    });
+
+    const dupBtn = !activeType.single && activePane.type !== "launcher"
+      ? iconButton("copy", activeType.duplicateHint ?? "复制此面板", (event) => {
+        event.stopPropagation();
+        this.add(activePane.type, activePane.instance.serialize?.() ?? activePane.opts, { near: activeId });
+      })
+      : null;
+
+    const maxBtn = iconButton(
+      this.maximized === activeId ? "restore" : "maximize",
+      this.maximized === activeId ? "还原" : "最大化",
+      (event) => { event.stopPropagation(); this.toggleMaximize(activeId); }
+    );
+
+    const head = h("div.pane-head.pane-head-tabs.pane-head-folder", {
+      draggable: isSingle && many && !this.solo,
+      title: isSingle && many && !this.solo ? "拖动到边缘可拆分，拖到其他面板中间可合并为标签页" : "",
+    },
+      h("div.pane-tab-strip", {}, ...tabs),
+      h("span.spacer"),
+      ...(activePane.instance.tools?.() ?? []),
+      dupBtn,
+      this.panes.size > ids.length && !this.solo ? maxBtn : null);
+
+    if (isSingle && many && !this.solo) this.#bindDrag(head, activeId);
+    return head;
+  }
+
+  /** Option A 凹角文件夹外框：单面板与多标签组共用同一套圆角融合视觉结构。 */
+  #folderFrame(ids, activeId, groupNode) {
+    const activePane = this.panes.get(activeId);
+    const key = ids.join(",");
+    const isFirstActive = ids[0] === activeId;
+    const isActiveFrame = ids.includes(this.active);
+    const frame = h("div.pane.folder-pane" + (ids.length > 1 ? ".tabbed" : "") + (isActiveFrame ? ".active" : ""));
+    frame.dataset.tabs = key;
+    frame.dataset.pane = activeId;
+    frame.dataset.type = activePane.type;
+
+    const head = this.#folderHead(ids, activeId, groupNode);
+    const bodyCard = h(
+      "div.pane-body-card" + (isFirstActive ? ".first-active" : "") + (this.#animatingPane === activeId ? ".pane-body-enter" : ""),
+      {},
+      activePane.instance.el
+    );
+
+    frame.append(head, bodyCard);
+    frame.addEventListener("focusin", () => this.setActive(activeId));
+    frame.addEventListener("pointerdown", () => this.setActive(activeId));
+    this.#dropTarget(frame, () => activeId, () => ids);
+    this.#tabFrames.set(key, frame);
+    frame.style.flex = "";
+    return frame;
   }
 
   #frame(pane) {
@@ -520,23 +754,30 @@ export class Layout {
 
   #dropTarget(frame, getId, getGroupIds = () => []) {
     let zone = null;
-    const sideAt = (event) => {
+    const sideAt = (event, sameGroup) => {
       const box = frame.getBoundingClientRect();
       const x = (event.clientX - box.left) / box.width, y = (event.clientY - box.top) / box.height;
       const edge = Math.min(x, 1 - x, y, 1 - y);
-      if (edge > 0.25) return "center";
+      const threshold = sameGroup ? 0.34 : 0.28;
+      if (edge > threshold) return "center";
       return edge === x ? "left" : edge === 1 - x ? "right" : edge === y ? "top" : "bottom";
     };
     const labelOf = (side) => {
-      if (side !== "center") return "";
-      return this.#mergeOnCenter ? "合并为标签页" : "互换位置";
+      if (side === "center") return this.#mergeOnCenter ? "合并为标签页" : "互换位置";
+      if (!this.#mergeOnCenter) return "";
+      return {
+        bottom: "拖到下方分屏",
+        top: "拖到上方分屏",
+        left: "拖到左侧分屏",
+        right: "拖到右侧分屏",
+      }[side] ?? "";
     };
     frame.addEventListener("dragover", (event) => {
       const targetId = getId();
       const groupIds = getGroupIds();
       if (!this.#dragging) return;
-      const side = sideAt(event);
       const sameGroup = groupIds.includes(this.#dragging);
+      const side = sideAt(event, sameGroup);
       // 同一单面板拖给自己无效；同一标签组拖到中间无效，但允许把标签拖到上下左右拆出来
       if (!sameGroup && this.#dragging === targetId) return;
       if (sameGroup && (side === "center" || groupIds.length < 2)) return;
@@ -553,8 +794,8 @@ export class Layout {
     frame.addEventListener("drop", (event) => {
       const groupIds = getGroupIds();
       if (!this.#dragging) return;
-      const side = sideAt(event);
       const sameGroup = groupIds.includes(this.#dragging);
+      const side = sideAt(event, sameGroup);
       let targetId = getId();
       if (!sameGroup && this.#dragging === targetId) return;
       if (sameGroup) {

@@ -49,9 +49,11 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from xsgent import persona
 from xsgent.agent.sandbox_linux import select_sandbox_provider
 from xsgent.agent.session import SESSION_ID_PATTERN, SessionError, SessionStore
 from xsgent.app import downloads
+from xsgent.attachments import MAX_EXTERNAL_COPY_BYTES, format_size, save_uploaded_attachment
 from xsgent.config import Settings, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
 from xsgent.logs import get_logger, install_asyncio_handler
@@ -290,6 +292,61 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def avatar(request: Request) -> Response:
+        """返回用户或助手头像（需要登录 Cookie；URL 带 mtime_ns 版本号可长期缓存）。"""
+        if not auth.allowed(request):
+            return PlainTextResponse("未登录", status_code=401)
+        role = request.path_params.get("role", "")
+        if role not in persona.AVATAR_ROLES:
+            return PlainTextResponse("头像不存在", status_code=404)
+        found = await asyncio.to_thread(persona.avatar_file, role)
+        if found is None:
+            return PlainTextResponse("头像不存在", status_code=404)
+        path, media_type = found
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            return PlainTextResponse("头像不存在", status_code=404)
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={"Cache-Control": "private, max-age=31536000, immutable"},
+        )
+
+    async def chat_upload(request: Request) -> Response:
+        """接收对话输入框粘贴/选择的文件或图片，存入会话上传目录并返回附件元数据。"""
+        if not auth.allowed(request) or not _same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            view = view_for(request)
+            name = request.query_params.get("name", "").strip() or "attachment"
+            buf = bytearray()
+            async for chunk in request.stream():
+                if len(buf) + len(chunk) > MAX_EXTERNAL_COPY_BYTES:
+                    return JSONResponse(
+                        {"error": f"文件过大，上限 {format_size(MAX_EXTERNAL_COPY_BYTES)}"},
+                        status_code=413,
+                    )
+                buf.extend(chunk)
+            uploads_dir = xsgent_home() / "uploads" / view.session.id
+            att = await asyncio.to_thread(
+                save_uploaded_attachment, uploads_dir, name, bytes(buf), root=view.root
+            )
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse(
+            {
+                "kind": att.kind,
+                "name": att.name,
+                "uploadName": att.upload_name,
+                "mediaType": att.media_type,
+                "size": att.size,
+                "summary": att.summary(),
+                "inlineText": att.text_content is not None,
+                "dataUrl": att.data_url if att.kind == "image" else None,
+            }
+        )
 
     async def upload(request: Request) -> Response:
         """请求体就是文件内容；先写临时文件再改名，中途断开不会留下半个文件。"""
@@ -751,6 +808,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/api/download", download),
             Route("/api/file", preview_file),
             Route("/api/office-pdf", office_pdf),
+            Route("/api/avatar/{role}", avatar),
+            Route("/api/chat-upload", chat_upload, methods=["POST"]),
             Route("/api/upload", upload, methods=["POST"]),
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -160,6 +161,45 @@ def load_theme() -> str | None:
 
 def save_theme(name: str) -> None:
     _write(_theme_path(), {"theme": name})
+
+
+WEB_PANELS_LIMIT = 200
+
+
+def _web_panels_path() -> Path:
+    return xsgent_home() / "web-panels.json"
+
+
+def load_web_panels() -> dict[str, dict[str, Any]]:
+    """读取各会话保存的 Web 右侧面板布局；文件缺失或损坏时返回空字典。"""
+    try:
+        data = json.loads(_web_panels_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: value
+        for key, value in data.items()
+        if isinstance(key, str) and key and isinstance(value, dict)
+    }
+
+
+def save_web_panel(session_id: str, state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """更新单个会话的 Web 右侧面板布局并按数量上限裁剪最旧记录。"""
+    panels = load_web_panels()
+    panels[session_id] = {**state, "updatedAt": time.time()}
+    if len(panels) > WEB_PANELS_LIMIT:
+        ordered = sorted(
+            panels.items(),
+            key=lambda item: float(item[1].get("updatedAt", 0.0))
+            if isinstance(item[1].get("updatedAt"), int | float)
+            else 0.0,
+            reverse=True,
+        )
+        panels = dict(ordered[:WEB_PANELS_LIMIT])
+    _write(_web_panels_path(), panels)
+    return panels
 
 
 def last_session(store: SessionStore, root: Path) -> Session | None:
