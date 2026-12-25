@@ -202,6 +202,7 @@ class WebRenderer:
         publish: Callable[[dict[str, Any]], None],
         *,
         on_usage_updated: Callable[[], None] | None = None,
+        on_transcript_changed: Callable[[], None] | None = None,
     ) -> None:
         self._session = session
         self.user_name = session.user_name
@@ -210,6 +211,7 @@ class WebRenderer:
         self.last_call: ToolCall | None = None
         self._publish = publish
         self._on_usage_updated = on_usage_updated
+        self._on_transcript_changed = on_transcript_changed
         self._ids = itertools.count(1)
         self._stream: Item | None = None
         self._pending: dict[str, Item] = {}
@@ -220,11 +222,16 @@ class WebRenderer:
         self._permission = ""
         self._last_rate_push = 0.0
 
-    def replay(self, session: Session) -> None:
-        """用会话历史重建条目（打开会话、/clear 之后）。"""
+    def _mark_changed(self) -> None:
+        if self._on_transcript_changed is not None:
+            self._on_transcript_changed()
+
+    @staticmethod
+    def build_replay_items(session: Session) -> list[Item]:
+        """纯计算构造历史回放条目列表（可在后台线程执行，不触碰事件循环）。"""
         messages = session.messages
         start = max(0, len(messages) - REPLAY_LIMIT)
-        self.items = replay_items(
+        items = replay_items(
             messages,
             user_name=session.user_name,
             agent_name=session.agent_name,
@@ -234,10 +241,16 @@ class WebRenderer:
         )
         if start:
             text = f"只显示最近 {len(messages) - start} 条消息（共 {len(messages)} 条历史）。"
-            self.items.insert(0, Item("replay-limit", "system", {"level": "info", "text": text}))
+            items.insert(0, Item("replay-limit", "system", {"level": "info", "text": text}))
+        return items
+
+    def replay(self, session: Session, *, prebuilt: list[Item] | None = None) -> None:
+        """用会话历史重建条目（打开会话、/clear 之后）。"""
+        self.items = prebuilt if prebuilt is not None else self.build_replay_items(session)
         self._stream = None
         self._pending.clear()
         self._usage = None
+        self._mark_changed()
 
     def find(self, item_id: str) -> Item | None:
         return next((item for item in reversed(self.items) if item.id == item_id), None)
@@ -245,10 +258,12 @@ class WebRenderer:
     def _add(self, kind: str, data: dict[str, Any], item: Item | None = None) -> Item:
         item = item or Item(f"r{next(self._ids)}", kind, data)
         self.items.append(item)
+        self._mark_changed()
         self._publish({"type": "item", "item": item.payload()})
         return item
 
     def _update(self, item: Item) -> None:
+        self._mark_changed()
         self._publish({"type": "item", "item": item.payload()})
 
     def update_item(self, item: Item) -> None:
@@ -330,6 +345,7 @@ class WebRenderer:
             self._stream = self._add("assistant", {"name": self.agent_name, "text": chunk})
             return
         self._stream.data["text"] += chunk
+        self._mark_changed()
         self._publish({"type": "delta", "id": self._stream.id, "text": chunk})
 
     def tool_call(self, call: ToolCall) -> None:

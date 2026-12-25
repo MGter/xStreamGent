@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import json  # 序列化/解析 JSONL 的每一行
 import os  # 原子追加写与租约文件
 import re  # 校验会话 id 的格式
@@ -30,6 +32,8 @@ import secrets  # 生成随机的会话 id 后缀
 import socket  # 写入者身份里的主机名
 import sys  # 按平台选文件锁实现
 import tempfile  # 判断 /tmp 等临时工作区
+import threading  # 保护索引与会话缓存并发访问
+from collections import OrderedDict
 from dataclasses import dataclass, field, fields  # 定义数据类
 from datetime import datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
@@ -119,17 +123,24 @@ def _file_size(path: Path) -> int:
         return 0
 
 
+def _read_complete_bytes(path: Path, offset: int) -> tuple[bytes, int]:
+    """从 offset 读到最后一个完整行的原始字节；返回 (字节块, 读到的字节位置)。"""
+    with path.open("rb") as fh:
+        if offset:
+            fh.seek(offset)
+        data = fh.read()
+    cut = data.rfind(b"\n") + 1
+    return data[:cut], offset + cut
+
+
 def _read_complete_lines(path: Path, offset: int) -> tuple[list[str], int]:
     """从 offset 读到最后一个完整行；返回 (行列表, 读到的字节位置)。
 
     别的进程可能正在写最后一行：不完整的尾巴留到下次再读。
     """
-    with path.open("rb") as fh:
-        fh.seek(offset)
-        data = fh.read()
-    cut = data.rfind(b"\n") + 1
-    text = data[:cut].decode("utf-8", errors="replace")
-    return text.splitlines(), offset + cut
+    chunk, end = _read_complete_bytes(path, offset)
+    text = chunk.decode("utf-8", errors="replace")
+    return text.splitlines(), end
 
 
 @dataclass(frozen=True)
@@ -325,11 +336,17 @@ def default_sessions_dir() -> Path:
     return xsgent_home() / "sessions"
 
 
+@functools.lru_cache(maxsize=512)
+def _resolve_path_cached(raw: str) -> Path:
+    """缓存常见工作区路径的规范化解析，避免列会话时重复触发 lstat 系统调用。"""
+    return Path(raw).expanduser().resolve()
+
+
 def is_temp_workspace(cwd: str | Path) -> bool:
     """工作目录是否位于系统临时目录（如 /tmp）下。"""
     try:
-        return Path(cwd).expanduser().resolve().is_relative_to(
-            Path(tempfile.gettempdir()).resolve()
+        return _resolve_path_cached(str(cwd)).is_relative_to(
+            _resolve_path_cached(tempfile.gettempdir())
         )
     except (OSError, RuntimeError):
         return False
@@ -967,15 +984,896 @@ class SessionSummary:
         """区分工作区的键：本机为规范路径，远端带上机器（路径同名也不混在一起）。"""
         if self.remote is not None:
             return f"{self.remote}{self.cwd}"
-        return str(Path(self.cwd).resolve())
+        return str(_resolve_path_cached(self.cwd))
+
+
+_INDEX_SCHEMA_VERSION = 1
+_SESSION_CACHE_MAX = 64
+_TAIL_SIG_BYTES = 64
+# 摘要扫描时可跳过完整 json.loads 的已知高频遥测事件类型前缀
+_FAST_SKIP_PREFIXES = (
+    b'{"type": "tool/executed"',
+    b'{"type":"tool/executed"',
+    b'{"type": "llm/call"',
+    b'{"type":"llm/call"',
+    b'{"type": "context/snapshot"',
+    b'{"type":"context/snapshot"',
+    b'{"type": "turn/started"',
+    b'{"type":"turn/started"',
+    b'{"type": "turn/completed"',
+    b'{"type":"turn/completed"',
+    b'{"type": "bg_job/',
+    b'{"type":"bg_job/',
+)
+
+
+@dataclass(slots=True)
+class _IndexEntry:
+    """单个会话 JSONL 文件的摘要缓存条目（按 mtime_ns + size + ino 校验新鲜度）。"""
+
+    mtime_ns: int
+    size: int
+    ino: int
+    valid: bool
+    is_child: bool = False
+    created_at: str = ""
+    cwd: str = ""
+    remote: str | None = None
+    title: str | None = None
+    archived: bool = False
+    raw_message_count: int = 0
+    compaction_boundary: int = 0
+    has_compaction: bool = False
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+
+    @property
+    def message_count(self) -> int:
+        if self.has_compaction:
+            return 1 + max(0, self.raw_message_count - self.compaction_boundary)
+        return self.raw_message_count
+
+    def to_summary(
+        self, session_id: str, modified_at: float, *, tz: Any = None
+    ) -> SessionSummary:
+        dt = (
+            datetime.fromtimestamp(modified_at, tz=tz)
+            if tz is not None
+            else datetime.fromtimestamp(modified_at).astimezone()
+        )
+        updated_at = dt.isoformat(timespec="seconds")
+        return SessionSummary(
+            id=session_id,
+            title=self.title,
+            created_at=self.created_at,
+            updated_at=updated_at,
+            cwd=self.cwd,
+            message_count=self.message_count,
+            usage=TokenUsage(
+                prompt_tokens=self.prompt_tokens,
+                completion_tokens=self.completion_tokens,
+                total_tokens=self.total_tokens,
+                cached_tokens=self.cached_tokens,
+                reasoning_tokens=self.reasoning_tokens,
+            ),
+            modified_at=modified_at,
+            archived=self.archived,
+            remote=self.remote,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "m": self.mtime_ns,
+            "s": self.size,
+            "i": self.ino,
+            "v": self.valid,
+            "ch": self.is_child,
+            "ca": self.created_at,
+            "cwd": self.cwd,
+            "rm": self.remote,
+            "t": self.title,
+            "ar": self.archived,
+            "mc": self.raw_message_count,
+            "cb": self.compaction_boundary,
+            "hc": self.has_compaction,
+            "u": [
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.total_tokens,
+                self.cached_tokens,
+                self.reasoning_tokens,
+            ],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> _IndexEntry | None:
+        if not isinstance(data, dict):
+            return None
+        try:
+            u = data.get("u") or (0, 0, 0, 0, 0)
+            if not isinstance(u, list) or len(u) != 5:
+                return None
+            return cls(
+                mtime_ns=int(data["m"]),
+                size=int(data["s"]),
+                ino=int(data["i"]),
+                valid=bool(data["v"]),
+                is_child=bool(data.get("ch", False)),
+                created_at=str(data.get("ca", "")),
+                cwd=str(data.get("cwd", "")),
+                remote=data.get("rm") if isinstance(data.get("rm"), str) else None,
+                title=data.get("t") if isinstance(data.get("t"), str) else None,
+                archived=bool(data.get("ar", False)),
+                raw_message_count=int(data.get("mc", 0)),
+                compaction_boundary=int(data.get("cb", 0)),
+                has_compaction=bool(data.get("hc", False)),
+                prompt_tokens=int(u[0]),
+                completion_tokens=int(u[1]),
+                total_tokens=int(u[2]),
+                cached_tokens=int(u[3]),
+                reasoning_tokens=int(u[4]),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def apply_event(self, event: dict[str, Any]) -> bool:
+        """在确认仅本进程追加且无外部插写时，原地增量更新索引条目；无法增量处理时返回 False。"""
+        if not self.valid:
+            return False
+        kind = event.get("type")
+        if kind == "meta":
+            return False
+        if self.is_child:
+            return True
+        if kind == "message":
+            msg = event.get("message")
+            if not isinstance(msg, dict) or "role" not in msg:
+                return False
+            self.raw_message_count += 1
+            return True
+        if kind == "usage":
+            try:
+                self.prompt_tokens += int(event.get("prompt_tokens", 0))
+                self.completion_tokens += int(event.get("completion_tokens", 0))
+                self.total_tokens += int(event.get("total_tokens", 0))
+                self.cached_tokens += int(event.get("cached_tokens", 0))
+                self.reasoning_tokens += int(event.get("reasoning_tokens", 0))
+            except (TypeError, ValueError):
+                return False
+            return True
+        if kind == "session/title":
+            raw_title = event.get("title")
+            if not isinstance(raw_title, str):
+                return False
+            try:
+                self.title = normalize_session_title(raw_title)
+            except ValueError:
+                return False
+            return True
+        if kind == "session/archive":
+            self.archived = bool(event.get("archived", True))
+            return True
+        if kind == "compaction":
+            raw_summary = event.get("summary")
+            raw_boundary = event.get("boundary")
+            trigger = event.get("trigger")
+            if (
+                not isinstance(raw_summary, str)
+                or not raw_summary.strip()
+                or isinstance(raw_boundary, bool)
+                or not isinstance(raw_boundary, int)
+                or raw_boundary < self.compaction_boundary
+                or raw_boundary > self.raw_message_count
+                or trigger not in ("manual", "auto")
+            ):
+                return False
+            self.compaction_boundary = raw_boundary
+            self.has_compaction = True
+            return True
+        # 其余非摘要相关事件：其中部分在严格 load 中有值校验，交由下次读取触发重扫更稳妥
+        return kind not in (
+            "sandbox/mode",
+            "approval/policy",
+            "permission/preset",
+            "identity/user",
+            "identity/agent",
+            "goal",
+            "todos",
+            "session/model",
+            "subagent/completed",
+        )
+
+
+@dataclass(slots=True)
+class _ReplayState:
+    """从 JSONL 重放出的可变中间状态，支持克隆为 Session 或按尾部增量续播。"""
+
+    meta: dict[str, Any] | None = None
+    raw_messages: list[ChatCompletionMessageParam] = field(default_factory=list)
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    usage_history: list[UsageSample] = field(default_factory=list)
+    permission: PermissionState = field(default_factory=PermissionState)
+    user_name: str = DEFAULT_USER_NAME
+    agent_name: str = DEFAULT_AGENT_NAME
+    title: str | None = None
+    archived: bool = False
+    compaction_boundary: int = 0
+    compaction_summary: str | None = None
+    compaction_count: int = 0
+    goal: GoalState | None = None
+    todos: list[TodoItem] = field(default_factory=list)
+    approval_rules: list[str] = field(default_factory=list)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    feedback: dict[int, str] = field(default_factory=dict)
+    model: str | None = None
+    reasoning_effort: str | None = None
+    sub_prompt: int = 0
+    sub_completion: int = 0
+    sub_total: int = 0
+    sub_cached: int = 0
+    sub_reasoning: int = 0
+    subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    environment_snapshot: tuple[str, str] | None = None
+    line_count: int = 0
+
+    def clone(self) -> _ReplayState:
+        return _ReplayState(
+            meta=self.meta,
+            raw_messages=list(self.raw_messages),
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            total_tokens=self.total_tokens,
+            cached_tokens=self.cached_tokens,
+            reasoning_tokens=self.reasoning_tokens,
+            usage_history=list(self.usage_history),
+            permission=self.permission,
+            user_name=self.user_name,
+            agent_name=self.agent_name,
+            title=self.title,
+            archived=self.archived,
+            compaction_boundary=self.compaction_boundary,
+            compaction_summary=self.compaction_summary,
+            compaction_count=self.compaction_count,
+            goal=self.goal,
+            todos=list(self.todos),
+            approval_rules=list(self.approval_rules),
+            checkpoints=list(self.checkpoints),
+            feedback=dict(self.feedback),
+            model=self.model,
+            reasoning_effort=self.reasoning_effort,
+            sub_prompt=self.sub_prompt,
+            sub_completion=self.sub_completion,
+            sub_total=self.sub_total,
+            sub_cached=self.sub_cached,
+            sub_reasoning=self.sub_reasoning,
+            subagents=dict(self.subagents),
+            environment_snapshot=self.environment_snapshot,
+            line_count=self.line_count,
+        )
+
+    def apply_bytes(self, data: bytes, path: Path) -> None:
+        """按行解析并重放原始字节块中的全部 JSONL 事件。"""
+        line_no = self.line_count
+        loads = json.loads
+        raw_messages = self.raw_messages
+        usage_history = self.usage_history
+        checkpoints = self.checkpoints
+        approval_rules = self.approval_rules
+        feedback = self.feedback
+        subagents = self.subagents
+
+        for raw_line in data.splitlines():
+            line_no += 1
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                event = loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行不是合法 JSON") from exc
+            if not isinstance(event, dict) or "type" not in event:
+                raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行缺少 type")
+            kind = event.get("type")
+            if kind == "message":
+                message = event.get("message")
+                if not isinstance(message, dict) or "role" not in message:
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行消息格式不对")
+                raw_messages.append(cast("ChatCompletionMessageParam", message))
+            elif kind == "usage":
+                try:
+                    p_tok = int(event.get("prompt_tokens", 0))
+                    c_tok = int(event.get("completion_tokens", 0))
+                    t_tok = int(event.get("total_tokens", 0))
+                    ca_tok = int(event.get("cached_tokens", 0))
+                    r_tok = int(event.get("reasoning_tokens", 0))
+                except (TypeError, ValueError) as exc:
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行用量格式不对") from exc
+                self.prompt_tokens += p_tok
+                self.completion_tokens += c_tok
+                self.total_tokens += t_tok
+                self.cached_tokens += ca_tok
+                self.reasoning_tokens += r_tok
+                raw_model = event.get("model")
+                raw_purpose = event.get("purpose")
+                raw_at = event.get("at")
+                usage_history.append(
+                    UsageSample(
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
+                        total_tokens=t_tok,
+                        cached_tokens=ca_tok,
+                        reasoning_tokens=r_tok,
+                        duration_ms=_optional_nonneg_int(event.get("duration_ms")),
+                        ttft_ms=_optional_nonneg_int(event.get("ttft_ms")),
+                        generation_ms=_optional_nonneg_int(event.get("generation_ms")),
+                        model=raw_model if isinstance(raw_model, str) else None,
+                        purpose=raw_purpose if isinstance(raw_purpose, str) else "main",
+                        at=raw_at if isinstance(raw_at, str) else None,
+                    )
+                )
+            elif kind == "meta":
+                self.meta = event
+            elif kind == "session/environment":
+                root, note = event.get("workspace"), event.get("note")
+                if isinstance(root, str) and isinstance(note, str):
+                    self.environment_snapshot = (root, note)
+            elif kind == "compaction":
+                raw_summary = event.get("summary")
+                raw_boundary = event.get("boundary")
+                trigger = event.get("trigger")
+                if not isinstance(raw_summary, str) or not raw_summary.strip():
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行压缩摘要不合法")
+                if (
+                    isinstance(raw_boundary, bool)
+                    or not isinstance(raw_boundary, int)
+                    or raw_boundary < self.compaction_boundary
+                    or raw_boundary > len(raw_messages)
+                ):
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行压缩边界不合法")
+                if trigger not in ("manual", "auto"):
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行压缩触发方式不合法")
+                self.compaction_summary = raw_summary.strip()
+                self.compaction_boundary = raw_boundary
+                self.compaction_count += 1
+            elif kind == "llm/call" and event.get("status") == "ok":
+                dur = _optional_nonneg_int(event.get("duration_ms"))
+                if dur is not None and usage_history and usage_history[-1].duration_ms is None:
+                    last = usage_history[-1]
+                    call_model = event.get("model")
+                    call_purpose = event.get("purpose")
+                    call_at = event.get("at")
+                    usage_history[-1] = UsageSample(
+                        prompt_tokens=last.prompt_tokens,
+                        completion_tokens=last.completion_tokens,
+                        total_tokens=last.total_tokens,
+                        cached_tokens=last.cached_tokens,
+                        reasoning_tokens=last.reasoning_tokens,
+                        duration_ms=dur,
+                        ttft_ms=_optional_nonneg_int(event.get("ttft_ms")),
+                        generation_ms=_optional_nonneg_int(event.get("generation_ms")),
+                        model=call_model if isinstance(call_model, str) else last.model,
+                        purpose=call_purpose if isinstance(call_purpose, str) else last.purpose,
+                        at=last.at or (call_at if isinstance(call_at, str) else None),
+                    )
+            elif kind == "sandbox/mode":
+                try:
+                    sandbox = SandboxMode(event.get("mode"))
+                except ValueError as exc:
+                    raise SessionError(
+                        f"会话文件损坏：{path} 第 {line_no} 行沙箱模式不合法"
+                    ) from exc
+                self.permission = PermissionState(
+                    sandbox=sandbox, approval=self.permission.approval
+                )
+            elif kind == "approval/policy":
+                try:
+                    policy = ApprovalPolicy(event.get("policy"))
+                except ValueError as exc:
+                    raise SessionError(
+                        f"会话文件损坏：{path} 第 {line_no} 行审批策略不合法"
+                    ) from exc
+                self.permission = PermissionState(sandbox=self.permission.sandbox, approval=policy)
+            elif kind == "permission/preset":
+                preset_name = event.get("preset")
+                if not isinstance(preset_name, str):
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行预设名不合法")
+                try:
+                    PermissionState.from_preset(preset_name)
+                except ValueError as exc:
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行预设名不合法") from exc
+            elif kind in ("identity/user", "identity/agent"):
+                raw_name = event.get("name")
+                if not isinstance(raw_name, str):
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行名称不合法")
+                try:
+                    name = normalize_display_name(raw_name, "名称")
+                except ValueError as exc:
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行名称不合法") from exc
+                if kind == "identity/user":
+                    self.user_name = name
+                else:
+                    self.agent_name = name
+            elif kind == "session/archive":
+                self.archived = bool(event.get("archived", True))
+            elif kind == "session/title":
+                raw_title = event.get("title")
+                if not isinstance(raw_title, str):
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行标题不合法")
+                try:
+                    self.title = normalize_session_title(raw_title)
+                except ValueError as exc:
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行标题不合法") from exc
+            elif kind == "feedback":
+                raw_idx = event.get("raw_index")
+                rating = event.get("rating")
+                if (
+                    isinstance(raw_idx, int)
+                    and not isinstance(raw_idx, bool)
+                    and raw_idx >= 0
+                    and isinstance(rating, str)
+                ):
+                    if rating in ("up", "down"):
+                        feedback[raw_idx] = rating
+                    elif rating == "":
+                        feedback.pop(raw_idx, None)
+            elif kind == "goal":
+                try:
+                    self.goal = GoalState.from_dict(event.get("goal"))
+                except ValueError as exc:
+                    raise SessionError(
+                        f"会话文件损坏：{path} 第 {line_no} 行目标不合法：{exc}"
+                    ) from exc
+            elif kind == "goal/cleared":
+                self.goal = None
+            elif kind == "todos":
+                try:
+                    self.todos = parse_todos(event.get("todos"))
+                except ValueError as exc:
+                    raise SessionError(
+                        f"会话文件损坏：{path} 第 {line_no} 行任务清单不合法"
+                    ) from exc
+            elif kind == "checkpoint":
+                if isinstance(event.get("commit"), str):
+                    checkpoints.append({k: v for k, v in event.items() if k != "type"})
+            elif kind == "approval/rule":
+                rule = event.get("rule")
+                if isinstance(rule, str) and rule:
+                    if event.get("action") == "remove":
+                        if rule in approval_rules:
+                            approval_rules.remove(rule)
+                    elif rule not in approval_rules:
+                        approval_rules.append(rule)
+            elif kind == "session/model":
+                raw_model = event.get("model")
+                if raw_model is None:
+                    self.model = None
+                elif isinstance(raw_model, str):
+                    try:
+                        self.model = normalize_model_name(raw_model, "模型名")
+                    except ValueError as exc:
+                        raise SessionError(
+                            f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
+                        ) from exc
+                else:
+                    raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行模型名不合法")
+            elif kind == "session/effort":
+                raw_effort = event.get("effort")
+                known = raw_effort == "auto" or raw_effort in REASONING_EFFORTS
+                self.reasoning_effort = raw_effort if known else None
+            elif kind == "subagent/started":
+                if isinstance(event.get("child_id"), str):
+                    subagents[event["child_id"]] = {**event, "status": "unknown"}
+            elif kind == "subagent/completed":
+                if isinstance(event.get("child_id"), str):
+                    subagents[event["child_id"]] = event
+                raw_usage = event.get("usage")
+                if isinstance(raw_usage, dict):
+                    try:
+                        self.sub_prompt += int(raw_usage.get("prompt_tokens", 0))
+                        self.sub_completion += int(raw_usage.get("completion_tokens", 0))
+                        self.sub_total += int(raw_usage.get("total_tokens", 0))
+                        self.sub_cached += int(raw_usage.get("cached_tokens", 0))
+                        self.sub_reasoning += int(raw_usage.get("reasoning_tokens", 0))
+                    except (TypeError, ValueError) as exc:
+                        raise SessionError(
+                            f"会话文件损坏：{path} 第 {line_no} 行子代理用量格式不对"
+                        ) from exc
+        self.line_count = line_no
+
+    def validate_meta(
+        self, path: Path
+    ) -> tuple[str, str, str | None, str | None, str | None, int, str | None]:
+        meta = self.meta
+        if meta is None:
+            raise SessionError(f"会话文件缺少 meta 记录：{path}")
+        created_at = meta.get("created_at")
+        cwd = meta.get("cwd")
+        if not isinstance(created_at, str) or not isinstance(cwd, str):
+            raise SessionError(f"会话文件 meta 记录不完整：{path}")
+        remote = meta.get("remote")
+        if remote is not None and not isinstance(remote, str):
+            raise SessionError(f"会话文件 meta 记录的 remote 不合法：{path}")
+        parent_id: str | None = None
+        root_id: str | None = None
+        depth = 0
+        label: str | None = None
+        raw_parent = meta.get("parent_id")
+        if raw_parent is not None:
+            if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
+                raise SessionError(f"会话文件 meta 记录的 parent_id 不合法：{path}")
+            parent_id = raw_parent
+            raw_root = meta.get("root_id", raw_parent)
+            if not isinstance(raw_root, str) or not SESSION_ID_PATTERN.fullmatch(raw_root):
+                raise SessionError(f"会话文件 meta 记录的 root_id 不合法：{path}")
+            root_id = raw_root
+            raw_depth = meta.get("depth", 1)
+            if isinstance(raw_depth, bool) or not isinstance(raw_depth, int) or raw_depth < 1:
+                raise SessionError(f"会话文件 meta 记录的 depth 不合法：{path}")
+            depth = raw_depth
+            raw_label = meta.get("label")
+            if raw_label is not None:
+                if not isinstance(raw_label, str) or not raw_label.strip():
+                    raise SessionError(f"会话文件 meta 记录的 label 不合法：{path}")
+                label = raw_label.strip()
+        return created_at, cwd, remote, parent_id, root_id, depth, label
+
+    def build_session(
+        self,
+        *,
+        session_id: str,
+        store: SessionStore,
+        path: Path,
+        synced_offset: int,
+    ) -> Session:
+        created_at, cwd, remote, parent_id, root_id, depth, label = self.validate_meta(path)
+        raw_count = len(self.raw_messages)
+        if self.compaction_summary is not None:
+            messages = [
+                checkpoint_message(self.compaction_summary),
+                *self.raw_messages[self.compaction_boundary :],
+            ]
+        else:
+            messages = list(self.raw_messages)
+        loaded = Session(
+            environment_snapshot=self.environment_snapshot,
+            id=session_id,
+            created_at=created_at,
+            cwd=cwd,
+            remote=remote,
+            title=self.title,
+            archived=self.archived,
+            messages=messages,
+            usage=TokenUsage(
+                prompt_tokens=self.prompt_tokens,
+                completion_tokens=self.completion_tokens,
+                total_tokens=self.total_tokens,
+                cached_tokens=self.cached_tokens,
+                reasoning_tokens=self.reasoning_tokens,
+            ),
+            usage_history=list(self.usage_history),
+            permission=self.permission,
+            goal=self.goal,
+            todos=list(self.todos),
+            approval_rules=list(self.approval_rules),
+            checkpoints=list(self.checkpoints),
+            feedback=dict(self.feedback),
+            user_name=self.user_name,
+            agent_name=self.agent_name,
+            parent_id=parent_id,
+            root_id=root_id,
+            depth=depth,
+            label=label,
+            model=self.model,
+            reasoning_effort=self.reasoning_effort,
+            subagent_usage=TokenUsage(
+                prompt_tokens=self.sub_prompt,
+                completion_tokens=self.sub_completion,
+                total_tokens=self.sub_total,
+                cached_tokens=self.sub_cached,
+                reasoning_tokens=self.sub_reasoning,
+            ),
+            subagents=dict(self.subagents),
+            raw_message_count=raw_count,
+            compaction_boundary=self.compaction_boundary,
+            compaction_summary=self.compaction_summary,
+            compaction_count=self.compaction_count,
+            store=store,
+            path=path,
+        )
+        loaded.synced_offset = synced_offset
+        return loaded
+
+    def to_index_entry(self, st: os.stat_result, path: Path) -> _IndexEntry:
+        created_at, cwd, remote, parent_id, _, _, _ = self.validate_meta(path)
+        return _IndexEntry(
+            mtime_ns=st.st_mtime_ns,
+            size=st.st_size,
+            ino=st.st_ino,
+            valid=True,
+            is_child=parent_id is not None,
+            created_at=created_at,
+            cwd=cwd,
+            remote=remote,
+            title=self.title,
+            archived=self.archived,
+            raw_message_count=len(self.raw_messages),
+            compaction_boundary=self.compaction_boundary,
+            has_compaction=self.compaction_summary is not None,
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            total_tokens=self.total_tokens,
+            cached_tokens=self.cached_tokens,
+            reasoning_tokens=self.reasoning_tokens,
+        )
+
+
+@dataclass(slots=True)
+class _CachedSession:
+    """进程内 LRU 会话缓存：记录文件元数据、尾部签名与已重放状态，支持增量续播。"""
+
+    mtime_ns: int
+    size: int
+    ino: int
+    synced_offset: int
+    tail_sig: bytes
+    state: _ReplayState
+
+
+def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
+    """快速扫描单个 JSONL 生成摘要索引条目：子会话只读首行即跳过，根会话按行提取摘要。"""
+    try:
+        chunk, _ = _read_complete_bytes(path, 0)
+    except OSError:
+        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+    lines = chunk.splitlines()
+    # 先探查首条非空行：绝大多数子代理会话第一行即为带 parent_id 的 meta，可直接跳过余下数 MB
+    first_nonempty: bytes | None = None
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if stripped:
+            first_nonempty = stripped
+            break
+    if first_nonempty is None:
+        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+    try:
+        first_ev = json.loads(first_nonempty)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+    if not isinstance(first_ev, dict) or "type" not in first_ev:
+        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+    if first_ev.get("type") == "meta" and first_ev.get("parent_id") is not None:
+        raw_parent = first_ev.get("parent_id")
+        if isinstance(raw_parent, str) and SESSION_ID_PATTERN.fullmatch(raw_parent):
+            return _IndexEntry(
+                mtime_ns=st.st_mtime_ns,
+                size=st.st_size,
+                ino=st.st_ino,
+                valid=True,
+                is_child=True,
+                created_at=str(first_ev.get("created_at", "")),
+                cwd=str(first_ev.get("cwd", "")),
+                remote=first_ev.get("remote")
+                if isinstance(first_ev.get("remote"), str)
+                else None,
+            )
+
+    # 根会话：仅解析影响摘要与合法性的行，高频大体积的普通 message / 遥测行快速计数跳过
+    meta: dict[str, Any] | None = None
+    title: str | None = None
+    archived = False
+    raw_message_count = 0
+    compaction_boundary = 0
+    has_compaction = False
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    cached_tokens = 0
+    reasoning_tokens = 0
+    loads = json.loads
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if (
+            line.startswith((b'{"type": "message"', b'{"type":"message"'))
+            and line.endswith(b"}")
+            and (b'"message": {' in line or b'"message":{' in line)
+            and b'"role":' in line
+        ):
+            raw_message_count += 1
+            continue
+        if line.startswith(_FAST_SKIP_PREFIXES) and line.endswith(b"}"):
+            continue
+        try:
+            event = loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return _IndexEntry(
+                mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+            )
+        if not isinstance(event, dict) or "type" not in event:
+            return _IndexEntry(
+                mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+            )
+        kind = event.get("type")
+        if kind == "meta":
+            meta = event
+        elif kind == "message":
+            msg = event.get("message")
+            if not isinstance(msg, dict) or "role" not in msg:
+                return _IndexEntry(
+                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+                )
+            raw_message_count += 1
+        elif kind == "usage":
+            try:
+                prompt_tokens += int(event.get("prompt_tokens", 0))
+                completion_tokens += int(event.get("completion_tokens", 0))
+                total_tokens += int(event.get("total_tokens", 0))
+                cached_tokens += int(event.get("cached_tokens", 0))
+                reasoning_tokens += int(event.get("reasoning_tokens", 0))
+            except (TypeError, ValueError):
+                return _IndexEntry(
+                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+                )
+        elif kind == "compaction":
+            raw_summary = event.get("summary")
+            raw_boundary = event.get("boundary")
+            trigger = event.get("trigger")
+            if (
+                not isinstance(raw_summary, str)
+                or not raw_summary.strip()
+                or isinstance(raw_boundary, bool)
+                or not isinstance(raw_boundary, int)
+                or raw_boundary < compaction_boundary
+                or raw_boundary > raw_message_count
+                or trigger not in ("manual", "auto")
+            ):
+                return _IndexEntry(
+                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+                )
+            compaction_boundary = raw_boundary
+            has_compaction = True
+        elif kind == "session/archive":
+            archived = bool(event.get("archived", True))
+        elif kind == "session/title":
+            raw_title = event.get("title")
+            if not isinstance(raw_title, str):
+                return _IndexEntry(
+                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+                )
+            try:
+                title = normalize_session_title(raw_title)
+            except ValueError:
+                return _IndexEntry(
+                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+                )
+
+    if meta is None:
+        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+    created_at = meta.get("created_at")
+    cwd = meta.get("cwd")
+    remote = meta.get("remote")
+    if (
+        not isinstance(created_at, str)
+        or not isinstance(cwd, str)
+        or (remote is not None and not isinstance(remote, str))
+    ):
+        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+    raw_parent = meta.get("parent_id")
+    is_child = False
+    if raw_parent is not None:
+        if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
+            return _IndexEntry(
+                mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
+            )
+        is_child = True
+    return _IndexEntry(
+        mtime_ns=st.st_mtime_ns,
+        size=st.st_size,
+        ino=st.st_ino,
+        valid=True,
+        is_child=is_child,
+        created_at=created_at,
+        cwd=cwd,
+        remote=remote,
+        title=title,
+        archived=archived,
+        raw_message_count=raw_message_count,
+        compaction_boundary=compaction_boundary,
+        has_compaction=has_compaction,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        cached_tokens=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+    )
 
 
 class SessionStore:
-    """会话文件的读写入口。所有会话都放在同一个目录下。"""
+    """会话文件的读写入口。所有会话都放在同一个目录下。
+
+    内建两级缓存以加速多会话切换与列表展示：
+    1. 摘要索引（内存 + ~/.xsgent/cache 持久化 JSON），按 (mtime_ns, size, ino) 校验新鲜度；
+    2. 进程内 LRU 完整会话缓存，命中时零解析克隆返回，文件仅尾部追加时增量续播新增字节。
+    """
 
     def __init__(self, directory: Path | None = None) -> None:
         # 不传目录就用默认目录；测试可以传临时目录
         self.directory = directory if directory is not None else default_sessions_dir()
+        self._lock = threading.RLock()
+        self._index: dict[str, _IndexEntry] = {}
+        self._index_loaded = False
+        self._session_cache: OrderedDict[str, _CachedSession] = OrderedDict()
+
+    def _index_cache_path(self) -> Path:
+        raw = os.fsencode(str(self.directory))
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        return xsgent_home() / "cache" / f"sessions-index-{digest}.json"
+
+    def _load_disk_index_locked(self) -> None:
+        if self._index_loaded:
+            return
+        self._index_loaded = True
+        cache_path = self._index_cache_path()
+        try:
+            payload = json.loads(cache_path.read_bytes())
+        except (OSError, ValueError):
+            return
+        if not isinstance(payload, dict) or payload.get("v") != _INDEX_SCHEMA_VERSION:
+            return
+        entries = payload.get("entries")
+        if not isinstance(entries, dict):
+            return
+        for sid, raw in entries.items():
+            if isinstance(sid, str):
+                entry = _IndexEntry.from_dict(raw)
+                if entry is not None:
+                    self._index[sid] = entry
+
+    def _save_disk_index(self, snapshot: dict[str, dict[str, Any]]) -> None:
+        cache_path = self._index_cache_path()
+        data = json.dumps(
+            {"v": _INDEX_SCHEMA_VERSION, "entries": snapshot},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cache_path.with_name(
+                f".{cache_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            )
+            try:
+                tmp_path.write_bytes(data)
+                os.replace(tmp_path, cache_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _put_session_cache_locked(self, session_id: str, item: _CachedSession) -> None:
+        self._session_cache[session_id] = item
+        self._session_cache.move_to_end(session_id)
+        while len(self._session_cache) > _SESSION_CACHE_MAX:
+            self._session_cache.popitem(last=False)
+
+    def invalidate_cache(self, session_id: str | None = None) -> None:
+        """清除内存缓存（测试或外部强制刷新用）。"""
+        with self._lock:
+            if session_id is None:
+                self._index.clear()
+                self._index_loaded = False
+                self._session_cache.clear()
+            else:
+                self._index.pop(session_id, None)
+                self._session_cache.pop(session_id, None)
 
     def path_for(self, session_id: str) -> Path:
         """根据会话 id 算文件路径，并拒绝不合法的 id（防止路径穿越）。"""
@@ -995,6 +1893,7 @@ class SessionStore:
         if token is not None:  # 写入的会话对象：据此区分“自己写的”和“别处写的”
             stamped["w"] = token
         data = (json.dumps(stamped, ensure_ascii=False) + "\n").encode("utf-8")
+        st_after: os.stat_result | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
             fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -1002,10 +1901,27 @@ class SessionStore:
                 written = os.write(fd, data)
                 while written < len(data):  # 极少见的部分写：补完剩余字节
                     written += os.write(fd, data[written:])
+                with contextlib.suppress(OSError):
+                    st_after = os.fstat(fd)
             finally:
                 os.close(fd)
         except OSError as exc:
             raise SessionError(f"无法写入会话文件 {path}：{exc}") from exc
+
+        # 若无其他进程在期间插写，原地推进内存索引条目，免去下次列会话重读文件
+        if st_after is not None:
+            with self._lock:
+                existing = self._index.get(session_id)
+                if existing is not None:
+                    if (
+                        existing.ino == st_after.st_ino
+                        and existing.size + len(data) == st_after.st_size
+                        and existing.apply_event(stamped)
+                    ):
+                        existing.size = st_after.st_size
+                        existing.mtime_ns = st_after.st_mtime_ns
+                    else:
+                        self._index.pop(session_id, None)
 
     def read_external_changes(self, session: Session) -> ExternalChange | None:
         """读出 session.synced_offset 之后、不是本进程写的事件，汇总成改动摘要。"""
@@ -1099,7 +2015,22 @@ class SessionStore:
             if label is not None:
                 meta_event["label"] = label
         self.append_event(session_id, meta_event, token=session.writer_token)
-        session.synced_offset = _file_size(path)
+        try:
+            st = path.stat()
+            session.synced_offset = st.st_size
+            with self._lock:
+                self._index[session_id] = _IndexEntry(
+                    mtime_ns=st.st_mtime_ns,
+                    size=st.st_size,
+                    ino=st.st_ino,
+                    valid=True,
+                    is_child=parent_id is not None,
+                    created_at=created_at,
+                    cwd=str(cwd),
+                    remote=remote,
+                )
+        except OSError:
+            session.synced_offset = _file_size(path)
         return session
 
     def discard_if_blank(self, session: Session) -> bool:
@@ -1122,6 +2053,7 @@ class SessionStore:
         except OSError as exc:
             _log.warning("删除空会话 %s 失败：%s", session.id, exc)
             return False
+        self.invalidate_cache(session.id)
         _log.info("删除空会话 %s", session.id)
         return True
 
@@ -1139,38 +2071,81 @@ class SessionStore:
         """
         if not self.directory.is_dir():
             return []
+        try:
+            with os.scandir(self.directory) as it:
+                disk_files: list[tuple[str, Path, os.stat_result]] = []
+                for dirent in it:
+                    name = dirent.name
+                    if not name.endswith(".jsonl"):
+                        continue
+                    sid = name[:-6]
+                    if not SESSION_ID_PATTERN.fullmatch(sid):
+                        continue
+                    try:
+                        st = dirent.stat()
+                    except OSError:
+                        continue
+                    disk_files.append((sid, Path(dirent.path), st))
+        except OSError:
+            return []
+
+        with self._lock:
+            self._load_disk_index_locked()
+            cached_snapshot = dict(self._index)
+
+        seen_ids: set[str] = set()
+        to_scan: list[tuple[str, Path, os.stat_result]] = []
+        fresh_entries: dict[str, tuple[_IndexEntry, float]] = {}
+
+        for sid, path, st in disk_files:
+            seen_ids.add(sid)
+            if since_mtime is not None and st.st_mtime < since_mtime:
+                continue
+            cached = cached_snapshot.get(sid)
+            if (
+                cached is not None
+                and cached.mtime_ns == st.st_mtime_ns
+                and cached.size == st.st_size
+                and cached.ino == st.st_ino
+            ):
+                fresh_entries[sid] = (cached, st.st_mtime)
+            else:
+                to_scan.append((sid, path, st))
+
+        scanned: dict[str, _IndexEntry] = {}
+        for sid, path, st in to_scan:
+            entry = _scan_index_entry(path, st)
+            scanned[sid] = entry
+            fresh_entries[sid] = (entry, st.st_mtime)
+
+        dirty = bool(scanned)
+        disk_payload: dict[str, dict[str, Any]] | None = None
+        with self._lock:
+            if scanned:
+                self._index.update(scanned)
+            stale_ids = [sid for sid in self._index if sid not in seen_ids]
+            if stale_ids:
+                for sid in stale_ids:
+                    self._index.pop(sid, None)
+                    self._session_cache.pop(sid, None)
+                dirty = True
+            if dirty:
+                disk_payload = {sid: item.to_dict() for sid, item in self._index.items()}
+
+        if disk_payload is not None:
+            self._save_disk_index(disk_payload)
+
+        local_tz = datetime.now().astimezone().tzinfo
         summaries: list[SessionSummary] = []
-        for path in self.directory.glob("*.jsonl"):
-            try:
-                modified_at = path.stat().st_mtime
-                if since_mtime is not None and modified_at < since_mtime:
-                    continue
-                session = self.load(path.stem)
-                updated_at = (
-                    datetime.fromtimestamp(modified_at).astimezone().isoformat(timespec="seconds")
-                )
-            except (SessionError, OSError):
-                continue  # 单个文件损坏不应该让整个列表失败
-            if session.parent_id is not None:
-                continue  # 子代理会话不出现在会话列表/继续最近会话的候选里
-            if not include_temp and session.remote is None and is_temp_workspace(session.cwd):
+        for sid, (entry, modified_at) in fresh_entries.items():
+            if not entry.valid or entry.is_child:
                 continue
-            if session.archived and not include_archived:
+            if not include_temp and entry.remote is None and is_temp_workspace(entry.cwd):
                 continue
-            summaries.append(
-                SessionSummary(
-                    id=session.id,
-                    title=session.title,
-                    created_at=session.created_at,
-                    updated_at=updated_at,
-                    cwd=session.cwd,
-                    message_count=len(session.messages),
-                    usage=session.usage,
-                    modified_at=modified_at,
-                    archived=session.archived,
-                    remote=session.remote,
-                )
-            )
+            if entry.archived and not include_archived:
+                continue
+            summaries.append(entry.to_summary(sid, modified_at, tz=local_tz))
+
         summaries.sort(key=lambda summary: summary.modified_at, reverse=True)
         return summaries
 
@@ -1179,14 +2154,22 @@ class SessionStore:
         if not self.directory.is_dir():
             return []
         entries: list[tuple[float, str]] = []
-        for path in self.directory.glob("*.jsonl"):
-            if not SESSION_ID_PATTERN.fullmatch(path.stem):
-                continue  # 非法文件名不参与补全
-            try:
-                modified_at = path.stat().st_mtime
-            except OSError:
-                continue
-            entries.append((modified_at, path.stem))
+        try:
+            with os.scandir(self.directory) as it:
+                for dirent in it:
+                    name = dirent.name
+                    if not name.endswith(".jsonl"):
+                        continue
+                    sid = name[:-6]
+                    if not SESSION_ID_PATTERN.fullmatch(sid):
+                        continue  # 非法文件名不参与补全
+                    try:
+                        modified_at = dirent.stat().st_mtime
+                    except OSError:
+                        continue
+                    entries.append((modified_at, sid))
+        except OSError:
+            return []
         entries.sort(reverse=True)  # 修改时间新的在前，id 作为同时间的稳定次序
         return [session_id for _, session_id in entries]
 
@@ -1194,7 +2177,11 @@ class SessionStore:
         """找最近使用的会话；给了 cwd 就只找创建时机器与工作目录都相同的会话。"""
         summaries = self.list_sessions(include_temp=cwd is not None and is_temp_workspace(cwd))
         if cwd is not None:
-            wanted = f"{remote}{cwd}" if remote is not None else str(cwd.resolve())
+            wanted = (
+                f"{remote}{cwd}"
+                if remote is not None
+                else str(_resolve_path_cached(str(cwd)))
+            )
             summaries = [summary for summary in summaries if summary.workspace_key == wanted]
         if not summaries:
             where = f"（工作目录 {cwd}）" if cwd is not None else ""
@@ -1204,355 +2191,106 @@ class SessionStore:
     def load(self, session_id: str) -> Session:
         """从 JSONL 文件恢复会话；文件不存在或内容损坏时抛 SessionError。"""
         path = self.path_for(session_id)
+        try:
+            st = path.stat()
+        except OSError as exc:
+            self.invalidate_cache(session_id)
+            raise SessionError(f"会话不存在：{session_id}") from exc
         if not path.is_file():
             raise SessionError(f"会话不存在：{session_id}")
 
-        meta: dict[str, Any] | None = None  # 第一条 meta 事件
-        raw_messages: list[ChatCompletionMessageParam] = []  # 重放出来的全部原始消息
-        usage = TokenUsage()  # 重放出来的累计用量
-        usage_history: list[UsageSample] = []  # 重放出来的逐次调用采样
-        permission = PermissionState()  # 重放出来的权限状态（默认 workspace-write + ask）
-        user_name = DEFAULT_USER_NAME
-        agent_name = DEFAULT_AGENT_NAME
-        title: str | None = None
-        archived = False
-        compaction_boundary = 0
-        compaction_summary: str | None = None
-        compaction_count = 0
-        goal: GoalState | None = None  # 重放出来的目标状态（最后一个 goal 快照生效）
-        todos: list[TodoItem] = []  # 重放出来的任务清单（最后一个 todos 快照生效）
-        approval_rules: list[str] = []  # 重放出来的审批记忆
-        checkpoints: list[dict[str, Any]] = []  # 重放出来的 git 检查点
-        feedback: dict[int, str] = {}  # 重放出来的回答点赞/点踩评价
-        parent_id: str | None = None
-        root_id: str | None = None
-        depth = 0
-        label: str | None = None
-        model: str | None = None  # 重放出来的会话模型覆盖（None = 全局默认）
-        effort: str | None = None  # 重放出来的思考强度覆盖（None = 跟随全局）
-        subagent_usage = TokenUsage()  # 子代理累计用量
-        subagents: dict[str, dict[str, Any]] = {}
-        environment_snapshot: tuple[str, str] | None = None
+        with self._lock:
+            cached = self._session_cache.get(session_id)
+            if (
+                cached is not None
+                and cached.mtime_ns == st.st_mtime_ns
+                and cached.size == st.st_size
+                and cached.ino == st.st_ino
+            ):
+                self._session_cache.move_to_end(session_id)
+                return cached.state.build_session(
+                    session_id=session_id,
+                    store=self,
+                    path=path,
+                    synced_offset=cached.synced_offset,
+                )
 
-        try:
-            # 只读到最后一个完整行：别的进程可能正写到一半；offset 供之后检测外部改动
-            lines, synced_offset = _read_complete_lines(path, 0)
-            with contextlib.nullcontext(lines) as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    line = raw_line.strip()
-                    if not line:  # 跳过空行
-                        continue
-                    try:
-                        event = json.loads(line)  # 一行 → 一个 dict
-                    except json.JSONDecodeError as exc:
-                        raise SessionError(
-                            f"会话文件损坏：{path} 第 {line_no} 行不是合法 JSON"
-                        ) from exc
-                    if not isinstance(event, dict) or "type" not in event:
-                        raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行缺少 type")
-                    kind = event.get("type")
-                    if kind == "meta":
-                        meta = event
-                    elif kind == "session/environment":
-                        root, note = event.get("workspace"), event.get("note")
-                        if isinstance(root, str) and isinstance(note, str):
-                            environment_snapshot = (root, note)
-                    elif kind == "message":
-                        message = event.get("message")
-                        if not isinstance(message, dict) or "role" not in message:
-                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行消息格式不对")
-                        # 运行时就是 OpenAI 的消息字典，类型检查器需要 cast
-                        raw_messages.append(cast("ChatCompletionMessageParam", message))
-                    elif kind == "compaction":
-                        raw_summary = event.get("summary")
-                        raw_boundary = event.get("boundary")
-                        trigger = event.get("trigger")
-                        if not isinstance(raw_summary, str) or not raw_summary.strip():
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行压缩摘要不合法"
-                            )
-                        if (
-                            isinstance(raw_boundary, bool)
-                            or not isinstance(raw_boundary, int)
-                            or raw_boundary < compaction_boundary
-                            or raw_boundary > len(raw_messages)
-                        ):
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行压缩边界不合法"
-                            )
-                        if trigger not in ("manual", "auto"):
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行压缩触发方式不合法"
-                            )
-                        compaction_summary = raw_summary.strip()
-                        compaction_boundary = raw_boundary
-                        compaction_count += 1
-                    elif kind == "usage":
-                        try:
-                            step_usage = TokenUsage(
-                                prompt_tokens=int(event.get("prompt_tokens", 0)),
-                                completion_tokens=int(event.get("completion_tokens", 0)),
-                                total_tokens=int(event.get("total_tokens", 0)),
-                                cached_tokens=int(event.get("cached_tokens", 0)),
-                                reasoning_tokens=int(event.get("reasoning_tokens", 0)),
-                            )
-                        except (TypeError, ValueError) as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行用量格式不对"
-                            ) from exc
-                        usage = usage + step_usage
-                        raw_model = event.get("model")
-                        raw_purpose = event.get("purpose")
-                        raw_at = event.get("at")
-                        usage_history.append(
-                            UsageSample(
-                                prompt_tokens=step_usage.prompt_tokens,
-                                completion_tokens=step_usage.completion_tokens,
-                                total_tokens=step_usage.total_tokens,
-                                cached_tokens=step_usage.cached_tokens,
-                                reasoning_tokens=step_usage.reasoning_tokens,
-                                duration_ms=_optional_nonneg_int(event.get("duration_ms")),
-                                ttft_ms=_optional_nonneg_int(event.get("ttft_ms")),
-                                generation_ms=_optional_nonneg_int(event.get("generation_ms")),
-                                model=raw_model if isinstance(raw_model, str) else None,
-                                purpose=raw_purpose if isinstance(raw_purpose, str) else "main",
-                                at=raw_at if isinstance(raw_at, str) else None,
-                            )
+        # 增量续播快路径：同一文件仅尾部追加（inode 未变、文件未缩小且旧偏移尾部签名一致）
+        if (
+            cached is not None
+            and cached.ino == st.st_ino
+            and cached.synced_offset > 0
+            and st.st_size >= cached.synced_offset
+            and st.st_mtime_ns >= cached.mtime_ns
+        ):
+            try:
+                sig_len = len(cached.tail_sig)
+                with path.open("rb") as fh:
+                    fh.seek(cached.synced_offset - sig_len)
+                    observed_sig = fh.read(sig_len)
+                    if observed_sig == cached.tail_sig:
+                        extra = fh.read()
+                        cut = extra.rfind(b"\n") + 1
+                        new_offset = cached.synced_offset + cut
+                        state = cached.state.clone()
+                        if cut > 0:
+                            state.apply_bytes(extra[:cut], path)
+                            combined_tail = (cached.tail_sig + extra[:cut])[-_TAIL_SIG_BYTES:]
+                        else:
+                            combined_tail = cached.tail_sig
+                        loaded = state.build_session(
+                            session_id=session_id,
+                            store=self,
+                            path=path,
+                            synced_offset=new_offset,
                         )
-                    elif kind == "llm/call" and event.get("status") == "ok":
-                        # 兼容带独立 llm/call 遥测事件的会话：若相邻 usage 缺少耗时则顺手回填
-                        dur = _optional_nonneg_int(event.get("duration_ms"))
-                        if (
-                            dur is not None
-                            and usage_history
-                            and usage_history[-1].duration_ms is None
-                        ):
-                            last = usage_history[-1]
-                            call_model = event.get("model")
-                            call_purpose = event.get("purpose")
-                            call_at = event.get("at")
-                            usage_history[-1] = UsageSample(
-                                prompt_tokens=last.prompt_tokens,
-                                completion_tokens=last.completion_tokens,
-                                total_tokens=last.total_tokens,
-                                cached_tokens=last.cached_tokens,
-                                reasoning_tokens=last.reasoning_tokens,
-                                duration_ms=dur,
-                                ttft_ms=_optional_nonneg_int(event.get("ttft_ms")),
-                                generation_ms=_optional_nonneg_int(event.get("generation_ms")),
-                                model=call_model if isinstance(call_model, str) else last.model,
-                                purpose=(
-                                    call_purpose if isinstance(call_purpose, str) else last.purpose
+                        index_entry = state.to_index_entry(st, path)
+                        with self._lock:
+                            self._put_session_cache_locked(
+                                session_id,
+                                _CachedSession(
+                                    mtime_ns=st.st_mtime_ns,
+                                    size=st.st_size,
+                                    ino=st.st_ino,
+                                    synced_offset=new_offset,
+                                    tail_sig=combined_tail,
+                                    state=state,
                                 ),
-                                at=last.at or (call_at if isinstance(call_at, str) else None),
                             )
-                    elif kind == "sandbox/mode":
-                        try:
-                            sandbox = SandboxMode(event.get("mode"))
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行沙箱模式不合法"
-                            ) from exc
-                        permission = PermissionState(sandbox=sandbox, approval=permission.approval)
-                    elif kind == "approval/policy":
-                        try:
-                            policy = ApprovalPolicy(event.get("policy"))
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行审批策略不合法"
-                            ) from exc
-                        permission = PermissionState(sandbox=permission.sandbox, approval=policy)
-                    elif kind == "permission/preset":
-                        preset_name = event.get("preset")
-                        if not isinstance(preset_name, str):
-                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行预设名不合法")
-                        try:
-                            PermissionState.from_preset(preset_name)
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行预设名不合法"
-                            ) from exc
-                        # preset 事件只做审计，不参与投影（有效预设由两条轴推导）
-                    elif kind in ("identity/user", "identity/agent"):
-                        raw_name = event.get("name")
-                        if not isinstance(raw_name, str):
-                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行名称不合法")
-                        try:
-                            name = normalize_display_name(raw_name, "名称")
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行名称不合法"
-                            ) from exc
-                        if kind == "identity/user":
-                            user_name = name
-                        else:
-                            agent_name = name
-                    elif kind == "session/archive":
-                        archived = bool(event.get("archived", True))
-                    elif kind == "session/title":
-                        raw_title = event.get("title")
-                        if not isinstance(raw_title, str):
-                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行标题不合法")
-                        try:
-                            title = normalize_session_title(raw_title)
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行标题不合法"
-                            ) from exc
-                    elif kind == "feedback":
-                        raw_idx = event.get("raw_index")
-                        rating = event.get("rating")
-                        if (
-                            isinstance(raw_idx, int)
-                            and not isinstance(raw_idx, bool)
-                            and raw_idx >= 0
-                            and isinstance(rating, str)
-                        ):
-                            if rating in ("up", "down"):
-                                feedback[raw_idx] = rating
-                            elif rating == "":
-                                feedback.pop(raw_idx, None)
-                    elif kind == "goal":
-                        try:
-                            goal = GoalState.from_dict(event.get("goal"))
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行目标不合法：{exc}"
-                            ) from exc
-                    elif kind == "goal/cleared":
-                        goal = None
-                    elif kind == "todos":
-                        try:
-                            todos = parse_todos(event.get("todos"))
-                        except ValueError as exc:
-                            raise SessionError(
-                                f"会话文件损坏：{path} 第 {line_no} 行任务清单不合法"
-                            ) from exc
-                    elif kind == "checkpoint":
-                        if isinstance(event.get("commit"), str):
-                            checkpoints.append({k: v for k, v in event.items() if k != "type"})
-                    elif kind == "approval/rule":
-                        rule = event.get("rule")
-                        if isinstance(rule, str) and rule:
-                            if event.get("action") == "remove":
-                                if rule in approval_rules:
-                                    approval_rules.remove(rule)
-                            elif rule not in approval_rules:
-                                approval_rules.append(rule)
-                    elif kind == "session/model":
-                        raw_model = event.get("model")
-                        if raw_model is None:
-                            model = None
-                        elif isinstance(raw_model, str):
-                            try:
-                                model = normalize_model_name(raw_model, "模型名")
-                            except ValueError as exc:
-                                raise SessionError(
-                                    f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
-                                ) from exc
-                        else:
-                            raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行模型名不合法")
-                    elif kind == "session/effort":
-                        raw_effort = event.get("effort")
-                        known = raw_effort == "auto" or raw_effort in REASONING_EFFORTS
-                        effort = raw_effort if known else None  # 不认识的值当作没设过
-                    elif kind == "subagent/started":
-                        if isinstance(event.get("child_id"), str):
-                            subagents[event["child_id"]] = {**event, "status": "unknown"}
-                    elif kind == "subagent/completed":
-                        if isinstance(event.get("child_id"), str):
-                            subagents[event["child_id"]] = event
-                        raw_usage = event.get("usage")
-                        if isinstance(raw_usage, dict):
-                            try:
-                                subagent_usage = subagent_usage + TokenUsage(
-                                    prompt_tokens=int(raw_usage.get("prompt_tokens", 0)),
-                                    completion_tokens=int(raw_usage.get("completion_tokens", 0)),
-                                    total_tokens=int(raw_usage.get("total_tokens", 0)),
-                                    cached_tokens=int(raw_usage.get("cached_tokens", 0)),
-                                    reasoning_tokens=int(raw_usage.get("reasoning_tokens", 0)),
-                                )
-                            except (TypeError, ValueError) as exc:
-                                raise SessionError(
-                                    f"会话文件损坏：{path} 第 {line_no} 行子代理用量格式不对"
-                                ) from exc
-                    # 其他未知事件类型留给未来版本，先忽略
+                            self._index[session_id] = index_entry
+                        return loaded
+            except OSError:
+                pass  # 退回全量读取
+
+        # 冷加载：单次二进制读取 + 字节行直接 json.loads
+        try:
+            chunk, synced_offset = _read_complete_bytes(path, 0)
         except OSError as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
 
-        if meta is None:
-            raise SessionError(f"会话文件缺少 meta 记录：{path}")
-        created_at = meta.get("created_at")
-        cwd = meta.get("cwd")
-        if not isinstance(created_at, str) or not isinstance(cwd, str):
-            raise SessionError(f"会话文件 meta 记录不完整：{path}")
-        remote = meta.get("remote")
-        if remote is not None and not isinstance(remote, str):
-            raise SessionError(f"会话文件 meta 记录的 remote 不合法：{path}")
-        raw_parent = meta.get("parent_id")
-        if raw_parent is not None:
-            if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
-                raise SessionError(f"会话文件 meta 记录的 parent_id 不合法：{path}")
-            parent_id = raw_parent
-            raw_root = meta.get("root_id", raw_parent)
-            if not isinstance(raw_root, str) or not SESSION_ID_PATTERN.fullmatch(raw_root):
-                raise SessionError(f"会话文件 meta 记录的 root_id 不合法：{path}")
-            root_id = raw_root
-            raw_depth = meta.get("depth", 1)
-            if isinstance(raw_depth, bool) or not isinstance(raw_depth, int) or raw_depth < 1:
-                raise SessionError(f"会话文件 meta 记录的 depth 不合法：{path}")
-            depth = raw_depth
-            raw_label = meta.get("label")
-            if raw_label is not None:
-                if not isinstance(raw_label, str) or not raw_label.strip():
-                    raise SessionError(f"会话文件 meta 记录的 label 不合法：{path}")
-                label = raw_label.strip()
-
-        raw_count = len(raw_messages)
-        if compaction_summary is not None:
-            # 最新的压缩检查点替换边界之前的原始消息，之后的原始消息原样保留
-            messages = [
-                checkpoint_message(compaction_summary),
-                *raw_messages[compaction_boundary:],
-            ]
-        else:
-            messages = raw_messages
-
-        loaded = Session(
-            environment_snapshot=environment_snapshot,
-            id=session_id,
-            created_at=created_at,
-            cwd=cwd,
-            remote=remote,
-            title=title,
-            archived=archived,
-            messages=messages,
-            usage=usage,
-            usage_history=usage_history,
-            permission=permission,
-            goal=goal,
-            todos=todos,
-            approval_rules=approval_rules,
-            checkpoints=checkpoints,
-            feedback=feedback,
-            user_name=user_name,
-            agent_name=agent_name,
-            parent_id=parent_id,
-            root_id=root_id,
-            depth=depth,
-            label=label,
-            model=model,
-            reasoning_effort=effort,
-            subagent_usage=subagent_usage,
-            subagents=subagents,
-            raw_message_count=raw_count,
-            compaction_boundary=compaction_boundary,
-            compaction_summary=compaction_summary,
-            compaction_count=compaction_count,
+        state = _ReplayState()
+        state.apply_bytes(chunk, path)
+        loaded = state.build_session(
+            session_id=session_id,
             store=self,
             path=path,
+            synced_offset=synced_offset,
         )
-        loaded.synced_offset = synced_offset
+        index_entry = state.to_index_entry(st, path)
+        tail_sig = chunk[-_TAIL_SIG_BYTES:] if synced_offset > 0 else b""
+        with self._lock:
+            self._put_session_cache_locked(
+                session_id,
+                _CachedSession(
+                    mtime_ns=st.st_mtime_ns,
+                    size=st.st_size,
+                    ino=st.st_ino,
+                    synced_offset=synced_offset,
+                    tail_sig=tail_sig,
+                    state=state,
+                ),
+            )
+            self._index[session_id] = index_entry
         return loaded
 
 

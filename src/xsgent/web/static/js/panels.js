@@ -25,6 +25,10 @@ const button = (label, onclick, props = {}) => h("button", { type: "button", onc
 
 const sessionView = { archived: false, sort: store("session-sort") ?? "workspace", filter: "" };
 let sessionRows = [];
+let lastSessionsSig = "";
+let sessionsInflight = null;
+let sessionsQueued = false;
+let hoverPrefetchTimer = 0;
 let collapsed = null;
 let workspaceOrder = null;
 let draggingWorkspace = null;
@@ -217,12 +221,56 @@ export async function newSessionIn() {
   if (path) newSession(path);
 }
 
+/** O(1) 原地更新侧栏当前/已打开会话高亮状态，不请求后端也不重建列表 DOM。 */
+export function markActiveSessions() {
+  const currentId = state.meta?.id ?? "";
+  const openSet = hooks.openSessions ? hooks.openSessions() : new Set();
+  for (const el of sessionList.children) {
+    const sid = el.dataset?.sessionId;
+    if (!sid) continue;
+    const isCurrent = sid === currentId;
+    el.classList.toggle("current", isCurrent);
+    el.classList.toggle("open", !isCurrent && openSet.has(sid));
+  }
+}
+
 export async function refreshSessions() {
-  const rows = await api.call("sessions.list").catch(() => null);
-  if (!rows) return;
-  sessionRows = rows;
-  drawSessions();
-  hooks.sessionsUpdated?.(rows);
+  if (sessionsInflight) {
+    sessionsQueued = true;
+    return sessionsInflight;
+  }
+  const run = (async () => {
+    try {
+      const rows = await api.call("sessions.list").catch(() => null);
+      if (!rows) return;
+      const sig = JSON.stringify(rows);
+      sessionRows = rows;
+      if (sig === lastSessionsSig && sessionList.childElementCount > 0) {
+        markActiveSessions();
+      } else {
+        lastSessionsSig = sig;
+        drawSessions();
+      }
+      hooks.sessionsUpdated?.(rows);
+    } finally {
+      sessionsInflight = null;
+      if (sessionsQueued) {
+        sessionsQueued = false;
+        refreshSessions();
+      }
+    }
+  })();
+  sessionsInflight = run;
+  return run;
+}
+
+function scheduleHoverPrefetch(id) {
+  if (!id || id === state.meta?.id) return;
+  clearTimeout(hoverPrefetchTimer);
+  hoverPrefetchTimer = setTimeout(() => {
+    hoverPrefetchTimer = 0;
+    if (id !== state.meta?.id) hooks.prefetchSession?.(id);
+  }, 45);
 }
 
 function sessionRow(row) {
@@ -250,8 +298,14 @@ function sessionRow(row) {
       ? h("span.session-dot." + row.badge.kind, { title: row.badge.text })
       : null;
   const projectLabel = row.place.split("/").filter(Boolean).pop() || row.place;
-  return h("div.row" + where, {},
-    h("button.main", { type: "button", title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`, onclick: () => hooks.openSession(row.id) },
+  return h("div.row" + where, { "data-session-id": row.id },
+    h("button.main", {
+      type: "button",
+      title: `${title}\n${new Date(row.updated * 1000).toLocaleString("zh-CN")}\n${row.remote ? row.remote + ":" : ""}${row.workspace}`,
+      onpointerenter: () => scheduleHoverPrefetch(row.id),
+      onfocus: () => scheduleHoverPrefetch(row.id),
+      onclick: () => hooks.openSession(row.id),
+    },
       indicator,
       h("span.main-text", {},
         h("span.title", {}, title),

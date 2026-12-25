@@ -188,7 +188,7 @@ _EXIT_CONFIRM_SECONDS = 2.0
 # 实时任务状态行的动画刷新间隔（10Hz）
 _ACTIVITY_TICK_SECONDS = 0.1
 # 最多保留多少个空闲会话的对话区（切走后再切回来不用重放）；运行中的会话不受限制
-_MAX_IDLE_VIEWS = 6
+_MAX_IDLE_VIEWS = 16
 # 右上角带 ✕ 关闭按钮的面板（与 action_explore 的面板名一致）
 _CLOSABLE_PANELS = ("sessions", "chat", "files", "git", "agents", "metrics", "terminal")
 _CLOSE_BUTTON_TICK_SECONDS = 0.2  # 面板拖动、开关后 ✕ 跟随位置的刷新间隔
@@ -2222,7 +2222,11 @@ class XsgentApp(App[None]):
             prompt.focus()
             return
         try:
-            session = self._loaded_session(event.option_id)
+            cached_view = self._views.get(event.option_id)
+            if cached_view is not None:
+                session = cached_view.session
+            else:
+                session = await asyncio.to_thread(self._store.load, event.option_id)
         except SessionError as exc:
             self.notify(str(exc), severity="error")
             return
@@ -3284,18 +3288,35 @@ class XsgentApp(App[None]):
 
     async def _replay(self) -> None:
         messages = self._session.messages
-        if not messages:
+        scroll = self._view.scroll
+        if not messages or scroll is None:
             return
         start = max(0, len(messages) - _REPLAY_LIMIT)
+        batch: list[Widget] = []
         if start:
-            await self.mount_message(
+            batch.append(
                 SystemLine(
                     f"只显示最近 {len(messages) - start} 条消息（共 {len(messages)} 条历史）。"
                 )
             )
         replayed_calls: dict[str, ToolResultBlock] = {}
         for message in messages[start:]:
-            await self._replay_message(message, replayed_calls)
+            batch.extend(
+                transcript_widgets(
+                    message,
+                    replayed_calls,
+                    user_name=self._session.user_name,
+                    agent_name=self._session.agent_name,
+                )
+            )
+        if not batch:
+            return
+        await scroll.mount_all(batch)
+        if self._transcript_expanded:
+            for widget in batch:
+                if isinstance(widget, (SystemLine, ToolResultBlock)):
+                    widget.set_transcript_expanded(True)
+        self.scroll_to_end(scroll, force=True)
 
     async def _replay_message(
         self,

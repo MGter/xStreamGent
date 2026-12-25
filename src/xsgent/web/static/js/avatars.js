@@ -4,6 +4,7 @@ import { modal } from "./dialogs.js";
 import { attempt, h, icon, toast } from "./util.js";
 
 const avatars = { user: null, agent: null };
+let avatarVersion = 0;
 const MAX_AVATAR_BYTES = 15 * 1024 * 1024;
 const AVATAR_SIZE = 256;
 
@@ -154,17 +155,36 @@ export function getAvatars() {
   return { ...avatars };
 }
 
-/** 更新头像映射并实时刷新页面上所有已挂载的头像与弹窗预览框，不重绘消息。 */
-export function setAvatars(map) {
-  if (map && typeof map === "object") {
-    if ("user" in map) avatars.user = map.user || null;
-    if ("agent" in map) avatars.agent = map.agent || null;
-  }
-  for (const el of document.querySelectorAll(".chat-avatar[data-avatar-role]")) {
+/** 获取当前头像版本号，用于判断缓存 DOM 是否需要原地同步头像。 */
+export function getAvatarVersion() {
+  return avatarVersion;
+}
+
+/** 仅刷新指定容器内的头像节点（恢复缓存会话 DOM 时按需调用）。 */
+export function syncAvatarsIn(root) {
+  if (!root) return;
+  for (const el of root.querySelectorAll(".chat-avatar[data-avatar-role]")) {
     const role = el.dataset.avatarRole === "user" ? "user" : "agent";
     const name = el.dataset.avatarName || (role === "user" ? "我" : "xSgent");
     paintAvatarNode(el, role, name, { withHint: el.classList.contains("is-clickable") });
   }
+}
+
+/** 更新头像映射并实时刷新页面上所有已挂载的头像与弹窗预览框，不重绘消息。 */
+export function setAvatars(map) {
+  let changed = false;
+  if (map && typeof map === "object") {
+    if ("user" in map) {
+      const next = map.user || null;
+      if (avatars.user !== next) { avatars.user = next; changed = true; }
+    }
+    if ("agent" in map) {
+      const next = map.agent || null;
+      if (avatars.agent !== next) { avatars.agent = next; changed = true; }
+    }
+  }
+  if (changed) avatarVersion += 1;
+  syncAvatarsIn(document);
   for (const box of document.querySelectorAll(".avatar-preview-box[data-avatar-role]")) {
     const role = box.dataset.avatarRole === "user" ? "user" : "agent";
     const name = box.dataset.avatarName || (role === "user" ? "我" : "xSgent");

@@ -181,9 +181,39 @@ export function formatSize(bytes) {
 
 const escapeHtml = (text) => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const HIGHLIGHT_LIMIT = 300_000; // 超过这么多字符就不高亮，避免卡住页面
+const CACHE_TEXT_LIMIT = 40_000;
+const HL_CACHE_MAX = 300;
+const MD_CACHE_MAX = 200;
+const hlCache = new Map();
+const mdCache = new Map();
+
+function lruGet(cache, key) {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function lruSet(cache, key, value, max) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > max) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
 
 export function highlight(text, language) {
   if (!language || text.length > HIGHLIGHT_LIMIT || !hljs.getLanguage(language)) return escapeHtml(text);
+  if (text.length <= CACHE_TEXT_LIMIT) {
+    const key = `${language}\0${text}`;
+    const cached = lruGet(hlCache, key);
+    if (cached !== undefined) return cached;
+    const html = hljs.highlight(text, { language, ignoreIllegals: true }).value;
+    lruSet(hlCache, key, html, HL_CACHE_MAX);
+    return html;
+  }
   return hljs.highlight(text, { language, ignoreIllegals: true }).value;
 }
 
@@ -218,7 +248,17 @@ document.addEventListener("click", (event) => {
   if (button.dataset.saveCode === undefined) copyText(code.replace(/\n$/, ""));
   else saveFile(codeFileName(button.dataset.saveCode), code);
 });
-export const markdown = (text) => md.render(text);
+export function markdown(text) {
+  if (!text) return "";
+  if (text.length <= CACHE_TEXT_LIMIT) {
+    const cached = lruGet(mdCache, text);
+    if (cached !== undefined) return cached;
+    const html = md.render(text);
+    lruSet(mdCache, text, html, MD_CACHE_MAX);
+    return html;
+  }
+  return md.render(text);
+}
 
 /** 带行号的代码块。 */
 export function codeView(text, path, start = 1) {

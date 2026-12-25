@@ -5,14 +5,14 @@
 import { api, callHere, state } from "./api.js";
 import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars } from "./avatars.js";
-import { ChatPane } from "./chat.js";
+import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, setWorkspaceOrder, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, sessionsPanel, setSchedules, setWorkspaceOrder, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
@@ -22,6 +22,7 @@ const metricsMap = new Map(); // 会话 id → 统计快照
 let activeChat = null;
 let root = null; // 目录面板正在显示的工作区
 let ready = false; // 已经从服务端取到 hello
+let switchingSession = false; // 切会话期间抑制 onPanelChange / applyShellState 重复触发 RPC 与重绘
 
 // 三栏折叠/展开与宽度状态（记住用户偏好）
 const ui = {
@@ -51,22 +52,40 @@ const auditView = createAuditPanel(() => state.meta?.id ?? activeChat?.session ?
 
 const chatHooks = {
   shared: (chat) => chats().some((other) => other !== chat && other.session === chat.session),
-  changed(chat, { snapshot, previous, finished }) {
+  changed(chat, { snapshot, previous, finished, optimistic = false, unchanged = false, listDirty = false }) {
     layout.refreshHead(chat.pane.id);
     if (snapshot) {
-      setApprovals(chat.session, snapshot.approvals);
-      subagents.set(chat.session, snapshot.subagents);
-      if (snapshot.metrics) metricsMap.set(chat.session, snapshot.metrics);
+      if (snapshot.approvals != null) setApprovals(chat.session, snapshot.approvals);
+      if (snapshot.subagents != null) subagents.set(chat.session, snapshot.subagents);
+      if (snapshot.metrics != null) metricsMap.set(chat.session, snapshot.metrics);
       if (previous && previous !== chat.session && !chats().some((other) => other.session === previous)) {
         dropApprovals(previous);
         subagents.delete(previous);
         metricsMap.delete(previous);
       }
-      refreshSessions();
+      const known = getSessionRows().some((row) => row.id === chat.session);
+      if (listDirty || (!optimistic && !known && getSessionRows().length > 0)) {
+        refreshSessions();
+      } else {
+        markActiveSessions();
+      }
     }
     activeChat ??= chat;
-    if (chat === activeChat) applyActive(Boolean(snapshot));
+    if (chat === activeChat) {
+      if (unchanged) {
+        // 后台版本校验确认 unchanged：仅轻量同步最新 meta/subagents/metrics，不再重跑整套切换链路
+        state.meta = chat.meta;
+        updateSidebarFooter();
+        drawTopbar();
+        showSubagents(subagents.get(chat.session) ?? []);
+        showMetrics(metricsMap.get(chat.session) ?? null);
+        inspector.updateCounts();
+      } else {
+        applyActive(Boolean(snapshot));
+      }
+    }
     if (finished) {
+      invalidatePrefetch(chat.session);
       refreshGit();
       inspector.refreshGitPreview(true);
       if (auditView.el.isConnected) auditView.refresh();
@@ -148,6 +167,7 @@ const inspector = new Inspector(rightSidebar, {
   getSessions: getSessionRows,
   getSubagents: () => subagents.get(state.meta?.id ?? "") ?? [],
   onPanelChange() {
+    if (switchingSession) return;
     if (!filesPanel.isConnected) root = null;
     if (filesPanel.isConnected && root !== state.meta?.root) loadRoot();
     if (gitPanel.isConnected) refreshGit();
@@ -236,10 +256,12 @@ function applyShellState() {
   shell.classList.toggle("right-max", maxActive);
   inspector.setMaximized(maxActive);
   backdrop.hidden = !(narrow.matches && (ui.leftOpen || ui.rightOpen));
-  if (ui.rightOpen) inspector.syncTerminals();
-  if (ui.rightOpen && filesPanel.isConnected && root !== state.meta?.root) loadRoot();
-  if (ui.rightOpen && gitPanel.isConnected) refreshGit();
-  drawTopbar();
+  if (!switchingSession) {
+    if (ui.rightOpen) inspector.syncTerminals();
+    if (ui.rightOpen && filesPanel.isConnected && root !== state.meta?.root) loadRoot();
+    if (ui.rightOpen && gitPanel.isConnected) refreshGit();
+    drawTopbar();
+  }
 }
 
 function setLeftOpen(open) {
@@ -498,8 +520,8 @@ function applyActive(sessionChanged) {
   const previous = state.meta;
   state.meta = meta;
   updateSidebarFooter();
-  drawTopbar();
   if (!meta) {
+    drawTopbar();
     showSubagents([]);
     showMetrics(null);
     inspector.updateCounts();
@@ -507,29 +529,37 @@ function applyActive(sessionChanged) {
   }
   document.title = `${meta.running ? "⟳ " : ""}${meta.title ?? "新会话"} · xSgent`;
   if (!sessionChanged && previous?.id === meta.id) {
+    drawTopbar();
     if (inspector.hasLauncher()) inspector.renderLaunchers();
     return;
   }
   if (location.hash.slice(1) !== meta.id) history.replaceState(null, "", `#${meta.id}`);
-  if (ready && previous?.id !== meta.id) {
-    const nextState = inspector.switchSession(meta.id, { defaultOpen: store("right-open") ?? !narrow.matches });
-    ui.rightOpen = narrow.matches ? false : Boolean(nextState.open);
-    ui.rightMax = false;
-    applyShellState();
+  const rootChanged = !previous || previous.root !== meta.root || previous.remote !== meta.remote;
+  let layoutChanged = false;
+  switchingSession = true;
+  try {
+    if (ready && previous?.id !== meta.id) {
+      const nextState = inspector.switchSession(meta.id, { defaultOpen: store("right-open") ?? !narrow.matches });
+      layoutChanged = Boolean(nextState.layoutChanged);
+      ui.rightOpen = narrow.matches ? false : Boolean(nextState.open);
+      ui.rightMax = false;
+      applyShellState();
+    }
+  } finally {
+    switchingSession = false;
   }
+  drawTopbar();
   showSubagents(subagents.get(meta.id) ?? []);
   showMetrics(metricsMap.get(meta.id) ?? null);
   inspector.updateCounts();
   if (ui.rightOpen && metricsPanel.isConnected) refreshMetrics(true);
-  if (previous?.root !== meta.root || previous?.remote !== meta.remote) {
-    root = null;
-    if (filesPanel.isConnected) loadRoot();
-  }
-  refreshGit();
-  if (ui.rightOpen && inspector.hasLauncher()) inspector.refreshGitPreview(true);
-  if (auditView.el.isConnected) auditView.refresh();
-  inspector.syncTerminals();
-  refreshSessions();
+  if (rootChanged) root = null;
+  if (ui.rightOpen && filesPanel.isConnected && root !== meta.root) loadRoot();
+  if (ui.rightOpen && gitPanel.isConnected && (rootChanged || layoutChanged)) refreshGit();
+  if (ui.rightOpen && inspector.hasLauncher()) inspector.refreshGitPreview(false);
+  if (ui.rightOpen && auditView.el.isConnected) auditView.refresh();
+  if (ui.rightOpen) inspector.syncTerminals();
+  markActiveSessions();
 }
 
 async function runUi(chat, request) {
@@ -574,6 +604,7 @@ initPanels({
     addChat(id);
     if (narrow.matches) setLeftOpen(false);
   },
+  prefetchSession: (id) => prefetchSession(id),
   openSessions: () => new Set(chats().map((chat) => chat.session)),
   sessionsUpdated: () => inspector.updateCounts(),
   collapseLeft: () => {
@@ -644,12 +675,14 @@ api.addEventListener("open", async () => {
   const wanted = location.hash.slice(1);
   const list = chats();
   const first = list.find((chat) => chat.pane.id === layout.active) ?? list[0];
+  // 侧栏列表、定时任务与首个会话并发拉取，缩短首屏总耗时
+  refreshSessions();
+  refreshSchedules();
   for (const chat of list) {
     const useHash = chat === first && wanted && !list.some((other) => other.session === wanted);
     await chat.open(useHash ? wanted : chat.session, chat.session);
   }
   if (!list.length) drawTopbar();
-  refreshSchedules();
 });
 
 for (const type of ["dragover", "drop"]) addEventListener(type, (event) => { if (event.dataTransfer?.types.includes("Files")) event.preventDefault(); });

@@ -192,8 +192,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
         await asyncio.sleep(0.5)
         return HTMLResponse(_LOGIN_PAGE.format(error="令牌不正确"), status_code=401)
 
-    def view_for(request: Request) -> View:
-        view = hub.views.get(request.query_params.get("session", ""))
+    async def view_for(request: Request) -> View:
+        view = await hub.get_view(request.query_params.get("session", ""))
         if view is None:
             raise HubError("会话还没打开，请刷新页面")
         return view
@@ -203,7 +203,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         if not auth.allowed(request):
             return PlainTextResponse("未登录", status_code=401)
         try:
-            view = view_for(request)
+            view = await view_for(request)
             plan = await asyncio.to_thread(
                 downloads.plan, view.root, request.query_params.get("path", "")
             )
@@ -234,7 +234,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         if not auth.allowed(request):
             return PlainTextResponse("未登录", status_code=401)
         try:
-            view = view_for(request)
+            view = await view_for(request)
             plan = await asyncio.to_thread(
                 downloads.plan, view.root, request.query_params.get("path", "")
             )
@@ -264,7 +264,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         if not auth.allowed(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
-            view = view_for(request)
+            view = await view_for(request)
             if workspace_for(view.root) is not None:
                 return JSONResponse(
                     {"error": "远程工作区暂不支持服务端 LibreOffice 转换，请下载后查看"},
@@ -319,7 +319,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         if not auth.allowed(request) or not _same_origin(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
-            view = view_for(request)
+            view = await view_for(request)
             name = request.query_params.get("name", "").strip() or "attachment"
             buf = bytearray()
             async for chunk in request.stream():
@@ -353,7 +353,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         if not auth.allowed(request) or not _same_origin(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
-            view = view_for(request)
+            view = await view_for(request)
             if workspace_for(view.root) is not None:
                 raise HubError("远程工作区暂不支持上传，请用 scp")
             folder = hub._path(view, dict(request.query_params))
@@ -423,7 +423,11 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 or request.query_params.get("session")
                 or ""
             ).strip()
-            sid = _resolve_audit_session_id(raw_sid) if raw_sid else view_for(request).session.id
+            sid = (
+                _resolve_audit_session_id(raw_sid)
+                if raw_sid
+                else (await view_for(request)).session.id
+            )
             from xsgent.app.audit import build_audit_view_model, prepare_export_audit
 
             profile = request.query_params.get("redact", "standard")
@@ -644,7 +648,11 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 or request.query_params.get("session")
                 or ""
             ).strip()
-            sid = _resolve_audit_session_id(raw_sid) if raw_sid else view_for(request).session.id
+            sid = (
+                _resolve_audit_session_id(raw_sid)
+                if raw_sid
+                else (await view_for(request)).session.id
+            )
             from xsgent.app.audit import default_audit_filename, export_session_audit
 
             fmt = request.query_params.get("format", "html")
@@ -739,7 +747,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         reader = None
         sender: asyncio.Task[None] | None = None
         try:
-            view = hub.views.get(socket.query_params.get("session", ""))
+            view = await hub.get_view(socket.query_params.get("session", ""))
             target = socket.query_params.get("target", "")
             if view is None and not target:
                 raise HubError("会话还没打开，请刷新页面")

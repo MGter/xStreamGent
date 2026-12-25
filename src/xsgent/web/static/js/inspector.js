@@ -66,7 +66,8 @@ export class Inspector {
     this.launchers = new Set(); // 当前打开的 launcher 实例
     this.gitChanges = [];
     this.gitBranch = "";
-    this.gitLoadedFor = "";
+    this.gitCache = new Map(); // rootKey -> { branch, changes, at }
+    this.gitTimer = 0;
     this.build();
   }
 
@@ -148,7 +149,7 @@ export class Inspector {
     this.#persistCurrent();
   }
 
-  /** 切换到指定会话的右侧面板状态与布局；未保存过的新会话使用默认单 launcher + defaultOpen。 */
+  /** 切换到指定会话的右侧面板状态与布局；布局相同时复用现有面板 DOM，避免无谓销毁重建。 */
   switchSession(sessionId, { defaultOpen = true } = {}) {
     if (this.sessionId && this.sessionId !== sessionId && this.sessionStates.has(this.sessionId)) {
       // 保留离开前会话的最新布局快照（若已建档）
@@ -167,9 +168,12 @@ export class Inspector {
       ? { open: Boolean(saved.open), layout: saved.layout }
       : { open: Boolean(defaultOpen), layout: defaultRightLayout() };
     this.isOpen = entry.open;
-    this.layout.loadState(entry.layout, defaultRightLayout());
-    if (this.launchers.size) this.refreshGitPreview();
-    return { open: entry.open };
+    const currentSig = JSON.stringify(this.layout.exportState());
+    const targetSig = JSON.stringify(entry.layout);
+    if (currentSig !== targetSig) {
+      this.layout.loadState(entry.layout, defaultRightLayout());
+    }
+    return { open: entry.open, layoutChanged: currentSig !== targetSig };
   }
 
   build() {
@@ -431,7 +435,6 @@ export class Inspector {
   /** 启动时恢复右侧默认面板布局（随后由 switchSession 加载对应会话布局）。 */
   restore() {
     this.layout.loadState(defaultRightLayout(), defaultRightLayout());
-    this.refreshGitPreview();
   }
 
   /** 把右侧已打开的功能面板切回功能选择面板（保留在分割树或标签组里的位置）。 */
@@ -522,29 +525,52 @@ export class Inspector {
   }
 
   async refreshGitPreview(force = false) {
-    const session = state.meta?.id ?? "";
+    const meta = state.meta;
+    const session = meta?.id ?? "";
     if (!session) {
       this.gitChanges = [];
       this.gitBranch = "";
-      this.gitLoadedFor = "";
       this.renderLaunchers();
       return;
     }
-    if (!force && this.gitLoadedFor === session && !this.launchers.size) return;
-    try {
-      const { branch, changes } = await callHere("git.status", { staged: false });
-      if (session !== state.meta?.id) return;
-      this.gitBranch = branch ?? "";
-      this.gitChanges = changes ?? [];
-      this.gitLoadedFor = session;
+    if (!this.isOpen || !this.launchers.size) return;
+    const rootKey = `${meta.remote ?? ""}\0${meta.root ?? ""}`;
+    const cached = this.gitCache.get(rootKey);
+    if (!force && cached && performance.now() - cached.at < 15_000) {
+      this.gitBranch = cached.branch;
+      this.gitChanges = cached.changes;
       this.renderLaunchers();
-    } catch {
-      if (session !== state.meta?.id) return;
-      this.gitChanges = [];
-      this.gitBranch = "";
-      this.gitLoadedFor = session;
+      return;
+    }
+    if (cached) {
+      // 先立即展示上次缓存值，避免切项目时总览闪烁
+      this.gitBranch = cached.branch;
+      this.gitChanges = cached.changes;
       this.renderLaunchers();
     }
+    clearTimeout(this.gitTimer);
+    this.gitTimer = setTimeout(async () => {
+      this.gitTimer = 0;
+      if (session !== state.meta?.id || !this.isOpen || !this.launchers.size) return;
+      try {
+        const { branch, changes } = await callHere("git.status", { staged: false });
+        if (session !== state.meta?.id) return;
+        const entry = { branch: branch ?? "", changes: changes ?? [], at: performance.now() };
+        this.gitCache.set(rootKey, entry);
+        if (this.gitCache.size > 32) {
+          const oldest = this.gitCache.keys().next().value;
+          if (oldest !== undefined) this.gitCache.delete(oldest);
+        }
+        this.gitBranch = entry.branch;
+        this.gitChanges = entry.changes;
+        this.renderLaunchers();
+      } catch {
+        if (session !== state.meta?.id) return;
+        this.gitChanges = [];
+        this.gitBranch = "";
+        this.renderLaunchers();
+      }
+    }, force ? 60 : 100);
   }
 }
 

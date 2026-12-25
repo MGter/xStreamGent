@@ -2,7 +2,7 @@
 // 每个对话面板是一个 ChatPane 实例，各看一个会话；几个面板看同一个会话时，事件同时更新它们，
 // 从任一面板输入都进同一个会话的队列（像 tmux 的多个窗格挂在同一会话上）。
 import { api, state } from "./api.js";
-import { renderAvatarButton } from "./avatars.js";
+import { getAvatarVersion, renderAvatarButton, syncAvatarsIn } from "./avatars.js";
 import { confirmBox } from "./dialogs.js";
 import { downloadPath, downloadTitle } from "./download.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, markdown, openMenu, saveFile, store, toast } from "./util.js";
@@ -10,6 +10,73 @@ import { isPreviewablePath } from "./viewer.js";
 
 // 空会话里的起手建议：点一下填进输入框，不直接发送
 const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
+const TAIL_SYNC_COUNT = 30; // 冷打开长会话时首帧同步渲染末尾条目数（首屏即见，零长任务）
+const PREFIX_CHUNK_SIZE = 25; // 更早历史条目分片回填粒度
+const SESSION_CACHE_MAX = 20; // 每个 ChatPane 本地缓存的已渲染会话 DOM 上限
+const PREFETCH_CACHE_MAX = 24; // 侧栏悬停预取快照缓存上限
+const PREFETCH_FRESH_MS = 20_000;
+const WORKSPACE_REFS_MAX = 32;
+
+const prefetchCache = new Map(); // sessionId -> { snapshot, at }
+const prefetchInflight = new Map(); // sessionId -> Promise
+const workspaceRefsCache = new Map(); // rootKey -> Map<candidate, info|null>
+
+function touchMapLimit(map, key, value, max) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+function refsMapForRoot(rootKey) {
+  if (!rootKey) return new Map();
+  let map = workspaceRefsCache.get(rootKey);
+  if (!map) {
+    map = new Map();
+    touchMapLimit(workspaceRefsCache, rootKey, map, WORKSPACE_REFS_MAX);
+  } else {
+    workspaceRefsCache.delete(rootKey);
+    workspaceRefsCache.set(rootKey, map);
+  }
+  return map;
+}
+
+/** 悬停预取会话快照：预热服务端 View 并缓存到前端，点击时可直接 0ms 瞬切。 */
+export function prefetchSession(id) {
+  if (!id) return;
+  const cached = prefetchCache.get(id);
+  const now = performance.now();
+  if (cached && now - cached.at < PREFETCH_FRESH_MS) return;
+  if (prefetchInflight.has(id)) return;
+  const args = cached?.snapshot?.version
+    ? { session: id, knownVersion: cached.snapshot.version }
+    : { session: id };
+  const req = api.call("session.prefetch", args)
+    .then((res) => {
+      if (!res) return;
+      if (res.unchanged && cached) {
+        touchMapLimit(prefetchCache, id, {
+          snapshot: { ...cached.snapshot, ...res, items: cached.snapshot.items },
+          at: performance.now(),
+        }, PREFETCH_CACHE_MAX);
+      } else if (Array.isArray(res.items)) {
+        touchMapLimit(prefetchCache, id, { snapshot: res, at: performance.now() }, PREFETCH_CACHE_MAX);
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (prefetchInflight.get(id) === req) prefetchInflight.delete(id);
+    });
+  prefetchInflight.set(id, req);
+}
+
+/** 使指定会话的预取缓存失效（如收到远端更新或被删除）。 */
+export function invalidatePrefetch(id) {
+  if (id) prefetchCache.delete(id);
+}
+
 const MAX_ATTACHMENTS = 10;
 const MAX_RAW_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_RAW_FILE_BYTES = 50 * 1024 * 1024;
@@ -374,6 +441,7 @@ export class ChatPane {
     this.pane = pane;
     this.hooks = hooks;
     this.session = pane.opts.session ?? "";
+    this.version = 0;
     this.meta = null;
     this.nodes = new Map(); // 条目 id → {item, node}
     this.dirty = new Set();
@@ -389,24 +457,195 @@ export class ChatPane {
     this.history = [];
     this.historyIndex = null;
     this.draft = "";
+    this.draftTimer = 0;
     this.flushTimer = 0;
     this.stagedKey = "";
+    this.metricsKey = "";
+    this.sendKey = "";
     this.attachments = []; // 待发送的图片附件
     this.attachSeq = 0;
+    this.sessionCache = new Map(); // sessionId -> 已挂载的离线隐藏面板与状态（LRU，零节点搬迁瞬切）
+    this.pendingPrefix = []; // 尚未回填的更早历史条目（按时间升序）
+    this.prefixIdle = 0;
+    this.openSeq = 0;
+    this.timer = 0;
     this.build();
-    this.timer = setInterval(() => this.status?.active && this.drawStatus(), 100);
+  }
+
+  #syncStatusTimer() {
+    const active = Boolean(this.status?.active);
+    if (active && !this.timer) {
+      this.timer = setInterval(() => {
+        if (!this.status?.active) {
+          this.#syncStatusTimer();
+          return;
+        }
+        this.drawStatus();
+      }, 100);
+    } else if (!active && this.timer) {
+      clearInterval(this.timer);
+      this.timer = 0;
+    }
+  }
+
+  #cancelPrefixRender() {
+    if (this.prefixIdle) {
+      if (typeof cancelIdleCallback === "function") cancelIdleCallback(this.prefixIdle);
+      else clearTimeout(this.prefixIdle);
+      this.prefixIdle = 0;
+    }
+  }
+
+  #flushDraft() {
+    if (this.draftTimer) {
+      clearTimeout(this.draftTimer);
+      this.draftTimer = 0;
+    }
+    if (this.session) store("draft:" + this.session, this.prompt.value);
+  }
+
+  #flushPendingDeltas() {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = 0;
+    }
+    if (!this.dirty.size) return;
+    for (const key of this.dirty) {
+      const entry = this.nodes.get(key);
+      if (!entry) continue;
+      $(".body", entry.node).innerHTML = markdown(entry.item.text);
+      this.decorate(entry.node);
+    }
+    this.dirty.clear();
+  }
+
+  #rootKey(meta = this.meta) {
+    if (!meta?.root) return "";
+    return `${meta.remote ?? ""}\0${meta.root}`;
+  }
+
+  #createTranscriptEl() {
+    const el = h("div.transcript", { tabIndex: -1 });
+    el.classList.toggle("hide-thinking", this.hideThinking);
+    el.addEventListener("scroll", () => {
+      if (el !== this.transcript) return;
+      if (this.pendingPrefix.length && el.scrollTop < 600) {
+        this.#renderPrefixChunk(PREFIX_CHUNK_SIZE * 2);
+      }
+      if (this.atBottom()) this.drawJump(0); else this.drawJump();
+    }, { passive: true });
+    return el;
+  }
+
+  /** 将当前正在显示的会话面板以 content-visibility:hidden 原地保活，切回时零重建瞬切。 */
+  #stashCurrentSession() {
+    if (!this.session || !this.meta || !this.transcript) return;
+    this.#flushDraft();
+    this.#flushPendingDeltas();
+    this.#cancelPrefixRender();
+    if (this.refTimer) {
+      clearTimeout(this.refTimer);
+      this.refTimer = 0;
+    }
+    const atBottom = this.atBottom();
+    const scrollTop = this.transcript.scrollTop;
+    const oldEl = this.transcript;
+    oldEl.classList.remove("transcript");
+    oldEl.classList.add("transcript-cached");
+    oldEl.setAttribute("aria-hidden", "true");
+    oldEl.tabIndex = -1;
+    if (this.sessionCache.has(this.session)) {
+      const prev = this.sessionCache.get(this.session);
+      if (prev.el && prev.el !== oldEl) prev.el.remove();
+      this.sessionCache.delete(this.session);
+    }
+    this.sessionCache.set(this.session, {
+      el: oldEl,
+      version: this.version,
+      meta: this.meta,
+      status: this.status,
+      nodes: this.nodes,
+      folded: this.folded,
+      history: this.history,
+      scrollTop,
+      atBottom,
+      unseen: this.unseen,
+      pendingPrefix: this.pendingPrefix,
+      avatarVersion: getAvatarVersion(),
+      blank: this.el.classList.contains("blank"),
+    });
+    if (this.sessionCache.size > SESSION_CACHE_MAX) {
+      const oldestKey = this.sessionCache.keys().next().value;
+      const oldest = this.sessionCache.get(oldestKey);
+      this.sessionCache.delete(oldestKey);
+      oldest?.el?.remove();
+    }
+    this.transcript = null;
+  }
+
+  #activateFreshTranscript() {
+    if (this.transcript) {
+      this.transcript.replaceChildren();
+      return;
+    }
+    const el = this.#createTranscriptEl();
+    this.transcriptWrap.insertBefore(el, this.jump);
+    this.transcript = el;
+  }
+
+  /** 从原地保活的隐藏面板瞬时切回目标会话：仅切 2 个 CSS 类，零 DOM 搬迁与布局重算。 */
+  #restoreCachedSession(id, cached) {
+    this.sessionCache.delete(id);
+    this.#cancelPrefixRender();
+    if (this.refTimer) {
+      clearTimeout(this.refTimer);
+      this.refTimer = 0;
+    }
+    this.dirty.clear();
+    this.refQueue.clear();
+    if (this.transcript && this.transcript !== cached.el) {
+      this.transcript.remove();
+    }
+    this.transcript = cached.el;
+    this.transcript.classList.remove("transcript-cached");
+    this.transcript.classList.add("transcript");
+    this.transcript.removeAttribute("aria-hidden");
+    this.transcript.classList.toggle("hide-thinking", this.hideThinking);
+    this.session = id;
+    this.version = cached.version;
+    this.meta = cached.meta;
+    this.nodes = cached.nodes;
+    this.folded = cached.folded;
+    this.history = cached.history;
+    this.refs = refsMapForRoot(this.#rootKey(cached.meta));
+    this.pendingPrefix = cached.pendingPrefix ?? [];
+    if (cached.avatarVersion !== getAvatarVersion()) {
+      syncAvatarsIn(this.transcript);
+    }
+    this.el.classList.toggle("blank", cached.blank);
+    if (cached.blank) this.refreshWelcome();
+    if (cached.atBottom) {
+      this.toBottom();
+    } else {
+      this.transcript.scrollTop = cached.scrollTop;
+      this.drawJump(cached.unseen ?? 0);
+    }
+    this.showStatus(cached.status);
+    this.refreshChat();
+    this.resetInput(false);
+    if (this.pendingPrefix.length) this.#schedulePrefixRender();
   }
 
   build() {
     this.head = h("div.welcome");
-    this.transcript = h("div.transcript", { tabIndex: -1 });
     this.hideThinking = Boolean(store("hideThinking"));
-    this.transcript.classList.toggle("hide-thinking", this.hideThinking);
+    this.transcript = this.#createTranscriptEl();
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
-    this.transcript.addEventListener("scroll", () => { if (this.atBottom()) this.drawJump(0); else this.drawJump(); });
-    // 下载与预览按钮随流式重排反复重建：统一在消息流上接点击
-    this.transcript.addEventListener("click", (event) => {
+    this.transcriptWrap = h("div.transcript-wrap", {}, this.transcript, this.jump);
+    // 下载与预览按钮随流式重排与面板切换复用：统一在 transcriptWrap 上代理点击
+    this.transcriptWrap.addEventListener("click", (event) => {
+      if (!this.transcript || !this.transcript.contains(event.target)) return;
       const preview = event.target.closest?.("[data-preview]");
       if (preview) {
         event.preventDefault();
@@ -464,8 +703,7 @@ export class ChatPane {
       this.model, this.effort, this.permission,
       h("span.spacer"), this.ctxMeter, this.metrics, this.stage, this.inject, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerBox);
-    const body = h("div.transcript-wrap", {}, this.transcript, this.jump);
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, body, this.suggestions, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, form);
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.suggestions, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, form);
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
     this.prompt.addEventListener("paste", (event) => this.onPaste(event));
@@ -517,6 +755,12 @@ export class ChatPane {
   destroy() {
     clearInterval(this.timer);
     clearTimeout(this.flushTimer);
+    clearTimeout(this.draftTimer);
+    clearTimeout(this.refTimer);
+    this.#cancelPrefixRender();
+    this.#flushDraft();
+    for (const cached of this.sessionCache.values()) cached.el?.remove();
+    this.sessionCache.clear();
     if (this.session && !this.hooks.shared(this)) api.call("session.close", { session: this.session }).catch(() => {});
     this.hooks.closed(this);
   }
@@ -533,35 +777,122 @@ export class ChatPane {
 
   // ---- 会话 ----------------------------------------------------------------------
 
-  /** 打开会话；失败时依次退回 fallback（面板原来记着的会话）与本目录默认会话。 */
+  /** 打开会话；命中本地 DOM 缓存或悬停预取时 0ms 瞬切并后台校验版本号，未命中则常规加载。 */
   async open(id, fallback = "") {
-    try {
-      this.showSnapshot(await api.call("session.open", { session: id, ...this.leaving() }));
-    } catch (error) {
-      if (error.extra?.remote) { // 远端会话：先连上它所在的机器
-        const snapshot = await this.hooks.remote(this, error.extra);
-        if (snapshot) this.showSnapshot(snapshot);
-        else if (!this.meta) this.open("");
-        return;
+    const seq = ++this.openSeq;
+    const previous = this.session;
+    const leaveArgs = id && id !== previous ? this.leaving() : {};
+
+    // 快路径 1：本面板已渲染过的会话 DOM 缓存（切回旧会话 1–3ms 瞬切）
+    if (id && id !== previous && this.sessionCache.has(id)) {
+      const cached = this.sessionCache.get(id);
+      this.#stashCurrentSession();
+      this.#restoreCachedSession(id, cached);
+      this.hooks.changed(this, {
+        snapshot: { meta: cached.meta, status: cached.status, approvals: null, subagents: null, metrics: null },
+        previous,
+        optimistic: true,
+      });
+      try {
+        const reply = await api.call("session.open", {
+          session: id,
+          knownVersion: cached.version,
+          ...leaveArgs,
+        });
+        if (seq !== this.openSeq) return;
+        if (reply.unchanged) {
+          this.applyUnchangedOpen(reply);
+        } else {
+          this.showSnapshot(reply, { previous: id, skipStash: true });
+        }
+      } catch (error) {
+        if (seq !== this.openSeq) return;
+        this.sessionCache.delete(id);
+        prefetchCache.delete(id);
+        await this.#handleOpenError(error, id, fallback);
       }
-      toast(error.message, "error");
-      if (id && !this.meta) this.open(fallback && fallback !== id ? fallback : ""); // 记住的会话已不存在
+      return;
+    }
+
+    // 快路径 2：悬停预取命中（无需等网络 RTT，首帧即绘出末尾窗口，同时后台订阅并校验版本）
+    const prefetched = id && id !== previous ? prefetchCache.get(id) : null;
+    if (prefetched && Array.isArray(prefetched.snapshot?.items)) {
+      this.#stashCurrentSession();
+      this.showSnapshot(prefetched.snapshot, { previous, skipStash: true });
+      try {
+        const reply = await api.call("session.open", {
+          session: id,
+          knownVersion: prefetched.snapshot.version,
+          ...leaveArgs,
+        });
+        if (seq !== this.openSeq) return;
+        if (reply.unchanged) {
+          this.applyUnchangedOpen(reply);
+        } else {
+          this.showSnapshot(reply, { previous: id, skipStash: true });
+        }
+      } catch (error) {
+        if (seq !== this.openSeq) return;
+        prefetchCache.delete(id);
+        await this.#handleOpenError(error, id, fallback);
+      }
+      return;
+    }
+
+    // 常规路径：直接向服务端请求完整快照
+    try {
+      const snapshot = await api.call("session.open", { session: id, ...this.leaving() });
+      if (seq !== this.openSeq) return;
+      this.showSnapshot(snapshot);
+    } catch (error) {
+      if (seq !== this.openSeq) return;
+      await this.#handleOpenError(error, id, fallback);
     }
   }
 
-  async newSession(cwd = "") {
-    const snapshot = await attempt(api.call("session.new", { cwd, session: this.session, ...this.leaving() }));
-    if (snapshot) this.showSnapshot(snapshot);
+  async #handleOpenError(error, id, fallback) {
+    if (error.extra?.remote) { // 远端会话：先连上它所在的机器
+      const snapshot = await this.hooks.remote(this, error.extra);
+      if (snapshot) this.showSnapshot(snapshot);
+      else if (!this.meta) this.open("");
+      return;
+    }
+    toast(error.message, "error");
+    if (id && !this.meta) this.open(fallback && fallback !== id ? fallback : ""); // 记住的会话已不存在
   }
 
-  showSnapshot(snapshot) {
-    const previous = this.session;
+  async newSession(cwd = "") {
+    const seq = ++this.openSeq;
+    const snapshot = await attempt(api.call("session.new", { cwd, session: this.session, ...this.leaving() }));
+    if (snapshot && seq === this.openSeq) this.showSnapshot(snapshot, { listDirty: true });
+  }
+
+  /** 服务端确认已缓存版本未变：仅同步元信息、活动状态与审批，不碰消息流 DOM。 */
+  applyUnchangedOpen(reply) {
+    this.version = reply.version ?? this.version;
+    this.meta = reply.meta;
+    this.showStatus(reply.status);
+    this.refreshChat();
+    this.hooks.changed(this, { snapshot: reply, previous: this.session, unchanged: true });
+  }
+
+  showSnapshot(snapshot, { previous = this.session, skipStash = false, listDirty = false } = {}) {
+    if (!skipStash && this.session && this.session !== snapshot.meta.id && this.meta) {
+      this.#stashCurrentSession();
+    }
+    const stale = this.sessionCache.get(snapshot.meta.id);
+    if (stale) {
+      stale.el?.remove();
+      this.sessionCache.delete(snapshot.meta.id);
+    }
+    this.#activateFreshTranscript();
     this.session = snapshot.meta.id;
+    this.version = snapshot.version ?? 0;
     this.meta = snapshot.meta;
     this.showTranscript(snapshot.items);
     this.showStatus(snapshot.status);
     this.refreshChat();
-    this.hooks.changed(this, { snapshot, previous });
+    this.hooks.changed(this, { snapshot, previous, listDirty });
   }
 
   applyMeta(meta) {
@@ -576,13 +907,23 @@ export class ChatPane {
 
   /** 服务端推来的本会话事件。 */
   handle(event) {
+    if (event.type === "item" || event.type === "delta" || event.type === "switch") {
+      this.version += 1;
+      if (this.session) prefetchCache.delete(this.session);
+    }
     const actions = {
       item: ({ item }) => this.upsertItem(item),
       delta: ({ id, text }) => this.appendDelta(id, text),
       status: ({ status }) => this.showStatus(status),
       meta: ({ meta }) => this.applyMeta(meta),
-      switch: ({ snapshot }) => this.showSnapshot(snapshot),
-      closed: ({ text }) => { toast(text, "warning"); this.session = ""; this.meta = null; this.open(""); },
+      switch: ({ snapshot }) => this.showSnapshot(snapshot, { skipStash: true }),
+      closed: ({ text }) => {
+        toast(text, "warning");
+        this.sessionCache.delete(this.session);
+        this.session = "";
+        this.meta = null;
+        this.open("");
+      },
     };
     actions[event.type]?.(event);
   }
@@ -613,24 +954,97 @@ export class ChatPane {
     this.drawJump(0);
   }
 
+  #buildBatchFragment(items) {
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+      const node = itemNode(item, { chat: this, folded: this.folded });
+      this.nodes.set(item.id, { item, node });
+      this.#collectRefs(node);
+      frag.append(node);
+    }
+    return frag;
+  }
+
+  #schedulePrefixRender() {
+    if (this.prefixIdle || !this.pendingPrefix.length) return;
+    const run = () => {
+      this.prefixIdle = 0;
+      if (!this.transcript || !this.pendingPrefix.length) return;
+      this.#renderPrefixChunk(PREFIX_CHUNK_SIZE);
+      if (this.pendingPrefix.length) this.#schedulePrefixRender();
+    };
+    if (typeof requestIdleCallback === "function") {
+      this.prefixIdle = requestIdleCallback(run, { timeout: 1200 });
+    } else {
+      this.prefixIdle = setTimeout(run, 60);
+    }
+  }
+
+  #renderPrefixChunk(count) {
+    if (!this.pendingPrefix.length || !this.transcript) return;
+    const take = Math.min(count, this.pendingPrefix.length);
+    const slice = this.pendingPrefix.splice(this.pendingPrefix.length - take, take);
+    const stick = this.atBottom();
+    const prevHeight = stick ? 0 : this.transcript.scrollHeight;
+    const prevTop = stick ? 0 : this.transcript.scrollTop;
+    const frag = this.#buildBatchFragment(slice);
+    this.transcript.prepend(frag);
+    if (stick) {
+      this.transcript.scrollTop = this.transcript.scrollHeight;
+    } else {
+      const delta = this.transcript.scrollHeight - prevHeight;
+      if (delta > 0) this.transcript.scrollTop = prevTop + delta;
+    }
+    this.#scheduleLocateRefs();
+  }
+
+  flushPrefix() {
+    this.#cancelPrefixRender();
+    if (this.pendingPrefix.length) {
+      this.#renderPrefixChunk(this.pendingPrefix.length);
+    }
+  }
+
   showTranscript(items) {
-    this.nodes.clear();
+    this.#cancelPrefixRender();
+    if (this.refTimer) {
+      clearTimeout(this.refTimer);
+      this.refTimer = 0;
+    }
+    this.nodes = new Map();
+    this.folded = new Set();
     this.dirty.clear();
-    this.refs.clear();
+    this.refs = refsMapForRoot(this.#rootKey());
     this.refQueue.clear();
-    this.transcript.replaceChildren();
-    for (const item of items) this.upsertItem(item);
-    this.refreshWelcome();
+    this.pendingPrefix = [];
+    this.history = items.filter((item) => item.kind === "user").map((item) => item.text);
+
+    // 批量用 DocumentFragment 一次性挂载（1 次布局替代原先 140+ 次强制同步布局）；
+    // 长会话先渲染末尾窗口保证首帧 < 5ms，其余历史在空闲帧无感向上补齐。
+    let tail = items;
+    if (items.length > TAIL_SYNC_COUNT + 6) {
+      this.pendingPrefix = items.slice(0, items.length - TAIL_SYNC_COUNT);
+      tail = items.slice(items.length - TAIL_SYNC_COUNT);
+    }
+    const frag = this.#buildBatchFragment(tail);
+    this.transcript.replaceChildren(frag);
+    this.refreshWelcome(items);
     this.toBottom();
-    this.resetInput();
+    this.resetInput(false);
+    this.#scheduleLocateRefs();
+    if (this.pendingPrefix.length) this.#schedulePrefixRender();
   }
 
   /** 还没有对话时显示引导页；一旦有了消息就让位给消息流。 */
-  refreshWelcome() {
+  refreshWelcome(items = null) {
     const { meta } = this;
-    const blank = ![...this.nodes.values()].some(({ item }) => item.kind === "user" || item.kind === "assistant");
+    const hasChat = items
+      ? items.some((item) => item.kind === "user" || item.kind === "assistant")
+      : (this.pendingPrefix.some((item) => item.kind === "user" || item.kind === "assistant")
+        || [...this.nodes.values()].some(({ item }) => item.kind === "user" || item.kind === "assistant"));
+    const blank = !hasChat;
     this.el.classList.toggle("blank", blank);
-    if (!blank) return;
+    if (!blank || !meta) return;
     this.head.replaceChildren(
       h("h2", {}, "要做点什么？"),
       h("p.dim", { title: meta.root }, `${meta.remote ? `${meta.remote}:` : ""}${meta.place}`),
@@ -673,8 +1087,7 @@ export class ChatPane {
 
   // ---- 提到的文件 ----------------------------------------------------------------
 
-  /** 给消息里提到的工作区文件配下载按钮：行内代码、相对链接，以及读写文件的工具行。 */
-  decorate(node) {
+  #collectRefs(node) {
     for (const el of node.querySelectorAll(".body.markdown code, .body.markdown a[href], [data-ref-candidate]")) {
       if (el.dataset.ref || el.closest("pre")) continue;
       const candidate = refCandidate(el);
@@ -683,32 +1096,45 @@ export class ChatPane {
       if (info) markRef(el, info);
       else if (info === undefined) this.refQueue.add(candidate);
     }
+  }
+
+  #scheduleLocateRefs() {
     if (this.refQueue.size) this.refTimer ||= setTimeout(() => this.locateRefs(), 120);
+  }
+
+  /** 给消息里提到的工作区文件配下载按钮：行内代码、相对链接，以及读写文件的工具行。 */
+  decorate(node) {
+    this.#collectRefs(node);
+    this.#scheduleLocateRefs();
   }
 
   /** 成批问服务端：这些写法里哪些是工作区里真实存在的文件或目录。 */
   async locateRefs() {
     this.refTimer = 0;
     const session = this.session;
+    const refsMap = this.refs;
     const paths = [...this.refQueue].slice(0, 200);
     for (const path of paths) this.refQueue.delete(path);
     if (!paths.length || !session) return;
     const found = await api.call("files.locate", { session, paths }).catch(() => null);
-    if (session !== this.session) return; // 等结果时换了会话
-    for (const path of paths) this.refs.set(path, found?.[path] ?? null);
-    for (const { node } of this.nodes.values()) this.decorate(node);
+    if (!found) return;
+    for (const path of paths) refsMap.set(path, found[path] ?? null);
+    if (session !== this.session) return; // 等结果时换了会话（已写入共享工作区缓存）
+    for (const { node } of this.nodes.values()) this.#collectRefs(node);
+    this.#scheduleLocateRefs();
   }
 
   /** 忘掉“不存在”的结论再查一遍：回合结束、工具写出新文件之后。 */
   recheckRefs() {
     for (const [path, info] of this.refs) if (!info) this.refs.delete(path);
-    for (const { node } of this.nodes.values()) this.decorate(node);
+    for (const { node } of this.nodes.values()) this.#collectRefs(node);
+    this.#scheduleLocateRefs();
   }
 
   async fork(item) {
     const snapshot = await attempt(this.call("session.fork", { item, ...this.leaving() }));
     if (!snapshot) return;
-    this.showSnapshot(snapshot);
+    this.showSnapshot(snapshot, { listDirty: true });
     if (snapshot.draft) this.setPrompt(snapshot.draft);
     toast("已分支为新会话，原会话不受影响");
   }
@@ -722,6 +1148,7 @@ export class ChatPane {
   showStatus(next) {
     this.status = next;
     this.statusAt = performance.now();
+    this.#syncStatusTimer();
     this.drawStatus();
   }
 
@@ -771,6 +1198,7 @@ export class ChatPane {
 
   /** 是否有收起的工具详情或长提示（供全局 Ctrl+O 判断展开还是收起）。 */
   hasCollapsed() {
+    if (this.pendingPrefix.some((item) => item.kind === "tool" && item.status !== "running")) return true;
     for (const { item, node } of this.nodes.values()) {
       if (item.kind === "tool" && item.status !== "running" && node._detailsOpen && !node._detailsOpen()) return true;
       if (item.kind === "system" && node.matches?.("details") && !node.open) return true;
@@ -780,6 +1208,7 @@ export class ChatPane {
 
   /** Ctrl+O：一次展开或收起本面板的全部工具详情与长提示。 */
   setExpanded(expand) {
+    this.flushPrefix();
     for (const { item, node } of this.nodes.values()) {
       if (item.kind === "tool" && item.status !== "running") node._setDetailsOpen?.(expand, true);
       if (item.kind === "system" && node.matches?.("details")) node.open = expand;
@@ -879,6 +1308,9 @@ export class ChatPane {
     const m = this.meta.metrics ?? {};
     const rate = liveRate > 0 ? liveRate : Number(m.tokPerSec || 0);
     const cacheRate = m.cacheRate;
+    const key = `${rate >= 100 ? Math.round(rate) : rate.toFixed(1)}|${cacheRate ?? ""}|${this.meta.usage ?? ""}`;
+    if (key === this.metricsKey) return;
+    this.metricsKey = key;
     const cacheCls = cacheRate === null || cacheRate === undefined ? "" : cacheRate >= 0.7 ? "good" : cacheRate >= 0.4 ? "warn" : "bad";
     const parts = [];
     if (rate > 0) parts.push(h("span.rate", {}, `${rate >= 100 ? Math.round(rate) : rate.toFixed(1)} tok/s`));
@@ -1219,6 +1651,11 @@ export class ChatPane {
   }
 
   resize() {
+    const val = this.prompt.value;
+    if (!val || (!val.includes("\n") && val.length < 40)) {
+      if (this.prompt.style.height !== "") this.prompt.style.height = "";
+      return;
+    }
     this.prompt.style.height = "auto";
     this.prompt.style.height = `${Math.min(this.prompt.scrollHeight, innerHeight * 0.4)}px`;
   }
@@ -1253,20 +1690,33 @@ export class ChatPane {
     this.setPrompt(this.prompt.value ? `${this.prompt.value.trimEnd()}\n${text}` : text);
   }
 
-  resetInput() {
-    this.history = [...this.nodes.values()].filter(({ item }) => item.kind === "user").map(({ item }) => item.text);
+  resetInput(rebuildHistory = true) {
+    if (rebuildHistory) {
+      this.history = [...this.nodes.values()].filter(({ item }) => item.kind === "user").map(({ item }) => item.text);
+    }
     this.historyIndex = null;
     this.attachments = [];
     this.drawAttachments();
     this.prompt.value = store("draft:" + this.session) ?? "";
-    this.onEdited();
+    this.resize();
+    this.drawSend();
+    this.cycled = null;
+    this.showMenu([]);
   }
 
   onEdited() {
     this.resize();
     this.drawSend();
     this.cycled = null;
-    if (this.session) store("draft:" + this.session, this.prompt.value);
+    if (this.session) {
+      clearTimeout(this.draftTimer);
+      const sid = this.session;
+      const val = this.prompt.value;
+      this.draftTimer = setTimeout(() => {
+        this.draftTimer = 0;
+        if (this.session === sid) store("draft:" + sid, val);
+      }, 250);
+    }
     this.refreshMenu();
   }
 
