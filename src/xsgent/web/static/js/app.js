@@ -332,11 +332,109 @@ function projectNameOf(meta) {
   return parts.pop() || "xSgent";
 }
 
+// 6 套精选皮肤（默认曜石深蓝）
+const SKINS = [
+  { id: "obsidian", name: "曜石深蓝", mode: "dark", desc: "冷灰曜石底 · 清透天蓝", swatches: ["#0c0f14", "#171c24", "#6ea8ff", "#e4b563"] },
+  { id: "forest", name: "深夜松林", mode: "dark", desc: "冷杉墨绿底 · 鼠尾草翡翠", swatches: ["#0d1412", "#16211d", "#62c598", "#d9b066"] },
+  { id: "charcoal", name: "暖炭赤陶", mode: "dark", desc: "暖炭咖啡底 · 赤陶暖橘", swatches: ["#151210", "#221d19", "#e29058", "#e5b869"] },
+  { id: "twilight", name: "暮岚靛青", mode: "dark", desc: "午夜靛底 · 冰湖青与暮岚", swatches: ["#111420", "#1c2135", "#58c7d8", "#a796f8"] },
+  { id: "oat", name: "燕麦纸感", mode: "light", desc: "燕麦米白纸 · 深海靛蓝", swatches: ["#f6f2ea", "#fcfaf5", "#2a5c8a", "#a1661d"] },
+  { id: "celadon", name: "青瓷雾岚", mode: "light", desc: "极淡青瓷底 · 松石青", swatches: ["#edf3f1", "#f7fbf9", "#166d60", "#916419"] },
+];
+const SKIN_BY_ID = new Map(SKINS.map((skin) => [skin.id, skin]));
+const DEFAULT_SKIN = "obsidian";
+
+function currentSkin() {
+  return SKIN_BY_ID.get(document.documentElement.dataset.skin) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
+}
+
+function setSkin(id, { redraw = true } = {}) {
+  const skin = SKIN_BY_ID.get(id) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
+  const rootEl = document.documentElement;
+  if (rootEl.dataset.skin === skin.id && rootEl.dataset.theme === skin.mode) return skin;
+  rootEl.dataset.skin = skin.id;
+  rootEl.dataset.theme = skin.mode;
+  store("skin", skin.id);
+  store("theme", skin.mode);
+  store(skin.mode === "dark" ? "skin-dark" : "skin-light", skin.id);
+  inspector?.setTerminalTheme();
+  if (redraw && state.hello) drawTopbar();
+  return skin;
+}
+
+function openSkinMenu(anchor) {
+  const activeId = currentSkin().id;
+  const renderOption = (skin) => {
+    const active = skin.id === activeId;
+    return h("button.skin-option" + (active ? ".is-active" : ""), {
+      type: "button",
+      role: "menuitemradio",
+      ariaChecked: String(active),
+      onclick: () => {
+        box.hidePopover();
+        setSkin(skin.id);
+      },
+    },
+    h("span.skin-swatches", { ariaHidden: "true" }, ...skin.swatches.map((hex) => h("span.skin-swatch", { style: `background:${hex}` }))),
+    h("span.skin-meta", {},
+      h("span.skin-title-row", {},
+        h("span.skin-name", {}, skin.name),
+        h("span.skin-badge", {}, skin.mode === "dark" ? "深色" : "浅色")),
+      h("small", {}, skin.desc)),
+    active ? icon("check") : null);
+  };
+  const darkSkins = SKINS.filter((s) => s.mode === "dark");
+  const lightSkins = SKINS.filter((s) => s.mode === "light");
+  const box = h("div.menu.skin-menu", { popover: "auto", role: "menu", ariaLabel: "切换皮肤" },
+    h("div.skin-menu-section", {}, "深色皮肤"),
+    ...darkSkins.map(renderOption),
+    h("hr"),
+    h("div.skin-menu-section", {}, "浅色皮肤"),
+    ...lightSkins.map(renderOption));
+  const entries = [...box.querySelectorAll("button")];
+  box.addEventListener("keydown", (event) => {
+    const at = entries.indexOf(document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: entries.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    entries[(next + entries.length) % entries.length].focus();
+  });
+  const collapse = (event) => { event.preventDefault(); event.stopImmediatePropagation(); box.hidePopover(); };
+  setTimeout(() => {
+    if (!box.matches(":popover-open")) return;
+    anchor.popoverTargetElement = box;
+    anchor.addEventListener("click", collapse, true);
+  });
+  box.addEventListener("beforetoggle", (event) => {
+    anchor.ariaExpanded = String(event.newState === "open");
+    if (event.newState === "open") return;
+    anchor.removeEventListener("click", collapse, true);
+    anchor.popoverTargetElement = null;
+  });
+  box.addEventListener("toggle", (event) => {
+    if (event.newState !== "closed") return;
+    if (box.contains(document.activeElement) || document.activeElement === document.body) {
+      const target = anchor.isConnected ? anchor : document.querySelector('#topbar [data-hint="theme"]');
+      target?.focus();
+    }
+    box.remove();
+  });
+  document.body.append(box);
+  box.showPopover();
+  const at = anchor.getBoundingClientRect();
+  const { offsetWidth: width, offsetHeight: height } = box;
+  const below = at.bottom + 4 + height <= innerHeight || at.top < height + 4;
+  box.style.left = `${Math.max(8, Math.min(at.right - width, innerWidth - width - 8))}px`;
+  box.style.top = `${Math.max(8, below ? Math.min(at.bottom + 4, innerHeight - height - 8) : at.top - height - 4)}px`;
+  const currentBtn = box.querySelector(".skin-option.is-active") ?? entries[0];
+  currentBtn?.focus();
+}
+
 function drawTopbar() {
   if (!state.hello) return;
   const meta = state.meta;
   const labelled = (id, text) => (state.keys[id] ? `${text}（${keyLabel(state.keys[id])}）` : text);
-  const dark = document.documentElement.dataset.theme === "dark";
+  const skin = currentSkin();
   const titleText = meta?.title ?? "新会话";
   const renameCurrent = async () => {
     if (!meta) return;
@@ -403,15 +501,20 @@ function drawTopbar() {
     h("div.top-cluster", {},
       moreChat,
       rightToggle,
-      iconButton(dark ? "sun" : "moon", dark ? "切换到浅色" : "切换到深色", toggleTheme, "top-hide-sm", "theme"),
+      iconButton("palette", labelled("theme", `切换皮肤（当前：${skin.name}）`), (event) => openSkinMenu(event.currentTarget), "", "theme"),
       iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings")));
 }
 
 function setTheme(theme) {
-  if (document.documentElement.dataset.theme === theme) return;
-  document.documentElement.dataset.theme = store("theme", theme);
-  inspector.setTerminalTheme();
-  drawTopbar();
+  if (SKIN_BY_ID.has(theme)) return setSkin(theme);
+  if (theme === "dark") {
+    const savedDark = store("skin-dark");
+    return setSkin(SKIN_BY_ID.has(savedDark) && SKIN_BY_ID.get(savedDark).mode === "dark" ? savedDark : "obsidian");
+  }
+  if (theme === "light") {
+    const savedLight = store("skin-light");
+    return setSkin(SKIN_BY_ID.has(savedLight) && SKIN_BY_ID.get(savedLight).mode === "light" ? savedLight : "oat");
+  }
 }
 
 function toggleTheme() {
@@ -709,5 +812,13 @@ addEventListener("hashchange", () => {
   if (id && id !== state.meta?.id) targetChat().open(id);
 });
 
-document.documentElement.dataset.theme = store("theme") ?? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+const initialSkin = (() => {
+  const savedSkin = store("skin");
+  if (SKIN_BY_ID.has(savedSkin)) return savedSkin;
+  if (store("theme") === "light") return "oat";
+  return DEFAULT_SKIN;
+})();
+const initSkinObj = SKIN_BY_ID.get(initialSkin);
+document.documentElement.dataset.skin = initSkinObj.id;
+document.documentElement.dataset.theme = initSkinObj.mode;
 api.connect();

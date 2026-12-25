@@ -327,6 +327,27 @@ export class TerminalPane {
   }
 
   setTheme() {
-    if (this.term) this.term.options.theme = THEMES[document.documentElement.dataset.theme];
+    if (!this.term) return;
+    const mode = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    const base = THEMES[mode];
+    const pick = (name, fallback) => cssColor(name) || fallback;
+    const bg = pick("--inset", base.background);
+    const fg = pick("--fg", base.foreground);
+    const primary = pick("--primary", base.cursor);
+    this.term.options.theme = {
+      ...base,
+      background: bg,
+      foreground: fg,
+      cursor: primary,
+      cursorAccent: bg,
+      selectionBackground: pick("--boost", base.selectionBackground),
+      red: pick("--red", base.red),
+      green: pick("--green", base.green),
+      yellow: pick("--yellow", base.yellow),
+      blue: pick("--blue", base.blue),
+      magenta: pick("--purple", base.magenta),
+      brightBlue: primary,
+      brightWhite: fg,
+    };
   }
 }
