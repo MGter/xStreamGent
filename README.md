@@ -578,7 +578,9 @@ no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access
   `~/.xsgent/identity.json`（优先级：环境变量 > identity.json > config.toml），新会话默认采用，
   并同步到当前会话；设了名字后欢迎卡片会显示「你好，<名字>」。同页还能编辑
   `~/.xsgent/SOUL.md`（助手人设与语气）和 `~/.xsgent/USER.md`（关于你的信息），两者每轮
-  重新读取并注入系统提示词（各最多 8000 字符），清空即删除。
+  重新读取并注入系统提示词（各最多 8000 字符），清空即删除。Web 对话界面点头像打开的
+  「身份与角色设定」弹窗里，两份人设正文下方提供通用设定示例（基础资料、回复偏好、回答风格、
+  做事原则等），点击即可插入对应段落，保留已有内容，再按自己的情况修改。
 - 名称写入会话日志（`identity/user` / `identity/agent` 事件），恢复会话沿用，
   `/clear` 继承当前名称。设计记录见
   [docs/decisions/0007-ux-rendering-and-names.md](docs/decisions/0007-ux-rendering-and-names.md)。

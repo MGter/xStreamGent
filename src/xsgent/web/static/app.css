@@ -1846,6 +1846,13 @@ dialog.avatar-dialog { width: min(520px, 94vw); }
 .identity-char-count.is-over { color: var(--yellow); }
 .identity-env-note { font-size: 11px; color: var(--yellow); }
 .identity-hint { font-size: 11.5px; }
+.persona-samples { display: flex; flex-direction: column; gap: 5px; }
+.persona-samples-label { font-size: 11.5px; color: var(--dim); }
+.persona-sample-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.persona-sample-chip { min-height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12px; background: var(--surface); border: 1px solid var(--line-soft); color: var(--dim); }
+.persona-sample-chip:hover:not(:disabled) { border-color: color-mix(in srgb, var(--primary) 55%, var(--line)); color: var(--fg); background: var(--boost); }
+.persona-sample-chip.is-added { border-color: color-mix(in srgb, var(--primary) 45%, var(--line)); color: var(--primary); }
+.persona-sample-chip:disabled { opacity: .55; cursor: default; }
 .avatar-settings-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
 .avatar-settings-card { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line-soft); }
 .avatar-settings-card .avatar-preview-box { width: 48px; height: 48px; border-radius: 10px; }

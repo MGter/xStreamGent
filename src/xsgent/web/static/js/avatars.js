@@ -29,6 +29,31 @@ const presetGroups = [
   { name: "女性", items: people("female") },
 ];
 
+// 角色设定通用示例段落：点击插入正文（保留已有内容），示例值可按需改成自己的信息。
+// agent: 助手角色设定 SOUL.md；user: 我的背景与偏好 USER.md。
+const personaSamples = {
+  user: [
+    { label: "基础资料", heading: "## 基础资料", text:
+      "## 基础资料\n- 称呼：小明\n- 职业：软件工程师\n- 所在城市：西安\n- 常用语言：简体中文" },
+    { label: "回复偏好", heading: "## 回复偏好", text:
+      "## 回复偏好\n- 先给结论，再给关键步骤\n- 表达简洁直接，少用客套话\n- 代码给完整可运行的片段" },
+    { label: "工作背景", heading: "## 工作背景", text:
+      "## 工作背景\n- 主要方向：后端开发 / 全栈\n- 技术栈：Python、TypeScript、Docker\n- 当前项目：xSgent" },
+    { label: "沟通习惯", heading: "## 沟通习惯", text:
+      "## 沟通习惯\n- 不确定的地方直接说明，不要猜\n- 有歧义时先给默认方案，再说明假设\n- 涉及删除、发布等操作前先向我确认" },
+  ],
+  agent: [
+    { label: "回答风格", heading: "## 回答风格", text:
+      "## 回答风格\n- 默认使用简体中文，语气自然、直接\n- 先给结论，再给必要细节\n- 少用客套话和感叹号" },
+    { label: "做事原则", heading: "## 做事原则", text:
+      "## 做事原则\n- 先读代码和上下文，再动手修改\n- 改动小而聚焦，不顺手重构无关部分\n- 不确定就查证；查不到就如实说明" },
+    { label: "回答结构", heading: "## 回答结构", text:
+      "## 回答结构\n- 复杂问题分点说明，步骤清晰\n- 给出可直接执行的命令或代码\n- 结尾简要说明验证结果与剩余风险" },
+    { label: "边界", heading: "## 边界", text:
+      "## 边界\n- 删除、发布、对外发送等不可逆操作前先确认\n- 不编造事实、文件内容或执行结果" },
+  ],
+};
+
 const firstChar = (displayName, role) => {
   if (role === "agent") return "✦";
   return (displayName || "我").trim().slice(0, 1).toUpperCase() || "我";
@@ -261,8 +286,10 @@ export function openAvatarDialog(initialRole = "user") {
       if (role === "user") draft.userProfile = personaArea.value;
       else draft.soul = personaArea.value;
       updateCharCount();
+      updatePersonaSampleChips();
     },
   });
+  const personaSamplesBar = h("div.persona-samples");
 
   const saveBtn = h("button.primary", { type: "button", disabled: true }, "保存设定");
   const cancelBtn = h("button", { type: "button" }, "取消");
@@ -290,12 +317,53 @@ export function openAvatarDialog(initialRole = "user") {
     charCount.classList.toggle("is-over", len > max);
   };
 
+  const updatePersonaSampleChips = () => {
+    const samples = personaSamples[role] || [];
+    const current = currentPersona();
+    personaSamplesBar.replaceChildren(
+      h("span.persona-samples-label", {}, "通用设定（点击插入示例段落，可按自己的情况修改）"),
+      h("div.persona-sample-chips", { role: "group", ariaLabel: "通用设定示例" },
+        ...samples.map((sample) => {
+          const added = current.includes(sample.heading);
+          return h("button.persona-sample-chip" + (added ? ".is-added" : ""), {
+            type: "button",
+            disabled: !loaded || busy,
+            title: added ? `「${sample.label}」已在正文中` : `插入「${sample.label}」示例段落`,
+            "aria-pressed": String(added),
+            onclick: () => insertPersonaSample(sample),
+          }, sample.label);
+        })));
+  };
+
+  const insertPersonaSample = (sample) => {
+    if (!loaded || busy) return;
+    const current = currentPersona();
+    if (current.includes(sample.heading)) {
+      toast(`「${sample.label}」已在正文中`);
+      return;
+    }
+    const merged = current.trim() ? `${current.replace(/\s+$/, "")}\n\n${sample.text}` : sample.text;
+    const max = draft.maxChars || 8000;
+    if (merged.length > max) {
+      toast(`插入后超过 ${max} 字符上限，请先精简正文`, "error");
+      return;
+    }
+    if (role === "user") draft.userProfile = merged;
+    else draft.soul = merged;
+    personaArea.value = merged;
+    updateCharCount();
+    updatePersonaSampleChips();
+    personaArea.focus();
+    personaArea.setSelectionRange(merged.length, merged.length);
+  };
+
   const setBusy = (next) => {
     busy = next;
     uploadBtn.disabled = next;
     resetBtn.disabled = next || !avatars[role];
     saveBtn.disabled = next || savingIdentity || !loaded;
     for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next;
+    for (const btn of personaSamplesBar.querySelectorAll("button")) btn.disabled = next || !loaded;
   };
 
   const saveAvatar = async (prepare, label = "头像") => {
@@ -405,11 +473,12 @@ export function openAvatarDialog(initialRole = "user") {
     personaArea.disabled = !loaded;
     personaArea.placeholder = loaded
       ? (role === "user"
-        ? "例如：常用语言、项目背景、回复风格偏好（留空则不注入）…"
-        : "例如：语气、回答方式、做事原则与边界（留空则使用默认）…")
+        ? "例如：常用语言、项目背景、回复风格偏好（留空则不注入）…也可以点下方通用设定快速填入"
+        : "例如：语气、回答方式、做事原则与边界（留空则使用默认）…也可以点下方通用设定快速填入")
       : "加载中…";
     saveBtn.disabled = !loaded || busy || savingIdentity;
     updateCharCount();
+    updatePersonaSampleChips();
 
     presetGrid.replaceChildren(...presetGroups.flatMap(({ name, items }) => [
       h("div.avatar-section-label", {}, name),
@@ -446,6 +515,7 @@ export function openAvatarDialog(initialRole = "user") {
         h("label", {},
           h("span.identity-label-row", {}, personaLabel, charCount),
           personaArea),
+        personaSamplesBar,
         h("span.dim.identity-hint", {}, "保存后下一轮对话生效")),
       fileInput,
     ],
