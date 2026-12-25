@@ -864,40 +864,64 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 .ov-badge.failed, .ov-badge.timeout { background: var(--red); }
 .ov-badge.approval { background: var(--yellow); }
 
-/* 右侧启动器：实时任务卡片与最近任务槽位 */
-.ov-task-list { display: flex; flex-direction: column; gap: 6px; }
-.ov-task-card {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  padding: 8px 10px;
-  min-height: 0;
+/* 右侧启动器：统一聚合容器 .ov-box（活跃任务 / 最近任务 / 改动） */
+.ov-box {
   background: var(--card-inner);
   border: 1px solid var(--line-soft);
   border-radius: 10px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.ov-box > * + * { border-top: 1px solid var(--line-soft); }
+.ov-box-row {
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: 0;
   text-align: left;
+  min-height: 0;
+  transition: background-color .12s ease;
+}
+.ov-box-row:hover { background: var(--boost); }
+.ov-box-row:active { transform: none; }
+.ov-box-row:focus-visible { outline-offset: -2px; }
+
+.ov-task-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 8px 10px;
   white-space: normal;
-  transition: background-color .12s ease, border-color .12s ease;
 }
-.ov-task-card:hover { background: var(--boost); border-color: var(--line); }
-.ov-task-card:active { transform: none; }
-.ov-task-card.state-running {
-  border-left: 2.5px solid var(--primary);
-  background: color-mix(in srgb, var(--primary) 6%, var(--card-inner));
+.ov-task-box.is-active .ov-task-row.state-running {
+  box-shadow: inset 2.5px 0 0 var(--primary);
+  background: color-mix(in srgb, var(--primary) 5%, transparent);
 }
-.ov-task-card.state-approval {
-  border-left: 2.5px solid var(--yellow);
-  background: color-mix(in srgb, var(--yellow) 8%, var(--card-inner));
+.ov-task-box.is-active .ov-task-row.state-running:hover {
+  background: color-mix(in srgb, var(--primary) 10%, var(--boost));
 }
-.ov-task-card.is-unread {
-  border-left: 2.5px solid var(--green);
-  background: color-mix(in srgb, var(--green) 6%, var(--card-inner));
+.ov-task-box.is-active .ov-task-row.state-approval {
+  box-shadow: inset 2.5px 0 0 var(--yellow);
+  background: color-mix(in srgb, var(--yellow) 7%, transparent);
 }
-.ov-task-card.is-unread.state-error {
-  border-left: 2.5px solid var(--red);
-  background: color-mix(in srgb, var(--red) 7%, var(--card-inner));
+.ov-task-box.is-active .ov-task-row.state-approval:hover {
+  background: color-mix(in srgb, var(--yellow) 12%, var(--boost));
+}
+.ov-task-box.is-active .ov-task-row.is-unread {
+  box-shadow: inset 2.5px 0 0 var(--green);
+  background: color-mix(in srgb, var(--green) 5%, transparent);
+}
+.ov-task-box.is-active .ov-task-row.is-unread:hover {
+  background: color-mix(in srgb, var(--green) 10%, var(--boost));
+}
+.ov-task-box.is-active .ov-task-row.is-unread.state-error {
+  box-shadow: inset 2.5px 0 0 var(--red);
+  background: color-mix(in srgb, var(--red) 6%, transparent);
+}
+.ov-task-box.is-active .ov-task-row.is-unread.state-error:hover {
+  background: color-mix(in srgb, var(--red) 11%, var(--boost));
 }
 .ov-task-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ov-task-mark.approval { color: var(--yellow); font-size: 11px; line-height: 1; flex: none; }
@@ -965,7 +989,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   font-weight: 600;
   white-space: nowrap;
 }
-.ov-task-card.state-error .ov-task-check { color: var(--red); }
+.ov-task-row.state-error .ov-task-check { color: var(--red); }
 .ov-task-slot-empty {
   width: 100%;
   justify-content: flex-start;
@@ -973,17 +997,87 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   min-height: 36px;
   padding: 6px 10px;
   background: transparent;
-  border: 1px dashed var(--line-soft);
-  border-radius: 10px;
+  border: none;
+  border-radius: 0;
   color: var(--dim);
   font-size: 12px;
+  opacity: .76;
 }
 .ov-task-slot-empty:hover {
-  background: var(--card-inner);
-  border-color: color-mix(in srgb, var(--primary) 42%, var(--line));
+  background: var(--boost);
   color: var(--fg);
+  opacity: 1;
 }
+.ov-task-slot-empty:active { transform: none; }
+.ov-task-slot-empty:focus-visible { outline-offset: -2px; }
 .ov-task-slot-empty .icon svg { width: 13px; height: 13px; }
+
+/* 改动聚合框 */
+.ov-change-chips { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.ov-change-chip {
+  font: 600 10px/15px var(--mono);
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--inset);
+  color: var(--green);
+  border: 1px solid var(--line-soft);
+  font-variant-numeric: tabular-nums;
+}
+.ov-change-chip[data-status="M"] { color: var(--yellow); }
+.ov-change-chip[data-status="D"] { color: var(--red); }
+.ov-change-chip[data-status="?"] { color: var(--blue); }
+.ov-changes-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: color-mix(in srgb, var(--inset) 45%, transparent);
+  font-size: 11px;
+  color: var(--dim);
+}
+.ov-change-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+  min-width: 0;
+}
+.ov-change-badge {
+  flex: none;
+  width: 12px;
+  text-align: center;
+  font: 700 11px/1.2 var(--mono);
+}
+.ov-change-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--fg);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-change-dir {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-changes-more {
+  justify-content: flex-start;
+  padding: 6px 10px;
+  font-size: 11.5px;
+  color: var(--primary);
+  font-weight: 500;
+}
+.ov-changes-more:hover {
+  background: color-mix(in srgb, var(--primary) 10%, var(--boost));
+}
 
 /* 布局树（中间区支持分屏多对话） */
 .empty-layout { margin: auto; text-align: center; }

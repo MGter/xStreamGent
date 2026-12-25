@@ -585,7 +585,7 @@ export class Inspector {
           props.onpointerenter = item.onhover;
           props.onfocus = item.onhover;
         }
-        return h("button.ov-task-card.state-" + pillCls + (item.isUnread ? ".is-unread" : ""), props,
+        return h("button.ov-box-row.ov-task-row.state-" + pillCls + (item.isUnread ? ".is-unread" : ""), props,
           h("div.ov-task-head", {},
             taskStatusGlyph(item.state),
             h("span.ov-task-title", {}, item.title),
@@ -602,7 +602,7 @@ export class Inspector {
         const headingText = hasRunning && hasUnread ? "正在运行 · 待查看" : hasRunning ? "正在运行" : "待查看";
         sections.push(h("div.ov-group.ov-tasks-active", {},
           h("div.ov-heading", {}, h("span", {}, headingText), h("span.ov-count", {}, String(filteredActive.length))),
-          h("div.ov-task-list", {}, ...filteredActive.slice(0, 6).map((item) => buildTaskCard(item)))));
+          h("div.ov-box.ov-task-box.is-active", {}, ...filteredActive.slice(0, 6).map((item) => buildTaskCard(item)))));
       }
 
       // 最近任务：排除当前会话和已在上方活跃框的会话，留 3 个快速跳转槽位
@@ -651,7 +651,7 @@ export class Inspector {
         }
         sections.push(h("div.ov-group.ov-tasks-recent", {},
           h("div.ov-heading", {}, h("span", {}, "最近任务"), h("span.ov-count", {}, `${recentTop.length}/3`)),
-          h("div.ov-task-list", {}, ...slots)));
+          h("div.ov-box.ov-task-box", {}, ...slots)));
       }
       this.#syncTaskTicker(hasRunning);
 
@@ -666,14 +666,52 @@ export class Inspector {
 
       if (this.gitChanges.length && (!needle || "git 改动 审查 diff".includes(needle) || this.gitChanges.some((c) => c.path.toLowerCase().includes(needle)))) {
         const rows = needle ? this.gitChanges.filter((c) => c.path.toLowerCase().includes(needle)) : this.gitChanges;
-        sections.push(h("div.ov-group", {},
+        const statusCounts = new Map();
+        for (const change of rows) {
+          const st = change.status || "M";
+          statusCounts.set(st, (statusCounts.get(st) ?? 0) + 1);
+        }
+        const statusChips = ["M", "A", "D", "?", "R"]
+          .filter((st) => statusCounts.has(st))
+          .concat([...statusCounts.keys()].filter((st) => !["M", "A", "D", "?", "R"].includes(st)))
+          .map((st) => h("span.ov-change-chip", { "data-status": st }, `${st} ${statusCounts.get(st)}`));
+        const splitPath = (fullPath) => {
+          const idx = fullPath.lastIndexOf("/");
+          if (idx === -1) return { file: fullPath, dir: "" };
+          return { file: fullPath.slice(idx + 1), dir: fullPath.slice(0, idx) };
+        };
+        const boxChildren = [];
+        if (statusCounts.size > 1) {
+          boxChildren.push(h("button.ov-box-row.ov-changes-summary", {
+            type: "button",
+            title: "打开 Git 面板查看改动",
+            onclick: () => pick("git"),
+          },
+          h("span.ov-change-chips", {}, ...statusChips),
+          h("span.ov-count", {}, `共 ${rows.length} 项`)));
+        }
+        for (const change of rows.slice(0, 5)) {
+          const { file, dir } = splitPath(change.path);
+          boxChildren.push(h("button.ov-box-row.ov-change-row", {
+            type: "button",
+            title: change.path,
+            onclick: () => pick("git"),
+          },
+          h("span.git-status.ov-change-badge", { "data-status": change.status }, change.status),
+          h("span.ov-change-name", {}, file),
+          dir ? h("span.ov-change-dir", {}, dir) : null));
+        }
+        if (rows.length > 5) {
+          boxChildren.push(h("button.ov-box-row.ov-changes-more", {
+            type: "button",
+            onclick: () => pick("git"),
+          }, h("span", {}, `查看全部 ${rows.length} 项改动 →`)));
+        }
+        sections.push(h("div.ov-group.ov-changes-group", {},
           h("div.ov-heading", {},
             h("span", {}, `改动${this.gitBranch ? ` · ${this.gitBranch}` : ""}`),
-            h("span.ov-count", {}, String(rows.length))),
-          ...rows.slice(0, 8).map((change) =>
-            h("button.ov-item", { type: "button", title: change.path, onclick: () => pick("git") },
-              h("span.git-status", { "data-status": change.status }, change.status),
-              h("span.ov-label", {}, change.path)))));
+            statusCounts.size <= 1 ? h("span.ov-change-chips", {}, ...statusChips) : h("span.ov-count", {}, String(rows.length))),
+          h("div.ov-box.ov-changes-box", {}, ...boxChildren)));
       }
 
       if (!sections.length) sections.push(h("p.ov-empty", {}, "没有匹配的结果"));
