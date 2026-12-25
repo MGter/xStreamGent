@@ -558,7 +558,20 @@ export async function settingsDialog() {
   };
   const before = JSON.stringify(data);
   const guard = () => JSON.stringify(data) === before || confirmBox("设置有未保存的修改，要放弃吗？", "放弃修改");
-  const box = modal("设置", [bar, body, models], { className: "wide settings", guard, dismiss: true, buttons: [button("取消", () => box.leave()), button("保存", save, "primary")] });
+  const versionText = state.hello?.version
+    ? `xSgent v${state.hello.version}${state.hello.gitSha ? ` · ${state.hello.gitSha}` : ""}`
+    : "";
+  const versionLabel = versionText ? h("span.dim.dialog-version", {}, versionText) : null;
+  const box = modal("设置", [bar, body, models], {
+    className: "wide settings",
+    guard,
+    dismiss: true,
+    buttons: [
+      ...(versionLabel ? [versionLabel, h("span.spacer")] : []),
+      button("取消", () => box.leave()),
+      button("保存", save, "primary"),
+    ],
+  });
   box.addEventListener("keydown", (event) => {
     if (event.ctrlKey && event.key === "s") { event.preventDefault(); save(); }
   });

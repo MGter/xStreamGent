@@ -4,7 +4,7 @@
 // 右侧：可展开/收起、可最大化的检查器（顶部搜索栏、总览、目录与内联预览、Git、终端、子代理、统计、审计）。
 import { api, callHere, state } from "./api.js";
 import { createAuditPanel } from "./audit.js";
-import { openAvatarDialog, setAvatars } from "./avatars.js";
+import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
 import { addApproval, dropApprovals, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, setApprovals, settingsDialog, showProgress } from "./dialogs.js";
@@ -223,11 +223,12 @@ function openViewer(path, session = state.meta?.id ?? "") {
 
 const footerEnvDot = h("span.env-dot");
 const footerEnvText = h("span.env-text", {}, "正在连接…");
+const footerVersion = h("span.env-version");
 const footerEnvBtn = h("button.side-footer-env", {
   type: "button",
   title: "当前工作区与运行环境",
   onclick: () => openRightTab("metrics", true),
-}, footerEnvDot, footerEnvText);
+}, footerEnvDot, footerEnvText, footerVersion);
 const sideFooter = h("div.side-footer", {},
   h("button.side-footer-btn", { type: "button", onclick: () => runAction("settings", true) }, icon("settings"), h("span", {}, "设置")),
   h("button.side-footer-btn", { type: "button", onclick: () => runAction("help", true) }, icon("help"), h("span", {}, "快捷键与命令")),
@@ -236,17 +237,21 @@ const sideFooter = h("div.side-footer", {},
 leftSidebar.replaceChildren(sessionsPanel, sideFooter);
 
 function updateSidebarFooter() {
+  const version = state.hello?.version ?? "";
+  const gitSha = state.hello?.gitSha ?? "";
+  footerVersion.textContent = version ? `v${version}` : "";
   const meta = state.meta;
   if (!meta) {
     footerEnvText.textContent = "未打开会话";
     footerEnvDot.className = "env-dot";
+    footerEnvBtn.title = version ? `版本：v${version}${gitSha ? ` (${gitSha})` : ""}` : "当前工作区与运行环境";
     return;
   }
   const noSandbox = meta.sandbox.includes("不可用");
   footerEnvDot.className = "env-dot" + (meta.remote ? " remote" : noSandbox ? " warn" : "");
   const label = meta.remote ? `SSH: ${meta.remote}` : meta.place;
   footerEnvText.textContent = label;
-  footerEnvBtn.title = `${meta.root}\n沙箱：${noSandbox ? "不可用" : meta.sandbox}\n版本：v${state.hello?.version ?? ""}`;
+  footerEnvBtn.title = `${meta.root}\n沙箱：${noSandbox ? "不可用" : meta.sandbox}\n版本：v${version}${gitSha ? ` (${gitSha})` : ""}`;
 }
 
 // ---- 三栏状态同步与拖动调整 -----------------------------------------------------
@@ -483,7 +488,7 @@ function drawTopbar() {
     const anchor = event.currentTarget;
     openMenu(anchor, [
       { icon: "edit", label: "重命名会话", onclick: renameCurrent },
-      { icon: "camera", label: "设置对话头像…", onclick: () => openAvatarDialog("user") },
+      { icon: "camera", label: "设置头像与角色身份…", onclick: () => openAvatarDialog("user") },
       { icon: chat?.hideProcess ? "layers" : "chat", label: chat?.hideProcess ? "显示运行过程" : "只看对话（隐藏运行过程）", onclick: () => chat?.setProcessHidden(!chat.hideProcess) },
       { icon: chat?.hideThinking ? "eye" : "eyeOff", label: chat?.hideThinking ? "显示思考过程" : "折叠思考过程", onclick: () => chat?.setThinkingHidden(!chat.hideThinking) },
       { icon: "sparkles", label: suggestActive ? "管理下一问建议（已开启）" : "打开/管理下一问建议", onclick: () => chat?.openSuggestMenu(anchor) },
@@ -768,6 +773,7 @@ const global = {
   workspaces: (payload) => setWorkspacesState(payload),
   taskStatus: ({ tasks }) => inspector.updateTaskStatus(tasks),
   avatars: ({ avatars }) => setAvatars(avatars),
+  identity: (payload) => syncIdentityNames(payload),
 };
 
 api.addEventListener("event", ({ detail }) => {
@@ -790,6 +796,7 @@ api.addEventListener("open", async () => {
   }
   state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
+  updateSidebarFooter();
   setWorkspaceOrder(state.hello.workspaceOrder ?? []);
   setWorkspacesState({ known: state.hello.knownWorkspaces ?? [], hidden: state.hello.hiddenWorkspaces ?? [] });
   setAvatars(state.hello.avatars ?? {});

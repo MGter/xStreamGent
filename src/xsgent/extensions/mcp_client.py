@@ -30,6 +30,7 @@ from enum import StrEnum  # 服务器状态
 from pathlib import Path  # 日志与工作目录
 from typing import IO, Any, TypeVar  # 类型标注
 
+from xsgent import __version__
 from xsgent.agent.tools import Tool, ToolContext, ToolError, truncate_output
 from xsgent.config import McpServerConfig, xsgent_home
 from xsgent.logs import get_logger, install_asyncio_handler
@@ -374,7 +375,7 @@ class McpManager:
                     client = await stack.enter_async_context(
                         Client(
                             transport,
-                            client_info=Implementation(name="xsgent", version="0.1.0"),
+                            client_info=Implementation(name="xsgent", version=__version__),
                         )
                     )
                     tools = await self._list_tools(client, config)

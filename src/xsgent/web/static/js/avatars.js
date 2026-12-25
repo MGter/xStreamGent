@@ -1,5 +1,5 @@
-// 对话头像管理：支持用户与助手自定义头像（上传裁剪、剪贴板粘贴、内置预设、恢复默认）。
-import { api } from "./api.js";
+// 对话身份与头像管理：支持用户与助手自定义头像（上传裁剪、粘贴、预设、恢复默认）、显示名称与角色设定（USER.md / SOUL.md）。
+import { api, state } from "./api.js";
 import { modal } from "./dialogs.js";
 import { attempt, h, icon, toast } from "./util.js";
 
@@ -145,9 +145,43 @@ function paintAvatarNode(el, role, displayName, { withHint = false } = {}) {
   const content = url
     ? h("img.chat-avatar-img", { src: url, alt: name, draggable: false })
     : h("span.chat-avatar-fallback", {}, firstChar(name, safeRole));
-  const hint = withHint ? h("span.chat-avatar-hint", { ariaHidden: "true" }, "更换") : null;
+  const hint = withHint ? h("span.chat-avatar-hint", { ariaHidden: "true" }, "编辑") : null;
   el.replaceChildren(content, ...(hint ? [hint] : []));
   el.classList.toggle("has-image", Boolean(url));
+}
+
+/** 实时同步页面上所有已挂载的显示名称、头像 fallback 字符与预览框，不重绘消息流。 */
+export function syncIdentityNames({ userName, agentName } = {}) {
+  const nextUser = typeof userName === "string" && userName.trim() ? userName.trim() : null;
+  const nextAgent = typeof agentName === "string" && agentName.trim() ? agentName.trim() : null;
+  if (state.meta) {
+    if (nextUser) state.meta.userName = nextUser;
+    if (nextAgent) state.meta.agentName = nextAgent;
+  }
+  if (nextUser) {
+    for (const header of document.querySelectorAll("article.user > .msg-col > header")) {
+      header.textContent = nextUser;
+    }
+  }
+  if (nextAgent) {
+    for (const header of document.querySelectorAll("article.assistant > .msg-col > header")) {
+      header.textContent = nextAgent;
+    }
+  }
+  for (const el of document.querySelectorAll(".chat-avatar[data-avatar-role], .avatar-preview-box[data-avatar-role]")) {
+    const role = el.dataset.avatarRole === "user" ? "user" : "agent";
+    const name = role === "user" ? nextUser : nextAgent;
+    if (!name) continue;
+    el.dataset.avatarName = name;
+    if (el.classList.contains("chat-avatar")) {
+      const tip = el.classList.contains("is-clickable")
+        ? `点击设置${roleTitle(role)}头像、名称与角色设定`
+        : name;
+      el.title = tip;
+      el.setAttribute("aria-label", tip);
+    }
+    paintAvatarNode(el, role, name, { withHint: el.classList.contains("is-clickable") });
+  }
 }
 
 /** 获取当前已设置的头像地址映射（副本）。 */
@@ -196,7 +230,7 @@ export function setAvatars(map) {
 export function renderAvatarButton(role, displayName, { clickable = true } = {}) {
   const safeRole = role === "user" ? "user" : "agent";
   const name = displayName || (safeRole === "user" ? "我" : "xSgent");
-  const title = clickable ? `点击设置${roleTitle(safeRole)}头像` : name;
+  const title = clickable ? `点击设置${roleTitle(safeRole)}头像、名称与角色设定` : name;
   const btn = h("button.chat-avatar.role-" + safeRole + (clickable ? ".is-clickable" : ""), {
     type: "button",
     "data-avatar-role": safeRole,
@@ -265,15 +299,27 @@ async function processImageFile(file) {
   return cropToSquareDataUrl(raw, { targetSize: AVATAR_SIZE, preferWebp: true });
 }
 
-/** 打开头像设置弹窗，支持上传裁剪、粘贴、内置预设与恢复默认。 */
+/** 打开统一的「身份与角色设定」弹窗：头像（即时保存）、显示名称与角色设定（点击保存设定生效）。 */
 export function openAvatarDialog(initialRole = "user") {
   let role = initialRole === "agent" ? "agent" : "user";
   let busy = false;
+  let savingIdentity = false;
+  let loaded = false;
+
+  const draft = {
+    userName: state.meta?.userName || "我",
+    agentName: state.meta?.agentName || "xSgent",
+    userProfile: "",
+    soul: "",
+    userEnv: null,
+    agentEnv: null,
+    maxChars: 8000,
+  };
 
   const tabs = h("div.avatar-tabs", { role: "tablist" });
   const previewBox = h("div.avatar-preview-box", {
     "data-avatar-role": role,
-    "data-avatar-name": role === "user" ? "我" : "xSgent",
+    "data-avatar-name": role === "user" ? draft.userName : draft.agentName,
   });
   const previewTitle = h("b.avatar-preview-title");
   const previewHint = h("span.dim.avatar-preview-sub");
@@ -295,13 +341,62 @@ export function openAvatarDialog(initialRole = "user") {
       if (file) await applyFile(file);
     },
   });
+
+  const nameInput = h("input", {
+    type: "text",
+    placeholder: "输入显示名称…",
+    maxLength: 40,
+    oninput: () => {
+      if (role === "user") draft.userName = nameInput.value;
+      else draft.agentName = nameInput.value;
+      updatePreviewIdentity();
+    },
+  });
+  const envNote = h("span.identity-env-note", { hidden: true });
+  const personaLabel = h("span");
+  const charCount = h("span.identity-char-count");
+  const personaArea = h("textarea", {
+    rows: 5,
+    placeholder: "加载中…",
+    disabled: true,
+    oninput: () => {
+      if (role === "user") draft.userProfile = personaArea.value;
+      else draft.soul = personaArea.value;
+      updateCharCount();
+    },
+  });
+
+  const saveBtn = h("button.primary", { type: "button", disabled: true }, "保存设定");
+  const cancelBtn = h("button", { type: "button" }, "取消");
+
   uploadBtn.onclick = () => { if (!busy) fileInput.click(); };
   resetBtn.onclick = () => { if (!busy) clearRole(); };
+
+  const currentName = () => (role === "user" ? draft.userName : draft.agentName).trim() || (role === "user" ? "我" : "xSgent");
+  const currentPersona = () => (role === "user" ? draft.userProfile : draft.soul);
+
+  const updatePreviewIdentity = () => {
+    const name = currentName();
+    previewBox.dataset.avatarRole = role;
+    previewBox.dataset.avatarName = name;
+    previewBox.className = `avatar-preview-box role-${role}`;
+    paintAvatarNode(previewBox, role, name, { withHint: false });
+    previewTitle.textContent = name;
+    previewHint.textContent = avatars[role] ? "当前使用自定义头像" : "当前使用默认徽标";
+  };
+
+  const updateCharCount = () => {
+    const len = currentPersona().length;
+    const max = draft.maxChars || 8000;
+    charCount.textContent = `${len} / ${max}`;
+    charCount.classList.toggle("is-over", len > max);
+  };
 
   const setBusy = (next) => {
     busy = next;
     uploadBtn.disabled = next;
     resetBtn.disabled = next || !avatars[role];
+    saveBtn.disabled = next || savingIdentity || !loaded;
     for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next;
   };
 
@@ -355,6 +450,28 @@ export function openAvatarDialog(initialRole = "user") {
     }
   };
 
+  const saveIdentity = async () => {
+    if (!loaded || savingIdentity || busy) return;
+    savingIdentity = true;
+    saveBtn.disabled = true;
+    try {
+      const res = await attempt(api.call("identity.save", {
+        session: state.meta?.id ?? "",
+        userName: draft.userName,
+        agentName: draft.agentName,
+        userProfile: draft.userProfile,
+        soul: draft.soul,
+      }));
+      if (!res) return;
+      syncIdentityNames(res);
+      toast("已保存身份与角色设定（人设下一轮生效）");
+      box.close();
+    } finally {
+      savingIdentity = false;
+      saveBtn.disabled = !loaded || busy;
+    }
+  };
+
   const syncView = () => {
     tabs.replaceChildren(
       ...["user", "agent"].map((key) =>
@@ -367,16 +484,28 @@ export function openAvatarDialog(initialRole = "user") {
             role = key;
             syncView();
           },
-        }, key === "user" ? "我的头像" : "xSgent 头像"))
+        }, key === "user" ? "我的身份" : "助手身份"))
     );
-    const name = role === "user" ? "我" : "xSgent";
-    previewBox.dataset.avatarRole = role;
-    previewBox.dataset.avatarName = name;
-    previewBox.className = `avatar-preview-box role-${role}`;
-    paintAvatarNode(previewBox, role, name, { withHint: false });
-    previewTitle.textContent = role === "user" ? "我的头像" : "xSgent 头像";
-    previewHint.textContent = avatars[role] ? "当前使用自定义头像" : "当前使用默认徽标";
+    updatePreviewIdentity();
     resetBtn.disabled = busy || !avatars[role];
+
+    const envKey = role === "user" ? draft.userEnv : draft.agentEnv;
+    envNote.hidden = !envKey;
+    envNote.textContent = envKey ? `当前被环境变量 ${envKey} 覆盖` : "";
+    nameInput.value = role === "user" ? draft.userName : draft.agentName;
+    nameInput.disabled = !loaded;
+    nameInput.placeholder = loaded ? (role === "user" ? "例如：小明" : "例如：xSgent") : "加载中…";
+
+    personaLabel.textContent = role === "user" ? "我的背景与偏好（USER.md）" : "助手角色设定（SOUL.md）";
+    personaArea.value = currentPersona();
+    personaArea.disabled = !loaded;
+    personaArea.placeholder = loaded
+      ? (role === "user"
+        ? "例如：常用语言、项目背景、回复风格偏好（留空则不注入）…"
+        : "例如：语气、回答方式、做事原则与边界（留空则使用默认）…")
+      : "加载中…";
+    saveBtn.disabled = !loaded || busy || savingIdentity;
+    updateCharCount();
 
     const presets = role === "user" ? USER_PRESETS : AGENT_PRESETS;
     presetGrid.replaceChildren(
@@ -394,7 +523,7 @@ export function openAvatarDialog(initialRole = "user") {
   };
 
   const box = modal(
-    "设置对话头像",
+    "身份与角色设定",
     [
       tabs,
       h("div.avatar-preview-card", {},
@@ -404,12 +533,29 @@ export function openAvatarDialog(initialRole = "user") {
           previewHint,
           h("div.avatar-preview-actions", {}, uploadBtn, resetBtn))),
       dropZone,
-      h("div.avatar-section-label", {}, "内置预设"),
+      h("div.avatar-section-label", {}, "内置预设（点击即时生效）"),
       presetGrid,
+      h("div.identity-fields", {},
+        h("label", {},
+          h("span.identity-label-row", {}, h("span", {}, "显示名称"), envNote),
+          nameInput),
+        h("label", {},
+          h("span.identity-label-row", {}, personaLabel, charCount),
+          personaArea),
+        h("span.dim.identity-hint", {}, "保存后下一轮对话生效")),
       fileInput,
     ],
-    { className: "small avatar-dialog", dismiss: true }
+    { className: "avatar-dialog", dismiss: true, buttons: [cancelBtn, saveBtn] }
   );
+
+  cancelBtn.onclick = () => box.leave();
+  saveBtn.onclick = () => saveIdentity();
+  box.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "s") {
+      event.preventDefault();
+      saveIdentity();
+    }
+  });
 
   box.addEventListener("paste", (event) => {
     const data = event.clipboardData;
@@ -451,5 +597,17 @@ export function openAvatarDialog(initialRole = "user") {
   });
 
   syncView();
+  attempt(api.call("identity.load", { session: state.meta?.id ?? "" })).then((data) => {
+    if (!data || !box.isConnected) return;
+    draft.userName = data.userName ?? draft.userName;
+    draft.agentName = data.agentName ?? draft.agentName;
+    draft.userProfile = data.userProfile ?? "";
+    draft.soul = data.soul ?? "";
+    draft.userEnv = data.userEnv ?? null;
+    draft.agentEnv = data.agentEnv ?? null;
+    draft.maxChars = Number(data.maxChars) || 8000;
+    loaded = true;
+    syncView();
+  });
   return box;
 }

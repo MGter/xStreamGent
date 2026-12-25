@@ -440,3 +440,48 @@ async def test_harness_active_ms_tracks_turn_completed_excluding_wait(site: Site
         )
         assert reloaded.harness_active_ms == 8000
         assert site.hub.store.load(sid).harness_active_ms == 8000
+
+
+async def test_web_identity_load_save_and_hello_version(site: Site) -> None:
+    """验证 identity.load/save 持久化身份与人设、同步活跃会话，以及 hello 返回版本号与 gitSha。"""
+    from xsgent import __version__, persona
+
+    async with site.browser() as browser:
+        hello = await browser.call("hello")
+        assert hello["version"] == __version__
+        assert "gitSha" in hello
+
+        snap = await browser.call("session.new", cwd=str(site.root))
+        sid = snap["meta"]["id"]
+
+        loaded = await browser.call("identity.load", session=sid)
+        assert loaded["maxChars"] == persona.MAX_PERSONA_CHARS
+        assert loaded["userName"] == site.settings.user_name
+        assert loaded["agentName"] == site.settings.agent_name
+
+        saved = await browser.call(
+            "identity.save",
+            session=sid,
+            userName="小明",
+            agentName="小智",
+            userProfile="偏好简洁中文回复",
+            soul="严谨务实的编程搭档",
+        )
+        assert saved["userName"] == "小明"
+        assert saved["agentName"] == "小智"
+        assert "偏好简洁中文回复" in saved["userProfile"]
+        assert "严谨务实的编程搭档" in saved["soul"]
+
+        assert persona.load_identity() == {"user_name": "小明", "agent_name": "小智"}
+        assert "偏好简洁中文回复" in persona.read_text(persona.user_profile_path())
+        assert "严谨务实的编程搭档" in persona.read_text(persona.soul_path())
+
+        view = site.hub.views[sid]
+        assert view.session.user_name == "小明"
+        assert view.session.agent_name == "小智"
+        assert view.renderer.user_name == "小明"
+        assert view.renderer.agent_name == "小智"
+
+        # 非法名称（空白或带换行）必须被拒绝
+        bad = await browser.reply("identity.save", session=sid, userName="   ")
+        assert "error" in bad

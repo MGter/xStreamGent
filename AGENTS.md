@@ -31,3 +31,4 @@
 - 代码与测试普遍使用完整 type hints，文件开头常带 `from __future__ import annotations`。
 - 注释、docstring、用户可见文案用中文；测试命名描述行为，`test_tui` 中用例常带中文 docstring。
 - 架构/行为决策记录在 `docs/decisions/`（编号递增）与 `docs/designs/`。
+- 版本号采用 SemVer 维护：`pyproject.toml` 与 `src/xsgent/__init__.py`（`__version__`）保持同步，功能升级递进 minor、修复与打磨递进 patch。

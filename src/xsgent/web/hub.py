@@ -37,6 +37,7 @@ from xsgent.agent.session import (
     is_temp_workspace,
 )
 from xsgent.agent.stats import build_metrics_snapshot
+from xsgent.agent.telemetry import harness_fingerprint
 from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
@@ -101,6 +102,7 @@ from xsgent.config import (
     default_provider,
     find_model_price,
     model_display,
+    normalize_display_name,
     xsgent_home,
 )
 from xsgent.extensions import features as feat
@@ -1003,6 +1005,7 @@ class Hub:
                 latest_mtime = max(latest_mtime, path.stat().st_mtime_ns)
         return {
             "version": __version__,
+            "gitSha": harness_fingerprint().get("harness_git_sha") or "",
             "assetVersion": str(latest_mtime),
             "root": str(self.root),
             "home": str(Path.home()),
@@ -1055,6 +1058,85 @@ class Hub:
         urls = await asyncio.to_thread(persona.avatar_urls)
         self.broadcast({"type": "avatars", "avatars": urls})
         return {"avatars": urls}
+
+    def _identity_payload(self) -> dict[str, Any]:
+        return {
+            "userName": self.settings.user_name,
+            "agentName": self.settings.agent_name,
+            "userProfile": persona.read_text(persona.user_profile_path()),
+            "soul": persona.read_text(persona.soul_path()),
+            "userEnv": persona.identity_env_override("user_name"),
+            "agentEnv": persona.identity_env_override("agent_name"),
+            "maxChars": persona.MAX_PERSONA_CHARS,
+        }
+
+    async def op_identity__load(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """读取全局身份名称与人设文件（USER.md / SOUL.md）及环境变量覆盖信息。"""
+        del client, args
+        return await asyncio.to_thread(self._identity_payload)
+
+    async def op_identity__save(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """校验并保存全局身份名称与人设文件，并同步更新已打开会话与广播。"""
+        del client
+        prev_user = self.settings.user_name
+        prev_agent = self.settings.agent_name
+        raw_user = args.get("userName")
+        raw_agent = args.get("agentName")
+        try:
+            new_user = (
+                prev_user
+                if raw_user is None
+                else normalize_display_name(str(raw_user), "用户名称")
+            )
+            new_agent = (
+                prev_agent
+                if raw_agent is None
+                else normalize_display_name(str(raw_agent), "助手名称")
+            )
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
+
+        names_changed = new_user != prev_user or new_agent != prev_agent
+        if names_changed:
+            await asyncio.to_thread(
+                persona.save_identity, user_name=new_user, agent_name=new_agent
+            )
+            self.base = self.base.model_copy(
+                update={"user_name": new_user, "agent_name": new_agent}
+            )
+            self.settings = self.settings.model_copy(
+                update={"user_name": new_user, "agent_name": new_agent}
+            )
+            target_sid = _text(args, "session").strip()
+            for sid, view in list(self.views.items()):
+                update_user = sid == target_sid or view.session.user_name == prev_user
+                update_agent = sid == target_sid or view.session.agent_name == prev_agent
+                if not update_user and not update_agent:
+                    continue
+                u_val = new_user if update_user else None
+                a_val = new_agent if update_agent else None
+                view.session.set_names(user_name=u_val, agent_name=a_val)
+                view.renderer.set_names(user_name=u_val, agent_name=a_val)
+                for item in view.renderer.items:
+                    if item.kind == "user" and u_val is not None:
+                        item.data["name"] = u_val
+                    elif item.kind == "assistant" and a_val is not None:
+                        item.data["name"] = a_val
+                view.bump_version()
+                self._synced(view.session)
+                self._changed(view)
+            self.broadcast({"type": "identity", "userName": new_user, "agentName": new_agent})
+
+        user_profile = args.get("userProfile")
+        if isinstance(user_profile, str):
+            await asyncio.to_thread(
+                persona.write_text, persona.user_profile_path(), user_profile
+            )
+        soul = args.get("soul")
+        if isinstance(soul, str):
+            await asyncio.to_thread(persona.write_text, persona.soul_path(), soul)
+
+        return await asyncio.to_thread(self._identity_payload)
 
     async def op_panels__save(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """持久化指定会话的右侧面板布局。"""

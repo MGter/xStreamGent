@@ -15,7 +15,7 @@ from click.shell_completion import ShellComplete  # 测试 Click 的补全协议
 from click.testing import CliRunner  # 在测试里模拟执行 Click 命令并抓取输出
 from pydantic import SecretStr  # 构造测试配置
 
-from xsgent import cli  # 被测模块；monkeypatch 会替换它里面的名字
+from xsgent import __version__, cli  # 被测模块；monkeypatch 会替换它里面的名字
 from xsgent.agent.session import SessionStore  # 造几个会话供补全测试使用
 from xsgent.app.zmodem import TransferResult  # 假的 sz 传输结果
 from xsgent.config import (  # 配置异常与配置对象
@@ -1204,7 +1204,7 @@ def test_chat_startup_banner_and_idle_footer(monkeypatch: Any, tmp_path: Path) -
     result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
 
     assert result.exit_code == 0, result.output
-    assert "▌ xSgent v0.1.0" in result.output
+    assert f"▌ xSgent v{__version__}" in result.output
     assert "· 模型 base-model" in result.output
     assert "· 权限 workspace-write" in result.output
     assert f"· 目录 {tmp_path.resolve()}" in result.output

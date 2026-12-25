@@ -22,6 +22,7 @@ from textual import events
 from textual.color import Color
 from textual.widgets import Button, Input, OptionList, SelectionList, Static, TabbedContent
 
+from xsgent import __version__
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore, create_child_session
@@ -1733,7 +1734,7 @@ async def test_tui_status_bar_shows_version_label_and_idle_hint(
     async with app.run_test(size=(120, 30)) as pilot:
         await pilot.pause()
         status = _plain(app.query_one("#status", Static))
-        assert "xSgent v0.1.0" in status
+        assert f"xSgent v{__version__}" in status
         assert "swarm · routing group（group/swam[1m]）" in status
         hint = _plain(app.query_one("#hint", Static))
         assert "/model 切换模型" in hint
