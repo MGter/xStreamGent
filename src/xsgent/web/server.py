@@ -16,12 +16,16 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
+import signal
 import socket
 import sys
 import tempfile
+import time
 import webbrowser
 from collections.abc import AsyncIterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -806,6 +810,395 @@ def _is_loopback(address: str) -> bool:
         return False
 
 
+_DEFAULT_WEB_PORT = 5080
+_PYTHON_BIN_RE = re.compile(r"^(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
+_XSGENT_BIN_NAMES = frozenset({"xsgent", "xsgent.exe"})
+_WEB_VALUE_OPTIONS = frozenset({"--host", "--cwd", "--tls-cert", "--tls-key"})
+_PYTHON_NO_ARG_FLAGS = frozenset(
+    {"-B", "-E", "-I", "-O", "-OO", "-P", "-S", "-b", "-bb", "-d", "-i", "-q", "-s", "-u", "-v"}
+)
+_PYTHON_ARG_FLAGS = frozenset({"-W", "-X"})
+
+
+def _pid_file_path(port: int) -> Path:
+    """Web 服务 PID 文件路径：``~/.xsgent/run/web-<port>.pid``。"""
+    return xsgent_home() / "run" / f"web-{port}.pid"
+
+
+def _write_pid_file(port: int, hosts: Sequence[str]) -> Path | None:
+    """以 0600 权限原子写入 PID 文件；失败时仅记录告警，不阻断服务启动。"""
+    path = _pid_file_path(port)
+    payload = {
+        "pid": os.getpid(),
+        "port": port,
+        "hosts": list(hosts),
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    temp: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".web-{port}.pid.")
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        temp = None
+        return path
+    except OSError as exc:
+        _log.warning("写入 Web PID 文件失败 %s：%s", path, exc)
+        return None
+    finally:
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                Path(temp).unlink(missing_ok=True)
+
+
+def _read_pid_file(path: Path) -> dict[str, Any] | None:
+    """安全读取 PID 文件内容；文件不存在或损坏时返回 None。"""
+    try:
+        raw = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _remove_pid_file(path: Path, *, expected_pid: int | None = None) -> None:
+    """仅当 PID 文件记录的 pid 与 expected_pid（默认为当前进程）一致时删除它。"""
+    target_pid = os.getpid() if expected_pid is None else expected_pid
+    data = _read_pid_file(path)
+    if data is None or data.get("pid") != target_pid:
+        return
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _pid_is_zombie(pid: int) -> bool:
+    if sys.platform != "linux":
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text("utf-8", errors="replace")
+    except OSError:
+        return False
+    right_paren = stat.rfind(")")
+    if right_paren == -1:
+        return False
+    fields = stat[right_paren + 2 :].split()
+    return bool(fields) and fields[0] == "Z"
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断 PID 是否仍存活（Linux 下将已退出的僵尸进程视为不存活）。"""
+    if pid <= 0 or _pid_is_zombie(pid):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _cmdline_for_pid(pid: int) -> list[str] | None:
+    """读取指定 PID 的命令行参数列表；非 Linux 或不可读时返回 None。"""
+    if sys.platform != "linux" or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    stripped = raw.rstrip(b"\0")
+    if not stripped:
+        return None
+    return [part.decode("utf-8", "replace") for part in stripped.split(b"\0")]
+
+
+def _iter_proc_pids() -> list[int]:
+    """Linux 下枚举当前用户拥有的其他进程 PID；其他平台返回空列表。"""
+    if sys.platform != "linux":
+        return []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return []
+    my_uid = os.getuid()
+    self_pid = os.getpid()
+    pids: list[int] = []
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 0 or pid == self_pid:
+            continue
+        try:
+            if entry.stat().st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        pids.append(pid)
+    pids.sort()
+    return pids
+
+
+def _parse_web_port(args: Sequence[str], *, default: int = _DEFAULT_WEB_PORT) -> int | None:
+    """从 ``xsgent web`` 子命令参数中解析端口；``--help`` 或非法端口返回 None。"""
+    port = default
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-h", "--help"):
+            return None
+        if arg == "--":
+            break
+        if arg == "--port":
+            if index + 1 >= len(args):
+                return None
+            try:
+                port = int(args[index + 1])
+            except ValueError:
+                return None
+            index += 2
+            continue
+        if arg.startswith("--port="):
+            try:
+                port = int(arg.partition("=")[2])
+            except ValueError:
+                return None
+            index += 1
+            continue
+        if arg in _WEB_VALUE_OPTIONS:
+            index += 2
+            continue
+        index += 1
+    return port
+
+
+def _is_xsgent_web_cmdline(argv: Sequence[str], port: int) -> bool:
+    """严格判定命令行是否为监听指定端口的 ``xsgent web`` 服务进程。"""
+    if not argv or port <= 0:
+        return False
+    exe_name = os.path.basename(argv[0]).lower()
+    sub_args: Sequence[str] | None = None
+
+    if exe_name in _XSGENT_BIN_NAMES:
+        if len(argv) >= 2 and argv[1] == "web":
+            sub_args = argv[2:]
+    elif _PYTHON_BIN_RE.match(exe_name):
+        index = 1
+        while index < len(argv):
+            token = argv[index]
+            if token == "-m":
+                if (
+                    index + 2 < len(argv)
+                    and argv[index + 1] in ("xsgent", "xsgent.cli", "xsgent.__main__")
+                    and argv[index + 2] == "web"
+                ):
+                    sub_args = argv[index + 3 :]
+                break
+            if token in ("-c", "--"):
+                break
+            if token in _PYTHON_ARG_FLAGS:
+                index += 2
+                continue
+            if token in _PYTHON_NO_ARG_FLAGS:
+                index += 1
+                continue
+            if token.startswith(("-W", "-X")) and len(token) > 2:
+                index += 1
+                continue
+            if token.startswith("-"):
+                return False
+            if (
+                os.path.basename(token).lower() in _XSGENT_BIN_NAMES
+                and index + 1 < len(argv)
+                and argv[index + 1] == "web"
+            ):
+                sub_args = argv[index + 2 :]
+            break
+
+    if sub_args is None:
+        return False
+    return _parse_web_port(sub_args) == port
+
+
+def find_stale_web_pids(port: int) -> list[int]:
+    """查找占用指定端口的旧 ``xsgent web`` 进程 PID（排除当前进程）。
+
+    先核对 PID 文件，再在 Linux 下扫描同 UID 的 ``/proc/<pid>/cmdline`` 覆盖升级前启动的
+    无 PID 文件旧进程；所有候选 PID 都必须通过命令行复核以防 PID 复用误杀。
+    """
+    if port <= 0:
+        return []
+    self_pid = os.getpid()
+    found: list[int] = []
+    seen: set[int] = set()
+
+    def _consider(pid: int) -> None:
+        if pid <= 0 or pid == self_pid or pid in seen:
+            return
+        if not _pid_alive(pid):
+            return
+        argv = _cmdline_for_pid(pid)
+        if argv is None or not _is_xsgent_web_cmdline(argv, port):
+            return
+        seen.add(pid)
+        found.append(pid)
+
+    data = _read_pid_file(_pid_file_path(port))
+    if data is not None:
+        raw_pid = data.get("pid")
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool):
+            _consider(raw_pid)
+
+    for pid in _iter_proc_pids():
+        _consider(pid)
+
+    return found
+
+
+def stop_stale_web_processes(
+    port: int,
+    *,
+    timeout: float = 5.0,
+    pids: Sequence[int] | None = None,
+) -> list[int]:
+    """安全停止占用指定端口的旧 ``xsgent web`` 进程，返回实际被终止的 PID 列表。
+
+    先发送 SIGTERM 并每 0.1s 轮询是否退出；超过 ``timeout`` 仍存活的再发送 SIGKILL
+    并短等回收。
+    """
+    self_pid = os.getpid()
+    candidates = find_stale_web_pids(port) if pids is None else list(dict.fromkeys(pids))
+    signaled: list[int] = []
+    remaining: set[int] = set()
+
+    for pid in candidates:
+        if pid <= 0 or pid == self_pid or not _pid_alive(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except OSError as exc:
+            _log.warning("向旧 xsgent web 进程 %d 发送 SIGTERM 失败：%s", pid, exc)
+            continue
+        signaled.append(pid)
+        remaining.add(pid)
+
+    if not signaled:
+        return []
+
+    pid_text = ", ".join(map(str, signaled))
+    _log.info("已向端口 %d 的旧 xsgent web 进程发送 SIGTERM：%s", port, pid_text)
+    click.echo(f"正在停止占用端口 {port} 的旧 xsgent web 进程：{pid_text}…", err=True)
+
+    terminated: set[int] = set()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while remaining:
+        exited = [pid for pid in remaining if not _pid_alive(pid)]
+        for pid in exited:
+            remaining.discard(pid)
+            terminated.add(pid)
+        if not remaining or time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+
+    if remaining:
+        kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        force_list = sorted(remaining)
+        force_text = ", ".join(map(str, force_list))
+        _log.warning("旧 xsgent web 进程超时未退出，发送 SIGKILL：%s", force_text)
+        click.echo(f"旧进程超时未退出，正在强制终止：{force_text}…", err=True)
+        for pid in list(remaining):
+            try:
+                os.kill(pid, kill_sig)
+            except ProcessLookupError:
+                remaining.discard(pid)
+                terminated.add(pid)
+            except OSError as exc:
+                _log.warning("向旧 xsgent web 进程 %d 发送 SIGKILL 失败：%s", pid, exc)
+        kill_deadline = time.monotonic() + 1.0
+        while remaining:
+            exited = [pid for pid in remaining if not _pid_alive(pid)]
+            for pid in exited:
+                remaining.discard(pid)
+                terminated.add(pid)
+            if not remaining or time.monotonic() >= kill_deadline:
+                break
+            time.sleep(0.1)
+
+    stopped = [pid for pid in signaled if pid in terminated]
+    if stopped:
+        pid_path = _pid_file_path(port)
+        for pid in stopped:
+            _remove_pid_file(pid_path, expected_pid=pid)
+        stopped_text = ", ".join(map(str, stopped))
+        _log.info("已停止端口 %d 的旧 xsgent web 进程：%s", port, stopped_text)
+        click.echo(f"已清理旧的 xsgent web 进程：{stopped_text}", err=True)
+    if remaining:
+        left_text = ", ".join(map(str, sorted(remaining)))
+        _log.warning("以下旧 xsgent web 进程仍未退出：%s", left_text)
+        click.echo(f"警告：以下旧进程仍未退出：{left_text}", err=True)
+    return stopped
+
+
+def _close_listeners(listeners: Sequence[socket.socket]) -> None:
+    for listener in listeners:
+        with contextlib.suppress(OSError):
+            listener.close()
+
+
+def _bind_listeners(
+    hosts: Sequence[str],
+    port: int,
+    *,
+    replace_existing: bool,
+) -> tuple[list[socket.socket], int]:
+    """绑定全部监听地址；遇到端口占用时给出可操作提示，或按需清理旧服务后重试一次。"""
+    unique_hosts = list(dict.fromkeys(hosts))
+    for attempt in range(2):
+        listeners: list[socket.socket] = []
+        current_port = port
+        try:
+            for host in unique_hosts:
+                listener = _listen(host, current_port)
+                listeners.append(listener)
+                current_port = listeners[0].getsockname()[1]  # --port 0 时各地址使用同一个端口
+            return listeners, current_port
+        except click.ClickException as exc:
+            _close_listeners(listeners)
+            cause = exc.__cause__
+            if not (isinstance(cause, OSError) and cause.errno == errno.EADDRINUSE):
+                raise
+            stale_pids = find_stale_web_pids(current_port) if current_port > 0 else []
+            if not stale_pids:
+                raise
+            pid_text = " ".join(map(str, stale_pids))
+            if not replace_existing:
+                raise click.ClickException(
+                    f"端口 {current_port} 已被旧的 xsgent web 进程占用（PID：{pid_text}）。"
+                    f"可先执行 kill {pid_text}，或加 --replace 自动清理并接管。"
+                ) from cause
+            if attempt > 0:
+                raise click.ClickException(
+                    f"清理旧 xsgent web 进程（PID：{pid_text}）后端口 {current_port} 仍被占用，"
+                    f"无法接管：{cause.strerror or cause}（可用 --port 换一个端口）"
+                ) from cause
+            click.echo(
+                f"检测到旧的 xsgent web 进程占用端口 {current_port}（PID：{pid_text}），"
+                "正在清理并接管…",
+                err=True,
+            )
+            stop_stale_web_processes(current_port, pids=stale_pids)
+    raise AssertionError("unreachable")
+
+
 def serve(
     settings: Settings,
     root: Path,
@@ -814,51 +1207,56 @@ def serve(
     port: int,
     open_browser: bool,
     tls: tuple[str, str] | None = None,
+    replace_existing: bool = False,
 ) -> None:
     """启动服务并一直运行到 Ctrl+C / SIGTERM。"""
-    listeners: list[socket.socket] = []
-    for host in dict.fromkeys(hosts):
-        listeners.append(_listen(host, port))
-        port = listeners[0].getsockname()[1]  # --port 0 时各地址使用同一个端口
+    listeners, port = _bind_listeners(hosts, port, replace_existing=replace_existing)
     bound = [listener.getsockname()[0] for listener in listeners]
-    token = load_token()
-    hub = Hub(
-        settings=settings,
-        root=root,
-        store=SessionStore(),
-        provider=select_sandbox_provider(),
-        extensions=ExtensionRuntime.create(settings, root),
-    )
-    urls = [f"{'https' if tls else 'http'}://{_url_host(name)}:{port}/" for name in bound]
-    if sys.stdout.isatty():
-        shown = [f"{url}?token={token}" for url in urls]
-        hint = "按 Ctrl+C 停止。"
-    else:  # 作为服务运行时输出会进系统日志，不能带上令牌
-        shown = urls
-        hint = f"登录令牌在 {xsgent_home() / 'web-token'}"
-    click.echo("\n".join(["xSgent Web：", *shown, f"工作目录：{root}", hint]))
-    if not all(map(_is_loopback, bound)) and tls is None:
-        click.echo(
-            "提示：正在监听非本机地址且没有启用 HTTPS，令牌与终端内容会明文传输；"
-            "请只在可信网络（如 Tailscale）中使用，或加 --tls-cert / --tls-key。",
-            err=True,
+    pid_file: Path | None = None
+    try:
+        pid_file = _write_pid_file(port, bound)
+        token = load_token()
+        hub = Hub(
+            settings=settings,
+            root=root,
+            store=SessionStore(),
+            provider=select_sandbox_provider(),
+            extensions=ExtensionRuntime.create(settings, root),
         )
-    _log.info("Web 启动 %s 端口=%d root=%s", bound, port, root)
-    if open_browser and (os.name == "nt" or os.environ.get("DISPLAY") or _is_macos()):
-        with contextlib.suppress(webbrowser.Error):
-            webbrowser.open(f"{urls[0]}?token={token}")
-    config = uvicorn.Config(
-        create_app(hub, token),
-        log_level="warning",
-        access_log=False,  # 访问日志会带上地址里的令牌
-        ws="websockets-sansio",
-        ws_max_size=16 * 1024 * 1024,
-        timeout_graceful_shutdown=3,
-        ssl_certfile=tls[0] if tls else None,
-        ssl_keyfile=tls[1] if tls else None,
-    )
-    with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C 是正常的停止方式，已完成收尾
-        uvicorn.Server(config).run(sockets=listeners)
+        urls = [f"{'https' if tls else 'http'}://{_url_host(name)}:{port}/" for name in bound]
+        if sys.stdout.isatty():
+            shown = [f"{url}?token={token}" for url in urls]
+            hint = "按 Ctrl+C 停止。"
+        else:  # 作为服务运行时输出会进系统日志，不能带上令牌
+            shown = urls
+            hint = f"登录令牌在 {xsgent_home() / 'web-token'}"
+        click.echo("\n".join(["xSgent Web：", *shown, f"工作目录：{root}", hint]))
+        if not all(map(_is_loopback, bound)) and tls is None:
+            click.echo(
+                "提示：正在监听非本机地址且没有启用 HTTPS，令牌与终端内容会明文传输；"
+                "请只在可信网络（如 Tailscale）中使用，或加 --tls-cert / --tls-key。",
+                err=True,
+            )
+        _log.info("Web 启动 %s 端口=%d root=%s", bound, port, root)
+        if open_browser and (os.name == "nt" or os.environ.get("DISPLAY") or _is_macos()):
+            with contextlib.suppress(webbrowser.Error):
+                webbrowser.open(f"{urls[0]}?token={token}")
+        config = uvicorn.Config(
+            create_app(hub, token),
+            log_level="warning",
+            access_log=False,  # 访问日志会带上地址里的令牌
+            ws="websockets-sansio",
+            ws_max_size=16 * 1024 * 1024,
+            timeout_graceful_shutdown=3,
+            ssl_certfile=tls[0] if tls else None,
+            ssl_keyfile=tls[1] if tls else None,
+        )
+        with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C 是正常的停止方式，已完成收尾
+            uvicorn.Server(config).run(sockets=listeners)
+    finally:
+        _close_listeners(listeners)
+        if pid_file is not None:
+            _remove_pid_file(pid_file)
 
 
 def _is_macos() -> bool:

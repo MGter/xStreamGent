@@ -1331,6 +1331,11 @@ def tui(
     "--tls-cert", type=click.Path(exists=True, dir_okay=False), help="HTTPS 证书链（PEM）。"
 )
 @click.option("--tls-key", type=click.Path(exists=True, dir_okay=False), help="HTTPS 私钥（PEM）。")
+@click.option(
+    "--replace",
+    is_flag=True,
+    help="端口被旧的 xsgent web 进程占用时，自动终止旧进程并接管。",
+)
 def web(
     hosts: tuple[str, ...],
     port: int,
@@ -1338,6 +1343,7 @@ def web(
     cwd: Path,
     tls_cert: str | None,
     tls_key: str | None,
+    replace: bool,
 ) -> None:
     """启动 Web 界面：在浏览器里使用与 TUI 相同的会话、面板与终端。
 
@@ -1358,6 +1364,7 @@ def web(
         port=port,
         open_browser=not no_open,
         tls=(tls_cert, tls_key) if tls_cert and tls_key else None,
+        replace_existing=replace,
     )
 
 
