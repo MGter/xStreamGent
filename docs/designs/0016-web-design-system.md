@@ -34,7 +34,17 @@
 
 ## 4. 对话区与输入岛布局
 - **过程折叠栏（`.process-toggle`）**：紧跟助手气泡时停靠于 `.assistant-foot` 操作图标右侧（无默认边框与底色，文字淡化为 `color-mix(in srgb, var(--dim) 74%, transparent)`，悬停/聚焦显现 `--boost` 胶囊底）；无前置文本气泡时缩进 `46px`（窄屏 `38px`）与气泡左沿对齐。
+- **系统提示与子代理生命周期事件条**：
+  - `.transcript > .system` 统一左缩进 `var(--chat-indent)`（`46px`，窄屏 `38px`），外层继续继承 `.transcript > *` 宽屏居中约束；普通 `notice` / `warning` / `error` 由内层 `.system-card`（多行为 `details.system-card`）承载背景、边框与语义文字色，宽幅约束为 `max-width: min(86%, 100%)`（窄屏 `100%`），嵌套在 `.process-body` 或 `.child-log` 内自动零多余缩进。
+  - `level === "notice"` 的单行子代理生命周期消息（`开始` / `完成` / `超时` / `失败` / `已取消`）渲染为专属事件条 `.subagent-event-card`（左侧 `2.5px` 语义色条、短状态徽章、等宽加粗子代理名、单行省略任务描述、可选模型/思考胶囊，相邻事件间距 `4px`）；在对话区可点击联动打开右侧「子代理」面板并定位展开对应子代理。
+- **Markdown 本地图片与工作区文件链接**：
+  - 渲染阶段通过 `normalizeLocalImageSrc` 将相对路径 / `file://` 图片移出 `src` 并写入 `data-local-src`（附加 `md-local-img` 与 `loading="lazy"`），避免首帧向根路径请求 404，也不污染 `mdCache`。
+  - 对话区与右侧 `.md` 文档预览在挂载后分别按工作区根目录或文档所在 `baseDir` 解析为 `/api/file?session=...&path=...`，提供加载失败降级（`.is-broken`）与全屏灯箱放大查看/下载（含表格内缩略图上限）。
+  - 所有工作区非目录文件（不仅限于富媒体/PDF）均在 Markdown 链接与行内引用中支持点击查看（`data-preview` + `eye` 按钮，且移除 `target="_blank"` 避免误跳新标签）与下载（`download` 按钮）；目录保持 zip 下载。
 - **历史回放与总用时**：服务端从 `usage`、`llm/call`、`tool/executed` 与 `turn/completed` 还原每步耗时/token、工具耗时、回合摘要与 `activeSec`（排除审批/等待询问）；SQLite 快照缓存 `_SCHEMA_VERSION = 2`。
+- **右侧启动器主 / 子 Agent 树状层级**：
+  - `View.live_payload()` 与 `Hub._subagent_rows()` 统一提供 `parentId`、`depth` 与 `phaseKind`（`live_payload()` 零磁盘 IO 列出运行中 `subagents`），`_watch_subagents()` 将子代理非计时字段纳入变化签名，避免纯计时触发广播。
+  - 「正在运行」区块按主会话分组为 `.ov-task-group`（最多展示 6 个主会话组），标题右侧按需显示 `N 主 · M 子`；L1 主行含左侧 `2.5px` 状态色条、`主` 微标、当前标记与独立可点击的子代理折叠开关（默认展开）；L2+ 子行置于轻凹槽 `.ov-task-children` 内，按 `parentId` / `depth` 先序遍历并渲染连续树干与 L 形分支线，点击子行直达对应父会话并定位展开该子代理。
 - **输入岛上下分层**：
   - 上方细条（`.composer-meta-bar`）：仅承载遥测信息（左侧上下文占用与 `tok/s · 缓存 · 用量`，右侧 `总用时`），三者统一 `min-height: 22px / padding: 1px 7px / border-radius: 6px / 11.5px`。
   - 下方底栏（`.composer-bar`）：左侧 `/`、附件、模型、思考强度、权限；右侧「只看对话 / 预测」两个纯图标开关与发送/暂存/插入/停止按钮。

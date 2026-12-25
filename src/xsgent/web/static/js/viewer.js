@@ -1,7 +1,8 @@
 // 常见文件查看器：xlsx/xls/ods/csv 表格、docx 文档、pptx 幻灯片、PDF、图片/SVG、音视频、HTML、压缩包。
 // 重量级第三方库（SheetJS、JSZip、docx-preview）均按需懒加载，不拖慢首屏。
-import { downloadPath } from "./download.js";
-import { codeView, copyText, formatSize, h, icon, iconButton, markdown } from "./util.js";
+import { api } from "./api.js";
+import { downloadPath, downloadTitle } from "./download.js";
+import { codeView, copyText, formatSize, h, icon, iconButton, localLinkCandidate, markdown, normalizeLocalImageSrc, toast } from "./util.js";
 
 const PREVIEWABLE_EXTENSIONS = new Set([
   "xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv",
@@ -26,6 +27,139 @@ export const fileUrl = (session, path, stamp = "") =>
 
 export const officePdfUrl = (session, path, stamp = "") =>
   `/api/office-pdf?${new URLSearchParams({ session, path, ...(stamp ? { v: stamp } : {}) })}`;
+
+/** 打开全屏图片预览灯箱；传入 session/path 时额外提供查看与下载入口。 */
+export function openImageLightbox(url, { session = "", path = "", onOpenFile = null } = {}) {
+  const filename = path ? path.split("/").pop() || path : "";
+  const dialog = h("dialog.image-lightbox", {
+    onclick: (event) => { if (event.target === dialog) dialog.close(); },
+  });
+  const actions = [];
+  if (path && onOpenFile) {
+    actions.push(h("button.lightbox-btn", {
+      type: "button",
+      title: `在目录面板查看 ${path}`,
+      onclick: () => {
+        dialog.close();
+        onOpenFile(path);
+      },
+    }, icon("eye"), h("span", {}, "查看")));
+  }
+  if (session && path) {
+    actions.push(h("button.lightbox-btn", {
+      type: "button",
+      title: `下载 ${path}`,
+      onclick: () => downloadPath(session, path),
+    }, icon("download"), h("span", {}, "下载")));
+  } else if (url) {
+    actions.push(h("a.lightbox-btn", {
+      href: url,
+      download: filename || "image",
+      title: "下载图片",
+    }, icon("download"), h("span", {}, "下载")));
+  }
+  dialog.append(
+    h("img", { src: url, alt: path || "图片预览" }),
+    actions.length
+      ? h("div.lightbox-bar", {},
+        filename ? h("span.lightbox-name", { title: path }, filename) : null,
+        ...actions)
+      : null,
+    iconButton("close", "关闭预览", () => dialog.close(), "lightbox-close"));
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+/** 将 Markdown 中的 `img[data-local-src]` 改写为 `/api/file` 并绑定加载失败降级。 */
+export function bindLocalMarkdownImages(root, session, { baseDir = "", stamp = "" } = {}) {
+  if (!root || !session) return;
+  for (const img of root.querySelectorAll("img[data-local-src]")) {
+    const raw = img.getAttribute("data-local-src") ?? "";
+    const normalized = normalizeLocalImageSrc(raw, baseDir);
+    if (!normalized) continue;
+    if (img.dataset.resolvedSession === session && img.dataset.resolvedPath === normalized) continue;
+    img.dataset.resolvedSession = session;
+    img.dataset.resolvedPath = normalized;
+    if (!img.dataset.localImgBound) {
+      img.dataset.localImgBound = "1";
+      img.addEventListener("load", () => {
+        img.classList.remove("is-broken");
+      });
+      img.addEventListener("error", () => {
+        img.classList.add("is-broken");
+        const origin = img.getAttribute("data-local-src") || normalized;
+        img.title = `无法加载图片：${origin}`;
+      });
+    }
+    if (!img.title) img.title = raw;
+    img.src = fileUrl(session, normalized, stamp);
+  }
+}
+
+/** 确认是工作区里的文件或目录后，统一标记查看（非目录）与下载入口。 */
+export function markFileRef(el, info) {
+  const dlTitle = downloadTitle(info);
+  el.dataset.ref = info.path;
+  if (el.dataset.refCandidate) { // 工具行上预留的下载按钮
+    Object.assign(el, { title: dlTitle, ariaLabel: dlTitle, hidden: false });
+    el.dataset.download = info.path;
+    return;
+  }
+  el.classList.add("file-ref");
+  const viewable = !info.folder;
+  if (el.tagName === "A") {
+    el.removeAttribute("target");
+    el.removeAttribute("rel");
+    delete el.dataset.preview;
+    delete el.dataset.download;
+    Object.assign(el.dataset, viewable ? { preview: info.path } : { download: info.path });
+    if (!el.title) el.title = viewable ? `查看 ${info.path}` : dlTitle;
+  }
+  const controls = [];
+  if (viewable) {
+    controls.push(h("button.ref-preview", {
+      type: "button",
+      title: `查看 ${info.path}`,
+      ariaLabel: `查看 ${info.path}`,
+      "data-preview": info.path,
+    }, icon("eye")));
+  }
+  controls.push(h("button.ref-download", {
+    type: "button",
+    title: dlTitle,
+    ariaLabel: dlTitle,
+    "data-download": info.path,
+  }, icon("download")));
+  el.after(...controls);
+}
+
+/** 扫描 Markdown 文档中的本地链接并向 `files.locate` 校验，存在时挂载查看与下载按钮。 */
+export async function bindLocalMarkdownLinks(root, session, { baseDir = "", locate = null } = {}) {
+  if (!root || !session) return;
+  const targets = [];
+  for (const el of root.querySelectorAll("a[href]")) {
+    if (el.dataset.ref || el.closest("pre")) continue;
+    const candidate = localLinkCandidate(el.getAttribute("href") ?? "", baseDir);
+    if (!candidate) continue;
+    targets.push({ el, candidate });
+  }
+  if (!targets.length) return;
+  const unique = [...new Set(targets.map((item) => item.candidate))];
+  const query = locate ?? ((sid, paths) => api.call("files.locate", { session: sid, paths }));
+  const found = {};
+  for (let i = 0; i < unique.length; i += 200) {
+    const chunk = unique.slice(i, i + 200);
+    const res = await query(session, chunk).catch(() => null);
+    if (res && typeof res === "object") Object.assign(found, res);
+  }
+  if (!root.isConnected) return;
+  for (const { el, candidate } of targets) {
+    if (el.dataset.ref) continue;
+    const info = found[candidate];
+    if (info) markFileRef(el, info);
+  }
+}
 
 // ---- 懒加载第三方库 ---------------------------------------------------------------
 
@@ -706,7 +840,7 @@ function mountArchive(container, file, session) {
 
 // ---- 统一渲染入口 ----------------------------------------------------------------
 
-export function renderFileBody(container, file, session, { raw = false } = {}) {
+export function renderFileBody(container, file, session, { raw = false, onOpenFile = null, locate = null } = {}) {
   const { kind, path } = file;
   if (kind === "spreadsheet") {
     const extraTools = file.libreoffice
@@ -767,7 +901,41 @@ export function renderFileBody(container, file, session, { raw = false } = {}) {
     return;
   }
   if (kind === "markdown" && !raw) {
-    container.replaceChildren(h("div.viewer-scroll", {}, h("div.markdown.document", { innerHTML: markdown(file.text ?? "") })));
+    const doc = h("div.markdown.document", { innerHTML: markdown(file.text ?? "") });
+    const slashIdx = path.lastIndexOf("/");
+    const baseDir = slashIdx >= 0 ? path.slice(0, slashIdx) : "";
+    bindLocalMarkdownImages(doc, session, { baseDir, stamp: file.stamp });
+    doc.addEventListener("click", (event) => {
+      const preview = event.target.closest?.("[data-preview]");
+      if (preview) {
+        event.preventDefault();
+        onOpenFile?.(preview.dataset.preview);
+        return;
+      }
+      const trigger = event.target.closest?.("[data-download]");
+      if (trigger) {
+        event.preventDefault();
+        downloadPath(session, trigger.dataset.download);
+        return;
+      }
+      const localLink = event.target.closest?.("a[href]");
+      if (localLink && localLinkCandidate(localLink.getAttribute("href") ?? "", baseDir) !== null) {
+        event.preventDefault();
+        toast("工作区内未找到该文件", "warning");
+        return;
+      }
+      const img = event.target.closest?.("img:not(.is-broken)");
+      if (img && img.getAttribute("src") && !img.closest("a[href], button")) {
+        event.preventDefault();
+        openImageLightbox(img.src, {
+          session,
+          path: img.dataset.resolvedPath || "",
+          onOpenFile,
+        });
+      }
+    });
+    container.replaceChildren(h("div.viewer-scroll", {}, doc));
+    bindLocalMarkdownLinks(doc, session, { baseDir, locate });
     return;
   }
   container.replaceChildren(

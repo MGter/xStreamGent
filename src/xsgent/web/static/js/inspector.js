@@ -110,12 +110,71 @@ function projectTail(row) {
   return row.remote ? `${row.remote}:${name}` : name;
 }
 
+function normalizeSubagentNode(raw, fallbackParentId) {
+  const id = String(raw?.id ?? "");
+  if (!id) return null;
+  const parentId = String(raw?.parentId ?? "") || fallbackParentId;
+  const rawDepth = Number(raw?.depth);
+  const depth = Number.isFinite(rawDepth) && rawDepth >= 1 ? Math.floor(rawDepth) : 1;
+  return {
+    id,
+    parentId,
+    depth,
+    label: String(raw?.label ?? "").trim() || id.slice(-8),
+    description: String(raw?.description ?? ""),
+    model: String(raw?.model ?? ""),
+    role: String(raw?.role ?? ""),
+    status: "running",
+    state: String(raw?.state ?? "") || "运行中",
+    phaseKind: String(raw?.phaseKind ?? "") || "executing",
+    detail: String(raw?.detail ?? ""),
+    elapsed: typeof raw?.elapsed === "number" && Number.isFinite(raw.elapsed) ? raw.elapsed : null,
+    syncedAt: typeof raw?.syncedAt === "number" ? raw.syncedAt : performance.now(),
+  };
+}
+
+/** 将同一主会话下的子代理列表按 parentId 做先序树遍历，附带嵌套深度与末项标记。 */
+function flattenSubagentTree(sessionId, items) {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const childrenOf = new Map();
+  const roots = [];
+  for (const item of items) {
+    const pid = item.parentId;
+    if (!pid || pid === sessionId || pid === item.id || !byId.has(pid)) {
+      roots.push(item);
+    } else {
+      if (!childrenOf.has(pid)) childrenOf.set(pid, []);
+      childrenOf.get(pid).push(item);
+    }
+  }
+  const result = [];
+  const visited = new Set();
+  const walk = (list, treeDepth, ancestorHasMore) => {
+    list.forEach((node, idx) => {
+      if (visited.has(node.id)) return;
+      visited.add(node.id);
+      const isLast = idx === list.length - 1;
+      result.push({ node, treeDepth, isLast, ancestorHasMore });
+      const kids = childrenOf.get(node.id);
+      if (kids?.length) walk(kids, treeDepth + 1, [...ancestorHasMore, !isLast]);
+    });
+  };
+  walk(roots, 1, []);
+  for (const item of items) {
+    if (!visited.has(item.id)) {
+      result.push({ node: item, treeDepth: 1, isLast: true, ancestorHasMore: [] });
+    }
+  }
+  return result;
+}
+
 export class Inspector {
   constructor(host, {
     types,
     onPanelChange,
     onOpenFile,
     onOpenSession,
+    onOpenSubagent,
     onNewSession,
     onPrefetchSession,
     onCollapse,
@@ -128,6 +187,7 @@ export class Inspector {
     this.onPanelChange = onPanelChange;
     this.onOpenFile = onOpenFile;
     this.onOpenSession = onOpenSession;
+    this.onOpenSubagent = onOpenSubagent;
     this.onNewSession = onNewSession;
     this.onPrefetchSession = onPrefetchSession;
     this.onCollapse = onCollapse;
@@ -141,6 +201,7 @@ export class Inspector {
     this.#saveTimers = new Map();
     this.#loadLocalStates();
     this.launchers = new Set(); // 当前打开的 launcher 实例
+    this.collapsedTaskGroups = new Set(); // 启动器里手动折叠了子代理子树的主会话 id
     this.taskLive = new Map(); // sessionId -> { live, syncedAt }
     this.taskTick = 0;
     this.gitChanges = [];
@@ -466,7 +527,11 @@ export class Inspector {
 
       const allSessions = (this.getSessions() ?? []).filter((row) => !row.archived);
       const currentId = state.meta?.id ?? "";
-      const subagents = this.getSubagents() ?? [];
+      const currentAllSubs = this.getSubagents() ?? [];
+      const currentRunningSubs = currentAllSubs.filter((sa) => sa.status === "running");
+      const currentFinishedSubIds = new Set(
+        currentAllSubs.filter((sa) => sa.status && sa.status !== "running").map((sa) => sa.id)
+      );
 
       const resolveLive = (row) => {
         const pushed = this.taskLive.get(row.id);
@@ -485,116 +550,270 @@ export class Inspector {
               staged: 0,
               queued: 0,
               runningSubagents: 0,
+              subagents: [],
             },
             syncedAt: performance.now(),
           };
         }
         return {
-          live: { state: "idle", unread: false, phaseKind: "idle", label: "空闲", detail: "", elapsed: null, staged: 0, queued: 0, runningSubagents: 0 },
+          live: { state: "idle", unread: false, phaseKind: "idle", label: "空闲", detail: "", elapsed: null, staged: 0, queued: 0, runningSubagents: 0, subagents: [] },
           syncedAt: performance.now(),
         };
       };
 
-      const activeCards = [];
+      const activeGroups = [];
       const activeIds = new Set();
       let hasRunning = false;
       let hasUnread = false;
 
-      const activePriority = (st, unread) => {
+      const activePriority = (st, unread, hasKids) => {
         if (st === "approval") return 0;
         if (st === "running") return 1;
+        if (hasKids) return 1.5;
         if (unread && st === "failed") return 2;
         if (unread) return 3;
         return 4;
       };
 
-      for (const row of allSessions) {
+      // 若当前主会话有运行中子代理但不在列表中（如刚新建），自动补入作为父节点避免孤儿子行
+      const sessionCandidates = [...allSessions];
+      if (currentRunningSubs.length && currentId && !allSessions.some((row) => row.id === currentId)) {
+        sessionCandidates.unshift({
+          id: currentId,
+          title: state.meta?.title || "新会话",
+          place: state.meta?.place || state.meta?.root || "",
+          workspace: state.meta?.root || "",
+          remote: state.meta?.remote || null,
+          updated: Date.now() / 1000,
+          live: null,
+          badge: null,
+        });
+      }
+
+      for (const row of sessionCandidates) {
         const entry = resolveLive(row);
         const live = entry.live;
+        const isCurrent = row.id === currentId;
         const isRunning = live.state === "running" || live.state === "approval";
-        const isUnread = Boolean(live.unread) && row.id !== currentId;
-        if (!isRunning && !isUnread) continue;
-        if (isRunning) hasRunning = true;
+        const isUnread = Boolean(live.unread) && !isCurrent;
+
+        // 合并后端 live.subagents 与当前会话实时 getSubagents()（按 id 去重，过滤已结束的残影）
+        const mergedMap = new Map();
+        if (Array.isArray(live.subagents)) {
+          for (const raw of live.subagents) {
+            if (raw?.status && raw.status !== "running") continue;
+            if (isCurrent && raw?.id && currentFinishedSubIds.has(raw.id)) continue;
+            const norm = normalizeSubagentNode({ ...raw, syncedAt: entry.syncedAt }, row.id);
+            if (norm) mergedMap.set(norm.id, norm);
+          }
+        }
+        if (isCurrent && currentRunningSubs.length) {
+          const subSyncedAt = performance.now();
+          for (const raw of currentRunningSubs) {
+            const norm = normalizeSubagentNode({ ...raw, syncedAt: subSyncedAt }, row.id);
+            if (!norm) continue;
+            const prev = mergedMap.get(norm.id);
+            if (prev) {
+              mergedMap.set(norm.id, {
+                ...prev,
+                ...norm,
+                parentId: norm.parentId && norm.parentId !== row.id ? norm.parentId : prev.parentId,
+                depth: Math.max(prev.depth, norm.depth),
+                description: norm.description || prev.description,
+                model: norm.model || prev.model,
+                role: norm.role || prev.role,
+                detail: norm.detail || prev.detail,
+                elapsed: norm.elapsed !== null ? norm.elapsed : prev.elapsed,
+                syncedAt: norm.elapsed !== null ? norm.syncedAt : prev.syncedAt,
+              });
+            } else {
+              mergedMap.set(norm.id, norm);
+            }
+          }
+        }
+        const children = [...mergedMap.values()];
+        const hasChildren = children.length > 0;
+        if (!isRunning && !isUnread && !hasChildren) continue;
+        if (isRunning || hasChildren) hasRunning = true;
         if (isUnread) hasUnread = true;
         activeIds.add(row.id);
+
         const title = row.title === row.id.slice(-8) ? "新会话" : row.title;
         const proj = projectTail(row);
-        const label = live.label || TASK_PHASE_LABELS[live.phaseKind] || (isRunning ? "运行中" : "已完成");
+        const displayState = !isRunning && !isUnread && hasChildren ? "running" : live.state;
+        const displayPhaseKind = !isRunning && !isUnread && hasChildren ? "delegating" : live.phaseKind;
+        const label = !isRunning && !isUnread && hasChildren
+          ? "子代理运行中"
+          : (live.label || TASK_PHASE_LABELS[live.phaseKind] || (isRunning ? "运行中" : "已完成"));
         const detail = live.detail || (isUnread ? "待查看结果" : "");
         const extras = [];
-        if (live.runningSubagents > 0) extras.push(`${live.runningSubagents} 子代理`);
         if (live.staged > 0) extras.push(`暂存 ${live.staged}`);
         if (live.queued > 0) extras.push(`排队 ${live.queued}`);
-        activeCards.push({
-          kind: "session",
+        activeGroups.push({
           id: row.id,
-          priority: activePriority(live.state, isUnread),
+          priority: activePriority(live.state, isUnread, hasChildren),
           updated: row.updated,
           title,
           proj,
-          state: live.state,
-          phaseKind: live.phaseKind,
+          state: displayState,
+          phaseKind: displayPhaseKind,
           label,
           detail,
           extras,
           elapsed: isRunning ? live.elapsed : null,
           syncedAt: entry.syncedAt,
           isUnread,
-          isCurrent: row.id === currentId,
+          isCurrent,
+          children,
           onclick: () => this.onOpenSession(row.id),
           onhover: () => this.onPrefetchSession?.(row.id),
         });
       }
 
-      for (const sa of subagents) {
-        if (sa.status !== "running") continue;
-        hasRunning = true;
-        activeCards.push({
-          kind: "agent",
-          id: `sa:${sa.id}`,
-          priority: 1.5,
-          updated: Date.now() / 1000,
-          title: `${sa.label} · ${sa.description || "子代理"}`,
-          proj: "子代理",
-          state: "running",
-          phaseKind: sa.phaseKind || "executing",
-          label: sa.state || "运行中",
-          detail: sa.detail || "",
-          extras: sa.model ? [sa.model] : [],
-          elapsed: typeof sa.elapsed === "number" ? sa.elapsed : null,
-          syncedAt: performance.now(),
-          isUnread: false,
-          isCurrent: false,
-          onclick: () => pick("agents"),
-          onhover: null,
-        });
-      }
-
-      activeCards.sort((a, b) => a.priority - b.priority || b.updated - a.updated);
+      activeGroups.sort((a, b) => a.priority - b.priority || b.updated - a.updated);
       const filteredActive = needle
-        ? activeCards.filter((item) => `${item.title} ${item.proj} ${item.label} ${item.detail}`.toLowerCase().includes(needle))
-        : activeCards;
+        ? activeGroups.map((group) => {
+          const masterMatch = `${group.title} ${group.proj} ${group.label} ${group.detail} 主`.toLowerCase().includes(needle);
+          const matchedChildren = masterMatch
+            ? group.children
+            : group.children.filter((ch) => `${ch.label} ${ch.description} ${ch.model} ${ch.role} ${ch.state} ${ch.detail} 子`.toLowerCase().includes(needle));
+          if (!masterMatch && !matchedChildren.length) return null;
+          return { ...group, children: matchedChildren, forceExpanded: !masterMatch && matchedChildren.length > 0 };
+        }).filter(Boolean)
+        : activeGroups;
+
+      const statePillCls = (st) => (
+        st === "approval" ? "approval"
+          : st === "running" ? "running"
+          : st === "failed" ? "error"
+          : st === "done" ? "done"
+          : st === "cancelled" ? "cancelled"
+          : "idle"
+      );
+
+      const renderElapsedNode = (elapsed, syncedAt, { fallback = null } = {}) => {
+        if (elapsed !== null && elapsed !== undefined) {
+          const text = formatElapsed(Math.max(0, elapsed + (performance.now() - syncedAt) / 1000));
+          return h("span.ov-task-time", {
+            "data-elapsed-base": String(elapsed),
+            "data-elapsed-sync": String(syncedAt),
+          }, text);
+        }
+        return fallback;
+      };
+
+      const buildChildRow = (group, entry) => {
+        const { node, treeDepth, isLast, ancestorHasMore } = entry;
+        const guides = ancestorHasMore
+          .map((hasMore, idx) => (hasMore ? h("span.ov-tree-guide", { style: `--guide-col:${idx + 1}`, ariaHidden: "true" }) : null))
+          .filter(Boolean);
+        const childTitle = node.description ? `${node.label} · ${node.description}` : node.label;
+        const footParts = [];
+        if (node.model) footParts.push(h("span.ov-task-child-model", {}, node.model));
+        if (node.detail) footParts.push(h("span.ov-task-detail", {}, `› ${node.detail}`));
+        const timeEl = renderElapsedNode(node.elapsed, node.syncedAt);
+        const tip = [
+          `子代理 ${node.label}`,
+          node.description,
+          [node.model, node.state].filter(Boolean).join(" · "),
+          node.detail,
+        ].filter(Boolean).join("\n");
+        return h("button.ov-box-row.ov-task-child-row" + (isLast ? ".is-last" : ""), {
+          type: "button",
+          style: `--depth:${treeDepth}`,
+          title: tip,
+          onclick: () => (this.onOpenSubagent ? this.onOpenSubagent(group.id, node.id) : this.onOpenSession(group.id)),
+        },
+        ...guides,
+        h("div.ov-task-child-head", {},
+          h("span.ov-sub-dot", { ariaHidden: "true" }),
+          h("span.ov-role-tag.is-sub", {}, "子"),
+          h("span.ov-task-child-title", {}, childTitle),
+          h("span.ov-task-pill.is-compact.running", {},
+            taskPhaseGlyph(node.phaseKind),
+            h("span", {}, node.state))),
+        (footParts.length || timeEl)
+          ? h("div.ov-task-child-foot", {},
+            h("span.ov-task-sub", {}, ...footParts),
+            timeEl)
+          : null);
+      };
+
+      const buildActiveGroup = (group) => {
+        const pillCls = statePillCls(group.state);
+        const hasKids = group.children.length > 0;
+        const collapsed = hasKids && !group.forceExpanded && this.collapsedTaskGroups.has(group.id);
+        const rightMeta = renderElapsedNode(group.elapsed, group.syncedAt, {
+          fallback: group.isUnread
+            ? h("span.ov-task-check", {}, "待查看")
+            : h("span.ov-task-time", {}, relativeTime(group.updated)),
+        });
+        const subParts = [];
+        if (group.detail) subParts.push(h("span.ov-task-detail", {}, `› ${group.detail}`));
+        subParts.push(h("span.ov-task-proj", {}, group.proj));
+        if (group.extras?.length) subParts.push(h("span.ov-task-extra", {}, group.extras.join(" · ")));
+
+        const toggleBtn = hasKids
+          ? h("button.ov-task-child-toggle", {
+            type: "button",
+            ariaExpanded: String(!collapsed),
+            title: collapsed ? "展开运行中子代理" : "折叠运行中子代理",
+            onclick: (event) => {
+              event.stopPropagation();
+              if (this.collapsedTaskGroups.has(group.id)) this.collapsedTaskGroups.delete(group.id);
+              else this.collapsedTaskGroups.add(group.id);
+              render();
+            },
+          }, `${collapsed ? "▸" : "▾"} ${group.children.length} 子代理`)
+          : null;
+
+        const mainProps = {
+          type: "button",
+          className: "ov-task-master-main",
+          title: `${group.title}\n${group.proj} · ${group.label}${group.detail ? `\n${group.detail}` : ""}`,
+          onclick: group.onclick,
+          onpointerenter: group.onhover,
+          onfocus: group.onhover,
+        };
+
+        const masterEl = h(
+          "div.ov-task-master.state-" + pillCls + (group.isUnread ? ".is-unread" : "") + (group.isCurrent ? ".is-current" : ""),
+          {
+            onclick: (event) => {
+              if (event.target.closest?.("button")) return;
+              group.onclick();
+            },
+          },
+          h("button", mainProps,
+            taskStatusGlyph(group.state),
+            h("span.ov-role-tag.is-master", {}, "主"),
+            h("span.ov-task-title", {}, group.title),
+            group.isCurrent ? h("span.ov-current-tag", {}, "当前") : null,
+            h("span.ov-task-pill." + pillCls, {},
+              taskPhaseGlyph(group.phaseKind),
+              h("span", {}, group.label))),
+          h("div.ov-task-foot.ov-task-master-foot", {},
+            h("span.ov-task-sub", {}, ...subParts),
+            toggleBtn,
+            rightMeta));
+
+        const treeRows = hasKids && !collapsed ? flattenSubagentTree(group.id, group.children) : [];
+        const childrenEl = treeRows.length
+          ? h("div.ov-task-children", {}, ...treeRows.map((entry) => buildChildRow(group, entry)))
+          : null;
+
+        return h("div.ov-task-group", {}, masterEl, childrenEl);
+      };
 
       const buildTaskCard = (item, { recent = false } = {}) => {
-        const pillCls = item.state === "approval" ? "approval"
-          : item.state === "running" ? "running"
-          : item.state === "failed" ? "error"
-          : item.state === "done" ? "done"
-          : item.state === "cancelled" ? "cancelled"
-          : "idle";
-        const elapsedText = item.elapsed !== null && item.elapsed !== undefined
-          ? formatElapsed(Math.max(0, item.elapsed + (performance.now() - item.syncedAt) / 1000))
-          : "";
+        const pillCls = statePillCls(item.state);
         const rightMeta = recent
           ? h("span.ov-task-time", {}, relativeTime(item.updated))
-          : elapsedText
-            ? h("span.ov-task-time", {
-              "data-elapsed-base": String(item.elapsed),
-              "data-elapsed-sync": String(item.syncedAt),
-            }, elapsedText)
-            : item.isUnread
+          : renderElapsedNode(item.elapsed, item.syncedAt, {
+            fallback: item.isUnread
               ? h("span.ov-task-check", {}, "待查看")
-              : h("span.ov-task-time", {}, relativeTime(item.updated));
+              : h("span.ov-task-time", {}, relativeTime(item.updated)),
+          });
         const subParts = [];
         if (!recent && item.detail) {
           subParts.push(h("span.ov-task-detail", {}, `› ${item.detail}`));
@@ -624,12 +843,15 @@ export class Inspector {
             rightMeta));
       };
 
-      // 无运行且无待查看任务时自动隐藏该区块
+      // 无运行且无待查看任务时自动隐藏该区块；最多展示 6 个主会话组（每组自带其运行中子树）
       if (filteredActive.length) {
+        const masterCount = filteredActive.length;
+        const childCount = filteredActive.reduce((sum, g) => sum + g.children.length, 0);
+        const countLabel = childCount > 0 ? `${masterCount} 主 · ${childCount} 子` : String(masterCount);
         const headingText = hasRunning && hasUnread ? "正在运行 · 待查看" : hasRunning ? "正在运行" : "待查看";
         sections.push(h("div.ov-group.ov-tasks-active", {},
-          h("div.ov-heading", {}, h("span", {}, headingText), h("span.ov-count", {}, String(filteredActive.length))),
-          h("div.ov-box.ov-task-box.is-active", {}, ...filteredActive.slice(0, 6).map((item) => buildTaskCard(item)))));
+          h("div.ov-heading", {}, h("span", {}, headingText), h("span.ov-count", {}, countLabel)),
+          h("div.ov-box.ov-task-box.is-active", {}, ...filteredActive.slice(0, 6).map((group) => buildActiveGroup(group)))));
       }
 
       // 最近任务：排除当前会话和已在上方活跃框的会话，留 3 个快速跳转槽位

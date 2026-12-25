@@ -4,9 +4,9 @@
 import { api, state } from "./api.js";
 import { getAvatarVersion, renderAvatarButton, syncAvatarsIn } from "./avatars.js";
 import { confirmBox } from "./dialogs.js";
-import { downloadPath, downloadTitle } from "./download.js";
-import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, markdown, openMenu, saveFile, store, toast } from "./util.js";
-import { isPreviewablePath } from "./viewer.js";
+import { downloadPath } from "./download.js";
+import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
+import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
 
 // 空会话里的起手建议：点一下填进输入框，不直接发送
 const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
@@ -118,16 +118,36 @@ function bubbleTailSvg(side) {
   return svg;
 }
 
-/** 点击消息里的图片缩略图时打开全屏预览弹层。 */
-function openImageLightbox(url) {
-  const dialog = h("dialog.image-lightbox", {
-    onclick: (event) => { if (event.target === dialog) dialog.close(); },
-  },
-    h("img", { src: url, alt: "图片预览" }),
-    iconButton("close", "关闭预览", () => dialog.close(), "lightbox-close"));
-  dialog.addEventListener("close", () => dialog.remove());
-  document.body.append(dialog);
-  dialog.showModal();
+const SUBAGENT_NOTICE_KINDS = {
+  "开始": { kind: "started", badge: "派出", mark: "" },
+  "完成": { kind: "completed", badge: "完成", mark: "✓" },
+  "超时": { kind: "timeout", badge: "超时", mark: "◷" },
+  "失败": { kind: "failed", badge: "失败", mark: "✕" },
+  "已取消": { kind: "cancelled", badge: "已取消", mark: "–" },
+};
+
+/** 解析单行子代理生命周期 notice（兼容全角/半角冒号与括号，拆分模型/思考胶囊）。 */
+export function parseSubagentNotice(text) {
+  if (typeof text !== "string") return null;
+  const line = text.trim();
+  if (!line || line.includes("\n")) return null;
+  const match = /^子代理\s+(\S+)\s+(开始|完成|超时|失败|已取消)[：:]\s*(.*)$/.exec(line);
+  if (!match) return null;
+  const [, label, verb, rawBody] = match;
+  const info = SUBAGENT_NOTICE_KINDS[verb];
+  if (!info) return null;
+  let description = rawBody.trim();
+  let meta = "";
+  const metaMatch = /[（(]\s*((?:模型|思考)[：:][^）)]+)\s*[）)]\s*$/.exec(description);
+  if (metaMatch) {
+    description = description.slice(0, metaMatch.index).trim();
+    meta = metaMatch[1]
+      .split(/\s*[·•]\s*/)
+      .map((part) => part.replace(/^(?:模型|思考)[：:]\s*/, "").trim())
+      .filter(Boolean)
+      .join(" · ");
+  }
+  return { label, verb, kind: info.kind, badge: info.badge, mark: info.mark, description, meta };
 }
 
 /** 读取 File 为适合发送的 data URI；超大图或非常见格式在浏览器端转为 ≤2048px 的 JPEG/PNG。 */
@@ -317,16 +337,52 @@ function toolNode(item, load, folded, downloadable = false) {
   return node;
 }
 
-function systemNode(item) {
-  const icon = { info: "◈", notice: "!", warning: "⚠", error: "✗" }[item.level] ?? "◈";
+function systemNode(item, { chat = null } = {}) {
+  const glyph = { info: "◈", notice: "!", warning: "⚠", error: "✗" }[item.level] ?? "◈";
   const [first, ...rest] = item.text.split("\n");
+  if (item.level === "notice" && !rest.length) {
+    const parsed = parseSubagentNotice(item.text);
+    if (parsed) {
+      const statusEl = parsed.kind === "started"
+        ? h("span.sa-ev-icon", { ariaHidden: "true" }, icon("agents"))
+        : h("span.sa-ev-mark", { ariaHidden: "true" }, parsed.mark);
+      const tipParts = [`子代理 ${parsed.label} ${parsed.verb}`];
+      if (parsed.description) tipParts.push(parsed.description);
+      if (parsed.meta) tipParts.push(parsed.meta);
+      const tip = tipParts.join(" · ");
+      const content = [
+        statusEl,
+        h("span.sa-ev-badge", {}, parsed.badge),
+        h("span.sa-ev-label", {}, parsed.label),
+        parsed.description ? h("span.sa-ev-desc", { title: parsed.description }, parsed.description) : null,
+        parsed.meta ? h("span.sa-ev-meta", { title: parsed.meta }, parsed.meta) : null,
+      ];
+      const card = chat
+        ? h("button.subagent-event-card", {
+          type: "button",
+          title: `${tip}\n点击在右侧「子代理」面板定位`,
+          onclick: () => chat.hooks.openSubagent?.(chat, { label: parsed.label }),
+        }, ...content)
+        : h("div.subagent-event-card", { title: tip }, ...content);
+      return h(`div.system.notice.subagent-event.sa-ev-${parsed.kind}`, {}, card);
+    }
+  }
   const thinking = first.startsWith("💭");
   const stepUsage = Boolean(item.stepUsage) || /^耗时\s+\S+\s*·\s*↑\s*/.test(first);
   const kind = "system." + item.level + (thinking ? ".thinking" : "") + (stepUsage ? ".step-usage" : "");
-  if (!rest.length) return h("div." + kind, {}, `${icon} ${first}`);
+  const isAlert = item.level === "notice" || item.level === "warning" || item.level === "error";
+  if (!rest.length) {
+    if (isAlert) return h("div." + kind, {}, h("div.system-card", {}, `${glyph} ${first}`));
+    return h("div." + kind, {}, `${glyph} ${first}`);
+  }
   // 思考过程与短的命令输出直接展开；系统提示词等长文折叠
   const open = item.open ?? (rest.length <= 14 && !first.includes("点击展开"));
-  return h("details." + kind, { open }, h("summary", {}, thinking ? first : `${icon} ${first}`), h("pre", {}, rest.join("\n")));
+  const details = h(
+    isAlert ? "details.system-card" : "details." + kind,
+    { open },
+    h("summary", {}, thinking ? first : `${glyph} ${first}`),
+    h("pre", {}, rest.join("\n")));
+  return isAlert ? h("div." + kind, {}, details) : details;
 }
 
 function isProcessItem(item) {
@@ -431,7 +487,7 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
     const cls = "div.usage" + (item.final ? ".is-final" : "") + (item.intermediate ? ".is-intermediate" : "");
     return h(cls, {}, "✻ " + item.text);
   }
-  if (item.kind === "system") return systemNode(item);
+  if (item.kind === "system") return systemNode(item, { chat });
   const user = item.kind === "user";
   const rating = !user ? (item.feedback || "") : "";
   const feedbackBar = !user && chat && (item.ratable || rating)
@@ -498,38 +554,13 @@ const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join(
 /** 行内代码或链接里的写法是否值得去问服务端“这是不是工作区里的文件”；不像路径的返回 null。 */
 function refCandidate(el) {
   if (el.dataset.refCandidate) return el.dataset.refCandidate;
-  let text = el.textContent;
   if (el.tagName === "A") {
-    const href = el.getAttribute("href") ?? "";
-    if (/^(?!file:)([a-z][a-z0-9+.-]*:|\/\/|#)/i.test(href)) return null; // 网址、锚点
-    try { text = decodeURIComponent(href.split(/[?#]/)[0]); } catch { return null; }
+    return localLinkCandidate(el.getAttribute("href") ?? "");
   }
-  text = text.trim();
+  const text = (el.textContent ?? "").trim();
   if (!text || text.length > 300 || /[\s<>"'`|*?$;&(){}=,!]/.test(text) || /^[-@]/.test(text)) return null;
   if (/^[\d.]+$/.test(text) || !/[\p{L}\p{N}]/u.test(text)) return null; // 版本号、纯符号
   return text;
-}
-
-/** 确认是工作区里的文件或目录：给它配上下载按钮；可预览文件再配预览按钮。 */
-function markRef(el, info) {
-  const title = downloadTitle(info);
-  el.dataset.ref = info.path;
-  if (el.dataset.refCandidate) { // 工具行上预留的按钮
-    Object.assign(el, { title, ariaLabel: title, hidden: false });
-    el.dataset.download = info.path;
-    return;
-  }
-  el.classList.add("file-ref");
-  const previewable = !info.folder && isPreviewablePath(info.path);
-  if (el.tagName === "A") {
-    Object.assign(el.dataset, previewable ? { preview: info.path } : { download: info.path });
-  }
-  const controls = [];
-  if (previewable) {
-    controls.push(h("button.ref-preview", { type: "button", title: `预览 ${info.path}`, ariaLabel: `预览 ${info.path}`, "data-preview": info.path }, icon("eye")));
-  }
-  controls.push(h("button.ref-download", { type: "button", title, ariaLabel: title, "data-download": info.path }, icon("download")));
-  el.after(...controls);
 }
 
 export class ChatPane {
@@ -752,7 +783,7 @@ export class ChatPane {
     this.unseen = 0; // 往上翻看期间新来的条目数
     this.jump = h("button.jump", { type: "button", hidden: true, title: "回到最新（输入框里按 Ctrl+End）", onclick: () => this.toBottom() });
     this.transcriptWrap = h("div.transcript-wrap", {}, this.transcript, this.jump);
-    // 下载与预览按钮随流式重排与面板切换复用：统一在 transcriptWrap 上代理点击
+    // 下载、预览按钮与 Markdown 图片灯箱随流式重排与面板切换复用：统一在 transcriptWrap 上代理点击
     this.transcriptWrap.addEventListener("click", (event) => {
       if (!this.transcript || !this.transcript.contains(event.target)) return;
       const preview = event.target.closest?.("[data-preview]");
@@ -762,9 +793,26 @@ export class ChatPane {
         return;
       }
       const trigger = event.target.closest?.("[data-download]");
-      if (!trigger) return;
-      event.preventDefault();
-      downloadPath(this.session, trigger.dataset.download);
+      if (trigger) {
+        event.preventDefault();
+        downloadPath(this.session, trigger.dataset.download);
+        return;
+      }
+      const localLink = event.target.closest?.(".body.markdown a[href]");
+      if (localLink && localLinkCandidate(localLink.getAttribute("href") ?? "") !== null) {
+        event.preventDefault();
+        toast("工作区内未找到该文件", "warning");
+        return;
+      }
+      const img = event.target.closest?.(".body.markdown img:not(.is-broken)");
+      if (img && img.getAttribute("src") && !img.closest("a[href], button")) {
+        event.preventDefault();
+        openImageLightbox(img.src, {
+          session: this.session,
+          path: img.dataset.resolvedPath || "",
+          onOpenFile: (p) => this.hooks.openViewer?.(p, this.session),
+        });
+      }
     });
     this.suggestions = h("div.suggestions", { hidden: true });
     this.processQuickBtn = h("button.icon-button.quick-toggle", {
@@ -1406,6 +1454,7 @@ export class ChatPane {
       const node = itemNode(item, { chat: this, folded: this.folded });
       this.nodes.set(item.id, { item, node });
       this.nodeItems.set(node, item);
+      this.#resolveLocalImages(node);
       this.#collectRefs(node);
       if (isProcessItem(item)) {
         if (!group) {
@@ -1634,13 +1683,20 @@ export class ChatPane {
 
   // ---- 提到的文件 ----------------------------------------------------------------
 
+  #resolveLocalImages(node) {
+    if (!this.session) return;
+    for (const body of node.querySelectorAll(".body.markdown")) {
+      bindLocalMarkdownImages(body, this.session);
+    }
+  }
+
   #collectRefs(node) {
     for (const el of node.querySelectorAll(".body.markdown code, .body.markdown a[href], [data-ref-candidate]")) {
       if (el.dataset.ref || el.closest("pre")) continue;
       const candidate = refCandidate(el);
       if (!candidate) continue;
       const info = this.refs.get(candidate);
-      if (info) markRef(el, info);
+      if (info) markFileRef(el, info);
       else if (info === undefined) this.refQueue.add(candidate);
     }
   }
@@ -1649,8 +1705,9 @@ export class ChatPane {
     if (this.refQueue.size) this.refTimer ||= setTimeout(() => this.locateRefs(), 120);
   }
 
-  /** 给消息里提到的工作区文件配下载按钮：行内代码、相对链接，以及读写文件的工具行。 */
+  /** 给消息里提到的工作区文件配查看与下载按钮，并解析 Markdown 本地图片。 */
   decorate(node) {
+    this.#resolveLocalImages(node);
     this.#collectRefs(node);
     this.#scheduleLocateRefs();
   }
@@ -1749,7 +1806,10 @@ export class ChatPane {
     if (this.pendingPrefix.some((item) => item.kind === "tool" && item.status !== "running")) return true;
     for (const { item, node } of this.nodes.values()) {
       if (item.kind === "tool" && item.status !== "running" && node._detailsOpen && !node._detailsOpen()) return true;
-      if (item.kind === "system" && node.matches?.("details") && !node.open) return true;
+      if (item.kind === "system") {
+        const details = node.matches?.("details") ? node : node.querySelector?.("details.system-card");
+        if (details && !details.open) return true;
+      }
     }
     return false;
   }
@@ -1765,7 +1825,10 @@ export class ChatPane {
     }
     for (const { item, node } of this.nodes.values()) {
       if (item.kind === "tool" && item.status !== "running") node._setDetailsOpen?.(expand, true);
-      if (item.kind === "system" && node.matches?.("details")) node.open = expand;
+      if (item.kind === "system") {
+        const details = node.matches?.("details") ? node : node.querySelector?.("details.system-card");
+        if (details) details.open = expand;
+      }
     }
   }
 

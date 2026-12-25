@@ -291,13 +291,51 @@ class View:
             return {"kind": "staged", "text": f"暂存 {len(self.staged)}"}
         return None
 
+    def _running_subagents_payload(self) -> list[dict[str, Any]]:
+        """零磁盘 IO 收集当前会话所有运行中子代理摘要，顺序与 ``_subagent_rows`` 一致。"""
+        now_mono = time.monotonic()
+        items: list[dict[str, Any]] = []
+        for child_id, row in reversed(list(self.session.subagents.items())):
+            if not isinstance(row, dict) or str(row.get("status", "")) != "running":
+                continue
+            child_session = self.session.subagent_sessions.get(child_id)
+            parent_id, depth = _subagent_parent_and_depth(self.session, child_id, row)
+            started_mono = row.get("started_mono")
+            elapsed = (
+                round(max(0.0, now_mono - float(started_mono)), 1)
+                if isinstance(started_mono, int | float) and not isinstance(started_mono, bool)
+                else None
+            )
+            detail = str(row.get("detail") or "")
+            label = str(
+                row.get("label")
+                or (child_session.label if child_session is not None else "")
+                or child_id[-8:]
+            )
+            items.append(
+                {
+                    "id": child_id,
+                    "parentId": parent_id,
+                    "depth": depth,
+                    "label": label,
+                    "description": str(row.get("description") or ""),
+                    "model": str(row.get("model") or ""),
+                    "role": str(row.get("role") or ""),
+                    "status": "running",
+                    "state": subagent_state(row)[0],
+                    "phaseKind": _infer_subagent_phase_kind(
+                        "running", row.get("phase"), detail, None
+                    ),
+                    "detail": detail,
+                    "elapsed": elapsed,
+                }
+            )
+        return items
+
     def live_payload(self) -> dict[str, Any]:
         """任务卡实时摘要（供右侧新建面板「正在运行 / 待查看 / 最近任务」展示，零磁盘开销）。"""
-        running_subagents = sum(
-            1
-            for row in self.session.subagents.values()
-            if isinstance(row, dict) and str(row.get("status", "")) == "running"
-        )
+        subagents = self._running_subagents_payload()
+        running_subagents = len(subagents)
         if self.approvals:
             head = self.approvals[0].payload
             tool_name = str(head.get("tool") or head.get("title") or "").strip()
@@ -311,6 +349,7 @@ class View:
                 "staged": len(self.staged),
                 "queued": len(self.queue),
                 "runningSubagents": running_subagents,
+                "subagents": subagents,
             }
         if self.running:
             st = self.renderer.status_payload()
@@ -337,6 +376,7 @@ class View:
                 "staged": len(self.staged),
                 "queued": len(self.queue),
                 "runningSubagents": running_subagents,
+                "subagents": subagents,
             }
         if self.unread:
             failed = self.state == "failed"
@@ -350,6 +390,7 @@ class View:
                 "staged": len(self.staged),
                 "queued": len(self.queue),
                 "runningSubagents": running_subagents,
+                "subagents": subagents,
             }
         if self.state in ("failed", "cancelled"):
             return {
@@ -362,6 +403,7 @@ class View:
                 "staged": len(self.staged),
                 "queued": len(self.queue),
                 "runningSubagents": running_subagents,
+                "subagents": subagents,
             }
         if self.staged:
             return {
@@ -374,6 +416,7 @@ class View:
                 "staged": len(self.staged),
                 "queued": len(self.queue),
                 "runningSubagents": running_subagents,
+                "subagents": subagents,
             }
         return {
             "state": "idle",
@@ -385,7 +428,68 @@ class View:
             "staged": 0,
             "queued": len(self.queue),
             "runningSubagents": running_subagents,
+            "subagents": subagents,
         }
+
+
+def _infer_subagent_phase_kind(
+    status: str,
+    phase: Any,
+    detail: str,
+    latest_tool: tuple[str, Any, str] | None = None,
+) -> str:
+    """根据子代理状态、阶段、当前细节与最近工具推断统一的 phaseKind。"""
+    if status == "completed":
+        return "done"
+    if status in ("failed", "timeout"):
+        return "error"
+    if status == "cancelled":
+        return "done"
+    phase_enum: StatusPhase | None = phase if isinstance(phase, StatusPhase) else None
+    if phase_enum is None and isinstance(phase, str) and phase:
+        with contextlib.suppress(ValueError):
+            phase_enum = StatusPhase(phase)
+    if phase_enum is StatusPhase.THINKING or phase_enum is StatusPhase.COMPACTING:
+        return StatusActivity.THINKING.value
+    if phase_enum is StatusPhase.RESPONDING:
+        return StatusActivity.RESPONDING.value
+    if phase_enum is StatusPhase.AWAITING_APPROVAL:
+        return StatusActivity.AWAITING_APPROVAL.value
+    if phase_enum is StatusPhase.EVALUATING:
+        return StatusActivity.VERIFYING.value
+    if phase_enum is StatusPhase.TOOL_RUNNING:
+        if latest_tool is not None and latest_tool[2] == "running":
+            return activity_for_tool(latest_tool[0], latest_tool[1])[0].value
+        if detail.strip():
+            token = detail.strip().split()[0]
+            return activity_for_tool(token)[0].value
+        return StatusActivity.EXECUTING.value
+    return StatusActivity.THINKING.value
+
+
+def _subagent_parent_and_depth(
+    session: Session,
+    child_id: str,
+    row: dict[str, Any],
+) -> tuple[str, int]:
+    """统一提取子代理的直接父会话 id 与委派树深度（最小为 1）。"""
+    child_session = session.subagent_sessions.get(child_id)
+    raw_parent = (
+        child_session.parent_id
+        if child_session is not None and child_session.parent_id
+        else row.get("parent_id")
+    )
+    parent_id = raw_parent if isinstance(raw_parent, str) and raw_parent else session.id
+    if child_session is not None and child_session.depth >= 1:
+        depth = child_session.depth
+    else:
+        raw_depth = row.get("depth")
+        depth = (
+            raw_depth
+            if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and raw_depth >= 1
+            else 1
+        )
+    return parent_id, depth
 
 
 def _text(args: dict[str, Any], name: str, default: str = "") -> str:
@@ -2192,32 +2296,7 @@ class Hub:
         detail: str,
         latest_tool: tuple[str, Any, str] | None,
     ) -> str:
-        if status == "completed":
-            return "done"
-        if status in ("failed", "timeout"):
-            return "error"
-        if status == "cancelled":
-            return "done"
-        phase_enum: StatusPhase | None = phase if isinstance(phase, StatusPhase) else None
-        if phase_enum is None and isinstance(phase, str) and phase:
-            with contextlib.suppress(ValueError):
-                phase_enum = StatusPhase(phase)
-        if phase_enum is StatusPhase.THINKING or phase_enum is StatusPhase.COMPACTING:
-            return StatusActivity.THINKING.value
-        if phase_enum is StatusPhase.RESPONDING:
-            return StatusActivity.RESPONDING.value
-        if phase_enum is StatusPhase.AWAITING_APPROVAL:
-            return StatusActivity.AWAITING_APPROVAL.value
-        if phase_enum is StatusPhase.EVALUATING:
-            return StatusActivity.VERIFYING.value
-        if phase_enum is StatusPhase.TOOL_RUNNING:
-            if latest_tool is not None and latest_tool[2] == "running":
-                return activity_for_tool(latest_tool[0], latest_tool[1])[0].value
-            if detail.strip():
-                token = detail.strip().split()[0]
-                return activity_for_tool(token)[0].value
-            return StatusActivity.EXECUTING.value
-        return StatusActivity.THINKING.value
+        return _infer_subagent_phase_kind(status, phase, detail, latest_tool)
 
     def _inspect_child_messages(
         self,
@@ -2338,9 +2417,12 @@ class Hub:
                 if isinstance(raw_duration, int | float) and not isinstance(raw_duration, bool)
                 else elapsed
             )
+            parent_id, depth = _subagent_parent_and_depth(view.session, child_id, row)
             rows.append(
                 {
                     "id": child_id,
+                    "parentId": parent_id,
+                    "depth": depth,
                     "status": status,
                     "state": subagent_state(row)[0],
                     "label": str(row.get("label", "")),
@@ -2357,7 +2439,7 @@ class Hub:
                     "error": str(row.get("error") or ""),
                     "role": str(row.get("role") or ""),
                     "phase": phase_str,
-                    "phaseKind": self._subagent_phase_kind(status, raw_phase, detail, latest_tool),
+                    "phaseKind": _infer_subagent_phase_kind(status, raw_phase, detail, latest_tool),
                     "detail": detail,
                     "turnCount": turn_count,
                     "toolCount": tool_count,
@@ -2440,7 +2522,17 @@ class Hub:
                     if rows != view.subagents:
                         view.subagents = rows
                         self._publish(view, {"type": "subagents", "rows": rows})
-                if view.running or view.approvals or view.unread or view.staged:
+                has_running_subagent = any(
+                    isinstance(r, dict) and str(r.get("status", "")) == "running"
+                    for r in view.session.subagents.values()
+                )
+                if (
+                    view.running
+                    or view.approvals
+                    or view.unread
+                    or view.staged
+                    or has_running_subagent
+                ):
                     live = view.live_payload()
                     tasks_payload[view.session.id] = live
                     tasks_sig[view.session.id] = (
@@ -2452,6 +2544,20 @@ class Hub:
                         live["staged"],
                         live["queued"],
                         live["runningSubagents"],
+                        tuple(
+                            (
+                                s["id"],
+                                s["parentId"],
+                                s["depth"],
+                                s["phaseKind"],
+                                s["state"],
+                                s["detail"],
+                                s["label"],
+                                s["description"],
+                                s["model"],
+                            )
+                            for s in live["subagents"]
+                        ),
                     )
             if tasks_sig != self._last_task_status_sig:
                 self._last_task_status_sig = tasks_sig

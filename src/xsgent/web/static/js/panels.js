@@ -4,7 +4,7 @@ import { api, callHere, state } from "./api.js";
 import { chooseFolder, confirmBox, promptText, scheduleDialog } from "./dialogs.js";
 import { downloadPath } from "./download.js";
 import { hintsOpen, isEditable } from "./hints.js";
-import { showSubagents as renderSubagents } from "./subagents.js";
+import { focusSubagent as focusSubagentInPanel, showSubagents as renderSubagents } from "./subagents.js";
 import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, relativeTime, store, toast } from "./util.js";
 import { renderFileBody } from "./viewer.js";
 
@@ -771,7 +771,7 @@ function showFile(file, raw = false) {
     iconButton("download", "下载", () => downloadPath(session, path)),
     iconButton("refresh", "刷新", () => openFile(path)));
   const host = h("div.inline-viewer");
-  renderFileBody(host, file, session, { raw });
+  renderFileBody(host, file, session, { raw, onOpenFile: (target) => openFile(target) });
   filesBody.replaceChildren(host);
   if (filesPanel.isConnected && !filesPanel.contains(document.activeElement)) {
     filesPanel.focus({ preventScroll: true });
@@ -1196,5 +1196,9 @@ async function previewUntracked(path) {
 
 export function showSubagents(rows) {
   renderSubagents(rows, agentsPanel);
+}
+
+export function focusSubagent(target) {
+  return focusSubagentInPanel(target, agentsPanel);
 }
 

@@ -12,7 +12,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, store, toast, worksInTerminal } from "./util.js";
 
@@ -111,6 +111,13 @@ const chatHooks = {
   runUi,
   openViewer,
   openMetrics: () => openRightTab("metrics", true),
+  openSubagent(chat, target) {
+    if (chat && chat !== activeChat) layout.focus(chat.pane.id);
+    const sid = chat?.session || state.meta?.id || "";
+    openRightTab("agents", false);
+    showSubagents(subagents.get(sid) ?? []);
+    focusSubagent({ ...target, session: sid });
+  },
   remote: (chat, extra) => remoteDialog(null, extra, chat.leaving()),
 };
 
@@ -188,6 +195,19 @@ const inspector = new Inspector(rightSidebar, {
     revealSession(id, { scroll: true, pulse: true });
     if (id !== chat.session) chat.open(id);
     if (narrow.matches) setRightOpen(false);
+  },
+  async onOpenSubagent(sessionId, childId) {
+    if (!sessionId || !childId) return;
+    const chat = targetChat();
+    layout.focus(chat.pane.id);
+    if (sessionId !== chat.session) {
+      revealSession(sessionId, { scroll: true, pulse: true });
+      await chat.open(sessionId);
+      if (chat.session !== sessionId) return;
+    }
+    openRightTab("agents", false);
+    showSubagents(subagents.get(sessionId) ?? []);
+    focusSubagent({ id: childId, session: sessionId });
   },
   onNewSession: () => {
     const c = targetChat();
