@@ -370,6 +370,8 @@ export async function settingsDialog() {
   const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
   const defaultBase = (api) => kinds.find((kind) => kind.id === api)?.baseUrl ?? "";
   data.providers = data.providers ?? [];
+  data.apiKey = "";
+  data.apiKeyName = data.providers.find((item) => item.id === "default")?.name ?? "";
   for (const provider of data.providers) {
     // 密钥只写不读：界面管理的来源从空输入开始，绝不回填服务端的任何密钥字段
     if (provider.id !== "default" && provider.source !== "config") provider.apiKey = "";
@@ -397,7 +399,7 @@ export async function settingsDialog() {
   };
   const refresh = async (event) => {
     event.target.disabled = true;
-    const names = await attempt(api.call("settings.models", { baseUrl: data.baseUrl, proxy: data.proxy }));
+    const names = await attempt(api.call("settings.models", { baseUrl: data.baseUrl, proxy: data.proxy, apiKey: data.apiKey }));
     event.target.disabled = false;
     if (names) { fillModels(names); toast(`${names.length} 个可选模型`); }
   };
@@ -600,13 +602,8 @@ function providerEditor(data, { defaultBase, addModels }) {
   const providerLabel = (provider) => provider.name?.trim() || provider.id || "未命名";
   const baseUrlOf = (provider) => (isDefault(provider) ? data.baseUrl ?? "" : provider.baseUrl ?? "");
   const keyStatus = (provider) => {
-    if (isDefault(provider)) {
-      return provider.hasKey
-        ? `密钥：沿用配置${provider.keyPreview ? `（${provider.keyPreview}）` : "（已设置）"}`
-        : "密钥：沿用配置（未设置）";
-    }
-    if (provider.apiKey) return "密钥：将保存新填写的密钥";
-    if (provider.apiKeyEnv) return `密钥：环境变量 ${provider.apiKeyEnv}`;
+    if (provider.apiKeyEnv && !isDefault(provider)) return `密钥：环境变量 ${provider.apiKeyEnv}`;
+    if (isDefault(provider) ? data.apiKey : provider.apiKey) return "新 Key 待保存";
     if (provider.hasKey) return `密钥：已保存（${provider.keyPreview || "••••"}）`;
     return "密钥：未设置";
   };
@@ -625,7 +622,7 @@ function providerEditor(data, { defaultBase, addModels }) {
     return `${base} · ${keyStatus(provider)} · ${modelsSummary(provider)}`;
   };
   const formPayload = (provider) => {
-    if (isDefault(provider)) return { id: "default", api: data.api, baseUrl: data.baseUrl ?? "" };
+    if (isDefault(provider)) return { id: "default", api: data.api, baseUrl: data.baseUrl ?? "", apiKey: data.apiKey };
     return {
       id: provider.id ?? "",
       name: provider.name ?? "",
@@ -667,12 +664,12 @@ function providerEditor(data, { defaultBase, addModels }) {
     refs.result.replaceChildren();
     const node = renderResult(results.get(provider));
     if (node) refs.result.append(node);
-    refs.modelsBtn.disabled = busyWith(provider, "models");
-    refs.testBtn.disabled = busyWith(provider, "test");
+    refs.modelsBtn.disabled = refs.testBtn.disabled = busy.has(provider);
   };
   const paintSummary = (provider) => {
     const refs = refsByProvider.get(provider);
     if (!refs) return;
+    refs.title.textContent = providerLabel(provider);
     refs.summary.textContent = summaryText(provider);
     refs.apiTag.textContent = apiLabel(isDefault(provider) ? data.api : provider.api);
   };
@@ -684,6 +681,7 @@ function providerEditor(data, { defaultBase, addModels }) {
     paint(provider);
     try {
       const reply = await callHere("providers.models", { provider: formPayload(provider) });
+      if (!results.has(provider)) return;
       const names = Array.isArray(reply?.models) ? reply.models : [];
       results.set(provider, { kind: "models", models: names });
       if (providers.includes(provider)) {
@@ -692,6 +690,7 @@ function providerEditor(data, { defaultBase, addModels }) {
       }
       toast(`获取到 ${names.length} 个模型`);
     } catch (error) {
+      if (!results.has(provider)) return;
       results.set(provider, { kind: "models", error: error.message });
       toast(error.message, "error");
     } finally {
@@ -706,9 +705,11 @@ function providerEditor(data, { defaultBase, addModels }) {
     paint(provider);
     try {
       const payload = await callHere("providers.test", { provider: formPayload(provider) });
+      if (!results.has(provider)) return;
       results.set(provider, { kind: "test", payload });
       toast(`连通性测试：${payload.summary ?? (payload.ok ? "通过" : "失败")}`, payload.ok ? "info" : "error");
     } catch (error) {
+      if (!results.has(provider)) return;
       results.set(provider, { kind: "test", error: error.message });
       toast(error.message, "error");
     } finally {
@@ -726,6 +727,26 @@ function providerEditor(data, { defaultBase, addModels }) {
     refsByProvider.delete(provider);
     if (editing === provider) editing = null;
     draw();
+  };
+
+  const keyFields = (provider) => {
+    const target = isDefault(provider) ? data : provider;
+    const name = h("input", {
+      value: provider.name ?? "", placeholder: "例如 工作账号",
+      oninput: () => {
+        provider.name = name.value;
+        if (isDefault(provider)) data.apiKeyName = name.value;
+        paintSummary(provider);
+      },
+    });
+    const key = h("input", {
+      type: "password", autocomplete: "off", value: target.apiKey,
+      placeholder: provider.hasKey ? "留空沿用已保存的 Key" : "粘贴 API Key",
+      oninput: () => { target.apiKey = key.value; paintSummary(provider); },
+    });
+    return h("div.provider-form-row", {},
+      h("label", {}, h("span", {}, "Key 名称"), name),
+      h("label", {}, h("span", {}, "API Key"), key));
   };
 
   const defaultControls = (provider) => {
@@ -755,21 +776,13 @@ function providerEditor(data, { defaultBase, addModels }) {
       paintSummary(provider);
     };
     return h("div.fields.provider-form", {},
+      keyFields(provider),
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "接口形式"), select),
-        h("label", {}, h("span", {}, "API Base URL（与“模型与网络”里的地址是同一项）"), baseInput)),
-      h("p.dim", {}, "默认来源的密钥沿用配置文件里的 api_key / api_key_env；界面不显示明文，也不提供读取。"));
+        h("label", {}, h("span", {}, "API Base URL（与模型与网络同步）"), baseInput)));
   };
 
   const editForm = (provider) => {
-    const idInput = h("input", {
-      value: provider.id ?? "", placeholder: "relay",
-      oninput: () => { provider.id = idInput.value; paintSummary(provider); },
-    });
-    const nameInput = h("input", {
-      value: provider.name ?? "", placeholder: "留空显示 id",
-      oninput: () => { provider.name = nameInput.value; paintSummary(provider); },
-    });
     const apiSelect = h("select", {}, ...kinds.map((kind) => h("option", { value: kind.id }, `${kind.label}（${kind.id}）`)));
     apiSelect.value = provider.api ?? kinds[0]?.id ?? "";
     const baseInput = h("input", {
@@ -789,13 +802,6 @@ function providerEditor(data, { defaultBase, addModels }) {
       baseInput.placeholder = nextDefault;
       paintSummary(provider);
     };
-    const keyPlaceholder = provider.hasKey
-      ? `已保存${provider.keyPreview ? `（${provider.keyPreview}）` : ""}，留空沿用`
-      : "未设置密钥；填写后保存（或改用环境变量）";
-    const keyInput = h("input", {
-      type: "password", autocomplete: "off", value: provider.apiKey ?? "", placeholder: keyPlaceholder,
-      oninput: () => { provider.apiKey = keyInput.value; paintSummary(provider); },
-    });
     const envInput = h("input", {
       value: provider.apiKeyEnv ?? "", placeholder: "例如 RELAY_API_KEY",
       oninput: () => { provider.apiKeyEnv = envInput.value; paintSummary(provider); },
@@ -816,68 +822,70 @@ function providerEditor(data, { defaultBase, addModels }) {
       onchange: () => { provider.enabled = enabledInput.checked; },
     });
     return h("div.fields.provider-form", {},
-      h("label", {}, h("span", {}, "来源 id（小写字母、数字、连字符、下划线；也是模型名前缀）"), idInput),
-      h("label", {}, h("span", {}, "显示名（留空显示 id）"), nameInput),
+      keyFields(provider),
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "接口形式"), apiSelect),
         h("label", {}, h("span", {}, "API Base URL（留空用该接口默认地址）"), baseInput)),
-      h("div.provider-form-row", {},
-        h("label", {}, h("span", {}, "API Key（只写不读，留空沿用已保存的）"), keyInput),
-        h("label", {}, h("span", {}, "API Key 环境变量名（可选，优先于上面的密钥）"), envInput)),
+      h("label", {}, h("span", {}, "环境变量名（可选，优先于 API Key）"), envInput),
       h("label", {}, h("span", {}, "模型列表"), modelsInput),
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "最大输出 Token（可选）"), maxInput),
         h("label.check", {}, enabledInput, h("span", {}, "启用这个来源"))),
-      h("p.dim", {}, "密钥只写不读：界面不会回显已保存的密钥，留空即沿用；保存或测试时用上面表单当前的值。"));
+      h("small.dim", {}, `模型全名：${provider.id}/模型名 · 改名不会改变前缀`));
   };
 
   const renderCard = (provider, { defaultCard = false } = {}) => {
     const canEdit = editable(provider);
     const apiTag = h("span.badge", {}, apiLabel(defaultCard ? data.api : provider.api));
     const sourceTag = h("span.badge", {},
-      defaultCard ? "默认 · 沿用配置文件密钥" : isConfig(provider) ? "config.toml · 只读" : "界面管理");
+      defaultCard ? "默认" : isConfig(provider) ? "config.toml · 只读" : `${provider.id}/`);
+    const title = h("b");
     const summary = h("div.provider-summary.dim");
-    const toggle = canEdit
+    const toggle = canEdit && editing !== provider
       ? h("input", {
         type: "checkbox", checked: Boolean(provider.enabled), title: "启用/停用这个来源", ariaLabel: "启用这个来源",
         onchange: () => { provider.enabled = toggle.checked; },
       })
-      : h("span.badge", {}, provider.enabled ? "已启用" : "已停用");
+      : isConfig(provider) ? h("span.badge", {}, provider.enabled ? "已启用" : "已停用") : null;
     const modelsBtn = button("获取模型", () => runModels(provider));
-    const testBtn = button("测试", () => runTest(provider));
+    const testBtn = button("测试连接", () => runTest(provider), "provider-test");
     const actions = h("div.provider-actions", {},
       canEdit ? button(editing === provider ? "收起" : "编辑", () => { editing = editing === provider ? null : provider; draw(); }) : null,
       modelsBtn, testBtn,
       canEdit ? button("删除", () => remove(provider), "danger") : null);
-    const result = h("div.provider-result-wrap");
-    const card = h("div.provider-card", {},
+    const result = h("div.provider-result-wrap", { role: "status" });
+    const card = h("div.provider-card", {
+      oninput: () => { if (results.delete(provider)) paint(provider); },
+    },
       h("div.provider-head", {},
         toggle,
-        h("b", {}, defaultCard ? "默认来源" : providerLabel(provider)),
-        !defaultCard && provider.name && provider.name !== provider.id ? h("span.dim", {}, `（${provider.id}）`) : null,
+        title,
         apiTag, sourceTag, h("span.spacer"), actions),
       summary,
       defaultCard ? defaultControls(provider) : canEdit && editing === provider ? editForm(provider) : null,
-      canEdit && editing !== provider ? h("div.dim", {}, "来源 id 同时是模型名前缀（例如 relay/model）；默认来源直接写模型名。") : null,
       result);
-    refsByProvider.set(provider, { summary, apiTag, result, modelsBtn, testBtn });
+    refsByProvider.set(provider, { title, summary, apiTag, result, modelsBtn, testBtn });
     paintSummary(provider);
     paint(provider);
     return card;
   };
 
   const addProvider = () => {
-    let index = 1;
-    while (providers.some((item) => item.id === `provider-${index}`)) index++;
-    const api = kinds[0]?.id ?? "openai-chat";
+    // 不复用刚删除的来源 id，避免留空时继承旧密钥。
+    let id;
+    do {
+      id = `key-${crypto.getRandomValues(new Uint32Array(1))[0].toString(16)}`;
+    } while (providers.some((item) => item.id === id));
+    const api = data.api ?? kinds[0]?.id ?? "openai-chat";
     const draft = {
-      id: `provider-${index}`, name: "", api, apiLabel: apiLabel(api), baseUrl: defaultBase(api),
+      id, name: "", api, apiLabel: apiLabel(api), baseUrl: data.baseUrl || defaultBase(api),
       hasKey: false, keyPreview: "", apiKey: "", apiKeyEnv: "", models: [], available: 0,
       maxOutputTokens: null, enabled: true, source: "ui", readonly: false,
     };
     providers.push(draft);
     editing = draft;
     draw();
+    $(".provider-list .provider-form input", root)?.focus();
   };
 
   const root = h("div.providers");
@@ -886,12 +894,11 @@ function providerEditor(data, { defaultBase, addModels }) {
     const defaultRow = providers.find((provider) => isDefault(provider));
     const others = providers.filter((provider) => !isDefault(provider));
     root.replaceChildren(
-      h("p.dim", {}, "模型全名是「来源 id/模型名」（默认来源直接写模型名）。可以添加多个来源并在「默认模型」里选择；密钥只写不读，留空沿用。config.toml 里的来源在这里只读，保存不会改动它们。"),
+      h("div.provider-section-head", {}, h("b", {}, "API Keys"), h("span.spacer"), button("＋ 添加 API Key", addProvider, "primary")),
+      h("p.dim", {}, "每个来源一把 Key，同一地址可重复添加。留空沿用原密钥，可在保存前测试。"),
       defaultRow ? renderCard(defaultRow, { defaultCard: true }) : null,
-      h("div.provider-section-head", {}, h("b", {}, "其他来源"), h("span.spacer"), button("新增来源", addProvider)),
-      others.length
-        ? h("div.provider-list", {}, others.map((provider) => renderCard(provider)))
-        : h("p.dim", {}, "还没有其他模型来源。点「新增来源」添加。"));
+      ...(others.length ? [h("b", {}, "其他来源"),
+        h("div.provider-list", {}, others.map((provider) => renderCard(provider)))] : []));
   }
   draw();
   return [root];

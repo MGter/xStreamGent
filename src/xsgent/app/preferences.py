@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 from xsgent.agent.session import Session, SessionError, SessionStore
 from xsgent.config import (
@@ -21,7 +21,7 @@ from xsgent.config import (
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     AuxModelsConfig,
     Settings,
-    load_saved_providers,
+    load_provider_store,
     merge_providers,
     normalize_model_name,
     normalize_reasoning_effort,
@@ -401,7 +401,16 @@ def save_settings(base: Settings, settings: Settings) -> None:
 
 def _with_saved_providers(settings: Settings) -> Settings:
     """用 providers.json 里的界面来源覆盖设置中的 UI 来源；config.toml 里的来源保留。"""
-    saved = load_saved_providers()
+    default, saved = load_provider_store()
+    if default:
+        settings = settings.model_copy(
+            update={
+                "api_key": SecretStr(default["api_key"])
+                if "api_key" in default
+                else settings.api_key,
+                "api_key_name": default.get("api_key_name", settings.api_key_name),
+            }
+        )
     if not saved:
         return settings
     fixed = tuple(provider for provider in settings.providers if provider.source == "config")

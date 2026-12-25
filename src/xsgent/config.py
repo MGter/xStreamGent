@@ -298,6 +298,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(frozen=True)  # 创建后不允许再修改字段
 
     api_key: SecretStr  # 用 SecretStr 包住密钥：打印/日志里只会显示星号；只配了其他来源时为空
+    api_key_name: str = ""
     base_url: str = DEFAULT_BASE_URL  # 接口地址，默认值是上面的常量
     api: str = DEFAULT_API_KIND  # 默认来源（上面两项）的接口形式
     providers: tuple[ProviderConfig, ...] = ()  # 其余模型来源（config.toml 与设置界面）
@@ -959,27 +960,48 @@ def providers_path() -> Path:
     return xsgent_home() / "providers.json"
 
 
-def load_saved_providers() -> tuple[ProviderConfig, ...]:
+def load_provider_store() -> tuple[dict[str, str], tuple[ProviderConfig, ...]]:
     """读取界面保存的来源；文件不存在、损坏或其中某条不合法时跳过，不影响启动。"""
     try:
         data = json.loads(providers_path().read_text(encoding="utf8"))
     except (OSError, ValueError):
-        return ()
-    items = data.get("providers") if isinstance(data, dict) else None
+        return {}, ()
+    if not isinstance(data, dict):
+        return {}, ()
+    default = data.get("default")
+    fields: dict[str, str] = {}
+    if isinstance(default, dict):
+        for field in ("api_key", "api_key_name"):
+            value = default.get(field)
+            if isinstance(value, str) and value.strip():
+                fields[field] = value.strip()
+    items = data.get("providers")
     providers: list[ProviderConfig] = []
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict):
             with contextlib.suppress(ValueError):
                 providers.append(build_provider(item, source="ui"))
-    return tuple(providers)
+    return fields, tuple(providers)
 
 
-def save_providers(providers: Sequence[ProviderConfig]) -> None:
+def load_saved_providers() -> tuple[ProviderConfig, ...]:
+    return load_provider_store()[1]
+
+
+def save_providers(
+    providers: Sequence[ProviderConfig], *, api_key: SecretStr | None = None, api_key_name: str = ""
+) -> None:
     """把界面管理的来源写进 providers.json（先写临时文件再替换，权限 0600）。
 
     这是 providers.json 的唯一写入点；写在 config.toml 里的来源不归这里管，不会被写进去。
     """
+    default, _ = load_provider_store()
+    if api_key:
+        default["api_key"] = api_key.get_secret_value()
+    if api_key_name:
+        default["api_key_name"] = api_key_name
     payload = {
+        "default": default,
         "providers": [
             {
                 "id": provider.id,
@@ -995,7 +1017,7 @@ def save_providers(providers: Sequence[ProviderConfig]) -> None:
             }
             for provider in providers
             if provider.source != "config"
-        ]
+        ],
     }
     path = providers_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1032,7 +1054,7 @@ def default_provider(settings: Settings) -> ProviderConfig:
     """顶层 base_url / api_key 对应的隐含来源。"""
     return ProviderConfig(
         id=DEFAULT_PROVIDER_ID,
-        name="默认",
+        name=settings.api_key_name or "默认",
         api=settings.api,
         base_url=settings.base_url,
         api_key=settings.api_key if settings.api_key.get_secret_value() else None,
@@ -1370,8 +1392,9 @@ def load_settings(
     path = config_path() if path is None else path  # 默认用标准配置路径
     file_cfg = _load_config_file(path)  # 先把配置文件读进字典
 
-    api_key = _pick(env, API_KEY_ENV, file_cfg, "api_key")  # 查找 API key
-    providers = merge_providers(_parse_providers(file_cfg), load_saved_providers())
+    default, saved = load_provider_store()
+    api_key = default.get("api_key") or _pick(env, API_KEY_ENV, file_cfg, "api_key")
+    providers = merge_providers(_parse_providers(file_cfg), saved)
     if require_model and not api_key and not any(provider.enabled for provider in providers):
         # 顶层没有 key、也没有配别的模型来源：无法调用模型，直接报错
         raise ConfigError(
@@ -1537,6 +1560,7 @@ def load_settings(
     # 创建配置对象；SecretStr 把明文 key 包起来，避免被意外打印出来
     return Settings(
         api_key=SecretStr(api_key or ""),
+        api_key_name=default.get("api_key_name", ""),
         base_url=base_url,
         api=api,
         providers=providers,

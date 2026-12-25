@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from pydantic import SecretStr
 
 from xsgent import persona
 from xsgent.app import providers as provider_service
@@ -71,6 +73,8 @@ class SettingsSaveRequest:
     disabled_skills: Iterable[str] | None = None
     soul: str | None = None
     user_profile: str | None = None
+    api_key: str = field(default="", repr=False)
+    api_key_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,7 +200,13 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
         request.proxy,
         request.judge_model,
     )
-    choices: dict[str, Any] = {}
+    api_key = SecretStr(request.api_key.strip()) if request.api_key.strip() else None
+    api_key_name = request.api_key_name.strip()
+    credentials = {
+        "api_key": api_key or current.api_key,
+        "api_key_name": api_key_name or current.api_key_name,
+    }
+    choices: dict[str, Any] = dict(credentials)
 
     if request.api is not _SENTINEL:
         if request.api not in API_KINDS:
@@ -326,8 +336,13 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
     if validated_disabled_skills is not None:
         feat.save_disabled_skills(validated_disabled_skills)
 
+    base = base.model_copy(update=credentials)
+    if managed is None and (api_key or api_key_name):
+        managed = tuple(p for p in current.providers if p.source == "ui")
     if managed is not None:
-        new_base = provider_service.apply_providers(base, managed)
+        new_base = provider_service.apply_providers(
+            base, managed, api_key=api_key, api_key_name=api_key_name
+        )
         settings = settings.model_copy(update={"providers": new_base.providers})
     else:
         new_base = base
@@ -344,8 +359,9 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
     if request.user_profile is not None:
         persona.write_text(persona.user_profile_path(), request.user_profile)
 
-    refresh_models = (settings.base_url, settings.providers) != (
+    refresh_models = (settings.base_url, settings.api_key, settings.providers) != (
         current.base_url,
+        current.api_key,
         current.providers,
     )
     merged_keys = load_keymap() if validated_keys is not None else dict(DEFAULT_KEYS)

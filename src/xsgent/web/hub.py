@@ -20,6 +20,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
+from pydantic import SecretStr
+
 from xsgent import __version__, model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
@@ -2965,13 +2967,16 @@ class Hub:
         base_url = _text(args, "baseUrl").strip()
         if not base_url.startswith(("http://", "https://")):
             raise HubError("请先填写有效的 API Base URL")
+        trial = self.settings
+        if key := _text(args, "apiKey").strip():
+            trial = trial.model_copy(update={"api_key": SecretStr(key)})
         await model_catalog.fetch_models(
-            self.base, base_url=base_url, proxy=_text(args, "proxy").strip()
+            trial, base_url=base_url, proxy=_text(args, "proxy").strip()
         )
         return model_catalog.model_choices(self.settings, base_url)
 
     def _provider_form(self, args: dict[str, Any]) -> ProviderConfig:
-        """设置页里正在编辑的一个来源（可以还没保存）；默认来源只认地址与接口形式。"""
+        """设置页里正在编辑的一个来源（可以还没保存）；默认来源密钥留空时沿用。"""
         form = args.get("provider")
         if not isinstance(form, dict):
             raise HubError("参数 provider 不合法")
@@ -2982,7 +2987,10 @@ class Hub:
             }
             if update["api"] not in API_KINDS or not update["base_url"].startswith("http"):
                 raise HubError("请先填写有效的 API 地址与接口形式")
-            return default_provider(self.settings).model_copy(update=update)
+            provider = default_provider(self.settings).model_copy(update=update)
+            if key := _text(form, "apiKey").strip():
+                provider = provider.model_copy(update={"api_key": SecretStr(key)})
+            return provider
         return provider_service.parse_provider(form, self.settings.providers)
 
     async def op_providers__models(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -3006,6 +3014,8 @@ class Hub:
             "current": self.settings,
             "model": _text(args, "model"),
             "base_url": _text(args, "baseUrl"),
+            "api_key": _text(args, "apiKey"),
+            "api_key_name": _text(args, "apiKeyName"),
             "proxy": _text(args, "proxy"),
             "judge_model": _text(args, "judgeModel"),
             "user_name": _text(args, "userName"),

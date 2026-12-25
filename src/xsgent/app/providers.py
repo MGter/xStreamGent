@@ -16,6 +16,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import SecretStr
+
 from xsgent import model_catalog
 from xsgent.config import (
     API_DEFAULT_BASE_URLS,
@@ -136,9 +138,15 @@ def parse_providers(
     return tuple(result)
 
 
-def apply_providers(settings: Settings, managed: Sequence[ProviderConfig]) -> Settings:
+def apply_providers(
+    settings: Settings,
+    managed: Sequence[ProviderConfig],
+    *,
+    api_key: SecretStr | None = None,
+    api_key_name: str = "",
+) -> Settings:
     """保存界面管理的来源，返回带上它们的新设置（config.toml 里的来源保持不变）。"""
-    save_providers(managed)
+    save_providers(managed, api_key=api_key, api_key_name=api_key_name)
     fixed = [provider for provider in settings.providers if provider.source == "config"]
     return settings.model_copy(update={"providers": merge_providers(fixed, managed)})
 

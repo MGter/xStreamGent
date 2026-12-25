@@ -443,6 +443,8 @@ async def fetch_models(
     try:
         client = _client(settings, url, proxy)
     except Exception as exc:  # 代理缺协议头、端口不是数字等填写错误（类型随 HTTP 库而异）
+        if isinstance(exc, OpenAIError) and "missing credentials" in str(exc).lower():
+            raise ModelListError("缺少密钥，请在「设置 → 模型来源」填写 API Key 后重试") from exc
         raise ModelListError(f"API 地址或代理不合法：{exc}") from exc
     try:
         models: list[str] = []
