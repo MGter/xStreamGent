@@ -59,6 +59,7 @@ class StatusActivity(StrEnum):
     VERIFYING = "verifying"  # 测试 / 构建 / lint 命令或 /goal 评估
     DELEGATING = "delegating"  # subagent / swarm
     COMPACTING = "compacting"  # 压缩上下文
+    WAITING = "waiting"  # 回合内短等待（sleep）
     AWAITING_APPROVAL = "awaiting_approval"  # 阻塞在审批（动画停，计时暂停）
 
 
@@ -83,6 +84,7 @@ _ACTIVITY_LABELS = {
     StatusActivity.VERIFYING: "验证中",
     StatusActivity.DELEGATING: "委派中",
     StatusActivity.COMPACTING: "压缩上下文",
+    StatusActivity.WAITING: "等待中",
     StatusActivity.AWAITING_APPROVAL: "等待审批",
 }
 
@@ -98,6 +100,7 @@ _ACTIVITY_PHASES = {
     StatusActivity.VERIFYING: StatusPhase.TOOL_RUNNING,
     StatusActivity.DELEGATING: StatusPhase.TOOL_RUNNING,
     StatusActivity.COMPACTING: StatusPhase.COMPACTING,
+    StatusActivity.WAITING: StatusPhase.TOOL_RUNNING,
     StatusActivity.AWAITING_APPROVAL: StatusPhase.AWAITING_APPROVAL,
 }
 
@@ -122,6 +125,7 @@ _ACTIVITY_DETAIL_ACTIVITIES = frozenset(
         StatusActivity.EXECUTING,
         StatusActivity.VERIFYING,
         StatusActivity.DELEGATING,
+        StatusActivity.WAITING,
         StatusActivity.AWAITING_APPROVAL,
     }
 )
@@ -144,6 +148,7 @@ _DELEGATING_FRAMES = ("⇢   ", " ⇢  ", "  ⇢ ", "   ⇢", "  ⇢ ", " ⇢  "
 _EXECUTING_FRAMES = ("▹··", "·▹·", "··▹")
 _VERIFYING_FRAMES = tuple("◴◷◶◵")
 _SEARCHING_FRAMES = tuple("◜◝◞◟")
+_WAITING_FRAMES = ("·  ", "·· ", "···", " ··", "  ·", "   ")
 _RESPONDING_FRAMES = tuple(SPINNER_UNICODE)
 _ASCII_FRAMES = tuple(SPINNER_ASCII)
 
@@ -158,6 +163,7 @@ ACTIVITY_FRAMES_UNICODE: dict[StatusActivity, tuple[str, ...]] = {
     StatusActivity.VERIFYING: _VERIFYING_FRAMES,
     StatusActivity.DELEGATING: _DELEGATING_FRAMES,
     StatusActivity.COMPACTING: _RESPONDING_FRAMES,
+    StatusActivity.WAITING: _WAITING_FRAMES,
     StatusActivity.AWAITING_APPROVAL: ("⏸",),
 }
 
@@ -173,6 +179,7 @@ ACTIVITY_STATIC_UNICODE: dict[StatusActivity, str] = {
     StatusActivity.VERIFYING: "◴",
     StatusActivity.DELEGATING: "⇢",
     StatusActivity.COMPACTING: "◌",
+    StatusActivity.WAITING: "◷",
     StatusActivity.AWAITING_APPROVAL: "⏸",
 }
 
@@ -655,6 +662,19 @@ def activity_for_tool(
         return StatusActivity.EDITING, detail
     if lowered == "todo_write":
         return StatusActivity.EDITING, "任务清单"
+    if lowered == "sleep":
+        raw_sec = args.get("seconds")
+        sec_text = ""
+        if (
+            isinstance(raw_sec, int | float)
+            and not isinstance(raw_sec, bool)
+            and math.isfinite(raw_sec)
+            and raw_sec > 0
+        ):
+            sec_text = f"{int(raw_sec)}s" if float(raw_sec).is_integer() else f"{raw_sec:g}s"
+        reason = _arg_text(args, "reason")
+        detail = f"{reason} · {sec_text}" if reason and sec_text else (reason or sec_text or "等待")
+        return StatusActivity.WAITING, shorten_detail(detail)
     if lowered == "schedule":
         action = _arg_text(args, "action").lower()
         return (

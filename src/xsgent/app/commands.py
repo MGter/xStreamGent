@@ -553,9 +553,15 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
         can_delegate=can_delegate,
         instruction_cleaning=_instruction_cleaning(settings, session.model or settings.model),
     )
+    from xsgent.agent.sleep_tool import sleep_tool_schema
+
     visible = preview_registry(registry, ctx.extensions)
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-    schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
+    schemas: list[Any] = [
+        *visible.schemas(include_escalation=escalation),
+        todo_tool_schema(),
+        sleep_tool_schema(),
+    ]
     if session.depth == 0:
         from xsgent.agent.scheduler import schedule_tool_schema
 

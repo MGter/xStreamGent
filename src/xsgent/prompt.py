@@ -155,21 +155,37 @@ def build_system_prompt(
     基础规范 → 项目指令 → 人设 → 扩展说明 → 子代理说明 → 环境信息 → 权限状态 → 目标。
     """
     shell = available_tools is None or "run_command" in available_tools
+    has_sleep = available_tools is None or "sleep" in available_tools
     has_schedule = available_tools is None or "schedule" in available_tools
+    has_command_output = available_tools is None or "command_output" in available_tools
     analysis = ""
     if available_tools and "data_analyze" in available_tools:
         analysis += "Use data_analyze for file filtering, grouping and deduplication. "
     if shell:
         analysis += "For complex calculations, run a short Python script with run_command. "
-    schedule_guidance = (
-        "- When the user asks to run something later, periodically, or after waiting N minutes "
-        "(e.g. re-check or summarize after 10 minutes), prefer the built-in schedule tool "
-        '(use kind="once" with delay_seconds for one-shot delays, and session_id="current" '
-        "to continue in the current session) instead of blocking the turn with a long sleep, "
-        "unless the user explicitly asks to configure an OS-level cron or systemd timer.\n"
-        if has_schedule
-        else ""
-    )
+    wait_lines: list[str] = []
+    if has_sleep:
+        shell_sleep_note = ' instead of run_command("sleep ...")' if shell else ""
+        wait_lines.append(
+            "- For short in-turn waits (<= 120s, e.g. waiting for a remote service to start or "
+            "metrics to stabilize), use the built-in sleep tool with a brief reason (it can be "
+            f"woken early by user messages){shell_sleep_note}."
+        )
+        if has_command_output:
+            wait_lines.append(
+                "- To wait for a local background command, prefer "
+                "command_output(job_id=..., wait_seconds=...) over sleep."
+            )
+    if has_schedule:
+        wait_lines.append(
+            "- When the user asks to run something later, periodically, or after waiting N "
+            "minutes (e.g. re-check or summarize after 10 minutes), prefer the built-in schedule "
+            'tool (use kind="once" with delay_seconds for one-shot delays, and '
+            'session_id="current" to continue in the current session) instead of blocking the '
+            "turn with a long sleep, unless the user explicitly asks to configure an OS-level "
+            "cron or systemd timer."
+        )
+    schedule_guidance = ("\n".join(wait_lines) + "\n") if wait_lines else ""
     prompt = SYSTEM_PROMPT.format(
         agent_name=agent_name,
         user_name=user_name,

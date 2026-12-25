@@ -34,6 +34,7 @@ const PHASE_LABELS = {
   executing: "执行中",
   verifying: "校验中",
   delegating: "委派中",
+  waiting: "等待中",
   awaiting_approval: "待审批",
   done: "已完成",
   error: "异常",
@@ -89,6 +90,7 @@ function inferPhaseKind(raw, status, phase, stateText, detail) {
     if (/\b(grep|glob|search|find|list|rg)\b/.test(probe)) return "searching";
     if (/\b(edit|write|patch|replace)\b/.test(probe)) return "editing";
     if (/\b(subagent|swarm|delegate)\b/.test(probe)) return "delegating";
+    if (/\bsleep\b/.test(probe)) return "waiting";
     if (/\b(test|pytest|ruff|pyright|lint|check|verify)\b/.test(probe)) return "verifying";
     return "executing";
   }
@@ -204,6 +206,8 @@ function phaseGlyph(kind) {
       return h("span.sa-spin", { ariaHidden: "true" });
     case "delegating":
       return h("span.sa-delegate-glyph", { ariaHidden: "true" }, "⇢");
+    case "waiting":
+      return h("span.sa-wait-glyph", { ariaHidden: "true" }, "◷");
     case "awaiting_approval":
       return h("span.sa-wait-glyph", { ariaHidden: "true" }, "⏸");
     case "done":

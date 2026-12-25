@@ -1461,6 +1461,9 @@ async def handle_slash_command(
         for tool in registry.list_tools():
             decision = decide_permission(state, tool_name=tool.name)
             renderer.info(f"  - {tool.name} [{labels[decision]}]：{tool.description}")
+        from xsgent.agent.sleep_tool import SLEEP_TOOL_DESCRIPTION, SLEEP_TOOL_NAME
+
+        renderer.info(f"  - {SLEEP_TOOL_NAME} [允许]：{SLEEP_TOOL_DESCRIPTION}")
         if session.depth == 0:
             from xsgent.agent.scheduler import SCHEDULE_TOOL_DESCRIPTION, SCHEDULE_TOOL_NAME
 

@@ -57,6 +57,7 @@ const TASK_PHASE_LABELS = {
   verifying: "校验中",
   delegating: "委派中",
   compacting: "压缩中",
+  waiting: "等待中",
   awaiting_approval: "待审批",
   done: "已完成",
   error: "出错",
@@ -90,6 +91,8 @@ function taskPhaseGlyph(phaseKind) {
       return h("span.sa-spin", { ariaHidden: "true" });
     case "delegating":
       return h("span.sa-delegate-glyph", { ariaHidden: "true" }, "⇢");
+    case "waiting":
+      return h("span.sa-wait-glyph", { ariaHidden: "true" }, "◷");
     case "awaiting_approval":
       return h("span.sa-wait-glyph", { ariaHidden: "true" }, "⏸");
     case "done":

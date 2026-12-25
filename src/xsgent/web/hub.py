@@ -324,6 +324,7 @@ class View:
                 "executing",
                 "verifying",
                 "delegating",
+                "waiting",
             ):
                 detail = self.renderer.last_call.name
             return {
@@ -819,6 +820,7 @@ class Hub:
     def _compute_context_inputs(self, view: View) -> tuple[str, list[Any]]:
         from xsgent.agent.loop import compose_system_prompt
         from xsgent.agent.scheduler import schedule_tool_schema
+        from xsgent.agent.sleep_tool import sleep_tool_schema
         from xsgent.agent.subagent import subagent_tool_schema
         from xsgent.agent.todo import todo_tool_schema
 
@@ -844,7 +846,11 @@ class Hub:
         )
         visible = preview_registry(registry, self._extensions)
         escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
-        schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
+        schemas: list[Any] = [
+            *visible.schemas(include_escalation=escalation),
+            todo_tool_schema(),
+            sleep_tool_schema(),
+        ]
         if session.depth == 0:
             schemas.append(schedule_tool_schema())
         if can_delegate:

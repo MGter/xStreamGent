@@ -186,6 +186,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
         "command_output",
         "command_kill",
         "todo_write",
+        "sleep",
         "schedule",
         "subagent",
         "agent_list",

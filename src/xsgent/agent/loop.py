@@ -74,6 +74,12 @@ from xsgent.agent.scheduler import (  # 定时任务控制面工具
     schedule_tool_schema,
 )
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
+from xsgent.agent.sleep_tool import (  # 回合内短等待工具
+    SLEEP_TOOL_NAME,
+    SleepToolArgs,
+    execute_sleep,
+    sleep_tool_schema,
+)
 from xsgent.agent.stats import prompt_sections, stats_for  # /stats 效率统计
 from xsgent.agent.structured import parse_structured_text, repair_message  # 结构化输出校验
 from xsgent.agent.subagent import (  # 一次性子代理：参数、容量池与提示词
@@ -601,7 +607,7 @@ def compose_system_prompt(
         subagent_note=subagent_note,
         available_tools=(
             {t.name for t in discovery_registry(registry).list_tools()}
-            | {"todo_write"}
+            | {"todo_write", SLEEP_TOOL_NAME}
             | ({SCHEDULE_TOOL_NAME} if session.depth == 0 else set())
             if session.depth or registry.get("run_command") is None
             else None
@@ -754,6 +760,7 @@ class Agent:
             dict(mcp_prompt_notes) if mcp_prompt_notes is not None else {}
         )
         self._take_interjections = take_interjections
+        self._buffered_interjections: list[str] = []
         self._checkpoints = checkpoints
         self._features = features if features is not None else AgentFeatures()
         # 重复读取去重（H10.6）：(路径, offset, limit) → (mtime_ns, size, 首次读取的 call id)。
@@ -1492,6 +1499,7 @@ class Agent:
             include_escalation=session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         )
         tools.append(todo_tool_schema())
+        tools.append(sleep_tool_schema())
         if include_schedule:
             tools.append(schedule_tool_schema())
         if can_delegate:
@@ -2454,17 +2462,36 @@ class Agent:
             for message in reversed(session.messages)
         )
 
+    @staticmethod
+    def _is_system_permission_interjection(text: str) -> bool:
+        return text.startswith("[系统权限变更]") or text.startswith("我已把本会话权限切换为 ")
+
+    def _drain_new_interjections(self) -> None:
+        if self._take_interjections is None:
+            return
+        items = self._take_interjections()
+        if items:
+            self._buffered_interjections.extend(items)
+
+    def _has_pending_user_interjection(self) -> bool:
+        self._drain_new_interjections()
+        return any(
+            not self._is_system_permission_interjection(text)
+            for text in self._buffered_interjections
+        )
+
     def _inject_interjections(self, session: Session) -> None:
         """把回合中用户新输入的消息作为 user 消息插到下一次模型请求之前。
 
         只能插在“工具结果之后、下一次请求之前”：tool_calls 与 tool 结果必须成对相邻。
         """
-        if self._take_interjections is None:
+        self._drain_new_interjections()
+        if not self._buffered_interjections:
             return
-        for text in self._take_interjections():
-            is_sys_perm = text.startswith("[系统权限变更]") or text.startswith(
-                "我已把本会话权限切换为 "
-            )
+        pending = self._buffered_interjections
+        self._buffered_interjections = []
+        for text in pending:
+            is_sys_perm = self._is_system_permission_interjection(text)
             source = "system_permission" if is_sys_perm else "user"
             prefix = "[系统通知]" if is_sys_perm else "[用户在你工作时补充]"
             session.append_message({"role": "user", "content": f"{prefix} {text}"})
@@ -2478,6 +2505,8 @@ class Agent:
 
     def _parallel_safe(self, call: ToolCall) -> bool:
         """只读工具、纯只读 shell 命令与一次性子代理可以和相邻同类调用并发执行。"""
+        if call.name == SLEEP_TOOL_NAME:
+            return False
         if call.name in (
             SUBAGENT_TOOL_NAME,
             AGENT_LIST_TOOL,
@@ -3294,6 +3323,8 @@ class Agent:
             return await self._run_worktree_tool(call, session)
         if call.name == TODO_TOOL_NAME:
             return self._write_todos(call, session)
+        if call.name == SLEEP_TOOL_NAME:
+            return await self._run_sleep_tool(call, session)
         if call.name == SCHEDULE_TOOL_NAME:
             return self._run_schedule_tool(call, session)
         try:
@@ -4098,6 +4129,18 @@ class Agent:
         except WorktreeError as exc:
             return exc.to_tool_message()
         return f"错误：未知 worktree 工具 {call.name}"
+
+    async def _run_sleep_tool(self, call: ToolCall, session: Session) -> str:
+        """执行内置 sleep 工具：短等待 ≤ 120s，只读免审批，可被用户插话提前唤醒。"""
+        try:
+            args = SleepToolArgs.model_validate_json(call.arguments or "{}")
+        except ValidationError as exc:
+            return f"错误：sleep 参数不合法：{exc}"
+        return await execute_sleep(
+            args,
+            allow_schedule_hint=(session.depth == 0),
+            should_wake=self._has_pending_user_interjection,
+        )
 
     def _run_schedule_tool(self, call: ToolCall, session: Session) -> str:
         """执行内置 schedule 工具：仅主会话可调用，只读模式下仅允许 list。"""

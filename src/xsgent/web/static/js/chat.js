@@ -187,7 +187,7 @@ const REDUCED = matchMedia("(prefers-reduced-motion: reduce)");
 const TOUCH_KEY_HINT = "回车换行";
 const DESKTOP_KEY_HINT = "Shift/Alt+Enter、Ctrl+J 换行";
 // 各活动在减动效/不支持 Unicode 时的静态符号（与 status.py 的 ACTIVITY_STATIC_UNICODE 一致）
-const STATIC_GLYPHS = { idle: "·", thinking: "◌", responding: "●", reading: "▱", searching: "⌕", editing: "✎", executing: "▹", verifying: "◴", delegating: "⇢", compacting: "◌", awaiting_approval: "⏸" };
+const STATIC_GLYPHS = { idle: "·", thinking: "◌", responding: "●", reading: "▱", searching: "⌕", editing: "✎", executing: "▹", verifying: "◴", delegating: "⇢", compacting: "◌", waiting: "◷", awaiting_approval: "⏸" };
 // 旧 phase 到活动种类的回退（后端总会带 kind，这里兼容旧状态快照）
 const PHASE_KINDS = { idle: "idle", thinking: "thinking", responding: "responding", tool_running: "executing", awaiting_approval: "awaiting_approval", compacting: "compacting", evaluating: "verifying" };
 // 浏览器能显示盲文字符时用 Unicode 动效，否则退回 |/-\ 字符帧
@@ -237,6 +237,8 @@ function buildGlyph(kind, mode) {
       return h("span.act.act-verifying", {}, h("span.act-ring"));
     case "delegating":
       return h("span.act.act-delegating", {}, h("span.act-node"), h("span.act-link"), h("span.act-node"));
+    case "waiting":
+      return h("span.act.act-waiting", {}, dots());
     default:
       return h("span.act.act-static", {}, staticGlyph());
   }
