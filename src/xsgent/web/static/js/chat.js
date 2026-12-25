@@ -407,7 +407,7 @@ function summarizeProcessItems(items) {
       if (errorTools > 0) parts.push(`${errorTools} 项失败`);
       text = parts.join(" · ");
     } else {
-      text = `执行 ${toolCount} 次工具${errorTools > 0 ? ` · ${errorTools} 项失败` : ""}（点击展开过程）`;
+      text = `执行 ${toolCount} 次工具${errorTools > 0 ? ` · ${errorTools} 项失败` : ""}`;
     }
   } else {
     const parts = [];
