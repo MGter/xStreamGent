@@ -132,6 +132,8 @@ function normalizeRow(raw) {
   const label = String(raw?.label ?? "").trim() || (id ? id.slice(-8) : "subagent");
   return {
     id,
+    parentId: String(raw?.parentId ?? ""),
+    depth: countOrZero(raw?.depth),
     status,
     state: stateText,
     label,
@@ -255,6 +257,7 @@ function ensureController(container) {
     mode: getSavedMode(),
     expandedIds: new Set(),
     selectedId: "",
+    pendingFocus: null, // { id, label, session } — 支持数据到达前登记待定位目标
     traces: new Map(), // childId -> TraceRunner
     cardRefs: new Map(), // childId -> card/lane DOM refs
     elapsedBase: new Map(), // childId -> { serverElapsed, syncedAt }
@@ -1087,6 +1090,53 @@ function switchMode(ctrl, nextMode) {
   render(ctrl);
 }
 
+function findFocusRow(rows, target) {
+  if (!target) return null;
+  if (target.id) {
+    const exact = rows.find((r) => r.id === target.id);
+    if (exact) return exact;
+  }
+  if (target.label) {
+    const matches = rows.filter((r) => r.label === target.label);
+    return matches.find((r) => r.status === "running") ?? matches[0] ?? null;
+  }
+  return null;
+}
+
+function consumePendingFocus(ctrl) {
+  const target = ctrl.pendingFocus;
+  if (!target) return false;
+  if (target.session && target.session !== ctrl.session) return false;
+  const row = findFocusRow(ctrl.rows, target);
+  if (!row) return false;
+  ctrl.pendingFocus = null;
+  toggleExpand(ctrl, row.id, true, { scroll: true });
+  return true;
+}
+
+/** 按 id 或 label 选中、展开并滚动到对应子代理；数据未到达时先登记待定位目标。 */
+export function focusSubagent(target, container) {
+  if (!container || !target || (!target.id && !target.label)) return false;
+  const ctrl = ensureController(container);
+  const activeSession = state.meta?.id ?? "";
+  const targetSession = String(target.session ?? activeSession);
+  if (ctrl.session !== activeSession) {
+    stopAllTraces(ctrl, { remove: true });
+    ctrl.expandedIds.clear();
+    ctrl.selectedId = "";
+    ctrl.elapsedBase.clear();
+    ctrl.cardRefs.clear();
+    ctrl.rows = [];
+    ctrl.session = activeSession;
+  }
+  ctrl.pendingFocus = {
+    id: String(target.id ?? ""),
+    label: String(target.label ?? ""),
+    session: targetSession,
+  };
+  return consumePendingFocus(ctrl);
+}
+
 /**
  * 渲染重设计后的子代理实时可视化面板。
  * 保持键盘焦点、已展开的内部调用轮询、滚动位置与平滑计时。
@@ -1101,6 +1151,9 @@ export function showSubagents(rows, container) {
     stopAllTraces(ctrl, { remove: true });
     ctrl.expandedIds.clear();
     ctrl.selectedId = "";
+    if (ctrl.pendingFocus?.session && ctrl.pendingFocus.session !== activeSession) {
+      ctrl.pendingFocus = null;
+    }
     ctrl.elapsedBase.clear();
     ctrl.cardRefs.clear();
     ctrl.session = activeSession;
@@ -1126,6 +1179,7 @@ export function showSubagents(rows, container) {
   }
 
   render(ctrl);
+  consumePendingFocus(ctrl);
 
   if (hadFocus && !container.contains(document.activeElement)) {
     container.focus({ preventScroll: true });

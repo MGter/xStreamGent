@@ -239,7 +239,7 @@ class QueuedInput:
 
 @dataclass(frozen=True)
 class StagedMessage:
-    """暂存区里的一条待发送消息：不自动插话，本轮结束后保留等待用户补充或发送。"""
+    """暂存区里的一条待发送消息：不自动插话，本轮正常结束后自动按序提交。"""
 
     id: str
     text: str
@@ -2663,7 +2663,7 @@ class XsgentApp(App[None]):
         text: str,
         attachments: tuple[Attachment, ...] = (),
     ) -> StagedMessage:
-        """把消息放进暂存区：不直接插入当前回合，本轮结束后也保留供用户补充。"""
+        """把消息放进暂存区：不直接插入当前回合，本轮正常结束后自动按顺序提交。"""
         view.staged_seq += 1
         item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
         view.staged.append(item)
@@ -2747,17 +2747,23 @@ class XsgentApp(App[None]):
             self.exit()
             return
         background = view is not self._view
-        if background and view.state in ("done", "failed"):
+        next_queued = bool(view.queue and view.state != "cancelled")
+        next_staged = bool(not next_queued and view.staged and view.state == "done")
+        will_continue = next_queued or next_staged
+        if background and view.state in ("done", "failed") and not will_continue:
             view.unread = True
             title = view.session.title or view.session.id[-8:]
             verdict = "出错" if view.state == "failed" else "已完成"
             self.notify(f"后台会话「{title}」{verdict}")
-        if view.queue and view.state != "cancelled":
+        if next_queued:
             nxt = view.queue.popleft()
             if isinstance(nxt, QueuedInput):
                 self._start_input(view, nxt.text, attachments=nxt.attachments)
             else:
                 self._start_input(view, nxt)
+        elif next_staged:
+            nxt_staged = view.staged.pop(0)
+            self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
         elif view.asked and view.state == "done" and self._settings.suggest_next:
             self._start_suggestions(view)
         if not background:
@@ -2827,9 +2833,9 @@ class XsgentApp(App[None]):
                 self._copy_command(view, argument.strip())
                 return
         if view.running and (attachments or not text.startswith("/")):
-            # 运行中发出的普通消息默认放入暂存区，不直接插入当前回合；用户可点 ↑ 直接插入
+            # 运行中发出的普通消息默认放入暂存区：本轮正常结束后自动提交；期间可编辑或点 ↑ 立即插入
             self._stage_message(view, text, attachments=attachments)
-            self.notify("已放入暂存区，点 ↑ 可直接插入当前回合")
+            self.notify("已放入暂存区，本轮结束后自动发送（点 ↑ 可立即插入）")
             return
         if view.running:
             # 斜杠命令等：排队，跑完自动执行（和 Claude Code 一样）

@@ -1232,7 +1232,7 @@ class AttachmentBar(Horizontal):
 
 
 class StagedBar(Vertical):
-    """输入区上方的暂存区：运行中发送的消息暂存于此，本轮结束后保留等待补充或发送。"""
+    """输入区上方的暂存区：运行中发送的消息暂存于此，本轮正常结束后自动提交。"""
 
     can_focus = False
 
@@ -1298,7 +1298,7 @@ class StagedBar(Vertical):
             self.display = False
             return
         self.display = True
-        hint = "等待本轮结束 · 点 ↑ 直接插入" if running else "本轮已结束 · 可补充后发送"
+        hint = "本轮结束后自动发送 · 点 ↑ 立即插入" if running else "可编辑、删除或点 ↑ 立即发送"
         header = Text(no_wrap=True, overflow="ellipsis")
         header.append(f"▣ 暂存区 ({len(items)})", style="bold #e5a93c")
         header.append(f"  {hint}", style="dim")

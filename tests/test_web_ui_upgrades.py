@@ -623,3 +623,355 @@ async def test_enriched_subagent_rows(site: Site) -> None:
     # 连续两次计算已完成子代理行必须完全一致，避免轮询抖动
     rows_again = site.hub._subagent_rows(view)
     assert rows_again == rows
+    assert run_row["parentId"] == session_id
+    assert run_row["depth"] == 1
+    assert done_row["parentId"] == session_id
+    assert done_row["depth"] == 1
+
+
+# ---- 5. v0.5.0：主/子 Agent 树摘要、/api/file SVG/图片内联与前端契约单测 ----------------
+
+
+async def test_live_payload_subagent_tree_and_watch_signature(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """live_payload() 暴露运行中子代理树字段；_watch_subagents() 忽略纯计时抖动。"""
+    import time
+
+    async with site.browser() as browser:
+        session_id = (await browser.call("session.open", session=""))["meta"]["id"]
+        view = site.hub.views[session_id]
+
+        child_1 = Session(
+            id="child_1",
+            cwd=str(site.root),
+            created_at="2026-01-01T00:00:00Z",
+            parent_id=session_id,
+            depth=1,
+            label="lead-1",
+        )
+        child_2 = Session(
+            id="child_2",
+            cwd=str(site.root),
+            created_at="2026-01-01T00:00:01Z",
+            parent_id="child_1",
+            depth=2,
+            label="worker-2",
+        )
+        view.session.subagent_sessions["child_1"] = child_1
+        view.session.subagent_sessions["child_2"] = child_2
+        now_mono = time.monotonic()
+        view.session.subagents["child_1"] = {
+            "status": "running",
+            "label": "lead-1",
+            "description": "拆分模块任务",
+            "model": "codex/gpt-6.3-astra",
+            "role": "lead",
+            "phase": StatusPhase.THINKING,
+            "detail": "规划步骤",
+            "started_mono": now_mono - 5.2,
+        }
+        view.session.subagents["child_2"] = {
+            "status": "running",
+            "label": "worker-2",
+            "description": "搜索引用",
+            "model": "codex/gpt-6.3-mini",
+            "role": "explorer",
+            "phase": StatusPhase.TOOL_RUNNING,
+            "detail": "grep foo src/",
+            "started_mono": now_mono - 2.1,
+        }
+        view.session.subagents["child_done"] = {
+            "status": "completed",
+            "label": "done-0",
+            "description": "已完成任务",
+        }
+
+        live = view.live_payload()
+        assert live["runningSubagents"] == 2
+        # 与 _subagent_rows 倒序一致（后创建的在前）
+        assert [item["id"] for item in live["subagents"]] == ["child_2", "child_1"]
+        c2, c1 = live["subagents"]
+        assert c2["parentId"] == "child_1"
+        assert c2["depth"] == 2
+        assert c2["phaseKind"] == "searching"
+        assert c2["model"] == "codex/gpt-6.3-mini"
+        assert c2["role"] == "explorer"
+        assert c2["status"] == "running"
+        assert isinstance(c2["elapsed"], float) and c2["elapsed"] >= 2.0
+        assert c1["parentId"] == session_id
+        assert c1["depth"] == 1
+        assert c1["phaseKind"] == "thinking"
+
+        # 确认 _subagent_rows 也返回一致的 parentId 与 depth
+        sub_rows = {row["id"]: row for row in site.hub._subagent_rows(view)}
+        assert sub_rows["child_2"]["parentId"] == "child_1"
+        assert sub_rows["child_2"]["depth"] == 2
+        assert sub_rows["child_1"]["parentId"] == session_id
+        assert sub_rows["child_1"]["depth"] == 1
+
+        # 加速轮询间隔，验证空闲主会话 + 运行中子代理也会触发 taskStatus 推送
+        monkeypatch.setattr(hub_module, "_SUBAGENT_POLL_SECONDS", 0.02)
+        watcher = asyncio.create_task(site.hub._watch_subagents())
+        try:
+            evt1 = await browser.until(lambda e: e["type"] == "taskStatus")
+            assert session_id in evt1["tasks"]
+            assert [s["id"] for s in evt1["tasks"][session_id]["subagents"]] == [
+                "child_2",
+                "child_1",
+            ]
+
+            # 仅改动 started_mono（模拟时间流逝）不得再次广播 taskStatus
+            browser.events.clear()
+            view.session.subagents["child_2"]["started_mono"] -= 30.0
+            await asyncio.sleep(0.12)
+            assert not [e for e in browser.events if e["type"] == "taskStatus"]
+
+            # 改动子代理 detail 必须立即触发新一轮 taskStatus 推送
+            view.session.subagents["child_2"]["detail"] = "read_file a.py"
+            evt2 = await browser.until(lambda e: e["type"] == "taskStatus")
+            assert evt2["tasks"][session_id]["subagents"][0]["detail"] == "read_file a.py"
+            assert evt2["tasks"][session_id]["subagents"][0]["phaseKind"] == "reading"
+        finally:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watcher
+
+
+async def test_api_file_inline_image_and_svg_csp(site: Site) -> None:
+    """/api/file 内联返回工作区 PNG 与含 <use xlink:href> 的 SVG，并带安全 sandbox CSP。"""
+    assets = site.root / "assets"
+    assets.mkdir()
+    png_data = _png_bytes(4, 3)
+    (assets / "demo.png").write_bytes(png_data)
+    svg_text = (
+        '<svg xmlns="http://www.w3.org/2000/svg" '
+        'xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">'
+        '<defs><circle id="dot" cx="12" cy="12" r="8"/></defs>'
+        '<use xlink:href="#dot" fill="#6ea8ff"/></svg>'
+    )
+    (assets / "icon.svg").write_text(svg_text, encoding="utf-8")
+
+    async with site.browser() as browser:
+        session_id = (await browser.call("session.open", session=""))["meta"]["id"]
+
+    # PNG 内联响应
+    qs_png = urlencode({"session": session_id, "path": "assets/demo.png"})
+    status, headers, body = await site.http("GET", f"/api/file?{qs_png}")
+    assert status == 200
+    assert body == png_data
+    assert headers["content-type"] == "image/png"
+    assert headers["content-disposition"].startswith("inline;")
+
+    # SVG 内联响应 + sandbox CSP（允许同文档 <use xlink:href="#id"/>）
+    qs_svg = urlencode({"session": session_id, "path": "assets/icon.svg"})
+    status, headers, body = await site.http("GET", f"/api/file?{qs_svg}")
+    assert status == 200
+    assert b'xlink:href="#dot"' in body
+    assert headers["content-type"] == "image/svg+xml"
+    assert headers["content-disposition"].startswith("inline;")
+    csp = headers["content-security-policy"]
+    assert "sandbox" in csp
+    assert "default-src 'none'" in csp
+    assert "img-src data:" in csp
+    assert "style-src 'unsafe-inline'" in csp
+    assert "frame-ancestors 'self'" in csp
+
+
+def test_frontend_js_parsers_markdown_and_css_contracts() -> None:
+    """用 Node 验证 parseSubagentNotice、normalizeLocalImageSrc、localLinkCandidate 与 CSS。"""
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        pytest.skip("未安装 node")
+
+    script = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+import path from "node:path";
+
+// 为纯函数测试提供最小浏览器全局桩
+globalThis.document = {
+  addEventListener() {},
+  createElement(tag) {
+    return {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      style: {},
+      children: [],
+      attributes: new Map(),
+      classList: {
+        _set: new Set(),
+        add(...xs) { xs.forEach((x) => this._set.add(x)); },
+        remove(...xs) { xs.forEach((x) => this._set.delete(x)); },
+        contains(x) { return this._set.has(x); },
+      },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      removeAttribute(k) { this.attributes.delete(k); },
+      append(...nodes) { this.children.push(...nodes); },
+      after(...nodes) { this._after = nodes; },
+      addEventListener() {},
+    };
+  },
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+};
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.localStorage = { getItem() { return null; }, setItem() {}, removeItem() {} };
+globalThis.location = { protocol: "http:", host: "127.0.0.1:8000" };
+
+const jsDir = path.resolve("src/xsgent/web/static/js");
+const util = await import(pathToFileURL(path.join(jsDir, "util.js")).href);
+const viewer = await import(pathToFileURL(path.join(jsDir, "viewer.js")).href);
+const chat = await import(pathToFileURL(path.join(jsDir, "chat.js")).href);
+
+// 1. parseSubagentNotice
+const started = chat.parseSubagentNotice(
+  "子代理 explorer-1 开始：查找鉴权入口（模型：codex/gpt-6.3-astra · 思考：low）",
+);
+assert.deepEqual(started, {
+  label: "explorer-1",
+  verb: "开始",
+  kind: "started",
+  badge: "派出",
+  mark: "",
+  description: "查找鉴权入口",
+  meta: "codex/gpt-6.3-astra · low",
+});
+const ascii = chat.parseSubagentNotice("子代理 worker-2 失败: 超出限制(模型:gpt-5)");
+assert.equal(ascii.kind, "failed");
+assert.equal(ascii.badge, "失败");
+assert.equal(ascii.mark, "✕");
+assert.equal(ascii.description, "超出限制");
+assert.equal(ascii.meta, "gpt-5");
+assert.equal(chat.parseSubagentNotice("子代理 a 完成：done").kind, "completed");
+assert.equal(chat.parseSubagentNotice("子代理 a 超时：slow").kind, "timeout");
+assert.equal(chat.parseSubagentNotice("子代理 a 已取消：").kind, "cancelled");
+assert.equal(chat.parseSubagentNotice("子代理 a 开始：第一行\n第二行"), null);
+assert.equal(chat.parseSubagentNotice("已切换到只读模式"), null);
+
+// 2. normalizeLocalImageSrc & localLinkCandidate
+const skipUrls = [
+  "", "data:image/png;base64,AA", "blob:http://x/1",
+  "https://a.com/x.png", "http://a.com/x.png", "//cdn/x.png",
+  "/api/file?path=a.png", "/static/cat.svg", "#top",
+  "javascript:alert(1)", "mailto:a@b.com",
+];
+for (const skip of skipUrls) {
+  assert.equal(util.normalizeLocalImageSrc(skip), null, `should skip: ${skip}`);
+  assert.equal(util.localLinkCandidate(skip), null, `link should skip: ${skip}`);
+}
+assert.equal(util.normalizeLocalImageSrc("./assets/a.png?v=1#hash"), "assets/a.png");
+assert.equal(util.normalizeLocalImageSrc("../img/fig%201.svg", "docs/guide"), "docs/img/fig 1.svg");
+assert.equal(util.normalizeLocalImageSrc("file:///tmp/work/out.png"), "/tmp/work/out.png");
+assert.equal(util.localLinkCandidate("file:///tmp/my%20file%20(1).py#L12"), "/tmp/my file (1).py");
+assert.equal(util.localLinkCandidate("bad\npath.py"), null);
+
+// 3. markdown() 渲染本地图片与链接
+const htmlLocal = util.markdown("![图](./img/a.png)");
+assert.ok(htmlLocal.includes('data-local-src="./img/a.png"'), htmlLocal);
+assert.ok(htmlLocal.includes('class="md-local-img"'), htmlLocal);
+assert.ok(htmlLocal.includes('loading="lazy"'), htmlLocal);
+assert.ok(!/\ssrc=/.test(htmlLocal), htmlLocal);
+
+const htmlFileImg = util.markdown("![本地](file:///tmp/a.png)");
+assert.ok(htmlFileImg.includes('data-local-src="file:///tmp/a.png"'), htmlFileImg);
+assert.ok(!/\ssrc=/.test(htmlFileImg), htmlFileImg);
+
+const htmlRemote = util.markdown("![外链](https://example.com/a.png)");
+assert.ok(htmlRemote.includes('src="https://example.com/a.png"'), htmlRemote);
+assert.ok(htmlRemote.includes('loading="lazy"'), htmlRemote);
+
+const htmlLocalLink = util.markdown("[源码](../src/app.py)");
+assert.ok(htmlLocalLink.includes('href="../src/app.py"'), htmlLocalLink);
+assert.ok(!htmlLocalLink.includes('target="_blank"'), htmlLocalLink);
+
+const htmlExtLink = util.markdown("[官网](https://example.com)");
+assert.ok(htmlExtLink.includes('target="_blank"'), htmlExtLink);
+
+const htmlJsLink = util.markdown("[危险](javascript:alert(1))");
+assert.ok(!htmlJsLink.includes("<a "), htmlJsLink);
+
+// 4. markFileRef：普通代码文件也具备查看（data-preview + eye）与下载按钮
+const linkEl = globalThis.document.createElement("a");
+linkEl.setAttribute("href", "src/app.py");
+linkEl.setAttribute("target", "_blank");
+linkEl.setAttribute("rel", "noopener noreferrer");
+viewer.markFileRef(linkEl, { path: "src/app.py", folder: false, size: 120 });
+assert.equal(linkEl.dataset.preview, "src/app.py");
+assert.equal(linkEl.getAttribute("target"), null);
+assert.equal(linkEl.getAttribute("rel"), null);
+assert.equal(linkEl._after.length, 2);
+assert.equal(linkEl._after[0].className, "ref-preview");
+assert.equal(linkEl._after[1].className, "ref-download");
+
+const dirEl = globalThis.document.createElement("a");
+viewer.markFileRef(dirEl, { path: "src", folder: true, size: 0 });
+assert.equal(dirEl.dataset.download, "src");
+assert.equal(dirEl.dataset.preview, undefined);
+assert.equal(dirEl._after.length, 1);
+assert.equal(dirEl._after[0].className, "ref-download");
+
+// 5. bindLocalMarkdownImages & bindLocalMarkdownLinks（基于 baseDir 解析）
+const imgNode = globalThis.document.createElement("img");
+imgNode.setAttribute("data-local-src", "../assets/plot.svg");
+const imgRoot = {
+  isConnected: true,
+  querySelectorAll(sel) { return sel.includes("img[data-local-src]") ? [imgNode] : []; },
+};
+viewer.bindLocalMarkdownImages(imgRoot, "sess-1", { baseDir: "docs/guide" });
+assert.equal(imgNode.dataset.resolvedSession, "sess-1");
+assert.equal(imgNode.dataset.resolvedPath, "docs/assets/plot.svg");
+assert.equal(imgNode.src, "/api/file?session=sess-1&path=docs%2Fassets%2Fplot.svg");
+
+const mdLink = globalThis.document.createElement("a");
+mdLink.setAttribute("href", "../src/main.py#L12");
+mdLink.closest = () => null;
+const linkRoot = {
+  isConnected: true,
+  querySelectorAll(sel) { return sel === "a[href]" ? [mdLink] : []; },
+};
+let queriedPaths = null;
+await viewer.bindLocalMarkdownLinks(linkRoot, "sess-1", {
+  baseDir: "docs/guide",
+  locate: async (_sid, paths) => {
+    queriedPaths = paths;
+    return { "docs/src/main.py": { path: "docs/src/main.py", folder: false, size: 42 } };
+  },
+});
+assert.deepEqual(queriedPaths, ["docs/src/main.py"]);
+assert.equal(mdLink.dataset.preview, "docs/src/main.py");
+assert.equal(mdLink._after.length, 2);
+
+console.log("node-unit-ok");
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "node-unit-ok" in proc.stdout
+
+    css = (repo_root / "src/xsgent/web/static/app.css").read_text(encoding="utf-8")
+    for token in (
+        ".transcript > .system",
+        ".system.notice > .system-card",
+        ".subagent-event-card",
+        ".sa-ev-started",
+        ".ov-task-group",
+        ".ov-task-master",
+        ".ov-task-children",
+        ".ov-task-child-row",
+        ".ov-tree-guide",
+        ".markdown img.is-broken",
+        ".lightbox-bar",
+    ):
+        assert token in css, f"missing CSS selector: {token}"

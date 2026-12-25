@@ -222,12 +222,86 @@ export function highlight(text, language) {
 
 export const languageOf = (path) => path.split("/").pop().split(".").pop().toLowerCase();
 
+function normalizePosixPath(path) {
+  const abs = path.startsWith("/");
+  const parts = [];
+  for (const seg of path.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!abs) parts.push("..");
+    } else {
+      parts.push(seg);
+    }
+  }
+  const joined = parts.join("/");
+  return abs ? `/${joined}` : joined;
+}
+
+/** 规范化本地工作区图片路径；空串、data/blob/http(s)/协议相对/api/static/锚点返回 null。 */
+export function normalizeLocalImageSrc(rawSrc, baseDir = "") {
+  if (typeof rawSrc !== "string") return null;
+  let src = rawSrc.trim();
+  if (!src) return null;
+  if (/^(data:|blob:|https?:\/\/|\/\/|\/api\/|\/static\/|#)/i.test(src)) return null;
+  if (/^file:\/\//i.test(src)) {
+    src = src.replace(/^file:\/\//i, "");
+    if (/^\/[A-Za-z]:\//.test(src)) src = src.slice(1);
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(src)) {
+    return null;
+  }
+  src = src.split(/[?#]/)[0];
+  if (!src) return null;
+  try {
+    src = decodeURIComponent(src);
+  } catch {
+    // 非法百分号编码保留原样
+  }
+  const cleanBase = typeof baseDir === "string" ? baseDir.trim() : "";
+  const combined = cleanBase && !src.startsWith("/") ? `${cleanBase}/${src}` : src;
+  const normalized = normalizePosixPath(combined);
+  return normalized || null;
+}
+
+/** 解析 `<a href="...">` 为可向 `files.locate` 查询的本地路径候选；非本地链接或异常字符返回 null。 */
+export function localLinkCandidate(href, baseDir = "") {
+  if (typeof href !== "string") return null;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  const normalized = normalizeLocalImageSrc(trimmed, baseDir);
+  if (!normalized || normalized.length > 512) return null;
+  if (/[\u0000-\u001f\u007f]/.test(normalized)) return null;
+  return normalized;
+}
+
 const md = markdownit({ html: false, linkify: true, highlight });
+const defaultValidateLink = md.validateLink.bind(md);
+md.validateLink = (url) => {
+  if (/^file:\/\//i.test(String(url ?? "").trim())) return true;
+  return defaultValidateLink(url);
+};
 const openLink = md.renderer.rules.link_open ?? ((tokens, i, options, env, self) => self.renderToken(tokens, i, options));
 md.renderer.rules.link_open = (tokens, i, ...rest) => {
-  tokens[i].attrSet("target", "_blank");
-  tokens[i].attrSet("rel", "noopener noreferrer");
+  const href = tokens[i].attrGet("href") ?? "";
+  if (localLinkCandidate(href) === null) {
+    tokens[i].attrSet("target", "_blank");
+    tokens[i].attrSet("rel", "noopener noreferrer");
+  }
   return openLink(tokens, i, ...rest);
+};
+const defaultRenderImage = md.renderer.rules.image ?? ((tokens, i, options, env, self) => self.renderToken(tokens, i, options));
+md.renderer.rules.image = (tokens, i, options, env, self) => {
+  const token = tokens[i];
+  const rawSrc = token.attrGet("src") ?? "";
+  token.attrSet("loading", "lazy");
+  if (normalizeLocalImageSrc(rawSrc) !== null) {
+    if (token.attrs) token.attrs = token.attrs.filter(([name]) => name !== "src");
+    token.attrSet("data-local-src", rawSrc);
+    const prevClass = token.attrGet("class");
+    token.attrSet("class", prevClass ? `${prevClass} md-local-img` : "md-local-img");
+  }
+  return defaultRenderImage(tokens, i, options, env, self);
 };
 // 代码块：标题栏写语言名并带“复制”按钮（点击由下面的全局监听处理，流式重排后仍有效）
 md.renderer.rules.fence = (tokens, i) => {

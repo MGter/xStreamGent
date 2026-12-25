@@ -377,14 +377,25 @@ async def test_interjection_does_not_split_the_answer(site: Site) -> None:
 async def test_staged_messages_and_direct_inject(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """运行中发送普通消息默认放入暂存区（不自动插话、本轮结束也不自动发送），
-    显式直接插入或点击 ↑ 才插入当前回合；中断不丢弃暂存内容。"""
-    gate = asyncio.Event()
+    """运行中发送普通消息默认放入暂存区（不自动插话），本轮正常结束后自动按序提交；
+    显式直接插入或点击 ↑ 才插入当前回合；中断或失败保留暂存内容不自动发送。"""
+    gates: dict[str, asyncio.Event] = {
+        "第一轮": asyncio.Event(),
+        "自动一": asyncio.Event(),
+        "自动二": asyncio.Event(),
+        "出错轮": asyncio.Event(),
+        "中断轮": asyncio.Event(),
+    }
     seen: list[str] = []
 
     async def fake_turn(*args: Any, **kwargs: Any) -> None:
-        seen.append(args[1])
-        await gate.wait()
+        text = args[1]
+        seen.append(text)
+        gate = gates.get(text)
+        if gate is not None:
+            await gate.wait()
+        if text == "出错轮":
+            raise RuntimeError("boom")
 
     monkeypatch.setattr(hub_module, "_run_agent_turn", fake_turn)
     async with site.browser() as browser:
@@ -398,36 +409,59 @@ async def test_staged_messages_and_direct_inject(
         badge = view.badge()
         assert badge is not None and "暂存 1" in badge["text"]
 
-        # 再暂存一条，然后直接插入一条（mode="inject"）
-        await browser.call("input", session=session, text="暂存二", mode="stage")
+        # 再暂存两条并测直接插入、放回编辑与删除
+        await browser.call("input", session=session, text="自动一", mode="stage")
+        await browser.call("input", session=session, text="自动二", mode="stage")
         await browser.call("input", session=session, text="立刻插话", mode="inject")
-        assert len(view.staged) == 2
+        assert len(view.staged) == 3
         assert list(view.interjections) == ["立刻插话"]
 
-        # 放回一条到输入框，再清空/取出剩余，先测本轮结束后暂存保留不自动发送
         taken = await browser.call("staged.take", session=session, id=view.staged[0].id)
         assert taken == {"text": "暂存一"}
-        assert [item.text for item in view.staged] == ["暂存二"]
+        assert [item.text for item in view.staged] == ["自动一", "自动二"]
 
-        # 再放回一条测 remove 与中断保留
         await browser.call("input", session=session, text="要删的")
-        to_delete = view.staged[-1].id
-        await browser.call("staged.remove", session=session, id=to_delete)
-        assert [item.text for item in view.staged] == ["暂存二"]
+        await browser.call("staged.remove", session=session, id=view.staged[-1].id)
+        assert [item.text for item in view.staged] == ["自动一", "自动二"]
 
-        # 结束第一轮：未送达的直接插入会按顺序接着执行；暂存二仍留在暂存区等待用户处理
+        # 第一轮正常结束：先执行未送达的插话，再按顺序自动提交「自动一」「自动二」
+        gates["第一轮"].set()
+        gates["自动一"].set()
+        gates["自动二"].set()
+        await browser.until(
+            lambda e: e["type"] == "meta"
+            and not e["meta"]["running"]
+            and not e["meta"]["staged"]
+            and not e["meta"]["queued"]
+        )
+        assert seen == ["第一轮", "立刻插话", "自动一", "自动二"]
+
+        # 回合出错时保留暂存内容，不盲目继续提交
+        await browser.call("input", session=session, text="出错轮")
+        await browser.call("input", session=session, text="出错保留")
+        browser.events.clear()
+        gates["出错轮"].set()
+        meta_fail = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
+        assert meta_fail["meta"]["state"] == "failed"
+        assert [item["text"] for item in meta_fail["meta"]["staged"]] == ["出错保留"]
+        await browser.call("staged.remove", session=session, id=view.staged[0].id)
+
+        # 手动中断时保留暂存内容，空闲点击 ↑ 手动作为新回合发送
+        await browser.call("input", session=session, text="中断轮")
+        await browser.call("input", session=session, text="中断保留")
+        browser.events.clear()
         await browser.call("interrupt", session=session)
-        meta = await browser.until(lambda e: e["type"] == "meta" and not e["meta"]["running"])
-        assert meta["meta"]["state"] == "cancelled"
-        assert [item["text"] for item in meta["meta"]["staged"]] == ["暂存二"]
+        meta_cancel = await browser.until(
+            lambda e: e["type"] == "meta" and not e["meta"]["running"]
+        )
+        assert meta_cancel["meta"]["state"] == "cancelled"
+        assert [item["text"] for item in meta_cancel["meta"]["staged"]] == ["中断保留"]
         assert view.badge() == {"kind": "staged", "text": "暂存 1"}
 
-        # 空闲时点击暂存区的 ↑：直接作为新回合发送
-        gate.set()
         res = await browser.call("staged.inject", session=session, id=view.staged[0].id)
         assert res == {"mode": "started"}
         await browser.finished()
-        assert not view.staged and seen == ["第一轮", "暂存二"]
+        assert not view.staged and seen[-1] == "中断保留"
 
 
 async def test_slash_commands_in_browser(site: Site) -> None:
