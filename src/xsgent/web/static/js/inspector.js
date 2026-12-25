@@ -408,33 +408,34 @@ export class Inspector {
         (item) => !needle || `${item.label} ${item.desc} ${item.id}`.toLowerCase().includes(needle)
       );
       if (quickItems.length) {
-        sections.push(h("div.ov-group", {},
-          ...quickItems.map((item) => {
+        sections.push(h("div.ov-group.ov-quick-group", {},
+          h("div.ov-heading", {}, h("span", {}, "工具面板"), h("span.ov-count", {}, String(quickItems.length))),
+          h("div.ov-box.ov-quick-grid", {}, ...quickItems.map((item) => {
             let meta = "";
             if (this.hasOpen(item.id)) meta = "已打开";
-            else if (item.id === "git" && this.gitChanges.length) meta = `${this.gitChanges.length} 改动`;
+            else if (item.id === "git" && this.gitChanges.length) meta = `${this.gitChanges.length}`;
             else if (item.id === "agents") {
               const count = (this.getSubagents() ?? []).length;
               if (count) meta = String(count);
             }
-            return h("button.ov-item", { type: "button", title: item.desc, onclick: () => pick(item.id) },
+            return h("button.ov-quick-tile", { type: "button", title: item.desc, onclick: () => pick(item.id) },
               icon(item.glyph),
               h("span.ov-label", {}, item.label),
               meta ? h("span.ov-meta", {}, meta) : null);
-          })));
+          }))));
       }
 
       if (needle && fileHits.length) {
         sections.push(h("div.ov-group", {},
           h("div.ov-heading", {}, h("span", {}, "文件"), h("span.ov-count", {}, String(fileHits.length))),
-          ...fileHits.map((hit) =>
-            h("button.ov-item", {
+          h("div.ov-box", {}, ...fileHits.map((hit) =>
+            h("button.ov-box-row.ov-file-row", {
               type: "button",
               title: hit.path,
               onclick: () => this.onOpenFile(hit.path),
             },
             icon(hit.folder ? "folder" : "file"),
-            h("span.ov-label", {}, hit.path)))));
+            h("span.ov-label", {}, hit.path))))));
       }
 
       const allSessions = (this.getSessions() ?? []).filter((row) => !row.archived);

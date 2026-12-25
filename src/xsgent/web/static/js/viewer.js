@@ -377,7 +377,7 @@ function mountSpreadsheet(container, file, session, { extraTools = [] } = {}) {
 function buildDocxSrcdoc(stylesHtml, bodyHtml, zoom) {
   const scale = Math.round(zoom * 100);
   const dark = document.documentElement.dataset.theme === "dark";
-  const desk = dark ? "#141312" : "#e5e2dc";
+  const desk = getComputedStyle(document.documentElement).getPropertyValue("--inset").trim() || (dark ? "#141312" : "#e5e2dc");
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
 html, body { margin: 0; padding: 0; background: ${desk}; font-family: system-ui, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; }
 body { display: block; text-align: center; padding: 14px; min-height: 100vh; box-sizing: border-box; overflow: auto; }
