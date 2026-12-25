@@ -36,6 +36,7 @@ LAYER: tuple[tuple[str, int], ...] = (
     ("xsgent.cli", 4),
     ("xsgent.tui", 4),
     ("xsgent.web", 4),
+    ("xsgent.desktop", 4),
 )
 
 # R1 存量白名单（只减不增：条目消失必须同步删除）。
@@ -151,9 +152,9 @@ def _scan_all_rules() -> tuple[
                     r1.add((rel, mod))
                 is_tui = _matches_prefix(src_mod, ("xsgent.tui",))
                 is_web = _matches_prefix(src_mod, ("xsgent.web",))
-                if is_tui and _matches_prefix(mod, ("xsgent.web", "xsgent.cli")):
+                if is_tui and _matches_prefix(mod, ("xsgent.web", "xsgent.cli", "xsgent.desktop")):
                     r3.add((rel, mod))
-                if is_web and _matches_prefix(mod, ("xsgent.tui", "xsgent.cli")):
+                if is_web and _matches_prefix(mod, ("xsgent.tui", "xsgent.cli", "xsgent.desktop")):
                     r3.add((rel, mod))
 
     return r1, r3, r4

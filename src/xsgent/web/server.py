@@ -1,6 +1,6 @@
 """Web 服务：静态页面、令牌登录、WebSocket（操作与事件、终端）、文件上传下载。
 
-安全边界：网页等同于本机 shell，所以除登录页外的一切都要令牌。令牌换成 HttpOnly Cookie；
+安全边界：除登录页和本机健康挑战外都需认证。桌面关停使用一次性签名，网页使用 HttpOnly Cookie；
 有副作用的入口（WebSocket、POST）另外要求 Origin 与访问地址一致，同主机其他端口上的页面
 也不能借用户的 Cookie 操作。
 """
@@ -49,7 +49,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from xsgent import persona
+from xsgent import __version__, persona
 from xsgent.agent.sandbox_linux import select_sandbox_provider
 from xsgent.agent.session import SESSION_ID_PATTERN, SessionError, SessionStore
 from xsgent.app import downloads
@@ -155,6 +155,61 @@ _LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8">
 
 def create_app(hub: Hub, token: str) -> Starlette:
     auth = _Auth(token)
+    instance = os.environ.pop("XSGENT_DESKTOP_INSTANCE", None)
+    challenges: dict[str, float] = {}
+
+    async def desktop_health(request: Request) -> Response:
+        if not request.client or not _is_loopback(request.client.host) or not token:
+            return Response(status_code=403)
+        nonce = request.query_params.get("nonce", "")
+        if not 8 <= len(nonce) <= 128:
+            return Response(status_code=400)
+        # 桌面探测绑定真实监听端口，拒绝其他端口转发挑战来冒充服务。
+        if nonce.startswith("port-") and (
+            not request.scope.get("server")
+            or not nonce.startswith(f"port-{request.scope['server'][1]}-")
+        ):
+            return Response(status_code=403)
+        proof = hmac.new(token.encode(), f"xsgent-health:{nonce}".encode(), "sha256")
+        # 停止挑战由本进程签发，重启后自动失效，限制未消费挑战数。
+        challenge = secrets.token_hex(24)
+        if len(challenges) >= 256:
+            challenges.pop(next(iter(challenges)))
+        challenges[challenge] = time.monotonic() + 10
+        return JSONResponse(
+            {
+                "service": "xsgent",
+                "pid": os.getpid(),
+                "nonce": nonce,
+                "proof": proof.hexdigest(),
+                "version": __version__,
+                "challenge": challenge,
+                "instance": instance,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def desktop_shutdown(request: Request) -> Response:
+        if (
+            not request.client
+            or not _is_loopback(request.client.host)
+            or "origin" in request.headers
+        ):
+            return Response(status_code=403)
+        nonce = request.headers.get("x-xsgent-shutdown-nonce", "")
+        proof = request.headers.get("x-xsgent-shutdown-proof", "")
+        if challenges.get(nonce, 0) <= time.monotonic():
+            return Response(status_code=403)
+        expected = hmac.new(token.encode(), f"xsgent-shutdown:{nonce}".encode(), "sha256")
+        if not hmac.compare_digest(expected.hexdigest().encode(), proof.encode()):
+            return Response(status_code=403)
+        del challenges[nonce]
+        callback = getattr(request.app.state, "on_shutdown", None)
+        if not callable(callback):
+            return Response(status_code=501)
+        callback()
+        return JSONResponse({"ok": True})
+
     terminals = TerminalPool()
     office_pdfs = OfficePdfCache()
     new_file_mode = 0o666 & ~_umask()
@@ -811,6 +866,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
 
     return Starlette(
         routes=[
+            Route("/api/desktop/health", desktop_health),
+            Route("/api/desktop/shutdown", desktop_shutdown, methods=["POST"]),
             Route("/", index),
             Route("/login", login, methods=["POST"]),
             Route("/api/download", download),
@@ -1308,8 +1365,10 @@ def serve(
         if open_browser and (os.name == "nt" or os.environ.get("DISPLAY") or _is_macos()):
             with contextlib.suppress(webbrowser.Error):
                 webbrowser.open(f"{urls[0]}?token={token}")
+        app = create_app(hub, token)
         config = uvicorn.Config(
-            create_app(hub, token),
+            app,
+            proxy_headers=False,
             log_level="warning",
             access_log=False,  # 访问日志会带上地址里的令牌
             ws="websockets-sansio",
@@ -1318,8 +1377,11 @@ def serve(
             ssl_certfile=tls[0] if tls else None,
             ssl_keyfile=tls[1] if tls else None,
         )
+        server = uvicorn.Server(config)
+        if hasattr(app, "state"):
+            app.state.on_shutdown = lambda: setattr(server, "should_exit", True)
         with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C 是正常的停止方式，已完成收尾
-            uvicorn.Server(config).run(sockets=listeners)
+            server.run(sockets=listeners)
     finally:
         _close_listeners(listeners)
         if pid_file is not None:

@@ -77,7 +77,15 @@ a = Analysis(
     pathex=[str(ROOT / "src")],
     binaries=[],
     datas=collect_data_files("xsgent"),
-    hiddenimports=collect_submodules("uvicorn"),
+    # 托盘和 WebView2 后端按平台动态加载，显式引入以触发对应的 DLL 收集钩子。
+    hiddenimports=collect_submodules("uvicorn")
+    + [
+        "pystray._win32",
+        "webview.platforms.edgechromium",
+        "webview.platforms.winforms",
+        "pythonnet",
+        "clr_loader",
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

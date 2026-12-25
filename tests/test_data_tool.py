@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,24 @@ async def analyze(root: Path, data: str, **kwargs: Any) -> dict[str, Any]:
     result = await registry.execute("data_analyze", json.dumps({"path": "input", **kwargs}))
     assert len(result) <= data_tool.READ_OUTPUT_CHARS
     return json.loads(result)
+
+
+def test_frozen_regex_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟冻结入口分发，在独立进程执行真实 helper，避免修改 pytest 的资源限制。"""
+    run = subprocess.run
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+    def dispatch(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert argv == [sys.executable, "--regex-helper"]
+        assert kwargs["timeout"] == data_tool.REGEX_SECONDS
+        code = "from xsgent.agent.data_tool import run_regex_helper; sys.exit(run_regex_helper())"
+        return run([sys.executable, "-c", "import sys; " + code], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    args = data_tool.DataAnalyzeArgs.model_validate(
+        {"path": "input", "format": "text", "extract_regex": r"值=(?P<n>\d+)"}
+    )
+    assert list(data_tool._rows("跳过\n值=42\r\n", args)) == [{"n": "42"}]
 
 
 async def test_filter_before_dedup_and_group(tmp_path: Path) -> None:

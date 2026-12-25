@@ -78,6 +78,7 @@ function Invoke-Checked {
     # uv / PyInstaller / NSIS 会把进度写到 stderr；Windows 自带 5.1 在
     # ErrorActionPreference=Stop 时会把 stderr 当成终止错误，所以这里放宽成只看退出码
     param([scriptblock]$Command)
+    $global:LASTEXITCODE = 0
     $ErrorActionPreference = "Continue"
     & $Command
     if ($LASTEXITCODE -ne 0) {
@@ -87,9 +88,11 @@ function Invoke-Checked {
 
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-$version = (& uv version --short).Trim()
-if ($LASTEXITCODE -ne 0) { throw "读取版本号失败（uv version）" }
-$version4 = "$version.0"
+$version = ([string](Invoke-Checked { uv version --short })).Trim()
+if (-not $version) { throw "读取版本号失败（uv version）" }
+# 与 xsgent.spec 的 _version_tuple 一致，预发布后缀只保留在显示版本中。
+$parts = @([regex]::Matches($version, '\d+') | Select-Object -First 3 | ForEach-Object { [int]$_.Value })
+$version4 = (($parts + @(0, 0, 0))[0..2] -join '.') + '.0'
 Write-Host "==> xSgent 版本 $version"
 
 # 1. 同步依赖：desktop 额外依赖（托盘 + WebView2 窗口）+ packaging 依赖组（PyInstaller）

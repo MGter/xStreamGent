@@ -48,7 +48,7 @@ class DesktopWindow:
 
     def create(self) -> Any:
         """创建窗口对象（必须在主线程、``run()`` 之前调用）。"""
-        import webview
+        import webview  # pyright: ignore[reportMissingImports]
 
         if self._storage_path is not None:
             with contextlib.suppress(OSError):
@@ -79,7 +79,7 @@ class DesktopWindow:
 
         ``on_started`` 在独立线程里运行，托盘消息循环放在那里。
         """
-        import webview
+        import webview  # pyright: ignore[reportMissingImports]
 
         webview.start(
             func=on_started,
@@ -107,7 +107,7 @@ class DesktopWindow:
         try:
             from System import Action  # pyright: ignore[reportMissingImports]
             from System.Drawing import Icon  # pyright: ignore[reportMissingImports]
-            from webview.platforms.winforms import BrowserView
+            from webview.platforms.winforms import BrowserView  # pyright: ignore[reportMissingImports]
 
             browser = BrowserView.instances.get(self._window.uid)
             if browser is None:
@@ -123,32 +123,46 @@ class DesktopWindow:
         except Exception:
             _log.debug("设置窗口图标失败", exc_info=True)
 
+    def _dispatch_ui(self, callback: Callable[[], None]) -> bool:
+        """托盘和监听线程通过 WinForms 消息循环操作窗口。"""
+        if self._window is None:
+            return True
+        try:
+            if sys.platform == "win32":
+                from System import Action  # pyright: ignore[reportMissingImports]
+                from webview.platforms.winforms import BrowserView  # pyright: ignore[reportMissingImports]
+
+                browser = BrowserView.instances[self._window.uid]
+                if browser.InvokeRequired:
+                    browser.Invoke(Action(callback))
+                    return True
+            callback()
+            return True
+        except Exception:
+            _log.exception("窗口操作失败")
+            return False
+
     def show(self) -> None:
-        window = self._window
-        if window is None:
-            return
-        with contextlib.suppress(Exception):
-            window.show()
-            window.restore()
+        def restore() -> None:
+            self._window.show()
+            self._window.restore()
+
+        self._dispatch_ui(restore)
 
     def hide(self) -> None:
-        window = self._window
-        if window is None:
-            return
-        with contextlib.suppress(Exception):
-            window.hide()
+        self._dispatch_ui(lambda: self._window.hide())
 
     def load_url(self, url: str) -> None:
         self._url = url
-        window = self._window
-        if window is not None:
-            with contextlib.suppress(Exception):
-                window.load_url(url)
+        self._dispatch_ui(lambda: self._window.load_url(url))
 
     def quit(self) -> None:
-        """真正关闭窗口（结束 GUI 主循环）；可从任意线程调用。"""
+        """销毁失败时请求所有 WinForms 消息循环退出。"""
         self._quitting = True
-        window = self._window
-        if window is not None:
-            with contextlib.suppress(Exception):
-                window.destroy()
+        if not self._dispatch_ui(lambda: self._window.destroy()) and sys.platform == "win32":
+            try:
+                from System.Windows.Forms import Application  # pyright: ignore[reportMissingImports]
+
+                Application.Exit()
+            except Exception:
+                _log.exception("请求 WinForms 退出失败")

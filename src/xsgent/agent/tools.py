@@ -672,6 +672,7 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
                 str(proc.pid),
                 "/T",
                 "/F",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,

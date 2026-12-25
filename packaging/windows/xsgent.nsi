@@ -8,6 +8,9 @@ Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
+!include "Sections.nsh"
+!define MARKER ".xsgent-desktop-installed"
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -79,14 +82,124 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; 目录页与静默安装共用校验。只接管空目录或本安装器标记过的目录。
+Function CheckDirectory
+  GetFullPathName $0 "$INSTDIR"
+  StrCmp $0 "" invalid
+  ${GetRoot} "$0" $1
+  StrCmp $1 "" invalid
+  StrCmp $0 "$1" invalid
+  StrCmp $0 "$1\" invalid
+  ReadEnvStr $1 USERPROFILE
+  StrCmp $0 "$1" invalid
+  StrCmp $0 "$1\.xsgent" invalid
+  StrCmp $0 "$DESKTOP" invalid
+  StrCmp $0 "$DOCUMENTS" invalid
+  StrCmp $0 "$LOCALAPPDATA" invalid
+  StrCmp $0 "$LOCALAPPDATA\Programs" invalid
+  StrCmp $0 "$APPDATA" invalid
+  StrCmp $0 "$PROGRAMFILES" invalid
+  StrCmp $0 "$PROGRAMFILES64" invalid
+  StrCmp $0 "$WINDIR" invalid
+  StrCmp $0 "$SYSDIR" invalid
+  StrCmp $0 "$TEMP" invalid
+  IfFileExists "$0\${MARKER}\*.*" invalid
+  IfFileExists "$0\${MARKER}" valid
+  IfFileExists "$0\*.*" 0 valid
+  ClearErrors
+  FindFirst $1 $2 "$0\*.*"
+  StrCmp $1 "" invalid
+  scan:
+    StrCmp $2 "." next
+    StrCmp $2 ".." next
+    FindClose $1
+    Goto invalid
+  next:
+    FindNext $1 $2
+    IfErrors 0 scan
+    FindClose $1
+  valid:
+    ClearErrors
+    Return
+  invalid:
+    SetErrors
+FunctionEnd
+
+Function .onVerifyInstDir
+  Call CheckDirectory
+  IfErrors 0 +2
+    Abort
+FunctionEnd
+
+; 用同一内核句柄核对完整路径并终止，避免 PID 复用或同名程序误杀。
+; 桌面壳、服务、helper 都使用同一个映像。无法访问的进程交给文件占用检查兜底。
+!macro PrepareUpdate
+  DetailPrint "停止当前安装目录中的 ${APP_NAME}…"
+  retry:
+    StrCpy $7 "$INSTDIR\${APP_EXE}"
+    System::Alloc 65536
+    Pop $0
+    StrCmp $0 0 busy
+    System::Call 'psapi::EnumProcesses(p r0, i 65536, *i .r1) i.r2'
+    StrCmp $2 0 failed
+    StrCmp $1 65536 failed
+    loop:
+      IntOp $1 $1 - 4
+      IntCmp $1 0 inspect done inspect
+    inspect:
+      IntOp $2 $0 + $1
+      System::Call '*$2(i .r3)'
+      System::Call 'kernel32::OpenProcess(i 0x1001, i 0, i r3) p.r4'
+      StrCmp $4 0 loop
+      System::Call 'kernel32::QueryFullProcessImageNameW(p r4, i 0, w .r5, *i ${NSIS_MAX_STRLEN}) i.r6'
+      StrCmp $6 0 close
+      System::Call 'kernel32::CompareStringOrdinal(w r5, i -1, w r7, i -1, i 1) i.r6'
+      StrCmp $6 2 0 close
+      System::Call 'kernel32::TerminateProcess(p r4, i 1)'
+    close:
+      System::Call 'kernel32::CloseHandle(p r4)'
+      Goto loop
+    failed:
+      System::Free $0
+      Goto busy
+    done:
+      System::Free $0
+      StrCpy $1 20
+    wait:
+      IfFileExists "$INSTDIR\${APP_EXE}" 0 cleanup
+      System::Call 'kernel32::CreateFileW(w r7, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r2'
+      StrCmp $2 -1 0 unlocked
+      Sleep 250
+      IntOp $1 $1 - 1
+      StrCmp $1 0 busy wait
+    unlocked:
+      System::Call 'kernel32::CloseHandle(p r2)'
+    cleanup:
+      ClearErrors
+      IfFileExists "$INSTDIR\_internal\*.*" 0 ready
+      RMDir /r "$INSTDIR\_internal"
+      IfErrors busy ready
+    busy:
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法更新程序文件，请关闭 ${APP_NAME} 并检查目录权限后重试。" /SD IDCANCEL IDRETRY retry
+      Abort
+    ready:
+!macroend
+
 Section "xSgent 桌面端（必需）" SEC_CORE
   SectionIn RO
-  ; 升级/重装前先结束正在运行的桌面端与后台服务（--serve 子进程也是 xSgent.exe）
-  DetailPrint "停止正在运行的 ${APP_NAME}…"
-  nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /T /F'
-  Pop $0
+  Call CheckDirectory
+  IfErrors 0 +2
+    Abort "请选择空目录或带安装标记的 xSgent 目录。"
+  ${If} ${FileExists} "$INSTDIR\${MARKER}"
+    !insertmacro PrepareUpdate
+  ${EndIf}
 
   SetOutPath "$INSTDIR"
+  ClearErrors
+  FileOpen $0 "$INSTDIR\${MARKER}" w
+  IfErrors 0 +2
+    Abort "无法创建安装标记。"
+  FileClose $0
   DetailPrint "复制程序文件…"
   File /r "..\..\dist\windows\${APP_DIR}\*.*"
 
@@ -124,13 +237,25 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_AUTOSTART} $(DESC_AUTOSTART)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
-Function un.onInit
-  ; 卸载前同样先结束程序
-  nsExec::ExecToLog 'taskkill /IM ${APP_EXE} /T /F'
-  Pop $0
-FunctionEnd
+Section -Finalize
+  SectionGetFlags ${SEC_AUTOSTART} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 == 0
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
+  ${EndIf}
+SectionEnd
 
 Section "Uninstall"
+  IfFileExists "$INSTDIR\${MARKER}\*.*" invalidMarker
+  IfFileExists "$INSTDIR\${MARKER}" +2
+  invalidMarker:
+    Abort "缺少有效安装标记，已停止卸载。"
+  !insertmacro PrepareUpdate
+  Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\uninstall.exe"
+  IfErrors 0 +2
+    Abort "无法删除程序文件，请关闭程序后重新卸载。"
+  Delete "$INSTDIR\${MARKER}"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
@@ -140,6 +265,6 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\${APP_ID}"
 
-  ; 只删程序目录；%USERPROFILE%\.xsgent 里的配置、会话和令牌保留
-  RMDir /r "$INSTDIR"
+  ; 仅移除空目录，保留用户自行添加的文件。
+  RMDir "$INSTDIR"
 SectionEnd

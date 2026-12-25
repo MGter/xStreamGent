@@ -85,13 +85,24 @@ except (re.error, ValueError, OverflowError, RecursionError) as exc:
 """
 
 
+def run_regex_helper() -> int:
+    """冻结态复用开发态的固定标准库脚本，用户数据只从 stdin 读取。"""
+    exec(_REGEX_PROGRAM, {})
+    return 0
+
+
 def _rows(text: str, args: DataAnalyzeArgs) -> Iterator[Row]:
     if args.extract_regex:
         if args.format != "text":
             raise ToolError("extract_regex 仅支持 text")
+        argv = (
+            [sys.executable, "--regex-helper"]
+            if getattr(sys, "frozen", False)
+            else [sys.executable, "-I", "-S", "-c", _REGEX_PROGRAM]
+        )
         try:
             result = subprocess.run(
-                [sys.executable, "-I", "-S", "-c", _REGEX_PROGRAM],
+                argv,
                 input=json.dumps(
                     [args.extract_regex, text, MAX_ROWS, MAX_BYTES], ensure_ascii=False
                 ).encode(),

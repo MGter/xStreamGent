@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import subprocess
 import sys
 import threading
+import time
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -16,19 +20,18 @@ from xsgent.config import ConfigError, load_settings
 from xsgent.desktop import app, instance, service
 
 
-def test_endpoint_urls() -> None:
+def test_endpoint_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     """Endpoint 生成回环首页地址与带令牌的登录地址。"""
     endpoint = service.Endpoint(5123)
     assert endpoint.url == "http://127.0.0.1:5123/"
+    monkeypatch.setattr(service, "probe_xsgent_server", lambda *args: {"pid": 123})
     assert endpoint.login_url("abc") == "http://127.0.0.1:5123/?token=abc"
 
 
 def test_state_roundtrip_and_tolerant_read(tmp_path: Path) -> None:
     """状态文件可原子读写；损坏内容或越界端口按“没有状态”处理。"""
     home = tmp_path / ".xsgent"
-    state = service.DesktopState(
-        port=5081, server_pid=4321, started_at="2026-12-25T00:00:00+00:00"
-    )
+    state = service.DesktopState(port=5081, server_pid=4321, started_at="2026-12-25T00:00:00+00:00")
     service.write_state(state, home)
     assert service.read_state(home) == state
     assert service.state_file(home) == home / "desktop" / "state.json"
@@ -71,9 +74,7 @@ def test_free_port_and_available_port() -> None:
     assert service.port_available(0) is False
 
 
-def test_server_command_dev_and_frozen(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_server_command_dev_and_frozen(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """开发模式用 python -m；冻结后复用同一个 exe 的 --serve 模式。"""
     monkeypatch.setattr(sys, "frozen", False, raising=False)
     dev = service.server_command(5080, tmp_path)
@@ -87,11 +88,14 @@ def test_server_command_dev_and_frozen(
     assert "--host" in frozen and "127.0.0.1" in frozen
 
 
-def _start_http_server(status: int, body: str) -> tuple[HTTPServer, int]:
+def _start_http_server(status: int, body: str, body_paths: list[str]) -> tuple[HTTPServer, int]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             payload = body.encode("utf-8")
             self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/redirected")
+                body_paths.append(self.path)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -106,24 +110,102 @@ def _start_http_server(status: int, body: str) -> tuple[HTTPServer, int]:
     return server, int(server.server_address[1])
 
 
-def test_is_xsgent_server_probes_login_page() -> None:
-    """401 且页面带 xSgent 才算 xSgent 服务；其它 HTTP 服务不算。"""
-    xsgent_server, xsgent_port = _start_http_server(401, "<title>xSgent</title>")
+@pytest.mark.parametrize("status", [401, 200, 302])
+def test_reject_fake_service_and_redirect(status: int) -> None:
+    paths: list[str] = []
+    server, port = _start_http_server(status, "<title>xSgent</title>", paths)
     try:
-        assert service.is_xsgent_server(xsgent_port) is True
+        assert service.Endpoint(port).login_url("secret") == "about:blank"
+        assert service.Endpoint(port).login_url("") == "about:blank"
+        if status == 302:
+            assert len(paths) == 1 and paths[0].startswith("/api/desktop/health?nonce=")
     finally:
-        xsgent_server.shutdown()
-        xsgent_server.server_close()
+        server.shutdown()
+        server.server_close()
 
-    other_server, other_port = _start_http_server(200, "<title>other</title>")
+
+def test_real_service_restart_and_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    desktop = service.DesktopService(
+        home=tmp_path, cwd=tmp_path, preferred_port=service.free_port()
+    )
+
+    def no_kill(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("正常退出不应触发强杀")
+
     try:
-        assert service.is_xsgent_server(other_port) is False
-    finally:
-        other_server.shutdown()
-        other_server.server_close()
+        endpoint = desktop.ensure_running()
+        token = service.read_token(tmp_path)
+        health = service.probe_xsgent_server(endpoint.port, token)
+        assert health and health["version"]
+        assert not service.probe_xsgent_server(endpoint.port, "wrong")
+        with monkeypatch.context() as patch:
+            patch.setattr(service, "terminate_pid", no_kill)
+            assert desktop.restart() == endpoint
+        state = service.read_state(tmp_path)
+        assert state and state.server_pid != health["pid"] and state.owned
+        client = HTTPConnection("127.0.0.1", endpoint.port, timeout=3)
 
-    assert service.is_xsgent_server(0) is False
-    assert service.is_xsgent_server(70000) is False
+        def request(
+            path: str, headers: dict[str, str] | None = None, *, status: int = 200
+        ) -> bytes:
+            client.request("GET" if headers is None else "POST", path, headers=headers or {})
+            with client.getresponse() as response:
+                assert response.status == status
+                return response.read()
+
+        try:
+            request("/api/desktop/health?nonce=bad", status=400)
+            request("/api/desktop/health?nonce=port-0-abcdefgh", status=403)
+            client.request("GET", f"/?token={token}")
+            with client.getresponse() as response:
+                cookie = response.headers["Set-Cookie"].split(";")[0]
+                response.read()
+            path = "/api/desktop/shutdown"
+            request(path, {"Cookie": cookie}, status=403)
+            nonce = json.loads(request("/api/desktop/health?nonce=abcdefgh"))["challenge"]
+            headers = {"X-Xsgent-Shutdown-Nonce": nonce, "X-Xsgent-Shutdown-Proof": "wrong"}
+            request(path, headers, status=403)
+            headers["X-Xsgent-Shutdown-Proof"] = hmac.new(
+                token.encode(), f"xsgent-shutdown:{nonce}".encode(), "sha256"
+            ).hexdigest()
+            request(path, {**headers, "Origin": endpoint.url}, status=403)
+            assert json.loads(request(path, headers)) == {"ok": True}
+        finally:
+            client.close()
+        assert desktop._proc and desktop._proc.wait(timeout=8) == 0
+    finally:
+        desktop.stop()
+
+
+def test_pid_identity_and_tree(tmp_path: Path) -> None:
+    if not (sys.platform.startswith("linux") or os.name == "nt"):
+        pytest.skip("仅 Windows 和 Linux 支持进程创建时间")
+    script = """import subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+print(child.pid, flush=True)
+time.sleep(30)
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        start_new_session=os.name != "nt",
+    ) as proc:
+        try:
+            assert proc.stdout
+            child = int(proc.stdout.readline())
+            stamp = service.get_process_create_time(proc.pid)
+            assert stamp and service.pid_matches(proc.pid, stamp)
+            assert not service.pid_matches(proc.pid, stamp + 1)
+            service.terminate_pid(proc.pid, timeout=3 if os.name == "nt" else 0.2)
+            proc.wait(timeout=5)
+            deadline = time.monotonic() + 3
+            while service.pid_alive(child) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not service.pid_alive(child)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def test_ensure_running_reuses_saved_server(
@@ -134,19 +216,71 @@ def test_ensure_running_reuses_saved_server(
     service.write_state(service.DesktopState(port=5099, server_pid=None), home)
     probed: list[int] = []
 
-    def fake_probe(port: int, *, timeout: float = 1.5) -> bool:
+    def fake_probe(port: int, token: str) -> dict[str, int]:
         probed.append(port)
-        return port == 5099
+        return {"pid": 123}
 
-    monkeypatch.setattr(service, "is_xsgent_server", fake_probe)
+    monkeypatch.setattr(service, "probe_xsgent_server", fake_probe)
     desktop = service.DesktopService(home=home, cwd=tmp_path)
     assert desktop.ensure_running() == service.Endpoint(5099)
     assert desktop.endpoint == service.Endpoint(5099)
+    assert probed == [5099]
+    with pytest.raises(service.DesktopStartupError, match="外部服务"):
+        desktop.restart()
+    preferred = service.DesktopService(home=home, preferred_port=5100)
+    monkeypatch.setattr(service, "port_available", lambda port: True)
+    monkeypatch.setattr(preferred, "_start", service.Endpoint)
+    assert preferred.ensure_running() == service.Endpoint(5100)
     assert probed == [5099]
 
     desktop.stop()
     state = service.read_state(home)
     assert state is not None and state.port == 5099 and state.server_pid is None
+
+
+@pytest.mark.parametrize("launcher_stamp,expected", [(10, [101, 102]), (11, [102]), (None, [102])])
+def test_recovery_checks_launcher_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launcher_stamp: int | None, expected: list[int]
+) -> None:
+    state = service.DesktopState(
+        5099,
+        server_pid=102,
+        server_create_time=20,
+        launcher_pid=101,
+        launcher_create_time=launcher_stamp,
+        owned=True,
+    )
+    service.write_state(state, tmp_path)
+    killed: list[int] = []
+    clock = iter(range(0, 100, 10))
+    monkeypatch.setattr(service, "probe_xsgent_server", lambda *a, **kw: {"pid": 102})
+    monkeypatch.setattr(service, "pid_alive", lambda pid: True)
+    monkeypatch.setattr(service, "get_process_create_time", lambda pid: {101: 10, 102: 20}[pid])
+    monkeypatch.setattr(service, "terminate_pid", lambda pid, timeout: killed.append(pid))
+    desktop = service.DesktopService(home=tmp_path)
+    desktop.ensure_running()
+    with monkeypatch.context() as patch:
+        patch.setattr(service.time, "monotonic", lambda: next(clock))
+        with pytest.raises(service.DesktopStartupError, match="仍在运行"):
+            desktop.restart()
+    assert killed == expected
+    assert service.read_state(tmp_path) == state
+
+
+def test_port_race_retries_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    desktop = service.DesktopService(home=tmp_path)
+    attempts: list[int] = []
+
+    def start(port: int) -> service.Endpoint:
+        attempts.append(port)
+        raise service.DesktopStartupError("端口被占用")
+
+    monkeypatch.setattr(desktop, "_start", start)
+    monkeypatch.setattr(service, "port_available", lambda port: not attempts)
+    monkeypatch.setattr(service, "free_port", lambda: 5101)
+    with pytest.raises(service.DesktopStartupError):
+        desktop.ensure_running()
+    assert attempts == [service.DEFAULT_PORT, 5101]
 
 
 def test_start_failure_includes_log_tail(tmp_path: Path) -> None:
@@ -158,8 +292,13 @@ def test_start_failure_includes_log_tail(tmp_path: Path) -> None:
         command=[sys.executable, "-c", "import sys; print('boom-detail'); sys.exit(3)"],
         ready_timeout=10,
     )
+    desktop.log_path.parent.mkdir(parents=True, exist_ok=True)
+    size = 5 * 1024 * 1024 + 1
+    with desktop.log_path.open("wb") as log:
+        log.truncate(size)
     with pytest.raises(service.DesktopStartupError) as excinfo:
         desktop.ensure_running()
+    assert desktop.log_path.with_suffix(".log.1").stat().st_size == size
     message = str(excinfo.value)
     assert "退出码 3" in message
     assert "boom-detail" in message
@@ -187,9 +326,7 @@ def test_parse_defaults_to_browser_mode() -> None:
     assert args.port == 9000 and args.serve is True
 
 
-def test_ensure_streams_writes_utf8_log(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_ensure_streams_writes_utf8_log(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """--serve 时日志流强制 UTF-8，即使原有 stdout/stderr 是按 GBK 包装的流。"""
     import io
 

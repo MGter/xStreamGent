@@ -46,8 +46,8 @@ class DesktopTray:
         with self._lock:
             if self._icon is not None:
                 return self._icon
-            import pystray
-            from PIL import Image
+            import pystray  # pyright: ignore[reportMissingImports]
+            from PIL import Image  # pyright: ignore[reportMissingImports]
 
             image = Image.open(TRAY_ICON_PATH)
             menu = pystray.Menu(
@@ -77,6 +77,7 @@ class DesktopTray:
             self._build().run()
         except Exception:
             _log.exception("托盘循环异常退出")
+            self._on_quit()
 
     def stop(self) -> None:
         with self._lock:

@@ -52,7 +52,10 @@ class WindowsRestrictedTokenProvider:
         if not argv:
             raise SandboxUnavailable("命令为空，无法启动")
 
-        workspace = Path(policy.workspace_root).resolve()
+        workspace = Path(policy.workspace_root)
+        if workspace.is_symlink() or workspace.is_junction():
+            raise SandboxUnavailable(f"工作区不能是符号链接或目录联接：{workspace}")
+        workspace = workspace.resolve()
         if not workspace.exists() or not workspace.is_dir():
             raise SandboxUnavailable(f"工作区不存在或不是目录：{policy.workspace_root}")
 

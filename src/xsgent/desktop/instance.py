@@ -101,6 +101,12 @@ class SingleInstance:
             return False
         return bool(self._load().WaitForSingleObject(event, max(0, timeout_ms)) == _WAIT_OBJECT_0)
 
+    def drain_show(self) -> None:
+        """首次显示已处理启动期间的唤起请求，消费待处理的自动重置事件。"""
+        with self._lock:
+            if self._event is not None:
+                self._load().WaitForSingleObject(self._event, 0)
+
     def close(self) -> None:
         """释放命名对象（主实例退出时调用）。"""
         if sys.platform != "win32":

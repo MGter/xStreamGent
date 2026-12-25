@@ -28,6 +28,7 @@ import tempfile
 import uuid
 from ctypes import wintypes
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 HELPER_ERROR_PREFIX = "xsgent-sandbox: "
 HELPER_FAILURE_EXIT = 125
@@ -70,9 +71,11 @@ WAIT_OBJECT_0 = 0
 INFINITE = 0xFFFFFFFF
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 
-_advapi32 = ctypes.CDLL("advapi32", use_last_error=True)
-_kernel32 = ctypes.CDLL("kernel32", use_last_error=True)
-_user32 = ctypes.CDLL("user32", use_last_error=True)
+# 其他平台也可导入 provider 并构造 helper 参数。
+if TYPE_CHECKING or os.name == "nt":
+    _advapi32 = ctypes.CDLL("advapi32", use_last_error=True)
+    _kernel32 = ctypes.CDLL("kernel32", use_last_error=True)
+    _user32 = ctypes.CDLL("user32", use_last_error=True)
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -310,6 +313,8 @@ def _setup_apis() -> None:
     _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.TerminateProcess.restype = wintypes.BOOL
     _kernel32.GetConsoleWindow.restype = wintypes.HWND
+    _kernel32.AttachConsole.argtypes = [wintypes.DWORD]
+    _kernel32.AttachConsole.restype = wintypes.BOOL
     _kernel32.AllocConsole.argtypes = []
     _kernel32.AllocConsole.restype = wintypes.BOOL
     _kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
@@ -318,7 +323,8 @@ def _setup_apis() -> None:
     _user32.ShowWindow.restype = wintypes.BOOL
 
 
-_setup_apis()
+if os.name == "nt":
+    _setup_apis()
 
 
 class _SetupError(RuntimeError):
@@ -446,8 +452,8 @@ def _grant_write_ace(root: Path, sid_ptr: int) -> None:
     """确保目录上有 capability SID 的可继承写 ACE（保留其他 ACE）。"""
     if not root.exists():
         raise _SetupError(f"可写根不存在：{root}")
-    if root.is_symlink():
-        raise _SetupError(f"可写根不能是符号链接：{root}")
+    if root.is_symlink() or root.is_junction():
+        raise _SetupError(f"可写根不能是符号链接或目录联接：{root}")
     if not root.is_dir():
         raise _SetupError(f"可写根不是目录：{root}")
     if _acl_has_write_ace(root, sid_ptr):
@@ -510,6 +516,7 @@ def _set_integrity_level(path: Path, level: str) -> None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         check=False,
     )
     if completed.returncode != 0:
@@ -543,6 +550,7 @@ def _build_restricted_token(
     capability_sids: list[int],
     keepalive: list[int],
     buffers: list[ctypes.Array],
+    local_sid_ptrs: list[int],
 ) -> int:
     """构造 WRITE_RESTRICTED 受限令牌，并把完整性级别降为 Low。"""
     # keepalive: [登录 SID, Everyone]，保证 DLL 初始化与常规读取可继续工作
@@ -568,6 +576,7 @@ def _build_restricted_token(
     restricted_value = int(restricted.value or 0)
 
     low_sid = _local_sid(LOW_INTEGRITY_SID)
+    local_sid_ptrs.append(low_sid)
     sid_length = _advapi32.GetLengthSid(low_sid)
     buffer = ctypes.create_string_buffer(ctypes.sizeof(_SID_AND_ATTRIBUTES) + sid_length)
     struct = _SID_AND_ATTRIBUTES.from_buffer(buffer)
@@ -634,7 +643,7 @@ def _build_command_line(argv: list[str]) -> str:
 def _child_std_handles() -> tuple[int | None, int | None, int | None]:
     """把 helper 的 std 句柄标为可继承，供子进程复用同一组管道。"""
     handles: list[int | None] = []
-    for id_value in (-10, -11, -12):  # STD_INPUT / STD_ERROR / STD_OUTPUT
+    for id_value in _STD_HANDLES:
         raw = _kernel32.GetStdHandle(wintypes.DWORD(id_value & 0xFFFFFFFF))
         handle = int(raw) if raw is not None else None
         if handle is not None and not _valid_handle(handle):
@@ -648,8 +657,8 @@ def _child_std_handles() -> tuple[int | None, int | None, int | None]:
 def _validate_root(path: Path) -> Path:
     if not path.exists():
         raise _SetupError(f"可写根不存在：{path}")
-    if path.is_symlink():
-        raise _SetupError(f"可写根不能是符号链接：{path}")
+    if path.is_symlink() or path.is_junction():
+        raise _SetupError(f"可写根不能是符号链接或目录联接：{path}")
     if not path.is_dir():
         raise _SetupError(f"可写根不是目录：{path}")
     return path.resolve()
@@ -715,7 +724,7 @@ def _run(
             label_roots.append(root)
 
         restricted_token = handles.add(
-            _build_restricted_token(token, capability_sids, keepalive, buffers)
+            _build_restricted_token(token, capability_sids, keepalive, buffers, local_sid_ptrs)
         )
         job = handles.add(_make_job())
 
@@ -725,7 +734,7 @@ def _run(
             overrides["TMP"] = str(temp_root)
         env_buffer = _environment_block(overrides)
 
-        stdin_h, stderr_h, stdout_h = _child_std_handles()
+        stdin_h, stdout_h, stderr_h = _child_std_handles()
         startup = _STARTUPINFOW()
         startup.cb = ctypes.sizeof(startup)
         startup.dwFlags = STARTF_USESTDHANDLES
@@ -812,7 +821,7 @@ _SW_HIDE = 0
 
 
 def _ensure_hidden_console() -> None:
-    """冻结后的桌面 exe 是 GUI 子系统、没有控制台；先给 helper 自己分配一个隐藏控制台。
+    """冻结后的桌面 exe 是 GUI 子系统、没有控制台；优先附加父控制台，否则分配隐藏控制台。
 
     受限令牌下的控制台子进程（cmd.exe、python 等）必须继承一个已存在的控制台，否则
     控制台初始化失败、子进程直接退出（退出码 5）。开发模式下 helper 由终端里的
@@ -822,16 +831,19 @@ def _ensure_hidden_console() -> None:
         return
     if _kernel32.GetConsoleWindow():
         return
-    # AllocConsole 会把标准句柄换成控制台句柄：先记下调用方重定向的管道句柄，分配后还原
+    # 附加或分配控制台可能替换标准句柄，先保存重定向的管道句柄。
     saved = [
         (ident, _kernel32.GetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF)))
         for ident in _STD_HANDLES
     ]
-    if not _kernel32.AllocConsole():
+    attached = _kernel32.AttachConsole(0xFFFFFFFF)  # ATTACH_PARENT_PROCESS
+    if not attached and not _kernel32.AllocConsole():
         return
     for ident, handle in saved:
         if _valid_handle(handle):
             _kernel32.SetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF), handle)
+    if attached:
+        return  # 不隐藏父进程的控制台
     window = _kernel32.GetConsoleWindow()
     if window:
         _user32.ShowWindow(window, _SW_HIDE)

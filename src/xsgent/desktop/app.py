@@ -24,19 +24,17 @@ import sys
 import threading
 import time
 import webbrowser
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from xsgent import __version__
-from xsgent.desktop.instance import SingleInstance
-from xsgent.desktop.service import (
-    DesktopService,
-    DesktopStartupError,
-    Endpoint,
-    read_token,
-    webview_storage_dir,
-)
 from xsgent.paths import xsgent_home
+
+if TYPE_CHECKING:
+    from xsgent.desktop.instance import SingleInstance
+    from xsgent.desktop.service import DesktopService, Endpoint
+    from xsgent.desktop.window import DesktopWindow
 
 _log = logging.getLogger("xsgent.desktop")
 
@@ -77,12 +75,37 @@ def _parse(argv: list[str]) -> argparse.Namespace:
 
 
 def _stream_from_fd(fd: int) -> Any:
-    """把继承下来的标准输出句柄包成文本流；句柄无效返回 None。"""
+    """窗口化 exe 的 CRT 可能没有标准 fd，但 Win32 仍保留父进程传入的管道。"""
+    mode = "r" if fd == 0 else "w"
     try:
         os.fstat(fd)
-        return os.fdopen(fd, "w", encoding="utf-8", errors="replace", buffering=1)
     except OSError:
-        return None
+        if sys.platform != "win32":
+            return None
+        try:
+            import _winapi
+            import msvcrt
+
+            handle = _winapi.GetStdHandle((-10, -11, -12)[fd])
+            if not handle or handle == -1:
+                return None
+            # open_osfhandle 接管所有权，只交给它副本，保留原句柄供沙箱继承。
+            process = _winapi.GetCurrentProcess()
+            duplicate = _winapi.DuplicateHandle(
+                process, handle, process, 0, False, _winapi.DUPLICATE_SAME_ACCESS
+            )
+            try:
+                flags = os.O_RDONLY if fd == 0 else os.O_WRONLY
+                fd = msvcrt.open_osfhandle(duplicate, flags | os.O_BINARY)
+            except Exception:
+                _winapi.CloseHandle(duplicate)
+                raise
+        except (OSError, ValueError):
+            return None
+        owned = True
+    else:
+        owned = False
+    return os.fdopen(fd, mode, encoding="utf-8", errors="replace", buffering=1, closefd=owned)
 
 
 def _ensure_streams(*, prefer_log: bool) -> None:
@@ -93,6 +116,8 @@ def _ensure_streams(*, prefer_log: bool) -> None:
     - ``--sandbox-helper``：优先接回被继承的 fd 1/2（调用方用管道读取错误前缀），并把
       已有流统一改成 UTF-8。
     """
+    if sys.stdin is None:
+        sys.stdin = _stream_from_fd(0) or open(os.devnull, encoding="utf-8")  # noqa: SIM115
     log_stream: Any = None
     if prefer_log:
         log_path = os.environ.get("XSGENT_DESKTOP_LOG", "").strip()
@@ -104,24 +129,19 @@ def _ensure_streams(*, prefer_log: bool) -> None:
                     log_path, "a", encoding="utf-8", errors="replace", buffering=1
                 )
     if log_stream is not None:
-        for old in (sys.stdout, sys.stderr):
+        for old in (sys.stdout, sys.stderr if sys.stderr is not sys.stdout else None):
             if old is not None:
                 with contextlib.suppress(Exception):
                     old.flush()
         sys.stdout = log_stream
         sys.stderr = log_stream
         return
-    if sys.stdout is None or sys.stderr is None:
-        stream = _stream_from_fd(1) or _stream_from_fd(2)
-        if stream is None:
-            # 进程级输出流，不关闭
-            stream = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-        if sys.stdout is None:
-            sys.stdout = stream
-        if sys.stderr is None:
-            sys.stderr = stream
+    if sys.stdout is None:
+        sys.stdout = _stream_from_fd(1) or open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = _stream_from_fd(2) or open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     # 已有的流可能按系统代码页（中文 Windows 为 cp936）编码，统一改成 UTF-8
-    for current in (sys.stdout, sys.stderr):
+    for current in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(current, "reconfigure", None)
         if reconfigure is not None:
             with contextlib.suppress(Exception):
@@ -163,7 +183,9 @@ def _setup_logging() -> Path:
     log_path = xsgent_home() / "desktop" / "desktop.log"
     with contextlib.suppress(OSError):
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(log_path, encoding="utf-8")
+        handler = RotatingFileHandler(
+            log_path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         root = logging.getLogger()
         if root.level == logging.NOTSET or root.level > logging.INFO:
@@ -207,8 +229,8 @@ def _copy_clipboard_windows(text: str) -> bool:
     """纯 ctypes 写剪贴板（CF_UNICODETEXT），不依赖 pywin32。"""
     import ctypes
 
-    kernel32 = ctypes.windll.kernel32
-    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     kernel32.GlobalAlloc.restype = ctypes.c_void_p
     kernel32.GlobalAlloc.argtypes = (ctypes.c_uint, ctypes.c_size_t)
     kernel32.GlobalLock.restype = ctypes.c_void_p
@@ -281,97 +303,125 @@ def _run_gui(args: argparse.Namespace) -> int:
         "window" if args.window else "browser",
     )
 
-    instance = SingleInstance()
-    if not instance.acquire():
-        # 已有实例在跑：通知它把界面重新打开，自己立刻退出
-        if instance.signal_show():
-            _log.info("已有实例在运行，已通知它打开界面")
+    from xsgent.desktop.instance import SingleInstance
+    from xsgent.desktop.service import DesktopService, DesktopStartupError
+
+    with contextlib.ExitStack() as cleanup:
+        instance = SingleInstance()
+        cleanup.callback(instance.close)
+        if not instance.acquire():
+            if not instance.signal_show():
+                _message_box("xSgent", "xSgent 已在后台运行，请从系统托盘图标打开，或稍后重试。")
             return 0
-        _message_box(
-            "xSgent",
-            "xSgent 已在后台运行，但没能唤起它的界面。\n请从系统托盘图标打开，或稍后重试。",
+        cwd = (args.cwd or Path.home()).expanduser()
+        service = DesktopService(
+            cwd=cwd if cwd.is_dir() else Path.home(), preferred_port=args.port or None
         )
-        instance.close()
-        return 0
+        try:
+            endpoint = service.ensure_running()
+        except DesktopStartupError as exc:
+            _message_box("xSgent 启动失败", str(exc))
+            return 1
+        except Exception as exc:
+            _log.exception("未知启动错误")
+            _message_box("xSgent 启动失败", f"{type(exc).__name__}: {exc}\n\n日志：{log_path}")
+            return 1
+        cleanup.callback(service.stop)
+        return _run_ui(args, instance, service, endpoint)
 
-    cwd = (args.cwd or Path.home()).expanduser()
-    if not cwd.is_dir():
-        cwd = Path.home()
-    service = DesktopService(cwd=cwd, preferred_port=args.port or None)
-    try:
-        endpoint = service.ensure_running()
-    except DesktopStartupError as exc:
-        _message_box("xSgent 启动失败", str(exc))
-        instance.close()
-        return 1
-    except Exception as exc:  # 兜底：别静默退出
-        _log.exception("未知启动错误")
-        _message_box("xSgent 启动失败", f"{type(exc).__name__}: {exc}\n\n日志：{log_path}")
-        instance.close()
-        return 1
-    _log.info("后台服务就绪：%s", endpoint.url)
 
+def _run_ui(
+    args: argparse.Namespace, instance: SingleInstance, service: DesktopService, endpoint: Endpoint
+) -> int:
+    from xsgent.desktop.service import read_token, webview_storage_dir
     from xsgent.desktop.tray import DesktopTray
 
-    holder: dict[str, Any] = {"endpoint": endpoint, "window": None, "tray": None}
-    notified = {"hidden": False}
+    lock = threading.Lock()
+    window: DesktopWindow | None = None
+    notified = False
+    restarting = False
+    closing = threading.Event()
+    restart_worker: threading.Thread | None = None
+    tray_started = threading.Event()
+    tray_done = threading.Event()
 
     def login_url() -> str:
         """现读令牌：服务端可能刚生成，或用户刚删掉 web-token 并重启。"""
-        return holder["endpoint"].login_url(read_token())
+        with lock:
+            return endpoint.login_url(read_token())
 
     def open_ui() -> None:
         """打开界面：窗口模式唤起应用窗口，浏览器模式用系统默认浏览器打开地址。"""
-        window = holder["window"]
-        if window is not None:
-            window.show()
-            return
-        url = login_url()
-        if not _open_browser(url):
+        with lock:
+            current = window
+            if restarting or closing.is_set():
+                return
+            url = endpoint.login_url(read_token()) if current is None else None
+        if current is not None:
+            current.show()
+        elif url and not _open_browser(url):
             _message_box("xSgent", f"没能自动打开浏览器，请手动访问：\n{url}")
 
     def copy_url() -> None:
-        tray = holder["tray"]
-        url = login_url()
+        with lock:
+            if restarting or closing.is_set():
+                return
+            url = endpoint.login_url(read_token())
         if _copy_to_clipboard(url):
-            if tray is not None:
-                tray.notify("访问地址已复制到剪贴板")
-        elif tray is not None:
+            tray.notify("访问地址已复制到剪贴板")
+        else:
             tray.notify(f"复制失败，请手动复制：{url}")
 
     def on_open_data() -> None:
         _open_in_file_manager(xsgent_home())
 
-    def on_restart() -> None:
-        window = holder["window"]
-        tray = holder["tray"]
+    def restart() -> None:
+        nonlocal endpoint, restarting
         try:
-            new_endpoint: Endpoint = service.restart()
-        except DesktopStartupError as exc:
-            _log.error("重启后台服务失败：%s", exc)
-            if tray is not None:
+            updated = service.restart()
+            with lock:
+                endpoint = updated
+                current = window
+            if closing.is_set():
+                return
+            if current is not None:
+                current.load_url(login_url())
+            tray.notify(f"后台服务已重启：{updated.url}")
+        except Exception as exc:
+            _log.exception("重启后台服务失败")
+            if not closing.is_set():
                 tray.notify(f"重启失败：{exc}")
-            return
-        holder["endpoint"] = new_endpoint
-        _log.info("后台服务已重启：%s", new_endpoint.url)
-        if window is not None:
-            window.load_url(login_url())
-        elif tray is not None:
-            tray.notify(f"后台服务已重启：{new_endpoint.url}")
+        finally:
+            with lock:
+                restarting = False
+
+    def on_restart() -> None:
+        nonlocal restarting, restart_worker
+        with lock:
+            if restarting or closing.is_set():
+                return
+            worker = threading.Thread(target=restart, name="xsgent-restart", daemon=True)
+            worker.start()
+            restarting = True
+            restart_worker = worker
 
     def on_hidden() -> None:
-        tray = holder["tray"]
-        if tray is not None and not notified["hidden"]:
-            notified["hidden"] = True
-            tray.notify("仍在后台运行，点击托盘图标可重新打开窗口。")
+        nonlocal notified
+        with lock:
+            if notified:
+                return
+            notified = True
+        tray.notify("仍在后台运行，点击托盘图标可重新打开窗口。")
 
     def on_quit() -> None:
         """托盘菜单“退出”：停托盘循环并（窗口模式下）销毁窗口，收尾交给主线程。"""
-        window = holder["window"]
-        tray = holder["tray"]
-        if window is not None:
-            window.quit()
-        if tray is not None:
+        closing.set()
+        with lock:
+            current = window
+        try:
+            if current is not None:
+                current.quit()
+        finally:
             tray.stop()
 
     tray = DesktopTray(
@@ -382,65 +432,67 @@ def _run_gui(args: argparse.Namespace) -> int:
         on_open_data=on_open_data,
         on_quit=on_quit,
     )
-    holder["tray"] = tray
-
-    use_window = bool(args.window)
-    window: Any = None
-    if use_window and not _window_mode_available():
-        _log.warning("未安装 pywebview，--window 不可用，改用系统浏览器")
-        use_window = False
-    if use_window:
-        from xsgent.desktop.window import DesktopWindow
-
-        window = DesktopWindow(
-            login_url(),
-            title=f"xSgent {__version__}",
-            storage_path=webview_storage_dir(),
-            hidden=args.minimized,
-            debug=args.debug,
-            on_hidden=on_hidden,
-        )
-        holder["window"] = window
-        window.create()
-
-    stop_watch = threading.Event()
 
     def watch_instance() -> None:
         """再次双击图标时，新实例发出显示信号，这里把界面叫出来。"""
-        while not stop_watch.is_set():
+        while not closing.is_set():
             if instance.wait_for_show(300):
                 _log.info("收到唤起界面信号")
                 open_ui()
 
     watcher = threading.Thread(target=watch_instance, name="xsgent-show-watcher", daemon=True)
-    watcher.start()
+
+    def run_tray() -> None:
+        with lock:
+            if closing.is_set() or tray_started.is_set():
+                return
+            tray_started.set()
+        try:
+            if not args.minimized:
+                instance.drain_show()
+            watcher.start()
+            tray.run()
+        except Exception:
+            on_quit()
+            raise
+        finally:
+            tray_done.set()
 
     try:
-        if use_window:
+        if args.window and _window_mode_available():
             try:
-                window.run(on_started=tray.run)
-            except Exception as exc:
-                # 原生窗口起不来（缺 WebView2 运行时等）：退回系统浏览器 + 托盘
-                _log.exception("原生窗口启动失败，退回系统浏览器")
-                holder["window"] = None
-                _message_box(
-                    "xSgent",
-                    f"原生窗口启动失败，已改用系统浏览器打开界面。\n\n{type(exc).__name__}: {exc}",
+                from xsgent.desktop.window import DesktopWindow
+
+                window = DesktopWindow(
+                    login_url(),
+                    title=f"xSgent {__version__}",
+                    storage_path=webview_storage_dir(),
+                    hidden=args.minimized,
+                    debug=args.debug,
+                    on_hidden=on_hidden,
                 )
-                _open_browser(login_url())
-                tray.run()
-        else:
-            if not args.minimized:
-                open_ui()
-            tray.run()
+                window.create()
+                window.run(on_started=run_tray)
+                return 0
+            except Exception:
+                _log.exception("原生窗口启动失败，退回系统浏览器")
+                with lock:
+                    window = None
+        if not args.minimized and not closing.is_set():
+            open_ui()
+        if not tray_started.is_set():
+            run_tray()
+        tray_done.wait()
     finally:
-        stop_watch.set()
-        watcher.join(timeout=1.5)
+        closing.set()
+        with lock:
+            worker = restart_worker
+        if worker is not None:
+            worker.join()
+        if watcher.is_alive():
+            watcher.join(timeout=1.5)
         with contextlib.suppress(Exception):
             tray.stop()
-        instance.close()
-        service.stop()
-        _log.info("桌面端退出")
     return 0
 
 
@@ -450,6 +502,11 @@ def _is_frozen() -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw == ["--regex-helper"]:
+        _ensure_streams(prefer_log=False)
+        from xsgent.agent.data_tool import run_regex_helper
+
+        return run_regex_helper()
     if raw and raw[0] == "--sandbox-helper":
         # 冻结后的桌面 exe 充当 Windows 沙箱 helper：参数原样转交
         _ensure_streams(prefer_log=False)

@@ -101,19 +101,16 @@ def test_provider_confines_and_danger_passthrough(win_workspace: tuple[Path, Pat
     assert danger.enforcement == "none"
 
 
-def test_provider_uses_desktop_exe_when_frozen(
-    monkeypatch: pytest.MonkeyPatch, win_workspace: tuple[Path, Path]
-) -> None:
-    """冻结后 helper 复用桌面 exe 的 --sandbox-helper 模式，而不是 python -m。"""
+def test_restricted_child_separates_streams(win_workspace: tuple[Path, Path]) -> None:
+    """直接捕获 helper 的两条管道，防止受限子进程标准流对调。"""
     _, workspace = win_workspace
-    provider = WindowsRestrictedTokenProvider()
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "executable", r"C:\Program Files\xSgent\xSgent.exe")
-    argv = ["cmd.exe", "/d", "/s", "/c", "echo hi"]
-    confined = provider.confine(argv, _policy(workspace))
-    assert confined.argv[:2] == [r"C:\Program Files\xSgent\xSgent.exe", "--sandbox-helper"]
-    assert "-m" not in confined.argv
-    assert confined.argv[-len(argv) :] == argv
+    argv = ["cmd.exe", "/d", "/s", "/c", "echo out & echo err 1>&2"]
+    confined = WindowsRestrictedTokenProvider().confine(argv, _policy(workspace))
+    result = subprocess.run(
+        confined.argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=True
+    )
+    assert result.stdout.strip() == b"out"
+    assert result.stderr.strip() == b"err"
 
 
 def test_provider_rejects_missing_workspace(tmp_path: Path) -> None:
