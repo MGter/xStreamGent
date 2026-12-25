@@ -624,6 +624,28 @@ scripts/package.sh --install    # 打包并装到本机
 打包安装的是代码快照，会替换上面的 `--editable` 安装：之后改源码要重新打包才生效，想换回来再执行一次
 `uv tool install --force --editable .`。
 
+### Windows 桌面端（exe 安装包）
+
+在 Windows 上构建（建议使用 PowerShell 7；只有系统自带的 5.1 也能构建，脚本开头会提示升级）：
+
+```powershell
+pwsh -NoProfile -File scripts\build-windows.ps1
+pwsh -NoProfile -File scripts\build-windows.ps1 -SkipInstaller   # 只生成免安装目录版
+```
+
+产物在 `dist\windows\`：`xSgent\xSgent.exe`（免安装目录版）与 `xSgent-Setup-<版本>.exe`。
+安装包按当前用户装到 `%LOCALAPPDATA%\Programs\xSgent`，无需管理员，可选创建桌面快捷方式和
+开机自启（`--minimized`）。安装前若检测到系统只有 Windows PowerShell 5.1，会提示建议先升级
+PowerShell 7（`winget install --id Microsoft.PowerShell`），可选择继续安装。
+
+首次运行在后台挂起本地 Web 服务（独立子进程，关掉浏览器或窗口不影响正在跑的回合），并用
+系统浏览器打开 `http://127.0.0.1:<端口>/?token=...`；首次还没配置 API key 时也会先打开
+界面，可在网页“设置”里添加模型来源。再次运行不会重复起服务，而是直接唤出
+界面。托盘菜单可打开界面、复制访问地址、重启后台服务、打开数据目录或退出（退出会停止后台
+服务）。`--window` 改用 WebView2 原生窗口（缺少运行时自动退回浏览器），`--minimized` 只挂
+服务与托盘。运行数据在 `~/.xsgent/desktop/`，卸载保留 `~/.xsgent` 里的配置和会话。设计记录见
+[docs/decisions/0029-windows-desktop-packaging.md](docs/decisions/0029-windows-desktop-packaging.md)。
+
 ### Shell 补全
 
 xsgent 使用 Click 自带的补全协议，安装后把补全脚本接入 shell（每个 shell 配置只需一次）：

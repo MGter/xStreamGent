@@ -101,6 +101,21 @@ def test_provider_confines_and_danger_passthrough(win_workspace: tuple[Path, Pat
     assert danger.enforcement == "none"
 
 
+def test_provider_uses_desktop_exe_when_frozen(
+    monkeypatch: pytest.MonkeyPatch, win_workspace: tuple[Path, Path]
+) -> None:
+    """冻结后 helper 复用桌面 exe 的 --sandbox-helper 模式，而不是 python -m。"""
+    _, workspace = win_workspace
+    provider = WindowsRestrictedTokenProvider()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\Program Files\xSgent\xSgent.exe")
+    argv = ["cmd.exe", "/d", "/s", "/c", "echo hi"]
+    confined = provider.confine(argv, _policy(workspace))
+    assert confined.argv[:2] == [r"C:\Program Files\xSgent\xSgent.exe", "--sandbox-helper"]
+    assert "-m" not in confined.argv
+    assert confined.argv[-len(argv) :] == argv
+
+
 def test_provider_rejects_missing_workspace(tmp_path: Path) -> None:
     """工作区不存在时在启动前就报不可用，而不是静默放行。"""
     provider = WindowsRestrictedTokenProvider()

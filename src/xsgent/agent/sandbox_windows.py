@@ -56,15 +56,26 @@ class WindowsRestrictedTokenProvider:
         if not workspace.exists() or not workspace.is_dir():
             raise SandboxUnavailable(f"工作区不存在或不是目录：{policy.workspace_root}")
 
-        payload = [
-            sys.executable,
-            "-m",
-            "xsgent.agent.sandbox_windows_exec",
-            "--mode",
-            policy.mode.value,
-            "--workspace",
-            str(workspace),
-        ]
+        if getattr(sys, "frozen", False):
+            # 冻结后的桌面 exe 没有 `-m` 可用：同一个 exe 用 `--sandbox-helper` 充当 helper
+            payload = [
+                sys.executable,
+                "--sandbox-helper",
+                "--mode",
+                policy.mode.value,
+                "--workspace",
+                str(workspace),
+            ]
+        else:
+            payload = [
+                sys.executable,
+                "-m",
+                "xsgent.agent.sandbox_windows_exec",
+                "--mode",
+                policy.mode.value,
+                "--workspace",
+                str(workspace),
+            ]
         if policy.mode is SandboxMode.WORKSPACE_WRITE:
             for extra in validated_additional_writable_roots(policy):
                 payload += ["--writable", str(extra)]

@@ -9,6 +9,8 @@
 - `src/xsgent/cli.py`：CLI 入口与行模式交互循环（斜杠命令与回合编排委托 `xsgent.app`）。
 - `src/xsgent/agent/`：L1 内核（`loop.py`、`tools.py`、`workspace.py` `WorkspaceBackend` 协议、`search_tools.py`、会话、权限/沙箱、子代理、蜂群、目标验收、压缩、统计等）。
 - `src/xsgent/tui/`：Textual TUI（`app.py`、`widgets.py`、`screens.py`、`renderer.py` …）。
+- `src/xsgent/desktop/`：Windows 桌面端（`app.py` 入口含 `--serve`/`--sandbox-helper`、`service.py` 后台服务管理、`instance.py` 单实例、`tray.py` 托盘、`window.py` 可选 WebView2 窗口）。
+- `packaging/windows/`：PyInstaller spec、NSIS 安装脚本与图标生成脚本（`scripts/build-windows.ps1` 构建）。
 - `src/xsgent/web/`：`xsgent web` 浏览器界面（`server.py` 认证与传输、`hub.py` 会话与操作、`static/` 无构建步骤的前端，`static/vendor/` 是第三方库，不手改）。
 - `src/xsgent/terminal.py`：TUI 与 Web 共用的 PTY 终端后端。
 - `src/xsgent/extensions/`：扩展层（插件、skill、hooks、MCP 客户端）。
