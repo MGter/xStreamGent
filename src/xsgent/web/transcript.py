@@ -12,7 +12,7 @@ from typing import Any, cast
 
 from xsgent.agent.session import Session, UsageSample, is_checkpoint_message
 from xsgent.app.downloads import file_argument
-from xsgent.app.view.display import read_file_lexer, usage_line
+from xsgent.app.view.display import clean_user_replay_text, read_file_lexer, usage_line
 from xsgent.app.view.formatting import (
     call_brief,
     change_view,
@@ -193,11 +193,15 @@ def replay_items(
             note = {"level": "info", "text": "（更早的对话已压缩为检查点摘要）"}
             items.append(Item(f"m{index}", "system", note))
         elif role == "user" and (text or images):
+            display_text, is_sys_note = clean_user_replay_text(text)
+            if is_sys_note and not images:
+                items.append(Item(f"m{index}", "system", {"level": "info", "text": display_text}))
+                continue
             if last_assistant_in_turn is not None:
                 last_assistant_in_turn.data["ratable"] = True
                 last_assistant_in_turn = None
             flush_turn_usage()
-            payload: dict[str, Any] = {"name": user_name, "text": text}
+            payload: dict[str, Any] = {"name": user_name, "text": display_text}
             if images:
                 payload["images"] = images
             items.append(Item(f"m{index}", "user", payload, message=message))

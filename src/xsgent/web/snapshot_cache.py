@@ -18,7 +18,7 @@ from typing import Any
 
 from xsgent.paths import xsgent_home
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _MAX_ROWS = 256
 
 

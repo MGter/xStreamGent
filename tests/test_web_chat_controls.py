@@ -485,3 +485,45 @@ async def test_web_identity_load_save_and_hello_version(site: Site) -> None:
         # 非法名称（空白或带换行）必须被拒绝
         bad = await browser.reply("identity.save", session=sid, userName="   ")
         assert "error" in bad
+
+
+def test_replay_strips_internal_interjection_prefixes() -> None:
+    """回放剥离 LLM 内部插话前缀；系统权限通知回放为 system info 而非用户气泡。"""
+    from xsgent.app.view.display import clean_user_replay_text
+
+    assert clean_user_replay_text("普通消息") == ("普通消息", False)
+    assert clean_user_replay_text("[用户在你工作时补充] 你直接root登录过去") == (
+        "你直接root登录过去",
+        False,
+    )
+    assert clean_user_replay_text(
+        "[系统通知] [系统权限变更] 我已把本会话权限切换为 full-access"
+    ) == ("我已把本会话权限切换为 full-access", True)
+    assert clean_user_replay_text(
+        "[用户在你工作时补充] 我已把本会话权限切换为 read-only"
+    ) == ("我已把本会话权限切换为 read-only", True)
+
+    session = SessionStore().create(cwd=Path("."))
+    session.append_message({"role": "user", "content": "开始排查"})
+    session.append_message({"role": "assistant", "content": "正在处理"})
+    session.append_message(
+        {"role": "user", "content": "[用户在你工作时补充] 你直接root登录过去"}
+    )
+    session.append_message(
+        {
+            "role": "user",
+            "content": "[系统通知] [系统权限变更] 我已把本会话权限切换为 danger-full-access",
+        }
+    )
+    session.append_message({"role": "assistant", "content": "已登录排查。"})
+
+    items = WebRenderer.build_replay_items(session)
+    user_items = [it for it in items if it.kind == "user"]
+    assert [it.data["text"] for it in user_items] == ["开始排查", "你直接root登录过去"]
+
+    sys_items = [it for it in items if it.kind == "system"]
+    assert len(sys_items) == 1
+    assert sys_items[0].data["text"] == "我已把本会话权限切换为 danger-full-access"
+
+    # 原始存储的 LLM 消息保持不变
+    assert session.messages[2].get("content") == "[用户在你工作时补充] 你直接root登录过去"

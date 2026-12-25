@@ -125,3 +125,18 @@ def usage_line(
 def close_in_background(workspace: RemoteWorkspace) -> None:
     """断开连接最多要等十几秒：放到后台线程，不卡界面。"""
     threading.Thread(target=workspace.close, name="xsgent-remote-close", daemon=True).start()
+
+
+def clean_user_replay_text(text: str) -> tuple[str, bool]:
+    """剥离回合中插话写入会话历史的 LLM 内部前缀；返回 (展示文本, 是否系统通知)。"""
+    stripped = text.lstrip()
+    if stripped.startswith("[系统通知]"):
+        body = stripped.removeprefix("[系统通知]").lstrip()
+        body = body.removeprefix("[系统权限变更]").strip()
+        return body, True
+    if stripped.startswith("[用户在你工作时补充]"):
+        body = stripped.removeprefix("[用户在你工作时补充]").lstrip()
+        if body.startswith("[系统权限变更]") or body.startswith("我已把本会话权限切换为 "):
+            return body.removeprefix("[系统权限变更]").strip(), True
+        return body, False
+    return text, False

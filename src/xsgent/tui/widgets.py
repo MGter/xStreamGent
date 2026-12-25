@@ -28,6 +28,9 @@ from xsgent.agent.stats import build_metrics_snapshot
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
 from xsgent.app.view.display import (
+    clean_user_replay_text,
+)
+from xsgent.app.view.display import (
     read_file_lexer as read_file_lexer,
 )
 from xsgent.app.view.display import (
@@ -583,9 +586,13 @@ def transcript_widgets(
         else:
             plain, images = extract_message_parts(content)
             if plain or images:
-                user_widget = UserMessage(user_name, plain, image_count=len(images))
-                user_widget.message = message
-                widgets.append(user_widget)
+                display_text, is_sys_note = clean_user_replay_text(plain)
+                if is_sys_note and not images:
+                    widgets.append(SystemLine(display_text))
+                else:
+                    user_widget = UserMessage(user_name, display_text, image_count=len(images))
+                    user_widget.message = message
+                    widgets.append(user_widget)
     elif role == "assistant":
         if text:
             assistant_widget = AssistantMessage(agent_name, text)
