@@ -1358,10 +1358,13 @@ def load_settings(
     *,
     env: Mapping[str, str] | None = None,  # 开头的 * 让这些参数只能按名字传入
     path: Path | None = None,
+    require_model: bool = True,
 ) -> Settings:
     """加载配置。优先级：环境变量 > 配置文件 > 默认值。
 
     显示名称例外：设置界面保存的 ~/.xsgent/identity.json 介于环境变量与配置文件之间。
+    ``require_model=False`` 时允许暂时没有 API key 或可用模型来源（桌面端首次启动先用
+    Web 设置界面配置，不直接报错退出）。
     """
     env = os.environ if env is None else env  # 默认用进程真实的环境变量
     path = config_path() if path is None else path  # 默认用标准配置路径
@@ -1369,7 +1372,7 @@ def load_settings(
 
     api_key = _pick(env, API_KEY_ENV, file_cfg, "api_key")  # 查找 API key
     providers = merge_providers(_parse_providers(file_cfg), load_saved_providers())
-    if not api_key and not any(provider.enabled for provider in providers):
+    if require_model and not api_key and not any(provider.enabled for provider in providers):
         # 顶层没有 key、也没有配别的模型来源：无法调用模型，直接报错
         raise ConfigError(
             "未配置 API key：请设置环境变量 XSGENT_API_KEY（或 OPENAI_API_KEY），"

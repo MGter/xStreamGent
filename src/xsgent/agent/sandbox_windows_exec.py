@@ -72,6 +72,7 @@ _INVALID_HANDLE = ctypes.c_void_p(-1).value
 
 _advapi32 = ctypes.CDLL("advapi32", use_last_error=True)
 _kernel32 = ctypes.CDLL("kernel32", use_last_error=True)
+_user32 = ctypes.CDLL("user32", use_last_error=True)
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -308,6 +309,13 @@ def _setup_apis() -> None:
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.TerminateProcess.restype = wintypes.BOOL
+    _kernel32.GetConsoleWindow.restype = wintypes.HWND
+    _kernel32.AllocConsole.argtypes = []
+    _kernel32.AllocConsole.restype = wintypes.BOOL
+    _kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.SetStdHandle.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
 
 
 _setup_apis()
@@ -799,8 +807,39 @@ def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[str]]:
     return mode, workspace, extra_roots, command
 
 
+_STD_HANDLES = (-10, -11, -12)  # STD_INPUT_HANDLE / STD_OUTPUT_HANDLE / STD_ERROR_HANDLE
+_SW_HIDE = 0
+
+
+def _ensure_hidden_console() -> None:
+    """冻结后的桌面 exe 是 GUI 子系统、没有控制台；先给 helper 自己分配一个隐藏控制台。
+
+    受限令牌下的控制台子进程（cmd.exe、python 等）必须继承一个已存在的控制台，否则
+    控制台初始化失败、子进程直接退出（退出码 5）。开发模式下 helper 由终端里的
+    ``python -m`` 启动，本来就带着控制台，所以没有这个问题。
+    """
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    if _kernel32.GetConsoleWindow():
+        return
+    # AllocConsole 会把标准句柄换成控制台句柄：先记下调用方重定向的管道句柄，分配后还原
+    saved = [
+        (ident, _kernel32.GetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF)))
+        for ident in _STD_HANDLES
+    ]
+    if not _kernel32.AllocConsole():
+        return
+    for ident, handle in saved:
+        if _valid_handle(handle):
+            _kernel32.SetStdHandle(wintypes.DWORD(ident & 0xFFFFFFFF), handle)
+    window = _kernel32.GetConsoleWindow()
+    if window:
+        _user32.ShowWindow(window, _SW_HIDE)
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
+        _ensure_hidden_console()
         mode, workspace, extra_roots, command = _parse_args(
             list(sys.argv[1:] if argv is None else argv)
         )
