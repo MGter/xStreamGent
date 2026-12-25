@@ -343,6 +343,61 @@ def _preprocess_message_images(
     return result
 
 
+_FALLBACK_TOOL_RESULT_MESSAGE = (
+    "中断恢复：未记录到工具结果。若该操作可能已产生实际效果，请先检查目标状态，避免重复执行。"
+)
+
+
+def _ensure_tool_calls_paired(
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """发送前兜底配对（L0 纯函数）：确保每条 assistant(tool_calls) 紧随完整 tool 结果。"""
+    n = len(messages)
+    idx = 0
+    out: list[ChatCompletionMessageParam] | None = None
+    while idx < n:
+        msg = messages[idx]
+        raw_msg = cast(dict[str, Any], msg)
+        raw_calls = raw_msg.get("tool_calls") if raw_msg.get("role") == "assistant" else None
+        if not isinstance(raw_calls, list) or not raw_calls:
+            if out is not None:
+                out.append(msg)
+            idx += 1
+            continue
+        call_ids = [
+            cid
+            for item in raw_calls
+            if isinstance(item, dict) and isinstance((cid := item.get("id")), str) and cid
+        ]
+        end = idx + 1
+        seen_ids: set[str] = set()
+        while end < n and cast(dict[str, Any], messages[end]).get("role") == "tool":
+            tid = cast(dict[str, Any], messages[end]).get("tool_call_id")
+            if isinstance(tid, str) and tid:
+                seen_ids.add(tid)
+            end += 1
+        missing = [cid for cid in call_ids if cid not in seen_ids]
+        if missing:
+            if out is None:
+                out = list(messages[:idx])
+            out.extend(messages[idx:end])
+            for cid in missing:
+                out.append(
+                    cast(
+                        "ChatCompletionMessageParam",
+                        {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "content": _FALLBACK_TOOL_RESULT_MESSAGE,
+                        },
+                    )
+                )
+        elif out is not None:
+            out.extend(messages[idx:end])
+        idx = end
+    return messages if out is None else out
+
+
 class _StreamInterrupted(Exception):
     """流读到一半出错：带上转换好的 LLMError 和原始 SDK 异常，供重试判断。"""
 
@@ -667,7 +722,7 @@ class LLM:
         from openai import APIStatusError, OpenAIError
 
         client = self._api()
-        base_messages = _preprocess_message_images(messages)
+        base_messages = _ensure_tool_calls_paired(_preprocess_message_images(messages))
         wire_messages, injected_reasoning = self._attach_chat_reasoning(base_messages)
         create_kwargs: dict[str, Any] = {
             "model": self._route.model,

@@ -43,6 +43,7 @@ from xsgent.agent.telemetry import harness_fingerprint
 from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
+from xsgent.app.audit import diff_context_snapshots
 from xsgent.app.commands import CompletionContext
 from xsgent.app.preferences import (
     last_session,
@@ -130,6 +131,7 @@ from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool
 from xsgent.terminal import parse_ssh_destination, ssh_config_hosts
+from xsgent.web.idempotency import InputIdempotencyStore
 from xsgent.web.preview import (
     BINARY_PREVIEW_KINDS,
     PreviewError,
@@ -138,6 +140,7 @@ from xsgent.web.preview import (
     preview_kind,
 )
 from xsgent.web.snapshot_cache import WebSnapshotCache
+from xsgent.web.staged_store import WebStagedStore, max_staged_seq
 from xsgent.web.transcript import Item, WebRenderer, relative_label, replay_items
 
 _log = get_logger(__name__)
@@ -148,6 +151,7 @@ _SUBAGENT_POLL_SECONDS = 0.5
 _EXTERNAL_POLL_SECONDS = 2.0  # 检查会话是否被别处（TUI / 命令行）写过的间隔
 _ARGS_MAX_CHARS = 100_000
 _PREWARM_SESSION_COUNT = 10  # 启动后后台静默预热的最近会话数
+_MAX_REQUEST_ID_LEN = 128
 
 
 _LIVE_PHASE_LABELS: dict[str, str] = {
@@ -259,6 +263,8 @@ class View:
     task: asyncio.Task[None] | None = None
     queue: deque[str | QueuedInput] = field(default_factory=deque)
     queue_paused: bool = False
+    cancelling: bool = False  # 正在取消当前 task：期间新插话只能降级入队，不能写 interjections
+    pending_after_cancel: bool = False  # 取消期间且无旧暂停队列时新到达的消息，取消完成后自动跑
     staged: list[StagedMessage] = field(default_factory=list)
     staged_seq: int = 0
     interjections: deque[str] = field(default_factory=deque)
@@ -277,6 +283,7 @@ class View:
     last_active: float = field(default_factory=time.monotonic)
     synced_size: int = 0  # 上次由本进程写完后的会话文件大小：变了说明别的进程（TUI）写过
     version: int = 1  # 条目变更版本号：供前端缓存校验 unchanged 快路径
+    stream_rev: int = 0  # 流式逐帧修订号（仅 item/delta 严格单调递增），供前端缺帧重同步
     items_payload_cache: list[dict[str, Any]] | None = None
     metrics_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
     ctx_estimate_cache: tuple[tuple[int, int], int] | None = None
@@ -579,6 +586,8 @@ class Hub:
         self._interactive_opens = 0
         self._last_task_status_sig: dict[str, tuple[Any, ...]] = {}
         self._snapshot_cache = WebSnapshotCache(store.directory)
+        self._staged_store = WebStagedStore(store.directory)
+        self._idempotency = InputIdempotencyStore(store.directory)
         self._ops: dict[str, Callable[[Client, dict[str, Any]], Awaitable[Any]]] = {
             name.removeprefix("op_").replace("__", "."): getattr(self, name)
             for name in dir(self)
@@ -667,6 +676,8 @@ class Hub:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._snapshot_cache.close()
+        self._staged_store.close()
+        self._idempotency.close()
         if self._extensions is not None:
             await self._extensions.aclose()
         for workspace in (self._pending_remote, remote_active.active()):
@@ -691,9 +702,14 @@ class Hub:
             client.send(event)
 
     def _publish(self, view: View, event: dict[str, Any]) -> None:
+        if event.get("type") in ("item", "delta"):
+            view.stream_rev += 1
+            payload = {**event, "rev": view.stream_rev, "session": view.session.id}
+        else:
+            payload = {**event, "session": view.session.id}
         for client in self.clients:
             if view.session.id in client.sessions:
-                client.send({**event, "session": view.session.id})
+                client.send(payload)
 
     def _viewed(self, view: View) -> bool:
         return any(view.session.id in client.sessions for client in self.clients)
@@ -858,6 +874,19 @@ class Hub:
                 prebuilt_items=prebuilt,
                 suppress_publish=True,
             )
+            restored = await asyncio.to_thread(
+                self._staged_store.load,
+                session.id,
+                uploads_dir=xsgent_home() / "uploads" / session.id,
+                root=created_view.root,
+            )
+            if restored:
+                # 仅恢复暂存内容，绝不自动启动执行
+                created_view.staged = [
+                    StagedMessage(id=rec.id, text=rec.text, attachments=rec.attachments)
+                    for rec in restored
+                ]
+                created_view.staged_seq = max(created_view.staged_seq, max_staged_seq(restored))
             try:
                 if session.messages:
                     print_permission_warning(
@@ -911,6 +940,7 @@ class Hub:
         if view.busy or self._viewed(view) or not self.store.discard_if_blank(view.session):
             return False
         self._cancel_suggestions(view)
+        self._staged_store.delete(view.session.id)
         self.views.pop(view.session.id, None)
         return True
 
@@ -1018,6 +1048,21 @@ class Hub:
             prompt, schemas = await asyncio.to_thread(self._compute_context_inputs, view)
             return self._metrics_payload(view, system_prompt=prompt, tool_schemas=schemas)
         return self._metrics_payload(view)
+
+    async def op_audit__context_diff(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """按 prompt_hash / tools_hash 对比两次上下文原文快照差异（供审计面板按需展开）。"""
+        del client
+        kind = _text(args, "kind", "prompt").strip().lower()
+        if kind not in ("prompt", "tools"):
+            raise HubError(f"不支持的快照对比类型：{kind}")
+        from_hash = (_text(args, "fromHash") or _text(args, "from_hash")).strip()
+        to_hash = (_text(args, "toHash") or _text(args, "to_hash")).strip()
+        return await asyncio.to_thread(
+            diff_context_snapshots,
+            cast("Any", kind),
+            from_hash,
+            to_hash,
+        )
 
     async def op_usage__overview(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """返回本机跨会话用量总览（待机卡片：KPI、贡献热力图、世界经典书籍换算、模型与项目排行）。"""
@@ -1166,6 +1211,7 @@ class Hub:
     def _snapshot(self, view: View) -> dict[str, Any]:
         return {
             "version": view.version,
+            "streamRev": view.stream_rev,
             "meta": self._meta(view),
             "items": self._items_payload(view),
             "status": view.renderer.status_payload(),
@@ -1179,6 +1225,7 @@ class Hub:
         return {
             "unchanged": True,
             "version": view.version,
+            "streamRev": view.stream_rev,
             "meta": self._meta(view),
             "status": view.renderer.status_payload(),
             "approvals": [pending.payload for pending in view.approvals],
@@ -1428,7 +1475,11 @@ class Hub:
         root_str = meta.get("root")
         if not isinstance(root_str, str) or not Path(root_str).is_dir():
             return None
-        return cached
+        snapshot = {**cached, "streamRev": int(cached.get("streamRev") or 0)}
+        staged_summary = self._staged_store.load_summary(session_id)
+        if staged_summary:
+            snapshot["meta"] = {**meta, "staged": staged_summary}
+        return snapshot
 
     async def op_session__open(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """打开会话并开始接收它的事件；不带 id 时恢复本目录上次的会话，没有就新建。"""
@@ -1471,6 +1522,7 @@ class Hub:
                     return {
                         "unchanged": True,
                         "version": disk_snap.get("version", 1),
+                        "streamRev": disk_snap.get("streamRev", 0),
                         "meta": disk_snap["meta"],
                         "status": disk_snap["status"],
                         "approvals": disk_snap.get("approvals", []),
@@ -1503,6 +1555,7 @@ class Hub:
                     return {
                         "unchanged": True,
                         "version": disk_snap.get("version", 1),
+                        "streamRev": disk_snap.get("streamRev", 0),
                         "meta": disk_snap["meta"],
                         "status": disk_snap["status"],
                         "approvals": disk_snap.get("approvals", []),
@@ -1808,13 +1861,30 @@ class Hub:
 
     # ---- 输入与回合 -----------------------------------------------------------------
 
+    def _persist_staged(self, view: View) -> None:
+        self._staged_store.save(view.session.id, view.staged)
+
+    @staticmethod
+    def _cancel_queue_note(view: View) -> str:
+        if view.queue_paused:
+            return "正在取消当前回合，消息已排入暂停队列"
+        return "正在取消当前回合，消息已排入下一回合队列"
+
     async def op_input(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """提交一条输入；需要界面配合的命令返回 ``{"ui": …}`` 由浏览器打开对应窗口。"""
         del client
         view = await self._ensure_view(args)
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
-        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
+        raw_req_id = args.get("requestId") if "requestId" in args else args.get("request_id")
+        if raw_req_id is None:
+            request_id = ""
+        elif isinstance(raw_req_id, str):
+            request_id = raw_req_id.strip()
+        else:
+            raise HubError("参数 requestId 不合法")
+        if len(request_id) > _MAX_REQUEST_ID_LEN:
+            raise HubError(f"参数 requestId 长度不能超过 {_MAX_REQUEST_ID_LEN}")
         text = _text(args, "text").strip()
         raw_attachments = args.get("attachments")
         attachments: list[Attachment] = []
@@ -1836,6 +1906,30 @@ class Hub:
         attachment_tuple = tuple(attachments)
         if not text and not attachment_tuple:
             return {}
+        if request_id:
+            is_dup, cached = await self._idempotency.begin(view.session.id, request_id)
+            if is_dup:
+                base = dict(cached) if isinstance(cached, dict) else {}
+                return {**base, "deduplicated": True}
+        committed = False
+        try:
+            result = await self._dispatch_input(view, args, text, attachment_tuple)
+            if request_id:
+                self._idempotency.commit(view.session.id, request_id, result)
+                committed = True
+            return result
+        finally:
+            if request_id and not committed:
+                self._idempotency.abort(view.session.id, request_id)
+
+    async def _dispatch_input(
+        self,
+        view: View,
+        args: dict[str, Any],
+        text: str,
+        attachment_tuple: tuple[Attachment, ...],
+    ) -> dict[str, Any]:
+        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         command, _, argument = text.partition(" ")
         argument = argument.strip()
         canonical = commands.resolve(command) if text and not attachment_tuple else None
@@ -1887,9 +1981,13 @@ class Hub:
             if mode == "inject":
                 if attachment_tuple:
                     view.queue.append(QueuedInput(text, attachment_tuple))
-                    view.renderer.aside(
-                        f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
-                    )
+                    if view.cancelling:
+                        if not view.queue_paused:
+                            view.pending_after_cancel = True
+                        note = self._cancel_queue_note(view)
+                    else:
+                        note = f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
+                    view.renderer.aside(note)
                     self._changed(view)
                 else:
                     self._inject_or_queue(view, text)
@@ -1916,11 +2014,20 @@ class Hub:
         view.staged_seq += 1
         item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
         view.staged.append(item)
+        self._persist_staged(view)
         self._changed(view)
         return item
 
     def _inject_or_queue(self, view: View, text: str) -> str:
-        """直接插入当前模型回合；若当前正在跑的是斜杠命令，则排到其后执行。"""
+        """直接插入当前模型回合；若正在取消或正跑斜杠命令，则安全降级为排队。"""
+        if view.cancelling:
+            # 取消瞬间绝不允许写入 interjections，否则会被取消收尾误丢
+            view.queue.append(text)
+            if not view.queue_paused:
+                view.pending_after_cancel = True
+            view.renderer.aside(self._cancel_queue_note(view))
+            self._changed(view)
+            return "queued"
         if view.asked:
             view.interjections.append(text)
             view.renderer.aside(f"直接插入（下一次模型请求前送达）：{text}")
@@ -1934,11 +2041,13 @@ class Hub:
     def _pop_staged(self, view: View, item_id: str) -> StagedMessage:
         for index, item in enumerate(view.staged):
             if item.id == item_id:
-                return view.staged.pop(index)
+                popped = view.staged.pop(index)
+                self._persist_staged(view)
+                return popped
         raise HubError("该暂存消息不存在或已处理")
 
     async def op_staged__inject(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """将暂存消息立即插入当前运行回合；若已空闲则直接作为新回合发送。"""
+        """将暂存消息立即插入当前运行回合；若正在取消则降级入队，空闲则直接启动。"""
         del client
         view = await self._ensure_view(args)
         if view.session.archived:
@@ -1946,6 +2055,15 @@ class Hub:
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         item = self._pop_staged(view, _text(args, "id"))
         if view.running:
+            if view.cancelling:
+                view.queue.append(
+                    QueuedInput(item.text, item.attachments) if item.attachments else item.text
+                )
+                if not view.queue_paused:
+                    view.pending_after_cancel = True
+                view.renderer.aside(self._cancel_queue_note(view))
+                self._changed(view)
+                return {"mode": "queued"}
             if item.attachments:
                 view.queue.append(QueuedInput(item.text, item.attachments))
                 view.renderer.aside(
@@ -1975,6 +2093,7 @@ class Hub:
         texts = [item.text for item in view.staged if item.text]
         attachments = [att.payload() for item in view.staged for att in item.attachments]
         view.staged.clear()
+        self._persist_staged(view)
         self._changed(view)
         result: dict[str, Any] = {"text": "\n\n".join(texts)}
         if attachments:
@@ -2041,15 +2160,34 @@ class Hub:
             self._turn_finished(view)
 
     def _turn_finished(self, view: View) -> None:
+        auto_after_cancel = bool(
+            view.cancelling and view.pending_after_cancel and not view.queue_paused and view.queue
+        )
+        view.cancelling = False
+        view.pending_after_cancel = False
         if view.interjections:
-            if view.state != "cancelled":  # 没来得及送达的插话作为下一条输入
+            # 防御性保留：正常路径已由 op_interrupt 迁出，这里不再静默丢弃
+            if view.state == "cancelled":
+                _log.warning(
+                    "取消收尾发现残留插话，已保留到暂停队列 session=%s count=%d",
+                    view.session.id,
+                    len(view.interjections),
+                )
+                view.queue.extendleft(reversed(view.interjections))
+                view.queue_paused = True
+                auto_after_cancel = False
+            else:  # 没来得及送达的插话作为下一条输入
                 view.queue.extendleft(reversed(view.interjections))
             view.interjections.clear()
         view.permission_note = ""  # 下一回合的系统提示词自带新权限
         view.last_active = time.monotonic()
         view.synced_size = view.file_size()
         _log.info("任务结束 session=%s 状态=%s", view.session.id, view.state)
-        next_queued = bool(view.queue and view.state != "cancelled" and not view.queue_paused)
+        next_queued = bool(
+            view.queue
+            and not view.queue_paused
+            and (view.state != "cancelled" or auto_after_cancel)
+        )
         next_staged = bool(
             not next_queued
             and view.staged
@@ -2070,6 +2208,7 @@ class Hub:
                 self._start_input(view, nxt)
         elif next_staged:
             nxt_staged = view.staged.pop(0)
+            self._persist_staged(view)
             self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
         elif view.asked and view.state == "done" and self._suggest_enabled(view):
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
@@ -2212,8 +2351,10 @@ class Hub:
     async def op_interrupt(self, client: Client, args: dict[str, Any]) -> None:
         del client
         view = await self._ensure_view(args)
-        if view.task is None:
+        if view.task is None or view.cancelling:
             return
+        view.cancelling = True
+        view.pending_after_cancel = False
         # 中断时保留排队/未送达的插话消息，置为暂停态，便于用户通过发送按钮恢复
         if view.interjections:
             view.queue.extendleft(reversed(view.interjections))
@@ -2226,25 +2367,36 @@ class Hub:
             self._toast(f"已中断，保留 {kept} 条排队消息（点击发送按钮可恢复）")
 
     async def op_queue__resume(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """恢复发送因中断而暂停的排队消息。"""
+        """恢复发送因中断而暂停的排队消息；若队列为空但暂存区有消息则启动暂存消息。"""
         del client
         view = await self._ensure_view(args)
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
-        if not view.queue:
+        if view.queue:
             view.queue_paused = False
+            view.pending_after_cancel = False
+            if not view.running:
+                nxt = view.queue.popleft()
+                if isinstance(nxt, QueuedInput):
+                    self._start_input(view, nxt.text, attachments=nxt.attachments)
+                else:
+                    self._start_input(view, nxt)
             self._changed(view)
-            return {"resumed": False}
+            return {"resumed": True}
+        if view.staged:
+            view.queue_paused = False
+            view.pending_after_cancel = False
+            if not view.running:
+                nxt_staged = view.staged.pop(0)
+                self._persist_staged(view)
+                self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
+            self._changed(view)
+            return {"resumed": True, "source": "staged"}
         view.queue_paused = False
-        if not view.running:
-            nxt = view.queue.popleft()
-            if isinstance(nxt, QueuedInput):
-                self._start_input(view, nxt.text, attachments=nxt.attachments)
-            else:
-                self._start_input(view, nxt)
+        view.pending_after_cancel = False
         self._changed(view)
-        return {"resumed": True}
+        return {"resumed": False}
 
     async def op_queue__clear(self, client: Client, args: dict[str, Any]) -> None:
         """清空暂停或等待中的排队消息。"""
@@ -2252,6 +2404,7 @@ class Hub:
         view = await self._ensure_view(args)
         view.queue.clear()
         view.queue_paused = False
+        view.pending_after_cancel = False
         self._changed(view)
 
     async def op_permission__cycle(self, client: Client, args: dict[str, Any]) -> None:

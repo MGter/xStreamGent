@@ -13,6 +13,7 @@ from xsgent.app.audit.cohort import (
     compare_cohorts,
     format_cohort_text,
 )
+from xsgent.app.audit.context_roi import diff_context_snapshots
 from xsgent.app.audit.exporter import (
     ExportFormat,
     default_audit_filename,
@@ -51,6 +52,7 @@ __all__ = [
     "classify_task_archetype",
     "compare_cohorts",
     "default_audit_filename",
+    "diff_context_snapshots",
     "dry_run_scan",
     "evaluate_findings",
     "export_session_audit",

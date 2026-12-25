@@ -87,6 +87,13 @@ const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "im
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i;
 const EXT_TO_IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 
+function newRequestId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 function isImageFile(file) {
   if (!file) return false;
   if (file.type && file.type.startsWith("image/")) return true;
@@ -575,6 +582,9 @@ export class ChatPane {
     this.hooks = hooks;
     this.session = pane.opts.session ?? "";
     this.version = 0;
+    this.streamRev = 0;
+    this.resyncing = false;
+    this.pendingSubmit = null;
     this.meta = null;
     this.nodes = new Map(); // 条目 id → {item, node}
     this.nodeItems = new WeakMap(); // DOM 节点 → item（供过程分组汇总使用）
@@ -698,6 +708,7 @@ export class ChatPane {
     this.sessionCache.set(this.session, {
       el: oldEl,
       version: this.version,
+      streamRev: this.streamRev,
       meta: this.meta,
       status: this.status,
       nodes: this.nodes,
@@ -751,6 +762,7 @@ export class ChatPane {
     this.#syncProcessGroups(this.transcript);
     this.session = id;
     this.version = cached.version;
+    this.streamRev = Number(cached.streamRev ?? 0);
     this.meta = cached.meta;
     this.nodes = cached.nodes;
     this.folded = cached.folded;
@@ -1364,6 +1376,7 @@ export class ChatPane {
   /** 服务端确认已缓存版本未变：仅同步元信息、活动状态与审批，不碰消息流 DOM。 */
   applyUnchangedOpen(reply) {
     this.version = reply.version ?? this.version;
+    this.streamRev = Number(reply.streamRev ?? this.streamRev ?? 0);
     this.meta = reply.meta;
     this.showStatus(reply.status);
     this.refreshChat();
@@ -1382,11 +1395,29 @@ export class ChatPane {
     this.#activateFreshTranscript();
     this.session = snapshot.meta.id;
     this.version = snapshot.version ?? 0;
+    this.streamRev = Number(snapshot.streamRev ?? 0);
+    if (previous && previous !== snapshot.meta.id) this.pendingSubmit = null;
     this.meta = snapshot.meta;
     this.showTranscript(snapshot.items);
     this.showStatus(snapshot.status);
     this.refreshChat();
     this.hooks.changed(this, { snapshot, previous, listDirty });
+  }
+
+  async resyncStream() {
+    if (this.resyncing || !this.session) return;
+    const targetSession = this.session;
+    this.resyncing = true;
+    try {
+      const snapshot = await api.call("session.open", { session: targetSession });
+      if (this.session === targetSession && Array.isArray(snapshot?.items)) {
+        this.showSnapshot(snapshot, { previous: targetSession, skipStash: true });
+      }
+    } catch {
+      // 暂不可用时等待后续帧或连接恢复
+    } finally {
+      this.resyncing = false;
+    }
   }
 
   applyMeta(meta) {
@@ -1401,6 +1432,14 @@ export class ChatPane {
 
   /** 服务端推来的本会话事件。 */
   handle(event) {
+    if ((event.type === "item" || event.type === "delta") && typeof event.rev === "number") {
+      if (event.rev <= this.streamRev) return; // 丢弃重复/过期帧
+      if (this.streamRev > 0 && event.rev > this.streamRev + 1) {
+        this.resyncStream();
+        return;
+      }
+      this.streamRev = event.rev;
+    }
     if (event.type === "item" || event.type === "delta" || event.type === "switch") {
       this.version += 1;
       if (this.session) prefetchCache.delete(this.session);
@@ -2352,6 +2391,7 @@ export class ChatPane {
   }
 
   onEdited() {
+    this.pendingSubmit = null;
     this.resize();
     this.drawSend();
     this.cycled = null;
@@ -2466,15 +2506,27 @@ export class ChatPane {
             }
       );
     }
+    const attKeys = sentAttachments.map((item) =>
+      item.kind === "file"
+        ? `f:${item.uploadName || item.name}:${item.size || 0}`
+        : `i:${item.name}:${item.size || 0}:${(item.dataUrl || "").slice(-32)}`
+    ).join("|");
+    const signature = `${session}\0${effectiveMode}\0${text}\0${attKeys}`;
+    const requestId = this.pendingSubmit?.signature === signature
+      ? this.pendingSubmit.requestId
+      : newRequestId();
+    this.pendingSubmit = { signature, requestId };
+    payload.requestId = requestId;
     this.sending = true;
     let result;
     try {
       result = await api.call("input", payload);
     } catch (error) {
-      return toast(error.message, "error"); // 没发出去：原文与图片留在输入框
+      return toast(error.message, "error"); // 没发出去：原文、图片与 requestId 保留便于重试去重
     } finally {
       this.sending = false;
     }
+    if (this.pendingSubmit?.requestId === requestId) this.pendingSubmit = null;
     if (this.session === session) {
       if (this.prompt.value.trim() === text) this.prompt.value = "";
       if (sentAttachments.length) {

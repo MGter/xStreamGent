@@ -1,5 +1,6 @@
 // Web 端会话审计与统计图表模块（设计 0010 §7.1–§7.3）。
 // 外部 ES 模块加载，严格遵守 _CSP（无内联脚本、零外部依赖）。
+import { api } from "./api.js";
 import { h, icon, iconButton } from "./util.js";
 
 export async function fetchAuditData(sessionId, redact = "standard") {
@@ -727,6 +728,98 @@ function appendOutcomeCard(root, audit) {
   root.append(card);
 }
 
+function shortHash(val) {
+  const s = String(val || "");
+  return s ? s.slice(0, 8) : "—";
+}
+
+function shortIsoTime(val) {
+  if (!val) return "—";
+  const s = String(val);
+  const t = s.indexOf("T");
+  if (t >= 0) return s.slice(t + 1, t + 9);
+  return s.slice(0, 16);
+}
+
+function renderContextDiffResult(box, res, kind, fromHash, toHash) {
+  const clearBtn = h(
+    "button",
+    {
+      type: "button",
+      style: "margin-left:auto;min-height:22px;font-size:11px;padding:0 6px",
+      onclick: () => box.replaceChildren(),
+    },
+    "收起"
+  );
+  if (!res || !res.available) {
+    const missing = (res?.missing || []).filter(Boolean);
+    box.replaceChildren(
+      h(
+        "div.audit-meta",
+        { style: "display:flex;align-items:center;gap:8px;padding:8px;border:1px solid var(--border);border-radius:4px" },
+        h(
+          "span.dim",
+          {},
+          "本地缓存已清理或为旧版本会话，未留存原文快照" + (missing.length ? `（缺失：${missing.map(shortHash).join(", ")}）` : "")
+        ),
+        clearBtn
+      )
+    );
+    return;
+  }
+
+  const header = h(
+    "div.audit-meta",
+    { style: "display:flex;align-items:center;gap:8px;margin-bottom:6px" },
+    h("strong", {}, `${kind === "prompt" ? "Prompt" : "Tools"} 差异`),
+    h("code", { title: `${fromHash} → ${toHash}` }, `${shortHash(fromHash)} → ${shortHash(toHash)}`),
+    clearBtn
+  );
+
+  const summaryParts = [];
+  if (kind === "prompt") {
+    if (res.first_changed_section) {
+      summaryParts.push(`首个变化段：${res.first_changed_section}`);
+    }
+    const secs = Array.isArray(res.changed_sections) ? res.changed_sections : [];
+    if (secs.length) {
+      const desc = secs
+        .slice(0, 8)
+        .map((s) => {
+          const st = s.status === "added" ? "新增" : s.status === "removed" ? "移除" : "修改";
+          const fTok = s.from_tokens != null ? s.from_tokens : "—";
+          const tTok = s.to_tokens != null ? s.to_tokens : "—";
+          return `${s.title}[${st} ${fTok}→${tTok}]`;
+        })
+        .join(" · ");
+      summaryParts.push(desc);
+    }
+  } else {
+    if ((res.added_tools || []).length) summaryParts.push(`新增：${res.added_tools.join(", ")}`);
+    if ((res.removed_tools || []).length) summaryParts.push(`移除：${res.removed_tools.join(", ")}`);
+    if ((res.modified_tools || []).length) summaryParts.push(`修改：${res.modified_tools.join(", ")}`);
+  }
+
+  const nodes = [header];
+  if (summaryParts.length) {
+    nodes.push(h("div.dim.audit-meta", { style: "margin-bottom:6px" }, summaryParts.join(" ｜ ")));
+  }
+  nodes.push(
+    h(
+      "pre",
+      {
+        style:
+          "margin:0;padding:8px;overflow-x:auto;max-height:360px;font-size:12px;line-height:1.45;background:var(--bg);border:1px solid var(--border);border-radius:4px;white-space:pre",
+      },
+      res.unified_diff || "（无文本差异）"
+    )
+  );
+  if (res.truncated) {
+    nodes.push(h("div.dim.audit-meta", { style: "margin-top:4px" }, "差异内容较长，已截断显示。"));
+  }
+  box.replaceChildren(...nodes);
+}
+
 function appendContextRoiCard(root, audit) {
   const ctx = audit.context_and_cache || {};
   const pcr = ctx.post_compaction_reread || {};
@@ -734,8 +827,14 @@ function appendContextRoiCard(root, audit) {
   const reD = ctx.read_efficiency || {};
   const ct = ctx.context_trimmed || {};
   const cal = ctx.token_estimator_calibration || {};
+  const cmb = ctx.cache_miss_breakdown || {};
+  const snapshots = Array.isArray(ctx.snapshots) ? ctx.snapshots : [];
   const ttlN = Number(ctx.ttl_cold_starts_count || 0);
   const unexpN = Number(ctx.unexpected_cold_starts_count || 0);
+  const cmbTtl = Number(cmb.ttl_expiry_count || 0);
+  const cmbPb = Number(cmb.prefix_break_count || 0);
+  const cmbUnexp = Number(cmb.unexpected_miss_count || 0);
+  const hasCmb = cmbTtl > 0 || cmbPb > 0 || cmbUnexp > 0;
   const hasAny =
     pcr.compactions_analyzed ||
     pcr.reread_files ||
@@ -744,7 +843,9 @@ function appendContextRoiCard(root, audit) {
     ct.calls_trimmed ||
     cal.samples ||
     ttlN ||
-    unexpN;
+    unexpN ||
+    hasCmb ||
+    snapshots.length > 0;
   if (!hasAny) return;
   const bias = cal.mean_bias_pct != null ? `${cal.mean_bias_pct >= 0 ? "+" : ""}${Number(cal.mean_bias_pct).toFixed(1)}%` : "—";
   const card = h("section.audit-card", {}, h("h4", {}, "上下文 ROI 与估算校准"));
@@ -759,6 +860,15 @@ function appendContextRoiCard(root, audit) {
       ["Token-Steps", Number(res.total_token_steps || 0).toLocaleString()],
     ])
   );
+  if (hasCmb) {
+    card.append(
+      h(
+        "div.dim.audit-meta",
+        { style: "margin-top:6px" },
+        `缓存未命中归因：TTL 过期 ${cmbTtl} 次 · 前缀变动 ${cmbPb} 次 · 意外未命中 ${cmbUnexp} 次`
+      )
+    );
+  }
   const byTool = res.by_tool || [];
   if (byTool.length) {
     card.append(h("div.audit-subhead", {}, "驻留成本 Top 工具（Token-Steps）"));
@@ -767,6 +877,90 @@ function appendContextRoiCard(root, audit) {
       const ts = Number(row.token_steps || 0);
       card.append(makeBarRow(String(row.tool || ""), `${ts.toLocaleString()}`, ts / maxV, "var(--purple)", "wide"));
     }
+  }
+  if (snapshots.length) {
+    card.append(h("div.audit-subhead", {}, `上下文快照轨迹（${snapshots.length}）`));
+    const diffBox = h("div.audit-meta", { style: "margin-top:8px" });
+    const loadDiff = async (kind, fromHash, toHash) => {
+      diffBox.replaceChildren(h("div.dim", {}, "加载上下文差异中…"));
+      try {
+        const diffRes = await api.call("audit.context_diff", { kind, fromHash, toHash });
+        renderContextDiffResult(diffBox, diffRes, kind, fromHash, toHash);
+      } catch (err) {
+        diffBox.replaceChildren(
+          h("div.error.audit-meta", {}, `加载上下文差异失败：${err?.message || String(err)}`)
+        );
+      }
+    };
+    const tbl = h(
+      "table.audit-table",
+      {},
+      h(
+        "thead",
+        {},
+        h(
+          "tr",
+          {},
+          h("th", {}, "时间/回合"),
+          h("th", {}, "Prompt"),
+          h("th", {}, "Tools"),
+          h("th.num", {}, "System/Tools tok"),
+          h("th", {}, "首个变化段"),
+          h("th", {}, "操作")
+        )
+      ),
+      h(
+        "tbody",
+        {},
+        ...snapshots.map((snap) => {
+          const timeText = shortIsoTime(snap.at);
+          const turnText = snap.turn_id ? ` · ${String(snap.turn_id).slice(0, 8)}` : "";
+          const sysTok = snap.system_prompt_tokens != null ? snap.system_prompt_tokens : "—";
+          const toolTok = snap.tools_schema_tokens != null ? snap.tools_schema_tokens : "—";
+          const firstSec = snap.first_changed_section || (snap.tools_changed ? "tools" : "—");
+          const actions = [];
+          if (snap.prompt_changed && snap.prev_prompt_hash && snap.prompt_hash) {
+            actions.push(
+              h(
+                "button",
+                {
+                  type: "button",
+                  style: "min-height:22px;font-size:11px;padding:0 6px;margin-right:4px",
+                  title: snap.prompt_available ? "对比上一版 Prompt 原文差异" : "可能已清理本地快照缓存",
+                  onclick: () => loadDiff("prompt", snap.prev_prompt_hash, snap.prompt_hash),
+                },
+                snap.prompt_available ? "对比 Prompt" : "对比 Prompt*"
+              )
+            );
+          }
+          if (snap.tools_changed && snap.prev_tools_hash && snap.tools_hash) {
+            actions.push(
+              h(
+                "button",
+                {
+                  type: "button",
+                  style: "min-height:22px;font-size:11px;padding:0 6px",
+                  title: snap.tools_available ? "对比上一版 Tools 定义差异" : "可能已清理本地快照缓存",
+                  onclick: () => loadDiff("tools", snap.prev_tools_hash, snap.tools_hash),
+                },
+                snap.tools_available ? "对比 Tools" : "对比 Tools*"
+              )
+            );
+          }
+          return h(
+            "tr",
+            {},
+            h("td", { title: String(snap.at || "") }, `${timeText}${turnText}`),
+            h("td", {}, h("code", { title: String(snap.prompt_hash || "") }, shortHash(snap.prompt_hash))),
+            h("td", {}, h("code", { title: String(snap.tools_hash || "") }, shortHash(snap.tools_hash))),
+            h("td.num", {}, `${sysTok} / ${toolTok}`),
+            h("td", {}, firstSec),
+            h("td", {}, ...(actions.length ? actions : [h("span.dim", {}, "—")]))
+          );
+        })
+      )
+    );
+    card.append(h("div.audit-table-wrap", {}, tbl), diffBox);
   }
   root.append(card);
 }

@@ -30,8 +30,10 @@ from xsgent.app.audit.context_roi import (
     analyze_context_residency_and_reads,
     analyze_llm_reliability,
     analyze_prefix_and_cold_starts,
+    build_context_snapshot_timeline,
     build_step_curve,
     calibration_stats,
+    summarize_cache_miss_reasons,
 )
 from xsgent.app.audit.economics import (
     aggregate_tokens_and_cost,
@@ -598,6 +600,8 @@ def build_session_audit(
         events, tool_events, call_args_by_id, is_legacy=is_legacy
     )
     context_attribution = analyze_context_attribution(events)
+    context_snapshots = build_context_snapshot_timeline(events)
+    cache_miss_breakdown = summarize_cache_miss_reasons(cache_doc, llm_events)
     failure_taxonomy = aggregate_failure_taxonomy(
         events,
         llm_events,
@@ -708,6 +712,8 @@ def build_session_audit(
             "residency_cost": residency_doc["residency_cost"],
             "read_efficiency": residency_doc["read_efficiency"],
             "attribution": context_attribution,
+            "snapshots": context_snapshots,
+            "cache_miss_breakdown": cache_miss_breakdown,
             "token_estimator_calibration": rel_doc["token_estimator_calibration"],
             "step_curve": step_curve,
         },

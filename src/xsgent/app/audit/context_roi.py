@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
+from xsgent.agent.context_snapshots import (
+    ContextSnapshotStore,
+    default_context_snapshot_store,
+)
 from xsgent.app.audit.events import (
     EDIT_TOOLS,
     READ_TOOLS,
@@ -12,6 +17,7 @@ from xsgent.app.audit.events import (
     event_paths,
     parse_iso,
 )
+from xsgent.app.audit.redact import redact_obj
 
 
 def float_percentile(values: list[float], pct: float) -> float:
@@ -617,3 +623,204 @@ def build_step_curve(llm_events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for idx, ev in enumerate(llm_events, start=1)
         if ev.get("purpose", "main") == "main"
     ]
+
+
+def _first_changed_section(
+    prev_sections: Sequence[Mapping[str, Any]],
+    cur_sections: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """按位置逐段对比 ``(title, hash)``，返回首个发生变化的段落标题。"""
+    for idx, cur in enumerate(cur_sections):
+        if idx >= len(prev_sections):
+            return str(cur.get("title") or "") or None
+        prev = prev_sections[idx]
+        if prev.get("title") != cur.get("title") or prev.get("hash") != cur.get("hash"):
+            return str(cur.get("title") or "") or None
+    if len(prev_sections) > len(cur_sections):
+        return "（末尾段被移除）"
+    return None
+
+
+def build_context_snapshot_timeline(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    store: ContextSnapshotStore | None = None,
+) -> list[dict[str, Any]]:
+    """从 ``context/snapshot`` 事件提取有序快照时间线并标注本地原文可用性与变化点。"""
+    snap_store = store if store is not None else default_context_snapshot_store()
+    timeline: list[dict[str, Any]] = []
+    prev: dict[str, Any] | None = None
+
+    for ev in events:
+        if ev.get("type") != "context/snapshot":
+            continue
+        raw_prompt_hash = ev.get("prompt_hash")
+        prompt_hash = (
+            raw_prompt_hash.strip()
+            if isinstance(raw_prompt_hash, str) and raw_prompt_hash.strip()
+            else None
+        )
+        raw_tools_hash = ev.get("tools_hash")
+        tools_hash = (
+            raw_tools_hash.strip()
+            if isinstance(raw_tools_hash, str) and raw_tools_hash.strip()
+            else None
+        )
+        raw_sys = ev.get("system_prompt_tokens")
+        raw_tools = ev.get("tools_schema_tokens")
+        sys_tokens = int(raw_sys) if isinstance(raw_sys, int | float) and raw_sys >= 0 else None
+        tools_tokens = (
+            int(raw_tools) if isinstance(raw_tools, int | float) and raw_tools >= 0 else None
+        )
+        prefix_sections: list[dict[str, Any]] = []
+        raw_secs = ev.get("prefix_sections")
+        if isinstance(raw_secs, list):
+            for sec in raw_secs:
+                if not isinstance(sec, Mapping):
+                    continue
+                title = str(sec.get("title") or "").strip()
+                if not title:
+                    continue
+                prefix_sections.append(
+                    {
+                        "title": title,
+                        "hash": str(sec.get("hash") or ""),
+                        "tokens": int(sec.get("tokens", 0) or 0),
+                    }
+                )
+
+        prompt_available = bool(prompt_hash and snap_store.has_snapshot("prompt", prompt_hash))
+        tools_available = bool(tools_hash and snap_store.has_snapshot("tools", tools_hash))
+        prev_prompt_hash = prev["prompt_hash"] if prev is not None else None
+        prev_tools_hash = prev["tools_hash"] if prev is not None else None
+        prompt_changed = bool(prev is not None and prompt_hash != prev_prompt_hash)
+        tools_changed = bool(prev is not None and tools_hash != prev_tools_hash)
+        first_changed = (
+            _first_changed_section(prev["prefix_sections"], prefix_sections)
+            if prev is not None and prefix_sections
+            else None
+        )
+
+        entry: dict[str, Any] = {
+            "at": ev.get("at"),
+            "turn_id": ev.get("turn_id"),
+            "prompt_hash": prompt_hash,
+            "tools_hash": tools_hash,
+            "system_prompt_tokens": sys_tokens,
+            "tools_schema_tokens": tools_tokens,
+            "prefix_sections": prefix_sections,
+            "prompt_available": prompt_available,
+            "tools_available": tools_available,
+            "prev_prompt_hash": prev_prompt_hash,
+            "prev_tools_hash": prev_tools_hash,
+            "prompt_changed": prompt_changed,
+            "tools_changed": tools_changed,
+            "first_changed_section": first_changed,
+        }
+        timeline.append(entry)
+        prev = entry
+
+    return timeline
+
+
+def summarize_cache_miss_reasons(
+    context_and_cache: Mapping[str, Any],
+    llm_events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """汇总前缀缓存未命中归因与 Prompt Token 缓存统计。"""
+    prefix_breaks = context_and_cache.get("prefix_breaks")
+    prefix_break_count = len(prefix_breaks) if isinstance(prefix_breaks, list) else 0
+
+    cold_starts = context_and_cache.get("same_model_cold_starts")
+    raw_ttl = context_and_cache.get("ttl_cold_starts_count")
+    raw_unexp = context_and_cache.get("unexpected_cold_starts_count")
+    if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool):
+        ttl_expiry_count = raw_ttl
+    elif isinstance(cold_starts, list):
+        ttl_expiry_count = sum(
+            1
+            for item in cold_starts
+            if isinstance(item, Mapping) and item.get("cause") == "ttl_expiry"
+        )
+    else:
+        ttl_expiry_count = 0
+
+    if isinstance(raw_unexp, int) and not isinstance(raw_unexp, bool):
+        unexpected_miss_count = raw_unexp
+    elif isinstance(cold_starts, list):
+        unexpected_miss_count = sum(
+            1
+            for item in cold_starts
+            if isinstance(item, Mapping) and item.get("cause") != "ttl_expiry"
+        )
+    else:
+        unexpected_miss_count = 0
+
+    first_request_count = 0
+    total_prompt_tokens = 0
+    total_cached_tokens = 0
+    total_uncached_tokens = 0
+    seen_first = False
+
+    for ev in llm_events:
+        if ev.get("purpose", "main") != "main" or ev.get("status", "ok") != "ok":
+            continue
+        if not seen_first:
+            first_request_count = 1
+            seen_first = True
+        raw_usage = ev.get("usage")
+        usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+        p_tok = max(0, int(usage.get("prompt_tokens", 0) or 0))
+        c_raw = usage.get("cached_tokens")
+        c_tok = max(0, min(p_tok, int(c_raw or 0))) if c_raw is not None else 0
+        total_prompt_tokens += p_tok
+        total_cached_tokens += c_tok
+        total_uncached_tokens += max(0, p_tok - c_tok)
+
+    return {
+        "ttl_expiry_count": ttl_expiry_count,
+        "prefix_break_count": prefix_break_count,
+        "unexpected_miss_count": unexpected_miss_count,
+        "first_request_count": first_request_count,
+        "total_prompt_tokens": total_prompt_tokens,
+        "total_cached_tokens": total_cached_tokens,
+        "total_uncached_tokens": total_uncached_tokens,
+    }
+
+
+def diff_context_snapshots(
+    kind: Literal["prompt", "tools"],
+    from_hash: str | None,
+    to_hash: str | None,
+    *,
+    redact: bool = True,
+    store: ContextSnapshotStore | None = None,
+) -> dict[str, Any]:
+    """对比两份上下文快照并在返回前按 ``redact`` 执行审计脱敏。"""
+    src_hash = (from_hash or "").strip()
+    dst_hash = (to_hash or "").strip()
+    if not src_hash or not dst_hash:
+        missing = [h for h in (src_hash, dst_hash) if h]
+        empty_res: dict[str, Any] = {
+            "kind": kind,
+            "from_hash": src_hash,
+            "to_hash": dst_hash,
+            "available": False,
+            "missing": missing,
+            "unified_diff": "",
+            "truncated": False,
+        }
+        if kind == "prompt":
+            empty_res["first_changed_section"] = None
+            empty_res["changed_sections"] = []
+        else:
+            empty_res["added_tools"] = []
+            empty_res["removed_tools"] = []
+            empty_res["modified_tools"] = []
+        return empty_res
+
+    snap_store = store if store is not None else default_context_snapshot_store()
+    result = snap_store.diff_snapshots(kind, src_hash, dst_hash)
+    if redact:
+        return dict(redact_obj(result, profile="standard"))
+    return result

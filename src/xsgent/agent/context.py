@@ -11,6 +11,8 @@ import json  # 把工具调用参数序列化后参与 Token 估算
 from dataclasses import dataclass  # 裁剪结果的数据类
 from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
 
+from xsgent.agent.recovery import ensure_messages_paired
+
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam
 
@@ -214,7 +216,8 @@ def build_request_messages(
     system_message = cast(
         "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
     )
-    turns = _split_turns(history)
+    paired_history, _ = ensure_messages_paired(history)
+    turns = _split_turns(paired_history)
     if not turns:
         return TrimResult(messages=[system_message])
     if max_tokens <= 0:

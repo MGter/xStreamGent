@@ -474,6 +474,11 @@ def _context_roi_text_lines(audit: dict[str, Any]) -> list[str]:
     cal = ctx.get("token_estimator_calibration") or {}
     ttl_n = int(ctx.get("ttl_cold_starts_count", 0) or 0)
     unexp_n = int(ctx.get("unexpected_cold_starts_count", 0) or 0)
+    cmb = ctx.get("cache_miss_breakdown") or {}
+    cmb_ttl = int(cmb.get("ttl_expiry_count", 0) or 0)
+    cmb_pb = int(cmb.get("prefix_break_count", 0) or 0)
+    cmb_unexp = int(cmb.get("unexpected_miss_count", 0) or 0)
+    snaps = ctx.get("snapshots") or []
 
     has_any = any(
         [
@@ -485,6 +490,10 @@ def _context_roi_text_lines(audit: dict[str, Any]) -> list[str]:
             cal.get("samples"),
             ttl_n,
             unexp_n,
+            cmb_ttl,
+            cmb_pb,
+            cmb_unexp,
+            snaps,
         ]
     )
     if not has_any:
@@ -492,6 +501,17 @@ def _context_roi_text_lines(audit: dict[str, Any]) -> list[str]:
     out = ["", "上下文 ROI 与估算校准："]
     if ttl_n or unexp_n:
         out.append(f"  同模型冷启动：异常失效 {unexp_n} 次 · TTL 自然过期 {ttl_n} 次")
+    if cmb_ttl or cmb_pb or cmb_unexp:
+        out.append(
+            f"  缓存未命中归因：TTL过期 {cmb_ttl} 次 · "
+            f"前缀变更 {cmb_pb} 次 · 意外未命中 {cmb_unexp} 次"
+        )
+    if snaps:
+        p_avail = sum(1 for s in snaps if isinstance(s, dict) and s.get("prompt_available"))
+        t_avail = sum(1 for s in snaps if isinstance(s, dict) and s.get("tools_available"))
+        out.append(
+            f"  上下文快照：{len(snaps)} 条（本地原文可用：Prompt {p_avail} / Tools {t_avail}）"
+        )
     if pcr.get("compactions_analyzed") or pcr.get("reread_files"):
         samples = ", ".join((pcr.get("sample_files") or [])[:5])
         s_tail = f"（例：{samples}）" if samples else ""

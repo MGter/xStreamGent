@@ -36,6 +36,7 @@ from xsgent.agent.context import (  # 上下文预算裁剪与 Token 估算
     estimate_messages_tokens,
     estimate_tokens,
 )
+from xsgent.agent.context_snapshots import default_context_snapshot_store
 from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、钩子契约
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     DEFAULT_GOAL_MAX_ROUNDS,
@@ -60,6 +61,7 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
     SandboxMode,
     is_wider_mode,
 )
+from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.result_tools import session_spill_dir  # 长命令输出的留底目录
 from xsgent.agent.runtime import (
     AgentControlError,
@@ -74,6 +76,7 @@ from xsgent.agent.scheduler import (  # 定时任务控制面工具
     schedule_tool_schema,
 )
 from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
+from xsgent.agent.settlement import ToolBatchSettlement, ToolCallState
 from xsgent.agent.sleep_tool import (  # 回合内短等待工具
     SLEEP_TOOL_NAME,
     SleepToolArgs,
@@ -358,6 +361,10 @@ class ModelPool:
 # 当前并发工具批内的审批等待时间区间（单调时钟秒）：用于按区间并集扣减真实阻塞墙钟
 _BATCH_APPROVAL_INTERVALS: contextvars.ContextVar[list[tuple[float, float]] | None] = (
     contextvars.ContextVar("xsgent_batch_approval_intervals", default=None)
+)
+# 当前工具调用所属的批次结算器与下标：用于审批等待期间准确标注 approval_pending
+_CURRENT_SETTLEMENT: contextvars.ContextVar[tuple[ToolBatchSettlement, int] | None] = (
+    contextvars.ContextVar("xsgent_current_settlement", default=None)
 )
 
 
@@ -1209,7 +1216,7 @@ class Agent:
         self, session: Session, system_prompt: str, tools: list[ChatCompletionToolParam]
     ) -> None:
         sections = prompt_sections(system_prompt)
-        _tools_json, tools_hash, tools_tokens = self._tools_meta(tools)
+        tools_json, tools_hash, tools_tokens = self._tools_meta(tools)
         prompt_hash = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()[:12]
         sig = (prompt_hash, tools_hash)
         self._turn_context_sig = sig
@@ -1221,6 +1228,11 @@ class Agent:
         for idx, (title, digest) in enumerate(sections):
             body = parts[idx] if idx < len(parts) else ""
             section_rows.append({"title": title, "hash": digest, "tokens": estimate_tokens(body)})
+        if session.store is not None:
+            with contextlib.suppress(OSError, ValueError):
+                snap_store = default_context_snapshot_store()
+                snap_store.save_prompt(prompt_hash, system_prompt, sections=section_rows)
+                snap_store.save_tools(tools_hash, tools_json)
         session.record_telemetry(
             "context/snapshot",
             {
@@ -1752,6 +1764,18 @@ class Agent:
             environment=environment,
             instruction_cleaning=self._instruction_cleaning,
         )
+        # 在追加新 user 消息前自动补齐上次中断遗留的悬空 tool_calls（调用方已持会话租约）
+        recovery = recover_interrupted_session(session, persist=True, check_lease=False)
+        if recovery.had_dangling:
+            unknown_note = (
+                f"（其中 {len(recovery.unknown_call_ids)} 项可能已产生副作用，结果未知）"
+                if recovery.unknown_call_ids
+                else ""
+            )
+            self._on_notice(
+                f"已自动补齐上次中断遗留的 {len(recovery.repaired_call_ids)} 条工具调用记录"
+                f"{unknown_note}。"
+            )
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
         session.append_message(
             cast(
@@ -2597,6 +2621,8 @@ class Agent:
             sig for sig, count in zip(sigs, counts, strict=True) if count >= REPEAT_STOP_AT
         }
         semaphore = asyncio.Semaphore(self._max_parallel_tools)
+        settlement = ToolBatchSettlement(calls, registry=self._registry)
+        notified_results: set[int] = set()
 
         async def run_one(index: int, batch_id: str, batch_size: int) -> tuple[str, str, int]:
             call = calls[index]
@@ -2641,8 +2667,11 @@ class Agent:
                 if self._active_turn is not None:
                     self._active_turn.tool_calls += 1
                     self._active_turn.tool_errors += 1
+                settlement.mark_finished(index, result, state=ToolCallState.DENIED)
             else:
                 async with semaphore:  # 限流：同时执行的工具不超过 max_parallel_tools
+                    tok_settle = _CURRENT_SETTLEMENT.set((settlement, index))
+                    settlement.mark_running(index)
                     try:
                         result, exec_ms = await self._execute_tool_with_meta(
                             call,
@@ -2667,48 +2696,65 @@ class Agent:
                             f"{type(exc).__name__}: {exc}"
                         )
                         exec_ms = ms_since(item_started)
+                    finally:
+                        _CURRENT_SETTLEMENT.reset(tok_settle)
                 if counts[index] >= REPEAT_WARN_AT:
                     result += RepeatGuard.warning(call, counts[index])
+                settlement.mark_finished(index, result)
             self._on_tool_result(call, result)  # 展示结果
+            notified_results.add(index)
             return result, activity_key, exec_ms
 
         results: list[str] = []
         index = 0
         batch_seq = 0
-        while index < len(calls):
-            end = index + 1
-            if self._parallel_safe(calls[index]):
-                while end < len(calls) and self._parallel_safe(calls[end]):
-                    end += 1
-            batch_seq += 1
-            batch_id = new_batch_id(self._current_step, batch_seq)
-            batch_size = end - index
-            batch_intervals: list[tuple[float, float]] = []
-            tok_appr = _BATCH_APPROVAL_INTERVALS.set(batch_intervals)
-            batch_started = time.monotonic()
-            try:
-                if batch_size > 1:
-                    self._warn_overlapping_subagent_scopes(calls[index:end])
-                    outcomes = list(
-                        await asyncio.gather(
-                            *(run_one(i, batch_id, batch_size) for i in range(index, end))
+        try:
+            while index < len(calls):
+                end = index + 1
+                if self._parallel_safe(calls[index]):
+                    while end < len(calls) and self._parallel_safe(calls[end]):
+                        end += 1
+                batch_seq += 1
+                batch_id = new_batch_id(self._current_step, batch_seq)
+                batch_size = end - index
+                batch_intervals: list[tuple[float, float]] = []
+                tok_appr = _BATCH_APPROVAL_INTERVALS.set(batch_intervals)
+                batch_started = time.monotonic()
+                try:
+                    if batch_size > 1:
+                        self._warn_overlapping_subagent_scopes(calls[index:end])
+                        outcomes = list(
+                            await asyncio.gather(
+                                *(run_one(i, batch_id, batch_size) for i in range(index, end))
+                            )
                         )
+                    else:
+                        outcomes = [await run_one(index, batch_id, batch_size)]
+                finally:
+                    _BATCH_APPROVAL_INTERVALS.reset(tok_appr)
+                    approval_delta = merge_intervals_ms(batch_intervals)
+                    if self._active_turn is not None and approval_delta:
+                        self._active_turn.approval_wait_ms += approval_delta
+                raw_wall = ms_since(batch_started)
+                active_wall = max(0, raw_wall - approval_delta)
+                if self._active_turn is not None:
+                    self._active_turn.add_tool_batch(
+                        active_wall, [(act, ems) for _, act, ems in outcomes]
                     )
-                else:
-                    outcomes = [await run_one(index, batch_id, batch_size)]
-            finally:
-                _BATCH_APPROVAL_INTERVALS.reset(tok_appr)
-                approval_delta = merge_intervals_ms(batch_intervals)
-                if self._active_turn is not None and approval_delta:
-                    self._active_turn.approval_wait_ms += approval_delta
-            raw_wall = ms_since(batch_started)
-            active_wall = max(0, raw_wall - approval_delta)
-            if self._active_turn is not None:
-                self._active_turn.add_tool_batch(
-                    active_wall, [(act, ems) for _, act, ems in outcomes]
+                results.extend(res for res, _, _ in outcomes)
+                index = end
+        except BaseException:
+            # 取消或批次级异常：整批按原序结算并落盘，避免悬空 tool_calls 损坏会话历史
+            settlement.settle_cancelled()
+            for idx, (call, content, _state) in enumerate(settlement.settled_results()):
+                if idx not in notified_results:
+                    self._on_tool_result(call, content)
+                    notified_results.add(idx)
+                session.append_message(
+                    {"role": "tool", "tool_call_id": call.id, "content": content}
                 )
-            results.extend(res for res, _, _ in outcomes)
-            index = end
+            session.record_telemetry("tool/batch_settled", settlement.summary())
+            raise
         return results
 
     def _activity_bucket(self, call: ToolCall) -> str:
@@ -3361,6 +3407,9 @@ class Agent:
             )
             if not was_remembered:
                 self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            settle_ctx = _CURRENT_SETTLEMENT.get()
+            if settle_ctx is not None and not was_remembered:
+                settle_ctx[0].mark_approval_pending(settle_ctx[1])
             appr_started = time.monotonic()
             try:
                 outcome = await self._approval.request(request)
@@ -3387,6 +3436,8 @@ class Agent:
                     meta.status = ToolStatus.DENIED
                     meta.reason_code = _approval_reason_code(outcome)
                 return approval_denied_message(call.name, outcome)
+            if settle_ctx is not None:
+                settle_ctx[0].mark_running(settle_ctx[1])
             self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
             self._emit_tool_activity(call)
 
@@ -3410,6 +3461,9 @@ class Agent:
             )
             if not was_remembered:
                 self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+            settle_ctx = _CURRENT_SETTLEMENT.get()
+            if settle_ctx is not None and not was_remembered:
+                settle_ctx[0].mark_approval_pending(settle_ctx[1])
             appr_started = time.monotonic()
             try:
                 outcome = await self._approval.request(request)
@@ -3436,6 +3490,8 @@ class Agent:
                     meta.status = ToolStatus.DENIED
                     meta.reason_code = _approval_reason_code(outcome)
                 return approval_denied_message(call.name, outcome)
+            if settle_ctx is not None:
+                settle_ctx[0].mark_running(settle_ctx[1])
             mode = escalation.target
             self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
             self._emit_tool_activity(call)

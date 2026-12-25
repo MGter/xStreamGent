@@ -2045,6 +2045,23 @@ class SessionStore:
     def lease_path(self, session_id: str) -> Path:
         return self.directory / f"{session_id}.lock"
 
+    def is_lease_held(self, session_id: str) -> bool:
+        """非阻塞探测会话租约锁是否正被他处持有；绝不创建、截断或删除现有锁文件。"""
+        path = self.lease_path(session_id)
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        try:
+            if not _try_lock(fd):
+                return True
+            _unlock(fd)
+            return False
+        finally:
+            os.close(fd)
+
     def acquire_lease(self, session: Session, activity: str = "回合") -> SessionLease:
         """取得会话的独占租约（跨进程）：同一会话同一时间只允许一处在跑回合。
 
