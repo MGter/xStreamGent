@@ -1185,7 +1185,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 /* 对话主画布 */
-.chat { container-type: inline-size; }
+.chat { container-type: inline-size; --chat-indent: 46px; }
 .transcript-wrap { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
 .transcript { flex: 1; overflow-y: auto; padding: 18px 28px 32px; contain: layout style; }
 .transcript:focus { outline: none; }
@@ -1384,7 +1384,7 @@ article .actions { margin: 4px 0 0 -6px; }
 article .actions .icon-button { width: 26px; min-height: 26px; border-radius: 6px; color: var(--dim); }
 article .actions .icon-button:hover { color: var(--fg); background: var(--boost); }
 article.user .msg-col > .actions { margin: 4px -4px 0 0; }
-article.assistant .msg-col > .assistant-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 4px; margin: 4px 0 0 -4px; }
+article.assistant .msg-col > .assistant-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 4px; margin: 4px 0 0 -6px; }
 article.assistant .msg-col > .assistant-foot > .actions { margin: 0; }
 .feedback-actions { display: inline-flex; align-items: center; gap: 2px; }
 .feedback-btn { width: 26px; min-height: 26px; color: var(--dim); opacity: 0; pointer-events: none; border-radius: 6px; transition: opacity .14s ease, color .14s ease, background-color .14s ease; }
@@ -1533,18 +1533,21 @@ a.file-ref { cursor: pointer; }
 .system.thinking { border-left: 2px solid var(--line); padding-left: 12px; }
 .system.thinking pre { font-family: inherit; font-size: 13px; padding-left: 0; }
 .transcript.hide-thinking .system.thinking { display: none; }
+.transcript > .system.info,
+.transcript > .usage,
+.transcript > .tool { padding-left: var(--chat-indent); }
 
 /* Antigravity 风格内联可折叠运行过程组（跟随助手消息时停靠在气泡底部操作栏右侧） */
-.process-group { margin-top: 6px; margin-left: 46px; }
-.process-group.is-docked { margin-top: 2px; }
-.process-group.is-docked.collapsed { margin-top: 0; }
+.transcript > .process-group { margin-top: 6px; padding-left: var(--chat-indent); }
+.transcript > .process-group.is-docked { margin-top: 2px; }
+.transcript > .process-group.is-docked.collapsed { margin-top: 0; }
 .process-toggle {
   width: auto;
   max-width: 100%;
   justify-content: flex-start;
   gap: 5px;
   min-height: 26px;
-  padding: 2px 8px;
+  padding: 2px 6px;
   background: transparent;
   border: none;
   border-radius: 7px;
@@ -1554,6 +1557,7 @@ a.file-ref { cursor: pointer; }
   text-align: left;
   transition: background-color .12s ease, color .12s ease;
 }
+.process-group > .process-toggle { margin-left: -6px; }
 .process-toggle.docked { order: -1; margin-left: 0; margin-right: 4px; }
 .process-toggle:hover,
 .process-toggle:focus-visible {
@@ -1603,7 +1607,7 @@ a.file-ref { cursor: pointer; }
 .process-body {
   border-left: 1.5px solid var(--line-soft);
   padding-left: 12px;
-  margin: 4px 0 6px 8px;
+  margin: 4px 0 6px 4px;
 }
 .process-group.collapsed > .process-body { display: none; }
 .process-body > .tool:first-child,
@@ -1856,6 +1860,7 @@ dialog.image-lightbox img { display: block; max-width: 92vw; max-height: 92vh; b
   .composer-meta-bar .ctx-track { display: none; }
 }
 @container (max-width: 560px) {
+  .chat { --chat-indent: 38px; }
   .composer-meta-bar { gap: 2px 4px; padding-inline: 2px; }
   .transcript { padding-inline: 14px; }
   .composer { padding-inline: 10px; padding-bottom: 10px; }
@@ -1866,7 +1871,6 @@ dialog.image-lightbox img { display: block; max-width: 92vw; max-height: 92vh; b
   article.user, article.assistant { gap: 8px; }
   .chat-avatar { width: 30px; height: 30px; min-height: 30px; border-radius: 7px; }
   .chat-avatar-fallback { font-size: 12.5px; }
-  .process-group { margin-left: 38px; }
   .bubble-wrap { max-width: 100%; }
   .bubble-tail { top: 10px; }
   article.user .bubble-wrap > .body, article.assistant .bubble-wrap > .body { padding: 8px 12px; }
