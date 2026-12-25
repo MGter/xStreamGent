@@ -2613,38 +2613,41 @@ async def test_tasks_run_in_background_while_switching_sessions(
 
 
 async def test_input_queues_while_current_session_runs(monkeypatch: Any, tmp_path: Path) -> None:
-    """当前会话在跑时继续输入：普通消息默认进入暂存区（不自动插话，本轮结束也不自动发送）；
-    在暂存区点 ↑ 才直接插入（或空闲时发送）；Ctrl+C 中断只丢弃排队与插话，保留暂存内容。"""
+    """当前会话在跑时继续输入：普通消息默认进入暂存区（不自动插话，本轮正常结束后自动提交）；
+    在暂存区点 ↑ 可立即直接插入，✎ 可在结束前放回编辑；Ctrl+C 中断保留暂存内容不自动发送。"""
     app, _ = _make_app(monkeypatch, tmp_path)
-    gates = {"one": asyncio.Event(), "three": asyncio.Event()}
+    gates = {"one": asyncio.Event(), "two": asyncio.Event(), "three": asyncio.Event()}
     log: list[str] = []
     monkeypatch.setattr(tui_app, "_run_agent_turn", _gated_turn(gates, log))
 
     async with app.run_test(size=(120, 34)) as pilot:
         await pilot.pause()
         prompt = app.query_one("#prompt", PromptInput)
-        for text in ("one", "two"):
+        for text in ("one", "edit-me", "two"):
             prompt.value = text
             await pilot.press("enter")
             await pilot.pause()
         view = app._view  # pyright: ignore[reportPrivateUsage]
-        assert [item.text for item in view.staged] == ["two"]
+        assert [item.text for item in view.staged] == ["edit-me", "two"]
         assert not view.interjections and not view.queue and log == ["start:one"]
         staged_bar = app.query_one(tui_app.StagedBar)
         assert staged_bar.display
 
-        # 本轮正常结束：暂存消息保留，不自动发送
-        gates["one"].set()
-        await _until(pilot, lambda: "end:one" in log and not app._busy)  # pyright: ignore[reportPrivateUsage]
-        await pilot.pause()
-        assert [item.text for item in view.staged] == ["two"] and "start:two" not in log
-
-        # 放回输入框补充后再发（模拟 ✎ 按钮）
+        # 运行中可把第一条放回输入框编辑（模拟 ✎ 按钮），剩余「two」留在暂存区
         staged_bar.post_message(tui_app.StagedBar.Triggered(view.staged[0].id, "take"))
         await pilot.pause()
-        assert not view.staged and prompt.value == "two"
+        assert [item.text for item in view.staged] == ["two"] and prompt.value == "edit-me"
+        prompt.value = ""
 
-        # 运行中：暂存一条并点 ↑ 直接插入，再暂存一条后按 Ctrl+C 中断（保留暂存）
+        # 本轮正常结束：暂存区「two」自动提交执行
+        gates["one"].set()
+        await _until(pilot, lambda: "start:two" in log)
+        assert not view.staged
+        gates["two"].set()
+        await _until(pilot, lambda: "end:two" in log and not app._busy)  # pyright: ignore[reportPrivateUsage]
+        await pilot.pause()
+
+        # 运行中：暂存一条并点 ↑ 直接插入，再暂存一条后按 Ctrl+C 中断（保留暂存不自动发送）
         prompt.value = "three"
         await pilot.press("enter")
         await _until(pilot, lambda: "start:three" in log)

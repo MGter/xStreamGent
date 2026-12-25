@@ -1795,7 +1795,7 @@ class Hub:
         text: str,
         attachments: tuple[Attachment, ...] = (),
     ) -> StagedMessage:
-        """把消息放进暂存区：不直接插入当前回合，本轮结束后也保留供用户补充。"""
+        """把消息放进暂存区：不直接插入当前回合，本轮正常结束后自动按顺序提交。"""
         view.staged_seq += 1
         item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
         view.staged.append(item)
@@ -1932,16 +1932,28 @@ class Hub:
         view.last_active = time.monotonic()
         view.synced_size = view.file_size()
         _log.info("任务结束 session=%s 状态=%s", view.session.id, view.state)
-        if view.state in ("done", "failed") and not self._viewed(view):
+        next_queued = bool(view.queue and view.state != "cancelled" and not view.queue_paused)
+        next_staged = bool(
+            not next_queued
+            and view.staged
+            and view.state == "done"
+            and not view.queue_paused
+            and not view.session.archived
+        )
+        will_continue = next_queued or next_staged
+        if view.state in ("done", "failed") and not will_continue and not self._viewed(view):
             view.unread = True
             title = view.session.title or view.session.id[-8:]
             self._toast(f"会话「{title}」{'出错' if view.state == 'failed' else '已完成'}")
-        if view.queue and view.state != "cancelled" and not view.queue_paused:
+        if next_queued:
             nxt = view.queue.popleft()
             if isinstance(nxt, QueuedInput):
                 self._start_input(view, nxt.text, attachments=nxt.attachments)
             else:
                 self._start_input(view, nxt)
+        elif next_staged:
+            nxt_staged = view.staged.pop(0)
+            self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
         elif view.asked and view.state == "done" and self._suggest_enabled(view):
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
         self._changed(view)

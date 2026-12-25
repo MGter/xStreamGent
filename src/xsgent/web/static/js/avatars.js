@@ -8,127 +8,25 @@ let avatarVersion = 0;
 const MAX_AVATAR_BYTES = 15 * 1024 * 1024;
 const AVATAR_SIZE = 256;
 
-const svgPreset = (stopA, stopB, inner) =>
-  `data:image/svg+xml;utf8,${encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">` +
-      `<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">` +
-      `<stop offset="0%" stop-color="${stopA}"/><stop offset="100%" stop-color="${stopB}"/>` +
-      `</linearGradient></defs>` +
-      `<rect width="128" height="128" rx="28" fill="url(#g)"/>${inner}</svg>`
-  )}`;
-
-const USER_PRESETS = [
-  {
-    id: "user-slate",
-    label: "石板蓝",
-    src: svgPreset(
-      "#3b6ea5",
-      "#1e3a5f",
-      `<circle cx="64" cy="48" r="21" fill="#e2eeff"/><path d="M26 106c4-22 20-34 38-34s34 12 38 34" fill="#e2eeff"/>`
-    ),
-  },
-  {
-    id: "user-sage",
-    label: "青苔绿",
-    src: svgPreset(
-      "#2f855a",
-      "#1d4d3b",
-      `<circle cx="64" cy="48" r="20" fill="#ecfdf5"/><path d="M28 106c5-21 19-33 36-33s31 12 36 33" fill="#d1fae5"/><circle cx="88" cy="34" r="6" fill="#6ee7b7" opacity=".8"/>`
-    ),
-  },
-  {
-    id: "user-amber",
-    label: "琥珀金",
-    src: svgPreset(
-      "#d97706",
-      "#7c2d12",
-      `<path d="M64 26l11 22 24 3.5-17.5 17 4 24L64 81l-21.5 11.5 4-24L29 51.5 53 48z" fill="#fff7ed" opacity=".95"/>`
-    ),
-  },
-  {
-    id: "user-rose",
-    label: "晚霞粉",
-    src: svgPreset(
-      "#c04b69",
-      "#582138",
-      `<circle cx="64" cy="54" r="24" fill="#ffe4e6" opacity=".95"/><circle cx="64" cy="54" r="10" fill="#be123c" opacity=".35"/><path d="M26 108c10-18 24-26 38-26s28 8 38 26" fill="#fecdd3" opacity=".85"/>`
-    ),
-  },
-  {
-    id: "user-ink",
-    label: "极简墨",
-    src: svgPreset(
-      "#374151",
-      "#111827",
-      `<rect x="28" y="34" width="72" height="54" rx="12" fill="none" stroke="#e5e7eb" stroke-width="6"/><path d="M44 54l12 9-12 9M64 72h20" fill="none" stroke="#93c5fd" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`
-    ),
-  },
-  {
-    id: "user-violet",
-    label: "极光紫",
-    src: svgPreset(
-      "#6d5ce7",
-      "#312e81",
-      `<path d="M64 24c22 0 40 18 40 40s-18 40-40 40S24 86 24 64 42 24 64 24z" fill="#fff" opacity=".14"/><path d="M42 78c4-14 12-21 22-21s18 7 22 21" fill="none" stroke="#f5f3ff" stroke-width="7" stroke-linecap="round"/><circle cx="64" cy="46" r="10" fill="#f5f3ff"/>`
-    ),
-  },
+const defaults = { user: "/static/user-slate.png", agent: "/static/cat.png" };
+const professions = [
+  ["dev", "程序员"], ["artist", "画师"], ["pilot", "飞行员"],
+  ["medic", "医生"], ["detective", "侦探"], ["mage", "法师"],
 ];
-
-const AGENT_PRESETS = [
-  {
-    id: "agent-spark",
-    label: "星芒",
-    src: svgPreset(
-      "#2563eb",
-      "#0f2547",
-      `<path d="M64 20c2 22 22 42 44 44-22 2-42 22-44 44-2-22-22-42-44-44 22-2 42-22 44-44z" fill="#e0f2fe"/><circle cx="64" cy="64" r="9" fill="#38bdf8"/>`
-    ),
-  },
-  {
-    id: "agent-prism",
-    label: "棱镜",
-    src: svgPreset(
-      "#7c3aed",
-      "#2e1065",
-      `<polygon points="64,22 102,88 26,88" fill="none" stroke="#e9d5ff" stroke-width="7" stroke-linejoin="round"/><polygon points="64,42 84,78 44,78" fill="#c084fc" opacity=".85"/><circle cx="64" cy="66" r="6" fill="#fff"/>`
-    ),
-  },
-  {
-    id: "agent-emerald",
-    label: "翠脉",
-    src: svgPreset(
-      "#0d9488",
-      "#064e3b",
-      `<circle cx="64" cy="64" r="32" fill="none" stroke="#a7f3d0" stroke-width="6"/><path d="M40 66h12l7-18 10 34 7-16h12" fill="none" stroke="#ecfdf5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`
-    ),
-  },
-  {
-    id: "agent-orbit",
-    label: "轨道",
-    src: svgPreset(
-      "#0284c7",
-      "#172554",
-      `<ellipse cx="64" cy="64" rx="40" ry="16" transform="rotate(-28 64 64)" fill="none" stroke="#bae6fd" stroke-width="5"/><ellipse cx="64" cy="64" rx="40" ry="16" transform="rotate(28 64 64)" fill="none" stroke="#7dd3fc" stroke-width="5" opacity=".75"/><circle cx="64" cy="64" r="11" fill="#f0f9ff"/>`
-    ),
-  },
-  {
-    id: "agent-solar",
-    label: "晨曜",
-    src: svgPreset(
-      "#ea580c",
-      "#7c2d12",
-      `<circle cx="64" cy="64" r="24" fill="#fef3c7"/><path d="M64 20v12M64 96v12M20 64h12M96 64h12M33 33l8.5 8.5M86.5 86.5L95 95M95 33l-8.5 8.5M41.5 86.5L33 95" stroke="#fde68a" stroke-width="6" stroke-linecap="round"/>`
-    ),
-  },
-  {
-    id: "agent-mono",
-    label: "冷曜",
-    src: svgPreset(
-      "#334155",
-      "#0b1120",
-      `<rect x="30" y="30" width="68" height="68" rx="18" fill="#1e293b" stroke="#94a3b8" stroke-width="4"/><circle cx="51" cy="60" r="6" fill="#60a5fa"/><circle cx="77" cy="60" r="6" fill="#60a5fa"/><path d="M52 77c4 4 20 4 24 0" fill="none" stroke="#e2e8f0" stroke-width="5" stroke-linecap="round"/>`
-    ),
-  },
+const people = (gender) => professions.map(([job, label]) => ({
+  label, src: `/static/avatars/people/${gender}-${job}.png`,
+}));
+const presetGroups = [
+  { name: "中性与伙伴", items: [
+    { label: "石板蓝", src: defaults.user },
+    { label: "狸花猫", src: defaults.agent },
+    { label: "机器人", src: "/static/avatars/buddies/robot.png" },
+    { label: "狐狸", src: "/static/avatars/buddies/fox.png" },
+    { label: "熊猫", src: "/static/avatars/buddies/panda.png" },
+    { label: "猫头鹰", src: "/static/avatars/buddies/owl.png" },
+  ] },
+  { name: "男性", items: people("male") },
+  { name: "女性", items: people("female") },
 ];
 
 const firstChar = (displayName, role) => {
@@ -141,7 +39,7 @@ const roleTitle = (role) => (role === "user" ? "我的" : "助手");
 function paintAvatarNode(el, role, displayName, { withHint = false } = {}) {
   const safeRole = role === "user" ? "user" : "agent";
   const name = displayName || (safeRole === "user" ? "我" : "xSgent");
-  const url = avatars[safeRole];
+  const url = avatars[safeRole] || defaults[safeRole];
   const content = url
     ? h("img.chat-avatar-img", { src: url, alt: name, draggable: false })
     : h("span.chat-avatar-fallback", {}, firstChar(name, safeRole));
@@ -184,9 +82,9 @@ export function syncIdentityNames({ userName, agentName } = {}) {
   }
 }
 
-/** 获取当前已设置的头像地址映射（副本）。 */
+/** 获取当前显示的头像地址，未上传时使用内置插画。 */
 export function getAvatars() {
-  return { ...avatars };
+  return { user: avatars.user || defaults.user, agent: avatars.agent || defaults.agent };
 }
 
 /** 获取当前头像版本号，用于判断缓存 DOM 是否需要原地同步头像。 */
@@ -325,7 +223,7 @@ export function openAvatarDialog(initialRole = "user") {
   const previewHint = h("span.dim.avatar-preview-sub");
   const uploadBtn = h("button.primary", { type: "button" }, icon("upload"), h("span", {}, "上传图片"));
   const resetBtn = h("button", { type: "button" }, icon("refresh"), h("span", {}, "恢复默认"));
-  const presetGrid = h("div.avatar-preset-grid");
+  const presetGrid = h("div.avatar-preset-groups");
   const dropZone = h("div.avatar-dropzone", {},
     h("span.avatar-dropzone-icon", {}, icon("image")),
     h("div.avatar-dropzone-text", {},
@@ -382,7 +280,7 @@ export function openAvatarDialog(initialRole = "user") {
     previewBox.className = `avatar-preview-box role-${role}`;
     paintAvatarNode(previewBox, role, name, { withHint: false });
     previewTitle.textContent = name;
-    previewHint.textContent = avatars[role] ? "当前使用自定义头像" : "当前使用默认徽标";
+    previewHint.textContent = avatars[role] ? "当前使用自定义头像" : "当前使用默认头像";
   };
 
   const updateCharCount = () => {
@@ -400,10 +298,11 @@ export function openAvatarDialog(initialRole = "user") {
     for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next;
   };
 
-  const saveDataUrl = async (dataUrl, label = "头像") => {
+  const saveAvatar = async (prepare, label = "头像") => {
     if (busy) return;
     setBusy(true);
     try {
+      const dataUrl = await prepare();
       const res = await attempt(api.call("avatar.set", { role, dataUrl }));
       if (res?.avatars) {
         setAvatars(res.avatars);
@@ -418,8 +317,7 @@ export function openAvatarDialog(initialRole = "user") {
   const applyFile = async (file) => {
     if (busy) return;
     try {
-      const dataUrl = await processImageFile(file);
-      await saveDataUrl(dataUrl, "头像");
+      await saveAvatar(() => processImageFile(file));
     } catch (error) {
       toast(error.message || "处理图片失败", "error");
     }
@@ -443,8 +341,14 @@ export function openAvatarDialog(initialRole = "user") {
   const applyPreset = async (preset) => {
     if (busy) return;
     try {
-      const dataUrl = await cropToSquareDataUrl(preset.src, { targetSize: AVATAR_SIZE, preferWebp: false });
-      await saveDataUrl(dataUrl, `预设「${preset.label}」`);
+      if (preset.src === defaults[role]) {
+        if (avatars[role]) await clearRole();
+        return;
+      }
+      await saveAvatar(
+        () => cropToSquareDataUrl(preset.src, { targetSize: AVATAR_SIZE, preferWebp: false }),
+        `预设「${preset.label}」`
+      );
     } catch (error) {
       toast(error.message || "应用预设头像失败", "error");
     }
@@ -507,19 +411,19 @@ export function openAvatarDialog(initialRole = "user") {
     saveBtn.disabled = !loaded || busy || savingIdentity;
     updateCharCount();
 
-    const presets = role === "user" ? USER_PRESETS : AGENT_PRESETS;
-    presetGrid.replaceChildren(
-      ...presets.map((preset) =>
-        h("button.avatar-preset", {
+    presetGrid.replaceChildren(...presetGroups.flatMap(({ name, items }) => [
+      h("div.avatar-section-label", {}, name),
+      h("div.avatar-preset-grid", { role: "group", ariaLabel: name },
+        ...items.map((preset) => h("button.avatar-preset", {
           type: "button",
           disabled: busy,
-          title: `使用预设：${preset.label}`,
-          ariaLabel: `使用预设 ${preset.label}`,
+          title: `使用预设：${name} · ${preset.label}`,
+          ariaLabel: `使用预设 ${name} ${preset.label}`,
           onclick: () => applyPreset(preset),
         },
-        h("img", { src: preset.src, alt: preset.label, draggable: false }),
-        h("span", {}, preset.label)))
-    );
+        h("img", { src: preset.src, alt: "", draggable: false }),
+        h("span", {}, preset.label)))),
+    ]));
   };
 
   const box = modal(

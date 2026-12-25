@@ -867,7 +867,7 @@ export class ChatPane {
       onclick: () => this.hooks.openMetrics?.(),
     }, icon("clock"), this.totalTimeText);
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
-    this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后保留供补充或发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
+    this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后自动发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
     this.composerMetaBar = h("div.composer-meta-bar", {}, this.ctxMeter, this.metrics, h("span.spacer"), this.totalTime);
@@ -1960,7 +1960,7 @@ export class ChatPane {
     this.totalTimeText.textContent = label;
   }
 
-  /** 暂存区：运行中发送的新消息先停在这里，本轮结束后也保留；点 ↑ 直接插入或发送。 */
+  /** 暂存区：运行中发送的新消息先停在这里，本轮正常结束后自动按序提交；期间可编辑、删除或点 ↑ 直接插入。 */
   drawStaged() {
     if (!this.stagedArea) return;
     const items = this.meta?.staged ?? [];
@@ -1976,7 +1976,7 @@ export class ChatPane {
     if (key === this.stagedKey) return;
     this.stagedKey = key;
     this.stagedArea.hidden = false;
-    const hint = running ? "等待本轮结束 · 点 ↑ 直接插入" : "本轮已结束 · 可补充后发送";
+    const hint = running ? "本轮结束后自动发送 · 点 ↑ 立即插入" : "可编辑、删除或点 ↑ 立即发送";
     const header = h("div.staged-head", {},
       icon("inbox"),
       h("b", {}, "暂存区"),
@@ -2263,7 +2263,7 @@ export class ChatPane {
     this.prompt.placeholder = archived
       ? "会话已归档，请先恢复再运行"
       : running
-        ? "继续输入、粘贴文件或截图：Enter 放入暂存区 · Ctrl+Enter 直接插入"
+        ? "继续输入、粘贴文件或截图：Enter 暂存（本轮后自动发送）· Ctrl+Enter 直接插入"
         : "描述任务、直接粘贴文件或截图，或输入 / 使用命令";
     const canResumeQueue = !running && empty && Boolean(this.meta?.queuePaused) && Boolean(this.meta?.queuedItems?.length);
     this.send.disabled = archived || uploading || (empty && !canResumeQueue);
