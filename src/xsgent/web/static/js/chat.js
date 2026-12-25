@@ -7,6 +7,7 @@ import { confirmBox } from "./dialogs.js";
 import { downloadPath } from "./download.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
+import { renderWelcome, unmountWelcome } from "./welcome.js";
 
 // 空会话里的起手建议：点一下填进输入框，不直接发送
 const STARTERS = ["介绍一下这个项目的结构和入口", "审查还没提交的改动，指出问题", "运行测试，修复失败的用例", "给最近改动的代码补测试"];
@@ -1566,11 +1567,16 @@ export class ChatPane {
         || [...this.nodes.values()].some(({ item }) => item.kind === "user" || item.kind === "assistant"));
     const blank = !hasChat;
     this.el.classList.toggle("blank", blank);
-    if (!blank || !meta) return;
-    this.head.replaceChildren(
-      h("h2", {}, "要做点什么？"),
-      h("p.dim", { title: meta.root }, `${meta.remote ? `${meta.remote}:` : ""}${meta.place}`),
-      h("div.starters", {}, ...STARTERS.map((text) => h("button", { type: "button", onclick: () => this.suggest(text, STARTERS) }, text))));
+    if (!blank) {
+      unmountWelcome(this.head);
+      return;
+    }
+    if (!meta) return;
+    renderWelcome(this.head, {
+      meta,
+      starters: STARTERS,
+      onSuggest: (text, batch) => this.suggest(text, batch),
+    });
   }
 
   upsertItem(item) {

@@ -28,6 +28,7 @@ class KeyAction:
 # 默认用 Alt+字母，两端通用：VS Code 的 Ctrl+Shift+E、Ctrl+`、Ctrl+, 在多数终端里发不出来。
 # 避开 Alt+B / Alt+F（Textual 解析成 Ctrl+←/→）和 Alt+标点（丢掉 Alt）。
 ACTIONS: tuple[KeyAction, ...] = (
+    KeyAction("session.new", "new_session", "新建会话", "alt+n", "在当前项目新建会话"),
     KeyAction(
         "panel.sessions", "explore('sessions')", "会话", "alt+s", "定位会话列表；再按一次开关"
     ),

@@ -12,9 +12,10 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
+import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
 
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
@@ -88,6 +89,7 @@ const chatHooks = {
     }
     if (finished) {
       invalidatePrefetch(chat.session);
+      invalidateWelcomeCache({ refresh: true });
       refreshGit();
       inspector.refreshGitPreview(true);
       if (auditView.el.isConnected) auditView.refresh();
@@ -575,6 +577,14 @@ function runAction(id) {
   }
   if (id === "theme") return toggleTheme();
   if (id === "permission") return void attempt(callHere("permission.cycle"));
+  if (id === "session.new") {
+    if (ui.rightMax) setRightMax(false);
+    const chat = targetChat();
+    layout.focus(chat.pane.id);
+    chat.newSession();
+    if (narrow.matches) setLeftOpen(false);
+    return;
+  }
   if (id === "maximize") {
     if (rightSidebar.contains(document.activeElement) || ui.rightMax) setRightMax(!ui.rightMax);
     else layout.toggleMaximize();
@@ -608,6 +618,14 @@ addEventListener("keydown", (event) => {
   if (action && allowed && (!inTerminal || worksInTerminal(action, key))) {
     event.preventDefault();
     if (!event.repeat) runAction(action);
+  } else if (
+    (key === "ctrl+n" || key === "meta+n")
+    && !inTerminal
+    && !document.querySelector("dialog[open]")
+    && !Object.values(state.keys).includes(key)
+  ) {
+    event.preventDefault();
+    if (!event.repeat) runAction("session.new");
   } else if (key === "ctrl+c" && !inTerminal && !document.querySelector("dialog[open]")) {
     const chat = chats().find((item) => item.el.contains(event.target)) ?? activeChat;
     if (!chat?.meta?.running) return;
@@ -770,12 +788,13 @@ initPanels({
 let sessionsTimer = 0;
 const global = {
   sessions: () => {
+    invalidateWelcomeCache({ refresh: false });
     clearTimeout(sessionsTimer);
     sessionsTimer = setTimeout(refreshSessions, 250);
   },
   toast: ({ text, level }) => toast(text, level),
   progress: ({ text }) => showProgress(text),
-  keys: ({ keys }) => { state.keys = keys; drawTopbar(); },
+  keys: ({ keys }) => { state.keys = keys; syncNewSessionKeyHint(); drawTopbar(); },
   approval: ({ session, approval }) => addApproval(session, approval),
   "approval.done": ({ id }) => removeApproval(id),
   subagents: ({ session, rows }) => {
@@ -795,7 +814,7 @@ const global = {
   workspaces: (payload) => setWorkspacesState(payload),
   taskStatus: ({ tasks }) => inspector.updateTaskStatus(tasks),
   avatars: ({ avatars }) => setAvatars(avatars),
-  identity: (payload) => syncIdentityNames(payload),
+  identity: (payload) => { syncIdentityNames(payload); syncWelcomeGreeting(payload?.userName); },
 };
 
 api.addEventListener("event", ({ detail }) => {
@@ -818,6 +837,7 @@ api.addEventListener("open", async () => {
   }
   state.assetVersion = nextAsset;
   state.keys = state.hello.keys;
+  syncNewSessionKeyHint();
   updateSidebarFooter();
   setWorkspaceOrder(state.hello.workspaceOrder ?? []);
   setPinnedSessions(state.hello.pinnedSessions ?? []);

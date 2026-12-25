@@ -49,3 +49,10 @@
   - 上方细条（`.composer-meta-bar`）：仅承载遥测信息（左侧上下文占用与 `tok/s · 缓存 · 用量`，右侧 `总用时`），三者统一 `min-height: 22px / padding: 1px 7px / border-radius: 6px / 11.5px`。
   - 下方底栏（`.composer-bar`）：左侧 `/`、附件、模型、思考强度、权限；右侧「只看对话 / 预测」两个纯图标开关与发送/暂存/插入/停止按钮。
   - 顶栏保持极简，仅保留全局导航、面包屑、对话更多菜单、右侧栏开关、皮肤按钮与设置。
+
+## 5. 空白会话待机仪表盘与新建对话快捷键
+- **待机仪表盘（`.welcome-card`）**：`src/xsgent/web/static/js/welcome.js` 渲染个人问候（自定义 `userName` 且非 `你` 时展示）、工作区微标、统一凹槽分段视图开关（`概览` / `模型` / `项目`）、筛选栏（项目下拉、`含归档` 胶囊、时间范围 `全部` / `30 天` / `7 天`、轻量刷新按钮）与底部快捷起手提示。
+- **2×3 KPI 与世界经典书海阶梯**：KPI 统一 `tabular-nums`；底部 `.welcome-book` 展示 `Lv.1–Lv.8` 世界级经典著作等价换算（《麦琪的礼物》→《小王子》→《百年孤独》→《莎士比亚全集》→《人间喜剧》全集→《大英百科全书》→《四库全书》→《古腾堡世界书库》），支持展开 8 级书海阶梯（含作者/出处副标、门槛与距下一档差额进度条）。
+- **26 周贡献热力图**：周一至周日 × 26 周 CSS Grid，月份表头与「一 / 三 / 五」标签，悬停/键盘聚焦/点击锁定实时查看单日 Token、会话与消息明细；5 档色阶严格使用 `color-mix(in srgb, var(--primary) ...)` 与 `--inset` / `--card-inner`，确保 4 深 2 浅全部 6 套皮肤清晰协调。
+- **统计口径**：由 L3 `xsgent.app.view.usage_overview` 聚合（`usage.overview` RPC 调用 `asyncio.to_thread`），跳过 `parent_id` 子会话文件改从根会话 `subagent/completed` 累加子代理用量，避免重复统计；支持 `llm/call` 回填缺失 `model`/`at`，并以 `mtime_ns + size + ino` 两级缓存加速。
+- **新建对话快捷键**：全局动作 `session.new` 默认 `alt+n`（避开浏览器拦截，可在设置页改绑），左侧 `.side-new` 右侧 `.kbd-hint` 实时同步当前键位文案；Web 端额外为未占用的 `ctrl+n` / `meta+n` 提供桌面 WebView2 / PWA 兜底触发。

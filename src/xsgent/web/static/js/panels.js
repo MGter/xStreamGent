@@ -5,7 +5,7 @@ import { chooseFolder, confirmBox, promptText, scheduleDialog } from "./dialogs.
 import { downloadPath } from "./download.js";
 import { hintsOpen, isEditable } from "./hints.js";
 import { focusSubagent as focusSubagentInPanel, showSubagents as renderSubagents } from "./subagents.js";
-import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, openMenu, pathBaseName, relativeTime, store, toast } from "./util.js";
+import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, keyLabel, openMenu, pathBaseName, relativeTime, store, toast } from "./util.js";
 import { renderFileBody } from "./viewer.js";
 
 let hooks = {}; // app.js 提供：openSession(id)、newSession(cwd)、openSessions() → 各对话面板正看着的会话 id 集合
@@ -140,11 +140,17 @@ const viewMenu = iconButton("sort", "排序、归档与隐藏项目", () => {
   }
   openMenu(viewMenu, items);
 });
+const newSessionKeyHint = h("span.kbd-hint", {}, keyLabel(state.keys?.["session.new"] ?? "alt+n"));
 const newSessionBtn = h("button.side-new", {
   type: "button",
-  title: "在当前项目新建会话",
+  title: `在当前项目新建会话（${keyLabel(state.keys?.["session.new"] ?? "alt+n")}）`,
   onclick: () => hooks.newSession(""),
-}, icon("plus"), h("span", {}, "新建会话"));
+}, icon("plus"), h("span", {}, "新建会话"), newSessionKeyHint);
+export function syncNewSessionKeyHint() {
+  const label = keyLabel(state.keys?.["session.new"] ?? "alt+n");
+  newSessionKeyHint.textContent = label;
+  newSessionBtn.title = `在当前项目新建会话（${label}）`;
+}
 const newDirBtn = h("button.side-quick-btn", {
   type: "button",
   title: "在其他目录新建会话…",

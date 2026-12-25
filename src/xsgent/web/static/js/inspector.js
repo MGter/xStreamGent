@@ -334,7 +334,7 @@ export class Inspector {
   }
 
   build() {
-    this.addBtn = iconButton("plus", "新建右侧面板（合并为标签页）", () => this.addLauncher());
+    this.addBtn = iconButton("plus", "新增右侧总览标签页", () => this.addLauncher());
     this.addBtn.classList.add("inspector-add");
     this.maxBtn = iconButton("maximize", "展开右侧栏", () => this.onToggleMaximize());
     this.closeBtn = iconButton("close", "收起右侧栏", () => this.onCollapse({ returnFocus: true }));
@@ -352,8 +352,8 @@ export class Inspector {
     const allTypes = {
       ...this.baseTypes,
       launcher: {
-        label: "新建",
-        duplicateHint: "再开一个选择面板",
+        label: "总览",
+        duplicateHint: "再开一个总览面板",
         create: (pane) => this.#createLauncher(pane),
       },
     };

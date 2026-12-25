@@ -1246,5 +1246,154 @@ console.log("node-unit-ok");
         ".session-pin.is-pinned",
         ".markdown img.is-broken",
         ".lightbox-bar",
+        ".welcome-card",
+        ".welcome-kpis",
+        ".welcome-heatmap",
+        ".hm-cell.lv-4",
+        ".welcome-book",
+        ".welcome-tier-list",
+        ".welcome-starters",
     ):
         assert token in css, f"missing CSS selector: {token}"
+
+
+async def test_usage_overview_rpc_and_hello_username(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """usage.overview RPC 返回完整结构、校验非法参数，hello 包含 userName 与 session.new。"""
+    from xsgent.app.view import usage_overview
+
+    # 允许本测试在 /tmp 下的工作区被统计到
+    monkeypatch.setattr(usage_overview, "is_temp_workspace", lambda _cwd: False)
+    site.hub.settings = site.hub.settings.model_copy(update={"user_name": "小陈"})
+
+    async with site.browser() as browser:
+        hello = await browser.call("hello")
+        assert hello["userName"] == "小陈"
+        assert hello["keys"]["session.new"] == "alt+n"
+        assert any(a["id"] == "session.new" for a in hello["actions"])
+
+        opened = await browser.call("session.open", session="")
+        sid = opened["meta"]["id"]
+        site.hub.store.append_event(
+            sid, {"type": "message", "message": {"role": "user", "content": "hello"}}
+        )
+        site.hub.store.append_event(
+            sid,
+            {
+                "type": "usage",
+                "prompt_tokens": 18_000,
+                "completion_tokens": 12_500,
+                "total_tokens": 30_500,
+                "cached_tokens": 6_000,
+                "model": "gpt-demo",
+            },
+        )
+
+        ov = await browser.call(
+            "usage.overview",
+            workspace="",
+            includeArchived=True,
+            days=30,
+            currentWorkspace=str(site.root),
+        )
+        assert ov["userName"] == "小陈"
+        assert ov["totals"]["totalTokens"] >= 30_500
+        assert ov["book"]["level"] >= 2
+        assert len(ov["heatmap"]["weeks"]) == 26
+        assert any(m["model"] == "gpt-demo" for m in ov["models"])
+        assert any(o["workspace"] == str(site.root.resolve()) for o in ov["projectOptions"])
+
+        bad_days = await browser.reply("usage.overview", days=14)
+        assert "error" in bad_days
+        bad_arch = await browser.reply("usage.overview", includeArchived="yes")
+        assert "error" in bad_arch
+
+
+def test_welcome_js_helpers_and_syntax() -> None:
+    """检查新增/修改的前端 JS 文件语法及 welcome.js 纯函数行为。"""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+    repo_root = Path(__file__).resolve().parents[1]
+    for rel in (
+        "src/xsgent/web/static/js/welcome.js",
+        "src/xsgent/web/static/js/chat.js",
+        "src/xsgent/web/static/js/panels.js",
+        "src/xsgent/web/static/js/app.js",
+        "src/xsgent/web/static/js/dialogs.js",
+        "src/xsgent/web/static/js/inspector.js",
+    ):
+        chk = subprocess.run(
+            [node_bin, "--check", str(repo_root / rel)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert chk.returncode == 0, f"{rel}: {chk.stderr}"
+    inspector_src = (repo_root / "src/xsgent/web/static/js/inspector.js").read_text(
+        encoding="utf-8"
+    )
+    assert 'label: "总览"' in inspector_src
+
+    script = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+globalThis.window = globalThis;
+globalThis.location = {
+  origin: "http://127.0.0.1:8000",
+  href: "http://127.0.0.1:8000/",
+  protocol: "http:",
+  host: "127.0.0.1:8000",
+};
+globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.document = {
+  createElement: (tag) => ({
+    tagName: tag.toUpperCase(), className: "", style: {}, dataset: {},
+    setAttribute() {}, getAttribute: () => null, append() {}, replaceChildren() {},
+    addEventListener() {}, querySelectorAll: () => [], querySelector: () => null,
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+  }),
+  createElementNS: () => ({ setAttribute() {}, append() {} }),
+  createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+  createDocumentFragment: () => ({ append() {} }),
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const welcome = await import(pathToFileURL("./src/xsgent/web/static/js/welcome.js").href);
+assert.equal(welcome.formatGreeting(""), "接下来做什么？");
+assert.equal(welcome.formatGreeting("你"), "接下来做什么？");
+assert.equal(welcome.formatGreeting("小陈"), "接下来做什么，小陈？");
+assert.equal(welcome.formatCompactTokens(0), "0");
+assert.equal(welcome.formatCompactTokens(950), "950");
+assert.equal(welcome.formatCompactTokens(12500), "12.5K");
+assert.equal(welcome.formatCompactTokens(73000000), "73M");
+assert.equal(welcome.formatFullInt(1234567), "1,234,567");
+assert.equal(welcome.formatPct(null), "—");
+assert.equal(welcome.formatPct(0.625), "62.5%");
+assert.equal(
+  welcome.heatmapSummaryText({ activeDays: 0, maxDailyTokens: 0 }),
+  "近 26 周暂无活跃记录",
+);
+assert.equal(
+  welcome.heatmapSummaryText({ activeDays: 12, maxDailyTokens: 4500 }),
+  "近 26 周活跃 12 天 · 单日峰值 4.5K tokens",
+);
+console.log("welcome-unit-ok");
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", script],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "welcome-unit-ok" in proc.stdout

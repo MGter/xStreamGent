@@ -50,11 +50,20 @@ def test_rejects_duplicate_assignment() -> None:
 
 
 def test_display_names() -> None:
+    assert DEFAULT_KEYS["session.new"] == "alt+n"
     assert DEFAULT_KEYS["expand"] == "ctrl+o"
+    assert key_display("alt+n") == "Alt+N"
     assert key_display("ctrl+o") == "Ctrl+O"
     assert key_display("f12") == "F12"
     assert key_display("shift+tab") == "Shift+Tab"
     assert key_display("ctrl+shift+g") == "Ctrl+Shift+G"
+
+
+def test_session_new_can_rebind_to_ctrl_n(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    validate_key("ctrl+n")
+    save_keymap({**DEFAULT_KEYS, "session.new": "ctrl+n"})
+    assert load_keymap()["session.new"] == "ctrl+n"
 
 
 def test_save_only_writes_changes_and_roundtrips(monkeypatch: Any, tmp_path: Path) -> None:

@@ -94,6 +94,7 @@ from xsgent.app.view.display import (
 from xsgent.app.view.formatting import prettify_arguments, write_file_change
 from xsgent.app.view.keymap import ACTIONS, DEFAULT_KEYS, load_keymap
 from xsgent.app.view.slash_menu import SLASH_COMMAND_DESCRIPTIONS, build_slash_menu_items
+from xsgent.app.view.usage_overview import build_usage_overview
 from xsgent.attachments import (
     MAX_ATTACHMENTS_PER_MESSAGE,
     Attachment,
@@ -1018,6 +1019,34 @@ class Hub:
             return self._metrics_payload(view, system_prompt=prompt, tool_schemas=schemas)
         return self._metrics_payload(view)
 
+    async def op_usage__overview(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
+        """返回本机跨会话用量总览（待机卡片：KPI、贡献热力图、世界经典书籍换算、模型与项目排行）。"""
+        del client
+        workspace = _text(args, "workspace", "")
+        current_workspace = _text(args, "currentWorkspace", "")
+        raw_include_archived = args.get("includeArchived", True)
+        if not isinstance(raw_include_archived, bool):
+            raise HubError("参数 includeArchived 必须是布尔值")
+        raw_days = args.get("days")
+        days: int | None
+        if raw_days is None or raw_days == "":
+            days = None
+        elif isinstance(raw_days, bool) or not isinstance(raw_days, int) or raw_days not in (7, 30):
+            raise HubError("参数 days 仅支持 7、30 或 null")
+        else:
+            days = raw_days
+        overview = await asyncio.to_thread(
+            build_usage_overview,
+            self.store,
+            settings=self.settings,
+            workspace=workspace or None,
+            include_archived=raw_include_archived,
+            days=days,
+            current_workspace=current_workspace or None,
+        )
+        overview["userName"] = self.settings.user_name
+        return overview
+
     def _meta(self, view: View) -> dict[str, Any]:
         session, permission = view.session, view.session.permission
         remote = workspace_for(view.root)
@@ -1093,6 +1122,9 @@ class Hub:
                 "requests": len(history),
             },
             "root": str(view.root),
+            "workspace": (
+                f"{session.remote}{session.cwd}" if session.remote is not None else str(view.root)
+            ),
             "place": str(view.root) if remote else shorten_path(view.root, max_chars=48),
             "remote": remote.target.destination if remote is not None else None,
             "sandbox": sandbox_backend_text(self._provider_for(view.root)),
@@ -1170,6 +1202,7 @@ class Hub:
             "assetVersion": str(latest_mtime),
             "root": str(self.root),
             "home": str(Path.home()),
+            "userName": self.settings.user_name,
             "keys": load_keymap(),
             "actions": [
                 {"id": a.id, "label": a.label, "description": a.description} for a in ACTIONS

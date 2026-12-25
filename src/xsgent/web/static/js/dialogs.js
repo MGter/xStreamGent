@@ -1080,7 +1080,7 @@ function keyEditor(data) {
     return h("div.key-row", {}, h("b", {}, action.label), h("span.dim", {}, action.description), record);
   });
   const reset = button("恢复默认键位", () => { data.keys = { ...data.defaultKeys }; reset.parentElement.replaceChildren(...keyEditor(data)); });
-  return [...rows, h("p.dim", {}, "与 TUI 共用一份键位；部分 Ctrl 组合键（如 Ctrl+T、Ctrl+W）会被浏览器占用。"), reset];
+  return [...rows, h("p.dim", {}, "与 TUI 共用一份键位；部分 Ctrl 组合键（如 Ctrl+T、Ctrl+W、Ctrl+N）在普通浏览器标签页中可能被浏览器拦截，桌面端 / PWA 中 Ctrl+N 可直接新建会话。"), reset];
 }
 
 /** 多选按钮：每个候选一个按钮，点一下选中、再点取消；已选的排在最前，可按名字或说明筛选。 */

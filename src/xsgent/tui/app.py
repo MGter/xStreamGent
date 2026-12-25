@@ -2239,6 +2239,10 @@ class XsgentApp(App[None]):
             return
         await self._activate_session(session, resumed=True)
 
+    def action_new_session(self) -> None:
+        """全局快捷键：在当前项目新建会话。"""
+        self.run_worker(self.new_session(), exclusive=True, group="session-switch")
+
     async def new_session(self) -> None:
         self._save_workspace_state()
         session = self._store.create(self._root, remote=origin_for(self._root))
