@@ -86,11 +86,11 @@ def workspace_registry(
 ) -> ToolRegistry:
     workspace = workspace_for(root)
     if workspace is not None:
-        from xsgent.agent.web_search import register_web_search_tool
+        from xsgent.agent.web_search import register_web_tools
         from xsgent.remote.registry import build_remote_registry
 
         registry = build_remote_registry(workspace, confine_to_root=confine_to_root)
-        register_web_search_tool(registry, web_search)
+        register_web_tools(registry, web_search)
         return registry
     if command_timeout is not None:
         return build_default_registry(

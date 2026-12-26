@@ -82,9 +82,17 @@ DEFAULT_SUGGEST_COUNT = 3
 SUGGEST_COUNT_MIN = 1
 SUGGEST_COUNT_MAX = 5
 # 网页搜索：[web_search] 配置或 XSGENT_WEB_SEARCH_* 环境变量
-WEB_SEARCH_PROVIDERS = ("deepseek", "tavily", "brave", "serper", "searxng")
+WEB_SEARCH_PROVIDERS = ("deepseek", "deepseek-official", "tavily", "brave", "serper", "searxng")
 DEFAULT_WEB_SEARCH_PROVIDER = "deepseek"
+DEFAULT_WEB_SEARCH_MODEL = "deepseek-v4-flash"
+DEFAULT_WEB_SEARCH_MAX_TOKENS = 4096
+DEFAULT_WEB_SEARCH_MAX_USES = 5
 DEFAULT_WEB_SEARCH_MAX_RESULTS = 5
+DEFAULT_WEB_SEARCH_MAX_QUERIES = 10
+DEFAULT_WEB_SEARCH_RPS = 5
+DEFAULT_WEB_SEARCH_FETCH_MAX_CHARS = 200_000
+DEFAULT_WEB_SEARCH_DIGEST_THRESHOLD_CHARS = 3000
+DEFAULT_WEB_SEARCH_MAX_INFLIGHT_ASYNC = 3
 DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS = 20.0
 DEFAULT_INSTRUCTIONS_CLEAN_THRESHOLD = 4000  # 项目指令清洗阈值（估算 tokens）；配置 0 关闭
 # 模型名最大长度（会话内 `/model` 与子代理 `model` 参数共用）
@@ -120,6 +128,7 @@ JUDGE_MODEL_ENV = ("XSGENT_JUDGE_MODEL",)
 TITLE_MODEL_ENV = ("XSGENT_TITLE_MODEL",)
 SUGGEST_MODEL_ENV = ("XSGENT_SUGGEST_MODEL",)
 COMPACTION_MODEL_ENV = ("XSGENT_COMPACTION_MODEL",)
+WEB_DIGEST_MODEL_ENV = ("XSGENT_WEB_DIGEST_MODEL",)
 INSTRUCTIONS_CLEAN_THRESHOLD_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD",)
 INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
 ADDITIONAL_DIRS_ENV = ("XSGENT_ADDITIONAL_DIRS",)
@@ -149,8 +158,23 @@ STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
 MCP_STARTUP_GRACE_ENV = ("XSGENT_MCP_STARTUP_GRACE_SECONDS",)
 WEB_SEARCH_PROVIDER_ENV = ("XSGENT_WEB_SEARCH_PROVIDER",)
 WEB_SEARCH_API_KEY_ENV = ("XSGENT_WEB_SEARCH_API_KEY",)
+WEB_SEARCH_SOURCE_ENV = ("XSGENT_WEB_SEARCH_SOURCE",)
 WEB_SEARCH_BASE_URL_ENV = ("XSGENT_WEB_SEARCH_BASE_URL",)
+WEB_SEARCH_FETCH_BASE_URL_ENV = ("XSGENT_WEB_SEARCH_FETCH_BASE_URL",)
+DEEPSEEK_SEARCH_BASE_URL_ENV = ("DEEPSEEK_SEARCH_BASE_URL",)
+WEB_SEARCH_MODEL_ENV = ("XSGENT_WEB_SEARCH_MODEL",)
+WEB_SEARCH_MAX_TOKENS_ENV = ("XSGENT_WEB_SEARCH_MAX_TOKENS",)
+WEB_SEARCH_MAX_USES_ENV = ("XSGENT_WEB_SEARCH_MAX_USES",)
 WEB_SEARCH_MAX_RESULTS_ENV = ("XSGENT_WEB_SEARCH_MAX_RESULTS",)
+WEB_SEARCH_MAX_QUERIES_ENV = ("XSGENT_WEB_SEARCH_MAX_QUERIES",)
+WEB_SEARCH_RPS_ENV = ("XSGENT_WEB_SEARCH_REQUESTS_PER_SECOND",)
+WEB_SEARCH_SEND_ORIGINAL_QUESTION_ENV = ("XSGENT_WEB_SEARCH_SEND_ORIGINAL_QUESTION",)
+WEB_SEARCH_FETCH_ENV = ("XSGENT_WEB_SEARCH_FETCH",)
+WEB_SEARCH_FETCH_MAX_CHARS_ENV = ("XSGENT_WEB_SEARCH_FETCH_MAX_CHARS",)
+WEB_SEARCH_DIGEST_ENV = ("XSGENT_WEB_SEARCH_DIGEST",)
+WEB_SEARCH_DIGEST_THRESHOLD_ENV = ("XSGENT_WEB_SEARCH_DIGEST_THRESHOLD_CHARS",)
+WEB_SEARCH_MAX_INFLIGHT_ASYNC_ENV = ("XSGENT_WEB_SEARCH_MAX_INFLIGHT_ASYNC",)
+WEB_SEARCH_ENABLED_ENV = ("XSGENT_WEB_SEARCH_ENABLED",)
 WEB_SEARCH_TIMEOUT_ENV = ("XSGENT_WEB_SEARCH_TIMEOUT_SECONDS",)
 API_ENV = ("XSGENT_API",)
 REASONING_EFFORT_ENV = ("XSGENT_REASONING_EFFORT",)
@@ -301,9 +325,23 @@ class WebSearchConfig(BaseModel):
 
     provider: str = DEFAULT_WEB_SEARCH_PROVIDER
     api_key: SecretStr | None = None
+    source: str | None = None
     base_url: str = ""
+    fetch_base_url: str = ""
+    model: str | None = None
+    max_tokens: int = DEFAULT_WEB_SEARCH_MAX_TOKENS
+    max_uses: int = DEFAULT_WEB_SEARCH_MAX_USES
     max_results: int = DEFAULT_WEB_SEARCH_MAX_RESULTS
+    search_max_queries: int = DEFAULT_WEB_SEARCH_MAX_QUERIES
     timeout_seconds: float = DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
+    requests_per_second: int = DEFAULT_WEB_SEARCH_RPS
+    send_original_question: bool = False
+    fetch: bool = True
+    fetch_max_chars: int = DEFAULT_WEB_SEARCH_FETCH_MAX_CHARS
+    digest: bool = True
+    digest_threshold_chars: int = DEFAULT_WEB_SEARCH_DIGEST_THRESHOLD_CHARS
+    max_inflight_async: int = DEFAULT_WEB_SEARCH_MAX_INFLIGHT_ASYNC
+    enabled: bool | None = None
 
 
 class AuxModelsConfig(BaseModel):
@@ -316,6 +354,7 @@ class AuxModelsConfig(BaseModel):
     compaction: str | None = None
     judge: str | None = None
     instructions_clean: str | None = None
+    web_digest: str | None = None
 
 
 class ProviderConfig(BaseModel):
@@ -1017,6 +1056,7 @@ def _parse_aux_models(
             instructions_clean=pick_task(
                 "instructions_clean", INSTRUCTIONS_CLEAN_MODEL_ENV, instructions_clean_model
             ),
+            web_digest=pick_task("web_digest", WEB_DIGEST_MODEL_ENV),
         )
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
@@ -1036,6 +1076,8 @@ def resolve_aux_model(settings: Settings, task: str, fallback: str | None = None
         configured = aux.judge or settings.judge_model
     elif task == "instructions_clean":
         configured = aux.instructions_clean or settings.instructions_clean_model
+    elif task == "web_digest":
+        configured = aux.web_digest
     if configured:
         return configured
     return fallback or settings.model
@@ -1424,6 +1466,7 @@ def _pick_clean_threshold(env: Mapping[str, str], file_cfg: Mapping[str, object]
 
 _WEB_SEARCH_DEFAULT_BASES = {
     "deepseek": "https://api.deepseek.com",
+    "deepseek-official": "https://api.deepseek.com/anthropic/v1",
     "tavily": "https://api.tavily.com",
     "brave": "https://api.search.brave.com",
     "serper": "https://google.serper.dev",
@@ -1431,12 +1474,145 @@ _WEB_SEARCH_DEFAULT_BASES = {
 }
 _WEB_SEARCH_KEY_ENVS = {
     "deepseek": ("DEEPSEEK_API_KEY",),
+    "deepseek-official": ("DEEPSEEK_API_KEY",),
     "tavily": ("TAVILY_API_KEY",),
     "brave": ("BRAVE_SEARCH_API_KEY",),
     "serper": ("SERPER_API_KEY",),
     "searxng": (),
 }
-_WEB_SEARCH_ALLOWED_KEYS = {"provider", "api_key", "base_url", "max_results", "timeout_seconds"}
+_WEB_SEARCH_ALLOWED_KEYS = {
+    "provider",
+    "api_key",
+    "source",
+    "base_url",
+    "fetch_base_url",
+    "model",
+    "max_tokens",
+    "max_uses",
+    "max_results",
+    "search_max_queries",
+    "timeout_seconds",
+    "requests_per_second",
+    "send_original_question",
+    "fetch",
+    "fetch_max_chars",
+    "digest",
+    "digest_threshold_chars",
+    "max_inflight_async",
+    "enabled",
+}
+_DEEPSEEK_OFFICIAL_HOST = "api.deepseek.com"
+_DEEPSEEK_WEB_PROVIDERS = frozenset({"deepseek", "deepseek-official"})
+_WEB_SEARCH_STORE_KEYS = frozenset(_WEB_SEARCH_ALLOWED_KEYS)
+
+
+def secret_preview(value: SecretStr | str | None) -> str:
+    """密钥的打码预览：前 5 后 4，中间至少藏 8 个字符，否则整串都是点。"""
+    if value is None:
+        return ""
+    raw = value.get_secret_value() if isinstance(value, SecretStr) else value
+    if not raw:
+        return ""
+    if len(raw) < 17:
+        return "•" * min(len(raw), 8)
+    return f"{raw[:5]}…{raw[-4:]}"
+
+
+def web_search_store_path() -> Path:
+    """设置界面保存的网页搜索配置（含密钥，仅本人可读）。"""
+    return xsgent_home() / "web-search.json"
+
+
+def load_web_search_store() -> dict[str, object]:
+    """读取界面保存的网页搜索配置；文件不存在、损坏或含非对象内容时返回空字典。"""
+    try:
+        data = json.loads(web_search_store_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if k in _WEB_SEARCH_STORE_KEYS}
+
+
+def save_web_search_store(data: Mapping[str, object]) -> None:
+    """将界面管理的网页搜索配置写入 web-search.json（临时文件 + 0600 + 原子替换）。
+
+    这是 web-search.json 的唯一写入点；config.toml 的 [web_search] 只读优先，绝不写回它。
+    """
+    payload: dict[str, object] = {}
+    for key in sorted(_WEB_SEARCH_STORE_KEYS):
+        if key not in data:
+            continue
+        value = data[key]
+        if value is None:
+            continue
+        if key == "api_key":
+            if isinstance(value, SecretStr):
+                secret = value.get_secret_value().strip()
+            elif isinstance(value, str):
+                secret = value.strip()
+            else:
+                continue
+            if secret:
+                payload[key] = secret
+            continue
+        payload[key] = value
+    path = web_search_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".web-search-", suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+
+
+def read_web_search_toml(path: Path | None = None) -> dict[str, object] | None:
+    """读取 config.toml 的 [web_search] 表；不存在或文件损坏时返回 None。"""
+    target = config_path() if path is None else path
+    try:
+        file_cfg = _load_config_file(target)
+    except ConfigError:
+        return None
+    raw = file_cfg.get("web_search")
+    return raw if isinstance(raw, dict) else None
+
+
+def has_web_search_config_toml(path: Path | None = None) -> bool:
+    """检查 config.toml 是否定义了 [web_search] 表（存在时只读优先于 web-search.json）。"""
+    target = config_path() if path is None else path
+    try:
+        file_cfg = _load_config_file(target)
+    except ConfigError:
+        return False
+    return file_cfg.get("web_search") is not None
+
+
+def resolve_web_search_config(
+    *,
+    env: Mapping[str, str] | None = None,
+    path: Path | None = None,
+    store_cfg: Mapping[str, object] | None = None,
+    providers: Sequence[ProviderConfig] = (),
+    default_api_key: str | None = None,
+    default_base_url: str = DEFAULT_BASE_URL,
+) -> WebSearchConfig | None:
+    """按 环境变量 > config.toml [web_search] > web-search.json > 默认值 解析网页搜索配置。"""
+    eff_env = os.environ if env is None else env
+    toml_raw = read_web_search_toml(path)
+    file_cfg: dict[str, object] = {"web_search": toml_raw} if toml_raw is not None else {}
+    eff_store = load_web_search_store() if store_cfg is None else store_cfg
+    return _parse_web_search(
+        eff_env,
+        file_cfg,
+        store_cfg=eff_store,
+        providers=providers,
+        default_api_key=default_api_key,
+        default_base_url=default_base_url,
+    )
 
 
 def _web_search_value(
@@ -1459,7 +1635,13 @@ def _web_search_value(
 
 
 def _web_search_int(
-    env: Mapping[str, str], raw: Mapping[str, object], env_names: tuple[str, ...], key: str
+    env: Mapping[str, str],
+    raw: Mapping[str, object],
+    env_names: tuple[str, ...],
+    key: str,
+    *,
+    min_value: int = 1,
+    max_value: int = 10,
 ) -> int | None:
     raw_value: str | int | float | None = None
     for name in env_names:
@@ -1480,9 +1662,35 @@ def _web_search_int(
         parsed = int(raw_value)
     except (TypeError, ValueError) as exc:
         raise ConfigError(f"web_search.{key} 必须是正整数：{raw_value!r}") from exc
-    if not 1 <= parsed <= 10:
-        raise ConfigError(f"web_search.{key} 必须在 1 到 10 之间：{parsed}")
+    if not min_value <= parsed <= max_value:
+        raise ConfigError(f"web_search.{key} 必须在 {min_value} 到 {max_value} 之间：{parsed}")
     return parsed
+
+
+def _web_search_bool(
+    env: Mapping[str, str],
+    raw: Mapping[str, object],
+    env_names: tuple[str, ...],
+    key: str,
+) -> bool | None:
+    raw_value: object = None
+    for name in env_names:
+        if value := env.get(name, "").strip():
+            raw_value = value
+            break
+    else:
+        raw_value = raw.get(key)
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, str):
+        lowered = raw_value.strip().lower()
+        if lowered in ("true", "1", "yes"):
+            return True
+        if lowered in ("false", "0", "no"):
+            return False
+    raise ConfigError(f"web_search.{key} 必须是布尔值（true/false/1/0/yes/no）：{raw_value!r}")
 
 
 def _web_search_float(
@@ -1522,45 +1730,203 @@ def _infer_web_search_provider(env: Mapping[str, str]) -> str:
     return DEFAULT_WEB_SEARCH_PROVIDER
 
 
+def _is_deepseek_official_host(url: str) -> bool:
+    """严格匹配主机名是否为 api.deepseek.com（禁止子串匹配以防仿冒域名）。"""
+    try:
+        host = urlsplit(url.strip()).hostname
+    except ValueError:
+        return False
+    return host is not None and host.lower() == _DEEPSEEK_OFFICIAL_HOST
+
+
+def _origin_url(url: str) -> str:
+    """提取 URL 的 scheme://netloc origin 部分。"""
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if not parts.scheme or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _provider_secret_value(provider: ProviderConfig, env: Mapping[str, str]) -> str | None:
+    """按 api_key_env → api_key 顺序取模型来源密钥。"""
+    if provider.api_key_env:
+        val = env.get(provider.api_key_env, "").strip()
+        if val:
+            return val
+    if provider.api_key is not None:
+        val = provider.api_key.get_secret_value().strip()
+        if val:
+            return val
+    return None
+
+
+def _find_deepseek_fallback_key(
+    default_api_key: str | None,
+    default_base_url: str,
+    providers: Sequence[ProviderConfig],
+    env: Mapping[str, str],
+) -> str | None:
+    """查找主机名严格为 api.deepseek.com 的模型来源密钥（默认来源优先，其次 providers 顺序）。"""
+    if default_api_key and default_api_key.strip() and _is_deepseek_official_host(default_base_url):
+        return default_api_key.strip()
+    for item in providers:
+        if not item.enabled:
+            continue
+        if not _is_deepseek_official_host(item.base_url):
+            continue
+        if key := _provider_secret_value(item, env):
+            return key
+    return None
+
+
+def _resolve_web_search_source(
+    source: str,
+    default_api_key: str | None,
+    default_base_url: str,
+    providers: Sequence[ProviderConfig],
+    env: Mapping[str, str],
+) -> tuple[str | None, str]:
+    """解析 [web_search] source 指定的模型来源，返回 (api_key, base_url)；不存在抛 ConfigError。"""
+    if source == "default":
+        cleaned_key = (
+            default_api_key.strip() if default_api_key and default_api_key.strip() else None
+        )
+        return cleaned_key, default_base_url
+    for item in providers:
+        if item.id == source:
+            return _provider_secret_value(item, env), item.base_url
+    raise ConfigError(f"web_search.source 指定的模型来源不存在：{source!r}")
+
+
 def _parse_web_search(
-    env: Mapping[str, str], file_cfg: Mapping[str, object]
+    env: Mapping[str, str],
+    file_cfg: Mapping[str, object],
+    *,
+    store_cfg: Mapping[str, object] | None = None,
+    providers: Sequence[ProviderConfig] = (),
+    default_api_key: str | None = None,
+    default_base_url: str = DEFAULT_BASE_URL,
 ) -> WebSearchConfig | None:
-    """解析 [web_search] 表与 XSGENT_WEB_SEARCH_* 环境变量；都没有时返回 None。"""
+    """解析 [web_search] / web-search.json 与 XSGENT_WEB_SEARCH_* 环境变量。
+
+    读取优先级：环境变量 > config.toml 的 [web_search] > web-search.json > 默认值。
+    config.toml 存在 [web_search] 时整体接管（不混入 web-search.json，防跨 provider 串 key）。
+    """
     raw = file_cfg.get("web_search")
     if raw is not None and not isinstance(raw, dict):
         raise ConfigError("配置文件中的 web_search 必须是表（用 [web_search] 配置）")
-    table: Mapping[str, object] = raw if isinstance(raw, dict) else {}
+    if raw is not None:
+        table: Mapping[str, object] = raw
+        has_file_or_store = True
+    elif store_cfg:
+        table = store_cfg
+        has_file_or_store = True
+    else:
+        table = {}
+        has_file_or_store = False
     provider_key_envs = tuple(name for names in _WEB_SEARCH_KEY_ENVS.values() for name in names)
     env_configured = any(
         env.get(name, "").strip()
         for names in (
             WEB_SEARCH_PROVIDER_ENV,
             WEB_SEARCH_API_KEY_ENV,
+            WEB_SEARCH_SOURCE_ENV,
             WEB_SEARCH_BASE_URL_ENV,
+            WEB_SEARCH_FETCH_BASE_URL_ENV,
+            WEB_SEARCH_MODEL_ENV,
+            WEB_SEARCH_MAX_TOKENS_ENV,
+            WEB_SEARCH_MAX_USES_ENV,
             WEB_SEARCH_MAX_RESULTS_ENV,
+            WEB_SEARCH_MAX_QUERIES_ENV,
+            WEB_SEARCH_RPS_ENV,
+            WEB_SEARCH_SEND_ORIGINAL_QUESTION_ENV,
+            WEB_SEARCH_FETCH_ENV,
+            WEB_SEARCH_FETCH_MAX_CHARS_ENV,
+            WEB_SEARCH_DIGEST_ENV,
+            WEB_SEARCH_DIGEST_THRESHOLD_ENV,
+            WEB_SEARCH_MAX_INFLIGHT_ASYNC_ENV,
+            WEB_SEARCH_ENABLED_ENV,
             WEB_SEARCH_TIMEOUT_ENV,
             provider_key_envs,
         )
         for name in names
     )
-    if raw is None and not env_configured:
-        return None
+    if not has_file_or_store and not env_configured:
+        fallback_key = _find_deepseek_fallback_key(
+            default_api_key, default_base_url, providers, env
+        )
+        if not fallback_key:
+            return None
+        return WebSearchConfig(
+            provider=DEFAULT_WEB_SEARCH_PROVIDER,
+            api_key=SecretStr(fallback_key),
+            base_url=_WEB_SEARCH_DEFAULT_BASES[DEFAULT_WEB_SEARCH_PROVIDER],
+            max_results=DEFAULT_WEB_SEARCH_MAX_RESULTS,
+            timeout_seconds=DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
+        )
     unknown = sorted(set(table) - _WEB_SEARCH_ALLOWED_KEYS)
     if unknown:
         raise ConfigError(f"web_search 有未知配置项：{'、'.join(unknown)}")
+    enabled = _web_search_bool(env, table, WEB_SEARCH_ENABLED_ENV, "enabled")
+    if enabled is False:
+        return None
     configured_provider = _web_search_value(env, table, WEB_SEARCH_PROVIDER_ENV, "provider")
     provider = (configured_provider or _infer_web_search_provider(env)).lower()
     if provider not in WEB_SEARCH_PROVIDERS:
         choices = "、".join(WEB_SEARCH_PROVIDERS)
         raise ConfigError(f"web_search.provider 只能是 {choices}：{provider!r}")
+
+    source = _web_search_value(env, table, WEB_SEARCH_SOURCE_ENV, "source")
+    source_api_key: str | None = None
+    source_base_url = ""
+    if source is not None:
+        source_api_key, source_base_url = _resolve_web_search_source(
+            source, default_api_key, default_base_url, providers, env
+        )
+
+    explicit_base_url = _web_search_value(env, table, WEB_SEARCH_BASE_URL_ENV, "base_url")
+    if explicit_base_url:
+        base_url = explicit_base_url
+    elif provider == "deepseek-official" and env.get(DEEPSEEK_SEARCH_BASE_URL_ENV[0], "").strip():
+        base_url = env[DEEPSEEK_SEARCH_BASE_URL_ENV[0]].strip()
+    elif source is not None and source_base_url:
+        base_url = _origin_url(source_base_url) or _WEB_SEARCH_DEFAULT_BASES[provider]
+    else:
+        base_url = _WEB_SEARCH_DEFAULT_BASES[provider]
+
+    # 凭据解析顺序：
+    # 1. XSGENT_WEB_SEARCH_API_KEY
+    # 2. provider 专属 env
+    # 3. [web_search] api_key
+    # 4. [web_search] source 指定模型来源的密钥
+    # 5. 未指定 source 且为 deepseek/deepseek-official、且目标端点严格为 api.deepseek.com 时自动回退
     key_envs = (*WEB_SEARCH_API_KEY_ENV, *_WEB_SEARCH_KEY_ENVS[provider])
     api_key = _web_search_value(env, table, key_envs, "api_key")
-    base_url = (
-        _web_search_value(env, table, WEB_SEARCH_BASE_URL_ENV, "base_url")
-        or _WEB_SEARCH_DEFAULT_BASES[provider]
-    )
+    if not api_key and source_api_key:
+        api_key = source_api_key
+    if (
+        not api_key
+        and source is None
+        and provider in _DEEPSEEK_WEB_PROVIDERS
+        and _is_deepseek_official_host(base_url)
+    ):
+        api_key = _find_deepseek_fallback_key(default_api_key, default_base_url, providers, env)
     if base_url and not base_url.startswith(("http://", "https://")):
         raise ConfigError(f"web_search.base_url 必须以 http:// 或 https:// 开头：{base_url}")
+    fetch_base_url = (
+        _web_search_value(env, table, WEB_SEARCH_FETCH_BASE_URL_ENV, "fetch_base_url") or ""
+    )
+    if fetch_base_url and not fetch_base_url.startswith(("http://", "https://")):
+        raise ConfigError(
+            f"web_search.fetch_base_url 必须以 http:// 或 https:// 开头：{fetch_base_url}"
+        )
+    if not fetch_base_url and provider == "deepseek-official" and base_url:
+        origin = _origin_url(base_url)
+        if origin:
+            fetch_base_url = f"{origin}/v1/tools"
     if provider != "searxng" and not api_key:
         raise ConfigError(
             f"web_search 使用 {provider} 需要 api_key（配置文件 [web_search] 或 "
@@ -1568,10 +1934,107 @@ def _parse_web_search(
         )
     if provider == "searxng" and not base_url:
         raise ConfigError("web_search 使用 searxng 需要 base_url（例如 http://127.0.0.1:8080）")
+    model_raw = _web_search_value(env, table, WEB_SEARCH_MODEL_ENV, "model")
+    if model_raw is not None:
+        try:
+            ws_model: str | None = normalize_model_name(model_raw, "web_search.model")
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+    else:
+        ws_model = None
+    max_tokens = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_MAX_TOKENS_ENV,
+            "max_tokens",
+            min_value=1,
+            max_value=32768,
+        )
+        or DEFAULT_WEB_SEARCH_MAX_TOKENS
+    )
+    max_uses = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_MAX_USES_ENV,
+            "max_uses",
+            min_value=1,
+            max_value=20,
+        )
+        or DEFAULT_WEB_SEARCH_MAX_USES
+    )
     max_results = (
-        _web_search_int(env, table, WEB_SEARCH_MAX_RESULTS_ENV, "max_results")
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_MAX_RESULTS_ENV,
+            "max_results",
+            min_value=1,
+            max_value=50,
+        )
         or DEFAULT_WEB_SEARCH_MAX_RESULTS
     )
+    search_max_queries = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_MAX_QUERIES_ENV,
+            "search_max_queries",
+            min_value=1,
+            max_value=10,
+        )
+        or DEFAULT_WEB_SEARCH_MAX_QUERIES
+    )
+    requests_per_second = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_RPS_ENV,
+            "requests_per_second",
+            min_value=1,
+            max_value=50,
+        )
+        or DEFAULT_WEB_SEARCH_RPS
+    )
+    fetch_max_chars = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_FETCH_MAX_CHARS_ENV,
+            "fetch_max_chars",
+            min_value=1000,
+            max_value=1_000_000,
+        )
+        or DEFAULT_WEB_SEARCH_FETCH_MAX_CHARS
+    )
+    digest_threshold_chars = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_DIGEST_THRESHOLD_ENV,
+            "digest_threshold_chars",
+            min_value=500,
+            max_value=50_000,
+        )
+        or DEFAULT_WEB_SEARCH_DIGEST_THRESHOLD_CHARS
+    )
+    max_inflight_async = (
+        _web_search_int(
+            env,
+            table,
+            WEB_SEARCH_MAX_INFLIGHT_ASYNC_ENV,
+            "max_inflight_async",
+            min_value=1,
+            max_value=10,
+        )
+        or DEFAULT_WEB_SEARCH_MAX_INFLIGHT_ASYNC
+    )
+    send_original_question = _web_search_bool(
+        env, table, WEB_SEARCH_SEND_ORIGINAL_QUESTION_ENV, "send_original_question"
+    )
+    fetch = _web_search_bool(env, table, WEB_SEARCH_FETCH_ENV, "fetch")
+    digest = _web_search_bool(env, table, WEB_SEARCH_DIGEST_ENV, "digest")
     timeout_seconds = (
         _web_search_float(env, table, WEB_SEARCH_TIMEOUT_ENV, "timeout_seconds")
         or DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS
@@ -1579,9 +2042,23 @@ def _parse_web_search(
     return WebSearchConfig(
         provider=provider,
         api_key=SecretStr(api_key) if api_key else None,
+        source=source,
         base_url=base_url.rstrip("/"),
+        fetch_base_url=fetch_base_url.rstrip("/"),
+        model=ws_model,
+        max_tokens=max_tokens,
+        max_uses=max_uses,
         max_results=max_results,
+        search_max_queries=search_max_queries,
         timeout_seconds=timeout_seconds,
+        requests_per_second=requests_per_second,
+        send_original_question=bool(send_original_question),
+        fetch=True if fetch is None else fetch,
+        fetch_max_chars=fetch_max_chars,
+        digest=True if digest is None else digest,
+        digest_threshold_chars=digest_threshold_chars,
+        max_inflight_async=max_inflight_async,
+        enabled=enabled,
     )
 
 
@@ -1879,7 +2356,14 @@ def load_settings(
         DEFAULT_STRUCTURED_MAX_ATTEMPTS,
     )
     pricing = _parse_pricing(file_cfg)
-    web_search = _parse_web_search(env, file_cfg)
+    web_search = _parse_web_search(
+        env,
+        file_cfg,
+        store_cfg=load_web_search_store(),
+        providers=providers,
+        default_api_key=api_key,
+        default_base_url=base_url or DEFAULT_BASE_URL,
+    )
     name_cfg = {**file_cfg, **load_identity()}
     agent_name_raw = _pick(env, AGENT_NAME_ENV, name_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, name_cfg, "user_name", DEFAULT_USER_NAME)

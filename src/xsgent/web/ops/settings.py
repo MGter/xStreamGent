@@ -11,7 +11,7 @@ from pydantic import SecretStr
 from xsgent import model_catalog, persona
 from xsgent.app import providers as provider_service
 from xsgent.app.settings import SettingsSaveRequest as AppSettingsSaveRequest
-from xsgent.app.settings import save_all_settings
+from xsgent.app.settings import save_all_settings, web_search_settings_payload
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap
 from xsgent.config import (
     normalize_display_name,
@@ -185,7 +185,9 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
             "instructions_clean": (
                 current.aux_models.instructions_clean or current.instructions_clean_model or ""
             ),
+            "web_digest": current.aux_models.web_digest or "",
         },
+        "webSearch": web_search_settings_payload(current),
         "additionalDirs": "\n".join(str(p) for p in current.additional_dirs),
         "reasoningOffValue": current.reasoning_off_value or "",
         # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
@@ -324,6 +326,8 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         request_kwargs["max_active_subagents"] = args["maxActiveSubagents"]
     if "subagentInheritMcp" in args:
         request_kwargs["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
+    if "webSearch" in args and args["webSearch"] is not None:
+        request_kwargs["web_search"] = args["webSearch"]
     if not isinstance(request_kwargs["keys"], dict):
         raise HubError("快捷键设置不合法")
     try:

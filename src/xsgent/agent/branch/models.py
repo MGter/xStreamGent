@@ -156,6 +156,7 @@ InboxKind = Literal[
     "branch_stale",
     "branch_review",
     "branch_escalation",
+    "web_result",
 ]
 Urgency = Literal["soft", "hard"]
 
@@ -172,6 +173,7 @@ class InboxEnvelope:
     signal_id: str | None = None
     hop: int = 0  # 源头=0，经路由转交=1；禁止 >=2
     wake: bool = False
+    request_id: str | None = None  # 跨回合隔离（如异步 web_result 校验当前回合）
     created_at: str = field(default_factory=now_iso)
 
     def to_dict(self) -> dict[str, Any]:
@@ -188,6 +190,7 @@ class InboxEnvelope:
             signal_id=str(data["signal_id"]) if data.get("signal_id") is not None else None,
             hop=int(data.get("hop") or 0),
             wake=bool(data.get("wake", False)),
+            request_id=str(data["request_id"]) if data.get("request_id") is not None else None,
             created_at=str(data.get("created_at") or now_iso()),
         )
 
@@ -212,6 +215,8 @@ class InboxEnvelope:
             return f"[假设可能已证伪{sig_tag} · 来自 @{self.sender}]\n{self.text}"
         if self.kind == "branch_review":
             return f"[验收退回意见 · 来自 @{self.sender}]\n{self.text}"
+        if self.kind == "web_result":
+            return f"[异步网页结果]\n{self.text}"
         # branch_escalation
         sig_tag = f" #{self.signal_id}" if self.signal_id else ""
         urg = " · 紧急" if self.urgency == "hard" else ""

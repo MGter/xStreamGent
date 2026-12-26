@@ -3710,6 +3710,24 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .model-input-row > input { flex: 1; min-width: 0; }
 .model-input-row > .model-pick-btn { flex: none; width: 32px; min-height: 32px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
 .model-input-row > .model-pick-btn:hover { background: var(--boost); }
+.web-search-section {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px; margin-top: 6px;
+  border: 1px solid var(--line-soft); border-radius: var(--radius-card);
+  background: linear-gradient(125deg, #ffffff05, transparent 55%), var(--surface);
+}
+.web-search-section > p { margin: 0; font-size: 13px; }
+.web-search-section > label:not(.check) > span { display: block; font-size: 13px; margin-bottom: 4px; color: var(--dim); }
+.web-search-section > label > input:not([type=checkbox]) { width: 100%; min-width: 0; }
+.web-search-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.web-search-head b { font-size: 14px; }
+.web-search-head > span { font-size: 12px; }
+.web-search-model-row, .key-input-row { display: flex; align-items: stretch; gap: 6px; width: 100%; min-width: 0; }
+.web-search-model-row > .model-input-row, .key-input-row > input { flex: 1; min-width: 0; }
+.web-search-model-row > button, .key-input-row > button { flex: none; white-space: nowrap; }
+.web-search-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.web-search-grid > label { min-width: 0; }
+.web-search-grid > label > span { display: block; font-size: 13px; margin-bottom: 4px; color: var(--dim); }
+.web-search-grid > label > input { width: 100%; min-width: 0; }
 .provider-result-wrap:empty { display: none; }
 .provider-result { font-size: 13px; padding: 8px 10px; border-radius: 8px; background: var(--inset); display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 .provider-result.ok { border-left: 2px solid var(--green); }

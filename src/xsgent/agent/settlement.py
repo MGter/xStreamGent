@@ -36,6 +36,7 @@ _READ_ONLY_BUILTIN_TOOLS = frozenset(
         "sleep",
         "skill",
         "web_search",
+        "web_fetch",
         "mcp_search_tools",
         "agent_list",
         "agent_status",

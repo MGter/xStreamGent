@@ -561,7 +561,14 @@ def load_tui_settings(base: Settings) -> Settings:
             )
         if isinstance(aux_raw, dict):
             aux_updates: dict[str, str | None] = {}
-            for task_key in ("title", "suggest", "compaction", "judge", "instructions_clean"):
+            for task_key in (
+                "title",
+                "suggest",
+                "compaction",
+                "judge",
+                "instructions_clean",
+                "web_digest",
+            ):
                 if task_key in aux_raw:
                     raw_val = aux_raw[task_key]
                     if raw_val is None or raw_val == "":

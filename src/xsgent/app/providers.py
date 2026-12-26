@@ -31,6 +31,7 @@ from xsgent.config import (
     merge_providers,
     qualify_model,
     save_providers,
+    secret_preview,
 )
 from xsgent.llm import LLM, LLMError, ReasoningDelta, TextDelta
 from xsgent.model_catalog import ModelListError
@@ -63,12 +64,7 @@ def api_kinds() -> list[dict[str, str]]:
 
 def key_preview(provider: ProviderConfig) -> str:
     """密钥的打码预览：前 5 后 4，中间至少藏 8 个字符，否则整串都是点。"""
-    if provider.api_key is None:
-        return ""
-    key = provider.api_key.get_secret_value()
-    if len(key) < 17:
-        return "•" * min(len(key), 8)
-    return f"{key[:5]}…{key[-4:]}"
+    return secret_preview(provider.api_key)
 
 
 def provider_row(provider: ProviderConfig) -> dict[str, Any]:

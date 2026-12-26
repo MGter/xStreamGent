@@ -1,8 +1,10 @@
 # 0025 联网搜索工具 web_search（可配置外部搜索 API）
 
 日期：2026-12-22
-状态：已实现
+状态：已实现（已被 [0034](0034-deepseek-official-web.md) 扩展）
 需求：R-0037
+
+> **扩展说明**：本决策后续已由 [0034 DeepSeek 官方网页搜索与抓取接入](0034-deepseek-official-web.md) 扩展，新增 `deepseek-official` 原生通道、多查询并发、`web_fetch`、`web_digest` Micro-Fork、Web 设置 `web-search.json` 与 `wait=false` 异步回注。
 
 ## 背景
 

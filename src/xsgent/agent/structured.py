@@ -131,12 +131,13 @@ def schema_response_format(schema: Mapping[str, Any], name: str = "response") ->
 
 @dataclass(frozen=True)
 class StructuredResult:
-    """一次成功的结构化输出：解析后的值、尝试次数与累计用量。"""
+    """一次成功的结构化输出：解析后的值、尝试次数、累计用量与用途标签。"""
 
     value: Any
     attempts: int
     text: str
     usage: TokenUsage = field(default_factory=TokenUsage)
+    purpose: str | None = None
 
 
 class StructuredOutputError(RuntimeError):
@@ -180,6 +181,7 @@ async def generate_structured(
     schema: Mapping[str, Any],
     *,
     max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,
+    purpose: str | None = None,
 ) -> StructuredResult:
     """请求模型输出符合 schema 的 JSON；不合法时把错误反馈给模型重试。
 
@@ -205,7 +207,13 @@ async def generate_structured(
         text = final_text if final_text is not None else "".join(parts)
         value, errors = parse_structured_text(text, schema)
         if not errors:
-            return StructuredResult(value=value, attempts=attempt, text=text, usage=total_usage)
+            return StructuredResult(
+                value=value,
+                attempts=attempt,
+                text=text,
+                usage=total_usage,
+                purpose=purpose,
+            )
         last_errors = errors
         if attempt < max_attempts:
             working.append({"role": "assistant", "content": text})

@@ -891,6 +891,8 @@ class Agent:
         features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
         instruction_cleaning: InstructionCleaning | None = None,  # 过长项目指令清洗（None 关闭）
         cleaning_llm: LLM | None = None,  # 清洗用的模型客户端（默认同主循环）
+        web_digest_llm: LLM | None = None,  # web_digest 裁剪用模型客户端（默认同主循环）
+        web_digest_model: str | None = None,  # web_digest 裁剪用模型名（用于记账）
         supports_vision: bool | None = None,  # 模型是否支持识图（False 时降级图片块，None 透传）
         on_text: OnText = _ignore_text,  # 流式文本回调
         on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
@@ -923,6 +925,8 @@ class Agent:
         self._judge_llm = judge_llm if judge_llm is not None else llm
         self._instruction_cleaning = instruction_cleaning
         self._cleaning_llm = cleaning_llm if cleaning_llm is not None else llm
+        self._web_digest_llm = web_digest_llm if web_digest_llm is not None else llm
+        self._web_digest_model = web_digest_model
         self._supports_vision = supports_vision
         if goal_max_rounds <= 0:
             raise ValueError("goal_max_rounds 必须大于 0")
@@ -1006,6 +1010,9 @@ class Agent:
         self._take_interjections = take_interjections
         self._buffered_interjections: list[str | InboxEnvelope] = []
         self._hard_steer_event = hard_steer_event
+        self._web_async: Any | None = None
+        self._web_env_seq = 0
+        self._active_request_id = ""
         self._on_envelope_injected = on_envelope_injected
         self._on_step_action = on_step_action
         self._checkpoints = checkpoints
@@ -1172,8 +1179,51 @@ class Agent:
             return self._context_budget_for(model)
         return self._max_context_tokens
 
+    def _next_web_envelope_id(self) -> str:
+        if self._branch_engine is not None:
+            return self._branch_engine.next_envelope_id()
+        self._web_env_seq += 1
+        return f"webenv-{self._web_env_seq}"
+
+    def _deliver_web_result(self, env: InboxEnvelope) -> None:
+        """异步网页结果归属路由：Trunk 回 Trunk，子分支仅回自身信箱（严禁污染 Trunk）。"""
+        if self._branch_id == "trunk":
+            if self._branch_engine is not None:
+                self._branch_engine.enqueue_trunk_envelope(env)
+            else:
+                self._buffered_interjections.append(env)
+            return
+        if self._branch_engine is not None:
+            from xsgent.agent.branch.models import BranchControlError
+
+            try:
+                self._branch_engine.deliver_envelope(
+                    self._branch_id, env, caller_branch_id="trunk"
+                )
+            except BranchControlError:
+                self._on_notice(
+                    f"子分支 {self._branch_id} 已结束，丢弃异步网页结果 {env.sender}。"
+                )
+            return
+        self._buffered_interjections.append(env)
+
+    def _get_web_async(self) -> Any:
+        if self._web_async is None:
+            from xsgent.agent.web_async import WebAsyncManager
+
+            self._web_async = WebAsyncManager(
+                deliver=self._deliver_web_result,
+                next_envelope_id=self._next_web_envelope_id,
+                on_notice=self._on_notice,
+                owner_branch_id=self._branch_id,
+            )
+        return self._web_async
+
     async def aclose(self, *, preserve_branches: bool = False) -> None:
-        """关闭本 Agent 拥有的额外模型客户端、统一分支引擎与会话 IPC。"""
+        """关闭本 Agent 拥有的额外模型客户端、异步网页任务、统一分支引擎与会话 IPC。"""
+        if self._web_async is not None:
+            with contextlib.suppress(Exception):
+                await self._web_async.aclose()
         if self._ipc_server is not None:
             server, self._ipc_server = self._ipc_server, None
             with contextlib.suppress(Exception):
@@ -1796,9 +1846,11 @@ class Agent:
         prev_turn_id = session.active_turn_id
         prev_did_edit = self._turn_did_edit
         prev_turn_ctx_sig = self._turn_context_sig
+        prev_request_id = self._active_request_id
         self._active_turn = acc
         self._turn_did_edit = False
         self._turn_context_sig = None
+        self._active_request_id = request_id or acc.turn_id
         session.active_turn_id = acc.turn_id
         self._last_turn_summary = None
         session.record_telemetry(
@@ -1942,6 +1994,7 @@ class Agent:
             self._active_turn = prev_acc
             self._turn_did_edit = prev_did_edit
             self._turn_context_sig = prev_turn_ctx_sig
+            self._active_request_id = prev_request_id
             session.active_turn_id = prev_turn_id
             if prev_acc is None:
                 self._pending_discovery.clear()
@@ -2049,11 +2102,18 @@ class Agent:
             if decision.text:
                 prompt = f"{question}\n\n[hook 补充上下文]\n{decision.text}"
         stop_rounds = 0
+        is_user_turn = True
         pending_attachments: Sequence[Attachment] = attachments
         while True:
             text, tool_call_count = await self._run_round(
-                session, prompt, attachments=pending_attachments, request_id=request_id
+                session,
+                prompt,
+                attachments=pending_attachments,
+                request_id=request_id,
+                is_user_turn=is_user_turn,
+                user_prompt=question if is_user_turn else None,
             )
+            is_user_turn = False
             pending_attachments = ()
             if hooks is not None and stop_rounds < MAX_STOP_HOOK_ROUNDS:
                 decision = await hooks.stop(session.id, text)
@@ -2429,6 +2489,8 @@ class Agent:
         *,
         attachments: Sequence[Attachment] = (),
         request_id: str = "",
+        is_user_turn: bool = True,
+        user_prompt: str | None = None,
     ) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
@@ -2483,6 +2545,13 @@ class Agent:
         self._asks_in_turn = 0  # 每回合重置提问次数上限
         if self._ask is not None:
             self._ask.begin_turn()
+        prev_round_request_id = self._active_request_id
+        effective_request_id = (
+            request_id
+            or prev_round_request_id
+            or f"turn-{id(session)}-{self._turn_seq}-{time.monotonic_ns()}"
+        )
+        self._active_request_id = effective_request_id
         try:
             # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
             session.append_message(
@@ -2806,6 +2875,12 @@ class Agent:
                             )
                     else:
                         truncation_retries = 0
+                    # 回合收尾守卫：若仍有在飞异步网页任务，等待其结算并继续下一拍注入结果
+                    if self._web_async is not None and self._web_async.has_inflight():
+                        self._on_notice("尚有后台网页任务未完成，等待结果回注后继续收尾。")
+                        self._emit_status(StatusPhase.THINKING, "等待后台网页结果")
+                        await self._web_async.wait_all()
+                        continue
                     if self._output_schema is None:
                         return turn.content, tool_call_count  # 结束本轮，把最终文本交给调用方
                     structured_attempts += 1
@@ -2869,7 +2944,48 @@ class Agent:
                         resolved_calls.append(resolved)
                     calls = resolved_calls
                 tool_call_count += len(calls)
-                results = await self._run_tool_batch(calls, session, repeats)
+                from xsgent.agent.tools import bind_user_prompt, bind_web_async, bind_web_digest
+                from xsgent.agent.web_async import WebAsyncContext
+                from xsgent.agent.web_digest import WebDigestRuntime
+
+                bound_prompt = (
+                    (user_prompt if user_prompt is not None else question)
+                    if session.depth == 0 and is_user_turn
+                    else None
+                )
+
+                def _on_web_digest_usage(
+                    usage: TokenUsage, model_name: str | None, latency_ms: int
+                ) -> None:
+                    session.record_usage(
+                        usage,
+                        duration_ms=latency_ms,
+                        model=(
+                            model_name
+                            or self._web_digest_model
+                            or self._model
+                            or session.model
+                        ),
+                        purpose="web_digest",
+                    )
+                    self._on_usage(usage, session.usage)
+
+                digest_runtime = WebDigestRuntime(
+                    llm=self._web_digest_llm,
+                    model=self._web_digest_model or self._model or session.model,
+                    on_usage=_on_web_digest_usage,
+                )
+                async_ctx = WebAsyncContext(
+                    manager=self._get_web_async(),
+                    request_id=effective_request_id,
+                    owner_branch_id=self._branch_id,
+                )
+                with (
+                    bind_user_prompt(bound_prompt),
+                    bind_web_digest(digest_runtime),
+                    bind_web_async(async_ctx),
+                ):
+                    results = await self._run_tool_batch(calls, session, repeats)
                 if any(call.name == BRANCH_SPAWN_TOOL for call in calls):
                     delegated_in_turn = True
                 nudge = ""
@@ -2957,6 +3073,10 @@ class Agent:
                 error_code="MAX_TURNS",
             )
         finally:
+            if self._web_async is not None:
+                with contextlib.suppress(Exception):
+                    await self._web_async.aclose()
+            self._active_request_id = prev_round_request_id
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
             if self._ask is not None:
                 self._ask.end_turn()
@@ -3180,11 +3300,19 @@ class Agent:
             if trunk_envs:
                 self._buffered_interjections.extend(trunk_envs)
 
+    def _is_stale_web_result(self, env: InboxEnvelope) -> bool:
+        return (
+            env.kind == "web_result"
+            and env.request_id is not None
+            and bool(self._active_request_id)
+            and env.request_id != self._active_request_id
+        )
+
     def _has_pending_user_interjection(self) -> bool:
         self._drain_new_interjections()
         for item in self._buffered_interjections:
             if isinstance(item, InboxEnvelope):
-                if item.kind != "system_permission":
+                if item.kind != "system_permission" and not self._is_stale_web_result(item):
                     return True
             elif not self._is_system_permission_interjection(item):
                 return True
@@ -3208,11 +3336,29 @@ class Agent:
         for item in pending:
             if isinstance(item, InboxEnvelope):
                 env = item
+                if self._is_stale_web_result(env):
+                    self._on_notice(
+                        f"已丢弃过期回合的异步网页结果：{env.sender}（request_id 不匹配）"
+                    )
+                    session.record_telemetry(
+                        "turn/web_result_dropped",
+                        {
+                            "step": self._current_step,
+                            "job_id": env.sender,
+                            "envelope_request_id": env.request_id,
+                            "active_request_id": self._active_request_id,
+                        },
+                    )
+                    continue
                 is_sys_perm = env.kind == "system_permission"
                 session.append_message({"role": "user", "content": env.format_for_prompt()})
                 if is_sys_perm and session.permission_prompt_snapshot is not None:
                     session.record_permission_notified(session.permission)
-                if not is_sys_perm and self._active_turn is not None:
+                if (
+                    not is_sys_perm
+                    and env.kind != "web_result"
+                    and self._active_turn is not None
+                ):
                     self._active_turn.interjections += 1
                 session.record_telemetry(
                     "turn/interjection",

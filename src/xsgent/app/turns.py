@@ -509,10 +509,10 @@ async def run_agent_turn_unlocked(
     snapshot_for_turn = extensions.snapshot if extensions is not None else None
     catalog_for_turn: tuple[dict[str, object], ...] = ()
     turn_state_ready = False
-    if settings.web_search is not None and registry.get("web_search") is None:
-        from xsgent.agent.web_search import register_web_search_tool
+    if settings.web_search is not None:
+        from xsgent.agent.web_search import register_web_tools
 
-        register_web_search_tool(registry, settings.web_search)
+        register_web_tools(registry, settings.web_search)
     if extensions is not None:
         if hasattr(extensions, "prepare_turn_state"):
             turn_state = await extensions.prepare_turn_state(
@@ -601,6 +601,13 @@ async def run_agent_turn_unlocked(
     cleaning_llm: Any = None
     if cleaning is not None and cleaning.model != model:
         cleaning_llm = make_llm(turn_settings.model_copy(update={"model": cleaning.model}))
+    # web_digest 隔离裁剪：统一走 [aux_models].web_digest，未配置时跟随本回合有效模型
+    digest_llm: Any = None
+    digest_model: str | None = None
+    if settings.web_search is not None and settings.web_search.digest:
+        digest_model = resolve_aux_model(settings, "web_digest", fallback=model)
+        if digest_model != model:
+            digest_llm = make_llm(turn_settings.model_copy(update={"model": digest_model}))
     printer.set_context(
         model=model_with_effort(model, effort), permission=session.permission.describe()
     )
@@ -633,6 +640,8 @@ async def run_agent_turn_unlocked(
         judge_llm=judge_llm,  # /goal 评估器客户端（None 时用 llm）
         instruction_cleaning=cleaning,  # 过长 AGENTS.md 先清洗再注入（None 关闭）
         cleaning_llm=cleaning_llm,  # 清洗用客户端（None 时用 llm）
+        web_digest_llm=digest_llm,  # web_digest 裁剪用客户端（None 时用 llm）
+        web_digest_model=digest_model,  # web_digest 裁剪用模型名（用于记账）
         supports_vision=model_catalog.model_supports_vision(settings, model),
         registry=effective_registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问

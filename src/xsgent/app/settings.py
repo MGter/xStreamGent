@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -17,6 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr
 
@@ -26,22 +28,97 @@ from xsgent.app.preferences import edited_settings, save_settings
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap, save_keymap, validate_keymap
 from xsgent.config import (
     API_KINDS,
+    DEFAULT_PROVIDER_ID,
+    DEFAULT_WEB_SEARCH_DIGEST_THRESHOLD_CHARS,
+    DEFAULT_WEB_SEARCH_FETCH_MAX_CHARS,
+    DEFAULT_WEB_SEARCH_MAX_INFLIGHT_ASYNC,
+    DEFAULT_WEB_SEARCH_MAX_QUERIES,
+    DEFAULT_WEB_SEARCH_MAX_RESULTS,
+    DEFAULT_WEB_SEARCH_MODEL,
+    DEFAULT_WEB_SEARCH_PROVIDER,
+    DEFAULT_WEB_SEARCH_RPS,
+    DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS,
     MCP_SERVER_NAME_PATTERN,
     SUGGEST_COUNT_MAX,
     SUGGEST_COUNT_MIN,
+    WEB_SEARCH_API_KEY_ENV,
+    WEB_SEARCH_BASE_URL_ENV,
+    WEB_SEARCH_DIGEST_ENV,
+    WEB_SEARCH_DIGEST_THRESHOLD_ENV,
+    WEB_SEARCH_ENABLED_ENV,
+    WEB_SEARCH_FETCH_BASE_URL_ENV,
+    WEB_SEARCH_FETCH_ENV,
+    WEB_SEARCH_FETCH_MAX_CHARS_ENV,
+    WEB_SEARCH_MAX_INFLIGHT_ASYNC_ENV,
+    WEB_SEARCH_MAX_QUERIES_ENV,
+    WEB_SEARCH_MAX_RESULTS_ENV,
+    WEB_SEARCH_MAX_TOKENS_ENV,
+    WEB_SEARCH_MAX_USES_ENV,
+    WEB_SEARCH_MODEL_ENV,
+    WEB_SEARCH_PROVIDER_ENV,
+    WEB_SEARCH_PROVIDERS,
+    WEB_SEARCH_RPS_ENV,
+    WEB_SEARCH_SEND_ORIGINAL_QUESTION_ENV,
+    WEB_SEARCH_SOURCE_ENV,
+    WEB_SEARCH_TIMEOUT_ENV,
     AuxModelsConfig,
+    ConfigError,
     ProviderConfig,
     Settings,
+    WebSearchConfig,
     config_path,
+    has_web_search_config_toml,
+    load_web_search_store,
+    merge_providers,
     normalize_display_name,
     normalize_model_name,
     normalize_reasoning_effort,
+    read_web_search_toml,
+    resolve_web_search_config,
+    save_web_search_store,
+    secret_preview,
 )
 from xsgent.extensions import features as feat
 from xsgent.extensions.snapshot import normalize_workspace
 
-_AUX_MODEL_KEYS = ("title", "suggest", "compaction", "judge", "instructions_clean")
+_AUX_MODEL_KEYS = (
+    "title",
+    "suggest",
+    "compaction",
+    "judge",
+    "instructions_clean",
+    "web_digest",
+)
 _SENTINEL: Any = object()
+_WEB_SEARCH_ENV_TUPLES = (
+    WEB_SEARCH_PROVIDER_ENV,
+    WEB_SEARCH_API_KEY_ENV,
+    WEB_SEARCH_SOURCE_ENV,
+    WEB_SEARCH_BASE_URL_ENV,
+    WEB_SEARCH_FETCH_BASE_URL_ENV,
+    WEB_SEARCH_MODEL_ENV,
+    WEB_SEARCH_MAX_TOKENS_ENV,
+    WEB_SEARCH_MAX_USES_ENV,
+    WEB_SEARCH_MAX_RESULTS_ENV,
+    WEB_SEARCH_MAX_QUERIES_ENV,
+    WEB_SEARCH_RPS_ENV,
+    WEB_SEARCH_SEND_ORIGINAL_QUESTION_ENV,
+    WEB_SEARCH_FETCH_ENV,
+    WEB_SEARCH_FETCH_MAX_CHARS_ENV,
+    WEB_SEARCH_DIGEST_ENV,
+    WEB_SEARCH_DIGEST_THRESHOLD_ENV,
+    WEB_SEARCH_MAX_INFLIGHT_ASYNC_ENV,
+    WEB_SEARCH_ENABLED_ENV,
+    WEB_SEARCH_TIMEOUT_ENV,
+)
+_WEB_SEARCH_PROVIDER_KEY_ENVS: dict[str, tuple[str, ...]] = {
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "deepseek-official": ("DEEPSEEK_API_KEY",),
+    "tavily": ("TAVILY_API_KEY",),
+    "brave": ("BRAVE_SEARCH_API_KEY",),
+    "serper": ("SERPER_API_KEY",),
+    "searxng": (),
+}
 
 
 @dataclass(frozen=True)
@@ -80,6 +157,9 @@ class SettingsSaveRequest:
     user_profile: str | None = None
     api_key: str = field(default="", repr=False)
     api_key_name: str = ""
+    web_search: Any = _SENTINEL
+    env: Mapping[str, str] | None = None
+    config_file_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +270,507 @@ def _validate_disabled_skills(raw: Iterable[str]) -> set[str]:
     if isinstance(raw, (str, bytes)):
         raise ValueError("停用 skill 列表不合法")
     return {str(name) for name in raw}
+
+
+def _ws_pick(raw: Mapping[str, Any], camel: str, snake: str) -> Any:
+    if camel in raw:
+        return raw[camel]
+    if snake in raw:
+        return raw[snake]
+    return _SENTINEL
+
+
+def _ws_bool(value: Any, label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes"):
+            return True
+        if lowered in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{label}必须是布尔值")
+
+
+def _ws_float_range(value: Any, *, label: str, low: float, high: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label}必须是数字")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须是数字") from exc
+    if not math.isfinite(parsed) or not low < parsed <= high:
+        raise ValueError(f"{label}必须大于 {low:g} 且不超过 {high:g}")
+    return parsed
+
+
+def _ws_url(value: Any, label: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{label}必须是字符串")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.port == 0
+        or parsed.username is not None
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+    ):
+        raise ValueError(f"{label}必须是有效的 http:// 或 https:// 地址")
+    return cleaned.rstrip("/")
+
+
+def _ws_env_has_config(env: Mapping[str, str]) -> bool:
+    if any(env.get(name, "").strip() for names in _WEB_SEARCH_ENV_TUPLES for name in names):
+        return True
+    return any(
+        env.get(name, "").strip()
+        for names in _WEB_SEARCH_PROVIDER_KEY_ENVS.values()
+        for name in names
+    )
+
+
+def _ws_key_source(
+    *,
+    env: Mapping[str, str],
+    toml_cfg: Mapping[str, object] | None,
+    store_cfg: Mapping[str, object],
+    provider: str,
+    source: str,
+    current_ws: WebSearchConfig | None,
+    providers: Sequence[ProviderConfig],
+    default_api_key: str,
+) -> str:
+    if any(env.get(name, "").strip() for name in WEB_SEARCH_API_KEY_ENV):
+        return "env"
+    if any(env.get(name, "").strip() for name in _WEB_SEARCH_PROVIDER_KEY_ENVS.get(provider, ())):
+        return "env"
+    if toml_cfg is not None:
+        raw_key = toml_cfg.get("api_key")
+        if isinstance(raw_key, str) and raw_key.strip():
+            return "config.toml"
+    else:
+        raw_key = store_cfg.get("api_key")
+        if isinstance(raw_key, str) and raw_key.strip():
+            return "web-search.json"
+    if source:
+        if source == DEFAULT_PROVIDER_ID and default_api_key:
+            return "source"
+        match = next((item for item in providers if item.id == source), None)
+        if match is not None and match.has_key:
+            return "source"
+    if current_ws is not None and current_ws.api_key and current_ws.api_key.get_secret_value():
+        return "auto-deepseek"
+    return ""
+
+
+def web_search_settings_payload(
+    settings: Settings,
+    *,
+    env: Mapping[str, str] | None = None,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    """构建供设置界面展示的脱敏网页搜索配置（绝不回传明文 api_key）。"""
+    eff_env = os.environ if env is None else env
+    cfg_path = config_path() if path is None else path
+    toml_cfg = read_web_search_toml(cfg_path)
+    locked = toml_cfg is not None
+    store_cfg = load_web_search_store()
+    ws = settings.web_search
+    env_configured = _ws_env_has_config(eff_env)
+
+    raw_source: Mapping[str, object] = toml_cfg if toml_cfg is not None else store_cfg
+    raw_enabled = raw_source.get("enabled") if isinstance(raw_source, Mapping) else None
+    enabled_val: bool | None
+    if isinstance(raw_enabled, bool):
+        enabled_val = raw_enabled
+    else:
+        enabled_val = None if ws is None and not locked and not store_cfg else (ws is not None)
+
+    provider = (
+        ws.provider
+        if ws is not None
+        else (
+            str(raw_source.get("provider")).strip().lower()
+            if isinstance(raw_source.get("provider"), str)
+            and str(raw_source.get("provider")).strip()
+            else DEFAULT_WEB_SEARCH_PROVIDER
+        )
+    )
+    source = (
+        (ws.source or "")
+        if ws is not None
+        else (
+            str(raw_source.get("source")).strip()
+            if isinstance(raw_source.get("source"), str)
+            else ""
+        )
+    )
+    model = (
+        (ws.model or "")
+        if ws is not None
+        else (
+            str(raw_source.get("model")).strip()
+            if isinstance(raw_source.get("model"), str)
+            else ""
+        )
+    )
+    base_url = (
+        ws.base_url
+        if ws is not None
+        else (
+            str(raw_source.get("base_url")).strip()
+            if isinstance(raw_source.get("base_url"), str)
+            else ""
+        )
+    )
+    fetch_base_url = (
+        ws.fetch_base_url
+        if ws is not None
+        else (
+            str(raw_source.get("fetch_base_url")).strip()
+            if isinstance(raw_source.get("fetch_base_url"), str)
+            else ""
+        )
+    )
+    stored_key_raw = store_cfg.get("api_key")
+    stored_key = stored_key_raw.strip() if isinstance(stored_key_raw, str) else ""
+    effective_key = ws.api_key.get_secret_value() if ws is not None and ws.api_key else ""
+    if not effective_key and not locked:
+        effective_key = stored_key
+    key_source = _ws_key_source(
+        env=eff_env,
+        toml_cfg=toml_cfg,
+        store_cfg=store_cfg,
+        provider=provider,
+        source=source,
+        current_ws=ws,
+        providers=settings.providers,
+        default_api_key=settings.api_key.get_secret_value(),
+    )
+
+    if locked:
+        config_source = "config.toml"
+    elif env_configured:
+        config_source = "env"
+    elif store_cfg:
+        config_source = "web-search.json"
+    elif ws is not None:
+        config_source = "auto"
+    else:
+        config_source = "default"
+
+    def _raw_int(key: str, default: int) -> int:
+        val = raw_source.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        return default
+
+    def _raw_float(key: str, default: float) -> float:
+        val = raw_source.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return default
+
+    def _raw_bool(key: str, default: bool) -> bool:
+        val = raw_source.get(key)
+        return val if isinstance(val, bool) else default
+
+    return {
+        "enabled": enabled_val,
+        "active": ws is not None,
+        "provider": provider,
+        "source": source,
+        "model": model,
+        "baseUrl": base_url,
+        "fetchBaseUrl": fetch_base_url,
+        "hasKey": bool(effective_key),
+        "keyPreview": secret_preview(effective_key),
+        "hasStoredKey": bool(stored_key),
+        "storedKeyPreview": secret_preview(stored_key),
+        "keySource": key_source,
+        "maxResults": (
+            ws.max_results
+            if ws is not None
+            else _raw_int("max_results", DEFAULT_WEB_SEARCH_MAX_RESULTS)
+        ),
+        "searchMaxQueries": (
+            ws.search_max_queries
+            if ws is not None
+            else _raw_int("search_max_queries", DEFAULT_WEB_SEARCH_MAX_QUERIES)
+        ),
+        "timeoutSeconds": (
+            ws.timeout_seconds
+            if ws is not None
+            else _raw_float("timeout_seconds", DEFAULT_WEB_SEARCH_TIMEOUT_SECONDS)
+        ),
+        "requestsPerSecond": (
+            ws.requests_per_second
+            if ws is not None
+            else _raw_int("requests_per_second", DEFAULT_WEB_SEARCH_RPS)
+        ),
+        "fetch": ws.fetch if ws is not None else _raw_bool("fetch", True),
+        "fetchMaxChars": (
+            ws.fetch_max_chars
+            if ws is not None
+            else _raw_int("fetch_max_chars", DEFAULT_WEB_SEARCH_FETCH_MAX_CHARS)
+        ),
+        "digest": ws.digest if ws is not None else _raw_bool("digest", True),
+        "digestThresholdChars": (
+            ws.digest_threshold_chars
+            if ws is not None
+            else _raw_int("digest_threshold_chars", DEFAULT_WEB_SEARCH_DIGEST_THRESHOLD_CHARS)
+        ),
+        "maxInflightAsync": (
+            ws.max_inflight_async
+            if ws is not None
+            else _raw_int("max_inflight_async", DEFAULT_WEB_SEARCH_MAX_INFLIGHT_ASYNC)
+        ),
+        "sendOriginalQuestion": (
+            ws.send_original_question
+            if ws is not None
+            else _raw_bool("send_original_question", False)
+        ),
+        "lockedByConfigToml": locked,
+        "configSource": config_source,
+        "providers": list(WEB_SEARCH_PROVIDERS),
+        "defaultModel": DEFAULT_WEB_SEARCH_MODEL,
+    }
+
+
+def _ws_editable_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """抽取请求中显式提供的可编辑字段（规范化后），用于判断被锁定时是否真的改了值。"""
+    fields: dict[str, Any] = {}
+
+    def _add_str(camel: str, snake: str, *, lower: bool = False, strip_slash: bool = False) -> None:
+        val = _ws_pick(raw, camel, snake)
+        if val is _SENTINEL:
+            return
+        text = "" if val is None else str(val).strip()
+        if lower:
+            text = text.lower()
+        if strip_slash:
+            text = text.rstrip("/")
+        fields[camel] = text
+
+    def _add_num(camel: str, snake: str) -> None:
+        val = _ws_pick(raw, camel, snake)
+        if val is _SENTINEL:
+            return
+        if val is None or val == "":
+            fields[camel] = None
+            return
+        try:
+            fields[camel] = float(val)
+        except (TypeError, ValueError):
+            fields[camel] = val
+
+    def _add_bool(camel: str, snake: str) -> None:
+        val = _ws_pick(raw, camel, snake)
+        if val is _SENTINEL:
+            return
+        fields[camel] = None if val is None else bool(val)
+
+    _add_bool("enabled", "enabled")
+    _add_str("provider", "provider", lower=True)
+    _add_str("source", "source")
+    _add_str("model", "model")
+    _add_str("baseUrl", "base_url", strip_slash=True)
+    _add_str("fetchBaseUrl", "fetch_base_url", strip_slash=True)
+    _add_num("maxResults", "max_results")
+    _add_num("searchMaxQueries", "search_max_queries")
+    _add_num("timeoutSeconds", "timeout_seconds")
+    _add_num("requestsPerSecond", "requests_per_second")
+    _add_bool("fetch", "fetch")
+    _add_num("fetchMaxChars", "fetch_max_chars")
+    _add_bool("digest", "digest")
+    _add_num("digestThresholdChars", "digest_threshold_chars")
+    _add_num("maxInflightAsync", "max_inflight_async")
+    _add_bool("sendOriginalQuestion", "send_original_question")
+    return fields
+
+
+def _validate_web_search_update(
+    raw: Any,
+    *,
+    existing_store: Mapping[str, object],
+    providers: Sequence[ProviderConfig],
+    default_api_key: str,
+    default_base_url: str,
+    env: Mapping[str, str],
+    path: Path,
+) -> tuple[dict[str, object], WebSearchConfig | None]:
+    """纯内存校验界面提交的 web_search 配置，返回 (新 store 字典, 生效的 WebSearchConfig)。"""
+    if not isinstance(raw, Mapping):
+        raise ValueError("网页搜索设置必须是对象")
+
+    store: dict[str, object] = dict(existing_store)
+
+    raw_provider = _ws_pick(raw, "provider", "provider")
+    raw_enabled = _ws_pick(raw, "enabled", "enabled")
+
+    enabled: bool | None
+    if raw_enabled is _SENTINEL:
+        existing_enabled = store.get("enabled")
+        enabled = existing_enabled if isinstance(existing_enabled, bool) else None
+    elif raw_enabled is None or (isinstance(raw_enabled, str) and raw_enabled.strip() == "auto"):
+        enabled = None
+    else:
+        enabled = _ws_bool(raw_enabled, "网页搜索 enabled ")
+
+    provider_selected = ""
+    if raw_provider is not _SENTINEL:
+        if raw_provider is None:
+            provider_selected = ""
+        elif not isinstance(raw_provider, str):
+            raise ValueError("网页搜索 provider 必须是字符串")
+        else:
+            provider_selected = raw_provider.strip().lower()
+        if provider_selected == "":
+            # 选择「不启用」等同显式关闭网页搜索
+            enabled = False
+        elif provider_selected not in WEB_SEARCH_PROVIDERS:
+            choices = "、".join(WEB_SEARCH_PROVIDERS)
+            raise ValueError(f"网页搜索提供方只能是 {choices}：{provider_selected!r}")
+        else:
+            store["provider"] = provider_selected
+    provider_effective = (
+        str(store.get("provider") or DEFAULT_WEB_SEARCH_PROVIDER).strip().lower()
+    )
+    if provider_effective not in WEB_SEARCH_PROVIDERS:
+        choices = "、".join(WEB_SEARCH_PROVIDERS)
+        raise ValueError(f"网页搜索提供方只能是 {choices}：{provider_effective!r}")
+    store["provider"] = provider_effective
+
+    if enabled is None:
+        store.pop("enabled", None)
+    else:
+        store["enabled"] = enabled
+
+    raw_source = _ws_pick(raw, "source", "source")
+    if raw_source is not _SENTINEL:
+        if raw_source is None or (isinstance(raw_source, str) and not raw_source.strip()):
+            store.pop("source", None)
+        elif not isinstance(raw_source, str):
+            raise ValueError("网页搜索 source 必须是字符串")
+        else:
+            src = raw_source.strip()
+            known_ids = {DEFAULT_PROVIDER_ID, *(item.id for item in providers)}
+            if src not in known_ids:
+                raise ValueError(f"网页搜索来源不存在：{src!r}")
+            store["source"] = src
+
+    raw_model = _ws_pick(raw, "model", "model")
+    if raw_model is not _SENTINEL:
+        if raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+            store.pop("model", None)
+        elif not isinstance(raw_model, str):
+            raise ValueError("网页搜索模型必须是字符串")
+        else:
+            store["model"] = normalize_model_name(raw_model.strip(), "web_search.model")
+
+    raw_base_url = _ws_pick(raw, "baseUrl", "base_url")
+    if raw_base_url is not _SENTINEL:
+        cleaned_url = _ws_url(raw_base_url, "网页搜索 Base URL ")
+        if cleaned_url:
+            store["base_url"] = cleaned_url
+        else:
+            store.pop("base_url", None)
+
+    raw_fetch_base_url = _ws_pick(raw, "fetchBaseUrl", "fetch_base_url")
+    if raw_fetch_base_url is not _SENTINEL:
+        cleaned_fetch_url = _ws_url(raw_fetch_base_url, "网页抓取 Base URL ")
+        if cleaned_fetch_url:
+            store["fetch_base_url"] = cleaned_fetch_url
+        else:
+            store.pop("fetch_base_url", None)
+
+    raw_api_key = _ws_pick(raw, "apiKey", "api_key")
+    raw_clear = _ws_pick(raw, "clearApiKey", "clear_api_key")
+    clear_key = False
+    if raw_clear is not _SENTINEL and raw_clear is not None:
+        clear_key = _ws_bool(raw_clear, "清空网页搜索 API key 标记")
+    new_key = ""
+    if raw_api_key is not _SENTINEL and raw_api_key is not None:
+        if not isinstance(raw_api_key, str):
+            raise ValueError("网页搜索 API key 必须是字符串")
+        new_key = raw_api_key.strip()
+    if clear_key and new_key:
+        raise ValueError("不能同时填写新 API key 和清空已保存 API key")
+    if clear_key:
+        store.pop("api_key", None)
+    elif new_key:
+        store["api_key"] = new_key
+
+    int_specs = (
+        ("maxResults", "max_results", "网页搜索 max_results", 1, 50),
+        ("searchMaxQueries", "search_max_queries", "网页搜索 search_max_queries", 1, 10),
+        ("requestsPerSecond", "requests_per_second", "网页搜索 requests_per_second", 1, 50),
+        ("fetchMaxChars", "fetch_max_chars", "网页抓取 fetch_max_chars", 1000, 1_000_000),
+        (
+            "digestThresholdChars",
+            "digest_threshold_chars",
+            "网页裁剪 digest_threshold_chars",
+            500,
+            50_000,
+        ),
+        (
+            "maxInflightAsync",
+            "max_inflight_async",
+            "异步网页任务并发上限 max_inflight_async",
+            1,
+            10,
+        ),
+    )
+    for camel, snake, label, low, high in int_specs:
+        raw_num = _ws_pick(raw, camel, snake)
+        if raw_num is _SENTINEL or raw_num is None or raw_num == "":
+            continue
+        store[snake] = _parse_int_range(
+            raw_num,
+            label=label,
+            low=low,
+            high=high,
+            type_error=f"{label} 必须是整数",
+            range_error=f"{label} 必须在 {low}-{high} 之间",
+        )
+
+    raw_timeout = _ws_pick(raw, "timeoutSeconds", "timeout_seconds")
+    if raw_timeout is not _SENTINEL and raw_timeout is not None and raw_timeout != "":
+        store["timeout_seconds"] = _ws_float_range(
+            raw_timeout,
+            label="网页搜索 timeout_seconds ",
+            low=0,
+            high=120,
+        )
+
+    bool_specs = (
+        ("fetch", "fetch", "网页抓取开关 "),
+        ("digest", "digest", "网页裁剪开关 "),
+        ("sendOriginalQuestion", "send_original_question", "发送用户原始问题开关 "),
+    )
+    for camel, snake, label in bool_specs:
+        raw_flag = _ws_pick(raw, camel, snake)
+        if raw_flag is _SENTINEL or raw_flag is None:
+            continue
+        store[snake] = _ws_bool(raw_flag, label)
+
+    try:
+        effective = resolve_web_search_config(
+            env=env,
+            path=path,
+            store_cfg=store,
+            providers=providers,
+            default_api_key=default_api_key,
+            default_base_url=default_base_url,
+        )
+    except ConfigError as exc:
+        raise ValueError(str(exc)) from exc
+    return store, effective
 
 
 def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
@@ -329,6 +910,81 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
     if request.user_profile is not None and not isinstance(request.user_profile, str):
         raise ValueError("USER.md 内容必须是文本")
 
+    eff_env = os.environ if request.env is None else request.env
+    cfg_path = config_path() if request.config_file_path is None else request.config_file_path
+    fixed_providers = tuple(p for p in current.providers if p.source == "config")
+    effective_providers = (
+        merge_providers(fixed_providers, managed) if managed is not None else current.providers
+    )
+    validated_ws_store: dict[str, object] | None = None
+    recomputed_ws: WebSearchConfig | None = current.web_search
+    ws_updated = False
+    if request.web_search is not _SENTINEL and request.web_search is not None:
+        if not isinstance(request.web_search, Mapping):
+            raise ValueError("网页搜索设置必须是对象")
+        if has_web_search_config_toml(cfg_path):
+            current_payload = web_search_settings_payload(current, env=eff_env, path=cfg_path)
+            raw_new_key = _ws_pick(request.web_search, "apiKey", "api_key")
+            raw_clear_key = _ws_pick(request.web_search, "clearApiKey", "clear_api_key")
+            wants_key_change = bool(
+                (isinstance(raw_new_key, str) and raw_new_key.strip())
+                or (raw_clear_key is not _SENTINEL and bool(raw_clear_key))
+            )
+            incoming_fields = _ws_editable_fields(request.web_search)
+            current_fields = _ws_editable_fields(current_payload)
+            changed = any(
+                incoming_fields[k] != current_fields.get(k) for k in incoming_fields
+            )
+            if wants_key_change or changed:
+                raise ValueError(
+                    "网页搜索当前由 config.toml 的 [web_search] 只读接管，界面保存无法覆盖；"
+                    "请直接编辑 config.toml"
+                )
+        else:
+            current_payload = web_search_settings_payload(current, env=eff_env, path=cfg_path)
+            raw_new_key = _ws_pick(request.web_search, "apiKey", "api_key")
+            raw_clear_key = _ws_pick(request.web_search, "clearApiKey", "clear_api_key")
+            wants_key_change = bool(
+                (isinstance(raw_new_key, str) and raw_new_key.strip())
+                or (raw_clear_key is not _SENTINEL and bool(raw_clear_key))
+            )
+            incoming_fields = _ws_editable_fields(request.web_search)
+            current_fields = _ws_editable_fields(current_payload)
+            ws_changed = wants_key_change or any(
+                incoming_fields[k] != current_fields.get(k) for k in incoming_fields
+            )
+            if ws_changed:
+                existing_ws_store = load_web_search_store()
+                validated_ws_store, recomputed_ws = _validate_web_search_update(
+                    request.web_search,
+                    existing_store=existing_ws_store,
+                    providers=effective_providers,
+                    default_api_key=credentials["api_key"].get_secret_value(),
+                    default_base_url=settings.base_url,
+                    env=eff_env,
+                    path=cfg_path,
+                )
+                ws_updated = True
+    if not ws_updated and not has_web_search_config_toml(cfg_path) and (
+        managed is not None or api_key is not None
+    ):
+        try:
+            recomputed_ws = resolve_web_search_config(
+                env=eff_env,
+                path=cfg_path,
+                store_cfg=load_web_search_store(),
+                providers=effective_providers,
+                default_api_key=credentials["api_key"].get_secret_value(),
+                default_base_url=settings.base_url,
+            )
+            ws_updated = True
+        except ConfigError:
+            # 仅顺带更新模型来源时，若旧网页搜索配置暂缺密钥则不阻断主流程
+            pass
+
+    if ws_updated:
+        choices["web_search"] = recomputed_ws
+
     settings = settings.model_copy(update=choices)
 
     # ---- 阶段 2：校验全部通过后依次原子落盘 -------------------------------------
@@ -340,6 +996,8 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
         feat.save_hooks(validated_hooks)
     if validated_disabled_skills is not None:
         feat.save_disabled_skills(validated_disabled_skills)
+    if validated_ws_store is not None:
+        save_web_search_store(validated_ws_store)
 
     base = base.model_copy(update=credentials)
     if managed is None and (api_key or api_key_name):

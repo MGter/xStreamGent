@@ -497,30 +497,45 @@ currency = "USD"
 实现与边界见[决策 0023](docs/decisions/0023-l0-l1-gaps.md)，学习路线存档见
 [docs/learning/agent-knowledge-stack.md](docs/learning/agent-knowledge-stack.md)。
 
-### 联网搜索 web_search
+### 联网搜索 web_search 与网页抓取 web_fetch
 
-默认没有 `web_search`（只有本地 `grep` / `glob` / `outline` 等和 MCP 工具）。在
-`~/.xsgent/config.toml` 配置 `[web_search]` 或设置环境变量后才会自动注册；它是只读工具，
-不需要审批，可与其它只读工具并发执行，远端工作区下也由本地发起搜索。优先接入 DeepSeek
-官方 Search API（`POST https://api.deepseek.com/v1/tools/search`，Bearer 鉴权，返回
-`summary` 长摘要），也兼容 tavily / brave / serper / searxng：
+默认不强制要求单独配置 `[web_search]`：若模型来源中存在主机名严格为 `api.deepseek.com` 且已填密钥的来源，会自动按 `provider = "deepseek"` 启用 `web_search` 与 `web_fetch`（可用 `enabled = false` 或 `XSGENT_WEB_SEARCH_ENABLED=0` 强制关闭）。也可通过 `~/.xsgent/config.toml` 的 `[web_search]`、Web 设置界面（保存至 `~/.xsgent/web-search.json`，`config.toml` 只读优先）或环境变量配置。两个工具均为只读免审批，可与其他只读工具并发执行，远端工作区下也由本地发起请求。
+
+- **`deepseek`（默认直连）**：`POST {base_url}/v1/tools/search` 与 `/fetch`（默认 `https://api.deepseek.com`），Bearer 鉴权，不消耗模型轮次；严格校验响应、单实例 5 QPS 限速（仅 Search API）。
+- **`deepseek-official`（原生模型通道）**：Anthropic 兼容 `POST {base_url}/anthropic/v1/messages` + `web_search_20250305` 服务端工具，支持独立 `model`（默认 `deepseek-v4-flash`，每次搜索额外消耗一次模型轮次）；只解析结构化 `web_search_tool_result` 块。
+- **其他搜索提供方**：兼容 `tavily` / `brave` / `serper` / `searxng`（仅注册 `web_search`，不注册 `web_fetch`）。
+- **多查询并发**：`web_search` 支持 `queries`（1–`search_max_queries`，默认 10 条）并发扇出与部分成功返回（显式列出失败查询及原因，仅全部失败才报错），保留单 `query` 兼容。
+- **隔离裁剪（`web_digest`）**：超阈值（默认 3000 字符）的搜索候选与长 `web_fetch` 正文先 `redact()` 脱敏并留底到 `out-N`，再经无工具单轮 Micro-Fork 按问题抽取（模型走 `[aux_models].web_digest` / `XSGENT_WEB_DIGEST_MODEL`，未配置跟随主模型）；URL/标题/日期一律由代码按 ID 回填，失败或未缩短自动回退确定性裁剪。
+- **可选异步回注（`wait=false`）**：`web_search` 与 `web_fetch` 默认 `wait=true` 同步返回；显式传 `wait=false` 时立即返回 `job_id`（`web-N`）与 `status: "running"`，完成后经 `InboxEnvelope(kind="web_result")` 热注入回发起方信箱（Trunk 回 Trunk、子分支仅回自身信箱；回合收尾时自动等待在飞任务；失败必回注并按 `request_id` 隔离过期回合结果；受 `max_inflight_async` 限制）。
 
 ```toml
 # ~/.xsgent/config.toml
 [web_search]
-provider = "deepseek"              # 默认 deepseek；可选 tavily / brave / serper / searxng
-api_key = "sk-..."                 # 也可用 DEEPSEEK_API_KEY / TAVILY_API_KEY / BRAVE_SEARCH_API_KEY / SERPER_API_KEY
-# base_url = "https://api.deepseek.com"  # 自建或代理时覆盖；searxng 必须填（如 http://127.0.0.1:8080）
-max_results = 5                    # 1–10（DeepSeek count 支持 1–50，这里统一限制到 10）
-timeout_seconds = 20
+provider = "deepseek"              # deepseek | deepseek-official | tavily | brave | serper | searxng
+# source = "default"               # 可选：复用指定模型来源的密钥/端点 origin
+# api_key = "sk-..."               # 也可用 DEEPSEEK_API_KEY / TAVILY_API_KEY / BRAVE_SEARCH_API_KEY / SERPER_API_KEY
+# base_url = "https://api.deepseek.com"  # deepseek-official 默认 https://api.deepseek.com/anthropic/v1；searxng 必填
+# fetch_base_url = ""              # 可选：覆盖 Fetch API 地址
+# model = "deepseek-v4-flash"      # 仅 deepseek-official 生效，与聊天模型独立
+# max_tokens = 4096                # 仅 deepseek-official（1–32768）
+# max_uses = 5                     # 仅 deepseek-official（1–20）
+max_results = 5                    # 1–50（单次工具调用上限仍为 10）
+search_max_queries = 10            # 1–10
+timeout_seconds = 20               # 0 < t <= 120
+requests_per_second = 5            # 仅 deepseek Search API（1–50）
+send_original_question = false     # 默认关闭；开启后仅 depth==0 真实用户回合先脱敏再截前 128 字发送
+fetch = true                       # 是否注册 web_fetch（仅 deepseek / deepseek-official）
+fetch_max_chars = 200000           # 1000–1000000
+digest = true                      # 是否启用 web_digest Micro-Fork 隔离裁剪
+digest_threshold_chars = 3000      # 500–50000
+max_inflight_async = 3             # wait=false 单会话在飞上限（1–10）
+# enabled = true                   # 设 false 可强制关闭自动启用
+
+[aux_models]
+# web_digest = "deepseek-chat"     # 可选：隔离裁剪模型（未配跟随主模型）
 ```
 
-也可只用环境变量：`XSGENT_WEB_SEARCH_PROVIDER`、`XSGENT_WEB_SEARCH_API_KEY`、
-`XSGENT_WEB_SEARCH_BASE_URL`、`XSGENT_WEB_SEARCH_MAX_RESULTS`、`XSGENT_WEB_SEARCH_TIMEOUT_SECONDS`。
-只设置提供方默认 key（如 `DEEPSEEK_API_KEY`）时会自动推断对应提供方，否则默认 DeepSeek。
-`searxng` 不需要 key，但必须配置 `base_url`。工具返回编号的标题、链接与摘要（单条摘要最多 500 字符），
-401/403、402 余额不足、408/429 超时或限流、5xx、非法 JSON 会转成中文错误说明返回给模型。
-没有配置时 `web_search` 不会出现在工具表里。实现见[决策 0025](docs/decisions/0025-web-search.md)。
+环境变量遵循 `XSGENT_WEB_SEARCH_<UPPER>`（如 `PROVIDER`、`API_KEY`、`SOURCE`、`BASE_URL`、`FETCH_BASE_URL`、`MODEL`、`MAX_TOKENS`、`MAX_USES`、`MAX_RESULTS`、`MAX_QUERIES`、`REQUESTS_PER_SECOND`、`SEND_ORIGINAL_QUESTION`、`FETCH`、`FETCH_MAX_CHARS`、`DIGEST`、`DIGEST_THRESHOLD_CHARS`、`MAX_INFLIGHT_ASYNC`、`ENABLED`、`TIMEOUT_SECONDS`），另兼容 `DEEPSEEK_SEARCH_BASE_URL`（仅 `deepseek-official`）与 `XSGENT_WEB_DIGEST_MODEL`。所有 provider 均禁止自动跟随 3xx 重定向，错误消息不泄露原始响应体，外部内容固定附加不可信提示。实现见[决策 0025](docs/decisions/0025-web-search.md) 与 [决策 0034](docs/decisions/0034-deepseek-official-web.md)。
 
 ## 权限预设
 

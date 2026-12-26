@@ -27,7 +27,7 @@ import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import shlex  # 拆分命令段里的引号与参数
 import signal  # SIGKILL 信号（仅 POSIX）
-from collections.abc import Awaitable, Callable, Sequence  # 处理函数的类型标注
+from collections.abc import Awaitable, Callable, Iterator, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace  # 定义简单的数据类
 from pathlib import Path  # 文件路径
 from typing import TYPE_CHECKING, Any  # 任意类型
@@ -302,6 +302,9 @@ class ToolContext:
     spill_dir: Path | None = None  # 长输出留底目录（会话目录）；None 用本进程临时目录
     telemetry: ToolExecMeta | None = None  # 单次工具执行的结构化元信息收集器（设计 0010）
     on_bg_job_exit: Callable[[Any], None] | None = None  # 后台命令退出时的遥测回调
+    user_prompt: str | None = None  # 当前真实用户输入（仅 depth==0 真实用户回合注入）
+    web_digest: Any | None = None  # web_digest Micro-Fork 运行时（LLM 客户端与记账回调）
+    web_async: Any | None = None  # 异步网页任务回注运行时（WebAsyncContext）
 
     def record_file(self, path: Path) -> None:
         if self.files is not None:
@@ -981,6 +984,45 @@ _CURRENT_TELEMETRY: contextvars.ContextVar[ToolExecMeta | None] = contextvars.Co
 _CURRENT_BG_EXIT: contextvars.ContextVar[Callable[[Any], None] | None] = contextvars.ContextVar(
     "xsgent_current_bg_exit", default=None
 )
+_CURRENT_USER_PROMPT: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "xsgent_current_user_prompt", default=None
+)
+_CURRENT_WEB_DIGEST: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "xsgent_current_web_digest", default=None
+)
+_CURRENT_WEB_ASYNC: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
+    "xsgent_current_web_async", default=None
+)
+
+
+@contextlib.contextmanager
+def bind_user_prompt(prompt: str | None) -> Iterator[None]:
+    """在当前异步上下文绑定真实用户输入，供 ToolContext.user_prompt 读取。"""
+    token = _CURRENT_USER_PROMPT.set(prompt)
+    try:
+        yield
+    finally:
+        _CURRENT_USER_PROMPT.reset(token)
+
+
+@contextlib.contextmanager
+def bind_web_digest(runtime: Any | None) -> Iterator[None]:
+    """在当前异步上下文绑定 web_digest 运行时，供 ToolContext.web_digest 读取。"""
+    token = _CURRENT_WEB_DIGEST.set(runtime)
+    try:
+        yield
+    finally:
+        _CURRENT_WEB_DIGEST.reset(token)
+
+
+@contextlib.contextmanager
+def bind_web_async(runtime: Any | None) -> Iterator[None]:
+    """在当前异步上下文绑定异步网页回注运行时，供 ToolContext.web_async 读取。"""
+    token = _CURRENT_WEB_ASYNC.set(runtime)
+    try:
+        yield
+    finally:
+        _CURRENT_WEB_ASYNC.reset(token)
 
 
 class ToolRegistry:
@@ -1160,6 +1202,9 @@ class ToolRegistry:
             provider=self.provider,
             telemetry=effective_telemetry,
             on_bg_job_exit=effective_bg_exit,
+            user_prompt=_CURRENT_USER_PROMPT.get(),
+            web_digest=_CURRENT_WEB_DIGEST.get() or self.context.web_digest,
+            web_async=_CURRENT_WEB_ASYNC.get() or self.context.web_async,
         )
         return await tool.handler(args, context)
 
@@ -1335,7 +1380,7 @@ def build_default_registry(
     register_background_tools(registry)
     register_lsp_tools(registry)  # 只有 PATH 里有 clangd 时才注册
     if web_search is not None:
-        from xsgent.agent.web_search import register_web_search_tool
+        from xsgent.agent.web_search import register_web_tools
 
-        register_web_search_tool(registry, web_search)
+        register_web_tools(registry, web_search)
     return registry

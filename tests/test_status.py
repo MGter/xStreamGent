@@ -227,6 +227,10 @@ def test_activity_for_tool_mappings_and_safe_fallback() -> None:
         StatusActivity.SEARCHING,
         "xsgent 状态",
     )
+    assert activity_for_tool("web_fetch", {"url": "https://example.org/docs/guide"}) == (
+        StatusActivity.SEARCHING,
+        "example.org/docs/guide",
+    )
 
     assert activity_for_tool("edit_file", {"path": "a.py"}) == (
         StatusActivity.EDITING,

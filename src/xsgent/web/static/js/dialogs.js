@@ -851,10 +851,251 @@ export async function settingsDialog() {
     ];
   };
 
-  data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "" };
+  data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "", web_digest: "" };
   const auxModelField = (key, label) => {
     const input = h("input", { value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
     return h("label.field", {}, h("span", {}, label), modelInputRow(input, { allowEmpty: true }));
+  };
+  const ws = (data.webSearch = data.webSearch ?? {
+    enabled: null,
+    active: false,
+    provider: "deepseek",
+    source: "",
+    model: "",
+    baseUrl: "",
+    hasKey: false,
+    keyPreview: "",
+    hasStoredKey: false,
+    storedKeyPreview: "",
+    keySource: "",
+    maxResults: 5,
+    searchMaxQueries: 10,
+    timeoutSeconds: 20,
+    fetch: true,
+    sendOriginalQuestion: false,
+    lockedByConfigToml: false,
+    configSource: "default",
+    providers: ["deepseek", "deepseek-official", "tavily", "brave", "serper", "searxng"],
+    defaultModel: "deepseek-v4-flash",
+  });
+  ws.apiKey = "";
+  ws.clearApiKey = false;
+  const wsProviderOptions = ws.providers?.length
+    ? ws.providers
+    : ["deepseek", "deepseek-official", "tavily", "brave", "serper", "searxng"];
+  const wsProviderLabels = {
+    deepseek: "deepseek（官方 Search/Fetch API 直连）",
+    "deepseek-official": "deepseek-official（native Messages，独立模型）",
+    tavily: "tavily",
+    brave: "brave",
+    serper: "serper",
+    searxng: "searxng",
+  };
+  const wsBasePlaceholders = {
+    deepseek: "留空默认 https://api.deepseek.com",
+    "deepseek-official": "留空默认 https://api.deepseek.com/anthropic/v1",
+    tavily: "留空默认 https://api.tavily.com",
+    brave: "留空默认 https://api.search.brave.com",
+    serper: "留空默认 https://google.serper.dev",
+    searxng: "例如 http://127.0.0.1:8080",
+  };
+  const wsIsEnabled = () => (ws.enabled === false ? false : Boolean(ws.enabled || ws.active));
+  const wsSelectedProvider = () => (wsIsEnabled() ? (ws.provider || "deepseek") : "");
+  const wsFormPayload = () => ({
+    enabled: ws.enabled === false ? false : (ws.enabled === true ? true : (ws.active ? true : null)),
+    provider: wsSelectedProvider(),
+    source: ws.source ?? "",
+    model: ws.model ?? "",
+    baseUrl: ws.baseUrl ?? "",
+    apiKey: ws.apiKey ?? "",
+    clearApiKey: Boolean(ws.clearApiKey),
+    maxResults: ws.maxResults,
+    searchMaxQueries: ws.searchMaxQueries,
+    timeoutSeconds: ws.timeoutSeconds,
+    fetch: Boolean(ws.fetch),
+    sendOriginalQuestion: Boolean(ws.sendOriginalQuestion),
+  });
+  const wsBefore = JSON.stringify(wsFormPayload());
+  const webSearchSection = () => {
+    const locked = Boolean(ws.lockedByConfigToml);
+    const noteEl = h("p.dim");
+    const updateProviderNote = () => {
+      const p = wsSelectedProvider();
+      if (!p) {
+        noteEl.textContent = "未启用网页搜索。若配置了官方 api.deepseek.com 模型来源密钥且未显式关闭，将自动启用 deepseek 直连搜索。";
+      } else if (p === "deepseek") {
+        noteEl.textContent = "deepseek：直连官方 Search/Fetch API，不消耗模型轮次，无需填写搜索模型。";
+      } else if (p === "deepseek-official") {
+        noteEl.textContent = `deepseek-official：使用独立搜索模型（留空默认 ${ws.defaultModel || "deepseek-v4-flash"}），每次搜索会额外消耗一次模型轮次。`;
+      } else {
+        noteEl.textContent = `${p}：仅支持网页搜索（web_fetch 仅对 deepseek / deepseek-official 生效）。`;
+      }
+    };
+    const keyPlaceholder = () => {
+      if (ws.clearApiKey) return "保存后将清空已保存的 API Key";
+      if (ws.hasStoredKey) return `已保存（${ws.storedKeyPreview || "••••"}），留空沿用`;
+      if (ws.hasKey) return `当前复用：${ws.keyPreview || "已配置密钥"}（留空保持）`;
+      return "粘贴 API Key（可留空并从来源复用）";
+    };
+    const enabledCheck = h("input", {
+      type: "checkbox",
+      checked: wsIsEnabled(),
+      disabled: locked,
+      onchange: () => {
+        ws.enabled = enabledCheck.checked;
+        if (enabledCheck.checked && !ws.provider) ws.provider = "deepseek";
+        providerSelect.value = wsSelectedProvider();
+        baseInput.placeholder = wsBasePlaceholders[ws.provider || "deepseek"] ?? "留空使用默认端点";
+        updateProviderNote();
+      },
+    });
+    const providerSelect = h("select", {
+      disabled: locked,
+      onchange: () => {
+        const val = providerSelect.value;
+        if (!val) {
+          ws.enabled = false;
+          enabledCheck.checked = false;
+        } else {
+          ws.provider = val;
+          ws.enabled = true;
+          enabledCheck.checked = true;
+          baseInput.placeholder = wsBasePlaceholders[val] ?? "留空使用默认端点";
+        }
+        updateProviderNote();
+      },
+    },
+      h("option", { value: "" }, "不启用"),
+      ...wsProviderOptions.map((id) => h("option", { value: id }, wsProviderLabels[id] ?? id)));
+    providerSelect.value = wsSelectedProvider();
+
+    const sourceItems = [
+      { value: "", label: "自定义（使用下方 Key / Base URL）" },
+      { value: "default", label: "默认来源（default）" },
+      ...data.providers
+        .filter((item) => item.id && item.id !== "default")
+        .map((item) => ({ value: item.id, label: item.name?.trim() ? `${item.id} · ${item.name}` : item.id })),
+    ];
+    if (ws.source && !sourceItems.some((item) => item.value === ws.source)) {
+      sourceItems.push({ value: ws.source, label: ws.source });
+    }
+    const sourceSelect = h("select", {
+      disabled: locked,
+      onchange: () => { ws.source = sourceSelect.value; },
+    }, ...sourceItems.map((item) => h("option", { value: item.value }, item.label)));
+    sourceSelect.value = ws.source ?? "";
+
+    const modelInput = h("input", {
+      value: ws.model ?? "",
+      disabled: locked,
+      placeholder: `留空默认 ${ws.defaultModel || "deepseek-v4-flash"}（仅 deepseek-official 生效）`,
+      oninput: () => { ws.model = modelInput.value; },
+    });
+    const modelRow = modelInputRow(modelInput, { allowEmpty: true });
+    if (locked) modelRow.querySelector("button")?.setAttribute("disabled", "disabled");
+    const fetchWsModels = async (event) => {
+      event.target.disabled = true;
+      const chosen = ws.source ? data.providers.find((item) => item.id === ws.source) : null;
+      const targetBase = ws.source === "default"
+        ? data.baseUrl
+        : (chosen?.baseUrl || ws.baseUrl || data.baseUrl);
+      const targetKey = ws.source === "default"
+        ? data.apiKey
+        : (chosen?.apiKey || ws.apiKey || (targetBase === data.baseUrl ? data.apiKey : ""));
+      const names = await attempt(api.call("settings.models", {
+        baseUrl: targetBase,
+        proxy: data.proxy,
+        apiKey: targetKey,
+      }));
+      event.target.disabled = locked;
+      if (names) { addModels(names); toast(`获取到 ${names.length} 个可选模型`); }
+    };
+
+    const keyInput = h("input", {
+      type: "password",
+      autocomplete: "off",
+      value: ws.apiKey,
+      disabled: locked,
+      placeholder: keyPlaceholder(),
+      oninput: () => {
+        ws.apiKey = keyInput.value;
+        if (keyInput.value.trim() && ws.clearApiKey) {
+          ws.clearApiKey = false;
+          clearKeyBtn.textContent = "清空";
+        }
+        keyInput.placeholder = keyPlaceholder();
+      },
+    });
+    const clearKeyBtn = button(ws.clearApiKey ? "撤销清空" : "清空", () => {
+      ws.clearApiKey = !ws.clearApiKey;
+      if (ws.clearApiKey) {
+        ws.apiKey = "";
+        keyInput.value = "";
+      }
+      clearKeyBtn.textContent = ws.clearApiKey ? "撤销清空" : "清空";
+      keyInput.placeholder = keyPlaceholder();
+    });
+    clearKeyBtn.disabled = locked || (!ws.hasStoredKey && !ws.clearApiKey);
+
+    const baseInput = h("input", {
+      value: ws.baseUrl ?? "",
+      disabled: locked,
+      placeholder: wsBasePlaceholders[ws.provider || "deepseek"] ?? "留空使用默认端点",
+      oninput: () => { ws.baseUrl = baseInput.value; },
+    });
+    const wsNum = (key, label, { min, max, fallback, integer = true }) => {
+      const input = h("input", {
+        type: "number",
+        min: String(min),
+        max: String(max),
+        step: integer ? "1" : "any",
+        value: String(ws[key] ?? fallback),
+        disabled: locked,
+        oninput: () => {
+          if (input.value === "") return;
+          const v = Number(input.value);
+          if (Number.isFinite(v)) ws[key] = integer ? Math.round(v) : v;
+        },
+      });
+      return h("label", {}, h("span", {}, label), input);
+    };
+    const wsFlag = (key, label) => {
+      const input = h("input", {
+        type: "checkbox",
+        checked: Boolean(ws[key]),
+        disabled: locked,
+        onchange: () => { ws[key] = input.checked; },
+      });
+      return h("label.check", {}, input, h("span", {}, label));
+    };
+
+    updateProviderNote();
+    const sourceBadge = ws.configSource && ws.configSource !== "default"
+      ? `配置来源：${ws.configSource}`
+      : "";
+    return h("section.web-search-section", {},
+      h("div.web-search-head", {},
+        h("b", {}, "网页搜索"),
+        sourceBadge ? h("span.dim", {}, sourceBadge) : null),
+      locked
+        ? h("p.warning", {}, "当前网页搜索由 config.toml 的 [web_search] 只读接管，界面保存不会覆盖它；如需修改请直接编辑 config.toml。")
+        : null,
+      h("label.check", {}, enabledCheck, h("span", {}, "启用网页搜索")),
+      h("div.provider-form-row", {},
+        h("label", {}, h("span", {}, "提供方"), providerSelect),
+        h("label", {}, h("span", {}, "模型来源（复用密钥/端点）"), sourceSelect)),
+      noteEl,
+      h("label", {}, h("span", {}, "搜索模型（仅 deepseek-official 生效）"),
+        h("div.web-search-model-row", {}, modelRow, button("从来源拉取模型列表", fetchWsModels))),
+      h("label", {}, h("span", {}, "API Key（留空保持原有密钥，绝不回显明文）"),
+        h("div.key-input-row", {}, keyInput, clearKeyBtn)),
+      h("label", {}, h("span", {}, "Base URL（可选）"), baseInput),
+      h("div.web-search-grid", {},
+        wsNum("maxResults", "最大结果数（1–50）", { min: 1, max: 50, fallback: 5, integer: true }),
+        wsNum("searchMaxQueries", "单次最大查询数（1–10）", { min: 1, max: 10, fallback: 10, integer: true }),
+        wsNum("timeoutSeconds", "超时时间（秒，0–120）", { min: 0.1, max: 120, fallback: 20, integer: false })),
+      wsFlag("fetch", "启用 web_fetch 网页正文抓取（仅 deepseek / deepseek-official 生效）"),
+      wsFlag("sendOriginalQuestion", "发送脱敏后的用户原始问题（ori_question，仅 deepseek Search API 且主回合生效）"));
   };
   const tabs = {
     模型与网络: () => [
@@ -869,7 +1110,9 @@ export async function settingsDialog() {
       auxModelField("suggest", "下一问建议模型"),
       auxModelField("compaction", "上下文压缩模型"),
       auxModelField("judge", "目标评估模型"),
-      auxModelField("instructions_clean", "指令清洗模型")],
+      auxModelField("instructions_clean", "指令清洗模型"),
+      auxModelField("web_digest", "网页裁剪模型"),
+      webSearchSection()],
     子代理: subagentTab,
     模型来源: () => providerEditor(data, { defaultBase, addModels }),
     对话: () => [
@@ -955,7 +1198,14 @@ export async function settingsDialog() {
     }));
   const save = async () => {
     const disabledSkills = data.skills.filter((skill) => !skill.enabled).map((skill) => skill.name);
-    if (!await attempt(callHere("settings.save", { ...data, providers: providerForms(), disabledSkills }))) return;
+    const payload = { ...data, providers: providerForms(), disabledSkills };
+    const wsPayload = wsFormPayload();
+    if (!ws.lockedByConfigToml && JSON.stringify(wsPayload) !== wsBefore) {
+      payload.webSearch = wsPayload;
+    } else {
+      delete payload.webSearch;
+    }
+    if (!await attempt(callHere("settings.save", payload))) return;
     box.close();
     toast("设置已保存，下次请求生效");
   };

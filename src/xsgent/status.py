@@ -54,7 +54,7 @@ class StatusActivity(StrEnum):
     THINKING = "thinking"  # 请求已发出，还没有正文（推理模型附最新一行思考）
     RESPONDING = "responding"  # 正在输出正文
     READING = "reading"  # read_file、符号 / LSP 查询
-    SEARCHING = "searching"  # grep、glob、list_dir、web_search
+    SEARCHING = "searching"  # grep、glob、list_dir、web_search、web_fetch
     EDITING = "editing"  # write_file、edit_file
     EXECUTING = "executing"  # run_command 及后台任务
     VERIFYING = "verifying"  # 测试 / 构建 / lint 命令或 /goal 评估
@@ -620,7 +620,7 @@ def _command_detail(command: str) -> str:
 # 工具 → 活动分类
 _READ_TOOLS = frozenset({"read_file", "outline", "read_symbol", "result_read"})
 _SEARCH_TOOLS = frozenset(
-    {"grep", "glob", "list_dir", "web_search", "find_symbol", "result_search"}
+    {"grep", "glob", "list_dir", "web_search", "web_fetch", "find_symbol", "result_search"}
 )
 _EDIT_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "lsp_rename"})
 _DELEGATE_TOOLS = frozenset({"subagent", "swarm"})
@@ -635,7 +635,8 @@ def activity_for_tool(
     """按工具名与参数推出 (活动, 详情)。
 
     - 阅读：`read_file`、`outline`、`read_symbol`、LSP 查询、`result_read` → 相对路径/ref
-    - 搜索：`grep`、`glob`、`list_dir`、`web_search`、`find_symbol`、`result_search` → 关键词
+    - 搜索：`grep`、`glob`、`list_dir`、`web_search`、`web_fetch`、`find_symbol`、
+      `result_search` → 关键词/网址
     - 修改：`write_file`、`edit_file`、`lsp_rename` → 相对路径
     - 执行：`run_command` 及后台任务 → 命令开头
     - 验证：`run_command` 且命令以测试/构建/lint 工具开头 → 命令开头
@@ -670,6 +671,8 @@ def activity_for_tool(
             detail = _arg_text(args, "pattern")
         elif lowered == "web_search":
             detail = _arg_text(args, "query")
+        elif lowered == "web_fetch":
+            detail = re.sub(r"^https?://", "", _arg_text(args, "url"), flags=re.IGNORECASE)
         elif lowered == "find_symbol":
             detail = _arg_text(args, "name")
         else:  # list_dir
