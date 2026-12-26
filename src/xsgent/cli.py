@@ -418,18 +418,23 @@ def _slash_candidates(
     line: str,
     settings: Settings | None = None,
     context: commands.CompletionContext | None = None,
+    extensions: ExtensionRuntime | None = None,
 ) -> list[str]:
     """按当前输入行给出要替换“当前词”的斜杠命令候选（委托命令表）。"""
     if context is None:
-        effective = commands.CompletionContext(settings=settings)
-    elif settings is not None:
-        effective = replace(context, settings=settings)
+        effective = commands.CompletionContext(settings=settings, extensions=extensions)
     else:
-        effective = context
+        effective = replace(context, settings=settings) if settings is not None else context
+        if extensions is not None and effective.extensions is None:
+            effective = replace(effective, extensions=extensions)
     return commands.candidates(line, effective)
 
 
-def _make_slash_completer(readline_module: Any, settings: Settings | None = None) -> Any:
+def _make_slash_completer(
+    readline_module: Any,
+    settings: Settings | None = None,
+    extensions: ExtensionRuntime | None = None,
+) -> Any:
     """创建 readline 补全器：state==0 时按整行重算候选，后续 state 依次返回。"""
     matches: list[str] = []
 
@@ -438,7 +443,9 @@ def _make_slash_completer(readline_module: Any, settings: Settings | None = None
         if state == 0:
             matches = [
                 candidate
-                for candidate in _slash_candidates(readline_module.get_line_buffer(), settings)
+                for candidate in _slash_candidates(
+                    readline_module.get_line_buffer(), settings, extensions=extensions
+                )
                 if candidate.startswith(text)
             ]
         return matches[state] if state < len(matches) else None
@@ -446,12 +453,16 @@ def _make_slash_completer(readline_module: Any, settings: Settings | None = None
     return complete
 
 
-def _enable_slash_completion(readline_module: Any, settings: Settings | None = None) -> None:
+def _enable_slash_completion(
+    readline_module: Any,
+    settings: Settings | None = None,
+    extensions: ExtensionRuntime | None = None,
+) -> None:
     """在交互输入里启用斜杠命令补全；失败只影响体验，不影响聊天。"""
     try:
         # 只按空白切词，否则默认分隔符会把 / 和 - 当成词边界
         readline_module.set_completer_delims(" \t\n")
-        readline_module.set_completer(_make_slash_completer(readline_module, settings))
+        readline_module.set_completer(_make_slash_completer(readline_module, settings, extensions))
         readline_module.parse_and_bind("tab: complete")
     except (AttributeError, ValueError):
         pass
@@ -462,7 +473,9 @@ def _input_history_path() -> Path:
     return xsgent_home() / "history"
 
 
-def _load_input_history(settings: Settings | None = None) -> Any | None:
+def _load_input_history(
+    settings: Settings | None = None, extensions: ExtensionRuntime | None = None
+) -> Any | None:
     """在真正的终端里启用 readline 输入历史和斜杠命令补全；否则返回 None。"""
     if not sys.stdin.isatty():
         return None  # 管道 / 测试环境不需要行编辑，也不碰用户的历史文件
@@ -478,7 +491,7 @@ def _load_input_history(settings: Settings | None = None) -> Any | None:
         pass  # 第一次运行还没有历史文件，忽略即可
     # Windows 没有内置 readline，运行时不会走到这里；类型存根只声明 POSIX 属性
     readline.set_history_length(1000)  # pyright: ignore[reportAttributeAccessIssue]
-    _enable_slash_completion(readline, settings)
+    _enable_slash_completion(readline, settings, extensions)
     return readline
 
 
@@ -587,7 +600,7 @@ def _chat_loop(
     """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
     # 启动时就是 --remote 的话，断开后回到启动命令所在的目录
     local_root = root if workspace_for(root) is None else Path.cwd()
-    readline_module = _load_input_history(settings)
+    readline_module = _load_input_history(settings, extensions)
     try:
         while True:
             renderer.idle_status(_idle_hint_text(settings, session))
@@ -608,7 +621,8 @@ def _chat_loop(
             read_only_turn = False
             if text.startswith("/"):  # 斜杠命令不发给模型
                 name, _, argument = text.partition(" ")
-                canonical = commands.resolve(name)
+                extra_commands = extensions.commands if extensions is not None else None
+                canonical = commands.resolve(name, extra_commands)
                 swarm_workers = None
                 swarm_budget = None
                 swarm_context = None
@@ -634,16 +648,18 @@ def _chat_loop(
                         session = _successor_session(store, root, session)
                         renderer.info(f"已开始新会话：{session.id}")
                 elif (
-                    spec := commands.COMMANDS.get(canonical)
-                ) is not None and spec.prompt is not None:
-                    # 提示词命令（/plan、/init、/review、/security-review 等）展开成提问交给模型
-                    question = commands.prompt_for(canonical, argument.strip(), root)
-                    if question is None:
-                        question = skill_command(canonical, argument, root, session=session)
-                    elif canonical == "/plan":
+                    prompt_text := commands.prompt_for(
+                        canonical, argument.strip(), root, extra_commands
+                    )
+                ) is not None:
+                    # 内置提示词命令（/plan、/init、/review 等）与插件 prompt_template 命令
+                    question = prompt_text
+                    if canonical == "/plan":
                         read_only_turn = True
-                elif canonical not in commands.names() and (
-                    skill_question := skill_command(name, argument, root, session=session)
+                elif canonical not in commands.names(extra_commands) and (
+                    skill_question := skill_command(
+                        name, argument, root, session=session, extensions=extensions
+                    )
                 ):
                     question = skill_question
                 else:
@@ -1423,6 +1439,98 @@ def web(
         tls=(tls_cert, tls_key) if tls_cert and tls_key else None,
         replace_existing=replace,
     )
+
+
+@main.group()
+def plugins() -> None:
+    """管理插件：列出发现结果、启用或停用（原子写入 config.toml）。"""
+
+
+def _plugins_settings() -> Settings:
+    from xsgent.config import ConfigError, load_settings
+
+    try:
+        return load_settings(require_model=False)
+    except ConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@plugins.command("list")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=".",
+    show_default=True,
+    help="扫描项目级 .xsgent/plugins 的工作区。",
+)
+def plugins_list_cmd(cwd: Path) -> None:
+    """列出内置、entry point、全局与项目 plugin.toml 插件及启用状态。"""
+    from xsgent.extensions.loader import discover_plugins
+
+    settings = _plugins_settings()
+    configured = {item.name: item for item in settings.plugins}
+    notices: list[str] = []
+    available = discover_plugins(root=cwd, home=xsgent_home(), notices=notices)
+    for name in sorted(set(available) | set(configured)):
+        config = configured.get(name)
+        entry = available.get(name)
+        source = entry[1] if entry is not None else "missing"
+        description = entry[0].description if entry is not None else "没有找到这个插件"
+        enabled = config is not None and config.enabled
+        click.echo(f"{name} [{'已启用' if enabled else '未启用'}] {source}：{description}")
+    for message in notices:
+        click.echo(f"注意：{message}", err=True)
+
+
+@plugins.command("enable")
+@click.argument("name")
+@click.option(
+    "--cwd",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=".",
+    show_default=True,
+    help="项目级插件授权绑定的工作区（默认当前目录）。",
+)
+@click.option(
+    "--workspace",
+    type=click.Path(exists=True, file_okay=False, path_type=Path, resolve_path=True),
+    default=None,
+    help="显式指定项目级插件绑定的工作区。",
+)
+def plugins_enable_cmd(name: str, cwd: Path, workspace: Path | None) -> None:
+    """在 config.toml 启用插件；项目级 plugin.toml 会绑定规范化工作区。"""
+    from xsgent.app.settings import set_plugin_enabled
+    from xsgent.extensions.loader import discover_plugins
+
+    settings = _plugins_settings()
+    configured = {item.name: item for item in settings.plugins}
+    available = discover_plugins(root=cwd, home=xsgent_home())
+    if name not in available and name not in configured:
+        raise click.ClickException(f"没有找到插件：{name}")
+    entry = available.get(name)
+    scoped = entry is not None and bool(getattr(entry[0], "workspace_scoped", False))
+    bound = workspace if scoped else None
+    if scoped and bound is None:
+        bound = cwd
+    try:
+        path = set_plugin_enabled(name, True, workspace=bound)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    suffix = f"（绑定工作区 {bound}）" if bound is not None else ""
+    click.echo(f"已启用插件 {name}{suffix}：{path}")
+
+
+@plugins.command("disable")
+@click.argument("name")
+def plugins_disable_cmd(name: str) -> None:
+    """在 config.toml 停用插件。"""
+    from xsgent.app.settings import set_plugin_enabled
+
+    try:
+        path = set_plugin_enabled(name, False)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"已停用插件 {name}：{path}")
 
 
 @main.command()

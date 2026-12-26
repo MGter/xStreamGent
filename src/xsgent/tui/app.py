@@ -270,6 +270,16 @@ class StagedMessage:
         return body
 
 
+def _extension_root_key(root: Any) -> Path | None:
+    """扩展缓存用的工作区键：规范化为 resolve 后的路径，非法/非路径对象返回 None。"""
+    if not isinstance(root, (str, os.PathLike)):
+        return None
+    try:
+        return Path(root).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 @dataclass(eq=False)
 class SessionView:
     """一个会话在界面里的全部运行时状态：对话区、渲染器、正在跑的回合与排队输入。
@@ -611,6 +621,12 @@ class XsgentApp(App[None]):
         self._resumed = resumed
         self._views: dict[str, SessionView] = {}
         self._inbox = InboxStore(store.directory)
+        self._extensions = extensions
+        self._extensions_by_root: dict[Path, tuple[ExtensionRuntime | None, Settings]] = {}
+        initial_key = _extension_root_key(root)
+        if extensions is not None and initial_key is not None:
+            # 构造注入的扩展用于初始视图根（测试可注入假实现）
+            self._extensions_by_root[initial_key] = (extensions, self._settings)
         self._view = self._new_view(session, root, resumed=resumed)
         self._state = WorkspaceState.load(root)
         self._drafts = self._state.drafts
@@ -631,7 +647,6 @@ class XsgentApp(App[None]):
         self._local_provider = provider
         self._local_session: tuple[str, Path] | None = None  # /remote off 后回到的本机会话
         self._remote_busy = False  # /remote 正在进行，避免重入
-        self._extensions = extensions
         self._exit_armed_at: float | None = None  # 空闲时第一次 Ctrl+C 的时间
         self._after_escape = False  # 上一个按键是不是 Esc
         self._armed_panel: str | None = None  # 第一次按键定位，第二次才开关
@@ -732,6 +747,60 @@ class XsgentApp(App[None]):
     @property
     def _provider(self) -> SandboxProvider | None:
         return self._provider_for(self._root)
+
+    def _extension_for_key(self, key: Path) -> ExtensionRuntime | None:
+        """按根取扩展运行时；设置变化时重载旧运行时以作废旧配置。"""
+        settings = self._settings
+        cached = self._extensions_by_root.get(key)
+        if cached is not None:
+            runtime, cached_settings = cached
+            if cached_settings == settings:
+                return runtime
+            if runtime is not None:
+                reload = getattr(runtime, "reload", None)
+                if callable(reload):
+                    reload(settings, key)
+                self._extensions_by_root[key] = (runtime, settings)
+                return runtime
+            if not settings.plugins and not settings.mcp_servers:
+                self._extensions_by_root[key] = (None, settings)
+                return None
+        runtime = ExtensionRuntime.create(settings, key)
+        self._extensions_by_root[key] = (runtime, settings)
+        return runtime
+
+    def extensions_for(self, root: Any) -> ExtensionRuntime | None:
+        """按 resolve 后的工作区根缓存扩展运行时；同一根复用同一实例。"""
+        key = _extension_root_key(root)
+        if key is None:
+            return None
+        if workspace_for(Path(root)) is not None:
+            return None  # 远程工作区禁用本地项目插件
+        return self._extension_for_key(key)
+
+    def extensions_for_view(self, view: SessionView) -> ExtensionRuntime | None:
+        """当前会话视图对应的扩展运行时；远程会话不启用本地项目插件。"""
+        session = getattr(view, "session", None)
+        remote = getattr(session, "remote", None) if session is not None else None
+        if isinstance(remote, str):
+            return None
+        return self.extensions_for(getattr(view, "root", None))
+
+    def _refresh_extensions(self) -> None:
+        """设置变更后按新配置刷新已缓存的扩展，丢弃旧配置快照。"""
+        for key in list(self._extensions_by_root):
+            self._extension_for_key(key)
+
+    def _cached_extensions(self) -> list[ExtensionRuntime]:
+        runtimes: list[ExtensionRuntime] = []
+        seen: set[int] = set()
+        for runtime, _ in self._extensions_by_root.values():
+            if runtime is not None and id(runtime) not in seen:
+                seen.add(id(runtime))
+                runtimes.append(runtime)
+        if self._extensions is not None and id(self._extensions) not in seen:
+            runtimes.append(self._extensions)
+        return runtimes
 
     @property
     def session(self) -> Session:
@@ -1101,8 +1170,10 @@ class XsgentApp(App[None]):
         _log.info("TUI 退出 session=%s 仍在运行的会话=%s", self._session.id, running or "无")
         for view in list(self._views.values()):
             await view.renderer.aclose()
-        if self._extensions is not None:
-            await self._extensions.aclose()
+        runtimes = self._cached_extensions()
+        self._extensions_by_root.clear()
+        for runtime in runtimes:
+            await runtime.aclose()
         self._inbox.close()
         for panel in self.query(TerminalPanel):
             await panel.aclose()
@@ -1325,7 +1396,7 @@ class XsgentApp(App[None]):
             session=view.session,
             store=self._store,
             root=view.root,
-            extensions=self._extensions,
+            extensions=self.extensions_for_view(view),
             themes=tuple(theme.name for theme in THEMES),
         )
 
@@ -1645,6 +1716,7 @@ class XsgentApp(App[None]):
                 for view in self._views.values():
                     self._clear_suggestions(view)
             self._settings = settings
+            self._refresh_extensions()
             self.query_one(PromptInput)._settings = settings
             self.refresh_status()
             self.refresh_activity()
@@ -3253,7 +3325,7 @@ class XsgentApp(App[None]):
                 attachments=attachments,
                 responders=[partial(self._respond, view)],
                 ask_responders=[partial(self._respond_ask, view)],
-                extensions=self._extensions,
+                extensions=self.extensions_for_view(view),
                 take_interjections=partial(self._take_interjections, view),
                 **turn_kwargs,
             )
@@ -3307,7 +3379,9 @@ class XsgentApp(App[None]):
         """执行斜杠命令；返回 False 表示要退出程序。"""
         previous_session = view.session
         name, _, argument = text.partition(" ")
-        canonical = commands.resolve(name)
+        extensions = self.extensions_for_view(view)
+        extra_commands = extensions.commands if extensions is not None else None
+        canonical = commands.resolve(name, extra_commands)
         if canonical == "/goal":
             # 与行模式一致：/goal 设置/恢复时返回要立即运行的提问文本
             question = handle_goal_command(
@@ -3332,12 +3406,22 @@ class XsgentApp(App[None]):
                     swarm_context=ctx_mode,
                 )
             return True
-        if (prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)) is not None:
-            # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型
+        if (
+            prompt_text := commands.prompt_for(
+                canonical, argument.strip(), view.root, extra_commands
+            )
+        ) is not None:
+            # 提示词命令（/plan、/init、/review、/security-review 等）与插件 prompt_template 命令
             await self._execute_turn(view, prompt_text, read_only_turn=(canonical == "/plan"))
             return True
-        if name not in commands.names() and (
-            skill_question := skill_command(name, argument, view.root, session=view.session)
+        if canonical not in commands.names(extra_commands) and (
+            skill_question := skill_command(
+                name,
+                argument,
+                view.root,
+                session=view.session,
+                extensions=extensions,
+            )
         ):
             await self._execute_turn(view, skill_question)
             return True
@@ -3349,7 +3433,7 @@ class XsgentApp(App[None]):
             root=view.root,
             renderer=view.renderer,
             provider=self._provider_for(view.root),
-            extensions=self._extensions,
+            extensions=extensions,
         )
         if canonical == "/name":  # 名称已存为全局默认：之后新建的会话也要用上
             self._settings = persona.with_saved_identity(self._settings)
@@ -3407,14 +3491,15 @@ class XsgentApp(App[None]):
     async def _mount_system_prompt(self) -> None:
         """新会话开头挂一条折叠的系统提示词，点击展开看全文；拼装失败不影响会话。"""
         try:
+            view = self._view
             # 采集环境信息要跑 git：放到线程里，不卡界面
             preview = await asyncio.to_thread(
                 system_prompt_preview,
                 self._settings,
-                self._session,
-                self._root,
-                self._provider,
-                self._extensions,
+                view.session,
+                view.root,
+                self._provider_for(view.root),
+                self.extensions_for_view(view),
                 hint="；点击展开",
             )
         except Exception as exc:  # 预览只是展示，失败只记一条提示

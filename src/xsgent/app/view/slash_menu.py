@@ -90,12 +90,16 @@ def build_slash_menu_items(
     elif context.session is None and session is not None:
         context = replace(context, session=session)
 
-    slash_commands = commands.names()
+    extra_commands = context.extensions.commands if context.extensions is not None else None
+    slash_commands = commands.names(extra_commands)
+    described = commands.describe(extra_commands)
     if " " not in line:
         items: list[tuple[str, str, str]] = []
         for cmd in slash_commands:
             if cmd.startswith(line):
-                usage, desc = SLASH_COMMAND_DESCRIPTIONS.get(cmd, ("", ""))
+                usage, desc = SLASH_COMMAND_DESCRIPTIONS.get(
+                    cmd, (described.get(cmd, ("", ""))[1], described.get(cmd, ("", ""))[0])
+                )
                 display = f"{cmd} {usage}".strip() if not line[1:] else cmd
                 items.append((cmd, display, desc))
         return items
@@ -110,9 +114,7 @@ def build_slash_menu_items(
         prior_tokens = tokens[:-1]
     del prior_tokens  # 命令表按已输入的参数给出下一词候选，多级参数同样适用
     replace_prefix = line[: len(line) - len(token_prefix)]
-    effective_context = (
-        replace(context, settings=settings) if settings is not None else context
-    )
+    effective_context = replace(context, settings=settings) if settings is not None else context
     candidates = [
         cand
         for cand in commands.candidates(replace_prefix, effective_context)

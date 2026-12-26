@@ -45,6 +45,8 @@ MCP_TOOL_PREFIX = "mcp__"
 MAX_TOOL_NAME_LENGTH = 64
 # 关闭时等待各服务器优雅退出的时间（秒）
 SHUTDOWN_TIMEOUT_SECONDS = 5.0
+# 旧连接退役后先等待短暂宽限，再延迟关闭（秒），避免打断刚进入的调用
+RETIRED_CONNECTION_CLOSE_DELAY_SECONDS = 0.1
 # 工具描述最多保留多少字符（有些服务器的描述非常长，会撑大每轮请求）
 MAX_TOOL_DESCRIPTION_CHARS = 1_000
 # 每段注入系统提示词的服务器使用说明最多保留多少字符
@@ -93,6 +95,7 @@ class McpServerStatus:
     startup_ms: int | None = None  # 最近一次连接耗时（毫秒）
     instructions_chars: int = 0
     trusted: bool = False
+    generation: int = 0  # 连接代号：热重载替换时递增，旧代隔离延迟关闭
 
 
 def sanitize_tool_name(server: str, tool: str) -> str:
@@ -181,9 +184,10 @@ def _resolve_headers(config: McpServerConfig) -> dict[str, str]:
 class _Connection:
     """一个服务器的运行时状态；字段只在管理器的事件循环线程里修改。"""
 
-    def __init__(self, config: McpServerConfig, log_path: Path) -> None:
+    def __init__(self, config: McpServerConfig, log_path: Path, *, generation: int = 0) -> None:
         self.config = config
         self.log_path = log_path
+        self.generation = generation
         self.state = McpServerState.DISABLED if not config.enabled else McpServerState.PENDING
         self.error: str | None = None
         self.server_info: str | None = None
@@ -195,6 +199,9 @@ class _Connection:
         self.reported = False  # 失败是否已经向用户报告过
         self.server_instructions: str | None = None  # 服务器握手时返回的使用说明
         self.startup_ms: int | None = None
+        self.retired = False  # 已被新快照替换/删除，等待延迟关闭
+        self.in_flight = 0  # 正在进行中的工具调用数
+        self.in_flight_zero: asyncio.Event | None = None
 
     def snapshot(self) -> McpServerStatus:
         inst_chars = len(self.config.instructions or "") + len(self.server_instructions or "")
@@ -211,6 +218,7 @@ class _Connection:
             startup_ms=self.startup_ms,
             instructions_chars=inst_chars,
             trusted=self.config.trust,
+            generation=self.generation,
         )
 
 
@@ -237,15 +245,24 @@ class McpManager:
     ) -> None:
         self._root = root.resolve()
         self._log_dir = log_dir if log_dir is not None else xsgent_home() / "logs" / "mcp"
-        self._connections = {
-            config.name: _Connection(config, self._log_dir / f"{config.name}.log")
-            for config in configs
-        }
+        self._generation = 0
+        self._retired: list[_Connection] = []
+        self._retire_tasks: set[asyncio.Task[None]] = set()
+        self._connections = {config.name: self._make_connection(config) for config in configs}
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._closed = False
         self._atexit_registered = False
+
+    def _make_connection(self, config: McpServerConfig) -> _Connection:
+        """创建新一代连接对象（代号单调递增）。"""
+        self._generation += 1
+        return _Connection(
+            config,
+            self._log_dir / f"{config.name}.log",
+            generation=self._generation,
+        )
 
     # ---- 基本信息 ---------------------------------------------------------
 
@@ -297,7 +314,33 @@ class McpManager:
         """在后台开始连接所有已启用服务器，不等待结果（启动时调用，减少首轮等待）。"""
         if not any(c.state is McpServerState.PENDING for c in self._connections.values()):
             return
-        self._submit(self._start_many(list(self._connections)))
+        self._submit(self._begin_many(list(self._connections)))
+
+    async def wait_ready(self, timeout: float = 0.3) -> list[McpServerStatus]:
+        """最多等待 ``timeout`` 秒返回已就绪服务器子集，不取消后台握手任务。"""
+        if not any(c.config.enabled for c in self._connections.values()):
+            return []
+        future = self._submit(self._wait_ready_on_loop(max(0.0, timeout)))
+        return await asyncio.wrap_future(future)
+
+    def pending_failures(self) -> list[McpServerStatus]:
+        """取出尚未报告过的失败状态（每次失败只报告一次）。"""
+        failures: list[McpServerStatus] = []
+        for name in sorted(self._connections):
+            conn = self._connections[name]
+            if conn.state is McpServerState.FAILED and not conn.reported:
+                conn.reported = True
+                failures.append(conn.snapshot())
+        return failures
+
+    def connecting_names(self) -> list[str]:
+        """仍处于 CONNECTING 的已启用服务器名。"""
+        return [
+            name
+            for name in sorted(self._connections)
+            if self._connections[name].config.enabled
+            and self._connections[name].state is McpServerState.CONNECTING
+        ]
 
     async def start(self) -> list[McpServerStatus]:
         """确保所有已启用服务器都已连接或失败；返回尚未报告过的失败状态。
@@ -308,13 +351,7 @@ class McpManager:
         if not any(c.config.enabled for c in self._connections.values()):
             return []
         await self._run(self._start_many(list(self._connections)))
-        failures: list[McpServerStatus] = []
-        for name in sorted(self._connections):
-            conn = self._connections[name]
-            if conn.state is McpServerState.FAILED and not conn.reported:
-                conn.reported = True
-                failures.append(conn.snapshot())
-        return failures
+        return self.pending_failures()
 
     async def restart(self, name: str | None = None) -> list[McpServerStatus]:
         """断开并重新连接指定服务器（None 表示全部已启用服务器），返回它们的状态。"""
@@ -338,20 +375,63 @@ class McpManager:
             self._connections[name].state = McpServerState.PENDING
         await self._start_many(names)
 
-    async def _start_many(self, names: list[str]) -> None:
-        """（后台循环）并发启动待连接的服务器，并等待所有连接中的服务器就绪或失败。"""
+    async def _begin_many(self, names: list[str]) -> None:
+        """（后台循环）启动待连接服务器并立即返回，不等待握手完成。"""
+        self._launch_on_loop(names)
+
+    def _launch_on_loop(
+        self, names: list[str], *, wait_ready: bool = False
+    ) -> list[Coroutine[Any, Any, Any]]:
+        """（后台循环）为 PENDING 服务器创建常驻任务。
+
+        ``wait_ready=False`` 时只启动后台任务，不构造 ready.wait() 协程，避免
+        丢弃未 await 的协程对象（资源告警）。
+        """
         waits: list[Coroutine[Any, Any, Any]] = []
         for name in names:
-            conn = self._connections[name]
+            conn = self._connections.get(name)
+            if conn is None:
+                continue
             if conn.state is McpServerState.PENDING:
                 conn.state = McpServerState.CONNECTING
                 conn.error = None
                 conn.reported = False
                 conn.ready = asyncio.Event()
                 conn.stop = asyncio.Event()
-                conn.task = asyncio.create_task(self._serve(conn), name=f"mcp:{name}")
-            if conn.state is McpServerState.CONNECTING and conn.ready is not None:
+                if conn.in_flight_zero is None:
+                    conn.in_flight_zero = asyncio.Event()
+                    conn.in_flight_zero.set()
+                conn.task = asyncio.create_task(
+                    self._serve(conn), name=f"mcp:{name}:{conn.generation}"
+                )
+            if wait_ready and conn.state is McpServerState.CONNECTING and conn.ready is not None:
                 waits.append(conn.ready.wait())
+        return waits
+
+    async def _wait_ready_on_loop(self, timeout: float) -> list[McpServerStatus]:
+        """（后台循环）等待最多 timeout 秒，返回当前已就绪状态。"""
+        waits = self._launch_on_loop(list(self._connections), wait_ready=True)
+        tasks = [asyncio.create_task(wait) for wait in waits]
+        if tasks:
+            try:
+                _, pending = await asyncio.wait(tasks, timeout=timeout)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+        return [
+            self._connections[name].snapshot()
+            for name in sorted(self._connections)
+            if self._connections[name].state is McpServerState.READY
+        ]
+
+    async def _start_many(self, names: list[str]) -> None:
+        """（后台循环）并发启动待连接的服务器，并等待所有连接中的服务器就绪或失败。"""
+        waits = self._launch_on_loop(names, wait_ready=True)
         if waits:
             await asyncio.gather(*waits)
 
@@ -541,6 +621,9 @@ class McpManager:
         timeout = conn.config.tool_timeout_seconds
         started = time.monotonic()
         name = conn.config.name
+        conn.in_flight += 1
+        if conn.in_flight_zero is not None:
+            conn.in_flight_zero.clear()
         try:
             async with asyncio.timeout(timeout):
                 result = await client.call_tool(tool, arguments)
@@ -550,6 +633,10 @@ class McpManager:
         except Exception as exc:
             _log.warning("MCP %s/%s 调用失败：%s", name, tool, _short_error(exc))
             raise ToolError(f"MCP 工具 {tool} 调用失败：{_short_error(exc)}") from exc
+        finally:
+            conn.in_flight -= 1
+            if conn.in_flight == 0 and conn.in_flight_zero is not None:
+                conn.in_flight_zero.set()
         _log.info("MCP %s/%s 完成 耗时%.2fs", name, tool, time.monotonic() - started)
         raw_text = format_call_result(result)
         if getattr(result, "is_error", False):
@@ -669,6 +756,65 @@ class McpManager:
             read_only=info.read_only,
         )
 
+    # ---- 热重载增量协调 ---------------------------------------------------
+
+    def reconcile(
+        self,
+        configs: Iterable[McpServerConfig],
+        *,
+        close_delay: float | None = None,
+    ) -> list[McpServerStatus]:
+        """按新配置增量协调连接：保留未变更连接，后台启动新增/变更，旧代延迟关闭。"""
+        if self._closed:
+            raise RuntimeError("MCP 管理器已关闭")
+        ordered: dict[str, McpServerConfig] = {}
+        for config in configs:
+            ordered[config.name] = config
+        delay = (
+            RETIRED_CONNECTION_CLOSE_DELAY_SECONDS if close_delay is None else max(0.0, close_delay)
+        )
+        future = self._submit(self._reconcile_on_loop(ordered, delay))
+        future.result(timeout=SHUTDOWN_TIMEOUT_SECONDS * 2)
+        return self.statuses()
+
+    async def _reconcile_on_loop(self, configs: dict[str, McpServerConfig], delay: float) -> None:
+        """（后台循环）在专用循环里替换连接表并安排旧连接退役。"""
+        to_retire: list[_Connection] = []
+        for name in list(self._connections):
+            old = self._connections[name]
+            new = configs.get(name)
+            if new is None or old.config != new:
+                del self._connections[name]
+                old.retired = True
+                self._retired.append(old)
+                to_retire.append(old)
+        for name in sorted(configs):
+            if name not in self._connections:
+                self._connections[name] = self._make_connection(configs[name])
+        for old in to_retire:
+            task = asyncio.create_task(
+                self._retire_connection(old, delay),
+                name=f"mcp-retire:{old.config.name}:{old.generation}",
+            )
+            self._retire_tasks.add(task)
+            task.add_done_callback(self._retire_tasks.discard)
+        self._launch_on_loop(list(self._connections))
+
+    async def _retire_connection(self, conn: _Connection, delay: float) -> None:
+        """（后台循环）旧代号连接延迟关闭：避开宽限与进行中的调用后再停。"""
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if conn.in_flight > 0 and conn.in_flight_zero is not None:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        conn.in_flight_zero.wait(), timeout=SHUTDOWN_TIMEOUT_SECONDS
+                    )
+            await self._stop_one(conn)
+        finally:
+            if conn in self._retired:
+                self._retired.remove(conn)
+
     # ---- 关闭 -------------------------------------------------------------
 
     async def _stop_one(self, conn: _Connection) -> None:
@@ -686,11 +832,18 @@ class McpManager:
         conn.task = None
 
     async def _shutdown(self) -> None:
-        """（后台循环）并发停止所有服务器。"""
+        """（后台循环）并发停止所有活跃与已退役连接。"""
+        for task in list(self._retire_tasks):
+            task.cancel()
+        if self._retire_tasks:
+            await asyncio.gather(*self._retire_tasks, return_exceptions=True)
+        self._retire_tasks.clear()
+        connections = [*self._connections.values(), *self._retired]
         await asyncio.gather(
-            *(self._stop_one(conn) for conn in self._connections.values()),
+            *(self._stop_one(conn) for conn in connections),
             return_exceptions=True,
         )
+        self._retired.clear()
 
     def close(self) -> None:
         """关闭所有连接并停止后台线程；可重复调用，不能在后台线程里调用。"""

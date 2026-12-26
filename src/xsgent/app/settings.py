@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import os
+import re
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,16 +26,19 @@ from xsgent.app.preferences import edited_settings, save_settings
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap, save_keymap, validate_keymap
 from xsgent.config import (
     API_KINDS,
+    MCP_SERVER_NAME_PATTERN,
     SUGGEST_COUNT_MAX,
     SUGGEST_COUNT_MIN,
     AuxModelsConfig,
     ProviderConfig,
     Settings,
+    config_path,
     normalize_display_name,
     normalize_model_name,
     normalize_reasoning_effort,
 )
 from xsgent.extensions import features as feat
+from xsgent.extensions.snapshot import normalize_workspace
 
 _AUX_MODEL_KEYS = ("title", "suggest", "compaction", "judge", "instructions_clean")
 _SENTINEL: Any = object()
@@ -372,3 +377,81 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
         names_changed=names_changed,
         refresh_models=refresh_models,
     )
+
+
+def _plugin_header_matches(line: str, name: str) -> bool:
+    stripped = line.strip()
+    return stripped in (f"[plugins.{name}]", f'[plugins."{name}"]')
+
+
+def _set_section_key(lines: list[str], start: int, end: int, key: str, literal: str) -> int:
+    """在 [start, end) 小节内设置 key = literal，返回新结束下标。"""
+    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    for index in range(start + 1, end):
+        if pattern.match(lines[index]):
+            lines[index] = f"{key} = {literal}"
+            return end
+    lines.insert(end, f"{key} = {literal}")
+    return end + 1
+
+
+def set_plugin_enabled(
+    name: str,
+    enabled: bool,
+    *,
+    workspace: str | Path | None = None,
+    path: Path | None = None,
+) -> Path:
+    """原子更新 config.toml 里 [plugins.<name>] 的 enabled（可选绑定项目工作区）。"""
+    if not MCP_SERVER_NAME_PATTERN.fullmatch(name):
+        raise ValueError(f"插件名不合法：{name!r}")
+    target = config_path() if path is None else path
+    try:
+        text = target.read_text(encoding="utf-8") if target.exists() else ""
+    except OSError as exc:
+        raise ValueError(f"无法读取配置文件 {target}：{exc}") from exc
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if _plugin_header_matches(line, name)), None)
+    literal = "true" if enabled else "false"
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend([f"[plugins.{name}]", f"enabled = {literal}"])
+        end = len(lines)
+    else:
+        end = len(lines)
+        for i in range(start + 1, len(lines)):
+            stripped = lines[i].strip()
+            if stripped.startswith("[") and not stripped.startswith("#"):
+                end = i
+                break
+        end = _set_section_key(lines, start, end, "enabled", literal)
+    if enabled and workspace is not None:
+        if start is None:
+            lines.append(f"project_workspace = {json_literal(normalize_workspace(workspace))}")
+        else:
+            end = _set_section_key(
+                lines, start, end, "project_workspace", json_literal(normalize_workspace(workspace))
+            )
+    content = "\n".join(lines).rstrip("\n") + "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=target.parent, mode="w", encoding="utf-8", delete=False
+    ) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            temp.unlink(missing_ok=True)
+            raise
+    os.replace(temp, target)
+    return target
+
+
+def json_literal(value: str) -> str:
+    """把字符串写成 TOML/JSON 兼容的双引号字面量（转义反斜杠与引号）。"""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'

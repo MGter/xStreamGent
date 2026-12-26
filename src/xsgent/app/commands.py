@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import platform
 import re
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -55,6 +56,7 @@ from xsgent.config import (
 )
 from xsgent.extensions import features
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
+from xsgent.extensions.snapshot import PluginCommandSpec
 from xsgent.project_context import collect_instruction_sources
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
 from xsgent.winconsole import hidden_window_kwargs
@@ -91,6 +93,7 @@ class CommandContext:
     provider: SandboxProvider | None = None
     extensions: ExtensionRuntime | None = None
     frontend: str = "line"
+    extra_commands: Mapping[str, PluginCommandSpec] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -112,6 +115,10 @@ class CompletionContext:
     extensions: ExtensionRuntime | None = None
     skills: tuple[str, ...] = ()
     themes: tuple[str, ...] = ()
+    extra_commands: Mapping[str, PluginCommandSpec] = field(default_factory=dict)
+
+
+ExtraCommands = Mapping[str, PluginCommandSpec] | Sequence[PluginCommandSpec]
 
 
 CommandHandler = Callable[[CommandContext, str], Awaitable[CommandResult]]
@@ -147,6 +154,63 @@ def _filter(items: Sequence[str], prefix: str) -> list[str]:
     return _dedup([item for item in items if item.startswith(prefix)])
 
 
+def _spec_list(extra: ExtraCommands | None) -> list[PluginCommandSpec]:
+    """把 mapping 或序列形式的插件命令转成规范列表（插件名排序由快照保证）。"""
+    if not extra:
+        return []
+    if isinstance(extra, Mapping):
+        return list(extra.values())
+    return list(extra)
+
+
+def _extra_maps(
+    extra_commands: ExtraCommands | None = None,
+    *,
+    context_extra: Mapping[str, PluginCommandSpec] | None = None,
+    extensions: ExtensionRuntime | None = None,
+) -> tuple[dict[str, PluginCommandSpec], dict[str, str]]:
+    """收集插件命令的正式名映射与别名映射；内置命令与别名永远优先。"""
+    specs: list[PluginCommandSpec] = []
+    specs.extend(_spec_list(context_extra))
+    specs.extend(_spec_list(extra_commands))
+    if extensions is not None:
+        specs.extend(_spec_list(extensions.commands))
+    by_name: dict[str, PluginCommandSpec] = {}
+    for spec in specs:
+        if not spec.name or spec.name in COMMANDS or spec.name in _ALIASES:
+            continue
+        by_name.setdefault(spec.name, spec)
+    alias_map: dict[str, str] = {}
+    for name, spec in by_name.items():
+        for alias in spec.aliases:
+            if alias in COMMANDS or alias in _ALIASES or alias in by_name or alias in alias_map:
+                continue
+            alias_map[alias] = name
+    return by_name, alias_map
+
+
+def _resolve_builtin(name: str) -> str:
+    """只在内置命令表中解析名字（未命中返回原样）。"""
+    cleaned = name.strip()
+    canonical = _ALIASES.get(cleaned)
+    if canonical is not None:
+        return canonical
+    if cleaned in COMMANDS:
+        return cleaned
+    return name
+
+
+def _resolve_extra(
+    name: str,
+    by_name: Mapping[str, PluginCommandSpec],
+    aliases: Mapping[str, str],
+) -> str | None:
+    cleaned = name.strip()
+    if cleaned in by_name:
+        return cleaned
+    return aliases.get(cleaned)
+
+
 def _instruction_cleaning(settings: Settings, model: str) -> InstructionCleaning | None:
     """按配置得出项目指令清洗参数；未设阈值时返回 None（关闭）。"""
     if settings.instructions_clean_threshold is None:
@@ -178,7 +242,11 @@ def _preview_notes(
     extensions: ExtensionRuntime | None,
 ) -> tuple[list[str], bool]:
     """预览用的扩展提示词片段（与回合里拼装的一致），并注册 skill 工具。"""
-    loaded = features.load_features(root)
+    loaded = features.load_features(
+        root,
+        extra_hooks=extensions.hooks if extensions is not None else (),
+        extra_skills=extensions.skills if extensions is not None else (),
+    )
     for tool in loaded.tools:
         if registry.get(tool.name) is None:
             registry.register(tool)
@@ -914,9 +982,7 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
             cwd=ctx.root,
             archetype=archetype,
         )
-        ctx.renderer.info(
-            format_multi_text(multi_doc, model=model_filter, by_model=by_model)
-        )
+        ctx.renderer.info(format_multi_text(multi_doc, model=model_filter, by_model=by_model))
         return CommandResult(ctx.session)
 
     if sub == "compare":
@@ -1004,9 +1070,7 @@ async def _handle_audit(ctx: CommandContext, argument: str) -> CommandResult:
         except ValueError as exc:
             ctx.renderer.error(f"Cohort 对比失败：{exc}")
             return CommandResult(ctx.session)
-        cleaned, _ = redact_audit_payload(
-            raw_cmp, profile="standard", workspace=str(ctx.root)
-        )
+        cleaned, _ = redact_audit_payload(raw_cmp, profile="standard", workspace=str(ctx.root))
         ctx.renderer.info(format_cohort_text(cleaned))
         return CommandResult(ctx.session)
 
@@ -1275,6 +1339,9 @@ async def _handle_agents(ctx: CommandContext, argument: str) -> CommandResult:
 async def _handle_skills(ctx: CommandContext, argument: str) -> CommandResult:
     del argument
     skills = features.discover_skills(ctx.root)
+    if ctx.extensions is not None:
+        skill_names = {skill.name for skill in skills}
+        skills.extend(skill for skill in ctx.extensions.skills if skill.name not in skill_names)
     if not skills:
         ctx.renderer.info("没有发现 skill。")
         return CommandResult(ctx.session)
@@ -1528,10 +1595,12 @@ async def _handle_branch(ctx: CommandContext, argument: str) -> CommandResult:
 
 def _complete_swarm(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
     del ctx
+    if args == ["model"]:
+        return _filter(["reset"], prefix)
     if args and args[-1] == "--context":
         return _filter(["clean", "summary", "fork"], prefix)
     if not args:
-        return _filter(["board", "-n", "--budget", "--context"], prefix)
+        return _filter(["board", "model", "-n", "--budget", "--context"], prefix)
     return _filter(["-n", "--budget", "--context"], prefix)
 
 
@@ -1764,8 +1833,10 @@ _SPECS: tuple[CommandSpec, ...] = (
     ),
     _spec(
         "/plugins",
-        "查看插件的启用状态与贡献的 MCP 服务器",
+        "查看插件状态与贡献，或 reload 热重载扩展快照",
+        "[reload]",
         aliases=("/plugin",),
+        complete=lambda _ctx, args, prefix: [] if args else _filter(["reload"], prefix),
     ),
     _spec(
         "/clear",
@@ -1804,7 +1875,8 @@ _SPECS: tuple[CommandSpec, ...] = (
     _spec(
         "/swarm",
         "多分支协同快捷预设（默认 context=fork）",
-        "[-n 人数] [--budget TOKENS] [--context clean|summary|fork] <目标>|board",
+        "[-n 人数] [--budget TOKENS] [--context clean|summary|fork] <目标>"
+        "|board|model [模型名|reset]",
         complete=_complete_swarm,
     ),
     _spec(
@@ -1977,14 +2049,19 @@ _ALIASES: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-def resolve(name: str) -> str:
-    """别名→正式名；未知或已是正式名时原样返回。"""
+def resolve(name: str, extra_commands: ExtraCommands | None = None) -> str:
+    """别名→正式名；内置命令优先，其次插件命令；未知或已是正式名时原样返回。"""
     cleaned = name.strip()
     canonical = _ALIASES.get(cleaned)
     if canonical is not None:
         return canonical
     if cleaned in COMMANDS:
         return cleaned
+    if extra_commands:
+        by_name, aliases = _extra_maps(extra_commands)
+        found = _resolve_extra(cleaned, by_name, aliases)
+        if found is not None:
+            return found
     return name
 
 
@@ -1997,37 +2074,93 @@ def bind(name: str, handler: CommandHandler) -> None:
     COMMANDS[canonical] = replace(spec, handler=handler)
 
 
-async def dispatch(line: str, ctx: CommandContext) -> CommandResult | None:
-    """解析并执行斜杠命令；未知命令或未挂载 handler 时返回 None 交回旧流程。"""
+async def dispatch(
+    line: str, ctx: CommandContext, extra_commands: ExtraCommands | None = None
+) -> CommandResult | None:
+    """解析并执行斜杠命令；内置命令优先，其次插件 handler 命令。
+
+    未知命令或未挂载 handler 时返回 None 交回旧流程。
+    """
     text = line.strip()
     name, _, argument = text.partition(" ")
-    spec = COMMANDS.get(resolve(name))
-    if spec is None or spec.handler is None:
+    builtin = _resolve_builtin(name)
+    spec = COMMANDS.get(builtin)
+    if spec is not None:
+        if spec.handler is None:
+            return None
+        return await spec.handler(ctx, argument.strip())
+    by_name, aliases = _extra_maps(
+        extra_commands,
+        context_extra=ctx.extra_commands,
+        extensions=ctx.extensions,
+    )
+    plugin_canonical = _resolve_extra(name, by_name, aliases)
+    if plugin_canonical is None:
         return None
-    return await spec.handler(ctx, argument.strip())
-
-
-def prompt_for(name: str, argument: str, root: Path) -> str | None:
-    """提示词命令的展开结果；普通命令或未知命令返回 None。"""
-    spec = COMMANDS.get(resolve(name))
-    if spec is None or spec.prompt is None:
+    plugin_spec = by_name[plugin_canonical]
+    if plugin_spec.handler is None:
         return None
-    return spec.prompt(argument, root)
+    try:
+        result = plugin_spec.handler(argument.strip(), ctx.root)
+        if inspect.isawaitable(result):
+            result = await result
+    except Exception as exc:  # 插件处理器 bug 不应拖垮主循环
+        ctx.renderer.error(f"插件命令 {plugin_spec.name} 执行失败：{type(exc).__name__}：{exc}")
+        return CommandResult(ctx.session)
+    if result is not None and str(result).strip():
+        ctx.renderer.info(str(result))
+    return CommandResult(ctx.session)
 
 
-def names() -> tuple[str, ...]:
-    """全部正式命令名（不含别名，含旧命令）。"""
-    return tuple(COMMANDS)
+def prompt_for(
+    name: str,
+    argument: str,
+    root: Path,
+    extra_commands: ExtraCommands | None = None,
+) -> str | None:
+    """提示词命令的展开结果；内置命令优先，其次插件 prompt_template 命令。"""
+    builtin = _resolve_builtin(name)
+    spec = COMMANDS.get(builtin)
+    if spec is not None:
+        if spec.prompt is None:
+            return None
+        return spec.prompt(argument, root)
+    if not extra_commands:
+        return None
+    by_name, aliases = _extra_maps(extra_commands)
+    canonical = _resolve_extra(name, by_name, aliases)
+    if canonical is None:
+        return None
+    plugin_spec = by_name[canonical]
+    template = plugin_spec.prompt_template
+    if template is None:
+        return None
+    return template.replace("{args}", argument.strip()).replace("{root}", str(root))
 
 
-def describe() -> dict[str, tuple[str, str]]:
+def names(extra_commands: ExtraCommands | None = None) -> tuple[str, ...]:
+    """全部正式命令名（不含别名，含旧命令与未冲突的插件命令）。"""
+    result = list(COMMANDS)
+    by_name, _ = _extra_maps(extra_commands)
+    result.extend(name for name in by_name if name not in COMMANDS)
+    return tuple(result)
+
+
+def describe(extra_commands: ExtraCommands | None = None) -> dict[str, tuple[str, str]]:
     """正式命令名 → (summary, usage)。"""
-    return {name: (spec.summary, spec.usage) for name, spec in COMMANDS.items()}
+    described = {name: (spec.summary, spec.usage) for name, spec in COMMANDS.items()}
+    by_name, _ = _extra_maps(extra_commands)
+    for name, spec in by_name.items():
+        if name not in described:
+            described[name] = (spec.summary, spec.usage)
+    return described
 
 
 def _skill_names(ctx: CompletionContext) -> list[str]:
-    """补全用 skill 名：features 发现的已启用 skill 加上调用方显式传入的。"""
+    """补全用 skill 名：features 发现的已启用 skill、插件 skill 与调用方显式传入的。"""
     names = list(ctx.skills)
+    if ctx.extensions is not None:
+        names.extend(skill.name for skill in ctx.extensions.skills if skill.enabled)
     if ctx.root is not None:
         try:
             discovered = features.discover_skills(ctx.root)
@@ -2037,20 +2170,33 @@ def _skill_names(ctx: CompletionContext) -> list[str]:
     return _dedup(names)
 
 
-def candidates(line: str, ctx: CompletionContext | None = None) -> list[str]:
+def candidates(
+    line: str,
+    ctx: CompletionContext | None = None,
+    extra_commands: ExtraCommands | None = None,
+) -> list[str]:
     """按当前输入行给出补全候选（与 cli 兼容的 readline / 前端浮层协议）。"""
     if not line.startswith("/"):
         return []
     context = ctx if ctx is not None else CompletionContext()
+    by_name, extra_aliases = _extra_maps(
+        extra_commands,
+        context_extra=context.extra_commands,
+        extensions=context.extensions,
+    )
     if " " not in line:
         prefix = line
-        formal = [name for name in COMMANDS if name.startswith(prefix)]
+        extra_formal = [name for name in by_name if name.startswith(prefix)]
+        formal = _dedup([name for name in COMMANDS if name.startswith(prefix)] + extra_formal)
         skill_items = [
             f"/{name}" for name in _skill_names(context) if f"/{name}".startswith(prefix)
         ]
         if formal:
             return _dedup([*formal, *skill_items])
-        aliases = [alias for alias in _ALIASES if alias.startswith(prefix)]
+        aliases = _dedup(
+            [alias for alias in _ALIASES if alias.startswith(prefix)]
+            + [alias for alias in extra_aliases if alias.startswith(prefix)]
+        )
         return _dedup([*skill_items, *aliases])
 
     command, _, rest = line.partition(" ")
@@ -2060,7 +2206,13 @@ def candidates(line: str, ctx: CompletionContext | None = None) -> list[str]:
     else:
         prefix = arguments[-1] if arguments else ""
         arguments = arguments[:-1]
-    spec = COMMANDS.get(resolve(command))
-    if spec is None or spec.complete is None:
+    builtin = _resolve_builtin(command)
+    spec = COMMANDS.get(builtin)
+    if spec is not None:
+        if spec.complete is None:
+            return []
+        return spec.complete(context, arguments, prefix)
+    plugin_canonical = _resolve_extra(command, by_name, extra_aliases)
+    if plugin_canonical is None:
         return []
-    return spec.complete(context, arguments, prefix)
+    return []

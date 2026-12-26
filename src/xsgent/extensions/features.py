@@ -25,6 +25,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -43,12 +44,13 @@ BUILTIN_SKILLS_DIR = Path(__file__).parent / "builtin" / "skills"
 # 其他 agent 约定的 skill 目录：用户级与工作区内各一组，更多目录写在 skills.json 的 extra_dirs
 DEVICE_SKILL_DIRS: tuple[str, ...] = ("~/.agents/skills", "~/.claude/skills", "~/.codex/skills")
 PROJECT_DEVICE_SKILL_DIRS: tuple[str, ...] = (".agents/skills", ".claude/skills")
-SkillSource = Literal["builtin", "user", "project", "device"]
+SkillSource = Literal["builtin", "user", "project", "device", "plugin"]
 SKILL_SOURCE_LABELS: dict[str, str] = {
     "builtin": "内置",
     "user": "用户",
     "project": "项目",
     "device": "本机",
+    "plugin": "插件",
 }
 _BLOCK_SCALARS = frozenset({">", ">-", ">+", "|", "|-", "|+"})
 MAX_SKILL_CHARS = 40_000
@@ -274,6 +276,11 @@ class HookConfig(BaseModel):
     command: str = ""
     timeout: float = 30
     enabled: bool = True
+    source: str | None = None  # 插件贡献来源（plugin:<名字>）；None 表示用户 hooks.json
+
+
+# 插件贡献的钩子统一限制单次超时上限，避免拖住回合
+PLUGIN_HOOK_TIMEOUT_SECONDS = 5.0
 
 
 def hooks_path() -> Path:
@@ -339,12 +346,13 @@ class ShellHookRunner:
             _log.warning("钩子 %s 启动失败：%s", hook.name, exc)
             return -1, "", "", False, round((time.monotonic() - started) * 1000)
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        timeout = min(hook.timeout, PLUGIN_HOOK_TIMEOUT_SECONDS) if hook.source else hook.timeout
         try:
-            out, err = await asyncio.wait_for(proc.communicate(data), timeout=hook.timeout)
+            out, err = await asyncio.wait_for(proc.communicate(data), timeout=timeout)
         except TimeoutError:
             proc.kill()
             await proc.wait()
-            _log.warning("钩子 %s 超时（%ss），已忽略", hook.name, hook.timeout)
+            _log.warning("钩子 %s 超时（%ss），已忽略", hook.name, timeout)
             return -1, "", "", True, round((time.monotonic() - started) * 1000)
         code = proc.returncode if proc.returncode is not None else -1
         decode = lambda raw: raw.decode("utf-8", "replace").strip()[: self.max_output]  # noqa: E731
@@ -590,15 +598,30 @@ class Features:
     tools: list[Tool] = field(default_factory=list)
 
 
-def load_features(root: Path) -> Features:
-    """按当前文件状态装配；任何一项读失败都只影响那一项。"""
+def load_features(
+    root: Path,
+    *,
+    extra_hooks: Iterable[HookConfig] = (),
+    extra_skills: Iterable[Skill] = (),
+) -> Features:
+    """按当前文件状态装配；任何一项读失败都只影响那一项。
+
+    ``extra_hooks`` / ``extra_skills`` 来自当前不可变扩展快照：用户文件式配置优先，
+    插件贡献同名冲突时保留文件式版本。
+    """
     try:
         own = discover_skills(root)
     except OSError:
         own = []
     skills = [skill for skill in own if skill.enabled]
-    by_name = {skill.name: skill for skill in skills}
     own_names = {skill.name for skill in own}
+    present_names = {skill.name for skill in skills}
+    for extra in extra_skills:
+        if not extra.enabled or extra.name in own_names or extra.name in present_names:
+            continue
+        skills.append(extra)
+        present_names.add(extra.name)
+    by_name = {skill.name: skill for skill in skills}
     device: dict[str, Skill] | None = None
 
     def loader(name: str) -> str | None:
@@ -635,6 +658,18 @@ def load_features(root: Path) -> Features:
             skill_paths[str(skill.path)] = (skill.name, skill.source)
 
     hooks = [hook for hook in load_hooks() if hook.enabled]
+    user_hook_names = {hook.name for hook in hooks}
+    for extra_hook in extra_hooks:
+        if not extra_hook.enabled or extra_hook.name in user_hook_names:
+            continue
+        clamped = extra_hook.model_copy(
+            update={
+                "timeout": min(extra_hook.timeout, PLUGIN_HOOK_TIMEOUT_SECONDS),
+                "source": extra_hook.source or "plugin",
+            }
+        )
+        hooks.append(clamped)
+        user_hook_names.add(clamped.name)
     agent = AgentFeatures(
         experts=load_experts(),
         skill_loader=loader,

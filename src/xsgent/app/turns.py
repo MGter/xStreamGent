@@ -191,7 +191,11 @@ def preview_notes(
     """预览用的扩展提示词片段（与回合里拼装的一致），并注册 skill 工具。"""
     from xsgent.extensions.features import load_features
 
-    features = load_features(root)
+    features = load_features(
+        root,
+        extra_hooks=extensions.hooks if extensions is not None else (),
+        extra_skills=extensions.skills if extensions is not None else (),
+    )
     for tool in features.tools:
         if registry.get(tool.name) is None:
             registry.register(tool)
@@ -465,22 +469,51 @@ async def run_agent_turn_unlocked(
 
     extension_notes: list[str] = []
     mcp_notes: dict[str, str] = {}
+    snapshot_for_turn = extensions.snapshot if extensions is not None else None
+    catalog_for_turn: tuple[dict[str, object], ...] = ()
+    turn_state_ready = False
     if settings.web_search is not None and registry.get("web_search") is None:
         from xsgent.agent.web_search import register_web_search_tool
 
         register_web_search_tool(registry, settings.web_search)
     if extensions is not None:
-        prepared = await extensions.prepare_turn(registry, printer.notice)
-        if hasattr(extensions, "plugin_prompt_notes") and hasattr(extensions, "mcp_prompt_notes"):
-            extension_notes = extensions.plugin_prompt_notes()
-            mcp_notes = extensions.mcp_prompt_notes()
+        if hasattr(extensions, "prepare_turn_state"):
+            turn_state = await extensions.prepare_turn_state(
+                registry,
+                printer.notice,
+                startup_grace_seconds=settings.mcp_startup_grace_seconds,
+            )
+            turn_state_ready = True
+            snapshot_for_turn = turn_state.snapshot
+            extension_notes = list(turn_state.plugin_notes)
+            mcp_notes = dict(turn_state.mcp_notes)
+            catalog_for_turn = turn_state.mcp_catalog
         else:
-            extension_notes = prepared
-    # skill / 钩子 / 专家：每回合按文件重新装配，设置界面改完下一回合生效
+            prepared = await extensions.prepare_turn(
+                registry,
+                printer.notice,
+                startup_grace_seconds=settings.mcp_startup_grace_seconds,
+            )
+            snapshot_for_turn = extensions.snapshot
+            if hasattr(extensions, "plugin_prompt_notes") and hasattr(
+                extensions, "mcp_prompt_notes"
+            ):
+                extension_notes = extensions.plugin_prompt_notes()
+                mcp_notes = extensions.mcp_prompt_notes()
+            else:
+                extension_notes = prepared
+    # skill / 钩子 / 专家：每回合按文件重新装配，设置界面改完下一回合生效；
+    # 插件贡献的钩子与 skill 固定使用本回合 Prepare 时的同一代快照，避免与热重载混代
     from xsgent.extensions.features import load_features
 
-    features = load_features(registry.root)
-    if extensions is not None and hasattr(extensions, "mcp_catalog"):
+    features = load_features(
+        registry.root,
+        extra_hooks=snapshot_for_turn.hooks if snapshot_for_turn is not None else (),
+        extra_skills=snapshot_for_turn.skills if snapshot_for_turn is not None else (),
+    )
+    if turn_state_ready:
+        features.agent.mcp_catalog = catalog_for_turn
+    elif extensions is not None and hasattr(extensions, "mcp_catalog"):
         features.agent.mcp_catalog = extensions.mcp_catalog()
     for tool in features.tools:
         if registry.get(tool.name) is None:
@@ -723,6 +756,12 @@ def print_plugins(extensions: ExtensionRuntime | None, renderer: ChatRenderer) -
             renderer.info(f"  MCP 服务器：{'、'.join(plugin.mcp_servers)}（/mcp 查看连接）")
         if plugin.tools:
             renderer.info(f"  工具：{'、'.join(plugin.tools)}")
+        if plugin.hooks:
+            renderer.info(f"  钩子：{'、'.join(plugin.hooks)}")
+        if plugin.commands:
+            renderer.info(f"  命令：{'、'.join(plugin.commands)}")
+        if plugin.skills:
+            renderer.info(f"  Skill：{'、'.join(plugin.skills)}")
         for line in plugin.summary:
             renderer.info(f"  {line}")
 
@@ -976,18 +1015,31 @@ def session_stats_text(
 
 
 def skill_command(
-    name: str, argument: str, root: Path, *, session: Session | None = None
+    name: str,
+    argument: str,
+    root: Path,
+    *,
+    session: Session | None = None,
+    extensions: ExtensionRuntime | None = None,
 ) -> str | None:
     """``/<skill 名> [要求]``：带上该 skill 的正文作为本次提问；不是 skill 返回 None。
 
-    提示词命令（/init、/review、/security-review 等）先由命令表展开成提问文本。
+    提示词命令（/init、/review、/security-review 等）先由命令表展开成提问文本；
+    插件 prompt_template 命令与插件 skill 也在这里统一展开。
     """
-    prompt = commands.prompt_for(name, argument, root)
+    extra = extensions.commands if extensions is not None else None
+    prompt = commands.prompt_for(name, argument, root, extra)
     if prompt is not None:
         return prompt
     from xsgent.extensions.features import discover_skills
 
-    skill = next((s for s in discover_skills(root) if s.enabled and f"/{s.name}" == name), None)
+    available = [s for s in discover_skills(root) if s.enabled]
+    if extensions is not None:
+        seen = {skill.name for skill in available}
+        available.extend(
+            skill for skill in extensions.skills if skill.enabled and skill.name not in seen
+        )
+    skill = next((s for s in available if f"/{s.name}" == name), None)
     if skill is None:
         return None
     body = skill.body()
@@ -1341,9 +1393,10 @@ async def handle_slash_command(
         return session, False  # 结束聊天循环
 
     if name == "/help":
-        descriptions = commands.describe()
+        extra = extensions.commands if extensions is not None else None
+        descriptions = commands.describe(extra)
         lines = ["命令："]
-        for item in commands.names():
+        for item in commands.names(extra):
             summary, usage = descriptions.get(item, ("", ""))
             label = f"{item} {usage}".strip() if usage else item
             lines.append(f"  {label}  {summary}")
@@ -1364,6 +1417,20 @@ async def handle_slash_command(
         return session, True
 
     if name == "/plugins":
+        if argument.strip().lower() == "reload":
+            if extensions is None:
+                renderer.info("当前没有扩展运行时（未配置 MCP 或插件），无需重载。")
+                return session, True
+            report = extensions.reload(settings, root)
+            if report.applied:
+                renderer.info(f"扩展快照已重载：v{report.version}")
+            else:
+                renderer.info(
+                    f"扩展重载失败，保留 v{report.version} 旧快照：{'；'.join(report.errors)}"
+                )
+            for message in report.notices:
+                renderer.notice(message)
+            return session, True
         print_plugins(extensions, renderer)
         return session, True
 

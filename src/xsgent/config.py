@@ -95,6 +95,8 @@ MAX_MODEL_DESCRIPTION_LENGTH = 200
 # MCP：连接（启动 + 握手 + 列工具）超时与单次工具调用超时（秒）
 DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS = 30.0
 DEFAULT_MCP_TOOL_TIMEOUT_SECONDS = 120.0
+# 首轮最多等待 MCP 服务器就绪的宽限时间（秒）；超时后后台继续握手，不阻塞回合
+DEFAULT_MCP_STARTUP_GRACE_SECONDS = 0.3
 # MCP 服务器名：只允许字母、数字、下划线和连字符（会拼进工具名 mcp__<server>__<tool>）
 MCP_SERVER_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 # 聊天里的默认显示名称
@@ -144,6 +146,7 @@ BRANCH_ROUTER_DEBOUNCE_MS_ENV = ("XSGENT_BRANCH_ROUTER_DEBOUNCE_MS",)
 BRANCH_PRUNE_POLICY_ENV = ("XSGENT_BRANCH_PRUNE_POLICY",)
 MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
 STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
+MCP_STARTUP_GRACE_ENV = ("XSGENT_MCP_STARTUP_GRACE_SECONDS",)
 WEB_SEARCH_PROVIDER_ENV = ("XSGENT_WEB_SEARCH_PROVIDER",)
 WEB_SEARCH_API_KEY_ENV = ("XSGENT_WEB_SEARCH_API_KEY",)
 WEB_SEARCH_BASE_URL_ENV = ("XSGENT_WEB_SEARCH_BASE_URL",)
@@ -257,6 +260,8 @@ class PluginConfig(BaseModel):
     name: str
     enabled: bool = True
     options: dict[str, object] = {}
+    project_workspace: str | None = None  # 项目级插件授权绑定的规范化工作区
+    project_workspaces: tuple[str, ...] = ()  # 也可绑定多个工作区
 
 
 class PermissionRuleConfig(BaseModel):
@@ -405,6 +410,7 @@ class Settings(BaseModel):
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
     mcp_servers: tuple[McpServerConfig, ...] = ()  # 配置的 MCP 服务器（按名字排序）
+    mcp_startup_grace_seconds: float = DEFAULT_MCP_STARTUP_GRACE_SECONDS  # 首轮等待 MCP 就绪宽限
     plugins: tuple[PluginConfig, ...] = ()  # 配置里启用/禁用的插件（按名字排序）
     permissions: PermissionsConfig = PermissionsConfig()  # 统一有序权限规则
 
@@ -1362,6 +1368,36 @@ def _pick_nonneg_int(
     return default
 
 
+def _pick_nonneg_float_config(
+    env: Mapping[str, str],
+    env_names: tuple[str, ...],
+    file_cfg: Mapping[str, object],
+    file_key: str,
+    default: float,
+) -> float:
+    """按 环境变量 → 配置文件 → 默认值 取非负浮点（秒）。"""
+    raw: object = None
+    source = f"配置文件中的 {file_key}"
+    for name in env_names:
+        value = env.get(name, "").strip()
+        if value:
+            raw, source = value, f"环境变量 {name}"
+            break
+    else:
+        raw = file_cfg.get(file_key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ConfigError(f"{source}必须是非负数（秒）")
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{source}必须是非负数（秒）：{raw!r}") from exc
+    if parsed < 0:
+        raise ConfigError(f"{source}必须是非负数（秒）：{raw!r}")
+    return parsed
+
+
 def _pick_clean_threshold(env: Mapping[str, str], file_cfg: Mapping[str, object]) -> int | None:
     """项目指令清洗阈值：环境变量 → 配置文件 → 默认值；0 表示关闭（返回 None）。"""
     raw: object = None
@@ -1851,6 +1887,13 @@ def load_settings(
     mcp_servers = _parse_mcp_servers(file_cfg)
     plugins = _parse_plugins(file_cfg)
     permissions = _parse_permissions(file_cfg)
+    mcp_startup_grace_seconds = _pick_nonneg_float_config(
+        env,
+        MCP_STARTUP_GRACE_ENV,
+        file_cfg,
+        "mcp_startup_grace_seconds",
+        DEFAULT_MCP_STARTUP_GRACE_SECONDS,
+    )
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
     assert model is not None  # 同上
     assert agent_name_raw is not None  # 同上
@@ -1919,6 +1962,7 @@ def load_settings(
         user_name=user_name,
         model_picker=model_picker,
         mcp_servers=mcp_servers,
+        mcp_startup_grace_seconds=mcp_startup_grace_seconds,
         plugins=plugins,
         permissions=permissions,
     )

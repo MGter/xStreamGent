@@ -332,6 +332,7 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         raise HubError(str(exc)) from exc
     hub.base = result.base
     hub.settings = result.settings
+    hub.refresh_extensions()
     view = hub.views.get(text_arg(args, "session"))
     if result.names_changed and view is not None:  # 与 TUI 一致：当前会话跟着改名
         view.session.set_names(

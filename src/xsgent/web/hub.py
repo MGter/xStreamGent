@@ -150,6 +150,16 @@ class Client(_HubClientBase):
 _text = text_arg
 
 
+def _extension_root_key(root: Any) -> Path | None:
+    """扩展缓存用的工作区键：规范化为 resolve 后的路径，非法/非路径对象返回 None。"""
+    if not isinstance(root, (str, os.PathLike)):
+        return None
+    try:
+        return Path(root).resolve()
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
 class Hub:
     """所有浏览器共享的状态；方法都在同一个事件循环里调用。"""
 
@@ -170,6 +180,11 @@ class Hub:
         self.clients: set[Client] = set()
         self._provider = provider
         self._extensions = extensions
+        self._extensions_by_root: dict[Path, tuple[ExtensionRuntime | None, Settings]] = {}
+        default_key = _extension_root_key(root)
+        if extensions is not None and default_key is not None:
+            # 默认根沿用构造注入的扩展运行时（测试可注入假实现）
+            self._extensions_by_root[default_key] = (extensions, self.settings)
         self._tasks: set[asyncio.Task[Any]] = set()
         self._pending_remote: RemoteWorkspace | None = None  # 已连上、还没选工作区
         self._remote_lock = asyncio.Lock()
@@ -270,8 +285,10 @@ class Hub:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._snapshot_cache.close()
         self._inbox.close()
-        if self._extensions is not None:
-            await self._extensions.aclose()
+        runtimes = self._cached_extensions()
+        self._extensions_by_root.clear()
+        for runtime in runtimes:
+            await runtime.aclose()
         for workspace in (self._pending_remote, remote_active.active()):
             if workspace is not None:
                 await asyncio.to_thread(workspace.close)
@@ -376,6 +393,60 @@ class Hub:
         if workspace is not None:
             return RemoteSandboxInfo(workspace.backend, workspace.target.display())
         return self._provider
+
+    def _extension_for_key(self, key: Path) -> ExtensionRuntime | None:
+        """按根取扩展运行时；设置变化时重载旧运行时以作废旧配置。"""
+        settings = self.settings
+        cached = self._extensions_by_root.get(key)
+        if cached is not None:
+            runtime, cached_settings = cached
+            if cached_settings == settings:
+                return runtime
+            if runtime is not None:
+                reload = getattr(runtime, "reload", None)
+                if callable(reload):
+                    reload(settings, key)
+                self._extensions_by_root[key] = (runtime, settings)
+                return runtime
+            if not settings.plugins and not settings.mcp_servers:
+                self._extensions_by_root[key] = (None, settings)
+                return None
+        runtime = ExtensionRuntime.create(settings, key)
+        self._extensions_by_root[key] = (runtime, settings)
+        return runtime
+
+    def extensions_for(self, root: Any) -> ExtensionRuntime | None:
+        """按 resolve 后的工作区根缓存扩展运行时；同一根复用同一实例。"""
+        key = _extension_root_key(root)
+        if key is None:
+            return None
+        if workspace_for(Path(root)) is not None:
+            return None  # 远程工作区禁用本地项目插件
+        return self._extension_for_key(key)
+
+    def extensions_for_view(self, view: Any) -> ExtensionRuntime | None:
+        """当前会话视图对应的扩展运行时；远程会话不启用本地项目插件。"""
+        session = getattr(view, "session", None)
+        remote = getattr(session, "remote", None) if session is not None else None
+        if isinstance(remote, str):
+            return None
+        return self.extensions_for(getattr(view, "root", None))
+
+    def refresh_extensions(self) -> None:
+        """设置变更后按新配置刷新已缓存的扩展，丢弃旧配置快照。"""
+        for key in list(self._extensions_by_root):
+            self._extension_for_key(key)
+
+    def _cached_extensions(self) -> list[ExtensionRuntime]:
+        runtimes: list[ExtensionRuntime] = []
+        seen: set[int] = set()
+        for runtime, _ in self._extensions_by_root.values():
+            if runtime is not None and id(runtime) not in seen:
+                seen.add(id(runtime))
+                runtimes.append(runtime)
+        if self._extensions is not None and id(self._extensions) not in seen:
+            runtimes.append(self._extensions)
+        return runtimes
 
     def _new_view(
         self,
@@ -560,7 +631,7 @@ class Hub:
                 view.session,
                 view.root,
                 self._provider_for(view.root),
-                self._extensions,
+                self.extensions_for_view(view),
                 hint="；点击展开",
             )
         except Exception as exc:
@@ -641,6 +712,7 @@ class Hub:
         from xsgent.agent.todo import todo_tool_schema
 
         session = view.session
+        extensions = self.extensions_for_view(view)
         registry = workspace_registry(
             view.root,
             confine_to_root=confines_to_workspace(session.permission),
@@ -648,9 +720,7 @@ class Hub:
             web_search=self.settings.web_search,
             additional_roots=self.settings.additional_dirs,
         )
-        notes, can_delegate = preview_notes(
-            self.settings, session, view.root, registry, self._extensions
-        )
+        notes, can_delegate = preview_notes(self.settings, session, view.root, registry, extensions)
         prompt = compose_system_prompt(
             session,
             registry,
@@ -660,7 +730,7 @@ class Hub:
                 self.settings, session.model or self.settings.model
             ),
         )
-        visible = preview_registry(registry, self._extensions)
+        visible = preview_registry(registry, extensions)
         escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         schemas: list[Any] = [
             *visible.schemas(include_escalation=escalation),
@@ -1354,7 +1424,7 @@ class Hub:
                 attachments=attachments,
                 responders=[partial(self._respond, view)],
                 ask_responders=[partial(self._respond_ask, view)],
-                extensions=self._extensions,
+                extensions=self.extensions_for_view(view),
                 take_interjections=partial(self._take_interjections, view),
                 on_schedules_changed=self._on_schedules_changed,
                 **turn_kwargs,
@@ -1376,7 +1446,9 @@ class Hub:
 
     async def _execute_slash(self, view: View, text: str) -> None:
         name, _, argument = text.partition(" ")
-        canonical = commands.resolve(name)
+        extensions = self.extensions_for_view(view)
+        extra_commands = extensions.commands if extensions is not None else None
+        canonical = commands.resolve(name, extra_commands)
         if canonical == "/goal":
             question = handle_goal_command(
                 argument.strip(),
@@ -1400,13 +1472,21 @@ class Hub:
                 )
             return
         if (
-            prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)
+            prompt_text := commands.prompt_for(
+                canonical, argument.strip(), view.root, extra_commands
+            )
         ) is not None:
             # 提示词命令（/plan、/init、/review、/security-review 等）与插件 prompt_template 命令
             await self._execute_turn(view, prompt_text, read_only_turn=(canonical == "/plan"))
             return
-        if canonical not in commands.names() and (
-            skill_question := skill_command(name, argument, view.root, session=view.session)
+        if canonical not in commands.names(extra_commands) and (
+            skill_question := skill_command(
+                name,
+                argument,
+                view.root,
+                session=view.session,
+                extensions=extensions,
+            )
         ):
             await self._execute_turn(view, skill_question)
             return
@@ -1419,7 +1499,7 @@ class Hub:
             root=view.root,
             renderer=view.renderer,
             provider=self._provider_for(view.root),
-            extensions=self._extensions,
+            extensions=extensions,
         )
         if canonical == "/name":  # 名称已存为全局默认：之后新建的会话也要用上
             self.settings = persona.with_saved_identity(self.settings)
@@ -2375,7 +2455,7 @@ class Hub:
 
     @property
     def extensions(self) -> ExtensionRuntime | None:
-        return self._extensions
+        return self.extensions_for(self.root)
 
     @property
     def git_status_inflight(self) -> dict[tuple[str, bool], asyncio.Task[dict[str, Any]]]:

@@ -452,7 +452,8 @@ async def test_runtime_reports_failures_and_registers_tools(
     runtime = ExtensionRuntime(LoadedExtensions(), manager)
     registry = build_default_registry(tmp_path)
     renderer = RecordingRenderer()
-    await runtime.prepare_turn(registry, renderer.notice)
+    # 首轮默认宽限 0.3s（非阻塞）；测试里给足时间以验证 echo 注册与失败提示
+    await runtime.prepare_turn(registry, renderer.notice, startup_grace_seconds=5.0)
     assert "MCP 服务器 broken 连接失败" in renderer.text
     assert registry.get("mcp__echo__echo") is not None
 
@@ -646,4 +647,3 @@ async def test_defer_builtin_tools_and_resolve_call(tmp_path: Path) -> None:
     )
     resolved = resolve_mcp_call(registry, wrapped)
     assert resolved.name == "calculate"
-

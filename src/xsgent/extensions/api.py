@@ -15,6 +15,8 @@ from typing import Protocol, runtime_checkable  # 插件协议
 
 from xsgent.agent.tools import Tool  # 插件贡献的本地工具
 from xsgent.config import McpServerConfig  # 插件贡献的 MCP 服务器
+from xsgent.extensions.features import HookConfig, Skill  # 插件贡献的钩子与 skill
+from xsgent.extensions.snapshot import PluginCommandSpec  # 插件贡献的斜杠命令
 
 
 class PluginError(Exception):
@@ -30,6 +32,11 @@ class PluginContext:
     home: Path  # xsgent 主目录（~/.xsgent）
     env: Mapping[str, str]  # 环境变量只读视图
     options: Mapping[str, object]  # 用户在 [plugins.<名字>] 下写的选项（不含 enabled）
+
+    @property
+    def state_dir(self) -> Path:
+        """插件私有状态目录（不预创建，由插件按需 mkdir）。"""
+        return self.home / "plugins" / self.name / "state"
 
     def option(self, key: str, kind: type, default: object = None) -> object:
         """取一个类型正确的选项；类型不对抛 PluginError。"""
@@ -60,6 +67,9 @@ class PluginContribution:
     tools: tuple[Tool, ...] = ()  # 进程内的本地工具（启用插件后才注册，不占默认工具 schema）
     prompt_notes: tuple[str, ...] = ()  # 与具体服务器无关的系统提示词片段
     summary: tuple[str, ...] = field(default=())  # 给 /plugins 展示的说明行（不含密钥）
+    hooks: tuple[HookConfig, ...] = ()  # 插件贡献的钩子（受 5 秒超时上限保护）
+    commands: tuple[PluginCommandSpec, ...] = ()  # 插件贡献的斜杠命令
+    skills: tuple[Skill, ...] = ()  # 插件贡献的 skill
 
 
 @runtime_checkable

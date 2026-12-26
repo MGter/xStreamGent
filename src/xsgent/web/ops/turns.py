@@ -104,7 +104,7 @@ async def handle_complete(hub: Any, client: Client, req: CompleteRequest) -> Any
         session=view.session,
         store=hub.store,
         root=view.root,
-        extensions=hub.extensions,
+        extensions=hub.extensions_for_view(view),
     )
     items = build_slash_menu_items(
         text_arg(args, "line"), hub.settings, view.session, context=context
