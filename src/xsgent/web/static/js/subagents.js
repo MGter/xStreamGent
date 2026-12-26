@@ -1,4 +1,5 @@
-// 子代理实时可视化面板：融合（拓扑 + 卡片，默认）、卡片流（Swarm）、指挥台（DSH）、分支树（Tree）。
+// 指挥台和会话分支树共用一张代理详情卡。
+import { renderSessionTree } from "./session_tree.js";
 // 支持就地增量更新、实时计时、工具轨迹、内联展开内部调用轮询及放大弹窗查看。
 import { api, state } from "./api.js";
 import { itemNode } from "./chat.js";
@@ -7,8 +8,6 @@ import { $, formatElapsed, h, icon, iconButton, store } from "./util.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MODES = [
-  ["hybrid", "融合"],
-  ["swarm", "卡片"],
   ["dsh", "指挥台"],
   ["tree", "分支树"],
 ];
@@ -17,46 +16,9 @@ const STORE_MODE_KEY = "subagent-view-mode";
 const TRACE_POLL_MS = 700;
 const MODAL_POLL_MS = 500;
 const MAX_RECENT_TOOLS = 6;
-const TREE_DEBOUNCE_MS = 300;
-const TREE_SHOW_CLOSED_KEY = "subagent-tree-show-closed";
-
-export const TREE_ROW_H = 28;
-export const TREE_LANE_W = 20;
-const TREE_PAD_X = 14;
-const TREE_PAD_Y = 10;
-const TREE_LOOP_OFFSET = 4;
-
-const TREE_REASON_TEXT = {
-  not_git_repo: "当前工作区不是 git 仓库，无法显示分支树",
-  git_unavailable: "未找到 git 命令，无法显示分支树",
-  remote_unsupported: "远程工作区暂不支持 worktree 分支树",
-  empty_repo: "当前仓库尚无提交，无法显示分支树",
-  rpc_failed: "分支树加载失败",
-  invalid_response: "分支树数据无效",
-};
-
-const BRANCH_STATE_LABELS = {
-  active: "运行中",
-  committed: "待应用",
-  merging: "合并中",
-  conflict: "冲突",
-  broken: "异常",
-  merged: "已汇入",
-  discarded: "已丢弃",
-  creating: "创建中",
-};
-
-const BRANCH_STATE_COLORS = {
-  active: "var(--primary)",
-  committed: "var(--yellow)",
-  merging: "var(--accent)",
-  merged: "var(--green)",
-  conflict: "var(--red)",
-  broken: "var(--red)",
-  discarded: "var(--dim)",
-};
-
 const STATUS_LABELS = {
+  queued: "排队中", starting: "启动中", idle: "已驻留", paused: "已暂停",
+  blocked: "受阻", closed: "已关闭", pruned: "已止损", awaiting_review: "等待验收",
   running: "运行中",
   completed: "已完成",
   failed: "失败",
@@ -179,6 +141,13 @@ function normalizeRow(raw) {
     status,
     state: stateText,
     label,
+    displayName: String(raw?.displayName ?? "").trim(),
+    modelLabel: String(raw?.modelLabel ?? "").trim(),
+    spawnStep: countOrZero(raw?.spawnStep),
+    receivedStep: countOrZero(raw?.receivedStep),
+    runCount: countOrZero(raw?.runCount),
+    receivedLaterRun: Boolean(raw?.receivedLaterRun),
+    reviewerOf: String(raw?.reviewerOf ?? ""),
     description: String(raw?.description ?? ""),
     role: String(raw?.role ?? ""),
     phase,
@@ -206,470 +175,19 @@ function normalizeRow(raw) {
   };
 }
 
+function taskName(row) {
+  return row.displayName || row.description || row.label;
+}
+
 function getSavedMode() {
   const saved = store(STORE_MODE_KEY);
-  return VALID_MODES.has(saved) ? saved : "hybrid";
+  return VALID_MODES.has(saved) ? saved : "dsh";
 }
 
 function shortWorktree(wtId) {
   if (!wtId) return "";
   const clean = wtId.replace(/^wt[-:]/i, "");
   return clean.length > 8 ? clean.slice(0, 8) : clean;
-}
-
-function branchColor(state) {
-  return BRANCH_STATE_COLORS[String(state ?? "")] ?? "var(--dim)";
-}
-
-function treeShortSha(sha) {
-  const text = String(sha ?? "");
-  return text.length > 7 ? text.slice(0, 7) : text;
-}
-
-/**
- * 关联 worktree 与子代理行：主键 row.worktree_id === branch.worktreeId（支持 1 对多），
- * 辅键仅在行没有 worktree_id 时用 branch.childId 兜底。
- */
-export function associateBranchRows(rows, branches) {
-  const rowList = Array.isArray(rows) ? rows : [];
-  const branchList = Array.isArray(branches) ? branches : [];
-  const byWorktree = new Map();
-  for (const row of rowList) {
-    const wtId = String(row?.worktree_id ?? "").trim();
-    if (!wtId) continue;
-    if (!byWorktree.has(wtId)) byWorktree.set(wtId, []);
-    byWorktree.get(wtId).push(row);
-  }
-  const out = new Map();
-  for (const branch of branchList) {
-    if (!branch) continue;
-    const wtId = String(branch.worktreeId ?? "");
-    if (!wtId) continue;
-    const matches = [...(byWorktree.get(wtId) ?? [])];
-    const childId = String(branch.childId ?? "");
-    if (childId) {
-      for (const row of rowList) {
-        if (!row) continue;
-        if (String(row.worktree_id ?? "").trim()) continue;
-        if (String(row.id ?? "") !== childId) continue;
-        if (!matches.includes(row)) matches.push(row);
-      }
-    }
-    if (matches.length) {
-      if (out.has(wtId)) {
-        for (const row of matches) {
-          if (!out.get(wtId).includes(row)) out.get(wtId).push(row);
-        }
-      } else {
-        out.set(wtId, matches);
-      }
-    }
-  }
-  return out;
-}
-
-/** 当前位置在外的 worktree 按当前会话/关联行分为 current 与 others，保持输入顺序。 */
-export function groupTreeBranches(branches, { associatedIds } = {}) {
-  const list = Array.isArray(branches) ? branches : [];
-  const hasAssoc = typeof associatedIds?.has === "function"
-    ? (id) => associatedIds.has(id)
-    : (id) => Array.isArray(associatedIds) && associatedIds.includes(id);
-  const current = [];
-  const others = [];
-  for (const branch of list) {
-    if (!branch) continue;
-    const wtId = String(branch.worktreeId ?? "");
-    if (branch.inCurrentSession || (wtId && hasAssoc(wtId))) current.push(branch);
-    else others.push(branch);
-  }
-  return { current, others };
-}
-
-function treeChainForBranch(branch, state, forkPoint, commitsUnavailable) {
-  const chain = [];
-  const commits = Array.isArray(branch.commits)
-    ? branch.commits.filter((commit) => commit && commit.sha)
-    : [];
-  const baseCommit = branch.baseCommit ? String(branch.baseCommit) : "";
-  if (branch.baseIsSynthetic && baseCommit && baseCommit !== forkPoint) {
-    chain.push({
-      type: "baseline",
-      sha: baseCommit,
-      short: treeShortSha(baseCommit),
-      label: "快照基线",
-    });
-  }
-  const omitted = Math.max(0, Number(branch.omittedCommits) || 0);
-  if (omitted > 0) {
-    chain.push({
-      type: "omitted",
-      count: omitted,
-      label: `+${omitted}`,
-      title: `另有 ${omitted} 条更早提交未展开`,
-    });
-  }
-  for (const commit of [...commits].reverse()) {
-    const sha = String(commit.sha ?? "");
-    chain.push({
-      type: "commit",
-      sha,
-      short: String(commit.short ?? treeShortSha(sha)),
-      subject: String(commit.subject ?? ""),
-      ts: Number(commit.ts) || 0,
-      isMerge: Boolean(commit.isMerge),
-    });
-  }
-  const dirtyFiles = Array.isArray(branch.dirtyFiles)
-    ? branch.dirtyFiles.map((file) => String(file ?? "")).filter(Boolean)
-    : [];
-  if (state === "active" && branch.dirty) {
-    const count = dirtyFiles.length || Math.max(0, Number(branch.changedFiles) || 0);
-    chain.push({
-      type: "dirty",
-      count,
-      files: dirtyFiles,
-      label: count > 0 ? `未提交（${count} 文件）` : "未提交",
-    });
-  } else if (state === "active" && commits.length === 0 && !commitsUnavailable) {
-    chain.push({ type: "empty", label: "暂无改动" });
-  }
-  return chain;
-}
-
-function treeNum(value) {
-  const num = Number(value);
-  if (!Number.isFinite(num)) return "0";
-  return Math.abs(num - Math.round(num)) < 0.05 ? String(Math.round(num)) : num.toFixed(1);
-}
-
-/**
- * 计算分支树画布几何坐标（纯函数，无 DOM 依赖）：
- * 主干行高 28px、泳道列宽 20px，主干 col 0，worktree 泳道 col 1..k。
- * 返回的 lanes 里包含每个分支的节点（上新下旧）、分叉线、汇入线（含同节点回环）、
- * off-window / 对象已回收标记等。
- */
-export function computeTreeLayout(treeData, options = {}) {
-  const rowHeight = Number(options.rowHeight) > 0 ? Number(options.rowHeight) : TREE_ROW_H;
-  const laneWidth = Number(options.laneWidth) > 0 ? Number(options.laneWidth) : TREE_LANE_W;
-  const padX = Number.isFinite(Number(options.padX)) ? Number(options.padX) : TREE_PAD_X;
-  const padY = Number.isFinite(Number(options.padY)) ? Number(options.padY) : TREE_PAD_Y;
-  const loopOffset = Number.isFinite(Number(options.loopOffset))
-    ? Number(options.loopOffset)
-    : TREE_LOOP_OFFSET;
-
-  const mainCommits = Array.isArray(treeData?.main?.commits) ? treeData.main.commits : [];
-  const mainHead = String(treeData?.main?.head ?? "");
-  const mainShaToIndex = new Map();
-  mainCommits.forEach((commit, index) => {
-    const sha = String(commit?.sha ?? "");
-    if (sha && !mainShaToIndex.has(sha)) mainShaToIndex.set(sha, index);
-  });
-  const branches = Array.isArray(treeData?.branches) ? treeData.branches.filter(Boolean) : [];
-
-  const drafts = branches.map((branch, index) => {
-    const state = String(branch.state ?? "");
-    const forkPoint = branch.forkPoint ? String(branch.forkPoint) : null;
-    const forkIndexRaw = forkPoint !== null && mainShaToIndex.has(forkPoint)
-      ? mainShaToIndex.get(forkPoint)
-      : -1;
-    const commitsUnavailable = Boolean(branch.commitsUnavailable);
-    const aligned = !commitsUnavailable && Boolean(branch.forkInWindow) && forkIndexRaw >= 0;
-    const chain = treeChainForBranch(branch, state, forkPoint, commitsUnavailable);
-    return {
-      branch,
-      index,
-      col: index + 1,
-      x: padX + (index + 1) * laneWidth,
-      state,
-      forkPoint,
-      forkIndexRaw,
-      aligned,
-      commitsUnavailable,
-      chain,
-    };
-  });
-
-  // 顶部预留 1 行给关联子代理 pill；对齐分支的节点尽量放在分叉点上方，确保早于主干 HEAD 的分支也有空间。
-  let maxNeed = 0;
-  let maxNonAlignedRows = 0;
-  for (const draft of drafts) {
-    if (draft.aligned) maxNeed = Math.max(maxNeed, draft.chain.length - draft.forkIndexRaw);
-    else maxNonAlignedRows = Math.max(maxNonAlignedRows, draft.chain.length);
-  }
-  const topShift = 1 + Math.max(0, maxNeed);
-  const totalRows = Math.max(1, topShift + Math.max(mainCommits.length, maxNonAlignedRows, 1));
-  const mainX = padX;
-  const gridY = (grid) => padY + (grid + 0.5) * rowHeight;
-  const bottomY = padY + totalRows * rowHeight;
-
-  const mainRows = mainCommits.map((commit, index) => {
-    const sha = String(commit?.sha ?? "");
-    return {
-      sha,
-      short: String(commit?.short ?? treeShortSha(sha)),
-      subject: String(commit?.subject ?? ""),
-      ts: Number(commit?.ts) || 0,
-      isMerge: Boolean(commit?.isMerge),
-      isHead: mainHead ? sha === mainHead : index === 0,
-      row: index,
-      grid: topShift + index,
-      x: mainX,
-      y: gridY(topShift + index),
-    };
-  });
-
-  const lanes = drafts.map((draft) => {
-    const {
-      branch, col, x, state, forkPoint, forkIndexRaw, aligned, commitsUnavailable, chain,
-    } = draft;
-    const forkGrid = aligned ? topShift + forkIndexRaw : 0;
-    const forkY = aligned ? gridY(forkGrid) : bottomY;
-    const nodes = chain.map((item, i) => {
-      const grid = aligned ? forkGrid - 1 - i : topShift + (chain.length - 1 - i);
-      return { ...item, index: i, grid, x, y: gridY(grid) };
-    });
-    const topNode = nodes.length ? nodes[nodes.length - 1] : null;
-    if (state === "active" && topNode) topNode.pulse = true;
-    const topY = topNode ? topNode.y : (aligned ? forkY : gridY(topShift));
-    const headNode = [...nodes].reverse().find((node) => node.type === "commit" || node.type === "dirty")
-      ?? topNode;
-    const headY = headNode ? headNode.y : (aligned ? forkY : gridY(topShift));
-    const pillY = Math.max(padY + rowHeight / 2, topNode ? topNode.y - rowHeight : padY + rowHeight / 2);
-
-    let fork;
-    if (aligned) {
-      const midX = (x + mainX) / 2;
-      fork = {
-        aligned: true,
-        offWindow: false,
-        unavailable: false,
-        x,
-        y: forkY,
-        targetX: mainX,
-        targetY: forkY,
-        forkPoint,
-        rowIndex: forkIndexRaw,
-        path: `M ${treeNum(x)} ${treeNum(forkY)} C ${treeNum(midX)} ${treeNum(forkY)} ${treeNum(midX)} ${treeNum(forkY)} ${treeNum(mainX)} ${treeNum(forkY)}`,
-      };
-    } else if (commitsUnavailable || !forkPoint) {
-      fork = {
-        aligned: false,
-        offWindow: false,
-        unavailable: true,
-        x,
-        y: bottomY,
-        targetX: mainX,
-        targetY: bottomY,
-        forkPoint,
-        rowIndex: -1,
-        path: null,
-        label: "提交对象已回收",
-      };
-    } else {
-      fork = {
-        aligned: false,
-        offWindow: true,
-        unavailable: false,
-        x,
-        y: bottomY,
-        targetX: mainX,
-        targetY: bottomY,
-        forkPoint,
-        rowIndex: -1,
-        path: null,
-        label: `基于 ${treeShortSha(forkPoint)}（更早）`,
-      };
-    }
-
-    let merge = null;
-    const appliedMainHead = branch.appliedMainHead ? String(branch.appliedMainHead) : null;
-    if (state === "merged") {
-      const appliedIndex = appliedMainHead !== null && mainShaToIndex.has(appliedMainHead)
-        ? mainShaToIndex.get(appliedMainHead)
-        : -1;
-      if (appliedIndex >= 0) {
-        const targetY = gridY(topShift + appliedIndex);
-        const loop = Boolean(aligned && forkPoint && appliedMainHead === forkPoint);
-        const label = `已应用到主工作区（当时主干位于 ${treeShortSha(appliedMainHead)}）`;
-        if (loop) {
-          const loopY = forkY - loopOffset;
-          merge = {
-            drawn: true,
-            inWindow: true,
-            loop: true,
-            loopY,
-            startY: loopY,
-            targetY: forkY,
-            y: loopY,
-            appliedMainHead,
-            appliedMainHeadInferred: Boolean(branch.appliedMainHeadInferred),
-            label,
-            path: `M ${treeNum(x)} ${treeNum(loopY)} C ${treeNum(x - laneWidth * 0.35)} ${treeNum(loopY)} ${treeNum(mainX + laneWidth * 0.35)} ${treeNum(forkY)} ${treeNum(mainX)} ${treeNum(forkY)}`,
-          };
-        } else {
-          merge = {
-            drawn: true,
-            inWindow: true,
-            loop: false,
-            loopY: null,
-            startY: headY,
-            targetY,
-            y: targetY,
-            appliedMainHead,
-            appliedMainHeadInferred: Boolean(branch.appliedMainHeadInferred),
-            label,
-            path: `M ${treeNum(x)} ${treeNum(headY)} C ${treeNum(x)} ${treeNum(targetY)} ${treeNum(mainX)} ${treeNum(headY)} ${treeNum(mainX)} ${treeNum(targetY)}`,
-          };
-        }
-      } else {
-        merge = {
-          drawn: false,
-          inWindow: false,
-          loop: false,
-          loopY: null,
-          startY: headY,
-          targetY: null,
-          y: null,
-          appliedMainHead,
-          appliedMainHeadInferred: Boolean(branch.appliedMainHeadInferred),
-          label: "已汇入",
-          path: null,
-        };
-      }
-    }
-
-    const railBottom = aligned ? forkY : bottomY;
-    return {
-      worktreeId: String(branch.worktreeId ?? ""),
-      branch,
-      col,
-      x,
-      state,
-      color: branchColor(state),
-      topY,
-      bottomY: railBottom,
-      pillY,
-      rail: { x, topY, bottomY: railBottom },
-      nodes,
-      headY,
-      fork,
-      merge,
-      pulse: state === "active",
-      offWindow: fork.offWindow,
-      commitsUnavailable: fork.unavailable,
-      label: String(branch.label ?? branch.worktreeId ?? ""),
-    };
-  });
-
-  return {
-    rowHeight,
-    laneWidth,
-    padX,
-    padY,
-    loopOffset,
-    mainX,
-    width: padX * 2 + (1 + branches.length) * laneWidth,
-    height: padY * 2 + totalRows * rowHeight,
-    topShift,
-    totalRows,
-    bottomY,
-    mainRows,
-    lanes,
-  };
-}
-
-function normalizeTreeCommit(raw) {
-  const sha = String(raw?.sha ?? "");
-  return {
-    sha,
-    short: String(raw?.short ?? treeShortSha(sha)),
-    subject: String(raw?.subject ?? ""),
-    ts: Number(raw?.ts) || 0,
-    isMerge: Boolean(raw?.isMerge),
-  };
-}
-
-function stringList(value) {
-  return Array.isArray(value)
-    ? value.map((item) => String(item ?? "")).filter(Boolean)
-    : [];
-}
-
-function normalizeTreeBranch(raw) {
-  const worktreeId = String(raw?.worktreeId ?? "");
-  return {
-    worktreeId,
-    branch: String(raw?.branch ?? ""),
-    state: String(raw?.state ?? ""),
-    baseCommit: raw?.baseCommit ? String(raw.baseCommit) : "",
-    headCommit: raw?.headCommit ? String(raw.headCommit) : null,
-    baseSource: String(raw?.baseSource ?? ""),
-    baseIsSynthetic: Boolean(raw?.baseIsSynthetic),
-    forkPoint: raw?.forkPoint ? String(raw.forkPoint) : null,
-    forkInWindow: Boolean(raw?.forkInWindow),
-    dirty: Boolean(raw?.dirty),
-    dirtyFiles: stringList(raw?.dirtyFiles),
-    commitsUnavailable: Boolean(raw?.commitsUnavailable),
-    omittedCommits: countOrZero(raw?.omittedCommits),
-    commits: Array.isArray(raw?.commits) ? raw.commits.map(normalizeTreeCommit) : [],
-    sessionId: raw?.sessionId ? String(raw.sessionId) : null,
-    inCurrentSession: Boolean(raw?.inCurrentSession),
-    childId: raw?.childId ? String(raw.childId) : null,
-    taskId: raw?.taskId ? String(raw.taskId) : null,
-    label: String(raw?.label ?? worktreeId),
-    writeScopes: stringList(raw?.writeScopes),
-    appliedMainHead: raw?.appliedMainHead ? String(raw.appliedMainHead) : null,
-    appliedMainHeadInferred: Boolean(raw?.appliedMainHeadInferred),
-    appliedCheckpoint: raw?.appliedCheckpoint && typeof raw.appliedCheckpoint === "object"
-      ? raw.appliedCheckpoint
-      : null,
-    changedFiles: countOrZero(raw?.changedFiles),
-    linesAdded: countOrZero(raw?.linesAdded),
-    linesDeleted: countOrZero(raw?.linesDeleted),
-    overlaps: Boolean(raw?.overlaps),
-    dirtyOverlaps: stringList(raw?.dirtyOverlaps),
-    siblingOverlaps: stringList(raw?.siblingOverlaps),
-    createdAt: String(raw?.createdAt ?? ""),
-  };
-}
-
-function normalizeTreeData(raw) {
-  if (!raw || typeof raw !== "object") {
-    return {
-      available: false,
-      reason: "invalid_response",
-      message: "分支树数据无效",
-      main: null,
-      hiddenCount: 0,
-      branches: [],
-    };
-  }
-  const mainRaw = raw.main && typeof raw.main === "object" ? raw.main : null;
-  return {
-    available: Boolean(raw.available),
-    reason: raw.reason ? String(raw.reason) : null,
-    message: raw.message ? String(raw.message) : null,
-    main: mainRaw
-      ? {
-        ref: String(mainRaw.ref ?? "HEAD"),
-        head: String(mainRaw.head ?? ""),
-        detached: Boolean(mainRaw.detached),
-        commits: Array.isArray(mainRaw.commits) ? mainRaw.commits.map(normalizeTreeCommit) : [],
-      }
-      : null,
-    hiddenCount: countOrZero(raw.hiddenCount),
-    branches: Array.isArray(raw.branches) ? raw.branches.map(normalizeTreeBranch) : [],
-  };
-}
-
-function treeStatusText(data) {
-  if (data?.message) return data.message;
-  if (data?.reason && TREE_REASON_TEXT[data.reason]) return TREE_REASON_TEXT[data.reason];
-  return "分支树暂不可用";
-}
-
-function prefersReducedMotion() {
-  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 function statusGroup(status) {
@@ -762,11 +280,12 @@ function ensureController(container) {
     session: "",
     rows: [],
     mode: getSavedMode(),
-    expandedIds: new Set(),
+    detail: null,
     selectedId: "",
+    history: null,
     pendingFocus: null, // { id, label, session } — 支持数据到达前登记待定位目标
     traces: new Map(), // childId -> TraceRunner
-    cardRefs: new Map(), // childId -> card/lane DOM refs
+    lanes: new Map(),
     elapsedBase: new Map(), // childId -> { serverElapsed, syncedAt }
     elapsedTimer: 0,
     rootEl: null,
@@ -778,21 +297,8 @@ function ensureController(container) {
     topoObserver: null,
     topoRaf: 0,
     treeEl: null,
-    treeData: null,
-    treeLayout: null,
-    treeLoading: false,
-    treeTimer: 0,
-    treeSeq: 0,
-    showClosed: Boolean(store(TREE_SHOW_CLOSED_KEY)),
-    treeShowOthers: false,
-    treeSelected: "",
-    treeScrollLeft: 0,
-    treeVisible: false,
-    progressEl: null,
     bodyEl: null,
     emptyEl: null,
-    renderedMode: "",
-    renderedEmpty: null,
   };
   controllers.set(container, ctrl);
   return ctrl;
@@ -869,12 +375,9 @@ function createTraceRunner(ctrl, row) {
     event.stopPropagation();
     openSubagentModal(row.id, ctrl.session);
   }, "sa-trace-btn");
-  const closeBtn = iconButton("close", "收起详情", (event) => {
-    event.stopPropagation();
-    toggleExpand(ctrl, row.id, false);
-  }, "sa-trace-btn");
+
   const el = h("div.sa-trace", { onclick: (event) => event.stopPropagation() },
-    h("div.sa-trace-head", {}, liveDot, titleEl, h("span.spacer"), zoomBtn, closeBtn),
+    h("div.sa-trace-head", {}, liveDot, titleEl, h("span.spacer"), zoomBtn),
     errorEl,
     logEl);
 
@@ -995,9 +498,9 @@ async function openSubagentModal(child, sessionOverride = "") {
   const box = modal("子代理内部调用", [header, log], { className: "wide", dismiss: true });
   let seen = "";
   let loadedOnce = false;
-  while (box.open) {
+  while (box.open && state.meta?.id === session) {
     const result = await api.call("subagent", { session, child, seen }).catch((error) => ({ failed: error.message }));
-    if (!box.open) break;
+    if (!box.open || state.meta?.id !== session) break;
     if (result.failed) {
       header.textContent = result.failed;
     } else if (result.items) {
@@ -1024,67 +527,6 @@ async function openSubagentModal(child, sessionOverride = "") {
   }
 }
 
-function toggleExpand(ctrl, childId, force = null, { scroll = false } = {}) {
-  const next = force === null ? !ctrl.expandedIds.has(childId) : Boolean(force);
-  ctrl.selectedId = childId;
-  if (next) {
-    ctrl.expandedIds.add(childId);
-  } else {
-    ctrl.expandedIds.delete(childId);
-    stopTrace(ctrl, childId, { remove: true });
-  }
-  const refs = ctrl.cardRefs.get(childId);
-  const row = ctrl.rows.find((r) => r.id === childId);
-  if (refs && row) {
-    applyExpandState(ctrl, refs, row);
-    if (scroll) {
-      refs.root.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
-  }
-  updateTopoSelection(ctrl);
-}
-
-function applyExpandState(ctrl, refs, row) {
-  const expanded = ctrl.expandedIds.has(row.id);
-  const selected = ctrl.selectedId === row.id;
-  refs.root.classList.toggle("is-expanded", expanded);
-  refs.root.classList.toggle("is-selected", selected);
-  refs.hit.setAttribute("aria-expanded", String(expanded));
-  if (expanded) {
-    const runner = ensureTracePolling(ctrl, row);
-    if (runner.el.parentElement !== refs.root) {
-      refs.root.append(runner.el);
-    }
-  } else {
-    const runner = ctrl.traces.get(row.id);
-    if (runner && runner.el.parentElement === refs.root) {
-      runner.el.remove();
-    }
-  }
-}
-
-function buildStepsRow(row) {
-  const trail = h("div.sa-steps-trail");
-  if (row.recentTools.length) {
-    row.recentTools.forEach((tool, idx) => {
-      if (idx > 0) trail.append(h("span.sa-step-arrow", { ariaHidden: "true" }, "→"));
-      const mark = tool.status === "running"
-        ? h("span.sa-step-spin", { ariaHidden: "true" }, "⟳")
-        : tool.status === "error" ? "✕" : "✓";
-      const tip = tool.args ? `${tool.name} ${tool.args}` : tool.name;
-      trail.append(h("span.sa-step." + tool.status, { title: tip }, mark, h("span.sa-step-name", {}, tool.name)));
-    });
-  }
-  const metaParts = [];
-  if (row.turnCount > 0) metaParts.push(`${row.turnCount} 轮`);
-  if (row.toolCount > 0) metaParts.push(`${row.toolCount} 次工具`);
-  if (row.model) metaParts.push(row.model);
-  if (row.effort) metaParts.push(row.effort);
-  const meta = h("div.sa-meta", {}, metaParts.join(" · "));
-  const show = row.recentTools.length > 0 || metaParts.length > 0;
-  return { el: h("div.sa-steps", { hidden: !show }, trail, meta), trail, meta };
-}
-
 function updateStepsRow(steps, row) {
   steps.trail.replaceChildren();
   if (row.recentTools.length) {
@@ -1100,7 +542,6 @@ function updateStepsRow(steps, row) {
   const metaParts = [];
   if (row.turnCount > 0) metaParts.push(`${row.turnCount} 轮`);
   if (row.toolCount > 0) metaParts.push(`${row.toolCount} 次工具`);
-  if (row.model) metaParts.push(row.model);
   if (row.effort) metaParts.push(row.effort);
   steps.meta.textContent = metaParts.join(" · ");
   steps.el.hidden = row.recentTools.length === 0 && metaParts.length === 0;
@@ -1122,23 +563,31 @@ function createCard(ctrl, row) {
   const liveText = h("span.sa-live-text");
   const scanTrack = h("div.sa-scan-track", { hidden: true, ariaHidden: "true" }, h("span.sa-scan-beam"));
   const liveBar = h("div.sa-live-bar", {}, h("div.sa-live-line", {}, livePrefix, liveText), scanTrack);
-  const steps = buildStepsRow(row);
+  const trail = h("div.sa-steps-trail");
+  const meta = h("div.sa-meta");
+  const steps = { trail, meta, el: h("div.sa-steps", {}, trail, meta) };
+  const modelEl = h("div.sa-model");
+  const identityEl = h("div.sa-identity");
+  const close = iconButton("close", "收起详情", () => selectAgent(ctrl, ""));
+  const hit = h("button.sa-toggle-trace", { type: "button", onclick: () => {
+    const current = ctrl.rows.find((r) => r.id === row.id);
+    if (!current) return;
+    if (ctrl.traces.has(row.id)) stopTrace(ctrl, row.id, { remove: true });
+    else ensureTracePolling(ctrl, current);
+    updateCard(ctrl, refs, current);
+  }});
+  const root = h("div.sa-card", { "data-sa-id": row.id },
+    h("div.sa-card-content", {},
+      h("div.sa-card-top", {}, h("div.sa-card-id", {}, statusEl, labelEl), close),
+      modelEl, identityEl,
+      h("div.sa-card-top", {}, roleEl, swarmEl, wtEl, staleEl, sigEl,
+        h("div.sa-card-metrics", {}, phaseEl, elapsedEl, tokensEl)),
+      descEl, liveBar, steps.el, hit));
 
-  const hit = h("button.sa-card-hit", {
-    type: "button",
-    ariaExpanded: "false",
-    onclick: () => toggleExpand(ctrl, row.id),
-  },
-  h("div.sa-card-top", {},
-    h("div.sa-card-id", {}, statusEl, labelEl, roleEl, swarmEl, wtEl, staleEl, sigEl),
-    h("div.sa-card-metrics", {}, phaseEl, elapsedEl, tokensEl)),
-  descEl,
-  liveBar,
-  steps.el);
-
-  const root = h("div.sa-card", { "data-sa-id": row.id }, hit);
   const refs = {
-    kind: "card",
+    id: row.id,
+    identityEl,
+    modelEl,
     root,
     hit,
     statusEl,
@@ -1167,20 +616,35 @@ function createCard(ctrl, row) {
 function updateCard(ctrl, refs, row) {
   const grp = statusGroup(row.status);
   refs.root.className = `sa-card is-${row.status || "idle"}`;
-  if (ctrl.expandedIds.has(row.id)) refs.root.classList.add("is-expanded");
-  if (ctrl.selectedId === row.id) refs.root.classList.add("is-selected");
+  refs.root.classList.toggle("is-selected", ctrl.selectedId === row.id);
 
   const statusKey = row.status || "idle";
   if (refs.statusKey !== statusKey) {
     refs.statusKey = statusKey;
     refs.statusEl.replaceChildren(statusGlyph(row.status));
   }
-  refs.labelEl.textContent = row.label;
+  refs.labelEl.textContent = taskName(row);
+  const model = row.modelLabel || "模型未记录";
+  if (refs.modelEl.textContent !== model) refs.modelEl.textContent = model;
+  refs.identityEl.textContent = [row.label, row.contextMode,
+    row.reviewerOf && `验收 ${row.reviewerOf}`,
+    row.historyRun && `第 ${row.historyRun} 次执行`,
+    row.spawnStep ? `派发于第 ${row.spawnStep} 步` : "",
+    row.receivedStep
+      ? row.receivedLaterRun && row.runCount > 1 && !row.historyRun
+        ? `第 ${row.runCount} 次执行回传于第 ${row.receivedStep} 步`
+        : `回传于第 ${row.receivedStep} 步`
+      : "回传未记录",
+  ].filter(Boolean).join(" · ");
   refs.roleEl.textContent = row.role;
   refs.roleEl.hidden = !row.role;
   refs.swarmEl.hidden = !(row.isSwarm && !row.label.startsWith("@"));
   if (row.worktree_id) {
-    refs.wtEl.textContent = `wt:${shortWorktree(row.worktree_id)}`;
+    const state = row.worktree_state === "applied" ? "已应用"
+      : ["", "active", "committed", "creating"].includes(row.worktree_state) ? "改动尚未应用"
+      : row.worktree_state === "discarded" ? "已丢弃"
+      : row.worktree_state === "broken" ? "已损坏" : row.worktree_state;
+    refs.wtEl.textContent = ["工作树", row.worktree_id, state].join(" · ");
     refs.wtEl.title = row.worktree_state ? `Worktree ${row.worktree_id} (${row.worktree_state})` : `Worktree ${row.worktree_id}`;
     refs.wtEl.hidden = false;
   } else {
@@ -1231,7 +695,7 @@ function updateCard(ctrl, refs, row) {
     refs.tokensEl.hidden = true;
   }
 
-  if (row.description) {
+  if (row.description && row.description !== taskName(row)) {
     refs.descEl.hidden = false;
     refs.descEl.textContent = row.description;
     refs.descEl.title = row.description;
@@ -1248,7 +712,13 @@ function updateCard(ctrl, refs, row) {
   refs.scanTrack.hidden = row.status !== "running";
 
   updateStepsRow(refs.steps, row);
-  applyExpandState(ctrl, refs, row);
+  const expanded = ctrl.traces.has(row.id);
+  refs.hit.setAttribute("aria-expanded", String(expanded));
+  refs.hit.textContent = expanded ? "收起内部调用" : "展开内部调用";
+  if (expanded) {
+    const runner = ensureTracePolling(ctrl, row);
+    if (runner.el.parentElement !== refs.root) refs.root.append(runner.el);
+  }
 }
 
 function createLane(ctrl, row) {
@@ -1263,7 +733,7 @@ function createLane(ctrl, row) {
   const hit = h("button.sa-lane-btn", {
     type: "button",
     ariaExpanded: "false",
-    onclick: () => toggleExpand(ctrl, row.id),
+    onclick: () => toggleAgent(ctrl, row.id),
   },
   h("div.sa-lane-cell.sa-col-name", {}, statusEl, nameEl, tagEl),
   h("div.sa-lane-cell.sa-col-phase", {}, phaseEl),
@@ -1292,16 +762,15 @@ function createLane(ctrl, row) {
 function updateLane(ctrl, refs, row) {
   const grp = statusGroup(row.status);
   refs.root.className = `sa-lane is-${row.status || "idle"}`;
-  if (ctrl.expandedIds.has(row.id)) refs.root.classList.add("is-expanded");
-  if (ctrl.selectedId === row.id) refs.root.classList.add("is-selected");
+  refs.root.classList.toggle("is-selected", ctrl.selectedId === row.id);
 
   const statusKey = row.status || "idle";
   if (refs.statusKey !== statusKey) {
     refs.statusKey = statusKey;
     refs.statusEl.replaceChildren(statusGlyph(row.status));
   }
-  refs.nameEl.textContent = row.label;
-  refs.nameEl.title = row.description ? `${row.label} — ${row.description}` : row.label;
+  refs.nameEl.textContent = taskName(row);
+  refs.nameEl.title = taskName(row);
   const rawTag = row.role && row.role !== row.label ? row.role : (row.worktree_id ? `wt:${shortWorktree(row.worktree_id)}` : "");
   refs.tagEl.textContent = rawTag;
   refs.tagEl.hidden = !rawTag;
@@ -1344,7 +813,7 @@ function updateLane(ctrl, refs, row) {
     refs.tokensEl.hidden = true;
   }
 
-  applyExpandState(ctrl, refs, row);
+  refs.hit.setAttribute("aria-expanded", String(ctrl.selectedId === row.id));
 }
 
 function renderHeader(ctrl) {
@@ -1373,40 +842,12 @@ function renderHeader(ctrl) {
     ? h("span.sa-total-tokens", { title: `累计 ${totalTokens} tokens` }, `${formatTokens(totalTokens)} tok`)
     : null;
 
-  const switcher = h("div.sa-mode-switch", { role: "tablist", ariaLabel: "子代理视图模式" },
-    ...MODES.map(([id, label]) =>
-      h("button.sa-mode-btn" + (ctrl.mode === id ? ".active" : ""), {
-        type: "button",
-        role: "tab",
-        ariaSelected: String(ctrl.mode === id),
-        onclick: () => switchMode(ctrl, id),
-      }, label)));
-
-  ctrl.headerEl.replaceChildren(
-    h("div.sa-summary", {}, summaryPill, tokenBadge),
-    switcher);
-}
-
-function renderProgress(ctrl) {
-  const rows = ctrl.rows;
-  const total = rows.length;
-  if (!total) {
-    ctrl.progressEl.hidden = true;
-    return;
-  }
-  const completed = rows.filter((r) => r.status === "completed").length;
-  const running = rows.filter((r) => r.status === "running").length;
-  const errored = rows.filter((r) => r.status === "failed" || r.status === "timeout" || r.status === "cancelled").length;
-  const pct = Math.round((completed / total) * 100);
-  ctrl.progressEl.hidden = false;
-  ctrl.progressEl.replaceChildren(
-    h("div.sa-progress-head", {},
-      h("span.sa-progress-label", {}, `完成进度 ${completed}/${total}`),
-      h("span.sa-progress-pct", {}, `${pct}%`)),
-    h("div.sa-progress-track", { role: "progressbar", ariaValueNow: String(completed), ariaValueMax: String(total) },
-      completed > 0 ? h("span.sa-progress-seg.done", { style: `width:${(completed / total) * 100}%` }) : null,
-      running > 0 ? h("span.sa-progress-seg.running", { style: `width:${(running / total) * 100}%` }) : null,
-      errored > 0 ? h("span.sa-progress-seg.error", { style: `width:${(errored / total) * 100}%` }) : null));
+  ctrl.summary.replaceChildren(summaryPill, tokenBadge ?? "");
+  ctrl.tabs.forEach((tab, index) => {
+    const active = MODES[index][0] === ctrl.mode;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
 }
 
 function drawTopoLines(ctrl) {
@@ -1438,7 +879,7 @@ function drawTopoLines(ctrl) {
       : (st === "failed" || st === "timeout" || st === "cancelled") ? "sa-flow-line error"
       : "sa-flow-line";
     paths.push(svgEl("path", {
-      class: cls,
+      class: cls + (pill.dataset.saId === ctrl.selectedId ? " is-selected" : ""),
       d: `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${midY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`,
     }));
   }
@@ -1453,17 +894,8 @@ function scheduleTopoLines(ctrl) {
   });
 }
 
-function updateTopoSelection(ctrl) {
-  if (!ctrl.topoNodesEl) return;
-  for (const pill of ctrl.topoNodesEl.querySelectorAll(".sa-topo-node")) {
-    const id = pill.dataset.saId;
-    pill.classList.toggle("is-expanded", ctrl.expandedIds.has(id));
-    pill.classList.toggle("is-selected", ctrl.selectedId === id);
-  }
-}
-
 function renderTopo(ctrl) {
-  const showTopo = (ctrl.mode === "hybrid" || ctrl.mode === "dsh") && ctrl.rows.length > 0;
+  const showTopo = ctrl.mode === "dsh" && ctrl.rows.length > 0;
   ctrl.topoEl.hidden = !showTopo;
   if (!showTopo) {
     stopTopoObserver(ctrl);
@@ -1474,21 +906,6 @@ function renderTopo(ctrl) {
   const countNode = $(".sa-topo-master-count", ctrl.topoMaster);
   if (countNode) countNode.textContent = String(ctrl.rows.length);
 
-  ctrl.topoNodesEl.replaceChildren(...ctrl.rows.map((row) => {
-    const pill = h("button.sa-topo-node.is-" + (row.status || "idle"), {
-      type: "button",
-      "data-sa-id": row.id,
-      "data-status": row.status || "",
-      title: `${row.label}${row.description ? " · " + row.description : ""}\n点击定位并展开详情`,
-      onclick: () => toggleExpand(ctrl, row.id, true, { scroll: true }),
-    },
-    statusGlyph(row.status),
-    h("span.sa-topo-label", {}, row.label));
-    if (ctrl.expandedIds.has(row.id)) pill.classList.add("is-expanded");
-    if (ctrl.selectedId === row.id) pill.classList.add("is-selected");
-    return pill;
-  }));
-
   if (!ctrl.topoObserver && typeof ResizeObserver === "function") {
     ctrl.topoObserver = new ResizeObserver(() => scheduleTopoLines(ctrl));
     ctrl.topoObserver.observe(ctrl.topoEl);
@@ -1496,482 +913,13 @@ function renderTopo(ctrl) {
   scheduleTopoLines(ctrl);
 }
 
-function treePillStats(branch) {
-  if (branch.state === "active" && branch.dirty) {
-    const count = branch.dirtyFiles?.length || branch.changedFiles || 0;
-    return count > 0 ? `未提交 ${count}` : "未提交";
-  }
-  if (branch.linesAdded || branch.linesDeleted) {
-    return `+${branch.linesAdded}/-${branch.linesDeleted}`;
-  }
-  if (branch.changedFiles > 0) return `${branch.changedFiles} 文件`;
-  return "";
-}
-
-function treePillOverlapCount(branch) {
-  const count = (branch.dirtyOverlaps?.length || 0) + (branch.siblingOverlaps?.length || 0);
-  return count > 0 ? count : branch.overlaps ? 1 : 0;
-}
-
-function treePillLabel(branch) {
-  const id = shortWorktree(branch.worktreeId) || "worktree";
-  return id;
-}
-
-function treePillTitle(branch, matches) {
-  const lines = [
-    `${branch.label || branch.worktreeId}（${branch.branch || "detached"}）`,
-    `状态：${BRANCH_STATE_LABELS[branch.state] || branch.state || "未知"}`,
-  ];
-  if (branch.headCommit) lines.push(`HEAD：${treeShortSha(branch.headCommit)}`);
-  if (branch.forkPoint) lines.push(`分叉点：${treeShortSha(branch.forkPoint)}${branch.forkInWindow ? "" : "（窗口外）"}`);
-  if (branch.omittedCommits > 0) lines.push(`另有 ${branch.omittedCommits} 条更早提交未展开`);
-  if (branch.commitsUnavailable) lines.push("提交对象已回收");
-  if (branch.dirty && branch.dirtyFiles?.length) {
-    lines.push(`未提交文件：${branch.dirtyFiles.slice(0, 6).join(", ")}${branch.dirtyFiles.length > 6 ? " …" : ""}`);
-  }
-  const overlaps = treePillOverlapCount(branch);
-  if (overlaps > 0) {
-    const detail = [...(branch.dirtyOverlaps ?? []), ...(branch.siblingOverlaps ?? [])].slice(0, 6).join(", ");
-    lines.push(`重叠告警：${overlaps} 处${detail ? `（${detail}）` : ""}`);
-  }
-  if (matches?.length) lines.push(`关联子代理：${matches.map((row) => row.label).join(", ")}`);
-  return lines.join("\n");
-}
-
-function escapeTreeAttr(value) {
-  const text = String(value ?? "");
-  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(text);
-  return text.replace(/["\\]/g, "\\$&");
-}
-
-function highlightLaneDom(ctrl, hoverWorktreeId = "") {
-  if (!ctrl.treeEl) return;
-  for (const el of ctrl.treeEl.querySelectorAll("[data-tree-lane]")) {
-    const laneId = el.dataset?.treeLane ?? "";
-    el.classList.toggle("is-hover", Boolean(hoverWorktreeId) && laneId === hoverWorktreeId);
-    el.classList.toggle("is-selected", Boolean(ctrl.treeSelected) && laneId === ctrl.treeSelected);
-  }
-  for (const el of ctrl.treeEl.querySelectorAll(".sa-tree-index-pill")) {
-    const laneId = el.dataset?.treeLane ?? "";
-    el.classList.toggle("is-hover", Boolean(hoverWorktreeId) && laneId === hoverWorktreeId);
-    el.classList.toggle("is-selected", Boolean(ctrl.treeSelected) && laneId === ctrl.treeSelected);
-  }
-}
-
-function handleTreeBranchSelect(ctrl, branch, matches = []) {
-  const wtId = String(branch.worktreeId ?? "");
-  ctrl.treeSelected = wtId;
-  renderTree(ctrl);
-  const lane = ctrl.treeLayout?.lanes?.find((item) => item.worktreeId === wtId);
-  const lanesEl = ctrl.treeEl ? $(".sa-tree-lanes", ctrl.treeEl) : null;
-  if (lanesEl && lane) {
-    const width = Number(lanesEl.clientWidth) || 0;
-    const target = Math.max(0, lane.x - width / 2);
-    if (typeof lanesEl.scrollTo === "function") {
-      lanesEl.scrollTo({ left: target, behavior: prefersReducedMotion() ? "auto" : "smooth" });
-    } else {
-      lanesEl.scrollLeft = target;
-    }
-    ctrl.treeScrollLeft = target;
-  }
-  const laneEl = ctrl.treeEl?.querySelector?.(
-    `[data-tree-lane="${escapeTreeAttr(wtId)}"][data-tree-top="1"]`,
-  ) ?? ctrl.treeEl?.querySelector?.(`[data-tree-lane="${escapeTreeAttr(wtId)}"]`);
-  laneEl?.scrollIntoView?.({
-    block: "nearest",
-    inline: "nearest",
-    behavior: prefersReducedMotion() ? "auto" : "smooth",
-  });
-  highlightLaneDom(ctrl, "");
-  if (matches.length) {
-    matches.forEach((row, index) => {
-      toggleExpand(ctrl, row.id, true, { scroll: index === 0 });
-    });
-  }
-}
-
-function countSharedWorkspaceRows(ctrl, associated) {
-  const linked = new Set();
-  for (const matches of associated.values()) {
-    for (const row of matches) linked.add(row.id);
-  }
-  return ctrl.rows.filter((row) => !String(row.worktree_id ?? "").trim() && !linked.has(row.id)).length;
-}
-
-function buildTreeToolbar(ctrl, data) {
-  const hidden = countOrZero(data?.hiddenCount);
-  const toggle = h("button.sa-tree-toggle" + (ctrl.showClosed ? ".active" : ""), {
-    type: "button",
-    ariaPressed: String(Boolean(ctrl.showClosed)),
-    title: "包含已汇入与已丢弃的历史 worktree",
-    onclick: () => {
-      ctrl.showClosed = Boolean(store(TREE_SHOW_CLOSED_KEY, !ctrl.showClosed));
-      renderTree(ctrl);
-      fetchSubagentTree(ctrl);
-    },
-  }, ctrl.showClosed ? "隐藏已汇入/丢弃" : `显示已汇入/丢弃${hidden > 0 ? ` (${hidden})` : ""}`);
-  const refreshBtn = iconButton("refresh", "刷新分支树", () => {
-    fetchSubagentTree(ctrl);
-  }, "sa-tree-refresh");
-  return h("div.sa-tree-toolbar", {},
-    h("span.sa-tree-title", {}, "分支树"),
-    hidden > 0 && !ctrl.showClosed
-      ? h("span.sa-tree-hidden-hint", { title: "开启「显示已汇入/丢弃」可查看" }, `已隐藏 ${hidden}`)
-      : null,
-    h("span.spacer"),
-    toggle,
-    refreshBtn);
-}
-
-function buildTreeIndex(ctrl, { current, others, associated }) {
-  const pillFor = (branch) => {
-    const wtId = String(branch.worktreeId ?? "");
-    const matches = associated.get(wtId) ?? [];
-    const state = String(branch.state ?? "");
-    const stats = treePillStats(branch);
-    const overlaps = treePillOverlapCount(branch);
-    const pill = h(`button.sa-tree-index-pill.is-${state || "unknown"}` + (ctrl.treeSelected === wtId ? ".is-selected" : ""), {
-      type: "button",
-      "data-tree-lane": wtId,
-      title: treePillTitle(branch, matches),
-      ariaPressed: String(ctrl.treeSelected === wtId),
-      onclick: () => handleTreeBranchSelect(ctrl, branch, matches),
-      onmouseenter: () => highlightLaneDom(ctrl, wtId),
-      onmouseleave: () => highlightLaneDom(ctrl, ""),
-    },
-    h("span.sa-tree-dot", { ariaHidden: "true" }),
-    h("span.sa-tree-pill-id", {}, treePillLabel(branch)),
-    h("span.sa-tree-pill-state", {}, BRANCH_STATE_LABELS[state] || state || "未知"),
-    stats ? h("span.sa-tree-pill-stats", {}, stats) : null,
-    overlaps > 0 ? h("span.sa-tree-pill-warn", { title: "存在路径重叠告警" }, "⚠") : null);
-    return pill;
-  };
-  const wrap = h("div.sa-tree-index", {});
-  wrap.append(h("span.sa-tree-index-label", {}, "分支索引"));
-  for (const branch of current) wrap.append(pillFor(branch));
-  if (others.length) {
-    wrap.append(h("button.sa-tree-others-toggle", {
-      type: "button",
-      ariaExpanded: String(Boolean(ctrl.treeShowOthers)),
-      onclick: () => {
-        ctrl.treeShowOthers = !ctrl.treeShowOthers;
-        renderTree(ctrl);
-      },
-    }, h("span.sa-tree-others-chevron", { ariaHidden: "true" }, ctrl.treeShowOthers ? "▾" : "▸"),
-    ` 其他会话/CLI worktree (${others.length})`));
-    if (ctrl.treeShowOthers) {
-      for (const branch of others) wrap.append(pillFor(branch));
-    }
-  }
-  return wrap;
-}
-
-function buildTreeSvgNode(group, lane, node) {
-  const nodeEl = svgEl("g", {
-    class: `sa-tree-node type-${node.type}${node.pulse ? " is-active" : ""}${node.type === "commit" && node.isMerge ? " is-merge" : ""}${node.index === lane.nodes.length - 1 ? " is-top" : ""}`,
-    "data-tree-lane": lane.worktreeId,
-    "data-node-type": node.type,
-    ...(node.index === lane.nodes.length - 1 ? { "data-tree-top": "1" } : {}),
-  });
-  const pulse = () => svgEl("circle", {
-    class: "sa-tree-node-pulse", cx: node.x, cy: node.y, r: 6.5,
-  });
-  const label = (text) => {
-    const textEl = svgEl("text", { class: "sa-tree-node-label", x: node.x + 6, y: node.y + 3 });
-    textEl.textContent = text;
-    return textEl;
-  };
-  const title = (text) => {
-    if (!text) return null;
-    const titleEl = svgEl("title");
-    titleEl.textContent = text;
-    return titleEl;
-  };
-  if (node.type === "commit") {
-    if (node.pulse) nodeEl.append(pulse());
-    nodeEl.append(svgEl("circle", {
-      class: "sa-tree-node-dot", cx: node.x, cy: node.y, r: node.isMerge ? 3.8 : 3.2,
-    }));
-    nodeEl.append(title(`${node.short} ${node.subject}`));
-  } else if (node.type === "dirty") {
-    if (node.pulse) nodeEl.append(pulse());
-    nodeEl.append(svgEl("circle", {
-      class: "sa-tree-node-dot is-dirty", cx: node.x, cy: node.y, r: 3.6,
-    }));
-    nodeEl.append(label(node.label));
-    const fileText = node.files?.length ? `\n${node.files.slice(0, 6).join("\n")}` : "";
-    nodeEl.append(title(`${node.label}${fileText}`));
-  } else if (node.type === "omitted") {
-    nodeEl.append(svgEl("circle", {
-      class: "sa-tree-node-dot is-omitted", cx: node.x, cy: node.y, r: 4.4,
-    }));
-    nodeEl.append(label(node.label));
-    nodeEl.append(title(node.title || `另有 ${node.count} 条更早提交未展开`));
-  } else if (node.type === "baseline") {
-    nodeEl.append(svgEl("circle", {
-      class: "sa-tree-node-dot is-baseline", cx: node.x, cy: node.y, r: 3.4,
-    }));
-    nodeEl.append(label("快照基线"));
-    nodeEl.append(title(`快照基线 ${node.short}`));
-  } else if (node.type === "empty") {
-    nodeEl.append(svgEl("circle", {
-      class: "sa-tree-node-dot is-empty", cx: node.x, cy: node.y, r: 2.8,
-    }));
-    nodeEl.append(label(node.label));
-  }
-  group.append(nodeEl);
-}
-
-function buildTreeBoard(ctrl, { layout, data, associated }) {
-  ctrl.treeLayout = layout;
-  const svg = svgEl("svg", {
-    class: "sa-tree-svg",
-    width: layout.width,
-    height: layout.height,
-    viewBox: `0 0 ${layout.width} ${layout.height}`,
-    "aria-hidden": "true",
-  });
-  if (layout.mainRows.length >= 2) {
-    svg.append(svgEl("line", {
-      class: "sa-tree-main-rail",
-      x1: layout.mainX, y1: layout.mainRows[0].y,
-      x2: layout.mainX, y2: layout.mainRows[layout.mainRows.length - 1].y,
-    }));
-  }
-  for (const row of layout.mainRows) {
-    if (row.isHead) {
-      svg.append(svgEl("circle", {
-        class: "sa-tree-main-ring", cx: row.x, cy: row.y, r: 6,
-      }));
-    }
-    svg.append(svgEl("circle", {
-      class: `sa-tree-main-node${row.isMerge ? " is-merge" : ""}${row.isHead ? " is-head" : ""}`,
-      cx: row.x, cy: row.y, r: row.isMerge ? 4 : 3.4,
-    }));
-  }
-  for (const lane of layout.lanes) {
-    const group = svgEl("g", {
-      class: `sa-tree-lane is-${lane.state || "unknown"}${lane.offWindow || lane.commitsUnavailable ? " is-extended" : ""}`,
-      "data-tree-lane": lane.worktreeId,
-    });
-    group.append(svgEl("line", {
-      class: `sa-tree-rail${lane.state === "discarded" ? " is-discarded" : ""}${lane.offWindow || lane.commitsUnavailable ? " is-extended" : ""}`,
-      x1: lane.x, y1: Math.min(lane.topY, lane.bottomY), x2: lane.x, y2: lane.bottomY,
-    }));
-    if (lane.fork?.path) {
-      group.append(svgEl("path", { class: "sa-tree-fork-path", d: lane.fork.path }));
-    } else if (lane.fork?.label) {
-      const marker = svgEl("text", {
-        class: "sa-tree-marker-text", x: lane.x + 5, y: Math.max(layout.padY + 10, lane.bottomY - 4),
-      });
-      marker.textContent = lane.fork.label;
-      group.append(marker);
-    }
-    if (lane.merge?.drawn && lane.merge.path) {
-      const mergePath = svgEl("path", {
-        class: `sa-tree-merge-path${lane.merge.loop ? " is-loop" : ""}`,
-        d: lane.merge.path,
-      });
-      const titleEl = svgEl("title");
-      titleEl.textContent = lane.merge.label;
-      mergePath.append(titleEl);
-      group.append(mergePath);
-    }
-    for (const node of lane.nodes) buildTreeSvgNode(group, lane, node);
-    svg.append(group);
-  }
-
-  const canvas = h("div.sa-tree-canvas", {
-    style: `width:${layout.width}px;height:${layout.height}px`,
-  });
-  canvas.append(svg);
-  for (const lane of layout.lanes) {
-    const matches = associated.get(lane.worktreeId) ?? [];
-    if (!matches.length) continue;
-    const pills = h("div.sa-tree-pills", {
-      style: `left:${lane.x + 4}px;top:${lane.pillY}px`,
-    });
-    for (const row of matches) {
-      pills.append(h(`button.sa-tree-agent-pill.is-${row.status || "idle"}`, {
-        type: "button",
-        title: `${row.label}${row.description ? " · " + row.description : ""}\n点击展开并定位子代理卡片`,
-        onclick: (event) => {
-          event?.stopPropagation?.();
-          ctrl.treeSelected = lane.worktreeId;
-          highlightLaneDom(ctrl, "");
-          toggleExpand(ctrl, row.id, true, { scroll: true });
-        },
-      }, statusGlyph(row.status), h("span.sa-tree-pill-label", {}, row.label)));
-    }
-    canvas.append(pills);
-  }
-
-  const lanesWrap = h("div.sa-tree-lanes", {
-    onscroll: (event) => {
-      ctrl.treeScrollLeft = event?.currentTarget?.scrollLeft ?? 0;
-    },
-  }, canvas);
-  const mainCol = h("div.sa-tree-main", { style: `height:${layout.height}px` });
-  const mainRef = data?.main?.ref || "HEAD";
-  mainCol.append(h("div.sa-tree-main-head", {
-    title: `主干 ${mainRef}`,
-  }, `${mainRef}${data?.main?.detached ? " · detached" : ""}`));
-  for (const row of layout.mainRows) {
-    mainCol.append(h("div.sa-tree-main-row" + (row.isHead ? ".is-head" : "") + (row.isMerge ? ".is-merge" : ""), {
-      style: `top:${row.y - layout.rowHeight / 2}px;height:${layout.rowHeight}px`,
-      title: `${row.sha}\n${row.subject}`,
-    },
-    h("span.sa-tree-main-sha", {}, row.short || treeShortSha(row.sha)),
-    h("span.sa-tree-main-subject", {}, row.subject || "(无提交说明)")));
-  }
-  if (!layout.mainRows.length) {
-    mainCol.append(h("div.sa-tree-main-empty", {}, "主干暂无提交"));
-  }
-  return h("div.sa-tree-body", {}, lanesWrap, mainCol);
-}
-
-function renderTree(ctrl) {
-  if (!ctrl.treeEl) return;
-  if (ctrl.mode !== "tree") {
-    ctrl.treeEl.hidden = true;
-    return;
-  }
-  ctrl.treeEl.hidden = false;
-  const prevLanes = $(".sa-tree-lanes", ctrl.treeEl);
-  const prevScrollLeft = prevLanes ? prevLanes.scrollLeft : ctrl.treeScrollLeft;
-  const data = ctrl.treeData;
-  const branches = data?.available && Array.isArray(data.branches) ? data.branches : [];
-  const toolbar = buildTreeToolbar(ctrl, data);
-  if (!data || !data.available) {
-    ctrl.treeEl.replaceChildren(
-      toolbar,
-      h("p.sa-tree-note", { role: "status" }, data ? treeStatusText(data) : "正在加载分支树…"),
-    );
-    return;
-  }
-  if (!branches.length) {
-    const hidden = countOrZero(data.hiddenCount);
-    const text = !ctrl.showClosed && hidden > 0
-      ? `已隐藏 ${hidden} 个已汇入/丢弃分支，可开启「显示已汇入/丢弃」查看`
-      : "仓库暂无 worktree 分支";
-    ctrl.treeEl.replaceChildren(toolbar, h("p.sa-tree-note", { role: "status" }, text));
-    return;
-  }
-  const associated = associateBranchRows(ctrl.rows, branches);
-  const associatedIds = new Set(associated.keys());
-  const { current, others } = groupTreeBranches(branches, { associatedIds });
-  const visibleBranches = [...current, ...(ctrl.treeShowOthers ? others : [])];
-  const indexEl = buildTreeIndex(ctrl, { current, others, associated });
-  const sharedCount = countSharedWorkspaceRows(ctrl, associated);
-  const sharedEl = sharedCount > 0
-    ? h("div.sa-tree-shared", {},
-      h("span.sa-tree-shared-dot", { ariaHidden: "true" }),
-      `另有 ${sharedCount} 个共享工作区子代理（未独立建分支，见下方卡片）`)
-    : null;
-  if (!visibleBranches.length) {
-    ctrl.treeEl.replaceChildren(
-      toolbar,
-      indexEl,
-      h("p.sa-tree-note", { role: "status" }, "当前会话没有匹配的分支，展开「其他会话/CLI worktree」可查看仓库其余 worktree"),
-      sharedEl,
-    );
-    return;
-  }
-  const layout = computeTreeLayout({ ...data, branches: visibleBranches });
-  const board = buildTreeBoard(ctrl, { layout, data, associated });
-  ctrl.treeEl.replaceChildren(toolbar, indexEl, board, sharedEl);
-  const lanesEl = $(".sa-tree-lanes", ctrl.treeEl);
-  if (lanesEl) lanesEl.scrollLeft = prevScrollLeft || 0;
-  highlightLaneDom(ctrl, "");
-}
-
-function canFetchTree(ctrl) {
-  return Boolean(ctrl && ctrl.mode === "tree" && ctrl.container && ctrl.container.offsetParent !== null);
-}
-
-function scheduleTreeRefresh(ctrl, delay = TREE_DEBOUNCE_MS) {
-  if (!ctrl || !canFetchTree(ctrl)) return;
-  if (ctrl.treeTimer) clearTimeout(ctrl.treeTimer);
-  ctrl.treeTimer = setTimeout(() => {
-    ctrl.treeTimer = 0;
-    fetchSubagentTree(ctrl);
-  }, Math.max(0, Number(delay) || 0));
-}
-
-async function fetchSubagentTree(ctrl) {
-  if (!ctrl || !canFetchTree(ctrl)) return null;
-  const session = ctrl.session || state.meta?.id || "";
-  if (!session) return null;
-  if (ctrl.treeTimer) {
-    clearTimeout(ctrl.treeTimer);
-    ctrl.treeTimer = 0;
-  }
-  const seq = ++ctrl.treeSeq;
-  if (!ctrl.treeData) renderTree(ctrl);
-  let data;
-  try {
-    const raw = await api.call("worktree.tree", {
-      session,
-      includeAll: ctrl.showClosed,
-      mainLimit: 20,
-      branchLimit: 50,
-    });
-    data = normalizeTreeData(raw);
-  } catch (error) {
-    data = {
-      available: false,
-      reason: "rpc_failed",
-      message: `分支树加载失败：${error?.message || "请求异常"}`,
-      main: null,
-      hiddenCount: 0,
-      branches: [],
-    };
-  }
-  if (seq !== ctrl.treeSeq || ctrl.session !== session) return null;
-  if (!ctrl.container?.isConnected) return null;
-  ctrl.treeLoading = false;
-  ctrl.treeData = data;
-  if (ctrl.mode !== "tree") return data;
-  renderTree(ctrl);
-  syncBody(ctrl);
-  return data;
-}
-
-/** 拉取当前会话的 worktree 树（tree 模式且面板可见时才发 RPC）；默认立即执行。 */
-export function refreshSubagentTree(container, { force = true } = {}) {
-  if (!container) return Promise.resolve(null);
-  const ctrl = ensureController(container);
-  if (!ctrl.session) ctrl.session = state.meta?.id ?? "";
-  if (!canFetchTree(ctrl)) return Promise.resolve(null);
-  if (!force) {
-    scheduleTreeRefresh(ctrl, TREE_DEBOUNCE_MS);
-    return Promise.resolve(null);
-  }
-  if (ctrl.treeTimer) {
-    clearTimeout(ctrl.treeTimer);
-    ctrl.treeTimer = 0;
-  }
-  return fetchSubagentTree(ctrl);
-}
-
-function resetTreeState(ctrl) {
-  ctrl.treeSeq += 1;
-  if (ctrl.treeTimer) {
-    clearTimeout(ctrl.treeTimer);
-    ctrl.treeTimer = 0;
-  }
-  ctrl.treeData = null;
-  ctrl.treeLoading = false;
-  ctrl.treeSelected = "";
-  ctrl.treeShowOthers = false;
-  ctrl.treeScrollLeft = 0;
-  ctrl.treeLayout = null;
-  ctrl.treeVisible = false;
-}
-
 function buildShell(ctrl) {
-  ctrl.headerEl = h("div.sa-header");
+  ctrl.summary = h("div.sa-summary");
+  ctrl.tabs = MODES.map(([id, label]) => h("button.sa-mode-btn", {
+    type: "button", role: "tab", onclick: () => switchMode(ctrl, id),
+  }, label));
+  ctrl.headerEl = h("div.sa-header", {}, ctrl.summary,
+    h("div.sa-mode-switch", { role: "tablist", ariaLabel: "子代理视图模式" }, ...ctrl.tabs));
   ctrl.topoSvg = svgEl("svg", { class: "sa-topo-svg", "aria-hidden": "true" });
   ctrl.topoMaster = h("div.sa-topo-master", {},
     h("span.sa-topo-master-dot", { ariaHidden: "true" }),
@@ -1983,133 +931,169 @@ function buildShell(ctrl) {
     h("div.sa-topo-master-row", {}, ctrl.topoMaster),
     ctrl.topoNodesEl);
   ctrl.treeEl = h("div.sa-tree", { hidden: true });
-  ctrl.progressEl = h("div.sa-progress", { hidden: true });
-  ctrl.bodyEl = h("div.sa-body");
   ctrl.emptyEl = h("div.sa-empty", { hidden: true },
     h("div.sa-empty-icon", { ariaHidden: "true" }, icon("agents")),
     h("div.sa-empty-title", {}, "还没有子代理"),
     h("p.sa-empty-hint", {}, "主代理委派子任务或使用 /swarm 时，实时进度与内部调用会显示在这里。"));
-  ctrl.rootEl = h("div.sa-root", {},
-    ctrl.headerEl,
-    h("div.sa-scroll", {}, ctrl.topoEl, ctrl.treeEl, ctrl.progressEl, ctrl.bodyEl, ctrl.emptyEl));
+  ctrl.list = h("div.sa-lanes");
+  ctrl.bodyEl = h("div.sa-table", {},
+    h("div.sa-table-head", {},
+      h("span.sa-col-name", {}, "代理"), h("span.sa-col-phase", {}, "阶段"),
+      h("span.sa-col-action", {}, "实时动作"), h("span.sa-col-metrics", {}, "耗时 / Tok")),
+    ctrl.list);
+  ctrl.detailEl = h("div.sa-detail", { hidden: true });
+  ctrl.rootEl = h("div.sa-root", { onkeydown: (event) => {
+    if (event.key !== "Escape" || !ctrl.selectedId) return;
+    event.stopPropagation();
+    event.preventDefault();
+    selectAgent(ctrl, "");
+  }}, ctrl.headerEl,
+  h("div.sa-scroll", {}, ctrl.topoEl, ctrl.bodyEl, ctrl.emptyEl, ctrl.treeEl), ctrl.detailEl);
   ctrl.container.replaceChildren(ctrl.rootEl);
 }
 
-function syncBody(ctrl) {
-  const modeChanged = ctrl.renderedMode !== ctrl.mode;
-  const isEmpty = ctrl.rows.length === 0;
-  if (isEmpty) {
-    ctrl.bodyEl.hidden = true;
-    ctrl.emptyEl.hidden = ctrl.mode === "tree";
-    ctrl.progressEl.hidden = true;
-    ctrl.topoEl.hidden = true;
-    stopTopoObserver(ctrl);
-    ctrl.cardRefs.clear();
-    ctrl.bodyEl.replaceChildren();
-    ctrl.renderedMode = ctrl.mode;
-    ctrl.renderedEmpty = true;
-    return;
+function syncDesk(ctrl) {
+  const tree = ctrl.mode === "tree";
+  ctrl.bodyEl.hidden = tree || !ctrl.rows.length;
+  ctrl.emptyEl.hidden = tree || !!ctrl.rows.length;
+  const ids = new Set(ctrl.rows.map((row) => row.id));
+  for (const [id, refs] of ctrl.lanes) {
+    if (ids.has(id)) continue;
+    refs.root.remove();
+    refs.pill.remove();
+    ctrl.lanes.delete(id);
   }
-  ctrl.bodyEl.hidden = false;
-  ctrl.emptyEl.hidden = true;
-
-  const targetKind = ctrl.mode === "dsh" ? "lane" : "card";
-  if (modeChanged || ctrl.renderedEmpty === true) {
-    // 切换模式时重建卡片/泳道外壳，但保留已展开的 runner.el 与轮询状态
-    ctrl.cardRefs.clear();
-    if (ctrl.mode === "dsh") {
-      const table = h("div.sa-table", {},
-        h("div.sa-table-head", {},
-          h("span.sa-col-name", {}, "代理"),
-          h("span.sa-col-phase", {}, "阶段"),
-          h("span.sa-col-action", {}, "实时动作"),
-          h("span.sa-col-metrics", {}, "耗时 / Tok")));
-      const list = h("div.sa-lanes");
-      table.append(list);
-      ctrl.bodyEl.replaceChildren(table);
+  if (tree) return;
+  ctrl.rows.forEach((row, index) => {
+    let refs = ctrl.lanes.get(row.id);
+    if (!refs) {
+      refs = createLane(ctrl, row);
+      refs.pill = h("button.sa-topo-node", {
+        type: "button", onclick: () => toggleAgent(ctrl, row.id),
+      });
+      refs.pill.dataset.saId = row.id;
+      ctrl.lanes.set(row.id, refs);
     } else {
-      ctrl.bodyEl.replaceChildren(h("div.sa-cards"));
-    }
-    ctrl.renderedMode = ctrl.mode;
-    ctrl.renderedEmpty = false;
-  }
-
-  const host = ctrl.mode === "dsh" ? $(".sa-lanes", ctrl.bodyEl) : $(".sa-cards", ctrl.bodyEl);
-  if (!host) return;
-
-  const nextIds = new Set(ctrl.rows.map((r) => r.id));
-  for (const [id, refs] of [...ctrl.cardRefs.entries()]) {
-    if (!nextIds.has(id)) {
-      refs.root.remove();
-      ctrl.cardRefs.delete(id);
-    }
-  }
-  for (const [id] of [...ctrl.traces.entries()]) {
-    if (!nextIds.has(id)) {
-      stopTrace(ctrl, id, { remove: true });
-      ctrl.expandedIds.delete(id);
-    }
-  }
-
-  const orderedNodes = [];
-  for (const row of ctrl.rows) {
-    let refs = ctrl.cardRefs.get(row.id);
-    if (!refs || refs.kind !== targetKind) {
-      refs = targetKind === "lane" ? createLane(ctrl, row) : createCard(ctrl, row);
-      ctrl.cardRefs.set(row.id, refs);
-    } else if (targetKind === "lane") {
       updateLane(ctrl, refs, row);
-    } else {
-      updateCard(ctrl, refs, row);
     }
-    orderedNodes.push(refs.root);
-  }
+    const pill = refs.pill;
+    const selected = row.id === ctrl.selectedId;
+    const name = taskName(row);
+    if (pill.dataset.status !== row.status || pill.title !== name) {
+      pill.title = name;
+      pill.dataset.status = row.status;
+      pill.className = `sa-topo-node is-${row.status || "idle"}`;
+      pill.replaceChildren(statusGlyph(row.status), h("span.sa-topo-label", {}, name));
+    }
+    pill.classList.toggle("is-selected", selected);
+    pill.setAttribute("aria-expanded", String(selected));
+    for (const [host, node] of [[ctrl.topoNodesEl, pill], [ctrl.list, refs.root]]) {
+      if (host.children[index] !== node) host.insertBefore(node, host.children[index] ?? null);
+    }
+  });
+}
 
-  // 仅在顺序变化时重排 DOM，最大限度保留动画相位与焦点
-  let needsReorder = host.children.length !== orderedNodes.length;
-  if (!needsReorder) {
-    for (let i = 0; i < orderedNodes.length; i++) {
-      if (host.children[i] !== orderedNodes[i]) {
-        needsReorder = true;
-        break;
-      }
-    }
+function syncDetail(ctrl) {
+  const current = ctrl.rows.find((item) => item.id === ctrl.selectedId);
+  if (!current) {
+    ctrl.selectedId = "";
+    ctrl.history = null;
   }
-  if (needsReorder) {
-    orderedNodes.forEach((node, idx) => {
-      if (host.children[idx] !== node) host.insertBefore(node, host.children[idx] ?? null);
-    });
+  const past = ctrl.history;
+  const row = past ? {
+    ...normalizeRow({ ...current, modelLabel: past.modelLabel, receivedStep: past.receivedStep,
+      status: past.status, state: "", phase: "", phaseKind: "", lastOutput: past.summary,
+      detail: "", error: "", elapsed: null, duration: null, tokens: 0, recentTools: [],
+      turnCount: 0, toolCount: 0, worktree_state: past.worktreeState }),
+    historyRun: past.run,
+  } : current;
+  if (ctrl.detail && (ctrl.detail.id !== ctrl.selectedId || ctrl.detail.history !== past)) {
+    stopAllTraces(ctrl);
+    ctrl.detailEl.replaceChildren();
+    ctrl.detail = null;
   }
+  ctrl.detailEl.hidden = !row;
+  if (!row) return;
+  if (!ctrl.detail) {
+    ctrl.detail = createCard(ctrl, row);
+    ctrl.detail.history = past;
+    ctrl.detailEl.replaceChildren(ctrl.detail.root);
+    ctrl.detailEl.scrollTop = 0;
+  } else {
+    updateCard(ctrl, ctrl.detail, row);
+  }
+}
+
+export function refreshSubagentTree(container) {
+  const ctrl = controllers.get(container);
+  if (!ctrl?.treeEl || ctrl.mode !== "tree" || container.offsetParent === null ||
+      !ctrl.session || ctrl.session !== state.meta?.id) return;
+  return renderSessionTree(ctrl.treeEl, {
+    session: ctrl.session,
+    rows: ctrl.rows.map((row) => ({ ...row, title: taskName(row) })),
+    selectedId: ctrl.selectedId,
+    selectedRun: ctrl.history?.id,
+    onSelect: (childId, history) => toggleAgent(ctrl, childId, history),
+    onClear: () => selectAgent(ctrl, ""),
+  });
 }
 
 function render(ctrl) {
   ctrl.rootEl.dataset.mode = ctrl.mode;
+  ctrl.treeEl.hidden = ctrl.mode !== "tree";
+  syncDetail(ctrl);
   renderHeader(ctrl);
+  syncDesk(ctrl);
   renderTopo(ctrl);
-  renderTree(ctrl);
-  if (ctrl.mode === "swarm") renderProgress(ctrl);
-  else ctrl.progressEl.hidden = true;
-  syncBody(ctrl);
+  refreshSubagentTree(ctrl.container);
   syncElapsedTimer(ctrl);
 }
 
-function switchMode(ctrl, nextMode) {
-  if (!VALID_MODES.has(nextMode) || ctrl.mode === nextMode) return;
-  const prevMode = ctrl.mode;
-  ctrl.mode = store(STORE_MODE_KEY, nextMode);
-  if (prevMode === "tree" && ctrl.treeTimer) {
-    clearTimeout(ctrl.treeTimer);
-    ctrl.treeTimer = 0;
-  }
+function selectAgent(ctrl, id, history = null) {
+  ctrl.pendingFocus = null;
+  if (ctrl.selectedId === id && ctrl.history?.id === history?.id) return;
+  ctrl.selectedId = id;
+  ctrl.history = history;
   render(ctrl);
-  if (nextMode === "tree" && canFetchTree(ctrl)) scheduleTreeRefresh(ctrl, TREE_DEBOUNCE_MS);
+}
+
+function toggleAgent(ctrl, id, history = null) {
+  if (ctrl.selectedId === id && ctrl.history?.id === history?.id) selectAgent(ctrl, "");
+  else selectAgent(ctrl, id, history);
+}
+
+function switchMode(ctrl, mode) {
+  if (ctrl.mode === mode) return;
+  if (ctrl.mode === "tree") {
+    renderSessionTree(ctrl.treeEl, null);
+    ctrl.history = null;
+  }
+  ctrl.mode = store(STORE_MODE_KEY, mode);
+  render(ctrl);
+  if (mode === "dsh") ctrl.lanes.get(ctrl.selectedId)?.root.scrollIntoView({ block: "nearest" });
+}
+
+function syncSession(ctrl, session) {
+  if (ctrl.session === session) return;
+  if (ctrl.treeEl) renderSessionTree(ctrl.treeEl, null);
+  stopAllTraces(ctrl);
+  stopElapsedTimer(ctrl);
+  stopTopoObserver(ctrl);
+  ctrl.elapsedBase.clear();
+  ctrl.lanes.clear();
+  ctrl.detail = null;
+  ctrl.history = null;
+  ctrl.selectedId = "";
+  ctrl.rows = [];
+  ctrl.session = session;
+  if (ctrl.pendingFocus?.session !== session) ctrl.pendingFocus = null;
+  if (ctrl.rootEl) buildShell(ctrl);
 }
 
 function findFocusRow(rows, target) {
   if (!target) return null;
   if (target.id) {
-    const exact = rows.find((r) => r.id === target.id);
-    if (exact) return exact;
+    return rows.find((r) => r.id === target.id);
   }
   if (target.label) {
     const matches = rows.filter((r) => r.label === target.label);
@@ -2125,7 +1109,9 @@ function consumePendingFocus(ctrl) {
   const row = findFocusRow(ctrl.rows, target);
   if (!row) return false;
   ctrl.pendingFocus = null;
-  toggleExpand(ctrl, row.id, true, { scroll: true });
+  selectAgent(ctrl, row.id);
+  if (ctrl.mode === "dsh") ctrl.lanes.get(row.id)?.root.scrollIntoView({ block: "nearest" });
+  ctrl.detailEl.scrollTop = 0;
   return true;
 }
 
@@ -2135,16 +1121,7 @@ export function focusSubagent(target, container) {
   const ctrl = ensureController(container);
   const activeSession = state.meta?.id ?? "";
   const targetSession = String(target.session ?? activeSession);
-  if (ctrl.session !== activeSession) {
-    stopAllTraces(ctrl, { remove: true });
-    ctrl.expandedIds.clear();
-    ctrl.selectedId = "";
-    ctrl.elapsedBase.clear();
-    ctrl.cardRefs.clear();
-    ctrl.rows = [];
-    ctrl.session = activeSession;
-    resetTreeState(ctrl);
-  }
+  syncSession(ctrl, activeSession);
   ctrl.pendingFocus = {
     id: String(target.id ?? ""),
     label: String(target.label ?? ""),
@@ -2163,19 +1140,7 @@ export function showSubagents(rows, container) {
   const hadFocus = container.contains(document.activeElement);
   const activeSession = state.meta?.id ?? "";
 
-  if (ctrl.session !== activeSession) {
-    stopAllTraces(ctrl, { remove: true });
-    ctrl.expandedIds.clear();
-    ctrl.selectedId = "";
-    if (ctrl.pendingFocus?.session && ctrl.pendingFocus.session !== activeSession) {
-      ctrl.pendingFocus = null;
-    }
-    ctrl.elapsedBase.clear();
-    ctrl.cardRefs.clear();
-    ctrl.session = activeSession;
-    resetTreeState(ctrl);
-  }
-
+  syncSession(ctrl, activeSession);
   const list = Array.isArray(rows) ? rows.map(normalizeRow) : [];
   ctrl.rows = list;
 
@@ -2197,14 +1162,6 @@ export function showSubagents(rows, container) {
 
   render(ctrl);
   consumePendingFocus(ctrl);
-
-  const visible = container.offsetParent !== null;
-  if (ctrl.mode === "tree") {
-    ctrl.treeVisible = visible;
-    if (visible) scheduleTreeRefresh(ctrl, TREE_DEBOUNCE_MS);
-  } else {
-    ctrl.treeVisible = visible;
-  }
 
   if (hadFocus && !container.contains(document.activeElement)) {
     container.focus({ preventScroll: true });

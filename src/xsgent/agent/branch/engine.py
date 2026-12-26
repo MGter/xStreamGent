@@ -70,6 +70,7 @@ from xsgent.agent.branch.schemas import (
     RESERVED_BRANCH_NAMES,
     BranchSpawnArgs,
 )
+from xsgent.agent.branch.trace import BranchTrace
 from xsgent.agent.context import estimate_message_tokens, estimate_messages_tokens
 from xsgent.agent.recovery import ensure_messages_paired
 from xsgent.agent.session import default_sessions_dir
@@ -574,6 +575,7 @@ class BranchEngine:
         self._on_event = on_event
         self._on_notice = on_notice or (lambda _msg: None)
 
+        self.trace = BranchTrace(self.emit_event)
         self._handles: dict[str, BranchHandle] = {}  # key = child_id
         self._by_branch_id: dict[str, BranchHandle] = {}  # key = branch_id
         self._order: list[str] = []  # 创建 FIFO 顺序（branch_id）
@@ -1191,8 +1193,16 @@ class BranchEngine:
             f"分支 {branch_id} 创建（state={initial_state}，ctx={context_mode}）",
         )
         handle.persist()
+        dispatch = {
+            "step": spec.step,
+            "batch_id": spec.batch_id,
+            "call_id": spec.call_id,
+            "worktree_origin": spec.worktree_origin,
+            "reviewer_of": reviewer_of,
+        }
         self.graph.append(
             "branch/spawned",
+            **dispatch,
             branch_id=branch_id,
             child_id=child_id,
             parent=spec.parent_branch_id,
@@ -1208,6 +1218,7 @@ class BranchEngine:
         self._emit_telemetry(
             "branch/spawned",
             {
+                **dispatch,
                 "branch_id": branch_id,
                 "child_id": child_id,
                 "parent": spec.parent_branch_id,
@@ -1342,6 +1353,7 @@ class BranchEngine:
 
         await self.wait([handle.snapshot.branch_id], until="done")
         snap = handle.snapshot
+        self.trace.stage(spec.parent_branch_id, spec.call_id, snap)
         wt_note = (
             f"\n\n[worktree] worktree_id={snap.worktree_id}"
             + (f"（状态：{snap.worktree_state}）" if snap.worktree_state else "")
@@ -1508,6 +1520,14 @@ class BranchEngine:
             handle.snapshot.state = "running"
             handle.snapshot.phase = "running"
             handle.snapshot.turns += 1
+            self.emit_event(
+                "branch/started",
+                {
+                    "branch_id": handle.snapshot.branch_id,
+                    "child_id": handle.snapshot.child_id,
+                    "turns": handle.snapshot.turns,
+                },
+            )
             handle.last_active_mono = time.monotonic()
             handle.add_event("turn_started", f"第 {handle.snapshot.turns} 轮开始")
             handle.persist()
@@ -1574,6 +1594,7 @@ class BranchEngine:
                 stripped_answer = result.answer.strip()
                 handle.last_answer = stripped_answer
                 handle.snapshot.result_preview = stripped_answer[:800]
+                self.trace.answers.add((handle.snapshot.branch_id, handle.snapshot.turns))
             handle.last_active_mono = time.monotonic()
 
             # 1) verifier 分支完成：强制校验是否调用了 branch_review，绝不从自然语言推断通过
@@ -1843,6 +1864,21 @@ class BranchEngine:
             "reran_checks": reran_checks,
         }
 
+    def _record_verifier_end(self, verifier: BranchHandle, *, reason: str = "") -> None:
+        snap = verifier.snapshot
+        payload: dict[str, Any] = {
+            "branch_id": snap.branch_id,
+            "status": snap.state,
+            "role": snap.role,
+            "is_verifier": True,
+            "turns": snap.turns,
+            "usage": dict(snap.usage),
+        }
+        if reason:
+            payload["reason"] = reason
+        self.graph.append("branch/completed", **payload)
+        self.emit_event("branch/completed", payload)
+
     async def _handle_verifier_turn_done(
         self, verifier: BranchHandle, result: BranchTurnResult
     ) -> None:
@@ -1859,16 +1895,7 @@ class BranchEngine:
             verifier.snapshot.phase = v_final_orphan
             self._release_slot(verifier)
             verifier.persist()
-            self.graph.append(
-                "branch/completed",
-                branch_id=verifier.snapshot.branch_id,
-                status=v_final_orphan,
-                role=verifier.snapshot.role,
-                is_verifier=True,
-                turns=verifier.snapshot.turns,
-                usage=dict(verifier.snapshot.usage),
-                reason="target_not_awaiting_review",
-            )
+            self._record_verifier_end(verifier, reason="target_not_awaiting_review")
             self._schedule_queued_branches()
             await self._notify_async()
             return
@@ -1955,15 +1982,7 @@ class BranchEngine:
         verifier.snapshot.phase = v_final
         self._release_slot(verifier)
         verifier.persist()
-        self.graph.append(
-            "branch/completed",
-            branch_id=verifier.snapshot.branch_id,
-            status=v_final,
-            role=verifier.snapshot.role,
-            is_verifier=True,
-            turns=verifier.snapshot.turns,
-            usage=dict(verifier.snapshot.usage),
-        )
+        self._record_verifier_end(verifier)
 
         if target is None or target.snapshot.state != "awaiting_review":
             self._schedule_queued_branches()
@@ -2093,15 +2112,7 @@ class BranchEngine:
                 f"注入验收退回意见（来自 @{verifier.snapshot.branch_id}）",
                 {"kind": "branch_review", "sender": verifier.snapshot.branch_id},
             )
-            self.graph.append(
-                "branch/injected",
-                branch_id=target.snapshot.branch_id,
-                step=target.snapshot.step,
-                signal_id=None,
-                kind="branch_review",
-                sender=verifier.snapshot.branch_id,
-                urgency="soft",
-            )
+            self.record_envelope_injected(target.snapshot.branch_id, env, target.snapshot.step)
             extra_msgs: list[str] = []
             for queued_env in target.drain_inbox():
                 target.snapshot.signals_received += 1

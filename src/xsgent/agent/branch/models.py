@@ -625,6 +625,10 @@ class BranchSpec:
     mcp_servers: tuple[str, ...] | None = None
     parent_branch_id: str = "trunk"
     depth: int = 1
+    step: int = 0
+    batch_id: str = ""
+    call_id: str = ""
+    worktree_origin: str = ""
 
 
 @dataclass

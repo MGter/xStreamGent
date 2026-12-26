@@ -414,6 +414,7 @@ class Parser:
         if kind == "message_start":
             message = data.get("message")
             if isinstance(message, dict):
+                self._turn.note_model(message.get("model"))
                 self._add_usage(message.get("usage"))
         elif kind == "content_block_start":
             return self._block_start(data)

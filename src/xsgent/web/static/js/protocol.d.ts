@@ -277,6 +277,10 @@ export interface SessionSuggestRequest {
   enabled?: boolean | null;
 }
 
+export interface SessionTreeRequest {
+  session?: string;
+}
+
 export interface SessionsListRequest {
   session?: string;
 }
@@ -474,6 +478,10 @@ export interface OkResponse {
 
 export interface ProvidersModelsResponse {
   models: string[];
+}
+
+export interface SessionTreeResponse {
+  events: { id: string; kind: "turn" | "spawn" | "decision" | "end" | "join" | "answer" | "resume" | "apply" | "signal"; branch: string; title: string; parent?: string; childId?: string; turn?: number; step?: number; status?: string; model?: string; context?: string; worktree?: string; worktreeOrigin?: string; modelLabel?: string; run?: number; durationMs?: number; attempts?: number; method?: string; summaries?: string[]; summary?: string; sources?: string[]; batch?: string }[];
 }
 
 export interface WorkspacesStateResponse {
@@ -743,6 +751,7 @@ export interface OpRequestMap {
   "session.prefetch": SessionPrefetchRequest;
   "session.rename": SessionRenameRequest;
   "session.suggest": SessionSuggestRequest;
+  "session.tree": SessionTreeRequest;
   "sessions.list": SessionsListRequest;
   "sessions.reorder_pinned": SessionsReorderPinnedRequest;
   "settings.get": SettingsGetRequest;
@@ -813,6 +822,7 @@ export interface OpResponseMap {
   "session.prefetch": unknown;
   "session.rename": unknown;
   "session.suggest": unknown;
+  "session.tree": SessionTreeResponse;
   "sessions.list": Record<string, unknown>[];
   "sessions.reorder_pinned": string[];
   "settings.get": unknown;

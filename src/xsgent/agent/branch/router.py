@@ -33,6 +33,7 @@ from xsgent.agent.branch.models import (
     Signal,
 )
 from xsgent.agent.branch.schemas import ROUTER_PROMPT
+from xsgent.agent.decision_trace import trace_decision
 from xsgent.agent.structured import StructuredOutputError, generate_structured
 from xsgent.agent.telemetry import usage_to_dict
 from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS
@@ -331,9 +332,7 @@ class SignalRouter:
         else:
             src = next(iter(sources))
             high_val = [
-                s
-                for s in batch
-                if s.kind in HIGH_VALUE_TRUNK_KINDS or s.confidence == "high"
+                s for s in batch if s.kind in HIGH_VALUE_TRUNK_KINDS or s.confidence == "high"
             ]
             if high_val:
                 lines = [
@@ -468,36 +467,47 @@ class SignalRouter:
 
             mode, messages = self._build_messages(engine, batch, registry)
             llm, model_name = self._resolve_llm()
-            result = await asyncio.wait_for(
-                generate_structured(
-                    llm,
-                    messages,
-                    ROUTE_PLAN_SCHEMA,
-                    max_attempts=self.max_attempts,
-                ),
-                timeout=self.timeout_seconds,
-            )
-            latency_ms = max(0, round((time.monotonic() - started) * 1000))
-            self._account_usage(
-                engine,
-                result.usage,
-                model_name=model_name,
-                latency_ms=latency_ms,
+            with trace_decision(
+                engine.emit_event,
+                "branch_router",
+                model_name,
                 router_id=router_id,
                 mode=mode,
-                status="ok",
-                attempts=result.attempts,
-            )
-            plan = RoutePlan.from_dict(result.value)
-            await self._apply_plan(
-                engine,
-                router_id=router_id,
-                batch=batch,
-                mode=mode,
-                plan=plan,
-                latency_ms=latency_ms,
-                tokens=result.usage.total_tokens,
-            )
+                sources=list(dict.fromkeys(s.source_branch for s in batch)),
+            ) as trace:
+                result = await asyncio.wait_for(
+                    generate_structured(
+                        llm,
+                        messages,
+                        ROUTE_PLAN_SCHEMA,
+                        max_attempts=self.max_attempts,
+                    ),
+                    timeout=self.timeout_seconds,
+                )
+                latency_ms = max(0, round((time.monotonic() - started) * 1000))
+                self._account_usage(
+                    engine,
+                    result.usage,
+                    model_name=model_name,
+                    latency_ms=latency_ms,
+                    router_id=router_id,
+                    mode=mode,
+                    status="ok",
+                    attempts=result.attempts,
+                )
+                trace.response_model = result.response_model
+                trace.attempts = result.attempts
+                plan = RoutePlan.from_dict(result.value)
+                recipients = await self._apply_plan(
+                    engine,
+                    router_id=router_id,
+                    batch=batch,
+                    mode=mode,
+                    plan=plan,
+                    latency_ms=latency_ms,
+                    tokens=result.usage.total_tokens,
+                )
+                trace.summary = f"{', '.join(recipients) or '未投递'} · {plan.reason}"
         except asyncio.CancelledError:
             raise
         except StructuredOutputError as exc:
@@ -582,7 +592,7 @@ class SignalRouter:
         plan: RoutePlan,
         latency_ms: int,
         tokens: int,
-    ) -> None:
+    ) -> list[str]:
         sources = {s.source_branch for s in batch}
         single_source = next(iter(sources)) if len(sources) == 1 else None
         from_falsified = any(s.kind == "falsified" for s in batch)
@@ -721,6 +731,7 @@ class SignalRouter:
             tokens=tokens,
             reason=plan.reason,
         )
+        return [*delivered, "trunk"] if escalated else delivered
 
     def _account_usage(
         self,

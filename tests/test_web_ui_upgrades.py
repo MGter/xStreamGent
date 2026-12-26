@@ -1493,171 +1493,102 @@ assert.equal(vFew.canExpandMore, false);
 assert.equal(vFew.isExpanded, false);
 assert.equal(vFew.countText, "2/3");
 
-// 13. 分支树纯函数：1 对多关联、分组、布局几何（主干 28px / 泳道 20px / 分叉 / 同节点回环）
+// 13. 指挥台两处入口共享单张卡，刷新保留选中，关闭和切会话清空。
 {
-  const treeRows = [
-    { id: "child-a", worktree_id: "wt-1" },
-    { id: "child-b", worktree_id: "wt-1" },
-    { id: "child-c", worktree_id: "" },
-    { id: "child-d", worktree_id: "wt-x" },
-  ];
-  const treeBranches = [
-    { worktreeId: "wt-1", childId: null, inCurrentSession: true },
-    { worktreeId: "wt-2", childId: "child-c", inCurrentSession: false },
-    { worktreeId: "wt-3", childId: "child-d", inCurrentSession: false },
-  ];
-  const associated = subagents.associateBranchRows(treeRows, treeBranches);
-  assert.deepEqual(associated.get("wt-1").map((row) => row.id), ["child-a", "child-b"]);
-  assert.deepEqual(associated.get("wt-2").map((row) => row.id), ["child-c"]);
-  assert.equal(associated.has("wt-3"), false);
-
-  const grouped = subagents.groupTreeBranches(treeBranches, {
-    associatedIds: new Set(["wt-3"]),
-  });
-  assert.deepEqual(grouped.current.map((branch) => branch.worktreeId), ["wt-1", "wt-3"]);
-  assert.deepEqual(grouped.others.map((branch) => branch.worktreeId), ["wt-2"]);
-
-  const treeData = {
-    available: true,
-    main: {
-      ref: "master",
-      head: "m1",
-      detached: false,
-      commits: [
-        { sha: "m1", short: "m1", subject: "head", ts: 3, isMerge: false },
-        { sha: "m0", short: "m0", subject: "base", ts: 2, isMerge: false },
-      ],
-    },
-    branches: [
-      {
-        worktreeId: "wt-live",
-        state: "active",
-        forkPoint: "m1",
-        forkInWindow: true,
-        baseCommit: "base-snap",
-        baseIsSynthetic: true,
-        dirty: true,
-        dirtyFiles: ["a.py"],
-        omittedCommits: 0,
-        commitsUnavailable: false,
-        appliedMainHead: null,
-        commits: [
-          { sha: "c2", short: "c2", subject: "second", ts: 5, isMerge: false },
-          { sha: "c1", short: "c1", subject: "first", ts: 4, isMerge: false },
-        ],
-      },
-      {
-        worktreeId: "wt-merged",
-        state: "merged",
-        forkPoint: "m1",
-        forkInWindow: true,
-        baseCommit: "m1",
-        baseIsSynthetic: false,
-        dirty: false,
-        dirtyFiles: [],
-        omittedCommits: 0,
-        commitsUnavailable: false,
-        appliedMainHead: "m1",
-        commits: [{ sha: "d1", short: "d1", subject: "done", ts: 6, isMerge: false }],
-      },
-    ],
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 0; };
+  const original = document.createElement;
+  document.createElement = (tag) => {
+    const node = original(tag);
+    node.isConnected = true;
+    node.append = (...items) => {
+      for (const item of items) {
+        if (typeof item === "object") item.parentElement = node;
+        node.children.push(item);
+      }
+    };
+    node.replaceChildren = (...items) => { node.children = []; node.append(...items); };
+    node.insertBefore = (item, before) => {
+      item.remove();
+      item.parentElement = node;
+      node.children.splice(before ? node.children.indexOf(before) : node.children.length, 0, item);
+    };
+    node.remove = () => {
+      const parent = node.parentElement;
+      if (parent) parent.children = parent.children.filter((child) => child !== node);
+      node.parentElement = null;
+    };
+    node.querySelectorAll = (selector) => node.children.flatMap((child) => {
+      if (typeof child !== "object") return [];
+      const classes = child.getAttribute("class") || child.className;
+      const match = classes.split(" ").includes(selector.slice(1));
+      return [...(match ? [child] : []), ...child.querySelectorAll(selector)];
+    });
+    node.querySelector = (selector) => node.querySelectorAll(selector)[0];
+    node.scrollIntoView = () => {};
+    node.getBoundingClientRect = () => ({
+      left: 0, width: 120, height: 100, top: node.className.includes("sa-topo-node") ? 70 : 0,
+      bottom: 25,
+    });
+    return node;
   };
-  const layout = subagents.computeTreeLayout(treeData);
-  assert.equal(layout.rowHeight, 28);
-  assert.equal(layout.laneWidth, 20);
-  const live = layout.lanes.find((lane) => lane.worktreeId === "wt-live");
-  const merged = layout.lanes.find((lane) => lane.worktreeId === "wt-merged");
-  assert.equal(live.x - layout.mainX, 20);
-  assert.equal(merged.x - live.x, 20);
-  assert.equal(layout.mainRows[0].y, layout.padY + (layout.topShift + 0.5) * 28);
-  assert.equal(live.fork.aligned, true);
-  assert.equal(live.fork.y, layout.mainRows[0].y);
-  assert.ok(live.fork.path.startsWith("M "));
-  const dirtyNode = live.nodes.find((node) => node.type === "dirty");
-  const c2Node = live.nodes.find((node) => node.sha === "c2");
-  const c1Node = live.nodes.find((node) => node.sha === "c1");
-  const baselineNode = live.nodes.find((node) => node.type === "baseline");
-  assert.ok(dirtyNode && c2Node && c1Node && baselineNode);
-  assert.ok(dirtyNode.y < c2Node.y && c2Node.y < c1Node.y && c1Node.y < baselineNode.y);
-  assert.ok(baselineNode.y < live.fork.y);
-  assert.equal(live.fork.y - baselineNode.y, 28);
-  assert.equal(dirtyNode.pulse, true);
-  assert.equal(live.color, "var(--primary)");
-  assert.equal(live.fork.y, merged.fork.y);
-  assert.equal(merged.color, "var(--green)");
-  assert.equal(merged.merge.loop, true);
-  assert.equal(merged.merge.targetY, merged.fork.y);
-  assert.equal(Math.abs(merged.merge.loopY - merged.fork.y), 4);
-  assert.ok(merged.merge.path && merged.merge.path !== merged.fork.path);
-  assert.equal(Math.abs(merged.merge.startY - merged.fork.y), 4);
-
-  const offLayout = subagents.computeTreeLayout({
-    ...treeData,
-    branches: [
-      {
-        worktreeId: "wt-old",
-        state: "committed",
-        forkPoint: "old0000",
-        forkInWindow: false,
-        baseCommit: "old0000",
-        baseIsSynthetic: false,
-        dirty: false,
-        dirtyFiles: [],
-        omittedCommits: 0,
-        commitsUnavailable: false,
-        appliedMainHead: null,
-        commits: [],
-      },
-      {
-        worktreeId: "wt-gone",
-        state: "committed",
-        forkPoint: "gone000",
-        forkInWindow: false,
-        baseCommit: "gone000",
-        baseIsSynthetic: false,
-        dirty: false,
-        dirtyFiles: [],
-        omittedCommits: 0,
-        commitsUnavailable: true,
-        appliedMainHead: null,
-        commits: [],
-      },
-    ],
-  });
-  const oldLane = offLayout.lanes.find((lane) => lane.worktreeId === "wt-old");
-  const goneLane = offLayout.lanes.find((lane) => lane.worktreeId === "wt-gone");
-  assert.equal(oldLane.fork.offWindow, true);
-  assert.equal(oldLane.fork.aligned, false);
-  assert.equal(oldLane.fork.path, null);
-  assert.equal(goneLane.fork.unavailable, true);
-  assert.equal(goneLane.commitsUnavailable, true);
-  assert.equal(goneLane.fork.label, "提交对象已回收");
-
-  const omittedLayout = subagents.computeTreeLayout({
-    ...treeData,
-    branches: [
-      {
-        worktreeId: "wt-fold",
-        state: "committed",
-        forkPoint: "m0",
-        forkInWindow: true,
-        baseCommit: "m0",
-        baseIsSynthetic: false,
-        dirty: false,
-        dirtyFiles: [],
-        omittedCommits: 5,
-        commitsUnavailable: false,
-        appliedMainHead: null,
-        commits: [{ sha: "f1", short: "f1", subject: "folded", ts: 7, isMerge: false }],
-      },
-    ],
-  });
-  const foldLane = omittedLayout.lanes[0];
-  const omittedNode = foldLane.nodes.find((node) => node.type === "omitted");
-  const foldCommit = foldLane.nodes.find((node) => node.type === "commit");
-  assert.equal(omittedNode.label, "+5");
-  assert.ok(foldCommit.y < omittedNode.y && omittedNode.y < foldLane.fork.y);
-  assert.equal(foldLane.fork.y, omittedLayout.mainRows[1].y);
+  const panel = document.createElement("div");
+  const all = (cls) => panel.querySelectorAll("." + cls);
+  const rows = [
+    { id: "a", label: "branch-1", displayName: "排查数据源", description: "说明" },
+    { id: "b", label: "fix", description: "修复面板", modelLabel: "执行模型 · vendor/x" },
+  ];
+  apiMod.state.meta = { id: "desk" };
+  let requests = 0;
+  apiMod.api.call = async () => { requests++; return { items: [] }; };
+  subagents.showSubagents(rows, panel);
+  assert.deepEqual(all("sa-mode-btn").map((btn) => btn.children[0]), ["指挥台", "分支树"]);
+  assert.equal(all("sa-topo-master-count")[0].textContent, "2");
+  assert.equal(all("sa-topo-svg")[0].children.length, 2);
+  const [a, b] = all("sa-topo-node");
+  assert.equal(all("sa-card").length, 0);
+  a.onclick();
+  assert.equal(all("sa-card").length, 1);
+  assert.equal(all("sa-label")[0].textContent, "排查数据源");
+  assert.equal(all("sa-lane-btn")[0].getAttribute("aria-expanded"), "true");
+  assert.match(all("sa-topo-svg")[0].children[0].getAttribute("class"), /is-selected/);
+  all("sa-lane-btn")[1].onclick();
+  assert.equal(all("sa-card").length, 1);
+  assert.equal(all("sa-label")[0].textContent, "修复面板");
+  assert.equal(all("sa-model")[0].textContent, "执行模型 · vendor/x");
+  rows[1].modelLabel = "执行模型 · vendor/y";
+  subagents.showSubagents(rows, panel);
+  assert.equal(all("sa-model")[0].textContent, rows[1].modelLabel);
+  assert.equal(requests, 0);
+  all("sa-toggle-trace")[0].onclick();
+  assert.equal(requests, 1);
+  b.onclick();
+  assert.equal(all("sa-card").length, 0);
+  assert.equal(all("sa-trace").length, 0);
+  assert.equal(b.getAttribute("aria-expanded"), "false");
+  assert.ok(subagents.focusSubagent({ label: "fix" }, panel));
+  assert.ok(subagents.focusSubagent({ id: "b" }, panel));
+  assert.equal(all("sa-card").length, 1);
+  all("sa-root")[0].onkeydown({ key: "Escape", stopPropagation() {}, preventDefault() {} });
+  assert.equal(all("sa-card").length, 0);
+  a.onclick();
+  all("icon-button").find((btn) => btn.getAttribute("title") === "收起详情").onclick();
+  assert.equal(all("sa-card").length, 0);
+  // 缺少事件的历史会话使用同一展示名，选中和收起也与指挥台同步。
+  const [desk, tree] = all("sa-mode-btn");
+  tree.onclick();
+  assert.deepEqual(all("st-row").map((row) => row.children[0]), ["排查数据源", "修复面板"]);
+  all("st-row")[0].onclick();
+  assert.equal(all("sa-label")[0].textContent, "排查数据源");
+  all("st-row")[0].onclick();
+  assert.equal(all("sa-card").length, 0);
+  all("st-row")[0].onclick();
+  desk.onclick();
+  assert.equal(all("st-tree").length, 0);
+  assert.equal(a.getAttribute("aria-expanded"), "true");
+  apiMod.state.meta = { id: "next" };
+  subagents.showSubagents(rows, panel);
+  assert.equal(all("sa-card").length, 0);
+  assert.equal(all("sa-lane").length, 2);
 }
 
 console.log("node-unit-ok");
@@ -1707,22 +1638,9 @@ console.log("node-unit-ok");
         ".welcome-tier-list",
         ".welcome-starters",
         ".sa-tree",
-        ".sa-tree-toolbar",
-        ".sa-tree-toggle",
-        ".sa-tree-index-pill",
-        ".sa-tree-others-toggle",
-        ".sa-tree-body",
-        ".sa-tree-lanes",
-        ".sa-tree-svg",
-        ".sa-tree-fork-path",
-        ".sa-tree-merge-path",
-        ".sa-tree-merge-path.is-loop",
-        ".sa-tree-node.is-active",
-        ".sa-tree-node-pulse",
-        ".sa-tree-pills",
-        ".sa-tree-main-row",
-        ".sa-tree-note",
-        ".sa-tree-shared",
+        ".sa-flow-line.is-selected",
+        ".sa-detail",
+        ".sa-model",
     ):
         assert token in css, f"missing CSS selector: {token}"
 
@@ -1732,25 +1650,19 @@ console.log("node-unit-ok");
     panels_src = (repo_root / "src/xsgent/web/static/js/panels.js").read_text(encoding="utf-8")
     app_src = (repo_root / "src/xsgent/web/static/js/app.js").read_text(encoding="utf-8")
     for snippet in (
+        '["dsh", "指挥台"]',
         '["tree", "分支树"]',
-        'api.call("worktree.tree"',
-        "export function associateBranchRows",
-        "export function groupTreeBranches",
-        "export function computeTreeLayout",
+        'import { renderSessionTree } from "./session_tree.js"',
+        "renderSessionTree(ctrl.treeEl, null)",
         "export function refreshSubagentTree",
-        "includeAll:",
-        "mainLimit: 20",
-        "branchLimit: 50",
-        "TREE_DEBOUNCE_MS = 300",
     ):
         assert snippet in subagents_src, f"subagents.js 缺少 {snippet}"
+    assert "worktree.tree" not in subagents_src
     assert "export function refreshSubagentTree" in panels_src
     assert "refreshSubagentTree(agentsPanel)" in app_src
     reduced_idx = css.rfind("@media (prefers-reduced-motion: reduce)")
     assert reduced_idx != -1
     reduced_block = css[reduced_idx:]
-    assert ".sa-tree-node-pulse" in reduced_block
-    assert ".sa-tree-merge-path" in reduced_block
     assert "animation: none !important" in reduced_block
 
 

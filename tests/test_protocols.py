@@ -299,7 +299,10 @@ def r_call(call_id: str, name: str, arguments: str) -> dict[str, Any]:
 
 # 各协议最简单的一段成功流：只回一个“好”字
 ANTHROPIC_OK: list[dict[str, Any]] = [
-    {"type": "message_start", "message": {"usage": {"input_tokens": 3, "output_tokens": 1}}},
+    {
+        "type": "message_start",
+        "message": {"model": "actual", "usage": {"input_tokens": 3, "output_tokens": 1}},
+    },
     a_start(0, type="text", text=""),
     a_delta(0, "text_delta", text="好"),
     {"type": "content_block_stop", "index": 0},
@@ -307,7 +310,7 @@ ANTHROPIC_OK: list[dict[str, Any]] = [
     {"type": "message_stop"},
 ]
 GEMINI_OK: list[dict[str, Any]] = [
-    g_chunk({"text": "好"}),
+    g_chunk({"text": "好"}, modelVersion="actual"),
     g_chunk(
         {"text": ""},
         finish="STOP",
@@ -315,7 +318,7 @@ GEMINI_OK: list[dict[str, Any]] = [
     ),
 ]
 RESPONSES_OK: list[dict[str, Any]] = [
-    r_event("created", response={"status": "in_progress"}),
+    r_event("created", response={"status": "in_progress", "model": "actual"}),
     r_event("output_text.delta", output_index=0, delta="好"),
     r_event("completed", response={"usage": {"input_tokens": 3, "output_tokens": 2}}),
 ]
@@ -516,7 +519,9 @@ async def test_stream_turn_without_model_fails_before_sending(api: str) -> None:
 @pytest.mark.parametrize("api", STREAM_KINDS)
 async def test_minimal_stream_yields_text_then_single_turn_complete(api: str) -> None:
     server = Server(stream_reply(*OK_STREAMS[api]))
-    assert await run_turn(server, ENDPOINTS[api], SIMPLE) == OK_EVENTS
+    events = await run_turn(server, ENDPOINTS[api], SIMPLE)
+    assert events == OK_EVENTS
+    assert isinstance(events[-1], TurnComplete) and events[-1].turn.response_model == "actual"
 
 
 @pytest.mark.parametrize("api", STREAM_KINDS)

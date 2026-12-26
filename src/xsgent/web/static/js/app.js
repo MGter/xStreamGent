@@ -129,6 +129,7 @@ const chatHooks = {
   runUi,
   openViewer,
   openMetrics: () => openRightTab("metrics", true),
+  subagentByLabel: (chat, label) => subagents.get(chat.session)?.find(row => row.label === label),
   openSubagent(chat, target) {
     if (chat && chat !== activeChat) layout.focus(chat.pane.id);
     const sid = chat?.session || state.meta?.id || "";

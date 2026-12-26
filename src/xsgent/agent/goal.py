@@ -15,6 +15,7 @@ from datetime import datetime  # 生成 ISO 时间戳
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from xsgent.agent.decision_trace import DecisionResult, trace_decision
 from xsgent.config import DEFAULT_GOAL_MAX_ROUNDS, DEFAULT_MAX_CONTEXT_TOKENS
 from xsgent.llm import LLM, TextDelta, TurnComplete
 
@@ -347,11 +348,26 @@ async def evaluate_goal(
             ),
         },
     ]
+    model = getattr(llm, "model_name", None) or session.model
+    with trace_decision(
+        session.record_telemetry, "goal_eval", model, goal_id=goal.goal_id
+    ) as trace:
+        evaluation = await _run_evaluation(llm, session, request, model, trace)
+        trace.summary = f"{evaluation.verdict.value} · {evaluation.reason}"
+        return evaluation
+
+
+async def _run_evaluation(
+    llm: LLM,
+    session: Session,
+    request: list[ChatCompletionMessageParam],
+    model: str | None,
+    trace: DecisionResult,
+) -> GoalEvaluation:
     deltas: list[str] = []
     final_content: str | None = None
     finish_reason: str | None = None
     usage = None
-    model = getattr(llm, "model_name", None) or session.model
     protocol = getattr(llm, "api_kind", None)
     started = time.monotonic()
     try:
@@ -359,6 +375,7 @@ async def evaluate_goal(
             if isinstance(event, TextDelta):
                 deltas.append(event.text)
             elif isinstance(event, TurnComplete):
+                trace.response_model = event.turn.response_model
                 final_content = event.turn.content
                 finish_reason = getattr(event, "finish_reason", None)
                 usage = event.usage

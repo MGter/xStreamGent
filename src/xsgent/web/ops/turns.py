@@ -8,6 +8,7 @@ from typing import Any
 from xsgent.agent.approval import ApprovalOutcome
 from xsgent.agent.ask import AskOutcome, AskResponse, normalize_response
 from xsgent.app.commands import CompletionContext
+from xsgent.app.view.branch_names import branch_names
 from xsgent.app.view.display import (
     subagent_state,
 )
@@ -40,6 +41,8 @@ from xsgent.web.protocol import (
     PermissionCycleRequest,
     QueueClearRequest,
     QueueResumeRequest,
+    SessionTreeRequest,
+    SessionTreeResponse,
     StagedInjectRequest,
     StagedRemoveRequest,
     StagedTakeAllRequest,
@@ -371,11 +374,19 @@ async def handle_subagent(hub: Any, client: Client, req: SubagentRequest) -> Any
     return {
         "version": version,
         "running": row.get("status") == "running",
-        "title": str(row.get("label", "")),
+        "title": branch_names(view.session.subagents)[child_id],
         "header": f"{subagent_state(row)[0]} · {row.get('description', '')} · "
         f"{len(child.messages)} 条消息 · {usage} tokens",
         "items": [item.payload() for item in items],
     }
+
+
+async def handle_session_tree(hub: Any, client: Client, req: SessionTreeRequest) -> Any:
+    """仅读取打开的根会话日志，不枚举工作区或其他会话。"""
+    del client
+    view = await hub.ensure_view(wire_args(req))
+    events = await asyncio.to_thread(view.session_tree.read, hub.store, view.session.id)
+    return {"events": events}
 
 
 async def handle_worktree(hub: Any, client: Client, req: WorktreeRequest) -> Any:
@@ -409,6 +420,15 @@ async def handle_worktree(hub: Any, client: Client, req: WorktreeRequest) -> Any
                 cleanup=bool(args.get("cleanup", False)),
                 session_id=view.session.id,
             )
+            if not args.get("check_only") and data.get("applied") is True:
+                view.session.record_telemetry(
+                    "worktree/applied",
+                    {
+                        "worktree_id": data.get("id"),
+                        "check_only": False,
+                        "ok": True,
+                    },
+                )
         elif action == "rm":
             data = await asyncio.to_thread(
                 store.rm,
@@ -485,6 +505,7 @@ def register(router: OpRouter) -> None:
     router.register("staged.remove", StagedRemoveRequest, None, handle_staged_remove)
     router.register("staged.take", StagedTakeRequest, None, handle_staged_take)
     router.register("staged.take_all", StagedTakeAllRequest, None, handle_staged_take_all)
+    router.register("session.tree", SessionTreeRequest, SessionTreeResponse, handle_session_tree)
     router.register("subagent", SubagentRequest, None, handle_subagent)
     router.register("worktree", WorktreeRequest, WorktreeResponse, handle_worktree)
     router.register(

@@ -680,6 +680,7 @@ async def run_agent_turn_unlocked(
             model=review_model,
             timeout_seconds=settings.auto_review.timeout_seconds,
             on_usage=_on_auto_review_usage,
+            on_event=session.record_telemetry,
             on_audit=lambda event: session.append_audit_event(event),
         )
     printer.set_context(

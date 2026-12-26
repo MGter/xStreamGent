@@ -1090,6 +1090,8 @@ class Agent:
         self._turn_seq = 0
         self._active_turn: TurnAccumulator | None = None
         self._current_step = 0
+        self._turn_start_step = 0
+        self._spawn_batches: dict[str, str] = {}
         self._last_context_sig: tuple[str, str] | None = None
         self._turn_context_sig: tuple[str, str] | None = None
         self._last_turn_summary: dict[str, Any] | None = None
@@ -1536,6 +1538,7 @@ class Agent:
         ):
             child_llm = self._model_pool.client_for(child_model, reasoning_effort=child_effort)
 
+        engine.trace.model(snap, getattr(child_llm, "model_name", None) or child_model)
         allowed_mcp = self._allowed_mcp_servers(
             expert, list(spec.mcp_servers) if (spec and spec.mcp_servers is not None) else None
         )
@@ -1852,6 +1855,7 @@ class Agent:
             elif recovery.interrupted_claim is not None:
                 self._on_notice("已闭合上次中断遗留的回合占位，开始新回合。")
         self._turn_seq += 1
+        self._turn_start_step = self._current_step
         effective_trigger = trigger or ("subagent" if session.depth > 0 else "user")
         acc = TurnAccumulator(
             turn_id=new_turn_id(self._turn_seq),
@@ -3076,6 +3080,7 @@ class Agent:
                     session.append_message(
                         {"role": "tool", "tool_call_id": call.id, "content": content}
                     )
+                    self._record_branch_receipt(call, content)
                 stuck = next(
                     (
                         call
@@ -3510,6 +3515,7 @@ class Agent:
         相邻的只读调用（read_file / grep / outline / calculate …）和子代理并发执行，
         其余调用（写文件、命令、MCP、todo）按顺序逐个执行（审批也在其中进行）。
         """
+        self._spawn_batches.clear()
         sigs = [RepeatGuard._signature(call) for call in calls]
         counts = [repeats.observe(call) for call in calls]
         stuck_sigs = {
@@ -3616,6 +3622,9 @@ class Agent:
                 batch_seq += 1
                 batch_id = new_batch_id(self._current_step, batch_seq)
                 batch_size = end - index
+                for item in calls[index:end]:
+                    if item.name == BRANCH_SPAWN_TOOL:
+                        self._spawn_batches[item.id] = batch_id
                 batch_intervals: list[tuple[float, float]] = []
                 batch_ask_intervals: list[tuple[float, float]] = []
                 tok_appr = _BATCH_APPROVAL_INTERVALS.set(batch_intervals)
@@ -3658,6 +3667,7 @@ class Agent:
                 session.append_message(
                     {"role": "tool", "tool_call_id": call.id, "content": content}
                 )
+                self._record_branch_receipt(call, content)
             session.record_telemetry("tool/batch_settled", settlement.summary())
             raise
         return results
@@ -4025,6 +4035,13 @@ class Agent:
                     first_tool_at = now
             elif isinstance(event, TurnComplete):  # 这一轮结束
                 complete = event
+                if self._branch_id != "trunk" and self._branch_engine is not None:
+                    with contextlib.suppress(BranchControlError):
+                        self._branch_engine.trace.model(
+                            self._branch_engine.resolve(self._branch_id).snapshot,
+                            getattr(self._llm, "model_name", None) or self._model,
+                            event.turn.response_model,
+                        )
                 if event.turn.reasoning:
                     _log.debug(
                         "模型思考过程 %d 字：%s",
@@ -4534,7 +4551,12 @@ class Agent:
                     error="auto-review reviewer not enabled",
                 )
             else:
-                runtime = replace(self._auto_review, on_audit=session.append_audit_event)
+                runtime = replace(
+                    self._auto_review,
+                    on_audit=session.append_audit_event,
+                    on_event=self._auto_review.on_event or session.record_telemetry,
+                    step=self._current_step - self._turn_start_step,
+                )
                 gate_started = time.monotonic()
                 gate_outcome = await ToolPipeline([AutoReviewHook(runtime)]).pre_execute(
                     gate_request
@@ -4814,6 +4836,16 @@ class Agent:
                 meta.reason_code = ReasonCode.ASK_CANCELLED
         return format_ask_result(request, response)
 
+    def _record_branch_receipt(self, call: ToolCall, content: str) -> None:
+        if self._branch_engine and call.name in (BRANCH_SPAWN_TOOL, BRANCH_WAIT_TOOL):
+            self._branch_engine.trace.received(
+                self._branch_id,
+                self._current_step - self._turn_start_step,
+                call.id,
+                content,
+                wait=call.name == BRANCH_WAIT_TOOL,
+            )
+
     async def _run_branch_tool(
         self, call: ToolCall, session: Session, *, meta: ToolExecMeta | None = None
     ) -> str:
@@ -4910,7 +4942,19 @@ class Agent:
                 if self._active_turn is not None:
                     self._active_turn.subagents_spawned += 1
                 try:
-                    result = await engine.spawn(spec_obj)
+                    result = await engine.spawn(
+                        replace(
+                            spec_obj,
+                            step=self._current_step - self._turn_start_step,
+                            batch_id=self._spawn_batches.get(call.id, ""),
+                            call_id=call.id,
+                            worktree_origin="new"
+                            if created_worktree_id
+                            else "reuse"
+                            if worktree_id
+                            else "",
+                        )
+                    )
                 except BranchControlError:
                     if created_worktree_id is not None:
                         with contextlib.suppress(WorktreeError, OSError):

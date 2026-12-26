@@ -258,7 +258,7 @@ function normalizeSubagentNode(raw, fallbackParentId) {
     id,
     parentId,
     depth,
-    label: String(raw?.label ?? "").trim() || id.slice(-8),
+    label: String(raw?.displayName || raw?.label || "").trim() || id.slice(-8),
     description: String(raw?.description ?? ""),
     model: String(raw?.model ?? ""),
     role: String(raw?.role ?? ""),
@@ -873,7 +873,7 @@ export class Inspector {
         const guides = ancestorHasMore
           .map((hasMore, idx) => (hasMore ? h("span.ov-tree-guide", { style: `--guide-col:${idx + 1}`, ariaHidden: "true" }) : null))
           .filter(Boolean);
-        const childTitle = node.description ? `${node.label} · ${node.description}` : node.label;
+        const childTitle = node.description && node.description !== node.label ? `${node.label} · ${node.description}` : node.label;
         const childStatusLabel = resolveChildPhaseLabel(node);
         const footParts = [];
         if (node.model) footParts.push(h("span.ov-task-child-model", {}, node.model));

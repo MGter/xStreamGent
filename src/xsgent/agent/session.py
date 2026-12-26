@@ -60,6 +60,7 @@ from xsgent.agent.storage import (
     SESSION_ID_PATTERN,
     TAIL_SIG_BYTES,
     FileFingerprint,
+    IncrementalRead,
     LocalSessionLog,
     SealResult,
     SessionLog,
@@ -775,8 +776,12 @@ class Session:
                 if active is not None:
                     self.active_ms += active
                     self.has_turn_timing = True
-        elif event_type.startswith("branch/"):
-            usage_delta = _apply_branch_event_to_projection(self.subagents, event_type, payload)
+        elif event_type.startswith("branch/") or event_type == "worktree/applied":
+            turn_id = payload.get("turn_id") or self.active_turn_id
+            branch_payload = {**payload, "turn_id": turn_id} if turn_id else payload
+            usage_delta = _apply_branch_event_to_projection(
+                self.subagents, event_type, branch_payload
+            )
             if usage_delta is not None:
                 self.subagent_usage = self.subagent_usage + usage_delta
         if self.store is None:
@@ -1982,7 +1987,9 @@ class _ReplayState:
                         raise SessionError(
                             f"会话文件损坏：{path} 第 {line_no} 行子代理用量格式不对"
                         ) from exc
-            elif isinstance(kind, str) and kind.startswith("branch/"):
+            elif isinstance(kind, str) and (
+                kind.startswith("branch/") or kind == "worktree/applied"
+            ):
                 usage_delta = _apply_branch_event_to_projection(subagents, kind, event)
                 if usage_delta is not None:
                     self.sub_prompt += usage_delta.prompt_tokens
@@ -2269,9 +2276,7 @@ def _scan_index_entry(log: SessionLog, session_id: str, fp: FileFingerprint) -> 
     def invalid() -> _IndexEntry:
         return _IndexEntry(**_index_fp_fields(fp), valid=False)
 
-    summary = log.read_summary(
-        session_id, _INDEX_SUMMARY_KEY, version=_INDEX_SUMMARY_VERSION
-    )
+    summary = log.read_summary(session_id, _INDEX_SUMMARY_KEY, version=_INDEX_SUMMARY_VERSION)
     if summary is not None:
         base = _IndexEntry.from_dict(summary.data)
         if base is not None and base.valid and base.created_at and base.cwd:
@@ -2583,6 +2588,18 @@ class SessionStore:
         self._check_session_id(session_id)
         return self._log.iter_lines(session_id)
 
+    def read_delta(self, session_id: str, offset: int, tail_sig: bytes) -> IncrementalRead:
+        """校验后续读完整事件行。若日志已替换，返回从零开始的完整数据。"""
+        self._check_session_id(session_id)
+        try:
+            delta = self._log.read_incremental(session_id, offset, tail_sig)
+            if delta is not None:
+                return delta
+            data, end = self._log.read_all(session_id)
+            return IncrementalRead(data=data, offset=end, tail_sig=data[-TAIL_SIG_BYTES:])
+        except (OSError, StorageError) as exc:
+            raise SessionError(f"无法读取会话日志 {session_id}：{exc}") from exc
+
     def read_events(self, session_id: str) -> list[dict[str, Any]]:
         """读取并解析整条会话日志（容错跳过非法行与非事件行）。"""
         events: list[dict[str, Any]] = []
@@ -2774,7 +2791,6 @@ class SessionStore:
         """校验会话封存段完整性，返回问题列表。"""
         self._check_session_id(session_id)
         return self._log.verify(session_id)
-
 
     def append_event(
         self, session_id: str, event: dict[str, Any], *, token: str | None = None
@@ -3154,6 +3170,24 @@ def _apply_branch_event_to_projection(
     payload: dict[str, Any],
 ) -> TokenUsage | None:
     """把 branch/* 事件增量投影到 session.subagents（别名 session.branches）。"""
+    if event_type == "worktree/applied":
+        wt = payload.get("worktree_id")
+        if wt and payload.get("ok") is True and payload.get("check_only") is False:
+            for item in subagents.values():
+                if item.get("worktree_id") == wt:
+                    item["worktree_state"] = "applied"
+        return None
+    if event_type == "branch/received":
+        sources = payload.get("sources")
+        for source in sources if isinstance(sources, list) else ():
+            if (
+                isinstance(source, dict)
+                and isinstance(source.get("branch_id"), str)
+                and (received := _find_branch_row_key(subagents, source["branch_id"]))
+            ):
+                subagents[received]["received_step"] = payload.get("step")
+                subagents[received]["received_turn"] = payload.get("turn_id")
+        return None
     if event_type == "branch/signal":
         _apply_branch_signal_event(subagents, payload)
         return None
@@ -3162,11 +3196,16 @@ def _apply_branch_event_to_projection(
         return None
     if event_type == "branch/spawned":
         child_id = str(payload.get("child_id") or bid)
+        parent = str(payload.get("parent") or "trunk")
+        parent_id = _find_branch_row_key(subagents, parent) if parent != "trunk" else None
         subagents[child_id] = {
             **payload,
             "child_id": child_id,
             "branch_id": bid,
             "label": bid,
+            "spawn_turn": payload.get("turn_id"),
+            "parent_id": parent_id,
+            "depth": subagents[parent_id].get("depth", 1) + 1 if parent_id else 1,
             "status": str(payload.get("state") or "running"),
             "stale": False,
             "stale_reason": None,
@@ -3182,7 +3221,7 @@ def _apply_branch_event_to_projection(
     if event_type in ("branch/usage", "branch/completed"):
         if event_type == "branch/completed":
             row["status"] = str(payload.get("status") or "completed")
-        elif payload.get("model"):
+        elif payload.get("model") and not row.get("response_model"):
             row["model"] = payload["model"]
         if payload.get("error"):
             row["error"] = str(payload["error"])
@@ -3220,7 +3259,18 @@ def _apply_branch_event_to_projection(
             }
         subagents[key] = row
         return delta
-    if event_type == "branch/resumed":
+    if event_type == "branch/model":
+        if payload.get("model"):
+            row["model"] = payload["model"]
+        row["response_model"] = payload.get("response_model")
+    elif event_type == "branch/started":
+        row["status"] = "running"
+        row["turns"] = payload.get("turns")
+        row.pop("received_step", None)
+        row.pop("received_turn", None)
+        row.pop("response_model", None)
+        row.pop("error", None)
+    elif event_type == "branch/resumed":
         row.pop("error", None)
         row["status"] = str(payload.get("state") or "queued")
     elif event_type == "branch/stopped":

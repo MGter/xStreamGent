@@ -391,6 +391,8 @@ function systemNode(item, { chat = null } = {}) {
       const statusEl = parsed.kind === "started"
         ? h("span.sa-ev-icon", { ariaHidden: "true" }, icon("agents"))
         : h("span.sa-ev-mark", { ariaHidden: "true" }, parsed.mark);
+      const agent = chat?.hooks.subagentByLabel?.(chat, parsed.label);
+      const name = agent?.displayName || parsed.description || parsed.label;
       const tipParts = [`子代理 ${parsed.label} ${parsed.verb}`];
       if (parsed.description) tipParts.push(parsed.description);
       if (parsed.meta) tipParts.push(parsed.meta);
@@ -398,15 +400,15 @@ function systemNode(item, { chat = null } = {}) {
       const content = [
         statusEl,
         h("span.sa-ev-badge", {}, parsed.badge),
-        h("span.sa-ev-label", {}, parsed.label),
-        parsed.description ? h("span.sa-ev-desc", { title: parsed.description }, parsed.description) : null,
+        h("span.sa-ev-label", { title: name }, name),
+        parsed.description && parsed.description !== name ? h("span.sa-ev-desc", { title: parsed.description }, parsed.description) : null,
         parsed.meta ? h("span.sa-ev-meta", { title: parsed.meta }, parsed.meta) : null,
       ];
       const card = chat
         ? h("button.subagent-event-card", {
           type: "button",
           title: `${tip}\n点击在右侧「子代理」面板定位`,
-          onclick: () => chat.hooks.openSubagent?.(chat, { label: parsed.label }),
+          onclick: () => chat.hooks.openSubagent?.(chat, { id: agent?.id, label: parsed.label }),
         }, ...content)
         : h("div.subagent-event-card", { title: tip }, ...content);
       return h(`div.system.notice.subagent-event.sa-ev-${parsed.kind}`, {}, card);

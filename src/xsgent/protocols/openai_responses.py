@@ -181,6 +181,8 @@ class Parser:
         if not isinstance(data, dict):
             return []
         kind = data.get("type") or event
+        if isinstance(response := data.get("response"), dict):
+            self._turn.note_model(response.get("model"))
         if kind == "error" or (not kind and "error" in data):
             raise self._error(data.get("error") if "error" in data else data)
         if kind in ("response.failed", "response.incomplete"):

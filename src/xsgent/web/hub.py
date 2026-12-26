@@ -66,6 +66,7 @@ from xsgent.app.turns import (
 from xsgent.app.turns import (
     run_agent_turn as _run_agent_turn,  # 保留此名以兼容 tests/test_web.py 的 monkeypatch
 )
+from xsgent.app.view.branch_names import branch_names, model_label
 from xsgent.app.view.display import (
     close_in_background,
     format_count,
@@ -1804,6 +1805,7 @@ class Hub:
 
     def _subagent_rows(self, view: View, *, allow_disk: bool = False) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
+        names = branch_names(view.session.subagents)
         for child_id, row in view.session.subagents.items():
             usage = row.get("usage")
             status = str(row.get("status", ""))
@@ -1862,6 +1864,17 @@ class Hub:
                     "status": status,
                     "state": subagent_state(row)[0],
                     "label": str(row.get("label", "")),
+                    "displayName": names[child_id],
+                    "modelLabel": model_label(row),
+                    "spawnStep": row.get("step"),
+                    "receivedStep": row.get("received_step"),
+                    "runCount": int(row.get("turns") or 0),
+                    "receivedLaterRun": bool(
+                        row.get("received_turn")
+                        and row.get("spawn_turn")
+                        and row.get("received_turn") != row.get("spawn_turn")
+                    ),
+                    "reviewerOf": row.get("reviewer_of"),
                     "description": description,
                     "model": str(row.get("model") or ""),
                     "effort": str(row.get("reasoning_effort") or ""),
@@ -1993,6 +2006,7 @@ class Hub:
                                 s["state"],
                                 s["detail"],
                                 s["label"],
+                                s["displayName"],
                                 s["description"],
                                 s["model"],
                             )

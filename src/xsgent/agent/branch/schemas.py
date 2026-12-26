@@ -83,10 +83,12 @@ class BranchSpawnArgs(BaseModel):
     name: str | None = Field(
         default=None,
         description=(
-            "可选：可读短名（如 h1-nic、fix-auth，小写字母/数字/-/_）；省略时自动分配 branch-N。"
+            "可选：体现任务的短名（如 fix-auth，小写字母/数字/-/_）；省略时自动分配 branch-N。"
         ),
     )
-    description: str = Field(description="3-8 个词的简短任务/假设说明，用于分支表展示与路由判断。")
+    description: str = Field(
+        description="用动宾短语概括任务（如「排查登录超时」），用于分支表展示与路由判断。"
+    )
     prompt: str = Field(
         description="完整的探索/执行指令与预期证据。clean/summary 模式下必须自包含。"
     )

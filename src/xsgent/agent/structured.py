@@ -138,6 +138,7 @@ class StructuredResult:
     text: str
     usage: TokenUsage = field(default_factory=TokenUsage)
     purpose: str | None = None
+    response_model: str = ""
 
 
 class StructuredOutputError(RuntimeError):
@@ -195,6 +196,7 @@ async def generate_structured(
     for attempt in range(1, max_attempts + 1):
         parts: list[str] = []
         final_text: str | None = None
+        response_model = ""
         async for event in llm.stream_turn(
             working, response_format=schema_response_format(schema)
         ):
@@ -204,6 +206,7 @@ async def generate_structured(
                 if event.usage is not None:
                     total_usage = total_usage + event.usage
                 final_text = event.turn.content or "".join(parts)
+                response_model = event.turn.response_model
         text = final_text if final_text is not None else "".join(parts)
         value, errors = parse_structured_text(text, schema)
         if not errors:
@@ -213,6 +216,7 @@ async def generate_structured(
                 text=text,
                 usage=total_usage,
                 purpose=purpose,
+                response_model=response_model,
             )
         last_errors = errors
         if attempt < max_attempts:

@@ -171,6 +171,8 @@ class AssistantTurn:
     tool_calls: list[ToolCall] = field(default_factory=list)  # 要调用的工具列表
     # 推理模型（DeepSeek-R1、Qwen 等）的思考过程；只用于展示/日志，不回传给模型
     reasoning: str = ""
+    # 服务端实际返回的模型标识。只用于展示，不回传到上下文。
+    response_model: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -816,8 +818,11 @@ class LLM:
         tool_call_started = False  # 只在首个工具调用分片到达时发出一次时机标记
         usage: TokenUsage | None = None  # 这一轮的 Token 用量（服务端返回才有）
         finish_reason_raw: str | None = None
+        response_model = ""
         try:
             async for chunk in stream:  # 服务器每送来一块数据，就进入一次循环
+                if isinstance(name := getattr(chunk, "model", None), str) and name.strip():
+                    response_model = name.strip()
                 # 用量通常在最后一个只有 usage、没有 choices 的块里
                 if chunk.usage is not None:
                     usage = _parse_usage(chunk.usage)
@@ -877,6 +882,7 @@ class LLM:
                 content="".join(text_parts),
                 tool_calls=tool_calls,
                 reasoning=reasoning_text,
+                response_model=response_model,
             ),
             usage=usage,
             finish_reason=normalize_finish_reason(finish_reason_raw),

@@ -264,6 +264,7 @@ class Parser:
         error = chunk.get("error")
         if error:
             raise self._error(error)
+        self._turn.note_model(chunk.get("modelVersion"))
         feedback = chunk.get("promptFeedback")
         if isinstance(feedback, dict) and feedback.get("blockReason"):
             raise ProtocolStreamError(f"请求被拦截：{feedback['blockReason']}")

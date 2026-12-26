@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
+from xsgent.agent.decision_trace import DecisionEmitter, DecisionResult, trace_decision
 from xsgent.agent.structured import StructuredOutputError, generate_structured
 from xsgent.agent.tool_pipeline import (
     ToolGateDecision,
@@ -121,6 +122,8 @@ class AutoReviewRuntime:
     on_usage: AutoReviewUsageCallback | None = None
     on_audit: AutoReviewAuditCallback | None = None
     max_attempts: int = AUTO_REVIEW_MAX_ATTEMPTS
+    on_event: DecisionEmitter | None = None
+    step: int = 0
 
 
 def _elapsed_ms(started: float) -> int:
@@ -226,6 +229,32 @@ async def review_tool_call(
             },
         ],
     )
+    with trace_decision(
+        runtime.on_event,
+        "auto_review",
+        model_name,
+        parent="trunk" if request.agent == "main" else request.agent,
+        tool=request.tool_name,
+        call_id=request.call_id,
+        step=runtime.step,
+    ) as trace:
+        review = await _run_review(runtime, messages, model_name, trace)
+        trace.failed = review.error is not None
+        trace.summary = (
+            f"评审失败，拒绝（{review.error.split(':', 1)[0][:40]}）"
+            if review.error
+            else f"{review.verdict.value} · {review.reason}"
+        )
+        return review
+
+
+async def _run_review(
+    runtime: AutoReviewRuntime,
+    messages: list[ChatCompletionMessageParam],
+    model_name: str | None,
+    trace: DecisionResult,
+) -> AutoReviewResult:
+    assert runtime.llm is not None
     started = time.monotonic()
     try:
         result = await asyncio.wait_for(
@@ -241,6 +270,7 @@ async def review_tool_call(
     except asyncio.CancelledError:
         raise
     except StructuredOutputError as exc:
+        trace.attempts = exc.attempts
         latency_ms = _elapsed_ms(started)
         _record_usage(runtime, exc.usage, model_name=model_name, latency_ms=latency_ms)
         return _fail_closed(
@@ -271,6 +301,8 @@ async def review_tool_call(
     latency_ms = _elapsed_ms(started)
     _record_usage(runtime, result.usage, model_name=model_name, latency_ms=latency_ms)
 
+    trace.response_model = result.response_model
+    trace.attempts = result.attempts
     value = result.value
     if not isinstance(value, dict):
         return _fail_closed(

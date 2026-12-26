@@ -1,6 +1,6 @@
 """Web 线协议单一契约源：请求/响应模型、事件模型与操作路由（Phase 4 / C5）。
 
-所有 67 个 op 的参数与事件都在这里以 Pydantic v2 模型声明；``Hub.handle`` 统一校验、分派与序列化，
+所有 op 的参数与事件都在这里以 Pydantic v2 模型声明；``Hub.handle`` 统一校验、分派与序列化，
 ``scripts/gen_web_protocol_dts.py`` 从同一份模型生成零构建前端的 ``protocol.d.ts``。
 """
 
@@ -36,7 +36,7 @@ class SessionOpRequest(OpRequest):
     session: str = ""
 
 
-# ---- 请求模型（67 个 op 全覆盖） -----------------------------------------------
+# ---- 请求模型 -----------------------------------------------
 
 
 class HelloRequest(SessionOpRequest):
@@ -167,6 +167,10 @@ class AskRespondRequest(SessionOpRequest):
     outcome: str = ""
     option: str = ""
     text: str = ""
+
+
+class SessionTreeRequest(SessionOpRequest):
+    pass
 
 
 class SubagentRequest(SessionOpRequest):
@@ -505,6 +509,35 @@ class IdentityPayloadResponse(OpResponse):
 class WorkspacesStateResponse(OpResponse):
     known: list[Any]
     hidden: list[str]
+
+
+class SessionTreeEvent(OpResponse):
+    id: str
+    kind: Literal["turn", "spawn", "decision", "end", "join", "answer", "resume", "apply", "signal"]
+    branch: str
+    title: str
+    parent: str = ""
+    child_id: str = Field(default="", alias="childId")
+    turn: int = 0
+    step: int = 0
+    status: str = ""
+    model: str = ""
+    context: str = ""
+    worktree: str = ""
+    worktree_origin: str = Field(default="", alias="worktreeOrigin")
+    model_label: str = Field(default="", alias="modelLabel")
+    run: int = 0
+    duration_ms: int = Field(default=0, alias="durationMs")
+    attempts: int = 0
+    method: str = ""
+    summaries: list[str] = Field(default_factory=list)
+    summary: str = ""
+    sources: list[str] = Field(default_factory=list)
+    batch: str = ""
+
+
+class SessionTreeResponse(OpResponse):
+    events: list[SessionTreeEvent]
 
 
 class WorktreeResponse(OpResponse):

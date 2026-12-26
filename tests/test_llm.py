@@ -122,9 +122,11 @@ def _llm(completions: FakeCompletions) -> tuple[LLM, FakeStream]:
 
 async def test_stream_turn_yields_text_and_skips_empty() -> None:
     """纯文本回复：跳过空块，产出文本增量，最后给出完整的 TurnComplete。"""
+    first = _chunk("你")
+    first.model = "actual-model"
     completions = FakeCompletions(  # 准备一串包含各种情况的块
         [
-            _chunk("你"),  # 正常文本
+            first,
             _chunk(None),  # 正文为 None
             _chunk(""),  # 正文为空串
             _chunk(with_choice=False),  # 没有 choices
@@ -143,6 +145,7 @@ async def test_stream_turn_yields_text_and_skips_empty() -> None:
     assert len(completes) == 1
     # 完整回复里拼接好了全部文本，且没有工具调用
     assert completes[0].turn == AssistantTurn(content="你好", tool_calls=[])
+    assert completes[0].turn.response_model == "actual-model"
 
     assert stream.closed  # 结束后流已被关闭
     assert completions.calls == [  # 没有传 tools；SDK 收到的参数完全符合预期

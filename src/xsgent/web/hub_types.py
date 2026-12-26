@@ -14,6 +14,8 @@ from typing import Any, cast
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.ask import AskRequest, AskResponse
 from xsgent.agent.session import Session, SessionError
+from xsgent.app.session_tree import SessionTree
+from xsgent.app.view.branch_names import branch_names
 from xsgent.app.view.display import subagent_state
 from xsgent.attachments import Attachment, extract_message_parts
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool
@@ -167,6 +169,7 @@ class View:
     suggestions: list[str] = field(default_factory=list)
     suggest_task: asyncio.Task[None] | None = None
     subagents: list[dict[str, Any]] = field(default_factory=list)
+    session_tree: SessionTree = field(default_factory=SessionTree)
     subagent_cache: dict[
         tuple[str, str],
         tuple[int, int, list[dict[str, str]], tuple[str, Any, str] | None, str],
@@ -227,6 +230,7 @@ class View:
         """零磁盘 IO 收集当前会话所有运行中子代理摘要，顺序与 ``subagent_rows`` 一致。"""
         now_mono = time.monotonic()
         items: list[dict[str, Any]] = []
+        names = branch_names(self.session.subagents)
         for child_id, row in reversed(list(self.session.subagents.items())):
             if not isinstance(row, dict) or str(row.get("status", "")) != "running":
                 continue
@@ -250,8 +254,9 @@ class View:
                     "parentId": parent_id,
                     "depth": depth,
                     "label": label,
+                    "displayName": names[child_id],
                     "description": str(row.get("description") or ""),
-                    "model": str(row.get("model") or ""),
+                    "model": str(row.get("response_model") or row.get("model") or ""),
                     "role": str(row.get("role") or ""),
                     "status": "running",
                     "state": subagent_state(row)[0],

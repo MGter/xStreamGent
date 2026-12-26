@@ -452,6 +452,11 @@ class TurnCollector:
         self._reasoning: list[str] = []
         self._tool_started = False
         self.usage: TokenUsage | None = None
+        self.response_model = ""
+
+    def note_model(self, name: Any) -> None:
+        if isinstance(name, str) and name.strip():
+            self.response_model = name.strip()
 
     @property
     def has_text(self) -> bool:
@@ -508,6 +513,7 @@ class TurnCollector:
                 for call_id, name, arguments in calls
             ],
             reasoning="".join(self._reasoning),
+            response_model=self.response_model,
         )
         return llm.TurnComplete(
             turn,

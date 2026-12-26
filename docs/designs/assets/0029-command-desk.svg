@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="702" viewBox="0 0 1120 702" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">子代理指挥台 · 默认与选中状态</title>
+  <desc id="desc">两幅图的主代理胶囊始终居中，从它底部伸出两条曲线，分别接到排查数据源和修复面板。右图选中修复面板，右侧弧线、节点和对应表格行高亮，下方显示一张标有执行模型的卡片。</desc>
+  <style>
+    text{font-family:'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif;font-size:15px;fill:#edf2fa}
+    .title{font-size:23px;font-weight:650}.label{font-size:17px;font-weight:600}.strong{font-weight:600}
+    .mono{font-family:'DejaVu Sans Mono',monospace;font-size:13px}.small{font-size:13px}.dim{fill:#9aaac1}.blue{fill:#94c6ff}.gold{fill:#edbd6b}.green{fill:#70d4b2}
+    .line{stroke:#313945;fill:none}.box{fill:#1e242e;stroke:#303844}.tab{fill:#090c10}.pill{fill:#090c10;stroke:#333c49}.link{fill:none;stroke-width:2.4;stroke-linecap:round}
+  </style>
+  <defs>
+    <g id="desk">
+      <rect x="14" y="14" width="76" height="30" rx="15" class="box"/>
+      <text x="52" y="34" text-anchor="middle" class="dim strong">共 2 个</text>
+      <text x="103" y="34" class="dim mono strong">11,020 tok</text>
+      <rect x="321" y="10" width="177" height="38" rx="11" class="tab"/>
+      <rect x="324" y="13" width="85" height="32" rx="8" fill="#262f3e"/>
+      <text x="366" y="35" text-anchor="middle" class="strong">指挥台</text>
+      <text x="452" y="35" text-anchor="middle" class="dim">分支树</text>
+      <path d="M0 58H512" class="line"/>
+      <rect x="12" y="70" width="488" height="145" rx="15" class="box"/>
+      <path id="left-link" class="link" d="M256 126C256 146 178 146 178 162" stroke="#526073"/>
+      <path id="right-link" class="link" d="M256 126C256 146 334 146 334 162" stroke="currentColor"/>
+      <rect id="master" x="189" y="88" width="134" height="38" rx="19" fill="#202733" stroke="#424b59"/>
+      <circle cx="209" cy="107" r="4.5" fill="#edbd6b"/>
+      <text x="223" y="113" class="label">主代理</text>
+      <circle cx="298" cy="107" r="12" fill="#303a4b"/><text x="298" y="112" class="mono strong dim" text-anchor="middle">2</text>
+      <rect id="left-node" x="106" y="162" width="144" height="36" rx="18" class="pill"/>
+      <circle cx="129" cy="180" r="4" fill="#70d4b2"/><text x="143" y="186" class="strong">排查数据源</text>
+      <rect id="right-node" x="262" y="162" width="144" height="36" rx="18" stroke="currentColor" stroke-width="1.6"/>
+      <circle cx="291" cy="180" r="4" fill="#70d4b2"/><text x="305" y="186" class="strong">修复面板</text>
+      <rect x="12" y="227" width="488" height="136" rx="14" class="box"/>
+      <path d="M13 266V241Q13 228 26 228H486Q499 228 499 241V266Z" class="tab"/>
+      <text x="26" y="252" class="dim strong small">代理</text><text x="167" y="252" class="dim strong small">阶段</text>
+      <text x="236" y="252" class="dim strong small">实时动作</text><text x="485" y="252" class="dim strong small" text-anchor="end">耗时 / Tok</text>
+      <path d="M13 266H499 M13 314H499" class="line"/>
+      <circle cx="30" cy="290" r="3.5" fill="#70d4b2"/><text x="43" y="295" class="strong">排查数据源</text>
+      <text x="167" y="295" class="green small">完成</text><text x="236" y="295" class="dim small">定位事件来源</text>
+      <text x="485" y="295" class="dim mono" text-anchor="end">18s / 4,208</text>
+    </g>
+    <g id="second-row">
+      <circle cx="30" cy="338" r="3.5" fill="#70d4b2"/><text x="43" y="343" class="strong">修复面板</text>
+      <text x="167" y="343" class="green small">完成</text><text x="236" y="343" class="dim small">通过回归测试</text>
+      <text x="485" y="343" class="dim mono" text-anchor="end">43s / 6,812</text>
+    </g>
+  </defs>
+  <rect width="1120" height="702" fill="#0e1116"/>
+  <text x="32" y="44" class="title">子代理指挥台</text><text x="1088" y="42" text-anchor="end" class="dim small">设计稿 0029　 /　深色主题　 /　示例数据</text>
+  <text x="32" y="89" class="blue label">01</text><text x="68" y="89" class="label">默认打开</text>
+  <text x="576" y="89" class="blue label">02</text><text x="612" y="89" class="label">选中「修复面板」</text>
+  <g transform="translate(32 108)">
+    <rect width="512" height="377" rx="18" fill="#181d25" stroke="#323b49"/>
+    <use href="#desk" color="#526073" fill="#090c10"/><use href="#second-row"/>
+    <text x="8" y="423" class="label">点节点或表格行，都能查看任务详情</text>
+    <path d="M8 442H500" class="line"/>
+    <circle cx="16" cy="469" r="4" fill="#edbd6b"/><text x="34" y="474" class="dim">主代理下方的两个节点对应表格里的两个任务。</text>
+    <circle cx="16" cy="507" r="4" fill="#94c6ff"/><text x="34" y="512" class="dim">选中任务后，节点、连线和表格行同步高亮。</text>
+    <circle cx="16" cy="545" r="4" fill="#94c6ff"/><text x="34" y="550" class="dim">再点一次收起详情，顶部关系图始终保留。</text>
+  </g>
+  <g transform="translate(576 108)">
+    <rect width="512" height="570" rx="18" fill="#181d25" stroke="#323b49"/>
+    <use href="#desk" color="#82baff" fill="#243e5c"/>
+    <path d="M13 315H499V349Q499 362 486 362H26Q13 362 13 349Z" fill="#243448"/>
+    <path d="M15 321V352" stroke="#82baff" stroke-width="3" stroke-linecap="round"/>
+    <use href="#second-row"/>
+    <rect x="12" y="375" width="488" height="181" rx="14" fill="#1e2632" stroke="#405977"/>
+    <text x="30" y="407" class="label">修复面板</text>
+    <rect x="115" y="387" width="78" height="25" rx="7" fill="#372e4c"/><text x="154" y="405" text-anchor="middle" class="small" style="fill:#d5b8ff">新工作树</text>
+    <path d="M467 394l12 12m0-12l-12 12" stroke="#a2b1c7" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="30" y="440" class="dim">执行模型</text><text x="114" y="440" class="mono blue strong" style="font-size:15px">openai/gpt-5.2-codex</text>
+    <text x="30" y="469" class="dim small">继承快照　·　第 3 步派发　·　第 8 步回传摘要</text>
+    <text x="30" y="496">已恢复选中行的详情展示，相关测试通过。</text>
+    <path d="M30 513H482" class="line"/>
+    <text x="30" y="540" class="blue small strong">查看内部调用　›</text><text x="482" y="540" text-anchor="end" class="dim small">43 s　·　6,812 tokens</text>
+  </g>
+</svg>
