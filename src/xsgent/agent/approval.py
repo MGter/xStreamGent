@@ -250,8 +250,39 @@ class ApprovalService:
             }
         )
 
-    async def request(self, request: ApprovalRequest) -> ApprovalOutcome:
-        """处理一次审批请求，返回封闭结果。"""
+    def record_rule_denied(
+        self, request: ApprovalRequest, *, reason: str = "permission_rule_deny"
+    ) -> ApprovalOutcome:
+        """权限规则 deny 直接拒绝：不弹窗，写配对审计事件（不可被 trust/记忆覆盖）。"""
+        asked: dict[str, object] = {
+            "type": "approval/asked",
+            "request_id": request.request_id,
+            "call_id": request.call_id,
+            "tool": request.tool_name,
+            "agent": request.agent,
+            "reason": reason,
+        }
+        if request.requested_mode is not None:
+            asked["requested_mode"] = request.requested_mode.value
+        with contextlib.suppress(SessionError):
+            self._append_audit(asked)
+            self._append_audit(
+                {
+                    "type": "approval/decided",
+                    "request_id": request.request_id,
+                    "outcome": ApprovalOutcome.REJECTED.value,
+                    "reason": reason,
+                }
+            )
+        return ApprovalOutcome.REJECTED
+
+    async def request(
+        self, request: ApprovalRequest, *, ignore_memory: bool = False
+    ) -> ApprovalOutcome:
+        """处理一次审批请求，返回封闭结果。
+
+        ``ignore_memory=True`` 时跳过本会话审批记忆（权限规则 ``ask`` 用于强制逐次确认）。
+        """
         if not self._turn_open:
             # 回合没有打开：拒绝且不写事件（没有可配对的审计边界）
             return ApprovalOutcome.UNAVAILABLE
@@ -267,7 +298,8 @@ class ApprovalService:
         if request.requested_mode is not None:
             asked["requested_mode"] = request.requested_mode.value
         remembered = (
-            request.rule is not None
+            not ignore_memory
+            and request.rule is not None
             and request.rule in self._session.approval_rules
             and self._session.permission.approval is not ApprovalPolicy.NEVER
         )

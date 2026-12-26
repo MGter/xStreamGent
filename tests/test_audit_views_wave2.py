@@ -30,6 +30,7 @@ from xsgent.app.audit import (
 from xsgent.app.audit.exporter import export_multi_bundle
 from xsgent.app.audit.rsi import compute_rsi_from_audits
 from xsgent.app.commands import CommandContext, CompletionContext
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.app.turns import session_stats_text
 from xsgent.cli import main as cli_main
 from xsgent.config import Settings
@@ -429,7 +430,9 @@ async def web_site(tmp_path: Path) -> AsyncIterator[_WebSite]:
         await asyncio.sleep(0.01)
     port = listener.getsockname()[1]
     site = _WebSite(hub, port, root, "")
-    status, hdrs, _ = await site.http("GET", f"/?token={_TOKEN}", signed_in=False)
+    status, hdrs, _ = await site.http(
+        "GET", f"/?ticket={create_pairing_ticket(_TOKEN)}", signed_in=False
+    )
     assert status == 303
     site.cookie = hdrs["set-cookie"].split(";")[0]
     try:

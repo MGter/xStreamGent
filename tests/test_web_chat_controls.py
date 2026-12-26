@@ -16,6 +16,7 @@ from pydantic import SecretStr
 from websockets.asyncio.client import ClientConnection, connect
 
 from xsgent.agent.session import SessionStore
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.app.preferences import (
     load_hidden_workspaces,
     load_known_workspaces,
@@ -75,7 +76,7 @@ class Site:
         def _do() -> str:
             conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
             try:
-                conn.request("GET", f"/?token={TOKEN}")
+                conn.request("GET", f"/?ticket={create_pairing_ticket(TOKEN)}")
                 resp = conn.getresponse()
                 assert resp.status == 303
                 resp.read()

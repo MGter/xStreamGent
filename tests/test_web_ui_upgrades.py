@@ -23,6 +23,7 @@ from xsgent import persona
 from xsgent.agent.approval import ApprovalRequest
 from xsgent.agent.session import Session, SessionStore
 from xsgent.app import preferences
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.attachments import (
     Attachment,
     attachment_from_dict,
@@ -175,7 +176,9 @@ async def site(tmp_path: Path) -> AsyncIterator[Site]:
     while not server.started:
         await asyncio.sleep(0.01)
     result = Site(hub, listener.getsockname()[1], root)
-    status, headers, _ = await result.http("GET", f"/?token={TOKEN}", signed_in=False)
+    status, headers, _ = await result.http(
+        "GET", f"/?ticket={create_pairing_ticket(TOKEN)}", signed_in=False
+    )
     assert status == 303
     result.cookie = headers["set-cookie"].split(";")[0]
     try:

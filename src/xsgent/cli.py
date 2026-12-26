@@ -1379,8 +1379,8 @@ def web(
 ) -> None:
     """启动 Web 界面：在浏览器里使用与 TUI 相同的会话、面板与终端。
 
-    访问需要令牌（启动时打印在地址里，保存在 ~/.xsgent/web-token）。网页可以执行命令，
-    监听局域网地址时请配合 HTTPS 或可信网络（如 Tailscale）。
+    启动地址带有 5 分钟内单次有效的配对票据，长期令牌保存在 ~/.xsgent/web-token。
+    网页可以执行命令，监听局域网地址时请配合 HTTPS 或可信网络（如 Tailscale）。
     """
     from xsgent.agent.session import set_writer_kind
     from xsgent.web.server import serve  # 惰性导入：不让其他子命令背负 Web 依赖

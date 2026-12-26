@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.paths import xsgent_home
 from xsgent.winconsole import hidden_window_kwargs
 
@@ -58,11 +59,11 @@ class Endpoint:
         return f"http://{_LOOPBACK}:{self.port}/"
 
     def login_url(self, token: str) -> str:
-        """带令牌的首页地址：服务端会把它换成 Cookie 并 303 到 /。"""
+        """带短期配对票据的首页地址：服务端会把它换成 Cookie 并 303 到 /。"""
         if not probe_xsgent_server(self.port, token):
             logging.warning("端口 %s 身份校验失败，取消自动登录", self.port)
             return "about:blank"
-        return f"{self.url}?{urlencode({'token': token})}"
+        return f"{self.url}?{urlencode({'ticket': create_pairing_ticket(token)})}"
 
 
 @dataclasses.dataclass

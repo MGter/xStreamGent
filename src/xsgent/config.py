@@ -17,6 +17,7 @@ import tomllib  # 标准库：解析 TOML 格式的配置文件
 from collections.abc import Mapping, Sequence  # 只读字典 / 序列的类型
 from dataclasses import dataclass  # 模型路由结果
 from pathlib import Path  # 面向对象的文件路径
+from typing import Literal
 from urllib.parse import urlsplit  # 校验 API 地址
 
 from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结配置、密钥包装
@@ -222,6 +223,9 @@ class McpServerConfig(BaseModel):
     enabled: bool = True
     trust: bool = False  # True：该服务器所有工具调用都不逐次审批
     trusted_tools: tuple[str, ...] = ()  # 不逐次审批的工具（原始工具名）
+    read_only_tools: tuple[
+        str, ...
+    ] = ()  # 明确无副作用的只读工具（原始工具名），仅由配置或可信产品插件设置
     enabled_tools: tuple[str, ...] | None = None  # 只暴露这些工具；None 表示全部
     disabled_tools: tuple[str, ...] = ()  # 不暴露这些工具
     startup_timeout_seconds: float = DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS
@@ -253,6 +257,24 @@ class PluginConfig(BaseModel):
     name: str
     enabled: bool = True
     options: dict[str, object] = {}
+
+
+class PermissionRuleConfig(BaseModel):
+    """统一有序权限规则的一条：最后匹配胜（Last-Match-Wins）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    pattern: str  # fnmatch 模式，如 mcp__github__delete_*
+    action: Literal["allow", "ask", "deny"]  # 命中后的审批动作
+    modes: tuple[str, ...] = ()  # 生效模式；空=所有非 danger 模式，["*"]=含 danger
+
+
+class PermissionsConfig(BaseModel):
+    """config.toml 里 [[permissions.rules]] 的解析结果。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    rules: tuple[PermissionRuleConfig, ...] = ()
 
 
 class ModelPrice(BaseModel):
@@ -384,6 +406,7 @@ class Settings(BaseModel):
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
     mcp_servers: tuple[McpServerConfig, ...] = ()  # 配置的 MCP 服务器（按名字排序）
     plugins: tuple[PluginConfig, ...] = ()  # 配置里启用/禁用的插件（按名字排序）
+    permissions: PermissionsConfig = PermissionsConfig()  # 统一有序权限规则
 
 
 def normalize_suggest_count(value: object) -> int:
@@ -548,6 +571,7 @@ _MCP_KNOWN_KEYS = frozenset(
         "enabled",
         "trust",
         "trusted_tools",
+        "read_only_tools",
         "enabled_tools",
         "disabled_tools",
         "startup_timeout_seconds",
@@ -609,6 +633,7 @@ def _parse_mcp_servers(file_cfg: Mapping[str, object]) -> tuple[McpServerConfig,
                 enabled=flags["enabled"],
                 trust=flags["trust"],
                 trusted_tools=_mcp_str_list(item, "trusted_tools", prefix) or (),
+                read_only_tools=_mcp_str_list(item, "read_only_tools", prefix) or (),
                 enabled_tools=_mcp_str_list(item, "enabled_tools", prefix),
                 disabled_tools=_mcp_str_list(item, "disabled_tools", prefix) or (),
                 startup_timeout_seconds=_mcp_timeout(
@@ -624,6 +649,67 @@ def _parse_mcp_servers(file_cfg: Mapping[str, object]) -> tuple[McpServerConfig,
             )
         )
     return tuple(servers)
+
+
+_PERMISSION_ACTIONS = frozenset({"allow", "ask", "deny"})
+_PERMISSION_MODES = frozenset({"read-only", "workspace-write", "danger-full-access", "*"})
+_PERMISSION_CONFIG_KEYS = frozenset({"rules"})
+_PERMISSION_RULE_KEYS = frozenset({"pattern", "action", "modes"})
+
+
+def _parse_permissions(file_cfg: Mapping[str, object]) -> PermissionsConfig:
+    """解析 [[permissions.rules]]：有序规则表，最后匹配胜。"""
+    raw = file_cfg.get("permissions")
+    if raw is None:
+        return PermissionsConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("配置文件中的 permissions 必须是表（用 [[permissions.rules]] 定义）")
+    unknown = sorted(set(raw) - _PERMISSION_CONFIG_KEYS)
+    if unknown:
+        raise ConfigError(f"permissions 有未知配置项：{'、'.join(unknown)}")
+    raw_rules = raw.get("rules")
+    if raw_rules is None:
+        return PermissionsConfig()
+    if not isinstance(raw_rules, list):
+        raise ConfigError("permissions.rules 必须是 [[permissions.rules]] 表数组")
+    rules: list[PermissionRuleConfig] = []
+    for index, item in enumerate(raw_rules, start=1):
+        prefix = f"permissions.rules 第 {index} 项"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{prefix}必须是表（用 [[permissions.rules]] 定义）")
+        unknown = sorted(set(item) - _PERMISSION_RULE_KEYS)
+        if unknown:
+            raise ConfigError(f"{prefix}有未知配置项：{'、'.join(unknown)}")
+        raw_pattern = item.get("pattern")
+        if not isinstance(raw_pattern, str) or not raw_pattern.strip():
+            raise ConfigError(f"{prefix}的 pattern 必须是非空字符串")
+        pattern = raw_pattern.strip()
+        raw_action = item.get("action")
+        if not isinstance(raw_action, str) or raw_action.strip().lower() not in _PERMISSION_ACTIONS:
+            raise ConfigError(f"{prefix}的 action 只能是 allow / ask / deny")
+        action = raw_action.strip().lower()
+        raw_modes = item.get("modes", ())
+        if isinstance(raw_modes, str) or not isinstance(raw_modes, (list, tuple)):
+            raise ConfigError(f'{prefix}的 modes 必须是字符串数组，如 ["workspace-write"]')
+        modes: list[str] = []
+        for raw_mode in raw_modes:
+            if not isinstance(raw_mode, str):
+                raise ConfigError(f"{prefix}的 modes 只能包含字符串")
+            mode = raw_mode.strip().lower()
+            if mode not in _PERMISSION_MODES:
+                raise ConfigError(
+                    f"{prefix}的 modes 含未知模式 {raw_mode!r}（可选："
+                    "read-only、workspace-write、danger-full-access、*）"
+                )
+            modes.append(mode)
+        rules.append(
+            PermissionRuleConfig(
+                pattern=pattern,
+                action=action,  # type: ignore[arg-type]
+                modes=tuple(modes),
+            )
+        )
+    return PermissionsConfig(rules=tuple(rules))
 
 
 def _parse_plugins(file_cfg: Mapping[str, object]) -> tuple[PluginConfig, ...]:
@@ -1616,9 +1702,7 @@ def load_settings(
         "max_active_branches",
         max_active_subagents if legacy_active_set else DEFAULT_MAX_ACTIVE_BRANCHES,
     )
-    legacy_depth_set = _has_setting(
-        env, MAX_SUBAGENT_DEPTH_ENV, file_cfg, "max_subagent_depth"
-    )
+    legacy_depth_set = _has_setting(env, MAX_SUBAGENT_DEPTH_ENV, file_cfg, "max_subagent_depth")
     max_branch_depth = _pick_int(
         env,
         MAX_BRANCH_DEPTH_ENV,
@@ -1648,9 +1732,7 @@ def load_settings(
         subagent_timeout_seconds,
     )
     branch_model_raw = _pick(env, BRANCH_MODEL_ENV, file_cfg, "branch_model")
-    branch_router_model_raw = _pick(
-        env, BRANCH_ROUTER_MODEL_ENV, file_cfg, "branch_router_model"
-    )
+    branch_router_model_raw = _pick(env, BRANCH_ROUTER_MODEL_ENV, file_cfg, "branch_router_model")
     branch_effort_set = _has_setting(
         env, BRANCH_REASONING_EFFORT_ENV, file_cfg, "branch_reasoning_effort"
     )
@@ -1768,6 +1850,7 @@ def load_settings(
     model_picker = _parse_model_picker(file_cfg)
     mcp_servers = _parse_mcp_servers(file_cfg)
     plugins = _parse_plugins(file_cfg)
+    permissions = _parse_permissions(file_cfg)
     assert base_url is not None  # 给类型检查器的提示：这里肯定不是 None
     assert model is not None  # 同上
     assert agent_name_raw is not None  # 同上
@@ -1837,4 +1920,5 @@ def load_settings(
         model_picker=model_picker,
         mcp_servers=mcp_servers,
         plugins=plugins,
+        permissions=permissions,
     )

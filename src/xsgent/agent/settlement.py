@@ -133,6 +133,7 @@ def _infer_terminal_state(result: str) -> ToolCallState:
             "错误：审批被拒绝",
             "错误：审批被取消",
             "错误：审批通道不可用",
+            "错误：权限规则禁止",
             "错误：PreToolUse 钩子拦截",
         )
     ):

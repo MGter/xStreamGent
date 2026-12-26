@@ -74,6 +74,7 @@ class McpToolInfo:
     input_schema: dict[str, Any]
     trusted: bool  # 是否免逐次审批
     read_only_hint: bool | None = None  # 服务器自述的只读提示（仅展示，不作为放行依据）
+    read_only: bool = False  # 由配置 read_only_tools / 可信插件显式声明的只读工具
 
 
 @dataclass
@@ -507,6 +508,7 @@ class McpManager:
                         input_schema=schema,
                         trusted=config.trust or tool.name in config.trusted_tools,
                         read_only_hint=getattr(annotations, "read_only_hint", None),
+                        read_only=tool.name in config.read_only_tools,
                     )
                 )
             cursor = page.next_cursor
@@ -598,17 +600,21 @@ class McpManager:
         items: list[dict[str, object]] = []
         for name in sorted(self._connections):
             conn = self._connections[name]
-            schema_text = json.dumps(
-                [
-                    {
-                        "name": t.qualified_name,
-                        "description": t.description,
-                        "parameters": t.input_schema,
-                    }
-                    for t in conn.tools
-                ],
-                ensure_ascii=False,
-            ) if conn.tools else ""
+            schema_text = (
+                json.dumps(
+                    [
+                        {
+                            "name": t.qualified_name,
+                            "description": t.description,
+                            "parameters": t.input_schema,
+                        }
+                        for t in conn.tools
+                    ],
+                    ensure_ascii=False,
+                )
+                if conn.tools
+                else ""
+            )
             inst_text = "\n".join(
                 t for t in (conn.config.instructions, conn.server_instructions) if t and t.strip()
             )
@@ -660,6 +666,7 @@ class McpManager:
             source=f"mcp:{info.server}",
             requires_approval=not info.trusted,
             approval_reason=(f"MCP 服务器 {info.server} 的工具 {info.name} 在 xsgent 沙箱之外执行"),
+            read_only=info.read_only,
         )
 
     # ---- 关闭 -------------------------------------------------------------

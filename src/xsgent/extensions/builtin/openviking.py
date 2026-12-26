@@ -47,6 +47,21 @@ READ_TOOLS = frozenset(
         "find_mcp_tools",
     }
 )
+# 明确无副作用的只读工具：同时声明为 read_only_tools，供 READ_ONLY 模式放行与并发调度
+READ_ONLY_TOOLS = frozenset(
+    {
+        "health",
+        "search",
+        "find",
+        "rule_search",
+        "read",
+        "list",
+        "tree",
+        "grep",
+        "glob",
+        "session_history",
+    }
+)
 # 隐私凭据：privacy_resolve 会把明文 token 交给模型，默认不暴露
 PRIVACY_TOOLS = frozenset({"privacy_tree", "privacy_upsert", "privacy_resolve"})
 # 账户/权限管理：默认不暴露
@@ -182,6 +197,7 @@ class OpenVikingPlugin:
                 headers=tuple(headers),
                 bearer_token=SecretStr(api_key),
                 trusted_tools=tuple(sorted(trusted)),
+                read_only_tools=tuple(sorted(READ_ONLY_TOOLS)),
                 disabled_tools=tuple(sorted(disabled)),
                 instructions=instructions,
                 tool_notes=tuple(sorted(TOOL_NOTES.items())),

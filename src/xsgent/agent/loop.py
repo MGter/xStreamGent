@@ -24,6 +24,7 @@ from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     ApprovalOutcome,
     ApprovalService,
     approval_rule_for,
+    command_prefix,
     is_allowed,
 )
 from xsgent.agent.ask import AskOutcome, AskService  # 交互式提问服务（设计 0019）
@@ -110,6 +111,7 @@ from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
     PermissionState,
     SandboxMode,
+    evaluate_permission_rules,
     is_wider_mode,
 )
 from xsgent.agent.recovery import recover_interrupted_session
@@ -189,6 +191,7 @@ from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数�
     DEFAULT_STRUCTURED_MAX_ATTEMPTS,
     DEFAULT_SUBAGENT_INHERIT_MCP,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+    PermissionRuleConfig,
 )
 from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
 from xsgent.llm import (  # 模型客户端和流式事件类型
@@ -860,6 +863,7 @@ class Agent:
         subagent_inherit_mcp: bool | None = None,  # 兼容旧参数名 -> branch_inherit_mcp
         max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
         defer_builtin_tools: bool = False,  # 按需延迟暴露低频内置工具与空闲控制面工具
+        permission_rules: Sequence[PermissionRuleConfig] = (),  # 统一有序权限规则表
         output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
         structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
         agent_label: str = "main",  # 审批等事件里的执行者来源标签
@@ -984,6 +988,7 @@ class Agent:
             raise ValueError("structured_max_attempts 必须是正整数")
         self._max_parallel_tools = max_parallel_tools
         self._defer_builtin_tools = defer_builtin_tools
+        self._permission_rules = tuple(permission_rules)
         self._output_schema = dict(output_schema) if output_schema is not None else None
         self._structured_max_attempts = structured_max_attempts
         self._extra_prompt_notes = tuple(extra_prompt_notes)
@@ -1261,6 +1266,7 @@ class Agent:
             on_envelope_injected=on_envelope_injected,
             on_step_action=on_step_action,
             defer_builtin_tools=self._defer_builtin_tools,
+            permission_rules=self._permission_rules,
             features=self._features,
             instruction_cleaning=self._instruction_cleaning,
             cleaning_llm=self._cleaning_llm,
@@ -1272,8 +1278,7 @@ class Agent:
     def _ensure_branch_engine(self, session: Session) -> BranchEngine:
         """懒加载并绑定当前会话的单一真相源 BranchEngine（可选挂载 SignalRouter）。"""
         if self._branch_engine is not None and (
-            not self._owns_branch_engine
-            or self._branch_engine.parent_session_id == session.id
+            not self._owns_branch_engine or self._branch_engine.parent_session_id == session.id
         ):
             if session.branch_engine is None:
                 session.branch_engine = self._branch_engine
@@ -1388,13 +1393,11 @@ class Agent:
                     child.append_message(cast("ChatCompletionMessageParam", msg))
             if spec is not None and spec.model:
                 child.set_model(spec.model)
-            inherited_model, child_model, child_effort, effort_notice = (
-                self._child_model_settings(
-                    parent_session,
-                    expert,
-                    model=snap.model,
-                    effort=snap.reasoning_effort,
-                )
+            inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
+                parent_session,
+                expert,
+                model=snap.model,
+                effort=snap.reasoning_effort,
             )
             if effort_notice:
                 self._on_notice(f"[{snap.branch_id}] {effort_notice}")
@@ -1561,9 +1564,7 @@ class Agent:
             session.record_telemetry("hook/executed", payload)
         return total_ms
 
-    def _tools_meta(
-        self, tools: list[ChatCompletionToolParam]
-    ) -> tuple[str, str, int]:
+    def _tools_meta(self, tools: list[ChatCompletionToolParam]) -> tuple[str, str, int]:
         """按工具列表版本缓存序列化结果、sha256 哈希与估算 token。"""
         if self._cached_tools_list is tools and self._cached_tools_hash:
             return (
@@ -2188,8 +2189,7 @@ class Agent:
             prompt += (
                 "\n\n# Structured output\n"
                 "When you give the final answer (no tool calls), return only a JSON value "
-                "matching this JSON Schema:\n"
-                + json.dumps(self._output_schema, ensure_ascii=False)
+                "matching this JSON Schema:\n" + json.dumps(self._output_schema, ensure_ascii=False)
             )
         self._last_system_prompt = prompt
         return prompt
@@ -2829,7 +2829,7 @@ class Agent:
                         nudge = (
                             "\n\n[并行提示] 本回合已多次执行远端 `ssh_exec`：若涉及多台主机或"
                             '多条独立排查假设，请同轮并发派发 `branch_spawn(role="sys-triage", '
-                            'wait=false)` 隔离采样并通过 `signal_emit` 同步关键证据。'
+                            "wait=false)` 隔离采样并通过 `signal_emit` 同步关键证据。"
                         )
                 todo_only_nudge = ""
                 if (
@@ -3448,9 +3448,7 @@ class Agent:
         gap_key = session.id if session is not None else (session_id or "__default__")
         prev_done_mono = self._last_llm_done_mono.get(gap_key)
         gap_ms = (
-            None
-            if prev_done_mono is None
-            else max(0, round((started - prev_done_mono) * 1000))
+            None if prev_done_mono is None else max(0, round((started - prev_done_mono) * 1000))
         )
         protocol = getattr(self._llm, "api_kind", None)
         provider = getattr(self._llm, "provider_id", None)
@@ -4062,6 +4060,111 @@ class Agent:
             payload["spill_ref"] = meta.spill_ref
         session.record_telemetry("tool/executed", payload)
 
+    def _permission_command_prefix(self, call: ToolCall) -> str | None:
+        """提取权限规则匹配用的命令前缀（run_command 子命令 / ssh_exec 目标主机）。"""
+        if call.name == "run_command":
+            try:
+                payload = json.loads(call.arguments or "{}")
+            except (json.JSONDecodeError, TypeError):
+                return None
+            if not isinstance(payload, dict):
+                return None
+            command = payload.get("command")
+            if not isinstance(command, str):
+                return None
+            return command_prefix(command) or None
+        if call.name == "ssh_exec":
+            rule = approval_rule_for(call.name, call.arguments, None)
+            if rule is not None and rule.startswith("ssh_exec:"):
+                return rule.split(":", 1)[1] or None
+        return None
+
+    def _deny_by_permission_rule(
+        self,
+        call: ToolCall,
+        session: Session,
+        meta: ToolExecMeta | None,
+    ) -> str:
+        """规则表显式 deny：直接拒绝并写配对审计，不弹窗也不可被审批记忆覆盖。"""
+        request = self._approval.create_request(
+            session_id=session.id,
+            tool_name=call.name,
+            call_id=call.id,
+            agent=self._agent_label,
+            reason="permission_rule_deny",
+            display_reason="权限规则禁止执行",
+        )
+        self._approval.record_rule_denied(request, reason="permission_rule_deny")
+        if meta is not None:
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.PERMISSION_RULE_DENY
+        return f"错误：权限规则禁止执行（permission_rule_deny），{call.name} 没有执行。"
+
+    async def _request_tool_approval(
+        self,
+        call: ToolCall,
+        session: Session,
+        meta: ToolExecMeta | None,
+        *,
+        rule: str | None,
+        reason: str | None,
+        requested_mode: SandboxMode | None = None,
+        force_ask: bool = False,
+    ) -> ApprovalOutcome:
+        """统一审批入口：记录等待耗时、结算状态与计数；force_ask 时忽略审批记忆。"""
+        was_remembered = (
+            not force_ask
+            and rule is not None
+            and rule in session.approval_rules
+            and session.permission.approval is not ApprovalPolicy.NEVER
+        )
+        request = self._approval.create_request(
+            session_id=session.id,
+            tool_name=call.name,
+            call_id=call.id,
+            reason=reason,
+            display_reason=reason,
+            requested_mode=requested_mode,
+            agent=self._agent_label,
+            rule=rule,
+        )
+        if not was_remembered:
+            self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
+        settle_ctx = _CURRENT_SETTLEMENT.get()
+        if settle_ctx is not None and not was_remembered:
+            settle_ctx[0].mark_approval_pending(settle_ctx[1])
+        appr_started = time.monotonic()
+        try:
+            outcome = await self._approval.request(request, ignore_memory=force_ask)
+        finally:
+            appr_ended = time.monotonic()
+            waited = ms_since(appr_started, appr_ended)
+            if not was_remembered:
+                intervals = _BATCH_APPROVAL_INTERVALS.get()
+                if intervals is not None:
+                    intervals.append((appr_started, appr_ended))
+                elif self._active_turn is not None:
+                    self._active_turn.approval_wait_ms += waited
+            if meta is not None and not was_remembered:
+                meta.approval_wait_ms += waited
+        if self._active_turn is not None:
+            if was_remembered:
+                self._active_turn.approvals_remembered += 1
+            else:
+                self._active_turn.approvals_asked += 1
+            if not is_allowed(outcome):
+                self._active_turn.approvals_denied += 1
+        if not is_allowed(outcome):
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = _approval_reason_code(outcome)
+        else:
+            if settle_ctx is not None:
+                settle_ctx[0].mark_running(settle_ctx[1])
+            self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
+            self._emit_tool_activity(call)
+        return outcome
+
     async def _execute_tool_inner(
         self,
         call: ToolCall,
@@ -4072,11 +4175,52 @@ class Agent:
         """执行一次工具调用，返回要回传给模型的文本；异常都转成错误文本。"""
         self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
         self._emit_tool_activity(call)
-        if call.name == ASK_TOOL_NAME:
-            return await self._run_ask_user_tool(call, session, meta=meta)
         permission = session.permission
         mode = permission.sandbox
+        tool = self._registry.get(call.name)
+        rule_action = evaluate_permission_rules(
+            self._permission_rules,
+            tool_name=call.name,
+            command_prefix=self._permission_command_prefix(call),
+            mode=mode,
+        )
+        if rule_action == "deny":
+            return self._deny_by_permission_rule(call, session, meta)
+        force_ask = rule_action == "ask"
+        allow_rule = rule_action == "allow"
+        tool_reason = tool.approval_reason if tool is not None else None
+        ordinary_reason = tool_reason or ("权限规则要求每次调用前审批" if force_ask else None)
+        needs_ordinary = force_ask or (
+            tool is not None
+            and tool.requires_approval
+            and mode is not SandboxMode.DANGER_FULL_ACCESS
+            and not allow_rule
+        )
+
+        async def approve_ordinary() -> str | None:
+            """普通逐次审批（受规则 allow/ask 影响；升权审批不走这里）。"""
+            outcome = await self._request_tool_approval(
+                call,
+                session,
+                meta,
+                rule=approval_rule_for(call.name, call.arguments, None),
+                reason=ordinary_reason,
+                requested_mode=None,
+                force_ask=force_ask,
+            )
+            if not is_allowed(outcome):
+                return approval_denied_message(call.name, outcome)
+            return None
+
+        if call.name == ASK_TOOL_NAME:
+            denied = await approve_ordinary() if needs_ordinary else None
+            if denied is not None:
+                return denied
+            return await self._run_ask_user_tool(call, session, meta=meta)
         if call.name in BRANCH_TOOL_NAMES:
+            denied = await approve_ordinary() if needs_ordinary else None
+            if denied is not None:
+                return denied
             return await self._run_branch_tool(call, session, meta=meta)
         if call.name in (
             "worktree_list",
@@ -4085,12 +4229,24 @@ class Agent:
             "worktree_apply",
             "worktree_rm",
         ):
+            denied = await approve_ordinary() if needs_ordinary else None
+            if denied is not None:
+                return denied
             return await self._run_worktree_tool(call, session)
         if call.name == TODO_TOOL_NAME:
+            denied = await approve_ordinary() if needs_ordinary else None
+            if denied is not None:
+                return denied
             return self._write_todos(call, session)
         if call.name == SLEEP_TOOL_NAME:
+            denied = await approve_ordinary() if needs_ordinary else None
+            if denied is not None:
+                return denied
             return await self._run_sleep_tool(call, session)
         if call.name == SCHEDULE_TOOL_NAME:
+            denied = await approve_ordinary() if needs_ordinary else None
+            if denied is not None:
+                return denied
             return self._run_schedule_tool(call, session)
         try:
             escalation = parse_escalation(call.name, call.arguments, mode)
@@ -4100,118 +4256,50 @@ class Agent:
                 meta.reason_code = ReasonCode.ESCALATION_INVALID
             return f"错误：{exc}"
 
-        tool = self._registry.get(call.name)
+        # 只读模式下的外部非只读工具（MCP / 插件）强制升权审批，即使 trust=True 或规则 allow
+        forced_escalation: EscalationRequest | None = None
         if (
-            tool is not None
-            and tool.requires_approval
-            and mode is not SandboxMode.DANGER_FULL_ACCESS
+            mode is SandboxMode.READ_ONLY
+            and tool is not None
+            and tool.source.startswith(("mcp:", "plugin:"))
+            and not tool.read_only
         ):
-            # 外部工具（MCP）不经过本地沙箱：非 danger 模式下每次调用都要用户放行
-            rule = approval_rule_for(call.name, call.arguments, None)
-            was_remembered = (
-                rule is not None
-                and rule in session.approval_rules
-                and session.permission.approval is not ApprovalPolicy.NEVER
+            forced_escalation = EscalationRequest(
+                SandboxMode.WORKSPACE_WRITE,
+                "当前处于只读模式（read-only），该外部工具未标记为只读且在本地沙箱外执行",
             )
-            request = self._approval.create_request(
-                session_id=session.id,
-                tool_name=call.name,
-                call_id=call.id,
-                reason=tool.approval_reason,
-                display_reason=tool.approval_reason,
-                agent=self._agent_label,
-                rule=rule,
-            )
-            if not was_remembered:
-                self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
-            settle_ctx = _CURRENT_SETTLEMENT.get()
-            if settle_ctx is not None and not was_remembered:
-                settle_ctx[0].mark_approval_pending(settle_ctx[1])
-            appr_started = time.monotonic()
-            try:
-                outcome = await self._approval.request(request)
-            finally:
-                appr_ended = time.monotonic()
-                waited = ms_since(appr_started, appr_ended)
-                if not was_remembered:
-                    intervals = _BATCH_APPROVAL_INTERVALS.get()
-                    if intervals is not None:
-                        intervals.append((appr_started, appr_ended))
-                    elif self._active_turn is not None:
-                        self._active_turn.approval_wait_ms += waited
-                if meta is not None and not was_remembered:
-                    meta.approval_wait_ms += waited
-            if self._active_turn is not None:
-                if was_remembered:
-                    self._active_turn.approvals_remembered += 1
-                else:
-                    self._active_turn.approvals_asked += 1
-                if not is_allowed(outcome):
-                    self._active_turn.approvals_denied += 1
-            if not is_allowed(outcome):
-                if meta is not None:
-                    meta.status = ToolStatus.DENIED
-                    meta.reason_code = _approval_reason_code(outcome)
-                return approval_denied_message(call.name, outcome)
-            if settle_ctx is not None:
-                settle_ctx[0].mark_running(settle_ctx[1])
-            self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
-            self._emit_tool_activity(call)
 
-        if escalation is not None:
-            # 只有 allowed-once 才把策略临时放宽到目标模式
-            rule = approval_rule_for(call.name, call.arguments, escalation.target)
-            was_remembered = (
-                rule is not None
-                and rule in session.approval_rules
-                and session.permission.approval is not ApprovalPolicy.NEVER
+        if forced_escalation is not None:
+            outcome = await self._request_tool_approval(
+                call,
+                session,
+                meta,
+                rule=approval_rule_for(call.name, call.arguments, forced_escalation.target),
+                reason=forced_escalation.justification,
+                requested_mode=forced_escalation.target,
+                force_ask=force_ask,
             )
-            request = self._approval.create_request(
-                session_id=session.id,
-                tool_name=call.name,
-                call_id=call.id,
-                reason=escalation.justification,
-                display_reason=escalation.justification,
-                requested_mode=escalation.target,
-                agent=self._agent_label,
-                rule=rule,
-            )
-            if not was_remembered:
-                self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
-            settle_ctx = _CURRENT_SETTLEMENT.get()
-            if settle_ctx is not None and not was_remembered:
-                settle_ctx[0].mark_approval_pending(settle_ctx[1])
-            appr_started = time.monotonic()
-            try:
-                outcome = await self._approval.request(request)
-            finally:
-                appr_ended = time.monotonic()
-                waited = ms_since(appr_started, appr_ended)
-                if not was_remembered:
-                    intervals = _BATCH_APPROVAL_INTERVALS.get()
-                    if intervals is not None:
-                        intervals.append((appr_started, appr_ended))
-                    elif self._active_turn is not None:
-                        self._active_turn.approval_wait_ms += waited
-                if meta is not None and not was_remembered:
-                    meta.approval_wait_ms += waited
-            if self._active_turn is not None:
-                if was_remembered:
-                    self._active_turn.approvals_remembered += 1
-                else:
-                    self._active_turn.approvals_asked += 1
-                if not is_allowed(outcome):
-                    self._active_turn.approvals_denied += 1
             if not is_allowed(outcome):
-                if meta is not None:
-                    meta.status = ToolStatus.DENIED
-                    meta.reason_code = _approval_reason_code(outcome)
                 return approval_denied_message(call.name, outcome)
-            if settle_ctx is not None:
-                settle_ctx[0].mark_running(settle_ctx[1])
+            mode = forced_escalation.target
+        elif escalation is not None:
+            # 显式请求升权：规则 allow 只影响普通审批，不能越过升权审批
+            outcome = await self._request_tool_approval(
+                call,
+                session,
+                meta,
+                rule=approval_rule_for(call.name, call.arguments, escalation.target),
+                reason=escalation.justification,
+                requested_mode=escalation.target,
+                force_ask=force_ask,
+            )
+            if not is_allowed(outcome):
+                return approval_denied_message(call.name, outcome)
             mode = escalation.target
-            self._emit_status(StatusPhase.TOOL_RUNNING, call.name)
-            self._emit_tool_activity(call)
+        elif needs_ordinary:
+            denied = await approve_ordinary()
+            if denied is not None:
+                return denied
 
         read_key = self._read_key(call) if escalation is None else None
         if read_key is not None:
@@ -4412,7 +4500,7 @@ class Agent:
                         meta.reason_code = ReasonCode.SUBAGENT_FAILED
                     return (
                         "错误：只读模式禁止 isolation=worktree 或绑定写 worktree；"
-                        "请改用 isolation=\"none\" 进行只读排查。"
+                        '请改用 isolation="none" 进行只读排查。'
                     )
                 if isolation == "worktree" and self._registry.remote is not None:
                     if meta is not None:
@@ -4420,7 +4508,7 @@ class Agent:
                         meta.reason_code = ReasonCode.SUBAGENT_FAILED
                     return (
                         "错误：WORKTREE_UNSUPPORTED_REMOTE：远程工作区不支持 worktree 隔离。"
-                        " 建议：改用 isolation=\"none\" 串行修改。"
+                        ' 建议：改用 isolation="none" 串行修改。'
                     )
                 worktree_id = args.worktree_id
                 created_worktree_id: str | None = None

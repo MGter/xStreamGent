@@ -584,6 +584,7 @@ async def run_agent_turn_unlocked(
         branch_prune_policy=cast(Any, settings.branch_prune_policy),
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
         defer_builtin_tools=settings.defer_builtin_tools,  # 按需延迟暴露低频内置工具
+        permission_rules=settings.permissions.rules,  # 统一有序权限规则表（最后匹配胜）
         output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
         structured_max_attempts=settings.structured_max_attempts,  # 结构化输出最多尝试次数
         model=model,  # 当前有效模型（子代理默认继承）
@@ -689,9 +690,7 @@ def print_mcp_status(mcp: McpManager | None, renderer: ChatRenderer) -> None:
             renderer.info(f"  日志：{status.log_path}")
         for tool in status.tools:
             approval = "免审批" if tool.trusted else "需确认"
-            renderer.info(
-                f"  - {tool.qualified_name} [{approval}]：{first_line(tool.description)}"
-            )
+            renderer.info(f"  - {tool.qualified_name} [{approval}]：{first_line(tool.description)}")
     renderer.info("用法：/mcp 查看状态；/mcp restart [名字] 重新连接。")
 
 
@@ -722,9 +721,7 @@ def print_plugins(extensions: ExtensionRuntime | None, renderer: ChatRenderer) -
             renderer.info(f"  {line}")
 
 
-async def handle_mcp_command(
-    argument: str, mcp: McpManager | None, renderer: ChatRenderer
-) -> None:
+async def handle_mcp_command(argument: str, mcp: McpManager | None, renderer: ChatRenderer) -> None:
     """处理 /mcp 与 /mcp restart [名字]。"""
     if not argument:
         if mcp is not None:
@@ -958,8 +955,7 @@ def session_stats_text(
             )
         elif ratio >= 0.80:
             base += (
-                f"\n\n⚠ 注意：上下文窗口已占用 {ratio:.1%}（≥ 80%），"
-                "建议适时执行 /compact 压缩。"
+                f"\n\n⚠ 注意：上下文窗口已占用 {ratio:.1%}（≥ 80%），建议适时执行 /compact 压缩。"
             )
     if session.store is not None and session.path is not None and session.path.is_file():
         try:
@@ -1377,8 +1373,7 @@ async def handle_slash_command(
             )
         else:
             renderer.info(
-                "用法：/prompt 查看当前系统提示词；"
-                "/prompt reload 清空冻结快照并在下轮重新加载。"
+                "用法：/prompt 查看当前系统提示词；/prompt reload 清空冻结快照并在下轮重新加载。"
             )
         return session, True
 
@@ -1574,9 +1569,7 @@ async def handle_slash_command(
                 if state.sandbox is SandboxMode.READ_ONLY
                 else labels[PermissionDecision.ALLOW]
             )
-            renderer.info(
-                f"  - {SCHEDULE_TOOL_NAME} [{sched_label}]：{SCHEDULE_TOOL_DESCRIPTION}"
-            )
+            renderer.info(f"  - {SCHEDULE_TOOL_NAME} [{sched_label}]：{SCHEDULE_TOOL_DESCRIPTION}")
         if session.depth < settings.max_branch_depth:
             for schema in branch_tool_schemas(
                 "trunk" if session.depth == 0 else "branch",

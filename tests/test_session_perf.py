@@ -16,6 +16,7 @@ from pydantic import SecretStr
 from websockets.asyncio.client import ClientConnection, connect
 
 from xsgent.agent.session import Session, SessionError, SessionStore
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.config import Settings
 from xsgent.llm import TokenUsage
 from xsgent.remote import active as remote_active
@@ -197,7 +198,7 @@ async def _serve(root: Path, store: SessionStore) -> AsyncIterator[tuple[Hub, in
     def _login() -> str:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
-            conn.request("GET", f"/?token={TOKEN}")
+            conn.request("GET", f"/?ticket={create_pairing_ticket(TOKEN)}")
             resp = conn.getresponse()
             resp.read()
             return resp.getheader("set-cookie", "").split(";")[0]

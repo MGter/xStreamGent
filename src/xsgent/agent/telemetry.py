@@ -172,6 +172,7 @@ class ReasonCode(StrEnum):
     APPROVAL_REJECTED = "APPROVAL_REJECTED"
     APPROVAL_CANCELLED = "APPROVAL_CANCELLED"
     APPROVAL_UNAVAILABLE = "APPROVAL_UNAVAILABLE"
+    PERMISSION_RULE_DENY = "PERMISSION_RULE_DENY"
     ASK_SKIPPED = "ASK_SKIPPED"
     ASK_CANCELLED = "ASK_CANCELLED"
     ASK_UNAVAILABLE = "ASK_UNAVAILABLE"
@@ -340,9 +341,7 @@ def _consume_leading_assignment(text: str) -> tuple[str, str, str, str] | None:
     # 末尾或未闭合引号（例如 160 字符截断后的 command_preview）
     raw_val = text[m.end() :].strip()
     if raw_val and raw_val[0] in ("'", '"'):
-        raw_val = (
-            raw_val[1:-1] if len(raw_val) >= 2 and raw_val[-1] == raw_val[0] else raw_val[1:]
-        )
+        raw_val = raw_val[1:-1] if len(raw_val) >= 2 and raw_val[-1] == raw_val[0] else raw_val[1:]
     return name, raw_val, "eof", ""
 
 
@@ -719,9 +718,9 @@ def classify_tool_error_text(tool_name: str, text: str) -> tuple[ToolStatus, Rea
         return ToolStatus.DENIED, ReasonCode.APPROVAL_CANCELLED
     if "审批通道不可用" in text:
         return ToolStatus.DENIED, ReasonCode.APPROVAL_UNAVAILABLE
-    if (
-        "sandbox_permissions" in text or "justification" in text
-    ) and any(k in text for k in ("必须成对", "不合法", "不能为空", "不能超过")):
+    if ("sandbox_permissions" in text or "justification" in text) and any(
+        k in text for k in ("必须成对", "不合法", "不能为空", "不能超过")
+    ):
         return ToolStatus.DENIED, ReasonCode.ESCALATION_INVALID
     if "[sandbox: command-write-denied" in text or "[sandbox: file-write denied" in text:
         return ToolStatus.DENIED, ReasonCode.SANDBOX_DENIED

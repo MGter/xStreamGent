@@ -16,8 +16,14 @@
 
 from __future__ import annotations
 
+import fnmatch  # 工具名/命令前缀的 glob 匹配
+from collections.abc import Sequence  # 有序权限规则表
 from dataclasses import dataclass
 from enum import StrEnum  # 字符串枚举：值可直接当命令行字符串用
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from xsgent.config import PermissionRuleConfig
 
 
 class SandboxMode(StrEnum):
@@ -130,3 +136,46 @@ _MODE_RANK: dict[SandboxMode, int] = {
 def is_wider_mode(target: SandboxMode, current: SandboxMode) -> bool:
     """target 是否严格比 current 更宽；升权只能朝更宽方向。"""
     return _MODE_RANK[target] > _MODE_RANK[current]
+
+
+PermissionRuleAction = Literal["allow", "ask", "deny"]
+
+
+def _rule_applies_to_mode(modes: Sequence[str], mode: SandboxMode) -> bool:
+    """规则是否在给定沙箱模式下生效：空 modes 覆盖所有非 danger 模式，["*"] 含 danger。"""
+    if not modes:
+        return mode is not SandboxMode.DANGER_FULL_ACCESS
+    return "*" in modes or mode.value in modes
+
+
+def evaluate_permission_rules(
+    rules: Sequence[PermissionRuleConfig] | None,
+    *,
+    tool_name: str,
+    command_prefix: str | None,
+    mode: SandboxMode,
+) -> PermissionRuleAction | None:
+    """按顺序评估统一权限规则，返回最后一条命中规则的 action；未命中返回 None。
+
+    候选匹配键为 ``tool_name`` 以及命令前缀非空时的 ``tool_name:command_prefix``；
+    跳过不适用于当前模式的规则，命中同一工具的多条规则按配置文件顺序**最后匹配胜**。
+    """
+    if not rules:
+        return None
+    keys = [tool_name]
+    if command_prefix:
+        keys.append(f"{tool_name}:{command_prefix}")
+    decision: PermissionRuleAction | None = None
+    for rule in rules:
+        pattern = rule.pattern
+        action = rule.action
+        modes = rule.modes
+        if not isinstance(pattern, str) or not pattern:
+            continue
+        if action not in ("allow", "ask", "deny"):
+            continue
+        if not _rule_applies_to_mode(modes, mode):
+            continue
+        if any(fnmatch.fnmatchcase(key, pattern) for key in keys):
+            decision = action
+    return decision

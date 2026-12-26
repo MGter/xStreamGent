@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.config import ConfigError, load_settings
 from xsgent.desktop import app, instance, service
 
@@ -25,7 +26,7 @@ def test_endpoint_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     endpoint = service.Endpoint(5123)
     assert endpoint.url == "http://127.0.0.1:5123/"
     monkeypatch.setattr(service, "probe_xsgent_server", lambda *args: {"pid": 123})
-    assert endpoint.login_url("abc") == "http://127.0.0.1:5123/?token=abc"
+    assert endpoint.login_url("abc").startswith(endpoint.url + "?ticket=v1.")
 
 
 def test_state_roundtrip_and_tolerant_read(tmp_path: Path) -> None:
@@ -156,7 +157,7 @@ def test_real_service_restart_and_shutdown(tmp_path: Path, monkeypatch: pytest.M
         try:
             request("/api/desktop/health?nonce=bad", status=400)
             request("/api/desktop/health?nonce=port-0-abcdefgh", status=403)
-            client.request("GET", f"/?token={token}")
+            client.request("GET", f"/?ticket={create_pairing_ticket(token)}")
             with client.getresponse() as response:
                 cookie = response.headers["Set-Cookie"].split(";")[0]
                 response.read()

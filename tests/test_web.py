@@ -30,6 +30,7 @@ from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import Session, SessionStore
 from xsgent.app import downloads
 from xsgent.app import providers as provider_service
+from xsgent.app.pairing import create_pairing_ticket
 from xsgent.app.providers import ProviderTest
 from xsgent.config import ProviderConfig, Settings, xsgent_home
 from xsgent.llm import TokenUsage, ToolCall
@@ -155,7 +156,9 @@ async def site(tmp_path: Path) -> AsyncIterator[Site]:
     while not server.started:
         await asyncio.sleep(0.01)
     result = Site(hub, listener.getsockname()[1], root)
-    status, headers, _ = await result.http("GET", f"/?token={TOKEN}", signed_in=False)
+    status, headers, _ = await result.http(
+        "GET", f"/?ticket={create_pairing_ticket(TOKEN)}", signed_in=False
+    )
     assert status == 303 and headers["location"] == "/"
     result.cookie = headers["set-cookie"].split(";")[0]
     try:

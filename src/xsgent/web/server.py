@@ -53,6 +53,7 @@ from xsgent import __version__, persona
 from xsgent.agent.sandbox_linux import select_sandbox_provider
 from xsgent.agent.session import SESSION_ID_PATTERN, SessionError, SessionStore
 from xsgent.app import downloads
+from xsgent.app.pairing import PairingTicketVerifier, create_pairing_ticket
 from xsgent.attachments import MAX_EXTERNAL_COPY_BYTES, format_size, save_uploaded_attachment
 from xsgent.config import Settings, xsgent_home
 from xsgent.extensions.runtime import ExtensionRuntime
@@ -147,14 +148,15 @@ _LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>xSgent 登录</title>
 <link rel="stylesheet" href="/static/app.css"><body class="login">
 <form method="post" action="/login">
-<h1>✦ xSgent</h1><p>请输入访问令牌：在启动 <code>xsgent web</code> 的终端里，或
-<code>~/.xsgent/web-token</code> 文件中。</p><p class="error">{error}</p>
+<h1>✦ xSgent</h1><p>请打开启动 <code>xsgent web</code> 时显示的配对链接，或输入
+<code>~/.xsgent/web-token</code> 文件中的访问令牌。</p><p class="error">{error}</p>
 <input type="password" name="token" aria-label="访问令牌" autocomplete="current-password" autofocus>
 <button class="primary">登录</button></form></body></html>"""
 
 
 def create_app(hub: Hub, token: str) -> Starlette:
     auth = _Auth(token)
+    tickets = PairingTicketVerifier(token)
     instance = os.environ.pop("XSGENT_DESKTOP_INSTANCE", None)
     challenges: dict[str, float] = {}
 
@@ -227,8 +229,19 @@ def create_app(hub: Hub, token: str) -> Starlette:
         return response
 
     async def index(request: Request) -> Response:
-        if auth.token_ok(request.query_params.get("token", "")):
-            return signed_in(request)  # 换成 Cookie 并把令牌从地址栏去掉
+        ticket = request.query_params.get("ticket")
+        if ticket is not None:
+            if tickets.verify_and_consume(ticket):
+                return signed_in(request)  # 换成 Cookie 并把短期票据从地址栏去掉
+            return HTMLResponse(
+                _LOGIN_PAGE.format(error="配对链接已过期或已使用，请重新打开或输入访问令牌"),
+                status_code=401,
+            )
+        if request.query_params.get("token") is not None:
+            return HTMLResponse(
+                _LOGIN_PAGE.format(error="已停用地址栏永久令牌，请在下方输入访问令牌"),
+                status_code=401,
+            )
         if not auth.allowed(request):
             return HTMLResponse(_LOGIN_PAGE.format(error=""), status_code=401)
         return FileResponse(STATIC_DIR / "index.html")
@@ -1349,8 +1362,11 @@ def serve(
         )
         urls = [f"{'https' if tls else 'http'}://{_url_host(name)}:{port}/" for name in bound]
         if sys.stdout.isatty():
-            shown = [f"{url}?token={token}" for url in urls]
-            hint = "按 Ctrl+C 停止。"
+            shown = [f"{url}?ticket={create_pairing_ticket(token)}" for url in urls]
+            hint = (
+                "配对链接 5 分钟内单次有效。也可在登录页输入 "
+                f"{xsgent_home() / 'web-token'} 文件中的令牌。按 Ctrl+C 停止。"
+            )
         else:  # 作为服务运行时输出会进系统日志，不能带上令牌
             shown = urls
             hint = f"登录令牌在 {xsgent_home() / 'web-token'}"
@@ -1364,7 +1380,7 @@ def serve(
         _log.info("Web 启动 %s 端口=%d root=%s", bound, port, root)
         if open_browser and (os.name == "nt" or os.environ.get("DISPLAY") or _is_macos()):
             with contextlib.suppress(webbrowser.Error):
-                webbrowser.open(f"{urls[0]}?token={token}")
+                webbrowser.open(f"{urls[0]}?ticket={create_pairing_ticket(token)}")
         app = create_app(hub, token)
         config = uvicorn.Config(
             app,
