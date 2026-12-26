@@ -41,7 +41,9 @@ assert.equal(shouldIgnoreSwipeTarget({ closest: () => null }), false);
 const listeners = {};
 const doc = {
   addEventListener: (name, fn) => { (listeners[name] ??= []).push(fn); },
-  removeEventListener: (name, fn) => { listeners[name] = (listeners[name] ?? []).filter((f) => f !== fn); },
+  removeEventListener: (name, fn) => {
+    listeners[name] = (listeners[name] ?? []).filter((f) => f !== fn);
+  },
 };
 const win = { innerWidth: 390, performance: { now: () => 1000 } };
 const leftTarget = { closest: () => null };
@@ -76,7 +78,8 @@ assert.equal(prevented, 1); assert.equal(stopped, 1);
 win.performance.now = () => 2000;
 fire('click', { preventDefault: () => prevented++, stopPropagation: () => stopped++ });
 assert.equal(prevented, 1);
-fire('touchstart', { touches: [{ clientX: 382, clientY: 100 }], target: { closest: (sel) => sel.includes('.xterm') ? {} : null } });
+const terminalTarget = { closest: (sel) => sel.includes('.xterm') ? {} : null };
+fire('touchstart', { touches: [{ clientX: 382, clientY: 100 }], target: terminalTarget });
 fire('touchend', { changedTouches: [{ clientX: 260, clientY: 95 }] });
 assert.equal(actions.length, 3);
 unbind();
