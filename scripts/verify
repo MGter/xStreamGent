@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""可信 Harness 统一验证入口（设计 0028 §6.1）：人与 Agent 共用 app.verification 服务。
+
+直接在仓库根运行时优先使用当前 Python 环境；当前解释器缺少依赖时，
+自动用项目的 ``uv run`` 环境重新执行同一脚本。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _has_runtime() -> bool:
+    try:
+        import xsgent.app.verification  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def main() -> int:
+    if not _has_runtime():
+        proc = subprocess.run(
+            [
+                "uv",
+                "run",
+                "--directory",
+                str(ROOT),
+                "python",
+                str(Path(__file__).resolve()),
+                *sys.argv[1:],
+            ],
+            check=False,
+        )
+        return proc.returncode
+    from xsgent.app.verification import main as verification_main
+
+    return verification_main(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

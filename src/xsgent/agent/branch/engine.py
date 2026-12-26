@@ -46,6 +46,7 @@ from xsgent.agent.branch.models import (
     STEADY_STATES,
     TERMINAL_STATES,
     VALID_REVIEW_REASON_CLASSES,
+    AcceptanceItem,
     BranchControlError,
     BranchEvent,
     BranchSnapshot,
@@ -55,6 +56,7 @@ from xsgent.agent.branch.models import (
     ContextMode,
     InboxEnvelope,
     PrunePolicy,
+    ReviewItemVerdict,
     ReviewReasonClass,
     ReviewRoundRecord,
     RouteMode,
@@ -65,6 +67,12 @@ from xsgent.agent.branch.models import (
     normalize_usage,
     now_iso,
 )
+from xsgent.agent.branch.review_facts import (
+    collect_review_facts,
+    evaluate_review_convergence,
+    format_convergence_hint,
+    format_review_facts,
+)
 from xsgent.agent.branch.schemas import (
     BRANCH_NAME_PATTERN,
     RESERVED_BRANCH_NAMES,
@@ -74,6 +82,7 @@ from xsgent.agent.branch.trace import BranchTrace
 from xsgent.agent.context import estimate_message_tokens, estimate_messages_tokens
 from xsgent.agent.recovery import ensure_messages_paired
 from xsgent.agent.session import default_sessions_dir
+from xsgent.agent.verification.facts import guard_candidate_from_review
 from xsgent.config import DEFAULT_MAX_CONTEXT_TOKENS
 
 if TYPE_CHECKING:
@@ -411,6 +420,8 @@ class BranchHandle:
     events: list[BranchEvent] = field(default_factory=list)
     initial_prompt: str = ""
     acceptance: str = ""
+    acceptance_items: tuple[AcceptanceItem, ...] = ()
+    review_facts: dict[str, Any] = field(default_factory=dict)
     spawn_spec: BranchSpec | None = None
     session_obj: Any = None  # 跨 keep_alive / awaiting_review 复用的子会话对象
     context_messages: list[dict[str, Any]] = field(default_factory=list)
@@ -422,6 +433,8 @@ class BranchHandle:
     last_review_approved: bool | None = None
     last_review_reason_class: ReviewReasonClass | None = None
     last_review_reran_checks: bool | None = None
+    last_review_items: tuple[ReviewItemVerdict, ...] = ()
+    last_review_diff_lines: int | None = None
     last_review_feedback: str = ""
     review_retry_count: int = 0
     on_close: CleanupCallback | None = None
@@ -529,6 +542,8 @@ class BranchEngine:
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         token_budget: int | None = None,
         prune_policy: PrunePolicy = "mark_stale",
+        require_review_items: bool = False,
+        root: Path | None = None,
         worktree_store: WorktreeStore | None = None,
         runner: BranchRunner | None = None,
         router_hook: RouterHook | None = None,
@@ -563,6 +578,8 @@ class BranchEngine:
         self.max_context_tokens = max_context_tokens
         self.token_budget = token_budget if (token_budget is None or token_budget > 0) else None
         self.prune_policy: PrunePolicy = prune_policy
+        self.require_review_items = require_review_items
+        self._root = root
         self.budget_exceeded = False
         self._external_tokens = 0
         self._closing = False
@@ -714,6 +731,7 @@ class BranchEngine:
                 last_review_reran_checks=saved.last_review_reran_checks,
                 last_review_feedback=saved.last_review_feedback,
                 review_retry_count=saved.review_retry_count,
+                acceptance_items=saved.spec.acceptance_items,
                 _engine=self,
             )
             self._handles[snap.child_id] = handle
@@ -1088,6 +1106,15 @@ class BranchEngine:
             depends_on=tuple(args.depends_on or ()),
             write_scopes=tuple(args.write_scopes or ()),
             acceptance=args.acceptance,
+            acceptance_items=tuple(
+                AcceptanceItem(
+                    id=item.id,
+                    statement=item.statement,
+                    kind=item.kind,
+                    evidence=item.evidence,
+                )
+                for item in (args.acceptance_items or ())
+            ),
             isolation=isolation,
             worktree_id=args.worktree_id,
             verify=args.verify,
@@ -1103,10 +1130,10 @@ class BranchEngine:
 
     @staticmethod
     def _require_acceptance_when_verify(spec: BranchSpec) -> None:
-        if spec.verify and not spec.acceptance.strip():
+        if spec.verify and not spec.acceptance.strip() and not spec.acceptance_items:
             raise BranchControlError(
                 SIGNAL_INVALID,
-                "verify=True 时必须提供至少一条可核对验收标准（acceptance 非空）",
+                "verify=True 时必须提供非空 acceptance 或至少一条 acceptance_items",
                 next_action="补充具体验收标准后重试，或改用 verify=false",
             )
 
@@ -1180,6 +1207,7 @@ class BranchEngine:
             snapshot_path=snap_path,
             initial_prompt=spec.prompt,
             acceptance=spec.acceptance,
+            acceptance_items=spec.acceptance_items,
             spawn_spec=spec,
             reviewer_of=reviewer_of,
             _slot_held=slot_held,
@@ -1682,31 +1710,69 @@ class BranchEngine:
 
     # ---- verify=True 自动验收闭环（§4.4） -----------------------------------------
 
+    async def _collect_review_facts(self, handle: BranchHandle) -> dict[str, Any]:
+        """在线程中采集确定性验收事实（worktree 状态 + 跨文件约束）。"""
+        if not handle.worktree_id or self._worktree_store is None:
+            return {
+                "worktree_id": handle.worktree_id,
+                "state": None,
+                "branch": None,
+                "changed_files": [],
+                "out_of_scope_files": [],
+                "dirty_overlaps": [],
+                "sibling_overlaps": {},
+                "applicable": None,
+                "conflicts": [],
+                "lines_added": 0,
+                "lines_deleted": 0,
+                "diff_lines_total": 0,
+                "diff_stat": "",
+                "base_commit": None,
+                "head_commit": None,
+                "behind_main_commits": None,
+                "write_scopes": list(handle.snapshot.write_scopes),
+                "design_number_conflicts": [],
+                "decision_number_conflicts": [],
+                "debt_whitelist_added": [],
+                "shared_layer_hits": [],
+                "module_map_errors": [],
+                "version_conflict": None,
+                "errors": [],
+            }
+        root = self._root
+        with contextlib.suppress(Exception):
+            root = self._worktree_store.repo_root
+        if root is None:
+            root = Path.cwd()
+        return await asyncio.to_thread(
+            collect_review_facts,
+            root=root,
+            worktree_store=self._worktree_store,
+            worktree_id=handle.worktree_id,
+            write_scopes=handle.snapshot.write_scopes,
+        )
+
     async def _collect_worktree_facts(self, handle: BranchHandle) -> str:
         wt_id = handle.worktree_id
-        if not wt_id or self._worktree_store is None:
-            return f"worktree_id={wt_id}" if wt_id else ""
-        store = self._worktree_store
-        try:
-            rec = await asyncio.to_thread(
-                store.finish,
-                wt_id,
-                f"branch {handle.snapshot.branch_id}: {handle.snapshot.description}",
-            )
-            handle.snapshot.worktree_state = rec.state
-            st = await asyncio.to_thread(store.status, wt_id)
-        except Exception as exc:
-            return f"worktree_id={wt_id}（采集状态失败：{exc}）"
-        branch_name = st.get("branch", "")
-        state_name = st.get("state", "")
-        lines = [
-            f"worktree_id={st.get('id', wt_id)}（分支 {branch_name}，状态 {state_name}）",
-            f"diff_stat: {st.get('diff_stat') or '（无改动）'}",
-            f"changed_files: {', '.join(st.get('changed_files') or []) or '（无）'}",
-            f"out_of_scope_files: {', '.join(st.get('out_of_scope_files') or []) or '（无）'}",
-            f"dirty_overlaps: {', '.join(st.get('dirty_overlaps') or []) or '（无）'}",
-        ]
-        return "\n".join(lines)
+        if wt_id and self._worktree_store is not None:
+            try:
+                rec = await asyncio.to_thread(
+                    self._worktree_store.finish,
+                    wt_id,
+                    f"branch {handle.snapshot.branch_id}: {handle.snapshot.description}",
+                )
+                handle.snapshot.worktree_state = rec.state
+            except Exception as exc:
+                handle.review_facts = {
+                    "errors": [f"worktree finish 失败：{exc}"],
+                    "diff_lines_total": 0,
+                }
+                return f"worktree_id={wt_id}（采集状态失败：{exc}）"
+        facts = await self._collect_review_facts(handle)
+        handle.review_facts = facts
+        if not wt_id:
+            return ""
+        return format_review_facts(facts)
 
     async def _enter_awaiting_review(self, handle: BranchHandle, result: BranchTurnResult) -> None:
         wt_facts = await self._collect_worktree_facts(handle)
@@ -1751,6 +1817,12 @@ class BranchEngine:
         ]
         if handle.acceptance.strip():
             prompt_parts.append(f"验收标准：\n{handle.acceptance.strip()}")
+        if handle.acceptance_items:
+            item_lines: list[str] = []
+            for item in handle.acceptance_items:
+                extra = f"｜预期证据：{item.evidence}" if item.evidence else ""
+                item_lines.append(f"- [{item.id}]（{item.kind}）{item.statement}{extra}")
+            prompt_parts.append("结构化验收条目（必须逐条举证）：\n" + "\n".join(item_lines))
         prompt_parts.append(f"目标分支产出摘要：\n{result.answer.strip() or '（无文本）'}")
         if wt_facts:
             prompt_parts.append(f"worktree 核查事实：\n{wt_facts}")
@@ -1769,6 +1841,12 @@ class BranchEngine:
             "over_engineering / test_gap），并如实填写 reran_checks 表示是否重跑了已报告的检查。"
             "严禁仅用自然语言表示通过。"
         )
+        if handle.acceptance_items:
+            prompt_parts.append(
+                "该分支定义了结构化验收条目：必须在 branch_review(..., items=[{id, verdict, "
+                "evidence}, ...]) 中逐条提交结论，覆盖全部条目 id，不允许未知或遗漏 id；"
+                "approve=true 时所有条目必须 verdict=pass；non_goal 条目同样需要举证。"
+            )
         v_prompt = "\n\n".join(prompt_parts)
 
         v_spec = BranchSpec(
@@ -1810,6 +1888,7 @@ class BranchEngine:
         reviewer: str = "verifier",
         reason_class: ReviewReasonClass | None = None,
         reran_checks: bool | None = None,
+        items: Sequence[ReviewItemVerdict] | None = None,
     ) -> dict[str, Any]:
         """由 `branch_review` 工具调用：记录结构化验收结论，严禁自然语言推断。"""
         target = self.resolve(branch_id)
@@ -1830,12 +1909,74 @@ class BranchEngine:
                     "over_engineering / test_gap 中选择，或省略"
                 ),
             )
+        item_verdicts: tuple[ReviewItemVerdict, ...] = tuple(items or ())
+        target_items = tuple(target.acceptance_items or ())
+        target_item_ids = [item.id for item in target_items]
+        if item_verdicts and not target_items:
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                "目标分支未定义 acceptance_items，不能提交逐条举证 items",
+                next_action="改为提交 approve/feedback/reason_class，或先补充 acceptance_items",
+            )
+        if item_verdicts:
+            given_ids = [item.id for item in item_verdicts]
+            if len(set(given_ids)) != len(given_ids):
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    "items 中存在重复条目 id",
+                    next_action="每条 acceptance item 只提交一个结论",
+                )
+            unknown_ids = [item_id for item_id in given_ids if item_id not in target_item_ids]
+            if unknown_ids:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    f"items 含未知条目 id：{', '.join(unknown_ids)}",
+                    next_action=f"只能使用验收条目 id：{', '.join(target_item_ids)}",
+                )
+            missing_ids = [item_id for item_id in target_item_ids if item_id not in given_ids]
+            if missing_ids:
+                raise BranchControlError(
+                    SIGNAL_INVALID,
+                    f"items 遗漏验收条目 id：{', '.join(missing_ids)}",
+                    next_action="逐条覆盖全部 acceptance_items（non_goal 也需要结论）",
+                )
+            if approve:
+                bad = [
+                    f"{item.id}={item.verdict}"
+                    for item in item_verdicts
+                    if item.verdict != "pass"
+                ]
+                if bad:
+                    raise BranchControlError(
+                        SIGNAL_INVALID,
+                        f"存在未通过条目（{', '.join(bad)}），不得提交 approve=true",
+                        next_action="改为 approve=false 并给出 feedback，或修正后重新验收",
+                    )
+        elif target_items and self.require_review_items:
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                f"该分支定义了验收条目但未提交 items（缺失：{', '.join(target_item_ids)}）",
+                next_action="调用 branch_review 时逐条提供 items=[{id, verdict, evidence}, ...]",
+            )
+        failed_item_count = (
+            sum(1 for item in item_verdicts if item.verdict != "pass") if item_verdicts else None
+        )
+        raw_diff_lines = (
+            target.review_facts.get("diff_lines_total") if target.review_facts else None
+        )
+        diff_lines_total = (
+            int(raw_diff_lines)
+            if isinstance(raw_diff_lines, int) and not isinstance(raw_diff_lines, bool)
+            else None
+        )
         reviewer_handle = self._by_branch_id.get(reviewer)
         if reviewer_handle is not None:
             reviewer_handle.review_submitted = True
             reviewer_handle.last_review_approved = bool(approve)
             reviewer_handle.last_review_reason_class = reason_class
             reviewer_handle.last_review_reran_checks = reran_checks
+            reviewer_handle.last_review_items = item_verdicts
+            reviewer_handle.last_review_diff_lines = diff_lines_total
             reviewer_handle.last_review_feedback = feedback.strip()
             reviewer_handle.add_event(
                 "review_submitted",
@@ -1851,6 +1992,9 @@ class BranchEngine:
             "invalid": False,
             "reason_class": reason_class,
             "reran_checks": reran_checks,
+            "items": [item.to_dict() for item in item_verdicts],
+            "diff_lines_total": diff_lines_total,
+            "failed_item_count": failed_item_count,
         }
         self.graph.append("branch/reviewed", **payload)
         self._emit_telemetry("branch/reviewed", payload)
@@ -1862,6 +2006,9 @@ class BranchEngine:
             "reviewer": reviewer,
             "reason_class": reason_class,
             "reran_checks": reran_checks,
+            "items": [item.to_dict() for item in item_verdicts],
+            "diff_lines_total": diff_lines_total,
+            "failed_item_count": failed_item_count,
         }
 
     def _record_verifier_end(self, verifier: BranchHandle, *, reason: str = "") -> None:
@@ -1941,6 +2088,9 @@ class BranchEngine:
                 "invalid": True,
                 "reason_class": None,
                 "reran_checks": None,
+                "items": [],
+                "diff_lines_total": None,
+                "failed_item_count": None,
             }
             self.graph.append("branch/review_invalid", **invalid_payload)
             self.graph.append("branch/reviewed", **invalid_payload)
@@ -1950,6 +2100,8 @@ class BranchEngine:
             verifier.last_review_approved = False
             verifier.last_review_reason_class = None
             verifier.last_review_reran_checks = None
+            verifier.last_review_items = ()
+            verifier.last_review_diff_lines = None
             verifier.last_review_feedback = reject_feedback
 
         elif not verifier.review_submitted:
@@ -1966,6 +2118,9 @@ class BranchEngine:
                 "invalid": True,
                 "reason_class": None,
                 "reran_checks": None,
+                "items": [],
+                "diff_lines_total": None,
+                "failed_item_count": None,
             }
             self.graph.append("branch/review_invalid", **invalid_payload)
             self.graph.append("branch/reviewed", **invalid_payload)
@@ -1974,6 +2129,8 @@ class BranchEngine:
             verifier.last_review_approved = False
             verifier.last_review_reason_class = None
             verifier.last_review_reran_checks = None
+            verifier.last_review_items = ()
+            verifier.last_review_diff_lines = None
             verifier.last_review_feedback = reject_feedback
 
         # 结束 verifier 并释放槽位
@@ -2006,11 +2163,43 @@ class BranchEngine:
                 approve=approved,
                 reason_class=reason_class,
                 feedback=record_feedback,
+                items=verifier.last_review_items,
+                diff_lines_total=verifier.last_review_diff_lines,
+                failed_item_count=(
+                    sum(1 for item in verifier.last_review_items if item.verdict != "pass")
+                    if verifier.last_review_items
+                    else None
+                ),
                 reran_checks=verifier.last_review_reran_checks,
                 invalid=review_invalid,
             ).to_dict()
         )
         target.persist()
+        convergence: dict[str, Any] = {}
+        if not approved:
+            convergence = evaluate_review_convergence(target.snapshot.review_history)
+            if convergence.get("trigger"):
+                conv_payload = {
+                    "branch_id": target.snapshot.branch_id,
+                    "round_num": target.snapshot.review_rounds + 1,
+                    "trigger": convergence.get("trigger"),
+                    "reason_class": convergence.get("reason_class"),
+                    "prev_diff_lines": convergence.get("prev_diff_lines"),
+                    "curr_diff_lines": convergence.get("curr_diff_lines"),
+                    "suggest_clean_restart": bool(convergence.get("suggest_clean_restart")),
+                }
+                self.graph.append("branch/review_convergence", **conv_payload)
+                self._emit_telemetry("branch/review_convergence", conv_payload)
+                if convergence.get("trigger") in ("same_reason_repeat", "both"):
+                    candidate = guard_candidate_from_review(
+                        task_id=target.snapshot.branch_id,
+                        reason_class=reason_class,
+                        feedback=record_feedback,
+                        evidence_refs=(verifier.snapshot.branch_id,),
+                        recurrence="repeated",
+                        round_num=target.snapshot.review_rounds + 2,
+                    )
+                    self._emit_telemetry("harness/guard_candidate", candidate.to_dict())
         if approved:
             target.snapshot.state = "idle" if target.snapshot.keep_alive else "completed"
             target.snapshot.phase = target.snapshot.state
@@ -2121,9 +2310,11 @@ class BranchEngine:
                 )
                 extra_msgs.append(queued_env.format_for_prompt())
             queued_prefix = ("\n\n".join(extra_msgs) + "\n\n") if extra_msgs else ""
+            convergence_hint = format_convergence_hint(convergence) if convergence else ""
             resume_prompt = (
                 f"{queued_prefix}{env.format_for_prompt()}\n\n"
                 "请基于原上下文与原 worktree 继续修复并验证。"
+                + (f"\n\n{convergence_hint}" if convergence_hint else "")
             )
             if not slot_reserved:
                 target.pending_resume_prompt = resume_prompt

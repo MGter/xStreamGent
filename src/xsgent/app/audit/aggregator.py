@@ -70,6 +70,7 @@ from xsgent.app.audit.tools_audit import (
     aggregate_tools_and_commands,
 )
 from xsgent.app.audit.verification import (
+    aggregate_harness_metrics,
     evaluate_edit_verify_loop,
     evaluate_false_completions,
 )
@@ -747,6 +748,7 @@ def build_session_audit(
             "rewinds": rewinds,
         },
         "review": load_review(store, session_id),
+        "harness_metrics": aggregate_harness_metrics(events),
         "timeline": timeline,
         "model_behavior": behavior,
         "tasks": tasks_doc,

@@ -1,0 +1,63 @@
+# 高风险共享模块功能地图（设计 0028 §10）
+# 只做推荐影响面与验证命令，不替代真实依赖分析；路径与测试必须真实存在。
+
+[module.agent_branch]
+path = "src/xsgent/agent/branch"
+layer = "L1"
+shared_core = true
+entrypoints = ["engine.py", "schemas.py", "models.py"]
+downstream = ["agent.loop", "app.turns", "web.hub", "tui.app"]
+guards = ["tests/test_branch_engine.py", "tests/test_branch_integration.py", "tests/test_layering.py"]
+verify = ["uv run pytest -q tests/test_branch_engine.py tests/test_branch_integration.py"]
+
+[module.agent_verification]
+path = "src/xsgent/agent/verification"
+layer = "L1"
+shared_core = true
+entrypoints = ["models.py", "protocol.py", "runner.py", "adapters.py"]
+downstream = ["app.verification", "agent.branch.review_facts", "agent.worktrees"]
+guards = [
+  "tests/test_verification_protocol.py",
+  "tests/test_verification_adapters.py",
+  "tests/test_verification_runner.py",
+  "tests/test_layering.py",
+]
+verify = [
+  "uv run pytest -q tests/test_verification_protocol.py tests/test_verification_adapters.py tests/test_verification_runner.py",
+]
+
+[module.agent_worktrees]
+path = "src/xsgent/agent/worktrees.py"
+layer = "L1"
+shared_core = true
+entrypoints = []
+downstream = ["agent.loop", "agent.branch.engine", "app.branch_tree", "web.ops.turns"]
+guards = ["tests/test_worktrees.py", "tests/test_branch_tree.py", "tests/test_layering.py"]
+verify = ["uv run pytest -q tests/test_worktrees.py tests/test_branch_tree.py"]
+
+[module.permissions]
+path = "src/xsgent/agent/permissions.py"
+layer = "L1"
+shared_core = true
+entrypoints = []
+downstream = ["agent.loop", "agent.tools", "agent.sandbox_linux", "agent.approval"]
+guards = ["tests/test_permissions.py", "tests/test_approval.py", "tests/test_layering.py"]
+verify = ["uv run pytest -q tests/test_permissions.py tests/test_approval.py"]
+
+[module.app_turns]
+path = "src/xsgent/app/turns.py"
+layer = "L3"
+shared_core = true
+entrypoints = []
+downstream = ["cli", "tui.app", "web.hub"]
+guards = ["tests/test_commands.py", "tests/test_cli_commands.py", "tests/test_layering.py"]
+verify = ["uv run pytest -q tests/test_commands.py tests/test_cli_commands.py"]
+
+[module.app_verification]
+path = "src/xsgent/app/verification.py"
+layer = "L3"
+shared_core = true
+entrypoints = []
+downstream = ["cli", "tui.app", "web.hub", "scripts.verify"]
+guards = ["tests/test_app_verification.py", "tests/test_layering.py"]
+verify = ["uv run pytest -q tests/test_app_verification.py"]

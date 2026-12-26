@@ -70,6 +70,7 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     FactsReadArgs,
     InboxEnvelope,
     PrunePolicy,
+    ReviewItemVerdict,
     RoleKind,
     SignalEmitArgs,
     SignalRouter,
@@ -194,7 +195,11 @@ from xsgent.attachments import (
 from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与分支限制
     DEFAULT_BRANCH_DEFAULT_CONTEXT,
     DEFAULT_BRANCH_PRUNE_POLICY,
+    DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS,
     DEFAULT_BRANCH_ROUTER_ENABLED,
+    DEFAULT_BRANCH_VERIFIER_MAX_TURNS,
+    DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS,
+    DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT,
     DEFAULT_MAX_ACTIVE_BRANCHES,
     DEFAULT_MAX_ACTIVE_SUBAGENTS,
     DEFAULT_MAX_BRANCH_DEPTH,
@@ -869,6 +874,11 @@ class Agent:
         branch_max_active_routers: int = DEFAULT_MAX_ACTIVE_ROUTERS,
         branch_router_debounce_ms: int = DEFAULT_ROUTER_DEBOUNCE_MS,
         branch_prune_policy: PrunePolicy = DEFAULT_BRANCH_PRUNE_POLICY,  # type: ignore[assignment]
+        branch_verifier_timeout_seconds: float | None = None,  # verifier 单轮超时上限（秒）
+        branch_verifier_max_turns: int | None = None,  # verifier 单轮最大步数
+        branch_verifier_token_limit: int | None = None,  # verifier 单轮 token 上限（0/None 关闭）
+        branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS,  # 是否强制逐条举证
+        worktree_post_apply_cmd: str | None = None,  # worktree_apply 后的组合验证命令
         branch_engine: BranchEngine | None = None,  # 树内共享的统一分支引擎
         branch_id: str = "trunk",  # 当前执行者在分支树中的 ID
         context_soft_limit: int | None = None,  # 仅用于提前压缩，不改变硬窗口
@@ -994,6 +1004,26 @@ class Agent:
         self._branch_max_active_routers = branch_max_active_routers
         self._branch_router_debounce_ms = branch_router_debounce_ms
         self._branch_prune_policy: PrunePolicy = branch_prune_policy
+        self._branch_verifier_timeout_seconds = float(
+            branch_verifier_timeout_seconds
+            if branch_verifier_timeout_seconds is not None
+            else DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS
+        )
+        self._branch_verifier_max_turns = (
+            branch_verifier_max_turns
+            if branch_verifier_max_turns is not None
+            else DEFAULT_BRANCH_VERIFIER_MAX_TURNS
+        )
+        effective_token_limit = (
+            branch_verifier_token_limit
+            if branch_verifier_token_limit is not None
+            else DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
+        )
+        self._branch_verifier_token_limit: int | None = (
+            effective_token_limit if effective_token_limit > 0 else None
+        )
+        self._branch_require_review_items = branch_require_review_items
+        self._worktree_post_apply_cmd = worktree_post_apply_cmd
         self._branch_engine: BranchEngine | None = branch_engine
         self._owns_branch_engine = branch_engine is None
         self._branch_id = branch_id
@@ -1321,6 +1351,11 @@ class Agent:
             branch_max_active_routers=self._branch_max_active_routers,
             branch_router_debounce_ms=self._branch_router_debounce_ms,
             branch_prune_policy=self._branch_prune_policy,
+            branch_verifier_timeout_seconds=self._branch_verifier_timeout_seconds,
+            branch_verifier_max_turns=self._branch_verifier_max_turns,
+            branch_verifier_token_limit=self._branch_verifier_token_limit,
+            branch_require_review_items=self._branch_require_review_items,
+            worktree_post_apply_cmd=self._worktree_post_apply_cmd,
             branch_engine=self._branch_engine,
             branch_id=label,
             context_soft_limit=context_soft_limit,
@@ -1372,6 +1407,8 @@ class Agent:
             branch_default_context=self._branch_default_context,
             max_context_tokens=self._max_context_tokens,
             prune_policy=self._branch_prune_policy,
+            require_review_items=self._branch_require_review_items,
+            root=self._registry.root,
             worktree_store=self._worktree_store,
             on_event=session.record_telemetry,
             on_notice=self._on_notice,
@@ -1591,6 +1628,8 @@ class Agent:
             if self._subagent_max_turns is not None
             else self._max_turns
         )
+        if is_verifier:
+            child_max_turns = min(child_max_turns, self._branch_verifier_max_turns)
         child_agent = self._make_child_agent(
             child,
             label=snap.branch_id,
@@ -1619,11 +1658,23 @@ class Agent:
             if requested_timeout is not None
             else self._branch_timeout_seconds
         )
+        if is_verifier:
+            effective_timeout = min(effective_timeout, self._branch_verifier_timeout_seconds)
         status: Literal["completed", "failed", "timeout", "cancelled"] = "completed"
         answer = ""
         error: str | None = None
         completed_run = False
-        child.on_branch_usage = lambda total: engine.record_usage(handle, usage_to_dict(total))
+        verifier_token_limit = self._branch_verifier_token_limit if is_verifier else None
+
+        def _record_child_usage(total: TokenUsage) -> None:
+            engine.record_usage(handle, usage_to_dict(total))
+            if verifier_token_limit is not None and int(total.total_tokens) > verifier_token_limit:
+                raise RuntimeError(
+                    "verifier 单轮 token 超过上限"
+                    f"（{int(total.total_tokens)}/{verifier_token_limit}），已 fail-closed 熔断"
+                )
+
+        child.on_branch_usage = _record_child_usage
         try:
             answer = await asyncio.wait_for(
                 child_agent.run(child, prompt),
@@ -5060,6 +5111,14 @@ class Agent:
                 if self._branch_role_kind != "verifier":
                     return "错误：仅 verifier 分支可以调用 branch_review"
                 args = BranchReviewArgs.model_validate_json(raw)
+                review_items = (
+                    tuple(
+                        ReviewItemVerdict(id=item.id, verdict=item.verdict, evidence=item.evidence)
+                        for item in args.items
+                    )
+                    if args.items
+                    else None
+                )
                 return json.dumps(
                     engine.submit_review(
                         args.branch_id,
@@ -5068,6 +5127,7 @@ class Agent:
                         reviewer=caller,
                         reason_class=args.reason_class,
                         reran_checks=args.reran_checks,
+                        items=review_items,
                     ),
                     ensure_ascii=False,
                     indent=2,
@@ -5130,6 +5190,7 @@ class Agent:
                         check_only=args.check_only,
                         cleanup=args.cleanup,
                         session_id=session.id,
+                        verify_command=args.verify_command or self._worktree_post_apply_cmd,
                     )
                 except WorktreeError as exc:
                     conflict_files = (
@@ -5166,6 +5227,23 @@ class Agent:
                         "conflict_files": conflict_files,
                     },
                 )
+                composition = data.get("composition_check")
+                if isinstance(composition, dict) and composition.get("attempted"):
+                    session.record_telemetry(
+                        "worktree/composition_verified",
+                        {
+                            "worktrees": list(
+                                composition.get("worktrees") or [str(data.get("id", ""))]
+                            ),
+                            "command": " ".join(composition.get("command") or []),
+                            "ok": composition.get("status") == "passed",
+                            "status": composition.get("status"),
+                            "exit_code": composition.get("exit_code"),
+                            "duration_ms": composition.get("duration_ms", 0),
+                            "report_id": composition.get("report_id"),
+                            "checkpoint": composition.get("checkpoint"),
+                        },
+                    )
                 return json.dumps(data, ensure_ascii=False, indent=2)
             if call.name == "worktree_rm":
                 args = WorktreeRmArgs.model_validate_json(raw)

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import xsgent
 import xsgent.agent.branch as branch_pkg
+from xsgent.agent.verification import validate_module_map
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NUMBERED_DOC_PATTERN = re.compile(r"^(\d{4})-.*\.md$")
@@ -49,6 +50,11 @@ def test_design_and_decision_numbers_unique() -> None:
         prefixes = _numbered_prefixes(REPO_ROOT / relative)
         duplicated = _duplicates(prefixes)
         assert duplicated == [], f"{relative} 存在重复编号：{duplicated}"
+
+
+def test_harness_module_map_valid() -> None:
+    """设计 0028 功能地图：路径/层级/守卫测试真实存在，无绝对路径与凭据片段。"""
+    assert validate_module_map(REPO_ROOT) == []
 
 
 def test_branch_package_public_exports_complete() -> None:

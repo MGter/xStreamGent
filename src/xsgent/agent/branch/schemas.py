@@ -13,10 +13,14 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from xsgent.agent.branch.models import (
+    ACCEPTANCE_ID_PATTERN,
+    MAX_ACCEPTANCE_ITEMS,
     MAX_SIGNAL_SUMMARY_CHARS,
+    AcceptanceKind,
     Confidence,
     ContextMode,
     ReviewReasonClass,
+    ReviewVerdict,
     RouteMode,
     SignalKind,
     Urgency,
@@ -75,6 +79,50 @@ def _clean_unique_str_list(value: list[str] | None, field_name: str) -> list[str
 
 
 # ---- 9 个工具的 Pydantic 参数模型 ---------------------------------------------------
+
+
+class AcceptanceItemInput(BaseModel):
+    """单条结构化验收断言输入（最多 MAX_ACCEPTANCE_ITEMS 条，设计 0028 §7.1）。"""
+
+    id: str = Field(description='简短唯一标识（小写字母/数字/-/_，如 "a1"、"ng1"）。')
+    statement: str = Field(description="可核对的具体断言（行为、边界或明确不做项）。")
+    kind: AcceptanceKind = Field(
+        default="behavior",
+        description="behavior=预期行为；boundary=边界/异常约束；non_goal=明确不做项。",
+    )
+    evidence: str = Field(default="", description="可选：预期验证命令或证据路径。")
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not ACCEPTANCE_ID_PATTERN.fullmatch(cleaned):
+            raise ValueError(f"acceptance item id 不合法：{value!r}")
+        return cleaned
+
+    @field_validator("statement")
+    @classmethod
+    def _validate_statement(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 500:
+            raise ValueError("statement 长度必须在 1~500 字符之间")
+        return cleaned
+
+
+class ReviewItemVerdictInput(BaseModel):
+    """`branch_review` 对单条验收断言的举证项。"""
+
+    id: str = Field(description="对应 acceptance_items 中的条目 id。")
+    verdict: ReviewVerdict = Field(description="pass=满足；fail=不满足；unverifiable=无法核验。")
+    evidence: str = Field(default="", description="具体核验依据（文件路径/行号/diff 片段/事实）。")
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not cleaned:
+            raise ValueError("review item id 不能为空")
+        return cleaned
 
 
 class BranchSpawnArgs(BaseModel):
@@ -150,6 +198,11 @@ class BranchSpawnArgs(BaseModel):
     acceptance: str = Field(
         default="",
         description="可选：完成验收标准、验证命令与预期证据。",
+    )
+    acceptance_items: list[AcceptanceItemInput] | None = Field(
+        default=None,
+        max_length=MAX_ACCEPTANCE_ITEMS,
+        description="可选：结构化验收条目列表（最多 8 条，含 behavior/boundary/non_goal）。",
     )
     isolation: Literal["none", "worktree"] | None = Field(
         default=None,
@@ -256,10 +309,22 @@ class BranchSpawnArgs(BaseModel):
     def _validate_mcp_servers(cls, value: list[str] | None) -> list[str] | None:
         return _clean_unique_str_list(value, "mcp_servers")
 
+    @field_validator("acceptance_items")
+    @classmethod
+    def _validate_acceptance_items(
+        cls, value: list[AcceptanceItemInput] | None
+    ) -> list[AcceptanceItemInput] | None:
+        if value is None:
+            return None
+        ids = [item.id for item in value]
+        if len(ids) != len(set(ids)):
+            raise ValueError("acceptance_items 中存在重复条目 id")
+        return value
+
     @model_validator(mode="after")
     def _require_acceptance_when_verify(self) -> BranchSpawnArgs:
-        if self.verify and not self.acceptance.strip():
-            raise ValueError("verify=true 时必须提供非空 acceptance 验收标准")
+        if self.verify and not self.acceptance.strip() and not self.acceptance_items:
+            raise ValueError("verify=true 时必须提供非空 acceptance 或至少一条 acceptance_items")
         return self
 
 
@@ -446,11 +511,32 @@ class BranchReviewArgs(BaseModel):
         default=None,
         description="可选遥测：本轮验收是否重新运行了开发分支已报告的 pytest/ruff/pyright 等检查。",
     )
+    items: list[ReviewItemVerdictInput] | None = Field(
+        default=None,
+        description="可选（目标含 acceptance_items 时逐条对应）：逐条判定结论与证据。",
+    )
 
     @model_validator(mode="after")
     def _require_feedback_on_reject(self) -> BranchReviewArgs:
         if not self.approve and not self.feedback.strip():
             raise ValueError("approve=false 时必须填写具体的 feedback 修改意见")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_items_consistency(self) -> BranchReviewArgs:
+        if not self.items:
+            return self
+        seen: set[str] = set()
+        for item in self.items:
+            if item.id in seen:
+                raise ValueError(f"items 中存在重复条目 id：{item.id!r}")
+            seen.add(item.id)
+        if self.approve:
+            bad = [f"{i.id}={i.verdict}" for i in self.items if i.verdict != "pass"]
+            if bad:
+                raise ValueError(
+                    f"items 中存在未通过条目（{', '.join(bad)}），不得提交 approve=true"
+                )
         return self
 
 
@@ -598,6 +684,8 @@ Use the unified branch tools directly when helpful—no mode switch is needed:
   * Pass `depends_on=[...]` to queue downstream work with zero tokens until prerequisites finish.
   * Pass `isolation="worktree"` for disjoint concurrent edits and `verify=true` for automatic
     verifier review loops (rejections reuse the same branch context and worktree).
+    For structured acceptance, pass `acceptance_items=[{id, statement, kind, evidence}]`
+    so verifier must submit per-item `items` verdicts.
   * Context modes: omit to follow `branch_default_context` (`summary` by default; `fork` in
     `/swarm` presets); explicitly pass `clean`, `summary` or `fork` (safe closed-prefix snapshot
     that hits Prompt Cache on the same model) to override.
@@ -631,7 +719,10 @@ You are verifier branch `{branch_id}` reviewing `{target_branch_id}`.{acceptance
   cannot decide.
 - You MUST finish by calling
   `branch_review(branch_id="{target_branch_id}", approve=..., feedback="...", """
-    """reason_class=..., reran_checks=...)`.
+    """reason_class=..., reran_checks=..., items=[{{id, verdict, evidence}}, ...])`.
+  When the target defines structured `acceptance_items`, submit one verdict for every item id
+  (including `non_goal`); unknown or missing ids are rejected, and `approve=true` requires all
+  items `verdict=pass`.
   When `approve=false`, specify `reason_class` (`intent_mismatch` / `missing_item` /
   `scope_creep` / `integration_conflict` / `over_engineering` / `test_gap`).
   Plain-text approval is strictly rejected by the harness.
@@ -684,7 +775,8 @@ STRATEGY_GUIDE = (
     " 或只读工具（不要单独占一轮只调 `todo_write`；并行写入必设互不重叠的 "
     '`write_scopes` 与 `isolation="worktree"`，无法隔离则串行）。'
     "有前置依赖的下游分支传 `depends_on=[...]` 零消耗排队；中途发现关键证据/证伪/阻塞"
-    "立即非阻塞调用 `signal_emit`；需独立复核时传 `verify=true`。"
+    "立即非阻塞调用 `signal_emit`；需独立复核时传 `verify=true`，结构化验收条目用 "
+    "`acceptance_items`，verifier 会逐条提交 `items` 结论。"
 )
 
 

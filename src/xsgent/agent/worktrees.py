@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -39,7 +40,11 @@ from xsgent.agent.git_state import (
     snapshot,
 )
 from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.telemetry import detect_masked_verify_failure
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
+from xsgent.agent.verification.models import VerificationStatus
+from xsgent.agent.verification.protocol import new_report_id
+from xsgent.agent.verification.runner import clamp_timeout, run_subprocess, save_evidence
 from xsgent.winconsole import hidden_window_kwargs
 
 WorktreeState = Literal[
@@ -135,6 +140,7 @@ class WorktreeRecord:
     lines_deleted: int = 0
     applied_checkpoint: dict[str, Any] | None = None
     applied_main_head: str | None = None
+    composition_check: dict[str, Any] | None = None
     created_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
     last_error: str | None = None
@@ -170,6 +176,11 @@ class WorktreeRecord:
             lines_deleted=int(data.get("lines_deleted") or 0),
             applied_checkpoint=data.get("applied_checkpoint"),
             applied_main_head=data.get("applied_main_head") or None,
+            composition_check=(
+                dict(data["composition_check"])
+                if isinstance(data.get("composition_check"), dict)
+                else None
+            ),
             created_at=str(data.get("created_at") or _now_iso()),
             updated_at=str(data.get("updated_at") or _now_iso()),
             last_error=data.get("last_error"),
@@ -252,6 +263,111 @@ def _truncate_diff(diff: str, max_bytes: int) -> tuple[str, bool]:
         return diff, False
     cut = encoded[:max_bytes].decode("utf-8", errors="ignore")
     return cut, True
+
+
+# ---- 合入后组合验证（设计 0028 §8） --------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CompositionCheckResult:
+    """``worktree_apply`` 成功后的合入后组合验证结果（未配置命令时也返回提醒）。"""
+
+    attempted: bool
+    status: str | None
+    command: tuple[str, ...] = ()
+    report_id: str | None = None
+    checkpoint: str | None = None
+    reason: str | None = None
+    exit_code: int | None = None
+    duration_ms: int = 0
+    evidence_ref: str | None = None
+    worktrees: tuple[str, ...] = ()
+    before_head: str | None = None
+    after_head: str | None = None
+    shared_layer_hits: tuple[str, ...] = ()
+    dirty: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempted": self.attempted,
+            "status": self.status,
+            "command": list(self.command),
+            "report_id": self.report_id,
+            "checkpoint": self.checkpoint,
+            "reason": self.reason,
+            "exit_code": self.exit_code,
+            "duration_ms": self.duration_ms,
+            "evidence_ref": self.evidence_ref,
+            "worktrees": list(self.worktrees),
+            "before_head": self.before_head,
+            "after_head": self.after_head,
+            "shared_layer_hits": list(self.shared_layer_hits),
+            "dirty": self.dirty,
+        }
+
+
+_COMPOSITION_SHELL_META = frozenset("|&;><$`\n")
+DEFAULT_COMPOSITION_TIMEOUT_SECONDS = 300
+
+
+def _composition_argv(command: str) -> list[str]:
+    """把配置的验证命令转成 argv；无 shell 元字符时不经 shell（确定性）。"""
+    text = command.strip()
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = []
+    if parts and not any(ch in _COMPOSITION_SHELL_META for ch in text):
+        return parts
+    if os.name == "nt":
+        return ["cmd.exe", "/c", text]
+    return ["bash", "-lc", text]
+
+
+def _shared_layer_hits(repo_root: Path, changed: list[str]) -> list[str]:
+    from xsgent.agent.verification.facts import load_module_map
+
+    hits: list[str] = []
+    for name, entry in sorted(load_module_map(repo_root).items()):
+        if not entry.shared_core:
+            continue
+        prefix = entry.path.rstrip("/") + "/"
+        if any(rel == entry.path or rel.startswith(prefix) for rel in changed):
+            hits.append(name)
+    return hits
+
+
+def _composition_reminder(shared_hits: list[str], merged_count: int) -> str:
+    if shared_hits:
+        return (
+            "未配置组合验证命令（worktree_post_apply_cmd），但本次合入触及共享核心层："
+            f"{', '.join(shared_hits)}；建议执行 scripts/verify --all 或配置组合验证命令"
+        )
+    if merged_count > 1:
+        return (
+            "未配置组合验证命令（worktree_post_apply_cmd），且仓库存在多个已合入 worktree；"
+            "建议执行 scripts/verify --all 做组合级检查"
+        )
+    return "未配置组合验证命令（worktree_post_apply_cmd），本次未自动执行合入后检查"
+
+
+def _composition_ok(result: CompositionCheckResult) -> bool:
+    if not result.attempted:
+        return True
+    return result.status in (VerificationStatus.PASSED.value, VerificationStatus.SKIPPED.value)
+
+
+def _composition_next_action(result: CompositionCheckResult) -> str | None:
+    if not result.attempted:
+        reason = result.reason or ""
+        return reason if "建议执行" in reason else None
+    if result.status in (VerificationStatus.PASSED.value, VerificationStatus.SKIPPED.value):
+        return None
+    checkpoint = result.checkpoint or "（无 checkpoint）"
+    return (
+        f"组合验证未通过（status={result.status}）：保留 checkpoint {checkpoint}，"
+        "不自动回滚；修复后重跑组合验证或按 checkpoint 恢复"
+    )
 
 
 class WorktreeStore:
@@ -796,6 +912,8 @@ class WorktreeStore:
         check_only: bool = False,
         cleanup: bool = False,
         session_id: str = "worktree-apply",
+        verify_command: str | None = None,
+        verify_timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
         record = self.resolve(ref)
         repo = self._require_repo()
@@ -843,18 +961,31 @@ class WorktreeStore:
         if not diff.strip():
             record.state = "merged"
             record.applied_main_head = main_head
+            composition = self._run_composition_check(
+                record,
+                repo,
+                verify_command=verify_command,
+                timeout_seconds=verify_timeout_seconds,
+                checkpoint_info=record.applied_checkpoint,
+                before_head=main_head,
+            )
+            record.composition_check = composition.to_dict()
             if cleanup:
                 self._remove_git_objects(record, keep_branch=False)
             self._save(record)
+            next_action = _composition_next_action(composition)
             return {
                 "id": record.id,
                 "branch": record.branch,
                 "applied": True,
+                "ok": _composition_ok(composition),
                 "stat": "",
                 "changed_files": [],
                 "applied_checkpoint": record.applied_checkpoint,
                 "applied_main_head": record.applied_main_head,
                 "cleaned": cleanup,
+                "composition_check": record.composition_check,
+                "next_action": next_action,
             }
         if not applicable:
             record.state = "conflict"
@@ -901,24 +1032,128 @@ class WorktreeStore:
         record.applied_checkpoint = checkpoint_info
         record.applied_main_head = main_head
         record.last_error = None
+        composition = self._run_composition_check(
+            record,
+            repo,
+            verify_command=verify_command,
+            timeout_seconds=verify_timeout_seconds,
+            checkpoint_info=checkpoint_info,
+            before_head=main_head,
+        )
+        record.composition_check = composition.to_dict()
         cleaned = False
         if cleanup:
             self._remove_git_objects(record, keep_branch=False)
             cleaned = True
         self._save(record)
+        next_action = _composition_next_action(composition)
+        if next_action is None and not cleaned:
+            next_action = f'确认无误后可 worktree_rm(worktree_id="{record.id}", force=true) 清理'
         return {
             "id": record.id,
             "branch": record.branch,
             "applied": True,
+            "ok": _composition_ok(composition),
             "stat": stat,
             "changed_files": record.changed_files,
             "applied_checkpoint": checkpoint_info,
             "applied_main_head": record.applied_main_head,
             "cleaned": cleaned,
-            "next_action": None
-            if cleaned
-            else f'确认无误后可 worktree_rm(worktree_id="{record.id}", force=true) 清理',
+            "composition_check": record.composition_check,
+            "next_action": next_action,
         }
+
+    def _run_composition_check(
+        self,
+        record: WorktreeRecord,
+        repo: Repo,
+        *,
+        verify_command: str | None,
+        timeout_seconds: int | None,
+        checkpoint_info: dict[str, Any] | None,
+        before_head: str | None,
+    ) -> CompositionCheckResult:
+        """合入后组合验证：配置了命令则运行，否则返回提醒（不硬编码 pytest）。"""
+        checkpoint_ref = str(checkpoint_info.get("ref")) if checkpoint_info else None
+        shared_hits = _shared_layer_hits(repo.root, list(record.changed_files))
+        merged_count = sum(1 for rec in self._all_records() if rec.state == "merged")
+        after_head = (
+            repo.run("rev-parse", "--verify", "-q", "HEAD", check=False, isolate=True).strip()
+            or None
+        )
+        dirty_out = repo.run("status", "--porcelain", check=False, isolate=True)
+        dirty = bool((dirty_out or "").strip())
+        command = (verify_command or "").strip()
+        if not command:
+            return CompositionCheckResult(
+                attempted=False,
+                status=None,
+                checkpoint=checkpoint_ref,
+                reason=_composition_reminder(shared_hits, merged_count),
+                worktrees=(record.id,),
+                before_head=before_head,
+                after_head=after_head,
+                shared_layer_hits=tuple(shared_hits),
+                dirty=dirty,
+            )
+        argv = _composition_argv(command)
+        timeout = clamp_timeout(
+            timeout_seconds
+            if timeout_seconds is not None
+            else DEFAULT_COMPOSITION_TIMEOUT_SECONDS
+        )
+        completed = run_subprocess(
+            argv,
+            cwd=str(repo.root),
+            timeout_seconds=timeout,
+            workspace_root=str(repo.root),
+            git_head=after_head,
+            dirty=dirty,
+        )
+        output = completed.combined_output()
+        evidence_ref: str | None = None
+        if output:
+            with contextlib.suppress(OSError):
+                evidence_ref = save_evidence(output)
+        masked = detect_masked_verify_failure(command, output)
+        if completed.cancelled:
+            status = VerificationStatus.CANCELLED
+        elif completed.denied:
+            status = VerificationStatus.DENIED
+        elif completed.tool_missing:
+            status = VerificationStatus.TOOL_MISSING
+        elif completed.timed_out:
+            status = VerificationStatus.TIMED_OUT
+        elif completed.exit_code == 0 and masked is None:
+            status = VerificationStatus.PASSED
+        else:
+            status = VerificationStatus.FAILED
+        if masked:
+            reason: str | None = f"掩码失败：{masked}"
+        elif status is VerificationStatus.PASSED:
+            reason = None
+        else:
+            reason = (
+                f"退出码 {completed.exit_code}"
+                if completed.exit_code is not None
+                else "执行失败"
+            )
+        return CompositionCheckResult(
+            attempted=True,
+            status=status.value,
+            command=tuple(argv),
+            report_id=new_report_id(),
+            checkpoint=checkpoint_ref,
+            reason=reason,
+            exit_code=completed.exit_code,
+            duration_ms=completed.duration_ms,
+            evidence_ref=evidence_ref,
+            worktrees=(record.id,),
+            before_head=before_head,
+            after_head=after_head,
+            shared_layer_hits=tuple(shared_hits),
+            dirty=dirty,
+        )
 
     def _remove_git_objects(self, record: WorktreeRecord, *, keep_branch: bool) -> None:
         repo = self._find_repo_optional()
@@ -1040,6 +1275,12 @@ class WorktreeApplyArgs(BaseModel):
         default=False, description="true 时仅做冲突预检并预览 diff，不修改主工作区"
     )
     cleanup: bool = Field(default=False, description="true 时合并成功后自动清理目录与分支")
+    verify_command: str | None = Field(
+        default=None,
+        description=(
+            "可选：合入成功后执行的组合验证命令（未给出时使用配置 worktree_post_apply_cmd）"
+        ),
+    )
 
 
 class WorktreeRmArgs(BaseModel):
@@ -1111,6 +1352,7 @@ def register_worktree_tools(registry: ToolRegistry, *, include_mutating: bool = 
                 args.worktree_id,
                 check_only=args.check_only,
                 cleanup=args.cleanup,
+                verify_command=args.verify_command,
             )
         except WorktreeError as exc:
             raise ToolError(exc.to_tool_message()) from exc

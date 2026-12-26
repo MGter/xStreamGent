@@ -386,6 +386,17 @@ class Tool:
     approval_reason: str | None = None  # 审批时展示的说明
     read_only: bool = False  # 只读、无副作用：同一回复里相邻的只读调用可以并发执行
 
+    @property
+    def capabilities(self) -> ToolCapabilities:
+        """工具能力声明（设计 0028 §12 Phase 4）：评审/审批/验证路由消费。"""
+        return ToolCapabilities(
+            read_only=self.read_only,
+            external_side_effect=self.source != "builtin",
+            requires_approval=self.requires_approval,
+            structured_output=False,
+            long_running=self.name in _LONG_RUNNING_TOOLS,
+        )
+
     def parameters_schema(self) -> dict[str, Any]:
         """发给模型的参数 JSON Schema。"""
         if self.args_model is not None:
@@ -394,6 +405,32 @@ class Tool:
         if self.parameters is not None:
             return dict(self.parameters)
         return {"type": "object", "properties": {}}
+
+
+# 可能长时间运行的工具（供能力模型/后台调度参考）
+_LONG_RUNNING_TOOLS: frozenset[str] = frozenset(
+    {"run_command", "ssh_exec", "branch_spawn", "branch_wait"}
+)
+
+
+@dataclass(frozen=True)
+class ToolCapabilities:
+    """工具能力模型：替代只看 ``read_only`` 的粗略判断（设计 0028 §12 Phase 4）。"""
+
+    read_only: bool = False
+    external_side_effect: bool = False
+    requires_approval: bool = False
+    structured_output: bool = False
+    long_running: bool = False
+
+    def to_dict(self) -> dict[str, bool]:
+        return {
+            "read_only": self.read_only,
+            "external_side_effect": self.external_side_effect,
+            "requires_approval": self.requires_approval,
+            "structured_output": self.structured_output,
+            "long_running": self.long_running,
+        }
 
 
 def shell_argv(command: str) -> list[str]:

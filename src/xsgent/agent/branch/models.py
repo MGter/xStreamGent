@@ -616,6 +616,7 @@ class BranchSpec:
     depends_on: tuple[str, ...] = ()
     write_scopes: tuple[str, ...] = ()
     acceptance: str = ""
+    acceptance_items: tuple[AcceptanceItem, ...] = ()
     isolation: Literal["none", "worktree"] = "none"
     worktree_id: str | None = None
     verify: bool = False

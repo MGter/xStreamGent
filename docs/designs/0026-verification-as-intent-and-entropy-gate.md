@@ -1,7 +1,7 @@
 # 设计稿 0026：验收作为意图与熵增守门人（Verification as Intent & Entropy Gate）
 
 - **日期**：2026-12-26
-- **状态**：Phase 0–1 已实施并验证（2026-12-26，实施裁决与偏离见[决策 0037](../decisions/0037-verification-phase01-implementation.md)）；Phase 2–3 待 Phase 1 合入并观察 2–3 次真实任务后实施
+- **状态**：内容已并入[设计稿 0028：可信 Harness 工程闭环](0028-trustworthy-harness-engineering.md)。本稿保留为问题分析、Phase 0–1 实施记录与历史证据，不再作为独立实施计划。Phase 2–3 的后续工作统一按 0028 执行。
 - **关联设计**：
   - [设计稿 0008：分层架构指南](0008-layered-architecture-guide.md)（L0–L4 模块职责与单源数据契约）
   - [设计稿 0017：统一分支引擎](0017-unified-branch-engine.md)（§4.4 `verify=True` 自动验收闭环、工具可见性矩阵、`VERIFIER_NOTE`）
@@ -21,6 +21,8 @@
 > 5. 每个 Phase 完成后必须全绿运行：`uv run ruff check . && uv run pyright && uv run pytest -q`。
 
 ---
+
+> **文档状态说明**：本稿的独立实施计划已停止。Phase 0–1 的已落地内容、实测数据和决策背景继续有效。`acceptance_items`、完整 `review_facts`、verifier 成本护栏、退回收敛和合入后组合验证等未完成事项，统一迁移到 0028 的实施阶段，不再在本稿单独维护。
 
 ## 1. 统一命题与口径对齐
 

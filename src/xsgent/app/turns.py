@@ -742,6 +742,11 @@ async def run_agent_turn_unlocked(
         branch_max_active_routers=settings.branch_max_active_routers,
         branch_router_debounce_ms=settings.branch_router_debounce_ms,
         branch_prune_policy=cast(Any, settings.branch_prune_policy),
+        branch_verifier_timeout_seconds=settings.branch_verifier_timeout_seconds,
+        branch_verifier_max_turns=settings.branch_verifier_max_turns,
+        branch_verifier_token_limit=settings.branch_verifier_token_limit,
+        branch_require_review_items=settings.branch_require_review_items,
+        worktree_post_apply_cmd=settings.worktree_post_apply_cmd,
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
         defer_builtin_tools=settings.defer_builtin_tools,  # 按需延迟暴露低频内置工具
         permission_rules=settings.permissions.rules,  # 统一有序权限规则表（最后匹配胜）

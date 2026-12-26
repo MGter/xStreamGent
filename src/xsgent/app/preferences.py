@@ -419,6 +419,7 @@ _BOOL_FIELDS = (
     "subagent_inherit_mcp",
     "branch_inherit_mcp",
     "branch_router_enabled",
+    "branch_require_review_items",
 )  # 开关类设置
 _CHOICE_FIELDS = (
     "api",
@@ -436,6 +437,8 @@ _INT_FIELDS = (
     "max_active_subagents",
     "branch_timeout_seconds",
     "branch_max_turns",
+    "branch_verifier_timeout_seconds",
+    "branch_verifier_max_turns",
     "max_branch_depth",
     "max_active_branches",
     "max_idle_branches",
@@ -540,6 +543,16 @@ def load_tui_settings(base: Settings) -> Settings:
         if "branch_max_turns" in ints:
             val = ints["branch_max_turns"]
             flags["branch_max_turns"] = val if 1 <= val <= 1000 else base.branch_max_turns
+        if "branch_verifier_timeout_seconds" in ints:
+            val = ints["branch_verifier_timeout_seconds"]
+            flags["branch_verifier_timeout_seconds"] = (
+                val if 1 <= val <= 3600 else base.branch_verifier_timeout_seconds
+            )
+        if "branch_verifier_max_turns" in ints:
+            val = ints["branch_verifier_max_turns"]
+            flags["branch_verifier_max_turns"] = (
+                val if 1 <= val <= 100 else base.branch_verifier_max_turns
+            )
         if "max_branch_depth" in ints:
             val = ints["max_branch_depth"]
             flags["max_branch_depth"] = val if 0 <= val <= 5 else base.max_branch_depth

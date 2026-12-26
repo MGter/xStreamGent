@@ -71,6 +71,12 @@ DEFAULT_BRANCH_ROUTER_EFFORT = "low"
 DEFAULT_BRANCH_MAX_ACTIVE_ROUTERS = 2
 DEFAULT_BRANCH_ROUTER_DEBOUNCE_MS = 800
 DEFAULT_BRANCH_PRUNE_POLICY = "mark_stale"
+# 设计 0028 §7：verifier 成本护栏与验收增强
+DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS = 180
+DEFAULT_BRANCH_VERIFIER_MAX_TURNS = 15
+DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT = 400_000
+DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS = False
+DEFAULT_WORKTREE_POST_APPLY_CMD: str | None = None
 BRANCH_CONTEXT_MODES = ("clean", "summary", "fork")
 BRANCH_PRUNE_POLICIES = ("mark_stale", "auto_stop", "disabled")
 # 同一批只读工具/子代理同时执行的数量上限（信号量限流）
@@ -156,6 +162,11 @@ BRANCH_ROUTER_EFFORT_ENV = ("XSGENT_BRANCH_ROUTER_EFFORT",)
 BRANCH_MAX_ACTIVE_ROUTERS_ENV = ("XSGENT_BRANCH_MAX_ACTIVE_ROUTERS",)
 BRANCH_ROUTER_DEBOUNCE_MS_ENV = ("XSGENT_BRANCH_ROUTER_DEBOUNCE_MS",)
 BRANCH_PRUNE_POLICY_ENV = ("XSGENT_BRANCH_PRUNE_POLICY",)
+BRANCH_VERIFIER_TIMEOUT_SECONDS_ENV = ("XSGENT_BRANCH_VERIFIER_TIMEOUT_SECONDS",)
+BRANCH_VERIFIER_MAX_TURNS_ENV = ("XSGENT_BRANCH_VERIFIER_MAX_TURNS",)
+BRANCH_VERIFIER_TOKEN_LIMIT_ENV = ("XSGENT_BRANCH_VERIFIER_TOKEN_LIMIT",)
+BRANCH_REQUIRE_REVIEW_ITEMS_ENV = ("XSGENT_BRANCH_REQUIRE_REVIEW_ITEMS",)
+WORKTREE_POST_APPLY_CMD_ENV = ("XSGENT_WORKTREE_POST_APPLY_CMD",)
 MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
 STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
 MCP_STARTUP_GRACE_ENV = ("XSGENT_MCP_STARTUP_GRACE_SECONDS",)
@@ -458,6 +469,16 @@ class Settings(BaseModel):
     branch_max_active_routers: int = DEFAULT_BRANCH_MAX_ACTIVE_ROUTERS  # 路由分叉独立并发槽位
     branch_router_debounce_ms: int = DEFAULT_BRANCH_ROUTER_DEBOUNCE_MS  # 普通信号合并窗口（ms）
     branch_prune_policy: str = DEFAULT_BRANCH_PRUNE_POLICY  # 证伪剪枝策略
+    # verifier 单轮超时（秒）
+    branch_verifier_timeout_seconds: int = DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS
+    # verifier 单轮最大步数
+    branch_verifier_max_turns: int = DEFAULT_BRANCH_VERIFIER_MAX_TURNS
+    # verifier 单轮 token 上限（None 关闭）
+    branch_verifier_token_limit: int | None = DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
+    # 定义验收条目的分支是否强制逐条举证
+    branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS
+    # worktree_apply 后组合验证命令
+    worktree_post_apply_cmd: str | None = DEFAULT_WORKTREE_POST_APPLY_CMD
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
     defer_builtin_tools: bool = True  # 按需延迟暴露低频内置与空闲控制面工具
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
@@ -2418,6 +2439,63 @@ def load_settings(
             f"branch_prune_policy 只能是 {' / '.join(BRANCH_PRUNE_POLICIES)}，"
             f"收到：{branch_prune_policy!r}"
         )
+    branch_verifier_timeout_seconds = _pick_int(
+        env,
+        BRANCH_VERIFIER_TIMEOUT_SECONDS_ENV,
+        file_cfg,
+        "branch_verifier_timeout_seconds",
+        DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS,
+    )
+    if not 1 <= branch_verifier_timeout_seconds <= 3600:
+        raise ConfigError(
+            f"branch_verifier_timeout_seconds 必须在 1..3600 之间，"
+            f"收到：{branch_verifier_timeout_seconds}"
+        )
+    branch_verifier_max_turns = _pick_int(
+        env,
+        BRANCH_VERIFIER_MAX_TURNS_ENV,
+        file_cfg,
+        "branch_verifier_max_turns",
+        DEFAULT_BRANCH_VERIFIER_MAX_TURNS,
+    )
+    if not 1 <= branch_verifier_max_turns <= 100:
+        raise ConfigError(
+            f"branch_verifier_max_turns 必须在 1..100 之间，收到：{branch_verifier_max_turns}"
+        )
+    token_limit_raw = env.get(
+        BRANCH_VERIFIER_TOKEN_LIMIT_ENV[0],
+        file_cfg.get("branch_verifier_token_limit", DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT),
+    )
+    if token_limit_raw is None or str(token_limit_raw).strip() in ("", "0"):
+        branch_verifier_token_limit: int | None = None
+    else:
+        branch_verifier_token_limit = _pick_int(
+            env,
+            BRANCH_VERIFIER_TOKEN_LIMIT_ENV,
+            file_cfg,
+            "branch_verifier_token_limit",
+            DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT,
+        )
+        if branch_verifier_token_limit < 10_000:
+            raise ConfigError(
+                "branch_verifier_token_limit 必须为 None、0 或 >= 10000，"
+                f"收到：{branch_verifier_token_limit}"
+            )
+    require_items_raw = env.get(
+        BRANCH_REQUIRE_REVIEW_ITEMS_ENV[0],
+        file_cfg.get("branch_require_review_items", DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS),
+    )
+    branch_require_review_items = str(require_items_raw).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    post_apply_raw = env.get(
+        WORKTREE_POST_APPLY_CMD_ENV[0], file_cfg.get("worktree_post_apply_cmd")
+    )
+    post_apply_text = str(post_apply_raw).strip() if post_apply_raw is not None else ""
+    worktree_post_apply_cmd = post_apply_text or None
     max_parallel_tools = _pick_int(
         env,
         MAX_PARALLEL_TOOLS_ENV,
@@ -2520,6 +2598,11 @@ def load_settings(
         branch_max_active_routers=branch_max_active_routers,
         branch_router_debounce_ms=branch_router_debounce_ms,
         branch_prune_policy=branch_prune_policy,
+        branch_verifier_timeout_seconds=branch_verifier_timeout_seconds,
+        branch_verifier_max_turns=branch_verifier_max_turns,
+        branch_verifier_token_limit=branch_verifier_token_limit,
+        branch_require_review_items=branch_require_review_items,
+        worktree_post_apply_cmd=worktree_post_apply_cmd,
         max_parallel_tools=max_parallel_tools,
         defer_builtin_tools=defer_builtin_tools,
         structured_max_attempts=structured_max_attempts,

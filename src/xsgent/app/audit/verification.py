@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from xsgent.agent.verification.facts import aggregate_guard_candidates
 from xsgent.app.audit.events import EDIT_TOOLS, event_paths
 from xsgent.app.audit.metrics import metric_envelope
 from xsgent.status import classify_verify_level, is_verify_command
@@ -350,3 +351,89 @@ def evaluate_false_completions(
             "details": details[:20],
         },
     )
+
+
+# ---- 设计 0028 §11：任务级 Harness 指标 -----------------------------------------------
+
+
+def _ratio_metric(
+    numerator: int, denominator: int, *, high_confidence_min: int = 5
+) -> dict[str, Any]:
+    """比率指标：同时记录分子、分母与样本置信度；无样本时为 unknown，绝不写成 0。"""
+    if denominator <= 0:
+        return {
+            "value": None,
+            "label": "unknown",
+            "numerator": 0,
+            "denominator": 0,
+            "confidence": "low",
+        }
+    return {
+        "value": round(numerator / denominator, 4),
+        "label": "measured",
+        "numerator": numerator,
+        "denominator": denominator,
+        "confidence": "high" if denominator >= high_confidence_min else "low",
+    }
+
+
+def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """聚合可信 Harness 任务级指标（设计 0028 §11.1–§11.2）。
+
+    ``repeated_candidate_rate`` 为代理指标（recurrence=repeated 的护栏候选占比），
+    不冒充设计里的 repeat_error_rate；真实复发率需要护栏追踪后再计算。
+    """
+    dict_events = [e for e in events if isinstance(e, dict)]
+    reviewed = [e for e in dict_events if e.get("type") == "branch/reviewed"]
+    approved = sum(1 for e in reviewed if e.get("approve") is True)
+    invalid = sum(1 for e in reviewed if e.get("invalid") is True)
+    rejected = len(reviewed) - approved
+    convergence = [e for e in dict_events if e.get("type") == "branch/review_convergence"]
+    composition = [e for e in dict_events if e.get("type") == "worktree/composition_verified"]
+    comp_attempted = len(composition)
+    comp_failed = sum(1 for e in composition if e.get("ok") is False)
+    applied = [
+        e
+        for e in dict_events
+        if e.get("type") == "worktree/applied"
+        and e.get("ok") is True
+        and not e.get("check_only")
+    ]
+    reports = [e for e in dict_events if e.get("type") == "harness/verification_report"]
+    report_passed = sum(1 for e in reports if e.get("status") == "passed")
+    candidates = aggregate_guard_candidates(dict_events)
+    return {
+        "available": bool(
+            reviewed or convergence or composition or reports or candidates["total"]
+        ),
+        "verifier_review": {
+            "rounds": len(reviewed),
+            "approved": approved,
+            "rejected": rejected,
+            "invalid": invalid,
+            "reject_rate": _ratio_metric(rejected, len(reviewed)),
+            "invalid_rate": _ratio_metric(invalid, len(reviewed)),
+        },
+        "review_convergence": {
+            "events": len(convergence),
+            "by_trigger": dict(
+                Counter(str(e.get("trigger") or "unknown") for e in convergence)
+            ),
+        },
+        "composition_check": {
+            "applied_worktrees": len(applied),
+            "attempted": comp_attempted,
+            "failed": comp_failed,
+            "coverage_rate": _ratio_metric(comp_attempted, len(applied)),
+            "regression_rate": _ratio_metric(comp_failed, comp_attempted),
+        },
+        "verification_reports": {
+            "reports": len(reports),
+            "passed": report_passed,
+            "pass_rate": _ratio_metric(report_passed, len(reports)),
+            "by_status": dict(Counter(str(e.get("status") or "unknown") for e in reports)),
+        },
+        "guard_candidates": candidates,
+        "guard_candidate_count": candidates["total"],
+        "repeated_candidate_rate": _ratio_metric(candidates["repeated"], candidates["total"]),
+    }
