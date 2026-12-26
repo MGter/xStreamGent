@@ -42,7 +42,7 @@
 - `DifferentialTester(root, runner?, context?, state_reader?, work_dir?).compare(old, new, cases, repeat?, timeout_seconds?)` 支持 `VersionSpec(argv=...)`（`{input}` 占位输入文件路径，无占位符则追加）或可注入 `handler(DiffInvocation) -> RawExecution`；每次执行都在 `.xsgent/localize/diff/run-<随机>/<version>-<随机>/work` 的独立临时工作目录中进行，结束后回收。
 - 比较维度：
   - `stdout` / `stderr` / `exit_code`（含超时/执行错误状态）；
-  - `side_effect`：每次执行前后调用状态读取器（默认 `snapshot_tree` 对文件树做相对路径 → sha256 快照，可注入自定义读取器）并比较新增/修改/删除的状态变化；逐次运行比较 `state_change`；
+  - `side_effect`：每次执行前后调用状态读取器（默认 `snapshot_tree` 对文件树做相对路径 → sha256 快照，可注入自定义读取器）并比较新增/修改/删除的状态变化；逐次运行同时比较**路径集合与路径对应状态值**（同一路径写入不同内容也报副作用差异，`old_value`/`new_value` 保留完整状态快照），summary 指出同路径内容差异；
   - `idempotency`：用例或全局 `repeat >= 2` 时判定后续运行的最终状态与 stdout/stderr/退出码/超时是否与第一次一致；两版幂等性不一致时单列差异。
 - 报告 `DifferentialReport` 逐条给出 `CaseComparison`（两版每次运行记录与 `differences`）及 `difference_counts`；固定附带 `reference_note`：「旧版行为是参考，最终以已确认的需求为准：两版差异既可能是预期变化，也可能是意外回归，请结合需求判断并决定修复位置。」判定预期变化 vs 意外回归留给模型。
 - 输入支持字符串或 `{name, input, repeat, kind}`；状态读取器异常或返回非映射时报 `DIFF_STATE_READ_FAILED`（fail-closed）。
@@ -68,6 +68,6 @@
 
 ## 验证
 
-- `tests/test_toolchain_localize.py`：确定性临时 git 仓库覆盖二分找到回归且退出码 125 提交 skip、构建失败特征 skip、坏端点 invalid_endpoint、非法请求错误码、原仓库 HEAD/工作区不污染与临时 worktree 回收；确定性谓词 ddmin 缩减到 `["X","Y"]`（1-minimal）、不确定谓词不误判缩减、预算耗尽、`FailureSignaturePredicate` 子进程失败特征比对；差分测试脚本覆盖输出一致但第二次运行追加路由的副作用+幂等性差异、相同脚本无差异、注入 handler/状态读取器覆盖 stdout/stderr/退出码/副作用；工具注册、默认注册表与处理器 JSON 契约。
+- `tests/test_toolchain_localize.py`：确定性临时 git 仓库覆盖二分找到回归且退出码 125 提交 skip、构建失败特征 skip、坏端点 invalid_endpoint、非法请求错误码、原仓库 HEAD/工作区不污染与临时 worktree 回收；确定性谓词 ddmin 缩减到 `["X","Y"]`（1-minimal）、不确定谓词不误判缩减、预算耗尽、`FailureSignaturePredicate` 子进程失败特征比对；差分测试脚本覆盖输出一致但第二次运行追加路由的副作用+幂等性差异、同路径写入不同内容的副作用差异、相同脚本无差异、注入 handler/状态读取器覆盖 stdout/stderr/退出码/副作用；工具注册、默认注册表与处理器 JSON 契约。
 - `tests/test_agent.py`、`tests/test_tools.py` 更新工具清单断言；`tests/test_layering.py` 通过。
 - `uv run ruff check .`、`uv run pyright`、`uv run pytest tests/test_toolchain*.py -q`。

@@ -246,6 +246,8 @@ async def test_delta_debug_never_treats_inconclusive_as_reduced(tmp_path: Path) 
     assert "A" in result.minimal
     assert result.minimal == ["A", "X", "Y"]
     assert result.inconclusive_checks >= 1
+    assert "尚未被证伪" in result.note
+    assert "不能断言严格 1-minimal" in result.note
 
     def always_raises(candidate: list[Any]) -> bool:
         raise RuntimeError(f"boom: {candidate}")
@@ -366,6 +368,51 @@ async def test_differential_detects_side_effect_and_idempotency_difference(
     assert case.new.runs[1].state_change.modified == ["state.txt"]
     assert report.difference_counts["side_effect"] == 1
     assert report.difference_counts["idempotency"] == 1
+
+
+_OLD_ROUTE_A_SCRIPT = """import pathlib
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+print("out:" + text)
+pathlib.Path("state.txt").write_text("route-a\\n", encoding="utf-8")
+"""
+
+_NEW_ROUTE_B_SCRIPT = """import pathlib
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+print("out:" + text)
+pathlib.Path("state.txt").write_text("route-b\\n", encoding="utf-8")
+"""
+
+
+async def test_differential_detects_same_path_different_content_side_effect(
+    tmp_path: Path,
+) -> None:
+    """两版输出、退出码与改动路径集合相同，但同一路径写入不同内容也必须报副作用差异。"""
+    old_script = _write_script(tmp_path, "old_route.py", _OLD_ROUTE_A_SCRIPT)
+    new_script = _write_script(tmp_path, "new_route.py", _NEW_ROUTE_B_SCRIPT)
+    tester = DifferentialTester(tmp_path)
+    report = await tester.compare(
+        VersionSpec(label="old", argv=[sys.executable, str(old_script), "{input}"]),
+        VersionSpec(label="new", argv=[sys.executable, str(new_script), "{input}"]),
+        [DifferentialCase(name="normal", input="hello", kind="normal")],
+        repeat=1,
+        timeout_seconds=10.0,
+    )
+
+    assert report.has_differences is True
+    assert report.difference_counts.get("side_effect", 0) >= 1
+    case = report.cases[0]
+    assert case.same is False
+    side_effects = [item for item in case.differences if item.kind == "side_effect"]
+    assert len(side_effects) == 1
+    item = side_effects[0]
+    assert item.old_value["state.txt"] != item.new_value["state.txt"]
+    assert "同路径内容/状态不同 state.txt" in item.summary
+    assert "stdout" not in {diff.kind for diff in case.differences}
+    assert "exit_code" not in {diff.kind for diff in case.differences}
 
 
 async def test_differential_identical_versions_have_no_differences(tmp_path: Path) -> None:

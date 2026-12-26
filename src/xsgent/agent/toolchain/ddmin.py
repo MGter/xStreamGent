@@ -279,9 +279,13 @@ class DeltaDebugger:
                 ),
             )
 
-        note = "已缩减到 1-minimal（任何单个元素移除或子集都不再保持同一失败）"
         if inconclusive:
-            note += f"；过程中有 {inconclusive} 次谓词判定不确定（未用于接受缩减）"
+            note = (
+                f"缩减结束：已接受的缩减均保持同一失败，但过程中有 {inconclusive} 次谓词判定"
+                "不确定（未用于接受缩减，相关移除/子集尚未被证伪），不能断言严格 1-minimal"
+            )
+        else:
+            note = "已缩减到 1-minimal（任何单个元素移除或子集都不再保持同一失败）"
         return DeltaDebugResult(
             status="minimal",
             original=original,

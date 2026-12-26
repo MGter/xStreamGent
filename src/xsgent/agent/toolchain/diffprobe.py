@@ -156,6 +156,23 @@ def _change_between(before: Mapping[str, Any], after: Mapping[str, Any]) -> Stat
     return StateChange(added=added, modified=modified, removed=removed)
 
 
+def _state_value_diff(old_state: Mapping[str, Any], new_state: Mapping[str, Any]) -> str:
+    """比较两版完整状态快照（路径集合与状态值），生成可读的差异说明。"""
+    added = sorted(key for key in new_state if key not in old_state)
+    removed = sorted(key for key in old_state if key not in new_state)
+    modified = sorted(
+        key for key in old_state if key in new_state and old_state[key] != new_state[key]
+    )
+    parts: list[str] = []
+    if added:
+        parts.append("新版新增 " + ", ".join(added))
+    if modified:
+        parts.append("同路径内容/状态不同 " + ", ".join(modified))
+    if removed:
+        parts.append("新版缺少 " + ", ".join(removed))
+    return "；".join(parts) if parts else "路径集合与状态值均一致"
+
+
 class DiffRun(BaseModel):
     """某个版本在一条输入上的一次执行记录。"""
 
@@ -441,17 +458,22 @@ class DifferentialTester:
                 )
             old_change = old_run.state_change.model_dump(mode="json")
             new_change = new_run.state_change.model_dump(mode="json")
-            if old_change != new_change:
+            # 副作用必须同时比较路径集合与路径对应状态值：同一路径写入不同内容也是差异
+            old_state = old_run.state_after
+            new_state = new_run.state_after
+            if old_change != new_change or old_state != new_state:
+                content_diff = _state_value_diff(old_state, new_state)
                 differences.append(
                     Difference(
                         kind="side_effect",
                         run_index=index,
-                        old_value=old_change,
-                        new_value=new_change,
+                        old_value=old_state,
+                        new_value=new_state,
                         summary=(
                             f"第 {index} 次执行副作用不同："
                             f"旧版（{old_run.state_change.summary()}），"
-                            f"新版（{new_run.state_change.summary()}）"
+                            f"新版（{new_run.state_change.summary()}）；"
+                            f"状态快照差异：{content_diff}"
                         ),
                     )
                 )
@@ -462,7 +484,7 @@ class DifferentialTester:
                         run_index=index,
                         old_value=old_run.error or ("timeout" if old_run.timed_out else ""),
                         new_value=new_run.error or ("timeout" if new_run.timed_out else ""),
-                        summary="执行失败/超时状态不同",
+                        summary="执行失败/超时状态不同（属于执行状态差异，不是退出码差异）",
                     )
                 )
         if (
