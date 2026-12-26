@@ -75,6 +75,12 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "git_bisect_locate",
         "delta_debug",
         "differential_test",
+        "mutation_test",
+        "property_test",
+        "speculate_hypotheses",
+        "record_replay",
+        "git_rerere_reuse",
+        "metrics_report",
     }
 
     # read_file 的参数 Schema 里有 path 字段
