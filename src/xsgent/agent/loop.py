@@ -125,6 +125,7 @@ from xsgent.agent.scheduler import (  # 定时任务控制面工具
 )
 from xsgent.agent.session import (  # 会话：历史、用量、持久化
     Session,
+    SessionError,
     TurnClaim,
     TurnOutcome,
     create_child_session,
@@ -859,6 +860,7 @@ class Agent:
         branch_prune_policy: PrunePolicy = DEFAULT_BRANCH_PRUNE_POLICY,  # type: ignore[assignment]
         branch_engine: BranchEngine | None = None,  # 树内共享的统一分支引擎
         branch_id: str = "trunk",  # 当前执行者在分支树中的 ID
+        context_soft_limit: int | None = None,  # 仅用于提前压缩，不改变硬窗口
         branch_role_kind: RoleKind = "trunk",  # 工具可见性角色
         max_subagent_depth: int | None = None,  # 兼容旧参数名 -> max_branch_depth
         max_active_subagents: int | None = None,  # 兼容旧参数名 -> max_active_branches
@@ -979,6 +981,7 @@ class Agent:
         self._branch_engine: BranchEngine | None = branch_engine
         self._owns_branch_engine = branch_engine is None
         self._branch_id = branch_id
+        self._context_soft_limit = context_soft_limit
         self._branch_role_kind: RoleKind = branch_role_kind
         self._last_system_prompt = ""
         self._worktree_store = WorktreeStore(registry.root)
@@ -1169,7 +1172,7 @@ class Agent:
             return self._context_budget_for(model)
         return self._max_context_tokens
 
-    async def aclose(self) -> None:
+    async def aclose(self, *, preserve_branches: bool = False) -> None:
         """关闭本 Agent 拥有的额外模型客户端、统一分支引擎与会话 IPC。"""
         if self._ipc_server is not None:
             server, self._ipc_server = self._ipc_server, None
@@ -1177,7 +1180,7 @@ class Agent:
                 await server.aclose()
         if self._owns_branch_engine and self._branch_engine is not None:
             with contextlib.suppress(Exception):
-                await self._branch_engine.aclose()
+                await self._branch_engine.aclose(pause=preserve_branches)
         if self._owns_model_pool and self._model_pool is not None:
             await self._model_pool.aclose()
 
@@ -1221,6 +1224,7 @@ class Agent:
         on_text: OnText = _ignore_text,
         notice_label: str | None = None,
         branch_role_kind: RoleKind = "branch",
+        context_soft_limit: int | None = None,
         take_interjections: Callable[[], Sequence[str | InboxEnvelope]] | None = None,
         hard_steer_event: asyncio.Event | None = None,
         on_envelope_injected: Callable[[InboxEnvelope, int], None] | None = None,
@@ -1258,6 +1262,7 @@ class Agent:
             branch_prune_policy=self._branch_prune_policy,
             branch_engine=self._branch_engine,
             branch_id=label,
+            context_soft_limit=context_soft_limit,
             branch_role_kind=branch_role_kind,
             agent_label=label,
             model=model,
@@ -1310,6 +1315,7 @@ class Agent:
             on_event=session.record_telemetry,
             on_notice=self._on_notice,
         )
+        restored = engine.restore_state()
         # Trunk 与 BranchEngine 共享同一个硬转向事件，保证 urgency="hard" 零延迟唤醒
         if self._branch_id == "trunk":
             if self._hard_steer_event is None:
@@ -1362,6 +1368,8 @@ class Agent:
         self._branch_engine = engine
         session.branch_engine = engine
         session.swarm = engine
+        if restored:
+            engine.resume_after_restore()
         return engine
 
     async def _run_branch_turn(
@@ -1386,42 +1394,57 @@ class Agent:
         else:
             child_role_kind = "branch"
 
-        child: Session
+        child: Session | None
+        restored_child = False
         if isinstance(handle.session_obj, Session):
             child = handle.session_obj
         else:
-            child = create_child_session(
-                parent_session, label=snap.branch_id, session_id=snap.child_id
-            )
-            if snap.context_mode == "fork" and initial_messages:
-                for msg in initial_messages:
-                    child.append_message(cast("ChatCompletionMessageParam", msg))
-            if spec is not None and spec.model:
-                child.set_model(spec.model)
-            inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
-                parent_session,
-                expert,
-                model=snap.model,
-                effort=snap.reasoning_effort,
-            )
-            if effort_notice:
-                self._on_notice(f"[{snap.branch_id}] {effort_notice}")
-            if inherited_model is not None and not (spec and spec.model):
-                child.set_model(inherited_model)
-            if (expert is not None and expert.tools in ("inspect", "read_only")) or is_verifier:
-                child.set_permission_state(
-                    PermissionState(
-                        sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval
-                    )
+            child = None
+            if parent_session.store is not None:
+                try:
+                    child = parent_session.store.load(snap.child_id)
+                    restored_child = True
+                except SessionError:
+                    child = None
+            if child is None:
+                child = create_child_session(
+                    parent_session, label=snap.branch_id, session_id=snap.child_id
                 )
-            if child_effort != self._reasoning_effort:
-                child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
-            snap.model = child_model
-            snap.reasoning_effort = child_effort
-            if child.path is not None:
-                snap.child_session_path = str(child.path)
-            handle.session_obj = child
-            parent_session.subagent_sessions[child.id] = child
+                if snap.context_mode == "fork" and initial_messages:
+                    for msg in initial_messages:
+                        child.append_message(cast("ChatCompletionMessageParam", msg))
+                if spec is not None and spec.model:
+                    child.set_model(spec.model)
+            else:
+                child.subagents = parent_session.subagents
+                child.subagent_sessions = parent_session.subagent_sessions
+                child.set_permission_state(parent_session.permission)
+        assert child is not None
+        inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
+            parent_session,
+            expert,
+            model=snap.model,
+            effort=snap.reasoning_effort,
+        )
+        if effort_notice:
+            self._on_notice(f"[{snap.branch_id}] {effort_notice}")
+        if inherited_model is not None and not (spec and spec.model):
+            child.set_model(inherited_model)
+        if (expert is not None and expert.tools in ("inspect", "read_only")) or is_verifier:
+            child.set_permission_state(
+                PermissionState(sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval)
+            )
+        if child_effort != self._reasoning_effort:
+            child.set_reasoning_effort(child_effort if child_effort is not None else "auto")
+        snap.model = child_model
+        snap.reasoning_effort = child_effort
+        if child.path is not None:
+            snap.child_session_path = str(child.path)
+        handle.session_obj = child
+        parent_session.subagent_sessions[child.id] = child
+        handle.persist()
+        if restored_child:
+            handle.add_event("resumed", f"加载子会话 {snap.child_id} 继续执行")
             handle.persist()
 
         child_model = snap.model
@@ -1442,13 +1465,16 @@ class Agent:
             from xsgent.agent.git_state import subpath_in_worktree
 
             try:
-                wt_rec = await asyncio.to_thread(self._worktree_store.resolve, handle.worktree_id)
+                wt_rec = await asyncio.to_thread(self._worktree_store.reopen, handle.worktree_id)
                 snap.worktree_state = wt_rec.state
                 child_registry = child_registry.fork(
                     root=subpath_in_worktree(wt_rec.to_worktree(), self._registry.root)
                 )
-            except WorktreeError:
-                pass
+            except WorktreeError as exc:
+                # 绝不能静默退回主干目录执行：worktree 丢失时应明确失败。
+                snap.worktree_state = "broken"
+                handle.persist()
+                return BranchTurnResult(status="failed", answer="", error=f"worktree 不可用：{exc}")
 
         notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=expert)
         if is_verifier:
@@ -1504,6 +1530,7 @@ class Agent:
             max_turns=child_max_turns,
             on_status=on_child_status,
             branch_role_kind=child_role_kind,
+            context_soft_limit=spec.context_soft_limit if spec is not None else None,
             take_interjections=handle.drain_inbox,
             hard_steer_event=handle.hard_steer_event,
             on_envelope_injected=handle.record_envelope_injected,
@@ -1522,11 +1549,14 @@ class Agent:
         status: Literal["completed", "failed", "timeout", "cancelled"] = "completed"
         answer = ""
         error: str | None = None
+        completed_run = False
+        child.on_branch_usage = lambda total: engine.record_usage(handle, usage_to_dict(total))
         try:
             answer = await asyncio.wait_for(
                 child_agent.run(child, prompt),
                 timeout=effective_timeout,
             )
+            completed_run = True
         except TimeoutError:
             status = "timeout"
             error = f"执行超时（超过 {effective_timeout:g}s）"
@@ -1536,24 +1566,23 @@ class Agent:
             status = "failed"
             error = f"{type(exc).__name__}: {exc}"
         finally:
+            # 取消会跳过正常返回；在任何可中断的清理前对账子会话累计值。
+            child.on_branch_usage = None
+            snap.usage = usage_to_dict(child.usage)
             if handle.worktree_id and not snap.verify and self._registry.remote is None:
                 with contextlib.suppress(Exception):
                     rec = await asyncio.to_thread(
                         self._worktree_store.finish,
                         handle.worktree_id,
                         f"branch {snap.branch_id}: {snap.description}",
+                        auto_discard_empty=(
+                            completed_run and status == "completed" and not snap.keep_alive
+                        ),
                     )
                     snap.worktree_state = rec.state
             with contextlib.suppress(Exception):
                 await child_agent.aclose()
-        usage_dict = {
-            "prompt_tokens": child.usage.prompt_tokens,
-            "completion_tokens": child.usage.completion_tokens,
-            "cached_tokens": child.usage.cached_tokens,
-            "reasoning_tokens": child.usage.reasoning_tokens,
-            "total_tokens": child.usage.total_tokens,
-        }
-        return BranchTurnResult(status=status, answer=answer, error=error, usage=usage_dict)
+        return BranchTurnResult(status=status, answer=answer, error=error, usage=snap.usage)
 
     def _record_hook_records(
         self, session: Session, records: Sequence[dict[str, object]], *, call_id: str | None = None
@@ -2470,6 +2499,7 @@ class Agent:
                         self._max_context_tokens,
                         observed_prompt_tokens=last_prompt_tokens,
                         delta_tokens=delta_tokens,
+                        soft_limit=self._context_soft_limit,
                     )
                 ):
                     self._emit_status(StatusPhase.COMPACTING, "")
@@ -3155,6 +3185,8 @@ class Agent:
         只能插在“工具结果之后、下一次请求之前”：tool_calls 与 tool 结果必须成对相邻。
         """
         self._drain_new_interjections()
+        if self._branch_id == "trunk" and self._branch_engine is not None:
+            self._branch_engine.acknowledge_user_input()
         if self._hard_steer_event is not None:
             # 原子清空硬转向标志：待消费项已全部进入 _buffered_interjections
             self._hard_steer_event.clear()
@@ -4347,7 +4379,26 @@ class Agent:
                     "内容仍在上下文中，直接引用即可。"
                 )
 
+        engine = self._branch_engine
+        swarm_trunk = (
+            self._branch_id == "trunk"
+            and engine is not None
+            and engine.mode_default_context is not None
+        )
+
         def on_bg_exit(job: Any) -> None:
+            timed_out = bool(getattr(job, "timed_out", False))
+            if swarm_trunk and engine is not None:
+                outcome = "超时" if timed_out else f"退出码 {job.returncode}"
+                target_engine = getattr(session, "branch_engine", None) or engine
+                target_engine.enqueue_trunk_envelope(
+                    InboxEnvelope(
+                        id=target_engine.next_envelope_id(),
+                        kind="job_completed",
+                        sender="system",
+                        text=f"{job.id} {outcome}，共 {job.total} 行。用 command_output 查看结果。",
+                    )
+                )
             session.record_telemetry(
                 "bg_job/completed",
                 {
@@ -4356,12 +4407,14 @@ class Agent:
                     "exit_code": job.returncode,
                     "duration_ms": ms_since(job.started),
                     "total_lines": job.total,
+                    "timed_out": timed_out,
                     "killed_by_user": bool(getattr(job, "killed_by_user", False)),
                 },
             )
 
-        from xsgent.agent.tools import _CURRENT_BG_EXIT, _CURRENT_TELEMETRY
+        from xsgent.agent.tools import _CURRENT_BG_EXIT, _CURRENT_TELEMETRY, SWARM_BACKGROUND
 
+        tok_swarm = SWARM_BACKGROUND.set(swarm_trunk)
         tok_meta = _CURRENT_TELEMETRY.set(meta)
         tok_bg = _CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
         try:
@@ -4398,6 +4451,7 @@ class Agent:
         finally:
             _CURRENT_TELEMETRY.reset(tok_meta)
             _CURRENT_BG_EXIT.reset(tok_bg)
+            SWARM_BACKGROUND.reset(tok_swarm)
 
     def _write_todos(self, call: ToolCall, session: Session) -> str:
         """todo_write：校验并整表覆盖会话任务清单，返回渲染后的清单。"""
@@ -4503,7 +4557,11 @@ class Agent:
                     if spec_expert is None:
                         known = "、".join(self._features.experts) or "（未配置专家）"
                         return f"错误：BRANCH_UNKNOWN_ROLE：没有专家 {args.role}；可用：{known}"
-                requested_model = args.model or (spec_expert.model if spec_expert else None)
+                requested_model = (
+                    args.model
+                    or (spec_expert.model if spec_expert else None)
+                    or self._subagent_model
+                )
                 current_model = session.model or self._model
                 if (
                     requested_model
@@ -4577,7 +4635,7 @@ class Agent:
                     self._active_turn.subagents_spawned += 1
                 try:
                     result = await engine.spawn(spec_obj)
-                except BaseException:
+                except BranchControlError:
                     if created_worktree_id is not None:
                         with contextlib.suppress(WorktreeError, OSError):
                             await asyncio.to_thread(
@@ -4594,6 +4652,8 @@ class Agent:
                 payload = {
                     "active": engine.active_count,
                     "max_active": engine.max_active_branches,
+                    "tokens_used": engine.total_tokens_used(),
+                    "token_budget": engine.token_budget,
                     "branches": rows,
                 }
                 return json.dumps(payload, ensure_ascii=False, indent=2)
@@ -4633,6 +4693,7 @@ class Agent:
                     until=args.until,
                     timeout_seconds=float(args.timeout_seconds),
                     caller_branch_id=caller,
+                    interruptible=True,
                 )
                 return json.dumps(res, ensure_ascii=False, indent=2)
 
@@ -4642,6 +4703,7 @@ class Agent:
                     args.branch_id,
                     reason=args.reason,
                     close=args.close,
+                    pause=args.pause,
                     caller_branch_id=caller,
                 )
                 return json.dumps(res, ensure_ascii=False, indent=2)
@@ -4939,6 +5001,7 @@ class Agent:
                     ref,
                     reason=str(args.get("reason") or ""),
                     close=bool(args.get("close", False)),
+                    pause=bool(args.get("pause", False)),
                 )
                 return {"ok": True, "data": data, "error": None, "next_action": None}
             return {

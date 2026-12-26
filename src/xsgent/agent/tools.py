@@ -25,6 +25,7 @@ import contextvars  # 跨 asyncio 任务传递单次工具遥测上下文，不�
 import difflib  # edit_file 返回变更片段
 import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
+import shlex  # 拆分命令段里的引号与参数
 import signal  # SIGKILL 信号（仅 POSIX）
 from collections.abc import Awaitable, Callable, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace  # 定义简单的数据类
@@ -43,6 +44,7 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     classify_failure,
     validated_additional_writable_roots,
 )
+from xsgent.status import classify_verify_level  # 复用已有验证命令分级
 from xsgent.winconsole import hidden_window_kwargs
 
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
@@ -72,6 +74,11 @@ READ_OUTPUT_MAX_TOKENS = 8_000
 MAX_LINE_CHARS = 2000
 # edit_file 结果里附带的 diff 最多多少行
 MAX_EDIT_DIFF_LINES = 80
+
+# Swarm 上下文标记：为 True 时明显的长验证命令自动转后台（主干在 loop.py 中设置与 reset）
+SWARM_BACKGROUND: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "xsgent_swarm_background", default=False
+)
 
 
 class ToolError(Exception):
@@ -753,17 +760,59 @@ def _compact_command_output(text: str, command: str, context: ToolContext) -> st
     return f"{result.text}\n{spill_notice(ref, result.original_lines)}"
 
 
+# uv run 需要跳过带值的选项，避免误把选项值当成实际命令
+_UV_RUN_FLAGS_WITH_VAL = frozenset(
+    {"--package", "-p", "--directory", "--project", "--python", "--with", "--extra", "--group"}
+)
+
+
+def _is_long_verify_command(command: str) -> bool:
+    """单条明显长验证命令（测试/构建/类型检查）判断，复用 status 的验证分级。
+
+    拒绝复合、管道、重定向等 shell 语法，避免改变混合脚本的副作用时序。
+    """
+    if any(ch in command for ch in ";&|<>`\n") or "$(" in command:
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
+    if exe == "uv" and tokens[1:2] == ["run"]:
+        idx = 2
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 2 if tokens[idx] in _UV_RUN_FLAGS_WITH_VAL else 1
+        tokens = tokens[idx:]
+    if not tokens or any(t in ("--version", "-V", "--help", "-h") for t in tokens[1:]):
+        return False
+    tokens[0] = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
+    return classify_verify_level(" ".join(tokens)) in {"L2", "L3", "L4"}
+
+
+def _should_auto_background(args: RunCommandArgs) -> bool:
+    """Swarm 上下文且未显式指定 background 时，明显的长验证命令自动转后台。"""
+    return (
+        SWARM_BACKGROUND.get()
+        and "background" not in args.model_fields_set
+        and _is_long_verify_command(args.command)
+    )
+
+
 async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: float) -> str:
     """run_command 工具的实现：沙箱包装、超时杀进程树、输出分类。"""
     from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
     policy = context.effective_policy
     meta = context.telemetry
+    auto_background = _should_auto_background(args)
+    use_background = args.background or auto_background
     cmd = meta.ensure_cmd(args.command, timeout_seconds=timeout) if meta is not None else None
     if cmd is not None:
         cmd.sandbox_mode = policy.mode.value
         cmd.escalated = args.sandbox_permissions is not None
-        cmd.background = args.background
+        cmd.background = use_background
     confined: ConfinedArgv | None = None
     exec_argv: list[str] | None = None
     if policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
@@ -797,7 +846,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             meta.reason_code = ReasonCode.TOOL_EXCEPTION
         raise ToolError(f"无法启动命令：{exc}") from exc
 
-    if args.background:
+    if use_background:
         from xsgent.agent.background import JOBS
 
         try:
@@ -806,14 +855,16 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 proc,
                 description=(args.description or "").strip(),
                 on_exit=context.on_bg_job_exit,
+                timeout=timeout if auto_background else None,
             )
         except RuntimeError as exc:
             raise ToolError(str(exc)) from exc
         if cmd is not None:
             cmd.job_id = job.id
         shown = f"{job.description}（{args.command}）" if job.description else args.command
+        auto_note = f"，长验证命令自动转后台，保留超时 {timeout:g} 秒" if auto_background else ""
         return (
-            f"已在后台启动 {job.id}（pid {proc.pid}）：{shown}\n"
+            f"已在后台启动 {job.id}（pid {proc.pid}{auto_note}）：{shown}\n"
             f'用 command_output(job_id="{job.id}", wait_seconds=10) 查看输出，'
             f'command_kill(job_id="{job.id}") 结束。'
         )

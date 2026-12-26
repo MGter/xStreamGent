@@ -294,10 +294,10 @@ def reconstruct_branch_tree(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
                     node["worktree_id"] = ev.get("worktree_id")
             if bid not in parent["children"]:
                 parent["children"].append(bid)
-        elif etype == "branch/started":
+        elif etype in ("branch/started", "branch/resumed"):
             bid = str(ev.get("branch_id") or "")
             if bid:
-                ensure_node(bid)["state"] = "running"
+                ensure_node(bid)["state"] = str(ev.get("state") or "running")
         elif etype == "branch/blocked":
             bid = str(ev.get("branch_id") or "")
             if bid:

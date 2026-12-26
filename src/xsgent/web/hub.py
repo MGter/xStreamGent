@@ -1195,6 +1195,8 @@ class Hub:
             return "queued"
         if view.asked:
             view.interjections.append(text)
+            if view.session.branch_engine is not None:
+                view.session.branch_engine.notify_user_input()
             view.renderer.aside(f"直接插入（下一次模型请求前送达）：{text}")
             self._changed(view)
             return "injected"

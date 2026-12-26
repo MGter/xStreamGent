@@ -16,11 +16,12 @@ import asyncio
 import contextlib
 import copy
 import json
+import os
 import secrets
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -187,9 +188,7 @@ def sanitize_fork_messages(
     result: list[dict[str, Any]] = [dict(cast(dict[str, Any], m)) for m in paired_raw]
 
     budget = max(1, int(max_context_tokens * max_ratio))
-    msg_tokens = [
-        estimate_message_tokens(cast("ChatCompletionMessageParam", m)) for m in result
-    ]
+    msg_tokens = [estimate_message_tokens(cast("ChatCompletionMessageParam", m)) for m in result]
     total = sum(msg_tokens)
 
     if total > budget:
@@ -205,9 +204,7 @@ def sanitize_fork_messages(
                 or len(content) <= _TOOL_HEAD_CHARS + _TOOL_TAIL_CHARS + 40
             ):
                 continue
-            shortened = _head_tail_truncate(
-                content, head=_TOOL_HEAD_CHARS, tail=_TOOL_TAIL_CHARS
-            )
+            shortened = _head_tail_truncate(content, head=_TOOL_HEAD_CHARS, tail=_TOOL_TAIL_CHARS)
             new_msg = {**msg, "content": shortened}
             new_tok = estimate_message_tokens(cast("ChatCompletionMessageParam", new_msg))
             total += new_tok - msg_tokens[idx]
@@ -490,6 +487,8 @@ class BranchHandle:
         self.snapshot.pending_inbox = len(self.inbox)
         if self.snapshot_path is not None:
             self.snapshot.save_atomic(self.snapshot_path)
+        if self._engine is not None:
+            self._engine.save_state()
 
     def compact_row(self) -> dict[str, Any]:
         elapsed = (
@@ -560,6 +559,8 @@ class BranchEngine:
         self.prune_policy: PrunePolicy = prune_policy
         self.budget_exceeded = False
         self._external_tokens = 0
+        self._closing = False
+        self._closed = False
 
         self._worktree_store = worktree_store
         self._runner = runner
@@ -579,6 +580,7 @@ class BranchEngine:
 
         # Trunk 步间热注入信箱与硬转向事件
         self.trunk_inbox: deque[InboxEnvelope] = deque()
+        self._user_input_pending = False
         self.trunk_hard_steer_event: asyncio.Event = asyncio.Event()
 
     # ---- 只读属性与公共辅助 -------------------------------------------------------
@@ -590,9 +592,7 @@ class BranchEngine:
     @property
     def active_count(self) -> int:
         return sum(
-            1
-            for h in self._handles.values()
-            if h._slot_held or h.snapshot.state in ACTIVE_STATES
+            1 for h in self._handles.values() if h._slot_held or h.snapshot.state in ACTIVE_STATES
         )
 
     def set_runner(self, runner: BranchRunner) -> None:
@@ -632,6 +632,133 @@ class BranchEngine:
         if tokens > 0:
             self._external_tokens += tokens
 
+    def _state_path(self) -> Path | None:
+        return self.snapshot_dir / "state.json" if self.snapshot_dir is not None else None
+
+    def save_state(self) -> None:
+        """原子保存可跨回合恢复的分支状态；渲染与旧 Agent 绑定不落盘。"""
+        path = self._state_path()
+        if path is None or self._closed:
+            return
+        from xsgent.agent.branch.continuation import Continuation, SavedBranch
+
+        try:
+            state = Continuation(
+                session_id=self.parent_session_id,
+                branches=[SavedBranch.capture(h) for h in self._handles.values()],
+                signals=self.ledger.signals_since(0),
+                messages=list(self.trunk_inbox),
+                goal=self.trunk_goal,
+                external_tokens=self._external_tokens,
+                budget=self.token_budget,
+                workers=self.max_active_branches,
+                mode_default_context=self.mode_default_context,
+                interrupted=self._closing,
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            from xsgent.agent.worktrees import atomic_write_json
+
+            atomic_write_json(path, state.model_dump(mode="json"))
+        except (OSError, ValueError, TypeError):
+            return
+
+    def restore_state(self) -> bool:
+        """从本会话快照恢复分支身份、上下文和验收关系；执行器由新 Agent 重新绑定。"""
+        path = self._state_path()
+        if path is None or not path.is_file():
+            return False
+        from xsgent.agent.branch.continuation import Continuation
+
+        try:
+            state = Continuation.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if state.session_id != self.parent_session_id:
+            return False
+        self.trunk_goal = state.goal
+        self._external_tokens = state.external_tokens
+        self.token_budget = state.budget
+        self.max_active_branches = state.workers
+        self.mode_default_context = state.mode_default_context
+        for signal in state.signals:
+            self.ledger.record_signal(signal)
+        self.trunk_inbox = deque(state.messages)
+        active = {"starting", "running", "awaiting_approval"}
+        for saved in state.branches:
+            snap = saved.snapshot
+            if snap.state in active:
+                snap.state = "paused"
+                snap.phase = "paused"
+                snap.detail = "回合中断，等待恢复"
+                snap.auto_resume = True
+            handle = BranchHandle(
+                snapshot=snap,
+                snapshot_path=path.parent / f"{snap.child_id}.json",
+                initial_prompt=saved.spec.prompt,
+                acceptance=saved.spec.acceptance,
+                spawn_spec=saved.spec,
+                inbox=deque(saved.inbox),  # type: ignore[arg-type]
+                pending_resume_prompt=saved.pending_resume_prompt,
+                reviewer_of=saved.reviewer_of,
+                verifier_branch_id=saved.verifier_branch_id,
+                review_submitted=saved.review_submitted,
+                last_review_approved=saved.last_review_approved,
+                last_review_feedback=saved.last_review_feedback,
+                review_retry_count=saved.review_retry_count,
+                _engine=self,
+            )
+            self._handles[snap.child_id] = handle
+            self._by_branch_id[snap.branch_id] = handle
+            self._order.append(snap.branch_id)
+            if snap.branch_id.startswith("branch-") and snap.branch_id[7:].isdigit():
+                self._auto_seq = max(self._auto_seq, int(snap.branch_id[7:]))
+        return True
+
+    def resume_after_restore(self) -> None:
+        """自动续跑上次回合中断的活跃分支；用户显式暂停的分支保留 paused。"""
+        changed = False
+        for handle in self._handles.values():
+            snap = handle.snapshot
+            if snap.state != "paused" or not snap.auto_resume:
+                continue
+            snap.state = "queued"
+            snap.phase = "queued"
+            snap.auto_resume = False
+            snap.detail = "等待恢复执行"
+            if snap.turns == 0:
+                # 尚未真正执行过：按原首轮任务启动，不能把恢复提示当成任务提示。
+                handle.pending_resume_prompt = None
+            elif handle.pending_resume_prompt is None:
+                handle.pending_resume_prompt = (
+                    f"继续分支 @{snap.branch_id} 之前未完成的任务；复用同一子会话、"
+                    "worktree 与已确认结论，从断点继续，不要重复已完成的工作。"
+                )
+            handle.add_event("resumed", "回合恢复，排队等待执行槽位")
+            handle.persist()
+            self.graph.append("branch/resumed", branch_id=snap.branch_id, state="queued")
+            changed = True
+        if self._handles:
+            self._schedule_queued_branches()
+        if changed:
+            self._notify()
+
+    def record_usage(self, handle: BranchHandle, usage: dict[str, int]) -> None:
+        """以子会话累计值更新快照与审计，含压缩用量，结算时不会再次累加。"""
+        snap = handle.snapshot
+        snap.usage = normalize_usage(usage)
+        handle.persist()
+        self._emit_telemetry(
+            "branch/usage",
+            {
+                "branch_id": snap.branch_id,
+                "child_id": snap.child_id,
+                "model": snap.model,
+                "turns": snap.turns,
+                "usage": dict(snap.usage),
+            },
+        )
+        self._check_budget()
+
     def total_tokens_used(self) -> int:
         """汇总所有分支与已记账路由分叉的累计 token 消耗。"""
         return (
@@ -669,11 +796,12 @@ class BranchEngine:
     def _check_budget(self) -> bool:
         if self.token_budget is None:
             return False
-        if self.budget_exceeded:
-            return True
         used = self.total_tokens_used()
         if used < self.token_budget:
+            self.budget_exceeded = False
             return False
+        if self.budget_exceeded:
+            return True
         self.budget_exceeded = True
         payload = {"budget": self.token_budget, "used": used}
         self.graph.append("branch/budget_exceeded", **payload)
@@ -694,11 +822,20 @@ class BranchEngine:
 
     # ---- Trunk 信箱 ---------------------------------------------------------------
 
+    def notify_user_input(self) -> None:
+        """用户插话仍由界面队列持有；这里只唤醒显式的主干等待。"""
+        self._user_input_pending = True
+        self._notify()
+
+    def acknowledge_user_input(self) -> None:
+        self._user_input_pending = False
+
     def enqueue_trunk_envelope(self, env: InboxEnvelope) -> None:
         """向 Trunk 步间信箱投递信封；hard 级别同时拉起硬转向事件。"""
         self.trunk_inbox.append(env)
         if env.urgency == "hard":
             self.trunk_hard_steer_event.set()
+        self.save_state()
         self._notify()
 
     def drain_trunk_inbox(self) -> list[InboxEnvelope]:
@@ -867,7 +1004,9 @@ class BranchEngine:
                 raw_parent = self._trunk_messages_provider()
             prefix = sanitize_fork_messages(
                 raw_parent,
-                max_context_tokens=self.max_context_tokens,
+                max_context_tokens=min(self.max_context_tokens, spec.context_soft_limit)
+                if spec is not None
+                else self.max_context_tokens,
                 instruction=None,
             )
             tail_prompt = assemble_clean_prompt(
@@ -895,7 +1034,6 @@ class BranchEngine:
             return [], first_user
 
         # summary（默认）
-        _ = spec
         first_user = assemble_summary_prompt(
             trunk_goal=self.trunk_goal,
             dependency_handoffs=handoffs,
@@ -929,6 +1067,12 @@ class BranchEngine:
             hypothesis=args.hypothesis,
             context=args.context,
             wait=args.wait,
+            queue_if_full=(
+                args.queue_if_full
+                if "queue_if_full" in args.model_fields_set
+                else self.mode_default_context is not None and not args.wait
+            ),
+            context_soft_limit=args.context_soft_limit,
             keep_alive=args.keep_alive,
             depends_on=tuple(args.depends_on or ()),
             write_scopes=tuple(args.write_scopes or ()),
@@ -1059,6 +1203,29 @@ class BranchEngine:
         )
         return handle
 
+    def _write_conflict(self, spec: BranchSpec) -> str | None:
+        """按路径组件比较在途写入范围，包括独立 worktree，避免同名文件前缀误判。"""
+
+        def parts(path: str) -> tuple[str, ...]:
+            return Path(os.path.normcase(os.path.normpath(path.strip().replace("\\", "/")))).parts
+
+        if not spec.write_scopes and not spec.worktree_id:
+            return None
+        wanted = [parts(scope) for scope in spec.write_scopes]
+        for other in self._handles.values():
+            snap = other.snapshot
+            if snap.state not in ACTIVE_STATES and snap.state != "awaiting_review":
+                continue
+            if spec.worktree_id and spec.worktree_id == snap.worktree_id:
+                return f"与 @{snap.branch_id} 共用 {spec.worktree_id}"
+            for scope in snap.write_scopes:
+                current = parts(scope)
+                for path in wanted:
+                    length = min(len(current), len(path))
+                    if path[:length] == current[:length]:
+                        return f"与 @{snap.branch_id} 的 write_scopes 重叠（{scope}）"
+        return None
+
     def spawn_handle(self, spec: BranchSpec) -> BranchHandle:
         """同步注册并启动（或排队）一个分支句柄。"""
         self._require_budget()
@@ -1083,30 +1250,17 @@ class BranchEngine:
             default_context=self.branch_default_context,
             mode_default=self.mode_default_context,
         )
-        normalized_spec = BranchSpec(
-            description=spec.description,
-            prompt=spec.prompt,
-            name=branch_id,
-            role=spec.role,
-            hypothesis=spec.hypothesis,
-            context=context_mode,
-            wait=spec.wait,
-            keep_alive=spec.keep_alive,
-            depends_on=spec.depends_on,
-            write_scopes=spec.write_scopes,
-            acceptance=spec.acceptance,
-            isolation=spec.isolation,
-            worktree_id=spec.worktree_id,
-            verify=spec.verify,
-            model=spec.model,
-            reasoning_effort=spec.reasoning_effort,
-            timeout_seconds=spec.timeout_seconds,
-            mcp_servers=spec.mcp_servers,
-            parent_branch_id=spec.parent_branch_id,
-            depth=effective_depth,
-        )
-
+        normalized_spec = replace(spec, name=branch_id, context=context_mode, depth=effective_depth)
+        conflict = self._write_conflict(spec)
+        queue_reason = ""
         if pending_deps:
+            queue_reason = f"等待前置依赖：{', '.join(pending_deps)}"
+        elif conflict:
+            queue_reason = f"{conflict}，等待前一分支释放写入范围"
+            self._on_notice(f"分支 @{branch_id} {queue_reason}")
+        elif spec.queue_if_full and self.active_count >= self.max_active_branches:
+            queue_reason = "等待空闲执行槽位"
+        if queue_reason:
             handle = self._register_handle(
                 branch_id=branch_id,
                 spec=normalized_spec,
@@ -1114,7 +1268,8 @@ class BranchEngine:
                 initial_state="queued",
                 slot_held=False,
             )
-            handle.add_event("queued", f"等待前置依赖：{', '.join(pending_deps)}")
+            handle.snapshot.detail = queue_reason
+            handle.add_event("queued", queue_reason)
             handle.persist()
             self._notify()
             return handle
@@ -1154,6 +1309,7 @@ class BranchEngine:
                 "branch_id": handle.snapshot.branch_id,
                 "child_id": handle.snapshot.child_id,
                 "state": handle.snapshot.state,
+                "detail": handle.snapshot.detail,
                 "context_mode": handle.snapshot.context_mode,
                 "worktree_id": handle.snapshot.worktree_id,
                 "depends_on": list(handle.snapshot.depends_on),
@@ -1172,7 +1328,7 @@ class BranchEngine:
             else ""
         )
         idle_note = (
-            f'\n\n[branch] 分支 {snap.branch_id} 已进入 idle 驻留，'
+            f"\n\n[branch] 分支 {snap.branch_id} 已进入 idle 驻留，"
             f'可用 branch_send(branch_id="{snap.branch_id}", text=...) 继续追问。'
             if snap.state == "idle"
             else ""
@@ -1230,6 +1386,8 @@ class BranchEngine:
 
     def _schedule_queued_branches(self) -> None:
         """扫描 queued 分支（含待运行 verifier 与依赖就绪分支）：级联阻塞或按 FIFO 占槽拉起。"""
+        if self._closing:
+            return
         changed = True
         while changed:
             changed = False
@@ -1262,6 +1420,8 @@ class BranchEngine:
                     continue
                 if self.active_count >= self.max_active_branches:
                     continue
+                if handle.spawn_spec is not None and self._write_conflict(handle.spawn_spec):
+                    continue
                 if self._check_budget():
                     self._transition_blocked(
                         handle,
@@ -1272,6 +1432,7 @@ class BranchEngine:
                 handle._slot_held = True
                 handle.snapshot.state = "starting"
                 handle.snapshot.phase = "starting"
+                handle.snapshot.detail = ""
                 handle.last_active_mono = time.monotonic()
                 if handle.pending_resume_prompt is not None:
                     resume_prompt = handle.pending_resume_prompt
@@ -1340,12 +1501,17 @@ class BranchEngine:
             try:
                 result = await runner(handle, prompt, initial_messages)
             except asyncio.CancelledError:
-                was_stopped = handle.snapshot.state in ("pruned", "closed")
+                was_stopped = handle.snapshot.state in ("pruned", "closed", "paused")
                 if not was_stopped:
                     handle.snapshot.state = "cancelled"
                     handle.snapshot.phase = "cancelled"
                     handle.snapshot.last_error = handle.snapshot.last_error or "执行被取消"
-                handle.add_event(handle.snapshot.state, handle.snapshot.last_error or "已取消")
+                handle.add_event(
+                    handle.snapshot.state,
+                    handle.snapshot.detail
+                    if was_stopped
+                    else (handle.snapshot.last_error or "已取消"),
+                )
                 self._release_slot(handle)
                 handle.persist()
                 if not was_stopped:
@@ -1950,7 +2116,7 @@ class BranchEngine:
             )
 
         woken = False
-        if h.snapshot.state == "idle" and env.wake:
+        if h.snapshot.state in ("idle", "paused") and env.wake:
             self._require_budget()
             if self.active_count >= self.max_active_branches:
                 raise BranchControlError(
@@ -1966,6 +2132,7 @@ class BranchEngine:
                 self.record_envelope_injected(h.snapshot.branch_id, item, h.snapshot.step)
                 queued_msgs.append(item.format_for_prompt())
             turn_prompt = "\n\n".join(queued_msgs)
+            h.snapshot.auto_resume = False
             h.add_event("send_wake", f"唤醒并投递（{env.kind}）：{env.text[:160]}")
             h._slot_held = True
             self._launch_turn(
@@ -2028,8 +2195,9 @@ class BranchEngine:
         until: WaitUntil = "done",
         timeout_seconds: float = 300.0,
         caller_branch_id: str = "trunk",
+        interruptible: bool = False,
     ) -> dict[str, Any]:
-        """`branch_wait` 实现：支持省略 branch_ids 与 any/done/signal/review 四种等待条件。"""
+        """显式主干等待可提前唤醒；内部 spawn 等待仍须达到原条件。"""
         if branch_ids:
             targets = [self.resolve(r, caller_branch_id=caller_branch_id) for r in branch_ids]
         else:
@@ -2037,9 +2205,7 @@ class BranchEngine:
                 h
                 for h in self._handles.values()
                 if h.snapshot.state not in TERMINAL_STATES
-                and (
-                    caller_branch_id == "trunk" or self._is_descendant_of(h, caller_branch_id)
-                )
+                and (caller_branch_id == "trunk" or self._is_descendant_of(h, caller_branch_id))
             ]
 
         start_sig_seq = self.ledger.latest_signal_seq
@@ -2048,7 +2214,19 @@ class BranchEngine:
         def _is_steady(h: BranchHandle) -> bool:
             return h.snapshot.state in STEADY_STATES
 
+        def _interrupt_reason() -> str | None:
+            if interruptible and caller_branch_id == "trunk":
+                if self._user_input_pending:
+                    return "user"
+                if self.trunk_hard_steer_event.is_set():
+                    return "urgent"
+                if any(env.kind == "job_completed" for env in self.trunk_inbox):
+                    return "job_completed"
+            return None
+
         def _satisfied() -> bool:
+            if _interrupt_reason():
+                return True
             if until == "signal":
                 if self.ledger.latest_signal_seq > start_sig_seq:
                     return True
@@ -2077,11 +2255,13 @@ class BranchEngine:
         reached = [h.compact_row() for h in targets if _is_steady(h)]
         pending = [h.compact_row() for h in targets if not _is_steady(h)]
         new_signals = [s.to_dict() for s in self.ledger.signals_since(start_sig_seq)]
+        reason = None if timed_out else _interrupt_reason()
         return {
             "reached": reached,
             "pending": pending,
             "new_signals": new_signals,
             "timed_out": timed_out,
+            **({"interrupted_by": reason} if reason else {}),
         }
 
     async def stop(
@@ -2090,11 +2270,68 @@ class BranchEngine:
         *,
         reason: str = "",
         close: bool = False,
+        pause: bool = False,
         target_state: BranchState | None = None,
         caller_branch_id: str = "trunk",
     ) -> dict[str, Any]:
-        """`branch_stop` 实现：停止/关闭分支，绝不自动删除有改动的 worktree。"""
+        """`branch_stop` 实现：暂停/停止/关闭分支，绝不自动删除 worktree。"""
         h = self.resolve(ref, caller_branch_id=caller_branch_id)
+        if pause:
+            if h.snapshot.state in TERMINAL_STATES:
+                raise BranchControlError(
+                    BRANCH_NOT_RESUMABLE,
+                    f"分支 {h.snapshot.branch_id} 已处于终态 {h.snapshot.state}，不能暂停",
+                    next_action="新建分支继续任务",
+                )
+            h.snapshot.state = "paused"
+            h.snapshot.phase = "paused"
+            h.snapshot.auto_resume = False
+            h.snapshot.detail = reason.strip() or "已暂停，等待 branch_send 继续"
+            h.pending_resume_prompt = None
+            if h.snapshot.last_error is None and reason.strip():
+                h.snapshot.last_error = reason.strip()
+            verifier_id = h.verifier_branch_id
+            if verifier_id:
+                v_handle = self._by_branch_id.get(verifier_id)
+                if v_handle is not None and v_handle.snapshot.state not in TERMINAL_STATES:
+                    v_handle.snapshot.state = "paused"
+                    v_handle.snapshot.phase = "paused"
+                    v_handle.snapshot.auto_resume = False
+                    v_handle.snapshot.detail = f"目标分支 @{h.snapshot.branch_id} 已暂停"
+                    v_task = v_handle.current_task
+                    if v_task is not None and not v_task.done():
+                        v_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await v_task
+                    self._release_slot(v_handle)
+                    v_handle.persist()
+            task = h.current_task
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            self._release_slot(h)
+            h.add_event("paused", h.snapshot.detail)
+            h.persist()
+            self.graph.append(
+                "branch/stopped",
+                branch_id=h.snapshot.branch_id,
+                status="paused",
+                reason=reason.strip(),
+            )
+            self._emit_telemetry(
+                "branch/stopped",
+                {"branch_id": h.snapshot.branch_id, "status": "paused", "reason": reason.strip()},
+            )
+            self._schedule_queued_branches()
+            await self._notify_async()
+            return {
+                "branch_id": h.snapshot.branch_id,
+                "child_id": h.snapshot.child_id,
+                "state": h.snapshot.state,
+                "worktree_id": h.snapshot.worktree_id,
+                "worktree_state": h.snapshot.worktree_state,
+            }
         if reason.strip():
             h.snapshot.last_error = reason.strip()
         desired_state: BranchState | None = "closed" if close else target_state
@@ -2216,8 +2453,7 @@ class BranchEngine:
                     kind="branch_escalation",
                     sender="router",
                     text=(
-                        f"分支 @{h.snapshot.branch_id} 因高置信度证伪已自动止损"
-                        f"（pruned）：{reason}"
+                        f"分支 @{h.snapshot.branch_id} 因高置信度证伪已自动止损（pruned）：{reason}"
                     ),
                     urgency="soft",
                     signal_id=signal_id,
@@ -2404,8 +2640,19 @@ class BranchEngine:
 
     # ---- 关闭清理 -----------------------------------------------------------------
 
-    async def aclose(self) -> None:
-        """取消全部活跃分支与后台任务（含挂载的 SignalRouter），释放槽位并保留有改动 worktree。"""
+    async def aclose(self, *, pause: bool = False) -> None:
+        """取消活跃任务并保留现场；pause=True 时转为可跨回合恢复的暂停态。"""
+        self._closing = True
+        if pause:
+            for h in self._handles.values():
+                if h.snapshot.state in ACTIVE_STATES:
+                    h.snapshot.state = "paused"
+                    h.snapshot.phase = "paused"
+                    h.snapshot.auto_resume = True
+                    h.snapshot.detail = "回合结束，等待下一回合恢复"
+                elif h.snapshot.state == "queued":
+                    h.snapshot.auto_resume = False
+        self.save_state()
         if self._router is not None:
             with contextlib.suppress(Exception):
                 await self._router.aclose()
@@ -2427,9 +2674,18 @@ class BranchEngine:
                 await t
         for h in self._handles.values():
             self._release_slot(h)
+            if pause and h.snapshot.state in ACTIVE_STATES:
+                h.snapshot.state = "paused"
+                h.snapshot.phase = "paused"
+                h.snapshot.auto_resume = True
+                h.snapshot.detail = "回合结束，等待下一回合恢复"
+                h.persist()
             if h.on_close is not None:
                 with contextlib.suppress(Exception):
                     await h.on_close()
+        if pause:
+            self.save_state()
+        self._closed = True
 
 
 # ---- 离线快照读取辅助（供 Phase 3 CLI / IPC 直接复用） -----------------------------

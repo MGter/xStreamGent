@@ -371,9 +371,7 @@ def test_tool_exposure_and_system_prompt_guidance(tmp_path: Path) -> None:
     assert "built-in schedule tool" in full_prompt
     assert 'session_id="current"' in full_prompt
 
-    with_sched = build_system_prompt(
-        PermissionState(), available_tools={"read_file", "schedule"}
-    )
+    with_sched = build_system_prompt(PermissionState(), available_tools={"read_file", "schedule"})
     assert "built-in schedule tool" in with_sched
 
     without_sched = build_system_prompt(PermissionState(), available_tools={"read_file"})
@@ -419,8 +417,10 @@ async def test_hub_schedules_crud_and_execution(
     assert rows[0]["enabled"] is True and rows[0]["nextRunAt"] is not None
 
     # 模拟执行回合，验证 _run_schedule 会新建会话并更新状态
-    async def fake_run_input(view: Any, text: str, *, attachments: Any = ()) -> None:
-        del attachments
+    async def fake_run_input(
+        view: Any, text: str, *, attachments: Any = (), request_id: str = ""
+    ) -> None:
+        del attachments, request_id
         assert text == "汇报状态"
         view.state = "done"
         view.task = None

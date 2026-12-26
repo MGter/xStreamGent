@@ -47,9 +47,8 @@ BRANCH_CONTROL_TOOLS: frozenset[str] = frozenset(
         BRANCH_STOP_TOOL,
     }
 )
-BRANCH_TOOL_NAMES: frozenset[str] = (
-    BRANCH_CONTROL_TOOLS
-    | frozenset({BRANCH_SPAWN_TOOL, SIGNAL_EMIT_TOOL, FACTS_READ_TOOL, BRANCH_REVIEW_TOOL})
+BRANCH_TOOL_NAMES: frozenset[str] = BRANCH_CONTROL_TOOLS | frozenset(
+    {BRANCH_SPAWN_TOOL, SIGNAL_EMIT_TOOL, FACTS_READ_TOOL, BRANCH_REVIEW_TOOL}
 )
 
 RoleKind = Literal["trunk", "branch", "explorer", "verifier", "router"]
@@ -92,7 +91,7 @@ class BranchSpawnArgs(BaseModel):
     )
     role: str | None = Field(
         default=None,
-        description="可选：专家名（如 sys-triage、cpp-expert、av-expert、explorer、verifier）。",
+        description="可选：已注册的专家名。普通开发省略此项，不要填 general。",
     )
     hypothesis: str = Field(
         default="",
@@ -118,6 +117,15 @@ class BranchSpawnArgs(BaseModel):
             "true=同步等待最终结果（适合简单单次委派）；false=立即返回句柄供并发推进与热协作。"
         ),
     )
+    queue_if_full: bool = Field(
+        default=False,
+        description="满槽时自动排队并立即返回句柄。/swarm 下异步派工默认开启。",
+    )
+    context_soft_limit: int = Field(
+        default=160_000,
+        ge=1,
+        description="子分支提前压缩的软阈值（token），不扩大模型窗口。",
+    )
     keep_alive: bool = Field(
         default=False,
         description=(
@@ -134,7 +142,7 @@ class BranchSpawnArgs(BaseModel):
     )
     write_scopes: list[str] | None = Field(
         default=None,
-        description="可选：预期修改的文件/目录范围提示。",
+        description="预期修改的相对文件或目录。与在途分支重叠时串行执行，包括独立 worktree。",
     )
     acceptance: str = Field(
         default="",
@@ -153,13 +161,12 @@ class BranchSpawnArgs(BaseModel):
     verify: bool = Field(
         default=False,
         description=(
-            "可选：true 时分支完成后自动拉起 verifier 分支复核，"
-            "不通过则自动带意见退回原分支续修。"
+            "可选：true 时分支完成后自动拉起 verifier 分支复核，不通过则自动带意见退回原分支续修。"
         ),
     )
     model: str | None = Field(
         default=None,
-        description="可选：覆盖模型名；省略时按专家→全局默认→父会话继承。",
+        description="可选：覆盖模型名；省略时按专家→会话分支默认→全局分支默认→父会话继承。",
     )
     reasoning_effort: str | None = Field(
         default=None,
@@ -278,7 +285,7 @@ class BranchSendArgs(BaseModel):
     )
     wake: bool = Field(
         default=True,
-        description="目标处于 idle 时：true=占槽唤醒执行新轮；false=仅入队留底不烧 token。",
+        description="目标处于 idle 或 paused 时，true 唤醒执行新轮，false 只写入信箱。",
     )
 
     @field_validator("text")
@@ -291,7 +298,7 @@ class BranchSendArgs(BaseModel):
 
 
 class BranchWaitArgs(BaseModel):
-    """`branch_wait`：零轮询等待分支稳态、新信号或验收结果。"""
+    """等待分支稳态、信号或验收；主干遇用户插话或紧急转向提前返回 interrupted_by。"""
 
     branch_ids: list[str] | None = Field(
         default=None,
@@ -309,10 +316,19 @@ class BranchStopArgs(BaseModel):
 
     branch_id: str = Field(description="目标分支 branch_id 或完整 child_id。")
     reason: str = Field(default="", description="可选：停止原因说明。")
+    pause: bool = Field(
+        default=False, description="暂停并保留现场，后续通过 branch_send(wake=true) 继续。"
+    )
     close: bool = Field(
         default=False,
         description="true=彻底关闭为 closed；false=停止当前执行置为 cancelled。",
     )
+
+    @model_validator(mode="after")
+    def _validate_pause(self) -> BranchStopArgs:
+        if self.pause and self.close:
+            raise ValueError("pause 与 close 不能同时启用")
+        return self
 
 
 class SignalEmitArgs(BaseModel):
@@ -521,7 +537,8 @@ def _branch_mgmt_schemas(*, include_stop: bool = True) -> list[ChatCompletionToo
         ),
         (
             BRANCH_WAIT_TOOL,
-            "零轮询等待分支到达稳态（done/any）、出现新信号（signal）或新验收结论（review）。",
+            "零轮询等待分支稳态（done/any）、信号（signal）或验收（review）。"
+            "主干收到用户插话、紧急转向或后台命令结果时提前返回 interrupted_by。",
             BranchWaitArgs,
         ),
     ]
@@ -529,7 +546,7 @@ def _branch_mgmt_schemas(*, include_stop: bool = True) -> list[ChatCompletionToo
         defs.append(
             (
                 BRANCH_STOP_TOOL,
-                "停止或关闭指定分支（有改动的 worktree 绝不自动删除）。",
+                "暂停、停止或关闭指定分支。暂停后可用 branch_send 继续。保留有改动的 worktree。",
                 BranchStopArgs,
             )
         )
@@ -611,9 +628,7 @@ def format_branch_note(branch_id: str, *, hypothesis: str = "") -> str:
     return BRANCH_NOTE.format(branch_id=branch_id, hypothesis_line=hypothesis_line)
 
 
-def format_verifier_note(
-    branch_id: str, target_branch_id: str, *, acceptance: str = ""
-) -> str:
+def format_verifier_note(branch_id: str, target_branch_id: str, *, acceptance: str = "") -> str:
     """格式化 verifier 验收分支的系统提示词说明。"""
     acc = acceptance.strip()
     acceptance_line = f"\nAcceptance criteria: {acc}" if acc else ""
@@ -634,7 +649,7 @@ STRATEGY_GUIDE = (
     "涉及 ≥2 个独立模块/主机/日志源/根因假设，或“调查 + 修改 + 验证”可解耦时，"
     "在同一回复里用 `todo_write` 拆出波次并并发调用 `branch_spawn(wait=false, hypothesis=...)`"
     " 或只读工具（不要单独占一轮只调 `todo_write`；并行写入必设互不重叠的 "
-    "`write_scopes` 与 `isolation=\"worktree\"`，无法隔离则串行）。"
+    '`write_scopes` 与 `isolation="worktree"`，无法隔离则串行）。'
     "有前置依赖的下游分支传 `depends_on=[...]` 零消耗排队；中途发现关键证据/证伪/阻塞"
     "立即非阻塞调用 `signal_emit`；需独立复核时传 `verify=true`。"
 )

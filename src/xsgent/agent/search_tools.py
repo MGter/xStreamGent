@@ -62,7 +62,18 @@ class GrepArgs(BaseModel):
     """按正则表达式搜索文件内容。"""
 
     pattern: str = Field(description="正则表达式（ripgrep / Python re 语法）")
-    path: str = Field(default=".", description="搜索的文件或目录，相对工作目录；默认整个工作区")
+    path: str = Field(
+        default=".",
+        description="搜索的文件或目录，相对工作目录；默认整个工作区。与 paths 不能同时提供",
+    )
+    paths: list[str] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "可选：一次搜索多个文件或目录（相对工作目录，非空列表），与 path 二选一；"
+            "路径按原样解析，不会按空格拆分"
+        ),
+    )
     glob: str | None = Field(
         default=None, description="只搜索匹配该模式的文件，例如 '*.py' 或 'src/**/*.ts'"
     )
@@ -143,7 +154,7 @@ async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
     return code, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
 
 
-async def _grep_rg(rg: str, args: GrepArgs, target: Path, context: ToolContext) -> list[str]:
+async def _grep_rg(rg: str, args: GrepArgs, targets: list[Path], context: ToolContext) -> list[str]:
     # --no-require-git：不在 git 仓库里也尊重 .gitignore
     argv = [rg, "--no-config", "--color=never", "--no-heading", "--no-require-git"]
     if args.ignore_case:
@@ -159,9 +170,11 @@ async def _grep_rg(rg: str, args: GrepArgs, target: Path, context: ToolContext) 
         if args.context:
             argv += ["-C", str(args.context)]
     argv += ["-e", args.pattern]
-    rel = _relative_arg(target, context)
-    if rel is not None:
-        argv += ["--", rel]
+    # 单路径且是工作区根时不传路径参数（rg 默认搜 cwd）；其余把全部路径放在 "--" 之后。
+    # 只要包含工作区根，根目录已覆盖其余路径（_resolve_targets 会剪枝），同样不传参。
+    rels = [_relative_arg(target, context) for target in targets]
+    if rels and all(rel is not None for rel in rels):
+        argv += ["--", *(rel for rel in rels if rel is not None)]
     code, out, err = await _run_rg(argv, context.root)
     if code == 1:
         return []
@@ -218,11 +231,20 @@ def _shown_prefix(target: Path, context: ToolContext) -> str:
     return "" if shown == "." else shown + "/"
 
 
-def _grep_python(args: GrepArgs, target: Path, context: ToolContext) -> list[str]:
+def _grep_python(args: GrepArgs, targets: list[Path], context: ToolContext) -> list[str]:
     try:
         regex = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
     except re.error as exc:
         raise ToolError(f"正则表达式不合法：{exc}") from exc
+    results: list[str] = []
+    for target in targets:
+        results.extend(_grep_python_target(args, regex, target, context))
+    return results
+
+
+def _grep_python_target(
+    args: GrepArgs, regex: re.Pattern[str], target: Path, context: ToolContext
+) -> list[str]:
     results: list[str] = []
     prefix = _shown_prefix(target, context)
     for file, rel in _iter_files(target):
@@ -263,17 +285,47 @@ def _grep_python(args: GrepArgs, target: Path, context: ToolContext) -> list[str
     return results
 
 
+def _resolve_targets(args: GrepArgs, context: ToolContext) -> list[Path]:
+    """解析并校验 grep 的搜索路径：处理 path/paths 冲突、逐条检查、去重与目录覆盖剪枝。"""
+    if args.paths is not None:
+        # path 保持默认 "." 视为未指定；给了非默认 path 再叠加 paths 属于冲突。
+        if args.path != ".":
+            raise ToolError("path 与 paths 不能同时提供：请只用 paths 指定多个路径，或只用 path")
+        raw_paths = args.paths
+    else:
+        raw_paths = [args.path]
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    for raw in raw_paths:
+        target = context.resolve_path(raw)
+        if not target.exists():
+            raise ToolError(f"路径不存在：{raw}")
+        if target in seen:
+            continue
+        seen.add(target)
+        targets.append(target)
+    # 已被某个目录目标覆盖的路径不再单独搜索，避免 rg 与 Python 回退重复输出
+    covered_dirs = [target for target in targets if target.is_dir()]
+    pruned: list[Path] = []
+    for target in targets:
+        if any(other != target and target.is_relative_to(other) for other in covered_dirs):
+            continue
+        pruned.append(target)
+    return pruned
+
+
 async def _grep(args: GrepArgs, context: ToolContext) -> str:
-    target = context.resolve_path(args.path)
-    if not target.exists():
-        raise ToolError(f"路径不存在：{args.path}")
-    if target.is_file() and context.telemetry is not None:
-        context.telemetry.add_target_path(context.display_path(target).as_posix())
+    targets = _resolve_targets(args, context)
+    for target in targets:
+        if target.is_file() and context.telemetry is not None:
+            context.telemetry.add_target_path(context.display_path(target).as_posix())
     rg = _ripgrep()
     if rg is not None:
-        lines = await _grep_rg(rg, args, target, context)
+        lines = await _grep_rg(rg, args, targets, context)
     else:
-        lines = await asyncio.to_thread(_grep_python, args, target, context)
+        lines = await asyncio.to_thread(_grep_python, args, targets, context)
+    if args.output_mode == "files":
+        lines.sort()  # 多路径合并后统一排序，保证 rg 与 Python 回退输出一致
     if not lines:
         return "没有匹配。"
     return _limit_lines(lines, args.head_limit, context)

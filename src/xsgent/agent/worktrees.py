@@ -569,7 +569,7 @@ class WorktreeStore:
         record.diff_stat = stat
         record.lines_added = added
         record.lines_deleted = deleted
-        record.state = "committed" if changed else "discarded"
+        record.state = "committed" if changed else "active"
         record.last_error = None if changed else "no_changes"
         self._save(record)
         return record

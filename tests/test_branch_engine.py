@@ -20,6 +20,7 @@ import subprocess
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -58,9 +59,10 @@ from xsgent.agent.branch import (
     sanitize_fork_messages,
 )
 from xsgent.agent.loop import Agent
-from xsgent.agent.session import Session, create_child_session
+from xsgent.agent.session import Session, SessionStore, create_child_session, fork_session
 from xsgent.agent.tools import Tool, ToolContext, ToolRegistry
 from xsgent.agent.worktrees import WorktreeStore
+from xsgent.app.turns import swarm_command
 from xsgent.config import (
     DEFAULT_BRANCH_DEFAULT_CONTEXT,
     DEFAULT_BRANCH_MAX_ACTIVE_ROUTERS,
@@ -165,6 +167,102 @@ def _has_broken_tool_pairing(messages: Sequence[dict[str, Any]]) -> bool:
             return True
         idx += 1
     return False
+
+
+def test_swarm_model_is_session_local_and_replayed(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    root = store.create(tmp_path)
+    root.set_model("main")
+    renderer = Mock()
+    assert swarm_command("model group/swam", root, renderer) is None
+    assert root.model == "main"
+    assert store.load(root.id).branch_model == "group/swam"
+    assert fork_session(root, 0).branch_model == "group/swam"
+    assert store.create(tmp_path).branch_model is None
+    swarm_command("model invalid name", root, renderer)
+    renderer.error.assert_called_once()
+    assert root.branch_model == "group/swam"
+    swarm_command("model reset", root, renderer)
+    assert store.load(root.id).branch_model is None
+    assert store.load(root.id).model == "main"
+
+
+async def test_cancelled_branch_reports_child_usage(tmp_path: Path) -> None:
+    started = asyncio.Event()
+
+    async def handler(step: int, messages: Any) -> Any:
+        if step == 1:
+            return (
+                AssistantTurn(
+                    content="", tool_calls=[ToolCall(id="p", name="probe", arguments='{"tag":"a"}')]
+                ),
+                TokenUsage(
+                    prompt_tokens=100, completion_tokens=20, total_tokens=120, cached_tokens=40
+                ),
+            )
+        started.set()
+        await asyncio.Event().wait()
+
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    agent = Agent(
+        llm=cast(Any, _StepLLM(handler)),
+        registry=_make_registry(tmp_path),
+        approval_service=ApprovalService(session),
+        auto_compact=False,
+    )
+    engine = agent._ensure_branch_engine(session)
+    try:
+        await engine.spawn(BranchSpec(name="worker", description="d", prompt="p", wait=False))
+        await asyncio.wait_for(started.wait(), 5)
+        await engine.stop("worker")
+        snap = engine.resolve("worker").snapshot
+        assert snap.state == "cancelled"
+        assert snap.usage["total_tokens"] == engine.total_tokens_used() == 120
+        assert snap.usage["cached_tokens"] == 40
+        assert session.path is not None
+        events = [json.loads(line) for line in session.path.read_text().splitlines()]
+        assert [e["usage"] for e in events if e["type"] == "branch/completed"] == [snap.usage]
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.parametrize("reason", ["user", "urgent"])
+async def test_explicit_wait_interrupts_without_consuming_input(
+    tmp_path: Path, reason: str
+) -> None:
+    session = _make_session(tmp_path)
+    agent = Agent(
+        llm=cast(Any, _StepLLM(None)),
+        registry=_make_registry(tmp_path),
+        approval_service=ApprovalService(session),
+    )
+    engine = agent._ensure_branch_engine(session)
+
+    async def runner(*args: Any) -> BranchTurnResult:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    engine.set_runner(runner)
+    try:
+        await engine.spawn(BranchSpec(name="busy", description="d", prompt="p", wait=False))
+        call = ToolCall(id="w", name="branch_wait", arguments='{"until":"any"}')
+        task = asyncio.create_task(agent._run_branch_tool(call, session))
+        await asyncio.sleep(0)
+        engine.emit_signal("busy", kind="fact", summary="普通", source="test", route="trunk")
+        assert (await engine.wait(interruptible=True, timeout_seconds=0))["timed_out"]
+        if reason == "user":
+            engine.notify_user_input()
+        else:
+            engine.emit_signal("busy", kind="blocker", summary="紧急", source="test", route="trunk")
+        result = json.loads(await asyncio.wait_for(task, 2))
+        assert result["interrupted_by"] == reason and not result["timed_out"]
+        assert result["pending"] and not result["reached"]
+        assert (await engine.wait(timeout_seconds=0))["timed_out"]
+        assert engine.has_pending_trunk_inbox()
+        agent._inject_interjections(session)
+        assert (await engine.wait(interruptible=True, timeout_seconds=0))["timed_out"]
+    finally:
+        await agent.aclose()
 
 
 # ---- 用例 1：wait=True, keep_alive=False 一步完成 ------------------------------------
@@ -1319,4 +1417,3 @@ async def test_nested_fork_uses_parent_messages_and_idle_wake_counts_all_envelop
         if ev["type"] == "branch/injected" and ev["branch_id"] == "parent-b"
     ]
     assert len(injected) == 3
-

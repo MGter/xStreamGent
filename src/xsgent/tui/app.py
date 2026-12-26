@@ -2909,6 +2909,8 @@ class XsgentApp(App[None]):
                 )
             elif view.running and view.asked:
                 view.interjections.append(item.text)
+                if view.session.branch_engine is not None:
+                    view.session.branch_engine.notify_user_input()
                 view.renderer.info(f"直接插入（下一次模型请求前送达）：{item.text}")
             elif view.running:
                 self._enqueue(view, item.text)

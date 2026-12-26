@@ -23,6 +23,7 @@ BranchState = Literal[
     "running",
     "awaiting_approval",
     "awaiting_review",
+    "paused",
     "idle",
     "completed",
     "failed",
@@ -36,11 +37,11 @@ WaitUntil = Literal["any", "done", "signal", "review"]
 PrunePolicy = Literal["mark_stale", "auto_stop", "disabled"]
 
 ACTIVE_STATES: frozenset[str] = frozenset({"starting", "running", "awaiting_approval"})
-DORMANT_STATES: frozenset[str] = frozenset({"queued", "idle", "awaiting_review"})
+DORMANT_STATES: frozenset[str] = frozenset({"queued", "idle", "paused", "awaiting_review"})
 TERMINAL_STATES: frozenset[str] = frozenset(
     {"completed", "failed", "timeout", "pruned", "cancelled", "closed", "blocked"}
 )
-STEADY_STATES: frozenset[str] = TERMINAL_STATES | frozenset({"idle"})
+STEADY_STATES: frozenset[str] = TERMINAL_STATES | frozenset({"idle", "paused"})
 DEP_READY_STATES: frozenset[str] = frozenset({"completed", "idle"})
 DEP_FAILED_STATES: frozenset[str] = frozenset(
     {"failed", "timeout", "pruned", "cancelled", "closed", "blocked"}
@@ -150,6 +151,7 @@ InboxKind = Literal[
     "user",
     "system_permission",
     "branch_signal",
+    "job_completed",
     "branch_steer",
     "branch_stale",
     "branch_review",
@@ -195,6 +197,8 @@ class InboxEnvelope:
             return f"[系统通知] {self.text}"
         if self.kind == "user":
             return f"[用户在你工作时补充] {self.text}"
+        if self.kind == "job_completed":
+            return f"[后台命令完成] {self.text}"
         if self.kind == "branch_signal":
             sig_tag = f" #{self.signal_id}" if self.signal_id else ""
             route_note = " · 经路由分叉筛选" if (self.hop >= 1 or self.sender == "router") else ""
@@ -451,6 +455,8 @@ class BranchSpec:
     hypothesis: str = ""
     context: ContextMode | None = None
     wait: bool = True
+    queue_if_full: bool = False
+    context_soft_limit: int = 160_000
     keep_alive: bool = False
     depends_on: tuple[str, ...] = ()
     write_scopes: tuple[str, ...] = ()
@@ -501,6 +507,7 @@ class BranchSnapshot:
     verify: bool = False
     review_rounds: int = 0
     keep_alive: bool = False
+    auto_resume: bool = False
     stale: bool = False
     stale_reason: str | None = None
     model: str | None = None
@@ -566,6 +573,7 @@ class BranchSnapshot:
             verify=bool(data.get("verify", False)),
             review_rounds=int(data.get("review_rounds") or 0),
             keep_alive=bool(data.get("keep_alive", False)),
+            auto_resume=bool(data.get("auto_resume", False)),
             stale=bool(data.get("stale", False)),
             stale_reason=data.get("stale_reason"),
             model=data.get("model"),
@@ -604,6 +612,7 @@ class BranchSnapshot:
             "phase": self.phase,
             "detail": self.detail,
             "context_mode": self.context_mode,
+            "model": self.model,
             "depends_on": list(self.depends_on),
             "stale": self.stale,
             "stale_reason": self.stale_reason,

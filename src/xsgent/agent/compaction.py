@@ -282,6 +282,7 @@ def needs_auto_compaction(
     *,
     observed_prompt_tokens: int | None = None,
     delta_tokens: int = 0,
+    soft_limit: int | None = None,
 ) -> bool:
     """判断历史是否达到自动压缩阈值。
 
@@ -298,6 +299,9 @@ def needs_auto_compaction(
         )
         total = estimate_messages_tokens([system_message, *session.messages])
     if total >= auto_compact_threshold(max_context_tokens):
+        return True
+    # 分支在工具批次闭合后可提前压缩。低收益时仍允许保留原文和缓存前缀。
+    if soft_limit and total >= soft_limit and session.messages[-1]["role"] == "tool":
         return True
     # 大窗口里工具原文可能长期堆积：按窗口比例放大阈值并保留 96K/160K 下限，
     # 避免在 1M 窗口刚到 18%–26% 时就打断高命中 KV cache。

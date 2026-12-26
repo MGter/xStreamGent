@@ -610,7 +610,7 @@ async def run_agent_turn_unlocked(
         max_idle_branches=settings.max_idle_branches,
         branch_max_turns=settings.branch_max_turns,
         branch_timeout_seconds=settings.branch_timeout_seconds,
-        branch_model=settings.branch_model,
+        branch_model=session.branch_model or settings.branch_model,
         branch_reasoning_effort=settings.branch_reasoning_effort,
         branch_default_context=cast(ContextMode, settings.branch_default_context),
         branch_inherit_mcp=settings.branch_inherit_mcp,
@@ -698,7 +698,9 @@ async def run_agent_turn_unlocked(
                     printer.info(f"会话标题：{title}")
         finally:
             try:
-                await agent.aclose()  # 关闭子代理切模型时由工厂创建的额外客户端
+                await agent.aclose(
+                    preserve_branches=session.depth == 0
+                )  # 保留未完成分支，下一回合新 Agent 按模型配置恢复
             finally:
                 if compact_llm is not None:
                     await compact_llm.aclose()
@@ -1165,6 +1167,19 @@ def swarm_command(
 ) -> tuple[str, int, int | None, ContextMode] | None:
     """解析 /swarm 预设；查看类子命令输出分支树与事实账本摘要并返回 None。"""
     argument = argument.strip()
+    parts = argument.split()
+    if parts and parts[0] == "model":
+        if len(parts) > 2:
+            renderer.error("用法：/swarm model [模型名|reset]")
+            return None
+        if len(parts) == 2:
+            try:
+                session.set_branch_model(None if parts[1] == "reset" else parts[1])
+            except ValueError as exc:
+                renderer.error(str(exc))
+                return None
+        renderer.info(f"本会话新分支默认模型：{session.branch_model or '跟随全局配置'}")
+        return None
     if argument in ("", "board", "status"):
         engine = session.branch_engine or session.swarm
         if engine is not None and hasattr(engine, "graph") and hasattr(engine, "ledger"):

@@ -34,6 +34,7 @@ import sys  # 按平台选文件锁实现
 import tempfile  # 判断 /tmp 等临时工作区
 import threading  # 保护索引与会话缓存并发访问
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields  # 定义数据类
 from datetime import UTC, datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
@@ -220,6 +221,8 @@ _RUNTIME_ONLY_FIELDS = frozenset(
     {
         "stats",
         "swarm",
+        "branch_engine",
+        "on_branch_usage",
         "subagents",
         "subagent_sessions",
         "store",
@@ -471,6 +474,9 @@ class Session:
     # 最近一次 /swarm 或分支引擎的运行时，供 /swarm board 与 /branch 查看；只在内存
     swarm: Any = field(default=None, repr=False, compare=False)
     branch_engine: Any = field(default=None, repr=False, compare=False)
+    on_branch_usage: Callable[[TokenUsage], None] | None = field(
+        default=None, repr=False, compare=False
+    )
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     # 子会话元信息：根会话的 parent_id/root_id 为 None、depth=0
@@ -480,6 +486,7 @@ class Session:
     label: str | None = None  # 子代理展示/审计标签，例如 subagent-1
     # 本会话显式指定的模型；None 表示使用全局默认模型（配置里的 model）
     model: str | None = None
+    branch_model: str | None = None  # 只覆盖本会话新分支的默认模型
     # 本会话指定的思考强度：None 表示跟随全局设置，"auto" 表示明确不指定，其余是档位
     reasoning_effort: str | None = None
     # 本会话是否生成下一问建议：None 表示跟随全局设置，True/False 表示本会话显式覆盖
@@ -715,6 +722,8 @@ class Session:
     ) -> None:
         """累加一次模型调用的用量，记录耗时/速率采样，并写入一条 usage 事件。"""
         self.usage = self.usage + usage  # 使用 TokenUsage.__add__ 得到新对象
+        if self.on_branch_usage is not None:
+            self.on_branch_usage(self.usage)
         now = _now_iso()
         sample = UsageSample(
             prompt_tokens=usage.prompt_tokens,
@@ -909,6 +918,15 @@ class Session:
             return False
         self.append_audit_event({"type": "session/model", "model": new_model})
         self.model = new_model
+        return True
+
+    def set_branch_model(self, model: str | None) -> bool:
+        """设置分支默认模型；None 恢复全局配置，不影响主模型。"""
+        value = None if model is None else normalize_model_name(model, "分支模型名")
+        if value == self.branch_model:
+            return False
+        self.append_audit_event({"type": "session/branch_model", "model": value})
+        self.branch_model = value
         return True
 
     def set_reasoning_effort(self, effort: str | None) -> bool:
@@ -1516,6 +1534,7 @@ class _ReplayState:
     checkpoints: list[dict[str, Any]] = field(default_factory=list)
     feedback: dict[int, str] = field(default_factory=dict)
     model: str | None = None
+    branch_model: str | None = None
     reasoning_effort: str | None = None
     suggest_next: bool | None = None
     sub_prompt: int = 0
@@ -1578,6 +1597,7 @@ class _ReplayState:
             checkpoints=list(self.checkpoints),
             feedback=dict(self.feedback),
             model=self.model,
+            branch_model=self.branch_model,
             reasoning_effort=self.reasoning_effort,
             suggest_next=self.suggest_next,
             sub_prompt=self.sub_prompt,
@@ -1882,19 +1902,23 @@ class _ReplayState:
                             approval_rules.remove(rule)
                     elif rule not in approval_rules:
                         approval_rules.append(rule)
-            elif kind == "session/model":
+            elif kind in ("session/model", "session/branch_model"):
                 raw_model = event.get("model")
                 if raw_model is None:
-                    self.model = None
+                    parsed_model = None
                 elif isinstance(raw_model, str):
                     try:
-                        self.model = normalize_model_name(raw_model, "模型名")
+                        parsed_model = normalize_model_name(raw_model, "模型名")
                     except ValueError as exc:
                         raise SessionError(
                             f"会话文件损坏：{path} 第 {line_no} 行模型名不合法"
                         ) from exc
                 else:
                     raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行模型名不合法")
+                if kind == "session/branch_model":
+                    self.branch_model = parsed_model
+                else:
+                    self.model = parsed_model
             elif kind == "session/effort":
                 raw_effort = event.get("effort")
                 known = raw_effort == "auto" or raw_effort in REASONING_EFFORTS
@@ -2027,6 +2051,7 @@ class _ReplayState:
             depth=depth,
             label=label,
             model=self.model,
+            branch_model=self.branch_model,
             reasoning_effort=self.reasoning_effort,
             suggest_next=self.suggest_next,
             subagent_usage=TokenUsage(
@@ -2825,12 +2850,16 @@ def _apply_branch_event_to_projection(
             "signals_received": 0,
         }
         return None
-    key = _find_branch_row_key(subagents, bid)
+    child_id = str(payload.get("child_id") or "")
+    key = child_id if child_id in subagents else _find_branch_row_key(subagents, bid)
     if key is None:
         return None
     row = dict(subagents[key])
-    if event_type == "branch/completed":
-        row["status"] = str(payload.get("status") or "completed")
+    if event_type in ("branch/usage", "branch/completed"):
+        if event_type == "branch/completed":
+            row["status"] = str(payload.get("status") or "completed")
+        elif payload.get("model"):
+            row["model"] = payload["model"]
         if payload.get("error"):
             row["error"] = str(payload["error"])
         if payload.get("turns") is not None:
@@ -2850,7 +2879,7 @@ def _apply_branch_event_to_projection(
             pt = _optional_nonneg_int(prev.get("total_tokens")) or 0
             pca = _optional_nonneg_int(prev.get("cached_tokens")) or 0
             pr = _optional_nonneg_int(prev.get("reasoning_tokens")) or 0
-            if nt > pt or np > pp or nc > pc:
+            if nt > pt or np > pp or nc > pc or nca > pca or nr > pr:
                 delta = TokenUsage(
                     prompt_tokens=max(0, np - pp),
                     completion_tokens=max(0, nc - pc),
@@ -2867,7 +2896,10 @@ def _apply_branch_event_to_projection(
             }
         subagents[key] = row
         return delta
-    if event_type == "branch/stopped":
+    if event_type == "branch/resumed":
+        row.pop("error", None)
+        row["status"] = str(payload.get("state") or "queued")
+    elif event_type == "branch/stopped":
         row["status"] = str(payload.get("status") or "cancelled")
         if payload.get("reason"):
             row["error"] = str(payload["reason"])
@@ -3013,6 +3045,7 @@ def fork_session(source: Session, upto: int, *, cwd: Path | None = None) -> Sess
     fork.set_permission_state(source.permission)
     if source.model is not None:
         fork.set_model(source.model)
+    fork.set_branch_model(source.branch_model)
     for message in history:
         fork.append_message(message)
     base = source.title or source.id

@@ -41,6 +41,9 @@ class Job:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     killed_by_user: bool = False
     on_exit: Callable[[Job], None] | None = None
+    timeout: float | None = None
+    timed_out: bool = False
+    timeout_task: asyncio.Task[None] | None = None
 
     @property
     def returncode(self) -> int | None:
@@ -53,7 +56,12 @@ class Job:
 
     def status(self) -> str:
         elapsed = time.monotonic() - self.started
-        state = "运行中" if self.returncode is None else f"已退出（退出码 {self.returncode}）"
+        if self.returncode is None:
+            state = "运行中"
+        elif self.timed_out:
+            state = f"已退出（退出码 {self.returncode}，超时终止）"
+        else:
+            state = f"已退出（退出码 {self.returncode}）"
         if self.description.strip():
             return (
                 f"{self.id} {state}，{elapsed:.0f}s，{self.total} 行输出："
@@ -70,6 +78,7 @@ class Job:
             "command": self.command,
             "running": self.returncode is None,
             "returncode": self.returncode,
+            "timed_out": self.timed_out,
             "elapsed": round(time.monotonic() - self.started, 1),
             "lines": self.total,
         }
@@ -93,6 +102,7 @@ class JobManager:
         *,
         description: str = "",
         on_exit: Callable[[Job], None] | None = None,
+        timeout: float | None = None,
     ) -> Job:
         running = [job for job in self.jobs.values() if job.returncode is None]
         if len(running) >= MAX_JOBS:
@@ -111,9 +121,14 @@ class JobManager:
             self._ensure_dir() / f"{job_id}.log",
             description=description.strip(),
             on_exit=on_exit,
+            timeout=timeout,
         )
         job.reader = asyncio.create_task(self._pump(job), name=f"xsgent:{job_id}")
         self.jobs[job_id] = job
+        if timeout is not None and timeout > 0:
+            job.timeout_task = asyncio.create_task(
+                self._enforce_timeout(job), name=f"xsgent:{job_id}:timeout"
+            )
         return job
 
     def list_jobs(self) -> list[dict[str, object]]:
@@ -136,12 +151,45 @@ class JobManager:
                     log.flush()
                     job.changed.set()
 
-        await asyncio.gather(read(job.proc.stdout, ""), read(job.proc.stderr, "[stderr] "))
-        await job.proc.wait()
+        try:
+            await asyncio.gather(
+                read(job.proc.stdout, ""),
+                read(job.proc.stderr, "[stderr] "),
+            )
+            await job.proc.wait()
+        finally:
+            # 仅在进程确实退出后停止计时器；读取异常时不提前取消，避免留下无超时约束的孤儿进程
+            if job.returncode is not None:
+                await self._stop_timeout_task(job)
         job.changed.set()
         if job.on_exit is not None:
             with contextlib.suppress(Exception):
                 job.on_exit(job)
+
+    async def _stop_timeout_task(self, job: Job) -> None:
+        """进程已结束时取消尚未触发的超时守候任务。"""
+        task = job.timeout_task
+        if task is None or task is asyncio.current_task() or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+
+    async def _enforce_timeout(self, job: Job) -> None:
+        """后台任务超时：标记 timed_out 并终止整棵进程树（沿用 run_command 的超时语义）。"""
+        if job.timeout is None or job.timeout <= 0:
+            return
+        try:
+            await asyncio.sleep(job.timeout)
+        except asyncio.CancelledError:
+            return
+        if job.returncode is not None or job.killed_by_user:
+            return
+        job.timed_out = True
+        from xsgent.agent.tools import _terminate_process_tree  # 复用进程树终止逻辑
+
+        with contextlib.suppress(Exception):
+            await _terminate_process_tree(job.proc)
 
     def get(self, job_id: str) -> Job:
         job = self.jobs.get(job_id)
@@ -173,6 +221,7 @@ class JobManager:
             from xsgent.agent.tools import _terminate_process_tree  # 复用进程树终止逻辑
 
             job.killed_by_user = True
+            await self._stop_timeout_task(job)
             await _terminate_process_tree(job.proc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(job.proc.wait(), timeout=5)
