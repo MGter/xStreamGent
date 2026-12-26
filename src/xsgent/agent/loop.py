@@ -515,18 +515,11 @@ def _approval_reason_code(outcome: ApprovalOutcome) -> ReasonCode:
 def approval_denied_message(tool_name: str, outcome: ApprovalOutcome) -> str:
     """把非 allowed-once 的审批结果变成回传给模型的错误文本。"""
     if outcome is ApprovalOutcome.REJECTED:
-        return (
-            f"错误：审批被拒绝（rejected），{tool_name} 没有执行。"
-            "请停止并解释，不要绕路重试。"
-        )
+        return f"错误：审批被拒绝（rejected），{tool_name} 没有执行。请停止并解释，不要绕路重试。"
     if outcome is ApprovalOutcome.CANCELLED:
-        return (
-            f"错误：审批被取消（cancelled），{tool_name} 没有执行。"
-            "请停止并解释，不要绕路重试。"
-        )
+        return f"错误：审批被取消（cancelled），{tool_name} 没有执行。请停止并解释，不要绕路重试。"
     return (
-        f"错误：审批通道不可用（unavailable），{tool_name} 没有执行。"
-        "请停止并解释，不要绕路重试。"
+        f"错误：审批通道不可用（unavailable），{tool_name} 没有执行。请停止并解释，不要绕路重试。"
     )
 
 
@@ -1218,13 +1211,9 @@ class Agent:
             from xsgent.agent.branch.models import BranchControlError
 
             try:
-                self._branch_engine.deliver_envelope(
-                    self._branch_id, env, caller_branch_id="trunk"
-                )
+                self._branch_engine.deliver_envelope(self._branch_id, env, caller_branch_id="trunk")
             except BranchControlError:
-                self._on_notice(
-                    f"子分支 {self._branch_id} 已结束，丢弃异步网页结果 {env.sender}。"
-                )
+                self._on_notice(f"子分支 {self._branch_id} 已结束，丢弃异步网页结果 {env.sender}。")
             return
         self._buffered_interjections.append(env)
 
@@ -2995,10 +2984,7 @@ class Agent:
                         usage,
                         duration_ms=latency_ms,
                         model=(
-                            model_name
-                            or self._web_digest_model
-                            or self._model
-                            or session.model
+                            model_name or self._web_digest_model or self._model or session.model
                         ),
                         purpose="web_digest",
                     )
@@ -3389,11 +3375,7 @@ class Agent:
                 session.append_message({"role": "user", "content": env.format_for_prompt()})
                 if is_sys_perm and session.permission_prompt_snapshot is not None:
                     session.record_permission_notified(session.permission)
-                if (
-                    not is_sys_perm
-                    and env.kind != "web_result"
-                    and self._active_turn is not None
-                ):
+                if not is_sys_perm and env.kind != "web_result" and self._active_turn is not None:
                     self._active_turn.interjections += 1
                 session.record_telemetry(
                     "turn/interjection",
@@ -3409,6 +3391,19 @@ class Agent:
                 if self._on_envelope_injected is not None:
                     with contextlib.suppress(Exception):
                         self._on_envelope_injected(env, self._current_step)
+                if (
+                    self._branch_id == "trunk"
+                    and self._branch_engine is not None
+                    and (
+                        env.signal_id is not None
+                        or env.kind
+                        in ("branch_signal", "branch_steer", "branch_escalation", "branch_review")
+                    )
+                ):
+                    with contextlib.suppress(Exception):
+                        self._branch_engine.record_envelope_injected(
+                            "trunk", env, self._current_step
+                        )
                 self._on_notice(f"已把 {env.kind} 交给模型：{preview(env.text, 60)}")
                 continue
 
@@ -4483,11 +4478,7 @@ class Agent:
                 call,
                 session,
                 meta,
-                rule=(
-                    None
-                    if gate_ask
-                    else approval_rule_for(call.name, call.arguments, None)
-                ),
+                rule=(None if gate_ask else approval_rule_for(call.name, call.arguments, None)),
                 reason=ordinary_reason,
                 requested_mode=None,
                 force_ask=force_ask,

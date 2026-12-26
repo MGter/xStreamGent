@@ -121,7 +121,16 @@ def test_history_run_selection_and_single_row_highlight() -> None:
           e('join','trunk',{sources:['a'],step:2,method:'branch_wait'})];
         const fresh=tick(); requests[0].resolve({events}); await fresh;
         const root=container.firstElementChild;
-        const rows=()=>root.firstElementChild.children[1].children;
+        const find=(node,cls)=>{
+          for (const child of node.children||[]) {
+            if (typeof child!=='object'||!child) continue;
+            if (String(child.className||'').split(' ').includes(cls)) return child;
+            const hit=find(child,cls);
+            if (hit) return hit;
+          }
+        };
+        const rows=()=>find(root,'st-labels').children;
+        assert.ok(find(root,'st-legend'));
         rows()[0].onclick();
         assert.equal(calls[0][0],'child-a');
         assert.equal(calls[0][1].modelLabel,'执行模型 · old');
@@ -168,16 +177,28 @@ def test_selection_reentry_late_response_and_cleanup() -> None:
         requests[1].resolve({events:[spawn('a',{childId:'child'}),join('trunk','a')]});
         await fresh; requests[0].resolve({events:[]}); await old;
         const root=container.firstElementChild;
-        const rows=()=>root.firstElementChild.children[1].children;
-        root.firstElementChild.scrollTop=18;
-        rows()[0].onclick(); assert.equal(root.children.length,1);
-        rows()[1].onclick(); assert.equal(root.children.length,2);
-        assert.equal(root.firstElementChild.scrollTop,18);
-        root.children[1].children.find(el=>el.className==='st-source').onclick();
-        assert.equal(root.children[1].className,'st-back');
-        root.children[1].onclick(); assert.equal(root.children[1].className,'st-detail');
-        rows()[1].onclick(); assert.equal(root.children.length,1);
-        rows()[1].onclick(); render('new','child'); assert.equal(root.children.length,1);
+        const find=(node,cls)=>{
+          for (const child of node.children||[]) {
+            if (typeof child!=='object'||!child) continue;
+            if (String(child.className||'').split(' ').includes(cls)) return child;
+            const hit=find(child,cls);
+            if (hit) return hit;
+          }
+        };
+        const scroll=()=>find(root,'st-scroll');
+        const rows=()=>find(root,'st-labels').children;
+        const detail=()=>find(root,'st-detail');
+        const back=()=>find(root,'st-back');
+        assert.ok(find(root,'st-legend'));
+        scroll().scrollTop=18;
+        rows()[0].onclick(); assert.ok(!detail());
+        rows()[1].onclick(); assert.ok(detail());
+        assert.equal(scroll().scrollTop,18);
+        detail().children.find(el=>el.className==='st-source').onclick();
+        assert.ok(back()); assert.ok(!detail());
+        back().onclick(); assert.ok(detail()); assert.ok(!back());
+        rows()[1].onclick(); assert.ok(!detail());
+        rows()[1].onclick(); render('new','child'); assert.ok(!detail());
         renderSessionTree(container,null);
         assert.equal(container.children.length,0); assert.equal(timers.size,0);
     """)

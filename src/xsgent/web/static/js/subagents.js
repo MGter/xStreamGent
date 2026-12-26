@@ -17,7 +17,7 @@ const TRACE_POLL_MS = 700;
 const MODAL_POLL_MS = 500;
 const MAX_RECENT_TOOLS = 6;
 const STATUS_LABELS = {
-  queued: "排队中", starting: "启动中", idle: "已驻留", paused: "已暂停",
+  queued: "排队中", starting: "已派发", idle: "已完成·驻留", paused: "已暂停",
   blocked: "受阻", closed: "已关闭", pruned: "已止损", awaiting_review: "等待验收",
   running: "运行中",
   completed: "已完成",
@@ -669,6 +669,7 @@ function updateCard(ctrl, refs, row) {
     refs.phaseEl.className = `sa-phase is-${grp} kind-${row.phaseKind}`;
     refs.phaseEl.replaceChildren(phaseGlyph(row.phaseKind), h("span.sa-phase-text", {}, phaseText));
   }
+  refs.phaseEl.title = statusHint(row);
 
   const sec = computeDisplayElapsed(ctrl, row);
   if (sec !== null) {
@@ -719,6 +720,13 @@ function updateCard(ctrl, refs, row) {
     const runner = ensureTracePolling(ctrl, row);
     if (runner.el.parentElement !== refs.root) refs.root.append(runner.el);
   }
+}
+
+function statusHint(row) {
+  if (row.status === "idle") return "本轮已完成，保留上下文待复用；当前不在运行";
+  if (row.status === "starting") return "已派发；尚未记录结束事件，不代表仍在运行";
+  if (!row.status) return "日志未记录状态";
+  return "";
 }
 
 function createLane(ctrl, row) {
@@ -782,6 +790,7 @@ function updateLane(ctrl, refs, row) {
     refs.phaseEl.className = `sa-phase sa-lane-phase is-${grp} kind-${row.phaseKind}`;
     refs.phaseEl.replaceChildren(phaseGlyph(row.phaseKind), h("span.sa-phase-text", {}, phaseText));
   }
+  refs.phaseEl.title = statusHint(row);
 
   const live = liveLineInfo(row);
   refs.actionEl.textContent = live.text;

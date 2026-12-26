@@ -9,6 +9,7 @@ from pydantic import SecretStr
 from xsgent.agent.session import Session, SessionStore
 from xsgent.app.session_tree import SessionTree
 from xsgent.app.view.branch_names import branch_names, model_label
+from xsgent.app.view.display import subagent_state
 from xsgent.config import Settings
 from xsgent.web.hub import Client, Hub, HubError
 from xsgent.web.protocol import SessionTreeResponse
@@ -135,6 +136,84 @@ def test_received_across_turns_tracks_spawn_and_received_turns(tmp_path: Path) -
     assert session.subagents["child-a"]["received_step"] == 2
     reloaded = store.load(session.id).subagents["child-a"]
     assert (reloaded["spawn_turn"], reloaded["received_turn"]) == ("turn-1", "turn-2")
+
+
+def test_signal_titles_and_legacy_routed_decision(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    emit = session.record_telemetry
+    tree = SessionTree()
+    kinds = {
+        "branch_steer": "收到指令",
+        "branch_signal": "收到信号",
+        "branch_escalation": "收到升级信号",
+        "branch_review": "收到验收退回意见",
+    }
+    for kind in kinds:
+        emit("branch/injected", {"branch_id": "a", "sender": "trunk", "kind": kind, "step": 2})
+    emit(
+        "branch/injected",
+        {"branch_id": "trunk", "sender": "a", "kind": "branch_escalation", "step": 3},
+    )
+    emit("branch/signal", {"signal_id": "sig-1", "source_branch": "a", "kind": "evidence"})
+    emit(
+        "branch/routed",
+        {
+            "router_id": "r1",
+            "signal_ids": ["sig-1"],
+            "mode": "micro_fork",
+            "delivered": ["b"],
+            "escalated": True,
+            "latency_ms": 123,
+            "reason": "需要主干",
+        },
+    )
+    emit(
+        "decision/started",
+        {
+            "decision_id": "d2",
+            "router_id": "r2",
+            "kind": "branch_router",
+            "mode": "micro_fork",
+            "model": "m",
+            "sources": ["a"],
+        },
+    )
+    emit(
+        "branch/routed",
+        {"router_id": "r2", "signal_ids": [], "delivered": ["b"], "escalated": False},
+    )
+    emit(
+        "decision/completed",
+        {"decision_id": "d2", "router_id": "r2", "kind": "branch_router", "status": "completed"},
+    )
+    rows = tree.read(store, session.id)
+    signals = [row for row in rows if row["kind"] == "signal"]
+    assert [row["title"] for row in signals[:4]] == list(kinds.values())
+    assert all(row["sources"] == ["trunk"] and row["step"] == 2 for row in signals[:4])
+    assert [row["method"] for row in signals[:4]] == list(kinds)
+    assert signals[4]["branch"] == "trunk" and signals[4]["title"] == "收到升级信号"
+    decisions = [row for row in rows if row["kind"] == "decision"]
+    assert len(decisions) == 2
+    legacy = next(
+        row
+        for row in decisions
+        if row["sources"] == ["a"] and row["title"] == "判断信号去向 · 微路由"
+    )
+    end = next(row for row in rows if row["kind"] == "end" and row["branch"] == legacy["branch"])
+    assert "投递 b" in end["summary"] and "升级主干" in end["summary"]
+    assert "需要主干" in end["summary"] and end["durationMs"] == 123
+    join = next(
+        row for row in rows if row["kind"] == "join" and row["sources"] == [legacy["branch"]]
+    )
+    assert join["branch"] == "trunk"
+    assert not session.subagents
+
+
+def test_subagent_state_labels() -> None:
+    assert subagent_state({"status": "idle"})[0] == "已完成·驻留"
+    assert subagent_state({"status": "starting"})[0] == "已派发"
+    assert subagent_state({"status": "unknown"})[0] == "结束未记录"
 
 
 def test_tree_handles_partial_logs_and_session_changes(tmp_path: Path) -> None:

@@ -5,7 +5,7 @@ const views = new WeakMap();
 const pitch = 44;
 const starts = new Set(["spawn", "decision", "resume"]);
 const contexts = { clean: "全新", summary: "交接摘要", fork: "前缀快照" };
-const statuses = { idle: "已驻留", closed: "已关闭", starting: "启动中", queued: "排队中", running: "运行中", completed: "已完成", failed: "⚠ 失败",
+const statuses = { idle: "已完成·驻留", closed: "已关闭", starting: "已派发", queued: "排队中", running: "运行中", completed: "已完成", failed: "⚠ 失败",
   cancelled: "× 已取消", canceled: "× 已取消", paused: "Ⅱ 已暂停", blocked: "受阻", timeout: "超时" };
 
 // 先按轮次关联接收记录。结束后仍有回线的轨道要保留到接收行。
@@ -128,6 +128,11 @@ function graph({ nodes, edges, width }, options) {
     if (event.kind === "join") {
       root.append(svg("circle", { class: type + " hollow", cx, cy, r: 7 }),
         svg("circle", { class: type, cx, cy, r: 2.5 }));
+    } else if (event.kind === "signal") {
+      root.append(svg("path", { class: "signal",
+        d: `M${cx} ${cy-5} L${cx+5} ${cy+4} L${cx-5} ${cy+4} Z` }));
+    } else if (event.kind === "apply") {
+      root.append(svg("rect", { class: "apply", x: cx-3.5, y: cy-3.5, width: 7, height: 7 }));
     } else if (type === "decision" || type === "worktree") {
       root.append(svg("rect", { class: cls, x: cx-4, y: cy-4, width: 8, height: 8,
         transform: `rotate(${type === "decision" ? 45 : 0} ${cx} ${cy})` }));
@@ -148,10 +153,14 @@ function caption({ event: e, run }) {
   if (e.step > 0) parts.push(`第 ${e.step} 步`);
   else if (starts.has(e.kind) && e.kind !== "resume") parts.push("位置未知");
   if (starts.has(e.kind)) parts.push(contexts[e.context], workspace(run.info));
+  if (e.kind === "signal" && e.sources?.length) parts.push(`来自 ${e.sources.join("、")}`);
   if (e.kind === "end" && !run?.join) parts.push("回传未记录");
   if (e.kind === "answer") parts.push(e.summary);
   if (e.kind === "join") parts.push(e.method);
-  if (!starts.has(e.kind) || !run?.end) parts.push(statuses[e.status] || e.status);
+  const status = statuses[e.status] || e.status;
+  if (starts.has(e.kind) && !run?.end) {
+    parts.push(e.status === "starting" ? "结束未记录" : status);
+  } else if (!starts.has(e.kind) || !run?.end) parts.push(status);
   return parts.filter(Boolean).join(" · ");
 }
 
@@ -221,14 +230,41 @@ function detail(view, node) {
   return card;
 }
 
+function legendEl(view, layout) {
+  const key = (glyph, cls, text, title) =>
+    h("span.st-key", { title }, h(`i.st-glyph.${cls}`, {}, glyph), text);
+  const missing = layout.nodes.filter(n => n.event.kind === "end" && n.run && !n.run.join).length;
+  const legend = h("details.st-legend", {
+    ontoggle: event => { view.legendOpen = Boolean((event.currentTarget || event.target)?.open); },
+  },
+  h("summary", {}, "图例 · 节点与连线"),
+  h("div.st-keys", {},
+    key("●", "trunk", "主线", "当前主代理所在主线，跨轮延续"),
+    key("●", "agent", "子代理", "共享工作区的子代理，从派发步骤分出"),
+    key("■", "worktree", "独立工作树", "使用独立工作树的子代理"),
+    key("◆", "decision", "独立判断", "微路由/快照路由、自动审批评审、目标验收"),
+    key("▲", "signal", "信号/指令", "其他分支或主代理注入的消息，不是子代理"),
+    key("▪", "apply", "代码应用", "工作树改动应用到主线"),
+    key("○", "end", "执行结束", "空心点：本轮结束或驻留，不代表结果已回传"),
+    key("◎", "join", "回传/汇合", "有接收证据时才画回线，未收到不补画")),
+  h("small.st-legend-note", {},
+    "「已完成·驻留」= 本轮已完成，保留上下文待复用，当前不在运行；"
+    + "「结束未记录」= 日志缺少结束事件，不代表仍在运行。"
+    + (missing ? ` 当前视图有 ${missing} 个结束节点缺少回传证据，因此未画回主线。` : "")));
+  legend.open = view.legendOpen !== false;
+  return legend;
+}
+
 function paint(view) {
   const { layout, options, root } = view;
   const { selectedId, rows } = options;
-  const old = root.firstElementChild;
+  const old = view.scrollEl;
   const card = root.querySelector(".st-detail");
   const top = old?.scrollTop || 0, left = old?.scrollLeft || 0, detailTop = card?.scrollTop || 0;
   const focus = root.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  const legend = legendEl(view, layout);
   const scroll = h("div.st-scroll");
+  view.scrollEl = scroll;
   const labels = h("div.st-labels");
   let opened;
   if (!layout.nodes.length) {
@@ -257,7 +293,7 @@ function paint(view) {
     }
   }
   scroll.append(labels);
-  root.replaceChildren(scroll);
+  root.replaceChildren(legend, scroll);
   if (opened) {
     const next = detail(view, opened);
     root.append(next);

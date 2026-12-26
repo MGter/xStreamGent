@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
+from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult, InboxEnvelope
 from xsgent.agent.branch.trace import BranchTrace
 from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
+from xsgent.app.session_tree import SessionTree
 from xsgent.llm import LLM, AssistantTurn, StreamEvent, ToolCall, TurnComplete
 
 
@@ -93,6 +94,69 @@ def test_truncated_wait_and_previous_turn_preview() -> None:
     assert [s["branch_id"] for s in events[0]["sources"]] == ["b"]
     trace.received("parent", 4, "next", content, wait=True)
     assert [s["branch_id"] for s in events[1]["sources"]] == ["c"]
+
+
+async def test_trunk_signal_injection_is_recorded(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+
+    async def runner(handle: Any, prompt: str, messages: list[Any]) -> BranchTurnResult:
+        return BranchTurnResult(status="completed", answer="完成")
+
+    engine = BranchEngine(
+        parent_session_id=session.id,
+        snapshot_dir=tmp_path / "branches",
+        runner=runner,
+        on_event=session.record_telemetry,
+    )
+    engine.enqueue_trunk_envelope(
+        InboxEnvelope(
+            id="env-1",
+            kind="branch_escalation",
+            sender="branch-1",
+            text="需要主干处理的证据",
+            urgency="hard",
+            signal_id="sig-1",
+        )
+    )
+
+    class _FinalLLM:
+        model_name = "main-model"
+
+        async def stream_turn(
+            self, messages: list[Any], tools: list[Any] | None = None
+        ) -> AsyncIterator[StreamEvent]:
+            yield TurnComplete(AssistantTurn("完成"))
+
+    agent = Agent(
+        llm=cast(LLM, _FinalLLM()),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(session, []),
+        max_branch_depth=1,
+        branch_router_enabled=False,
+        branch_engine=engine,
+    )
+    try:
+        assert await agent.run(session, "开始") == "完成"
+    finally:
+        await agent.aclose()
+        await engine.aclose()
+    events = store.read_events(session.id)
+    injected = [
+        event
+        for event in events
+        if event.get("type") == "branch/injected" and event.get("branch_id") == "trunk"
+    ]
+    assert len(injected) == 1
+    assert injected[0]["kind"] == "branch_escalation"
+    assert injected[0]["sender"] == "branch-1" and injected[0]["signal_id"] == "sig-1"
+    signals = [
+        event
+        for event in SessionTree().read(store, session.id)
+        if event["kind"] == "signal" and event["branch"] == "trunk"
+    ]
+    assert [event["title"] for event in signals] == ["收到升级信号"]
 
 
 async def test_verifier_retry_has_start_and_end(tmp_path: Path) -> None:

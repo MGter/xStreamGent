@@ -57,10 +57,11 @@ def shorten_path(path: Path, *, max_chars: int = 44) -> str:
 
 
 _SUBAGENT_STATES: dict[str, tuple[str, str]] = {
+    "starting": ("已派发", "#d29922"),
     "queued": ("排队中", "dim"),
     "running": ("运行中", "#d29922"),
     "awaiting_review": ("待验收", "#58a6ff"),
-    "idle": ("驻留", "#58a6ff"),
+    "idle": ("已完成·驻留", "#58a6ff"),
     "completed": ("已完成", "#3fb950"),
     "closed": ("已关闭", "dim"),
     "pruned": ("已止损", "#f0883e"),
@@ -73,7 +74,7 @@ _SUBAGENT_STATES: dict[str, tuple[str, str]] = {
 
 def subagent_state(row: dict[str, Any]) -> tuple[str, str]:
     """子代理记录的展示状态：(文字, 颜色)；运行中带实时阶段。"""
-    label, color = _SUBAGENT_STATES.get(str(row.get("status")), ("无结束记录", "dim"))
+    label, color = _SUBAGENT_STATES.get(str(row.get("status")), ("结束未记录", "dim"))
     if isinstance(row.get("phase"), StatusPhase) and row.get("status") == "running":
         label = phase_label(row["phase"], row.get("detail", ""))
     return label, color

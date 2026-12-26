@@ -15,6 +15,12 @@ _DECISIONS = {
     "branch_router": "判断信号去向",
     "goal_eval": "验收本轮目标",
 }
+_SIGNALS = {
+    "branch_steer": "收到指令",
+    "branch_signal": "收到信号",
+    "branch_escalation": "收到升级信号",
+    "branch_review": "收到验收退回意见",
+}
 _END = {
     "subagent/completed": "completed",
     "branch/completed": "completed",
@@ -54,6 +60,8 @@ class SessionTree:
         self._returned = 0
         self._received: set[tuple[str, str, int]] = set()
         self._decisions: dict[str, dict[str, Any]] = {}
+        self._signals: dict[str, str] = {}
+        self._routers: dict[str, str] = {}
 
     def read(self, store: SessionStore, session_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -115,15 +123,23 @@ class SessionTree:
             target = _text(raw.get("branch_id"))
             sender = _text(raw.get("sender"))
             if target and sender:
-                title = "收到验收退回意见" if raw.get("kind") == "branch_review" else "收到信号"
+                signal_kind = _text(raw.get("kind"))
                 self._add(
                     "signal",
                     target,
-                    title,
+                    _SIGNALS.get(signal_kind, "收到消息"),
                     sources=[sender],
                     step=_number(raw.get("step")),
+                    method=signal_kind,
                     summary=f"来源 · {sender}",
                 )
+        elif kind == "branch/signal":
+            signal_id = _text(raw.get("signal_id"))
+            source = _text(raw.get("source_branch"))
+            if signal_id and source:
+                self._signals[signal_id] = source
+        elif kind == "branch/routed":
+            self._routed(raw)
         elif kind in ("decision/started", "decision/completed"):
             self._decision(kind, raw)
         elif kind == "branch/received":
@@ -221,6 +237,8 @@ class SessionTree:
                 "model": _text(raw.get("model")),
                 "step": _number(raw.get("step")),
             }
+            if router_id := _text(raw.get("router_id")):
+                self._routers[router_id] = key
             sources = raw.get("sources")
             self._add(
                 "decision",
@@ -256,6 +274,53 @@ class SessionTree:
                 summary=summary,
                 model=start["model"],
             )
+
+    def _routed(self, raw: dict[str, Any]) -> None:
+        """旧日志没有决策事件时，用路由结果补一条可证实的路由判断。"""
+        router_id = _text(raw.get("router_id"))
+        if not router_id or router_id in self._routers:
+            return
+        signal_ids = raw.get("signal_ids")
+        sources: list[str] = []
+        for signal_id in signal_ids if isinstance(signal_ids, list) else []:
+            source = self._signals.get(_text(signal_id))
+            if source and source not in sources:
+                sources.append(source)
+        raw_delivered = raw.get("delivered")
+        delivered = (
+            [_text(item) for item in raw_delivered if _text(item)]
+            if isinstance(raw_delivered, list)
+            else []
+        )
+        escalated = raw.get("escalated") is True
+        parts: list[str] = []
+        if delivered:
+            parts.append(f"投递 {'、'.join(delivered)}")
+        if escalated:
+            parts.append("升级主干")
+        if not parts:
+            parts.append("未投递")
+        if reason := _text(raw.get("reason")):
+            parts.append(reason)
+        start = {
+            "kind": "branch_router",
+            "decision_id": f"router:{router_id}",
+            "mode": _text(raw.get("mode")),
+            "parent": "trunk",
+            "model": "",
+            "sources": sources,
+        }
+        self._decision("decision/started", start)
+        self._decision(
+            "decision/completed",
+            {
+                **start,
+                "status": "completed",
+                "summary": _text(" · ".join(parts)),
+                "duration_ms": _number(raw.get("latency_ms")),
+                "returned": bool(delivered or escalated),
+            },
+        )
 
     def _join(self, raw: dict[str, Any]) -> None:
         receiver = _text(raw.get("branch_id")) or "trunk"

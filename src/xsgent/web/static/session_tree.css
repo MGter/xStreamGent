@@ -14,6 +14,8 @@
 .st-scroll .agent { color: var(--green); }
 .st-scroll .worktree { color: var(--purple); }
 .st-scroll .decision { color: var(--yellow); }
+.st-scroll path.signal { color: var(--accent); }
+.st-scroll rect.apply { color: var(--green); }
 .st-scroll path { fill: none; stroke-linecap: round; }
 .st-scroll path.decision { stroke-dasharray: 3 4; }
 .st-scroll .hollow { fill: var(--surface); }
@@ -25,7 +27,21 @@
 .st-tree button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .st-tree .st-row { display: block; width: 100%; height: 44px; padding: 3px 8px; border-radius: 6px; }
 .st-row.turn { border-top: 1px solid var(--line); color: var(--blue); }
+.st-row.signal { color: var(--accent); }
 .st-row[aria-pressed=true] { box-shadow: inset 3px 0 var(--primary); }
+.st-legend { flex: none; border-bottom: 1px solid var(--line-soft); padding: 5px 8px 6px; background: var(--card-inner); color: var(--dim); font-size: 11px; }
+.st-legend summary { cursor: pointer; color: var(--fg); font-size: 12px; user-select: none; }
+.st-keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 8px; margin-top: 5px; }
+.st-key { display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-glyph { flex: none; font-style: normal; color: var(--dim); }
+.st-glyph.trunk { color: var(--blue); }
+.st-glyph.agent { color: var(--green); }
+.st-glyph.worktree { color: var(--purple); }
+.st-glyph.decision { color: var(--yellow); }
+.st-glyph.signal { color: var(--accent); }
+.st-glyph.apply { color: var(--green); }
+.st-glyph.join { color: var(--green); }
+.st-tree .st-legend-note { display: block; margin-top: 5px; line-height: 1.45; color: var(--dim); white-space: normal; }
 .st-row span, .st-row small, .st-row { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .st-tree small { display: block; color: var(--dim); font-size: 11px; line-height: 16px; }
 .st-empty { padding: 12px; color: var(--dim); }
