@@ -1,7 +1,8 @@
 """项目上下文：项目指令文件（AGENTS.md / XSGENT.md）与运行环境信息。
 
 - 项目指令：``~/.xsgent/AGENTS.md``（全局）+ 从仓库根（没有 git 时为工作区）到工作区路径上
-  每一级目录里的 ``AGENTS.md`` / ``XSGENT.md``，按“全局 → 根 → 子目录”拼接。每轮重读，改完即生效。
+  每一级目录里的 ``AGENTS.md`` / ``XSGENT.md``，按“全局 → 根 → 子目录”拼接。
+  首轮冻结，后续按指纹检查变更。
   超过阈值的文件可先经模型清洗（``agent/instruction_cleaning.py``），以清洗版替代原文注入。
 - 环境信息：日期、平台、工作区、git 分支与工作树状态摘要。会话内采集一次后缓存，
   避免每轮跑 git，也让系统提示词前缀保持稳定（利于提示词缓存）。
@@ -15,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from stat import S_ISREG
 
 from xsgent.config import xsgent_home
 from xsgent.winconsole import hidden_window_kwargs
@@ -32,6 +34,13 @@ class InstructionFile:
     text: str
     truncated: bool
     cleaned: bool = False  # True 表示 text 是清洗后的版本（见 agent/instruction_cleaning.py）
+
+
+@dataclass(frozen=True)
+class InstructionFingerprint:
+    """指令文件集合的轻量 stat 指纹，不包含正文内容。"""
+
+    entries: tuple[tuple[str, int, int], ...]
 
 
 @dataclass(frozen=True)
@@ -73,8 +82,8 @@ def find_repo_root(cwd: Path) -> Path | None:
     return None
 
 
-def collect_instruction_sources(cwd: Path, home: Path | None = None) -> list[InstructionSource]:
-    """按“全局 → 仓库根 → … → 工作区”顺序读取项目指令文件原文（跳过空文件与重复文件）。"""
+def instruction_candidate_paths(cwd: Path, home: Path | None = None) -> list[Path]:
+    """返回全局到工作区链上的所有候选指令文件路径，并按顺序去重。"""
     workspace = cwd.resolve()
     top = find_repo_root(workspace) or workspace
     chain = [workspace, *workspace.parents]
@@ -86,15 +95,33 @@ def collect_instruction_sources(cwd: Path, home: Path | None = None) -> list[Ins
     for directory in directories:
         candidates.extend(directory / name for name in INSTRUCTION_FILENAMES)
 
+    return list(dict.fromkeys(candidates))
+
+
+def stat_instruction_files(cwd: Path, home: Path | None = None) -> InstructionFingerprint:
+    """仅 stat 存在的候选指令文件，返回确定性轻量指纹。"""
+    entries: list[tuple[str, int, int]] = []
+    for path in instruction_candidate_paths(cwd, home):
+        try:
+            stat = path.stat()
+            if S_ISREG(stat.st_mode):
+                entries.append((str(path.resolve()), stat.st_mtime_ns, stat.st_size))
+        except (OSError, RuntimeError):
+            continue
+    return InstructionFingerprint(tuple(entries))
+
+
+def collect_instruction_sources(cwd: Path, home: Path | None = None) -> list[InstructionSource]:
+    """按“全局 → 仓库根 → … → 工作区”顺序读取项目指令文件原文（跳过空文件与重复文件）。"""
     found: list[InstructionSource] = []
     seen: set[Path] = set()
-    for path in candidates:
+    for path in instruction_candidate_paths(cwd, home):
         try:
             resolved = path.resolve()
             if resolved in seen or not resolved.is_file():
                 continue
             raw = resolved.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         seen.add(resolved)
         if raw.strip():

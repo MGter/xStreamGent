@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio  # 同一轮的多个一次性子代理并发执行
 import contextlib  # 蜂群收尾时忽略记录失败
 import contextvars  # 并行工具批内的审批等待墙钟区间跟踪
+import difflib
 import hashlib  # 计算提示词与工具 Schema 哈希
 import json  # 解析模型给的原始参数以校验升权字段
 import logging  # 运行日志（见 xsgent/logs.py）
@@ -201,11 +202,15 @@ from xsgent.llm import (  # 模型客户端和流式事件类型
     TurnComplete,
 )
 from xsgent.logs import get_logger, preview  # 运行日志
-from xsgent.persona import persona_prompt_note  # ~/.xsgent/SOUL.md 与 USER.md
+from xsgent.persona import (  # ~/.xsgent/SOUL.md 与 USER.md
+    persona_prompt_note,
+    stat_persona_files,
+)
 from xsgent.project_context import (  # AGENTS.md 项目指令与环境信息
     agents_md_bootstrap_note,
     environment_note,
     project_instructions_note,
+    stat_instruction_files,
 )
 from xsgent.prompt import build_system_prompt, permission_prompt_text  # 系统提示词与权限说明
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool  # 任务活动
@@ -564,6 +569,8 @@ def _project_note(
     depth: int,
     registry: ToolRegistry | None = None,
     cleaning: InstructionCleaning | None = None,
+    *,
+    previous: str | None = None,
 ) -> str | None:
     """项目指令；顶层代理在项目缺 AGENTS.md 时追加“先写 AGENTS.md”的要求（子代理不管）。
 
@@ -582,6 +589,9 @@ def _project_note(
     else:
         note = project_instructions_note(root, replacements=cached_replacements(root, cleaning))
         bootstrap = agents_md_bootstrap_note(root) if depth == 0 else None
+        # 删除最后一份本地指令时，不因仍有全局指令或处于 Git 仓库就要求重新建档。
+        if previous is not None and bootstrap and not previous.endswith(bootstrap):
+            bootstrap = None
     if note and bootstrap:
         return note + bootstrap
     return note or bootstrap
@@ -661,9 +671,11 @@ def _session_instructions(
     if persist:
         frozen = note or ""
         session.instructions_snapshot = (workspace, frozen)
+        session.notified_instructions_text = frozen
+        session.notified_instructions_hash = hashlib.sha256(frozen.encode()).hexdigest()
         session.record_telemetry(
             "session/instructions",
-            {"workspace": workspace, "note": frozen},
+            {"workspace": workspace, "note": frozen, "sha256": session.notified_instructions_hash},
         )
     return note
 
@@ -677,7 +689,11 @@ def _session_persona(session: Session, *, persist: bool) -> str | None:
     if persist:
         frozen = note or ""
         session.persona_snapshot = frozen
-        session.record_telemetry("session/persona", {"note": frozen})
+        session.notified_persona_text = frozen
+        session.notified_persona_hash = hashlib.sha256(frozen.encode()).hexdigest()
+        session.record_telemetry(
+            "session/persona", {"note": frozen, "sha256": session.notified_persona_hash}
+        )
     return note
 
 
@@ -2138,11 +2154,18 @@ class Agent:
         """冻结或复用会话级系统提示词快照，拼装本轮系统提示词。"""
         workspace = _workspace_key(self._registry)
         environment = _session_environment(self._registry, session, persist=True)
+        monitor = session.depth == 0 and session.remote is None and self._registry.remote is None
         if session.instructions_snapshot is None or session.instructions_snapshot[0] != workspace:
+            # 先取指纹，清洗期间若文件又有变化，下一次检查仍能发现。
+            session.instructions_fp = (
+                stat_instruction_files(self._registry.root) if monitor else None
+            )
             await self._prepare_instructions(session)
         instructions = _session_instructions(
             self._registry, session, self._instruction_cleaning, persist=True
         )
+        if session.persona_snapshot is None and monitor:
+            session.persona_fp = stat_persona_files()
         persona = _session_persona(session, persist=True)
         available_tools = _available_tools_for(session, self._registry)
         shell = available_tools is None or "run_command" in available_tools
@@ -2170,6 +2193,122 @@ class Agent:
             )
         self._last_system_prompt = prompt
         return prompt
+
+    @staticmethod
+    def _delta_body(previous: str, latest: str, cleared: str) -> tuple[str, str]:
+        """按变更大小选择 unified diff、完整正文或清空说明。"""
+        if not latest:
+            return "cleared", cleared
+        if previous:
+            diff = "\n".join(
+                difflib.unified_diff(
+                    previous.splitlines(),
+                    latest.splitlines(),
+                    fromfile="previous",
+                    tofile="current",
+                    lineterm="",
+                )
+            )
+            if diff and len(diff) <= 1500 and len(diff) <= int(len(latest) * 0.8):
+                return "diff", f"```diff\n{diff}\n```"
+        return "full", latest
+
+    async def _sync_instructions_notice(self, session: Session) -> None:
+        """检测项目指令正文变化并以追加通知通报，不改写冻结 system prompt。"""
+        if (
+            session.depth > 0
+            or session.remote is not None
+            or self._registry.remote is not None
+            or session.instructions_snapshot is None
+            or session.instructions_snapshot[0] != _workspace_key(self._registry)
+        ):
+            return
+        fingerprint = stat_instruction_files(self._registry.root)
+        if session.instructions_fp == fingerprint:
+            return
+        if self._instruction_cleaning is not None:
+            await self._prepare_instructions(session)
+        previous = session.notified_instructions_text
+        if previous is None:
+            previous = session.instructions_snapshot[1]
+        latest = (
+            _project_note(
+                self._registry.root,
+                session.depth,
+                self._registry,
+                self._instruction_cleaning,
+                previous=previous,
+            )
+            or ""
+        )
+        digest = hashlib.sha256(latest.encode()).hexdigest()
+        previous_hash = (
+            session.notified_instructions_hash or hashlib.sha256(previous.encode()).hexdigest()
+        )
+        if digest == previous_hash:
+            session.instructions_fp = fingerprint
+            return
+        mode, body = self._delta_body(
+            previous,
+            latest,
+            "项目指令文件（AGENTS.md / XSGENT.md）已移除或清空，"
+            "系统提示词中原 # Project instructions 段落不再适用。",
+        )
+        text = (
+            "[项目指令已更新] 磁盘上的项目指令文件（AGENTS.md / XSGENT.md）已变更，"
+            "即日起以以下更新为准（系统提示词前缀保持冻结以维持缓存）：\n"
+            f"{body}"
+        )
+        session.append_message({"role": "user", "content": f"[系统通知] {text}"})
+        session.record_instructions_notified(session.instructions_snapshot[0], digest, latest)
+        session.instructions_fp = fingerprint
+        session.record_telemetry(
+            "turn/instructions_notice",
+            {"step": self._current_step, "mode": mode, "sha256": digest, "chars": len(text)},
+        )
+        self._on_notice("检测到项目指令变更，已向模型增量通报（前缀缓存未失效）。")
+
+    def _sync_persona_notice(self, session: Session) -> None:
+        """检测人设正文变化并以追加通知通报，不改写冻结 system prompt。"""
+        if (
+            session.depth > 0
+            or session.remote is not None
+            or self._registry.remote is not None
+            or session.persona_snapshot is None
+        ):
+            return
+        fingerprint = stat_persona_files()
+        if session.persona_fp == fingerprint:
+            return
+        latest = persona_prompt_note() or ""
+        digest = hashlib.sha256(latest.encode()).hexdigest()
+        previous = session.notified_persona_text
+        if previous is None:
+            previous = session.persona_snapshot
+        previous_hash = (
+            session.notified_persona_hash or hashlib.sha256(previous.encode()).hexdigest()
+        )
+        if digest == previous_hash:
+            session.persona_fp = fingerprint
+            return
+        mode, body = self._delta_body(
+            previous,
+            latest,
+            "人设文件（SOUL.md / USER.md）已移除或清空，系统提示词中原 # Persona 段落不再适用。",
+        )
+        text = (
+            "[人设已更新] 磁盘上的人设文件（SOUL.md / USER.md）已变更，"
+            "即日起以以下更新为准（系统提示词前缀保持冻结以维持缓存）：\n"
+            f"{body}"
+        )
+        session.append_message({"role": "user", "content": f"[系统通知] {text}"})
+        session.record_persona_notified(digest, latest)
+        session.persona_fp = fingerprint
+        session.record_telemetry(
+            "turn/persona_notice",
+            {"step": self._current_step, "mode": mode, "sha256": digest, "chars": len(text)},
+        )
+        self._on_notice("检测到人设变更，已向模型增量通报（前缀缓存未失效）。")
 
     def _sync_permission_notice(self, session: Session) -> None:
         """权限相对上次通报值变化时，在对话末尾幂等追加完整权限变更通知。"""
@@ -2240,8 +2379,10 @@ class Agent:
                 f"已自动补齐上次中断遗留的 {len(recovery.repaired_call_ids)} 条工具调用记录"
                 f"{unknown_note}。"
             )
-        # 权限切换后不重写 system_prompt，而是在末尾幂等追加一次完整权威通知
+        # 权限、项目指令和人设变化都以追加通知进入末尾，不重写 system_prompt
         self._sync_permission_notice(session)
+        await self._sync_instructions_notice(session)
+        self._sync_persona_notice(session)
         # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
         session.append_message(
             cast(

@@ -67,6 +67,8 @@ from xsgent.logs import get_logger  # 运行日志
 if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟到真正发请求时
     from openai.types.chat import ChatCompletionMessageParam
 
+    from xsgent.project_context import InstructionFingerprint
+
 _log = get_logger(__name__)
 
 
@@ -426,6 +428,15 @@ class Session:
     environment_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     instructions_snapshot: tuple[str, str] | None = field(default=None, repr=False)
     persona_snapshot: str | None = field(default=None, repr=False)
+    notified_instructions_hash: str | None = field(default=None, repr=False)
+    notified_instructions_text: str | None = field(default=None, repr=False)
+    notified_persona_hash: str | None = field(default=None, repr=False)
+    notified_persona_text: str | None = field(default=None, repr=False)
+    # 每个回合会新建 Agent，文件指纹随本地会话复用，重新加载时失效。
+    instructions_fp: InstructionFingerprint | None = field(default=None, repr=False, compare=False)
+    persona_fp: tuple[tuple[str, int, int], ...] | None = field(
+        default=None, repr=False, compare=False
+    )
     permission_prompt_snapshot: str | None = field(default=None, repr=False)
     notified_permission: tuple[str, str] | None = field(default=None, repr=False)
     # 效率统计（/stats，见 agent/stats.py）：只在内存，随进程结束
@@ -567,8 +578,36 @@ class Session:
         self.environment_snapshot = None
         self.instructions_snapshot = None
         self.persona_snapshot = None
+        self.notified_instructions_hash = None
+        self.notified_instructions_text = None
+        self.notified_persona_hash = None
+        self.notified_persona_text = None
+        self.instructions_fp = None
+        self.persona_fp = None
         self.permission_prompt_snapshot = None
         self.notified_permission = None
+
+    def record_instructions_notified(self, workspace: str, digest: str, note: str) -> None:
+        """记录最近一次项目指令增量通报，重复摘要不重复落盘。"""
+        if self.notified_instructions_hash == digest:
+            return
+        self.notified_instructions_hash = digest
+        self.notified_instructions_text = note
+        self.record_telemetry(
+            "session/instructions_notified",
+            {"workspace": workspace, "sha256": digest, "note": note},
+        )
+
+    def record_persona_notified(self, digest: str, note: str) -> None:
+        """记录最近一次人设增量通报，重复摘要不重复落盘。"""
+        if self.notified_persona_hash == digest:
+            return
+        self.notified_persona_hash = digest
+        self.notified_persona_text = note
+        self.record_telemetry(
+            "session/persona_notified",
+            {"sha256": digest, "note": note},
+        )
 
     def record_permission_notified(self, state: PermissionState) -> None:
         """记录已向模型通报过的权限状态（避免跨轮重复追加权限变更通知）。"""
@@ -1410,11 +1449,26 @@ class _ReplayState:
     environment_snapshot: tuple[str, str] | None = None
     instructions_snapshot: tuple[str, str] | None = None
     persona_snapshot: str | None = None
+    notified_instructions_hash: str | None = None
+    notified_instructions_text: str | None = None
+    notified_persona_hash: str | None = None
+    notified_persona_text: str | None = None
     permission_prompt_snapshot: str | None = None
     notified_permission: tuple[str, str] | None = None
     has_run: bool = False
     last_run_at: float | None = None
     line_count: int = 0
+
+    def _reset_prompt_snapshots(self) -> None:
+        self.environment_snapshot = None
+        self.instructions_snapshot = None
+        self.persona_snapshot = None
+        self.notified_instructions_hash = None
+        self.notified_instructions_text = None
+        self.notified_persona_hash = None
+        self.notified_persona_text = None
+        self.permission_prompt_snapshot = None
+        self.notified_permission = None
 
     def clone(self) -> _ReplayState:
         return _ReplayState(
@@ -1456,6 +1510,10 @@ class _ReplayState:
             environment_snapshot=self.environment_snapshot,
             instructions_snapshot=self.instructions_snapshot,
             persona_snapshot=self.persona_snapshot,
+            notified_instructions_hash=self.notified_instructions_hash,
+            notified_instructions_text=self.notified_instructions_text,
+            notified_persona_hash=self.notified_persona_hash,
+            notified_persona_text=self.notified_persona_text,
             permission_prompt_snapshot=self.permission_prompt_snapshot,
             notified_permission=self.notified_permission,
             has_run=self.has_run,
@@ -1539,14 +1597,34 @@ class _ReplayState:
                 root, note = event.get("workspace"), event.get("note")
                 if isinstance(root, str) and isinstance(note, str):
                     self.environment_snapshot = (root, note)
-            elif kind == "session/instructions":
+            elif kind in ("session/instructions", "session/instructions_notified"):
                 root, note = event.get("workspace"), event.get("note")
                 if isinstance(root, str) and isinstance(note, str):
-                    self.instructions_snapshot = (root, note)
-            elif kind == "session/persona":
+                    if kind == "session/instructions":
+                        self.instructions_snapshot = (root, note)
+                    elif (
+                        self.instructions_snapshot is None or self.instructions_snapshot[0] != root
+                    ):
+                        continue
+                    self.notified_instructions_text = note
+                    digest = event.get("sha256")
+                    self.notified_instructions_hash = (
+                        digest
+                        if isinstance(digest, str)
+                        else hashlib.sha256(note.encode()).hexdigest()
+                    )
+            elif kind in ("session/persona", "session/persona_notified"):
                 note = event.get("note")
                 if isinstance(note, str):
-                    self.persona_snapshot = note
+                    if kind == "session/persona":
+                        self.persona_snapshot = note
+                    self.notified_persona_text = note
+                    digest = event.get("sha256")
+                    self.notified_persona_hash = (
+                        digest
+                        if isinstance(digest, str)
+                        else hashlib.sha256(note.encode()).hexdigest()
+                    )
             elif kind == "session/permission_snapshot":
                 note = event.get("note")
                 if isinstance(note, str):
@@ -1559,11 +1637,7 @@ class _ReplayState:
                 if isinstance(sandbox, str) and isinstance(approval, str):
                     self.notified_permission = (sandbox, approval)
             elif kind == "session/prompt_snapshots_cleared":
-                self.environment_snapshot = None
-                self.instructions_snapshot = None
-                self.persona_snapshot = None
-                self.permission_prompt_snapshot = None
-                self.notified_permission = None
+                self._reset_prompt_snapshots()
             elif kind == "compaction":
                 raw_summary = event.get("summary")
                 raw_boundary = event.get("boundary")
@@ -1582,11 +1656,7 @@ class _ReplayState:
                 self.compaction_summary = raw_summary.strip()
                 self.compaction_boundary = raw_boundary
                 self.compaction_count += 1
-                self.environment_snapshot = None
-                self.instructions_snapshot = None
-                self.persona_snapshot = None
-                self.permission_prompt_snapshot = None
-                self.notified_permission = None
+                self._reset_prompt_snapshots()
             elif kind == "llm/call" and event.get("status") == "ok":
                 dur = _optional_nonneg_int(event.get("duration_ms"))
                 if dur is not None and usage_history and usage_history[-1].duration_ms is None:
@@ -1813,6 +1883,10 @@ class _ReplayState:
             environment_snapshot=self.environment_snapshot,
             instructions_snapshot=self.instructions_snapshot,
             persona_snapshot=self.persona_snapshot,
+            notified_instructions_hash=self.notified_instructions_hash,
+            notified_instructions_text=self.notified_instructions_text,
+            notified_persona_hash=self.notified_persona_hash,
+            notified_persona_text=self.notified_persona_text,
             permission_prompt_snapshot=self.permission_prompt_snapshot,
             notified_permission=self.notified_permission,
             id=session_id,

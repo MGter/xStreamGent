@@ -4,7 +4,7 @@
 - SOUL.md：助手的人设、语气与行事偏好。
 - USER.md：关于用户的信息（称呼、背景、习惯）。
 
-两个 Markdown 文件每轮都重新读取并拼进系统提示词，改完下一次请求就生效。
+两个 Markdown 文件首轮冻结进系统提示词，本地主会话后续按指纹检查变更。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
@@ -53,6 +54,20 @@ def soul_path() -> Path:
 
 def user_profile_path() -> Path:
     return xsgent_home() / "USER.md"
+
+
+def stat_persona_files(home: Path | None = None) -> tuple[tuple[str, int, int], ...]:
+    """仅 stat SOUL.md 与 USER.md，返回确定性轻量指纹。"""
+    root = home if home is not None else xsgent_home()
+    entries: list[tuple[str, int, int]] = []
+    for path in (root / "SOUL.md", root / "USER.md"):
+        try:
+            stat = path.stat()
+            if S_ISREG(stat.st_mode):
+                entries.append((str(path.resolve()), stat.st_mtime_ns, stat.st_size))
+        except (OSError, RuntimeError):
+            continue
+    return tuple(entries)
 
 
 def _atomic_write(path: Path, text: str) -> None:
