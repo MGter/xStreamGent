@@ -560,9 +560,9 @@ function drawTopbar() {
       meta?.remote ? h("span.bc-remote", {}, meta.remote) : null),
     h("div.top-cluster", {},
       moreChat,
-      rightToggle,
       iconButton("palette", labelled("theme", `切换皮肤（当前：${skin.name}）`), (event) => openSkinMenu(event.currentTarget), "", "theme"),
-      iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings")));
+      iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"),
+      rightToggle));
 }
 
 function setTheme(theme) {
