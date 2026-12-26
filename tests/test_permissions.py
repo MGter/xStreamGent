@@ -12,6 +12,7 @@ from xsgent.agent.permissions import (
     SandboxMode,
     confines_to_workspace,
     decide_permission,
+    effective_child_permission,
     is_wider_mode,
 )
 
@@ -87,3 +88,34 @@ def test_mode_widening_order() -> None:
     assert not is_wider_mode(SandboxMode.READ_ONLY, SandboxMode.WORKSPACE_WRITE)
     assert is_wider_mode(SandboxMode.DANGER_FULL_ACCESS, SandboxMode.WORKSPACE_WRITE)
     assert not is_wider_mode(SandboxMode.WORKSPACE_WRITE, SandboxMode.DANGER_FULL_ACCESS)
+
+
+def test_effective_child_permission_clamps_without_deadlock() -> None:
+    """只读上限收紧更宽父权限时避免保留 never 形成死锁；其余情况保持原策略。"""
+    danger = PermissionState.from_preset("danger-full-access")
+    workspace = PermissionState.from_preset("workspace-write")
+    ro_never = PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.NEVER)
+    ws_never = PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER)
+
+    # 无 cap 直接透传
+    assert effective_child_permission(danger) == danger
+    assert effective_child_permission(workspace) == workspace
+
+    # 更宽策略 + READ_ONLY 上限：若父级 approval=never，收紧为 ASK 避免死锁
+    assert effective_child_permission(danger, sandbox_cap=SandboxMode.READ_ONLY) == PermissionState(
+        SandboxMode.READ_ONLY, ApprovalPolicy.ASK
+    )
+    assert effective_child_permission(
+        ws_never, sandbox_cap=SandboxMode.READ_ONLY
+    ) == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+    assert effective_child_permission(
+        workspace, sandbox_cap=SandboxMode.READ_ONLY
+    ) == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+
+    # 父级本就是 READ_ONLY（不比上限更宽）：原样返回，包括 custom(read-only, never)
+    assert effective_child_permission(ro_never, sandbox_cap=SandboxMode.READ_ONLY) == ro_never
+
+    # 收紧到 WORKSPACE_WRITE（非 READ_ONLY）：保留父级 approval
+    assert effective_child_permission(
+        danger, sandbox_cap=SandboxMode.WORKSPACE_WRITE
+    ) == PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER)

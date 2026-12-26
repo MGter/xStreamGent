@@ -109,8 +109,8 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
-    PermissionState,
     SandboxMode,
+    effective_child_permission,
     evaluate_permission_rules,
     is_wider_mode,
 )
@@ -1385,6 +1385,10 @@ class Agent:
         spec = handle.spawn_spec
         expert = self._features.experts.get(snap.role) if snap.role else None
         is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
+        is_read_only_role = (
+            expert is not None and expert.tools in ("inspect", "read_only")
+        ) or is_verifier
+        sandbox_cap: SandboxMode | None = SandboxMode.READ_ONLY if is_read_only_role else None
 
         child_role_kind: RoleKind
         if is_verifier:
@@ -1408,7 +1412,10 @@ class Agent:
                     child = None
             if child is None:
                 child = create_child_session(
-                    parent_session, label=snap.branch_id, session_id=snap.child_id
+                    parent_session,
+                    label=snap.branch_id,
+                    session_id=snap.child_id,
+                    sandbox_cap=sandbox_cap,
                 )
                 if snap.context_mode == "fork" and initial_messages:
                     for msg in initial_messages:
@@ -1418,7 +1425,10 @@ class Agent:
             else:
                 child.subagents = parent_session.subagents
                 child.subagent_sessions = parent_session.subagent_sessions
-                child.set_permission_state(parent_session.permission)
+                child.sandbox_cap = sandbox_cap
+                child.set_permission_state(
+                    effective_child_permission(parent_session.permission, sandbox_cap=sandbox_cap)
+                )
         assert child is not None
         inherited_model, child_model, child_effort, effort_notice = self._child_model_settings(
             parent_session,
@@ -1430,9 +1440,10 @@ class Agent:
             self._on_notice(f"[{snap.branch_id}] {effort_notice}")
         if inherited_model is not None and not (spec and spec.model):
             child.set_model(inherited_model)
-        if (expert is not None and expert.tools in ("inspect", "read_only")) or is_verifier:
+        if is_read_only_role:
+            child.sandbox_cap = sandbox_cap
             child.set_permission_state(
-                PermissionState(sandbox=SandboxMode.READ_ONLY, approval=child.permission.approval)
+                effective_child_permission(parent_session.permission, sandbox_cap=sandbox_cap)
             )
         if child_effort != self._reasoning_effort:
             child.set_reasoning_effort(child_effort if child_effort is not None else "auto")

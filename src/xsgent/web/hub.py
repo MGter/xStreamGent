@@ -49,6 +49,7 @@ from xsgent.app.preferences import (
 from xsgent.app.turns import (
     EFFORT_LABELS,
     effective_effort,
+    format_child_permission_notice,
     handle_goal_command,
     handle_slash_command,
     instruction_cleaning,
@@ -1551,13 +1552,19 @@ class Hub:
 
     def _switch_permission(self, view: View, preset: str) -> None:
         """立即切换权限；回合运行中也生效：每次工具调用都现读会话权限。"""
-        if view.session.set_permission(preset) and view.running:
-            label = view.session.permission.describe()
-            view.renderer.aside(f"权限已切换为：{label}（从下一次工具调用起生效）")
-            view.permission_note = (
-                f"[系统权限变更] 我已把本会话权限切换为 {preset}，立即生效；"
-                "系统提示词里关于沙箱与审批模式的说明以此为准。"
-            )
+        if view.session.set_permission(preset, propagate=False):
+            updated, clamped = view.session.propagate_permission_to_children()
+            if view.running:
+                label = view.session.permission.describe()
+                extra = format_child_permission_notice(
+                    view.session, updated=updated, clamped=clamped
+                )
+                suffix = f"；{extra}" if extra else ""
+                view.renderer.aside(f"权限已切换为：{label}（从下一次工具调用起生效）{suffix}")
+                view.permission_note = (
+                    f"[系统权限变更] 我已把本会话权限切换为 {preset}，立即生效；"
+                    "系统提示词里关于沙箱与审批模式的说明以此为准。"
+                )
         self._synced(view.session)
 
     # ---- 审批 ----------------------------------------------------------------------

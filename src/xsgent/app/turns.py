@@ -21,6 +21,7 @@ from xsgent.agent.ask import (
     terminal_ask_responder,
 )
 from xsgent.agent.branch import (
+    TERMINAL_STATES,
     ContextMode,
     branch_tool_schemas,
     load_branch_graph_offline,
@@ -279,6 +280,42 @@ def print_permission_warning(
             f"沙箱后端 {backend.label} 只能部分强制执行："
             "硬链接别名、共享可写目录等边界可能绕过写限制。"
         )
+
+
+_INACTIVE_SUBAGENT_STATES: frozenset[str] = TERMINAL_STATES | frozenset({"unknown"})
+
+
+def format_child_permission_notice(
+    session: Session,
+    *,
+    updated: Sequence[Session] = (),
+    clamped: Sequence[Session] = (),
+) -> str:
+    """生成权限切换时活跃子分支的同步/钳制提示（无活跃受影响分支时返回空串）。"""
+
+    def _is_active(child: Session) -> bool:
+        row = session.subagents.get(child.id)
+        if row is None:
+            return True
+        return str(row.get("status") or "") not in _INACTIVE_SUBAGENT_STATES
+
+    active_updated = [child for child in updated if _is_active(child)]
+    active_clamped_ro = [
+        child
+        for child in clamped
+        if child.sandbox_cap is SandboxMode.READ_ONLY and _is_active(child)
+    ]
+    parts: list[str] = []
+    if active_updated:
+        names = ", ".join(child.label or child.id for child in active_updated)
+        parts.append(f"已同步 {len(active_updated)} 个活跃分支（{names}）")
+    if active_clamped_ro:
+        names = ", ".join(child.label or child.id for child in active_clamped_ro)
+        parts.append(
+            f"另有 {len(active_clamped_ro)} 个只读分支（{names}）保持 read-only"
+            "（如需写临时目录仍会按次审批）"
+        )
+    return "；".join(parts)
 
 
 def sandbox_backend_text(provider: SandboxProvider | None) -> str:
@@ -1524,12 +1561,15 @@ async def handle_slash_command(
             renderer.info(f"已撤销 {len(removed)} 条审批规则。")
             return session, True
         try:
-            changed = session.set_permission(argument)
+            changed = session.set_permission(argument, propagate=False)
         except ValueError as exc:
             renderer.info(str(exc))
             return session, True
         if changed:
-            renderer.info(f"权限已切换为：{session.permission.describe()}")
+            updated, clamped = session.propagate_permission_to_children()
+            extra = format_child_permission_notice(session, updated=updated, clamped=clamped)
+            suffix = f"；{extra}" if extra else ""
+            renderer.info(f"权限已切换为：{session.permission.describe()}{suffix}")
         else:
             renderer.info(f"权限未变化：{session.permission.describe()}")
         return session, True

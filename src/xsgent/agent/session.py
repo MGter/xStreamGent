@@ -33,7 +33,7 @@ import socket  # 写入者身份里的主机名
 import sys  # 按平台选文件锁实现
 import tempfile  # 判断 /tmp 等临时工作区
 import threading  # 保护索引与会话缓存并发访问
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields  # 定义数据类
 from datetime import UTC, datetime  # 创建时间戳
@@ -53,6 +53,8 @@ from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionState,
     SandboxMode,
+    effective_child_permission,
+    is_wider_mode,
 )
 from xsgent.agent.todo import TodoItem, parse_todos, todos_to_dicts
 from xsgent.config import (
@@ -225,6 +227,7 @@ _RUNTIME_ONLY_FIELDS = frozenset(
         "on_branch_usage",
         "subagents",
         "subagent_sessions",
+        "sandbox_cap",
         "store",
         "path",
         "writer_token",
@@ -497,6 +500,8 @@ class Session:
     subagents: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     # 委派树共享的子会话对象（child_id -> Session），供 TUI 实时查看子代理内部调用；只在内存
     subagent_sessions: dict[str, Session] = field(default_factory=dict, repr=False, compare=False)
+    # 子会话内存沙箱上限（如只读 verifier/explorer 设为 READ_ONLY）；不写盘
+    sandbox_cap: SandboxMode | None = field(default=None, repr=False, compare=False)
     # 压缩状态：逻辑消息 = [检查点摘要] + 原始消息[boundary:]，原始日志不删除
     raw_message_count: int = field(default=0, repr=False, compare=False)
     compaction_boundary: int = field(default=0, repr=False, compare=False)
@@ -1057,9 +1062,49 @@ class Session:
         self.permission = new_state
         return True
 
-    def set_permission(self, preset_name: str) -> bool:
-        """按预设名切换权限；未知预设名抛 ValueError。"""
-        return self.set_permission_state(PermissionState.from_preset(preset_name))
+    def propagate_permission_to_children(self) -> tuple[list[Session], list[Session]]:
+        """沿 ``parent_id`` 链按拓扑顺序把本会话权限同步给内存中已有的后代子会话。
+
+        只处理 ``self`` 的后代，绝不触碰祖先或兄弟节点；使用 ``visited`` 集合防止循环
+        ``parent_id`` 导致死循环。返回 ``(updated_children, clamped_children)``：
+        前者为权限实际发生变化的子会话列表，后者为因 ``sandbox_cap`` 被钳制而未放宽
+        到父级沙箱的子会话列表。
+        """
+        children_by_parent: dict[str, list[Session]] = {}
+        for candidate in list(self.subagent_sessions.values()):
+            if candidate.parent_id is not None:
+                children_by_parent.setdefault(candidate.parent_id, []).append(candidate)
+
+        updated: list[Session] = []
+        clamped: list[Session] = []
+        visited: set[str] = {self.id}
+        queue: deque[tuple[Session, PermissionState]] = deque([(self, self.permission)])
+        while queue:
+            parent_node, parent_effective = queue.popleft()
+            for child in children_by_parent.get(parent_node.id, ()):
+                if child.id in visited:
+                    continue
+                visited.add(child.id)
+                target = effective_child_permission(parent_effective, sandbox_cap=child.sandbox_cap)
+                if child.sandbox_cap is not None and is_wider_mode(
+                    parent_effective.sandbox, child.sandbox_cap
+                ):
+                    clamped.append(child)
+                if child.permission != target:
+                    child.set_permission_state(target)
+                    updated.append(child)
+                queue.append((child, target))
+        return updated, clamped
+
+    def set_permission(self, preset_name: str, *, propagate: bool = True) -> bool:
+        """按预设名切换权限；未知预设名抛 ValueError。
+
+        默认（``propagate=True``）在状态实际变化时同步传播给内存中已有的后代子会话。
+        """
+        changed = self.set_permission_state(PermissionState.from_preset(preset_name))
+        if changed and propagate:
+            self.propagate_permission_to_children()
+        return changed
 
     def set_title(self, title: str) -> bool:
         """设置会话标题并写入 session/title 事件；没有变化返回 False。"""
@@ -2942,6 +2987,7 @@ def create_child_session(
     *,
     label: str | None = None,
     session_id: str | None = None,
+    sandbox_cap: SandboxMode | None = None,
 ) -> Session:
     """创建挂在 parent 下的子会话（独立 JSONL；父没有 store 时只留在内存）。
 
@@ -2976,8 +3022,11 @@ def create_child_session(
             depth=depth,
             label=label,
         )
-    # 继承父级当前权限快照（只相同、不更宽）；非默认状态会写入子会话事件
-    child.set_permission_state(parent.permission)
+    child.sandbox_cap = sandbox_cap
+    # 继承父级当前权限快照（只相同、不更宽）；受 sandbox_cap 约束，避免先写宽权限再收紧
+    child.set_permission_state(
+        effective_child_permission(parent.permission, sandbox_cap=sandbox_cap)
+    )
     child.subagents = parent.subagents
     child.subagent_sessions = parent.subagent_sessions
     child.set_names(user_name=parent.user_name, agent_name=parent.agent_name)

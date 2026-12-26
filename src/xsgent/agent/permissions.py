@@ -138,6 +138,28 @@ def is_wider_mode(target: SandboxMode, current: SandboxMode) -> bool:
     return _MODE_RANK[target] > _MODE_RANK[current]
 
 
+def effective_child_permission(
+    parent: PermissionState,
+    *,
+    sandbox_cap: SandboxMode | None = None,
+) -> PermissionState:
+    """计算子会话的有效权限状态（受可选沙箱上限 ``sandbox_cap`` 约束）。
+
+    - 未设置上限或父级沙箱不比上限更宽时，直接返回 ``parent``；
+    - 否则把沙箱收紧为 ``sandbox_cap``；若此时把更宽模式收紧到 ``read-only``
+      且父级审批策略为 ``never``，则将审批策略保持为 ``ask``，避免只读沙箱
+      与 ``never`` 组合形成“既不能写临时目录也无法申请临时升权”的死锁。
+    """
+    if sandbox_cap is None or not is_wider_mode(parent.sandbox, sandbox_cap):
+        return parent
+    approval = (
+        ApprovalPolicy.ASK
+        if parent.approval is ApprovalPolicy.NEVER and sandbox_cap is SandboxMode.READ_ONLY
+        else parent.approval
+    )
+    return PermissionState(sandbox=sandbox_cap, approval=approval)
+
+
 PermissionRuleAction = Literal["allow", "ask", "deny"]
 
 

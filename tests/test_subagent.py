@@ -1269,3 +1269,53 @@ def test_branch_settings_persistence(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert loaded.max_branch_depth == 2
     assert loaded.max_active_branches == 6
     assert loaded.branch_inherit_mcp is True
+
+
+async def test_readonly_branch_under_danger_parent_uses_read_only_ask_without_pollution(
+    tmp_path: Path,
+) -> None:
+    """父级 danger-full-access 下新建只读分支不应陷入 read-only+never。"""
+    from xsgent.agent.permissions import ApprovalPolicy
+
+    features = AgentFeatures(
+        experts={
+            "verifier": ExpertSpec(name="verifier", title="验收员", description="只读验收"),
+            "explorer": ExpertSpec(
+                name="explorer", title="调研员", description="只读调研", tools="inspect"
+            ),
+            "reader": ExpertSpec(
+                name="reader", title="阅读器", description="纯只读", tools="read_only"
+            ),
+        }
+    )
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    parent.set_permission("danger-full-access")
+    llm = ScriptedLLM(
+        [
+            _tool_turn(
+                _spawn_call("v1", "验收", "只读检查", role="verifier"),
+                _spawn_call("e1", "调研", "只读调研", role="explorer"),
+                _spawn_call("r1", "阅读", "纯只读", role="reader"),
+            ),
+            _final("v1 完成"),
+            _final("e1 完成"),
+            _final("r1 完成"),
+            _final("父完成"),
+        ]
+    )
+    agent = _agent(tmp_path, parent, llm, features=features)
+    try:
+        assert await agent.run(parent, "运行只读分支") == "父完成"
+    finally:
+        await agent.aclose()
+
+    children = list(parent.subagent_sessions.values())
+    assert len(children) == 3
+    for child in children:
+        assert child.sandbox_cap is SandboxMode.READ_ONLY
+        assert child.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+        assert child.path is not None
+        events = _events(child.path)
+        assert [e["mode"] for e in events if e.get("type") == "sandbox/mode"] == ["read-only"]
+        assert [e["policy"] for e in events if e.get("type") == "approval/policy"] == []

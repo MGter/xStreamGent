@@ -20,6 +20,7 @@ from xsgent.agent.session import (  # 被测对象
     Session,
     SessionError,
     SessionStore,
+    create_child_session,
     default_sessions_dir,
     is_temp_workspace,
 )
@@ -795,3 +796,90 @@ def test_last_run_at_edge_formats_and_warm_cold_consistency(tmp_path: Path) -> N
     store.load(s_extra.id)
     after_load = {item.id: item for item in store.list_sessions(include_temp=True)}
     assert after_load[s_extra.id].last_run_at == pytest.approx(ts_old)
+
+
+def test_set_permission_propagates_to_descendants_and_respects_sandbox_cap(
+    tmp_path: Path,
+) -> None:
+    """主会话切换权限时沿 parent_id 传播给后代，钳制只读分支，不影响兄弟/祖先且防环。"""
+    store = SessionStore(tmp_path / "sessions")
+    root = store.create(tmp_path)
+    normal = create_child_session(root, label="normal")
+    grandchild = create_child_session(normal, label="grandchild")
+    ro_child = create_child_session(root, label="ro-verifier", sandbox_cap=SandboxMode.READ_ONLY)
+    ro_grandchild = create_child_session(ro_child, label="ro-sub")
+
+    for child in (normal, grandchild, ro_child, ro_grandchild):
+        root.subagent_sessions[child.id] = child
+
+    # 切到 danger-full-access：普通子/孙跟随，只读分支与它的子分支留在 read-only + ask
+    assert root.set_permission("danger-full-access") is True
+    assert normal.permission == PermissionState.from_preset("danger-full-access")
+    assert grandchild.permission == PermissionState.from_preset("danger-full-access")
+    assert ro_child.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+    assert ro_grandchild.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+
+    # 再次直接调用 propagate 返回钳制列表且不重复更新
+    updated, clamped = root.propagate_permission_to_children()
+    assert updated == []
+    assert [s.id for s in clamped] == [ro_child.id]
+
+    # 在子会话上切换权限不影响父会话和兄弟分支
+    assert normal.set_permission("read-only") is True
+    assert root.permission == PermissionState.from_preset("danger-full-access")
+    assert normal.permission == PermissionState.from_preset("read-only")
+    assert grandchild.permission == PermissionState.from_preset("read-only")
+
+    # 主会话收紧回 read-only：普通子/孙也随之收紧
+    assert root.set_permission("read-only") is True
+    assert normal.permission == PermissionState.from_preset("read-only")
+    assert grandchild.permission == PermissionState.from_preset("read-only")
+    assert ro_child.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+
+    # 人工构造 parent_id 环，确保不会死循环
+    cycle_a = Session(
+        id="20261226-000001-aaaaaa",
+        created_at="2026-12-26T00:00:01+08:00",
+        cwd=str(tmp_path),
+        parent_id=root.id,
+        root_id=root.id,
+        depth=1,
+        label="cycle-a",
+    )
+    cycle_b = Session(
+        id="20261226-000002-bbbbbb",
+        created_at="2026-12-26T00:00:02+08:00",
+        cwd=str(tmp_path),
+        parent_id=cycle_a.id,
+        root_id=root.id,
+        depth=2,
+        label="cycle-b",
+    )
+    cycle_a.parent_id = cycle_b.id
+    root.subagent_sessions[cycle_a.id] = cycle_a
+    root.subagent_sessions[cycle_b.id] = cycle_b
+    cycle_a.subagent_sessions = root.subagent_sessions
+    cycle_b.subagent_sessions = root.subagent_sessions
+    assert root.set_permission("workspace-write") is True
+    assert normal.permission == PermissionState.from_preset("workspace-write")
+    # cycle_a <-> cycle_b 与 root 断开，不会被误改，且不会死循环
+    assert cycle_a.permission == PermissionState.from_preset("workspace-write")
+    assert cycle_a.set_permission("read-only") is True
+    assert cycle_b.permission == PermissionState.from_preset("read-only")
+    assert root.permission == PermissionState.from_preset("workspace-write")
+
+
+def test_create_child_session_with_read_only_cap_avoids_danger_events(tmp_path: Path) -> None:
+    """父级为 danger-full-access 时创建只读子会话，JSONL 不应出现 danger-full-access/never。"""
+    store = SessionStore(tmp_path / "sessions")
+    parent = store.create(tmp_path)
+    parent.set_permission("danger-full-access")
+    child = create_child_session(parent, label="verify-1", sandbox_cap=SandboxMode.READ_ONLY)
+    assert child.sandbox_cap is SandboxMode.READ_ONLY
+    assert child.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+    assert child.path is not None
+    events = [json.loads(line) for line in child.path.read_text(encoding="utf-8").splitlines()]
+    sandbox_modes = [e["mode"] for e in events if e.get("type") == "sandbox/mode"]
+    approval_policies = [e["policy"] for e in events if e.get("type") == "approval/policy"]
+    assert sandbox_modes == ["read-only"]
+    assert approval_policies == []

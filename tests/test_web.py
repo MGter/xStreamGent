@@ -368,6 +368,56 @@ async def test_permission_switch_applies_during_a_running_turn(
         assert not view.queue and not view.permission_note
 
 
+async def test_permission_switch_notes_active_readonly_and_synced_children(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行中切换权限时提示活跃只读分支保持 read-only 及已同步分支，不报已完成历史分支。"""
+    from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
+    from xsgent.agent.session import create_child_session
+
+    gate = asyncio.Event()
+    monkeypatch.setattr(hub_module, "_run_agent_turn", _turn(gate=gate))
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        await browser.call("input", session=session, text="慢任务")
+        view = site.hub.views[session]
+        parent = view.session
+
+        normal = create_child_session(parent, label="phase1-delta")
+        active_ro = create_child_session(
+            parent, label="verify-active", sandbox_cap=SandboxMode.READ_ONLY
+        )
+        done_ro = create_child_session(
+            parent, label="verify-done", sandbox_cap=SandboxMode.READ_ONLY
+        )
+        for child, status in (
+            (normal, "running"),
+            (active_ro, "running"),
+            (done_ro, "completed"),
+        ):
+            parent.subagent_sessions[child.id] = child
+            parent.subagents[child.id] = {
+                "child_id": child.id,
+                "label": child.label,
+                "status": status,
+            }
+
+        await browser.call("input", session=session, text="/permission danger-full-access")
+
+        assert normal.permission == PermissionState.from_preset("danger-full-access")
+        assert active_ro.permission == PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
+        asides = [
+            str(item.data.get("text", ""))
+            for item in view.renderer.items
+            if item.kind == "system"
+        ]
+        assert any("phase1-delta" in text and "verify-active" in text for text in asides)
+        assert all("verify-done" not in text for text in asides)
+        assert any("read-only" in text and "按次审批" in text for text in asides)
+        gate.set()
+        await browser.finished()
+
+
 async def test_interjection_does_not_split_the_answer(site: Site) -> None:
     """流式输出途中的插话提示不能把一段回答切成两块，否则 Markdown 会断开。"""
     async with site.browser() as browser:
