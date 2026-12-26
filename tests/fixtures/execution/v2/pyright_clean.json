@@ -1,0 +1,12 @@
+{
+  "version": "1.1.380",
+  "time": "1700000000",
+  "generalDiagnostics": [],
+  "summary": {
+    "filesAnalyzed": 2,
+    "errorCount": 0,
+    "warningCount": 0,
+    "informationCount": 0,
+    "timeInSec": 0.01
+  }
+}

@@ -1,0 +1,32 @@
+[
+  {
+    "code": "F841",
+    "message": "`value` is assigned to but never used",
+    "filename": "src/app.py",
+    "location": {
+      "row": 4,
+      "column": 5
+    },
+    "end_location": {
+      "row": 4,
+      "column": 10
+    },
+    "fix": null,
+    "url": "https://docs.astral.sh/ruff/rules/unused-variable"
+  },
+  {
+    "code": "E501",
+    "message": "Line too long (120 > 100)",
+    "filename": "src/app.py",
+    "location": {
+      "row": 1,
+      "column": 1
+    },
+    "end_location": {
+      "row": 1,
+      "column": 120
+    },
+    "fix": null,
+    "url": "https://docs.astral.sh/ruff/rules/line-too-long"
+  }
+]

@@ -1,0 +1,32 @@
+[
+  {
+    "code": "F401",
+    "message": "`os` imported but unused",
+    "filename": "src/app.py",
+    "location": {
+      "row": 1,
+      "column": 8
+    },
+    "end_location": {
+      "row": 1,
+      "column": 10
+    },
+    "fix": null,
+    "url": "https://docs.astral.sh/ruff/rules/unused-import"
+  },
+  {
+    "code": "F841",
+    "message": "`value` is assigned to but never used",
+    "filename": "src/app.py",
+    "location": {
+      "row": 3,
+      "column": 5
+    },
+    "end_location": {
+      "row": 3,
+      "column": 10
+    },
+    "fix": null,
+    "url": "https://docs.astral.sh/ruff/rules/unused-variable"
+  }
+]

@@ -1,0 +1,34 @@
+{
+  "contract": "execution-result-v2",
+  "fixtures_version": 2,
+  "cases": {
+    "C1": {
+      "description": "全完成零问题 -> clean",
+      "ruff": "ruff_clean.json",
+      "pyright": "pyright_clean.json"
+    },
+    "C2": {
+      "description": "超时且问题列表为空 -> unknown 而非 clean"
+    },
+    "C3": {
+      "description": "一个工具已发现问题、另一个超时 -> 保留已知错误并标明未完成",
+      "ruff": "ruff_issue.json"
+    },
+    "C4": {
+      "description": "进程退出码 0 但输出明确报告测试失败 -> 失败用例 + 状态不一致",
+      "pytest": "pytest_masked_failure.txt"
+    },
+    "C5": {
+      "description": "必需工具缺失/输出不可解析 -> 受影响检查 + 恢复建议 + 证据引用",
+      "ruff_unparsable": "ruff_unparsable.txt"
+    },
+    "C6": {
+      "description": "未改动文件中的新错误计入总数并展示",
+      "pyright": "pyright_new_outside.json"
+    },
+    "C7": {
+      "description": "旧版结果缺少执行状态且无法补证 -> 明示未知并允许按新协议重跑",
+      "legacy": "legacy_v1_result.json"
+    }
+  }
+}
