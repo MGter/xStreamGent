@@ -3,6 +3,15 @@
 ## 项目
 `xsgent`：从零实现的命令行编码 agent（Python ≥ 3.12，src 布局）。入口 `xsgent.cli:main`（`pyproject.toml` 的 `[project.scripts]`）。
 
+## 架构红线与改动对应表
+- **分层单向依赖（L0 → L1 → L2 → L3 → L4）**：L0（`paths`/`config`/`llm` 等）不得 import L1+；`agent/`（L1）不得 import `app/`/`extensions/`/`cli`/`tui`/`web`；`app/`（L3）不得 import UI 层；`tui/` 与 `web/` 不得互相导入。
+- **单一数据源**：核心会话/命令/设置/权限/分支逻辑归属 L1/L3，CLI / TUI / Web / Desktop 四端不各自实现平行业务逻辑。
+- **债务白名单只减不增**：`tests/test_layering.py` 中 `KNOWN_R1_DEBT` / `KNOWN_R3_DEBT` / `KNOWN_R4_DEBT` 严禁新增条目；清除存量依赖后须同步删条目。
+- **改动 → 必跑守卫**：
+  - 改 `src/xsgent/app/`、`agent/`、`tui/`、`web/`、`config.py`、`persona.py` → 必跑 `uv run pytest -q tests/test_layering.py`
+  - 改 `permissions.py`、`settings.py`、`renderer.py`、`agent/branch/engine.py` 等共享核心层 → 改前先列下游消费点与受影响测试；并行委派时默认开 `branch_spawn(verify=true, acceptance=...)`
+  - 改版本号或新增 `docs/designs/` / `docs/decisions/` → 同步核对 `pyproject.toml` 与 `src/xsgent/__init__.py`，且编号不得撞车
+
 ## 目录
 - `src/xsgent/paths.py`：L0 基础路径（`xsgent_home()`）与身份环境变量常量（打破 `config ↔ persona` 循环依赖）。
 - `src/xsgent/app/`：L3 应用服务层，供 CLI/TUI/Web 共用（`turns.py` 回合编排、`commands.py` 斜杠命令、`branch_tree.py` 只读 worktree 分支树聚合、`git_graph.py` Git 历史泳道、`settings.py` 两阶段原子设置保存、`preferences.py` 界面偏好、`providers.py` 模型来源、`renderer.py` 渲染协议、`scheduler.py` 调度、`audit/` 审计、`view/` 无 UI 依赖的展示辅助含 `stats_view.py`）。
@@ -15,7 +24,7 @@
 - `src/xsgent/terminal.py`：TUI 与 Web 共用的 PTY 终端后端。
 - `src/xsgent/extensions/`：扩展层（插件、skill、hooks、MCP 客户端）。
 - `src/xsgent/remote/`：`--remote` 经 SSH 映射远端工作区。
-- `tests/`：pytest 测试（`test_tui.py` 以无头 Textual `run_test` 驱动 TUI，`test_layering.py` 静态分层守卫，`test_settings_atomic.py` 原子设置测试）。
+- `tests/`：pytest 测试（`test_tui.py` 以无头 Textual `run_test` 驱动 TUI，`test_layering.py` 静态分层守卫，`test_architecture_contracts.py` 版本/文档编号/branch 包导出单源契约，`test_settings_atomic.py` 原子设置测试）。
 - `scripts/`：`package.sh` 打包、`install.sh` 随包分发的安装脚本。
 - `evals/`：评测任务与运行脚本 `evals/run.py`。
 - `docs/`：需求、架构总览（`architecture/`）、决策（`decisions/`）、设计（`designs/`）、调研（`research/`）。
@@ -34,3 +43,5 @@
 - 注释、docstring、用户可见文案用中文；测试命名描述行为，`test_tui` 中用例常带中文 docstring。
 - 架构/行为决策记录在 `docs/decisions/`（编号递增）与 `docs/designs/`。
 - 版本号采用 SemVer 维护：`pyproject.toml` 与 `src/xsgent/__init__.py`（`__version__`）保持同步，功能升级递进 minor、修复与打磨递进 patch。
+- 修改共享层/公共协议前，先用 `explorer` 或符号工具枚举下游消费点、调用链与受影响测试，避免局部通过而破坏下游。
+- **大文件止血**：不继续向超长文件（`agent/loop.py`、`agent/session.py`、`agent/output_filter.py`、`agent/tools.py`）堆叠新特性，新能力拆入独立模块；编辑超长文件优先用 `outline` / `read_symbol` 定位。

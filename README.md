@@ -179,7 +179,8 @@
   `~/.claude/skills`、`~/.codex/skills` 及 `~/.xsgent/skills.json` 的 `extra_dirs`），
   见 [决策 0028](docs/decisions/0028-global-name-and-expert-skill-picker.md)
 - [x] `/swarm [-n 4] <目标>` 蜂群：共享任务板 + 常驻 worker 领取任务（空闲零 token、@ 唤醒、
-  失败自动释放重领）+ verifier 验收 + worktree 隔离与合并
+  失败自动释放重领）+ verifier 验收 + worktree 隔离与合并；`verify=true` 必须附具体 `acceptance`，
+  verifier 只核验收意图与熵增、不重跑已报告的全量检查，见[决策 0037](docs/decisions/0037-verification-phase01-implementation.md)
 - [x] 项目还没有 `AGENTS.md` 时，系统提示词要求顶层代理在动手做第一个改代码的任务前先探索仓库、
   写一份 `AGENTS.md`（项目概况、目录、构建/测试命令、约定）；纯问答不触发，子代理不触发
 
@@ -315,7 +316,7 @@ xStreamGent/
 ├── evals/            # M3
 └── docs/
     ├── decisions/    # 每个关键取舍写一页
-    └── designs/      # 尚未实现的设计稿
+    └── designs/      # 设计稿（规划与已实施设计）
 ```
 
 ## CLI 模式
