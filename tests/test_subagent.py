@@ -473,7 +473,9 @@ async def test_branch_timeout_releases_slot(tmp_path: Path) -> None:
             _final("父完成"),
         ]
     )
-    agent = _agent(tmp_path, parent, llm, max_active_branches=1, branch_timeout_seconds=0.05)
+    # 超时值要覆盖子分支启动（工具多时构建工具 schema 与子会话有开销）后真正进入 LLM 的耗时，
+    # 否则子分支会在拿到假 LLM 的 HANG 之前就被取消，剧本条目错位。
+    agent = _agent(tmp_path, parent, llm, max_active_branches=1, branch_timeout_seconds=0.5)
     try:
         answer = await agent.run(parent, "任务")
     finally:

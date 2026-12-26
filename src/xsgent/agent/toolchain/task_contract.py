@@ -139,9 +139,7 @@ class TaskContract(BaseModel):
     def _validate_task_id(cls, value: str) -> str:
         text = value.strip()
         if not _TASK_ID_RE.fullmatch(text):
-            raise ValueError(
-                "task_id 只能包含字母、数字、点、下划线和连字符，且以字母或数字开头"
-            )
+            raise ValueError("task_id 只能包含字母、数字、点、下划线和连字符，且以字母或数字开头")
         return text
 
     @field_validator("goal", "base_commit", "contract")
@@ -427,9 +425,7 @@ def parallel_groups(
     allow_missing_dependencies: bool = False,
 ) -> list[list[str]]:
     """返回可并行执行的任务分组（同组互不依赖，前置分组必须先完成）。"""
-    return build_task_graph(
-        contracts, allow_missing_dependencies=allow_missing_dependencies
-    ).groups
+    return build_task_graph(contracts, allow_missing_dependencies=allow_missing_dependencies).groups
 
 
 def acceptance_items_of(contracts: Sequence[TaskContract]) -> list[str]:
