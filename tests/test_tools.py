@@ -57,6 +57,11 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "command_kill",
         "diagnose",
         "verify",
+        "task_contract_plan",
+        "merge_queue_submit",
+        "merge_queue_process",
+        "merge_queue_status",
+        "merge_queue_deliver",
     }
 
     # read_file 的参数 Schema 里有 path 字段
