@@ -1,0 +1,33 @@
+[
+  {
+    "code": "F401",
+    "message": "`os` imported but unused",
+    "filename": "src/app.py",
+    "location": {
+      "row": 1,
+      "column": 8
+    },
+    "end_location": {
+      "row": 1,
+      "column": 10
+    },
+    "fix": {
+      "applicability": "safe",
+      "message": "Remove unused import: `os`",
+      "edits": [
+        {
+          "content": "",
+          "location": {
+            "row": 1,
+            "column": 1
+          },
+          "end_location": {
+            "row": 1,
+            "column": 11
+          }
+        }
+      ]
+    },
+    "url": "https://docs.astral.sh/ruff/rules/unused-import"
+  }
+]
