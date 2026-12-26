@@ -936,3 +936,69 @@ async def test_recovery_tools_registration_and_handlers(tmp_path: Path) -> None:
     assert forked["compared"] is False
     assert len(forked["paths"]) == 2
     assert len(forked["acceptance_fingerprint"]) == 64
+
+
+async def test_fork_acceptance_runner_keeps_caller_sandbox_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认分叉验收器沿用调用方只读沙箱模式，并把工作区根切到被验收路径。"""
+    from types import SimpleNamespace
+
+    from xsgent.agent.permissions import SandboxMode
+    from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
+    from xsgent.agent.toolchain import fork as fork_module
+    from xsgent.agent.toolchain.checkpoint import Checkpoint
+    from xsgent.agent.toolchain.contract import Coverage, ExecutionState, Verdict
+    from xsgent.agent.toolchain.fork import (
+        ForkAcceptanceRequest,
+        ForkPath,
+        ToolchainForkAcceptanceRunner,
+    )
+
+    seen: list[ToolContext] = []
+
+    async def fake_verify(request: Any, context: ToolContext) -> Any:
+        del request
+        seen.append(context)
+        return SimpleNamespace(
+            issues=(),
+            execution=ExecutionState.COMPLETED,
+            coverage=Coverage.COMPLETE,
+            verdict=Verdict.CLEAN,
+            inconsistent=False,
+            checks=(),
+            evidence_ref=None,
+            snapshot="snap",
+        )
+
+    monkeypatch.setattr(fork_module, "run_verify", fake_verify)
+    workspace = tmp_path / "path-a"
+    workspace.mkdir()
+    request = ForkAcceptanceRequest(
+        checkpoint_id="cp-0001",
+        checkpoint=Checkpoint(
+            checkpoint_id="cp-0001",
+            position="independent_verification_passed",
+            created_at="2026-12-26T00:00:00Z",
+            candidate_commit="abc123",
+        ),
+        path=ForkPath(path_id="path-1", label="path-a", workspace=str(workspace)),
+        acceptance_items=["C1"],
+        criteria={},
+        acceptance_fingerprint="f" * 64,
+        root=tmp_path,
+    )
+    readonly = ToolContext(
+        root=tmp_path,
+        confine=True,
+        policy=SandboxExecutionPolicy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path),
+    )
+    runner = ToolchainForkAcceptanceRunner(context=readonly, targets=["tests"])
+    outcome = await runner(request)
+    assert outcome.passed is True
+    assert len(seen) == 1
+    assert seen[0].root == workspace.resolve()
+    assert seen[0].confine is True
+    assert seen[0].policy is not None
+    assert seen[0].policy.mode is SandboxMode.READ_ONLY
+    assert seen[0].policy.workspace_root == workspace.resolve()

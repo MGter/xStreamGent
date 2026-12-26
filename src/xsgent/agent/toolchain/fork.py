@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -453,12 +453,20 @@ class ToolchainForkAcceptanceRunner:
     async def __call__(self, request: ForkAcceptanceRequest) -> ForkOutcome:
         from xsgent.agent.tools import ToolContext
 
-        base_root = Path(request.path.workspace) if request.path.workspace else request.root
+        base_root = (
+            Path(request.path.workspace).resolve()
+            if request.path.workspace
+            else Path(request.root).resolve()
+        )
         base = self.context
         if isinstance(base, ToolContext):
+            # 沿用调用方的沙箱模式（只读仍只读）并把工作区根切到被验收路径，
+            # 避免漏带 policy 时按 confine 退化为可写策略而绕过只读限制。
+            policy = replace(base.effective_policy, workspace_root=base_root)
             context = ToolContext(
                 root=base_root,
                 confine=base.confine,
+                policy=policy,
                 provider=base.provider,
                 spill_dir=base.spill_dir,
             )
