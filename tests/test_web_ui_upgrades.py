@@ -844,6 +844,58 @@ async def test_pinned_sessions_preferences_and_hub_rpc(site: Site) -> None:
         assert "归档" in err_arch["error"]
 
 
+async def test_sessions_list_last_run_ignores_open_and_rename(site: Site) -> None:
+    """sessions.list 返回 lastRun：切会话/重命名不改变 lastRun，空白会话为 None。"""
+    from datetime import datetime
+
+    async with site.browser() as browser:
+        s_old = (await browser.call("session.new", cwd=str(site.root)))["meta"]["id"]
+        s_new = (await browser.call("session.new", cwd=str(site.root)))["meta"]["id"]
+        s_blank = (await browser.call("session.new", cwd=str(site.root)))["meta"]["id"]
+
+        t_old = "2026-06-01T10:00:00+00:00"
+        t_new = "2026-06-01T10:10:00+00:00"
+        site.hub.store.append_event(
+            s_old,
+            {"type": "message", "message": {"role": "user", "content": "old"}, "at": t_old},
+        )
+        site.hub.store.append_event(
+            s_new,
+            {"type": "message", "message": {"role": "user", "content": "new"}, "at": t_new},
+        )
+
+        # 重命名并多次点击切换打开 s_old 与 s_new，不应改变 lastRun 顺序
+        await browser.call("session.rename", session=s_old, title="改名后的旧任务")
+        await browser.call("session.open", session=s_old)
+        await browser.call("session.open", session=s_new)
+        await browser.call("session.open", session=s_old)
+
+        rows = {row["id"]: row for row in await browser.call("sessions.list")}
+        assert rows[s_old]["lastRun"] == pytest.approx(datetime.fromisoformat(t_old).timestamp())
+        assert rows[s_new]["lastRun"] == pytest.approx(datetime.fromisoformat(t_new).timestamp())
+        assert rows[s_new]["lastRun"] > rows[s_old]["lastRun"]
+        assert rows[s_blank]["lastRun"] is None
+
+        # 打开原本未读的会话：首次返回 wasUnread=True，再次打开不再携带
+        view_new = await site.hub._open(s_new)
+        view_new.unread = True
+        opened_unread = await browser.call("session.open", session=s_new)
+        assert opened_unread.get("wasUnread") is True
+        opened_again = await browser.call("session.open", session=s_new)
+        assert "wasUnread" not in opened_again
+
+        # 被租约拒绝的 SessionBusyError 不应污染空白会话的 lastRun
+        busy_session = site.hub.store.load(s_blank)
+        lease = site.hub.store.acquire_lease(busy_session)
+        try:
+            view_blank = await site.hub._open(s_blank)
+            await site.hub._execute_turn(view_blank, "被锁拒绝的消息")
+        finally:
+            lease.release()
+        rows_after_busy = {row["id"]: row for row in await browser.call("sessions.list")}
+        assert rows_after_busy[s_blank]["lastRun"] is None
+
+
 async def test_api_file_inline_image_and_svg_csp(site: Site) -> None:
     """/api/file 内联返回工作区 PNG 与含 <use xlink:href> 的 SVG，并带安全 sandbox CSP。"""
     assets = site.root / "assets"
@@ -1215,6 +1267,229 @@ assert.deepEqual(panels.reorderIds(["s1", "s2", "s3"], "s3", "s1", false), ["s3"
 assert.equal(panels.reorderIds(["s1", "s2"], "s1", "s1", false), null);
 assert.deepEqual(panels.mergeOrderedIds(["s1", "s2", "s3"], ["s3", "s1"]), ["s3", "s2", "s1"]);
 
+// 8. inspector 右侧「最近任务」纯按最近运行排序（排除运行中/待查看、点击不重排）与 3/20/折叠逻辑
+assert.equal(inspector.RECENT_TASKS_DEFAULT_LIMIT, 3);
+assert.equal(inspector.RECENT_TASKS_EXPANDED_LIMIT, 20);
+const recentRows = [
+  { id: "s_old_renamed", updated: 9999, lastRun: 100, archived: false },
+  { id: "s_latest", updated: 500, lastRun: 300, archived: false },
+  { id: "s_mid", updated: 400, lastRun: 200, archived: false },
+  { id: "s_blank", updated: 10000, lastRun: null, archived: false },
+  { id: "s_zero", updated: 99999, lastRun: 0, archived: false },
+  { id: "s_running", updated: 900, lastRun: 900, archived: false },
+  { id: "s_unread", updated: 800, lastRun: 800, archived: false },
+  { id: "s_archived", updated: 8888, lastRun: 999, archived: true },
+];
+const sortedAll = inspector.sortRecentTasks(recentRows);
+assert.deepEqual(
+  sortedAll.map((r) => r.id),
+  ["s_running", "s_unread", "s_latest", "s_mid", "s_old_renamed"],
+);
+// 运行中或刚跑完未查看（activeIds）不进入最近任务，避免双框重复闪烁
+const sortedExclActive = inspector.sortRecentTasks(recentRows, {
+  excludeIds: new Set(["s_running", "s_unread"]),
+});
+assert.deepEqual(
+  sortedExclActive.map((r) => r.id),
+  ["s_latest", "s_mid", "s_old_renamed"],
+);
+
+// 9. reconcileAwaitingLeave：含 pendingOpenIds（飞行期防提前释放）与 openIds（分屏保护）
+let awaiting = new Set();
+// 后台任务 s_bg 运行中（当前在 s_a）
+awaiting = inspector.reconcileAwaitingLeave(awaiting, {
+  activeIds: new Set(["s_bg"]),
+  currentId: "s_a",
+});
+assert.deepEqual([...awaiting], ["s_bg"]);
+// 点击 s_bg 期间 sessions.list 先清掉 unread 但 currentId 仍为 s_a，pendingOpenIds 锁住不释放
+awaiting = inspector.reconcileAwaitingLeave(awaiting, {
+  activeIds: new Set(),
+  currentId: "s_a",
+  pendingOpenIds: new Set(["s_bg"]),
+});
+assert.deepEqual([...awaiting], ["s_bg"]);
+// 打开完成进入 s_bg（currentId === s_bg）：仍暂不入最近任务
+awaiting = inspector.reconcileAwaitingLeave(awaiting, {
+  activeIds: new Set(),
+  currentId: "s_bg",
+});
+assert.deepEqual([...awaiting], ["s_bg"]);
+// 中间分屏聚焦切到 s_a，但另一分屏仍打开着 s_bg（openIds 含 s_bg）：仍不入最近任务
+awaiting = inspector.reconcileAwaitingLeave(awaiting, {
+  activeIds: new Set(),
+  currentId: "s_a",
+  openIds: new Set(["s_a", "s_bg"]),
+});
+assert.deepEqual([...awaiting], ["s_bg"]);
+// 全部面板均已切离 s_bg：移出 awaiting，按运行时间排入最近任务
+awaiting = inspector.reconcileAwaitingLeave(awaiting, {
+  activeIds: new Set(),
+  currentId: "s_a",
+  openIds: new Set(["s_a"]),
+});
+assert.deepEqual([...awaiting], []);
+// 之后再从最近任务里点回 s_bg（并未重新运行）：不重新进 awaiting，不剔除不重排
+awaiting = inspector.reconcileAwaitingLeave(awaiting, {
+  activeIds: new Set(),
+  currentId: "s_bg",
+  openIds: new Set(["s_bg"]),
+});
+assert.deepEqual([...awaiting], []);
+
+// 10. Inspector 实例级生命周期（P1-1 飞行期、P1-2 meta.running、P2-4b 外部会话）
+const apiMod = await import(pathToFileURL(path.join(jsDir, "api.js")).href);
+let mockSessions = [
+  { id: "s1", title: "任务1", place: "/p", workspace: "/p", updated: 300, lastRun: 300 },
+  {
+    id: "s2",
+    title: "任务2",
+    place: "/p",
+    workspace: "/p",
+    updated: 400,
+    lastRun: 400,
+    live: { state: "done", unread: true, phaseKind: "done", label: "已完成", subagents: [] },
+  },
+];
+let mockOpenIds = new Set(["s1"]);
+apiMod.state.meta = { id: "s1", running: false, root: "/p", place: "/p" };
+const inspHost = globalThis.document.createElement("div");
+const insp = new inspector.Inspector(inspHost, {
+  types: {},
+  getSessions: () => mockSessions,
+  getOpenSessions: () => mockOpenIds,
+  getSubagents: () => [],
+  onOpenFile() {},
+  onOpenSession() {},
+  onOpenSubagent() {},
+  onNewSession() {},
+  onCollapse() {},
+  onToggleMaximize() {},
+});
+insp.syncSessionsLive(mockSessions);
+assert.equal(insp.awaitingLeaveIds.has("s2"), true);
+// P1-1：点击未读 s2 飞行期间，taskStatus 与 sessions.list 先清掉 unread，不得提前释放 s2
+insp.setPendingOpens(["s2"]);
+insp.updateTaskStatus({});
+assert.equal(insp.awaitingLeaveIds.has("s2"), true);
+assert.equal(insp.taskLive.get("s2")?.live?.unread, false);
+mockSessions = [
+  mockSessions[0],
+  { id: "s2", title: "任务2", place: "/p", workspace: "/p", updated: 400, lastRun: 400 },
+];
+insp.syncSessionsLive(mockSessions);
+assert.equal(insp.awaitingLeaveIds.has("s2"), true);
+// 打开 s2 完成、清除 pendingOpens，仍在 s2 时继续保留；切回 s1 后释放
+mockOpenIds = new Set(["s2"]);
+apiMod.state.meta = { id: "s2", running: false, root: "/p", place: "/p" };
+insp.switchSession("s2");
+insp.setPendingOpens([]);
+assert.equal(insp.awaitingLeaveIds.has("s2"), true);
+mockOpenIds = new Set(["s1"]);
+apiMod.state.meta = { id: "s1", running: false, root: "/p", place: "/p" };
+insp.switchSession("s1");
+assert.equal(insp.awaitingLeaveIds.has("s2"), false);
+// P1-2：当前会话 s1 启动回合，state.meta.running=true 先于 sessions.list 即刻入 awaiting
+apiMod.state.meta = { id: "s1", running: true, root: "/p", place: "/p" };
+insp.updateCounts();
+assert.equal(insp.awaitingLeaveIds.has("s1"), true);
+apiMod.state.meta = { id: "s1", running: false, root: "/p", place: "/p" };
+insp.updateCounts();
+assert.equal(insp.awaitingLeaveIds.has("s1"), true);
+// P2-4b：外部/CLI 空闲会话首次出现在列表中且恰好是当前会话，不应误锁入 awaitingLeaveIds
+mockOpenIds = new Set(["s_cli"]);
+apiMod.state.meta = { id: "s_cli", running: false, root: "/p", place: "/p" };
+insp.switchSession("s_cli");
+mockSessions = [
+  ...mockSessions,
+  { id: "s_cli", title: "外部", place: "/p", workspace: "/p", updated: 500, lastRun: 500 },
+];
+insp.syncSessionsLive(mockSessions);
+assert.equal(insp.awaitingLeaveIds.has("s_cli"), false);
+// P2-4d：首屏刷新打开未读会话（rows 尚为空时 markAwaitingLeave 不得被空 knownIds 裁掉）
+mockSessions = [];
+mockOpenIds = new Set(["s_reload"]);
+apiMod.state.meta = { id: "s_reload", running: false, root: "/p", place: "/p" };
+insp.switchSession("s_reload");
+insp.markAwaitingLeave("s_reload");
+assert.equal(insp.awaitingLeaveIds.has("s_reload"), true);
+mockSessions = [
+  { id: "s_reload", title: "刷新未读", place: "/p", workspace: "/p", updated: 700, lastRun: 700 },
+  { id: "s1", title: "任务1", place: "/p", workspace: "/p", updated: 300, lastRun: 300 },
+];
+insp.syncSessionsLive(mockSessions);
+assert.equal(insp.awaitingLeaveIds.has("s_reload"), true);
+// 新会话尚未出现在 rows 就跑完极短回合：视图仍停留在 s_new 时不得被 knownIds 裁掉
+mockOpenIds = new Set(["s_new"]);
+apiMod.state.meta = { id: "s_new", running: true, root: "/p", place: "/p" };
+insp.switchSession("s_new");
+insp.updateCounts();
+assert.equal(insp.awaitingLeaveIds.has("s_new"), true);
+apiMod.state.meta = { id: "s_new", running: false, root: "/p", place: "/p" };
+insp.updateCounts();
+assert.equal(insp.awaitingLeaveIds.has("s_new"), true);
+mockSessions = [
+  ...mockSessions,
+  { id: "s_new", title: "新任务", place: "/p", workspace: "/p", updated: 800, lastRun: 800 },
+];
+insp.syncSessionsLive(mockSessions);
+assert.equal(insp.awaitingLeaveIds.has("s_new"), true);
+apiMod.state.meta = null;
+
+const many = Array.from({ length: 25 }, (_, i) => ({
+  id: `s${String(i + 1).padStart(2, "0")}`,
+  lastRun: 1000 - i,
+  updated: 1000 - i,
+}));
+const vDefault = inspector.selectRecentTasksView(many, {
+  collapsed: false,
+  expanded: false,
+  searching: false,
+});
+assert.equal(vDefault.visible.length, 3);
+assert.equal(vDefault.pool.length, 20);
+assert.equal(vDefault.canExpandMore, true);
+assert.equal(vDefault.isCollapsed, false);
+assert.equal(vDefault.isExpanded, false);
+assert.equal(vDefault.countText, "3/20");
+
+const vExpanded = inspector.selectRecentTasksView(many, {
+  collapsed: false,
+  expanded: true,
+  searching: false,
+});
+assert.equal(vExpanded.visible.length, 20);
+assert.equal(vExpanded.isExpanded, true);
+assert.equal(vExpanded.countText, "20/20");
+
+const vCollapsed = inspector.selectRecentTasksView(many, {
+  collapsed: true,
+  expanded: true,
+  searching: false,
+});
+assert.equal(vCollapsed.visible.length, 0);
+assert.equal(vCollapsed.isCollapsed, true);
+assert.equal(vCollapsed.countText, "20");
+
+const vSearch = inspector.selectRecentTasksView(many.slice(0, 7), {
+  collapsed: true,
+  expanded: false,
+  searching: true,
+});
+assert.equal(vSearch.visible.length, 7);
+assert.equal(vSearch.isCollapsed, false);
+assert.equal(vSearch.countText, "7");
+
+const vFew = inspector.selectRecentTasksView(many.slice(0, 2), {
+  collapsed: false,
+  expanded: true,
+  searching: false,
+});
+assert.equal(vFew.visible.length, 2);
+assert.equal(vFew.canExpandMore, false);
+assert.equal(vFew.isExpanded, false);
+assert.equal(vFew.countText, "2/3");
+
 console.log("node-unit-ok");
 """
     proc = subprocess.run(
@@ -1239,6 +1514,14 @@ console.log("node-unit-ok");
         ".ov-task-child-row",
         ".ov-tree-guide",
         ".ov-task-detail:only-child",
+        ".ov-heading-collapsible",
+        ".ov-heading-toggle",
+        ".ov-heading-chevron",
+        ".ov-heading-actions",
+        ".ov-recent-items",
+        ".ov-recent-box.is-expanded",
+        ".ov-tasks-recent .ov-task-row.is-current",
+        ".ov-recent-more",
         ".side-pinned",
         ".pinned-list",
         ".pinned-row",

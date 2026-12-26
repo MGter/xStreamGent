@@ -26,7 +26,7 @@
 - **右侧启动器（Launcher）**：区块间距统一 `12px`，所有内容统一装入 `.ov-box`（`--card-inner` 底 + `1px solid var(--line-soft)` + `--radius-md` + 内部 `1px` 分隔线，无嵌套重框）：
   - **工具面板**：2 列紧凑网格 `.ov-box.ov-quick-grid`，奇数末项自动通栏。
   - **正在运行 / 待查看**：单一 `.ov-box.ov-task-box.is-active`，行首以 `inset 2.5px` 语义色条区分状态（无任务时整块自动隐藏）。
-  - **最近任务**：单一 `.ov-box.ov-task-box` 承载固定 3 个槽位（含无边框空槽位，点击新建会话）。
+  - **最近任务**：单一 `.ov-box.ov-task-box.ov-recent-box`，纯粹按最近运行时间（`lastRun`）倒序排列未归档的已运行会话；运行中、刚跑完未查看（`unread`）以及刚看完尚未切离到其他会话的任务不放入此栏（避免与上方「正在运行 / 待查看」重复闪烁或提前跳入），待已看过并切到其他任务处于空闲态后再按运行时间排入；已在列表内的任务点击切换仅高亮 `当前`、不剔除不重排；默认展示 3 条（不足补空槽位），支持展开至最多 20 条（限高可滚动）及标题栏整栏折叠，折叠/展开状态写入本地偏好。
   - **改动**：单一 `.ov-box.ov-changes-box`，展示状态计数胶囊、最多 5 条「文件名 + 淡化目录」精简行，超出时以 `查看全部 N 项改动 →` 收尾。
   - **搜索文件结果**：单一 `.ov-box` 承载 `.ov-box-row.ov-file-row`。
 - **右侧面板顶栏**：`.pane-body-card > .panel > header`、`.sa-header`、`.metrics-head`、`.viewer-toolbar` 统一 `min-height: 36px; padding: 4px 10px 6px 12px; border-bottom: 1px solid var(--line-soft)`，切换标签无垂直跳动。

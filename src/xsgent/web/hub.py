@@ -293,6 +293,7 @@ class View:
         tuple[int, int, list[dict[str, str]], tuple[str, Any, str] | None, str],
     ] = field(default_factory=dict)
     last_active: float = field(default_factory=time.monotonic)
+    last_run_at: float | None = None  # 最近回合运行的墙钟时间，供「最近任务」排序
     synced_size: int = 0  # 上次由本进程写完后的会话文件大小：变了说明别的进程（TUI）写过
     version: int = 1  # 条目变更版本号：供前端缓存校验 unchanged 快路径
     stream_rev: int = 0  # 流式逐帧修订号（仅 item/delta 严格单调递增），供前端缺帧重同步
@@ -1468,11 +1469,15 @@ class Hub:
                 discovered.append(
                     {"workspace": row.workspace_key, "place": place, "remote": remote}
                 )
+            last_run = row.last_run_at
+            if view is not None and view.last_run_at is not None:
+                last_run = max(last_run or 0.0, view.last_run_at)
             result.append(
                 {
                     "id": row.id,
                     "title": (view.session.title if view is not None else row.title) or row.id[-8:],
                     "updated": row.modified_at,
+                    "lastRun": last_run,
                     "workspace": row.workspace_key,
                     "place": place,
                     "remote": remote,
@@ -1637,9 +1642,14 @@ class Hub:
         self._prune()
         if list_changed or discarded or had_unread:
             self._changed()
-        if known_version is not None and known_version == view.version:
-            return self._unchanged_snapshot(view)
-        return self._snapshot(view)
+        snapshot = (
+            self._unchanged_snapshot(view)
+            if known_version is not None and known_version == view.version
+            else self._snapshot(view)
+        )
+        if had_unread:
+            return {**snapshot, "wasUnread": True}
+        return snapshot
 
     def _leave(self, client: Client, session_id: str) -> bool:
         client.sessions.discard(session_id)
@@ -2294,6 +2304,9 @@ class Hub:
         read_only_turn: bool = False,
     ) -> None:
         renderer = view.renderer
+        prev_last_run = view.last_run_at
+        busy_rejected = False
+        executed = False
         # 先同步别处写入的内容，让浏览器里看到的历史与模型看到的一致
         change = await asyncio.to_thread(view.session.sync_external)
         if change is not None:
@@ -2314,6 +2327,8 @@ class Hub:
             )
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
+            view.last_run_at = time.time()
+            executed = True
             await _run_agent_turn(
                 self.settings,
                 question,
@@ -2332,11 +2347,16 @@ class Hub:
             view.state = "failed"
             renderer.error(f"错误：{exc}")
         except SessionBusyError as exc:  # 别处正在这个会话里跑回合
+            busy_rejected = True
+            view.last_run_at = prev_last_run
             view.state = "failed"
             renderer.error(str(exc))
         except asyncio.CancelledError:
             renderer.info(renderer.cancel_message())
             raise
+        finally:
+            if executed and not busy_rejected:
+                view.last_run_at = time.time()
 
     async def _execute_slash(self, view: View, text: str) -> None:
         name, _, argument = text.partition(" ")

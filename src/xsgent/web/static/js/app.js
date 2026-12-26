@@ -20,6 +20,7 @@ import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
 const narrow = matchMedia("(max-width: 900px)");
 const subagents = new Map(); // 会话 id → 子代理行
 const metricsMap = new Map(); // 会话 id → 统计快照
+const pendingOpens = new Map(); // ChatPane → 正在打开中的目标会话 id（防止飞行期间误入最近任务）
 let activeChat = null;
 let root = null; // 目录面板正在显示的工作区
 let ready = false; // 已经从服务端取到 hello
@@ -55,9 +56,15 @@ const auditView = createAuditPanel(() => state.meta?.id ?? activeChat?.session ?
 
 const chatHooks = {
   shared: (chat) => chats().some((other) => other !== chat && other.session === chat.session),
+  opening(chat, id) {
+    if (id) pendingOpens.set(chat, id);
+    else pendingOpens.delete(chat);
+    inspector.setPendingOpens(pendingOpens.values());
+  },
   changed(chat, { snapshot, previous, finished, optimistic = false, unchanged = false, listDirty = false }) {
     layout.refreshHead(chat.pane.id);
     if (snapshot) {
+      if (snapshot.wasUnread && chat.session) inspector.markAwaitingLeave(chat.session);
       if (snapshot.approvals != null) setApprovals(chat.session, snapshot.approvals);
       if (snapshot.asks != null) setAsks(chat.session, snapshot.asks);
       if (snapshot.subagents != null) subagents.set(chat.session, snapshot.subagents);
@@ -102,13 +109,18 @@ const chatHooks = {
     if (chat === activeChat) setLiveRate(rate);
   },
   closed(chat) {
+    pendingOpens.delete(chat);
+    inspector.setPendingOpens(pendingOpens.values());
     if (!chats().some((other) => other.session === chat.session)) {
       dropApprovals(chat.session);
       dropAsks(chat.session);
       subagents.delete(chat.session);
       metricsMap.delete(chat.session);
     }
-    if (activeChat !== chat) return;
+    if (activeChat !== chat) {
+      inspector.updateCounts();
+      return;
+    }
     const pane = layout.panes.get(layout.active);
     activeChat = pane?.type === "chat" ? pane.instance : chats()[0] ?? null;
     applyActive(true);
@@ -179,6 +191,7 @@ const rightTypes = {
 const inspector = new Inspector(rightSidebar, {
   types: rightTypes,
   getSessions: getSessionRows,
+  getOpenSessions: () => new Set(chats().map((chat) => chat.session).filter(Boolean)),
   getSubagents: () => subagents.get(state.meta?.id ?? "") ?? [],
   onPanelChange() {
     if (switchingSession) return;
@@ -696,7 +709,7 @@ function applyActive(sessionChanged) {
   document.title = `${meta.running ? "⟳ " : ""}${meta.title ?? "新会话"} · xSgent`;
   if (!sessionChanged && previous?.id === meta.id) {
     drawTopbar();
-    if (inspector.hasLauncher()) inspector.renderLaunchers();
+    inspector.updateCounts();
     return;
   }
   if (location.hash.slice(1) !== meta.id) history.replaceState(null, "", `#${meta.id}`);

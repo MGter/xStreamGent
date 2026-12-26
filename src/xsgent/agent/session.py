@@ -1074,6 +1074,7 @@ class SessionSummary:
     modified_at: float  # 会话文件的最后修改时间（Unix 时间戳），用于排序和 --continue
     archived: bool = False
     remote: str | None = None  # 工作区所在的远端机器（ssh://user@host）；本机为 None
+    last_run_at: float | None = None  # 最近一次实际运行（消息/回合/工具/分支）的时间戳
 
     @property
     def workspace_key(self) -> str:
@@ -1083,7 +1084,7 @@ class SessionSummary:
         return str(_resolve_path_cached(self.cwd))
 
 
-_INDEX_SCHEMA_VERSION = 1
+_INDEX_SCHEMA_VERSION = 2
 _SESSION_CACHE_MAX = 64
 _TAIL_SIG_BYTES = 64
 # 摘要扫描时可跳过完整 json.loads 的已知高频遥测事件类型前缀
@@ -1094,13 +1095,63 @@ _FAST_SKIP_PREFIXES = (
     b'{"type":"llm/call"',
     b'{"type": "context/snapshot"',
     b'{"type":"context/snapshot"',
-    b'{"type": "turn/started"',
-    b'{"type":"turn/started"',
-    b'{"type": "turn/completed"',
-    b'{"type":"turn/completed"',
     b'{"type": "bg_job/',
     b'{"type":"bg_job/',
 )
+_TOOL_EXECUTED_PREFIXES = (
+    b'{"type": "tool/executed"',
+    b'{"type":"tool/executed"',
+)
+_RUN_EVENT_TYPES = frozenset(
+    {
+        "message",
+        "turn/started",
+        "turn/completed",
+        "tool/executed",
+        "subagent/started",
+        "subagent/completed",
+    }
+)
+_TAIL_AT_RE = re.compile(
+    rb'"at"\s*:\s*"(\d{4}-\d{2}-\d{2}T[^"\\]{8,40})"'
+    rb'(?:\s*,\s*"(?:turn_id|by|w)"\s*:\s*(?:"(?:[^"\\]|\\.)*"|null))*\s*\}\s*$'
+)
+_HEAD_AT_RE = re.compile(
+    rb'^\{\s*"type"\s*:\s*"[^"\\]+"\s*,\s*"at"\s*:\s*"(\d{4}-\d{2}-\d{2}T[^"\\]{8,40})"'
+)
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
+
+
+def _extract_fast_at_timestamp(line: bytes) -> float | None:
+    tail = line[-384:] if len(line) > 384 else line
+    match = _TAIL_AT_RE.search(tail)
+    if match is None and b'"at"' in line[:192]:
+        match = _HEAD_AT_RE.search(line[:192])
+    if match is None:
+        return None
+    try:
+        return datetime.fromisoformat(match.group(1).decode("ascii")).timestamp()
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _is_run_event_kind(kind: Any, event: dict[str, Any] | None = None) -> bool:
+    if not isinstance(kind, str):
+        return False
+    if kind in _RUN_EVENT_TYPES or kind.startswith("branch/"):
+        return True
+    if kind == "usage":
+        purpose = event.get("purpose") if isinstance(event, dict) else None
+        return purpose not in ("title", "suggest")
+    return False
 
 
 @dataclass(slots=True)
@@ -1125,6 +1176,8 @@ class _IndexEntry:
     total_tokens: int = 0
     cached_tokens: int = 0
     reasoning_tokens: int = 0
+    has_run: bool = False
+    last_run_at: float | None = None
 
     @property
     def message_count(self) -> int:
@@ -1141,6 +1194,9 @@ class _IndexEntry:
             else datetime.fromtimestamp(modified_at).astimezone()
         )
         updated_at = dt.isoformat(timespec="seconds")
+        effective_last_run = self.last_run_at
+        if effective_last_run is None and self.has_run:
+            effective_last_run = modified_at
         return SessionSummary(
             id=session_id,
             title=self.title,
@@ -1158,6 +1214,7 @@ class _IndexEntry:
             modified_at=modified_at,
             archived=self.archived,
             remote=self.remote,
+            last_run_at=effective_last_run,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1182,6 +1239,8 @@ class _IndexEntry:
                 self.cached_tokens,
                 self.reasoning_tokens,
             ],
+            "hr": self.has_run,
+            "lr": self.last_run_at,
         }
 
     @classmethod
@@ -1192,6 +1251,12 @@ class _IndexEntry:
             u = data.get("u") or (0, 0, 0, 0, 0)
             if not isinstance(u, list) or len(u) != 5:
                 return None
+            raw_lr = data.get("lr")
+            last_run_at = (
+                float(raw_lr)
+                if isinstance(raw_lr, int | float) and not isinstance(raw_lr, bool)
+                else None
+            )
             return cls(
                 mtime_ns=int(data["m"]),
                 size=int(data["s"]),
@@ -1211,11 +1276,24 @@ class _IndexEntry:
                 total_tokens=int(u[2]),
                 cached_tokens=int(u[3]),
                 reasoning_tokens=int(u[4]),
+                has_run=bool(data.get("hr", False)),
+                last_run_at=last_run_at,
             )
         except (KeyError, TypeError, ValueError):
             return None
 
-    def apply_event(self, event: dict[str, Any]) -> bool:
+    def _touch_run(self, event: dict[str, Any], event_mtime: float | None) -> None:
+        self.has_run = True
+        ts = _parse_iso_timestamp(event.get("at"))
+        if ts is not None:
+            if self.last_run_at is None or ts > self.last_run_at:
+                self.last_run_at = ts
+        elif event_mtime is not None and (
+            self.last_run_at is None or event_mtime > self.last_run_at
+        ):
+            self.last_run_at = event_mtime
+
+    def apply_event(self, event: dict[str, Any], *, event_mtime: float | None = None) -> bool:
         """在确认仅本进程追加且无外部插写时，原地增量更新索引条目；无法增量处理时返回 False。"""
         if not self.valid:
             return False
@@ -1229,6 +1307,7 @@ class _IndexEntry:
             if not isinstance(msg, dict) or "role" not in msg:
                 return False
             self.raw_message_count += 1
+            self._touch_run(event, event_mtime)
             return True
         if kind == "usage":
             try:
@@ -1239,6 +1318,8 @@ class _IndexEntry:
                 self.reasoning_tokens += int(event.get("reasoning_tokens", 0))
             except (TypeError, ValueError):
                 return False
+            if _is_run_event_kind(kind, event):
+                self._touch_run(event, event_mtime)
             return True
         if kind == "session/title":
             raw_title = event.get("title")
@@ -1270,7 +1351,7 @@ class _IndexEntry:
             self.has_compaction = True
             return True
         # 其余非摘要相关事件：其中部分在严格 load 中有值校验，交由下次读取触发重扫更稳妥
-        return kind not in (
+        if kind in (
             "sandbox/mode",
             "approval/policy",
             "permission/preset",
@@ -1280,7 +1361,11 @@ class _IndexEntry:
             "todos",
             "session/model",
             "subagent/completed",
-        )
+        ):
+            return False
+        if _is_run_event_kind(kind, event):
+            self._touch_run(event, event_mtime)
+        return True
 
 
 @dataclass(slots=True)
@@ -1327,6 +1412,8 @@ class _ReplayState:
     persona_snapshot: str | None = None
     permission_prompt_snapshot: str | None = None
     notified_permission: tuple[str, str] | None = None
+    has_run: bool = False
+    last_run_at: float | None = None
     line_count: int = 0
 
     def clone(self) -> _ReplayState:
@@ -1371,6 +1458,8 @@ class _ReplayState:
             persona_snapshot=self.persona_snapshot,
             permission_prompt_snapshot=self.permission_prompt_snapshot,
             notified_permission=self.notified_permission,
+            has_run=self.has_run,
+            last_run_at=self.last_run_at,
             line_count=self.line_count,
         )
 
@@ -1397,6 +1486,11 @@ class _ReplayState:
             if not isinstance(event, dict) or "type" not in event:
                 raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行缺少 type")
             kind = event.get("type")
+            if _is_run_event_kind(kind, event):
+                self.has_run = True
+                run_ts = _parse_iso_timestamp(event.get("at"))
+                if run_ts is not None and (self.last_run_at is None or run_ts > self.last_run_at):
+                    self.last_run_at = run_ts
             if kind == "message":
                 message = event.get("message")
                 if not isinstance(message, dict) or "role" not in message:
@@ -1795,6 +1889,8 @@ class _ReplayState:
             total_tokens=self.total_tokens,
             cached_tokens=self.cached_tokens,
             reasoning_tokens=self.reasoning_tokens,
+            has_run=self.has_run,
+            last_run_at=self.last_run_at,
         )
 
 
@@ -1860,6 +1956,8 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
     total_tokens = 0
     cached_tokens = 0
     reasoning_tokens = 0
+    has_run = False
+    last_run_at: float | None = None
     loads = json.loads
 
     for raw_line in lines:
@@ -1872,10 +1970,23 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
             and (b'"message": {' in line or b'"message":{' in line)
             and b'"role":' in line
         ):
-            raw_message_count += 1
-            continue
+            run_ts = _extract_fast_at_timestamp(line)
+            if run_ts is not None or b'"at"' not in line:
+                raw_message_count += 1
+                has_run = True
+                if run_ts is not None and (last_run_at is None or run_ts > last_run_at):
+                    last_run_at = run_ts
+                continue
         if line.startswith(_FAST_SKIP_PREFIXES) and line.endswith(b"}"):
-            continue
+            if line.startswith(_TOOL_EXECUTED_PREFIXES):
+                run_ts = _extract_fast_at_timestamp(line)
+                if run_ts is not None or b'"at"' not in line:
+                    has_run = True
+                    if run_ts is not None and (last_run_at is None or run_ts > last_run_at):
+                        last_run_at = run_ts
+                    continue
+            else:
+                continue
         try:
             event = loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -1887,6 +1998,11 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
                 mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
             )
         kind = event.get("type")
+        if _is_run_event_kind(kind, event):
+            has_run = True
+            run_ts = _parse_iso_timestamp(event.get("at"))
+            if run_ts is not None and (last_run_at is None or run_ts > last_run_at):
+                last_run_at = run_ts
         if kind == "meta":
             meta = event
         elif kind == "message":
@@ -1978,6 +2094,8 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
         total_tokens=total_tokens,
         cached_tokens=cached_tokens,
         reasoning_tokens=reasoning_tokens,
+        has_run=has_run,
+        last_run_at=last_run_at,
     )
 
 
@@ -2020,7 +2138,7 @@ class SessionStore:
             if isinstance(sid, str):
                 entry = _IndexEntry.from_dict(raw)
                 if entry is not None:
-                    self._index[sid] = entry
+                    self._index.setdefault(sid, entry)
 
     def _save_disk_index(self, snapshot: dict[str, dict[str, Any]]) -> None:
         cache_path = self._index_cache_path()
@@ -2100,7 +2218,7 @@ class SessionStore:
                     if (
                         existing.ino == st_after.st_ino
                         and existing.size + len(data) == st_after.st_size
-                        and existing.apply_event(stamped)
+                        and existing.apply_event(stamped, event_mtime=st_after.st_mtime)
                     ):
                         existing.size = st_after.st_size
                         existing.mtime_ns = st_after.st_mtime_ns

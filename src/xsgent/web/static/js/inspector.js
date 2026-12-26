@@ -10,8 +10,125 @@ import { buildMetricsKpiGrid, fmtRate, getMetricsState } from "./metrics.js";
 import { attempt, formatElapsed, h, icon, iconButton, pathBaseName, relativeTime, store } from "./util.js";
 
 const RIGHT_PANELS_KEY = "right-panels-v1";
+const RECENT_TASKS_COLLAPSED_KEY = "recent-tasks-collapsed";
+const RECENT_TASKS_EXPANDED_KEY = "recent-tasks-expanded";
 const MAX_SAVED_SESSIONS = 200;
 const SAVE_DEBOUNCE_MS = 300;
+
+export const RECENT_TASKS_DEFAULT_LIMIT = 3;
+export const RECENT_TASKS_EXPANDED_LIMIT = 20;
+
+const IDLE_LIVE = Object.freeze({
+  state: "idle",
+  unread: false,
+  phaseKind: "idle",
+  label: "空闲",
+  detail: "",
+  elapsed: null,
+  staged: 0,
+  queued: 0,
+  runningSubagents: 0,
+  subagents: [],
+});
+
+/** 提取会话用于「最近任务」排序的最近运行时间戳：优先服务端 lastRun，缺失时退回 updated。 */
+export function recentRunTimestamp(row) {
+  if (!row || typeof row !== "object") return 0;
+  if (typeof row.lastRun === "number" && Number.isFinite(row.lastRun)) {
+    return row.lastRun > 0 ? row.lastRun : 0;
+  }
+  if (row.lastRun === null) return 0;
+  return typeof row.updated === "number" && Number.isFinite(row.updated) && row.updated > 0 ? row.updated : 0;
+}
+
+/**
+ * 维护「运行中 / 刚跑完待查看 / 正在当前查看尚未离开」的会话集合：
+ * - 正在运行或刚跑完未查看的会话（activeIds）一律登记进集合；
+ * - 正在打开中的目标会话（pendingOpenIds）与仍停留在当前/分屏会话（currentId / openIds）也保持在集合内；
+ * - 仅当会话不再活跃、且所有对话面板均已切离该会话时移出集合，之后才进入「最近任务」。
+ */
+export function reconcileAwaitingLeave(
+  prevSet,
+  { activeIds = null, currentId = "", openIds = null, pendingOpenIds = null, knownIds = null } = {},
+) {
+  const next = new Set();
+  if (activeIds) {
+    for (const id of activeIds) {
+      if (id) next.add(id);
+    }
+  }
+  const hasFocusContext = Boolean(currentId) || Boolean(openIds?.size) || Boolean(pendingOpenIds?.size);
+  if (prevSet) {
+    for (const id of prevSet) {
+      if (!id) continue;
+      const protectedByView = Boolean(
+        (currentId && id === currentId)
+        || openIds?.has(id)
+        || pendingOpenIds?.has(id)
+      );
+      if (knownIds && !knownIds.has(id) && !protectedByView) continue;
+      if (!hasFocusContext || activeIds?.has(id) || protectedByView) {
+        next.add(id);
+      }
+    }
+  }
+  return next;
+}
+
+function isLiveEntryActive(live, { isCurrent = false } = {}) {
+  if (!live || typeof live !== "object") return false;
+  if (live.state === "running" || live.state === "approval" || live.state === "question") return true;
+  if (Boolean(live.unread) && !isCurrent) return true;
+  if ((live.runningSubagents ?? 0) > 0) return true;
+  if (Array.isArray(live.subagents) && live.subagents.some((sa) => !sa?.status || sa.status === "running")) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 纯粹按最近运行顺序排列未归档的已运行会话：
+ * - 排除仍在运行、刚跑完未查看、或看过但尚未切离的会话（excludeIds），避免双框重复闪烁；
+ * - 已在「最近任务」里的会话不因再次点击高亮而被剔除或重排；
+ * - 仅纳入实际运行过（recentRunTimestamp > 0）的会话，避免新建空白或异常零时间戳会话挤占；
+ * - 严格按 lastRun 倒序排列，同时间戳时按 updated 倒序、id 字典序稳定兜底。
+ */
+export function sortRecentTasks(rows, { excludeIds = null } = {}) {
+  return [...(rows ?? [])]
+    .filter((row) => {
+      if (!row || row.archived) return false;
+      if (excludeIds?.has(row.id)) return false;
+      if (!(recentRunTimestamp(row) > 0)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const ra = recentRunTimestamp(a);
+      const rb = recentRunTimestamp(b);
+      if (rb !== ra) return rb - ra;
+      const ua = typeof a.updated === "number" && Number.isFinite(a.updated) ? a.updated : 0;
+      const ub = typeof b.updated === "number" && Number.isFinite(b.updated) ? b.updated : 0;
+      if (ub !== ua) return ub - ua;
+      return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+    });
+}
+
+/** 计算「最近任务」的折叠/展开切片与展示元信息（默认 3 条、展开最多 20 条、可折叠）。 */
+export function selectRecentTasksView(candidates, { collapsed = false, expanded = false, searching = false } = {}) {
+  const pool = (candidates ?? []).slice(0, RECENT_TASKS_EXPANDED_LIMIT);
+  const canExpandMore = pool.length > RECENT_TASKS_DEFAULT_LIMIT;
+  const isCollapsed = !searching && Boolean(collapsed);
+  const isExpanded = Boolean(searching) || (Boolean(expanded) && canExpandMore);
+  const limit = isExpanded ? RECENT_TASKS_EXPANDED_LIMIT : RECENT_TASKS_DEFAULT_LIMIT;
+  const visible = isCollapsed ? [] : pool.slice(0, limit);
+  const countText = isCollapsed
+    ? String(pool.length)
+    : searching
+      ? String(visible.length)
+      : canExpandMore
+        ? `${visible.length}/${pool.length}`
+        : `${visible.length}/${RECENT_TASKS_DEFAULT_LIMIT}`;
+  return { pool, visible, canExpandMore, isCollapsed, isExpanded, countText };
+}
 
 function defaultRightLayout() {
   return {
@@ -201,6 +318,7 @@ export class Inspector {
     onCollapse,
     onToggleMaximize,
     getSessions,
+    getOpenSessions,
     getSubagents,
   }) {
     this.host = host;
@@ -214,6 +332,7 @@ export class Inspector {
     this.onCollapse = onCollapse;
     this.onToggleMaximize = onToggleMaximize;
     this.getSessions = getSessions;
+    this.getOpenSessions = getOpenSessions;
     this.getSubagents = getSubagents;
     this.maximized = false;
     this.isOpen = true;
@@ -223,6 +342,12 @@ export class Inspector {
     this.#loadLocalStates();
     this.launchers = new Set(); // 当前打开的 launcher 实例
     this.collapsedTaskGroups = new Set(); // 启动器里手动折叠了子代理子树的主会话 id
+    this.recentTasksCollapsed = Boolean(store(RECENT_TASKS_COLLAPSED_KEY) ?? false);
+    this.recentTasksExpanded = Boolean(store(RECENT_TASKS_EXPANDED_KEY) ?? false);
+    this.recentScrollTop = 0;
+    this.awaitingLeaveIds = new Set(); // 运行过或待查看、尚未切离的会话（切离后才进入「最近任务」）
+    this.pendingOpenIds = new Set(); // 正在打开中的目标会话 id（防止切会话 RPC 飞行期间提前释放）
+    this.knownLastRun = new Map(); // sessionId -> 上次同步到的 lastRun（捕获极短回合）
     this.taskLive = new Map(); // sessionId -> { live, syncedAt }
     this.taskTick = 0;
     this.gitChanges = [];
@@ -324,6 +449,7 @@ export class Inspector {
       this.#writeLocalStates();
     }
     this.sessionId = sessionId || "";
+    this.#syncAwaitingLeave(this.sessionId);
     const saved = this.sessionId ? this.sessionStates.get(this.sessionId) : null;
     const entry = saved
       ? { open: Boolean(saved.open), layout: saved.layout }
@@ -506,6 +632,14 @@ export class Inspector {
     };
 
     const render = () => {
+      const prevViewScroll = view.scrollTop;
+      const existingRecentList = list.querySelector(".ov-recent-items");
+      const prevRecentScroll = existingRecentList ? existingRecentList.scrollTop : this.recentScrollTop;
+      this.recentScrollTop = prevRecentScroll;
+      const activeEl = document.activeElement;
+      const recentFocusControl = activeEl && list.contains(activeEl)
+        ? activeEl.dataset?.recentControl || ""
+        : "";
       const needle = query.toLowerCase();
       const sections = [];
 
@@ -598,9 +732,9 @@ export class Inspector {
         return 4;
       };
 
-      // 若当前主会话有运行中子代理但不在列表中（如刚新建），自动补入作为父节点避免孤儿子行
+      // 若当前主会话正在运行或有运行中子代理但不在列表中（如刚新建），自动补入作为父节点
       const sessionCandidates = [...allSessions];
-      if (currentRunningSubs.length && currentId && !allSessions.some((row) => row.id === currentId)) {
+      if ((currentRunningSubs.length || state.meta?.running) && currentId && !allSessions.some((row) => row.id === currentId)) {
         sessionCandidates.unshift({
           id: currentId,
           title: state.meta?.title || "新会话",
@@ -615,8 +749,18 @@ export class Inspector {
 
       for (const row of sessionCandidates) {
         const entry = resolveLive(row);
-        const live = entry.live;
+        const rawLive = entry.live;
         const isCurrent = row.id === currentId;
+        const metaRunning = isCurrent && Boolean(state.meta?.running);
+        const live = metaRunning && rawLive.state !== "running" && rawLive.state !== "approval" && rawLive.state !== "question"
+          ? {
+            ...rawLive,
+            state: "running",
+            unread: false,
+            phaseKind: rawLive.phaseKind && rawLive.phaseKind !== "idle" ? rawLive.phaseKind : "thinking",
+            label: "运行中",
+          }
+          : rawLive;
         const isRunning = live.state === "running" || live.state === "approval" || live.state === "question";
         const isUnread = Boolean(live.unread) && !isCurrent;
 
@@ -830,8 +974,11 @@ export class Inspector {
 
       const buildTaskCard = (item, { recent = false } = {}) => {
         const pillCls = statePillCls(item.state);
+        const recentTime = item.lastRun || item.updated;
         const rightMeta = recent
-          ? h("span.ov-task-time", {}, relativeTime(item.updated))
+          ? renderElapsedNode(item.elapsed, item.syncedAt, {
+            fallback: h("span.ov-task-time", {}, relativeTime(recentTime)),
+          })
           : renderElapsedNode(item.elapsed, item.syncedAt, {
             fallback: item.isUnread
               ? h("span.ov-task-check", {}, "待查看")
@@ -847,17 +994,20 @@ export class Inspector {
         }
         const props = {
           type: "button",
+          "data-session-id": item.id,
           title: `${item.title}\n${item.proj} · ${item.label}${item.detail ? `\n${item.detail}` : ""}`,
           onclick: item.onclick,
         };
+        if (item.isCurrent) props.ariaCurrent = "true";
         if (item.onhover) {
           props.onpointerenter = item.onhover;
           props.onfocus = item.onhover;
         }
-        return h("button.ov-box-row.ov-task-row.state-" + pillCls + (item.isUnread ? ".is-unread" : ""), props,
+        return h("button.ov-box-row.ov-task-row.state-" + pillCls + (item.isUnread ? ".is-unread" : "") + (item.isCurrent ? ".is-current" : ""), props,
           h("div.ov-task-head", {},
             taskStatusGlyph(item.state),
             h("span.ov-task-title", {}, item.title),
+            item.isCurrent ? h("span.ov-current-tag", {}, "当前") : null,
             h("span.ov-task-pill." + pillCls, {},
               taskPhaseGlyph(item.phaseKind),
               h("span", {}, item.label))),
@@ -877,13 +1027,23 @@ export class Inspector {
           h("div.ov-box.ov-task-box.is-active", {}, ...filteredActive.slice(0, 6).map((group) => buildActiveGroup(group)))));
       }
 
-      // 最近任务：排除当前会话和已在上方活跃框的会话，留 3 个快速跳转槽位
-      const recentCandidates = allSessions
-        .filter((row) => row.id !== currentId && !activeIds.has(row.id))
-        .sort((a, b) => b.updated - a.updated)
+      // 最近任务：仅纳入已看过且已切离的非运行/非待查看会话，纯粹按最近运行时间倒序排列；
+      // 已在列表内的会话点击切换仅移动「当前」高亮，绝不剔除或重排；默认 3 条、可展开 20 条、可折叠。
+      const knownSessionIds = new Set(allSessions.map((row) => row.id));
+      const openIds = this.getOpenSessions?.() ?? null;
+      this.awaitingLeaveIds = reconcileAwaitingLeave(this.awaitingLeaveIds, {
+        activeIds,
+        currentId,
+        openIds,
+        pendingOpenIds: this.pendingOpenIds,
+        knownIds: knownSessionIds.size ? knownSessionIds : null,
+      });
+      const excludedRecentIds = new Set([...activeIds, ...this.awaitingLeaveIds]);
+      const recentCandidates = sortRecentTasks(allSessions, { excludeIds: excludedRecentIds })
         .map((row) => {
           const entry = resolveLive(row);
           const live = entry.live;
+          const isCurrent = row.id === currentId;
           const title = row.title === row.id.slice(-8) ? "新会话" : row.title;
           const proj = projectTail(row);
           const extras = [];
@@ -893,6 +1053,7 @@ export class Inspector {
             kind: "session",
             id: row.id,
             updated: row.updated,
+            lastRun: recentRunTimestamp(row),
             title,
             proj,
             state: live.state,
@@ -903,27 +1064,87 @@ export class Inspector {
             elapsed: null,
             syncedAt: entry.syncedAt,
             isUnread: false,
+            isCurrent,
             onclick: () => this.onOpenSession(row.id),
             onhover: () => this.onPrefetchSession?.(row.id),
           };
         })
         .filter((item) => !needle || `${item.title} ${item.proj} ${item.label}`.toLowerCase().includes(needle));
 
-      const recentTop = recentCandidates.slice(0, 3);
-      if (recentTop.length || !needle) {
-        const slots = recentTop.map((item) => buildTaskCard(item, { recent: true }));
-        if (!needle) {
-          while (slots.length < 3) {
-            slots.push(h("button.ov-task-slot-empty", {
-              type: "button",
-              title: "新建会话",
-              onclick: () => this.onNewSession?.(),
-            }, icon("plus"), h("span", {}, "空闲槽位 · 点击新建会话")));
+      const recentState = selectRecentTasksView(recentCandidates, {
+        collapsed: this.recentTasksCollapsed,
+        expanded: this.recentTasksExpanded,
+        searching: Boolean(needle),
+      });
+      if (recentState.pool.length || !needle) {
+        const toggleRecentExpanded = () => {
+          this.recentTasksExpanded = store(RECENT_TASKS_EXPANDED_KEY, !this.recentTasksExpanded);
+          this.renderLaunchers();
+        };
+        const expandActionLabel = recentCandidates.length > RECENT_TASKS_EXPANDED_LIMIT
+          ? `展开最近 ${recentState.pool.length} 条`
+          : `展开全部 ${recentState.pool.length} 条`;
+        const headingToggle = h("button.ov-heading-toggle", {
+          type: "button",
+          "data-recent-control": "collapse",
+          ariaExpanded: String(!recentState.isCollapsed),
+          title: recentState.isCollapsed ? "展开最近任务" : "折叠最近任务",
+          onclick: () => {
+            this.recentTasksCollapsed = store(RECENT_TASKS_COLLAPSED_KEY, !this.recentTasksCollapsed);
+            this.renderLaunchers();
+          },
+        },
+        h("span.ov-heading-chevron", { ariaHidden: "true" }, icon("chevron")),
+        h("span", {}, "最近任务"));
+
+        const expandMoreLink = !recentState.isCollapsed && !needle && recentState.canExpandMore
+          ? h("button.ov-heading-link", {
+            type: "button",
+            "data-recent-control": "expand-head",
+            ariaExpanded: String(recentState.isExpanded),
+            title: recentState.isExpanded
+              ? `收起至默认 ${RECENT_TASKS_DEFAULT_LIMIT} 条`
+              : `${expandActionLabel}`,
+            onclick: toggleRecentExpanded,
+          }, recentState.isExpanded ? `收起至 ${RECENT_TASKS_DEFAULT_LIMIT} 条` : expandActionLabel)
+          : null;
+
+        let recentBox = null;
+        if (!recentState.isCollapsed) {
+          const slots = recentState.visible.map((item) => buildTaskCard(item, { recent: true }));
+          if (!needle && !recentState.isExpanded) {
+            while (slots.length < RECENT_TASKS_DEFAULT_LIMIT) {
+              slots.push(h("button.ov-task-slot-empty", {
+                type: "button",
+                title: "新建会话",
+                onclick: () => this.onNewSession?.(),
+              }, icon("plus"), h("span", {}, "空闲槽位 · 点击新建会话")));
+            }
           }
+          const moreLabel = recentState.isExpanded
+            ? `收起至 ${RECENT_TASKS_DEFAULT_LIMIT} 条`
+            : `${expandActionLabel} →`;
+          const footerToggle = !needle && recentState.canExpandMore
+            ? h("button.ov-box-row.ov-recent-more", {
+              type: "button",
+              "data-recent-control": "expand-foot",
+              ariaExpanded: String(recentState.isExpanded),
+              onclick: toggleRecentExpanded,
+            }, h("span", {}, moreLabel))
+            : null;
+          const itemsWrap = h("div.ov-recent-items", {
+            onscroll: () => { this.recentScrollTop = itemsWrap.scrollTop; },
+          }, ...slots);
+          recentBox = h("div.ov-box.ov-task-box.ov-recent-box" + (recentState.isExpanded && recentState.visible.length > RECENT_TASKS_DEFAULT_LIMIT ? ".is-expanded" : ""), {},
+            itemsWrap,
+            footerToggle);
         }
-        sections.push(h("div.ov-group.ov-tasks-recent", {},
-          h("div.ov-heading", {}, h("span", {}, "最近任务"), h("span.ov-count", {}, `${recentTop.length}/3`)),
-          h("div.ov-box.ov-task-box", {}, ...slots)));
+
+        sections.push(h("div.ov-group.ov-tasks-recent" + (recentState.isCollapsed ? ".is-collapsed" : ""), {},
+          h("div.ov-heading.ov-heading-collapsible", {},
+            headingToggle,
+            h("span.ov-heading-actions", {}, expandMoreLink, h("span.ov-count", {}, recentState.countText))),
+          recentBox));
       }
       this.#syncTaskTicker(hasRunning);
 
@@ -988,6 +1209,12 @@ export class Inspector {
 
       if (!sections.length) sections.push(h("p.ov-empty", {}, "没有匹配的结果"));
       list.replaceChildren(...sections);
+      const nextRecentList = list.querySelector(".ov-recent-items");
+      if (nextRecentList && prevRecentScroll > 0) nextRecentList.scrollTop = prevRecentScroll;
+      if (prevViewScroll > 0) view.scrollTop = prevViewScroll;
+      if (recentFocusControl) {
+        list.querySelector(`[data-recent-control="${recentFocusControl}"]`)?.focus({ preventScroll: true });
+      }
     };
 
     const updateMetrics = () => {
@@ -1125,34 +1352,116 @@ export class Inspector {
     }
   }
 
+  /** 标记某会话正在打开中（如从待查看点击或刷新打开），防止 RPC 飞行期间提前从 awaitingLeaveIds 释放。 */
+  setPendingOpens(ids) {
+    this.pendingOpenIds = new Set([...(ids ?? [])].filter(Boolean));
+    this.#syncAwaitingLeave();
+  }
+
+  /** 将刚刚打开且原本未读的会话登记进 awaitingLeaveIds（覆盖首屏刷新竞态）。 */
+  markAwaitingLeave(sessionId) {
+    if (!sessionId) return;
+    this.awaitingLeaveIds.add(sessionId);
+    this.renderLaunchers();
+  }
+
+  /** 根据当前内存实时态收敛 awaitingLeaveIds（右侧栏关闭或切换面板时也能保持准确）。 */
+  #syncAwaitingLeave(currentId = state.meta?.id || this.sessionId || "", knownIds = null) {
+    const activeIds = new Set();
+    if (currentId && state.meta?.id === currentId && Boolean(state.meta?.running)) {
+      activeIds.add(currentId);
+    }
+    for (const [id, entry] of this.taskLive.entries()) {
+      if (isLiveEntryActive(entry?.live, { isCurrent: id === currentId })) {
+        activeIds.add(id);
+      }
+    }
+    this.awaitingLeaveIds = reconcileAwaitingLeave(this.awaitingLeaveIds, {
+      activeIds,
+      currentId,
+      openIds: this.getOpenSessions?.() ?? null,
+      pendingOpenIds: this.pendingOpenIds,
+      knownIds,
+    });
+  }
+
   /** 收到 sessions.list 更新时同步各会话的内存实时状态并重绘新建面板。 */
   syncSessionsLive(rows) {
     const now = performance.now();
     this.lastSessionsSyncAt = now;
+    const currentId = state.meta?.id || this.sessionId || "";
+    const hadBaseline = this.knownLastRun.size > 0;
     const seen = new Set();
+    const activeIds = new Set();
+    if (currentId && state.meta?.id === currentId && Boolean(state.meta?.running)) {
+      activeIds.add(currentId);
+    }
     for (const row of rows ?? []) {
       seen.add(row.id);
       if (row.live) this.taskLive.set(row.id, { live: row.live, syncedAt: now });
       else this.taskLive.delete(row.id);
+
+      const isCurrent = row.id === currentId;
+      const liveActive = isLiveEntryActive(row.live, { isCurrent })
+        || Boolean(
+          !row.live
+          && row.badge
+          && (
+            row.badge.kind === "running"
+            || row.badge.kind === "approval"
+            || row.badge.kind === "question"
+            || ((row.badge.kind === "done" || row.badge.kind === "failed") && !isCurrent)
+          )
+        );
+      if (liveActive) activeIds.add(row.id);
+
+      const prevLastRun = this.knownLastRun.get(row.id);
+      const nextLastRun = typeof row.lastRun === "number" && Number.isFinite(row.lastRun) ? row.lastRun : null;
+      if (
+        hadBaseline
+        && isCurrent
+        && nextLastRun !== null
+        && prevLastRun !== undefined
+        && (prevLastRun === null || nextLastRun > prevLastRun)
+      ) {
+        this.awaitingLeaveIds.add(row.id);
+      }
+      this.knownLastRun.set(row.id, nextLastRun);
     }
     for (const id of [...this.taskLive.keys()]) {
       if (!seen.has(id)) this.taskLive.delete(id);
     }
+    for (const id of [...this.knownLastRun.keys()]) {
+      if (!seen.has(id)) this.knownLastRun.delete(id);
+    }
+    this.awaitingLeaveIds = reconcileAwaitingLeave(this.awaitingLeaveIds, {
+      activeIds,
+      currentId,
+      openIds: this.getOpenSessions?.() ?? null,
+      pendingOpenIds: this.pendingOpenIds,
+      knownIds: seen,
+    });
     this.renderLaunchers();
   }
 
   /** 收到后端轻量 taskStatus 广播时实时刷新后台运行中/待查看会话卡片。 */
   updateTaskStatus(tasks) {
     const now = performance.now();
+    const currentId = state.meta?.id || this.sessionId || "";
     const incoming = tasks && typeof tasks === "object" ? tasks : {};
     for (const [id, live] of Object.entries(incoming)) {
       this.taskLive.set(id, { live, syncedAt: now });
-    }
-    for (const [id, entry] of [...this.taskLive.entries()]) {
-      if (!incoming[id] && entry.live && (entry.live.state === "running" || entry.live.state === "approval" || entry.live.state === "question" || entry.live.unread)) {
-        this.taskLive.delete(id);
+      if (isLiveEntryActive(live, { isCurrent: id === currentId })) {
+        this.awaitingLeaveIds.add(id);
       }
     }
+    for (const [id, entry] of [...this.taskLive.entries()]) {
+      if (!incoming[id] && isLiveEntryActive(entry?.live)) {
+        // 写入显式空闲快照，避免回退读到旧 sessions.list 里残留的 unread/running
+        this.taskLive.set(id, { live: IDLE_LIVE, syncedAt: now });
+      }
+    }
+    this.#syncAwaitingLeave(currentId);
     this.renderLaunchers();
   }
 
@@ -1165,6 +1474,7 @@ export class Inspector {
   }
 
   updateCounts() {
+    this.#syncAwaitingLeave();
     this.renderLaunchers();
   }
 

@@ -638,3 +638,160 @@ def test_lease_is_released_when_holder_process_dies(tmp_path: Path) -> None:
         holder.wait()
     with store.acquire_lease(session):
         pass
+
+
+def test_last_run_at_tracks_only_run_events_and_survives_rename_and_cold_scan(
+    tmp_path: Path,
+) -> None:
+    """last_run_at 仅记录实际运行事件时间，不受重命名/归档/标题用量或消息内伪时间戳干扰。"""
+    from datetime import datetime
+
+    store = SessionStore(tmp_path)
+    blank = store.create(tmp_path)
+    s_old = store.create(tmp_path)
+    s_new = store.create(tmp_path)
+    s_legacy = store.create(tmp_path)
+
+    # 先让索引建立基线，覆盖 append_event 原地增量路径
+    assert store.list_sessions(include_temp=True)
+
+    t_old = "2026-06-01T10:00:00+00:00"
+    t_new = "2026-06-01T10:05:00+00:00"
+    ts_old = datetime.fromisoformat(t_old).timestamp()
+    ts_new = datetime.fromisoformat(t_new).timestamp()
+
+    store.append_event(
+        s_old.id,
+        {
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": '注意正文里伪造的 "at": "2099-01-01T00:00:00+00:00"} 不应被当成运行时间',
+            },
+            "at": t_old,
+        },
+    )
+    store.append_event(
+        s_new.id,
+        {"type": "turn/started", "trigger": "user", "at": t_new},
+    )
+    store.append_event(
+        s_legacy.id,
+        {"type": "message", "message": {"role": "user", "content": "无 at 的旧消息"}},
+    )
+
+    # 重命名 s_old、写入 title 辅助用量与反馈（会让 s_old 的文件 mtime 比 s_new 更新）
+    store.append_event(
+        s_old.id,
+        {
+            "type": "usage",
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
+            "total_tokens": 15,
+            "purpose": "title",
+            "at": "2026-06-01T12:00:00+00:00",
+        },
+    )
+    s_old.set_title("重命名后的旧会话")
+    store.append_event(
+        s_old.id,
+        {"type": "feedback", "raw_index": 0, "rating": "up", "at": "2026-06-01T12:01:00+00:00"},
+    )
+
+    def _by_id() -> dict[str, Any]:
+        return {item.id: item for item in store.list_sessions(include_temp=True)}
+
+    # 1. 热索引增量路径
+    warm = _by_id()
+    assert warm[blank.id].last_run_at is None
+    assert warm[s_old.id].last_run_at == pytest.approx(ts_old)
+    assert warm[s_new.id].last_run_at == pytest.approx(ts_new)
+    assert warm[s_legacy.id].last_run_at is not None
+
+    # 2. 冷扫描路径（_scan_index_entry）
+    store.invalidate_cache()
+    cold = _by_id()
+    assert cold[blank.id].last_run_at is None
+    assert cold[s_old.id].last_run_at == pytest.approx(ts_old)
+    assert cold[s_new.id].last_run_at == pytest.approx(ts_new)
+    assert cold[s_legacy.id].last_run_at == pytest.approx(cold[s_legacy.id].modified_at)
+
+    # 3. 完整 load 路径（_ReplayState.to_index_entry）
+    store.invalidate_cache()
+    store.load(s_old.id)
+    store.load(s_new.id)
+    store.load(blank.id)
+    replayed = _by_id()
+    assert replayed[blank.id].last_run_at is None
+    assert replayed[s_old.id].last_run_at == pytest.approx(ts_old)
+    assert replayed[s_new.id].last_run_at == pytest.approx(ts_new)
+
+
+def test_last_run_at_edge_formats_and_warm_cold_consistency(tmp_path: Path) -> None:
+    """含额外尾键/Windows 转义反斜杠/当前时间戳时，热索引、冷扫描与 load 口径完全一致。"""
+    from datetime import datetime
+
+    store = SessionStore(tmp_path)
+    s_extra = store.create(tmp_path)
+    s_bs = store.create(tmp_path)
+    s_now = store.create(tmp_path)
+
+    t_old = "2026-06-01T10:00:00+00:00"
+    ts_old = datetime.fromisoformat(t_old).timestamp()
+    t_now = datetime.now().astimezone().isoformat(timespec="seconds")
+    ts_now = datetime.fromisoformat(t_now).timestamp()
+
+    # 先建立热索引
+    assert store.list_sessions(include_temp=True)
+
+    # 1. 带额外尾键与 null turn_id 的 message 行，冷扫描应回退解析出真实 at
+    _append_events(
+        s_extra,
+        [
+            {
+                "type": "message",
+                "message": {"role": "user", "content": "hi"},
+                "at": t_old,
+                "turn_id": None,
+                "extra": "tail",
+            }
+        ],
+    )
+    # 2. Windows 域主机名转义反斜杠
+    _append_events(
+        s_bs,
+        [
+            {
+                "type": "message",
+                "message": {"role": "user", "content": "win"},
+                "at": t_old,
+                "by": r"web@CORP\host:42",
+            }
+        ],
+    )
+    # 3. 当前时间戳（与文件 mtime 差值 < 2s）：热索引与冷扫描必须完全一致
+    store.append_event(
+        s_now.id,
+        {
+            "type": "message",
+            "message": {"role": "user", "content": "now"},
+            "at": t_now,
+        },
+    )
+
+    warm = {item.id: item for item in store.list_sessions(include_temp=True)}
+    assert warm[s_now.id].last_run_at == pytest.approx(ts_now)
+    assert warm[s_extra.id].last_run_at == pytest.approx(ts_old)
+    assert warm[s_bs.id].last_run_at == pytest.approx(ts_old)
+
+    store.invalidate_cache()
+    cold = {item.id: item for item in store.list_sessions(include_temp=True)}
+    assert cold[s_now.id].last_run_at == pytest.approx(ts_now)
+    assert cold[s_extra.id].last_run_at == pytest.approx(ts_old)
+    assert cold[s_bs.id].last_run_at == pytest.approx(ts_old)
+
+    # 4. invalidate_cache 后先 load() 再 list_sessions()，磁盘缓存不应覆盖内存新条目
+    store.invalidate_cache()
+    store.load(s_extra.id)
+    after_load = {item.id: item for item in store.list_sessions(include_temp=True)}
+    assert after_load[s_extra.id].last_run_at == pytest.approx(ts_old)

@@ -1325,71 +1325,76 @@ export class ChatPane {
     const seq = ++this.openSeq;
     const previous = this.session;
     const leaveArgs = id && id !== previous ? this.leaving() : {};
+    if (id) this.hooks.opening?.(this, id);
 
-    // 快路径 1：本面板已渲染过的会话 DOM 缓存（切回旧会话 1–3ms 瞬切）
-    if (id && id !== previous && this.sessionCache.has(id)) {
-      const cached = this.sessionCache.get(id);
-      this.#stashCurrentSession();
-      this.#restoreCachedSession(id, cached);
-      this.hooks.changed(this, {
-        snapshot: { meta: cached.meta, status: cached.status, approvals: null, asks: null, subagents: null, metrics: null },
-        previous,
-        optimistic: true,
-      });
-      try {
-        const reply = await api.call("session.open", {
-          session: id,
-          knownVersion: cached.version,
-          ...leaveArgs,
-        });
-        if (seq !== this.openSeq) return;
-        if (reply.unchanged) {
-          this.applyUnchangedOpen(reply);
-        } else {
-          this.showSnapshot(reply, { previous: id, skipStash: true });
-        }
-      } catch (error) {
-        if (seq !== this.openSeq) return;
-        this.sessionCache.delete(id);
-        prefetchCache.delete(id);
-        await this.#handleOpenError(error, id, fallback);
-      }
-      return;
-    }
-
-    // 快路径 2：悬停预取命中（无需等网络 RTT，首帧即绘出末尾窗口，同时后台订阅并校验版本）
-    const prefetched = id && id !== previous ? prefetchCache.get(id) : null;
-    if (prefetched && Array.isArray(prefetched.snapshot?.items)) {
-      this.#stashCurrentSession();
-      this.showSnapshot(prefetched.snapshot, { previous, skipStash: true });
-      try {
-        const reply = await api.call("session.open", {
-          session: id,
-          knownVersion: prefetched.snapshot.version,
-          ...leaveArgs,
-        });
-        if (seq !== this.openSeq) return;
-        if (reply.unchanged) {
-          this.applyUnchangedOpen(reply);
-        } else {
-          this.showSnapshot(reply, { previous: id, skipStash: true });
-        }
-      } catch (error) {
-        if (seq !== this.openSeq) return;
-        prefetchCache.delete(id);
-        await this.#handleOpenError(error, id, fallback);
-      }
-      return;
-    }
-
-    // 常规路径：直接向服务端请求完整快照
     try {
-      const snapshot = await api.call("session.open", { session: id, ...this.leaving() });
-      if (seq !== this.openSeq) return;
-      this.showSnapshot(snapshot);
-    } catch (error) {
-      if (seq !== this.openSeq) return;
-      await this.#handleOpenError(error, id, fallback);
+      // 快路径 1：本面板已渲染过的会话 DOM 缓存（切回旧会话 1–3ms 瞬切）
+      if (id && id !== previous && this.sessionCache.has(id)) {
+        const cached = this.sessionCache.get(id);
+        this.#stashCurrentSession();
+        this.#restoreCachedSession(id, cached);
+        this.hooks.changed(this, {
+          snapshot: { meta: cached.meta, status: cached.status, approvals: null, asks: null, subagents: null, metrics: null },
+          previous,
+          optimistic: true,
+        });
+        try {
+          const reply = await api.call("session.open", {
+            session: id,
+            knownVersion: cached.version,
+            ...leaveArgs,
+          });
+          if (seq !== this.openSeq) return;
+          if (reply.unchanged) {
+            this.applyUnchangedOpen(reply);
+          } else {
+            this.showSnapshot(reply, { previous: id, skipStash: true });
+          }
+        } catch (error) {
+          if (seq !== this.openSeq) return;
+          this.sessionCache.delete(id);
+          prefetchCache.delete(id);
+          await this.#handleOpenError(error, id, fallback);
+        }
+        return;
+      }
+
+      // 快路径 2：悬停预取命中（无需等网络 RTT，首帧即绘出末尾窗口，同时后台订阅并校验版本）
+      const prefetched = id && id !== previous ? prefetchCache.get(id) : null;
+      if (prefetched && Array.isArray(prefetched.snapshot?.items)) {
+        this.#stashCurrentSession();
+        this.showSnapshot(prefetched.snapshot, { previous, skipStash: true });
+        try {
+          const reply = await api.call("session.open", {
+            session: id,
+            knownVersion: prefetched.snapshot.version,
+            ...leaveArgs,
+          });
+          if (seq !== this.openSeq) return;
+          if (reply.unchanged) {
+            this.applyUnchangedOpen(reply);
+          } else {
+            this.showSnapshot(reply, { previous: id, skipStash: true });
+          }
+        } catch (error) {
+          if (seq !== this.openSeq) return;
+          prefetchCache.delete(id);
+          await this.#handleOpenError(error, id, fallback);
+        }
+        return;
+      }
+
+      // 常规路径：直接向服务端请求完整快照
+      try {
+        const snapshot = await api.call("session.open", { session: id, ...this.leaving() });
+        if (seq !== this.openSeq) return;
+        this.showSnapshot(snapshot);
+      } catch (error) {
+        if (seq !== this.openSeq) return;
+        await this.#handleOpenError(error, id, fallback);
+      }
+    } finally {
+      if (seq === this.openSeq) this.hooks.opening?.(this, "");
     }
   }
 
