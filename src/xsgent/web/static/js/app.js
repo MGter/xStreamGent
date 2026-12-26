@@ -12,6 +12,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
+import { bindMobileSwipe } from "./mobile_swipe.js";
 import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
@@ -356,6 +357,19 @@ backdrop.addEventListener("click", () => {
   ui.leftOpen = false;
   ui.rightOpen = false;
   applyShellState();
+});
+
+bindMobileSwipe({
+  narrow,
+  leftSidebar,
+  rightSidebar,
+  getState: () => ({ leftOpen: ui.leftOpen, rightOpen: ui.rightOpen }),
+  onAction: (action) => {
+    if (action === "left-open") setLeftOpen(true);
+    else if (action === "left-close") setLeftOpen(false);
+    else if (action === "right-open") setRightOpen(true);
+    else if (action === "right-close") setRightOpen(false);
+  },
 });
 
 bindSplitter(leftSplitter, leftSidebar, {
