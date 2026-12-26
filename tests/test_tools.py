@@ -72,6 +72,9 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "failure_replay",
         "external_op_check",
         "checkpoint_fork",
+        "git_bisect_locate",
+        "delta_debug",
+        "differential_test",
     }
 
     # read_file 的参数 Schema 里有 path 字段
