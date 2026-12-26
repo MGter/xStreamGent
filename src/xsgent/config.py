@@ -129,6 +129,9 @@ TITLE_MODEL_ENV = ("XSGENT_TITLE_MODEL",)
 SUGGEST_MODEL_ENV = ("XSGENT_SUGGEST_MODEL",)
 COMPACTION_MODEL_ENV = ("XSGENT_COMPACTION_MODEL",)
 WEB_DIGEST_MODEL_ENV = ("XSGENT_WEB_DIGEST_MODEL",)
+AUTO_REVIEW_MODEL_ENV = ("XSGENT_AUTO_REVIEW_MODEL",)
+AUTO_REVIEW_ENABLED_ENV = ("XSGENT_AUTO_REVIEW_ENABLED",)
+AUTO_REVIEW_TIMEOUT_ENV = ("XSGENT_AUTO_REVIEW_TIMEOUT_SECONDS",)
 INSTRUCTIONS_CLEAN_THRESHOLD_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD",)
 INSTRUCTIONS_CLEAN_MODEL_ENV = ("XSGENT_INSTRUCTIONS_CLEAN_MODEL",)
 ADDITIONAL_DIRS_ENV = ("XSGENT_ADDITIONAL_DIRS",)
@@ -355,6 +358,21 @@ class AuxModelsConfig(BaseModel):
     judge: str | None = None
     instructions_clean: str | None = None
     web_digest: str | None = None
+    auto_review: str | None = None
+
+
+AUTO_REVIEW_DEFAULT_TIMEOUT_SECONDS = 15.0
+AUTO_REVIEW_TIMEOUT_MIN_SECONDS = 1.0
+AUTO_REVIEW_TIMEOUT_MAX_SECONDS = 60.0
+
+
+class AutoReviewConfig(BaseModel):
+    """实验性 auto 预设的 LLM 评审器配置（默认关闭）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    enabled: bool = False
+    timeout_seconds: float = AUTO_REVIEW_DEFAULT_TIMEOUT_SECONDS
 
 
 class ProviderConfig(BaseModel):
@@ -445,6 +463,7 @@ class Settings(BaseModel):
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
     pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
     web_search: WebSearchConfig | None = None  # 联网搜索配置；None 表示不注册 web_search
+    auto_review: AutoReviewConfig = AutoReviewConfig()  # 实验性 auto 预设的 LLM 评审器
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
@@ -1057,6 +1076,7 @@ def _parse_aux_models(
                 "instructions_clean", INSTRUCTIONS_CLEAN_MODEL_ENV, instructions_clean_model
             ),
             web_digest=pick_task("web_digest", WEB_DIGEST_MODEL_ENV),
+            auto_review=pick_task("auto_review", AUTO_REVIEW_MODEL_ENV),
         )
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
@@ -1078,6 +1098,8 @@ def resolve_aux_model(settings: Settings, task: str, fallback: str | None = None
         configured = aux.instructions_clean or settings.instructions_clean_model
     elif task == "web_digest":
         configured = aux.web_digest
+    elif task == "auto_review":
+        configured = aux.auto_review
     if configured:
         return configured
     return fallback or settings.model
@@ -1801,6 +1823,66 @@ def _resolve_web_search_source(
     raise ConfigError(f"web_search.source 指定的模型来源不存在：{source!r}")
 
 
+def _parse_auto_review(
+    env: Mapping[str, str],
+    file_cfg: Mapping[str, object],
+) -> AutoReviewConfig:
+    """解析 [auto_review] 表与环境变量；默认关闭，非法值抛 ConfigError。"""
+    raw = file_cfg.get("auto_review")
+    table: Mapping[str, object] = {}
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ConfigError("配置文件中的 auto_review 必须是 [auto_review] 表")
+        table = raw
+    allowed = frozenset({"enabled", "timeout_seconds"})
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ConfigError(f"auto_review 有未知配置项：{'、'.join(unknown)}")
+
+    enabled_raw: object = None
+    for key in AUTO_REVIEW_ENABLED_ENV:
+        if value := env.get(key, "").strip():
+            enabled_raw = value
+            break
+    else:
+        enabled_raw = table.get("enabled")
+    if enabled_raw is None:
+        enabled = False
+    elif isinstance(enabled_raw, bool):
+        enabled = enabled_raw
+    elif isinstance(enabled_raw, str):
+        lowered = enabled_raw.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            enabled = True
+        elif lowered in ("false", "0", "no", "off"):
+            enabled = False
+        else:
+            raise ConfigError(f"auto_review.enabled 必须是布尔值：{enabled_raw!r}")
+    else:
+        raise ConfigError(f"auto_review.enabled 必须是布尔值：{enabled_raw!r}")
+
+    timeout_raw: object = None
+    for key in AUTO_REVIEW_TIMEOUT_ENV:
+        if value := env.get(key, "").strip():
+            timeout_raw = value
+            break
+    else:
+        timeout_raw = table.get("timeout_seconds", AUTO_REVIEW_DEFAULT_TIMEOUT_SECONDS)
+    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float, str)):
+        raise ConfigError(f"auto_review.timeout_seconds 必须是 1–60 秒的数值：{timeout_raw!r}")
+    try:
+        timeout = float(timeout_raw)
+    except ValueError as exc:
+        raise ConfigError(
+            f"auto_review.timeout_seconds 必须是 1–60 秒的数值：{timeout_raw!r}"
+        ) from exc
+    if not math.isfinite(timeout) or not (
+        AUTO_REVIEW_TIMEOUT_MIN_SECONDS <= timeout <= AUTO_REVIEW_TIMEOUT_MAX_SECONDS
+    ):
+        raise ConfigError(f"auto_review.timeout_seconds 必须在 1–60 秒之间：{timeout_raw!r}")
+    return AutoReviewConfig(enabled=enabled, timeout_seconds=timeout)
+
+
 def _parse_web_search(
     env: Mapping[str, str],
     file_cfg: Mapping[str, object],
@@ -2364,6 +2446,7 @@ def load_settings(
         default_api_key=api_key,
         default_base_url=base_url or DEFAULT_BASE_URL,
     )
+    auto_review = _parse_auto_review(env, file_cfg)
     name_cfg = {**file_cfg, **load_identity()}
     agent_name_raw = _pick(env, AGENT_NAME_ENV, name_cfg, "agent_name", DEFAULT_AGENT_NAME)
     user_name_raw = _pick(env, USER_NAME_ENV, name_cfg, "user_name", DEFAULT_USER_NAME)
@@ -2442,6 +2525,7 @@ def load_settings(
         structured_max_attempts=structured_max_attempts,
         pricing=pricing,
         web_search=web_search,
+        auto_review=auto_review,
         agent_name=agent_name,
         user_name=user_name,
         model_picker=model_picker,

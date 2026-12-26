@@ -348,7 +348,16 @@ class ToolContext:
                     raise ToolError(str(exc)) from exc
                 allowed.extend(root.resolve() for root in extra)
         elif policy.additional_writable_roots:
-            allowed.extend(root.resolve() for root in policy.additional_writable_roots)
+            # 额外目录在只读模式下仍可读取（与既有行为一致），但同样要校验真实目录
+            for raw_root in policy.additional_writable_roots:
+                root = Path(os.path.abspath(raw_root))
+                if root.is_symlink():
+                    raise ToolError(f"额外的可写根不能是符号链接：{raw_root}")
+                if not root.exists():
+                    raise ToolError(f"额外的可写根不存在：{raw_root}")
+                if not root.is_dir():
+                    raise ToolError(f"额外的可写根不是目录：{raw_root}")
+                allowed.append(root.resolve())
         if not any(resolved.is_relative_to(root) for root in allowed):
             raise ToolError(f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件")
         return resolved
@@ -470,11 +479,25 @@ def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_RE
     return result
 
 
+def _resolve_write_target(context: ToolContext, raw_path: str, tool_name: str) -> Path:
+    """解析写目标；越界时返回带 sandbox 标记与升权提示的错误。"""
+    policy = context.effective_policy
+    try:
+        return context.resolve_path(raw_path, for_write=True)
+    except ToolError as exc:
+        if context.confine and policy.mode is not SandboxMode.DANGER_FULL_ACCESS:
+            raise ToolError(
+                f"[sandbox: file-write denied under {policy.mode.value} mode] {raw_path}。{exc}"
+                + escalation_hint(policy.mode, tool_name=tool_name)
+            ) from exc
+        raise
+
+
 async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     """write_file 工具的实现。"""
     policy = context.effective_policy
     # 先做路径 fence（解析 .. 与符号链接），再按沙箱模式判断
-    path = context.resolve_path(args.path, for_write=True)
+    path = _resolve_write_target(context, args.path, "write_file")
     if policy.mode is SandboxMode.READ_ONLY:
         raise ToolError(
             f"[sandbox: file-write denied under read-only mode] {args.path}。"
@@ -590,7 +613,9 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     """在内存中依次替换，全部成功后写一次并生成最终差异。"""
     multi = isinstance(args, MultiEditArgs)
     policy = context.effective_policy
-    path = context.resolve_path(args.path, for_write=True)
+    path = _resolve_write_target(
+        context, args.path, "multi_edit" if multi else "edit_file"
+    )
     if policy.mode is SandboxMode.READ_ONLY:
         raise ToolError(
             f"[sandbox: file-write denied under read-only mode] {args.path}。"
@@ -1038,7 +1063,8 @@ class ToolRegistry:
     ) -> None:
         # 固定工作目录和路径限制开关；逐调用策略在执行时传入
         self.root = root.resolve()
-        self.additional_roots = tuple(r.resolve() for r in additional_roots)
+        # 保留原始绝对路径（不 resolve）：符号链接额外根要由校验函数拒绝
+        self.additional_roots = tuple(Path(os.path.abspath(r)) for r in additional_roots)
         self.files = FileStateTracker()  # 读写状态跟踪（同一注册表内共享）
         self.context = ToolContext(
             root=self.root,
@@ -1293,7 +1319,9 @@ def build_default_registry(
             description=(
                 "创建新文件或整体覆盖文件，返回写入结果；content 必须是完整文件内容。"
                 "覆盖已有文件前必须先 read_file；局部修改请用 edit_file。"
-                "workspace-write 下工作区内直接写入；read-only 拒绝写入。"
+                "workspace-write 下工作区（及额外可写根）内直接写入，不再询问；"
+                "read-only 或越界写入被拒绝并返回 "
+                "[sandbox: file-write denied under <mode> mode] 标记。"
                 "需要越权时同时提供 sandbox_permissions 与 justification 申请一次性升权。"
             ),
             args_model=WriteFileArgs,
@@ -1307,7 +1335,7 @@ def build_default_registry(
                 "在已有文件里把 old_string 精确替换为 new_string，返回替换次数和 diff。"
                 "修改已有文件时优先用它而不是 write_file。old_string 必须与文件内容逐字一致且唯一"
                 "（或设置 replace_all=true）；调用前必须先 read_file 读过该文件。"
-                "沙箱规则与 write_file 相同。"
+                "沙箱规则与 write_file 相同（普通写不再询问；read-only 写入被拒绝）。"
             ),
             args_model=EditFileArgs,
             handler=_edit_file,
@@ -1335,14 +1363,17 @@ def build_default_registry(
     if IS_WINDOWS:
         shell_label = "cmd.exe /c"
         sandbox_desc = (
-            "workspace-write 下可写工作区、额外可写根与私有临时目录，其他路径写入被拒绝；"
+            "workspace-write 下可写工作区、额外可写根与私有临时目录，普通写不再询问；"
             "read-only 下命令仍可执行但写入被拒绝（Windows ACL 沙箱，部分强制执行）。"
+            "shell 读取不受沙箱限制，read_file 仍限制在工作区内；网络不在沙箱范围内。"
         )
     else:
         shell_label = "bash -c"
         sandbox_desc = (
-            "workspace-write 下可写工作区与 /tmp，其他路径写入被内核拒绝；"
-            "read-only 下命令仍可执行但写入被拒绝。"
+            "workspace-write 下普通写不再询问：写工作区与 /tmp 由沙箱放行（bwrap 的 /tmp 是私有 "
+            "tmpfs，命令退出即消失；Landlock 放行宿主 /tmp），其他路径写入被内核拒绝；"
+            "read-only 下命令仍可执行但写入被拒绝，不授予 /tmp 写权限。"
+            "shell 读取不受沙箱限制，read_file 仍限制在工作区内；网络不在沙箱范围内。"
         )
 
     registry.register(

@@ -568,6 +568,7 @@ def load_tui_settings(base: Settings) -> Settings:
                 "judge",
                 "instructions_clean",
                 "web_digest",
+                "auto_review",
             ):
                 if task_key in aux_raw:
                     raw_val = aux_raw[task_key]

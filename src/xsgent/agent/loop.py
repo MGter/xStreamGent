@@ -37,6 +37,7 @@ from xsgent.agent.ask_tool import (  # ask_user 内置提问工具
     build_ask_options,
     format_ask_result,
 )
+from xsgent.agent.auto_review import AutoReviewHook, AutoReviewRuntime
 from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_DEPTH_EXCEEDED,
     BRANCH_LIST_TOOL,
@@ -158,6 +159,13 @@ from xsgent.agent.todo import (  # 会话级任务清单
     TodoWriteArgs,
     render_todos,
     todo_tool_schema,
+)
+from xsgent.agent.tool_pipeline import (  # 工具执行前 waterfall 门控（设计 0001 阶段 3）
+    ToolGateDecision,
+    ToolGateOutcome,
+    ToolGateRequest,
+    ToolPipeline,
+    gate_denied_message,
 )
 from xsgent.agent.tools import (  # 工具注册表、工具错误与升权参数限制
     MAX_JUSTIFICATION_CHARS,
@@ -507,10 +515,19 @@ def _approval_reason_code(outcome: ApprovalOutcome) -> ReasonCode:
 def approval_denied_message(tool_name: str, outcome: ApprovalOutcome) -> str:
     """把非 allowed-once 的审批结果变成回传给模型的错误文本。"""
     if outcome is ApprovalOutcome.REJECTED:
-        return f"错误：审批被拒绝（rejected），{tool_name} 没有执行，不要绕路重试。"
+        return (
+            f"错误：审批被拒绝（rejected），{tool_name} 没有执行。"
+            "请停止并解释，不要绕路重试。"
+        )
     if outcome is ApprovalOutcome.CANCELLED:
-        return f"错误：审批被取消（cancelled），{tool_name} 没有执行。"
-    return f"错误：审批通道不可用（unavailable），{tool_name} 没有执行。"
+        return (
+            f"错误：审批被取消（cancelled），{tool_name} 没有执行。"
+            "请停止并解释，不要绕路重试。"
+        )
+    return (
+        f"错误：审批通道不可用（unavailable），{tool_name} 没有执行。"
+        "请停止并解释，不要绕路重试。"
+    )
 
 
 class EscalationError(ValueError):
@@ -833,6 +850,7 @@ class Agent:
         llm: LLM,  # 模型客户端（测试时可换成假对象）
         registry: ToolRegistry,  # 工具注册表
         approval_service: ApprovalService,  # 审批服务（按会话策略分发）
+        auto_review: AutoReviewRuntime | None = None,  # 实验性 auto 预设的 LLM 评审器运行时
         ask_service: AskService | None = None,  # 交互式提问服务（None 视为不支持）
         max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
         subagent_max_turns: int | None = None,  # 一次性子代理单回合上限（None 继承 max_turns）
@@ -911,6 +929,7 @@ class Agent:
         self._llm = llm
         self._registry = registry
         self._approval = approval_service
+        self._auto_review = auto_review
         self._ask = ask_service
         self._asks_in_turn = 0  # 本回合已发起的提问次数（上限 MAX_ASKS_PER_TURN）
         self._max_turns = max_turns
@@ -1290,6 +1309,7 @@ class Agent:
             registry=registry,
             approval_service=self._approval.child(child),
             ask_service=self._ask.child(child) if self._ask is not None else None,
+            auto_review=self._auto_review,
             max_turns=max_turns,
             subagent_max_turns=self._subagent_max_turns,
             max_context_tokens=self._context_budget_for_model(model),
@@ -4123,7 +4143,11 @@ class Agent:
                 duration_ms=ms_since(started),
                 exec_ms=max(
                     0,
-                    ms_since(started) - meta.approval_wait_ms - meta.ask_wait_ms - pre_hook_ms,
+                    ms_since(started)
+                    - meta.approval_wait_ms
+                    - meta.ask_wait_ms
+                    - meta.review_wait_ms
+                    - pre_hook_ms,
                 ),
                 pre_hook_ms=pre_hook_ms,
                 post_hook_ms=post_hook_ms,
@@ -4133,7 +4157,12 @@ class Agent:
         duration_ms = ms_since(started)
         exec_ms = max(
             0,
-            duration_ms - meta.approval_wait_ms - meta.ask_wait_ms - pre_hook_ms - post_hook_ms,
+            duration_ms
+            - meta.approval_wait_ms
+            - meta.ask_wait_ms
+            - meta.review_wait_ms
+            - pre_hook_ms
+            - post_hook_ms,
         )
         if meta.status is ToolStatus.OK and result.startswith("错误"):
             meta.status, meta.reason_code = classify_tool_error_text(call.name, result)
@@ -4264,6 +4293,7 @@ class Agent:
             "exec_ms": exec_ms,
             "approval_wait_ms": meta.approval_wait_ms,
             "ask_wait_ms": meta.ask_wait_ms,
+            "review_wait_ms": meta.review_wait_ms,
             "pre_hook_ms": pre_hook_ms,
             "post_hook_ms": post_hook_ms,
             "args_bytes": len(call.arguments),
@@ -4285,6 +4315,11 @@ class Agent:
             payload["discovery"] = meta.discovery
         if meta.spill_ref is not None:
             payload["spill_ref"] = meta.spill_ref
+        if meta.auto_review_verdict is not None or meta.auto_review_decision is not None:
+            payload["auto_review"] = {
+                "verdict": meta.auto_review_verdict,
+                "decision": meta.auto_review_decision,
+            }
         session.record_telemetry("tool/executed", payload)
 
     def _permission_command_prefix(self, call: ToolCall) -> str | None:
@@ -4423,6 +4458,7 @@ class Agent:
             and mode is not SandboxMode.DANGER_FULL_ACCESS
             and not allow_rule
         )
+        gate_ask = False  # 自动评审 medium：强制逐次审批，且不允许审批记忆绕过
 
         async def approve_ordinary() -> str | None:
             """普通逐次审批（受规则 allow/ask 影响；升权审批不走这里）。"""
@@ -4430,7 +4466,11 @@ class Agent:
                 call,
                 session,
                 meta,
-                rule=approval_rule_for(call.name, call.arguments, None),
+                rule=(
+                    None
+                    if gate_ask
+                    else approval_rule_for(call.name, call.arguments, None)
+                ),
                 reason=ordinary_reason,
                 requested_mode=None,
                 force_ask=force_ask,
@@ -4438,6 +4478,95 @@ class Agent:
             if not is_allowed(outcome):
                 return approval_denied_message(call.name, outcome)
             return None
+
+        try:
+            escalation = parse_escalation(call.name, call.arguments, mode)
+        except EscalationError as exc:
+            if meta is not None:
+                meta.status = ToolStatus.DENIED
+                meta.reason_code = ReasonCode.ESCALATION_INVALID
+            return f"错误：{exc}"
+
+        # 只读模式下的外部非只读工具（MCP / 插件）强制升权审批，即使 trust=True 或规则 allow
+        forced_escalation: EscalationRequest | None = None
+        if (
+            mode is SandboxMode.READ_ONLY
+            and tool is not None
+            and tool.source.startswith(("mcp:", "plugin:"))
+            and not tool.read_only
+        ):
+            forced_escalation = EscalationRequest(
+                SandboxMode.WORKSPACE_WRITE,
+                "当前处于只读模式（read-only），该外部工具未标记为只读且在本地沙箱外执行",
+            )
+
+        # tools/pre-execute waterfall：仅实验性 auto 预设启用；规则 deny 已在上方优先拦截
+        if permission.preset_name == "auto":
+            gate_target = (
+                forced_escalation.target
+                if forced_escalation is not None
+                else escalation.target
+                if escalation is not None
+                else None
+            )
+            gate_request = ToolGateRequest(
+                session_id=session.id,
+                tool_name=call.name,
+                call_id=call.id,
+                agent=self._agent_label or "main",
+                arguments=call.arguments,
+                permission=permission,
+                effective_mode=gate_target if gate_target is not None else mode,
+                escalation_target=gate_target,
+                tool_source=tool.source if tool is not None else "",
+                read_only=bool(tool.read_only) if tool is not None else False,
+            )
+            gate_ms = 0
+            if self._auto_review is None:
+                gate_outcome = ToolGateOutcome(
+                    decision=ToolGateDecision.DENY,
+                    source="auto-review",
+                    reason=(
+                        "auto 预设需要在配置启用 [auto_review] enabled = true"
+                        "（评审器不可用），已按 fail-closed 拒绝"
+                    ),
+                    verdict="high",
+                    error="auto-review reviewer not enabled",
+                )
+            else:
+                runtime = replace(self._auto_review, on_audit=session.append_audit_event)
+                gate_started = time.monotonic()
+                gate_outcome = await ToolPipeline([AutoReviewHook(runtime)]).pre_execute(
+                    gate_request
+                )
+                gate_ms = ms_since(gate_started)
+            if meta is not None:
+                meta.review_wait_ms += gate_ms
+                meta.auto_review_verdict = gate_outcome.verdict
+                if gate_outcome.verdict is not None:
+                    meta.auto_review_decision = gate_outcome.decision.value
+            if gate_outcome.decision is ToolGateDecision.DENY:
+                if meta is not None:
+                    meta.status = ToolStatus.DENIED
+                    meta.reason_code = (
+                        ReasonCode.AUTO_REVIEW_UNAVAILABLE
+                        if gate_outcome.error
+                        else ReasonCode.AUTO_REVIEW_DENY
+                    )
+                return gate_denied_message(call.name, gate_outcome)
+            if gate_outcome.decision is ToolGateDecision.CANCEL:
+                if meta is not None:
+                    meta.status = ToolStatus.DENIED
+                    meta.reason_code = ReasonCode.AUTO_REVIEW_CANCELLED
+                return gate_denied_message(call.name, gate_outcome)
+            if gate_outcome.decision is ToolGateDecision.ASK:
+                # 自动评审 medium：走审批服务；approval=never 时照旧直接拒绝
+                gate_ask = True
+                force_ask = True
+                needs_ordinary = True
+                ordinary_reason = (
+                    gate_outcome.display_reason or gate_outcome.reason or "自动评审要求审批"
+                )
 
         if call.name == ASK_TOOL_NAME:
             denied = await approve_ordinary() if needs_ordinary else None
@@ -4475,26 +4604,6 @@ class Agent:
             if denied is not None:
                 return denied
             return self._run_schedule_tool(call, session)
-        try:
-            escalation = parse_escalation(call.name, call.arguments, mode)
-        except EscalationError as exc:
-            if meta is not None:
-                meta.status = ToolStatus.DENIED
-                meta.reason_code = ReasonCode.ESCALATION_INVALID
-            return f"错误：{exc}"
-
-        # 只读模式下的外部非只读工具（MCP / 插件）强制升权审批，即使 trust=True 或规则 allow
-        forced_escalation: EscalationRequest | None = None
-        if (
-            mode is SandboxMode.READ_ONLY
-            and tool is not None
-            and tool.source.startswith(("mcp:", "plugin:"))
-            and not tool.read_only
-        ):
-            forced_escalation = EscalationRequest(
-                SandboxMode.WORKSPACE_WRITE,
-                "当前处于只读模式（read-only），该外部工具未标记为只读且在本地沙箱外执行",
-            )
 
         if forced_escalation is not None:
             outcome = await self._request_tool_approval(
@@ -4922,6 +5031,8 @@ class Agent:
                         approve=args.approve,
                         feedback=args.feedback,
                         reviewer=caller,
+                        reason_class=args.reason_class,
+                        reran_checks=args.reran_checks,
                     ),
                     ensure_ascii=False,
                     indent=2,

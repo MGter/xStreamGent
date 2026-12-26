@@ -145,6 +145,7 @@ async def test_branch_verifier_negative_text_never_auto_approves(tmp_path: Path)
                 name="impl",
                 description="实现 X",
                 prompt="do it",
+                acceptance="实现 X 并验证",
                 verify=True,
                 wait=False,
             )

@@ -319,6 +319,23 @@ def _announce_session(session: Session, renderer: ChatRenderer, *, resumed: bool
         renderer.info(f"标题：{session.title}")
 
 
+def _cwd_change_notice(session: Session, cwd: Path, *, resumed: bool) -> str | None:
+    """恢复本机会话且 --cwd 与会话记录目录不同：提示权限边界按当前目录计算。"""
+    if not resumed or session.remote is not None or not session.cwd:
+        return None
+    try:
+        recorded = Path(session.cwd).resolve()
+    except OSError:
+        return None
+    current = cwd.resolve()
+    if recorded == current:
+        return None
+    return (
+        f"提示：会话创建时的工作目录为 {session.cwd}，本次在 {current} 启动；"
+        "权限边界按当前 --cwd 计算。"
+    )
+
+
 def _banner_headline(
     settings: Settings,
     session: Session,
@@ -356,10 +373,16 @@ def _idle_hint_text(settings: Settings, session: Session) -> str:
     )
 
 
-def _apply_permission_option(session: Session, permission: str | None) -> None:
+def _apply_permission_option(
+    session: Session, permission: str | None, settings: Settings
+) -> None:
     """显式传入 --permission 时切换会话权限；未传时沿用会话已保存的状态。"""
     if permission is None:
         return
+    if permission == "auto" and not settings.auto_review.enabled:
+        raise click.ClickException(
+            "auto 预设是实验性功能，需要先在配置文件启用 [auto_review] enabled = true。"
+        )
     try:
         session.set_permission(permission)
     except ValueError as exc:
@@ -754,7 +777,16 @@ def _start_chat(
         _banner_headline(settings, session, cwd, provider),
         _banner_session_line(session, resumed=resumed),
     )
-    _print_permission_warning(session.permission, renderer, provider, show_backend=False)
+    cwd_notice = _cwd_change_notice(session, cwd, resumed=resumed)
+    if cwd_notice:
+        renderer.info(cwd_notice)
+    _print_permission_warning(
+        session.permission,
+        renderer,
+        provider,
+        show_backend=False,
+        auto_review_enabled=settings.auto_review.enabled,
+    )
     inbox = InboxStore(store.directory)
     try:
         lease_store = session.store if session.store is not None else store
@@ -1080,7 +1112,7 @@ def chat(
     )
     cwd = _session_root(session, cwd)
     resumed = session_id is not None or resume_id is not None or continue_latest
-    _apply_permission_option(session, permission)
+    _apply_permission_option(session, permission, settings)
     _apply_name_options(
         session,
         settings,
@@ -1116,7 +1148,7 @@ def resume(
     store = SessionStore()
     session = _select_session(store, cwd, session_id=session_id)
     cwd = _session_root(session, cwd)
-    _apply_permission_option(session, permission)
+    _apply_permission_option(session, permission, settings)
     _apply_name_options(
         session,
         settings,
@@ -1213,7 +1245,7 @@ def run(
     )
     cwd = _session_root(session, cwd)
     resumed = session_id is not None or resume_id is not None or continue_latest
-    _apply_permission_option(session, permission)
+    _apply_permission_option(session, permission, settings)
     _apply_name_options(
         session,
         settings,
@@ -1232,9 +1264,14 @@ def run(
         permission=session.permission.describe(),
     )
     provider = workspace_provider()
-    _print_permission_warning(session.permission, renderer, provider)
+    _print_permission_warning(
+        session.permission, renderer, provider, auto_review_enabled=settings.auto_review.enabled
+    )
     if resumed:
         _announce_session(session, renderer, resumed=True)
+        cwd_notice = _cwd_change_notice(session, cwd, resumed=True)
+        if cwd_notice:
+            renderer.info(cwd_notice)
     renderer.user(question)
     registry = workspace_registry(
         cwd,
@@ -1356,7 +1393,7 @@ def tui(
     )
     cwd = _session_root(session, cwd)
     resumed = previous is not None or explicit
-    _apply_permission_option(session, permission)
+    _apply_permission_option(session, permission, settings)
     _apply_name_options(
         session,
         settings,

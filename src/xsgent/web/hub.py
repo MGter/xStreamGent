@@ -602,6 +602,7 @@ class Hub:
                         created_view.renderer,
                         self._provider_for(created_view.root),
                         show_backend=False,
+                        auto_review_enabled=self.settings.auto_review.enabled,
                     )
                     if cache_snapshot:
                         self._cache_view_snapshot(created_view)
@@ -1564,6 +1565,10 @@ class Hub:
 
     def _switch_permission(self, view: View, preset: str) -> None:
         """立即切换权限；回合运行中也生效：每次工具调用都现读会话权限。"""
+        if preset == "auto" and not self.settings.auto_review.enabled:
+            raise HubError(
+                "auto 预设是实验性功能，需要先在配置文件启用 [auto_review] enabled = true。"
+            )
         if view.session.set_permission(preset, propagate=False):
             updated, clamped = view.session.propagate_permission_to_children()
             if view.running:

@@ -88,6 +88,7 @@ _AUX_MODEL_KEYS = (
     "judge",
     "instructions_clean",
     "web_digest",
+    "auto_review",
 )
 _SENTINEL: Any = object()
 _WEB_SEARCH_ENV_TUPLES = (

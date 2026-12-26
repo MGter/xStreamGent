@@ -172,6 +172,9 @@ class ReasonCode(StrEnum):
     APPROVAL_REJECTED = "APPROVAL_REJECTED"
     APPROVAL_CANCELLED = "APPROVAL_CANCELLED"
     APPROVAL_UNAVAILABLE = "APPROVAL_UNAVAILABLE"
+    AUTO_REVIEW_DENY = "AUTO_REVIEW_DENY"
+    AUTO_REVIEW_CANCELLED = "AUTO_REVIEW_CANCELLED"
+    AUTO_REVIEW_UNAVAILABLE = "AUTO_REVIEW_UNAVAILABLE"
     PERMISSION_RULE_DENY = "PERMISSION_RULE_DENY"
     ASK_SKIPPED = "ASK_SKIPPED"
     ASK_CANCELLED = "ASK_CANCELLED"
@@ -630,6 +633,9 @@ class ToolExecMeta:
     dedup_hit: bool = False
     approval_wait_ms: int = 0
     ask_wait_ms: int = 0
+    auto_review_verdict: str | None = None
+    auto_review_decision: str | None = None
+    review_wait_ms: int = 0
     cmd: CommandMeta | None = None
     skill_used: dict[str, Any] | None = None
     target_paths: list[str] = field(default_factory=list)
@@ -718,6 +724,12 @@ def classify_tool_error_text(tool_name: str, text: str) -> tuple[ToolStatus, Rea
         return ToolStatus.DENIED, ReasonCode.APPROVAL_CANCELLED
     if "审批通道不可用" in text:
         return ToolStatus.DENIED, ReasonCode.APPROVAL_UNAVAILABLE
+    if "自动评审不可用" in text:
+        return ToolStatus.DENIED, ReasonCode.AUTO_REVIEW_UNAVAILABLE
+    if "自动评审拒绝执行" in text:
+        return ToolStatus.DENIED, ReasonCode.AUTO_REVIEW_DENY
+    if "自动评审取消了" in text:
+        return ToolStatus.DENIED, ReasonCode.AUTO_REVIEW_CANCELLED
     if ("sandbox_permissions" in text or "justification" in text) and any(
         k in text for k in ("必须成对", "不合法", "不能为空", "不能超过")
     ):

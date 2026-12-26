@@ -14,6 +14,7 @@ from xsgent.agent.branch.models import (
     BranchSpec,
     ContextMode,
     InboxEnvelope,
+    ReviewReasonClass,
     Signal,
 )
 from xsgent.agent.session import SESSION_ID_PATTERN
@@ -35,6 +36,8 @@ class SavedBranch(BaseModel):
     last_review_approved: bool | None
     last_review_feedback: str
     review_retry_count: int
+    last_review_reason_class: ReviewReasonClass | None = None
+    last_review_reran_checks: bool | None = None
 
     @classmethod
     def capture(cls, handle: BranchHandle) -> SavedBranch:
@@ -50,6 +53,8 @@ class SavedBranch(BaseModel):
             last_review_approved=handle.last_review_approved,
             last_review_feedback=handle.last_review_feedback,
             review_retry_count=handle.review_retry_count,
+            last_review_reason_class=handle.last_review_reason_class,
+            last_review_reran_checks=handle.last_review_reran_checks,
         )
 
 

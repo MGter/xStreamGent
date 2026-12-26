@@ -186,6 +186,7 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
                 current.aux_models.instructions_clean or current.instructions_clean_model or ""
             ),
             "web_digest": current.aux_models.web_digest or "",
+            "auto_review": current.aux_models.auto_review or "",
         },
         "webSearch": web_search_settings_payload(current),
         "additionalDirs": "\n".join(str(p) for p in current.additional_dirs),

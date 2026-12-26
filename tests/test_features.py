@@ -82,12 +82,31 @@ def test_builtin_experts_load_one_short_skill_each(tmp_path: Path) -> None:
     assert len(feat.BUILTIN_EXPERTS) == 5
     for expert in feat.BUILTIN_EXPERTS:
         (name,) = expert.skills
-        assert 0 < len(loader(name) or "") <= 250
+        # verify-task 新版含架构守卫与 pass/fail/unverifiable 举证条款（设计 0026），上限放宽到 400
+        assert 0 < len(loader(name) or "") <= 400
         assert f"`{name}`" not in loaded.notes[0]
     assert loaded.agent.experts["sys-triage"].tools == "all"
     assert loaded.agent.experts["cpp-expert"].tools == "all"
     assert loaded.agent.experts["explorer"].tools == "inspect"
-    assert loaded.agent.experts["verifier"].tools == "all"
+    assert loaded.agent.experts["verifier"].tools == "inspect"
+
+
+def test_verifier_expert_registry_excludes_write_tools(tmp_path: Path) -> None:
+    """verifier 专家使用 inspect 工具集：注册表无写文件工具，仅保留只读工具与定向 run_command。"""
+    from xsgent.agent.loop import Agent
+    from xsgent.agent.tools import build_default_registry
+
+    loaded = feat.load_features(tmp_path)
+    verifier = loaded.agent.experts["verifier"]
+    assert verifier.tools == "inspect"
+    assert "不盲目重跑" in verifier.description
+    registry = build_default_registry(tmp_path)
+    filtered = Agent._filter_child_registry(
+        Agent.__new__(Agent), registry, spec=verifier, allowed_mcp=None
+    )
+    names = {tool.name for tool in filtered.list_tools()}
+    assert not ({"write_file", "edit_file", "multi_edit", "ssh_exec"} & names)
+    assert {"read_file", "run_command", "grep", "list_dir"} <= names
 
 
 async def test_skill_tool(tmp_path: Path) -> None:

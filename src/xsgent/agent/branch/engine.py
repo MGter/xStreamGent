@@ -45,6 +45,7 @@ from xsgent.agent.branch.models import (
     SIGNAL_INVALID,
     STEADY_STATES,
     TERMINAL_STATES,
+    VALID_REVIEW_REASON_CLASSES,
     BranchControlError,
     BranchEvent,
     BranchSnapshot,
@@ -54,6 +55,8 @@ from xsgent.agent.branch.models import (
     ContextMode,
     InboxEnvelope,
     PrunePolicy,
+    ReviewReasonClass,
+    ReviewRoundRecord,
     RouteMode,
     Signal,
     SignalKind,
@@ -416,6 +419,8 @@ class BranchHandle:
     verifier_branch_id: str | None = None
     review_submitted: bool = False
     last_review_approved: bool | None = None
+    last_review_reason_class: ReviewReasonClass | None = None
+    last_review_reran_checks: bool | None = None
     last_review_feedback: str = ""
     review_retry_count: int = 0
     on_close: CleanupCallback | None = None
@@ -703,6 +708,8 @@ class BranchEngine:
                 verifier_branch_id=saved.verifier_branch_id,
                 review_submitted=saved.review_submitted,
                 last_review_approved=saved.last_review_approved,
+                last_review_reason_class=saved.last_review_reason_class,
+                last_review_reran_checks=saved.last_review_reran_checks,
                 last_review_feedback=saved.last_review_feedback,
                 review_retry_count=saved.review_retry_count,
                 _engine=self,
@@ -753,6 +760,8 @@ class BranchEngine:
                 "branch_id": snap.branch_id,
                 "child_id": snap.child_id,
                 "model": snap.model,
+                "role": snap.role,
+                "is_verifier": handle.reviewer_of is not None,
                 "turns": snap.turns,
                 "usage": dict(snap.usage),
             },
@@ -1059,7 +1068,7 @@ class BranchEngine:
         isolation: Literal["none", "worktree"] = (
             "worktree" if (args.isolation == "worktree" or args.worktree_id) else "none"
         )
-        return BranchSpec(
+        spec = BranchSpec(
             name=args.name,
             description=args.description,
             prompt=args.prompt,
@@ -1087,6 +1096,17 @@ class BranchEngine:
             parent_branch_id=parent_branch_id,
             depth=depth,
         )
+        self._require_acceptance_when_verify(spec)
+        return spec
+
+    @staticmethod
+    def _require_acceptance_when_verify(spec: BranchSpec) -> None:
+        if spec.verify and not spec.acceptance.strip():
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                "verify=True 时必须提供至少一条可核对验收标准（acceptance 非空）",
+                next_action="补充具体验收标准后重试，或改用 verify=false",
+            )
 
     def _validate_dependencies(self, dep_ids: Sequence[str], *, self_id: str) -> list[str]:
         """校验 depends_on 全部存在且未进入失败态；返回尚未就绪的依赖列表。"""
@@ -1229,6 +1249,7 @@ class BranchEngine:
     def spawn_handle(self, spec: BranchSpec) -> BranchHandle:
         """同步注册并启动（或排队）一个分支句柄。"""
         self._require_budget()
+        self._require_acceptance_when_verify(spec)
         parent_depth = max(0, spec.depth - 1)
         if spec.parent_branch_id != "trunk":
             parent = self._by_branch_id.get(spec.parent_branch_id)
@@ -1519,6 +1540,8 @@ class BranchEngine:
                         "branch/completed",
                         branch_id=handle.snapshot.branch_id,
                         status="cancelled",
+                        role=handle.snapshot.role,
+                        is_verifier=handle.reviewer_of is not None,
                         turns=handle.snapshot.turns,
                         usage=dict(handle.snapshot.usage),
                         error=handle.snapshot.last_error,
@@ -1528,6 +1551,8 @@ class BranchEngine:
                         {
                             "branch_id": handle.snapshot.branch_id,
                             "status": "cancelled",
+                            "role": handle.snapshot.role,
+                            "is_verifier": handle.reviewer_of is not None,
                             "turns": handle.snapshot.turns,
                             "usage": dict(handle.snapshot.usage),
                             "error": handle.snapshot.last_error,
@@ -1574,6 +1599,8 @@ class BranchEngine:
                     "branch/completed",
                     branch_id=handle.snapshot.branch_id,
                     status="idle",
+                    role=handle.snapshot.role,
+                    is_verifier=handle.reviewer_of is not None,
                     turns=handle.snapshot.turns,
                     usage=dict(handle.snapshot.usage),
                 )
@@ -1582,6 +1609,8 @@ class BranchEngine:
                     {
                         "branch_id": handle.snapshot.branch_id,
                         "status": "idle",
+                        "role": handle.snapshot.role,
+                        "is_verifier": handle.reviewer_of is not None,
                         "turns": handle.snapshot.turns,
                         "usage": dict(handle.snapshot.usage),
                     },
@@ -1605,6 +1634,8 @@ class BranchEngine:
                 "branch/completed",
                 branch_id=handle.snapshot.branch_id,
                 status=final_state,
+                role=handle.snapshot.role,
+                is_verifier=handle.reviewer_of is not None,
                 turns=handle.snapshot.turns,
                 usage=dict(handle.snapshot.usage),
                 error=result.error,
@@ -1614,6 +1645,8 @@ class BranchEngine:
                 {
                     "branch_id": handle.snapshot.branch_id,
                     "status": final_state,
+                    "role": handle.snapshot.role,
+                    "is_verifier": handle.reviewer_of is not None,
                     "turns": handle.snapshot.turns,
                     "usage": dict(handle.snapshot.usage),
                     "error": result.error,
@@ -1701,8 +1734,19 @@ class BranchEngine:
         if wt_facts:
             prompt_parts.append(f"worktree 核查事实：\n{wt_facts}")
         prompt_parts.append(
+            "请以「向上守意图、向下守熵增」的方式验收：逐条核对验收标准与非目标，并审视 diff 与"
+            "worktree 事实中是否存在越界、平行实现、防御性堆砌或架构违规。"
+            "不要重复执行目标分支摘要中已报告过的全量测试/检查（pytest/ruff/pyright），"
+            "只核对验收标准、diff 与确定性事实；也不要编写新测试脚本或修改源码，"
+            "仅当 diff 无法判定某个具体疑点时，才做定向只读复现。"
+        )
+        prompt_parts.append(
             f'完成后必须调用 `branch_review(branch_id="{handle.snapshot.branch_id}", '
-            'approve=true/false, feedback="...")`。严禁仅用自然语言表示通过。'
+            'approve=true/false, feedback="...", reason_class=..., reran_checks=...)`。'
+            "approve=false 时必须给出具体 feedback 与 reason_class"
+            "（intent_mismatch / missing_item / scope_creep / integration_conflict / "
+            "over_engineering / test_gap），并如实填写 reran_checks 表示是否重跑了已报告的检查。"
+            "严禁仅用自然语言表示通过。"
         )
         v_prompt = "\n\n".join(prompt_parts)
 
@@ -1743,6 +1787,8 @@ class BranchEngine:
         approve: bool,
         feedback: str = "",
         reviewer: str = "verifier",
+        reason_class: ReviewReasonClass | None = None,
+        reran_checks: bool | None = None,
     ) -> dict[str, Any]:
         """由 `branch_review` 工具调用：记录结构化验收结论，严禁自然语言推断。"""
         target = self.resolve(branch_id)
@@ -1752,10 +1798,23 @@ class BranchEngine:
                 "approve=false 时必须提供具体 feedback 修改意见",
                 next_action="补齐可执行修改意见后重新调用 branch_review",
             )
+        if reason_class is not None and (
+            not isinstance(reason_class, str) or reason_class not in VALID_REVIEW_REASON_CLASSES
+        ):
+            raise BranchControlError(
+                SIGNAL_INVALID,
+                f"reason_class 不合法：{reason_class!r}",
+                next_action=(
+                    "从 intent_mismatch / missing_item / scope_creep / integration_conflict / "
+                    "over_engineering / test_gap 中选择，或省略"
+                ),
+            )
         reviewer_handle = self._by_branch_id.get(reviewer)
         if reviewer_handle is not None:
             reviewer_handle.review_submitted = True
             reviewer_handle.last_review_approved = bool(approve)
+            reviewer_handle.last_review_reason_class = reason_class
+            reviewer_handle.last_review_reran_checks = reran_checks
             reviewer_handle.last_review_feedback = feedback.strip()
             reviewer_handle.add_event(
                 "review_submitted",
@@ -1769,6 +1828,8 @@ class BranchEngine:
             "approve": bool(approve),
             "feedback": feedback.strip(),
             "invalid": False,
+            "reason_class": reason_class,
+            "reran_checks": reran_checks,
         }
         self.graph.append("branch/reviewed", **payload)
         self._emit_telemetry("branch/reviewed", payload)
@@ -1778,6 +1839,8 @@ class BranchEngine:
             "approve": bool(approve),
             "feedback": feedback.strip(),
             "reviewer": reviewer,
+            "reason_class": reason_class,
+            "reran_checks": reran_checks,
         }
 
     async def _handle_verifier_turn_done(
@@ -1800,6 +1863,8 @@ class BranchEngine:
                 "branch/completed",
                 branch_id=verifier.snapshot.branch_id,
                 status=v_final_orphan,
+                role=verifier.snapshot.role,
+                is_verifier=True,
                 turns=verifier.snapshot.turns,
                 usage=dict(verifier.snapshot.usage),
                 reason="target_not_awaiting_review",
@@ -1808,6 +1873,7 @@ class BranchEngine:
             await self._notify_async()
             return
 
+        review_invalid = False
         # 未调 branch_review：先追问重试一次，仍未调则强制安全退回并记录 branch/review_invalid
         if not verifier.review_submitted and result.status == "completed":
             if verifier.review_retry_count == 0:
@@ -1828,7 +1894,7 @@ class BranchEngine:
                     f"你尚未调用 `branch_review` 提交 `{target_id}` 的结构化验收结论。"
                     "系统严禁从自然语言回答推断通过。\n"
                     f'请立即调用 `branch_review(branch_id="{target_id}", approve=true/false, '
-                    'feedback="...")` 给出明确结论。'
+                    'feedback="...", reason_class=..., reran_checks=...)` 给出明确结论。'
                 )
                 self._launch_turn(verifier, retry_prompt, initial_messages=[], is_first_turn=False)
                 return
@@ -1846,12 +1912,17 @@ class BranchEngine:
                 "approve": False,
                 "feedback": reject_feedback,
                 "invalid": True,
+                "reason_class": None,
+                "reran_checks": None,
             }
             self.graph.append("branch/review_invalid", **invalid_payload)
             self.graph.append("branch/reviewed", **invalid_payload)
             self._emit_telemetry("branch/review_invalid", invalid_payload)
+            review_invalid = True
             verifier.review_submitted = True
             verifier.last_review_approved = False
+            verifier.last_review_reason_class = None
+            verifier.last_review_reran_checks = None
             verifier.last_review_feedback = reject_feedback
 
         elif not verifier.review_submitted:
@@ -1866,11 +1937,16 @@ class BranchEngine:
                 "approve": False,
                 "feedback": reject_feedback,
                 "invalid": True,
+                "reason_class": None,
+                "reran_checks": None,
             }
             self.graph.append("branch/review_invalid", **invalid_payload)
             self.graph.append("branch/reviewed", **invalid_payload)
             self._emit_telemetry("branch/review_invalid", invalid_payload)
+            review_invalid = True
             verifier.last_review_approved = False
+            verifier.last_review_reason_class = None
+            verifier.last_review_reran_checks = None
             verifier.last_review_feedback = reject_feedback
 
         # 结束 verifier 并释放槽位
@@ -1883,6 +1959,8 @@ class BranchEngine:
             "branch/completed",
             branch_id=verifier.snapshot.branch_id,
             status=v_final,
+            role=verifier.snapshot.role,
+            is_verifier=True,
             turns=verifier.snapshot.turns,
             usage=dict(verifier.snapshot.usage),
         )
@@ -1894,7 +1972,26 @@ class BranchEngine:
 
         target.verifier_branch_id = None
         approved = bool(verifier.last_review_approved)
-        feedback = verifier.last_review_feedback or "请根据验收意见修正。"
+        reason_class = verifier.last_review_reason_class
+        record_feedback = verifier.last_review_feedback.strip()
+        feedback = record_feedback or "请根据验收意见修正。"
+        target.snapshot.last_review_approved = approved
+        target.snapshot.last_review_reason_class = reason_class
+        target.snapshot.last_review_summary = (
+            f"[{'PASS' if approved else (reason_class or 'REJECT')}] {record_feedback[:320]}"
+        )
+        target.snapshot.review_history.append(
+            ReviewRoundRecord(
+                round_num=target.snapshot.review_rounds + 1,
+                reviewer=verifier.snapshot.branch_id,
+                approve=approved,
+                reason_class=reason_class,
+                feedback=record_feedback,
+                reran_checks=verifier.last_review_reran_checks,
+                invalid=review_invalid,
+            ).to_dict()
+        )
+        target.persist()
         if approved:
             target.snapshot.state = "idle" if target.snapshot.keep_alive else "completed"
             target.snapshot.phase = target.snapshot.state
@@ -1907,6 +2004,8 @@ class BranchEngine:
                 "branch/completed",
                 branch_id=target.snapshot.branch_id,
                 status=target.snapshot.state,
+                role=target.snapshot.role,
+                is_verifier=target.reviewer_of is not None,
                 turns=target.snapshot.turns,
                 usage=dict(target.snapshot.usage),
             )
@@ -1915,6 +2014,8 @@ class BranchEngine:
                 {
                     "branch_id": target.snapshot.branch_id,
                     "status": target.snapshot.state,
+                    "role": target.snapshot.role,
+                    "is_verifier": target.reviewer_of is not None,
                     "turns": target.snapshot.turns,
                     "usage": dict(target.snapshot.usage),
                 },

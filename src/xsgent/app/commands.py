@@ -1470,7 +1470,10 @@ def _prompt_security_review(argument: str, root: Path) -> str:
 
 def _complete_permission(ctx: CompletionContext, args: list[str], prefix: str) -> list[str]:
     if not args:
-        return _filter([*PRESETS, "forget"], prefix)
+        # 有配置上下文且未启用 auto_review 时隐藏实验性 auto 候选；ctx 缺省时列出全部
+        auto_enabled = ctx.settings is None or ctx.settings.auto_review.enabled
+        names = [name for name in PRESETS if name != "auto" or auto_enabled]
+        return _filter([*names, "forget"], prefix)
     if args[0] == "forget" and len(args) == 1:
         rules = ctx.session.approval_rules if ctx.session is not None else []
         return _filter(["all", *(str(i) for i in range(1, len(rules) + 1))], prefix)

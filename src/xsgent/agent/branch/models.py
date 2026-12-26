@@ -7,10 +7,11 @@ BranchSpec、BranchEvent 及统一稳定错误码与 BranchControlError。
 from __future__ import annotations
 
 import contextlib
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from xsgent.agent.worktrees import atomic_write_json
 
@@ -143,6 +144,155 @@ class BranchControlError(Exception):
         if self.next_action:
             msg += f" 建议：{self.next_action}"
         return msg
+
+
+# ---- 结构化验收与验收轮次记录（设计 0026 §4.2） ------------------------------------
+
+AcceptanceKind = Literal["behavior", "boundary", "non_goal"]
+ReviewVerdict = Literal["pass", "fail", "unverifiable"]
+ReviewReasonClass = Literal[
+    "intent_mismatch",
+    "missing_item",
+    "scope_creep",
+    "integration_conflict",
+    "over_engineering",
+    "test_gap",
+]
+
+ACCEPTANCE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+MAX_ACCEPTANCE_ITEMS = 8
+MAX_REVIEW_SUMMARY_CHARS = 400
+VALID_ACCEPTANCE_KINDS: frozenset[str] = frozenset({"behavior", "boundary", "non_goal"})
+VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"pass", "fail", "unverifiable"})
+VALID_REVIEW_REASON_CLASSES: frozenset[str] = frozenset(
+    {
+        "intent_mismatch",
+        "missing_item",
+        "scope_creep",
+        "integration_conflict",
+        "over_engineering",
+        "test_gap",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AcceptanceItem:
+    """结构化单条验收断言（Phase 2）。"""
+
+    id: str
+    statement: str
+    kind: AcceptanceKind = "behavior"
+    evidence: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AcceptanceItem:
+        raw_kind = str(data.get("kind") or "behavior")
+        kind: AcceptanceKind = (
+            cast(AcceptanceKind, raw_kind) if raw_kind in VALID_ACCEPTANCE_KINDS else "behavior"
+        )
+        return cls(
+            id=str(data["id"]).strip(),
+            statement=str(data.get("statement") or "").strip(),
+            kind=kind,
+            evidence=str(data.get("evidence") or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class ReviewItemVerdict:
+    """verifier 对单条验收断言的举证结论（Phase 2）。"""
+
+    id: str
+    verdict: ReviewVerdict
+    evidence: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ReviewItemVerdict:
+        raw = str(data.get("verdict") or "unverifiable")
+        verdict: ReviewVerdict = (
+            cast(ReviewVerdict, raw) if raw in VALID_REVIEW_VERDICTS else "unverifiable"
+        )
+        return cls(
+            id=str(data["id"]).strip(),
+            verdict=verdict,
+            evidence=str(data.get("evidence") or "").strip(),
+        )
+
+
+@dataclass(frozen=True)
+class ReviewRoundRecord:
+    """单轮验收历史记录（供收敛守卫、diff 膨胀检测与离线审计使用）。"""
+
+    round_num: int
+    reviewer: str
+    approve: bool
+    reason_class: ReviewReasonClass | None = None
+    feedback: str = ""
+    items: tuple[ReviewItemVerdict, ...] = ()
+    diff_lines_total: int | None = None
+    failed_item_count: int | None = None
+    reran_checks: bool | None = None
+    invalid: bool = False
+    at: str = field(default_factory=now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "round_num": self.round_num,
+            "reviewer": self.reviewer,
+            "approve": self.approve,
+            "reason_class": self.reason_class,
+            "feedback": self.feedback,
+            "items": [item.to_dict() for item in self.items],
+            "diff_lines_total": self.diff_lines_total,
+            "failed_item_count": self.failed_item_count,
+            "reran_checks": self.reran_checks,
+            "invalid": self.invalid,
+            "at": self.at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ReviewRoundRecord:
+        raw_rc = data.get("reason_class")
+        rc: ReviewReasonClass | None = (
+            cast(ReviewReasonClass, raw_rc)
+            if isinstance(raw_rc, str) and raw_rc in VALID_REVIEW_REASON_CLASSES
+            else None
+        )
+        raw_items = data.get("items") or []
+        items = tuple(
+            ReviewItemVerdict.from_dict(x) for x in raw_items if isinstance(x, dict) and x.get("id")
+        )
+        raw_diff = data.get("diff_lines_total")
+        raw_failed = data.get("failed_item_count")
+        raw_reran = data.get("reran_checks")
+        return cls(
+            round_num=int(data.get("round_num") or 1),
+            reviewer=str(data.get("reviewer") or "verifier"),
+            approve=bool(data.get("approve", False)),
+            reason_class=rc,
+            feedback=str(data.get("feedback") or ""),
+            items=items,
+            diff_lines_total=(
+                int(raw_diff)
+                if isinstance(raw_diff, int) and not isinstance(raw_diff, bool)
+                else None
+            ),
+            failed_item_count=(
+                int(raw_failed)
+                if isinstance(raw_failed, int) and not isinstance(raw_failed, bool)
+                else None
+            ),
+            reran_checks=bool(raw_reran) if isinstance(raw_reran, bool) else None,
+            invalid=bool(data.get("invalid", False)),
+            at=str(data.get("at") or now_iso()),
+        )
 
 
 # ---- 步间热注入统一信封（§3.2 B） --------------------------------------------------
@@ -511,6 +661,10 @@ class BranchSnapshot:
     worktree_state: str | None = None
     verify: bool = False
     review_rounds: int = 0
+    last_review_approved: bool | None = None
+    last_review_reason_class: ReviewReasonClass | None = None
+    last_review_summary: str = ""
+    review_history: list[dict[str, Any]] = field(default_factory=list)
     keep_alive: bool = False
     auto_resume: bool = False
     stale: bool = False
@@ -560,6 +714,20 @@ class BranchSnapshot:
         ][-MAX_RECENT_ACTIONS:]
         raw_depth = data.get("depth")
         depth = 1 if raw_depth is None else int(raw_depth)
+        raw_approved = data.get("last_review_approved")
+        last_review_approved = raw_approved if isinstance(raw_approved, bool) else None
+        raw_rc = data.get("last_review_reason_class")
+        last_review_reason_class: ReviewReasonClass | None = (
+            cast(ReviewReasonClass, raw_rc)
+            if isinstance(raw_rc, str) and raw_rc in VALID_REVIEW_REASON_CLASSES
+            else None
+        )
+        raw_history = data.get("review_history")
+        review_history = (
+            [dict(item) for item in raw_history if isinstance(item, dict)]
+            if isinstance(raw_history, list)
+            else []
+        )
         return cls(
             branch_id=str(data.get("branch_id") or data["child_id"]),
             child_id=str(data["child_id"]),
@@ -577,6 +745,10 @@ class BranchSnapshot:
             worktree_state=data.get("worktree_state"),
             verify=bool(data.get("verify", False)),
             review_rounds=int(data.get("review_rounds") or 0),
+            last_review_approved=last_review_approved,
+            last_review_reason_class=last_review_reason_class,
+            last_review_summary=str(data.get("last_review_summary") or ""),
+            review_history=review_history,
             keep_alive=bool(data.get("keep_alive", False)),
             auto_resume=bool(data.get("auto_resume", False)),
             stale=bool(data.get("stale", False)),
@@ -627,6 +799,9 @@ class BranchSnapshot:
             "signals_emitted": self.signals_emitted,
             "signals_received": self.signals_received,
             "review_rounds": self.review_rounds,
+            "last_review_approved": self.last_review_approved,
+            "last_review_reason_class": self.last_review_reason_class,
+            "last_review_summary": self.last_review_summary[:MAX_REVIEW_SUMMARY_CHARS],
             "worktree_id": self.worktree_id,
             "worktree_state": self.worktree_state,
             "keep_alive": self.keep_alive,

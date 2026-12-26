@@ -716,6 +716,7 @@ async def test_branch_verifier_negative_and_missing_review_never_auto_approve(
                 name="fix-race",
                 description="修复并发竞态",
                 prompt="patch it",
+                acceptance="修复并发竞态并通过测试",
                 verify=True,
                 wait=False,
             )
@@ -733,6 +734,7 @@ async def test_branch_verifier_negative_and_missing_review_never_auto_approve(
                 name="docs",
                 description="完善文档",
                 prompt="docs draft",
+                acceptance="文档包含运行命令",
                 verify=True,
                 wait=False,
             )

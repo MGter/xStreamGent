@@ -1,8 +1,9 @@
 # 0001 沙箱与升权审批（设计稿，已实现）
 
 日期：2026-12-20（M2 会话持久化完成后的修订）
-状态：阶段 1 已实现（2026-12-20）；阶段 2 已实现（2026-12-21）；阶段 3 可选、未实现。
-本文是实现约定，阶段 2 的实际落地与少量澄清见文末“阶段 2 实现记录”。
+状态：阶段 1 已实现（2026-12-20）；阶段 2 已实现（2026-12-21）；阶段 3 已实现（2026-12-26，实验性、默认关闭）。
+本文是实现约定，阶段 2 的实际落地与少量澄清见文末“阶段 2 实现记录”，阶段 3 的落地见
+文末“阶段 3 实现记录”与 [决策 0036](../decisions/0036-tool-pipeline-and-auto-review.md)。
 
 > 现行行为（阶段 2 完成后）是 README「权限预设」里的三档：`read-only` 下
 > `write_file` 拒绝、命令可执行但写入被沙箱拒绝；`workspace-write` 工作区和 `/tmp`
@@ -310,40 +311,45 @@ class SandboxProvider(Protocol):
 
 文件工具（`read_file` / `write_file`）：
 
-- 读策略首期不变：`read_file` 在非 `danger-full-access` 下仍限制在活跃工作区内；这与
-  “沙箱只管写”是两件事，文档要写清楚；
-- `write_file` 在执行前先做路径 fence（现有 `resolve_path`，会解析 `..` 和符号链接），
-  再做沙箱模式检查：
+- 读策略保持现状：`read_file` 在非 `danger-full-access` 下限制在活跃工作区内；这与
+  “沙箱只管写”是两件事，在 README 与系统提示词中明示。
+- `write_file` 由**进程内路径 fence**（`resolve_path`，解析 `..` 和符号链接）精确约束，
+  **不依赖 OS 沙箱后端**（即使宿主没有可用的 bwrap/Landlock，`workspace-write` 下仍可
+  安全写入活跃工作区）：
   - `workspace-write`：工作区及额外可写根内直接写入，不再询问；
   - `read-only`：写入拒绝，返回统一标记；
   - `danger-full-access`：不做路径限制；
   - 越界/只读拒绝返回带标记的错误，如
-    `[sandbox: file-write denied under read-only mode] <path>`，并附一句升权提示；
-- `read_file` 不需要审批也不需要沙箱后端（阶段 1/2 都保持）。
+    `[sandbox: file-write denied under read-only mode] <path>`，并附一句升权提示。
+- `read_file` 不需要审批也不需要沙箱后端。
 
 shell 工具（`run_command`）：
 
-- 阶段 2 起通过 provider 包装 argv（`bwrap ... -- bash -c <command>` 或 Landlock helper
-  包装），在沙箱里执行，`cwd` 仍为工作区根；
-- `workspace-write` 下普通命令不再询问用户；写入越界由内核拒绝并返回标记；
-- `read-only` 下命令仍可执行，写入被拒绝；
-- 保持 `stdin=DEVNULL`、30 秒超时、独立进程组清理和 20,000 字符输出截断；
-- 捕获 stdout/stderr 分开以做分类（展示时仍可合并/先后输出）；分类顺序：非零退出 →
-  runner failure 规则 → 该后端 denial 方言。命中 runner failure 报“沙箱启动失败，命令
-  未执行”，命中 denial 返回 `[sandbox: command-write-denied under <mode>]` 加输出和升权
-  提示；两者都不命中按普通命令失败返回；
-- denial 识别是 stderr 文本启发式（Landlock 的 `EACCES` 尤其可能与命令自身输出混淆），
-  只在非零退出时判定；文件工具用精确 fence，不依赖启发式；
-- 工具描述和系统提示词同步说明：普通写不再询问、何时需要升权、`/tmp` 在工作区可写
-  模式下的语义、网络不在范围内。
+- 通过 OS 沙箱 provider 包装 argv（`bwrap ... -- bash -c <command>` 或 Landlock helper
+  包装），在沙箱里执行，`cwd` 仍为工作区根；宿主无可用沙箱后端时 fail-closed，拒绝执行
+  （获批升权至 `danger-full-access` 是唯一无沙箱路径）。
+- `workspace-write` 下普通命令不再询问用户；写入越界由内核拒绝并返回标记。注意跨后端
+  差异：`bwrap` 为 `/tmp` 挂载私有 tmpfs（退出即消失），`Landlock` 放行宿主 `/tmp`；
+  且两者均不限制命令对宿主文件的读取。
+- `read-only` 下命令仍可执行，写入被拒绝；不授予 `/tmp` 写权限。
+- 保持 `stdin=DEVNULL`、30 秒超时、独立进程组清理和 20,000 字符输出截断。
+- 捕获 stdout/stderr 分开以做分类（展示时仍可合并/先后输出）；分类**仅在非零退出时执行**，
+  顺序为：`runner failure` 规则 → 该后端 `denial` 方言（Landlock 识别
+  `permission denied` / `权限不够` / `权限被拒绝`，bwrap 识别
+  `read-only file system` / `只读文件系统`）。命中 `runner failure` 报“沙箱启动失败，
+  命令未执行”；命中 `denial` 返回 `[sandbox: command-write-denied under <mode>]` 加输出
+  和升权提示；无法确认时按普通命令失败返回，避免误导模型申请升权。
+- 工具描述、`/permission` 输出和系统提示词同步说明：普通写不再询问、何时需要升权、
+  `bwrap` 与 `Landlock` 的 `/tmp` 差异、`read_file` 与 shell 读权限的边界，以及网络不在
+  沙箱范围内。
 
 ### 4.6 升权（escalation）
 
-`write_file` / `run_command` 的参数模型增加成对字段（只在沙箱后端可用且当前不是
-`danger-full-access` 时公布到 schema）：
+`write_file` / `run_command` 的参数模型增加成对字段（**只要当前有效模式不是
+`danger-full-access` 就公布到 schema**，以便宿主无可用沙箱后端时仍保留获批升权到
+`danger-full-access` 的唯一逃逸路径）：
 
-- `sandbox_permissions`：目标模式，必须是比当前有效模式更宽的
-  `SandboxMode`；
+- `sandbox_permissions`：目标模式，必须是比当前有效模式更宽的 `SandboxMode`；
 - `justification`：非空的一句话理由（限制长度），用于审批展示和审计 `reason`。
 
 执行前校验：
@@ -357,12 +363,12 @@ shell 工具（`run_command`）：
   并把策略覆盖为升权模式；覆盖不写入会话、不影响下一次调用；
 - `rejected` / `cancelled` / `unavailable` 一律拒绝，错误文本明确告诉模型“停止并解释，
   不要绕路重试”；不同错误码区分参数错误、无审批通道、被拒绝、被取消；
-- 没有可用沙箱后端时，受约束模式的写/执行 fail-closed；显式申请并获批升到
+- 没有可用沙箱后端时，受约束模式的 `run_command` fail-closed；显式申请并获批升到
   `danger-full-access` 是唯一不经沙箱执行的路径；
 - `justification` 只是模型文本，不是可信事实；审批界面必须同时展示真实工具调用参数
   （命令/路径），审批只对这一次调用有效。
 
-### 4.7 工具管线钩子与 Auto review（后置，阶段 3）
+### 4.7 工具管线钩子与 Auto review（阶段 3，实验性、默认关闭）
 
 工具执行前可增加 waterfall 钩子 `tools/pre-execute`，返回 `allow` / `ask` / `deny` /
 `cancel`；`ask` 进入审批服务。`auto` 预设可以挂一个实验性的 LLM 评审器：
@@ -370,7 +376,14 @@ shell 工具（`run_command`）：
 - 固定 `danger-full-access + ask`；
 - 按实际效果分 low / medium / high：low 允许，medium 需要审批，high 永远拒绝；
 - `never` 下评审器拒绝即拒绝；评审器失败 fail-closed；
-- 只对当前会话生效，首期不实现。
+- 只对当前会话生效，默认关闭（`[auto_review] enabled = true` 才启用）。
+
+> 实现记录（2026-12-26）：`src/xsgent/agent/tool_pipeline.py`（waterfall 管道与
+> 封闭决定）、`src/xsgent/agent/auto_review.py`（LLM 评审器与 `AutoReviewHook`）、
+> `[auto_review]` 配置与 `[aux_models].auto_review`、`auto_review/decided` 审计与
+> `purpose="auto_review"` 用量记账。`danger+ask` 的推导预设名从 `custom` 改为 `auto`；
+> 评审器未启用时 auto 会话按 fail-closed 拒绝全部工具。详见
+> [决策 0036](../decisions/0036-tool-pipeline-and-auto-review.md)。
 
 ## 5. 实施阶段
 
@@ -431,7 +444,8 @@ shell 工具（`run_command`）：
 
 ### 阶段 3：钩子与 Auto review（可选、实验性）
 
-按 4.7 实现，默认关闭。
+按 4.7 实现，默认关闭：`tools/pre-execute` 管道与实验性 `auto` 预设在 2026-12-26 实现，
+验收见 `docs/requirements.md` R-0052 与决策 0036。
 
 ## 6. 测试策略
 
@@ -449,31 +463,40 @@ shell 工具（`run_command`）：
 
 已定：
 
-1. **读策略**：首期保持 `read_file` 限制在活跃工作区（非 danger 模式）；沙箱只管写。
-   `read-only` 下 shell 仍可读取宿主文件，这个不一致在 README/提示词中明示，以后再把
-   “读策略”拆成独立开关。
-2. **不可用回退**：fail-closed，不静默退化成“审批代替沙箱”；显式升权到
-   `danger-full-access` 是唯一无沙箱路径。
+1. **读策略**：保持 `read_file` 限制在活跃工作区（非 `danger-full-access` 模式）；
+   沙箱只管写。`read-only` 下 shell 仍可读取宿主文件，此差异在 README、`/permission`
+   和提示词中明示。
+2. **不可用回退**：受约束命令 fail-closed，不静默退化成“审批代替沙箱”；显式升权到
+   `danger-full-access` 是唯一无沙箱路径。`write_file` 由路径 fence 保护，不强依赖 OS
+   后端。
 3. **工作区根**：取本次调用的 `--cwd`，不随会话 `meta.cwd` 移动；恢复会话在别处启动时
    提示工作区变化。
-4. **`/tmp`**：`workspace-write` 下 bwrap 用私有 tmpfs，Landlock 允许宿主 `/tmp`（与 DSH
-   的 Linux profile 一致）；`read-only` 不授予 `/tmp` 写权限。
-5. **部分强制执行**：Landlock 旧 ABI 报告 `partial`，首期允许执行并显式展示；后续可加
-   严格开关。
-6. **turn 边界**：首期不把 turn 起止写进会话日志；用进程内“回合打开”守卫保证审批事件
-   成对，崩溃遗留的 asked 事件不授予权限。
+4. **`/tmp`**：`workspace-write` 下 `bwrap` 用私有 tmpfs，`Landlock` 允许宿主 `/tmp`；
+   `read-only` 不授予 `/tmp` 写权限。
+5. **部分强制执行**：Landlock ABI 1/2 报告 `partial`（ABI >= 3 报告 `full`，处理 `REFER`
+   与 `TRUNCATE`，未纳入 `IOCTL_DEV`），允许执行并显式展示；后续可按需加严格开关。
+6. **turn 边界**：暂不把 turn 起止写进会话日志；用进程内“回合打开”守卫保证审批事件
+   成对，崩溃遗留的 `asked` 事件不授予权限。
 7. **模型通知**：不向 transcript 注入权限变更消息；每个用户回合的 system prompt 重新
    携带当前状态，工具结果携带拒绝/升权提示。
-8. **审计与隐私**：`approval/*` 的 `reason` 可能含命令片段；会话文件按 M2 的敏感内容约定
-   处理，不进仓库。
+8. **审计与隐私**：`approval/*` 的 `reason` 可能含命令片段；会话文件按 M2 的敏感内容
+   约定处理，不进仓库。
 
-遗留：
+遗留与后续触发条件：
 
-- CI 是否安装 bwrap、是否只用 Landlock 跑集成测试；
-- Landlock 在哪些内核版本/发行版上算可用（至少要求能限制常规文件写入）；
-- 是否将来提供 `/permission sandbox <mode>` / `approval <policy>` 直接切换自定义轴；
-- Auto review 是否值得做。
-- macOS / Windows 分别对应 Seatbelt / 受限令牌，接口不变，首期不做。
+- **CI 沙箱后端配置**：当前本机以 Landlock ABI 8 验证，`bwrap` 测试跳过；触发条件：
+  若 CI 环境需要验证双后端一致性，再引入带 userns 的 `bwrap` 测试容器。
+- **Landlock 最低内核/ABI 兼容矩阵**：当前按 ABI >= 3 为 `full`、ABI 1/2 为 `partial`
+  处理；触发条件：在旧内核发行版出现规则集创建失败或权限位不匹配时，补齐 ABI 与 flag
+  掩码的逐项对齐测试。
+- **自定义轴切换命令（`/permission sandbox <mode>` / `approval <policy>`）**：当前仅
+  支持预设切换与展示 `custom`；触发条件：实际使用中出现频繁组合非预设双轴的需求时再
+  开放。
+- **Auto review（阶段 3）**：已按 4.7 实现为实验性功能且默认关闭（需显式启用
+  `[auto_review] enabled = true`），详见决策 0036；后续只在真实使用反馈下调整评审提示与
+  严格开关。
+- **macOS / Windows 后端（Seatbelt / 受限令牌）**：接口已预留，暂不实现；触发条件：
+  正式支持非 Linux 开发环境时启动。
 
 ## 8. 参考
 
@@ -520,3 +543,27 @@ DSH 源码与文档（当前安装版本，2026-12-20 核对）：
    `approved-once` 的升权模式只覆盖当前调用。
 6. **验证环境**：本机 bwrap 探测失败（非特权 userns 不可用），Landlock ABI 8 可用；
    真实 Landlock 集成测试在宿主可用时运行，否则跳过；fake provider 单测始终运行。
+
+## 10. 阶段 3 实现记录（2026-12-26）
+
+落地文件：`src/xsgent/agent/tool_pipeline.py`、`auto_review.py`、`permissions.py`、
+`telemetry.py`、`loop.py`、`config.py`、`app/turns.py`、`cli.py`、`prompt.py`、
+`web/hub.py`、`web/ops/settings.py`；测试见 `tests/test_tool_pipeline.py`、
+`test_auto_review.py`、`test_agent.py`、`test_cli.py`、`test_config.py`、`test_prompt.py`。
+
+实现要点与取舍：
+
+1. `auto` 预设 = `danger-full-access + ask`，因此 `danger+ask` 的推导预设名从 `custom`
+   改为 `auto`；`read-only+never` / `workspace-write+never` 仍为 `custom`。
+2. `tools/pre-execute` 是进程内程序化 waterfall（独立于 `~/.xsgent/hooks.json` 的
+   shell `pre_tool` 钩子），放在权限规则 `deny` 之后、审批分支之前；钩子异常 fail-closed。
+3. 评审器默认关闭：`[auto_review] enabled = true` 才装配；否则 `--permission auto`、
+   `/permission auto`、Web 切换均被拒绝并提示，已存在的 auto 会话按 fail-closed 拒绝全部工具。
+4. 评审映射：low → 继续后续链/放行，medium → ask（`force_ask=True`、`rule=None`，
+   审批记忆不能绕过），high 与任何失败 → deny；只读工具短路不花 LLM 额度也不写审计。
+5. 审计事件 `auto_review/decided` 记录 verdict/decision/reason/model/latency/error；
+   遥测 `tool/executed` 增加 `auto_review` 与 `review_wait_ms`，`exec_ms` 扣减评审耗时。
+6. 0025 衔接：`ToolGateRequest.requested_writable_roots` 已预留，留给作用域写授权填充。
+
+验证环境：本机 Landlock ABI 8（bwrap 探测失败，跳过 bwrap 集成）；全量 pytest、ruff、
+pyright 结果见 `docs/requirements.md` R-0052。

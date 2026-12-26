@@ -1105,7 +1105,11 @@ class XsgentApp(App[None]):
         )
         self.call_after_refresh(self._prefetch_models)
         print_permission_warning(
-            self._session.permission, self._renderer, self._provider, show_backend=False
+            self._session.permission,
+            self._renderer,
+            self._provider,
+            show_backend=False,
+            auto_review_enabled=self._settings.auto_review.enabled,
         )
         await self._renderer.idle()
         if self._resumed:
@@ -3484,7 +3488,11 @@ class XsgentApp(App[None]):
         if resumed:
             await self._replay()
             print_permission_warning(
-                self._session.permission, self._renderer, self._provider, show_backend=False
+                self._session.permission,
+                self._renderer,
+                self._provider,
+                show_backend=False,
+                auto_review_enabled=self._settings.auto_review.enabled,
             )
             return
         await self.mount_message(SystemLine(f"已开始新会话：{self._session.id}", kind="info"))

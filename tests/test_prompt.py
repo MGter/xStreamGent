@@ -24,13 +24,41 @@ def test_prompt_mentions_each_sandbox_mode() -> None:
     assert "run without approval" in workspace
     assert "sandbox_permissions" in workspace
 
-    danger = build_system_prompt(PermissionState(SandboxMode.DANGER_FULL_ACCESS))
+    danger = build_system_prompt(
+        PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER)
+    )
     assert "sandbox=danger-full-access" in danger
     assert "outside the workspace root" in danger
 
     # 三份提示词都以同一段基础说明开头，但彼此不同
     assert read_only.startswith(workspace.split("\n")[0])
     assert len({read_only, workspace, danger}) == 3
+
+
+def test_prompt_explains_sandbox_limits_and_tmp_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """提示词要说明 bwrap/Landlock 的 /tmp 差异、读写边界与网络不在沙箱范围。"""
+    monkeypatch.setattr(prompt_module, "_is_windows", lambda: False)
+    workspace = build_system_prompt(PermissionState(SandboxMode.WORKSPACE_WRITE))
+    assert "bwrap" in workspace and "Landlock" in workspace
+    assert "private tmpfs" in workspace
+    assert "read_file is confined to the active workspace" in workspace
+    assert "network access is not sandboxed" in workspace
+
+    read_only = build_system_prompt(PermissionState(SandboxMode.READ_ONLY))
+    assert "including /tmp" in read_only
+    assert "network access is not sandboxed" in read_only
+
+
+def test_prompt_mentions_auto_preset_reviewer() -> None:
+    """auto 预设（danger+ask）提示词要说明 LLM 评审分档与 fail-closed，不谎称跳过审批。"""
+    state = PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK)
+    prompt = build_system_prompt(state)
+    assert "preset=auto" in prompt
+    assert "LLM reviewer" in prompt
+    assert "fail closed" in prompt
+    assert "approvals are skipped" not in prompt
 
 
 def test_prompt_mentions_never_approval_policy() -> None:

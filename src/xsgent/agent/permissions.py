@@ -12,6 +12,11 @@
 
 预设名只用于 CLI 和展示；有效状态永远是两条轴，当前预设名由轴推导，匹配不到
 内置预设时显示为 ``custom``。
+
+内置预设里额外提供实验性的 ``auto``（固定 ``danger-full-access + ask``）；它必须
+配合阶段 3 的自动评审器（``xsgent.agent.auto_review``）使用，本身不放宽安全边界。
+``custom`` 仍用于未打包成预设的组合（例如 ``read-only + never``、
+``workspace-write + never``）。
 """
 
 from __future__ import annotations
@@ -56,6 +61,8 @@ PRESETS: dict[str, Preset] = {
     "danger-full-access": Preset(
         "danger-full-access", SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER
     ),
+    # 实验性自动评审预设：固定 danger-full-access + ask，须配合 auto_review 评审器使用
+    "auto": Preset("auto", SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK),
 }
 DEFAULT_PRESET_NAME = "workspace-write"
 

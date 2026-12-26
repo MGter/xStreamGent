@@ -169,7 +169,14 @@ async def test_verify_loop_reject_resumes_and_approves(tmp_path: Path) -> None:
     engine_ref.append(engine)
     try:
         await engine.spawn(
-            BranchSpec(name="impl", description="实现", prompt="do", verify=True, wait=False)
+            BranchSpec(
+                name="impl",
+                description="实现",
+                prompt="do",
+                acceptance="实现并通过测试",
+                verify=True,
+                wait=False,
+            )
         )
         await engine.wait(["impl"], until="done", timeout_seconds=5)
         snap = engine.resolve("impl").snapshot

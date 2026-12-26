@@ -20,6 +20,7 @@ from xsgent.agent.ask import (
     AskService,
     terminal_ask_responder,
 )
+from xsgent.agent.auto_review import AutoReviewRuntime
 from xsgent.agent.branch import (
     TERMINAL_STATES,
     ContextMode,
@@ -67,7 +68,7 @@ from xsgent.config import (
 )
 from xsgent.extensions.mcp_client import McpManager, McpServerState
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
-from xsgent.llm import LLM
+from xsgent.llm import LLM, TokenUsage
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
 from xsgent.status import StatusPhase
 
@@ -260,8 +261,20 @@ def print_permission_warning(
     provider: SandboxProvider | None,
     *,
     show_backend: bool = True,
+    auto_review_enabled: bool | None = None,
 ) -> None:
-    """启动时说明危险模式、沙箱后端缺失或部分强制执行。"""
+    """启动时说明危险模式、auto 评审、沙箱后端缺失或部分强制执行。"""
+    if state.preset_name == "auto":
+        renderer.warning(
+            "实验性 auto 预设：沙箱轴为 danger-full-access，但每个非只读工具调用由 LLM 评审"
+            "（low 放行 / medium 审批 / high 拒绝，评审器失败按 fail-closed 拒绝）。"
+        )
+        if auto_review_enabled is False:
+            renderer.warning(
+                "auto_review 评审器未启用（[auto_review] enabled = true）："
+                "所有工具调用将按 fail-closed 拒绝。"
+            )
+        return
     if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
         renderer.warning(f"{state.describe()}：已跳过所有审批，工具可以访问工作目录外的路径。")
         return
@@ -324,6 +337,41 @@ def sandbox_backend_text(provider: SandboxProvider | None) -> str:
     if backend is None:
         return "不可用（命令会 fail-closed）"
     return backend.label
+
+
+def permission_limits_text(
+    state: PermissionState, provider: SandboxProvider | None
+) -> str:
+    """解释普通写、升权、`/tmp` 后端差异、读写边界与网络范围。"""
+    backend: SandboxBackend | None = provider.describe() if provider is not None else None
+    backend_name = backend.name if backend is not None else ""
+    parts: list[str] = []
+    if state.preset_name == "auto":
+        parts.append(
+            "实验性 auto 预设：非只读工具由 LLM 评审（low 放行 / medium 审批 / high 拒绝，"
+            "评审器失败按 fail-closed 拒绝）；只读工具直接放行"
+        )
+        parts.append("read_file 与 shell 读取不受工作区限制；网络不在沙箱范围内")
+        return "；".join(parts) + "。"
+    if state.sandbox is SandboxMode.READ_ONLY:
+        parts.append("普通写不询问但全部被拒绝；命令可执行但写入被沙箱拒绝（不授予 /tmp 写权限）")
+    elif state.sandbox is SandboxMode.WORKSPACE_WRITE:
+        if backend_name == "bwrap":
+            tmp_note = "bwrap 的 /tmp 是私有 tmpfs，命令退出即消失"
+        elif backend_name == "landlock":
+            tmp_note = "Landlock 放行宿主 /tmp"
+        elif backend_name == "windows-acl":
+            tmp_note = "私有临时目录可写"
+        else:
+            tmp_note = "bwrap 的 /tmp 是私有 tmpfs（退出即消失），Landlock 放行宿主 /tmp"
+        parts.append(f"普通写不再询问；{tmp_note}")
+    else:
+        parts.append("跳过沙箱与审批，可访问工作区外路径")
+    if state.sandbox is not SandboxMode.DANGER_FULL_ACCESS:
+        parts.append("越权时用 sandbox_permissions 与 justification 申请一次性升权")
+        parts.append("沙箱只管写：read_file 限制在活跃工作区，shell 读取不受限")
+        parts.append("网络不在沙箱范围内")
+    return "；".join(parts) + "。"
 
 
 def format_time(value: str) -> str:
@@ -608,6 +656,32 @@ async def run_agent_turn_unlocked(
         digest_model = resolve_aux_model(settings, "web_digest", fallback=model)
         if digest_model != model:
             digest_llm = make_llm(turn_settings.model_copy(update={"model": digest_model}))
+    # 实验性 auto 评审器：仅在 [auto_review] enabled = true 时装配；预设非 auto 时不会生效
+    auto_review_runtime: AutoReviewRuntime | None = None
+    if settings.auto_review.enabled:
+        review_model = resolve_aux_model(settings, "auto_review", fallback=model)
+        review_llm: Any = llm
+        if review_model != model:
+            review_llm = make_llm(turn_settings.model_copy(update={"model": review_model}))
+
+        def _on_auto_review_usage(
+            usage: TokenUsage, model_name: str | None, latency_ms: int
+        ) -> None:
+            session.record_usage(
+                usage,
+                duration_ms=latency_ms,
+                model=model_name or review_model,
+                purpose="auto_review",
+            )
+            printer.usage(usage, session.usage)
+
+        auto_review_runtime = AutoReviewRuntime(
+            llm=review_llm,
+            model=review_model,
+            timeout_seconds=settings.auto_review.timeout_seconds,
+            on_usage=_on_auto_review_usage,
+            on_audit=lambda event: session.append_audit_event(event),
+        )
     printer.set_context(
         model=model_with_effort(model, effort), permission=session.permission.describe()
     )
@@ -645,6 +719,7 @@ async def run_agent_turn_unlocked(
         supports_vision=model_catalog.model_supports_vision(settings, model),
         registry=effective_registry,
         approval_service=approval,  # 写文件/执行命令时按会话策略询问
+        auto_review=auto_review_runtime,  # 实验性 auto 预设的 LLM 评审器（未启用时为 None）
         ask_service=ask,  # 模型调用 ask_user 时向用户提问
         max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
         compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
@@ -1546,7 +1621,16 @@ async def handle_slash_command(
             renderer.info(f"当前权限预设：{state.describe()}")
             renderer.info(f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}")
             renderer.info(f"沙箱后端：{sandbox_backend_text(provider)}")
-            renderer.info(f"可选预设：{'、'.join(PRESETS)}")
+            renderer.info(permission_limits_text(state, provider))
+            available = [
+                name
+                for name in PRESETS
+                if name != "auto" or settings.auto_review.enabled
+            ]
+            preset_line = f"可选预设：{'、'.join(available)}"
+            if not settings.auto_review.enabled and "auto" in PRESETS:
+                preset_line += "（auto 需先启用 [auto_review] enabled = true）"
+            renderer.info(preset_line)
             if session.approval_rules:
                 rules = "\n".join(
                     f"  {index}. {rule}" for index, rule in enumerate(session.approval_rules, 1)
@@ -1569,6 +1653,11 @@ async def handle_slash_command(
             removed = session.remove_approval_rules(chosen)
             renderer.info(f"已撤销 {len(removed)} 条审批规则。")
             return session, True
+        if argument == "auto" and not settings.auto_review.enabled:
+            renderer.info(
+                "auto 预设是实验性功能，需要先在配置文件启用 [auto_review] enabled = true。"
+            )
+            return session, True
         try:
             changed = session.set_permission(argument, propagate=False)
         except ValueError as exc:
@@ -1579,6 +1668,11 @@ async def handle_slash_command(
             extra = format_child_permission_notice(session, updated=updated, clamped=clamped)
             suffix = f"；{extra}" if extra else ""
             renderer.info(f"权限已切换为：{session.permission.describe()}{suffix}")
+            if argument == "auto":
+                renderer.warning(
+                    "实验性 auto 预设：每个非只读工具调用由 LLM 评审"
+                    "（low 放行 / medium 审批 / high 拒绝，评审器失败按 fail-closed 拒绝）。"
+                )
         else:
             renderer.info(f"权限未变化：{session.permission.describe()}")
         return session, True

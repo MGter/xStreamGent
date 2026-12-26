@@ -470,6 +470,7 @@ async def test_branch_verify_reuses_same_worktree_on_reject(tmp_path: Path) -> N
                 prompt="edit f1",
                 isolation="worktree",
                 worktree_id=wt.id,
+                acceptance="更新 f1.txt",
                 verify=True,
                 wait=False,
             )

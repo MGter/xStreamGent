@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio  # 并发测试
 import copy  # 深拷贝，保存请求时的消息快照
 import json  # 构造工具参数
-from collections.abc import AsyncIterator  # 假 LLM 的返回类型
+from collections.abc import AsyncIterator, Callable  # 假 LLM 的返回类型
 from pathlib import Path  # 临时工作目录类型
 from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
@@ -407,7 +407,9 @@ async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
     registry = build_default_registry(tmp_path, confine_to_root=False)
-    session = _session(tmp_path, PermissionState(SandboxMode.DANGER_FULL_ACCESS))
+    session = _session(
+        tmp_path, PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER)
+    )
 
     agent = Agent(
         llm=_llm(scripted),
@@ -998,3 +1000,250 @@ async def test_hooks_block_tool_and_stop_continues(tmp_path: Path) -> None:
         str(cast(dict[str, Any], m)["content"]) for m in session.messages if m["role"] == "user"
     ]
     assert "额外上下文" in users[0] and "还没跑测试" in users[1]
+
+
+def test_approval_denied_messages_ask_model_to_stop() -> None:
+    """拒绝/取消/不可用三种审批失败都要求模型停止并解释，不要绕路重试。"""
+    from xsgent.agent.loop import approval_denied_message
+
+    for outcome in (
+        ApprovalOutcome.REJECTED,
+        ApprovalOutcome.CANCELLED,
+        ApprovalOutcome.UNAVAILABLE,
+    ):
+        assert "请停止并解释，不要绕路重试" in approval_denied_message("write_file", outcome)
+
+
+class _ReviewLLM:
+    """自动评审用的假 LLM：按预设评级返回 JSON。"""
+
+    def __init__(self, verdict: str, reason: str = "评审理由") -> None:
+        self._verdict = verdict
+        self._reason = reason
+        self.calls: list[list[Any]] = []
+        self.model_name = "review-model"
+
+    async def stream_turn(
+        self,
+        messages: list[Any],
+        tools: list[Any] | None = None,
+        *,
+        response_format: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamEvent]:
+        del tools, response_format, kwargs
+        self.calls.append(messages)
+        text = json.dumps({"verdict": self._verdict, "reason": self._reason}, ensure_ascii=False)
+        yield TextDelta(text=text)
+        yield TurnComplete(
+            turn=AssistantTurn(content=text),
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        )
+
+
+def _stored_session(
+    tmp_path: Path, permission: PermissionState
+) -> tuple[Session, Callable[[], list[dict[str, Any]]]]:
+    """带临时会话存储的会话，返回读取审计事件的辅助函数。"""
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    session.permission = permission
+
+    def events() -> list[dict[str, Any]]:
+        assert session.path is not None
+        return [
+            json.loads(line)
+            for line in session.path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    return session, events
+
+
+def _auto_state() -> PermissionState:
+    return PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK)
+
+
+def _runtime(review_llm: _ReviewLLM, session: Session) -> Any:
+    from xsgent.agent.auto_review import AutoReviewRuntime
+
+    return AutoReviewRuntime(
+        llm=cast(LLM, review_llm),
+        model="review-model",
+        on_audit=session.append_audit_event,
+    )
+
+
+async def test_auto_preset_low_review_allows_write_and_audits(tmp_path: Path) -> None:
+    """auto 预设 + low：写文件直接执行，并写 auto_review/decided 审计与遥测。"""
+    call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session, events = _stored_session(tmp_path, _auto_state())
+    review_llm = _ReviewLLM("low")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path, confine_to_root=False),
+        approval_service=_forbidden_service(session),
+        auto_review=_runtime(review_llm, session),
+    )
+
+    assert await agent.run(session, "写文件") == "写好了。"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+    assert len(review_llm.calls) == 1
+    audit = [e for e in events() if e.get("type") == "auto_review/decided"]
+    assert audit and audit[0]["verdict"] == "low" and audit[0]["decision"] == "allow"
+    telemetry = [
+        e
+        for e in events()
+        if e.get("type") == "tool/executed" and e.get("tool") == "write_file"
+    ]
+    assert telemetry and telemetry[0]["auto_review"] == {"verdict": "low", "decision": "allow"}
+
+
+async def test_auto_preset_medium_requires_approval_and_ignores_memory(
+    tmp_path: Path,
+) -> None:
+    """auto 预设 + medium：走审批服务，审批记忆不能绕过，且不提供记住规则。"""
+    call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session, _events = _stored_session(tmp_path, _auto_state())
+    session.approval_rules.append("write_file")  # 预先记住也不能绕过评审
+    service, requests = _service(session, ApprovalOutcome.ALLOWED_ONCE)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path, confine_to_root=False),
+        approval_service=service,
+        auto_review=_runtime(_ReviewLLM("medium"), session),
+    )
+
+    assert await agent.run(session, "写文件") == "写好了。"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+    assert len(requests) == 1
+    assert requests[0].rule is None
+    assert requests[0].display_reason is not None
+
+
+async def test_auto_preset_medium_rejected_does_not_execute(tmp_path: Path) -> None:
+    """auto 预设 + medium 审批被拒绝：工具不执行并返回拒绝文本。"""
+    call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="被拒绝了。")])
+    session, _events = _stored_session(tmp_path, _auto_state())
+    service, _requests = _service(session, ApprovalOutcome.REJECTED)
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path, confine_to_root=False),
+        approval_service=service,
+        auto_review=_runtime(_ReviewLLM("medium"), session),
+    )
+
+    assert await agent.run(session, "写文件") == "被拒绝了。"
+    assert not (tmp_path / "a.txt").exists()
+    tool_msg = next(m for m in session.messages if m["role"] == "tool")
+    assert "审批被拒绝" in str(cast(dict[str, Any], tool_msg)["content"])
+
+
+async def test_auto_preset_high_denies_without_executing(tmp_path: Path) -> None:
+    """auto 预设 + high：直接拒绝、不执行、不询问审批，原因码为 AUTO_REVIEW_DENY。"""
+    call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="被拒绝了。")])
+    session, events = _stored_session(tmp_path, _auto_state())
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path, confine_to_root=False),
+        approval_service=_forbidden_service(session),
+        auto_review=_runtime(_ReviewLLM("high", "删除敏感文件"), session),
+    )
+
+    await agent.run(session, "写文件")
+    assert not (tmp_path / "a.txt").exists()
+    tool_msg = next(m for m in session.messages if m["role"] == "tool")
+    content = str(cast(dict[str, Any], tool_msg)["content"])
+    assert "自动评审拒绝执行" in content
+    telemetry = [
+        e
+        for e in events()
+        if e.get("type") == "tool/executed" and e.get("tool") == "write_file"
+    ]
+    assert telemetry and telemetry[0]["reason_code"] == "AUTO_REVIEW_DENY"
+    assert telemetry[0]["auto_review"] == {"verdict": "high", "decision": "deny"}
+
+
+async def test_auto_preset_without_reviewer_fails_closed(tmp_path: Path) -> None:
+    """auto 预设但评审器未启用：所有工具（含只读）fail-closed 拒绝。"""
+    write_call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    read_call = ToolCall(id="c2", name="read_file", arguments='{"path": "a.txt"}')
+    scripted = ScriptedLLM(
+        [
+            _turn(tool_calls=[write_call, read_call]),
+            _turn(text="都拒绝了。"),
+        ]
+    )
+    session, _events = _stored_session(tmp_path, _auto_state())
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path, confine_to_root=False),
+        approval_service=_forbidden_service(session),
+        auto_review=None,
+    )
+
+    await agent.run(session, "试试")
+    assert not (tmp_path / "a.txt").exists()
+    contents = [
+        str(cast(dict[str, Any], m)["content"]) for m in session.messages if m["role"] == "tool"
+    ]
+    assert contents and all("自动评审不可用" in text for text in contents)
+
+
+async def test_non_auto_preset_skips_reviewer(tmp_path: Path) -> None:
+    """非 auto 预设下不调用评审器，行为与原来一致。"""
+    call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
+    session, _events = _stored_session(tmp_path, PermissionState())
+    review_llm = _ReviewLLM("high")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path),
+        approval_service=_forbidden_service(session),
+        auto_review=_runtime(review_llm, session),
+    )
+
+    assert await agent.run(session, "写文件") == "写好了。"
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+    assert review_llm.calls == []
+
+
+async def test_permission_rule_deny_beats_auto_review(tmp_path: Path) -> None:
+    """规则表 deny 先于 tools/pre-execute 门控拦截，评审器不被调用。"""
+    from xsgent.config import PermissionRuleConfig
+
+    call = ToolCall(
+        id="c1", name="write_file", arguments=json.dumps({"path": "a.txt", "content": "x"})
+    )
+    scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="被规则拒绝。")])
+    session, _events = _stored_session(tmp_path, _auto_state())
+    review_llm = _ReviewLLM("low")
+    agent = Agent(
+        llm=_llm(scripted),
+        registry=build_default_registry(tmp_path, confine_to_root=False),
+        approval_service=_forbidden_service(session),
+        permission_rules=(PermissionRuleConfig(pattern="write_file", action="deny", modes=("*",)),),
+        auto_review=_runtime(review_llm, session),
+    )
+
+    await agent.run(session, "写文件")
+    assert not (tmp_path / "a.txt").exists()
+    assert review_llm.calls == []
+    tool_msg = next(m for m in session.messages if m["role"] == "tool")
+    assert "权限规则禁止执行" in str(cast(dict[str, Any], tool_msg)["content"])

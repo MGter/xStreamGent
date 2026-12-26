@@ -534,6 +534,11 @@ max_inflight_async = 3             # wait=false 单会话在飞上限（1–10�
 
 [aux_models]
 # web_digest = "deepseek-chat"     # 可选：隔离裁剪模型（未配跟随主模型）
+# auto_review = "deepseek-chat"    # 可选：auto 预设的 LLM 评审器模型（未配跟随主模型）
+
+[auto_review]
+# enabled = false                  # 实验性 auto 预设的 LLM 评审器；默认关闭
+# timeout_seconds = 15             # 评审超时（1–60 秒），失败按 fail-closed 拒绝
 ```
 
 环境变量遵循 `XSGENT_WEB_SEARCH_<UPPER>`（如 `PROVIDER`、`API_KEY`、`SOURCE`、`BASE_URL`、`FETCH_BASE_URL`、`MODEL`、`MAX_TOKENS`、`MAX_USES`、`MAX_RESULTS`、`MAX_QUERIES`、`REQUESTS_PER_SECOND`、`SEND_ORIGINAL_QUESTION`、`FETCH`、`FETCH_MAX_CHARS`、`DIGEST`、`DIGEST_THRESHOLD_CHARS`、`MAX_INFLIGHT_ASYNC`、`ENABLED`、`TIMEOUT_SECONDS`），另兼容 `DEEPSEEK_SEARCH_BASE_URL`（仅 `deepseek-official`）与 `XSGENT_WEB_DIGEST_MODEL`。所有 provider 均禁止自动跟随 3xx 重定向，错误消息不泄露原始响应体，外部内容固定附加不可信提示。实现见[决策 0025](docs/decisions/0025-web-search.md) 与 [决策 0034](docs/decisions/0034-deepseek-official-web.md)。
@@ -546,8 +551,9 @@ max_inflight_async = 3             # wait=false 单会话在飞上限（1–10�
 | 预设 | sandbox | approval | 阶段 2 下的实际行为 |
 |---|---|---|---|
 | `read-only` | `read-only` | `ask` | `write_file` 直接拒绝；命令可执行但写入被内核拒绝 |
-| `workspace-write`（默认） | `workspace-write` | `ask` | 工作区和 `/tmp` 内可写；命令在沙箱中执行；越权需升权审批 |
+| `workspace-write`（默认） | `workspace-write` | `ask` | 工作区内与 `/tmp` 可写（普通写不询问）；命令在沙箱中执行；越权需升权审批 |
 | `danger-full-access` | `danger-full-access` | `never` | 跳过沙箱与审批并放开路径限制 |
+| `auto`（实验性，默认关闭） | `danger-full-access` | `ask` | 每个非只读工具调用由 LLM 评审：low 放行 / medium 审批 / high 拒绝，失败按拒绝 |
 
 权限状态保存在会话日志中（`sandbox/mode`、`approval/policy`，另记
 `permission/preset` 审计），恢复会话时可重放；`custom` 表示两条轴的组合不匹配任何
@@ -563,18 +569,37 @@ max_inflight_async = 3             # wait=false 单会话在飞上限（1–10�
 Windows 为受限令牌 ACL 后端），启动信息和 `/permission` 会显示当前后端与
 enforcement（完整/部分强制执行）。`workspace-write` 下工作区内的 `write_file` 和
 `run_command` 写入不再逐次询问；`read-only` 下命令仍可执行（读取宿主文件不受沙箱
-限制），但所有文件写入被沙箱拒绝。没有可用后端时，受约束模式的命令 fail-closed，
-不会静默无隔离执行。
+限制），但所有文件写入被沙箱拒绝，且**不授予 `/tmp` 写权限**。没有可用后端时，
+受约束模式的命令 fail-closed，不会静默无隔离执行。
+
+Linux 上 `/tmp` 的语义随后端不同：`bwrap` 为 `/tmp` 挂载私有 tmpfs，命令退出即消失；
+`Landlock` 放行宿主 `/tmp`。沙箱只管文件写：`read_file` 限制在活跃工作区内，
+`run_command` 可读宿主文件，网络不在沙箱范围内。`/permission` 会按当前后端说明这些
+差异。
 
 模型可同时提供 `sandbox_permissions` 与 `justification` 申请更宽的模式，只有获得
 `allowed-once` 才对这个当前调用生效；参数必须成对、理由非空，申请当前或更窄模式是
 no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access` 仅用于信任环境。
 沙箱不隔离网络，也不隐藏进程可见性；额外可写根首期没有 CLI 入口。
 
+**实验性 Auto review（阶段 3，默认关闭）：** 配置 `[auto_review] enabled = true`
+（或环境变量 `XSGENT_AUTO_REVIEW_ENABLED=true`）后，`/permission auto` 与
+`--permission auto` 才可用；评审模型走 `[aux_models].auto_review`
+（`XSGENT_AUTO_REVIEW_MODEL`，未配置跟随主模型）。`auto` 预设固定
+`sandbox=danger-full-access` + `approval=ask`，但通过 `tools/pre-execute` waterfall
+门控把每个非只读工具调用交给 LLM 评审：`low` 放行、`medium` 走审批（不记忆、不能
+被审批规则 allow 或审批记忆绕过）、`high` 拒绝；评审器未启用、超时、输出不合法或
+审计写入失败都按 fail-closed 拒绝。只读工具（`read_file`/grep 等）不经过评审直接放行，
+因此 `auto` 下读取不受工作区限制；网络仍不在沙箱范围内。评审结果记入
+`auto_review/decided` 审计事件与 `tool/executed` 遥测，不进模型上下文。规则表 `deny`
+仍优先于评审。若会话已保存为 `auto` 但当前未启用评审器，启动会警告，所有工具都被
+fail-closed 拒绝。设计与决策见 [决策 0036](docs/decisions/0036-tool-pipeline-and-auto-review.md)。
+
 设计与实现记录见
-[docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)
-和 [docs/decisions/0010-sandbox-stage-2.md](docs/decisions/0010-sandbox-stage-2.md)
-（阶段 1、阶段 2 均已实现）。
+[docs/designs/0001-sandbox-and-approval.md](docs/designs/0001-sandbox-and-approval.md)、
+[docs/decisions/0010-sandbox-stage-2.md](docs/decisions/0010-sandbox-stage-2.md)
+和 [docs/decisions/0036-tool-pipeline-and-auto-review.md](docs/decisions/0036-tool-pipeline-and-auto-review.md)
+（阶段 1、阶段 2 均已实现；阶段 3 为实验性、默认关闭）。
 
 ## 终端输出与名称
 
@@ -957,6 +982,8 @@ uv run pyright                           # 类型检查
 
 - 默认预设 `workspace-write`：文件工具限定在 `--cwd`（及额外可写根）下；工作区内写入
   由沙箱放行，shell 命令经 bwrap/Landlock 执行，越界写入被内核拒绝并可通过一次性升权申请。
+  bwrap 的 `/tmp` 是命令退出即消失的私有 tmpfs，Landlock 放行宿主 `/tmp`；`read_file`
+  限制在工作区内，shell 可读宿主文件；网络不在沙箱范围内。
 - `read-only` 拒绝 `write_file`，命令仍可执行但写入被沙箱拒绝；`danger-full-access`
   跳过沙箱与审批并放开路径限制，仅用于信任环境。
 - 没有可用沙箱后端时，受约束模式的 `run_command` fail-closed；不会静默无隔离执行。

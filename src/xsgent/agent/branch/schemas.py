@@ -16,6 +16,7 @@ from xsgent.agent.branch.models import (
     MAX_SIGNAL_SUMMARY_CHARS,
     Confidence,
     ContextMode,
+    ReviewReasonClass,
     RouteMode,
     SignalKind,
     Urgency,
@@ -253,6 +254,12 @@ class BranchSpawnArgs(BaseModel):
     def _validate_mcp_servers(cls, value: list[str] | None) -> list[str] | None:
         return _clean_unique_str_list(value, "mcp_servers")
 
+    @model_validator(mode="after")
+    def _require_acceptance_when_verify(self) -> BranchSpawnArgs:
+        if self.verify and not self.acceptance.strip():
+            raise ValueError("verify=true 时必须提供非空 acceptance 验收标准")
+        return self
+
 
 class BranchListArgs(BaseModel):
     """`branch_list`：列出分支紧凑状态表。"""
@@ -425,6 +432,18 @@ class BranchReviewArgs(BaseModel):
         default="",
         description="具体验收结论或可执行修改意见（approve=false 时必填）。",
     )
+    reason_class: ReviewReasonClass | None = Field(
+        default=None,
+        description=(
+            "可选（approve=false 时建议必填）：退回原因分类——"
+            "intent_mismatch / missing_item / scope_creep / "
+            "integration_conflict / over_engineering / test_gap。"
+        ),
+    )
+    reran_checks: bool | None = Field(
+        default=None,
+        description="可选遥测：本轮验收是否重新运行了开发分支已报告的 pytest/ruff/pyright 等检查。",
+    )
 
     @model_validator(mode="after")
     def _require_feedback_on_reject(self) -> BranchReviewArgs:
@@ -595,15 +614,27 @@ You are branch `{branch_id}` working under Trunk.{hypothesis_line}
 - Before ending, summarize concrete findings, modified files/worktree (if any) and evidence.
 """.strip()
 
-VERIFIER_NOTE = """
-# Branch Verifier
+VERIFIER_NOTE = (
+    """
+# Branch Verifier (Intent & Entropy Gate)
 You are verifier branch `{branch_id}` reviewing `{target_branch_id}`.{acceptance_line}
-- Inspect the target's output, acceptance criteria and reported worktree facts (diff/changed/
-  out-of-scope/dirty overlaps) and run relevant checks when needed. Do not edit code yourself.
+- Your job is ONLY to verify what the dev branch cannot self-prove:
+  1) Upward (Intent): check every acceptance criterion (behavior, boundary, non-goals)
+     against actual diff/code—catch misunderstandings, silent shortcuts, or missing items.
+  2) Downward (Entropy & Scope): inspect reported worktree/integration facts and `worktree_diff`
+     for scope creep, parallel implementations, defensive bloat, or architectural violations.
+- Do NOT re-run full test/lint/type suites (pytest/ruff/pyright) already reported in the target
+  branch summary, do NOT write new test scripts, and do NOT edit source code. Run a targeted
+  read-only command ONLY to reproduce a specific suspected defect when diff inspection alone
+  cannot decide.
 - You MUST finish by calling
-  `branch_review(branch_id="{target_branch_id}", approve=..., feedback="...")`.
+  `branch_review(branch_id="{target_branch_id}", approve=..., feedback="...", """
+    """reason_class=..., reran_checks=...)`.
+  When `approve=false`, specify `reason_class` (`intent_mismatch` / `missing_item` /
+  `scope_creep` / `integration_conflict` / `over_engineering` / `test_gap`).
   Plain-text approval is strictly rejected by the harness.
 """.strip()
+)
 
 ROUTER_PROMPT = """
 You are SignalRouter, a stateless single-turn routing fork with NO tools.

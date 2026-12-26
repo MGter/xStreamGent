@@ -158,6 +158,28 @@ def test_provider_backend_description() -> None:
     assert full.detail == "ABI 8"
     assert partial is not None and partial.enforcement == "partial"
     assert bwrap == SandboxBackend("bwrap", "full")
+    assert full is not None and "完整强制执行" in full.label
+    assert partial is not None and "部分强制执行" in partial.label
+
+
+def test_probe_bwrap_rules(monkeypatch: Any) -> None:
+    """探测规则：非零退出或 stderr 出现 bwrap: 即不可用。"""
+    from xsgent.agent import sandbox_linux
+
+    class _Done:
+        def __init__(self, returncode: int, stderr: str) -> None:
+            self.returncode = returncode
+            self.stderr = stderr
+            self.stdout = ""
+
+    monkeypatch.setattr(sandbox_linux.subprocess, "run", lambda *a, **k: _Done(1, ""))
+    assert sandbox_linux.probe_bwrap() is False
+    monkeypatch.setattr(
+        sandbox_linux.subprocess, "run", lambda *a, **k: _Done(0, "bwrap: setting up uid map")
+    )
+    assert sandbox_linux.probe_bwrap() is False
+    monkeypatch.setattr(sandbox_linux.subprocess, "run", lambda *a, **k: _Done(0, ""))
+    assert sandbox_linux.probe_bwrap() is True
 
 
 def test_bwrap_confine_builds_mounts(tmp_path: Path) -> None:

@@ -1007,6 +1007,64 @@ def test_permission_command_shows_and_switches(monkeypatch: Any, tmp_path: Path)
     assert "权限已切换为：read-only" in result.output
     assert "沙箱模式：read-only；审批策略：ask" in result.output
     assert "当前权限模式：read-only" in result.output
+    assert "沙箱只管写" in result.output
+    assert "网络不在沙箱范围内" in result.output
+
+
+def test_permission_auto_requires_auto_review_enabled(monkeypatch: Any, tmp_path: Path) -> None:
+    """默认关闭 auto_review 时，--permission auto 与 /permission auto 都提示先启用。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    result = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(tmp_path), "--permission", "auto", "你好"]
+    )
+    assert result.exit_code != 0
+    assert "auto_review" in result.output
+
+    lines = iter(["/permission auto", "/permission", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+    chat = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+    assert chat.exit_code == 0, chat.output
+    assert "需要先在配置文件启用 [auto_review]" in chat.output
+    assert "当前权限预设：workspace-write" in chat.output
+
+
+def test_permission_auto_switches_when_enabled(monkeypatch: Any, tmp_path: Path) -> None:
+    """启用 [auto_review] 后可以切到自动评审预设，并给出实验性提示。"""
+    from xsgent.config import AutoReviewConfig
+
+    enabled = _settings().model_copy(
+        update={"auto_review": AutoReviewConfig(enabled=True)}
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: enabled)
+    lines = iter(["/permission auto", "/permission", "/exit"])
+    monkeypatch.setattr(cli, "_read_line", lambda _name: next(lines))
+    result = CliRunner().invoke(cli.main, ["chat", "--cwd", str(tmp_path)])
+
+    assert result.exit_code == 0, result.output
+    assert "权限已切换为：auto" in result.output
+    assert "实验性 auto 预设" in result.output
+    assert "当前权限预设：auto" in result.output
+
+
+def test_resumed_session_different_cwd_reports_workspace_change(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """恢复会话时 --cwd 与 meta.cwd 不同：提示权限边界按当前目录计算。"""
+    monkeypatch.setattr(cli, "load_settings", _settings)
+    first_dir = tmp_path / "a"
+    second_dir = tmp_path / "b"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    monkeypatch.setattr(cli, "LLM", lambda settings: FakeLLM([_final("第一次")]))
+    first = CliRunner().invoke(cli.main, ["run", "--cwd", str(first_dir), "第一次"])
+    assert first.exit_code == 0, first.output
+    session_id = _session_id(first.output)
+    monkeypatch.setattr(cli, "LLM", lambda settings: FakeLLM([_final("第二次")]))
+    second = CliRunner().invoke(
+        cli.main, ["run", "--cwd", str(second_dir), "--session", session_id, "第二次"]
+    )
+    assert second.exit_code == 0, second.output
+    assert "权限边界按当前 --cwd 计算" in second.output
 
 
 def test_chat_clear_inherits_permission(monkeypatch: Any, tmp_path: Path) -> None:

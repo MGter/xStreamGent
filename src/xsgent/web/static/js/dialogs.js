@@ -851,7 +851,7 @@ export async function settingsDialog() {
     ];
   };
 
-  data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "", web_digest: "" };
+  data.auxModels = data.auxModels ?? { title: "", suggest: "", compaction: "", judge: data.judgeModel ?? "", instructions_clean: "", web_digest: "", auto_review: "" };
   const auxModelField = (key, label) => {
     const input = h("input", { value: data.auxModels[key] ?? "", placeholder: "跟随主模型", oninput: () => { data.auxModels[key] = input.value; if (key === "judge") data.judgeModel = input.value; } });
     return h("label.field", {}, h("span", {}, label), modelInputRow(input, { allowEmpty: true }));
@@ -1112,6 +1112,7 @@ export async function settingsDialog() {
       auxModelField("judge", "目标评估模型"),
       auxModelField("instructions_clean", "指令清洗模型"),
       auxModelField("web_digest", "网页裁剪模型"),
+      auxModelField("auto_review", "自动评审模型（auto 预设，留空跟随主模型）"),
       webSearchSection()],
     子代理: subagentTab,
     模型来源: () => providerEditor(data, { defaultBase, addModels }),

@@ -346,6 +346,88 @@ async def test_read_file_paginates_by_token_budget_for_cjk_lines(tmp_path: Path)
     assert len(result) < tools.READ_OUTPUT_CHARS
 
 
+async def test_write_outside_workspace_returns_sandbox_marker(tmp_path: Path) -> None:
+    """越界写入返回统一 sandbox 标记与升权提示（各受约束模式一致）。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    registry = _registry(workspace)
+    with pytest.raises(
+        ToolError, match=r"\[sandbox: file-write denied under workspace-write mode\].*路径越界"
+    ):
+        await registry.execute("write_file", json.dumps({"path": "../evil.txt", "content": "x"}))
+    policy = SandboxExecutionPolicy(mode=SandboxMode.READ_ONLY, workspace_root=workspace)
+    with pytest.raises(
+        ToolError, match=r"\[sandbox: file-write denied under read-only mode\].*路径越界"
+    ):
+        await registry.execute(
+            "write_file", json.dumps({"path": "../evil.txt", "content": "x"}), policy=policy
+        )
+    assert not (tmp_path / "evil.txt").exists()
+
+
+async def test_read_file_ignores_additional_roots_in_read_only(tmp_path: Path) -> None:
+    """只读模式下额外目录仍可读，但写入被拒绝。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "a.txt").write_text("x", encoding="utf-8")
+    registry = _registry(workspace)
+    read_only = SandboxExecutionPolicy(
+        mode=SandboxMode.READ_ONLY,
+        workspace_root=workspace,
+        additional_writable_roots=(extra,),
+    )
+    assert "x" in await registry.execute(
+        "read_file", json.dumps({"path": str(extra / "a.txt")}), policy=read_only
+    )
+    with pytest.raises(ToolError, match="file-write denied under read-only mode"):
+        await registry.execute(
+            "write_file",
+            json.dumps({"path": str(extra / "b.txt"), "content": "y"}),
+            policy=read_only,
+        )
+    workspace_write = SandboxExecutionPolicy(
+        mode=SandboxMode.WORKSPACE_WRITE,
+        workspace_root=workspace,
+        additional_writable_roots=(extra,),
+    )
+    assert "x" in await registry.execute(
+        "read_file", json.dumps({"path": str(extra / "a.txt")}), policy=workspace_write
+    )
+
+
+async def test_registry_rejects_symlink_additional_root(tmp_path: Path) -> None:
+    """通过注册表传入的符号链接额外根不能被 resolve() 洗成真目录。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    registry = build_default_registry(workspace, additional_roots=(link,))
+
+    with pytest.raises(ToolError, match="符号链接"):
+        await registry.execute(
+            "write_file", json.dumps({"path": str(link / "a.txt"), "content": "x"})
+        )
+    assert not (real / "a.txt").exists()
+
+
+def test_tool_descriptions_mention_sandbox_semantics(tmp_path: Path) -> None:
+    """工具描述要同步普通写、读边界与网络范围。"""
+    registry = _registry(tmp_path)
+    descriptions = {s["function"]["name"]: s["function"]["description"] for s in registry.schemas()}
+    assert "普通写不再询问" in descriptions["run_command"]
+    assert "网络不在沙箱范围内" in descriptions["run_command"]
+    assert "shell 读取不受沙箱限制" in descriptions["run_command"]
+    assert "read_file 仍限制在工作区内" in descriptions["run_command"]
+    assert "不再询问" in descriptions["write_file"]
+    if os.name != "nt":
+        assert "bwrap" in descriptions["run_command"]
+        assert "Landlock" in descriptions["run_command"]
+
+
 async def test_write_file_read_only_returns_sandbox_marker(tmp_path: Path) -> None:
     """read-only 下文件工具写入被拒，并带上统一标记和升权提示。"""
     registry = _registry(tmp_path)

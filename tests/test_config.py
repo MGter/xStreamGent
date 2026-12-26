@@ -296,3 +296,68 @@ def test_instructions_clean_threshold_defaults_on_and_zero_disables(tmp_path: Pa
     assert _pick_clean_threshold({"XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD": "8000"}, {}) == 8000
     with pytest.raises(ConfigError):
         _pick_clean_threshold({}, {"instructions_clean_threshold": -1})
+
+
+def test_auto_review_config_defaults_and_parsing(tmp_path: Path) -> None:
+    """[auto_review] 默认关闭；可开启并配置超时，评审模型走 [aux_models].auto_review。"""
+    from xsgent.config import resolve_aux_model
+
+    base = load_settings(env={"XSGENT_API_KEY": "k"}, path=tmp_path / "missing.toml")
+    assert base.auto_review.enabled is False
+    assert base.auto_review.timeout_seconds == 15.0
+    assert resolve_aux_model(base, "auto_review") == base.model
+
+    path = _write(
+        tmp_path,
+        'api_key = "k"\n'
+        "[auto_review]\n"
+        "enabled = true\n"
+        "timeout_seconds = 5\n"
+        "[aux_models]\n"
+        'auto_review = "review-model"\n',
+    )
+    settings = load_settings(env={}, path=path)
+    assert settings.auto_review.enabled is True
+    assert settings.auto_review.timeout_seconds == 5.0
+    assert settings.aux_models.auto_review == "review-model"
+    assert resolve_aux_model(settings, "auto_review") == "review-model"
+
+
+def test_auto_review_config_env_overrides_and_validation(tmp_path: Path) -> None:
+    """环境变量覆盖文件配置；未知键与非法值直接报错。"""
+    path = _write(tmp_path, 'api_key = "k"\n[auto_review]\nenabled = true\n')
+    settings = load_settings(
+        env={
+            "XSGENT_AUTO_REVIEW_ENABLED": "false",
+            "XSGENT_AUTO_REVIEW_TIMEOUT_SECONDS": "7.5",
+            "XSGENT_AUTO_REVIEW_MODEL": "env-review",
+        },
+        path=path,
+    )
+    assert settings.auto_review.enabled is False
+    assert settings.auto_review.timeout_seconds == 7.5
+    assert settings.aux_models.auto_review == "env-review"
+
+    with pytest.raises(ConfigError, match="未知配置项"):
+        load_settings(env={}, path=_write(tmp_path, 'api_key = "k"\n[auto_review]\nfoo = 1\n'))
+    with pytest.raises(ConfigError, match="timeout_seconds"):
+        load_settings(
+            env={}, path=_write(tmp_path, 'api_key = "k"\n[auto_review]\ntimeout_seconds = 0\n')
+        )
+    with pytest.raises(ConfigError, match="enabled"):
+        load_settings(env={"XSGENT_AUTO_REVIEW_ENABLED": "maybe"}, path=path)
+
+
+def test_tui_settings_roundtrip_aux_auto_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tui-settings.json 的 aux_models 能保存并恢复 auto_review 评审模型。"""
+    from xsgent.app.preferences import load_tui_settings, save_settings
+
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
+    base = load_settings(env={"XSGENT_API_KEY": "k"}, path=tmp_path / "missing.toml")
+    updated = base.model_copy(
+        update={"aux_models": base.aux_models.model_copy(update={"auto_review": "fast-model"})}
+    )
+    save_settings(base, updated)
+    assert load_tui_settings(base).aux_models.auto_review == "fast-model"

@@ -9,6 +9,7 @@ from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionDecision,
     PermissionState,
+    Preset,
     SandboxMode,
     confines_to_workspace,
     decide_permission,
@@ -18,8 +19,9 @@ from xsgent.agent.permissions import (
 
 
 def test_preset_values_and_mapping() -> None:
-    """预设名就是命令行里使用的字符串，每个预设打包两条轴。"""
-    assert list(PRESETS) == ["read-only", "workspace-write", "danger-full-access"]
+    """预设名就是命令行里使用的字符串，每个预设打包两条轴（含实验性 auto）。"""
+    assert list(PRESETS) == ["read-only", "workspace-write", "danger-full-access", "auto"]
+    assert PRESETS["auto"] == Preset("auto", SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK)
     assert PermissionState.from_preset("read-only") == PermissionState(
         SandboxMode.READ_ONLY, ApprovalPolicy.ASK
     )
@@ -29,17 +31,26 @@ def test_preset_values_and_mapping() -> None:
     assert PermissionState.from_preset("danger-full-access") == PermissionState(
         SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER
     )
+    assert PermissionState.from_preset("auto") == PermissionState(
+        SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK
+    )
 
 
 def test_preset_name_is_derived_from_axes() -> None:
-    """当前预设名由两条轴推导；不匹配任何预设时是 custom。"""
+    """当前预设名由两条轴推导；danger+ask 是 auto，不匹配任何预设时是 custom。"""
     assert PermissionState().preset_name == "workspace-write"
     assert PermissionState(SandboxMode.READ_ONLY).preset_name == "read-only"
     assert (
         PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER).preset_name == "custom"
     )
+    assert PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.NEVER).preset_name == "custom"
+    assert PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK).preset_name == "auto"
+    assert PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK).describe() == (
+        "auto"
+    )
     assert (
-        PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.ASK).preset_name == "custom"
+        PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER).preset_name
+        == "danger-full-access"
     )
 
 

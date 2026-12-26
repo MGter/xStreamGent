@@ -487,10 +487,16 @@ BUILTIN_EXPERTS: tuple[ExpertSpec, ...] = (
     ExpertSpec(
         name="verifier",
         title="验收员",
-        description="对已完成的任务跑构建/测试/检查脚本并核对完成标准，给出通过或退回理由",
-        persona="独立核对验收标准，不修改被验收的实现和测试。",
+        description=(
+            "作为意图与熵增守门人独立核对验收标准、diff 契约与结构克制度，"
+            "不修改代码、不盲目重跑全量检查"
+        ),
+        persona=(
+            "独立核对验收标准与改动边界：向上检查意图对齐与非目标，向下检查越界、平行实现与熵增；"
+            "不修改被验收代码，不重复跑开发分支已报告的同类全量检查，仅对存疑点做定向只读复现。"
+        ),
         skills=("verify-task",),
-        tools="all",
+        tools="inspect",
         builtin=True,
     ),
 )

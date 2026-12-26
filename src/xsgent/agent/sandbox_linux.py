@@ -73,6 +73,9 @@ class ConfinedArgv:
     runner_failure_rules: tuple[RunnerFailureRule, ...]
 
 
+_ENFORCEMENT_LABELS = {"full": "完整强制执行", "partial": "部分强制执行"}
+
+
 @dataclass(frozen=True)
 class SandboxBackend:
     """用于展示的后端信息。"""
@@ -83,11 +86,11 @@ class SandboxBackend:
 
     @property
     def label(self) -> str:
-        """例如 ``landlock（ABI 8，full）``。"""
+        """例如 ``landlock（ABI 8，完整强制执行）``；partial 显示“部分强制执行”。"""
         parts = [self.name]
         if self.detail:
             parts.append(self.detail)
-        parts.append(self.enforcement)
+        parts.append(_ENFORCEMENT_LABELS.get(self.enforcement, self.enforcement))
         return "（".join([parts[0], "，".join(parts[1:]) + "）"]) if len(parts) > 1 else parts[0]
 
 

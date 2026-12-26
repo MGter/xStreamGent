@@ -20,6 +20,9 @@ SYSTEM_PROMPT = (
     "never invent file contents, APIs, or command output you have not seen.\n"
     "- Prefer small, targeted changes that follow the existing style and conventions of the "
     "codebase. Do not refactor or reformat unrelated code.\n"
+    "- Before changing shared abstractions, config schemas, or public interfaces, "
+    "enumerate downstream callers and affected tests first so local fixes do not silently "
+    "break sibling entry points or co-hosted consumers.\n"
     "- For tasks with three or more steps, keep a plan with todo_write and update it as you go; "
     "always batch todo_write in the same reply as your actual read, search, edit or verify "
     "tool calls instead of spending a standalone turn just updating the checklist.\n"
@@ -91,21 +94,42 @@ def _permission_note(
         f"Current permission: preset={state.preset_name}, "
         f"sandbox={state.sandbox.value}, approval={state.approval.value}."
     )
-    if state.sandbox is SandboxMode.READ_ONLY:
+    if state.preset_name == "auto":
         detail = (
-            "The sandbox mode is read-only: write_file is denied and run_command may "
-            "run but all file writes are blocked by the OS sandbox. To write, request "
-            "one-time escalation by passing sandbox_permissions (workspace-write or "
-            "danger-full-access) together with justification."
+            "The experimental auto preset keeps sandbox=danger-full-access but routes every "
+            "non-read-only tool call through an LLM reviewer: low risk runs without asking, "
+            "medium asks the user, high is denied, and reviewer failures fail closed. "
+            "Read-only tools (read_file, grep, glob, ...) are allowed without review; "
+            "read_file and shell commands are not confined to the workspace, and network "
+            "access is not sandboxed."
+        )
+    elif state.sandbox is SandboxMode.READ_ONLY:
+        blocked = "all file writes are blocked by the OS sandbox"
+        if not _is_windows():
+            blocked += " (including /tmp, which is not writable in read-only mode)"
+        detail = (
+            f"The sandbox mode is read-only: write_file is denied and run_command may "
+            f"run but {blocked}. To write, request one-time escalation by passing "
+            "sandbox_permissions (workspace-write or danger-full-access) together with "
+            "justification."
         )
     elif state.sandbox is SandboxMode.WORKSPACE_WRITE:
-        temp_dir = "its private temp directory" if _is_windows() else "/tmp"
-        detail = (
-            f"The sandbox mode is workspace-write: writes inside the workspace and {temp_dir} "
-            "run without approval. Writes outside are blocked by the sandbox; to go beyond "
-            "the workspace, request one-time escalation with sandbox_permissions "
-            "(danger-full-access) and justification."
-        )
+        if _is_windows():
+            detail = (
+                "The sandbox mode is workspace-write: writes inside the workspace and its "
+                "private temp directory run without approval. Writes outside are blocked by "
+                "the sandbox; to go beyond the workspace, request one-time escalation with "
+                "sandbox_permissions (danger-full-access) and justification."
+            )
+        else:
+            detail = (
+                "The sandbox mode is workspace-write: writes inside the workspace and /tmp "
+                "run without approval. The bwrap backend gives /tmp a private tmpfs that "
+                "disappears when the command exits; the Landlock backend allows the host /tmp. "
+                "Writes outside are blocked by the sandbox; to go beyond the workspace, "
+                "request one-time escalation with sandbox_permissions (danger-full-access) "
+                "and justification."
+            )
         if state.approval.value == "never":
             detail += (
                 " Approval policy is never, so escalation requests are rejected "
@@ -115,6 +139,11 @@ def _permission_note(
         detail = (
             "The sandbox mode is danger-full-access: file tools may access paths outside the "
             "workspace root and approvals are skipped. Use this power carefully."
+        )
+    if state.sandbox is not SandboxMode.DANGER_FULL_ACCESS:
+        detail += (
+            " The sandbox limits file writes only: read_file is confined to the active "
+            "workspace, while run_command can read host files; network access is not sandboxed."
         )
     backend_note = ""
     if state.sandbox is not SandboxMode.DANGER_FULL_ACCESS:

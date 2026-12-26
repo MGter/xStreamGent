@@ -36,8 +36,10 @@ from xsgent.agent.branch import (
     BRANCH_NAME_CONFLICT,
     BRANCH_NOT_FOUND,
     BRANCH_NOT_RESUMABLE,
+    MAX_REVIEW_SUMMARY_CHARS,
     ROUTE_PLAN_SCHEMA,
     SIGNAL_INVALID,
+    VERIFIER_NOTE,
     BranchControlError,
     BranchEngine,
     BranchHandle,
@@ -51,6 +53,7 @@ from xsgent.agent.branch import (
     branch_tool_schemas,
     find_branch_snapshot,
     format_action_summary,
+    format_verifier_note,
     load_branch_snapshots,
     load_graph_events,
     reconstruct_branch_tree,
@@ -792,6 +795,7 @@ async def test_verify_loop_rejects_prose_reuses_context_and_worktree(tmp_path: P
             prompt="把 value 改为 42",
             isolation="worktree",
             worktree_id=wt_rec.id,
+            acceptance="app.py 中 value 改为 42",
             verify=True,
             wait=True,
         )
@@ -840,7 +844,14 @@ async def test_verify_max_review_rounds_escalates_to_trunk(tmp_path: Path) -> No
     )
     engine_holder.append(engine)
     out = await engine.spawn(
-        BranchSpec(name="fix-loop", description="反复退回", prompt="fix", verify=True, wait=True)
+        BranchSpec(
+            name="fix-loop",
+            description="反复退回",
+            prompt="fix",
+            acceptance="修复后通过单测",
+            verify=True,
+            wait=True,
+        )
     )
     assert isinstance(out, str) and "blocked" in out
     assert engine.status("fix-loop")["state"] == "blocked"
@@ -1308,7 +1319,14 @@ async def test_stop_awaiting_review_cancels_verifier_and_prevents_resurrection(
     )
     engine_holder.append(engine)
     await engine.spawn(
-        BranchSpec(name="rev-target", description="d", prompt="p", verify=True, wait=False)
+        BranchSpec(
+            name="rev-target",
+            description="d",
+            prompt="p",
+            acceptance="完成目标改动",
+            verify=True,
+            wait=False,
+        )
     )
     await asyncio.wait_for(verifier_started.wait(), timeout=5.0)
     assert engine.status("rev-target")["state"] == "awaiting_review"
@@ -1417,3 +1435,389 @@ async def test_nested_fork_uses_parent_messages_and_idle_wake_counts_all_envelop
         if ev["type"] == "branch/injected" and ev["branch_id"] == "parent-b"
     ]
     assert len(injected) == 3
+
+
+# ---- 设计 0026 Phase 1：验收意图与熵增门禁 --------------------------------------------
+
+
+async def test_verify_true_requires_acceptance(tmp_path: Path) -> None:
+    """verify=True 必须提供非空 acceptance：schema、spec_from_args 与 spawn_handle 三处均拦截。"""
+    with pytest.raises(ValidationError):
+        BranchSpawnArgs(description="d", prompt="p", verify=True)
+    with pytest.raises(ValidationError):
+        BranchSpawnArgs(description="d", prompt="p", verify=True, acceptance="   ")
+
+    spawned: list[str] = []
+
+    async def runner(
+        handle: BranchHandle, prompt: str, initial_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        del prompt, initial_messages
+        spawned.append(handle.snapshot.branch_id)
+        return BranchTurnResult(status="completed", answer="ok")
+
+    engine = BranchEngine(
+        parent_session_id="root-verify", snapshot_dir=tmp_path / "branches", runner=runner
+    )
+    try:
+        bad = BranchSpawnArgs.model_construct(
+            name="v-bad", description="d", prompt="p", verify=True, acceptance=""
+        )
+        with pytest.raises(BranchControlError) as spec_exc:
+            engine.spec_from_args(bad)
+        assert spec_exc.value.code == SIGNAL_INVALID
+
+        with pytest.raises(BranchControlError) as spawn_exc:
+            await engine.spawn(
+                BranchSpec(
+                    name="v-empty",
+                    description="d",
+                    prompt="p",
+                    verify=True,
+                    acceptance="",
+                )
+            )
+        assert spawn_exc.value.code == SIGNAL_INVALID
+        assert engine.list() == []
+        assert spawned == []
+        assert engine.graph.events_since(0) == []
+
+        # verify=false 不受 acceptance 约束
+        assert not BranchSpawnArgs(description="d", prompt="p").verify
+    finally:
+        await engine.aclose()
+
+
+async def test_verifier_prompt_forbids_rerunning_reported_checks(tmp_path: Path) -> None:
+    """VERIFIER_NOTE 与自动生成的 verifier 提示词均禁止重跑已报检查，并要求结构化 reason_class。"""
+    note = format_verifier_note("verify-impl-r1", "impl", acceptance="读取路径正确")
+    for text in (VERIFIER_NOTE, note):
+        assert "Do NOT re-run full test/lint/type suites" in text
+        assert "pytest/ruff/pyright" in text
+        assert "do NOT write new test scripts" in text
+        assert "reason_class" in text and "reran_checks" in text
+
+    prompts: dict[str, str] = {}
+    holder: list[BranchEngine] = []
+
+    async def runner(
+        handle: BranchHandle, prompt: str, initial_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        del initial_messages
+        prompts[handle.snapshot.branch_id] = prompt
+        if handle.reviewer_of is not None:
+            holder[0].submit_review(
+                handle.reviewer_of,
+                approve=True,
+                feedback="已核对 diff，验收通过",
+                reviewer=handle.snapshot.branch_id,
+            )
+        return BranchTurnResult(
+            status="completed",
+            answer="开发摘要：已运行 pytest 全部通过，ruff/pyright 无告警",
+        )
+
+    engine = BranchEngine(
+        parent_session_id="root-prompt",
+        snapshot_dir=tmp_path / "branches",
+        max_active_branches=1,
+        runner=runner,
+    )
+    holder.append(engine)
+    try:
+        await engine.spawn(
+            BranchSpec(
+                name="impl",
+                description="实现功能",
+                prompt="do it",
+                acceptance="读取路径正确",
+                verify=True,
+                wait=True,
+            )
+        )
+    finally:
+        await engine.aclose()
+
+    v_id = next(bid for bid in prompts if bid.startswith("verify-") and bid != "impl")
+    v_prompt = prompts[v_id]
+    assert "不要重复执行" in v_prompt
+    assert "全量测试/检查" in v_prompt and "pytest/ruff/pyright" in v_prompt
+    assert "不要编写新测试脚本" in v_prompt
+    assert "reason_class" in v_prompt and "reran_checks" in v_prompt
+    assert "branch_review" in v_prompt
+    assert "开发摘要：已运行 pytest 全部通过" in v_prompt
+
+
+async def test_submit_review_records_reason_class_and_telemetry(tmp_path: Path) -> None:
+    """submit_review 记录 reason_class/reran_checks，approve/reject 均写快照摘要与验收历史。"""
+    events: list[tuple[str, dict[str, Any]]] = []
+    holder: list[BranchEngine] = []
+    verifier_ids: list[str] = []
+    verifier_runs = 0
+    worker_runs = 0
+    after_reject: dict[str, Any] = {}
+
+    async def runner(
+        handle: BranchHandle, prompt: str, initial_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        nonlocal verifier_runs, worker_runs
+        del prompt, initial_messages
+        engine = holder[0]
+        if handle.reviewer_of is None:
+            worker_runs += 1
+            if worker_runs == 2:
+                snap = engine.resolve("t").snapshot
+                after_reject.update(
+                    approved=snap.last_review_approved,
+                    reason_class=snap.last_review_reason_class,
+                    summary=snap.last_review_summary,
+                    history=[dict(item) for item in snap.review_history],
+                )
+            return BranchTurnResult(status="completed", answer=f"实现轮次 {worker_runs}")
+        verifier_runs += 1
+        vid = handle.snapshot.branch_id
+        verifier_ids.append(vid)
+        if verifier_runs == 1:
+            engine.submit_review(
+                handle.reviewer_of,
+                approve=False,
+                feedback="缺少边界用例覆盖",
+                reviewer=vid,
+                reason_class="missing_item",
+                reran_checks=False,
+            )
+            return BranchTurnResult(status="completed", answer="退回")
+        engine.submit_review(
+            handle.reviewer_of,
+            approve=True,
+            feedback="已补齐边界并通过验收",
+            reviewer=vid,
+            reason_class=None,
+            reran_checks=False,
+        )
+        return BranchTurnResult(status="completed", answer="通过")
+
+    engine = BranchEngine(
+        parent_session_id="root-review",
+        snapshot_dir=tmp_path / "branches",
+        runner=runner,
+        max_active_branches=1,
+        max_review_rounds=2,
+        on_event=lambda t, p: events.append((t, dict(p))),
+    )
+    holder.append(engine)
+    try:
+        await engine.spawn(
+            BranchSpec(
+                name="t",
+                description="实现 T",
+                prompt="do t",
+                acceptance="边界行为正确且测试覆盖",
+                verify=True,
+                wait=True,
+            )
+        )
+        handle = engine.resolve("t")
+        snap = handle.snapshot
+        assert snap.state == "completed"
+        assert snap.review_rounds == 1
+
+        assert after_reject["approved"] is False
+        assert after_reject["reason_class"] == "missing_item"
+        assert after_reject["summary"].startswith("[missing_item] 缺少边界用例覆盖")
+        assert len(after_reject["history"]) == 1
+        assert after_reject["history"][0]["round_num"] == 1
+        assert after_reject["history"][0]["reviewer"] == verifier_ids[0]
+        assert after_reject["history"][0]["approve"] is False
+        assert after_reject["history"][0]["invalid"] is False
+        assert after_reject["history"][0]["reran_checks"] is False
+
+        assert snap.last_review_approved is True
+        assert snap.last_review_reason_class is None
+        assert snap.last_review_summary == "[PASS] 已补齐边界并通过验收"
+        assert len(snap.review_history) == 2
+        second = snap.review_history[1]
+        assert second["round_num"] == 2
+        assert second["reviewer"] == verifier_ids[1]
+        assert second["approve"] is True
+        assert second["reason_class"] is None
+        assert second["reran_checks"] is False
+        assert second["invalid"] is False
+
+        v1 = engine.resolve(verifier_ids[0])
+        assert v1.last_review_reason_class == "missing_item"
+        assert v1.last_review_reran_checks is False
+        v2 = engine.resolve(verifier_ids[1])
+        assert v2.last_review_reason_class is None
+        assert v2.last_review_reran_checks is False
+
+        row = engine.status("t")
+        assert row["last_review_approved"] is True
+        assert row["last_review_reason_class"] is None
+        assert row["last_review_summary"] == "[PASS] 已补齐边界并通过验收"
+        assert len(row["last_review_summary"]) <= MAX_REVIEW_SUMMARY_CHARS
+
+        reviewed_graph = [
+            ev
+            for ev in load_graph_events(tmp_path / "branches" / "graph.jsonl")
+            if ev.get("type") == "branch/reviewed" and ev.get("branch_id") == "t"
+        ]
+        assert len(reviewed_graph) == 2
+        assert reviewed_graph[0]["approve"] is False
+        assert reviewed_graph[0]["reason_class"] == "missing_item"
+        assert reviewed_graph[0]["reran_checks"] is False
+        assert reviewed_graph[1]["approve"] is True
+        assert reviewed_graph[1]["reason_class"] is None
+        assert reviewed_graph[1]["reran_checks"] is False
+
+        reviewed_tel = [(t, p) for t, p in events if t == "branch/reviewed"]
+        assert len(reviewed_tel) == 2
+        assert reviewed_tel[0][1]["reason_class"] == "missing_item"
+        assert reviewed_tel[0][1]["reran_checks"] is False
+        assert reviewed_tel[1][1]["reason_class"] is None
+        assert reviewed_tel[1][1]["reran_checks"] is False
+
+        with pytest.raises(BranchControlError) as exc_info:
+            engine.submit_review(
+                "t",
+                approve=False,
+                feedback="x",
+                reason_class=cast(Any, "not_a_class"),
+            )
+        assert exc_info.value.code == SIGNAL_INVALID
+
+        result = engine.submit_review("t", approve=False, feedback="旧格式退回")
+        assert result["reason_class"] is None and result["reran_checks"] is None
+
+        legacy = BranchSnapshot.from_dict(
+            {"child_id": "legacy", "last_review_reason_class": "bogus"}
+        )
+        assert legacy.last_review_approved is None
+        assert legacy.last_review_reason_class is None
+        assert legacy.last_review_summary == ""
+        assert legacy.review_history == []
+
+        from xsgent.agent.branch.continuation import SavedBranch
+
+        restored = SavedBranch.model_validate(
+            {
+                "snapshot": {
+                    "branch_id": "legacy",
+                    "child_id": "legacy",
+                    "parent_session_id": "root-review",
+                },
+                "spec": {"description": "d", "prompt": "p"},
+                "inbox": [],
+                "pending_resume_prompt": None,
+                "reviewer_of": None,
+                "verifier_branch_id": None,
+                "review_submitted": False,
+                "last_review_approved": None,
+                "last_review_feedback": "",
+                "review_retry_count": 0,
+            }
+        )
+        assert restored.last_review_reason_class is None
+        assert restored.last_review_reran_checks is None
+        assert restored.snapshot.last_review_approved is None
+        assert restored.snapshot.last_review_summary == ""
+        assert restored.snapshot.review_history == []
+    finally:
+        await engine.aclose()
+
+
+async def test_branch_usage_and_completed_telemetry_include_role_and_is_verifier(
+    tmp_path: Path,
+) -> None:
+    """branch/usage 与 branch/completed（graph 与 telemetry）统一带 role 与 is_verifier。"""
+    events: list[tuple[str, dict[str, Any]]] = []
+    holder: list[BranchEngine] = []
+
+    async def runner(
+        handle: BranchHandle, prompt: str, initial_messages: list[dict[str, Any]]
+    ) -> BranchTurnResult:
+        del prompt, initial_messages
+        engine = holder[0]
+        usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        if handle.reviewer_of is None:
+            engine.record_usage(handle, usage)
+            return BranchTurnResult(status="completed", answer="完成")
+        engine.record_usage(handle, usage)
+        engine.submit_review(
+            handle.reviewer_of,
+            approve=True,
+            feedback="验收通过",
+            reviewer=handle.snapshot.branch_id,
+        )
+        return BranchTurnResult(status="completed", answer="验收通过")
+
+    engine = BranchEngine(
+        parent_session_id="root-role",
+        snapshot_dir=tmp_path / "branches",
+        runner=runner,
+        max_active_branches=1,
+        on_event=lambda t, p: events.append((t, dict(p))),
+    )
+    holder.append(engine)
+    try:
+        await engine.spawn(
+            BranchSpec(
+                name="plain",
+                description="普通分支",
+                prompt="p",
+                role="explorer",
+                wait=True,
+            )
+        )
+        await engine.spawn(
+            BranchSpec(
+                name="t",
+                description="待验收分支",
+                prompt="work",
+                acceptance="验收通过",
+                verify=True,
+                wait=True,
+            )
+        )
+    finally:
+        await engine.aclose()
+
+    def payloads(event_type: str, bid: str) -> list[dict[str, Any]]:
+        return [p for t, p in events if t == event_type and p.get("branch_id") == bid]
+
+    plain_usage = payloads("branch/usage", "plain")
+    assert plain_usage and plain_usage[-1]["role"] == "explorer"
+    assert plain_usage[-1]["is_verifier"] is False
+
+    verifier_id = next(
+        p["branch_id"] for t, p in events if t == "branch/usage" and p.get("is_verifier") is True
+    )
+    verifier_usage = payloads("branch/usage", verifier_id)
+    assert verifier_usage and verifier_usage[-1]["role"] == "verifier"
+    assert verifier_usage[-1]["is_verifier"] is True
+
+    plain_done = payloads("branch/completed", "plain")
+    assert plain_done and plain_done[-1]["role"] == "explorer"
+    assert plain_done[-1]["is_verifier"] is False
+    target_done = payloads("branch/completed", "t")
+    assert target_done and target_done[-1]["role"] is None
+    assert target_done[-1]["is_verifier"] is False
+
+    graph_events = load_graph_events(tmp_path / "branches" / "graph.jsonl")
+
+    def graph_completed(bid: str) -> list[dict[str, Any]]:
+        return [
+            ev
+            for ev in graph_events
+            if ev.get("type") == "branch/completed" and ev.get("branch_id") == bid
+        ]
+
+    v_done = graph_completed(verifier_id)
+    assert v_done and v_done[-1]["role"] == "verifier"
+    assert v_done[-1]["is_verifier"] is True
+    p_done = graph_completed("plain")
+    assert p_done and p_done[-1]["role"] == "explorer"
+    assert p_done[-1]["is_verifier"] is False
+    t_done = graph_completed("t")
+    assert t_done and t_done[-1]["role"] is None
+    assert t_done[-1]["is_verifier"] is False
