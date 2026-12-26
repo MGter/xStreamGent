@@ -62,6 +62,16 @@ def test_default_schemas_and_approval_flags(tmp_path: Path) -> None:
         "merge_queue_process",
         "merge_queue_status",
         "merge_queue_deliver",
+        "checkpoint_create",
+        "checkpoint_restore",
+        "checkpoint_list",
+        "task_lease_acquire",
+        "task_lease_renew",
+        "task_lease_validate",
+        "task_lease_status",
+        "failure_replay",
+        "external_op_check",
+        "checkpoint_fork",
     }
 
     # read_file 的参数 Schema 里有 path 字段

@@ -1371,6 +1371,7 @@ def build_default_registry(
     from xsgent.agent.ssh_tool import register_ssh_tool
     from xsgent.agent.symbols.tools import register_symbol_tools
     from xsgent.agent.toolchain.queue_tools import register_queue_tools
+    from xsgent.agent.toolchain.recovery_tools import register_recovery_tools
     from xsgent.agent.toolchain.tools import register_toolchain_tools
 
     register_ssh_tool(registry, command_timeout=command_timeout)
@@ -1383,6 +1384,7 @@ def build_default_registry(
     register_lsp_tools(registry)  # 只有 PATH 里有 clangd 时才注册
     register_toolchain_tools(registry)
     register_queue_tools(registry)
+    register_recovery_tools(registry)
     if web_search is not None:
         from xsgent.agent.web_search import register_web_tools
 

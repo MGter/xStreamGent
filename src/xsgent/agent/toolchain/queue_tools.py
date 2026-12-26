@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from xsgent.agent.toolchain.lease import LeaseError, TaskLeaseManager
 from xsgent.agent.toolchain.merge_queue import (
     MergeQueue,
     MergeQueueError,
@@ -42,8 +43,8 @@ def _dump(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-def _error(exc: TaskContractError | MergeQueueError) -> str:
-    """把阶段 2 错误转换为结构化工具输出。"""
+def _error(exc: TaskContractError | MergeQueueError | LeaseError) -> str:
+    """把阶段 2/3 错误转换为结构化工具输出。"""
     return _dump(exc.to_dict())
 
 
@@ -80,6 +81,19 @@ class MergeQueueSubmitArgs(BaseModel):
     worktree_id: str | None = Field(
         default=None,
         description="可选：候选来自哪个隔离 worktree，仅用于记录溯源。",
+    )
+    lease_id: str | None = Field(
+        default=None,
+        description="可选：提交候选时的任务租约 id；提供时会校验租约代次与过期。",
+    )
+    holder: str | None = Field(
+        default=None,
+        description="可选：租约持有者标识（提供租约凭据时必填）。",
+    )
+    epoch: int | None = Field(
+        default=None,
+        ge=1,
+        description="可选：租约代次；旧代次或已过期的新写入会被拒收。",
     )
 
 
@@ -260,10 +274,21 @@ async def _task_contract_plan_handler(args: TaskContractPlanArgs, context: ToolC
 async def _merge_queue_submit_handler(args: MergeQueueSubmitArgs, context: ToolContext) -> str:
     try:
         contract = parse_task_contract(args.contract)
+        lease_fields = (args.lease_id, args.holder, args.epoch)
+        if any(value is not None for value in lease_fields):
+            if args.lease_id is None or args.holder is None or args.epoch is None:
+                raise LeaseError(
+                    "LEASE_INVALID",
+                    "提供租约凭据时必须同时给出 lease_id / holder / epoch",
+                    next_action="补齐租约凭据后重新提交候选",
+                )
+            TaskLeaseManager(Path(context.root)).validate(
+                contract.task_id, args.lease_id, args.holder, args.epoch
+            )
         queue = MergeQueue(Path(context.root), target_ref=args.target_ref)
         candidate = queue.enqueue(contract, args.candidate_commit, worktree_id=args.worktree_id)
         summary = queue.summary()
-    except (TaskContractError, MergeQueueError) as exc:
+    except (TaskContractError, MergeQueueError, LeaseError) as exc:
         return _error(exc)
     return _dump(
         {
