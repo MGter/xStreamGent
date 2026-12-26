@@ -37,6 +37,13 @@ class Api extends EventTarget {
     };
   }
 
+  /**
+   * 调用服务端操作。
+   * @template {keyof import('./protocol.d.ts').OpRequestMap} K
+   * @param {K} op
+   * @param {import('./protocol.d.ts').OpRequestMap[K]} [args]
+   * @returns {Promise<K extends keyof import('./protocol.d.ts').OpResponseMap ? import('./protocol.d.ts').OpResponseMap[K] : unknown>}
+   */
   call(op, args = {}) {
     return new Promise((resolve, reject) => {
       if (this.#socket?.readyState !== WebSocket.OPEN) return reject(new Error("连接已断开，正在重连"));
@@ -56,5 +63,11 @@ export const state = {
   keys: {},
 };
 
-/** 针对当前会话的操作。 */
+/**
+ * 针对当前会话的操作。
+ * @template {keyof import('./protocol.d.ts').OpRequestMap} K
+ * @param {K} op
+ * @param {Omit<import('./protocol.d.ts').OpRequestMap[K], "session"> & { session?: string }} [args]
+ * @returns {Promise<K extends keyof import('./protocol.d.ts').OpResponseMap ? import('./protocol.d.ts').OpResponseMap[K] : unknown>}
+ */
 export const callHere = (op, args = {}) => api.call(op, { session: state.meta?.id ?? "", ...args });

@@ -296,7 +296,7 @@ async def test_web_hub_interrupt_preserves_queue_and_reports_context(
     store = SessionStore(tmp_path / "sessions")
     hub = Hub(settings=settings, root=tmp_path, store=store)
     client = Client()
-    snapshot_data = await hub.op_session__new(client, {"cwd": str(tmp_path)})
+    snapshot_data = await hub.handle(client, "session.new", {"cwd": str(tmp_path)})
     session_id = snapshot_data["meta"]["id"]
     ctx_meta = snapshot_data["meta"]["context"]
     assert ctx_meta["max"] > 0
@@ -307,12 +307,12 @@ async def test_web_hub_interrupt_preserves_queue_and_reports_context(
     view.interjections.append("urgent 0")
     dummy_task = asyncio.create_task(asyncio.sleep(10))
     view.task = dummy_task
-    await hub.op_interrupt(client, {"session": session_id})
+    await hub.handle(client, "interrupt", {"session": session_id})
     with pytest.raises(asyncio.CancelledError):
         await dummy_task
     assert view.queue_paused is True
     assert list(view.queue) == ["urgent 0", "follow up 1"]
 
-    await hub.op_queue__clear(client, {"session": session_id})
+    await hub.handle(client, "queue.clear", {"session": session_id})
     assert view.queue_paused is False
     assert list(view.queue) == []

@@ -394,8 +394,7 @@ async def test_agent_run_persists_context_snapshots_and_hub_diffs(
     hub = Hub(settings=Settings(api_key="test"), root=tmp_path, store=store)  # type: ignore[arg-type]
     try:
         client = Client()
-        diff = await hub.op_audit__context_diff(
-            client,
+        diff = await hub.handle(client, "audit.context_diff",
             {
                 "kind": "prompt",
                 "fromHash": snapshots[0]["prompt_hash"],
@@ -407,6 +406,6 @@ async def test_agent_run_persists_context_snapshots_and_hub_diffs(
         assert "read-only" in diff["unified_diff"]
 
         with pytest.raises(HubError):
-            await hub.op_audit__context_diff(client, {"kind": "invalid"})
+            await hub.handle(client, "audit.context_diff", {"kind": "invalid"})
     finally:
         await hub.aclose()

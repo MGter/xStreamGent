@@ -7,25 +7,22 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import json
 import os
 import time
-from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Coroutine, Sequence
 from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr, ValidationError
 
-from xsgent import __version__, model_catalog, persona
+from xsgent import model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
-from xsgent.agent.ask import AskOutcome, AskRequest, AskResponse, normalize_response
+from xsgent.agent.ask import AskRequest, AskResponse
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.recovery import recover_interrupted_session
@@ -36,39 +33,19 @@ from xsgent.agent.session import (
     SessionBusyError,
     SessionError,
     SessionStore,
-    fork_cut,
-    fork_session,
     is_temp_workspace,
 )
 from xsgent.agent.stats import build_metrics_snapshot
-from xsgent.agent.telemetry import harness_fingerprint
 from xsgent.app import commands, downloads
 from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
-from xsgent.app.audit import diff_context_snapshots
-from xsgent.app.commands import CompletionContext
 from xsgent.app.inbox import InboxState, InboxStore, max_staged_seq
 from xsgent.app.preferences import (
-    last_session,
-    load_collapsed_workspaces,
     load_hidden_workspaces,
-    load_known_workspaces,
-    load_pinned_sessions,
     load_tui_settings,
-    load_web_panels,
-    load_workspace_order,
     merge_known_workspaces,
-    merge_pinned_sessions,
-    merge_workspace_order,
-    save_collapsed_workspaces,
-    save_pinned_sessions,
-    save_settings,
-    save_web_panel,
-    save_workspace_order,
-    set_session_pinned,
     set_workspace_hidden,
 )
-from xsgent.app.settings import SettingsSaveRequest, save_all_settings
 from xsgent.app.turns import (
     EFFORT_LABELS,
     effective_effort,
@@ -88,7 +65,6 @@ from xsgent.app.turns import (
 from xsgent.app.turns import (
     run_agent_turn as _run_agent_turn,  # 保留此名以兼容 tests/test_web.py 的 monkeypatch
 )
-from xsgent.app.view import files as app_files
 from xsgent.app.view.display import (
     close_in_background,
     format_count,
@@ -96,13 +72,8 @@ from xsgent.app.view.display import (
     subagent_state,
 )
 from xsgent.app.view.formatting import prettify_arguments, write_file_change
-from xsgent.app.view.keymap import ACTIONS, DEFAULT_KEYS, load_keymap
-from xsgent.app.view.slash_menu import SLASH_COMMAND_DESCRIPTIONS, build_slash_menu_items
-from xsgent.app.view.usage_overview import build_usage_overview
 from xsgent.attachments import (
-    MAX_ATTACHMENTS_PER_MESSAGE,
     Attachment,
-    attachment_from_dict,
     extract_message_parts,
 )
 from xsgent.config import (
@@ -113,14 +84,10 @@ from xsgent.config import (
     default_provider,
     find_model_price,
     model_display,
-    normalize_display_name,
-    xsgent_home,
 )
-from xsgent.extensions import features as feat
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.llm import LLMError, ToolCall
 from xsgent.logs import get_logger, preview
-from xsgent.protocols._convert import parse_data_uri
 from xsgent.remote import active as remote_active
 from xsgent.remote.active import (
     origin_for,
@@ -128,21 +95,31 @@ from xsgent.remote.active import (
     workspace_problem,
     workspace_registry,
 )
-from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
+from xsgent.remote.client import RemoteWorkspace
 from xsgent.remote.protocol import RemoteError
 from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
-from xsgent.status import StatusActivity, StatusPhase, activity_for_tool
-from xsgent.terminal import parse_ssh_destination, ssh_config_hosts
-from xsgent.web.preview import (
-    BINARY_PREVIEW_KINDS,
-    PreviewError,
-    find_libreoffice,
-    list_archive,
-    preview_kind,
+from xsgent.status import StatusPhase
+from xsgent.terminal import parse_ssh_destination
+from xsgent.web.hub_types import Client as _HubClientBase
+from xsgent.web.hub_types import (
+    HubError,
+    PendingApproval,
+    PendingAsk,
+    QueuedInput,
+    StagedMessage,
+    View,
+    text_arg,
+)
+from xsgent.web.hub_types import infer_subagent_phase_kind as _infer_subagent_phase_kind
+from xsgent.web.hub_types import subagent_parent_and_depth as _subagent_parent_and_depth
+from xsgent.web.ops import build_router
+from xsgent.web.protocol import (
+    dump_response,
+    format_validation_error,
 )
 from xsgent.web.snapshot_cache import WebSnapshotCache
-from xsgent.web.transcript import Item, WebRenderer, relative_label, replay_items
+from xsgent.web.transcript import Item, WebRenderer, replay_items
 
 _log = get_logger(__name__)
 
@@ -155,49 +132,13 @@ _PREWARM_SESSION_COUNT = 10  # 启动后后台静默预热的最近会话数
 _MAX_REQUEST_ID_LEN = 128
 
 
-_LIVE_PHASE_LABELS: dict[str, str] = {
-    "thinking": "思考中",
-    "responding": "输出中",
-    "reading": "读取中",
-    "searching": "检索中",
-    "editing": "编辑中",
-    "executing": "执行中",
-    "verifying": "校验中",
-    "delegating": "委派中",
-    "compacting": "压缩中",
-    "waiting": "等待中",
-    "awaiting_approval": "待审批",
-    "awaiting_user": "等待回答",
-    "done": "已完成",
-    "error": "出错",
-    "idle": "空闲",
-}
-
-
-class HubError(Exception):
-    """可以直接展示给用户的错误；extra 附带界面需要的结构化信息。"""
-
-    def __init__(self, message: str, **extra: Any) -> None:
-        super().__init__(message)
-        self.extra = extra
-
-
-class Client:
-    """一个浏览器连接：待发送的事件队列与它正在看的会话。
-
-    一个页面可以分成多个面板，每个对话面板看一个会话，几个面板也可以看同一个会话（像 tmux
-    的多个窗格挂在同一会话上）：所以记的是会话集合，事件按会话 id 推送，由页面分发给面板。
-    """
-
-    def __init__(self) -> None:
-        self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        self.sessions: set[str] = set()
-        self._dropped = False
+class Client(_HubClientBase):
+    """hub.py 侧 Client：沿用模块级 _MAX_CLIENT_QUEUE，兼容测试 monkeypatch。"""
 
     def send(self, event: dict[str, Any]) -> None:
         if self._dropped:
             return
-        if self.queue.qsize() > _MAX_CLIENT_QUEUE:  # 丢掉积压，None 让发送方断开连接
+        if self.queue.qsize() > _MAX_CLIENT_QUEUE:
             self._dropped = True
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -206,399 +147,7 @@ class Client:
         self.queue.put_nowait(event)
 
 
-@dataclass(eq=False)
-class PendingApproval:
-    request: ApprovalRequest
-    payload: dict[str, Any]
-    future: asyncio.Future[ApprovalOutcome]
-
-
-@dataclass(eq=False)
-class PendingAsk:
-    """挂起的一次交互式提问：等浏览器通过 ask.respond 作答，结果交回 Agent。"""
-
-    request: AskRequest
-    payload: dict[str, Any]
-    future: asyncio.Future[AskResponse]
-
-
-@dataclass(frozen=True)
-class QueuedInput:
-    """排队中等待执行的一条用户输入（可附带图片/文件附件）。"""
-
-    text: str
-    attachments: tuple[Attachment, ...] = ()
-
-    def preview(self) -> str:
-        """生成排队消息的简短预览，区分图片与文件附件数量。"""
-        if not self.attachments:
-            return self.text
-        images = sum(1 for item in self.attachments if item.kind == "image")
-        files = len(self.attachments) - images
-        parts: list[str] = []
-        if images:
-            parts.append(f"{images} 张图片")
-        if files:
-            parts.append(f"{files} 个文件")
-        tag = f"[{' · '.join(parts)}]"
-        return f"{self.text} {tag}".strip()
-
-    def display_text(self) -> str:
-        return self.preview()
-
-
-@dataclass(frozen=True)
-class StagedMessage:
-    """暂存区里的一条待发送消息：不自动插话，本轮结束后保留等待用户补充或发送。"""
-
-    id: str
-    text: str
-    attachments: tuple[Attachment, ...] = ()
-    origin: str = "user"  # user | recovered（中断恢复条需用户确认，绝不自动发送）
-    note: str = ""
-    request_id: str = ""
-
-    def payload(self) -> dict[str, Any]:
-        data: dict[str, Any] = {
-            "id": self.id,
-            "text": self.text,
-            "origin": self.origin,
-        }
-        if self.note:
-            data["note"] = self.note
-        if self.attachments:
-            data["attachmentCount"] = len(self.attachments)
-            data["attachmentNames"] = [item.name for item in self.attachments]
-            data["attachmentKinds"] = [item.kind for item in self.attachments]
-        return data
-
-
-@dataclass(eq=False)
-class View:
-    """一个已打开的会话及其运行状态（对应 TUI 的 SessionView）。"""
-
-    session: Session
-    root: Path
-    renderer: WebRenderer
-    task: asyncio.Task[None] | None = None
-    queue: deque[str | QueuedInput] = field(default_factory=deque)
-    queued_item_ids: deque[str] = field(default_factory=deque)
-    active_inbox_item: str = ""
-    queue_paused: bool = False
-    cancelling: bool = False  # 正在取消当前 task：期间新插话只能降级入队，不能写 interjections
-    pending_after_cancel: bool = False  # 取消期间且无旧暂停队列时新到达的消息，取消完成后自动跑
-    staged: list[StagedMessage] = field(default_factory=list)
-    staged_seq: int = 0
-    interjections: deque[str] = field(default_factory=deque)
-    permission_note: str = ""  # 回合中途切换了权限，下一次模型请求前告诉模型
-    approvals: list[PendingApproval] = field(default_factory=list)
-    asks: list[PendingAsk] = field(default_factory=list)
-    state: str = "idle"  # idle / running / done / failed / cancelled
-    unread: bool = False
-    asked: bool = False
-    suggestions: list[str] = field(default_factory=list)
-    suggest_task: asyncio.Task[None] | None = None
-    subagents: list[dict[str, Any]] = field(default_factory=list)
-    subagent_cache: dict[
-        tuple[str, str],
-        tuple[int, int, list[dict[str, str]], tuple[str, Any, str] | None, str],
-    ] = field(default_factory=dict)
-    last_active: float = field(default_factory=time.monotonic)
-    last_run_at: float | None = None  # 最近回合运行的墙钟时间，供「最近任务」排序
-    synced_size: int = 0  # 上次由本进程写完后的会话文件大小：变了说明别的进程（TUI）写过
-    version: int = 1  # 条目变更版本号：供前端缓存校验 unchanged 快路径
-    stream_rev: int = 0  # 流式逐帧修订号（仅 item/delta 严格单调递增），供前端缺帧重同步
-    items_payload_cache: list[dict[str, Any]] | None = None
-    metrics_cache: tuple[tuple[Any, ...], dict[str, Any]] | None = None
-    ctx_estimate_cache: tuple[tuple[int, int], int] | None = None
-
-    def bump_version(self) -> None:
-        self.version += 1
-        self.items_payload_cache = None
-
-    @property
-    def running(self) -> bool:
-        return self.task is not None
-
-    @property
-    def busy(self) -> bool:
-        return self.running or bool(self.approvals or self.asks or self.queue or self.staged)
-
-    def file_size(self) -> int:
-        try:
-            return self.session.path.stat().st_size if self.session.path is not None else 0
-        except OSError:
-            return 0
-
-    def badge(self) -> dict[str, str] | None:
-        if self.approvals:
-            return {"kind": "approval", "text": "待审批"}
-        if self.asks:
-            return {"kind": "question", "text": "待回答"}
-        if self.running:
-            parts = ["运行中"]
-            if self.staged:
-                parts.append(f"暂存 {len(self.staged)}")
-            if self.queue:
-                parts.append(f"排队 {len(self.queue)}")
-            return {"kind": "running", "text": " · ".join(parts)}
-        if self.unread:
-            failed = self.state == "failed"
-            return {"kind": "failed" if failed else "done", "text": "出错" if failed else "已完成"}
-        if self.staged:
-            return {"kind": "staged", "text": f"暂存 {len(self.staged)}"}
-        return None
-
-    def _running_subagents_payload(self) -> list[dict[str, Any]]:
-        """零磁盘 IO 收集当前会话所有运行中子代理摘要，顺序与 ``_subagent_rows`` 一致。"""
-        now_mono = time.monotonic()
-        items: list[dict[str, Any]] = []
-        for child_id, row in reversed(list(self.session.subagents.items())):
-            if not isinstance(row, dict) or str(row.get("status", "")) != "running":
-                continue
-            child_session = self.session.subagent_sessions.get(child_id)
-            parent_id, depth = _subagent_parent_and_depth(self.session, child_id, row)
-            started_mono = row.get("started_mono")
-            elapsed = (
-                round(max(0.0, now_mono - float(started_mono)), 1)
-                if isinstance(started_mono, int | float) and not isinstance(started_mono, bool)
-                else None
-            )
-            detail = str(row.get("detail") or "")
-            label = str(
-                row.get("label")
-                or (child_session.label if child_session is not None else "")
-                or child_id[-8:]
-            )
-            items.append(
-                {
-                    "id": child_id,
-                    "parentId": parent_id,
-                    "depth": depth,
-                    "label": label,
-                    "description": str(row.get("description") or ""),
-                    "model": str(row.get("model") or ""),
-                    "role": str(row.get("role") or ""),
-                    "status": "running",
-                    "state": subagent_state(row)[0],
-                    "phaseKind": _infer_subagent_phase_kind(
-                        "running", row.get("phase"), detail, None
-                    ),
-                    "detail": detail,
-                    "elapsed": elapsed,
-                }
-            )
-        return items
-
-    def live_payload(self) -> dict[str, Any]:
-        """任务卡实时摘要（供右侧新建面板「正在运行 / 待查看 / 最近任务」展示，零磁盘开销）。"""
-        subagents = self._running_subagents_payload()
-        running_subagents = len(subagents)
-        if self.approvals:
-            head = self.approvals[0].payload
-            tool_name = str(head.get("tool") or head.get("title") or "").strip()
-            return {
-                "state": "approval",
-                "unread": False,
-                "phaseKind": "awaiting_approval",
-                "label": "待审批",
-                "detail": tool_name or "等待确认",
-                "elapsed": round(float(self.renderer.status_payload().get("turn") or 0.0), 1),
-                "staged": len(self.staged),
-                "queued": len(self.queue),
-                "runningSubagents": running_subagents,
-                "subagents": subagents,
-            }
-        if self.asks:
-            head = self.asks[0].payload
-            detail = str(head.get("header") or head.get("question") or "").strip()
-            return {
-                "state": "question",
-                "unread": False,
-                "phaseKind": "awaiting_user",
-                "label": "待回答",
-                "detail": detail[:60] or "等待选择",
-                "elapsed": round(float(self.renderer.status_payload().get("turn") or 0.0), 1),
-                "staged": len(self.staged),
-                "queued": len(self.queue),
-                "runningSubagents": running_subagents,
-                "subagents": subagents,
-            }
-        if self.running:
-            st = self.renderer.status_payload()
-            kind = str(st.get("kind") or "")
-            if not kind or kind == "idle":
-                kind = "thinking"
-            raw_label = str(st.get("label") or "")
-            label = (
-                "评估目标" if raw_label == "评估目标" else _LIVE_PHASE_LABELS.get(kind, "运行中")
-            )
-            detail = str(st.get("detail") or "")
-            if (
-                not detail
-                and self.renderer.last_call is not None
-                and kind
-                in (
-                    "reading",
-                    "searching",
-                    "editing",
-                    "executing",
-                    "verifying",
-                    "delegating",
-                    "waiting",
-                )
-            ):
-                detail = self.renderer.last_call.name
-            return {
-                "state": "running",
-                "unread": False,
-                "phaseKind": kind,
-                "label": label,
-                "detail": detail,
-                "elapsed": round(float(st.get("turn") or 0.0), 1),
-                "staged": len(self.staged),
-                "queued": len(self.queue),
-                "runningSubagents": running_subagents,
-                "subagents": subagents,
-            }
-        if self.unread:
-            failed = self.state == "failed"
-            return {
-                "state": "failed" if failed else "done",
-                "unread": True,
-                "phaseKind": "error" if failed else "done",
-                "label": "出错" if failed else "已完成",
-                "detail": "待查看结果",
-                "elapsed": None,
-                "staged": len(self.staged),
-                "queued": len(self.queue),
-                "runningSubagents": running_subagents,
-                "subagents": subagents,
-            }
-        if self.state in ("failed", "cancelled"):
-            return {
-                "state": self.state,
-                "unread": False,
-                "phaseKind": "error",
-                "label": "出错" if self.state == "failed" else "已取消",
-                "detail": "",
-                "elapsed": None,
-                "staged": len(self.staged),
-                "queued": len(self.queue),
-                "runningSubagents": running_subagents,
-                "subagents": subagents,
-            }
-        if self.staged:
-            return {
-                "state": "staged",
-                "unread": False,
-                "phaseKind": "idle",
-                "label": f"暂存 {len(self.staged)}",
-                "detail": "",
-                "elapsed": None,
-                "staged": len(self.staged),
-                "queued": len(self.queue),
-                "runningSubagents": running_subagents,
-                "subagents": subagents,
-            }
-        return {
-            "state": "idle",
-            "unread": False,
-            "phaseKind": "idle",
-            "label": "空闲",
-            "detail": "",
-            "elapsed": None,
-            "staged": 0,
-            "queued": len(self.queue),
-            "runningSubagents": running_subagents,
-            "subagents": subagents,
-        }
-
-
-def _infer_subagent_phase_kind(
-    status: str,
-    phase: Any,
-    detail: str,
-    latest_tool: tuple[str, Any, str] | None = None,
-) -> str:
-    """根据子代理状态、阶段、当前细节与最近工具推断统一的 phaseKind。"""
-    if status == "completed":
-        return "done"
-    if status in ("failed", "timeout"):
-        return "error"
-    if status == "cancelled":
-        return "done"
-    phase_enum: StatusPhase | None = phase if isinstance(phase, StatusPhase) else None
-    if phase_enum is None and isinstance(phase, str) and phase:
-        with contextlib.suppress(ValueError):
-            phase_enum = StatusPhase(phase)
-    if phase_enum is StatusPhase.THINKING or phase_enum is StatusPhase.COMPACTING:
-        return StatusActivity.THINKING.value
-    if phase_enum is StatusPhase.RESPONDING:
-        return StatusActivity.RESPONDING.value
-    if phase_enum is StatusPhase.AWAITING_APPROVAL:
-        return StatusActivity.AWAITING_APPROVAL.value
-    if phase_enum is StatusPhase.AWAITING_USER:
-        return StatusActivity.AWAITING_USER.value
-    if phase_enum is StatusPhase.EVALUATING:
-        return StatusActivity.VERIFYING.value
-    if phase_enum is StatusPhase.TOOL_RUNNING:
-        if latest_tool is not None and latest_tool[2] == "running":
-            return activity_for_tool(latest_tool[0], latest_tool[1])[0].value
-        if detail.strip():
-            token = detail.strip().split()[0]
-            return activity_for_tool(token)[0].value
-        return StatusActivity.EXECUTING.value
-    return StatusActivity.THINKING.value
-
-
-def _subagent_parent_and_depth(
-    session: Session,
-    child_id: str,
-    row: dict[str, Any],
-) -> tuple[str, int]:
-    """统一提取子代理的直接父会话 id 与委派树深度（最小为 1）。"""
-    child_session = session.subagent_sessions.get(child_id)
-    raw_parent = (
-        child_session.parent_id
-        if child_session is not None and child_session.parent_id
-        else row.get("parent_id")
-    )
-    parent_id = raw_parent if isinstance(raw_parent, str) and raw_parent else session.id
-    if child_session is not None and child_session.depth >= 1:
-        depth = child_session.depth
-    else:
-        raw_depth = row.get("depth")
-        depth = (
-            raw_depth
-            if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and raw_depth >= 1
-            else 1
-        )
-    return parent_id, depth
-
-
-def _list_drives() -> list[str]:
-    """本机可用磁盘根目录（Windows 盘符列表）；POSIX 没有“磁盘”概念，返回空列表。"""
-    if os.name != "nt":
-        return []
-    lister = getattr(os, "listdrives", None)
-    if lister is not None:
-        try:
-            return sorted(lister(), key=str.casefold)
-        except OSError:
-            pass
-    return [
-        f"{letter}:\\"
-        for letter in (chr(code) for code in range(ord("A"), ord("Z") + 1))
-        if os.path.exists(f"{letter}:\\")
-    ]
-
-
-def _text(args: dict[str, Any], name: str, default: str = "") -> str:
-    value = args.get(name, default)
-    if not isinstance(value, str):
-        raise HubError(f"参数 {name} 不合法")
-    return value
+_text = text_arg
 
 
 class Hub:
@@ -633,11 +182,8 @@ class Hub:
         self._last_task_status_sig: dict[str, tuple[Any, ...]] = {}
         self._snapshot_cache = WebSnapshotCache(store.directory)
         self._inbox = InboxStore(store.directory)
-        self._ops: dict[str, Callable[[Client, dict[str, Any]], Awaitable[Any]]] = {
-            name.removeprefix("op_").replace("__", "."): getattr(self, name)
-            for name in dir(self)
-            if name.startswith("op_")
-        }
+        self.router = build_router()
+        self._registry = self.router.ops
 
     # ---- 生命周期与事件 -------------------------------------------------------------
 
@@ -738,10 +284,25 @@ class Hub:
         return task
 
     async def handle(self, client: Client, op: str, args: dict[str, Any]) -> Any:
-        handler = self._ops.get(op)
-        if handler is None:
+        """统一入口：查 OpRouter -> Pydantic 校验请求 -> 调域处理器 -> 序列化响应。"""
+        registration = self._registry.get(op)
+        if registration is None:
             raise HubError(f"未知操作：{op}")
-        return await handler(client, args)
+        try:
+            parsed = registration.req_model.model_validate(args)
+        except ValidationError as exc:
+            raise HubError(format_validation_error(exc)) from exc
+        result = await registration.handler(self, client, parsed)
+        if isinstance(result, BaseModel):
+            return dump_response(result)
+        if registration.resp_model is not None:
+            try:
+                validated = registration.resp_model.model_validate(result)
+            except ValidationError as exc:
+                _log.error("操作 %s 响应不符合协议：%s", op, exc)
+                raise HubError(f"操作 {op} 响应格式不符合协议") from exc
+            return dump_response(validated)
+        return result
 
     def broadcast(self, event: dict[str, Any]) -> None:
         for client in self.clients:
@@ -903,8 +464,9 @@ class Hub:
                 recovered: list[Any] = []
                 if loaded.remote is None and loaded.depth == 0:
                     # 用同一把租约覆盖重放和队列降级，不能只在恢复前探测锁是否空闲。
-                    with contextlib.suppress(SessionBusyError), self.store.acquire_lease(
-                        loaded, activity="恢复收件箱"
+                    with (
+                        contextlib.suppress(SessionBusyError),
+                        self.store.acquire_lease(loaded, activity="恢复收件箱"),
                     ):
                         loaded.sync_external()
                         report = recover_interrupted_session(
@@ -1117,58 +679,6 @@ class Hub:
             )
         return prompt, schemas
 
-    async def op_metrics(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """返回当前会话的完整可视化统计快照（用量、tok/s、缓存、上下文构成与工具）。"""
-        del client
-        view = await self._ensure_view(args)
-        if args.get("includeContext"):
-            prompt, schemas = await asyncio.to_thread(self._compute_context_inputs, view)
-            return self._metrics_payload(view, system_prompt=prompt, tool_schemas=schemas)
-        return self._metrics_payload(view)
-
-    async def op_audit__context_diff(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """按 prompt_hash / tools_hash 对比两次上下文原文快照差异（供审计面板按需展开）。"""
-        del client
-        kind = _text(args, "kind", "prompt").strip().lower()
-        if kind not in ("prompt", "tools"):
-            raise HubError(f"不支持的快照对比类型：{kind}")
-        from_hash = (_text(args, "fromHash") or _text(args, "from_hash")).strip()
-        to_hash = (_text(args, "toHash") or _text(args, "to_hash")).strip()
-        return await asyncio.to_thread(
-            diff_context_snapshots,
-            cast("Any", kind),
-            from_hash,
-            to_hash,
-        )
-
-    async def op_usage__overview(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """返回本机跨会话用量总览（待机卡片：KPI、贡献热力图、世界经典书籍换算、模型与项目排行）。"""
-        del client
-        workspace = _text(args, "workspace", "")
-        current_workspace = _text(args, "currentWorkspace", "")
-        raw_include_archived = args.get("includeArchived", True)
-        if not isinstance(raw_include_archived, bool):
-            raise HubError("参数 includeArchived 必须是布尔值")
-        raw_days = args.get("days")
-        days: int | None
-        if raw_days is None or raw_days == "":
-            days = None
-        elif isinstance(raw_days, bool) or not isinstance(raw_days, int) or raw_days not in (7, 30):
-            raise HubError("参数 days 仅支持 7、30 或 null")
-        else:
-            days = raw_days
-        overview = await asyncio.to_thread(
-            build_usage_overview,
-            self.store,
-            settings=self.settings,
-            workspace=workspace or None,
-            include_archived=raw_include_archived,
-            days=days,
-            current_workspace=current_workspace or None,
-        )
-        overview["userName"] = self.settings.user_name
-        return overview
-
     def _meta(self, view: View) -> dict[str, Any]:
         session, permission = view.session, view.session.permission
         remote = workspace_for(view.root)
@@ -1311,75 +821,6 @@ class Hub:
             "subagents": self._subagent_rows(view),
         }
 
-    async def op_hello(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client, args
-        static_dir = Path(__file__).parent / "static"
-        latest_mtime = 0
-        with contextlib.suppress(OSError):
-            for path in (
-                static_dir / "index.html",
-                *static_dir.glob("*.css"),
-                *(static_dir / "js").glob("*.js"),
-            ):
-                latest_mtime = max(latest_mtime, path.stat().st_mtime_ns)
-        return {
-            "version": __version__,
-            "gitSha": harness_fingerprint().get("harness_git_sha") or "",
-            "assetVersion": str(latest_mtime),
-            "root": str(self.root),
-            "home": str(Path.home()),
-            "userName": self.settings.user_name,
-            "keys": load_keymap(),
-            "actions": [
-                {"id": a.id, "label": a.label, "description": a.description} for a in ACTIONS
-            ],
-            "commands": [
-                {"name": name, "usage": usage, "description": text}
-                for name, (usage, text) in SLASH_COMMAND_DESCRIPTIONS.items()
-            ],
-            "collapsed": sorted(load_collapsed_workspaces()),
-            "workspaceOrder": load_workspace_order(),
-            "knownWorkspaces": load_known_workspaces(),
-            "hiddenWorkspaces": sorted(load_hidden_workspaces()),
-            "pinnedSessions": load_pinned_sessions(),
-            "avatars": persona.avatar_urls(),
-            "sessionPanels": load_web_panels(),
-        }
-
-    async def op_avatar__set(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """保存用户或助手头像并广播给所有已连接浏览器。"""
-        del client
-        role = _text(args, "role").strip()
-        if role not in persona.AVATAR_ROLES:
-            raise HubError(f"非法的头像角色：{role}（仅支持 user / agent）")
-        data_url = _text(args, "dataUrl").strip()
-        parsed = parse_data_uri(data_url)
-        if parsed is None:
-            raise HubError("头像数据格式不合法，需要 base64 data URI")
-        declared_type, b64_payload = parsed
-        try:
-            raw = base64.b64decode(b64_payload, validate=False)
-        except Exception as exc:
-            raise HubError("头像 base64 解码失败") from exc
-        try:
-            await asyncio.to_thread(persona.save_avatar, role, raw, declared_type)
-        except ValueError as exc:
-            raise HubError(str(exc)) from exc
-        urls = await asyncio.to_thread(persona.avatar_urls)
-        self.broadcast({"type": "avatars", "avatars": urls})
-        return {"avatars": urls}
-
-    async def op_avatar__clear(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """清除用户或助手头像并广播给所有已连接浏览器。"""
-        del client
-        role = _text(args, "role").strip()
-        if role not in persona.AVATAR_ROLES:
-            raise HubError(f"非法的头像角色：{role}（仅支持 user / agent）")
-        await asyncio.to_thread(persona.delete_avatar, role)
-        urls = await asyncio.to_thread(persona.avatar_urls)
-        self.broadcast({"type": "avatars", "avatars": urls})
-        return {"avatars": urls}
-
     def _identity_payload(self) -> dict[str, Any]:
         return {
             "userName": self.settings.user_name,
@@ -1390,143 +831,6 @@ class Hub:
             "agentEnv": persona.identity_env_override("agent_name"),
             "maxChars": persona.MAX_PERSONA_CHARS,
         }
-
-    async def op_identity__load(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """读取全局身份名称与人设文件（USER.md / SOUL.md）及环境变量覆盖信息。"""
-        del client, args
-        return await asyncio.to_thread(self._identity_payload)
-
-    async def op_identity__save(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """校验并保存全局身份名称与人设文件，并同步更新已打开会话与广播。"""
-        del client
-        prev_user = self.settings.user_name
-        prev_agent = self.settings.agent_name
-        raw_user = args.get("userName")
-        raw_agent = args.get("agentName")
-        try:
-            new_user = (
-                prev_user if raw_user is None else normalize_display_name(str(raw_user), "用户名称")
-            )
-            new_agent = (
-                prev_agent
-                if raw_agent is None
-                else normalize_display_name(str(raw_agent), "助手名称")
-            )
-        except ValueError as exc:
-            raise HubError(str(exc)) from exc
-
-        names_changed = new_user != prev_user or new_agent != prev_agent
-        if names_changed:
-            await asyncio.to_thread(persona.save_identity, user_name=new_user, agent_name=new_agent)
-            self.base = self.base.model_copy(
-                update={"user_name": new_user, "agent_name": new_agent}
-            )
-            self.settings = self.settings.model_copy(
-                update={"user_name": new_user, "agent_name": new_agent}
-            )
-            target_sid = _text(args, "session").strip()
-            for sid, view in list(self.views.items()):
-                update_user = sid == target_sid or view.session.user_name == prev_user
-                update_agent = sid == target_sid or view.session.agent_name == prev_agent
-                if not update_user and not update_agent:
-                    continue
-                u_val = new_user if update_user else None
-                a_val = new_agent if update_agent else None
-                view.session.set_names(user_name=u_val, agent_name=a_val)
-                view.renderer.set_names(user_name=u_val, agent_name=a_val)
-                for item in view.renderer.items:
-                    if item.kind == "user" and u_val is not None:
-                        item.data["name"] = u_val
-                    elif item.kind == "assistant" and a_val is not None:
-                        item.data["name"] = a_val
-                view.bump_version()
-                self._synced(view.session)
-                self._changed(view)
-            self.broadcast({"type": "identity", "userName": new_user, "agentName": new_agent})
-
-        user_profile = args.get("userProfile")
-        if isinstance(user_profile, str):
-            await asyncio.to_thread(persona.write_text, persona.user_profile_path(), user_profile)
-        soul = args.get("soul")
-        if isinstance(soul, str):
-            await asyncio.to_thread(persona.write_text, persona.soul_path(), soul)
-
-        return await asyncio.to_thread(self._identity_payload)
-
-    async def op_panels__save(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """持久化指定会话的右侧面板布局。"""
-        del client
-        session_id = _text(args, "session").strip()
-        if not session_id:
-            raise HubError("参数 session 不能为空")
-        open_val = args.get("open")
-        if not isinstance(open_val, bool):
-            raise HubError("参数 open 必须是布尔值")
-        layout = args.get("layout")
-        if (
-            not isinstance(layout, dict)
-            or "root" not in layout
-            or not isinstance(layout.get("panes"), list)
-        ):
-            raise HubError("参数 layout 必须包含 root 与 panes 列表")
-        await asyncio.to_thread(save_web_panel, session_id, {"open": open_val, "layout": layout})
-        return {"ok": True}
-
-    async def op_sessions__list(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
-        del client, args
-        task = self._sessions_list_task
-        if task is None or task.done():
-            task = asyncio.create_task(
-                asyncio.to_thread(
-                    self.store.list_sessions,
-                    include_archived=True,
-                    include_temp=is_temp_workspace(self.root),
-                )
-            )
-            self._sessions_list_task = task
-        try:
-            rows = await task
-        finally:
-            if self._sessions_list_task is task and task.done():
-                self._sessions_list_task = None
-        result: list[dict[str, Any]] = []
-        discovered: list[dict[str, str | None]] = []
-        for row in rows:
-            view = self.views.get(row.id)
-            remote = RemoteTarget.parse(row.remote).destination if row.remote is not None else None
-            place = row.cwd if remote else shorten_path(Path(row.cwd), max_chars=40)
-            if remote is not None or not is_temp_workspace(Path(row.cwd)):
-                discovered.append(
-                    {"workspace": row.workspace_key, "place": place, "remote": remote}
-                )
-            last_run = row.last_run_at
-            if view is not None and view.last_run_at is not None:
-                last_run = max(last_run or 0.0, view.last_run_at)
-            result.append(
-                {
-                    "id": row.id,
-                    "title": (view.session.title if view is not None else row.title) or row.id[-8:],
-                    "updated": row.modified_at,
-                    "lastRun": last_run,
-                    "workspace": row.workspace_key,
-                    "place": place,
-                    "remote": remote,
-                    "archived": row.archived,
-                    "badge": view.badge() if view is not None else None,
-                    "live": view.live_payload() if view is not None else None,
-                }
-            )
-        if discovered:
-            known, changed = merge_known_workspaces(discovered)
-            if changed:
-                self.broadcast(
-                    {
-                        "type": "workspaces",
-                        "known": known,
-                        "hidden": sorted(load_hidden_workspaces()),
-                    }
-                )
-        return result
 
     def _try_disk_snapshot(self, session_id: str) -> dict[str, Any] | None:
         """冷打开时尝试直接从 SQLite 命中本机已编译快照（亚毫秒级），未命中返回 None。"""
@@ -1554,90 +858,6 @@ class Hub:
         staged_summary = self._inbox.list_staged_summaries(session_id)
         snapshot["meta"] = {**meta, "staged": staged_summary}
         return snapshot
-
-    async def op_session__open(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """打开会话并开始接收它的事件；不带 id 时恢复本目录上次的会话，没有就新建。"""
-        session_id = _text(args, "session")
-        created = False
-        if not session_id:
-            session = await asyncio.to_thread(last_session, self.store, self.root)
-            if session is None:
-                with contextlib.suppress(SessionError):
-                    row = await asyncio.to_thread(
-                        self.store.latest, self.root, remote=origin_for(self.root)
-                    )
-                    session_id = row.id
-            session_id = session.id if session is not None else session_id
-            if not session_id:
-                session_id = self._create(self.root).id
-                created = True
-
-        raw_known = args.get("knownVersion")
-        known_version = (
-            raw_known if isinstance(raw_known, int) and not isinstance(raw_known, bool) else None
-        )
-
-        # 冷打开快路径：View 尚未装配但 SQLite 快照新鲜，先亚毫秒返回快照并在后台装配 View
-        if not created and session_id not in self.views:
-            disk_snap = self._try_disk_snapshot(session_id)
-            if disk_snap is not None:
-                client.sessions.add(session_id)
-                discarded = False
-                leave = args.get("leave")
-                if isinstance(leave, str) and leave and leave != session_id:
-                    discarded = self._leave(client, leave)
-                self._prune()
-                if discarded:
-                    self._changed()
-                self._spawn(self._open(session_id, cache_snapshot=False), f"hydrate-{session_id}")
-                if known_version is not None and disk_snap.get("version") == known_version:
-                    return {
-                        "unchanged": True,
-                        "version": disk_snap.get("version", 1),
-                        "streamRev": disk_snap.get("streamRev", 0),
-                        "meta": disk_snap["meta"],
-                        "status": disk_snap["status"],
-                        "approvals": disk_snap.get("approvals", []),
-                        "asks": disk_snap.get("asks", []),
-                        "subagents": disk_snap.get("subagents", []),
-                    }
-                return disk_snap
-
-        view = await self._open(session_id)
-        return self._show(client, view, args, list_changed=created, known_version=known_version)
-
-    async def op_session__prefetch(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """悬停预取会话快照：在后台预热服务端 View 并返回快照，不订阅事件也不改当前视图。"""
-        del client
-        session_id = _text(args, "session").strip()
-        if not session_id:
-            raise HubError("参数 session 不能为空")
-        raw_known = args.get("knownVersion")
-        known_version = (
-            raw_known if isinstance(raw_known, int) and not isinstance(raw_known, bool) else None
-        )
-        if session_id not in self.views:
-            disk_snap = self._try_disk_snapshot(session_id)
-            if disk_snap is not None:
-                self._spawn(self._open(session_id, cache_snapshot=False), f"hydrate-{session_id}")
-                if known_version is not None and disk_snap.get("version") == known_version:
-                    return {
-                        "unchanged": True,
-                        "version": disk_snap.get("version", 1),
-                        "streamRev": disk_snap.get("streamRev", 0),
-                        "meta": disk_snap["meta"],
-                        "status": disk_snap["status"],
-                        "approvals": disk_snap.get("approvals", []),
-                        "asks": disk_snap.get("asks", []),
-                        "subagents": disk_snap.get("subagents", []),
-                    }
-                return disk_snap
-        view = await self._open(session_id)
-        view.last_active = time.monotonic()
-        self._prune()
-        if known_version is not None and known_version == view.version:
-            return self._unchanged_snapshot(view)
-        return self._snapshot(view)
 
     def _show(
         self,
@@ -1681,151 +901,11 @@ class Hub:
             return self._discard_if_blank(previous)
         return False
 
-    async def op_session__close(self, client: Client, args: dict[str, Any]) -> None:
-        """页面上最后一个看这个会话的面板关掉了：停止推送它的事件。"""
-        if self._leave(client, _text(args, "session")):
-            self._changed()
-
-    async def op_session__new(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """新建会话；不给 cwd 时沿用 args.session（发起的面板正在看的会话）的工作区。"""
-        cwd = _text(args, "cwd")
-        current = self.views.get(_text(args, "session"))
-        root = current.root if current is not None else self.root
-        if cwd:
-            root = Path(cwd).expanduser()
-            if not root.is_absolute() or not root.is_dir():
-                raise HubError(f"目录不存在：{cwd}")
-            root = root.resolve()
-            if workspace_for(root) is not None:
-                raise HubError(f"本机目录与当前远程工作区路径相同（{root}），请先断开远程")
-        elif workspace_for(root) is None and not root.is_dir():
-            raise HubError(f"工作区不存在：{root}")
-        session = self._create(root)
-        self._remember_workspace(session.cwd, remote=session.remote, unhide=True)
-        return self._show(client, await self._open(session.id), args, list_changed=True)
-
-    async def op_session__rename(self, client: Client, args: dict[str, Any]) -> None:
-        del client
-        session = self._loaded(_text(args, "session"))
-        session.set_title(_text(args, "title"))
-        self._synced(session)
-
-    async def op_session__archive(self, client: Client, args: dict[str, Any]) -> None:
-        del client
-        view = self.views.get(_text(args, "session"))
-        if view is not None and view.running:
-            raise HubError("会话正在运行，结束后再归档")
-        session = self._loaded(_text(args, "session"))
-        session.set_archived(bool(args.get("archived", True)))
-        if session.archived and view is not None:
-            self._cancel_suggestions(view)
-        if not session.archived:
-            self._remember_workspace(session.cwd, remote=session.remote, unhide=True)
-        self._synced(session)
-
-    async def op_session__pin(self, client: Client, args: dict[str, Any]) -> list[str]:
-        """置顶或取消置顶指定会话；新置顶项放到末尾并广播最新置顶顺序。"""
-        del client
-        session_id = _text(args, "session").strip()
-        if not session_id:
-            raise HubError("参数 session 不能为空")
-        pinned = bool(args.get("pinned", True))
-        if pinned:
-            session = self._loaded(session_id)
-            if session.archived:
-                raise HubError("已归档会话无法置顶，请先恢复")
-        updated, changed = set_session_pinned(session_id, pinned)
-        if changed:
-            self.broadcast({"type": "pinnedSessions", "pinned": updated})
-        return updated
-
-    async def op_sessions__reorder_pinned(self, client: Client, args: dict[str, Any]) -> list[str]:
-        """更新置顶会话顺序；未显示的置顶项留在原槽位。"""
-        del client
-        raw = args.get("order")
-        if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
-            raise HubError("无效的置顶会话顺序")
-        saved = merge_pinned_sessions(load_pinned_sessions(), raw)
-        save_pinned_sessions(saved)
-        self.broadcast({"type": "pinnedSessions", "pinned": saved})
-        return saved
-
     def _synced(self, session: Session) -> None:
         view = self.views.get(session.id)
         if view is not None:
             view.synced_size = view.file_size()
         self._changed(view)
-
-    async def op_session__fork(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """从某条消息分支：助手消息保留到它为止；用户消息保留到它之前，原文交回输入框。"""
-        view = await self._ensure_view(args)
-        item = view.renderer.find(_text(args, "item"))
-        index = self._message_index(view.session, item) if item is not None else None
-        if item is None or index is None:
-            raise HubError("这条回复还没写完或已不在历史里，稍后再分支")
-        is_user = item.kind == "user"
-        upto = index if is_user else fork_cut(view.session.messages, index)
-        fork = fork_session(view.session, upto, cwd=view.root)
-        self._remember_workspace(fork.cwd, remote=fork.remote, unhide=True)
-        snapshot = self._show(client, await self._open(fork.id), args, list_changed=True)
-        return {**snapshot, "draft": item.data["text"].strip() if is_user else ""}
-
-    async def op_session__feedback(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """对某条助手回答点赞（up）/ 点踩（down）/ 取消（空串），持久化进会话日志。"""
-        del client
-        view = await self._ensure_view(args)
-        item = view.renderer.find(_text(args, "item"))
-        if item is None or item.kind != "assistant":
-            raise HubError("只能对助手的回答进行评价")
-        index = self._message_index(view.session, item)
-        raw_index = view.session.raw_index_for(index) if index is not None else None
-        if raw_index is None:
-            raise HubError("这条回复还没写完或已不在历史里，稍后再评价")
-        rating = _text(args, "rating")
-        if rating not in ("up", "down", ""):
-            raise HubError("评价参数不合法")
-        model = view.session.model or self.settings.model
-        view.session.set_feedback(raw_index, rating, model=model)
-        if rating:
-            item.data["feedback"] = rating
-        else:
-            item.data.pop("feedback", None)
-        item.data["ratable"] = True
-        view.renderer.update_item(item)
-        self._synced(view.session)
-        return {"item": item.id, "rating": rating}
-
-    async def op_session__suggest(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """切换下一问建议开关：scope=session（本会话覆盖/跟随全局）或 scope=global（永久全局）。"""
-        del client
-        scope = _text(args, "scope") or "session"
-        if scope not in ("session", "global"):
-            raise HubError("下一问建议作用域只能是 session 或 global")
-        enabled = args.get("enabled")
-        if scope == "global":
-            if not isinstance(enabled, bool):
-                raise HubError("全局开关必须为布尔值")
-            new_settings = self.settings.model_copy(update={"suggest_next": enabled})
-            save_settings(self.base, new_settings)
-            self.settings = new_settings
-            for item in self.views.values():
-                if not self._suggest_enabled(item):
-                    self._cancel_suggestions(item)
-                self._publish(item, {"type": "meta", "meta": self._meta(item)})
-            view = self.views.get(_text(args, "session"))
-            if view is not None:
-                return {"suggest": self._meta(view)["suggest"]}
-            return {"suggest": {"enabled": enabled, "global": enabled, "override": None}}
-        if enabled is not None and not isinstance(enabled, bool):
-            raise HubError("会话开关必须为布尔值或 null")
-        view = await self._ensure_view(args)
-        if view.session.set_suggest_next(enabled):
-            self._synced(view.session)
-        if not self._suggest_enabled(view):
-            self._cancel_suggestions(view)
-        meta = self._meta(view)
-        self._publish(view, {"type": "meta", "meta": meta})
-        return {"suggest": meta["suggest"]}
 
     @staticmethod
     def _message_index(session: Session, item: Item) -> int | None:
@@ -1846,91 +926,6 @@ class Hub:
             elif isinstance(content, str) and content.strip() == wanted:
                 return index
         return None
-
-    async def op_workspaces__collapse(self, client: Client, args: dict[str, Any]) -> None:
-        del client
-        collapsed = load_collapsed_workspaces()
-        key = _text(args, "workspace")
-        (collapsed.add if args.get("collapsed") else collapsed.discard)(key)
-        save_collapsed_workspaces(collapsed)
-
-    async def op_workspaces__reorder(self, client: Client, args: dict[str, Any]) -> list[str]:
-        del client
-        raw = args.get("order")
-        if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
-            raise HubError("无效的工作区顺序")
-        saved = merge_workspace_order(load_workspace_order(), raw)
-        save_workspace_order(saved)
-        self.broadcast({"type": "workspaceOrder", "order": saved})
-        return saved
-
-    async def op_workspaces__hide(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """隐藏或恢复侧栏中的项目工作区（隐藏后在新建或继续聊该目录会话时自动复现）。"""
-        del client
-        workspace = _text(args, "workspace").strip()
-        if not workspace:
-            raise HubError("参数 workspace 不能为空")
-        hidden = bool(args.get("hidden", True))
-        updated, changed = set_workspace_hidden(workspace, hidden)
-        known = load_known_workspaces()
-        payload = {"known": known, "hidden": sorted(updated)}
-        if changed:
-            self.broadcast({"type": "workspaces", **payload})
-        return payload
-
-    async def op_folders(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """浏览本机目录（新建会话时选工作区）。"""
-        del client
-        folder = Path(_text(args, "path") or str(self.root)).expanduser()
-
-        def scan() -> dict[str, Any]:
-            resolved = folder.resolve(strict=True)
-            names = sorted(
-                (p.name for p in resolved.iterdir() if p.is_dir() and not p.name.startswith(".")),
-                key=str.casefold,
-            )
-            return {
-                "path": str(resolved),
-                "parent": str(resolved.parent),
-                "folders": names,
-                "sep": os.sep,
-                "drives": _list_drives(),
-            }
-
-        return await asyncio.to_thread(scan)
-
-    async def op_folders__create(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """在本机 parent 目录下新建一个名为 name 的子目录（新建会话前用），返回它的路径。"""
-        del client
-        name = _text(args, "name").strip()
-        if (
-            not name
-            or name in (".", "..")
-            or any(ch in name for ch in "/\\\0")
-            or len(name.encode("utf-8")) > 255
-        ):
-            raise HubError(f"目录名不合法：{name!r}（不能为空、不能含 / 或 \\，也不能是 . 或 ..）")
-        parent = Path(_text(args, "parent") or str(self.root)).expanduser()
-
-        def create() -> str:
-            base = parent.resolve(strict=True)
-            if not base.is_dir():
-                raise HubError(f"不是目录：{base}")
-            target = base / name
-            try:
-                target.mkdir()
-            except FileExistsError as exc:
-                raise HubError(f"已存在同名文件或目录：{target}") from exc
-            return str(target)
-
-        try:
-            path = await asyncio.to_thread(create)
-        except FileNotFoundError as exc:
-            raise HubError(f"目录不存在：{parent}") from exc
-        except PermissionError as exc:
-            raise HubError(f"没有权限在 {parent} 下创建目录") from exc
-        _log.info("新建目录 %s", path)
-        return {"path": path}
 
     # ---- 输入与回合 -----------------------------------------------------------------
 
@@ -1966,15 +961,18 @@ class Hub:
             view.queue.appendleft(text)
             view.queued_item_ids.appendleft(inbox_item.id)
 
-    def _pop_queue(self, view: View) -> tuple[str | QueuedInput, str]:
-        """弹出队首输入并标记对应持久化条目为 claimed；返回 (输入, 收件箱条目 id)。"""
+    def _pop_queue(self, view: View) -> tuple[str | QueuedInput, str, str]:
+        """弹出队首输入并标记对应持久化条目为 claimed；返回 (输入, 收件箱条目 id, request_id)。"""
         if not view.queue:
-            return "", ""
+            return "", "", ""
         item = view.queue.popleft()
         item_id = view.queued_item_ids.popleft() if view.queued_item_ids else ""
+        request_id = ""
         if item_id:
-            self._inbox.claim_item(view.session.id, item_id)
-        return item, item_id
+            claimed = self._inbox.claim_item(view.session.id, item_id)
+            if claimed is not None:
+                request_id = claimed.request_id
+        return item, item_id, request_id
 
     def _clear_queue(self, view: View) -> None:
         """清空队列并删除对应未消费的持久化排队条目。"""
@@ -1996,60 +994,6 @@ class Hub:
         if view.queue_paused:
             return "正在取消当前回合，消息已排入暂停队列"
         return "正在取消当前回合，消息已排入下一回合队列"
-
-    async def op_input(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """提交一条输入；需要界面配合的命令返回 ``{"ui": …}`` 由浏览器打开对应窗口。"""
-        del client
-        view = await self._ensure_view(args)
-        if view.session.archived:
-            raise HubError("会话已归档，请先恢复再运行")
-        raw_req_id = args.get("requestId") if "requestId" in args else args.get("request_id")
-        if raw_req_id is None:
-            request_id = ""
-        elif isinstance(raw_req_id, str):
-            request_id = raw_req_id.strip()
-        else:
-            raise HubError("参数 requestId 不合法")
-        if len(request_id) > _MAX_REQUEST_ID_LEN:
-            raise HubError(f"参数 requestId 长度不能超过 {_MAX_REQUEST_ID_LEN}")
-        text = _text(args, "text").strip()
-        raw_attachments = args.get("attachments")
-        attachments: list[Attachment] = []
-        if raw_attachments is not None:
-            if not isinstance(raw_attachments, list):
-                raise HubError("参数 attachments 不合法")
-            if len(raw_attachments) > MAX_ATTACHMENTS_PER_MESSAGE:
-                raise HubError(f"单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件")
-            uploads_dir = xsgent_home() / "uploads" / view.session.id
-            for raw in raw_attachments:
-                if not isinstance(raw, dict):
-                    raise HubError("附件格式不合法")
-                try:
-                    attachments.append(
-                        attachment_from_dict(raw, uploads_dir=uploads_dir, root=view.root)
-                    )
-                except ValueError as exc:
-                    raise HubError(str(exc)) from exc
-        attachment_tuple = tuple(attachments)
-        if not text and not attachment_tuple:
-            return {}
-        if request_id:
-            is_dup, cached = await self._inbox.begin_idempotent(view.session.id, request_id)
-            if is_dup:
-                base = dict(cached) if isinstance(cached, dict) else {}
-                return {**base, "deduplicated": True}
-        committed = False
-        try:
-            result = await self._dispatch_input(
-                view, args, text, attachment_tuple, request_id=request_id
-            )
-            if request_id:
-                self._inbox.commit_idempotent(view.session.id, request_id, result)
-                committed = True
-            return result
-        finally:
-            if request_id and not committed:
-                self._inbox.abort_idempotent(view.session.id, request_id)
 
     async def _dispatch_input(
         self,
@@ -2202,83 +1146,6 @@ class Hub:
                 return popped
         raise HubError("该暂存消息不存在或已处理")
 
-    async def op_staged__inject(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """将暂存消息立即插入当前运行回合；若正在取消则降级入队，空闲则直接启动。"""
-        del client
-        view = await self._ensure_view(args)
-        if view.session.archived:
-            raise HubError("会话已归档，请先恢复再运行")
-        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
-        item_id = _text(args, "id")
-        idle_start = not view.running
-        item = self._pop_staged(view, item_id, keep_claimed=idle_start)
-        if view.running:
-            if view.cancelling:
-                self._enqueue(
-                    view,
-                    QueuedInput(item.text, item.attachments) if item.attachments else item.text,
-                    request_id=item.request_id,
-                )
-                if not view.queue_paused:
-                    view.pending_after_cancel = True
-                view.renderer.aside(self._cancel_queue_note(view))
-                self._changed(view)
-                return {"mode": "queued"}
-            if item.attachments:
-                self._enqueue(
-                    view,
-                    QueuedInput(item.text, item.attachments),
-                    request_id=item.request_id,
-                )
-                view.renderer.aside(
-                    f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
-                )
-                self._changed(view)
-                return {"mode": "queued"}
-            return {"mode": self._inject_or_queue(view, item.text, request_id=item.request_id)}
-        self._start_input(
-            view,
-            item.text,
-            attachments=item.attachments,
-            request_id=item.request_id,
-            inbox_item_id=item.id,
-        )
-        return {"mode": "started"}
-
-    async def op_staged__take(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """取出一条暂存消息放回输入框，方便编辑或补充。"""
-        del client
-        view = await self._ensure_view(args)
-        item = self._pop_staged(view, _text(args, "id"))
-        self._changed(view)
-        result: dict[str, Any] = {"text": item.text}
-        if item.attachments:
-            result["attachments"] = [att.payload() for att in item.attachments]
-        return result
-
-    async def op_staged__take_all(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """按顺序取出全部暂存消息，供用户在输入框里统一补充或合并发送。"""
-        del client
-        view = await self._ensure_view(args)
-        texts = [item.text for item in view.staged if item.text]
-        attachments = [att.payload() for item in view.staged for att in item.attachments]
-        for item in view.staged:
-            self._inbox.remove(view.session.id, item.id)
-        view.staged.clear()
-        self._persist_staged(view)
-        self._changed(view)
-        result: dict[str, Any] = {"text": "\n\n".join(texts)}
-        if attachments:
-            result["attachments"] = attachments
-        return result
-
-    async def op_staged__remove(self, client: Client, args: dict[str, Any]) -> None:
-        """从暂存区删除一条消息。"""
-        del client
-        view = await self._ensure_view(args)
-        self._pop_staged(view, _text(args, "id"))
-        self._changed(view)
-
     def _start_input(
         self,
         view: View,
@@ -2388,16 +1255,17 @@ class Hub:
             title = view.session.title or view.session.id[-8:]
             self._toast(f"会话「{title}」{'出错' if view.state == 'failed' else '已完成'}")
         if next_queued:
-            nxt, item_id = self._pop_queue(view)
+            nxt, item_id, request_id = self._pop_queue(view)
             if isinstance(nxt, QueuedInput):
                 self._start_input(
                     view,
                     nxt.text,
                     attachments=nxt.attachments,
+                    request_id=request_id,
                     inbox_item_id=item_id,
                 )
             else:
-                self._start_input(view, str(nxt), inbox_item_id=item_id)
+                self._start_input(view, str(nxt), request_id=request_id, inbox_item_id=item_id)
         elif next_staged and auto_staged_index is not None:
             nxt_staged = view.staged.pop(auto_staged_index)
             self._inbox.claim_item(view.session.id, nxt_staged.id)
@@ -2531,8 +1399,10 @@ class Hub:
                     swarm_context=ctx_mode,
                 )
             return
-        if (prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)) is not None:
-            # 提示词命令（/plan、/init、/review、/security-review 及其别名）：展开成提问交给模型
+        if (
+            prompt_text := commands.prompt_for(canonical, argument.strip(), view.root)
+        ) is not None:
+            # 提示词命令（/plan、/init、/review、/security-review 等）与插件 prompt_template 命令
             await self._execute_turn(view, prompt_text, read_only_turn=(canonical == "/plan"))
             return
         if canonical not in commands.names() and (
@@ -2556,13 +1426,22 @@ class Hub:
         if session is not previous:  # /clear：正在看这个会话的浏览器一起切到新会话
             fresh = await self._open(session.id)
             old_queue_ids = list(view.queued_item_ids)
-            for item in view.queue:
+            old_request_ids = {
+                entry.id: entry.request_id
+                for entry in self._inbox.list_items(previous.id, states=[InboxState.QUEUED])
+            }
+            for pos, item in enumerate(view.queue):
+                old_id = old_queue_ids[pos] if pos < len(old_queue_ids) else ""
+                request_id = old_request_ids.get(old_id, "")
                 if isinstance(item, QueuedInput):
                     new_id = self._inbox.enqueue(
-                        session.id, text=item.text, attachments=item.attachments
+                        session.id,
+                        text=item.text,
+                        attachments=item.attachments,
+                        request_id=request_id,
                     )
                 else:
-                    new_id = self._inbox.enqueue(session.id, text=item)
+                    new_id = self._inbox.enqueue(session.id, text=item, request_id=request_id)
                 fresh.queue.append(item)
                 fresh.queued_item_ids.append(new_id.id)
             view.queue.clear()
@@ -2576,95 +1455,17 @@ class Hub:
                     event = {"type": "switch", "from": previous.id, "session": previous.id}
                     client.send({**event, "snapshot": self._snapshot(fresh)})
             if fresh.queue:
-                nxt, item_id = self._pop_queue(fresh)
+                nxt, item_id, request_id = self._pop_queue(fresh)
                 if isinstance(nxt, QueuedInput):
                     self._start_input(
                         fresh,
                         nxt.text,
                         attachments=nxt.attachments,
+                        request_id=request_id,
                         inbox_item_id=item_id,
                     )
                 else:
-                    self._start_input(fresh, str(nxt), inbox_item_id=item_id)
-
-    async def op_interrupt(self, client: Client, args: dict[str, Any]) -> None:
-        del client
-        view = await self._ensure_view(args)
-        if view.task is None or view.cancelling:
-            return
-        view.cancelling = True
-        view.pending_after_cancel = False
-        # 中断时保留排队/未送达的插话消息，置为暂停态，便于用户通过发送按钮恢复
-        if view.interjections:
-            self._prepend_queue(view, view.interjections)
-            view.interjections.clear()
-        kept = len(view.queue)
-        if kept:
-            view.queue_paused = True
-        view.task.cancel()
-        if kept:
-            self._toast(f"已中断，保留 {kept} 条排队消息（点击发送按钮可恢复）")
-
-    async def op_queue__resume(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """恢复发送因中断而暂停的排队消息；若队列为空但暂存区有消息则启动暂存消息。"""
-        del client
-        view = await self._ensure_view(args)
-        if view.session.archived:
-            raise HubError("会话已归档，请先恢复再运行")
-        self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
-        if view.queue:
-            view.queue_paused = False
-            view.pending_after_cancel = False
-            if not view.running:
-                nxt, item_id = self._pop_queue(view)
-                if isinstance(nxt, QueuedInput):
-                    self._start_input(
-                        view,
-                        nxt.text,
-                        attachments=nxt.attachments,
-                        inbox_item_id=item_id,
-                    )
-                else:
-                    self._start_input(view, str(nxt), inbox_item_id=item_id)
-            self._changed(view)
-            return {"resumed": True}
-        staged_index = self._first_auto_staged_index(view)
-        if staged_index is not None:
-            view.queue_paused = False
-            view.pending_after_cancel = False
-            if not view.running:
-                nxt_staged = view.staged.pop(staged_index)
-                self._inbox.claim_item(view.session.id, nxt_staged.id)
-                self._persist_staged(view)
-                self._start_input(
-                    view,
-                    nxt_staged.text,
-                    attachments=nxt_staged.attachments,
-                    request_id=nxt_staged.request_id,
-                    inbox_item_id=nxt_staged.id,
-                )
-            self._changed(view)
-            return {"resumed": True, "source": "staged"}
-        view.queue_paused = False
-        view.pending_after_cancel = False
-        self._changed(view)
-        return {"resumed": False}
-
-    async def op_queue__clear(self, client: Client, args: dict[str, Any]) -> None:
-        """清空暂停或等待中的排队消息。"""
-        del client
-        view = await self._ensure_view(args)
-        self._clear_queue(view)
-        view.queue_paused = False
-        view.pending_after_cancel = False
-        self._changed(view)
-
-    async def op_permission__cycle(self, client: Client, args: dict[str, Any]) -> None:
-        """与 Shift+Tab 相同：只在两档安全预设之间切换，不会切入 danger-full-access。"""
-        del client
-        view = await self._ensure_view(args)
-        writable = view.session.permission.preset_name == "workspace-write"
-        self._switch_permission(view, "read-only" if writable else "workspace-write")
+                    self._start_input(fresh, str(nxt), request_id=request_id, inbox_item_id=item_id)
 
     def _switch_permission(self, view: View, preset: str) -> None:
         """立即切换权限；回合运行中也生效：每次工具调用都现读会话权限。"""
@@ -2676,35 +1477,6 @@ class Hub:
                 "系统提示词里关于沙箱与审批模式的说明以此为准。"
             )
         self._synced(view.session)
-
-    async def op_complete(self, client: Client, args: dict[str, Any]) -> list[dict[str, str]]:
-        del client
-        view = await self._ensure_view(args)
-        context = CompletionContext(
-            settings=self.settings,
-            session=view.session,
-            store=self.store,
-            root=view.root,
-            extensions=self._extensions,
-        )
-        items = build_slash_menu_items(
-            _text(args, "line"), self.settings, view.session, context=context
-        )
-        return [{"value": value, "label": label, "text": text} for value, label, text in items]
-
-    async def op_item(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """展开工具行：取完整参数与结果。带 child 时查子代理会话里的条目。"""
-        del client
-        view = await self._ensure_view(args)
-        item_id = _text(args, "item")
-        if child := _text(args, "child"):
-            items = self._child_items(view, child)[1]
-            item = next((entry for entry in items if entry.id == item_id), None)
-        else:
-            item = view.renderer.find(item_id)
-        if item is None:
-            raise HubError("找不到这条记录")
-        return item.details()
 
     # ---- 审批 ----------------------------------------------------------------------
 
@@ -2755,22 +1527,6 @@ class Hub:
             self._publish(view, {"type": "approval.done", "id": request.request_id})
             self._changed()
 
-    async def op_approve(self, client: Client, args: dict[str, Any]) -> None:
-        """只有明确的允许才放行；其余取值一律按拒绝处理。"""
-        del client
-        view = await self._ensure_view(args)
-        wanted = _text(args, "approval")
-        pending = next((p for p in view.approvals if p.request.request_id == wanted), None)
-        if pending is None or pending.future.done():
-            raise HubError("这条审批已经处理过了")
-        outcome = {
-            "once": ApprovalOutcome.ALLOWED_ONCE,
-            "session": ApprovalOutcome.ALLOWED_SESSION
-            if pending.request.rule is not None
-            else ApprovalOutcome.REJECTED,
-        }.get(_text(args, "outcome"), ApprovalOutcome.REJECTED)
-        pending.future.set_result(outcome)
-
     # ---- 交互式提问 ----------------------------------------------------------------
 
     async def _respond_ask(self, view: View, request: AskRequest) -> AskResponse:
@@ -2810,28 +1566,6 @@ class Hub:
                 view.asks.remove(pending)
             self._publish(view, {"type": "ask.done", "id": request.request_id})
             self._changed()
-
-    async def op_ask__respond(self, client: Client, args: dict[str, Any]) -> None:
-        """回答一次挂起的提问：answer 选项 / custom 自定义文本 / skip 跳过。"""
-        del client
-        view = await self._ensure_view(args)
-        wanted = _text(args, "ask")
-        pending = next((p for p in view.asks if p.request.request_id == wanted), None)
-        if pending is None or pending.future.done():
-            raise HubError("这条提问已经处理过了")
-        choice = _text(args, "outcome")
-        if choice == "answer":
-            response = AskResponse(AskOutcome.ANSWERED, option_id=_text(args, "option"))
-        elif choice == "custom":
-            response = AskResponse(AskOutcome.CUSTOM, text=_text(args, "text"))
-        elif choice == "skip":
-            response = AskResponse(AskOutcome.SKIPPED)
-        else:
-            raise HubError("不支持的提问回答类型")
-        normalized = normalize_response(pending.request, response)
-        if normalized is None:
-            raise HubError("回答内容不符合这道题的要求")
-        pending.future.set_result(normalized)
 
     # ---- 子代理 --------------------------------------------------------------------
 
@@ -3177,74 +1911,6 @@ class Hub:
             items.append(Item("draft", "assistant", {"name": name, "text": str(stream[1])}))
         return child, items
 
-    async def op_subagent(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """子代理内部调用；``seen`` 与当前版本相同时只回版本号，供浏览器轮询。"""
-        del client
-        view = await self._ensure_view(args)
-        child_id = _text(args, "child")
-        child, items = self._child_items(view, child_id)
-        row = view.session.subagents[child_id]
-        draft = len(items[-1].data["text"]) if items and items[-1].id == "draft" else 0
-        version = f"{subagent_state(row)[0]}:{len(child.messages)}:{draft}"
-        if version == _text(args, "seen"):
-            return {"version": version}
-        usage = child.usage.total_tokens or (row.get("usage") or {}).get("total_tokens", 0)
-        return {
-            "version": version,
-            "running": row.get("status") == "running",
-            "title": str(row.get("label", "")),
-            "header": f"{subagent_state(row)[0]} · {row.get('description', '')} · "
-            f"{len(child.messages)} 条消息 · {usage} tokens",
-            "items": [item.payload() for item in items],
-        }
-
-    async def op_worktree(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """一等 worktree 控制面：list / status / diff / apply / rm / prune。"""
-        del client
-        from xsgent.agent.worktrees import WorktreeError, WorktreeStore
-
-        view = await self._ensure_view(args)
-        action = _text(args, "action") or "list"
-        store = WorktreeStore(view.root)
-        try:
-            if action == "list":
-                data: Any = await asyncio.to_thread(
-                    store.list, include_all=bool(args.get("all", False))
-                )
-            elif action == "status":
-                data = await asyncio.to_thread(store.status, _text(args, "worktree_id"))
-            elif action == "diff":
-                data = await asyncio.to_thread(
-                    store.diff,
-                    _text(args, "worktree_id"),
-                    stat_only=bool(args.get("stat_only", False)),
-                    max_bytes=int(args.get("max_bytes", 12000)),
-                )
-            elif action == "apply":
-                data = await asyncio.to_thread(
-                    store.apply,
-                    _text(args, "worktree_id"),
-                    check_only=bool(args.get("check_only", False)),
-                    cleanup=bool(args.get("cleanup", False)),
-                    session_id=view.session.id,
-                )
-            elif action == "rm":
-                data = await asyncio.to_thread(
-                    store.rm,
-                    _text(args, "worktree_id"),
-                    force=bool(args.get("force", False)),
-                    keep_branch=bool(args.get("keep_branch", False)),
-                )
-            elif action == "prune":
-                data = await asyncio.to_thread(
-                    store.prune, dry_run=bool(args.get("dry_run", False))
-                )
-            else:
-                raise HubError(f"不支持的 worktree 操作：{action}")
-        except WorktreeError as exc:
-            raise HubError(exc.to_tool_message()) from exc
-        return {"ok": True, "action": action, "data": data}
-
     # ---- 文件与 Git -----------------------------------------------------------------
 
     @staticmethod
@@ -3255,309 +1921,7 @@ class Hub:
             raise HubError("路径超出工作区")
         return path
 
-    async def op_files__list(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        view = await self._ensure_view(args)
-        folder = self._path(view, args)
-        entries = await asyncio.to_thread(app_files.list_entries, view.root, folder)
-        return {
-            "path": relative_label(folder, view.root),
-            "entries": [
-                {"name": path.name, "path": relative_label(path, view.root), "folder": is_dir}
-                for path, is_dir in entries
-                if path != folder.parent
-            ],
-        }
-
-    async def op_files__read(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        view = await self._ensure_view(args)
-        path = self._path(view, args)
-
-        def load() -> dict[str, Any]:
-            target, stamp, size = app_files.cache_key(view.root, path)
-            workspace = workspace_for(view.root)
-            rel = relative_label(path, view.root)
-            result = {
-                "path": rel,
-                "stamp": str(stamp),  # 纳秒时间戳超出 JS 整数精度，用字符串
-                "size": size,
-                "truncated": False,
-                "editable": False,
-            }
-            kind = preview_kind(target)
-            if kind in BINARY_PREVIEW_KINDS:
-                if kind == "archive":
-                    if workspace is not None:
-                        return {
-                            **result,
-                            "kind": "message",
-                            "text": "远程工作区的压缩包暂不支持在线展开，请下载后查看",
-                        }
-                    try:
-                        archive = list_archive(target)
-                    except PreviewError as exc:
-                        return {**result, "kind": "message", "text": str(exc)}
-                    return {**result, "kind": "archive", "archive": archive}
-                extra: dict[str, Any] = {}
-                if kind in ("docx", "pptx", "office", "spreadsheet"):
-                    extra["libreoffice"] = workspace is None and find_libreoffice() is not None
-                return {**result, "kind": kind, **extra}
-            limit = app_files.PREVIEW_LIMIT
-            if workspace is not None:
-                data = workspace.read_bytes(target, limit + 1)
-            else:
-                with target.open("rb") as stream:
-                    data = stream.read(limit + 1)
-            truncated = len(data) > limit
-            result["truncated"] = truncated
-            if b"\0" in data:
-                return {**result, "kind": "message", "text": "二进制文件，无法预览"}
-            try:
-                # 截断可能切断最后一个多字节字符，只有这时才忽略解码错误
-                text = data[:limit].decode("utf-8", "ignore" if truncated else "strict")
-            except UnicodeDecodeError:
-                return {**result, "kind": "message", "text": "无法按 UTF-8 解码"}
-            return {
-                **result,
-                "kind": kind or "code",
-                "text": text,
-                "editable": workspace is None and not truncated,
-            }
-
-        return await asyncio.to_thread(load)
-
-    async def op_files__write(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """保存网页里编辑的文件；打开后被别人（比如 Agent）改过时拒绝覆盖。"""
-        view = await self._ensure_view(args)
-        if workspace_for(view.root) is not None:
-            raise HubError("远程工作区的文件请在终端里用编辑器修改")
-        path, text, stamp = self._path(view, args), _text(args, "text"), _text(args, "stamp")
-
-        def save() -> None:
-            target, current, _ = app_files.cache_key(view.root, path)
-            if str(current) != stamp:
-                raise HubError("文件在你打开之后被修改过，请重新打开再编辑")
-            body = text.replace("\r\n", "\n")
-            if b"\r\n" in target.read_bytes():  # 文本框会把换行统一成 \n：按原文件还原
-                body = body.replace("\n", "\r\n")
-            target.write_bytes(body.encode("utf-8"))  # 原地写入，保留权限与硬链接
-
-        await asyncio.to_thread(save)
-        return await self.op_files__read(client, args)
-
-    async def op_files__search(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        view = await self._ensure_view(args)
-        query = _text(args, "query").casefold().strip()
-        problem = ""
-        if not query:
-            return {"results": [], "problem": ""}
-        if args.get("text"):
-            results, problem = await app_files.search_text(view.root, query)
-        else:
-            results = await app_files.filter_folder(view.root, self._path(view, args), query)
-        return {
-            "results": [
-                {"path": relative_label(path, view.root), "kind": kind, "folder": kind == "目录"}
-                for path, kind in results
-            ],
-            "problem": problem,
-        }
-
-    async def op_files__locate(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """对话里提到的一批路径里，哪些是工作区里真实存在的文件或目录（给它们配下载按钮）。"""
-        del client
-        view = await self._ensure_view(args)
-        paths = args.get("paths")
-        if not isinstance(paths, list):
-            raise HubError("参数 paths 不合法")
-        return await asyncio.to_thread(downloads.locate, view.root, paths)
-
-    async def op_files__inspect(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """下载前确认：能不能下、保存成什么名字、多大；目录先数一遍，超限在这里就报错。"""
-        del client
-        view = await self._ensure_view(args)
-        plan = await asyncio.to_thread(downloads.plan, view.root, _text(args, "path"))
-        return plan.summary()
-
-    async def op_git__status(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        view = await self._ensure_view(args)
-        staged = bool(args.get("staged"))
-        key = (str(view.root), staged)
-        inflight = self._git_status_inflight.get(key)
-        if inflight is not None and not inflight.done():
-            return await inflight
-
-        async def _compute() -> dict[str, Any]:
-            changes, status_raw = await asyncio.gather(
-                app_files.git_changes(view.root, staged),
-                app_files.git_bytes(view.root, *app_files.STATUS_ARGS),
-            )
-            branch = app_files.parse_branch(status_raw)
-            return {
-                "branch": branch,
-                "changes": [
-                    {"path": relative_label(path, view.root), "status": status}
-                    for path, status in sorted(changes.items())
-                ],
-            }
-
-        task = asyncio.create_task(_compute())
-        self._git_status_inflight[key] = task
-        try:
-            return await task
-        finally:
-            if self._git_status_inflight.get(key) is task:
-                self._git_status_inflight.pop(key, None)
-
-    async def op_git__log(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        from xsgent.app import git_graph
-
-        view = await self._ensure_view(args)
-        scope = git_graph.normalize_scope(_text(args, "scope"))
-        raw_limit = args.get("limit")
-        limit = (
-            raw_limit
-            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
-            else git_graph.DEFAULT_LOG_LIMIT
-        )
-        command = git_graph.log_command(scope=scope, limit=limit)
-        raw, status_raw = await asyncio.gather(
-            app_files.git_bytes(view.root, *command),
-            app_files.git_bytes(view.root, *app_files.STATUS_ARGS),
-        )
-        data = git_graph.build_log_page(raw, scope=scope, limit=limit).to_dict()
-        data["branch"] = app_files.parse_branch(status_raw)
-        return data
-
-    async def op_git__diff(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """某个文件的变更，或（带 commit 时）一次提交的完整内容。"""
-        del client
-        view = await self._ensure_view(args)
-        if commit := _text(args, "commit"):
-            if not all(char in "0123456789abcdef" for char in commit):
-                raise HubError("提交号不合法")
-            data = await app_files.git_bytes(view.root, *app_files.SHOW_ARGS, commit)
-        else:
-            command = (
-                (*app_files.DIFF_ARGS, "--cached") if args.get("staged") else app_files.DIFF_ARGS
-            )
-            name = relative_label(self._path(view, args), view.root)
-            data = await app_files.git_bytes(view.root, *command, "--", name)
-        limit = app_files.PREVIEW_LIMIT
-        text = data[:limit].decode("utf-8", "replace")
-        return {"text": text or "没有变更", "truncated": len(data) > limit}
-
     # ---- 设置 ----------------------------------------------------------------------
-
-    async def op_settings__get(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        view = self.views.get(_text(args, "session"))
-        current = self.settings
-        root = view.root if view is not None and workspace_for(view.root) is None else None
-        experts = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
-        return {
-            "model": current.model,
-            "baseUrl": current.base_url,
-            "proxy": current.proxy or "",
-            "judgeModel": current.judge_model or "",
-            "auxModels": {
-                "title": current.aux_models.title or "",
-                "suggest": current.aux_models.suggest or "",
-                "compaction": current.aux_models.compaction or "",
-                "judge": current.aux_models.judge or current.judge_model or "",
-                "instructions_clean": (
-                    current.aux_models.instructions_clean or current.instructions_clean_model or ""
-                ),
-            },
-            "additionalDirs": "\n".join(str(p) for p in current.additional_dirs),
-            "reasoningOffValue": current.reasoning_off_value or "",
-            # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
-            "api": current.api,
-            "apiKinds": provider_service.api_kinds(),
-            "providers": provider_service.provider_rows(current),
-            "reasoningEffort": current.reasoning_effort or "auto",
-            "efforts": list(
-                dict.fromkeys(
-                    [
-                        "auto",
-                        *model_catalog.model_reasoning_efforts(current, current.model),
-                        *([current.reasoning_effort] if current.reasoning_effort else []),
-                    ]
-                )
-            ),
-            "suggestNext": current.suggest_next,
-            "suggestCount": current.suggest_count,
-            "subagentModel": current.subagent_model or "",
-            "subagentReasoningEffort": current.subagent_reasoning_effort or "inherit",
-            "subagentTimeoutSeconds": current.subagent_timeout_seconds,
-            "maxSubagentDepth": current.max_subagent_depth,
-            "maxActiveSubagents": current.max_active_subagents,
-            "subagentInheritMcp": current.subagent_inherit_mcp,
-            "subagentEfforts": list(
-                dict.fromkeys(
-                    [
-                        "inherit",
-                        *model_catalog.model_reasoning_efforts(
-                            current, current.subagent_model or current.model
-                        ),
-                        *(
-                            [current.subagent_reasoning_effort]
-                            if current.subagent_reasoning_effort
-                            else []
-                        ),
-                    ]
-                )
-            ),
-            "userName": current.user_name,
-            "agentName": current.agent_name,
-            "soul": persona.read_text(persona.soul_path()),
-            "userProfile": persona.read_text(persona.user_profile_path()),
-            "override": view.session.model if view is not None else None,
-            "models": model_catalog.model_choices(current),
-            "keys": load_keymap(),
-            "defaultKeys": DEFAULT_KEYS,
-            "experts": [item.model_dump() for item in experts],
-            "hooks": [item.model_dump() for item in feat.load_hooks()],
-            "hookEvents": feat.HOOK_EVENT_LABELS,
-            "skills": [
-                {
-                    "name": skill.name,
-                    "description": skill.description,
-                    "source": skill.source,
-                    "enabled": skill.enabled,
-                }
-                for skill in feat.discover_skills(root)
-            ],
-            "skillChoices": [
-                {
-                    "name": skill.name,
-                    "description": skill.description[:200],
-                    "source": feat.SKILL_SOURCE_LABELS[skill.source],
-                }
-                for skill in feat.skill_choices(root)
-            ],
-            "skillDirs": [
-                f"{source}: {path}/<名字>/SKILL.md" for source, path in feat.skill_dirs(root)
-            ],
-        }
-
-    async def op_settings__models(self, client: Client, args: dict[str, Any]) -> list[str]:
-        """用设置页上正在编辑的地址与代理刷新模型列表。"""
-        del client
-        base_url = _text(args, "baseUrl").strip()
-        if not base_url.startswith(("http://", "https://")):
-            raise HubError("请先填写有效的 API Base URL")
-        trial = self.settings
-        if key := _text(args, "apiKey").strip():
-            trial = trial.model_copy(update={"api_key": SecretStr(key)})
-        await model_catalog.fetch_models(
-            trial, base_url=base_url, proxy=_text(args, "proxy").strip()
-        )
-        return model_catalog.model_choices(self.settings, base_url)
 
     def _provider_form(self, args: dict[str, Any]) -> ProviderConfig:
         """设置页里正在编辑的一个来源（可以还没保存）；默认来源密钥留空时沿用。"""
@@ -3576,95 +1940,6 @@ class Hub:
                 provider = provider.model_copy(update={"api_key": SecretStr(key)})
             return provider
         return provider_service.parse_provider(form, self.settings.providers)
-
-    async def op_providers__models(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """“获取模型”：用表单里当前的值向这个来源要模型列表。"""
-        del client
-        provider = self._provider_form(args)
-        return {"models": await provider_service.fetch_models(self.settings, provider)}
-
-    async def op_providers__test(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """“测试”：列模型，再用这个来源的接口形式真正说一句话；每一步的结果都带回去。"""
-        del client
-        provider = self._provider_form(args)
-        model = _text(args, "model").strip() or None
-        return (await provider_service.test_provider(self.settings, provider, model)).payload()
-
-    async def op_settings__save(self, client: Client, args: dict[str, Any]) -> dict[str, str]:
-        """委托统一原子设置服务：先完整校验再落盘，任意一处不合法都零写入。"""
-        del client
-        request_kwargs: dict[str, Any] = {
-            "base": self.base,
-            "current": self.settings,
-            "model": _text(args, "model"),
-            "base_url": _text(args, "baseUrl"),
-            "api_key": _text(args, "apiKey"),
-            "api_key_name": _text(args, "apiKeyName"),
-            "proxy": _text(args, "proxy"),
-            "judge_model": _text(args, "judgeModel"),
-            "user_name": _text(args, "userName"),
-            "agent_name": _text(args, "agentName"),
-            "suggest_next": bool(args.get("suggestNext")),
-            "suggest_count": args.get("suggestCount", self.settings.suggest_count),
-            "experts": args.get("experts", []),
-            "hooks": args.get("hooks", []),
-            "keys": args.get("keys"),
-            "disabled_skills": args.get("disabledSkills", []),
-            "soul": _text(args, "soul"),
-            "user_profile": _text(args, "userProfile"),
-        }
-        if "api" in args:
-            request_kwargs["api"] = args["api"]
-        if "reasoningEffort" in args:
-            request_kwargs["reasoning_effort"] = args["reasoningEffort"]
-        if "reasoningOffValue" in args:
-            request_kwargs["reasoning_off_value"] = args["reasoningOffValue"]
-        if "auxModels" in args and isinstance(args["auxModels"], dict):
-            request_kwargs["aux_models"] = args["auxModels"]
-        if "additionalDirs" in args:
-            request_kwargs["additional_dirs"] = args["additionalDirs"]
-        if "providers" in args:
-            request_kwargs["providers"] = args["providers"]
-            request_kwargs["provider_existing"] = self.settings.providers
-        if "subagentModel" in args:
-            request_kwargs["subagent_model"] = _text(args, "subagentModel")
-        if "subagentReasoningEffort" in args:
-            request_kwargs["subagent_reasoning_effort"] = _text(args, "subagentReasoningEffort")
-        if "subagentTimeoutSeconds" in args:
-            request_kwargs["subagent_timeout_seconds"] = args["subagentTimeoutSeconds"]
-        if "maxSubagentDepth" in args:
-            request_kwargs["max_subagent_depth"] = args["maxSubagentDepth"]
-        if "maxActiveSubagents" in args:
-            request_kwargs["max_active_subagents"] = args["maxActiveSubagents"]
-        if "subagentInheritMcp" in args:
-            request_kwargs["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
-        if not isinstance(request_kwargs["keys"], dict):
-            raise HubError("快捷键设置不合法")
-        try:
-            result = save_all_settings(SettingsSaveRequest(**request_kwargs))
-        except ValueError as exc:
-            raise HubError(str(exc)) from exc
-        self.base = result.base
-        self.settings = result.settings
-        view = self.views.get(_text(args, "session"))
-        if result.names_changed and view is not None:  # 与 TUI 一致：当前会话跟着改名
-            view.session.set_names(
-                user_name=self.settings.user_name,
-                agent_name=self.settings.agent_name,
-            )
-            view.renderer.set_names(
-                user_name=self.settings.user_name,
-                agent_name=self.settings.agent_name,
-            )
-            self._synced(view.session)
-        if result.refresh_models:
-            self._spawn(model_catalog.refresh_in_background(self.settings), "models")
-        for item in self.views.values():
-            if not self._suggest_enabled(item):
-                self._cancel_suggestions(item)
-            self._publish(item, {"type": "meta", "meta": self._meta(item)})
-        self.broadcast({"type": "keys", "keys": result.keys})
-        return result.keys
 
     # ---- 远程工作区 -----------------------------------------------------------------
 
@@ -3700,45 +1975,6 @@ class Hub:
                 title = view.session.title or view.session.id[-8:]
                 raise HubError(f"会话「{title}」还在运行，请等它结束或中断后再切换远程工作区")
 
-    async def op_remote__connect(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """连接远端。带 session 时重新打开该远端会话；没指定目录时先返回目录列表供选择。"""
-        async with self._remote_lock:
-            self._remote_conflict()
-            session: Session | None = None
-            if session_id := _text(args, "session"):
-                session = self._loaded(session_id)
-                if session.remote is None:
-                    raise HubError("这不是远程会话")
-                target = RemoteTarget.at(session.remote, session.cwd)
-            else:
-                target = RemoteTarget.from_form(
-                    **{name: _text(args, name) for name in ("host", "user", "port", "path")}
-                )
-            password = _text(args, "password") or os.environ.get(PASSWORD_ENV)
-            current = remote_active.active()
-            loop = asyncio.get_running_loop()
-
-            def progress(text: str) -> None:
-                loop.call_soon_threadsafe(client.send, {"type": "progress", "text": text})
-
-            if (
-                session is not None
-                and current is not None
-                and current.target.origin == (session.remote)
-            ):
-                workspace = current.moved(session.cwd)  # 同一台机器：沿用已有凭据
-            else:
-                workspace = RemoteWorkspace(target, password=password, notice=progress)
-            await self._start_workspace(workspace, password=bool(password))
-            if session is not None and str(workspace.root) != session.cwd:
-                close_in_background(workspace)
-                raise HubError(f"会话目录 {session.cwd} 现在指向 {workspace.root}，未打开")
-            if session is None and target.path == "~":
-                self._drop_pending()
-                self._pending_remote = workspace
-                return {"pick": await self._browse(workspace, str(workspace.root))}
-            return await self._enter_remote(client, workspace, session, args)
-
     @staticmethod
     async def _start_workspace(workspace: RemoteWorkspace, *, password: bool = False) -> None:
         try:
@@ -3764,36 +2000,6 @@ class Hub:
             "folders": [name for name in names if not name.startswith(".")],
             "sep": "/",  # 远端 SSH 工作区按 POSIX 路径展示
         }
-
-    async def op_remote__browse(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        del client
-        workspace = self._pending_remote or remote_active.active()
-        if workspace is None:
-            raise HubError("远程连接已断开，请重新连接")
-        return await self._browse(workspace, _text(args, "path") or str(workspace.root))
-
-    async def op_remote__choose(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """选定远端工作区目录（新连接，或 /remote cd 更换目录）。"""
-        async with self._remote_lock:
-            self._remote_conflict()
-            pending, self._pending_remote = self._pending_remote, None
-            workspace = pending or remote_active.active()
-            if workspace is None:
-                raise HubError("远程连接已断开，请重新连接")
-            path = _text(args, "path")
-            if path != str(workspace.root):
-                moved = workspace.moved(path)
-                try:
-                    await self._start_workspace(moved)
-                finally:
-                    if pending is not None:
-                        close_in_background(pending)
-                workspace = moved
-            return await self._enter_remote(client, workspace, None, args)
-
-    async def op_remote__cancel(self, client: Client, args: dict[str, Any]) -> None:
-        del client, args
-        self._drop_pending()
 
     async def _enter_remote(
         self,
@@ -3821,22 +2027,6 @@ class Hub:
         )
         return self._show(client, view, args, list_changed=session is None)
 
-    async def op_remote__off(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
-        """断开远端；正在看远端会话的浏览器回到本机会话。"""
-        async with self._remote_lock:
-            self._remote_conflict()
-            workspace = remote_active.active()
-            current = self.views.get(_text(args, "session"))
-            remote_active.set_active(None)
-            if workspace is not None:
-                close_in_background(workspace)
-            self._drop_stale_views(client, _text(args, "session"))
-            if current is not None and current.session.remote is None:
-                return self._show(client, current, args)
-            return await self.op_session__open(
-                client, {**args, "session": "", "leave": _text(args, "session")}
-            )
-
     def _drop_stale_views(self, origin: Client, origin_session: str) -> None:
         """丢掉已不属于当前远端的会话界面；会话文件保留，重新连接后可再打开。
 
@@ -3854,10 +2044,6 @@ class Hub:
                 if client is not origin or view.session.id != origin_session:
                     text = "远程工作区已切换，此会话已关闭"
                     client.send({"type": "closed", "session": view.session.id, "text": text})
-
-    async def op_ssh__hosts(self, client: Client, args: dict[str, Any]) -> list[str]:
-        del client, args
-        return await asyncio.to_thread(ssh_config_hosts)
 
     # ---- 定时任务 ------------------------------------------------------------------
 
@@ -3891,104 +2077,6 @@ class Hub:
             if task.id == task_id:
                 return index, task
         raise HubError(f"未找到定时任务：{task_id}")
-
-    async def op_schedules__list(
-        self, client: Client, args: dict[str, Any]
-    ) -> list[dict[str, object]]:
-        del client, args
-        self._sync_schedules_from_disk(force_broadcast=True)
-        return self._schedule_rows()
-
-    async def op_schedules__save(
-        self, client: Client, args: dict[str, Any]
-    ) -> list[dict[str, object]]:
-        del client
-        raw = args.get("task")
-        if not isinstance(raw, dict):
-            raise HubError("参数 task 不合法")
-        task_id = str(raw.get("id", "")).strip()
-
-        def _mutate(tasks: list[sched.ScheduleTask]) -> tuple[list[sched.ScheduleTask], None]:
-            existing_index: int | None = None
-            existing: sched.ScheduleTask | None = None
-            if task_id:
-                for idx, item in enumerate(tasks):
-                    if item.id == task_id:
-                        existing_index = idx
-                        existing = item
-                        break
-            if existing is None and len(tasks) >= sched.MAX_SCHEDULES:
-                raise ValueError(f"定时任务数量已达上限 {sched.MAX_SCHEDULES}")
-            task = sched.normalize_task(raw, existing=existing)
-            if existing_index is not None:
-                tasks[existing_index] = task
-            else:
-                tasks.append(task)
-            return tasks, None
-
-        try:
-            self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(_mutate)
-        except ValueError as exc:
-            raise HubError(str(exc)) from exc
-        self._broadcast_schedules()
-        return self._schedule_rows()
-
-    async def op_schedules__toggle(
-        self, client: Client, args: dict[str, Any]
-    ) -> list[dict[str, object]]:
-        del client
-        task_id = _text(args, "id")
-        has_enabled = "enabled" in args
-
-        def _mutate(tasks: list[sched.ScheduleTask]) -> tuple[list[sched.ScheduleTask], None]:
-            idx = sched.find_schedule_index(tasks, task_id)
-            if idx is None:
-                raise ValueError(f"未找到定时任务：{task_id}")
-            task = tasks[idx]
-            enabled = bool(args["enabled"]) if has_enabled else not task.enabled
-            updated = task.model_copy(update={"enabled": enabled})
-            updated.next_run_at = sched.compute_next_run(updated) if enabled else None
-            if enabled and updated.kind == "once" and updated.next_run_at is None:
-                raise ValueError("单次定时时间已过期，请先修改执行时间再启用")
-            tasks[idx] = updated
-            return tasks, None
-
-        try:
-            self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(_mutate)
-        except ValueError as exc:
-            raise HubError(str(exc)) from exc
-        self._broadcast_schedules()
-        return self._schedule_rows()
-
-    async def op_schedules__delete(
-        self, client: Client, args: dict[str, Any]
-    ) -> list[dict[str, object]]:
-        del client
-        task_id = _text(args, "id")
-
-        def _mutate(tasks: list[sched.ScheduleTask]) -> tuple[list[sched.ScheduleTask], None]:
-            idx = sched.find_schedule_index(tasks, task_id)
-            if idx is None:
-                raise ValueError(f"未找到定时任务：{task_id}")
-            del tasks[idx]
-            return tasks, None
-
-        try:
-            self.schedules, _, self._schedules_sig = sched.update_schedules_with_signature(_mutate)
-        except ValueError as exc:
-            raise HubError(str(exc)) from exc
-        self._broadcast_schedules()
-        return self._schedule_rows()
-
-    async def op_schedules__run(self, client: Client, args: dict[str, Any]) -> dict[str, object]:
-        del client
-        self._sync_schedules_from_disk(force_broadcast=True)
-        task_id = _text(args, "id")
-        self._find_schedule(task_id)
-        if task_id in self._running_schedules:
-            raise HubError("该定时任务正在运行")
-        self._spawn(self._run_schedule(task_id, manual=True), f"schedule-{task_id}")
-        return {"ok": True}
 
     async def _watch_schedules(self) -> None:
         while True:
@@ -4132,3 +2220,199 @@ class Hub:
                 self._toast(f"定时任务「{task.name}」已完成")
             elif final_status == "failed":
                 self._toast(f"定时任务「{task.name}」失败：{final_error or '未知错误'}", "error")
+
+    # ---- 公开辅助接口（web/ops/*.py 与 Hub 内部共用；保留旧私有方法兼容测试） ----
+
+    def broadcast_schedules(self) -> None:
+        self._broadcast_schedules()
+
+    def clear_queue(self, *args: Any, **kwargs: Any) -> Any:
+        return self._clear_queue(*args, **kwargs)
+
+    def enqueue(self, *args: Any, **kwargs: Any) -> Any:
+        return self._enqueue(*args, **kwargs)
+
+    def first_auto_staged_index(self, *args: Any, **kwargs: Any) -> Any:
+        return self._first_auto_staged_index(*args, **kwargs)
+
+    def is_temp_workspace(self, path: Path) -> bool:
+        return is_temp_workspace(path)
+
+    def prepend_queue(self, *args: Any, **kwargs: Any) -> Any:
+        return self._prepend_queue(*args, **kwargs)
+
+    def pop_queue(self, *args: Any, **kwargs: Any) -> Any:
+        return self._pop_queue(*args, **kwargs)
+
+    async def browse_remote(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._browse(*args, **kwargs)
+
+    def cancel_queue_note(self, *args: Any, **kwargs: Any) -> Any:
+        return self._cancel_queue_note(*args, **kwargs)
+
+    def cancel_suggestions(self, *args: Any, **kwargs: Any) -> Any:
+        return self._cancel_suggestions(*args, **kwargs)
+
+    def changed(self, *args: Any, **kwargs: Any) -> Any:
+        return self._changed(*args, **kwargs)
+
+    def child_items(self, *args: Any, **kwargs: Any) -> Any:
+        return self._child_items(*args, **kwargs)
+
+    def compute_context_inputs(self, *args: Any, **kwargs: Any) -> Any:
+        return self._compute_context_inputs(*args, **kwargs)
+
+    def create_session(self, *args: Any, **kwargs: Any) -> Any:
+        return self._create(*args, **kwargs)
+
+    async def dispatch_input(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._dispatch_input(*args, **kwargs)
+
+    def drop_pending(self, *args: Any, **kwargs: Any) -> Any:
+        return self._drop_pending(*args, **kwargs)
+
+    def drop_stale_views(self, *args: Any, **kwargs: Any) -> Any:
+        return self._drop_stale_views(*args, **kwargs)
+
+    async def ensure_view(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._ensure_view(*args, **kwargs)
+
+    async def enter_remote(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._enter_remote(*args, **kwargs)
+
+    def find_schedule(self, *args: Any, **kwargs: Any) -> Any:
+        return self._find_schedule(*args, **kwargs)
+
+    def identity_payload(self, *args: Any, **kwargs: Any) -> Any:
+        return self._identity_payload(*args, **kwargs)
+
+    def inject_or_queue(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inject_or_queue(*args, **kwargs)
+
+    def leave_session(self, *args: Any, **kwargs: Any) -> Any:
+        return self._leave(*args, **kwargs)
+
+    def load_session(self, *args: Any, **kwargs: Any) -> Any:
+        return self._loaded(*args, **kwargs)
+
+    def message_index(self, *args: Any, **kwargs: Any) -> Any:
+        return self._message_index(*args, **kwargs)
+
+    def meta_payload(self, *args: Any, **kwargs: Any) -> Any:
+        return self._meta(*args, **kwargs)
+
+    def metrics_payload(self, *args: Any, **kwargs: Any) -> Any:
+        return self._metrics_payload(*args, **kwargs)
+
+    async def open_view(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._open(*args, **kwargs)
+
+    def persist_staged(self, *args: Any, **kwargs: Any) -> Any:
+        return self._persist_staged(*args, **kwargs)
+
+    def pop_staged(self, *args: Any, **kwargs: Any) -> Any:
+        return self._pop_staged(*args, **kwargs)
+
+    def provider_form(self, *args: Any, **kwargs: Any) -> Any:
+        return self._provider_form(*args, **kwargs)
+
+    def prune_views(self, *args: Any, **kwargs: Any) -> Any:
+        return self._prune(*args, **kwargs)
+
+    def publish(self, *args: Any, **kwargs: Any) -> Any:
+        return self._publish(*args, **kwargs)
+
+    def remember_workspace(self, *args: Any, **kwargs: Any) -> Any:
+        return self._remember_workspace(*args, **kwargs)
+
+    def remote_conflict(self, *args: Any, **kwargs: Any) -> Any:
+        return self._remote_conflict(*args, **kwargs)
+
+    async def run_schedule(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run_schedule(*args, **kwargs)
+
+    def schedule_rows(self, *args: Any, **kwargs: Any) -> Any:
+        return self._schedule_rows(*args, **kwargs)
+
+    def show_view(self, *args: Any, **kwargs: Any) -> Any:
+        return self._show(*args, **kwargs)
+
+    def snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        return self._snapshot(*args, **kwargs)
+
+    def spawn(self, *args: Any, **kwargs: Any) -> Any:
+        return self._spawn(*args, **kwargs)
+
+    def start_input(self, *args: Any, **kwargs: Any) -> Any:
+        return self._start_input(*args, **kwargs)
+
+    async def start_workspace(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._start_workspace(*args, **kwargs)
+
+    def suggest_enabled(self, *args: Any, **kwargs: Any) -> Any:
+        return self._suggest_enabled(*args, **kwargs)
+
+    def switch_permission(self, *args: Any, **kwargs: Any) -> Any:
+        return self._switch_permission(*args, **kwargs)
+
+    def sync_schedules_from_disk(self, *args: Any, **kwargs: Any) -> Any:
+        return self._sync_schedules_from_disk(*args, **kwargs)
+
+    def synced(self, *args: Any, **kwargs: Any) -> Any:
+        return self._synced(*args, **kwargs)
+
+    def toast(self, *args: Any, **kwargs: Any) -> Any:
+        return self._toast(*args, **kwargs)
+
+    def try_disk_snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        return self._try_disk_snapshot(*args, **kwargs)
+
+    def unchanged_snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        return self._unchanged_snapshot(*args, **kwargs)
+
+    def workspace_path(self, *args: Any, **kwargs: Any) -> Any:
+        return self._path(*args, **kwargs)
+
+    @property
+    def extensions(self) -> ExtensionRuntime | None:
+        return self._extensions
+
+    @property
+    def git_status_inflight(self) -> dict[tuple[str, bool], asyncio.Task[dict[str, Any]]]:
+        return self._git_status_inflight
+
+    @property
+    def inbox(self) -> InboxStore:
+        return self._inbox
+
+    @property
+    def remote_lock(self) -> asyncio.Lock:
+        return self._remote_lock
+
+    @property
+    def running_schedules(self) -> set[str]:
+        return self._running_schedules
+
+    @property
+    def pending_remote(self) -> RemoteWorkspace | None:
+        return self._pending_remote
+
+    @pending_remote.setter
+    def pending_remote(self, value: RemoteWorkspace | None) -> None:
+        self._pending_remote = value
+
+    @property
+    def schedules_sig(self) -> tuple[Any, ...] | None:
+        return self._schedules_sig
+
+    @schedules_sig.setter
+    def schedules_sig(self, value: tuple[Any, ...] | None) -> None:
+        self._schedules_sig = value
+
+    @property
+    def sessions_list_task(self) -> asyncio.Task[list[Any]] | None:
+        return self._sessions_list_task
+
+    @sessions_list_task.setter
+    def sessions_list_task(self, value: asyncio.Task[list[Any]] | None) -> None:
+        self._sessions_list_task = value

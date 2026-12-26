@@ -79,20 +79,22 @@ async def test_cancel_race_inject_without_paused_queue_runs_after_cancel(
     client = Client()
     hub.clients.add(client)
     try:
-        snap = await hub.op_session__open(client, {"session": ""})
+        snap = await hub.handle(client, "session.open", {"session": ""})
         sid = snap["meta"]["id"]
-        await hub.op_input(client, {"session": sid, "text": "旧任务"})
+        await hub.handle(client, "input", {"session": sid, "text": "旧任务"})
         await asyncio.wait_for(started_old.wait(), 2.0)
 
         view = hub.views[sid]
-        await hub.op_interrupt(client, {"session": sid})
+        await hub.handle(client, "interrupt", {"session": sid})
         assert view.cancelling is True
         # 重复点击停止幂等
-        await hub.op_interrupt(client, {"session": sid})
+        await hub.handle(client, "interrupt", {"session": sid})
         assert view.cancelling is True
 
         # 旧任务尚未完成取消清理前，用户立刻插话
-        await hub.op_input(client, {"session": sid, "text": "取消后的新指令", "mode": "inject"})
+        await hub.handle(
+            client, "input", {"session": sid, "text": "取消后的新指令", "mode": "inject"}
+        )
         assert not view.interjections
         assert list(view.queue) == ["取消后的新指令"]
         assert view.pending_after_cancel is True
@@ -133,24 +135,24 @@ async def test_cancel_race_with_paused_queue_and_staged_inject(
     client = Client()
     hub.clients.add(client)
     try:
-        sid = (await hub.op_session__open(client, {"session": ""}))["meta"]["id"]
-        await hub.op_input(client, {"session": sid, "text": "慢任务"})
+        sid = (await hub.handle(client, "session.open", {"session": ""}))["meta"]["id"]
+        await hub.handle(client, "input", {"session": sid, "text": "慢任务"})
         await asyncio.wait_for(started_old.wait(), 2.0)
 
         # 先制造一条旧排队和一条暂存消息
-        await hub.op_input(client, {"session": sid, "text": "/help"})
-        staged_res = await hub.op_input(
-            client, {"session": sid, "text": "暂存插入", "mode": "stage"}
+        await hub.handle(client, "input", {"session": sid, "text": "/help"})
+        staged_res = await hub.handle(
+            client, "input", {"session": sid, "text": "暂存插入", "mode": "stage"}
         )
         staged_id = staged_res["staged"]["id"]
 
         view = hub.views[sid]
-        await hub.op_interrupt(client, {"session": sid})
+        await hub.handle(client, "interrupt", {"session": sid})
         assert view.cancelling is True and view.queue_paused is True
 
         # 取消瞬间再发 inject 和 staged.inject
-        await hub.op_input(client, {"session": sid, "text": "竞态插话", "mode": "inject"})
-        inject_res = await hub.op_staged__inject(client, {"session": sid, "id": staged_id})
+        await hub.handle(client, "input", {"session": sid, "text": "竞态插话", "mode": "inject"})
+        inject_res = await hub.handle(client, "staged.inject", {"session": sid, "id": staged_id})
         assert inject_res == {"mode": "queued"}
         assert not view.interjections
         assert list(view.queue) == ["/help", "竞态插话", "暂存插入"]
@@ -192,15 +194,15 @@ async def test_queue_resume_unified_with_staged(
     client = Client()
     hub.clients.add(client)
     try:
-        sid = (await hub.op_session__open(client, {"session": ""}))["meta"]["id"]
-        empty_res = await hub.op_queue__resume(client, {"session": sid})
+        sid = (await hub.handle(client, "session.open", {"session": ""}))["meta"]["id"]
+        empty_res = await hub.handle(client, "queue.resume", {"session": sid})
         assert empty_res == {"resumed": False}
 
         view = hub.views[sid]
         hub._stage_message(view, "恢复的暂存")
         assert len(view.staged) == 1
 
-        resumed = await hub.op_queue__resume(client, {"session": sid})
+        resumed = await hub.handle(client, "queue.resume", {"session": sid})
         assert resumed == {"resumed": True, "source": "staged"}
         await _wait_idle(hub, sid)
         assert seen == ["恢复的暂存"]
@@ -229,14 +231,13 @@ async def test_staged_persistence_restart_and_missing_file(
     hub1 = _make_hub(root, store)
     client1 = Client()
     hub1.clients.add(client1)
-    sid = (await hub1.op_session__open(client1, {"session": ""}))["meta"]["id"]
+    sid = (await hub1.handle(client1, "session.open", {"session": ""}))["meta"]["id"]
     uploads_dir = xsgent_home() / "uploads" / sid
     uploaded = save_uploaded_attachment(uploads_dir, "notes.txt", b"hello staged", root=root)
     assert uploaded.upload_name is not None
 
-    await hub1.op_input(client1, {"session": sid, "text": "运行中"})
-    staged_res = await hub1.op_input(
-        client1,
+    await hub1.handle(client1, "input", {"session": sid, "text": "运行中"})
+    staged_res = await hub1.handle(client1, "input",
         {
             "session": sid,
             "text": "待恢复消息",
@@ -263,8 +264,7 @@ async def test_staged_persistence_restart_and_missing_file(
     # 额外暂存一条用于测试文件丢失优雅降级
     uploaded2 = save_uploaded_attachment(uploads_dir, "gone.txt", b"temp", root=root)
     assert uploaded2.upload_name is not None
-    await hub1.op_input(
-        client1,
+    await hub1.handle(client1, "input",
         {
             "session": sid,
             "text": "文件会丢失",
@@ -280,7 +280,7 @@ async def test_staged_persistence_restart_and_missing_file(
             ],
         },
     )
-    await hub1.op_interrupt(client1, {"session": sid})
+    await hub1.handle(client1, "interrupt", {"session": sid})
     await _wait_idle(hub1, sid)
     await hub1.aclose()
 
@@ -293,7 +293,7 @@ async def test_staged_persistence_restart_and_missing_file(
     hub2.clients.add(client2)
     try:
         started.clear()
-        snap = await hub2.op_session__open(client2, {"session": sid})
+        snap = await hub2.handle(client2, "session.open", {"session": sid})
         assert not started  # 绝不自动执行
         view2 = hub2.views[sid]
         assert len(view2.staged) == 2
@@ -310,8 +310,8 @@ async def test_staged_persistence_restart_and_missing_file(
         assert extra.id == "stg_3"
 
         # 移除与 take_all 同步清理持久化
-        await hub2.op_staged__remove(client2, {"session": sid, "id": extra.id})
-        taken = await hub2.op_staged__take_all(client2, {"session": sid})
+        await hub2.handle(client2, "staged.remove", {"session": sid, "id": extra.id})
+        taken = await hub2.handle(client2, "staged.take_all", {"session": sid})
         assert "待恢复消息" in taken["text"]
     finally:
         await hub2.aclose()
@@ -321,7 +321,7 @@ async def test_staged_persistence_restart_and_missing_file(
     client3 = Client()
     hub3.clients.add(client3)
     try:
-        await hub3.op_session__open(client3, {"session": sid})
+        await hub3.handle(client3, "session.open", {"session": sid})
         assert not hub3.views[sid].staged
     finally:
         await hub3.aclose()
@@ -347,29 +347,26 @@ async def test_request_id_idempotency_sequential_concurrent_restart_and_error(
     client1 = Client()
     hub1.clients.add(client1)
     try:
-        sid = (await hub1.op_session__open(client1, {"session": ""}))["meta"]["id"]
+        sid = (await hub1.handle(client1, "session.open", {"session": ""}))["meta"]["id"]
 
         # 空内容不锁死 request_id
-        empty = await hub1.op_input(
-            client1, {"session": sid, "text": "   ", "requestId": "req-err"}
+        empty = await hub1.handle(
+            client1, "input", {"session": sid, "text": "   ", "requestId": "req-err"}
         )
         assert empty == {}
 
         # 非法 mode 报错 abort，不锁死 request_id
-        await hub1.op_input(client1, {"session": sid, "text": "占位运行"})
+        await hub1.handle(client1, "input", {"session": sid, "text": "占位运行"})
         with pytest.raises(HubError, match="不支持的发送模式"):
-            await hub1.op_input(
-                client1,
+            await hub1.handle(client1, "input",
                 {"session": sid, "text": "错模式", "mode": "bogus", "requestId": "req-err"},
             )
         # 修正后可复用同一个 requestId 成功提交
-        ok_after_err = await hub1.op_input(
-            client1,
+        ok_after_err = await hub1.handle(client1, "input",
             {"session": sid, "text": "修正后", "mode": "stage", "requestId": "req-err"},
         )
         assert "staged" in ok_after_err and "deduplicated" not in ok_after_err
-        dup_after_err = await hub1.op_input(
-            client1,
+        dup_after_err = await hub1.handle(client1, "input",
             {"session": sid, "text": "修正后", "mode": "stage", "requestId": "req-err"},
         )
         assert dup_after_err.get("deduplicated") is True
@@ -378,12 +375,10 @@ async def test_request_id_idempotency_sequential_concurrent_restart_and_error(
 
         # 并发重复提交只执行一次
         r1, r2 = await asyncio.gather(
-            hub1.op_input(
-                client1,
+            hub1.handle(client1, "input",
                 {"session": sid, "text": "并发暂存", "mode": "stage", "requestId": "req-conc"},
             ),
-            hub1.op_input(
-                client1,
+            hub1.handle(client1, "input",
                 {"session": sid, "text": "并发暂存", "mode": "stage", "requestId": "req-conc"},
             ),
         )
@@ -400,9 +395,8 @@ async def test_request_id_idempotency_sequential_concurrent_restart_and_error(
     client2 = Client()
     hub2.clients.add(client2)
     try:
-        await hub2.op_session__open(client2, {"session": sid})
-        dup_restart = await hub2.op_input(
-            client2,
+        await hub2.handle(client2, "session.open", {"session": sid})
+        dup_restart = await hub2.handle(client2, "input",
             {"session": sid, "text": "并发暂存", "mode": "stage", "requestId": "req-conc"},
         )
         assert dup_restart.get("deduplicated") is True
@@ -437,13 +431,13 @@ async def test_stream_rev_monotonic_and_switch_reset(
     c2 = Client()
     hub.clients.update({c1, c2})
     try:
-        snap = await hub.op_session__open(c1, {"session": ""})
+        snap = await hub.handle(c1, "session.open", {"session": ""})
         sid = snap["meta"]["id"]
         assert snap["streamRev"] == 0
         c2.sessions.add(sid)
 
-        unchanged = await hub.op_session__open(
-            c1, {"session": sid, "knownVersion": snap["version"]}
+        unchanged = await hub.handle(
+            c1, "session.open", {"session": sid, "knownVersion": snap["version"]}
         )
         assert unchanged["unchanged"] is True
         assert unchanged["streamRev"] == 0
@@ -461,7 +455,7 @@ async def test_stream_rev_monotonic_and_switch_reset(
         assert hub._snapshot(hub.views[sid])["streamRev"] == 4
 
         # /clear 切换会话后新快照 streamRev 从 0 开始
-        await hub.op_input(c1, {"session": sid, "text": "/clear"})
+        await hub.handle(c1, "input", {"session": sid, "text": "/clear"})
         await _wait_idle(hub, sid)
         switch_events = [e for e in _drain(c1) if e.get("type") == "switch"]
         assert len(switch_events) == 1

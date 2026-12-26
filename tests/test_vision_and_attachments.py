@@ -262,14 +262,13 @@ async def test_web_hub_image_input_and_validation(tmp_path: Path, monkeypatch: A
     store = SessionStore(tmp_path / "sessions")
     hub = Hub(settings=_settings(model="gpt-4o"), root=tmp_path, store=store)
     client = Client()
-    snap = await hub.op_session__new(client, {})
+    snap = await hub.handle(client, "session.new", {})
     sid = snap["meta"]["id"]
     assert snap["meta"]["vision"] is True
 
     # 非法附件被拒绝
     with pytest.raises(HubError, match="不支持的图片格式"):
-        await hub.op_input(
-            client,
+        await hub.handle(client, "input",
             {
                 "session": sid,
                 "text": "",
@@ -291,8 +290,7 @@ async def test_web_hub_image_input_and_validation(tmp_path: Path, monkeypatch: A
         captured.append((question, tuple(attachments)))
 
     monkeypatch.setattr(hub, "_execute_turn", fake_turn)
-    await hub.op_input(
-        client,
+    await hub.handle(client, "input",
         {
             "session": sid,
             "text": "",

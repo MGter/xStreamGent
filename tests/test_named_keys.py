@@ -30,20 +30,20 @@ async def test_missing_key_hint(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def test_named_key_round_trip(hub: Hub) -> None:
     client = Client()
-    data = await hub.op_settings__get(client, {})
+    data = await hub.handle(client, "settings.get", {})
     key = "sk-test-123456789abcdef"
     data.update(apiKey=key, apiKeyName="  工作  ", disabledSkills=[])
     data["providers"].append(
         dict(id="relay", name="中转", apiKey="relay-secret", baseUrl="https://relay.test")
     )
-    await hub.op_settings__save(client, data)
-    saved = await hub.op_settings__get(client, {})
+    await hub.handle(client, "settings.save", data)
+    saved = await hub.handle(client, "settings.get", {})
     assert [p["name"] for p in saved["providers"]] == ["工作", "中转"]
     assert key not in str(saved) and "relay-secret" not in str(saved)
     assert saved["providers"][0]["keyPreview"] == "sk-te…cdef"
     assert hub.settings.api_key == hub.base.api_key == SecretStr(key)
     saved.update(apiKey=" ", apiKeyName="", disabledSkills=[])
-    await hub.op_settings__save(client, saved)
+    await hub.handle(client, "settings.save", saved)
     reloaded = load_settings(env={})
     assert reloaded.api_key == SecretStr(key)
     assert reloaded.api_key_name == "工作"
@@ -51,16 +51,16 @@ async def test_named_key_round_trip(hub: Hub) -> None:
     assert providers_path().stat().st_mode & 0o777 == 0o600
     before = providers_path().read_bytes()
     with pytest.raises(HubError):
-        await hub.op_settings__save(client, dict(saved, apiKey="changed", suggestCount=-1))
+        await hub.handle(client, "settings.save", dict(saved, apiKey="changed", suggestCount=-1))
     assert providers_path().read_bytes() == before
     assert hub.settings.api_key == reloaded.api_key
 
 
 async def test_trial_keys_are_temporary(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
     client = Client()
-    data = await hub.op_settings__get(client, {})
+    data = await hub.handle(client, "settings.get", {})
     data.pop("providers")
-    await hub.op_settings__save(client, dict(data, apiKey="saved", disabledSkills=[]))
+    await hub.handle(client, "settings.save", dict(data, apiKey="saved", disabledSkills=[]))
     assert load_settings(env={}).api_key == SecretStr("saved")
     listing = AsyncMock(return_value=[])
     testing = AsyncMock(return_value=providers.ProviderTest(True, "成功", ()))
@@ -70,9 +70,9 @@ async def test_trial_keys_are_temporary(hub: Hub, monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(model_catalog, "fetch_models", catalog)
     for value, expected in [(" draft ", "draft"), (" ", "saved")]:
         args = {"provider": {"id": "default", "apiKey": value}}
-        await hub.op_providers__models(client, args)
-        await hub.op_providers__test(client, args)
-        await hub.op_settings__models(client, {"baseUrl": data["baseUrl"], "apiKey": value})
+        await hub.handle(client, "providers.models", args)
+        await hub.handle(client, "providers.test", args)
+        await hub.handle(client, "settings.models", {"baseUrl": data["baseUrl"], "apiKey": value})
         for mock, index in [(listing, 1), (testing, 1), (catalog, 0)]:
             assert mock.call_args is not None
             assert mock.call_args.args[index].api_key == SecretStr(expected)
