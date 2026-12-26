@@ -193,6 +193,9 @@ class Hub:
         self._running_schedules: set[str] = set()
         self._sessions_list_task: asyncio.Task[list[Any]] | None = None
         self._git_status_inflight: dict[tuple[str, bool], asyncio.Task[dict[str, Any]]] = {}
+        self._branch_tree_inflight: dict[
+            tuple[str, bool, int, int], asyncio.Task[dict[str, Any]]
+        ] = {}
         self._open_inflight: dict[str, asyncio.Task[View]] = {}
         self._interactive_opens = 0
         self._last_task_status_sig: dict[str, tuple[Any, ...]] = {}
@@ -2478,6 +2481,12 @@ class Hub:
     @property
     def git_status_inflight(self) -> dict[tuple[str, bool], asyncio.Task[dict[str, Any]]]:
         return self._git_status_inflight
+
+    @property
+    def branch_tree_inflight(
+        self,
+    ) -> dict[tuple[str, bool, int, int], asyncio.Task[dict[str, Any]]]:
+        return self._branch_tree_inflight
 
     @property
     def inbox(self) -> InboxStore:

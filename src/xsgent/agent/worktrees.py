@@ -134,6 +134,7 @@ class WorktreeRecord:
     lines_added: int = 0
     lines_deleted: int = 0
     applied_checkpoint: dict[str, Any] | None = None
+    applied_main_head: str | None = None
     created_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
     last_error: str | None = None
@@ -168,6 +169,7 @@ class WorktreeRecord:
             lines_added=int(data.get("lines_added") or 0),
             lines_deleted=int(data.get("lines_deleted") or 0),
             applied_checkpoint=data.get("applied_checkpoint"),
+            applied_main_head=data.get("applied_main_head") or None,
             created_at=str(data.get("created_at") or _now_iso()),
             updated_at=str(data.get("updated_at") or _now_iso()),
             last_error=data.get("last_error"),
@@ -575,12 +577,17 @@ class WorktreeStore:
         return record
 
     def _compute_overlaps(
-        self, record: WorktreeRecord, repo: Repo | None, all_records: list[WorktreeRecord]
+        self,
+        record: WorktreeRecord,
+        repo: Repo | None,
+        all_records: list[WorktreeRecord],
+        *,
+        dirty_files: set[str] | None = None,
     ) -> tuple[list[str], dict[str, list[str]]]:
         changed_set = set(record.changed_files)
         dirty_overlaps: list[str] = []
         if repo is not None and changed_set:
-            dirty_set = set(self._dirty_files(repo))
+            dirty_set = dirty_files if dirty_files is not None else set(self._dirty_files(repo))
             dirty_overlaps = sorted(changed_set & dirty_set)
         sibling_overlaps: dict[str, list[str]] = {}
         if changed_set:
@@ -676,12 +683,19 @@ class WorktreeStore:
             return "运行 xsgent worktree prune 清理失联记录"
         return None
 
+    def list_records(self) -> list[WorktreeRecord]:
+        """公开只读方法：返回全部元记录（供 L3 聚合层使用）。"""
+        return self._all_records()
+
     def list(self, *, include_all: bool = False) -> list[dict[str, Any]]:
-        records = self._all_records()
+        all_records = self._all_records()
+        records = (
+            all_records
+            if include_all
+            else [r for r in all_records if r.state not in ("discarded", "merged")]
+        )
         repo = self._find_repo_optional()
-        if not include_all:
-            records = [r for r in records if r.state not in ("discarded", "merged")]
-        all_for_overlap = self._all_records()
+        dirty_set = set(self._dirty_files(repo)) if repo is not None else set()
         rows: list[dict[str, Any]] = []
         for rec in records:
             if rec.state == "active":
@@ -691,7 +705,7 @@ class WorktreeStore:
                 rec.diff_stat = stat
                 rec.lines_added = added
                 rec.lines_deleted = deleted
-            dirty_ov, sib_ov = self._compute_overlaps(rec, repo, all_for_overlap)
+            dirty_ov, sib_ov = self._compute_overlaps(rec, repo, all_records, dirty_files=dirty_set)
             rows.append(
                 {
                     "id": rec.id,
@@ -700,6 +714,12 @@ class WorktreeStore:
                     "path": rec.path,
                     "owner": rec.owner,
                     "task_id": rec.owner.get("task_id"),
+                    "base_commit": rec.base_commit,
+                    "head_commit": rec.head_commit,
+                    "base_source": rec.base_source,
+                    "write_scopes": rec.write_scopes,
+                    "applied_main_head": rec.applied_main_head,
+                    "created_at": rec.created_at,
                     "changed_count": len(rec.changed_files),
                     "out_of_scope_count": len(rec.out_of_scope_files),
                     "diff_stat": rec.diff_stat,
@@ -816,8 +836,13 @@ class WorktreeStore:
                     else "先处理冲突文件后再应用"
                 ),
             }
+        main_head = (
+            repo.run("rev-parse", "--verify", "-q", "HEAD", check=False, isolate=True).strip()
+            or None
+        )
         if not diff.strip():
             record.state = "merged"
+            record.applied_main_head = main_head
             if cleanup:
                 self._remove_git_objects(record, keep_branch=False)
             self._save(record)
@@ -828,6 +853,7 @@ class WorktreeStore:
                 "stat": "",
                 "changed_files": [],
                 "applied_checkpoint": record.applied_checkpoint,
+                "applied_main_head": record.applied_main_head,
                 "cleaned": cleanup,
             }
         if not applicable:
@@ -873,6 +899,7 @@ class WorktreeStore:
             ) from exc
         record.state = "merged"
         record.applied_checkpoint = checkpoint_info
+        record.applied_main_head = main_head
         record.last_error = None
         cleaned = False
         if cleanup:
@@ -886,6 +913,7 @@ class WorktreeStore:
             "stat": stat,
             "changed_files": record.changed_files,
             "applied_checkpoint": checkpoint_info,
+            "applied_main_head": record.applied_main_head,
             "cleaned": cleaned,
             "next_action": None
             if cleaned

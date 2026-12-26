@@ -12,7 +12,7 @@ import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
-import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
 import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
@@ -100,6 +100,7 @@ const chatHooks = {
       invalidatePrefetch(chat.session);
       invalidateWelcomeCache({ refresh: true });
       refreshGit();
+      refreshSubagentTree(agentsPanel);
       inspector.refreshGitPreview(true);
       if (auditView.el.isConnected) auditView.refresh();
     }
@@ -324,19 +325,30 @@ function setLeftOpen(open) {
   applyShellState();
 }
 
+/** 右侧栏从隐藏恢复可见时，通知子代理面板（分支树模式会据此防抖刷新，其他模式仅保持同步）。 */
+function noteRightVisible(wasOpen) {
+  if (!wasOpen && ui.rightOpen && !switchingSession && agentsPanel.isConnected) {
+    showSubagents(subagents.get(state.meta?.id ?? "") ?? []);
+  }
+}
+
 function setRightOpen(open) {
+  const wasOpen = ui.rightOpen;
   ui.rightOpen = store("right-open", Boolean(open));
   if (!ui.rightOpen) ui.rightMax = false;
   if (narrow.matches && ui.rightOpen) ui.leftOpen = false;
   if (ready && state.meta?.id) inspector.recordOpenState(ui.rightOpen);
   applyShellState();
+  noteRightVisible(wasOpen);
 }
 
 function setRightMax(max) {
+  const wasOpen = ui.rightOpen;
   if (max && !ui.rightOpen) ui.rightOpen = true;
   ui.rightMax = Boolean(max);
   applyShellState();
   if (ui.rightOpen) inspector.syncTerminals();
+  noteRightVisible(wasOpen);
 }
 
 backdrop.addEventListener("click", () => {

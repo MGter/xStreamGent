@@ -398,6 +398,13 @@ export interface WorktreeRequest {
   dryRun?: boolean;
 }
 
+export interface WorktreeTreeRequest {
+  session?: string;
+  includeAll?: boolean;
+  mainLimit?: number;
+  branchLimit?: number;
+}
+
 export interface AvatarsResponse {
   avatars: Record<string, string | null>;
 }
@@ -478,6 +485,15 @@ export interface WorktreeResponse {
   ok: boolean;
   action: string;
   data: unknown;
+}
+
+export interface WorktreeTreeResponse {
+  available: boolean;
+  reason?: string | null;
+  message?: string | null;
+  main?: { ref: string; head: string; detached: boolean; commits: { sha: string; short: string; subject: string; ts: number; isMerge: boolean }[] } | null;
+  hiddenCount?: number;
+  branches?: { worktreeId: string; branch: string; state: string; baseCommit: string; headCommit: string | null; baseSource: string; baseIsSynthetic: boolean; forkPoint: string | null; forkInWindow: boolean; dirty: boolean; dirtyFiles: string[]; commitsUnavailable: boolean; omittedCommits: number; commits: { sha: string; short: string; subject: string; ts: number; isMerge: boolean }[]; sessionId: string | null; inCurrentSession: boolean; childId: string | null; taskId: string | null; label: string; writeScopes: string[]; appliedMainHead: string | null; appliedMainHeadInferred: boolean; appliedCheckpoint: Record<string, unknown> | null; changedFiles: number; linesAdded: number; linesDeleted: number; overlaps: boolean; dirtyOverlaps: string[]; siblingOverlaps: string[]; createdAt: string }[];
 }
 
 export interface ItemEvent {
@@ -743,6 +759,7 @@ export interface OpRequestMap {
   "workspaces.hide": WorkspacesHideRequest;
   "workspaces.reorder": WorkspacesReorderRequest;
   "worktree": WorktreeRequest;
+  "worktree.tree": WorktreeTreeRequest;
 }
 
 export interface OpResponseMap {
@@ -812,6 +829,7 @@ export interface OpResponseMap {
   "workspaces.hide": WorkspacesStateResponse;
   "workspaces.reorder": string[];
   "worktree": WorktreeResponse;
+  "worktree.tree": WorktreeTreeResponse;
 }
 
 export type ServerEvent =

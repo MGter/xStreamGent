@@ -47,6 +47,8 @@ from xsgent.web.protocol import (
     SubagentRequest,
     WorktreeRequest,
     WorktreeResponse,
+    WorktreeTreeRequest,
+    WorktreeTreeResponse,
     wire_args,
 )
 
@@ -423,6 +425,52 @@ async def handle_worktree(hub: Any, client: Client, req: WorktreeRequest) -> Any
     return {"ok": True, "action": action, "data": data}
 
 
+async def handle_worktree_tree(hub: Any, client: Client, req: WorktreeTreeRequest) -> Any:
+    """只读 worktree 分支树：远程拦截、参数钳制、in-flight 合并与按会话标注。"""
+    args = wire_args(req)
+    del client
+    view = await hub.ensure_view(args)
+    from xsgent.remote.active import workspace_for
+
+    if view.session.remote is not None or workspace_for(view.root) is not None:
+        return {
+            "available": False,
+            "reason": "remote_unsupported",
+            "message": "远程工作区暂不支持 worktree 分支树",
+            "main": None,
+            "hiddenCount": 0,
+            "branches": [],
+        }
+    from xsgent.app.branch_tree import annotate_branch_tree, build_branch_tree
+
+    main_limit = max(1, min(int(req.main_limit), 100))
+    branch_limit = max(1, min(int(req.branch_limit), 200))
+    include_all = bool(req.include_all)
+    key = (str(view.root), include_all, main_limit, branch_limit)
+    inflight = hub.branch_tree_inflight.get(key)
+    if inflight is not None and not inflight.done():
+        task = inflight
+    else:
+
+        async def _compute() -> dict[str, Any]:
+            return await asyncio.to_thread(
+                build_branch_tree,
+                view.root,
+                include_all=include_all,
+                main_limit=main_limit,
+                branch_limit=branch_limit,
+            )
+
+        task = asyncio.create_task(_compute())
+        hub.branch_tree_inflight[key] = task
+    try:
+        raw = await task
+    finally:
+        if hub.branch_tree_inflight.get(key) is task:
+            hub.branch_tree_inflight.pop(key, None)
+    return annotate_branch_tree(raw, view.session.id)
+
+
 def register(router: OpRouter) -> None:
     router.register("approve", ApproveRequest, None, handle_approve)
     router.register("ask.respond", AskRespondRequest, None, handle_ask_respond)
@@ -439,3 +487,6 @@ def register(router: OpRouter) -> None:
     router.register("staged.take_all", StagedTakeAllRequest, None, handle_staged_take_all)
     router.register("subagent", SubagentRequest, None, handle_subagent)
     router.register("worktree", WorktreeRequest, WorktreeResponse, handle_worktree)
+    router.register(
+        "worktree.tree", WorktreeTreeRequest, WorktreeTreeResponse, handle_worktree_tree
+    )

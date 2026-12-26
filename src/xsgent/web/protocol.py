@@ -1,6 +1,6 @@
 """Web 线协议单一契约源：请求/响应模型、事件模型与操作路由（Phase 4 / C5）。
 
-所有 66 个 op 的参数与事件都在这里以 Pydantic v2 模型声明；``Hub.handle`` 统一校验、分派与序列化，
+所有 67 个 op 的参数与事件都在这里以 Pydantic v2 模型声明；``Hub.handle`` 统一校验、分派与序列化，
 ``scripts/gen_web_protocol_dts.py`` 从同一份模型生成零构建前端的 ``protocol.d.ts``。
 """
 
@@ -36,7 +36,7 @@ class SessionOpRequest(OpRequest):
     session: str = ""
 
 
-# ---- 请求模型（66 个 op 全覆盖） -----------------------------------------------
+# ---- 请求模型（67 个 op 全覆盖） -----------------------------------------------
 
 
 class HelloRequest(SessionOpRequest):
@@ -185,6 +185,12 @@ class WorktreeRequest(SessionOpRequest):
     force: bool = False
     keep_branch: bool = Field(default=False, alias="keepBranch")
     dry_run: bool = Field(default=False, alias="dryRun")
+
+
+class WorktreeTreeRequest(SessionOpRequest):
+    include_all: bool = Field(default=False, alias="includeAll")
+    main_limit: int = Field(default=20, alias="mainLimit")
+    branch_limit: int = Field(default=50, alias="branchLimit")
 
 
 class WorkspacesCollapseRequest(SessionOpRequest):
@@ -505,6 +511,63 @@ class WorktreeResponse(OpResponse):
     ok: bool
     action: str
     data: Any
+
+
+class WorktreeTreeCommitResponse(OpResponse):
+    sha: str
+    short: str
+    subject: str
+    ts: int
+    is_merge: bool = Field(alias="isMerge")
+
+
+class WorktreeTreeMainResponse(OpResponse):
+    ref: str
+    head: str
+    detached: bool
+    commits: list[WorktreeTreeCommitResponse]
+
+
+class WorktreeTreeBranchResponse(OpResponse):
+    worktree_id: str = Field(alias="worktreeId")
+    branch: str
+    state: str
+    base_commit: str = Field(alias="baseCommit")
+    head_commit: str | None = Field(alias="headCommit")
+    base_source: str = Field(alias="baseSource")
+    base_is_synthetic: bool = Field(alias="baseIsSynthetic")
+    fork_point: str | None = Field(alias="forkPoint")
+    fork_in_window: bool = Field(alias="forkInWindow")
+    dirty: bool
+    dirty_files: list[str] = Field(alias="dirtyFiles")
+    commits_unavailable: bool = Field(alias="commitsUnavailable")
+    omitted_commits: int = Field(alias="omittedCommits")
+    commits: list[WorktreeTreeCommitResponse]
+    session_id: str | None = Field(alias="sessionId")
+    in_current_session: bool = Field(alias="inCurrentSession")
+    child_id: str | None = Field(alias="childId")
+    task_id: str | None = Field(alias="taskId")
+    label: str
+    write_scopes: list[str] = Field(alias="writeScopes")
+    applied_main_head: str | None = Field(alias="appliedMainHead")
+    applied_main_head_inferred: bool = Field(alias="appliedMainHeadInferred")
+    applied_checkpoint: dict[str, Any] | None = Field(alias="appliedCheckpoint")
+    changed_files: int = Field(alias="changedFiles")
+    lines_added: int = Field(alias="linesAdded")
+    lines_deleted: int = Field(alias="linesDeleted")
+    overlaps: bool
+    dirty_overlaps: list[str] = Field(alias="dirtyOverlaps")
+    sibling_overlaps: list[str] = Field(alias="siblingOverlaps")
+    created_at: str = Field(alias="createdAt")
+
+
+class WorktreeTreeResponse(OpResponse):
+    available: bool
+    reason: str | None = None
+    message: str | None = None
+    main: WorktreeTreeMainResponse | None = None
+    hidden_count: int = Field(default=0, alias="hiddenCount")
+    branches: list[WorktreeTreeBranchResponse] = Field(default_factory=list)
 
 
 class FeedbackResponse(OpResponse):

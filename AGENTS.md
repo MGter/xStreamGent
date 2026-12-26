@@ -5,7 +5,7 @@
 
 ## 目录
 - `src/xsgent/paths.py`：L0 基础路径（`xsgent_home()`）与身份环境变量常量（打破 `config ↔ persona` 循环依赖）。
-- `src/xsgent/app/`：L3 应用服务层，供 CLI/TUI/Web 共用（`turns.py` 回合编排、`commands.py` 斜杠命令、`settings.py` 两阶段原子设置保存、`preferences.py` 界面偏好、`providers.py` 模型来源、`renderer.py` 渲染协议、`scheduler.py` 调度、`audit/` 审计、`view/` 无 UI 依赖的展示辅助含 `stats_view.py`）。
+- `src/xsgent/app/`：L3 应用服务层，供 CLI/TUI/Web 共用（`turns.py` 回合编排、`commands.py` 斜杠命令、`branch_tree.py` 只读 worktree 分支树聚合、`git_graph.py` Git 历史泳道、`settings.py` 两阶段原子设置保存、`preferences.py` 界面偏好、`providers.py` 模型来源、`renderer.py` 渲染协议、`scheduler.py` 调度、`audit/` 审计、`view/` 无 UI 依赖的展示辅助含 `stats_view.py`）。
 - `src/xsgent/cli.py`：CLI 入口与行模式交互循环（斜杠命令与回合编排委托 `xsgent.app`）。
 - `src/xsgent/agent/`：L1 内核（`loop.py`、`tools.py`、`workspace.py` `WorkspaceBackend` 协议、`search_tools.py`、会话、权限/沙箱、子代理、蜂群、目标验收、压缩、统计等）。
 - `src/xsgent/tui/`：Textual TUI（`app.py`、`widgets.py`、`screens.py`、`renderer.py` …）。

@@ -4,7 +4,7 @@ import { api, callHere, state } from "./api.js";
 import { chooseFolder, confirmBox, promptText, scheduleDialog } from "./dialogs.js";
 import { downloadPath } from "./download.js";
 import { hintsOpen, isEditable } from "./hints.js";
-import { focusSubagent as focusSubagentInPanel, showSubagents as renderSubagents } from "./subagents.js";
+import { focusSubagent as focusSubagentInPanel, refreshSubagentTree as refreshSubagentTreeInPanel, showSubagents as renderSubagents } from "./subagents.js";
 import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, keyLabel, openMenu, pathBaseName, relativeTime, store, toast } from "./util.js";
 import { renderFileBody } from "./viewer.js";
 
@@ -1389,5 +1389,9 @@ export function showSubagents(rows) {
 
 export function focusSubagent(target) {
   return focusSubagentInPanel(target, agentsPanel);
+}
+
+export function refreshSubagentTree(container = agentsPanel) {
+  return refreshSubagentTreeInPanel(container, { force: true });
 }
 

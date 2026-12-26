@@ -9,12 +9,14 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+from xsgent.agent.git_state import Repo
 from xsgent.agent.worktrees import (
     ERR_CONFLICT,
     ERR_HAS_CHANGES,
     ERR_NOT_FOUND,
     ERR_UNSUPPORTED_REMOTE,
     WorktreeError,
+    WorktreeRecord,
     WorktreeStore,
 )
 from xsgent.cli import main
@@ -97,12 +99,15 @@ def test_worktree_overlap_check_apply_checkpoint_and_cleanup(tmp_path: Path) -> 
     assert exc_info.value.code == ERR_CONFLICT
     assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "value = 999\n"
     assert store.resolve(w1.id).state == "conflict"
+    # 冲突失败路径不写 applied_main_head
+    assert store.resolve(w1.id).applied_main_head is None
 
     # 还原主工作区后正常 apply，自动拍 checkpoint 并清理
     (repo / "src" / "a.py").write_text("value = 1\n", encoding="utf-8")
     applied = store.apply(w1.id, cleanup=True)
     assert applied["applied"] is True
     assert applied["applied_checkpoint"] is not None
+    assert applied["applied_main_head"] == _head_sha(repo)
     assert applied["cleaned"] is True
     assert (repo / "src" / "a.py").read_text(encoding="utf-8") == "value = 10\n"
     assert store.resolve(w1.id).state == "merged"
@@ -143,6 +148,127 @@ def test_worktree_rm_guard_prune_and_remote_error(tmp_path: Path) -> None:
     assert nf.value.code == ERR_NOT_FOUND
 
 
+def _head_sha(repo: Path) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True
+    )
+    return proc.stdout.strip()
+
+
+def test_worktree_list_new_fields_and_list_records(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    store = WorktreeStore(repo)
+    rec = store.create("wt-fields", task_id="task-fields", write_scopes=["src/a.py"])
+
+    records = store.list_records()
+    assert [r.id for r in records] == [rec.id]
+    assert records[0].applied_main_head is None
+
+    rows = store.list()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["base_commit"] == rec.base_commit
+    assert row["head_commit"] is None
+    assert row["base_source"] == "snapshot"
+    assert row["created_at"] == rec.created_at
+    assert row["applied_main_head"] is None
+    assert row["write_scopes"] == ["src/a.py"]
+    # 原有字段仍保持
+    assert row["write_scopes"] == rec.write_scopes
+    assert "changed_count" in row
+    assert "updated_at" in row
+
+
+def test_worktree_apply_records_main_head_both_paths(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    store = WorktreeStore(repo)
+    main_head = _head_sha(repo)
+
+    # 路径一：非空 diff 成功应用
+    w1 = store.create("wt-nonempty", task_id="task-nonempty")
+    (Path(w1.path) / "src" / "a.py").write_text("value = 3\n", encoding="utf-8")
+    store.finish(w1.id, "nonempty change")
+    applied1 = store.apply(w1.id)
+    assert applied1["applied"] is True
+    assert applied1["applied_main_head"] == main_head
+    rec1 = store.resolve(w1.id)
+    assert rec1.state == "merged"
+    assert rec1.applied_main_head == main_head
+    meta1 = json.loads(store.meta_path(w1.id).read_text(encoding="utf-8"))
+    assert meta1["applied_main_head"] == main_head
+
+    # 路径二：空 diff 直接置 merged（先在 worktree 提交，再 reset 回 base 使分支无 diff）
+    w2 = store.create("wt-emptydiff", task_id="task-emptydiff")
+    (Path(w2.path) / "src" / "b.py").write_text("name = 'tmp'\n", encoding="utf-8")
+    store.finish(w2.id, "temporary change")
+    subprocess.run(
+        ["git", "reset", "--hard", w2.base_commit],
+        cwd=w2.path,
+        check=True,
+        capture_output=True,
+    )
+    applied2 = store.apply(w2.id)
+    assert applied2["applied"] is True
+    assert applied2["applied_main_head"] == main_head
+    rec2 = store.resolve(w2.id)
+    assert rec2.state == "merged"
+    assert rec2.applied_main_head == main_head
+    assert _head_sha(repo) == main_head
+
+
+def test_worktree_record_from_dict_legacy_json_compat(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    store = WorktreeStore(repo)
+    rec = store.create("wt-legacy", task_id="task-legacy")
+    meta = store.meta_path(rec.id)
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data.pop("applied_main_head", None)
+    meta.write_text(json.dumps(data), encoding="utf-8")
+
+    loaded = store.resolve(rec.id)
+    assert loaded.applied_main_head is None
+    row = next(r for r in store.list() if r["id"] == rec.id)
+    assert row["applied_main_head"] is None
+
+    # 非空字符串保留，空字符串归一为 None
+    assert WorktreeRecord.from_dict({**data, "applied_main_head": "abc123"}).applied_main_head == (
+        "abc123"
+    )
+    assert WorktreeRecord.from_dict({**data, "applied_main_head": ""}).applied_main_head is None
+
+
+def test_worktree_list_reads_dirty_files_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    store = WorktreeStore(repo)
+    created = []
+    for idx in range(3):
+        rec = store.create(f"wt-multi-{idx}", task_id=f"task-{idx}")
+        (Path(rec.path) / f"note{idx}.txt").write_text("x\n", encoding="utf-8")
+        store.finish(rec.id, f"task-{idx}")
+        created.append(rec)
+
+    calls = 0
+    original = store._dirty_files
+
+    def counting(target: Repo) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return original(target)
+
+    monkeypatch.setattr(store, "_dirty_files", counting)
+    rows = store.list()
+    assert len(rows) == 3
+    assert calls == 1
+
+    # status() 不传 dirty_files 时仍回退自行调用，重叠检测保持可用
+    (repo / "note0.txt").write_text("changed\n", encoding="utf-8")
+    st = store.status(created[0].id)
+    assert "note0.txt" in st["dirty_overlaps"]
+    assert calls == 2
+
+
 def test_worktree_cli_json_envelope(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     runner = CliRunner()
@@ -171,7 +297,20 @@ def test_worktree_cli_json_envelope(tmp_path: Path) -> None:
     assert res_list.exit_code == 0
     listed = json.loads(res_list.output)
     assert listed["ok"] is True
-    assert any(row["id"] == "wt-cli" for row in listed["data"])
+    row = next(row for row in listed["data"] if row["id"] == "wt-cli")
+    for key in (
+        "base_commit",
+        "head_commit",
+        "base_source",
+        "created_at",
+        "applied_main_head",
+        "write_scopes",
+    ):
+        assert key in row
+    assert row["base_source"] == "snapshot"
+    assert row["write_scopes"] == ["src"]
+    assert row["head_commit"] is None
+    assert row["applied_main_head"] is None
 
     res_missing = runner.invoke(main, ["worktree", "status", "nope", "--cwd", str(repo), "--json"])
     assert res_missing.exit_code == 1
