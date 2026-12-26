@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio  # asyncio.run：创建事件循环并运行异步函数
+import contextlib  # contextlib.suppress：忽略预热失败
 import functools  # --remote 包装子命令
 import json  # run --output-format json
 import os  # --remote 的密码环境变量
@@ -1559,9 +1560,12 @@ def langs() -> None:
         console.print("    安装 clangd 并放进 PATH（或用 XSGENT_CLANGD 指定路径）", style="dim")
 
 
-@main.command()
-def sessions() -> None:
-    """列出会话（按最近使用时间排序）。"""
+@main.group(invoke_without_command=True)
+@click.pass_context
+def sessions(ctx: click.Context) -> None:
+    """列出会话（按最近使用时间排序）；子命令 compact / verify / export / decompress。"""
+    if ctx.invoked_subcommand is not None:
+        return
     console = Console(markup=False, highlight=False, soft_wrap=True)
     store = SessionStore()
     summaries = store.list_sessions(include_temp=is_temp_workspace(Path.cwd()))
@@ -1585,6 +1589,125 @@ def sessions() -> None:
             f"{f'[remote] {summary.remote}:' if summary.remote else ''}{summary.cwd}",
             highlight=False,
         )
+
+
+def _storage_bytes(num: int) -> str:
+    if num >= 1024 * 1024:
+        return f"{num / (1024 * 1024):.2f} MiB"
+    if num >= 1024:
+        return f"{num / 1024:.1f} KiB"
+    return f"{num} B"
+
+
+@sessions.command("compact")
+@click.option("--id", "session_id", default=None, metavar="SESSION_ID", help="只封存指定会话")
+@click.option("--all", "all_sessions", is_flag=True, help="封存全部达到阈值的会话")
+@click.option("--force", is_flag=True, help="忽略阈值强制封存")
+def sessions_compact(session_id: str | None, all_sessions: bool, force: bool) -> None:
+    """把超过阈值的活跃明文段封存为 zstd/gzip 压缩段。"""
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    store = SessionStore()
+    if not session_id and not all_sessions:
+        raise click.UsageError("请指定 --id SESSION_ID 或 --all")
+    targets = [session_id] if session_id else store.list_ids()
+    if session_id is None:
+        # 预热会话摘要索引：封存时把摘要写进清单，供冷列表/用量扫描直接续用
+        with contextlib.suppress(Exception):
+            store.list_sessions(include_archived=True, include_temp=True)
+    from xsgent.app.view.usage_overview import USAGE_SUMMARY_KEY, collect_usage_summaries
+
+    usage_summaries = collect_usage_summaries(store, targets)
+    failed = 0
+    for sid in targets:
+        explicit = session_id is not None
+        extra_summaries: dict[str, dict[str, Any]] | None = None
+        usage_payload = usage_summaries.get(sid)
+        if usage_payload is not None:
+            extra_summaries = {USAGE_SUMMARY_KEY: usage_payload}
+        try:
+            result = store.seal_if_needed(
+                sid,
+                force=force or explicit,
+                blocking=explicit,
+                extra_summaries=extra_summaries,
+            )
+        except SessionError as exc:
+            failed += 1
+            console.print(f"{sid}: {exc}", style="red")
+            continue
+        if result.status == "sealed":
+            console.print(
+                f"{sid}: 已封存 {_storage_bytes(result.sealed_bytes)} → {result.segment}",
+                highlight=False,
+            )
+        elif result.status == "trimmed":
+            console.print(f"{sid}: 已回收已封存前缀，活跃段剩 {result.active_bytes} 字节")
+        elif result.status == "busy":
+            console.print(f"{sid}: 会话正忙，跳过", style="yellow")
+        elif result.status == "disabled":
+            console.print('存储压缩已关闭（storage.compression = "off"）', style="yellow")
+            return
+        elif result.status == "empty":
+            console.print(f"{sid}: 没有可封存的内容")
+    if failed:
+        raise SystemExit(1)
+
+
+@sessions.command("verify")
+@click.option("--id", "session_id", default=None, metavar="SESSION_ID", help="只检查指定会话")
+def sessions_verify(session_id: str | None) -> None:
+    """校验封存段完整性（sha256、长度、缺失文件）。"""
+    console = Console(markup=False, highlight=False, soft_wrap=True)
+    store = SessionStore()
+    targets = [session_id] if session_id else store.list_ids()
+    problem_count = 0
+    for sid in targets:
+        try:
+            problems = store.verify_session(sid)
+        except SessionError as exc:
+            problems = [str(exc)]
+        for problem in problems:
+            problem_count += 1
+            console.print(f"{sid}: {problem}", style="yellow")
+    if problem_count:
+        console.print(f"发现 {problem_count} 个问题", style="red")
+        raise SystemExit(1)
+    console.print(f"检查 {len(targets)} 个会话，全部通过", style="green")
+
+
+@sessions.command("export")
+@click.argument("session_id")
+@click.option(
+    "--out",
+    "out_path",
+    default=None,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="写入文件（默认输出到标准输出）",
+)
+def sessions_export(session_id: str, out_path: Path | None) -> None:
+    """把会话（含已封存段）导出为明文 JSONL。"""
+    store = SessionStore()
+    try:
+        text = store.export_plaintext(session_id)
+    except SessionError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if out_path is None:
+        click.echo(text, nl=False)
+    else:
+        out_path.write_text(text, encoding="utf-8")
+        click.echo(f"已导出到 {out_path}")
+
+
+@sessions.command("decompress")
+@click.argument("session_id")
+def sessions_decompress(session_id: str) -> None:
+    """把已封存会话合并回单一明文 JSONL 并删除封存段（回退旧版本前用）。"""
+    store = SessionStore()
+    try:
+        size = store.decompress_session(session_id)
+    except SessionError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"已还原为明文：{session_id}.jsonl（{_storage_bytes(size)}）")
 
 
 @main.group()

@@ -2782,63 +2782,71 @@ def read_branch_logs_offline(
     sessions_dir: Path | None = None,
 ) -> dict[str, Any]:
     """离线读取分支子会话 JSONL 增量日志（兼容旧 agent logs 命令）。"""
-    from xsgent.agent.session import SessionStore
+    from xsgent.agent.session import SessionError, SessionStore
 
     snap = find_branch_snapshot(ref, session_id=session_id, sessions_dir=sessions_dir)
     store = SessionStore(sessions_dir) if sessions_dir is not None else SessionStore()
+    child_id = str(snap["child_id"])
     child_path_str = snap.get("child_session_path")
-    jsonl_path = Path(child_path_str) if child_path_str else store.path_for(str(snap["child_id"]))
-    events: list[dict[str, Any]] = []
-    if jsonl_path.is_file():
-        seq = 0
-        with jsonl_path.open("r", encoding="utf-8") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                seq += 1
-                if seq <= since:
-                    continue
-                etype = str(entry.get("type") or "")
-                summary = ""
-                if etype == "message":
-                    msg = entry.get("message") or {}
-                    role = msg.get("role", "")
-                    content = str(msg.get("content") or "")
-                    tool_calls = msg.get("tool_calls") or []
-                    if tool_calls:
-                        names = [
-                            str((tc.get("function") or {}).get("name") or "") for tc in tool_calls
-                        ]
-                        summary = f"[{role}] 调用工具: {', '.join(names)}"
-                    elif role == "tool":
-                        summary = f"[tool] {content[:200]}"
-                    else:
-                        summary = f"[{role}] {content[:240]}"
-                elif etype in (
-                    "tool/executed",
-                    "branch/spawned",
-                    "branch/completed",
-                    "branch/signal",
-                    "subagent/started",
-                    "subagent/completed",
-                    "error",
-                ):
-                    summary = json.dumps(entry, ensure_ascii=False)[:260]
-                else:
-                    continue
-                events.append(
-                    {"seq": seq, "at": entry.get("at") or "", "kind": etype, "summary": summary}
-                )
-        next_since = seq
+    try:
+        raw_lines = list(store.iter_lines(child_id))
+    except (OSError, SessionError):
+        raw_lines = []
+    if raw_lines or store.exists(child_id):
+        lines = [raw.decode("utf-8", errors="replace") for raw in raw_lines]
     else:
-        next_since = since
+        # 会话不在当前 sessions_dir 时（旧快照指向外部路径）回退直接读文件
+        lines = []
+        fallback = Path(child_path_str) if child_path_str else None
+        if fallback is not None and fallback.is_file():
+            lines = fallback.read_text(encoding="utf-8", errors="replace").splitlines()
+    events: list[dict[str, Any]] = []
+    seq = 0
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        seq += 1
+        if seq <= since:
+            continue
+        etype = str(entry.get("type") or "")
+        summary = ""
+        if etype == "message":
+            msg = entry.get("message") or {}
+            role = msg.get("role", "")
+            content = str(msg.get("content") or "")
+            tool_calls = msg.get("tool_calls") or []
+            if tool_calls:
+                names = [
+                    str((tc.get("function") or {}).get("name") or "") for tc in tool_calls
+                ]
+                summary = f"[{role}] 调用工具: {', '.join(names)}"
+            elif role == "tool":
+                summary = f"[tool] {content[:200]}"
+            else:
+                summary = f"[{role}] {content[:240]}"
+        elif etype in (
+            "tool/executed",
+            "branch/spawned",
+            "branch/completed",
+            "branch/signal",
+            "subagent/started",
+            "subagent/completed",
+            "error",
+        ):
+            summary = json.dumps(entry, ensure_ascii=False)[:260]
+        else:
+            continue
+        events.append(
+            {"seq": seq, "at": entry.get("at") or "", "kind": etype, "summary": summary}
+        )
+    next_since = seq
     if tail > 0 and len(events) > tail:
         events = events[-tail:]
     return {

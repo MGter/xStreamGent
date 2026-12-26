@@ -850,12 +850,11 @@ def collect_children(
     for node in tree:
         cid = node["child_id"]
         try:
-            cpath = store.path_for(cid)
+            if not store.exists(cid):
+                continue
         except (SessionError, OSError):
             continue
-        if not cpath.is_file():
-            continue
-        cevents = read_jsonl(cpath)
+        cevents = store.read_events(cid)
         if not cevents:
             continue
         c_args_map = extract_call_args_map(cevents)

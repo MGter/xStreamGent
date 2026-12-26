@@ -1939,6 +1939,12 @@ class Agent:
                 summary["git_net_diff"] = git_net_diff
             self._last_turn_summary = summary
             session.record_telemetry("turn/completed", summary)
+            if session.store is not None and turn_status is not TurnStatus.CANCELLED:
+                # 回合结束顺手封存超过阈值的活跃明文段；失败不影响回合结果
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        asyncio.to_thread(session.store.seal_if_needed, session.id)
+                    )
             self._active_turn = prev_acc
             self._turn_did_edit = prev_did_edit
             self._turn_context_sig = prev_turn_ctx_sig
@@ -2494,6 +2500,10 @@ class Agent:
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
                 self._inject_interjections(session)
+                if session.store is not None:
+                    # 长回合中途活跃文件过大时强制封存（尝试独占锁，忙则跳过）
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(session.store.seal_if_massive, session.id)
                 # 历史接近预算时先把较早对话压成交接摘要（保留最近原文），
                 # 避免直接在请求里丢掉较早轮次；失败则退回下面的请求裁剪。
                 delta_tokens = (
