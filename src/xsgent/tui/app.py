@@ -42,6 +42,7 @@ from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.ask import AskOutcome, AskRequest, AskResponse
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode, confines_to_workspace
+from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.sandbox_linux import SandboxProvider, select_sandbox_provider
 from xsgent.agent.session import (
     ExternalChange,
@@ -55,6 +56,7 @@ from xsgent.agent.session import (
 )
 from xsgent.app import commands
 from xsgent.app.commands import CompletionContext
+from xsgent.app.inbox import InboxState, InboxStore, max_staged_seq
 from xsgent.app.turns import (
     download_command,
     effective_effort,
@@ -255,11 +257,17 @@ class StagedMessage:
     id: str
     text: str
     attachments: tuple[Attachment, ...] = ()
+    origin: str = "user"  # user | recovered（中断恢复条需用户确认，绝不自动发送）
+    note: str = ""
+    request_id: str = ""
 
     def display_text(self) -> str:
-        if not self.attachments:
-            return self.text
-        return f"{self.text} [附件×{len(self.attachments)}]".strip()
+        body = self.text
+        if self.attachments:
+            body = f"{self.text} [附件×{len(self.attachments)}]".strip()
+        if self.origin == "recovered":
+            return f"↺ [已中断恢复] {body}"
+        return body
 
 
 @dataclass(eq=False)
@@ -277,8 +285,11 @@ class SessionView:
     scroll: VerticalScroll | None = None
     worker: Worker[None] | None = None
     queue: deque[str | QueuedInput] = field(default_factory=deque)
+    queued_item_ids: deque[str] = field(default_factory=deque)
+    active_inbox_item: str = ""
     staged: list[StagedMessage] = field(default_factory=list)
     staged_seq: int = 0
+    recovered_notice: str = ""
     pending_attachments: list[Attachment] = field(default_factory=list)
     # 回合中插话：用户显式选择“直接插入”后，在下一次模型请求前交给模型（H6）
     interjections: deque[str] = field(default_factory=deque)
@@ -599,6 +610,7 @@ class XsgentApp(App[None]):
         self._store = store
         self._resumed = resumed
         self._views: dict[str, SessionView] = {}
+        self._inbox = InboxStore(store.directory)
         self._view = self._new_view(session, root, resumed=resumed)
         self._state = WorkspaceState.load(root)
         self._drafts = self._state.drafts
@@ -804,8 +816,95 @@ class XsgentApp(App[None]):
 
     def _new_view(self, session: Session, root: Path, *, resumed: bool) -> SessionView:
         view = SessionView(session, root, TuiRenderer(self, session), resumed=resumed)
+        self._load_inbox_into_view(view)
         self._views[session.id] = view
         return view
+
+    def _session_lease_held(self, session: Session) -> bool:
+        """当前会话是否正被其他进程持租约（本进程回合内的锁同样视为占用）。"""
+        if session.remote is not None:
+            return False
+        store = session.store if session.store is not None else self._store
+        return store.is_lease_held(session.id)
+
+    def _load_inbox_into_view(self, view: SessionView) -> None:
+        """打开会话时恢复收件箱：闭合断回合占位、降级残留项为待确认恢复条，绝不自动执行。"""
+        session = view.session
+        recovered: list[Any] = []
+        if session.remote is None and session.depth == 0:
+            # 与 Web 一致：用同一把租约覆盖同步、恢复与队列降级；被占用时完全不改。
+            with (
+                contextlib.suppress(SessionBusyError),
+                self._store.acquire_lease(session, activity="恢复收件箱"),
+            ):
+                session.sync_external()
+                report = recover_interrupted_session(session, persist=True, check_lease=False)
+                recovered = self._inbox.recover_to_staged(
+                    session.id, interrupted_claim=report.interrupted_claim
+                )
+        items = self._inbox.list_items(session.id, states=[InboxState.STAGED])
+        if items:
+            view.staged = [
+                StagedMessage(
+                    id=item.id,
+                    text=item.text,
+                    attachments=item.attachments,
+                    origin=item.origin,
+                    note=item.note,
+                    request_id=item.request_id,
+                )
+                for item in items
+            ]
+            view.staged_seq = max(view.staged_seq, max_staged_seq(view.staged))
+        if recovered:
+            view.recovered_notice = (
+                f"检测到上次回合中断/未完成遗留的 {len(recovered)} 条消息，"
+                "已放入暂存区并标记为已中断恢复，请手动确认发送或丢弃。"
+            )
+
+    def _persist_staged(self, view: SessionView) -> None:
+        self._inbox.save_staged(view.session.id, view.staged)
+
+    def _enqueue(self, view: SessionView, item: str | QueuedInput) -> str:
+        """把一条输入追加到内存队列并同步写入持久化收件箱。"""
+        text = item.text if isinstance(item, QueuedInput) else item
+        attachments = item.attachments if isinstance(item, QueuedInput) else ()
+        inbox_item = self._inbox.enqueue(view.session.id, text=text, attachments=attachments)
+        view.queue.append(item)
+        view.queued_item_ids.append(inbox_item.id)
+        return inbox_item.id
+
+    def _prepend_queue(self, view: SessionView, texts: Sequence[str]) -> None:
+        """把插话按原顺序放回队列头部，并同步写入持久化收件箱。"""
+        for text in reversed(list(texts)):
+            inbox_item = self._inbox.enqueue(view.session.id, text=text)
+            view.queue.appendleft(text)
+            view.queued_item_ids.appendleft(inbox_item.id)
+
+    def _pop_queue(self, view: SessionView) -> tuple[str | QueuedInput, str]:
+        """弹出队首输入并标记对应持久化条目为 claimed。"""
+        if not view.queue:
+            return "", ""
+        item = view.queue.popleft()
+        item_id = view.queued_item_ids.popleft() if view.queued_item_ids else ""
+        if item_id:
+            self._inbox.claim_item(view.session.id, item_id)
+        return item, item_id
+
+    def _clear_queue(self, view: SessionView) -> None:
+        """清空队列并删除对应未消费的持久化排队条目。"""
+        for item_id in view.queued_item_ids:
+            self._inbox.remove(view.session.id, item_id)
+        view.queue.clear()
+        view.queued_item_ids.clear()
+
+    @staticmethod
+    def _first_auto_staged_index(view: SessionView) -> int | None:
+        """仅自动发送用户暂存的条目；恢复条必须由用户手动确认。"""
+        for index, item in enumerate(view.staged):
+            if item.origin != "recovered":
+                return index
+        return None
 
     def _attach_scroll(self, view: SessionView) -> VerticalScroll:
         """给会话创建自己的对话区（由调用方挂到 #transcript 里）。"""
@@ -944,6 +1043,9 @@ class XsgentApp(App[None]):
             await self._replay()
         else:
             await self._mount_system_prompt()
+        if self._view.recovered_notice:
+            self._view.renderer.warning(self._view.recovered_notice)
+            self._view.recovered_notice = ""
         self._prompt = self.query_one(PromptInput)
         self._panels = {
             "sessions": self.query_one("#session-pane"),
@@ -1001,6 +1103,7 @@ class XsgentApp(App[None]):
             await view.renderer.aclose()
         if self._extensions is not None:
             await self._extensions.aclose()
+        self._inbox.close()
         for panel in self.query(TerminalPanel):
             await panel.aclose()
         if not self._panels:
@@ -1178,9 +1281,7 @@ class XsgentApp(App[None]):
                 self._refresh_metrics_panel(metrics)
         self._refresh_attachment_bar()
 
-    def _refresh_metrics_panel(
-        self, panel: MetricsPanel, *, live_tok_per_s: float = 0.0
-    ) -> None:
+    def _refresh_metrics_panel(self, panel: MetricsPanel, *, live_tok_per_s: float = 0.0) -> None:
         from xsgent import model_catalog
         from xsgent.config import find_model_price
 
@@ -1605,9 +1706,7 @@ class XsgentApp(App[None]):
     def move_workspace(self, cwd: str, delta: int) -> None:
         if self._session_sort != "workspace":
             return
-        updated = move_workspace_order(
-            self._workspace_order, self._visible_workspaces, cwd, delta
-        )
+        updated = move_workspace_order(self._workspace_order, self._visible_workspaces, cwd, delta)
         if updated is None:
             return
         self._workspace_order = updated
@@ -1746,9 +1845,7 @@ class XsgentApp(App[None]):
 
     @on(events.Click, "#right-collapse")
     def right_collapse_clicked(self) -> None:
-        if any(
-            self._panels[name].display for name in ("files", "git", "agents", "metrics")
-        ):
+        if any(self._panels[name].display for name in ("files", "git", "agents", "metrics")):
             self._collapse_right()
 
     @on(events.Click, ".right-tab")
@@ -2341,6 +2438,9 @@ class XsgentApp(App[None]):
             await self._reset_transcript_for_new_session(resumed=resumed)
         else:
             self.scroll_to_end(force=True)
+        if fresh and view.recovered_notice:
+            view.renderer.warning(view.recovered_notice)
+            view.recovered_notice = ""
         if previous is not view:
             await self._discard_if_blank(previous)
         await self._prune_views()
@@ -2682,31 +2782,56 @@ class XsgentApp(App[None]):
         view: SessionView,
         text: str,
         attachments: tuple[Attachment, ...] = (),
+        *,
+        origin: str = "user",
+        note: str = "",
+        request_id: str = "",
     ) -> StagedMessage:
         """把消息放进暂存区：不直接插入当前回合，本轮正常结束后自动按顺序提交。"""
         view.staged_seq += 1
-        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
+        item = StagedMessage(
+            id=f"stg_{view.staged_seq}",
+            text=text,
+            attachments=attachments,
+            origin=origin,
+            note=note,
+            request_id=request_id,
+        )
         view.staged.append(item)
+        self._persist_staged(view)
         if view is self._view:
             self._refresh_staged_bar()
         self.refresh_sessions()
         return item
 
-    def _pop_staged(self, view: SessionView, item_id: str) -> StagedMessage | None:
+    def _pop_staged(
+        self,
+        view: SessionView,
+        item_id: str,
+        *,
+        keep_claimed: bool = False,
+    ) -> StagedMessage | None:
         for index, item in enumerate(view.staged):
             if item.id == item_id:
-                return view.staged.pop(index)
+                popped = view.staged.pop(index)
+                if keep_claimed:
+                    self._inbox.claim_item(view.session.id, popped.id)
+                else:
+                    self._inbox.remove(view.session.id, popped.id)
+                self._persist_staged(view)
+                return popped
         return None
 
     def on_staged_bar_triggered(self, event: StagedBar.Triggered) -> None:
         """处理暂存区按钮点击：↑ 直接插入/发送，✎ 放回输入框编辑，✕ 删除。"""
         view = self._view
-        item = self._pop_staged(view, event.item_id)
+        idle_start = event.action == "inject" and not view.running
+        item = self._pop_staged(view, event.item_id, keep_claimed=idle_start)
         if item is None:
             return
         if event.action == "inject":
             if item.attachments and view.running:
-                view.queue.append(QueuedInput(item.text, item.attachments))
+                self._enqueue(view, QueuedInput(item.text, item.attachments))
                 view.renderer.info(
                     f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
                 )
@@ -2714,10 +2839,16 @@ class XsgentApp(App[None]):
                 view.interjections.append(item.text)
                 view.renderer.info(f"直接插入（下一次模型请求前送达）：{item.text}")
             elif view.running:
-                view.queue.append(item.text)
+                self._enqueue(view, item.text)
                 view.renderer.info(f"当前正在执行命令，已排队等待结束后执行：{item.text}")
             else:
-                self._start_input(view, item.text, attachments=item.attachments)
+                self._start_input(
+                    view,
+                    item.text,
+                    attachments=item.attachments,
+                    request_id=item.request_id,
+                    inbox_item_id=item.id,
+                )
         elif event.action == "take":
             if item.attachments:
                 view.pending_attachments.extend(item.attachments)
@@ -2753,7 +2884,7 @@ class XsgentApp(App[None]):
         if view.interjections:
             # 回合结束前没来得及送达的插话：按顺序排到队首，作为下一条输入
             if view.state != "cancelled":
-                view.queue.extendleft(reversed(view.interjections))
+                self._prepend_queue(view, view.interjections)
             view.interjections.clear()
         _log.info(
             "任务结束 session=%s 状态=%s 耗时%.2fs 后台=%s 剩余排队=%d",
@@ -2768,7 +2899,8 @@ class XsgentApp(App[None]):
             return
         background = view is not self._view
         next_queued = bool(view.queue and view.state != "cancelled")
-        next_staged = bool(not next_queued and view.staged and view.state == "done")
+        auto_staged_index = self._first_auto_staged_index(view) if view.state == "done" else None
+        next_staged = not next_queued and auto_staged_index is not None
         will_continue = next_queued or next_staged
         if background and view.state in ("done", "failed") and not will_continue:
             view.unread = True
@@ -2776,14 +2908,27 @@ class XsgentApp(App[None]):
             verdict = "出错" if view.state == "failed" else "已完成"
             self.notify(f"后台会话「{title}」{verdict}")
         if next_queued:
-            nxt = view.queue.popleft()
+            nxt, item_id = self._pop_queue(view)
             if isinstance(nxt, QueuedInput):
-                self._start_input(view, nxt.text, attachments=nxt.attachments)
+                self._start_input(
+                    view,
+                    nxt.text,
+                    attachments=nxt.attachments,
+                    inbox_item_id=item_id,
+                )
             else:
-                self._start_input(view, nxt)
-        elif next_staged:
-            nxt_staged = view.staged.pop(0)
-            self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
+                self._start_input(view, str(nxt), inbox_item_id=item_id)
+        elif next_staged and auto_staged_index is not None:
+            nxt_staged = view.staged.pop(auto_staged_index)
+            self._inbox.claim_item(view.session.id, nxt_staged.id)
+            self._persist_staged(view)
+            self._start_input(
+                view,
+                nxt_staged.text,
+                attachments=nxt_staged.attachments,
+                request_id=nxt_staged.request_id,
+                inbox_item_id=nxt_staged.id,
+            )
         elif view.asked and view.state == "done" and self._settings.suggest_next:
             self._start_suggestions(view)
         if not background:
@@ -2859,7 +3004,7 @@ class XsgentApp(App[None]):
             return
         if view.running:
             # 斜杠命令等：排队，跑完自动执行（和 Claude Code 一样）
-            view.queue.append(text)
+            self._enqueue(view, text)
             view.renderer.info(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
             self.refresh_sessions()
             return
@@ -2952,6 +3097,8 @@ class XsgentApp(App[None]):
         text: str,
         *,
         attachments: Sequence[Attachment] = (),
+        request_id: str = "",
+        inbox_item_id: str = "",
     ) -> None:
         """在 view 的会话里开始执行一条输入（提问或斜杠命令），不阻塞界面。"""
         att_tuple = tuple(attachments)
@@ -2966,9 +3113,10 @@ class XsgentApp(App[None]):
         view.state = "running"
         view.started_at = time.monotonic()
         view.asked = bool(att_tuple) or not text.startswith("/")
+        view.active_inbox_item = inbox_item_id
         self._clear_suggestions(view)
         view.worker = self.run_worker(
-            self._run_input(view, text, attachments=att_tuple),
+            self._run_input(view, text, attachments=att_tuple, request_id=request_id),
             name=f"turn:{view.session.id}",
             group=f"turn:{view.session.id}",
             exit_on_error=False,
@@ -3016,7 +3164,7 @@ class XsgentApp(App[None]):
         if view.running:
             dropped = len(view.queue)
             _log.info("中断 session=%s 丢弃排队=%d", view.session.id, dropped)
-            view.queue.clear()  # 中断时一并丢弃排队输入，避免中断后又自动跑起来
+            self._clear_queue(view)  # 中断时一并丢弃排队输入，避免中断后又自动跑起来
             view.interjections.clear()
             if view.worker is not None:
                 view.worker.cancel()
@@ -3070,6 +3218,7 @@ class XsgentApp(App[None]):
         swarm_budget: int | None = None,
         swarm_context: Any = None,
         read_only_turn: bool = False,
+        request_id: str = "",
     ) -> None:
         """在 view 的会话里跑一个 Agent 回合（渲染到它自己的对话区）。"""
         renderer = view.renderer
@@ -3090,11 +3239,11 @@ class XsgentApp(App[None]):
                 web_search=self._settings.web_search,
                 additional_roots=self._settings.additional_dirs,
             )
-            turn_kwargs = swarm_kwargs(
-                swarm_workers, budget=swarm_budget, context=swarm_context
-            )
+            turn_kwargs = swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context)
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
+            if request_id:
+                turn_kwargs["request_id"] = request_id
             await _run_agent_turn(
                 self._settings,
                 question,
@@ -3127,14 +3276,16 @@ class XsgentApp(App[None]):
         text: str,
         *,
         attachments: Sequence[Attachment] = (),
+        request_id: str = "",
     ) -> None:
         """worker 主体：执行一条输入，结束后收尾（排队的下一条由 _turn_finished 启动）。"""
         keep_going = True
+        inbox_session_id = view.session.id
         try:
             if not attachments and text.startswith("/"):
                 keep_going = await self._execute_slash(view, text)
             else:
-                await self._execute_turn(view, text, attachments=attachments)
+                await self._execute_turn(view, text, attachments=attachments, request_id=request_id)
             if view.state == "running":
                 view.state = "done"
         except asyncio.CancelledError:
@@ -3145,6 +3296,9 @@ class XsgentApp(App[None]):
             _log.exception("任务内部错误 session=%s", view.session.id)
             view.renderer.error(f"内部错误：{exc!r}，详情见 ~/.xsgent/logs/xsgent.log")
         finally:
+            if view.active_inbox_item:
+                self._inbox.complete(inbox_session_id, view.active_inbox_item)
+                view.active_inbox_item = ""
             await view.renderer.idle()
             view.worker = None
             self._turn_finished(view, keep_going=keep_going)
@@ -3201,16 +3355,30 @@ class XsgentApp(App[None]):
             self._settings = persona.with_saved_identity(self._settings)
             self.query_one(PromptInput)._settings = self._settings
         if session is not previous_session:
-            # /clear 等命令换了新会话：这个 view 改为承载新会话
+            # /clear 等命令换了新会话：这个 view 改为承载新会话；旧会话的暂存留在其持久化记录里，
+            # 未消费队列迁到新会话，避免旧队列/暂存挂在新会话名下被后续回合误发送。
+            old_queue = list(view.queue)
+            old_ids = list(view.queued_item_ids)
+            view.queue.clear()
+            view.queued_item_ids.clear()
+            for old_id in old_ids:
+                self._inbox.remove(previous_session.id, old_id)
+            view.staged.clear()
+            view.staged_seq = 0
+            view.active_inbox_item = ""
+            view.recovered_notice = ""
             self._views.pop(previous_session.id, None)
             view.session = session
             view.resumed = False
             self._views[session.id] = view
+            for queued in old_queue:
+                self._enqueue(view, queued)
             view.renderer.set_names(user_name=session.user_name, agent_name=session.agent_name)
             await view.renderer.idle()
             if view is self._view:
                 self._resumed = False
                 await self._reset_transcript_for_new_session()
+                self._refresh_staged_bar()
         return keep_going
 
     async def _reset_transcript_for_new_session(self, *, resumed: bool = False) -> None:

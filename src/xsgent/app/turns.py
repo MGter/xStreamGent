@@ -365,6 +365,7 @@ async def run_agent_turn(
     llm_cls: LLMFactory | None = None,
     is_interactive: Callable[[], bool] | None = None,
     unlocked_runner: Callable[..., Awaitable[str | None]] | None = None,
+    request_id: str = "",
 ) -> str | None:
     """运行一个回合前先占住会话（跨进程租约），并同步别处（TUI / Web / 命令行）写入的改动。
 
@@ -391,6 +392,8 @@ async def run_agent_turn(
                 "output_schema": output_schema,
                 **extra_kwargs,
             }
+            if request_id:
+                runner_kwargs["request_id"] = request_id
             if ask_responders is not None:
                 # 兼容旧 hook（如 cli._run_agent_turn_unlocked）尚未声明 ask_responders 参数；
                 # ask_responders=None 时省略关键字，行为仍由 unlocked 侧回退规则决定。
@@ -417,6 +420,7 @@ async def run_agent_turn(
             output_schema=output_schema,
             llm_cls=llm_cls,
             is_interactive=is_interactive,
+            request_id=request_id,
             **extra_kwargs,
         )
     finally:
@@ -444,6 +448,7 @@ async def run_agent_turn_unlocked(
     on_schedules_changed: Callable[[], None] | None = None,
     llm_cls: LLMFactory | None = None,
     is_interactive: Callable[[], bool] | None = None,
+    request_id: str = "",
 ) -> str | None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
@@ -623,6 +628,7 @@ async def run_agent_turn_unlocked(
             question,
             attachments=attachments,
             trigger="swarm_preset" if swarm_workers is not None else None,
+            request_id=request_id,
             **swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context),
         )
         completed = True

@@ -35,10 +35,11 @@ import tempfile  # 判断 /tmp 等临时工作区
 import threading  # 保护索引与会话缓存并发访问
 from collections import OrderedDict
 from dataclasses import dataclass, field, fields  # 定义数据类
-from datetime import datetime  # 创建时间戳
+from datetime import UTC, datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
-from typing import TYPE_CHECKING, Any, cast  # Any=任意类型；cast=类型检查器断言
+from typing import TYPE_CHECKING, Any, Literal, cast  # Any=任意类型；cast=类型检查器断言
 
+from xsgent.agent.context_snapshots import redact_snapshot_text
 from xsgent.agent.goal import (
     GoalState,
     GoalStatus,
@@ -393,6 +394,32 @@ def normalize_session_title(value: str) -> str:
     return cleaned
 
 
+TurnOutcome = Literal["completed", "cancelled", "failed", "interrupted"]
+_TURN_OUTCOMES = frozenset({"completed", "cancelled", "failed", "interrupted"})
+
+
+def _utc_now_iso() -> str:
+    """UTC ISO-8601 秒级时间戳（以 Z 结尾），用于回合占位/收尾事件。"""
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _turn_user_preview(text: str) -> str:
+    """将用户输入压成单行并脱敏后截取前 200 字，作为恢复提示预览。"""
+    flat = " ".join((text or "").split())
+    return redact_snapshot_text(flat)[:200]
+
+
+@dataclass(frozen=True)
+class TurnClaim:
+    """一次正式回合执行前的写前占位记录，用于崩溃后精确识别中断点。"""
+
+    turn_id: str
+    request_id: str
+    user_preview: str
+    started_at: str
+    pid: int
+
+
 @dataclass
 class Session:
     """一个会话：消息历史 + 累计用量 + 持久化位置。"""
@@ -479,6 +506,8 @@ class Session:
     )
     # 当前正在执行的回合 ID（由 Agent.run 设置，用于把本回合的事件串成树）
     active_turn_id: str | None = field(default=None, repr=False, compare=False)
+    # 最近一次尚未收尾的正式回合占位（turn/claim 事件重放结果）
+    active_turn_claim: TurnClaim | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         # 直接带 messages 构造的会话（测试/外部）把现有消息都当成原始消息
@@ -624,6 +653,55 @@ class Session:
         """清空会话冻结的系统提示词快照，下一回合将重新采集并重建前缀缓存。"""
         self._reset_prompt_snapshots()
         self.record_telemetry("session/prompt_snapshots_cleared", {"reason": reason})
+
+    def claim_turn(
+        self,
+        *,
+        turn_id: str,
+        request_id: str = "",
+        user_preview: str = "",
+    ) -> TurnClaim:
+        """记录一次正式回合的写前占位（仅主会话落盘）；返回占位对象供收尾配对。"""
+        claim = TurnClaim(
+            turn_id=turn_id,
+            request_id=request_id,
+            user_preview=_turn_user_preview(user_preview),
+            started_at=_utc_now_iso(),
+            pid=os.getpid(),
+        )
+        if self.depth != 0:
+            return claim
+        self.active_turn_claim = claim
+        self.append_audit_event(
+            {
+                "type": "turn/claim",
+                "turn_id": claim.turn_id,
+                "request_id": claim.request_id,
+                "user_preview": claim.user_preview,
+                "started_at": claim.started_at,
+                "pid": claim.pid,
+            }
+        )
+        return claim
+
+    def finish_turn(self, turn_id: str, *, outcome: TurnOutcome) -> None:
+        """闭合一次正式回合占位（严格按 turn_id 配对；不匹配或重复调用均忽略）。"""
+        if outcome not in _TURN_OUTCOMES:
+            raise ValueError(f"不支持的回合结束结果：{outcome!r}")
+        if self.depth != 0:
+            return
+        claim = self.active_turn_claim
+        if claim is None or claim.turn_id != turn_id:
+            return
+        self.active_turn_claim = None
+        self.append_audit_event(
+            {
+                "type": "turn/finish",
+                "turn_id": turn_id,
+                "outcome": outcome,
+                "finished_at": _utc_now_iso(),
+            }
+        )
 
     def record_usage(
         self,
@@ -1145,6 +1223,8 @@ _RUN_EVENT_TYPES = frozenset(
     {
         "message",
         "turn/started",
+        "turn/claim",
+        "turn/finish",
         "turn/completed",
         "tool/executed",
         "subagent/started",
@@ -1224,9 +1304,7 @@ class _IndexEntry:
             return 1 + max(0, self.raw_message_count - self.compaction_boundary)
         return self.raw_message_count
 
-    def to_summary(
-        self, session_id: str, modified_at: float, *, tz: Any = None
-    ) -> SessionSummary:
+    def to_summary(self, session_id: str, modified_at: float, *, tz: Any = None) -> SessionSummary:
         dt = (
             datetime.fromtimestamp(modified_at, tz=tz)
             if tz is not None
@@ -1458,6 +1536,7 @@ class _ReplayState:
     has_run: bool = False
     last_run_at: float | None = None
     line_count: int = 0
+    active_turn_claim: TurnClaim | None = None
 
     def _reset_prompt_snapshots(self) -> None:
         self.environment_snapshot = None
@@ -1519,6 +1598,7 @@ class _ReplayState:
             has_run=self.has_run,
             last_run_at=self.last_run_at,
             line_count=self.line_count,
+            active_turn_claim=self.active_turn_claim,
         )
 
     def apply_bytes(self, data: bytes, path: Path) -> None:
@@ -1682,6 +1762,31 @@ class _ReplayState:
                 dur = _optional_nonneg_int(event.get("duration_ms"))
                 if isinstance(call_id, str) and call_id and dur is not None:
                     self.tool_durations_ms[call_id] = dur
+            elif kind == "turn/claim":
+                raw_turn_id = event.get("turn_id")
+                if isinstance(raw_turn_id, str) and raw_turn_id:
+                    raw_request_id = event.get("request_id")
+                    raw_preview = event.get("user_preview")
+                    raw_started_at = event.get("started_at")
+                    raw_pid = event.get("pid")
+                    self.active_turn_claim = TurnClaim(
+                        turn_id=raw_turn_id,
+                        request_id=raw_request_id if isinstance(raw_request_id, str) else "",
+                        user_preview=raw_preview if isinstance(raw_preview, str) else "",
+                        started_at=raw_started_at if isinstance(raw_started_at, str) else "",
+                        pid=raw_pid
+                        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool)
+                        else 0,
+                    )
+            elif kind == "turn/finish":
+                finish_turn_id = event.get("turn_id")
+                if (
+                    self.active_turn_claim is not None
+                    and isinstance(finish_turn_id, str)
+                    and finish_turn_id
+                    and self.active_turn_claim.turn_id == finish_turn_id
+                ):
+                    self.active_turn_claim = None
             elif kind == "turn/completed":
                 timing = event.get("timing_ms")
                 if isinstance(timing, dict):
@@ -1936,6 +2041,7 @@ class _ReplayState:
             compaction_boundary=self.compaction_boundary,
             compaction_summary=self.compaction_summary,
             compaction_count=self.compaction_count,
+            active_turn_claim=self.active_turn_claim,
             store=store,
             path=path,
         )
@@ -2013,9 +2119,7 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
                 is_child=True,
                 created_at=str(first_ev.get("created_at", "")),
                 cwd=str(first_ev.get("cwd", "")),
-                remote=first_ev.get("remote")
-                if isinstance(first_ev.get("remote"), str)
-                else None,
+                remote=first_ev.get("remote") if isinstance(first_ev.get("remote"), str) else None,
             )
 
     # 根会话：仅解析影响摘要与合法性的行，高频大体积的普通 message / 遥测行快速计数跳过
@@ -2064,13 +2168,9 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
         try:
             event = loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return _IndexEntry(
-                mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-            )
+            return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
         if not isinstance(event, dict) or "type" not in event:
-            return _IndexEntry(
-                mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-            )
+            return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
         kind = event.get("type")
         if _is_run_event_kind(kind, event):
             has_run = True
@@ -2145,9 +2245,7 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
     is_child = False
     if raw_parent is not None:
         if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
-            return _IndexEntry(
-                mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-            )
+            return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
         is_child = True
     return _IndexEntry(
         mtime_ns=st.st_mtime_ns,
@@ -2579,11 +2677,7 @@ class SessionStore:
         """找最近使用的会话；给了 cwd 就只找创建时机器与工作目录都相同的会话。"""
         summaries = self.list_sessions(include_temp=cwd is not None and is_temp_workspace(cwd))
         if cwd is not None:
-            wanted = (
-                f"{remote}{cwd}"
-                if remote is not None
-                else str(_resolve_path_cached(str(cwd)))
-            )
+            wanted = f"{remote}{cwd}" if remote is not None else str(_resolve_path_cached(str(cwd)))
             summaries = [summary for summary in summaries if summary.workspace_key == wanted]
         if not summaries:
             where = f"（工作目录 {cwd}）" if cwd is not None else ""

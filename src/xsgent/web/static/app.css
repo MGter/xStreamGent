@@ -2968,6 +2968,8 @@ summary { cursor: pointer; }
 .user-image-thumb:hover { border-color: var(--primary); }
 .user-image-thumb img { display: block; max-width: 220px; max-height: 180px; width: auto; height: auto; object-fit: cover; }
 .staged-att-tag { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); font-size: 11px; vertical-align: middle; }
+.staged-recovered-badge { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, #d29922 22%, transparent); color: #d29922; font-size: 11px; vertical-align: middle; }
+.staged-item.is-recovered { background: color-mix(in srgb, #d29922 8%, transparent); }
 dialog.image-lightbox { padding: 0; border: none; background: transparent; max-width: 92vw; max-height: 92vh; overflow: visible; }
 dialog.image-lightbox::backdrop { background: rgb(0 0 0 / .78); backdrop-filter: blur(4px); }
 dialog.image-lightbox img { display: block; max-width: 92vw; max-height: 92vh; border-radius: 12px; box-shadow: 0 12px 48px rgb(0 0 0 / .55); }

@@ -28,6 +28,7 @@ from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.ask import AskOutcome, AskRequest, AskResponse, normalize_response
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
+from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.sandbox_linux import SandboxProvider
 from xsgent.agent.session import (
     ExternalChange,
@@ -46,6 +47,7 @@ from xsgent.app import providers as provider_service
 from xsgent.app import scheduler as sched
 from xsgent.app.audit import diff_context_snapshots
 from xsgent.app.commands import CompletionContext
+from xsgent.app.inbox import InboxState, InboxStore, max_staged_seq
 from xsgent.app.preferences import (
     last_session,
     load_collapsed_workspaces,
@@ -132,7 +134,6 @@ from xsgent.remote.registry import RemoteSandboxInfo
 from xsgent.remote.target import RemoteTarget
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool
 from xsgent.terminal import parse_ssh_destination, ssh_config_hosts
-from xsgent.web.idempotency import InputIdempotencyStore
 from xsgent.web.preview import (
     BINARY_PREVIEW_KINDS,
     PreviewError,
@@ -141,7 +142,6 @@ from xsgent.web.preview import (
     preview_kind,
 )
 from xsgent.web.snapshot_cache import WebSnapshotCache
-from xsgent.web.staged_store import WebStagedStore, max_staged_seq
 from xsgent.web.transcript import Item, WebRenderer, relative_label, replay_items
 
 _log = get_logger(__name__)
@@ -254,9 +254,18 @@ class StagedMessage:
     id: str
     text: str
     attachments: tuple[Attachment, ...] = ()
+    origin: str = "user"  # user | recovered（中断恢复条需用户确认，绝不自动发送）
+    note: str = ""
+    request_id: str = ""
 
     def payload(self) -> dict[str, Any]:
-        data: dict[str, Any] = {"id": self.id, "text": self.text}
+        data: dict[str, Any] = {
+            "id": self.id,
+            "text": self.text,
+            "origin": self.origin,
+        }
+        if self.note:
+            data["note"] = self.note
         if self.attachments:
             data["attachmentCount"] = len(self.attachments)
             data["attachmentNames"] = [item.name for item in self.attachments]
@@ -273,6 +282,8 @@ class View:
     renderer: WebRenderer
     task: asyncio.Task[None] | None = None
     queue: deque[str | QueuedInput] = field(default_factory=deque)
+    queued_item_ids: deque[str] = field(default_factory=deque)
+    active_inbox_item: str = ""
     queue_paused: bool = False
     cancelling: bool = False  # 正在取消当前 task：期间新插话只能降级入队，不能写 interjections
     pending_after_cancel: bool = False  # 取消期间且无旧暂停队列时新到达的消息，取消完成后自动跑
@@ -420,19 +431,22 @@ class View:
                 kind = "thinking"
             raw_label = str(st.get("label") or "")
             label = (
-                "评估目标"
-                if raw_label == "评估目标"
-                else _LIVE_PHASE_LABELS.get(kind, "运行中")
+                "评估目标" if raw_label == "评估目标" else _LIVE_PHASE_LABELS.get(kind, "运行中")
             )
             detail = str(st.get("detail") or "")
-            if not detail and self.renderer.last_call is not None and kind in (
-                "reading",
-                "searching",
-                "editing",
-                "executing",
-                "verifying",
-                "delegating",
-                "waiting",
+            if (
+                not detail
+                and self.renderer.last_call is not None
+                and kind
+                in (
+                    "reading",
+                    "searching",
+                    "editing",
+                    "executing",
+                    "verifying",
+                    "delegating",
+                    "waiting",
+                )
             ):
                 detail = self.renderer.last_call.name
             return {
@@ -618,8 +632,7 @@ class Hub:
         self._interactive_opens = 0
         self._last_task_status_sig: dict[str, tuple[Any, ...]] = {}
         self._snapshot_cache = WebSnapshotCache(store.directory)
-        self._staged_store = WebStagedStore(store.directory)
-        self._idempotency = InputIdempotencyStore(store.directory)
+        self._inbox = InboxStore(store.directory)
         self._ops: dict[str, Callable[[Client, dict[str, Any]], Awaitable[Any]]] = {
             name.removeprefix("op_").replace("__", "."): getattr(self, name)
             for name in dir(self)
@@ -705,12 +718,12 @@ class Hub:
     async def aclose(self) -> None:
         for view in self.views.values():
             view.queue.clear()
+            view.queued_item_ids.clear()
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._snapshot_cache.close()
-        self._staged_store.close()
-        self._idempotency.close()
+        self._inbox.close()
         if self._extensions is not None:
             await self._extensions.aclose()
         for workspace in (self._pending_remote, remote_active.active()):
@@ -885,12 +898,24 @@ class Hub:
             return await inflight
 
         async def _load_and_build() -> View:
-            def _load_bundle() -> tuple[Session, list[Item]]:
+            def _load_bundle() -> tuple[Session, list[Item], list[Any]]:
                 loaded = self.store.load(session_id)
-                replayed = WebRenderer.build_replay_items(loaded)
-                return loaded, replayed
+                recovered: list[Any] = []
+                if loaded.remote is None and loaded.depth == 0:
+                    # 用同一把租约覆盖重放和队列降级，不能只在恢复前探测锁是否空闲。
+                    with contextlib.suppress(SessionBusyError), self.store.acquire_lease(
+                        loaded, activity="恢复收件箱"
+                    ):
+                        loaded.sync_external()
+                        report = recover_interrupted_session(
+                            loaded, persist=True, check_lease=False
+                        )
+                        recovered = self._inbox.recover_to_staged(
+                            loaded.id, interrupted_claim=report.interrupted_claim
+                        )
+                return loaded, WebRenderer.build_replay_items(loaded), recovered
 
-            session, prebuilt = await asyncio.to_thread(_load_bundle)
+            session, prebuilt, recovered = await asyncio.to_thread(_load_bundle)
             problem = workspace_problem(session)
             if problem is not None:
                 extra = {}
@@ -907,19 +932,27 @@ class Hub:
                 prebuilt_items=prebuilt,
                 suppress_publish=True,
             )
-            restored = await asyncio.to_thread(
-                self._staged_store.load,
+            items = await asyncio.to_thread(
+                self._inbox.list_items,
                 session.id,
-                uploads_dir=xsgent_home() / "uploads" / session.id,
-                root=created_view.root,
+                states=[InboxState.STAGED],
             )
-            if restored:
-                # 仅恢复暂存内容，绝不自动启动执行
+            if items:
+                # 仅恢复为待确认暂存，绝不自动启动执行；recovered 条目标记徽标隔离自动发送
                 created_view.staged = [
-                    StagedMessage(id=rec.id, text=rec.text, attachments=rec.attachments)
-                    for rec in restored
+                    StagedMessage(
+                        id=item.id,
+                        text=item.text,
+                        attachments=item.attachments,
+                        origin=item.origin,
+                        note=item.note,
+                        request_id=item.request_id,
+                    )
+                    for item in items
                 ]
-                created_view.staged_seq = max(created_view.staged_seq, max_staged_seq(restored))
+                created_view.staged_seq = max(
+                    created_view.staged_seq, max_staged_seq(created_view.staged)
+                )
             try:
                 if session.messages:
                     print_permission_warning(
@@ -934,6 +967,11 @@ class Hub:
                     await self._mount_system_prompt(created_view)
             finally:
                 publishing[0] = True
+            if recovered:
+                created_view.renderer.warning(
+                    f"检测到上次回合中断/未完成遗留的 {len(recovered)} 条消息，"
+                    "已放入暂存区并标记为已从中断恢复，请手动确认发送或丢弃。"
+                )
             return created_view
 
         task = asyncio.create_task(_load_and_build())
@@ -973,7 +1011,7 @@ class Hub:
         if view.busy or self._viewed(view) or not self.store.discard_if_blank(view.session):
             return False
         self._cancel_suggestions(view)
-        self._staged_store.delete(view.session.id)
+        self._inbox.delete_session(view.session.id)
         self.views.pop(view.session.id, None)
         return True
 
@@ -1367,9 +1405,7 @@ class Hub:
         raw_agent = args.get("agentName")
         try:
             new_user = (
-                prev_user
-                if raw_user is None
-                else normalize_display_name(str(raw_user), "用户名称")
+                prev_user if raw_user is None else normalize_display_name(str(raw_user), "用户名称")
             )
             new_agent = (
                 prev_agent
@@ -1381,9 +1417,7 @@ class Hub:
 
         names_changed = new_user != prev_user or new_agent != prev_agent
         if names_changed:
-            await asyncio.to_thread(
-                persona.save_identity, user_name=new_user, agent_name=new_agent
-            )
+            await asyncio.to_thread(persona.save_identity, user_name=new_user, agent_name=new_agent)
             self.base = self.base.model_copy(
                 update={"user_name": new_user, "agent_name": new_agent}
             )
@@ -1412,9 +1446,7 @@ class Hub:
 
         user_profile = args.get("userProfile")
         if isinstance(user_profile, str):
-            await asyncio.to_thread(
-                persona.write_text, persona.user_profile_path(), user_profile
-            )
+            await asyncio.to_thread(persona.write_text, persona.user_profile_path(), user_profile)
         soul = args.get("soul")
         if isinstance(soul, str):
             await asyncio.to_thread(persona.write_text, persona.soul_path(), soul)
@@ -1437,9 +1469,7 @@ class Hub:
             or not isinstance(layout.get("panes"), list)
         ):
             raise HubError("参数 layout 必须包含 root 与 panes 列表")
-        await asyncio.to_thread(
-            save_web_panel, session_id, {"open": open_val, "layout": layout}
-        )
+        await asyncio.to_thread(save_web_panel, session_id, {"open": open_val, "layout": layout})
         return {"ok": True}
 
     async def op_sessions__list(self, client: Client, args: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1512,7 +1542,7 @@ class Hub:
             ino=st.st_ino,
             settings_sig=self._snapshot_settings_sig(),
         )
-        if cached is None:
+        if cached is None or self._inbox.has_unsettled(session_id):
             return None
         meta = cached.get("meta")
         if not isinstance(meta, dict) or meta.get("remote") is not None:
@@ -1521,9 +1551,8 @@ class Hub:
         if not isinstance(root_str, str) or not Path(root_str).is_dir():
             return None
         snapshot = {**cached, "streamRev": int(cached.get("streamRev") or 0)}
-        staged_summary = self._staged_store.load_summary(session_id)
-        if staged_summary:
-            snapshot["meta"] = {**meta, "staged": staged_summary}
+        staged_summary = self._inbox.list_staged_summaries(session_id)
+        snapshot["meta"] = {**meta, "staged": staged_summary}
         return snapshot
 
     async def op_session__open(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -1560,9 +1589,7 @@ class Hub:
                 self._prune()
                 if discarded:
                     self._changed()
-                self._spawn(
-                    self._open(session_id, cache_snapshot=False), f"hydrate-{session_id}"
-                )
+                self._spawn(self._open(session_id, cache_snapshot=False), f"hydrate-{session_id}")
                 if known_version is not None and disk_snap.get("version") == known_version:
                     return {
                         "unchanged": True,
@@ -1577,9 +1604,7 @@ class Hub:
                 return disk_snap
 
         view = await self._open(session_id)
-        return self._show(
-            client, view, args, list_changed=created, known_version=known_version
-        )
+        return self._show(client, view, args, list_changed=created, known_version=known_version)
 
     async def op_session__prefetch(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
         """悬停预取会话快照：在后台预热服务端 View 并返回快照，不订阅事件也不改当前视图。"""
@@ -1594,9 +1619,7 @@ class Hub:
         if session_id not in self.views:
             disk_snap = self._try_disk_snapshot(session_id)
             if disk_snap is not None:
-                self._spawn(
-                    self._open(session_id, cache_snapshot=False), f"hydrate-{session_id}"
-                )
+                self._spawn(self._open(session_id, cache_snapshot=False), f"hydrate-{session_id}")
                 if known_version is not None and disk_snap.get("version") == known_version:
                     return {
                         "unchanged": True,
@@ -1716,9 +1739,7 @@ class Hub:
             self.broadcast({"type": "pinnedSessions", "pinned": updated})
         return updated
 
-    async def op_sessions__reorder_pinned(
-        self, client: Client, args: dict[str, Any]
-    ) -> list[str]:
+    async def op_sessions__reorder_pinned(self, client: Client, args: dict[str, Any]) -> list[str]:
         """更新置顶会话顺序；未显示的置顶项留在原槽位。"""
         del client
         raw = args.get("order")
@@ -1914,7 +1935,61 @@ class Hub:
     # ---- 输入与回合 -----------------------------------------------------------------
 
     def _persist_staged(self, view: View) -> None:
-        self._staged_store.save(view.session.id, view.staged)
+        self._inbox.save_staged(view.session.id, view.staged)
+
+    def _enqueue(
+        self,
+        view: View,
+        item: str | QueuedInput,
+        *,
+        request_id: str = "",
+    ) -> str:
+        """把一条输入追加到内存队列并同步写入持久化收件箱。"""
+        if isinstance(item, QueuedInput):
+            text, attachments = item.text, item.attachments
+        else:
+            text, attachments = item, ()
+        inbox_item = self._inbox.enqueue(
+            view.session.id,
+            text=text,
+            attachments=attachments,
+            request_id=request_id,
+        )
+        view.queue.append(item)
+        view.queued_item_ids.append(inbox_item.id)
+        return inbox_item.id
+
+    def _prepend_queue(self, view: View, texts: Sequence[str]) -> None:
+        """把插话按原顺序放回队列头部，并同步写入持久化收件箱。"""
+        for text in reversed(list(texts)):
+            inbox_item = self._inbox.enqueue(view.session.id, text=text)
+            view.queue.appendleft(text)
+            view.queued_item_ids.appendleft(inbox_item.id)
+
+    def _pop_queue(self, view: View) -> tuple[str | QueuedInput, str]:
+        """弹出队首输入并标记对应持久化条目为 claimed；返回 (输入, 收件箱条目 id)。"""
+        if not view.queue:
+            return "", ""
+        item = view.queue.popleft()
+        item_id = view.queued_item_ids.popleft() if view.queued_item_ids else ""
+        if item_id:
+            self._inbox.claim_item(view.session.id, item_id)
+        return item, item_id
+
+    def _clear_queue(self, view: View) -> None:
+        """清空队列并删除对应未消费的持久化排队条目。"""
+        for item_id in view.queued_item_ids:
+            self._inbox.remove(view.session.id, item_id)
+        view.queue.clear()
+        view.queued_item_ids.clear()
+
+    @staticmethod
+    def _first_auto_staged_index(view: View) -> int | None:
+        """仅自动发送用户暂存的条目；恢复条（origin=recovered）必须由用户手动确认。"""
+        for index, item in enumerate(view.staged):
+            if item.origin != "recovered":
+                return index
+        return None
 
     @staticmethod
     def _cancel_queue_note(view: View) -> str:
@@ -1959,20 +2034,22 @@ class Hub:
         if not text and not attachment_tuple:
             return {}
         if request_id:
-            is_dup, cached = await self._idempotency.begin(view.session.id, request_id)
+            is_dup, cached = await self._inbox.begin_idempotent(view.session.id, request_id)
             if is_dup:
                 base = dict(cached) if isinstance(cached, dict) else {}
                 return {**base, "deduplicated": True}
         committed = False
         try:
-            result = await self._dispatch_input(view, args, text, attachment_tuple)
+            result = await self._dispatch_input(
+                view, args, text, attachment_tuple, request_id=request_id
+            )
             if request_id:
-                self._idempotency.commit(view.session.id, request_id, result)
+                self._inbox.commit_idempotent(view.session.id, request_id, result)
                 committed = True
             return result
         finally:
             if request_id and not committed:
-                self._idempotency.abort(view.session.id, request_id)
+                self._inbox.abort_idempotent(view.session.id, request_id)
 
     async def _dispatch_input(
         self,
@@ -1980,6 +2057,8 @@ class Hub:
         args: dict[str, Any],
         text: str,
         attachment_tuple: tuple[Attachment, ...],
+        *,
+        request_id: str = "",
     ) -> dict[str, Any]:
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         command, _, argument = text.partition(" ")
@@ -2032,7 +2111,11 @@ class Hub:
             mode = _text(args, "mode", "stage")
             if mode == "inject":
                 if attachment_tuple:
-                    view.queue.append(QueuedInput(text, attachment_tuple))
+                    self._enqueue(
+                        view,
+                        QueuedInput(text, attachment_tuple),
+                        request_id=request_id,
+                    )
                     if view.cancelling:
                         if not view.queue_paused:
                             view.pending_after_cancel = True
@@ -2042,18 +2125,23 @@ class Hub:
                     view.renderer.aside(note)
                     self._changed(view)
                 else:
-                    self._inject_or_queue(view, text)
+                    self._inject_or_queue(view, text, request_id=request_id)
             elif mode == "stage":
-                item = self._stage_message(view, text, attachment_tuple)
+                item = self._stage_message(view, text, attachment_tuple, request_id=request_id)
                 return {"staged": item.payload()}
             else:
                 raise HubError(f"不支持的发送模式：{mode}")
         elif view.running:
-            view.queue.append(text)
+            self._enqueue(view, text, request_id=request_id)
             view.renderer.aside(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
             self._changed(view)
         else:
-            self._start_input(view, text, attachments=attachment_tuple)
+            self._start_input(
+                view,
+                text,
+                attachments=attachment_tuple,
+                request_id=request_id,
+            )
         return {}
 
     def _stage_message(
@@ -2061,20 +2149,31 @@ class Hub:
         view: View,
         text: str,
         attachments: tuple[Attachment, ...] = (),
+        *,
+        origin: str = "user",
+        note: str = "",
+        request_id: str = "",
     ) -> StagedMessage:
         """把消息放进暂存区：不直接插入当前回合，本轮正常结束后自动按顺序提交。"""
         view.staged_seq += 1
-        item = StagedMessage(id=f"stg_{view.staged_seq}", text=text, attachments=attachments)
+        item = StagedMessage(
+            id=f"stg_{view.staged_seq}",
+            text=text,
+            attachments=attachments,
+            origin=origin,
+            note=note,
+            request_id=request_id,
+        )
         view.staged.append(item)
         self._persist_staged(view)
         self._changed(view)
         return item
 
-    def _inject_or_queue(self, view: View, text: str) -> str:
+    def _inject_or_queue(self, view: View, text: str, *, request_id: str = "") -> str:
         """直接插入当前模型回合；若正在取消或正跑斜杠命令，则安全降级为排队。"""
         if view.cancelling:
             # 取消瞬间绝不允许写入 interjections，否则会被取消收尾误丢
-            view.queue.append(text)
+            self._enqueue(view, text, request_id=request_id)
             if not view.queue_paused:
                 view.pending_after_cancel = True
             view.renderer.aside(self._cancel_queue_note(view))
@@ -2085,16 +2184,21 @@ class Hub:
             view.renderer.aside(f"直接插入（下一次模型请求前送达）：{text}")
             self._changed(view)
             return "injected"
-        view.queue.append(text)
+        self._enqueue(view, text, request_id=request_id)
         view.renderer.aside(f"当前正在执行命令，已排队等待结束后执行：{text}")
         self._changed(view)
         return "queued"
 
-    def _pop_staged(self, view: View, item_id: str) -> StagedMessage:
+    def _pop_staged(self, view: View, item_id: str, *, keep_claimed: bool = False) -> StagedMessage:
         for index, item in enumerate(view.staged):
             if item.id == item_id:
                 popped = view.staged.pop(index)
-                self._persist_staged(view)
+                if keep_claimed:
+                    self._inbox.claim_item(view.session.id, popped.id)
+                    self._persist_staged(view)
+                else:
+                    self._inbox.remove(view.session.id, popped.id)
+                    self._persist_staged(view)
                 return popped
         raise HubError("该暂存消息不存在或已处理")
 
@@ -2105,11 +2209,15 @@ class Hub:
         if view.session.archived:
             raise HubError("会话已归档，请先恢复再运行")
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
-        item = self._pop_staged(view, _text(args, "id"))
+        item_id = _text(args, "id")
+        idle_start = not view.running
+        item = self._pop_staged(view, item_id, keep_claimed=idle_start)
         if view.running:
             if view.cancelling:
-                view.queue.append(
-                    QueuedInput(item.text, item.attachments) if item.attachments else item.text
+                self._enqueue(
+                    view,
+                    QueuedInput(item.text, item.attachments) if item.attachments else item.text,
+                    request_id=item.request_id,
                 )
                 if not view.queue_paused:
                     view.pending_after_cancel = True
@@ -2117,14 +2225,24 @@ class Hub:
                 self._changed(view)
                 return {"mode": "queued"}
             if item.attachments:
-                view.queue.append(QueuedInput(item.text, item.attachments))
+                self._enqueue(
+                    view,
+                    QueuedInput(item.text, item.attachments),
+                    request_id=item.request_id,
+                )
                 view.renderer.aside(
                     f"带附件的消息暂不支持直接插话，已排队（第 {len(view.queue)} 条）"
                 )
                 self._changed(view)
                 return {"mode": "queued"}
-            return {"mode": self._inject_or_queue(view, item.text)}
-        self._start_input(view, item.text, attachments=item.attachments)
+            return {"mode": self._inject_or_queue(view, item.text, request_id=item.request_id)}
+        self._start_input(
+            view,
+            item.text,
+            attachments=item.attachments,
+            request_id=item.request_id,
+            inbox_item_id=item.id,
+        )
         return {"mode": "started"}
 
     async def op_staged__take(self, client: Client, args: dict[str, Any]) -> dict[str, Any]:
@@ -2144,6 +2262,8 @@ class Hub:
         view = await self._ensure_view(args)
         texts = [item.text for item in view.staged if item.text]
         attachments = [att.payload() for item in view.staged for att in item.attachments]
+        for item in view.staged:
+            self._inbox.remove(view.session.id, item.id)
         view.staged.clear()
         self._persist_staged(view)
         self._changed(view)
@@ -2165,16 +2285,25 @@ class Hub:
         text: str,
         *,
         attachments: Sequence[Attachment] = (),
+        request_id: str = "",
+        inbox_item_id: str = "",
     ) -> None:
         att_tuple = tuple(attachments)
         summary = f"{text} [{len(att_tuple)}附件]".strip() if att_tuple else text
         _log.info("任务开始 session=%s %s", view.session.id, preview(summary, 40))
         view.state = "running"
         view.asked = bool(att_tuple) or not text.startswith("/")
+        view.active_inbox_item = inbox_item_id
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         self._cancel_suggestions(view)
         view.task = self._spawn(
-            self._run_input(view, text, attachments=att_tuple), f"turn-{view.session.id}"
+            self._run_input(
+                view,
+                text,
+                attachments=att_tuple,
+                **({"request_id": request_id} if request_id else {}),
+            ),
+            f"turn-{view.session.id}",
         )
         view.task.add_done_callback(partial(self._cancelled_early, view))
         self._changed(view)
@@ -2183,6 +2312,9 @@ class Hub:
         """任务还没开始执行就被取消时协程体不会运行，在这里补上收尾。"""
         if view.task is task:
             view.task = None
+            if view.active_inbox_item:
+                self._inbox.complete(view.session.id, view.active_inbox_item)
+                view.active_inbox_item = ""
             view.state = "cancelled"
             self._turn_finished(view)
 
@@ -2192,12 +2324,13 @@ class Hub:
         text: str,
         *,
         attachments: Sequence[Attachment] = (),
+        request_id: str = "",
     ) -> None:
         try:
             if not attachments and text.startswith("/"):
                 await self._execute_slash(view, text)
             else:
-                await self._execute_turn(view, text, attachments=attachments)
+                await self._execute_turn(view, text, attachments=attachments, request_id=request_id)
             if view.state == "running":
                 view.state = "done"
         except asyncio.CancelledError:
@@ -2208,6 +2341,9 @@ class Hub:
             _log.exception("任务内部错误 session=%s", view.session.id)
             view.renderer.error(f"内部错误：{exc!r}，详情见 ~/.xsgent/logs/xsgent.log")
         finally:
+            if view.active_inbox_item:
+                self._inbox.complete(view.session.id, view.active_inbox_item)
+                view.active_inbox_item = ""
             view.task = None
             self._turn_finished(view)
 
@@ -2225,11 +2361,11 @@ class Hub:
                     view.session.id,
                     len(view.interjections),
                 )
-                view.queue.extendleft(reversed(view.interjections))
+                self._prepend_queue(view, view.interjections)
                 view.queue_paused = True
                 auto_after_cancel = False
             else:  # 没来得及送达的插话作为下一条输入
-                view.queue.extendleft(reversed(view.interjections))
+                self._prepend_queue(view, view.interjections)
             view.interjections.clear()
         view.permission_note = ""  # 下一回合由 _sync_permission_notice 补发权限变更通知
         view.last_active = time.monotonic()
@@ -2240,28 +2376,39 @@ class Hub:
             and not view.queue_paused
             and (view.state != "cancelled" or auto_after_cancel)
         )
-        next_staged = bool(
-            not next_queued
-            and view.staged
-            and view.state == "done"
-            and not view.queue_paused
-            and not view.session.archived
+        auto_staged_index = (
+            self._first_auto_staged_index(view)
+            if view.state == "done" and not view.queue_paused and not view.session.archived
+            else None
         )
+        next_staged = not next_queued and auto_staged_index is not None
         will_continue = next_queued or next_staged
         if view.state in ("done", "failed") and not will_continue and not self._viewed(view):
             view.unread = True
             title = view.session.title or view.session.id[-8:]
             self._toast(f"会话「{title}」{'出错' if view.state == 'failed' else '已完成'}")
         if next_queued:
-            nxt = view.queue.popleft()
+            nxt, item_id = self._pop_queue(view)
             if isinstance(nxt, QueuedInput):
-                self._start_input(view, nxt.text, attachments=nxt.attachments)
+                self._start_input(
+                    view,
+                    nxt.text,
+                    attachments=nxt.attachments,
+                    inbox_item_id=item_id,
+                )
             else:
-                self._start_input(view, nxt)
-        elif next_staged:
-            nxt_staged = view.staged.pop(0)
+                self._start_input(view, str(nxt), inbox_item_id=item_id)
+        elif next_staged and auto_staged_index is not None:
+            nxt_staged = view.staged.pop(auto_staged_index)
+            self._inbox.claim_item(view.session.id, nxt_staged.id)
             self._persist_staged(view)
-            self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
+            self._start_input(
+                view,
+                nxt_staged.text,
+                attachments=nxt_staged.attachments,
+                request_id=nxt_staged.request_id,
+                inbox_item_id=nxt_staged.id,
+            )
         elif view.asked and view.state == "done" and self._suggest_enabled(view):
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
         self._changed(view)
@@ -2302,6 +2449,7 @@ class Hub:
         swarm_budget: int | None = None,
         swarm_context: Any = None,
         read_only_turn: bool = False,
+        request_id: str = "",
     ) -> None:
         renderer = view.renderer
         prev_last_run = view.last_run_at
@@ -2322,11 +2470,11 @@ class Hub:
                 web_search=self.settings.web_search,
                 additional_roots=self.settings.additional_dirs,
             )
-            turn_kwargs = swarm_kwargs(
-                swarm_workers, budget=swarm_budget, context=swarm_context
-            )
+            turn_kwargs = swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context)
             if read_only_turn:
                 turn_kwargs["read_only_turn"] = True
+            if request_id:
+                turn_kwargs["request_id"] = request_id
             view.last_run_at = time.time()
             executed = True
             await _run_agent_turn(
@@ -2407,8 +2555,20 @@ class Hub:
             self.settings = persona.with_saved_identity(self.settings)
         if session is not previous:  # /clear：正在看这个会话的浏览器一起切到新会话
             fresh = await self._open(session.id)
-            fresh.queue.extend(view.queue)
+            old_queue_ids = list(view.queued_item_ids)
+            for item in view.queue:
+                if isinstance(item, QueuedInput):
+                    new_id = self._inbox.enqueue(
+                        session.id, text=item.text, attachments=item.attachments
+                    )
+                else:
+                    new_id = self._inbox.enqueue(session.id, text=item)
+                fresh.queue.append(item)
+                fresh.queued_item_ids.append(new_id.id)
             view.queue.clear()
+            view.queued_item_ids.clear()
+            for old_id in old_queue_ids:
+                self._inbox.remove(previous.id, old_id)
             for client in self.clients:
                 if previous.id in client.sessions:
                     client.sessions.discard(previous.id)
@@ -2416,11 +2576,16 @@ class Hub:
                     event = {"type": "switch", "from": previous.id, "session": previous.id}
                     client.send({**event, "snapshot": self._snapshot(fresh)})
             if fresh.queue:
-                nxt = fresh.queue.popleft()
+                nxt, item_id = self._pop_queue(fresh)
                 if isinstance(nxt, QueuedInput):
-                    self._start_input(fresh, nxt.text, attachments=nxt.attachments)
+                    self._start_input(
+                        fresh,
+                        nxt.text,
+                        attachments=nxt.attachments,
+                        inbox_item_id=item_id,
+                    )
                 else:
-                    self._start_input(fresh, nxt)
+                    self._start_input(fresh, str(nxt), inbox_item_id=item_id)
 
     async def op_interrupt(self, client: Client, args: dict[str, Any]) -> None:
         del client
@@ -2431,7 +2596,7 @@ class Hub:
         view.pending_after_cancel = False
         # 中断时保留排队/未送达的插话消息，置为暂停态，便于用户通过发送按钮恢复
         if view.interjections:
-            view.queue.extendleft(reversed(view.interjections))
+            self._prepend_queue(view, view.interjections)
             view.interjections.clear()
         kept = len(view.queue)
         if kept:
@@ -2451,20 +2616,33 @@ class Hub:
             view.queue_paused = False
             view.pending_after_cancel = False
             if not view.running:
-                nxt = view.queue.popleft()
+                nxt, item_id = self._pop_queue(view)
                 if isinstance(nxt, QueuedInput):
-                    self._start_input(view, nxt.text, attachments=nxt.attachments)
+                    self._start_input(
+                        view,
+                        nxt.text,
+                        attachments=nxt.attachments,
+                        inbox_item_id=item_id,
+                    )
                 else:
-                    self._start_input(view, nxt)
+                    self._start_input(view, str(nxt), inbox_item_id=item_id)
             self._changed(view)
             return {"resumed": True}
-        if view.staged:
+        staged_index = self._first_auto_staged_index(view)
+        if staged_index is not None:
             view.queue_paused = False
             view.pending_after_cancel = False
             if not view.running:
-                nxt_staged = view.staged.pop(0)
+                nxt_staged = view.staged.pop(staged_index)
+                self._inbox.claim_item(view.session.id, nxt_staged.id)
                 self._persist_staged(view)
-                self._start_input(view, nxt_staged.text, attachments=nxt_staged.attachments)
+                self._start_input(
+                    view,
+                    nxt_staged.text,
+                    attachments=nxt_staged.attachments,
+                    request_id=nxt_staged.request_id,
+                    inbox_item_id=nxt_staged.id,
+                )
             self._changed(view)
             return {"resumed": True, "source": "staged"}
         view.queue_paused = False
@@ -2476,7 +2654,7 @@ class Hub:
         """清空暂停或等待中的排队消息。"""
         del client
         view = await self._ensure_view(args)
-        view.queue.clear()
+        self._clear_queue(view)
         view.queue_paused = False
         view.pending_after_cancel = False
         self._changed(view)
@@ -2923,9 +3101,7 @@ class Hub:
                 loaded_child: Session | None = None
                 with contextlib.suppress(SessionError, OSError):
                     loaded_child = self.store.load(child_id)
-                result[(child_id, status)] = self._inspect_child_messages(
-                    loaded_child, status, row
-                )
+                result[(child_id, status)] = self._inspect_child_messages(loaded_child, status, row)
             return result
 
         hydrated = await asyncio.to_thread(_load_missing)
@@ -3267,9 +3443,7 @@ class Hub:
             data = await app_files.git_bytes(view.root, *app_files.SHOW_ARGS, commit)
         else:
             command = (
-                (*app_files.DIFF_ARGS, "--cached")
-                if args.get("staged")
-                else app_files.DIFF_ARGS
+                (*app_files.DIFF_ARGS, "--cached") if args.get("staged") else app_files.DIFF_ARGS
             )
             name = relative_label(self._path(view, args), view.root)
             data = await app_files.git_bytes(view.root, *command, "--", name)

@@ -11,7 +11,7 @@ from xsgent.agent.settlement import tool_call_may_have_side_effects
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletionMessageParam
 
-    from xsgent.agent.session import Session
+    from xsgent.agent.session import Session, TurnClaim
 
 RECOVERED_UNKNOWN_MESSAGE = (
     "中断恢复：该操作可能已产生实际效果、结果未知；请先检查目标状态，避免重复执行。"
@@ -27,6 +27,7 @@ class RecoveryReport:
     unknown_call_ids: tuple[str, ...]
     had_dangling: bool
     persisted: bool
+    interrupted_claim: TurnClaim | None = None
 
 
 def _extract_tool_calls(message: ChatCompletionMessageParam) -> list[tuple[str, str, str]]:
@@ -147,28 +148,30 @@ def recover_interrupted_session(
     persist: bool = True,
     check_lease: bool = True,
 ) -> RecoveryReport:
-    """检查并自动补齐会话末尾因崩溃/中断遗留的悬空 ``tool_calls``（幂等）。
+    """检查并自动补齐会话末尾因崩溃/中断遗留的悬空 ``tool_calls`` 与 ``turn/claim``（幂等）。
 
-    当 ``persist=True`` 且 ``check_lease=True`` 且租约正被其他进程持有时，
-    绝不修改会话或落盘，仅返回 ``had_dangling=True, persisted=False``。
+    当 ``check_lease=True`` 且租约正被其他进程持有时，绝不修改内存会话或落盘，
+    仅返回 ``had_dangling=True, persisted=False``（即使 ``persist=False`` 也不动只读视图）。
+    无活跃租约时，悬空的 ``turn/claim`` 会被闭合为 ``turn/finish(interrupted)``。
     """
     missing = _trailing_dangling_calls(session.messages)
-    if not missing:
+    claim = session.active_turn_claim
+    if not missing and claim is None:
         return RecoveryReport(
             repaired_call_ids=(),
             unknown_call_ids=(),
             had_dangling=False,
             persisted=False,
+            interrupted_claim=None,
         )
 
-    if persist and check_lease and session.store is not None and session.store.is_lease_held(
-        session.id
-    ):
+    if check_lease and session.store is not None and session.store.is_lease_held(session.id):
         return RecoveryReport(
             repaired_call_ids=(),
             unknown_call_ids=(),
             had_dangling=True,
             persisted=False,
+            interrupted_claim=None,
         )
 
     repaired_ids: list[str] = []
@@ -183,19 +186,28 @@ def recover_interrupted_session(
         if is_unknown:
             unknown_ids.append(call_id)
 
+    interrupted: TurnClaim | None = claim
+    if claim is not None:
+        if persist:
+            session.finish_turn(claim.turn_id, outcome="interrupted")
+        else:
+            session.active_turn_claim = None
+
     if persist:
-        session.record_telemetry(
-            "session/recovered",
-            {
-                "repaired_call_ids": repaired_ids,
-                "unknown_call_ids": unknown_ids,
-                "reason": "interrupted",
-            },
-        )
+        payload: dict[str, Any] = {
+            "repaired_call_ids": repaired_ids,
+            "unknown_call_ids": unknown_ids,
+            "reason": "interrupted",
+        }
+        if interrupted is not None:
+            payload["interrupted_turn_id"] = interrupted.turn_id
+            payload["interrupted_request_id"] = interrupted.request_id
+        session.record_telemetry("session/recovered", payload)
 
     return RecoveryReport(
         repaired_call_ids=tuple(repaired_ids),
         unknown_call_ids=tuple(unknown_ids),
         had_dangling=True,
         persisted=persist,
+        interrupted_claim=interrupted,
     )

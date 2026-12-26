@@ -123,7 +123,12 @@ from xsgent.agent.scheduler import (  # 定时任务控制面工具
     execute_schedule_action,
     schedule_tool_schema,
 )
-from xsgent.agent.session import Session, create_child_session  # 会话：历史、用量、持久化
+from xsgent.agent.session import (  # 会话：历史、用量、持久化
+    Session,
+    TurnClaim,
+    TurnOutcome,
+    create_child_session,
+)
 from xsgent.agent.settlement import ToolBatchSettlement, ToolCallState
 from xsgent.agent.sleep_tool import (  # 回合内短等待工具
     SLEEP_TOOL_NAME,
@@ -1716,9 +1721,26 @@ class Agent:
         swarm_workers: int | None = None,
         swarm_budget: int | None = None,
         swarm_context: ContextMode | None = None,
+        request_id: str = "",
     ) -> str:
         """运行一个用户任务并记录日志与结构化回合遥测（开始、结束、耗时分布、失败原因）。"""
         started = time.monotonic()
+        # 先把上次崩溃/中断遗留的悬空 tool_calls 与回合占位恢复闭合，再为本次外层回合
+        # 写唯一 claim（/goal 多轮续跑共用这一个 claim，且不会误恢复当前回合自身）。
+        recovery = recover_interrupted_session(session, persist=True, check_lease=False)
+        if recovery.had_dangling:
+            if recovery.repaired_call_ids:
+                unknown_note = (
+                    f"（其中 {len(recovery.unknown_call_ids)} 项可能已产生副作用，结果未知）"
+                    if recovery.unknown_call_ids
+                    else ""
+                )
+                self._on_notice(
+                    f"已自动补齐上次中断遗留的 {len(recovery.repaired_call_ids)} 条工具调用记录"
+                    f"{unknown_note}。"
+                )
+            elif recovery.interrupted_claim is not None:
+                self._on_notice("已闭合上次中断遗留的回合占位，开始新回合。")
         self._turn_seq += 1
         effective_trigger = trigger or ("subagent" if session.depth > 0 else "user")
         acc = TurnAccumulator(
@@ -1779,6 +1801,15 @@ class Agent:
         )
         effective_question = question
         prior_engine_cfg: tuple[int, int | None, ContextMode | None] | None = None
+        # 仅主会话落盘回合占位；turn_id 直接复用外层回合 ID，收尾按 ID 严格配对
+        claim: TurnClaim | None = None
+        if session.depth == 0:
+            claim = session.claim_turn(
+                turn_id=acc.turn_id,
+                request_id=request_id,
+                user_preview=question,
+            )
+        claim_outcome: TurnOutcome = "failed"
         try:
             if session.depth == 0:
                 engine = self._ensure_branch_engine(session)
@@ -1806,7 +1837,9 @@ class Agent:
                         f"线索。\n目标：{question}"
                     )
             try:
-                text = await self._run(session, effective_question, attachments=attachments)
+                text = await self._run(
+                    session, effective_question, attachments=attachments, request_id=request_id
+                )
             finally:
                 if prior_engine_cfg is not None and self._branch_engine is not None:
                     (
@@ -1814,13 +1847,16 @@ class Agent:
                         self._branch_engine.token_budget,
                         self._branch_engine.mode_default_context,
                     ) = prior_engine_cfg
+            claim_outcome = "completed"
         except asyncio.CancelledError:
             turn_status = TurnStatus.CANCELLED
+            claim_outcome = "cancelled"
             error_code = "CANCELLED"
             _log.info("回合取消 session=%s 耗时%.2fs", session.id, time.monotonic() - started)
             raise
         except Exception as exc:
             turn_status, error_code = self._turn_error_status(exc)
+            claim_outcome = "failed"
             error_kind = classify_error(exc).value
             _log.warning(
                 "回合失败 session=%s 耗时%.2fs：%s",
@@ -1831,6 +1867,8 @@ class Agent:
             )
             raise
         finally:
+            if claim is not None:
+                session.finish_turn(claim.turn_id, outcome=claim_outcome)
             turn_did_edit = self._turn_did_edit
             git_net_diff: dict[str, int] | None = None
             if (
@@ -1946,6 +1984,7 @@ class Agent:
         question: str,
         *,
         attachments: Sequence[Attachment] = (),
+        request_id: str = "",
     ) -> str:
         """在会话里运行一个用户任务，返回模型的最终文本回答。
 
@@ -1973,7 +2012,7 @@ class Agent:
         pending_attachments: Sequence[Attachment] = attachments
         while True:
             text, tool_call_count = await self._run_round(
-                session, prompt, attachments=pending_attachments
+                session, prompt, attachments=pending_attachments, request_id=request_id
             )
             pending_attachments = ()
             if hooks is not None and stop_rounds < MAX_STOP_HOOK_ROUNDS:
@@ -2349,6 +2388,7 @@ class Agent:
         question: str,
         *,
         attachments: Sequence[Attachment] = (),
+        request_id: str = "",
     ) -> tuple[str, int]:
         """运行一轮完整的工具循环，返回 (最终文本, 本轮执行过的工具调用数)。"""
         self._emit_status(StatusPhase.THINKING, "")
@@ -2367,29 +2407,10 @@ class Agent:
             expert_note=expert_note,
             include_tail=True,
         )
-        # 在追加新 user 消息前自动补齐上次中断遗留的悬空 tool_calls（调用方已持会话租约）
-        recovery = recover_interrupted_session(session, persist=True, check_lease=False)
-        if recovery.had_dangling:
-            unknown_note = (
-                f"（其中 {len(recovery.unknown_call_ids)} 项可能已产生副作用，结果未知）"
-                if recovery.unknown_call_ids
-                else ""
-            )
-            self._on_notice(
-                f"已自动补齐上次中断遗留的 {len(recovery.repaired_call_ids)} 条工具调用记录"
-                f"{unknown_note}。"
-            )
         # 权限、项目指令和人设变化都以追加通知进入末尾，不重写 system_prompt
         self._sync_permission_notice(session)
         await self._sync_instructions_notice(session)
         self._sync_persona_notice(session)
-        # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
-        session.append_message(
-            cast(
-                "ChatCompletionMessageParam",
-                {"role": "user", "content": build_user_content(question, attachments)},
-            )
-        )
         tools = self._turn_tools(session)
         self._emit_context_snapshot(session, system_prompt, tools)
         notified_trim = False  # 上下文裁剪提示只打印一次
@@ -2423,6 +2444,13 @@ class Agent:
         if self._ask is not None:
             self._ask.begin_turn()
         try:
+            # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
+            session.append_message(
+                cast(
+                    "ChatCompletionMessageParam",
+                    {"role": "user", "content": build_user_content(question, attachments)},
+                )
+            )
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
                 self._inject_interjections(session)

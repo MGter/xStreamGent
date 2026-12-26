@@ -2063,7 +2063,9 @@ export class ChatPane {
     if (key === this.stagedKey) return;
     this.stagedKey = key;
     this.stagedArea.hidden = false;
-    const hint = running ? "本轮结束后自动发送 · 点 ↑ 立即插入" : "可编辑、删除或点 ↑ 立即发送";
+    const hint = items.some((item) => item.origin === "recovered")
+      ? "已从中断恢复，请确认后手动发送或丢弃"
+      : (running ? "本轮结束后自动发送 · 点 ↑ 立即插入" : "可编辑、删除或点 ↑ 立即发送");
     const header = h("div.staged-head", {},
       icon("inbox"),
       h("b", {}, "暂存区"),
@@ -2087,8 +2089,11 @@ export class ChatPane {
       const attTag = item.attachmentCount
         ? h("span.staged-att-tag", { title: names.join("、") }, `📎 ${item.attachmentCount} ${allImages ? "张图片" : "个附件"}`)
         : null;
-      return h("div.staged-item", {},
-        h("div.staged-text", { title: item.text }, attTag, item.text),
+      const recoveredBadge = item.origin === "recovered"
+        ? h("span.staged-recovered-badge", { title: item.note || "已从中断恢复，请确认后发送或丢弃" }, "已从中断恢复")
+        : null;
+      return h("div.staged-item", { class: item.origin === "recovered" ? "is-recovered" : "" },
+        h("div.staged-text", { title: item.text }, recoveredBadge, attTag, item.text),
         h("div.staged-actions", {},
           injectBtn,
           iconButton("edit", "放回输入框编辑或补充", () => this.takeStaged(item.id)),

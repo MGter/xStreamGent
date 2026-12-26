@@ -26,6 +26,7 @@ from xsgent.agent.permissions import (  # 权限预设与沙箱模式
     SandboxMode,
     confines_to_workspace,
 )
+from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.sandbox_linux import (  # 沙箱后端探测与展示
     SandboxProvider,
     select_sandbox_provider,
@@ -42,6 +43,7 @@ from xsgent.app import (
     turns,
     zmodem,  # noqa: F401  # 保留供测试 monkeypatch cli.zmodem.send
 )
+from xsgent.app.inbox import InboxState, InboxStore
 from xsgent.app.turns import (
     EFFORT_LABELS as EFFORT_LABELS,
 )
@@ -158,6 +160,7 @@ async def _run_agent_turn(
     swarm_context: Any = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
+    request_id: str = "",
 ) -> str | None:
     """运行回合（委托 :func:`xsgent.app.turns.run_agent_turn`，保留本模块 hook 点）。"""
     return await turns.run_agent_turn(
@@ -175,6 +178,7 @@ async def _run_agent_turn(
         swarm_context=swarm_context,
         output_schema=output_schema,
         read_only_turn=read_only_turn,
+        request_id=request_id,
         unlocked_runner=_run_agent_turn_unlocked,
     )
 
@@ -195,6 +199,7 @@ async def _run_agent_turn_unlocked(
     swarm_context: Any = None,
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
+    request_id: str = "",
 ) -> str | None:
     """无租约回合执行（委托 :func:`xsgent.app.turns.run_agent_turn_unlocked`）。"""
     return await turns.run_agent_turn_unlocked(
@@ -212,6 +217,7 @@ async def _run_agent_turn_unlocked(
         swarm_context=swarm_context,
         output_schema=output_schema,
         read_only_turn=read_only_turn,
+        request_id=request_id,
         llm_cls=LLM,
         is_interactive=_stdin_is_interactive,
     )
@@ -732,15 +738,34 @@ def _start_chat(
         _banner_session_line(session, resumed=resumed),
     )
     _print_permission_warning(session.permission, renderer, provider, show_backend=False)
-    extensions = ExtensionRuntime.create(settings, cwd)
-    if extensions is not None:
-        for message in extensions.take_notices():  # 插件激活失败等启动提示
-            renderer.notice(message)
+    inbox = InboxStore(store.directory)
     try:
-        _chat_loop(settings, cwd, store, session, renderer, provider, extensions)
-    finally:
+        lease_store = session.store if session.store is not None else store
+        lease_held = session.remote is None and lease_store.is_lease_held(session.id)
+        if session.remote is None and not lease_held and session.depth == 0:
+            report = recover_interrupted_session(session, persist=True, check_lease=True)
+            # recover_interrupted_session 检测到活跃租约时不会持久化；再确认一次租约，
+            # 避免检查与恢复之间另一进程刚抢到租约，把对方队列误降级为恢复暂存。
+            lease_blocked = report.had_dangling and not report.persisted
+            if not lease_blocked and not lease_store.is_lease_held(session.id):
+                inbox.recover_to_staged(session.id, interrupted_claim=report.interrupted_claim)
+        pending = inbox.list_items(session.id, states=[InboxState.STAGED])
+        if pending:
+            renderer.notice(
+                f"检测到 {len(pending)} 条待确认的暂存/中断恢复消息"
+                "（可在 TUI / Web 中确认发送或丢弃），CLI 不会自动发送。"
+            )
+        extensions = ExtensionRuntime.create(settings, cwd)
         if extensions is not None:
-            extensions.close()  # 关闭 MCP 服务器子进程与连接
+            for message in extensions.take_notices():  # 插件激活失败等启动提示
+                renderer.notice(message)
+        try:
+            _chat_loop(settings, cwd, store, session, renderer, provider, extensions)
+        finally:
+            if extensions is not None:
+                extensions.close()  # 关闭 MCP 服务器子进程与连接
+    finally:
+        inbox.close()
 
 
 def _status_enabled(console: Console, no_status: bool) -> bool:
@@ -1590,9 +1615,7 @@ def audit_export(
     effective_profile = "none" if unsafe_no_redact else profile
 
     if multi or since is not None:
-        since_days = (
-            None if (since is None or since.lower() == "all") else parse_since_days(since)
-        )
+        since_days = None if (since is None or since.lower() == "all") else parse_since_days(since)
         since_tag = since or "all"
         raw_multi = build_multi_session_audit(
             store,
@@ -1717,9 +1740,7 @@ def audit_stats(
 
     store = SessionStore()
     if multi or since is not None:
-        since_days = (
-            None if (since is None or since.lower() == "all") else parse_since_days(since)
-        )
+        since_days = None if (since is None or since.lower() == "all") else parse_since_days(since)
         multi_doc = build_multi_session_audit(
             store,
             since_days=since_days,
@@ -1795,9 +1816,7 @@ def audit_compare(
         try:
             datetime.strptime(split_date, "%Y-%m-%d")
         except ValueError as exc:
-            raise click.UsageError(
-                f"--split-date 格式须为 YYYY-MM-DD，收到：{split_date}"
-            ) from exc
+            raise click.UsageError(f"--split-date 格式须为 YYYY-MM-DD，收到：{split_date}") from exc
 
     since_days = None if (since is None or since.lower() == "all") else parse_since_days(since)
     try:
@@ -2564,9 +2583,7 @@ def _agent_ipc_call(
 @branch.command("send")
 @click.argument("branch_id")
 @click.argument("text")
-@click.option(
-    "--urgency", type=click.Choice(["soft", "hard"]), default="soft", show_default=True
-)
+@click.option("--urgency", type=click.Choice(["soft", "hard"]), default="soft", show_default=True)
 @click.option("--no-wake", is_flag=True, help="仅写入 inbox，不触发模型调用。")
 @click.option("--session", "session_id", default=None)
 @click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
