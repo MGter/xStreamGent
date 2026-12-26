@@ -15,6 +15,7 @@ import re
 import secrets
 import threading
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -22,11 +23,14 @@ from typing import Any
 
 from xsgent.agent.cost import calculate_cost, format_cost
 from xsgent.agent.session import SESSION_ID_PATTERN, SessionStore, is_temp_workspace
+from xsgent.agent.storage import FileFingerprint, LocalSessionLog, StorageError
 from xsgent.config import Settings, find_model_price, model_display, xsgent_home
 from xsgent.llm import TokenUsage
 from xsgent.remote.target import RemoteTarget
 
 _CACHE_VERSION = 2
+USAGE_SUMMARY_KEY = "usage_overview"
+_USAGE_SUMMARY_VERSION = 1
 _CACHE_LOCK = threading.RLock()
 _MEM_CACHE: dict[Path, dict[str, dict[str, Any]]] = {}
 _LOADED_PATHS: set[Path] = set()
@@ -340,20 +344,94 @@ def _prune_zero_buckets(
             del day_models[day]
 
 
-def _scan_session_file(path: Path, st: os.stat_result) -> dict[str, Any]:
-    """扫描单个会话 JSONL 文件并返回缓存条目；子会话立刻跳过。"""
-    base: dict[str, Any] = {
-        "m": st.st_mtime_ns,
-        "s": st.st_size,
-        "i": st.st_ino,
+def _fingerprint_base(fp: FileFingerprint) -> dict[str, Any]:
+    """构造用量缓存条目的指纹字段（失效占位条目也用它）。"""
+    return {
+        "m": fp.mtime_ns,
+        "s": fp.size,
+        "i": fp.ino,
+        "mm": fp.manifest_mtime_ns,
+        "msz": fp.manifest_size,
+        "mio": fp.manifest_ino,
         "v": False,
         "ch": False,
     }
-    fallback_date = datetime.fromtimestamp(st.st_mtime).astimezone().date().isoformat()
+
+
+def _restore_usage_state(data: Any, fallback_date: str) -> dict[str, Any] | None:
+    """校验并恢复清单里保存的用量扫描状态；非法返回 None 以回退全量扫描。"""
+    if not isinstance(data, dict) or not data.get("meta_loaded"):
+        return None
     try:
-        raw_handle = path.open("rb")
-    except OSError:
-        return base
+        raw_days = data.get("days")
+        raw_dm = data.get("dm")
+        if not isinstance(raw_days, dict) or not isinstance(raw_dm, dict):
+            return None
+        days = {str(k): [int(x) for x in v] for k, v in raw_days.items() if isinstance(v, list)}
+        day_models: dict[str, dict[str, list[int]]] = {}
+        for day, models in raw_dm.items():
+            if not isinstance(day, str) or not isinstance(models, dict):
+                continue
+            parsed_models: dict[str, list[int]] = {}
+            for model, bucket in models.items():
+                if isinstance(model, str) and isinstance(bucket, list):
+                    parsed_models[model] = [int(x) for x in bucket]
+            day_models[day] = parsed_models
+        pending_raw = data.get("pending")
+        pending_usage: tuple[str, str, bool, bool, int, int, int, int] | None = None
+        if isinstance(pending_raw, list) and len(pending_raw) == 8:
+            pending_usage = (
+                str(pending_raw[0]),
+                str(pending_raw[1]),
+                bool(pending_raw[2]),
+                bool(pending_raw[3]),
+                int(pending_raw[4]),
+                int(pending_raw[5]),
+                int(pending_raw[6]),
+                int(pending_raw[7]),
+            )
+        raw_cwd = data.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd:
+            return None
+        raw_remote = data.get("rm")
+        if raw_remote is not None and not isinstance(raw_remote, str):
+            return None
+        raw_cur_model = data.get("cur_model")
+        raw_recent = data.get("recent_call_model")
+        return {
+            "days": days,
+            "day_models": day_models,
+            "cwd": raw_cwd,
+            "remote": raw_remote,
+            "created_date": str(data.get("cd") or fallback_date),
+            "archived": bool(data.get("ar", False)),
+            "cur_date": str(data.get("cur_date") or fallback_date),
+            "cur_model": raw_cur_model if isinstance(raw_cur_model, str) else None,
+            "recent_call_model": raw_recent if isinstance(raw_recent, str) else None,
+            "total_messages": int(data.get("mc", 0)),
+            "total_tokens": int(data.get("tt", 0)),
+            "pending_usage": pending_usage,
+        }
+    except (TypeError, ValueError):
+        return None
+
+
+def _scan_usage_core(
+    log: LocalSessionLog,
+    sid: str,
+    fp: FileFingerprint,
+    base: dict[str, Any],
+    fallback_date: str,
+    *,
+    resume: dict[str, Any] | None,
+    start_offset: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
+    """扫描逻辑流并返回 (缓存条目, 摘要状态, covered_bytes)；resume 失效时条目为 None。"""
+
+    def fail() -> tuple[dict[str, Any] | None, dict[str, Any] | None, int]:
+        if resume is not None:
+            return None, None, 0
+        return base, None, 0
 
     days: dict[str, list[int]] = {}
     day_models: dict[str, dict[str, list[int]]] = {}
@@ -368,10 +446,30 @@ def _scan_session_file(path: Path, st: os.stat_result) -> dict[str, Any]:
     total_tokens = 0
     # 紧跟在 usage 之后的 llm/call(ok) 可回填缺失的 model / at
     pending_usage: tuple[str, str, bool, bool, int, int, int, int] | None = None
+    meta_loaded = False
 
-    with raw_handle as fh:
-        meta_loaded = False
-        for raw_line in fh:
+    if resume is not None:
+        restored = _restore_usage_state(resume, fallback_date)
+        if restored is None:
+            return None, None, 0
+        days = restored["days"]
+        day_models = restored["day_models"]
+        cwd = restored["cwd"]
+        remote = restored["remote"]
+        created_date = restored["created_date"]
+        archived = restored["archived"]
+        cur_date = restored["cur_date"]
+        cur_model = restored["cur_model"]
+        recent_call_model = restored["recent_call_model"]
+        total_messages = restored["total_messages"]
+        total_tokens = restored["total_tokens"]
+        pending_usage = restored["pending_usage"]
+        meta_loaded = True
+
+    covered = start_offset
+    try:
+        for raw_line in log.iter_lines_from(sid, start_offset):
+            covered += len(raw_line) + 1
             line = raw_line.strip()
             if not line:
                 continue
@@ -379,19 +477,19 @@ def _scan_session_file(path: Path, st: os.stat_result) -> dict[str, Any]:
                 try:
                     meta = json.loads(line)
                 except ValueError:
-                    return base
+                    return fail()
                 if not isinstance(meta, dict) or meta.get("type") != "meta":
-                    return base
+                    return fail()
                 if meta.get("parent_id") is not None:
                     base["v"] = True
                     base["ch"] = True
-                    return base
+                    return base, None, 0
                 raw_cwd = meta.get("cwd")
                 if not isinstance(raw_cwd, str) or not raw_cwd:
-                    return base
+                    return fail()
                 raw_remote = meta.get("remote")
                 if raw_remote is not None and not isinstance(raw_remote, str):
-                    return base
+                    return fail()
                 cwd = raw_cwd
                 remote = raw_remote
                 parsed_created = _parse_local_date(meta.get("created_at"))
@@ -635,14 +733,20 @@ def _scan_session_file(path: Path, st: os.stat_result) -> dict[str, Any]:
                     req_cnt=1,
                 )
 
+    except (OSError, StorageError):
+        return fail()
+
     if not meta_loaded:
-        return base
+        return fail()
 
     _prune_zero_buckets(days, day_models)
-    return {
-        "m": st.st_mtime_ns,
-        "s": st.st_size,
-        "i": st.st_ino,
+    entry = {
+        "m": fp.mtime_ns,
+        "s": fp.size,
+        "i": fp.ino,
+        "mm": fp.manifest_mtime_ns,
+        "msz": fp.manifest_size,
+        "mio": fp.manifest_ino,
         "v": True,
         "ch": False,
         "cwd": cwd,
@@ -650,12 +754,120 @@ def _scan_session_file(path: Path, st: os.stat_result) -> dict[str, Any]:
         "wk": _workspace_key(cwd, remote),
         "ar": archived,
         "cd": created_date,
-        "ma": st.st_mtime,
+        "ma": fp.mtime,
         "mc": total_messages,
         "tt": total_tokens,
         "days": days,
         "dm": day_models,
     }
+    state = {
+        "meta_loaded": True,
+        "days": days,
+        "dm": day_models,
+        "cwd": cwd,
+        "rm": remote,
+        "cd": created_date,
+        "ar": archived,
+        "cur_date": cur_date,
+        "cur_model": cur_model,
+        "recent_call_model": recent_call_model,
+        "mc": total_messages,
+        "tt": total_tokens,
+        "pending": list(pending_usage) if pending_usage is not None else None,
+    }
+    return entry, state, covered
+
+
+def _scan_session_file(path: Path, st: Any) -> dict[str, Any]:
+    """扫描单个会话日志并返回缓存条目；子会话立刻跳过。
+
+    优先复用清单里的用量摘要，只增量扫描摘要覆盖偏移之后的内容；
+    ``st`` 可为日志指纹或兼容旧式 stat。
+    """
+    log = LocalSessionLog(path.parent)
+    sid = path.stem
+    fp = log.fingerprint(sid)
+    if fp is None:
+        # 文件不存在时用传入的 stat 信息保留一个失效占位条目
+        mtime_ns = int(getattr(st, "st_mtime_ns", getattr(st, "mtime_ns", 0)))
+        size = int(getattr(st, "st_size", getattr(st, "size", 0)))
+        ino = int(getattr(st, "st_ino", getattr(st, "ino", 0)))
+        mtime = float(getattr(st, "st_mtime", getattr(st, "mtime", 0.0)))
+        fp = FileFingerprint(mtime_ns=mtime_ns, size=size, ino=ino, mtime=mtime)
+    base = _fingerprint_base(fp)
+    fallback_date = datetime.fromtimestamp(fp.mtime).astimezone().date().isoformat()
+    summary = log.read_summary(sid, USAGE_SUMMARY_KEY, version=_USAGE_SUMMARY_VERSION)
+    if summary is not None:
+        entry, _, _ = _scan_usage_core(
+            log,
+            sid,
+            fp,
+            base,
+            fallback_date,
+            resume=summary.data,
+            start_offset=summary.covered_bytes,
+        )
+        if entry is not None:
+            return entry
+    entry, _, _ = _scan_usage_core(
+        log,
+        sid,
+        fp,
+        base,
+        fallback_date,
+        resume=None,
+        start_offset=0,
+    )
+    return entry if entry is not None else base
+
+
+def collect_usage_summaries(
+    store: SessionStore, session_ids: Sequence[str] | None = None
+) -> dict[str, dict[str, Any]]:
+    """为即将封存的会话生成用量摘要快照（写入清单，供冷扫描续算）。"""
+    log = LocalSessionLog(store.directory)
+    ids = list(session_ids) if session_ids is not None else store.list_ids()
+    summaries: dict[str, dict[str, Any]] = {}
+    for sid in ids:
+        if not SESSION_ID_PATTERN.fullmatch(sid):
+            continue
+        fp = log.fingerprint(sid)
+        if fp is None:
+            continue
+        base = _fingerprint_base(fp)
+        fallback_date = datetime.fromtimestamp(fp.mtime).astimezone().date().isoformat()
+        summary = log.read_summary(sid, USAGE_SUMMARY_KEY, version=_USAGE_SUMMARY_VERSION)
+        entry: dict[str, Any] | None = None
+        state: dict[str, Any] | None = None
+        covered = 0
+        if summary is not None:
+            entry, state, covered = _scan_usage_core(
+                log,
+                sid,
+                fp,
+                base,
+                fallback_date,
+                resume=summary.data,
+                start_offset=summary.covered_bytes,
+            )
+        if entry is None:
+            entry, state, covered = _scan_usage_core(
+                log,
+                sid,
+                fp,
+                base,
+                fallback_date,
+                resume=None,
+                start_offset=0,
+            )
+        if state is None:
+            continue  # 子会话或损坏会话：用量扫描本身也会跳过
+        summaries[sid] = {
+            "v": _USAGE_SUMMARY_VERSION,
+            "covered_bytes": covered,
+            "data": state,
+        }
+    return summaries
 
 
 def _refresh_entries(store: SessionStore) -> list[dict[str, Any]]:
@@ -666,28 +878,25 @@ def _refresh_entries(store: SessionStore) -> list[dict[str, Any]]:
         seen: set[str] = set()
         dirty = False
         try:
-            paths = list(directory.glob("*.jsonl"))
+            files = store.list_log_files()
         except OSError:
             return []
 
-        for path in paths:
-            sid = path.stem
+        for sid, fp in files:
             if not SESSION_ID_PATTERN.fullmatch(sid):
-                continue
-            try:
-                st = path.stat()
-            except OSError:
                 continue
             seen.add(sid)
             existing = cache.get(sid)
-            if (
-                existing is not None
-                and existing.get("m") == st.st_mtime_ns
-                and existing.get("s") == st.st_size
-                and existing.get("i") == st.st_ino
+            if existing is not None and (
+                existing.get("m") == fp.mtime_ns
+                and existing.get("s") == fp.size
+                and existing.get("i") == fp.ino
+                and existing.get("mm", 0) == fp.manifest_mtime_ns
+                and existing.get("msz", 0) == fp.manifest_size
+                and existing.get("mio", 0) == fp.manifest_ino
             ):
                 continue
-            cache[sid] = _scan_session_file(path, st)
+            cache[sid] = _scan_session_file(directory / f"{sid}.jsonl", fp)
             dirty = True
 
         stale = [sid for sid in cache if sid not in seen]

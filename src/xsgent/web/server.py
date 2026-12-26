@@ -462,8 +462,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return hub.views[sid].session.id
         if not SESSION_ID_PATTERN.fullmatch(sid):
             raise HubError(f"非法的会话 ID：{sid}")
-        path = hub.store.path_for(sid)
-        if not path.is_file():
+        if not hub.store.exists(sid):
             raise FileNotFoundError(f"找不到会话：{sid}")
         return sid
 

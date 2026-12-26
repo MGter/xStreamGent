@@ -454,9 +454,9 @@ def build_session_audit(
 ) -> dict[str, Any]:
     """构建单会话完整审计文档（v1.2 + 增量 ``tasks`` / ``waste_leaderboard``）。"""
     path = store.path_for(session_id)
-    if not path.is_file():
+    if not store.exists(session_id):
         raise SessionError(f"会话不存在：{session_id}")
-    events = read_jsonl(path)
+    events = store.read_events(session_id)
     meta = next((ev for ev in events if ev.get("type") == "meta"), {})
     if not meta:
         raise SessionError(f"会话文件缺少 meta 记录：{path}")
@@ -542,7 +542,7 @@ def build_session_audit(
         session_span_ms=session_span_ms,
         sub_cum_active_ms=econ["sub_cum_active_ms"],
     )
-    behavior = collect_behavior(session_id, events, lambda cid: read_jsonl(store.path_for(cid)))
+    behavior = collect_behavior(session_id, events, lambda cid: store.read_events(cid))
 
     tc_bundle = aggregate_tools_and_commands(
         events,

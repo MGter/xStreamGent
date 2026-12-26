@@ -183,9 +183,9 @@ def export_session_audit(
 
             # 主会话与子会话脱敏 JSONL
             main_path = store.path_for(session_id)
-            if main_path.is_file():
+            if store.exists(session_id):
                 red = redact_text(
-                    main_path.read_text(encoding="utf-8", errors="replace"),
+                    store.export_plaintext(session_id),
                     profile=profile,
                     workspace=ws,
                 )
@@ -195,16 +195,17 @@ def export_session_audit(
             for child in audit["subagents"]["tree"]:
                 cid = str(child.get("child_id") or "")
                 try:
-                    cp = store.path_for(cid)
+                    if not store.exists(cid):
+                        continue
+                    child_text = store.export_plaintext(cid)
                 except Exception:
                     continue
-                if cp.is_file():
-                    red = redact_text(
-                        cp.read_text(encoding="utf-8", errors="replace"),
-                        profile=profile,
-                        workspace=ws,
-                    )
-                    _tar_add_bytes(tf, f"sessions/{cid}.jsonl", red.encode("utf-8"), manifest_files)
+                red = redact_text(
+                    child_text,
+                    profile=profile,
+                    workspace=ws,
+                )
+                _tar_add_bytes(tf, f"sessions/{cid}.jsonl", red.encode("utf-8"), manifest_files)
 
             # 留底与蜂群目录
             side_dir = main_path.with_suffix("")

@@ -13,7 +13,7 @@ from typing import Any, cast
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.ask import AskRequest, AskResponse
-from xsgent.agent.session import Session
+from xsgent.agent.session import Session, SessionError
 from xsgent.app.view.display import subagent_state
 from xsgent.attachments import Attachment, extract_message_parts
 from xsgent.status import StatusActivity, StatusPhase, activity_for_tool
@@ -193,6 +193,12 @@ class View:
         return self.running or bool(self.approvals or self.asks or self.queue or self.staged)
 
     def file_size(self) -> int:
+        store = self.session.store
+        if store is not None:
+            try:
+                return store.logical_size(self.session.id)
+            except (SessionError, OSError):
+                return 0
         try:
             return self.session.path.stat().st_size if self.session.path is not None else 0
         except OSError:

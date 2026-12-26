@@ -237,8 +237,10 @@ class Hub:
         ):
             return
         try:
-            st = session.path.stat()
-        except OSError:
+            fp = self.store.fingerprint(session.id)
+        except (SessionError, OSError):
+            return
+        if fp is None:
             return
         snap = self._snapshot(view)
         sig = self._snapshot_settings_sig()
@@ -246,9 +248,12 @@ class Hub:
             asyncio.to_thread(
                 self._snapshot_cache.put,
                 session.id,
-                mtime_ns=st.st_mtime_ns,
-                size=st.st_size,
-                ino=st.st_ino,
+                mtime_ns=fp.mtime_ns,
+                size=fp.size,
+                ino=fp.ino,
+                manifest_mtime_ns=fp.manifest_mtime_ns,
+                manifest_size=fp.manifest_size,
+                manifest_ino=fp.manifest_ino,
                 settings_sig=sig,
                 snapshot=snap,
             ),
@@ -906,15 +911,19 @@ class Hub:
     def _try_disk_snapshot(self, session_id: str) -> dict[str, Any] | None:
         """冷打开时尝试直接从 SQLite 命中本机已编译快照（亚毫秒级），未命中返回 None。"""
         try:
-            path = self.store.path_for(session_id)
-            st = path.stat()
+            fp = self.store.fingerprint(session_id)
         except (SessionError, OSError):
+            return None
+        if fp is None:
             return None
         cached = self._snapshot_cache.get(
             session_id,
-            mtime_ns=st.st_mtime_ns,
-            size=st.st_size,
-            ino=st.st_ino,
+            mtime_ns=fp.mtime_ns,
+            size=fp.size,
+            ino=fp.ino,
+            manifest_mtime_ns=fp.manifest_mtime_ns,
+            manifest_size=fp.manifest_size,
+            manifest_ino=fp.manifest_ino,
             settings_sig=self._snapshot_settings_sig(),
         )
         if cached is None or self._inbox.has_unsettled(session_id):

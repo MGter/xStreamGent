@@ -34,7 +34,7 @@ import sys  # 按平台选文件锁实现
 import tempfile  # 判断 /tmp 等临时工作区
 import threading  # 保护索引与会话缓存并发访问
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, fields  # 定义数据类
 from datetime import UTC, datetime  # 创建时间戳
 from pathlib import Path  # 文件路径
@@ -55,6 +55,15 @@ from xsgent.agent.permissions import (
     SandboxMode,
     effective_child_permission,
     is_wider_mode,
+)
+from xsgent.agent.storage import (
+    SESSION_ID_PATTERN,
+    TAIL_SIG_BYTES,
+    FileFingerprint,
+    LocalSessionLog,
+    SealResult,
+    SessionLog,
+    StorageError,
 )
 from xsgent.agent.todo import TodoItem, parse_todos, todos_to_dicts
 from xsgent.config import (
@@ -120,33 +129,6 @@ def _optional_nonneg_int(value: Any) -> int | None:
     if isinstance(value, float):
         return int(value) if value >= 0 else None
     return None
-
-
-def _file_size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
-
-
-def _read_complete_bytes(path: Path, offset: int) -> tuple[bytes, int]:
-    """从 offset 读到最后一个完整行的原始字节；返回 (字节块, 读到的字节位置)。"""
-    with path.open("rb") as fh:
-        if offset:
-            fh.seek(offset)
-        data = fh.read()
-    cut = data.rfind(b"\n") + 1
-    return data[:cut], offset + cut
-
-
-def _read_complete_lines(path: Path, offset: int) -> tuple[list[str], int]:
-    """从 offset 读到最后一个完整行；返回 (行列表, 读到的字节位置)。
-
-    别的进程可能正在写最后一行：不完整的尾巴留到下次再读。
-    """
-    chunk, end = _read_complete_bytes(path, offset)
-    text = chunk.decode("utf-8", errors="replace")
-    return text.splitlines(), end
 
 
 @dataclass(frozen=True)
@@ -330,7 +312,7 @@ def _unlock(fd: int) -> None:
 
 
 # 会话 id 只允许字母、数字、下划线和连字符，防止被当作路径拼进文件路径
-SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# （SESSION_ID_PATTERN 由存储适配层统一定义）
 # 自动生成的会话标题最长保留多少个字符
 MAX_SESSION_TITLE_CHARS = 30
 
@@ -1264,9 +1246,11 @@ class SessionSummary:
         return str(_resolve_path_cached(self.cwd))
 
 
-_INDEX_SCHEMA_VERSION = 2
+_INDEX_SCHEMA_VERSION = 3
+_INDEX_SUMMARY_KEY = "session_index"
+_INDEX_SUMMARY_VERSION = 1
 _SESSION_CACHE_MAX = 64
-_TAIL_SIG_BYTES = 64
+_TAIL_SIG_BYTES = TAIL_SIG_BYTES
 # 摘要扫描时可跳过完整 json.loads 的已知高频遥测事件类型前缀
 _FAST_SKIP_PREFIXES = (
     b'{"type": "tool/executed"',
@@ -1344,6 +1328,9 @@ class _IndexEntry:
     size: int
     ino: int
     valid: bool
+    manifest_mtime_ns: int = 0
+    manifest_size: int = 0
+    manifest_ino: int = 0
     is_child: bool = False
     created_at: str = ""
     cwd: str = ""
@@ -1366,6 +1353,17 @@ class _IndexEntry:
         if self.has_compaction:
             return 1 + max(0, self.raw_message_count - self.compaction_boundary)
         return self.raw_message_count
+
+    def matches_fingerprint(self, fp: FileFingerprint) -> bool:
+        """活跃文件与封存清单的指纹是否都与索引条目一致。"""
+        return (
+            self.mtime_ns == fp.mtime_ns
+            and self.size == fp.size
+            and self.ino == fp.ino
+            and self.manifest_mtime_ns == fp.manifest_mtime_ns
+            and self.manifest_size == fp.manifest_size
+            and self.manifest_ino == fp.manifest_ino
+        )
 
     def to_summary(self, session_id: str, modified_at: float, *, tz: Any = None) -> SessionSummary:
         dt = (
@@ -1402,6 +1400,9 @@ class _IndexEntry:
             "m": self.mtime_ns,
             "s": self.size,
             "i": self.ino,
+            "mm": self.manifest_mtime_ns,
+            "msz": self.manifest_size,
+            "mio": self.manifest_ino,
             "v": self.valid,
             "ch": self.is_child,
             "ca": self.created_at,
@@ -1442,6 +1443,9 @@ class _IndexEntry:
                 size=int(data["s"]),
                 ino=int(data["i"]),
                 valid=bool(data["v"]),
+                manifest_mtime_ns=int(data.get("mm", 0)),
+                manifest_size=int(data.get("msz", 0)),
+                manifest_ino=int(data.get("mio", 0)),
                 is_child=bool(data.get("ch", False)),
                 created_at=str(data.get("ca", "")),
                 cwd=str(data.get("cwd", "")),
@@ -1530,19 +1534,8 @@ class _IndexEntry:
             self.compaction_boundary = raw_boundary
             self.has_compaction = True
             return True
-        # 其余非摘要相关事件：其中部分在严格 load 中有值校验，交由下次读取触发重扫更稳妥
-        if kind in (
-            "sandbox/mode",
-            "approval/policy",
-            "permission/preset",
-            "identity/user",
-            "identity/agent",
-            "goal",
-            "todos",
-            "session/model",
-            "subagent/completed",
-        ):
-            return False
+        # 其余非摘要相关事件（权限、目标、清单、模型、子代理完成等）：
+        # 不影响摘要字段，仅按运行事件更新时间戳，避免每次追加都让索引失效
         if _is_run_event_kind(kind, event):
             self._touch_run(event, event_mtime)
         return True
@@ -2118,12 +2111,10 @@ class _ReplayState:
         loaded.synced_offset = synced_offset
         return loaded
 
-    def to_index_entry(self, st: os.stat_result, path: Path) -> _IndexEntry:
+    def to_index_entry(self, fp: FileFingerprint, path: Path) -> _IndexEntry:
         created_at, cwd, remote, parent_id, _, _, _ = self.validate_meta(path)
         return _IndexEntry(
-            mtime_ns=st.st_mtime_ns,
-            size=st.st_size,
-            ino=st.st_ino,
+            **_index_fp_fields(fp),
             valid=True,
             is_child=parent_id is not None,
             created_at=created_at,
@@ -2146,45 +2137,180 @@ class _ReplayState:
 
 @dataclass(slots=True)
 class _CachedSession:
-    """进程内 LRU 会话缓存：记录文件元数据、尾部签名与已重放状态，支持增量续播。"""
+    """进程内 LRU 会话缓存：记录日志指纹、尾部签名与已重放状态，支持增量续播。"""
 
-    mtime_ns: int
-    size: int
-    ino: int
+    fp: FileFingerprint
     synced_offset: int
     tail_sig: bytes
     state: _ReplayState
 
 
-def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
-    """快速扫描单个 JSONL 生成摘要索引条目：子会话只读首行即跳过，根会话按行提取摘要。"""
-    try:
-        chunk, _ = _read_complete_bytes(path, 0)
-    except OSError:
-        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
-    lines = chunk.splitlines()
-    # 先探查首条非空行：绝大多数子代理会话第一行即为带 parent_id 的 meta，可直接跳过余下数 MB
-    first_nonempty: bytes | None = None
+def _index_fp_fields(fp: FileFingerprint) -> dict[str, Any]:
+    """把日志指纹展开为 ``_IndexEntry`` 的元数据字段。"""
+    return {
+        "mtime_ns": fp.mtime_ns,
+        "size": fp.size,
+        "ino": fp.ino,
+        "manifest_mtime_ns": fp.manifest_mtime_ns,
+        "manifest_size": fp.manifest_size,
+        "manifest_ino": fp.manifest_ino,
+    }
+
+
+def _apply_fp_to_entry(entry: _IndexEntry, fp: FileFingerprint) -> None:
+    """把最新日志指纹写回索引条目（封存只改物理布局，摘要内容不变）。"""
+    entry.mtime_ns = fp.mtime_ns
+    entry.size = fp.size
+    entry.ino = fp.ino
+    entry.manifest_mtime_ns = fp.manifest_mtime_ns
+    entry.manifest_size = fp.manifest_size
+    entry.manifest_ino = fp.manifest_ino
+
+
+def _apply_index_event(entry: _IndexEntry, event: dict[str, Any]) -> bool:
+    """按全量扫描的同套语义把单条事件并入摘要索引（用于从清单摘要继续扫描尾部）。"""
+    kind = event.get("type")
+    if not isinstance(kind, str):
+        return False
+    if _is_run_event_kind(kind, event):
+        entry.has_run = True
+        ts = _parse_iso_timestamp(event.get("at"))
+        if ts is not None and (entry.last_run_at is None or ts > entry.last_run_at):
+            entry.last_run_at = ts
+    if kind == "meta":
+        created_at = event.get("created_at")
+        cwd = event.get("cwd")
+        remote = event.get("remote")
+        if (
+            not isinstance(created_at, str)
+            or not isinstance(cwd, str)
+            or (remote is not None and not isinstance(remote, str))
+        ):
+            return False
+        raw_parent = event.get("parent_id")
+        is_child = False
+        if raw_parent is not None:
+            if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
+                return False
+            is_child = True
+        entry.created_at = created_at
+        entry.cwd = cwd
+        entry.remote = remote
+        entry.is_child = is_child
+        return True
+    if kind == "message":
+        msg = event.get("message")
+        if not isinstance(msg, dict) or "role" not in msg:
+            return False
+        entry.raw_message_count += 1
+        return True
+    if kind == "usage":
+        try:
+            entry.prompt_tokens += int(event.get("prompt_tokens", 0))
+            entry.completion_tokens += int(event.get("completion_tokens", 0))
+            entry.total_tokens += int(event.get("total_tokens", 0))
+            entry.cached_tokens += int(event.get("cached_tokens", 0))
+            entry.reasoning_tokens += int(event.get("reasoning_tokens", 0))
+        except (TypeError, ValueError):
+            return False
+        return True
+    if kind == "compaction":
+        raw_summary = event.get("summary")
+        raw_boundary = event.get("boundary")
+        trigger = event.get("trigger")
+        if (
+            not isinstance(raw_summary, str)
+            or not raw_summary.strip()
+            or isinstance(raw_boundary, bool)
+            or not isinstance(raw_boundary, int)
+            or raw_boundary < entry.compaction_boundary
+            or raw_boundary > entry.raw_message_count
+            or trigger not in ("manual", "auto")
+        ):
+            return False
+        entry.compaction_boundary = raw_boundary
+        entry.has_compaction = True
+        return True
+    if kind == "session/archive":
+        entry.archived = bool(event.get("archived", True))
+        return True
+    if kind == "session/title":
+        raw_title = event.get("title")
+        if not isinstance(raw_title, str):
+            return False
+        try:
+            entry.title = normalize_session_title(raw_title)
+        except ValueError:
+            return False
+        return True
+    return True
+
+
+def _apply_index_tail(entry: _IndexEntry, lines: Iterator[bytes]) -> bool:
+    """把摘要覆盖偏移之后的尾部行并入条目；遇到异常行返回 False 以回退全量扫描。"""
     for raw_line in lines:
-        stripped = raw_line.strip()
-        if stripped:
-            first_nonempty = stripped
-            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        if not isinstance(event, dict) or "type" not in event:
+            return False
+        if not _apply_index_event(entry, event):
+            return False
+    return True
+
+
+def _scan_index_entry(log: SessionLog, session_id: str, fp: FileFingerprint) -> _IndexEntry:
+    """快速扫描单个会话日志生成摘要索引条目：优先复用清单摘要，仅扫描尾部。"""
+
+    def invalid() -> _IndexEntry:
+        return _IndexEntry(**_index_fp_fields(fp), valid=False)
+
+    summary = log.read_summary(
+        session_id, _INDEX_SUMMARY_KEY, version=_INDEX_SUMMARY_VERSION
+    )
+    if summary is not None:
+        base = _IndexEntry.from_dict(summary.data)
+        if base is not None and base.valid and base.created_at and base.cwd:
+            _apply_fp_to_entry(base, fp)
+            if base.is_child:
+                return base
+            try:
+                tail_ok = _apply_index_tail(
+                    base, log.iter_lines_from(session_id, summary.covered_bytes)
+                )
+            except (OSError, StorageError):
+                tail_ok = False
+            if tail_ok:
+                return base
+
+    try:
+        line_iter = log.iter_lines(session_id)
+        # 先探查首条非空行：绝大多数子代理会话第一行即为带 parent_id 的 meta，可直接跳过余下数 MB
+        first_nonempty: bytes | None = None
+        for raw_line in line_iter:
+            stripped = raw_line.strip()
+            if stripped:
+                first_nonempty = stripped
+                break
+    except OSError:
+        return invalid()
     if first_nonempty is None:
-        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+        return invalid()
     try:
         first_ev = json.loads(first_nonempty)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+        return invalid()
     if not isinstance(first_ev, dict) or "type" not in first_ev:
-        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+        return invalid()
     if first_ev.get("type") == "meta" and first_ev.get("parent_id") is not None:
         raw_parent = first_ev.get("parent_id")
         if isinstance(raw_parent, str) and SESSION_ID_PATTERN.fullmatch(raw_parent):
             return _IndexEntry(
-                mtime_ns=st.st_mtime_ns,
-                size=st.st_size,
-                ino=st.st_ino,
+                **_index_fp_fields(fp),
                 valid=True,
                 is_child=True,
                 created_at=str(first_ev.get("created_at", "")),
@@ -2208,7 +2334,12 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
     last_run_at: float | None = None
     loads = json.loads
 
-    for raw_line in lines:
+    def _all_lines() -> Iterator[bytes]:
+        if first_nonempty is not None:
+            yield first_nonempty
+        yield from line_iter
+
+    for raw_line in _all_lines():
         line = raw_line.strip()
         if not line:
             continue
@@ -2238,9 +2369,9 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
         try:
             event = loads(line)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+            return invalid()
         if not isinstance(event, dict) or "type" not in event:
-            return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+            return invalid()
         kind = event.get("type")
         if _is_run_event_kind(kind, event):
             has_run = True
@@ -2252,9 +2383,7 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
         elif kind == "message":
             msg = event.get("message")
             if not isinstance(msg, dict) or "role" not in msg:
-                return _IndexEntry(
-                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-                )
+                return invalid()
             raw_message_count += 1
         elif kind == "usage":
             try:
@@ -2264,9 +2393,7 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
                 cached_tokens += int(event.get("cached_tokens", 0))
                 reasoning_tokens += int(event.get("reasoning_tokens", 0))
             except (TypeError, ValueError):
-                return _IndexEntry(
-                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-                )
+                return invalid()
         elif kind == "compaction":
             raw_summary = event.get("summary")
             raw_boundary = event.get("boundary")
@@ -2280,9 +2407,7 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
                 or raw_boundary > raw_message_count
                 or trigger not in ("manual", "auto")
             ):
-                return _IndexEntry(
-                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-                )
+                return invalid()
             compaction_boundary = raw_boundary
             has_compaction = True
         elif kind == "session/archive":
@@ -2290,18 +2415,14 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
         elif kind == "session/title":
             raw_title = event.get("title")
             if not isinstance(raw_title, str):
-                return _IndexEntry(
-                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-                )
+                return invalid()
             try:
                 title = normalize_session_title(raw_title)
             except ValueError:
-                return _IndexEntry(
-                    mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False
-                )
+                return invalid()
 
     if meta is None:
-        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+        return invalid()
     created_at = meta.get("created_at")
     cwd = meta.get("cwd")
     remote = meta.get("remote")
@@ -2310,17 +2431,15 @@ def _scan_index_entry(path: Path, st: os.stat_result) -> _IndexEntry:
         or not isinstance(cwd, str)
         or (remote is not None and not isinstance(remote, str))
     ):
-        return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+        return invalid()
     raw_parent = meta.get("parent_id")
     is_child = False
     if raw_parent is not None:
         if not isinstance(raw_parent, str) or not SESSION_ID_PATTERN.fullmatch(raw_parent):
-            return _IndexEntry(mtime_ns=st.st_mtime_ns, size=st.st_size, ino=st.st_ino, valid=False)
+            return invalid()
         is_child = True
     return _IndexEntry(
-        mtime_ns=st.st_mtime_ns,
-        size=st.st_size,
-        ino=st.st_ino,
+        **_index_fp_fields(fp),
         valid=True,
         is_child=is_child,
         created_at=created_at,
@@ -2349,9 +2468,22 @@ class SessionStore:
     2. 进程内 LRU 完整会话缓存，命中时零解析克隆返回，文件仅尾部追加时增量续播新增字节。
     """
 
-    def __init__(self, directory: Path | None = None) -> None:
+    def __init__(
+        self,
+        directory: Path | None = None,
+        *,
+        compression: str | None = None,
+        seal_bytes: int | None = None,
+        seal_hard_bytes: int | None = None,
+    ) -> None:
         # 不传目录就用默认目录；测试可以传临时目录
         self.directory = directory if directory is not None else default_sessions_dir()
+        self._log: SessionLog = LocalSessionLog(
+            self.directory,
+            compression=compression,
+            seal_bytes=seal_bytes,
+            seal_hard_bytes=seal_hard_bytes,
+        )
         self._lock = threading.RLock()
         self._index: dict[str, _IndexEntry] = {}
         self._index_loaded = False
@@ -2420,10 +2552,229 @@ class SessionStore:
                 self._session_cache.pop(session_id, None)
 
     def path_for(self, session_id: str) -> Path:
-        """根据会话 id 算文件路径，并拒绝不合法的 id（防止路径穿越）。"""
+        """根据会话 id 算活跃明文文件路径，并拒绝不合法的 id（防止路径穿越）。"""
+        self._check_session_id(session_id)
+        return self._log.active_path(session_id)
+
+    @staticmethod
+    def _check_session_id(session_id: str) -> None:
         if not SESSION_ID_PATTERN.fullmatch(session_id):
             raise SessionError(f"会话 id 不合法：{session_id!r}")
-        return self.directory / f"{session_id}.jsonl"
+
+    # ---- 存储适配层转接：上层只读逻辑明文流，不直接碰文件 -------------------------
+
+    def exists(self, session_id: str) -> bool:
+        """会话日志是否存在。"""
+        self._check_session_id(session_id)
+        return self._log.exists(session_id)
+
+    def fingerprint(self, session_id: str) -> FileFingerprint | None:
+        """会话日志磁盘指纹（活跃段 + 封存清单）；不存在返回 None。"""
+        self._check_session_id(session_id)
+        return self._log.fingerprint(session_id)
+
+    def logical_size(self, session_id: str) -> int:
+        """逻辑明文流总字节数（跨封存段与活跃段）。"""
+        self._check_session_id(session_id)
+        return self._log.logical_size(session_id)
+
+    def iter_lines(self, session_id: str) -> Iterator[bytes]:
+        """按逻辑明文流逐行产出完整事件字节（不含换行符）。"""
+        self._check_session_id(session_id)
+        return self._log.iter_lines(session_id)
+
+    def read_events(self, session_id: str) -> list[dict[str, Any]]:
+        """读取并解析整条会话日志（容错跳过非法行与非事件行）。"""
+        events: list[dict[str, Any]] = []
+        try:
+            for raw in self.iter_lines(session_id):
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if isinstance(obj, dict) and "type" in obj:
+                    events.append(obj)
+        except OSError:
+            return []
+        except StorageError as exc:
+            raise SessionError(f"无法读取会话日志 {session_id}：{exc}") from exc
+        return events
+
+    def export_plaintext(self, session_id: str) -> str:
+        """导出整条会话日志为明文 JSONL 文本（审计/脱敏打包用）。"""
+        self._check_session_id(session_id)
+        try:
+            return self._log.export_plaintext(session_id)
+        except StorageError as exc:
+            raise SessionError(f"无法读取会话日志 {session_id}：{exc}") from exc
+
+    def list_log_files(self) -> list[tuple[str, FileFingerprint]]:
+        """列出目录内全部会话日志及其指纹（供用量扫描等目录级读取）。"""
+        return self._log.list_files()
+
+    # ---- 封存压缩维护（回合结束 / 长回合中途 / CLI） ------------------------------
+
+    def seal_if_needed(
+        self,
+        session_id: str,
+        *,
+        force: bool = False,
+        blocking: bool | None = None,
+        extra_summaries: dict[str, dict[str, Any]] | None = None,
+    ) -> SealResult:
+        """活跃段完整行达到阈值时封存为压缩段，并把摘要快照写入清单。"""
+        return self._seal_with_summary(
+            session_id,
+            force=force,
+            blocking=blocking,
+            extra_summaries=extra_summaries,
+            allow_scan=bool(force or blocking),
+        )
+
+    def _summary_for_seal(
+        self, session_id: str, fp_before: FileFingerprint, *, allow_scan: bool
+    ) -> dict[str, Any] | None:
+        """为封存准备索引摘要：只在索引条目与当前指纹一致时携带，避免写入过期摘要。"""
+        with self._lock:
+            entry = self._index.get(session_id)
+        if entry is None or not entry.valid or not entry.matches_fingerprint(fp_before):
+            if not allow_scan:
+                return None
+            try:
+                entry = _scan_index_entry(self._log, session_id, fp_before)
+            except StorageError:
+                return None
+            if not entry.valid:
+                return None
+            with self._lock:
+                self._index[session_id] = entry
+        if not entry.matches_fingerprint(fp_before):
+            return None
+        try:
+            covered = self._log.logical_size(session_id)
+        except StorageError:
+            return None
+        return {
+            _INDEX_SUMMARY_KEY: {
+                "v": _INDEX_SUMMARY_VERSION,
+                "covered_bytes": covered,
+                "data": entry.to_dict(),
+            }
+        }
+
+    def _seal_with_summary(
+        self,
+        session_id: str,
+        *,
+        force: bool,
+        blocking: bool | None,
+        extra_summaries: dict[str, dict[str, Any]] | None,
+        allow_scan: bool,
+    ) -> SealResult:
+        self._check_session_id(session_id)
+        try:
+            fp_before = self._log.fingerprint(session_id)
+        except StorageError as exc:
+            raise SessionError(f"会话日志损坏：{exc}") from exc
+        updates: dict[str, dict[str, Any]] = {}
+        used_index_summary = False
+        if fp_before is not None:
+            index_summary = self._summary_for_seal(session_id, fp_before, allow_scan=allow_scan)
+            if index_summary:
+                updates.update(index_summary)
+                used_index_summary = True
+        if extra_summaries:
+            updates.update(extra_summaries)
+        try:
+            result = self._log.seal_if_needed(
+                session_id,
+                force=force,
+                blocking=blocking,
+                summaries=updates or None,
+            )
+        except StorageError as exc:
+            raise SessionError(f"封存会话 {session_id} 失败：{exc}") from exc
+        if result.status in ("sealed", "trimmed"):
+            with self._lock:
+                entry = self._index.get(session_id)
+                if (
+                    result.status == "sealed"
+                    and used_index_summary
+                    and entry is not None
+                    and fp_before is not None
+                    and entry.matches_fingerprint(fp_before)
+                ):
+                    try:
+                        fp_after = self._log.fingerprint(session_id)
+                    except StorageError:
+                        fp_after = None
+                    if fp_after is not None:
+                        _apply_fp_to_entry(entry, fp_after)
+                    else:
+                        self._index.pop(session_id, None)
+                else:
+                    self._index.pop(session_id, None)
+        return result
+
+    def seal_if_massive(self, session_id: str) -> SealResult | None:
+        """活跃文件达到硬阈值时尝试强制封存；未达阈值返回 None。"""
+        self._check_session_id(session_id)
+        try:
+            fp_before = self._log.fingerprint(session_id)
+        except StorageError as exc:
+            raise SessionError(f"会话日志损坏：{exc}") from exc
+        if fp_before is None:
+            return None
+        summary: dict[str, Any] | None = None
+        with self._lock:
+            entry = self._index.get(session_id)
+        if entry is not None and entry.valid and entry.matches_fingerprint(fp_before):
+            summary = self._summary_for_seal(session_id, fp_before, allow_scan=False)
+        try:
+            result = self._log.seal_if_massive(session_id, summaries=summary)
+        except StorageError as exc:
+            raise SessionError(f"封存会话 {session_id} 失败：{exc}") from exc
+        if result is None:
+            return None
+        if result.status in ("sealed", "trimmed"):
+            with self._lock:
+                entry = self._index.get(session_id)
+                if (
+                    result.status == "sealed"
+                    and summary is not None
+                    and entry is not None
+                    and entry.matches_fingerprint(fp_before)
+                ):
+                    try:
+                        fp_after = self._log.fingerprint(session_id)
+                    except StorageError:
+                        fp_after = None
+                    if fp_after is not None:
+                        _apply_fp_to_entry(entry, fp_after)
+                    else:
+                        self._index.pop(session_id, None)
+                else:
+                    self._index.pop(session_id, None)
+        return result
+
+    def decompress_session(self, session_id: str) -> int:
+        """把会话日志合并回单一明文 JSONL（删除封存段），返回明文总字节数。"""
+        self._check_session_id(session_id)
+        try:
+            size = self._log.decompress(session_id)
+        except StorageError as exc:
+            raise SessionError(f"解压会话 {session_id} 失败：{exc}") from exc
+        self.invalidate_cache(session_id)
+        return size
+
+    def verify_session(self, session_id: str) -> list[str]:
+        """校验会话封存段完整性，返回问题列表。"""
+        self._check_session_id(session_id)
+        return self._log.verify(session_id)
+
 
     def append_event(
         self, session_id: str, event: dict[str, Any], *, token: str | None = None
@@ -2436,51 +2787,40 @@ class SessionStore:
         stamped = {**event, "by": writer_identity()}
         if token is not None:  # 写入的会话对象：据此区分“自己写的”和“别处写的”
             stamped["w"] = token
-        data = (json.dumps(stamped, ensure_ascii=False) + "\n").encode("utf-8")
-        st_after: os.stat_result | None = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)  # 目录不存在就创建
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-            try:
-                written = os.write(fd, data)
-                while written < len(data):  # 极少见的部分写：补完剩余字节
-                    written += os.write(fd, data[written:])
-                with contextlib.suppress(OSError):
-                    st_after = os.fstat(fd)
-            finally:
-                os.close(fd)
+            result = self._log.append(session_id, stamped)
         except OSError as exc:
             raise SessionError(f"无法写入会话文件 {path}：{exc}") from exc
 
         # 若无其他进程在期间插写，原地推进内存索引条目，免去下次列会话重读文件
-        if st_after is not None:
+        fp_after = result.fingerprint
+        if fp_after is not None:
             with self._lock:
                 existing = self._index.get(session_id)
                 if existing is not None:
                     if (
-                        existing.ino == st_after.st_ino
-                        and existing.size + len(data) == st_after.st_size
-                        and existing.apply_event(stamped, event_mtime=st_after.st_mtime)
+                        existing.ino == fp_after.ino
+                        and existing.manifest_mtime_ns == fp_after.manifest_mtime_ns
+                        and existing.manifest_size == fp_after.manifest_size
+                        and existing.size + result.line_bytes == fp_after.size
+                        and existing.apply_event(stamped, event_mtime=fp_after.mtime)
                     ):
-                        existing.size = st_after.st_size
-                        existing.mtime_ns = st_after.st_mtime_ns
+                        existing.size = fp_after.size
+                        existing.mtime_ns = fp_after.mtime_ns
                     else:
                         self._index.pop(session_id, None)
 
     def read_external_changes(self, session: Session) -> ExternalChange | None:
         """读出 session.synced_offset 之后、不是本进程写的事件，汇总成改动摘要。"""
-        path = self.path_for(session.id)
         try:
-            size = path.stat().st_size
-        except OSError:
-            return None
-        if size <= session.synced_offset:
-            return None
-        try:
-            lines, end = _read_complete_lines(path, session.synced_offset)
-        except OSError:
+            size = self._log.logical_size(session.id)
+            if size <= session.synced_offset:
+                return None
+            chunk, end = self._log.read_from(session.id, session.synced_offset)
+        except (OSError, StorageError):
             return None
         session.synced_offset = end
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
         foreign: list[dict[str, Any]] = []
         for line in lines:
             try:
@@ -2541,12 +2881,12 @@ class SessionStore:
         if (
             session_id is not None
             and SESSION_ID_PATTERN.fullmatch(session_id)
-            and not self.path_for(session_id).exists()
+            and not self._log.exists(session_id)
         ):
             resolved_id = session_id
         else:
             resolved_id = _new_session_id()
-            while self.path_for(resolved_id).exists():  # 极小概率撞 id，重新生成
+            while self._log.exists(resolved_id):  # 极小概率撞 id，重新生成
                 resolved_id = _new_session_id()
         session_id = resolved_id
         # 本地时区的 ISO 时间，带时区偏移
@@ -2585,22 +2925,18 @@ class SessionStore:
             if label is not None:
                 meta_event["label"] = label
         self.append_event(session_id, meta_event, token=session.writer_token)
-        try:
-            st = path.stat()
-            session.synced_offset = st.st_size
+        created_fp = self._log.fingerprint(session_id)
+        session.synced_offset = self._log.logical_size(session_id)
+        if created_fp is not None:
             with self._lock:
                 self._index[session_id] = _IndexEntry(
-                    mtime_ns=st.st_mtime_ns,
-                    size=st.st_size,
-                    ino=st.st_ino,
+                    **_index_fp_fields(created_fp),
                     valid=True,
                     is_child=parent_id is not None,
                     created_at=created_at,
                     cwd=str(cwd),
                     remote=remote,
                 )
-        except OSError:
-            session.synced_offset = _file_size(path)
         return session
 
     def discard_if_blank(self, session: Session) -> bool:
@@ -2618,7 +2954,7 @@ class SessionStore:
         if not on_disk.is_blank:
             return False
         try:
-            self.path_for(session.id).unlink(missing_ok=True)
+            self._log.delete(session.id)
             self.lease_path(session.id).unlink(missing_ok=True)
         except OSError as exc:
             _log.warning("删除空会话 %s 失败：%s", session.id, exc)
@@ -2641,52 +2977,35 @@ class SessionStore:
         """
         if not self.directory.is_dir():
             return []
-        try:
-            with os.scandir(self.directory) as it:
-                disk_files: list[tuple[str, Path, os.stat_result]] = []
-                for dirent in it:
-                    name = dirent.name
-                    if not name.endswith(".jsonl"):
-                        continue
-                    sid = name[:-6]
-                    if not SESSION_ID_PATTERN.fullmatch(sid):
-                        continue
-                    try:
-                        st = dirent.stat()
-                    except OSError:
-                        continue
-                    disk_files.append((sid, Path(dirent.path), st))
-        except OSError:
-            return []
+        disk_files = self._log.list_files()
 
         with self._lock:
             self._load_disk_index_locked()
             cached_snapshot = dict(self._index)
 
         seen_ids: set[str] = set()
-        to_scan: list[tuple[str, Path, os.stat_result]] = []
+        to_scan: list[tuple[str, FileFingerprint]] = []
         fresh_entries: dict[str, tuple[_IndexEntry, float]] = {}
 
-        for sid, path, st in disk_files:
+        for sid, fp in disk_files:
             seen_ids.add(sid)
-            if since_mtime is not None and st.st_mtime < since_mtime:
+            if since_mtime is not None and fp.mtime < since_mtime:
                 continue
             cached = cached_snapshot.get(sid)
-            if (
-                cached is not None
-                and cached.mtime_ns == st.st_mtime_ns
-                and cached.size == st.st_size
-                and cached.ino == st.st_ino
-            ):
-                fresh_entries[sid] = (cached, st.st_mtime)
+            if cached is not None and cached.matches_fingerprint(fp):
+                fresh_entries[sid] = (cached, fp.mtime)
             else:
-                to_scan.append((sid, path, st))
+                to_scan.append((sid, fp))
 
         scanned: dict[str, _IndexEntry] = {}
-        for sid, path, st in to_scan:
-            entry = _scan_index_entry(path, st)
+        for sid, fp in to_scan:
+            try:
+                entry = _scan_index_entry(self._log, sid, fp)
+            except StorageError as exc:
+                _log.warning("扫描会话 %s 失败：%s", sid, exc)
+                entry = _IndexEntry(**_index_fp_fields(fp), valid=False)
             scanned[sid] = entry
-            fresh_entries[sid] = (entry, st.st_mtime)
+            fresh_entries[sid] = (entry, fp.mtime)
 
         dirty = bool(scanned)
         disk_payload: dict[str, dict[str, Any]] | None = None
@@ -2723,25 +3042,7 @@ class SessionStore:
         """只列会话 id（按最近使用时间倒序）：只读目录项，不解析 JSONL 内容。"""
         if not self.directory.is_dir():
             return []
-        entries: list[tuple[float, str]] = []
-        try:
-            with os.scandir(self.directory) as it:
-                for dirent in it:
-                    name = dirent.name
-                    if not name.endswith(".jsonl"):
-                        continue
-                    sid = name[:-6]
-                    if not SESSION_ID_PATTERN.fullmatch(sid):
-                        continue  # 非法文件名不参与补全
-                    try:
-                        modified_at = dirent.stat().st_mtime
-                    except OSError:
-                        continue
-                    entries.append((modified_at, sid))
-        except OSError:
-            return []
-        entries.sort(reverse=True)  # 修改时间新的在前，id 作为同时间的稳定次序
-        return [session_id for _, session_id in entries]
+        return self._log.list_ids()
 
     def latest(self, cwd: Path | None = None, *, remote: str | None = None) -> SessionSummary:
         """找最近使用的会话；给了 cwd 就只找创建时机器与工作目录都相同的会话。"""
@@ -2755,24 +3056,19 @@ class SessionStore:
         return summaries[0]
 
     def load(self, session_id: str) -> Session:
-        """从 JSONL 文件恢复会话；文件不存在或内容损坏时抛 SessionError。"""
+        """从会话日志恢复会话；文件不存在或内容损坏时抛 SessionError。"""
         path = self.path_for(session_id)
         try:
-            st = path.stat()
-        except OSError as exc:
+            fp = self._log.fingerprint(session_id)
+        except StorageError as exc:
+            raise SessionError(f"会话日志损坏：{exc}") from exc
+        if fp is None or not self._log.exists(session_id):
             self.invalidate_cache(session_id)
-            raise SessionError(f"会话不存在：{session_id}") from exc
-        if not path.is_file():
             raise SessionError(f"会话不存在：{session_id}")
 
         with self._lock:
             cached = self._session_cache.get(session_id)
-            if (
-                cached is not None
-                and cached.mtime_ns == st.st_mtime_ns
-                and cached.size == st.st_size
-                and cached.ino == st.st_ino
-            ):
+            if cached is not None and cached.fp.matches(fp):
                 self._session_cache.move_to_end(session_id)
                 return cached.state.build_session(
                     session_id=session_id,
@@ -2781,57 +3077,42 @@ class SessionStore:
                     synced_offset=cached.synced_offset,
                 )
 
-        # 增量续播快路径：同一文件仅尾部追加（inode 未变、文件未缩小且旧偏移尾部签名一致）
-        if (
-            cached is not None
-            and cached.ino == st.st_ino
-            and cached.synced_offset > 0
-            and st.st_size >= cached.synced_offset
-            and st.st_mtime_ns >= cached.mtime_ns
-        ):
+        # 增量续播快路径：从已同步逻辑偏移续读，校验尾部签名后只解析新增完整行
+        if cached is not None and cached.synced_offset > 0:
             try:
-                sig_len = len(cached.tail_sig)
-                with path.open("rb") as fh:
-                    fh.seek(cached.synced_offset - sig_len)
-                    observed_sig = fh.read(sig_len)
-                    if observed_sig == cached.tail_sig:
-                        extra = fh.read()
-                        cut = extra.rfind(b"\n") + 1
-                        new_offset = cached.synced_offset + cut
-                        state = cached.state.clone()
-                        if cut > 0:
-                            state.apply_bytes(extra[:cut], path)
-                            combined_tail = (cached.tail_sig + extra[:cut])[-_TAIL_SIG_BYTES:]
-                        else:
-                            combined_tail = cached.tail_sig
-                        loaded = state.build_session(
-                            session_id=session_id,
-                            store=self,
-                            path=path,
-                            synced_offset=new_offset,
-                        )
-                        index_entry = state.to_index_entry(st, path)
-                        with self._lock:
-                            self._put_session_cache_locked(
-                                session_id,
-                                _CachedSession(
-                                    mtime_ns=st.st_mtime_ns,
-                                    size=st.st_size,
-                                    ino=st.st_ino,
-                                    synced_offset=new_offset,
-                                    tail_sig=combined_tail,
-                                    state=state,
-                                ),
-                            )
-                            self._index[session_id] = index_entry
-                        return loaded
-            except OSError:
-                pass  # 退回全量读取
+                incremental = self._log.read_incremental(
+                    session_id, cached.synced_offset, cached.tail_sig
+                )
+            except StorageError as exc:
+                raise SessionError(f"会话日志损坏：{exc}") from exc
+            if incremental is not None:
+                state = cached.state.clone()
+                if incremental.data:
+                    state.apply_bytes(incremental.data, path)
+                loaded = state.build_session(
+                    session_id=session_id,
+                    store=self,
+                    path=path,
+                    synced_offset=incremental.offset,
+                )
+                index_entry = state.to_index_entry(fp, path)
+                with self._lock:
+                    self._put_session_cache_locked(
+                        session_id,
+                        _CachedSession(
+                            fp=fp,
+                            synced_offset=incremental.offset,
+                            tail_sig=incremental.tail_sig,
+                            state=state,
+                        ),
+                    )
+                    self._index[session_id] = index_entry
+                return loaded
 
         # 冷加载：单次二进制读取 + 字节行直接 json.loads
         try:
-            chunk, synced_offset = _read_complete_bytes(path, 0)
-        except OSError as exc:
+            chunk, synced_offset = self._log.read_all(session_id)
+        except (OSError, StorageError) as exc:
             raise SessionError(f"无法读取会话文件 {path}：{exc}") from exc
 
         state = _ReplayState()
@@ -2842,15 +3123,13 @@ class SessionStore:
             path=path,
             synced_offset=synced_offset,
         )
-        index_entry = state.to_index_entry(st, path)
+        index_entry = state.to_index_entry(fp, path)
         tail_sig = chunk[-_TAIL_SIG_BYTES:] if synced_offset > 0 else b""
         with self._lock:
             self._put_session_cache_locked(
                 session_id,
                 _CachedSession(
-                    mtime_ns=st.st_mtime_ns,
-                    size=st.st_size,
-                    ino=st.st_ino,
+                    fp=fp,
                     synced_offset=synced_offset,
                     tail_sig=tail_sig,
                     state=state,

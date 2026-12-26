@@ -27,8 +27,7 @@ def _extract_turn_prompt(store: SessionStore, session_id: str, turn_id: str | No
     优先匹配消息自身携带的 ``turn_id``；旧日志缺少该字段时，按 ``turn/started``
     之后的第一条非插话用户消息归属。指定 ``turn_id`` 但找不到时抛出 ``ValueError``。
     """
-    raw_path = store.path_for(session_id)
-    if not raw_path.is_file():
+    if not store.exists(session_id):
         if turn_id:
             raise ValueError(f"找不到会话日志：{session_id}")
         return ""
@@ -39,8 +38,8 @@ def _extract_turn_prompt(store: SessionStore, session_id: str, turn_id: str | No
     saw_target_turn = False
     active_turn: str | None = None
     try:
-        for line in raw_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
+        for raw in store.iter_lines(session_id):
+            line = raw.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
