@@ -228,14 +228,14 @@ def test_effort_policy_escalation_no_progress_once_and_rollback() -> None:
 
 
 def test_effort_policy_config_default_off(tmp_path: Path) -> None:
-    """动态档位实验默认关闭，不改变运行时默认值。"""
+    """动态档位实验默认观察，不改变运行时默认值。"""
     from xsgent.config import ConfigError, load_settings
 
     cfg = tmp_path / "config.toml"
     settings = load_settings(env={}, path=cfg, require_model=False)
-    assert settings.effort_policy_mode == "off"
-    assert policy_from_settings(settings).effort_policy_mode == "off"
-    assert policy_from_settings(settings).mode("effort_policy_mode") == "off"
+    assert settings.effort_policy_mode == "observe"
+    assert policy_from_settings(settings).effort_policy_mode == "observe"
+    assert policy_from_settings(settings).mode("effort_policy_mode") == "observe"
     observed = load_settings(
         env={"XSGENT_EFFORT_POLICY_MODE": "observe"},
         path=cfg,

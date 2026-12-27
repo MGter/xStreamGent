@@ -65,7 +65,7 @@ async def test_read_file_truncates_very_long_lines(tmp_path: Path) -> None:
 async def test_overwrite_existing_file_requires_read(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("old", "utf-8")
     registry = _registry(tmp_path)
-    with pytest.raises(ToolError, match="还没有读过"):
+    with pytest.raises(ToolError, match="未读过"):
         await _call(registry, "write_file", path="a.txt", content="new")
     await _call(registry, "read_file", path="a.txt")
     await _call(registry, "write_file", path="a.txt", content="new")

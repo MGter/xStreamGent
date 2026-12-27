@@ -59,7 +59,7 @@ def test_another_writer_and_cross_tree_evidence(tmp_path: Path) -> None:
     tracker = FileStateTracker()
     tracker.record(a1, root=ws1)
     tracker.check_writable(a1, "a.txt", root=ws1)
-    with pytest.raises(ToolError, match="还没有读过"):
+    with pytest.raises(ToolError, match="未读过"):
         tracker.check_writable(a2, "a.txt", root=ws2)
     # 另一写者修改（mtime/size 变化）
     a1.write_text("one changed\n", encoding="utf-8")

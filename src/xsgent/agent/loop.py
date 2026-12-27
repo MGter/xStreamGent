@@ -2447,8 +2447,10 @@ class Agent:
                         with contextlib.suppress(Exception):
                             handle.inbox.append(
                                 InboxEnvelope(
-                                    kind="steer",
-                                    content=(
+                                    id=self._next_web_envelope_id(),
+                                    kind="branch_steer",
+                                    sender=snap.parent_branch_id,
+                                    text=(
                                         "[预算收尾提醒] 剩余时间预算即将耗尽，请立即停止新探索，"
                                         "汇总当前已验证结论、已修改文件与剩余未完成项并结束回合。"
                                     ),

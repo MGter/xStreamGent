@@ -147,7 +147,7 @@ async def test_multi_edit_guards(tmp_path: Path) -> None:
     args = json.dumps({"path": path.name, "edits": [{"old_string": "a", "new_string": "b"}]})
     with pytest.raises(ToolError, match="参数不合法"):
         await registry.execute("multi_edit", json.dumps({"path": path.name, "edits": []}))
-    with pytest.raises(ToolError, match="read_file"):
+    with pytest.raises(ToolError, match="未读过"):
         await registry.execute("multi_edit", args)
     await registry.execute("read_file", json.dumps({"path": path.name}))
     policy = SandboxExecutionPolicy(mode=SandboxMode.READ_ONLY, workspace_root=tmp_path)

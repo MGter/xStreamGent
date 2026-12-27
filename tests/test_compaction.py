@@ -526,7 +526,7 @@ async def test_agent_auto_compacts_before_request(tmp_path: Path) -> None:
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
-        max_context_tokens=3000,
+        max_context_tokens=4000,
         compact_keep_tokens=1,
         on_notice=notices.append,
     )

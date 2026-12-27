@@ -413,7 +413,7 @@ async def test_unread_before_write_and_stale_mtime_protect_external_edits(tmp_pa
         and ev["message"].get("role") == "tool"
         and ev["message"].get("tool_call_id") == "c_unread"
     )
-    assert "最新内容预览" in unread_msg
+    assert "最新完整内容预览" in unread_msg
     assert "1\tMODE = 'initial'" in unread_msg
 
     # 外部进程修改文件并推进 mtime，确保戳变化

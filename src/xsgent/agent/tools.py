@@ -395,8 +395,9 @@ class FileStateTracker:
         seen = self._records.get(self._key(canonical, root))
         if seen is None:
             snippet = self._preview_snippet(canonical, max_lines=200, max_chars=8192)
-            # 审计修复 #3：小文件已在预览里完整展示时刷新已读状态，免去多余 read_file 往返
-            if snippet and "后续省略]" not in snippet:
+            # 审计修复 #3：仅工作区内的小文件可预览后刷新已读状态；软链越界不得自动授写。
+            in_workspace = root is None or canonical.is_relative_to(root.resolve(strict=False))
+            if in_workspace and snippet and "后续省略]" not in snippet:
                 total_lines = snippet.count("\n")
                 self.record(
                     canonical,

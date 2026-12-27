@@ -135,7 +135,7 @@ def test_remote_registry_forwards_tools(workspace: RemoteWorkspace) -> None:
         assert "int main" in text
         # 读后写校验在远端成立：没读过的已存在文件不能直接覆盖
         (root / "other.c").write_text("x\n", "utf-8")
-        with pytest.raises(ToolError, match="还没有读过"):
+        with pytest.raises(ToolError, match="未读过"):
             await registry.execute("write_file", json.dumps({"path": "other.c", "content": "y\n"}))
         await registry.execute(
             "edit_file",

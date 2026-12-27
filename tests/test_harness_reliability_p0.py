@@ -387,7 +387,7 @@ def test_edit_protection_includes_snippet_and_duplicate_line_numbers(tmp_path: P
     tracker = FileStateTracker()
     with pytest.raises(ToolError) as exc_info:
         tracker.check_writable(target, "demo.py")
-    assert "最新内容预览" in str(exc_info.value)
+    assert "最新完整内容预览" in str(exc_info.value)
     assert "alpha = 1" in str(exc_info.value)
 
     with pytest.raises(ToolError) as dup_exc:

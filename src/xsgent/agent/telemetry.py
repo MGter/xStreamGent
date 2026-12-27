@@ -774,7 +774,7 @@ def classify_tool_error_text(tool_name: str, text: str) -> tuple[ToolStatus, Rea
         return ToolStatus.FAILED, ReasonCode.PATH_OUT_OF_BOUNDS
     if "文件不存在" in text:
         return ToolStatus.FAILED, ReasonCode.FILE_NOT_FOUND
-    if "还没有读过它" in text:
+    if "还没有读过它" in text or "此前未读过它" in text:
         return ToolStatus.FAILED, ReasonCode.FILE_UNREAD_BEFORE_WRITE
     if "在上次读取后被修改过" in text:
         return ToolStatus.FAILED, ReasonCode.FILE_STALE_MTIME
