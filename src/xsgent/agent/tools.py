@@ -1242,18 +1242,25 @@ async def _spawn_command(
 
 
 def _restore_windows_labels(context: ToolContext) -> None:
-    """helper 被超时强杀后，父进程尽力把 Windows 可写根的 Low 标签恢复为 Medium。"""
+    """helper 被超时强杀后，父进程尽力把 Windows 可写根与单次授权目录的 Low 标签恢复为 Medium。"""
     policy = context.effective_policy
-    if policy.mode is not SandboxMode.WORKSPACE_WRITE:
+    if policy.mode is SandboxMode.DANGER_FULL_ACCESS:
         return
     try:
         from xsgent.agent.sandbox_windows_exec import restore_labels
     except ImportError:
         return
-    roots = [policy.workspace_root.resolve()]
+    roots: list[Path] = []
+    if policy.mode is SandboxMode.WORKSPACE_WRITE:
+        roots.append(policy.workspace_root.resolve())
+        with contextlib.suppress(SandboxUnavailable):
+            roots.extend(validated_additional_writable_roots(policy))
     with contextlib.suppress(SandboxUnavailable):
-        roots.extend(validated_additional_writable_roots(policy))
-    restore_labels(roots)
+        for granted in validated_granted_writable_roots(policy):
+            if granted not in roots:
+                roots.append(granted)
+    if roots:
+        restore_labels(roots)
 
 
 def _compact_command_output(text: str, command: str, context: ToolContext) -> str:
@@ -1295,7 +1302,7 @@ def _is_long_verify_command(command: str) -> bool:
     if any(ch in command for ch in ";&|<>`\n") or "$(" in command:
         return False
     try:
-        tokens = shlex.split(command)
+        tokens = shlex.split(command, posix=not IS_WINDOWS)
     except ValueError:
         return False
     if not tokens:

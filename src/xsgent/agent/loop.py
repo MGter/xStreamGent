@@ -603,10 +603,48 @@ _BLOCKED_GRANT_DIRS = frozenset(
         "/opt",
         "/System",
         "/Library",
-        "/Windows",
+    }
+)
+_WINDOWS_BLOCKED_TOP_DIRS = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "users",
+        "recovery",
+        "system volume information",
     }
 )
 
+
+def _is_blocked_grant_dir(resolved: Path) -> bool:
+    """判断路径是否命中 POSIX 或 Windows 系统关键目录黑名单。"""
+    raw = str(resolved)
+    if raw in _BLOCKED_GRANT_DIRS:
+        return True
+    # 兼容 Windows 路径（包括测试环境传入的 PureWindowsPath 或原生 nt 路径）
+    norm = raw.replace("/", "\\").rstrip("\\")
+    lower = norm.casefold()
+    if len(norm) >= 3 and norm[1:3] == ":\\":
+        rel = lower[3:]
+        top = rel.split("\\", 1)[0]
+        if top in _WINDOWS_BLOCKED_TOP_DIRS and (
+            "\\" not in rel or rel in {"windows\\system32", "windows\\syswow64"}
+        ):
+            return True
+    if os.name == "nt":
+        for env_key in (
+            "SYSTEMROOT",
+            "WINDIR",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "PROGRAMDATA",
+        ):
+            val = os.environ.get(env_key, "").strip().replace("/", "\\").rstrip("\\").casefold()
+            if val and (lower == val or lower == f"{val}\\system32"):
+                return True
+    return False
 
 @dataclass(frozen=True)
 class WriteGrantRequest:
@@ -760,8 +798,10 @@ def parse_write_grant(
         if not candidate.is_absolute():
             candidate = ws_resolved / candidate
         abs_path = Path(os.path.abspath(candidate))
-        if abs_path.is_symlink():
-            raise EscalationError(f"writable_roots 不能是符号链接：{raw_entry}，工具没有执行。")
+        if abs_path.is_symlink() or abs_path.is_junction():
+            raise EscalationError(
+                f"writable_roots 不能是符号链接或目录联接：{raw_entry}，工具没有执行。"
+            )
         if not abs_path.exists():
             raise EscalationError(f"writable_roots 目录不存在：{raw_entry}，工具没有执行。")
         if not abs_path.is_dir():
@@ -773,7 +813,7 @@ def parse_write_grant(
             raise EscalationError(
                 f"writable_roots 禁止授权用户主目录本身：{raw_entry}，工具没有执行。"
             )
-        if str(resolved) in _BLOCKED_GRANT_DIRS:
+        if _is_blocked_grant_dir(resolved):
             raise EscalationError(
                 f"writable_roots 禁止授权系统关键目录：{raw_entry}，工具没有执行。"
             )

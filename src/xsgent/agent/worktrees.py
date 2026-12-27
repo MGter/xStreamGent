@@ -320,7 +320,7 @@ def _composition_argv(command: str) -> list[str]:
     if parts and not any(ch in _COMPOSITION_SHELL_META for ch in text):
         return parts
     if os.name == "nt":
-        return ["cmd.exe", "/c", text]
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", text]
     return ["bash", "-lc", text]
 
 

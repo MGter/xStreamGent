@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -279,6 +280,8 @@ def _setup_apis() -> None:
     _advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
 
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
     _kernel32.LocalFree.restype = ctypes.c_void_p
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -515,17 +518,166 @@ def _set_integrity_level(path: Path, level: str) -> None:
         raise _SetupError(f"设置目录完整性标签 {level} 失败：{path}")
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+def _il_ref_dir() -> Path:
+    override = os.environ.get("XSGENT_WIN_IL_REF_DIR", "").strip()
+    root = Path(override) if override else Path(tempfile.gettempdir()) / "xsgent-win-il-refs"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _il_key(path: Path) -> str:
+    return hashlib.sha256(str(path).lower().encode("utf-8")).hexdigest()[:24]
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            # ERROR_ACCESS_DENIED(5) 表示进程存在但无权查询，保守视作存活
+            return ctypes.get_last_error() == 5  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            code = wintypes.DWORD()
+            if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return int(code.value) == _STILL_ACTIVE
+        finally:
+            _kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _il_lock(path: Path):
+    """按目录规范路径加跨进程文件锁，避免并行受限命令互相踩踏完整性标签。"""
+    lock_path = _il_ref_dir() / f"{_il_key(path)}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+            else:
+                import fcntl
+
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _read_live_pids(
+    state_path: Path, *, alive_fn: Callable[[int], bool] = _pid_is_alive
+) -> list[int]:
+    if not state_path.exists():
+        return []
+    live: list[int] = []
+    with contextlib.suppress(OSError):
+        for line in state_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line.isdigit():
+                continue
+            pid = int(line)
+            if alive_fn(pid) and pid not in live:
+                live.append(pid)
+    return live
+
+
+def _write_pids(state_path: Path, pids: list[int]) -> None:
+    if not pids:
+        with contextlib.suppress(OSError):
+            state_path.unlink(missing_ok=True)
+        return
+    state_path.write_text("\n".join(str(p) for p in pids) + "\n", encoding="utf-8")
+
+
 def _restore_integrity_level(path: Path) -> None:
     """退出清理：恢复 Medium；失败时不覆盖主错误。"""
     with contextlib.suppress(_SetupError, OSError):
         _set_integrity_level(path, "Medium")
 
 
-def restore_labels(roots: list[Path]) -> None:
-    """供父进程在 helper 被强杀（如超时）后恢复可写根标签。"""
+def acquire_integrity_label(
+    path: Path,
+    *,
+    pid: int | None = None,
+    set_fn: Callable[[Path, str], None] = _set_integrity_level,
+    alive_fn: Callable[[int], bool] = _pid_is_alive,
+) -> None:
+    """登记当前 helper 占用并在必要时将目录设为 Low 完整性标签。"""
+    owner_pid = os.getpid() if pid is None else pid
+    state_path = _il_ref_dir() / f"{_il_key(path)}.pids"
+    with _il_lock(path):
+        live = _read_live_pids(state_path, alive_fn=alive_fn)
+        if owner_pid not in live:
+            live.append(owner_pid)
+        set_fn(path, "Low")
+        _write_pids(state_path, live)
+
+
+def release_integrity_label(
+    path: Path,
+    *,
+    pid: int | None = None,
+    restore_fn: Callable[[Path], None] = _restore_integrity_level,
+    alive_fn: Callable[[int], bool] = _pid_is_alive,
+) -> bool:
+    """释放当前 helper 占用；仅当无其他存活 helper 占用同一目录时才恢复 Medium。"""
+    owner_pid = os.getpid() if pid is None else pid
+    state_path = _il_ref_dir() / f"{_il_key(path)}.pids"
+    with _il_lock(path):
+        live = [p for p in _read_live_pids(state_path, alive_fn=alive_fn) if p != owner_pid]
+        _write_pids(state_path, live)
+        if not live:
+            restore_fn(path)
+            return True
+        return False
+
+
+def restore_labels(
+    roots: list[Path],
+    *,
+    restore_fn: Callable[[Path], None] = _restore_integrity_level,
+    alive_fn: Callable[[int], bool] = _pid_is_alive,
+) -> None:
+    """供父进程在 helper 被强杀（如超时）后恢复可写根标签（若仍有其他并行命令存活则跳过）。"""
     for root in roots:
-        if root.exists():
-            _restore_integrity_level(root)
+        if not root.exists():
+            continue
+        state_path = _il_ref_dir() / f"{_il_key(root)}.pids"
+        with _il_lock(root):
+            live = _read_live_pids(state_path, alive_fn=alive_fn)
+            _write_pids(state_path, live)
+            if not live:
+                restore_fn(root)
 
 
 def _open_own_token() -> int:
@@ -718,7 +870,7 @@ def _run(
 
         for root, sid_ptr in capabilities:
             _grant_write_ace(root, sid_ptr)
-            _set_integrity_level(root, "Low")
+            acquire_integrity_label(root)
             label_roots.append(root)
 
         restricted_token = handles.add(
@@ -777,7 +929,7 @@ def _run(
     finally:
         # 先恢复目录标签，失败尽力而为；再关句柄（关 Job 会杀掉残留进程）
         for root in label_roots:
-            _restore_integrity_level(root)
+            release_integrity_label(root)
         handles.close_all()
         for sid_ptr in local_sid_ptrs:
             _kernel32.LocalFree(ctypes.c_void_p(sid_ptr))
