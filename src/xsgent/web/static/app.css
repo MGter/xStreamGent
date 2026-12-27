@@ -4684,6 +4684,325 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   box-shadow: 2px 2px 0 #09090b;
 }
 
+/* === P5R 怪盗团全界面皮肤适配 === */
+:root[data-skin="p5r"] #topbar {
+  background: linear-gradient(108deg, #08080a 0%, #111115 74%, #260409 100%);
+  border-bottom: 2px solid #e60012;
+  box-shadow: 0 3px 0 rgba(230, 0, 18, 0.25);
+}
+:root[data-skin="p5r"] .breadcrumb .bc-title,
+:root[data-skin="p5r"] #topbar .top-pill {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+:root[data-skin="p5r"] #left-sidebar {
+  background:
+    repeating-linear-gradient(-45deg, rgba(230, 0, 18, 0.04) 0 1px, transparent 1px 16px),
+    #0b0b0e;
+  border-right: 2px solid #e60012;
+}
+:root[data-skin="p5r"] #right-sidebar {
+  background:
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.025) 0 1px, transparent 1px 16px),
+    #0b0b0e;
+  border-left: 2px solid #e60012;
+}
+:root[data-skin="p5r"] #left-sidebar .new-session,
+:root[data-skin="p5r"] .side-action-btn {
+  border: 1.5px solid #fafafa;
+  border-radius: 2px;
+  transform: skewX(-6deg);
+  background: #141418;
+  box-shadow: 3px 3px 0 #e60012;
+  font-weight: 700;
+}
+:root[data-skin="p5r"] #left-sidebar .new-session > *,
+:root[data-skin="p5r"] .side-action-btn > * {
+  transform: skewX(6deg);
+}
+:root[data-skin="p5r"] #left-sidebar .new-session:hover,
+:root[data-skin="p5r"] .side-action-btn:hover {
+  background: #e60012;
+  color: #fafafa;
+  box-shadow: 4px 4px 0 #ffd60a;
+}
+:root[data-skin="p5r"] #left-sidebar .list .row.current {
+  background: #e60012;
+  color: #fafafa;
+  border-radius: 2px;
+  box-shadow: 3px 3px 0 #fafafa;
+  transform: skewX(-4deg);
+}
+:root[data-skin="p5r"] #left-sidebar .list .row.current > * {
+  transform: skewX(4deg);
+}
+:root[data-skin="p5r"] #left-sidebar .list .row.current .title,
+:root[data-skin="p5r"] #left-sidebar .list .row.current .meta {
+  color: #fafafa;
+}
+:root[data-skin="p5r"] .side-section-head,
+:root[data-skin="p5r"] .ov-section-title,
+:root[data-skin="p5r"] .ov-head {
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+:root[data-skin="p5r"] .ov-tool,
+:root[data-skin="p5r"] .ov-card,
+:root[data-skin="p5r"] .ov-stat,
+:root[data-skin="p5r"] .audit-kpi-card {
+  background: #121216;
+  border: 1.5px solid #2e2e36;
+  border-radius: 2px;
+  box-shadow: 3px 3px 0 rgba(230, 0, 18, 0.55);
+}
+:root[data-skin="p5r"] .ov-tool:hover,
+:root[data-skin="p5r"] .ov-card:hover {
+  border-color: #fafafa;
+  background: #1c1014;
+  box-shadow: 4px 4px 0 #e60012;
+}
+:root[data-skin="p5r"] .ov-stat-value,
+:root[data-skin="p5r"] .audit-kpi-val {
+  color: #ffd60a;
+  font-weight: 900;
+}
+
+/* 对话头像与名牌 */
+:root[data-skin="p5r"] .chat-avatar {
+  border-radius: 2px;
+  border: 2px solid #fafafa;
+  transform: skewX(-6deg) rotate(-1.5deg);
+  box-shadow: 3px 3px 0 #e60012;
+  background: #08080a;
+  overflow: hidden;
+}
+:root[data-skin="p5r"] article.user .chat-avatar {
+  border-color: #ffd60a;
+  transform: skewX(6deg) rotate(1.5deg);
+  box-shadow: -3px 3px 0 #e60012;
+}
+:root[data-skin="p5r"] .chat-avatar img {
+  transform: scale(1.08);
+}
+:root[data-skin="p5r"] article.assistant > .msg-col > header,
+:root[data-skin="p5r"] article.user > .msg-col > header {
+  display: inline-block;
+  padding: 2px 10px;
+  margin: 0 6px 6px;
+  border-radius: 1px;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  transform: skewX(-10deg);
+}
+:root[data-skin="p5r"] article.assistant > .msg-col > header {
+  background: #fafafa;
+  color: #08080a;
+  box-shadow: 3px 2px 0 #e60012;
+}
+:root[data-skin="p5r"] article.user > .msg-col > header {
+  background: #ffd60a;
+  color: #08080a;
+  box-shadow: -3px 2px 0 #e60012;
+}
+
+/* 对话气泡：P5R 漫画斜切文本框 + 硬偏移阴影 + 锐角气泡尾 */
+:root[data-skin="p5r"] .bubble-tail {
+  display: none;
+}
+:root[data-skin="p5r"] article.assistant .bubble-wrap > .body {
+  background: #0f0f14;
+  color: #fafafa;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  padding: 12px 18px;
+  box-shadow: 5px 5px 0 #e60012;
+  transform: skewX(-3deg);
+  position: relative;
+}
+:root[data-skin="p5r"] article.assistant .bubble-wrap > .body::before {
+  content: "";
+  position: absolute;
+  left: -12px;
+  top: 12px;
+  width: 0;
+  height: 0;
+  border-top: 6px solid transparent;
+  border-bottom: 10px solid transparent;
+  border-right: 12px solid #fafafa;
+}
+:root[data-skin="p5r"] article.assistant .bubble-wrap > .body::after {
+  content: "";
+  position: absolute;
+  left: -8px;
+  top: 14px;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 8px solid transparent;
+  border-right: 9px solid #0f0f14;
+}
+:root[data-skin="p5r"] article.user .bubble-wrap > .body {
+  background: #e60012;
+  color: #fafafa;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  padding: 12px 18px;
+  box-shadow: -5px 5px 0 #fafafa;
+  transform: skewX(3deg);
+  position: relative;
+  font-weight: 600;
+}
+:root[data-skin="p5r"] article.user .bubble-wrap > .body::before {
+  content: "";
+  position: absolute;
+  right: -12px;
+  top: 12px;
+  width: 0;
+  height: 0;
+  border-top: 6px solid transparent;
+  border-bottom: 10px solid transparent;
+  border-left: 12px solid #fafafa;
+}
+:root[data-skin="p5r"] article.user .bubble-wrap > .body::after {
+  content: "";
+  position: absolute;
+  right: -8px;
+  top: 14px;
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 8px solid transparent;
+  border-left: 9px solid #e60012;
+}
+:root[data-skin="p5r"] article.assistant .bubble-wrap > .body > *,
+:root[data-skin="p5r"] article.user .bubble-wrap > .body > * {
+  transform: skewX(0deg);
+}
+
+/* 底部输入命令框：P5R 怪盗指令栏 */
+:root[data-skin="p5r"] .composer-box {
+  background: #0d0d12;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  box-shadow: 5px 5px 0 #e60012;
+  transform: skewX(-2deg);
+}
+:root[data-skin="p5r"] .composer-box:focus-within {
+  border-color: #ffd60a;
+  box-shadow: 6px 6px 0 #e60012;
+}
+:root[data-skin="p5r"] .composer-box > * {
+  transform: skewX(2deg);
+}
+:root[data-skin="p5r"] .composer-bar .chip {
+  border-radius: 2px;
+  border: 1px solid #3c3c46;
+  background: #16161c;
+  font-weight: 700;
+}
+:root[data-skin="p5r"] .composer-bar .chip:hover {
+  border-color: #ffd60a;
+  color: #ffd60a;
+}
+:root[data-skin="p5r"] .send-btn,
+:root[data-skin="p5r"] .composer-send,
+:root[data-skin="p5r"] button[data-action="send"] {
+  background: #e60012;
+  color: #fafafa;
+  border: 1.5px solid #fafafa;
+  border-radius: 2px;
+  box-shadow: 2px 2px 0 #fafafa;
+  transform: skewX(-8deg);
+}
+:root[data-skin="p5r"] .send-btn:hover,
+:root[data-skin="p5r"] .composer-send:hover,
+:root[data-skin="p5r"] button[data-action="send"]:hover {
+  background: #ffd60a;
+  color: #08080a;
+  box-shadow: 3px 3px 0 #e60012;
+}
+:root[data-skin="p5r"] .segments {
+  background: #121216;
+  border: 1.5px solid #32323c;
+  border-radius: 2px;
+}
+:root[data-skin="p5r"] .segments button.active {
+  background: #e60012;
+  color: #fafafa;
+  border-radius: 1px;
+  font-weight: 800;
+}
+:root[data-skin="p5r"] .transcript-wrap::-webkit-scrollbar-thumb,
+:root[data-skin="p5r"] #left-sidebar ::-webkit-scrollbar-thumb,
+:root[data-skin="p5r"] #right-sidebar ::-webkit-scrollbar-thumb {
+  background: #e60012;
+  border-radius: 0;
+}
+
+/* 新建会话页（Welcome）：仪表盘卡片与底部快捷开局选择支同款 P5R 漫画卡 */
+:root[data-skin="p5r"] .welcome-card {
+  background: #0d0d12;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  box-shadow: 5px 5px 0 #e60012;
+}
+:root[data-skin="p5r"] .welcome-starters,
+:root[data-skin="p5r"] .starters {
+  gap: 12px;
+}
+:root[data-skin="p5r"] .starters button,
+:root[data-skin="p5r"] .welcome-starters button {
+  position: relative;
+  background: #0e0e13;
+  color: #fafafa;
+  border: 2px solid #fafafa;
+  border-radius: 2px;
+  padding: 13px 16px 13px 18px;
+  font-weight: 700;
+  text-align: left;
+  box-shadow: 4px 4px 0 #e60012;
+  transform: skewX(-5deg) rotate(var(--p5-tilt, -1deg));
+  transition: transform 180ms cubic-bezier(.22, 1, .36, 1), background 160ms ease, color 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+}
+:root[data-skin="p5r"] .starters button:nth-child(1),
+:root[data-skin="p5r"] .welcome-starters button:nth-child(1) { --p5-tilt: -1.4deg; }
+:root[data-skin="p5r"] .starters button:nth-child(2),
+:root[data-skin="p5r"] .welcome-starters button:nth-child(2) { --p5-tilt: 1.1deg; }
+:root[data-skin="p5r"] .starters button:nth-child(3),
+:root[data-skin="p5r"] .welcome-starters button:nth-child(3) { --p5-tilt: -0.9deg; }
+:root[data-skin="p5r"] .starters button:nth-child(4),
+:root[data-skin="p5r"] .welcome-starters button:nth-child(4) { --p5-tilt: 1.3deg; }
+:root[data-skin="p5r"] .starters button::before,
+:root[data-skin="p5r"] .welcome-starters button::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  background: #e60012;
+  transition: background 160ms ease, width 160ms ease;
+}
+:root[data-skin="p5r"] .starters button:hover,
+:root[data-skin="p5r"] .welcome-starters button:hover,
+:root[data-skin="p5r"] .starters button:focus-visible,
+:root[data-skin="p5r"] .welcome-starters button:focus-visible {
+  background: #e60012;
+  color: #fafafa;
+  border-color: #ffd60a;
+  box-shadow: 6px 6px 0 #ffd60a;
+  transform: skewX(-5deg) rotate(0deg) translate3d(0, -3px, 0) scale(1.02);
+  z-index: 2;
+}
+:root[data-skin="p5r"] .starters button:hover::before,
+:root[data-skin="p5r"] .welcome-starters button:hover::before {
+  background: #ffd60a;
+  width: 7px;
+}
+
 :root[data-skin="p5r"] .toast {
   border-radius: 2px;
   border: 2px solid #ffffff;

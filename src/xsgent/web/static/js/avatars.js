@@ -17,6 +17,14 @@ const people = (gender) => professions.map(([job, label]) => ({
   label, src: `/static/avatars/people/${gender}-${job}.png`,
 }));
 const presetGroups = [
+  { name: "怪盗团 P5R", items: [
+    { label: "红白面具", src: "/static/avatars/p5r/joker-mask.png" },
+    { label: "黑猫面具", src: "/static/avatars/p5r/mona-cat.png" },
+    { label: "闪电骷髅", src: "/static/avatars/p5r/skull-bolt.png" },
+    { label: "白蓝妖狐", src: "/static/avatars/p5r/fox-kitsune.png" },
+    { label: "黑客护目镜", src: "/static/avatars/p5r/oracle-goggles.png" },
+    { label: "银翼铁面", src: "/static/avatars/p5r/queen-iron.png" },
+  ] },
   { name: "中性与伙伴", items: [
     { label: "狸花猫", src: defaults.user },
     { label: "机器人", src: defaults.agent },
