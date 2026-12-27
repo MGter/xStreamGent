@@ -124,7 +124,7 @@ async def test_web_hub_missing_key_emits_settings_action_and_meta_flag(
     settings = _no_key_settings()
     hub = Hub(settings=settings, store=store, root=tmp_path)
     try:
-        created = store.create(cwd=str(tmp_path))
+        created = store.create(cwd=tmp_path)
         view = await hub._open(created.id)
         meta = hub._meta(view)
         assert meta["modelConfigured"] is False
