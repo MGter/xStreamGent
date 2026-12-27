@@ -86,9 +86,10 @@ from xsgent.config import (
     default_provider,
     find_model_price,
     model_display,
+    resolve_model,
 )
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
-from xsgent.llm import LLMError, ToolCall
+from xsgent.llm import LLMError, ToolCall, is_model_configured
 from xsgent.logs import get_logger, preview
 from xsgent.remote import active as remote_active
 from xsgent.remote.active import (
@@ -809,6 +810,8 @@ class Hub:
             "archived": session.archived,
             "title": session.title,
             "model": model_with_effort(model_display(self.settings, model_name), effort_value),
+            "modelConfigured": is_model_configured(self.settings, model_name),
+            "modelProvider": resolve_model(self.settings, model_name).provider.id,
             "vision": model_catalog.model_supports_vision(self.settings, model_name),
             "effort": {
                 "current": effort_key,
@@ -1397,6 +1400,31 @@ class Hub:
             view.permission_note = ""
         return items
 
+    def _llm_error_action(self, view: View, exc: LLMError) -> dict[str, Any] | None:
+        """缺 API key / 来源停用 / 鉴权失败时附带「前往配置模型与 API」快捷跳转元数据。"""
+        msg = str(exc)
+        msg_lower = msg.lower()
+        is_key_or_auth = (
+            exc.kind in ("config_error", "auth")
+            or exc.status_code in (401, 403)
+            or "api key" in msg_lower
+            or "没有配置" in msg
+            or "密钥环境变量" in msg
+            or "已停用" in msg
+            or "unauthorized" in msg_lower
+            or "authentication" in msg_lower
+        )
+        if not is_key_or_auth:
+            return None
+        model_name = view.session.model or self.settings.model
+        provider_id = resolve_model(self.settings, model_name).provider.id
+        return {
+            "kind": "open_settings",
+            "tab": "模型来源",
+            "provider": provider_id,
+            "label": "前往配置模型与 API",
+        }
+
     async def _execute_turn(
         self,
         view: View,
@@ -1451,7 +1479,8 @@ class Hub:
             )
         except (LLMError, AgentError) as exc:
             view.state = "failed"
-            renderer.error(f"错误：{exc}")
+            action = self._llm_error_action(view, exc) if isinstance(exc, LLMError) else None
+            renderer.error(f"错误：{exc}", action=action)
         except SessionBusyError as exc:  # 别处正在这个会话里跑回合
             busy_rejected = True
             view.last_run_at = prev_last_run

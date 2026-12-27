@@ -560,12 +560,23 @@ class WebRenderer:
         if self._on_usage_updated is not None:
             self._on_usage_updated()
 
-    def _system(self, level: str, message: str, *, folded: bool = False) -> None:
+    def _system(
+        self,
+        level: str,
+        message: str,
+        *,
+        folded: bool = False,
+        action: dict[str, Any] | None = None,
+    ) -> None:
         self._stream = None
-        self._add(
-            "system",
-            {"level": level, "text": message, "open": opens_by_default(message, folded=folded)},
-        )
+        payload: dict[str, Any] = {
+            "level": level,
+            "text": message,
+            "open": opens_by_default(message, folded=folded),
+        }
+        if action is not None:
+            payload["action"] = action
+        self._add("system", payload)
 
     def notice(self, message: str) -> None:
         self._system("notice", message)
@@ -573,8 +584,8 @@ class WebRenderer:
     def warning(self, message: str) -> None:
         self._system("warning", message)
 
-    def error(self, message: str) -> None:
-        self._system("error", message)
+    def error(self, message: str, *, action: dict[str, Any] | None = None) -> None:
+        self._system("error", message, action=action)
 
     def info(self, message: str, *, style: str = "dim", folded: bool = False) -> None:
         del style

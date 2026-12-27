@@ -69,7 +69,7 @@ from xsgent.config import (
 )
 from xsgent.extensions.mcp_client import McpManager, McpServerState
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
-from xsgent.llm import LLM, TokenUsage
+from xsgent.llm import LLM, TokenUsage, validate_model_ready
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
 from xsgent.status import StatusPhase
 
@@ -555,6 +555,12 @@ async def run_agent_turn_unlocked(
     """
     make_llm: LLMFactory = LLM if llm_cls is None else llm_cls
     stdin_interactive = _default_is_interactive if is_interactive is None else is_interactive
+    # 会话显式指定了模型就用会话模型，否则用全局默认配置
+    model = session.model or settings.model
+    # 真正使用内置 LLM 客户端时，在任何耗时准备（MCP 握手、检查点、系统提示词、思考状态）之前
+    # 先做亚毫秒级 API key 与来源可用性校验，缺 key 时立刻报错而不是长时间卡在「思考中」。
+    if make_llm is LLM:
+        validate_model_ready(settings, model)
     # 默认中断源：交互会话取消（Ctrl-C / 中断按钮 / 关服）前可被更具体原因覆盖
     session.request_cancel("user_stop", "user")
 
@@ -947,6 +953,8 @@ async def compact_session_turn(
     make_llm: LLMFactory = LLM if llm_cls is None else llm_cls
     model = session.model or settings.model
     compact_model = resolve_aux_model(settings, "compaction", fallback=model)
+    if make_llm is LLM:
+        validate_model_ready(settings, compact_model)
     effort = effective_effort(settings, session)
     compact_effort = model_catalog.compaction_reasoning_effort(settings, compact_model, effort)
     turn_settings = settings

@@ -90,6 +90,37 @@ class LLMError(RuntimeError):
         self.partial_text = partial_text
 
 
+def _require_provider_key(provider: Any) -> str:
+    """校验来源已启用且已配置 API key；否则立即抛不可重试的 config_error。"""
+    if not provider.enabled:
+        raise LLMError(
+            f"模型来源 {provider.label} 已停用：请在设置里启用它，或换一个模型",
+            kind="config_error",
+            retryable=False,
+        )
+    try:
+        return provider_api_key(provider)
+    except ConfigError as exc:
+        raise LLMError(str(exc), kind="config_error", retryable=False) from exc
+
+
+def validate_model_ready(settings: Settings, model: str | None = None) -> None:
+    """回合启动前快速校验当前模型的来源与 API key，避免进入耗时的准备与「思考中」状态。"""
+    route = resolve_model(settings, model or settings.model)
+    _require_provider_key(route.provider)
+
+
+def is_model_configured(settings: Settings, model: str | None = None) -> bool:
+    """当前模型的来源是否已启用且具备可用 API key（用于界面引导，不抛异常）。"""
+    try:
+        validate_model_ready(settings, model)
+        return True
+    except LLMError:
+        return False
+
+
+
+
 @dataclass(frozen=True)
 class TokenUsage:
     """一次模型调用的 Token 用量。"""
@@ -664,13 +695,7 @@ class LLM:
 
     def _api_key(self) -> str:
         """这次请求所用来源的密钥；来源停用或没有密钥时给出能看懂的错误。"""
-        provider = self._route.provider
-        if not provider.enabled:
-            raise LLMError(f"模型来源 {provider.label} 已停用：请在设置里启用它，或换一个模型")
-        try:
-            return provider_api_key(provider)
-        except ConfigError as exc:
-            raise LLMError(str(exc)) from exc
+        return _require_provider_key(self._route.provider)
 
     @contextlib.contextmanager
     def override_reasoning_effort(self, effort: str | None) -> Iterator[None]:

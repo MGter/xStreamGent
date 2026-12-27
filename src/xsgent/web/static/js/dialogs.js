@@ -1006,7 +1006,7 @@ export async function pickRemote(start, extra = {}) {
 
 // ---- 设置 -----------------------------------------------------------------------
 
-export async function settingsDialog() {
+export async function settingsDialog(options = null) {
   const data = await attempt(callHere("settings.get"));
   if (!data) return;
   const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
@@ -1391,7 +1391,11 @@ export async function settingsDialog() {
       auxModelField("auto_review", "自动评审模型（auto 预设，留空跟随主模型）"),
       webSearchSection()],
     子代理: subagentTab,
-    模型来源: () => providerEditor(data, { defaultBase, addModels }),
+    模型来源: () => {
+      const expand = pendingExpandProvider;
+      pendingExpandProvider = null;
+      return providerEditor(data, { defaultBase, addModels, initialExpand: expand });
+    },
     对话: () => [
       flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"),
       ...suggestCountField(),
@@ -1457,7 +1461,11 @@ export async function settingsDialog() {
     bar.replaceChildren(...Object.keys(tabs).map((key) => button(key, () => select(key), key === name ? "active" : "")));
     body.replaceChildren(...tabs[name]().filter(Boolean));
   };
-  select("模型与网络");
+  let pendingExpandProvider = options?.expandProvider ?? null;
+  const initialTab = options?.tab && Object.prototype.hasOwnProperty.call(tabs, options.tab)
+    ? options.tab
+    : "模型与网络";
+  select(initialTab);
   // 只交回界面管理的来源：默认来源并进顶层 api/baseUrl，config.toml 里的来源不传、保持原样
   const providerForms = () => data.providers
     .filter((provider) => provider.id !== "default" && provider.source !== "config")
@@ -1509,7 +1517,7 @@ export async function settingsDialog() {
 }
 
 /** 模型来源编辑器：默认来源 + 其他来源（界面管理的可编辑，config.toml 里的只读）。 */
-function providerEditor(data, { defaultBase, addModels }) {
+function providerEditor(data, { defaultBase, addModels, initialExpand = null }) {
   const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
   const providers = (data.providers = data.providers ?? []);
   const apiLabel = (id) => kinds.find((kind) => kind.id === id)?.label ?? id ?? "";
@@ -1522,6 +1530,14 @@ function providerEditor(data, { defaultBase, addModels }) {
   const busy = new Map(); // provider → 正在进行的操作集合
   const refsByProvider = new Map();
   let editing = null; // 正在展开表单的来源；已保存的来源默认收起，只显示基本信息和操作按钮
+  if (initialExpand) {
+    const exact = initialExpand !== "auto"
+      ? providers.find((provider) => provider.id === initialExpand && canEditForm(provider))
+      : null;
+    const defaultRow = providers.find((provider) => isDefault(provider));
+    const missingKey = providers.find((provider) => canEditForm(provider) && !provider.hasKey);
+    editing = exact ?? (defaultRow && !defaultRow.hasKey ? defaultRow : null) ?? missingKey ?? defaultRow ?? null;
+  }
 
   const busyWith = (provider, kind) => busy.get(provider)?.has(kind) ?? false;
   const setBusy = (provider, kind, on) => {
@@ -1840,6 +1856,12 @@ function providerEditor(data, { defaultBase, addModels }) {
         h("div.provider-list", {}, others.map((provider) => renderCard(provider)))] : []));
   }
   draw();
+  if (initialExpand && editing) {
+    requestAnimationFrame(() => {
+      const keyInput = $(".provider-form input[type=password]", root) ?? $(".provider-form input", root);
+      keyInput?.focus();
+    });
+  }
   return [root];
 }
 

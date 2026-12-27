@@ -382,6 +382,29 @@ function toolNode(item, load, folded, downloadable = false) {
   return node;
 }
 
+function inferErrorAction(item, chat = null) {
+  if (item?.action && item.action.kind === "open_settings") return item.action;
+  const text = String(item?.text ?? "");
+  const lower = text.toLowerCase();
+  const isKeyOrAuth = (
+    lower.includes("api key")
+    || text.includes("没有配置")
+    || text.includes("密钥环境变量")
+    || text.includes("已停用")
+    || lower.includes("unauthorized")
+    || lower.includes("authentication")
+    || lower.includes("invalid_api_key")
+    || /\b(401|403)\b/.test(text)
+  );
+  if (!isKeyOrAuth) return null;
+  return {
+    kind: "open_settings",
+    tab: "模型来源",
+    provider: chat?.meta?.modelProvider || "auto",
+    label: "前往配置模型与 API",
+  };
+}
+
 function systemNode(item, { chat = null } = {}) {
   const glyph = { info: "◈", notice: "!", warning: "⚠", error: "✗" }[item.level] ?? "◈";
   const [first, ...rest] = item.text.split("\n");
@@ -418,8 +441,22 @@ function systemNode(item, { chat = null } = {}) {
   const stepUsage = Boolean(item.stepUsage) || /^耗时\s+\S+\s*·\s*↑\s*/.test(first);
   const kind = "system." + item.level + (thinking ? ".thinking" : "") + (stepUsage ? ".step-usage" : "");
   const isAlert = item.level === "notice" || item.level === "warning" || item.level === "error";
+  const action = item.level === "error" ? inferErrorAction(item, chat) : null;
+  const actionEl = action && chat?.hooks?.openSettings
+    ? h("div.system-card-actions", {},
+      h("button.system-action-btn.primary", {
+        type: "button",
+        onclick: (event) => {
+          event.stopPropagation();
+          chat.hooks.openSettings({
+            tab: action.tab || "模型来源",
+            expandProvider: action.provider || "auto",
+          });
+        },
+      }, `${action.label || "前往配置模型与 API"} →`))
+    : null;
   if (!rest.length) {
-    if (isAlert) return h("div." + kind, {}, h("div.system-card", {}, `${glyph} ${first}`));
+    if (isAlert) return h("div." + kind, {}, h("div.system-card", {}, h("div.system-card-text", {}, `${glyph} ${first}`), actionEl));
     return h("div." + kind, {}, `${glyph} ${first}`);
   }
   // 思考过程与短的命令输出直接展开；系统提示词等长文折叠
@@ -430,7 +467,8 @@ function systemNode(item, { chat = null } = {}) {
     isAlert ? "details.system-card" : "details." + kind,
     { open },
     summary,
-    h("pre", {}, rest.join("\n")));
+    h("pre", {}, rest.join("\n")),
+    isAlert ? actionEl : null);
   if (foldHint) {
     details.addEventListener("toggle", () => {
       foldHint.textContent = details.open ? "点击收起" : "点击展开";
@@ -974,7 +1012,8 @@ export class ChatPane {
       h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.promptDock = h("div.session-prompt-dock", { hidden: true, "aria-live": "polite" });
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, form);
+    this.setupBanner = h("div.model-setup-banner", { hidden: true, role: "status" });
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, this.setupBanner, form);
     this.drawQuickTools();
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("scroll", () => { if (this.promptMirror) this.promptMirror.scrollTop = this.prompt.scrollTop; });
@@ -2001,7 +2040,25 @@ export class ChatPane {
     this.drawStaged();
     this.drawSend();
     this.drawSuggestions();
+    this.drawSetupBanner();
     this.drawQuickTools();
+  }
+
+  /** 当前模型尚未配置 API key 时，在输入区上方给出一步直达配置引导条；配好后自动消失。 */
+  drawSetupBanner() {
+    if (!this.setupBanner) return;
+    const unconfigured = this.meta?.modelConfigured === false;
+    this.setupBanner.hidden = !unconfigured;
+    if (!unconfigured) return;
+    const modelName = this.meta?.model || "当前模型";
+    const provider = this.meta?.modelProvider || "auto";
+    this.setupBanner.replaceChildren(
+      h("span.model-setup-text", {}, `⚠ ${modelName} 尚未配置 API Key，第一步请先配置基础模型与 API`),
+      h("button.model-setup-btn.primary", {
+        type: "button",
+        onclick: () => this.hooks.openSettings?.({ tab: "模型来源", expandProvider: provider }),
+      }, "前往配置模型与 API →"),
+    );
   }
 
   /** 输入区上下文窗口占用指示器（已用 / 上限 + 进度条），点击打开统计面板。 */

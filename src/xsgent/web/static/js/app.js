@@ -57,6 +57,7 @@ const auditView = createAuditPanel(() => state.meta?.id ?? activeChat?.session ?
 
 const chatHooks = {
   shared: (chat) => chats().some((other) => other !== chat && other.session === chat.session),
+  openSettings(options = null) { runAction("settings", options); },
   opening(chat, id) {
     if (id) pendingOpens.set(chat, id);
     else pendingOpens.delete(chat);
@@ -602,13 +603,14 @@ function toggleTheme() {
 
 let opening = false;
 
-function runAction(id) {
+function runAction(id, options = null) {
   const dialog = document.querySelector("dialog[open]");
   if (id === "settings" || id === "help") {
     if (dialog?.dataset.action === id) return void dialog.leave();
     if (dialog || opening) return;
     opening = true;
-    Promise.resolve(id === "help" ? helpDialog() : settingsDialog())
+    const settingsOptions = options && typeof options === "object" ? options : null;
+    Promise.resolve(id === "help" ? helpDialog() : settingsDialog(settingsOptions))
       .then((box) => { if (box) box.dataset.action = id; })
       .catch((error) => toast(`打开失败：${error?.message || error}`, "error"))
       .finally(() => { opening = false; });
