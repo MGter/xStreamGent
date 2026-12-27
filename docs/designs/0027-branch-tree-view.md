@@ -1,7 +1,7 @@
 # 设计稿 0027：Web 子代理面板「分支树」视图（worktree 泳道图）
 
 - **日期**：2026-12-26（同日评审修订）
-- **状态**：已实施（2026-12-26，分支 `feat/branch-tree-view`）
+- **状态**：已实施（2026-12-26，提交 `5969b67` / v0.19.0，已合并 `master`；对应需求 `R-0051`）
 - **关联**：
   - [设计稿 0008：分层架构指南](0008-layered-architecture-guide.md)（L1→L3→L4 依赖与 R4 守卫）
   - [设计稿 0012：worktree 与子代理控制面](0012-worktree-and-subagent-control-plane.md)

@@ -1,12 +1,12 @@
 # 0012 一等 Worktree 管理与子 Agent 控制面设计
 
 - **日期**：2026-12-24
-- **状态**：草案（待确认后按 Phase 1 → 2 → 3 实现）
+- **状态**：已实施（2026-12-24，提交 `ed9180a`；Phase 1–3 落地 `WorktreeStore`、`SessionIpcServer` 与 CLI 控制面；后续 [设计稿 0017](0017-unified-branch-engine.md) 复用本稿的 `worktrees.py` 与 `ipc.py`，并将原 `subagent.py` / `runtime.py` / `board.py` / `swarm.py` 统一收编至 `src/xsgent/agent/branch/`）
 - **定位**：不引入外部 CLI agent（Codex / Claude Code 等）调度，聚焦将 Orca 式「一等 Git worktree + 结构化可编程控制面」理念内化到 `xsgent` 自己的子代理与蜂群编排中。
 - **关联**：
   - 调研基线：[subagents-and-task-board.md](../research/subagents-and-task-board.md)（四平面模型：协调面 / 执行面 / 工作区面 / 门控面）
   - 决策记录：[0014-subagent-s0.md](../decisions/0014-subagent-s0.md)、[0015-subagent-model-selection.md](../decisions/0015-subagent-model-selection.md)
-  - 相关源码：`src/xsgent/agent/git_state.py`、`src/xsgent/agent/subagent.py`、`src/xsgent/agent/board.py`、`src/xsgent/agent/swarm.py`、`src/xsgent/agent/loop.py`、`src/xsgent/cli.py`
+  - 现行源码：`src/xsgent/agent/worktrees.py`、`src/xsgent/agent/ipc.py`、`src/xsgent/agent/git_state.py`、`src/xsgent/agent/branch/`、`src/xsgent/agent/loop.py`、`src/xsgent/cli.py`、`tests/test_worktrees.py`、`tests/test_agent_runtime.py`（原 `subagent.py` / `runtime.py` / `board.py` / `swarm.py` 已由 [0017](0017-unified-branch-engine.md) 收编）
 
 ---
 

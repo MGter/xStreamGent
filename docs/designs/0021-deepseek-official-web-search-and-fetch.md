@@ -1,7 +1,7 @@
 # 0021 DeepSeek 官方网页搜索与抓取接入设计（参照 DSH）
 
 - **日期**：2026-12-26
-- **状态**：设计稿（待评审，未实施）
+- **状态**：已实施（2026-12-26，提交 `45a2590` / v0.17.0；详见[决策 0034](../decisions/0034-deepseek-official-web.md)与需求 `R-0049`）
 - **定位**：参照 DeepSeek Harness（DSH）的官方网页接入，把 xsgent 的 `web_search` 对齐 DeepSeek 官方 Search/Fetch API 契约、补齐 `web_fetch`，并让「聊天模型」与「网页搜索」各自独立选择模型/来源——只需一个 DeepSeek API key 就能主动接入。
 - **已确认方向**（用户澄清与审阅）：
   1. 接入 DeepSeek 官方搜索/抓取 API（对齐 DSH `dsh-web-deepseek-api`），只需 `DEEPSEEK_API_KEY` 即可主动直连；
@@ -23,7 +23,7 @@
   - 脱敏与长输出留底：`src/xsgent/agent/output_filter.py`（`redact`）、`src/xsgent/agent/result_tools.py`（`save_spill` / `spill_notice` / `spill_output`，默认预算 `8_000` 字符）
   - 状态/结算/设置：`src/xsgent/status.py`、`src/xsgent/agent/settlement.py`、`src/xsgent/app/settings.py`、`src/xsgent/app/preferences.py`、`src/xsgent/web/static/js/dialogs.js`
   - 测试：`tests/test_web_search.py`、`tests/test_search_budget.py`、`tests/test_status.py`
-- **关联**：决策 [0025](../decisions/0025-web-search.md)（本次扩展）、[0020](../decisions/0020-instruction-cleaning.md)（无工具单轮清洗与代码回填先例）、待新增决策 0034、设计 [0017](./0017-unified-branch-engine.md)（统一分支引擎与步间信箱）、设计 [0019](./0019-interactive-ask-user-modal.md)（不计入本设计）。
+- **关联**：决策 [0025](../decisions/0025-web-search.md)（本次扩展）、[0020](../decisions/0020-instruction-cleaning.md)（无工具单轮清洗与代码回填先例）、决策 [0034](../decisions/0034-deepseek-official-web.md)、设计 [0017](./0017-unified-branch-engine.md)（统一分支引擎与步间信箱）、设计 [0019](./0019-interactive-ask-user-modal.md)（不计入本设计）。
 
 ---
 
