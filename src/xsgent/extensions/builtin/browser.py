@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+
 from xsgent.config import (
     DEFAULT_MCP_STARTUP_TIMEOUT_SECONDS,
     DEFAULT_MCP_TOOL_TIMEOUT_SECONDS,
@@ -37,6 +40,22 @@ _BROWSER_INSTRUCTIONS = (
 )
 
 
+def _resolve_browser_command(command: str, *, is_windows: bool | None = None) -> str:
+    """在 Windows 上将 npx 等批处理命令解析为可执行完整路径（如 npx.cmd）。"""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if not win:
+        return command
+    resolved = shutil.which(command)
+    if resolved:
+        return resolved
+    if command.casefold() == "npx":
+        resolved_cmd = shutil.which("npx.cmd")
+        if resolved_cmd:
+            return resolved_cmd
+        return "npx.cmd"
+    return command
+
+
 class BrowserPlugin:
     """基于 @playwright/mcp 的受控无头浏览器内置插件。"""
 
@@ -45,7 +64,8 @@ class BrowserPlugin:
     description = "无头浏览器 MCP（@playwright/mcp）：页面导航、可访问性快照与前端控制台诊断"
 
     def activate(self, ctx: PluginContext) -> PluginContribution:
-        command = str(ctx.option("command", str, "npx") or "npx")
+        raw_command = str(ctx.option("command", str, "npx") or "npx")
+        command = _resolve_browser_command(raw_command)
         headless = bool(ctx.option("headless", bool, True))
         browser = str(ctx.option("browser", str, "chromium") or "chromium").strip() or "chromium"
         auto_approve_reads = bool(ctx.option("auto_approve_reads", bool, True))

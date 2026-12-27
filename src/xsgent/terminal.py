@@ -14,14 +14,17 @@ import contextlib
 import os
 import re
 import shlex
+import shutil
 import signal
 import struct
 import subprocess
 import sys
+import threading
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from xsgent.logs import get_logger
 from xsgent.remote.active import workspace_for
@@ -67,6 +70,15 @@ def parse_ssh_destination(text: str) -> RemoteTarget:
     return RemoteTarget.parse_login(value)
 
 
+def _default_windows_shell() -> str:
+    """Windows 本地终端优先选择 PowerShell 7（pwsh），其次 Windows PowerShell，最后 cmd.exe。"""
+    for candidate in ("pwsh.exe", "pwsh", "powershell.exe"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return os.environ.get("COMSPEC", "cmd.exe")
+
+
 def workspace_spec(root: Path) -> TerminalSpec:
     """root 所在机器上的终端：远程工作区走 ssh，否则是本机 shell。"""
     workspace = workspace_for(root)
@@ -77,7 +89,7 @@ def workspace_spec(root: Path) -> TerminalSpec:
             argv=tuple(workspace.shell_argv()),
             env=workspace.ssh_env(),
         )
-    shell = os.environ.get("SHELL") or "/bin/sh"
+    shell = _default_windows_shell() if os.name == "nt" else (os.environ.get("SHELL") or "/bin/sh")
     return TerminalSpec(key=f"workspace:{root}", title=f"本机 {root}", argv=(shell,), cwd=root)
 
 
@@ -161,10 +173,6 @@ class Terminal:
     """一个正在运行的伪终端；必须在事件循环里创建和使用。"""
 
     def __init__(self, spec: TerminalSpec, *, columns: int = 80, lines: int = 24) -> None:
-        if os.name != "posix":
-            raise TerminalError("终端面板目前只支持 Linux / macOS")
-        import pty
-
         self.spec = spec
         self.closed = False
         self.exit_code: int | None = None
@@ -174,6 +182,16 @@ class Terminal:
         self._outgoing = bytearray()
         self._reading = False
         self._waiter: asyncio.Task[None] | None = None
+        self._win_pty: Any = None
+        self._win_thread: threading.Thread | None = None
+        self._master: int = -1
+
+        if os.name == "nt":
+            self._init_windows_conpty(spec, columns=columns, lines=lines)
+            return
+        if os.name != "posix":
+            raise TerminalError("当前系统暂不支持内置终端面板")
+        import pty
         env = dict(spec.env if spec.env is not None else os.environ)
         env.update(TERM="xterm-256color", COLORTERM="truecolor")
         if sys.platform == "linux" and not any(env.get(n) for n in ("LC_ALL", "LC_CTYPE", "LANG")):
@@ -201,6 +219,73 @@ class Terminal:
         self.resume_reading()
         _log.info("终端启动 %s pid=%d", spec.key, self._process.pid)
 
+    def _init_windows_conpty(self, spec: TerminalSpec, *, columns: int, lines: int) -> None:
+        """Windows 端基于 pywinpty（ConPTY）启动交互终端；未安装依赖时给出清晰提示。"""
+        try:
+            from winpty import PtyProcess  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise TerminalError(
+                "Windows 终端面板需要安装 pywinpty（例如执行 uv add pywinpty 后重启服务）"
+            ) from exc
+        env = dict(spec.env if spec.env is not None else os.environ)
+        env.setdefault("TERM", "xterm-256color")
+        try:
+            self._win_pty = PtyProcess.spawn(
+                list(spec.argv),
+                cwd=str(spec.cwd) if spec.cwd is not None else None,
+                env=env,
+                dimensions=(max(1, min(lines, 1000)), max(2, min(columns, 1000))),
+            )
+        except Exception as exc:
+            raise TerminalError(f"无法启动 Windows 终端：{exc}") from exc
+        self._win_thread = threading.Thread(
+            target=self._win_read_loop, name="xsgent-winpty-read", daemon=True
+        )
+        self._win_thread.start()
+        _log.info("Windows ConPTY 终端启动 %s", spec.key)
+
+    def _win_read_loop(self) -> None:
+        pty_proc = self._win_pty
+        if pty_proc is None:
+            return
+        try:
+            while not self.closed and pty_proc.isalive():
+                try:
+                    chunk = pty_proc.read(4096)
+                except EOFError:
+                    break
+                except Exception:
+                    break
+                if not chunk:
+                    break
+                data = chunk.encode("utf-8", "replace") if isinstance(chunk, str) else bytes(chunk)
+                if not self._loop.is_closed():
+                    self._loop.call_soon_threadsafe(self._push_output, data)
+        finally:
+            if not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(self._finish_windows)
+
+    def _push_output(self, data: bytes) -> None:
+        if self.closed or not data:
+            return
+        self._history += data
+        if len(self._history) > 2 * SCROLLBACK_BYTES:
+            del self._history[:-SCROLLBACK_BYTES]
+        for reader in self._readers:
+            reader.push(data)
+
+    def _finish_windows(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        pty_proc = self._win_pty
+        if pty_proc is not None:
+            with contextlib.suppress(Exception):
+                self.exit_code = getattr(pty_proc, "exitstatus", None)
+        _log.info("Windows 终端结束 %s 退出码=%s", self.spec.key, self.exit_code)
+        for reader in self._readers:
+            reader.wake()
+
     # ---- 输出 ------------------------------------------------------------------
 
     def attach(self) -> TerminalReader:
@@ -218,7 +303,7 @@ class Terminal:
         self.resume_reading()
 
     def resume_reading(self) -> None:
-        if self.closed or self._reading:
+        if self.closed or self._reading or self._win_pty is not None:
             return
         if any(reader.pending > _HIGH_WATER for reader in self._readers):
             return
@@ -253,6 +338,10 @@ class Terminal:
     def write(self, data: bytes) -> None:
         if self.closed or not data:
             return
+        if self._win_pty is not None:
+            with contextlib.suppress(Exception):
+                self._win_pty.write(data.decode("utf-8", "replace"))
+            return
         idle = not self._outgoing
         self._outgoing += data
         if idle:
@@ -275,6 +364,10 @@ class Terminal:
 
     def resize(self, columns: int, lines: int) -> None:
         if self.closed:
+            return
+        if self._win_pty is not None:
+            with contextlib.suppress(Exception):
+                self._win_pty.setwinsize(max(1, min(lines, 1000)), max(2, min(columns, 1000)))
             return
         import fcntl
         import termios
@@ -312,6 +405,12 @@ class Terminal:
 
     async def aclose(self) -> None:
         """结束终端：挂断整个会话，不肯退出的强制结束。"""
+        if self._win_pty is not None:
+            if not self.closed:
+                with contextlib.suppress(Exception):
+                    self._win_pty.close(force=True)
+                self._finish_windows()
+            return
         if not self.closed:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self._process.pid, signal.SIGHUP)

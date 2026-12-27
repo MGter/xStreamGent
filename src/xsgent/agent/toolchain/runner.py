@@ -75,10 +75,22 @@ def _spawn_options() -> dict[str, object]:
     return {"start_new_session": True}
 
 
+def _windows_oem_encoding() -> str:
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
+    return f"cp{kernel32.GetOEMCP()}"
+
+
 def _decode(data: bytes | None) -> str:
-    """把子进程输出解码成文本，坏字节用替换符。"""
+    """把子进程输出解码成文本；Windows 先试 UTF-8，失败再回退 OEM 代码页。"""
     if not data:
         return ""
+    if IS_WINDOWS:
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode(_windows_oem_encoding(), errors="replace")
     return data.decode("utf-8", errors="replace")
 
 

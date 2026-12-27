@@ -16,6 +16,29 @@ import threading
 import time
 from typing import Any
 
+_WIN_PROCESS_SUSPEND_RESUME = 0x0800
+
+
+def _win_suspend_resume(pid: int, *, suspend: bool) -> bool:
+    """Windows 下通过 ntdll NtSuspendProcess/NtResumeProcess 暂停或恢复子进程。"""
+    if pid <= 0 or os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
+        ntdll = ctypes.windll.ntdll  # pyright: ignore[reportAttributeAccessIssue]
+        handle = kernel32.OpenProcess(_WIN_PROCESS_SUSPEND_RESUME, False, int(pid))
+        if not handle:
+            return False
+        try:
+            fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
+            return int(fn(handle)) == 0
+        finally:
+            kernel32.CloseHandle(handle)
+    except (AttributeError, OSError):
+        return False
+
 
 def _signal_pid(pid: int, sig: int) -> None:
     """向子进程组（失败时回退单进程）发送暂停/恢复信号，忽略已退出或无权限进程。"""
@@ -26,6 +49,20 @@ def _signal_pid(pid: int, sig: int) -> None:
     except (ProcessLookupError, PermissionError, OSError):
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.kill(pid, sig)
+
+
+def _pause_pid(pid: int) -> None:
+    if os.name == "nt":
+        _win_suspend_resume(pid, suspend=True)
+    elif hasattr(signal, "SIGSTOP"):
+        _signal_pid(pid, signal.SIGSTOP)
+
+
+def _resume_pid(pid: int) -> None:
+    if os.name == "nt":
+        _win_suspend_resume(pid, suspend=False)
+    elif hasattr(signal, "SIGCONT"):
+        _signal_pid(pid, signal.SIGCONT)
 
 
 class SessionFreezeController:
@@ -69,8 +106,8 @@ class SessionFreezeController:
         with self._lock:
             self._tracked_pids.add(pid)
             should_stop = self._frozen
-        if should_stop and hasattr(signal, "SIGSTOP"):
-            _signal_pid(pid, signal.SIGSTOP)
+        if should_stop:
+            _pause_pid(pid)
 
     def unregister_pid(self, pid: int) -> None:
         with self._lock:
@@ -88,9 +125,8 @@ class SessionFreezeController:
             self._reason = reason.strip()
             self._frozen_since = time.monotonic()
             pids = list(self._tracked_pids)
-        if hasattr(signal, "SIGSTOP"):
-            for pid in pids:
-                _signal_pid(pid, signal.SIGSTOP)
+        for pid in pids:
+            _pause_pid(pid)
         return True
 
     def unfreeze(self) -> float:
@@ -110,9 +146,8 @@ class SessionFreezeController:
             pids = list(self._tracked_pids)
             waiters = list(self._waiters)
             self._waiters.clear()
-        if hasattr(signal, "SIGCONT"):
-            for pid in pids:
-                _signal_pid(pid, signal.SIGCONT)
+        for pid in pids:
+            _resume_pid(pid)
         for loop, ev in waiters:
             if not loop.is_closed():
                 with contextlib.suppress(RuntimeError):

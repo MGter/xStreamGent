@@ -261,7 +261,7 @@ def _scan(top: Path, name: str) -> tuple[list[Entry], int]:
             continue  # 没有权限读的子目录：跳过，其余照常
         kept = 0
         for child in children:
-            if child.is_symlink():
+            if child.is_symlink() or Path(child.path).is_junction():
                 continue
             inner = f"{prefix}/{child.name}"
             if child.is_dir(follow_symlinks=False):

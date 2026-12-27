@@ -66,6 +66,49 @@ from xsgent.web.transcript import relative_label
 
 _log = get_logger(__name__)
 
+_WINDOWS_SYSTEM_DIRS = frozenset(
+    {
+        "$recycle.bin",
+        "system volume information",
+        "$winreagent",
+        "config.msi",
+        "recovery",
+    }
+)
+_WINDOWS_INVALID_FOLDER_CHARS = frozenset('<>:"|?*')
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def validate_folder_name(name: str, *, check_windows_rules: bool = True) -> None:
+    """校验新建目录名：阻止路径穿越、控制字符以及 Windows 非法字符与保留设备名。"""
+    if (
+        not name
+        or name in (".", "..")
+        or any(ch in name for ch in "/\\\0")
+        or any(ord(ch) < 32 for ch in name)
+        or len(name.encode("utf-8")) > 255
+    ):
+        raise HubError(f"目录名不合法：{name!r}（不能为空、不能含 / 或 \\，也不能是 . 或 ..）")
+    if check_windows_rules:
+        if any(ch in _WINDOWS_INVALID_FOLDER_CHARS for ch in name):
+            raise HubError(
+                f"目录名不合法：{name!r}（不能包含 Windows 非法字符 <>:\"|?*）"
+            )
+        if name.endswith((" ", ".")):
+            raise HubError(f"目录名不合法：{name!r}（末尾不能是空格或点号）")
+        stem = name.split(".", 1)[0].upper()
+        if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise HubError(f"目录名不合法：{name!r}（不能使用 Windows 系统保留名称）")
+
 
 async def handle_files_inspect(hub: Any, client: Client, req: FilesInspectRequest) -> Any:
     """下载前确认：能不能下、保存成什么名字、多大；目录先数一遍，超限在这里就报错。"""
@@ -219,10 +262,19 @@ async def handle_folders(hub: Any, client: Client, req: FoldersRequest) -> Any:
 
     def scan() -> dict[str, Any]:
         resolved = folder.resolve(strict=True)
-        names = sorted(
-            (p.name for p in resolved.iterdir() if p.is_dir() and not p.name.startswith(".")),
-            key=str.casefold,
-        )
+        names: list[str] = []
+        for entry in resolved.iterdir():
+            name = entry.name
+            if name.startswith("."):
+                continue
+            if os.name == "nt" and name.casefold() in _WINDOWS_SYSTEM_DIRS:
+                continue
+            try:
+                if entry.is_dir():
+                    names.append(name)
+            except OSError:
+                continue
+        names.sort(key=str.casefold)
         return {
             "path": str(resolved),
             "parent": str(resolved.parent),
@@ -239,13 +291,7 @@ async def handle_folders_create(hub: Any, client: Client, req: FoldersCreateRequ
     args = wire_args(req)
     del client
     name = text_arg(args, "name").strip()
-    if (
-        not name
-        or name in (".", "..")
-        or any(ch in name for ch in "/\\\0")
-        or len(name.encode("utf-8")) > 255
-    ):
-        raise HubError(f"目录名不合法：{name!r}（不能为空、不能含 / 或 \\，也不能是 . 或 ..）")
+    validate_folder_name(name)
     parent = Path(text_arg(args, "parent") or str(hub.root)).expanduser()
 
     def create() -> str:
