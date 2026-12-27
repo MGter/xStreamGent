@@ -234,7 +234,7 @@ def record_user_choice(
 
 def load_choice_history(
     *,
-    days: int | None = None,
+    days: float | None = None,
     history_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """读取本地 choice-history.jsonl，按时间倒序返回（可选按最近 N 天过滤）。"""
@@ -273,7 +273,7 @@ def load_choice_history(
 
 def build_user_choice_audit(
     *,
-    days: int | None = None,
+    days: float | None = None,
     history_path: Path | None = None,
     recent_limit: int = 50,
 ) -> dict[str, Any]:
@@ -348,7 +348,8 @@ def build_user_choice_audit(
 
     recent: list[dict[str, Any]] = []
     for rec in records[: max(1, recent_limit)]:
-        opts = rec.get("options") if isinstance(rec.get("options"), list) else []
+        raw_options = rec.get("options")
+        opts: list[Any] = raw_options if isinstance(raw_options, list) else []
         sel_idx = rec.get("selected_index")
         skipped: list[str] = []
         for idx, opt in enumerate(opts):

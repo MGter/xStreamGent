@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import SecretStr
 from starlette.testclient import TestClient
 
 from xsgent.agent.choices import (
@@ -130,7 +131,11 @@ def test_web_audit_choices_endpoint(tmp_path: Path, monkeypatch) -> None:
         latency_ms=2100,
     )
 
-    hub = Hub(settings=Settings(api_key="test-key", model="test-model"), root=tmp_path, store=store)
+    hub = Hub(
+        settings=Settings(api_key=SecretStr("test-key"), model="test-model"),
+        root=tmp_path,
+        store=store,
+    )
     app = create_app(hub, "test-token")
     with TestClient(app) as client:
         assert client.get("/api/audit/choices?since=30d").status_code == 401
