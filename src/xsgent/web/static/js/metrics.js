@@ -273,15 +273,44 @@ function usageCacheChartCard(series) {
 }
 
 /** 环形饼图 + 折线引出标注（带左右分侧防重叠错位与中心悬停读数） */
-function donutCalloutCard(title, rawItems, subtitle = "") {
-  const items = (rawItems || []).filter((it) => Number(it.value || 0) > 0);
-  if (!items.length) {
+function donutCalloutCard(title, rawItems, subtitle = "", { maxSlices = 6, minShare = 0.02 } = {}) {
+  const raw = (rawItems || [])
+    .filter((it) => Number(it.value || 0) > 0)
+    .sort((a, b) => Number(b.value || 0) - Number(a.value || 0));
+  if (!raw.length) {
     return h("section.chart-card", {},
       h("div.chart-head", {}, h("b", {}, title), subtitle ? h("span.dim.small", {}, subtitle) : null),
       h("div.dim.small", { style: "padding:10px 0" }, "暂无统计数据"),
     );
   }
-  const total = items.reduce((sum, it) => sum + Number(it.value || 0), 0) || 1;
+  const total = raw.reduce((sum, it) => sum + Number(it.value || 0), 0) || 1;
+  // 占比过小（<2%）或超出上限的尾部项自动归入「其他」，防止引出线拉爆卡片
+  const kept = [];
+  const folded = [];
+  for (const it of raw) {
+    const share = Number(it.value || 0) / total;
+    if (kept.length < maxSlices - 1 && (share >= minShare || raw.length <= 4)) {
+      kept.push(it);
+    } else {
+      folded.push(it);
+    }
+  }
+  const items = [...kept];
+  if (folded.length === 1 && items.length < maxSlices) {
+    items.push(folded[0]);
+  } else if (folded.length >= 1) {
+    const otherVal = folded.reduce((s, it) => s + Number(it.value || 0), 0);
+    const detailLines = folded
+      .slice(0, 12)
+      .map((it) => `${it.label} ${fmtCount(it.value)} (${((it.value / total) * 100).toFixed(1)}%)`);
+    if (folded.length > 12) detailLines.push(`…共 ${folded.length} 项`);
+    items.push({
+      label: `其他 (${folded.length}项)`,
+      value: otherVal,
+      color: "var(--dim)",
+      tooltipExtra: detailLines.join("\n"),
+    });
+  }
   const W = 380, H = 212;
   const cx = W / 2, cy = H / 2 + 2;
   const R = 62, rIn = 37;
@@ -383,7 +412,7 @@ function donutCalloutCard(title, rawItems, subtitle = "") {
   slices.forEach((s) => {
     const p = mk("path", { d: arcPath(s.start, s.end), fill: s.color, class: "donut-slice" });
     const tip = mk("title");
-    tip.textContent = `${s.label}：${s.value.toLocaleString()} tokens（${(s.frac * 100).toFixed(1)}%）`;
+    tip.textContent = `${s.label}：${s.value.toLocaleString()} tokens（${(s.frac * 100).toFixed(1)}%）${s.tooltipExtra ? `\n${s.tooltipExtra}` : ""}`;
     p.appendChild(tip);
     p.addEventListener("mouseenter", () => setHover(s.idx));
     p.addEventListener("mouseleave", () => setHover(null));
@@ -538,21 +567,44 @@ function draw() {
   const { usage, cache, speed, context, tools, series } = data;
   const kpis = buildMetricsKpiGrid(data, currentLiveRate);
 
-  const contextCard = (context.parts || []).length
-    ? donutCalloutCard(
+  const contextCard = (() => {
+    const parts = context.parts || [];
+    if (!parts.length) return null;
+    // 先把多个「系统提示词·xxx」子段归并为单一「系统提示词」大类，明细保留在悬停提示中
+    let sysTokens = 0;
+    const sysSubs = [];
+    const grouped = [];
+    for (const p of parts) {
+      const tok = Number(p.tokens || 0);
+      if (tok <= 0) continue;
+      if (String(p.name || "").startsWith("系统提示词")) {
+        sysTokens += tok;
+        sysSubs.push(`${p.name} ${fmtCount(tok)}`);
+      } else {
+        grouped.push({
+          label: p.name,
+          value: tok,
+          color: p.name === "工具定义" ? "var(--accent)"
+            : p.name === "工具结果" ? "var(--primary)"
+            : p.name.includes("用户") ? "var(--green)"
+            : "var(--blue)",
+        });
+      }
+    }
+    if (sysTokens > 0) {
+      grouped.push({
+        label: "系统提示词",
+        value: sysTokens,
+        color: "var(--purple)",
+        tooltipExtra: sysSubs.length > 1 ? sysSubs.slice(0, 12).join("\n") : "",
+      });
+    }
+    return donutCalloutCard(
       "上下文构成（估算 tokens）",
-      (context.parts || []).map((p) => ({
-        label: p.name,
-        value: p.tokens,
-        color: p.name.startsWith("系统提示词") ? "var(--purple)"
-          : p.name === "工具定义" ? "var(--accent)"
-          : p.name === "工具结果" ? "var(--primary)"
-          : p.name.includes("用户") ? "var(--green)"
-          : "var(--blue)",
-      })),
+      grouped,
       `合计 ${fmtCount(context.estimated)}`,
-    )
-    : null;
+    );
+  })();
 
   const toolsCard = barListCard(
     "工具输出与耗时（本进程 Top 6）",
