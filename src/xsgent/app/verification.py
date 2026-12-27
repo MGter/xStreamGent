@@ -73,10 +73,11 @@ def _git(root: Path, *args: str) -> str | None:
     return proc.stdout
 
 
-def collect_changed_files(root: Path) -> tuple[str, ...]:
-    """收集相对仓库根的改动文件（已跟踪相对 HEAD 的差异 + 未跟踪文件）。"""
+def collect_changed_files(root: Path, *, base_ref: str | None = None) -> tuple[str, ...]:
+    """收集相对仓库根的改动文件（已跟踪相对 base_ref/HEAD 的差异 + 未跟踪文件）。"""
     changed: list[str] = []
-    diff_out = _git(root, "diff", "--name-only", "HEAD")
+    ref = (base_ref or "").strip() or "HEAD"
+    diff_out = _git(root, "diff", "--name-only", ref)
     for line in (diff_out or "").splitlines():
         rel = line.strip()
         if rel and rel not in changed:
@@ -108,6 +109,10 @@ def build_verification_context(
     """构造验证上下文：解析功能地图、改动文件与 Git 环境。"""
     module_map = load_module_map(root)
     module_paths = {name: entry.path for name, entry in module_map.items()}
+    module_guards = {name: entry.guards for name, entry in module_map.items()}
+    shared_core_modules = frozenset(
+        name for name, entry in module_map.items() if entry.shared_core
+    )
     if args.scope == "module":
         if not args.modules:
             raise VerificationRequestError(
@@ -120,13 +125,17 @@ def build_verification_context(
                 "unknown_module",
                 f"功能地图中没有这些模块：{', '.join(unknown)}（可用：{available}）",
             )
-    changed = collect_changed_files(root) if args.scope == "changed" else ()
+    changed = (
+        collect_changed_files(root, base_ref=args.base_ref) if args.scope == "changed" else ()
+    )
     git_head, dirty = collect_git_state(root)
     return VerificationContext(
         root=root,
         args=args,
         changed_files=changed,
         module_paths=module_paths,
+        module_guards=module_guards,
+        shared_core_modules=shared_core_modules,
         artifact_dir=artifact_dir,
         task_id=task_id,
         workspace_root=root,
@@ -237,6 +246,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="按功能地图模块名验证（可重复）；与 --changed/--all 互斥",
     )
+    parser.add_argument(
+        "--base",
+        default=None,
+        dest="base_ref",
+        help="scope=changed 时的 Git 对比基线（默认 HEAD，如 origin/main）",
+    )
+    parser.add_argument(
+        "--serial",
+        action="store_true",
+        help="禁用 pytest-xdist 多核并行与 L1/L2/L3 适配器并发",
+    )
+    parser.add_argument(
+        "--marker",
+        default=None,
+        dest="marker_expr",
+        help="传递给 pytest -m 的 marker 过滤表达式（如 'not slow'）",
+    )
     parser.add_argument("--timeout-seconds", type=int, default=None, help="单条命令超时秒数")
     parser.add_argument("--output-budget", type=int, default=12000, help="摘要输出预算字符数")
     parser.add_argument("--root", default=None, help="项目根目录（默认当前目录）")
@@ -268,6 +294,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout_seconds=ns.timeout_seconds,
             output_budget=ns.output_budget,
             background=ns.background,
+            base_ref=ns.base_ref,
+            serial=ns.serial,
+            marker_expr=ns.marker_expr,
         )
         run = run_project_verification(
             Path(ns.root).expanduser() if ns.root else Path.cwd(),

@@ -41,6 +41,8 @@ def _resolve_targets(context: VerificationContext) -> list[str]:
             if rel and (root / rel).exists():
                 targets.append(rel)
         return targets
+    if any(rel in ("pyproject.toml", "pyrightconfig.json") for rel in context.changed_files):
+        return []
     return [
         rel
         for rel in context.changed_files
@@ -57,8 +59,12 @@ class PyrightAdapter:
     def build_argv(self, args: VerifyArgs, context: VerificationContext) -> list[str]:
         del args
         if context.args.scope == "changed":
+            config_changed = any(
+                rel in ("pyproject.toml", "pyrightconfig.json")
+                for rel in context.changed_files
+            )
             targets = _resolve_targets(context)
-            if not targets:
+            if not targets and not config_changed:
                 return []
         else:
             targets = _resolve_targets(context)

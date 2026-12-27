@@ -65,6 +65,7 @@ dev = [
     "ruff>=0.5",
     "hypothesis>=6.177.1",
     "pytest-testmon>=2.4.2",
+    "pytest-xdist>=3.6",
 ]
 packaging = [
     "pyinstaller>=6.22.3",
@@ -97,3 +98,10 @@ venv = ".venv"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "slow: 单用例耗时较长或高负载集成测试",
+    "tui: Textual TUI 渲染测试",
+    "subprocess: 启动真实外部子进程（git/node/MCP 等）的测试",
+    "sandbox: 依赖系统沙箱（bwrap/Landlock/Windows ACL）的测试",
+    "property: Hypothesis 属性测试",
+]

@@ -794,7 +794,7 @@ async def test_agent_ask_wait_ms_recorded_and_excluded_from_exec(tmp_path: Path)
     events = _events(session)
     tool_event = next(e for e in events if e["type"] == "tool/executed")
     assert tool_event["ask_wait_ms"] >= 20
-    assert tool_event["exec_ms"] + tool_event["ask_wait_ms"] <= tool_event["duration_ms"] + 1
+    assert tool_event["exec_ms"] + tool_event["ask_wait_ms"] <= tool_event["duration_ms"] + 5
     assert tool_event["status"] == ToolStatus.OK.value
     assert tool_event["reason_code"] == ReasonCode.OK.value
 

@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+try:
+    from hypothesis import settings as _hypothesis_settings
+
+    _hypothesis_settings.register_profile("dev", max_examples=20, deadline=None)
+    _hypothesis_settings.register_profile("ci", max_examples=100)
+    _hyp_profile = os.environ.get("XSGENT_HYPOTHESIS_PROFILE", "").strip().lower()
+    if not _hyp_profile:
+        is_ci = os.environ.get("CI", "").strip().lower() in ("1", "true", "yes")
+        _hyp_profile = "ci" if is_ci else "dev"
+    _hypothesis_settings.load_profile(_hyp_profile)
+except ImportError:
+    pass
 
 
 class FakeModelsClient:

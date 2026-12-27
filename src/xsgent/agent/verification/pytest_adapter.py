@@ -1,11 +1,13 @@
-"""pytest 验证适配器：优先 JUnit XML，失败时保留原始输出（设计 0028 §6.3）。"""
+"""pytest 验证适配器：优先 JUnit XML，失败时保留原始输出（设计 0028 §6.3、设计 0031）。"""
 
 from __future__ import annotations
 
+import importlib.util
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from xsgent.agent.verification.impact import ImpactPlan, resolve_impact_plan
 from xsgent.agent.verification.models import (
     Failure,
     VerificationReport,
@@ -22,6 +24,7 @@ from xsgent.agent.verification.protocol import (
 JUNIT_FILENAME = "pytest-junit.xml"
 MAX_FAILURE_MESSAGE_CHARS = 400
 MAX_FAILURES = 100
+XDIST_MIN_TARGETS = 4
 
 
 def _artifact_dir(context: VerificationContext) -> Path:
@@ -33,55 +36,59 @@ def _artifact_dir(context: VerificationContext) -> Path:
     return fallback
 
 
-def _looks_like_test(rel: str) -> bool:
-    path = Path(rel)
-    return path.name.startswith("test_") or path.name.endswith("_test.py")
+def _xdist_available() -> bool:
+    """检测当前环境是否安装 pytest-xdist。"""
+    return importlib.util.find_spec("xdist") is not None
 
 
-def _resolve_targets(context: VerificationContext) -> list[str]:
-    args = context.args
-    root = context.root
-    if args.scope == "all":
-        tests_dir = root / "tests"
-        return ["tests"] if tests_dir.is_dir() else []
-    if args.scope == "module":
-        targets: list[str] = []
-        for name in args.modules:
-            rel = context.module_paths.get(name)
-            if rel and (root / rel).exists():
-                targets.append(rel)
-        return targets
-    changed_tests = [
-        rel
-        for rel in context.changed_files
-        if rel.endswith(".py") and _looks_like_test(rel) and (root / rel).is_file()
-    ]
-    if changed_tests:
-        return changed_tests
-    # changed 范围没有测试文件改动：回退到项目默认测试目录，绝不因“无目标”误报 clean
-    tests_dir = root / "tests"
-    return ["tests"] if tests_dir.is_dir() else []
+def _should_use_xdist(args: VerifyArgs, plan: ImpactPlan) -> bool:
+    if args.serial or not _xdist_available():
+        return False
+    return plan.mode == "full" or len(plan.targets) >= XDIST_MIN_TARGETS
+
+
+def _format_mode_tag(args: VerifyArgs, plan: ImpactPlan, *, use_xdist: bool) -> str:
+    parts: list[str] = []
+    if plan.mode == "targeted":
+        if plan.total_test_files > 0:
+            parts.append(f"targeted: {len(plan.targets)}/{plan.total_test_files} files")
+        else:
+            parts.append(f"targeted: {len(plan.targets)} targets")
+    else:
+        if plan.fallback_reason:
+            parts.append(f"full: fallback={plan.fallback_reason}")
+        else:
+            parts.append("full")
+    if use_xdist:
+        parts.append("xdist=worksteal")
+    if args.marker_expr:
+        parts.append(f"m={args.marker_expr}")
+    return f" [{', '.join(parts)}]" if parts else ""
 
 
 class PytestAdapter:
-    """``pytest -q --junitxml=...``：失败用例与计数作为结构化结果。"""
+    """``pytest -q --junitxml=...``：支持 AST 选测、xdist 并行与 JUnit XML 结构化解析。"""
 
     name = "pytest"
     level = "L3"
 
     def build_argv(self, args: VerifyArgs, context: VerificationContext) -> list[str]:
-        del args
-        targets = _resolve_targets(context)
-        if not targets:
+        plan = resolve_impact_plan(context)
+        if not plan.targets:
             return []
         xml_path = _artifact_dir(context) / JUNIT_FILENAME
-        return [
+        argv = [
             *tool_prefix(context),
             "pytest",
             "-q",
             f"--junitxml={xml_path}",
-            *targets,
         ]
+        if _should_use_xdist(args, plan):
+            argv.extend(["-n", "auto", "--dist", "worksteal"])
+        if args.marker_expr:
+            argv.extend(["-m", args.marker_expr])
+        argv.extend(plan.targets)
+        return argv
 
     def parse(
         self,
@@ -89,6 +96,10 @@ class PytestAdapter:
         context: VerificationContext,
     ) -> VerificationReport:
         xml_path = _artifact_dir(context) / JUNIT_FILENAME
+        plan = resolve_impact_plan(context)
+        use_xdist = "-n" in completed.argv
+        mode_tag = _format_mode_tag(context.args, plan, use_xdist=use_xdist)
+
         if not xml_path.is_file():
             output = completed.combined_output()
             if completed.exit_code == 5 or "no tests ran" in output.lower():
@@ -97,7 +108,7 @@ class PytestAdapter:
                     context,
                     completed,
                     status=VerificationStatus.SKIPPED,
-                    summary="pytest: 未收集到测试",
+                    summary=f"pytest{mode_tag}: 未收集到测试",
                 )
             if completed.exit_code in (0, None):
                 return make_report(
@@ -105,7 +116,7 @@ class PytestAdapter:
                     context,
                     completed,
                     status=VerificationStatus.PARSE_FAILED,
-                    summary="pytest: 未生成 JUnit XML，无法确认测试结果",
+                    summary=f"pytest{mode_tag}: 未生成 JUnit XML，无法确认测试结果",
                     next_actions=["查看原始输出证据，确认 pytest 是否被插件或参数影响"],
                 )
             return make_report(
@@ -113,7 +124,7 @@ class PytestAdapter:
                 context,
                 completed,
                 status=VerificationStatus.PARSE_FAILED,
-                summary=f"pytest: 退出码 {completed.exit_code} 且没有 JUnit XML",
+                summary=f"pytest{mode_tag}: 退出码 {completed.exit_code} 且没有 JUnit XML",
                 next_actions=["查看原始输出证据，确认 pytest 失败原因"],
             )
         try:
@@ -124,7 +135,7 @@ class PytestAdapter:
                 context,
                 completed,
                 status=VerificationStatus.PARSE_FAILED,
-                summary=f"pytest: JUnit XML 解析失败（{exc}）",
+                summary=f"pytest{mode_tag}: JUnit XML 解析失败（{exc}）",
                 next_actions=["查看原始输出证据"],
             )
         root = tree.getroot()
@@ -169,19 +180,22 @@ class PytestAdapter:
             errored = sum(1 for f in failures if f.outcome == "error")
         if total == 0 and not failures:
             status = VerificationStatus.SKIPPED
-            summary = "pytest: 未收集到测试"
+            summary = f"pytest{mode_tag}: 未收集到测试"
             actions: list[str] = []
         elif failed or errored or failures:
             status = VerificationStatus.FAILED
-            summary = f"pytest: {total} tests, {failed} failed, {errored} errors, {skipped} skipped"
+            summary = (
+                f"pytest{mode_tag}: {total} tests, {failed} failed, "
+                f"{errored} errors, {skipped} skipped"
+            )
             actions = ["按 failures 中的用例修复后重跑 scripts/verify --level L3"]
         elif completed.exit_code in (0, None):
             status = VerificationStatus.PASSED
-            summary = f"pytest: {total} tests passed, {skipped} skipped"
+            summary = f"pytest{mode_tag}: {total} tests passed, {skipped} skipped"
             actions = []
         else:
             status = VerificationStatus.FAILED
-            summary = f"pytest: 退出码 {completed.exit_code}，XML 未记录失败用例"
+            summary = f"pytest{mode_tag}: 退出码 {completed.exit_code}，XML 未记录失败用例"
             actions = ["查看原始输出证据，确认 pytest 失败原因"]
         return make_report(
             self.name,

@@ -65,6 +65,18 @@ class VerifyArgs(BaseModel):
         default=False,
         description="true 时必须经现有 JobManager 后台执行（脚本入口不支持）。",
     )
+    base_ref: str | None = Field(
+        default=None,
+        description="scope=changed 时的 Git 对比基线（默认 HEAD）。",
+    )
+    serial: bool = Field(
+        default=False,
+        description="为 true 时禁用 pytest-xdist 多核并行与适配器并发执行。",
+    )
+    marker_expr: str | None = Field(
+        default=None,
+        description="传递给 pytest -m 的 marker 过滤表达式（如 'not slow'）。",
+    )
 
     @field_validator("level")
     @classmethod
@@ -91,6 +103,8 @@ class VerificationContext:
     args: VerifyArgs
     changed_files: tuple[str, ...] = ()
     module_paths: Mapping[str, str] = field(default_factory=dict)
+    module_guards: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    shared_core_modules: frozenset[str] = field(default_factory=frozenset)
     artifact_dir: Path | None = None
     task_id: str | None = None
     env: Mapping[str, str] = field(default_factory=dict)

@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  check:
+  lint-and-type:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,9 +27,34 @@ jobs:
           for f in src/xsgent/web/static/js/*.js; do
             node --check "$f"
           done
+
+  eval-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Sync dependencies
+        run: uv sync --frozen --dev
       - name: Eval dry-run
         run: uv run python evals/run.py --dry-run
       - name: Paired benchmark fake smoke
         run: uv run python evals/paired_benchmark.py --fake --repeat 2
-      - name: Pytest
-        run: uv run pytest -q
+
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Sync dependencies
+        run: uv sync --frozen --dev
+      - name: Pytest (parallel)
+        env:
+          XSGENT_HYPOTHESIS_PROFILE: ci
+        run: uv run pytest -n auto --dist worksteal -q

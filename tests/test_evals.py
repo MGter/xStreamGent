@@ -14,7 +14,10 @@ EVALS_DIR = Path(__file__).resolve().parents[1] / "evals"
 
 
 def _load_runner() -> Any:
-    spec = importlib.util.spec_from_file_location("xsgent_evals_run", EVALS_DIR / "run.py")
+    mod_name = "xsgent_evals_run"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, EVALS_DIR / "run.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclass 需要能按模块名找到自己

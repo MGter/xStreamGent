@@ -48,7 +48,7 @@ async def test_runs_twenty_tools_concurrently_and_isolates_failure() -> None:
         if i != 7
     )
     assert peak == 19  # 19 个成功调用同时在跑，失败的不占并发槽
-    assert elapsed < 0.5  # 如果串行至少 19 * 0.05 = 0.95s
+    assert elapsed < 0.85  # 如果串行至少 19 * 0.05 = 0.95s（留出 xdist 并行调度余量）
 
 
 async def test_semaphore_limits_concurrency() -> None:

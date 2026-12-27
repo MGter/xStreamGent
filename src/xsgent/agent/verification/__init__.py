@@ -18,6 +18,10 @@ from xsgent.agent.verification.facts import (
     validate_module_map,
     verify_commands_for_modules,
 )
+from xsgent.agent.verification.impact import (
+    ImpactPlan,
+    resolve_impact_plan,
+)
 from xsgent.agent.verification.models import (
     FAILURE_STATUSES,
     VALID_GUARD_CATEGORIES,
@@ -84,6 +88,7 @@ __all__ = [
     "Executor",
     "Failure",
     "GuardCandidate",
+    "ImpactPlan",
     "ModuleMapEntry",
     "VerificationAdapter",
     "VerificationContext",
@@ -105,6 +110,7 @@ __all__ = [
     "make_environment",
     "make_report",
     "new_report_id",
+    "resolve_impact_plan",
     "run_adapter",
     "run_adapters",
     "run_subprocess",

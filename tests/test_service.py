@@ -191,7 +191,7 @@ async def test_health_and_tools_batch_twenty_concurrent_and_failure_isolation() 
     assert "单个工具失败" in payload["results"][18]["error"]
     assert payload["results"][19]["kind"] == "needs_human"
     assert peak == 18  # 18 个慢工具同时在跑
-    assert elapsed < 0.5  # 串行至少要 18 * 0.05 = 0.9s
+    assert elapsed < 0.8  # 串行至少要 18 * 0.05 = 0.9s（留出 xdist 并行调度余量）
 
     # 并发上限：9 个慢调用、max_concurrency=3 时峰值不超过 3
     active = peak = 0

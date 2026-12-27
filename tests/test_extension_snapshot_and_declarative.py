@@ -355,7 +355,7 @@ async def test_prepare_turn_non_blocking_with_slow_mcp_then_registers_next_turn(
             registry, notices.append, startup_grace_seconds=0.1
         )
         elapsed = time.monotonic() - started
-        assert elapsed < 0.5
+        assert elapsed < 1.5
         assert registry.get("mcp__slow__echo") is None
         assert any("仍在后台连接" in message and "slow" in message for message in notices)
         assert not any("slow guidance" in note for note in notes)

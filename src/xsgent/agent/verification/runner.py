@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -371,10 +372,17 @@ def run_adapters(
     executor: Executor | None = None,
     evidence_dir: Path | None = None,
 ) -> list[VerificationReport]:
-    return [
-        run_adapter(adapter, context, executor=executor, evidence_dir=evidence_dir)
-        for adapter in adapters
-    ]
+    if len(adapters) <= 1 or executor is not None or context.args.serial:
+        return [
+            run_adapter(adapter, context, executor=executor, evidence_dir=evidence_dir)
+            for adapter in adapters
+        ]
+    with ThreadPoolExecutor(max_workers=len(adapters), thread_name_prefix="xsgent-verify") as pool:
+        futures = [
+            pool.submit(run_adapter, adapter, context, executor=executor, evidence_dir=evidence_dir)
+            for adapter in adapters
+        ]
+        return [future.result() for future in futures]
 
 
 def verify_args_defaults() -> VerifyArgs:

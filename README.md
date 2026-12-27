@@ -973,7 +973,8 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 ```bash
 uv sync                                  # 创建 .venv 并安装依赖（Python 3.12）
 uv run xsgent run "用一句话介绍 TCP 三次握手"  # 运行
-uv run pytest                            # 单测
+uv run pytest -n auto --dist worksteal -q  # 多核并行全量单测
+python scripts/verify --level L3 --changed # Git 变更 AST 增量选测 + 并发检查
 uv run ruff check .                      # 格式/静态检查
 uv run pyright                           # 类型检查
 ```

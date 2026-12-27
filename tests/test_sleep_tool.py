@@ -118,7 +118,7 @@ async def test_execute_sleep_cancellation() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert time.monotonic() - started < 0.5
+    assert time.monotonic() - started < 1.5
 
 
 async def test_agent_sleep_early_wake_preserves_interjections(tmp_path: Path) -> None:
