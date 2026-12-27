@@ -22,6 +22,7 @@ from urllib.parse import urlsplit  # 校验 API 地址
 
 from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结配置、密钥包装
 
+from xsgent.media_policy import MediaSettings
 from xsgent.paths import (  # 重导出路径与身份环境变量常量（打破与 persona 的循环依赖）
     AGENT_NAME_ENV as AGENT_NAME_ENV,
 )
@@ -517,6 +518,7 @@ class Settings(BaseModel):
     pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
     web_search: WebSearchConfig | None = None  # 联网搜索配置；None 表示不注册 web_search
     auto_review: AutoReviewConfig = AutoReviewConfig()  # 实验性 auto 预设的 LLM 评审器
+    media: MediaSettings = MediaSettings()  # 图像附件缩放、配额与非视觉模型策略
     agent_name: str = DEFAULT_AGENT_NAME  # 助手的显示名称
     user_name: str = DEFAULT_USER_NAME  # 用户的显示名称
     model_picker: tuple[ModelOption, ...] = ()  # 配置的模型选择器选项（按顺序）
@@ -2609,8 +2611,7 @@ def load_settings(
     )
     if branch_budget_hard_cap_seconds < 0:
         raise ConfigError(
-            "branch_budget_hard_cap_seconds 必须为非负整数，"
-            f"收到：{branch_budget_hard_cap_seconds}"
+            f"branch_budget_hard_cap_seconds 必须为非负整数，收到：{branch_budget_hard_cap_seconds}"
         )
     request_guard_no_progress_seconds = _pick_nonneg_float_config(
         env,
@@ -2643,9 +2644,7 @@ def load_settings(
         file_cfg.get("defer_builtin_tools", True),
     )
     defer_builtin_tools = str(defer_builtin_raw).strip().lower() in ("1", "true", "yes", "on")
-    groups_raw = env.get(
-        "XSGENT_DEFERRED_TOOL_GROUPS", file_cfg.get("deferred_tool_groups", ())
-    )
+    groups_raw = env.get("XSGENT_DEFERRED_TOOL_GROUPS", file_cfg.get("deferred_tool_groups", ()))
     if isinstance(groups_raw, str):
         raw_groups = [item.strip() for item in groups_raw.split(",") if item.strip()]
     elif isinstance(groups_raw, (list, tuple)):
@@ -2772,6 +2771,9 @@ def load_settings(
         pricing=pricing,
         web_search=web_search,
         auto_review=auto_review,
+        media=MediaSettings.model_validate(file_cfg["media"])
+        if isinstance(file_cfg.get("media"), dict)
+        else MediaSettings(),
         agent_name=agent_name,
         user_name=user_name,
         model_picker=model_picker,

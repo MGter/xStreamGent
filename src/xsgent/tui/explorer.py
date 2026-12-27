@@ -236,6 +236,7 @@ class Explorer(Vertical):
         ("left,backspace", "parent", "上级目录"),
         ("right,enter", "open_selected", "进入目录/打开文件"),
         ("slash", "find", "递归搜索当前目录"),
+        ("@", "quote_selected", "引用路径到输入框"),
         ("ctrl+shift+f", "full_text_search", "全文搜索"),
         ("h", "parent", "上级目录"),
         ("l", "open_selected", "进入目录/打开文件"),
@@ -638,6 +639,29 @@ class Explorer(Vertical):
 
     def _count(self) -> int:
         return len(self.commits) if self.history else len(self.items)
+
+    def action_quote_selected(self) -> None:
+        """将当前选中的文件或目录路径以 `@[路径]` 引用插入聊天输入框。"""
+        if self.history or self.options.highlighted is None or not self._count():
+            return
+        idx = self.options.highlighted
+        if idx < 0 or idx >= len(self.items):
+            return
+        path, _directory = self.items[idx]
+        try:
+            rel = path.relative_to(self.root).as_posix()
+        except ValueError:
+            rel = str(path)
+        if not rel or rel == ".":
+            return
+        token = f"@[{rel.replace(']', r'\]')}] "
+        with contextlib.suppress(Exception):
+            prompt = self.app.query_one("#prompt")
+            if hasattr(prompt, "insert"):
+                prompt.insert(token)
+            elif hasattr(prompt, "value"):
+                prompt.value = f"{prompt.value}{token}"
+            prompt.focus()
 
     def action_open_selected(self) -> None:
         if self.options.highlighted is None or not self._count():
