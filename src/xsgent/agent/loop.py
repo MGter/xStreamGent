@@ -3376,6 +3376,11 @@ class Agent:
             )
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             for _ in range(self._max_turns):
+                from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+                freeze_ctl = DEFAULT_FREEZE_REGISTRY.get(session.id)
+                if freeze_ctl is not None and freeze_ctl.is_frozen:
+                    await freeze_ctl.wait_if_frozen()
                 self._inject_interjections(session)
                 if session.store is not None:
                     # 长回合中途活跃文件过大时强制封存（尝试独占锁，忙则跳过）

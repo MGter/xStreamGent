@@ -797,6 +797,36 @@ def _build_toolchain_tool_context(ctx: CommandContext) -> Any:
     return ToolContext(root=root, policy=policy, provider=ctx.provider)
 
 
+async def _handle_freeze(ctx: CommandContext, arg: str) -> CommandResult:
+    from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+    sid = ctx.session.id
+    info = DEFAULT_FREEZE_REGISTRY.freeze(sid, reason=arg.strip())
+    reason_text = f"（原因：{info['reason']}）" if info["reason"] else ""
+    msg = (
+        f"已暂停会话 `{sid}`{reason_text}。输入 `/unfreeze` 可恢复执行。"
+        if info["changed"]
+        else f"会话 `{sid}` 已处于暂停状态{reason_text}。输入 `/unfreeze` 可恢复执行。"
+    )
+    ctx.renderer.info(msg)
+    return CommandResult(ctx.session)
+
+
+async def _handle_unfreeze(ctx: CommandContext, arg: str) -> CommandResult:
+    del arg
+    from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+    sid = ctx.session.id
+    info = DEFAULT_FREEZE_REGISTRY.unfreeze(sid)
+    msg = (
+        f"已恢复会话 `{sid}`（本次暂停 {info['resumed_after_seconds']:.1f}s）。"
+        if info["changed"]
+        else f"会话 `{sid}` 当前未处于暂停状态。"
+    )
+    ctx.renderer.info(msg)
+    return CommandResult(ctx.session)
+
+
 async def _handle_diagnose(ctx: CommandContext, argument: str) -> CommandResult:
     from xsgent.agent.toolchain.contract import render_execution_result
     from xsgent.agent.toolchain.facade import DiagnoseRequest, run_diagnose
@@ -2123,6 +2153,17 @@ _SPECS: tuple[CommandSpec, ...] = (
         "/diff",
         "查看工作区 git 状态与改动统计",
         handler=_handle_diff,
+    ),
+    _spec(
+        "/freeze",
+        "暂停当前会话进程（冻结回合循环与运行中子进程）",
+        "[暂停原因]",
+        handler=_handle_freeze,
+    ),
+    _spec(
+        "/unfreeze",
+        "恢复已暂停的当前会话进程",
+        handler=_handle_unfreeze,
     ),
     _spec(
         "/diagnose",

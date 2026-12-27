@@ -486,15 +486,50 @@ def create_app(hub: Hub, token: str) -> Starlette:
             raise HubError("JSON 请求体必须是对象")
         return parsed
 
+    async def session_freeze_route(request: Request) -> Response:
+        """查询或暂停指定会话的执行进程（Session Freezing）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+        sid = _resolve_audit_session_id(str(request.path_params.get("session_id") or ""))
+        if request.method == "GET":
+            ctl = DEFAULT_FREEZE_REGISTRY.get(sid)
+            return JSONResponse(
+                ctl.snapshot()
+                if ctl is not None
+                else {
+                    "session_id": sid,
+                    "frozen": False,
+                    "reason": "",
+                    "frozen_seconds": 0.0,
+                    "tracked_pids": 0,
+                }
+            )
+        if not _same_origin(request):
+            return JSONResponse({"error": "非法来源"}, status_code=403)
+        reason = ""
+        with contextlib.suppress(Exception):
+            body = await _read_json_body(request)
+            reason = str(body.get("reason") or "")
+        return JSONResponse(DEFAULT_FREEZE_REGISTRY.freeze(sid, reason=reason))
+
+    async def session_unfreeze_route(request: Request) -> Response:
+        """恢复已暂停的会话进程。"""
+        if not auth.allowed(request) or not _same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+        sid = _resolve_audit_session_id(str(request.path_params.get("session_id") or ""))
+        return JSONResponse(DEFAULT_FREEZE_REGISTRY.unfreeze(sid))
+
     async def audit_data(request: Request) -> Response:
         """返回脱敏后的会话审计 JSON（支持任意历史会话，附带统一 view_model）。"""
         if not auth.allowed(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
             raw_sid = (
-                request.query_params.get("session_id")
-                or request.query_params.get("session")
-                or ""
+                request.query_params.get("session_id") or request.query_params.get("session") or ""
             ).strip()
             sid = (
                 _resolve_audit_session_id(raw_sid)
@@ -655,9 +690,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 dry_run=dry_run,
                 check_command=check_command,
             )
-            return JSONResponse(
-                {"session_id": sid, "name": name, "dry_run": dry_run, **result}
-            )
+            return JSONResponse({"session_id": sid, "name": name, "dry_run": dry_run, **result})
         except FileNotFoundError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
         except _USER_ERRORS as exc:
@@ -751,9 +784,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
             return PlainTextResponse("未登录", status_code=401)
         try:
             raw_sid = (
-                request.query_params.get("session_id")
-                or request.query_params.get("session")
-                or ""
+                request.query_params.get("session_id") or request.query_params.get("session") or ""
             ).strip()
             sid = (
                 _resolve_audit_session_id(raw_sid)
@@ -934,6 +965,10 @@ def create_app(hub: Hub, token: str) -> Starlette:
             Route("/api/audit/review", audit_review_route, methods=["POST"]),
             Route("/api/audit/to-eval", audit_to_eval_route, methods=["POST"]),
             Route("/api/audit/export", audit_export_route),
+            Route(
+                "/api/sessions/{session_id}/freeze", session_freeze_route, methods=["GET", "POST"]
+            ),
+            Route("/api/sessions/{session_id}/unfreeze", session_unfreeze_route, methods=["POST"]),
             WebSocketRoute("/ws", control),
             WebSocketRoute("/ws/terminal", terminal),
             Mount("/static", StaticFiles(directory=STATIC_DIR)),
