@@ -2,7 +2,7 @@
 
 都不经过 shell，也不需要沙箱：只读、路径受工作区 fence 约束（danger 模式除外）。
 有 ripgrep（``rg``）时用它（尊重 .gitignore，速度快）；没有时退回纯 Python 实现，
-跳过常见的依赖/缓存目录与二进制文件。
+跳过常见的依赖/缓存/Windows 用户噪声目录与二进制文件，并在达到上限或超时时及时返回。
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import functools
 import os
 import re
 import shutil
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
@@ -30,7 +31,7 @@ from xsgent.agent.tools import (
 )
 from xsgent.winconsole import hidden_window_kwargs
 
-# Python 回退实现里不进入的目录
+# Python 回退实现里不进入的目录（含常见构建产物与 Windows 用户主目录噪声目录）
 SKIP_DIRS = frozenset(
     {
         ".git",
@@ -48,14 +49,36 @@ SKIP_DIRS = frozenset(
         "dist",
         "build",
         "target",
+        # Windows 用户目录/系统噪声目录（避免扫描 ~ 时陷入 AppData 等数十万文件）
+        "AppData",
+        "Application Data",
+        "Local Settings",
+        "Cookies",
+        "NetHood",
+        "PrintHood",
+        "Recent",
+        "SendTo",
+        "Start Menu",
+        "Templates",
+        "$RECYCLE.BIN",
+        "System Volume Information",
     }
 )
+_SKIP_DIRS_LOWER = frozenset(name.casefold() for name in SKIP_DIRS)
 MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024  # 回退实现跳过超过 2 MiB 的文件
-SEARCH_TIMEOUT_SECONDS = 30.0
+SEARCH_TIMEOUT_SECONDS = 12.0
+GLOB_TIMEOUT_SECONDS = 10.0
+LIST_DIR_TIMEOUT_SECONDS = 8.0
 MAX_GLOB_RESULTS = 500
 DEFAULT_HEAD_LIMIT = 200
 
 OutputMode = Literal["files", "content", "count"]
+
+
+def _should_skip_dir(name: str) -> bool:
+    if name in SKIP_DIRS:
+        return True
+    return os.name == "nt" and name.casefold() in _SKIP_DIRS_LOWER
 
 
 class GrepArgs(BaseModel):
@@ -186,21 +209,35 @@ async def _grep_rg(rg: str, args: GrepArgs, targets: list[Path], context: ToolCo
     return lines
 
 
-def _iter_files(base: Path) -> Iterator[tuple[str, str]]:
+def _iter_files(
+    base: Path,
+    *,
+    deadline: float | None = None,
+    timeout_seconds: float | None = None,
+) -> Iterator[tuple[str, str]]:
     """遍历目录下的普通文件，跳过 SKIP_DIRS 与隐藏目录；产出（完整路径, 相对 base 的 posix 路径）。
 
     全程用字符串拼路径：几万个文件逐个建 Path、做 ``relative_to`` 会花掉好几秒。
-    base 是文件时相对路径为文件名。
+    base 是文件时相对路径为文件名；提供 ``deadline`` 时超时即抛 ``ToolError``。
     """
     if base.is_file():
         yield str(base), base.name
         return
     top = str(base)
+    seen = 0
+    timeout_label = f"{timeout_seconds:g}" if timeout_seconds is not None else "限制"
     for dirpath, dirnames, filenames in os.walk(top):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        if deadline is not None and time.monotonic() > deadline:
+            raise ToolError(f"搜索超时（{timeout_label} 秒），请缩小搜索范围")
+        dirnames[:] = sorted(
+            d for d in dirnames if not _should_skip_dir(d) and not d.startswith(".")
+        )
         folder = os.path.relpath(dirpath, top).replace(os.sep, "/")
         prefix = "" if folder == "." else folder + "/"
         for name in sorted(filenames):
+            seen += 1
+            if deadline is not None and (seen & 127) == 0 and time.monotonic() > deadline:
+                raise ToolError(f"搜索超时（{timeout_label} 秒），请缩小搜索范围")
             yield os.path.join(dirpath, name), prefix + name
 
 
@@ -231,23 +268,55 @@ def _shown_prefix(target: Path, context: ToolContext) -> str:
     return "" if shown == "." else shown + "/"
 
 
-def _grep_python(args: GrepArgs, targets: list[Path], context: ToolContext) -> list[str]:
+def _grep_python(
+    args: GrepArgs,
+    targets: list[Path],
+    context: ToolContext,
+    *,
+    timeout_seconds: float = SEARCH_TIMEOUT_SECONDS,
+) -> list[str]:
     try:
         regex = re.compile(args.pattern, re.IGNORECASE if args.ignore_case else 0)
     except re.error as exc:
         raise ToolError(f"正则表达式不合法：{exc}") from exc
+    deadline = time.monotonic() + timeout_seconds
+    max_results = (
+        max(args.head_limit * 2, 400) if args.output_mode == "files" else args.head_limit + 1
+    )
     results: list[str] = []
     for target in targets:
-        results.extend(_grep_python_target(args, regex, target, context))
+        remaining = max_results - len(results)
+        if remaining <= 0:
+            break
+        results.extend(
+            _grep_python_target(
+                args,
+                regex,
+                target,
+                context,
+                deadline=deadline,
+                timeout_seconds=timeout_seconds,
+                max_results=remaining,
+            )
+        )
     return results
 
 
 def _grep_python_target(
-    args: GrepArgs, regex: re.Pattern[str], target: Path, context: ToolContext
+    args: GrepArgs,
+    regex: re.Pattern[str],
+    target: Path,
+    context: ToolContext,
+    *,
+    deadline: float | None = None,
+    timeout_seconds: float = SEARCH_TIMEOUT_SECONDS,
+    max_results: int | None = None,
 ) -> list[str]:
     results: list[str] = []
     prefix = _shown_prefix(target, context)
-    for file, rel in _iter_files(target):
+    for file, rel in _iter_files(target, deadline=deadline, timeout_seconds=timeout_seconds):
+        if deadline is not None and time.monotonic() > deadline:
+            raise ToolError(f"搜索超时（{timeout_seconds:g} 秒），请缩小搜索范围")
         shown = prefix + rel
         if args.glob and not _glob_match(shown, args.glob):
             continue
@@ -282,6 +351,10 @@ def _grep_python_target(
                 sep = ":" if index in hit_set else "-"
                 results.append(f"{shown}{sep}{index + 1}{sep}{lines[index][:MAX_LINE_CHARS]}")
                 previous = index
+                if max_results is not None and len(results) >= max_results:
+                    return results
+        if max_results is not None and len(results) >= max_results:
+            return results
     return results
 
 
@@ -321,7 +394,10 @@ async def _grep(args: GrepArgs, context: ToolContext) -> str:
             context.telemetry.add_target_path(context.display_path(target).as_posix())
     rg = _ripgrep()
     if rg is not None:
-        lines = await _grep_rg(rg, args, targets, context)
+        try:
+            lines = await _grep_rg(rg, args, targets, context)
+        except FileNotFoundError:
+            lines = await asyncio.to_thread(_grep_python, args, targets, context)
     else:
         lines = await asyncio.to_thread(_grep_python, args, targets, context)
     if args.output_mode == "files":
@@ -331,9 +407,21 @@ async def _grep(args: GrepArgs, context: ToolContext) -> str:
     return _limit_lines(lines, args.head_limit, context)
 
 
-def _glob_python(pattern: str, base: Path, context: ToolContext) -> list[Path]:
+def _glob_python(
+    pattern: str,
+    base: Path,
+    context: ToolContext,
+    *,
+    timeout_seconds: float = GLOB_TIMEOUT_SECONDS,
+) -> list[Path]:
+    del context
     regex = _path_regex(pattern)
-    return [Path(file) for file, rel in _iter_files(base) if regex.fullmatch(rel)]
+    deadline = time.monotonic() + timeout_seconds
+    return [
+        Path(file)
+        for file, rel in _iter_files(base, deadline=deadline, timeout_seconds=timeout_seconds)
+        if regex.fullmatch(rel)
+    ]
 
 
 async def _glob(args: GlobArgs, context: ToolContext) -> str:
@@ -367,10 +455,19 @@ def _format_size(size: int) -> str:
     return f"{size / (1024 * 1024 * 1024):.1f}G"
 
 
-def _list_dir_python(base: Path, args: ListDirArgs, context: ToolContext) -> list[str]:
+def _list_dir_python(
+    base: Path,
+    args: ListDirArgs,
+    context: ToolContext,
+    *,
+    timeout_seconds: float = LIST_DIR_TIMEOUT_SECONDS,
+) -> list[str]:
     entries: list[str] = []
+    deadline = time.monotonic() + timeout_seconds
 
     def walk(directory: Path, level: int) -> None:
+        if time.monotonic() > deadline:
+            raise ToolError(f"列目录超时（{timeout_seconds:g} 秒），请缩小范围或降低 depth")
         try:
             children = sorted(
                 directory.iterdir(),
@@ -381,16 +478,19 @@ def _list_dir_python(base: Path, args: ListDirArgs, context: ToolContext) -> lis
             return
         indent = "  " * (level - 1)
         for child in children:
+            if time.monotonic() > deadline:
+                raise ToolError(f"列目录超时（{timeout_seconds:g} 秒），请缩小范围或降低 depth")
             name = child.name
             if not args.include_hidden and name.startswith("."):
                 continue
             is_dir = child.is_dir()
-            if is_dir and level > 1 and name in SKIP_DIRS:
+            skipped = _should_skip_dir(name)
+            if is_dir and level > 1 and skipped:
                 continue
             if is_dir:
-                suffix = " [已跳过]" if name in SKIP_DIRS and level < args.depth else ""
+                suffix = " [已跳过]" if skipped and level < args.depth else ""
                 entries.append(f"{indent}{name}/{suffix}")
-                if level < args.depth and name not in SKIP_DIRS:
+                if level < args.depth and not skipped:
                     walk(child, level + 1)
             else:
                 try:

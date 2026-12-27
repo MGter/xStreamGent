@@ -30,7 +30,6 @@ from xsgent.agent.sandbox_linux import (
     classify_failure,
 )
 from xsgent.agent.tools import (
-    COMMAND_TIMEOUT_SECONDS,
     IS_WINDOWS,
     MAX_COMMAND_TIMEOUT_SECONDS,
     Tool,
@@ -46,6 +45,7 @@ from xsgent.agent.tools import (
     terminate_process_tree,
 )
 
+SSH_DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 8
 DEFAULT_CONTROL_PERSIST_SECONDS = 300
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:@\[\]-]+$")
@@ -76,7 +76,10 @@ class SshExecArgs(BaseModel):
         default=None,
         gt=0,
         le=MAX_COMMAND_TIMEOUT_SECONDS,
-        description=f"单次命令超时（秒）；未填时用默认超时，最长 {MAX_COMMAND_TIMEOUT_SECONDS:g}",
+        description=(
+            f"单次命令超时（秒）；未填时默认 {SSH_DEFAULT_TIMEOUT_SECONDS:g}，"
+            f"最长 {MAX_COMMAND_TIMEOUT_SECONDS:g}"
+        ),
     )
     strict_host_key: StrictHostKeyMode = Field(
         default="accept-new",
@@ -277,7 +280,12 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
 
     ssh_bin = shutil.which("ssh")
     if ssh_bin is None:
-        raise ToolError("未在 PATH 中找到 ssh 可执行文件")
+        hint = (
+            "（Windows 可在“可选功能”中安装 OpenSSH 客户端，或安装 Git for Windows 并加入 PATH）"
+            if IS_WINDOWS
+            else "（请安装 openssh-client 并确认 ssh 在 PATH 中）"
+        )
+        raise ToolError(f"未在 PATH 中找到 ssh 可执行文件{hint}")
 
     host, port = parse_ssh_target(args.host, args.port)
     policy = context.effective_policy
@@ -378,7 +386,7 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
 def register_ssh_tool(
     registry: ToolRegistry,
     *,
-    command_timeout: float = COMMAND_TIMEOUT_SECONDS,
+    command_timeout: float = SSH_DEFAULT_TIMEOUT_SECONDS,
 ) -> None:
     """把 ssh_exec 注册进工具表。"""
 

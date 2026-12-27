@@ -3746,6 +3746,7 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .provider-form-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 10px; align-items: start; }
 .provider-form-row > label { min-width: 0; }
 .provider-form-row :is(input:not([type=checkbox]), select) { width: 100%; min-width: 0; background-color: var(--inset); }
+.provider-form-footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--line-soft); padding-top: 10px; }
 .model-input-row { display: flex; align-items: stretch; gap: 6px; width: 100%; min-width: 0; }
 .model-input-row > input { flex: 1; min-width: 0; }
 .model-input-row > .model-pick-btn { flex: none; width: 32px; min-height: 32px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }

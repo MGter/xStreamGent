@@ -75,11 +75,17 @@ def _unsupported_error() -> BranchControlError:
 _UNIX_SOCKET_PATH_LIMIT = 100
 
 
+def _current_uid() -> int:
+    if hasattr(os, "getuid"):
+        return int(os.getuid())  # pyright: ignore[reportAttributeAccessIssue]
+    return 0
+
+
 def _fallback_ipc_dir(root: Path) -> Path:
     """长工作区使用临时短目录；按用户和规范化工作区隔离。"""
     root_key = hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16]
     base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
-    return base / f"xsgent-{os.getuid()}" / root_key
+    return base / f"xsgent-{_current_uid()}" / root_key
 
 
 def socket_path_for(root: Path, session_id: str) -> Path:

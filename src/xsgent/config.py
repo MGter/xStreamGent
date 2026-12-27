@@ -230,6 +230,8 @@ API_DEFAULT_BASE_URLS = {
 }
 # 顶层 base_url / api_key 就是这个隐含的来源；其余来源的模型写成 “<来源 id>/<模型 id>”
 DEFAULT_PROVIDER_ID = "default"
+PROXY_MODES = ("inherit", "custom", "direct")
+ProxyMode = Literal["inherit", "custom", "direct"]
 PROVIDER_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MAX_PROVIDER_MODELS = 500
@@ -420,6 +422,8 @@ class ProviderConfig(BaseModel):
     models: tuple[str, ...] = ()  # 手动指定的模型；空表示用接口返回的全部
     max_output_tokens: int | None = None  # 单次回复的输出上限（Anthropic 必填，默认 8192）
     reasoning_off_value: str | None = None  # off 档位发送的 API 参数值；"omit" 表示省略字段
+    proxy_mode: ProxyMode = "inherit"  # inherit=跟随全局；custom=自定义代理；direct=直连不使用代理
+    proxy: str | None = None  # proxy_mode=="custom" 时的代理地址
     enabled: bool = True
     source: str = "ui"  # "config"：写在 config.toml 里，界面只读；"ui"：设置界面管理
 
@@ -1039,6 +1043,39 @@ def normalize_reasoning_effort(value: object) -> str | None:
     return text
 
 
+def normalize_proxy_url(value: str, label: str = "代理地址") -> str:
+    """校验 HTTP(S)/SOCKS5 代理地址。"""
+    cleaned = value.strip()
+    parsed = urlsplit(cleaned)
+    if (
+        parsed.scheme not in ("http", "https", "socks5", "socks5h")
+        or not parsed.hostname
+        or parsed.port == 0
+        or parsed.query
+        or parsed.fragment
+        or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        or parsed.path not in ("", "/")
+    ):
+        raise ValueError(f"{label}不合法，请输入有效的 HTTP(S) 或 SOCKS5 代理地址：{cleaned}")
+    return cleaned
+
+
+def resolve_provider_proxy(
+    settings: Settings, provider: ProviderConfig
+) -> tuple[str | None, bool]:
+    """解析该来源实际生效的 (proxy_url, trust_env)。
+
+    - direct：不使用全局或系统代理（trust_env=False）
+    - custom：使用该来源独立配置的代理地址
+    - inherit：跟随全局 settings.proxy（未设则交由系统环境变量代理）
+    """
+    if provider.proxy_mode == "direct":
+        return None, False
+    if provider.proxy_mode == "custom":
+        return provider.proxy, True
+    return settings.proxy, True
+
+
 def build_provider(data: Mapping[str, object], *, source: str = "ui") -> ProviderConfig:
     """把一条来源配置（config.toml 的表、providers.json 的一项、界面表单）校验成对象。
 
@@ -1111,6 +1148,22 @@ def build_provider(data: Mapping[str, object], *, source: str = "ui") -> Provide
         raise ValueError(f"{prefix} reasoning_off_value 必须是字符串")
     else:
         reasoning_off_value = raw_off.strip()
+    raw_proxy = text("proxy")
+    raw_proxy_mode = text("proxy_mode").lower()
+    if not raw_proxy_mode:
+        proxy_mode: ProxyMode = "custom" if raw_proxy else "inherit"
+    elif raw_proxy_mode in PROXY_MODES:
+        proxy_mode = raw_proxy_mode  # type: ignore[assignment]
+    else:
+        raise ValueError(
+            f"{prefix} proxy_mode 只能是 {' / '.join(PROXY_MODES)}，收到：{raw_proxy_mode}"
+        )
+    if proxy_mode == "custom":
+        if not raw_proxy:
+            raise ValueError(f"{prefix}已选择自定义代理，请填写代理地址")
+        proxy_value: str | None = normalize_proxy_url(raw_proxy, f"{prefix}代理地址")
+    else:
+        proxy_value = None
     return ProviderConfig(
         id=provider_id,
         name=_normalize_picker_text(
@@ -1123,6 +1176,8 @@ def build_provider(data: Mapping[str, object], *, source: str = "ui") -> Provide
         models=tuple(models),
         max_output_tokens=limit,
         reasoning_off_value=reasoning_off_value,
+        proxy_mode=proxy_mode,
+        proxy=proxy_value,
         enabled=enabled,
         source=source,
     )
@@ -1307,6 +1362,8 @@ def save_providers(
                 "models": list(provider.models),
                 "max_output_tokens": provider.max_output_tokens,
                 "reasoning_off_value": provider.reasoning_off_value,
+                "proxy_mode": provider.proxy_mode,
+                "proxy": provider.proxy or "",
                 "enabled": provider.enabled,
             }
             for provider in providers

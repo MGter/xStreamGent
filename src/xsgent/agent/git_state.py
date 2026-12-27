@@ -32,7 +32,7 @@ from pathlib import Path
 from xsgent.config import xsgent_home
 from xsgent.winconsole import hidden_window_kwargs
 
-GIT_TIMEOUT = 60
+GIT_TIMEOUT = 30
 MAX_SHADOW_FILES = 5000
 CHECKPOINT_REF_PREFIX = "refs/xsgent/checkpoints"
 WORKTREE_DIR = ".xsgent/worktrees"
@@ -158,6 +158,8 @@ class Repo:
                 input=input_text,
                 **hidden_window_kwargs(),
             )
+        except FileNotFoundError as exc:
+            raise GitStateError("未在 PATH 中找到 git 可执行文件") from exc
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitStateError(f"git {args[0]} 执行失败：{exc}") from exc
         if check and proc.returncode != 0:

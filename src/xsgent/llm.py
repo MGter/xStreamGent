@@ -675,12 +675,17 @@ class LLM:
         if self._client is None:
             from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
+            from xsgent.config import resolve_provider_proxy
+
             settings = self._settings
             hooks = {"request": [_on_http_request], "response": [_on_http_response]}
+            proxy_url, trust_env = resolve_provider_proxy(settings, self._route.provider)
             http_client = (
-                DefaultAsyncHttpxClient(proxy=settings.proxy, event_hooks=hooks)
-                if settings.proxy
-                else DefaultAsyncHttpxClient(event_hooks=hooks)
+                DefaultAsyncHttpxClient(
+                    proxy=proxy_url, trust_env=trust_env, event_hooks=hooks
+                )
+                if proxy_url
+                else DefaultAsyncHttpxClient(trust_env=trust_env, event_hooks=hooks)
             )
             self._client = AsyncOpenAI(
                 api_key=self._api_key(),
@@ -1479,13 +1484,17 @@ class LLM:
             else settings.reasoning_off_value
         )
         max_output_tokens = provider.max_output_tokens
+        from xsgent.config import resolve_provider_proxy
+
+        proxy_url, trust_env = resolve_provider_proxy(settings, provider)
         for attempt in range(2):
             endpoint = protocols.Endpoint(
                 api=provider.api,
                 base_url=provider.base_url,
                 api_key=self._api_key(),
                 model=self._route.model,
-                proxy=settings.proxy,
+                proxy=proxy_url,
+                trust_env=trust_env,
                 timeout=float(settings.llm_timeout_seconds),
                 max_retries=0 if self._sdk_retries_disabled else settings.llm_max_retries,
                 max_output_tokens=max_output_tokens,

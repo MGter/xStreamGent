@@ -168,24 +168,12 @@ def load_latest_manifest(root: Path, handoff_id: str | None = None) -> HandoffMa
 
 @contextlib.contextmanager
 def _recovery_lock(root: Path):
-    """跨进程互斥锁：同一工作树的接管/领取串行化。"""
+    """跨进程互斥锁：同一工作树的接管/领取串行化（POSIX flock / Windows msvcrt）。"""
+    from xsgent.agent.storage.locks import hold_io_lock
+
     path = root / LOCK_RELATIVE_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fh = path.open("a+", encoding="utf-8")
-    try:
-        try:
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
+    with hold_io_lock(path, exclusive=True, blocking=True):
         yield
-    finally:
-        with contextlib.suppress(Exception):
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        fh.close()
 
 
 def _load_claims(root: Path) -> dict[str, Any]:

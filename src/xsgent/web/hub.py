@@ -2165,6 +2165,19 @@ class Hub:
             provider = default_provider(self.settings).model_copy(update=update)
             if key := _text(form, "apiKey").strip():
                 provider = provider.model_copy(update={"api_key": SecretStr(key)})
+            if "proxy" in form:
+                raw_proxy = _text(form, "proxy").strip()
+                if raw_proxy:
+                    from xsgent.config import normalize_proxy_url
+
+                    provider = provider.model_copy(
+                        update={
+                            "proxy_mode": "custom",
+                            "proxy": normalize_proxy_url(raw_proxy, "全局代理地址"),
+                        }
+                    )
+                else:
+                    provider = provider.model_copy(update={"proxy_mode": "inherit", "proxy": None})
             return provider
         return provider_service.parse_provider(form, self.settings.providers)
 

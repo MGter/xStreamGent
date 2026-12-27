@@ -148,21 +148,35 @@ async def handle_identity_save(hub: Any, client: Client, req: IdentitySaveReques
     return await asyncio.to_thread(hub.identity_payload)
 
 
+def _settings_with_form_proxy(hub: Any, args: dict[str, Any]) -> Any:
+    form = args.get("provider")
+    if not isinstance(form, dict) or "globalProxy" not in form:
+        return hub.settings
+    raw = str(form.get("globalProxy") or "").strip()
+    if not raw:
+        return hub.settings.model_copy(update={"proxy": None})
+    from xsgent.config import normalize_proxy_url
+
+    return hub.settings.model_copy(update={"proxy": normalize_proxy_url(raw, "全局代理地址")})
+
+
 async def handle_providers_models(hub: Any, client: Client, req: ProvidersModelsRequest) -> Any:
-    """“获取模型”：用表单里当前的值向这个来源要模型列表。"""
+    """“获取模型”：用表单里当前的值向这个来源要模型列表（无需先保存）。"""
     args = wire_args(req)
     del client
     provider = hub.provider_form(args)
-    return {"models": await provider_service.fetch_models(hub.settings, provider)}
+    settings = _settings_with_form_proxy(hub, args)
+    return {"models": await provider_service.fetch_models(settings, provider)}
 
 
 async def handle_providers_test(hub: Any, client: Client, req: ProvidersTestRequest) -> Any:
-    """“测试”：列模型，再用这个来源的接口形式真正说一句话；每一步的结果都带回去。"""
+    """“测试”：列模型，再用这个来源的接口形式真正说一句话（无需先保存）。"""
     args = wire_args(req)
     del client
     provider = hub.provider_form(args)
+    settings = _settings_with_form_proxy(hub, args)
     model = text_arg(args, "model").strip() or None
-    return (await provider_service.test_provider(hub.settings, provider, model)).payload()
+    return (await provider_service.test_provider(settings, provider, model)).payload()
 
 
 async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest) -> Any:

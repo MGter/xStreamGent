@@ -1592,13 +1592,37 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
     const available = provider.available ?? 0;
     return `模型：使用接口返回的全部${available ? `（可用 ${available} 个）` : ""}`;
   };
+  const proxySummary = (provider) => {
+    if (isDefault(provider)) {
+      const globalProxy = (data.proxy ?? "").trim();
+      return globalProxy ? `代理：${globalProxy}` : "";
+    }
+    const mode = provider.proxyMode || "inherit";
+    if (mode === "direct") return "代理：直连";
+    if (mode === "custom") {
+      const custom = (provider.proxy ?? "").trim();
+      return custom ? `代理：${custom}` : "代理：自定义（未填）";
+    }
+    const globalProxy = (data.proxy ?? "").trim();
+    return globalProxy ? `代理：跟随全局（${globalProxy}）` : "";
+  };
   const summaryText = (provider) => {
     const fallback = defaultBase(provider.api);
     const base = baseUrlOf(provider) || (fallback ? `默认地址 ${fallback}` : "未填写地址");
-    return `${base} · ${keyStatus(provider)} · ${modelsSummary(provider)}`;
+    const proxyText = proxySummary(provider);
+    return [base, keyStatus(provider), proxyText, modelsSummary(provider)].filter(Boolean).join(" · ");
   };
   const formPayload = (provider) => {
-    if (isDefault(provider)) return { id: "default", api: data.api, baseUrl: data.baseUrl ?? "", apiKey: data.apiKey };
+    if (isDefault(provider)) {
+      return {
+        id: "default",
+        api: data.api,
+        baseUrl: data.baseUrl ?? "",
+        apiKey: data.apiKey,
+        proxy: data.proxy ?? "",
+      };
+    }
+    const mode = provider.proxyMode || "inherit";
     return {
       id: provider.id ?? "",
       name: provider.name ?? "",
@@ -1609,6 +1633,9 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       models: Array.isArray(provider.models) ? [...provider.models] : splitModelNames(provider.models),
       maxOutputTokens: provider.maxOutputTokens === "" ? null : provider.maxOutputTokens ?? null,
       reasoningOffValue: provider.reasoningOffValue ?? null,
+      proxyMode: mode,
+      proxy: mode === "custom" ? (provider.proxy ?? "") : "",
+      globalProxy: data.proxy ?? "",
       enabled: Boolean(provider.enabled),
     };
   };
@@ -1640,7 +1667,9 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
     refs.result.replaceChildren();
     const node = renderResult(results.get(provider));
     if (node) refs.result.append(node);
-    refs.modelsBtn.disabled = refs.testBtn.disabled = busy.has(provider);
+    const isBusy = busy.has(provider);
+    for (const btn of refs.modelsBtns) btn.disabled = isBusy;
+    for (const btn of refs.testBtns) btn.disabled = isBusy;
   };
   const paintSummary = (provider) => {
     const refs = refsByProvider.get(provider);
@@ -1751,11 +1780,20 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       baseInput.placeholder = nextDefault;
       paintSummary(provider);
     };
+    const proxyInput = h("input", {
+      value: data.proxy ?? "",
+      placeholder: "http://127.0.0.1:7890（留空使用系统代理）",
+      oninput: () => {
+        data.proxy = proxyInput.value;
+        paintSummary(provider);
+      },
+    });
     return h("div.fields.provider-form", {},
       keyFields(provider),
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "接口形式"), select),
-        h("label", {}, h("span", {}, "API Base URL（与模型与网络同步）"), baseInput)));
+        h("label", {}, h("span", {}, "API Base URL（与模型与网络同步）"), baseInput)),
+      h("label", {}, h("span", {}, "全局代理（与模型与网络同步，留空使用系统代理）"), proxyInput));
   };
 
   const editForm = (provider) => {
@@ -1778,6 +1816,28 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       baseInput.placeholder = nextDefault;
       paintSummary(provider);
     };
+    const proxySelect = h("select", {},
+      h("option", { value: "inherit" }, "跟随全局代理"),
+      h("option", { value: "custom" }, "自定义代理"),
+      h("option", { value: "direct" }, "不使用代理（直连）"));
+    proxySelect.value = provider.proxyMode || "inherit";
+    const proxyInput = h("input", {
+      value: provider.proxy ?? "",
+      oninput: () => { provider.proxy = proxyInput.value; paintSummary(provider); },
+    });
+    const syncProxyInput = () => {
+      const mode = proxySelect.value;
+      provider.proxyMode = mode;
+      proxyInput.disabled = mode !== "custom";
+      proxyInput.placeholder = mode === "custom"
+        ? "http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+        : mode === "direct"
+          ? "直连，不走全局与系统代理"
+          : ((data.proxy ?? "").trim() ? `跟随全局：${data.proxy.trim()}` : "跟随全局 / 系统代理");
+      paintSummary(provider);
+    };
+    proxySelect.onchange = syncProxyInput;
+    syncProxyInput();
     const envInput = h("input", {
       value: provider.apiKeyEnv ?? "", placeholder: "例如 RELAY_API_KEY",
       oninput: () => { provider.apiKeyEnv = envInput.value; paintSummary(provider); },
@@ -1802,6 +1862,9 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "接口形式"), apiSelect),
         h("label", {}, h("span", {}, "API Base URL（留空用该接口默认地址）"), baseInput)),
+      h("div.provider-form-row", {},
+        h("label", {}, h("span", {}, "代理方式"), proxySelect),
+        h("label", {}, h("span", {}, "代理地址"), proxyInput)),
       h("label", {}, h("span", {}, "环境变量名（可选，优先于 API Key）"), envInput),
       h("label", {}, h("span", {}, "模型列表"), modelsInput),
       h("div.provider-form-row", {},
@@ -1825,11 +1888,22 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       })
       : isConfig(provider) ? h("span.badge", {}, provider.enabled ? "已启用" : "已停用") : null;
     const toggleEdit = () => { editing = expanded ? null : provider; draw(); };
-    const modelsBtn = button("获取模型", () => runModels(provider));
-    const testBtn = button("测试连接", () => runTest(provider), "provider-test");
+    const modelsBtns = [];
+    const testBtns = [];
+    const makeModelsBtn = () => {
+      const btn = button("获取模型", () => runModels(provider));
+      modelsBtns.push(btn);
+      return btn;
+    };
+    const makeTestBtn = () => {
+      const btn = button("测试连接", () => runTest(provider), "provider-test");
+      testBtns.push(btn);
+      return btn;
+    };
     const actions = h("div.provider-actions", {},
       canEditForm(provider) ? button(expanded ? "收起" : "编辑", toggleEdit) : null,
-      modelsBtn, testBtn,
+      !expanded ? makeModelsBtn() : null,
+      !expanded ? makeTestBtn() : null,
       canEdit ? button("删除", () => remove(provider), "danger") : null);
     const result = h("div.provider-result-wrap", { role: "status" });
     // 已加好的来源默认收起，只留名称（标题）和地址等基本信息；点标题/摘要或“编辑”才展开输入窗口
@@ -1839,6 +1913,14 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       title.title = summary.title = "点击编辑";
       title.onclick = summary.onclick = toggleEdit;
     }
+    const formFooter = expanded
+      ? h("div.provider-form-footer", {},
+        h("span.dim", {}, "填完即可直接测试，测试通过后再保存"),
+        h("span.spacer"),
+        makeModelsBtn(),
+        makeTestBtn(),
+        button("完成收起", toggleEdit, "primary"))
+      : null;
     const card = h("div.provider-card", {
       oninput: () => { if (results.delete(provider)) paint(provider); },
     },
@@ -1848,8 +1930,9 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
         apiTag, sourceTag, h("span.spacer"), actions),
       summary,
       expanded ? (defaultCard ? defaultControls(provider) : editForm(provider)) : null,
+      formFooter,
       result);
-    refsByProvider.set(provider, { title, summary, apiTag, result, modelsBtn, testBtn });
+    refsByProvider.set(provider, { title, summary, apiTag, result, modelsBtns, testBtns });
     paintSummary(provider);
     paint(provider);
     return card;
@@ -1865,7 +1948,7 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
     const draft = {
       id, name: "", api, apiLabel: apiLabel(api), baseUrl: data.baseUrl || defaultBase(api),
       hasKey: false, keyPreview: "", apiKey: "", apiKeyEnv: "", models: [], available: 0,
-      maxOutputTokens: null, enabled: true, source: "ui", readonly: false,
+      maxOutputTokens: null, proxyMode: "inherit", proxy: "", enabled: true, source: "ui", readonly: false,
     };
     providers.push(draft);
     editing = draft;

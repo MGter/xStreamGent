@@ -71,6 +71,7 @@ class Endpoint:
     api_key: str = field(repr=False)  # 不进 repr，免得跟着日志泄露
     model: str = ""  # 这个接口上的模型 id（不带任何前缀）
     proxy: str | None = None
+    trust_env: bool = True
     timeout: float = 600.0  # 秒；同时也是流式响应里两块数据之间允许的最长间隔
     max_retries: int = 4  # 建连阶段的重试次数（连接错误、超时、429、5xx）
     max_output_tokens: int | None = None

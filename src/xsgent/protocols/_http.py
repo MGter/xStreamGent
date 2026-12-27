@@ -41,7 +41,9 @@ def new_client(endpoint: Endpoint) -> httpx2.AsyncClient:
 
     timeout = httpx2.Timeout(endpoint.timeout, connect=min(endpoint.timeout, CONNECT_TIMEOUT))
     try:
-        return httpx2.AsyncClient(proxy=endpoint.proxy or None, timeout=timeout)
+        return httpx2.AsyncClient(
+            proxy=endpoint.proxy or None, trust_env=endpoint.trust_env, timeout=timeout
+        )
     except Exception as exc:
         # 代理缺协议头、端口不是数字、缺 SOCKS 依赖等填写问题；异常类型随 HTTP 库而异
         raise ProtocolError(f"代理设置不可用：{_one_line(str(exc), _TEXT_LIMIT)}") from exc

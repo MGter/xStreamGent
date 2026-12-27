@@ -5,7 +5,8 @@ TUI 用自己的循环，都能共用同一条连接。连接断开后，下一�
 
 认证沿用系统 ssh：``~/.ssh/config``、密钥、ssh-agent、known_hosts（首次连接 accept-new）。
 需要密码时通过临时 ``SSH_ASKPASS`` 脚本从子进程环境变量交给 ssh，密码不落盘、不进日志；
-同一目标的多次 ssh（探测、上传、宿主）通过 ControlMaster 复用，只认证一次。
+POSIX 下同一目标的多次 ssh（探测、上传、宿主）通过 ControlMaster 复用，只认证一次；
+Windows OpenSSH 不支持 Unix socket ControlMaster，自动关闭复用并改用 ``.cmd`` + Python askpass。
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ import contextlib
 import itertools
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from collections import deque
@@ -45,7 +48,8 @@ from xsgent.winconsole import hidden_window_kwargs
 T = TypeVar("T")
 _log = get_logger("remote")
 
-CONNECT_TIMEOUT = 60.0
+CONNECT_TIMEOUT = 30.0
+SSH_CONNECT_TIMEOUT_SECONDS = 10
 CALL_TIMEOUT = 3600.0  # 单次调用上限；命令自己的超时由远端工具控制
 SYNC_CALL_TIMEOUT = 60.0
 STDERR_TAIL_LINES = 30
@@ -54,6 +58,23 @@ CONTROL_DIR_MAX = 40  # 目录 + "/" + 40 + 17 不超过 sun_path 上限
 
 # 测试与“本机模拟”用：返回启动宿主的 argv（不经 ssh、不部署）
 Launcher = Callable[[], list[str]]
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _ssh_binary() -> str:
+    """探测本地 ssh 可执行文件；缺失时立即失败，不等超时。"""
+    found = shutil.which("ssh")
+    if found is None:
+        hint = (
+            "（Windows 可在“可选功能”中安装 OpenSSH 客户端，或安装 Git for Windows 并加入 PATH）"
+            if _is_windows()
+            else "（请安装 openssh-client 并确认 ssh 在 PATH 中）"
+        )
+        raise RemoteError(f"未在 PATH 中找到 ssh 可执行文件{hint}")
+    return found
 
 
 class RemoteWorkspace:
@@ -82,6 +103,7 @@ class RemoteWorkspace:
         self._stderr: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
         self._connecting: asyncio.Future[None] | None = None
         self._askpass_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._askpass_path: Path | None = None
         self._environment: str | None = None
         self.uploaded: tuple[str, ...] = ()
         self._readers: set[asyncio.Task[None]] = set()
@@ -245,25 +267,34 @@ class RemoteWorkspace:
         if self._askpass_dir is not None:
             self._askpass_dir.cleanup()
             self._askpass_dir = None
+            self._askpass_path = None
 
     # ---- ssh ----------------------------------------------------------------------
 
-    def _control_path(self) -> str:
-        """ControlMaster socket 路径。Unix socket 路径上限约 104 字节，ssh 还要在 %C（40 字符）
-        后面加 17 字符的临时后缀：目录太长时退回临时目录下按 uid 区分的私有短目录。"""
+    def _control_path(self) -> str | None:
+        """ControlMaster socket 路径（仅 POSIX）。
+
+        Windows OpenSSH 不支持 Unix socket ControlMaster，直接返回 None。
+        POSIX 下 Unix socket 路径上限约 104 字节，ssh 还要在 %C（40 字符）
+        后面加 17 字符的临时后缀：目录太长时退回临时目录下按 uid 区分的私有短目录。
+        """
+        if _is_windows():
+            return None
+        uid = os.getuid()  # pyright: ignore[reportAttributeAccessIssue]
         directory = xsgent_home() / "remote" / "cm"
         if len(str(directory)) > CONTROL_DIR_MAX:
-            directory = Path(tempfile.gettempdir()) / f"xsgent-cm-{os.getuid()}"
+            directory = Path(tempfile.gettempdir()) / f"xsgent-cm-{uid}"
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = directory.stat()
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        if info.st_uid != uid or info.st_mode & 0o077:
             with contextlib.suppress(OSError):
                 directory.chmod(0o700)
-            if directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077:
+            if directory.stat().st_uid != uid or directory.stat().st_mode & 0o077:
                 raise RemoteError(f"ControlMaster 目录不安全（属主或权限不对）：{directory}")
         return str(directory / "%C")
 
     def ssh_argv(self, remote_command: str) -> list[str]:
+        _ssh_binary()
         argv = [
             "ssh",
             "-T",
@@ -274,14 +305,18 @@ class RemoteWorkspace:
             "-o",
             "ServerAliveCountMax=4",
             "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            f"ControlPath={self._control_path()}",
-            "-o",
-            "ControlPersist=120",
+            f"ConnectTimeout={SSH_CONNECT_TIMEOUT_SECONDS}",
         ]
+        control_path = self._control_path()
+        if control_path is not None:
+            argv += [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                f"ControlPath={control_path}",
+                "-o",
+                "ControlPersist=120",
+            ]
         if self._password is None:
             argv += ["-o", "BatchMode=yes"]
         else:
@@ -299,13 +334,31 @@ class RemoteWorkspace:
         env = dict(os.environ)
         if self._password is None:
             return env
-        if self._askpass_dir is None:
+        if self._askpass_dir is None or self._askpass_path is None:
             self._askpass_dir = tempfile.TemporaryDirectory(prefix="xsgent-askpass-")
-            script = Path(self._askpass_dir.name) / "askpass.sh"
+            base = Path(self._askpass_dir.name)
             # 脚本本身不含密码：密码只在 ssh 子进程的环境变量里
-            script.write_text(f'#!/bin/sh\nprintf "%s\\n" "${PASSWORD_ENV}"\n', "utf-8")
-            script.chmod(0o700)
-        env["SSH_ASKPASS"] = str(Path(self._askpass_dir.name) / "askpass.sh")
+            if _is_windows():
+                py_script = base / "askpass.py"
+                py_script.write_text(
+                    (
+                        "import os, sys\n"
+                        f"sys.stdout.write(os.environ.get({PASSWORD_ENV!r}, '') + '\\n')\n"
+                    ),
+                    "utf-8",
+                )
+                cmd_script = base / "askpass.cmd"
+                cmd_script.write_text(
+                    f'@echo off\r\n"{sys.executable}" "%~dp0askpass.py"\r\n',
+                    "utf-8",
+                )
+                self._askpass_path = cmd_script
+            else:
+                script = base / "askpass.sh"
+                script.write_text(f'#!/bin/sh\nprintf "%s\\n" "${PASSWORD_ENV}"\n', "utf-8")
+                script.chmod(0o700)
+                self._askpass_path = script
+        env["SSH_ASKPASS"] = str(self._askpass_path)
         env["SSH_ASKPASS_REQUIRE"] = "force"
         env.setdefault("DISPLAY", ":0")
         env[PASSWORD_ENV] = self._password
@@ -336,6 +389,8 @@ class RemoteWorkspace:
                 )
         except subprocess.TimeoutExpired as exc:
             raise RemoteError(f"连接 {self.target.display()} 超时（{timeout:g} 秒）") from exc
+        except FileNotFoundError as exc:
+            raise RemoteError("未在 PATH 中找到 ssh 可执行文件，无法建立远程连接") from exc
         except OSError as exc:
             raise RemoteError(f"无法执行 ssh：{exc}") from exc
         if result.returncode != 0:
@@ -409,6 +464,8 @@ class RemoteWorkspace:
                 env=env,
                 **hidden_window_kwargs(),
             )
+        except FileNotFoundError as exc:
+            raise RemoteError(f"未找到可执行文件：{argv[0]}") from exc
         except OSError as exc:
             raise RemoteError(f"无法启动远程连接：{exc}") from exc
         self._proc = proc

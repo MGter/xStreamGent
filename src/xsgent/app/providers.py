@@ -50,6 +50,8 @@ _FORM_KEYS = {
     "models": "models",
     "maxOutputTokens": "max_output_tokens",
     "reasoningOffValue": "reasoning_off_value",
+    "proxyMode": "proxy_mode",
+    "proxy": "proxy",
     "enabled": "enabled",
 }
 
@@ -82,6 +84,8 @@ def provider_row(provider: ProviderConfig) -> dict[str, Any]:
         "available": len(model_catalog.provider_models(provider)),
         "maxOutputTokens": provider.max_output_tokens,
         "reasoningOffValue": provider.reasoning_off_value or "",
+        "proxyMode": provider.proxy_mode,
+        "proxy": provider.proxy or "",
         "enabled": provider.enabled,
         "source": provider.source,
         # 默认来源的地址在“模型”一栏里改；写在 config.toml 里的来源只能在文件里改
@@ -188,6 +192,10 @@ def _trial_settings(settings: Settings, provider: ProviderConfig, model: str) ->
         update.update(api=provider.api, base_url=provider.base_url)
         if provider.api_key is not None:
             update["api_key"] = provider.api_key
+        if provider.proxy_mode == "custom":
+            update["proxy"] = provider.proxy
+        elif provider.proxy_mode == "direct":
+            update["proxy"] = None
     else:
         others = tuple(item for item in settings.providers if item.id != provider.id)
         update["providers"] = (*others, provider.model_copy(update={"enabled": True}))

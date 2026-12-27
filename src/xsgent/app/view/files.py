@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -99,22 +101,54 @@ def search_terms(query: str) -> tuple[list[str], list[str]]:
     return include, exclude
 
 
-def walk_files(root: Path, base: Path, limit: int = 50_000) -> list[str]:
-    """没有 rg 时的递归文件列表（相对 base 的 posix 路径）：跳过 .git 和符号链接，最多 limit 个。"""
+_WALK_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "AppData",
+        "Application Data",
+        "Local Settings",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+    }
+)
+_WALK_SKIP_DIRS_LOWER = frozenset(name.casefold() for name in _WALK_SKIP_DIRS)
+
+
+def _skip_walk_dir(name: str) -> bool:
+    if name in _WALK_SKIP_DIRS:
+        return True
+    return os.name == "nt" and name.casefold() in _WALK_SKIP_DIRS_LOWER
+
+
+def walk_files(
+    root: Path, base: Path, limit: int = 50_000, *, timeout_seconds: float = 10.0
+) -> list[str]:
+    """没有 rg 时的递归文件列表（相对 base 的 posix 路径）：跳过噪声目录与符号链接，限时返回。"""
     if not base.resolve().is_relative_to(root):
         raise ValueError("目录超出工作区")
     result: list[str] = []
     top = str(base)
+    deadline = time.monotonic() + timeout_seconds
     for current, dirs, names in os.walk(top):
+        if time.monotonic() > deadline:
+            return result
         dirs[:] = sorted(
-            d for d in dirs if d != ".git" and not os.path.islink(os.path.join(current, d))
+            d
+            for d in dirs
+            if not _skip_walk_dir(d) and not os.path.islink(os.path.join(current, d))
         )
         folder = os.path.relpath(current, top).replace(os.sep, "/")
         prefix = "" if folder == "." else folder + "/"
         for name in sorted(names):
             if not os.path.islink(os.path.join(current, name)):
                 result.append(prefix + name)
-                if len(result) >= limit:
+                if len(result) >= limit or (
+                    (len(result) & 255) == 0 and time.monotonic() > deadline
+                ):
                     return result
     return result
 
@@ -314,13 +348,18 @@ async def git_bytes(root: Path, *command: str) -> bytes:
         if code and len(data) <= PREVIEW_LIMIT:
             raise ValueError("Git 读取失败，请检查当前目录是否属于 Git 仓库")
         return data
-    process = await asyncio.create_subprocess_exec(
-        *args,
-        cwd=root,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        **hidden_window_kwargs(),
-    )
+    if shutil.which("git") is None:
+        raise ValueError("未在 PATH 中找到 git 可执行文件")
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=root,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **hidden_window_kwargs(),
+        )
+    except FileNotFoundError as exc:
+        raise ValueError("未在 PATH 中找到 git 可执行文件") from exc
     assert process.stdout is not None
     try:
         async with asyncio.timeout(10):

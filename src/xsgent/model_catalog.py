@@ -436,24 +436,41 @@ def model_choices(settings: Settings, base_url: str | None = None) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _client(settings: Settings, base_url: str, proxy: str | None) -> AsyncOpenAI:
+def _client(
+    settings: Settings,
+    base_url: str,
+    proxy: str | None,
+    *,
+    trust_env: bool = True,
+    api_key: str | None = None,
+) -> AsyncOpenAI:
     from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
+    http_client = (
+        DefaultAsyncHttpxClient(proxy=proxy, trust_env=trust_env)
+        if proxy
+        else (DefaultAsyncHttpxClient(trust_env=False) if not trust_env else None)
+    )
     return AsyncOpenAI(
-        api_key=settings.api_key.get_secret_value(),
+        api_key=settings.api_key.get_secret_value() if api_key is None else api_key,
         base_url=base_url,
-        http_client=DefaultAsyncHttpxClient(proxy=proxy) if proxy else None,
+        http_client=http_client,
         max_retries=0,
         timeout=_TIMEOUT_SECONDS,
     )
 
 
 async def fetch_models(
-    settings: Settings, *, base_url: str | None = None, proxy: str | None = None
+    settings: Settings,
+    *,
+    base_url: str | None = None,
+    proxy: str | None = None,
+    trust_env: bool = True,
+    api_key: str | None = None,
 ) -> list[str]:
     """请求 /models 并更新缓存；失败抛 ModelListError。
 
-    base_url / proxy 默认取 settings 里的值；设置页传入正在编辑、尚未保存的值。
+    base_url / proxy / api_key 默认取 settings 里的值；设置页传入正在编辑、尚未保存的值。
     """
     from openai import APIStatusError, OpenAIError
 
@@ -463,7 +480,7 @@ async def fetch_models(
     proxy = settings.proxy if proxy is None else (proxy or None)
     started = time.monotonic()
     try:
-        client = _client(settings, url, proxy)
+        client = _client(settings, url, proxy, trust_env=trust_env, api_key=api_key)
     except Exception as exc:  # 代理缺协议头、端口不是数字等填写错误（类型随 HTTP 库而异）
         if isinstance(exc, OpenAIError) and "missing credentials" in str(exc).lower():
             raise ModelListError("缺少密钥，请在「设置 → 模型来源」填写 API Key 后重试") from exc
@@ -518,8 +535,25 @@ async def fetch_provider_models(
 
     ``provider`` 可以是设置页里正在编辑、还没保存的值。
     """
+    from xsgent.config import resolve_provider_proxy
+
+    if proxy is None:
+        resolved_proxy, trust_env = resolve_provider_proxy(settings, provider)
+    else:
+        resolved_proxy, trust_env = (proxy or None), True
+
     if provider.id == DEFAULT_PROVIDER_ID and provider.api in _OPENAI_KINDS:
-        return await fetch_models(settings, base_url=provider.base_url, proxy=proxy)
+        try:
+            key = provider_api_key(provider)
+        except ConfigError as exc:
+            raise ModelListError(str(exc)) from exc
+        return await fetch_models(
+            settings,
+            base_url=provider.base_url,
+            proxy=resolved_proxy or "",
+            trust_env=trust_env,
+            api_key=key,
+        )
     from xsgent import protocols
 
     try:
@@ -530,7 +564,8 @@ async def fetch_provider_models(
         api=provider.api,
         base_url=provider.base_url,
         api_key=key,
-        proxy=settings.proxy if proxy is None else (proxy or None),
+        proxy=resolved_proxy,
+        trust_env=trust_env,
         timeout=_TIMEOUT_SECONDS,
         max_retries=0,
     )
