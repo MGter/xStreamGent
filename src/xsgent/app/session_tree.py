@@ -115,6 +115,8 @@ class SessionTree:
                 status=_text(raw.get("status")),
                 summary=f"本轮收到 {self._returned} 份回传，仍有 {len(self._pending)} 项未回传",
             )
+        elif kind == "user/choice":
+            self._choice(raw)
         elif kind == "worktree/applied":
             wt = _text(raw.get("worktree_id"))
             if wt and raw.get("ok") is True and raw.get("check_only") is False:
@@ -179,6 +181,39 @@ class SessionTree:
                     status=_text(raw.get("status")) or _END[kind],
                     summary=_text(raw.get("error") or raw.get("reason") or raw.get("summary")),
                 )
+
+    def _choice(self, raw: dict[str, Any]) -> None:
+        direction = _text(raw.get("direction")) or "custom"
+        label = _text(raw.get("direction_label")) or direction
+        outcome = _text(raw.get("outcome")) or "picked"
+        selected_text = _text(raw.get("selected_text"))
+        raw_options = raw.get("options")
+        options = [
+            {
+                "text": _text(opt.get("text")),
+                "direction": _text(opt.get("direction")) or "execute",
+                "label": _text(opt.get("label")) or _text(opt.get("direction")) or "落地",
+            }
+            for opt in (raw_options if isinstance(raw_options, list) else [])
+            if isinstance(opt, dict) and _text(opt.get("text"))
+        ]
+        sel_idx = raw.get("selected_index")
+        latency_ms = _number(raw.get("latency_ms"))
+        self._add(
+            "choice",
+            "trunk",
+            f"决策记录 · {label}",
+            direction=direction,
+            directionLabel=label,
+            outcome=outcome,
+            source=_text(raw.get("source")) or "suggest",
+            selectedText=selected_text,
+            options=options,
+            latencyMs=latency_ms,
+            summary=selected_text,
+        )
+        if self._events:
+            self._events[-1]["selectedIndex"] = sel_idx if isinstance(sel_idx, int) else -1
 
     def _update_start(self, branch: str, **fields: Any) -> None:
         # 已返回的快照可能还在 Web 线程编码，更新时替换整行。

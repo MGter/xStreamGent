@@ -168,6 +168,8 @@ class View:
     unread: bool = False
     asked: bool = False
     suggestions: list[str] = field(default_factory=list)
+    suggestion_items: list[dict[str, Any]] = field(default_factory=list)
+    suggestions_shown_at: float | None = None
     suggest_task: asyncio.Task[None] | None = None
     subagents: list[dict[str, Any]] = field(default_factory=list)
     session_tree: SessionTree = field(default_factory=SessionTree)

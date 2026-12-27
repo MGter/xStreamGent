@@ -1,4 +1,4 @@
-"""下一问建议：每次回答结束后再问一次模型，猜用户接下来可能想问的几个问题（默认 3 个）。"""
+"""下一问建议：每次回答结束后再问一次模型，给出多视角、互不重复的下一步方向。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,13 @@ import re
 import time
 from typing import TYPE_CHECKING
 
+from xsgent.agent.choices import (
+    DIRECTION_ORDER,
+    DIRECTIONS,
+    SuggestionItem,
+    direction_label,
+    normalize_direction,
+)
 from xsgent.agent.session import Session, is_checkpoint_message
 from xsgent.config import DEFAULT_SUGGEST_COUNT, SUGGEST_COUNT_MAX
 from xsgent.llm import LLM, TextDelta, TurnComplete
@@ -23,19 +30,29 @@ _SOURCE_MESSAGES = 6  # 最多取最近几条用户/助手消息
 
 def _system_prompt(count: int) -> str:
     noun = "message" if count == 1 else "messages"
+    perspectives = ", ".join(
+        f"[{key}] ({DIRECTIONS[key].prompt_hint})" for key in DIRECTION_ORDER[: max(1, count)]
+    )
     return (
         "You predict what the user of a command-line coding agent is most likely to ask next. "
         f"Given the latest exchange, propose exactly {count} short, concrete follow-up {noun} "
         "written from the user's point of view, as the user would type them. "
-        "Make them diverse (e.g. go deeper, verify, fix, extend, move on) and directly actionable. "
+        "Each option MUST represent a genuinely different direction—"
+        "never rephrase or repeat the same idea. "
+        f"Use distinct perspective tags from: {perspectives}. "
         "Use the same language as the user's messages. "
-        "Return one suggestion per line, no numbering, no bullets, no quotes, no extra text."
+        "Return one suggestion per line in the format `[tag] suggestion text`, "
+        "with no numbering, no bullets, no quotes, and no extra text."
     )
 
 
 SUGGEST_SYSTEM_PROMPT = _system_prompt(DEFAULT_SUGGEST_COUNT)
 
 _BULLET = re.compile(r"^\s*(?:[-*•·]|\d+[.)、:：]|[(（]\d+[)）])\s*")
+_TAG_PREFIX = re.compile(
+    r"^\s*(?:\[\s*([A-Za-z\u4e00-\u9fff]+)\s*\]|【\s*([A-Za-z\u4e00-\u9fff]+)\s*】"
+    r"|([A-Za-z\u4e00-\u9fff]+)\s*[:：])\s*(.+)$"
+)
 
 
 def _message_text(message: ChatCompletionMessageParam) -> str:
@@ -70,29 +87,67 @@ def _excerpt(session: Session) -> str:
     return "\n\n".join(reversed(picked))
 
 
-def parse_suggestions(raw: str, limit: int = MAX_SUGGESTIONS) -> list[str]:
-    """把模型输出拆成建议列表：去编号/引号、去重，最多 limit 条。"""
+def parse_structured_suggestions(
+    raw: str, limit: int = MAX_SUGGESTIONS
+) -> list[SuggestionItem]:
+    """把模型输出拆成带正交视角标签的建议列表：去编号/引号、去重，确保视角互不重复。"""
     limit = max(1, min(limit, MAX_SUGGESTIONS))
-    result: list[str] = []
+    result: list[SuggestionItem] = []
+    seen_texts: set[str] = set()
+    used_directions: set[str] = set()
+
     for line in raw.splitlines():
-        text = _BULLET.sub("", line).strip()
-        text = text.strip("\"'`“”‘’*_ ").strip()
+        cleaned = _BULLET.sub("", line).strip()
+        if not cleaned or cleaned.endswith((":", "：")):
+            continue
+        parsed_dir: str | None = None
+        match = _TAG_PREFIX.match(cleaned)
+        if match:
+            raw_tag = match.group(1) or match.group(2) or match.group(3)
+            candidate_dir = normalize_direction(raw_tag, default="")
+            if candidate_dir in DIRECTION_ORDER:
+                parsed_dir = candidate_dir
+                cleaned = match.group(4).strip()
+
+        text = cleaned.strip("\"'`“”‘’*_ ").strip()
         if not text or text.endswith((":", "：")):
             continue
         text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
         if len(text) > MAX_SUGGESTION_CHARS:
             text = text[: MAX_SUGGESTION_CHARS - 1].rstrip() + "…"
-        if text not in result:
-            result.append(text)
+        if text in seen_texts:
+            continue
+
+        if parsed_dir and parsed_dir not in used_directions:
+            direction = parsed_dir
+        else:
+            direction = next(
+                (d for d in DIRECTION_ORDER if d not in used_directions),
+                DIRECTION_ORDER[len(result) % len(DIRECTION_ORDER)],
+            )
+        seen_texts.add(text)
+        used_directions.add(direction)
+        result.append(
+            SuggestionItem(
+                text=text,
+                direction=direction,
+                label=direction_label(direction),
+            )
+        )
         if len(result) >= limit:
             break
     return result
 
 
-async def generate_suggestions(
+def parse_suggestions(raw: str, limit: int = MAX_SUGGESTIONS) -> list[str]:
+    """把模型输出拆成纯文本建议列表：去编号/视角标签/引号、去重，最多 limit 条。"""
+    return [item.text for item in parse_structured_suggestions(raw, limit)]
+
+
+async def generate_structured_suggestions(
     llm: LLM, session: Session, count: int = DEFAULT_SUGGEST_COUNT
-) -> list[str]:
-    """请求模型给出下一问建议；任何失败都返回空列表（不影响正常对话）。"""
+) -> list[SuggestionItem]:
+    """请求模型给出带正交视角标签的下一问建议；任何失败都返回空列表（不影响正常对话）。"""
     excerpt = _excerpt(session)
     if not excerpt:
         return []
@@ -154,11 +209,21 @@ async def generate_suggestions(
         session.record_usage(
             usage, model=model, purpose="suggest"
         )  # 建议调用也是真实模型调用，计入会话累计用量
-    return parse_suggestions(final_content if final_content else "".join(deltas), limit)
+    return parse_structured_suggestions(
+        final_content if final_content else "".join(deltas), limit
+    )
 
 
-async def suggest_followups(settings: Settings, session: Session) -> list[str]:
-    """用辅助模型（或会话当前生效的模型）生成下一问建议（TUI/Web 回合结束后调用；测试可替换）。"""
+async def generate_suggestions(
+    llm: LLM, session: Session, count: int = DEFAULT_SUGGEST_COUNT
+) -> list[str]:
+    """请求模型给出纯文本下一问建议（兼容既有调用方）。"""
+    items = await generate_structured_suggestions(llm, session, count)
+    return [item.text for item in items]
+
+
+async def suggest_followup_items(settings: Settings, session: Session) -> list[SuggestionItem]:
+    """用辅助模型（或会话当前生效的模型）生成带视角标签的下一问建议。"""
     from xsgent.config import resolve_aux_model
 
     fallback = session.model or settings.model
@@ -172,6 +237,14 @@ async def suggest_followups(settings: Settings, session: Session) -> list[str]:
     aux_settings = settings.model_copy(update=updates) if updates else settings
     llm = LLM(aux_settings)
     try:
-        return await generate_suggestions(llm, session, settings.suggest_count)
+        return await generate_structured_suggestions(llm, session, settings.suggest_count)
     finally:
         await llm.aclose()
+
+
+async def suggest_followups(settings: Settings, session: Session) -> list[str]:
+    """用辅助模型（或会话当前生效的模型）生成下一问建议（TUI/Web 回合结束后调用；测试可替换）。"""
+    items = await suggest_followup_items(settings, session)
+    return [item.text for item in items]
+
+_DEFAULT_SUGGEST_FOLLOWUPS = suggest_followups

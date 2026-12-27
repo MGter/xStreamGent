@@ -23,6 +23,12 @@ from xsgent import model_catalog, persona
 from xsgent.agent import suggest
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest
 from xsgent.agent.ask import AskRequest, AskResponse
+from xsgent.agent.choices import (
+    DIRECTION_ORDER,
+    DIRECTIONS,
+    direction_label,
+    record_user_choice,
+)
 from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
 from xsgent.agent.recovery import recover_interrupted_session
@@ -909,6 +915,7 @@ class Hub:
             "queuePaused": view.queue_paused,
             "staged": [item.payload() for item in view.staged],
             "suggestions": view.suggestions,
+            "suggestionItems": view.suggestion_items,
             "suggesting": view.suggest_task is not None,
             "suggest": {
                 "enabled": self._suggest_enabled(view),
@@ -1295,6 +1302,7 @@ class Hub:
         view.asked = bool(att_tuple) or not text.startswith("/")
         view.active_inbox_item = inbox_item_id
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
+        self._record_suggestion_choice(view, text)
         self._cancel_suggestions(view)
         view.task = self._spawn(
             self._run_input(
@@ -1414,14 +1422,72 @@ class Hub:
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
         self._changed(view)
 
+    def _record_suggestion_choice(self, view: View, text: str) -> None:
+        clean = text.strip()
+        if not clean or clean.startswith("/") or not view.suggestion_items:
+            return
+        options = list(view.suggestion_items)
+        selected_index: int | None = None
+        direction = "custom"
+        outcome = "custom"
+        for idx, opt in enumerate(options):
+            if str(opt.get("text") or "").strip() == clean:
+                selected_index = idx
+                direction = str(opt.get("direction") or "execute")
+                outcome = "picked"
+                break
+        latency_ms: int | None = None
+        if view.suggestions_shown_at is not None:
+            latency_ms = max(0, round((time.monotonic() - view.suggestions_shown_at) * 1000))
+        record = record_user_choice(
+            view.session,
+            source="suggest",
+            options=options,
+            selected_text=clean,
+            selected_index=selected_index,
+            direction=direction,
+            outcome=outcome,
+            latency_ms=latency_ms,
+        )
+        spec = DIRECTIONS.get(str(record.get("direction") or "custom")) or DIRECTIONS["custom"]
+        self._publish(
+            view,
+            {
+                "type": "choice_recorded",
+                "choice": {
+                    "agentName": view.session.agent_name or self.settings.agent_name or "xsgent",
+                    "direction": spec.key,
+                    "label": spec.label,
+                    "tagline": spec.tagline,
+                    "outcome": outcome,
+                    "selectedText": clean,
+                },
+            },
+        )
+
     async def _suggest(self, view: View) -> None:
-        items: list[str] = []
+        structured: list[dict[str, Any]] = []
         try:
-            items = await suggest.suggest_followups(self.settings, view.session)
+            if suggest.suggest_followups is not suggest._DEFAULT_SUGGEST_FOLLOWUPS:
+                raw_items = await suggest.suggest_followups(self.settings, view.session)
+                structured = [
+                    {
+                        "text": str(item),
+                        "direction": DIRECTION_ORDER[idx % len(DIRECTION_ORDER)],
+                        "label": direction_label(DIRECTION_ORDER[idx % len(DIRECTION_ORDER)]),
+                    }
+                    for idx, item in enumerate(raw_items)
+                    if str(item).strip()
+                ]
+            else:
+                items = await suggest.suggest_followup_items(self.settings, view.session)
+                structured = [item.to_dict() for item in items]
         except Exception:  # 建议只是锦上添花
             _log.exception("生成下一问建议失败 session=%s", view.session.id)
         view.suggest_task = None
-        view.suggestions = items
+        view.suggestion_items = structured
+        view.suggestions = [str(item["text"]) for item in structured]
+        view.suggestions_shown_at = time.monotonic() if structured else None
         view.synced_size = view.file_size()
         self._publish(view, {"type": "meta", "meta": self._meta(view)})
 
@@ -1431,6 +1497,8 @@ class Hub:
             view.suggest_task.cancel()
             view.suggest_task = None
         view.suggestions = []
+        view.suggestion_items = []
+        view.suggestions_shown_at = None
 
     def _take_interjections(self, view: View) -> list[str]:
         items = list(view.interjections)

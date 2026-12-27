@@ -131,6 +131,11 @@ function graph({ nodes, edges, width }, options) {
     } else if (event.kind === "signal") {
       root.append(svg("path", { class: "signal",
         d: `M${cx} ${cy-5} L${cx+5} ${cy+4} L${cx-5} ${cy+4} Z` }));
+    } else if (event.kind === "choice") {
+      root.append(
+        svg("circle", { class: "choice hollow", cx, cy, r: 7 }),
+        svg("rect", { class: "choice", x: cx-3.2, y: cy-3.2, width: 6.4, height: 6.4, transform: `rotate(45 ${cx} ${cy})` })
+      );
     } else if (event.kind === "apply") {
       root.append(svg("rect", { class: "apply", x: cx-3.5, y: cy-3.5, width: 7, height: 7 }));
     } else if (type === "decision" || type === "worktree") {
@@ -155,6 +160,13 @@ function caption({ event: e, run }) {
   if (starts.has(e.kind)) parts.push(contexts[e.context], workspace(run.info));
   if (e.kind === "signal" && e.sources?.length) parts.push(`来自 ${e.sources.join("、")}`);
   if (e.kind === "end" && !run?.join) parts.push("回传未记录");
+  if (e.kind === "choice") {
+    const count = e.options?.length || 0;
+    if (e.outcome === "custom") parts.push("自定义输入");
+    else if (count) parts.push(`${count} 选 1`);
+    if (e.latencyMs > 0) parts.push(`${(e.latencyMs / 1000).toFixed(1)}s`);
+    parts.push("点击查看选项");
+  }
   if (e.kind === "answer") parts.push(e.summary);
   if (e.kind === "join") parts.push(e.method);
   const status = statuses[e.status] || e.status;
@@ -207,8 +219,28 @@ function detail(view, node) {
       h("div", {}, statuses[run.end?.status] || run.end?.status || ""));
     if (run.end?.attempts) card.append(h("small", {}, `${run.end.durationMs ?? 0} ms · 尝试 ${run.end.attempts} 次`));
   }
-  const summary = e.summary || (e.kind === "decision" && run.end?.summary);
-  if (summary) card.append(h("div", {}, summary));
+  if (e.kind === "choice" && Array.isArray(e.options) && e.options.length) {
+    const list = h("div.st-choice-list");
+    if (e.outcome === "custom" && e.selectedText) {
+      list.append(
+        h("div.st-choice-opt.picked", {},
+          h("span", {}, h("strong", {}, "自定义："), e.selectedText),
+          h("span.st-choice-tag", {}, "已选"))
+      );
+    }
+    e.options.forEach((opt, idx) => {
+      const picked = idx === e.selectedIndex;
+      list.append(
+        h("div.st-choice-opt" + (picked ? ".picked" : ""), {},
+          h("span", {}, h("strong", {}, `${opt.label || opt.direction || "方向"}：`), opt.text),
+          h("span.st-choice-tag", {}, picked ? "已选" : "未选"))
+      );
+    });
+    card.append(list);
+  } else {
+    const summary = e.summary || (e.kind === "decision" && run.end?.summary);
+    if (summary) card.append(h("div", {}, summary));
+  }
   if (e.kind === "decision" && e.sources?.length) card.append(h("div", {}, `来源 · ${e.sources.join("、")}`));
   const groups = new Set();
   for (const source of sources) {
@@ -246,7 +278,8 @@ function legendEl(view, layout) {
     key("▲", "signal", "信号/指令", "其他分支或主代理注入的消息，不是子代理"),
     key("▪", "apply", "代码应用", "工作树改动应用到主线"),
     key("○", "end", "执行结束", "空心点：本轮结束或驻留，不代表结果已回传"),
-    key("◎", "join", "回传/汇合", "有接收证据时才画回线，未收到不补画")),
+    key("◎", "join", "回传/汇合", "有接收证据时才画回线，未收到不补画"),
+    key("◈", "choice", "决策记录", "记录你在选项分岔处的最终选择与未选方向")),
   h("small.st-legend-note", {},
     "「已完成·驻留」= 本轮已完成，保留上下文待复用，当前不在运行；"
     + "「结束未记录」= 日志缺少结束事件，不代表仍在运行。"

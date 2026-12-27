@@ -78,6 +78,11 @@ export async function fetchMultiAuditData(since = "14d", archetype = "", { refre
   return _dedupJsonFetch(`/api/audit/multi?${q.toString()}`, "读取跨会话统计失败");
 }
 
+export async function fetchChoicesAuditData(since = "30d") {
+  const q = new URLSearchParams({ since });
+  return _dedupJsonFetch(`/api/audit/choices?${q.toString()}`, "读取用户偏好审计失败");
+}
+
 export async function fetchAuditCompare(params = {}) {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -2368,6 +2373,182 @@ function renderMulti(multi, state) {
 }
 
 /** 创建可挂载进 Layout 的「审计」侧边面板。 */
+function renderChoiceRadarSvg(directions) {
+  const isP5 = document.documentElement.dataset.skin === "p5r";
+  const keys = ["execute", "deepen", "verify", "pivot", "expand"];
+  const byKey = new Map((directions || []).map((d) => [d.key, d]));
+  const counts = keys.map((k) => Number(byKey.get(k)?.count || 0));
+  const maxVal = Math.max(1, ...counts);
+  const size = 236;
+  const cx = size / 2;
+  const cy = size / 2;
+  const maxR = 76;
+  const pt = (i, r) => {
+    const angle = -Math.PI / 2 + (i * 2 * Math.PI) / keys.length;
+    return [cx + Math.cos(angle) * r, cy + Math.sin(angle) * r];
+  };
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${size} ${size}`,
+    width: String(size),
+    height: String(size),
+    class: "audit-choice-radar",
+    role: "img",
+    "aria-label": isP5 ? "五维决策星盘" : "五视角分布雷达图",
+  });
+  for (const [idx, lv] of [0.33, 0.66, 1].entries()) {
+    const pts = keys.map((_, i) => pt(i, maxR * lv).map((v) => v.toFixed(1)).join(",")).join(" ");
+    svg.append(svgEl("polygon", {
+      points: pts,
+      fill: isP5 && idx === 2 ? "rgba(230,0,18,0.12)" : "none",
+      stroke: isP5 ? (idx === 2 ? "#ffffff" : "rgba(230,0,18,0.55)") : "var(--line)",
+      "stroke-width": isP5 && idx === 2 ? "2" : "1",
+    }));
+  }
+  keys.forEach((k, i) => {
+    const [x2, y2] = pt(i, maxR);
+    const [lx, ly] = pt(i, maxR + 22);
+    svg.append(svgEl("line", {
+      x1: String(cx),
+      y1: String(cy),
+      x2: x2.toFixed(1),
+      y2: y2.toFixed(1),
+      stroke: isP5 ? "rgba(255,255,255,0.28)" : "var(--line-soft)",
+      "stroke-width": "1",
+    }));
+    const lbl = svgEl("text", {
+      x: lx.toFixed(1),
+      y: (ly + 4).toFixed(1),
+      "text-anchor": "middle",
+      fill: isP5 ? "#ffd60a" : "var(--fg)",
+      "font-size": "11.5",
+      "font-weight": isP5 ? "800" : "600",
+    });
+    lbl.textContent = byKey.get(k)?.label || k;
+    svg.append(lbl);
+  });
+  const dataPts = counts.map((cnt, i) => pt(i, maxR * (cnt > 0 ? Math.max(0.2, cnt / maxVal) : 0.1)));
+  svg.append(svgEl("polygon", {
+    points: dataPts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "),
+    fill: isP5 ? "rgba(255,214,10,0.28)" : "color-mix(in srgb, var(--primary) 22%, transparent)",
+    stroke: isP5 ? "#ffd60a" : "var(--primary)",
+    "stroke-width": "2.2",
+  }));
+  dataPts.forEach((p) => {
+    svg.append(svgEl("circle", {
+      cx: p[0].toFixed(1),
+      cy: p[1].toFixed(1),
+      r: "4",
+      fill: isP5 ? "#e60012" : "var(--primary)",
+      stroke: isP5 ? "#ffffff" : "var(--surface)",
+      "stroke-width": "1.5",
+    }));
+  });
+  return svg;
+}
+
+function renderChoices(data, st) {
+  const isP5 = document.documentElement.dataset.skin === "p5r";
+  const root = h("div.audit-choices-root");
+  const total = Number(data?.total || 0);
+  const dirs = Array.isArray(data?.directions) ? data.directions : [];
+  const top = data?.top_direction || null;
+  const avgLat = data?.avg_latency_ms != null ? `${(data.avg_latency_ms / 1000).toFixed(1)}s` : "—";
+  const customRate = `${Number(data?.custom_rate || 0).toFixed(0)}%`;
+
+  const kpi = (label, value, sub) =>
+    h("div.audit-choice-kpi", {},
+      h("div.audit-choice-kpi-label", {}, label),
+      h("div.audit-choice-kpi-val", {}, value),
+      h("div.audit-choice-kpi-sub", {}, sub));
+
+  root.append(
+    h("div.audit-choice-kpis", {},
+      kpi("累计决策记录", String(total), `偏好画像：${data?.persona || "待观察"}`),
+      kpi("主导视角", top ? (isP5 ? `${top.icon} ${top.label}` : top.label) : "待采样", top ? `占比 ${top.share}%` : "选择一次建议即可生成"),
+      kpi("平均决策耗时", avgLat, "从选项出现到提交"),
+      kpi("自定义输入率", customRate, `跳出建议自行输入 ${data?.custom_count || 0} 次`))
+  );
+
+  const radarCard = h("div.audit-card.audit-choice-card", {},
+    h("div.audit-card-head", {},
+      h("strong", {}, isP5 ? "五维决策星盘" : "五视角分布雷达图"),
+      h("span.dim", {}, data?.persona || "待观察")),
+    h("div.audit-choice-radar-wrap", {}, renderChoiceRadarSvg(dirs)));
+
+  const sortedDirs = [...dirs].sort((a, b) => (b.count || 0) - (a.count || 0));
+  const tableRows = sortedDirs.map((d) => {
+    const pct = Math.max(0, Math.min(100, Number(d.share || 0)));
+    const lat = d.avg_latency_ms != null ? `${(d.avg_latency_ms / 1000).toFixed(1)}s` : "—";
+    const nameText = isP5 ? `${d.icon || ""} ${d.label}` : d.label;
+    return h("tr", {},
+      h("td", {}, h("span.audit-choice-dir", {}, nameText.trim())),
+      h("td", {}, `${d.count || 0} 次`),
+      h("td", {},
+        h("div.audit-choice-bar", {},
+          h("div.audit-choice-track", {}, h("div.audit-choice-fill", { style: `width:${pct}%` })),
+          h("span", {}, `${pct}%`))),
+      h("td.dim", {}, lat),
+      h("td.dim", {}, d.tag || "未触发"));
+  });
+
+  const tableCard = h("div.audit-card.audit-choice-card", {},
+    h("div.audit-card-head", {},
+      h("strong", {}, "五视角统计表"),
+      h("span.dim", {}, "按命中次数排序")),
+    h("div.audit-table-wrap", {},
+      h("table.audit-table", {},
+        h("thead", {}, h("tr", {},
+          h("th", {}, "视角"),
+          h("th", {}, "命中"),
+          h("th", {}, "占比"),
+          h("th", {}, "平均耗时"),
+          h("th", {}, "标签"))),
+        h("tbody", {}, ...tableRows))));
+
+  root.append(h("div.audit-choice-grid", {}, radarCard, tableCard));
+
+  const recent = Array.isArray(data?.recent) ? data.recent : [];
+  const activeFilter = st.choiceFilter || "all";
+  const filterBtns = [
+    { key: "all", label: `全部 (${total})` },
+    ...dirs.map((d) => ({ key: d.key, label: `${d.label} (${d.count || 0})` })),
+  ].map((f) =>
+    h("button.audit-choice-filter" + (activeFilter === f.key ? ".active" : ""), {
+      type: "button",
+      onclick: () => { st.choiceFilter = f.key; st.rerender(); },
+    }, f.label)
+  );
+
+  const filtered = activeFilter === "all"
+    ? recent
+    : recent.filter((r) => r.direction === activeFilter);
+
+  const logItems = filtered.length
+    ? filtered.map((rec) => {
+        const skipped = Array.isArray(rec.skipped_labels) && rec.skipped_labels.length
+          ? `未选：${rec.skipped_labels.join(" / ")}`
+          : "";
+        const lat = rec.latency_ms != null ? `${(rec.latency_ms / 1000).toFixed(1)}s` : "";
+        return h("div.audit-choice-log-row", {},
+          h("div.audit-choice-log-top", {},
+            h("span.audit-choice-dir", {}, rec.direction_label || rec.direction || "自主"),
+            h("span.dim", {}, [rec.session_title || rec.session_id || "会话", lat].filter(Boolean).join(" · "))),
+          h("div.audit-choice-log-text", {}, rec.selected_text || "—"),
+          skipped ? h("div.dim.audit-choice-log-skip", {}, skipped) : null);
+      })
+    : [h("div.dim.audit-empty", {}, "暂无选择记录——在对话中选择下一步建议后会自动出现在这里。")];
+
+  root.append(
+    h("div.audit-card.audit-choice-card", {},
+      h("div.audit-card-head", {},
+        h("strong", {}, "选择记录明细"),
+        h("div.audit-choice-filters", {}, ...filterBtns)),
+      h("div.audit-choice-logs", {}, ...logItems))
+  );
+
+  return root;
+}
+
 export function createAuditPanel(getSessionId) {
   const el = h("section.panel.audit-panel", { tabIndex: -1 });
   const content = h("div.audit-scroll");
@@ -2391,6 +2572,8 @@ export function createAuditPanel(getSessionId) {
     compareError: "",
     singleData: null,
     multiData: null,
+    choicesData: null,
+    choiceFilter: "all",
     rerender: draw,
     drilldownSession: (sid) => {
       if (!sid) return;
@@ -2468,7 +2651,8 @@ export function createAuditPanel(getSessionId) {
         "div.segments",
         {},
         h("button" + (st.mode === "single" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "single"; refresh(); } }, "本会话"),
-        h("button" + (st.mode === "multi" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "multi"; refresh(); } }, "跨会话 RSI")
+        h("button" + (st.mode === "multi" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "multi"; refresh(); } }, "跨会话 RSI"),
+        h("button" + (st.mode === "choices" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "choices"; refresh(); } }, "用户偏好")
       ),
       h("span.spacer"),
       ...(archSelect ? [archSelect] : []),
@@ -2482,6 +2666,9 @@ export function createAuditPanel(getSessionId) {
     if (st.mode === "single") {
       if (!st.singleData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无可展示的会话审计数据。"));
       else content.replaceChildren(renderSingle(st.singleData, st));
+    } else if (st.mode === "choices") {
+      if (!st.choicesData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无用户偏好审计数据。"));
+      else content.replaceChildren(renderChoices(st.choicesData, st));
     } else {
       if (!st.multiData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无跨会话数据。"));
       else content.replaceChildren(renderMulti(st.multiData, st));
@@ -2498,6 +2685,8 @@ export function createAuditPanel(getSessionId) {
           return draw();
         }
         st.singleData = await fetchAuditData(sid, st.redact);
+      } else if (st.mode === "choices") {
+        st.choicesData = await fetchChoicesAuditData(st.since);
       } else {
         st.multiData = await fetchMultiAuditData(st.since, st.archetype);
         for (const a of Object.keys(st.multiData?.by_archetype || {})) {

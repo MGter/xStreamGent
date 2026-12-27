@@ -947,6 +947,8 @@ export class ChatPane {
       }
     });
     this.suggestions = h("div.suggestions", { hidden: true });
+    this._onSkinChange = () => this.drawSuggestions();
+    window.addEventListener("xsgent:skin-change", this._onSkinChange);
     this.processQuickBtn = h("button.icon-button.quick-toggle", {
       type: "button",
       onclick: () => this.setProcessHidden(!this.hideProcess),
@@ -1341,7 +1343,8 @@ export class ChatPane {
 
   drawSuggestions() {
     if (!this.suggestions || !this.meta) return;
-    const { suggesting, suggestions: items = [] } = this.meta;
+    const { suggesting, suggestions: rawItems = [], suggestionItems = [] } = this.meta;
+    const items = rawItems;
     if (this.meta.running) {
       this.dismissedSuggestions = null;
       this.suggestions.hidden = true;
@@ -1358,6 +1361,13 @@ export class ChatPane {
       this.suggestions.replaceChildren();
       return;
     }
+    const isP5 = document.documentElement.dataset.skin === "p5r";
+    const dirIcons = { execute: "⚡", deepen: "🧭", verify: "🛡", pivot: "🌀", expand: "✨" };
+    const normalized = suggestionItems.length
+      ? suggestionItems
+      : items.map((text) => ({ text, direction: "", label: "" }));
+    const plainTexts = normalized.map((entry) => entry.text);
+
     const closeBtn = h("button.icon-button.suggestions-close", {
       type: "button",
       title: "关闭下一问建议（仅一次 / 本会话 / 永久）",
@@ -1367,10 +1377,37 @@ export class ChatPane {
         this.openSuggestDismissMenu(event.currentTarget);
       },
     }, icon("close"));
-    const body = suggesting
-      ? [h("span.dim.suggestions-status", {}, "✦ 正在生成下一问建议…")]
-      : items.map((text) => h("button.suggestion-chip", { type: "button", onclick: () => this.suggest(text, items) }, text));
-    this.suggestions.replaceChildren(...body, closeBtn);
+
+    if (suggesting) {
+      this.suggestions.classList.remove("is-structured");
+      this.suggestions.replaceChildren(
+        h("div.suggestions-head", {},
+          h("span.dim.suggestions-status", {}, isP5 ? "★ 正在构思剧情分岔…" : "正在生成下一步建议…"),
+          closeBtn)
+      );
+      return;
+    }
+
+    this.suggestions.classList.add("is-structured");
+    const head = h("div.suggestions-head", {},
+      h("span.suggestions-title", {}, isP5 ? "★ TAKE YOUR PICK · 剧情分岔" : "下一步建议"),
+      closeBtn);
+    const list = h("div.suggestions-list", {},
+      ...normalized.map((entry) => {
+        const dir = entry.direction || "";
+        const label = entry.label || "";
+        const badgeText = isP5 && dir && dirIcons[dir] ? `${dirIcons[dir]} ${label}` : label;
+        const children = [];
+        if (badgeText) children.push(h("span.suggestion-dir", {}, badgeText));
+        children.push(h("span.suggestion-text", {}, entry.text));
+        return h("button.suggestion-chip", {
+          type: "button",
+          ...(dir ? { "data-dir": dir } : {}),
+          onclick: () => this.suggest(entry.text, plainTexts),
+        }, ...children);
+      })
+    );
+    this.suggestions.replaceChildren(head, list);
   }
 
   title() {
@@ -1391,6 +1428,7 @@ export class ChatPane {
   }
 
   destroy() {
+    if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
     clearInterval(this.timer);
     clearTimeout(this.flushTimer);
     clearTimeout(this.draftTimer);

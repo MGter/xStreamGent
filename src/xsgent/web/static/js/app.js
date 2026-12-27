@@ -445,6 +445,7 @@ const SKINS = [
   { id: "forest", name: "深夜松林", mode: "dark", desc: "冷杉墨绿底 · 鼠尾草翡翠", swatches: ["#0d1412", "#16211d", "#62c598", "#d9b066"] },
   { id: "charcoal", name: "暖炭赤陶", mode: "dark", desc: "暖炭咖啡底 · 赤陶暖橘", swatches: ["#151210", "#221d19", "#e29058", "#e5b869"] },
   { id: "twilight", name: "暮岚靛青", mode: "dark", desc: "午夜靛底 · 冰湖青与暮岚", swatches: ["#111420", "#1c2135", "#58c7d8", "#a796f8"] },
+  { id: "p5r", name: "P5R 怪盗团", mode: "dark", desc: "红黑白斜切漫画 · 浮动思绪云与星盘审计", swatches: ["#08080a", "#111114", "#e60012", "#ffd60a"] },
   { id: "oat", name: "燕麦纸感", mode: "light", desc: "燕麦米白纸 · 深海靛蓝", swatches: ["#f6f2ea", "#fcfaf5", "#2a5c8a", "#a1661d"] },
   { id: "celadon", name: "青瓷雾岚", mode: "light", desc: "极淡青瓷底 · 松石青", swatches: ["#edf3f1", "#f7fbf9", "#166d60", "#916419"] },
 ];
@@ -465,7 +466,9 @@ function setSkin(id, { redraw = true } = {}) {
   store("theme", skin.mode);
   store(skin.mode === "dark" ? "skin-dark" : "skin-light", skin.id);
   inspector?.setTerminalTheme();
+  window.dispatchEvent(new CustomEvent("xsgent:skin-change", { detail: { skin: skin.id } }));
   if (redraw && state.hello) drawTopbar();
+  if (auditView?.el?.isConnected) auditView.refresh();
   return skin;
 }
 
@@ -875,6 +878,22 @@ const global = {
     sessionsTimer = setTimeout(refreshSessions, 250);
   },
   toast: ({ text, level }) => toast(text, level),
+  choice_recorded: ({ choice }) => {
+    if (!choice) return;
+    const isP5 = document.documentElement.dataset.skin === "p5r";
+    const name = choice.agentName || "xsgent";
+    const label = choice.label || "";
+    const tagline = choice.tagline || "";
+    if (isP5) {
+      const detail = choice.outcome === "custom"
+        ? "你走出了预设之外的新路线"
+        : `偏向「${label}${tagline ? ` · ${tagline}` : ""}」`;
+      toast(`★ ${name} 记住了你的选择…… ${detail}`);
+    } else {
+      toast(`${name} 记住了你的选择${label ? `（${label}）` : ""}`);
+    }
+    if (auditView?.el?.isConnected) auditView.refresh();
+  },
   progress: ({ text }) => showProgress(text),
   keys: ({ keys }) => { state.keys = keys; syncNewSessionKeyHint(); drawTopbar(); },
   approval: ({ session, approval }) => addApproval(session, approval),

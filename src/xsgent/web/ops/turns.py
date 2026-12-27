@@ -8,6 +8,7 @@ from typing import Any
 
 from xsgent.agent.approval import ApprovalOutcome
 from xsgent.agent.ask import AskOutcome, AskResponse, normalize_response
+from xsgent.agent.choices import DIRECTION_ORDER, direction_label, record_user_choice
 from xsgent.app.commands import CompletionContext
 from xsgent.app.view.branch_names import branch_names
 from xsgent.app.view.display import (
@@ -99,6 +100,47 @@ async def handle_ask_respond(hub: Any, client: Client, req: AskRespondRequest) -
     normalized = normalize_response(pending.request, response)
     if normalized is None:
         raise HubError("回答内容不符合这道题的要求")
+    ask_options = [
+        {
+            "text": opt.label,
+            "direction": DIRECTION_ORDER[idx % len(DIRECTION_ORDER)],
+            "label": direction_label(DIRECTION_ORDER[idx % len(DIRECTION_ORDER)]),
+            "recommended": bool(getattr(opt, "recommended", False)),
+        }
+        for idx, opt in enumerate(getattr(pending.request, "options", ()) or ())
+    ]
+    sel_idx: int | None = None
+    sel_text = ""
+    followed_rec: bool | None = None
+    direction = "custom"
+    outcome = "custom"
+    if normalized.outcome == AskOutcome.ANSWERED and normalized.option_id:
+        outcome = "picked"
+        for idx, opt in enumerate(getattr(pending.request, "options", ()) or ()):
+            if opt.id == normalized.option_id:
+                sel_idx = idx
+                sel_text = opt.label
+                direction = DIRECTION_ORDER[idx % len(DIRECTION_ORDER)]
+                if any(bool(getattr(o, "recommended", False)) for o in pending.request.options):
+                    followed_rec = bool(getattr(opt, "recommended", False))
+                break
+    elif normalized.outcome == AskOutcome.CUSTOM:
+        outcome = "custom"
+        sel_text = normalized.text or ""
+    elif normalized.outcome == AskOutcome.SKIPPED:
+        outcome = "skipped"
+        sel_text = "跳过"
+    if ask_options or sel_text:
+        record_user_choice(
+            view.session,
+            source="ask_user",
+            options=ask_options,
+            selected_text=sel_text,
+            selected_index=sel_idx,
+            direction=direction,
+            outcome=outcome,
+            followed_recommended=followed_rec,
+        )
     pending.future.set_result(normalized)
 
 

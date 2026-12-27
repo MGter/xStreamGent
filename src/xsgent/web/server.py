@@ -663,6 +663,21 @@ def create_app(
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def audit_choices_data(request: Request) -> Response:
+        """返回跨会话用户决策偏好审计（KPI、五视角评分、偏好画像与明细）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            from xsgent.agent.choices import build_user_choice_audit
+            from xsgent.app.audit import parse_since_days
+
+            since = request.query_params.get("since", "30d")
+            days = None if since == "all" else parse_since_days(since)
+            data = await asyncio.to_thread(build_user_choice_audit, days=days)
+            return JSONResponse(data)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def audit_review_route(request: Request) -> Response:
         """记录人工审计结论（独立写入 audit-review.json）。"""
         if not auth.allowed(request) or not _same_origin(request):
@@ -1001,6 +1016,7 @@ def create_app(
             Route("/api/upload", upload, methods=["POST"]),
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),
+            Route("/api/audit/choices", audit_choices_data),
             Route("/api/audit/compare", audit_compare_data),
             Route("/api/audit/review", audit_review_route, methods=["POST"]),
             Route("/api/audit/to-eval", audit_to_eval_route, methods=["POST"]),

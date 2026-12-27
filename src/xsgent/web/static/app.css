@@ -2966,8 +2966,66 @@ summary { cursor: pointer; }
 }
 .composer-quick-tools .quick-toggle.is-off { opacity: .48; }
 .composer-quick-tools .quick-toggle.is-off:hover { opacity: 1; }
-.suggestions .suggestion-chip { white-space: normal; text-align: left; border-radius: 999px; background: var(--surface); border-color: var(--line-soft); padding: 4px 13px; }
-.suggestions .suggestion-chip:hover { background: var(--card-inner); border-color: color-mix(in srgb, var(--primary) 38%, var(--line)); }
+.suggestions.is-structured {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+.suggestions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+.suggestions-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dim);
+}
+.suggestions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+/* Default skin: clean borderless horizontal strips (no boxes, no float, no extra colors) */
+.suggestions .suggestion-chip {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  white-space: normal;
+  text-align: left;
+  border-radius: 8px;
+  border: 0;
+  background: var(--boost);
+  color: var(--fg);
+  padding: 6px 10px;
+  transition: background 140ms ease;
+}
+.suggestions .suggestion-chip:hover,
+.suggestions .suggestion-chip:focus-visible {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+}
+.suggestions .suggestion-dir {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dim);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  padding: 1px 7px;
+  line-height: 1.4;
+}
+.suggestions .suggestion-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
 .suggestions .suggestions-status { margin-right: 4px; }
 .suggestions .suggestions-close { width: 24px; min-height: 24px; margin-left: auto; border-radius: 999px; color: var(--dim); opacity: .7; flex: none; }
 .suggestions .suggestions-close:hover, .suggestions .suggestions-close:focus-visible { opacity: 1; color: var(--fg); background: var(--boost); }
@@ -4519,3 +4577,252 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .net-chip-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .net-chip-row button.mini { min-height: 22px; padding: 0 8px; font-size: 11.5px; border-radius: 999px; }
 .settings-section-title { margin-top: 8px; font-size: 12.5px; font-weight: 600; color: var(--fg); }
+
+/* ==================== Persona 5 Royal (P5R 怪盗团) 皮肤 ==================== */
+:root[data-skin="p5r"] {
+  --bg: #08080a;
+  --surface: #111114;
+  --surface-2: #19191e;
+  --card-inner: #0c0c0f;
+  --fg: #fafafa;
+  --dim: #a1a1aa;
+  --line: rgba(255, 255, 255, 0.18);
+  --line-soft: rgba(255, 255, 255, 0.1);
+  --boost: rgba(230, 0, 18, 0.16);
+  --primary: #e60012;
+  --accent: #ffd60a;
+  --blue: #fafafa;
+  --yellow: #ffd60a;
+}
+
+:root[data-skin="p5r"] body {
+  background:
+    repeating-linear-gradient(
+      -24deg,
+      rgba(230, 0, 18, 0.09) 0px,
+      rgba(230, 0, 18, 0.09) 24px,
+      transparent 24px,
+      transparent 56px
+    ),
+    #08080a;
+}
+
+:root[data-skin="p5r"] .suggestions-title {
+  display: inline-block;
+  background: #e60012;
+  color: #ffffff;
+  padding: 2px 9px;
+  font-weight: 800;
+  transform: skewX(-10deg);
+  box-shadow: 2px 2px 0 #ffffff;
+}
+
+:root[data-skin="p5r"] .suggestions-list {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px 10px;
+  padding: 4px 0 6px;
+}
+
+:root[data-skin="p5r"] .suggestions-list:has(.suggestion-chip:hover) .suggestion-chip:not(:hover) {
+  opacity: 0.54;
+}
+
+:root[data-skin="p5r"] .suggestions .suggestion-chip {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  width: calc(33.33% - 8px);
+  min-width: 180px;
+  max-width: 260px;
+  padding: 11px 14px;
+  border-radius: 3px;
+  border: 2px solid #ffffff;
+  background: #09090b;
+  color: #ffffff;
+  box-shadow: 5px 5px 0 #e60012;
+  clip-path: polygon(1% 4%, 99% 0%, 97% 95%, 0% 100%);
+  will-change: transform, opacity;
+  animation: p5-cloud-float var(--p5-dur, 5s) ease-in-out var(--p5-delay, 0s) infinite;
+  transition: opacity 180ms ease, background 180ms ease, box-shadow 180ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-skin="p5r"] .suggestions .suggestion-chip[data-dir="execute"] { --p5-tilt: -1.4deg; --p5-dur: 5.0s; --p5-delay: 0s; }
+:root[data-skin="p5r"] .suggestions .suggestion-chip[data-dir="deepen"]  { --p5-tilt: 1.1deg;  --p5-dur: 5.6s; --p5-delay: -1.2s; }
+:root[data-skin="p5r"] .suggestions .suggestion-chip[data-dir="verify"]  { --p5-tilt: -1.0deg; --p5-dur: 5.3s; --p5-delay: -2.4s; }
+:root[data-skin="p5r"] .suggestions .suggestion-chip[data-dir="pivot"]   { --p5-tilt: 1.5deg;  --p5-dur: 5.8s; --p5-delay: -0.8s; }
+:root[data-skin="p5r"] .suggestions .suggestion-chip[data-dir="expand"]  { --p5-tilt: -1.2deg; --p5-dur: 5.1s; --p5-delay: -3.1s; }
+
+@keyframes p5-cloud-float {
+  0%, 100% { transform: translate3d(0, 0px, 0) rotate(var(--p5-tilt, -1deg)); }
+  50% { transform: translate3d(0, -5px, 0) rotate(var(--p5-tilt, -1deg)); }
+}
+
+:root[data-skin="p5r"] .suggestions .suggestion-chip:hover,
+:root[data-skin="p5r"] .suggestions .suggestion-chip:focus-visible {
+  animation-play-state: paused;
+  background: #e60012;
+  border-color: #ffffff;
+  transform: translate3d(-2px, -6px, 0) rotate(0deg) scale(1.03);
+  box-shadow: 7px 7px 0 #ffffff;
+}
+
+:root[data-skin="p5r"] .suggestions .suggestion-dir {
+  border-radius: 2px;
+  border: 0;
+  background: #ffffff;
+  color: #09090b;
+  font-weight: 800;
+  transform: skewX(-10deg);
+  box-shadow: 2px 2px 0 #e60012;
+}
+
+:root[data-skin="p5r"] .suggestions .suggestion-chip:hover .suggestion-dir {
+  background: #ffd60a;
+  color: #09090b;
+  box-shadow: 2px 2px 0 #09090b;
+}
+
+:root[data-skin="p5r"] .toast {
+  border-radius: 2px;
+  border: 2px solid #ffffff;
+  background: #09090b;
+  color: #ffd60a;
+  font-weight: 700;
+  box-shadow: 5px 5px 0 #e60012;
+}
+
+@media (max-width: 720px) {
+  :root[data-skin="p5r"] .suggestions .suggestion-chip {
+    width: 100%;
+    max-width: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-skin="p5r"] .suggestions .suggestion-chip {
+    animation: none !important;
+  }
+}
+
+/* ==================== 用户偏好审计（Audit Choices Tab） ==================== */
+.audit-choices-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+}
+.audit-choice-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.audit-choice-kpi {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card-inner);
+}
+.audit-choice-kpi-label { font-size: 11px; color: var(--dim); }
+.audit-choice-kpi-val { margin-top: 4px; font-size: 18px; font-weight: 700; color: var(--fg); }
+.audit-choice-kpi-sub { margin-top: 2px; font-size: 11px; color: var(--dim); }
+.audit-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+.audit-choice-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--card-inner);
+}
+.audit-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.audit-choice-radar-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 0;
+}
+.audit-choice-dir {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--fg);
+}
+.audit-choice-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.audit-choice-track {
+  flex: 1;
+  min-width: 56px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--boost);
+  overflow: hidden;
+}
+.audit-choice-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+.audit-choice-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.audit-choice-filter {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+  font-size: 11px;
+  cursor: pointer;
+}
+.audit-choice-filter.active {
+  background: var(--boost);
+  border-color: var(--primary);
+  color: var(--fg);
+}
+.audit-choice-logs {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.audit-choice-log-row {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.audit-choice-log-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+.audit-choice-log-text { font-size: 12.5px; color: var(--fg); }
+.audit-choice-log-skip { font-size: 11px; }
