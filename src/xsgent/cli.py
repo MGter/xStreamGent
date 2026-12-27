@@ -458,6 +458,7 @@ def _make_slash_completer(
     readline_module: Any,
     settings: Settings | None = None,
     extensions: ExtensionRuntime | None = None,
+    context_provider: Callable[[], commands.CompletionContext] | None = None,
 ) -> Any:
     """创建 readline 补全器：state==0 时按整行重算候选，后续 state 依次返回。"""
     matches: list[str] = []
@@ -465,10 +466,15 @@ def _make_slash_completer(
     def complete(text: str, state: int) -> str | None:
         nonlocal matches
         if state == 0:
+            line = readline_module.get_line_buffer()
+            suffix = " " if " " not in line else ""
             matches = [
-                candidate
+                candidate + suffix
                 for candidate in _slash_candidates(
-                    readline_module.get_line_buffer(), settings, extensions=extensions
+                    line,
+                    settings,
+                    context_provider() if context_provider else None,
+                    extensions=extensions,
                 )
                 if candidate.startswith(text)
             ]
@@ -481,12 +487,15 @@ def _enable_slash_completion(
     readline_module: Any,
     settings: Settings | None = None,
     extensions: ExtensionRuntime | None = None,
+    context_provider: Callable[[], commands.CompletionContext] | None = None,
 ) -> None:
     """在交互输入里启用斜杠命令补全；失败只影响体验，不影响聊天。"""
     try:
         # 只按空白切词，否则默认分隔符会把 / 和 - 当成词边界
         readline_module.set_completer_delims(" \t\n")
-        readline_module.set_completer(_make_slash_completer(readline_module, settings, extensions))
+        readline_module.set_completer(
+            _make_slash_completer(readline_module, settings, extensions, context_provider)
+        )
         readline_module.parse_and_bind("tab: complete")
     except (AttributeError, ValueError):
         pass
@@ -498,7 +507,9 @@ def _input_history_path() -> Path:
 
 
 def _load_input_history(
-    settings: Settings | None = None, extensions: ExtensionRuntime | None = None
+    settings: Settings | None = None,
+    extensions: ExtensionRuntime | None = None,
+    context_provider: Callable[[], commands.CompletionContext] | None = None,
 ) -> Any | None:
     """在真正的终端里启用 readline 输入历史和斜杠命令补全；否则返回 None。"""
     if not sys.stdin.isatty():
@@ -515,7 +526,7 @@ def _load_input_history(
         pass  # 第一次运行还没有历史文件，忽略即可
     # Windows 没有内置 readline，运行时不会走到这里；类型存根只声明 POSIX 属性
     readline.set_history_length(1000)  # pyright: ignore[reportAttributeAccessIssue]
-    _enable_slash_completion(readline, settings, extensions)
+    _enable_slash_completion(readline, settings, extensions, context_provider)
     return readline
 
 
@@ -624,7 +635,13 @@ def _chat_loop(
     """交互模式：反复读取用户输入，每行一轮对话；斜杠命令在本地处理。"""
     # 启动时就是 --remote 的话，断开后回到启动命令所在的目录
     local_root = root if workspace_for(root) is None else Path.cwd()
-    readline_module = _load_input_history(settings, extensions)
+
+    def completion_context() -> commands.CompletionContext:
+        return commands.CompletionContext(
+            root=root, session=session, store=store, settings=settings, extensions=extensions
+        )
+
+    readline_module = _load_input_history(context_provider=completion_context)
     try:
         while True:
             renderer.idle_status(_idle_hint_text(settings, session))

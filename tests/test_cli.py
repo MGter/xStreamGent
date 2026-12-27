@@ -854,6 +854,19 @@ def test_completion_lists_session_ids(tmp_path: Path) -> None:
         assert values == {second.id}
 
 
+def test_readline_tracks_workspace_skills(tmp_path: Path) -> None:
+    root = tmp_path
+    skill = root / ".xsgent/skills/grill-me/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: grill-me\n---\n正文", encoding="utf-8")
+    complete = cli._make_slash_completer(
+        _FakeReadline("/gr"), context_provider=lambda: cli.commands.CompletionContext(root=root)
+    )
+    assert complete("/gr", 0) == "/grill-me "
+    root = tmp_path / "other"
+    assert complete("/gr", 0) is None
+
+
 def test_slash_candidates() -> None:
     """斜杠命令补全只给出当前词位置上的候选。"""
     assert cli._slash_candidates("/perm") == ["/permission"]

@@ -1693,9 +1693,19 @@ class PromptInput(TextArea):
 
     def update_suggestion(self) -> None:
         """光标在末尾时给出斜杠命令的幽灵提示（按 → 接受）。"""
-        command = slash_suggestion(self.text)
-        at_end = self.cursor_location == self.document.end
-        self.suggestion = command[len(self.text) :] if command and at_end else ""
+        if not self.text.startswith("/") or self.cursor_location != self.document.end:
+            self.suggestion = ""
+            return
+        command = slash_suggestion(self.text, self._current_completion_context())
+        self.suggestion = command[len(self.text) :] if command else ""
+
+    def action_cursor_right(self, select: bool = False) -> None:
+        if not select and self.selection.is_empty and self.cursor_location == self.document.end:
+            self.update_suggestion()
+            if self.suggestion and not self.read_only and not self.disabled:
+                self.insert(self.suggestion + " ")
+                return
+        super().action_cursor_right(select)
 
     async def _on_key(self, event: events.Key) -> None:
         if event.key in ("shift+\r", "alt+\r", "shift+\n"):  # xterm modifyOtherKeys 的写法
@@ -1801,7 +1811,8 @@ class PromptInput(TextArea):
                 self._reset_completion()
                 return
             self._completion_prefix = prefix
-            self._completion_candidates = candidates
+            # 只在选定命令首词时插入分隔符，循环状态保留实际填入的文本。
+            self._completion_candidates = candidates if prefix else [c + " " for c in candidates]
             self._completion_index = 0
         value = self._completion_prefix + self._completion_candidates[self._completion_index]
         self.value = value

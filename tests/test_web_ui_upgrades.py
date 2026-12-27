@@ -1027,6 +1027,22 @@ const subagents = await import(pathToFileURL(path.join(jsDir, "subagents.js")).h
 const panels = await import(pathToFileURL(path.join(jsDir, "panels.js")).href);
 const avatars = await import(pathToFileURL(path.join(jsDir, "avatars.js")).href);
 
+// 选中命令后可直接输入，连续切换保留一个分隔符，参数候选原样填入。
+const slashPane = Object.assign(Object.create(chat.ChatPane.prototype), {
+  prompt: { setSelectionRange(start, end) {
+    assert.equal(start, this.value.length);
+    assert.equal(end, start);
+  } },
+  menu: ["/grill-me", "/grilling", "/model default"].map(value => ({ value })),
+  drawSend() {}, resize() {}, drawMenu() {},
+});
+slashPane.accept(0);
+assert.equal(slashPane.prompt.value, "/grill-me ");
+slashPane.accept(1);
+assert.equal(slashPane.cycled, "/grilling ");
+slashPane.accept(2);
+assert.equal(slashPane.prompt.value, "/model default");
+
 // 0. 平台路径辅助：Windows 反斜杠与 POSIX 斜杠都按所在平台处理
 assert.equal(util.pathSeparatorOf("E:\\project\\xStreamGent"), "\\");
 assert.equal(util.pathSeparatorOf("\\\\server\\share\\proj"), "\\");

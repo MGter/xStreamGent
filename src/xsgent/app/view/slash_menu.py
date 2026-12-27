@@ -90,18 +90,12 @@ def build_slash_menu_items(
     elif context.session is None and session is not None:
         context = replace(context, session=session)
 
-    extra_commands = context.extensions.commands if context.extensions is not None else None
-    slash_commands = commands.names(extra_commands)
-    described = commands.describe(extra_commands)
     if " " not in line:
         items: list[tuple[str, str, str]] = []
-        for cmd in slash_commands:
-            if cmd.startswith(line):
-                usage, desc = SLASH_COMMAND_DESCRIPTIONS.get(
-                    cmd, (described.get(cmd, ("", ""))[1], described.get(cmd, ("", ""))[0])
-                )
-                display = f"{cmd} {usage}".strip() if not line[1:] else cmd
-                items.append((cmd, display, desc))
+        for cmd, (desc, usage) in commands.command_matches(line, context).items():
+            usage, desc = SLASH_COMMAND_DESCRIPTIONS.get(cmd, (usage, desc))
+            display = f"{cmd} {usage}".strip() if line == "/" else cmd
+            items.append((cmd, display, desc))
         return items
 
     command, _, rest = line.partition(" ")
@@ -185,11 +179,8 @@ def build_slash_menu_items(
     return result
 
 
-def slash_suggestion(value: str) -> str | None:
+def slash_suggestion(value: str, context: CompletionContext | None = None) -> str | None:
     """输入以 / 开头的命令词时，给出第一个匹配的斜杠命令（完整命令名）。"""
     if not value.startswith("/") or " " in value or "\n" in value:
         return None
-    for command in commands.names():
-        if command.startswith(value) and command != value:
-            return command
-    return None
+    return next((cmd for cmd in commands.candidates(value, context) if cmd != value), None)

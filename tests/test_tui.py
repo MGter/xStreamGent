@@ -1766,7 +1766,7 @@ async def test_tui_tab_completes_command_and_enter_runs_it(
 
         await pilot.press("tab")
         await pilot.pause()
-        assert prompt.value == "/help"
+        assert prompt.value == "/help "
         assert app.focused is prompt
 
         await pilot.press("enter")
@@ -1797,7 +1797,7 @@ async def test_tui_tab_cycles_commands_then_space_completes_arguments(
         for expected in SLASH_COMMANDS[:3]:
             await pilot.press("tab")
             await pilot.pause()
-            assert prompt.value == expected
+            assert prompt.value == expected + " "
 
         prompt.value = "/permission"
         prompt.cursor_position = len(prompt.value)

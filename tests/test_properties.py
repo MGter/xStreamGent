@@ -267,7 +267,7 @@ async def test_bug_035e345_tab_cycles_exactly_through_candidates() -> None:
                 prompt.action_complete()
                 seen.append(prompt.value)
             candidates = (
-                [c for c in cli.SLASH_COMMANDS if c.startswith(line)]
+                [c + " " for c in cli._slash_candidates(line)]
                 if line.startswith("/") and " " not in line
                 else [
                     line[: len(line) - len(tok)] + c

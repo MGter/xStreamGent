@@ -1160,15 +1160,9 @@ def skill_command(
     prompt = commands.prompt_for(name, argument, root, extra)
     if prompt is not None:
         return prompt
-    from xsgent.extensions.features import discover_skills
-
-    available = [s for s in discover_skills(root) if s.enabled]
-    if extensions is not None:
-        seen = {skill.name for skill in available}
-        available.extend(
-            skill for skill in extensions.skills if skill.enabled and skill.name not in seen
-        )
-    skill = next((s for s in available if f"/{s.name}" == name), None)
+    if commands.resolve(name, extra) in commands.names(extra):
+        return None
+    skill = commands.slash_skills(root, extensions).get(name)
     if skill is None:
         return None
     body = skill.body()

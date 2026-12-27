@@ -300,8 +300,8 @@ def names() -> tuple[str, ...]; def describe() -> dict[str, tuple[str, str]]
 def candidates(line, ctx: CompletionContext | None) -> list[str]
 ```
 
-接线：`cli._handle_slash_command` 开头先 `resolve` 再 `dispatch`；`SLASH_COMMANDS`、TUI 与 Web 的
-斜杠菜单、`/help` 都并入 `names()` / `describe()`；提示词命令走现有的 skill 通道（`cli.skill_command`
+接线：`cli._handle_slash_command` 开头先 `resolve` 再 `dispatch`；`SLASH_COMMANDS` 保留正式命令名。TUI 与 Web 的
+斜杠菜单通过 `command_matches()` 合并正式命令与动态 skill，`/help` 使用 `names()` / `describe()`；提示词命令走现有的 skill 通道（`cli.skill_command`
 先问 `prompt_for`）。要界面配合的 `/config`、`/theme`、`/copy` 由 TUI 与 Web 在提交输入时先拦下
 （与 `/ssh`、`/download` 同一位置），表里的 handler 是行模式的做法。
 
@@ -314,10 +314,14 @@ def candidates(line, ctx: CompletionContext | None) -> list[str]
 2. 拿不到会话与工作区：`/rewind` 的检查点序号、`/jobs` 的任务号、`/download` 的文件都补不了。
 3. 候选不全：`/session` 少 `archive`，`/permission` 少 `forget`，`/swarm` 少 `board` 与 `-n`，
    `/jobs` 少 `kill`。
-4. skill 的 `/<名字>` 在行模式里补不出来（TUI 菜单里有）。
+4. `/<名字>` 可以执行，但行模式补全与 TUI、Web 菜单未完整列出 skill。
 5. 新命令与别名都没有候选。
 
-设计：`candidates(line, ctx)` 统一负责；`CompletionContext(settings, session, store, root,
+首词由 `command_matches()` 提供有序候选和说明，`candidates()` 提取名称供 readline、Tab 与幽灵提示使用，TUI 与 Web 菜单直接展示同一批条目。正式命令和别名保留其名称，只有无正式命令匹配时才展示别名。`slash_skills()` 为补全和执行选择同一份定义，项目优先于用户、内置和插件。文件式 skill 停用后，同名插件不得接管。`/skills` 可查看停用状态。
+
+候选值保留原始命令名。输入框选中命令首词时追加一个半角空格，光标停在空格后，连续切换不累积空格。参数候选与普通建议原样填入。
+
+参数补全由 `candidates(line, ctx)` 统一负责；`CompletionContext(settings, session, store, root,
 extensions)` 各字段可缺，缺什么就少补什么。每个命令一个 `complete(ctx, 已输入的参数, 当前词前缀)`。
 
 | 命令 | 候选 |

@@ -2485,7 +2485,11 @@ export class ChatPane {
   /** 填入一个候选；保留菜单，继续按 Tab 切到下一个。 */
   accept(index) {
     this.picked = index;
-    this.prompt.value = this.cycled = this.menu[index].value;
+    const value = this.menu[index].value;
+    clearTimeout(this.draftTimer);
+    this.draftTimer = 0;
+    this.prompt.value = this.cycled = /^\/\S+$/.test(value) ? value + " " : value;
+    this.prompt.setSelectionRange(this.cycled.length, this.cycled.length);
     this.drawSend();
     this.resize();
     store("draft:" + this.session, this.prompt.value);

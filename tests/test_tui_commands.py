@@ -72,6 +72,75 @@ def _lines(app: XsgentApp) -> list[str]:
     return [cast(Any, widget)._message for widget in app.query(SystemLine)]
 
 
+def test_slash_menu_lists_skill_candidates(tmp_path: Path, monkeypatch: Any) -> None:
+    """斜杠菜单与 `/<skill 名>` 分发同源：列出当前工作区已启用的 skill 与说明。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "xsgent-home"))
+    for name, desc in (("grill-me", "追问打磨计划"), ("grilling", "逐轮追问")):
+        skill_dir = tmp_path / ".xsgent" / "skills" / name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {desc}\n---\nbody\n", encoding="utf-8"
+        )
+    session = Session(id="s1", created_at="2026-01-01T00:00:00+08:00", cwd=str(tmp_path))
+    ctx = CompletionContext(root=tmp_path)
+
+    items = build_slash_menu_items("/gr", _settings(), session, context=ctx)
+    assert [(value, desc) for value, _, desc in items] == [
+        ("/grill-me", "追问打磨计划"),
+        ("/grilling", "逐轮追问"),
+    ]
+    assert commands.candidates("/gr", ctx) == ["/grill-me", "/grilling"]
+    all_values = {
+        value for value, _, _ in build_slash_menu_items("/", _settings(), session, context=ctx)
+    }
+    assert {"/grill-me", "/grilling"} <= all_values
+
+    # 与命令表同名时命令优先，不出现重名 skill 条目
+    clash = tmp_path / ".xsgent" / "skills" / "plan"
+    clash.mkdir(parents=True)
+    (clash / "SKILL.md").write_text(
+        "---\nname: plan\ndescription: 冲突\n---\nbody\n", encoding="utf-8"
+    )
+    plan_items = build_slash_menu_items("/plan", _settings(), session, context=ctx)
+    assert [value for value, _, _ in plan_items] == ["/plan"]
+
+
+async def test_skill_completion_and_execution_share_priority(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from xsgent.app.turns import skill_command
+    from xsgent.extensions.features import Skill, save_disabled_skills
+    from xsgent.extensions.loader import LoadedExtensions
+    from xsgent.extensions.runtime import ExtensionRuntime
+
+    app, _ = _make_app(monkeypatch, tmp_path)
+    path = tmp_path / ".xsgent/skills/grill-me/SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nname: grill-me\ndescription: 项目\n---\n项目正文", encoding="utf-8")
+    plugin = Skill("grill-me", "插件", tmp_path / "unused.md", "plugin")
+    runtime = ExtensionRuntime(LoadedExtensions(skills=[plugin]), None)
+    ctx = CompletionContext(root=tmp_path, extensions=runtime, skills=("quit",))
+    assert commands.command_matches("/gr", ctx) == {"/grill-me": ("项目", "")}
+    assert "项目正文" in (skill_command("/grill-me", "", tmp_path, extensions=runtime) or "")
+    assert commands.command_matches("/q", ctx) == {"/quit": commands.describe()["/exit"]}
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", PromptInput)
+        await pilot.press("/", "g", "r")
+        await pilot.pause()
+        assert prompt.suggestion == "ill-me"
+        await pilot.press("tab")
+        assert prompt.value == "/grill-me "
+        await pilot.press("a")
+        assert prompt.value == "/grill-me a"
+        prompt.value = "/gr"
+        prompt.cursor_position = 3
+        await pilot.press("right")
+        assert prompt.value == "/grill-me "
+    save_disabled_skills({"grill-me"})
+    assert commands.candidates("/gr", ctx) == []
+    assert skill_command("/grill-me", "", tmp_path, extensions=runtime) is None
+
+
 def test_slash_menu_items_cover_command_catalog(tmp_path: Path) -> None:
     """斜杠菜单合并命令表：新命令都有说明与用法，参数补全用上下文。"""
     session = Session(id="s1", created_at="2026-01-01T00:00:00+08:00", cwd=str(tmp_path))

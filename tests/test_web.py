@@ -520,6 +520,22 @@ async def test_staged_messages_and_direct_inject(
         assert not view.staged and seen[-1] == "中断保留"
 
 
+async def test_new_session_skill_completion(
+    site: Site, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "skill-home"
+    monkeypatch.setenv("XSGENT_HOME", str(home))
+    for name in ("grill-me", "grilling"):
+        path = home / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"---\nname: {name}\ndescription: 追问\n---\n正文", encoding="utf-8")
+    async with site.browser() as browser:
+        session = (await browser.call("session.open", session=""))["meta"]["id"]
+        items = await browser.call("complete", session=session, line="/gr")
+        assert [item["value"] for item in items] == ["/grill-me", "/grilling"]
+        assert all(item["text"] == "追问" for item in items)
+
+
 async def test_slash_commands_in_browser(site: Site) -> None:
     """命令输出进对话；/clear 切到新会话；/ssh 交给界面；/exit 不会停掉服务。"""
     async with site.browser() as browser:

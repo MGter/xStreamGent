@@ -2159,18 +2159,39 @@ def describe(extra_commands: ExtraCommands | None = None) -> dict[str, tuple[str
     return described
 
 
-def _skill_names(ctx: CompletionContext) -> list[str]:
-    """补全用 skill 名：features 发现的已启用 skill、插件 skill 与调用方显式传入的。"""
-    names = list(ctx.skills)
-    if ctx.extensions is not None:
-        names.extend(skill.name for skill in ctx.extensions.skills if skill.enabled)
-    if ctx.root is not None:
-        try:
-            discovered = features.discover_skills(ctx.root)
-        except OSError:
-            discovered = []
-        names.extend(skill.name for skill in discovered if skill.enabled)
-    return _dedup(names)
+def slash_skills(
+    root: Path | None, extensions: ExtensionRuntime | None
+) -> dict[str, features.Skill]:
+    """补全和执行共用的 skill。文件式定义即使停用也保留名称，防止插件接管。"""
+    local = features.discover_skills(root) if root is not None else []
+    found = {skill.name: skill for skill in local}
+    if extensions is not None:
+        for skill in extensions.skills:
+            if skill.enabled:
+                found.setdefault(skill.name, skill)
+    return {f"/{name}": skill for name, skill in found.items() if skill.enabled}
+
+
+def command_matches(
+    prefix: str, ctx: CompletionContext, extra_commands: ExtraCommands | None = None
+) -> dict[str, tuple[str, str]]:
+    """首词候选按显示顺序映射到 (说明, 用法)，正式命令优先，别名按需显示。"""
+    plugins, plugin_aliases = _extra_maps(
+        extra_commands, context_extra=ctx.extra_commands, extensions=ctx.extensions
+    )
+    formal = describe(plugins)
+    aliases = {**_ALIASES, **plugin_aliases}
+    matches = {name: info for name, info in formal.items() if name.startswith(prefix)}
+    show_aliases = not matches
+    skills = slash_skills(ctx.root, ctx.extensions)
+    for name in [*(f"/{item}" for item in ctx.skills), *skills]:
+        if name.startswith(prefix) and name not in aliases and name not in matches:
+            matches[name] = (skills[name].description if name in skills else "", "")
+    if show_aliases:
+        for alias, target in aliases.items():
+            if alias.startswith(prefix):
+                matches[alias] = formal[target]
+    return matches
 
 
 def candidates(
@@ -2182,25 +2203,11 @@ def candidates(
     if not line.startswith("/"):
         return []
     context = ctx if ctx is not None else CompletionContext()
-    by_name, extra_aliases = _extra_maps(
-        extra_commands,
-        context_extra=context.extra_commands,
-        extensions=context.extensions,
-    )
     if " " not in line:
-        prefix = line
-        extra_formal = [name for name in by_name if name.startswith(prefix)]
-        formal = _dedup([name for name in COMMANDS if name.startswith(prefix)] + extra_formal)
-        skill_items = [
-            f"/{name}" for name in _skill_names(context) if f"/{name}".startswith(prefix)
-        ]
-        if formal:
-            return _dedup([*formal, *skill_items])
-        aliases = _dedup(
-            [alias for alias in _ALIASES if alias.startswith(prefix)]
-            + [alias for alias in extra_aliases if alias.startswith(prefix)]
-        )
-        return _dedup([*skill_items, *aliases])
+        return list(command_matches(line, context, extra_commands))
+    by_name, extra_aliases = _extra_maps(
+        extra_commands, context_extra=context.extra_commands, extensions=context.extensions
+    )
 
     command, _, rest = line.partition(" ")
     arguments = rest.split()
