@@ -116,6 +116,7 @@ from xsgent.web.hub_types import (
 )
 from xsgent.web.hub_types import infer_subagent_phase_kind as _infer_subagent_phase_kind
 from xsgent.web.hub_types import subagent_parent_and_depth as _subagent_parent_and_depth
+from xsgent.web.network import WebNetworkPolicy
 from xsgent.web.ops import build_router
 from xsgent.web.protocol import (
     dump_response,
@@ -166,6 +167,10 @@ def _extension_root_key(root: Any) -> Path | None:
 
 class Hub:
     """所有浏览器共享的状态；方法都在同一个事件循环里调用。"""
+
+    runtime_bind_hosts: tuple[str, ...] = ()
+    runtime_port: int = 0
+    network_policy: WebNetworkPolicy | None = None
 
     def __init__(
         self,
