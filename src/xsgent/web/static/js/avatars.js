@@ -8,16 +8,9 @@ let avatarVersion = 0;
 const MAX_AVATAR_BYTES = 15 * 1024 * 1024;
 const AVATAR_SIZE = 256;
 
-const defaults = { user: "/static/cat.png", agent: "/static/avatars/buddies/robot.png" };
-const professions = [
-  ["dev", "程序员"], ["artist", "画师"], ["pilot", "飞行员"],
-  ["medic", "医生"], ["detective", "侦探"], ["mage", "法师"],
-];
-const people = (gender) => professions.map(([job, label]) => ({
-  label, src: `/static/avatars/people/${gender}-${job}.png`,
-}));
+const defaults = { user: "/static/avatars/github/cyan.svg", agent: "/static/icon.svg" };
 const presetGroups = [
-  { name: "怪盗团 P5R", items: [
+  { name: "P5R系列", items: [
     { label: "红白面具", src: "/static/avatars/p5r/joker-mask.png" },
     { label: "黑猫面具", src: "/static/avatars/p5r/mona-cat.png" },
     { label: "闪电骷髅", src: "/static/avatars/p5r/skull-bolt.png" },
@@ -25,16 +18,40 @@ const presetGroups = [
     { label: "黑客护目镜", src: "/static/avatars/p5r/oracle-goggles.png" },
     { label: "银翼铁面", src: "/static/avatars/p5r/queen-iron.png" },
   ] },
-  { name: "中性与伙伴", items: [
-    { label: "狸花猫", src: defaults.user },
-    { label: "机器人", src: defaults.agent },
-    { label: "石板蓝", src: "/static/user-slate.png" },
-    { label: "狐狸", src: "/static/avatars/buddies/fox.png" },
-    { label: "熊猫", src: "/static/avatars/buddies/panda.png" },
-    { label: "猫头鹰", src: "/static/avatars/buddies/owl.png" },
+  { name: "AI娘系列", items: [
+    { label: "DeepSeek", src: "/static/avatars/ai-girls/deepseek.png" },
+    { label: "Claude", src: "/static/avatars/ai-girls/claude.png" },
+    { label: "Gemini", src: "/static/avatars/ai-girls/gemini.png" },
+    { label: "GLM", src: "/static/avatars/ai-girls/glm.png" },
+    { label: "GPT", src: "/static/avatars/ai-girls/gpt.png" },
+    { label: "Grok", src: "/static/avatars/ai-girls/grok.png" },
+    { label: "Kimi", src: "/static/avatars/ai-girls/kimi.png" },
+    { label: "Qwen", src: "/static/avatars/ai-girls/qwen.png" },
+    { label: "Seed", src: "/static/avatars/ai-girls/seed.png" },
   ] },
-  { name: "男性", items: people("male") },
-  { name: "女性", items: people("female") },
+  { name: "AI娘Q版系列", items: [
+    { label: "DeepSeek Q版", src: "/static/avatars/ai-girls-q/deepseek.png" },
+    { label: "Claude Q版", src: "/static/avatars/ai-girls-q/claude.png" },
+    { label: "Gemini Q版", src: "/static/avatars/ai-girls-q/gemini.png" },
+    { label: "GLM Q版", src: "/static/avatars/ai-girls-q/glm.png" },
+    { label: "GPT Q版", src: "/static/avatars/ai-girls-q/gpt.png" },
+    { label: "Grok Q版", src: "/static/avatars/ai-girls-q/grok.png" },
+    { label: "Kimi Q版", src: "/static/avatars/ai-girls-q/kimi.png" },
+    { label: "Qwen Q版", src: "/static/avatars/ai-girls-q/qwen.png" },
+    { label: "豆龙", src: "/static/avatars/ai-girls-q/doulong.png" },
+  ] },
+  { name: "毛绒玩偶", items: [
+    { label: "糯糯", src: "/static/avatars/plush/nuonuo.png" },
+    { label: "菲比啾比", src: "/static/avatars/plush/phoebe.png" },
+  ] },
+  { name: "GITHUB系列", items: [
+    { label: "极光青", src: "/static/avatars/github/cyan.svg" },
+    { label: "星云靛", src: "/static/avatars/github/indigo.svg" },
+    { label: "翡翠绿", src: "/static/avatars/github/emerald.svg" },
+    { label: "琥珀橘", src: "/static/avatars/github/amber.svg" },
+    { label: "暮色玫", src: "/static/avatars/github/rose.svg" },
+    { label: "紫晶兰", src: "/static/avatars/github/violet.svg" },
+  ] },
 ];
 
 // 角色设定通用示例段落：点击插入正文（保留已有内容），示例值可按需改成自己的信息。
