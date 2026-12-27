@@ -56,12 +56,63 @@ _FORM_KEYS = {
 }
 
 
+PROVIDER_PRESETS: tuple[dict[str, str], ...] = (
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "api": "openai-chat",
+        "baseUrl": "https://api.deepseek.com",
+        "proxyMode": "inherit",
+    },
+    {
+        "id": "kimi",
+        "label": "Kimi (Moonshot)",
+        "api": "openai-chat",
+        "baseUrl": "https://api.moonshot.cn/v1",
+        "proxyMode": "inherit",
+    },
+    {
+        "id": "glm",
+        "label": "GLM (智谱)",
+        "api": "openai-chat",
+        "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
+        "proxyMode": "inherit",
+    },
+    {
+        "id": "opencode-go",
+        "label": "OpenCode Go",
+        "api": "openai-chat",
+        "baseUrl": "https://opencode.ai/inference/go/openai/v1",
+        "proxyMode": "inherit",
+    },
+    {
+        "id": "command-code",
+        "label": "Command Code",
+        "api": "openai-chat",
+        "baseUrl": "https://api.commandcode.ai/provider/v1",
+        "proxyMode": "inherit",
+    },
+    {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "api": "openai-chat",
+        "baseUrl": "https://openrouter.ai/api/v1",
+        "proxyMode": "inherit",
+    },
+)
+
+
 def api_kinds() -> list[dict[str, str]]:
     """界面下拉框里的接口形式：id、显示名与默认地址。"""
     return [
         {"id": kind, "label": API_LABELS[kind], "baseUrl": API_DEFAULT_BASE_URLS[kind]}
         for kind in API_KINDS
     ]
+
+
+def provider_presets() -> list[dict[str, str]]:
+    """常用平台快捷预设：点一下即可填入官方 Base URL、接口形式与建议代理模式。"""
+    return [dict(item) for item in PROVIDER_PRESETS]
 
 
 def key_preview(provider: ProviderConfig) -> str:

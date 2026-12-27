@@ -1547,8 +1547,19 @@ export async function settingsDialog(options = null) {
 }
 
 /** 模型来源编辑器：默认来源 + 其他来源（界面管理的可编辑，config.toml 里的只读）。 */
+const DEFAULT_PROVIDER_PRESETS = [
+  { id: "deepseek", label: "DeepSeek", api: "openai-chat", baseUrl: "https://api.deepseek.com", proxyMode: "inherit" },
+  { id: "kimi", label: "Kimi (Moonshot)", api: "openai-chat", baseUrl: "https://api.moonshot.cn/v1", proxyMode: "inherit" },
+  { id: "glm", label: "GLM (智谱)", api: "openai-chat", baseUrl: "https://open.bigmodel.cn/api/paas/v4", proxyMode: "inherit" },
+  { id: "opencode-go", label: "OpenCode Go", api: "openai-chat", baseUrl: "https://opencode.ai/inference/go/openai/v1", proxyMode: "inherit" },
+  { id: "command-code", label: "Command Code", api: "openai-chat", baseUrl: "https://api.commandcode.ai/provider/v1", proxyMode: "inherit" },
+  { id: "openrouter", label: "OpenRouter", api: "openai-chat", baseUrl: "https://openrouter.ai/api/v1", proxyMode: "inherit" },
+];
+
 function providerEditor(data, { defaultBase, addModels, initialExpand = null }) {
   const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
+  const presets = data.providerPresets?.length ? data.providerPresets : DEFAULT_PROVIDER_PRESETS;
+  const presetLabels = new Set(presets.map((item) => item.label));
   const providers = (data.providers = data.providers ?? []);
   const apiLabel = (id) => kinds.find((kind) => kind.id === id)?.label ?? id ?? "";
   const isDefault = (provider) => provider.id === "default";
@@ -1749,12 +1760,41 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       placeholder: provider.hasKey ? "留空沿用已保存的 Key" : "粘贴 API Key",
       oninput: () => { target.apiKey = key.value; paintSummary(provider); },
     });
-    return h("div.provider-form-row", {},
+    const row = h("div.provider-form-row", {},
       h("label", {}, h("span", {}, "Key 名称"), name),
       h("label", {}, h("span", {}, "API Key"), key));
+    return { row, nameInput: name, keyInput: key };
+  };
+
+  const presetBar = (getCurrentBase, onSelect) => {
+    const buttons = [];
+    const syncActive = () => {
+      const current = (getCurrentBase() ?? "").trim().replace(/\/+$/, "").toLowerCase();
+      for (const { btn, preset } of buttons) {
+        const match = current === preset.baseUrl.replace(/\/+$/, "").toLowerCase();
+        btn.classList.toggle("active", match);
+      }
+    };
+    const bar = h("div.provider-presets", {},
+      h("span.dim.provider-presets-label", {}, "常用平台预设："),
+      ...presets.map((preset) => {
+        const btn = h("button.provider-preset-chip", {
+          type: "button",
+          title: `${preset.label} · ${preset.baseUrl}`,
+          onclick: () => {
+            onSelect(preset);
+            syncActive();
+          },
+        }, preset.label);
+        buttons.push({ btn, preset });
+        return btn;
+      }));
+    syncActive();
+    return { bar, syncActive };
   };
 
   const defaultControls = (provider) => {
+    const { row: keyRow, nameInput } = keyFields(provider);
     const select = h("select", {}, ...kinds.map((kind) => h("option", { value: kind.id }, `${kind.label}（${kind.id}）`)));
     select.value = data.api ?? kinds[0]?.id ?? "";
     const baseInput = h("input", {
@@ -1762,8 +1802,25 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       oninput: () => {
         data.baseUrl = baseInput.value;
         provider.baseUrl = baseInput.value;
+        presetsUi.syncActive();
         paintSummary(provider);
       },
+    });
+    const presetsUi = presetBar(() => data.baseUrl, (preset) => {
+      data.api = preset.api;
+      provider.api = preset.api;
+      select.value = preset.api;
+      data.baseUrl = preset.baseUrl;
+      provider.baseUrl = preset.baseUrl;
+      baseInput.value = preset.baseUrl;
+      baseInput.placeholder = defaultBase(preset.api);
+      if (!nameInput.value.trim() || nameInput.value.trim() === "默认" || presetLabels.has(nameInput.value.trim())) {
+        nameInput.value = preset.label;
+        provider.name = preset.label;
+        data.apiKeyName = preset.label;
+      }
+      if (results.delete(provider)) paint(provider);
+      paintSummary(provider);
     });
     select.onchange = () => {
       const oldDefault = defaultBase(data.api);
@@ -1778,6 +1835,7 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
         provider.baseUrl = nextDefault;
       }
       baseInput.placeholder = nextDefault;
+      presetsUi.syncActive();
       paintSummary(provider);
     };
     const proxyInput = h("input", {
@@ -1789,7 +1847,8 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       },
     });
     return h("div.fields.provider-form", {},
-      keyFields(provider),
+      presetsUi.bar,
+      keyRow,
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "接口形式"), select),
         h("label", {}, h("span", {}, "API Base URL（与模型与网络同步）"), baseInput)),
@@ -1797,11 +1856,16 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
   };
 
   const editForm = (provider) => {
+    const { row: keyRow, nameInput } = keyFields(provider);
     const apiSelect = h("select", {}, ...kinds.map((kind) => h("option", { value: kind.id }, `${kind.label}（${kind.id}）`)));
     apiSelect.value = provider.api ?? kinds[0]?.id ?? "";
     const baseInput = h("input", {
       value: provider.baseUrl ?? "", placeholder: defaultBase(apiSelect.value),
-      oninput: () => { provider.baseUrl = baseInput.value; paintSummary(provider); },
+      oninput: () => {
+        provider.baseUrl = baseInput.value;
+        presetsUi.syncActive();
+        paintSummary(provider);
+      },
     });
     apiSelect.onchange = () => {
       const oldDefault = defaultBase(provider.api);
@@ -1838,6 +1902,23 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
     };
     proxySelect.onchange = syncProxyInput;
     syncProxyInput();
+    const presetsUi = presetBar(() => provider.baseUrl, (preset) => {
+      provider.api = preset.api;
+      apiSelect.value = preset.api;
+      provider.baseUrl = preset.baseUrl;
+      baseInput.value = preset.baseUrl;
+      baseInput.placeholder = defaultBase(preset.api);
+      if (!nameInput.value.trim() || presetLabels.has(nameInput.value.trim())) {
+        nameInput.value = preset.label;
+        provider.name = preset.label;
+      }
+      if (preset.proxyMode && (!provider.proxy || !provider.proxy.trim())) {
+        proxySelect.value = preset.proxyMode;
+        syncProxyInput();
+      }
+      if (results.delete(provider)) paint(provider);
+      paintSummary(provider);
+    });
     const envInput = h("input", {
       value: provider.apiKeyEnv ?? "", placeholder: "例如 RELAY_API_KEY",
       oninput: () => { provider.apiKeyEnv = envInput.value; paintSummary(provider); },
@@ -1858,7 +1939,8 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       onchange: () => { provider.enabled = enabledInput.checked; },
     });
     return h("div.fields.provider-form", {},
-      keyFields(provider),
+      presetsUi.bar,
+      keyRow,
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "接口形式"), apiSelect),
         h("label", {}, h("span", {}, "API Base URL（留空用该接口默认地址）"), baseInput)),

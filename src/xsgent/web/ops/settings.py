@@ -208,6 +208,7 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
         # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
         "api": current.api,
         "apiKinds": provider_service.api_kinds(),
+        "providerPresets": provider_service.provider_presets(),
         "providers": provider_service.provider_rows(current),
         "reasoningEffort": current.reasoning_effort or "auto",
         "efforts": list(

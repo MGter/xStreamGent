@@ -3747,6 +3747,11 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .provider-form-row > label { min-width: 0; }
 .provider-form-row :is(input:not([type=checkbox]), select) { width: 100%; min-width: 0; background-color: var(--inset); }
 .provider-form-footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border-top: 1px solid var(--line-soft); padding-top: 10px; }
+.provider-presets { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.provider-presets-label { font-size: var(--small); margin-right: 2px; }
+.provider-preset-chip { min-height: 24px; padding: 0 9px; font-size: var(--small); border-radius: 999px; background: var(--inset); border: 1px solid var(--line-soft); color: var(--text); cursor: pointer; }
+.provider-preset-chip:hover { border-color: var(--accent); color: var(--accent); }
+.provider-preset-chip.active { background: color-mix(in srgb, var(--accent) 16%, var(--surface)); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .model-input-row { display: flex; align-items: stretch; gap: 6px; width: 100%; min-width: 0; }
 .model-input-row > input { flex: 1; min-width: 0; }
 .model-input-row > .model-pick-btn { flex: none; width: 32px; min-height: 32px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
