@@ -3513,12 +3513,11 @@ class XsgentApp(App[None]):
                 view.root,
                 self._provider_for(view.root),
                 self.extensions_for_view(view),
-                hint="；点击展开",
             )
         except Exception as exc:  # 预览只是展示，失败只记一条提示
             _log.warning("系统提示词预览失败：%s", exc)
             return
-        await self.mount_message(SystemLine(preview, kind="info"))
+        await self.mount_message(SystemLine(preview, kind="info", folded=True))
 
     async def _respond(self, view: SessionView, request: ApprovalRequest) -> ApprovalOutcome:
         """审批应答者：当前会话直接弹窗；后台会话先挂起，切到该会话时再弹。

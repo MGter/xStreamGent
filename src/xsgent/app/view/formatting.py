@@ -86,12 +86,12 @@ THINKING_PREFIX = "💭 "  # 思考过程那条系统行的开头
 _OPEN_LINES = 14  # 多行系统消息不超过这么多行时默认展开
 
 
-def opens_by_default(message: str) -> bool:
-    """多行系统消息是否默认展开：思考过程总是展开，标了“点击展开”的长文（系统提示词）收起。"""
+def opens_by_default(message: str, *, folded: bool = False) -> bool:
+    """多行系统消息是否默认展开：思考过程总是展开；显式 folded=True 或超过行数阈值的长文收起。"""
     first, _, rest = message.partition("\n")
     if first.startswith(THINKING_PREFIX):
         return True
-    if "点击展开" in first:
+    if folded:
         return False
     return rest.count("\n") < _OPEN_LINES
 

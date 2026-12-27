@@ -129,6 +129,7 @@ const chatHooks = {
   },
   runUi,
   openViewer,
+  openFolder: openFolderInRight,
   openMetrics: () => openRightTab("metrics", true),
   subagentByLabel: (chat, label) => subagents.get(chat.session)?.find(row => row.label === label),
   openSubagent(chat, target) {
@@ -262,6 +263,17 @@ function openViewer(path, session = state.meta?.id ?? "") {
   openFile(path);
 }
 
+function openFolderInRight(path, session = state.meta?.id ?? "") {
+  if (!session || session !== state.meta?.id) return;
+  if (hasUnsavedFile()) {
+    toast("目录面板有未保存的修改，请先保存或取消", "warning");
+    return;
+  }
+  root = state.meta?.root ?? null;
+  openRightTab("files", false);
+  openFolder(path ?? "");
+}
+
 // ---- 左侧栏（项目/会话 + 底部设置与环境） --------------------------------------
 
 const footerEnvDot = h("span.env-dot");
@@ -273,8 +285,6 @@ const footerEnvBtn = h("button.side-footer-env", {
   onclick: () => openRightTab("metrics", true),
 }, footerEnvDot, footerEnvText, footerVersion);
 const sideFooter = h("div.side-footer", {},
-  h("button.side-footer-btn", { type: "button", onclick: () => runAction("settings", true) }, icon("settings"), h("span", {}, "设置")),
-  h("button.side-footer-btn", { type: "button", onclick: () => runAction("help", true) }, icon("help"), h("span", {}, "快捷键与命令")),
   footerEnvBtn);
 
 leftSidebar.replaceChildren(sessionsPanel, sideFooter);
@@ -540,14 +550,6 @@ function drawTopbar() {
     { icon: "sidebarRight", label: ui.rightOpen ? "收起右侧栏" : "展开右侧栏", onclick: () => setRightOpen(!ui.rightOpen) },
     { icon: "terminal", label: "打开右侧终端", onclick: () => openRightTab("terminal", true) },
   ]), "top-hide-sm");
-  const searchBtn = iconButton("search", "搜索会话或文件", () => {
-    if (ui.rightOpen) {
-      inspector.focusSearch();
-    } else {
-      setLeftOpen(true);
-      focusSessionSearch();
-    }
-  }, "top-hide-sm");
   const suggestState = chat?.suggestState?.() ?? { enabled: true, global: true, override: null, hasBatch: false, dismissed: false };
   const suggestActive = suggestState.enabled && !suggestState.dismissed;
   const moreChat = iconButton("more", "当前对话操作", (event) => {
@@ -565,7 +567,7 @@ function drawTopbar() {
   });
 
   $("#topbar").replaceChildren(
-    h("div.top-cluster", {}, searchBtn, leftToggle, splitMenu),
+    h("div.top-cluster", {}, leftToggle, splitMenu),
     h("div.breadcrumb", {},
       h("span.bc-project", { title: meta?.root ?? "" }, projectNameOf(meta)),
       h("span.bc-sep", {}, "/"),
@@ -574,6 +576,7 @@ function drawTopbar() {
       meta?.remote ? h("span.bc-remote", {}, meta.remote) : null),
     h("div.top-cluster", {},
       moreChat,
+      iconButton("help", labelled("help", "快捷键与命令"), () => runAction("help", true), "", "help"),
       iconButton("palette", labelled("theme", `切换皮肤（当前：${skin.name}）`), (event) => openSkinMenu(event.currentTarget), "", "theme"),
       iconButton("settings", labelled("settings", "设置"), () => runAction("settings", true), "", "settings"),
       rightToggle));
@@ -823,6 +826,11 @@ initPanels({
   collapseLeft: () => {
     setLeftOpen(false);
     targetChat().focus();
+  },
+  quoteToInput(path) {
+    const chat = targetChat();
+    if (ui.rightMax) setRightMax(false);
+    chat.insertAtCursor(`@[${String(path).replaceAll("]", "\\]")}]`);
   },
 });
 

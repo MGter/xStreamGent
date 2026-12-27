@@ -106,6 +106,26 @@ export function markFileRef(el, info) {
     el.dataset.download = info.path;
     return;
   }
+  if (el.dataset.atRef) {
+    el.classList.add("file-ref", "is-resolved");
+    const viewable = !info.folder;
+    delete el.dataset.preview;
+    delete el.dataset.openFolder;
+    if (viewable) {
+      el.dataset.preview = info.path;
+      el.title = `查看 ${info.path}`;
+    } else {
+      el.dataset.openFolder = info.path;
+      el.title = `打开目录 ${info.path}`;
+    }
+    el.after(h("button.ref-download", {
+      type: "button",
+      title: dlTitle,
+      ariaLabel: dlTitle,
+      "data-download": info.path,
+    }, icon("download")));
+    return;
+  }
   el.classList.add("file-ref");
   const viewable = !info.folder;
   if (el.tagName === "A") {

@@ -423,12 +423,19 @@ function systemNode(item, { chat = null } = {}) {
     return h("div." + kind, {}, `${glyph} ${first}`);
   }
   // 思考过程与短的命令输出直接展开；系统提示词等长文折叠
-  const open = item.open ?? (rest.length <= 14 && !first.includes("点击展开"));
+  const open = item.open ?? (rest.length <= 14);
+  const foldHint = !open ? h("span.fold-hint", {}, "点击展开") : null;
+  const summary = h("summary", {}, thinking ? first : `${glyph} ${first}`, foldHint);
   const details = h(
     isAlert ? "details.system-card" : "details." + kind,
     { open },
-    h("summary", {}, thinking ? first : `${glyph} ${first}`),
+    summary,
     h("pre", {}, rest.join("\n")));
+  if (foldHint) {
+    details.addEventListener("toggle", () => {
+      foldHint.textContent = details.open ? "点击收起" : "点击展开";
+    });
+  }
   return isAlert ? h("div." + kind, {}, details) : details;
 }
 
@@ -573,7 +580,7 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
   const foot = !user && (feedbackBar || tools)
     ? h("div.assistant-foot", {}, feedbackBar, tools)
     : tools;
-  const body = user ? h("div.body.plain", {}, item.text) : h("div.body.markdown", { innerHTML: markdown(item.text) });
+  const body = user ? h("div.body.plain", {}, ...renderUserText(item.text)) : h("div.body.markdown", { innerHTML: markdown(item.text) });
   const bubbleWrap = h("div.bubble-wrap", {}, bubbleTailSvg(user ? "right" : "left"), body);
   const images = user && Array.isArray(item.images) && item.images.length
     ? h("div.user-images", {}, ...item.images.map((url, idx) =>
@@ -598,8 +605,37 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
 
 const quote = (text) => text.trim().split("\n").map((line) => "> " + line).join("\n") + "\n\n";
 
+const AT_REF_RE = /@\[((?:\\\]|[^\]\n])+)\]/g;
+
+/** 将包含 `@[工作区相对路径]` 的文本切分为普通文本与引用片段（纯函数，便于单测）。 */
+export function parseAtRefs(text) {
+  const src = String(text ?? "");
+  const parts = [];
+  let last = 0;
+  AT_REF_RE.lastIndex = 0;
+  let m;
+  while ((m = AT_REF_RE.exec(src)) !== null) {
+    if (m.index > last) parts.push({ kind: "text", text: src.slice(last, m.index) });
+    const raw = m[0];
+    const path = m[1].replaceAll("\\]", "]");
+    parts.push({ kind: "ref", raw, path });
+    last = m.index + raw.length;
+  }
+  if (last < src.length) parts.push({ kind: "text", text: src.slice(last) });
+  return parts;
+}
+
+/** 将用户消息纯文本安全渲染为 DOM 节点列表（不拼 innerHTML）。 */
+function renderUserText(text) {
+  return parseAtRefs(text).map((part) => {
+    if (part.kind === "text") return document.createTextNode(part.text);
+    return h("span.at-ref", { "data-at-ref": part.path }, `@${part.path}`);
+  });
+}
+
 /** 行内代码或链接里的写法是否值得去问服务端“这是不是工作区里的文件”；不像路径的返回 null。 */
 function refCandidate(el) {
+  if (el.dataset.atRef) return el.dataset.atRef;
   if (el.dataset.refCandidate) return el.dataset.refCandidate;
   if (el.tagName === "A") {
     return localLinkCandidate(el.getAttribute("href") ?? "");
@@ -844,6 +880,12 @@ export class ChatPane {
         this.hooks.openViewer?.(preview.dataset.preview, this.session);
         return;
       }
+      const folderTrigger = event.target.closest?.("[data-open-folder]");
+      if (folderTrigger) {
+        event.preventDefault();
+        this.hooks.openFolder?.(folderTrigger.dataset.openFolder, this.session);
+        return;
+      }
       const trigger = event.target.closest?.("[data-download]");
       if (trigger) {
         event.preventDefault();
@@ -923,7 +965,9 @@ export class ChatPane {
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
     this.send = h("button.primary.round", { title: "发送（Enter）", ariaLabel: "发送" }, icon("up"));
     this.composerMetaBar = h("div.composer-meta-bar", {}, this.ctxMeter, this.metrics, h("span.spacer"), this.totalTime);
-    this.composerBox = h("div.composer-box", {}, this.attachBar, this.prompt, h("div.composer-bar", {},
+    this.promptMirror = h("div.prompt-mirror", { ariaHidden: "true" });
+    this.promptWrap = h("div.prompt-wrap", {}, this.promptMirror, this.prompt);
+    this.composerBox = h("div.composer-box", {}, this.attachBar, this.promptWrap, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
       iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
       this.model, this.effort, this.permission,
@@ -932,6 +976,7 @@ export class ChatPane {
     this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, this.suggestions, form);
     this.drawQuickTools();
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
+    this.prompt.addEventListener("scroll", () => { if (this.promptMirror) this.promptMirror.scrollTop = this.prompt.scrollTop; });
     this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
     this.prompt.addEventListener("paste", (event) => this.onPaste(event));
     this.composerBox.addEventListener("dragover", (event) => this.onDragOver(event));
@@ -1780,7 +1825,7 @@ export class ChatPane {
   }
 
   #collectRefs(node) {
-    for (const el of node.querySelectorAll(".body.markdown code, .body.markdown a[href], [data-ref-candidate]")) {
+    for (const el of node.querySelectorAll(".body.markdown code, .body.markdown a[href], .body.plain .at-ref, [data-ref-candidate]")) {
       if (el.dataset.ref || el.closest("pre")) continue;
       const candidate = refCandidate(el);
       if (!candidate) continue;
@@ -2385,14 +2430,46 @@ export class ChatPane {
     })));
   }
 
+  syncPromptMirror() {
+    if (!this.promptMirror) return;
+    try {
+      const val = this.prompt.value;
+      if (!val || !val.includes("@[")) {
+        this.promptMirror.hidden = true;
+        this.promptMirror.textContent = "";
+        return;
+      }
+      const parts = parseAtRefs(val);
+      if (!parts.some((p) => p.kind === "ref")) {
+        this.promptMirror.hidden = true;
+        this.promptMirror.textContent = "";
+        return;
+      }
+      const nodes = parts.map((p) => (
+        p.kind === "ref"
+          ? h("mark.at-ref-mark", {}, p.raw)
+          : document.createTextNode(p.text)
+      ));
+      if (val.endsWith("\n")) nodes.push(document.createTextNode("\u200b"));
+      this.promptMirror.hidden = false;
+      this.promptMirror.replaceChildren(...nodes);
+      this.promptMirror.style.height = this.prompt.style.height || `${this.prompt.clientHeight}px`;
+      this.promptMirror.scrollTop = this.prompt.scrollTop;
+    } catch {
+      this.promptMirror.hidden = true;
+    }
+  }
+
   resize() {
     const val = this.prompt.value;
     if (!val || (!val.includes("\n") && val.length < 40)) {
       if (this.prompt.style.height !== "") this.prompt.style.height = "";
+      this.syncPromptMirror();
       return;
     }
     this.prompt.style.height = "auto";
     this.prompt.style.height = `${Math.min(this.prompt.scrollHeight, innerHeight * 0.4)}px`;
+    this.syncPromptMirror();
   }
 
   /** “/”按钮：展开命令列表，再点收回，并还原展开前写到一半的内容。 */
@@ -2423,6 +2500,22 @@ export class ChatPane {
 
   insertText(text) {
     this.setPrompt(this.prompt.value ? `${this.prompt.value.trimEnd()}\n${text}` : text);
+  }
+
+  insertAtCursor(text) {
+    const line = this.prompt.value;
+    if (line.startsWith("/") && !line.includes("\n")) {
+      this.prompt.value = this.beforeSlash ?? "";
+      this.beforeSlash = "";
+      this.showMenu([]);
+      const end = this.prompt.value.length;
+      this.prompt.setSelectionRange(end, end);
+    }
+    const start = this.prompt.selectionStart ?? this.prompt.value.length;
+    const end = this.prompt.selectionEnd ?? start;
+    this.prompt.setRangeText(text, start, end, "end");
+    this.prompt.focus();
+    this.onEdited();
   }
 
   resetInput(rebuildHistory = true) {

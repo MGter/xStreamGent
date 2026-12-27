@@ -629,7 +629,8 @@ class TerminalRenderer:
         self._begin_block("error")
         self._write(Text(f"  ✗ {message}", style="bold red"))
 
-    def info(self, message: str, *, style: str = "dim") -> None:
+    def info(self, message: str, *, style: str = "dim", folded: bool = False) -> None:
+        del folded
         """会话信息、斜杠命令输出等辅助文本，默认用暗色。"""
         self._flush_markdown()
         self._begin_block("info")

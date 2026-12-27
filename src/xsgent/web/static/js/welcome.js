@@ -96,7 +96,7 @@ export function heatmapSummaryText(heatmap) {
 
 function dayDetailContent(cell) {
   if (!cell) return null;
-  const tokText = `${formatFullInt(cell.tokens)} tokens`;
+  const tokText = `${formatCompactTokens(cell.tokens)} tokens`;
   const parts = [`${cell.sessions} 会话`, `${cell.messages} 消息`];
   if (cell.subagentTokens > 0) {
     parts.push(`主 ${formatCompactTokens(cell.mainTokens)} / 子 ${formatCompactTokens(cell.subagentTokens)}`);
@@ -104,7 +104,7 @@ function dayDetailContent(cell) {
   return [
     h("b.welcome-hm-date", {}, cell.date),
     h("span.welcome-hm-sep", {}, "·"),
-    h("span.welcome-hm-tok", {}, tokText),
+    h("span.welcome-hm-tok", { title: `${formatFullInt(cell.tokens)} tokens` }, tokText),
     h("span.welcome-hm-sep", {}, "·"),
     h("span.dim", {}, parts.join(" · ")),
   ];
@@ -235,12 +235,13 @@ function renderHeatmap(heatmap, ctx) {
       }
       cellsByDate.set(cell.date, cell);
       const isPinned = ctx.pinnedDay === cell.date;
-      const ariaText = `${cell.date}：${formatFullInt(cell.tokens)} tokens，${cell.sessions} 会话，${cell.messages} 消息`;
+      const ariaText = `${cell.date}：${formatCompactTokens(cell.tokens)} tokens，${cell.sessions} 会话，${cell.messages} 消息`;
+      const titleText = `${cell.date}：${formatFullInt(cell.tokens)} tokens，${cell.sessions} 会话，${cell.messages} 消息`;
       const btn = h("button.hm-cell.lv-" + cell.level + (isPinned ? ".is-pinned" : ""), {
         type: "button",
         role: "gridcell",
         ariaLabel: ariaText,
-        title: ariaText,
+        title: titleText,
         onpointerenter: () => updateDetail(cell),
         onfocus: () => updateDetail(cell),
         onblur: () => updateDetail(null),

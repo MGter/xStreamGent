@@ -4023,3 +4023,48 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   .sa-pulse.running::after { display: none; }
   .sa-scan-beam { width: 100%; opacity: .5; background: var(--primary); }
 }
+
+/* 0018: 文件 @ 引用芯片、输入框镜像高亮与长系统消息折叠提示 */
+.prompt-wrap { position: relative; width: 100%; }
+.prompt-wrap > .prompt { position: relative; z-index: 1; width: 100%; }
+.prompt-mirror {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  padding: 2px 0 8px;
+  line-height: 24px;
+  font-size: 14px;
+  font-family: inherit;
+  color: transparent;
+}
+.prompt-mirror .at-ref-mark {
+  color: transparent;
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.body.plain .at-ref {
+  display: inline-block;
+  padding: 0 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  font-family: var(--mono);
+  font-size: 0.9em;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.body.plain .at-ref.is-resolved { cursor: pointer; }
+.body.plain .at-ref.is-resolved:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.fold-hint {
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 400;
+}

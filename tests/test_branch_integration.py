@@ -346,7 +346,7 @@ async def test_slash_branch_overview_and_swarm_no_system_mutation(tmp_path: Path
             self.agent_name = "xSgent"
             self.infos: list[str] = []
 
-        def info(self, message: str, *, style: str = "dim") -> None:
+        def info(self, message: str, *, style: str = "dim", folded: bool = False) -> None:
             del style
             self.infos.append(message)
 

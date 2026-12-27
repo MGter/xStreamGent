@@ -899,9 +899,16 @@ function fileRow(path, label, folder, note = "") {
   const session = state.meta.id;
   const open = h("button.open", { type: "button", onclick: () => (folder ? openFolder(path) : openFile(path)) },
     icon(folder ? "folder" : "file"), h("span", {}, note ? h("span.dim", {}, note + " ") : null, label));
+  const actions = [];
+  if (label !== "../") {
+    actions.push(iconButton("at", `引用 ${label} 到输入框`, () => hooks.quoteToInput?.(path)));
+  }
   const downloadable = label !== "../" && !(folder && state.meta.remote);
+  if (downloadable) {
+    actions.push(iconButton("download", folder ? `打包下载 ${label}（zip）` : `下载 ${label}`, () => downloadPath(session, path)));
+  }
   return h("div.row.file" + (folder ? ".folder" : ""), {}, open,
-    downloadable ? h("span.actions", {}, iconButton("download", folder ? `打包下载 ${label}（zip）` : `下载 ${label}`, () => downloadPath(session, path))) : null);
+    actions.length ? h("span.actions", {}, ...actions) : null);
 }
 
 let searchTimer = 0;

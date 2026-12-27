@@ -41,7 +41,7 @@ class FakeRenderer:
         self.warnings: list[str] = []
         self.errors: list[str] = []
 
-    def info(self, message: str, *, style: str = "dim") -> None:
+    def info(self, message: str, *, style: str = "dim", folded: bool = False) -> None:
         del style
         self.infos.append(message)
 

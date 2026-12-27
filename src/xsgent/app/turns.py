@@ -215,8 +215,6 @@ def system_prompt_preview(
     root: Path,
     provider: SandboxProvider | None,
     extensions: ExtensionRuntime | None,
-    *,
-    hint: str = "",
 ) -> str:
     """当前会话此刻会发给模型的系统提示词：首行是摘要，其余是全文（TUI 里首行折叠显示）。"""
     from xsgent.agent.context import estimate_tokens
@@ -235,7 +233,7 @@ def system_prompt_preview(
         can_delegate=can_delegate,
         instruction_cleaning=instruction_cleaning(settings, session.model or settings.model),
     )
-    summary = f"系统提示词（{len(prompt)} 字符，约 {estimate_tokens(prompt)} tokens{hint}）"
+    summary = f"系统提示词（{len(prompt)} 字符，约 {estimate_tokens(prompt)} tokens）"
     return f"{summary}\n{prompt}"
 
 

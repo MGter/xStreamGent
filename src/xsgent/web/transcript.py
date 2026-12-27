@@ -560,9 +560,12 @@ class WebRenderer:
         if self._on_usage_updated is not None:
             self._on_usage_updated()
 
-    def _system(self, level: str, message: str) -> None:
+    def _system(self, level: str, message: str, *, folded: bool = False) -> None:
         self._stream = None
-        self._add("system", {"level": level, "text": message, "open": opens_by_default(message)})
+        self._add(
+            "system",
+            {"level": level, "text": message, "open": opens_by_default(message, folded=folded)},
+        )
 
     def notice(self, message: str) -> None:
         self._system("notice", message)
@@ -573,9 +576,9 @@ class WebRenderer:
     def error(self, message: str) -> None:
         self._system("error", message)
 
-    def info(self, message: str, *, style: str = "dim") -> None:
+    def info(self, message: str, *, style: str = "dim", folded: bool = False) -> None:
         del style
-        self._system("info", message)
+        self._system("info", message, folded=folded)
 
     def aside(self, message: str) -> None:
         """运行中插进来的提示（排队、插话）：不打断正在流式输出的回答，否则排版会从中间断开。"""

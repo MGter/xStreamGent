@@ -46,12 +46,13 @@ def test_no_change_view_for_errors_other_tools_or_unchanged_files() -> None:
 
 
 def test_thinking_opens_by_default_but_long_prompts_stay_folded() -> None:
-    """思考过程总是展开；短的多行输出展开；标了“点击展开”的长文（系统提示词）收起。"""
+    """思考过程总是展开；短的多行输出展开；显式 folded=True 或超过行数阈值的长文收起。"""
     long_text = "\n".join(str(n) for n in range(40))
     assert opens_by_default("💭 思考过程（300 字）· 最后\n" + long_text)
+    assert opens_by_default("💭 思考过程（300 字）· 最后\n" + long_text, folded=True)
     assert opens_by_default("命令输出\n一\n二")
     assert not opens_by_default("命令输出\n" + long_text)
-    assert not opens_by_default("系统提示词；点击展开\n短")
+    assert not opens_by_default("系统提示词\n短", folded=True)
 
 
 def test_call_brief_puts_the_main_argument_first() -> None:

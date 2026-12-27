@@ -645,12 +645,11 @@ class Hub:
                 view.root,
                 self._provider_for(view.root),
                 self.extensions_for_view(view),
-                hint="；点击展开",
             )
         except Exception as exc:
             _log.warning("系统提示词预览失败：%s", exc)
             return
-        view.renderer.info(text)
+        view.renderer.info(text, folded=True)
 
     def _discard_if_blank(self, view: View) -> bool:
         """离开一个什么都没输入过的会话时把它删掉（还有别的浏览器在看、或在忙的保留）。"""

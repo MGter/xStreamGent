@@ -168,8 +168,8 @@ class TuiRenderer:
     def error(self, message: str) -> None:
         self._queue.put_nowait(("error", message))
 
-    def info(self, message: str, *, style: str = "dim") -> None:
-        self._queue.put_nowait(("info", (message, style)))
+    def info(self, message: str, *, style: str = "dim", folded: bool = False) -> None:
+        self._queue.put_nowait(("info", (message, style, folded)))
 
     def start_status(self) -> None:
         """开始一轮任务或手动压缩的实时活动状态与计时。"""
@@ -294,8 +294,8 @@ class TuiRenderer:
         elif kind == "error":
             await self._mount(SystemLine(payload, kind="error"))
         elif kind == "info":
-            message, style = payload
-            await self._mount(SystemLine(message, kind="info", style=style))
+            message, style, folded = payload
+            await self._mount(SystemLine(message, kind="info", style=style, folded=folded))
         elif kind == "finish":
             completed, elapsed = payload
             await self._close_stream()

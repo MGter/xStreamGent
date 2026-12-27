@@ -1011,18 +1011,43 @@ class SystemLine(Static):
         "error": "bold #f85149",
     }
 
-    def __init__(self, message: str, *, kind: str = "info", style: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str = "info",
+        style: str | None = None,
+        folded: bool = False,
+    ) -> None:
         text_style = style if style is not None else self.STYLES.get(kind, "dim")
         prefix = self.PREFIXES.get(kind, "◈ ")
         self._message = message
-        self._details = Text("▾ " + prefix + message, style=text_style)
-        self._summary = Text(
-            "▸ " + prefix + message.partition("\n")[0],
-            style=text_style,
-            no_wrap=True,
-            overflow="ellipsis",
-        )
-        self._expanded = "\n" in message and opens_by_default(message)
+        multiline = "\n" in message
+        default_open = opens_by_default(message, folded=folded)
+        show_fold_hint = multiline and not default_open
+        first, _, rest = message.partition("\n")
+        if show_fold_hint:
+            details_text = Text("▾ " + prefix + first, style=text_style)
+            details_text.append("  [点击收起]", style="dim")
+            details_text.append("\n" + rest, style=text_style)
+            summary_text = Text(
+                "▸ " + prefix + first,
+                style=text_style,
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+            summary_text.append("  [点击展开]", style="dim")
+            self._details = details_text
+            self._summary = summary_text
+        else:
+            self._details = Text("▾ " + prefix + message, style=text_style)
+            self._summary = Text(
+                "▸ " + prefix + first,
+                style=text_style,
+                no_wrap=True,
+                overflow="ellipsis",
+            )
+        self._expanded = multiline and default_open
         super().__init__(
             self._details if self._expanded else self._summary,
             classes=f"message system {kind}" + (" expanded" if self._expanded else ""),
