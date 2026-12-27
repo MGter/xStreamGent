@@ -439,25 +439,39 @@ function projectNameOf(meta) {
   return pathBaseName(meta.place || meta.root || "") || "xSgent";
 }
 
-// 6 套精选皮肤（默认曜石深蓝）
+// 7 套精选皮肤（克制中性底 + 柔和多色氛围微光，保留 P5R 怪盗团）
 const SKINS = [
-  { id: "obsidian", name: "曜石深蓝", mode: "dark", desc: "冷灰曜石底 · 清透天蓝", swatches: ["#0c0f14", "#171c24", "#6ea8ff", "#e4b563"] },
-  { id: "forest", name: "深夜松林", mode: "dark", desc: "冷杉墨绿底 · 鼠尾草翡翠", swatches: ["#0d1412", "#16211d", "#62c598", "#d9b066"] },
-  { id: "charcoal", name: "暖炭赤陶", mode: "dark", desc: "暖炭咖啡底 · 赤陶暖橘", swatches: ["#151210", "#221d19", "#e29058", "#e5b869"] },
-  { id: "twilight", name: "暮岚靛青", mode: "dark", desc: "午夜靛底 · 冰湖青与暮岚", swatches: ["#111420", "#1c2135", "#58c7d8", "#a796f8"] },
+  { id: "nebula", name: "星云微光", mode: "dark", desc: "纯黑炭底 · 融合 B 同源青靛品红极光微光", swatches: ["#0b0c10", "#22d3ee", "#6366f1", "#ec4899"] },
+  { id: "aurora", name: "极光海雾", mode: "dark", desc: "极夜冷墨底 · 青碧冰蓝霜紫柔光", swatches: ["#090c10", "#2dd4bf", "#38bdf8", "#818cf8"] },
+  { id: "dusk", name: "暮色琥珀", mode: "dark", desc: "暖石墨黑底 · 琥珀绯红暮紫余晖", swatches: ["#0c0b0b", "#f59e0b", "#fb7185", "#8b5cf6"] },
+  { id: "jade", name: "幽林薄雾", mode: "dark", desc: "深黛墨绿底 · 翡翠青碧淡苔金微光", swatches: ["#090c0a", "#10b981", "#06b6d4", "#a3e635"] },
+  { id: "amethyst", name: "紫晶星尘", mode: "dark", desc: "午夜冷黑底 · 薰衣草钴蓝淡桃粉薄雾", swatches: ["#0b0a0f", "#a855f7", "#3b82f6", "#f472b6"] },
   { id: "p5r", name: "P5R 怪盗团", mode: "dark", desc: "红黑白斜切漫画 · 浮动思绪云与星盘审计", swatches: ["#08080a", "#111114", "#e60012", "#ffd60a"] },
-  { id: "oat", name: "燕麦纸感", mode: "light", desc: "燕麦米白纸 · 深海靛蓝", swatches: ["#f6f2ea", "#fcfaf5", "#2a5c8a", "#a1661d"] },
-  { id: "celadon", name: "青瓷雾岚", mode: "light", desc: "极淡青瓷底 · 松石青", swatches: ["#edf3f1", "#f7fbf9", "#166d60", "#916419"] },
+  { id: "prism", name: "晨雾白昼", mode: "light", desc: "纯净浅白底 · 底部极淡棱镜彩雾", swatches: ["#fafafa", "#0ea5e9", "#8b5cf6", "#f43f5e"] },
 ];
 const SKIN_BY_ID = new Map(SKINS.map((skin) => [skin.id, skin]));
-const DEFAULT_SKIN = "obsidian";
+const LEGACY_SKIN_MAP = {
+  obsidian: "nebula",
+  forest: "jade",
+  charcoal: "dusk",
+  twilight: "amethyst",
+  oat: "prism",
+  celadon: "prism",
+};
+const DEFAULT_SKIN = "nebula";
+const DEFAULT_LIGHT_SKIN = "prism";
+
+function resolveSkinId(id) {
+  if (SKIN_BY_ID.has(id)) return id;
+  return LEGACY_SKIN_MAP[id] ?? null;
+}
 
 function currentSkin() {
   return SKIN_BY_ID.get(document.documentElement.dataset.skin) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
 }
 
 function setSkin(id, { redraw = true } = {}) {
-  const skin = SKIN_BY_ID.get(id) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
+  const skin = SKIN_BY_ID.get(resolveSkinId(id)) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
   const rootEl = document.documentElement;
   if (rootEl.dataset.skin === skin.id && rootEl.dataset.theme === skin.mode) return skin;
   rootEl.dataset.skin = skin.id;
@@ -609,14 +623,15 @@ function drawTopbar() {
 }
 
 function setTheme(theme) {
-  if (SKIN_BY_ID.has(theme)) return setSkin(theme);
+  const resolved = resolveSkinId(theme);
+  if (resolved) return setSkin(resolved);
   if (theme === "dark") {
-    const savedDark = store("skin-dark");
-    return setSkin(SKIN_BY_ID.has(savedDark) && SKIN_BY_ID.get(savedDark).mode === "dark" ? savedDark : "obsidian");
+    const savedDark = resolveSkinId(store("skin-dark"));
+    return setSkin(savedDark && SKIN_BY_ID.get(savedDark).mode === "dark" ? savedDark : DEFAULT_SKIN);
   }
   if (theme === "light") {
-    const savedLight = store("skin-light");
-    return setSkin(SKIN_BY_ID.has(savedLight) && SKIN_BY_ID.get(savedLight).mode === "light" ? savedLight : "oat");
+    const savedLight = resolveSkinId(store("skin-light"));
+    return setSkin(savedLight && SKIN_BY_ID.get(savedLight).mode === "light" ? savedLight : DEFAULT_LIGHT_SKIN);
   }
 }
 
@@ -982,9 +997,9 @@ addEventListener("hashchange", () => {
 });
 
 const initialSkin = (() => {
-  const savedSkin = store("skin");
-  if (SKIN_BY_ID.has(savedSkin)) return savedSkin;
-  if (store("theme") === "light") return "oat";
+  const savedSkin = resolveSkinId(store("skin"));
+  if (savedSkin) return savedSkin;
+  if (store("theme") === "light") return DEFAULT_LIGHT_SKIN;
   return DEFAULT_SKIN;
 })();
 const initSkinObj = SKIN_BY_ID.get(initialSkin);

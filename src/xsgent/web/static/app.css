@@ -1,45 +1,52 @@
-/* 配色与结构：Antigravity 现代 AI 工作台三栏设计，内置 6 套皮肤（默认 obsidian 曜石深蓝）。
-   层次：bg 主对话画布 → sidebar 侧栏凹槽底 → surface 活跃标签/圆角面板/悬浮输入卡 → card-inner 嵌套子卡片 → boost 悬停与选中 → raised 浮层。 */
+/* 配色与结构：克制中性底色 + 底部柔和多色氛围微光，内置 7 套皮肤（默认 nebula 星云微光，另保留 P5R 怪盗团）。
+   层次：bg 主对话画布 → sidebar 侧栏凹槽底 → surface 圆角面板/悬浮输入卡 → card-inner 嵌套子卡片 → boost 悬停与选中 → raised 浮层。 */
 :root,
-:root[data-skin="obsidian"] {
-  --bg: #0c0f14;
-  --sidebar: #11151b;
-  --surface: #171c24;
-  --card-inner: #1d232e;
-  --boost: #242b38;
-  --raised: #1c212b;
-  --inset: #090b0f;
-  --line: rgb(255 255 255 / 0.11);
-  --line-soft: rgb(255 255 255 / 0.06);
-  --fg: #eef2f7;
-  --dim: #8c98ad;
-  --primary: #6ea8ff;
-  --on-primary: #0a1220;
-  --blue: #82b8ff;
-  --accent: #e4b563;
-  --green: #58c98a;
-  --yellow: #e5b754;
-  --red: #f27b73;
-  --purple: #b89af5;
-  --add-bg: rgb(88 201 138 / 0.12);
-  --del-bg: rgb(242 123 115 / 0.12);
-  --shadow: 0 12px 36px rgb(0 0 0 / 0.52);
-  --bubble-assistant-bg: #181d26;
-  --bubble-user-bg: #22354f;
-  --bubble-user-fg: #f0f5fc;
+:root[data-skin="nebula"] {
+  --bg: #0b0c10;
+  --sidebar: #08090c;
+  --surface: #12141a;
+  --card-inner: #171a22;
+  --boost: #1f232e;
+  --raised: #161922;
+  --inset: #07080b;
+  --line: rgb(255 255 255 / 0.085);
+  --line-soft: rgb(255 255 255 / 0.05);
+  --fg: #e6e8ee;
+  --dim: #8d95a6;
+  --primary: #63a4ff;
+  --on-primary: #08101c;
+  --blue: #38bdf8;
+  --accent: #c084fc;
+  --green: #4fd19b;
+  --yellow: #e5bc63;
+  --red: #f27b85;
+  --purple: #a78bfa;
+  --add-bg: rgb(79 209 155 / 0.12);
+  --del-bg: rgb(242 123 133 / 0.12);
+  --shadow: 0 14px 40px rgb(0 0 0 / 0.56);
+  --bubble-assistant-bg: #12141a;
+  --bubble-user-bg: #1b1e26;
+  --bubble-user-fg: #eceff5;
   --bubble-shadow: 0 2px 8px rgb(0 0 0 / 0.24);
   --bubble-user-shadow: 0 2px 10px rgb(0 0 0 / 0.28);
-  --avatar-bg-user: #243854;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 16%, var(--surface));
-  --atmosphere: radial-gradient(70% 42% at 50% 0%, rgb(110 168 255 / 0.055), transparent 72%);
-  --git-lane-0: #6ea8ff;
-  --git-lane-1: #58c98a;
-  --git-lane-2: #e4b563;
-  --git-lane-3: #b89af5;
-  --git-lane-4: #f27b73;
-  --git-lane-5: #56d4dd;
-  --git-lane-6: #f29e74;
-  --git-lane-7: #a3be8c;
+  --avatar-bg-user: #1f2430;
+  --avatar-bg-agent: color-mix(in srgb, var(--primary) 15%, var(--surface));
+  --atmosphere:
+    radial-gradient(1.1px 1.1px at 18% 84%, rgb(255 255 255 / 0.34), transparent),
+    radial-gradient(1.2px 1.2px at 42% 88%, rgb(255 255 255 / 0.28), transparent),
+    radial-gradient(1.1px 1.1px at 67% 82%, rgb(255 255 255 / 0.32), transparent),
+    radial-gradient(1.2px 1.2px at 84% 87%, rgb(255 255 255 / 0.26), transparent),
+    radial-gradient(46% 30% at 16% 104%, rgb(34 211 238 / 0.14), transparent 72%),
+    radial-gradient(48% 32% at 50% 106%, rgb(99 102 241 / 0.16), transparent 74%),
+    radial-gradient(46% 30% at 84% 104%, rgb(236 72 153 / 0.13), transparent 72%);
+  --git-lane-0: #22d3ee;
+  --git-lane-1: #6366f1;
+  --git-lane-2: #ec4899;
+  --git-lane-3: #4fd19b;
+  --git-lane-4: #e5bc63;
+  --git-lane-5: #38bdf8;
+  --git-lane-6: #c084fc;
+  --git-lane-7: #f472b6;
   --mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", monospace;
   --small: 12px;
   --control: 28px;
@@ -55,252 +62,237 @@
   --z-toast: 30;
   color-scheme: dark;
 }
-:root[data-skin="forest"] {
-  --bg: #0d1412;
-  --sidebar: #111a17;
-  --surface: #16211d;
-  --card-inner: #1b2924;
-  --boost: #22332d;
-  --raised: #1a2722;
-  --inset: #090f0d;
-  --line: rgb(216 240 228 / 0.12);
-  --line-soft: rgb(216 240 228 / 0.065);
-  --fg: #e7f0ec;
-  --dim: #88a096;
-  --primary: #62c598;
-  --on-primary: #071912;
-  --blue: #6bb6c9;
-  --accent: #d9b066;
-  --green: #69d198;
-  --yellow: #dfc06c;
-  --red: #e88276;
-  --purple: #a79ee0;
-  --add-bg: rgb(105 209 152 / 0.13);
-  --del-bg: rgb(232 130 118 / 0.12);
-  --shadow: 0 12px 36px rgb(3 10 8 / 0.56);
-  --bubble-assistant-bg: #15201c;
-  --bubble-user-bg: #1f3d33;
-  --bubble-user-fg: #e9f5ef;
-  --bubble-shadow: 0 2px 8px rgb(3 10 8 / 0.28);
-  --bubble-user-shadow: 0 2px 10px rgb(3 10 8 / 0.30);
-  --avatar-bg-user: #224237;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 16%, var(--surface));
-  --atmosphere: radial-gradient(68% 44% at 50% 0%, rgb(98 197 152 / 0.065), transparent 72%);
-  --git-lane-0: #62c598;
-  --git-lane-1: #6bb6c9;
-  --git-lane-2: #d9b066;
-  --git-lane-3: #a79ee0;
-  --git-lane-4: #e88276;
-  --git-lane-5: #5ac4b0;
-  --git-lane-6: #d9a074;
-  --git-lane-7: #9ac98c;
-  color-scheme: dark;
-}
-:root[data-skin="charcoal"] {
-  --bg: #151210;
-  --sidebar: #1b1714;
-  --surface: #221d19;
-  --card-inner: #29231e;
-  --boost: #332b24;
-  --raised: #26201b;
-  --inset: #100e0c;
-  --line: rgb(245 230 212 / 0.12);
-  --line-soft: rgb(245 230 212 / 0.065);
-  --fg: #f3ede4;
-  --dim: #a8998c;
-  --primary: #e29058;
-  --on-primary: #1c1008;
-  --blue: #7cb0c4;
-  --accent: #e5b869;
-  --green: #7fc28d;
-  --yellow: #e8be66;
-  --red: #e57a6d;
-  --purple: #be9cd6;
-  --add-bg: rgb(127 194 141 / 0.13);
-  --del-bg: rgb(229 122 109 / 0.13);
-  --shadow: 0 12px 36px rgb(10 6 4 / 0.56);
-  --bubble-assistant-bg: #201b17;
-  --bubble-user-bg: #3b2a1e;
-  --bubble-user-fg: #f7efe5;
-  --bubble-shadow: 0 2px 8px rgb(10 6 4 / 0.28);
-  --bubble-user-shadow: 0 2px 10px rgb(10 6 4 / 0.30);
-  --avatar-bg-user: #443022;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 17%, var(--surface));
-  --atmosphere: radial-gradient(66% 42% at 50% 0%, rgb(226 144 88 / 0.065), transparent 72%);
-  --git-lane-0: #e29058;
-  --git-lane-1: #7fc28d;
-  --git-lane-2: #e5b869;
-  --git-lane-3: #be9cd6;
-  --git-lane-4: #e57a6d;
-  --git-lane-5: #7cb0c4;
-  --git-lane-6: #d69878;
-  --git-lane-7: #a8bf84;
-  color-scheme: dark;
-}
-:root[data-skin="twilight"] {
-  --bg: #111420;
-  --sidebar: #161a2a;
-  --surface: #1c2135;
-  --card-inner: #232942;
-  --boost: #2b324f;
-  --raised: #20263c;
-  --inset: #0c0f18;
-  --line: rgb(216 226 255 / 0.12);
-  --line-soft: rgb(216 226 255 / 0.065);
-  --fg: #eceffb;
-  --dim: #929bb8;
-  --primary: #58c7d8;
-  --on-primary: #07191d;
-  --blue: #7ab3ff;
-  --accent: #a796f8;
-  --green: #5ed0a0;
-  --yellow: #e8c26b;
-  --red: #f07d8e;
-  --purple: #a796f8;
-  --add-bg: rgb(94 208 160 / 0.13);
-  --del-bg: rgb(240 125 142 / 0.12);
-  --shadow: 0 12px 36px rgb(6 8 18 / 0.56);
-  --bubble-assistant-bg: #1b2033;
-  --bubble-user-bg: #263354;
-  --bubble-user-fg: #eef2ff;
-  --bubble-shadow: 0 2px 8px rgb(6 8 18 / 0.28);
-  --bubble-user-shadow: 0 2px 10px rgb(6 8 18 / 0.30);
-  --avatar-bg-user: #2b395c;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 16%, var(--surface));
+:root[data-skin="aurora"] {
+  --bg: #090c10;
+  --sidebar: #07090d;
+  --surface: #11161d;
+  --card-inner: #161c25;
+  --boost: #1d2632;
+  --raised: #151b24;
+  --inset: #06080b;
+  --line: rgb(215 235 255 / 0.085);
+  --line-soft: rgb(215 235 255 / 0.05);
+  --fg: #e4ebf2;
+  --dim: #8b9bad;
+  --primary: #38bdf8;
+  --on-primary: #06141d;
+  --blue: #5cc8ff;
+  --accent: #2dd4bf;
+  --green: #45d1a8;
+  --yellow: #e2be67;
+  --red: #f07e84;
+  --purple: #818cf8;
+  --add-bg: rgb(69 209 168 / 0.12);
+  --del-bg: rgb(240 126 132 / 0.12);
+  --shadow: 0 14px 40px rgb(0 4 10 / 0.56);
+  --bubble-assistant-bg: #11161d;
+  --bubble-user-bg: #18202a;
+  --bubble-user-fg: #ebf2f8;
+  --bubble-shadow: 0 2px 8px rgb(0 4 10 / 0.25);
+  --bubble-user-shadow: 0 2px 10px rgb(0 4 10 / 0.28);
+  --avatar-bg-user: #1b2633;
+  --avatar-bg-agent: color-mix(in srgb, var(--primary) 15%, var(--surface));
   --atmosphere:
-    radial-gradient(58% 36% at 28% 0%, rgb(167 150 248 / 0.07), transparent 70%),
-    radial-gradient(52% 34% at 76% 0%, rgb(88 199 216 / 0.055), transparent 70%);
-  --git-lane-0: #58c7d8;
-  --git-lane-1: #a796f8;
-  --git-lane-2: #5ed0a0;
-  --git-lane-3: #e8c26b;
-  --git-lane-4: #f07d8e;
-  --git-lane-5: #7ab3ff;
-  --git-lane-6: #c49df5;
-  --git-lane-7: #7ad6c4;
+    radial-gradient(1.1px 1.1px at 20% 85%, rgb(210 245 255 / 0.32), transparent),
+    radial-gradient(1.2px 1.2px at 52% 83%, rgb(210 245 255 / 0.26), transparent),
+    radial-gradient(1.1px 1.1px at 78% 87%, rgb(210 245 255 / 0.28), transparent),
+    radial-gradient(46% 30% at 16% 104%, rgb(45 212 191 / 0.14), transparent 72%),
+    radial-gradient(48% 32% at 50% 106%, rgb(56 189 248 / 0.15), transparent 74%),
+    radial-gradient(46% 30% at 84% 104%, rgb(129 140 248 / 0.13), transparent 72%);
+  --git-lane-0: #2dd4bf;
+  --git-lane-1: #38bdf8;
+  --git-lane-2: #818cf8;
+  --git-lane-3: #45d1a8;
+  --git-lane-4: #e2be67;
+  --git-lane-5: #f07e84;
+  --git-lane-6: #67e8f9;
+  --git-lane-7: #a5b4fc;
   color-scheme: dark;
 }
-:root[data-theme="light"] {
-  --bg: #f6f2ea;
-  --sidebar: #ede7db;
-  --surface: #fcfaf5;
-  --card-inner: #f1ece2;
-  --boost: #e4dccd;
-  --raised: #fefcf8;
-  --inset: #eae3d5;
-  --line: rgb(58 46 31 / 0.13);
-  --line-soft: rgb(58 46 31 / 0.075);
-  --fg: #241f18;
-  --dim: #665d50;
-  --primary: #2a5c8a;
-  --on-primary: #ffffff;
-  --blue: #235380;
-  --accent: #a1661d;
-  --green: #2c7348;
-  --yellow: #8f6308;
-  --red: #ad3a2f;
-  --purple: #6b4e9b;
-  --add-bg: rgb(44 115 72 / 0.10);
-  --del-bg: rgb(173 58 47 / 0.09);
-  --shadow: 0 12px 32px rgb(46 36 22 / 0.13);
-  --bubble-assistant-bg: #fcfaf5;
-  --bubble-user-bg: #e1e8f0;
-  --bubble-user-fg: #1b2430;
-  --bubble-shadow: 0 1px 4px rgb(46 36 22 / 0.06);
-  --bubble-user-shadow: 0 1px 5px rgb(42 92 138 / 0.11);
-  --avatar-bg-user: #d4dfec;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 11%, #fcfaf5);
-  --atmosphere: radial-gradient(70% 42% at 50% 0%, rgb(185 154 102 / 0.085), transparent 72%);
-  --git-lane-0: #2a5c8a;
-  --git-lane-1: #2c7348;
-  --git-lane-2: #a1661d;
-  --git-lane-3: #6b4e9b;
-  --git-lane-4: #ad3a2f;
-  --git-lane-5: #1f7488;
-  --git-lane-6: #b85d2e;
-  --git-lane-7: #537039;
-  color-scheme: light;
+:root[data-skin="dusk"] {
+  --bg: #0c0b0b;
+  --sidebar: #090808;
+  --surface: #151313;
+  --card-inner: #1c1919;
+  --boost: #262221;
+  --raised: #1a1717;
+  --inset: #080707;
+  --line: rgb(255 240 228 / 0.085);
+  --line-soft: rgb(255 240 228 / 0.05);
+  --fg: #edeae6;
+  --dim: #9d958e;
+  --primary: #f59e0b;
+  --on-primary: #1a1004;
+  --blue: #7cb4d4;
+  --accent: #fb7185;
+  --green: #6bc490;
+  --yellow: #f0be5c;
+  --red: #f27c7c;
+  --purple: #a78bfa;
+  --add-bg: rgb(107 196 144 / 0.12);
+  --del-bg: rgb(242 124 124 / 0.12);
+  --shadow: 0 14px 40px rgb(8 4 2 / 0.56);
+  --bubble-assistant-bg: #151313;
+  --bubble-user-bg: #211d1c;
+  --bubble-user-fg: #f3efe9;
+  --bubble-shadow: 0 2px 8px rgb(8 4 2 / 0.25);
+  --bubble-user-shadow: 0 2px 10px rgb(8 4 2 / 0.28);
+  --avatar-bg-user: #2b2422;
+  --avatar-bg-agent: color-mix(in srgb, var(--primary) 15%, var(--surface));
+  --atmosphere:
+    radial-gradient(1.1px 1.1px at 22% 84%, rgb(255 236 210 / 0.30), transparent),
+    radial-gradient(1.2px 1.2px at 56% 87%, rgb(255 236 210 / 0.26), transparent),
+    radial-gradient(1.1px 1.1px at 80% 82%, rgb(255 236 210 / 0.28), transparent),
+    radial-gradient(46% 30% at 16% 104%, rgb(245 158 11 / 0.13), transparent 72%),
+    radial-gradient(48% 32% at 50% 106%, rgb(251 113 133 / 0.13), transparent 74%),
+    radial-gradient(46% 30% at 84% 104%, rgb(139 92 246 / 0.14), transparent 72%);
+  --git-lane-0: #f59e0b;
+  --git-lane-1: #fb7185;
+  --git-lane-2: #a78bfa;
+  --git-lane-3: #6bc490;
+  --git-lane-4: #7cb4d4;
+  --git-lane-5: #f0be5c;
+  --git-lane-6: #fda4af;
+  --git-lane-7: #c4b5fd;
+  color-scheme: dark;
 }
-:root[data-skin="oat"] {
-  --bg: #f6f2ea;
-  --sidebar: #ede7db;
-  --surface: #fcfaf5;
-  --card-inner: #f1ece2;
-  --boost: #e4dccd;
-  --raised: #fefcf8;
-  --inset: #eae3d5;
-  --line: rgb(58 46 31 / 0.13);
-  --line-soft: rgb(58 46 31 / 0.075);
-  --fg: #241f18;
-  --dim: #665d50;
-  --primary: #2a5c8a;
-  --on-primary: #ffffff;
-  --blue: #235380;
-  --accent: #a1661d;
-  --green: #2c7348;
-  --yellow: #8f6308;
-  --red: #ad3a2f;
-  --purple: #6b4e9b;
-  --add-bg: rgb(44 115 72 / 0.10);
-  --del-bg: rgb(173 58 47 / 0.09);
-  --shadow: 0 12px 32px rgb(46 36 22 / 0.13);
-  --bubble-assistant-bg: #fcfaf5;
-  --bubble-user-bg: #e1e8f0;
-  --bubble-user-fg: #1b2430;
-  --bubble-shadow: 0 1px 4px rgb(46 36 22 / 0.06);
-  --bubble-user-shadow: 0 1px 5px rgb(42 92 138 / 0.11);
-  --avatar-bg-user: #d4dfec;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 11%, #fcfaf5);
-  --atmosphere: radial-gradient(70% 42% at 50% 0%, rgb(185 154 102 / 0.085), transparent 72%);
-  --git-lane-0: #2a5c8a;
-  --git-lane-1: #2c7348;
-  --git-lane-2: #a1661d;
-  --git-lane-3: #6b4e9b;
-  --git-lane-4: #ad3a2f;
-  --git-lane-5: #1f7488;
-  --git-lane-6: #b85d2e;
-  --git-lane-7: #537039;
-  color-scheme: light;
+:root[data-skin="jade"] {
+  --bg: #090c0a;
+  --sidebar: #070908;
+  --surface: #111613;
+  --card-inner: #161d19;
+  --boost: #1e2822;
+  --raised: #151c18;
+  --inset: #060807;
+  --line: rgb(220 255 235 / 0.085);
+  --line-soft: rgb(220 255 235 / 0.05);
+  --fg: #e5ede8;
+  --dim: #8c9d93;
+  --primary: #10b981;
+  --on-primary: #041911;
+  --blue: #38bdf8;
+  --accent: #06b6d4;
+  --green: #34d399;
+  --yellow: #d9c15c;
+  --red: #eb7f78;
+  --purple: #9e95e6;
+  --add-bg: rgb(52 211 153 / 0.12);
+  --del-bg: rgb(235 127 120 / 0.12);
+  --shadow: 0 14px 40px rgb(2 10 6 / 0.56);
+  --bubble-assistant-bg: #111613;
+  --bubble-user-bg: #18211c;
+  --bubble-user-fg: #ebf3ee;
+  --bubble-shadow: 0 2px 8px rgb(2 10 6 / 0.25);
+  --bubble-user-shadow: 0 2px 10px rgb(2 10 6 / 0.28);
+  --avatar-bg-user: #1d2b24;
+  --avatar-bg-agent: color-mix(in srgb, var(--primary) 15%, var(--surface));
+  --atmosphere:
+    radial-gradient(1.1px 1.1px at 19% 85%, rgb(215 255 230 / 0.28), transparent),
+    radial-gradient(1.2px 1.2px at 49% 88%, rgb(215 255 230 / 0.24), transparent),
+    radial-gradient(1.1px 1.1px at 77% 83%, rgb(215 255 230 / 0.26), transparent),
+    radial-gradient(46% 30% at 16% 104%, rgb(16 185 129 / 0.14), transparent 72%),
+    radial-gradient(48% 32% at 50% 106%, rgb(6 182 212 / 0.13), transparent 74%),
+    radial-gradient(46% 30% at 84% 104%, rgb(163 230 53 / 0.10), transparent 72%);
+  --git-lane-0: #10b981;
+  --git-lane-1: #06b6d4;
+  --git-lane-2: #a3e635;
+  --git-lane-3: #9e95e6;
+  --git-lane-4: #eb7f78;
+  --git-lane-5: #34d399;
+  --git-lane-6: #38bdf8;
+  --git-lane-7: #d9c15c;
+  color-scheme: dark;
 }
-:root[data-skin="celadon"] {
-  --bg: #edf3f1;
-  --sidebar: #e2ece8;
-  --surface: #f7fbf9;
-  --card-inner: #e9f1ee;
-  --boost: #d7e5e0;
-  --raised: #fafdfc;
-  --inset: #dfeae6;
-  --line: rgb(20 56 48 / 0.13);
-  --line-soft: rgb(20 56 48 / 0.075);
-  --fg: #162622;
-  --dim: #46625b;
-  --primary: #166d60;
+:root[data-skin="amethyst"] {
+  --bg: #0b0a0f;
+  --sidebar: #08070c;
+  --surface: #13121b;
+  --card-inner: #191724;
+  --boost: #222031;
+  --raised: #171622;
+  --inset: #07060a;
+  --line: rgb(235 225 255 / 0.085);
+  --line-soft: rgb(235 225 255 / 0.05);
+  --fg: #eae8f3;
+  --dim: #9590a8;
+  --primary: #a855f7;
+  --on-primary: #140824;
+  --blue: #60a5fa;
+  --accent: #f472b6;
+  --green: #4fd1a5;
+  --yellow: #e6c269;
+  --red: #f27d92;
+  --purple: #c084fc;
+  --add-bg: rgb(79 209 165 / 0.12);
+  --del-bg: rgb(242 125 146 / 0.12);
+  --shadow: 0 14px 40px rgb(5 3 12 / 0.56);
+  --bubble-assistant-bg: #13121b;
+  --bubble-user-bg: #1d1b28;
+  --bubble-user-fg: #f0eef8;
+  --bubble-shadow: 0 2px 8px rgb(5 3 12 / 0.25);
+  --bubble-user-shadow: 0 2px 10px rgb(5 3 12 / 0.28);
+  --avatar-bg-user: #252236;
+  --avatar-bg-agent: color-mix(in srgb, var(--primary) 15%, var(--surface));
+  --atmosphere:
+    radial-gradient(1.1px 1.1px at 17% 84%, rgb(240 230 255 / 0.34), transparent),
+    radial-gradient(1.2px 1.2px at 48% 87%, rgb(240 230 255 / 0.28), transparent),
+    radial-gradient(1.1px 1.1px at 79% 82%, rgb(240 230 255 / 0.30), transparent),
+    radial-gradient(46% 30% at 16% 104%, rgb(168 85 247 / 0.15), transparent 72%),
+    radial-gradient(48% 32% at 50% 106%, rgb(59 130 246 / 0.14), transparent 74%),
+    radial-gradient(46% 30% at 84% 104%, rgb(244 114 182 / 0.13), transparent 72%);
+  --git-lane-0: #a855f7;
+  --git-lane-1: #60a5fa;
+  --git-lane-2: #f472b6;
+  --git-lane-3: #4fd1a5;
+  --git-lane-4: #e6c269;
+  --git-lane-5: #c084fc;
+  --git-lane-6: #818cf8;
+  --git-lane-7: #fb7185;
+  color-scheme: dark;
+}
+:root[data-theme="light"],
+:root[data-skin="prism"] {
+  --bg: #fafafa;
+  --sidebar: #f3f4f6;
+  --surface: #ffffff;
+  --card-inner: #f4f6f9;
+  --boost: #e8ecf2;
+  --raised: #ffffff;
+  --inset: #eef0f4;
+  --line: rgb(15 23 42 / 0.10);
+  --line-soft: rgb(15 23 42 / 0.06);
+  --fg: #181a20;
+  --dim: #5c6373;
+  --primary: #4f46e5;
   --on-primary: #ffffff;
-  --blue: #1f6885;
-  --accent: #916419;
-  --green: #1d754e;
-  --yellow: #855e0a;
-  --red: #ad3737;
-  --purple: #5c4d94;
-  --add-bg: rgb(29 117 78 / 0.10);
-  --del-bg: rgb(173 55 55 / 0.09);
-  --shadow: 0 12px 32px rgb(16 48 40 / 0.13);
-  --bubble-assistant-bg: #f7fbf9;
-  --bubble-user-bg: #d6ebe4;
-  --bubble-user-fg: #112a24;
-  --bubble-shadow: 0 1px 4px rgb(16 48 40 / 0.06);
-  --bubble-user-shadow: 0 1px 5px rgb(22 109 96 / 0.12);
-  --avatar-bg-user: #c7e3d9;
-  --avatar-bg-agent: color-mix(in srgb, var(--primary) 11%, #f7fbf9);
-  --atmosphere: radial-gradient(70% 44% at 50% 0%, rgb(22 109 96 / 0.07), transparent 72%);
-  --git-lane-0: #166d60;
-  --git-lane-1: #1f6885;
-  --git-lane-2: #916419;
-  --git-lane-3: #5c4d94;
-  --git-lane-4: #ad3737;
-  --git-lane-5: #1d754e;
-  --git-lane-6: #9e5c30;
-  --git-lane-7: #437054;
+  --blue: #0284c7;
+  --accent: #db2777;
+  --green: #059669;
+  --yellow: #b45309;
+  --red: #dc2626;
+  --purple: #7c3aed;
+  --add-bg: rgb(5 150 105 / 0.10);
+  --del-bg: rgb(220 38 38 / 0.09);
+  --shadow: 0 12px 32px rgb(15 23 42 / 0.10);
+  --bubble-assistant-bg: #ffffff;
+  --bubble-user-bg: #eff2f7;
+  --bubble-user-fg: #181a20;
+  --bubble-shadow: 0 1px 4px rgb(15 23 42 / 0.05);
+  --bubble-user-shadow: 0 1px 5px rgb(15 23 42 / 0.07);
+  --avatar-bg-user: #e4e9f2;
+  --avatar-bg-agent: color-mix(in srgb, var(--primary) 10%, #ffffff);
+  --atmosphere:
+    radial-gradient(46% 28% at 16% 104%, rgb(14 165 233 / 0.11), transparent 72%),
+    radial-gradient(48% 30% at 50% 106%, rgb(139 92 246 / 0.10), transparent 74%),
+    radial-gradient(46% 28% at 84% 104%, rgb(244 63 94 / 0.09), transparent 72%);
+  --git-lane-0: #0284c7;
+  --git-lane-1: #7c3aed;
+  --git-lane-2: #db2777;
+  --git-lane-3: #059669;
+  --git-lane-4: #d97706;
+  --git-lane-5: #4f46e5;
+  --git-lane-6: #0d9488;
+  --git-lane-7: #e11d48;
   color-scheme: light;
 }
 
@@ -3037,9 +3029,11 @@ summary { cursor: pointer; }
 .composer-box {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   padding: 12px 12px 9px 16px;
-  box-shadow: 0 6px 28px rgb(0 0 0 / .28);
+  box-shadow: 0 8px 30px rgb(0 0 0 / .28);
   transition: border-color .16s ease, box-shadow .16s ease;
 }
 :root[data-theme="light"] .composer-box {
