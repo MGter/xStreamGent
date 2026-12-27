@@ -180,6 +180,9 @@ def record_user_choice(
     outcome: str,
     latency_ms: int | None = None,
     followed_recommended: bool | None = None,
+    similarity: float | None = None,
+    closest_direction: str | None = None,
+    ignore_reason: str | None = None,
     history_path: Path | None = None,
 ) -> dict[str, Any]:
     """同时写入当前会话 JSONL（供 SessionTree 展示）和全局 choice-history.jsonl（供用户审计）。"""
@@ -220,6 +223,12 @@ def record_user_choice(
         record["latency_ms"] = int(latency_ms)
     if followed_recommended is not None:
         record["followed_recommended"] = bool(followed_recommended)
+    if similarity is not None:
+        record["similarity"] = round(float(similarity), 4)
+    if closest_direction:
+        record["closest_direction"] = str(closest_direction)
+    if ignore_reason:
+        record["ignore_reason"] = str(ignore_reason)
 
     append_audit = getattr(session, "append_audit_event", None)
     if callable(append_audit):

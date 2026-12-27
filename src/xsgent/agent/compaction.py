@@ -509,6 +509,19 @@ async def compact_session(
     except ValueError as exc:
         raise CompactionError(f"写入压缩检查点失败：{exc}") from exc
 
+    from xsgent.agent.trace_audit import record_trace_event
+
+    record_trace_event(
+        session,
+        "compaction/completed",
+        trigger=trigger,
+        summarized_messages=len(prefix),
+        kept_messages=len(kept),
+        summary_chars=len(summary),
+        boundary=new_boundary,
+        duration_ms=elapsed_ms,
+        total_tokens=usage.total_tokens if usage is not None else None,
+    )
     return CompactionResult(
         summarized_messages=len(prefix),
         kept_messages=len(kept),

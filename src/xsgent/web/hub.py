@@ -1303,7 +1303,7 @@ class Hub:
         view.active_inbox_item = inbox_item_id
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
         self._record_suggestion_choice(view, text)
-        self._cancel_suggestions(view)
+        self._cancel_suggestions(view, reason="sent")
         view.task = self._spawn(
             self._run_input(
                 view,
@@ -1426,16 +1426,33 @@ class Hub:
         clean = text.strip()
         if not clean or clean.startswith("/") or not view.suggestion_items:
             return
+        from xsgent.agent.trace_audit import (
+            REWRITE_SIMILARITY_THRESHOLD,
+            suggestion_similarity,
+        )
+
         options = list(view.suggestion_items)
         selected_index: int | None = None
         direction = "custom"
         outcome = "custom"
+        similarity: float | None = None
+        closest_direction: str | None = None
         for idx, opt in enumerate(options):
             if str(opt.get("text") or "").strip() == clean:
                 selected_index = idx
                 direction = str(opt.get("direction") or "execute")
                 outcome = "picked"
+                similarity = 1.0
+                closest_direction = direction
                 break
+        if outcome != "picked":
+            best_idx, best_ratio = suggestion_similarity(clean, options)
+            similarity = best_ratio
+            if best_idx is not None:
+                closest_direction = str(options[best_idx].get("direction") or "execute")
+                if best_ratio >= REWRITE_SIMILARITY_THRESHOLD:
+                    outcome = "rewritten"
+                    direction = closest_direction
         latency_ms: int | None = None
         if view.suggestions_shown_at is not None:
             latency_ms = max(0, round((time.monotonic() - view.suggestions_shown_at) * 1000))
@@ -1448,6 +1465,8 @@ class Hub:
             direction=direction,
             outcome=outcome,
             latency_ms=latency_ms,
+            similarity=similarity,
+            closest_direction=closest_direction,
         )
         spec = DIRECTIONS.get(str(record.get("direction") or "custom")) or DIRECTIONS["custom"]
         self._publish(
@@ -1492,10 +1511,25 @@ class Hub:
         self._publish(view, {"type": "meta", "meta": self._meta(view)})
 
     @staticmethod
-    def _cancel_suggestions(view: View) -> None:
+    def _cancel_suggestions(view: View, *, reason: str = "dismissed") -> None:
         if view.suggest_task is not None:
             view.suggest_task.cancel()
             view.suggest_task = None
+        if reason != "sent" and view.suggestion_items:
+            latency_ms: int | None = None
+            if view.suggestions_shown_at is not None:
+                latency_ms = max(0, round((time.monotonic() - view.suggestions_shown_at) * 1000))
+            record_user_choice(
+                view.session,
+                source="suggest",
+                options=list(view.suggestion_items),
+                selected_text="",
+                selected_index=None,
+                direction="custom",
+                outcome="ignored",
+                latency_ms=latency_ms,
+                ignore_reason=reason,
+            )
         view.suggestions = []
         view.suggestion_items = []
         view.suggestions_shown_at = None
@@ -2441,9 +2475,23 @@ class Hub:
 
     async def _run_schedule(self, task_id: str, *, manual: bool) -> None:
         if task_id in self._running_schedules:
+            from xsgent.agent.trace_audit import append_global_trace
+
+            append_global_trace(
+                "schedule/skipped",
+                task_id=task_id,
+                reason="already_running",
+            )
             return
         self._running_schedules.add(task_id)
         now = time.time()
+        from xsgent.agent.trace_audit import append_global_trace
+
+        append_global_trace(
+            "schedule/triggered",
+            task_id=task_id,
+            manual=bool(manual),
+        )
 
         def _mark_running(
             tasks: list[sched.ScheduleTask],

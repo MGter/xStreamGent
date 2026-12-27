@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future as ConcurrentFuture
@@ -532,6 +533,7 @@ class RemoteWorkspace:
         return self._host_command
 
     async def _connect(self) -> None:
+        _conn_started = time.monotonic()
         argv = await asyncio.to_thread(self._command)
         _log.info("远程宿主启动：%s", self.target.display())
         self._stderr.clear()
@@ -560,6 +562,15 @@ class RemoteWorkspace:
         except (TimeoutError, RemoteError, _RemoteCallError) as exc:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
+            from xsgent.agent.trace_audit import append_global_trace
+
+            append_global_trace(
+                "remote/connect",
+                target=self.target.display(),
+                ok=False,
+                duration_ms=max(0, round((time.monotonic() - _conn_started) * 1000)),
+                error=str(exc)[:160],
+            )
             raise RemoteError(f"远端宿主没有正常启动：{exc}{self._stderr_tail()}") from exc
         if hello.get("protocol") != PROTOCOL_VERSION:
             proc.kill()
@@ -567,6 +578,14 @@ class RemoteWorkspace:
                 f"远端宿主协议版本 {hello.get('protocol')} 与本地 {PROTOCOL_VERSION} 不一致"
             )
         self.hello = dict(hello)
+        from xsgent.agent.trace_audit import append_global_trace
+
+        append_global_trace(
+            "remote/connect",
+            target=self.target.display(),
+            ok=True,
+            duration_ms=max(0, round((time.monotonic() - _conn_started) * 1000)),
+        )
 
     def _stderr_tail(self) -> str:
         lines = [line for line in self._stderr if line.strip()]

@@ -203,6 +203,17 @@ def recover_interrupted_session(
             payload["interrupted_turn_id"] = interrupted.turn_id
             payload["interrupted_request_id"] = interrupted.request_id
         session.record_telemetry("session/recovered", payload)
+        from xsgent.agent.trace_audit import record_trace_event
+
+        record_trace_event(
+            session,
+            "recovery/attempted",
+            reason="interrupted",
+            repaired_call_ids=repaired_ids,
+            unknown_call_ids=unknown_ids,
+            repaired_count=len(repaired_ids),
+            unknown_count=len(unknown_ids),
+        )
 
     return RecoveryReport(
         repaired_call_ids=tuple(repaired_ids),

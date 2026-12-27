@@ -678,6 +678,36 @@ def create_app(
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def audit_traces_data(request: Request) -> Response:
+        """返回全链路运行轨迹审计（建议曝光/改写、压缩、截断、推理策略、MCP、恢复、定时任务、远端/沙箱）。"""
+        if not auth.allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            from xsgent.agent.choices import load_choice_history
+            from xsgent.agent.trace_audit import build_lifecycle_traces_audit
+            from xsgent.app.audit import parse_since_days
+
+            since = request.query_params.get("since", "30d")
+            days = None if since == "all" else parse_since_days(since)
+            session_id = request.query_params.get("session", "").strip()
+
+            def _build() -> dict[str, Any]:
+                sess_events = (
+                    hub.store.read_events(session_id)
+                    if session_id and hub.store.exists(session_id)
+                    else []
+                )
+                return build_lifecycle_traces_audit(
+                    session_events=sess_events,
+                    choice_events=load_choice_history(days=days),
+                    since_days=days,
+                )
+
+            data = await asyncio.to_thread(_build)
+            return JSONResponse(data)
+        except _USER_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def audit_review_route(request: Request) -> Response:
         """记录人工审计结论（独立写入 audit-review.json）。"""
         if not auth.allowed(request) or not _same_origin(request):
@@ -1017,6 +1047,7 @@ def create_app(
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),
             Route("/api/audit/choices", audit_choices_data),
+            Route("/api/audit/traces", audit_traces_data),
             Route("/api/audit/compare", audit_compare_data),
             Route("/api/audit/review", audit_review_route, methods=["POST"]),
             Route("/api/audit/to-eval", audit_to_eval_route, methods=["POST"]),

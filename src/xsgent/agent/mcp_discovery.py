@@ -195,6 +195,15 @@ def discovery_registry(
             result["hint"] = (
                 "以上为精简目录；精确查单个工具名或传 include_schema=true 获取完整参数 schema"
             )
+        from xsgent.agent.trace_audit import append_global_trace
+
+        append_global_trace(
+            "mcp/discovery",
+            action="search",
+            query=str(args.query or "")[:120],
+            found_count=len(result.get("tools") or ()),
+            ok=True,
+        )
         return json.dumps(result, ensure_ascii=False)
 
     return registry.fork(
@@ -237,6 +246,15 @@ def resolve_mcp_call_with_meta(
         "target_source": target.source,
         "is_deferred_builtin": args.name in DEFERRED_BUILTIN_TOOLS,
     }
+    from xsgent.agent.trace_audit import append_global_trace
+
+    append_global_trace(
+        "mcp/discovery",
+        action="call",
+        target_tool=args.name,
+        target_source=target.source,
+        ok=True,
+    )
     resolved = replace(
         call, name=target.name, arguments=json.dumps(args.arguments, ensure_ascii=False)
     )
