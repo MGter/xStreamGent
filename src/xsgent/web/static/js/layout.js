@@ -43,6 +43,8 @@ export class Layout {
   #mergeOnCenter;
   #defaultAsTab;
   #folderTabs;
+  #onAddTab;
+  #renderCornerActions;
   #persist;
   #onSave;
   #suppressSave = false;
@@ -62,6 +64,8 @@ export class Layout {
     mergeOnCenter = false,
     defaultAsTab = false,
     folderTabs = false,
+    onAddTab = null,
+    renderCornerActions = null,
     persist = true,
     onSave = null,
     key = "layout2",
@@ -76,6 +80,8 @@ export class Layout {
     this.#mergeOnCenter = mergeOnCenter;
     this.#defaultAsTab = defaultAsTab;
     this.#folderTabs = folderTabs;
+    this.#onAddTab = onAddTab;
+    this.#renderCornerActions = renderCornerActions;
     this.#persist = persist;
     this.#onSave = onSave;
     this.key = key;
@@ -607,15 +613,25 @@ export class Layout {
       (event) => { event.stopPropagation(); this.toggleMaximize(activeId); }
     );
 
+    const addTabBtn = this.#onAddTab
+      ? iconButton("plus", "新增标签页", (event) => {
+        event.stopPropagation();
+        this.#onAddTab(activeId, groupNode);
+      }, "inspector-add pane-tab-add")
+      : null;
+
+    const cornerActions = this.#renderCornerActions?.(activeId, groupNode) ?? [];
+
     const head = h("div.pane-head.pane-head-tabs.pane-head-folder", {
       draggable: isSingle && many && !this.solo,
       title: isSingle && many && !this.solo ? "拖动到边缘可拆分，拖到其他面板中间可合并为标签页" : "",
     },
-      h("div.pane-tab-strip", {}, ...tabs),
+      h("div.pane-tab-strip", {}, ...tabs, addTabBtn),
       h("span.spacer"),
       ...(activePane.instance.tools?.() ?? []),
       dupBtn,
-      this.panes.size > ids.length && !this.solo ? maxBtn : null);
+      this.panes.size > ids.length && !this.solo ? maxBtn : null,
+      ...cornerActions);
 
     if (isSingle && many && !this.solo) this.#bindDrag(head, activeId);
     return head;

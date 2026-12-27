@@ -699,6 +699,20 @@ function runAction(id, options = null) {
 
 addEventListener("keydown", (event) => {
   if (!state.hello || event.isComposing || event.target.dataset?.recording) return;
+  if (
+    event.key === "Escape"
+    && ui.rightMax
+    && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey
+    && !event.repeat
+    && !hintsOpen()
+    && !document.querySelector("dialog[open]")
+    && !event.target.closest?.(".menu")
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    setRightMax(false);
+    return;
+  }
   const key = keyName(event);
   const inTerminal = Boolean(event.target.closest?.(".term .screen"));
   const action = Object.keys(state.keys).find((id) => state.keys[id] === key);

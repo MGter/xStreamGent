@@ -463,21 +463,19 @@ export class Inspector {
     return { open: entry.open, layoutChanged: currentSig !== targetSig };
   }
 
-  build() {
-    this.addBtn = iconButton("plus", "新增右侧总览标签页", () => this.addLauncher());
-    this.addBtn.classList.add("inspector-add");
-    this.maxBtn = iconButton("maximize", "展开右侧栏", () => this.onToggleMaximize());
-    this.closeBtn = iconButton("close", "收起右侧栏", () => this.onCollapse({ returnFocus: true }));
-    this.top = h("div.inspector-top", {},
-      h("span.inspector-label", {}, "面板"),
-      h("span.spacer"),
-      this.addBtn,
-      this.maxBtn,
-      this.closeBtn);
+  #createFullscreenBtn() {
+    const label = this.maximized ? "退出全屏（Esc）" : "全屏显示面板";
+    const btn = iconButton(this.maximized ? "restore" : "maximize", label, (event) => {
+      event.stopPropagation();
+      this.onToggleMaximize?.();
+    }, "inspector-fullscreen-btn");
+    return btn;
+  }
 
+  build() {
     this.layoutHost = h("div.inspector-layout");
     this.body = h("div.inspector-body", {}, this.layoutHost);
-    this.host.replaceChildren(this.top, this.body);
+    this.host.replaceChildren(this.body);
 
     const allTypes = {
       ...this.baseTypes,
@@ -497,6 +495,8 @@ export class Inspector {
       mergeOnCenter: true,
       defaultAsTab: true,
       folderTabs: true,
+      onAddTab: () => this.addLauncher(),
+      renderCornerActions: () => [this.#createFullscreenBtn()],
       persist: false,
       onSave: () => this.#persistCurrent(),
       onChange: () => {
@@ -532,16 +532,19 @@ export class Inspector {
     if (hintsOpen() || document.querySelector("dialog[open]")) return;
     const target = event.target;
     if (!(target instanceof Element)) return;
-    if (target.dataset?.recording || target.closest?.(".term .screen, .menu")) return;
+    if (target.dataset?.recording || target.closest?.(".menu")) return;
+    if (this.maximized) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.onToggleMaximize?.();
+      return;
+    }
+    if (target.closest?.(".term .screen")) return;
     if (isEditable(target)) return;
     const paneId = target.closest(".pane")?.dataset.pane || this.layout.active;
     const pane = paneId ? this.layout.panes.get(paneId) : null;
     event.preventDefault();
     event.stopPropagation();
-    if (this.maximized) {
-      this.onToggleMaximize?.();
-      return;
-    }
     if (this.layout.panes.size > 1 && pane) {
       this.layout.remove(pane.id, { focusContent: false });
       const next = this.layout.panes.get(this.layout.active);
@@ -1282,8 +1285,11 @@ export class Inspector {
   setMaximized(value) {
     this.maximized = Boolean(value);
     this.host.classList.toggle("maximized", this.maximized);
-    this.maxBtn.replaceChildren(icon(this.maximized ? "restore" : "maximize"));
-    this.maxBtn.title = this.maxBtn.ariaLabel = this.maximized ? "还原右侧栏" : "展开右侧栏";
+    const label = this.maximized ? "退出全屏（Esc）" : "全屏显示面板";
+    for (const btn of this.host.querySelectorAll(".inspector-fullscreen-btn")) {
+      btn.replaceChildren(icon(this.maximized ? "restore" : "maximize"));
+      btn.title = btn.ariaLabel = label;
+    }
   }
 
   /** 在右侧内部添加或定位某个面板（不会影响中间对话窗）。 */

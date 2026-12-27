@@ -36,9 +36,9 @@
     radial-gradient(1.2px 1.2px at 42% 88%, rgb(255 255 255 / 0.28), transparent),
     radial-gradient(1.1px 1.1px at 67% 82%, rgb(255 255 255 / 0.32), transparent),
     radial-gradient(1.2px 1.2px at 84% 87%, rgb(255 255 255 / 0.26), transparent),
-    radial-gradient(46% 30% at 16% 104%, rgb(34 211 238 / 0.14), transparent 72%),
-    radial-gradient(48% 32% at 50% 106%, rgb(99 102 241 / 0.16), transparent 74%),
-    radial-gradient(46% 30% at 84% 104%, rgb(236 72 153 / 0.13), transparent 72%);
+    radial-gradient(56% 42% at 15% 98%, rgb(34 211 238 / 0.22), transparent 74%),
+    radial-gradient(58% 46% at 50% 100%, rgb(99 102 241 / 0.25), transparent 76%),
+    radial-gradient(56% 42% at 85% 98%, rgb(236 72 153 / 0.20), transparent 74%);
   --git-lane-0: #22d3ee;
   --git-lane-1: #6366f1;
   --git-lane-2: #ec4899;
@@ -96,9 +96,9 @@
     radial-gradient(1.1px 1.1px at 20% 85%, rgb(210 245 255 / 0.32), transparent),
     radial-gradient(1.2px 1.2px at 52% 83%, rgb(210 245 255 / 0.26), transparent),
     radial-gradient(1.1px 1.1px at 78% 87%, rgb(210 245 255 / 0.28), transparent),
-    radial-gradient(46% 30% at 16% 104%, rgb(45 212 191 / 0.14), transparent 72%),
-    radial-gradient(48% 32% at 50% 106%, rgb(56 189 248 / 0.15), transparent 74%),
-    radial-gradient(46% 30% at 84% 104%, rgb(129 140 248 / 0.13), transparent 72%);
+    radial-gradient(56% 42% at 15% 98%, rgb(45 212 191 / 0.22), transparent 74%),
+    radial-gradient(58% 46% at 50% 100%, rgb(56 189 248 / 0.24), transparent 76%),
+    radial-gradient(56% 42% at 85% 98%, rgb(129 140 248 / 0.21), transparent 74%);
   --git-lane-0: #2dd4bf;
   --git-lane-1: #38bdf8;
   --git-lane-2: #818cf8;
@@ -143,9 +143,9 @@
     radial-gradient(1.1px 1.1px at 22% 84%, rgb(255 236 210 / 0.30), transparent),
     radial-gradient(1.2px 1.2px at 56% 87%, rgb(255 236 210 / 0.26), transparent),
     radial-gradient(1.1px 1.1px at 80% 82%, rgb(255 236 210 / 0.28), transparent),
-    radial-gradient(46% 30% at 16% 104%, rgb(245 158 11 / 0.13), transparent 72%),
-    radial-gradient(48% 32% at 50% 106%, rgb(251 113 133 / 0.13), transparent 74%),
-    radial-gradient(46% 30% at 84% 104%, rgb(139 92 246 / 0.14), transparent 72%);
+    radial-gradient(56% 42% at 15% 98%, rgb(245 158 11 / 0.21), transparent 74%),
+    radial-gradient(58% 46% at 50% 100%, rgb(251 113 133 / 0.21), transparent 76%),
+    radial-gradient(56% 42% at 85% 98%, rgb(139 92 246 / 0.22), transparent 74%);
   --git-lane-0: #f59e0b;
   --git-lane-1: #fb7185;
   --git-lane-2: #a78bfa;
@@ -190,9 +190,9 @@
     radial-gradient(1.1px 1.1px at 19% 85%, rgb(215 255 230 / 0.28), transparent),
     radial-gradient(1.2px 1.2px at 49% 88%, rgb(215 255 230 / 0.24), transparent),
     radial-gradient(1.1px 1.1px at 77% 83%, rgb(215 255 230 / 0.26), transparent),
-    radial-gradient(46% 30% at 16% 104%, rgb(16 185 129 / 0.14), transparent 72%),
-    radial-gradient(48% 32% at 50% 106%, rgb(6 182 212 / 0.13), transparent 74%),
-    radial-gradient(46% 30% at 84% 104%, rgb(163 230 53 / 0.10), transparent 72%);
+    radial-gradient(56% 42% at 15% 98%, rgb(16 185 129 / 0.22), transparent 74%),
+    radial-gradient(58% 46% at 50% 100%, rgb(6 182 212 / 0.21), transparent 76%),
+    radial-gradient(56% 42% at 85% 98%, rgb(163 230 53 / 0.16), transparent 74%);
   --git-lane-0: #10b981;
   --git-lane-1: #06b6d4;
   --git-lane-2: #a3e635;
@@ -237,9 +237,9 @@
     radial-gradient(1.1px 1.1px at 17% 84%, rgb(240 230 255 / 0.34), transparent),
     radial-gradient(1.2px 1.2px at 48% 87%, rgb(240 230 255 / 0.28), transparent),
     radial-gradient(1.1px 1.1px at 79% 82%, rgb(240 230 255 / 0.30), transparent),
-    radial-gradient(46% 30% at 16% 104%, rgb(168 85 247 / 0.15), transparent 72%),
-    radial-gradient(48% 32% at 50% 106%, rgb(59 130 246 / 0.14), transparent 74%),
-    radial-gradient(46% 30% at 84% 104%, rgb(244 114 182 / 0.13), transparent 72%);
+    radial-gradient(56% 42% at 15% 98%, rgb(168 85 247 / 0.24), transparent 74%),
+    radial-gradient(58% 46% at 50% 100%, rgb(59 130 246 / 0.22), transparent 76%),
+    radial-gradient(56% 42% at 85% 98%, rgb(244 114 182 / 0.20), transparent 74%);
   --git-lane-0: #a855f7;
   --git-lane-1: #60a5fa;
   --git-lane-2: #f472b6;
@@ -282,9 +282,9 @@
   --avatar-bg-user: #e4e9f2;
   --avatar-bg-agent: color-mix(in srgb, var(--primary) 10%, #ffffff);
   --atmosphere:
-    radial-gradient(46% 28% at 16% 104%, rgb(14 165 233 / 0.11), transparent 72%),
-    radial-gradient(48% 30% at 50% 106%, rgb(139 92 246 / 0.10), transparent 74%),
-    radial-gradient(46% 28% at 84% 104%, rgb(244 63 94 / 0.09), transparent 72%);
+    radial-gradient(56% 40% at 15% 98%, rgb(14 165 233 / 0.17), transparent 74%),
+    radial-gradient(58% 44% at 50% 100%, rgb(139 92 246 / 0.16), transparent 76%),
+    radial-gradient(56% 40% at 85% 98%, rgb(244 63 94 / 0.14), transparent 74%);
   --git-lane-0: #0284c7;
   --git-lane-1: #7c3aed;
   --git-lane-2: #db2777;
@@ -521,7 +521,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 #center-stage > * { flex: 1; min-height: 0; }
 #right-sidebar { width: 380px; min-width: 280px; max-width: 78vw; flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--sidebar); border-left: 1px solid var(--line-soft); }
 #right-sidebar.maximized { flex: 1; width: auto !important; max-width: none; border-left: none; }
-#shell.right-max #center-stage, #shell.right-max #right-splitter { display: none; }
+#shell.right-max #left-sidebar, #shell.right-max #left-splitter, #shell.right-max #center-stage, #shell.right-max #right-splitter { display: none; }
 .shell-splitter { width: 4px; margin: 0 -2px; flex: none; cursor: col-resize; z-index: var(--z-drop); position: relative; touch-action: none; }
 .shell-splitter::after { content: ""; position: absolute; inset: 0 1.5px; background: transparent; transition: background .14s ease; }
 .shell-splitter:hover::after, .shell-splitter:active::after, .shell-splitter:focus-visible::after { background: var(--primary); }
@@ -825,6 +825,17 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   margin-bottom: 0;
 }
 .pane-head-folder .pane-tab-strip::-webkit-scrollbar { display: none; }
+.pane-head-folder .pane-tab-add {
+  width: 24px;
+  min-height: 24px;
+  height: 24px;
+  margin-left: 6px;
+  margin-bottom: 2px;
+  flex: none;
+  border-radius: 6px;
+  color: var(--dim);
+}
+.pane-head-folder .pane-tab-add:hover { color: var(--fg); background: var(--boost); }
 
 .pane-head-folder .pane-tab {
   position: relative;
@@ -4131,15 +4142,23 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
     top: 44px;
     bottom: 0;
     z-index: var(--z-drawer);
-    max-width: 92vw;
-    box-shadow: var(--shadow);
+    width: 100vw !important;
+    min-width: 0;
+    max-width: 100vw;
+    border-left: none;
+    border-right: none;
+    border-radius: 0;
+    box-shadow: none;
     visibility: hidden;
     pointer-events: none;
     will-change: transform;
     transition: transform 240ms cubic-bezier(.22, 1, .36, 1), visibility 0s linear 240ms;
   }
-  #left-sidebar { left: 0; width: min(290px, 86vw) !important; transform: translate3d(-104%, 0, 0); }
-  #right-sidebar { right: 0; width: min(380px, 92vw) !important; transform: translate3d(104%, 0, 0); }
+  #left-sidebar { left: 0; transform: translate3d(-100%, 0, 0); }
+  #right-sidebar { right: 0; transform: translate3d(100%, 0, 0); }
+  #right-sidebar .inspector-layout .pane.folder-pane { padding: 4px 0 0; }
+  #right-sidebar .pane-body-card { border-radius: 0; border-left: none; border-right: none; border-bottom: none; }
+  #right-sidebar .inspector-fullscreen-btn { display: none; }
   #left-sidebar.drawer-open, #right-sidebar.drawer-open {
     transform: translate3d(0, 0, 0);
     visibility: visible;
