@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ from xsgent.agent.ipc import (
     call_session_ipc,
     find_active_session_socket,
     ipc_supported,
+    ipc_transport,
     socket_path_for,
 )
 from xsgent.agent.worktrees import WorktreeStore
@@ -175,6 +178,29 @@ async def test_session_ipc_roundtrip(tmp_path: Path) -> None:
         second = await call_session_ipc(sock, "agent.wait", {"agent_ids": ["sub-1"]})
         assert second["ok"] is True
         assert second["data"]["args"] == {"agent_ids": ["sub-1"]}
+    finally:
+        await server.aclose()
+    assert not sock.exists()
+
+
+@pytest.mark.skipif(ipc_transport() != "unix", reason="Unix socket 路径长度限制")
+async def test_session_ipc_long_workspace_uses_short_fallback(tmp_path: Path) -> None:
+    """长工作区不能因 AF_UNIX 路径上限静默失去会话控制能力。"""
+    root = tmp_path / ("workspace-" + "x" * 75)
+    root.mkdir()
+    sock = socket_path_for(root, "sess-long-workspace")
+
+    async def handler(op: str, args: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "data": {"op": op}, "error": None, "next_action": None}
+
+    assert len(os.fsencode(sock)) <= 100
+    assert sock.is_relative_to(Path("/tmp")) or sock.is_relative_to(Path(tempfile.gettempdir()))
+    server = SessionIpcServer(sock, handler)
+    await server.start()
+    try:
+        assert find_active_session_socket(root) == sock
+        response = await call_session_ipc(sock, "branch.list", {})
+        assert response["ok"] is True
     finally:
         await server.aclose()
     assert not sock.exists()

@@ -187,7 +187,7 @@ async def test_job_manager_max_jobs_terminates_tree_and_waits(
             called.append("wait")
             return -9
 
-        monkeypatch.setattr("xsgent.agent.tools._terminate_process_tree", _fake_terminate)
+        monkeypatch.setattr("xsgent.agent.tools.terminate_process_tree", _fake_terminate)
         new_proc = SimpleNamespace(pid=9999, returncode=None, wait=_wait)
         with pytest.raises(RuntimeError, match="上限"):
             await mgr.start("sleep 10", new_proc)  # type: ignore[arg-type]

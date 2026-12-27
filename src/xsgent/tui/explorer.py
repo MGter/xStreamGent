@@ -72,6 +72,7 @@ from xsgent.tui.preview import (
     message_document,
     warm,
 )
+from xsgent.tui.widgets import PromptInput
 
 _PREFETCH_DELAY = 0.12  # 光标停稳多久后预读（防抖，快速滚动列表时不做无用功）
 
@@ -657,11 +658,9 @@ class Explorer(Vertical):
         token = f"@[{rel.replace(']', r'\]')}] "
         with contextlib.suppress(Exception):
             prompt = self.app.query_one("#prompt")
-            if hasattr(prompt, "insert"):
+            if isinstance(prompt, PromptInput):
                 prompt.insert(token)
-            elif hasattr(prompt, "value"):
-                prompt.value = f"{prompt.value}{token}"
-            prompt.focus()
+                prompt.focus()
 
     def action_open_selected(self) -> None:
         if self.options.highlighted is None or not self._count():

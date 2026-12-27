@@ -16,6 +16,7 @@ from starlette.testclient import TestClient
 from xsgent.app import pairing
 from xsgent.desktop import service
 from xsgent.web.hub import Hub
+from xsgent.web.read_cache import SingleflightCache
 from xsgent.web.server import create_app
 
 TOKEN = "t" * 40
@@ -24,6 +25,7 @@ TOKEN = "t" * 40
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     hub = create_autospec(Hub, instance=True)
+    hub.read_cache = SingleflightCache()
     with TestClient(create_app(hub, TOKEN), follow_redirects=False) as browser:
         yield browser
 

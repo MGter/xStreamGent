@@ -16,9 +16,11 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import hashlib
 import json
 import os
 import secrets
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -70,14 +72,30 @@ def _unsupported_error() -> BranchControlError:
     )
 
 
+_UNIX_SOCKET_PATH_LIMIT = 100
+
+
+def _fallback_ipc_dir(root: Path) -> Path:
+    """长工作区使用临时短目录；按用户和规范化工作区隔离。"""
+    root_key = hashlib.sha256(os.fsencode(str(root))).hexdigest()[:16]
+    base = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    return base / f"xsgent-{os.getuid()}" / root_key
+
+
 def socket_path_for(root: Path, session_id: str) -> Path:
     """会话控制端点路径。
 
-    POSIX 返回 Unix socket 文件 ``.xsgent/run/<session_id>.sock``；Windows 返回记录管道名
-    与 authkey 的描述文件 ``.xsgent/run/<session_id>.pipe``。
+    POSIX 返回 Unix socket 文件 ``.xsgent/run/<session_id>.sock``；路径接近系统长度限制时
+    回退到按工作区隔离的临时短目录。Windows 返回记录管道名与 authkey 的描述文件
+    ``.xsgent/run/<session_id>.pipe``。
     """
+    resolved = root.resolve()
     suffix = "pipe" if ipc_transport() == "pipe" else "sock"
-    return root.resolve() / ".xsgent" / "run" / f"{session_id}.{suffix}"
+    path = resolved / ".xsgent" / "run" / f"{session_id}.{suffix}"
+    if suffix == "pipe" or len(os.fsencode(path)) <= _UNIX_SOCKET_PATH_LIMIT:
+        return path
+    session_key = hashlib.sha256(os.fsencode(session_id)).hexdigest()[:32]
+    return _fallback_ipc_dir(resolved) / f"{session_key}.{suffix}"
 
 
 def _error_response(message: str) -> dict[str, Any]:
@@ -137,7 +155,7 @@ class SessionIpcServer:
     async def start(self) -> None:
         if self._transport == "none":
             raise OSError("当前平台不支持会话 IPC")
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with contextlib.suppress(OSError):
             if self.path.exists():
                 self.path.unlink()
@@ -525,12 +543,15 @@ def find_active_session_socket(root: Path, session_id: str | None = None) -> Pat
         raise _unsupported_error()
     if session_id:
         return socket_path_for(root, session_id)
-    run_dir = root.resolve() / ".xsgent" / "run"
+    resolved = root.resolve()
+    run_dirs = [resolved / ".xsgent" / "run"]
+    if transport == "unix":
+        run_dirs.append(_fallback_ipc_dir(resolved))
     pattern = "*.pipe" if transport == "pipe" else "*.sock"
-    socks = (
-        sorted(run_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
-        if run_dir.is_dir()
-        else []
+    socks = sorted(
+        (path for directory in run_dirs if directory.is_dir() for path in directory.glob(pattern)),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
     )
     if not socks:
         raise BranchControlError(

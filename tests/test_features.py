@@ -65,7 +65,7 @@ def test_device_skills_are_only_for_experts(
     feat.save_disabled_skills({"ffmpeg"})  # 保存停用列表不丢 extra_dirs
     assert "notes" in {s.name for s in feat.skill_choices(tmp_path)}
     loaded = feat.load_features(tmp_path)
-    assert "review" not in loaded.notes[0] and "review" not in [s.name for s in loaded.skills]
+    assert "`review`:" not in loaded.notes[0] and "review" not in [s.name for s in loaded.skills]
     loader = loaded.agent.skill_loader
     assert loader is not None
     assert "codex 正文" in (loader("review") or "") and "笔记正文" in (loader("notes") or "")

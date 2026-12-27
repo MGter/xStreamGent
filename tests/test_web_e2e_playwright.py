@@ -19,6 +19,7 @@ playwright_sync = pytest.importorskip("playwright.sync_api")
 
 from xsgent.agent.session import SessionStore  # noqa: E402
 from xsgent.config import Settings  # noqa: E402
+from xsgent.web.hub import Hub  # noqa: E402
 from xsgent.web.server import create_app  # noqa: E402
 
 
@@ -32,7 +33,9 @@ def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path) -> None:
     port = _free_port()
     settings = Settings(api_key="test-key")  # type: ignore[arg-type]
     store = SessionStore(tmp_path / "sessions")
-    app = create_app(settings=settings, root=tmp_path, store=store, token=None)
+    hub = Hub(settings=settings, root=tmp_path, store=store)
+    token = "e2e-smoke-token"
+    app = create_app(hub, token)
 
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
@@ -57,7 +60,11 @@ def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path) -> None:
                 lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
             )
             page.on("pageerror", lambda exc: page_errors.append(str(exc)))
-            page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+            page.goto(f"http://127.0.0.1:{port}/login", wait_until="networkidle")
+            page.locator('input[name="token"]').fill(token)
+            page.locator('form[action="/login"] button[type="submit"]').click()
+            page.wait_for_url(f"http://127.0.0.1:{port}/")
+            page.wait_for_load_state("networkidle")
             assert page.locator(".session-prompt-dock").count() >= 1
             assert console_errors == []
             assert page_errors == []
