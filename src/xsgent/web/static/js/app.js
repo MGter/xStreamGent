@@ -691,6 +691,11 @@ addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || dialog || (target.type === "search" && target.value)) return;
     return target.blur();
   }
+  if (event.key === "Escape" && !dialog && ui.rightMax) {
+    event.preventDefault();
+    setRightMax(false);
+    return;
+  }
   if (event.key === "Escape" && !dialog && leftSidebar.contains(target)) {
     event.preventDefault();
     setLeftOpen(false);

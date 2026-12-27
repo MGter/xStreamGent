@@ -38,3 +38,17 @@ def test_web_css_defines_inline_prompt_card_styles() -> None:
         ".inline-prompt-foot",
     ):
         assert selector in css
+
+
+def test_escape_unmaximizes_right_sidebar_before_closing_pane() -> None:
+    inspector_js = Path("src/xsgent/web/static/js/inspector.js").read_text(encoding="utf-8")
+    app_js = Path("src/xsgent/web/static/js/app.js").read_text(encoding="utf-8")
+
+    # inspector.js 中 Esc 必须先还原 maximized，再判断移除多面板/退回 launcher/收起右侧栏
+    idx_max = inspector_js.index("if (this.maximized)")
+    idx_remove = inspector_js.index("if (this.layout.panes.size > 1 && pane)")
+    assert idx_max < idx_remove
+
+    # app.js 全局 Esc 同样在 ui.rightMax 时优先还原右侧栏
+    assert 'if (event.key === "Escape" && !dialog && ui.rightMax)' in app_js
+    assert "setRightMax(false);" in app_js

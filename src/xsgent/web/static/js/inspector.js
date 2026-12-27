@@ -538,6 +538,10 @@ export class Inspector {
     const pane = paneId ? this.layout.panes.get(paneId) : null;
     event.preventDefault();
     event.stopPropagation();
+    if (this.maximized) {
+      this.onToggleMaximize?.();
+      return;
+    }
     if (this.layout.panes.size > 1 && pane) {
       this.layout.remove(pane.id, { focusContent: false });
       const next = this.layout.panes.get(this.layout.active);
