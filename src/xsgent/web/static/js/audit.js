@@ -1708,6 +1708,25 @@ function renderSingle(audit, state) {
     root.append(subCard);
   }
 
+  const hm = audit.harness_metrics;
+  if (hm && hm.available) {
+    const vr = hm.verifier_review || {};
+    const cc = hm.composition_check || {};
+    const rep = hm.verification_reports || {};
+    const dg = hm.delivery_gate || {};
+    const gc = hm.guard_candidates || {};
+    const hmCard = h("section.audit-card", {}, h("h4", {}, "Harness 验证与门禁指标（0028）"));
+    hmCard.append(makeMiniKpis([
+      ["验收轮次 / 通过", `${vr.approved || 0}/${vr.rounds || 0}`],
+      ["验收打回 / 无效", `${fmtPct(vr.reject_rate)} / ${fmtPct(vr.invalid_rate)}`],
+      ["合入组合验证", `${(cc.attempted || 0) - (cc.failed || 0)}/${cc.attempted || 0}（失败 ${cc.failed || 0}）`],
+      ["验证报告通过", `${rep.passed || 0}/${rep.total || 0}`],
+      ["交付门禁拦截", `${dg.blocked || 0}/${dg.claims || 0}`],
+      ["重复候选率", fmtPct(gc.repeated_candidate_rate)],
+    ]));
+    root.append(hmCard);
+  }
+
   appendViewModelSections(root, audit.view_model, false);
   appendActionsCard(root, audit, state);
 

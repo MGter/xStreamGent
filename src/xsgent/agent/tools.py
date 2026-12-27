@@ -530,6 +530,7 @@ class ToolContext:
     user_prompt: str | None = None  # 当前真实用户输入（仅 depth==0 真实用户回合注入）
     web_digest: Any | None = None  # web_digest Micro-Fork 运行时（LLM 客户端与记账回调）
     web_async: Any | None = None  # 异步网页任务回注运行时（WebAsyncContext）
+    session_id: str | None = None  # 所属会话 ID（用于会话冻结时登记子进程 PID）
 
     def record_file(
         self,
@@ -1382,6 +1383,12 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             meta.reason_code = ReasonCode.TOOL_EXCEPTION
         raise ToolError(f"无法启动命令：{exc}") from exc
 
+    from xsgent.agent.freeze import CURRENT_FREEZE_SESSION_ID, DEFAULT_FREEZE_REGISTRY
+
+    freeze_sid = context.session_id or CURRENT_FREEZE_SESSION_ID.get()
+    if proc.pid is not None:
+        DEFAULT_FREEZE_REGISTRY.register_pid(freeze_sid, proc.pid)
+
     if use_background:
         from xsgent.agent.background import JOBS
 
@@ -1392,8 +1399,11 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 description=(args.description or "").strip(),
                 on_exit=context.on_bg_job_exit,
                 timeout=timeout if auto_background else None,
+                session_id=freeze_sid,
             )
         except RuntimeError as exc:
+            if proc.pid is not None:
+                DEFAULT_FREEZE_REGISTRY.unregister_pid(freeze_sid, proc.pid)
             raise ToolError(str(exc)) from exc
         if cmd is not None:
             cmd.job_id = job.id
@@ -1427,6 +1437,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         if IS_WINDOWS and context.provider is not None:
             _restore_windows_labels(context)
         raise
+    finally:
+        if proc.pid is not None:
+            DEFAULT_FREEZE_REGISTRY.unregister_pid(freeze_sid, proc.pid)
 
     stdout = _decode(raw_stdout)
     stderr = _decode(raw_stderr)

@@ -998,6 +998,13 @@ export class ChatPane {
       title: "本会话 Harness 主动运行总用时（不含审批与等待询问时间），点击打开统计面板",
       onclick: () => this.hooks.openMetrics?.(),
     }, icon("clock"), this.totalTimeText);
+    this.freezeBtn = h("button.round.freeze-btn", {
+      type: "button",
+      hidden: true,
+      title: "暂停会话（含主代理、子代理与运行中子进程，保留现场状态）",
+      ariaLabel: "暂停会话",
+      onclick: () => this.toggleFreeze(),
+    }, "Ⅱ");
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
     this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后自动发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
@@ -1009,11 +1016,12 @@ export class ChatPane {
       iconButton("slash", "命令", () => this.toggleCommands()),
       iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
       this.model, this.effort, this.permission,
-      h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.stop, this.send), this.fileInput);
+      h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.freezeBtn, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.promptDock = h("div.session-prompt-dock", { hidden: true, "aria-live": "polite" });
+    this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
     this.setupBanner = h("div.model-setup-banner", { hidden: true, role: "status" });
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, this.setupBanner, form);
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, this.freezeBanner, this.setupBanner, form);
     this.drawQuickTools();
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("scroll", () => { if (this.promptMirror) this.promptMirror.scrollTop = this.prompt.scrollTop; });
@@ -2452,7 +2460,32 @@ export class ChatPane {
     const isSlash = value.startsWith("/") && !hasAttachments;
     const archived = Boolean(this.meta?.archived);
     const dual = running && !empty && !isSlash;
+    const frozen = Boolean(this.meta?.frozen);
     this.stop.hidden = !running;
+    if (this.freezeBtn) {
+      this.freezeBtn.hidden = !running && !frozen;
+      this.freezeBtn.classList.toggle("is-frozen", frozen);
+      this.freezeBtn.textContent = frozen ? "▶" : "Ⅱ";
+      this.freezeBtn.title = frozen
+        ? "恢复已暂停的会话（主代理、子代理与子进程继续执行）"
+        : "暂停会话（含主代理、子代理与运行中子进程，保留现场状态）";
+      this.freezeBtn.setAttribute("aria-label", frozen ? "恢复会话" : "暂停会话");
+    }
+    if (this.freezeBanner) {
+      this.freezeBanner.hidden = !frozen;
+      if (frozen) {
+        const parts = ["会话已暂停（状态已保留）"];
+        if (this.meta?.frozenChildren > 0) parts.push(`含 ${this.meta.frozenChildren} 个子代理`);
+        if (this.meta?.trackedPids > 0) parts.push(`${this.meta.trackedPids} 个子进程已挂起`);
+        if (this.meta?.freezeReason) parts.push(`原因：${this.meta.freezeReason}`);
+        this.freezeBanner.replaceChildren(
+          h("span.freeze-banner-text", {}, parts.join(" · ")),
+          h("button.primary.small", { type: "button", onclick: () => this.toggleFreeze() }, "继续执行"),
+        );
+      } else {
+        this.freezeBanner.replaceChildren();
+      }
+    }
     this.stage.hidden = !dual;
     this.inject.hidden = !dual;
     this.send.hidden = running && (empty || dual);
@@ -2753,6 +2786,39 @@ export class ChatPane {
 
   interrupt() {
     return attempt(this.call("interrupt"));
+  }
+
+  async toggleFreeze() {
+    if (!this.session) return;
+    const frozen = Boolean(this.meta?.frozen);
+    const endpoint = frozen
+      ? `/api/sessions/${encodeURIComponent(this.session)}/unfreeze`
+      : `/api/sessions/${encodeURIComponent(this.session)}/freeze`;
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: frozen ? "{}" : JSON.stringify({ reason: "用户手动暂停" }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        toast(data.error || "切换暂停状态失败", "error");
+        return;
+      }
+      if (this.meta) {
+        this.meta = {
+          ...this.meta,
+          frozen: Boolean(data.frozen),
+          freezeReason: String(data.reason || ""),
+          frozenChildren: Number(data.frozen_children || 0),
+          trackedPids: Number(data.tracked_pids || 0),
+        };
+        this.refreshChat();
+      }
+      toast(data.frozen ? "会话已暂停（含子代理与运行中子进程），点击 ▶ 可恢复" : "会话已恢复执行");
+    } catch (err) {
+      toast(err?.message || "切换暂停状态失败", "error");
+    }
   }
 
   onKey(event) {

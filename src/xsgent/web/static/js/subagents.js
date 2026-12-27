@@ -4,12 +4,13 @@ import { renderSessionTree } from "./session_tree.js";
 import { api, state } from "./api.js";
 import { itemNode } from "./chat.js";
 import { modal } from "./dialogs.js";
-import { $, formatElapsed, h, icon, iconButton, store } from "./util.js";
+import { $, formatElapsed, h, icon, iconButton, store, toast } from "./util.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const MODES = [
   ["dsh", "指挥台"],
   ["tree", "分支树"],
+  ["worktrees", "工作树"],
 ];
 const VALID_MODES = new Set(MODES.map(([id]) => id));
 const STORE_MODE_KEY = "subagent-view-mode";
@@ -162,6 +163,10 @@ function normalizeRow(raw) {
     staleReason: String(raw?.stale_reason ?? ""),
     signalsEmitted: countOrZero(raw?.signals_emitted),
     signalsReceived: countOrZero(raw?.signals_received),
+    dependsOn: Array.isArray(raw?.depends_on) ? raw.depends_on.map(String).filter(Boolean) : [],
+    handoffId: String(raw?.handoff_id ?? ""),
+    recentSignals: Array.isArray(raw?.recent_signals) ? raw.recent_signals : [],
+    compositionCheck: raw?.composition_check && typeof raw.composition_check === "object" ? raw.composition_check : null,
     contextMode: String(raw?.context_mode ?? ""),
     elapsed,
     duration,
@@ -576,13 +581,21 @@ function createCard(ctrl, row) {
     else ensureTracePolling(ctrl, current);
     updateCard(ctrl, refs, current);
   }});
+  const depsEl = h("span.sa-deps", { hidden: true });
+  const compEl = h("span.sa-comp-badge", { hidden: true });
+  const takeoverBtn = h("button.sa-takeover-btn", {
+    type: "button",
+    hidden: true,
+    onclick: () => triggerBranchTakeover(ctrl, row),
+  }, "一键接管");
+  const signalsListEl = h("div.sa-signals", { hidden: true });
   const root = h("div.sa-card", { "data-sa-id": row.id },
     h("div.sa-card-content", {},
       h("div.sa-card-top", {}, h("div.sa-card-id", {}, statusEl, labelEl), close),
       modelEl, identityEl,
-      h("div.sa-card-top", {}, roleEl, swarmEl, wtEl, staleEl, sigEl,
+      h("div.sa-card-top", {}, roleEl, swarmEl, wtEl, depsEl, compEl, staleEl, sigEl, takeoverBtn,
         h("div.sa-card-metrics", {}, phaseEl, elapsedEl, tokensEl)),
-      descEl, liveBar, steps.el, hit));
+      descEl, liveBar, signalsListEl, steps.el, hit));
 
   const refs = {
     id: row.id,
@@ -594,6 +607,10 @@ function createCard(ctrl, row) {
     labelEl,
     roleEl,
     wtEl,
+    depsEl,
+    compEl,
+    takeoverBtn,
+    signalsListEl,
     staleEl,
     sigEl,
     swarmEl,
@@ -660,6 +677,48 @@ function updateCard(ctrl, refs, row) {
     refs.sigEl.hidden = false;
   } else {
     refs.sigEl.hidden = true;
+  }
+  if (refs.depsEl) {
+    refs.depsEl.hidden = !row.dependsOn.length;
+    if (row.dependsOn.length) {
+      refs.depsEl.textContent = `依赖：${row.dependsOn.join("、")}`;
+    }
+  }
+  if (refs.compEl) {
+    const cc = row.compositionCheck;
+    if (cc && cc.status) {
+      const ok = cc.status === "passed" || cc.ok === true;
+      const skipped = cc.status === "skipped";
+      refs.compEl.hidden = false;
+      refs.compEl.className = `sa-comp-badge ${ok ? "is-ok" : skipped ? "is-skip" : "is-fail"}`;
+      refs.compEl.textContent = ok ? "组合验证通过" : skipped ? "组合验证未配置" : "组合验证失败";
+      refs.compEl.title = String(cc.summary || cc.reminder || cc.command || "");
+    } else {
+      refs.compEl.hidden = true;
+    }
+  }
+  if (refs.takeoverBtn) {
+    const canTakeover = Boolean(row.handoffId) && row.status !== "running";
+    refs.takeoverBtn.hidden = !canTakeover;
+    refs.takeoverBtn.title = row.handoffId ? `从交接清单 ${row.handoffId} 原子接管该分支` : "";
+    refs.takeoverBtn.onclick = () => triggerBranchTakeover(ctrl, row);
+  }
+  if (refs.signalsListEl) {
+    const sigs = row.recentSignals || [];
+    refs.signalsListEl.hidden = !sigs.length;
+    if (sigs.length) {
+      refs.signalsListEl.replaceChildren(
+        h("div.sa-signals-title", {}, `信号流明细（最近 ${sigs.length} 条）`),
+        ...sigs.map((s) =>
+          h("div.sa-signal-item", { className: `sa-signal-item is-${s.kind || s.type || "info"}` },
+            h("span.sa-signal-kind", {}, s.kind || s.type || "signal"),
+            h("span.sa-signal-text", {}, s.summary || (s.to ? `→ ${s.to}` : "已记录")),
+          )
+        )
+      );
+    } else {
+      refs.signalsListEl.replaceChildren();
+    }
   }
 
   const phaseText = phaseTextOf(row);
@@ -939,7 +998,9 @@ function buildShell(ctrl) {
     ctrl.topoSvg,
     h("div.sa-topo-master-row", {}, ctrl.topoMaster),
     ctrl.topoNodesEl);
+  ctrl.alertBar = h("div.sa-alerts", { hidden: true });
   ctrl.treeEl = h("div.sa-tree", { hidden: true });
+  ctrl.wtEl = h("div.sa-wt-panel", { hidden: true });
   ctrl.emptyEl = h("div.sa-empty", { hidden: true },
     h("div.sa-empty-icon", { ariaHidden: "true" }, icon("agents")),
     h("div.sa-empty-title", {}, "还没有子代理"),
@@ -956,15 +1017,15 @@ function buildShell(ctrl) {
     event.stopPropagation();
     event.preventDefault();
     selectAgent(ctrl, "");
-  }}, ctrl.headerEl,
-  h("div.sa-scroll", {}, ctrl.topoEl, ctrl.bodyEl, ctrl.emptyEl, ctrl.treeEl), ctrl.detailEl);
+  }}, ctrl.headerEl, ctrl.alertBar,
+  h("div.sa-scroll", {}, ctrl.topoEl, ctrl.bodyEl, ctrl.emptyEl, ctrl.treeEl, ctrl.wtEl), ctrl.detailEl);
   ctrl.container.replaceChildren(ctrl.rootEl);
 }
 
 function syncDesk(ctrl) {
-  const tree = ctrl.mode === "tree";
-  ctrl.bodyEl.hidden = tree || !ctrl.rows.length;
-  ctrl.emptyEl.hidden = tree || !!ctrl.rows.length;
+  const hideDesk = ctrl.mode === "tree" || ctrl.mode === "worktrees";
+  ctrl.bodyEl.hidden = hideDesk || !ctrl.rows.length;
+  ctrl.emptyEl.hidden = hideDesk || !!ctrl.rows.length;
   const ids = new Set(ctrl.rows.map((row) => row.id));
   for (const [id, refs] of ctrl.lanes) {
     if (ids.has(id)) continue;
@@ -972,7 +1033,7 @@ function syncDesk(ctrl) {
     refs.pill.remove();
     ctrl.lanes.delete(id);
   }
-  if (tree) return;
+  if (hideDesk) return;
   ctrl.rows.forEach((row, index) => {
     let refs = ctrl.lanes.get(row.id);
     if (!refs) {
@@ -1047,14 +1108,186 @@ export function refreshSubagentTree(container) {
   });
 }
 
+async function triggerBranchTakeover(ctrl, row) {
+  if (!ctrl.session) return;
+  try {
+    const res = await api.call("branch.takeover", {
+      session: ctrl.session,
+      handoffId: row.handoffId || "",
+      worktreeId: row.worktree_id || "",
+      childId: row.id || "",
+    });
+    if (res?.ok) {
+      const note = res.deduplicated ? "（已去重，沿用既有接管记录）" : "";
+      toast(`已接管 ${res.handoff_id} rev-${res.revision}，新运行 ${res.new_run_id}${note}`);
+    } else {
+      const reasons = Array.isArray(res?.reasons) ? res.reasons.join(", ") : (res?.message || "无法接管");
+      toast(`接管未通过：${reasons}`, "warning");
+    }
+  } catch (err) {
+    toast(err?.message || "分支接管失败", "error");
+  }
+}
+
+async function unfreezeCurrentSession(ctrl) {
+  if (!ctrl.session) return;
+  try {
+    const resp = await fetch(`/api/sessions/${encodeURIComponent(ctrl.session)}/unfreeze`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (resp.ok) toast("会话已恢复执行");
+  } catch (err) {
+    toast(err?.message || "恢复失败", "error");
+  }
+}
+
+function renderAlerts(ctrl) {
+  if (!ctrl.alertBar) return;
+  const items = [];
+  if (state.meta?.id === ctrl.session && state.meta?.frozen) {
+    items.push(h("div.sa-alert-item.is-frozen", {},
+      h("span", {}, "会话已暂停（主代理与子代理循环已挂起）"),
+      h("button.small", { type: "button", onclick: () => unfreezeCurrentSession(ctrl) }, "恢复执行"),
+    ));
+  }
+  for (const row of ctrl.rows) {
+    if (row.handoffId && row.status !== "running") {
+      items.push(h("div.sa-alert-item.is-handoff", {},
+        h("span", {}, `${taskName(row)} 已生成交接清单 ${row.handoffId}`),
+        h("button.small", { type: "button", onclick: () => triggerBranchTakeover(ctrl, row) }, "一键接管"),
+      ));
+    }
+    if (row.compositionCheck && row.compositionCheck.ok === false) {
+      items.push(h("div.sa-alert-item.is-fail", {},
+        h("span", {}, `${taskName(row)} 合入后组合验证失败`),
+        h("button.small", { type: "button", onclick: () => selectAgent(ctrl, row.id) }, "查看详情"),
+      ));
+    }
+    const blockerSig = (row.recentSignals || []).find((s) => s.kind === "blocker" || s.kind === "falsified");
+    if (blockerSig) {
+      items.push(h("div.sa-alert-item.is-warn", {},
+        h("span", {}, `${taskName(row)} 发出 ${blockerSig.kind} 信号：${blockerSig.summary || ""}`),
+        h("button.small", { type: "button", onclick: () => selectAgent(ctrl, row.id) }, "查看信号"),
+      ));
+    }
+  }
+  ctrl.alertBar.hidden = !items.length;
+  ctrl.alertBar.replaceChildren(...items);
+}
+
+export async function refreshWorktreesPanel(container) {
+  const ctrl = controllers.get(container);
+  if (!ctrl?.wtEl || ctrl.mode !== "worktrees" || !ctrl.session) return;
+  const session = ctrl.session;
+  ctrl.wtEl.replaceChildren(h("div.sa-wt-loading", {}, "正在读取工作树状态…"));
+  try {
+    const tree = await api.call("worktree.tree", { session, includeAll: true });
+    if (ctrl.session !== session || ctrl.mode !== "worktrees") return;
+    if (!tree?.available) {
+      ctrl.wtEl.replaceChildren(
+        h("div.sa-empty", {},
+          h("div.sa-empty-title", {}, "工作树视图不可用"),
+          h("p.sa-empty-hint", {}, tree?.message || "当前工作区不是本地 Git 仓库或暂不支持 worktree。"),
+        )
+      );
+      return;
+    }
+    const branches = Array.isArray(tree.branches) ? tree.branches : [];
+    const pruneCount = Number(tree.pruneCandidates || 0);
+    const pruneBtn = h("button.sa-wt-prune-btn", {
+      type: "button",
+      disabled: pruneCount === 0,
+      onclick: async () => {
+        try {
+          const res = await api.call("worktree", { session, action: "prune", dryRun: false });
+          const actions = Array.isArray(res?.data?.actions) ? res.data.actions.length : 0;
+          toast(actions > 0 ? `已清理 ${actions} 项冗余工作树与失联记录` : "工作区已干净，没有需要清理的工作树");
+          refreshWorktreesPanel(container);
+        } catch (err) {
+          toast(err?.message || "清理工作树失败", "error");
+        }
+      },
+    }, pruneCount > 0 ? `一键清理冗余 (${pruneCount})` : "工作区已干净");
+    const refreshBtn = h("button.small", {
+      type: "button",
+      onclick: () => refreshWorktreesPanel(container),
+    }, "刷新");
+    const toolbar = h("div.sa-wt-toolbar", {},
+      h("span.sa-wt-meta", {}, `共 ${branches.length} 个工作树 · 主分支 ${tree.main?.ref || "HEAD"}`),
+      h("span.spacer"),
+      refreshBtn,
+      pruneBtn,
+    );
+    if (!branches.length) {
+      ctrl.wtEl.replaceChildren(
+        toolbar,
+        h("div.sa-empty", {},
+          h("div.sa-empty-title", {}, "没有残留工作树"),
+          h("p.sa-empty-hint", {}, "子代理创建独立 worktree 后会显示在这里，支持查看合入验证状态与一键清理。"),
+        )
+      );
+      return;
+    }
+    const list = h("div.sa-wt-list", {}, ...branches.map((b) => {
+      const cc = b.compositionCheck;
+      const compBadge = cc && cc.status
+        ? h("span", {
+            className: `sa-comp-badge ${cc.status === "passed" || cc.ok === true ? "is-ok" : cc.status === "skipped" ? "is-skip" : "is-fail"}`,
+            title: String(cc.summary || cc.reminder || cc.command || ""),
+          }, cc.status === "passed" || cc.ok === true ? "组合验证通过" : cc.status === "skipped" ? "未配置组合验证" : "组合验证失败")
+        : null;
+      const canRm = b.state !== "active";
+      const rmBtn = canRm
+        ? h("button.small.danger", {
+            type: "button",
+            onclick: async () => {
+              try {
+                await api.call("worktree", {
+                  session,
+                  action: "rm",
+                  worktreeId: b.worktreeId,
+                  force: b.state === "broken" || b.state === "discarded",
+                });
+                toast(`已删除工作树 ${b.worktreeId}`);
+                refreshWorktreesPanel(container);
+              } catch (err) {
+                toast(err?.message || "删除工作树失败", "error");
+              }
+            },
+          }, "删除")
+        : null;
+      return h("div.sa-wt-card", { className: `sa-wt-card is-${b.state}` },
+        h("div.sa-wt-card-head", {},
+          h("strong", {}, b.label || b.worktreeId),
+          h("span.sa-wt-state", {}, b.state),
+          compBadge,
+          h("span.spacer"),
+          rmBtn,
+        ),
+        h("div.sa-wt-card-sub", {},
+          `${b.worktreeId} · ${b.branch || ""}${b.changedFiles ? ` · ${b.changedFiles} 文件 (+${b.linesAdded}/-${b.linesDeleted})` : ""}${b.dirty ? " · 有未提交改动" : ""}`
+        ),
+      );
+    }));
+    ctrl.wtEl.replaceChildren(toolbar, list);
+  } catch (err) {
+    ctrl.wtEl.replaceChildren(h("div.sa-empty", {}, h("p.sa-empty-hint", {}, err?.message || "读取工作树失败")));
+  }
+}
+
 function render(ctrl) {
   ctrl.rootEl.dataset.mode = ctrl.mode;
   ctrl.treeEl.hidden = ctrl.mode !== "tree";
+  ctrl.wtEl.hidden = ctrl.mode !== "worktrees";
   syncDetail(ctrl);
   renderHeader(ctrl);
+  renderAlerts(ctrl);
   syncDesk(ctrl);
   renderTopo(ctrl);
   refreshSubagentTree(ctrl.container);
+  if (ctrl.mode === "worktrees") refreshWorktreesPanel(ctrl.container);
   syncElapsedTimer(ctrl);
 }
 

@@ -1,9 +1,10 @@
 """会话级 Freezing（暂停/恢复）控制器。
 
-支持在不终止会话上下文与状态的前提下，协作式暂停一个活跃会话：
-1. 在回合循环边界与工具执行边界通过 `asyncio.Event` 挂起。
-2. 在 POSIX 平台对已登记的运行中子进程组发送 `SIGSTOP` / `SIGCONT` 实现进程级冻结与恢复。
-3. 累计冻结时长（`total_frozen_seconds`），供请求超时预算扣除冻结期，防止解冻瞬间误判超时。
+支持在不终止会话上下文与状态的前提下，协作式暂停一个活跃会话及其所有子代理分支：
+1. 在回合循环边界与工具执行边界通过 ``asyncio.Event`` 挂起（主 Agent 与子 Agent 同步生效）。
+2. 在 POSIX 平台对已登记的运行中子进程组发送 ``SIGSTOP`` / ``SIGCONT``，在 Windows 平台
+   对已登记进程及其子进程树调用 ``NtSuspendProcess`` / ``NtResumeProcess`` 实现进程级冻结与恢复。
+3. 累计冻结时长（``total_frozen_seconds``），供请求超时预算扣除冻结期，防止解冻瞬间误判超时。
 """
 
 from __future__ import annotations
@@ -14,13 +15,76 @@ import os
 import signal
 import threading
 import time
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 _WIN_PROCESS_SUSPEND_RESUME = 0x0800
+_TH32CS_SNAPPROCESS = 0x00000002
+
+# 当前协程所属的会话 ID（主会话或子代理会话）；供 tools/background 自动登记子进程 PID
+CURRENT_FREEZE_SESSION_ID: ContextVar[str | None] = ContextVar(
+    "xsgent_freeze_session_id", default=None
+)
 
 
-def _win_suspend_resume(pid: int, *, suspend: bool) -> bool:
-    """Windows 下通过 ntdll NtSuspendProcess/NtResumeProcess 暂停或恢复子进程。"""
+def _win_descendant_pids(root_pid: int) -> list[int]:
+    """Windows 下遍历指定 PID 的所有后代进程（先子后父或 BFS），失败时退回空列表。"""
+    if root_pid <= 0 or os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _ProcessEntry32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
+        snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == -1:
+            return []
+        children_by_parent: dict[int, list[int]] = {}
+        try:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                pid = int(entry.th32ProcessID)
+                ppid = int(entry.th32ParentProcessID)
+                if pid > 0 and ppid > 0 and pid != ppid:
+                    children_by_parent.setdefault(ppid, []).append(pid)
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+
+        result: list[int] = []
+        queue: list[int] = list(children_by_parent.get(root_pid, ()))
+        seen: set[int] = {root_pid}
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            result.append(cur)
+            queue.extend(children_by_parent.get(cur, ()))
+        return result
+    except (AttributeError, OSError, ValueError):
+        return []
+
+
+def _win_suspend_resume_single(pid: int, *, suspend: bool) -> bool:
+    """Windows 下对单个 PID 调用 ntdll NtSuspendProcess / NtResumeProcess。"""
     if pid <= 0 or os.name != "nt":
         return False
     try:
@@ -38,6 +102,20 @@ def _win_suspend_resume(pid: int, *, suspend: bool) -> bool:
             kernel32.CloseHandle(handle)
     except (AttributeError, OSError):
         return False
+
+
+def _win_suspend_resume(pid: int, *, suspend: bool) -> bool:
+    """Windows 下暂停或恢复子进程及其后代进程树。"""
+    if pid <= 0 or os.name != "nt":
+        return False
+    descendants = _win_descendant_pids(pid)
+    # 暂停时先冻父再冻子（防继续派生），恢复时先醒子再醒父
+    targets = [pid, *descendants] if suspend else [*reversed(descendants), pid]
+    ok = False
+    for target in targets:
+        if _win_suspend_resume_single(target, suspend=suspend):
+            ok = True
+    return ok
 
 
 def _signal_pid(pid: int, sig: int) -> None:
@@ -187,12 +265,34 @@ class SessionFreezeController:
             }
 
 
+FreezeListener = Callable[[str, dict[str, Any]], None]
+
+
 class SessionFreezeRegistry:
-    """进程内全局会话冻结注册表。"""
+    """进程内全局会话冻结注册表（支持父子会话级联冻结与状态变更监听）。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._controllers: dict[str, SessionFreezeController] = {}
+        self._children: dict[str, set[str]] = {}
+        self._parents: dict[str, str] = {}
+        self._listeners: list[FreezeListener] = []
+
+    def add_listener(self, listener: FreezeListener) -> None:
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def remove_listener(self, listener: FreezeListener) -> None:
+        with self._lock:
+            self._listeners = [cb for cb in self._listeners if cb is not listener]
+
+    def _notify(self, session_id: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            with contextlib.suppress(Exception):
+                cb(session_id, dict(payload))
 
     def get_or_create(self, session_id: str) -> SessionFreezeController:
         with self._lock:
@@ -206,29 +306,128 @@ class SessionFreezeRegistry:
         with self._lock:
             return self._controllers.get(session_id)
 
-    def freeze(self, session_id: str, reason: str = "") -> dict[str, Any]:
-        ctl = self.get_or_create(session_id)
-        changed = ctl.freeze(reason=reason)
-        return {**ctl.snapshot(), "changed": changed}
+    def link_child(self, parent_session_id: str, child_session_id: str) -> None:
+        """登记子代理会话归属；若父会话已处于冻结态，子会话立即同步冻结。"""
+        if not parent_session_id or not child_session_id or parent_session_id == child_session_id:
+            return
+        parent_reason: str | None = None
+        child_ctl: SessionFreezeController | None = None
+        with self._lock:
+            self._children.setdefault(parent_session_id, set()).add(child_session_id)
+            self._parents[child_session_id] = parent_session_id
+            parent_ctl = self._controllers.get(parent_session_id)
+            if parent_ctl is not None and parent_ctl.is_frozen:
+                parent_reason = parent_ctl.reason
+                child_ctl = self._controllers.get(child_session_id)
+                if child_ctl is None:
+                    child_ctl = SessionFreezeController(child_session_id)
+                    self._controllers[child_session_id] = child_ctl
+        if child_ctl is not None and parent_reason is not None:
+            child_ctl.freeze(reason=parent_reason)
 
-    def unfreeze(self, session_id: str) -> dict[str, Any]:
+    def unlink_child(self, parent_session_id: str, child_session_id: str) -> None:
+        """解除子代理会话归属；若子会话仍在等待解冻则先唤醒，避免退出时悬空。"""
+        child_ctl: SessionFreezeController | None = None
+        with self._lock:
+            kids = self._children.get(parent_session_id)
+            if kids is not None:
+                kids.discard(child_session_id)
+                if not kids:
+                    self._children.pop(parent_session_id, None)
+            if self._parents.get(child_session_id) == parent_session_id:
+                self._parents.pop(child_session_id, None)
+            child_ctl = self._controllers.get(child_session_id)
+        if child_ctl is not None and child_ctl.is_frozen:
+            child_ctl.unfreeze()
+
+    def _descendant_ids(self, session_id: str) -> list[str]:
+        with self._lock:
+            result: list[str] = []
+            queue = list(self._children.get(session_id, ()))
+            seen = {session_id}
+            while queue:
+                cur = queue.pop(0)
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                result.append(cur)
+                queue.extend(self._children.get(cur, ()))
+            return result
+
+    def register_pid(self, session_id: str | None, pid: int) -> None:
+        """向指定会话（缺省取当前协程上下文会话）登记子进程 PID。"""
+        sid = session_id or CURRENT_FREEZE_SESSION_ID.get()
+        if not sid or pid <= 0:
+            return
+        ctl = self.get_or_create(sid)
+        ctl.register_pid(pid)
+
+    def unregister_pid(self, session_id: str | None, pid: int) -> None:
+        """注销已结束的子进程 PID。"""
+        sid = session_id or CURRENT_FREEZE_SESSION_ID.get()
+        if not sid or pid <= 0:
+            return
+        ctl = self.get(sid)
+        if ctl is not None:
+            ctl.unregister_pid(pid)
+
+    def snapshot(self, session_id: str) -> dict[str, Any]:
         ctl = self.get(session_id)
+        descendants = self._descendant_ids(session_id)
+        child_pids = 0
+        frozen_children = 0
+        for cid in descendants:
+            cctl = self.get(cid)
+            if cctl is None:
+                continue
+            csnap = cctl.snapshot()
+            child_pids += int(csnap.get("tracked_pids") or 0)
+            if csnap.get("frozen"):
+                frozen_children += 1
         if ctl is None:
             return {
                 "session_id": session_id,
                 "frozen": False,
                 "reason": "",
                 "frozen_seconds": 0.0,
-                "tracked_pids": 0,
-                "changed": False,
-                "resumed_after_seconds": 0.0,
+                "tracked_pids": child_pids,
+                "child_sessions": len(descendants),
+                "frozen_children": frozen_children,
             }
-        duration = ctl.unfreeze()
-        return {
-            **ctl.snapshot(),
-            "changed": duration > 0.0,
+        snap = ctl.snapshot()
+        snap["tracked_pids"] = int(snap.get("tracked_pids") or 0) + child_pids
+        snap["child_sessions"] = len(descendants)
+        snap["frozen_children"] = frozen_children
+        return snap
+
+    def freeze(self, session_id: str, reason: str = "") -> dict[str, Any]:
+        ctl = self.get_or_create(session_id)
+        changed = ctl.freeze(reason=reason)
+        for cid in self._descendant_ids(session_id):
+            cctl = self.get_or_create(cid)
+            if cctl.freeze(reason=reason):
+                changed = True
+        payload = {**self.snapshot(session_id), "changed": changed}
+        self._notify(session_id, payload)
+        return payload
+
+    def unfreeze(self, session_id: str) -> dict[str, Any]:
+        ctl = self.get(session_id)
+        descendants = self._descendant_ids(session_id)
+        duration = ctl.unfreeze() if ctl is not None else 0.0
+        child_changed = False
+        for cid in descendants:
+            cctl = self.get(cid)
+            if cctl is not None and cctl.unfreeze() > 0.0:
+                child_changed = True
+        changed = duration > 0.0 or child_changed
+        payload = {
+            **self.snapshot(session_id),
+            "changed": changed,
             "resumed_after_seconds": round(duration, 3),
         }
+        self._notify(session_id, payload)
+        return payload
 
     def is_frozen(self, session_id: str) -> bool:
         ctl = self.get(session_id)

@@ -498,18 +498,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
 
         sid = _resolve_audit_session_id(str(request.path_params.get("session_id") or ""))
         if request.method == "GET":
-            ctl = DEFAULT_FREEZE_REGISTRY.get(sid)
-            return JSONResponse(
-                ctl.snapshot()
-                if ctl is not None
-                else {
-                    "session_id": sid,
-                    "frozen": False,
-                    "reason": "",
-                    "frozen_seconds": 0.0,
-                    "tracked_pids": 0,
-                }
-            )
+            return JSONResponse(DEFAULT_FREEZE_REGISTRY.snapshot(sid))
         if not _same_origin(request):
             return JSONResponse({"error": "非法来源"}, status_code=403)
         reason = ""

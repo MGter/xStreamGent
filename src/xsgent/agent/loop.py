@@ -2304,7 +2304,9 @@ class Agent:
             child_agent._remaining_budget_provider = lambda: supervisor.remaining_seconds()
         expiry_event = asyncio.Event()
         from xsgent.agent import background as _background_mod
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
+        DEFAULT_FREEZE_REGISTRY.link_child(parent_session.id, child.id)
         jobs_before = set(_background_mod.JOBS.jobs)
         child_task = asyncio.create_task(child_agent.run(child, prompt))
 
@@ -2424,6 +2426,7 @@ class Agent:
                         ),
                     )
                     snap.worktree_state = rec.state
+            DEFAULT_FREEZE_REGISTRY.unlink_child(parent_session.id, child.id)
             with contextlib.suppress(Exception):
                 await child_agent.aclose()
             cleanup_started = time.monotonic()
@@ -3406,6 +3409,9 @@ class Agent:
             or f"turn-{id(session)}-{self._turn_seq}-{time.monotonic_ns()}"
         )
         self._active_request_id = effective_request_id
+        from xsgent.agent.freeze import CURRENT_FREEZE_SESSION_ID
+
+        freeze_ctx_token = CURRENT_FREEZE_SESSION_ID.set(session.id)
         try:
             # 把用户这次的问题（或目标/续跑指令）记入会话历史（同时落盘）；有附件时按多模态结构保存
             session.append_message(
@@ -3939,6 +3945,7 @@ class Agent:
             if self._web_async is not None:
                 with contextlib.suppress(Exception):
                     await self._web_async.aclose()
+            CURRENT_FREEZE_SESSION_ID.reset(freeze_ctx_token)
             self._active_request_id = prev_round_request_id
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
             if self._ask is not None:

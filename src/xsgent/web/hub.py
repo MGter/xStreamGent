@@ -210,7 +210,23 @@ class Hub:
 
     # ---- 生命周期与事件 -------------------------------------------------------------
 
+    def _on_freeze_change(self, session_id: str, payload: dict[str, Any]) -> None:
+        del payload
+        view = self.views.get(session_id)
+        if view is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(
+                self._publish, view, {"type": "meta", "meta": self._meta(view)}
+            )
+        except RuntimeError:
+            pass
+
     def start(self) -> None:
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+        DEFAULT_FREEZE_REGISTRY.add_listener(self._on_freeze_change)
         self._spawn(self._watch_subagents(), "subagents")
         self._spawn(self._watch_external(), "external")
         self._spawn(self._watch_schedules(), "schedules")
@@ -290,6 +306,9 @@ class Hub:
             _log.debug("后台预热会话缓存失败", exc_info=True)
 
     async def aclose(self) -> None:
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+        DEFAULT_FREEZE_REGISTRY.remove_listener(self._on_freeze_change)
         for view in self.views.values():
             view.queue.clear()
             view.queued_item_ids.clear()
@@ -767,6 +786,9 @@ class Hub:
     def _meta(self, view: View) -> dict[str, Any]:
         session, permission = view.session, view.session.permission
         remote = workspace_for(view.root)
+        from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+        freeze_snap = DEFAULT_FREEZE_REGISTRY.snapshot(session.id)
         goal = session.goal
         level = {
             SandboxMode.READ_ONLY: "read",
@@ -861,6 +883,10 @@ class Hub:
             },
             "running": view.running,
             "state": view.state,
+            "frozen": bool(freeze_snap.get("frozen", False)),
+            "freezeReason": str(freeze_snap.get("reason") or ""),
+            "frozenChildren": int(freeze_snap.get("frozen_children") or 0),
+            "trackedPids": int(freeze_snap.get("tracked_pids") or 0),
             "queued": len(view.queue),
             "queuedItems": [
                 item.display_text() if isinstance(item, QueuedInput) else item
@@ -1889,6 +1915,50 @@ class Hub:
                 else elapsed
             )
             parent_id, depth = _subagent_parent_and_depth(view.session, child_id, row)
+            recent_signals: list[dict[str, Any]] = []
+            handoff_id = str(row.get("handoff_id") or "")
+            raw_events = getattr(view.session, "telemetry_events", None) or []
+            if isinstance(raw_events, list):
+                branch_ref = str(row.get("branch_id") or row.get("label") or child_id)
+                for ev in raw_events:
+                    if not isinstance(ev, dict):
+                        continue
+                    etype = str(ev.get("type") or "")
+                    if etype == "branch/handoff" and (
+                        ev.get("child_id") == child_id or ev.get("branch_id") == branch_ref
+                    ):
+                        if ev.get("handoff_id"):
+                            handoff_id = str(ev.get("handoff_id"))
+                    elif etype in ("branch/signal", "signal/routed", "signal/router_failed") and (
+                        ev.get("child_id") == child_id
+                        or ev.get("branch_id") == branch_ref
+                        or ev.get("from_branch") == branch_ref
+                        or ev.get("target_branch") == branch_ref
+                    ):
+                            recent_signals.append(
+                                {
+                                    "type": etype,
+                                    "kind": str(ev.get("kind") or ev.get("signal_kind") or ""),
+                                    "summary": str(
+                                        ev.get("summary")
+                                        or ev.get("reason")
+                                        or ev.get("error")
+                                        or ""
+                                    )[:240],
+                                    "from": str(ev.get("from_branch") or ev.get("branch_id") or ""),
+                                    "to": str(ev.get("target_branch") or ev.get("route") or ""),
+                                    "ts": str(ev.get("ts") or ""),
+                                }
+                            )
+                recent_signals = recent_signals[-8:]
+            comp_check: dict[str, Any] | None = None
+            if wt_id and view.session.remote is None:
+                with contextlib.suppress(Exception):
+                    from xsgent.agent.worktrees import WorktreeStore
+
+                    rec = WorktreeStore(view.root).resolve(wt_id)
+                    if isinstance(rec.composition_check, dict):
+                        comp_check = dict(rec.composition_check)
             rows.append(
                 {
                     "id": child_id,
@@ -1917,6 +1987,10 @@ class Hub:
                     "stale_reason": str(row.get("stale_reason") or ""),
                     "signals_emitted": int(row.get("signals_emitted") or 0),
                     "signals_received": int(row.get("signals_received") or 0),
+                    "depends_on": list(row.get("depends_on") or []),
+                    "handoff_id": handoff_id,
+                    "recent_signals": recent_signals,
+                    "composition_check": comp_check,
                     "context_mode": str(row.get("context_mode") or ""),
                     "task_id": task_id,
                     "elapsed": elapsed,

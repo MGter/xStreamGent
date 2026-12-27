@@ -1124,6 +1124,36 @@ export async function settingsDialog(options = null) {
       numInput("maxActiveSubagents", "同时活跃子代理上限（1-32）", { min: 1, max: 32, fallback: 4 }),
       numInput("maxSubagentDepth", "最大嵌套深度（0-5，0=禁止委派）", { min: 0, max: 5, fallback: 1 }),
       flag(data, "subagentInheritMcp", "子代理默认继承外部 MCP 工具（默认关闭以节省上下文；也可按专家或调用单独指定）"),
+      (() => {
+        const postInput = h("input", {
+          value: data.worktreePostApplyCmd ?? "",
+          placeholder: "例如：uv run pytest -q（留空则合入后不自动运行组合验证）",
+          oninput: () => { data.worktreePostApplyCmd = postInput.value; },
+        });
+        return h("label", {}, h("span", {}, "Worktree 合入后组合验证命令（worktree_post_apply_cmd）"), postInput);
+      })(),
+      ...(() => {
+        data.policyModes = data.policyModes ?? {};
+        const defs = [
+          ["branch_budget_mode", "分支预算与自动交接（branch_budget_mode）"],
+          ["request_guard_mode", "请求无进展守卫（request_guard_mode）"],
+          ["read_budget_mode", "读取预算控制（read_budget_mode）"],
+          ["claim_gate_mode", "交付声明门禁（claim_gate_mode）"],
+          ["file_hint_mode", "文件提示校验（file_hint_mode）"],
+          ["effort_policy_mode", "推理强度策略（effort_policy_mode）"],
+        ];
+        return [
+          h("p.dim", {}, "执行治理策略（0030）：off=关闭 · observe=仅观测记录 · enforce=启用拦截/续期"),
+          ...defs.map(([pkey, plabel]) => {
+            const sel = h("select", {
+              onchange: () => { data.policyModes[pkey] = sel.value; },
+            }, ...["off", "observe", "enforce"].map((m) =>
+              h("option", { value: m, selected: (data.policyModes[pkey] || "off") === m }, m)
+            ));
+            return h("label", {}, h("span", {}, plabel), sel);
+          }),
+        ];
+      })(),
     ];
   };
 

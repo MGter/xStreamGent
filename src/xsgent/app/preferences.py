@@ -421,6 +421,14 @@ _BOOL_FIELDS = (
     "branch_router_enabled",
     "branch_require_review_items",
 )  # 开关类设置
+_POLICY_MODE_FIELDS = (
+    "branch_budget_mode",
+    "file_hint_mode",
+    "read_budget_mode",
+    "request_guard_mode",
+    "claim_gate_mode",
+    "effort_policy_mode",
+)  # 0030 治理策略模式（off / observe / enforce）
 _CHOICE_FIELDS = (
     "api",
     "reasoning_effort",
@@ -429,6 +437,7 @@ _CHOICE_FIELDS = (
     "branch_router_effort",
     "branch_default_context",
     "branch_prune_policy",
+    *_POLICY_MODE_FIELDS,
 )  # 选择项
 _INT_FIELDS = (
     "suggest_count",
@@ -455,6 +464,7 @@ def save_settings(base: Settings, settings: Settings) -> None:
         "proxy",
         "judge_model",
         "reasoning_off_value",
+        "worktree_post_apply_cmd",
         *_OPTIONAL_MODEL_FIELDS,
         *_CHOICE_FIELDS,
         *_BOOL_FIELDS,
@@ -500,6 +510,15 @@ def load_tui_settings(base: Settings) -> Settings:
         ints = {k: data.pop(k) for k in _INT_FIELDS if k in data}
         if "api" in choices and choices["api"] not in API_KINDS:
             return _with_saved_providers(base)
+        for pkey in _POLICY_MODE_FIELDS:
+            if pkey in choices and choices[pkey] not in ("off", "observe", "enforce"):
+                choices.pop(pkey, None)
+        if "worktree_post_apply_cmd" in data:
+            raw_cmd = data.pop("worktree_post_apply_cmd")
+            if raw_cmd is None or raw_cmd == "":
+                flags["worktree_post_apply_cmd"] = None
+            elif isinstance(raw_cmd, str):
+                flags["worktree_post_apply_cmd"] = raw_cmd.strip() or None
         for eff_key in (
             "reasoning_effort",
             "subagent_reasoning_effort",

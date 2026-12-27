@@ -69,6 +69,7 @@ def _unavailable(reason: str, message: str) -> dict[str, Any]:
         "message": message,
         "main": None,
         "hiddenCount": 0,
+        "pruneCandidates": 0,
         "branches": [],
     }
 
@@ -376,6 +377,9 @@ def _build_branch_entry(
         "overlaps": bool(row.get("overlaps", False)),
         "dirtyOverlaps": list(row.get("dirty_overlaps") or []),
         "siblingOverlaps": list(row.get("sibling_overlaps") or []),
+        "compositionCheck": dict(record.composition_check)
+        if isinstance(record.composition_check, dict)
+        else None,
         "createdAt": record.created_at or "",
     }
 
@@ -442,6 +446,17 @@ def _build_with_repo(
         else [rec for rec in records if rec.state not in _HIDDEN_STATES]
     )
     hidden_count = 0 if include_all else len(records) - len(visible)
+    # 统计可安全清理的工作树（已合入/已丢弃/失联记录 + 无元数据的孤儿目录）
+    known_ids = {rec.id for rec in records}
+    prune_candidates = sum(1 for rec in records if rec.state in ("merged", "discarded", "broken"))
+    wt_base = Path(repo.root) / WORKTREE_DIR
+    if wt_base.is_dir():
+        try:
+            for child in wt_base.iterdir():
+                if child.is_dir() and child.name not in known_ids:
+                    prune_candidates += 1
+        except OSError:
+            pass
     ordered = _sort_records(visible)
 
     heads: dict[str, str | None] = {}
@@ -483,6 +498,7 @@ def _build_with_repo(
             "commits": main_commits,
         },
         "hiddenCount": hidden_count,
+        "pruneCandidates": prune_candidates,
         "branches": branches,
     }
     has_active = any(branch["state"] == "active" for branch in branches)

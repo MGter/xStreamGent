@@ -23,7 +23,7 @@ from xsgent.config import Settings
 from xsgent.remote import active as remote_active
 from xsgent.web.hub import Client, Hub
 
-TOP_KEYS = {"available", "reason", "message", "main", "hiddenCount", "branches"}
+TOP_KEYS = {"available", "reason", "message", "main", "hiddenCount", "pruneCandidates", "branches"}
 MAIN_KEYS = {"ref", "head", "detached", "commits"}
 COMMIT_KEYS = {"sha", "short", "subject", "ts", "isMerge"}
 BRANCH_KEYS = {
@@ -56,6 +56,7 @@ BRANCH_KEYS = {
     "overlaps",
     "dirtyOverlaps",
     "siblingOverlaps",
+    "compositionCheck",
     "createdAt",
 }
 

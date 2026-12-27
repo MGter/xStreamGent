@@ -866,6 +866,12 @@ const global = {
       inspector.updateCounts();
     }
   },
+  worktrees: ({ session }) => {
+    if (!session || session === state.meta?.id) {
+      const host = inspector.subagentHost?.() || document.querySelector(".sa-root")?.parentElement;
+      if (host) refreshWorktreesPanel(host);
+    }
+  },
   metrics: ({ session, metrics }) => {
     metricsMap.set(session, metrics);
     if (session === state.meta?.id) showMetrics(metrics);

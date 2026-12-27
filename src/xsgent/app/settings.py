@@ -159,6 +159,8 @@ class SettingsSaveRequest:
     api_key: str = field(default="", repr=False)
     api_key_name: str = ""
     web_search: Any = _SENTINEL
+    worktree_post_apply_cmd: Any = _SENTINEL
+    policy_modes: Mapping[str, Any] | None = None
     env: Mapping[str, str] | None = None
     config_file_path: Path | None = None
 
@@ -863,6 +865,29 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
             if raw_se in ("", "inherit", "auto", "default")
             else normalize_reasoning_effort(raw_se)
         )
+
+    if request.worktree_post_apply_cmd is not _SENTINEL:
+        raw_post = request.worktree_post_apply_cmd
+        choices["worktree_post_apply_cmd"] = (
+            raw_post.strip() if isinstance(raw_post, str) and raw_post.strip() else None
+        )
+
+    if isinstance(request.policy_modes, Mapping):
+        valid_policy_keys = (
+            "branch_budget_mode",
+            "file_hint_mode",
+            "read_budget_mode",
+            "request_guard_mode",
+            "claim_gate_mode",
+            "effort_policy_mode",
+        )
+        for pkey in valid_policy_keys:
+            if pkey not in request.policy_modes:
+                continue
+            raw_mode = str(request.policy_modes[pkey] or "").strip().lower()
+            if raw_mode not in ("off", "observe", "enforce"):
+                raise ValueError(f"治理策略 {pkey} 仅支持 off / observe / enforce")
+            choices[pkey] = raw_mode
 
     if request.subagent_timeout_seconds is not _SENTINEL:
         choices["subagent_timeout_seconds"] = _parse_int_range(

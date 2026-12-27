@@ -197,6 +197,14 @@ class WorktreeTreeRequest(SessionOpRequest):
     branch_limit: int = Field(default=50, alias="branchLimit")
 
 
+class BranchTakeoverRequest(SessionOpRequest):
+    handoff_id: str = Field(default="", alias="handoffId")
+    worktree_id: str = Field(default="", alias="worktreeId")
+    child_id: str = Field(default="", alias="childId")
+    precheck_only: bool = Field(default=False, alias="precheckOnly")
+    explicit_budget_ms: int | None = Field(default=None, alias="explicitBudgetMs")
+
+
 class WorkspacesCollapseRequest(SessionOpRequest):
     workspace: str = ""
     collapsed: bool = False
@@ -591,6 +599,7 @@ class WorktreeTreeBranchResponse(OpResponse):
     overlaps: bool
     dirty_overlaps: list[str] = Field(alias="dirtyOverlaps")
     sibling_overlaps: list[str] = Field(alias="siblingOverlaps")
+    composition_check: dict[str, Any] | None = Field(default=None, alias="compositionCheck")
     created_at: str = Field(alias="createdAt")
 
 
@@ -600,6 +609,7 @@ class WorktreeTreeResponse(OpResponse):
     message: str | None = None
     main: WorktreeTreeMainResponse | None = None
     hidden_count: int = Field(default=0, alias="hiddenCount")
+    prune_candidates: int = Field(default=0, alias="pruneCandidates")
     branches: list[WorktreeTreeBranchResponse] = Field(default_factory=list)
 
 
@@ -779,7 +789,8 @@ class SchedulesEvent(EventBase):
 
 class WorktreesEvent(EventBase):
     type: Literal["worktrees"] = "worktrees"
-    rows: list[Any]
+    action: str = ""
+    rows: list[Any] = Field(default_factory=list)
 
 
 EventUnion: TypeAlias = (  # noqa: UP040

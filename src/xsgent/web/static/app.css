@@ -4230,3 +4230,162 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 .inline-prompt-hint {
   font-size: 11px;
 }
+
+
+/* 会话暂停/恢复按钮与提示条、分支接管/信号明细/工作树清理面板 */
+.composer-bar .freeze-btn {
+  border: 1px solid var(--border, rgba(128,128,128,0.28));
+  background: var(--surface-2, rgba(128,128,128,0.08));
+  color: var(--text, inherit);
+  font-size: 12px;
+  font-weight: 600;
+}
+.composer-bar .freeze-btn.is-frozen {
+  background: var(--accent, #2563eb);
+  border-color: var(--accent, #2563eb);
+  color: #fff;
+}
+.freeze-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 12px 6px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2563eb) 35%, transparent);
+  background: color-mix(in srgb, var(--accent, #2563eb) 10%, var(--surface, transparent));
+  font-size: 12px;
+}
+.freeze-banner-text {
+  color: var(--text, inherit);
+  font-weight: 500;
+}
+.sa-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+.sa-alert-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid var(--border, rgba(128,128,128,0.22));
+  background: var(--surface-2, rgba(128,128,128,0.06));
+}
+.sa-alert-item.is-fail {
+  border-color: color-mix(in srgb, #ef4444 40%, transparent);
+  background: color-mix(in srgb, #ef4444 8%, transparent);
+}
+.sa-alert-item.is-handoff, .sa-alert-item.is-frozen {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 40%, transparent);
+  background: color-mix(in srgb, var(--accent, #2563eb) 8%, transparent);
+}
+.sa-deps, .sa-comp-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--border, rgba(128,128,128,0.25));
+}
+.sa-comp-badge.is-ok {
+  color: #16a34a;
+  border-color: color-mix(in srgb, #16a34a 40%, transparent);
+  background: color-mix(in srgb, #16a34a 10%, transparent);
+}
+.sa-comp-badge.is-fail {
+  color: #dc2626;
+  border-color: color-mix(in srgb, #dc2626 40%, transparent);
+  background: color-mix(in srgb, #dc2626 10%, transparent);
+}
+.sa-takeover-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  border: 1px solid var(--accent, #2563eb);
+  background: color-mix(in srgb, var(--accent, #2563eb) 12%, transparent);
+  color: var(--accent, #2563eb);
+  cursor: pointer;
+}
+.sa-signals {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(128,128,128,0.06));
+  font-size: 11.5px;
+}
+.sa-signals-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+  opacity: 0.85;
+}
+.sa-signal-item {
+  display: flex;
+  gap: 6px;
+  padding: 2px 0;
+}
+.sa-signal-kind {
+  font-family: var(--mono, monospace);
+  font-size: 10.5px;
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+.sa-wt-panel {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sa-wt-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.sa-wt-prune-btn {
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  border: 1px solid var(--border, rgba(128,128,128,0.3));
+  background: var(--surface-2, rgba(128,128,128,0.08));
+  cursor: pointer;
+}
+.sa-wt-prune-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sa-wt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sa-wt-card {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(128,128,128,0.22));
+  background: var(--surface, transparent);
+}
+.sa-wt-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.sa-wt-state {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2, rgba(128,128,128,0.12));
+}
+.sa-wt-card-sub {
+  margin-top: 4px;
+  font-size: 11.5px;
+  opacity: 0.78;
+  word-break: break-all;
+}

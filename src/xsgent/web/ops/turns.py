@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 
 from xsgent.agent.approval import ApprovalOutcome
@@ -32,6 +33,7 @@ from xsgent.web.hub_types import (
 from xsgent.web.protocol import (
     ApproveRequest,
     AskRespondRequest,
+    BranchTakeoverRequest,
     CompleteRequest,
     CompleteResponse,
     InputRequest,
@@ -443,7 +445,98 @@ async def handle_worktree(hub: Any, client: Client, req: WorktreeRequest) -> Any
             raise HubError(f"不支持的 worktree 操作：{action}")
     except WorktreeError as exc:
         raise HubError(exc.to_tool_message()) from exc
+    if action in ("rm", "prune") or (action == "apply" and not args.get("check_only")):
+        from xsgent.app.branch_tree import clear_branch_tree_cache
+
+        clear_branch_tree_cache()
+        rows: list[Any] = []
+        with contextlib.suppress(Exception):
+            rows = await asyncio.to_thread(store.list, include_all=True)
+        hub.publish(view, {"type": "worktrees", "action": action, "rows": rows})
     return {"ok": True, "action": action, "data": data}
+
+
+async def handle_branch_takeover(hub: Any, client: Client, req: BranchTakeoverRequest) -> Any:
+    """设计 0030 §4 P0-1：分支恢复预检与原子接管（按 handoff_id + revision 去重）。"""
+    args = wire_args(req)
+    del client
+    view = await hub.ensure_view(args)
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+    from xsgent.app.branch_recovery import (
+        claim_recovery,
+        load_latest_manifest,
+        precheck_recovery,
+    )
+    from xsgent.remote.active import workspace_for
+
+    is_remote = view.session.remote is not None or workspace_for(view.root) is not None
+    handoff_id = text_arg(args, "handoffId") or text_arg(args, "handoff_id")
+    worktree_id = text_arg(args, "worktreeId") or text_arg(args, "worktree_id")
+    child_id = text_arg(args, "childId") or text_arg(args, "child_id")
+    precheck_only = bool(args.get("precheckOnly") or args.get("precheck_only"))
+    explicit_budget = args.get("explicitBudgetMs", args.get("explicit_budget_ms"))
+
+    target_root = view.root
+    if worktree_id and not is_remote:
+        try:
+            rec = await asyncio.to_thread(WorktreeStore(view.root).resolve, worktree_id)
+            wt_path = rec.to_worktree().path
+            if wt_path.is_dir():
+                target_root = wt_path
+        except WorktreeError:
+            pass
+
+    writer_alive = False
+    if child_id:
+        sub_row = view.session.subagents.get(child_id)
+        if isinstance(sub_row, dict) and sub_row.get("status") == "running":
+            writer_alive = True
+
+    manifest = await asyncio.to_thread(load_latest_manifest, target_root, handoff_id or None)
+    if manifest is None and target_root != view.root:
+        manifest = await asyncio.to_thread(load_latest_manifest, view.root, handoff_id or None)
+        if manifest is not None:
+            target_root = view.root
+    if manifest is None:
+        return {
+            "ok": False,
+            "state": "not_found",
+            "reasons": ["handoff_not_found"],
+            "message": "未找到可接管的交接清单（handoff）",
+        }
+
+    if precheck_only:
+        return await asyncio.to_thread(
+            precheck_recovery,
+            target_root,
+            manifest,
+            writer_alive=writer_alive,
+            remote=is_remote,
+        )
+
+    holder = f"web:{view.session.id}"
+    result = await asyncio.to_thread(
+        claim_recovery,
+        target_root,
+        manifest,
+        holder=holder,
+        writer_alive=writer_alive,
+        explicit_budget_ms=explicit_budget if isinstance(explicit_budget, int) else None,
+        remote=is_remote,
+    )
+    if result.get("ok"):
+        view.session.record_telemetry(
+            "branch/takeover",
+            {
+                "handoff_id": result.get("handoff_id"),
+                "revision": result.get("revision"),
+                "worktree_id": result.get("worktree_id"),
+                "new_run_id": result.get("new_run_id"),
+                "deduplicated": bool(result.get("deduplicated")),
+            },
+        )
+        hub.publish(view, {"type": "subagents", "rows": hub.subagent_rows(view)})
+    return result
 
 
 async def handle_worktree_tree(hub: Any, client: Client, req: WorktreeTreeRequest) -> Any:
@@ -460,6 +553,7 @@ async def handle_worktree_tree(hub: Any, client: Client, req: WorktreeTreeReques
             "message": "远程工作区暂不支持 worktree 分支树",
             "main": None,
             "hiddenCount": 0,
+            "pruneCandidates": 0,
             "branches": [],
         }
     from xsgent.app.branch_tree import annotate_branch_tree, build_branch_tree
@@ -512,3 +606,4 @@ def register(router: OpRouter) -> None:
     router.register(
         "worktree.tree", WorktreeTreeRequest, WorktreeTreeResponse, handle_worktree_tree
     )
+    router.register("branch.takeover", BranchTakeoverRequest, None, handle_branch_takeover)

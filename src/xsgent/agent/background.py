@@ -44,6 +44,7 @@ class Job:
     timeout: float | None = None
     timed_out: bool = False
     timeout_task: asyncio.Task[None] | None = None
+    session_id: str | None = None
 
     @property
     def returncode(self) -> int | None:
@@ -103,6 +104,7 @@ class JobManager:
         description: str = "",
         on_exit: Callable[[Job], None] | None = None,
         timeout: float | None = None,
+        session_id: str | None = None,
     ) -> Job:
         running = [job for job in self.jobs.values() if job.returncode is None]
         if len(running) >= MAX_JOBS:
@@ -122,6 +124,7 @@ class JobManager:
             description=description.strip(),
             on_exit=on_exit,
             timeout=timeout,
+            session_id=session_id,
         )
         job.reader = asyncio.create_task(self._pump(job), name=f"xsgent:{job_id}")
         self.jobs[job_id] = job
@@ -158,8 +161,12 @@ class JobManager:
             )
             await job.proc.wait()
         finally:
-            # 仅在进程确实退出后停止计时器；读取异常时不提前取消，避免留下无超时约束的孤儿进程
+            # 仅在进程确实退出后停止计时器并注销冻结 PID 跟踪
             if job.returncode is not None:
+                from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
+
+                if job.proc.pid is not None:
+                    DEFAULT_FREEZE_REGISTRY.unregister_pid(job.session_id, job.proc.pid)
                 await self._stop_timeout_task(job)
         job.changed.set()
         if job.on_exit is not None:

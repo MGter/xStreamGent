@@ -213,6 +213,15 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
         "maxSubagentDepth": current.max_subagent_depth,
         "maxActiveSubagents": current.max_active_subagents,
         "subagentInheritMcp": current.subagent_inherit_mcp,
+        "worktreePostApplyCmd": current.worktree_post_apply_cmd or "",
+        "policyModes": {
+            "branch_budget_mode": current.branch_budget_mode,
+            "file_hint_mode": current.file_hint_mode,
+            "read_budget_mode": current.read_budget_mode,
+            "request_guard_mode": current.request_guard_mode,
+            "claim_gate_mode": current.claim_gate_mode,
+            "effort_policy_mode": current.effort_policy_mode,
+        },
         "subagentEfforts": list(
             dict.fromkeys(
                 [
@@ -329,6 +338,10 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         request_kwargs["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
     if "webSearch" in args and args["webSearch"] is not None:
         request_kwargs["web_search"] = args["webSearch"]
+    if "worktreePostApplyCmd" in args:
+        request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
+    if "policyModes" in args and isinstance(args["policyModes"], dict):
+        request_kwargs["policy_modes"] = args["policyModes"]
     if not isinstance(request_kwargs["keys"], dict):
         raise HubError("快捷键设置不合法")
     try:

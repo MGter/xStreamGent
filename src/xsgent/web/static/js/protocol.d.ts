@@ -769,6 +769,7 @@ export interface OpRequestMap {
   "workspaces.reorder": WorkspacesReorderRequest;
   "worktree": WorktreeRequest;
   "worktree.tree": WorktreeTreeRequest;
+  "branch.takeover": { session?: string; handoffId?: string; worktreeId?: string; childId?: string; precheckOnly?: boolean; explicitBudgetMs?: number | null };
 }
 
 export interface OpResponseMap {
@@ -840,6 +841,7 @@ export interface OpResponseMap {
   "workspaces.reorder": string[];
   "worktree": WorktreeResponse;
   "worktree.tree": WorktreeTreeResponse;
+  "branch.takeover": Record<string, unknown>;
 }
 
 export type ServerEvent =
