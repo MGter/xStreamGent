@@ -40,8 +40,9 @@ class Client:
     的多个窗格挂在同一会话上）：所以记的是会话集合，事件按会话 id 推送，由页面分发给面板。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, client_ip: str = "") -> None:
         self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.client_ip: str = client_ip
         self.sessions: set[str] = set()
         self._dropped = False
 

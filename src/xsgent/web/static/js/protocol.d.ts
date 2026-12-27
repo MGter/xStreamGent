@@ -342,6 +342,7 @@ export interface SettingsSaveRequest {
   maxActiveSubagents?: unknown;
   subagentInheritMcp?: unknown;
   webSearch?: unknown;
+  webNetwork?: unknown;
 }
 
 export interface SshHostsRequest {

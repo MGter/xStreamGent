@@ -332,6 +332,7 @@ class SettingsSaveRequest(OpRequest):
     max_active_subagents: Any = Field(default=None, alias="maxActiveSubagents")
     subagent_inherit_mcp: Any = Field(default=None, alias="subagentInheritMcp")
     web_search: Any = Field(default=None, alias="webSearch")
+    web_network: Any = Field(default=None, alias="webNetwork")
 
 
 class AvatarSetRequest(SessionOpRequest):

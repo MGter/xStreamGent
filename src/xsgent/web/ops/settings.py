@@ -27,6 +27,11 @@ from xsgent.web.hub_types import (
     HubError,
     text_arg,
 )
+from xsgent.web.network import (
+    WebNetworkPolicy,
+    save_web_network_config,
+    validate_web_network_config,
+)
 from xsgent.web.protocol import (
     AvatarClearRequest,
     AvatarSetRequest,
@@ -181,7 +186,10 @@ async def handle_providers_test(hub: Any, client: Client, req: ProvidersTestRequ
 
 async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest) -> Any:
     args = wire_args(req)
-    del client
+    policy = getattr(hub, "network_policy", None) or WebNetworkPolicy()
+    active_hosts = tuple(getattr(hub, "runtime_bind_hosts", ()) or ())
+    active_port = getattr(hub, "runtime_port", None)
+    client_ip = getattr(client, "client_ip", "") or ""
     view = hub.views.get(text_arg(args, "session"))
     current = hub.settings
     root = view.root if view is not None and workspace_for(view.root) is None else None
@@ -203,6 +211,11 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
             "auto_review": current.aux_models.auto_review or "",
         },
         "webSearch": web_search_settings_payload(current),
+        "webNetwork": policy.config.to_payload(
+            active_hosts=active_hosts,
+            active_port=active_port,
+            client_ip=client_ip,
+        ),
         "additionalDirs": "\n".join(str(p) for p in current.additional_dirs),
         "reasoningOffValue": current.reasoning_off_value or "",
         # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
@@ -359,10 +372,21 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         request_kwargs["policy_modes"] = args["policyModes"]
     if not isinstance(request_kwargs["keys"], dict):
         raise HubError("快捷键设置不合法")
+    validated_network = None
+    if "webNetwork" in args and args["webNetwork"] is not None:
+        try:
+            validated_network = validate_web_network_config(args["webNetwork"])
+        except ValueError as exc:
+            raise HubError(str(exc)) from exc
     try:
         result = save_all_settings(AppSettingsSaveRequest(**request_kwargs))
     except ValueError as exc:
         raise HubError(str(exc)) from exc
+    if validated_network is not None:
+        save_web_network_config(validated_network)
+        policy = getattr(hub, "network_policy", None)
+        if policy is not None:
+            policy.update(validated_network)
     hub.base = result.base
     hub.settings = result.settings
     hub.refresh_extensions()

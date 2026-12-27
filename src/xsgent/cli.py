@@ -1436,9 +1436,8 @@ def tui(
     "--host",
     "hosts",
     multiple=True,
-    default=("127.0.0.1",),
-    show_default=True,
-    help="监听地址；可重复，例如同时监听本机、局域网和 Tailscale。",
+    default=(),
+    help="监听地址；可重复（不传时读取设置页配置，默认仅 127.0.0.1）。",
 )
 @click.option(
     "--port",
@@ -1479,16 +1478,18 @@ def web(
     网页可以执行命令，监听局域网地址时请配合 HTTPS 或可信网络（如 Tailscale）。
     """
     from xsgent.agent.session import set_writer_kind
+    from xsgent.web.network import load_web_network_config
     from xsgent.web.server import serve  # 惰性导入：不让其他子命令背负 Web 依赖
 
     set_writer_kind("web")  # 写入会话的每一行标明来自 Web，别处据此说明“谁改了什么”
     if (tls_cert is None) != (tls_key is None):
         raise click.UsageError("--tls-cert 与 --tls-key 要一起使用")
     settings = _load_settings()
+    effective_hosts = hosts if hosts else load_web_network_config().effective_bind_hosts()
     serve(
         settings,
         cwd,
-        hosts=hosts,
+        hosts=effective_hosts,
         port=port,
         open_browser=not no_open,
         tls=(tls_cert, tls_key) if tls_cert and tls_key else None,

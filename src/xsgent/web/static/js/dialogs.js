@@ -1529,6 +1529,155 @@ export async function settingsDialog(options = null) {
       fields: [["name", "名字"], ["event", "事件", { options: data.hookEvents }], ["matcher", "工具匹配（通配符：run_command、mcp__*、*）"],
         ["command", "命令（stdin 收到 JSON；退出码 2 = 拦截/要求继续）"], ["timeout", "超时（秒）", { number: true }], ["enabled", "启用", { flag: true }]],
     }), h("p.dim", {}, "钩子只读用户级配置（~/.xsgent/hooks.json），不会执行仓库里自带的钩子。")],
+    访问与安全: () => {
+      const net = data.webNetwork ?? (data.webNetwork = {
+        bindMode: "loopback",
+        bindHosts: ["127.0.0.1"],
+        ipMode: "any",
+        allowlist: [],
+        blocklist: [],
+        alwaysAllowLoopback: true,
+        trustProxyHeaders: false,
+        activeHosts: [],
+        activePort: null,
+        clientIp: "",
+        localIps: [],
+        restartRequired: false,
+      });
+      if (typeof net.bindHostsText !== "string") {
+        net.bindHostsText = Array.isArray(net.bindHosts) ? net.bindHosts.join("\n") : String(net.bindHosts ?? "");
+      }
+      if (typeof net.allowlistText !== "string") {
+        net.allowlistText = Array.isArray(net.allowlist) ? net.allowlist.join("\n") : String(net.allowlist ?? "");
+      }
+      if (typeof net.blocklistText !== "string") {
+        net.blocklistText = Array.isArray(net.blocklist) ? net.blocklist.join("\n") : String(net.blocklist ?? "");
+      }
+
+      const activeList = Array.isArray(net.activeHosts) && net.activeHosts.length
+        ? net.activeHosts.map((host) => (net.activePort ? `${host}:${net.activePort}` : host)).join("、")
+        : "127.0.0.1（默认）";
+      const localIps = Array.isArray(net.localIps) ? net.localIps : [];
+      const clientIp = String(net.clientIp ?? "").trim();
+
+      const customBindInput = h("textarea", {
+        rows: 2,
+        value: net.bindHostsText,
+        placeholder: "每行或逗号分隔一个监听 IP，例如：\n192.168.1.10\n100.64.0.1",
+        oninput: () => { net.bindHostsText = customBindInput.value; },
+      });
+      const customBindField = field("指定绑定 IP（可填多个本机网卡 / Tailscale IP）", customBindInput);
+      const bindNote = h("p.dim");
+      const updateBindUi = () => {
+        const mode = net.bindMode || "loopback";
+        customBindField.hidden = mode !== "custom";
+        if (mode === "loopback") {
+          bindNote.textContent = "仅本机 127.0.0.1 可访问，默认最安全。修改监听地址后需重启 Web 服务生效。";
+        } else if (mode === "all") {
+          bindNote.textContent = "监听 0.0.0.0（全部网卡），手机/局域网设备可直接访问；强烈建议配合下方「仅本机与局域网」或「仅白名单」模式使用。修改后需重启 Web 服务生效。";
+        } else {
+          bindNote.textContent = "仅监听你指定的本机 IP（桌面端会自动保留 127.0.0.1 用于本地健康检查）。修改后需重启 Web 服务生效。";
+        }
+      };
+
+      const bindSelect = h("select", {
+        onchange: () => {
+          net.bindMode = bindSelect.value;
+          updateBindUi();
+        },
+      },
+        h("option", { value: "loopback" }, "仅本机（127.0.0.1，默认）"),
+        h("option", { value: "all" }, "全部网卡（0.0.0.0，局域网/手机可访问）"),
+        h("option", { value: "custom" }, "指定 IP 地址"));
+      bindSelect.value = net.bindMode || "loopback";
+      updateBindUi();
+
+      const appendLine = (currentText, value) => {
+        const lines = String(currentText || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (!lines.includes(value)) lines.push(value);
+        return lines.join("\n");
+      };
+
+      const localIpBar = localIps.length
+        ? h("div.net-chip-row", {},
+          h("span.dim", {}, "检测到本机 IP："),
+          ...localIps.map((ip) => button(ip, () => {
+            net.bindMode = "custom";
+            bindSelect.value = "custom";
+            net.bindHostsText = appendLine(net.bindHostsText, ip);
+            customBindInput.value = net.bindHostsText;
+            updateBindUi();
+            toast(`已将 ${ip} 填入指定绑定 IP`);
+          }, "mini")))
+        : null;
+
+      const allowInput = h("textarea", {
+        rows: 3,
+        value: net.allowlistText,
+        placeholder: "支持单个 IP 或 CIDR 网段（每行或逗号分隔），例如：\n192.168.1.0/24\n100.64.0.0/10\n192.168.1.88",
+        oninput: () => { net.allowlistText = allowInput.value; },
+      });
+      const blockInput = h("textarea", {
+        rows: 3,
+        value: net.blocklistText,
+        placeholder: "黑名单优先级高于白名单与默认策略，例如：\n192.168.1.200\n203.0.113.0/24",
+        oninput: () => { net.blocklistText = blockInput.value; },
+      });
+
+      const ipModeNote = h("p.dim");
+      const updateIpModeUi = () => {
+        const mode = net.ipMode || "any";
+        if (mode === "any") {
+          ipModeNote.textContent = "不限来源 IP（仍需令牌认证，且黑名单立即拦截）。";
+        } else if (mode === "private") {
+          ipModeNote.textContent = "自动放行本机、局域网（10/8、172.16/12、192.168/16）、Tailscale（100.64/10）及下方白名单；黑名单优先生效。";
+        } else {
+          ipModeNote.textContent = "严格白名单模式：仅放行下方白名单内的 IP / 网段（以及开启防锁死时的本机回环）。";
+        }
+      };
+      const ipModeSelect = h("select", {
+        onchange: () => {
+          net.ipMode = ipModeSelect.value;
+          updateIpModeUi();
+        },
+      },
+        h("option", { value: "any" }, "不限来源 IP（黑名单 + 令牌认证）"),
+        h("option", { value: "private" }, "仅本机与局域网 / 内网 / Tailscale（推荐手机访问）"),
+        h("option", { value: "allowlist" }, "仅白名单 IP / 网段（最严格）"));
+      ipModeSelect.value = net.ipMode || "any";
+      updateIpModeUi();
+
+      const clientIpRow = clientIp
+        ? h("div.net-chip-row", {},
+          h("span.dim", {}, `当前访客 IP：${clientIp}`),
+          button("+ 加入白名单", () => {
+            net.allowlistText = appendLine(net.allowlistText, clientIp);
+            allowInput.value = net.allowlistText;
+            toast(`已将 ${clientIp} 加入白名单（点击保存后立即生效）`);
+          }, "mini"))
+        : null;
+
+      return [
+        h("div.net-status-card", {},
+          h("div.net-status-line", {}, h("b", {}, "当前监听："), h("code", {}, activeList)),
+          net.restartRequired
+            ? h("div.net-restart-hint", {}, "检测到监听 IP 配置与当前进程不一致，请重启 Web 服务使新监听地址生效。")
+            : null,
+          localIpBar,
+          clientIpRow),
+        h("div.settings-section-title", {}, "监听绑定 IP（重启 Web 服务后生效）"),
+        field("开放范围 / 绑定模式", bindSelect),
+        customBindField,
+        bindNote,
+        h("div.settings-section-title", {}, "来源 IP 访问控制（保存后立即热生效，无需重启）"),
+        field("来源 IP 策略", ipModeSelect),
+        ipModeNote,
+        field("IP 白名单（支持单个 IP 与 CIDR 网段）", allowInput),
+        field("IP 黑名单（最高优先级，始终拦截）", blockInput),
+        flag(net, "alwaysAllowLoopback", "始终放行本机回环（127.0.0.1 / ::1，防止把自己锁在外面）"),
+        flag(net, "trustProxyHeaders", "信任反向代理转发头（X-Forwarded-For / X-Real-IP，仅在 Nginx/Caddy 后开启）"),
+      ];
+    },
   };
   const body = h("div.settings-body");
   const bar = h("div.tabs");
@@ -1565,10 +1714,34 @@ export async function settingsDialog(options = null) {
     } else {
       delete payload.webSearch;
     }
+    let bindChanged = false;
+    if (data.webNetwork) {
+      const net = data.webNetwork;
+      const netPayload = {
+        bindMode: net.bindMode || "loopback",
+        bindHosts: typeof net.bindHostsText === "string" ? net.bindHostsText : (net.bindHosts ?? []),
+        ipMode: net.ipMode || "any",
+        allowlist: typeof net.allowlistText === "string" ? net.allowlistText : (net.allowlist ?? []),
+        blocklist: typeof net.blocklistText === "string" ? net.blocklistText : (net.blocklist ?? []),
+        alwaysAllowLoopback: Boolean(net.alwaysAllowLoopback ?? true),
+        trustProxyHeaders: Boolean(net.trustProxyHeaders ?? false),
+      };
+      payload.webNetwork = netPayload;
+      bindChanged = netPayload.bindMode !== initialNetBindMode
+        || String(netPayload.bindHosts) !== initialNetBindHosts;
+    }
     if (!await attempt(callHere("settings.save", payload))) return;
     box.close();
-    toast("设置已保存，下次请求生效");
+    toast(
+      bindChanged
+        ? "设置已保存（IP 黑白名单已立即生效；监听 IP 需重启 Web 服务后生效）"
+        : "设置已保存，下次请求生效",
+    );
   };
+  const initialNetBindMode = data.webNetwork?.bindMode || "loopback";
+  const initialNetBindHosts = Array.isArray(data.webNetwork?.bindHosts)
+    ? data.webNetwork.bindHosts.join("\n")
+    : String(data.webNetwork?.bindHosts ?? "");
   const before = JSON.stringify(data);
   const guard = () => JSON.stringify(data) === before || confirmBox("设置有未保存的修改，要放弃吗？", "放弃修改");
   const versionText = state.hello?.version

@@ -64,6 +64,7 @@ from xsgent.remote.active import workspace_for
 from xsgent.remote.protocol import RemoteError
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
 from xsgent.web.hub import Client, Hub, HubError, View
+from xsgent.web.network import WebNetworkPolicy, extract_client_ip
 from xsgent.web.preview import OfficePdfCache, PreviewError, inline_response_meta
 from xsgent.web.read_cache import (
     sessions_dir_fingerprint,
@@ -128,6 +129,45 @@ def _same_origin(connection: HTTPConnection) -> bool:
     return origin is not None and urlsplit(origin).netloc == connection.headers.get("host")
 
 
+class _IPAccessControl:
+    """来源 IP 黑白名单 / 内网模式实时拦截中间件（覆盖 HTTP 与 WebSocket）。"""
+
+    def __init__(self, app: ASGIApp, policy: WebNetworkPolicy) -> None:
+        self._app = app
+        self._policy = policy
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        decision = self._policy.check_scope(scope)
+        if decision.allowed:
+            await self._app(scope, receive, send)
+            return
+        _log.warning(
+            "IP 访问控制拦截 %s（%s）", decision.normalized_ip or "unknown", decision.reason
+        )
+        if scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 4403})
+            return
+        body = (
+            f"访问被拒绝：来源 IP（{decision.normalized_ip or '未知'}）不在允许范围内。"
+        ).encode()
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 403,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"cache-control", b"no-store"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
 class _SecurityHeaders:
     def __init__(self, app: ASGIApp) -> None:
         self._app = app
@@ -162,7 +202,14 @@ _LOGIN_PAGE = """<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8">
 <button class="primary">登录</button></form></body></html>"""
 
 
-def create_app(hub: Hub, token: str) -> Starlette:
+def create_app(
+    hub: Hub,
+    token: str,
+    *,
+    network_policy: WebNetworkPolicy | None = None,
+) -> Starlette:
+    policy = network_policy or getattr(hub, "network_policy", None) or WebNetworkPolicy()
+    hub.network_policy = policy
     auth = _Auth(token)
     tickets = PairingTicketVerifier(token)
     instance = os.environ.pop("XSGENT_DESKTOP_INSTANCE", None)
@@ -828,7 +875,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
         if await refuse(socket):
             return
         await socket.accept()
-        client = Client()
+        client = Client(client_ip=extract_client_ip(socket.scope, policy.config))
         hub.clients.add(client)
         running: set[asyncio.Task[None]] = set()
 
@@ -966,7 +1013,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
             WebSocketRoute("/ws/terminal", terminal),
             Mount("/static", StaticFiles(directory=STATIC_DIR)),
         ],
-        middleware=[Middleware(_SecurityHeaders)],
+        middleware=[Middleware(_IPAccessControl, policy=policy), Middleware(_SecurityHeaders)],
         lifespan=lifespan,
     )
 
@@ -1038,7 +1085,7 @@ def _write_pid_file(port: int, hosts: Sequence[str]) -> Path | None:
         "hosts": list(hosts),
         "started_at": datetime.now(UTC).isoformat(),
     }
-    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode()
     temp: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1427,6 +1474,9 @@ def serve(
             provider=select_sandbox_provider(),
             extensions=ExtensionRuntime.create(settings, root),
         )
+        hub.runtime_bind_hosts = tuple(bound)
+        hub.runtime_port = port
+        hub.network_policy = WebNetworkPolicy()
         urls = [f"{'https' if tls else 'http'}://{_url_host(name)}:{port}/" for name in bound]
         if sys.stdout.isatty():
             shown = [f"{url}?ticket={create_pairing_ticket(token)}" for url in urls]

@@ -174,7 +174,13 @@ def _run_serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
             flush=True,
         )
-    hosts = tuple(args.host) if args.host else ("127.0.0.1",)
+    from xsgent.web.network import load_web_network_config
+
+    hosts = (
+        tuple(args.host)
+        if args.host
+        else load_web_network_config().effective_bind_hosts(ensure_loopback=True)
+    )
     cwd = (args.cwd or Path.home()).expanduser()
     if not cwd.is_dir():
         cwd = Path.home()

@@ -359,13 +359,22 @@ def _is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
-def server_command(port: int, cwd: Path) -> list[str]:
+def server_command(
+    port: int, cwd: Path, *, home: Path | None = None
+) -> list[str]:
     """拉起服务子进程的命令。
 
     打包（PyInstaller 冻结）后是同一个 exe 的 ``--serve`` 模式；开发时是
     ``python -m xsgent.desktop --serve``。
+    默认仅监听 ``127.0.0.1``；若用户在设置页修改了绑定 IP，重启后按设置监听并保留回环健康探测。
     """
-    args = ["--serve", "--host", _LOOPBACK, "--port", str(port), "--cwd", str(cwd)]
+    from xsgent.web.network import load_web_network_config
+
+    hosts = load_web_network_config(home).effective_bind_hosts(ensure_loopback=True)
+    args = ["--serve"]
+    for host in hosts:
+        args.extend(["--host", host])
+    args.extend(["--port", str(port), "--cwd", str(cwd)])
     if _is_frozen():
         return [sys.executable, *args]
     return [sys.executable, "-m", "xsgent.desktop", *args]
@@ -433,7 +442,11 @@ class DesktopService:
             log_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise DesktopStartupError(f"无法创建数据目录 {log_path.parent}：{exc}") from exc
-        command = self._command if self._command is not None else server_command(port, self.cwd)
+        command = (
+            self._command
+            if self._command is not None
+            else server_command(port, self.cwd, home=self.home)
+        )
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
