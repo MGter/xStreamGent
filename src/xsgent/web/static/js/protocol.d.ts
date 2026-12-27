@@ -132,6 +132,7 @@ export interface InputRequest {
   attachments?: Record<string, unknown>[] | null;
   requestId?: string | null;
   mode?: string;
+  choiceMeta?: Record<string, unknown> | null;
 }
 
 export interface InterruptRequest {
