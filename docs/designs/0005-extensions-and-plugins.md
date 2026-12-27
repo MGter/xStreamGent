@@ -1,7 +1,7 @@
 # 0005 扩展体系：MCP 与插件分层
 
 日期：2026-12-21
-状态：E1 已实现（见第 8 节）；E2–E4 待实现。
+状态：E1–E4 已实现（2026-12-27 核对同步：E1 内置/entry point 插件与提示词注入，E2 声明式 `plugin.toml` 与 `xsgent plugins list/enable`，E3 生命周期 `hooks`，E4 插件 `commands`/`skills`/`state_dir` 均已落地于 `src/xsgent/extensions/{api,declarative,loader}.py` 与 `src/xsgent/cli.py`；对应需求 `R-0033`）。
 前置：[决策 0018 MCP 客户端](../decisions/0018-mcp-client.md)
 
 ## 1. 问题

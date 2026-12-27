@@ -1,7 +1,7 @@
 # 0031 Git 感知的快速 pytest 验证流水线设计
 
 - **日期**：2026-12-26
-- **状态**：Phase 1–4 主体已实施（基线 `89e7c7e` / `0.23.0`，剩余可选项为中期拆分 `test_tui.py`）
+- **状态**：Phase 1–4 及中期优化已全部实施（Phase 1–4 见提交 `81fc35b`，中期优化已完成 `tests/test_tui.py` 拆分为 `tests/test_tui.py`、`tests/test_tui_interactions.py`、`tests/test_tui_sessions.py` 与 `tests/_tui_helpers.py`，见提交 `323552c`；对应需求 `R-0061`）
 - **范围**：`tests/`、`pyproject.toml`、`scripts/verify`、`src/xsgent/agent/verification/`、`src/xsgent/app/verification.py`、`.github/workflows/ci.yml`
 - **关联设计**：
   - [0008 分层架构指南](0008-layered-architecture-guide.md)
