@@ -311,19 +311,41 @@ function updateSidebarFooter() {
 // ---- 三栏状态同步与拖动调整 -----------------------------------------------------
 
 function applyShellState() {
-  if (narrow.matches && ui.leftOpen && ui.rightOpen) {
+  const isNarrow = narrow.matches;
+  if (isNarrow && ui.leftOpen && ui.rightOpen) {
     ui.leftOpen = false;
   }
   leftSidebar.style.width = `${ui.leftWidth}px`;
   rightSidebar.style.width = `${ui.rightWidth}px`;
-  leftSidebar.hidden = !ui.leftOpen;
+  if (isNarrow) {
+    // 窄屏下保留节点参与 GPU transform 滑入/滑出动画，关闭时设为 inert 避免误触与焦点穿透
+    leftSidebar.hidden = false;
+    rightSidebar.hidden = false;
+    backdrop.hidden = false;
+    leftSidebar.classList.toggle("drawer-open", ui.leftOpen);
+    rightSidebar.classList.toggle("drawer-open", ui.rightOpen);
+    backdrop.classList.toggle("drawer-open", ui.leftOpen || ui.rightOpen);
+    leftSidebar.inert = !ui.leftOpen;
+    rightSidebar.inert = !ui.rightOpen;
+    leftSidebar.setAttribute("aria-hidden", String(!ui.leftOpen));
+    rightSidebar.setAttribute("aria-hidden", String(!ui.rightOpen));
+  } else {
+    leftSidebar.classList.remove("drawer-open");
+    rightSidebar.classList.remove("drawer-open");
+    backdrop.classList.remove("drawer-open");
+    leftSidebar.inert = false;
+    rightSidebar.inert = false;
+    leftSidebar.removeAttribute("aria-hidden");
+    rightSidebar.removeAttribute("aria-hidden");
+    leftSidebar.hidden = !ui.leftOpen;
+    rightSidebar.hidden = !ui.rightOpen;
+    backdrop.hidden = true;
+  }
   leftSplitter.hidden = !ui.leftOpen;
-  rightSidebar.hidden = !ui.rightOpen;
   rightSplitter.hidden = !ui.rightOpen || ui.rightMax;
-  const maxActive = ui.rightOpen && ui.rightMax && !narrow.matches;
+  const maxActive = ui.rightOpen && ui.rightMax && !isNarrow;
   shell.classList.toggle("right-max", maxActive);
   inspector.setMaximized(maxActive);
-  backdrop.hidden = !(narrow.matches && (ui.leftOpen || ui.rightOpen));
   if (!switchingSession) {
     if (ui.rightOpen) inspector.syncTerminals();
     if (ui.rightOpen && filesPanel.isConnected && root !== state.meta?.root) loadRoot();

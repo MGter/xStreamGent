@@ -978,7 +978,7 @@ export class ChatPane {
       },
     });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
-    this.model = h("button.chip", { type: "button", title: "切换本会话的模型", onclick: () => this.pick("/model ", this.model) });
+    this.model = h("button.chip.model", { type: "button", title: "切换本会话的模型", ariaLabel: "切换模型", onclick: () => this.pick("/model ", this.model) });
     this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
     this.permission = h("button.chip", { type: "button", onclick: () => this.pick("/permission ", this.permission) });
     this.ctxMeter = h("button.ctx-meter", {
@@ -2024,22 +2024,34 @@ export class ChatPane {
       ? model.slice(0, -(effortCurrent.length + 3))
       : model;
     const visionHint = this.meta.vision === true ? "（支持识图）" : this.meta.vision === false ? "（不支持识图）" : "";
-    this.model.title = `切换本会话的模型${visionHint}`;
+    this.model.title = `当前模型：${shownModel}${visionHint}（点击切换）`;
+    this.model.setAttribute("aria-label", `切换模型（当前：${shownModel}）`);
     this.model.replaceChildren(
       ...[
+        h("span.model-icon", { ariaHidden: "true" }, icon("sparkles")),
         this.meta.vision === true
           ? h("span.vision-dot", { title: "支持识图", ariaHidden: "true" }, icon("eye"))
           : null,
-        h("span", {}, shownModel),
-        icon("chevron"),
+        h("span.chip-label", {}, shownModel),
+        h("span.chip-chevron", { ariaHidden: "true" }, icon("chevron")),
       ].filter(Boolean),
     );
     this.effort.className = `chip effort${effortCurrent !== "auto" ? " active-effort" : ""}`;
     this.effort.title = `思考强度：${effort?.label ?? effortCurrent}（${effort?.override ? "本会话指定" : "跟随全局"}；点击切换或输入 /effort）`;
-    this.effort.replaceChildren(icon("effort"), h("span", {}, effortCurrent === "auto" ? "自动" : effortCurrent), icon("chevron"));
+    this.effort.setAttribute("aria-label", `思考强度：${effort?.label ?? effortCurrent}`);
+    this.effort.replaceChildren(
+      icon("effort"),
+      h("span.chip-label", {}, effortCurrent === "auto" ? "自动" : effortCurrent),
+      h("span.chip-chevron", { ariaHidden: "true" }, icon("chevron")),
+    );
     this.permission.className = `chip perm ${permission.level}`;
-    this.permission.title = `读写权限（${keyLabel(state.keys.permission)} 快速切换）`;
-    this.permission.replaceChildren(icon("shield"), h("span", {}, permission.label), icon("chevron"));
+    this.permission.title = `读写权限：${permission.label}（${keyLabel(state.keys.permission)} 快速切换）`;
+    this.permission.setAttribute("aria-label", `读写权限：${permission.label}`);
+    this.permission.replaceChildren(
+      icon("shield"),
+      h("span.chip-label", {}, permission.label),
+      h("span.chip-chevron", { ariaHidden: "true" }, icon("chevron")),
+    );
     this.drawAttachments();
     this.drawContext();
     this.drawMetrics();
