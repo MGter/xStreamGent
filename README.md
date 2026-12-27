@@ -978,6 +978,28 @@ uv run ruff check .                      # 格式/静态检查
 uv run pyright                           # 类型检查
 ```
 
+### 本地增量测试
+
+`uv sync --locked` 会安装开发依赖 pytest-testmon。在仓库根目录执行，默认 pytest 和 CI 仍跑全量。
+
+```bash
+uv run pytest --testmon        # 首次全量建立依赖记录，之后按上次执行过的 Python 代码筛选
+uv run pytest --lf             # 重跑上次失败项，无失败记录时默认全跑
+uv run pytest --no-testmon     # 临时全量，保留 testmon 缓存，不更新依赖记录
+uv run pytest -q               # 提交或提 PR 前全量兜底，与 CI 一致
+
+# 切分支、改 tests/conftest.py、pytest 配置或依赖后，等测试进程退出再重建
+uv sync --locked
+rm -f .testmondata .testmondata-{wal,shm,journal}  # Bash
+uv run pytest --testmon
+```
+
+日常改 Python 后跑第一条即可。testmon 按运行时依赖筛选，不能保证覆盖所有受影响测试。
+全局 fixture、收集阶段的动态导入、环境变量（如 `XSGENT_HOME`）、外部数据和子进程都可能漏选。
+改 `src/xsgent/web/static/` 下的 JS、配置或其他文件输入时直接全跑。分层守卫通过 AST 读取源码，
+涉及分层的改动仍须单跑 `uv run pytest -q tests/test_layering.py`。
+覆盖率统计请单独全量运行，避免 `--cov` 或 `coverage run` 干扰 testmon 的依赖采集。
+
 ## 安全约定
 
 - 默认预设 `workspace-write`：文件工具限定在 `--cwd`（及额外可写根）下；工作区内写入
