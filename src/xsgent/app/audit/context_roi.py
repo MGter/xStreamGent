@@ -40,40 +40,166 @@ def calibration_stats(ratios: list[float]) -> dict[str, Any]:
     }
 
 
-def analyze_prefix_and_cold_starts(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
-    """分析前缀缓存破坏、同模型跨轮冷启动与 TTL 过期区分。"""
+COLD_START_ATTRIBUTIONS: tuple[str, ...] = (
+    "first",
+    "route_switch",
+    "tools_changed",
+    "system_prefix_changed",
+    "compaction",
+    "idle_expiry",
+    "unknown",
+)
+
+
+def _compaction_between(
+    compactions: list[float], prev_at: object, cur_at: object
+) -> bool:
+    t_prev = parse_iso(prev_at)
+    t_cur = parse_iso(cur_at)
+    if t_prev is None or t_cur is None:
+        return False
+    a, b = t_prev.timestamp(), t_cur.timestamp()
+    return any(a < ts <= b for ts in compactions)
+
+
+def _classify_cold_start(
+    prev: dict[str, Any] | None,
+    ev: dict[str, Any],
+    *,
+    gap_ms: int | None,
+    compaction_between: bool,
+) -> str:
+    """区分首次/换路由/工具变化/系统前缀变化/压缩/疑似空闲过期/未知；证据不足保留 unknown。"""
+    if prev is None:
+        return "first"
+    prev_model = prev.get("model")
+    cur_model = ev.get("model")
+    if prev_model and cur_model and prev_model != cur_model:
+        return "route_switch"
+    sections = [
+        str(s).strip().lower()
+        for s in (ev.get("prefix_changed_sections") or [])
+        if str(s).strip()
+    ]
+    if compaction_between or any(
+        "compact" in s or "summary" in s or "摘要" in s for s in sections
+    ):
+        return "compaction"
+    if any("tool" in s or "工具" in s for s in sections):
+        return "tools_changed"
+    if any(
+        any(
+            k in s
+            for k in (
+                "system",
+                "prompt",
+                "instruction",
+                "persona",
+                "系统",
+                "人设",
+                "指令",
+                "规则",
+            )
+        )
+        for s in sections
+    ):
+        return "system_prefix_changed"
+    if gap_ms is not None and gap_ms >= TTL_EXPIRY_GAP_MS:
+        return "idle_expiry"
+    return "unknown"
+
+
+def _gap_between(previous: dict[str, Any] | None, ev: dict[str, Any]) -> int | None:
+    raw_gap = ev.get("gap_ms")
+    if isinstance(raw_gap, int | float) and raw_gap >= 0:
+        return round(float(raw_gap))
+    if previous is None:
+        return None
+    t_prev = parse_iso(previous.get("at"))
+    t_cur = parse_iso(ev.get("at"))
+    if t_prev is None or t_cur is None:
+        return None
+    diff_ms = round((t_cur - t_prev).total_seconds() * 1000)
+    return diff_ms if diff_ms >= 0 else None
+
+
+def analyze_prefix_and_cold_starts(
+    llm_events: list[dict[str, Any]],
+    *,
+    context_events: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """分析前缀缓存破坏、同模型跨轮冷启动与大上下文零缓存归因（设计 0030 P1-2）。"""
     prefix_breaks: list[dict[str, Any]] = []
     cold_starts: list[dict[str, Any]] = []
+    cold_start_events: list[dict[str, Any]] = []
+    zero_cache_large: list[dict[str, Any]] = []
+    missing_cache_info_count = 0
+    attribution_counts: Counter[str] = Counter()
     unexpected_cold_starts_count = 0
     ttl_cold_starts_count = 0
     previous: dict[str, Any] | None = None
+    compaction_times: list[float] = []
+    for ctx_ev in context_events or ():
+        kind = ctx_ev.get("type")
+        if kind == "compaction" or (
+            kind == "compaction/decided" and ctx_ev.get("outcome") == "done"
+        ):
+            parsed = parse_iso(ctx_ev.get("at"))
+            if parsed is not None:
+                compaction_times.append(parsed.timestamp())
 
     for ev in llm_events:
         if ev.get("purpose", "main") != "main" or ev.get("status", "ok") != "ok":
             continue
         turn = ev.get("turn_id")
+        raw_usage = ev.get("usage")
+        usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+        if "cached_tokens" not in usage:
+            missing_cache_info_count += 1
+        explicit_zero = "cached_tokens" in usage and usage.get("cached_tokens") == 0
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        gap_ms = _gap_between(previous, ev)
+        compacted = (
+            _compaction_between(compaction_times, previous.get("at"), ev.get("at"))
+            if previous is not None
+            else False
+        )
+        attribution = _classify_cold_start(
+            previous, ev, gap_ms=gap_ms, compaction_between=compacted
+        )
+        if explicit_zero and prompt_tokens >= 1024:
+            cold_start_events.append(
+                {
+                    "turn_id": turn,
+                    "model": ev.get("model"),
+                    "at": ev.get("at"),
+                    "prompt_tokens": prompt_tokens,
+                    "gap_ms": gap_ms,
+                    "attribution": attribution,
+                }
+            )
+            attribution_counts[attribution] += 1
+        if explicit_zero and prompt_tokens > 100_000:
+            zero_cache_large.append(
+                {
+                    "turn_id": turn,
+                    "model": ev.get("model"),
+                    "at": ev.get("at"),
+                    "prompt_tokens": prompt_tokens,
+                    "gap_ms": gap_ms,
+                    "attribution": attribution,
+                }
+            )
         scope = "unknown"
         if previous and previous.get("turn_id") and turn:
             scope = "within_turn" if previous["turn_id"] == turn else "cross_turn"
-            usage = ev.get("usage") or {}
             if (
                 scope == "cross_turn"
                 and ev.get("model")
                 and ev["model"] == previous.get("model")
-                and int(usage.get("prompt_tokens") or 0) >= 1024
-                and usage.get("cached_tokens") == 0
+                and prompt_tokens >= 1024
+                and explicit_zero
             ):
-                raw_gap = ev.get("gap_ms")
-                gap_ms: int | None = None
-                if isinstance(raw_gap, int | float) and raw_gap >= 0:
-                    gap_ms = round(float(raw_gap))
-                else:
-                    t_prev = parse_iso(previous.get("at"))
-                    t_cur = parse_iso(ev.get("at"))
-                    if t_prev is not None and t_cur is not None:
-                        diff_ms = round((t_cur - t_prev).total_seconds() * 1000)
-                        if diff_ms >= 0:
-                            gap_ms = diff_ms
                 if gap_ms is None:
                     cause = "unknown"
                 elif gap_ms >= TTL_EXPIRY_GAP_MS:
@@ -91,6 +217,7 @@ def analyze_prefix_and_cold_starts(llm_events: list[dict[str, Any]]) -> dict[str
                         "at": ev.get("at"),
                         "gap_ms": gap_ms,
                         "cause": cause,
+                        "attribution": attribution,
                     }
                 )
         if ev.get("prefix_changed"):
@@ -110,6 +237,14 @@ def analyze_prefix_and_cold_starts(llm_events: list[dict[str, Any]]) -> dict[str
         "same_model_cold_starts": cold_starts,
         "unexpected_cold_starts_count": unexpected_cold_starts_count,
         "ttl_cold_starts_count": ttl_cold_starts_count,
+        "cold_start_events": cold_start_events,
+        "zero_cache_large": zero_cache_large,
+        "cold_start_attribution": {
+            key: attribution_counts[key]
+            for key in COLD_START_ATTRIBUTIONS
+            if attribution_counts.get(key)
+        },
+        "missing_cache_info_count": missing_cache_info_count,
     }
 
 
@@ -785,6 +920,11 @@ def summarize_cache_miss_reasons(
         "total_prompt_tokens": total_prompt_tokens,
         "total_cached_tokens": total_cached_tokens,
         "total_uncached_tokens": total_uncached_tokens,
+        "cold_start_attribution": dict(
+            context_and_cache.get("cold_start_attribution") or {}
+        ),
+        "zero_cache_large_count": len(context_and_cache.get("zero_cache_large") or []),
+        "missing_cache_info_count": int(context_and_cache.get("missing_cache_info_count") or 0),
     }
 
 

@@ -76,6 +76,14 @@ DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS = 180
 DEFAULT_BRANCH_VERIFIER_MAX_TURNS = 15
 DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT = 400_000
 DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS = False
+# 设计 0030：执行策略开关（off / observe / enforce），默认全部关闭以保持旧行为
+POLICY_MODES = ("off", "observe", "enforce")
+DEFAULT_POLICY_MODE = "off"
+DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS = 600
+DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS = 0
+DEFAULT_REQUEST_GUARD_NO_PROGRESS_SECONDS = 0.0
+DEFAULT_REQUEST_GUARD_ABSOLUTE_CAP_SECONDS = 0.0
+TOOL_DISCOVERY_GROUPS = ("symbols", "analysis", "remote", "background")
 DEFAULT_WORKTREE_POST_APPLY_CMD: str | None = None
 BRANCH_CONTEXT_MODES = ("clean", "summary", "fork")
 BRANCH_PRUNE_POLICIES = ("mark_stale", "auto_stop", "disabled")
@@ -166,6 +174,17 @@ BRANCH_VERIFIER_TIMEOUT_SECONDS_ENV = ("XSGENT_BRANCH_VERIFIER_TIMEOUT_SECONDS",
 BRANCH_VERIFIER_MAX_TURNS_ENV = ("XSGENT_BRANCH_VERIFIER_MAX_TURNS",)
 BRANCH_VERIFIER_TOKEN_LIMIT_ENV = ("XSGENT_BRANCH_VERIFIER_TOKEN_LIMIT",)
 BRANCH_REQUIRE_REVIEW_ITEMS_ENV = ("XSGENT_BRANCH_REQUIRE_REVIEW_ITEMS",)
+BRANCH_BUDGET_MODE_ENV = ("XSGENT_BRANCH_BUDGET_MODE",)
+FILE_HINT_MODE_ENV = ("XSGENT_FILE_HINT_MODE",)
+READ_BUDGET_MODE_ENV = ("XSGENT_READ_BUDGET_MODE",)
+REQUEST_GUARD_MODE_ENV = ("XSGENT_REQUEST_GUARD_MODE",)
+CLAIM_GATE_MODE_ENV = ("XSGENT_CLAIM_GATE_MODE",)
+EFFORT_POLICY_MODE_ENV = ("XSGENT_EFFORT_POLICY_MODE",)
+BRANCH_BUDGET_EXTENSION_ENABLED_ENV = ("XSGENT_BRANCH_BUDGET_EXTENSION_ENABLED",)
+BRANCH_BUDGET_EXTENSION_SECONDS_ENV = ("XSGENT_BRANCH_BUDGET_EXTENSION_SECONDS",)
+BRANCH_BUDGET_HARD_CAP_SECONDS_ENV = ("XSGENT_BRANCH_BUDGET_HARD_CAP_SECONDS",)
+REQUEST_GUARD_NO_PROGRESS_SECONDS_ENV = ("XSGENT_REQUEST_GUARD_NO_PROGRESS_SECONDS",)
+REQUEST_GUARD_ABSOLUTE_CAP_SECONDS_ENV = ("XSGENT_REQUEST_GUARD_ABSOLUTE_CAP_SECONDS",)
 WORKTREE_POST_APPLY_CMD_ENV = ("XSGENT_WORKTREE_POST_APPLY_CMD",)
 MAX_PARALLEL_TOOLS_ENV = ("XSGENT_MAX_PARALLEL_TOOLS",)
 STRUCTURED_MAX_ATTEMPTS_ENV = ("XSGENT_STRUCTURED_MAX_ATTEMPTS",)
@@ -477,10 +496,23 @@ class Settings(BaseModel):
     branch_verifier_token_limit: int | None = DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
     # 定义验收条目的分支是否强制逐条举证
     branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS
+    # 设计 0030：执行策略开关（off/observe/enforce，默认 off 沿用旧行为）
+    branch_budget_mode: str = DEFAULT_POLICY_MODE
+    file_hint_mode: str = DEFAULT_POLICY_MODE
+    read_budget_mode: str = DEFAULT_POLICY_MODE
+    request_guard_mode: str = DEFAULT_POLICY_MODE
+    claim_gate_mode: str = DEFAULT_POLICY_MODE
+    effort_policy_mode: str = DEFAULT_POLICY_MODE
+    branch_budget_extension_enabled: bool = False  # 仅显式启用时才允许一次续期
+    branch_budget_extension_seconds: int = DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS
+    branch_budget_hard_cap_seconds: int = DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS
+    request_guard_no_progress_seconds: float = DEFAULT_REQUEST_GUARD_NO_PROGRESS_SECONDS
+    request_guard_absolute_cap_seconds: float = DEFAULT_REQUEST_GUARD_ABSOLUTE_CAP_SECONDS
     # worktree_apply 后组合验证命令
     worktree_post_apply_cmd: str | None = DEFAULT_WORKTREE_POST_APPLY_CMD
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
     defer_builtin_tools: bool = True  # 按需延迟暴露低频内置与空闲控制面工具
+    deferred_tool_groups: tuple[str, ...] = ()  # 按组试验延迟暴露（空=旧策略）
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
     pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
     web_search: WebSearchConfig | None = None  # 联网搜索配置；None 表示不注册 web_search
@@ -492,6 +524,47 @@ class Settings(BaseModel):
     mcp_startup_grace_seconds: float = DEFAULT_MCP_STARTUP_GRACE_SECONDS  # 首轮等待 MCP 就绪宽限
     plugins: tuple[PluginConfig, ...] = ()  # 配置里启用/禁用的插件（按名字排序）
     permissions: PermissionsConfig = PermissionsConfig()  # 统一有序权限规则
+
+
+class RuntimePolicy(BaseModel):
+    """不可变执行策略快照（设计 0030 §3.2）：活动 run 不热切换。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    branch_budget_mode: str = DEFAULT_POLICY_MODE
+    file_hint_mode: str = DEFAULT_POLICY_MODE
+    read_budget_mode: str = DEFAULT_POLICY_MODE
+    request_guard_mode: str = DEFAULT_POLICY_MODE
+    claim_gate_mode: str = DEFAULT_POLICY_MODE
+    effort_policy_mode: str = DEFAULT_POLICY_MODE
+    branch_budget_extension_enabled: bool = False
+    branch_budget_extension_seconds: int = DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS
+    branch_budget_hard_cap_seconds: int = DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS
+    request_guard_no_progress_seconds: float = DEFAULT_REQUEST_GUARD_NO_PROGRESS_SECONDS
+    request_guard_absolute_cap_seconds: float = DEFAULT_REQUEST_GUARD_ABSOLUTE_CAP_SECONDS
+    policy_version: int = 1
+
+    def mode(self, name: str) -> str:
+        """按字段名读取策略模式（off/observe/enforce）。"""
+        value = str(getattr(self, name, DEFAULT_POLICY_MODE) or DEFAULT_POLICY_MODE)
+        return value if value in POLICY_MODES else DEFAULT_POLICY_MODE
+
+
+def policy_from_settings(settings: Settings) -> RuntimePolicy:
+    """从已校验配置构造不可变策略快照（L3 在回合开始时调用）。"""
+    return RuntimePolicy(
+        branch_budget_mode=settings.branch_budget_mode,
+        file_hint_mode=settings.file_hint_mode,
+        read_budget_mode=settings.read_budget_mode,
+        request_guard_mode=settings.request_guard_mode,
+        claim_gate_mode=settings.claim_gate_mode,
+        effort_policy_mode=settings.effort_policy_mode,
+        branch_budget_extension_enabled=settings.branch_budget_extension_enabled,
+        branch_budget_extension_seconds=settings.branch_budget_extension_seconds,
+        branch_budget_hard_cap_seconds=settings.branch_budget_hard_cap_seconds,
+        request_guard_no_progress_seconds=settings.request_guard_no_progress_seconds,
+        request_guard_absolute_cap_seconds=settings.request_guard_absolute_cap_seconds,
+    )
 
 
 def normalize_suggest_count(value: object) -> int:
@@ -2491,6 +2564,68 @@ def load_settings(
         "yes",
         "on",
     )
+
+    def _policy_mode(name: str, env_key: str) -> str:
+        raw_mode = env.get(env_key, file_cfg.get(name, DEFAULT_POLICY_MODE))
+        mode = str(raw_mode).strip().lower()
+        if mode not in POLICY_MODES:
+            raise ConfigError(f"{name} 只能是 {' / '.join(POLICY_MODES)}，收到：{mode!r}")
+        return mode
+
+    branch_budget_mode = _policy_mode("branch_budget_mode", BRANCH_BUDGET_MODE_ENV[0])
+    file_hint_mode = _policy_mode("file_hint_mode", FILE_HINT_MODE_ENV[0])
+    read_budget_mode = _policy_mode("read_budget_mode", READ_BUDGET_MODE_ENV[0])
+    request_guard_mode = _policy_mode("request_guard_mode", REQUEST_GUARD_MODE_ENV[0])
+    claim_gate_mode = _policy_mode("claim_gate_mode", CLAIM_GATE_MODE_ENV[0])
+    effort_policy_mode = _policy_mode("effort_policy_mode", EFFORT_POLICY_MODE_ENV[0])
+    extension_raw = env.get(
+        BRANCH_BUDGET_EXTENSION_ENABLED_ENV[0],
+        file_cfg.get("branch_budget_extension_enabled", False),
+    )
+    branch_budget_extension_enabled = str(extension_raw).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    branch_budget_extension_seconds = _pick_int(
+        env,
+        BRANCH_BUDGET_EXTENSION_SECONDS_ENV,
+        file_cfg,
+        "branch_budget_extension_seconds",
+        DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS,
+    )
+    if not 1 <= branch_budget_extension_seconds <= 600:
+        raise ConfigError(
+            "branch_budget_extension_seconds 必须在 1..600 之间，"
+            f"收到：{branch_budget_extension_seconds}"
+        )
+    branch_budget_hard_cap_seconds = _pick_int(
+        env,
+        BRANCH_BUDGET_HARD_CAP_SECONDS_ENV,
+        file_cfg,
+        "branch_budget_hard_cap_seconds",
+        DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS,
+    )
+    if branch_budget_hard_cap_seconds < 0:
+        raise ConfigError(
+            "branch_budget_hard_cap_seconds 必须为非负整数，"
+            f"收到：{branch_budget_hard_cap_seconds}"
+        )
+    request_guard_no_progress_seconds = _pick_nonneg_float_config(
+        env,
+        REQUEST_GUARD_NO_PROGRESS_SECONDS_ENV,
+        file_cfg,
+        "request_guard_no_progress_seconds",
+        DEFAULT_REQUEST_GUARD_NO_PROGRESS_SECONDS,
+    )
+    request_guard_absolute_cap_seconds = _pick_nonneg_float_config(
+        env,
+        REQUEST_GUARD_ABSOLUTE_CAP_SECONDS_ENV,
+        file_cfg,
+        "request_guard_absolute_cap_seconds",
+        DEFAULT_REQUEST_GUARD_ABSOLUTE_CAP_SECONDS,
+    )
     post_apply_raw = env.get(
         WORKTREE_POST_APPLY_CMD_ENV[0], file_cfg.get("worktree_post_apply_cmd")
     )
@@ -2508,6 +2643,22 @@ def load_settings(
         file_cfg.get("defer_builtin_tools", True),
     )
     defer_builtin_tools = str(defer_builtin_raw).strip().lower() in ("1", "true", "yes", "on")
+    groups_raw = env.get(
+        "XSGENT_DEFERRED_TOOL_GROUPS", file_cfg.get("deferred_tool_groups", ())
+    )
+    if isinstance(groups_raw, str):
+        raw_groups = [item.strip() for item in groups_raw.split(",") if item.strip()]
+    elif isinstance(groups_raw, (list, tuple)):
+        raw_groups = [str(item).strip() for item in groups_raw if str(item).strip()]
+    else:
+        raw_groups = []
+    unknown_groups = [g for g in raw_groups if g not in TOOL_DISCOVERY_GROUPS]
+    if unknown_groups:
+        raise ConfigError(
+            f"deferred_tool_groups 包含未知组：{', '.join(unknown_groups)}"
+            f"（可用：{', '.join(TOOL_DISCOVERY_GROUPS)}）"
+        )
+    deferred_tool_groups = tuple(dict.fromkeys(raw_groups))
     structured_max_attempts = _pick_int(
         env,
         STRUCTURED_MAX_ATTEMPTS_ENV,
@@ -2602,9 +2753,21 @@ def load_settings(
         branch_verifier_max_turns=branch_verifier_max_turns,
         branch_verifier_token_limit=branch_verifier_token_limit,
         branch_require_review_items=branch_require_review_items,
+        branch_budget_mode=branch_budget_mode,
+        file_hint_mode=file_hint_mode,
+        read_budget_mode=read_budget_mode,
+        request_guard_mode=request_guard_mode,
+        claim_gate_mode=claim_gate_mode,
+        effort_policy_mode=effort_policy_mode,
+        branch_budget_extension_enabled=branch_budget_extension_enabled,
+        branch_budget_extension_seconds=branch_budget_extension_seconds,
+        branch_budget_hard_cap_seconds=branch_budget_hard_cap_seconds,
+        request_guard_no_progress_seconds=request_guard_no_progress_seconds,
+        request_guard_absolute_cap_seconds=request_guard_absolute_cap_seconds,
         worktree_post_apply_cmd=worktree_post_apply_cmd,
         max_parallel_tools=max_parallel_tools,
         defer_builtin_tools=defer_builtin_tools,
+        deferred_tool_groups=deferred_tool_groups,
         structured_max_attempts=structured_max_attempts,
         pricing=pricing,
         web_search=web_search,

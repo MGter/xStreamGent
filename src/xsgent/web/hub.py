@@ -290,6 +290,8 @@ class Hub:
         for view in self.views.values():
             view.queue.clear()
             view.queued_item_ids.clear()
+            if view.task is not None and not view.task.done():
+                view.session.request_cancel("shutdown", "shutdown")
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)

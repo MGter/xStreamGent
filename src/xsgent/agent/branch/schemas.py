@@ -138,7 +138,10 @@ class BranchSpawnArgs(BaseModel):
         description="用动宾短语概括任务（如「排查登录超时」），用于分支表展示与路由判断。"
     )
     prompt: str = Field(
-        description="完整的探索/执行指令与预期证据。clean/summary 模式下必须自包含。"
+        description=(
+            "完整的探索/执行指令与预期证据。clean/summary 模式下必须自包含；"
+            "请列明交付物、验证入口与可独立交接的边界。"
+        )
     )
     role: str | None = Field(
         default=None,

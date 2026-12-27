@@ -10,9 +10,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +144,220 @@ class FactLedger:
             "signals": sigs,
             "next_since_signal": self._seq,
         }
+
+
+PERMISSION_RANK = {"read_only": 0, "workspace_write": 1, "danger_full_access": 2}
+
+
+@dataclass(frozen=True)
+class EvidenceRecord:
+    """可跨分支复用的证据引用（设计 0030 P1-1）。
+
+    只保存工作区、版本摘要、行范围、证据引用、权限域与来源 run，不存整段源码。
+    """
+
+    evidence_id: str
+    workspace: str
+    path: str
+    version_digest: str
+    line_range: tuple[int, int] | None = None
+    ref: str = ""
+    permission_scope: str = "workspace_write"
+    source_run: str = ""
+    workspace_dirty: bool = False
+    created_at: str = field(default_factory=now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evidence_id": self.evidence_id,
+            "workspace": self.workspace,
+            "path": self.path,
+            "version_digest": self.version_digest,
+            "line_range": list(self.line_range) if self.line_range else None,
+            "ref": self.ref,
+            "permission_scope": self.permission_scope,
+            "source_run": self.source_run,
+            "workspace_dirty": self.workspace_dirty,
+            "created_at": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EvidenceRecord:
+        raw_range = data.get("line_range")
+        line_range: tuple[int, int] | None = None
+        if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+            line_range = (int(raw_range[0]), int(raw_range[1]))
+        return cls(
+            evidence_id=str(data.get("evidence_id") or ""),
+            workspace=str(data.get("workspace") or ""),
+            path=str(data.get("path") or ""),
+            version_digest=str(data.get("version_digest") or ""),
+            line_range=line_range,
+            ref=str(data.get("ref") or ""),
+            permission_scope=str(data.get("permission_scope") or "workspace_write"),
+            source_run=str(data.get("source_run") or ""),
+            workspace_dirty=bool(data.get("workspace_dirty", False)),
+            created_at=str(data.get("created_at") or now_iso()),
+        )
+
+
+def is_workspace_dirty(root: Path) -> bool:
+    """只读检测工作树是否有未提交/未跟踪改动；非 git 目录返回 False。"""
+    root = root.resolve()
+    try:
+        from xsgent.agent.git_state import open_repo
+
+        repo = open_repo(root, allow_shadow=False)
+        if repo is None:
+            return False
+        out = repo.run("status", "--porcelain", check=False, isolate=True)
+        return bool(out.strip())
+    except Exception:
+        return False
+
+
+def file_digest(path: Path) -> str | None:
+    try:
+        hasher = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        return None
+
+
+class EvidenceLedger:
+    """分支间证据引用账本：只共享引用，读取时重验内容/权限/工作树。"""
+
+    def __init__(self) -> None:
+        self._records: dict[str, EvidenceRecord] = {}
+        self._seq = 0
+
+    def record(
+        self,
+        *,
+        workspace: str,
+        path: str,
+        version_digest: str | None = None,
+        line_range: tuple[int, int] | None = None,
+        ref: str = "",
+        permission_scope: str = "workspace_write",
+        source_run: str = "",
+        workspace_dirty: bool | None = None,
+    ) -> EvidenceRecord:
+        root = Path(workspace)
+        digest = version_digest
+        if digest is None:
+            digest = file_digest((root / path).resolve(strict=False))
+        self._seq += 1
+        record = EvidenceRecord(
+            evidence_id=f"evd-{self._seq}",
+            workspace=workspace,
+            path=path,
+            version_digest=digest or "",
+            line_range=line_range,
+            ref=ref,
+            permission_scope=permission_scope,
+            source_run=source_run,
+            workspace_dirty=(
+                is_workspace_dirty(root) if workspace_dirty is None else bool(workspace_dirty)
+            ),
+        )
+        self._records[record.evidence_id] = record
+        return record
+
+    def get(self, evidence_id: str) -> EvidenceRecord | None:
+        return self._records.get(evidence_id)
+
+    def list_records(self) -> list[EvidenceRecord]:
+        return list(self._records.values())
+
+    def reuse(
+        self,
+        evidence_id: str,
+        *,
+        workspace: str,
+        root: Path,
+        permission_scope: str,
+    ) -> dict[str, Any]:
+        """重验后可复用则只返回引用；脏树/版本漂移/越界/权限不足均拒绝。"""
+        record = self._records.get(evidence_id)
+        if record is None:
+            return {"ok": False, "reason": "not_found", "evidence_id": evidence_id}
+        if record.workspace != workspace:
+            return {"ok": False, "reason": "workspace_mismatch", "evidence_id": evidence_id}
+        if is_workspace_dirty(root):
+            return {"ok": False, "reason": "dirty_tree", "evidence_id": evidence_id}
+        recv_rank = PERMISSION_RANK.get(permission_scope, -1)
+        need_rank = PERMISSION_RANK.get(record.permission_scope, 1)
+        if recv_rank < need_rank:
+            return {"ok": False, "reason": "permission_denied", "evidence_id": evidence_id}
+        root_res = root.resolve(strict=False)
+        target = (root_res / record.path).resolve(strict=False)
+        if target != root_res and root_res not in target.parents:
+            return {"ok": False, "reason": "symlink_escape", "evidence_id": evidence_id}
+        if not target.is_file():
+            return {"ok": False, "reason": "missing", "evidence_id": evidence_id}
+        digest = file_digest(target)
+        if digest is None or digest != record.version_digest:
+            return {"ok": False, "reason": "version_drift", "evidence_id": evidence_id}
+        span = f":{record.line_range[0]}-{record.line_range[1]}" if record.line_range else ""
+        reference = (
+            f"[证据 {record.evidence_id}] {record.path}{span}"
+            + (f" (ref {record.ref})" if record.ref else "")
+        )
+        return {
+            "ok": True,
+            "reason": "ok",
+            "evidence_id": record.evidence_id,
+            "reference": reference,
+            "record": record.to_dict(),
+        }
+
+
+def describe_task_boundary(
+    *,
+    deliverables: Sequence[str],
+    acceptance_items: Sequence[Any] = (),
+    acceptance: str = "",
+    description: str = "",
+) -> str:
+    """派发时列出交付物、验证入口与可独立交接的边界；超范围先建议拆分。"""
+    lines = ["## 任务边界（交付物 / 验证入口 / 交接边界）"]
+    if description.strip():
+        lines.append(f"- 任务目标：{description.strip()}")
+    if deliverables:
+        lines.append("- 交付物（可写范围）：" + "、".join(f"`{p}`" for p in deliverables))
+    else:
+        lines.append("- 交付物：未显式声明（请在任务中列明要修改/产出的文件）")
+    item_rows: list[str] = []
+    for item in acceptance_items:
+        item_id = str(getattr(item, "id", ""))
+        statement = str(getattr(item, "statement", ""))
+        evidence = str(getattr(item, "evidence", ""))
+        if not item_id and not statement:
+            continue
+        row = f"{item_id} {statement}".strip()
+        if evidence:
+            row += f"（验证入口/证据：{evidence}）"
+        item_rows.append(row)
+    if item_rows:
+        lines.append("- 验收条目：" + "；".join(item_rows))
+    elif acceptance.strip():
+        lines.append(f"- 验收标准：{acceptance.strip()}")
+    else:
+        lines.append("- 验证入口：未显式声明（完成后由父分支复核）")
+    lines.append(
+        "- 交接边界：仅依赖本分支 write_scopes 内的变更与验收条目即可独立交接；"
+        "超出范围请先建议拆分，不直接跨边界修改。"
+    )
+    tops = {p.replace("\\", "/").split("/", 1)[0] for p in deliverables if p}
+    if len(deliverables) >= 8 or len(tops) > 3:
+        lines.append(
+            "- ⚠ 写范围较大或跨多个目录：建议先拆分为可独立验证的子任务再实现。"
+        )
+    return "\n".join(lines)
 
 
 class EventGraph:

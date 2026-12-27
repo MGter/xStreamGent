@@ -612,7 +612,7 @@ def test_task_delineation_priority_six_dims_and_waste_leaderboard(tmp_path: Path
 
     cancelled_turn = by_id["turn:t4"]
     assert cancelled_turn["execution_status"] == "cancelled"
-    assert cancelled_turn["user_acceptance"] == "rejected"
+    assert cancelled_turn["user_acceptance"] == "unknown"
     assert cancelled_turn["delivery_status"] == "not_delivered"
 
     tsum = tasks["summary"]

@@ -297,6 +297,21 @@ def parse_iso(ts: object) -> datetime | None:
         return None
 
 
+def window_events(
+    events: list[dict[str, Any]], window: tuple[float, float] | None
+) -> list[dict[str, Any]]:
+    """按事件时间截取 [start, end)，保留会话身份，无法定位时间的事件不计入限时统计。"""
+    if window is None:
+        return events
+    start, end = window
+    return [
+        ev
+        for ev in events
+        if ev.get("type") == "meta"
+        or ((at := parse_iso(ev.get("at"))) is not None and start <= at.timestamp() < end)
+    ]
+
+
 def correlate_runtime_log(session_id: str, log_dir: Path | None = None) -> dict[str, Any]:
     """按 session=<id> 扫描 ``~/.xsgent/logs/xsgent.log*``，回补尚未轮转掉的耗时。"""
     base = log_dir if log_dir is not None else xsgent_home() / "logs"
@@ -595,7 +610,7 @@ def collect_branch_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def collect_children(
-    store: SessionStore, events: list[dict[str, Any]]
+    store: SessionStore, events: list[dict[str, Any]], *, window: tuple[float, float] | None = None
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     started: dict[str, dict[str, Any]] = {}
     completed: dict[str, dict[str, Any]] = {}
@@ -854,7 +869,7 @@ def collect_children(
                 continue
         except (SessionError, OSError):
             continue
-        cevents = store.read_events(cid)
+        cevents = window_events(store.read_events(cid), window)
         if not cevents:
             continue
         c_args_map = extract_call_args_map(cevents)

@@ -215,6 +215,9 @@ _RUNTIME_ONLY_FIELDS = frozenset(
         "path",
         "writer_token",
         "active_turn_id",
+        "cancel_intent",
+        "_event_ids",
+        "_verification_reports",
     }
 )
 
@@ -503,11 +506,29 @@ class Session:
     active_turn_id: str | None = field(default=None, repr=False, compare=False)
     # 最近一次尚未收尾的正式回合占位（turn/claim 事件重放结果）
     active_turn_claim: TurnClaim | None = field(default=None, repr=False)
+    # 取消意图（仅内存）：调用方在 cancel 前登记，Agent 收尾时消费为 cancel_reason/source
+    cancel_intent: tuple[str, str] | None = field(default=None, repr=False, compare=False)
+    # 本进程已写入的 event_id（仅内存），用于 (session_id,event_id) 幂等去重
+    _event_ids: set[str] = field(default_factory=set, repr=False, compare=False)
+    # 本进程收到的验证报告摘要（仅内存，供完成宣称旁路记录核对最近报告）
+    _verification_reports: list[dict[str, Any]] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # 直接带 messages 构造的会话（测试/外部）把现有消息都当成原始消息
         if self.raw_message_count == 0 and self.messages and self.compaction_summary is None:
             self.raw_message_count = len(self.messages)
+
+    def request_cancel(self, reason: str = "user_stop", source: str = "user") -> None:
+        """登记取消意图（仅内存）；取消发起方在发出 cancel 前调用，Agent 收尾时消费。"""
+        self.cancel_intent = (reason, source)
+
+    def consume_cancel_intent(self) -> tuple[str, str] | None:
+        """取出并清除取消意图，避免残留影响后续回合。"""
+        intent = self.cancel_intent
+        self.cancel_intent = None
+        return intent
 
     @property
     def updated_at(self) -> str:
@@ -759,6 +780,11 @@ class Session:
         payload.setdefault("at", _now_iso())
         if self.active_turn_id and "turn_id" not in payload:
             payload["turn_id"] = self.active_turn_id
+        event_id = payload.get("event_id")
+        if isinstance(event_id, str) and event_id:
+            if event_id in self._event_ids:
+                return
+            self._event_ids.add(event_id)
         if self.store is not None:
             self.store.append_event(self.id, payload, token=self.writer_token)
 
@@ -784,6 +810,14 @@ class Session:
             )
             if usage_delta is not None:
                 self.subagent_usage = self.subagent_usage + usage_delta
+        elif event_type == "harness/verification_report":
+            rec = dict(payload)
+            rec.setdefault("at", _now_iso())
+            if self.active_turn_id and "turn_id" not in rec:
+                rec["turn_id"] = self.active_turn_id
+            self._verification_reports.append(rec)
+            if len(self._verification_reports) > 50:
+                del self._verification_reports[:-50]
         if self.store is None:
             return
         event: dict[str, Any] = {
@@ -791,6 +825,7 @@ class Session:
             "schema_v": 1,
             **payload,
         }
+        event.setdefault("event_id", f"ev-{secrets.token_hex(8)}")
         try:
             self.append_audit_event(event)
         except SessionError as exc:
@@ -2601,8 +2636,13 @@ class SessionStore:
             raise SessionError(f"无法读取会话日志 {session_id}：{exc}") from exc
 
     def read_events(self, session_id: str) -> list[dict[str, Any]]:
-        """读取并解析整条会话日志（容错跳过非法行与非事件行）。"""
+        """读取并解析整条会话日志（容错跳过非法行与非事件行）。
+
+        同一会话内重复的 event_id 只保留首条；没有 event_id 的旧记录全部保留，
+        不按相同时间戳去重。
+        """
         events: list[dict[str, Any]] = []
+        seen_event_ids: set[str] = set()
         try:
             for raw in self.iter_lines(session_id):
                 line = raw.strip()
@@ -2613,6 +2653,11 @@ class SessionStore:
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     continue
                 if isinstance(obj, dict) and "type" in obj:
+                    eid = obj.get("event_id")
+                    if isinstance(eid, str) and eid:
+                        if eid in seen_event_ids:
+                            continue
+                        seen_event_ids.add(eid)
                     events.append(obj)
         except OSError:
             return []

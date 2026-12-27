@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from xsgent.agent.toolchain.replay import build_signature
+
 _SEVERITY_PENALTY = {"high": 12, "medium": 6, "low": 2}
 
 
@@ -76,19 +78,42 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
         )
 
     # R02: 同一命令前缀连续非零退出 >= 3 次
-    streak_prefix = ""
+    # B3：仅前缀相同不足以判重复，加入 argv 指纹、失败签名、相关文件版本与环境
+    streak_key: tuple[str, ...] | None = None
     streak_len = 0
     r02_hits: list[str] = []
     for rec in cmd_records:
         prefix = str(rec.get("command_prefix") or "cmd")
         failed = rec.get("status") in ("failed", "timeout")
-        if failed and prefix == streak_prefix:
+        if failed:
+            ec_raw = rec.get("exit_code")
+            sig = build_signature(
+                prefix,
+                exit_code=ec_raw if isinstance(ec_raw, int) else None,
+                output=str(
+                    rec.get("error_line")
+                    or rec.get("output")
+                    or rec.get("command_preview")
+                    or ""
+                ),
+                rule=rec.get("reason_code"),
+            )
+            key: tuple[str, ...] | None = (
+                prefix,
+                str(rec.get("argv") or rec.get("command_preview") or ""),
+                sig.fingerprint(),
+                str(rec.get("model") or ""),
+                str(rec.get("file_versions") or ""),
+            )
+        else:
+            key = None
+        if key is not None and key == streak_key:
             streak_len += 1
-        elif failed:
-            streak_prefix = prefix
+        elif key is not None:
+            streak_key = key
             streak_len = 1
         else:
-            streak_prefix = ""
+            streak_key = None
             streak_len = 0
         if streak_len == 3:
             r02_hits.append(prefix)
@@ -274,11 +299,13 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
         )
 
     # R11: 非命令工具超大输出 (>12K 字符)
-    bloat_tools = [
-        str(row.get("tool"))
+    # 旧审计只有最大值，每类工具只能确认至少一次。
+    bloat_counts = {
+        str(row.get("tool")): int(row.get("large_output_calls", 1))
         for row in tools.get("by_tool", ())
         if row.get("tool") != "run_command" and int(row.get("max_output_chars", 0)) > 12_000
-    ]
+    }
+    bloat_tools = list(bloat_counts)
     if bloat_tools:
         findings.append(
             _finding(
@@ -289,9 +316,10 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
                 f"非命令工具单次输出超过 12K 字符：{', '.join(bloat_tools[:5])}。",
                 "为相关工具（尤其 MCP 返回）增加分页、摘要过滤或留底回读机制。",
                 evidence_refs=bloat_tools,
-                count=len(bloat_tools),
+                count=sum(bloat_counts.values()),
             )
         )
+        findings[-1]["large_output_by_tool"] = bloat_counts
 
     # R12: 审批等待占比过高 (>30%)
     turn_wall = timing.get("turn_wall_ms")
@@ -452,20 +480,13 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
     friction: dict[str, Any] = raw_friction if isinstance(raw_friction, dict) else {}
     interjections = int(friction.get("interjections", 0) or 0)
     model_escalations = int(friction.get("model_escalations", 0) or 0)
-    cancellations_late = int(friction.get("cancellations_late", 0) or 0)
-    if (
-        interjections >= 3
-        or model_escalations >= 2
-        or cancellations_late >= 2
-        or (interjections + model_escalations + cancellations_late) >= 3
-    ):
+    # 取消时长不能证明用户在纠偏。
+    if interjections + model_escalations >= 3 or model_escalations >= 2:
         parts = []
         if interjections:
             parts.append(f"回合中插话 {interjections} 次")
         if model_escalations:
             parts.append(f"出错后切模型救场 {model_escalations} 次")
-        if cancellations_late:
-            parts.append(f"晚取消（≥30s）{cancellations_late} 次")
         findings.append(
             _finding(
                 "R18_USER_STEERING_FRICTION",
@@ -474,7 +495,7 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
                 "B-prompt",
                 "检测到明显用户纠偏摩擦：" + "、".join(parts) + "。",
                 "检查提示词对齐与默认推理档位，减少模型跑偏导致的人工插话、救场与长等待取消。",
-                count=interjections + model_escalations + cancellations_late,
+                count=interjections + model_escalations,
             )
         )
 

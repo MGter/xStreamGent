@@ -23,6 +23,7 @@ import asyncio  # 异步执行 shell 命令、等待超时
 import contextlib  # contextlib.suppress：忽略指定的异常
 import contextvars  # 跨 asyncio 任务传递单次工具遥测上下文，不破坏 execute 签名兼容
 import difflib  # edit_file 返回变更片段
+import hashlib  # 文件内容摘要核验（设计 0030 P0-2）
 import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import shlex  # 拆分命令段里的引号与参数
@@ -34,7 +35,9 @@ from typing import TYPE_CHECKING, Any  # 任意类型
 
 from pydantic import BaseModel, Field, ValidationError  # 参数校验
 
+from xsgent.agent.file_state_view import FileStateEntry
 from xsgent.agent.permissions import SandboxMode  # 沙箱模式
+from xsgent.agent.read_budget import READ_BUDGET_SOFT_CHARS, outline_for, paginate_read
 from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分类
     ConfinedArgv,
     ConfinedFailure,
@@ -119,6 +122,11 @@ class ReadFileArgs(BaseModel):
         ge=1,
         le=DEFAULT_READ_LIMIT,
         description=f"最多读多少行；默认 {DEFAULT_READ_LIMIT}",
+    )
+    column: int = Field(
+        default=1,
+        ge=1,
+        description="长行续读的列偏移（1 起；仅分页续读时使用）",
     )
 
 
@@ -218,24 +226,107 @@ class RunCommandArgs(BaseModel):
 
 
 class FileStateTracker:
-    """记录模型读过/写过的文件状态，防止盲写或覆盖外部修改。
+    """记录模型读过/写过的文件状态，防止盲写或覆盖外部修改（设计 0030 P0-2）。
 
-    已存在的文件必须先被 read_file 读过，且磁盘上的 (mtime, size) 与当时一致，
-    write_file / edit_file 才能修改它；新建文件不受限制。
+    记录键包含工作区身份（root）、worktree（由 root 区分）与规范路径；版本用 (mtime_ns, size)
+    快速检测，并保存内容 sha256 用于跨树/恢复/可疑同戳变更核验。已存在的文件必须先被读过
+    且版本一致；软链接越界、另一写者、跨树证据都不授予已读权限。
     """
 
-    def __init__(self) -> None:
-        self._seen: dict[Path, tuple[int, int]] = {}
+    def __init__(self, *, workspace_id: str | None = None, worktree_id: str | None = None) -> None:
+        self._records: dict[tuple[str, str], FileRecord] = {}
+        self._seq = 0
+        self.workspace_id = workspace_id
+        self.worktree_id = worktree_id
 
     @staticmethod
     def _stamp(path: Path) -> tuple[int, int]:
         stat = path.stat()
         return stat.st_mtime_ns, stat.st_size
 
-    def record(self, path: Path) -> None:
-        """读或写成功后记下文件当前状态。"""
-        with contextlib.suppress(OSError):
-            self._seen[path] = self._stamp(path)
+    @staticmethod
+    def _digest_for(path: Path) -> str | None:
+        try:
+            hasher = hashlib.sha256()
+            with path.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    hasher.update(chunk)
+            return hasher.hexdigest()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _digest_text(text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+    def _workspace_key(self, root: Path | None) -> str:
+        if root is not None:
+            with contextlib.suppress(OSError):
+                return str(root.resolve())
+            return str(root)
+        return self.workspace_id or ""
+
+    def _key(self, path: Path, root: Path | None) -> tuple[str, str]:
+        return (self._workspace_key(root), str(path.resolve(strict=False)))
+
+    def record(
+        self,
+        path: Path,
+        *,
+        root: Path | None = None,
+        ranges: list[tuple[int, int | None]] | None = None,
+        partial: bool = False,
+        text: str | None = None,
+        source: str = "read_file",
+        total_lines: int | None = None,
+        stale: bool = False,
+        edited: bool = False,
+        merge_ranges: bool = False,
+    ) -> FileRecord | None:
+        """读或写成功后记下文件当前状态与真实返回/写入范围。"""
+        canonical = path.resolve(strict=False)
+        key = self._key(canonical, root)
+        try:
+            mtime_ns, size = self._stamp(canonical)
+        except OSError:
+            return None
+        digest = self._digest_for(canonical)
+        if digest is None and text is not None:
+            digest = self._digest_text(text)
+        existing = self._records.get(key)
+        self._seq += 1
+        version = (existing.version + 1) if existing is not None else 1
+        span_end = total_lines if total_lines is not None else None
+        effective_ranges = (
+            list(ranges) if ranges is not None else [(1, span_end)]
+        )
+        effective_partial = bool(partial)
+        if merge_ranges and existing is not None and existing.digest == digest:
+            effective_ranges = sorted(set([*existing.ranges, *effective_ranges]))
+            effective_partial = bool(partial or existing.partial)
+        record = FileRecord(
+            key=key,
+            path=canonical,
+            workspace_key=key[0],
+            worktree_id=self.worktree_id,
+            mtime_ns=mtime_ns,
+            size=size,
+            digest=digest,
+            ranges=effective_ranges,
+            total_lines=total_lines,
+            partial=effective_partial,
+            source=source,
+            version=version,
+            edited=bool(edited),
+            edited_seq=self._seq if edited else 0,
+            stale=bool(stale),
+        )
+        self._records[key] = record
+        return record
+
+    def lookup(self, path: Path, *, root: Path | None = None) -> FileRecord | None:
+        """按当前工作区身份与规范路径查询已有可信记录（不核验版本）。"""
+        return self._records.get(self._key(path.resolve(strict=False), root))
 
     @staticmethod
     def _preview_snippet(path: Path, *, max_lines: int = 80, max_chars: int = 2400) -> str:
@@ -264,30 +355,131 @@ class FileStateTracker:
             + suffix
         )
 
-    def check_writable(self, path: Path, raw_path: str) -> None:
-        """修改已有文件前检查：读过且读后没被改过。"""
+    def check_writable(self, path: Path, raw_path: str, *, root: Path | None = None) -> None:
+        """修改已有文件前检查：读过、未跨树且内容版本一致（越界由写入前 fence 先拦截）。"""
+        canonical = path.resolve(strict=False)
         if not path.exists():
             return
-        seen = self._seen.get(path)
+        seen = self._records.get(self._key(canonical, root))
         if seen is None:
-            snippet = self._preview_snippet(path)
+            snippet = self._preview_snippet(canonical)
             raise ToolError(
                 f"{raw_path} 已存在，但本会话还没有读过它：先用 read_file 读取，再修改。{snippet}"
             )
-        try:
-            current = self._stamp(path)
-        except OSError as exc:
-            raise ToolError(f"无法检查文件状态：{exc}") from exc
-        if current != seen:
-            snippet = self._preview_snippet(path)
+        if seen.stale:
+            snippet = self._preview_snippet(canonical)
             raise ToolError(
                 f"{raw_path} 在上次读取后被修改过（可能是用户或命令改的）："
                 f"请重新 read_file 后再修改。{snippet}"
             )
+        try:
+            current = self._stamp(canonical)
+        except OSError as exc:
+            raise ToolError(f"无法检查文件状态：{exc}") from exc
+        if current != (seen.mtime_ns, seen.size):
+            snippet = self._preview_snippet(canonical)
+            raise ToolError(
+                f"{raw_path} 在上次读取后被修改过（可能是用户或命令改的）："
+                f"请重新 read_file 后再修改。{snippet}"
+            )
+        if seen.digest is not None:
+            current_digest = self._digest_for(canonical)
+            if current_digest is not None and current_digest != seen.digest:
+                snippet = self._preview_snippet(canonical)
+                raise ToolError(
+                    f"{raw_path} 在上次读取后被修改过（同一时间戳但内容已变化）："
+                    f"请重新 read_file 后再修改。{snippet}"
+                )
 
     def forget(self) -> None:
         """清空记录（例如切换会话）。"""
-        self._seen.clear()
+        self._records.clear()
+
+    def revalidate(self) -> None:
+        """恢复/压缩后重验版本：缺失、戳变化或摘要不一致的记录标记为过期。"""
+        for record in self._records.values():
+            if not record.path.is_file():
+                record.stale = True
+                continue
+            try:
+                current = self._stamp(record.path)
+            except OSError:
+                record.stale = True
+                continue
+            if current != (record.mtime_ns, record.size):
+                record.stale = True
+                continue
+            if record.digest is not None:
+                digest = self._digest_for(record.path)
+                if digest is not None and digest != record.digest:
+                    record.stale = True
+
+    def snapshot(self, root: Path | None = None) -> list[FileStateEntry]:
+        """投影文件状态（只做只读核验，不授予跨树已读权限）。"""
+        entries: list[FileStateEntry] = []
+        workspace = self._workspace_key(root)
+        root_res = root.resolve(strict=False) if root is not None else None
+        for record in self._records.values():
+            if root is not None and record.workspace_key != workspace:
+                continue
+            display = str(record.path)
+            if root_res is not None:
+                with contextlib.suppress(ValueError):
+                    display = record.path.relative_to(root_res).as_posix()
+            state = "clean"
+            stale = record.stale
+            if not record.path.is_file():
+                state, stale = "unknown", True
+            else:
+                try:
+                    current = self._stamp(record.path)
+                except OSError:
+                    current = None
+                if current != (record.mtime_ns, record.size):
+                    state, stale = "stale", True
+                elif record.digest is not None:
+                    digest = self._digest_for(record.path)
+                    if digest is not None and digest != record.digest:
+                        state, stale = "stale", True
+            if state == "clean":
+                if record.edited:
+                    state = "edited"
+                elif record.partial:
+                    state = "partial"
+            entries.append(
+                FileStateEntry(
+                    path=display,
+                    state=state,
+                    version=record.version,
+                    edited_seq=record.edited_seq,
+                    ranges=tuple(record.ranges),
+                    partial=record.partial,
+                    stale=stale,
+                    source=record.source,
+                )
+            )
+        return entries
+
+
+@dataclass
+class FileRecord:
+    """单个文件的已读/已写可信记录（不保存源码正文）。"""
+
+    key: tuple[str, str]
+    path: Path
+    workspace_key: str
+    worktree_id: str | None
+    mtime_ns: int
+    size: int
+    digest: str | None
+    ranges: list[tuple[int, int | None]]
+    total_lines: int | None
+    partial: bool
+    source: str
+    version: int
+    edited: bool
+    edited_seq: int
+    stale: bool
 
 
 @dataclass(frozen=True)
@@ -299,6 +491,7 @@ class ToolContext:
     policy: SandboxExecutionPolicy | None = None
     provider: SandboxProvider | None = None
     files: FileStateTracker | None = None  # 读写状态跟踪；None 表示不检查
+    read_budget_mode: str = "off"  # 设计 0030 P0-3：off / observe / enforce
     spill_dir: Path | None = None  # 长输出留底目录（会话目录）；None 用本进程临时目录
     telemetry: ToolExecMeta | None = None  # 单次工具执行的结构化元信息收集器（设计 0010）
     on_bg_job_exit: Callable[[Any], None] | None = None  # 后台命令退出时的遥测回调
@@ -306,13 +499,36 @@ class ToolContext:
     web_digest: Any | None = None  # web_digest Micro-Fork 运行时（LLM 客户端与记账回调）
     web_async: Any | None = None  # 异步网页任务回注运行时（WebAsyncContext）
 
-    def record_file(self, path: Path) -> None:
+    def record_file(
+        self,
+        path: Path,
+        *,
+        ranges: list[tuple[int, int | None]] | None = None,
+        partial: bool = False,
+        text: str | None = None,
+        source: str = "read_file",
+        total_lines: int | None = None,
+        stale: bool = False,
+        edited: bool = False,
+        merge_ranges: bool = False,
+    ) -> None:
         if self.files is not None:
-            self.files.record(path)
+            self.files.record(
+                path,
+                root=self.root,
+                ranges=ranges,
+                partial=partial,
+                text=text,
+                source=source,
+                total_lines=total_lines,
+                stale=stale,
+                edited=edited,
+                merge_ranges=merge_ranges,
+            )
 
     def check_writable(self, path: Path, raw_path: str) -> None:
         if self.files is not None:
-            self.files.check_writable(path, raw_path)
+            self.files.check_writable(path, raw_path, root=self.root)
 
     def display_path(self, path: Path) -> Path:
         """工作区内显示相对路径，工作区外显示绝对路径。"""
@@ -456,10 +672,18 @@ def _spawn_options() -> dict[str, Any]:
 
 
 async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
-    """read_file 工具的实现：带行号、按 offset/limit 分页。"""
+    """read_file 工具的实现：带行号、按 offset/limit/column 分页，并记录实际返回范围。"""
     path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
     if path.is_dir():  # Windows 对目录 open() 报 PermissionError，统一先按目录处理
         raise ToolError(f"目标是目录，不是文件：{args.path}")
+    budget_mode = context.read_budget_mode
+    existing = (
+        context.files.lookup(path, root=context.root) if context.files is not None else None
+    )
+    try:
+        before = FileStateTracker._stamp(path)
+    except OSError:
+        before = None
     try:
         text = path.read_text(encoding="utf-8")  # 读取整个文件，按 UTF-8 解码
     except FileNotFoundError as exc:
@@ -470,20 +694,149 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         raise ToolError(f"文件不是 UTF-8 文本：{args.path}") from exc
     except OSError as exc:  # 权限不足等其他 I/O 错误
         raise ToolError(f"读取文件失败：{exc}") from exc
-    context.record_file(path)
+    try:
+        after = FileStateTracker._stamp(path)
+    except OSError:
+        after = None
+    stale_read = before is not None and after is not None and before != after
+    lines = text.splitlines()
+    if lines and args.offset > len(lines):
+        raise ToolError(f"offset={args.offset} 超出文件总行数 {len(lines)}")
+    if existing is not None and existing.partial and (args.offset > 1 or args.column > 1):
+        changed = (
+            existing.stale
+            or before is None
+            or after is None
+            or before != (existing.mtime_ns, existing.size)
+            or after != (existing.mtime_ns, existing.size)
+        )
+        if not changed and existing.digest is not None:
+            current_digest = FileStateTracker._digest_for(path)
+            changed = current_digest is not None and current_digest != existing.digest
+        if changed:
+            raise ToolError(
+                "文件在分页之间发生变化（版本不一致），已拒绝拼接；请从 offset=1 重新读取。"
+            )
+    version = f"{after[0]}:{after[1]}" if after is not None else ""
+    outline = ""
+    next_col: int | None = None
+    page_ref: str | None = None
+    soft_limited = False
+    if budget_mode == "off":
+        result, total, end, truncated = _format_numbered_lines_meta(
+            text, offset=args.offset, limit=args.limit
+        )
+        range_start = args.offset if total else 1
+        range_end = end if end >= range_start else range_start
+        partial = bool(truncated or range_start > 1 or end < total)
+        next_line = end + 1 if end < total else None
+        page_ref = f"offset={end + 1}" if end < total else None
+        read_kind = (
+            "range" if args.offset > 1 or args.limit != DEFAULT_READ_LIMIT else "full"
+        )
+    elif budget_mode == "enforce":
+        show_outline = (
+            args.offset == 1 and args.column == 1 and args.limit == DEFAULT_READ_LIMIT
+        )
+        if show_outline:
+            outline = outline_for(path, text)
+        soft_budget = READ_BUDGET_SOFT_CHARS - (len(outline) + 2 if outline else 0)
+        page = paginate_read(
+            lines,
+            offset=args.offset,
+            limit=args.limit,
+            column=args.column,
+            soft_chars=max(1000, soft_budget),
+            max_line_chars=MAX_LINE_CHARS,
+            hard_chars=READ_OUTPUT_CHARS,
+            hard_tokens=READ_OUTPUT_MAX_TOKENS,
+            version=version,
+        )
+        total = page.total_lines
+        range_start, range_end = page.range_start, page.range_end
+        if total == 0:
+            range_start = range_end = 1
+        partial = page.partial
+        next_line, next_col = page.next_line, page.next_column
+        page_ref = page.continuation_ref
+        soft_limited = page.soft_limited
+        truncated = page.truncated
+        result = (
+            outline + "\n---\n" + page.text if (outline and page.truncated) else page.text
+        )
+        if next_col is not None and next_col > 1:
+            read_kind = "column"
+        elif args.offset > 1 or args.column > 1 or args.limit != DEFAULT_READ_LIMIT:
+            read_kind = "range"
+        else:
+            read_kind = "full"
+    else:
+        # observe：输出保持旧行为，只计算并上报本应触发的软预算观测
+        result, total, end, truncated = _format_numbered_lines_meta(
+            text, offset=args.offset, limit=args.limit
+        )
+        range_start = args.offset if total else 1
+        range_end = end if end >= range_start else range_start
+        partial = bool(truncated or range_start > 1 or end < total)
+        page = paginate_read(
+            lines,
+            offset=args.offset,
+            limit=args.limit,
+            column=args.column,
+            soft_chars=READ_BUDGET_SOFT_CHARS,
+            max_line_chars=MAX_LINE_CHARS,
+            hard_chars=READ_OUTPUT_CHARS,
+            hard_tokens=READ_OUTPUT_MAX_TOKENS,
+            version=version,
+        )
+        next_line, next_col = page.next_line, page.next_column
+        page_ref = page.continuation_ref
+        soft_limited = page.soft_limited
+        read_kind = "range" if args.offset > 1 or args.limit != DEFAULT_READ_LIMIT else "full"
+    context.record_file(
+        path,
+        ranges=[(range_start, range_end)],
+        partial=partial,
+        text=None,
+        total_lines=total,
+        source="read_file",
+        stale=stale_read,
+        merge_ranges=(args.offset > 1 or args.column > 1),
+    )
     if context.telemetry is not None:
+        from xsgent.agent.context import estimate_tokens
+
         context.telemetry.add_target_path(context.display_path(path).as_posix())
-    return format_numbered_lines(text, offset=args.offset, limit=args.limit)
+        context.telemetry.read_meta = {
+            "file_version": version or None,
+            "range_start": range_start,
+            "range_end": range_end,
+            "delivered_chars": len(result),
+            "sent_tokens_est": estimate_tokens(result),
+            "truncated": bool(truncated),
+            "continuation_ref": page_ref,
+            "read_kind": read_kind,
+            "next_line": next_line,
+            "column_offset": args.column,
+            "next_column": next_col,
+            "soft_budget_chars": READ_BUDGET_SOFT_CHARS,
+            "soft_limited": bool(soft_limited),
+            "budget_mode": budget_mode,
+            "outline_included": bool(outline and budget_mode == "enforce" and truncated),
+        }
+    return result
 
 
-def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) -> str:
-    """把文本按 ``cat -n`` 风格加行号，取 [offset, offset+limit) 行，受字符与估算 token 约束。"""
+def _format_numbered_lines_meta(
+    text: str, *, offset: int = 1, limit: int = DEFAULT_READ_LIMIT
+) -> tuple[str, int, int, bool]:
+    """返回 (带行号文本, 总行数, 实际结束行, 是否截断)。"""
     from xsgent.agent.context import estimate_tokens
 
     lines = text.splitlines()
     total = len(lines)
     if total == 0:
-        return "（空文件）"
+        return "（空文件）", 0, 0, False
     if offset > total:
         raise ToolError(f"offset={offset} 超出文件总行数 {total}")
     out: list[str] = []
@@ -492,9 +845,11 @@ def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_RE
     budget = max(READ_OUTPUT_CHARS - 200, 0)  # 给末尾的分页提示留出空间
     token_budget = max(READ_OUTPUT_MAX_TOKENS - 60, 0)  # 给末尾分页提示留出余量
     end = offset - 1
+    truncated_line = False
     for number in range(offset, min(total, offset - 1 + limit) + 1):
         line = lines[number - 1]
         if len(line) > MAX_LINE_CHARS:
+            truncated_line = True
             line = line[:MAX_LINE_CHARS] + f"…[本行共 {len(lines[number - 1])} 字符，已截断]"
         rendered = f"{number:>6}\t{line}"
         line_tokens = estimate_tokens(line)
@@ -513,7 +868,13 @@ def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_RE
         result = (
             result[:READ_OUTPUT_CHARS] + f"\n...[输出过长，已截断；原始长度 {len(result)} 字符]"
         )
-    return result
+        truncated_line = True
+    return result, total, end, bool(end < total or truncated_line)
+
+
+def format_numbered_lines(text: str, *, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) -> str:
+    """把文本按 ``cat -n`` 风格加行号，取 [offset, offset+limit) 行，受字符与估算 token 约束。"""
+    return _format_numbered_lines_meta(text, offset=offset, limit=limit)[0]
 
 
 def _resolve_write_target(context: ToolContext, raw_path: str, tool_name: str) -> Path:
@@ -546,6 +907,10 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     if context.telemetry is not None:
         context.telemetry.add_target_path(shown.as_posix())
     context.check_writable(path, args.path)
+    version_before: str | None = None
+    with contextlib.suppress(OSError):
+        st_before = path.stat()
+        version_before = f"{st_before.st_mtime_ns}:{st_before.st_size}"
     previous: str | None = None
     if path.is_file():  # 覆盖已有文件：记下旧内容，结果里附上 diff，界面直接展开增删
         with contextlib.suppress(OSError, UnicodeDecodeError):
@@ -555,7 +920,26 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
         path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
-    context.record_file(path)
+    line_count = len(args.content.splitlines())
+    context.record_file(
+        path,
+        ranges=[(1, line_count)],
+        partial=False,
+        text=args.content,
+        source="write_file",
+        total_lines=line_count,
+        edited=True,
+    )
+    if context.telemetry is not None:
+        version_after: str | None = None
+        with contextlib.suppress(OSError):
+            st_after = path.stat()
+            version_after = f"{st_after.st_mtime_ns}:{st_after.st_size}"
+        context.telemetry.write_meta = {
+            "precondition": "read_verified" if previous is not None else "new_file",
+            "version_before": version_before,
+            "version_after": version_after,
+        }
     # 显示相对路径更短；danger 模式下文件可能在根目录之外，这时直接显示绝对路径
     from xsgent.agent.syntax_check import syntax_note
 
@@ -666,6 +1050,10 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     if not path.exists():
         raise ToolError(f"文件不存在：{args.path}；新建文件请用 write_file")
     context.check_writable(path, args.path)
+    version_before: str | None = None
+    with contextlib.suppress(OSError):
+        st_before = path.stat()
+        version_before = f"{st_before.st_mtime_ns}:{st_before.st_size}"
     try:
         # 按字节读写，保留原文件的 \r\n 等换行风格
         text = path.read_bytes().decode("utf-8")
@@ -689,7 +1077,26 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
         path.write_bytes(updated.encode("utf-8"))
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
-    context.record_file(path)
+    updated_lines = len(updated.splitlines())
+    context.record_file(
+        path,
+        ranges=[(1, updated_lines)],
+        partial=False,
+        text=updated,
+        source="multi_edit" if multi else "edit_file",
+        total_lines=updated_lines,
+        edited=True,
+    )
+    if context.telemetry is not None:
+        version_after: str | None = None
+        with contextlib.suppress(OSError):
+            st_after = path.stat()
+            version_after = f"{st_after.st_mtime_ns}:{st_after.st_size}"
+        context.telemetry.write_meta = {
+            "precondition": "read_verified",
+            "version_before": version_before,
+            "version_after": version_after,
+        }
     from xsgent.agent.syntax_check import syntax_note
 
     if context.telemetry is not None:

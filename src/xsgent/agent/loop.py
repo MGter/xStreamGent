@@ -80,6 +80,18 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     format_branch_note,
     format_verifier_note,
 )
+from xsgent.agent.branch.budget import BUDGET_THRESHOLDS, BudgetAction, BudgetSupervisor
+from xsgent.agent.branch.handoff import (
+    HandoffError,
+    HandoffStore,
+    build_manifest,
+    collect_worktree_state,
+)
+from xsgent.agent.branch.run_trace import (
+    RunTrace,
+    normalize_cancel_reason,
+    normalize_cancel_source,
+)
 from xsgent.agent.compaction import (  # 上下文自动压缩
     CompactionError,
     auto_compact_threshold,
@@ -93,6 +105,7 @@ from xsgent.agent.context import (  # 上下文预算裁剪与 Token 估算
 )
 from xsgent.agent.context_snapshots import default_context_snapshot_store
 from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、钩子契约
+from xsgent.agent.file_state_view import FileHintProjector
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     DEFAULT_GOAL_MAX_ROUNDS,
     GoalEvaluationError,
@@ -211,6 +224,7 @@ from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数�
     DEFAULT_SUBAGENT_INHERIT_MCP,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
     PermissionRuleConfig,
+    RuntimePolicy,
 )
 from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
 from xsgent.llm import (  # 模型客户端和流式事件类型
@@ -449,6 +463,33 @@ def merge_intervals_ms(intervals: Sequence[tuple[float, float]]) -> int:
 
 class _HardSteerInterrupt(Exception):
     """内部控制信号：收到 urgency=hard 信封时安全中止当前未落盘的流式生成并立即重算。"""
+
+
+# 取消后等待后台写者结算的宽限（秒）；超出仍有写者→pending_settlement
+BRANCH_CLEANUP_GRACE_SECONDS = 1.0
+
+
+async def settle_branch_writers(
+    grace_seconds: float | None = None, *, job_ids: list[str] | None = None
+) -> bool:
+    """等待后台写者退出；超出清理宽限仍有运行中后台任务返回 True。"""
+    grace = BRANCH_CLEANUP_GRACE_SECONDS if grace_seconds is None else grace_seconds
+    deadline = time.monotonic() + max(0.0, grace)
+    from xsgent.agent import background
+
+    while True:
+        candidates = list(background.JOBS.jobs.items())
+        if job_ids is not None:
+            wanted = set(job_ids)
+            candidates = [(jid, job) for jid, job in candidates if jid in wanted]
+        running = [
+            jid for jid, job in candidates if getattr(job, "returncode", None) is None
+        ]
+        if not running:
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        await asyncio.sleep(0.02)
 
 
 class AgentError(RuntimeError):
@@ -878,6 +919,7 @@ class Agent:
         branch_verifier_max_turns: int | None = None,  # verifier 单轮最大步数
         branch_verifier_token_limit: int | None = None,  # verifier 单轮 token 上限（0/None 关闭）
         branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS,  # 是否强制逐条举证
+        policy: RuntimePolicy | None = None,  # 设计 0030：回合不可变策略快照
         worktree_post_apply_cmd: str | None = None,  # worktree_apply 后的组合验证命令
         branch_engine: BranchEngine | None = None,  # 树内共享的统一分支引擎
         branch_id: str = "trunk",  # 当前执行者在分支树中的 ID
@@ -891,6 +933,7 @@ class Agent:
         subagent_inherit_mcp: bool | None = None,  # 兼容旧参数名 -> branch_inherit_mcp
         max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
         defer_builtin_tools: bool = False,  # 按需延迟暴露低频内置工具与空闲控制面工具
+        defer_tool_groups: tuple[str, ...] = (),  # 设计 0030：按组试验延迟暴露
         permission_rules: Sequence[PermissionRuleConfig] = (),  # 统一有序权限规则表
         output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
         structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
@@ -1023,6 +1066,11 @@ class Agent:
             effective_token_limit if effective_token_limit > 0 else None
         )
         self._branch_require_review_items = branch_require_review_items
+        self._policy = policy if policy is not None else RuntimePolicy()
+        self._registry.context = replace(
+            self._registry.context,
+            read_budget_mode=self._policy.mode("read_budget_mode"),
+        )
         self._worktree_post_apply_cmd = worktree_post_apply_cmd
         self._branch_engine: BranchEngine | None = branch_engine
         self._owns_branch_engine = branch_engine is None
@@ -1042,6 +1090,7 @@ class Agent:
             raise ValueError("structured_max_attempts 必须是正整数")
         self._max_parallel_tools = max_parallel_tools
         self._defer_builtin_tools = defer_builtin_tools
+        self._defer_tool_groups = tuple(defer_tool_groups)
         self._permission_rules = tuple(permission_rules)
         self._output_schema = dict(output_schema) if output_schema is not None else None
         self._structured_max_attempts = structured_max_attempts
@@ -1129,6 +1178,179 @@ class Agent:
         self._last_llm_done_mono: dict[str, float] = {}
         self._pending_discovery: dict[str, dict[str, Any]] = {}
         self._turn_did_edit = False
+        # 设计 0030：分支 run 追踪与取消归因（仅内存）
+        self._cancel_trace: RunTrace | None = None
+        self._branch_run_id: str | None = None
+        self._cancel_reason: str | None = None
+        self._cancel_source: str | None = None
+        self._remaining_budget_provider: Callable[[], float | None] | None = None
+        self._file_hints = FileHintProjector()
+        self._turn_edited_paths: list[str] = []
+        self._last_edit_at: float | None = None
+        self._last_tool_failed = False
+
+    def _record_llm_attempts(
+        self,
+        session: Session | None,
+        *,
+        step: int,
+        purpose: str,
+        model: str | None,
+        provider: str | None,
+        protocol: str | None,
+    ) -> None:
+        """设计 0030 P0-4：把 LLM 每次尝试的计时与流可见性写入 llm/attempt（不记成本）。"""
+        if session is None:
+            return
+        attempts = getattr(self._llm, "last_attempts", None)
+        if not isinstance(attempts, list):
+            return
+        for row in attempts:
+            if not isinstance(row, dict):
+                continue
+            payload = dict(row)
+            payload.update(
+                {
+                    "step": step,
+                    "purpose": purpose,
+                    "model": model,
+                    "provider": provider,
+                    "protocol": protocol,
+                }
+            )
+            session.record_telemetry("llm/attempt", payload)
+
+    def mark_cancel(self, reason: str, source: str) -> tuple[str, str]:
+        """登记取消原因（取消发起方在发出 cancel 前调用；同 run 首个控制事件胜出）。"""
+        if self._cancel_trace is not None:
+            return self._cancel_trace.claim_terminal(reason, source)
+        if self._cancel_reason is None:
+            self._cancel_reason = normalize_cancel_reason(reason)
+            self._cancel_source = normalize_cancel_source(source)
+        return self._cancel_reason, self._cancel_source or "unknown"
+
+    def _resolve_cancel_fields(self, session: Session) -> tuple[str, str, str | None]:
+        """解析回合取消的 (reason, source, run_id)，显式字段优先，缺省不猜测。"""
+        intent = session.consume_cancel_intent()
+        if self._cancel_trace is not None:
+            if self._cancel_trace.terminal is None:
+                if intent is not None:
+                    self._cancel_trace.claim_terminal(*intent)
+                elif self._cancel_reason is not None:
+                    self._cancel_trace.claim_terminal(
+                        self._cancel_reason, self._cancel_source or "unknown"
+                    )
+                else:
+                    self._cancel_trace.claim_terminal("unknown", "unknown")
+            reason, source = self._cancel_trace.terminal or ("unknown", "unknown")
+            return (
+                normalize_cancel_reason(reason),
+                normalize_cancel_source(source),
+                self._branch_run_id or self._cancel_trace.run_id,
+            )
+        reason, source = self._cancel_reason, self._cancel_source
+        if reason is None and intent is not None:
+            reason, source = intent
+        if reason is None:
+            reason, source = "unknown", "unknown"
+        return (
+            normalize_cancel_reason(reason),
+            normalize_cancel_source(source),
+            self._branch_run_id,
+        )
+
+    def _maybe_record_effort_policy(self, session: Session | None, step: int) -> None:
+        """设计 0030 P2-2：仅在实验模式开启时旁路记录档位决策，不强制每轮反思。"""
+        mode = self._policy.mode("effort_policy_mode")
+        if mode == "off" or session is None:
+            return
+        from xsgent.agent.effort_policy import choose_effort
+
+        phase = (
+            "locate"
+            if not self._turn_did_edit and step <= 1
+            else ("verify" if self._turn_did_edit else "work")
+        )
+        decision = choose_effort(
+            self._reasoning_effort,
+            phase=phase,
+            has_new_error=bool(self._last_tool_failed),
+        )
+        session.record_telemetry(
+            "harness/effort_policy",
+            {
+                "mode": mode,
+                "phase": phase,
+                "base_effort": self._reasoning_effort,
+                "chosen_effort": decision.get("chosen_effort"),
+                "reason": decision.get("reason"),
+                "applied": (
+                    mode == "enforce"
+                    and decision.get("chosen_effort") != self._reasoning_effort
+                ),
+                "forced_reflection": False,
+            },
+        )
+
+    def _workspace_version(self) -> str:
+        """当前工作树版本（HEAD + 脏摘要），供交付验证门禁校对。"""
+        try:
+            from xsgent.agent.branch.handoff import collect_worktree_state
+
+            state = collect_worktree_state(self._registry.root)
+            if state.get("supported"):
+                return f"{state.get('head') or ''}:{state.get('dirty_digest') or ''}"
+        except Exception:
+            return ""
+        return ""
+
+    def _record_claim_checked(self, session: Session, text: str, *, turn_id: str) -> None:
+        """回合完成后旁路记录完成宣称核对结果（不改变回答与权限）。"""
+        if not text:
+            return
+        from xsgent.agent.verification.claims import evaluate_claim_check
+        from xsgent.agent.verification.gate import evaluate_delivery_gate
+
+        reports = [
+            r
+            for r in session._verification_reports
+            if not r.get("turn_id") or r.get("turn_id") == turn_id
+        ]
+        payload = evaluate_claim_check(
+            text,
+            turn_id=turn_id,
+            saw_edit=bool(self._turn_did_edit),
+            reports=reports,
+            scope_seed=str(self._registry.root),
+        )
+        if payload is None:
+            return
+        gate_mode = self._policy.mode("claim_gate_mode")
+        if gate_mode != "off":
+            gate = evaluate_delivery_gate(
+                claim_kind=str(payload.get("kind") or ""),
+                saw_edit=bool(self._turn_did_edit),
+                reports=reports,
+                changed_paths=list(self._turn_edited_paths),
+                workspace_version=self._workspace_version(),
+                last_edit_at=self._last_edit_at,
+                required_checks=(),
+            )
+            session.record_telemetry(
+                "harness/claim_gate",
+                {
+                    "claim_id": payload.get("claim_id"),
+                    "kind": payload.get("kind"),
+                    "mode": gate_mode,
+                    "enforced": gate_mode == "enforce",
+                    **gate,
+                },
+            )
+            if gate_mode == "enforce" and gate.get("decision") == "block_success":
+                payload["state"] = "false_positive"
+                payload["reason"] = f"gate_{gate.get('state')}"
+                payload["gate_decision"] = gate.get("decision")
+        session.record_telemetry("harness/claim_checked", payload)
 
     def _emit_status(self, phase: StatusPhase, detail: str = "") -> None:
         """发状态事件；相邻重复的（阶段, detail）不重复通知。"""
@@ -1355,6 +1577,7 @@ class Agent:
             branch_verifier_max_turns=self._branch_verifier_max_turns,
             branch_verifier_token_limit=self._branch_verifier_token_limit,
             branch_require_review_items=self._branch_require_review_items,
+            policy=self._policy,
             worktree_post_apply_cmd=self._worktree_post_apply_cmd,
             branch_engine=self._branch_engine,
             branch_id=label,
@@ -1372,6 +1595,7 @@ class Agent:
             on_envelope_injected=on_envelope_injected,
             on_step_action=on_step_action,
             defer_builtin_tools=self._defer_builtin_tools,
+            defer_tool_groups=self._defer_tool_groups,
             permission_rules=self._permission_rules,
             features=self._features,
             instruction_cleaning=self._instruction_cleaning,
@@ -1412,6 +1636,8 @@ class Agent:
             worktree_store=self._worktree_store,
             on_event=session.record_telemetry,
             on_notice=self._on_notice,
+            parent_turn_provider=lambda: session.active_turn_id,
+            budget_resolver=self._branch_budget_ms,
         )
         restored = engine.restore_state()
         # Trunk 与 BranchEngine 共享同一个硬转向事件，保证 urgency="hard" 零延迟唤醒
@@ -1469,6 +1695,73 @@ class Agent:
         if restored:
             engine.resume_after_restore()
         return engine
+
+    def _worktree_trace_fields(
+        self, worktree_id: str, data: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """设计 0030：worktree/applied 的来源 run、交接、候选/目标提交与验证引用。"""
+        origin_run_id: str | None = None
+        handoff_id: str | None = None
+        engine = self._branch_engine
+        if engine is not None:
+            for handle in engine.handles.values():
+                snap = handle.snapshot
+                if worktree_id in (snap.worktree_id, snap.branch_id, snap.child_id):
+                    origin_run_id = handle.current_run_id or origin_run_id
+                    handoff_id = handle.handoff_id
+        payload = data or {}
+        record: dict[str, Any] = {}
+        if not payload:
+            with contextlib.suppress(Exception):
+                record = self._worktree_store.status(worktree_id, check_applicable=False)
+        composition = payload.get("composition_check")
+        verification_ref: str | None = None
+        if isinstance(composition, dict):
+            raw_ref = composition.get("report_id") or composition.get("checkpoint")
+            verification_ref = str(raw_ref) if raw_ref else None
+        candidate = payload.get("candidate_commit") or payload.get("head_commit")
+        if not candidate:
+            candidate = record.get("head_commit")
+        target = payload.get("applied_main_head") or payload.get("target_commit")
+        return {
+            "origin_run_id": origin_run_id,
+            "handoff_id": handoff_id,
+            "candidate_commit": str(candidate) if candidate else None,
+            "target_commit": str(target) if target else None,
+            "verification_ref": verification_ref,
+        }
+
+    def _branch_budget_ms(self, handle: BranchHandle) -> tuple[int | None, int | None]:
+        """计算分支有效预算 B 与硬上限 H（毫秒）；verifier 与显式短上限优先。"""
+        snap = handle.snapshot
+        spec = handle.spawn_spec
+        expert = self._features.experts.get(snap.role) if snap.role else None
+        is_verifier = handle.reviewer_of is not None or snap.role == "verifier"
+        explicit_requested = (
+            spec.timeout_seconds
+            if (spec is not None and spec.timeout_seconds is not None)
+            else (expert.timeout_seconds if expert is not None else None)
+        )
+        effective = (
+            min(float(explicit_requested), self._branch_timeout_seconds)
+            if explicit_requested is not None
+            else self._branch_timeout_seconds
+        )
+        if is_verifier:
+            effective = min(effective, self._branch_verifier_timeout_seconds)
+        ms = max(1, round(effective * 1000))
+        hard = ms
+        # 仅普通实现任务在显式启用续期且配置更高绝对上限时放宽 H（至多 +600s）
+        if (
+            self._policy.mode("branch_budget_mode") == "enforce"
+            and not is_verifier
+            and explicit_requested is None
+            and self._policy.branch_budget_extension_enabled
+        ):
+            configured_hard = max(0, int(self._policy.branch_budget_hard_cap_seconds)) * 1000
+            if configured_hard > ms:
+                hard = min(configured_hard, ms + 600_000)
+        return ms, hard
 
     async def _run_branch_turn(
         self,
@@ -1571,12 +1864,14 @@ class Agent:
         child_registry = self._filter_child_registry(
             self._registry, spec=expert, allowed_mcp=allowed_mcp
         )
+        handoff_root: Path = self._registry.root
         if handle.worktree_id and self._registry.remote is None:
             from xsgent.agent.git_state import subpath_in_worktree
 
             try:
                 wt_rec = await asyncio.to_thread(self._worktree_store.reopen, handle.worktree_id)
                 snap.worktree_state = wt_rec.state
+                handoff_root = wt_rec.to_worktree().path
                 child_registry = child_registry.fork(
                     root=subpath_in_worktree(wt_rec.to_worktree(), self._registry.root)
                 )
@@ -1648,6 +1943,10 @@ class Agent:
             on_envelope_injected=handle.record_envelope_injected,
             on_step_action=handle.record_action,
         )
+        run_id = handle.current_run_id or None
+        run_trace = engine.trace_for(run_id) if run_id else None
+        child_agent._branch_run_id = run_id
+        child_agent._cancel_trace = run_trace
         requested_timeout = (
             spec.timeout_seconds
             if (spec is not None and spec.timeout_seconds is not None)
@@ -1675,21 +1974,233 @@ class Agent:
                 )
 
         child.on_branch_usage = _record_child_usage
-        try:
-            answer = await asyncio.wait_for(
-                child_agent.run(child, prompt),
-                timeout=effective_timeout,
+        timeout_seconds = float(effective_timeout)
+
+        # ---- 设计 0030 P0-1：预算监督、进度快照与交接清单（策略默认 off 时不介入） ----
+        handoff_store = HandoffStore(handoff_root)
+        handoff_id: str | None = handle.handoff_id
+        settlement_state = {"pending": False, "cleanup_ms": 0}
+
+        def _handoff_verification_refs() -> list[str]:
+            return [
+                str(r.get("report_id"))
+                for r in getattr(child, "_verification_reports", [])
+                if r.get("report_id")
+            ][-5:]
+
+        def _current_lease_epoch() -> int:
+            if not snap.branch_id:
+                return 0
+            from xsgent.agent.toolchain.lease import TaskLeaseManager
+
+            with contextlib.suppress(Exception):
+                payload = TaskLeaseManager(handoff_root).status(snap.branch_id)
+                lease = (payload.get("leases") or {}).get(snap.branch_id)
+                if isinstance(lease, dict):
+                    return int(lease.get("epoch") or 0)
+            return 0
+
+        def _save_handoff(
+            reason: str, *, settled: bool, elapsed_ms: int, remaining_ms: int
+        ) -> None:
+            nonlocal handoff_id
+            if handoff_id is None:
+                handoff_id = handoff_store.next_handoff_id()
+                handle.handoff_id = handoff_id
+            revision = handoff_store.next_revision(handoff_id)
+            pending_ids = [
+                str(getattr(item, "id", ""))
+                for item in handle.acceptance_items
+                if getattr(item, "id", "")
+            ]
+            manifest, untracked = build_manifest(
+                handoff_id=handoff_id,
+                run_id=run_id or "",
+                revision=revision,
+                root=handoff_root,
+                task_id=snap.branch_id,
+                worktree_id=handle.worktree_id,
+                base_commit=(run_trace.base_commit if run_trace is not None else None),
+                verification_refs=_handoff_verification_refs(),
+                pending_acceptance=pending_ids,
+                inflight_effects=[],
+                lease_epoch=_current_lease_epoch(),
+                elapsed_ms=elapsed_ms,
+                remaining_ms=remaining_ms,
+                settled=settled,
+                pending_settlement=bool(settlement_state["pending"]),
+                policy_version=self._policy.policy_version,
             )
-            completed_run = True
-        except TimeoutError:
-            status = "timeout"
-            error = f"执行超时（超过 {effective_timeout:g}s）"
-        except asyncio.CancelledError:
-            raise
+            try:
+                ref = handoff_store.save(manifest, untracked=untracked)
+            except HandoffError as exc:
+                parent_session.record_telemetry(
+                    "branch/handoff",
+                    {
+                        "run_id": run_id,
+                        "handoff_id": handoff_id,
+                        "state": "save_failed",
+                        "manifest_ref": None,
+                        "epoch": manifest.lease_epoch,
+                        "reason": f"{reason}:{exc.code}",
+                        "evidence_refs": [],
+                    },
+                )
+                return
+            parent_session.record_telemetry(
+                "branch/handoff",
+                {
+                    "run_id": run_id,
+                    "handoff_id": handoff_id,
+                    "state": "saved",
+                    "manifest_ref": ref,
+                    "epoch": manifest.lease_epoch,
+                    "reason": reason,
+                    "evidence_refs": [f"handoff:{manifest.handoff_id}:rev-{revision}"],
+                    "pending_settlement": bool(settlement_state["pending"]),
+                    "cleanup_ms": int(settlement_state["cleanup_ms"]),
+                },
+            )
+
+        def _progress_evidence() -> dict[str, Any]:
+            state = collect_worktree_state(handoff_root)
+            return {
+                "head": state.get("head"),
+                "dirty_digest": state.get("dirty_digest"),
+                "verification": [
+                    [str(r.get("report_id") or ""), str(r.get("status") or "")]
+                    for r in getattr(child, "_verification_reports", [])[-3:]
+                ],
+            }
+
+        policy_mode = self._policy.mode("branch_budget_mode")
+        supervisor: BudgetSupervisor | None = None
+        if policy_mode != "off":
+            budget_b_ms, hard_cap_ms = self._branch_budget_ms(handle)
+            budget_ms = int(budget_b_ms or round(float(effective_timeout) * 1000))
+            extension_enabled = (
+                policy_mode == "enforce"
+                and not is_verifier
+                and requested_timeout is None
+                and self._policy.branch_budget_extension_enabled
+            )
+            supervisor = BudgetSupervisor(
+                budget_ms=budget_ms,
+                hard_cap_ms=hard_cap_ms if extension_enabled else budget_ms,
+                mode=policy_mode,
+                extension_enabled=extension_enabled,
+                extension_ms=int(self._policy.branch_budget_extension_seconds) * 1000,
+                policy_version=self._policy.policy_version,
+            )
+            child_agent._remaining_budget_provider = lambda: supervisor.remaining_seconds()
+        expiry_event = asyncio.Event()
+        from xsgent.agent import background as _background_mod
+
+        jobs_before = set(_background_mod.JOBS.jobs)
+        child_task = asyncio.create_task(child_agent.run(child, prompt))
+
+        async def _monitor_budget() -> None:
+            assert supervisor is not None
+            while not child_task.done():
+                wake = supervisor.next_wake_seconds()
+                await asyncio.sleep(min(max(wake, 0.005), 0.05))
+                if child_task.done():
+                    return
+                elapsed = supervisor.elapsed_ms()
+                evidence: dict[str, Any] | None = None
+                if any(
+                    label not in supervisor.fired
+                    and elapsed >= supervisor.budget_ms * frac
+                    for label, frac in BUDGET_THRESHOLDS
+                ):
+                    with contextlib.suppress(Exception):
+                        evidence = _progress_evidence()
+                phase_label = handle.snapshot.phase or "running"
+                actions: list[BudgetAction] = supervisor.tick(
+                    phase=phase_label, evidence=evidence
+                )
+                for action in actions:
+                    parent_session.record_telemetry(
+                        "branch/budget_checked",
+                        action.event_payload(
+                            run_id or "",
+                            policy_version=self._policy.policy_version,
+                        ),
+                    )
+                    if action.threshold in ("50", "90") or action.decision == "wrap_up":
+                        with contextlib.suppress(Exception):
+                            _save_handoff(
+                                action.decision,
+                                settled=False,
+                                elapsed_ms=action.elapsed_ms,
+                                remaining_ms=action.remaining_ms,
+                            )
+                    if action.decision == "wrap_up":
+                        self._on_notice(f"[{snap.branch_id}] 预算进入收尾阶段，停止接收额外工作")
+                    if action.decision == "expire":
+                        if policy_mode == "enforce":
+                            expiry_event.set()
+                        return
+
+        monitor_task: asyncio.Task[None] | None = None
+        expiry_waiter: asyncio.Task[bool] | None = None
+        if supervisor is not None:
+            monitor_task = asyncio.create_task(_monitor_budget())
+            expiry_waiter = asyncio.create_task(expiry_event.wait())
+        try:
+            try:
+                if policy_mode == "enforce" and expiry_waiter is not None:
+                    done, _ = await asyncio.wait(
+                        {child_task, expiry_waiter}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if child_task in done:
+                        answer = child_task.result()
+                        completed_run = True
+                    else:
+                        status = "timeout"
+                        elapsed_now = supervisor.elapsed_ms() if supervisor is not None else 0
+                        error = f"执行超时（预算到期 {elapsed_now}ms）"
+                        engine.mark_cancel(handle, "timeout", "timeout")
+                        if run_trace is None:
+                            child_agent.mark_cancel("timeout", "timeout")
+                        if not child_task.done():
+                            child_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await child_task
+                else:
+                    answer = await asyncio.wait_for(
+                        asyncio.shield(child_task), timeout=timeout_seconds
+                    )
+                    completed_run = True
+            except TimeoutError:
+                status = "timeout"
+                error = f"执行超时（超过 {timeout_seconds:g}s）"
+                # 取消发起方先记录原因，再由子 Agent 写 turn/completed（首位控制事件胜出）
+                engine.mark_cancel(handle, "timeout", "timeout")
+                if run_trace is None:
+                    child_agent.mark_cancel("timeout", "timeout")
+                if not child_task.done():
+                    child_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await child_task
+            except asyncio.CancelledError:
+                engine.mark_cancel(handle, "parent_cancelled", "parent")
+                if run_trace is None:
+                    child_agent.mark_cancel("parent_cancelled", "parent")
+                if not child_task.done():
+                    child_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await child_task
+                raise
         except Exception as exc:
             status = "failed"
             error = f"{type(exc).__name__}: {exc}"
         finally:
+            for helper_task in (monitor_task, expiry_waiter):
+                if helper_task is not None and not helper_task.done():
+                    helper_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await helper_task
             # 取消会跳过正常返回；在任何可中断的清理前对账子会话累计值。
             child.on_branch_usage = None
             snap.usage = usage_to_dict(child.usage)
@@ -1706,6 +2217,28 @@ class Agent:
                     snap.worktree_state = rec.state
             with contextlib.suppress(Exception):
                 await child_agent.aclose()
+            cleanup_started = time.monotonic()
+            if status in ("timeout", "cancelled"):
+                # 取消清理单独计时；超出宽限仍有后台写者时进入 pending_settlement 并禁止接管
+                new_job_ids = [
+                    jid for jid in _background_mod.JOBS.jobs if jid not in jobs_before
+                ]
+                with contextlib.suppress(Exception):
+                    settlement_state["pending"] = await settle_branch_writers(
+                        job_ids=new_job_ids
+                    )
+            settlement_state["cleanup_ms"] = ms_since(cleanup_started)
+            if supervisor is not None:
+                # 最终清单在原写者退出、工具结算与 finish 后重采 HEAD 与脏态
+                with contextlib.suppress(Exception):
+                    _save_handoff(
+                        "pending_settlement"
+                        if settlement_state["pending"]
+                        else "final",
+                        settled=True,
+                        elapsed_ms=supervisor.elapsed_ms(),
+                        remaining_ms=supervisor.remaining_ms(),
+                    )
         return BranchTurnResult(status=status, answer=answer, error=error, usage=snap.usage)
 
     def _record_hook_records(
@@ -1913,6 +2446,9 @@ class Agent:
         prev_request_id = self._active_request_id
         self._active_turn = acc
         self._turn_did_edit = False
+        self._turn_edited_paths = []
+        self._last_edit_at = None
+        self._last_tool_failed = False
         self._turn_context_sig = None
         self._active_request_id = request_id or acc.turn_id
         session.active_turn_id = acc.turn_id
@@ -1966,6 +2502,7 @@ class Agent:
                 user_preview=question,
             )
         claim_outcome: TurnOutcome = "failed"
+        text = ""
         try:
             if session.depth == 0:
                 engine = self._ensure_branch_engine(session)
@@ -2053,8 +2590,19 @@ class Agent:
             }
             if git_net_diff is not None:
                 summary["git_net_diff"] = git_net_diff
+            if turn_status is TurnStatus.CANCELLED:
+                cancel_reason, cancel_source, cancel_run_id = self._resolve_cancel_fields(session)
+                summary["cancel_reason"] = cancel_reason
+                summary["cancel_source"] = cancel_source
+                if cancel_run_id:
+                    summary["run_id"] = cancel_run_id
+            elif session.cancel_intent is not None:
+                session.consume_cancel_intent()
             self._last_turn_summary = summary
             session.record_telemetry("turn/completed", summary)
+            if turn_status is TurnStatus.COMPLETED:
+                with contextlib.suppress(Exception):
+                    self._record_claim_checked(session, text, turn_id=acc.turn_id)
             if session.store is not None and turn_status is not TurnStatus.CANCELLED:
                 # 回合结束顺手封存超过阈值的活跃明文段；失败不影响回合结果
                 with contextlib.suppress(Exception):
@@ -2079,7 +2627,10 @@ class Agent:
 
     def _turn_tools(self, session: Session) -> list[ChatCompletionToolParam]:
         self._visible_registry = discovery_registry(
-            self._registry, defer_builtin=self._defer_builtin_tools
+            self._registry,
+            defer_builtin=self._defer_builtin_tools,
+            defer_groups=self._defer_tool_groups or None,
+            experiment_metrics=bool(self._defer_tool_groups),
         )
         is_read_only_agent = session.permission.sandbox is SandboxMode.READ_ONLY
         # 仅只读子分支裁剪 mutating 工具 Schema；Trunk 保持字节稳定并在运行时按 §4.5 拦截
@@ -2519,6 +3070,30 @@ class Agent:
         )
         self._on_notice("检测到人设变更，已向模型增量通报（前缀缓存未失效）。")
 
+    def _sync_file_state_hint(self, session: Session) -> None:
+        """设计 0030 P0-2：状态改变且有编辑意图时，把可信文件状态投影到请求尾部。"""
+        mode = self._policy.mode("file_hint_mode")
+        if mode == "off":
+            return
+        files = self._registry.files
+        if files is None:
+            return
+        entries = files.snapshot(root=self._registry.root)
+        text = self._file_hints.render(entries, edit_intent=bool(self._turn_did_edit))
+        if not text:
+            return
+        payload = {
+            "mode": mode,
+            "chars": len(text),
+            "tokens_est": estimate_tokens(text),
+            **self._file_hints.hint_payload(entries),
+        }
+        if mode == "observe":
+            session.record_telemetry("harness/file_hint", {**payload, "emitted": False})
+            return
+        session.append_message({"role": "user", "content": f"[文件状态提示]\n{text}"})
+        session.record_telemetry("harness/file_hint", {**payload, "emitted": True})
+
     def _sync_permission_notice(self, session: Session) -> None:
         """权限相对上次通报值变化时，在对话末尾幂等追加完整权限变更通知。"""
         current = session.permission
@@ -2731,6 +3306,7 @@ class Agent:
                                 if self._active_turn is not None:
                                     self._active_turn.compactions += 1
                                 self._read_cache.clear()
+                                self._file_hints.reset()
                                 last_prompt_tokens = None
                                 last_prompt_msg_count = 0
                                 auto_compact_count += 1
@@ -2795,6 +3371,7 @@ class Agent:
 
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
                 ctx_started = time.monotonic()
+                self._sync_file_state_hint(session)
                 trimmed = build_request_messages(
                     system_prompt, session.messages, self._max_context_tokens
                 )
@@ -3748,6 +4325,7 @@ class Agent:
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
+        self._maybe_record_effort_policy(session, step)
         gap_key = session.id if session is not None else (session_id or "__default__")
         prev_done_mono = self._last_llm_done_mono.get(gap_key)
         gap_ms = (
@@ -3850,6 +4428,14 @@ class Agent:
                         "error": "hard_steer",
                     },
                 )
+                self._record_llm_attempts(
+                    session,
+                    step=step,
+                    purpose="main",
+                    model=model,
+                    provider=provider,
+                    protocol=protocol,
+                )
             raise
         except asyncio.CancelledError:
             done_mono = time.monotonic()
@@ -3885,6 +4471,14 @@ class Agent:
                         "tool_schema_count": len(tools),
                         "error": "cancelled",
                     },
+                )
+                self._record_llm_attempts(
+                    session,
+                    step=step,
+                    purpose="main",
+                    model=model,
+                    provider=provider,
+                    protocol=protocol,
                 )
             raise
         except Exception as exc:
@@ -3924,6 +4518,14 @@ class Agent:
                         "tool_schema_count": len(tools),
                         "error": str(exc)[:200],
                     },
+                )
+                self._record_llm_attempts(
+                    session,
+                    step=step,
+                    purpose="main",
+                    model=model,
+                    provider=provider,
+                    protocol=protocol,
                 )
             if self._active_turn is not None:
                 self._active_turn.add_llm(
@@ -3999,12 +4601,21 @@ class Agent:
                     "tool_schema_count": len(tools),
                     "tool_calls_emitted": [call.name for call in turn.tool_calls],
                     "tool_call_ids": [call.id for call in turn.tool_calls],
+                    "request_id": getattr(self._llm, "last_request_id", ""),
                     "context_trimmed": trimmed_info
                     or {"dropped_turns": 0, "shortened_tools": 0, "dropped_messages": 0},
                     "prefix_changed": prefix_changed,
                     "prefix_changed_sections": list(prefix_changed_sections),
                 },
             )
+        self._record_llm_attempts(
+            session,
+            step=step,
+            purpose="main",
+            model=model,
+            provider=provider,
+            protocol=protocol,
+        )
         _log.info(
             "模型回复 session=%s agent=%s 耗时%.2fs 文本%d字 工具调用%s "
             "tokens=%s cached=%s reasoning=%s",
@@ -4052,7 +4663,30 @@ class Agent:
                 self._on_step_update(estimated, True)
 
         # stream_turn 产出两种事件：文本增量、轮次完成
-        async for event in self._llm.stream_turn(messages, tools=tools):
+        guard_mode = self._policy.mode("request_guard_mode")
+        guard_kwargs: dict[str, Any] = {}
+        if guard_mode != "off":
+            guard_kwargs["request_mode"] = guard_mode
+            guard_kwargs["attempt_budget"] = 2
+            if self._policy.request_guard_no_progress_seconds > 0:
+                guard_kwargs["no_progress_seconds"] = (
+                    self._policy.request_guard_no_progress_seconds
+                )
+            if self._policy.request_guard_absolute_cap_seconds > 0:
+                guard_kwargs["absolute_cap_seconds"] = (
+                    self._policy.request_guard_absolute_cap_seconds
+                )
+            provider_fn = self._remaining_budget_provider
+            if provider_fn is not None:
+                remaining = provider_fn()
+                if remaining is not None:
+                    guard_kwargs["remaining_seconds"] = remaining
+        stream = (
+            self._llm.stream_turn(messages, tools=tools, **guard_kwargs)
+            if guard_kwargs
+            else self._llm.stream_turn(messages, tools=tools)
+        )
+        async for event in stream:
             if isinstance(event, TextDelta):  # 文本增量
                 now = time.monotonic()
                 if first_token_at is None:
@@ -4335,6 +4969,11 @@ class Agent:
                 "multi_edit",
             ):
                 self._turn_did_edit = True
+                self._last_edit_at = time.time()
+                for target in meta.target_paths:
+                    if target not in self._turn_edited_paths:
+                        self._turn_edited_paths.append(target)
+            self._last_tool_failed = meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED)
             if meta.cmd is not None:
                 acc.command_calls += 1
                 if meta.status is ToolStatus.TIMEOUT:
@@ -4376,6 +5015,10 @@ class Agent:
             }
         if meta.discovery is not None:
             payload["discovery"] = meta.discovery
+        if meta.read_meta:
+            payload.update(meta.read_meta)
+        if meta.write_meta:
+            payload.update(meta.write_meta)
         if meta.spill_ref is not None:
             payload["spill_ref"] = meta.spill_ref
         if meta.auto_review_verdict is not None or meta.auto_review_decision is not None:
@@ -5204,6 +5847,7 @@ class Agent:
                             "ok": False,
                             "conflict": exc.code == ERR_CONFLICT,
                             "conflict_files": conflict_files,
+                            **self._worktree_trace_fields(args.worktree_id),
                         },
                     )
                     raise
@@ -5225,6 +5869,9 @@ class Agent:
                         "ok": ok,
                         "conflict": bool(conflict_files) or (args.check_only and not ok),
                         "conflict_files": conflict_files,
+                        **self._worktree_trace_fields(
+                            str(data.get("id", args.worktree_id)), data
+                        ),
                     },
                 )
                 composition = data.get("composition_check")

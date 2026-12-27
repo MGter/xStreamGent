@@ -171,6 +171,7 @@ def aggregate_tools_and_commands(
                 "cancelled": 0,
                 "output_chars": 0,
                 "max_output_chars": 0,
+                "large_output_calls": 0,
                 "args_bytes_total": 0,
                 "repeat_calls": 0,
                 "escalated": 0,
@@ -183,6 +184,8 @@ def aggregate_tools_and_commands(
         )
         row["calls"] += 1
         row["output_chars"] += out_chars
+        if out_chars > 12_000:
+            row["large_output_calls"] += 1
         row["max_output_chars"] = max(row["max_output_chars"], out_chars)
         if isinstance(ab, int | float) and ab >= 0:
             row["args_bytes_total"] += int(ab)

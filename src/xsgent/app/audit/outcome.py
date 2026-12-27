@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from xsgent.agent.toolchain.replay import build_signature
 from xsgent.app.audit.economics import (
     compute_cost_per_successful_task,
     estimate_llm_events_cost,
@@ -321,8 +322,6 @@ def _evaluate_task_dimensions(
     interjections = sum(t["interjections"] for t in task_turns)
     rewinds = sum(t["rewinds"] for t in task_turns)
     escalations = sum(t["model_escalations"] for t in task_turns)
-    cancels_early = sum(t["cancellations_early"] for t in task_turns)
-    cancels_late = sum(t["cancellations_late"] for t in task_turns)
     thumbs_up = sum(t["thumbs_up"] for t in task_turns)
     thumbs_down = sum(t["thumbs_down"] for t in task_turns)
     sandbox_denials = sum(t["sandbox_denials"] for t in task_turns)
@@ -480,11 +479,12 @@ def _evaluate_task_dimensions(
         compliance = "unknown"
 
     # 5. user_acceptance
-    if thumbs_down > 0 or rewinds > 0 or cancels_late > 0:
+    # 取消是执行状态，时长不代表用户评价。
+    if thumbs_down > 0:
         acceptance = "rejected"
     elif thumbs_up > 0:
         acceptance = "accepted"
-    elif interjections > 0 or escalations > 0 or cancels_early > 0:
+    elif interjections > 0 or escalations > 0 or rewinds > 0:
         acceptance = "needs_revision"
     else:
         acceptance = "unknown"
@@ -880,8 +880,16 @@ def compute_waste_leaderboard(
     edit_err_ms = 0
     edit_err_tok = 0
     edit_err_turns: set[str] = set()
+    seen_edit_error_keys: set[tuple[str, str]] = set()
     for ev in tool_events:
         if ev.get("tool") in EDIT_TOOLS and ev.get("reason_code") in _EDIT_RECOVERY_REASON_CODES:
+            # B3：编辑失败按 session/turn/call_id 去重（同 call 多症状只计一次）
+            call_id = str(ev.get("call_id") or "")
+            dedup_key = (str(ev.get("turn_id") or ""), call_id)
+            if call_id and dedup_key in seen_edit_error_keys:
+                continue
+            if call_id:
+                seen_edit_error_keys.add(dedup_key)
             edit_err_occ += 1
             if isinstance(ev.get("exec_ms"), int | float):
                 edit_err_ms += int(ev["exec_ms"])
@@ -1104,28 +1112,47 @@ def compute_waste_leaderboard(
     cmd_occ = 0
     cmd_ms = 0
     cmd_turns: set[str] = set()
-    prev_fail_prefix: str | None = None
+    prev_fail_key: tuple[str, ...] | None = None
     for rec in cmd_records:
         st = rec.get("status")
         prefix = str(rec.get("command_prefix") or "cmd")
         tid = rec.get("turn_id")
+        ec_raw = rec.get("exit_code")
+        sig_fp = build_signature(
+            prefix,
+            exit_code=ec_raw if isinstance(ec_raw, int) else None,
+            output=str(
+                rec.get("error_line")
+                or rec.get("output")
+                or rec.get("command_preview")
+                or ""
+            ),
+            rule=rec.get("reason_code"),
+        ).fingerprint()
+        fail_key: tuple[str, ...] = (
+            prefix,
+            str(rec.get("argv") or rec.get("command_preview") or ""),
+            sig_fp,
+            str(rec.get("model") or ""),
+            str(rec.get("file_versions") or ""),
+        )
         if st == "timeout":
             cmd_occ += 1
             if isinstance(rec.get("exec_ms"), int | float):
                 cmd_ms += int(rec["exec_ms"])
             if isinstance(tid, str) and tid:
                 cmd_turns.add(tid)
-            prev_fail_prefix = prefix
+            prev_fail_key = fail_key
         elif st == "failed":
-            if prev_fail_prefix == prefix:
+            if prev_fail_key == fail_key:
                 cmd_occ += 1
                 if isinstance(rec.get("exec_ms"), int | float):
                     cmd_ms += int(rec["exec_ms"])
                 if isinstance(tid, str) and tid:
                     cmd_turns.add(tid)
-            prev_fail_prefix = prefix
+            prev_fail_key = fail_key
         else:
-            prev_fail_prefix = None
+            prev_fail_key = None
     if cmd_occ:
         items.append(
             _waste_item(

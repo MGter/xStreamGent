@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -27,6 +28,13 @@ DEFERRED_BUILTIN_TOOLS: frozenset[str] = frozenset(
         "command_kill",
     }
 )
+# 低频工程工具按组试验延迟暴露（未选中的组保持直接暴露作为对照）
+DEFERRED_TOOL_GROUPS: dict[str, frozenset[str]] = {
+    "symbols": frozenset({"outline", "read_symbol", "find_symbol"}),
+    "analysis": frozenset({"calculate", "data_analyze"}),
+    "remote": frozenset({"ssh_exec"}),
+    "background": frozenset({"command_output", "command_kill"}),
+}
 
 
 COMPACT_DESC_CHARS = 160
@@ -82,14 +90,32 @@ async def _invalid_call(args: CallArgs, context: ToolContext) -> str:
     raise ToolError("当前会话没有该按需工具，请用 mcp_search_tools 查询完整名称")
 
 
-def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -> ToolRegistry:
+def discovery_registry(
+    registry: ToolRegistry,
+    *,
+    defer_builtin: bool = False,
+    defer_groups: Sequence[str] | None = None,
+    experiment_metrics: bool = False,
+) -> ToolRegistry:
+    """按需暴露低频工具：核心工具常驻；可按组试验延迟暴露并记录发现指标。
+
+    ``defer_groups`` 为 None 时沿用旧策略：``defer_builtin=True`` 延迟全部低频内置工具；
+    显式传入组名时只延迟这些组，其余组保持直接暴露作为对照组。
+    """
     mcp_catalog = [t for t in registry.list_tools() if t.source.startswith("mcp:")]
     defer_mcp = len(mcp_catalog) > DIRECT_LIMIT
-    builtin_catalog = (
-        [t for t in registry.list_tools() if t.name in DEFERRED_BUILTIN_TOOLS]
-        if defer_builtin
-        else []
-    )
+    if defer_groups is not None:
+        selected: set[str] = set()
+        for group in defer_groups:
+            selected.update(DEFERRED_TOOL_GROUPS.get(str(group), ()))
+        deferred_builtin_names = frozenset(selected)
+    elif defer_builtin:
+        deferred_builtin_names = DEFERRED_BUILTIN_TOOLS
+    else:
+        deferred_builtin_names = frozenset()
+    builtin_catalog = [
+        t for t in registry.list_tools() if t.name in deferred_builtin_names
+    ]
     catalog = (mcp_catalog if defer_mcp else []) + builtin_catalog
     if not catalog or registry.get(SEARCH) or registry.get(CALL):
         return registry
@@ -105,12 +131,12 @@ def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -
     async def search(args: SearchArgs, context: ToolContext) -> str:
         phrase = args.query.strip().casefold()
         words = list(dict.fromkeys(phrase.split()))
-        scored: list[tuple[tuple[Any, ...], Tool]] = []
-        for tool in catalog:
+        scored: list[tuple[tuple[Any, ...], int, Tool]] = []
+        for order, tool in enumerate(catalog):
             name_cf = tool.name.casefold()
             haystack = f"{name_cf} {tool.source.casefold()} {tool.description.casefold()}"
             if not words:
-                scored.append(((0, 0, 0, 0, name_cf), tool))
+                scored.append(((0, 0, 0, 0, "", order), order, tool))
                 continue
             hits = sum(1 for w in words if w in haystack)
             if hits == 0:
@@ -123,19 +149,32 @@ def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -
                 -hits,
                 phrase not in haystack,
                 name_cf,
+                order,
             )
-            scored.append((key, tool))
-        scored.sort(key=lambda item: item[0])
-        matches = [tool for _, tool in scored]
+            scored.append((key, order, tool))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        matches = [tool for _, _, tool in scored]
         page = matches[args.offset : args.offset + args.limit]
         if context.telemetry is not None:
-            context.telemetry.discovery = {
+            discovery_payload: dict[str, Any] = {
                 "action": "search",
                 "query": args.query,
                 "total_matches": len(matches),
                 "returned": len(page),
-                "deferred_builtin_hits": sum(1 for t in page if t.name in DEFERRED_BUILTIN_TOOLS),
+                "deferred_builtin_hits": sum(
+                    1 for t in page if t.name in deferred_builtin_names
+                ),
             }
+            if experiment_metrics:
+                discovery_payload.update(
+                    {
+                        "first_input_chars": len(args.query),
+                        "hit_rate": round(len(matches) / max(1, len(catalog)), 4),
+                        "extra_roundtrip": True,
+                        "fallback": None if matches else "original_exposure",
+                    }
+                )
+            context.telemetry.discovery = discovery_payload
         end = args.offset + len(page)
         full_all = args.include_schema or len(page) == 1
         tools_payload = [
@@ -150,6 +189,8 @@ def discovery_registry(registry: ToolRegistry, *, defer_builtin: bool = False) -
             "next_offset": end if end < len(matches) else None,
             "tools": tools_payload,
         }
+        if experiment_metrics and not matches:
+            result["fallback"] = "original_exposure"
         if not full_all and len(page) > 1:
             result["hint"] = (
                 "以上为精简目录；精确查单个工具名或传 include_schema=true 获取完整参数 schema"

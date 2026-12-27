@@ -62,6 +62,7 @@ from xsgent.config import (
     model_display,
     model_label,
     normalize_model_name,
+    policy_from_settings,
     resolve_aux_model,
     resolve_model,
     xsgent_home,
@@ -433,6 +434,11 @@ def resolve_model_argument(settings: Settings, argument: str) -> str:
     return text
 
 
+def request_turn_cancel(session: Any, *, reason: str = "user_stop", source: str = "user") -> None:
+    """设计 0030：取消发起方在发出 cancel 前登记原因，L1 Agent 收尾时消费为 turn/completed 字段。"""
+    session.request_cancel(reason, source)
+
+
 async def run_agent_turn(
     settings: Settings,
     question: str,
@@ -551,6 +557,8 @@ async def run_agent_turn_unlocked(
     """
     make_llm: LLMFactory = LLM if llm_cls is None else llm_cls
     stdin_interactive = _default_is_interactive if is_interactive is None else is_interactive
+    # 默认中断源：交互会话取消（Ctrl-C / 中断按钮 / 关服）前可被更具体原因覆盖
+    session.request_cancel("user_stop", "user")
 
     extension_notes: list[str] = []
     mcp_notes: dict[str, str] = {}
@@ -746,9 +754,11 @@ async def run_agent_turn_unlocked(
         branch_verifier_max_turns=settings.branch_verifier_max_turns,
         branch_verifier_token_limit=settings.branch_verifier_token_limit,
         branch_require_review_items=settings.branch_require_review_items,
+        policy=policy_from_settings(settings),
         worktree_post_apply_cmd=settings.worktree_post_apply_cmd,
         max_parallel_tools=settings.max_parallel_tools,  # 并发只读工具上限（信号量）
         defer_builtin_tools=settings.defer_builtin_tools,  # 按需延迟暴露低频内置工具
+        defer_tool_groups=settings.deferred_tool_groups,
         permission_rules=settings.permissions.rules,  # 统一有序权限规则表（最后匹配胜）
         output_schema=output_schema,  # 最终回答的 JSON Schema（run --output-schema）
         structured_max_attempts=settings.structured_max_attempts,  # 结构化输出最多尝试次数

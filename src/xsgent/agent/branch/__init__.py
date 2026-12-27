@@ -25,7 +25,10 @@ from xsgent.agent.branch.engine import (
 )
 from xsgent.agent.branch.ledger import (
     EventGraph,
+    EvidenceLedger,
+    EvidenceRecord,
     FactLedger,
+    describe_task_boundary,
     load_graph_events,
     reconstruct_branch_tree,
     render_graph_ascii,
@@ -224,6 +227,8 @@ __all__ = [
     "Confidence",
     "ContextMode",
     "EventGraph",
+    "EvidenceLedger",
+    "EvidenceRecord",
     "Fact",
     "FactLedger",
     "FactsReadArgs",
@@ -255,6 +260,7 @@ __all__ = [
     "assemble_summary_prompt",
     "branch_tool_schemas",
     "default_usage",
+    "describe_task_boundary",
     "find_branch_snapshot",
     "format_action_summary",
     "format_branch_note",

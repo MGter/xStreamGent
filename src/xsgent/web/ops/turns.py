@@ -186,6 +186,7 @@ async def handle_interrupt(hub: Any, client: Client, req: InterruptRequest) -> A
     kept = len(view.queue)
     if kept:
         view.queue_paused = True
+    view.session.request_cancel("user_stop", "user")
     view.task.cancel()
     if kept:
         hub.toast(f"已中断，保留 {kept} 条排队消息（点击发送按钮可恢复）")

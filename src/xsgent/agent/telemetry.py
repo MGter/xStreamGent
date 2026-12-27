@@ -643,6 +643,8 @@ class ToolExecMeta:
     edit_lines_removed: int = 0
     discovery: dict[str, Any] | None = None
     spill_ref: str | None = None
+    read_meta: dict[str, Any] | None = None
+    write_meta: dict[str, Any] | None = None
 
     def add_target_path(self, path: str) -> None:
         """记录工具访问/修改的规范化 POSIX 相对路径（去重，最多保留 20 条）。"""

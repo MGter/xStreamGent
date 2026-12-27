@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from xsgent.agent.session import SessionError, SessionStore
 from xsgent.agent.telemetry import BENIGN_NONZERO_PREFIXES, normalize_command_prefix
+from xsgent.agent.toolchain.replay import build_signature
+from xsgent.app.audit.cancellations import attribute_cancellations, summarize_cancellations
 from xsgent.app.audit.metrics import metric_envelope
+from xsgent.app.audit.root_cause import (
+    DEFINITION_VERSION,
+    TREND_BREAK_POLICY,
+    build_cost_leaderboard,
+    build_root_cause_board,
+    compare_definition_versions,
+    extract_logical_requests,
+)
 from xsgent.app.audit.sensors import skill_window_progress
 
 _SEV_WEIGHT = {"high": 3.0, "medium": 2.0, "low": 1.0}
@@ -389,6 +401,7 @@ def compute_rsi_from_audits(
     status_filter: str | None = None,
     eval_results: dict[str, Any] | list[dict[str, Any]] | None = None,
     require_eval_for_resolved: bool = False,
+    logical_requests: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """从已归约的单会话 ``audit`` 列表构建 Failure Registry（纯函数，不重复读盘）。"""
     registry: dict[str, dict[str, Any]] = {}
@@ -453,9 +466,9 @@ def compute_rsi_from_audits(
                     if name:
                         row["breakdown"][name] += 1
             elif rule_id == "R11_TOOL_OUTPUT_BLOAT":
-                for ref in fd.get("evidence_refs") or ():
-                    if ref:
-                        row["breakdown"][str(ref)] += 1
+                row["breakdown"].update(
+                    fd.get("large_output_by_tool") or fd.get("evidence_refs") or ()
+                )
             elif rule_id == "R06_CACHE_THRASHING":
                 cold_cnt = sum(
                     1
@@ -519,14 +532,13 @@ def compute_rsi_from_audits(
                     row["breakdown"]["回合插话"] += int(fr["interjections"])
                 if fr.get("model_escalations"):
                     row["breakdown"]["模型升级救场"] += int(fr["model_escalations"])
-                if fr.get("cancellations_late"):
-                    row["breakdown"]["晚取消"] += int(fr["cancellations_late"])
             if len(row["samples"]) < 5:
                 row["samples"].append(
                     {"session_id": sid, "evidence": fd.get("evidence_refs", [])[:3]}
                 )
 
         fail_prefixes: Counter[str] = Counter()
+        signatures_by_key: dict[str, set[str]] = {}
         for rec in doc["commands"]["records"]:
             if rec.get("status") not in ("failed", "timeout", "denied"):
                 continue
@@ -546,6 +558,20 @@ def compute_rsi_from_audits(
                 suppressed_cmds += 1
                 continue
             fail_prefixes[f"{rc}:{prefix}"] += 1
+            # B3：保留失败签名指纹（复用 build_signature）供根因聚类与兼容核验
+            ec_raw = rec.get("exit_code")
+            sig = build_signature(
+                prefix,
+                exit_code=ec_raw if isinstance(ec_raw, int) else None,
+                output=str(
+                    rec.get("error_line")
+                    or rec.get("output")
+                    or rec.get("command_preview")
+                    or ""
+                ),
+                rule=rc,
+            )
+            signatures_by_key.setdefault(f"{rc}:{prefix}", set()).add(sig.fingerprint())
 
         for fk, cnt in fail_prefixes.items():
             rc, prefix = fk.split(":", 1)
@@ -570,6 +596,9 @@ def compute_rsi_from_audits(
             )
             row["sessions"].add(sid)
             row["occurrences"] += cnt
+            row.setdefault("signature_fingerprints", set()).update(
+                signatures_by_key.get(f"{rc}:{prefix}", set())
+            )
             if len(row["samples"]) < 5:
                 row["samples"].append({"session_id": sid, "prefix": prefix})
 
@@ -679,12 +708,32 @@ def compute_rsi_from_audits(
             }
         )
     items.sort(key=lambda x: (-x["priority_score"], -x["affected_sessions"], -x["occurrences"]))
-    lifecycle = _compute_lifecycle_metrics(items)
+    root_cause_board = build_root_cause_board(audits)
+    cost_leaderboard = build_cost_leaderboard(
+        audits,
+        logical_requests=logical_requests,
+        page=1,
+        page_size=10,
+    )
+    lifecycle = {
+        **_compute_lifecycle_metrics(items),
+        "definition_version": DEFINITION_VERSION,
+    }
     return {
         "schema_version": "1.1",
+        "definition_version": DEFINITION_VERSION,
+        "trend_comparability": {
+            "policy": TREND_BREAK_POLICY,
+            "definition_version": DEFINITION_VERSION,
+            "comparison": compare_definition_versions(
+                DEFINITION_VERSION, DEFINITION_VERSION
+            ),
+        },
         "since_days": since_days,
         "cwd": cwd,
         "sessions_scanned": len(audits),
+        "cancellations": summarize_cancellations(audits),
+        "cancellation_attribution": attribute_cancellations(audits),
         "completeness": dict(completeness),
         "versions": dict(versions),
         "skill_window": {
@@ -697,12 +746,15 @@ def compute_rsi_from_audits(
         "include_benign_cmds": include_benign_cmds,
         "rsi_lifecycle_metrics": lifecycle,
         "failure_registry": items,
+        "root_cause_board": root_cause_board,
+        "cost_leaderboard": cost_leaderboard,
     }
 
 
 def build_rsi_report(
     store: SessionStore,
     *,
+    until: datetime | None = None,
     since_days: float | None = 14.0,
     cwd: Path | None = None,
     include_benign_cmds: bool = False,
@@ -713,27 +765,35 @@ def build_rsi_report(
     """跨会话聚合失败登记表（Failure Registry），按降噪后 ROI 优先级排序。"""
     from xsgent.app.audit.aggregator import build_session_audit
 
-    cutoff = (
-        (datetime.now().astimezone() - timedelta(days=since_days)).timestamp()
+    end = (until or datetime.now().astimezone()).timestamp()
+    start = (
+        end - timedelta(days=since_days).total_seconds()
         if since_days is not None
-        else None
+        else float("-inf")
     )
+    window = (start, end) if since_days is not None or until is not None else None
     cwd_key = str(cwd.resolve()) if cwd is not None else None
     audits: list[dict[str, Any]] = []
-    for summary in store.list_sessions(
-        include_archived=True, since_mtime=cutoff, include_temp=True
-    ):
-        if (
-            cwd_key is not None
-            and summary.remote is None
-            and str(Path(summary.cwd).resolve()) != cwd_key
-        ):
-            continue
+    logical_requests: list[dict[str, Any]] = []
+    # UI 会话列表隐藏子代理，RSI 按原始会话 ID 独立审计，父端仅用于关联。
+    for sid in store.list_ids():
         try:
-            audits.append(build_session_audit(store, summary.id))
+            doc = build_session_audit(store, sid, window=window)
+            session = doc["session"]
+            if (
+                cwd_key is not None
+                and not session.get("remote")
+                and str(Path(session["cwd"]).resolve()) != cwd_key
+            ):
+                continue
+            audits.append(doc)
+            with contextlib.suppress(SessionError, OSError):
+                logical_requests.extend(
+                    extract_logical_requests(sid, store.read_events(sid))
+                )
         except (SessionError, OSError):
             continue
-    return compute_rsi_from_audits(
+    report = compute_rsi_from_audits(
         audits,
         since_days=since_days,
         cwd=cwd_key,
@@ -741,7 +801,16 @@ def build_rsi_report(
         status_filter=status_filter,
         eval_results=eval_results,
         require_eval_for_resolved=require_eval_for_resolved,
+        logical_requests=logical_requests,
     )
+    if window is not None:
+        report["window"] = {
+            "start": datetime.fromtimestamp(start).astimezone().isoformat()
+            if since_days is not None
+            else None,
+            "end_exclusive": datetime.fromtimestamp(end).astimezone().isoformat(),
+        }
+    return report
 
 
 def format_rsi_markdown(report: dict[str, Any]) -> str:
@@ -758,6 +827,11 @@ def format_rsi_markdown(report: dict[str, Any]) -> str:
         f"- 扫描会话数：{report['sessions_scanned']}（full: {full_n} / legacy: {legacy_n}）",
         f"- 时间窗口：{window}",
     ]
+    if bounds := report.get("window"):
+        lines.append(f"- 事件范围：[{bounds['start'] or '不限'}, {bounds['end_exclusive']})")
+    if cancels := report.get("cancellations"):
+        details = "、".join(f"{k} {v}" for k, v in cancels["by_reason"].items())
+        lines.append(f"- 取消回合：{cancels['total']}（{details or '无'}）")
     if sw:
         lines.append(
             f"- Skill 暴露税窗口：{sw.get('valid_sessions', 0)}/"
@@ -780,21 +854,76 @@ def format_rsi_markdown(report: dict[str, Any]) -> str:
     items = report["failure_registry"]
     if not items:
         lines.append("暂未发现可聚类的问题。")
-        return "\n".join(lines)
+    else:
+        lines.extend(
+            [
+                "| 优先级 | 类别 | 规则/前缀 | 状态 | 影响会话 | 次数 | 问题与建议 |",
+                "|---:|---|---|---|---:|---:|---|",
+            ]
+        )
+        for item in items[:25]:
+            label = item.get("label") or item["rule_id"]
+            status = item.get("review_status") or "unreviewed"
+            vnote = item.get("verification_note")
+            status_cell = f"`{status}`（{vnote}）" if vnote else f"`{status}`"
+            lines.append(
+                f"| {item['priority_score']} | `{item['rsi_class']}` | `{label}` | {status_cell} | "
+                f"{item['affected_sessions']} | {item['occurrences']} | "
+                f"{item['summary']}（建议：{item['suggested_fix']}） |"
+            )
+    lines.extend(_format_root_cause_and_cost(report))
+    return "\n".join(lines)
+
+
+def _format_root_cause_and_cost(report: dict[str, Any]) -> list[str]:
+    """渲染根因频次榜与分页成本榜（新指标带 definition_version）。"""
+    lines: list[str] = []
+    version = report.get("definition_version") or DEFINITION_VERSION
+    root_rows = report.get("root_cause_board") or []
+    lines.extend(["", f"## 根因频次榜（definition_version={version}）"])
+    if root_rows:
+        lines.extend(
+            [
+                "| 排名 | 根因 | 次数 | 多症状 | 已恢复 | 恢复尝试 | 未归因 |",
+                "|---:|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in root_rows[:15]:
+            lines.append(
+                f"| {row['rank']} | `{row['label']}` | {row['occurrences']} | "
+                f"{row['symptom_count']} | {row['recovered_occurrences']} | "
+                f"{row['recovery_attempts']} | {row['unattributed_occurrences']} |"
+            )
+    else:
+        lines.append("暂无根因聚类。")
+    cost = report.get("cost_leaderboard") or {}
+    cost_items = cost.get("items") or []
     lines.extend(
         [
-            "| 优先级 | 类别 | 规则/前缀 | 状态 | 影响会话 | 次数 | 问题与建议 |",
-            "|---:|---|---|---|---:|---:|---|",
+            "",
+            f"## 成本榜（分页 {cost.get('page', 1)}/{cost.get('total_pages', 1)}"
+            f"，view={cost.get('view', 'with_subtree')}，"
+            f"definition_version={cost.get('definition_version', version)}）",
         ]
     )
-    for item in items[:25]:
-        label = item.get("label") or item["rule_id"]
-        status = item.get("review_status") or "unreviewed"
-        vnote = item.get("verification_note")
-        status_cell = f"`{status}`（{vnote}）" if vnote else f"`{status}`"
-        lines.append(
-            f"| {item['priority_score']} | `{item['rsi_class']}` | `{label}` | {status_cell} | "
-            f"{item['affected_sessions']} | {item['occurrences']} | "
-            f"{item['summary']}（建议：{item['suggested_fix']}） |"
+    if cost_items:
+        lines.extend(
+            [
+                "| 主因 | 未缓存输入 | 输出 | 累计耗时ms | 影响任务 | 证据质量 | 可复用 | 次因 |",
+                "|---|---:|---:|---:|---:|---|---|---|",
+            ]
         )
-    return "\n".join(lines)
+        for row in cost_items:
+            secondary = "、".join(
+                f"{s['cause']}×{s['requests']}" for s in (row.get("secondary_causes") or [])
+            )
+            quality = row.get("evidence_quality") or {}
+            lines.append(
+                f"| `{row['primary_cause']}` | {row['uncached_input_tokens']} | "
+                f"{row['output_tokens']} | {row['duration_ms_total']} | "
+                f"{row['affected_tasks']} | {quality.get('basis', 'unknown')} | "
+                f"{row.get('reuse_status', 'not_reusable')} | {secondary or '—'} |"
+            )
+    else:
+        lines.append("暂无成本样本（字符估算不计入实际 Token）。")
+    return lines

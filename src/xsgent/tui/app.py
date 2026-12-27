@@ -1173,6 +1173,8 @@ class XsgentApp(App[None]):
         running = [view.session.id for view in self._views.values() if view.running]
         _log.info("TUI 退出 session=%s 仍在运行的会话=%s", self._session.id, running or "无")
         for view in list(self._views.values()):
+            if view.running:
+                view.session.request_cancel("shutdown", "shutdown")
             await view.renderer.aclose()
         runtimes = self._cached_extensions()
         self._extensions_by_root.clear()
@@ -3245,6 +3247,7 @@ class XsgentApp(App[None]):
             self._clear_queue(view)  # 中断时一并丢弃排队输入，避免中断后又自动跑起来
             view.interjections.clear()
             if view.worker is not None:
+                view.session.request_cancel("user_stop", "user")
                 view.worker.cancel()
             if dropped:
                 self.notify(f"已中断，并丢弃 {dropped} 条排队输入")

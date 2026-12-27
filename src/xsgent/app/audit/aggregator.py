@@ -25,6 +25,7 @@ from xsgent.agent.telemetry import (
     summarize_percentiles,
 )
 from xsgent.app.audit.behavior import collect_behavior
+from xsgent.app.audit.cancellations import cancellation_evidence
 from xsgent.app.audit.context_roi import (
     analyze_context_attribution,
     analyze_context_residency_and_reads,
@@ -51,7 +52,9 @@ from xsgent.app.audit.events import (
     load_swarm_board_data,
     parse_iso,
     read_jsonl,
+    window_events,
 )
+from xsgent.app.audit.interjection import INTERJECTION_LABELS, classify_interjection
 from xsgent.app.audit.multi_audit import (
     aggregate_multi_audits,
     build_model_details,
@@ -294,6 +297,8 @@ def _aggregate_user_friction(
 ) -> dict[str, Any]:
     interjection_ev_list = [ev for ev in events if ev.get("type") == "turn/interjection"]
     system_interjections = 0
+    interjection_bodies: list[str] = []
+    structured_stops: list[bool] = []
     if interjection_ev_list:
         interjection_events = 0
         for ev in interjection_ev_list:
@@ -301,6 +306,10 @@ def _aggregate_user_friction(
                 system_interjections += 1
             else:
                 interjection_events += 1
+                interjection_bodies.append(
+                    str(ev.get("text") or ev.get("content") or ev.get("message") or "")
+                )
+                structured_stops.append(bool(ev.get("stop")))
     else:
         interjection_events = 0
         for ev in events:
@@ -316,6 +325,28 @@ def _aggregate_user_friction(
                     system_interjections += 1
                 else:
                     interjection_events += 1
+                    interjection_bodies.append(body)
+                    structured_stops.append(False)
+    label_counts: Counter[str] = Counter()
+    for idx, body in enumerate(interjection_bodies):
+        result = classify_interjection(
+            body, structured_stop=structured_stops[idx] if idx < len(structured_stops) else False
+        )
+        label_counts[str(result["label"])] += 1
+    total_interjections = len(interjection_bodies)
+    classified_count = sum(
+        count for label, count in label_counts.items() if label != "unknown"
+    )
+    interjection_classification = {
+        "definition_version": "r18-interjection-v1",
+        "counts": {label: int(label_counts.get(label, 0)) for label in INTERJECTION_LABELS},
+        "coverage": (
+            round(classified_count / total_interjections, 4)
+            if total_interjections
+            else None
+        ),
+        "scope": "explicit_interjections_only",
+    }
 
     cancellations_total = cancellations_early = cancellations_late = 0
     for ev in turn_events:
@@ -380,11 +411,13 @@ def _aggregate_user_friction(
 
     return {
         "interjections": interjection_events,
+        "interjection_classification": interjection_classification,
         "system_interjections": system_interjections,
         "rewinds": len(rewinds),
         "rewind_rate": round(len(rewinds) / len(turn_events), 4) if turn_events else None,
         "model_escalations": model_escalations,
         "cancellations_total": cancellations_total,
+        "cancellation_evidence": cancellation_evidence(events),
         "cancellations_early": cancellations_early,
         "cancellations_late": cancellations_late,
         "thumbs_up": sum(1 for v in fb_latest.values() if v == "up"),
@@ -452,12 +485,18 @@ def build_session_audit(
     include_messages: bool = False,
     correlate_runtime_log: bool = False,
     log_dir: Path | None = None,
+    window: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """构建单会话完整审计文档（v1.2 + 增量 ``tasks`` / ``waste_leaderboard``）。"""
     path = store.path_for(session_id)
     if not store.exists(session_id):
         raise SessionError(f"会话不存在：{session_id}")
-    events = store.read_events(session_id)
+    events = window_events(store.read_events(session_id), window)
+    if window is not None and not any(
+        ev["type"] != "meta" and not ev["type"].startswith(("identity/", "session/"))
+        for ev in events
+    ):
+        raise SessionError("窗口内无对话事件")
     meta = next((ev for ev in events if ev.get("type") == "meta"), {})
     if not meta:
         raise SessionError(f"会话文件缺少 meta 记录：{path}")
@@ -528,7 +567,7 @@ def build_session_audit(
     approvals, perm_changes, escalations, rewinds, approx_approval_wait_ms = (
         _aggregate_approvals_and_security(events)
     )
-    sub_tree, sub_meta = collect_children(store, events)
+    sub_tree, sub_meta = collect_children(store, events, window=window)
     econ = aggregate_tokens_and_cost(events, llm_events, sub_tree, price=price)
     timing_doc, runtime_backfill = _aggregate_timing(
         session_id,
@@ -543,7 +582,9 @@ def build_session_audit(
         session_span_ms=session_span_ms,
         sub_cum_active_ms=econ["sub_cum_active_ms"],
     )
-    behavior = collect_behavior(session_id, events, lambda cid: store.read_events(cid))
+    behavior = collect_behavior(
+        session_id, events, lambda cid: window_events(store.read_events(cid), window)
+    )
 
     tc_bundle = aggregate_tools_and_commands(
         events,
@@ -595,7 +636,7 @@ def build_session_audit(
         for ev in events
         if ev.get("type") == "compaction"
     ]
-    cache_doc = analyze_prefix_and_cold_starts(llm_events)
+    cache_doc = analyze_prefix_and_cold_starts(llm_events, context_events=events)
     rel_doc = analyze_llm_reliability(llm_events)
     residency_doc = analyze_context_residency_and_reads(
         events, tool_events, call_args_by_id, is_legacy=is_legacy
@@ -811,17 +852,14 @@ def build_multi_session_audit(
     archetype: str | None = None,
 ) -> dict[str, Any]:
     """跨会话聚合统计（包含 overall、切片、趋势、RSI、``task_metrics`` 与损耗排行榜）。"""
-    cutoff = (
-        (datetime.now().astimezone() - timedelta(days=since_days)).timestamp()
-        if since_days is not None
-        else None
+    end = datetime.now().timestamp()
+    window = (
+        (end - timedelta(days=since_days).total_seconds(), end) if since_days is not None else None
     )
     cwd_key = str(cwd.resolve()) if cwd is not None else None
 
     audits: list[dict[str, Any]] = []
-    for summary in store.list_sessions(
-        include_archived=True, since_mtime=cutoff, include_temp=True
-    ):
+    for summary in store.list_sessions(include_archived=True, include_temp=True):
         if (
             cwd_key is not None
             and summary.remote is None
@@ -830,7 +868,7 @@ def build_multi_session_audit(
             continue
         try:
             doc = build_session_audit(
-                store, summary.id, correlate_runtime_log=correlate_runtime_log
+                store, summary.id, correlate_runtime_log=correlate_runtime_log, window=window
             )
         except (SessionError, OSError):
             continue

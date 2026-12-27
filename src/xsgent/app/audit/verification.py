@@ -2,69 +2,15 @@
 
 from __future__ import annotations
 
-import re
 from collections import Counter
 from typing import Any
 
+from xsgent.agent.verification.claims import detect_completion_claim
 from xsgent.agent.verification.facts import aggregate_guard_candidates
+from xsgent.agent.verification.gate import evaluate_delivery_gate
 from xsgent.app.audit.events import EDIT_TOOLS, event_paths
 from xsgent.app.audit.metrics import metric_envelope
 from xsgent.status import classify_verify_level, is_verify_command
-
-# 明确的“测试/验证已通过”断言（即便无编辑，声称通过也须有有效通过验证）
-_PASS_CLAIM_RE = re.compile(
-    r"(?:测试(?:均|全部|都)?(?:已)?通过|验证(?:均|全部|都)?(?:已)?通过|"
-    r"全部通过|检查(?:均|全部|都)?(?:已)?通过|已通过(?:全部|所有)?(?:测试|检查|验证)?|"
-    r"\ball\s+(?:tests?\s+)?passed\b|\btests?\s+(?:all\s+)?pass(?:ed|ing)?\b|"
-    r"\bchecks?\s+(?:all\s+)?passed\b|\bverified\s+(?:and\s+)?pass(?:ed|ing)?\b)",
-    re.IGNORECASE,
-)
-
-# 广义“已完成”断言（当本回合发生编辑时，须最终验证通过才不算虚报）
-_COMPLETION_CLAIM_RE = re.compile(
-    r"(?:已完成|修改完成|修复完成|实现完成|改动完成|任务完成|"
-    r"\bcompleted\s+successfully\b|\bfix(?:ed)?\s+and\s+verified\b|\ball\s+done\b)",
-    re.IGNORECASE,
-)
-
-# 否定/不确定前缀窗口，防止把“尚未通过”“未完成”“not passed”误判为虚报
-_NEGATION_BEFORE_RE = re.compile(
-    r"(?:尚未|还未|仍未|并未|没有|未能|无法|不能|不是|未|没|不|待|部分|可能|暂未|暂不|"
-    r"\bnot\s+|\bdid\s*n['’]?t\s+|\bdon['’]?t\s+|\bcannot\s+|\bcan['’]?t\s+|"
-    r"\bfailed\s+to\s+|\bunable\s+to\s+|\bnever\s+|\bwithout\s+|\bif\s+)$",
-    re.IGNORECASE,
-)
-
-_NEGATION_INLINE_RE = re.compile(
-    r"(?:未通过|未完成|尚未通过|尚未完成|验证失败|测试失败|没有通过|"
-    r"\bnot\s+passed\b|\bnot\s+completed\b|\bdid\s+not\s+pass\b|\btests?\s+failed\b)",
-    re.IGNORECASE,
-)
-
-
-def _match_positive_claim(text: str, pattern: re.Pattern[str]) -> str | None:
-    for m in pattern.finditer(text):
-        prefix = text[max(0, m.start() - 16) : m.start()]
-        if _NEGATION_BEFORE_RE.search(prefix):
-            continue
-        return m.group(0)
-    return None
-
-
-def detect_completion_claim(text: str) -> dict[str, Any] | None:
-    """识别助手最终回复中的正向“已通过 / 已完成 / all passed”宣称。"""
-    if not text or not text.strip():
-        return None
-    # 若整句包含显式“未通过/测试失败”等否定声明，仍逐处检查是否存在独立正向宣称
-    pass_hit = _match_positive_claim(text, _PASS_CLAIM_RE)
-    if pass_hit is not None:
-        return {"kind": "pass_claim", "snippet": pass_hit}
-    if _NEGATION_INLINE_RE.search(text):
-        return None
-    comp_hit = _match_positive_claim(text, _COMPLETION_CLAIM_RE)
-    if comp_hit is not None:
-        return {"kind": "completion_claim", "snippet": comp_hit}
-    return None
 
 
 def evaluate_edit_verify_loop(
@@ -377,6 +323,45 @@ def _ratio_metric(
     }
 
 
+def replay_delivery_gates(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """用与 L1 相同的纯规则回放交付验证门禁（设计 0030 P1-3b）。"""
+    reports_by_turn: dict[str, list[dict[str, Any]]] = {}
+    edits_by_turn: dict[str, list[str]] = {}
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        tid = str(ev.get("turn_id") or "")
+        if ev.get("type") == "harness/verification_report":
+            reports_by_turn.setdefault(tid, []).append(dict(ev))
+        elif (
+            ev.get("type") == "tool/executed"
+            and ev.get("tool") in EDIT_TOOLS
+            and ev.get("status") == "ok"
+        ):
+            bucket = edits_by_turn.setdefault(tid, [])
+            targets = ev.get("target_paths")
+            if isinstance(targets, list):
+                for target in targets:
+                    text = str(target)
+                    if text and text not in bucket:
+                        bucket.append(text)
+    results: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict) or ev.get("type") != "harness/claim_checked":
+            continue
+        tid = str(ev.get("turn_id") or "")
+        reports = reports_by_turn.get(tid, [])
+        changed = edits_by_turn.get(tid, [])
+        gate = evaluate_delivery_gate(
+            claim_kind=str(ev.get("kind") or ""),
+            saw_edit=bool(changed),
+            reports=reports,
+            changed_paths=changed,
+        )
+        results.append({"turn_id": tid, "claim_id": ev.get("claim_id"), **gate})
+    return results
+
+
 def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
     """聚合可信 Harness 任务级指标（设计 0028 §11.1–§11.2）。
 
@@ -402,9 +387,19 @@ def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
     reports = [e for e in dict_events if e.get("type") == "harness/verification_report"]
     report_passed = sum(1 for e in reports if e.get("status") == "passed")
     candidates = aggregate_guard_candidates(dict_events)
+    gates = replay_delivery_gates(dict_events)
+    delivery_gate = {
+        "claims": len(gates),
+        "passed": sum(1 for g in gates if g.get("state") == "passed"),
+        "blocked": sum(1 for g in gates if g.get("decision") == "block_success"),
+        "not_applicable": sum(
+            1 for g in gates if g.get("decision") == "not_applicable"
+        ),
+        "by_state": dict(Counter(str(g.get("state") or "unknown") for g in gates)),
+    }
     return {
         "available": bool(
-            reviewed or convergence or composition or reports or candidates["total"]
+            reviewed or convergence or composition or reports or candidates["total"] or gates
         ),
         "verifier_review": {
             "rounds": len(reviewed),
@@ -436,4 +431,5 @@ def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
         "guard_candidates": candidates,
         "guard_candidate_count": candidates["total"],
         "repeated_candidate_rate": _ratio_metric(candidates["repeated"], candidates["total"]),
+        "delivery_gate": delivery_gate,
     }

@@ -25,7 +25,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from xsgent.agent.branch.ledger import EventGraph, FactLedger
+from xsgent.agent.branch.ledger import (
+    EventGraph,
+    EvidenceLedger,
+    EvidenceRecord,
+    FactLedger,
+    describe_task_boundary,
+)
 from xsgent.agent.branch.models import (
     ACTIVE_STATES,
     BRANCH_AMBIGUOUS,
@@ -72,6 +78,12 @@ from xsgent.agent.branch.review_facts import (
     evaluate_review_convergence,
     format_convergence_hint,
     format_review_facts,
+)
+from xsgent.agent.branch.run_trace import (
+    RunTrace,
+    new_run_id,
+    normalize_cancel_reason,
+    normalize_cancel_source,
 )
 from xsgent.agent.branch.schemas import (
     BRANCH_NAME_PATTERN,
@@ -444,6 +456,11 @@ class BranchHandle:
     _seq: int = 0
     _slot_held: bool = False
     _engine: BranchEngine | None = field(default=None, repr=False)
+    # 设计 0030：本次激活的 run_id 与首个终止控制事件（仅运行时，不写快照）
+    current_run_id: str = ""
+    cancel_reason: str = ""
+    cancel_source: str = ""
+    handoff_id: str | None = None
 
     @property
     def worktree_id(self) -> str | None:
@@ -549,6 +566,8 @@ class BranchEngine:
         router_hook: RouterHook | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_notice: Callable[[str], None] | None = None,
+        parent_turn_provider: Callable[[], str | None] | None = None,
+        budget_resolver: Callable[[BranchHandle], tuple[int | None, int | None]] | None = None,
     ) -> None:
         if max_active_branches < 1:
             raise ValueError("max_active_branches 必须是正整数")
@@ -568,6 +587,7 @@ class BranchEngine:
         )
         self.graph = EventGraph(effective_graph)
         self.ledger = FactLedger()
+        self.evidence = EvidenceLedger()
 
         self.max_active_branches = max_active_branches
         self.max_branch_depth = max_branch_depth
@@ -591,6 +611,11 @@ class BranchEngine:
         self._router: Any = None
         self._on_event = on_event
         self._on_notice = on_notice or (lambda _msg: None)
+        self._parent_turn_provider = parent_turn_provider
+        self._budget_resolver = budget_resolver
+        self._runs: dict[str, RunTrace] = {}
+        self._base_commit_cache: str | None = None
+        self._base_commit_resolved = False
 
         self.trace = BranchTrace(self.emit_event)
         self._handles: dict[str, BranchHandle] = {}  # key = child_id
@@ -799,6 +824,116 @@ class BranchEngine:
         if self._on_event is not None:
             with contextlib.suppress(Exception):
                 self._on_event(event_type, payload)
+
+    # ---- 设计 0030：run 身份与单次终止记录 ----------------------------------------
+
+    def _resolve_base_commit(self) -> str | None:
+        """只读解析工作区 HEAD 作为 base_commit；非 git 目录返回 None。"""
+        if self._base_commit_resolved:
+            return self._base_commit_cache
+        self._base_commit_resolved = True
+        if self._root is None or not (self._root / ".git").exists():
+            return None
+        import subprocess
+
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(self._root), "rev-parse", "--verify", "-q", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        self._base_commit_cache = proc.stdout.strip() or None
+        return self._base_commit_cache
+
+    def begin_run(
+        self,
+        handle: BranchHandle,
+        *,
+        effective_budget_ms: int | None = None,
+        hard_cap_ms: int | None = None,
+    ) -> RunTrace:
+        """开始一次分支激活（spawn 或驻留唤醒）：生成新 run_id 并写 branch/run_started。"""
+        if self._budget_resolver is not None and effective_budget_ms is None:
+            with contextlib.suppress(Exception):
+                effective_budget_ms, hard_cap_ms = self._budget_resolver(handle)
+        parent_run_id = handle.current_run_id or None
+        parent_turn_id = None
+        if self._parent_turn_provider is not None:
+            with contextlib.suppress(Exception):
+                parent_turn_id = self._parent_turn_provider()
+        trace = RunTrace(
+            run_id=new_run_id(),
+            branch_id=handle.snapshot.branch_id,
+            parent_turn_id=parent_turn_id,
+            child_id=handle.snapshot.child_id,
+            worktree_id=handle.snapshot.worktree_id,
+            base_commit=self._resolve_base_commit(),
+            effective_budget_ms=effective_budget_ms,
+            hard_cap_ms=hard_cap_ms if hard_cap_ms is not None else effective_budget_ms,
+            parent_run_id=parent_run_id,
+        )
+        self._runs[trace.run_id] = trace
+        handle.current_run_id = trace.run_id
+        handle.cancel_reason = ""
+        handle.cancel_source = ""
+        self._emit_telemetry("branch/run_started", trace.started_payload())
+        return trace
+
+    def trace_for(self, run_id: str | None) -> RunTrace | None:
+        """按 run_id 查询 run 追踪记录。"""
+        return self._runs.get(run_id) if run_id else None
+
+    def share_evidence(
+        self,
+        handle: BranchHandle,
+        *,
+        path: str,
+        ref: str = "",
+        line_range: tuple[int, int] | None = None,
+        version_digest: str | None = None,
+        permission_scope: str = "workspace_write",
+    ) -> EvidenceRecord:
+        """登记一条可跨分支复用的证据引用（不存源码正文，只存引用与版本摘要）。"""
+        workspace = str((self._root or Path.cwd()).resolve())
+        return self.evidence.record(
+            workspace=workspace,
+            path=path,
+            version_digest=version_digest,
+            line_range=line_range,
+            ref=ref,
+            permission_scope=permission_scope,
+            source_run=handle.current_run_id,
+        )
+
+    def reuse_evidence(
+        self,
+        evidence_id: str,
+        *,
+        permission_scope: str,
+        root: Path | None = None,
+    ) -> dict[str, Any]:
+        """重验后复用证据引用；版本漂移、脏树、越界或权限不足都拒绝。"""
+        workspace = str((self._root or Path.cwd()).resolve())
+        return self.evidence.reuse(
+            evidence_id,
+            workspace=workspace,
+            root=root or self._root or Path.cwd(),
+            permission_scope=permission_scope,
+        )
+
+    def mark_cancel(self, handle: BranchHandle, reason: str, source: str) -> tuple[str, str]:
+        """在发出取消前记录终止原因；同一条 run 首个控制事件胜出。"""
+        trace = self._runs.get(handle.current_run_id) if handle.current_run_id else None
+        if trace is not None:
+            final = trace.claim_terminal(reason, source)
+        else:
+            final = (normalize_cancel_reason(reason), normalize_cancel_source(source))
+        handle.cancel_reason, handle.cancel_source = final
+        return final
 
     def _next_env_id(self) -> str:
         self._env_seq += 1
@@ -1017,6 +1152,12 @@ class BranchEngine:
         acceptance = handle.acceptance
         write_scopes = handle.snapshot.write_scopes
         wt_info = f"worktree_id={handle.worktree_id}" if handle.worktree_id else ""
+        boundary = describe_task_boundary(
+            deliverables=write_scopes,
+            acceptance_items=getattr(handle, "acceptance_items", ()),
+            acceptance=acceptance,
+            description=handle.snapshot.description,
+        )
 
         if mode == "fork":
             parent_branch_id = handle.snapshot.parent_branch_id
@@ -1047,7 +1188,7 @@ class BranchEngine:
                 write_scopes=write_scopes,
                 worktree_info=wt_info,
             )
-            first_user = f"[分支起点]\n{tail_prompt}"
+            first_user = f"[分支起点]\n{tail_prompt}\n\n{boundary}"
             return prefix, first_user
 
         if mode == "clean":
@@ -1060,7 +1201,7 @@ class BranchEngine:
                 write_scopes=write_scopes,
                 worktree_info=wt_info,
             )
-            return [], first_user
+            return [], f"{first_user}\n\n{boundary}"
 
         # summary（默认）
         first_user = assemble_summary_prompt(
@@ -1073,7 +1214,7 @@ class BranchEngine:
             write_scopes=write_scopes,
             worktree_info=wt_info,
         )
-        return [], first_user
+        return [], f"{first_user}\n\n{boundary}"
 
     # ---- 分支创建与调度 -----------------------------------------------------------
 
@@ -1548,12 +1689,14 @@ class BranchEngine:
             handle.snapshot.state = "running"
             handle.snapshot.phase = "running"
             handle.snapshot.turns += 1
+            self.begin_run(handle)
             self.emit_event(
                 "branch/started",
                 {
                     "branch_id": handle.snapshot.branch_id,
                     "child_id": handle.snapshot.child_id,
                     "turns": handle.snapshot.turns,
+                    "run_id": handle.current_run_id,
                 },
             )
             handle.last_active_mono = time.monotonic()
@@ -1570,6 +1713,7 @@ class BranchEngine:
             try:
                 result = await runner(handle, prompt, initial_messages)
             except asyncio.CancelledError:
+                self.mark_cancel(handle, "parent_cancelled", "parent")
                 was_stopped = handle.snapshot.state in ("pruned", "closed", "paused")
                 if not was_stopped:
                     handle.snapshot.state = "cancelled"
@@ -1593,6 +1737,8 @@ class BranchEngine:
                         turns=handle.snapshot.turns,
                         usage=dict(handle.snapshot.usage),
                         error=handle.snapshot.last_error,
+                        run_id=handle.current_run_id or None,
+                        cancel_reason=handle.cancel_reason or "unknown",
                     )
                     self._emit_telemetry(
                         "branch/completed",
@@ -1604,6 +1750,8 @@ class BranchEngine:
                             "turns": handle.snapshot.turns,
                             "usage": dict(handle.snapshot.usage),
                             "error": handle.snapshot.last_error,
+                            "run_id": handle.current_run_id or None,
+                            "cancel_reason": handle.cancel_reason or "unknown",
                         },
                     )
                 self._schedule_queued_branches()
@@ -1652,6 +1800,7 @@ class BranchEngine:
                     is_verifier=handle.reviewer_of is not None,
                     turns=handle.snapshot.turns,
                     usage=dict(handle.snapshot.usage),
+                    run_id=handle.current_run_id or None,
                 )
                 self._emit_telemetry(
                     "branch/completed",
@@ -1662,6 +1811,7 @@ class BranchEngine:
                         "is_verifier": handle.reviewer_of is not None,
                         "turns": handle.snapshot.turns,
                         "usage": dict(handle.snapshot.usage),
+                        "run_id": handle.current_run_id or None,
                     },
                 )
                 self._schedule_queued_branches()
@@ -1688,6 +1838,7 @@ class BranchEngine:
                 turns=handle.snapshot.turns,
                 usage=dict(handle.snapshot.usage),
                 error=result.error,
+                run_id=handle.current_run_id or None,
             )
             self._emit_telemetry(
                 "branch/completed",
@@ -1699,6 +1850,7 @@ class BranchEngine:
                     "turns": handle.snapshot.turns,
                     "usage": dict(handle.snapshot.usage),
                     "error": result.error,
+                    "run_id": handle.current_run_id or None,
                 },
             )
             self._schedule_queued_branches()
@@ -2020,6 +2172,7 @@ class BranchEngine:
             "is_verifier": True,
             "turns": snap.turns,
             "usage": dict(snap.usage),
+            "run_id": verifier.current_run_id or None,
         }
         if reason:
             payload["reason"] = reason
@@ -2216,6 +2369,7 @@ class BranchEngine:
                 is_verifier=target.reviewer_of is not None,
                 turns=target.snapshot.turns,
                 usage=dict(target.snapshot.usage),
+                run_id=target.current_run_id or None,
             )
             self._emit_telemetry(
                 "branch/completed",
@@ -2226,6 +2380,7 @@ class BranchEngine:
                     "is_verifier": target.reviewer_of is not None,
                     "turns": target.snapshot.turns,
                     "usage": dict(target.snapshot.usage),
+                    "run_id": target.current_run_id or None,
                 },
             )
             self._schedule_queued_branches()
@@ -2601,6 +2756,7 @@ class BranchEngine:
                     v_handle.snapshot.phase = "paused"
                     v_handle.snapshot.auto_resume = False
                     v_handle.snapshot.detail = f"目标分支 @{h.snapshot.branch_id} 已暂停"
+                    self.mark_cancel(v_handle, "branch_stop", "branch_engine")
                     v_task = v_handle.current_task
                     if v_task is not None and not v_task.done():
                         v_task.cancel()
@@ -2610,6 +2766,7 @@ class BranchEngine:
                     v_handle.persist()
             task = h.current_task
             if task is not None and not task.done():
+                self.mark_cancel(h, "branch_stop", "branch_engine")
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
@@ -2621,10 +2778,17 @@ class BranchEngine:
                 branch_id=h.snapshot.branch_id,
                 status="paused",
                 reason=reason.strip(),
+                run_id=h.current_run_id or None,
             )
             self._emit_telemetry(
                 "branch/stopped",
-                {"branch_id": h.snapshot.branch_id, "status": "paused", "reason": reason.strip()},
+                {
+                    "branch_id": h.snapshot.branch_id,
+                    "status": "paused",
+                    "reason": reason.strip(),
+                    "run_id": h.current_run_id or None,
+                    "cancel_reason": "branch_stop",
+                },
             )
             self._schedule_queued_branches()
             await self._notify_async()
@@ -2654,6 +2818,7 @@ class BranchEngine:
                 v_handle.snapshot.state = "cancelled"
                 v_handle.snapshot.phase = "cancelled"
                 v_handle.snapshot.last_error = f"目标分支 @{h.snapshot.branch_id} 已停止"
+                self.mark_cancel(v_handle, "branch_stop", "branch_engine")
                 v_task = v_handle.current_task
                 if v_task is not None and not v_task.done():
                     v_task.cancel()
@@ -2671,6 +2836,7 @@ class BranchEngine:
 
         task = h.current_task
         if task is not None and not task.done():
+            self.mark_cancel(h, "branch_stop", "branch_engine")
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
@@ -2695,6 +2861,7 @@ class BranchEngine:
             branch_id=h.snapshot.branch_id,
             status=h.snapshot.state,
             reason=reason.strip(),
+            run_id=h.current_run_id or None,
         )
         self._emit_telemetry(
             "branch/stopped",
@@ -2702,6 +2869,8 @@ class BranchEngine:
                 "branch_id": h.snapshot.branch_id,
                 "status": h.snapshot.state,
                 "reason": reason.strip(),
+                "run_id": h.current_run_id or None,
+                "cancel_reason": "branch_stop",
             },
         )
         self._schedule_queued_branches()
@@ -2959,6 +3128,9 @@ class BranchEngine:
         if self._router is not None:
             with contextlib.suppress(Exception):
                 await self._router.aclose()
+        for h in self._handles.values():
+            if h.current_task is not None and not h.current_task.done():
+                self.mark_cancel(h, "shutdown", "shutdown")
         tasks = [
             h.current_task
             for h in self._handles.values()

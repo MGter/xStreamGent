@@ -983,6 +983,7 @@ def aggregate_multi_audits(
             "suppressed_timeout_dups": rsi_report["suppressed_timeout_dups"],
             "total_items": len(rsi_report["failure_registry"]),
             "lifecycle_metrics": rsi_report["rsi_lifecycle_metrics"],
+            "cancellations": rsi_report["cancellations"],
         },
         "task_metrics": aggregate_multi_task_metrics(audits),
         "waste_leaderboard": aggregate_multi_waste_leaderboard(audits),

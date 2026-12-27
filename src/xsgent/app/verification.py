@@ -200,8 +200,22 @@ def record_verification_run(session: Any, run: VerificationRun) -> list[dict[str
     完整原始输出已通过 ``raw_evidence_refs`` 留底，审计只存紧凑摘要。
     """
     written: list[dict[str, Any]] = []
+    from xsgent.agent.branch.handoff import collect_worktree_state
+
+    root = Path(run.root)
+    state = collect_worktree_state(root)
+    workspace_version = (
+        f"{state.get('head') or ''}:{state.get('dirty_digest') or ''}"
+        if state.get("supported")
+        else ""
+    )
+    scope = str(run.args.get("scope") or "")
+    changed = list(collect_changed_files(root)) if scope == "changed" else []
     for report in run.reports:
         compact = report.to_compact_dict()
+        compact["scope"] = scope
+        compact["changed_files"] = changed
+        compact["workspace_version"] = workspace_version
         session.record_telemetry("harness/verification_report", compact)
         written.append(compact)
     return written

@@ -143,7 +143,15 @@ async def _read_symbol(args: ReadSymbolArgs, context: ToolContext) -> str:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise ToolError(f"读取文件失败：{exc}") from exc
-    context.record_file(path)  # 读过符号也算读过文件：之后可以直接 edit_file
+    lines = text.splitlines()
+    context.record_file(
+        path,
+        ranges=[(symbol.start, symbol.end)],
+        partial=(symbol.start > 1 or symbol.end < len(lines)),
+        text=text,
+        total_lines=len(lines),
+        source="read_symbol",
+    )  # 读过符号也算读过文件：之后可以直接 edit_file
     # 只截到符号末行：完整显示时不出现“继续读取”提示，被字符上限截断时提示的 offset 仍指向原文件行号
     upto = "\n".join(text.splitlines()[: symbol.end])
     body = format_numbered_lines(upto, offset=symbol.start, limit=symbol.end - symbol.start + 1)

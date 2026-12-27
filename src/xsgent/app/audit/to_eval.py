@@ -97,12 +97,16 @@ def generate_eval_skeleton(
     out_root: Path | None = None,
     dry_run: bool = False,
     check_command: str | None = None,
+    cluster_key: str | None = None,
+    definition_version: str | None = None,
+    local_simulation: bool = False,
 ) -> dict[str, Any]:
     """将指定会话（或回合）脱敏转化为可被 ``evals/run.py`` 识别的任务骨架，并回填审核关联。
 
     当传入 ``check_command`` 时生成可直接执行的回归 ``check.py``；
     否则生成包含 ``EXIT_DRAFT_TODO = 2`` 与 ``provenance.json`` 读取逻辑的待补全骨架，
     供 ``evals/run.py --dry-run`` 清晰识别为 ``draft`` 而非普通失败任务。
+    可附带根因簇关联字段（cluster_key + definition_version），供复核后进入 evals/ 闭环。
     """
     slug = _safe_slug(name)
     audit = build_session_audit(store, session_id, include_messages=True)
@@ -237,6 +241,9 @@ def generate_eval_skeleton(
                 "failed_count": len(failed_cmds),
                 "draft": is_draft,
                 "check_command": redacted_check_cmd or None,
+                "cluster_key": cluster_key,
+                "definition_version": definition_version,
+                "local_simulation": bool(local_simulation),
             },
             ensure_ascii=False,
             indent=2,
@@ -258,6 +265,10 @@ def generate_eval_skeleton(
         "redaction": report.to_dict(),
         "written": True,
         "draft": is_draft,
+        "eval_id": slug,
+        "cluster_key": cluster_key,
+        "definition_version": definition_version,
+        "local_simulation": bool(local_simulation),
     }
 
 
@@ -270,6 +281,9 @@ def export_session_to_eval(
     out_root: Path | None = None,
     dry_run: bool = False,
     check_command: str | None = None,
+    cluster_key: str | None = None,
+    definition_version: str | None = None,
+    local_simulation: bool = False,
 ) -> dict[str, Any]:
     """``generate_eval_skeleton`` 的语义化别名，便于外部评测闭环调用。"""
     return generate_eval_skeleton(
@@ -280,4 +294,7 @@ def export_session_to_eval(
         out_root=out_root,
         dry_run=dry_run,
         check_command=check_command,
+        cluster_key=cluster_key,
+        definition_version=definition_version,
+        local_simulation=local_simulation,
     )
