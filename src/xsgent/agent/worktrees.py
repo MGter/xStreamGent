@@ -1465,3 +1465,5 @@ def worktree_tool_schemas(*, include_mutating: bool = True) -> list[dict[str, An
         }
         for name, desc, model in defs
     ]
+
+format_worktree_list = _format_worktree_list

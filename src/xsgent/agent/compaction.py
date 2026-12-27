@@ -253,26 +253,7 @@ def auto_compact_threshold(max_context_tokens: int) -> int:
     return max(1, int(max_context_tokens * AUTO_COMPACT_TRIGGER_RATIO))
 
 
-def effective_keep_tokens(
-    max_context_tokens: int,
-    keep_tokens: int | None,
-    *,
-    calibration_ratio: float = 1.0,
-) -> int:
-    """计算压缩后保留的最近原文预算，始终限制在上下文预算的 1/4 内。
-
-    ``keep_tokens`` 为 None 时按模型上下文的 ``COMPACT_KEEP_RATIO``（15%，上限 48K）计算；
-    显式传入时尊重调用方指定值。``calibration_ratio`` > 1 表示本地估算低估真实用量，
-    按比例收缩估算预算，避免压完后真实尾部仍然偏大。
-    """
-    cap = max(1, int(max_context_tokens * MAX_KEEP_TOKENS_RATIO))
-    if keep_tokens is None:
-        proportional = max(1, int(max_context_tokens * COMPACT_KEEP_RATIO))
-        base = min(proportional, MAX_AUTO_KEEP_TOKENS, cap)
-    else:
-        base = max(0, min(keep_tokens, cap))
-    ratio = min(max(calibration_ratio, MIN_CALIBRATION_RATIO), MAX_CALIBRATION_RATIO)
-    return max(0, int(base / ratio))
+from xsgent.model_catalog import effective_keep_tokens as effective_keep_tokens  # noqa: E402
 
 
 def needs_auto_compaction(

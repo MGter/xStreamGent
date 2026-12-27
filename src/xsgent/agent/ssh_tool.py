@@ -37,13 +37,13 @@ from xsgent.agent.tools import (
     ToolContext,
     ToolError,
     ToolRegistry,
-    _combine_output,
-    _compact_command_output,
-    _decode,
-    _restore_windows_labels,
-    _spawn_options,
-    _terminate_process_tree,
+    combine_output,
+    compact_command_output,
+    decode_process_output,
     escalation_hint,
+    restore_windows_labels,
+    spawn_options,
+    terminate_process_tree,
 )
 
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 8
@@ -264,7 +264,7 @@ async def _spawn_ssh(exec_argv: list[str], context: ToolContext) -> asyncio.subp
         "stdin": asyncio.subprocess.DEVNULL,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
-        **_spawn_options(),
+        **spawn_options(),
     }
     return await asyncio.create_subprocess_exec(*exec_argv, **common)
 
@@ -328,10 +328,10 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
     try:
         raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError as exc:
-        await _terminate_process_tree(proc)
+        await terminate_process_tree(proc)
         await proc.wait()
         if IS_WINDOWS and context.provider is not None:
-            _restore_windows_labels(context)
+            restore_windows_labels(context)
         if cmd is not None:
             cmd.timed_out = True
         if meta is not None:
@@ -339,10 +339,10 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
             meta.reason_code = ReasonCode.COMMAND_TIMEOUT
         raise ToolError(f"ssh 命令执行超时（{timeout:g} 秒），已终止") from exc
 
-    stdout = _decode(raw_stdout)
-    stderr = _decode(raw_stderr)
-    combined = _combine_output(stdout, stderr)
-    output = await asyncio.to_thread(_compact_command_output, combined, args.command, context)
+    stdout = decode_process_output(raw_stdout)
+    stderr = decode_process_output(raw_stderr)
+    combined = combine_output(stdout, stderr)
+    output = await asyncio.to_thread(compact_command_output, combined, args.command, context)
     returncode = proc.returncode if proc.returncode is not None else 1
     if cmd is not None:
         cmd.exit_code = returncode

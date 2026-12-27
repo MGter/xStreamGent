@@ -198,7 +198,7 @@ from xsgent.agent.worktrees import (
     WorktreeRecord,
     WorktreeRmArgs,
     WorktreeStore,
-    _format_worktree_list,
+    format_worktree_list,
     worktree_tool_schemas,
 )
 from xsgent.attachments import (
@@ -3901,7 +3901,7 @@ class Agent:
     async def _check_goal(self, session: Session, command: str) -> Any:
         """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 且无掩盖失败才达成。"""
         from xsgent.agent.goal import GoalEvaluation
-        from xsgent.agent.tools import _CURRENT_TELEMETRY
+        from xsgent.agent.tools import CURRENT_TELEMETRY
 
         policy = SandboxExecutionPolicy(
             mode=session.permission.sandbox,
@@ -3915,7 +3915,7 @@ class Agent:
         cmd.is_verify = True
         self._on_notice(f"运行验收命令：{command}")
         started = time.monotonic()
-        tok = _CURRENT_TELEMETRY.set(meta)
+        tok = CURRENT_TELEMETRY.set(meta)
         try:
             output = await self._registry.execute("run_command", args_json, policy=policy)
         except ToolError as exc:
@@ -3924,7 +3924,7 @@ class Agent:
                 meta.status, meta.reason_code = classify_tool_error_text("run_command", output)
                 meta.error_kind = classify_error(exc).value
         finally:
-            _CURRENT_TELEMETRY.reset(tok)
+            CURRENT_TELEMETRY.reset(tok)
         elapsed_ms = ms_since(started)
         match = re.search(r"退出码：(-?\d+)", output)
         code = int(match.group(1)) if match else None
@@ -5589,11 +5589,11 @@ class Agent:
                 },
             )
 
-        from xsgent.agent.tools import _CURRENT_BG_EXIT, _CURRENT_TELEMETRY, SWARM_BACKGROUND
+        from xsgent.agent.tools import CURRENT_BG_EXIT, CURRENT_TELEMETRY, SWARM_BACKGROUND
 
         tok_swarm = SWARM_BACKGROUND.set(swarm_trunk)
-        tok_meta = _CURRENT_TELEMETRY.set(meta)
-        tok_bg = _CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
+        tok_meta = CURRENT_TELEMETRY.set(meta)
+        tok_bg = CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
         granted_roots: list[Path] = []
         env_tmp_dir: Path | None = None
         if (
@@ -5646,8 +5646,8 @@ class Agent:
                 meta.error_kind = classify_error(exc).value
             return f"错误：工具执行时出现异常（{type(exc).__name__}）：{exc}"
         finally:
-            _CURRENT_TELEMETRY.reset(tok_meta)
-            _CURRENT_BG_EXIT.reset(tok_bg)
+            CURRENT_TELEMETRY.reset(tok_meta)
+            CURRENT_BG_EXIT.reset(tok_bg)
             SWARM_BACKGROUND.reset(tok_swarm)
 
     def _write_todos(self, call: ToolCall, session: Session) -> str:
@@ -6013,7 +6013,7 @@ class Agent:
             if call.name == "worktree_list":
                 args = WorktreeListArgs.model_validate_json(raw)
                 rows = await asyncio.to_thread(self._worktree_store.list, include_all=args.all)
-                return _format_worktree_list(rows)
+                return format_worktree_list(rows)
             if call.name == "worktree_status":
                 args = WorktreeIdArgs.model_validate_json(raw)
                 data = await asyncio.to_thread(self._worktree_store.status, args.worktree_id)

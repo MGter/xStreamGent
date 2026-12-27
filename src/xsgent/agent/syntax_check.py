@@ -59,9 +59,9 @@ def _tree_sitter(path: Path, text: str) -> str | None:
     language = language_for(path)
     if language is None or language.key == "python" or not language.available():
         return None
-    from xsgent.agent.symbols.languages import _parser  # 复用缓存的解析器
+    from xsgent.agent.symbols.languages import get_parser  # 复用缓存的解析器
 
-    root = _parser(language.key).parse(text.encode("utf-8")).root_node
+    root = get_parser(language.key).parse(text.encode("utf-8")).root_node
     if not root.has_error:
         return None
     # 深度优先找第一个 ERROR / MISSING 节点

@@ -40,34 +40,14 @@ LAYER: tuple[tuple[str, int], ...] = (
     ("xsgent.desktop", 4),
 )
 
-# R1 存量白名单（只减不增：条目消失必须同步删除）。
-KNOWN_R1_DEBT: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("model_catalog.py", "xsgent.agent.compaction"),
-    }
-)
+# R1 存量白名单（已清零）。
+KNOWN_R1_DEBT: frozenset[tuple[str, str]] = frozenset()
 
 # R3 前端横向依赖存量白名单（已清零）。
 KNOWN_R3_DEBT: frozenset[tuple[str, str]] = frozenset()
 
-# R4 跨模块私有符号导入存量白名单（只减不增：条目消失必须同步删除）。
-KNOWN_R4_DEBT: frozenset[tuple[str, str, str]] = frozenset(
-    {
-        ("agent/background.py", "xsgent.agent.tools", "_terminate_process_tree"),
-        ("agent/loop.py", "xsgent.agent.tools", "_CURRENT_BG_EXIT"),
-        ("agent/loop.py", "xsgent.agent.tools", "_CURRENT_TELEMETRY"),
-        ("agent/loop.py", "xsgent.agent.worktrees", "_format_worktree_list"),
-        ("agent/ssh_tool.py", "xsgent.agent.tools", "_combine_output"),
-        ("agent/ssh_tool.py", "xsgent.agent.tools", "_compact_command_output"),
-        ("agent/ssh_tool.py", "xsgent.agent.tools", "_decode"),
-        ("agent/ssh_tool.py", "xsgent.agent.tools", "_restore_windows_labels"),
-        ("agent/ssh_tool.py", "xsgent.agent.tools", "_spawn_options"),
-        ("agent/ssh_tool.py", "xsgent.agent.tools", "_terminate_process_tree"),
-        ("agent/syntax_check.py", "xsgent.agent.symbols.languages", "_parser"),
-        ("app/view/formatting.py", "xsgent.agent.tools", "_apply_edit"),
-        ("cli.py", "xsgent.agent.worktrees", "_format_worktree_list"),
-    }
-)
+# R4 跨模块私有符号导入存量白名单（已清零）。
+KNOWN_R4_DEBT: frozenset[tuple[str, str, str]] = frozenset()
 
 
 def _imports_in_file(path: Path) -> set[str]:

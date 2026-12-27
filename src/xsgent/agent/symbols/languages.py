@@ -297,3 +297,5 @@ def parse_file(path: Path) -> ParseResult:
     if len(_CACHE) > _CACHE_SIZE:
         _CACHE.popitem(last=False)
     return result
+
+get_parser = _parser

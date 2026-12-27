@@ -1918,3 +1918,14 @@ def build_default_registry(
 
         register_web_tools(registry, web_search)
     return registry
+
+# 供同层/上层模块复用的公开别名（消除跨模块私有符号导入，对照 0008 R4）
+CURRENT_BG_EXIT = _CURRENT_BG_EXIT
+CURRENT_TELEMETRY = _CURRENT_TELEMETRY
+apply_edit = _apply_edit
+combine_output = _combine_output
+compact_command_output = _compact_command_output
+decode_process_output = _decode
+restore_windows_labels = _restore_windows_labels
+spawn_options = _spawn_options
+terminate_process_tree = _terminate_process_tree

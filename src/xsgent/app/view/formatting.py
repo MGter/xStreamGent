@@ -255,12 +255,12 @@ def write_file_change(call: ToolCall | None, root: Path) -> FileChange | None:
     except (OSError, UnicodeDecodeError, RuntimeError):
         return None
     if call.name == "multi_edit":
-        from xsgent.agent.tools import MultiEditArgs, ToolError, _apply_edit
+        from xsgent.agent.tools import MultiEditArgs, ToolError, apply_edit
 
         try:
             content = old_text
             for edit in MultiEditArgs.model_validate(args).edits:
-                content, _ = _apply_edit(content, raw_path, edit)
+                content, _ = apply_edit(content, raw_path, edit)
         except (ValueError, ToolError):
             return None
     elif call.name == "edit_file":

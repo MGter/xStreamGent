@@ -106,9 +106,9 @@ class JobManager:
     ) -> Job:
         running = [job for job in self.jobs.values() if job.returncode is None]
         if len(running) >= MAX_JOBS:
-            from xsgent.agent.tools import _terminate_process_tree
+            from xsgent.agent.tools import terminate_process_tree
 
-            await _terminate_process_tree(proc)
+            await terminate_process_tree(proc)
             with contextlib.suppress(ProcessLookupError, TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=5)
             raise RuntimeError(f"后台命令已达上限 {MAX_JOBS}，先用 command_kill 结束一些")
@@ -186,10 +186,10 @@ class JobManager:
         if job.returncode is not None or job.killed_by_user:
             return
         job.timed_out = True
-        from xsgent.agent.tools import _terminate_process_tree  # 复用进程树终止逻辑
+        from xsgent.agent.tools import terminate_process_tree  # 复用进程树终止逻辑
 
         with contextlib.suppress(Exception):
-            await _terminate_process_tree(job.proc)
+            await terminate_process_tree(job.proc)
 
     def get(self, job_id: str) -> Job:
         job = self.jobs.get(job_id)
@@ -218,11 +218,11 @@ class JobManager:
     async def kill(self, job_id: str) -> str:
         job = self.get(job_id)
         if job.returncode is None:
-            from xsgent.agent.tools import _terminate_process_tree  # 复用进程树终止逻辑
+            from xsgent.agent.tools import terminate_process_tree  # 复用进程树终止逻辑
 
             job.killed_by_user = True
             await self._stop_timeout_task(job)
-            await _terminate_process_tree(job.proc)
+            await terminate_process_tree(job.proc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(job.proc.wait(), timeout=5)
         return job.status()

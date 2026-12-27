@@ -2338,14 +2338,14 @@ def worktree() -> None:
 @click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
 def worktree_list_cmd(include_all: bool, cwd: Path | None, as_json: bool) -> None:
     """列出当前仓库的 xsgent worktree。"""
-    from xsgent.agent.worktrees import WorktreeStore, _format_worktree_list
+    from xsgent.agent.worktrees import WorktreeStore, format_worktree_list
 
     store = WorktreeStore(cwd or Path.cwd())
     rows = store.list(include_all=include_all)
     if as_json:
         _emit_envelope(rows)
     else:
-        click.echo(_format_worktree_list(rows))
+        click.echo(format_worktree_list(rows))
 
 
 @worktree.command("create")

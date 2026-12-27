@@ -254,10 +254,32 @@ def effective_context_budget(settings: Settings, model: str | None = None) -> tu
     return settings.max_context_tokens, "默认"
 
 
+COMPACT_KEEP_RATIO = 0.15
+MAX_AUTO_KEEP_TOKENS = 48_000
+MIN_CALIBRATION_RATIO = 1.0
+MAX_CALIBRATION_RATIO = 2.5
+MAX_KEEP_TOKENS_RATIO = 0.25
+
+
+def effective_keep_tokens(
+    max_context_tokens: int,
+    keep_tokens: int | None,
+    *,
+    calibration_ratio: float = 1.0,
+) -> int:
+    """计算压缩后保留的最近原文预算，始终限制在上下文预算的 1/4 内。"""
+    cap = max(1, int(max_context_tokens * MAX_KEEP_TOKENS_RATIO))
+    if keep_tokens is None:
+        proportional = max(1, int(max_context_tokens * COMPACT_KEEP_RATIO))
+        base = min(proportional, MAX_AUTO_KEEP_TOKENS, cap)
+    else:
+        base = max(0, min(keep_tokens, cap))
+    ratio = min(max(calibration_ratio, MIN_CALIBRATION_RATIO), MAX_CALIBRATION_RATIO)
+    return max(0, int(base / ratio))
+
+
 def effective_compact_keep(settings: Settings, context_budget: int) -> int:
     """决定生效的压缩保留原文量：显式配置用配置值，否则按上下文预算比例计算。"""
-    from xsgent.agent.compaction import effective_keep_tokens
-
     explicit = (
         settings.compact_keep_tokens_explicit
         or settings.compact_keep_tokens != DEFAULT_COMPACT_KEEP_TOKENS
