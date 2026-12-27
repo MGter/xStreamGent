@@ -17,10 +17,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from xsgent.agent.toolchain.adapters import (
     ADAPTER_SPECS,
-    build_pyright_argv,
-    build_pytest_argv,
-    build_ruff_argv,
+    CustomAdapterSpec,
+    build_adapter_argv,
     detect_adapters,
+    load_custom_adapters,
     parse_check_output,
     resolve_command,
 )
@@ -103,6 +103,7 @@ class PlannedCheck:
     version: str = "unknown"
     missing: bool = False
     scope: str = "project"
+    custom_spec: CustomAdapterSpec | None = None
 
 
 def git_changed_files(root: Path) -> list[str]:
@@ -184,7 +185,11 @@ async def _plan_checks(
     """根据项目配置与请求构造检查计划与不支持项。"""
     requested = request.adapters if isinstance(request, DiagnoseRequest) else request.checks
     include_tests = mode == "verify"
-    selected, unsupported = detect_adapters(root, requested, include_tests=include_tests)
+    custom_adapters = load_custom_adapters(root)
+    selected, unsupported = detect_adapters(
+        root, requested, include_tests=include_tests, custom_adapters=custom_adapters
+    )
+    available_names = "、".join([*ADAPTER_SPECS.keys(), *custom_adapters.keys()])
     unsupported_checks = [
         CheckResult(
             name=name,
@@ -194,7 +199,7 @@ async def _plan_checks(
             coverage=Coverage.PARTIAL,
             error_kind="unsupported_adapter",
             detail=f"不支持的适配器：{name}",
-            recovery="可用适配器：ruff、pyright、pytest；也可用 run_command 兜底",
+            recovery=f"可用适配器：{available_names}；也可用 run_command 兜底",
         )
         for name in unsupported
     ]
@@ -203,11 +208,25 @@ async def _plan_checks(
     timeout = (
         request.timeout_seconds if request.timeout_seconds is not None else DEFAULT_CHECK_TIMEOUT
     )
-    lookup: CommandLookup = command_lookup or (lambda name: resolve_command(root, name))
+    lookup: CommandLookup = command_lookup or (
+        lambda name: resolve_command(root, name, custom_adapters=custom_adapters)
+    )
     targets = request.targets
     planned: list[PlannedCheck] = []
     for source in selected:
-        spec = ADAPTER_SPECS[source]
+        custom_spec = custom_adapters.get(source)
+        builtin_spec = ADAPTER_SPECS.get(source)
+        kind: Literal["lint", "type", "test"] = (
+            custom_spec.kind if custom_spec is not None else builtin_spec.kind  # type: ignore[union-attr]
+        )
+        install_hint = (
+            custom_spec.install_hint
+            if custom_spec is not None
+            else builtin_spec.install_hint  # type: ignore[union-attr]
+        )
+        suffixes = (
+            custom_spec.suffixes if custom_spec is not None else builtin_spec.suffixes  # type: ignore[union-attr]
+        )
         prefix = lookup(source)
         missing = prefix is None
         if missing:
@@ -219,44 +238,41 @@ async def _plan_checks(
                 version = await runner.probe_version(source, prefix or [], root) or "unknown"
             except Exception:  # 版本探测失败不阻断检查，只降级为 unknown
                 version = "unknown"
-        kind: Literal["lint", "type", "test"]
-        if source == "ruff":
-            kind = "lint"
+        run_targets: list[str] | None = None
+        if kind == "lint":
             if mode == "diagnose":
                 diagnose = request
                 assert isinstance(diagnose, DiagnoseRequest)
                 if diagnose.all:
-                    check_name, scope, ruff_targets = "ruff:project", "project", None
+                    check_name, scope = f"{source}:project", "project"
                 elif diagnose.targets:
-                    check_name = "ruff:targets"
-                    scope = "targets"
-                    ruff_targets = list(diagnose.targets)
+                    check_name, scope = f"{source}:targets", "targets"
+                    run_targets = list(diagnose.targets)
                 else:
-                    check_name, scope = "ruff:changed_files", "changed_files"
-                    python_files = [
-                        item
-                        for item in changed_files
-                        if Path(item).suffix.lower() in _PYTHON_SUFFIXES
-                    ]
-                    ruff_targets = python_files or None
+                    check_name, scope = f"{source}:changed_files", "changed_files"
+                    matched_files = (
+                        [item for item in changed_files if Path(item).suffix.lower() in suffixes]
+                        if suffixes
+                        else list(changed_files)
+                    )
+                    run_targets = matched_files or None
             else:
-                verify = request
-                assert isinstance(verify, VerifyRequest)
-                check_name, scope, ruff_targets = "ruff:project", "project", None
-            argv = [] if prefix is None else build_ruff_argv(prefix, ruff_targets)
-        elif source == "pyright":
-            kind = "type"
-            check_name, scope = "pyright:project", "project"
-            argv = [] if prefix is None else build_pyright_argv(prefix)
+                check_name, scope = f"{source}:project", "project"
+        elif kind == "type":
+            check_name, scope = f"{source}:project", "project"
         else:
-            kind = "test"
             if targets:
-                check_name, scope = "pytest:targets", "targets"
-                pytest_targets: list[str] | None = list(targets)
+                check_name, scope = f"{source}:targets", "targets"
+                run_targets = list(targets)
             else:
-                check_name, scope = "pytest:project", "project"
-                pytest_targets = None
-            argv = [] if prefix is None else build_pytest_argv(prefix, pytest_targets)
+                check_name, scope = f"{source}:project", "project"
+        argv = (
+            []
+            if prefix is None
+            else build_adapter_argv(
+                source, prefix, run_targets, root=root, custom_spec=custom_spec
+            )
+        )
         planned.append(
             PlannedCheck(
                 name=check_name,
@@ -264,10 +280,11 @@ async def _plan_checks(
                 kind=kind,
                 argv=argv,
                 timeout_seconds=timeout,
-                install_hint=spec.install_hint,
+                install_hint=install_hint,
                 version=version,
                 missing=missing,
                 scope=scope,
+                custom_spec=custom_spec,
             )
         )
     return planned, unsupported_checks
@@ -407,7 +424,9 @@ def _evaluate_plan(
             ),
             [],
         )
-    outcome = parse_check_output(plan.source, raw.stdout, raw.stderr, raw.exit_code, root)
+    outcome = parse_check_output(
+        plan.source, raw.stdout, raw.stderr, raw.exit_code, root, custom_spec=plan.custom_spec
+    )
     if not outcome.parse_ok:
         return (
             CheckResult(

@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -725,6 +726,113 @@ async def _handle_diff(ctx: CommandContext, argument: str) -> CommandResult:
     if ctx.frontend in ("tui", "web"):
         lines.append("提示：TUI / Web 可在 Git 面板查看逐文件差异。")
     ctx.renderer.info("\n".join(lines))
+    return CommandResult(ctx.session)
+
+
+def parse_diagnose_command_args(argument: str) -> tuple[bool, str, list[str], list[str]]:
+    """解析 ``/diagnose`` 参数，返回 ``(all_flag, detail, adapters, targets)``。"""
+    tokens = shlex.split(argument) if argument.strip() else []
+    all_flag = False
+    detail = "summary"
+    adapters: list[str] = []
+    targets: list[str] = []
+    index = 0
+    while index < len(tokens):
+        tok = tokens[index]
+        if tok == "--all":
+            all_flag = True
+        elif tok == "--brief":
+            detail = "brief"
+        elif tok == "--summary":
+            detail = "summary"
+        elif tok == "--full":
+            detail = "full"
+        elif tok in ("--adapter", "-a") and index + 1 < len(tokens):
+            index += 1
+            adapters.append(tokens[index])
+        elif tok.startswith("--adapter="):
+            adapters.append(tok.split("=", 1)[1])
+        else:
+            targets.append(tok)
+        index += 1
+    return all_flag, detail, adapters, targets
+
+
+def parse_verify_command_args(argument: str) -> tuple[str, list[str], list[str]]:
+    """解析 ``/verify`` 参数，返回 ``(detail, checks, targets)``。"""
+    tokens = shlex.split(argument) if argument.strip() else []
+    detail = "summary"
+    checks: list[str] = []
+    targets: list[str] = []
+    index = 0
+    while index < len(tokens):
+        tok = tokens[index]
+        if tok == "--brief":
+            detail = "brief"
+        elif tok == "--summary":
+            detail = "summary"
+        elif tok == "--full":
+            detail = "full"
+        elif tok in ("--check", "-c") and index + 1 < len(tokens):
+            index += 1
+            checks.append(tokens[index])
+        elif tok.startswith("--check="):
+            checks.append(tok.split("=", 1)[1])
+        else:
+            targets.append(tok)
+        index += 1
+    return detail, checks, targets
+
+
+def _build_toolchain_tool_context(ctx: CommandContext) -> Any:
+    from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
+    from xsgent.agent.tools import ToolContext
+
+    root = ctx.root.resolve()
+    policy = SandboxExecutionPolicy(
+        mode=ctx.session.permission.sandbox,
+        workspace_root=root,
+        additional_writable_roots=tuple(ctx.settings.additional_dirs),
+    )
+    return ToolContext(root=root, policy=policy, provider=ctx.provider)
+
+
+async def _handle_diagnose(ctx: CommandContext, argument: str) -> CommandResult:
+    from xsgent.agent.toolchain.contract import render_execution_result
+    from xsgent.agent.toolchain.facade import DiagnoseRequest, run_diagnose
+
+    try:
+        all_flag, detail, adapters, targets = parse_diagnose_command_args(argument)
+    except ValueError as exc:
+        ctx.renderer.error(f"参数解析失败：{exc}")
+        return CommandResult(ctx.session)
+    request = DiagnoseRequest(
+        targets=targets or None,
+        adapters=adapters or None,
+        all=all_flag,
+        detail=detail,  # type: ignore[arg-type]
+    )
+    result = await run_diagnose(request, _build_toolchain_tool_context(ctx))
+    ctx.renderer.info(render_execution_result(result, detail=detail))  # type: ignore[arg-type]
+    return CommandResult(ctx.session)
+
+
+async def _handle_verify(ctx: CommandContext, argument: str) -> CommandResult:
+    from xsgent.agent.toolchain.contract import render_execution_result
+    from xsgent.agent.toolchain.facade import VerifyRequest, run_verify
+
+    try:
+        detail, checks, targets = parse_verify_command_args(argument)
+    except ValueError as exc:
+        ctx.renderer.error(f"参数解析失败：{exc}")
+        return CommandResult(ctx.session)
+    request = VerifyRequest(
+        targets=targets or None,
+        checks=checks or None,
+        detail=detail,  # type: ignore[arg-type]
+    )
+    result = await run_verify(request, _build_toolchain_tool_context(ctx))
+    ctx.renderer.info(render_execution_result(result, detail=detail))  # type: ignore[arg-type]
     return CommandResult(ctx.session)
 
 
@@ -2015,6 +2123,18 @@ _SPECS: tuple[CommandSpec, ...] = (
         "/diff",
         "查看工作区 git 状态与改动统计",
         handler=_handle_diff,
+    ),
+    _spec(
+        "/diagnose",
+        "运行项目静态检查与类型诊断（execution-result-v2）",
+        "[--all] [--brief|--full] [--adapter <名>] [路径...]",
+        handler=_handle_diagnose,
+    ),
+    _spec(
+        "/verify",
+        "运行项目验证闭环（lint / 类型 / 测试，execution-result-v2）",
+        "[--brief|--full] [--check <名>] [目标...]",
+        handler=_handle_verify,
     ),
     _spec(
         "/hooks",

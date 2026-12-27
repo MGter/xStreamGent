@@ -64,6 +64,10 @@ def _isolated_xsgent_home(
     monkeypatch.delenv("XSGENT_LOG_LEVEL", raising=False)
     # 装了 clangd 的机器上默认工具列表会多出 lsp_*：测试默认关掉，需要的测试自己打开
     monkeypatch.setenv("XSGENT_CLANGD", "off")
+    monkeypatch.setenv("XSGENT_PYRIGHT_LANGSERVER", "off")
+    monkeypatch.setenv("XSGENT_TS_LANGSERVER", "off")
+    monkeypatch.setenv("XSGENT_GOPLS", "off")
+    monkeypatch.setenv("XSGENT_RUST_ANALYZER", "off")
 
     # 不扫描真实主目录里其他 agent 的 skill；需要的测试自己指定目录
     monkeypatch.setattr("xsgent.extensions.features.DEVICE_SKILL_DIRS", ())

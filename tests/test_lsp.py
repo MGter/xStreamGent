@@ -346,7 +346,7 @@ async def test_lsp_tools_with_line_and_column(tmp_path: Path, fake_server: list[
         with pytest.raises(ToolError, match="symbol，或者同时给 line 和 column"):
             await registry.execute("lsp_definition", json.dumps({"path": "src/main.cpp"}))
         _write(tmp_path, "a.py", "x = 1\n")
-        with pytest.raises(ToolError, match="只支持 C/C\\+\\+"):
+        with pytest.raises(ToolError, match="未检测到 Python 语言服务器"):
             await registry.execute(
                 "lsp_definition", json.dumps({"path": "a.py", "line": 1, "column": 1})
             )
