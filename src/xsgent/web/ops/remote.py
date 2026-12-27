@@ -14,7 +14,13 @@ from xsgent.app.view.display import (
 )
 from xsgent.logs import get_logger
 from xsgent.remote import active as remote_active
+from xsgent.remote.bundle import (
+    load_remote_platform,
+    normalize_platform,
+    save_remote_platform,
+)
 from xsgent.remote.client import PASSWORD_ENV, RemoteWorkspace
+from xsgent.remote.protocol import RemotePlatformRequiredError
 from xsgent.remote.target import RemoteTarget
 from xsgent.terminal import ssh_config_hosts
 from xsgent.web.hub_types import (
@@ -43,7 +49,10 @@ async def handle_remote_browse(hub: Any, client: Client, req: RemoteBrowseReques
     workspace = hub.pending_remote or remote_active.active()
     if workspace is None:
         raise HubError("远程连接已断开，请重新连接")
-    return await hub.browse_remote(workspace, text_arg(args, "path") or str(workspace.root))
+    path_arg = text_arg(args, "path")
+    if not path_arg and not workspace.is_windows_remote:
+        path_arg = workspace.root_remote
+    return await hub.browse_remote(workspace, path_arg)
 
 
 async def handle_remote_cancel(hub: Any, client: Client, req: RemoteCancelRequest) -> Any:
@@ -61,7 +70,7 @@ async def handle_remote_choose(hub: Any, client: Client, req: RemoteChooseReques
         if workspace is None:
             raise HubError("远程连接已断开，请重新连接")
         path = text_arg(args, "path")
-        if path != str(workspace.root):
+        if workspace.format_remote_path(path) != workspace.root_remote:
             moved = workspace.moved(path)
             try:
                 await hub.start_workspace(moved)
@@ -97,6 +106,8 @@ async def handle_remote_connect(hub: Any, client: Client, req: RemoteConnectRequ
         def progress(text: str) -> None:
             loop.call_soon_threadsafe(client.send, {"type": "progress", "text": text})
 
+        explicit_platform = normalize_platform(text_arg(args, "platform"))
+        effective_platform = explicit_platform or load_remote_platform(target.origin)
         if (
             session is not None
             and current is not None
@@ -104,15 +115,35 @@ async def handle_remote_connect(hub: Any, client: Client, req: RemoteConnectRequ
         ):
             workspace = current.moved(session.cwd)  # 同一台机器：沿用已有凭据
         else:
-            workspace = RemoteWorkspace(target, password=password, notice=progress)
-        await hub.start_workspace(workspace, password=bool(password))
-        if session is not None and str(workspace.root) != session.cwd:
+            workspace = RemoteWorkspace(
+                target,
+                password=password,
+                notice=progress,
+                platform=effective_platform,
+            )
+        try:
+            await hub.start_workspace(workspace, password=bool(password))
+        except RemotePlatformRequiredError as exc:
+            return {
+                "choosePlatform": True,
+                "host": exc.host or target.destination,
+                "origin": exc.origin or target.origin,
+                "message": str(exc),
+            }
+        if explicit_platform is not None:
+            save_remote_platform(target.origin, explicit_platform)
+        elif workspace.remote_os in ("linux", "macos", "windows"):
+            save_remote_platform(target.origin, workspace.remote_os)  # type: ignore[arg-type]
+        if (
+            session is not None
+            and workspace.root_remote != workspace.format_remote_path(session.cwd)
+        ):
             close_in_background(workspace)
-            raise HubError(f"会话目录 {session.cwd} 现在指向 {workspace.root}，未打开")
+            raise HubError(f"会话目录 {session.cwd} 现在指向 {workspace.root_remote}，未打开")
         if session is None and target.path == "~":
             hub.drop_pending()
             hub.pending_remote = workspace
-            return {"pick": await hub.browse_remote(workspace, str(workspace.root))}
+            return {"pick": await hub.browse_remote(workspace, workspace.root_remote)}
         return await hub.enter_remote(client, workspace, session, args)
 
 

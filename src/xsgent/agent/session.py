@@ -2941,6 +2941,7 @@ class SessionStore:
         label: str | None = None,
         remote: str | None = None,
         session_id: str | None = None,
+        cwd_text: str | None = None,
     ) -> Session:
         """创建一个新会话，写入 meta 行，返回 Session 对象。
 
@@ -2964,10 +2965,11 @@ class SessionStore:
         # 本地时区的 ISO 时间，带时区偏移
         created_at = datetime.now().astimezone().isoformat(timespec="seconds")
         path = self.path_for(session_id)
+        stored_cwd = cwd_text if cwd_text is not None else str(cwd)
         session = Session(
             id=session_id,
             created_at=created_at,
-            cwd=str(cwd),
+            cwd=stored_cwd,
             remote=remote,
             store=self,
             path=path,
@@ -2984,7 +2986,7 @@ class SessionStore:
             "version": 1,  # 文件格式版本，方便以后升级
             "id": session_id,
             "created_at": created_at,
-            "cwd": str(cwd),
+            "cwd": stored_cwd,
             "xsgent_version": fp["xsgent_version"],
             "harness_git_sha": fp["harness_git_sha"],
         }

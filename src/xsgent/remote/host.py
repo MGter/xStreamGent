@@ -80,9 +80,15 @@ class Host:
 
     def _hello(self) -> dict[str, Any]:
         provider = self.registry.provider
+        sys_name = platform.system().lower()
+        os_key = (
+            "windows" if sys_name == "windows" else ("macos" if sys_name == "darwin" else "linux")
+        )
         return {
             "protocol": PROTOCOL_VERSION,
             "root": str(self.root),
+            "os": os_key,
+            "sep": os.sep,
             "platform": f"{platform.system()} {platform.release()}",
             "machine": platform.machine(),
             "python": platform.python_version(),
@@ -133,12 +139,28 @@ class Host:
             [entry.name, entry.is_dir()] for entry in os.scandir(folder) if not entry.is_symlink()
         ]
 
+    @staticmethod
+    def _windows_drives() -> list[str]:
+        if os.name != "nt":
+            return []
+        import string
+
+        return [
+            f"{letter}:\\" for letter in string.ascii_uppercase if os.path.isdir(f"{letter}:\\")
+        ]
+
     def _browse(self, raw: str) -> dict[str, Any]:
         """选择工作区用：任意目录的规范路径与子目录名（只有名字，不读文件，因此不限工作区内）。"""
+        drives = self._windows_drives()
+        if os.name == "nt" and not raw.strip():
+            return {"path": "", "dirs": [], "drives": drives}
         folder = (self.root / Path(raw).expanduser()).resolve()
         with os.scandir(folder) as entries:
             names = [entry.name for entry in entries if entry.is_dir()]
-        return {"path": str(folder), "dirs": sorted(names, key=str.casefold)}
+        result: dict[str, Any] = {"path": str(folder), "dirs": sorted(names, key=str.casefold)}
+        if drives:
+            result["drives"] = drives
+        return result
 
     def _read_bytes(self, raw: str, limit: int) -> str:
         path = self._inside(raw)
@@ -244,20 +266,40 @@ async def serve(host: Host, reader: asyncio.StreamReader, write: Any) -> None:
             await JOBS.close()
 
 
+async def _pump_stdin_thread(reader: asyncio.StreamReader, stream: Any) -> None:
+    """Windows 下 ProactorEventLoop 不支持 connect_read_pipe(sys.stdin)，改用后台线程按行转发。"""
+    try:
+        while True:
+            line = await asyncio.to_thread(stream.readline)
+            if not line:
+                break
+            reader.feed_data(line)
+    finally:
+        reader.feed_eof()
+
+
 async def _main_async(root: Path) -> int:
     loop = asyncio.get_running_loop()
     protocol_fd = os.dup(1)  # 协议通道：原来的 stdout
     os.dup2(2, 1)  # 之后任何写到 fd 1 的东西都进 stderr
     sys.stdout = sys.stderr
     reader = asyncio.StreamReader(limit=MAX_LINE_BYTES)
-    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    pump_task: asyncio.Task[None] | None = None
+    if os.name == "nt":
+        pump_task = asyncio.create_task(_pump_stdin_thread(reader, sys.stdin.buffer))
+    else:
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     out = os.fdopen(protocol_fd, "wb", buffering=0)
 
     async def write(data: bytes) -> None:
         await asyncio.to_thread(out.write, data)
 
     host = Host(root)
-    await serve(host, reader, write)
+    try:
+        await serve(host, reader, write)
+    finally:
+        if pump_task is not None:
+            pump_task.cancel()
     return 0
 
 

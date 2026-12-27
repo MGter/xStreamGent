@@ -87,11 +87,15 @@ class RemoteWorkspace:
         password: str | None = None,
         launcher: Launcher | None = None,
         notice: Callable[[str], None] | None = None,
+        platform: str | None = None,
     ) -> None:
+        from xsgent.remote.bundle import RemotePlatform, normalize_platform
+
         self.target = target
         self._password = password
         self._launcher = launcher
         self._notice = notice
+        self._platform: RemotePlatform | None = normalize_platform(platform)
         self._host_command: list[str] | None = None
         self.hello: dict[str, Any] = {}
         self._lock = threading.Lock()
@@ -109,6 +113,43 @@ class RemoteWorkspace:
         self._readers: set[asyncio.Task[None]] = set()
 
     # ---- 公共接口 ----------------------------------------------------------------
+
+    @property
+    def remote_os(self) -> str:
+        """远端操作系统标识：``linux`` / ``macos`` / ``windows``。"""
+        os_field = str(self.hello.get("os") or "").strip().lower()
+        if os_field in ("linux", "macos", "windows"):
+            return os_field
+        plat = str(self.hello.get("platform") or "").strip().lower()
+        if plat.startswith("windows"):
+            return "windows"
+        if plat.startswith("darwin") or plat.startswith("macos"):
+            return "macos"
+        if self._platform in ("linux", "macos", "windows"):
+            return self._platform
+        return "linux"
+
+    @property
+    def is_windows_remote(self) -> bool:
+        return self.remote_os == "windows"
+
+    @property
+    def path_sep(self) -> str:
+        return "\\" if self.is_windows_remote else "/"
+
+    def format_remote_path(self, path: Path | str) -> str:
+        """按远端平台风格序列化路径，避免 Windows 客户端把 POSIX 路径变成反斜杠。"""
+        if self.is_windows_remote:
+            return str(path).replace("/", "\\")
+        if isinstance(path, Path):
+            return path.as_posix()
+        return str(path).replace("\\", "/")
+
+    @property
+    def root_remote(self) -> str:
+        """远端工作区的规范路径字符串（严格保持远端平台分隔符）。"""
+        raw = str(self.hello.get("root") or self.target.path)
+        return self.format_remote_path(raw)
 
     @property
     def root(self) -> Path:
@@ -145,16 +186,30 @@ class RemoteWorkspace:
     def moved(self, path: str) -> RemoteWorkspace:
         """同一台机器、同样的凭据，换一个工作区目录；返回尚未连接的新对象。"""
         return RemoteWorkspace(
-            replace(self.target, path=path), password=self._password, notice=self._notice
+            replace(self.target, path=path),
+            password=self._password,
+            notice=self._notice,
+            platform=self._platform or self.remote_os,
         )
 
     async def browse(self, path: str) -> tuple[str, list[str]]:
         """远端任意目录的规范路径与子目录名（选择工作区用）。"""
+        norm = self.format_remote_path(path) if path else ""
         try:
-            data = await self.call("browse", {"path": path})
+            data = await self.call("browse", {"path": norm})
         except _RemoteCallError as exc:
-            raise RemoteError(f"无法打开目录 {path}：{exc.message}") from exc
+            raise RemoteError(f"无法打开目录 {norm or path}：{exc.message}") from exc
         return str(data["path"]), [str(name) for name in data["dirs"]]
+
+    async def browse_detail(self, path: str) -> tuple[str, list[str], list[str]]:
+        """同 browse，同时返回 Windows 远端的磁盘根列表（POSIX 远端为空）。"""
+        norm = self.format_remote_path(path) if path else ""
+        try:
+            data = await self.call("browse", {"path": norm})
+        except _RemoteCallError as exc:
+            raise RemoteError(f"无法打开目录 {norm or path}：{exc.message}") from exc
+        drives = [str(d) for d in data.get("drives") or ()]
+        return str(data["path"]), [str(name) for name in data["dirs"]], drives
 
     async def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         """在任意事件循环里调用一个远端方法。"""
@@ -204,19 +259,20 @@ class RemoteWorkspace:
     def stat(self, path: Path) -> tuple[int, int, bool, bool] | None:
         """(mtime_ns, size, 是否普通文件, 是否目录)；不存在返回 None。"""
         with _as_os_error():
-            data = self.call_sync("stat", {"path": str(path)})
+            data = self.call_sync("stat", {"path": self.format_remote_path(path)})
         if not isinstance(data, list) or len(data) < 4:
             return None
         return int(data[0]), int(data[1]), bool(data[2]), bool(data[3])
 
     def listdir(self, folder: Path) -> list[tuple[str, bool]]:
         with _as_os_error():
-            data = self.call_sync("listdir", {"path": str(folder)})
+            data = self.call_sync("listdir", {"path": self.format_remote_path(folder)})
         return [(str(name), bool(is_dir)) for name, is_dir in data]
 
     def read_bytes(self, path: Path, limit: int) -> bytes:
         with _as_os_error():
-            data = self.call_sync("read_bytes", {"path": str(path), "limit": limit})
+            params = {"path": self.format_remote_path(path), "limit": limit}
+            data = self.call_sync("read_bytes", params)
         return base64.b64decode(data)
 
     async def exec(
@@ -235,7 +291,7 @@ class RemoteWorkspace:
     def editor_argv(self, path: Path) -> list[str]:
         """在远端用 $EDITOR（没有则 vim / vi）打开文件：ssh -t 交互会话。"""
         script = (
-            f"cd {shlex.quote(str(path.parent))} && "
+            f"cd {shlex.quote(self.format_remote_path(path.parent))} && "
             "${VISUAL:-${EDITOR:-$(command -v vim || echo vi)}} "
             f"{shlex.quote(path.name)}"
         )
@@ -246,7 +302,14 @@ class RemoteWorkspace:
 
     def shell_argv(self) -> list[str]:
         """在远端工作区目录里开一个交互 shell（ssh -t，复用已有连接）；给终端面板用。"""
-        argv = self.ssh_argv(f'cd {shlex.quote(str(self.root))} && exec "${{SHELL:-/bin/sh}}" -l')
+        if self.is_windows_remote:
+            quoted = "'" + self.root_remote.replace("'", "''") + "'"
+            cmd = f"powershell -NoLogo -NoExit -Command Set-Location -LiteralPath {quoted}"
+            argv = self.ssh_argv(cmd)
+        else:
+            argv = self.ssh_argv(
+                f'cd {shlex.quote(self.root_remote)} && exec "${{SHELL:-/bin/sh}}" -l'
+            )
         argv.insert(1, "-t")
         argv.remove("-T")
         return argv
@@ -372,8 +435,12 @@ class RemoteWorkspace:
         return env
 
     def run_script(self, script: str, stdin_file: Path | None, timeout: float) -> str:
-        """同步执行一段远端 sh 脚本（部署用）。"""
-        argv = self.ssh_argv(f"sh -c {shlex.quote(script)}")
+        """同步执行一段远端 sh 脚本（POSIX 部署用）。"""
+        return self.run_raw(f"sh -c {shlex.quote(script)}", stdin_file, timeout)
+
+    def run_raw(self, command: str, stdin_file: Path | None, timeout: float) -> str:
+        """同步执行远端原始命令（不包裹 sh -c，供 Windows PowerShell 等使用）。"""
+        argv = self.ssh_argv(command)
         try:
             if stdin_file is not None:
                 with stdin_file.open("rb") as handle:
@@ -451,7 +518,15 @@ class RemoteWorkspace:
         if self._host_command is None:
             from xsgent.remote.bundle import deploy
 
-            deployment = deploy(self.run_script, notice=self._notice)
+            deployment = deploy(
+                self.run_script,
+                notice=self._notice,
+                platform=self._platform,
+                raw_ssh=self.run_raw,
+                origin=self.target.origin,
+                host_display=self.target.destination,
+            )
+            self._platform = deployment.target_os
             self.uploaded = deployment.uploaded
             self._host_command = self.ssh_argv(deployment.host_command(self.target.remote_path))
         return self._host_command

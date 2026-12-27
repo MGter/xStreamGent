@@ -360,6 +360,7 @@ class RemoteConnectRequest(SessionOpRequest):
     password: str = ""
     port: str = ""
     path: str = ""
+    platform: str = ""
     leave: str = ""
 
 

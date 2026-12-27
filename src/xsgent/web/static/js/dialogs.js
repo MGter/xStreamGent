@@ -960,19 +960,45 @@ export function remoteDialog(form, reconnect, extra = {}) {
     };
     const note = h("p.dim.prewrap");
     const submit = h("button.primary", { type: "submit" }, "连接");
+    const platformField = () => {
+      const select = h(
+        "select",
+        { name: "platform" },
+        h("option", { value: "auto" }, "自动探测（Linux / macOS 自动识别，失败时提示）"),
+        h("option", { value: "linux" }, "Linux"),
+        h("option", { value: "macos" }, "macOS"),
+        h("option", { value: "windows" }, "Windows"),
+      );
+      select.value = form?.platform || "auto";
+      return h("label", {}, h("span", {}, "远端系统"), select);
+    };
     const fields = reconnect
       ? [h("p", {}, `${reconnect.remote} ${reconnect.cwd}`), field("password", "密码", "可选；留空则用 SSH 密钥", "password")]
       : [field("host", "主机 / IP", "10.0.0.5"), field("user", "账号", "登录用户名"),
         field("password", "密码", "可选；留空则用 SSH 密钥", "password"),
-        field("port", "端口", "可选；默认 22 或 ~/.ssh/config"), field("path", "工作区", "可选；留空则连上后再选")];
-    const connect = async () => {
+        field("port", "端口", "可选；默认 22 或 ~/.ssh/config"), field("path", "工作区", "可选；留空则连上后再选"),
+        platformField()];
+    const connect = async (platformOverride = "") => {
       submit.disabled = true;
       progress = note;
       note.className = "dim prewrap";
       note.textContent = "正在连接…";
       const values = Object.fromEntries(new FormData(formNode));
+      if (platformOverride) values.platform = platformOverride;
       try {
         result = await api.call("remote.connect", { ...values, ...extra, session: reconnect?.session ?? "" });
+        if (result.choosePlatform) {
+          const picked = await chooseRemotePlatform(result.host || values.host || "", result.message || "");
+          result = null;
+          if (!picked) {
+            note.className = "dim prewrap";
+            note.textContent = "已取消选择远端系统";
+            submit.disabled = false;
+            return;
+          }
+          if (formNode.elements.platform) formNode.elements.platform.value = picked;
+          return await connect(picked);
+        }
         if (result.pick) {
           const { pick } = result;
           result = null;
@@ -993,6 +1019,25 @@ export function remoteDialog(form, reconnect, extra = {}) {
     });
     if (reconnect) connect();
     else formNode.elements[form?.user ? "password" : "host"].focus();
+  });
+}
+
+/** SSH 连通但无法自动识别对端系统时，弹出类似 VS Code 的三平台选择框并记住选择。 */
+export function chooseRemotePlatform(host, message = "") {
+  return new Promise((resolve) => {
+    const pick = (value) => () => box.close(value);
+    const box = modal("选择远端操作系统", [
+      h("p.prewrap", {}, message || `请选择 ${host || "远端主机"} 的操作系统（后续将自动记住）：`),
+    ], {
+      className: "small",
+      buttons: [
+        button("Linux", pick("linux"), "primary"),
+        button("macOS", pick("macos")),
+        button("Windows", pick("windows")),
+        button("取消", pick("")),
+      ],
+      onclose: (value) => resolve(value || ""),
+    });
   });
 }
 

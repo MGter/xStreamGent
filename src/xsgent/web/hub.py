@@ -653,7 +653,12 @@ class Hub:
                 self._open_inflight.pop(session_id, None)
 
     def _create(self, root: Path) -> Session:
-        session = self.store.create(root, remote=origin_for(root))
+        remote_ws = workspace_for(root)
+        session = self.store.create(
+            root,
+            remote=origin_for(root),
+            cwd_text=remote_ws.root_remote if remote_ws is not None else None,
+        )
         session.set_names(user_name=self.settings.user_name, agent_name=self.settings.agent_name)
         return session
 
@@ -862,11 +867,15 @@ class Hub:
                 "tokPerSec": round(latest_rate, 1) if latest_rate is not None else None,
                 "requests": len(history),
             },
-            "root": str(view.root),
+            "root": remote.root_remote if remote is not None else str(view.root),
             "workspace": (
-                f"{session.remote}{session.cwd}" if session.remote is not None else str(view.root)
+                f"{session.remote}{'' if session.cwd.startswith('/') else '/'}{session.cwd}"
+                if session.remote is not None
+                else str(view.root)
             ),
-            "place": str(view.root) if remote else shorten_path(view.root, max_chars=48),
+            "place": (
+                remote.root_remote if remote is not None else shorten_path(view.root, max_chars=48)
+            ),
             "remote": remote.target.destination if remote is not None else None,
             "sandbox": sandbox_backend_text(self._provider_for(view.root)),
             "messages": len(session.messages),
@@ -2233,12 +2242,29 @@ class Hub:
 
     @staticmethod
     async def _browse(workspace: RemoteWorkspace, path: str) -> dict[str, Any]:
-        folder, names = await workspace.browse(path)
+        import ntpath
+        import posixpath
+
+        folder, names, drives = await workspace.browse_detail(path)
+        if workspace.is_windows_remote:
+            norm = ntpath.normpath(folder) if folder else ""
+            parent = ntpath.dirname(norm) if norm else ""
+            if parent == norm:
+                parent = ""
+            res: dict[str, Any] = {
+                "path": folder,
+                "parent": parent,
+                "folders": [name for name in names if not name.startswith(".")],
+                "sep": "\\",
+            }
+            if drives:
+                res["drives"] = drives
+            return res
         return {
             "path": folder,
-            "parent": os.path.dirname(folder) or "/",
+            "parent": posixpath.dirname(folder) or "/",
             "folders": [name for name in names if not name.startswith(".")],
-            "sep": "/",  # 远端 SSH 工作区按 POSIX 路径展示
+            "sep": "/",
         }
 
     async def _enter_remote(
@@ -2262,7 +2288,7 @@ class Hub:
         session_id = session.id if session is not None else self._create(workspace.root).id
         view = await self._open(session_id)
         view.renderer.info(
-            f"已连接：{workspace.describe()}\n工作区：{workspace.root}；"
+            f"已连接：{workspace.describe()}\n工作区：{workspace.root_remote}；"
             "/remote cd 更换目录，/remote off 断开。"
         )
         return self._show(client, view, args, list_changed=session is None)

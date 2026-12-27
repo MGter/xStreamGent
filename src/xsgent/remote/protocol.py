@@ -37,6 +37,15 @@ class RemoteError(Exception):
     """连接、部署或协议层面的错误（不是工具本身的 ToolError）。"""
 
 
+class RemotePlatformRequiredError(RemoteError):
+    """SSH 已通但无法通过 POSIX sh 自动识别对端系统，需用户选择 Linux / macOS / Windows。"""
+
+    def __init__(self, message: str, *, host: str = "", origin: str = "") -> None:
+        super().__init__(message)
+        self.host = host
+        self.origin = origin
+
+
 def encode(message: dict[str, Any]) -> bytes:
     return (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -48,11 +57,23 @@ def decode(line: bytes) -> dict[str, Any]:
     return value
 
 
-def policy_to_json(policy: SandboxExecutionPolicy) -> dict[str, Any]:
+def _serialize_policy_path(path: Path, *, posix: bool | None) -> str:
+    if posix is True:
+        return path.as_posix()
+    if posix is False:
+        return str(path).replace("/", "\\")
+    return str(path)
+
+
+def policy_to_json(
+    policy: SandboxExecutionPolicy, *, posix: bool | None = None
+) -> dict[str, Any]:
     return {
         "mode": policy.mode.value,
-        "workspace_root": str(policy.workspace_root),
-        "additional_writable_roots": [str(root) for root in policy.additional_writable_roots],
+        "workspace_root": _serialize_policy_path(policy.workspace_root, posix=posix),
+        "additional_writable_roots": [
+            _serialize_policy_path(root, posix=posix) for root in policy.additional_writable_roots
+        ],
         "session_id": policy.session_id,
     }
 

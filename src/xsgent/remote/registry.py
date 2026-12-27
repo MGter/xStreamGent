@@ -52,7 +52,7 @@ def _forward(workspace: RemoteWorkspace, name: str) -> ToolHandler:
             arguments = args.model_dump_json()
         else:
             arguments = json.dumps(args, ensure_ascii=False)
-        policy = policy_to_json(context.effective_policy)
+        policy = policy_to_json(context.effective_policy, posix=not workspace.is_windows_remote)
         return await workspace.execute(name, arguments, policy)
 
     return handler

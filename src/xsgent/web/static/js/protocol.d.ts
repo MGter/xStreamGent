@@ -200,6 +200,7 @@ export interface RemoteConnectRequest {
   password?: string;
   port?: string;
   path?: string;
+  platform?: string;
   leave?: string;
 }
 
