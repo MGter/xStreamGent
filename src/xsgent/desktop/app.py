@@ -511,6 +511,11 @@ def main(argv: list[str] | None = None) -> int:
         from xsgent.agent.data_tool import run_regex_helper
 
         return run_regex_helper()
+    if raw == ["--ssh-askpass"]:
+        _ensure_streams(prefer_log=False)
+        from xsgent.remote.client import run_ssh_askpass
+
+        return run_ssh_askpass()
     if raw and raw[0] == "--sandbox-helper":
         # 冻结后的桌面 exe 充当 Windows 沙箱 helper：参数原样转交
         _ensure_streams(prefer_log=False)

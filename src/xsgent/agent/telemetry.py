@@ -83,14 +83,18 @@ def _read_git_sha_from_dir(repo_root: Path) -> str | None:
 def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
     import hashlib
     import subprocess
+    import sys
 
     from xsgent import __version__
 
-    repo_root = Path(__file__).resolve().parents[3]
-    sha = _read_git_sha_from_dir(repo_root)
+    if getattr(sys, "frozen", False):
+        return (__version__, None, False, None)
+    parents = Path(__file__).resolve().parents
+    repo_root = parents[3] if len(parents) > 3 else None
+    sha = _read_git_sha_from_dir(repo_root) if repo_root is not None else None
     dirty = False
     src_hash: str | None = None
-    if (repo_root / ".git").exists():
+    if repo_root is not None and (repo_root / ".git").exists():
         try:
             st = subprocess.run(
                 ["git", "status", "--porcelain", "--", "src/"],

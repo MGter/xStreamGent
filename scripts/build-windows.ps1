@@ -109,6 +109,14 @@ Invoke-Checked {
 if (-not (Test-Path "dist\windows\xSgent\xSgent.exe")) {
     throw "PyInstaller 产物缺失：dist\windows\xSgent\xSgent.exe"
 }
+foreach ($requiredAsset in @(
+    "dist\windows\xSgent\_internal\xsgent\__init__.py",
+    "dist\windows\xSgent\_internal\xsgent\remote\host.py"
+)) {
+    if (-not (Test-Path $requiredAsset)) {
+        throw "PyInstaller 产物缺少远端宿主源码：$requiredAsset（远程工作区连接将无法打包）"
+    }
+}
 if ($SkipInstaller) {
     Write-Host "已生成 dist\windows\xSgent\xSgent.exe"
     exit 0

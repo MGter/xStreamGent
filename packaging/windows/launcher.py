@@ -22,7 +22,9 @@ def _is_cli_invocation(executable: str | None = None) -> bool:
 
 
 def _is_internal_helper(raw: list[str]) -> bool:
-    return raw == ["--regex-helper"] or (bool(raw) and raw[0] == "--sandbox-helper")
+    return raw in (["--regex-helper"], ["--ssh-askpass"]) or (
+        bool(raw) and raw[0] == "--sandbox-helper"
+    )
 
 
 def dispatch(argv: list[str] | None = None, executable: str | None = None) -> int:

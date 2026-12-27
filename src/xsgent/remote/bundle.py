@@ -159,6 +159,9 @@ def normalized_machine(machine: str) -> str:
         raise RemoteError(f"暂不支持远端架构 {machine}（支持 x86_64、aarch64）") from exc
 
 
+_REQUIRED_BUNDLE_FILES = ("xsgent/__init__.py", "xsgent/remote/host.py")
+
+
 def _package_files() -> list[tuple[Path, str]]:
     package = Path(xsgent.__file__).resolve().parent
     files: list[tuple[Path, str]] = []
@@ -166,6 +169,14 @@ def _package_files() -> list[tuple[Path, str]]:
         if not path.is_file() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
             continue
         files.append((path, "xsgent/" + path.relative_to(package).as_posix()))
+    names = {arcname for _, arcname in files}
+    missing = [req for req in _REQUIRED_BUNDLE_FILES if req not in names]
+    if missing:
+        raise RemoteError(
+            "当前运行环境缺少 xsgent 源码文件（"
+            + "、".join(missing)
+            + "），无法打包远端宿主；请重新构建包含源码的安装包或从源码环境启动"
+        )
     return files
 
 
@@ -204,7 +215,11 @@ def app_bundle(python_version: tuple[int, int], machine: str) -> tuple[str, Path
     """xsgent 源码 + 目标平台的依赖（pydantic 必需，tree-sitter 等按本机已装的可选）；
     返回 (组件名, 本地 tar.gz 路径)。"""
     arch = normalized_machine(machine)
-    required = [f"pydantic=={importlib.metadata.version('pydantic')}"]
+    try:
+        pydantic_version = importlib.metadata.version("pydantic")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise RemoteError("当前运行环境缺少 pydantic 元数据，无法打包远端宿主依赖") from exc
+    required = [f"pydantic=={pydantic_version}"]
     optional = optional_requirements()
     digest = hashlib.sha256()
     digest.update(f"{python_version}|{arch}|{required}|{optional}".encode())
@@ -301,8 +316,8 @@ class Deployment:
         """启动宿主的远端 shell 命令；root 里的 ~ 留给宿主展开。"""
         pythonpath = f"{self.app_dir}:{self.app_dir}/deps"
         return (
-            f"PYTHONPATH={shlex.quote(pythonpath)} PYTHONNOUSERSITE=1 "
-            f"exec {shlex.quote(self.python)} -m xsgent.remote.host --root {shlex.quote(root)}"
+            f"PYTHONPATH={shlex.quote(pythonpath)} PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 "
+            f"exec {shlex.quote(self.python)} -P -m xsgent.remote.host --root {shlex.quote(root)}"
         )
 
 

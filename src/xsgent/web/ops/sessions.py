@@ -75,7 +75,7 @@ _log = get_logger(__name__)
 
 async def handle_hello(hub: Any, client: Client, req: HelloRequest) -> Any:
     del client
-    static_dir = Path(__file__).parent / "static"
+    static_dir = Path(__file__).resolve().parents[1] / "static"
     latest_mtime = 0
     with contextlib.suppress(OSError):
         for path in (

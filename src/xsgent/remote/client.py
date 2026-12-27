@@ -339,19 +339,26 @@ class RemoteWorkspace:
             base = Path(self._askpass_dir.name)
             # 脚本本身不含密码：密码只在 ssh 子进程的环境变量里
             if _is_windows():
-                py_script = base / "askpass.py"
-                py_script.write_text(
-                    (
-                        "import os, sys\n"
-                        f"sys.stdout.write(os.environ.get({PASSWORD_ENV!r}, '') + '\\n')\n"
-                    ),
-                    "utf-8",
-                )
                 cmd_script = base / "askpass.cmd"
-                cmd_script.write_text(
-                    f'@echo off\r\n"{sys.executable}" "%~dp0askpass.py"\r\n',
-                    "utf-8",
-                )
+                if getattr(sys, "frozen", False):
+                    # 冻结 exe 不能执行 .py 脚本，改走内置 --ssh-askpass 分支
+                    cmd_script.write_text(
+                        f'@echo off\r\n"{sys.executable}" --ssh-askpass\r\n',
+                        "utf-8",
+                    )
+                else:
+                    py_script = base / "askpass.py"
+                    py_script.write_text(
+                        (
+                            "import os, sys\n"
+                            f"sys.stdout.write(os.environ.get({PASSWORD_ENV!r}, '') + '\\n')\n"
+                        ),
+                        "utf-8",
+                    )
+                    cmd_script.write_text(
+                        f'@echo off\r\n"{sys.executable}" "%~dp0askpass.py"\r\n',
+                        "utf-8",
+                    )
                 self._askpass_path = cmd_script
             else:
                 script = base / "askpass.sh"
@@ -615,3 +622,10 @@ def _as_os_error() -> Iterator[None]:
         raise kind(exc.message or exc.kind) from exc
     except RemoteError as exc:
         raise OSError(str(exc)) from exc
+
+
+def run_ssh_askpass() -> int:
+    """冻结模式下的 ``--ssh-askpass`` 内部入口：将环境变量中的 SSH 密码输出到 stdout。"""
+    sys.stdout.write(os.environ.get(PASSWORD_ENV, "") + "\n")
+    sys.stdout.flush()
+    return 0

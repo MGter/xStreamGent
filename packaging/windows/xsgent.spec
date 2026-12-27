@@ -7,7 +7,7 @@
   中运行；Windows 不区分文件名大小写，不能与 ``xSgent.exe`` 同名）。
 
 一般通过 ``scripts/build-windows.ps1`` 调用，不要直接手改产物。
-- 数据文件：``xsgent`` 包内全部非 .py 资源（Web 静态页、内置 skill、桌面图标）；
+- 数据文件：``xsgent`` 包内全部源码与资源（远程工作区打包需要纯 Python 源码，以及 Web 静态页、内置 skill、桌面图标）与 pydantic 元数据；
 - 隐藏导入：uvicorn 的 loop / protocol 子模块是运行时按字符串选择的，整包收集；
 - 排除：TUI 的 textual、测试工具等桌面端用不到的包，减小体积。
 """
@@ -15,7 +15,7 @@
 import re
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 from PyInstaller.utils.win32.versioninfo import (
     FixedFileInfo,
     StringFileInfo,
@@ -87,7 +87,12 @@ a = Analysis(
     [str(ROOT / "packaging" / "windows" / "launcher.py")],
     pathex=[str(ROOT / "src")],
     binaries=[],
-    datas=collect_data_files("xsgent"),
+    datas=[
+        entry
+        for entry in collect_data_files("xsgent", include_py_files=True)
+        if "__pycache__" not in Path(entry[0]).parts and Path(entry[0]).suffix not in {".pyc", ".pyo"}
+    ]
+    + copy_metadata("pydantic"),
     # 托盘和 WebView2 后端按平台动态加载，显式引入以触发对应的 DLL 收集钩子；
     # multiprocessing.connection 承载 Windows 命名管道会话 IPC。
     hiddenimports=collect_submodules("uvicorn")
