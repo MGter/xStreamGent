@@ -6,6 +6,7 @@ import contextlib
 import json
 import threading
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -130,7 +131,7 @@ def suggestion_similarity(text: str, options: list[dict[str, Any]]) -> tuple[int
     return best_idx, round(best_ratio, 4)
 
 
-def _avg(values: list[int | float]) -> int | float | None:
+def _avg(values: Sequence[int | float]) -> int | float | None:
     if not values:
         return None
     val = sum(values) / len(values)
