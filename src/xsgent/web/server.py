@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -72,6 +73,9 @@ from xsgent.web.read_cache import (
 _log = get_logger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
+# Windows 注册表常缺少 .mjs 映射，guess_type 会退回 text/plain，浏览器对 ES 模块做严格
+# MIME 校验会直接拒绝加载，导致整页脚本不执行；这里显式登记（与平台无关，覆盖坏配置）。
+mimetypes.add_type("text/javascript", ".mjs")
 _IP_FREEBIND, _IPV6_FREEBIND = 15, 78  # linux/in.h、in6.h；标准库没有导出
 _COOKIE = "xsgent_web"
 _COOKIE_MAX_AGE = 30 * 24 * 3600
