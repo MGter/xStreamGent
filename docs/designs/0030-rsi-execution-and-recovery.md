@@ -245,7 +245,7 @@ A0–A6、B1–B3、C1–3 已按本文完成实现，新增执行策略开关�
 - A1/A2/A3/A4/A5/A6：`agent/branch/{run_trace,budget,handoff}.py`、`app/branch_recovery.py`、`agent/verification/claims.py`、`agent/{file_state_view,read_budget}.py`、`request_budget.py`，并接入会话/循环/LLM/工具链与取消归因。
 - B1/B2/B3：任务边界与证据复用、工具分组发现与交付验证门禁（`agent/verification/gate.py`、`app/audit/verification.py` 回放）、根因频次榜与成本榜（`app/audit/root_cause.py`，带 `definition_version=rsi-root-cause-v1` 与跨口径趋势断开）。
 - C1–3：Eval 关联闭环（`app/audit/eval_link.py`、`to_eval.py` 候选元数据）、动态推理档位与无进展短提示（`agent/effort_policy.py`）、R18 插话分类与显式反馈统计（`app/audit/interjection.py`、`aggregator.py`）。
-- 验证：`uv run pytest -q tests/test_architecture_contracts.py tests/test_layering.py`、新增 A/B/C 定向测试、`uv run ruff check .`、`uv run pyright` 与全量 `uv run pytest -q`。
+- 验证：`uv run pytest -q tests/test_architecture_contracts.py tests/test_layering.py` 与 A/B/C 定向测试通过、`uv run ruff check .` 0 issues、`uv run pyright` 0 errors、全量 `uv run pytest -q` 2409 passed / 5 skipped。
 
 ## 附件来源与口径
 
