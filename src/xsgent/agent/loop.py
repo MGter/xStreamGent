@@ -27,6 +27,7 @@ from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     approval_rule_for,
     command_prefix,
     is_allowed,
+    write_grant_rule_for,
 )
 from xsgent.agent.ask import AskOutcome, AskService  # 交互式提问服务（设计 0019）
 from xsgent.agent.ask_tool import (  # ask_user 内置提问工具
@@ -5521,12 +5522,14 @@ class Agent:
                 return approval_denied_message(call.name, outcome)
             mode = escalation.target
         elif write_grant is not None:
-            # 显式请求单次目录写授权（设计 0025）：Phase 1 仅 allowed-once，不走规则记忆
+            # 显式请求目录写授权（设计 0025 Phase 1–3）：支持按目录+命令前缀的会话级审批记忆
             outcome = await self._request_tool_approval(
                 call,
                 session,
                 meta,
-                rule=None,
+                rule=write_grant_rule_for(
+                    call.name, call.arguments, write_grant.display_roots
+                ),
                 reason=write_grant.justification,
                 requested_roots=write_grant.display_roots,
                 force_ask=force_ask,

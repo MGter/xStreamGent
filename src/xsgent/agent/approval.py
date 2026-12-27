@@ -144,6 +144,27 @@ def approval_rule_for(
     return f"{tool_name}{target}"
 
 
+def write_grant_rule_for(
+    tool_name: str, arguments: str, requested_roots: tuple[str, ...]
+) -> str | None:
+    """为作用域化目录写授权生成会话级审批记忆规则（设计 0025 Phase 3）。
+
+    规则格式：``工具名@roots(<排序后目录列表>)[:命令前缀]``；
+    ``run_command`` 绑定命令前缀，防止放行某目录后任意命令都绕过审批。
+    """
+    if not requested_roots:
+        return None
+    roots_key = ",".join(sorted(set(requested_roots)))
+    if tool_name == "run_command":
+        try:
+            command = json.loads(arguments or "{}").get("command", "")
+        except (json.JSONDecodeError, AttributeError):
+            return None
+        prefix = command_prefix(command) if isinstance(command, str) else ""
+        return f"run_command@roots({roots_key}):{prefix}" if prefix else None
+    return f"{tool_name}@roots({roots_key})"
+
+
 @dataclass(frozen=True)
 class ApprovalRequest:
     """一次只读的同进程权限询问。"""

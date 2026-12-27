@@ -249,3 +249,21 @@ async def test_approval_service_audits_writable_roots_and_respects_never(tmp_pat
         assert await svc.request(req2) is ApprovalOutcome.REJECTED
     finally:
         svc.end_turn()
+
+
+def test_phase3_write_grant_rule_for_and_session_memory() -> None:
+    from xsgent.agent.approval import write_grant_rule_for
+
+    r1 = write_grant_rule_for("write_file", '{"path": "out/a.txt"}', ("out",))
+    assert r1 == "write_file@roots(out)"
+
+    # 目录顺序归一化
+    r2 = write_grant_rule_for("write_file", "{}", ("b", "a", "a"))
+    assert r2 == "write_file@roots(a,b)"
+
+    # run_command 绑定命令前缀，防止不同命令复用
+    r3 = write_grant_rule_for("run_command", '{"command": "pytest -q"}', ("out",))
+    r4 = write_grant_rule_for("run_command", '{"command": "rm -rf out"}', ("out",))
+    assert r3 == "run_command@roots(out):pytest -q"
+    assert r4 == "run_command@roots(out):rm"
+    assert r3 != r4
