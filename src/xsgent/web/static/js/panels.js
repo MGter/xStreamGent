@@ -179,7 +179,7 @@ const scheduleToggleHead = h("button.side-section-toggle", {
     schedulesOpen = store("schedules-open", !schedulesOpen);
     drawSchedules();
   },
-}, h("span.side-section-label", {}, "定时任务"), scheduleCount, scheduleChevron);
+}, h("span.side-section-icon", { ariaHidden: "true" }, icon("clock")), h("span.side-section-label", {}, "定时任务"), scheduleCount, scheduleChevron);
 const scheduleBox = h("div.side-section.side-schedule", {},
   h("div.side-section-head", {}, scheduleToggleHead, scheduleAddBtn),
   scheduleList);
@@ -271,7 +271,7 @@ const pinnedToggleHead = h("button.side-section-toggle", {
     pinnedOpen = store("pinned-open", !pinnedOpen);
     drawPinned();
   },
-}, h("span.side-section-label", {}, "置顶"), pinnedCount, pinnedChevron);
+}, h("span.side-section-icon", { ariaHidden: "true" }, icon("pin")), h("span.side-section-label", {}, "置顶"), pinnedCount, pinnedChevron);
 const pinnedBox = h("div.side-section.side-pinned", {},
   h("div.side-section-head", {}, pinnedToggleHead),
   pinnedList);
@@ -388,9 +388,43 @@ function drawPinned() {
 drawPinned();
 
 let projectsOpen = store("projects-open") ?? true;
+let visibleCollapsibleWorkspaces = [];
 const projectsHeadLabel = h("span.side-section-label", {}, "项目");
 const projectsCount = h("span.side-section-count");
 const projectsChevron = h("span.side-section-chevron", { ariaHidden: "true" }, icon("chevron"));
+const collapseAllProjectsBtn = iconButton("foldAll", "全部收起项目文件夹", (event) => {
+  event.stopPropagation();
+  if (sessionView.sort !== "workspace" || !visibleCollapsibleWorkspaces.length) return;
+  if (!projectsOpen) {
+    projectsOpen = store("projects-open", true);
+    syncProjectsSection();
+  }
+  collapsed ??= new Set(state.hello?.collapsed ?? []);
+  const allCollapsed = visibleCollapsibleWorkspaces.every((ws) => collapsed.has(ws));
+  const nextCollapsed = !allCollapsed;
+  for (const ws of visibleCollapsibleWorkspaces) {
+    const isClosed = collapsed.has(ws);
+    if (nextCollapsed && !isClosed) {
+      collapsed.add(ws);
+      attempt(api.call("workspaces.collapse", { workspace: ws, collapsed: true }));
+    } else if (!nextCollapsed && isClosed) {
+      collapsed.delete(ws);
+      attempt(api.call("workspaces.collapse", { workspace: ws, collapsed: false }));
+    }
+  }
+  drawSessions();
+}, "side-section-action");
+function syncCollapseAllBtn() {
+  const show = sessionView.sort === "workspace" && visibleCollapsibleWorkspaces.length > 0;
+  collapseAllProjectsBtn.hidden = !show;
+  if (!show) return;
+  collapsed ??= new Set(state.hello?.collapsed ?? []);
+  const allCollapsed = visibleCollapsibleWorkspaces.every((ws) => collapsed.has(ws));
+  collapseAllProjectsBtn.replaceChildren(icon(allCollapsed ? "unfoldAll" : "foldAll"));
+  const tip = allCollapsed ? "全部展开项目文件夹" : "全部收起项目文件夹（仅看文件夹）";
+  collapseAllProjectsBtn.title = tip;
+  collapseAllProjectsBtn.setAttribute("aria-label", tip);
+}
 const projectsToggleHead = h("button.side-section-toggle", {
   type: "button",
   ariaExpanded: String(projectsOpen),
@@ -398,9 +432,9 @@ const projectsToggleHead = h("button.side-section-toggle", {
     projectsOpen = store("projects-open", !projectsOpen);
     syncProjectsSection();
   },
-}, projectsHeadLabel, projectsCount, projectsChevron);
+}, h("span.side-section-icon", { ariaHidden: "true" }, icon("folder")), projectsHeadLabel, projectsCount, projectsChevron);
 const projectsBox = h("div.side-section.side-projects" + (!projectsOpen ? ".collapsed" : ""), {},
-  h("div.side-section-head", {}, projectsToggleHead, viewMenu),
+  h("div.side-section-head", {}, projectsToggleHead, collapseAllProjectsBtn, viewMenu),
   sessionList);
 function syncProjectsSection(countText = null) {
   projectsBox.classList.toggle("collapsed", !projectsOpen);
@@ -678,6 +712,8 @@ function drawSessions() {
     `${row.title} ${row.workspace}`.toLowerCase().includes(sessionView.filter));
   let renderedGroups = 0;
   if (sessionView.sort === "time") {
+    visibleCollapsibleWorkspaces = [];
+    syncCollapseAllBtn();
     let last = "";
     sessionList.replaceChildren(...rows.flatMap((row) => {
       const period = periodOf(row.updated);
@@ -728,6 +764,8 @@ function drawSessions() {
         workspaceOrder = saved;
       }
     };
+    visibleCollapsibleWorkspaces = orderedKeys.filter((ws) => (groups.get(ws)?.length ?? 0) > 0);
+    syncCollapseAllBtn();
     sessionList.replaceChildren(...orderedKeys.flatMap((workspace) => {
       const members = groups.get(workspace) ?? [];
       const closed = collapsed.has(workspace);

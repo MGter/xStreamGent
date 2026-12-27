@@ -5253,3 +5253,31 @@ html[data-skin="p5r"] .audit-choice-funnel-num {
 html[data-skin="p5r"] .donut-center-val {
   fill: #ffd60a;
 }
+
+/* 统一左右侧栏分区标题图标风格（13.5px 线性 SVG） */
+.side-section-icon,
+.ov-heading-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  color: var(--dim);
+  opacity: .9;
+}
+.side-section-icon .icon svg,
+.ov-heading-icon .icon svg {
+  width: 13.5px;
+  height: 13.5px;
+  stroke-width: 1.75;
+}
+.side-section-toggle:hover .side-section-icon,
+.ov-heading-toggle:hover .ov-heading-icon {
+  color: var(--fg);
+  opacity: 1;
+}
+.ov-heading-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}

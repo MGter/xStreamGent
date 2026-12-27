@@ -625,6 +625,7 @@ export class Inspector {
       return h("div.ov-group.ov-metrics-group", {},
         h("div.ov-heading", {},
           h("span.ov-metrics-title", {},
+            h("span.ov-heading-icon", { ariaHidden: "true" }, icon("metrics")),
             h("span", {}, "会话统计"),
             liveRate > 0 ? h("span.live-pill", {}, `⚡ ${fmtRate(liveRate)}`) : null),
           h("button.ov-heading-link", {
@@ -652,7 +653,7 @@ export class Inspector {
       );
       if (quickItems.length) {
         sections.push(h("div.ov-group.ov-quick-group", {},
-          h("div.ov-heading", {}, h("span", {}, "工具面板"), h("span.ov-count", {}, String(quickItems.length))),
+          h("div.ov-heading", {}, h("span.ov-heading-title", {}, h("span.ov-heading-icon", { ariaHidden: "true" }, icon("overview")), h("span", {}, "工具面板")), h("span.ov-count", {}, String(quickItems.length))),
           h("div.ov-box.ov-quick-grid", {}, ...quickItems.map((item) => {
             let meta = "";
             if (this.hasOpen(item.id)) meta = "已打开";
@@ -670,7 +671,7 @@ export class Inspector {
 
       if (needle && fileHits.length) {
         sections.push(h("div.ov-group", {},
-          h("div.ov-heading", {}, h("span", {}, "文件"), h("span.ov-count", {}, String(fileHits.length))),
+          h("div.ov-heading", {}, h("span.ov-heading-title", {}, h("span.ov-heading-icon", { ariaHidden: "true" }, icon("file")), h("span", {}, "文件")), h("span.ov-count", {}, String(fileHits.length))),
           h("div.ov-box", {}, ...fileHits.map((hit) =>
             h("button.ov-box-row.ov-file-row", {
               type: "button",
@@ -1099,6 +1100,7 @@ export class Inspector {
           },
         },
         h("span.ov-heading-chevron", { ariaHidden: "true" }, icon("chevron")),
+        h("span.ov-heading-icon", { ariaHidden: "true" }, icon("clock")),
         h("span", {}, "最近任务"));
 
         const expandMoreLink = !recentState.isCollapsed && !needle && recentState.canExpandMore
@@ -1155,7 +1157,7 @@ export class Inspector {
       const goal = state.meta?.goal;
       if (goal && (!needle || `${goal.text} 目标 goal`.toLowerCase().includes(needle))) {
         sections.push(h("div.ov-group", {},
-          h("div.ov-heading", {}, h("span", {}, "目标"), h("span.ov-count", {}, "1")),
+          h("div.ov-heading", {}, h("span.ov-heading-title", {}, h("span.ov-heading-icon", { ariaHidden: "true" }, icon("target")), h("span", {}, "目标")), h("span.ov-count", {}, "1")),
           h("div.ov-goal", {},
             h("div.ov-goal-head", {}, icon("target"), h("span", {}, goal.status), goal.detail ? h("span.dim", {}, `· ${goal.detail}`) : null),
             h("div", {}, goal.text))));
