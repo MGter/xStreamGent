@@ -1557,7 +1557,10 @@ assert.equal(vFew.countText, "2/3");
   let requests = 0;
   apiMod.api.call = async () => { requests++; return { items: [] }; };
   subagents.showSubagents(rows, panel);
-  assert.deepEqual(all("sa-mode-btn").map((btn) => btn.children[0]), ["指挥台", "分支树"]);
+  assert.deepEqual(
+    all("sa-mode-btn").map((btn) => btn.children[0]),
+    ["指挥台", "分支树", "工作树"],
+  );
   assert.equal(all("sa-topo-master-count")[0].textContent, "2");
   assert.equal(all("sa-topo-svg")[0].children.length, 2);
   const [a, b] = all("sa-topo-node");
@@ -1668,12 +1671,13 @@ console.log("node-unit-ok");
     for snippet in (
         '["dsh", "指挥台"]',
         '["tree", "分支树"]',
+        '["worktrees", "工作树"]',
         'import { renderSessionTree } from "./session_tree.js"',
         "renderSessionTree(ctrl.treeEl, null)",
         "export function refreshSubagentTree",
     ):
         assert snippet in subagents_src, f"subagents.js 缺少 {snippet}"
-    assert "worktree.tree" not in subagents_src
+    assert 'api.call("worktree.tree"' in subagents_src
     assert "export function refreshSubagentTree" in panels_src
     assert "refreshSubagentTree(agentsPanel)" in app_src
     reduced_idx = css.rfind("@media (prefers-reduced-motion: reduce)")

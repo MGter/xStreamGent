@@ -33,6 +33,15 @@ export interface AvatarSetRequest {
   dataUrl?: string;
 }
 
+export interface BranchTakeoverRequest {
+  session?: string;
+  handoffId?: string;
+  worktreeId?: string;
+  childId?: string;
+  precheckOnly?: boolean;
+  explicitBudgetMs?: number | null;
+}
+
 export interface CompleteRequest {
   session?: string;
   line?: string;
@@ -501,7 +510,8 @@ export interface WorktreeTreeResponse {
   message?: string | null;
   main?: { ref: string; head: string; detached: boolean; commits: { sha: string; short: string; subject: string; ts: number; isMerge: boolean }[] } | null;
   hiddenCount?: number;
-  branches?: { worktreeId: string; branch: string; state: string; baseCommit: string; headCommit: string | null; baseSource: string; baseIsSynthetic: boolean; forkPoint: string | null; forkInWindow: boolean; dirty: boolean; dirtyFiles: string[]; commitsUnavailable: boolean; omittedCommits: number; commits: { sha: string; short: string; subject: string; ts: number; isMerge: boolean }[]; sessionId: string | null; inCurrentSession: boolean; childId: string | null; taskId: string | null; label: string; writeScopes: string[]; appliedMainHead: string | null; appliedMainHeadInferred: boolean; appliedCheckpoint: Record<string, unknown> | null; changedFiles: number; linesAdded: number; linesDeleted: number; overlaps: boolean; dirtyOverlaps: string[]; siblingOverlaps: string[]; createdAt: string }[];
+  pruneCandidates?: number;
+  branches?: { worktreeId: string; branch: string; state: string; baseCommit: string; headCommit: string | null; baseSource: string; baseIsSynthetic: boolean; forkPoint: string | null; forkInWindow: boolean; dirty: boolean; dirtyFiles: string[]; commitsUnavailable: boolean; omittedCommits: number; commits: { sha: string; short: string; subject: string; ts: number; isMerge: boolean }[]; sessionId: string | null; inCurrentSession: boolean; childId: string | null; taskId: string | null; label: string; writeScopes: string[]; appliedMainHead: string | null; appliedMainHeadInferred: boolean; appliedCheckpoint: Record<string, unknown> | null; changedFiles: number; linesAdded: number; linesDeleted: number; overlaps: boolean; dirtyOverlaps: string[]; siblingOverlaps: string[]; compositionCheck?: Record<string, unknown> | null; createdAt: string }[];
 }
 
 export interface ItemEvent {
@@ -696,7 +706,8 @@ export interface WorktreesEvent {
   type: "worktrees";
   session?: string | null;
   rev?: number | null;
-  rows: unknown[];
+  action?: string;
+  rows?: unknown[];
   [key: string]: unknown;
 }
 
@@ -706,6 +717,7 @@ export interface OpRequestMap {
   "audit.context_diff": AuditContextDiffRequest;
   "avatar.clear": AvatarClearRequest;
   "avatar.set": AvatarSetRequest;
+  "branch.takeover": BranchTakeoverRequest;
   "complete": CompleteRequest;
   "files.inspect": FilesInspectRequest;
   "files.list": FilesListRequest;
@@ -769,7 +781,6 @@ export interface OpRequestMap {
   "workspaces.reorder": WorkspacesReorderRequest;
   "worktree": WorktreeRequest;
   "worktree.tree": WorktreeTreeRequest;
-  "branch.takeover": { session?: string; handoffId?: string; worktreeId?: string; childId?: string; precheckOnly?: boolean; explicitBudgetMs?: number | null };
 }
 
 export interface OpResponseMap {
@@ -778,6 +789,7 @@ export interface OpResponseMap {
   "audit.context_diff": unknown;
   "avatar.clear": AvatarsResponse;
   "avatar.set": AvatarsResponse;
+  "branch.takeover": unknown;
   "complete": Record<string, string>[];
   "files.inspect": unknown;
   "files.list": FilesListResponse;
@@ -841,7 +853,6 @@ export interface OpResponseMap {
   "workspaces.reorder": string[];
   "worktree": WorktreeResponse;
   "worktree.tree": WorktreeTreeResponse;
-  "branch.takeover": Record<string, unknown>;
 }
 
 export type ServerEvent =
