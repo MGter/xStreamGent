@@ -672,8 +672,13 @@ def create_app(
             from xsgent.app.audit import parse_since_days
 
             since = request.query_params.get("since", "30d")
-            days = None if since == "all" else parse_since_days(since)
-            data = await asyncio.to_thread(build_user_choice_audit, days=days)
+            session_id = request.query_params.get("session", "").strip()
+            days = None if (session_id or since == "all") else parse_since_days(since)
+            data = await asyncio.to_thread(
+                build_user_choice_audit,
+                days=days,
+                session_id=session_id or None,
+            )
             return JSONResponse(data)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -684,12 +689,24 @@ def create_app(
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
             from xsgent.agent.choices import load_choice_history
-            from xsgent.agent.trace_audit import build_lifecycle_traces_audit
+            from xsgent.agent.trace_audit import (
+                build_lifecycle_traces_audit,
+                load_global_trace,
+            )
             from xsgent.app.audit import parse_since_days
 
             since = request.query_params.get("since", "30d")
-            days = None if since == "all" else parse_since_days(since)
             session_id = request.query_params.get("session", "").strip()
+            session_only = request.query_params.get("session_only", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            days = (
+                None
+                if (since == "all" or (session_id and session_only))
+                else parse_since_days(since)
+            )
 
             def _build() -> dict[str, Any]:
                 sess_events = (
@@ -697,6 +714,18 @@ def create_app(
                     if session_id and hub.store.exists(session_id)
                     else []
                 )
+                if session_id and session_only:
+                    scoped_global = [
+                        ev
+                        for ev in load_global_trace(since_days=None)
+                        if str(ev.get("session_id") or "") == session_id
+                    ]
+                    return build_lifecycle_traces_audit(
+                        session_events=sess_events,
+                        choice_events=load_choice_history(days=None, session_id=session_id),
+                        global_events=scoped_global,
+                        since_days=None,
+                    )
                 return build_lifecycle_traces_audit(
                     session_events=sess_events,
                     choice_events=load_choice_history(days=days),

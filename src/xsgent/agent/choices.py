@@ -249,6 +249,7 @@ def record_user_choice(
 def load_choice_history(
     *,
     days: float | None = None,
+    session_id: str | None = None,
     history_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """读取本地 choice-history.jsonl，按时间倒序返回（可选按最近 N 天过滤）。"""
@@ -271,6 +272,8 @@ def load_choice_history(
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(obj, dict) or obj.get("type") != "user/choice":
+                    continue
+                if session_id and str(obj.get("session_id") or "") != session_id:
                     continue
                 if cutoff is not None:
                     dt = _parse_iso(obj.get("at"))
@@ -296,18 +299,21 @@ def _median_ms(values: list[int]) -> int | None:
 def build_user_choice_audit(
     *,
     days: float | None = None,
+    session_id: str | None = None,
     history_path: Path | None = None,
     recent_limit: int = 50,
 ) -> dict[str, Any]:
-    """汇总跨会话用户偏好审计指标（KPI、五视角评分表、偏好画像与明细流水）。"""
-    records = load_choice_history(days=days, history_path=history_path)
+    """汇总用户指纹审计指标（支持跨会话时间窗或单会话作用域）。"""
+    records = load_choice_history(days=days, session_id=session_id, history_path=history_path)
     total = len(records)
 
     buckets: dict[str, list[dict[str, Any]]] = {k: [] for k in (*DIRECTION_ORDER, "custom")}
     latencies: list[int] = []
     picked_count = 0
     extended_count = 0
+    rewritten_count = 0
     custom_count = 0
+    ignored_count = 0
     stale_latency_count = 0
 
     for rec in records:
@@ -320,6 +326,10 @@ def build_user_choice_audit(
             picked_count += 1
         elif outcome == "extended":
             extended_count += 1
+        elif outcome == "rewritten":
+            rewritten_count += 1
+        elif outcome == "ignored":
+            ignored_count += 1
         elif outcome == "custom" or d == "custom":
             custom_count += 1
         raw_dwell = rec.get("active_dwell_ms")
@@ -426,9 +436,12 @@ def build_user_choice_audit(
     return {
         "days": days,
         "total": total,
+        "session_id": session_id or None,
         "picked_count": picked_count,
         "extended_count": extended_count,
+        "rewritten_count": rewritten_count,
         "custom_count": custom_count,
+        "ignored_count": ignored_count,
         "custom_rate": round((custom_count / total) * 100, 1) if total else 0.0,
         "avg_latency_ms": round(sum(latencies) / len(latencies)) if latencies else None,
         "median_latency_ms": _median_ms(latencies),

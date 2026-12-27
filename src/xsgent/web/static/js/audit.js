@@ -78,15 +78,17 @@ export async function fetchMultiAuditData(since = "14d", archetype = "", { refre
   return _dedupJsonFetch(`/api/audit/multi?${q.toString()}`, "读取跨会话统计失败");
 }
 
-export async function fetchChoicesAuditData(since = "30d") {
-  const q = new URLSearchParams({ since });
-  return _dedupJsonFetch(`/api/audit/choices?${q.toString()}`, "读取用户偏好审计失败");
-}
-
-export async function fetchTracesAuditData(since = "30d", sessionId = "") {
+export async function fetchChoicesAuditData(since = "30d", sessionId = "") {
   const q = new URLSearchParams({ since });
   if (sessionId) q.set("session", sessionId);
-  return _dedupJsonFetch(`/api/audit/traces?${q.toString()}`, "读取运行轨迹审计失败");
+  return _dedupJsonFetch(`/api/audit/choices?${q.toString()}`, "读取用户指纹审计失败");
+}
+
+export async function fetchTracesAuditData(since = "30d", sessionId = "", sessionOnly = false) {
+  const q = new URLSearchParams({ since });
+  if (sessionId) q.set("session", sessionId);
+  if (sessionId && sessionOnly) q.set("session_only", "1");
+  return _dedupJsonFetch(`/api/audit/traces?${q.toString()}`, "读取内核健康审计失败");
 }
 
 export async function fetchAuditCompare(params = {}) {
@@ -1980,6 +1982,24 @@ function renderMulti(multi, state) {
     )
   );
 
+  // 默认展示：全模型均值 6 维调优诊断六边形雷达图
+  if (modelNames.length) {
+    const radarCohort = buildRadarCohort(details);
+    const avgAxes = radarCohort.baseline || radarCohort.models[modelNames[0]] || null;
+    if (avgAxes) {
+      const avgLabel = radarCohort.modelCount >= 2 ? "全模型均值" : `全模型均值（${modelNames[0]}）`;
+      root.append(
+        h(
+          "section.audit-card",
+          {},
+          h("h4", {}, `六维调优诊断（${avgLabel}）`),
+          h("div.dim.audit-meta", { style: "margin-bottom:6px" }, "点击上方模型标签或下方模型行，可将单模型叠加到全模型均值虚线基准上对照。"),
+          makeBehaviorRadar(avgAxes, { modelLabel: avgLabel, baseline: null })
+        )
+      );
+    }
+  }
+
   // 模型横向对比（每模型一行，点击行下钻）
   if (modelNames.length) {
     root.append(
@@ -2040,17 +2060,15 @@ function renderMulti(multi, state) {
       h(
         "section.audit-card",
         {},
-        h("h4", {}, "结果质量与上下文 ROI 摘要"),
+        h("h4", {}, "LLM 结果质量与可靠性摘要"),
         makeMiniKpis([
           ["验证覆盖率", fmtPct(ocS.verify_coverage_rate)],
           ["首次验证通过", fmtPct(ocS.first_pass_verify_rate)],
           ["Churn", fmtRatioX(ocS.churn_ratio)],
-          ["压缩后重读", fmtPct(cxS.post_compaction_reread_rate)],
           ["未消费读取", fmtPct(cxS.wasted_read_rate)],
-          ["过滤净省 tok", Number(flS.est_saved_tokens || 0).toLocaleString()],
           ["符号采纳率", fmtPct(dsS.symbol_adoption_rate)],
           ["估算均偏", biasTxt],
-          ["重试 / 截断", `${lrS.total_retry_count || 0} / ${truncTotal}`],
+          ["重试 / length 截断", `${lrS.total_retry_count || 0} / ${truncTotal}`],
         ])
       )
     );
@@ -2429,7 +2447,9 @@ function renderChoiceRadarSvg(directions) {
       "font-size": "11.5",
       "font-weight": isP5 ? "800" : "600",
     });
-    lbl.textContent = byKey.get(k)?.label || k;
+    const item = byKey.get(k);
+    const plain = item?.label || k;
+    lbl.textContent = isP5 && item?.icon ? `${item.icon} ${plain}` : plain;
     svg.append(lbl);
   });
   const dataPts = counts.map((cnt, i) => pt(i, maxR * (cnt > 0 ? Math.max(0.2, cnt / maxVal) : 0.1)));
@@ -2452,7 +2472,7 @@ function renderChoiceRadarSvg(directions) {
   return svg;
 }
 
-function renderTraces(data) {
+function renderTraces(data, st) {
   const pct = (v) => (v == null ? "—" : `${(Number(v) * 100).toFixed(0)}%`);
   const ms = (v) => (v == null ? "—" : v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${Math.round(v)}ms`);
   const s = data?.suggestions || {};
@@ -2464,23 +2484,30 @@ function renderTraces(data) {
   const sch = data?.schedules || {};
   const rem = data?.remote_and_sandbox || {};
 
+  // 压缩后重读率由内核健康统一归属（若已加载同作用域的会话/跨会话数据则直接带出）
+  const compReread = st?.scope === "session"
+    ? st?.singleData?.context_roi?.post_compaction_reread_rate
+    : st?.multiData?.context_roi_summary?.post_compaction_reread_rate;
+
   const kpis = h("div.audit-kpi-grid", {},
-    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "建议曝光 / 采纳率"), h("div.audit-kpi-val", {}, `${s.shown ?? 0} / ${pct(s.adopt_rate)}`)),
-    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "改写 / 忽略"), h("div.audit-kpi-val", {}, `${s.rewritten ?? 0} / ${s.ignored ?? 0}`)),
-    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "上下文压缩"), h("div.audit-kpi-val", {}, `${c.count ?? 0} 次`)),
-    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "截断 / 输出过滤"), h("div.audit-kpi-val", {}, `${t.read_budget_capped_count ?? 0} / ${t.output_filtered_count ?? 0}`)),
-    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "推理升档"), h("div.audit-kpi-val", {}, `${e.escalations ?? 0} / ${e.total ?? 0}`)),
+    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "上下文压缩"), h("div.audit-kpi-val", {}, `${c.count ?? 0} 次`), compReread != null ? h("div.dim.audit-meta", {}, `压缩后重读 ${pct(compReread)}`) : null),
+    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "截断 / 输出过滤"), h("div.audit-kpi-val", {}, `${t.read_budget_capped_count ?? 0} / ${t.output_filtered_count ?? 0}`), h("div.dim.audit-meta", {}, `截断后回读 ${pct(t.reread_after_cap_rate)}`)),
+    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "推理升档策略"), h("div.audit-kpi-val", {}, `${e.escalations ?? 0} / ${e.total ?? 0}`)),
     h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "MCP 检索 / 解析"), h("div.audit-kpi-val", {}, `${m.searches ?? 0} / ${m.resolutions ?? 0}`)),
-    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "会话恢复"), h("div.audit-kpi-val", {}, `${r.attempts ?? 0} 次`)),
+    h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "异常恢复"), h("div.audit-kpi-val", {}, `${r.attempts ?? 0} 次`)),
     h("div.audit-kpi-card", {}, h("div.audit-kpi-label", {}, "定时触发 / 远端连接"), h("div.audit-kpi-val", {}, `${sch.triggered ?? 0} / ${rem.remote_connects ?? 0}`)),
   );
 
+  const compMetric = compReread != null
+    ? `均耗时 ${ms(c.avg_duration_ms)} · 重读 ${pct(compReread)}`
+    : `均耗时 ${ms(c.avg_duration_ms)}`;
+
   const rows = [
-    ["建议曝光与改写", `曝光 ${s.shown ?? 0} · 采纳 ${s.picked ?? 0} · 改写 ${s.rewritten ?? 0} · 自主 ${s.custom ?? 0} · 忽略 ${s.ignored ?? 0}`, s.avg_similarity != null ? `均相似度 ${pct(s.avg_similarity)}` : "—"],
-    ["上下文压缩", `共 ${c.count ?? 0} 次 · 压缩 ${c.summarized_messages ?? 0} 条 · 保留 ${c.kept_messages ?? 0} 条`, `均耗时 ${ms(c.avg_duration_ms)}`],
-    ["截断与输出过滤", `输出过滤 ${t.output_filtered_count ?? 0} · 读取预算截断 ${t.read_budget_capped_count ?? 0} · 节省 ${t.chars_saved ?? 0} 字符`, `回读率 ${pct(t.reread_after_cap_rate)}`],
+    ["上下文压缩", `共 ${c.count ?? 0} 次 · 压缩 ${c.summarized_messages ?? 0} 条 · 保留 ${c.kept_messages ?? 0} 条`, compMetric],
+    ["截断与输出过滤", `输出过滤 ${t.output_filtered_count ?? 0} · 读取预算截断 ${t.read_budget_capped_count ?? 0} · 节省 ${t.chars_saved ?? 0} 字符`, `截断后回读 ${pct(t.reread_after_cap_rate)}`],
     ["推理档位策略", `评估 ${e.total ?? 0} · 升档 ${e.escalations ?? 0} · 实际生效 ${e.applied ?? 0}`, "—"],
     ["MCP 工具发现", `检索 ${m.searches ?? 0} · 发现工具 ${m.total_tools_found ?? 0} · 解析调用 ${m.resolutions ?? 0}`, `失败 ${m.failures ?? 0}`],
+    ["建议器管道", `触发曝光 ${s.shown ?? 0} 次（用户采纳漏斗归属「用户指纹」）`, s.avg_similarity != null ? `均相似度 ${pct(s.avg_similarity)}` : "—"],
     ["异常恢复", `尝试 ${r.attempts ?? 0} · 修复悬挂调用 ${r.dangling_calls_repaired ?? 0} · 未知 ${r.unknown_calls ?? 0}`, "—"],
     ["定时任务", `触发 ${sch.triggered ?? 0} · 完成 ${sch.completed ?? 0} · 跳过 ${sch.skipped ?? 0} · 失败 ${sch.failed ?? 0}`, `均漂移 ${ms(sch.avg_drift_ms)}`],
     ["远端与沙箱", `远端连接 ${rem.remote_connects ?? 0}（失败 ${rem.remote_failures ?? 0}）· 沙箱初始化 ${rem.sandbox_inits ?? 0}`, `均连接 ${ms(rem.remote_avg_connect_ms)}`],
@@ -2488,7 +2515,7 @@ function renderTraces(data) {
 
   const table = h("div.audit-table-wrap", {},
     h("table.audit-table", {},
-      h("thead", {}, h("tr", {}, h("th", {}, "链路环节"), h("th", {}, "轨迹摘要"), h("th", {}, "关键指标"))),
+      h("thead", {}, h("tr", {}, h("th", {}, "Harness 子系统"), h("th", {}, "处理链路摘要"), h("th", {}, "健康指标"))),
       h("tbody", {}, ...rows.map(([name, summary, metric]) =>
         h("tr", {}, h("td", {}, name), h("td", {}, summary), h("td", {}, metric))
       ))
@@ -2515,10 +2542,25 @@ function renderChoices(data, st) {
 
   root.append(
     h("div.audit-choice-kpis", {},
-      kpi("累计决策记录", String(total), `偏好画像：${data?.persona || "待观察"}`),
+      kpi("累计决策记录", String(total), `指纹画像：${data?.persona || "待观察"}`),
       kpi("主导视角", top ? (isP5 ? `${top.icon} ${top.label}` : top.label) : "待采样", top ? `占比 ${top.share}%` : "选择一次建议即可生成"),
-      kpi("决策耗时（中位数 P50）", avgLat, "从选项出现到提交"),
-      kpi("自定义输入率", customRate, `跳出建议自行输入 ${data?.custom_count || 0} 次`))
+      kpi("决策耗时（中位数 P50）", avgLat, "仅计可见时长 · 已剔除 >2m"),
+      kpi("点选后补充 / 自主", `${data?.extended_count || 0} / ${data?.custom_count || 0}`, `自主输入率 ${customRate}`))
+  );
+
+  const funnelItems = [
+    [isP5 ? "★ 直接采纳" : "直接采纳", data?.picked_count || 0],
+    [isP5 ? "✦ 点选补充" : "点选补充", data?.extended_count || 0],
+    [isP5 ? "✎ 手打改写" : "手打改写", data?.rewritten_count || 0],
+    [isP5 ? "◆ 自主输入" : "自主输入", data?.custom_count || 0],
+    [isP5 ? "× 忽略" : "忽略", data?.ignored_count || 0],
+  ];
+  root.append(
+    h("div.audit-choice-funnel", {},
+      ...funnelItems.map(([lbl, num]) =>
+        h("div.audit-choice-funnel-item", {},
+          h("div.audit-choice-funnel-num", {}, String(num)),
+          h("div.audit-choice-funnel-lbl", {}, lbl))))
   );
 
   const radarCard = h("div.audit-card.audit-choice-card", {},
@@ -2561,9 +2603,10 @@ function renderChoices(data, st) {
 
   const recent = Array.isArray(data?.recent) ? data.recent : [];
   const activeFilter = st.choiceFilter || "all";
+  const iconByDir = new Map(dirs.map((d) => [d.key, d.icon || ""]));
   const filterBtns = [
     { key: "all", label: `全部 (${total})` },
-    ...dirs.map((d) => ({ key: d.key, label: `${d.label} (${d.count || 0})` })),
+    ...dirs.map((d) => ({ key: d.key, label: `${isP5 && d.icon ? `${d.icon} ` : ""}${d.label} (${d.count || 0})` })),
   ].map((f) =>
     h("button.audit-choice-filter" + (activeFilter === f.key ? ".active" : ""), {
       type: "button",
@@ -2583,7 +2626,11 @@ function renderChoices(data, st) {
         const lat = rec.latency_ms != null ? `${(rec.latency_ms / 1000).toFixed(1)}s` : "";
         return h("div.audit-choice-log-row", {},
           h("div.audit-choice-log-top", {},
-            h("span.audit-choice-dir", {}, rec.direction_label || rec.direction || "自主"),
+            h("span.audit-choice-dir", {}, (() => {
+              const rawLbl = rec.direction_label || rec.direction || "自主";
+              const ic = iconByDir.get(rec.direction) || "";
+              return isP5 && ic ? `${ic} ${rawLbl}` : rawLbl;
+            })()),
             h("span.dim", {}, [rec.session_title || rec.session_id || "会话", lat].filter(Boolean).join(" · "))),
           h("div.audit-choice-log-text", {}, rec.selected_text || "—"),
           skipped ? h("div.dim.audit-choice-log-skip", {}, skipped) : null);
@@ -2605,7 +2652,9 @@ export function createAuditPanel(getSessionId) {
   const el = h("section.panel.audit-panel", { tabIndex: -1 });
   const content = h("div.audit-scroll");
   const st = {
-    mode: "single",
+    pillar: "model", // "model" (模型审计) | "harness" (内核健康) | "user" (用户指纹)
+    scope: "session", // 全局作用域："session" | "7d" | "14d" | "30d" | "all"
+    lastMultiScope: "14d",
     multiView: "overall",
     redact: "standard",
     since: "14d",
@@ -2631,49 +2680,64 @@ export function createAuditPanel(getSessionId) {
     drilldownSession: (sid) => {
       if (!sid) return;
       st.overrideSessionId = sid;
-      st.mode = "single";
+      st.pillar = "model";
+      st.scope = "session";
       refresh();
     },
     exitDrilldown: () => {
       st.overrideSessionId = "";
-      st.mode = "multi";
+      st.pillar = "model";
+      st.scope = st.lastMultiScope || "14d";
+      st.since = st.scope;
       refresh();
     },
   };
 
   function drawHeader() {
-    const select =
-      st.mode === "single"
-        ? h(
-            "select.audit-select",
-            {
-              title: "脱敏档位",
-              onchange: (e) => {
-                st.redact = e.target.value;
-                refresh();
+    const scopeSelect = h(
+      "select.audit-select",
+      {
+        title: "全局作用域（同时作用于模型审计、内核健康与用户指纹）",
+        onchange: (e) => {
+          st.overrideSessionId = "";
+          st.scope = e.target.value;
+          if (st.scope !== "session") {
+            st.lastMultiScope = st.scope;
+            st.since = st.scope;
+          }
+          refresh();
+        },
+      },
+      h("option", { value: "session" }, "本会话"),
+      h("option", { value: "7d" }, "近 7 天"),
+      h("option", { value: "14d" }, "近 14 天"),
+      h("option", { value: "30d" }, "近 30 天"),
+      h("option", { value: "all" }, "全部")
+    );
+    scopeSelect.value = st.scope;
+
+    const redactSelect =
+      st.pillar === "model" && st.scope === "session"
+        ? (() => {
+            const sel = h(
+              "select.audit-select",
+              {
+                title: "脱敏档位",
+                onchange: (e) => {
+                  st.redact = e.target.value;
+                  refresh();
+                },
               },
-            },
-            h("option", { value: "standard" }, "标准脱敏"),
-            h("option", { value: "strict" }, "严格脱敏")
-          )
-        : h(
-            "select.audit-select",
-            {
-              title: "时间窗口",
-              onchange: (e) => {
-                st.since = e.target.value;
-                refresh();
-              },
-            },
-            h("option", { value: "7d" }, "近 7 天"),
-            h("option", { value: "14d" }, "近 14 天"),
-            h("option", { value: "30d" }, "近 30 天"),
-            h("option", { value: "all" }, "全部")
-          );
-    select.value = st.mode === "single" ? st.redact : st.since;
+              h("option", { value: "standard" }, "标准脱敏"),
+              h("option", { value: "strict" }, "严格脱敏")
+            );
+            sel.value = st.redact;
+            return sel;
+          })()
+        : null;
 
     const archSelect =
-      st.mode === "multi"
+      st.pillar === "model" && st.scope !== "session"
         ? (() => {
             const knownArch = new Set(st.knownArchetypes);
             for (const a of Object.keys(st.multiData?.by_archetype || {})) {
@@ -2703,53 +2767,66 @@ export function createAuditPanel(getSessionId) {
       h(
         "div.segments",
         {},
-        h("button" + (st.mode === "single" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "single"; refresh(); } }, "本会话"),
-        h("button" + (st.mode === "multi" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "multi"; refresh(); } }, "跨会话 RSI"),
-        h("button" + (st.mode === "choices" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "choices"; refresh(); } }, "用户偏好"),
-        h("button" + (st.mode === "traces" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.mode = "traces"; refresh(); } }, "运行轨迹")
+        h("button" + (st.pillar === "model" ? ".active" : ""), { type: "button", onclick: () => { st.pillar = "model"; refresh(); } }, "模型审计"),
+        h("button" + (st.pillar === "harness" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "harness"; refresh(); } }, "内核健康"),
+        h("button" + (st.pillar === "user" ? ".active" : ""), { type: "button", onclick: () => { st.overrideSessionId = ""; st.pillar = "user"; refresh(); } }, "用户指纹")
       ),
       h("span.spacer"),
       ...(archSelect ? [archSelect] : []),
-      select,
+      ...(redactSelect ? [redactSelect] : []),
+      scopeSelect,
       iconButton("refresh", "刷新审计统计", () => refresh())
     );
   }
 
   function draw() {
     el.replaceChildren(drawHeader(), content);
-    if (st.mode === "single") {
-      if (!st.singleData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无可展示的会话审计数据。"));
-      else content.replaceChildren(renderSingle(st.singleData, st));
-    } else if (st.mode === "choices") {
-      if (!st.choicesData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无用户偏好审计数据。"));
-      else content.replaceChildren(renderChoices(st.choicesData, st));
-    } else if (st.mode === "traces") {
-      if (!st.tracesData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无运行轨迹数据。"));
-      else content.replaceChildren(renderTraces(st.tracesData));
+    if (st.pillar === "model") {
+      if (st.scope === "session") {
+        if (!st.singleData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无可展示的本会话模型审计数据。"));
+        else content.replaceChildren(renderSingle(st.singleData, st));
+      } else {
+        if (!st.multiData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无跨会话模型审计数据。"));
+        else content.replaceChildren(renderMulti(st.multiData, st));
+      }
+    } else if (st.pillar === "harness") {
+      if (!st.tracesData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无内核健康数据。"));
+      else content.replaceChildren(renderTraces(st.tracesData, st));
     } else {
-      if (!st.multiData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无跨会话数据。"));
-      else content.replaceChildren(renderMulti(st.multiData, st));
+      if (!st.choicesData) content.replaceChildren(h("div.dim.audit-empty", {}, "暂无用户指纹数据。"));
+      else content.replaceChildren(renderChoices(st.choicesData, st));
     }
   }
 
   async function refresh() {
     content.replaceChildren(h("div.dim.audit-empty", {}, "加载审计统计中…"));
     try {
-      if (st.mode === "single") {
-        const sid = st.overrideSessionId || getSessionId();
-        if (!sid) {
-          st.singleData = null;
-          return draw();
+      const sid = st.overrideSessionId || getSessionId();
+      if (st.pillar === "model") {
+        if (st.scope === "session") {
+          if (!sid) {
+            st.singleData = null;
+            return draw();
+          }
+          st.singleData = await fetchAuditData(sid, st.redact);
+        } else {
+          st.since = st.scope;
+          st.multiData = await fetchMultiAuditData(st.scope, st.archetype);
+          for (const a of Object.keys(st.multiData?.by_archetype || {})) {
+            st.knownArchetypes.add(a);
+          }
         }
-        st.singleData = await fetchAuditData(sid, st.redact);
-      } else if (st.mode === "choices") {
-        st.choicesData = await fetchChoicesAuditData(st.since);
-      } else if (st.mode === "traces") {
-        st.tracesData = await fetchTracesAuditData(st.since, getSessionId());
+      } else if (st.pillar === "harness") {
+        if (st.scope === "session") {
+          st.tracesData = sid ? await fetchTracesAuditData("all", sid, true) : null;
+        } else {
+          st.tracesData = await fetchTracesAuditData(st.scope, "", false);
+        }
       } else {
-        st.multiData = await fetchMultiAuditData(st.since, st.archetype);
-        for (const a of Object.keys(st.multiData?.by_archetype || {})) {
-          st.knownArchetypes.add(a);
+        if (st.scope === "session") {
+          st.choicesData = sid ? await fetchChoicesAuditData("all", sid) : null;
+        } else {
+          st.choicesData = await fetchChoicesAuditData(st.scope, "");
         }
       }
       draw();
