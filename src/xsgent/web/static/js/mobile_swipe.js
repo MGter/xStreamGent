@@ -17,9 +17,7 @@ const IGNORE_SELECTOR = [
   ".xterm",
   ".term",
   "dialog",
-  ".st-scroll",
   ".viewer-image-stage",
-  ".archive-scroll",
   ".pane-tab-strip",
 ].join(", ");
 

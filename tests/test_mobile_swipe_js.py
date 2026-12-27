@@ -61,6 +61,8 @@ assert.equal(shouldIgnoreSwipeTarget(makeTarget('input')), true);
 assert.equal(shouldIgnoreSwipeTarget(makeTarget('.xterm')), true);
 assert.equal(shouldIgnoreSwipeTarget(makeTarget('dialog')), true);
 assert.equal(shouldIgnoreSwipeTarget(makeTarget('.pane-tab-strip')), true);
+assert.equal(shouldIgnoreSwipeTarget(makeTarget('.st-scroll')), false);
+assert.equal(shouldIgnoreSwipeTarget(makeTarget('.archive-scroll')), false);
 assert.equal(shouldIgnoreSwipeTarget(makeTarget(null)), false);
 assert.equal(shouldIgnoreSwipeTarget(null), true);
 

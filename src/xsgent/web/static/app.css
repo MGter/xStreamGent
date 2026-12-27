@@ -4129,8 +4129,8 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
 /* 响应式：窄屏下左右栏改为 GPU 合成滑入/滑出抽屉浮层，避免阻塞主线程 */
 @media (max-width: 900px) {
   html, body, #shell { overscroll-behavior-x: none; }
-  #shell, .transcript-wrap, .welcome { touch-action: pan-y; }
-  .msg-body pre, .msg-body table, .pane-tab-strip, .xterm, .st-scroll, .archive-scroll { touch-action: pan-x pan-y; }
+  #shell, #left-sidebar, #right-sidebar, #shell-backdrop, .transcript-wrap, .welcome, .sa-scroll, .audit-panel { touch-action: pan-y; }
+  .msg-body pre, .msg-body table, .pane-tab-strip, .xterm, .st-scroll, .archive-scroll, .table-wrap, .audit-table-wrap { touch-action: pan-x pan-y; }
   #left-sidebar, #right-sidebar {
     position: fixed;
     top: 44px;
