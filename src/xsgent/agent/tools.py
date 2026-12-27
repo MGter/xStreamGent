@@ -1307,7 +1307,15 @@ def _is_long_verify_command(command: str) -> bool:
         return False
     if not tokens:
         return False
-    exe = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
+    def _exe_stem(raw: str) -> str:
+        name = raw.replace("\\", "/").rsplit("/", 1)[-1]
+        low = name.casefold()
+        for ext in (".exe", ".cmd", ".bat"):
+            if low.endswith(ext):
+                return name[: -len(ext)]
+        return name
+
+    exe = _exe_stem(tokens[0]).casefold()
     if exe == "uv" and tokens[1:2] == ["run"]:
         idx = 2
         while idx < len(tokens) and tokens[idx].startswith("-"):
@@ -1315,7 +1323,7 @@ def _is_long_verify_command(command: str) -> bool:
         tokens = tokens[idx:]
     if not tokens or any(t in ("--version", "-V", "--help", "-h") for t in tokens[1:]):
         return False
-    tokens[0] = tokens[0].replace("\\", "/").rsplit("/", 1)[-1]
+    tokens[0] = _exe_stem(tokens[0])
     return classify_verify_level(" ".join(tokens)) in {"L2", "L3", "L4"}
 
 

@@ -10,6 +10,7 @@ Unicode true
 !include "x64.nsh"
 !include "FileFunc.nsh"
 !include "Sections.nsh"
+!include "WinMessages.nsh"
 !define MARKER ".xsgent-desktop-installed"
 
 !ifndef VERSION
@@ -25,7 +26,7 @@ Unicode true
 !define CLI_EXE "xsgent-cli.exe"
 !define APP_DIR "xSgent"
 !define APP_ID "xSgent.Desktop"
-!define APP_URL "https://github.com/xStreamGent"
+!define APP_URL "https://github.com/MGter/xStreamGent"
 
 Name "${APP_NAME} ${VERSION}"
 OutFile "..\..\dist\windows\xSgent-Setup-${VERSION}.exe"
@@ -65,6 +66,7 @@ VIAddVersionKey /LANG=2052 "LegalCopyright" "${APP_PUBLISHER}"
 LangString DESC_CORE ${LANG_SIMPCHINESE} "xSgent 桌面端：后台挂起本地 Web 服务 + 托盘图标，点击用系统浏览器打开界面。"
 LangString DESC_DESKTOP ${LANG_SIMPCHINESE} "在桌面创建 xSgent 快捷方式。"
 LangString DESC_AUTOSTART ${LANG_SIMPCHINESE} "登录 Windows 后自动在后台挂起服务并常驻托盘（不弹出界面）。默认不勾选，升级时保留已有设置。"
+LangString DESC_PATH ${LANG_SIMPCHINESE} "将安装目录加入当前用户 PATH，安装后可在终端直接运行 xsgent-cli。"
 
 ; 目录页与静默安装共用校验。只接管空目录或本安装器标记过的目录。
 Function CheckDirectory
@@ -291,6 +293,25 @@ Section "桌面快捷方式" SEC_DESKTOP
   CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
+Section "将命令行加入用户 PATH（xsgent-cli）" SEC_PATH
+  ClearErrors
+  ReadRegStr $0 HKCU "Environment" "Path"
+  ClearErrors
+  ${If} $0 == ""
+    WriteRegExpandStr HKCU "Environment" "Path" "$INSTDIR"
+    SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+  ${Else}
+    ; 避免重复追加：检查 ;$0; 中是否已包含 ;$INSTDIR;
+    StrCpy $1 ";$0;"
+    StrCpy $2 ";$INSTDIR;"
+    System::Call 'shlwapi::StrStrIW(w r1, w r2) p.r3'
+    ${If} $3 == 0
+      WriteRegExpandStr HKCU "Environment" "Path" "$0;$INSTDIR"
+      SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+    ${EndIf}
+  ${EndIf}
+SectionEnd
+
 ; /o：新装默认不勾选；升级时由 .onInit 保留已有的开机自启选项
 Section /o "开机自动启动（后台常驻托盘）" SEC_AUTOSTART
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
@@ -325,6 +346,7 @@ FunctionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_CORE} $(DESC_CORE)
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} $(DESC_DESKTOP)
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_PATH} $(DESC_PATH)
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_AUTOSTART} $(DESC_AUTOSTART)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
@@ -356,6 +378,21 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
   DeleteRegKey HKCU "Software\${APP_ID}"
+
+  ; 从当前用户 PATH 中清理本安装目录（若曾写入）
+  ClearErrors
+  ReadRegStr $0 HKCU "Environment" "Path"
+  ClearErrors
+  ${If} $0 != ""
+    StrCpy $1 ";$0;"
+    StrCpy $2 ";$INSTDIR;"
+    System::Call 'shlwapi::StrStrIW(w r1, w r2) p.r3'
+    ${If} $3 != 0
+      System::Call 'kernel32::SetEnvironmentVariableW(w "XSGENT_UNINST_DIR", w "$INSTDIR")'
+      nsExec::ExecToLog 'powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$$t = $$env:XSGENT_UNINST_DIR; $$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$cur) { $$kept = ($$cur -split ';') | Where-Object { $$_ -and ($$_.TrimEnd('\') -ine $$t.TrimEnd('\')) }; [Environment]::SetEnvironmentVariable('Path', ($$kept -join ';'), 'User') }"'
+      SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+    ${EndIf}
+  ${EndIf}
 
   ; 仅移除空目录，保留用户自行添加的文件。
   RMDir "$INSTDIR"

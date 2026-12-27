@@ -1,0 +1,185 @@
+"""Windows 平台适配与 Web 边界修复的确定性单元测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from xsgent.agent.loop import _is_blocked_grant_dir
+from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
+from xsgent.agent.sandbox_windows_exec import (
+    acquire_integrity_label,
+    release_integrity_label,
+    restore_labels,
+)
+from xsgent.agent.toolchain import runner as tc_runner
+from xsgent.agent.tools import ToolContext, _is_long_verify_command, _restore_windows_labels
+from xsgent.extensions.builtin.browser import _resolve_browser_command
+from xsgent.terminal import _default_windows_shell
+from xsgent.web.hub_types import HubError
+from xsgent.web.ops.files import validate_folder_name
+
+
+def test_windows_il_refcount_prevents_concurrent_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XSGENT_WIN_IL_REF_DIR", str(tmp_path / "refs"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    set_calls: list[tuple[Path, str]] = []
+    restore_calls: list[Path] = []
+    alive = {1001, 1002}
+
+    acquire_integrity_label(
+        workspace,
+        pid=1001,
+        set_fn=lambda p, lvl: set_calls.append((p, lvl)),
+        alive_fn=lambda pid: pid in alive,
+    )
+    acquire_integrity_label(
+        workspace,
+        pid=1002,
+        set_fn=lambda p, lvl: set_calls.append((p, lvl)),
+        alive_fn=lambda pid: pid in alive,
+    )
+
+    # 1001 先结束，但 1002 仍在运行，不能提前恢复 Medium
+    restored_first = release_integrity_label(
+        workspace,
+        pid=1001,
+        restore_fn=lambda p: restore_calls.append(p),
+        alive_fn=lambda pid: pid in alive,
+    )
+    assert restored_first is False
+    assert restore_calls == []
+
+    # 父进程此时触发 restore_labels 也不应踩踏仍在运行的 1002
+    restore_labels(
+        [workspace],
+        restore_fn=lambda p: restore_calls.append(p),
+        alive_fn=lambda pid: pid in alive,
+    )
+    assert restore_calls == []
+
+    # 1002 结束后归零，立即恢复 Medium
+    restored_second = release_integrity_label(
+        workspace,
+        pid=1002,
+        restore_fn=lambda p: restore_calls.append(p),
+        alive_fn=lambda pid: pid in alive,
+    )
+    assert restored_second is True
+    assert restore_calls == [workspace]
+
+
+def test_windows_il_restore_prunes_dead_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XSGENT_WIN_IL_REF_DIR", str(tmp_path / "refs"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    alive = {2001}
+    acquire_integrity_label(
+        workspace,
+        pid=2001,
+        set_fn=lambda _p, _lvl: None,
+        alive_fn=lambda pid: pid in alive,
+    )
+    # 模拟 2001 被超时 taskkill 强杀
+    alive.clear()
+    restored: list[Path] = []
+    restore_labels(
+        [workspace],
+        restore_fn=lambda p: restored.append(p),
+        alive_fn=lambda pid: pid in alive,
+    )
+    assert restored == [workspace]
+
+
+def test_restore_windows_labels_includes_granted_roots_in_readonly(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    granted = tmp_path / "granted"
+    granted.mkdir()
+
+    policy = SandboxExecutionPolicy(
+        mode=SandboxMode.READ_ONLY,
+        workspace_root=ws,
+        granted_writable_roots=(granted,),
+    )
+    ctx = ToolContext(root=ws, policy=policy)
+    captured: list[list[Path]] = []
+    with patch(
+        "xsgent.agent.sandbox_windows_exec.restore_labels",
+        side_effect=lambda roots: captured.append(list(roots)),
+    ):
+        _restore_windows_labels(ctx)
+    assert captured == [[granted.resolve()]]
+
+
+def test_is_blocked_grant_dir_blocks_windows_system_dirs() -> None:
+    assert _is_blocked_grant_dir(Path("/etc")) is True
+    assert _is_blocked_grant_dir(Path(r"C:\Windows")) is True
+    assert _is_blocked_grant_dir(Path(r"c:\windows\System32")) is True
+    assert _is_blocked_grant_dir(Path(r"C:\Program Files")) is True
+    assert _is_blocked_grant_dir(Path(r"C:\ProgramData")) is True
+    assert _is_blocked_grant_dir(Path(r"D:\Users")) is True
+    assert _is_blocked_grant_dir(Path(r"C:\work\myproj")) is False
+
+
+def test_is_long_verify_command_handles_windows_backslashes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("xsgent.agent.tools.IS_WINDOWS", True)
+    assert _is_long_verify_command(r".venv\Scripts\pytest.exe tests\test_config.py") is True
+
+
+def test_resolve_browser_command_windows() -> None:
+    with patch("xsgent.extensions.builtin.browser.shutil.which", return_value=r"C:\node\npx.cmd"):
+        assert _resolve_browser_command("npx", is_windows=True) == r"C:\node\npx.cmd"
+    with patch("xsgent.extensions.builtin.browser.shutil.which", return_value=None):
+        assert _resolve_browser_command("npx", is_windows=True) == "npx.cmd"
+    assert _resolve_browser_command("npx", is_windows=False) == "npx"
+
+
+def test_toolchain_runner_decode_windows_oem_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tc_runner, "IS_WINDOWS", True)
+    monkeypatch.setattr(tc_runner, "_windows_oem_encoding", lambda: "cp936")
+    raw = "拒绝访问".encode("cp936")
+    assert tc_runner._decode(raw) == "拒绝访问"
+
+
+def test_validate_folder_name_blocks_windows_invalid_and_reserved() -> None:
+    validate_folder_name("normal_folder-01")
+    validate_folder_name("测试目录")
+
+    bad_names = (
+        "a:b", "a*b", "a?b", 'a"b', "a<b", "a>b", "a|b",
+        "trailing ", "trailing.", "CON", "nul", "COM1.txt", "lpt9",
+    )
+    for bad in bad_names:
+        with pytest.raises(HubError):
+            validate_folder_name(bad)
+
+
+def test_default_windows_shell_prefers_pwsh() -> None:
+    def fake_which(name: str) -> str | None:
+        if name == "pwsh.exe":
+            return r"C:\Program Files\PowerShell\7\pwsh.exe"
+        return None
+
+    with patch("xsgent.terminal.shutil.which", side_effect=fake_which):
+        assert _default_windows_shell() == r"C:\Program Files\PowerShell\7\pwsh.exe"
+
+
+def test_nsis_script_has_path_section_and_repo_url() -> None:
+    nsi = Path("packaging/windows/xsgent.nsi").read_text(encoding="utf-8")
+    assert "https://github.com/MGter/xStreamGent" in nsi
+    assert "SEC_PATH" in nsi
+    assert "WM_SETTINGCHANGE" in nsi
+    assert 'ReadRegStr $0 HKCU "Environment" "Path"' in nsi
