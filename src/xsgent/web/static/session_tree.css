@@ -82,3 +82,11 @@
   background: var(--primary);
   color: var(--bg);
 }
+
+.st-scroll .st-arrow { stroke: none; fill: currentColor; }
+.st-scroll path.open { stroke-dasharray: 3 3; opacity: .78; }
+.st-scroll path.signal-line { color: var(--accent); stroke-dasharray: 3 2; }
+.st-scroll .signal { color: var(--accent); }
+.st-scroll .end-fail, .st-scroll .end-fail-mark, .st-glyph.fail { color: var(--red); }
+.st-scroll .end-ok-mark, .st-scroll .end-fail-mark { fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.st-glyph.end { color: var(--green); }

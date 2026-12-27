@@ -272,35 +272,170 @@ function usageCacheChartCard(series) {
   );
 }
 
-/** 构成堆叠条 */
+/** 环形饼图 + 折线引出标注（带左右分侧防重叠错位与中心悬停读数） */
+function donutCalloutCard(title, rawItems, subtitle = "") {
+  const items = (rawItems || []).filter((it) => Number(it.value || 0) > 0);
+  if (!items.length) {
+    return h("section.chart-card", {},
+      h("div.chart-head", {}, h("b", {}, title), subtitle ? h("span.dim.small", {}, subtitle) : null),
+      h("div.dim.small", { style: "padding:10px 0" }, "暂无统计数据"),
+    );
+  }
+  const total = items.reduce((sum, it) => sum + Number(it.value || 0), 0) || 1;
+  const W = 380, H = 212;
+  const cx = W / 2, cy = H / 2 + 2;
+  const R = 62, rIn = 37;
+  const ns = "http://www.w3.org/2000/svg";
+  const mk = (tag, attrs = {}) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  };
+  const svg = mk("svg", { viewBox: `0 0 ${W} ${H}`, class: "donut-callout-svg", role: "img", "aria-label": title });
+
+  let angle = -Math.PI / 2;
+  const slices = items.map((it, idx) => {
+    const frac = it.value / total;
+    const sweep = frac * Math.PI * 2;
+    const start = angle;
+    const end = angle + sweep;
+    const mid = (start + end) / 2;
+    angle = end;
+    return { ...it, idx, frac, start, end, mid };
+  });
+
+  const left = [], right = [];
+  const rOuter = R + 11;
+  slices.forEach((s) => {
+    const cos = Math.cos(s.mid), sin = Math.sin(s.mid);
+    const side = cos >= 0 ? "right" : "left";
+    const entry = {
+      ...s,
+      side,
+      x0: cx + cos * R,
+      y0: cy + sin * R,
+      x1: cx + cos * rOuter,
+      y1: cy + sin * rOuter,
+      ly: cy + sin * (R + 17),
+    };
+    (side === "right" ? right : left).push(entry);
+  });
+
+  const minGap = 24, topBound = 18, botBound = H - 14;
+  const relax = (list) => {
+    list.sort((a, b) => a.ly - b.ly);
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].ly - list[i - 1].ly < minGap) list[i].ly = list[i - 1].ly + minGap;
+    }
+    if (list.length && list[list.length - 1].ly > botBound) {
+      list[list.length - 1].ly = botBound;
+      for (let i = list.length - 2; i >= 0; i--) {
+        if (list[i + 1].ly - list[i].ly < minGap) list[i].ly = list[i + 1].ly - minGap;
+      }
+    }
+    if (list.length && list[0].ly < topBound) {
+      list[0].ly = topBound;
+      for (let i = 1; i < list.length; i++) {
+        if (list[i].ly - list[i - 1].ly < minGap) list[i].ly = list[i - 1].ly + minGap;
+      }
+    }
+  };
+  relax(left);
+  relax(right);
+
+  const arcPath = (start, end) => {
+    const span = end - start;
+    if (span >= Math.PI * 2 - 0.002) {
+      const m1 = start + Math.PI;
+      return `${arcPath(start, m1 - 0.001)} ${arcPath(m1, end - 0.001)}`;
+    }
+    const gap = slices.length > 1 ? Math.min(0.014, span * 0.25) : 0;
+    const s0 = start, e0 = end - gap;
+    const large = e0 - s0 > Math.PI ? 1 : 0;
+    const sx1 = cx + Math.cos(s0) * R, sy1 = cy + Math.sin(s0) * R;
+    const ex1 = cx + Math.cos(e0) * R, ey1 = cy + Math.sin(e0) * R;
+    const sx2 = cx + Math.cos(e0) * rIn, sy2 = cy + Math.sin(e0) * rIn;
+    const ex2 = cx + Math.cos(s0) * rIn, ey2 = cy + Math.sin(s0) * rIn;
+    return `M ${sx1.toFixed(2)} ${sy1.toFixed(2)} A ${R} ${R} 0 ${large} 1 ${ex1.toFixed(2)} ${ey1.toFixed(2)} L ${sx2.toFixed(2)} ${sy2.toFixed(2)} A ${rIn} ${rIn} 0 ${large} 0 ${ex2.toFixed(2)} ${ey2.toFixed(2)} Z`;
+  };
+
+  const centerVal = mk("text", { x: cx, y: cy - 3, "text-anchor": "middle", class: "donut-center-val" });
+  centerVal.textContent = fmtCount(total);
+  const centerSub = mk("text", { x: cx, y: cy + 13, "text-anchor": "middle", class: "donut-center-sub" });
+  centerSub.textContent = "总计";
+
+  const sliceEls = new Map();
+  const leaderEls = new Map();
+  const setHover = (idx) => {
+    svg.classList.toggle("has-hover", idx != null);
+    sliceEls.forEach((el, k) => el.classList.toggle("hot", k === idx));
+    leaderEls.forEach((el, k) => el.classList.toggle("hot", k === idx));
+    if (idx == null) {
+      centerVal.textContent = fmtCount(total);
+      centerSub.textContent = "总计";
+    } else {
+      const s = slices[idx];
+      centerVal.textContent = `${(s.frac * 100).toFixed(1)}%`;
+      centerSub.textContent = `${s.label} · ${fmtCount(s.value)}`;
+    }
+  };
+
+  slices.forEach((s) => {
+    const p = mk("path", { d: arcPath(s.start, s.end), fill: s.color, class: "donut-slice" });
+    const tip = mk("title");
+    tip.textContent = `${s.label}：${s.value.toLocaleString()} tokens（${(s.frac * 100).toFixed(1)}%）`;
+    p.appendChild(tip);
+    p.addEventListener("mouseenter", () => setHover(s.idx));
+    p.addEventListener("mouseleave", () => setHover(null));
+    svg.appendChild(p);
+    sliceEls.set(s.idx, p);
+  });
+
+  [...left, ...right].forEach((e) => {
+    const g = mk("g", { class: "donut-leader" });
+    const elbowX = e.side === "right" ? Math.max(e.x1 + 8, cx + R + 20) : Math.min(e.x1 - 8, cx - R - 20);
+    const endX = e.side === "right" ? elbowX + 14 : elbowX - 14;
+    g.appendChild(mk("polyline", {
+      points: `${e.x0.toFixed(1)},${e.y0.toFixed(1)} ${elbowX.toFixed(1)},${e.ly.toFixed(1)} ${endX.toFixed(1)},${e.ly.toFixed(1)}`,
+      fill: "none",
+      stroke: e.color,
+      "stroke-width": "1.3",
+      opacity: "0.85",
+    }));
+    g.appendChild(mk("circle", { cx: e.x0.toFixed(1), cy: e.y0.toFixed(1), r: "2.2", fill: e.color }));
+    const tx = e.side === "right" ? endX + 5 : endX - 5;
+    const anchor = e.side === "right" ? "start" : "end";
+    const shortLabel = e.label.length > 7 ? `${e.label.slice(0, 6)}…` : e.label;
+    const lbl = mk("text", { x: tx.toFixed(1), y: (e.ly - 1).toFixed(1), "text-anchor": anchor, class: "donut-lbl" });
+    lbl.textContent = shortLabel;
+    const sub = mk("text", { x: tx.toFixed(1), y: (e.ly + 11).toFixed(1), "text-anchor": anchor, class: "donut-sub" });
+    sub.textContent = `${(e.frac * 100).toFixed(1)}% · ${fmtCount(e.value)}`;
+    g.appendChild(lbl);
+    g.appendChild(sub);
+    g.addEventListener("mouseenter", () => setHover(e.idx));
+    g.addEventListener("mouseleave", () => setHover(null));
+    svg.appendChild(g);
+    leaderEls.set(e.idx, g);
+  });
+
+  svg.appendChild(centerVal);
+  svg.appendChild(centerSub);
+  return h("section.chart-card", {},
+    h("div.chart-head", {}, h("b", {}, title), subtitle ? h("span.dim.small", {}, subtitle) : null),
+    svg,
+  );
+}
+
+/** Token 用量构成（环形饼图 + 折线引出） */
 function compositionCard(usage) {
-  const total = usage.total || 0;
   const segments = [
-    { key: "cached", label: "缓存命中输入", value: usage.cached, color: "var(--green)" },
+    { key: "cached", label: "缓存命中", value: usage.cached, color: "var(--green)" },
     { key: "uncached", label: "新输入", value: usage.uncached, color: "var(--blue)" },
     { key: "reasoning", label: "推理思考", value: usage.reasoning, color: "var(--purple)" },
     { key: "visible", label: "正文输出", value: usage.visible, color: "var(--primary)" },
   ];
-  const bar = h("div.stacked-bar", {}, ...(total > 0
-    ? segments.filter((s) => s.value > 0).map((s) =>
-      h("span.stacked-seg", {
-        style: `flex:${s.value};background:${s.color}`,
-        title: `${s.label}：${s.value.toLocaleString()} tokens（${((s.value / total) * 100).toFixed(1)}%）`,
-      }))
-    : [h("span.stacked-empty")]));
-  const legend = h("div.legend-row", {}, ...segments.filter((s) => s.value > 0 || s.key !== "reasoning").map((s) =>
-    h("span.legend-item", {},
-      h("i.legend-dot", { style: `background:${s.color}` }),
-      h("span", {}, s.label),
-      h("b", {}, fmtCount(s.value)),
-      total > 0 ? h("span.dim", {}, `${((s.value / total) * 100).toFixed(0)}%`) : null)));
-  return h("section.chart-card", {},
-    h("div.chart-head", {},
-      h("b", {}, "Token 用量构成"),
-      usage.subagentTotal > 0 ? h("span.dim.small", {}, `含子代理总计 ${fmtCount(usage.grandTotal)}`) : null),
-    bar,
-    legend,
-  );
+  const sub = usage.subagentTotal > 0 ? `含子代理总计 ${fmtCount(usage.grandTotal)}` : "";
+  return donutCalloutCard("Token 用量构成", segments, sub);
 }
 
 /** 水平条列表（上下文构成 / 工具输出） */
@@ -403,16 +538,21 @@ function draw() {
   const { usage, cache, speed, context, tools, series } = data;
   const kpis = buildMetricsKpiGrid(data, currentLiveRate);
 
-  const contextCard = barListCard(
-    "上下文构成（估算 tokens）",
-    (context.parts || []).map((p) => ({
-      label: p.name,
-      value: p.tokens,
-      meta: `${fmtCount(p.tokens)} (${(p.ratio * 100).toFixed(1)}%)`,
-      color: p.name.startsWith("系统提示词") ? "var(--purple)" : p.name === "工具定义" ? "var(--accent)" : p.name === "工具结果" ? "var(--primary)" : "var(--blue)",
-    })),
-    `合计 ${fmtCount(context.estimated)}`,
-  );
+  const contextCard = (context.parts || []).length
+    ? donutCalloutCard(
+      "上下文构成（估算 tokens）",
+      (context.parts || []).map((p) => ({
+        label: p.name,
+        value: p.tokens,
+        color: p.name.startsWith("系统提示词") ? "var(--purple)"
+          : p.name === "工具定义" ? "var(--accent)"
+          : p.name === "工具结果" ? "var(--primary)"
+          : p.name.includes("用户") ? "var(--green)"
+          : "var(--blue)",
+      })),
+      `合计 ${fmtCount(context.estimated)}`,
+    )
+    : null;
 
   const toolsCard = barListCard(
     "工具输出与耗时（本进程 Top 6）",

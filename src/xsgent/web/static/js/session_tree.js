@@ -105,36 +105,73 @@ function isSelected(run, { selectedId, selectedRun }) {
     (selectedRun ? run.info.id === selectedRun : !run.next);
 }
 
+const failStatuses = new Set(["failed", "cancelled", "canceled", "timeout", "blocked"]);
+
+function arrowPoly(x, y, dir, cls) {
+  const pts = dir === "right"
+    ? `${x},${y} ${x - 5.5},${y - 3.2} ${x - 5.5},${y + 3.2}`
+    : dir === "left"
+    ? `${x},${y} ${x + 5.5},${y - 3.2} ${x + 5.5},${y + 3.2}`
+    : `${x},${y} ${x - 3.2},${y - 5.5} ${x + 3.2},${y - 5.5}`;
+  return svg("polygon", { class: `st-arrow ${cls}`, points: pts });
+}
+
 function graph({ nodes, edges, width }, options) {
-  const x = p => 14 + p.lane * 19, y = p => (p.row + 0.5) * pitch;
-  const root = svg("svg", { width: width * 19 + 10, height: nodes.length * pitch, "aria-hidden": true });
+  const x = p => 16 + p.lane * 22, y = p => (p.row + 0.5) * pitch;
+  const root = svg("svg", { width: width * 22 + 12, height: nodes.length * pitch, "aria-hidden": true });
   const active = run => isSelected(run, options) ? " active" : "";
-  root.append(svg("path", { d: `M14 3 V${nodes.length * pitch - 6}`, class: "trunk" }));
+  root.append(svg("path", { d: `M16 3 V${nodes.length * pitch - 6}`, class: "trunk" }));
   const dots = new Set();
   for (const { run, from, to, kind } of edges) {
     const a = x(from), b = y(from), c = x(to), d = y(to);
-    const curve = kind === "fork" ? `C${(a+c)/2} ${b} ${c} ${b} ${c} ${d}`
-      : kind === "return" ? `C${a} ${d} ${(a+c)/2} ${d} ${c} ${d}` : `V${d}`;
+    const curve = kind === "fork"
+      ? `C${(a + c) / 2} ${b} ${c} ${b} ${c} ${d - 5}`
+      : kind === "return"
+      ? `C${a} ${d} ${(a + c) / 2} ${d} ${c + 7} ${d}`
+      : `V${d}`;
     const queued = run.info.status === "queued" && !run.end ? " queued" : "";
-    root.append(svg("path", { class: run.type + active(run) + queued, d: `M${a} ${b} ${curve}` }));
-    if (kind === "fork" && !dots.has(from.row)) {
-      dots.add(from.row);
-      root.append(svg("circle", { class: run.parent?.type || "trunk", cx: a, cy: b, r: 2.5 }));
+    const openCls = kind === "open" ? " open" : "";
+    const edgeCls = run.type + active(run) + queued + openCls;
+    root.append(svg("path", { class: edgeCls, d: `M${a} ${b} ${curve}` }));
+    if (kind === "fork") {
+      if (!dots.has(from.row)) {
+        dots.add(from.row);
+        root.append(svg("circle", { class: run.parent?.type || "trunk", cx: a, cy: b, r: 2.5 }));
+      }
+      root.append(arrowPoly(c, d - 4, "down", run.type + active(run)));
+    } else if (kind === "return") {
+      root.append(arrowPoly(c + 5, d, "left", run.type + active(run)));
     }
   }
   for (const { at, event, run } of nodes) {
     const cx = x(at), cy = y(at), type = run?.type || "trunk";
     const cls = type + active(run) + (event.kind === "end" ? " hollow" : "");
     if (event.kind === "join") {
-      root.append(svg("circle", { class: type + " hollow", cx, cy, r: 7 }),
+      root.append(svg("circle", { class: type + " hollow", cx, cy, r: 6.5 }),
         svg("circle", { class: type, cx, cy, r: 2.5 }));
     } else if (event.kind === "signal") {
-      root.append(svg("path", { class: "signal",
-        d: `M${cx} ${cy-5} L${cx+5} ${cy+4} L${cx-5} ${cy+4} Z` }));
+      const srcX = at.lane > 0 ? x({ lane: run?.parent?.lane ?? 0 }) + 3 : 2;
+      root.append(
+        svg("path", { class: "signal-line", d: `M${srcX} ${cy} H${cx - 7}` }),
+        arrowPoly(cx - 5, cy, "right", "signal"),
+        svg("circle", { class: "signal hollow", cx, cy, r: 5 }),
+        svg("circle", { class: "signal", cx, cy, r: 2 })
+      );
+    } else if (event.kind === "end") {
+      const isFail = failStatuses.has(String(event.status || ""));
+      const endCls = isFail ? "end-fail" : (type + active(run));
+      root.append(svg("circle", { class: `${endCls} hollow`, cx, cy, r: 6.2 }));
+      if (isFail) {
+        root.append(svg("path", { class: "end-fail-mark",
+          d: `M${cx - 2.6} ${cy - 2.6} L${cx + 2.6} ${cy + 2.6} M${cx + 2.6} ${cy - 2.6} L${cx - 2.6} ${cy + 2.6}` }));
+      } else {
+        root.append(svg("path", { class: `${endCls} end-ok-mark`,
+          d: `M${cx - 3} ${cy + 0.2} L${cx - 0.8} ${cy + 2.5} L${cx + 3.2} ${cy - 2.2}` }));
+      }
     } else if (event.kind === "choice") {
       root.append(
-        svg("circle", { class: "choice hollow", cx, cy, r: 7 }),
-        svg("rect", { class: "choice", x: cx-3.2, y: cy-3.2, width: 6.4, height: 6.4, transform: `rotate(45 ${cx} ${cy})` })
+        svg("circle", { class: "choice hollow", cx, cy, r: 6.5 }),
+        svg("rect", { class: "choice", x: cx-3, y: cy-3, width: 6, height: 6, transform: `rotate(45 ${cx} ${cy})` })
       );
     } else if (event.kind === "apply") {
       root.append(svg("rect", { class: "apply", x: cx-3.5, y: cy-3.5, width: 7, height: 7 }));
@@ -272,13 +309,13 @@ function legendEl(view, layout) {
   h("summary", {}, "图例 · 节点与连线"),
   h("div.st-keys", {},
     key("●", "trunk", "主线", "当前主代理所在主线，跨轮延续"),
-    key("●", "agent", "子代理", "共享工作区的子代理，从派发步骤分出"),
+    key("↘", "agent", "派发子代理", "带向下箭头：从主干/父轨道派发出的共享工作区子代理"),
     key("■", "worktree", "独立工作树", "使用独立工作树的子代理"),
     key("◆", "decision", "独立判断", "微路由/快照路由、自动审批评审、目标验收"),
-    key("▲", "signal", "信号/指令", "其他分支或主代理注入的消息，不是子代理"),
-    key("▪", "apply", "代码应用", "工作树改动应用到主线"),
-    key("○", "end", "执行结束", "空心点：本轮结束或驻留，不代表结果已回传"),
-    key("◎", "join", "回传/汇合", "有接收证据时才画回线，未收到不补画"),
+    key("╌▸", "signal", "信号/指令注入", "横向虚线箭头：其他分支或主代理注入的控制消息"),
+    key("↙", "join", "回传汇流", "向左箭头 + 汇合点：有明确接收证据时回传并入主线"),
+    key("✓", "end", "正常结束封口", "本轮已完成或驻留封口（无显式回传时不误画回线）"),
+    key("×", "fail", "失败/取消终止", "异常终止封口，结果未合入主线"),
     key("◈", "choice", "决策记录", "记录你在选项分岔处的最终选择与未选方向")),
   h("small.st-legend-note", {},
     "「已完成·驻留」= 本轮已完成，保留上下文待复用，当前不在运行；"

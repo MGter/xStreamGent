@@ -1111,6 +1111,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
 .ov-file-row .icon { color: var(--dim); flex: none; }
 .ov-file-row .ov-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-box-row {
+  flex: 0 0 auto;
   width: 100%;
   background: transparent;
   border: none;
@@ -1160,7 +1161,7 @@ h2, h3 { margin: 0 0 8px; font-size: 15px; }
   background: color-mix(in srgb, var(--red) 11%, var(--boost));
 }
 /* 活跃任务主 / 子 Agent 树状层级 */
-.ov-task-group { display: flex; flex-direction: column; min-width: 0; }
+.ov-task-group { flex: 0 0 auto; display: flex; flex-direction: column; min-width: 0; }
 .ov-task-master {
   display: flex;
   flex-direction: column;
@@ -5206,4 +5207,49 @@ html[data-skin="p5r"] .audit-choice-funnel-item {
 }
 html[data-skin="p5r"] .audit-choice-funnel-num {
   color: #ffd60a;
+}
+
+/* 环形饼图 + 折线引出标注（Token 用量构成 & 上下文构成） */
+.donut-callout-svg {
+  width: 100%;
+  max-width: 420px;
+  height: auto;
+  display: block;
+  margin: 2px auto 0;
+  overflow: visible;
+}
+.donut-slice {
+  cursor: pointer;
+  transition: opacity .15s ease;
+}
+.donut-leader {
+  cursor: pointer;
+  transition: opacity .15s ease;
+}
+.donut-callout-svg.has-hover .donut-slice:not(.hot),
+.donut-callout-svg.has-hover .donut-leader:not(.hot) {
+  opacity: .3;
+}
+.donut-center-val {
+  fill: var(--fg);
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.donut-center-sub {
+  fill: var(--dim);
+  font-size: 10.5px;
+}
+.donut-lbl {
+  fill: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+}
+.donut-sub {
+  fill: var(--dim);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+html[data-skin="p5r"] .donut-center-val {
+  fill: #ffd60a;
 }
