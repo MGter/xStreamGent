@@ -4068,3 +4068,119 @@ dt { color: var(--dim); } dd { margin: 0; overflow-wrap: anywhere; }
   color: var(--muted);
   font-weight: 400;
 }
+
+/* 会话内嵌审批与选项选择小卡片（替代全屏遮罩弹窗） */
+.session-prompt-dock {
+  margin: 0 14px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 4;
+}
+.session-prompt-dock[hidden] {
+  display: none;
+}
+.inline-prompt-card {
+  border: 1px solid var(--border-strong, var(--border));
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  background: var(--surface-2, var(--surface));
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 44vh;
+  overflow-y: auto;
+}
+.inline-prompt-card.approval-card {
+  border-left-color: var(--warn, #e09f3e);
+}
+.inline-prompt-card.ask-card {
+  border-left-color: var(--accent);
+}
+.inline-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.inline-prompt-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+.inline-prompt-badge.is-approval {
+  background: color-mix(in srgb, var(--warn, #e09f3e) 18%, transparent);
+  color: var(--warn, #e09f3e);
+}
+.inline-prompt-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.inline-prompt-mode {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--danger, #e05252);
+}
+.inline-prompt-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.inline-prompt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.inline-prompt-dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3px 10px;
+}
+.inline-prompt-dl dt {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.inline-prompt-dl dd {
+  margin: 0;
+  word-break: break-word;
+}
+.inline-card-details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  user-select: none;
+}
+.inline-card-details pre {
+  margin: 6px 0 0;
+  max-height: 160px;
+  overflow: auto;
+  font-size: 11.5px;
+}
+.inline-ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.inline-prompt-card .ask-option {
+  padding: 7px 10px;
+}
+.inline-prompt-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.inline-prompt-hint {
+  font-size: 11px;
+}

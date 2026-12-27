@@ -973,7 +973,8 @@ export class ChatPane {
       this.model, this.effort, this.permission,
       h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
-    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.slash, this.queueBar, this.stagedArea, this.suggestions, form);
+    this.promptDock = h("div.session-prompt-dock", { hidden: true, "aria-live": "polite" });
+    this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, form);
     this.drawQuickTools();
     this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
     this.prompt.addEventListener("scroll", () => { if (this.promptMirror) this.promptMirror.scrollTop = this.prompt.scrollTop; });

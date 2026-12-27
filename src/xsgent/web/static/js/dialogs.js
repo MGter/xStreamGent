@@ -302,6 +302,25 @@ export function chooseFolder(title, start, browse, create = null) {
 
 // 页面上所有对话面板的会话的待审批 / 待回答项，逐个弹出；每项记着自己属于哪个会话。
 let approvals = [];
+let dockResolver = null;
+const inlineCards = new Map(); // session -> { kind, id, el }
+
+/** 注册会话内嵌卡片停靠槽解析器，使审批与选项询问以内嵌小卡片形式留在对应会话内。 */
+export function setPromptDockResolver(resolver) {
+  dockResolver = typeof resolver === "function" ? resolver : null;
+  pumpDialogs();
+}
+
+function clearInlineCard(session) {
+  const entry = inlineCards.get(session);
+  if (entry) {
+    entry.el.dataset.done = "1";
+    entry.el.remove();
+    inlineCards.delete(session);
+  }
+  const dock = dockResolver?.(session);
+  if (dock && !dock.childElementCount) dock.hidden = true;
+}
 let approvalBox = null;
 let asks = [];
 let askBox = null;
@@ -332,14 +351,273 @@ export function buildAskPayload(session, ask, choice) {
   return { session, ask: ask.id, outcome: "answer", option: optionId };
 }
 
+function renderInlineApproval(dock, item, pendingCount) {
+  const { session } = item;
+  const row = (label, value, className = "") => (value ? [h("dt", {}, label), h("dd", { className }, value)] : []);
+  const change = item.change && [
+    h("p.inline-card-diff-head", {}, h("b", {}, item.change.newFile ? "新增文件 " : "修改文件 "), h("span.add", {}, `+${item.change.added}`), " ", h("span.del", {}, `-${item.change.removed}`)),
+    item.change.lines.length ? diffView(item.change.lines.join("\n")) : null,
+    item.change.truncated ? h("p.dim", {}, "…（只显示开头）") : null,
+  ];
+  const argsBlock = item.arguments
+    ? h("details.inline-card-details", {},
+      h("summary", {}, "查看参数"),
+      h("pre.hljs", { innerHTML: highlight(item.arguments, "json") }))
+    : null;
+  const finish = (outcome) => {
+    if (card.dataset.done) return;
+    card.dataset.done = "1";
+    inlineCards.delete(session);
+    card.remove();
+    if (!dock.childElementCount) dock.hidden = true;
+    approvals = approvals.filter((other) => other !== item);
+    attempt(api.call("approve", { session, approval: item.id, outcome: outcome || "reject" }));
+    pumpDialogs();
+  };
+  const rejectBtn = button("拒绝 (n)", () => finish("reject"), "danger");
+  const card = h("section.inline-prompt-card.approval-card", {
+    tabIndex: -1,
+    role: "region",
+    ariaLabel: "需要审批",
+    "data-id": item.id,
+    "data-kind": "approval",
+  },
+    h("header.inline-prompt-head", {},
+      h("span.inline-prompt-badge.is-approval", {}, "审批"),
+      h("strong.inline-prompt-title", {}, item.tool || "需要审批"),
+      item.mode ? h("span.inline-prompt-mode", {}, `→ ${item.mode}`) : null,
+      pendingCount > 1 ? h("span.inline-prompt-count", {}, `还有 ${pendingCount - 1} 项`) : null),
+    h("div.inline-prompt-body", {},
+      h("dl.inline-prompt-dl", {},
+        row("来自", item.agent),
+        row(item.mode ? "理由" : "说明", item.reason),
+        row("始终允许时", item.rule && `本会话内记住「${item.rule}」`)),
+      argsBlock,
+      ...(change ?? [])),
+    h("footer.inline-prompt-foot", {},
+      h("span.dim.inline-prompt-hint", {}, "y 允许一次 · n 拒绝" + (item.rule ? " · a 始终允许" : "")),
+      h("span.spacer"),
+      rejectBtn,
+      item.rule ? button("始终允许 (a)", () => finish("session")) : null,
+      button("允许一次 (y)", () => finish("once"), "primary")));
+  const shownAt = performance.now();
+  card.addEventListener("keydown", (event) => {
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (performance.now() - shownAt < 300) return event.preventDefault();
+    const outcome = { y: "once", n: "reject", a: item.rule ? "session" : undefined, Escape: "reject" }[event.key];
+    if (outcome) { event.preventDefault(); finish(outcome); }
+  });
+  dock.replaceChildren(card);
+  dock.hidden = false;
+  inlineCards.set(session, { kind: "approval", id: item.id, el: card });
+}
+
+function renderInlineAsk(dock, item, pendingCount) {
+  const { session } = item;
+  const options = Array.isArray(item.options) ? item.options : [];
+  const allowCustom = item.allowCustom !== false;
+  const allowSkip = item.allowSkip !== false;
+  let mode = "option";
+  let selectedId = defaultAskOptionId(item);
+  let customOpen = false;
+
+  const optionButtons = [];
+  const optionsGroup = h("div.ask-options.inline-ask-options", {
+    role: "radiogroup",
+    ariaLabel: item.header || item.question || "选项",
+  });
+  const customInput = allowCustom
+    ? h("input.ask-custom-input", {
+      type: "text",
+      maxLength: 500,
+      placeholder: "输入你的回答（Enter 提交）",
+      autocomplete: "off",
+      ariaLabel: "其他回答",
+    })
+    : null;
+  const customCount = allowCustom ? h("span.dim.ask-custom-count") : null;
+  const customWrap = allowCustom ? h("div.ask-custom-wrap", { hidden: true }, customInput, customCount) : null;
+  const customToggle = allowCustom
+    ? h("button.ask-custom-toggle", { type: "button", onclick: () => openCustom(true) }, "其他回答…")
+    : null;
+  const customArea = allowCustom ? h("div.ask-custom", {}, customToggle, customWrap) : null;
+
+  const currentPayload = () => buildAskPayload(session, item, {
+    mode,
+    optionId: selectedId,
+    customText: customInput?.value ?? "",
+  });
+
+  const finish = (payload) => {
+    if (card.dataset.done || !payload) return;
+    card.dataset.done = "1";
+    inlineCards.delete(session);
+    card.remove();
+    if (!dock.childElementCount) dock.hidden = true;
+    asks = asks.filter((other) => other !== item);
+    attempt(api.call("ask.respond", payload));
+    pumpDialogs();
+  };
+
+  const submitBtn = button("提交 (Enter)", () => finish(currentPayload()), "primary");
+  const skipBtn = allowSkip ? button("跳过", () => finish(buildAskPayload(session, item, { mode: "skip" }))) : null;
+
+  const syncUi = () => {
+    for (const btn of optionButtons) {
+      const active = mode === "option" && btn.dataset.optionId === selectedId;
+      btn.classList.toggle("is-selected", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+    if (allowCustom && customWrap && customToggle) {
+      customWrap.hidden = !customOpen;
+      customArea.classList.toggle("is-active", mode === "custom");
+      customToggle.classList.toggle("is-active", mode === "custom");
+      const len = (customInput.value || "").trim().length;
+      customCount.textContent = len >= 400 ? `${len}/500` : "";
+    }
+    submitBtn.disabled = !currentPayload();
+  };
+
+  const selectOption = (optionId, { focus = false } = {}) => {
+    mode = "option";
+    selectedId = optionId;
+    syncUi();
+    if (focus) optionButtons.find((btn) => btn.dataset.optionId === optionId)?.focus();
+  };
+
+  const openCustom = (focusInput = true) => {
+    if (!allowCustom) return;
+    customOpen = true;
+    mode = "custom";
+    syncUi();
+    if (focusInput) customInput?.focus();
+  };
+
+  for (let i = 0; i < options.length; i += 1) {
+    const opt = options[i];
+    const btn = h("button.ask-option" + (opt.recommended ? ".is-recommended" : ""), {
+      type: "button",
+      role: "radio",
+      "data-option-id": opt.id,
+      onclick: () => selectOption(opt.id),
+      ondblclick: () => { selectOption(opt.id); finish(currentPayload()); },
+    },
+      h("span.ask-idx", {}, String(i + 1)),
+      h("span.ask-opt-body", {},
+        h("span.ask-opt-head", {},
+          h("span.ask-label", {}, opt.label || ""),
+          opt.recommended ? h("span.ask-rec-badge", {}, icon("sparkles"), h("span", {}, "推荐")) : null),
+        opt.description ? h("span.ask-desc", {}, opt.description) : null));
+    optionButtons.push(btn);
+    optionsGroup.append(btn);
+  }
+
+  if (customInput) {
+    customInput.addEventListener("focus", () => { mode = "custom"; customOpen = true; syncUi(); });
+    customInput.addEventListener("input", () => { mode = "custom"; syncUi(); });
+  }
+
+  const card = h("section.inline-prompt-card.ask-card", {
+    tabIndex: -1,
+    role: "region",
+    ariaLabel: "需要你的选择",
+    "data-id": item.id,
+    "data-kind": "ask",
+  },
+    h("header.inline-prompt-head", {},
+      h("span.inline-prompt-badge.is-ask", {}, item.header || "请选择"),
+      h("strong.inline-prompt-title", {}, item.question || "需要你的选择"),
+      pendingCount > 1 ? h("span.inline-prompt-count", {}, `还有 ${pendingCount - 1} 项`) : null),
+    h("div.inline-prompt-body", {}, optionsGroup, customArea),
+    h("footer.inline-prompt-foot", {},
+      h("span.dim.inline-prompt-hint", {}, "点击选择，双击快速提交"),
+      h("span.spacer"),
+      skipBtn,
+      submitBtn));
+
+  const shownAt = performance.now();
+  card.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (performance.now() - shownAt < 300) return event.preventDefault();
+    if (event.target === customInput) {
+      if (event.key === "Enter") { event.preventDefault(); finish(currentPayload()); }
+      return;
+    }
+    if (event.key >= "1" && event.key <= "4") {
+      const idx = Number(event.key) - 1;
+      if (idx < options.length) { event.preventDefault(); selectOption(options[idx].id, { focus: true }); }
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!options.length) return;
+      event.preventDefault();
+      const curIdx = options.findIndex((opt) => opt.id === selectedId);
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + delta + options.length) % options.length;
+      selectOption(options[nextIdx].id, { focus: true });
+      return;
+    }
+    if ((event.key === "o" || event.key === "O") && allowCustom) {
+      event.preventDefault();
+      openCustom(true);
+      return;
+    }
+    if (event.key === "Enter" && event.target !== skipBtn && event.target !== customToggle) {
+      event.preventDefault();
+      finish(currentPayload());
+    }
+  });
+
+  dock.replaceChildren(card);
+  dock.hidden = false;
+  inlineCards.set(session, { kind: "ask", id: item.id, el: card });
+  syncUi();
+}
+
 function pumpDialogs() {
+  // 1. 优先把有停靠槽的会话审批/提问以内嵌小卡片渲染到对应会话内
+  const activeSessions = new Set([
+    ...approvals.map((a) => a.session),
+    ...asks.map((a) => a.session),
+    ...inlineCards.keys(),
+  ]);
+  const fallbackApprovals = [];
+  const fallbackAsks = [];
+
+  for (const session of activeSessions) {
+    const sessApprovals = approvals.filter((a) => a.session === session);
+    const sessAsks = asks.filter((a) => a.session === session);
+    const dock = dockResolver?.(session) ?? null;
+    if (!dock) {
+      fallbackApprovals.push(...sessApprovals);
+      fallbackAsks.push(...sessAsks);
+      if (inlineCards.has(session)) clearInlineCard(session);
+      continue;
+    }
+    const existing = inlineCards.get(session);
+    if (sessApprovals.length) {
+      const top = sessApprovals[0];
+      if (!existing || existing.kind !== "approval" || existing.id !== top.id || !dock.contains(existing.el)) {
+        renderInlineApproval(dock, top, sessApprovals.length + sessAsks.length);
+      }
+    } else if (sessAsks.length) {
+      const top = sessAsks[0];
+      if (!existing || existing.kind !== "ask" || existing.id !== top.id || !dock.contains(existing.el)) {
+        renderInlineAsk(dock, top, sessAsks.length);
+      }
+    } else {
+      clearInlineCard(session);
+    }
+  }
+
+  // 2. 仅当存在未挂载到任何会话面板的孤立请求时，回退到传统模态框
   if (approvalBox || askBox) return;
-  if (approvals.length) {
-    openApproval();
+  if (fallbackApprovals.length) {
+    openApproval(fallbackApprovals[0]);
     return;
   }
-  if (asks.length) {
-    openAsk();
+  if (fallbackAsks.length) {
+    openAsk(fallbackAsks[0]);
   }
 }
 
@@ -377,8 +655,7 @@ function closeApproval() {
   box.close();
 }
 
-function openApproval() {
-  const item = approvals[0];
+function openApproval(item = approvals[0]) {
   if (approvalBox || askBox || !item) return;
   const { session } = item;
   const row = (label, value, className = "") => value ? [h("dt", {}, label), h("dd", { className }, value)] : [];
@@ -455,8 +732,7 @@ function closeAsk() {
   box.close();
 }
 
-function openAsk() {
-  const item = asks[0];
+function openAsk(item = asks[0]) {
   if (approvalBox || askBox || !item) return;
   const { session } = item;
   const options = Array.isArray(item.options) ? item.options : [];

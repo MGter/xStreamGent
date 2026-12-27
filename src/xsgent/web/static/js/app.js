@@ -7,7 +7,7 @@ import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
 import { downloadPath } from "./download.js";
-import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, settingsDialog, showProgress } from "./dialogs.js";
+import { addApproval, addAsk, dropApprovals, dropAsks, helpDialog, pickRemote, promptText, remoteDialog, removeApproval, removeAsk, setApprovals, setAsks, setPromptDockResolver, settingsDialog, showProgress } from "./dialogs.js";
 import { hintsOpen, isEditable, showHints } from "./hints.js";
 import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
@@ -837,6 +837,8 @@ initPanels({
 // ---- 服务端事件 -----------------------------------------------------------------
 
 let sessionsTimer = 0;
+setPromptDockResolver((session) => chats().find((c) => c.session === session)?.promptDock ?? null);
+
 const global = {
   sessions: () => {
     invalidateWelcomeCache({ refresh: false });
