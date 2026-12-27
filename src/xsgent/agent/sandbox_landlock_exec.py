@@ -139,7 +139,13 @@ def _validate_directory(path: str) -> None:
         raise ValueError(f"额外的可写根不是目录：{path}")
 
 
-def _build_rules(mode: str, writable_roots: list[str], handled: int) -> list[_Rule]:
+def _build_rules(
+    mode: str,
+    writable_roots: list[str],
+    handled: int,
+    *,
+    granted_roots: list[str] | None = None,
+) -> list[_Rule]:
     """生成 PATH_BENEATH 规则：写类权限只授予允许的根。"""
     file_rights = FS_WRITE_FILE
     if handled & FS_TRUNCATE:
@@ -155,10 +161,14 @@ def _build_rules(mode: str, writable_roots: list[str], handled: int) -> list[_Ru
             _validate_directory(root)
             rules.append(_Rule(root, handled, True))
     elif mode == "read-only":
-        # 只读模式不接受额外可写根
+        # 只读模式不接受 additional_writable_roots（--writable）
         pass
     else:
         raise ValueError(f"不支持的沙箱模式：{mode}")
+
+    for root in granted_roots or ():
+        _validate_directory(root)
+        rules.append(_Rule(root, handled, True))
     return rules
 
 
@@ -234,6 +244,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--mode", required=True)
     parser.add_argument("--writable", action="append", default=[])
+    parser.add_argument("--grant-writable", action="append", default=[])
     try:
         parsed = parser.parse_args(options)
     except SystemExit as exc:
@@ -247,7 +258,9 @@ def main(argv: list[str] | None = None) -> None:
         _fail("Landlock 无法限制常规文件写入")
 
     try:
-        rules = _build_rules(parsed.mode, parsed.writable, handled)
+        rules = _build_rules(
+            parsed.mode, parsed.writable, handled, granted_roots=parsed.grant_writable
+        )
         _install_rules(handled, rules)
     except (OSError, ValueError) as exc:
         _fail(str(exc))

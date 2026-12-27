@@ -174,7 +174,14 @@ class ApprovalScreen(ModalScreen[ApprovalOutcome]):
         header.append(request.tool_name, style="bold #6cb6ff")
         header.append("\n")
 
-        if request.requested_mode is not None:
+        if request.requested_roots:
+            header.append("申请写目录  ", style="dim")
+            header.append("、".join(request.requested_roots), style="bold #f85149")
+            header.append("\n")
+            reason = request.display_reason or request.reason or "未说明理由"
+            header.append("理由        ", style="dim")
+            header.append(reason)
+        elif request.requested_mode is not None:
             header.append("申请升权到  ", style="dim")
             header.append(request.requested_mode.value, style="bold #f85149")
             header.append("\n")

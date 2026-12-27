@@ -774,6 +774,17 @@ class Session:
                 event["purpose"] = purpose
             self.store.append_event(self.id, token=self.writer_token, event=event)
 
+    def private_tmp_dir(self, *, create: bool = True) -> Path | None:
+        """返回本会话私有临时目录 `<sessions_dir>/<id>/tmp`（权限 0700，设计 0025）。"""
+        if self.path is None:
+            return None
+        tmp_dir = self.path.with_suffix("") / "tmp"
+        if create:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_dir, 0o700)
+        return tmp_dir
+
     def append_audit_event(self, event: dict[str, Any]) -> None:
         """追加一条只用于审计的事件（带时间戳），不进入模型 transcript。"""
         payload = dict(event)

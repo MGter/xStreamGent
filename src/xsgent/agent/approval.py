@@ -22,7 +22,7 @@ import secrets  # 生成审批请求 id
 from collections.abc import Sequence  # 应答者链
 from dataclasses import dataclass  # 定义请求/结果对象
 from enum import StrEnum  # 封闭结果枚举
-from typing import Protocol  # 应答者接口
+from typing import Literal, Protocol  # 应答者接口
 
 import click  # click.confirm：在终端询问 y/n
 
@@ -156,6 +156,8 @@ class ApprovalRequest:
     reason: str | None = None
     display_reason: str | None = None
     requested_mode: SandboxMode | None = None  # 升权目标；普通审批为 None
+    requested_roots: tuple[str, ...] = ()  # 申请开放的单次可写目录（设计 0025）
+    grant_kind: Literal["mode", "roots"] | None = None  # 升权类型：整档或目录授权
     rule: str | None = None  # 可记住的审批规则；None 表示不提供“本会话始终允许”
 
 
@@ -219,11 +221,19 @@ class ApprovalService:
         reason: str | None = None,
         display_reason: str | None = None,
         requested_mode: SandboxMode | None = None,
+        requested_roots: tuple[str, ...] = (),
+        grant_kind: Literal["mode", "roots"] | None = None,
         session_id: str | None = None,
         agent: str = "main",
         rule: str | None = None,
     ) -> ApprovalRequest:
         """构造一条带新 request_id 的审批请求。"""
+        resolved_kind = grant_kind
+        if resolved_kind is None:
+            if requested_roots:
+                resolved_kind = "roots"
+            elif requested_mode is not None:
+                resolved_kind = "mode"
         return ApprovalRequest(
             request_id=_new_request_id(),
             session_id=session_id if session_id is not None else self._session.id,
@@ -233,6 +243,8 @@ class ApprovalService:
             reason=reason,
             display_reason=display_reason,
             requested_mode=requested_mode,
+            requested_roots=requested_roots,
+            grant_kind=resolved_kind,
             rule=rule,
         )
 
@@ -264,6 +276,8 @@ class ApprovalService:
         }
         if request.requested_mode is not None:
             asked["requested_mode"] = request.requested_mode.value
+        if request.requested_roots:
+            asked["writable_roots"] = list(request.requested_roots)
         with contextlib.suppress(SessionError):
             self._append_audit(asked)
             self._append_audit(
@@ -297,6 +311,8 @@ class ApprovalService:
         }
         if request.requested_mode is not None:
             asked["requested_mode"] = request.requested_mode.value
+        if request.requested_roots:
+            asked["writable_roots"] = list(request.requested_roots)
         remembered = (
             not ignore_memory
             and request.rule is not None
@@ -373,7 +389,13 @@ def terminal_responder() -> ApprovalResponder:
         prompt = f"{source}允许执行 {request.tool_name}？"
         if request.requested_mode is None and request.display_reason:
             prompt = f"{source}{request.display_reason}。{prompt}"
-        if request.requested_mode is not None:
+        if request.requested_roots:
+            reason = request.display_reason or request.reason or "未说明理由"
+            roots_text = "、".join(request.requested_roots)
+            prompt = (
+                f"{source}申请为本次调用开放写入目录：{roots_text}（{reason}）。{prompt}"
+            )
+        elif request.requested_mode is not None:
             reason = request.display_reason or request.reason or "未说明理由"
             prompt = (
                 f"{source}申请将 {request.tool_name} 的权限提升到 "

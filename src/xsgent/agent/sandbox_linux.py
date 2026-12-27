@@ -39,6 +39,8 @@ class SandboxExecutionPolicy:
     mode: SandboxMode
     workspace_root: Path
     additional_writable_roots: tuple[Path, ...] = ()
+    granted_writable_roots: tuple[Path, ...] = ()
+    env_tmp_dir: Path | None = None
     session_id: str | None = None
 
 
@@ -130,6 +132,29 @@ def validated_additional_writable_roots(
     return tuple(roots)
 
 
+def validated_granted_writable_roots(
+    policy: SandboxExecutionPolicy,
+) -> tuple[Path, ...]:
+    """校验本次调用/角色获批的额外可写根：read-only 与 workspace-write 均生效。"""
+    if policy.mode is SandboxMode.DANGER_FULL_ACCESS or not policy.granted_writable_roots:
+        return ()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for raw in policy.granted_writable_roots:
+        root = Path(os.path.abspath(raw))
+        if root.is_symlink():
+            raise SandboxUnavailable(f"授权的可写根不能是符号链接：{raw}")
+        if not root.exists():
+            raise SandboxUnavailable(f"授权的可写根不存在：{raw}")
+        if not root.is_dir():
+            raise SandboxUnavailable(f"授权的可写根不是目录：{raw}")
+        resolved = root.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
 _GENERIC_PERMISSION_SIGNATURES = frozenset({"permission denied", "权限不够", "权限被拒绝"})
 _NON_SANDBOX_PERMISSION_RE = re.compile(
     r"permission denied\s*\((?:publickey|password|keyboard-interactive|gssapi|hostbased)|"
@@ -199,14 +224,16 @@ class BwrapProvider:
             "/proc",
             "--die-with-parent",
         ]
+        bind_roots: list[Path] = []
         if policy.mode is SandboxMode.WORKSPACE_WRITE:
             payload += ["--tmpfs", "/tmp"]
-            roots = (
-                policy.workspace_root.resolve(),
-                *validated_additional_writable_roots(policy),
-            )
-            for root in roots:
-                payload += ["--bind", str(root), str(root)]
+            bind_roots.append(policy.workspace_root.resolve())
+            bind_roots.extend(validated_additional_writable_roots(policy))
+        for granted in validated_granted_writable_roots(policy):
+            if granted not in bind_roots:
+                bind_roots.append(granted)
+        for root in bind_roots:
+            payload += ["--bind", str(root), str(root)]
         payload += ["--", *argv]
         return ConfinedArgv(
             argv=payload,
@@ -249,6 +276,8 @@ class LandlockProvider:
             )
             for root in roots:
                 payload += ["--writable", str(root)]
+        for granted in validated_granted_writable_roots(policy):
+            payload += ["--grant-writable", str(granted)]
         payload += ["--", *argv]
         return ConfinedArgv(
             argv=payload,

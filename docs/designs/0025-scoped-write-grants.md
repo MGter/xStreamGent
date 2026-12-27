@@ -1,7 +1,7 @@
 # 设计稿 0025：作用域化升权（Scoped Write Grant）与只读角色临时目录
 
 - **日期**：2026-12-26
-- **状态**：草案（待评审，**未实现**）
+- **状态**：Phase 1–2 已实施（2026-12-27；按 §7 推荐方案落地 `writable_roots` + `justification`、`granted_writable_roots` 三后端支持与只读角色默认会话私有 `tmp`；对应需求 `R-0063`）
 - **关联**：
   - [设计稿 0001：沙箱与升权审批](0001-sandbox-and-approval.md)（两条轴、审批语义、`additional_writable_roots` 预留）
   - [决策 0003：权限预设](../decisions/0003-permission-presets.md)（三档预设，明确暂不实现 auto）

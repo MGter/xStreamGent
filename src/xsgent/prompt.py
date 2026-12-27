@@ -108,10 +108,13 @@ def _permission_note(
         if not _is_windows():
             blocked += " (including /tmp, which is not writable in read-only mode)"
         detail = (
-            f"The sandbox mode is read-only: write_file is denied and run_command may "
-            f"run but {blocked}. To write, request one-time escalation by passing "
-            "sandbox_permissions (workspace-write or danger-full-access) together with "
-            "justification."
+            "The sandbox mode is read-only: write_file is denied for repository files and "
+            f"run_command may "
+            f"run but {blocked}. Read-only subagents receive a session-private temp directory "
+            "via TMPDIR for test/tool caches. To write elsewhere, prefer one-time directory "
+            'grants via writable_roots (e.g. ["tmp"] or a specific cache directory) + '
+            "justification; only request sandbox_permissions (workspace-write or "
+            "danger-full-access) + justification when broader access is required."
         )
     elif state.sandbox is SandboxMode.WORKSPACE_WRITE:
         if _is_windows():
@@ -126,9 +129,9 @@ def _permission_note(
                 "The sandbox mode is workspace-write: writes inside the workspace and /tmp "
                 "run without approval. The bwrap backend gives /tmp a private tmpfs that "
                 "disappears when the command exits; the Landlock backend allows the host /tmp. "
-                "Writes outside are blocked by the sandbox; to go beyond the workspace, "
-                "request one-time escalation with sandbox_permissions (danger-full-access) "
-                "and justification."
+                "Writes outside are blocked by the sandbox; to write to a specific outside "
+                "directory, prefer writable_roots + justification, or request sandbox_permissions "
+                "(danger-full-access) and justification when broader access is required."
             )
         if state.approval.value == "never":
             detail += (

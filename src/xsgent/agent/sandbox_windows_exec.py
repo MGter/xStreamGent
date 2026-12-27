@@ -661,6 +661,8 @@ def _run(
     workspace: Path,
     extra_roots: list[Path],
     argv: list[str],
+    *,
+    granted_roots: list[Path] | None = None,
 ) -> int:
     if not argv:
         raise _SetupError("缺少要执行的命令")
@@ -673,6 +675,10 @@ def _run(
             writable_roots.append(_validate_root(raw))
     elif mode != "read-only":
         raise _SetupError(f"未知沙箱模式：{mode}")
+    for raw in granted_roots or ():
+        resolved = _validate_root(raw)
+        if resolved not in writable_roots:
+            writable_roots.append(resolved)
 
     temp_root: Path | None = None
     if mode == "workspace-write":
@@ -779,10 +785,11 @@ def _run(
             shutil.rmtree(temp_root, ignore_errors=True)
 
 
-def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[str]]:
+def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[Path], list[str]]:
     mode: str | None = None
     workspace: Path | None = None
     extra_roots: list[Path] = []
+    granted_roots: list[Path] = []
     command: list[str] = []
     index = 0
     while index < len(argv):
@@ -790,7 +797,7 @@ def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[str]]:
         if arg == "--":
             command = argv[index + 1 :]
             break
-        if arg in {"--mode", "--workspace", "--writable"}:
+        if arg in {"--mode", "--workspace", "--writable", "--grant-writable"}:
             if index + 1 >= len(argv):
                 raise _SetupError(f"参数缺少取值：{arg}")
             value = argv[index + 1]
@@ -798,14 +805,16 @@ def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[str]]:
                 mode = value
             elif arg == "--workspace":
                 workspace = Path(value)
-            else:
+            elif arg == "--writable":
                 extra_roots.append(Path(value))
+            else:
+                granted_roots.append(Path(value))
             index += 2
             continue
         raise _SetupError(f"未知参数：{arg}")
     if mode is None or workspace is None:
         raise _SetupError("缺少 --mode 或 --workspace")
-    return mode, workspace, extra_roots, command
+    return mode, workspace, extra_roots, granted_roots, command
 
 
 _STD_HANDLES = (-10, -11, -12)  # STD_INPUT_HANDLE / STD_OUTPUT_HANDLE / STD_ERROR_HANDLE
@@ -826,10 +835,10 @@ def _ensure_hidden_console() -> None:
 def main(argv: list[str] | None = None) -> int:
     try:
         _ensure_hidden_console()
-        mode, workspace, extra_roots, command = _parse_args(
+        mode, workspace, extra_roots, granted_roots, command = _parse_args(
             list(sys.argv[1:] if argv is None else argv)
         )
-        return _run(mode, workspace, extra_roots, command)
+        return _run(mode, workspace, extra_roots, command, granted_roots=granted_roots)
     except _SetupError as exc:
         print(f"{HELPER_ERROR_PREFIX}{exc}", file=sys.stderr, flush=True)
         return HELPER_FAILURE_EXIT

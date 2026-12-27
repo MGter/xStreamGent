@@ -1603,6 +1603,7 @@ class Hub:
             "tool": request.tool_name,
             "agent": request.agent if request.agent != "main" else "",
             "mode": request.requested_mode.value if request.requested_mode is not None else "",
+            "writableRoots": list(request.requested_roots),
             "reason": request.display_reason or request.reason or "",
             "rule": request.rule or "",
             "arguments": prettify_arguments(call, max_chars=_ARGS_MAX_CHARS)

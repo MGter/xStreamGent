@@ -46,6 +46,7 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     SandboxUnavailable,
     classify_failure,
     validated_additional_writable_roots,
+    validated_granted_writable_roots,
 )
 from xsgent.status import classify_verify_level  # 复用已有验证命令分级
 from xsgent.winconsole import hidden_window_kwargs
@@ -97,7 +98,7 @@ def truncate_output(text: str) -> str:
 
 
 def escalation_hint(mode: SandboxMode, *, tool_name: str) -> str:
-    """告诉模型如何为这一次调用申请更宽的权限。"""
+    """告诉模型如何为这一次调用申请更宽的权限（优先目录授权，整档升权兜底）。"""
     if mode is SandboxMode.READ_ONLY:
         targets = (
             "workspace-write 或 danger-full-access"
@@ -106,9 +107,19 @@ def escalation_hint(mode: SandboxMode, *, tool_name: str) -> str:
         )
     else:
         targets = "danger-full-access"
+    if tool_name == "ssh_exec":
+        return (
+            f"如需继续，可在本次调用中同时提供 sandbox_permissions（{targets}）"
+            "与 justification，申请一次性升权。"
+        )
+    scope_tip = (
+        '优先提供 writable_roots（如 ["tmp"] 或具体缓存目录）与 justification 申请单次目录写授权；'
+        if tool_name == "run_command"
+        else "优先提供 writable_roots（具体目标目录）与 justification 申请单次目录写授权；"
+    )
     return (
-        f"如需继续，可在本次调用中同时提供 sandbox_permissions（{targets}）"
-        "与 justification，申请一次性升权。"
+        f"如需继续，{scope_tip}"
+        f"确需更大范围时再提供 sandbox_permissions（{targets}）与 justification。"
     )
 
 
@@ -135,6 +146,13 @@ class WriteFileArgs(BaseModel):
 
     path: str = Field(description="文件路径，相对工作目录")
     content: str = Field(description="写入文件的完整内容（会覆盖原文件）")
+    writable_roots: list[str] | None = Field(
+        default=None,
+        description=(
+            "可选：申请本次调用额外可写的目录列表（最多 4 项，与 sandbox_permissions 互斥，"
+            "必须与 justification 成对出现）。"
+        ),
+    )
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
         description=(
@@ -165,6 +183,13 @@ class FileEdit(BaseModel):
 
 class _EditTarget(BaseModel):
     path: str = Field(description="文件路径，相对工作目录")
+    writable_roots: list[str] | None = Field(
+        default=None,
+        description=(
+            "可选：申请本次调用额外可写的目录列表（最多 4 项，与 sandbox_permissions 互斥，"
+            "必须与 justification 成对出现）。"
+        ),
+    )
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
         description=(
@@ -211,6 +236,13 @@ class RunCommandArgs(BaseModel):
     description: str | None = Field(
         default=None,
         description="可选：简短任务描述（如“开发服务器”“全量单测”），后台任务列表优先显示它。",
+    )
+    writable_roots: list[str] | None = Field(
+        default=None,
+        description=(
+            '可选：申请本次调用额外可写的目录列表（最多 4 项，可用别名 "tmp" 表示会话私有临时目录；'
+            "与 sandbox_permissions 互斥，必须与 justification 成对出现）。"
+        ),
     )
     sandbox_permissions: SandboxMode | None = Field(
         default=None,
@@ -556,6 +588,11 @@ class ToolContext:
 
         allowed = [self.root]
         policy = self.effective_policy
+        try:
+            granted = validated_granted_writable_roots(policy)
+        except SandboxUnavailable as exc:
+            raise ToolError(str(exc)) from exc
+        allowed.extend(granted)
         if for_write:
             if policy.mode is SandboxMode.WORKSPACE_WRITE:
                 try:
@@ -896,7 +933,9 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     policy = context.effective_policy
     # 先做路径 fence（解析 .. 与符号链接），再按沙箱模式判断
     path = _resolve_write_target(context, args.path, "write_file")
-    if policy.mode is SandboxMode.READ_ONLY:
+    if policy.mode is SandboxMode.READ_ONLY and not any(
+        path.is_relative_to(root) for root in validated_granted_writable_roots(policy)
+    ):
         raise ToolError(
             f"[sandbox: file-write denied under read-only mode] {args.path}。"
             + escalation_hint(policy.mode, tool_name="write_file")
@@ -1037,7 +1076,9 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     path = _resolve_write_target(
         context, args.path, "multi_edit" if multi else "edit_file"
     )
-    if policy.mode is SandboxMode.READ_ONLY:
+    if policy.mode is SandboxMode.READ_ONLY and not any(
+        path.is_relative_to(root) for root in validated_granted_writable_roots(policy)
+    ):
         raise ToolError(
             f"[sandbox: file-write denied under read-only mode] {args.path}。"
             + escalation_hint(policy.mode, tool_name="multi_edit" if multi else "edit_file")
@@ -1186,6 +1227,14 @@ async def _spawn_command(
         "stderr": asyncio.subprocess.PIPE,  # 单独捕获标准错误，用于失败分类
         **_spawn_options(),
     }
+    env_tmp = context.effective_policy.env_tmp_dir
+    if env_tmp is not None:
+        env = dict(os.environ)
+        tmp_str = str(env_tmp)
+        env["TMPDIR"] = tmp_str
+        env["TEMP"] = tmp_str
+        env["TMP"] = tmp_str
+        common["env"] = env
     if exec_argv is None and IS_WINDOWS:
         return await asyncio.create_subprocess_shell(command, **common)
     argv = exec_argv if exec_argv is not None else shell_argv(command)
@@ -1283,7 +1332,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     cmd = meta.ensure_cmd(args.command, timeout_seconds=timeout) if meta is not None else None
     if cmd is not None:
         cmd.sandbox_mode = policy.mode.value
-        cmd.escalated = args.sandbox_permissions is not None
+        cmd.escalated = args.sandbox_permissions is not None or bool(args.writable_roots)
         cmd.background = use_background
     confined: ConfinedArgv | None = None
     exec_argv: list[str] | None = None
@@ -1443,7 +1492,7 @@ def _prune_unused_defs(schema: dict[str, Any]) -> None:
         schema.pop("$defs", None)
 
 
-ESCALATION_FIELDS = ("sandbox_permissions", "justification")
+ESCALATION_FIELDS = ("sandbox_permissions", "writable_roots", "justification")
 ESCALATION_TOOLS = frozenset({"write_file", "edit_file", "multi_edit", "run_command", "ssh_exec"})
 
 

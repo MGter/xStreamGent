@@ -19,6 +19,7 @@ from xsgent.agent.sandbox_linux import (
     SandboxExecutionPolicy,
     SandboxUnavailable,
     validated_additional_writable_roots,
+    validated_granted_writable_roots,
 )
 from xsgent.agent.sandbox_windows_exec import (
     HELPER_ERROR_PREFIX,
@@ -82,6 +83,8 @@ class WindowsRestrictedTokenProvider:
         if policy.mode is SandboxMode.WORKSPACE_WRITE:
             for extra in validated_additional_writable_roots(policy):
                 payload += ["--writable", str(extra)]
+        for granted in validated_granted_writable_roots(policy):
+            payload += ["--grant-writable", str(granted)]
         payload += ["--", *argv]
         return ConfinedArgv(
             argv=payload,
