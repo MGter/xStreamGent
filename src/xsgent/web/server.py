@@ -64,6 +64,10 @@ from xsgent.remote.protocol import RemoteError
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
 from xsgent.web.hub import Client, Hub, HubError, View
 from xsgent.web.preview import OfficePdfCache, PreviewError, inline_response_meta
+from xsgent.web.read_cache import (
+    sessions_dir_fingerprint,
+    single_session_fingerprint,
+)
 
 _log = get_logger(__name__)
 
@@ -454,6 +458,8 @@ def create_app(hub: Hub, token: str) -> Starlette:
         {"approved", "flagged", "actionable", "resolved", "reopened"}
     )
 
+    audit_cache = hub.read_cache
+
     def _resolve_audit_session_id(raw_sid: str) -> str:
         sid = raw_sid.strip()
         if not sid:
@@ -500,13 +506,27 @@ def create_app(hub: Hub, token: str) -> Starlette:
             profile = request.query_params.get("redact", "standard")
             if profile not in ("standard", "strict"):
                 profile = "standard"
-            audit_doc, _ = await asyncio.to_thread(
-                prepare_export_audit,
-                hub.store,
-                sid,
-                profile=profile,  # type: ignore[arg-type]
+            force_refresh = request.query_params.get("refresh") in ("1", "true")
+            fp = single_session_fingerprint(hub.store.directory, sid)
+
+            async def _compute_single() -> dict[str, Any]:
+                def _work() -> dict[str, Any]:
+                    doc, _ = prepare_export_audit(
+                        hub.store,
+                        sid,
+                        profile=profile,  # type: ignore[arg-type]
+                    )
+                    doc["view_model"] = build_audit_view_model(doc)
+                    return doc
+
+                return await asyncio.to_thread(_work)
+
+            audit_doc = await audit_cache.get_or_compute(
+                f"audit:single:{sid}:{profile}",
+                fp,
+                _compute_single,
+                force_refresh=force_refresh,
             )
-            audit_doc["view_model"] = build_audit_view_model(audit_doc)
             return JSONResponse(audit_doc)
         except FileNotFoundError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -555,7 +575,15 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 cleaned["view_model"] = build_multi_audit_view_model(cleaned)
                 return cleaned
 
-            multi = await asyncio.to_thread(_build)
+            force_refresh = request.query_params.get("refresh") in ("1", "true")
+            fp = sessions_dir_fingerprint(hub.store.directory)
+            cache_key = f"audit:multi:{since}:{archetype or ''}:{profile}:{int(include_benign)}"
+            multi = await audit_cache.get_or_compute(
+                cache_key,
+                fp,
+                lambda: asyncio.to_thread(_build),
+                force_refresh=force_refresh,
+            )
             return JSONResponse(multi)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
@@ -594,6 +622,7 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 linked_commit=linked_commit,
                 linked_eval_task=linked_eval_task,
             )
+            audit_cache.invalidate_prefix("audit:")
             return JSONResponse({"session_id": sid, "review": review_doc})
         except FileNotFoundError as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -700,7 +729,18 @@ def create_app(hub: Hub, token: str) -> Starlette:
                 )
                 return cleaned
 
-            report = await asyncio.to_thread(_build_compare)
+            force_refresh = request.query_params.get("refresh") in ("1", "true")
+            fp = sessions_dir_fingerprint(hub.store.directory)
+            compare_key = (
+                f"audit:compare:{split_date}:{from_commit}:{to_commit}:"
+                f"{from_version}:{to_version}:{since}:{model}:{archetype}:{profile}"
+            )
+            report = await audit_cache.get_or_compute(
+                compare_key,
+                fp,
+                lambda: asyncio.to_thread(_build_compare),
+                force_refresh=force_refresh,
+            )
             return JSONResponse(report)
         except _USER_ERRORS as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

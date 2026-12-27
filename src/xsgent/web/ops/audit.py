@@ -20,6 +20,7 @@ from xsgent.web.protocol import (
     UsageOverviewRequest,
     wire_args,
 )
+from xsgent.web.read_cache import SingleflightCache, sessions_dir_fingerprint
 
 _log = get_logger(__name__)
 
@@ -69,17 +70,36 @@ async def handle_usage_overview(hub: Any, client: Client, req: UsageOverviewRequ
         raise HubError("参数 days 仅支持 7、30 或 null")
     else:
         days = raw_days
-    overview = await asyncio.to_thread(
-        build_usage_overview,
-        hub.store,
-        settings=hub.settings,
-        workspace=workspace or None,
-        include_archived=raw_include_archived,
-        days=days,
-        current_workspace=current_workspace or None,
+    cache = getattr(hub, "read_cache", None)
+    if not isinstance(cache, SingleflightCache):
+        cache = SingleflightCache(max_entries=64)
+        hub.read_cache = cache
+    force_refresh = bool(args.get("refresh"))
+    fp = sessions_dir_fingerprint(hub.store.directory)
+    cache_key = (
+        f"usage:overview:{workspace}:{current_workspace}:"
+        f"{int(raw_include_archived)}:{days}:{hub.settings.user_name}"
     )
-    overview["userName"] = hub.settings.user_name
-    return overview
+
+    async def _compute_overview() -> dict[str, Any]:
+        result = await asyncio.to_thread(
+            build_usage_overview,
+            hub.store,
+            settings=hub.settings,
+            workspace=workspace or None,
+            include_archived=raw_include_archived,
+            days=days,
+            current_workspace=current_workspace or None,
+        )
+        result["userName"] = hub.settings.user_name
+        return result
+
+    return await cache.get_or_compute(
+        cache_key,
+        fp,
+        _compute_overview,
+        force_refresh=force_refresh,
+    )
 
 
 def register(router: OpRouter) -> None:

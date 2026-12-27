@@ -3,13 +3,34 @@
 import { api } from "./api.js";
 import { h, icon, iconButton } from "./util.js";
 
-export async function fetchAuditData(sessionId, redact = "standard") {
-  const res = await fetch(
-    `/api/audit/data?session_id=${encodeURIComponent(sessionId)}&redact=${encodeURIComponent(redact)}`,
-    { credentials: "same-origin" }
-  );
-  if (!res.ok) throw new Error(`读取审计数据失败（HTTP ${res.status}）`);
-  return res.json();
+const _inflightAuditFetches = new Map();
+
+function _dedupJsonFetch(url, errPrefix) {
+  const existing = _inflightAuditFetches.get(url);
+  if (existing) return existing;
+  const promise = (async () => {
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const body = await res.json();
+        if (body && body.error) detail = body.error;
+      } catch { /* ignore */ }
+      throw new Error(`${errPrefix}（${detail}）`);
+    }
+    return res.json();
+  })();
+  _inflightAuditFetches.set(url, promise);
+  promise.finally(() => {
+    if (_inflightAuditFetches.get(url) === promise) _inflightAuditFetches.delete(url);
+  });
+  return promise;
+}
+
+export async function fetchAuditData(sessionId, redact = "standard", { refresh = false } = {}) {
+  const q = new URLSearchParams({ session_id: sessionId, redact });
+  if (refresh) q.set("refresh", "1");
+  return _dedupJsonFetch(`/api/audit/data?${q.toString()}`, "读取审计数据失败");
 }
 
 export async function submitAuditReview(payload) {
@@ -50,14 +71,11 @@ export async function submitAuditToEval(payload) {
   return body;
 }
 
-export async function fetchMultiAuditData(since = "14d", archetype = "") {
+export async function fetchMultiAuditData(since = "14d", archetype = "", { refresh = false } = {}) {
   const q = new URLSearchParams({ since });
   if (archetype) q.set("archetype", archetype);
-  const res = await fetch(`/api/audit/multi?${q.toString()}`, {
-    credentials: "same-origin",
-  });
-  if (!res.ok) throw new Error(`读取跨会话统计失败（HTTP ${res.status}）`);
-  return res.json();
+  if (refresh) q.set("refresh", "1");
+  return _dedupJsonFetch(`/api/audit/multi?${q.toString()}`, "读取跨会话统计失败");
 }
 
 export async function fetchAuditCompare(params = {}) {
@@ -65,20 +83,7 @@ export async function fetchAuditCompare(params = {}) {
   for (const [k, v] of Object.entries(params)) {
     if (v != null && String(v).trim() !== "") q.set(k, String(v).trim());
   }
-  const res = await fetch(`/api/audit/compare?${q.toString()}`, {
-    credentials: "same-origin",
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const errBody = await res.json();
-      if (errBody?.error) detail = errBody.error;
-    } catch {
-      // 忽略非 JSON 错误体
-    }
-    throw new Error(`Cohort 对比失败：${detail}`);
-  }
-  return res.json();
+  return _dedupJsonFetch(`/api/audit/compare?${q.toString()}`, "Cohort 对比失败");
 }
 
 export function auditExportUrl(sessionId, format = "html", redact = "standard") {

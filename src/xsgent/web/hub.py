@@ -120,6 +120,7 @@ from xsgent.web.protocol import (
     dump_response,
     format_validation_error,
 )
+from xsgent.web.read_cache import SingleflightCache
 from xsgent.web.snapshot_cache import WebSnapshotCache
 from xsgent.web.transcript import Item, WebRenderer, replay_items
 
@@ -179,6 +180,7 @@ class Hub:
         self.root = root
         self.store = store
         self.views: dict[str, View] = {}
+        self.read_cache = SingleflightCache(max_entries=64)
         self.clients: set[Client] = set()
         self._provider = provider
         self._extensions = extensions
