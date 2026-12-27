@@ -1187,14 +1187,40 @@ export async function settingsDialog(options = null) {
           ["file_hint_mode", "文件提示校验（file_hint_mode）"],
           ["effort_policy_mode", "推理强度策略（effort_policy_mode）"],
         ];
+        const policyDefaults = {
+          branch_budget_mode: "enforce",
+          request_guard_mode: "enforce",
+          read_budget_mode: "observe",
+          claim_gate_mode: "enforce",
+          file_hint_mode: "observe",
+          effort_policy_mode: "observe",
+        };
+        const selects = {};
+        const applyPreset = (presetMap) => {
+          for (const [k, v] of Object.entries(presetMap)) {
+            data.policyModes[k] = v;
+            if (selects[k]) selects[k].value = v;
+          }
+        };
+        const allEnforce = Object.fromEntries(defs.map(([k]) => [k, "enforce"]));
+        const allOff = Object.fromEntries(defs.map(([k]) => [k, "off"]));
         return [
           h("p.dim", {}, "执行治理策略（0030）：off=关闭 · observe=仅观测记录 · enforce=启用拦截/续期"),
+          h(
+            "div.audit-tabs",
+            { style: "margin:4px 0 8px" },
+            h("button.audit-tab", { type: "button", onclick: () => applyPreset(policyDefaults) }, "稳健默认（推荐）"),
+            h("button.audit-tab", { type: "button", onclick: () => applyPreset(allEnforce) }, "全量严格"),
+            h("button.audit-tab", { type: "button", onclick: () => applyPreset(allOff) }, "全部关闭"),
+          ),
           ...defs.map(([pkey, plabel]) => {
+            const cur = data.policyModes[pkey] || policyDefaults[pkey] || "off";
             const sel = h("select", {
               onchange: () => { data.policyModes[pkey] = sel.value; },
             }, ...["off", "observe", "enforce"].map((m) =>
-              h("option", { value: m, selected: (data.policyModes[pkey] || "off") === m }, m)
+              h("option", { value: m, selected: cur === m }, m)
             ));
+            selects[pkey] = sel;
             return h("label", {}, h("span", {}, plabel), sel);
           }),
         ];

@@ -2000,41 +2000,157 @@ function renderMulti(multi, state) {
     }
   }
 
-  // 模型横向对比（每模型一行，点击行下钻）
+  // 模型横向对比（支持默认「全部 effort」、按 effort 拆分、或按具体 effort 档位筛选）
   if (modelNames.length) {
-    root.append(
-      makeExpandableTable(
-        "模型横向对比（点击查看该模型详情）",
-        ["模型", "请求", "工具/步", "LLM/工具", "缓存", "并行", "纯todo", "思考", "费用", "$/工具"],
-        modelNames.map((name) => [name, details[name]]),
-        ([name, d]) => {
-          const beh = d.behavior || {};
-          const bm = behMetrics(beh);
-          const tr = beh.tool_requests || 0;
-          const par = tr ? `${Math.round((100 * (beh.parallel_requests || 0)) / tr)}%` : "—";
-          const todoPct = bm.todoOnlyRate != null ? `${Math.round(bm.todoOnlyRate * 100)}%` : "—";
-          const reasPct = bm.reasTokShare != null ? `${Math.round(bm.reasTokShare * 100)}%` : "—";
-          const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "—";
-          const cpt = d.cost && d.cost_per_tool != null ? `${d.cost.currency} ${Number(d.cost_per_tool).toFixed(4)}` : "—";
-          return h(
-            "tr.audit-row-click",
-            { onclick: () => { state.multiView = name; state.rerender(); } },
-            h("td", {}, h("code", {}, name)),
-            h("td", {}, String(d.calls ?? 0)),
-            h("td", {}, bm.toolsPerStep != null ? bm.toolsPerStep.toFixed(2) : "—"),
-            h("td", {}, fmtMs(bm.llmMsPerTool)),
-            h("td", {}, d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—"),
-            h("td", {}, par),
-            h("td", {}, todoPct),
-            h("td", {}, reasPct),
-            h("td", {}, c),
-            h("td", {}, cpt)
-          );
-        },
-        "暂无模型记录。",
-        12
-      )
+    const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "default"];
+    const effortSet = new Set();
+    for (const name of modelNames) {
+      const be = details[name]?.behavior?.by_effort || {};
+      for (const eff of Object.keys(be)) {
+        if ((be[eff]?.requests || 0) > 0) effortSet.add(eff);
+      }
+    }
+    const efforts = Array.from(effortSet).sort((a, b) => {
+      const ia = effortOrder.indexOf(a);
+      const ib = effortOrder.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+    });
+    const validFilter = state.effortFilter === "all"
+      || state.effortFilter === "split"
+      || efforts.includes(state.effortFilter);
+    const effortMode = validFilter ? state.effortFilter : "all";
+    state.effortFilter = effortMode;
+
+    const effMetrics = (er) => {
+      const bm = behMetrics(er);
+      const tr = er.tool_requests || 0;
+      const par = tr ? `${Math.round((100 * (er.parallel_requests || 0)) / tr)}%` : "—";
+      const todoPct = bm.todoOnlyRate != null ? `${Math.round(bm.todoOnlyRate * 100)}%` : "—";
+      const reasPct = bm.reasTokShare != null ? `${Math.round(bm.reasTokShare * 100)}%` : "—";
+      const pTok = er.prompt_tokens || 0;
+      const cachePct = pTok > 0 ? `${Math.round((100 * (er.cached_tokens || 0)) / pTok)}%` : "—";
+      return { bm, par, todoPct, reasPct, cachePct };
+    };
+
+    let headers;
+    let tableRows;
+    let renderRow;
+    if (effortMode === "all") {
+      headers = ["模型", "Effort", "请求", "工具/步", "LLM/工具", "缓存", "并行", "纯todo", "思考", "费用", "$/工具"];
+      tableRows = modelNames.map((name) => [name, details[name]]);
+      renderRow = ([name, d]) => {
+        const beh = d.behavior || {};
+        const bm = behMetrics(beh);
+        const tr = beh.tool_requests || 0;
+        const par = tr ? `${Math.round((100 * (beh.parallel_requests || 0)) / tr)}%` : "—";
+        const todoPct = bm.todoOnlyRate != null ? `${Math.round(bm.todoOnlyRate * 100)}%` : "—";
+        const reasPct = bm.reasTokShare != null ? `${Math.round(bm.reasTokShare * 100)}%` : "—";
+        const c = d.cost ? `${d.cost.currency} ${Number(d.cost.total_cost).toFixed(4)}` : "—";
+        const cpt = d.cost && d.cost_per_tool != null ? `${d.cost.currency} ${Number(d.cost_per_tool).toFixed(4)}` : "—";
+        const effKeys = Object.entries(beh.by_effort || {})
+          .filter(([, er]) => (er?.requests || 0) > 0)
+          .sort((a, b) => (b[1].requests || 0) - (a[1].requests || 0))
+          .map(([k]) => k);
+        const effSummary = effKeys.length ? effKeys.join("/") : "—";
+        return h(
+          "tr.audit-row-click",
+          { onclick: () => { state.multiView = name; state.rerender(); } },
+          h("td", {}, h("code", {}, name)),
+          h("td.dim", {}, effSummary),
+          h("td", {}, String(d.calls ?? 0)),
+          h("td", {}, bm.toolsPerStep != null ? bm.toolsPerStep.toFixed(2) : "—"),
+          h("td", {}, fmtMs(bm.llmMsPerTool)),
+          h("td", {}, d.cache_hit_rate != null ? `${Math.round(d.cache_hit_rate * 100)}%` : "—"),
+          h("td", {}, par),
+          h("td", {}, todoPct),
+          h("td", {}, reasPct),
+          h("td", {}, c),
+          h("td", {}, cpt)
+        );
+      };
+    } else if (effortMode === "split") {
+      headers = ["模型", "Effort", "请求", "工具/步", "LLM/工具", "缓存", "并行", "纯todo", "思考"];
+      tableRows = [];
+      for (const name of modelNames) {
+        const be = details[name]?.behavior?.by_effort || {};
+        for (const [eff, er] of Object.entries(be).sort((a, b) => (b[1]?.requests || 0) - (a[1]?.requests || 0))) {
+          if ((er?.requests || 0) > 0) tableRows.push([name, eff, er]);
+        }
+      }
+      renderRow = ([name, eff, er]) => {
+        const { bm, par, todoPct, reasPct, cachePct } = effMetrics(er);
+        return h(
+          "tr.audit-row-click",
+          { onclick: () => { state.multiView = name; state.rerender(); } },
+          h("td", {}, h("code", {}, name)),
+          h("td", {}, h("code", {}, eff)),
+          h("td", {}, String(er.requests ?? 0)),
+          h("td", {}, bm.toolsPerStep != null ? bm.toolsPerStep.toFixed(2) : "—"),
+          h("td", {}, fmtMs(bm.llmMsPerTool)),
+          h("td", {}, cachePct),
+          h("td", {}, par),
+          h("td", {}, todoPct),
+          h("td", {}, reasPct)
+        );
+      };
+    } else {
+      headers = ["模型", "Effort", "请求", "工具/步", "LLM/工具", "缓存", "并行", "纯todo", "思考"];
+      tableRows = modelNames
+        .map((name) => [name, effortMode, details[name]?.behavior?.by_effort?.[effortMode]])
+        .filter(([, , er]) => er && (er.requests || 0) > 0);
+      renderRow = ([name, eff, er]) => {
+        const { bm, par, todoPct, reasPct, cachePct } = effMetrics(er);
+        return h(
+          "tr.audit-row-click",
+          { onclick: () => { state.multiView = name; state.rerender(); } },
+          h("td", {}, h("code", {}, name)),
+          h("td", {}, h("code", {}, eff)),
+          h("td", {}, String(er.requests ?? 0)),
+          h("td", {}, bm.toolsPerStep != null ? bm.toolsPerStep.toFixed(2) : "—"),
+          h("td", {}, fmtMs(bm.llmMsPerTool)),
+          h("td", {}, cachePct),
+          h("td", {}, par),
+          h("td", {}, todoPct),
+          h("td", {}, reasPct)
+        );
+      };
+    }
+
+    const modelCard = makeExpandableTable(
+      "模型横向对比（点击查看该模型详情）",
+      headers,
+      tableRows,
+      renderRow,
+      "该 effort 档位下暂无模型记录。",
+      20
     );
+    if (efforts.length > 0) {
+      const effTabs = h(
+        "div.audit-tabs",
+        { style: "margin:4px 0 8px" },
+        h(
+          "button.audit-tab" + (effortMode === "all" ? ".active" : ""),
+          { type: "button", onclick: () => { state.effortFilter = "all"; state.rerender(); } },
+          "全部 effort"
+        ),
+        h(
+          "button.audit-tab" + (effortMode === "split" ? ".active" : ""),
+          { type: "button", onclick: () => { state.effortFilter = "split"; state.rerender(); } },
+          "按 effort 拆分"
+        ),
+        ...efforts.map((eff) =>
+          h(
+            "button.audit-tab" + (effortMode === eff ? ".active" : ""),
+            { type: "button", onclick: () => { state.effortFilter = eff; state.rerender(); } },
+            `effort: ${eff}`
+          )
+        )
+      );
+      const heading = modelCard.querySelector("h4");
+      if (heading) heading.after(effTabs);
+      else modelCard.prepend(effTabs);
+    }
+    root.append(modelCard);
   }
 
   // 0013 结果质量与上下文 ROI 摘要

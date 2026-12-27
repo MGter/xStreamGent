@@ -77,9 +77,24 @@ DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS = 180
 DEFAULT_BRANCH_VERIFIER_MAX_TURNS = 15
 DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT = 400_000
 DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS = False
-# 设计 0030：执行策略开关（off / observe / enforce），默认全部关闭以保持旧行为
+# 设计 0030：执行策略开关（off / observe / enforce）
+# 审计修复 #1：默认启用分级稳健策略（仍支持配置/环境变量覆盖为 off/observe/enforce）
 POLICY_MODES = ("off", "observe", "enforce")
 DEFAULT_POLICY_MODE = "off"
+DEFAULT_BRANCH_BUDGET_MODE = "enforce"
+DEFAULT_FILE_HINT_MODE = "observe"
+DEFAULT_READ_BUDGET_MODE = "observe"
+DEFAULT_REQUEST_GUARD_MODE = "enforce"
+DEFAULT_CLAIM_GATE_MODE = "enforce"
+DEFAULT_EFFORT_POLICY_MODE = "observe"
+POLICY_DEFAULT_MODES: dict[str, str] = {
+    "branch_budget_mode": DEFAULT_BRANCH_BUDGET_MODE,
+    "file_hint_mode": DEFAULT_FILE_HINT_MODE,
+    "read_budget_mode": DEFAULT_READ_BUDGET_MODE,
+    "request_guard_mode": DEFAULT_REQUEST_GUARD_MODE,
+    "claim_gate_mode": DEFAULT_CLAIM_GATE_MODE,
+    "effort_policy_mode": DEFAULT_EFFORT_POLICY_MODE,
+}
 DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS = 600
 DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS = 0
 DEFAULT_REQUEST_GUARD_NO_PROGRESS_SECONDS = 0.0
@@ -501,13 +516,13 @@ class Settings(BaseModel):
     branch_verifier_token_limit: int | None = DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT
     # 定义验收条目的分支是否强制逐条举证
     branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS
-    # 设计 0030：执行策略开关（off/observe/enforce，默认 off 沿用旧行为）
-    branch_budget_mode: str = DEFAULT_POLICY_MODE
-    file_hint_mode: str = DEFAULT_POLICY_MODE
-    read_budget_mode: str = DEFAULT_POLICY_MODE
-    request_guard_mode: str = DEFAULT_POLICY_MODE
-    claim_gate_mode: str = DEFAULT_POLICY_MODE
-    effort_policy_mode: str = DEFAULT_POLICY_MODE
+    # 设计 0030：执行策略开关（off/observe/enforce，默认分级稳健策略）
+    branch_budget_mode: str = DEFAULT_BRANCH_BUDGET_MODE
+    file_hint_mode: str = DEFAULT_FILE_HINT_MODE
+    read_budget_mode: str = DEFAULT_READ_BUDGET_MODE
+    request_guard_mode: str = DEFAULT_REQUEST_GUARD_MODE
+    claim_gate_mode: str = DEFAULT_CLAIM_GATE_MODE
+    effort_policy_mode: str = DEFAULT_EFFORT_POLICY_MODE
     branch_budget_extension_enabled: bool = False  # 仅显式启用时才允许一次续期
     branch_budget_extension_seconds: int = DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS
     branch_budget_hard_cap_seconds: int = DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS
@@ -537,12 +552,12 @@ class RuntimePolicy(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    branch_budget_mode: str = DEFAULT_POLICY_MODE
-    file_hint_mode: str = DEFAULT_POLICY_MODE
-    read_budget_mode: str = DEFAULT_POLICY_MODE
-    request_guard_mode: str = DEFAULT_POLICY_MODE
-    claim_gate_mode: str = DEFAULT_POLICY_MODE
-    effort_policy_mode: str = DEFAULT_POLICY_MODE
+    branch_budget_mode: str = DEFAULT_BRANCH_BUDGET_MODE
+    file_hint_mode: str = DEFAULT_FILE_HINT_MODE
+    read_budget_mode: str = DEFAULT_READ_BUDGET_MODE
+    request_guard_mode: str = DEFAULT_REQUEST_GUARD_MODE
+    claim_gate_mode: str = DEFAULT_CLAIM_GATE_MODE
+    effort_policy_mode: str = DEFAULT_EFFORT_POLICY_MODE
     branch_budget_extension_enabled: bool = False
     branch_budget_extension_seconds: int = DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS
     branch_budget_hard_cap_seconds: int = DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS
@@ -2625,7 +2640,8 @@ def load_settings(
     )
 
     def _policy_mode(name: str, env_key: str) -> str:
-        raw_mode = env.get(env_key, file_cfg.get(name, DEFAULT_POLICY_MODE))
+        fallback = POLICY_DEFAULT_MODES.get(name, DEFAULT_POLICY_MODE)
+        raw_mode = env.get(env_key, file_cfg.get(name, fallback))
         mode = str(raw_mode).strip().lower()
         if mode not in POLICY_MODES:
             raise ConfigError(f"{name} 只能是 {' / '.join(POLICY_MODES)}，收到：{mode!r}")

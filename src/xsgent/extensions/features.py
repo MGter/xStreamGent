@@ -247,10 +247,45 @@ def skill_tool(skills: dict[str, Skill]) -> Tool:
     )
 
 
-def skills_note(skills: list[Skill]) -> str | None:
-    if not skills:
+# 审计修复 #8：强领域技能按仓库特征按需曝光，避免无关仓库白交常驻 Token 税
+_DOMAIN_SKILL_PROJECT_MARKERS: dict[str, tuple[str, ...]] = {
+    "cpp-build": (
+        "CMakeLists.txt", "Makefile", "meson.build", "BUILD.bazel", "*.cpp", "*.cc", "*.c",
+    ),
+    "gdb": ("CMakeLists.txt", "Makefile", "*.cpp", "*.cc", "*.c", "*.rs"),
+    "ffmpeg": ("*.mp4", "*.mkv", "*.mov", "*.ts", "*.m3u8", "*.flv", "*.webm"),
+    "terraform-plan-review": ("*.tf", "*.tfvars"),
+}
+
+
+def filter_skills_for_workspace(skills: list[Skill], root: Path | None) -> list[Skill]:
+    """过滤掉与当前仓库完全无关的强领域内置技能（项目级技能不受限，所有技能仍可按名加载）。"""
+    if root is None or not root.is_dir():
+        return skills
+    filtered: list[Skill] = []
+    for sk in skills:
+        markers = _DOMAIN_SKILL_PROJECT_MARKERS.get(sk.name)
+        if markers is None or sk.source == "project":
+            filtered.append(sk)
+            continue
+        matched = False
+        for pat in markers:
+            try:
+                if any(root.glob(pat)):
+                    matched = True
+                    break
+            except OSError:
+                continue
+        if matched:
+            filtered.append(sk)
+    return filtered
+
+
+def skills_note(skills: list[Skill], *, root: Path | None = None) -> str | None:
+    visible = filter_skills_for_workspace(skills, root) if root is not None else skills
+    if not visible:
         return None
-    lines = "\n".join(f"- `{skill.name}`: {skill.description}" for skill in skills)
+    lines = "\n".join(f"- `{skill.name}`: {skill.description}" for skill in visible)
     return (
         "\n\n# Skills\nDomain playbooks you can load on demand with `skill(name)` before "
         "working in that domain (only names are listed here to save context):\n" + lines
@@ -683,7 +718,7 @@ def load_features(
         skill_catalog=skill_catalog,
         skill_paths=skill_paths,
     )
-    note = skills_note(visible)
+    note = skills_note(visible, root=root)
     return Features(
         agent=agent,
         skills=skills,

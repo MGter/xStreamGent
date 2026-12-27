@@ -1449,20 +1449,69 @@ const okpis = [
 ];
 document.getElementById('overall-kpis').innerHTML = okpis.map(([k,v]) => `<div class="card kpi"><div class="label">${{esc(k)}}</div><div class="val">${{esc(v)}}</div></div>`).join('');
 
-// Model comparison table
+// Model comparison table (with unified effort filter: 全部 effort / 按 effort 拆分 / 单档 effort)
 const cmp = document.getElementById('model-cmp');
 const mEntries = Object.entries(M.model_details || {{}});
 if (mEntries.length) {{
-  cmp.innerHTML = '<table><thead><tr><th>模型</th><th>会话</th><th>请求</th><th>失败</th><th>Token</th><th>缓存命中</th><th>委派率</th><th>并行率</th><th>费用</th></tr></thead><tbody>'
-    + mEntries.map(([name, d]) => {{
-      const beh = d.behavior || {{}};
-      const tr = beh.tool_requests || 0;
-      const del = tr ? (100 * (beh.subagent_requests || 0) / tr).toFixed(1) + '%' : '—';
-      const par = tr ? (100 * (beh.parallel_requests || 0) / tr).toFixed(1) + '%' : '—';
-      const c = d.cost ? (d.cost.currency + ' ' + Number(d.cost.total_cost).toFixed(4)) : '—';
-      return `<tr class="click-row" data-jump="${{esc(name)}}"><td><code>${{esc(name)}}</code></td><td>${{d.sessions ?? 0}}</td><td>${{d.calls ?? 0}}</td><td>${{d.errors ?? 0}}</td><td>${{(d.total_tokens || 0).toLocaleString()}}</td><td>${{d.cache_hit_rate != null ? Math.round(d.cache_hit_rate * 100) + '%' : '—'}}</td><td>${{del}}</td><td>${{par}}</td><td>${{esc(c)}}</td></tr>`;
-    }}).join('') + '</tbody></table>';
-  cmp.querySelectorAll('[data-jump]').forEach(tr => tr.addEventListener('click', () => selectView('model:' + tr.dataset.jump)));
+  const effOrder = ['minimal', 'low', 'medium', 'high', 'xhigh', 'default'];
+  const effSet = new Set();
+  mEntries.forEach(([, d]) => {{
+    const be = (d.behavior || {{}}).by_effort || {{}};
+    Object.entries(be).forEach(([k, er]) => {{ if ((er && er.requests) > 0) effSet.add(k); }});
+  }});
+  const efforts = Array.from(effSet).sort((a, b) => {{
+    const ia = effOrder.indexOf(a), ib = effOrder.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  }});
+  let activeEffort = 'all';
+  const renderModelCmp = () => {{
+    const tabsHtml = efforts.length
+      ? '<div class="tabs" style="margin:4px 0 8px">'
+        + `<button class="tab${{activeEffort==='all'?' active':''}}" data-eff="all">全部 effort</button>`
+        + `<button class="tab${{activeEffort==='split'?' active':''}}" data-eff="split">按 effort 拆分</button>`
+        + efforts.map(e => `<button class="tab${{activeEffort===e?' active':''}}" data-eff="${{esc(e)}}">effort: ${{esc(e)}}</button>`).join('')
+        + '</div>'
+      : '';
+    let tableHtml = '';
+    if (activeEffort === 'all') {{
+      tableHtml = '<table><thead><tr><th>模型</th><th>Effort</th><th>会话</th><th>请求</th><th>失败</th><th>Token</th><th>缓存命中</th><th>委派率</th><th>并行率</th><th>费用</th></tr></thead><tbody>'
+        + mEntries.map(([name, d]) => {{
+          const beh = d.behavior || {{}};
+          const tr = beh.tool_requests || 0;
+          const del = tr ? (100 * (beh.subagent_requests || 0) / tr).toFixed(1) + '%' : '—';
+          const par = tr ? (100 * (beh.parallel_requests || 0) / tr).toFixed(1) + '%' : '—';
+          const c = d.cost ? (d.cost.currency + ' ' + Number(d.cost.total_cost).toFixed(4)) : '—';
+          const eKeys = Object.entries(beh.by_effort || {{}}).filter(([, r]) => (r && r.requests) > 0).sort((a, b) => (b[1].requests||0)-(a[1].requests||0)).map(([k]) => k);
+          return `<tr class="click-row" data-jump="${{esc(name)}}"><td><code>${{esc(name)}}</code></td><td class="meta">${{esc(eKeys.join('/') || '—')}}</td><td>${{d.sessions ?? 0}}</td><td>${{d.calls ?? 0}}</td><td>${{d.errors ?? 0}}</td><td>${{(d.total_tokens || 0).toLocaleString()}}</td><td>${{d.cache_hit_rate != null ? Math.round(d.cache_hit_rate * 100) + '%' : '—'}}</td><td>${{del}}</td><td>${{par}}</td><td>${{esc(c)}}</td></tr>`;
+        }}).join('') + '</tbody></table>';
+    }} else {{
+      const rows = [];
+      mEntries.forEach(([name, d]) => {{
+        const be = (d.behavior || {{}}).by_effort || {{}};
+        const list = activeEffort === 'split'
+          ? Object.entries(be).filter(([, r]) => (r && r.requests) > 0).sort((a, b) => (b[1].requests||0)-(a[1].requests||0))
+          : (be[activeEffort] && be[activeEffort].requests > 0 ? [[activeEffort, be[activeEffort]]] : []);
+        list.forEach(([eff, er]) => rows.push([name, eff, er]));
+      }});
+      tableHtml = rows.length
+        ? '<table><thead><tr><th>模型</th><th>Effort</th><th>请求</th><th>工具/步</th><th>缓存命中</th><th>并行率</th><th>思考占比</th></tr></thead><tbody>'
+          + rows.map(([name, eff, er]) => {{
+            const tr = er.tool_requests || 0;
+            const tps = tr ? ((er.emitted_tools || 0) / tr).toFixed(2) : '—';
+            const par = tr ? Math.round(100 * (er.parallel_requests || 0) / tr) + '%' : '—';
+            const pTok = er.prompt_tokens || 0;
+            const cache = pTok > 0 ? Math.round(100 * (er.cached_tokens || 0) / pTok) + '%' : '—';
+            const cTok = er.completion_tokens || 0;
+            const reas = cTok > 0 ? Math.round(100 * (er.reasoning_tokens || 0) / cTok) + '%' : '—';
+            return `<tr class="click-row" data-jump="${{esc(name)}}"><td><code>${{esc(name)}}</code></td><td><code>${{esc(eff)}}</code></td><td>${{er.requests ?? 0}}</td><td>${{tps}}</td><td>${{cache}}</td><td>${{par}}</td><td>${{reas}}</td></tr>`;
+          }}).join('') + '</tbody></table>'
+        : '<div class="meta">该 effort 档位下暂无模型记录。</div>';
+    }}
+    cmp.innerHTML = tabsHtml + tableHtml;
+    cmp.querySelectorAll('[data-eff]').forEach(btn => btn.addEventListener('click', () => {{ activeEffort = btn.dataset.eff; renderModelCmp(); }}));
+    cmp.querySelectorAll('[data-jump]').forEach(tr => tr.addEventListener('click', () => selectView('model:' + tr.dataset.jump)));
+  }};
+  renderModelCmp();
 }} else {{
   cmp.innerHTML = '<div class="meta">暂无模型维度统计数据。</div>';
 }}

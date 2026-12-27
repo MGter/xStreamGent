@@ -271,14 +271,15 @@ def test_precheck_recovery_readonly_and_blockers(tmp_path: Path) -> None:
 
 
 def test_policy_defaults_off_and_snapshot_immutable() -> None:
-    """策略默认全部 off；快照不可变，配置解析后保持单源。"""
+    """策略默认启用分级稳健配置；快照不可变，配置解析后保持单源。"""
     settings = Settings(api_key=SecretStr(""), model="m")
     policy = policy_from_settings(settings)
-    assert policy.branch_budget_mode == "off"
-    assert policy.file_hint_mode == "off"
-    assert policy.read_budget_mode == "off"
-    assert policy.request_guard_mode == "off"
-    assert policy.claim_gate_mode == "off"
+    assert policy.branch_budget_mode == "enforce"
+    assert policy.file_hint_mode == "observe"
+    assert policy.read_budget_mode == "observe"
+    assert policy.request_guard_mode == "enforce"
+    assert policy.claim_gate_mode == "enforce"
+    assert policy.effort_policy_mode == "observe"
     assert policy.branch_budget_extension_enabled is False
     with pytest.raises(ValueError):
         policy.branch_budget_mode = "enforce"  # type: ignore[misc]

@@ -999,6 +999,55 @@ def _session_permission_prompt(
     return note
 
 
+def _extract_partial_branch_result(child: Session, handle: BranchHandle) -> str:
+    """子代理超时或取消时，零 LLM 成本提取已读/已改文件与最后阶段性结论，防止成果归零。"""
+    read_files: list[str] = []
+    edited_files: list[str] = []
+    last_assistant_text = ""
+    for msg in getattr(child, "messages", ()) or ():
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            last_assistant_text = content.strip()
+        for call in msg.get("tool_calls") or ():
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") or {}
+            name = fn.get("name")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args)
+                except ValueError:
+                    continue
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                continue
+            path = args.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            if name in ("read_file", "read_symbol", "outline") and path not in read_files:
+                read_files.append(path)
+            elif name in ("edit_file", "multi_edit", "write_file") and path not in edited_files:
+                edited_files.append(path)
+
+    parts: list[str] = []
+    if edited_files:
+        parts.append("已修改文件：" + ", ".join(edited_files[:12]))
+    if read_files:
+        parts.append("已读取文件：" + ", ".join(read_files[:15]))
+    if last_assistant_text:
+        parts.append("最后阶段性输出：\n" + last_assistant_text[-1200:])
+    if not parts:
+        return ""
+    return (
+        f"[部分结果保留 · 分支 @{handle.snapshot.branch_id} 未完整收尾，已提取阶段产出]\n"
+        + "\n".join(parts)
+    )
+
+
 def compose_system_prompt(
     session: Session,
     registry: ToolRegistry,
@@ -1379,6 +1428,7 @@ class Agent:
         self._last_goal_masked_failure: str | None = None
         # 工具 Schema 序列化与哈希缓存（按 tools 集合版本复用）
         self._tools_cache_key: tuple[Any, ...] | None = None
+        self._worktrees_exposed: bool = False
         self._cached_tools_list: list[ChatCompletionToolParam] | None = None
         self._cached_tools_json: str = ""
         self._cached_tools_hash: str = ""
@@ -1512,6 +1562,52 @@ class Agent:
         except Exception:
             return ""
         return ""
+
+    _CODE_FILE_SUFFIXES = frozenset(
+        {
+            ".py", ".js", ".ts", ".jsx", ".tsx",
+            ".c", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs", ".java",
+        }
+    )
+
+    def _should_block_unverified_claim(self, session: Session, text: str) -> bool:
+        """claim_gate_mode=enforce 时，判断本回合是否修改了源码却未验证就宣称完成。"""
+        if not text or not self._turn_did_edit:
+            return False
+        code_paths = [
+            p for p in self._turn_edited_paths
+            if Path(p).suffix.lower() in self._CODE_FILE_SUFFIXES
+        ]
+        if not code_paths:
+            return False
+        turn_id = self._active_turn.turn_id if self._active_turn is not None else ""
+        from xsgent.agent.verification.claims import evaluate_claim_check
+        from xsgent.agent.verification.gate import evaluate_delivery_gate
+
+        reports = [
+            r
+            for r in session._verification_reports
+            if not r.get("turn_id") or r.get("turn_id") == turn_id
+        ]
+        payload = evaluate_claim_check(
+            text,
+            turn_id=turn_id,
+            saw_edit=True,
+            reports=reports,
+            scope_seed=str(self._registry.root),
+        )
+        if payload is None:
+            return False
+        gate = evaluate_delivery_gate(
+            claim_kind=str(payload.get("kind") or ""),
+            saw_edit=True,
+            reports=reports,
+            changed_paths=code_paths,
+            workspace_version=self._workspace_version(),
+            last_edit_at=self._last_edit_at,
+            required_checks=(),
+        )
+        return gate.get("decision") == "block_success"
 
     def _record_claim_checked(self, session: Session, text: str, *, turn_id: str) -> None:
         """回合完成后旁路记录完成宣称核对结果（不改变回答与权限）。"""
@@ -2348,6 +2444,16 @@ class Agent:
                             )
                     if action.decision == "wrap_up":
                         self._on_notice(f"[{snap.branch_id}] 预算进入收尾阶段，停止接收额外工作")
+                        with contextlib.suppress(Exception):
+                            handle.inbox.append(
+                                InboxEnvelope(
+                                    kind="steer",
+                                    content=(
+                                        "[预算收尾提醒] 剩余时间预算即将耗尽，请立即停止新探索，"
+                                        "汇总当前已验证结论、已修改文件与剩余未完成项并结束回合。"
+                                    ),
+                                )
+                            )
                     if action.decision == "expire":
                         if policy_mode == "enforce":
                             expiry_event.set()
@@ -2451,7 +2557,21 @@ class Agent:
                         elapsed_ms=supervisor.elapsed_ms(),
                         remaining_ms=supervisor.remaining_ms(),
                     )
-        return BranchTurnResult(status=status, answer=answer, error=error, usage=snap.usage)
+        partial_preserved = False
+        if status in ("timeout", "cancelled") and not answer.strip():
+            partial = _extract_partial_branch_result(child, handle)
+            if partial:
+                answer = partial
+                partial_preserved = True
+                handle.last_answer = partial
+                snap.result_preview = partial[:800]
+        return BranchTurnResult(
+            status=status,
+            answer=answer,
+            error=error,
+            usage=snap.usage,
+            partial_result_preserved=partial_preserved,
+        )
 
     def _record_hook_records(
         self, session: Session, records: Sequence[dict[str, object]], *, call_id: str | None = None
@@ -2864,8 +2984,13 @@ class Agent:
         if self._registry.remote is None and allowed_wt:
             include_worktrees = not self._defer_builtin_tools
             if not include_worktrees:
-                with contextlib.suppress(Exception):
-                    include_worktrees = bool(self._worktree_store.list())
+                if self._worktrees_exposed:
+                    include_worktrees = True
+                else:
+                    with contextlib.suppress(Exception):
+                        if self._worktree_store.list():
+                            self._worktrees_exposed = True
+                            include_worktrees = True
         include_schedule = session.depth == 0
         # 只有主会话且装配了提问服务时才暴露 ask_user，避免向模型公布不可用的交互工具
         include_ask = session.depth == 0 and self._ask is not None
@@ -2935,6 +3060,7 @@ class Agent:
             if decision.text:
                 prompt = f"{question}\n\n[hook 补充上下文]\n{decision.text}"
         stop_rounds = 0
+        claim_gate_rounds = 0
         is_user_turn = True
         pending_attachments: Sequence[Attachment] = attachments
         while True:
@@ -2959,6 +3085,21 @@ class Agent:
                     self._on_notice(f"Stop 钩子要求继续：{preview(decision.text, 80)}")
                     prompt = f"[Stop hook] 任务还不能结束：{decision.text}"
                     continue
+            if (
+                session.depth == 0
+                and claim_gate_rounds == 0
+                and self._turn_did_edit
+                and self._policy.mode("claim_gate_mode") == "enforce"
+                and self._should_block_unverified_claim(session, text)
+            ):
+                claim_gate_rounds += 1
+                self._on_notice("交付门禁拦截：检测到源码改动未验证，要求先运行增量测试/检查")
+                prompt = (
+                    "[交付验证门禁] 检测到本回合修改了源码文件但尚未执行有效验证。"
+                    "请先运行增量测试（如 `uv run pytest --testmon` 或针对改动文件的测试）"
+                    "与静态检查（如 `uv run ruff check`），确认通过后再汇报完成。"
+                )
+                continue
             goal = session.goal
             if goal is None or goal.status is not GoalStatus.ACTIVE:
                 return text
@@ -4902,6 +5043,21 @@ class Agent:
                 remaining = provider_fn()
                 if remaining is not None:
                     guard_kwargs["remaining_seconds"] = remaining
+        if guard_kwargs:
+            import inspect
+
+            try:
+                sig = inspect.signature(self._llm.stream_turn)
+                has_var_kw = any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+                if not has_var_kw:
+                    guard_kwargs = {
+                        k: v for k, v in guard_kwargs.items() if k in sig.parameters
+                    }
+            except (TypeError, ValueError):
+                pass
         stream = (
             self._llm.stream_turn(messages, tools=tools, **guard_kwargs)
             if guard_kwargs

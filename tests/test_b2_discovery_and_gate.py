@@ -349,7 +349,7 @@ async def test_agent_claim_gate_blocks_without_extra_turns(
         await agent.run(session, "改文件")
     finally:
         await agent.aclose()
-    assert llm.step == 2  # 不无限追加模型轮次
+    assert llm.step == (3 if mode == "enforce" else 2)  # enforce 仅纠偏一次，不无限追加模型轮次
     events = store.read_events(session.id)
     gate = next(e for e in events if e["type"] == "harness/claim_gate")
     assert gate["decision"] == "block_success" and gate["state"] == "unverified"

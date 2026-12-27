@@ -210,6 +210,82 @@ def _head_tail_lines(lines: list[str], limit: int) -> list[str]:
     return _cap_block(lines, limit, head=head_n)
 
 
+_ERROR_ANCHOR_RE = re.compile(
+    r"(?i)(traceback|error:|exception|assert|failed|panic|segmentation fault|abort|timeout)"
+)
+
+
+def _trim_preserving_errors(text: str, budget: int) -> tuple[str, int]:
+    """审计修复 #7：超预算裁剪时先保底保留含报错/Traceback 的上下文窗口，再用剩余预算取头尾。"""
+    if len(text) <= budget:
+        return text, 0
+    lines = text.splitlines()
+    if len(lines) <= 8:
+        return head_tail(text, budget)
+    err_indices: list[int] = [
+        i for i, ln in enumerate(lines) if _ERROR_ANCHOR_RE.search(ln)
+    ]
+    if not err_indices:
+        return head_tail(text, budget)
+    err_budget = max(400, int(budget * 0.55))
+    keep_err: set[int] = set()
+    used_err = 0
+    for idx in err_indices:
+        for j in range(max(0, idx - 2), min(len(lines), idx + 6)):
+            if j in keep_err:
+                continue
+            cost = len(lines[j]) + 1
+            if used_err + cost > err_budget:
+                break
+            keep_err.add(j)
+            used_err += cost
+        if used_err >= err_budget:
+            break
+    if not keep_err:
+        return head_tail(text, budget)
+    rem_budget = max(200, budget - used_err - 80)
+    head_budget = rem_budget // 2
+    tail_budget = rem_budget - head_budget
+    keep: set[int] = set(keep_err)
+    used_h = 0
+    for i in range(len(lines)):
+        if i in keep:
+            continue
+        cost = len(lines[i]) + 1
+        if used_h + cost > head_budget:
+            break
+        keep.add(i)
+        used_h += cost
+    used_t = 0
+    for i in range(len(lines) - 1, -1, -1):
+        if i in keep:
+            continue
+        cost = len(lines[i]) + 1
+        if used_t + cost > tail_budget:
+            break
+        keep.add(i)
+        used_t += cost
+    ordered = sorted(keep)
+    out: list[str] = []
+    prev = -1
+    omitted = 0
+    for idx in ordered:
+        if prev >= 0 and idx > prev + 1:
+            gap = idx - prev - 1
+            omitted += gap
+            out.append(f"...[省略 {gap} 行]...")
+        out.append(lines[idx])
+        prev = idx
+    if prev < len(lines) - 1:
+        gap = len(lines) - 1 - prev
+        omitted += gap
+        out.append(f"...[省略末尾 {gap} 行]...")
+    result = "\n".join(out)
+    if len(result) > budget:
+        return head_tail(result, budget)
+    return result, omitted
+
+
 def head_tail(text: str, budget: int = DEFAULT_BUDGET_CHARS) -> tuple[str, int]:
     """回退策略：保留开头约 40% 与结尾约 60% 预算的行，中间标注省略行数。
 
@@ -1973,8 +2049,8 @@ def compact_output(
             return FilterResult(redacted, None, original_chars, original_lines)
         kept = len(out)
         if len(compacted) > budget:
-            compacted, _ = head_tail(compacted, budget)
-            reason = "规则包输出超预算，再取开头 + 结尾"
+            compacted, _ = _trim_preserving_errors(compacted, budget)
+            reason = "规则包输出超预算，优先保留报错上下文后取开头 + 结尾"
             kept = _count_lines(compacted)
         return FilterResult(
             compacted,

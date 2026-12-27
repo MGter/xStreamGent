@@ -747,6 +747,17 @@ def collect_children(
         elif et == "subagent/completed":
             completed[cid] = ev
             completed_idx[cid] = idx
+        elif et == "branch/completed":
+            prev = completed.get(cid)
+            if prev is None:
+                completed[cid] = ev
+                completed_idx[cid] = idx
+            else:
+                merged = dict(prev)
+                for key in ("partial_result_preserved", "worktree_id", "worktree_state", "status"):
+                    if ev.get(key) is not None and merged.get(key) is None:
+                        merged[key] = ev[key]
+                completed[cid] = merged
 
     tree: list[dict[str, Any]] = []
     summary = {

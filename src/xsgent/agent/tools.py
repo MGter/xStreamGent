@@ -394,7 +394,25 @@ class FileStateTracker:
             return
         seen = self._records.get(self._key(canonical, root))
         if seen is None:
-            snippet = self._preview_snippet(canonical)
+            snippet = self._preview_snippet(canonical, max_lines=200, max_chars=8192)
+            # 审计修复 #3：小文件已在预览里完整展示时刷新已读状态，免去多余 read_file 往返
+            if snippet and "后续省略]" not in snippet:
+                total_lines = snippet.count("\n")
+                self.record(
+                    canonical,
+                    root=root,
+                    total_lines=max(1, total_lines - 1),
+                    partial=False,
+                    source="preview_refresh",
+                )
+                refreshed = snippet.replace(
+                    "最新内容预览（确认前仍须先 read_file 更新状态）：",
+                    "最新完整内容预览（已自动刷新已读状态，核对后可直接重试编辑）：",
+                )
+                raise ToolError(
+                    f"{raw_path} 已存在，但本会话此前未读过它；"
+                    f"已附完整内容并刷新状态，请核对后直接重试编辑。{refreshed}"
+                )
             raise ToolError(
                 f"{raw_path} 已存在，但本会话还没有读过它：先用 read_file 读取，再修改。{snippet}"
             )
@@ -809,10 +827,18 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         else:
             read_kind = "full"
     else:
-        # observe：输出保持旧行为，只计算并上报本应触发的软预算观测
+        # observe：输出保持旧行为，并在截断时附带轻量符号导航引导使用 read_symbol
         result, total, end, truncated = _format_numbered_lines_meta(
             text, offset=args.offset, limit=args.limit
         )
+        if truncated and args.offset == 1 and args.limit == DEFAULT_READ_LIMIT:
+            outline_hint = outline_for(path, text)
+            if outline_hint:
+                result = (
+                    result
+                    + "\n\n[符号导航 · 建议改用 read_symbol 或 read_file(offset, limit) 精准读取]\n"
+                    + outline_hint
+                )
         range_start = args.offset if total else 1
         range_end = end if end >= range_start else range_start
         partial = bool(truncated or range_start > 1 or end < total)
@@ -1032,6 +1058,31 @@ def _edit_diff(old_text: str, new_text: str, shown: str) -> str:
     return "\n".join(diff)
 
 
+def _fuzzy_near_match_snippet(text: str, old: str, *, context_lines: int = 4) -> str:
+    """当 old_string 未命中时，用行级相似度定位最相近片段并附带行号，减少整文件重读。"""
+    file_lines = text.splitlines()
+    needle_lines = [ln.strip() for ln in old.splitlines() if ln.strip()]
+    if not file_lines or not needle_lines:
+        return ""
+    anchor = needle_lines[0]
+    best_idx = -1
+    best_ratio = 0.0
+    for idx, line in enumerate(file_lines):
+        cand = line.strip()
+        if not cand:
+            continue
+        ratio = difflib.SequenceMatcher(None, anchor, cand).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_idx = idx
+    if best_idx < 0 or best_ratio < 0.55:
+        return ""
+    start = max(0, best_idx - context_lines)
+    end = min(len(file_lines), best_idx + max(len(needle_lines), 1) + context_lines)
+    excerpt = [f"{i + 1:>6}\t{file_lines[i][:240]}" for i in range(start, end)]
+    return "\n最相近内容参考（带行号）：\n" + "\n".join(excerpt)
+
+
 def _apply_edit(text: str, path: str, args: FileEdit) -> tuple[str, int]:
     if args.old_string == "":
         raise ToolError("old_string 不能为空；新建或整体重写文件请用 write_file")
@@ -1044,9 +1095,10 @@ def _apply_edit(text: str, path: str, args: FileEdit) -> tuple[str, int]:
         old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
         count = text.count(old)
     if count == 0:
+        near = _fuzzy_near_match_snippet(text, old)
         raise ToolError(
             f"在 {path} 里没有找到 old_string。请确认缩进、空白与文件完全一致"
-            "（read_file 输出的行号前缀不属于文件内容），必要时重新 read_file。"
+            f"（read_file 输出的行号前缀不属于文件内容），必要时重新 read_file。{near}"
         )
     if count > 1 and not args.replace_all:
         line_nums: list[str] = []
@@ -1328,6 +1380,88 @@ def _is_long_verify_command(command: str) -> bool:
     return classify_verify_level(" ".join(tokens)) in {"L2", "L3", "L4"}
 
 
+_SHELL_UNSAFE_TOKENS = ("|", ">", "<", "&&", "||", ";", "`", "$(", "\n")
+
+
+def _exe_stem(raw: str) -> str:
+    """提取命令可执行文件主名（剥离路径与 Windows 扩展名）。"""
+    name = raw.replace("\\", "/").rsplit("/", 1)[-1]
+    low = name.casefold()
+    for ext in (".exe", ".cmd", ".bat"):
+        if low.endswith(ext):
+            return name[: -len(ext)]
+    return name
+
+
+def _sync_readonly_shell_file_read(command: str, context: ToolContext) -> None:
+    """对确定性的单文件只读 Shell 读取（cat/head/tail/sed -n）同步登记已读状态，降低编辑摩擦。"""
+    cmd = command.strip()
+    if not cmd or any(tok in cmd for tok in _SHELL_UNSAFE_TOKENS):
+        return
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return
+    if len(tokens) < 2:
+        return
+    prog = _exe_stem(tokens[0])
+    target: str | None = None
+    if prog in ("cat", "head", "tail"):
+        non_flags = [t for t in tokens[1:] if not t.startswith("-")]
+        if len(non_flags) == 1:
+            target = non_flags[0]
+    elif prog == "sed" and "-n" in tokens[1:] and "-i" not in tokens[1:]:
+        non_flags = [t for t in tokens[1:] if not t.startswith("-")]
+        if len(non_flags) == 2:
+            target = non_flags[1]
+    if not target:
+        return
+    try:
+        candidate = (context.root / target).resolve(strict=False)
+        root_resolved = context.root.resolve(strict=False)
+        if not candidate.is_file() or not candidate.is_relative_to(root_resolved):
+            return
+        if context.files is not None:
+            existing = context.files.lookup(candidate, root=context.root)
+            if existing is None or existing.stale:
+                context.files.record(
+                    candidate,
+                    root=context.root,
+                    partial=(prog != "cat"),
+                    source="shell_read",
+                )
+    except OSError:
+        return
+
+
+def _polling_shell_hint(command: str) -> str:
+    """审计修复 #9：识别低效的 sleep/date 轮询，提示改用原生等待工具。"""
+    cmd = command.strip()
+    if not cmd:
+        return ""
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        return ""
+    if not tokens:
+        return ""
+    prog = _exe_stem(tokens[0]).casefold()
+    if prog in ("sleep", "date") and len(tokens) <= 3:
+        from xsgent.agent.background import JOBS
+
+        has_active_jobs = any(
+            getattr(j, "status", None) == "running" or getattr(j, "returncode", None) is None
+            for j in JOBS.jobs.values()
+        )
+        if has_active_jobs or prog == "sleep":
+            return (
+                "\n[提示] 避免在 run_command 里反复用 sleep/date 轮询；"
+                "等待后台命令请用 command_output(job_id=..., wait_seconds=...)，"
+                "等待子代理请用 branch_wait，短等待请用内置 sleep 工具。"
+            )
+    return ""
+
+
 def _should_auto_background(args: RunCommandArgs) -> bool:
     """Swarm 上下文且未显式指定 background 时，明显的长验证命令自动转后台。"""
     return (
@@ -1345,6 +1479,13 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
     meta = context.telemetry
     auto_background = _should_auto_background(args)
     use_background = args.background or auto_background
+    # 审计修复 #7：主会话中未显式传超时的长验证命令自动抬升默认超时下限至 180s
+    if (
+        not use_background
+        and "timeout_seconds" not in args.model_fields_set
+        and _is_long_verify_command(args.command)
+    ):
+        timeout = max(timeout, 180.0)
     cmd = meta.ensure_cmd(args.command, timeout_seconds=timeout) if meta is not None else None
     if cmd is not None:
         cmd.sandbox_mode = policy.mode.value
@@ -1428,7 +1569,12 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         if meta is not None:
             meta.status = ToolStatus.TIMEOUT
             meta.reason_code = ReasonCode.COMMAND_TIMEOUT
-        raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止") from exc
+        hint = ""
+        if "git status" in args.command:
+            hint = "（若为大仓库或锁文件阻塞，可检查 .git/index.lock 或加 --untracked-files=no）"
+        elif _is_long_verify_command(args.command):
+            hint = "（长测试/构建建议传 background=true 或调大 timeout_seconds）"
+        raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止{hint}") from exc
     except BaseException:
         # 取消（CancelledError）或任意异常退出时同样终止进程树并回收，绝不遗留孤儿进程
         await _terminate_process_tree(proc)
@@ -1480,6 +1626,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 meta.status = ToolStatus.FAILED
                 meta.reason_code = ReasonCode.NONZERO_EXIT
 
+    if returncode == 0 and context.files is not None:
+        _sync_readonly_shell_file_read(args.command, context)
+
     if returncode != 0 and meta is not None:
         meta.status = ToolStatus.FAILED
         meta.reason_code = ReasonCode.NONZERO_EXIT
@@ -1489,9 +1638,10 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         if masked_failure is not None
         else ""
     )
+    poll_note = _polling_shell_hint(args.command) if returncode == 0 else ""
     if output:
-        return f"退出码：{returncode}\n{output}{note}"
-    return f"退出码：{returncode}（无输出）{note}"
+        return f"退出码：{returncode}\n{output}{note}{poll_note}"
+    return f"退出码：{returncode}（无输出）{note}{poll_note}"
 
 
 def _prune_unused_defs(schema: dict[str, Any]) -> None:

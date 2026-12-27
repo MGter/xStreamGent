@@ -144,6 +144,8 @@ def _empty_effort_row() -> Record:
         "llm_ms_calls": 0,
         "reasoning_ms": 0,
         "reasoning_ms_calls": 0,
+        "prompt_tokens": 0,
+        "cached_tokens": 0,
         "completion_tokens": 0,
         "reasoning_tokens": 0,
     }
@@ -493,10 +495,14 @@ def collect_behavior(
             raw_usage = req.get("usage")
             usage = raw_usage if isinstance(raw_usage, dict) else {}
             p_tok = int(usage.get("prompt_tokens") or 0)
+            cached_tok = int(usage.get("cached_tokens") or 0)
             c_tok = int(usage.get("completion_tokens") or 0)
             r_tok = int(usage.get("reasoning_tokens") or 0)
             if p_tok > 0:
                 row["prompt_tokens"] += p_tok
+                eff_row["prompt_tokens"] += p_tok
+            if cached_tok > 0:
+                eff_row["cached_tokens"] += cached_tok
             if c_tok > 0:
                 row["completion_tokens"] += c_tok
                 eff_row["completion_tokens"] += c_tok

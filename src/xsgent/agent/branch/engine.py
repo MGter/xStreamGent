@@ -411,6 +411,7 @@ class BranchTurnResult:
     answer: str = ""
     error: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
+    partial_result_preserved: bool = False
 
 
 BranchRunner = Callable[
@@ -1137,6 +1138,64 @@ class BranchEngine:
             handoffs.append(item)
         return handoffs
 
+    def _build_known_read_summary(self, *, exclude_branch_id: str) -> str:
+        """汇总父级与已结束兄弟分支已读文件路径，避免子代理重复探索（上限 800 字符）。"""
+        seen_paths: list[str] = []
+        seen_set: set[str] = set()
+
+        def _collect_from_messages(msgs: Sequence[Any]) -> None:
+            for msg in msgs:
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                for call in msg.get("tool_calls") or ():
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") or {}
+                    if fn.get("name") not in ("read_file", "read_symbol", "outline"):
+                        continue
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args)
+                        except ValueError:
+                            continue
+                    elif isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        continue
+                    path = args.get("path")
+                    if isinstance(path, str) and path and path not in seen_set:
+                        seen_set.add(path)
+                        seen_paths.append(path)
+
+        if self._trunk_messages_provider is not None:
+            with contextlib.suppress(Exception):
+                _collect_from_messages(self._trunk_messages_provider())
+        for bid, other in self._by_branch_id.items():
+            if bid == exclude_branch_id:
+                continue
+            if other.session_obj is not None:
+                msgs = getattr(other.session_obj, "messages", None)
+                if isinstance(msgs, Sequence) and not isinstance(msgs, (str, bytes)):
+                    _collect_from_messages(msgs)
+
+        if not seen_paths:
+            return ""
+        header = (
+            "<known_workspace_facts>\n"
+            "以下文件已由父级或兄弟分支读取过；除非你要编辑该文件或需要核对未给出的细节，否则不必整文件重读：\n"
+        )
+        lines: list[str] = []
+        used = len(header) + 32
+        for p in seen_paths:
+            entry = f"- {p}\n"
+            if used + len(entry) > 760:
+                lines.append(f"- ...（其余 {len(seen_paths) - len(lines)} 个已读文件省略）\n")
+                break
+            lines.append(entry)
+            used += len(entry)
+        return header + "".join(lines) + "</known_workspace_facts>"
+
     def _prepare_context(
         self,
         handle: BranchHandle,
@@ -1148,6 +1207,9 @@ class BranchEngine:
         mode = handle.snapshot.context_mode
         handoffs = self._build_dependency_handoffs(handle.snapshot.depends_on)
         facts_summary = self.ledger.render_summary(MAX_LEDGER_SUMMARY_CHARS)
+        known_reads = self._build_known_read_summary(exclude_branch_id=handle.snapshot.branch_id)
+        if known_reads:
+            facts_summary = f"{facts_summary}\n\n{known_reads}" if facts_summary else known_reads
         hypothesis = handle.snapshot.hypothesis
         acceptance = handle.acceptance
         write_scopes = handle.snapshot.write_scopes
@@ -1844,6 +1906,7 @@ class BranchEngine:
                 "branch/completed",
                 {
                     "branch_id": handle.snapshot.branch_id,
+                    "child_id": handle.snapshot.child_id,
                     "status": final_state,
                     "role": handle.snapshot.role,
                     "is_verifier": handle.reviewer_of is not None,
@@ -1851,6 +1914,9 @@ class BranchEngine:
                     "usage": dict(handle.snapshot.usage),
                     "error": result.error,
                     "run_id": handle.current_run_id or None,
+                    "partial_result_preserved": bool(result.partial_result_preserved),
+                    "worktree_id": handle.worktree_id,
+                    "worktree_state": handle.snapshot.worktree_state,
                 },
             )
             self._schedule_queued_branches()
