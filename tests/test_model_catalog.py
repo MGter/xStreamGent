@@ -30,7 +30,9 @@ def _settings(**overrides: Any) -> Settings:
 def _serve(monkeypatch: Any, models: list[str] | None) -> list[tuple[Any, ...]]:
     calls: list[tuple[Any, ...]] = []
 
-    def make(settings: Settings, base_url: str, proxy: str | None) -> FakeModelsClient:
+    def make(
+        settings: Settings, base_url: str, proxy: str | None, **kwargs: Any
+    ) -> FakeModelsClient:
         calls.append((base_url, proxy))
         return FakeModelsClient(models)
 

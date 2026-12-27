@@ -143,10 +143,9 @@ def _relative_arg(path: Path, context: ToolContext) -> str | None:
 
 def _limit_lines(lines: list[str], head_limit: int, context: ToolContext) -> str:
     if len(lines) > head_limit:
-        omitted = len(lines) - head_limit
         lines = [
             *lines[:head_limit],
-            f"...[还有 {omitted} 行结果未显示；缩小范围或调大 head_limit]",
+            "...[还有更多结果未显示；缩小范围或调大 head_limit]",
         ]
     return spill_output("\n".join(lines), context)
 

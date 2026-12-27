@@ -190,7 +190,9 @@ async def test_settings_model_dropdown_fetches_list(monkeypatch: Any, tmp_path: 
 
     calls: list[str] = []
 
-    def make(settings: Settings, base_url: str, proxy: str | None) -> FakeModelsClient:
+    def make(
+        settings: Settings, base_url: str, proxy: str | None, **kwargs: Any
+    ) -> FakeModelsClient:
         calls.append(base_url)
         return FakeModelsClient(None if "broken" in base_url else ["model-x", "test-model"])
 

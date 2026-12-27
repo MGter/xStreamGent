@@ -218,7 +218,8 @@ async def test_grep_head_limit(tmp_path: Path, search_mode: str) -> None:
         _registry(tmp_path), "grep", pattern="hit", output_mode="content", head_limit=5
     )
     lines = result.splitlines()
-    assert len(lines) == 6 and "还有 45 行" in lines[-1]
+    assert len(lines) == 6 and lines[:5] == [f"many.txt:{i}:hit" for i in range(1, 6)]
+    assert "还有更多结果未显示" in lines[-1]
 
 
 async def test_glob_lists_recent_first_and_skips_deps(tmp_path: Path) -> None:
