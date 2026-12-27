@@ -2503,7 +2503,8 @@ function renderChoices(data, st) {
   const total = Number(data?.total || 0);
   const dirs = Array.isArray(data?.directions) ? data.directions : [];
   const top = data?.top_direction || null;
-  const avgLat = data?.avg_latency_ms != null ? `${(data.avg_latency_ms / 1000).toFixed(1)}s` : "—";
+  const p50Raw = data?.median_latency_ms ?? data?.avg_latency_ms;
+  const avgLat = p50Raw != null ? `${(p50Raw / 1000).toFixed(1)}s` : "—";
   const customRate = `${Number(data?.custom_rate || 0).toFixed(0)}%`;
 
   const kpi = (label, value, sub) =>
@@ -2516,7 +2517,7 @@ function renderChoices(data, st) {
     h("div.audit-choice-kpis", {},
       kpi("累计决策记录", String(total), `偏好画像：${data?.persona || "待观察"}`),
       kpi("主导视角", top ? (isP5 ? `${top.icon} ${top.label}` : top.label) : "待采样", top ? `占比 ${top.share}%` : "选择一次建议即可生成"),
-      kpi("平均决策耗时", avgLat, "从选项出现到提交"),
+      kpi("决策耗时（中位数 P50）", avgLat, "从选项出现到提交"),
       kpi("自定义输入率", customRate, `跳出建议自行输入 ${data?.custom_count || 0} 次`))
   );
 

@@ -948,7 +948,24 @@ export class ChatPane {
     });
     this.suggestions = h("div.suggestions", { hidden: true });
     this._onSkinChange = () => this.drawSuggestions();
+    this._pickedSuggestion = null;
+    this._suggestKey = "";
+    this._suggestDwellMs = 0;
+    this._suggestVisibleAt = null;
+    this._syncSuggestDwell = () => {
+      const now = performance.now();
+      const active = document.visibilityState === "visible" && (typeof document.hasFocus !== "function" || document.hasFocus()) && this.suggestions && !this.suggestions.hidden;
+      if (active) {
+        if (this._suggestVisibleAt == null) this._suggestVisibleAt = now;
+      } else if (this._suggestVisibleAt != null) {
+        this._suggestDwellMs += Math.max(0, now - this._suggestVisibleAt);
+        this._suggestVisibleAt = null;
+      }
+    };
     window.addEventListener("xsgent:skin-change", this._onSkinChange);
+    document.addEventListener("visibilitychange", this._syncSuggestDwell);
+    window.addEventListener("focus", this._syncSuggestDwell);
+    window.addEventListener("blur", this._syncSuggestDwell);
     this.processQuickBtn = h("button.icon-button.quick-toggle", {
       type: "button",
       onclick: () => this.setProcessHidden(!this.hideProcess),
@@ -1025,7 +1042,7 @@ export class ChatPane {
     this.setupBanner = h("div.model-setup-banner", { hidden: true, role: "status" });
     this.el = h("section.panel.chat", { ariaLabel: "对话" }, this.head, this.transcriptWrap, this.goal, this.activity, this.promptDock, this.slash, this.queueBar, this.stagedArea, this.suggestions, this.freezeBanner, this.setupBanner, form);
     this.drawQuickTools();
-    this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; this.onEdited(); });
+    this.prompt.addEventListener("input", () => { this.historyIndex = null; this.beforeSlash = ""; if (!this.prompt.value.trim()) this._pickedSuggestion = null; this.onEdited(); });
     this.prompt.addEventListener("scroll", () => { if (this.promptMirror) this.promptMirror.scrollTop = this.prompt.scrollTop; });
     this.prompt.addEventListener("blur", () => { if (document.hasFocus()) this.showMenu([]); }); // 点到别处就收起命令菜单
     this.prompt.addEventListener("paste", (event) => this.onPaste(event));
@@ -1358,6 +1375,10 @@ export class ChatPane {
     const visible = (suggesting || items.length > 0) && !dismissed;
     this.suggestions.hidden = !visible;
     if (!visible) {
+      this._syncSuggestDwell?.();
+      this._suggestKey = "";
+      this._suggestDwellMs = 0;
+      this._suggestVisibleAt = null;
       this.suggestions.replaceChildren();
       return;
     }
@@ -1393,7 +1414,7 @@ export class ChatPane {
       h("span.suggestions-title", {}, isP5 ? "★ TAKE YOUR PICK · 剧情分岔" : "下一步建议"),
       closeBtn);
     const list = h("div.suggestions-list", {},
-      ...normalized.map((entry) => {
+      ...normalized.map((entry, idx) => {
         const dir = entry.direction || "";
         const label = entry.label || "";
         const badgeText = isP5 && dir && dirIcons[dir] ? `${dirIcons[dir]} ${label}` : label;
@@ -1403,11 +1424,22 @@ export class ChatPane {
         return h("button.suggestion-chip", {
           type: "button",
           ...(dir ? { "data-dir": dir } : {}),
-          onclick: () => this.suggest(entry.text, plainTexts),
+          onclick: () => {
+            this._pickedSuggestion = { index: idx, direction: dir || "execute", text: entry.text };
+            this.suggest(entry.text, plainTexts);
+          },
         }, ...children);
       })
     );
+    const nextKey = JSON.stringify(plainTexts);
+    if (this._suggestKey !== nextKey) {
+      this._suggestKey = nextKey;
+      this._suggestDwellMs = 0;
+      this._suggestVisibleAt = null;
+      this._pickedSuggestion = null;
+    }
     this.suggestions.replaceChildren(head, list);
+    this._syncSuggestDwell?.();
   }
 
   title() {
@@ -1429,6 +1461,11 @@ export class ChatPane {
 
   destroy() {
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
+      if (this._syncSuggestDwell) {
+        document.removeEventListener("visibilitychange", this._syncSuggestDwell);
+        window.removeEventListener("focus", this._syncSuggestDwell);
+        window.removeEventListener("blur", this._syncSuggestDwell);
+      }
     clearInterval(this.timer);
     clearTimeout(this.flushTimer);
     clearTimeout(this.draftTimer);
@@ -2774,6 +2811,15 @@ export class ChatPane {
     const isSlash = text.startsWith("/") && !sentAttachments.length;
     const effectiveMode = running && !isSlash ? mode : "stage";
     const payload = { session, text, mode: effectiveMode };
+    if (!isSlash && this.meta?.suggestionItems?.length) {
+      this._syncSuggestDwell?.();
+      const liveDwell = this._suggestDwellMs + (this._suggestVisibleAt != null ? Math.max(0, performance.now() - this._suggestVisibleAt) : 0);
+      const picked = this._pickedSuggestion;
+      payload.choiceMeta = {
+        activeDwellMs: Math.round(liveDwell),
+        ...(picked ? { pickedIndex: picked.index, pickedDirection: picked.direction, pickedText: picked.text } : {}),
+      };
+    }
     if (sentAttachments.length) {
       payload.attachments = sentAttachments.map((item) =>
         item.kind === "file"
@@ -2816,6 +2862,7 @@ export class ChatPane {
     if (this.pendingSubmit?.requestId === requestId) this.pendingSubmit = null;
     if (this.session === session) {
       if (this.prompt.value.trim() === text) this.prompt.value = "";
+      this._pickedSuggestion = null;
       if (sentAttachments.length) {
         const sentIds = new Set(sentAttachments.map((item) => item.id));
         this.attachments = this.attachments.filter((item) => !sentIds.has(item.id));

@@ -114,6 +114,7 @@ class InputRequest(SessionOpRequest):
     attachments: list[dict[str, Any]] | None = None
     request_id: str | None = Field(default=None, alias="requestId")
     mode: str = "stage"
+    choice_meta: dict[str, Any] | None = Field(default=None, alias="choiceMeta")
 
 
 class StagedInjectRequest(SessionOpRequest):

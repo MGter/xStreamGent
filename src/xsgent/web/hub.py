@@ -1218,11 +1218,16 @@ class Hub:
             view.renderer.aside(f"已排队（第 {len(view.queue)} 条），当前回合结束后执行：{text}")
             self._changed(view)
         else:
+            raw_choice_meta = (
+                args.get("choiceMeta") if "choiceMeta" in args else args.get("choice_meta")
+            )
+            choice_meta = raw_choice_meta if isinstance(raw_choice_meta, dict) else None
             self._start_input(
                 view,
                 text,
                 attachments=attachment_tuple,
                 request_id=request_id,
+                choice_meta=choice_meta,
             )
         return {}
 
@@ -1294,6 +1299,7 @@ class Hub:
         attachments: Sequence[Attachment] = (),
         request_id: str = "",
         inbox_item_id: str = "",
+        choice_meta: dict[str, Any] | None = None,
     ) -> None:
         att_tuple = tuple(attachments)
         summary = f"{text} [{len(att_tuple)}附件]".strip() if att_tuple else text
@@ -1302,7 +1308,7 @@ class Hub:
         view.asked = bool(att_tuple) or not text.startswith("/")
         view.active_inbox_item = inbox_item_id
         self._remember_workspace(view.session.cwd, remote=view.session.remote, unhide=True)
-        self._record_suggestion_choice(view, text)
+        self._record_suggestion_choice(view, text, choice_meta=choice_meta)
         self._cancel_suggestions(view, reason="sent")
         view.task = self._spawn(
             self._run_input(
@@ -1422,7 +1428,13 @@ class Hub:
             view.suggest_task = self._spawn(self._suggest(view), f"suggest-{view.session.id}")
         self._changed(view)
 
-    def _record_suggestion_choice(self, view: View, text: str) -> None:
+    def _record_suggestion_choice(
+        self,
+        view: View,
+        text: str,
+        *,
+        choice_meta: dict[str, Any] | None = None,
+    ) -> None:
         clean = text.strip()
         if not clean or clean.startswith("/") or not view.suggestion_items:
             return
@@ -1431,6 +1443,7 @@ class Hub:
             suggestion_similarity,
         )
 
+        meta = choice_meta if isinstance(choice_meta, dict) else {}
         options = list(view.suggestion_items)
         selected_index: int | None = None
         direction = "custom"
@@ -1446,9 +1459,23 @@ class Hub:
                 closest_direction = direction
                 break
         if outcome != "picked":
+            picked_dir = str(meta.get("pickedDirection") or "").strip()
+            picked_idx_raw = meta.get("pickedIndex")
+            picked_text = str(meta.get("pickedText") or "").strip()
             best_idx, best_ratio = suggestion_similarity(clean, options)
             similarity = best_ratio
-            if best_idx is not None:
+            if picked_dir:
+                outcome = "extended"
+                direction = picked_dir
+                closest_direction = picked_dir
+                if isinstance(picked_idx_raw, int) and 0 <= picked_idx_raw < len(options):
+                    selected_index = picked_idx_raw
+                elif picked_text:
+                    for idx, opt in enumerate(options):
+                        if str(opt.get("text") or "").strip() == picked_text:
+                            selected_index = idx
+                            break
+            elif best_idx is not None:
                 closest_direction = str(options[best_idx].get("direction") or "execute")
                 if best_ratio >= REWRITE_SIMILARITY_THRESHOLD:
                     outcome = "rewritten"
@@ -1456,6 +1483,12 @@ class Hub:
         latency_ms: int | None = None
         if view.suggestions_shown_at is not None:
             latency_ms = max(0, round((time.monotonic() - view.suggestions_shown_at) * 1000))
+        raw_dwell = meta.get("activeDwellMs")
+        active_dwell_ms = (
+            max(0, round(float(raw_dwell)))
+            if isinstance(raw_dwell, (int, float)) and not isinstance(raw_dwell, bool)
+            else None
+        )
         record = record_user_choice(
             view.session,
             source="suggest",
@@ -1465,6 +1498,7 @@ class Hub:
             direction=direction,
             outcome=outcome,
             latency_ms=latency_ms,
+            active_dwell_ms=active_dwell_ms,
             similarity=similarity,
             closest_direction=closest_direction,
         )

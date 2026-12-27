@@ -16,6 +16,8 @@ from xsgent.logs import get_logger
 
 _log = get_logger(__name__)
 
+MAX_VALID_DECISION_MS = 120_000
+
 DIRECTION_ORDER: tuple[str, ...] = ("execute", "deepen", "verify", "pivot", "expand")
 
 
@@ -179,6 +181,7 @@ def record_user_choice(
     direction: str,
     outcome: str,
     latency_ms: int | None = None,
+    active_dwell_ms: int | None = None,
     followed_recommended: bool | None = None,
     similarity: float | None = None,
     closest_direction: str | None = None,
@@ -221,6 +224,8 @@ def record_user_choice(
     }
     if latency_ms is not None and latency_ms >= 0:
         record["latency_ms"] = int(latency_ms)
+    if active_dwell_ms is not None and active_dwell_ms >= 0:
+        record["active_dwell_ms"] = int(active_dwell_ms)
     if followed_recommended is not None:
         record["followed_recommended"] = bool(followed_recommended)
     if similarity is not None:
@@ -280,6 +285,14 @@ def load_choice_history(
     return records
 
 
+def _median_ms(values: list[int]) -> int | None:
+    if not values:
+        return None
+    s = sorted(values)
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 == 1 else round((s[mid - 1] + s[mid]) / 2)
+
+
 def build_user_choice_audit(
     *,
     days: float | None = None,
@@ -293,7 +306,9 @@ def build_user_choice_audit(
     buckets: dict[str, list[dict[str, Any]]] = {k: [] for k in (*DIRECTION_ORDER, "custom")}
     latencies: list[int] = []
     picked_count = 0
+    extended_count = 0
     custom_count = 0
+    stale_latency_count = 0
 
     for rec in records:
         d = normalize_direction(str(rec.get("direction") or ""), default="custom")
@@ -303,11 +318,22 @@ def build_user_choice_audit(
         outcome = str(rec.get("outcome") or "")
         if outcome == "picked":
             picked_count += 1
+        elif outcome == "extended":
+            extended_count += 1
         elif outcome == "custom" or d == "custom":
             custom_count += 1
-        lat = rec.get("latency_ms")
-        if isinstance(lat, (int, float)) and lat >= 0:
-            latencies.append(int(lat))
+        raw_dwell = rec.get("active_dwell_ms")
+        raw_lat = rec.get("latency_ms")
+        eff_lat = (
+            int(raw_dwell)
+            if isinstance(raw_dwell, (int, float)) and raw_dwell >= 0
+            else (int(raw_lat) if isinstance(raw_lat, (int, float)) and raw_lat >= 0 else None)
+        )
+        if eff_lat is not None:
+            if eff_lat <= MAX_VALID_DECISION_MS:
+                latencies.append(eff_lat)
+            else:
+                stale_latency_count += 1
 
     dir_rows: list[dict[str, Any]] = []
     for key in (*DIRECTION_ORDER, "custom"):
@@ -315,11 +341,17 @@ def build_user_choice_audit(
         items = buckets[key]
         cnt = len(items)
         share = round((cnt / total) * 100, 1) if total else 0.0
-        dir_lats = [
-            int(r["latency_ms"])
-            for r in items
-            if isinstance(r.get("latency_ms"), (int, float)) and r["latency_ms"] >= 0
-        ]
+        dir_lats = []
+        for r in items:
+            rd = r.get("active_dwell_ms")
+            rl = r.get("latency_ms")
+            el = (
+                int(rd)
+                if isinstance(rd, (int, float)) and rd >= 0
+                else (int(rl) if isinstance(rl, (int, float)) and rl >= 0 else None)
+            )
+            if el is not None and el <= MAX_VALID_DECISION_MS:
+                dir_lats.append(el)
         avg_lat = round(sum(dir_lats) / len(dir_lats)) if dir_lats else None
         if cnt == 0:
             tag = "未触发"
@@ -395,9 +427,12 @@ def build_user_choice_audit(
         "days": days,
         "total": total,
         "picked_count": picked_count,
+        "extended_count": extended_count,
         "custom_count": custom_count,
         "custom_rate": round((custom_count / total) * 100, 1) if total else 0.0,
         "avg_latency_ms": round(sum(latencies) / len(latencies)) if latencies else None,
+        "median_latency_ms": _median_ms(latencies),
+        "stale_latency_count": stale_latency_count,
         "persona": persona,
         "top_direction": top_dir,
         "directions": dir_rows,
