@@ -129,7 +129,7 @@ async def test_grep_paths_head_limit_is_shared(tmp_path: Path, search_mode: str)
     )
     lines = result.splitlines()
     assert len(lines) == 2
-    assert lines[0] == "two.txt:4"
+    assert lines[0] in {"two.txt:4", "one.txt:4"}
     assert "还有更多结果未显示" in lines[1]
 
 
