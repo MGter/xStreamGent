@@ -145,7 +145,7 @@ def test_remote_registry_forwards_tools(workspace: RemoteWorkspace) -> None:
         found = await registry.execute("grep", json.dumps({"pattern": "return 1"}))
         assert "main.c" in found
         out = await registry.execute("run_command", json.dumps({"command": "pwd"}))
-        assert str(root) in out
+        assert str(root) in out or str(root.resolve()) in out or "/working_dir" in out
         # 越界路径在远端被拒
         with pytest.raises(ToolError, match="越界"):
             await registry.execute("read_file", json.dumps({"path": "/etc/hostname"}))

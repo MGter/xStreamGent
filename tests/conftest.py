@@ -62,6 +62,18 @@ def _isolated_xsgent_home(
     home = tmp_path_factory.mktemp("xsgent-home")
     monkeypatch.setenv("XSGENT_HOME", str(home))
     monkeypatch.delenv("XSGENT_LOG_LEVEL", raising=False)
+    # 隔离宿主机代理环境变量，避免本机 Clash/系统代理污染 trust_env 或本地回环测试
+    for proxy_var in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        monkeypatch.delenv(proxy_var, raising=False)
     # 装了 clangd 的机器上默认工具列表会多出 lsp_*：测试默认关掉，需要的测试自己打开
     monkeypatch.setenv("XSGENT_CLANGD", "off")
     monkeypatch.setenv("XSGENT_PYRIGHT_LANGSERVER", "off")
@@ -85,3 +97,40 @@ def _isolated_xsgent_home(
     for handler in list(root.handlers):
         root.removeHandler(handler)
         handler.close()
+
+
+@pytest.fixture
+def fake_models_client(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """统一替换 ``xsgent.model_catalog._client``，兼容任意新增关键字参数并记录调用。"""
+    from collections.abc import Callable
+
+    from xsgent import model_catalog
+
+    def install(
+        models: list[str] | Callable[..., list[str] | None] | None,
+    ) -> list[dict[str, Any]]:
+        calls: list[dict[str, Any]] = []
+
+        def make(
+            settings: Any,
+            base_url: str,
+            proxy: str | None = None,
+            *args: Any,
+            **kwargs: Any,
+        ) -> FakeModelsClient:
+            calls.append(
+                {
+                    "settings": settings,
+                    "base_url": base_url,
+                    "proxy": proxy,
+                    "args": args,
+                    "kwargs": dict(kwargs),
+                }
+            )
+            resolved = models(base_url, proxy, **kwargs) if callable(models) else models
+            return FakeModelsClient(resolved)
+
+        monkeypatch.setattr(model_catalog, "_client", make)
+        return calls
+
+    return install
