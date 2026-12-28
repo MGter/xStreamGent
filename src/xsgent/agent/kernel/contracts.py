@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
+
+from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,26 @@ class StepSignals:
     constraints_complex: bool = False
     last_tool_names: tuple[str, ...] = ()
     prompt_chars: int = 0
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """单次调用的终态与输出；工具执行成功不等于领域验证通过。"""
+
+    status: ToolStatus
+    output: str
+    reason_code: ReasonCode = ReasonCode.OK
+    changed_paths: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = ()
+    recoverable: bool = False
+    next_action: Literal["reread", "retry", "verify", "stop"] | None = None
+    verification_execution: str | None = None
+    verification_coverage: str | None = None
+    verification_verdict: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.status in (ToolStatus.OK, ToolStatus.DEDUP_HIT)
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from xsgent.agent.output_filter import is_read_only_shell_command
+from xsgent.agent.telemetry import ToolStatus
 
 if TYPE_CHECKING:
     from xsgent.agent.tools import ToolRegistry
@@ -125,6 +126,17 @@ def tool_call_may_have_side_effects(
 def may_have_side_effects(call: ToolCall, registry: ToolRegistry | None = None) -> bool:
     """判断一次 ``ToolCall`` 是否可能产生副作用。"""
     return tool_call_may_have_side_effects(call.name, call.arguments, registry=registry)
+
+
+def terminal_state_for_status(status: ToolStatus) -> ToolCallState:
+    """执行终态与批次生命周期分开，但必须由同一结构化事实派生。"""
+    if status in (ToolStatus.OK, ToolStatus.DEDUP_HIT):
+        return ToolCallState.SUCCEEDED
+    if status in (ToolStatus.DENIED, ToolStatus.BLOCKED):
+        return ToolCallState.DENIED
+    if status is ToolStatus.CANCELLED:
+        return ToolCallState.CANCELLED
+    return ToolCallState.FAILED
 
 
 def _infer_terminal_state(result: str) -> ToolCallState:

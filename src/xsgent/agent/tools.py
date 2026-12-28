@@ -311,7 +311,12 @@ class ToolContext:
 
     def check_writable(self, path: Path, raw_path: str) -> None:
         if self.files is not None:
-            self.files.check_writable(path, raw_path, root=self.root)
+            try:
+                self.files.check_writable(path, raw_path, root=self.root)
+            except ToolError:
+                if self.telemetry is not None:
+                    self.telemetry.pre_mutation_failure = True
+                raise
 
     def display_path(self, path: Path) -> Path:
         """工作区内显示相对路径，工作区外显示绝对路径。"""
@@ -755,6 +760,8 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
         path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
+    if context.telemetry is not None and previous != args.content:
+        context.telemetry.changed_paths.append(shown.as_posix())
     line_count = len(args.content.splitlines())
     context.record_file(
         path,
@@ -932,6 +939,8 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
         try:
             updated, count = _apply_edit(updated, args.path, edit)
         except ToolError as exc:
+            if context.telemetry is not None:
+                context.telemetry.pre_mutation_failure = True
             if multi:
                 raise ToolError(f"第 {index} 项替换失败，未写入文件：{exc}") from exc
             raise
@@ -940,6 +949,8 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
         path.write_bytes(updated.encode("utf-8"))
     except OSError as exc:
         raise ToolError(f"写入文件失败：{exc}") from exc
+    if context.telemetry is not None and text != updated:
+        context.telemetry.changed_paths.append(Path(shown).as_posix())
     updated_lines = len(updated.splitlines())
     context.record_file(
         path,
@@ -1629,6 +1640,7 @@ class ToolRegistry:
         """按模型给出的 JSON 参数执行工具。失败抛出 ToolError。"""
         from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
+        telemetry = telemetry if telemetry is not None else _CURRENT_TELEMETRY.get()
         tool = self._tools.get(name)
         if tool is None:
             if telemetry is not None:
@@ -1646,6 +1658,7 @@ class ToolRegistry:
                 if telemetry is not None:
                     telemetry.status = ToolStatus.FAILED
                     telemetry.reason_code = ReasonCode.INVALID_ARGS
+                    telemetry.pre_mutation_failure = True
                 raise ToolError(f"工具 {name} 的参数不合法：{exc}") from exc
         else:
             try:
@@ -1654,11 +1667,13 @@ class ToolRegistry:
                 if telemetry is not None:
                     telemetry.status = ToolStatus.FAILED
                     telemetry.reason_code = ReasonCode.INVALID_ARGS
+                    telemetry.pre_mutation_failure = True
                 raise ToolError(f"工具 {name} 的参数不是合法 JSON：{exc}") from exc
             if not isinstance(args, dict):
                 if telemetry is not None:
                     telemetry.status = ToolStatus.FAILED
                     telemetry.reason_code = ReasonCode.INVALID_ARGS
+                    telemetry.pre_mutation_failure = True
                 raise ToolError(f"工具 {name} 的参数必须是 JSON 对象")
         effective = policy if policy is not None else self.default_policy()
         effective_telemetry = telemetry if telemetry is not None else _CURRENT_TELEMETRY.get()

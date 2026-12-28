@@ -649,6 +649,11 @@ class ToolExecMeta:
     spill_ref: str | None = None
     read_meta: dict[str, Any] | None = None
     write_meta: dict[str, Any] | None = None
+    verify_meta: dict[str, Any] | None = None
+    changed_paths: list[str] = field(default_factory=list)
+    dedup_source_call_id: str | None = None
+    # 只在可信写入前校验明确失败时登记，不依据任意工具输出推断可安全重试。
+    pre_mutation_failure: bool = False
 
     def add_target_path(self, path: str) -> None:
         """记录工具访问/修改的规范化 POSIX 相对路径（去重，最多保留 20 条）。"""

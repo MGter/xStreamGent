@@ -19,6 +19,7 @@ from xsgent.agent.kernel.contracts import (
     ReadVisibility,
     StepSignals,
     ToolDriverProtocol,
+    ToolResult,
 )
 from xsgent.agent.kernel.security import RuleEvaluation, SecurityGate
 from xsgent.agent.kernel.tool_runtime import ToolRuntime
@@ -39,6 +40,7 @@ __all__ = [
     "SecurityGate",
     "StepSignals",
     "ToolDriverProtocol",
+    "ToolResult",
     "ToolRuntime",
     "WorkspaceState",
 ]

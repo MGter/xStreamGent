@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from xsgent.agent.toolchain.contract import render_execution_result
+from xsgent.agent.telemetry import ReasonCode, ToolStatus
+from xsgent.agent.toolchain.contract import ExecutionResult, ExecutionState, render_execution_result
 from xsgent.agent.toolchain.facade import (
     DEFAULT_MAX_ISSUES,
     DiagnoseRequest,
@@ -115,6 +116,35 @@ _VERIFY_DESCRIPTION = (
 )
 
 
+def _record_verify_telemetry(result: ExecutionResult, context: ToolContext) -> None:
+    """将领域验证结果（ExecutionResult）同步写入 ToolExecMeta，供 ToolRuntime 派生结构化事实。"""
+    meta = context.telemetry
+    if meta is None:
+        return
+    meta.verify_meta = {
+        "kind": result.kind,
+        "execution": result.execution.value,
+        "coverage": result.coverage.value,
+        "verdict": result.verdict.value,
+        "evidence_ref": result.evidence_ref,
+        "issue_count": len(result.issues),
+        "inconsistent": bool(result.inconsistent),
+        "checked": list(result.checked),
+        "incomplete_checks": [c.name for c in result.incomplete_checks()],
+    }
+    # evidence_ref 是验证证据，不伪装成长命令 spill_ref。
+    if result.execution is ExecutionState.TIMEOUT:
+        meta.status = ToolStatus.TIMEOUT
+        meta.reason_code = ReasonCode.COMMAND_TIMEOUT
+    elif result.execution is ExecutionState.ERROR:
+        if any(check.error_kind == "denied" for check in result.checks):
+            meta.status = ToolStatus.DENIED
+            meta.reason_code = ReasonCode.SANDBOX_DENIED
+        else:
+            meta.status = ToolStatus.FAILED
+            meta.reason_code = ReasonCode.TOOL_EXCEPTION
+
+
 async def _diagnose_handler(args: DiagnoseArgs, context: ToolContext) -> str:
     request = DiagnoseRequest(
         targets=args.targets,
@@ -125,6 +155,7 @@ async def _diagnose_handler(args: DiagnoseArgs, context: ToolContext) -> str:
         timeout_seconds=args.timeout_seconds,
     )
     result = await run_diagnose(request, context)
+    _record_verify_telemetry(result, context)
     return render_execution_result(result, detail=args.detail)
 
 
@@ -137,6 +168,7 @@ async def _verify_handler(args: VerifyArgs, context: ToolContext) -> str:
         timeout_seconds=args.timeout_seconds,
     )
     result = await run_verify(request, context)
+    _record_verify_telemetry(result, context)
     return render_execution_result(result, detail=args.detail)
 
 

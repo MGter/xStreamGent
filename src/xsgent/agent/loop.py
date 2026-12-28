@@ -126,9 +126,11 @@ from xsgent.agent.kernel import (
     BudgetController,
     ContextPipeline,
     SecurityGate,
+    ToolResult,
     ToolRuntime,
     WorkspaceState,
 )
+from xsgent.agent.kernel.tool_runtime import finalize_tool_result
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
@@ -152,7 +154,7 @@ from xsgent.agent.session import (  # 会话：历史、用量、持久化
     TurnOutcome,
     create_child_session,
 )
-from xsgent.agent.settlement import ToolBatchSettlement, ToolCallState
+from xsgent.agent.settlement import ToolBatchSettlement, terminal_state_for_status
 from xsgent.agent.sleep_tool import (  # 回合内短等待工具
     SLEEP_TOOL_NAME,
     SleepToolArgs,
@@ -4182,7 +4184,7 @@ class Agent:
                 nudge = ""
                 if can_delegate and not delegated_in_turn and not parallel_nudge_sent:
                     for call, result in zip(calls, results, strict=True):
-                        if call.name == "ssh_exec" and not result.startswith("错误"):
+                        if call.name == "ssh_exec" and result.ok:
                             ssh_calls_in_turn += 1
                             try:
                                 parsed_args = json.loads(call.arguments or "{}")
@@ -4213,7 +4215,7 @@ class Agent:
                     and not todo_only_nudge_sent
                     and len(calls) == 1
                     and calls[0].name == "todo_write"
-                    and not results[0].startswith("错误")
+                    and results[0].ok
                 ):
                     todo_only_nudge = (
                         "\n\n[效率提示] 下次创建或更新 `todo_write` 时，请与首批/下一步实际"
@@ -4225,9 +4227,9 @@ class Agent:
                         "write_file",
                         "edit_file",
                         "multi_edit",
-                    ) and not result.startswith("错误"):
+                    ) and result.ok:
                         did_write = True
-                    content = result
+                    content = result.output
                     if nudge and idx == len(results) - 1:
                         content += nudge
                         parallel_nudge_sent = True
@@ -4242,7 +4244,7 @@ class Agent:
                     (
                         call
                         for call, result in zip(calls, results, strict=True)
-                        if result.startswith(_STUCK_PREFIX)
+                        if result.reason_code is ReasonCode.REPEAT_STOP
                     ),
                     None,
                 )
@@ -4657,7 +4659,7 @@ class Agent:
 
     async def _run_tool_batch(
         self, calls: list[ToolCall], session: Session, repeats: RepeatGuard
-    ) -> list[str]:
+    ) -> list[ToolResult]:
         """执行同一条回复里的工具调用，按原顺序返回结果。
 
         相邻的只读调用（read_file / grep / outline / calculate …）和子代理并发执行，
@@ -4673,7 +4675,9 @@ class Agent:
         settlement = ToolBatchSettlement(calls, registry=self._registry)
         notified_results: set[int] = set()
 
-        async def run_one(index: int, batch_id: str, batch_size: int) -> tuple[str, str, int]:
+        async def run_one(
+            index: int, batch_id: str, batch_size: int
+        ) -> tuple[ToolResult, str, int]:
             call = calls[index]
             self._on_tool_call(call)  # 先展示“要调用什么”
             if counts[index] >= REPEAT_WARN_AT and self._active_turn is not None:
@@ -4717,19 +4721,26 @@ class Agent:
                 if self._active_turn is not None:
                     self._active_turn.tool_calls += 1
                     self._active_turn.tool_errors += 1
-                settlement.mark_finished(index, result, state=ToolCallState.DENIED)
+                outcome = ToolResult(
+                    status=ToolStatus.BLOCKED, output=result, reason_code=ReasonCode.REPEAT_STOP,
+                    next_action="stop",
+                )
+                settlement.mark_finished(
+                    index, result, state=terminal_state_for_status(outcome.status)
+                )
             else:
                 async with semaphore:  # 限流：同时执行的工具不超过 max_parallel_tools
                     tok_settle = _CURRENT_SETTLEMENT.set((settlement, index))
                     settlement.mark_running(index)
                     try:
-                        result, exec_ms = await self._execute_tool_with_meta(
+                        outcome, exec_ms = await self._execute_tool_with_meta(
                             call,
                             session,
                             batch_id=batch_id,
                             batch_size=batch_size,
                             repeat_count=counts[index],
                         )  # 审批 + 执行
+                        result = outcome.output
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # 单点失败不拖垮同批其他工具
@@ -4745,6 +4756,10 @@ class Agent:
                             f"错误：工具 {call.name} 执行异常（{kind.value}）："
                             f"{type(exc).__name__}: {exc}"
                         )
+                        outcome = ToolResult(
+                            status=ToolStatus.FAILED, output=result,
+                            reason_code=ReasonCode.TOOL_EXCEPTION, next_action="stop",
+                        )
                         exec_ms = ms_since(item_started)
                     finally:
                         _CURRENT_SETTLEMENT.reset(tok_settle)
@@ -4753,12 +4768,15 @@ class Agent:
                 if self._on_step_action is not None:
                     with contextlib.suppress(Exception):
                         self._on_step_action(self._current_step, call.name, call.arguments, result)
-                settlement.mark_finished(index, result)
+                outcome = replace(outcome, output=result)
+                settlement.mark_finished(
+                    index, result, state=terminal_state_for_status(outcome.status)
+                )
             self._on_tool_result(call, result)  # 展示结果
             notified_results.add(index)
-            return result, activity_key, exec_ms
+            return outcome, activity_key, exec_ms
 
-        results: list[str] = []
+        results: list[ToolResult] = []
         index = 0
         batch_seq = 0
         try:
@@ -5350,7 +5368,7 @@ class Agent:
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
         """执行工具并记录遥测与日志（向后兼容入口）。"""
         result, _ = await self._execute_tool_with_meta(call, session)
-        return result
+        return result.output
 
     async def _execute_tool_with_meta(
         self,
@@ -5360,7 +5378,7 @@ class Agent:
         batch_id: str = "",
         batch_size: int = 1,
         repeat_count: int = 1,
-    ) -> tuple[str, int]:
+    ) -> tuple[ToolResult, int]:
         """执行工具并写入结构化 ``tool/executed`` 遥测（精确剥离审批等待与钩子耗时）。"""
         started = time.monotonic()
         _log.info("工具开始 session=%s %s 参数%d字节", session.id, call.name, len(call.arguments))
@@ -5389,7 +5407,8 @@ class Agent:
                     meta.status = ToolStatus.BLOCKED
                     meta.reason_code = ReasonCode.HOOK_BLOCKED
                     result = f"错误：PreToolUse 钩子拦截了 {call.name}：{decision.text or '未说明'}"
-                    stats_for(session).record_tool(call.name, result, 0.0)
+                    outcome = finalize_tool_result(call.name, result, meta)
+                    stats_for(session).record_tool(call.name, result, 0.0, status=outcome.status)
                     self._emit_tool_telemetry(
                         session,
                         call,
@@ -5403,8 +5422,9 @@ class Agent:
                         exec_ms=0,
                         pre_hook_ms=pre_hook_ms,
                         post_hook_ms=0,
+                        tool_result=outcome,
                     )
-                    return result, 0
+                    return outcome, 0
             result = await self._execute_tool_inner(call, session, meta=meta)
             if hooks is not None:
                 h_start = time.monotonic()
@@ -5452,9 +5472,8 @@ class Agent:
             - pre_hook_ms
             - post_hook_ms,
         )
-        if meta.status is ToolStatus.OK and result.startswith("错误"):
-            meta.status, meta.reason_code = classify_tool_error_text(call.name, result)
-        stats_for(session).record_tool(call.name, result, exec_ms / 1000)
+        outcome = finalize_tool_result(call.name, result, meta)
+        stats_for(session).record_tool(call.name, result, exec_ms / 1000, status=outcome.status)
         self._detect_direct_skill_read(call, session, result)
         if meta.skill_used is not None:
             session.record_telemetry(
@@ -5479,6 +5498,7 @@ class Agent:
             exec_ms=exec_ms,
             pre_hook_ms=pre_hook_ms,
             post_hook_ms=post_hook_ms,
+            tool_result=outcome,
         )
         level = (
             logging.WARNING
@@ -5495,7 +5515,7 @@ class Agent:
             len(result),
             f"：{preview(result, 120)}" if level == logging.WARNING else "",
         )
-        return result, exec_ms
+        return outcome, exec_ms
 
     def _detect_direct_skill_read(self, call: ToolCall, session: Session, result: str) -> None:
         """检测模型是否绕过 ``skill()`` 直接 ``read_file`` 了某个 ``SKILL.md``。"""
@@ -5546,6 +5566,7 @@ class Agent:
         exec_ms: int,
         pre_hook_ms: int,
         post_hook_ms: int,
+        tool_result: ToolResult | None = None,
     ) -> None:
         acc = self._active_turn
         if acc is not None:
@@ -5561,7 +5582,7 @@ class Agent:
             ):
                 self._turn_did_edit = True
                 self._last_edit_at = time.time()
-                for target in meta.target_paths:
+                for target in meta.changed_paths:
                     if target not in self._turn_edited_paths:
                         self._turn_edited_paths.append(target)
             self._budget.record_tool_outcome(
@@ -5601,6 +5622,13 @@ class Agent:
             "dedup_hit": meta.dedup_hit,
             "syntax_error_detected": meta.syntax_error_detected,
         }
+        if tool_result is not None:
+            payload["changed_paths"] = list(tool_result.changed_paths)
+            payload["result_evidence"] = list(tool_result.evidence)
+            payload["recoverable"] = tool_result.recoverable
+            payload["next_action"] = tool_result.next_action
+        if meta.verify_meta is not None:
+            payload["verification"] = meta.verify_meta
         if meta.cmd is not None:
             payload["cmd"] = meta.cmd.to_dict()
         if meta.target_paths:

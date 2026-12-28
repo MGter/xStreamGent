@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from xsgent.agent.context import estimate_tokens
 from xsgent.agent.cost import CostBreakdown, calculate_cost, format_cost
 from xsgent.agent.magpie_prices import magpie_prices
+from xsgent.agent.telemetry import ToolStatus
 from xsgent.config import ModelPrice
 from xsgent.llm import TokenUsage, UsageSample
 
@@ -38,9 +39,12 @@ class ToolStat:
     max_output_chars: int = 0
     seconds: float = 0.0
 
-    def add(self, result: str, seconds: float) -> None:
+    def add(self, result: str, seconds: float, *, status: ToolStatus | None = None) -> None:
         self.calls += 1
-        self.errors += result.startswith("错误")
+        self.errors += (
+            status not in (ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED)
+            if status is not None else result.startswith("错误")
+        )
         self.output_chars += len(result)
         self.max_output_chars = max(self.max_output_chars, len(result))
         self.seconds += seconds
@@ -54,9 +58,13 @@ class SessionStats:
     cache_breaks: list[str] = field(default_factory=list)  # 前缀变化记录（最近的在后）
     deduplicated_reads: int = 0
 
-    def record_tool(self, name: str, result: str, seconds: float) -> None:
-        self.tools.setdefault(name, ToolStat()).add(result, seconds)
-        if result.startswith("（未重复读取）"):
+    def record_tool(
+        self, name: str, result: str, seconds: float, *, status: ToolStatus | None = None
+    ) -> None:
+        self.tools.setdefault(name, ToolStat()).add(result, seconds, status=status)
+        if status is ToolStatus.DEDUP_HIT or (
+            status is None and result.startswith("（未重复读取）")
+        ):
             self.deduplicated_reads += 1
 
     def record_prompt(self, system_prompt: str, tools: list[Any]) -> str | None:
