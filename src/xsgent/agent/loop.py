@@ -3580,6 +3580,8 @@ class Agent:
         files = self._registry.files
         if files is None:
             return
+        if mode == "enforce":
+            self._file_hints.retain_visible_hint(session.messages)
         entries = files.snapshot(root=self._registry.root)
         text = self._file_hints.render(entries, edit_intent=bool(self._turn_did_edit))
         if not text:
@@ -3676,7 +3678,12 @@ class Agent:
         )
         last_prompt_tokens: int | None = None  # 上一轮服务端返回的真实输入 token 数
         last_prompt_msg_count = 0  # 上一轮发送请求时 session.messages 的长度
-        calibration_ratio = 1.0  # 实测 prompt_tokens / 本地估算比值，用于校准自动压缩保留预算
+        self._context_pipeline.select_scope(
+            session.id,
+            str(getattr(self._llm, "model_name", "") or self._model or session.model or ""),
+            str(getattr(self._llm, "provider_id", "") or ""),
+            str(getattr(self._llm, "api_kind", "") or ""),
+        )
         tool_call_count = 0  # 本轮实际处理过的工具调用数（无工具回合不自动续跑）
         structured_attempts = 0  # 结构化输出已尝试次数（最终回答校验失败时重试）
         truncation_retries = 0  # 连续因 finish_reason=length 截断后的恢复重试次数
@@ -3777,7 +3784,7 @@ class Agent:
                                 session,
                                 max_context_tokens=self._max_context_tokens,
                                 keep_tokens=self._compact_keep_tokens,
-                                calibration_ratio=calibration_ratio,
+                                calibration_ratio=self._context_pipeline.calibration_ratio,
                                 trigger="auto",
                                 skip_low_yield=early_compact,
                             )
@@ -3889,17 +3896,17 @@ class Agent:
                 known_window = (
                     model_window if isinstance(model_window, int) and model_window > 0 else None
                 )
-                reserve_tokens = 0
-                if known_window is not None:
-                    reserve_tokens = self._tools_meta(tools)[2] + int(
-                        getattr(self._llm, "output_token_reserve", 1024)
-                    )
+                reserve_tokens = (
+                    int(getattr(self._llm, "output_token_reserve", 1024))
+                    if known_window is not None else 0
+                )
                 trimmed = self._context_pipeline.assemble(
                     system_prompt,
                     session.messages,
                     max_tokens=min(self._max_context_tokens, known_window)
                     if known_window is not None else self._max_context_tokens,
                     reserve_tokens=reserve_tokens,
+                    tool_schema_tokens=self._tools_meta(tools)[2],
                     supports_vision=self._supports_vision,
                     model_name=self._model or session.model or "",
                 )
@@ -3927,6 +3934,8 @@ class Agent:
                 was_trimmed = trimmed.was_trimmed
                 if hard_trimmed:
                     self._workspace.clear_read_cache()
+                    if self._policy.mode("file_hint_mode") == "enforce":
+                        self._file_hints.retain_visible_hint(request_messages)
                 elif trimmed.compacted_tool_call_ids:
                     self._workspace.evict_call_ids(trimmed.compacted_tool_call_ids)
                 if hard_trimmed and not notified_trim:
@@ -3993,19 +4002,23 @@ class Agent:
                         purpose="subagent" if session.depth > 0 else "main",
                     )  # 累加到会话并写入带耗时/速率的 usage 事件
                     self._on_usage(usage, session.usage)  # 打印本轮/累计用量
+                    # 裁剪后的消息也有准确的实际请求估算，可用于校准；
+                    # 只是不能用裁剪后的用量推断未裁剪完整历史。
+                    est_up = call_timings.get("estimated_prompt_tokens")
+                    if est_up and est_up > 0 and usage.prompt_tokens > 0:
+                        self._context_pipeline.observe_usage(est_up, usage.prompt_tokens)
                     if not was_trimmed and usage.prompt_tokens > 0:
                         last_prompt_tokens = usage.prompt_tokens
                         last_prompt_msg_count = sent_msg_count
-                        est_up = call_timings.get("estimated_prompt_tokens")
-                        if est_up and est_up > 0:
-                            calibration_ratio = usage.prompt_tokens / est_up
                     else:
                         last_prompt_tokens = None
                         last_prompt_msg_count = 0
-                elif not notified_usage_missing:
-                    # 服务端没有返回用量时只提示一次，不猜数字
-                    self._on_notice("服务端没有返回 Token 用量。")
-                    notified_usage_missing = True
+                else:
+                    last_prompt_tokens = None
+                    last_prompt_msg_count = 0
+                    if not notified_usage_missing:
+                        self._on_notice("服务端没有返回 Token 用量。")
+                        notified_usage_missing = True
 
                 # 把模型回复记入会话历史（同时落盘）
                 session.append_message(assistant_message(turn))

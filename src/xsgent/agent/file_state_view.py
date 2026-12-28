@@ -150,14 +150,30 @@ class FileHintProjector:
     ) -> str:
         if not edit_intent:
             return ""
-        signature = hint_signature(entries)
-        if not entries or signature == self.last_signature:
-            return ""
         text = project_file_hints(entries, target_paths=target_paths)
         if not text:
             return ""
+        # 同一投影内容没有新的信息；内部记录版本更新不必让模型重读同一文字。
+        signature = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if signature == self.last_signature:
+            return ""
         self.last_signature = signature
         return text
+
+    def retain_visible_hint(self, messages: Sequence[Any]) -> None:
+        """只在当前历史/请求仍含对应提示时保留去重状态。"""
+        if not self.last_signature:
+            return
+        prefix = "[文件状态提示]\n"
+        for message in reversed(messages):
+            if isinstance(message, dict) and message.get("role") == "user":
+                content = message.get("content")
+                if isinstance(content, str) and content.startswith(prefix):
+                    signature = hashlib.sha256(content[len(prefix):].encode("utf-8")).hexdigest()
+                    if signature == self.last_signature:
+                        return
+                    break
+        self.reset()
 
     def hint_payload(self, entries: Sequence[FileStateEntry]) -> dict[str, Any]:
         """观测/遥测用的维度摘要（不含源码）。"""

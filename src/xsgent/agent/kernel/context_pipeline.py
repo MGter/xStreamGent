@@ -1,11 +1,12 @@
-"""子系统 2：上下文管线（ContextPipeline）。
+"""上下文组装、滚动压缩与基于实际请求用量的保守预算校准。
 
-把请求消息组装、旧工具输出滚动压缩、硬预算裁剪与纯文本模型视觉降级
-收拢为单一无副作用入口（不原地修改 session.messages）。
+系统提示词/工具前缀监测仍由现有会话统计负责；动态通知由各自可信状态源去重。
+不创建第二套前缀和通知账本，不修改 session.messages。
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, cast
 
 from xsgent.agent.context import (
@@ -18,7 +19,11 @@ from xsgent.attachments import replace_images_for_text_model
 
 
 class ContextPipeline:
-    """统一的上下文组装与滚动压缩管线（满足 ContextPipelineProtocol）。"""
+    """统一上下文组装与实测 Token 校准管线。"""
+
+    _CALIBRATION_MIN = 0.5
+    _CALIBRATION_MAX = 2.5
+    _CALIBRATION_ALPHA = 0.35
 
     def __init__(
         self,
@@ -28,6 +33,48 @@ class ContextPipeline:
     ) -> None:
         self._rolling_keep_recent_tools = rolling_keep_recent_tools
         self._rolling_min_chars = rolling_min_chars
+        self._calibration_ratio: float = 1.0
+        self._calibration_samples: int = 0
+        self._calibration_scope: tuple[str, str, str, str] | None = None
+
+    @property
+    def calibration_ratio(self) -> float:
+        """实测 prompt_tokens / 本地估算的校准系数（有界 EWMA）。"""
+        return self._calibration_ratio
+
+    @property
+    def calibration_samples(self) -> int:
+        return self._calibration_samples
+
+    def select_scope(self, session_id: str, model: str, provider: str, protocol: str) -> None:
+        """切换会话/模型/来源/协议时不继承其他路由的估算校准。"""
+        scope = (session_id, model, provider, protocol)
+        if scope != self._calibration_scope:
+            self._calibration_scope = scope
+            self._calibration_ratio = 1.0
+            self._calibration_samples = 0
+
+    def observe_usage(self, estimated_prompt_tokens: int, actual_prompt_tokens: int) -> float:
+        """用服务端真实 ``prompt_tokens`` 校准本地估算系数（平滑且限幅防噪）。"""
+        if estimated_prompt_tokens <= 0 or actual_prompt_tokens <= 0:
+            return self._calibration_ratio
+        sample = actual_prompt_tokens / estimated_prompt_tokens
+        clamped = max(self._CALIBRATION_MIN, min(self._CALIBRATION_MAX, sample))
+        if self._calibration_samples == 0:
+            self._calibration_ratio = clamped
+        else:
+            alpha = self._CALIBRATION_ALPHA
+            self._calibration_ratio = alpha * clamped + (1.0 - alpha) * self._calibration_ratio
+        self._calibration_samples += 1
+        return self._calibration_ratio
+
+    def calibrated_estimate(self, raw_estimated_tokens: int) -> int:
+        """真实用量校准只可收紧预算，不能用低估系数扩大允许窗口。"""
+        return math.ceil(max(0, raw_estimated_tokens) * max(1.0, self._calibration_ratio))
+
+    def effective_max_tokens(self, max_tokens: int) -> int:
+        """将真实 Token 预算折算为本地估算器的输入预算。"""
+        return max(0, math.floor(max_tokens / max(1.0, self._calibration_ratio)))
 
     def assemble(
         self,
@@ -38,11 +85,18 @@ class ContextPipeline:
         supports_vision: bool | None = None,
         model_name: str = "",
         reserve_tokens: int = 0,
+        tool_schema_tokens: int = 0,
     ) -> AssembledContext:
+        # reserve 是真实输出额度，Schema 与消息则都是本地粗估的输入。
+        output_reserve = max(0, reserve_tokens)
+        schema_estimate = max(0, tool_schema_tokens)
+        budget_tokens = max(
+            1, self.effective_max_tokens(max_tokens - output_reserve) - schema_estimate
+        )
         trimmed = build_request_messages(
             system_prompt,
             history,
-            max(1, max_tokens - max(0, reserve_tokens)),
+            budget_tokens,
             rolling_keep_recent_tools=self._rolling_keep_recent_tools,
             rolling_min_chars=self._rolling_min_chars,
         )
@@ -65,7 +119,9 @@ class ContextPipeline:
             if dropped_images:
                 request_messages = degraded
 
-        estimated = estimate_messages_tokens(request_messages) + max(0, reserve_tokens)
+        estimated = self.calibrated_estimate(
+            estimate_messages_tokens(request_messages) + schema_estimate
+        ) + output_reserve
         return AssembledContext(
             messages=request_messages,
             dropped_turns=trimmed.dropped_turns,

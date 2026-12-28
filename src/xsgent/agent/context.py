@@ -102,14 +102,31 @@ def estimate_messages_tokens(messages: list[ChatCompletionMessageParam]) -> int:
     return sum(estimate_message_tokens(message) for message in messages)
 
 
+def _is_durable_notice(message: ChatCompletionMessageParam) -> bool:
+    """系统通知可能是冻结前缀之上的权限/规则增量，裁剪不能断开其变更链。"""
+    content = _content_of(message)
+    return _as_dict(message).get("role") == "user" and bool(
+        content and content.startswith("[系统通知]")
+    )
+
+
+def _is_continuation_user(message: ChatCompletionMessageParam) -> bool:
+    content = _content_of(message)
+    return bool(content and content.startswith((
+        "[系统通知]", "[文件状态提示]", "[用户在你工作时补充]",
+    )))
+
+
 def _split_turns(
     messages: list[ChatCompletionMessageParam],
 ) -> list[list[ChatCompletionMessageParam]]:
     """按 user 消息把历史切成“轮”：每轮从一条 user 消息开始，到下一轮之前结束。"""
     turns: list[list[ChatCompletionMessageParam]] = []
     for message in messages:
-        if _as_dict(message).get("role") == "user" or not turns:
-            # 遇到 user 消息就开新的一轮；历史开头不是 user 也先开一轮兜底
+        if not turns or (
+            _as_dict(message).get("role") == "user" and not _is_continuation_user(message)
+        ):
+            # 真实用户输入开始新轮；运行期通知/当前任务补充不能挤掉原问题。
             turns.append([message])
         else:
             turns[-1].append(message)
@@ -205,14 +222,20 @@ def _drop_old_messages(
     group_tokens = [sum(estimate_message_tokens(message) for message in group) for group in groups]
     total = sum(estimate_message_tokens(message) for message in kept_head) + sum(group_tokens)
     dropped = 0
-    start = 0
-    while start < len(groups) and total > budget:
-        total -= group_tokens[start]
-        dropped += len(groups[start])
-        start += 1
-    remaining = [*kept_head, *(message for group in groups[start:] for message in group)]
+    remaining = list(kept_head)
+    for group, tokens in zip(groups, group_tokens, strict=True):
+        # 当前任务的用户补充和权限/指令增量原文必须保留；状态提示可按需重新投影。
+        protected = any(
+            _as_dict(message).get("role") == "user"
+            and not (_content_of(message) or "").startswith("[文件状态提示]")
+            for message in group
+        )
+        if total > budget and not protected:
+            total -= tokens
+            dropped += len(group)
+        else:
+            remaining.extend(group)
     return remaining, dropped
-
 
 
 
@@ -235,7 +258,7 @@ def _rolling_compact_old_tool_messages(
         return turns, 0, ()
 
     cutoff = len(tool_positions) - keep
-    candidates = set(tool_positions[:cutoff])
+    candidates = tool_positions[:cutoff]
     out_turns = [list(turn) for turn in turns]
     compacted_ids: list[str] = []
     compacted_count = 0
@@ -256,7 +279,10 @@ def _rolling_compact_old_tool_messages(
             f"省略中间 {omitted} 字符；如需完整内容可重新调用对应工具]"
         )
         new_content = f"{head}\n...\n{notice}\n...\n{tail}" if tail else f"{head}\n...\n{notice}"
-        out_turns[t_idx][m_idx] = _copy_with_content(msg, new_content)
+        replacement = _copy_with_content(msg, new_content)
+        if estimate_message_tokens(replacement) >= estimate_message_tokens(msg):
+            continue  # 首尾与说明重叠、短内容或估算不降反升时不压缩。
+        out_turns[t_idx][m_idx] = replacement
         compacted_count += 1
         call_id = _as_dict(msg).get("tool_call_id")
         if isinstance(call_id, str) and call_id:
@@ -283,46 +309,54 @@ def build_request_messages(
     if max_tokens <= 0:
         raise ValueError("max_tokens 必须大于 0")
 
-    # 从最新的一轮往前装，直到装不下为止；最新一轮无论如何都保留
-    system_tokens = estimate_message_tokens(system_message)
-    kept_rev: list[list[ChatCompletionMessageParam]] = [turns[-1]]
-    used = system_tokens + sum(estimate_message_tokens(message) for message in turns[-1])
-    dropped_turns = 0
-    for index in range(len(turns) - 2, -1, -1):
-        turn_tokens = sum(estimate_message_tokens(message) for message in turns[index])
-        if used + turn_tokens > max_tokens:
-            dropped_turns = index + 1  # 这一轮以及更早的全部不要
-            break
-        kept_rev.append(turns[index])
-        used += turn_tokens
-    kept = list(reversed(kept_rev))
-
-    rolling_compacted = 0
+    # 先减少旧工具正文，再取连续的最近轮次；否则可压缩的旧轮会提前被丢弃。
     compacted_ids: tuple[str, ...] = ()
     if rolling_keep_recent_tools is not None:
-        kept, rolling_compacted, compacted_ids = _rolling_compact_old_tool_messages(
-            kept,
-            keep_recent_tools=rolling_keep_recent_tools,
-            min_chars=rolling_min_chars,
+        turns, _, compacted_ids = _rolling_compact_old_tool_messages(
+            turns, keep_recent_tools=rolling_keep_recent_tools, min_chars=rolling_min_chars
         )
-        if rolling_compacted:
-            used = system_tokens + sum(
-                estimate_message_tokens(message) for turn in kept for message in turn
-            )
+
+    system_tokens = estimate_message_tokens(system_message)
+    # sys/规则/权限通知是冻结 system prompt 的变更链，先给它们留预算。
+    notices = [[m for m in turn if _is_durable_notice(m)] for turn in turns[:-1]]
+    notice_tokens = [estimate_messages_tokens(group) for group in notices]
+    used = system_tokens + estimate_messages_tokens(turns[-1]) + sum(notice_tokens)
+    kept_rev: list[list[ChatCompletionMessageParam]] = [turns[-1]]
+    dropped_turns = 0
+    for index in range(len(turns) - 2, -1, -1):
+        additional = estimate_messages_tokens(turns[index]) - notice_tokens[index]
+        if used + additional > max_tokens:
+            dropped_turns = index + 1
+            break
+        kept_rev.append(turns[index])
+        used += additional
+    kept = list(reversed(kept_rev))
+    preserved_notices = [message for group in notices[:dropped_turns] for message in group]
+
+    # 遥测只统计请求中实际保留的滚动压缩结果；丢弃的轮次由 hard trim 失效缓存。
+    visible_ids = {
+        _as_dict(message).get("tool_call_id")
+        for turn in kept for message in turn if _as_dict(message).get("role") == "tool"
+    }
+    compacted_ids = tuple(call_id for call_id in compacted_ids if call_id in visible_ids)
+    rolling_compacted = len(compacted_ids)
 
     shortened = 0
     dropped_messages = 0
     if used > max_tokens:
         # 只剩最新一轮但还超预算：先缩短工具输出，再整组丢消息
-        budget_for_turn = max(0, max_tokens - system_tokens)
+        budget_for_turn = max(
+            0, max_tokens - system_tokens - estimate_messages_tokens(preserved_notices)
+            - sum(estimate_messages_tokens(turn) for turn in kept[:-1])
+        )
         compacted, shortened = _shorten_tool_messages(kept[-1], budget_for_turn)
         kept[-1] = compacted
         compacted_tokens = sum(estimate_message_tokens(message) for message in compacted)
-        if system_tokens + compacted_tokens > max_tokens:
+        if compacted_tokens > budget_for_turn:
             compacted, dropped_messages = _drop_old_messages(compacted, budget_for_turn)
             kept[-1] = compacted
 
-    flat: list[ChatCompletionMessageParam] = [system_message]
+    flat: list[ChatCompletionMessageParam] = [system_message, *preserved_notices]
     for turn in kept:
         flat.extend(turn)
     return TrimResult(
