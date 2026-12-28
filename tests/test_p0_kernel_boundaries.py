@@ -148,15 +148,19 @@ def test_p0_preview_does_not_certify_content_changed_during_read(
     path = tmp_path / "race.txt"
     path.write_text("old\n", encoding="utf-8")
     tracker = FileStateTracker()
-    original = Path.read_bytes
+    original = FileStateTracker._version
+    calls = 0
 
-    def race(self: Path) -> bytes:
-        data = original(self)
-        if self == path:
-            self.write_text("new unseen text\n", encoding="utf-8")
-        return data
+    def race(target: Path) -> tuple[int, int, int, int]:
+        nonlocal calls
+        if target == path:
+            calls += 1
+            if calls == 2:
+                # 第二次取版本位于实际有界读取之后：模拟读者与外部写者竞态。
+                target.write_text("new unseen text\n", encoding="utf-8")
+        return original(target)
 
-    monkeypatch.setattr(Path, "read_bytes", race)
+    monkeypatch.setattr(FileStateTracker, "_version", staticmethod(race))
     with pytest.raises(ToolError, match="还没有读过"):
         tracker.check_writable(path, path.name, root=tmp_path)
     assert tracker.lookup(path, root=tmp_path) is None
