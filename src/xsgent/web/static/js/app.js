@@ -13,7 +13,7 @@ import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
 import { bindMobileSwipe } from "./mobile_swipe.js";
-import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
+import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, scheduleLiveGitRefresh, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
 import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
@@ -110,6 +110,11 @@ const chatHooks = {
   },
   liveRate(chat, rate) {
     if (chat === activeChat) setLiveRate(rate);
+  },
+  diffDirty(chat) {
+    if (chat !== activeChat) return;
+    scheduleLiveGitRefresh();
+    if (ui.rightOpen && inspector.hasLauncher()) inspector.refreshGitPreview(false);
   },
   closed(chat) {
     pendingOpens.delete(chat);

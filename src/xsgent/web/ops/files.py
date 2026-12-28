@@ -315,20 +315,47 @@ async def handle_folders_create(hub: Any, client: Client, req: FoldersCreateRequ
     return {"path": path}
 
 
+def _untracked_unified_diff(file_path: Path, rel_name: str, limit: int) -> tuple[str, bool]:
+    """为未跟踪的新建文本文件合成 Unified Diff 预览；二进制文件返回提示。"""
+    try:
+        raw = file_path.read_bytes()
+    except OSError:
+        return "", False
+    if b"\x00" in raw[:4096]:
+        msg = (
+            f"--- /dev/null\n+++ b/{rel_name}\n"
+            f"@@ -0,0 +1 @@\n+[二进制文件，共 {len(raw)} 字节]"
+        )
+        return msg, False
+    truncated = len(raw) > limit
+    text = raw[:limit].decode("utf-8", "replace")
+    lines = text.splitlines()
+    header = f"--- /dev/null\n+++ b/{rel_name}\n@@ -0,0 +1,{len(lines)} @@\n"
+    body = "\n".join(f"+{line}" for line in lines)
+    return (header + body), truncated
+
+
 async def handle_git_diff(hub: Any, client: Client, req: GitDiffRequest) -> Any:
     """某个文件的变更，或（带 commit 时）一次提交的完整内容。"""
     args = wire_args(req)
     del client
     view = await hub.ensure_view(args)
+    limit = app_files.PREVIEW_LIMIT
     if commit := text_arg(args, "commit"):
         if not all(char in "0123456789abcdef" for char in commit):
             raise HubError("提交号不合法")
         data = await app_files.git_bytes(view.root, *app_files.SHOW_ARGS, commit)
-    else:
-        command = (*app_files.DIFF_ARGS, "--cached") if args.get("staged") else app_files.DIFF_ARGS
-        name = relative_label(hub.workspace_path(view, args), view.root)
-        data = await app_files.git_bytes(view.root, *command, "--", name)
-    limit = app_files.PREVIEW_LIMIT
+        text = data[:limit].decode("utf-8", "replace")
+        return {"text": text or "没有变更", "truncated": len(data) > limit}
+
+    target_path = hub.workspace_path(view, args)
+    command = (*app_files.DIFF_ARGS, "--cached") if args.get("staged") else app_files.DIFF_ARGS
+    name = relative_label(target_path, view.root)
+    data = await app_files.git_bytes(view.root, *command, "--", name)
+    if not data and not args.get("staged") and target_path.is_file():
+        synth_text, synth_trunc = _untracked_unified_diff(target_path, name, limit)
+        if synth_text:
+            return {"text": synth_text, "truncated": synth_trunc}
     text = data[:limit].decode("utf-8", "replace")
     return {"text": text or "没有变更", "truncated": len(data) > limit}
 

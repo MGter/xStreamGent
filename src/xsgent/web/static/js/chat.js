@@ -1904,6 +1904,13 @@ export class ChatPane {
 
   upsertItem(item) {
     const existing = this.nodes.get(item.id);
+    if (
+      item?.kind === "tool"
+      && item.status !== "running"
+      && /^(write_file|edit_file|apply_patch|run_command|worktree_apply)$/.test(item.name ?? "")
+    ) {
+      this.hooks.diffDirty?.(this, item);
+    }
     const stuck = this.keepBottom(() => {
       const node = itemNode(item, { chat: this, folded: this.folded });
       this.nodeItems.set(node, item);

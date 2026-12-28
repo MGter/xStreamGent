@@ -1085,6 +1085,9 @@ const git = {
   scope: GIT_SCOPES.some(([id]) => id === store("git-history-scope")) ? store("git-history-scope") : "clean",
   limit: 100,
   preview: false,
+  activeDiff: null,
+  liveTimer: null,
+  liveSeq: 0,
   viewMode: store("git-view-mode") === "flat" ? "flat" : "tree",
   collapsedDirs: new Set(),
   lastChanges: null,
@@ -1299,8 +1302,30 @@ function commitRow(row, maxWidth) {
       timeText ? h("span.commit-time", {}, timeText) : null)));
 }
 
+export function scheduleLiveGitRefresh() {
+  if (!gitPanel.offsetParent || !state.meta) return;
+  if (git.liveTimer) clearTimeout(git.liveTimer);
+  git.liveTimer = setTimeout(async () => {
+    git.liveTimer = null;
+    if (!gitPanel.offsetParent || !state.meta) return;
+    const seq = ++git.liveSeq;
+    if (git.preview && git.activeDiff) {
+      const { args, title } = git.activeDiff;
+      const savedScroll = gitBody.scrollTop;
+      const diff = await attempt(callHere("git.diff", args));
+      if (seq !== git.liveSeq || !git.preview || git.activeDiff?.title !== title || !diff) return;
+      gitPreview(title, diffView(diff.text), diff.truncated ? "内容较长，已截断" : "", { keepScroll: true, savedScroll });
+      return;
+    }
+    if (!git.preview && (git.tab === "changes" || git.tab === "staged")) {
+      await refreshGit({ keepScroll: true });
+    }
+  }, 400);
+}
+
 export async function refreshGit({ keepScroll = false } = {}) {
   if (!gitPanel.offsetParent || !state.meta) return;
+  git.activeDiff = null;
   const tab = git.tab;
   const scope = git.scope;
   const session = state.meta.id;
@@ -1405,20 +1430,32 @@ export async function refreshGit({ keepScroll = false } = {}) {
   }
 }
 
-function gitPreview(title, node, note) {
+function gitPreview(title, node, note, { keepScroll = false, savedScroll = 0 } = {}) {
   const hadFocus = gitPanel.contains(document.activeElement);
+  const prevTop = keepScroll ? (savedScroll || gitBody.scrollTop) : 0;
   git.preview = true;
   gitFilter.hidden = true;
-  gitHead.replaceChildren(iconButton("back", "返回（Esc）", () => refreshGit({ keepScroll: true })), h("b.path", { title }, title));
+  gitHead.replaceChildren(
+    iconButton("back", "返回（Esc）", () => refreshGit({ keepScroll: true })),
+    h("b.path", { title }, title),
+    git.activeDiff
+      ? iconButton("refresh", "刷新当前 Diff", () => showDiff(git.activeDiff.args, git.activeDiff.title, { keepScroll: true }))
+      : "",
+  );
   gitBody.replaceChildren(note ? h("p.warning", {}, note) : "", node);
+  if (keepScroll) gitBody.scrollTop = prevTop;
   if (hadFocus && !gitPanel.contains(document.activeElement)) {
     gitPanel.focus({ preventScroll: true });
   }
 }
 
-async function showDiff(args, title) {
+async function showDiff(args, title, { keepScroll = false } = {}) {
+  const savedScroll = keepScroll ? gitBody.scrollTop : 0;
   const diff = await attempt(callHere("git.diff", args));
-  if (diff) gitPreview(title, diffView(diff.text), diff.truncated ? "内容较长，已截断" : "");
+  if (diff) {
+    git.activeDiff = { args, title };
+    gitPreview(title, diffView(diff.text), diff.truncated ? "内容较长，已截断" : "", { keepScroll, savedScroll });
+  }
 }
 
 async function previewUntracked(path) {
