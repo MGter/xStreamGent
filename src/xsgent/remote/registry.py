@@ -66,6 +66,8 @@ def _forward(workspace: RemoteWorkspace, name: str) -> ToolHandler:
         else:
             arguments = json.dumps(args, ensure_ascii=False)
         policy = policy_to_json(context.effective_policy, posix=not workspace.is_windows_remote)
+        # 宿主 hello 的 root 是远端身份，不用本机 Path 转写。
+        policy["workspace_root"] = workspace.root_remote
         if hasattr(workspace, "execute_structured"):
             output, remote_meta = await workspace.execute_structured(name, arguments, policy)
         else:
@@ -106,7 +108,11 @@ def build_remote_registry(
     """为已连接的远程工作区构建注册表（``workspace.start()`` 之后调用）。"""
     provider = RemoteSandboxInfo(workspace.backend, workspace.target.display())
     registry = build_default_registry(
-        workspace.root, confine_to_root=confine_to_root, provider=provider
+        workspace.root,
+        confine_to_root=confine_to_root,
+        provider=provider,
+        target_os=workspace.remote_os,
+        resolve_root=False,
     )
     remote_tools = set(workspace.tool_names)
     if (

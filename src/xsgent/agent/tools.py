@@ -27,7 +27,6 @@ import hashlib  # 文件内容摘要核验（设计 0030 P0-2）
 import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import shlex  # 拆分命令段里的引号与参数
-import signal  # SIGKILL 信号（仅 POSIX）
 import stat
 from collections.abc import Awaitable, Callable, Iterator, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace
@@ -47,6 +46,7 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     SandboxProvider,
     SandboxUnavailable,
     classify_failure,
+    path_has_junction,
     validated_additional_writable_roots,
     validated_granted_writable_roots,
 )
@@ -346,6 +346,13 @@ class ToolContext:
         candidate = Path(raw_path)  # 把字符串变成 Path 对象
         if not candidate.is_absolute():  # 相对路径：以工作目录为基准
             candidate = self.root / candidate  # “/” 拼接路径
+        if self.confine:
+            # 不在检查前折叠 .. 或 resolve，以免隐藏 junction 分量。
+            try:
+                if path_has_junction(candidate):
+                    raise ToolError(f"路径包含不支持的目录联接（junction）：{raw_path}")
+            except OSError as exc:
+                raise ToolError(f"无法检查目录联接：{raw_path}") from exc
         resolved = candidate.resolve()  # 规范化路径：处理 ..、符号链接等
         if not self.confine:
             return resolved
@@ -368,8 +375,8 @@ class ToolContext:
             # 额外目录在只读模式下仍可读取（与既有行为一致），但同样要校验真实目录
             for raw_root in policy.additional_writable_roots:
                 root = Path(os.path.abspath(raw_root))
-                if root.is_symlink():
-                    raise ToolError(f"额外的可写根不能是符号链接：{raw_root}")
+                if root.is_symlink() or path_has_junction(root):
+                    raise ToolError(f"额外的可写根不能是符号链接或目录联接：{raw_root}")
                 if not root.exists():
                     raise ToolError(f"额外的可写根不存在：{raw_root}")
                 if not root.is_dir():
@@ -378,7 +385,8 @@ class ToolContext:
         if not for_write and self.readonly_roots:
             for raw_root in self.readonly_roots:
                 root = Path(os.path.abspath(raw_root))
-                if root.is_symlink() or not root.exists() or not root.is_dir():
+                if (root.is_symlink() or path_has_junction(root)
+                        or not root.exists() or not root.is_dir()):
                     continue
                 allowed.append(root.resolve())
         if not any(resolved.is_relative_to(root) for root in allowed):
@@ -948,8 +956,44 @@ def _atomic_write_bytes(
                 f"{raw_path} 在写入提交前被外部进程创建，已中止覆盖；请先 read_file 检查内容。"
             )
 
-        os.replace(tmp_path, path)
-        tmp_path = None
+        if expected_version is None:
+            # 同目录临时文件已经同步。只使用真正 no-clobber 的原子发布；
+            # 不支持的文件系统直接失败，不暴露未写完的目标文件。
+            try:
+                if os.name == "nt":
+                    os.rename(tmp_path, path)
+                    tmp_path = None
+                else:
+                    os.link(tmp_path, path)
+            except FileExistsError as exc:
+                raise ToolError(
+                    f"{raw_path} 在写入提交前被外部进程创建，已中止覆盖；请先 read_file 检查内容。"
+                ) from exc
+        else:
+            # 覆盖已有文件：Windows 共享冲突（杀软/编辑器瞬时占用）有限重试，每次重验版本与路径
+            import time as _time
+
+            backoffs = (0.02, 0.05, 0.1)
+            for attempt in range(len(backoffs) + 1):
+                try:
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    break
+                except PermissionError as exc:
+                    winerr = getattr(exc, "winerror", None)
+                    retryable = IS_WINDOWS and winerr in (32, 33)
+                    if not retryable or attempt >= len(backoffs):
+                        raise
+                    _time.sleep(backoffs[attempt])
+                    if context.resolve_path(raw_path, for_write=True) != path:
+                        raise ToolError(f"写入路径已变化：{raw_path}") from exc
+                    context.check_writable(path, raw_path)
+                    if not path.is_file() or FileStateTracker._version(path) != expected_version:
+                        if context.telemetry is not None:
+                            context.telemetry.pre_mutation_failure = True
+                        raise ToolError(
+                            f"{raw_path} 在提交前被修改过，请重新 read_file。"
+                        ) from exc
     except ToolError:
         raise
     except OSError as exc:
@@ -1265,29 +1309,18 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
 
 def _windows_oem_encoding() -> str:
     """Windows 控制台程序（cmd 等）输出使用的 OEM 代码页，例如中文系统为 cp936。"""
-    import ctypes  # 只在 Windows 分支用到，局部导入避免污染其他平台
-    from ctypes import wintypes
+    from xsgent.agent.text_codec import windows_oem_encoding
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
-    kernel32.GetOEMCP.argtypes = ()
-    kernel32.GetOEMCP.restype = wintypes.UINT
-    return f"cp{kernel32.GetOEMCP()}"
+    return windows_oem_encoding()
 
 
 def _decode(data: bytes | None) -> str:
-    """把子进程输出解码成文本。
+    """把子进程输出解码成文本；委托 process_runtime 统一处理。"""
+    from xsgent.agent.process_runtime import decode_process_output
 
-    POSIX 按 UTF-8 解码、坏字节用替换符代替；Windows 先试 UTF-8（Python 等子进程），
-    失败再按控制台 OEM 代码页（cmd 等程序）解码，避免中文输出乱码。
-    """
-    if not data:
-        return ""
-    if IS_WINDOWS:
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data.decode(_windows_oem_encoding(), errors="replace")
-    return data.decode("utf-8", errors="replace")
+    return decode_process_output(
+        data, is_windows=IS_WINDOWS, oem_encoding_fn=_windows_oem_encoding
+    )
 
 
 def _combine_output(stdout: str, stderr: str) -> str:
@@ -1298,30 +1331,10 @@ def _combine_output(stdout: str, stderr: str) -> str:
 
 
 async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """超时后终止命令及其子进程；进程已退出时忽略。"""
-    if IS_WINDOWS:
-        # Windows 没有进程组信号：taskkill /T /F 按进程树强杀；失败再退回 proc.kill
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(proc.pid),
-                "/T",
-                "/F",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                **hidden_window_kwargs(),
-            )
-            await asyncio.wait_for(killer.wait(), timeout=5)
-        except (OSError, TimeoutError):
-            pass  # 进程可能已经退出，下面统一用 kill 兜底
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        return
-    with contextlib.suppress(ProcessLookupError):  # 进程刚好已经退出，不用管
-        # killpg/SIGKILL 只有 POSIX 有；Windows 类型存根不包含它们，运行时也不走这里
-        os.killpg(proc.pid, signal.SIGKILL)  # pyright: ignore[reportAttributeAccessIssue]
+    """超时后终止命令及其子进程；委托 process_runtime 统一处理。"""
+    from xsgent.agent.process_runtime import terminate_process_tree
+
+    await terminate_process_tree(proc, is_windows=IS_WINDOWS)
 
 
 async def _spawn_command(
@@ -1598,11 +1611,17 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         from xsgent.agent.background import JOBS
 
         try:
+            bg_cleanup = (
+                (lambda: _restore_windows_labels(context))
+                if IS_WINDOWS and context.provider is not None
+                else None
+            )
             job = await JOBS.start(
                 args.command,
                 proc,
                 description=(args.description or "").strip(),
                 on_exit=context.on_bg_job_exit,
+                cleanup=bg_cleanup,
                 timeout=timeout if auto_background else None,
                 session_id=freeze_sid,
                 workspace_root=context.root,
@@ -1628,9 +1647,8 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         )
     except TimeoutError as exc:
         await _terminate_process_tree(proc)
-        await proc.wait()  # 回收子进程，避免留下僵尸进程
-        if IS_WINDOWS and context.provider is not None:
-            _restore_windows_labels(context)
+        with contextlib.suppress(ProcessLookupError, TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=5)
         if cmd is not None:
             cmd.timed_out = True
         if meta is not None:
@@ -1641,16 +1659,17 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
             hint = "（若为大仓库或锁文件阻塞，可检查 .git/index.lock 或加 --untracked-files=no）"
         elif _is_long_verify_command(args.command):
             hint = "（长测试/构建建议传 background=true 或调大 timeout_seconds）"
-        raise ToolError(f"命令执行超时（{timeout:g} 秒），已终止{hint}") from exc
+        settlement = "已终止" if proc.returncode is not None else "终止请求已发出，退出尚未确认"
+        raise ToolError(f"命令执行超时（{timeout:g} 秒），{settlement}{hint}") from exc
     except BaseException:
         # 取消（CancelledError）或任意异常退出时同样终止进程树并回收，绝不遗留孤儿进程
         await _terminate_process_tree(proc)
         with contextlib.suppress(ProcessLookupError, TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=5)
-        if IS_WINDOWS and context.provider is not None:
-            _restore_windows_labels(context)
         raise
     finally:
+        if proc.returncode is not None and IS_WINDOWS and context.provider is not None:
+            _restore_windows_labels(context)
         if proc.pid is not None:
             DEFAULT_FREEZE_REGISTRY.unregister_pid(freeze_sid, proc.pid)
 
@@ -1805,9 +1824,10 @@ class ToolRegistry:
         provider: SandboxProvider | None = None,
         additional_roots: tuple[Path, ...] = (),
         readonly_roots: tuple[Path, ...] = (),
+        resolve_root: bool = True,
     ) -> None:
-        # 固定工作目录和路径限制开关；逐调用策略在执行时传入
-        self.root = root.resolve()
+        # 固定工作目录和路径限制开关；远端工作区跳过本机 Path.resolve() 防止路径被本地化污染
+        self.root = root.resolve() if resolve_root else root
         # 保留原始绝对路径（不 resolve）：符号链接额外根要由校验函数拒绝
         self.additional_roots = tuple(Path(os.path.abspath(r)) for r in additional_roots)
         self.readonly_roots = tuple(Path(os.path.abspath(r)) for r in readonly_roots)
@@ -2047,10 +2067,13 @@ def build_default_registry(
     web_search: WebSearchConfig | None = None,
     additional_roots: tuple[Path, ...] = (),
     readonly_roots: tuple[Path, ...] = (),
+    target_os: str | None = None,
+    resolve_root: bool = True,
 ) -> ToolRegistry:
     """创建带内置工具（读/写/编辑/命令/搜索）的注册表。
 
-    confine_to_root=False 时允许访问工作目录外。
+    confine_to_root=False 时允许访问工作目录外；远端注册表传入 ``target_os`` 与
+    ``resolve_root=False`` 以保持远端路径域与 shell 方言一致。
     """
     registry = ToolRegistry(
         root,
@@ -2058,6 +2081,7 @@ def build_default_registry(
         provider=provider,
         additional_roots=additional_roots,
         readonly_roots=readonly_roots,
+        resolve_root=resolve_root,
     )
 
     registry.register(
@@ -2123,7 +2147,8 @@ def build_default_registry(
         effective = args.timeout_seconds if args.timeout_seconds is not None else command_timeout
         return await _run_command(args, context, effective)
 
-    if IS_WINDOWS:
+    target_is_windows = (target_os == "windows") if target_os is not None else IS_WINDOWS
+    if target_is_windows:
         shell_label = "cmd.exe /c"
         sandbox_desc = (
             "workspace-write 下可写工作区、额外可写根与私有临时目录，普通写不再询问；"

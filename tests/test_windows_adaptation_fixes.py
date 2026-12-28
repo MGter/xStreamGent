@@ -38,12 +38,14 @@ def test_windows_il_refcount_prevents_concurrent_clobber(
         workspace,
         pid=1001,
         set_fn=lambda p, lvl: set_calls.append((p, lvl)),
+        get_fn=lambda _p: "Medium",
         alive_fn=lambda pid: pid in alive,
     )
     acquire_integrity_label(
         workspace,
         pid=1002,
         set_fn=lambda p, lvl: set_calls.append((p, lvl)),
+        get_fn=lambda _p: "Medium",
         alive_fn=lambda pid: pid in alive,
     )
     # 已有存活持有者时应跳过重复 icacls 设置
@@ -90,6 +92,7 @@ def test_windows_il_restore_prunes_dead_pids(
         workspace,
         pid=2001,
         set_fn=lambda _p, _lvl: None,
+        get_fn=lambda _p: "Medium",
         alive_fn=lambda pid: pid in alive,
     )
     # 模拟 2001 被超时 taskkill 强杀

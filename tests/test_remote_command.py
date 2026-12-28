@@ -181,7 +181,7 @@ async def test_denied_key_asks_for_password_and_cancel_keeps_local(
 
         await attempt()
         await pilot.press("p", "w", "enter")
-        await _until(pilot, lambda: app.session.remote is not None)
+        await _until(pilot, lambda: app.session.remote is not None and not app._remote_busy)
         assert app._root == remote_home / "proj"
     saved = [p for p in (tmp_path / "xsgent-home").rglob("*") if p.is_file()]
     assert saved and not any(b'"pw"' in p.read_bytes() for p in saved)

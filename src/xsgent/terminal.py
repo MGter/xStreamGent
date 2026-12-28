@@ -233,6 +233,10 @@ class Terminal:
         try:
             from winpty import PtyProcess  # type: ignore[import-not-found]
         except ImportError as exc:
+            if getattr(sys, "frozen", False):
+                raise TerminalError(
+                    "当前打包版本未内置 Windows 终端组件（pywinpty），请改用外部终端或源码环境运行"
+                ) from exc
             raise TerminalError(
                 "Windows 终端面板需要安装 pywinpty（例如执行 uv add pywinpty 后重启服务）"
             ) from exc

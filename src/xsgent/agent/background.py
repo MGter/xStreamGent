@@ -46,6 +46,7 @@ class Job:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     killed_by_user: bool = False
     on_exit: Callable[[Job], None] | None = None
+    cleanup: Callable[[], None] | None = None
     timeout: float | None = None
     timed_out: bool = False
     timeout_task: asyncio.Task[None] | None = None
@@ -114,6 +115,7 @@ class JobManager:
         *,
         description: str = "",
         on_exit: Callable[[Job], None] | None = None,
+        cleanup: Callable[[], None] | None = None,
         timeout: float | None = None,
         session_id: str | None = None,
         workspace_root: Path | None = None,
@@ -121,11 +123,14 @@ class JobManager:
         self._prune_completed()
         running = [job for job in self.jobs.values() if job.returncode is None]
         if len(running) >= MAX_JOBS:
-            from xsgent.agent.tools import terminate_process_tree
+            from xsgent.agent.process_runtime import terminate_process_tree
 
             await terminate_process_tree(proc)
             with contextlib.suppress(ProcessLookupError, TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=5)
+            if cleanup is not None and proc.returncode is not None:
+                with contextlib.suppress(Exception):
+                    cleanup()
             raise RuntimeError(f"后台命令已达上限 {MAX_JOBS}，先用 command_kill 结束一些")
         self._seq += 1
         job_id = f"job-{self._seq}"
@@ -136,6 +141,7 @@ class JobManager:
             self._ensure_dir() / f"{job_id}.log",
             description=description.strip(),
             on_exit=on_exit,
+            cleanup=cleanup,
             timeout=timeout,
             session_id=session_id,
             workspace_root=workspace_root.resolve() if workspace_root is not None else None,
@@ -222,7 +228,7 @@ class JobManager:
             await job.proc.wait()
         except Exception as exc:
             job.output_error = str(exc)
-            from xsgent.agent.tools import terminate_process_tree
+            from xsgent.agent.process_runtime import terminate_process_tree
 
             await terminate_process_tree(job.proc)
             with contextlib.suppress(TimeoutError):
@@ -232,6 +238,9 @@ class JobManager:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*readers, return_exceptions=True)
+            if job.cleanup is not None and job.returncode is not None:
+                with contextlib.suppress(Exception):
+                    job.cleanup()
             if job.returncode is not None:
                 from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
@@ -263,7 +272,7 @@ class JobManager:
         if job.returncode is not None or job.killed_by_user:
             return
         job.timed_out = True
-        from xsgent.agent.tools import terminate_process_tree  # 复用进程树终止逻辑
+        from xsgent.agent.process_runtime import terminate_process_tree  # 复用进程树终止逻辑
 
         with contextlib.suppress(Exception):
             await terminate_process_tree(job.proc)
@@ -301,7 +310,7 @@ class JobManager:
     async def kill(self, job_id: str) -> str:
         job = self.get(job_id)
         if job.returncode is None:
-            from xsgent.agent.tools import terminate_process_tree  # 复用进程树终止逻辑
+            from xsgent.agent.process_runtime import terminate_process_tree  # 复用进程树终止逻辑
 
             job.killed_by_user = True
             await self._stop_timeout_task(job)

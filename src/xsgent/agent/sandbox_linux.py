@@ -113,6 +113,11 @@ class SandboxProvider(Protocol):
     def describe(self) -> SandboxBackend | None: ...
 
 
+def path_has_junction(path: Path) -> bool:
+    """在 resolve 前检查原路径及其祖先，检查失败由调用方拒绝。"""
+    return any(part.is_junction() for part in (path, *path.parents))
+
+
 def validated_additional_writable_roots(
     policy: SandboxExecutionPolicy,
 ) -> tuple[Path, ...]:
@@ -122,8 +127,8 @@ def validated_additional_writable_roots(
     roots: list[Path] = []
     for raw in policy.additional_writable_roots:
         root = Path(os.path.abspath(raw))
-        if root.is_symlink():
-            raise SandboxUnavailable(f"额外的可写根不能是符号链接：{raw}")
+        if root.is_symlink() or path_has_junction(root):
+            raise SandboxUnavailable(f"额外的可写根不能是符号链接或目录联接：{raw}")
         if not root.exists():
             raise SandboxUnavailable(f"额外的可写根不存在：{raw}")
         if not root.is_dir():
@@ -142,8 +147,8 @@ def validated_granted_writable_roots(
     seen: set[Path] = set()
     for raw in policy.granted_writable_roots:
         root = Path(os.path.abspath(raw))
-        if root.is_symlink():
-            raise SandboxUnavailable(f"授权的可写根不能是符号链接：{raw}")
+        if root.is_symlink() or path_has_junction(root):
+            raise SandboxUnavailable(f"授权的可写根不能是符号链接或目录联接：{raw}")
         if not root.exists():
             raise SandboxUnavailable(f"授权的可写根不存在：{raw}")
         if not root.is_dir():

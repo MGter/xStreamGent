@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ from xsgent.winconsole import (
     hidden_window_kwargs,
     win_lock_file,
     win_pid_alive,
+    win_process_create_time,
     win_unlock_file,
 )
 
@@ -436,7 +438,7 @@ def _acl_has_write_ace(path: Path, sid_ptr: int) -> bool:
         for index in range(info.AceCount):
             p_ace = ctypes.c_void_p()
             if not _advapi32.GetAce(p_dacl, index, ctypes.byref(p_ace)) or not p_ace.value:
-                continue
+                raise _SetupError(f"读取原完整性 ACE 失败：{path}")
             address = int(p_ace.value)
             ace_type = ctypes.c_ubyte.from_address(address).value
             if ace_type != 0:  # ACCESS_ALLOWED_ACE_TYPE
@@ -556,10 +558,93 @@ def _pid_is_alive(pid: int) -> bool:
         return False
 
 
+_LABEL_SECURITY_INFORMATION = 0x00000010
+_SYSTEM_MANDATORY_LABEL_ACE_TYPE = 0x11
+_SECURITY_MANDATORY_LOW_RID = 0x1000
+_SECURITY_MANDATORY_MEDIUM_RID = 0x2000
+_SECURITY_MANDATORY_HIGH_RID = 0x3000
+
+
+def _pid_create_time(pid: int) -> int | None:
+    if pid <= 0 or os.name != "nt":
+        return None
+    return win_process_create_time(pid)
+
+
+def _holder_is_alive(
+    pid: int,
+    create_time: int | None,
+    *,
+    alive_fn: Callable[[int], bool] = _pid_is_alive,
+    create_time_fn: Callable[[int], int | None] = _pid_create_time,
+) -> bool:
+    if not alive_fn(pid):
+        return False
+    if create_time is not None:
+        actual = create_time_fn(pid)
+        if actual is not None and actual != create_time:
+            return False
+    return True
+
+
+def _get_integrity_level(path: Path) -> str | None:
+    """通过 Win32 GetNamedSecurityInfoW 读取目录原 Mandatory Label；非 Windows 返回 None。"""
+    if os.name != "nt":
+        return None
+    p_sacl = ctypes.c_void_p()
+    p_sd = ctypes.c_void_p()
+    err = _advapi32.GetNamedSecurityInfoW(
+        str(path),
+        SE_FILE_OBJECT,
+        _LABEL_SECURITY_INFORMATION,
+        None,
+        None,
+        None,
+        ctypes.byref(p_sacl),
+        ctypes.byref(p_sd),
+    )
+    if err:
+        raise _SetupError(f"查询原完整性标签失败：{path}（错误 {err}）")
+    try:
+        if not p_sacl.value:
+            return "Medium"
+        info = _ACL_SIZE_INFORMATION()
+        if not _advapi32.GetAclInformation(
+            p_sacl,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+            ACL_SIZE_INFORMATION_CLASS,
+        ):
+            raise _SetupError(f"读取原完整性标签失败：{path}")
+        for index in range(info.AceCount):
+            p_ace = ctypes.c_void_p()
+            if not _advapi32.GetAce(p_sacl, index, ctypes.byref(p_ace)) or not p_ace.value:
+                continue
+            address = int(p_ace.value)
+            ace_type = ctypes.c_ubyte.from_address(address).value
+            if ace_type != _SYSTEM_MANDATORY_LABEL_ACE_TYPE:
+                continue
+            # Mandatory Label SID 格式为 S-1-16-<RID>，SubAuthorityCount 在 SID+1，RID 在末尾
+            sid_addr = address + 8
+            sub_count = ctypes.c_ubyte.from_address(sid_addr + 1).value
+            if sub_count >= 1:
+                rid = ctypes.c_uint32.from_address(sid_addr + 8 + (sub_count - 1) * 4).value
+                if rid == _SECURITY_MANDATORY_LOW_RID:
+                    return "Low"
+                if rid == _SECURITY_MANDATORY_MEDIUM_RID:
+                    return "Medium"
+                return "Unsupported"
+        # 无显式 Mandatory Label 时，Windows 有效默认级别为 Medium。
+        return "Medium"
+    finally:
+        if p_sd.value:
+            _kernel32.LocalFree(p_sd)
+
+
 @contextlib.contextmanager
-def _il_lock(path: Path):
-    """按目录规范路径加跨进程文件锁，避免并行受限命令互相踩踏完整性标签。"""
-    lock_path = _il_ref_dir() / f"{_il_key(path)}.lock"
+def _il_registry_lock():
+    """全局串行化完整性标签事务表操作，防止父子目录重叠交叉持锁死锁。"""
+    lock_path = _il_ref_dir() / "_registry.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if os.name == "nt":
@@ -584,35 +669,137 @@ def _il_lock(path: Path):
         os.close(fd)
 
 
-def _read_live_pids(
-    state_path: Path, *, alive_fn: Callable[[int], bool] = _pid_is_alive
-) -> list[int]:
-    if not state_path.exists():
-        return []
-    live: list[int] = []
-    with contextlib.suppress(OSError):
-        for line in state_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line.isdigit():
-                continue
-            pid = int(line)
-            if alive_fn(pid) and pid not in live:
-                live.append(pid)
-    return live
+@contextlib.contextmanager
+def _il_lock(path: Path):
+    """兼容旧入口：委托到全局事务表锁。"""
+    _ = path
+    with _il_registry_lock():
+        yield
 
 
-def _write_pids(state_path: Path, pids: list[int]) -> None:
-    if not pids:
+def _tx_path(path: Path) -> Path:
+    return _il_ref_dir() / f"{_il_key(path)}.tx.json"
+
+
+def _legacy_pids_path(path: Path) -> Path:
+    return _il_ref_dir() / f"{_il_key(path)}.pids"
+
+
+def _write_tx_atomic(tx_path: Path, record: dict[str, object]) -> None:
+    """原子落盘并 fsync 事务记录，确保设置 Low IL 前凭证已持久化。"""
+    tmp_path = tx_path.with_suffix(".tmp")
+    raw = json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, tx_path)
+    except OSError:
         with contextlib.suppress(OSError):
-            state_path.unlink(missing_ok=True)
-        return
-    state_path.write_text("\n".join(str(p) for p in pids) + "\n", encoding="utf-8")
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_tx_record(
+    path: Path,
+    *,
+    alive_fn: Callable[[int], bool] = _pid_is_alive,
+    create_time_fn: Callable[[int], int | None] = _pid_create_time,
+) -> dict[str, object] | None:
+    """读取目录的 3 态事务记录（兼容旧 .pids 文件），过滤已退出或 PID 复用的持有者。"""
+    tx_file = _tx_path(path)
+    if tx_file.exists():
+        try:
+            raw = json.loads(tx_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _SetupError(f"完整性事务记录损坏，需恢复：{path}") from exc
+        if not isinstance(raw, dict) or raw.get("state") not in {"ACTIVE", "RECOVERY_REQUIRED"}:
+            raise _SetupError(f"完整性事务记录无效，需恢复：{path}")
+        st = path.stat()
+        identity = [st.st_dev, st.st_ino]
+        if raw.get("identity") != identity:
+            raise _SetupError(f"完整性事务目录身份变化，拒绝恢复：{path}")
+        holders_raw = raw.get("holders", [])
+        live_holders: list[dict[str, int | None]] = []
+        seen: set[int] = set()
+        if isinstance(holders_raw, list):
+            for item in holders_raw:
+                if not isinstance(item, dict):
+                    continue
+                pid = item.get("pid")
+                ctime = item.get("create_time")
+                if not isinstance(pid, int) or pid in seen:
+                    continue
+                ct_val = ctime if isinstance(ctime, int) else None
+                if _holder_is_alive(pid, ct_val, alive_fn=alive_fn, create_time_fn=create_time_fn):
+                    seen.add(pid)
+                    live_holders.append({"pid": pid, "create_time": ct_val})
+        return {
+            "state": str(raw.get("state") or "ACTIVE"),
+            "path": str(raw.get("path") or os.path.abspath(str(path))),
+            "original_level": raw.get("original_level"),
+            "identity": identity,
+            "holders": live_holders,
+        }
+    legacy = _legacy_pids_path(path)
+    if legacy.exists():
+        raise _SetupError(f"发现旧版本完整性标签记录，原标签未知，须先恢复：{path}")
+    return None
+
+
+def _paths_overlap_strict(a: Path, b: Path) -> bool:
+    """判断两个规范路径是否存在严格祖先/后代重叠（相同目录不算重叠）。"""
+    try:
+        ra = Path(os.path.normcase(os.path.abspath(str(a))))
+        rb = Path(os.path.normcase(os.path.abspath(str(b))))
+    except OSError:
+        return False
+    if ra == rb:
+        return False
+    return ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
+def _check_ancestor_descendant_conflict(
+    path: Path,
+    *,
+    alive_fn: Callable[[int], bool] = _pid_is_alive,
+    create_time_fn: Callable[[int], int | None] = _pid_create_time,
+) -> None:
+    """拒绝与当前活跃事务存在父子目录重叠的并发标签修改。"""
+    del alive_fn, create_time_fn
+    ref_dir = _il_ref_dir()
+    for tx_file in ref_dir.glob("*.tx.json"):
+        try:
+            raw = json.loads(tx_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise _SetupError(f"完整性事务记录损坏：{tx_file.name}") from exc
+        if not isinstance(raw, dict):
+            raise _SetupError(f"完整性事务记录无效：{tx_file.name}")
+        other_str = raw.get("path")
+        if not isinstance(other_str, str) or not other_str:
+            raise _SetupError(f"完整性事务缺少目录：{tx_file.name}")
+        other_path = Path(other_str)
+        if not _paths_overlap_strict(path, other_path):
+            continue
+        # 失效持有者也可能留下尚未恢复的标签，父子重叠一律等待恢复。
+        raise _SetupError(
+            f"目录 {path} 与尚未结算的事务目录 {other_path} 存在父子重叠，"
+            "已拒绝并发修改完整性标签"
+        )
 
 
 def _restore_integrity_level(path: Path) -> None:
-    """退出清理：恢复 Medium；失败时不覆盖主错误。"""
-    with contextlib.suppress(_SetupError, OSError):
-        _set_integrity_level(path, "Medium")
+    """退出清理：恢复 Medium；失败时抛出由事务记录接管为 RECOVERY_REQUIRED。"""
+    _set_integrity_level(path, "Medium")
+
+
+def _cleanup_tx_files(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        _tx_path(path).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        _legacy_pids_path(path).unlink(missing_ok=True)
 
 
 def acquire_integrity_label(
@@ -620,19 +807,89 @@ def acquire_integrity_label(
     *,
     pid: int | None = None,
     set_fn: Callable[[Path, str], None] = _set_integrity_level,
+    get_fn: Callable[[Path], str | None] = _get_integrity_level,
     alive_fn: Callable[[int], bool] = _pid_is_alive,
+    create_time_fn: Callable[[int], int | None] = _pid_create_time,
 ) -> None:
-    """登记当前 helper 占用并在必要时将目录设为 Low 完整性标签。"""
+    """登记当前 helper 占用（先持久化 ACTIVE 事务，再设置 Low IL），并拦截父子目录重叠。"""
     owner_pid = os.getpid() if pid is None else pid
-    state_path = _il_ref_dir() / f"{_il_key(path)}.pids"
-    with _il_lock(path):
-        live = _read_live_pids(state_path, alive_fn=alive_fn)
-        already_held = bool(live)
-        if owner_pid not in live:
-            live.append(owner_pid)
-        if not already_held:
-            set_fn(path, "Low")
-        _write_pids(state_path, live)
+    owner_ctime = create_time_fn(owner_pid)
+    tx_file = _tx_path(path)
+    with _il_registry_lock():
+        _check_ancestor_descendant_conflict(
+            path, alive_fn=alive_fn, create_time_fn=create_time_fn
+        )
+        record = _read_tx_record(path, alive_fn=alive_fn, create_time_fn=create_time_fn)
+        if record is not None and record.get("state") == "RECOVERY_REQUIRED":
+            raise _SetupError(f"目录存在待恢复完整性标签事务：{path}")
+        holders: list[dict[str, int | None]] = (
+            list(record["holders"])  # type: ignore[arg-type]
+            if record is not None
+            else []
+        )
+        already_held = bool(holders)
+        if record is not None and not already_held:
+            raise _SetupError(f"目录存在未结算完整性标签事务，须先恢复：{path}")
+        original_level = (
+            record["original_level"]
+            if record is not None and record.get("original_level") is not None
+            else get_fn(path)
+        )
+        if original_level not in ("Low", "Medium"):
+            raise _SetupError(f"原完整性标签无法安全恢复，拒绝修改：{path}")
+        st = path.stat()
+        if all(h["pid"] != owner_pid for h in holders):
+            holders.append({"pid": owner_pid, "create_time": owner_ctime})
+        tx_record: dict[str, object] = {
+            "state": "ACTIVE",
+            "path": os.path.abspath(str(path)),
+            "original_level": original_level,
+            "identity": [st.st_dev, st.st_ino],
+            "holders": holders,
+        }
+        # 先原子持久化 ACTIVE 事务，再执行实际标签修改，防止中途崩溃丢失凭证
+        _write_tx_atomic(tx_file, tx_record)
+        if not already_held and original_level != "Low":
+            try:
+                set_fn(path, "Low")
+            except Exception:
+                # set_fn 可能已部分修改磁盘；绝不删除恢复凭证。
+                tx_record["holders"] = [h for h in holders if h["pid"] != owner_pid]
+                tx_record["state"] = "RECOVERY_REQUIRED"
+                with contextlib.suppress(OSError):
+                    _write_tx_atomic(tx_file, tx_record)
+                raise
+
+
+def _finish_restore(
+    path: Path,
+    record: dict[str, object],
+    *,
+    restore_fn: Callable[[Path], None],
+) -> bool:
+    """在无存活持有者时按原标签恢复；失败则持久化 RECOVERY_REQUIRED 而不是删除凭证。"""
+    original_level = record.get("original_level")
+    if original_level == "Low":
+        # 原目录本身就是 Low，释放占用但不擅自提权到 Medium
+        _cleanup_tx_files(path)
+        return False
+    if original_level != "Medium":
+        raise _SetupError(f"原完整性标签未知，保留事务记录：{path}")
+    try:
+        restore_fn(path)
+    except Exception:
+        failed_record: dict[str, object] = {
+            "state": "RECOVERY_REQUIRED",
+            "path": record.get("path", os.path.abspath(str(path))),
+            "original_level": original_level,
+            "identity": record.get("identity"),
+            "holders": [],
+        }
+        with contextlib.suppress(OSError):
+            _write_tx_atomic(_tx_path(path), failed_record)
+        return False
+    _cleanup_tx_files(path)
+    return True
 
 
 def release_integrity_label(
@@ -641,17 +898,22 @@ def release_integrity_label(
     pid: int | None = None,
     restore_fn: Callable[[Path], None] = _restore_integrity_level,
     alive_fn: Callable[[int], bool] = _pid_is_alive,
+    create_time_fn: Callable[[int], int | None] = _pid_create_time,
 ) -> bool:
-    """释放当前 helper 占用；仅当无其他存活 helper 占用同一目录时才恢复 Medium。"""
+    """释放当前 helper 占用；仅当存在事务记录且无其他存活持有者时恢复原标签。"""
     owner_pid = os.getpid() if pid is None else pid
-    state_path = _il_ref_dir() / f"{_il_key(path)}.pids"
-    with _il_lock(path):
-        live = [p for p in _read_live_pids(state_path, alive_fn=alive_fn) if p != owner_pid]
-        _write_pids(state_path, live)
-        if not live:
-            restore_fn(path)
-            return True
-        return False
+    tx_file = _tx_path(path)
+    with _il_registry_lock():
+        record = _read_tx_record(path, alive_fn=alive_fn, create_time_fn=create_time_fn)
+        if record is None:
+            return False
+        live = [h for h in record["holders"] if h["pid"] != owner_pid]  # type: ignore[index]
+        if live:
+            record["holders"] = live
+            record["state"] = "ACTIVE"
+            _write_tx_atomic(tx_file, record)
+            return False
+        return _finish_restore(path, record, restore_fn=restore_fn)
 
 
 def restore_labels(
@@ -659,17 +921,25 @@ def restore_labels(
     *,
     restore_fn: Callable[[Path], None] = _restore_integrity_level,
     alive_fn: Callable[[int], bool] = _pid_is_alive,
+    create_time_fn: Callable[[int], int | None] = _pid_create_time,
 ) -> None:
-    """供父进程在 helper 被强杀（如超时）后恢复可写根标签（若仍有其他并行命令存活则跳过）。"""
+    """供父进程在 helper 被强杀或异常退出后恢复可写根标签。
+
+    硬性不变量：未登记事务记录的目录绝不擅自修改其标签；仍有其他存活持有者时跳过恢复。
+    """
     for root in roots:
         if not root.exists():
             continue
-        state_path = _il_ref_dir() / f"{_il_key(root)}.pids"
-        with _il_lock(root):
-            live = _read_live_pids(state_path, alive_fn=alive_fn)
-            _write_pids(state_path, live)
-            if not live:
-                restore_fn(root)
+        with _il_registry_lock():
+            record = _read_tx_record(root, alive_fn=alive_fn, create_time_fn=create_time_fn)
+            if record is None:
+                continue
+            live = record["holders"]  # type: ignore[index]
+            if live:
+                record["state"] = "ACTIVE"
+                _write_tx_atomic(_tx_path(root), record)
+                continue
+            _finish_restore(root, record, restore_fn=restore_fn)
 
 
 def _open_own_token() -> int:

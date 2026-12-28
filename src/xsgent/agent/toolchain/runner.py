@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import signal
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -23,7 +22,7 @@ from xsgent.agent.sandbox_linux import (
     SandboxUnavailable,
     classify_failure,
 )
-from xsgent.agent.tools import ToolContext, read_process_streams_bounded
+from xsgent.agent.tools import ToolContext, read_process_streams_bounded, restore_windows_labels
 from xsgent.winconsole import hidden_window_kwargs
 
 IS_WINDOWS = os.name == "nt"
@@ -78,47 +77,25 @@ def _spawn_options() -> dict[str, object]:
 
 
 def _windows_oem_encoding() -> str:
-    import ctypes
+    from xsgent.agent.text_codec import windows_oem_encoding
 
-    kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
-    return f"cp{kernel32.GetOEMCP()}"
+    return windows_oem_encoding()
 
 
 def _decode(data: bytes | None) -> str:
-    """把子进程输出解码成文本；Windows 先试 UTF-8，失败再回退 OEM 代码页。"""
-    if not data:
-        return ""
-    if IS_WINDOWS:
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data.decode(_windows_oem_encoding(), errors="replace")
-    return data.decode("utf-8", errors="replace")
+    """把子进程输出解码成文本；委托 process_runtime 统一处理。"""
+    from xsgent.agent.process_runtime import decode_process_output
+
+    return decode_process_output(
+        data, is_windows=IS_WINDOWS, oem_encoding_fn=_windows_oem_encoding
+    )
 
 
 async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """超时后终止命令及其子进程；进程已退出时忽略。"""
-    if IS_WINDOWS:
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(proc.pid),
-                "/T",
-                "/F",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                **hidden_window_kwargs(),
-            )
-            await asyncio.wait_for(killer.wait(), timeout=5)
-        except (OSError, TimeoutError):
-            pass
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        return
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    """超时后终止命令及其子进程；委托 process_runtime 统一处理。"""
+    from xsgent.agent.process_runtime import terminate_process_tree
+
+    await terminate_process_tree(proc, is_windows=IS_WINDOWS)
 
 
 class SandboxedRunner:
@@ -176,7 +153,8 @@ class SandboxedRunner:
             )
         except TimeoutError:
             await _terminate_process_tree(proc)
-            await proc.wait()
+            with contextlib.suppress(ProcessLookupError, TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=5)
             raw.timed_out = True
             raw.duration_ms = int((time.monotonic() - started) * 1000)
             return raw
@@ -185,6 +163,9 @@ class SandboxedRunner:
             with contextlib.suppress(ProcessLookupError, TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=5)
             raise
+        finally:
+            if IS_WINDOWS and confined is not None and proc.returncode is not None:
+                restore_windows_labels(context)
 
         raw.stdout = _decode(raw_stdout)
         raw.stderr = _decode(raw_stderr)

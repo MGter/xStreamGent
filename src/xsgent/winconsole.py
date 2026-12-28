@@ -217,3 +217,22 @@ def ensure_hidden_console() -> None:
     window = kernel32.GetConsoleWindow()
     if window:
         user32.ShowWindow(window, 0)  # SW_HIDE
+
+
+def probe_platform_capabilities() -> dict[str, object]:
+    """返回当前运行环境的结构化平台能力诊断（仅标准库，不触发副作用）。"""
+    import importlib.util
+    import platform
+    import shutil
+
+    return {
+        "os_name": os.name,
+        "sys_platform": sys.platform,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "python_version": platform.python_version(),
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "is_windows": IS_WINDOWS,
+        "conpty_available": importlib.util.find_spec("winpty") is not None if IS_WINDOWS else None,
+        "powershell": shutil.which("pwsh") or shutil.which("powershell") if IS_WINDOWS else None,
+    }
