@@ -24,7 +24,7 @@ from xsgent.errors import classify_error
 _log = logging.getLogger(__name__)
 
 
-def finalize_tool_result(tool_name: str, output: str, meta: ToolExecMeta) -> ToolResult:
+def normalize_tool_status(tool_name: str, output: str, meta: ToolExecMeta) -> None:
     """统一收口：优先使用执行端已记录事实，文本仅兼容仍返回裸错误文字的旧工具。"""
     if meta.status is ToolStatus.OK:
         if meta.cmd is not None and meta.cmd.timed_out:
@@ -36,6 +36,11 @@ def finalize_tool_result(tool_name: str, output: str, meta: ToolExecMeta) -> Too
             meta.status, meta.reason_code = ToolStatus.FAILED, ReasonCode.NONZERO_EXIT
         elif output.startswith("错误"):
             meta.status, meta.reason_code = classify_tool_error_text(tool_name, output)
+
+
+
+def finalize_tool_result(tool_name: str, output: str, meta: ToolExecMeta) -> ToolResult:
+    normalize_tool_status(tool_name, output, meta)
     changed = tuple(dict.fromkeys(meta.changed_paths))
     evidence = tuple(dict.fromkeys(
         ref for ref in (
@@ -141,6 +146,8 @@ class ToolRuntime:
                 call.arguments,
                 policy=policy,
             )
+            result = str(result)
+            normalize_tool_status(call.name, result, execution_meta)
             if (
                 read_req_stamp is not None
                 and execution_meta.status is ToolStatus.OK

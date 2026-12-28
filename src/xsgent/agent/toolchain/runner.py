@@ -53,6 +53,7 @@ class RawExecution:
     denied: bool = False
     error: str | None = None
     duration_ms: int = 0
+    cancelled: bool = False
 
 
 class CheckRunner(Protocol):

@@ -85,7 +85,7 @@ async def test_workspace_state_and_tracker_share_single_file_record(tmp_path: Pa
     rec = tracker.lookup(path, root=tmp_path)
     assert rec is not None
     assert rec.context_reads == {(1, req.limit): ("call_1", 2, 2)}
-    assert rec.cached_text is not None
+    assert (rec.cached_text is not None) == (os.name != "nt")
 
     # 上下文驱逐只清 context_reads，保留磁盘记录与已读范围
     ws.evict_call_ids(["call_1"])
@@ -129,7 +129,7 @@ async def test_content_cache_enforces_lru_limit_without_losing_metadata(tmp_path
         await tools._read_file(ReadFileArgs(path=f.name), ctx)
 
     cached_count = sum(1 for r in tracker._records.values() if r.cached_text is not None)
-    assert cached_count == FileStateTracker._MAX_CACHED_CONTENT_FILES
+    assert cached_count == (0 if os.name == "nt" else FileStateTracker._MAX_CACHED_CONTENT_FILES)
     oldest = tracker.lookup(tmp_path / "f0.txt", root=tmp_path)
     assert oldest is not None
     assert oldest.cached_text is None

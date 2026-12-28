@@ -781,7 +781,11 @@ def classify_tool_error_text(tool_name: str, text: str) -> tuple[ToolStatus, Rea
         return ToolStatus.FAILED, ReasonCode.FILE_NOT_FOUND
     if "还没有读过它" in text or "此前未读过它" in text:
         return ToolStatus.FAILED, ReasonCode.FILE_UNREAD_BEFORE_WRITE
-    if "在上次读取后被修改过" in text:
+    if (
+        "在上次读取后被修改过" in text
+        or "缺少完整内容摘要证据" in text
+        or ("无法计算" in text and "的内容摘要，拒绝" in text)
+    ):
         return ToolStatus.FAILED, ReasonCode.FILE_STALE_MTIME
     if "没有找到 old_string" in text:
         return ToolStatus.FAILED, ReasonCode.EDIT_NOT_FOUND

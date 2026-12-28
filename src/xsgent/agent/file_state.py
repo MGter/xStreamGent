@@ -13,6 +13,8 @@ from pathlib import Path
 from xsgent.agent.file_state_view import FileStateEntry
 from xsgent.errors import ToolError
 
+IS_WINDOWS = os.name == "nt"
+
 
 class FileStateTracker:
     """统一工作区文件状态记录表（磁盘版本、已读范围、上下文可见性与分页内容缓存）。
@@ -106,7 +108,7 @@ class FileStateTracker:
         canonical = path.resolve(strict=False)
         key = self._key(canonical, root)
         rec = self._records.get(key)
-        if (os.name == "nt" or rec is None or rec.stale
+        if (IS_WINDOWS or rec is None or rec.stale or rec.digest is None
                 or rec.cached_text is None or rec.cached_lines is None):
             return None
         current_stamp = stamp
@@ -148,12 +150,13 @@ class FileStateTracker:
         if (
             existing is None
             or existing.stale
+            or existing.digest is None
             or existing.disk_version != stamp
             or existing.source != "read_file"
             or existing.total_lines != total_lines
             or not any(start <= offset <= range_end <= end
                        for start, end in existing.ranges if end is not None)
-            or (os.name == "nt" and (existing.digest is None
+            or (IS_WINDOWS and (existing.digest is None
                 or self._digest_for(path) != existing.digest))
         ):
             return
@@ -167,8 +170,9 @@ class FileStateTracker:
         root: Path | None = None,
     ) -> dict[tuple[int, int | None], tuple[str, int, int]]:
         rec = self.lookup(path, root=root)
-        if (rec is None or rec.stale or not rec.context_reads or rec.disk_version != stamp
-                or (os.name == "nt" and (rec.digest is None
+        if (rec is None or rec.stale or rec.digest is None
+                or not rec.context_reads or rec.disk_version != stamp
+                or (IS_WINDOWS and (rec.digest is None
                     or self._digest_for(path) != rec.digest))):
             return {}
         try:
@@ -241,7 +245,7 @@ class FileStateTracker:
         )
         effective_digest = digest
         if effective_digest is None:
-            if (os.name != "nt" and same_disk_stat and existing is not None
+            if (not IS_WINDOWS and same_disk_stat and existing is not None
                     and existing.digest is not None):
                 effective_digest = existing.digest
             else:
@@ -276,7 +280,10 @@ class FileStateTracker:
         preserved_ctx_reads = dict(existing.context_reads) if (same_content and existing) else {}
         next_cached_text: str | None = None
         next_cached_lines: list[str] | None = None
-        if not edited and not stale and size <= self._MAX_CACHED_CONTENT_BYTES:
+        if (
+            not IS_WINDOWS and not edited and not stale and effective_digest is not None
+            and size <= self._MAX_CACHED_CONTENT_BYTES
+        ):
             if (cached_text is not None and cached_lines is not None
                     and len(cached_lines) <= self._MAX_CACHED_CONTENT_LINES):
                 next_cached_text = cached_text
@@ -320,31 +327,62 @@ class FileStateTracker:
         return self._records.get(self._key(path.resolve(strict=False), root))
 
     @staticmethod
-    def _preview_snippet(path: Path, *, max_lines: int = 80, max_chars: int = 2400) -> str:
-        """被先读后写/stale 保护拒绝时附带简短带行号预览，减少额外 read_file 往返。"""
+    def _preview_snippet_with_status(
+        path: Path, *, max_lines: int = 80, max_chars: int = 2400
+    ) -> tuple[str, tuple[tuple[int, int, int, int], str, int] | None]:
+        """预览与完整性证据来自同一次读取，版本变化或任意截断均不产生证据。"""
         try:
-            if not path.is_file() or path.stat().st_size > 512_000:
-                return ""
-            text = path.read_bytes().decode("utf-8")
+            before = FileStateTracker._version(path)
+            if not path.is_file() or before[1] > 512_000:
+                return "", None
+            raw = path.read_bytes()
+            text = raw.decode("utf-8")
+            after = FileStateTracker._version(path)
         except (OSError, UnicodeDecodeError):
-            return ""
+            return "", None
         lines = text.splitlines()
         shown_lines: list[str] = []
         total_chars = 0
+        any_line_truncated = False
         for lineno, line in enumerate(lines[:max_lines], 1):
-            entry = f"{lineno:>6}\t{line[:300]}"
+            if len(line) > 300:
+                any_line_truncated = True
+                shown_line = f"{line[:300]}…[行尾已截断]"
+            else:
+                shown_line = line
+            entry = f"{lineno:>6}\t{shown_line}"
             if total_chars + len(entry) > max_chars:
                 break
             shown_lines.append(entry)
             total_chars += len(entry) + 1
         if not shown_lines:
-            return ""
-        suffix = f"\n...[共 {len(lines)} 行，后续省略]" if len(lines) > len(shown_lines) else ""
-        return (
+            return "", None
+        lines_omitted = len(lines) > len(shown_lines)
+        is_complete = not lines_omitted and not any_line_truncated
+        suffix_parts: list[str] = []
+        if lines_omitted:
+            suffix_parts.append(f"共 {len(lines)} 行，后续省略")
+        if any_line_truncated:
+            suffix_parts.append("存在超过 300 字符的截断行")
+        suffix = f"\n...[{'；'.join(suffix_parts)}]" if suffix_parts else ""
+        snippet = (
             "\n最新内容预览（确认前仍须先 read_file 更新状态）：\n"
             + "\n".join(shown_lines)
             + suffix
         )
+        evidence = (
+            (before, hashlib.sha256(raw).hexdigest(), len(lines))
+            if is_complete and before == after else None
+        )
+        return snippet, evidence
+
+    @classmethod
+    def _preview_snippet(cls, path: Path, *, max_lines: int = 80, max_chars: int = 2400) -> str:
+        """被先读后写/stale 保护拒绝时附带简短带行号预览，减少额外 read_file 往返。"""
+        snippet, _ = cls._preview_snippet_with_status(
+            path, max_lines=max_lines, max_chars=max_chars
+        )
+        return snippet
 
     def check_writable(self, path: Path, raw_path: str, *, root: Path | None = None) -> None:
         """修改已有文件前检查：读过、未跨树且内容版本一致（越界由写入前 fence 先拦截）。"""
@@ -353,26 +391,31 @@ class FileStateTracker:
             return
         seen = self._records.get(self._key(canonical, root))
         if seen is None:
-            snippet = self._preview_snippet(canonical, max_lines=200, max_chars=8192)
-            # 审计修复 #3：仅工作区内的小文件可预览后刷新已读状态；软链越界不得自动授写。
+            snippet, preview_evidence = self._preview_snippet_with_status(
+                canonical, max_lines=200, max_chars=8192
+            )
+            # 审计修复 #3 + P0-2：仅工作区内且无行数/行尾截断的完整预览才允许刷新已读状态。
             in_workspace = root is None or canonical.is_relative_to(root.resolve(strict=False))
-            if in_workspace and snippet and "后续省略]" not in snippet:
-                total_lines = snippet.count("\n")
-                self.record(
+            if in_workspace and snippet and preview_evidence is not None:
+                version, digest, total_lines = preview_evidence
+                refreshed_record = self.record(
                     canonical,
                     root=root,
-                    total_lines=max(1, total_lines - 1),
+                    total_lines=total_lines,
                     partial=False,
                     source="preview_refresh",
+                    digest=digest,
+                    observed_version=version,
                 )
-                refreshed = snippet.replace(
-                    "最新内容预览（确认前仍须先 read_file 更新状态）：",
-                    "最新完整内容预览（已自动刷新已读状态，核对后可直接重试编辑）：",
-                )
-                raise ToolError(
-                    f"{raw_path} 已存在，但本会话此前未读过它；"
-                    f"已附完整内容并刷新状态，请核对后直接重试编辑。{refreshed}"
-                )
+                if refreshed_record is not None and not refreshed_record.stale:
+                    refreshed = snippet.replace(
+                        "最新内容预览（确认前仍须先 read_file 更新状态）：",
+                        "最新完整内容预览（已自动刷新已读状态，核对后可直接重试编辑）：",
+                    )
+                    raise ToolError(
+                        f"{raw_path} 已存在，但本会话此前未读过它；"
+                        f"已附完整内容并刷新状态，请核对后直接重试编辑。{refreshed}"
+                    )
             raise ToolError(
                 f"{raw_path} 已存在，但本会话还没有读过它：先用 read_file 读取，再修改。{snippet}"
             )
@@ -392,14 +435,29 @@ class FileStateTracker:
                 f"{raw_path} 在上次读取后被修改过（可能是用户或命令改的）："
                 f"请重新 read_file 后再修改。{snippet}"
             )
-        if seen.digest is not None:
-            current_digest = self._digest_for(canonical)
-            if current_digest != seen.digest:
-                snippet = self._preview_snippet(canonical)
-                raise ToolError(
-                    f"{raw_path} 在上次读取后被修改过（同一时间戳但内容已变化）："
-                    f"请重新 read_file 后再修改。{snippet}"
-                )
+        if seen.digest is None:
+            seen.context_reads.clear()
+            self._drop_content_cache(seen.key)
+            snippet = self._preview_snippet(canonical)
+            raise ToolError(
+                f"{raw_path} 缺少完整内容摘要证据，拒绝乐观写入："
+                f"请重新 read_file 后再修改。{snippet}"
+            )
+        current_digest = self._digest_for(canonical)
+        if current_digest is None:
+            raise ToolError(
+                f"无法计算 {raw_path} 的内容摘要，拒绝乐观写入："
+                "请确认文件可读后重新 read_file。"
+            )
+        if current_digest != seen.digest:
+            seen.stale = True
+            seen.context_reads.clear()
+            self._drop_content_cache(seen.key)
+            snippet = self._preview_snippet(canonical)
+            raise ToolError(
+                f"{raw_path} 在上次读取后被修改过（同一时间戳但内容已变化）："
+                f"请重新 read_file 后再修改。{snippet}"
+            )
 
     def forget(self) -> None:
         """清空记录（例如切换会话）。"""
@@ -426,9 +484,13 @@ class FileStateTracker:
                 record.context_reads.clear()
                 self._drop_content_cache(key)
                 continue
-            if record.digest is not None:
+            if record.digest is None:
+                record.stale = True
+                record.context_reads.clear()
+                self._drop_content_cache(key)
+            else:
                 digest = self._digest_for(record.path)
-                if digest != record.digest:
+                if digest is None or digest != record.digest:
                     record.stale = True
                     record.context_reads.clear()
                     self._drop_content_cache(key)
@@ -462,9 +524,13 @@ class FileStateTracker:
                     state, stale = "stale", True
                     record.context_reads.clear()
                     self._drop_content_cache(key)
-                elif record.digest is not None:
+                elif record.digest is None:
+                    state, stale = "unknown", True
+                    record.context_reads.clear()
+                    self._drop_content_cache(key)
+                else:
                     ctime_ns, inode = self._stat_meta(record.path)
-                    if (verify_digest or os.name == "nt"
+                    if (verify_digest or IS_WINDOWS
                             or (ctime_ns, inode) != (record.ctime_ns, record.inode)):
                         digest = self._digest_for(record.path)
                         if digest != record.digest:

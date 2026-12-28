@@ -19,6 +19,10 @@ import re
 import shlex
 import shutil
 import tempfile
+import threading
+from collections.abc import Callable
+from concurrent.futures import CancelledError as FutureCancelledError
+from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,10 +45,11 @@ from xsgent.agent.git_state import (
 )
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.telemetry import detect_masked_verify_failure
+from xsgent.agent.toolchain.runner import ExecSpec, RawExecution, SandboxedRunner
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
 from xsgent.agent.verification.models import VerificationStatus
 from xsgent.agent.verification.protocol import new_report_id
-from xsgent.agent.verification.runner import clamp_timeout, run_subprocess, save_evidence
+from xsgent.agent.verification.runner import clamp_timeout, save_evidence
 from xsgent.winconsole import hidden_window_kwargs
 
 WorktreeState = Literal[
@@ -914,6 +919,7 @@ class WorktreeStore:
         session_id: str = "worktree-apply",
         verify_command: str | None = None,
         verify_timeout_seconds: int | None = None,
+        verify_executor: Callable[[list[str], Path, float], RawExecution] | None = None,
     ) -> dict[str, Any]:
         record = self.resolve(ref)
         repo = self._require_repo()
@@ -968,6 +974,7 @@ class WorktreeStore:
                 timeout_seconds=verify_timeout_seconds,
                 checkpoint_info=record.applied_checkpoint,
                 before_head=main_head,
+                verify_executor=verify_executor,
             )
             record.composition_check = composition.to_dict()
             if cleanup:
@@ -1039,6 +1046,7 @@ class WorktreeStore:
             timeout_seconds=verify_timeout_seconds,
             checkpoint_info=checkpoint_info,
             before_head=main_head,
+            verify_executor=verify_executor,
         )
         record.composition_check = composition.to_dict()
         cleaned = False
@@ -1072,8 +1080,9 @@ class WorktreeStore:
         timeout_seconds: int | None,
         checkpoint_info: dict[str, Any] | None,
         before_head: str | None,
+        verify_executor: Callable[[list[str], Path, float], RawExecution] | None = None,
     ) -> CompositionCheckResult:
-        """合入后组合验证：配置了命令则运行，否则返回提醒（不硬编码 pytest）。"""
+        """合入后组合验证：统一经 SandboxedRunner 执行，未配置命令时返回提醒。"""
         checkpoint_ref = str(checkpoint_info.get("ref")) if checkpoint_info else None
         shared_hits = _shared_layer_hits(repo.root, list(record.changed_files))
         merged_count = sum(1 for rec in self._all_records() if rec.state == "merged")
@@ -1102,15 +1111,16 @@ class WorktreeStore:
             if timeout_seconds is not None
             else DEFAULT_COMPOSITION_TIMEOUT_SECONDS
         )
-        completed = run_subprocess(
-            argv,
-            cwd=str(repo.root),
-            timeout_seconds=timeout,
-            workspace_root=str(repo.root),
-            git_head=after_head,
-            dirty=dirty,
-        )
-        output = completed.combined_output()
+        if verify_executor is not None:
+            completed: RawExecution = verify_executor(argv, repo.root, float(timeout))
+        else:
+            # 无可信调用者注入的逐调用策略，不能自行创造默认执行权限。
+            completed = RawExecution(
+                argv=list(argv), cwd=str(repo.root), denied=True,
+                error="未提供受控组合验证执行器，检查未执行。",
+            )
+        parts = [p for p in (completed.stdout, completed.stderr, completed.error) if p]
+        output = "\n".join(parts)
         evidence_ref: str | None = None
         if output:
             with contextlib.suppress(OSError):
@@ -1120,11 +1130,11 @@ class WorktreeStore:
             status = VerificationStatus.CANCELLED
         elif completed.denied:
             status = VerificationStatus.DENIED
-        elif completed.tool_missing:
+        elif completed.missing:
             status = VerificationStatus.TOOL_MISSING
         elif completed.timed_out:
             status = VerificationStatus.TIMED_OUT
-        elif completed.exit_code == 0 and masked is None:
+        elif completed.exit_code == 0 and masked is None and not completed.error:
             status = VerificationStatus.PASSED
         else:
             status = VerificationStatus.FAILED
@@ -1132,6 +1142,8 @@ class WorktreeStore:
             reason: str | None = f"掩码失败：{masked}"
         elif status is VerificationStatus.PASSED:
             reason = None
+        elif completed.error:
+            reason = completed.error
         else:
             reason = (
                 f"退出码 {completed.exit_code}"
@@ -1304,6 +1316,62 @@ def _format_worktree_list(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+async def apply_worktree_with_policy(
+    store: WorktreeStore,
+    worktree_id: str,
+    context: ToolContext,
+    *,
+    check_only: bool = False,
+    cleanup: bool = False,
+    session_id: str = "worktree-apply",
+    verify_command: str | None = None,
+) -> dict[str, Any]:
+    """同一逐调用权限策略覆盖 registry / Agent 合入后的组合验证。"""
+    if context.effective_policy.mode is SandboxMode.READ_ONLY and not check_only:
+        raise ToolError("只读模式不能应用 worktree 改动，可先使用 check_only=true")
+    loop = asyncio.get_running_loop()
+    lock = threading.Lock()
+    cancelled = False
+    pending: Future[RawExecution] | None = None
+
+    def run_verified(argv: list[str], root: Path, timeout_seconds: float) -> RawExecution:
+        nonlocal pending
+        if root.resolve() != context.root.resolve():
+            return RawExecution(
+                argv=argv, cwd=str(root), denied=True, error="验证工作区与授权范围不一致。",
+            )
+        spec = ExecSpec(
+            name="worktree_verify", source="worktree_apply", argv=argv,
+            timeout_seconds=timeout_seconds,
+        )
+        with lock:
+            if cancelled:
+                return RawExecution(argv=argv, cwd=str(root), cancelled=True, error="检查已取消。")
+            pending = asyncio.run_coroutine_threadsafe(SandboxedRunner().run(spec, context), loop)
+            current = pending
+        try:
+            return current.result()
+        except FutureCancelledError:
+            return RawExecution(argv=argv, cwd=str(root), cancelled=True, error="检查已取消。")
+        except Exception as exc:
+            return RawExecution(argv=argv, cwd=str(root), error=f"组合验证执行失败：{exc}")
+        finally:
+            with lock:
+                pending = None
+
+    try:
+        return await asyncio.to_thread(
+            store.apply, worktree_id, check_only=check_only, cleanup=cleanup,
+            session_id=session_id, verify_command=verify_command, verify_executor=run_verified,
+        )
+    except asyncio.CancelledError:
+        with lock:
+            cancelled = True
+            if pending is not None:
+                pending.cancel()
+        raise
+
+
 def register_worktree_tools(registry: ToolRegistry, *, include_mutating: bool = True) -> None:
     """向工具注册表注册一等 worktree 正交小工具。"""
     store = WorktreeStore(registry.root)
@@ -1344,14 +1412,10 @@ def register_worktree_tools(registry: ToolRegistry, *, include_mutating: bool = 
         return "\n\n".join(parts)
 
     async def worktree_apply(args: WorktreeApplyArgs, context: ToolContext) -> str:
-        if context.effective_policy.mode is SandboxMode.READ_ONLY and not args.check_only:
-            raise ToolError("只读模式不能应用 worktree 改动，可先使用 check_only=true")
         try:
-            data = await asyncio.to_thread(
-                store.apply,
-                args.worktree_id,
-                check_only=args.check_only,
-                cleanup=args.cleanup,
+            data = await apply_worktree_with_policy(
+                store, args.worktree_id, context,
+                check_only=args.check_only, cleanup=args.cleanup,
                 verify_command=args.verify_command,
             )
         except WorktreeError as exc:

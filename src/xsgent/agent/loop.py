@@ -206,6 +206,7 @@ from xsgent.agent.worktrees import (
     WorktreeRecord,
     WorktreeRmArgs,
     WorktreeStore,
+    apply_worktree_with_policy,
     format_worktree_list,
     worktree_tool_schemas,
 )
@@ -6432,9 +6433,15 @@ class Agent:
                 if mode is SandboxMode.READ_ONLY and not args.check_only:
                     return "错误：只读模式不能应用 worktree 改动，可先使用 check_only=true"
                 try:
-                    data = await asyncio.to_thread(
-                        self._worktree_store.apply,
-                        args.worktree_id,
+                    policy = self._security.build_sandbox_policy(mode=mode, session=session)
+                    context = replace(
+                        self._registry.context,
+                        policy=policy,
+                        provider=self._registry.provider,
+                        confine=mode is not SandboxMode.DANGER_FULL_ACCESS,
+                    )
+                    data = await apply_worktree_with_policy(
+                        self._worktree_store, args.worktree_id, context,
                         check_only=args.check_only,
                         cleanup=args.cleanup,
                         session_id=session.id,

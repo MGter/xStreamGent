@@ -295,3 +295,34 @@ async def test_agent_settlement_uses_structured_status_not_command_text(
         assert states == [ToolCallState.FAILED]
     finally:
         await agent.aclose()
+
+async def test_text_compatibility_entry_normalizes_command_failure_before_return(
+    tmp_path: Path,
+) -> None:
+    from xsgent.agent.settlement import ToolCallState, terminal_state_for_status
+    from xsgent.agent.tools import CURRENT_TELEMETRY
+
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    runtime = ToolRuntime(
+        workspace=WorkspaceState(root=tmp_path),
+        security=SecurityGate(approval_service=ApprovalService(session, []),
+                              permission_rules=(), workspace_root=tmp_path),
+    )
+
+    def nonzero(name: str, arguments: str, kw: Any) -> str:
+        meta = CURRENT_TELEMETRY.get()
+        assert meta is not None
+        meta.ensure_cmd("pytest").exit_code = 1
+        return "退出码：1\n失败"
+
+    meta = ToolExecMeta()
+    text = await runtime.execute_tool_call(
+        ToolCall("failure", "run_command", '{"command":"pytest"}'),
+        session=session, mode=SandboxMode.WORKSPACE_WRITE, executor=_FakeExecutor(nonzero),
+        meta=meta,
+    )
+    assert text.startswith("退出码：1")
+    assert meta.status is ToolStatus.FAILED
+    assert terminal_state_for_status(meta.status) is ToolCallState.FAILED
+    assert terminal_state_for_status(ToolStatus.DENIED) is ToolCallState.DENIED
+    assert terminal_state_for_status(ToolStatus.CANCELLED) is ToolCallState.CANCELLED

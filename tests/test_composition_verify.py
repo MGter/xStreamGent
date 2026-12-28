@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -9,8 +10,11 @@ from pathlib import Path
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.loop import Agent
+from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.session import SessionStore
-from xsgent.agent.tools import ToolRegistry
+from xsgent.agent.toolchain.runner import ExecSpec, RawExecution, SandboxedRunner
+from xsgent.agent.tools import ToolContext, ToolRegistry
 from xsgent.agent.worktrees import WorktreeStore
 from xsgent.llm import ToolCall
 
@@ -37,6 +41,16 @@ def _prepared_worktree(repo: Path, name: str = "wt-comp") -> WorktreeStore:
     return store
 
 
+def _trusted_fixture_executor(argv: list[str], root: Path, timeout: float) -> RawExecution:
+    """测试专用的显式完整权限；生产调用者不能从模型参数选择此权限。"""
+    ctx = ToolContext(
+        root=root, policy=SandboxExecutionPolicy(
+            mode=SandboxMode.DANGER_FULL_ACCESS, workspace_root=root,
+        ),
+    )
+    return asyncio.run(SandboxedRunner().run(ExecSpec("fixture", "test", argv, timeout), ctx))
+
+
 def test_worktree_apply_runs_composition_command(tmp_path: Path) -> None:
     """配置组合验证命令时 apply 成功后执行并记录报告/证据/前后 HEAD。"""
     repo = _init_repo(tmp_path)
@@ -44,6 +58,7 @@ def test_worktree_apply_runs_composition_command(tmp_path: Path) -> None:
     result = store.apply(
         "wt-comp",
         verify_command=f"{sys.executable} -c 'print(\"composed\")'",
+        verify_executor=_trusted_fixture_executor,
     )
     assert result["applied"] is True
     assert result["ok"] is True
@@ -70,6 +85,7 @@ def test_worktree_apply_composition_failure_keeps_checkpoint(tmp_path: Path) -> 
     result = store.apply(
         "wt-comp",
         verify_command=f"{sys.executable} -c 'raise SystemExit(3)'",
+        verify_executor=_trusted_fixture_executor,
     )
     assert result["applied"] is True
     assert result["ok"] is False
@@ -141,16 +157,67 @@ async def test_agent_worktree_apply_emits_composition_telemetry(tmp_path: Path) 
         )
         raw = await agent._run_worktree_tool(call, session)
         data = json.loads(raw)
-        assert data["composition_check"]["status"] == "passed"
+        assert data["composition_check"]["status"] == "denied"
+        assert data["applied"] is True and data["ok"] is False
     finally:
         await agent.aclose()
 
     events = sessions.read_events(session.id)
     comp_events = [e for e in events if e.get("type") == "worktree/composition_verified"]
     assert comp_events
-    assert comp_events[-1]["ok"] is True
+    assert comp_events[-1]["ok"] is False
+    assert comp_events[-1]["status"] == "denied"
     assert comp_events[-1]["worktrees"] == ["wt-comp"]
-    assert comp_events[-1]["exit_code"] == 0
+    assert comp_events[-1]["exit_code"] is None
     assert "print(1)" in comp_events[-1]["command"]
     # 未配置命令时不应产生组合验证事件（只在 attempted=true 时写入）
     assert len(comp_events) == 1
+
+def test_worktree_verify_without_authorized_executor_stays_denied(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    store = _prepared_worktree(repo)
+    result = store.apply("wt-comp", verify_command=f"{sys.executable} -c 'print(123)'")
+    assert result["applied"] is True and result["ok"] is False
+    assert result["composition_check"]["status"] == "denied"
+    assert result["composition_check"]["exit_code"] is None
+
+async def test_agent_uses_same_policy_for_successful_composition(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from typing import cast
+
+    from xsgent.agent.sandbox_linux import SandboxProvider
+
+    repo = _init_repo(tmp_path)
+    _prepared_worktree(repo)
+    session = SessionStore(tmp_path / "sessions").create(cwd=repo)
+    provider = cast(SandboxProvider, object())
+    registry = ToolRegistry(repo, provider=provider)
+    agent = Agent(
+        llm=object(),  # type: ignore[arg-type]
+        registry=registry,
+        approval_service=ApprovalService(session, []),
+    )
+    observed = []
+
+    async def run(self, spec, context):
+        observed.append((spec, context))
+        return RawExecution(argv=spec.argv, cwd=str(context.root), exit_code=0, stdout="ok")
+
+    monkeypatch.setattr(SandboxedRunner, "run", run)
+    try:
+        result = await agent._run_worktree_tool(
+            ToolCall("apply", "worktree_apply", json.dumps({
+                "worktree_id": "wt-comp", "verify_command": "echo ok",
+            })), session,
+        )
+        assert json.loads(result)["composition_check"]["status"] == "passed"
+        assert len(observed) == 1
+        spec, context = observed[0]
+        assert spec.argv == ["echo", "ok"]
+        assert context.provider is provider
+        assert context.effective_policy.mode is session.permission.sandbox
+        assert context.effective_policy.workspace_root == repo.resolve()
+        assert context.effective_policy.session_id == session.id
+    finally:
+        await agent.aclose()
