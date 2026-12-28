@@ -99,6 +99,10 @@ Write-Host "==> xSgent 版本 $version"
 Write-Host "==> 同步依赖"
 Invoke-Checked { uv sync --extra desktop --group packaging }
 
+# 1.5 重新生成桌面图标，确保 exe 与安装包使用与网页一致的 .ico / tray.png
+Write-Host "==> 生成桌面图标（xsgent.ico / tray.png）"
+Invoke-Checked { uv run python packaging\windows\make_icons.py }
+
 # 2. PyInstaller 冻结（onedir，窗口化 exe）
 Write-Host "==> PyInstaller 冻结 dist\windows\xSgent"
 Remove-Item -Recurse -Force "build\windows", "dist\windows\xSgent" -ErrorAction SilentlyContinue

@@ -1,7 +1,7 @@
 """生成桌面端图标（xsgent.ico / tray.png），绘制规则与网页 favicon（static/icon.svg）一致。
 
 在仓库根目录执行：uv run python packaging/windows/make_icons.py
-产物提交进仓库，构建脚本不依赖本脚本；改图标设计时重新生成即可。
+产物提交进仓库；scripts/build-windows.ps1 在冻结前也会自动调用本脚本，防止图标与打包产物不同步。
 
 当前设计对应 static/icon.svg 的 Fusion B 图标：深色渐变圆角底 + 两条交叉渐变曲线 + 五个节点圆点。
 用 1024×1024 母版绘制后再缩小到各尺寸，保证小图边缘平滑。
