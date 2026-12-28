@@ -28,6 +28,36 @@ CURRENT_FREEZE_SESSION_ID: ContextVar[str | None] = ContextVar(
 )
 
 
+_WIN_FREEZE_APIS: tuple[Any, Any] | None = None
+
+
+def _win_freeze_apis() -> tuple[Any, Any]:
+    """惰性加载带显式 64 位安全签名的 kernel32 与 ntdll（避免全局 windll 污染与 HANDLE 截断）。"""
+    global _WIN_FREEZE_APIS
+    if _WIN_FREEZE_APIS is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+        kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        ntdll.NtSuspendProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtSuspendProcess.restype = ctypes.c_long
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        _WIN_FREEZE_APIS = (kernel32, ntdll)
+    return _WIN_FREEZE_APIS
+
+
 def _win_descendant_pids(root_pid: int) -> list[int]:
     """Windows 下遍历指定 PID 的所有后代进程（先子后父或 BFS），失败时退回空列表。"""
     if root_pid <= 0 or os.name != "nt":
@@ -50,9 +80,10 @@ def _win_descendant_pids(root_pid: int) -> list[int]:
                 ("szExeFile", wintypes.WCHAR * 260),
             ]
 
-        kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
+        kernel32, _ = _win_freeze_apis()
+        invalid_handle = ctypes.c_void_p(-1).value
         snap = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-        if not snap or snap == -1:
+        if not snap or snap in (-1, invalid_handle):
             return []
         children_by_parent: dict[int, list[int]] = {}
         try:
@@ -90,10 +121,10 @@ def _win_suspend_resume_single(pid: int, *, suspend: bool) -> bool:
     try:
         import ctypes
 
-        kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
-        ntdll = ctypes.windll.ntdll  # pyright: ignore[reportAttributeAccessIssue]
+        kernel32, ntdll = _win_freeze_apis()
+        invalid_handle = ctypes.c_void_p(-1).value
         handle = kernel32.OpenProcess(_WIN_PROCESS_SUSPEND_RESUME, False, int(pid))
-        if not handle:
+        if not handle or handle in (-1, invalid_handle):
             return False
         try:
             fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess

@@ -25,13 +25,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from xsgent.winconsole import ensure_hidden_console, hidden_window_kwargs
+from xsgent.winconsole import (
+    ensure_hidden_console,
+    hidden_window_kwargs,
+    win_lock_file,
+    win_pid_alive,
+    win_unlock_file,
+)
 
 HELPER_ERROR_PREFIX = "xsgent-sandbox: "
 HELPER_FAILURE_EXIT = 125
@@ -76,8 +83,8 @@ _INVALID_HANDLE = ctypes.c_void_p(-1).value
 
 # 其他平台也可导入 provider 并构造 helper 参数。
 if TYPE_CHECKING or os.name == "nt":
-    _advapi32 = ctypes.CDLL("advapi32", use_last_error=True)
-    _kernel32 = ctypes.CDLL("kernel32", use_last_error=True)
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -316,6 +323,8 @@ def _setup_apis() -> None:
     _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
     _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     _kernel32.TerminateProcess.restype = wintypes.BOOL
+    _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateJobObject.restype = wintypes.BOOL
 
 
 if os.name == "nt":
@@ -518,10 +527,6 @@ def _set_integrity_level(path: Path, level: str) -> None:
         raise _SetupError(f"设置目录完整性标签 {level} 失败：{path}")
 
 
-_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_STILL_ACTIVE = 259
-
-
 def _il_ref_dir() -> Path:
     override = os.environ.get("XSGENT_WIN_IL_REF_DIR", "").strip()
     root = Path(override) if override else Path(tempfile.gettempdir()) / "xsgent-win-il-refs"
@@ -539,17 +544,7 @@ def _pid_is_alive(pid: int) -> bool:
     if pid == os.getpid():
         return True
     if os.name == "nt":
-        handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            # ERROR_ACCESS_DENIED(5) 表示进程存在但无权查询，保守视作存活
-            return ctypes.get_last_error() == 5  # pyright: ignore[reportAttributeAccessIssue]
-        try:
-            code = wintypes.DWORD()
-            if not _kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return False
-            return int(code.value) == _STILL_ACTIVE
-        finally:
-            _kernel32.CloseHandle(handle)
+        return win_pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -568,10 +563,8 @@ def _il_lock(path: Path):
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         if os.name == "nt":
-            import msvcrt
-
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+            if not win_lock_file(fd, exclusive=True, blocking=True):
+                raise _win_error(f"获取完整性标签跨进程锁失败：{lock_path}")
         else:
             import fcntl
 
@@ -580,11 +573,8 @@ def _il_lock(path: Path):
             yield
         finally:
             if os.name == "nt":
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
                 with contextlib.suppress(OSError):
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # pyright: ignore[reportAttributeAccessIssue]
+                    win_unlock_file(fd)
             else:
                 import fcntl
 
@@ -637,9 +627,11 @@ def acquire_integrity_label(
     state_path = _il_ref_dir() / f"{_il_key(path)}.pids"
     with _il_lock(path):
         live = _read_live_pids(state_path, alive_fn=alive_fn)
+        already_held = bool(live)
         if owner_pid not in live:
             live.append(owner_pid)
-        set_fn(path, "Low")
+        if not already_held:
+            set_fn(path, "Low")
         _write_pids(state_path, live)
 
 
@@ -798,6 +790,21 @@ def _child_std_handles() -> tuple[int | None, int | None, int | None]:
     return handles[0], handles[1], handles[2]
 
 
+def _rmtree_with_retry(path: Path, *, attempts: int = 5, delay: float = 0.05) -> None:
+    """Windows 下 Job 终止后句柄释放可能略有延迟，短暂重试避免残留私有临时目录。"""
+    for attempt in range(max(1, attempts)):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt + 1 >= attempts:
+                shutil.rmtree(path, ignore_errors=True)
+                return
+            time.sleep(delay)
+
+
 def _validate_root(path: Path) -> Path:
     if not path.exists():
         raise _SetupError(f"可写根不存在：{path}")
@@ -870,8 +877,12 @@ def _run(
 
         for root, sid_ptr in capabilities:
             _grant_write_ace(root, sid_ptr)
-            acquire_integrity_label(root)
-            label_roots.append(root)
+            if temp_root is not None and root == temp_root:
+                # 私有临时目录仅归当前 helper 独占，退出时直接删除，不写引用计数也不做 Medium 恢复
+                _set_integrity_level(root, "Low")
+            else:
+                acquire_integrity_label(root)
+                label_roots.append(root)
 
         restricted_token = handles.add(
             _build_restricted_token(token, capability_sids, keepalive, buffers, local_sid_ptrs)
@@ -927,14 +938,17 @@ def _run(
             raise _win_error("读取子进程退出码失败")
         return int(exit_code.value)
     finally:
-        # 先恢复目录标签，失败尽力而为；再关句柄（关 Job 会杀掉残留进程）
+        # 先终止并关闭 Job Object 与句柄，确保所有孙进程退出后再恢复目录标签与清理临时目录
+        if job:
+            with contextlib.suppress(Exception):
+                _kernel32.TerminateJobObject(job, 1)
+        handles.close_all()
         for root in label_roots:
             release_integrity_label(root)
-        handles.close_all()
         for sid_ptr in local_sid_ptrs:
             _kernel32.LocalFree(ctypes.c_void_p(sid_ptr))
         if temp_root is not None:
-            shutil.rmtree(temp_root, ignore_errors=True)
+            _rmtree_with_retry(temp_root)
 
 
 def _parse_args(argv: list[str]) -> tuple[str, Path, list[Path], list[Path], list[str]]:

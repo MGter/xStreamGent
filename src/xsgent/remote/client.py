@@ -28,7 +28,7 @@ from collections import deque
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future as ConcurrentFuture
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, TypeVar
 
 from xsgent.agent.sandbox_linux import SandboxBackend
@@ -311,11 +311,32 @@ class RemoteWorkspace:
 
     def editor_argv(self, path: Path) -> list[str]:
         """在远端用 $EDITOR（没有则 vim / vi）打开文件：ssh -t 交互会话。"""
-        script = (
-            f"cd {shlex.quote(self.format_remote_path(path.parent))} && "
-            "${VISUAL:-${EDITOR:-$(command -v vim || echo vi)}} "
-            f"{shlex.quote(path.name)}"
-        )
+        if self.is_windows_remote:
+            # 路径是远端 Windows 的，不能用本机的 Path.parent/name 解析反斜杠。
+            remote_path = PureWindowsPath(self.format_remote_path(path))
+            parent_q = "'" + str(remote_path.parent).replace("'", "''") + "'"
+            name_q = "'" + remote_path.name.replace("'", "''") + "'"
+            ps_script = (
+                f"Set-Location -LiteralPath {parent_q}; "
+                "$ed = if ($env:VISUAL) { $env:VISUAL } "
+                "elseif ($env:EDITOR) { $env:EDITOR } "
+                "elseif (Get-Command nvim -ErrorAction SilentlyContinue) { 'nvim' } "
+                "elseif (Get-Command vim -ErrorAction SilentlyContinue) { 'vim' } "
+                "elseif (Get-Command nano -ErrorAction SilentlyContinue) { 'nano' } "
+                "else { 'notepad' }; "
+                f"& $ed {name_q}"
+            )
+            encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+            script = (
+                "powershell -NoProfile -ExecutionPolicy Bypass "
+                f"-EncodedCommand {encoded}"
+            )
+        else:
+            script = (
+                f"cd {shlex.quote(self.format_remote_path(path.parent))} && "
+                "${VISUAL:-${EDITOR:-$(command -v vim || echo vi)}} "
+                f"{shlex.quote(path.name)}"
+            )
         argv = self.ssh_argv(script)
         argv.insert(1, "-t")
         argv.remove("-T")
@@ -425,10 +446,11 @@ class RemoteWorkspace:
             if _is_windows():
                 cmd_script = base / "askpass.cmd"
                 if getattr(sys, "frozen", False):
-                    # 冻结 exe 不能执行 .py 脚本，改走内置 --ssh-askpass 分支
+                    # 冻结 exe 不能执行 .py 脚本，改走内置 --ssh-askpass 分支；
+                    # 先切 UTF-8 代码页避免中文路径乱码
                     cmd_script.write_text(
-                        f'@echo off\r\n"{sys.executable}" --ssh-askpass\r\n',
-                        "utf-8",
+                        f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" --ssh-askpass\r\n',
+                        "utf-8", newline="",
                     )
                 else:
                     py_script = base / "askpass.py"
@@ -440,8 +462,8 @@ class RemoteWorkspace:
                         "utf-8",
                     )
                     cmd_script.write_text(
-                        f'@echo off\r\n"{sys.executable}" "%~dp0askpass.py"\r\n',
-                        "utf-8",
+                        f'@echo off\r\nchcp 65001 >nul\r\n"{sys.executable}" "%~dp0askpass.py"\r\n',
+                        "utf-8", newline="",
                     )
                 self._askpass_path = cmd_script
             else:

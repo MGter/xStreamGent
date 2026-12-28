@@ -30,14 +30,13 @@ from urllib.parse import urlencode
 
 from xsgent.app.pairing import create_pairing_ticket
 from xsgent.paths import xsgent_home
-from xsgent.winconsole import hidden_window_kwargs
+from xsgent.winconsole import hidden_window_kwargs, win_pid_alive, win_process_create_time
 
 DEFAULT_PORT = 5080
 _LOOPBACK = "127.0.0.1"
 _PROBE_TIMEOUT = 1.5
 _READY_TIMEOUT = 30.0
 _STOP_TIMEOUT = 5.0
-_STILL_ACTIVE = 259  # Windows GetExitCodeProcess 的 STILL_ACTIVE
 
 
 class DesktopStartupError(RuntimeError):
@@ -262,25 +261,8 @@ def _linux_stat(pid: int) -> list[bytes]:
 
 def get_process_create_time(pid: int) -> int | None:
     if os.name == "nt":
-        import ctypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.restype = ctypes.c_void_p
-        kernel.OpenProcess.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_uint)
-        kernel.CloseHandle.argtypes = (ctypes.c_void_p,)
-        kernel.GetProcessTimes.argtypes = (ctypes.c_void_p,) + (
-            ctypes.POINTER(ctypes.c_uint64),
-        ) * 4
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return None
-        try:
-            times = [ctypes.c_uint64() for _ in range(4)]
-            if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
-                return times[0].value
-        finally:
-            kernel.CloseHandle(handle)
-    elif sys.platform.startswith("linux"):
+        return win_process_create_time(pid)
+    if sys.platform.startswith("linux"):
         with contextlib.suppress(IndexError, ValueError):
             return int(_linux_stat(pid)[19])  # comm 后从第 3 字段开始
     return None
@@ -297,23 +279,7 @@ def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.OpenProcess.argtypes = (ctypes.c_uint, ctypes.c_int, ctypes.c_uint)
-        kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
-        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
-        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not handle:
-            return False
-        try:
-            code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return False
-            return code.value == _STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
+        return win_pid_alive(pid)
     if os.name == "posix":
         if sys.platform.startswith("linux") and _linux_stat(pid)[:1] == [b"Z"]:
             return False
@@ -459,7 +425,9 @@ class DesktopService:
         stamp = datetime.now(UTC).astimezone().isoformat(timespec="seconds")
         try:
             if log_path.exists() and log_path.stat().st_size > 5 * 1024 * 1024:
-                log_path.replace(log_path.with_suffix(".log.1"))
+                # Windows 下旧日志若被编辑器或残留进程占用，轮转失败应降级继续追加，不阻断启动
+                with contextlib.suppress(OSError):
+                    log_path.replace(log_path.with_suffix(".log.1"))
             with open(log_path, "ab") as log:
                 log.write(f"\n===== {stamp} 启动 xsgent web（端口 {port}）=====\n".encode())
                 log.flush()

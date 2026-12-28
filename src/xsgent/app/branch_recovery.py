@@ -168,11 +168,13 @@ def load_latest_manifest(root: Path, handoff_id: str | None = None) -> HandoffMa
 
 @contextlib.contextmanager
 def _recovery_lock(root: Path):
-    """跨进程互斥锁：同一工作树的接管/领取串行化（POSIX flock / Windows msvcrt）。"""
+    """跨进程互斥锁：同一工作树的接管/领取串行化（POSIX flock / Windows LockFileEx）。"""
     from xsgent.agent.storage.locks import hold_io_lock
 
     path = root / LOCK_RELATIVE_PATH
-    with hold_io_lock(path, exclusive=True, blocking=True):
+    with hold_io_lock(path, exclusive=True, blocking=True) as locked:
+        if not locked:
+            raise OSError(f"无法获取接管互斥锁：{path}")
         yield
 
 

@@ -211,7 +211,15 @@ def _message_box(title: str, text: str) -> None:
         with contextlib.suppress(Exception):
             import ctypes
 
-            ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # type: ignore[attr-defined]
+            user32 = ctypes.WinDLL("user32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+            user32.MessageBoxW.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+            )
+            user32.MessageBoxW.restype = ctypes.c_int
+            user32.MessageBoxW(None, text, title, 0x10)
             return
     print(f"{title}\n{text}", file=sys.stderr)
 
@@ -239,16 +247,22 @@ def _copy_clipboard_windows(text: str) -> bool:
     """纯 ctypes 写剪贴板（CF_UNICODETEXT），不依赖 pywin32。"""
     import ctypes
 
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+    user32 = ctypes.WinDLL("user32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
     kernel32.GlobalAlloc.restype = ctypes.c_void_p
     kernel32.GlobalAlloc.argtypes = (ctypes.c_uint, ctypes.c_size_t)
     kernel32.GlobalLock.restype = ctypes.c_void_p
     kernel32.GlobalLock.argtypes = (ctypes.c_void_p,)
     kernel32.GlobalUnlock.argtypes = (ctypes.c_void_p,)
+    kernel32.GlobalUnlock.restype = ctypes.c_int
     kernel32.GlobalFree.restype = ctypes.c_void_p
     kernel32.GlobalFree.argtypes = (ctypes.c_void_p,)
     user32.OpenClipboard.argtypes = (ctypes.c_void_p,)
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.EmptyClipboard.argtypes = ()
+    user32.EmptyClipboard.restype = ctypes.c_int
+    user32.CloseClipboard.argtypes = ()
+    user32.CloseClipboard.restype = ctypes.c_int
     user32.SetClipboardData.restype = ctypes.c_void_p
     user32.SetClipboardData.argtypes = (ctypes.c_uint, ctypes.c_void_p)
 

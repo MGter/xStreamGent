@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -34,6 +36,8 @@ _log = get_logger("terminal")
 
 SCROLLBACK_BYTES = 256 * 1024  # 重新连上（切面板、刷新网页）时回放的最近输出
 _READ_CHUNK = 64 * 1024
+_WIN_INPUT_MAX_BYTES = 256 * 1024
+_WIN_INPUT_QUEUE_ITEMS = 16
 _HIGH_WATER = 512 * 1024  # 有订阅者积压超过这么多就暂停读取，让程序自己停下来等
 # 子进程先把 PTY 设为控制终端再 exec：Ctrl+C、作业控制才正常。比 preexec_fn 在多线程下安全
 # 同时恢复默认信号处置：用 `xsgent web &` 或 nohup 启动时会继承“忽略 SIGINT”，终端里就按不动 Ctrl+C
@@ -184,6 +188,11 @@ class Terminal:
         self._waiter: asyncio.Task[None] | None = None
         self._win_pty: Any = None
         self._win_thread: threading.Thread | None = None
+        self._win_can_read = threading.Event()
+        self._win_can_read.set()
+        self._win_decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._win_write_queue: queue.Queue[str | None] | None = None
+        self._win_write_thread: threading.Thread | None = None
         self._master: int = -1
 
         if os.name == "nt":
@@ -238,6 +247,11 @@ class Terminal:
             )
         except Exception as exc:
             raise TerminalError(f"无法启动 Windows 终端：{exc}") from exc
+        self._win_write_queue = queue.Queue(maxsize=_WIN_INPUT_QUEUE_ITEMS)
+        self._win_write_thread = threading.Thread(
+            target=self._win_write_loop, name="xsgent-winpty-write", daemon=True
+        )
+        self._win_write_thread.start()
         self._win_thread = threading.Thread(
             target=self._win_read_loop, name="xsgent-winpty-read", daemon=True
         )
@@ -250,6 +264,12 @@ class Terminal:
             return
         try:
             while not self.closed and pty_proc.isalive():
+                if not self._win_can_read.wait(timeout=0.1):
+                    if self._loop.is_closed():
+                        break
+                    continue
+                if self.closed or self._loop.is_closed():
+                    break
                 try:
                     chunk = pty_proc.read(4096)
                 except EOFError:
@@ -259,11 +279,38 @@ class Terminal:
                 if not chunk:
                     break
                 data = chunk.encode("utf-8", "replace") if isinstance(chunk, str) else bytes(chunk)
-                if not self._loop.is_closed():
-                    self._loop.call_soon_threadsafe(self._push_output, data)
+                if self._loop.is_closed():
+                    break
+                # 等待事件循环接纳本块数据；不能只检查订阅者积压而让线程排队无界回调。
+                delivered = threading.Event()
+
+                def deliver(payload: bytes = data, ack: threading.Event = delivered) -> None:
+                    try:
+                        self._push_output(payload)
+                    finally:
+                        ack.set()
+
+                self._loop.call_soon_threadsafe(deliver)
+                while not delivered.wait(timeout=0.1):
+                    if self.closed or self._loop.is_closed():
+                        return
         finally:
             if not self._loop.is_closed():
                 self._loop.call_soon_threadsafe(self._finish_windows)
+
+    def _win_write_loop(self) -> None:
+        pty_proc = self._win_pty
+        write_queue = self._win_write_queue
+        if pty_proc is None or write_queue is None:
+            return
+        while True:
+            item = write_queue.get()
+            if item is None or self.closed:
+                break
+            try:
+                pty_proc.write(item)
+            except Exception:
+                break
 
     def _push_output(self, data: bytes) -> None:
         if self.closed or not data:
@@ -273,11 +320,17 @@ class Terminal:
             del self._history[:-SCROLLBACK_BYTES]
         for reader in self._readers:
             reader.push(data)
+        if any(reader.pending > _HIGH_WATER for reader in self._readers):
+            self._win_can_read.clear()
 
     def _finish_windows(self) -> None:
         if self.closed:
             return
         self.closed = True
+        self._win_can_read.set()
+        if self._win_write_queue is not None:
+            with contextlib.suppress(queue.Full):
+                self._win_write_queue.put_nowait(None)
         pty_proc = self._win_pty
         if pty_proc is not None:
             with contextlib.suppress(Exception):
@@ -303,9 +356,14 @@ class Terminal:
         self.resume_reading()
 
     def resume_reading(self) -> None:
-        if self.closed or self._reading or self._win_pty is not None:
+        if self.closed:
             return
         if any(reader.pending > _HIGH_WATER for reader in self._readers):
+            return
+        if self._win_pty is not None:
+            self._win_can_read.set()
+            return
+        if self._reading:
             return
         self._reading = True
         self._loop.add_reader(self._master, self._on_readable)
@@ -339,8 +397,22 @@ class Terminal:
         if self.closed or not data:
             return
         if self._win_pty is not None:
-            with contextlib.suppress(Exception):
-                self._win_pty.write(data.decode("utf-8", "replace"))
+            if len(data) > _WIN_INPUT_MAX_BYTES or (
+                self._win_write_queue is not None and self._win_write_queue.full()
+            ):
+                self._win_decoder.reset()
+                self._push_output(
+                    "\r\n[终端输入过大或积压，未发送本次输入，请核对命令后重试]\r\n".encode()
+                )
+                return
+            text = self._win_decoder.decode(data, final=False)
+            if not text:
+                return
+            if self._win_write_queue is not None:
+                self._win_write_queue.put_nowait(text)
+            else:
+                with contextlib.suppress(Exception):
+                    self._win_pty.write(text)
             return
         idle = not self._outgoing
         self._outgoing += data

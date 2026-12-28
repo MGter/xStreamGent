@@ -57,7 +57,10 @@ class DesktopWindow:
             with contextlib.suppress(Exception):
                 import ctypes
 
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_USER_MODEL_ID)
+                shell32 = ctypes.WinDLL("shell32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+                shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = (ctypes.c_wchar_p,)
+                shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+                shell32.SetCurrentProcessExplicitAppUserModelID(_APP_USER_MODEL_ID)
         self._window = webview.create_window(
             self._title,
             self._url,

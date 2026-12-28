@@ -8,13 +8,15 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+from xsgent.winconsole import win_lock_file, win_unlock_file
+
 
 @contextlib.contextmanager
 def hold_io_lock(path: Path, *, exclusive: bool, blocking: bool) -> Iterator[bool]:
     """在 ``path`` 上加锁并 yield 是否拿到锁（非阻塞取不到时为 False）。
 
-    POSIX 用 ``fcntl.flock`` 的共享/独占锁；Windows 的 msvcrt 只提供独占字节锁，
-    退化为独占锁以保证正确性（追加会被串行化，但不会丢数据）。
+    POSIX 用 ``fcntl.flock`` 的共享/独占锁；Windows 用 Win32 ``LockFileEx``，
+    支持真正的阻塞等待与共享/独占锁（避免 ``msvcrt.LK_LOCK`` 的 10 秒硬超时）。
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -34,18 +36,13 @@ def hold_io_lock(path: Path, *, exclusive: bool, blocking: bool) -> Iterator[boo
 def _acquire(fd: int, *, exclusive: bool, blocking: bool) -> bool:
     try:
         if sys.platform == "win32":
-            import msvcrt
+            return win_lock_file(fd, exclusive=exclusive, blocking=blocking)
+        import fcntl
 
-            mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, mode, 1)
-        else:
-            import fcntl
-
-            flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            if not blocking:
-                flags |= fcntl.LOCK_NB
-            fcntl.flock(fd, flags)
+        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if not blocking:
+            flags |= fcntl.LOCK_NB
+        fcntl.flock(fd, flags)
     except OSError:
         return False
     return True
@@ -53,11 +50,8 @@ def _acquire(fd: int, *, exclusive: bool, blocking: bool) -> bool:
 
 def _release(fd: int) -> None:
     if sys.platform == "win32":
-        import msvcrt
+        win_unlock_file(fd)
+        return
+    import fcntl
 
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    fcntl.flock(fd, fcntl.LOCK_UN)

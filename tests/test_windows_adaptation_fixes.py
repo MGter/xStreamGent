@@ -46,6 +46,8 @@ def test_windows_il_refcount_prevents_concurrent_clobber(
         set_fn=lambda p, lvl: set_calls.append((p, lvl)),
         alive_fn=lambda pid: pid in alive,
     )
+    # 已有存活持有者时应跳过重复 icacls 设置
+    assert set_calls == [(workspace, "Low")]
 
     # 1001 先结束，但 1002 仍在运行，不能提前恢复 Medium
     restored_first = release_integrity_label(
@@ -183,3 +185,173 @@ def test_nsis_script_has_path_section_and_repo_url() -> None:
     assert "SEC_PATH" in nsi
     assert "WM_SETTINGCHANGE" in nsi
     assert 'ReadRegStr $0 HKCU "Environment" "Path"' in nsi
+
+
+def test_branch_recovery_lock_raises_when_not_acquired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from xsgent.app import branch_recovery
+
+    @contextlib.contextmanager
+    def fake_hold_io_lock(*_args: object, **_kwargs: object):
+        yield False
+
+    monkeypatch.setattr("xsgent.agent.storage.locks.hold_io_lock", fake_hold_io_lock)
+    with pytest.raises(OSError, match="锁"), branch_recovery._recovery_lock(tmp_path):
+        pass
+
+
+def test_desktop_service_log_rotation_ignores_windows_lock_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.desktop import service as desktop_service
+
+    svc = desktop_service.DesktopService(home=tmp_path, cwd=tmp_path)
+    log_path = svc.log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_bytes(b"a" * (5 * 1024 * 1024 + 10))
+
+    class FakeProc:
+        pid = 43210
+
+    captured: dict[str, object] = {}
+
+    def fake_popen(cmd: list[str], **kwargs: object) -> FakeProc:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return FakeProc()
+
+    monkeypatch.setattr(desktop_service.subprocess, "Popen", fake_popen)
+
+    orig_replace = Path.replace
+
+    def flaky_replace(self: Path, target: Path) -> Path:
+        if self == log_path:
+            raise PermissionError("file in use")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    monkeypatch.setattr(svc, "_wait_ready", lambda _proc, _port, _log, _inst: 43210)
+    monkeypatch.setattr(desktop_service, "write_state", lambda _state, _home: None)
+
+    endpoint = svc._start(18765)
+    assert endpoint.port == 18765
+    assert captured["cmd"]
+
+
+def test_remote_windows_editor_argv_and_askpass_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    from xsgent.remote import client as remote_client
+    from xsgent.remote.target import RemoteTarget
+
+    ws = remote_client.RemoteWorkspace(
+        RemoteTarget.parse("me@winbox:C:/work/my app"),
+        password="secret",
+    )
+    ws._platform = "windows"
+    argv = ws.editor_argv(Path(r"C:\work\my app\demo.py"))
+    assert argv[0] == "ssh" and "-t" in argv
+    assert "-EncodedCommand" in argv[-1]
+    encoded = argv[-1].split("-EncodedCommand", 1)[1].strip()
+    decoded = base64.b64decode(encoded).decode("utf-16le")
+    assert "Set-Location -LiteralPath" in decoded
+    assert r"C:\work\my app" in decoded
+    assert "demo.py" in decoded
+
+    monkeypatch.setattr(remote_client, "_is_windows", lambda: True)
+    try:
+        env = ws.ssh_env()
+        askpass = Path(env["SSH_ASKPASS"])
+        content = askpass.read_text(encoding="utf-8")
+        assert "chcp 65001 >nul" in content
+        assert b"\r\r\n" not in askpass.read_bytes()
+    finally:
+        if ws._askpass_dir is not None:
+            ws._askpass_dir.cleanup()
+
+
+def test_rmtree_with_retry_recovers_from_transient_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from xsgent.agent import sandbox_windows_exec
+
+    target = tmp_path / "temp_sandbox"
+    target.mkdir()
+    (target / "f.txt").write_text("hi", encoding="utf-8")
+
+    attempts = 0
+    real_rmtree = sandbox_windows_exec.shutil.rmtree
+
+    def flaky_rmtree(path: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise PermissionError("handle still closing")
+        real_rmtree(path)
+
+    monkeypatch.setattr(sandbox_windows_exec.shutil, "rmtree", flaky_rmtree)
+    monkeypatch.setattr(sandbox_windows_exec.time, "sleep", lambda _s: None)
+    sandbox_windows_exec._rmtree_with_retry(target, attempts=4, delay=0.0)
+    assert attempts == 3
+    assert not target.exists()
+
+
+def test_winconsole_pid_alive_access_denied_and_lock_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    import sys
+    import types
+
+    from xsgent import winconsole
+
+    calls: list[tuple[str, tuple[object, ...]]] = []
+
+    class FakeKernel32:
+        def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
+            calls.append(("OpenProcess", (access, inherit, pid)))
+            return 0
+
+        def CloseHandle(self, handle: int) -> bool:
+            calls.append(("CloseHandle", (handle,)))
+            return True
+
+        def LockFileEx(
+            self, handle: int, flags: int, reserved: int, low: int, high: int, overlapped: object
+        ) -> bool:
+            calls.append(("LockFileEx", (handle, flags, reserved, low, high)))
+            return True
+
+        def UnlockFileEx(
+            self, handle: int, reserved: int, low: int, high: int, overlapped: object
+        ) -> bool:
+            calls.append(("UnlockFileEx", (handle, reserved, low, high)))
+            return True
+
+    fake_k32 = FakeKernel32()
+    monkeypatch.setattr(winconsole.os, "name", "nt")
+    monkeypatch.setattr(winconsole, "_win_kernel32", lambda: fake_k32)
+    monkeypatch.setattr(ctypes, "set_last_error", lambda _e: None, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+
+    # ERROR_ACCESS_DENIED (5) 应视为进程存活
+    assert winconsole.win_pid_alive(999999) is True
+
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising=False)
+    assert winconsole.win_pid_alive(999999) is False
+
+    fake_msvcrt = types.ModuleType("msvcrt")
+    fake_msvcrt.get_osfhandle = lambda fd: fd + 100  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+
+    assert winconsole.win_lock_file(7, exclusive=True, blocking=True) is True
+    assert winconsole.win_lock_file(7, exclusive=False, blocking=False) is True
+    winconsole.win_unlock_file(7)
+
+    lock_calls = [args for name, args in calls if name == "LockFileEx"]
+    assert lock_calls[0] == (107, 0x00000002, 0, 1, 0)
+    assert lock_calls[1] == (107, 0x00000001, 0, 1, 0)
+    assert any(name == "UnlockFileEx" and args == (107, 0, 1, 0) for name, args in calls)
