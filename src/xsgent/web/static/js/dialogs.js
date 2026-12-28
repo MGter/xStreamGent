@@ -1067,6 +1067,7 @@ export async function settingsDialog(options = null) {
     const input = h(props.rows ? "textarea" : "input", { value: data[key], oninput: () => { data[key] = input.value; }, ...props });
     return h("label", {}, h("span", {}, label), input);
   };
+  const field = (label, control) => h("label", {}, h("span", {}, label), control);
   const flag = (target, key, label) => {
     const input = h("input", { type: "checkbox", checked: target[key], onchange: () => { target[key] = input.checked; } });
     return h("label.check", {}, input, h("span", {}, label));
@@ -1764,6 +1765,18 @@ export async function settingsDialog(options = null) {
         : "设置已保存，下次请求生效",
     );
   };
+  if (data.webNetwork) {
+    const net = data.webNetwork;
+    if (typeof net.bindHostsText !== "string") {
+      net.bindHostsText = Array.isArray(net.bindHosts) ? net.bindHosts.join("\n") : String(net.bindHosts ?? "");
+    }
+    if (typeof net.allowlistText !== "string") {
+      net.allowlistText = Array.isArray(net.allowlist) ? net.allowlist.join("\n") : String(net.allowlist ?? "");
+    }
+    if (typeof net.blocklistText !== "string") {
+      net.blocklistText = Array.isArray(net.blocklist) ? net.blocklist.join("\n") : String(net.blocklist ?? "");
+    }
+  }
   const initialNetBindMode = data.webNetwork?.bindMode || "loopback";
   const initialNetBindHosts = Array.isArray(data.webNetwork?.bindHosts)
     ? data.webNetwork.bindHosts.join("\n")
