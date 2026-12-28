@@ -1250,6 +1250,9 @@ class Agent:
         self._model_price = model_price
         self._turns_used = 0
         self._turn_cost_usd = 0.0
+        from xsgent.agent.branch.shared_reads import SharedReadRegistry
+
+        self._shared_reads = SharedReadRegistry()
         self._subagent_max_turns = (
             branch_max_turns if branch_max_turns is not None else subagent_max_turns
         )
@@ -2294,6 +2297,13 @@ class Agent:
         run_trace = engine.trace_for(run_id) if run_id else None
         child_agent._branch_run_id = run_id
         child_agent._cancel_trace = run_trace
+        child_agent._shared_reads = self._shared_reads
+        self._shared_reads.ingest_tracker(
+            self._registry.files, root=self._registry.root, reader_branch='parent'
+        )
+        shared_brief = self._shared_reads.format_brief(exclude_branch=snap.branch_id)
+        if shared_brief:
+            prompt = f'{shared_brief}\n\n{prompt}'
         requested_timeout = (
             spec.timeout_seconds
             if (spec is not None and spec.timeout_seconds is not None)
@@ -2503,11 +2513,34 @@ class Agent:
                             expiry_event.set()
                         return
 
+        async def _soft_timeout_nudge() -> None:
+            soft_delay = timeout_seconds * 0.8
+            if soft_delay < 1.0:
+                return
+            await asyncio.sleep(soft_delay)
+            if child_task.done():
+                return
+            with contextlib.suppress(Exception):
+                handle.inbox.append(
+                    InboxEnvelope(
+                        id=self._next_web_envelope_id(),
+                        kind='branch_steer',
+                        sender=snap.parent_branch_id,
+                        text=(
+                            '[软超时收口提醒] 已消耗 80% 时间预算，请立即停止新探索，'
+                            '用当前已获取的证据给出阶段性结论、已读/已改文件清单并结束回合。'
+                        ),
+                    )
+                )
+
         monitor_task: asyncio.Task[None] | None = None
         expiry_waiter: asyncio.Task[bool] | None = None
+        soft_nudge_task: asyncio.Task[None] | None = None
         if supervisor is not None:
             monitor_task = asyncio.create_task(_monitor_budget())
             expiry_waiter = asyncio.create_task(expiry_event.wait())
+        if timeout_seconds >= 5.0 and policy_mode != 'enforce':
+            soft_nudge_task = asyncio.create_task(_soft_timeout_nudge())
         try:
             try:
                 if policy_mode == "enforce" and expiry_waiter is not None:
@@ -2528,6 +2561,17 @@ class Agent:
                             child_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, Exception):
                             await child_task
+                        from xsgent.agent.branch.shared_reads import (
+                            synthesize_timeout_handoff,
+                        )
+
+                        answer = synthesize_timeout_handoff(
+                            child,
+                            child_registry.files,
+                            root=child_registry.root,
+                            branch_id=snap.branch_id,
+                            timeout_seconds=timeout_seconds,
+                        )
                 else:
                     answer = await asyncio.wait_for(
                         asyncio.shield(child_task), timeout=timeout_seconds
@@ -2544,6 +2588,15 @@ class Agent:
                     child_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await child_task
+                from xsgent.agent.branch.shared_reads import synthesize_timeout_handoff
+
+                answer = synthesize_timeout_handoff(
+                    child,
+                    child_registry.files,
+                    root=child_registry.root,
+                    branch_id=snap.branch_id,
+                    timeout_seconds=timeout_seconds,
+                )
             except asyncio.CancelledError:
                 engine.mark_cancel(handle, "parent_cancelled", "parent")
                 if run_trace is None:
@@ -2557,7 +2610,13 @@ class Agent:
             status = "failed"
             error = f"{type(exc).__name__}: {exc}"
         finally:
-            for helper_task in (monitor_task, expiry_waiter):
+            with contextlib.suppress(Exception):
+                self._shared_reads.ingest_tracker(
+                    child_registry.files,
+                    root=child_registry.root,
+                    reader_branch=snap.branch_id,
+                )
+            for helper_task in (monitor_task, expiry_waiter, soft_nudge_task):
                 if helper_task is not None and not helper_task.done():
                     helper_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
