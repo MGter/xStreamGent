@@ -759,6 +759,13 @@ def parse_pytest_output(stdout: str, stderr: str, exit_code: int, root: Path) ->
                 artifact=None,
             )
         )
+    if exit_code == 0 and not issues:
+        # 成功退出不等于实际执行了必需测试（全部 skip、空输出或被包装器吞掉摘要）。
+        passed_counts = re.findall(r"\b(\d+)\s+passed\b", combined)
+        if not any(int(count) > 0 for count in passed_counts):
+            return ParseOutcome(
+                [], parse_ok=False, error_message="pytest 未报告实际通过的测试用例；验收结论未知"
+            )
     return ParseOutcome(
         enrich_issues(issues, root),
         parse_ok=True,

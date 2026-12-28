@@ -17,21 +17,25 @@ import asyncio  # 断流重试前的退避等待
 import contextlib
 import contextvars
 import logging
+import math
 import re
 import time
 from collections.abc import (  # 异步迭代器类型，表示可用 async for 遍历
+    AsyncGenerator,
     AsyncIterator,
     Callable,
     Iterator,
 )
-from dataclasses import dataclass, field  # 定义数据结构的小工具
+from dataclasses import dataclass, field, replace  # 定义数据结构的小工具
 from typing import TYPE_CHECKING, Any, cast
 
 from xsgent.config import (
     DEFAULT_API_KIND,
     ConfigError,
+    ModelPrice,
     ModelRoute,
     Settings,
+    find_model_price,
     provider_api_key,
     resolve_model,
 )
@@ -606,6 +610,70 @@ _CALL_REASONING_EFFORT: contextvars.ContextVar[Any] = contextvars.ContextVar(
 )
 
 
+@dataclass(frozen=True)
+class _RequestOptions:
+    """一次模型请求的不可变配置快照，不跨流共享可变路由或重试开关。"""
+
+    settings: Settings
+    route: ModelRoute
+    effort: str | None
+    sdk_retries_disabled: bool = False
+
+
+class BudgetLimitError(LLMError):
+    """本次任务预算已耗尽或账目无法确认。"""
+
+    error_code = "BUDGET_EXCEEDED"
+
+
+@dataclass
+class SpendBudget:
+    """同一委派树共享的事后美元熔断账本；串行准入避免并发超额承诺。"""
+
+    limit: float
+    cost_of: Callable[[TokenUsage, ModelPrice], float]
+    fallback_price: ModelPrice | None = None
+    spent: float = 0.0
+    unknown: bool = False
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def price_for(self, model: str | None, candidate: ModelPrice | None) -> ModelPrice:
+        price = candidate
+        if (price is None and self.fallback_price is not None
+                and (model is None or model == self.fallback_price.model)):
+            price = self.fallback_price
+        if price is None or price.currency.upper() != "USD" or not all(
+            math.isfinite(rate) and rate >= 0 for rate in (
+                price.input_per_million, price.output_per_million,
+                price.cached_input_per_million or 0.0,
+            )
+        ):
+            self.unknown = True
+            raise BudgetLimitError(f"模型 {model or '未知'} 缺少有效 USD 价格，停止预算受控请求")
+        return price
+
+    def ensure_available(self) -> None:
+        if self.unknown or self.spent >= self.limit:
+            raise BudgetLimitError(self.message())
+
+    def charge(self, usage: TokenUsage | None, price: ModelPrice) -> None:
+        if usage is None:
+            self.unknown = True
+        else:
+            self.spent += self.cost_of(usage, price)
+
+    def message(self) -> str:
+        return (
+            f"本次运行费用熔断阈值 ${self.limit:.4f}（已知费用 ${self.spent:.4f}）"
+            + ("；存在无法计价的请求，停止继续调用。" if self.unknown else "，停止继续调用。")
+        )
+
+
+ACTIVE_SPEND_BUDGET: contextvars.ContextVar[SpendBudget | None] = contextvars.ContextVar(
+    "xsgent_active_spend_budget", default=None,
+)
+
+
 class LLM:
     def __init__(self, settings: Settings, client: AsyncOpenAI | None = None) -> None:
         """保存配置并创建 SDK 客户端；client 参数用于测试时注入假客户端。"""
@@ -613,7 +681,7 @@ class LLM:
         # 模型名 → 来源与模型 id：默认来源是顶层 base_url / api_key，其余写作 “来源 id/模型 id”
         self._route: ModelRoute = resolve_model(settings, settings.model)
         # 协议适配器在这一回合的工具循环里要记住的东西（如 Gemini 的 thought signature）
-        self._protocol_state: dict[str, Any] = {}
+        self._protocol_states: dict[tuple[str, str], dict[str, Any]] = {}
         # openai-chat（如 DeepSeek 思考模式）同回合工具循环内回传 reasoning_content：
         # 仅保存在内存中（按该轮首个 tool_call id 索引），不写入会话历史 .jsonl
         self._chat_reasoning: dict[str, str] = {}
@@ -633,7 +701,7 @@ class LLM:
         # 设计 0030：最近一次逻辑请求的尝试明细、请求 ID 与可注入时钟
         self._last_attempts: list[dict[str, Any]] = []
         self._last_request_id: str = ""
-        self._sdk_retries_disabled = False
+        self._provider_clients: dict[tuple[str, int], AsyncOpenAI] = {}
         self._clock: Callable[[], float] = time.monotonic
 
     @property
@@ -650,6 +718,18 @@ class LLM:
     def model_name(self) -> str:
         """请求使用的完整模型名，保留来源前缀。"""
         return self._settings.model
+
+    @property
+    def context_window(self) -> int | None:
+        """目录已知的真实模型上下文窗口；未上报时不猜测。"""
+        from xsgent.model_catalog import model_context_window
+
+        return model_context_window(self._settings, self.model_name)
+
+    @property
+    def output_token_reserve(self) -> int:
+        """来源显式配置的输出额度；未配置时留少量保守余量。"""
+        return self._route.provider.max_output_tokens or 1024
 
     @property
     def api_kind(self) -> str:
@@ -676,37 +756,39 @@ class LLM:
         """最近一次逻辑调用的传输/限流重试原因列表。"""
         return self._last_retry_reasons
 
-    def _api(self) -> AsyncOpenAI:
-        """返回 SDK 客户端，第一次调用时才导入 openai 并创建。"""
-        if self._client is None:
-            from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+    def _api(self, options: _RequestOptions | None = None) -> AsyncOpenAI:
+        """按请求路由及 SDK 重试模式复用正确的连接池。"""
+        if not self._owns_client and self._client is not None:
+            return self._client
+        from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
-            from xsgent.config import resolve_provider_proxy
+        from xsgent.config import resolve_provider_proxy
 
-            settings = self._settings
+        opts = options or self._request_options()
+        settings, provider = opts.settings, opts.route.provider
+        retries = 0 if opts.sdk_retries_disabled else settings.llm_max_retries
+        key = (provider.id, retries)
+        client = self._provider_clients.get(key)
+        if client is None:
+            api_key = _require_provider_key(provider)
             hooks = {"request": [_on_http_request], "response": [_on_http_response]}
-            proxy_url, trust_env = resolve_provider_proxy(settings, self._route.provider)
+            proxy_url, trust_env = resolve_provider_proxy(settings, provider)
             http_client = (
-                DefaultAsyncHttpxClient(
-                    proxy=proxy_url, trust_env=trust_env, event_hooks=hooks
-                )
-                if proxy_url
-                else DefaultAsyncHttpxClient(trust_env=trust_env, event_hooks=hooks)
+                DefaultAsyncHttpxClient(proxy=proxy_url, trust_env=trust_env, event_hooks=hooks)
+                if proxy_url else DefaultAsyncHttpxClient(trust_env=trust_env, event_hooks=hooks)
             )
-            self._client = AsyncOpenAI(
-                api_key=self._api_key(),
-                base_url=self._route.provider.base_url,  # 可指向任意 OpenAI 兼容网关
-                http_client=http_client,
-                # 429/5xx/连接错误时 SDK 自动指数退避重试，并遵守 retry-after；
-                # 单层重试模式下关闭 SDK 重试，由 stream_turn 的请求守卫统一重试
-                max_retries=0 if self._sdk_retries_disabled else settings.llm_max_retries,
-                timeout=float(settings.llm_timeout_seconds),  # 单次请求超时
+            client = AsyncOpenAI(
+                api_key=api_key, base_url=provider.base_url, http_client=http_client,
+                max_retries=retries, timeout=float(settings.llm_timeout_seconds),
             )
-        return self._client
+            self._provider_clients[key] = client
+        return client
 
-    def _api_key(self) -> str:
-        """这次请求所用来源的密钥；来源停用或没有密钥时给出能看懂的错误。"""
-        return _require_provider_key(self._route.provider)
+    def _request_options(
+        self, effort: Any = _EFFORT_UNSET, *, sdk_retries_disabled: bool = False
+    ) -> _RequestOptions:
+        selected = self._effective_reasoning_effort() if effort is _EFFORT_UNSET else effort
+        return _RequestOptions(self._settings, self._route, selected, sdk_retries_disabled)
 
     def _effective_reasoning_effort(self) -> str | None:
         """返回本次调用的思考强度：优先无状态入参，未传时回退客户端默认配置。"""
@@ -723,12 +805,11 @@ class LLM:
     @contextlib.contextmanager
     def override_reasoning_effort(self, effort: str | None) -> Iterator[None]:
         """临时覆盖本次调用的思考强度（如标题生成关闭思考），复用同一 HTTP 连接。"""
-        previous = self._settings
-        self._settings = self._settings.model_copy(update={"reasoning_effort": effort})
+        token = _CALL_REASONING_EFFORT.set(effort)
         try:
             yield
         finally:
-            self._settings = previous
+            _CALL_REASONING_EFFORT.reset(token)
 
     def _publish_retry_stats(
         self, retry_stats: dict[str, int], retry_reasons: list[str]
@@ -739,20 +820,6 @@ class LLM:
         )
         self._last_param_fallback_count = retry_stats.get("param_fallback_count", 0)
         self._last_retry_reasons = tuple(retry_reasons)
-
-    @contextlib.contextmanager
-    def _route_scope(self, model: str | None) -> Iterator[None]:
-        """临时切换到用户显式允许的替代路由；默认不切换。"""
-        if not model:
-            yield
-            return
-        prev_settings, prev_route = self._settings, self._route
-        self._settings = prev_settings.model_copy(update={"model": model})
-        self._route = resolve_model(self._settings, model)
-        try:
-            yield
-        finally:
-            self._settings, self._route = prev_settings, prev_route
 
     async def _sleep_with_cancel(self, delay: float, cancel_event: asyncio.Event | None) -> None:
         if delay <= 0:
@@ -774,85 +841,64 @@ class LLM:
             raise LLMError("请求已取消", kind="user_cancel", retryable=False)
 
     async def _iterate_guarded(
-        self,
-        gen: AsyncIterator[StreamEvent],
-        guard: RequestGuard,
-        attempt: AttemptTrace,
+        self, gen: AsyncIterator[StreamEvent], guard: RequestGuard, attempt: AttemptTrace,
         cancel_event: asyncio.Event | None,
-    ) -> AsyncIterator[StreamEvent]:
-        """带请求守卫地消费底层流：观察告警、到期终止、取消优先，心跳不算进展。"""
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """守卫心跳不取消在途读取；所有退出路径都先回收任务，再关闭流。"""
         iterator = gen.__aiter__()
+        next_task: asyncio.Task[Any] | None = None
+        cancel_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+
+        async def next_event() -> StreamEvent:
+            return await iterator.__anext__()
+
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise LLMError("请求已取消", kind="user_cancel", retryable=False)
                 actions = guard.check(attempt, now=self._clock())
                 if "warn_300" in actions:
-                    _log.warning(
-                        "模型请求持续超过 %.0fs（已收 %d 字，最长无进展 %dms，仍有有效内容=%s）",
-                        guard.observe_warn_seconds,
-                        attempt.partial_chars,
-                        attempt.max_gap_ms,
-                        attempt.last_progress_mono is not None,
-                    )
+                    _log.warning("模型请求持续超过 %.0fs（已收 %d 字，最长无进展 %dms）",
+                                 guard.observe_warn_seconds, attempt.partial_chars,
+                                 attempt.max_gap_ms)
                 if guard.mode == "enforce":
                     for action in actions:
                         if action in ("branch_deadline", "absolute_cap", "no_progress"):
                             raise _GuardTerminated(action)
-                async def _next_stream_event() -> Any:
-                    return await iterator.__anext__()
-
-                next_task: asyncio.Task[Any] = asyncio.create_task(_next_stream_event())
+                if next_task is None:
+                    next_task = asyncio.create_task(next_event())
                 waiters: set[asyncio.Task[Any]] = {next_task}
-                cancel_task: asyncio.Task[bool] | None = None
-                if cancel_event is not None:
-                    cancel_task = asyncio.create_task(cancel_event.wait())
+                if cancel_task is not None:
                     waiters.add(cancel_task)
                 timeout = guard.next_check_seconds(attempt, now=self._clock())
                 if guard.mode != "enforce":
                     timeout = min(timeout, 1.0)
-                done, _pending = await asyncio.wait(
+                done, _ = await asyncio.wait(
                     waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
                 )
-                if (
-                    cancel_task is not None
-                    and cancel_task in done
-                    and cancel_event is not None
-                    and cancel_event.is_set()
-                ):
-                    if not next_task.done():
-                        next_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await next_task
+                if cancel_task is not None and cancel_task in done:
                     raise LLMError("请求已取消", kind="user_cancel", retryable=False)
-                if cancel_task is not None and next_task in done and not cancel_task.done():
-                    cancel_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await cancel_task
                 if next_task in done:
+                    task, next_task = next_task, None
                     try:
-                        event = next_task.result()
+                        event = task.result()
                     except StopAsyncIteration:
                         return
                     now = self._clock()
                     if isinstance(event, TextDelta | ReasoningDelta):
-                        guard.note_progress(
-                            attempt, visible=True, chars=len(event.text), now=now
-                        )
+                        guard.note_progress(attempt, visible=True, chars=len(event.text), now=now)
                     elif isinstance(event, ToolCallDelta | TurnComplete):
                         guard.note_progress(attempt, visible=False, now=now)
                     yield event
-                    continue
-                if not next_task.done():
-                    next_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await next_task
-                if cancel_task is not None and not cancel_task.done():
-                    cancel_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await cancel_task
-                guard.note_heartbeat(attempt, now=self._clock())
+                else:
+                    guard.note_heartbeat(attempt, now=self._clock())
         finally:
+            for task in (next_task, cancel_task):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
             aclose = getattr(iterator, "aclose", None)
             if aclose is not None:
                 with contextlib.suppress(Exception):
@@ -868,7 +914,8 @@ class LLM:
         cancel_event: asyncio.Event | None,
         alternate_route: str | None,
         max_attempts: int,
-    ) -> AsyncIterator[StreamEvent]:
+        options: _RequestOptions,
+    ) -> AsyncGenerator[StreamEvent, None]:
         """单层重试的受控流：enforce 下总尝试≤2；已发出内容/不可重试错误直接退出。"""
         retry_stats: dict[str, int] = {
             "retry_count": 0,
@@ -885,34 +932,40 @@ class LLM:
         while attempt_no < max_attempts:
             attempt_no += 1
             use_alt = bool(alternate_route) and attempt_no == max_attempts and attempt_no > 1
-            with self._route_scope(alternate_route if use_alt else None):
-                route_label = self.model_name
-                layer = "l1" if guard.mode == "enforce" else "sdk"
-                attempt = guard.begin_attempt(
-                    route=route_label,
-                    retry_layer=layer,
-                    backoff_ms=pending_backoff_ms,
-                    now=self._clock(),
-                    alternative=use_alt,
+            attempt_options = options
+            if use_alt and alternate_route:
+                attempt_options = replace(
+                    options, route=resolve_model(options.settings, alternate_route)
                 )
-                tracker = _HttpRetryTracker()
-                token = _HTTP_RETRY_TRACKER.set(tracker)
-                gen = self._stream_once(
-                    messages,
-                    tools,
-                    response_format,
-                    retry_stats=retry_stats,
-                    retry_reasons=retry_reasons,
-                    strict_tool_json=guard.mode == "enforce",
-                )
-                partial_text_parts: list[str] = []
-                err: LLMError
-                info: ErrorInfo
-                cause: BaseException | None = None
-                try:
-                    async for event in self._iterate_guarded(
-                        gen, guard, attempt, cancel_event
-                    ):
+            route_label = alternate_route if use_alt and alternate_route else options.settings.model
+            layer = "l1" if guard.mode == "enforce" else "sdk"
+            attempt = guard.begin_attempt(
+                route=route_label,
+                retry_layer=layer,
+                backoff_ms=pending_backoff_ms,
+                now=self._clock(),
+                alternative=use_alt,
+            )
+            tracker = _HttpRetryTracker()
+            gen = self._stream_once(
+                messages,
+                tools,
+                response_format,
+                retry_stats=retry_stats,
+                retry_reasons=retry_reasons,
+                strict_tool_json=guard.mode == "enforce",
+                options=attempt_options,
+                attempt_tracker=tracker,
+            )
+            partial_text_parts: list[str] = []
+            err: LLMError
+            info: ErrorInfo
+            cause: BaseException | None = None
+            try:
+                async with contextlib.aclosing(self._iterate_guarded(
+                    gen, guard, attempt, cancel_event
+                )) as guarded:
+                    async for event in guarded:
                         if isinstance(event, TextDelta | ReasoningDelta):
                             emitted_total = True
                             partial_text_parts.append(event.text)
@@ -946,115 +999,114 @@ class LLM:
                         ),
                         RuntimeError("empty stream"),
                     )
-                except _GuardTerminated as term:
-                    attempt.finish(
-                        self._clock(),
-                        status="timeout",
-                        terminate_reason=term.kind,
-                        error_kind=term.kind,
-                    )
-                    self._publish_retry_stats(retry_stats, retry_reasons)
-                    raise LLMError(
-                        _guard_message(term.kind),
-                        kind=term.kind,
-                        retryable=False,
-                        recoverable=True,
-                        partial_text="".join(partial_text_parts),
-                    ) from None
-                except asyncio.CancelledError:
-                    attempt.finish(self._clock(), status="cancelled", terminate_reason="cancelled")
-                    self._publish_retry_stats(retry_stats, retry_reasons)
-                    raise
-                except _StreamInterrupted as exc:
-                    info = _error_info_from_cause(exc.cause, stream_drop=True)
-                    err = LLMError(
-                        str(exc.error),
-                        status_code=info.status_code,
-                        retryable=True,
-                        kind="stream_drop",
-                        recoverable=True,
-                        partial_text="".join(partial_text_parts),
-                    )
-                    attempt.finish(
-                        self._clock(),
-                        status="error",
-                        terminate_reason="stream_drop",
-                        error_kind="stream_drop",
-                        http_status=info.status_code,
-                    )
-                    cause = exc.cause
-                except LLMError as exc:
-                    info = _error_info_from_llm_error(exc)
-                    err = exc
-                    if not err.recoverable and partial_text_parts:
-                        err.partial_text = "".join(partial_text_parts)
-                    attempt.finish(
-                        self._clock(),
-                        status="error",
-                        terminate_reason=info.kind,
-                        error_kind=info.kind,
-                        http_status=exc.status_code or info.status_code,
-                    )
-                    cause = exc.__cause__
-                    if info.kind == "user_cancel":
-                        self._publish_retry_stats(retry_stats, retry_reasons)
-                        raise err from cause
-                except Exception as exc:
-                    attempt.finish(
-                        self._clock(),
-                        status="error",
-                        terminate_reason=type(exc).__name__,
-                        error_kind=type(exc).__name__,
-                    )
-                    self._publish_retry_stats(retry_stats, retry_reasons)
-                    raise
-                finally:
-                    _HTTP_RETRY_TRACKER.reset(token)
-                    attempt.bottom_level_attempts = (
-                        tracker.requests if tracker.requests > 0 else None
-                    )
-                delay: float = 0.0
-                if guard.mode == "observe":
-                    # observe 不改变旧语义：只在未发出内容时对流中断重试，最多 STREAM_RETRIES 次
-                    if (
-                        err.kind == "stream_drop"
-                        and not emitted_total
-                        and attempt_no <= STREAM_RETRIES
-                    ):
-                        delay = STREAM_RETRY_BASE_DELAY * (2 ** (attempt_no - 1))
-                    else:
-                        attempt.terminate_reason = attempt.terminate_reason or "non_retryable"
-                        self._publish_retry_stats(retry_stats, retry_reasons)
-                        raise err from cause
-                else:
-                    allowed, reason = guard.can_retry(
-                        error=info,
-                        emitted=emitted_total or attempt.visible,
-                        now=self._clock(),
-                    )
-                    if allowed:
-                        retry_after = info.retry_after or _retry_after_seconds(cause)
-                        delay = guard.retry_delay(retry_after, attempt_no - 1)
-                        if not guard.budget_allows(delay, now=self._clock()):
-                            allowed, reason = False, "budget_insufficient"
-                    if not allowed:
-                        attempt.terminate_reason = reason
-                        self._publish_retry_stats(retry_stats, retry_reasons)
-                        raise err from cause
-                retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
-                retry_stats["retry_backoff_ms"] = retry_stats.get("retry_backoff_ms", 0) + round(
-                    delay * 1000
+            except _GuardTerminated as term:
+                attempt.finish(
+                    self._clock(),
+                    status="timeout",
+                    terminate_reason=term.kind,
+                    error_kind=term.kind,
                 )
-                retry_reasons.append(info.kind)
-                pending_backoff_ms = round(delay * 1000)
                 self._publish_retry_stats(retry_stats, retry_reasons)
-                _log.warning(
-                    "模型请求失败（%s），%.2fs 后重试（第 %d 次）",
-                    info.kind,
-                    delay,
-                    attempt_no,
+                raise LLMError(
+                    _guard_message(term.kind),
+                    kind=term.kind,
+                    retryable=False,
+                    recoverable=True,
+                    partial_text="".join(partial_text_parts),
+                ) from None
+            except asyncio.CancelledError:
+                attempt.finish(self._clock(), status="cancelled", terminate_reason="cancelled")
+                self._publish_retry_stats(retry_stats, retry_reasons)
+                raise
+            except _StreamInterrupted as exc:
+                info = _error_info_from_cause(exc.cause, stream_drop=True)
+                err = LLMError(
+                    str(exc.error),
+                    status_code=info.status_code,
+                    retryable=True,
+                    kind="stream_drop",
+                    recoverable=True,
+                    partial_text="".join(partial_text_parts),
                 )
-                await self._sleep_with_cancel(delay, cancel_event)
+                attempt.finish(
+                    self._clock(),
+                    status="error",
+                    terminate_reason="stream_drop",
+                    error_kind="stream_drop",
+                    http_status=info.status_code,
+                )
+                cause = exc.cause
+            except LLMError as exc:
+                info = _error_info_from_llm_error(exc)
+                err = exc
+                if not err.recoverable and partial_text_parts:
+                    err.partial_text = "".join(partial_text_parts)
+                attempt.finish(
+                    self._clock(),
+                    status="error",
+                    terminate_reason=info.kind,
+                    error_kind=info.kind,
+                    http_status=exc.status_code or info.status_code,
+                )
+                cause = exc.__cause__
+                if info.kind == "user_cancel":
+                    self._publish_retry_stats(retry_stats, retry_reasons)
+                    raise err from cause
+            except Exception as exc:
+                attempt.finish(
+                    self._clock(),
+                    status="error",
+                    terminate_reason=type(exc).__name__,
+                    error_kind=type(exc).__name__,
+                )
+                self._publish_retry_stats(retry_stats, retry_reasons)
+                raise
+            finally:
+                attempt.bottom_level_attempts = (
+                    tracker.requests if tracker.requests > 0 else None
+                )
+            delay: float = 0.0
+            if guard.mode == "observe":
+                # observe 不改变旧语义：只在未发出内容时对流中断重试，最多 STREAM_RETRIES 次
+                if (
+                    err.kind == "stream_drop"
+                    and not emitted_total
+                    and attempt_no <= STREAM_RETRIES
+                ):
+                    delay = STREAM_RETRY_BASE_DELAY * (2 ** (attempt_no - 1))
+                else:
+                    attempt.terminate_reason = attempt.terminate_reason or "non_retryable"
+                    self._publish_retry_stats(retry_stats, retry_reasons)
+                    raise err from cause
+            else:
+                allowed, reason = guard.can_retry(
+                    error=info,
+                    emitted=emitted_total or attempt.visible,
+                    now=self._clock(),
+                )
+                if allowed:
+                    retry_after = info.retry_after or _retry_after_seconds(cause)
+                    delay = guard.retry_delay(retry_after, attempt_no - 1)
+                    if not guard.budget_allows(delay, now=self._clock()):
+                        allowed, reason = False, "budget_insufficient"
+                if not allowed:
+                    attempt.terminate_reason = reason
+                    self._publish_retry_stats(retry_stats, retry_reasons)
+                    raise err from cause
+            retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
+            retry_stats["retry_backoff_ms"] = retry_stats.get("retry_backoff_ms", 0) + round(
+                delay * 1000
+            )
+            retry_reasons.append(info.kind)
+            pending_backoff_ms = round(delay * 1000)
+            self._publish_retry_stats(retry_stats, retry_reasons)
+            _log.warning(
+                "模型请求失败（%s），%.2fs 后重试（第 %d 次）",
+                info.kind,
+                delay,
+                attempt_no,
+            )
+            await self._sleep_with_cancel(delay, cancel_event)
         raise LLMError(
             "模型请求重试预算已耗尽",
             kind="attempt_budget_exhausted",
@@ -1082,28 +1134,46 @@ class LLM:
         设计 0030 P0-4：observe 只采集尝试与 300s 告警；enforce 启用单层重试（总尝试≤2）、
         分支剩余期限/无进展/主动绝对上限保护，并按策略决定是否允许替代路由。
         """
-        effort_token = (
-            _CALL_REASONING_EFFORT.set(reasoning_effort)
-            if reasoning_effort is not _EFFORT_UNSET
-            else None
+        options = self._request_options(
+            reasoning_effort, sdk_retries_disabled=request_mode == "enforce"
         )
-        try:
-            async for event in self._stream_turn_with_guard(
-                messages,
-                tools,
-                response_format=response_format,
-                request_mode=request_mode,
-                remaining_seconds=remaining_seconds,
-                attempt_budget=attempt_budget,
-                cancel_event=cancel_event,
-                no_progress_seconds=no_progress_seconds,
-                absolute_cap_seconds=absolute_cap_seconds,
-                alternate_route=alternate_route,
-            ):
+        budget = ACTIVE_SPEND_BUDGET.get()
+        if budget is not None:
+            async with budget.lock:
+                budget.ensure_available()
+                price = budget.price_for(
+                    self.model_name, find_model_price(options.settings, self.model_name)
+                )
+                completed = False
+                try:
+                    async with contextlib.aclosing(self._stream_turn_with_guard(
+                        messages, tools, response_format=response_format,
+                        request_mode=request_mode, remaining_seconds=remaining_seconds,
+                        attempt_budget=attempt_budget, cancel_event=cancel_event,
+                        no_progress_seconds=no_progress_seconds,
+                        absolute_cap_seconds=absolute_cap_seconds,
+                        # 替代路由的实际价格需单独核算；预算模式先禁止自动换路由。
+                        alternate_route=None, options=options,
+                    )) as stream:
+                        async for event in stream:
+                            if isinstance(event, TurnComplete):
+                                budget.charge(event.usage, price)
+                                completed = True
+                            yield event
+                finally:
+                    if not completed:
+                        # 失败或取消可能已产生服务端费用但没有 usage，不继续假装余额精确。
+                        budget.unknown = True
+            return
+        async with contextlib.aclosing(self._stream_turn_with_guard(
+            messages, tools, response_format=response_format, request_mode=request_mode,
+            remaining_seconds=remaining_seconds, attempt_budget=attempt_budget,
+            cancel_event=cancel_event, no_progress_seconds=no_progress_seconds,
+            absolute_cap_seconds=absolute_cap_seconds, alternate_route=alternate_route,
+            options=options,
+        )) as stream:
+            async for event in stream:
                 yield event
-        finally:
-            if effort_token is not None:
-                _CALL_REASONING_EFFORT.reset(effort_token)
 
     async def _stream_turn_with_guard(
         self,
@@ -1118,12 +1188,14 @@ class LLM:
         no_progress_seconds: float | None = None,
         absolute_cap_seconds: float | None = None,
         alternate_route: str | None = None,
-    ) -> AsyncIterator[StreamEvent]:
+        options: _RequestOptions,
+    ) -> AsyncGenerator[StreamEvent, None]:
         if request_mode not in ("observe", "enforce"):
-            async for event in self._stream_turn_legacy(
-                messages, tools, response_format=response_format
-            ):
-                yield event
+            async with contextlib.aclosing(self._stream_turn_legacy(
+                messages, tools, response_format=response_format, options=options
+            )) as stream:
+                async for event in stream:
+                    yield event
             return
         guard = RequestGuard(
             mode=request_mode,
@@ -1138,22 +1210,19 @@ class LLM:
         max_attempts = (
             guard.attempt_budget if request_mode == "enforce" else STREAM_RETRIES + 1
         )
-        prev_disabled = self._sdk_retries_disabled
-        if request_mode == "enforce":
-            self._sdk_retries_disabled = True
         try:
-            async for event in self._guarded_stream(
+            async with contextlib.aclosing(self._guarded_stream(
                 guard,
                 messages,
                 tools,
                 response_format,
                 cancel_event=cancel_event,
                 alternate_route=alternate_route,
-                max_attempts=max_attempts,
-            ):
-                yield event
+                max_attempts=max_attempts, options=options,
+            )) as stream:
+                async for event in stream:
+                    yield event
         finally:
-            self._sdk_retries_disabled = prev_disabled
             self._last_attempts = [attempt.to_payload() for attempt in guard.attempts]
             self._last_request_id = guard.request_id
 
@@ -1163,7 +1232,8 @@ class LLM:
         tools: list[ChatCompletionToolParam] | None = None,
         *,
         response_format: dict[str, Any] | None = None,
-    ) -> AsyncIterator[StreamEvent]:
+        options: _RequestOptions,
+    ) -> AsyncGenerator[StreamEvent, None]:
         """请求一轮回复：文本增量边到边产出，最后产出拼装好的 TurnComplete。
 
         建连阶段的 429/5xx/连接错误由 SDK 自己退避重试；流读到一半断开时，如果还没有
@@ -1183,34 +1253,32 @@ class LLM:
         while True:
             emitted = False
             try:
-                async for event in self._stream_once(
-                    messages,
-                    tools,
-                    response_format,
-                    retry_stats=retry_stats,
-                    retry_reasons=retry_reasons,
-                ):
-                    if isinstance(event, TextDelta | ReasoningDelta):
-                        emitted = True
-                    elif isinstance(event, TurnComplete):
-                        count = retry_stats.get("retry_count", 0)
-                        backoff_ms = retry_stats.get("retry_backoff_ms", 0)
-                        fb_count = retry_stats.get("param_fallback_count", 0)
-                        reasons = tuple(retry_reasons)
-                        self._last_retry_stats = (count, backoff_ms)
-                        self._last_param_fallback_count = fb_count
-                        self._last_retry_reasons = reasons
-                        yield TurnComplete(
-                            event.turn,
-                            usage=event.usage,
-                            finish_reason=normalize_finish_reason(event.finish_reason),
-                            retry_count=count,
-                            retry_backoff_ms=backoff_ms,
-                            param_fallback_count=fb_count,
-                            retry_reasons=reasons,
-                        )
-                        continue
-                    yield event
+                async with contextlib.aclosing(self._stream_once(
+                    messages, tools, response_format, retry_stats=retry_stats,
+                    retry_reasons=retry_reasons, options=options,
+                )) as stream:
+                    async for event in stream:
+                        if isinstance(event, TextDelta | ReasoningDelta):
+                            emitted = True
+                        elif isinstance(event, TurnComplete):
+                            count = retry_stats.get("retry_count", 0)
+                            backoff_ms = retry_stats.get("retry_backoff_ms", 0)
+                            fb_count = retry_stats.get("param_fallback_count", 0)
+                            reasons = tuple(retry_reasons)
+                            self._last_retry_stats = (count, backoff_ms)
+                            self._last_param_fallback_count = fb_count
+                            self._last_retry_reasons = reasons
+                            yield TurnComplete(
+                                event.turn,
+                                usage=event.usage,
+                                finish_reason=normalize_finish_reason(event.finish_reason),
+                                retry_count=count,
+                                retry_backoff_ms=backoff_ms,
+                                param_fallback_count=fb_count,
+                                retry_reasons=reasons,
+                            )
+                            continue
+                        yield event
                 self._last_retry_stats = (
                     retry_stats.get("retry_count", 0),
                     retry_stats.get("retry_backoff_ms", 0),
@@ -1309,38 +1377,41 @@ class LLM:
         retry_stats: dict[str, int] | None = None,
         retry_reasons: list[str] | None = None,
         strict_tool_json: bool = False,
-    ) -> AsyncIterator[StreamEvent]:
+        options: _RequestOptions,
+        attempt_tracker: _HttpRetryTracker | None = None,
+    ) -> AsyncGenerator[StreamEvent, None]:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
         # 注入了假客户端的测试一律走 SDK 路径；真实请求按来源的接口形式分发
-        if self._route.provider.api != DEFAULT_API_KIND and self._owns_client:
-            async for event in self._stream_protocol(
+        if options.route.provider.api != DEFAULT_API_KIND and self._owns_client:
+            async with contextlib.aclosing(self._stream_protocol(
                 messages,
                 tools,
                 response_format,
                 retry_stats=retry_stats,
                 retry_reasons=retry_reasons,
-                strict_tool_json=strict_tool_json,
-            ):
-                yield event
+                strict_tool_json=strict_tool_json, options=options,
+            )) as stream:
+                async for event in stream:
+                    yield event
             return
         from openai import APIStatusError, OpenAIError
 
-        client = self._api()
+        client = self._api(options)
         base_messages = _ensure_tool_calls_paired(_preprocess_message_images(messages))
         wire_messages, injected_reasoning = self._attach_chat_reasoning(base_messages)
         create_kwargs: dict[str, Any] = {
-            "model": self._route.model,
+            "model": options.route.model,
             "messages": wire_messages,
             "stream": True,  # 流式模式：结果分多次返回
             "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
         }
-        effort = self._effective_reasoning_effort()
+        effort = options.effort
         if effort is not None:  # 只在用户选了档位时才发：不认识这个参数的网关会报错
             if effort == "off":
                 off_override = (
-                    self._route.provider.reasoning_off_value
-                    if self._route.provider.reasoning_off_value is not None
-                    else self._settings.reasoning_off_value
+                    options.route.provider.reasoning_off_value
+                    if options.route.provider.reasoning_off_value is not None
+                    else options.settings.reasoning_off_value
                 )
                 if off_override is not None:
                     cleaned = off_override.strip()
@@ -1423,6 +1494,9 @@ class LLM:
                 ) from exc
             finally:
                 _HTTP_RETRY_TRACKER.reset(token)
+                if attempt_tracker is not None:
+                    attempt_tracker.requests += tracker.requests
+                    attempt_tracker.backoff_ms += tracker.backoff_ms
                 if retry_stats is not None and tracker.requests > 1:
                     extra_retries = tracker.requests - 1
                     retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + extra_retries
@@ -1529,11 +1603,12 @@ class LLM:
         retry_stats: dict[str, int] | None = None,
         retry_reasons: list[str] | None = None,
         strict_tool_json: bool = False,
-    ) -> AsyncIterator[StreamEvent]:
+        options: _RequestOptions,
+    ) -> AsyncGenerator[StreamEvent, None]:
         """OpenAI Chat Completions 之外的接口形式：交给协议适配器转换并请求。"""
         from xsgent import protocols
 
-        provider, settings = self._route.provider, self._settings
+        provider, settings = options.route.provider, options.settings
         off_value = (
             provider.reasoning_off_value
             if provider.reasoning_off_value is not None
@@ -1547,14 +1622,14 @@ class LLM:
             endpoint = protocols.Endpoint(
                 api=provider.api,
                 base_url=provider.base_url,
-                api_key=self._api_key(),
-                model=self._route.model,
+                api_key=_require_provider_key(provider),
+                model=options.route.model,
                 proxy=proxy_url,
                 trust_env=trust_env,
                 timeout=float(settings.llm_timeout_seconds),
-                max_retries=0 if self._sdk_retries_disabled else settings.llm_max_retries,
+                max_retries=0 if options.sdk_retries_disabled else settings.llm_max_retries,
                 max_output_tokens=max_output_tokens,
-                reasoning_effort=self._effective_reasoning_effort(),
+                reasoning_effort=options.effort,
                 reasoning_off_value=off_value,
             )
             before_count = retry_stats.get("retry_count", 0) if retry_stats is not None else 0
@@ -1565,7 +1640,7 @@ class LLM:
                     cast("list[dict[str, Any]]", messages),
                     cast("list[dict[str, Any]] | None", tools),
                     response_format=response_format,
-                    state=self._protocol_state,
+                    state=self._protocol_states.setdefault((provider.id, options.route.model), {}),
                     retry_stats=retry_stats,
                 ):
                     if strict_tool_json and isinstance(event, TurnComplete):
@@ -1630,5 +1705,7 @@ class LLM:
 
     async def aclose(self) -> None:
         """关闭自己创建的 HTTP 客户端，释放连接。"""
-        if self._owns_client and self._client is not None:  # 没发过请求就没有客户端
-            await self._client.close()
+        if self._owns_client:
+            for client in self._provider_clients.values():
+                await client.close()
+            self._provider_clients.clear()

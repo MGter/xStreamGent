@@ -12,10 +12,11 @@
 from __future__ import annotations
 
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
     from xsgent.agent.tools import ToolContext
 
 BASELINE_FILENAME = "toolchain-baseline.json"
-BASELINE_SCHEMA_VERSION = "execution-result-v2/baseline-1"
+BASELINE_SCHEMA_VERSION = "execution-result-v2/baseline-2"
 CONTRACT_VERSION = "execution-result-v2"
 _SKIP_DIRS = frozenset(
     {
@@ -82,7 +83,33 @@ _CONFIG_FILES = (
     "setup.cfg",
     "tox.ini",
     "mypy.ini",
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock",
+    "tsconfig*.json", "jsconfig*.json", "eslint.config.*", ".eslintrc*",
+    "go.mod", "go.sum", "go.work", "go.work.sum", "Cargo.toml", "Cargo.lock",
+    "rust-toolchain*", "clippy.toml", ".clippy.toml", "CMakeLists.txt",
+    "CMakePresets.json", "CMakeUserPresets.json", ".clang-tidy", ".clang-format",
+    "compile_commands.json", "uv.lock", "poetry.lock", "requirements*.txt",
+    "*.cmake", "Makefile", "CTestTestfile.cmake",
 )
+_PROJECT_CONFIG_PATHS = (".xsgent/config.toml", ".xsgent/verify.json", ".xsgent/verify.local.json")
+
+
+def _is_config_file(path: Path) -> bool:
+    return any(fnmatch.fnmatchcase(path.name, pattern) for pattern in _CONFIG_FILES)
+
+
+def _candidate_files(root: Path) -> Iterator[Path]:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if path.is_file() and not path.is_symlink():
+                yield path
+    for name in _PROJECT_CONFIG_PATHS:
+        path = root / name
+        if path.is_file() and not path.is_symlink():
+            yield path
+
 _MAX_BASELINE_FILE_CHARS = 300_000
 
 _issue_list_adapter: TypeAdapter[list[DiagnosticIssue | TestFailureIssue]] = TypeAdapter(
@@ -154,15 +181,16 @@ def workspace_identity(root: Path) -> str:
 def config_fingerprint(root: Path, adapter_names: Sequence[str]) -> str:
     """配置指纹：相关工具配置文件内容与适配器集合。"""
     parts: list[list[str]] = []
-    for name in _CONFIG_FILES:
-        path = root / name
-        digest = "<missing>"
-        if path.is_file():
-            try:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            except OSError:
-                digest = "<unreadable>"
-        parts.append([name, digest])
+    for path in _candidate_files(root):
+        rel = path.relative_to(root).as_posix()
+        if not (_is_config_file(path) or rel in _PROJECT_CONFIG_PATHS):
+            continue
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            digest = "<unreadable>"
+        parts.append([rel, digest])
+    parts.sort()
     parts.append(["adapters", ",".join(sorted(adapter_names))])
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
 
@@ -172,18 +200,16 @@ def compute_snapshot(root: Path) -> str:
     root_resolved = root.resolve()
     digest = hashlib.sha256()
     entries: list[tuple[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root_resolved):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
-        for filename in sorted(filenames):
-            path = Path(dirpath) / filename
-            if path.suffix.lower() not in _SNAPSHOT_SUFFIXES:
-                continue
-            try:
-                rel = path.relative_to(root_resolved).as_posix()
-                content_digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            except OSError:
-                continue
-            entries.append((rel, content_digest))
+    for path in _candidate_files(root_resolved):
+        rel = path.relative_to(root_resolved).as_posix()
+        if not (path.suffix.lower() in _SNAPSHOT_SUFFIXES or _is_config_file(path)
+                or rel in _PROJECT_CONFIG_PATHS):
+            continue
+        try:
+            content_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            content_digest = "<unreadable>"
+        entries.append((rel, content_digest))
     for rel, content_digest in sorted(entries):
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")

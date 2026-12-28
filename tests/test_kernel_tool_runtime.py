@@ -11,7 +11,7 @@ from xsgent.agent.kernel import SecurityGate, ToolRuntime, WorkspaceState
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import SessionStore
 from xsgent.agent.telemetry import ReasonCode, ToolExecMeta, ToolStatus
-from xsgent.agent.tools import ToolError
+from xsgent.agent.tools import ToolError, build_default_registry
 from xsgent.llm import ToolCall
 
 
@@ -41,7 +41,15 @@ async def test_tool_runtime_short_circuit_respects_dual_state_and_write_invalida
         workspace_root=tmp_path,
     )
     runtime = ToolRuntime(workspace=ws, security=sec)
-    executor = _FakeExecutor(lambda name, args, kw: "1\tx = 1\n2\ty = 2")
+    registry = build_default_registry(tmp_path)
+    calls: list[str] = []
+
+    class CountingExecutor:
+        async def execute(self, name: str, arguments: str, **kwargs: Any) -> str:
+            calls.append(name)
+            return await registry.execute(name, arguments, **kwargs)
+
+    executor = CountingExecutor()
 
     call1 = ToolCall(id="c1", name="read_file", arguments=json.dumps({"path": "demo.py"}))
     res1 = await runtime.execute_tool_call(
@@ -52,7 +60,7 @@ async def test_tool_runtime_short_circuit_respects_dual_state_and_write_invalida
         is_in_context=lambda _: True,
     )
     assert "x = 1" in res1
-    assert len(executor.calls) == 1
+    assert len(calls) == 1
 
     # 1. disk_valid=True, in_context=True -> 短路命中，不调 executor
     meta_hit = ToolExecMeta()
@@ -68,7 +76,7 @@ async def test_tool_runtime_short_circuit_respects_dual_state_and_write_invalida
     assert "未重复读取" in res2
     assert meta_hit.status is ToolStatus.DEDUP_HIT
     assert meta_hit.reason_code is ReasonCode.READ_DEDUP_HIT
-    assert len(executor.calls) == 1
+    assert len(calls) == 1
 
     # 2. disk_valid=True, in_context=False（已被压缩淘汰）-> 必须重新读取
     call3 = ToolCall(id="c3", name="read_file", arguments=json.dumps({"path": "demo.py"}))
@@ -80,7 +88,7 @@ async def test_tool_runtime_short_circuit_respects_dual_state_and_write_invalida
         is_in_context=lambda _: False,
     )
     assert "x = 1" in res3
-    assert len(executor.calls) == 2
+    assert len(calls) == 2
 
 
 async def test_tool_runtime_classifies_tool_error_and_unexpected_exception(tmp_path: Path) -> None:

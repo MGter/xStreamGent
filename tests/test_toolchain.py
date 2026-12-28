@@ -115,8 +115,10 @@ class ScriptedRunner:
             raise AssertionError(f"未预置检查结果：{spec.name}")
         return replace(response, argv=list(spec.argv))
 
-    async def probe_version(self, name: str, prefix: Sequence[str], root: Path) -> str | None:
-        del prefix, root
+    async def probe_version(
+        self, name: str, prefix: Sequence[str], context: ToolContext
+    ) -> str | None:
+        del prefix, context
         return self.versions.get(name)
 
 

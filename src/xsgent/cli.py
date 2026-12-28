@@ -6,6 +6,7 @@ import asyncio  # asyncio.run：创建事件循环并运行异步函数
 import contextlib  # contextlib.suppress：忽略预热失败
 import functools  # --remote 包装子命令
 import json  # run --output-format json
+import math
 import os  # --remote 的密码环境变量
 import sys  # 用来指定进程退出码、判断是否为终端
 import time  # run 的耗时统计
@@ -1232,7 +1233,7 @@ def _read_run_prompt(prompt: tuple[str, ...]) -> str:
     "max_budget_usd",
     type=float,
     default=None,
-    help="设置本次运行的累计费用硬上限（美元，超限后优雅熔断并以退出码 4 退出）。",
+    help="设置本次运行的累计已知美元费用熔断阈值（非服务端账单硬上限，超限退出码 4）。",
 )
 @click.option(
     "--allow-unpriced",
@@ -1263,7 +1264,7 @@ def run(
     """
     as_json = output_format == "json"
     settings = _load_settings()
-    if max_budget_usd is not None and max_budget_usd <= 0:
+    if max_budget_usd is not None and (not math.isfinite(max_budget_usd) or max_budget_usd <= 0):
         raise click.UsageError("--max-budget-usd 必须大于 0")
     schema: dict[str, Any] | None = None
     if output_schema is not None:
@@ -1310,15 +1311,16 @@ def run(
     )
     if max_budget_usd is not None:
         active_price = find_model_price(settings, session.model or settings.model)
-        if active_price is None:
+        if active_price is None or active_price.currency.upper() != "USD":
             if not allow_unpriced:
                 raise click.UsageError(
-                    "当前模型缺少价格表，无法启用 --max-budget-usd"
+                    "当前模型缺少有效 USD 价格表，无法启用 --max-budget-usd"
                     "（可配置价格或加 --allow-unpriced 仅告警放行）"
                 )
             renderer.info(
-                "警告：当前模型缺少价格表，--max-budget-usd 不会生效。", style="yellow"
+                "警告：当前模型缺少有效 USD 价格表，--max-budget-usd 不会生效。", style="yellow"
             )
+            max_budget_usd = None
     provider = workspace_provider()
     _print_permission_warning(
         session.permission, renderer, provider, auto_review_enabled=settings.auto_review.enabled

@@ -19,6 +19,7 @@ class FileStamp:
     mtime_ns: int
     size: int
     digest: str | None = None
+    ctime_ns: int | None = None
 
     def as_pair(self) -> tuple[int, int]:
         return (self.mtime_ns, self.size)
@@ -68,6 +69,8 @@ class AssembledContext:
     rolling_compacted_tools: int = 0
     compacted_tool_call_ids: tuple[str, ...] = ()
     dropped_images: int = 0
+    estimated_tokens: int = 0
+    budget_exceeded: bool = False
 
     @property
     def hard_trimmed(self) -> bool:

@@ -8,7 +8,11 @@ from __future__ import annotations
 
 from typing import Any, cast
 
-from xsgent.agent.context import ROLLING_COMPACT_MIN_CHARS, build_request_messages
+from xsgent.agent.context import (
+    ROLLING_COMPACT_MIN_CHARS,
+    build_request_messages,
+    estimate_messages_tokens,
+)
 from xsgent.agent.kernel.contracts import AssembledContext
 from xsgent.attachments import replace_images_for_text_model
 
@@ -33,11 +37,12 @@ class ContextPipeline:
         max_tokens: int,
         supports_vision: bool | None = None,
         model_name: str = "",
+        reserve_tokens: int = 0,
     ) -> AssembledContext:
         trimmed = build_request_messages(
             system_prompt,
             history,
-            max_tokens,
+            max(1, max_tokens - max(0, reserve_tokens)),
             rolling_keep_recent_tools=self._rolling_keep_recent_tools,
             rolling_min_chars=self._rolling_min_chars,
         )
@@ -60,6 +65,7 @@ class ContextPipeline:
             if dropped_images:
                 request_messages = degraded
 
+        estimated = estimate_messages_tokens(request_messages) + max(0, reserve_tokens)
         return AssembledContext(
             messages=request_messages,
             dropped_turns=trimmed.dropped_turns,
@@ -68,4 +74,6 @@ class ContextPipeline:
             rolling_compacted_tools=trimmed.rolling_compacted_tools,
             compacted_tool_call_ids=trimmed.compacted_tool_call_ids,
             dropped_images=dropped_images,
+            estimated_tokens=estimated,
+            budget_exceeded=estimated > max_tokens,
         )

@@ -78,7 +78,8 @@ class ToolRuntime:
                 )
 
         tok_swarm = SWARM_BACKGROUND.set(swarm_trunk)
-        tok_meta = CURRENT_TELEMETRY.set(meta)
+        execution_meta = meta if meta is not None else ToolExecMeta()
+        tok_meta = CURRENT_TELEMETRY.set(execution_meta)
         tok_bg = CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
         try:
             policy = self._security.build_sandbox_policy(
@@ -92,7 +93,21 @@ class ToolRuntime:
                 policy=policy,
             )
             if read_req_stamp is not None and not result.startswith("错误"):
-                self._workspace.record_read_cache(read_req_stamp[0], read_req_stamp[1], call.id)
+                req, stamp = read_req_stamp
+                delivered = execution_meta.read_meta or {}
+                # 没有实际交付元数据、行内截断、读取期间文件变动时，不授予缓存命中。
+                if (
+                    delivered.get("complete_lines") is True
+                    and delivered.get("range_start") == req.offset
+                    and delivered.get("file_version") == f"{stamp.mtime_ns}:{stamp.size}"
+                    and isinstance(delivered.get("range_end"), int)
+                    and isinstance(delivered.get("total_lines"), int)
+                    and self._workspace.resolve_read_call(call.name, call.arguments) == (req, stamp)
+                ):
+                    self._workspace.record_read_cache(
+                        req, stamp, call.id,
+                        range_end=delivered["range_end"], total_lines=delivered["total_lines"],
+                    )
             elif call.name in ("write_file", "edit_file", "multi_edit"):
                 self._workspace.invalidate_for_write_args(call.arguments)
             return str(result)

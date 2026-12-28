@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from xsgent.agent.kernel.contracts import CacheHit, FileStamp, ReadRequest, ReadVisibility
+from xsgent.agent.tools import ReadFileArgs
 
 
 class WorkspaceState:
@@ -26,8 +27,10 @@ class WorkspaceState:
         self._root = root
         self._remote = remote
         self._tracker = tracker
-        # (resolved_path, offset, limit) -> (mtime_ns, size, call_id)
-        self._read_cache: dict[tuple[str, int, int | None], tuple[int, int, str]] = {}
+        # (path, requested offset, requested limit) -> (stamp, call_id, actual end, total)
+        self._read_cache: dict[
+            tuple[str, int, int | None], tuple[FileStamp, str, int, int]
+        ] = {}
 
     @property
     def tracker(self) -> Any:
@@ -38,31 +41,22 @@ class WorkspaceState:
         self, tool_name: str, raw_arguments: str | None
     ) -> tuple[ReadRequest, FileStamp] | None:
         """从 ``read_file`` 调用参数解析读取请求与文件当前磁盘戳记。"""
-        if tool_name != "read_file":
+        # 远端尚未回传实际交付范围，且本地 Path 不能解释远端平台路径；保守禁用去重。
+        if tool_name != "read_file" or self._remote is not None:
             return None
         try:
-            args = json.loads(raw_arguments or "{}")
-            path = (self._root / str(args["path"])).resolve()
-            if self._remote is not None:
-                stamp = self._remote.call_sync("stat", {"path": str(path)})
-                if not isinstance(stamp, list):
-                    return None
-                mtime_ns, size = int(stamp[0]), int(stamp[1])
-            else:
-                st = path.stat()
-                mtime_ns, size = st.st_mtime_ns, st.st_size
+            args = ReadFileArgs.model_validate_json(raw_arguments or "{}")
+            if args.column != 1:
+                return None
+            path = (self._root / args.path).resolve()
+            st = path.stat()
+            if not path.is_file():
+                return None
         except Exception:
             return None
-        column = args.get("column") or 1
-        if not isinstance(column, int) or column > 1:
-            return None
-        offset = args.get("offset") or 1
-        limit = args.get("limit")
-        if not isinstance(offset, int) or not (limit is None or isinstance(limit, int)):
-            return None
         return (
-            ReadRequest(resolved_path=str(path), offset=offset, limit=limit, column=column),
-            FileStamp(mtime_ns=mtime_ns, size=size),
+            ReadRequest(str(path), args.offset, args.limit, args.column),
+            FileStamp(st.st_mtime_ns, st.st_size, ctime_ns=st.st_ctime_ns),
         )
 
     def inspect_read_visibility(
@@ -73,47 +67,28 @@ class WorkspaceState:
         is_in_context: Callable[[str], bool],
     ) -> ReadVisibility:
         """分别判定磁盘快照有效性（disk_valid）与模型上下文可见性（in_context）。"""
-        if req.column > 1:
+        if req.column != 1 or req.offset < 1 or (req.limit is not None and req.limit < 1):
             return ReadVisibility(disk_valid=False, in_context=False)
-        pair = stamp.as_pair()
-        exact_key = (req.resolved_path, req.offset, req.limit)
-        cached = self._read_cache.get(exact_key)
-        if cached is not None and cached[:2] == pair:
-            live = bool(is_in_context(cached[2]))
-            return ReadVisibility(
+        stale_context: ReadVisibility | None = None
+        for (path, offset, limit), (saved_stamp, call_id, end, total) in self._read_cache.items():
+            if path != req.resolved_path or saved_stamp != stamp or offset > req.offset:
+                continue
+            # 不能把输出截断、请求越过 EOF 或未实际交付的行当成已读。
+            if req.offset > total:
+                continue
+            requested_end = total if req.limit is None else min(total, req.offset + req.limit - 1)
+            if requested_end > end:
+                continue
+            vis = ReadVisibility(
                 disk_valid=True,
-                in_context=live,
-                call_id=cached[2],
-                is_subrange=False,
+                in_context=bool(is_in_context(call_id)),
+                call_id=call_id,
+                is_subrange=(offset, limit) != (req.offset, req.limit),
             )
-
-        req_end = None if req.limit is None else (req.offset + req.limit - 1)
-        disk_matched_stale_ctx: tuple[str, bool] | None = None
-        for (c_path, c_offset, c_limit), (c_mtime, c_size, c_call_id) in self._read_cache.items():
-            if c_path != req.resolved_path or (c_mtime, c_size) != pair:
-                continue
-            if c_offset > req.offset:
-                continue
-            if c_limit is not None and (req_end is None or req_end > (c_offset + c_limit - 1)):
-                continue
-            if is_in_context(c_call_id):
-                return ReadVisibility(
-                    disk_valid=True,
-                    in_context=True,
-                    call_id=c_call_id,
-                    is_subrange=True,
-                )
-            if disk_matched_stale_ctx is None:
-                disk_matched_stale_ctx = (c_call_id, True)
-
-        if disk_matched_stale_ctx is not None:
-            return ReadVisibility(
-                disk_valid=True,
-                in_context=False,
-                call_id=disk_matched_stale_ctx[0],
-                is_subrange=disk_matched_stale_ctx[1],
-            )
-        return ReadVisibility(disk_valid=False, in_context=False)
+            if vis.in_context:
+                return vis
+            stale_context = vis
+        return stale_context or ReadVisibility(disk_valid=False, in_context=False)
 
     def lookup_read_cache(
         self,
@@ -128,13 +103,14 @@ class WorkspaceState:
             return CacheHit(call_id=vis.call_id, is_subrange=vis.is_subrange)
         return None
 
-    def record_read_cache(self, req: ReadRequest, stamp: FileStamp, call_id: str) -> None:
-        if req.column > 1:
+    def record_read_cache(
+        self, req: ReadRequest, stamp: FileStamp, call_id: str, *,
+        range_end: int, total_lines: int,
+    ) -> None:
+        if req.column != 1 or not (req.offset <= range_end <= total_lines):
             return
         self._read_cache[(req.resolved_path, req.offset, req.limit)] = (
-            stamp.mtime_ns,
-            stamp.size,
-            call_id,
+            stamp, call_id, range_end, total_lines,
         )
 
     def invalidate_paths(self, paths: Iterable[Path | str]) -> None:
@@ -178,7 +154,7 @@ class WorkspaceState:
         drop_ids = set(call_ids)
         if not drop_ids or not self._read_cache:
             return
-        for key in [k for k, v in self._read_cache.items() if v[2] in drop_ids]:
+        for key in [k for k, v in self._read_cache.items() if v[1] in drop_ids]:
             self._read_cache.pop(key, None)
 
     def clear_read_cache(self) -> None:

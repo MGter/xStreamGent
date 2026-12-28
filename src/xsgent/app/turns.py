@@ -832,7 +832,7 @@ async def run_agent_turn_unlocked(
     finally:
         printer.finish(completed=completed)  # 收掉状态行、出错或被取消时也收好行尾
         try:
-            if completed and session.title is None:
+            if completed and session.title is None and max_budget_usd is None:
                 title_model = resolve_aux_model(settings, "title", fallback=model)
                 title_llm: Any = None
                 try:

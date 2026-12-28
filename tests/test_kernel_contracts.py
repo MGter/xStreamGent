@@ -63,8 +63,8 @@ def test_workspace_state_separates_disk_valid_and_in_context(tmp_path: Path) -> 
     assert req_a is not None and stamp_a is not None
     assert req_b is not None and stamp_b is not None
 
-    ws.record_read_cache(req_a, stamp_a, "call_a")
-    ws.record_read_cache(req_b, stamp_b, "call_b")
+    ws.record_read_cache(req_a, stamp_a, "call_a", range_end=1, total_lines=1)
+    ws.record_read_cache(req_b, stamp_b, "call_b", range_end=20, total_lines=20)
 
     # 1. 磁盘未改，但上下文已被压缩淘汰 -> disk_valid=True, in_context=False -> 禁止短路
     vis_evicted = ws.inspect_read_visibility(req_a, stamp_a, is_in_context=lambda _: False)

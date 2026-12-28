@@ -14,7 +14,6 @@ import signal
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Protocol
 
 from xsgent.agent.permissions import SandboxMode
@@ -63,7 +62,9 @@ class CheckRunner(Protocol):
         """执行一次检查并返回结构化原始结果。"""
         ...
 
-    async def probe_version(self, name: str, prefix: Sequence[str], root: Path) -> str | None:
+    async def probe_version(
+        self, name: str, prefix: Sequence[str], context: ToolContext
+    ) -> str | None:
         """探测工具版本，用于基线可比性标识。"""
         ...
 
@@ -203,27 +204,16 @@ class SandboxedRunner:
                 )
         return raw
 
-    async def probe_version(self, name: str, prefix: Sequence[str], root: Path) -> str | None:
-        """运行 ``<tool> --version`` 获取版本字符串，失败返回 None。"""
-        del name
+    async def probe_version(
+        self, name: str, prefix: Sequence[str], context: ToolContext
+    ) -> str | None:
+        """版本探测与正式检查走同一受控执行路径；失败仅表示版本未知。"""
         if not prefix:
             return None
-        argv = [*prefix, "--version"]
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=root,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                **_spawn_options(),  # type: ignore[arg-type]
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
-        except (OSError, TimeoutError):
+        raw = await self.run(
+            ExecSpec(f"{name}:version", name, [*prefix, "--version"], 10.0), context
+        )
+        if raw.exit_code != 0 or raw.error or raw.denied or raw.timed_out or raw.missing:
             return None
-        if proc.returncode != 0:
-            return None
-        text = _decode(stdout).strip() or _decode(stderr).strip()
-        if not text:
-            return None
-        return text.splitlines()[0].strip()[:120]
+        text = raw.stdout.strip() or raw.stderr.strip()
+        return text.splitlines()[0].strip()[:120] if text else None

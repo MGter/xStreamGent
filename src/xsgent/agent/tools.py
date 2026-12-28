@@ -883,6 +883,12 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
             "file_version": version or None,
             "range_start": range_start,
             "range_end": range_end,
+            "total_lines": total,
+            # legacy/observe 会截断长行；enforce 会给出列续读。均不得宣称整行完整。
+            "complete_lines": (
+                not stale_read and args.column == 1 and next_col is None
+                and "…[本行共 " not in result and "...[输出过长，已截断" not in result
+            ),
             "delivered_chars": len(result),
             "sent_tokens_est": estimate_tokens(result),
             "truncated": bool(truncated),

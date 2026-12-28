@@ -42,6 +42,7 @@ from xsgent.agent.toolchain.contract import (
     ExecutionState,
     IssueChange,
     TestFailureIssue,
+    Verdict,
     aggregate_coverage,
     aggregate_execution,
     aggregate_verdict,
@@ -176,13 +177,14 @@ async def _plan_checks(
     mode: Literal["diagnose", "verify"],
     request: DiagnoseRequest | VerifyRequest,
     *,
-    root: Path,
+    context: ToolContext,
     runner: CheckRunner,
     command_lookup: CommandLookup | None,
     versions: dict[str, str] | None,
     changed_files: list[str],
 ) -> tuple[list[PlannedCheck], list[CheckResult]]:
     """根据项目配置与请求构造检查计划与不支持项。"""
+    root = context.root
     requested = request.adapters if isinstance(request, DiagnoseRequest) else request.checks
     include_tests = mode == "verify"
     custom_adapters = load_custom_adapters(root)
@@ -235,7 +237,7 @@ async def _plan_checks(
             version = versions[source]
         else:
             try:
-                version = await runner.probe_version(source, prefix or [], root) or "unknown"
+                version = await runner.probe_version(source, prefix or [], context) or "unknown"
             except Exception:  # 版本探测失败不阻断检查，只降级为 unknown
                 version = "unknown"
         run_targets: list[str] | None = None
@@ -624,10 +626,11 @@ async def _run_pipeline(
     else:
         changed_files = git_changed_files(root)
     changed_set = set(changed_files)
+    snapshot_before = compute_snapshot(root)
     planned, unsupported_checks = await _plan_checks(
         mode,
         request,
-        root=root,
+        context=context,
         runner=effective_runner,
         command_lookup=command_lookup,
         versions=versions,
@@ -643,7 +646,16 @@ async def _run_pipeline(
         issues_all.extend(parsed_issues)
         evidence_blocks.append(_raw_evidence_block(plan, raw))
 
-    snapshot = compute_snapshot(root)
+    snapshot_after = compute_snapshot(root)
+    snapshot_changed = snapshot_before != snapshot_after
+    snapshot = snapshot_before
+    if snapshot_changed:
+        # 结果不可绑定到可能已变化的候选；保留诊断供调查，但不更新基线或允许验收。
+        checks = [check.model_copy(update={
+            "coverage": Coverage.PARTIAL,
+            "detail": f"{check.detail}；检查期间候选发生变化，需重新验证",
+            "error_kind": check.error_kind or "stale_snapshot",
+        }) for check in checks]
     adapters_versions: list[tuple[str, str]] = [(plan.source, plan.version) for plan in planned]
     adapters_versions.extend((check.source, "unsupported") for check in unsupported_checks)
     scope_spec = _scope_spec(mode, request)
@@ -675,7 +687,11 @@ async def _run_pipeline(
         coverage=coverage,
         inconsistent=inconsistent,
     )
+    if snapshot_changed:
+        verdict = Verdict.UNKNOWN
     notes = _collect_notes(checks, issues_all, delta_notes=delta.notes)
+    if snapshot_changed:
+        notes.append(f"候选快照在检查期间变化：{snapshot_before} → {snapshot_after}；结论未知")
     next_actions = _build_next_actions(
         checks,
         issues_all,

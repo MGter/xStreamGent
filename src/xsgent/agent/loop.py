@@ -234,9 +234,12 @@ from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数�
 )
 from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
 from xsgent.llm import (  # 模型客户端和流式事件类型
+    ACTIVE_SPEND_BUDGET,
     LLM,
     AssistantTurn,
+    BudgetLimitError,
     ReasoningDelta,
+    SpendBudget,
     TextDelta,
     TokenUsage,
     ToolCall,
@@ -1159,7 +1162,7 @@ class Agent:
         auto_review: AutoReviewRuntime | None = None,  # 实验性 auto 预设的 LLM 评审器运行时
         ask_service: AskService | None = None,  # 交互式提问服务（None 视为不支持）
         max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
-        max_budget_usd: float | None = None,  # 单回合费用硬上限（美元），超限优雅熔断
+        max_budget_usd: float | None = None,  # 本次运行累计已知 USD 费用熔断而非账单硬上限
         model_price: Any | None = None,  # 当前模型价格表，用于累计本回合费用
         subagent_max_turns: int | None = None,  # 一次性子代理单回合上限（None 继承 max_turns）
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算/真实 Token）
@@ -2767,8 +2770,11 @@ class Agent:
 
     @staticmethod
     def _turn_error_status(exc: BaseException) -> tuple[TurnStatus, str]:
-        if isinstance(exc, AgentError) and exc.status is not None:
-            return exc.status, exc.error_code or exc.status.value.upper()
+        if isinstance(exc, AgentError) and (exc.status is not None or exc.error_code is not None):
+            status = exc.status or TurnStatus.ERROR
+            return status, exc.error_code or status.value.upper()
+        if isinstance(exc, BudgetLimitError):
+            return TurnStatus.MAX_TURNS, exc.error_code
         return TurnStatus.ERROR, type(exc).__name__
 
     def _harness_dict(self, session: Session) -> dict[str, Any]:
@@ -2958,6 +2964,15 @@ class Agent:
             )
         claim_outcome: TurnOutcome = "failed"
         text = ""
+        budget_token = None
+        if ACTIVE_SPEND_BUDGET.get() is None and self._max_budget_usd is not None:
+            from xsgent.agent.cost import calculate_cost
+
+            budget_token = ACTIVE_SPEND_BUDGET.set(SpendBudget(
+                self._max_budget_usd, lambda usage, price: calculate_cost(usage, price).total_cost,
+                self._model_price,
+            ))
+        self._turn_cost_usd = 0.0
         try:
             if session.depth == 0:
                 engine = self._ensure_branch_engine(session)
@@ -2995,6 +3010,10 @@ class Agent:
                         self._branch_engine.token_budget,
                         self._branch_engine.mode_default_context,
                     ) = prior_engine_cfg
+            budget = ACTIVE_SPEND_BUDGET.get()
+            if budget is not None and (budget.unknown or budget.spent > budget.limit):
+                raise AgentError(budget.message(), status=TurnStatus.MAX_TURNS,
+                                 error_code="BUDGET_EXCEEDED")
             claim_outcome = "completed"
         except asyncio.CancelledError:
             turn_status = TurnStatus.CANCELLED
@@ -3015,6 +3034,11 @@ class Agent:
             )
             raise
         finally:
+            if budget_token is not None:
+                budget = ACTIVE_SPEND_BUDGET.get()
+                if budget is not None:
+                    self._turn_cost_usd = budget.spent
+                ACTIVE_SPEND_BUDGET.reset(budget_token)
             if claim is not None:
                 session.finish_turn(claim.turn_id, outcome=claim_outcome)
             turn_did_edit = self._turn_did_edit
@@ -3688,7 +3712,6 @@ class Agent:
             )
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
             self._turns_used = 0
-            self._turn_cost_usd = 0.0
             for _ in range(self._max_turns):
                 from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
@@ -3860,14 +3883,37 @@ class Agent:
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
                 ctx_started = time.monotonic()
                 self._sync_file_state_hint(session)
+                # 配置是裁剪目标；仅对目录确认的真实窗口实施估算后的硬保护，避免
+                # 估算器偏差把未知窗口上的请求误拒绝。Schema 和输出额度也占窗口。
+                model_window = getattr(self._llm, "context_window", None)
+                known_window = (
+                    model_window if isinstance(model_window, int) and model_window > 0 else None
+                )
+                reserve_tokens = 0
+                if known_window is not None:
+                    reserve_tokens = self._tools_meta(tools)[2] + int(
+                        getattr(self._llm, "output_token_reserve", 1024)
+                    )
                 trimmed = self._context_pipeline.assemble(
                     system_prompt,
                     session.messages,
-                    max_tokens=self._max_context_tokens,
+                    max_tokens=min(self._max_context_tokens, known_window)
+                    if known_window is not None else self._max_context_tokens,
+                    reserve_tokens=reserve_tokens,
                     supports_vision=self._supports_vision,
                     model_name=self._model or session.model or "",
                 )
                 request_messages = trimmed.messages
+                if trimmed.budget_exceeded:
+                    if known_window is not None and trimmed.estimated_tokens > known_window:
+                        raise AgentError(
+                            f"上下文估算 {trimmed.estimated_tokens} Token（含工具及输出预留）"
+                            f"超过模型窗口 {known_window}；不可裁剪内容已保留，"
+                            "请缩小输入或更换模型。",
+                            error_code="CONTEXT_BUDGET_EXCEEDED",
+                        )
+                    if not notified_trim:
+                        self._on_notice("不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。")
                 if trimmed.dropped_images and not notified_vision_drop:
                     target = self._model or session.model or "当前模型"
                     self._on_notice(
@@ -3963,6 +4009,16 @@ class Agent:
 
                 # 把模型回复记入会话历史（同时落盘）
                 session.append_message(assistant_message(turn))
+                budget = ACTIVE_SPEND_BUDGET.get()
+                if budget is not None and (
+                    budget.unknown or budget.spent > budget.limit
+                    or (turn.tool_calls and budget.spent >= budget.limit)
+                ):
+                    for call in turn.tool_calls:
+                        session.append_message({"role": "tool", "tool_call_id": call.id,
+                                                "content": "未执行：本次运行费用预算已耗尽。"})
+                    raise AgentError(budget.message(), status=TurnStatus.MAX_TURNS,
+                                     error_code="BUDGET_EXCEEDED")
 
                 finish_reason = self._last_finish_reason
                 if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
@@ -4783,6 +4839,14 @@ class Agent:
         started = time.monotonic()
         self._sync_live_effort(session)
         step_effort, enforce_effort = self._maybe_record_effort_policy(session, step)
+        budget = ACTIVE_SPEND_BUDGET.get()
+        if budget is not None:
+            budget.ensure_available()
+            if not isinstance(self._llm, LLM):
+                budget.price_for(
+                    self._model or getattr(self._llm, "model_name", None), self._model_price
+                )
+        actual_effort = step_effort if enforce_effort else self._reasoning_effort
         gap_key = session.id if session is not None else (session_id or "__default__")
         prev_done_mono = self._last_llm_done_mono.get(gap_key)
         gap_ms = (
@@ -4877,7 +4941,7 @@ class Agent:
                         "model": model,
                         "protocol": protocol,
                         "provider": provider,
-                        "reasoning_effort": self._reasoning_effort,
+                        "reasoning_effort": actual_effort,
                         "status": "cancelled",
                         "http_status": None,
                         "error_kind": "hard_steer",
@@ -4921,7 +4985,7 @@ class Agent:
                         "model": model,
                         "protocol": protocol,
                         "provider": provider,
-                        "reasoning_effort": self._reasoning_effort,
+                        "reasoning_effort": actual_effort,
                         "status": "cancelled",
                         "http_status": None,
                         "error_kind": "cancelled",
@@ -4968,7 +5032,7 @@ class Agent:
                         "model": model,
                         "protocol": protocol,
                         "provider": provider,
-                        "reasoning_effort": self._reasoning_effort,
+                        "reasoning_effort": actual_effort,
                         "status": "error",
                         "http_status": http_status if isinstance(http_status, int) else None,
                         "error_kind": classify_error(exc).value,
@@ -5050,7 +5114,7 @@ class Agent:
                     "model": model,
                     "protocol": protocol,
                     "provider": provider,
-                    "reasoning_effort": self._reasoning_effort,
+                    "reasoning_effort": actual_effort,
                     "status": "ok",
                     "http_status": None,
                     "error_kind": None,
@@ -5100,21 +5164,13 @@ class Agent:
         self._turns_used += 1
         if usage is not None:
             self._on_step_usage(usage, elapsed)
-            if self._model_price is not None:
-                from xsgent.agent.cost import calculate_cost
-
-                self._turn_cost_usd += calculate_cost(usage, self._model_price).total_cost
-        if (
-            self._max_budget_usd is not None
-            and self._turn_cost_usd >= self._max_budget_usd
-            and turn.tool_calls
-        ):
-            raise AgentError(
-                f"已达到单回合费用上限 ${self._max_budget_usd:.4f}"
-                f"（当前累计 ${self._turn_cost_usd:.4f}），停止执行。",
-                status=TurnStatus.MAX_TURNS,
-                error_code="BUDGET_EXCEEDED",
-            )
+        if budget is not None:
+            if not isinstance(self._llm, LLM):
+                price = budget.price_for(
+                    self._model or getattr(self._llm, "model_name", None), self._model_price
+                )
+                budget.charge(usage, price)
+            self._turn_cost_usd = budget.spent
         return turn, usage
 
     async def _collect_turn_inner(
@@ -5168,8 +5224,11 @@ class Agent:
                 remaining = provider_fn()
                 if remaining is not None:
                     guard_kwargs["remaining_seconds"] = remaining
-        if enforce_effort:
-            guard_kwargs["reasoning_effort"] = step_effort
+        if enforce_effort or isinstance(self._llm, LLM):
+            # 即使调频关闭也显式传入 Agent 的基准档位，避免共享模型池被其他 Agent 改档。
+            guard_kwargs["reasoning_effort"] = (
+                step_effort if enforce_effort else self._reasoning_effort
+            )
         if guard_kwargs:
             import inspect
 
@@ -5195,48 +5254,53 @@ class Agent:
             if guard_kwargs
             else self._llm.stream_turn(messages, tools=tools)
         )
-        async for event in stream:
-            if isinstance(event, TextDelta):  # 文本增量
-                now = time.monotonic()
-                if first_token_at is None:
-                    first_token_at = now
-                if not responded:
-                    first_text_at = now
-                    _log.debug("模型首字延迟 %.2fs", now - started)
-                    responded = True
-                    self._emit_status(StatusPhase.RESPONDING, "")
-                    self._emit_activity(StatusActivity.RESPONDING, "")
-                update_down(event.text)
-                self._on_text(event.text)  # 交给回调立即打印
-            elif isinstance(event, ReasoningDelta):  # 推理模型的思考过程（不回传模型）
-                now = time.monotonic()
-                if first_token_at is None:
-                    first_token_at = now
-                if first_reasoning_at is None:
-                    first_reasoning_at = now
-                update_down(event.text)
-                self._on_reasoning(event.text)
-            elif isinstance(event, ToolCallDelta):  # 纯工具调用时也要切分思考与生成耗时
-                now = time.monotonic()
-                if first_token_at is None:
-                    first_token_at = now
-                if first_tool_at is None:
-                    first_tool_at = now
-            elif isinstance(event, TurnComplete):  # 这一轮结束
-                complete = event
-                if self._branch_id != "trunk" and self._branch_engine is not None:
-                    with contextlib.suppress(BranchControlError):
-                        self._branch_engine.trace.model(
-                            self._branch_engine.resolve(self._branch_id).snapshot,
-                            getattr(self._llm, "model_name", None) or self._model,
-                            event.turn.response_model,
+        try:
+            async for event in stream:
+                if isinstance(event, TextDelta):  # 文本增量
+                    now = time.monotonic()
+                    if first_token_at is None:
+                        first_token_at = now
+                    if not responded:
+                        first_text_at = now
+                        _log.debug("模型首字延迟 %.2fs", now - started)
+                        responded = True
+                        self._emit_status(StatusPhase.RESPONDING, "")
+                        self._emit_activity(StatusActivity.RESPONDING, "")
+                    update_down(event.text)
+                    self._on_text(event.text)  # 交给回调立即打印
+                elif isinstance(event, ReasoningDelta):  # 推理模型的思考过程（不回传模型）
+                    now = time.monotonic()
+                    if first_token_at is None:
+                        first_token_at = now
+                    if first_reasoning_at is None:
+                        first_reasoning_at = now
+                    update_down(event.text)
+                    self._on_reasoning(event.text)
+                elif isinstance(event, ToolCallDelta):  # 纯工具调用时也要切分思考与生成耗时
+                    now = time.monotonic()
+                    if first_token_at is None:
+                        first_token_at = now
+                    if first_tool_at is None:
+                        first_tool_at = now
+                elif isinstance(event, TurnComplete):  # 这一轮结束
+                    complete = event
+                    if self._branch_id != "trunk" and self._branch_engine is not None:
+                        with contextlib.suppress(BranchControlError):
+                            self._branch_engine.trace.model(
+                                self._branch_engine.resolve(self._branch_id).snapshot,
+                                getattr(self._llm, "model_name", None) or self._model,
+                                event.turn.response_model,
+                            )
+                    if event.turn.reasoning:
+                        _log.debug(
+                            "模型思考过程 %d 字：%s",
+                            len(event.turn.reasoning),
+                            preview(event.turn.reasoning, 200),
                         )
-                if event.turn.reasoning:
-                    _log.debug(
-                        "模型思考过程 %d 字：%s",
-                        len(event.turn.reasoning),
-                        preview(event.turn.reasoning, 200),
-                    )
+        finally:
+            close_stream = getattr(stream, "aclose", None)
+            if close_stream is not None:
+                await close_stream()
         if timings is not None:
             finished = time.monotonic()
             output_candidates = [t for t in (first_text_at, first_tool_at) if t is not None]
@@ -5483,7 +5547,9 @@ class Agent:
                     if target not in self._turn_edited_paths:
                         self._turn_edited_paths.append(target)
             self._budget.record_tool_outcome(
-                call.name, failed=meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED)
+                call.name, failed=meta.status not in (
+                    ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED
+                )
             )
             if meta.cmd is not None:
                 acc.command_calls += 1
