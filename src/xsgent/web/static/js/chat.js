@@ -651,6 +651,42 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
         onclick: () => openImageLightbox(url),
       }, h("img", { src: url, alt: `附图 ${idx + 1}`, loading: "lazy" }))))
     : null;
+  const files = user && Array.isArray(item.files) && item.files.length
+    ? h("div.user-files", {}, ...item.files.map((f) => {
+        const uploadName = f.uploadName || "";
+        const canDownload = Boolean(uploadName && chat?.session);
+        const sizeText = f.sizeText || (f.size ? formatSize(Number(f.size)) : "");
+        const titleParts = [f.name || "文件"];
+        if (f.path) titleParts.push(f.path);
+        if (canDownload) titleParts.push("点击下载");
+        const tag = canDownload
+          ? "a.attach-chip.attach-file.user-file-chip"
+          : "div.attach-chip.attach-file.user-file-chip";
+        const attrs = canDownload
+          ? {
+              href: `/api/chat-upload?session=${encodeURIComponent(chat.session)}&name=${encodeURIComponent(uploadName)}`,
+              download: f.name || uploadName,
+              title: titleParts.join("\n"),
+            }
+          : { title: titleParts.join("\n") };
+        return h(
+          tag,
+          attrs,
+          h("span.attach-file-icon", {}, icon("file")),
+          h(
+            "span.attach-file-meta",
+            {},
+            h("span.attach-name", {}, f.name || "文件"),
+            h(
+              "span.attach-sub",
+              {},
+              sizeText || (f.inline ? "文本" : "附件"),
+              f.inline ? h("span.attach-inline-badge", {}, "内联") : null
+            )
+          )
+        );
+      }))
+    : null;
   if (user && !item.text) {
     body.hidden = true;
     bubbleWrap.hidden = true;
@@ -666,7 +702,7 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
       ? h("time.msg-time", { datetime: timeInfo.iso, title: timeInfo.full }, timeInfo.label)
       : null
   );
-  const msgCol = h("div.msg-col", {}, header, images, bubbleWrap, foot);
+  const msgCol = h("div.msg-col", {}, header, images, files, bubbleWrap, foot);
   return user
     ? h("article.user", {}, msgCol, avatarBtn)
     : h("article.assistant", {}, avatarBtn, msgCol);

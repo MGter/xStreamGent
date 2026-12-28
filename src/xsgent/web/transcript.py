@@ -27,7 +27,7 @@ from xsgent.app.view.formatting import (
     prettify_arguments,
     split_numbered_lines,
 )
-from xsgent.attachments import extract_message_parts
+from xsgent.attachments import extract_file_attachments, extract_message_parts
 from xsgent.llm import TokenUsage, ToolCall
 from xsgent.status import (
     StatusActivity,
@@ -205,6 +205,7 @@ def replay_items(
     tool_durations_ms: Mapping[str, int] | None = None,
     default_model: str = "",
     permission_label: str = "",
+    session_id: str = "",
 ) -> list[Item]:
     """历史消息 → 条目；id 由消息序号决定，重复调用结果稳定。"""
     items: list[Item] = []
@@ -264,7 +265,10 @@ def replay_items(
                 last_assistant_in_turn.data["ratable"] = True
                 last_assistant_in_turn = None
             flush_turn_usage()
-            payload: dict[str, Any] = {"name": user_name, "text": display_text}
+            clean_text, parsed_files = extract_file_attachments(
+                display_text, session_id=session_id
+            )
+            payload: dict[str, Any] = {"name": user_name, "text": clean_text}
             raw_idx = raw_index_fn(index) if raw_index_fn is not None else index
             if timestamp_for_raw_fn is not None and raw_idx is not None:
                 msg_at = timestamp_for_raw_fn(raw_idx)
@@ -272,6 +276,8 @@ def replay_items(
                     payload["at"] = msg_at
             if images:
                 payload["images"] = images
+            if parsed_files:
+                payload["files"] = parsed_files
             items.append(Item(f"m{index}", "user", payload, message=message))
         elif role == "assistant" and text:
             item_data: dict[str, Any] = {"name": agent_name, "text": text}
@@ -408,6 +414,7 @@ class WebRenderer:
             tool_durations_ms=session.tool_durations_ms,
             default_model=session.model or "",
             permission_label=session.permission.preset_name or session.permission.sandbox.value,
+            session_id=session.id,
         )
         if start:
             text = f"只显示最近 {len(messages) - start} 条消息（共 {len(messages)} 条历史）。"
@@ -501,12 +508,20 @@ class WebRenderer:
         self._model = model if model is not None else self._model
         self._permission = permission if permission is not None else self._permission
 
-    def user(self, message: str, *, images: Sequence[str] = ()) -> None:
+    def user(
+        self,
+        message: str,
+        *,
+        images: Sequence[str] = (),
+        files: Sequence[Mapping[str, Any]] = (),
+    ) -> None:
         self._stream = None
         self._usage = None
         data: dict[str, Any] = {"name": self.user_name, "text": message, "at": _now_iso()}
         if images:
             data["images"] = list(images)
+        if files:
+            data["files"] = [dict(f) for f in files]
         self._add("user", data)
 
     def text(self, chunk: str) -> None:

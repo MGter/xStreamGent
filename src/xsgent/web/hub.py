@@ -82,6 +82,7 @@ from xsgent.app.view.display import (
 from xsgent.app.view.formatting import prettify_arguments, write_file_change
 from xsgent.attachments import (
     Attachment,
+    attachment_display_dict,
     extract_message_parts,
 )
 from xsgent.config import (
@@ -93,6 +94,7 @@ from xsgent.config import (
     find_model_price,
     model_display,
     resolve_model,
+    xsgent_home,
 )
 from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.llm import LLMError, ToolCall, is_model_configured
@@ -1625,8 +1627,10 @@ class Hub:
         if change is not None:
             self._apply_external(view, change)
         images = [a.data_url for a in attachments if a.kind == "image" and a.data_url]
-        renderer.user(question, images=images)
+        files = [attachment_display_dict(a) for a in attachments if a.kind == "file"]
+        renderer.user(question, images=images, files=files)
         try:
+            uploads_dir = xsgent_home() / "uploads" / view.session.id
             registry = workspace_registry(
                 view.root,
                 command_timeout=self.settings.command_timeout_seconds,
@@ -1634,6 +1638,7 @@ class Hub:
                 provider=self._provider_for(view.root),
                 web_search=self.settings.web_search,
                 additional_roots=self.settings.additional_dirs,
+                readonly_roots=(uploads_dir,),
             )
             turn_kwargs = swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context)
             if read_only_turn:

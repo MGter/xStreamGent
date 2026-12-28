@@ -83,6 +83,7 @@ def workspace_registry(
     provider: SandboxProvider | None = None,
     web_search: WebSearchConfig | None = None,
     additional_roots: tuple[Path, ...] = (),
+    readonly_roots: tuple[Path, ...] = (),
 ) -> ToolRegistry:
     workspace = workspace_for(root)
     if workspace is not None:
@@ -100,6 +101,7 @@ def workspace_registry(
             provider=provider,
             web_search=web_search,
             additional_roots=additional_roots,
+            readonly_roots=readonly_roots,
         )
     return build_default_registry(
         root,
@@ -107,4 +109,5 @@ def workspace_registry(
         provider=provider,
         web_search=web_search,
         additional_roots=additional_roots,
+        readonly_roots=readonly_roots,
     )

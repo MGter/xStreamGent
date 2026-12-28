@@ -3330,6 +3330,7 @@ class XsgentApp(App[None]):
                 provider=self._provider_for(view.root),
                 web_search=self._settings.web_search,
                 additional_roots=self._settings.additional_dirs,
+                readonly_roots=(self._session_uploads_dir(view),),
             )
             turn_kwargs = swarm_kwargs(swarm_workers, budget=swarm_budget, context=swarm_context)
             if read_only_turn:

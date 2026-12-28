@@ -29,6 +29,7 @@ import json  # 序列化/解析 JSONL 的每一行
 import os  # 原子追加写与租约文件
 import re  # 校验会话 id 的格式
 import secrets  # 生成随机的会话 id 后缀
+import shutil
 import socket  # 写入者身份里的主机名
 import sys  # 按平台选文件锁实现
 import tempfile  # 判断 /tmp 等临时工作区
@@ -3472,6 +3473,26 @@ def _paired_history(messages: list[ChatCompletionMessageParam]) -> list[ChatComp
     return cleaned
 
 
+def _copy_session_uploads(source_id: str, target_id: str) -> None:
+    """分支会话时把原会话的上传附件硬链接（跨分区则复制）到新会话目录。"""
+    src_dir = xsgent_home() / "uploads" / source_id
+    if not src_dir.is_dir():
+        return
+    dst_dir = xsgent_home() / "uploads" / target_id
+    for entry in src_dir.iterdir():
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        target = dst_dir / entry.name
+        if target.exists():
+            continue
+        try:
+            os.link(entry, target)
+        except OSError:
+            with contextlib.suppress(OSError):
+                shutil.copy2(entry, target)
+
+
 def fork_session(source: Session, upto: int, *, cwd: Path | None = None) -> Session:
     """从 source 的前 upto 条（逻辑）消息分出一个独立的新会话。
 
@@ -3500,6 +3521,8 @@ def fork_session(source: Session, upto: int, *, cwd: Path | None = None) -> Sess
         raw_idx = source.raw_index_for(idx)
         msg_at = source.message_timestamp_for(raw_idx) if raw_idx is not None else None
         fork.append_message(message, at=msg_at)
+    if source.store is not None:
+        _copy_session_uploads(source.id, fork.id)
     base = source.title or source.id
     with contextlib.suppress(SessionError, ValueError):
         fork.set_title(f"⑂ {base}")

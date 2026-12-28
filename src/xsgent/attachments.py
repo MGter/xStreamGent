@@ -393,6 +393,84 @@ def attachment_from_path(
     )
 
 
+def attachment_display_dict(attachment: Attachment) -> dict[str, Any]:
+    """供前端气泡展示的文件附件轻量元数据。"""
+    data: dict[str, Any] = {
+        "name": attachment.name,
+        "size": attachment.size,
+        "sizeText": format_size(attachment.size) if attachment.size > 0 else "",
+        "mediaType": attachment.media_type,
+        "inline": attachment.text_content is not None,
+        "path": attachment.path or "",
+        "uploadName": attachment.upload_name or "",
+    }
+    return data
+
+
+_FILE_BLOCK_RE = re.compile(
+    r"\[附件文件：(?P<header>[^\]\n]+)\](?:\n```\n[\s\S]*?\n```)?",
+)
+_SIZE_TAIL_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)$")
+
+
+def _parse_file_header(header: str, *, session_id: str = "") -> dict[str, Any]:
+    raw = header.strip()
+    raw = raw.removesuffix("，请按需使用工具读取或分析").strip()
+    name = raw
+    path = ""
+    size_text = ""
+    if raw.endswith("）") and "（" in raw:
+        idx = raw.rfind("（")
+        name = raw[:idx].strip() or raw
+        meta = raw[idx + 1 : -1].strip()
+        if meta.startswith("路径："):
+            rest = meta.removeprefix("路径：").strip()
+            if "，" in rest:
+                maybe_path, maybe_size = rest.rsplit("，", 1)
+                if _SIZE_TAIL_RE.fullmatch(maybe_size.strip()):
+                    path = maybe_path.strip()
+                    size_text = maybe_size.strip()
+                else:
+                    path = rest
+            else:
+                path = rest
+        elif _SIZE_TAIL_RE.fullmatch(meta):
+            size_text = meta
+    upload_name = ""
+    if path:
+        p = Path(path)
+        if p.parent.parent.name == "uploads" and (
+            not session_id or p.parent.name == session_id
+        ):
+            upload_name = p.name
+    return {
+        "name": name,
+        "path": path,
+        "sizeText": size_text,
+        "uploadName": upload_name,
+    }
+
+
+def extract_file_attachments(
+    text: str, *, session_id: str = ""
+) -> tuple[str, list[dict[str, Any]]]:
+    """从用户消息文本中剥离 ``[附件文件：...]`` 块，返回 ``(纯净用户文本, 文件列表)``。"""
+    if "[附件文件：" not in text:
+        return text, []
+    files: list[dict[str, Any]] = []
+    parts: list[str] = []
+    cursor = 0
+    for match in _FILE_BLOCK_RE.finditer(text):
+        parts.append(text[cursor : match.start()])
+        cursor = match.end()
+        info = _parse_file_header(match.group("header"), session_id=session_id)
+        info["inline"] = match.group(0).endswith("\n```")
+        files.append(info)
+    parts.append(text[cursor:])
+    cleaned = re.sub(r"\n{3,}", "\n\n", "".join(parts)).strip()
+    return cleaned, files
+
+
 def _format_file_block(attachment: Attachment) -> str:
     size_part = f"，{format_size(attachment.size)}" if attachment.size > 0 else ""
     path_part = f"（路径：{attachment.path}{size_part}）" if attachment.path else (

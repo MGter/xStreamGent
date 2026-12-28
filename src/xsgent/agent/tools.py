@@ -540,6 +540,7 @@ class ToolContext:
     root: Path  # 已经 resolve 过的工作目录绝对路径
     confine: bool = True  # True=只允许访问工作目录内；False=允许任意路径
     policy: SandboxExecutionPolicy | None = None
+    readonly_roots: tuple[Path, ...] = ()  # 仅放行只读工具的附加根（如会话上传附件目录）
     provider: SandboxProvider | None = None
     files: FileStateTracker | None = None  # 读写状态跟踪；None 表示不检查
     read_budget_mode: str = "off"  # 设计 0030 P0-3：off / observe / enforce
@@ -630,6 +631,12 @@ class ToolContext:
                     raise ToolError(f"额外的可写根不存在：{raw_root}")
                 if not root.is_dir():
                     raise ToolError(f"额外的可写根不是目录：{raw_root}")
+                allowed.append(root.resolve())
+        if not for_write and self.readonly_roots:
+            for raw_root in self.readonly_roots:
+                root = Path(os.path.abspath(raw_root))
+                if root.is_symlink() or not root.exists() or not root.is_dir():
+                    continue
                 allowed.append(root.resolve())
         if not any(resolved.is_relative_to(root) for root in allowed):
             raise ToolError(f"路径越界：{raw_path}，只能访问工作目录 {self.root} 内的文件")
@@ -1732,11 +1739,13 @@ class ToolRegistry:
         confine_to_root: bool = True,
         provider: SandboxProvider | None = None,
         additional_roots: tuple[Path, ...] = (),
+        readonly_roots: tuple[Path, ...] = (),
     ) -> None:
         # 固定工作目录和路径限制开关；逐调用策略在执行时传入
         self.root = root.resolve()
         # 保留原始绝对路径（不 resolve）：符号链接额外根要由校验函数拒绝
         self.additional_roots = tuple(Path(os.path.abspath(r)) for r in additional_roots)
+        self.readonly_roots = tuple(Path(os.path.abspath(r)) for r in readonly_roots)
         self.files = FileStateTracker()  # 读写状态跟踪（同一注册表内共享）
         self.context = ToolContext(
             root=self.root,
@@ -1750,6 +1759,7 @@ class ToolRegistry:
                 workspace_root=self.root,
                 additional_writable_roots=self.additional_roots,
             ),
+            readonly_roots=self.readonly_roots,
             files=self.files,
         )
         self.provider = provider
@@ -1785,6 +1795,7 @@ class ToolRegistry:
             confine_to_root=self._confine_to_root,
             provider=self.provider,
             additional_roots=self.additional_roots,
+            readonly_roots=self.readonly_roots,
         )
         if new_root == self.root:
             clone.files = self.files
@@ -1957,6 +1968,7 @@ def build_default_registry(
     provider: SandboxProvider | None = None,
     web_search: WebSearchConfig | None = None,
     additional_roots: tuple[Path, ...] = (),
+    readonly_roots: tuple[Path, ...] = (),
 ) -> ToolRegistry:
     """创建带内置工具（读/写/编辑/命令/搜索）的注册表。
 
@@ -1967,6 +1979,7 @@ def build_default_registry(
         confine_to_root=confine_to_root,
         provider=provider,
         additional_roots=additional_roots,
+        readonly_roots=readonly_roots,
     )
 
     registry.register(

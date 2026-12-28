@@ -2425,6 +2425,10 @@ article.assistant .markdown blockquote {
 }
 
 article.user .user-images { justify-content: flex-end; margin: 0 0 6px; }
+.user-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; max-width: min(86%, 100%); }
+article.user .user-files { justify-content: flex-end; }
+.user-file-chip { text-decoration: none; color: inherit; transition: border-color .14s ease, background-color .14s ease; }
+a.user-file-chip:hover { border-color: color-mix(in srgb, var(--primary) 55%, var(--line)); background: var(--boost); }
 .body { overflow-wrap: anywhere; }
 .body.plain { white-space: pre-wrap; }
 .actions { display: flex; gap: 2px; opacity: 0; pointer-events: none; transition: opacity .14s ease; }

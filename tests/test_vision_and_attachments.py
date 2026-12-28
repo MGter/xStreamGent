@@ -386,3 +386,92 @@ async def test_tui_upload_button_and_attach_flow(tmp_path: Path, monkeypatch: An
 
     # 避免未使用警告
     assert isinstance(Session, type)
+
+
+def test_readonly_roots_allows_reading_uploads_but_denies_writing(tmp_path: Path) -> None:
+    """上传目录通过 readonly_roots 仅放行只读工具，写入仍受沙箱限制。"""
+    import asyncio
+
+    from xsgent.agent.tools import ToolError, build_default_registry
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    uploads = tmp_path / "uploads" / "sess-1"
+    uploads.mkdir(parents=True)
+    crash = uploads / "crash_file.log"
+    crash.write_text("segfault at 0xdeadbeef\n", encoding="utf-8")
+
+    registry = build_default_registry(ws, confine_to_root=True, readonly_roots=(uploads,))
+    read_tool = registry.get("read_file")
+    write_tool = registry.get("write_file")
+    assert read_tool is not None and write_tool is not None
+
+    out = asyncio.run(
+        read_tool.handler(read_tool.args_model(path=str(crash)), registry.context)
+    )
+    assert "segfault at 0xdeadbeef" in out
+
+    with pytest.raises(ToolError):
+        asyncio.run(
+            write_tool.handler(
+                write_tool.args_model(path=str(crash), content="tampered"),
+                registry.context,
+            )
+        )
+
+
+def test_extract_file_attachments_and_replay_structured_files(tmp_path: Path) -> None:
+    """历史回放应将 [附件文件：...] 块解析为结构化 files 列表并从正文剥离。"""
+    from xsgent.attachments import (
+        Attachment,
+        attachment_display_dict,
+        build_user_content,
+        extract_file_attachments,
+    )
+
+    uploads_dir = tmp_path / "uploads" / "sess-abc"
+    uploads_dir.mkdir(parents=True)
+    big = Attachment(
+        name="crash_file.bin",
+        media_type="application/octet-stream",
+        kind="file",
+        path=str(uploads_dir / "crash_file.bin"),
+        size=128 * 1024,
+        upload_name="crash_file.bin",
+    )
+    small = Attachment(
+        name="sysinfo.txt",
+        media_type="text/plain",
+        kind="file",
+        path=str(uploads_dir / "sysinfo.txt"),
+        size=18,
+        text_content="Linux kernel 6.8\n",
+        upload_name="sysinfo.txt",
+    )
+    content = build_user_content("帮我一起分析看看", [big, small])
+    assert isinstance(content, str)
+
+    clean, files = extract_file_attachments(content, session_id="sess-abc")
+    assert clean == "帮我一起分析看看"
+    assert len(files) == 2
+    assert files[0]["name"] == "crash_file.bin"
+    assert files[0]["inline"] is False
+    assert files[0]["uploadName"] == "crash_file.bin"
+    assert files[1]["name"] == "sysinfo.txt"
+    assert files[1]["inline"] is True
+    assert files[1]["uploadName"] == "sysinfo.txt"
+
+    items = replay_items(
+        [{"role": "user", "content": content}],
+        user_name="u",
+        agent_name="a",
+        session_id="sess-abc",
+    )
+    assert len(items) == 1
+    assert items[0].data["text"] == "帮我一起分析看看"
+    assert len(items[0].data["files"]) == 2
+
+    live = attachment_display_dict(small)
+    assert live["name"] == "sysinfo.txt"
+    assert live["inline"] is True
+    assert live["uploadName"] == "sysinfo.txt"

@@ -445,8 +445,38 @@ def create_app(
             headers={"Cache-Control": "private, max-age=31536000, immutable"},
         )
 
+    async def chat_upload_download(request: Request) -> Response:
+        """下载当前会话已上传的对话附件（严格校验会话与文件名，防止路径穿越）。"""
+        if not auth.allowed(request):
+            return PlainTextResponse("未登录", status_code=401)
+        try:
+            view = await view_for(request)
+        except _USER_ERRORS as exc:
+            return PlainTextResponse(str(exc), status_code=400)
+        name = request.query_params.get("name", "").strip()
+        if (
+            not name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+            or "\x00" in name
+            or Path(name).name != name
+        ):
+            return PlainTextResponse("文件名不合法", status_code=400)
+        uploads_dir = (xsgent_home() / "uploads" / view.session.id).resolve()
+        target = (uploads_dir / name).resolve()
+        if target.parent != uploads_dir or not target.is_file():
+            return PlainTextResponse("附件不存在", status_code=404)
+        disposition = f"attachment; filename*=utf-8''{quote(target.name, safe='')}"
+        return FileResponse(
+            target,
+            headers={"content-disposition": disposition},
+        )
+
     async def chat_upload(request: Request) -> Response:
-        """接收对话输入框粘贴/选择的文件或图片，存入会话上传目录并返回附件元数据。"""
+        """接收（POST）或下载（GET）当前会话的对话附件。"""
+        if request.method == "GET":
+            return await chat_upload_download(request)
         if not auth.allowed(request) or not _same_origin(request):
             return JSONResponse({"error": "未登录"}, status_code=401)
         try:
@@ -1079,7 +1109,7 @@ def create_app(
             Route("/api/file", preview_file),
             Route("/api/office-pdf", office_pdf),
             Route("/api/avatar/{role}", avatar),
-            Route("/api/chat-upload", chat_upload, methods=["POST"]),
+            Route("/api/chat-upload", chat_upload, methods=["GET", "POST"]),
             Route("/api/upload", upload, methods=["POST"]),
             Route("/api/audit/data", audit_data),
             Route("/api/audit/multi", audit_multi_data),
