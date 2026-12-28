@@ -63,6 +63,52 @@ def choose_effort(
     return {"chosen_effort": base_effort, "reason": "base"}
 
 
+def choose_adaptive_effort(
+    base_effort: str | None,
+    *,
+    phase: str,
+    step: int = 0,
+    has_new_error: bool = False,
+    consecutive_errors: int = 0,
+    constraints_complex: bool = False,
+    last_tool_names: Sequence[str] = (),
+    prompt_chars: int = 0,
+) -> dict[str, Any]:
+    """双向自适应思考档位：早期定位主动降档，连续错误或复杂约束逐步升档。
+
+    该策略供 Kernel BudgetController 使用；主线仍可通过 choose_effort 保持旧语义。
+    """
+    del last_tool_names, prompt_chars
+    base = (base_effort or "").strip().lower() or "medium"
+    ladder = EFFORT_LADDER
+    index = ladder.index(base) if base in ladder else ladder.index("medium")
+    delta = 0
+    reason = "hold"
+    trigger: str | None = None
+    if consecutive_errors > 0 or has_new_error or constraints_complex:
+        bump = max(
+            1,
+            min(2, consecutive_errors),
+            2 if constraints_complex and has_new_error else 1,
+        )
+        target = min(index + bump, len(ladder) - 1)
+        delta = target - index
+        reason = "escalate_errors_or_complexity"
+        trigger = "new_error" if has_new_error else "consecutive_errors"
+    elif phase == "locate" and step <= 1 and index >= ladder.index("high"):
+        delta = -1
+        reason = "early_locate_downgrade"
+        trigger = "locate"
+    chosen = ladder[index + delta]
+    return {
+        "chosen_effort": chosen,
+        "base_effort": base_effort,
+        "direction": "up" if delta > 0 else ("down" if delta < 0 else "hold"),
+        "reason": reason,
+        "trigger": trigger,
+    }
+
+
 class NoProgressHintPolicy:
     """连续 3 步无新证据时，先由程序判定等待/重复失败/同范围，再给一次短提示。"""
 

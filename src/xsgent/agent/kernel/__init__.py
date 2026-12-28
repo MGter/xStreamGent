@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from xsgent.agent.kernel.budget import BudgetController
+from xsgent.agent.kernel.context_pipeline import ContextPipeline
 from xsgent.agent.kernel.contracts import (
     AssembledContext,
     BudgetControllerProtocol,
@@ -21,11 +23,14 @@ from xsgent.agent.kernel.contracts import (
     ToolRuntimeProtocol,
     WorkspaceVFSProtocol,
 )
+from xsgent.agent.kernel.vfs import WorkspaceVFS
 
 __all__ = [
     "AssembledContext",
+    "BudgetController",
     "BudgetControllerProtocol",
     "CacheHit",
+    "ContextPipeline",
     "ContextPipelineProtocol",
     "EffortDecision",
     "FileStamp",
@@ -35,5 +40,6 @@ __all__ = [
     "SecurityGateProtocol",
     "StepSignals",
     "ToolRuntimeProtocol",
+    "WorkspaceVFS",
     "WorkspaceVFSProtocol",
 ]

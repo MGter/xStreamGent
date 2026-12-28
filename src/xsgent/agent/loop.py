@@ -100,8 +100,7 @@ from xsgent.agent.compaction import (  # 上下文自动压缩
     compact_session,
     needs_auto_compaction,
 )
-from xsgent.agent.context import (  # 上下文预算裁剪与 Token 估算
-    build_request_messages,
+from xsgent.agent.context import (  # Token 估算
     estimate_messages_tokens,
     estimate_tokens,
 )
@@ -123,6 +122,7 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
     describe_outcome,
     ensure_cleaned,
 )
+from xsgent.agent.kernel import BudgetController, ContextPipeline, WorkspaceVFS
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
@@ -205,7 +205,6 @@ from xsgent.agent.worktrees import (
 from xsgent.attachments import (
     Attachment,
     build_user_content,
-    replace_images_for_text_model,
 )
 from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与分支限制
     DEFAULT_BRANCH_DEFAULT_CONTEXT,
@@ -1384,9 +1383,10 @@ class Agent:
         self._on_step_action = on_step_action
         self._checkpoints = checkpoints
         self._features = features if features is not None else AgentFeatures()
-        # 重复读取去重（H10.6）：(路径, offset, limit) → (mtime_ns, size, 首次读取的 call id)。
-        # 只在本 Agent 回合内有效；压缩或请求裁剪丢过内容后清空，保证“上次结果仍在上下文里”。
-        self._read_cache: dict[tuple[str, int, int | None], tuple[int, int, str]] = {}
+        # 内核子系统实例（遵循 docs/architecture/kernel-contract.md 单一真相源）：
+        self._vfs = WorkspaceVFS(root=registry.root, remote=registry.remote)
+        self._context_pipeline = ContextPipeline(rolling_keep_recent_tools=6)
+        self._budget = BudgetController()
         if model_pool is not None:
             self._model_pool: ModelPool | None = model_pool
             self._owns_model_pool = False
@@ -1465,7 +1465,6 @@ class Agent:
         self._turn_edited_paths: list[str] = []
         self._last_edit_at: float | None = None
         self._last_verify_at: float | None = None
-        self._last_tool_failed = False
 
     def _record_llm_attempts(
         self,
@@ -1571,10 +1570,11 @@ class Agent:
             if not self._turn_did_edit and step <= 1
             else ("verify" if self._turn_did_edit else "work")
         )
+        signals = self._budget.build_step_signals(phase=phase, step=step)
         decision = choose_effort(
             self._reasoning_effort,
             phase=phase,
-            has_new_error=bool(self._last_tool_failed),
+            has_new_error=signals.has_new_error,
         )
         session.record_telemetry(
             "harness/effort_policy",
@@ -2884,7 +2884,7 @@ class Agent:
         self._turn_edited_paths = []
         self._last_edit_at = None
         self._last_verify_at = None
-        self._last_tool_failed = False
+        self._budget.reset_turn(prompt_chars=len(question))
         self._turn_context_sig = None
         self._active_request_id = request_id or acc.turn_id
         session.active_turn_id = acc.turn_id
@@ -3774,7 +3774,7 @@ class Agent:
                             else:
                                 if self._active_turn is not None:
                                     self._active_turn.compactions += 1
-                                self._read_cache.clear()
+                                self._vfs.clear_read_cache()
                                 self._file_hints.reset()
                                 last_prompt_tokens = None
                                 last_prompt_msg_count = 0
@@ -3841,50 +3841,29 @@ class Agent:
                 # 按上下文预算构造本次请求的消息；历史完整保留在 session 里，只裁剪请求视图
                 ctx_started = time.monotonic()
                 self._sync_file_state_hint(session)
-                trimmed = build_request_messages(
+                trimmed = self._context_pipeline.assemble(
                     system_prompt,
                     session.messages,
-                    self._max_context_tokens,
-                    rolling_keep_recent_tools=6,
+                    max_tokens=self._max_context_tokens,
+                    supports_vision=self._supports_vision,
+                    model_name=self._model or session.model or "",
                 )
                 request_messages = trimmed.messages
-                if self._supports_vision is False:
-                    degraded: list[ChatCompletionMessageParam] = []
-                    dropped_images = 0
-                    for msg in request_messages:
-                        content = cast(dict[str, Any], msg).get("content")
-                        new_content, count = replace_images_for_text_model(
-                            content, model=self._model or session.model or ""
-                        )
-                        if count:
-                            dropped_images += count
-                            copied = dict(cast(dict[str, Any], msg))
-                            copied["content"] = new_content
-                            degraded.append(cast("ChatCompletionMessageParam", copied))
-                        else:
-                            degraded.append(msg)
-                    if dropped_images:
-                        request_messages = degraded
-                        if not notified_vision_drop:
-                            target = self._model or session.model or "当前模型"
-                            self._on_notice(
-                                f"模型 {target} 不支持识图，本次请求已将 {dropped_images} 张图片"
-                                "降级为文字占位（可用 /model 切换到支持识图的模型）。"
-                            )
-                            notified_vision_drop = True
+                if trimmed.dropped_images and not notified_vision_drop:
+                    target = self._model or session.model or "当前模型"
+                    self._on_notice(
+                        f"模型 {target} 不支持识图，本次请求已将 {trimmed.dropped_images} 张图片"
+                        "降级为文字占位（可用 /model 切换到支持识图的模型）。"
+                    )
+                    notified_vision_drop = True
                 if self._active_turn is not None:
                     self._active_turn.add_harness("context_assembly", ms_since(ctx_started))
-                hard_shortened = max(
-                    0, trimmed.shortened_tool_messages - trimmed.rolling_compacted_tools
-                )
-                hard_trimmed = bool(
-                    trimmed.dropped_turns or hard_shortened or trimmed.dropped_messages
-                )
-                was_trimmed = bool(hard_trimmed or trimmed.rolling_compacted_tools)
+                hard_trimmed = trimmed.hard_trimmed
+                was_trimmed = trimmed.was_trimmed
                 if hard_trimmed:
-                    self._read_cache.clear()
+                    self._vfs.clear_read_cache()
                 elif trimmed.compacted_tool_call_ids:
-                    self._evict_read_cache_call_ids(trimmed.compacted_tool_call_ids)
+                    self._vfs.evict_call_ids(trimmed.compacted_tool_call_ids)
                 if hard_trimmed and not notified_trim:
                     self._on_notice(
                         "上下文接近预算：省略了 "
@@ -4379,35 +4358,6 @@ class Agent:
             return None
         return SimpleNamespace(ref=str(data["ref"]), commit=str(data["commit"]))
 
-    def _read_key(
-        self, call: ToolCall
-    ) -> tuple[tuple[str, int, int | None], tuple[int, int]] | None:
-        """read_file 调用的去重键与文件当前 (mtime_ns, size)；不适用时返回 None。"""
-        if call.name != "read_file":
-            return None
-        try:
-            args = json.loads(call.arguments or "{}")
-            path = (self._registry.root / str(args["path"])).resolve()
-            remote = self._registry.remote
-            if remote is not None:
-                stamp = remote.call_sync("stat", {"path": str(path)})
-                if not isinstance(stamp, list):
-                    return None
-                mtime_ns, size = int(stamp[0]), int(stamp[1])
-            else:
-                stat = path.stat()
-                mtime_ns, size = stat.st_mtime_ns, stat.st_size
-        except Exception:
-            return None
-        column = args.get("column") or 1
-        if not isinstance(column, int) or column > 1:
-            return None
-        offset = args.get("offset") or 1
-        limit = args.get("limit")
-        if not isinstance(offset, int) or not (limit is None or isinstance(limit, int)):
-            return None
-        return (str(path), offset, limit), (mtime_ns, size)
-
     @staticmethod
     def _has_tool_result(session: Session, call_id: str) -> bool:
         for message in reversed(session.messages):
@@ -4421,66 +4371,6 @@ class Agent:
                     )
                 )
         return False
-
-    def _lookup_read_cache(
-        self,
-        session: Session,
-        key: tuple[str, int, int | None],
-        stamp: tuple[int, int],
-    ) -> tuple[str, bool] | None:
-        """命中完全相同范围或已被同版本更大读取范围覆盖的缓存，返回 (call_id, is_subrange)。"""
-        cached = self._read_cache.get(key)
-        if (
-            cached is not None
-            and cached[:2] == stamp
-            and self._has_tool_result(session, cached[2])
-        ):
-            return cached[2], False
-        req_path, req_offset, req_limit = key
-        req_end = None if req_limit is None else (req_offset + req_limit - 1)
-        for (c_path, c_offset, c_limit), (c_mtime, c_size, c_call_id) in self._read_cache.items():
-            if c_path != req_path or (c_mtime, c_size) != stamp:
-                continue
-            if c_offset > req_offset:
-                continue
-            if c_limit is not None and (req_end is None or req_end > (c_offset + c_limit - 1)):
-                continue
-            if self._has_tool_result(session, c_call_id):
-                return c_call_id, True
-        return None
-
-    def _evict_read_cache_call_ids(self, call_ids: Sequence[str]) -> None:
-        drop_ids = set(call_ids)
-        if not drop_ids or not self._read_cache:
-            return
-        for k in [k for k, v in self._read_cache.items() if v[2] in drop_ids]:
-            self._read_cache.pop(k, None)
-
-    def _evict_read_cache_for_write(self, call: ToolCall) -> None:
-        """写文件后仅失效对应路径的读缓存，避免连坐清空无关已读文件。"""
-        if not self._read_cache:
-            return
-        try:
-            args = json.loads(call.arguments or "{}")
-        except Exception:
-            self._read_cache.clear()
-            return
-        targets: set[str] = set()
-        raw_path = args.get("path")
-        if isinstance(raw_path, str) and raw_path.strip():
-            with contextlib.suppress(Exception):
-                targets.add(str((self._registry.root / raw_path).resolve()))
-        edits = args.get("edits")
-        if isinstance(edits, list):
-            for item in edits:
-                if isinstance(item, dict) and isinstance(item.get("path"), str):
-                    with contextlib.suppress(Exception):
-                        targets.add(str((self._registry.root / item["path"]).resolve()))
-        if not targets:
-            self._read_cache.clear()
-            return
-        for k in [k for k in self._read_cache if k[0] in targets]:
-            self._read_cache.pop(k, None)
 
     @staticmethod
     def _is_system_permission_interjection(text: str) -> bool:
@@ -5552,7 +5442,9 @@ class Agent:
                 for target in meta.target_paths:
                     if target not in self._turn_edited_paths:
                         self._turn_edited_paths.append(target)
-            self._last_tool_failed = meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED)
+            self._budget.record_tool_outcome(
+                call.name, failed=meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED)
+            )
             if meta.cmd is not None:
                 acc.command_calls += 1
                 if meta.status is ToolStatus.TIMEOUT:
@@ -5953,23 +5845,30 @@ class Agent:
             if denied is not None:
                 return denied
 
-        read_key = self._read_key(call) if (escalation is None and write_grant is None) else None
-        if read_key is not None:
-            hit = self._lookup_read_cache(session, read_key[0], read_key[1])
+        read_req_stamp = (
+            self._vfs.resolve_read_call(call.name, call.arguments)
+            if (escalation is None and write_grant is None)
+            else None
+        )
+        if read_req_stamp is not None:
+            hit = self._vfs.lookup_read_cache(
+                read_req_stamp[0],
+                read_req_stamp[1],
+                is_result_live=lambda cid: self._has_tool_result(session, cid),
+            )
             if hit is not None:
-                hit_call_id, is_subrange = hit
                 if meta is not None:
                     meta.status = ToolStatus.DEDUP_HIT
                     meta.reason_code = ReasonCode.READ_DEDUP_HIT
                     meta.dedup_hit = True
                 scope_note = (
                     "请求行范围已被先前读取覆盖"
-                    if is_subrange
+                    if hit.is_subrange
                     else "与先前读取结果完全相同"
                 )
                 return (
                     f"（未重复读取）{json.loads(call.arguments).get('path')} "
-                    f"自上次读取后没有变化，{scope_note}（调用 {hit_call_id}），"
+                    f"自上次读取后没有变化，{scope_note}（调用 {hit.call_id}），"
                     "内容仍在上下文中，直接引用即可。"
                 )
 
@@ -6044,10 +5943,10 @@ class Agent:
                 call.arguments,
                 policy=policy,
             )
-            if read_key is not None and not result.startswith("错误"):
-                self._read_cache[read_key[0]] = (*read_key[1], call.id)
+            if read_req_stamp is not None and not result.startswith("错误"):
+                self._vfs.record_read_cache(read_req_stamp[0], read_req_stamp[1], call.id)
             elif call.name in ("write_file", "edit_file", "multi_edit"):
-                self._evict_read_cache_for_write(call)
+                self._vfs.invalidate_for_write_args(call.arguments)
             return result
         except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
             msg = f"错误：{exc}"
