@@ -26,7 +26,7 @@ class DiagnoseArgs(BaseModel):
     )
     adapters: list[str] | None = Field(
         default=None,
-        description=("可选：限定适配器（如 ['ruff', 'pyright']）；省略时按项目配置自动探测。"),
+        description=("可选：限定适配器（按项目语言自动探测，省略时不强行运行未配置工具）。"),
     )
     all: bool = Field(
         default=False,
@@ -66,8 +66,8 @@ class VerifyArgs(BaseModel):
     checks: list[str] | None = Field(
         default=None,
         description=(
-            "可选：限定要运行的检查，如 ['ruff', 'pyright', 'pytest']；"
-            "省略时运行项目已配置的 lint、类型与测试检查。"
+            "可选：限定要运行的检查适配器；省略时仅运行当前项目已配置的多语言检查"
+            "（不适用于无配置的构建系统，此时请直接用 run_command 执行构建/测试命令）。"
         ),
     )
     detail: Literal["brief", "summary", "full"] = Field(
@@ -93,7 +93,8 @@ class VerifyArgs(BaseModel):
 
 _DIAGNOSE_DESCRIPTION = (
     "语义化诊断入口（execution-result-v2 契约）：识别 git 改动文件（含未跟踪），按项目配置探测 "
-    "ruff/pyright 等适配器，在受控执行层按当前权限/沙箱策略与超时运行检查并解析 JSON 诊断。"
+    "对应语言适配器（如 ruff/pyright、clang_tidy、eslint/tsc、go_vet、cargo_clippy 等），"
+    "在受控执行层按当前权限/沙箱策略与超时运行检查并解析结构化诊断。"
     "执行状态 execution、覆盖 coverage、业务结论 verdict 与展示条数相互独立：超时、必需工具缺失、"
     "输出不可解析或被拒绝都绝不会返回 clean，判决为 unknown 并给出恢复建议与证据引用。"
     "默认优先展示改动文件的问题，但项目级类型检查覆盖全项目，未改动文件中的新错误仍计入总数并展示；"
@@ -103,8 +104,9 @@ _DIAGNOSE_DESCRIPTION = (
 )
 
 _VERIFY_DESCRIPTION = (
-    "语义化验证入口（execution-result-v2 契约）：确定必跑检查（lint、类型与测试，"
-    "按项目配置探测 ruff/pyright/pytest），在受控执行层按当前权限/沙箱策略与超时执行"
+    "语义化验证入口（execution-result-v2 契约）：按当前项目配置探测对应语言检查"
+    "（如 Python/JS/Go/Rust/C++ 适配器或自定义配置；若项目仅使用 make 等自定义构建，"
+    "请直接用 run_command 执行构建/测试），在受控执行层按当前权限/沙箱策略与超时执行"
     "并归集失败样例；测试失败条目保留规则、用例、产物等领域字段。"
     "坚持 execution/coverage/verdict 独立：测试进程退出码为 0 但输出明确报告失败时"
     "标记状态不一致并保留失败用例；超时或缺失工具时明示未完成，绝不当作通过。"

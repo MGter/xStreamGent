@@ -596,8 +596,8 @@ def _build_next_actions(
         actions.append("退出码与输出结论不一致，以失败用例为准修复后重新运行 verify")
     if not checks:
         actions.append(
-            "在项目配置中声明 ruff/pyright/pytest，或显式传入 adapters/checks；"
-            "也可用 run_command 兜底"
+            "当前项目未探测到内置验证适配器；可直接用 run_command 运行项目自身的构建/测试命令，"
+            "或在配置中声明 [toolchain.adapters] 自定义检查"
         )
     return actions
 

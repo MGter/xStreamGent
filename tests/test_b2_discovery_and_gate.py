@@ -360,3 +360,66 @@ async def test_agent_claim_gate_blocks_without_extra_turns(
         assert checked["gate_decision"] == "block_success"
     else:
         assert checked["state"] == "insufficient"
+
+
+def test_delivery_gate_accepts_cpp_make_verification_after_edit(tmp_path: Path) -> None:
+    """修改 C++ 源码后若执行了成功的构建/测试命令（如 make），门禁不应误拦。"""
+    import time
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    agent = Agent(
+        llm=cast(LLM, _GateLLM()),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(session, []),
+        max_branch_depth=1,
+        branch_router_enabled=False,
+        policy=RuntimePolicy(claim_gate_mode="enforce"),
+    )
+    agent._turn_did_edit = True
+    agent._turn_edited_paths = ["mediatransform/pmt_packer.cpp"]
+    now = time.time()
+    agent._last_edit_at = now
+
+    # 未执行任何构建/测试验证时应拦截
+    agent._last_verify_at = None
+    assert agent._should_block_unverified_claim(session, "已修复完成并通过。") is True
+
+    # 编辑之后执行了通过的 make/cmake 等验证命令时应放行
+    agent._last_verify_at = now + 1.0
+    assert agent._should_block_unverified_claim(session, "已修复完成并通过。") is False
+
+    # 验证之后再次修改代码但未重新验证，应重新拦截
+    agent._last_edit_at = now + 2.0
+    assert agent._should_block_unverified_claim(session, "已修复完成并通过。") is True
+
+
+@pytest.mark.asyncio
+async def test_delivery_gate_prompt_is_language_agnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """门禁拦截注入的提示词不得硬编码 pytest/ruff 等 Python 专用工具。"""
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    llm = _GateLLM()
+    agent = Agent(
+        llm=cast(LLM, llm),
+        registry=build_default_registry(tmp_path),
+        approval_service=ApprovalService(session, []),
+        max_branch_depth=1,
+        branch_router_enabled=False,
+        policy=RuntimePolicy(claim_gate_mode="enforce"),
+    )
+    try:
+        await agent.run(session, "改文件")
+    finally:
+        await agent.aclose()
+    gate_msgs = [
+        str(m.get("content", ""))
+        for m in session.messages
+        if m.get("role") == "user" and "[交付验证门禁]" in str(m.get("content", ""))
+    ]
+    assert len(gate_msgs) == 1
+    assert "pytest" not in gate_msgs[0]
+    assert "ruff" not in gate_msgs[0]

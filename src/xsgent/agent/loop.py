@@ -1455,6 +1455,7 @@ class Agent:
         self._file_hints = FileHintProjector()
         self._turn_edited_paths: list[str] = []
         self._last_edit_at: float | None = None
+        self._last_verify_at: float | None = None
         self._last_tool_failed = False
 
     def _record_llm_attempts(
@@ -1610,6 +1611,10 @@ class Agent:
             if Path(p).suffix.lower() in self._CODE_FILE_SUFFIXES
         ]
         if not code_paths:
+            return False
+        if self._last_verify_at is not None and (
+            self._last_edit_at is None or self._last_verify_at >= self._last_edit_at
+        ):
             return False
         turn_id = self._active_turn.turn_id if self._active_turn is not None else ""
         from xsgent.agent.verification.claims import evaluate_claim_check
@@ -2813,6 +2818,7 @@ class Agent:
         self._turn_did_edit = False
         self._turn_edited_paths = []
         self._last_edit_at = None
+        self._last_verify_at = None
         self._last_tool_failed = False
         self._turn_context_sig = None
         self._active_request_id = request_id or acc.turn_id
@@ -3126,11 +3132,13 @@ class Agent:
                 and self._should_block_unverified_claim(session, text)
             ):
                 claim_gate_rounds += 1
-                self._on_notice("交付门禁拦截：检测到源码改动未验证，要求先运行增量测试/检查")
+                self._on_notice("交付门禁拦截：检测到源码改动未验证，要求先运行增量构建/测试/检查")
                 prompt = (
                     "[交付验证门禁] 检测到本回合修改了源码文件但尚未执行有效验证。"
-                    "请先运行增量测试（如 `uv run pytest --testmon` 或针对改动文件的测试）"
-                    "与静态检查（如 `uv run ruff check`），确认通过后再汇报完成。"
+                    "请先按当前项目技术栈运行增量构建、测试或静态检查"
+                    "（如项目自身的构建/测试命令，或已配置的 `verify` 工具），"
+                    "确认通过后再汇报完成；"
+                    "若项目无某类检查工具请勿强行运行，直接如实说明实际执行的验证。"
                 )
                 continue
             goal = session.goal
@@ -5391,6 +5399,8 @@ class Agent:
                     acc.command_timeouts += 1
                 elif meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED):
                     acc.command_failures += 1
+                elif meta.cmd.is_verify and not meta.cmd.masked_failure:
+                    self._last_verify_at = time.time()
         payload: dict[str, Any] = {
             "step": self._current_step,
             "batch_id": batch_id,
