@@ -995,14 +995,16 @@ async def test_enospc_write_file_recovers_and_session_wraps_error(
     registry = build_default_registry(tmp_path)
 
     full_target = tmp_path / "full.txt"
-    orig_replace = os.replace
+    # 新文件采用平台 no-clobber 原子发布；故障应注入实际发布原语而非覆盖路径。
+    publish_name = "rename" if os.name == "nt" else "link"
+    orig_publish = getattr(os, publish_name)
 
-    def _enospc_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+    def _enospc_publish(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
         if Path(dst).resolve() == full_target.resolve():
             raise OSError(errno.ENOSPC, "No space left on device")
-        orig_replace(src, dst, *args, **kwargs)
+        orig_publish(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(os, "replace", _enospc_replace)
+    monkeypatch.setattr(os, publish_name, _enospc_publish)
 
     llm = _ScriptedLLM(
         [

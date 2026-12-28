@@ -87,6 +87,8 @@ async def test_p1_remote_rpc_propagates_structured_exit_code_and_evidence(tmp_pa
             self.backend = None
             self.tool_names = [t.name for t in target_host.registry.list_tools()]
             self.is_windows_remote = False
+            self.remote_os = "linux"
+            self.root_remote = target_host.root.as_posix()
 
         async def execute_structured(self, name: str, arguments: str, policy: dict | None):
             payload = await self._host.handle(
@@ -139,6 +141,8 @@ async def test_p1_remote_legacy_plain_string_marks_unknown_or_failed(tmp_path: P
             self.backend = None
             self.tool_names = [t.name for t in target_host.registry.list_tools()]
             self.is_windows_remote = False
+            self.remote_os = "linux"
+            self.root_remote = target_host.root.as_posix()
 
         async def execute(self, name: str, arguments: str, policy: dict | None) -> str:
             # 模拟旧版远端 host：不识别 structured，只回裸字符串

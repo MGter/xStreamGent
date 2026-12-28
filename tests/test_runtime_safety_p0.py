@@ -191,7 +191,7 @@ async def test_job_manager_max_jobs_terminates_tree_and_waits(
             called.append("wait")
             return -9
 
-        monkeypatch.setattr("xsgent.agent.tools.terminate_process_tree", _fake_terminate)
+        monkeypatch.setattr("xsgent.agent.process_runtime.terminate_process_tree", _fake_terminate)
         new_proc = SimpleNamespace(pid=9999, returncode=None, wait=_wait)
         with pytest.raises(RuntimeError, match="上限"):
             await mgr.start("sleep 10", new_proc)  # type: ignore[arg-type]
@@ -517,6 +517,8 @@ async def test_cancelled_llm_call_emits_cancelled_telemetry(tmp_path: Path) -> N
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
 
+    entered = asyncio.Event()
+
     class _SlowLLM:
         api_kind = "openai-chat"
         provider_id = "test"
@@ -526,6 +528,7 @@ async def test_cancelled_llm_call_emits_cancelled_telemetry(tmp_path: Path) -> N
         last_retry_reasons: tuple[str, ...] = ()
 
         async def stream_turn(self, *_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
+            entered.set()
             await asyncio.sleep(30)
             yield TurnComplete(turn=AssistantTurn(content="never"))
 
@@ -535,7 +538,7 @@ async def test_cancelled_llm_call_emits_cancelled_telemetry(tmp_path: Path) -> N
         approval_service=ApprovalService(session, []),
     )
     task = asyncio.create_task(agent.run(session, "slow"))
-    await asyncio.sleep(0.05)
+    await asyncio.wait_for(entered.wait(), timeout=10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
