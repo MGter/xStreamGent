@@ -888,6 +888,7 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 - 需求台账：[docs/requirements.md](docs/requirements.md)（对话中提出的每条需求都记录在这里）
 - 设计决策：[docs/decisions/](docs/decisions/)
 - 待实现设计：[docs/designs/](docs/designs/)
+- 跨平台实施与审核手册：[设计 0033](docs/designs/0033-cross-platform-implementation-review.md)
 
 ## 会话与交互模式（M2）
 
