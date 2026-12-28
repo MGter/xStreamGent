@@ -103,11 +103,16 @@ def estimate_messages_tokens(messages: list[ChatCompletionMessageParam]) -> int:
 
 
 def _is_durable_notice(message: ChatCompletionMessageParam) -> bool:
-    """系统通知可能是冻结前缀之上的权限/规则增量，裁剪不能断开其变更链。"""
+    """保留冻结前缀的规则增量与会话压缩检查点，避免不可恢复的信息丢失。"""
+    if _as_dict(message).get("role") != "user":
+        return False
     content = _content_of(message)
-    return _as_dict(message).get("role") == "user" and bool(
-        content and content.startswith("[系统通知]")
-    )
+    if not content:
+        return False
+    # session.context_snapshots 依赖估算器，使用延迟导入避免循环依赖。
+    from xsgent.agent.session import is_checkpoint_message
+
+    return content.startswith("[系统通知]") or is_checkpoint_message(message)
 
 
 def _is_continuation_user(message: ChatCompletionMessageParam) -> bool:
@@ -317,7 +322,7 @@ def build_request_messages(
         )
 
     system_tokens = estimate_message_tokens(system_message)
-    # sys/规则/权限通知是冻结 system prompt 的变更链，先给它们留预算。
+    # 规则/权限通知是冻结 system prompt 的变更链，检查点是已压缩历史的唯一原文视图。
     notices = [[m for m in turn if _is_durable_notice(m)] for turn in turns[:-1]]
     notice_tokens = [estimate_messages_tokens(group) for group in notices]
     used = system_tokens + estimate_messages_tokens(turns[-1]) + sum(notice_tokens)

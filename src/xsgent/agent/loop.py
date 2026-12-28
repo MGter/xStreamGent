@@ -5143,6 +5143,11 @@ class Agent:
                     "finish_reason": finish_reason,
                     "usage": usage_to_dict(usage),
                     "estimated_prompt_tokens": up_tokens,
+                    "context_calibration_ratio": round(self._context_pipeline.calibration_ratio, 4),
+                    "context_calibration_samples": self._context_pipeline.calibration_samples,
+                    "calibrated_prompt_estimate": self._context_pipeline.calibrated_estimate(
+                        up_tokens
+                    ),
                     "message_count": len(messages),
                     "tool_schema_count": len(tools),
                     "tool_calls_emitted": [call.name for call in turn.tool_calls],

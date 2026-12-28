@@ -137,3 +137,64 @@ def test_hard_trim_preserves_current_user_and_permission_instruction_chain() -> 
     assert hint not in contents
     assert "old user " * 200 not in contents
     assert result.compacted_tool_call_ids == ()
+
+
+def test_checkpoint_remains_when_budget_is_smaller_than_irreducible_context() -> None:
+    from xsgent.agent.session import checkpoint_message
+
+    checkpoint = checkpoint_message("The old task requires a particular verification step.")
+    history = [checkpoint, {"role": "user", "content": "latest question"}]
+    result = ContextPipeline().assemble(
+        "system", history, max_tokens=20, tool_schema_tokens=100
+    )
+    assert result.budget_exceeded
+    assert result.messages[1] == checkpoint
+    assert result.messages[2]["content"] == "latest question"
+
+
+async def test_rolling_compaction_eviction_forces_actual_registry_read(tmp_path) -> None:
+    import json
+
+    from xsgent.agent.approval import ApprovalService
+    from xsgent.agent.kernel import SecurityGate, ToolRuntime, WorkspaceState
+    from xsgent.agent.permissions import SandboxMode
+    from xsgent.agent.session import SessionStore
+    from xsgent.agent.telemetry import ToolExecMeta, ToolStatus
+    from xsgent.agent.tools import build_default_registry
+    from xsgent.llm import ToolCall
+
+    path = tmp_path / "target.py"
+    path.write_text("".join(f"line_{i} = {i} # {'x' * 30}\n" for i in range(160)),
+                    encoding="utf-8")
+    session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    registry = build_default_registry(tmp_path)
+    ws = WorkspaceState(root=tmp_path, tracker=registry.files)
+    runtime = ToolRuntime(
+        workspace=ws,
+        security=SecurityGate(
+            approval_service=ApprovalService(session, []), permission_rules=(),
+            workspace_root=tmp_path,
+        ),
+    )
+
+    async def read(cid: str, meta: ToolExecMeta) -> str:
+        return await runtime.execute_tool_call(
+            ToolCall(cid, "read_file", json.dumps({"path": "target.py"})),
+            session=session, mode=SandboxMode.WORKSPACE_WRITE, executor=registry, meta=meta,
+            is_in_context=lambda _: True,
+        )
+
+    first = await read("first", ToolExecMeta())
+    cache = ToolExecMeta()
+    assert "未重复读取" in await read("cached", cache)
+    assert cache.status is ToolStatus.DEDUP_HIT
+    pipe = ContextPipeline(rolling_keep_recent_tools=1, rolling_min_chars=80)
+    result = pipe.assemble("system", [
+        {"role": "user", "content": "review"},
+        *_tool_turn("first", first), *_tool_turn("recent", "recent output"),
+    ], max_tokens=20_000)
+    assert result.compacted_tool_call_ids == ("first",)
+    ws.evict_call_ids(result.compacted_tool_call_ids)
+    fresh = ToolExecMeta()
+    assert "未重复读取" not in await read("fresh", fresh)
+    assert fresh.status is ToolStatus.OK
