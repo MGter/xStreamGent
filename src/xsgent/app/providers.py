@@ -234,7 +234,7 @@ class ProviderTest:
 def _trial_settings(settings: Settings, provider: ProviderConfig, model: str) -> Settings:
     """只为这一次测试拼出的设置：带上正在测的来源（可以还没保存），不重试、不发思考强度。"""
     update: dict[str, Any] = {
-        "model": qualify_model(provider.id, model),
+        "model": qualify_model(provider, model, settings),
         "llm_max_retries": 0,
         "llm_timeout_seconds": int(CHAT_TIMEOUT_SECONDS),
         "reasoning_effort": None,

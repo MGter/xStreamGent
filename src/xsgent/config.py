@@ -1435,28 +1435,80 @@ def all_providers(settings: Settings, *, include_disabled: bool = False) -> list
     return result
 
 
+def _raw_provider_name_prefix(provider: ProviderConfig) -> str:
+    cleaned = provider.name.strip().replace("/", "-")
+    if not cleaned or cleaned.lower() == DEFAULT_PROVIDER_ID:
+        return ""
+    return cleaned
+
+
+def provider_prefix(provider: ProviderConfig, settings: Settings | None = None) -> str:
+    """来源的模型前缀：默认来源为空，其余来源优先按名称拼接；重名时回退 id 避免冲突。"""
+    if provider.id == DEFAULT_PROVIDER_ID:
+        return ""
+    candidate = _raw_provider_name_prefix(provider)
+    if not candidate:
+        return provider.id
+    if settings is not None:
+        lower = candidate.lower()
+        for other in settings.providers:
+            if other.id == provider.id:
+                continue
+            other_cand = _raw_provider_name_prefix(other)
+            if other_cand.lower() == lower or other.id.lower() == lower:
+                return provider.id
+    return candidate
+
+
 def find_provider(settings: Settings, provider_id: str) -> ProviderConfig | None:
     if provider_id == DEFAULT_PROVIDER_ID:
         return default_provider(settings)
-    return next((p for p in settings.providers if p.id == provider_id), None)
+    exact_id = next((p for p in settings.providers if p.id == provider_id), None)
+    if exact_id is not None:
+        return exact_id
+    exact_prefix = next(
+        (p for p in settings.providers if provider_prefix(p, settings) == provider_id),
+        None,
+    )
+    if exact_prefix is not None:
+        return exact_prefix
+    lower = provider_id.lower()
+    return next(
+        (p for p in settings.providers if provider_prefix(p, settings).lower() == lower),
+        None,
+    )
 
 
-def qualify_model(provider_id: str, model: str) -> str:
-    """模型全名：默认来源写裸名，其余来源带上 id 前缀。"""
-    return model if provider_id == DEFAULT_PROVIDER_ID else f"{provider_id}/{model}"
+def qualify_model(
+    provider: str | ProviderConfig,
+    model: str,
+    settings: Settings | None = None,
+) -> str:
+    """模型全名：默认来源保留接口原名，其余来源优先按来源名称拼前缀（兼容传 id）。"""
+    if isinstance(provider, ProviderConfig):
+        prefix = provider_prefix(provider, settings)
+        return model if not prefix else f"{prefix}/{model}"
+    if provider == DEFAULT_PROVIDER_ID:
+        return model
+    if settings is not None:
+        found = find_provider(settings, provider)
+        if found is not None:
+            prefix = provider_prefix(found, settings)
+            return model if not prefix else f"{prefix}/{model}"
+    return f"{provider}/{model}"
 
 
 def resolve_model(settings: Settings, name: str) -> ModelRoute:
     """模型名 → 来源与模型 id。
 
-    第一个 ``/`` 之前是已知来源 id（含 ``default``）就用那个来源；否则整串交给默认来源，
-    所以 ``deepseek/deepseek-chat`` 这类本身带斜杠的模型名照常可用。
+    第一个 ``/`` 之前是已知来源名称或 id（含 ``default``）就用那个来源；否则整串交给默认来源，
+    所以默认来源里 ``long/gpt-...``、``deepseek/deepseek-chat`` 这类本身带斜杠的模型名照常可用。
     """
     head, separator, rest = name.partition("/")
     if separator and rest:
         provider = find_provider(settings, head)
         if provider is not None:
-            return ModelRoute(provider, rest, qualify_model(provider.id, rest))
+            return ModelRoute(provider, rest, qualify_model(provider, rest, settings))
     return ModelRoute(default_provider(settings), name, name)
 
 

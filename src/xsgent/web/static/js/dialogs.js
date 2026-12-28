@@ -1831,6 +1831,17 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
     if (set.size) busy.set(provider, set); else busy.delete(provider);
   };
   const providerLabel = (provider) => provider.name?.trim() || provider.id || "未命名";
+  const providerPrefix = (provider) => {
+    if (isDefault(provider)) return "";
+    const raw = (provider.name ?? "").trim().replaceAll("/", "-");
+    if (!raw || raw.toLowerCase() === "default") return provider.id || "";
+    const dup = providers.some(
+      (item) => item !== provider && !isDefault(item)
+        && ((((item.name ?? "").trim().replaceAll("/", "-")).toLowerCase() === raw.toLowerCase())
+          || (item.id || "").toLowerCase() === raw.toLowerCase()),
+    );
+    return dup ? (provider.id || raw) : raw;
+  };
   const baseUrlOf = (provider) => (isDefault(provider) ? data.baseUrl ?? "" : provider.baseUrl ?? "");
   const keyStatus = (provider) => {
     if (provider.apiKeyEnv && !isDefault(provider)) return `密钥：环境变量 ${provider.apiKeyEnv}`;
@@ -1930,6 +1941,11 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
     const refs = refsByProvider.get(provider);
     if (!refs) return;
     refs.title.textContent = providerLabel(provider);
+    if (refs.sourceTag && !isDefault(provider) && !isConfig(provider)) {
+      refs.sourceTag.textContent = `${providerPrefix(provider)}/`;
+    }
+    const hintEl = refs.card?.querySelector?.(".provider-prefix-hint");
+    if (hintEl) hintEl.textContent = `模型全名：${providerPrefix(provider)}/模型名 · 按来源名称拼接`;
     refs.summary.textContent = summaryText(provider);
     refs.apiTag.textContent = apiLabel(isDefault(provider) ? data.api : provider.api);
   };
@@ -1945,7 +1961,8 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       const names = Array.isArray(reply?.models) ? reply.models : [];
       results.set(provider, { kind: "models", models: names });
       if (providers.includes(provider)) {
-        const prefix = provider.id && !isDefault(provider) ? `${provider.id}/` : "";
+        const pfx = providerPrefix(provider);
+        const prefix = pfx ? `${pfx}/` : "";
         addModels(names.map((name) => `${prefix}${name}`));
       }
       toast(`获取到 ${names.length} 个模型`);
@@ -2196,15 +2213,15 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       h("div.provider-form-row", {},
         h("label", {}, h("span", {}, "最大输出 Token（可选）"), maxInput),
         h("label.check", {}, enabledInput, h("span", {}, "启用这个来源"))),
-      h("small.dim", {}, `模型全名：${provider.id}/模型名 · 改名不会改变前缀`));
+      h("small.dim.provider-prefix-hint", {}, `模型全名：${providerPrefix(provider)}/模型名 · 按来源名称拼接`));
   };
 
   const renderCard = (provider, { defaultCard = false } = {}) => {
     const canEdit = editable(provider);
     const expanded = canEditForm(provider) && editing === provider;
     const apiTag = h("span.badge", {}, apiLabel(defaultCard ? data.api : provider.api));
-    const sourceTag = h("span.badge", {},
-      defaultCard ? "默认" : isConfig(provider) ? "config.toml · 只读" : `${provider.id}/`);
+    const sourceTag = h("span.badge.provider-source-tag", {},
+      defaultCard ? "默认" : isConfig(provider) ? "config.toml · 只读" : `${providerPrefix(provider)}/`);
     const title = h("b");
     const summary = h("div.provider-summary.dim");
     const toggle = canEdit && !expanded
@@ -2258,7 +2275,7 @@ function providerEditor(data, { defaultBase, addModels, initialExpand = null }) 
       expanded ? (defaultCard ? defaultControls(provider) : editForm(provider)) : null,
       formFooter,
       result);
-    refsByProvider.set(provider, { title, summary, apiTag, result, modelsBtns, testBtns });
+    refsByProvider.set(provider, { title, summary, apiTag, sourceTag, card, result, modelsBtns, testBtns });
     paintSummary(provider);
     paint(provider);
     return card;

@@ -416,7 +416,8 @@ def model_groups(settings: Settings) -> list[ModelGroup]:
         ModelGroup(
             provider,
             tuple(
-                (qualify_model(provider.id, model), model) for model in provider_models(provider)
+                (qualify_model(provider, model, settings), model)
+                for model in provider_models(provider)
             ),
         )
         for provider in all_providers(settings)
@@ -432,7 +433,10 @@ def model_choices(settings: Settings, base_url: str | None = None) -> list[str]:
     names += cached_models(base_url or settings.base_url)
     for provider in settings.providers:
         if provider.enabled:
-            names += [qualify_model(provider.id, model) for model in provider_models(provider)]
+            names += [
+                qualify_model(provider, model, settings)
+                for model in provider_models(provider)
+            ]
     return list(dict.fromkeys(names))
 
 
