@@ -1051,10 +1051,10 @@ export class ChatPane {
     this.freezeBtn = h("button.round.freeze-btn", {
       type: "button",
       hidden: true,
-      title: "暂停会话（含主代理、子代理与运行中子进程，保留现场状态）",
-      ariaLabel: "暂停会话",
+      title: "冰冻会话（暂停主代理、子代理与运行中子进程，保留现场状态）",
+      ariaLabel: "冰冻会话",
       onclick: () => this.toggleFreeze(),
-    }, "Ⅱ");
+    }, icon("snowflake"));
     this.stop = h("button.round.stop", { type: "button", hidden: true, title: "停止（Ctrl+C）", ariaLabel: "停止当前回合", onclick: () => this.interrupt() }, icon("stop"));
     this.stage = h("button.stage-btn", { type: "button", hidden: true, title: "放入暂存区（Enter），本轮结束后自动发送", ariaLabel: "放入暂存区", onclick: () => this.submit("stage") }, icon("inbox"), h("span", {}, "暂存"));
     this.inject = h("button.primary.round.inject-btn", { type: "button", hidden: true, title: "直接插入当前回合（Ctrl+Enter）", ariaLabel: "直接插入当前回合", onclick: () => this.submit("inject") }, icon("up"));
@@ -2580,25 +2580,26 @@ export class ChatPane {
     const dual = running && !empty && !isSlash;
     const frozen = Boolean(this.meta?.frozen);
     this.stop.hidden = !running;
+    this.el?.classList.toggle("is-frozen", frozen);
     if (this.freezeBtn) {
       this.freezeBtn.hidden = !running && !frozen;
       this.freezeBtn.classList.toggle("is-frozen", frozen);
-      this.freezeBtn.textContent = frozen ? "▶" : "Ⅱ";
+      this.freezeBtn.setAttribute("aria-pressed", frozen ? "true" : "false");
       this.freezeBtn.title = frozen
-        ? "恢复已暂停的会话（主代理、子代理与子进程继续执行）"
-        : "暂停会话（含主代理、子代理与运行中子进程，保留现场状态）";
-      this.freezeBtn.setAttribute("aria-label", frozen ? "恢复会话" : "暂停会话");
+        ? "解冻并恢复会话（主代理、子代理与子进程继续执行）"
+        : "冰冻会话（暂停主代理、子代理与运行中子进程，保留现场状态）";
+      this.freezeBtn.setAttribute("aria-label", frozen ? "解冻会话" : "冰冻会话");
     }
     if (this.freezeBanner) {
       this.freezeBanner.hidden = !frozen;
       if (frozen) {
-        const parts = ["会话已暂停（状态已保留）"];
+        const parts = ["会话已冰冻（现场状态已保留）"];
         if (this.meta?.frozenChildren > 0) parts.push(`含 ${this.meta.frozenChildren} 个子代理`);
         if (this.meta?.trackedPids > 0) parts.push(`${this.meta.trackedPids} 个子进程已挂起`);
         if (this.meta?.freezeReason) parts.push(`原因：${this.meta.freezeReason}`);
         this.freezeBanner.replaceChildren(
-          h("span.freeze-banner-text", {}, parts.join(" · ")),
-          h("button.primary.small", { type: "button", onclick: () => this.toggleFreeze() }, "继续执行"),
+          h("span.freeze-banner-left", {}, icon("snowflake"), h("span.freeze-banner-text", {}, parts.join(" · "))),
+          h("button.primary.small.freeze-resume-btn", { type: "button", onclick: () => this.toggleFreeze() }, icon("play"), h("span", {}, "解冻继续")),
         );
       } else {
         this.freezeBanner.replaceChildren();
