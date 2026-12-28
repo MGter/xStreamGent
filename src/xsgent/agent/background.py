@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import codecs
 import contextlib
 import shutil
 import tempfile
@@ -56,6 +55,7 @@ class Job:
     log_bytes: int = 0
     log_truncated: bool = False
     output_error: str | None = None
+    output_decoding_uncertain: bool = False
 
     @property
     def returncode(self) -> int | None:
@@ -188,12 +188,18 @@ class JobManager:
         async def read(stream: asyncio.StreamReader | None, prefix: str) -> None:
             if stream is None:
                 return
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            from xsgent.agent.text_codec import StreamOutputDecoder, windows_oem_encoding
+            from xsgent.winconsole import IS_WINDOWS
+
+            oem = windows_oem_encoding() if IS_WINDOWS else None
+            decoder = StreamOutputDecoder(is_windows=IS_WINDOWS, oem_encoding=oem)
             pending = ""
             with job.log_path.open("ab") as log:
                 while True:
                     raw = await stream.read(8192)
                     pending += decoder.decode(raw, final=not raw)
+                    if decoder.lossy or decoder.uncertain:
+                        job.output_decoding_uncertain = True
                     while pending:
                         newline = pending.find("\n")
                         if 0 <= newline <= MAX_LINE_CHARS:
@@ -281,6 +287,8 @@ class JobManager:
             dropped = f"（较早的 {lines[0][0] - since - 1} 行已从缓冲区淘汰）\n"
         if job.log_truncated:
             dropped += "（日志已达到字节上限，未保留全部输出）\n"
+        if job.output_decoding_uncertain:
+            dropped += "（输出编码不确定或含替换字符，文本可能失真）\n"
         if job.output_error:
             dropped += "（输出采集异常，结果不完整）\n"
         if tail and len(lines) > tail:

@@ -60,3 +60,13 @@ def test_web_protocol_dts_is_in_sync() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_windows_pytest_command_has_continuation_for_every_test_file() -> None:
+    root = Path(__file__).resolve().parents[1]
+    workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    block = workflow.split("Pytest (Windows cross-platform suite)", 1)[1]
+    block = block.split("- name:", 1)[0]
+    files = [line.strip() for line in block.splitlines() if line.strip().startswith("tests/")]
+    assert any("test_text_encoding_and_newlines.py" in line for line in files)
+    assert all(line.endswith("`") for line in files)

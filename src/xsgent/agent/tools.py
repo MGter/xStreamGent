@@ -50,6 +50,13 @@ from xsgent.agent.sandbox_linux import (  # 沙箱策略、provider 与失败分
     validated_additional_writable_roots,
     validated_granted_writable_roots,
 )
+from xsgent.agent.text_codec import (
+    TextFileSpec,
+    decode_text_bytes,
+    detect_newline_profile,
+    encode_text_bytes,
+    normalize_write_content,
+)
 from xsgent.errors import ToolError as ToolError
 from xsgent.status import classify_verify_level  # 复用已有验证命令分级
 from xsgent.winconsole import hidden_window_kwargs
@@ -477,14 +484,13 @@ MAX_SUBPROCESS_CAPTURE_BYTES = 4 * 1024 * 1024  # 单个子进程流在内存中
 MAX_SUBPROCESS_TOTAL_OUTPUT_BYTES = 16 * 1024 * 1024  # 无限输出进程强制终止阈值（16 MiB）
 
 
-def _read_regular_file_bounded(
+def _read_regular_file_bytes(
     path: Path,
     *,
     display_path: str,
     max_bytes: int | None = None,
-    normalize_newlines: bool = True,
-) -> tuple[str, str]:
-    """安全读取普通文本文件：拒绝 FIFO/设备/套接字等特殊文件，并按确定性字节上限流式读取。"""
+) -> tuple[bytes, str]:
+    """安全流式读取普通文件原始字节与 SHA-256 摘要，拒绝特殊文件与超限大文件。"""
     limit_bytes = MAX_READ_FILE_BYTES if max_bytes is None else max_bytes
     try:
         st = path.stat()
@@ -506,8 +512,10 @@ def _read_regular_file_bounded(
     total = 0
     try:
         # O_NONBLOCK 防止 stat 与 open 之间被替换为 FIFO 后挂死。
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
-                     | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
         with os.fdopen(fd, "rb") as stream:
             fst = os.fstat(stream.fileno())
             if stat.S_ISDIR(fst.st_mode):
@@ -537,13 +545,42 @@ def _read_regular_file_bounded(
         raise ToolError(f"读取文件失败：{exc}") from exc
     raw = b"".join(chunks)
     chunks.clear()
+    return raw, hasher.hexdigest()
+
+
+def _read_regular_file_spec(
+    path: Path,
+    *,
+    display_path: str,
+    max_bytes: int | None = None,
+    normalize_newlines: bool = True,
+) -> tuple[str, str, TextFileSpec, bytes]:
+    """按 XP-03 严格解码普通文本文件，返回 ``(text, sha256, spec, raw_bytes)``。"""
+    raw, digest = _read_regular_file_bytes(path, display_path=display_path, max_bytes=max_bytes)
     try:
-        text = raw.decode("utf-8")
-        if normalize_newlines:
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        text, spec = decode_text_bytes(raw)
     except UnicodeDecodeError as exc:
-        raise ToolError(f"文件不是 UTF-8 文本：{display_path}") from exc
-    return text, hasher.hexdigest()
+        raise ToolError(f"文件不是可无损解码的文本（UTF-8 / BOM）：{display_path}") from exc
+    if normalize_newlines:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, digest, spec, raw
+
+
+def _read_regular_file_bounded(
+    path: Path,
+    *,
+    display_path: str,
+    max_bytes: int | None = None,
+    normalize_newlines: bool = True,
+) -> tuple[str, str]:
+    """安全读取普通文本文件：拒绝 FIFO/设备/套接字等特殊文件，并按确定性字节上限流式读取。"""
+    text, digest, _spec, _raw = _read_regular_file_spec(
+        path,
+        display_path=display_path,
+        max_bytes=max_bytes,
+        normalize_newlines=normalize_newlines,
+    )
+    return text, digest
 
 
 async def read_process_streams_bounded(
@@ -948,28 +985,52 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
         f"{expected_version[0]}:{expected_version[1]}" if expected_version is not None else None
     )
     previous: str | None = None
-    if path.is_file():  # 覆盖已有文件：记下旧内容，结果里附上 diff，界面直接展开增删
-        # 不为了展示 diff 而无界加载旧文件。
-        with contextlib.suppress(ToolError):
-            previous, _ = _read_regular_file_bounded(path, display_path=args.path)
-    _atomic_write_bytes(
-        path,
-        args.content.replace("\n", os.linesep).encode("utf-8"),
-        context=context,
-        raw_path=args.path,
-        expected_version=expected_version,
-    )
-    if context.telemetry is not None and previous != args.content:
+    prev_text = ""
+    existing_spec: TextFileSpec | None = None
+    existing_raw: bytes | None = None
+    if path.is_file():  # 覆盖已有文件：保留既有编码/BOM/换行，不可解码时拒绝静默覆盖
+        prev_text, _prev_digest, existing_spec, existing_raw = _read_regular_file_spec(
+            path, display_path=args.path, normalize_newlines=False
+        )
+        previous = prev_text.replace("\r\n", "\n").replace("\r", "\n")
+    final_text, target_spec = normalize_write_content(args.content, existing_spec=existing_spec)
+    if existing_spec is not None and existing_spec.newline == "mixed":
+        if args.content.replace("\r\n", "\n").replace("\r", "\n") == previous:
+            # read_file 展示为 LF；逻辑内容不变时仍保留原始混合换行。
+            final_text = prev_text
+        else:
+            raise ToolError("文件使用混合换行，无法无损整体覆盖；请使用局部 edit_file。")
+    try:
+        payload = encode_text_bytes(final_text, target_spec)
+    except UnicodeEncodeError as exc:
+        raise ToolError(
+            f"内容包含目标编码 {target_spec.encoding} 无法表示的字符：{args.path}"
+        ) from exc
+    changed = existing_raw is None or payload != existing_raw
+    if changed:
+        _atomic_write_bytes(
+            path,
+            payload,
+            context=context,
+            raw_path=args.path,
+            expected_version=expected_version,
+        )
+    else:
+        # 无变化不触碰磁盘，也不能把并发修改误报为成功。
+        context.check_writable(path, args.path)
+        if FileStateTracker._version(path) != expected_version:
+            raise ToolError(f"{args.path} 在写入核验前被修改过，请重新 read_file。")
+    if context.telemetry is not None and changed:
         context.telemetry.changed_paths.append(shown.as_posix())
     line_count = len(args.content.splitlines())
     context.record_file(
         path,
         ranges=[(1, line_count)],
         partial=False,
-        text=args.content,
+        text=final_text,
         source="write_file",
         total_lines=line_count,
-        edited=True,
+        edited=changed,
     )
     if context.telemetry is not None:
         version_after: str | None = None
@@ -1064,11 +1125,16 @@ def _apply_edit(text: str, path: str, args: FileEdit) -> tuple[str, int]:
     if args.old_string == args.new_string:
         raise ToolError("old_string 与 new_string 相同，没有需要修改的内容")
     old, new = args.old_string, args.new_string
+    profile = detect_newline_profile(text)
+    if profile in ("\r\n", "\n", "\r"):
+        # 即使单行 old 已直接命中，插入多行 new 也遵守文件的既有换行。
+        old = old.replace("\r\n", "\n").replace("\r", "\n").replace("\n", profile)
+        new = new.replace("\r\n", "\n").replace("\r", "\n").replace("\n", profile)
+    elif profile == "mixed" and any(ch in old or ch in new for ch in "\r\n"):
+        raise ToolError("文件使用混合换行，跨行替换无法可靠映射；请改用单行局部修改。")
+    if old == new:
+        raise ToolError("old_string 与 new_string 在原文件换行风格下相同，没有需要修改的内容")
     count = text.count(old)
-    if count == 0 and "\r\n" in text and "\r\n" not in old:
-        # Windows 换行文件：模型给的是 \n，按文件风格换算后再试
-        old, new = old.replace("\n", "\r\n"), new.replace("\n", "\r\n")
-        count = text.count(old)
     if count == 0:
         near = _fuzzy_near_match_snippet(text, old)
         raise ToolError(
@@ -1125,8 +1191,8 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     version_before = (
         f"{expected_version[0]}:{expected_version[1]}" if expected_version is not None else None
     )
-    # 有界安全读取普通文件并保留原文件的 \r\n 等换行风格
-    text, _ = _read_regular_file_bounded(
+    # 有界安全读取普通文件并保留原文件的编码、BOM 与 \r\n / \r 等换行风格
+    text, _digest, file_spec, _raw = _read_regular_file_spec(
         path, display_path=args.path, normalize_newlines=False
     )
 
@@ -1143,14 +1209,26 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
                 raise ToolError(f"第 {index} 项替换失败，未写入文件：{exc}") from exc
             raise
         replaced += count
-    _atomic_write_bytes(
-        path,
-        updated.encode("utf-8"),
-        context=context,
-        raw_path=args.path,
-        expected_version=expected_version,
-    )
-    if context.telemetry is not None and text != updated:
+    try:
+        encoded = encode_text_bytes(updated, file_spec)
+    except UnicodeEncodeError as exc:
+        raise ToolError(
+            f"替换结果包含原编码 {file_spec.encoding} 无法表示的字符：{args.path}"
+        ) from exc
+    changed = encoded != _raw
+    if changed:
+        _atomic_write_bytes(
+            path,
+            encoded,
+            context=context,
+            raw_path=args.path,
+            expected_version=expected_version,
+        )
+    else:
+        context.check_writable(path, args.path)
+        if FileStateTracker._version(path) != expected_version:
+            raise ToolError(f"{args.path} 在编辑核验前被修改过，请重新 read_file。")
+    if context.telemetry is not None and changed:
         context.telemetry.changed_paths.append(Path(shown).as_posix())
     updated_lines = len(updated.splitlines())
     context.record_file(
@@ -1160,7 +1238,7 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
         text=updated,
         source="multi_edit" if multi else "edit_file",
         total_lines=updated_lines,
-        edited=True,
+        edited=changed,
     )
     if context.telemetry is not None:
         version_after: str | None = None
@@ -1188,8 +1266,11 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
 def _windows_oem_encoding() -> str:
     """Windows 控制台程序（cmd 等）输出使用的 OEM 代码页，例如中文系统为 cp936。"""
     import ctypes  # 只在 Windows 分支用到，局部导入避免污染其他平台
+    from ctypes import wintypes
 
-    kernel32 = ctypes.windll.kernel32  # pyright: ignore[reportAttributeAccessIssue]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+    kernel32.GetOEMCP.argtypes = ()
+    kernel32.GetOEMCP.restype = wintypes.UINT
     return f"cp{kernel32.GetOEMCP()}"
 
 

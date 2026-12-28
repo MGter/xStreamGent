@@ -1,6 +1,6 @@
 # 0033 跨平台确定性机制与平台适配收口实施及审核手册
 
-> 状态：审核基线（06 补丁纳入，后续实施事项待逐项审核）
+> 状态：审核修订完成（基于 `b21af15` 逐项审校，按修订后顺序启动实施）
 > 调研基准：`3ed2d49`；本手册随 06 代码提交 `e2a0950` 入库，2026-12-28
 > 适用范围：Python ≥ 3.12；Windows 原生、Linux、macOS；本地与 SSH 远端工作区；CLI/TUI/Web/Desktop。
 > 注意：本文提出工程目标和验收标准，不将尚未实现的能力宣称为已完成。Windows 06 补丁已通过本地审查与验证入库；不等同于全部平台适配完成，仍须按本文清单审核。
@@ -34,7 +34,7 @@ xStreamGent 的主体 Harness 已完成文件状态单源、结构化执行结�
 | 桌面 | 独立服务、托盘、WebView2、PyInstaller/NSIS、Windows IPC | 可选 ConPTY 依赖和实际冻结 exe 的持续验证 |
 | 验证 | 基准 CI 四项通过；Windows 144 passed / 12 skipped；另有 54 项本地模拟测试通过 | macOS、真实双向 SSH 与不同文件系统不是现有 CI 的充分覆盖 |
 
-已在隔离环境复现的现象：完整性标签按精确目录计数，父子重叠时会独立恢复；未登记目录也可触发 Medium 恢复；通用授权校验未识别模拟 junction；Linux 上模拟 Windows 远端注册表会把远端路径本地化；后台采集不能正确还原 CP936 中文字节。以上是源码行为和受控模拟，不是实际 Windows ACL 越权攻击证明。
+已在隔离环境复现的现象：完整性标签按精确目录计数，父子重叠时会独立恢复；未登记目录也可触发 Medium 恢复；通用授权入口未沿祖先目录分量校验 junction/reparse point 且 `permissions.py`/`tools.py` 常规路径解析未统一拦截；Linux 上模拟 Windows 远端注册表会把远端路径本地化；后台采集不能正确还原 CP936 中文字节。以上是源码行为和受控模拟，不是实际 Windows ACL 越权攻击证明。
 
 ### 1.1 06 补丁纳入状态（`e2a0950`）
 
@@ -43,13 +43,19 @@ xStreamGent 的主体 Harness 已完成文件状态单源、结构化执行结�
 | 审核议题 | 06 已覆盖或增强 | 尚待审核/实施 |
 |---|---|---|
 | XP-01 | Win32 API 明确签名、LockFileEx、同根引用计数、先终止 Job 再清理标签/私有临时目录 | 原始 IL/ACL 的事务记录与准确恢复、祖先/后代根冲突、PID 创建时间纳入标签持有记录、所有异常终态回收 |
-| XP-02 | 进程查询/句柄封装收口，ConPTY 读背压、增量 UTF-8 输入和有界写队列 | 前后台、验证器、洪泛/取消的统一进程生命周期和 Windows 标签恢复 |
+| XP-02 | 进程查询/句柄封装收口，ConPTY 读背压、增量 UTF-8 输入与异步写队列（输入队列有界，读取回调有背压） | 前后台、验证器、洪泛/取消的统一进程生命周期和 Windows 标签恢复 |
 | XP-03/04 | Windows 远端编辑器 PowerShell 模板，askpass UTF-8 与明确 CRLF；跨块终端输入保真 | 用户文件编码/BOM、write_file 全文换行转换和混合换行编辑契约；后台 OEM 输出 |
 | XP-05 | 临时目录释放延迟的有限重试、桌面日志占用时安全降级 | 文件替换共享冲突、ACL/属性/文件系统证据完备性 |
 | XP-06/07 | Windows 远端 editor_argv 使用远端 PureWindowsPath 语法及 PowerShell 安全引用 | RemoteWorkspace/ToolRegistry 整体 root 隔离、远端 shell schema、通用 junction 授权入口 |
 | W06 | 共享/独占文件锁、锁失败显式拒绝、Win32 句柄签名、Win32 进程身份、桌面与终端回归 | 真实冻结 exe/安装包验证、pywinpty 发行策略、真实双向 SSH 和原生平台能力矩阵 |
 
 **审核要求**：不要重复实现 06 已有薄层；需要改动时应收口现有调用方并验证。只有实际通过对应 AT 条目的真实平台或故障注入验收，才可以把议题关闭。
+
+### 1.2 07 / W03 补丁审核状态
+
+07 基于 `b21af15`，在后续 CI 修复之上应用。它优先实现本地用户文本严格 UTF-8/BOM 解码、已有文件编码与换行保留、禁止无证据覆盖、后台输出增量解码。审核补强包括：混合换行逻辑无变化不重新落盘，不能安全映射的整文件或跨行变更拒绝；单行替换插入多行时遵循原统一换行；BOM 之后的正文 U+FEFF 保留；旧文件超过读取上限时停止覆盖；后台发生有损解码或已输出非 ASCII 后切换编码时提示文本可能失真；修复 Windows CI 测试清单续行。
+
+本阶段仍为部分覆盖：显式 CP936 用户文件读写入口、FileStateTracker 编码元数据、项目 EOL 配置、前台/后台/工具链/SSH 共用输出编码来源和不确定性、远端写入一致性、真实 Windows 各 shell 和文件系统验收尚未完成。AT-01/02/09 不得因此全部关闭；CI 通过也不等同于全平台实际验收。
 
 ## 2. 跨平台的十二类风险清单
 
@@ -78,7 +84,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
  File IO + FileState       WorkspaceBackend       Process execution
  编码/换行/原子提交         本地 / 远端             spawn / drain / stop / reap
              │                      │                      │
-     本地文件系统 API          SSH host 事事实权威          已有 SandboxProvider
+     本地文件系统 API          SSH host 事实权威          已有 SandboxProvider
                                                         ├─ bwrap/Landlock
                                                         └─ Windows ACL/IL/Job
              │
@@ -114,9 +120,9 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 
 1. 统一获取已校验的可写根，在解析前识别联接和其他不支持的 reparse point。记录原始路径、真实目录身份及规范路径；拒绝危险根和不可证明的父子关系。
 2. 短期优先采取保守的重叠策略：同一个根并行持有可计数；跨进程的祖先/后代重叠操作序列化或明确拒绝，避免复杂的递归覆盖合并。按确定顺序持锁；不可只按字符串前缀判断祖先。
-3. 获取原始安全描述符相关字段和完整性标签；只记录、修改并恢复该机制实际变更的字段，不以保存整个 ACL 后盲目覆盖并行用户修改。以 API 查询为准，不解析本地化 icacls 文本猜测结果。
-4. 持久化事务记录先于实际修改（同目录原子写入、必要时同步）。记录稳定操作 ID、目录身份、持有者 PID 与创建时间、原标签/修改范围、进度、恢复结果。记录应存于受保护的应用私有目录，拒绝低完整性子进程篡改。无记录、身份不符时不得擅自恢复 Medium。
-5. 状态至少区分 PREPARED / APPLIED / RELEASING / RESTORED / RECOVERY_REQUIRED。恢复验证目录未换身份；必须处理操作中途 crash、日志写入失败、恢复失败。恢复失败不能先删除凭据，应保留可诊断记录供启动时检查。
+3. 通过 Win32 API（`GetNamedSecurityInfoW(..., LABEL_SECURITY_INFORMATION, ...)`）读取原 Mandatory Label RID（单个 `DWORD`：Low/Medium/High/无显式标签），不做通用 DACL 快照与 diff；capability SID 写 ACE 按独立 SID 精确移除，不解析本地化 icacls 文本猜测结果。
+4. 持久化事务记录先于实际修改（同目录原子写入并 `fsync`）。记录稳定操作 ID、目录身份、持有者 PID 与创建时间、原标签 RID、进度与恢复结果。记录存于受保护的应用私有目录，拒绝低完整性子进程篡改。无记录或身份不符时不得擅自恢复 Medium。
+5. 状态机精简为 3 态：`ACTIVE` / `RESTORED` / `RECOVERY_REQUIRED`。恢复前验证目录未换身份；必须处理操作中途 crash、日志写入失败、恢复失败。恢复失败不得提前删除凭据，保留可诊断记录供启动恢复检查。
 6. 退出时先确保受控进程树完全终止，再释放 ACL/IL 占用与私有临时目录；在独立 finally 清理句柄，清理某一资源失败不得阻断其余资源回收。禁止用固定权限覆盖未知用户原始状态。
 7. 覆盖前台、后台、自动后台验证、命令超时、取消、输出超限、宿主断连、helper 失败和启动恢复。保留 Windows enforcement=partial 的诚实语义，不暗示网络与读隔离或完整 OS 安全边界。
 8. 能力探测包括 Windows 版本、实际文件系统、ACL 支持、受限令牌/Job 能力、必要系统工具。验证失败时拒绝受约束命令，不能自动升级到 danger-full-access。必要时显示明确诊断和可选 WSL 方案。
@@ -128,7 +134,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 **定位**：`agent/tools.py`、`agent/background.py`、`agent/toolchain/runner.py`、`agent/ssh_tool.py`、`agent/search_tools.py`、`extensions/builtin/{container,media}.py`、`remote/host.py`。
 
 1. 提取现有重复的 spawn 参数、输出采集、终止与等待函数，保持现有 ToolResult 和 CheckRunner 接口。先迁移工具链 runner，再逐个迁移调用点；禁止再次复制同名 private helper。
-2. 把执行会话、工作区、策略、防火墙/标签清理责任作为进程生命周期上下文。后台保留长期运行策略和环形缓冲，不强行套用前台退出模型。共享底层有界采集与安全终止机制，而不是共享一个庞大 Job 类。
+2. 把执行会话、工作区、策略与终态清理钩子（如 Windows 标签释放）直接绑定到进程句柄生命周期，避免 `background.py` 等调用方漏调。后台保留长期运行策略和环形缓冲，不强行套用前台退出模型。共享底层有界采集与安全终止机制，而不是共享一个庞大 Job 类。
 3. POSIX 使用单独进程组；Windows 对受控进程优先使用已存在的 Job Object 能力，明确定义句柄所有权、继承策略和关闭顺序；taskkill 为经验证的回退而非绝对保障。禁止杀未经验证的 PID，必要时确认创建时间。
 4. 同时排空两个输出流，使用字节上限和独立的总输出保护。超限/取消/超时后继续有限排空，避免 wait 由于管道背压阻塞。清理必须有 deadline；若不能确认副作用已结算，结果 UNKNOWN/已有 pending_settlement。
 5. 把输出完整性、明确的退出状态和清理异常传给 ToolExecMeta/RawExecution/后台完成事件；不把超限部分输出当完整 pytest 结果；旧远端协议未知处理不变。
@@ -151,7 +157,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 实现建议：
 
 - 现有 `_read_regular_file_bounded` 负责有界普通文件字节读取；如要支持多编码，拆为读取原始 bytes 与只在明确策略下解码两步，摘要始终基于原字节。
-- 小型内部值对象（名称随项目现有惯例）可包含 encoding、BOM、newline profile、digest、observed version、lossless。没有证据的猜测不作为写保护依据。
+- 小型内部值对象（名称随项目现有惯例）记入 `FileStateTracker` 元数据，包含 encoding、BOM、newline profile、digest、observed version、lossless。`edit_file`/`multi_edit` 仅在 `lossless=True` 且编码明确（BOM 或显式指定）时按原编码回写，否则显式拒绝写入；没有证据的猜测不作为写保护依据。
 - BOM 检测顺序避免 UTF-32 与 UTF-16 前缀冲突；解析 BOM 与文字数据分开；禁止把 BOM 变成正文字符或重复写入；不能解码时不使用 errors="replace" 后再编码写回。
 - 操作模型仍使用 Unicode 字符串；对已有文件按原明确编码写入，不能表示的字符显式失败；编码转换必须明确用户意图。
 - 前后台、工具链与 SSH 输出共享流式解码策略。跨 chunk 维护增量 decoder，不能对每个 chunk 独立冗余猜测编码。stdout/stderr 各自状态；UTF-8 与 OEM 的选择要避免“先输出 UTF-8，遇到无效字节后整体改读另一编码”的无提示破坏。记录编码来源及 uncertain/lossy。
@@ -165,7 +171,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 
 - 读取展示可投影成 LF；版本、字节摘要和编辑来源仍对应原文件内容。
 - edit_file/multi_edit 仅改变匹配目标。匹配可基于规范化逻辑行，但需映射到原字节/原文本位置；未修改区域、末尾有无换行、BOM、混合换行须保持。对无法安全映射的混合换行，明确拒绝或要求具体策略，不能强制全文件转换。
-- write_file 创建新文件：优先显式项目约定（例如有效的 Git attributes 与项目配置），否则遵循文档明确默认 LF；输入明确携带原始 CRLF 时不再机械二次转换。
+- write_file 创建新文件：默认 LF（输入明确携带原始 CRLF 时保持原样，不再机械二次转换）；如需遵循项目约定，仅做轻量 `.editorconfig` `end_of_line` 支持，不手写完整 `.gitattributes` 规则解析器。
 - write_file 覆盖已有文件：保持既有明确编码及换行约定。如为混合换行/存在复杂转换，只有用户明确选择全文改写/换行策略才允许相应改变；不得声称文件其余字节不变。
 - 成败以字节、摘要和真实替换动作判断；无变化不重新写入，不无意义改变文件版本或 ACL。Git diff 应仅展示语义变化。
 - Git 项目可以用 `.gitattributes` 明确文本 EOL、二进制文件规则和必要的 working-tree-encoding。不要改变用户全局 Git 配置，不要替用户重归一化全仓，除非单独批准。
@@ -177,7 +183,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 - 继续复用同目录临时文件 + 同步成功 + 提交前版本与真实路径复核 + 原子替换。现有乐观复核不是对非协作外部写者的 CAS；文档不得过度承诺。
 - Windows 杀软/编辑器可能以不支持 delete sharing 的方式打开文件。识别明确的暂时 sharing violation；最多数次短退避，每次重新核验版本、真实文件身份、权限与目标仍一致；遇到明确权限拒绝或外部修改立即失败。不可通过删除旧文件再复制作为退路。
 - 新建文件如需严格 no-clobber，应使用系统能保证“不存在才创建”的原语；平台无法实现时明确降级/拒绝，不能把 exists + replace 说成严格无竞争保证。
-- 保存尽可能必要的文件属性（POSIX mode、Windows ACL/属性等）；对 hardlink、ADS、特殊文件以及无法保留的信息定义行为，默认不悄悄丢弃；不能通过重新 chmod 模拟完整 ACL。
+- 保存尽可能必要的文件属性（POSIX mode 等）；Windows 第一版继续使用 `os.replace` + 共享冲突有限重试，并诚实记录其不保留目标文件自定义显式 NTFS ACL 的局限，仅在有明确需求与实机夹具后再引入 `ReplaceFileW`。对 hardlink、ADS、特殊文件定义明确拒绝或降级行为。
 - 所有实际加载（read/edit/preview/diff/摘要/远端）应有容量与特殊文件检查。避免只限制渲染字符却无界读内存。新建文件内容、编辑结果扩张与输出留底也需合理上限；失败写入应清理临时文件。
 - FileStateTracker 以原始内容摘要为兜底。Windows st_ctime 不等价 POSIX 元数据更改时间；20ms racy-stat 窗口只是局部优化，无法覆盖 FAT/SMB/NFS 等全部精度和缓存语义。不可信文件系统下优先禁用快速正文缓存/重新计算摘要；禁止以固定任意窗口证明绝对一致。
 - 验证候选快照继续包含内容、执行权限、子模块、相关输入；读取不完整、枚举失败、权限变化无法核实则 UNKNOWN，不产生通过证据。
@@ -194,7 +200,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 
 1. 由远端 hello 返回可信的 root、os、路径语法与 shell 方言，绑定连接和工作区身份；只在远端宿主做真实路径 resolve/stat/授权。
 2. 本地用 Path；远端纯字面运算按目标平台选 PureWindowsPath/PurePosixPath（或保留经验证的原始远端路径字符串）。对远端不得调用本机 exists、resolve、stat、expanduser、abspath。PurePath 是语法工具，不是安全校验。
-3. 使用已有 WorkspaceBackend/RemoteWorkspace 承载远端 stat/list/read/exec/显示路径；尽量只改跨域调用点，避免全仓换类型。ToolRegistry 为远端保留正确的根语义；本地专用 calculate 等不需要远端路径。
+3. 使用已有 WorkspaceBackend/RemoteWorkspace 承载远端 stat/list/read/exec/显示路径；尽量只改跨域调用点，避免全仓换类型。给 `build_default_registry` 提供轻量的 `remote_os` / 跳过本地 `Path.resolve()` 入口供 `build_remote_registry` 复用，同时透传远端 shell 方言；本地专用 calculate 等不需要远端路径。
 4. RPC 策略发出的 workspace_root 应严格等于可信远端 root；不同系统客户端不能把本机根、home、授权路径直接投射给远端。连接/根变化时使对应远端上下文证据失效。
 5. 通用路径授权统一校验额外根、临时授权根、readonly roots 的原始 symlink/junction；Windows 路径中 `C:foo`、盘符切换、UNC、设备路径、ADS、尾点/空格、保留设备名、长路径在相应操作边界明确允许或拒绝。规范化后比较组件与实际文件身份，不使用 startswith 进行授权。
 6. 大小写/Unicode 不全局 lower/normalize：大小写敏感目录、Linux 独立文件及 macOS Unicode 规范化语义不同；仅在明确知道卷/目录语义时消歧，必要时由宿主提供身份。禁止把两个真实文件合并为一个状态记录。
@@ -218,7 +224,7 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 - 区分用户交互终端偏好（Windows PowerShell 7/5.1/cmd）与 Agent run_command 的执行 shell；不能因用户打开 PowerShell 就宣称后台工具改用它。
 - 工具内部的 Git/RG 辅助命令只接受已定义的只读形状，加输出上限；远端执行结果无法确认时 UNKNOWN，禁止盲重试可能已产生副作用的操作。
 - 环境变量、PATH（pathsep）、HOME/TEMP/TMP、大小写、可执行文件查找、代理、CWD 按实际执行方处理。环境应为逐调用快照，不修改父进程的全局环境来模拟某个平台。
-- Windows askpass 与冻结 exe helper 明确编码及精确换行，不输出密码到日志；避免 write_text 叠加 CRLF；检查引号、路径含空格/中文、交互取消，保持凭据在既有边界内。
+- Windows askpass 与冻结 exe helper 明确编码及精确换行（`write_text(..., newline="")` 避免 Windows 文本模式将 `\r\n` 叠加为 `\r\r\n`），不输出密码到日志；检查引号、路径含空格/中文、交互取消，保持凭据在既有边界内。
 - 对 PowerShell EncodedCommand 等平台已有机制，仅使用固定受控模板和安全参数；不要将模型任意字符串插入高权限命令，不为 shell 方言另造通用翻译器。
 
 ## 7. 第四阶段（P1/P2）：锁、IPC、时钟、能力探测
@@ -228,14 +234,14 @@ Agent / Loop / Budget / Context                    ← 不感知底层实现差�
 - IPC 保持 Windows 命名管道、POSIX UNIX socket；区分绝对路径长度、认证、权限、监听/连接失败、重连。Windows 默认 Proactor 支持 subprocess，不能无条件使用 POSIX add_reader/fd 行为。
 - 可取消的 deadline、耗时及速率用 monotonic；外部持久化记录用带时区 UTC 时间。系统时间变化不应破坏超时或跨会话顺序；文件系统版本时间单独处理。
 - Windows、Linux、macOS 和具体文件系统支持能力分别描述：探测失败不能自动高权限运行。没有原生安全后端的平台只能按既有策略 fail-closed，或提供用户明确授权的模式。WSL 是独立执行环境，不等同 Windows 原生。
-- 冻结 exe 场景中 sys.executable 是应用自身，并不总是 Python 解释器；helper 参数优先保留安全入口、避免递归启动 UI，multiprocessing 使用适配的 freeze_support 与实际入口验证。不要用“路径存在”替代可运行测试。
+- 冻结 exe 场景中 `sys.executable` 是应用自身，并不总是 Python 解释器；W06 前须完成全仓 `sys.executable` 调用点静态审计（区分内置子命令入口与 Python 脚本执行），避免递归启动 UI；multiprocessing 使用适配的 `freeze_support` 与实际入口验证。不要用“路径存在”替代可运行测试。
 
 ## 8. 第五阶段（P2）：桌面与发行物验收
 
 定位 `desktop/app.py`、`desktop/service.py`、`desktop/window.py`、`terminal.py`、`packaging/windows/xsgent.spec`、`packaging/windows/launcher.py`、`scripts/build-windows.ps1`、`.github/workflows/ci.yml`。
 
 1. 先明确 Windows 原生最低支持版本、Python 版本、x64/ARM64、NTFS/非 NTFS、是否支持网络卷、PowerShell 5.1/7、ConPTY、WebView2 和 WSL 的支持层级。初期只承诺实际验收的组合。
-2. ConPTY 依赖 pywinpty 如果是发布版承诺功能，应纳入 Windows 条件依赖、锁文件、PyInstaller 收集与可用性测试；如果仍是可选功能，冻结版本在 UI 明确不可用，不提示用户执行源码环境 uv add 就能修复打包成品。
+2. W06 前先明确拍板 `pywinpty` 发行策略：若作为发布版承诺功能，纳入 Windows 条件依赖、锁文件、PyInstaller 收集与可用性测试；若保持可选，冻结版本（`sys.frozen`）在 UI/报错中明确提示“打包版暂不支持内置终端”，不得再提示用户执行 `uv add pywinpty`。
 3. 增加 Windows CI 的实际冻结应用 smoke（与常规源码快测拆分，可先对 release 或相关文件改动触发）：构建目录版 exe，检查静态资源和 DLL，运行控制台帮助、服务端绑定回环地址及身份校验、内部 sandbox/helper/askpass/regex-helper 分发、PTY 最小启动与退出（承诺支持时）。
 4. 再检查 NSIS 安装、升级、卸载、非管理员、中文用户名/安装路径、程序目录有空格、WebView2 缺失降级、离线启动和旧状态文件恢复。卸载/升级保留用户配置、会话、凭据，除非用户明确选择清除。
 5. 版本号、依赖锁、产物 SHA-256、签名状态写入发布记录。不得把源码测试从成功直接推断为安装程序、签名或 ARM64 可用。
@@ -307,15 +313,15 @@ Windows 真实发行物构建在 Windows 环境执行 `scripts/build-windows.ps1
 | PR | 内容 | 进入条件 / 依赖 | 完成判据 |
 |---|---|---|---|
 | W00 | 合并既有补丁与 baseline 记录 | 审查 06 与后续输入；去重冲突；不重复实现在用机制 | 最新 SHA、平台 CI、已覆盖/未覆盖标注；保持代码工作区干净 |
-| W01 | XP-01 沙箱事务与真实清理 | W00；先确认可支持的 Windows 卷/权限语义 | AT-04、07 真实 Windows 通过；恢复失败可诊断、未修改原标签不会错改 |
+| W01 | XP-01 沙箱事务与真实清理 | W00；先在 `windows-latest` CI 确认 runner 对 Low IL/Restricted Token/Job 的真实权限 | AT-04、07 真实 Windows 通过；恢复失败可诊断、未修改原标签不会错改 |
 | W02 | XP-02 进程管理薄层收口 | W01 约定 cleanup 契约，可先抽现有 helper 并保留兼容 | AT-06、07；前台/后台/检查统一清理入口，无重复树终止实现 |
-| W03 | XP-03/04 文本保真 | 基准 fixture 写入与只读契约；与 W01/W02 无冲突时可独立提交 | AT-01、02、09；无 CRCRLF，未知编码不覆盖，前后台输出一致 |
+| W03（前置优先） | XP-03/04 文本编码、换行保真与后台流式解码 | W00 完成后即可独立前置实施（零平台阻塞，立即消除 Windows CRCRLF 损坏） | AT-01、02、09；无 CRCRLF，未知编码不覆盖，前后台输出一致 |
 | W04 | XP-05 文件替换与证据 | W03 统一字节/换行处理；W01 权限与身份契约 | AT-05、12；安全失败、版本准确、新冲突回归 |
 | W05 | XP-06/07 跨主机路径与环境描述 | 明确远端协议与当前 host 能力；先 fake 再真实连接 | AT-03、04、08、09；双向异构路径/策略正确 |
 | W06 | IPC/锁/桌面/发行物 | W00 检查已有 Win32 薄层；W01、W02 原生安全完成 | AT-10、11；冻结 exe smoke；安全降级与清理 |
 | W07 | 冻结机制，真实模型与压力评测 | 以上关键阻塞解决、用户确认预算 | 真实成功率/成本/故障数据；只按数据选择进一步减法 |
 
-每个 PR 应独立提交，保留原有测试的意图，仅迁移故障注入点，不通过删除断言让 CI 变绿。出现重复机制时优先删除旧分支、迁移消费者；内部类可以变，外部工具语义、持久化格式、权限政策须有兼容或明确迁移。
+**推荐实际执行顺序**：`W00 → W03（前置）→ W01 → W02 → W04 → W05 → W06 → W07`（保持稳定议题编号不变）。每个 PR 应独立提交，保留原有测试的意图，仅迁移故障注入点，不通过删除断言让 CI 变绿。出现重复机制时优先删除旧分支、迁移消费者；内部类可以变，外部工具语义、持久化格式、权限政策须有兼容或明确迁移。
 
 **停止条件**：达到核心 AT 验收且跨平台真实测试不出现已知 P0，再冻结新机制；后续优化必须有可复现缺陷、成本/时延证据或新增真实平台需求。暂不新增通用插件框架、全量文件系统虚拟化、跨主机自动授权、任意编码自动检测、复杂调度服务或为了拆分而拆分大文件。尚不支持的平台能力明确公布，不为“全平台支持”降低安全约束。
 
