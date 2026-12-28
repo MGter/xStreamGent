@@ -108,13 +108,14 @@ async def test_multi_edit_sequential_single_write(
     registry = _registry(tmp_path)
     await registry.execute("read_file", json.dumps({"path": path.name}))
     writes: list[bytes] = []
-    original = Path.write_bytes
+    original = os.replace
 
-    def track_write(target: Path, data: bytes) -> int:
-        writes.append(data)
-        return original(target, data)
+    def track_replace(source: Any, target: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(target) == path:
+            writes.append(Path(source).read_bytes())
+        original(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_bytes", track_write)
+    monkeypatch.setattr(os, "replace", track_replace)
     edits = [
         {"old_string": "a\nb", "new_string": "temp\ntemp"},
         {"old_string": "temp", "new_string": "done", "replace_all": True},
