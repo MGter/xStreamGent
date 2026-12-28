@@ -1054,6 +1054,7 @@ export async function pickRemote(start, extra = {}) {
 export async function settingsDialog(options = null) {
   const data = await attempt(callHere("settings.get"));
   if (!data) return;
+  const canRestart = Boolean(data.serverControl?.canRestart);
   const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
   const defaultBase = (api) => kinds.find((kind) => kind.id === api)?.baseUrl ?? "";
   data.providers = data.providers ?? [];
@@ -1688,7 +1689,9 @@ export async function settingsDialog(options = null) {
         h("div.net-status-card", {},
           h("div.net-status-line", {}, h("b", {}, "当前监听："), h("code", {}, activeList)),
           net.restartRequired
-            ? h("div.net-restart-hint", {}, "检测到监听 IP 配置与当前进程不一致，请重启 Web 服务使新监听地址生效。")
+            ? h("div.net-restart-hint", {},
+              h("span", {}, "检测到监听 IP 配置与当前进程不一致，请重启 Web 服务使新监听地址生效。"),
+              canRestart ? button("立即重启", () => restartServer(), "mini") : null)
             : null,
           localIpBar,
           clientIpRow),
@@ -1732,7 +1735,7 @@ export async function settingsDialog(options = null) {
       reasoningOffValue: provider.reasoningOffValue ?? null,
       enabled: Boolean(provider.enabled),
     }));
-  const save = async () => {
+  const save = async ({ close = true, silent = false } = {}) => {
     const disabledSkills = data.skills.filter((skill) => !skill.enabled).map((skill) => skill.name);
     const payload = { ...data, providers: providerForms(), disabledSkills };
     const wsPayload = wsFormPayload();
@@ -1757,13 +1760,16 @@ export async function settingsDialog(options = null) {
       bindChanged = netPayload.bindMode !== initialNetBindMode
         || String(netPayload.bindHosts) !== initialNetBindHosts;
     }
-    if (!await attempt(callHere("settings.save", payload))) return;
-    box.close();
-    toast(
-      bindChanged
-        ? "设置已保存（IP 黑白名单已立即生效；监听 IP 需重启 Web 服务后生效）"
-        : "设置已保存，下次请求生效",
-    );
+    if (!await attempt(callHere("settings.save", payload))) return false;
+    if (close) box.close();
+    if (!silent) {
+      toast(
+        bindChanged
+          ? "设置已保存（IP 黑白名单已立即生效；监听 IP 需重启 Web 服务后生效）"
+          : "设置已保存，下次请求生效",
+      );
+    }
+    return true;
   };
   if (data.webNetwork) {
     const net = data.webNetwork;
@@ -1787,14 +1793,55 @@ export async function settingsDialog(options = null) {
     ? `xSgent v${state.hello.version}${state.hello.gitSha ? ` · ${state.hello.gitSha}` : ""}`
     : "";
   const versionLabel = versionText ? h("span.dim.dialog-version", {}, versionText) : null;
+  let restarting = false;
+  const restartServer = async () => {
+    if (restarting) return;
+    const dirty = JSON.stringify(data) !== before;
+    const runningCount = Number(data.serverControl?.runningSessions ?? 0);
+    const runningNote = runningCount > 0 ? `（当前有 ${runningCount} 个对话正在运行，重启会中断它们）` : "";
+    if (dirty) {
+      const ok = await confirmBox(
+        `当前有未保存的设置${runningNote}，是否先保存再重启 Web 服务？`,
+        "保存并重启",
+      );
+      if (!ok) return;
+      if (!await save({ close: false, silent: true })) return;
+    } else {
+      const ok = await confirmBox(
+        `确定要重启 Web 服务吗？${runningNote}重启后页面将自动重连。`,
+        "重启服务",
+      );
+      if (!ok) return;
+    }
+    restarting = true;
+    const res = await attempt(callHere("server.restart", {}));
+    if (!res) {
+      restarting = false;
+      return;
+    }
+    box.close();
+    toast("正在重启 Web 服务，请稍候，页面将自动重连…");
+    api.addEventListener("open", () => {
+      toast("Web 服务已重启并重新连接");
+    }, { once: true });
+  };
+  const restartBtn = canRestart
+    ? h("button.restart-server-btn", {
+      type: "button",
+      onclick: () => restartServer(),
+      title: "重启 Web 服务（如有未保存修改会提示先保存）",
+    }, icon("refresh"), h("span", {}, "重启服务"))
+    : null;
   const box = modal("设置", [bar, body, models], {
     className: "wide settings",
     guard,
     dismiss: true,
     buttons: [
-      ...(versionLabel ? [versionLabel, h("span.spacer")] : []),
+      ...(versionLabel ? [versionLabel] : []),
+      ...(restartBtn ? [restartBtn] : []),
+      ...((versionLabel || restartBtn) ? [h("span.spacer")] : []),
       button("取消", () => box.leave()),
-      button("保存", save, "primary"),
+      button("保存", () => save(), "primary"),
     ],
   });
   box.addEventListener("keydown", (event) => {

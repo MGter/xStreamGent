@@ -19,6 +19,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import signal
 import socket
 import sys
@@ -1526,6 +1527,20 @@ def _bind_listeners(
     raise AssertionError("unreachable")
 
 
+def _restart_argv() -> tuple[str, list[str]]:
+    """构造原地重启当前 Web 进程的可执行文件与参数列表。"""
+    if getattr(sys, "frozen", False):
+        return sys.executable, [sys.executable, *sys.argv[1:]]
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and not os.path.exists(argv0):
+        resolved = shutil.which(argv0)
+        if resolved:
+            argv0 = resolved
+    if argv0 and os.path.exists(argv0):
+        return sys.executable, [sys.executable, argv0, *sys.argv[1:]]
+    return sys.executable, [sys.executable, "-m", "xsgent", *sys.argv[1:]]
+
+
 def serve(
     settings: Settings,
     root: Path,
@@ -1536,65 +1551,131 @@ def serve(
     tls: tuple[str, str] | None = None,
     replace_existing: bool = False,
 ) -> None:
-    """启动服务并一直运行到 Ctrl+C / SIGTERM。"""
-    listeners, port = _bind_listeners(hosts, port, replace_existing=replace_existing)
-    bound = [listener.getsockname()[0] for listener in listeners]
-    pid_file: Path | None = None
-    try:
-        pid_file = _write_pid_file(port, bound)
-        token = load_token()
-        hub = Hub(
-            settings=settings,
-            root=root,
-            store=SessionStore(),
-            provider=select_sandbox_provider(),
-            extensions=ExtensionRuntime.create(settings, root),
+    """启动服务并一直运行到 Ctrl+C / SIGTERM；支持从网页设置触发优雅重启。"""
+    suppress_open = bool(os.environ.pop("XSGENT_WEB_NO_OPEN", ""))
+    restart_port_raw = os.environ.pop("XSGENT_WEB_RESTART_PORT", "")
+    initial_port = port
+    if port == 0 and restart_port_raw.isdigit():
+        port = int(restart_port_raw)
+    should_open = open_browser and not suppress_open
+    current_settings = settings
+    current_hosts = list(hosts)
+    current_port = port
+
+    while True:
+        desktop_instance = os.environ.get("XSGENT_DESKTOP_INSTANCE")
+        listeners, bound_port = _bind_listeners(
+            current_hosts, current_port, replace_existing=replace_existing
         )
-        hub.runtime_bind_hosts = tuple(bound)
-        hub.runtime_port = port
-        hub.network_policy = WebNetworkPolicy()
-        urls = [f"{'https' if tls else 'http'}://{_url_host(name)}:{port}/" for name in bound]
-        if sys.stdout.isatty():
-            shown = [f"{url}?ticket={create_pairing_ticket(token)}" for url in urls]
-            hint = (
-                "配对链接 5 分钟内单次有效。也可在登录页输入 "
-                f"{xsgent_home() / 'web-token'} 文件中的令牌。按 Ctrl+C 停止。"
+        bound = [listener.getsockname()[0] for listener in listeners]
+        pid_file: Path | None = None
+        restart_requested = False
+        try:
+            pid_file = _write_pid_file(bound_port, bound)
+            token = load_token()
+            hub = Hub(
+                settings=current_settings,
+                root=root,
+                store=SessionStore(),
+                provider=select_sandbox_provider(),
+                extensions=ExtensionRuntime.create(current_settings, root),
             )
-        else:  # 作为服务运行时输出会进系统日志，不能带上令牌
-            shown = urls
-            hint = f"登录令牌在 {xsgent_home() / 'web-token'}"
-        click.echo("\n".join(["xSgent Web：", *shown, f"工作目录：{root}", hint]))
-        if not all(map(_is_loopback, bound)) and tls is None:
-            click.echo(
-                "提示：正在监听非本机地址且没有启用 HTTPS，令牌与终端内容会明文传输；"
-                "请只在可信网络（如 Tailscale）中使用，或加 --tls-cert / --tls-key。",
-                err=True,
+            hub.runtime_bind_hosts = tuple(bound)
+            hub.runtime_port = bound_port
+            hub.network_policy = WebNetworkPolicy()
+            server_ref: list[uvicorn.Server] = []
+
+            def request_restart(_ref: list[uvicorn.Server] = server_ref) -> None:
+                nonlocal restart_requested
+                if restart_requested:
+                    return
+                restart_requested = True
+                if not _ref:
+                    return
+                srv = _ref[0]
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.call_later(0.15, setattr, srv, "should_exit", True)
+                except RuntimeError:
+                    srv.should_exit = True
+
+            hub.request_restart = request_restart
+            urls = [
+                f"{'https' if tls else 'http'}://{_url_host(name)}:{bound_port}/" for name in bound
+            ]
+            if sys.stdout.isatty():
+                shown = [f"{url}?ticket={create_pairing_ticket(token)}" for url in urls]
+                hint = (
+                    "配对链接 5 分钟内单次有效。也可在登录页输入 "
+                    f"{xsgent_home() / 'web-token'} 文件中的令牌。按 Ctrl+C 停止。"
+                )
+            else:  # 作为服务运行时输出会进系统日志，不能带上令牌
+                shown = urls
+                hint = f"登录令牌在 {xsgent_home() / 'web-token'}"
+            click.echo("\n".join(["xSgent Web：", *shown, f"工作目录：{root}", hint]))
+            if not all(map(_is_loopback, bound)) and tls is None:
+                click.echo(
+                    "提示：正在监听非本机地址且没有启用 HTTPS，令牌与终端内容会明文传输；"
+                    "请只在可信网络（如 Tailscale）中使用，或加 --tls-cert / --tls-key。",
+                    err=True,
+                )
+            _log.info("Web 启动 %s 端口=%d root=%s", bound, bound_port, root)
+            if should_open and (os.name == "nt" or os.environ.get("DISPLAY") or _is_macos()):
+                with contextlib.suppress(webbrowser.Error):
+                    webbrowser.open(f"{urls[0]}?ticket={create_pairing_ticket(token)}")
+            app = create_app(hub, token)
+            config = uvicorn.Config(
+                app,
+                proxy_headers=False,
+                log_level="warning",
+                access_log=False,  # 访问日志会带上地址里的令牌
+                ws="websockets-sansio",
+                ws_max_size=16 * 1024 * 1024,
+                timeout_graceful_shutdown=3,
+                ssl_certfile=tls[0] if tls else None,
+                ssl_keyfile=tls[1] if tls else None,
             )
-        _log.info("Web 启动 %s 端口=%d root=%s", bound, port, root)
-        if open_browser and (os.name == "nt" or os.environ.get("DISPLAY") or _is_macos()):
-            with contextlib.suppress(webbrowser.Error):
-                webbrowser.open(f"{urls[0]}?ticket={create_pairing_ticket(token)}")
-        app = create_app(hub, token)
-        config = uvicorn.Config(
-            app,
-            proxy_headers=False,
-            log_level="warning",
-            access_log=False,  # 访问日志会带上地址里的令牌
-            ws="websockets-sansio",
-            ws_max_size=16 * 1024 * 1024,
-            timeout_graceful_shutdown=3,
-            ssl_certfile=tls[0] if tls else None,
-            ssl_keyfile=tls[1] if tls else None,
+            server = uvicorn.Server(config)
+            server_ref.append(server)
+            if hasattr(app, "state"):
+                app.state.on_shutdown = lambda _srv=server: setattr(_srv, "should_exit", True)
+            with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C 是正常的停止方式，已完成收尾
+                server.run(sockets=listeners)
+        finally:
+            _close_listeners(listeners)
+            if pid_file is not None:
+                _remove_pid_file(pid_file)
+
+        if not restart_requested:
+            break
+        _log.info("Web 服务正在重启…")
+        click.echo("正在重启 xSgent Web 服务…", err=True)
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        if desktop_instance:
+            os.environ["XSGENT_DESKTOP_INSTANCE"] = desktop_instance
+        if os.name != "nt":
+            os.environ["XSGENT_WEB_NO_OPEN"] = "1"
+            if initial_port == 0:
+                os.environ["XSGENT_WEB_RESTART_PORT"] = str(bound_port)
+            exe, argv = _restart_argv()
+            try:
+                os.execv(exe, argv)
+            except OSError as exc:
+                _log.warning("os.execv 重启失败，回退进程内重启：%s", exc)
+        # Windows 或 execv 不可用时：在当前进程内重新加载配置与监听地址并重启
+        from xsgent.config import ConfigError, load_settings
+        from xsgent.web.network import load_web_network_config
+
+        with contextlib.suppress(ConfigError):
+            current_settings = load_settings(require_model=False)
+        current_hosts = list(
+            load_web_network_config().effective_bind_hosts(ensure_loopback=bool(desktop_instance))
         )
-        server = uvicorn.Server(config)
-        if hasattr(app, "state"):
-            app.state.on_shutdown = lambda: setattr(server, "should_exit", True)
-        with contextlib.suppress(KeyboardInterrupt):  # Ctrl+C 是正常的停止方式，已完成收尾
-            server.run(sockets=listeners)
-    finally:
-        _close_listeners(listeners)
-        if pid_file is not None:
-            _remove_pid_file(pid_file)
+        current_port = bound_port
+        should_open = False
+        time.sleep(0.15)
 
 
 def _is_macos() -> bool:

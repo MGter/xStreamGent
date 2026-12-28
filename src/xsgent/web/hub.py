@@ -11,7 +11,7 @@ import contextlib
 import json
 import os
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -177,6 +177,7 @@ class Hub:
     runtime_bind_hosts: tuple[str, ...] = ()
     runtime_port: int = 0
     network_policy: WebNetworkPolicy | None = None
+    request_restart: Callable[[], None] | None = None
 
     def __init__(
         self,

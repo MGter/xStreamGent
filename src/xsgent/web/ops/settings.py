@@ -43,6 +43,8 @@ from xsgent.web.protocol import (
     ProvidersModelsRequest,
     ProvidersModelsResponse,
     ProvidersTestRequest,
+    ServerRestartRequest,
+    ServerRestartResponse,
     SettingsGetRequest,
     SettingsModelsRequest,
     SettingsModelsResponse,
@@ -216,6 +218,10 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
             active_port=active_port,
             client_ip=client_ip,
         ),
+        "serverControl": {
+            "canRestart": callable(getattr(hub, "request_restart", None)),
+            "runningSessions": sum(1 for item in hub.views.values() if item.running),
+        },
         "additionalDirs": "\n".join(str(p) for p in current.additional_dirs),
         "reasoningOffValue": current.reasoning_off_value or "",
         # 模型来源：默认来源（上面的地址）之外可以再加，密钥只回传“有没有”与打码预览
@@ -411,6 +417,18 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
     return result.keys
 
 
+async def handle_server_restart(hub: Any, client: Client, req: ServerRestartRequest) -> Any:
+    """触发 Web 服务优雅重启：先返回响应，再延迟退出并原地重新拉起进程。"""
+    del client, req
+    callback = getattr(hub, "request_restart", None)
+    if not callable(callback):
+        raise HubError("当前运行环境不支持从网页重启服务，请在终端手动重启。")
+    running = sum(1 for item in hub.views.values() if item.running)
+    _log.info("收到网页端重启服务请求（活跃会话=%d）", running)
+    callback()
+    return {"restarting": True, "runningSessions": running}
+
+
 def register(router: OpRouter) -> None:
     router.register("avatar.clear", AvatarClearRequest, AvatarsResponse, handle_avatar_clear)
     router.register("avatar.set", AvatarSetRequest, AvatarsResponse, handle_avatar_set)
@@ -430,4 +448,7 @@ def register(router: OpRouter) -> None:
     )
     router.register(
         "settings.save", SettingsSaveRequest, SettingsSaveResponse, handle_settings_save
+    )
+    router.register(
+        "server.restart", ServerRestartRequest, ServerRestartResponse, handle_server_restart
     )

@@ -234,6 +234,10 @@ export interface SchedulesToggleRequest {
   enabled?: boolean | null;
 }
 
+export interface ServerRestartRequest {
+  session?: string;
+}
+
 export interface SessionArchiveRequest {
   session?: string;
   archived?: boolean;
@@ -490,6 +494,11 @@ export interface OkResponse {
 
 export interface ProvidersModelsResponse {
   models: string[];
+}
+
+export interface ServerRestartResponse {
+  restarting?: boolean;
+  runningSessions?: number;
 }
 
 export interface SessionTreeResponse {
@@ -756,6 +765,7 @@ export interface OpRequestMap {
   "schedules.run": SchedulesRunRequest;
   "schedules.save": SchedulesSaveRequest;
   "schedules.toggle": SchedulesToggleRequest;
+  "server.restart": ServerRestartRequest;
   "session.archive": SessionArchiveRequest;
   "session.close": SessionCloseRequest;
   "session.feedback": SessionFeedbackRequest;
@@ -828,6 +838,7 @@ export interface OpResponseMap {
   "schedules.run": OkResponse;
   "schedules.save": Record<string, unknown>[];
   "schedules.toggle": Record<string, unknown>[];
+  "server.restart": ServerRestartResponse;
   "session.archive": unknown;
   "session.close": unknown;
   "session.feedback": FeedbackResponse;

@@ -336,6 +336,12 @@ class SettingsSaveRequest(OpRequest):
     web_network: Any = Field(default=None, alias="webNetwork")
 
 
+class ServerRestartRequest(SessionOpRequest):
+    """触发 Web 服务优雅重启。"""
+
+    pass
+
+
 class AvatarSetRequest(SessionOpRequest):
     role: str = ""
     data_url: str = Field(default="", alias="dataUrl")
@@ -639,6 +645,13 @@ class SshHostsResponse(RootModel[list[str]]):
 
 class SettingsModelsResponse(RootModel[list[str]]):
     pass
+
+
+class ServerRestartResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    restarting: bool = True
+    running_sessions: int = Field(default=0, alias="runningSessions")
 
 
 class SettingsSaveResponse(RootModel[dict[str, str]]):
