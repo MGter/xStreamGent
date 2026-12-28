@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from xsgent.agent import scheduler as sched
 from xsgent.agent.session import SessionStore
@@ -56,7 +57,7 @@ def test_reuse_mode_binds_dedicated_session_and_enqueues_when_busy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
-    settings = Settings(api_key="test-key", model="gpt-5")
+    settings = Settings(api_key=SecretStr("test-key"), model="gpt-5")
     store = SessionStore(tmp_path / "sessions")
     hub = Hub(settings=settings, root=tmp_path, store=store)
 
