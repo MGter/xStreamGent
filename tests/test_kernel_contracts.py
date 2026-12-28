@@ -9,7 +9,6 @@ from pathlib import Path
 from xsgent.agent.kernel import (
     AssembledContext,
     BudgetController,
-    BudgetPolicyProtocol,
     FileStamp,
     ReadRequest,
     WorkspaceState,
@@ -73,11 +72,15 @@ def test_workspace_state_separates_disk_valid_and_in_context(tmp_path: Path) -> 
     assert vis_evicted.disk_valid is True
     assert vis_evicted.in_context is False
     assert vis_evicted.can_short_circuit is False
-    assert ws.lookup_read_cache(req_a, stamp_a, is_in_context=lambda _: False) is None
+    assert not ws.inspect_read_visibility(
+        req_a, stamp_a, is_in_context=lambda _: False
+    ).can_short_circuit
 
     # 2. 写 a.py 仅失效 a.py，保留 b.py
     ws.invalidate_for_write_args(json.dumps({"path": "a.py"}))
-    assert ws.lookup_read_cache(req_a, stamp_a, is_in_context=lambda _: True) is None
+    assert not ws.inspect_read_visibility(
+        req_a, stamp_a, is_in_context=lambda _: True
+    ).can_short_circuit
 
     sub_b = ReadRequest(resolved_path=req_b.resolved_path, offset=5, limit=5)
     vis_b = ws.inspect_read_visibility(sub_b, stamp_b, is_in_context=lambda _: True)
@@ -89,13 +92,14 @@ def test_workspace_state_separates_disk_valid_and_in_context(tmp_path: Path) -> 
 
     # 3. 按 call_id 驱逐后不再命中
     ws.evict_call_ids(["call_b"])
-    assert ws.lookup_read_cache(sub_b, stamp_b, is_in_context=lambda _: True) is None
+    assert not ws.inspect_read_visibility(
+        sub_b, stamp_b, is_in_context=lambda _: True
+    ).can_short_circuit
 
 
-def test_budget_controller_conforms_to_policy_protocol() -> None:
-    """BudgetController 实现多策略 Protocol，且不依赖文件账本或子代理 Session。"""
+def test_budget_controller_effort_decisions() -> None:
+    """BudgetController 依据回合信号调频，不依赖文件账本或子代理 Session。"""
     budget = BudgetController()
-    assert isinstance(budget, BudgetPolicyProtocol)
 
     budget.reset_turn(prompt_chars=40)
     d0 = budget.select_effort("high", budget.build_step_signals(phase="locate", step=1))
@@ -114,4 +118,4 @@ def test_budget_controller_conforms_to_policy_protocol() -> None:
     )
     assert rolling_only.hard_trimmed is False
     assert rolling_only.was_trimmed is True
-    assert FileStamp(mtime_ns=1, size=2).as_pair() == (1, 2)
+    assert FileStamp(mtime_ns=1, size=2).as_version() == (1, 2, None, None)

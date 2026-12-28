@@ -84,15 +84,6 @@ def _candidate_entries(
     return ordered
 
 
-def hint_signature(entries: Sequence[FileStateEntry]) -> str:
-    """状态签名：路径 + 状态 + 版本；相同状态不重复发送提示。"""
-    raw = "\n".join(
-        f"{e.path}|{e.state}|{e.version}|{e.edited_seq}|{e.partial}|{e.stale}"
-        for e in sorted(entries, key=lambda item: item.path)
-    )
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-
-
 def project_file_hints(
     entries: Sequence[FileStateEntry],
     *,

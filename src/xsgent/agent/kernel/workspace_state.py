@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from xsgent.agent.file_state import FileStateTracker
-from xsgent.agent.kernel.contracts import CacheHit, FileStamp, ReadRequest, ReadVisibility
+from xsgent.agent.kernel.contracts import FileStamp, ReadRequest, ReadVisibility
 from xsgent.agent.tools import ReadFileArgs
 
 
@@ -94,19 +94,6 @@ class WorkspaceState:
                 return vis
             stale_context = vis
         return stale_context or ReadVisibility(disk_valid=False, in_context=False)
-
-    def lookup_read_cache(
-        self,
-        req: ReadRequest,
-        stamp: FileStamp,
-        *,
-        is_in_context: Callable[[str], bool],
-    ) -> CacheHit | None:
-        """仅当磁盘快照有效且内容仍在模型上下文中时返回命中结果。"""
-        vis = self.inspect_read_visibility(req, stamp, is_in_context=is_in_context)
-        if vis.can_short_circuit and vis.call_id is not None:
-            return CacheHit(call_id=vis.call_id, is_subrange=vis.is_subrange)
-        return None
 
     def record_read_cache(
         self, req: ReadRequest, stamp: FileStamp, call_id: str, *,

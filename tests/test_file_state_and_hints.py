@@ -16,7 +16,6 @@ from xsgent.agent.file_state_view import (
     HINT_HEADER,
     FileHintProjector,
     FileStateEntry,
-    hint_signature,
     project_file_hints,
 )
 from xsgent.agent.loop import Agent
@@ -154,7 +153,6 @@ def test_revalidate_and_compaction_rebuild_projection() -> None:
     # 压缩后 reset：同一状态也重新从可信记录投影
     projector.reset()
     assert "a.py" in projector.render(entries2, edit_intent=True)
-    assert hint_signature(entries1) != hint_signature(entries2)
 
 
 def test_projection_limits_order_and_token_budget() -> None:

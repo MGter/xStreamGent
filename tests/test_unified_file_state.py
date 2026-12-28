@@ -147,13 +147,13 @@ async def test_context_dedup_never_reuses_same_mtime_changed_content(tmp_path: P
     assert resolved is not None
     req, stamp = resolved
     ws.record_read_cache(req, stamp, "read", range_end=1, total_lines=1)
-    assert ws.lookup_read_cache(req, stamp, is_in_context=lambda _: True) is not None
+    assert ws.inspect_read_visibility(req, stamp, is_in_context=lambda _: True).can_short_circuit
     st = path.stat()
     path.write_text("bbbb\n", encoding="utf-8")
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     changed = ws.resolve_read_call("read_file", json.dumps({"path": path.name}))
     assert changed is not None
-    assert ws.lookup_read_cache(*changed, is_in_context=lambda _: True) is None
+    assert not ws.inspect_read_visibility(*changed, is_in_context=lambda _: True).can_short_circuit
 
 
 async def test_version_change_after_read_does_not_attach_old_content_to_new_version(
@@ -185,4 +185,6 @@ def test_context_metadata_alone_cannot_create_file_record(tmp_path: Path) -> Non
     req, stamp = resolved
     ws.record_read_cache(req, stamp, "unverified", range_end=1, total_lines=1)
     assert ws.tracker.lookup(path, root=tmp_path) is None
-    assert ws.lookup_read_cache(req, stamp, is_in_context=lambda _: True) is None
+    assert not ws.inspect_read_visibility(
+        req, stamp, is_in_context=lambda _: True
+    ).can_short_circuit

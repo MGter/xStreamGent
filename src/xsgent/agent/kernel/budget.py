@@ -11,7 +11,7 @@ from xsgent.agent.kernel.contracts import EffortDecision, StepSignals
 
 
 class BudgetController:
-    """单回合预算信号跟踪与双向思考调频控制器（满足 BudgetControllerProtocol）。"""
+    """单回合预算信号跟踪与双向思考调频控制器。"""
 
     def __init__(self) -> None:
         self._last_tool_failed = False

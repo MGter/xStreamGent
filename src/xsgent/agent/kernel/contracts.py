@@ -1,7 +1,7 @@
-"""xStreamGent 模块化内核值对象与多实现接口契约。
+"""xStreamGent 模块化内核值对象与运行事实契约。
 
 遵循 ``docs/architecture/kernel-contract.md``：
-- 仅在确实存在多种实现或需要替换的位置（模型 Provider、ToolDriver、预算策略）定义 Protocol；
+- 仅在真实存在不同实现和调用方的位置定义 Protocol；这里不保留未使用的空壳接口。
 - 其余模块直接使用普通类，不做空壳抽象；
 - 严禁反向导入 ``loop.py``、``web/``、``cli/``。
 """
@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal
 
 from xsgent.agent.telemetry import ReasonCode, ToolStatus
 
@@ -23,9 +23,6 @@ class FileStamp:
     digest: str | None = None
     ctime_ns: int | None = None
     inode: int | None = None
-
-    def as_pair(self) -> tuple[int, int]:
-        return (self.mtime_ns, self.size)
 
     def as_version(self) -> tuple[int, int, int | None, int | None]:
         return (self.mtime_ns, self.size, self.ctime_ns, self.inode)
@@ -54,14 +51,6 @@ class ReadVisibility:
     def can_short_circuit(self) -> bool:
         """只有磁盘未变且内容仍在模型当前上下文中，才允许重复读短路。"""
         return self.disk_valid and self.in_context and self.call_id is not None
-
-
-@dataclass(frozen=True)
-class CacheHit:
-    """允许短路的读缓存命中结果。"""
-
-    call_id: str
-    is_subrange: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,28 +119,3 @@ class EffortDecision:
     direction: str  # "up" | "down" | "hold"
     reason: str
     trigger: str | None = None
-
-
-@runtime_checkable
-class ModelTransportProtocol(Protocol):
-    """多模型 Provider 替换接口。"""
-
-    def stream_turn(self, messages: list[Any], tools: list[Any] | None = None) -> Any: ...
-
-
-@runtime_checkable
-class ToolDriverProtocol(Protocol):
-    """可替换工具驱动执行接口（内置工具 / MCP / 远程代理）。"""
-
-    async def execute(self, name: str, arguments: str, **kwargs: Any) -> str: ...
-
-
-@runtime_checkable
-class BudgetPolicyProtocol(Protocol):
-    """可替换预算与思考调频策略接口。"""
-
-    def select_effort(
-        self,
-        base_effort: str | None,
-        signals: StepSignals,
-    ) -> EffortDecision: ...
