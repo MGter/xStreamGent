@@ -1749,8 +1749,13 @@ export class ChatPane {
 
   keepBottom(change) {
     const stick = this.atBottom();
+    const prevTop = stick ? 0 : this.transcript.scrollTop;
     change();
-    if (stick) this.transcript.scrollTop = this.transcript.scrollHeight;
+    if (stick) {
+      this.transcript.scrollTop = this.transcript.scrollHeight;
+    } else {
+      this.transcript.scrollTop = prevTop;
+    }
     return stick;
   }
 
@@ -1943,6 +1948,28 @@ export class ChatPane {
             this.#applyGroupCollapsed(node.nextElementSibling);
           }
         } else if (!oldGroup && !nextIsProcess) {
+          const sameChatBody = (item.kind === "assistant" || item.kind === "user")
+            && existing.item.kind === item.kind
+            && existing.item.text === item.text
+            && existing.item.name === item.name
+            && existing.item.at === item.at;
+          if (sameChatBody) {
+            const oldCol = $(".msg-col", oldNode);
+            const newCol = $(".msg-col", node);
+            const oldFoot = oldCol && ($(".assistant-foot", oldCol) || $(":scope > .actions", oldCol));
+            const newFoot = newCol && ($(".assistant-foot", newCol) || $(":scope > .actions", newCol));
+            if (oldFoot && newFoot) oldFoot.replaceWith(newFoot);
+            else if (oldFoot && !newFoot) oldFoot.remove();
+            else if (!oldFoot && newFoot && oldCol) oldCol.append(newFoot);
+            this.nodeItems.set(oldNode, item);
+            this.nodes.set(item.id, { item, node: oldNode });
+            const nextGroup = oldNode.nextElementSibling;
+            if (nextGroup?.classList.contains("process-group")) {
+              this.#syncProcessDock(nextGroup);
+              this.#applyGroupCollapsed(nextGroup);
+            }
+            return;
+          }
           oldNode.replaceWith(node);
           const nextGroup = node.nextElementSibling;
           if (nextGroup?.classList.contains("process-group")) {
