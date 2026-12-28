@@ -599,9 +599,9 @@ def test_chat_effort_and_providers_commands(monkeypatch: Any, tmp_path: Path) ->
     assert result.exit_code == 0, result.output
     assert "思考强度：auto" in result.output and "思考强度已设为 high" in result.output
     assert "思考强度只能是" in result.output
-    assert seen[0] == ("relay/big", "high")  # 裸模型名补上了来源前缀，档位带进了请求
+    assert seen[0] == ("中转/big", "high")  # 裸模型名补上了来源名称前缀，档位带进了请求
     assert "relay · OpenAI Chat Completions · https://relay.test/v1 · 有密钥" in result.output
-    assert "relay/big · 中转（当前）" in result.output
+    assert "中转/big · 中转（当前）" in result.output
 
 
 def test_chat_clear_starts_new_session(monkeypatch: Any, tmp_path: Path) -> None:

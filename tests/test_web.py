@@ -933,7 +933,7 @@ async def test_model_providers_save_test_and_never_leak_keys(
         relay = saved["providers"][1]
         assert (relay["id"], relay["hasKey"], relay["keyPreview"]) == ("relay", True, "sk-re…cdef")
         assert "0123456789" not in json.dumps(saved)
-        assert "relay/c-1" in saved["models"] and saved["reasoningEffort"] == "high"
+        assert "中转/c-1" in saved["models"] and saved["reasoningEffort"] == "high"
 
         relay["baseUrl"] = "https://moved.test"  # 界面把行原样交回、密钥留空：沿用保存的
         await browser.call("settings.save", **{**saved, "disabledSkills": [], "providers": [relay]})

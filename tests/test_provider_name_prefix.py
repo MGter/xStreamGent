@@ -15,7 +15,7 @@ from xsgent.model_catalog import model_choices, model_groups
 
 
 def test_default_provider_keeps_fetched_model_verbatim() -> None:
-    settings = Settings(api_key="default-key", model="long/gpt-6.3-astra")
+    settings = Settings(api_key=SecretStr("default-key"), model="long/gpt-6.3-astra")
     route = resolve_model(settings, "long/gpt-6.3-astra")
     assert route.provider.id == "default"
     assert route.model == "long/gpt-6.3-astra"
@@ -30,7 +30,7 @@ def test_named_provider_prefixes_by_name_and_keeps_legacy_id_compatible() -> Non
         api_key=SecretStr("sk-ds"),
         models=("deepseek-flash", "deepseek-v4-pro"),
     )
-    settings = Settings(api_key="default-key", model="gpt-5", providers=(ds,))
+    settings = Settings(api_key=SecretStr("default-key"), model="gpt-5", providers=(ds,))
 
     assert provider_prefix(ds, settings) == "DeepSeek"
     assert qualify_model(ds, "deepseek-flash", settings) == "DeepSeek/deepseek-flash"
@@ -75,7 +75,7 @@ def test_duplicate_provider_names_fallback_to_id_to_avoid_collision() -> None:
         api_key=SecretStr("sk-2"),
         models=("deepseek-chat",),
     )
-    settings = Settings(api_key="default-key", model="gpt-5", providers=(p1, p2))
+    settings = Settings(api_key=SecretStr("default-key"), model="gpt-5", providers=(p1, p2))
 
     assert provider_prefix(p1, settings) == "key-11111111"
     assert provider_prefix(p2, settings) == "key-22222222"
