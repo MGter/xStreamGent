@@ -69,8 +69,8 @@ def test_rolling_compaction_shrinks_old_large_tool_outputs_without_mutating_hist
     assert result.shortened_tool_messages == 1
     assert result.compacted_tool_call_ids == ("tc_old_big",)
 
-    by_id = {
-        m["tool_call_id"]: m["content"]
+    by_id: dict[str, str] = {
+        str(m.get("tool_call_id")): str(m.get("content") or "")
         for m in result.messages
         if isinstance(m, dict) and m.get("role") == "tool"
     }
@@ -167,8 +167,8 @@ async def test_read_dedup_subrange_and_path_scoped_write_invalidation(
         await agent.aclose()
 
     assert "完成" in answer
-    tool_results = {
-        m["tool_call_id"]: m["content"]
+    tool_results: dict[str, str] = {
+        str(m.get("tool_call_id")): str(m.get("content") or "")
         for m in session.messages
         if isinstance(m, dict) and m.get("role") == "tool"
     }
