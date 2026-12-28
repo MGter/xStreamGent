@@ -1081,27 +1081,54 @@ async def test_branch_reasoning_effort_override_expert_and_fallback(tmp_path: Pa
 async def test_branch_write_scopes_injection_and_overlap_warning(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "sessions")
     parent = store.create(tmp_path)
-    llm = ScriptedLLM(
-        [
-            _tool_turn(
-                _spawn_call(
-                    "s1",
-                    "改模块A",
-                    "修改 a.py",
-                    write_scopes=["src/a.py", "tests/test_a.py"],
-                ),
-                _spawn_call(
-                    "s2",
-                    "改模块A相关",
-                    "修改 src 下文件",
-                    write_scopes=["src"],
-                ),
-            ),
-            _final("子1完成"),
-            _final("子2完成"),
-            _final("父完成"),
-        ]
-    )
+    # 父与两个分支的模型请求允许并发；按调用者路由测试响应，而非依赖全局 FIFO 时序。
+    class ScopedLLM:
+        def __init__(self) -> None:
+            self.requests: list[dict[str, Any]] = []
+            self.parent_calls = 0
+            self.children = 0
+            self.children_seen = asyncio.Event()
+            self.child_systems: list[str] = []
+
+        async def stream_turn(
+            self, messages: list[Any], tools: list[Any] | None = None
+        ) -> AsyncIterator[StreamEvent]:
+            self.requests.append(
+                {"messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)}
+            )
+            is_child = any(
+                message.get("role") == "user"
+                and "## 预期修改范围" in str(message.get("content"))
+                for message in messages
+            )
+            if not is_child:
+                self.parent_calls += 1
+                if self.parent_calls == 1:
+                    events = _tool_turn(
+                        _spawn_call(
+                            "s1", "改模块A", "修改 a.py",
+                            write_scopes=["src/a.py", "tests/test_a.py"],
+                        ),
+                        _spawn_call(
+                            "s2", "改模块A相关", "修改 src 下文件", write_scopes=["src"],
+                        ),
+                    )
+                else:
+                    await asyncio.wait_for(self.children_seen.wait(), timeout=5)
+                    events = _final("父完成")
+            else:
+                self.children += 1
+                self.child_systems.append(str(messages[0]["content"]))
+                if self.children >= 2:
+                    self.children_seen.set()
+                events = _final("子完成")
+            for event in events:
+                yield event
+
+        async def aclose(self) -> None:
+            pass
+
+    llm = ScopedLLM()
     notices: list[str] = []
     agent = _agent(tmp_path, parent, llm, notices=notices)
     try:
@@ -1109,12 +1136,10 @@ async def test_branch_write_scopes_injection_and_overlap_warning(tmp_path: Path)
     finally:
         await agent.aclose()
 
-    child_sys = [
-        req["messages"][0]["content"]
-        for req in llm.requests[1:3]
-        if req["messages"] and req["messages"][0]["role"] == "system"
-    ]
+    child_sys = llm.child_systems
+    assert len(child_sys) == 2
     assert any("# Write Scope" in s and "`src/a.py`" in s for s in child_sys)
+    assert any("# Write Scope" in s and "`src`" in s for s in child_sys)
     assert any("write_scopes 重叠" in n for n in notices)
 
 

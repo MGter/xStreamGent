@@ -113,7 +113,10 @@ def test_ssh_spec_builds_safe_argv() -> None:
 def test_ssh_config_hosts_and_completion(monkeypatch: Any, tmp_path: Path) -> None:
     (tmp_path / ".ssh").mkdir()
     (tmp_path / ".ssh" / "config").write_text("Host *\n  X y\nHost dev build-*\nhost=lab !no\n")
+    # Windows Path.home() 优先 USERPROFILE，而非 POSIX HOME。
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert Path.home() == tmp_path
     assert ssh_config_hosts() == ["dev", "lab"]
     assert _slash_candidates("/ssh ") == ["local", "dev", "lab"]
     assert _slash_candidates("/ssh d") == ["dev"]
