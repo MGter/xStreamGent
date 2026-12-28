@@ -406,18 +406,15 @@ def test_readonly_roots_allows_reading_uploads_but_denies_writing(tmp_path: Path
     write_tool = registry.get("write_file")
     assert read_tool is not None and write_tool is not None
 
-    out = asyncio.run(
-        read_tool.handler(read_tool.args_model(path=str(crash)), registry.context)
-    )
+    async def call(tool: Any, **kwargs: Any) -> str:
+        assert tool.args_model is not None
+        return await tool.handler(tool.args_model(**kwargs), registry.context)
+
+    out = asyncio.run(call(read_tool, path=str(crash)))
     assert "segfault at 0xdeadbeef" in out
 
     with pytest.raises(ToolError):
-        asyncio.run(
-            write_tool.handler(
-                write_tool.args_model(path=str(crash), content="tampered"),
-                registry.context,
-            )
-        )
+        asyncio.run(call(write_tool, path=str(crash), content="tampered"))
 
 
 def test_extract_file_attachments_and_replay_structured_files(tmp_path: Path) -> None:
