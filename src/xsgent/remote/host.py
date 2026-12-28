@@ -14,6 +14,7 @@ import contextlib
 import getpass
 import os
 import platform
+import re
 import socket
 import sys
 from pathlib import Path
@@ -27,6 +28,9 @@ from xsgent.agent.tools import (
     ToolError,
     ToolRegistry,
     build_default_registry,
+    read_process_streams_bounded,
+    spawn_options,
+    terminate_process_tree,
 )
 from xsgent.remote.protocol import (
     MAX_LINE_BYTES,
@@ -37,9 +41,9 @@ from xsgent.remote.protocol import (
     policy_from_json,
     tool_meta_to_json,
 )
-from xsgent.winconsole import hidden_window_kwargs
 
-EXEC_ALLOWED = frozenset({"git", "rg"})
+MAX_AUX_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_AUX_TIMEOUT_SECONDS = 30.0
 
 
 class Host:
@@ -186,35 +190,94 @@ class Host:
         if not path.is_file():
             raise ValueError(f"不是普通文件：{raw}")
         with path.open("rb") as stream:
-            return base64.b64encode(stream.read(max(0, limit))).decode("ascii")
+            data = stream.read(max(0, min(limit, MAX_AUX_OUTPUT_BYTES)))
+            return base64.b64encode(data).decode("ascii")
+
+    def _readonly_argv(self, argv: list[str]) -> list[str]:
+        """仅接受界面实际使用的只读命令形状；不接受任意 Git/RG 参数。"""
+        if not argv:
+            raise ValueError("不允许空命令")
+        if argv[0] == "rg":
+            files = ["--files", "--hidden", "--glob", "!.git"]
+            search = ["-il", "--hidden", "--glob", "!.git", "--max-filesize", "128K", "--"]
+            rest = argv[1:]
+            if rest[:len(files)] == files and rest[len(files):] in (
+                [rest[-1]], ["--", rest[-1]]
+            ):
+                return ["rg", "--no-config", *files, "--", str(self._inside(rest[-1]))]
+            if rest[:len(search)] == search and len(rest) == len(search) + 2:
+                return ["rg", "--no-config", *search, rest[-2], str(self._inside(rest[-1]))]
+        if argv[0] == "git":
+            rest = argv[1:]
+            prefix = ["--literal-pathspecs", "-c", "core.fsmonitor=false"]
+            if rest[:len(prefix)] == prefix:
+                rest = rest[len(prefix):]
+            if not rest:
+                raise ValueError("不允许空 Git 操作")
+            sub, *args = rest
+            opts, sep, paths = args, False, []
+            if "--" in args:
+                index = args.index("--")
+                opts, sep, paths = args[:index], True, args[index+1:]
+            for path in paths:
+                self._inside(path)
+            allowed = {
+                "status": {"--porcelain", "--porcelain=v2", "--branch",
+                           "--untracked-files=no", "-uall", "-z"},
+                "diff": {"--relative", "--no-renames", "--no-ext-diff", "--no-textconv",
+                         "--no-color", "--cached", "--name-status", "-z"},
+                "ls-files": {"--others", "--exclude-standard", "-z"},
+                "show": {"--no-color", "--no-ext-diff", "--no-textconv", "--stat", "--patch"},
+                "log": {"--graph", "--all", "--decorate=short", "--decorate=full", "--no-color",
+                        "--topo-order", "--branches", "--remotes", "--tags", "HEAD",
+                        "--decorate-refs=HEAD", "--decorate-refs=refs/",
+                        "--decorate-refs-exclude=refs/heads/xsgent/*",
+                        "--decorate-refs-exclude=refs/heads/worktree-agent-*",
+                        "--exclude=xsgent/*", "--exclude=worktree-agent-*"},
+            }
+            valid = sub in allowed and all(
+                arg in allowed[sub]
+                or (sub == "show" and re.fullmatch(r"[0-9a-fA-F]{7,64}", arg))
+                or (sub == "log" and (
+                    arg.startswith("--format=") or re.fullmatch(r"-n[0-9]{1,5}", arg)
+                ))
+                for arg in opts
+            )
+            # diff/show may invoke configured external diff helpers unless explicitly disabled.
+            if valid:
+                safe = ["--no-ext-diff", "--no-textconv"] if sub in {"diff", "show", "log"} else []
+                return ["git", *prefix, "--no-pager", sub, *safe, *opts,
+                        *(["--", *paths] if sep else [])]
+        raise ValueError("不允许的只读辅助命令")
 
     async def _exec(self, params: dict[str, Any]) -> dict[str, Any]:
-        """界面用的只读辅助命令（git 状态/日志/diff、rg 文件列表）；只允许 git 与 rg。"""
-        argv = [str(item) for item in params.get("argv") or []]
-        if not argv or argv[0] not in EXEC_ALLOWED:
-            raise ValueError(f"不允许的命令：{argv[:1]}")
-        limit = int(params.get("limit") or 1 << 20)
+        argv = self._readonly_argv([str(item) for item in params.get("argv") or []])
+        limit = max(1, min(MAX_AUX_OUTPUT_BYTES, int(params.get("limit") or 1 << 20)))
+        timeout = max(0.1, min(MAX_AUX_TIMEOUT_SECONDS, float(params.get("timeout") or 15)))
+        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=self.root,
+            env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
-            **hidden_window_kwargs(),
+            **spawn_options(),
         )
         try:
-            stdout, _ = await asyncio.wait_for(
-                process.communicate(), float(params.get("timeout") or 15)
+            stdout, _, truncated = await read_process_streams_bounded(
+                process, timeout=timeout, max_bytes=limit,
+                hard_limit_bytes=MAX_AUX_OUTPUT_BYTES + 65536,
             )
-        except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-            await process.communicate()
+        except BaseException:
+            await terminate_process_tree(process)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout=5)
             raise
         return {
             "code": process.returncode,
-            "stdout": base64.b64encode(stdout[:limit]).decode("ascii"),
-            "truncated": len(stdout) > limit,
+            "stdout": base64.b64encode(stdout).decode("ascii"),
+            "truncated": truncated,
         }
 
     def _checkpoint(self, params: dict[str, Any]) -> dict[str, str] | None:

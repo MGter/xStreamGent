@@ -28,19 +28,23 @@ async def test_background_command_lifecycle(tmp_path: Path) -> None:
     job_id = started.split("已在后台启动 ", 1)[1].split("（", 1)[0]
     out = ""
     first = await registry.execute(
-        "command_output", json.dumps({"job_id": job_id, "wait_seconds": 5})
+        "command_output", json.dumps({"job_id": job_id, "wait_seconds": 5}), policy=policy
     )
     assert "运行中" in first and "line1" in first
     for _ in range(30):
         await asyncio.sleep(0.1)
-        out = await registry.execute("command_output", json.dumps({"job_id": job_id}))
+        out = await registry.execute(
+            "command_output", json.dumps({"job_id": job_id}), policy=policy
+        )
         if "[stderr] err" in out:
             break
     assert "line3" in out and "[stderr] err" in out
     since = int(out.rsplit("since=", 1)[1])
-    empty = await registry.execute("command_output", json.dumps({"job_id": job_id, "since": since}))
+    empty = await registry.execute(
+        "command_output", json.dumps({"job_id": job_id, "since": since}), policy=policy
+    )
     assert "没有新输出" in empty
-    killed = await registry.execute("command_kill", json.dumps({"job_id": job_id}))
+    killed = await registry.execute("command_kill", json.dumps({"job_id": job_id}), policy=policy)
     assert "已退出" in killed
-    with pytest.raises(Exception, match="没有后台命令"):
+    with pytest.raises(Exception, match="没有本会话可访问的后台命令"):
         await registry.execute("command_output", json.dumps({"job_id": "job-999"}))

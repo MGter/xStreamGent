@@ -135,6 +135,24 @@ class TokenUsage:
     cached_tokens: int = 0  # 输入里命中服务端前缀缓存的部分（prompt_tokens_details）
     reasoning_tokens: int = 0  # 输出里推理/思考的部分（completion_tokens_details）
     cache_reported: bool = False  # 区分服务端明确上报（含 0 命中）与未上报缓存字段
+    # None 表示单次调用，按 cache_reported 推导；汇总时记录实际覆盖的输入 token。
+    cache_observed_prompt_tokens: int | None = field(default=None, compare=False)
+
+    @property
+    def observed_cache_prompt_tokens(self) -> int:
+        if self.cache_observed_prompt_tokens is not None:
+            return min(max(self.cache_observed_prompt_tokens, 0), max(self.prompt_tokens, 0))
+        return max(self.prompt_tokens, 0) if self.cache_reported or self.cached_tokens > 0 else 0
+
+    @property
+    def cache_coverage(self) -> float | None:
+        return (self.observed_cache_prompt_tokens / self.prompt_tokens
+                if self.prompt_tokens > 0 else None)
+
+    @property
+    def observed_cache_hit_rate(self) -> float | None:
+        covered = self.observed_cache_prompt_tokens
+        return min(1.0, max(0.0, self.cached_tokens / covered)) if covered else None
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
         """两个用量相加，用来累计会话总量。"""
@@ -146,6 +164,9 @@ class TokenUsage:
             cached_tokens=total_cached,
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
             cache_reported=self.cache_reported or other.cache_reported or total_cached > 0,
+            cache_observed_prompt_tokens=(
+                self.observed_cache_prompt_tokens + other.observed_cache_prompt_tokens
+            ),
         )
 
     @property
@@ -153,9 +174,9 @@ class TokenUsage:
         """输入 token 的缓存命中率；无输入或服务端未上报缓存字段时为 None。"""
         if self.prompt_tokens <= 0:
             return None
-        if not (self.cache_reported or self.cached_tokens > 0):
+        if self.observed_cache_prompt_tokens != self.prompt_tokens:
             return None
-        return min(1.0, max(0.0, self.cached_tokens / self.prompt_tokens))
+        return self.observed_cache_hit_rate
 
     @property
     def uncached_tokens(self) -> int:
@@ -182,6 +203,14 @@ class UsageSample:
     at: str | None = None
     cache_reported: bool = False
 
+    cache_observed_prompt_tokens: int | None = field(default=None, compare=False)
+
+    @property
+    def observed_cache_prompt_tokens(self) -> int:
+        if self.cache_observed_prompt_tokens is not None:
+            return min(max(self.cache_observed_prompt_tokens, 0), max(self.prompt_tokens, 0))
+        return max(self.prompt_tokens, 0) if self.cache_reported or self.cached_tokens > 0 else 0
+
     @property
     def uncached_tokens(self) -> int:
         prompt = max(self.prompt_tokens, 0)
@@ -192,7 +221,7 @@ class UsageSample:
     def cache_hit_rate(self) -> float | None:
         if self.prompt_tokens <= 0:
             return None
-        if not (self.cache_reported or self.cached_tokens > 0):
+        if self.observed_cache_prompt_tokens != self.prompt_tokens:
             return None
         return min(1.0, max(0.0, self.cached_tokens / self.prompt_tokens))
 

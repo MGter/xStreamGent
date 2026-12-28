@@ -106,3 +106,54 @@ def test_cache_hit_rate_distinguishes_unreported_from_true_zero() -> None:
     sample_zero = UsageSample(prompt_tokens=500, cached_tokens=0, cache_reported=True)
     assert sample_unreported.cache_hit_rate is None
     assert sample_zero.cache_hit_rate == 0.0
+
+
+@pytest.mark.asyncio
+async def test_edit_file_enforces_size_limit_and_preserves_crlf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """edit_file 走有界读取：超限文件拒绝，正常文件保留原 CRLF 换行风格。"""
+    crlf = tmp_path / "win.txt"
+    crlf.write_bytes(b"hello\r\nworld\r\n")
+    registry = build_default_registry(tmp_path)
+
+    await registry.execute("read_file", json.dumps({"path": "win.txt"}))
+    await registry.execute(
+        "edit_file",
+        json.dumps({"path": "win.txt", "old_string": "world", "new_string": "xsgent"}),
+    )
+    assert crlf.read_bytes() == b"hello\r\nxsgent\r\n"
+
+    big = tmp_path / "huge.txt"
+    big.write_bytes(b"x" * 2048)
+    await registry.execute("read_file", json.dumps({"path": "huge.txt"}))
+    monkeypatch.setattr(tools_mod, "MAX_READ_FILE_BYTES", 1024)
+    with pytest.raises(ToolError, match="文件过大"):
+        await registry.execute(
+            "edit_file",
+            json.dumps({"path": "huge.txt", "old_string": "xxx", "new_string": "yyy"}),
+        )
+
+
+@pytest.mark.asyncio
+async def test_remote_host_exec_bounds_stdout_without_unbounded_communicate(
+    tmp_path: Path,
+) -> None:
+    """remote Host._exec 使用流式有界读取，超限时截断并标记 truncated=True。"""
+    import base64
+    import subprocess
+
+    from xsgent.remote.host import Host
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    for i in range(40):
+        (tmp_path / f"file_{i:02d}.txt").write_text("hello\n", encoding="utf-8")
+
+    host = Host(tmp_path)
+    res = await host.handle(
+        "exec",
+        {"argv": ["git", "status", "--porcelain", "-uall"], "limit": 64, "timeout": 5},
+    )
+    assert res["code"] == 0
+    assert res["truncated"] is True
+    assert len(base64.b64decode(res["stdout"])) == 64

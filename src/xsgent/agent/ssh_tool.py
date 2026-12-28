@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import shutil
@@ -40,6 +41,7 @@ from xsgent.agent.tools import (
     compact_command_output,
     decode_process_output,
     escalation_hint,
+    read_process_streams_bounded,
     restore_windows_labels,
     spawn_options,
     terminate_process_tree,
@@ -334,10 +336,13 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
         raise ToolError(f"无法启动 ssh：{exc}") from exc
 
     try:
-        raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        raw_stdout, raw_stderr, truncated = await read_process_streams_bounded(
+            proc, timeout=timeout
+        )
     except TimeoutError as exc:
         await terminate_process_tree(proc)
-        await proc.wait()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=5)
         if IS_WINDOWS and context.provider is not None:
             restore_windows_labels(context)
         if cmd is not None:
@@ -346,6 +351,14 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
             meta.status = ToolStatus.TIMEOUT
             meta.reason_code = ReasonCode.COMMAND_TIMEOUT
         raise ToolError(f"ssh 命令执行超时（{timeout:g} 秒），已终止") from exc
+
+    except BaseException:
+        await terminate_process_tree(proc)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        if IS_WINDOWS and context.provider is not None:
+            restore_windows_labels(context)
+        raise
 
     stdout = decode_process_output(raw_stdout)
     stderr = decode_process_output(raw_stderr)
@@ -377,6 +390,12 @@ async def _ssh_exec(args: SshExecArgs, context: ToolContext, timeout: float) -> 
     if returncode != 0 and meta is not None:
         meta.status = ToolStatus.FAILED
         meta.reason_code = ReasonCode.NONZERO_EXIT
+
+    if truncated:
+        output += "\n[输出已截断，远端结果不完整]"
+        if returncode == 0 and meta is not None:
+            meta.status = ToolStatus.UNKNOWN
+            meta.reason_code = ReasonCode.REMOTE_UNSTRUCTURED
 
     if output:
         return f"退出码：{returncode}\n{output}"

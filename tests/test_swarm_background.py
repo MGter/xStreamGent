@@ -105,10 +105,10 @@ async def test_swarm_auto_background_long_verify_command(
         assert job.timeout == 5
         assert job.timed_out is False
         out = await registry.execute(
-            "command_output", json.dumps({"job_id": job_id, "wait_seconds": 2})
+            "command_output", json.dumps({"job_id": job_id, "wait_seconds": 2}), policy=policy
         )
         assert "运行中" in out
-        await registry.execute("command_kill", json.dumps({"job_id": job_id}))
+        await registry.execute("command_kill", json.dumps({"job_id": job_id}), policy=policy)
     finally:
         SWARM_BACKGROUND.reset(token)
 
@@ -149,7 +149,9 @@ async def test_swarm_auto_background_timeout_marks_job_and_kills_tree(
             await asyncio.sleep(0.02)
         assert job.timed_out is True
         assert job.returncode is not None
-        out = await registry.execute("command_output", json.dumps({"job_id": job_id}))
+        out = await registry.execute(
+            "command_output", json.dumps({"job_id": job_id}), policy=policy
+        )
         assert "超时终止" in out
         for pid in (script_pid, child_pid):
             with pytest.raises(ProcessLookupError):
@@ -157,7 +159,7 @@ async def test_swarm_auto_background_timeout_marks_job_and_kills_tree(
     finally:
         SWARM_BACKGROUND.reset(token)
         if job_id is not None:
-            await registry.execute("command_kill", json.dumps({"job_id": job_id}))
+            await registry.execute("command_kill", json.dumps({"job_id": job_id}), policy=policy)
 
 
 async def test_swarm_auto_background_reuses_on_bg_job_exit(
@@ -257,7 +259,7 @@ async def test_explicit_background_true_keeps_existing_behavior(
         assert job.timeout is None
         assert "自动转后台" not in result
     finally:
-        await registry.execute("command_kill", json.dumps({"job_id": job_id}))
+        await registry.execute("command_kill", json.dumps({"job_id": job_id}), policy=policy)
 
 
 async def test_auto_background_still_respects_sandbox_policy(tmp_path: Path) -> None:

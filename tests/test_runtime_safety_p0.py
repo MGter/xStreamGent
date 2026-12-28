@@ -136,9 +136,9 @@ async def test_run_rg_cancel_kills_and_reaps_process(
     class _FakeProc:
         returncode: int | None = None
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            await asyncio.sleep(30)
-            return b"", b""
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
 
         def kill(self) -> None:
             events.append("kill")
@@ -152,7 +152,11 @@ async def test_run_rg_cancel_kills_and_reaps_process(
     async def _fake_exec(*_args: Any, **_kwargs: Any) -> _FakeProc:
         return _FakeProc()
 
+    async def _fake_terminate(proc: _FakeProc) -> None:
+        proc.kill()
+
     monkeypatch.setattr(search_tools.asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(search_tools, "terminate_process_tree", _fake_terminate)
     task = asyncio.create_task(search_tools._run_rg(["rg", "x"], tmp_path))
     await asyncio.sleep(0.05)
     task.cancel()

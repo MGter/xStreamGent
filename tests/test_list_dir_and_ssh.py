@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -50,13 +51,14 @@ class _PassThroughSandbox:
 
 class _FakeProcess:
     def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0) -> None:
-        self._stdout = stdout
-        self._stderr = stderr
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stdout.feed_data(stdout)
+        self.stdout.feed_eof()
+        self.stderr.feed_data(stderr)
+        self.stderr.feed_eof()
         self.returncode: int | None = returncode
         self.pid = 43210
-
-    async def communicate(self) -> tuple[bytes, bytes]:
-        return self._stdout, self._stderr
 
     async def wait(self) -> int:
         return self.returncode if self.returncode is not None else 0

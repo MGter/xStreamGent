@@ -240,8 +240,12 @@ class RemoteWorkspace:
             if exc.kind == "ToolError":
                 raise ToolError(exc.message) from None
             raise ToolError(f"远端错误（{exc.kind}）：{exc.message}") from None
-        except RemoteError as exc:
-            raise ToolError(f"远程连接错误：{exc}") from exc
+        except (RemoteError, TimeoutError) as exc:
+            # 请求可能已经在远端执行；不得把无响应误认成确定失败或自动重试。
+            return (
+                f"远端执行结果未知：{exc}；请核实远端实际状态后再决定是否重试。",
+                {"version": 1, "status": "unknown", "reason_code": "REMOTE_UNSTRUCTURED"},
+            )
         if isinstance(result, dict) and "output" in result:
             raw_meta = result.get("meta")
             return str(result["output"]), raw_meta if isinstance(raw_meta, dict) else None

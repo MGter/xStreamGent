@@ -748,6 +748,8 @@ def build_session_audit(
         "hooks": hooks_doc,
         "context_and_cache": {
             "cache_hit_rate": econ["cache_hit_rate"],
+            "cache_reporting_coverage": econ["cache_reporting_coverage"],
+            "observed_cache_hit_rate": econ["observed_cache_hit_rate"],
             "compactions": compactions,
             **cache_doc,
             "context_trimmed": rel_doc["context_trimmed"],

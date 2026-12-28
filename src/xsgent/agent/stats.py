@@ -252,10 +252,9 @@ def build_metrics_snapshot(
     sub_completion = max(sub_usage.completion_tokens, 0)
     sub_total = max(sub_usage.total_tokens, sub_prompt + sub_completion)
 
-    all_prompt = prompt_tokens + sub_prompt
-    all_cached = cached_tokens + sub_cached
-    cache_rate = (cached_tokens / prompt_tokens) if prompt_tokens > 0 else None
-    all_cache_rate = (all_cached / all_prompt) if all_prompt > 0 else None
+    cache_rate = usage.cache_hit_rate
+    all_usage = usage + sub_usage
+    all_cache_rate = all_usage.cache_hit_rate
 
     # 速度与延迟（来自 usage_history 中带有效耗时的调用）
     rates: list[float] = []
@@ -431,6 +430,9 @@ def build_metrics_snapshot(
         "cache": {
             "hitRate": round(cache_rate, 4) if cache_rate is not None else None,
             "allHitRate": round(all_cache_rate, 4) if all_cache_rate is not None else None,
+            "coverage": usage.cache_coverage,
+            "observedHitRate": usage.observed_cache_hit_rate,
+            "observedPromptTokens": usage.observed_cache_prompt_tokens,
             "cachedTokens": cached_tokens,
             "uncachedTokens": uncached_tokens,
             "breaks": list(stats.cache_breaks[-8:]),

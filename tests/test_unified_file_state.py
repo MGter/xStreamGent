@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ async def test_paginated_reads_reuse_cached_content_with_zero_extra_disk_or_hash
     """分页连续读取未变更文件：仅首轮读盘一次，后续页零读盘、零 _digest_for 重算。"""
     path = tmp_path / "large.py"
     path.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 41)) + "\n", encoding="utf-8")
+    time.sleep(0.025)  # 离开粗粒度时钟同 tick 窗口，模拟常规已落盘文件
 
     tracker = FileStateTracker()
     read_calls = 0

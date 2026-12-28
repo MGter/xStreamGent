@@ -482,6 +482,7 @@ def _read_regular_file_bounded(
     *,
     display_path: str,
     max_bytes: int | None = None,
+    normalize_newlines: bool = True,
 ) -> tuple[str, str]:
     """安全读取普通文本文件：拒绝 FIFO/设备/套接字等特殊文件，并按确定性字节上限流式读取。"""
     limit_bytes = MAX_READ_FILE_BYTES if max_bytes is None else max_bytes
@@ -537,7 +538,9 @@ def _read_regular_file_bounded(
     raw = b"".join(chunks)
     chunks.clear()
     try:
-        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        text = raw.decode("utf-8")
+        if normalize_newlines:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as exc:
         raise ToolError(f"文件不是 UTF-8 文本：{display_path}") from exc
     return text, hasher.hexdigest()
@@ -890,11 +893,9 @@ def _atomic_write_bytes(
             tmp_path = Path(handle.name)
             handle.write(data)
             handle.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(handle.fileno())
+            os.fsync(handle.fileno())
         if existing_mode is not None:
-            with contextlib.suppress(OSError):
-                os.chmod(tmp_path, existing_mode)
+            os.chmod(tmp_path, existing_mode)
 
         # 提交前最后一次核对磁盘版本/摘要：若外部进程修改或新建了文件，中止并清理临时文件
         if context.resolve_path(raw_path, for_write=True) != path:
@@ -948,8 +949,9 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     )
     previous: str | None = None
     if path.is_file():  # 覆盖已有文件：记下旧内容，结果里附上 diff，界面直接展开增删
-        with contextlib.suppress(OSError, UnicodeDecodeError):
-            previous = path.read_text(encoding="utf-8")
+        # 不为了展示 diff 而无界加载旧文件。
+        with contextlib.suppress(ToolError):
+            previous, _ = _read_regular_file_bounded(path, display_path=args.path)
     _atomic_write_bytes(
         path,
         args.content.replace("\n", os.linesep).encode("utf-8"),
@@ -1123,13 +1125,10 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
     version_before = (
         f"{expected_version[0]}:{expected_version[1]}" if expected_version is not None else None
     )
-    try:
-        # 按字节读写，保留原文件的 \r\n 等换行风格
-        text = path.read_bytes().decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ToolError(f"文件不是 UTF-8 文本：{args.path}") from exc
-    except OSError as exc:
-        raise ToolError(f"读取文件失败：{exc}") from exc
+    # 有界安全读取普通文件并保留原文件的 \r\n 等换行风格
+    text, _ = _read_regular_file_bounded(
+        path, display_path=args.path, normalize_newlines=False
+    )
 
     updated = text
     replaced = 0
@@ -1508,7 +1507,9 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
 
     from xsgent.agent.freeze import CURRENT_FREEZE_SESSION_ID, DEFAULT_FREEZE_REGISTRY
 
-    freeze_sid = context.session_id or CURRENT_FREEZE_SESSION_ID.get()
+    freeze_sid = (
+        context.session_id or context.effective_policy.session_id or CURRENT_FREEZE_SESSION_ID.get()
+    )
     if proc.pid is not None:
         DEFAULT_FREEZE_REGISTRY.register_pid(freeze_sid, proc.pid)
 
@@ -1523,6 +1524,7 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 on_exit=context.on_bg_job_exit,
                 timeout=timeout if auto_background else None,
                 session_id=freeze_sid,
+                workspace_root=context.root,
             )
         except RuntimeError as exc:
             if proc.pid is not None:
@@ -1908,9 +1910,18 @@ def register_background_tools(registry: ToolRegistry) -> None:
     """后台命令的读取与结束工具（启动走 run_command 的 background=true）。"""
     from xsgent.agent.background import JOBS, CommandKillArgs, CommandOutputArgs
 
+    def owned(job_id: str, context: ToolContext) -> None:
+        from xsgent.agent.freeze import CURRENT_FREEZE_SESSION_ID
+
+        sid = (
+            context.session_id or context.effective_policy.session_id
+            or CURRENT_FREEZE_SESSION_ID.get()
+        )
+        JOBS.get_owned(job_id, sid, context.root)
+
     async def output(args: CommandOutputArgs, context: ToolContext) -> str:
-        del context
         try:
+            owned(args.job_id, context)
             return await JOBS.output(
                 args.job_id,
                 since=max(0, args.since),
@@ -1921,8 +1932,8 @@ def register_background_tools(registry: ToolRegistry) -> None:
             raise ToolError(str(exc.args[0])) from exc
 
     async def kill(args: CommandKillArgs, context: ToolContext) -> str:
-        del context
         try:
+            owned(args.job_id, context)
             return await JOBS.kill(args.job_id)
         except KeyError as exc:
             raise ToolError(str(exc.args[0])) from exc

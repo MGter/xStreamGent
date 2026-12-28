@@ -28,8 +28,10 @@ from xsgent.agent.tools import (
     ToolContext,
     ToolError,
     ToolRegistry,
+    read_process_streams_bounded,
+    spawn_options,
+    terminate_process_tree,
 )
-from xsgent.winconsole import hidden_window_kwargs
 
 # Python 回退实现里不进入的目录（含常见构建产物与 Windows 用户主目录噪声目录）
 SKIP_DIRS = frozenset(
@@ -157,21 +159,24 @@ async def _run_rg(argv: list[str], cwd: Path) -> tuple[int, str, str]:
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        **hidden_window_kwargs(),
+        **spawn_options(),
     )
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=SEARCH_TIMEOUT_SECONDS)
+        out, err, truncated = await read_process_streams_bounded(
+            proc, timeout=SEARCH_TIMEOUT_SECONDS
+        )
     except TimeoutError as exc:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
+        await terminate_process_tree(proc)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=5)
         raise ToolError(f"搜索超时（{SEARCH_TIMEOUT_SECONDS:g} 秒），请缩小搜索范围") from exc
     except BaseException:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
+        await terminate_process_tree(proc)
         with contextlib.suppress(ProcessLookupError, TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=5)
         raise
+    if truncated:
+        raise ToolError("搜索输出超过上限，请缩小搜索范围。")
     code = proc.returncode if proc.returncode is not None else 2
     return code, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
 

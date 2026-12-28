@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shutil
@@ -31,9 +32,15 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from xsgent.agent.tools import Tool, ToolContext, ToolError
+from xsgent.agent.tools import (
+    Tool,
+    ToolContext,
+    ToolError,
+    read_process_streams_bounded,
+    spawn_options,
+    terminate_process_tree,
+)
 from xsgent.extensions.api import PluginContext, PluginContribution, PluginError
-from xsgent.winconsole import hidden_window_kwargs
 
 DEFAULT_DOCKER = "docker"
 DEFAULT_TIMEOUT_SECONDS = 60.0
@@ -218,18 +225,26 @@ async def run_process(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            **hidden_window_kwargs(),
+            **spawn_options(),
         )
     except FileNotFoundError as exc:
         raise ToolError(INSTALL_HINT) from exc
     except OSError as exc:
         raise ToolError(f"无法启动 docker：{exc}") from exc
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+        stdout, stderr, truncated = await read_process_streams_bounded(process, timeout=timeout)
     except TimeoutError as exc:
-        process.kill()
-        await process.wait()
+        await terminate_process_tree(process)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=5)
         raise ToolError(f"docker compose 超过 {timeout:g} 秒未完成，已终止。") from exc
+    except BaseException:
+        await terminate_process_tree(process)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=5)
+        raise
+    if truncated:
+        raise ToolError("命令输出超过上限，执行结果不完整；请检查实际状态后再操作。")
     return process.returncode or 0, stdout, stderr
 
 

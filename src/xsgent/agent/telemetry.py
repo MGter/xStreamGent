@@ -935,6 +935,10 @@ class TurnAccumulator:
             ),
             total_tokens=max(0, current.total_tokens - self.usage_start.total_tokens),
             cached_tokens=max(0, current.cached_tokens - self.usage_start.cached_tokens),
+            cache_observed_prompt_tokens=max(
+                0, current.observed_cache_prompt_tokens
+                - self.usage_start.observed_cache_prompt_tokens
+            ),
             reasoning_tokens=max(0, current.reasoning_tokens - self.usage_start.reasoning_tokens),
         )
 
@@ -991,6 +995,7 @@ def usage_to_dict(usage: TokenUsage | None) -> dict[str, int]:
             "total_tokens": 0,
             "cached_tokens": 0,
             "reasoning_tokens": 0,
+            "cache_observed_prompt_tokens": 0,
         }
     return {
         "prompt_tokens": usage.prompt_tokens,
@@ -998,6 +1003,7 @@ def usage_to_dict(usage: TokenUsage | None) -> dict[str, int]:
         "total_tokens": usage.total_tokens,
         "cached_tokens": usage.cached_tokens,
         "reasoning_tokens": usage.reasoning_tokens,
+        "cache_observed_prompt_tokens": usage.observed_cache_prompt_tokens,
     }
 
 

@@ -74,6 +74,7 @@ def aggregate_tokens_and_cost(
     main_usage = empty_usage()
     aux_usage = empty_usage()
     cache_counts_complete = True
+    cache_observed_prompt_tokens = 0
     by_purpose: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
     aux_by_model: dict[str, dict[str, Any]] = {}
@@ -86,10 +87,17 @@ def aggregate_tokens_and_cost(
             usage_add(entry, ev)
             if p == "main":
                 usage_add(main_usage, ev)
-                if ev.get("prompt_tokens") and not (
-                    ev.get("cache_reported") is True
-                    or (ev.get("cached_tokens") or 0) > 0
-                ):
+                prompt = int(ev.get("prompt_tokens") or 0)
+                raw_coverage = ev.get("cache_observed_prompt_tokens")
+                covered = (
+                    min(prompt, max(0, int(raw_coverage)))
+                    if isinstance(raw_coverage, int)
+                    else prompt if (ev.get("cache_reported") is True
+                                    or (ev.get("cached_tokens") or 0) > 0)
+                    else 0
+                )
+                cache_observed_prompt_tokens += covered
+                if covered != prompt:
                     cache_counts_complete = False
             else:
                 usage_add(aux_usage, ev)
@@ -259,6 +267,13 @@ def aggregate_tokens_and_cost(
         "aux_cost": aux_cost,
         "cost_coverage": cost_coverage,
         "cache_hit_rate": cache_hit_rate,
+        "cache_reporting_coverage": (
+            cache_observed_prompt_tokens / total_prompt if total_prompt else None
+        ),
+        "observed_cache_hit_rate": (
+            main_usage["cached_tokens"] / cache_observed_prompt_tokens
+            if cache_observed_prompt_tokens else None
+        ),
         "sub_cum_active_ms": sub_cum_active_ms,
         "rates": rates,
     }

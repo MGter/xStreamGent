@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import stat as stat_module
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -27,6 +29,9 @@ class FileStateTracker:
     _MAX_CACHED_CONTENT_BYTES = 2 * 1024 * 1024
     _MAX_CACHED_CONTENT_FILES = 16
     _MAX_CACHED_CONTENT_LINES = 20000
+    # Racy-stat 窗口（20ms，覆盖 Linux 4ms~10ms 粗粒度时钟滴答）：
+    # ctime 落在该窗口内的文件可能被同 tick 等长覆写且 stat 完全不变，需核验摘要。
+    _RACY_STAT_WINDOW_NS = 20_000_000
 
     def __init__(self, *, workspace_id: str | None = None, worktree_id: str | None = None) -> None:
         self._records: dict[tuple[str, str], FileRecord] = {}
@@ -57,7 +62,11 @@ class FileStateTracker:
     def _digest_for(path: Path) -> str | None:
         try:
             hasher = hashlib.sha256()
-            with path.open("rb") as fh:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as fh:
+                if not stat_module.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    return None
                 for chunk in iter(lambda: fh.read(65536), b""):
                     hasher.update(chunk)
             return hasher.hexdigest()
@@ -77,6 +86,14 @@ class FileStateTracker:
 
     def _key(self, path: Path, root: Path | None) -> tuple[str, str]:
         return (self._workspace_key(root), str(path.resolve(strict=False)))
+
+    @classmethod
+    def _is_racily_clean(cls, rec: FileRecord) -> bool:
+        return (
+            rec.ctime_ns <= 0
+            or rec.recorded_wall_ns <= 0
+            or abs(rec.recorded_wall_ns - rec.ctime_ns) < cls._RACY_STAT_WINDOW_NS
+        )
 
     def _touch_content_cache(self, key: tuple[str, str]) -> None:
         if key in self._content_cache_order:
@@ -123,6 +140,8 @@ class FileStateTracker:
         ctime_ns, inode = self._stat_meta(canonical)
         if (ctime_ns, inode) != (rec.ctime_ns, rec.inode):
             self._drop_content_cache(key)
+            return None
+        if self._is_racily_clean(rec):
             return None
         self._touch_content_cache(key)
         return rec.cached_text, rec.cached_lines, rec.digest
@@ -171,9 +190,12 @@ class FileStateTracker:
     ) -> dict[tuple[int, int | None], tuple[str, int, int]]:
         rec = self.lookup(path, root=root)
         if (rec is None or rec.stale or rec.digest is None
-                or not rec.context_reads or rec.disk_version != stamp
-                or (IS_WINDOWS and (rec.digest is None
-                    or self._digest_for(path) != rec.digest))):
+                or not rec.context_reads or rec.disk_version != stamp):
+            return {}
+        if (IS_WINDOWS or self._is_racily_clean(rec)) and (
+            self._digest_for(path) != rec.digest
+        ):
+            self.invalidate_path(path, root=root)
             return {}
         try:
             if self._version(path) != stamp:
@@ -310,6 +332,7 @@ class FileStateTracker:
             stale=bool(stale),
             ctime_ns=ctime_ns,
             inode=inode,
+            recorded_wall_ns=time.time_ns(),
             context_reads=preserved_ctx_reads,
             cached_text=next_cached_text,
             cached_lines=next_cached_lines,
@@ -335,7 +358,14 @@ class FileStateTracker:
             before = FileStateTracker._version(path)
             if not path.is_file() or before[1] > 512_000:
                 return "", None
-            raw = path.read_bytes()
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                         | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as stream:
+                if not stat_module.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return "", None
+                raw = stream.read(512_001)
+            if len(raw) > 512_000:
+                return "", None
             text = raw.decode("utf-8")
             after = FileStateTracker._version(path)
         except (OSError, UnicodeDecodeError):
@@ -530,7 +560,7 @@ class FileStateTracker:
                     self._drop_content_cache(key)
                 else:
                     ctime_ns, inode = self._stat_meta(record.path)
-                    if (verify_digest or IS_WINDOWS
+                    if (verify_digest or IS_WINDOWS or self._is_racily_clean(record)
                             or (ctime_ns, inode) != (record.ctime_ns, record.inode)):
                         digest = self._digest_for(record.path)
                         if digest != record.digest:
@@ -582,6 +612,7 @@ class FileRecord:
     stale: bool
     ctime_ns: int = 0
     inode: int = 0
+    recorded_wall_ns: int = 0
     context_reads: dict[tuple[int, int | None], tuple[str, int, int]] = dataclass_field(
         default_factory=dict
     )

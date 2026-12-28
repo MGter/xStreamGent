@@ -16,6 +16,8 @@ import fnmatch
 import hashlib
 import json
 import os
+import stat
+import subprocess
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -209,7 +211,7 @@ def _git_snapshot_files(root: Path) -> list[Path] | None:
             continue
         rel = raw.decode("utf-8", errors="surrogateescape")
         candidate = root / rel
-        if candidate not in seen and (candidate.is_file() or candidate.is_symlink()):
+        if candidate not in seen and (candidate.exists() or candidate.is_symlink()):
             seen.add(candidate)
             files.append(candidate)
     for name in _PROJECT_CONFIG_PATHS:
@@ -220,25 +222,45 @@ def _git_snapshot_files(root: Path) -> list[Path] | None:
     return files
 
 
-def _hash_snapshot_file(path: Path, root: Path) -> str:
+def _hash_snapshot_file(path: Path, root: Path, depth: int = 0) -> str:
     try:
         # 不追踪工作区外部文件，也不把不可读输入误认为稳定候选。
-        if not path.resolve().is_relative_to(root) or not path.is_file():
-            raise OSError("候选文件位于工作区外或不是普通文件")
+        if not path.resolve().is_relative_to(root):
+            raise OSError("候选文件位于工作区外")
+        if path.is_dir() and not path.is_symlink():
+            if depth >= 8:
+                raise OSError("子模块嵌套过深")
+            children = _git_snapshot_files(path)
+            if children is None:
+                raise OSError("子模块未初始化或不可读取")
+            head = subprocess.check_output(
+                ["git", "-C", str(path), "rev-parse", "HEAD"], timeout=10
+            )
+            nested = hashlib.sha256(head)
+            for child in sorted(children):
+                nested.update(os.fsencode(child.relative_to(path)))
+                nested.update(b"\0")
+                nested.update(_hash_snapshot_file(child, root, depth + 1).encode("ascii"))
+            return nested.hexdigest()
+        if not path.is_file():
+            raise OSError("候选文件不是普通文件")
         before = path.stat()
         hasher = hashlib.sha256()
+        hasher.update(f"{stat.S_IMODE(before.st_mode):o}\0".encode())
         with path.open("rb") as handle:
             while chunk := handle.read(65536):
                 hasher.update(chunk)
         after = path.stat()
-        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino) != (
-            after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino
+        if (
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino, before.st_mode
+        ) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino, after.st_mode
         ):
             raise OSError("候选文件在读取时发生变化")
         if path.is_symlink():
             hasher.update(os.fsencode(os.readlink(path)))
         return hasher.hexdigest()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, subprocess.SubprocessError):
         import uuid
 
         return f"<unreadable:{uuid.uuid4().hex}>"
@@ -250,6 +272,10 @@ def compute_snapshot(root: Path) -> str:
     digest = hashlib.sha256()
     entries: list[tuple[str, str]] = []
     git_files = _git_snapshot_files(root_resolved)
+    if git_files is None and (root_resolved / ".git").exists():
+        import uuid
+
+        return f"candidate-unknown-{uuid.uuid4().hex}"
     candidates = git_files if git_files is not None else list(_candidate_files(root_resolved))
     for path in candidates:
         rel = path.relative_to(root_resolved).as_posix()

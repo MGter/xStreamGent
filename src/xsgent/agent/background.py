@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import codecs
 import contextlib
 import shutil
 import tempfile
@@ -19,12 +20,17 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from pydantic import BaseModel, Field
 
 MAX_BUFFER_LINES = 5000
 MAX_JOBS = 32
 MAX_READ_CHARS = 30_000
+MAX_BUFFER_CHARS = 256 * 1024
+MAX_LOG_BYTES = 4 * 1024 * 1024
+MAX_COMPLETED_JOBS = 32
+MAX_LINE_CHARS = 4096
 
 
 @dataclass
@@ -35,7 +41,7 @@ class Job:
     log_path: Path
     description: str = ""
     started: float = field(default_factory=time.monotonic)
-    lines: deque[tuple[int, str]] = field(default_factory=lambda: deque(maxlen=MAX_BUFFER_LINES))
+    lines: deque[tuple[int, str]] = field(default_factory=lambda: deque())
     total: int = 0  # 收到的总行数（行号从 1 开始）
     reader: asyncio.Task[None] | None = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -45,6 +51,11 @@ class Job:
     timed_out: bool = False
     timeout_task: asyncio.Task[None] | None = None
     session_id: str | None = None
+    workspace_root: Path | None = None
+    buffer_chars: int = 0
+    log_bytes: int = 0
+    log_truncated: bool = False
+    output_error: str | None = None
 
     @property
     def returncode(self) -> int | None:
@@ -105,7 +116,9 @@ class JobManager:
         on_exit: Callable[[Job], None] | None = None,
         timeout: float | None = None,
         session_id: str | None = None,
+        workspace_root: Path | None = None,
     ) -> Job:
+        self._prune_completed()
         running = [job for job in self.jobs.values() if job.returncode is None]
         if len(running) >= MAX_JOBS:
             from xsgent.agent.tools import terminate_process_tree
@@ -125,6 +138,7 @@ class JobManager:
             on_exit=on_exit,
             timeout=timeout,
             session_id=session_id,
+            workspace_root=workspace_root.resolve() if workspace_root is not None else None,
         )
         job.reader = asyncio.create_task(self._pump(job), name=f"xsgent:{job_id}")
         self.jobs[job_id] = job
@@ -138,40 +152,90 @@ class JobManager:
         """返回已转入后台的任务列表（优先显示 description）。"""
         return [job.payload() for job in self.jobs.values()]
 
+    def _prune_completed(self) -> None:
+        finished = [j for j in self.jobs.values()
+                    if j.returncode is not None and j.reader is not None and j.reader.done()]
+        for job in finished[:max(0, len(finished) - MAX_COMPLETED_JOBS)]:
+            self.jobs.pop(job.id, None)
+            with contextlib.suppress(OSError):
+                job.log_path.unlink(missing_ok=True)
+
+    def get_owned(self, job_id: str, session_id: str | None, root: Path) -> Job:
+        job = self.jobs.get(job_id)
+        if (job is None or job.session_id != session_id
+                or job.workspace_root != root.resolve()):
+            # 不泄露其它会话任务是否存在、命令或编号。
+            raise KeyError("没有本会话可访问的后台命令")
+        return job
+
     async def _pump(self, job: Job) -> None:
+        def record(text: str, log: BinaryIO) -> None:
+            job.total += 1
+            job.lines.append((job.total, text))
+            job.buffer_chars += len(text)
+            while len(job.lines) > MAX_BUFFER_LINES or job.buffer_chars > MAX_BUFFER_CHARS:
+                job.buffer_chars -= len(job.lines.popleft()[1])
+            data = (text + "\n").encode("utf-8")
+            if not job.log_truncated:
+                if job.log_bytes + len(data) <= MAX_LOG_BYTES:
+                    log.write(data)
+                    log.flush()
+                    job.log_bytes += len(data)
+                else:
+                    job.log_truncated = True
+            job.changed.set()
+
         async def read(stream: asyncio.StreamReader | None, prefix: str) -> None:
             if stream is None:
                 return
-            with job.log_path.open("a", encoding="utf-8") as log:
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            pending = ""
+            with job.log_path.open("ab") as log:
                 while True:
-                    raw = await stream.readline()
+                    raw = await stream.read(8192)
+                    pending += decoder.decode(raw, final=not raw)
+                    while pending:
+                        newline = pending.find("\n")
+                        if 0 <= newline <= MAX_LINE_CHARS:
+                            record(prefix + pending[:newline].rstrip("\r"), log)
+                            pending = pending[newline + 1:]
+                        elif len(pending) > MAX_LINE_CHARS:
+                            record(prefix + pending[:MAX_LINE_CHARS] + " [续行]", log)
+                            pending = pending[MAX_LINE_CHARS:]
+                        else:
+                            break
                     if not raw:
+                        if pending:
+                            record(prefix + pending, log)
                         return
-                    text = prefix + raw.decode("utf-8", "replace").rstrip("\n")
-                    job.total += 1
-                    job.lines.append((job.total, text))
-                    log.write(text + "\n")
-                    log.flush()
-                    job.changed.set()
 
+        readers = [asyncio.create_task(read(job.proc.stdout, "")),
+                   asyncio.create_task(read(job.proc.stderr, "[stderr] "))]
         try:
-            await asyncio.gather(
-                read(job.proc.stdout, ""),
-                read(job.proc.stderr, "[stderr] "),
-            )
+            await asyncio.gather(*readers)
             await job.proc.wait()
+        except Exception as exc:
+            job.output_error = str(exc)
+            from xsgent.agent.tools import terminate_process_tree
+
+            await terminate_process_tree(job.proc)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(job.proc.wait(), timeout=5)
         finally:
-            # 仅在进程确实退出后停止计时器并注销冻结 PID 跟踪
+            for task in readers:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
             if job.returncode is not None:
                 from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
                 if job.proc.pid is not None:
                     DEFAULT_FREEZE_REGISTRY.unregister_pid(job.session_id, job.proc.pid)
                 await self._stop_timeout_task(job)
-        job.changed.set()
-        if job.on_exit is not None:
-            with contextlib.suppress(Exception):
-                job.on_exit(job)
+            job.changed.set()
+            if job.on_exit is not None:
+                with contextlib.suppress(Exception):
+                    job.on_exit(job)
 
     async def _stop_timeout_task(self, job: Job) -> None:
         """进程已结束时取消尚未触发的超时守候任务。"""
@@ -213,8 +277,12 @@ class JobManager:
                 await asyncio.wait_for(job.changed.wait(), timeout=wait)
         lines = [(n, text) for n, text in job.lines if n > since]
         dropped = ""
-        if since == 0 and lines and lines[0][0] > 1:
-            dropped = f"（更早的 {lines[0][0] - 1} 行只在日志文件 {job.log_path}）\n"
+        if lines and lines[0][0] > since + 1:
+            dropped = f"（较早的 {lines[0][0] - since - 1} 行已从缓冲区淘汰）\n"
+        if job.log_truncated:
+            dropped += "（日志已达到字节上限，未保留全部输出）\n"
+        if job.output_error:
+            dropped += "（输出采集异常，结果不完整）\n"
         if tail and len(lines) > tail:
             dropped += f"（省略 {len(lines) - tail} 行，只显示最后 {tail} 行）\n"
             lines = lines[-tail:]

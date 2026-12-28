@@ -269,6 +269,17 @@ class SessionLease:
         self.release()
 
 
+def _cache_observed_tokens(event: dict[str, Any]) -> int:
+    prompt = _optional_nonneg_int(event.get("prompt_tokens")) or 0
+    explicit = _optional_nonneg_int(event.get("cache_observed_prompt_tokens"))
+    if explicit is not None:
+        return min(prompt, explicit)
+    if (event.get("cache_reported") is True
+            or (_optional_nonneg_int(event.get("cached_tokens")) or 0)):
+        return prompt
+    return 0
+
+
 def _busy_message(raw: str) -> str:
     try:
         owner = json.loads(raw)
@@ -752,6 +763,7 @@ class Session:
             purpose=purpose or "main",
             at=now,
             cache_reported=usage.cache_reported or usage.cached_tokens > 0,
+            cache_observed_prompt_tokens=usage.observed_cache_prompt_tokens,
         )
         self.usage_history.append(sample)
         if purpose in (None, "", "main"):
@@ -766,6 +778,7 @@ class Session:
                 "cached_tokens": usage.cached_tokens,
                 "reasoning_tokens": usage.reasoning_tokens,
                 "cache_reported": usage.cache_reported or usage.cached_tokens > 0,
+                "cache_observed_prompt_tokens": usage.observed_cache_prompt_tokens,
             }
             if self.active_turn_id:
                 event["turn_id"] = self.active_turn_id
@@ -1058,6 +1071,7 @@ class Session:
                 "total_tokens": usage.total_tokens,
                 "cached_tokens": usage.cached_tokens,
                 "reasoning_tokens": usage.reasoning_tokens,
+                "cache_observed_prompt_tokens": usage.observed_cache_prompt_tokens,
             },
         }
         if model:
@@ -1407,6 +1421,7 @@ class _IndexEntry:
     total_tokens: int = 0
     cached_tokens: int = 0
     reasoning_tokens: int = 0
+    cache_observed_prompt_tokens: int = 0
     has_run: bool = False
     last_run_at: float | None = None
 
@@ -1450,6 +1465,7 @@ class _IndexEntry:
                 total_tokens=self.total_tokens,
                 cached_tokens=self.cached_tokens,
                 reasoning_tokens=self.reasoning_tokens,
+                cache_observed_prompt_tokens=self.cache_observed_prompt_tokens,
             ),
             modified_at=modified_at,
             archived=self.archived,
@@ -1482,6 +1498,7 @@ class _IndexEntry:
                 self.cached_tokens,
                 self.reasoning_tokens,
             ],
+            "cp": self.cache_observed_prompt_tokens,
             "hr": self.has_run,
             "lr": self.last_run_at,
         }
@@ -1521,6 +1538,7 @@ class _IndexEntry:
                 completion_tokens=int(u[1]),
                 total_tokens=int(u[2]),
                 cached_tokens=int(u[3]),
+                cache_observed_prompt_tokens=int(data.get("cp", 0)),
                 reasoning_tokens=int(u[4]),
                 has_run=bool(data.get("hr", False)),
                 last_run_at=last_run_at,
@@ -1562,6 +1580,7 @@ class _IndexEntry:
                 self.total_tokens += int(event.get("total_tokens", 0))
                 self.cached_tokens += int(event.get("cached_tokens", 0))
                 self.reasoning_tokens += int(event.get("reasoning_tokens", 0))
+                self.cache_observed_prompt_tokens += _cache_observed_tokens(event)
             except (TypeError, ValueError):
                 return False
             if _is_run_event_kind(kind, event):
@@ -1642,6 +1661,7 @@ class _ReplayState:
     sub_completion: int = 0
     sub_total: int = 0
     sub_cached: int = 0
+    sub_cache_observed: int = 0
     sub_reasoning: int = 0
     subagents: dict[str, dict[str, Any]] = field(default_factory=dict)
     environment_snapshot: tuple[str, str] | None = None
@@ -1706,6 +1726,7 @@ class _ReplayState:
             sub_completion=self.sub_completion,
             sub_total=self.sub_total,
             sub_cached=self.sub_cached,
+            sub_cache_observed=self.sub_cache_observed,
             sub_reasoning=self.sub_reasoning,
             subagents=dict(self.subagents),
             environment_snapshot=self.environment_snapshot,
@@ -1793,6 +1814,7 @@ class _ReplayState:
                         purpose=raw_purpose if isinstance(raw_purpose, str) else "main",
                         at=raw_at if isinstance(raw_at, str) else None,
                         cache_reported=bool(event.get("cache_reported", False)) or ca_tok > 0,
+                        cache_observed_prompt_tokens=_cache_observed_tokens(event),
                     )
                 )
                 if raw_purpose in (None, "", "main"):
@@ -1883,6 +1905,7 @@ class _ReplayState:
                         purpose=call_purpose if isinstance(call_purpose, str) else last.purpose,
                         at=last.at or (call_at if isinstance(call_at, str) else None),
                         cache_reported=last.cache_reported,
+                        cache_observed_prompt_tokens=last.cache_observed_prompt_tokens,
                     )
             elif kind == "tool/executed":
                 call_id = event.get("call_id")
@@ -2046,6 +2069,7 @@ class _ReplayState:
                         self.sub_completion += int(raw_usage.get("completion_tokens", 0))
                         self.sub_total += int(raw_usage.get("total_tokens", 0))
                         self.sub_cached += int(raw_usage.get("cached_tokens", 0))
+                        self.sub_cache_observed += _cache_observed_tokens(raw_usage)
                         self.sub_reasoning += int(raw_usage.get("reasoning_tokens", 0))
                     except (TypeError, ValueError) as exc:
                         raise SessionError(
@@ -2060,6 +2084,7 @@ class _ReplayState:
                     self.sub_completion += usage_delta.completion_tokens
                     self.sub_total += usage_delta.total_tokens
                     self.sub_cached += usage_delta.cached_tokens
+                    self.sub_cache_observed += usage_delta.observed_cache_prompt_tokens
                     self.sub_reasoning += usage_delta.reasoning_tokens
         self.line_count = line_no
 
@@ -2141,6 +2166,9 @@ class _ReplayState:
                 cached_tokens=self.cached_tokens,
                 reasoning_tokens=self.reasoning_tokens,
                 cache_reported=any(s.cache_reported for s in self.usage_history),
+                cache_observed_prompt_tokens=sum(
+                    s.observed_cache_prompt_tokens for s in self.usage_history
+                ),
             ),
             usage_history=list(self.usage_history),
             step_usage_indices=dict(self.step_usage_indices),
@@ -2170,6 +2198,7 @@ class _ReplayState:
                 completion_tokens=self.sub_completion,
                 total_tokens=self.sub_total,
                 cached_tokens=self.sub_cached,
+                cache_observed_prompt_tokens=self.sub_cache_observed,
                 reasoning_tokens=self.sub_reasoning,
             ),
             subagents=dict(self.subagents),
@@ -2203,6 +2232,9 @@ class _ReplayState:
             total_tokens=self.total_tokens,
             cached_tokens=self.cached_tokens,
             reasoning_tokens=self.reasoning_tokens,
+            cache_observed_prompt_tokens=sum(
+                sample.observed_cache_prompt_tokens for sample in self.usage_history
+            ),
             has_run=self.has_run,
             last_run_at=self.last_run_at,
         )
@@ -2284,6 +2316,7 @@ def _apply_index_event(entry: _IndexEntry, event: dict[str, Any]) -> bool:
             entry.total_tokens += int(event.get("total_tokens", 0))
             entry.cached_tokens += int(event.get("cached_tokens", 0))
             entry.reasoning_tokens += int(event.get("reasoning_tokens", 0))
+            entry.cache_observed_prompt_tokens += _cache_observed_tokens(event)
         except (TypeError, ValueError):
             return False
         return True
@@ -2400,6 +2433,7 @@ def _scan_index_entry(log: SessionLog, session_id: str, fp: FileFingerprint) -> 
     completion_tokens = 0
     total_tokens = 0
     cached_tokens = 0
+    cache_observed_prompt_tokens = 0
     reasoning_tokens = 0
     has_run = False
     last_run_at: float | None = None
@@ -2463,6 +2497,7 @@ def _scan_index_entry(log: SessionLog, session_id: str, fp: FileFingerprint) -> 
                 total_tokens += int(event.get("total_tokens", 0))
                 cached_tokens += int(event.get("cached_tokens", 0))
                 reasoning_tokens += int(event.get("reasoning_tokens", 0))
+                cache_observed_prompt_tokens += _cache_observed_tokens(event)
             except (TypeError, ValueError):
                 return invalid()
         elif kind == "compaction":
@@ -2526,6 +2561,7 @@ def _scan_index_entry(log: SessionLog, session_id: str, fp: FileFingerprint) -> 
         total_tokens=total_tokens,
         cached_tokens=cached_tokens,
         reasoning_tokens=reasoning_tokens,
+        cache_observed_prompt_tokens=cache_observed_prompt_tokens,
         has_run=has_run,
         last_run_at=last_run_at,
     )
@@ -3326,6 +3362,9 @@ def _apply_branch_event_to_projection(
                     completion_tokens=max(0, nc - pc),
                     total_tokens=max(0, nt - pt),
                     cached_tokens=max(0, nca - pca),
+                    cache_observed_prompt_tokens=max(
+                        0, _cache_observed_tokens(raw_usage) - _cache_observed_tokens(prev)
+                    ),
                     reasoning_tokens=max(0, nr - pr),
                 )
             row["usage"] = {
@@ -3333,6 +3372,9 @@ def _apply_branch_event_to_projection(
                 "completion_tokens": max(nc, pc),
                 "total_tokens": max(nt, pt),
                 "cached_tokens": max(nca, pca),
+                "cache_observed_prompt_tokens": max(
+                    _cache_observed_tokens(raw_usage), _cache_observed_tokens(prev)
+                ),
                 "reasoning_tokens": max(nr, pr),
             }
         subagents[key] = row
