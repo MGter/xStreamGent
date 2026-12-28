@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -27,14 +28,14 @@ async def test_paginated_reads_reuse_cached_content_with_zero_extra_disk_or_hash
     tracker = FileStateTracker()
     read_calls = 0
     hash_calls = 0
-    orig_read_bytes = Path.read_bytes
+    orig_open = os.open
     orig_digest_for = FileStateTracker._digest_for
 
-    def counting_read_bytes(self: Path) -> bytes:
+    def counting_open(file: Any, *args: Any, **kwargs: Any) -> int:
         nonlocal read_calls
-        if self.resolve() == path.resolve():
+        if Path(os.fsdecode(file)).resolve() == path.resolve():
             read_calls += 1
-        return orig_read_bytes(self)
+        return orig_open(file, *args, **kwargs)
 
     def counting_digest(p: Path) -> str | None:
         nonlocal hash_calls
@@ -42,7 +43,7 @@ async def test_paginated_reads_reuse_cached_content_with_zero_extra_disk_or_hash
             hash_calls += 1
         return orig_digest_for(p)
 
-    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(os, "open", counting_open)
     monkeypatch.setattr(FileStateTracker, "_digest_for", staticmethod(counting_digest))
 
     ctx = _ctx(tmp_path, tracker)
