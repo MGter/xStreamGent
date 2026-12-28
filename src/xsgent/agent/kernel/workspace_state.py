@@ -1,9 +1,11 @@
-"""子系统 3：工作区文件状态与页缓存（WorkspaceVFS）。
+"""工作区文件状态与读缓存管理器（WorkspaceState）。
 
-作为工作区读取去重与失效的单一真相源（Single Source of Truth）：
-- 支持完全匹配与同版本子范围覆盖命中（Page Cache）；
-- 写文件后仅失效对应路径的脏页，不再清空无关文件；
-- 支持按滚动压缩后的 ``call_id`` 精准驱逐缓存。
+统一管理工作区文件读取缓存，并显式区分两个正交状态：
+1. ``disk_valid``：磁盘快照未变（mtime_ns + size 与上次读取一致）；
+2. ``in_context``：对应读取结果的 ``call_id`` 仍在模型当前上下文中
+   （未被滚动压缩或 compaction 淘汰）。
+
+只有 ``disk_valid and in_context`` 同时成立时，才允许重复读短路。
 """
 
 from __future__ import annotations
@@ -14,22 +16,28 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from xsgent.agent.kernel.contracts import CacheHit, FileStamp, ReadRequest
+from xsgent.agent.kernel.contracts import CacheHit, FileStamp, ReadRequest, ReadVisibility
 
 
-class WorkspaceVFS:
-    """工作区页缓存与路径级失效管理器（满足 WorkspaceVFSProtocol）。"""
+class WorkspaceState:
+    """工作区文件状态与读缓存统一管理器（普通类，不造通用 VFS 抽象）。"""
 
-    def __init__(self, *, root: Path, remote: Any = None) -> None:
+    def __init__(self, *, root: Path, remote: Any = None, tracker: Any = None) -> None:
         self._root = root
         self._remote = remote
+        self._tracker = tracker
         # (resolved_path, offset, limit) -> (mtime_ns, size, call_id)
         self._read_cache: dict[tuple[str, int, int | None], tuple[int, int, str]] = {}
+
+    @property
+    def tracker(self) -> Any:
+        """底层 FileStateTracker（用于写前一致性检查与快照自愈）。"""
+        return self._tracker
 
     def resolve_read_call(
         self, tool_name: str, raw_arguments: str | None
     ) -> tuple[ReadRequest, FileStamp] | None:
-        """从 ``read_file`` 调用参数解析可缓存的读取请求与文件当前戳记。"""
+        """从 ``read_file`` 调用参数解析读取请求与文件当前磁盘戳记。"""
         if tool_name != "read_file":
             return None
         try:
@@ -57,23 +65,30 @@ class WorkspaceVFS:
             FileStamp(mtime_ns=mtime_ns, size=size),
         )
 
-    def lookup_read_cache(
+    def inspect_read_visibility(
         self,
         req: ReadRequest,
         stamp: FileStamp,
         *,
-        is_result_live: Callable[[str], bool],
-    ) -> CacheHit | None:
-        """命中完全相同范围或已被同版本更大范围覆盖的缓存。"""
+        is_in_context: Callable[[str], bool],
+    ) -> ReadVisibility:
+        """分别判定磁盘快照有效性（disk_valid）与模型上下文可见性（in_context）。"""
         if req.column > 1:
-            return None
+            return ReadVisibility(disk_valid=False, in_context=False)
         pair = stamp.as_pair()
         exact_key = (req.resolved_path, req.offset, req.limit)
         cached = self._read_cache.get(exact_key)
-        if cached is not None and cached[:2] == pair and is_result_live(cached[2]):
-            return CacheHit(call_id=cached[2], is_subrange=False)
+        if cached is not None and cached[:2] == pair:
+            live = bool(is_in_context(cached[2]))
+            return ReadVisibility(
+                disk_valid=True,
+                in_context=live,
+                call_id=cached[2],
+                is_subrange=False,
+            )
 
         req_end = None if req.limit is None else (req.offset + req.limit - 1)
+        disk_matched_stale_ctx: tuple[str, bool] | None = None
         for (c_path, c_offset, c_limit), (c_mtime, c_size, c_call_id) in self._read_cache.items():
             if c_path != req.resolved_path or (c_mtime, c_size) != pair:
                 continue
@@ -81,8 +96,36 @@ class WorkspaceVFS:
                 continue
             if c_limit is not None and (req_end is None or req_end > (c_offset + c_limit - 1)):
                 continue
-            if is_result_live(c_call_id):
-                return CacheHit(call_id=c_call_id, is_subrange=True)
+            if is_in_context(c_call_id):
+                return ReadVisibility(
+                    disk_valid=True,
+                    in_context=True,
+                    call_id=c_call_id,
+                    is_subrange=True,
+                )
+            if disk_matched_stale_ctx is None:
+                disk_matched_stale_ctx = (c_call_id, True)
+
+        if disk_matched_stale_ctx is not None:
+            return ReadVisibility(
+                disk_valid=True,
+                in_context=False,
+                call_id=disk_matched_stale_ctx[0],
+                is_subrange=disk_matched_stale_ctx[1],
+            )
+        return ReadVisibility(disk_valid=False, in_context=False)
+
+    def lookup_read_cache(
+        self,
+        req: ReadRequest,
+        stamp: FileStamp,
+        *,
+        is_in_context: Callable[[str], bool],
+    ) -> CacheHit | None:
+        """仅当磁盘快照有效且内容仍在模型上下文中时返回命中结果。"""
+        vis = self.inspect_read_visibility(req, stamp, is_in_context=is_in_context)
+        if vis.can_short_circuit and vis.call_id is not None:
+            return CacheHit(call_id=vis.call_id, is_subrange=vis.is_subrange)
         return None
 
     def record_read_cache(self, req: ReadRequest, stamp: FileStamp, call_id: str) -> None:
@@ -131,6 +174,7 @@ class WorkspaceVFS:
         self.invalidate_paths(raw_paths)
 
     def evict_call_ids(self, call_ids: Iterable[str]) -> None:
+        """上下文滚动压缩后仅驱逐已离开上下文的 call_id。"""
         drop_ids = set(call_ids)
         if not drop_ids or not self._read_cache:
             return

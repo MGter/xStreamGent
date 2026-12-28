@@ -1,21 +1,20 @@
-"""xStreamGent 七大内核子系统的接口契约与不可变值对象。
+"""xStreamGent 模块化内核值对象与多实现接口契约。
 
 遵循 ``docs/architecture/kernel-contract.md``：
-- 仅依赖标准库与纯数据结构，严禁反向依赖 ``loop.py``、``web/``、``cli/``。
-- 各子系统通过此处的 Protocol 与值对象协作，保证状态归属唯一。
+- 仅在确实存在多种实现或需要替换的位置（模型 Provider、ToolDriver、预算策略）定义 Protocol；
+- 其余模块直接使用普通类，不做空壳抽象；
+- 严禁反向导入 ``loop.py``、``web/``、``cli/``。
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
 class FileStamp:
-    """文件一致性戳记（mtime_ns + size，可选内容摘要）。"""
+    """文件磁盘一致性戳记（mtime_ns + size，可选 SHA-256 摘要）。"""
 
     mtime_ns: int
     size: int
@@ -27,7 +26,7 @@ class FileStamp:
 
 @dataclass(frozen=True)
 class ReadRequest:
-    """一次可参与页缓存去重的读取请求。"""
+    """一次可参与读缓存判定的文件读取请求。"""
 
     resolved_path: str
     offset: int = 1
@@ -36,8 +35,23 @@ class ReadRequest:
 
 
 @dataclass(frozen=True)
+class ReadVisibility:
+    """读取去重的双正交状态：磁盘版本有效性（disk_valid）与上下文可见性（in_context）。"""
+
+    disk_valid: bool
+    in_context: bool
+    call_id: str | None = None
+    is_subrange: bool = False
+
+    @property
+    def can_short_circuit(self) -> bool:
+        """只有磁盘未变且内容仍在模型当前上下文中，才允许重复读短路。"""
+        return self.disk_valid and self.in_context and self.call_id is not None
+
+
+@dataclass(frozen=True)
 class CacheHit:
-    """页缓存命中结果。"""
+    """允许短路的读缓存命中结果。"""
 
     call_id: str
     is_subrange: bool = False
@@ -67,7 +81,7 @@ class AssembledContext:
 
 @dataclass(frozen=True)
 class StepSignals:
-    """单步调度时输入给 BudgetController 的轻量信号。"""
+    """单步调度时输入给预算策略的纯信号（不耦合文件账本或子代理 Session）。"""
 
     phase: str
     step: int = 0
@@ -90,80 +104,25 @@ class EffortDecision:
 
 
 @runtime_checkable
-class WorkspaceVFSProtocol(Protocol):
-    """子系统 3：工作区文件状态与页缓存权威接口。"""
+class ModelTransportProtocol(Protocol):
+    """多模型 Provider 替换接口。"""
 
-    def lookup_read_cache(
-        self,
-        req: ReadRequest,
-        stamp: FileStamp,
-        *,
-        is_result_live: Any,
-    ) -> CacheHit | None: ...
-
-    def record_read_cache(
-        self,
-        req: ReadRequest,
-        stamp: FileStamp,
-        call_id: str,
-    ) -> None: ...
-
-    def invalidate_paths(self, paths: Iterable[Path | str]) -> None: ...
-
-    def evict_call_ids(self, call_ids: Iterable[str]) -> None: ...
-
-    def clear_read_cache(self) -> None: ...
+    def stream_turn(self, messages: list[Any], tools: list[Any] | None = None) -> Any: ...
 
 
 @runtime_checkable
-class ContextPipelineProtocol(Protocol):
-    """子系统 2：上下文组装、滚动压缩与视觉降级管线。"""
+class ToolDriverProtocol(Protocol):
+    """可替换工具驱动执行接口（内置工具 / MCP / 远程代理）。"""
 
-    def assemble(
-        self,
-        system_prompt: str,
-        history: list[Any],
-        *,
-        max_tokens: int,
-        supports_vision: bool | None = None,
-        model_name: str = "",
-    ) -> AssembledContext: ...
+    async def execute(self, name: str, arguments: str, **kwargs: Any) -> str: ...
 
 
 @runtime_checkable
-class BudgetControllerProtocol(Protocol):
-    """子系统 1（预算侧）：双向思考调频与子代理超时收口。"""
+class BudgetPolicyProtocol(Protocol):
+    """可替换预算与思考调频策略接口。"""
 
     def select_effort(
         self,
         base_effort: str | None,
         signals: StepSignals,
     ) -> EffortDecision: ...
-
-
-@runtime_checkable
-class ToolRuntimeProtocol(Protocol):
-    """子系统 4：工具调度总线。"""
-
-    async def execute(self, name: str, arguments: str, **kwargs: Any) -> str: ...
-
-
-@runtime_checkable
-class SecurityGateProtocol(Protocol):
-    """子系统 5：沙箱与权限审批边界。"""
-
-    async def request(self, request: Any, *, ignore_memory: bool = False) -> Any: ...
-
-
-@runtime_checkable
-class ModelTransportProtocol(Protocol):
-    """子系统 6：LLM 传输层抽象。"""
-
-    def stream_turn(self, messages: list[Any], tools: list[Any] | None = None) -> Any: ...
-
-
-@runtime_checkable
-class KernelProbeProtocol(Protocol):
-    """子系统 7：内核只读探针接口。"""
-
-    def record_telemetry(self, event_type: str, payload: Mapping[str, Any]) -> None: ...

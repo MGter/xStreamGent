@@ -1,6 +1,6 @@
-"""xStreamGent 内核子系统契约与核心机制实现。
+"""xStreamGent 进程内模块化内核组件。
 
-本包遵循 ``docs/architecture/kernel-contract.md`` 定义的单向依赖红线：
+遵循 ``docs/architecture/kernel-contract.md`` 的单向依赖红线：
 严禁导入 ``xsgent.agent.loop``、``xsgent.web`` 或 ``xsgent.cli``。
 """
 
@@ -10,39 +10,35 @@ from xsgent.agent.kernel.budget import BudgetController
 from xsgent.agent.kernel.context_pipeline import ContextPipeline
 from xsgent.agent.kernel.contracts import (
     AssembledContext,
-    BudgetControllerProtocol,
+    BudgetPolicyProtocol,
     CacheHit,
-    ContextPipelineProtocol,
     EffortDecision,
     FileStamp,
-    KernelProbeProtocol,
     ModelTransportProtocol,
     ReadRequest,
-    SecurityGateProtocol,
+    ReadVisibility,
     StepSignals,
-    ToolRuntimeProtocol,
-    WorkspaceVFSProtocol,
+    ToolDriverProtocol,
 )
 from xsgent.agent.kernel.security import RuleEvaluation, SecurityGate
-from xsgent.agent.kernel.vfs import WorkspaceVFS
+from xsgent.agent.kernel.tool_runtime import ToolRuntime
+from xsgent.agent.kernel.workspace_state import WorkspaceState
 
 __all__ = [
     "AssembledContext",
     "BudgetController",
-    "BudgetControllerProtocol",
+    "BudgetPolicyProtocol",
     "CacheHit",
     "ContextPipeline",
-    "ContextPipelineProtocol",
     "EffortDecision",
     "FileStamp",
-    "KernelProbeProtocol",
     "ModelTransportProtocol",
     "ReadRequest",
+    "ReadVisibility",
     "RuleEvaluation",
     "SecurityGate",
-    "SecurityGateProtocol",
     "StepSignals",
-    "ToolRuntimeProtocol",
-    "WorkspaceVFS",
-    "WorkspaceVFSProtocol",
+    "ToolDriverProtocol",
+    "ToolRuntime",
+    "WorkspaceState",
 ]

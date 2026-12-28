@@ -1,4 +1,4 @@
-"""内核阶段 4：无状态 per-call reasoning_effort 传输与 SecurityGate 子系统测试。"""
+"""内核阶段 4：无状态 per-call reasoning_effort 传输与 SecurityGate 测试。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from typing import Any, cast
 import pytest
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.kernel import SecurityGate, SecurityGateProtocol
+from xsgent.agent.kernel import SecurityGate
 from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.session import SessionStore
@@ -115,7 +115,7 @@ def test_llm_call_reasoning_effort_contextvar_does_not_mutate_settings() -> None
 
 
 def test_security_gate_rules_and_sandbox_policy(tmp_path: Path) -> None:
-    """SecurityGate 满足契约、准确裁决规则并正确拼装沙箱策略。"""
+    """SecurityGate 准确裁决权限规则并正确拼装沙箱策略。"""
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
     extra_dir = (tmp_path / "extra").resolve()
@@ -131,7 +131,6 @@ def test_security_gate_rules_and_sandbox_policy(tmp_path: Path) -> None:
         permission_rules=rules,
         workspace_root=tmp_path,
     )
-    assert isinstance(gate, SecurityGateProtocol)
 
     deny_eval = gate.evaluate_rule(
         tool_name="run_command", command_prefix="rm", mode=SandboxMode.WORKSPACE_WRITE

@@ -126,7 +126,8 @@ from xsgent.agent.kernel import (
     BudgetController,
     ContextPipeline,
     SecurityGate,
-    WorkspaceVFS,
+    ToolRuntime,
+    WorkspaceState,
 )
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.permissions import (  # 权限状态与模式比较
@@ -1393,8 +1394,13 @@ class Agent:
         self._on_step_action = on_step_action
         self._checkpoints = checkpoints
         self._features = features if features is not None else AgentFeatures()
-        # 内核子系统实例（遵循 docs/architecture/kernel-contract.md 单一真相源）：
-        self._vfs = WorkspaceVFS(root=registry.root, remote=registry.remote)
+        # 模块化内核组件（遵循 docs/architecture/kernel-contract.md）：
+        self._workspace = WorkspaceState(
+            root=registry.root, remote=registry.remote, tracker=registry.files
+        )
+        self._tool_runtime = ToolRuntime(
+            workspace=self._workspace, security=self._security
+        )
         self._context_pipeline = ContextPipeline(rolling_keep_recent_tools=6)
         self._budget = BudgetController()
         if model_pool is not None:
@@ -3787,7 +3793,7 @@ class Agent:
                             else:
                                 if self._active_turn is not None:
                                     self._active_turn.compactions += 1
-                                self._vfs.clear_read_cache()
+                                self._workspace.clear_read_cache()
                                 self._file_hints.reset()
                                 last_prompt_tokens = None
                                 last_prompt_msg_count = 0
@@ -3874,9 +3880,9 @@ class Agent:
                 hard_trimmed = trimmed.hard_trimmed
                 was_trimmed = trimmed.was_trimmed
                 if hard_trimmed:
-                    self._vfs.clear_read_cache()
+                    self._workspace.clear_read_cache()
                 elif trimmed.compacted_tool_call_ids:
-                    self._vfs.evict_call_ids(trimmed.compacted_tool_call_ids)
+                    self._workspace.evict_call_ids(trimmed.compacted_tool_call_ids)
                 if hard_trimmed and not notified_trim:
                     self._on_notice(
                         "上下文接近预算：省略了 "
@@ -5876,33 +5882,6 @@ class Agent:
             if denied is not None:
                 return denied
 
-        read_req_stamp = (
-            self._vfs.resolve_read_call(call.name, call.arguments)
-            if (escalation is None and write_grant is None)
-            else None
-        )
-        if read_req_stamp is not None:
-            hit = self._vfs.lookup_read_cache(
-                read_req_stamp[0],
-                read_req_stamp[1],
-                is_result_live=lambda cid: self._has_tool_result(session, cid),
-            )
-            if hit is not None:
-                if meta is not None:
-                    meta.status = ToolStatus.DEDUP_HIT
-                    meta.reason_code = ReasonCode.READ_DEDUP_HIT
-                    meta.dedup_hit = True
-                scope_note = (
-                    "请求行范围已被先前读取覆盖"
-                    if hit.is_subrange
-                    else "与先前读取结果完全相同"
-                )
-                return (
-                    f"（未重复读取）{json.loads(call.arguments).get('path')} "
-                    f"自上次读取后没有变化，{scope_note}（调用 {hit.call_id}），"
-                    "内容仍在上下文中，直接引用即可。"
-                )
-
         engine = self._branch_engine
         swarm_trunk = (
             self._branch_id == "trunk"
@@ -5936,45 +5915,19 @@ class Agent:
                 },
             )
 
-        from xsgent.agent.tools import CURRENT_BG_EXIT, CURRENT_TELEMETRY, SWARM_BACKGROUND
-
-        tok_swarm = SWARM_BACKGROUND.set(swarm_trunk)
-        tok_meta = CURRENT_TELEMETRY.set(meta)
-        tok_bg = CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
-        try:
-            policy = self._security.build_sandbox_policy(
-                mode=mode,
-                session=session,
-                write_grant=write_grant,
-            )
-            executor = self._registry if tool is not None else self._visible_registry
-            result = await executor.execute(
-                call.name,
-                call.arguments,
-                policy=policy,
-            )
-            if read_req_stamp is not None and not result.startswith("错误"):
-                self._vfs.record_read_cache(read_req_stamp[0], read_req_stamp[1], call.id)
-            elif call.name in ("write_file", "edit_file", "multi_edit"):
-                self._vfs.invalidate_for_write_args(call.arguments)
-            return result
-        except ToolError as exc:  # 工具可预期的失败（路径越界、文件不存在等）
-            msg = f"错误：{exc}"
-            if meta is not None and meta.status is ToolStatus.OK:
-                meta.status, meta.reason_code = classify_tool_error_text(call.name, msg)
-                meta.error_kind = classify_error(exc).value
-            return msg
-        except Exception as exc:  # 工具实现里的意外 bug 也不能让整个 Agent 崩掉
-            _log.exception("工具 %s 执行时出现异常", call.name)
-            if meta is not None:
-                meta.status = ToolStatus.FAILED
-                meta.reason_code = ReasonCode.TOOL_EXCEPTION
-                meta.error_kind = classify_error(exc).value
-            return f"错误：工具执行时出现异常（{type(exc).__name__}）：{exc}"
-        finally:
-            CURRENT_TELEMETRY.reset(tok_meta)
-            CURRENT_BG_EXIT.reset(tok_bg)
-            SWARM_BACKGROUND.reset(tok_swarm)
+        executor = self._registry if tool is not None else self._visible_registry
+        return await self._tool_runtime.execute_tool_call(
+            call,
+            session=session,
+            mode=mode,
+            executor=executor,
+            meta=meta,
+            escalation=escalation,
+            write_grant=write_grant,
+            swarm_trunk=swarm_trunk,
+            on_bg_exit=on_bg_exit,
+            is_in_context=lambda cid: self._has_tool_result(session, cid),
+        )
 
     def _write_todos(self, call: ToolCall, session: Session) -> str:
         """todo_write：校验并整表覆盖会话任务清单，返回渲染后的清单。"""
