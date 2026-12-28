@@ -429,6 +429,8 @@ class Session:
     usage_history: list[UsageSample] = field(default_factory=list)
     # 原始 assistant 消息下标 → usage_history 下标（供历史回放还原每步耗时与 token）
     step_usage_indices: dict[int, int] = field(default_factory=dict)
+    # 原始消息下标 → 发送 ISO 时间戳（供回放展示每条消息时间）
+    message_timestamps: dict[int, str] = field(default_factory=dict)
     # 工具调用 call_id → 执行耗时（ms，从 tool/executed 事件重放）
     tool_durations_ms: dict[str, int] = field(default_factory=dict)
     # 已完成回合累计 Harness 主动运行时间（ms，不含审批/等待询问）
@@ -559,15 +561,17 @@ class Session:
             setattr(self, item.name, getattr(fresh, item.name))
         return change
 
-    def append_message(self, message: ChatCompletionMessageParam) -> None:
+    def append_message(self, message: ChatCompletionMessageParam, *, at: str | None = None) -> None:
         """追加一条消息到内存，并立即写入会话文件（如果有 store）。"""
         self.messages.append(message)  # 内存里的历史
         self.raw_message_count += 1  # 检查点消息不经过这里，这里只记原始消息
+        msg_at = at if isinstance(at, str) and at else _now_iso()
+        self.message_timestamps[self.raw_message_count - 1] = msg_at
         if message.get("role") == "assistant" and self._pending_main_usage_idx is not None:
             self.step_usage_indices[self.raw_message_count - 1] = self._pending_main_usage_idx
             self._pending_main_usage_idx = None
         if self.store is not None:  # 没有 store 的会话（单元测试用）只留在内存
-            event: dict[str, Any] = {"type": "message", "message": message, "at": _now_iso()}
+            event: dict[str, Any] = {"type": "message", "message": message, "at": msg_at}
             if self.active_turn_id:
                 event["turn_id"] = self.active_turn_id
             self.store.append_event(self.id, event, token=self.writer_token)
@@ -883,6 +887,10 @@ class Session:
         if idx is None or not (0 <= idx < len(self.usage_history)):
             return None
         return self.usage_history[idx]
+
+    def message_timestamp_for(self, raw_index: int) -> str | None:
+        """按原始消息下标返回该条消息的 ISO 时间戳（没有则返回 None）。"""
+        return self.message_timestamps.get(raw_index)
 
     def raw_index_for(self, logical_index: int) -> int | None:
         """把当前 messages 里的逻辑下标换算成原始消息下标（跨压缩稳定）。"""
@@ -1605,6 +1613,7 @@ class _ReplayState:
     reasoning_tokens: int = 0
     usage_history: list[UsageSample] = field(default_factory=list)
     step_usage_indices: dict[int, int] = field(default_factory=dict)
+    message_timestamps: dict[int, str] = field(default_factory=dict)
     tool_durations_ms: dict[str, int] = field(default_factory=dict)
     active_ms: int = 0
     has_turn_timing: bool = False
@@ -1668,6 +1677,7 @@ class _ReplayState:
             reasoning_tokens=self.reasoning_tokens,
             usage_history=list(self.usage_history),
             step_usage_indices=dict(self.step_usage_indices),
+            message_timestamps=dict(self.message_timestamps),
             tool_durations_ms=dict(self.tool_durations_ms),
             active_ms=self.active_ms,
             has_turn_timing=self.has_turn_timing,
@@ -1743,6 +1753,9 @@ class _ReplayState:
                 if not isinstance(message, dict) or "role" not in message:
                     raise SessionError(f"会话文件损坏：{path} 第 {line_no} 行消息格式不对")
                 raw_messages.append(cast("ChatCompletionMessageParam", message))
+                msg_at = event.get("at")
+                if isinstance(msg_at, str) and msg_at:
+                    self.message_timestamps[len(raw_messages) - 1] = msg_at
                 if message.get("role") == "assistant" and self.pending_main_usage_idx is not None:
                     self.step_usage_indices[len(raw_messages) - 1] = self.pending_main_usage_idx
                     self.pending_main_usage_idx = None
@@ -2125,6 +2138,7 @@ class _ReplayState:
             ),
             usage_history=list(self.usage_history),
             step_usage_indices=dict(self.step_usage_indices),
+            message_timestamps=dict(self.message_timestamps),
             tool_durations_ms=dict(self.tool_durations_ms),
             active_ms=self.active_ms,
             has_turn_timing=self.has_turn_timing,
@@ -3482,8 +3496,10 @@ def fork_session(source: Session, upto: int, *, cwd: Path | None = None) -> Sess
     if source.model is not None:
         fork.set_model(source.model)
     fork.set_branch_model(source.branch_model)
-    for message in history:
-        fork.append_message(message)
+    for idx, message in enumerate(history):
+        raw_idx = source.raw_index_for(idx)
+        msg_at = source.message_timestamp_for(raw_idx) if raw_idx is not None else None
+        fork.append_message(message, at=msg_at)
     base = source.title or source.id
     with contextlib.suppress(SessionError, ValueError):
         fork.set_title(f"⑂ {base}")

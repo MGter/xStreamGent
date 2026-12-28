@@ -572,6 +572,28 @@ function summarizeProcessItems(items) {
   return { text, isRunning, hasError: errorTools > 0, toolCount, thinkingCount };
 }
 
+/** 将 ISO 时间戳格式化为极简显示文本（今天 HH:MM，昨天/跨天自动补日期）与悬停完整时间。 */
+export function formatMessageTime(iso, now = new Date()) {
+  if (!iso || typeof iso !== "string") return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const full = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}:${pad(d.getSeconds())}`;
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const msgStart = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round((todayStart - msgStart) / 86400000);
+  let label = hhmm;
+  if (diffDays === 1) {
+    label = `昨天 ${hhmm}`;
+  } else if (diffDays !== 0) {
+    label = d.getFullYear() === now.getFullYear()
+      ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`
+      : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
+  }
+  return { label, full, iso };
+}
+
 /** 一条对话条目；chat 给了才带“复制、引用、分支”等按钮。 */
 export function itemNode(item, { load, chat = null, folded = null } = {}) {
   if (item.kind === "tool") return toolNode(item, load ?? ((id) => chat.call("item", { item: id })), folded, Boolean(chat));
@@ -635,7 +657,16 @@ export function itemNode(item, { load, chat = null, folded = null } = {}) {
   }
   const displayName = item.name || (user ? "我" : "xSgent");
   const avatarBtn = renderAvatarButton(user ? "user" : "agent", displayName, { clickable: true });
-  const msgCol = h("div.msg-col", {}, h("header", {}, displayName), images, bubbleWrap, foot);
+  const timeInfo = formatMessageTime(item.at);
+  const header = h(
+    "header",
+    {},
+    h("span.msg-name", {}, displayName),
+    timeInfo
+      ? h("time.msg-time", { datetime: timeInfo.iso, title: timeInfo.full }, timeInfo.label)
+      : null
+  );
+  const msgCol = h("div.msg-col", {}, header, images, bubbleWrap, foot);
   return user
     ? h("article.user", {}, msgCol, avatarBtn)
     : h("article.assistant", {}, avatarBtn, msgCol);

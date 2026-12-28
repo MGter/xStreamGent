@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -40,6 +41,10 @@ from xsgent.status import (
 )
 
 REPLAY_LIMIT = 200  # 打开会话时最多回放的消息条数
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
 _ARGS_MAX_CHARS = 100_000  # 详情与审批里展示的参数上限：审批必须看得到完整命令
 
 
@@ -196,6 +201,7 @@ def replay_items(
     feedback: dict[int, str] | None = None,
     raw_index_fn: Callable[[int], int | None] | None = None,
     usage_for_raw_fn: Callable[[int], UsageSample | None] | None = None,
+    timestamp_for_raw_fn: Callable[[int], str | None] | None = None,
     tool_durations_ms: Mapping[str, int] | None = None,
     default_model: str = "",
     permission_label: str = "",
@@ -259,12 +265,21 @@ def replay_items(
                 last_assistant_in_turn = None
             flush_turn_usage()
             payload: dict[str, Any] = {"name": user_name, "text": display_text}
+            raw_idx = raw_index_fn(index) if raw_index_fn is not None else index
+            if timestamp_for_raw_fn is not None and raw_idx is not None:
+                msg_at = timestamp_for_raw_fn(raw_idx)
+                if msg_at:
+                    payload["at"] = msg_at
             if images:
                 payload["images"] = images
             items.append(Item(f"m{index}", "user", payload, message=message))
         elif role == "assistant" and text:
             item_data: dict[str, Any] = {"name": agent_name, "text": text}
             raw_idx = raw_index_fn(index) if raw_index_fn is not None else index
+            if timestamp_for_raw_fn is not None and raw_idx is not None:
+                msg_at = timestamp_for_raw_fn(raw_idx)
+                if msg_at:
+                    item_data["at"] = msg_at
             if feedback and raw_idx is not None and raw_idx in feedback:
                 item_data["feedback"] = feedback[raw_idx]
                 item_data["ratable"] = True
@@ -389,6 +404,7 @@ class WebRenderer:
             feedback=session.feedback,
             raw_index_fn=session.raw_index_for,
             usage_for_raw_fn=session.step_usage_for,
+            timestamp_for_raw_fn=session.message_timestamp_for,
             tool_durations_ms=session.tool_durations_ms,
             default_model=session.model or "",
             permission_label=session.permission.preset_name or session.permission.sandbox.value,
@@ -488,7 +504,7 @@ class WebRenderer:
     def user(self, message: str, *, images: Sequence[str] = ()) -> None:
         self._stream = None
         self._usage = None
-        data: dict[str, Any] = {"name": self.user_name, "text": message}
+        data: dict[str, Any] = {"name": self.user_name, "text": message, "at": _now_iso()}
         if images:
             data["images"] = list(images)
         self._add("user", data)
@@ -497,7 +513,9 @@ class WebRenderer:
         if not chunk:
             return
         if self._stream is None:
-            self._stream = self._add("assistant", {"name": self.agent_name, "text": chunk})
+            self._stream = self._add(
+                "assistant", {"name": self.agent_name, "text": chunk, "at": _now_iso()}
+            )
             return
         self._stream.data["text"] += chunk
         self._mark_changed()

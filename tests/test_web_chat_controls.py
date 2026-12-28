@@ -528,3 +528,33 @@ def test_replay_strips_internal_interjection_prefixes() -> None:
 
     # 原始存储的 LLM 消息保持不变
     assert session.messages[2].get("content") == "[用户在你工作时补充] 你直接root登录过去"
+
+
+def test_replay_and_live_renderer_include_message_timestamps(tmp_path: Path) -> None:
+    """历史回放、分支复制与实时流式渲染都应透传每条消息的 ISO 时间戳 `at`。"""
+    from xsgent.agent.session import SessionStore, fork_session
+    from xsgent.web.transcript import WebRenderer
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(tmp_path)
+    t1 = "2026-12-26T23:18:04.312+08:00"
+    t2 = "2026-12-26T23:18:29.805+08:00"
+    session.append_message({"role": "user", "content": "你好"}, at=t1)
+    session.append_message({"role": "assistant", "content": "在的"}, at=t2)
+
+    reloaded = store.load(session.id)
+    items = WebRenderer.build_replay_items(reloaded)
+    assert [(it.kind, it.data.get("at")) for it in items] == [("user", t1), ("assistant", t2)]
+
+    forked = fork_session(reloaded, 2)
+    forked_reloaded = store.load(forked.id)
+    fork_items = WebRenderer.build_replay_items(forked_reloaded)
+    assert [(it.kind, it.data.get("at")) for it in fork_items] == [("user", t1), ("assistant", t2)]
+
+    events: list[dict] = []
+    renderer = WebRenderer(reloaded, events.append)
+    renderer.user("实时问题")
+    renderer.text("实时回答")
+    assert renderer.items[0].kind == "user" and isinstance(renderer.items[0].data.get("at"), str)
+    assert renderer.items[1].kind == "assistant"
+    assert isinstance(renderer.items[1].data.get("at"), str)
