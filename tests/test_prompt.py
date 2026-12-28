@@ -154,3 +154,10 @@ def test_prompt_orders_stable_sections_before_volatile_ones() -> None:
     assert "edit_file" in prompt and "grep" in prompt and "todo_write" in prompt
     assert "standalone turn" in prompt
     assert "Batch independent read-only lookups" in prompt
+
+
+def test_prompt_requires_parallel_verification_on_multicore_hosts() -> None:
+    """验证提示词默认要求多核并行，避免 pytest 和 Pyright 退化到单核。"""
+    prompt = build_system_prompt(PermissionState())
+    assert "pytest -n auto" in prompt
+    assert "Pyright" in prompt and "--threads" in prompt
