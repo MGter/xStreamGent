@@ -625,7 +625,8 @@ _WINDOWS_BLOCKED_TOP_DIRS = frozenset(
 def _is_blocked_grant_dir(resolved: Path) -> bool:
     """判断路径是否命中 POSIX 或 Windows 系统关键目录黑名单。"""
     raw = str(resolved)
-    if raw in _BLOCKED_GRANT_DIRS:
+    # WindowsPath("/etc") 会渲染成 "\\etc"；比较 POSIX 黑名单前统一分隔符。
+    if raw in _BLOCKED_GRANT_DIRS or raw.replace("\\", "/") in _BLOCKED_GRANT_DIRS:
         return True
     # 兼容 Windows 路径（包括测试环境传入的 PureWindowsPath 或原生 nt 路径）
     norm = raw.replace("/", "\\").rstrip("\\")

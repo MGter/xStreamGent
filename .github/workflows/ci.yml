@@ -58,6 +58,8 @@ jobs:
           node-version: "22"
       - name: Sync dependencies
         run: uv sync --frozen --dev
+      - name: Install ripgrep
+        run: sudo apt-get update -qq && sudo apt-get install -y ripgrep
       - name: Pytest (parallel)
         env:
           XSGENT_HYPOTHESIS_PROFILE: ci

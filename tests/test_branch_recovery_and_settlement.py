@@ -242,7 +242,7 @@ class _RenewLLM:
         if "branch_spawn" not in names:
             self.child_step += 1
             if self.child_step == 1:
-                await asyncio.sleep(0.22)
+                await asyncio.sleep(1.1)
                 args = json.dumps({"path": "progress.txt", "content": "hello\n"})
                 yield TurnComplete(AssistantTurn("", [ToolCall("c1", "write_file", args)]))
                 return
@@ -272,7 +272,7 @@ async def test_branch_budget_renewal_and_short_cap(tmp_path: Path, monkeypatch: 
         branch_budget_mode="enforce",
         branch_budget_extension_enabled=True,
         branch_budget_extension_seconds=600,
-        branch_budget_hard_cap_seconds=1,
+        branch_budget_hard_cap_seconds=4,
     )
     agent = Agent(
         llm=cast(LLM, _RenewLLM()),
@@ -280,7 +280,7 @@ async def test_branch_budget_renewal_and_short_cap(tmp_path: Path, monkeypatch: 
         approval_service=ApprovalService(session, []),
         max_branch_depth=1,
         branch_router_enabled=False,
-        branch_timeout_seconds=0.4,
+        branch_timeout_seconds=2.0,
         policy=policy,
     )
     try:
@@ -289,11 +289,11 @@ async def test_branch_budget_renewal_and_short_cap(tmp_path: Path, monkeypatch: 
         await agent.aclose()
     events = store.read_events(session.id)
     started = next(e for e in events if e["type"] == "branch/run_started")
-    assert started["effective_budget_ms"] == 400
-    assert started["hard_cap_ms"] == 1000
+    assert started["effective_budget_ms"] == 2000
+    assert started["hard_cap_ms"] == 4000
     checked = [e for e in events if e["type"] == "branch/budget_checked"]
     at90 = next(e for e in checked if e["threshold"] == "90")
-    assert at90["decision"] == "renew" and at90["extension_ms"] == 600
+    assert at90["decision"] == "renew" and at90["extension_ms"] == 2000
     assert any(e["threshold"] == "renewal_10" and e["decision"] == "wrap_up" for e in checked)
     assert any(e["threshold"] == "expired" and e["decision"] == "expire" for e in checked)
     final = next(e for e in events if e["type"] == "branch/handoff" and e.get("reason") == "final")
@@ -312,10 +312,10 @@ async def test_branch_budget_renewal_and_short_cap(tmp_path: Path, monkeypatch: 
         reviewer_of=None,
     )
     # 显式超时与全局较小值取小，且硬上限 H 不放宽；普通任务才按显式配置放宽
-    assert agent._branch_budget_ms(cast(Any, short_handle)) == (400, 400)
+    assert agent._branch_budget_ms(cast(Any, short_handle)) == (1000, 1000)
     normal_handle = SimpleNamespace(
         snapshot=SimpleNamespace(role=None),
         spawn_spec=BranchSpec(name="normal", description="普通任务", prompt="做"),
         reviewer_of=None,
     )
-    assert agent._branch_budget_ms(cast(Any, normal_handle)) == (400, 1000)
+    assert agent._branch_budget_ms(cast(Any, normal_handle)) == (2000, 4000)

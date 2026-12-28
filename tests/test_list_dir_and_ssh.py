@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -186,6 +187,7 @@ def test_build_ssh_argv_extracts_embedded_port(tmp_path: Path) -> None:
     assert argv[-3:] == ["--", "dev@198.51.100.10", "hostname"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows OpenSSH 不支持 ControlMaster")
 def test_build_ssh_argv_workspace_write_enables_control_master(tmp_path: Path) -> None:
     state_dir = tmp_path / "ssh_state"
     state_dir.mkdir()

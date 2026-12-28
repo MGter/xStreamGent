@@ -198,17 +198,19 @@ def _by_key(key: str) -> Language | None:
 
 def _ts_language(key: str) -> Any:
     """取 tree-sitter Language：优先独立语法 wheel，其次 tree-sitter-language-pack。"""
-    from tree_sitter import Language as TsLanguage
-
     lang = _by_key(key)
     if lang is None or lang.dedicated_available() or not lang.pack_available():
+        from tree_sitter import Language as TsLanguage
+
         module, attr = _GRAMMAR_MODULES[key]
         grammar: Any = importlib.import_module(module)
         return TsLanguage(getattr(grammar, attr)())
     pack: Any = importlib.import_module("tree_sitter_language_pack")
     try:
-        return pack.get_language(lang.pack_name)
-    except Exception as exc:  # 下载失败、语法不存在等：给出可操作的提示
+        from tree_sitter import Language as TsLanguage
+
+        return TsLanguage(pack.get_language(lang.pack_name))
+    except Exception as exc:  # 基础包/下载失败、语法不存在等：给出可操作的提示
         raise SymbolError(
             f"tree-sitter-language-pack 无法加载 {lang.label} 语法（{exc}）。"
             f"它首次使用时需要联网下载语法；离线环境请改装独立语法："
@@ -219,9 +221,10 @@ def _ts_language(key: str) -> Any:
 def _parser(key: str) -> Parser:
     parser = _PARSERS.get(key)
     if parser is None:
+        language = _ts_language(key)
         from tree_sitter import Parser as TsParser
 
-        parser = TsParser(_ts_language(key))
+        parser = TsParser(language)
         _PARSERS[key] = parser
     return parser
 

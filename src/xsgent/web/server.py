@@ -66,7 +66,12 @@ from xsgent.remote.protocol import RemoteError
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
 from xsgent.web.hub import Client, Hub, HubError, View
 from xsgent.web.network import WebNetworkPolicy, extract_client_ip
-from xsgent.web.preview import OfficePdfCache, PreviewError, inline_response_meta
+from xsgent.web.preview import (
+    OFFICE_PDF_SUFFIXES,
+    OfficePdfCache,
+    PreviewError,
+    inline_response_meta,
+)
 from xsgent.web.read_cache import (
     sessions_dir_fingerprint,
     single_session_fingerprint,
@@ -394,16 +399,18 @@ def create_app(
                     {"error": "远程工作区暂不支持服务端 LibreOffice 转换，请下载后查看"},
                     status_code=501,
                 )
-            if not office_pdfs.available():
-                return JSONResponse(
-                    {"error": "本机未安装 LibreOffice，无法服务端转换"},
-                    status_code=501,
-                )
             plan = await asyncio.to_thread(
                 downloads.plan, view.root, request.query_params.get("path", "")
             )
             if plan.folder:
                 raise HubError("目录不能转换为 PDF")
+            if plan.path.suffix.lower() not in OFFICE_PDF_SUFFIXES:
+                raise PreviewError("此文件类型不支持服务端 PDF 转换")
+            if not office_pdfs.available():
+                return JSONResponse(
+                    {"error": "本机未安装 LibreOffice，无法服务端转换"},
+                    status_code=501,
+                )
             stat = await asyncio.to_thread(plan.path.stat)
             pdf_path = await office_pdfs.convert(plan.path, stat.st_mtime_ns, stat.st_size)
             pdf_name = f"{plan.path.stem}.pdf"

@@ -12,6 +12,8 @@ def _escape(value: str) -> str:
 
 
 def main(path: Path) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     root = ET.parse(path).getroot()
     for case in root.iter("testcase"):
         problem = case.find("failure")
@@ -21,8 +23,9 @@ def main(path: Path) -> int:
             continue
         name = f"{case.get('classname', '')}::{case.get('name', '')}"
         message = (problem.get("message") or problem.text or problem.get("type") or "failed")
-        first = message.strip().splitlines()[0] if message.strip() else "failed"
-        print(f"::error title={_escape(name)}::{_escape(name + ': ' + first)}")
+        lines = message.strip().splitlines()[:8]
+        detail = "\n".join(lines) or "failed"
+        print(f"::error title={_escape(name)}::{_escape(name + ': ' + detail)}")
     return 0
 
 
