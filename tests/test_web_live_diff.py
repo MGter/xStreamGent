@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from xsgent.web.hub_types import Client
 from xsgent.web.ops.files import _untracked_unified_diff, handle_git_diff
 from xsgent.web.protocol import GitDiffRequest
 
@@ -78,13 +79,14 @@ async def test_handle_git_diff_tracked_and_untracked(tmp_path: Path) -> None:
             return (view.root / args["path"]).resolve()
 
     hub = _FakeHub()
+    client = Client()
 
-    res_tracked = await handle_git_diff(hub, None, GitDiffRequest(path="app.py"))
+    res_tracked = await handle_git_diff(hub, client, GitDiffRequest(path="app.py"))
     assert "-x = 1" in res_tracked["text"]
     assert "+x = 2" in res_tracked["text"]
     assert res_tracked["truncated"] is False
 
-    res_untracked = await handle_git_diff(hub, None, GitDiffRequest(path="new_file.txt"))
+    res_untracked = await handle_git_diff(hub, client, GitDiffRequest(path="new_file.txt"))
     assert "--- /dev/null" in res_untracked["text"]
     assert "+++ b/new_file.txt" in res_untracked["text"]
     assert "+alpha" in res_untracked["text"]
