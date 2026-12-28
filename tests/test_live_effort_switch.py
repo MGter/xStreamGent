@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.loop import Agent
@@ -61,7 +61,7 @@ class _EffortTrackingLLM:
 
 
 def test_llm_set_reasoning_effort_updates_settings_in_place() -> None:
-    settings = Settings(api_key="test-key", model="gpt-5", reasoning_effort="low")
+    settings = Settings(api_key=SecretStr("test-key"), model="gpt-5", reasoning_effort="low")
     client = LLM(settings)
     assert client._settings.reasoning_effort == "low"
     client.set_reasoning_effort("high")
@@ -130,7 +130,7 @@ def test_agent_switches_effort_on_next_llm_call_within_same_turn(tmp_path: Path)
 
 
 def test_web_hub_switches_effort_immediately_while_running(tmp_path: Path) -> None:
-    settings = Settings(api_key="test-key", model="gpt-5", reasoning_effort="low")
+    settings = Settings(api_key=SecretStr("test-key"), model="gpt-5", reasoning_effort="low")
     store = SessionStore(tmp_path / "sessions")
     hub = Hub(settings=settings, root=tmp_path, store=store)
     res = hub._new_view(store.create(tmp_path), root=tmp_path)
