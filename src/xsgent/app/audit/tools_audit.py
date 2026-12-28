@@ -157,7 +157,8 @@ def aggregate_tools_and_commands(
         if name == "read_file":
             read_file_calls += 1
             # 实际遥测为平铺字段；兼容早期嵌套元数据，但绝不以请求行范围替代交付证据。
-            rm = ev.get("read_meta") if isinstance(ev.get("read_meta"), dict) else ev
+            raw_read_meta = ev.get("read_meta")
+            rm: dict[str, Any] = raw_read_meta if isinstance(raw_read_meta, dict) else ev
             ev_paths = event_paths(ev, call_args_by_id)
             r_start, r_end = rm.get("range_start"), rm.get("range_end")
             version = rm.get("read_content_digest")
