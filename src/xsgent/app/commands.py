@@ -848,6 +848,77 @@ async def _handle_diagnose(ctx: CommandContext, argument: str) -> CommandResult:
 
 
 async def _handle_verify(ctx: CommandContext, argument: str) -> CommandResult:
+    tokens = shlex.split(argument) if argument.strip() else []
+    if tokens and tokens[0] in ('recipes', 'list'):
+        from xsgent.agent.verification.recipes import (
+            is_recipe_trusted,
+            load_verify_recipes,
+        )
+
+        recipes = load_verify_recipes(ctx.root)
+        if not recipes:
+            ctx.renderer.info(
+                "当前工作区未配置 .xsgent/verify.json 配方。"
+                "可用 `/verify save <命令> [--paths glob]` 沉淀验证配方。"
+            )
+            return CommandResult(ctx.session)
+        lines = [f'项目验证配方（共 {len(recipes)} 条）：']
+        for r in recipes:
+            trust = '已信任' if is_recipe_trusted(ctx.root, r) else '首次需审批'
+            p_str = ', '.join(r.paths) if r.paths else '全仓库'
+            lines.append(f'  [{r.id}] ({trust} · {p_str}) `{r.command}`')
+        ctx.renderer.info('\n'.join(lines))
+        return CommandResult(ctx.session)
+
+    if tokens and tokens[0] == 'save':
+        from xsgent.agent.verification.recipes import (
+            VerifyRecipe,
+            infer_recipe_from_command,
+            save_verify_recipe,
+            trust_recipe,
+        )
+
+        recipe_id: str | None = None
+        paths_opt: list[str] = []
+        local_only = False
+        cmd_parts: list[str] = []
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == '--id' and i + 1 < len(tokens):
+                recipe_id = tokens[i + 1].strip()
+                i += 2
+                continue
+            if tok == '--paths' and i + 1 < len(tokens):
+                paths_opt.extend(x.strip() for x in tokens[i + 1].split(',') if x.strip())
+                i += 2
+                continue
+            if tok == '--local':
+                local_only = True
+                i += 1
+                continue
+            cmd_parts.append(tok)
+            i += 1
+        cmd_text = ' '.join(cmd_parts).strip()
+        if not cmd_text:
+            ctx.renderer.error(
+                "用法：/verify save <验证命令> [--id 名称] [--paths glob1,glob2] [--local]"
+            )
+            return CommandResult(ctx.session)
+        base_recipe = infer_recipe_from_command(cmd_text, recipe_id=recipe_id)
+        recipe = VerifyRecipe(
+            id=base_recipe.id,
+            command=base_recipe.command,
+            description=base_recipe.description,
+            paths=tuple(paths_opt) if paths_opt else base_recipe.paths,
+        )
+        saved_path = save_verify_recipe(ctx.root, recipe, local=local_only)
+        trust_recipe(ctx.root, recipe)
+        ctx.renderer.info(
+            f'已保存并信任验证配方 [{recipe.id}] 到 {saved_path}：`{recipe.command}`'
+        )
+        return CommandResult(ctx.session)
+
     from xsgent.agent.toolchain.contract import render_execution_result
     from xsgent.agent.toolchain.facade import VerifyRequest, run_verify
 

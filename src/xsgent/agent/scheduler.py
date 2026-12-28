@@ -231,6 +231,8 @@ class ScheduleTask(BaseModel):
     session_id: str | None = None  # session 或 reuse 绑定后的目标会话 ID
     model: str | None = None
     reasoning_effort: str | None = None
+    max_turns: int | None = None
+    max_budget_usd: float | None = None
     enabled: bool = True
     created_at: float = Field(default_factory=time.time)
     last_run_at: float | None = None

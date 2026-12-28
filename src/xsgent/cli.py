@@ -162,6 +162,8 @@ async def _run_agent_turn(
     output_schema: dict[str, Any] | None = None,
     read_only_turn: bool = False,
     request_id: str = "",
+    max_turns_override: int | None = None,
+    max_budget_usd: float | None = None,
 ) -> str | None:
     """运行回合（委托 :func:`xsgent.app.turns.run_agent_turn`，保留本模块 hook 点）。"""
     return await turns.run_agent_turn(
@@ -180,6 +182,8 @@ async def _run_agent_turn(
         output_schema=output_schema,
         read_only_turn=read_only_turn,
         request_id=request_id,
+        max_turns_override=max_turns_override,
+        max_budget_usd=max_budget_usd,
         unlocked_runner=_run_agent_turn_unlocked,
     )
 
@@ -1216,6 +1220,25 @@ def _read_run_prompt(prompt: tuple[str, ...]) -> str:
     help="最终回答必须是符合该 JSON Schema 文件的 JSON；不合法时让模型修正，重试次数有上限。",
 )
 @click.argument("prompt", nargs=-1, required=False)
+@click.option(
+    "--max-turns",
+    "max_turns",
+    type=click.IntRange(1, 200),
+    default=None,
+    help="覆盖本次运行的单回合最大模型请求次数（1..200）。",
+)
+@click.option(
+    "--max-budget-usd",
+    "max_budget_usd",
+    type=float,
+    default=None,
+    help="设置本次运行的累计费用硬上限（美元，超限后优雅熔断并以退出码 4 退出）。",
+)
+@click.option(
+    "--allow-unpriced",
+    is_flag=True,
+    help="与 --max-budget-usd 搭配：当前模型缺少价格表时仅告警而不拒绝启动。",
+)
 def run(
     cwd: Path,
     permission: str | None,
@@ -1228,6 +1251,9 @@ def run(
     no_status: bool,
     output_format: str,
     output_schema: Path | None,
+    max_turns: int | None,
+    max_budget_usd: float | None,
+    allow_unpriced: bool,
 ) -> None:
     """单次提问，流式输出后退出。
 
@@ -1237,6 +1263,8 @@ def run(
     """
     as_json = output_format == "json"
     settings = _load_settings()
+    if max_budget_usd is not None and max_budget_usd <= 0:
+        raise click.UsageError("--max-budget-usd 必须大于 0")
     schema: dict[str, Any] | None = None
     if output_schema is not None:
         try:
@@ -1280,6 +1308,17 @@ def run(
         model=session.model or settings.model,
         permission=session.permission.describe(),
     )
+    if max_budget_usd is not None:
+        active_price = find_model_price(settings, session.model or settings.model)
+        if active_price is None:
+            if not allow_unpriced:
+                raise click.UsageError(
+                    "当前模型缺少价格表，无法启用 --max-budget-usd"
+                    "（可配置价格或加 --allow-unpriced 仅告警放行）"
+                )
+            renderer.info(
+                "警告：当前模型缺少价格表，--max-budget-usd 不会生效。", style="yellow"
+            )
     provider = workspace_provider()
     _print_permission_warning(
         session.permission, renderer, provider, auto_review_enabled=settings.auto_review.enabled
@@ -1302,7 +1341,9 @@ def run(
     usage_before = session.usage
     started = time.monotonic()
 
-    def emit_json(result: str | None, error: str | None) -> None:
+    def emit_json(
+        result: str | None, error: str | None, *, stop_reason: str = "completed"
+    ) -> None:
         """json 模式：把本次运行结果写成一个 JSON 对象到 stdout。"""
         used = session.usage
         delta = TokenUsage(
@@ -1314,11 +1355,16 @@ def run(
         )
         price = find_model_price(settings, session.model or settings.model)
         cost = cost_to_dict(calculate_cost(delta, price)) if price is not None else None
+        cost_usd = round(float(cost["total_cost"]), 6) if isinstance(cost, dict) else None
         payload = {
+            "ok": error is None,
+            "stop_reason": stop_reason,
             "session_id": session.id,
             "result": result,
             "is_error": error is not None,
             "error": error,
+            "cost_usd": cost_usd,
+            "max_budget_usd": max_budget_usd,
             "usage": {
                 "prompt_tokens": delta.prompt_tokens,
                 "completion_tokens": delta.completion_tokens,
@@ -1340,12 +1386,24 @@ def run(
                 renderer,
                 extensions=extensions,
                 output_schema=schema,
+                max_turns_override=max_turns,
+                max_budget_usd=max_budget_usd,
             )
         )
     except (LLMError, AgentError) as exc:  # 模型请求失败 / 达到上限、响应异常等
+        err_code = getattr(exc, "error_code", "") or ""
+        if err_code == "BUDGET_EXCEEDED":
+            stop_reason, exit_code = "budget_exceeded", 4
+        elif err_code == "MAX_TURNS":
+            stop_reason, exit_code = "max_turns", 3
+        else:
+            stop_reason, exit_code = "error", 1
         if as_json:
-            emit_json(None, str(exc))
-            sys.exit(1)
+            emit_json(None, str(exc), stop_reason=stop_reason)
+            sys.exit(exit_code)
+        if exit_code in (3, 4):
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(exit_code)
         raise click.ClickException(str(exc)) from exc
     except KeyboardInterrupt:  # 用户按了 Ctrl-C（终端发出 SIGINT 信号）
         renderer.info(renderer.cancel_message(include_round=False), style="yellow")

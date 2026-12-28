@@ -459,6 +459,8 @@ async def run_agent_turn(
     is_interactive: Callable[[], bool] | None = None,
     unlocked_runner: Callable[..., Awaitable[str | None]] | None = None,
     request_id: str = "",
+    max_turns_override: int | None = None,
+    max_budget_usd: float | None = None,
 ) -> str | None:
     """运行一个回合前先占住会话（跨进程租约），并同步别处（TUI / Web / 命令行）写入的改动。
 
@@ -472,6 +474,10 @@ async def run_agent_turn(
         extra_kwargs: dict[str, Any] = swarm_kwargs(
             swarm_workers, budget=swarm_budget, context=swarm_context
         )
+        if max_turns_override is not None:
+            extra_kwargs["max_turns_override"] = max_turns_override
+        if max_budget_usd is not None:
+            extra_kwargs["max_budget_usd"] = max_budget_usd
         if read_only_turn:
             extra_kwargs["read_only_turn"] = True
         if on_schedules_changed is not None:
@@ -542,6 +548,8 @@ async def run_agent_turn_unlocked(
     llm_cls: LLMFactory | None = None,
     is_interactive: Callable[[], bool] | None = None,
     request_id: str = "",
+    max_turns_override: int | None = None,
+    max_budget_usd: float | None = None,
 ) -> str | None:
     """运行一次用户提问（一个 Agent 回合），共用传入的会话；返回模型的最终回答。
 
@@ -737,7 +745,15 @@ async def run_agent_turn_unlocked(
         max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
         compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
-        max_turns=settings.max_turns,  # 单个回合内最多请求模型多少次
+        max_turns=(
+            max_turns_override if max_turns_override is not None else settings.max_turns
+        ),
+        max_budget_usd=max_budget_usd,
+        model_price=(
+            find_model_price(settings, session.model or settings.model)
+            if max_budget_usd is not None
+            else None
+        ),
         subagent_max_turns=settings.branch_max_turns,  # 分支单回合上限
         max_branch_depth=0 if read_only_turn else settings.max_branch_depth,
         max_active_branches=settings.max_active_branches,

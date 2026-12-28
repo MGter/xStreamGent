@@ -1155,6 +1155,8 @@ class Agent:
         auto_review: AutoReviewRuntime | None = None,  # 实验性 auto 预设的 LLM 评审器运行时
         ask_service: AskService | None = None,  # 交互式提问服务（None 视为不支持）
         max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
+        max_budget_usd: float | None = None,  # 单回合费用硬上限（美元），超限优雅熔断
+        model_price: Any | None = None,  # 当前模型价格表，用于累计本回合费用
         subagent_max_turns: int | None = None,  # 一次性子代理单回合上限（None 继承 max_turns）
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算/真实 Token）
         compact_keep_tokens: int | None = None,  # 压缩后保留原文量；None 按上下文预算比例计算
@@ -1244,6 +1246,10 @@ class Agent:
         self._ask = ask_service
         self._asks_in_turn = 0  # 本回合已发起的提问次数（上限 MAX_ASKS_PER_TURN）
         self._max_turns = max_turns
+        self._max_budget_usd = max_budget_usd
+        self._model_price = model_price
+        self._turns_used = 0
+        self._turn_cost_usd = 0.0
         self._subagent_max_turns = (
             branch_max_turns if branch_max_turns is not None else subagent_max_turns
         )
@@ -3603,6 +3609,8 @@ class Agent:
                 )
             )
             # range(n) 产生 n 个轮次编号；这里最多循环 max_turns 次
+            self._turns_used = 0
+            self._turn_cost_usd = 0.0
             for _ in range(self._max_turns):
                 from xsgent.agent.freeze import DEFAULT_FREEZE_REGISTRY
 
@@ -5032,8 +5040,24 @@ class Agent:
             usage.cached_tokens if usage is not None else 0,
             usage.reasoning_tokens if usage is not None else 0,
         )
+        self._turns_used += 1
         if usage is not None:
             self._on_step_usage(usage, elapsed)
+            if self._model_price is not None:
+                from xsgent.agent.cost import calculate_cost
+
+                self._turn_cost_usd += calculate_cost(usage, self._model_price).total_cost
+        if (
+            self._max_budget_usd is not None
+            and self._turn_cost_usd >= self._max_budget_usd
+            and turn.tool_calls
+        ):
+            raise AgentError(
+                f"已达到单回合费用上限 ${self._max_budget_usd:.4f}"
+                f"（当前累计 ${self._turn_cost_usd:.4f}），停止执行。",
+                status=TurnStatus.MAX_TURNS,
+                error_code="BUDGET_EXCEEDED",
+            )
         return turn, usage
 
     async def _collect_turn_inner(
