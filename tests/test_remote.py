@@ -30,6 +30,10 @@ def test_target_parse_forms() -> None:
     home = RemoteTarget.parse("box:proj/sub")
     assert home.user is None and home.remote_path == "~/proj/sub"
     assert RemoteTarget.parse("box:").remote_path == "~"
+    win_abs = RemoteTarget(host="box", path=r"C:\\Users\\dev\\proj")
+    assert win_abs.remote_path == r"C:\\Users\\dev\\proj"
+    unc = RemoteTarget(host="box", path=r"\\\\server\\share\\proj")
+    assert unc.remote_path == r"\\\\server\\share\\proj"
     url = RemoteTarget.parse("ssh://u@h:2222/opt/x")
     assert (url.user, url.host, url.port, url.path) == ("u", "h", 2222, "/opt/x")
     assert RemoteTarget.parse("ssh://u@h/~/w").path == "~/w"

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 _SCP_FORM = re.compile(
     r"^(?:(?P<user>[^@/:\s]+)@)?(?P<host>[^@/:\s\[\]]+|\[[0-9A-Fa-f:]+\]):(?P<path>.*)$"
 )
+_WINDOWS_ABS_PATH = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 _URL_FORM = re.compile(
     r"^ssh://(?:(?P<user>[^@/:\s]+)@)?(?P<host>[^@/:\s\[\]]+|\[[0-9A-Fa-f:]+\])"
     r"(?::(?P<port>\d+))?(?P<path>/.*)?$"
@@ -85,7 +86,7 @@ class RemoteTarget:
     @property
     def remote_path(self) -> str:
         """交给远端 shell 的路径：~ 开头保留给远端展开，相对路径按主目录解释。"""
-        if self.path.startswith(("/", "~")):
+        if self.path.startswith(("/", "~")) or _WINDOWS_ABS_PATH.match(self.path):
             return self.path
         return f"~/{self.path}"
 
