@@ -24,7 +24,6 @@ from xsgent.agent.compaction import (
     render_transcript,
 )
 from xsgent.agent.context import (
-    TOOL_PLACEHOLDER,
     build_request_messages,
     estimate_messages_tokens,
     estimate_tokens,
@@ -385,15 +384,26 @@ def test_request_messages_preserve_tool_pairing_and_system_first(
 def test_request_messages_over_budget_only_when_latest_turn_is_already_minimal(
     history: list[Msg], budget: int
 ) -> None:
-    """超预算只允许发生在：更早的轮已全丢，且最新一轮的工具输出已全部替换/丢弃。"""
+    """超预算时仅保留不可裁剪的检查点、规则通知、最新用户原文及当前补充。"""
     result = build_request_messages("sys", history, budget)
     if estimate_messages_tokens(result.messages) <= budget:
         return
-    users = [m for m in result.messages if m["role"] == "user"]
-    assert len(users) == 1  # 只剩最新一轮
-    for m in result.messages:
-        if m["role"] == "tool":
-            assert m["content"] == TOOL_PLACEHOLDER
+    users = [m for m in history if m["role"] == "user"]
+    # 独立计算最低必要的信息集合，不用被测裁剪器的内部实现作为 oracle。
+    last_task = max(
+        (i for i, m in enumerate(users)
+         if not str(m.get("content") or "").startswith(
+             ("[系统通知]", "[文件状态提示]", "[用户在你工作时补充]")
+         )),
+        default=0,
+    )
+    mandatory = [
+        m for i, m in enumerate(users)
+        if is_checkpoint_message(m)
+        or str(m.get("content") or "").startswith("[系统通知]")
+        or (i >= last_task and not str(m.get("content") or "").startswith("[文件状态提示]"))
+    ]
+    assert result.messages[1:] == mandatory
 
 
 def test_request_messages_pairing_without_leading_user_message() -> None:
