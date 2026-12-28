@@ -122,13 +122,17 @@ from xsgent.agent.instruction_cleaning import (  # 过长项目指令的清洗�
     describe_outcome,
     ensure_cleaned,
 )
-from xsgent.agent.kernel import BudgetController, ContextPipeline, WorkspaceVFS
+from xsgent.agent.kernel import (
+    BudgetController,
+    ContextPipeline,
+    SecurityGate,
+    WorkspaceVFS,
+)
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.permissions import (  # 权限状态与模式比较
     ApprovalPolicy,
     SandboxMode,
     effective_child_permission,
-    evaluate_permission_rules,
     is_wider_mode,
 )
 from xsgent.agent.recovery import recover_interrupted_session
@@ -1367,6 +1371,12 @@ class Agent:
         self._defer_builtin_tools = defer_builtin_tools
         self._defer_tool_groups = tuple(defer_tool_groups)
         self._permission_rules = tuple(permission_rules)
+        self._security = SecurityGate(
+            approval_service=approval_service,
+            permission_rules=self._permission_rules,
+            workspace_root=registry.root,
+            additional_writable_roots=registry.additional_roots,
+        )
         self._output_schema = dict(output_schema) if output_schema is not None else None
         self._structured_max_attempts = structured_max_attempts
         self._extra_prompt_notes = tuple(extra_prompt_notes)
@@ -1536,13 +1546,10 @@ class Agent:
             self._branch_run_id,
         )
 
-    def _sync_live_effort(self, session: Session | None) -> None:
-        """每次发起模型请求前同步会话最新思考强度，支持回合中即时切换并在下一次调用生效。"""
-        if session is None or session.depth > 0 or self._live_effort_getter is None:
-            return
-        new_effort, notice = self._live_effort_getter(session)
+    def _apply_llm_effort(self, new_effort: str | None) -> bool:
+        """将思考档位应用到当前客户端；返回是否发生变化（旧式客户端兼容路径）。"""
         if new_effort == self._reasoning_effort:
-            return
+            return False
         self._reasoning_effort = new_effort
         setter = getattr(self._llm, "set_reasoning_effort", None)
         if callable(setter):
@@ -1555,42 +1562,48 @@ class Agent:
             self._active_turn.reasoning_effort = new_effort
         if self._on_effort_changed is not None:
             self._on_effort_changed(new_effort)
-        if notice:
+        return True
+
+    def _sync_live_effort(self, session: Session | None) -> None:
+        """每次发起模型请求前同步会话最新思考强度，支持回合中即时切换并在下一次调用生效。"""
+        if session is None or session.depth > 0 or self._live_effort_getter is None:
+            return
+        new_effort, notice = self._live_effort_getter(session)
+        if self._apply_llm_effort(new_effort) and notice:
             self._on_notice(notice)
 
-    def _maybe_record_effort_policy(self, session: Session | None, step: int) -> None:
-        """设计 0030 P2-2：仅在实验模式开启时旁路记录档位决策，不强制每轮反思。"""
+    def _maybe_record_effort_policy(
+        self, session: Session | None, step: int
+    ) -> tuple[str | None, bool]:
+        """双向自适应思考强度路由：返回 ``(目标档位, 是否生效)``。"""
         mode = self._policy.mode("effort_policy_mode")
         if mode == "off" or session is None:
-            return
-        from xsgent.agent.effort_policy import choose_effort
-
+            return self._reasoning_effort, False
         phase = (
             "locate"
             if not self._turn_did_edit and step <= 1
             else ("verify" if self._turn_did_edit else "work")
         )
         signals = self._budget.build_step_signals(phase=phase, step=step)
-        decision = choose_effort(
-            self._reasoning_effort,
-            phase=phase,
-            has_new_error=signals.has_new_error,
-        )
+        decision = self._budget.select_effort(self._reasoning_effort, signals)
+        chosen = decision.chosen_effort
+        enforce = mode == "enforce"
+        applied = enforce and chosen != self._reasoning_effort
         session.record_telemetry(
             "harness/effort_policy",
             {
                 "mode": mode,
                 "phase": phase,
                 "base_effort": self._reasoning_effort,
-                "chosen_effort": decision.get("chosen_effort"),
-                "reason": decision.get("reason"),
-                "applied": (
-                    mode == "enforce"
-                    and decision.get("chosen_effort") != self._reasoning_effort
-                ),
+                "chosen_effort": chosen,
+                "direction": decision.direction,
+                "reason": decision.reason,
+                "consecutive_errors": signals.consecutive_errors,
+                "applied": applied,
                 "forced_reflection": False,
             },
         )
+        return chosen, enforce
 
     def _workspace_version(self) -> str:
         """当前工作树版本（HEAD + 脏摘要），供交付验证门禁校对。"""
@@ -4763,7 +4776,7 @@ class Agent:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
         self._sync_live_effort(session)
-        self._maybe_record_effort_policy(session, step)
+        step_effort, enforce_effort = self._maybe_record_effort_policy(session, step)
         gap_key = session.id if session is not None else (session_id or "__default__")
         prev_done_mono = self._last_llm_done_mono.get(gap_key)
         gap_ms = (
@@ -4799,13 +4812,25 @@ class Agent:
         try:
             if hard_steer_event is None:
                 turn, usage = await self._collect_turn_inner(
-                    messages, tools, timings=timings, meta=call_meta
+                    messages,
+                    tools,
+                    timings=timings,
+                    meta=call_meta,
+                    step_effort=step_effort,
+                    enforce_effort=enforce_effort,
                 )
             elif hard_steer_event.is_set():
                 raise _HardSteerInterrupt()
             else:
                 llm_task = asyncio.create_task(
-                    self._collect_turn_inner(messages, tools, timings=timings, meta=call_meta)
+                    self._collect_turn_inner(
+                        messages,
+                        tools,
+                        timings=timings,
+                        meta=call_meta,
+                        step_effort=step_effort,
+                        enforce_effort=enforce_effort,
+                    )
                 )
                 steer_task = asyncio.create_task(hard_steer_event.wait())
                 try:
@@ -5093,6 +5118,8 @@ class Agent:
         *,
         timings: dict[str, int | None] | None = None,
         meta: dict[str, Any] | None = None,
+        step_effort: str | None = None,
+        enforce_effort: bool = False,
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
         started = time.monotonic()
@@ -5135,6 +5162,8 @@ class Agent:
                 remaining = provider_fn()
                 if remaining is not None:
                     guard_kwargs["remaining_seconds"] = remaining
+        if enforce_effort:
+            guard_kwargs["reasoning_effort"] = step_effort
         if guard_kwargs:
             import inspect
 
@@ -5145,11 +5174,16 @@ class Agent:
                     for param in sig.parameters.values()
                 )
                 if not has_var_kw:
+                    if enforce_effort and "reasoning_effort" not in sig.parameters:
+                        # 兼容未接受无状态 reasoning_effort 入参的旧式客户端/测试桩
+                        self._apply_llm_effort(step_effort)
                     guard_kwargs = {
                         k: v for k, v in guard_kwargs.items() if k in sig.parameters
                     }
             except (TypeError, ValueError):
-                pass
+                if enforce_effort:
+                    self._apply_llm_effort(step_effort)
+                    guard_kwargs.pop("reasoning_effort", None)
         stream = (
             self._llm.stream_turn(messages, tools=tools, **guard_kwargs)
             if guard_kwargs
@@ -5621,23 +5655,20 @@ class Agent:
         permission = session.permission
         mode = permission.sandbox
         tool = self._registry.get(call.name)
-        rule_action = evaluate_permission_rules(
-            self._permission_rules,
+        rule_eval = self._security.evaluate_rule(
             tool_name=call.name,
             command_prefix=self._permission_command_prefix(call),
             mode=mode,
         )
-        if rule_action == "deny":
+        if rule_eval.denied:
             return self._deny_by_permission_rule(call, session, meta)
-        force_ask = rule_action == "ask"
-        allow_rule = rule_action == "allow"
+        force_ask = rule_eval.force_ask
         tool_reason = tool.approval_reason if tool is not None else None
         ordinary_reason = tool_reason or ("权限规则要求每次调用前审批" if force_ask else None)
-        needs_ordinary = force_ask or (
-            tool is not None
-            and tool.requires_approval
-            and mode is not SandboxMode.DANGER_FULL_ACCESS
-            and not allow_rule
+        needs_ordinary = self._security.needs_ordinary_approval(
+            tool_requires_approval=bool(tool is not None and tool.requires_approval),
+            mode=mode,
+            rule_eval=rule_eval,
         )
         gate_ask = False  # 自动评审 medium：强制逐次审批，且不允许审批记忆绕过
 
@@ -5910,32 +5941,11 @@ class Agent:
         tok_swarm = SWARM_BACKGROUND.set(swarm_trunk)
         tok_meta = CURRENT_TELEMETRY.set(meta)
         tok_bg = CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
-        granted_roots: list[Path] = []
-        env_tmp_dir: Path | None = None
-        if (
-            mode is SandboxMode.READ_ONLY
-            and (session.sandbox_cap is SandboxMode.READ_ONLY or session.depth > 0)
-        ):
-            role_tmp = session.private_tmp_dir(create=True)
-            if role_tmp is not None:
-                granted_roots.append(role_tmp.resolve())
-                env_tmp_dir = role_tmp.resolve()
-        if write_grant is not None:
-            for root in write_grant.roots:
-                if root not in granted_roots:
-                    granted_roots.append(root)
-            if write_grant.uses_tmp and env_tmp_dir is None:
-                role_tmp = session.private_tmp_dir(create=True)
-                if role_tmp is not None:
-                    env_tmp_dir = role_tmp.resolve()
         try:
-            policy = SandboxExecutionPolicy(
+            policy = self._security.build_sandbox_policy(
                 mode=mode,
-                workspace_root=self._registry.root,
-                additional_writable_roots=self._registry.additional_roots,
-                granted_writable_roots=tuple(granted_roots),
-                env_tmp_dir=env_tmp_dir,
-                session_id=session.id,
+                session=session,
+                write_grant=write_grant,
             )
             executor = self._registry if tool is not None else self._visible_registry
             result = await executor.execute(

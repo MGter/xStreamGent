@@ -600,6 +600,12 @@ def _guard_message(kind: str) -> str:
     return f"模型请求被终止：{kind}"
 
 
+_EFFORT_UNSET = object()
+_CALL_REASONING_EFFORT: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "xsgent_llm_call_reasoning_effort", default=_EFFORT_UNSET
+)
+
+
 class LLM:
     def __init__(self, settings: Settings, client: AsyncOpenAI | None = None) -> None:
         """保存配置并创建 SDK 客户端；client 参数用于测试时注入假客户端。"""
@@ -701,6 +707,13 @@ class LLM:
     def _api_key(self) -> str:
         """这次请求所用来源的密钥；来源停用或没有密钥时给出能看懂的错误。"""
         return _require_provider_key(self._route.provider)
+
+    def _effective_reasoning_effort(self) -> str | None:
+        """返回本次调用的思考强度：优先无状态入参，未传时回退客户端默认配置。"""
+        override = _CALL_REASONING_EFFORT.get()
+        if override is _EFFORT_UNSET:
+            return self._settings.reasoning_effort
+        return cast("str | None", override)
 
     def set_reasoning_effort(self, effort: str | None) -> None:
         """即时更新后续请求使用的思考强度，复用同一 HTTP 连接。"""
@@ -1055,6 +1068,7 @@ class LLM:
         tools: list[ChatCompletionToolParam] | None = None,
         *,
         response_format: dict[str, Any] | None = None,
+        reasoning_effort: Any = _EFFORT_UNSET,
         request_mode: str = "off",
         remaining_seconds: float | None = None,
         attempt_budget: int | None = None,
@@ -1063,11 +1077,48 @@ class LLM:
         absolute_cap_seconds: float | None = None,
         alternate_route: str | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """请求一轮回复；request_mode=off 时完全沿用旧行为。
+        """请求一轮回复；支持无状态单次 ``reasoning_effort`` 入参，不篡改客户端默认配置。
 
         设计 0030 P0-4：observe 只采集尝试与 300s 告警；enforce 启用单层重试（总尝试≤2）、
         分支剩余期限/无进展/主动绝对上限保护，并按策略决定是否允许替代路由。
         """
+        effort_token = (
+            _CALL_REASONING_EFFORT.set(reasoning_effort)
+            if reasoning_effort is not _EFFORT_UNSET
+            else None
+        )
+        try:
+            async for event in self._stream_turn_with_guard(
+                messages,
+                tools,
+                response_format=response_format,
+                request_mode=request_mode,
+                remaining_seconds=remaining_seconds,
+                attempt_budget=attempt_budget,
+                cancel_event=cancel_event,
+                no_progress_seconds=no_progress_seconds,
+                absolute_cap_seconds=absolute_cap_seconds,
+                alternate_route=alternate_route,
+            ):
+                yield event
+        finally:
+            if effort_token is not None:
+                _CALL_REASONING_EFFORT.reset(effort_token)
+
+    async def _stream_turn_with_guard(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        tools: list[ChatCompletionToolParam] | None = None,
+        *,
+        response_format: dict[str, Any] | None = None,
+        request_mode: str = "off",
+        remaining_seconds: float | None = None,
+        attempt_budget: int | None = None,
+        cancel_event: asyncio.Event | None = None,
+        no_progress_seconds: float | None = None,
+        absolute_cap_seconds: float | None = None,
+        alternate_route: str | None = None,
+    ) -> AsyncIterator[StreamEvent]:
         if request_mode not in ("observe", "enforce"):
             async for event in self._stream_turn_legacy(
                 messages, tools, response_format=response_format
@@ -1283,7 +1334,7 @@ class LLM:
             "stream": True,  # 流式模式：结果分多次返回
             "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
         }
-        effort = self._settings.reasoning_effort
+        effort = self._effective_reasoning_effort()
         if effort is not None:  # 只在用户选了档位时才发：不认识这个参数的网关会报错
             if effort == "off":
                 off_override = (
@@ -1503,7 +1554,7 @@ class LLM:
                 timeout=float(settings.llm_timeout_seconds),
                 max_retries=0 if self._sdk_retries_disabled else settings.llm_max_retries,
                 max_output_tokens=max_output_tokens,
-                reasoning_effort=settings.reasoning_effort,
+                reasoning_effort=self._effective_reasoning_effort(),
                 reasoning_off_value=off_value,
             )
             before_count = retry_stats.get("retry_count", 0) if retry_stats is not None else 0

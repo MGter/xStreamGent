@@ -23,6 +23,7 @@ from xsgent.agent.kernel.contracts import (
     ToolRuntimeProtocol,
     WorkspaceVFSProtocol,
 )
+from xsgent.agent.kernel.security import RuleEvaluation, SecurityGate
 from xsgent.agent.kernel.vfs import WorkspaceVFS
 
 __all__ = [
@@ -37,6 +38,8 @@ __all__ = [
     "KernelProbeProtocol",
     "ModelTransportProtocol",
     "ReadRequest",
+    "RuleEvaluation",
+    "SecurityGate",
     "SecurityGateProtocol",
     "StepSignals",
     "ToolRuntimeProtocol",
