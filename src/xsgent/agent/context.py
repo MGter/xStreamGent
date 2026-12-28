@@ -21,6 +21,11 @@ if TYPE_CHECKING:  # 仅类型检查时导入：openai 导入约 0.45 s，推迟
 TOOL_KEEP_CHARS = 2000
 # 仍然超预算时，较早的工具输出直接换成这个占位符
 TOOL_PLACEHOLDER = "[较早的工具输出已省略，以节省上下文]"
+# 滚动压缩较早大工具输出时插入的标记与阈值
+ROLLING_COMPACT_MARKER = "[已滚动压缩较早工具输出"
+ROLLING_COMPACT_MIN_CHARS = 1200
+ROLLING_COMPACT_HEAD_CHARS = 360
+ROLLING_COMPACT_TAIL_CHARS = 200
 
 
 @dataclass(frozen=True)
@@ -29,8 +34,10 @@ class TrimResult:
 
     messages: list[ChatCompletionMessageParam]  # 实际发给模型的消息（system 在最前）
     dropped_turns: int = 0  # 整轮被丢弃的较早的用户轮次数
-    shortened_tool_messages: int = 0  # 内容被截断或替换成占位符的工具消息数
+    shortened_tool_messages: int = 0  # 内容被截断、滚动压缩或替换成占位符的工具消息数
     dropped_messages: int = 0  # 因预算仍不够而被整段丢弃的消息数（当前轮内）
+    rolling_compacted_tools: int = 0  # 未超硬预算时按窗口滚动压缩的较早大工具输出数
+    compacted_tool_call_ids: tuple[str, ...] = ()  # 被滚动压缩的工具调用 ID 列表
 
 
 def estimate_tokens(text: str) -> int:
@@ -207,10 +214,63 @@ def _drop_old_messages(
     return remaining, dropped
 
 
+
+
+def _rolling_compact_old_tool_messages(
+    turns: list[list[ChatCompletionMessageParam]],
+    *,
+    keep_recent_tools: int,
+    min_chars: int = ROLLING_COMPACT_MIN_CHARS,
+    head_chars: int = ROLLING_COMPACT_HEAD_CHARS,
+    tail_chars: int = ROLLING_COMPACT_TAIL_CHARS,
+) -> tuple[list[list[ChatCompletionMessageParam]], int, tuple[str, ...]]:
+    """对保留窗口之外的较早大体积工具输出做首尾保留滚动压缩（不改原消息对象）。"""
+    keep = max(0, int(keep_recent_tools))
+    tool_positions: list[tuple[int, int]] = []
+    for t_idx, turn in enumerate(turns):
+        for m_idx, message in enumerate(turn):
+            if _as_dict(message).get("role") == "tool":
+                tool_positions.append((t_idx, m_idx))
+    if len(tool_positions) <= keep:
+        return turns, 0, ()
+
+    cutoff = len(tool_positions) - keep
+    candidates = set(tool_positions[:cutoff])
+    out_turns = [list(turn) for turn in turns]
+    compacted_ids: list[str] = []
+    compacted_count = 0
+    for t_idx, m_idx in candidates:
+        msg = out_turns[t_idx][m_idx]
+        content = _content_of(msg)
+        if not content or len(content) <= min_chars:
+            continue
+        if ROLLING_COMPACT_MARKER in content or content == TOOL_PLACEHOLDER:
+            continue
+        total_chars = len(content)
+        total_lines = content.count("\n") + 1
+        head = content[:head_chars].rstrip()
+        tail = content[-tail_chars:].lstrip() if tail_chars > 0 else ""
+        omitted = max(0, total_chars - len(head) - len(tail))
+        notice = (
+            f"{ROLLING_COMPACT_MARKER}：原 {total_chars} 字符 / {total_lines} 行，"
+            f"省略中间 {omitted} 字符；如需完整内容可重新调用对应工具]"
+        )
+        new_content = f"{head}\n...\n{notice}\n...\n{tail}" if tail else f"{head}\n...\n{notice}"
+        out_turns[t_idx][m_idx] = _copy_with_content(msg, new_content)
+        compacted_count += 1
+        call_id = _as_dict(msg).get("tool_call_id")
+        if isinstance(call_id, str) and call_id:
+            compacted_ids.append(call_id)
+    return out_turns, compacted_count, tuple(compacted_ids)
+
+
 def build_request_messages(
     system_prompt: str,
     history: list[ChatCompletionMessageParam],
     max_tokens: int,
+    *,
+    rolling_keep_recent_tools: int | None = None,
+    rolling_min_chars: int = ROLLING_COMPACT_MIN_CHARS,
 ) -> TrimResult:
     """构造发给模型的消息：system + 预算内的历史（必要时裁剪，O(n)）。"""
     system_message = cast(
@@ -237,6 +297,19 @@ def build_request_messages(
         used += turn_tokens
     kept = list(reversed(kept_rev))
 
+    rolling_compacted = 0
+    compacted_ids: tuple[str, ...] = ()
+    if rolling_keep_recent_tools is not None:
+        kept, rolling_compacted, compacted_ids = _rolling_compact_old_tool_messages(
+            kept,
+            keep_recent_tools=rolling_keep_recent_tools,
+            min_chars=rolling_min_chars,
+        )
+        if rolling_compacted:
+            used = system_tokens + sum(
+                estimate_message_tokens(message) for turn in kept for message in turn
+            )
+
     shortened = 0
     dropped_messages = 0
     if used > max_tokens:
@@ -255,6 +328,8 @@ def build_request_messages(
     return TrimResult(
         messages=flat,
         dropped_turns=dropped_turns,
-        shortened_tool_messages=shortened,
+        shortened_tool_messages=shortened + rolling_compacted,
         dropped_messages=dropped_messages,
+        rolling_compacted_tools=rolling_compacted,
+        compacted_tool_call_ids=compacted_ids,
     )
