@@ -45,6 +45,8 @@ async def test_tool_runtime_short_circuit_respects_dual_state_and_write_invalida
     calls: list[str] = []
 
     class CountingExecutor:
+        context = registry.context
+
         async def execute(self, name: str, arguments: str, **kwargs: Any) -> str:
             calls.append(name)
             return await registry.execute(name, arguments, **kwargs)

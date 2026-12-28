@@ -349,5 +349,6 @@ class Parser:
                 total=as_int(usage.get("totalTokenCount")) or prompt + completion,
                 cached=as_int(usage.get("cachedContentTokenCount")),
                 reasoning=thoughts,
+                cache_reported=usage.get("cachedContentTokenCount") is not None,
             )
         return self._turn.complete(self._calls, finish_reason=self._finish_reason or None)

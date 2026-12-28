@@ -255,12 +255,14 @@ class Parser:
         if isinstance(usage, dict):
             prompt = as_int(usage.get("input_tokens"))
             completion = as_int(usage.get("output_tokens"))
+            raw_cached = _nested(usage, "input_tokens_details", "cached_tokens")
             self._turn.set_usage(
                 prompt=prompt,
                 completion=completion,
                 total=as_int(usage.get("total_tokens")) or prompt + completion,
-                cached=as_int(_nested(usage, "input_tokens_details", "cached_tokens")),
+                cached=as_int(raw_cached),
                 reasoning=as_int(_nested(usage, "output_tokens_details", "reasoning_tokens")),
+                cache_reported=raw_cached is not None,
             )
         events: list[StreamEvent] = []
         output = response.get("output")

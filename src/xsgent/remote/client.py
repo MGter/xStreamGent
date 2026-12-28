@@ -222,11 +222,19 @@ class RemoteWorkspace:
         """同步调用（用于系统提示词拼装等同步代码）；不能在后台循环线程里调用。"""
         return self._submit(self._call(method, params or {})).result(timeout)
 
-    async def execute(self, name: str, arguments: str, policy: dict[str, Any] | None) -> str:
-        """执行远端工具；工具错误还原成 ToolError，连接错误也包装成 ToolError 交给模型。"""
+    async def execute_structured(
+        self, name: str, arguments: str, policy: dict[str, Any] | None
+    ) -> tuple[str, dict[str, Any] | None]:
+        """执行远端工具并返回 (文本输出, 结构化元信息)；旧版纯文本协议返回 meta=None。"""
         try:
             result = await self.call(
-                "execute", {"name": name, "arguments": arguments, "policy": policy}
+                "execute",
+                {
+                    "name": name,
+                    "arguments": arguments,
+                    "policy": policy,
+                    "structured": True,
+                },
             )
         except _RemoteCallError as exc:
             if exc.kind == "ToolError":
@@ -234,7 +242,15 @@ class RemoteWorkspace:
             raise ToolError(f"远端错误（{exc.kind}）：{exc.message}") from None
         except RemoteError as exc:
             raise ToolError(f"远程连接错误：{exc}") from exc
-        return str(result)
+        if isinstance(result, dict) and "output" in result:
+            raw_meta = result.get("meta")
+            return str(result["output"]), raw_meta if isinstance(raw_meta, dict) else None
+        return str(result), None
+
+    async def execute(self, name: str, arguments: str, policy: dict[str, Any] | None) -> str:
+        """执行远端工具；工具错误还原成 ToolError，连接错误也包装成 ToolError 交给模型。"""
+        output, _ = await self.execute_structured(name, arguments, policy)
+        return output
 
     def context_notes(self, *, environment: bool) -> dict[str, str | None]:
         """项目指令、缺 AGENTS.md 提示与（可选）环境信息，都从远端采集。"""

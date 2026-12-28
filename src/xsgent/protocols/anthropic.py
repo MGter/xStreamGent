@@ -535,6 +535,7 @@ class Parser:
         if self._stop_reason == "max_tokens":
             _log.warning("回复达到 max_tokens 上限被截断；工具调用的参数可能不完整")
         if self._usage:
+            has_cache_field = "cache_read_input_tokens" in self._usage
             cache_read = self._usage.get("cache_read_input_tokens", 0)
             self._turn.set_usage(
                 prompt=self._usage.get("input_tokens", 0)
@@ -542,6 +543,7 @@ class Parser:
                 + self._usage.get("cache_creation_input_tokens", 0),
                 completion=self._usage.get("output_tokens", 0),
                 cached=cache_read,
+                cache_reported=has_cache_field,
             )
         tools = [self._tools[index] for index in sorted(self._tools)]  # 按内容块的先后
         self._remember_thinking(tools)

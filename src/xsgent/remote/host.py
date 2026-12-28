@@ -19,8 +19,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from xsgent.agent.kernel.tool_runtime import normalize_tool_status
 from xsgent.agent.sandbox_linux import select_sandbox_provider
-from xsgent.agent.tools import ToolError, ToolRegistry, build_default_registry
+from xsgent.agent.telemetry import ToolExecMeta
+from xsgent.agent.tools import (
+    CURRENT_TELEMETRY,
+    ToolError,
+    ToolRegistry,
+    build_default_registry,
+)
 from xsgent.remote.protocol import (
     MAX_LINE_BYTES,
     PROTOCOL_VERSION,
@@ -28,6 +35,7 @@ from xsgent.remote.protocol import (
     decode,
     encode,
     policy_from_json,
+    tool_meta_to_json,
 )
 from xsgent.winconsole import hidden_window_kwargs
 
@@ -51,12 +59,23 @@ class Host:
         if method == "ping":
             return "pong"
         if method == "execute":
+            name = str(params["name"])
+            arguments = str(params.get("arguments") or "{}")
             policy = params.get("policy")
-            return await self.registry.execute(
-                str(params["name"]),
-                str(params.get("arguments") or "{}"),
-                policy=policy_from_json(policy) if isinstance(policy, dict) else None,
-            )
+            meta = ToolExecMeta()
+            token = CURRENT_TELEMETRY.set(meta)
+            try:
+                output = await self.registry.execute(
+                    name,
+                    arguments,
+                    policy=policy_from_json(policy) if isinstance(policy, dict) else None,
+                )
+            finally:
+                CURRENT_TELEMETRY.reset(token)
+            normalize_tool_status(name, output, meta)
+            if params.get("structured"):
+                return {"output": output, "meta": tool_meta_to_json(meta)}
+            return output
         if method == "context":
             return await asyncio.to_thread(self._context, bool(params.get("environment")))
         if method == "stat":

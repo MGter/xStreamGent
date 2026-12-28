@@ -23,7 +23,7 @@ from xsgent.agent.sandbox_linux import (
     SandboxUnavailable,
     classify_failure,
 )
-from xsgent.agent.tools import ToolContext
+from xsgent.agent.tools import ToolContext, read_process_streams_bounded
 from xsgent.winconsole import hidden_window_kwargs
 
 IS_WINDOWS = os.name == "nt"
@@ -171,8 +171,8 @@ class SandboxedRunner:
             return raw
 
         try:
-            raw_stdout, raw_stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=spec.timeout_seconds
+            raw_stdout, raw_stderr, truncated = await read_process_streams_bounded(
+                proc, timeout=spec.timeout_seconds
             )
         except TimeoutError:
             await _terminate_process_tree(proc)
@@ -190,6 +190,8 @@ class SandboxedRunner:
         raw.stderr = _decode(raw_stderr)
         raw.exit_code = proc.returncode if proc.returncode is not None else 1
         raw.duration_ms = int((time.monotonic() - started) * 1000)
+        if truncated:
+            raw.error = "检查输出已截断，无法确认完整结果"
 
         if raw.exit_code != 0 and confined is not None:
             detail_text = raw.stderr if not IS_WINDOWS else f"{raw.stdout}\n{raw.stderr}"

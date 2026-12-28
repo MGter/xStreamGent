@@ -159,6 +159,7 @@ class ToolStatus(StrEnum):
     DENIED = "denied"
     BLOCKED = "blocked"
     CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
 
 
 class ReasonCode(StrEnum):
@@ -205,6 +206,7 @@ class ReasonCode(StrEnum):
     SUBAGENT_FAILED = "SUBAGENT_FAILED"
     TOOL_EXCEPTION = "TOOL_EXCEPTION"
     CANCELLED = "CANCELLED"
+    REMOTE_UNSTRUCTURED = "REMOTE_UNSTRUCTURED"
 
 
 def now_iso_ms() -> str:

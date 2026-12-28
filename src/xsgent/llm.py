@@ -134,21 +134,28 @@ class TokenUsage:
     total_tokens: int = 0  # 两者之和
     cached_tokens: int = 0  # 输入里命中服务端前缀缓存的部分（prompt_tokens_details）
     reasoning_tokens: int = 0  # 输出里推理/思考的部分（completion_tokens_details）
+    cache_reported: bool = False  # 区分服务端明确上报（含 0 命中）与未上报缓存字段
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
         """两个用量相加，用来累计会话总量。"""
+        total_cached = self.cached_tokens + other.cached_tokens
         return TokenUsage(
             prompt_tokens=self.prompt_tokens + other.prompt_tokens,
             completion_tokens=self.completion_tokens + other.completion_tokens,
             total_tokens=self.total_tokens + other.total_tokens,
-            cached_tokens=self.cached_tokens + other.cached_tokens,
+            cached_tokens=total_cached,
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
+            cache_reported=self.cache_reported or other.cache_reported or total_cached > 0,
         )
 
     @property
     def cache_hit_rate(self) -> float | None:
-        """输入 token 的缓存命中率；没有输入时为 None。"""
-        return self.cached_tokens / self.prompt_tokens if self.prompt_tokens else None
+        """输入 token 的缓存命中率；无输入或服务端未上报缓存字段时为 None。"""
+        if self.prompt_tokens <= 0:
+            return None
+        if not (self.cache_reported or self.cached_tokens > 0):
+            return None
+        return min(1.0, max(0.0, self.cached_tokens / self.prompt_tokens))
 
     @property
     def uncached_tokens(self) -> int:
@@ -173,6 +180,7 @@ class UsageSample:
     model: str | None = None
     purpose: str = "main"
     at: str | None = None
+    cache_reported: bool = False
 
     @property
     def uncached_tokens(self) -> int:
@@ -183,6 +191,8 @@ class UsageSample:
     @property
     def cache_hit_rate(self) -> float | None:
         if self.prompt_tokens <= 0:
+            return None
+        if not (self.cache_reported or self.cached_tokens > 0):
             return None
         return min(1.0, max(0.0, self.cached_tokens / self.prompt_tokens))
 
@@ -220,6 +230,7 @@ def _parse_usage(raw: Any) -> TokenUsage:
         total_tokens=raw.total_tokens or 0,
         cached_tokens=int(cached or 0),
         reasoning_tokens=int(reasoning or 0),
+        cache_reported=cached is not None,
     )
 
 

@@ -27,6 +27,7 @@ class VerificationStatus(StrEnum):
     DENIED = "denied"
     SKIPPED = "skipped"
     CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
 
 
 VALID_VERIFICATION_STATUSES: frozenset[str] = frozenset(s.value for s in VerificationStatus)
@@ -39,6 +40,7 @@ FAILURE_STATUSES: frozenset[VerificationStatus] = frozenset(
         VerificationStatus.PARSE_FAILED,
         VerificationStatus.DENIED,
         VerificationStatus.CANCELLED,
+        VerificationStatus.UNKNOWN,
     }
 )
 

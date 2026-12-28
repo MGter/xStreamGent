@@ -19,9 +19,22 @@ from xsgent.agent.sandbox_linux import (
     SandboxExecutionPolicy,
     SandboxUnavailable,
 )
-from xsgent.agent.tools import Tool, ToolContext, ToolHandler, ToolRegistry, build_default_registry
+from xsgent.agent.telemetry import (
+    CommandMeta,
+    ReasonCode,
+    ToolStatus,
+    classify_tool_error_text,
+    extract_exit_code,
+)
+from xsgent.agent.tools import (
+    Tool,
+    ToolContext,
+    ToolHandler,
+    ToolRegistry,
+    build_default_registry,
+)
 from xsgent.remote.client import RemoteWorkspace
-from xsgent.remote.protocol import policy_to_json
+from xsgent.remote.protocol import apply_tool_meta_from_json, policy_to_json
 
 LOCAL_ONLY_TOOLS = frozenset({"calculate"})
 
@@ -53,7 +66,36 @@ def _forward(workspace: RemoteWorkspace, name: str) -> ToolHandler:
         else:
             arguments = json.dumps(args, ensure_ascii=False)
         policy = policy_to_json(context.effective_policy, posix=not workspace.is_windows_remote)
-        return await workspace.execute(name, arguments, policy)
+        if hasattr(workspace, "execute_structured"):
+            output, remote_meta = await workspace.execute_structured(name, arguments, policy)
+        else:
+            output = await workspace.execute(name, arguments, policy)
+            remote_meta = None
+        meta = context.telemetry
+        if meta is not None:
+            if remote_meta is not None:
+                try:
+                    apply_tool_meta_from_json(meta, remote_meta)
+                except (TypeError, ValueError, OverflowError):
+                    meta.status = ToolStatus.UNKNOWN
+                    meta.reason_code = ReasonCode.REMOTE_UNSTRUCTURED
+                    meta.pre_mutation_failure = False
+            else:
+                # 旧版纯文本协议无结构化事实：能判失败则标失败，否则显式标 UNKNOWN。
+                exit_code = extract_exit_code(output) if name == "run_command" else None
+                if exit_code is not None and exit_code != 0:
+                    if meta.cmd is None:
+                        meta.cmd = CommandMeta(exit_code=exit_code)
+                    else:
+                        meta.cmd.exit_code = exit_code
+                    meta.status = ToolStatus.FAILED
+                    meta.reason_code = ReasonCode.NONZERO_EXIT
+                elif output.startswith("错误"):
+                    meta.status, meta.reason_code = classify_tool_error_text(name, output)
+                else:
+                    meta.status = ToolStatus.UNKNOWN
+                    meta.reason_code = ReasonCode.REMOTE_UNSTRUCTURED
+        return output
 
     return handler
 

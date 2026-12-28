@@ -488,6 +488,7 @@ class TurnCollector:
         total: int | None = None,
         cached: int = 0,
         reasoning: int = 0,
+        cache_reported: bool | None = None,
     ) -> None:
         """记录用量；prompt 按 OpenAI 的口径，包含命中缓存的部分。"""
         self.usage = self._llm.TokenUsage(
@@ -496,6 +497,7 @@ class TurnCollector:
             total_tokens=prompt + completion if total is None else total,
             cached_tokens=cached,
             reasoning_tokens=reasoning,
+            cache_reported=(cached > 0 if cache_reported is None else cache_reported),
         )
 
     def complete(

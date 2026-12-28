@@ -18,7 +18,7 @@ from typing import Any
 
 from xsgent.agent.file_state import FileStateTracker
 from xsgent.agent.kernel.contracts import FileStamp, ReadRequest, ReadVisibility
-from xsgent.agent.tools import ReadFileArgs
+from xsgent.agent.tools import ReadFileArgs, ToolContext
 
 
 class WorkspaceState:
@@ -37,7 +37,7 @@ class WorkspaceState:
         return self._tracker
 
     def resolve_read_call(
-        self, tool_name: str, raw_arguments: str | None
+        self, tool_name: str, raw_arguments: str | None, *, context: ToolContext | None = None
     ) -> tuple[ReadRequest, FileStamp] | None:
         """从 ``read_file`` 调用参数解析读取请求与文件当前磁盘戳记。"""
         # 远端尚未回传实际交付范围，且本地 Path 不能解释远端平台路径；保守禁用去重。
@@ -47,7 +47,8 @@ class WorkspaceState:
             args = ReadFileArgs.model_validate_json(raw_arguments or "{}")
             if args.column != 1:
                 return None
-            path = (self._root / args.path).resolve()
+            path = (context.resolve_path(args.path) if context is not None
+                    else (self._root / args.path).resolve())
             st = path.stat()
             if not path.is_file():
                 return None

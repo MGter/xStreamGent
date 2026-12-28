@@ -995,14 +995,14 @@ async def test_enospc_write_file_recovers_and_session_wraps_error(
     registry = build_default_registry(tmp_path)
 
     full_target = tmp_path / "full.txt"
-    orig_write_text = Path.write_text
+    orig_replace = os.replace
 
-    def _enospc_write_text(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
-        if self.resolve() == full_target.resolve():
+    def _enospc_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).resolve() == full_target.resolve():
             raise OSError(errno.ENOSPC, "No space left on device")
-        return orig_write_text(self, data, *args, **kwargs)
+        orig_replace(src, dst, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", _enospc_write_text)
+    monkeypatch.setattr(os, "replace", _enospc_replace)
 
     llm = _ScriptedLLM(
         [
@@ -1025,6 +1025,7 @@ async def test_enospc_write_file_recovers_and_session_wraps_error(
 
     assert "磁盘已满" in answer
     assert not full_target.exists()
+    assert not list(tmp_path.glob("*.xsgent.tmp"))
     events = _read_events(store, session)
     w_exec = next(
         ev

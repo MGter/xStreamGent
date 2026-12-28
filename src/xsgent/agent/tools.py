@@ -28,6 +28,7 @@ import json  # 解析外部工具（MCP）的原始 JSON 参数
 import os  # 平台判断与发送进程组信号
 import shlex  # 拆分命令段里的引号与参数
 import signal  # SIGKILL 信号（仅 POSIX）
+import stat
 from collections.abc import Awaitable, Callable, Iterator, Sequence  # 处理函数的类型标注
 from dataclasses import dataclass, replace
 from pathlib import Path  # 文件路径
@@ -470,11 +471,150 @@ def _spawn_options() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+MAX_READ_FILE_BYTES = 16 * 1024 * 1024  # read_file 单文件确定性上限（16 MiB）
+_READ_CHUNK_BYTES = 64 * 1024
+MAX_SUBPROCESS_CAPTURE_BYTES = 4 * 1024 * 1024  # 单个子进程流在内存中的保留上限（4 MiB）
+MAX_SUBPROCESS_TOTAL_OUTPUT_BYTES = 16 * 1024 * 1024  # 无限输出进程强制终止阈值（16 MiB）
+
+
+def _read_regular_file_bounded(
+    path: Path,
+    *,
+    display_path: str,
+    max_bytes: int | None = None,
+) -> tuple[str, str]:
+    """安全读取普通文本文件：拒绝 FIFO/设备/套接字等特殊文件，并按确定性字节上限流式读取。"""
+    limit_bytes = MAX_READ_FILE_BYTES if max_bytes is None else max_bytes
+    try:
+        st = path.stat()
+    except FileNotFoundError as exc:
+        raise ToolError(f"文件不存在：{display_path}") from exc
+    except OSError as exc:
+        raise ToolError(f"读取文件失败：{exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise ToolError(f"目标是目录，不是文件：{display_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ToolError(f"目标不是普通文件（拒绝读取管道/设备/套接字等特殊文件）：{display_path}")
+    if st.st_size > limit_bytes:
+        raise ToolError(
+            f"文件过大（{st.st_size:,} 字节，超过 read_file 上限 {limit_bytes:,} 字节）："
+            "请改用 grep 或命令分段定位。"
+        )
+    hasher = hashlib.sha256()
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        # O_NONBLOCK 防止 stat 与 open 之间被替换为 FIFO 后挂死。
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            fst = os.fstat(stream.fileno())
+            if stat.S_ISDIR(fst.st_mode):
+                raise ToolError(f"目标是目录，不是文件：{display_path}")
+            if not stat.S_ISREG(fst.st_mode):
+                raise ToolError(
+                    f"目标不是普通文件（拒绝读取管道/设备/套接字等特殊文件）：{display_path}"
+                )
+            while True:
+                chunk = stream.read(_READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit_bytes:
+                    raise ToolError(
+                        f"文件读取超过上限（>{limit_bytes:,} 字节）：请改用 grep 或命令分段定位。"
+                    )
+                hasher.update(chunk)
+                chunks.append(chunk)
+    except ToolError:
+        raise
+    except FileNotFoundError as exc:
+        raise ToolError(f"文件不存在：{display_path}") from exc
+    except IsADirectoryError as exc:
+        raise ToolError(f"目标是目录，不是文件：{display_path}") from exc
+    except OSError as exc:
+        raise ToolError(f"读取文件失败：{exc}") from exc
+    raw = b"".join(chunks)
+    chunks.clear()
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as exc:
+        raise ToolError(f"文件不是 UTF-8 文本：{display_path}") from exc
+    return text, hasher.hexdigest()
+
+
+async def read_process_streams_bounded(
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout: float | None,
+    max_bytes: int = MAX_SUBPROCESS_CAPTURE_BYTES,
+    hard_limit_bytes: int = MAX_SUBPROCESS_TOTAL_OUTPUT_BYTES,
+) -> tuple[bytes, bytes, bool]:
+    """流式有界读取子进程 stdout/stderr，防止无限输出耗尽内存；超硬上限时终止进程树。
+
+    返回 ``(stdout_bytes, stderr_bytes, output_truncated)``。
+    """
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    total_drained = 0
+    truncated = False
+    killed_for_flood = False
+
+    async def _drain(stream: asyncio.StreamReader | None, target: bytearray) -> None:
+        nonlocal total_drained, truncated, killed_for_flood
+        if stream is None:
+            return
+        while True:
+            chunk = await stream.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_drained += len(chunk)
+            remaining = max_bytes - len(target)
+            if remaining > 0:
+                target.extend(chunk[:remaining])
+            if len(chunk) > max(remaining, 0):
+                truncated = True
+            if total_drained > hard_limit_bytes and not killed_for_flood:
+                killed_for_flood = True
+                truncated = True
+                await _terminate_process_tree(proc)
+                # 继续排空管道，避免 asyncio Process.wait 因缓冲区满而挂起。
+
+    async def _collect() -> None:
+        out_task = asyncio.create_task(_drain(proc.stdout, stdout_buf))
+        err_task = asyncio.create_task(_drain(proc.stderr, stderr_buf))
+        try:
+            await asyncio.gather(out_task, err_task)
+            await proc.wait()
+        except BaseException:
+            out_task.cancel()
+            err_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(out_task, err_task, return_exceptions=True)
+            raise
+
+    await asyncio.wait_for(_collect(), timeout=timeout)
+    if killed_for_flood:
+        note = (
+            f"\n[输出超过上限 {hard_limit_bytes:,} 字节，进程已终止以保护内存]\n"
+        ).encode()
+        stderr_buf.extend(note)
+    return bytes(stdout_buf), bytes(stderr_buf), truncated
+
+
 async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
     """read_file 工具的实现：带行号、按 offset/limit/column 分页，并记录实际返回范围。"""
     path = context.resolve_path(args.path)  # 解析路径；confine 模式下做越界检查
-    if path.is_dir():  # Windows 对目录 open() 报 PermissionError，统一先按目录处理
+    try:
+        st_pre = path.stat()
+    except FileNotFoundError as exc:
+        raise ToolError(f"文件不存在：{args.path}") from exc
+    except OSError as exc:
+        raise ToolError(f"读取文件失败：{exc}") from exc
+    if stat.S_ISDIR(st_pre.st_mode):  # Windows 对目录 open() 报 PermissionError，统一先按目录处理
         raise ToolError(f"目标是目录，不是文件：{args.path}")
+    if not stat.S_ISREG(st_pre.st_mode):
+        raise ToolError(f"目标不是普通文件（拒绝读取管道/设备/套接字等特殊文件）：{args.path}")
     budget_mode = context.read_budget_mode
     existing = (
         context.files.lookup(path, root=context.root) if context.files is not None else None
@@ -496,18 +636,7 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         except OSError:
             after_version = None
     else:
-        try:
-            raw = path.read_bytes()
-            text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        except FileNotFoundError as exc:
-            raise ToolError(f"文件不存在：{args.path}") from exc
-        except IsADirectoryError as exc:
-            raise ToolError(f"目标是目录，不是文件：{args.path}") from exc
-        except UnicodeDecodeError as exc:
-            raise ToolError(f"文件不是 UTF-8 文本：{args.path}") from exc
-        except OSError as exc:  # 权限不足等其他 I/O 错误
-            raise ToolError(f"读取文件失败：{exc}") from exc
-        content_digest = hashlib.sha256(raw).hexdigest()
+        text, content_digest = _read_regular_file_bounded(path, display_path=args.path)
         try:
             after_version = FileStateTracker._version(path)
         except OSError:
@@ -729,6 +858,70 @@ def _resolve_write_target(context: ToolContext, raw_path: str, tool_name: str) -
         raise
 
 
+def _atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    context: ToolContext,
+    raw_path: str,
+    expected_version: tuple[int, int, int, int] | None,
+) -> None:
+    """临时文件写入 + 提交前复核版本/摘要 + 原子替换，防止写前校验与落盘之间的外部竞态覆盖。"""
+    import stat as _stat
+    import tempfile as _tempfile
+
+    existing_mode: int | None = None
+    if expected_version is not None:
+        with contextlib.suppress(OSError):
+            existing_mode = _stat.S_IMODE(path.stat().st_mode)
+
+    tmp_path: Path | None = None
+    try:
+        if context.resolve_path(raw_path, for_write=True) != path:
+            raise ToolError(f"写入路径已变化：{raw_path}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".xsgent.tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(handle.fileno())
+        if existing_mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, existing_mode)
+
+        # 提交前最后一次核对磁盘版本/摘要：若外部进程修改或新建了文件，中止并清理临时文件
+        if context.resolve_path(raw_path, for_write=True) != path:
+            raise ToolError(f"写入路径已变化：{raw_path}")
+        if expected_version is not None:
+            context.check_writable(path, raw_path)
+            if not path.is_file() or FileStateTracker._version(path) != expected_version:
+                if context.telemetry is not None:
+                    context.telemetry.pre_mutation_failure = True
+                raise ToolError(f"{raw_path} 在提交前被修改过，请重新 read_file。")
+        elif path.exists() or path.is_symlink():
+            raise ToolError(
+                f"{raw_path} 在写入提交前被外部进程创建，已中止覆盖；请先 read_file 检查内容。"
+            )
+
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except ToolError:
+        raise
+    except OSError as exc:
+        raise ToolError(f"写入文件失败：{exc}") from exc
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
 async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     """write_file 工具的实现。"""
     policy = context.effective_policy
@@ -746,20 +939,24 @@ async def _write_file(args: WriteFileArgs, context: ToolContext) -> str:
     shown = context.display_path(path)
     if context.telemetry is not None:
         context.telemetry.add_target_path(shown.as_posix())
+    if path.exists() and not path.is_file():
+        raise ToolError(f"目标不是普通文件：{args.path}")
+    expected_version = FileStateTracker._version(path) if path.exists() else None
     context.check_writable(path, args.path)
-    version_before: str | None = None
-    with contextlib.suppress(OSError):
-        st_before = path.stat()
-        version_before = f"{st_before.st_mtime_ns}:{st_before.st_size}"
+    version_before = (
+        f"{expected_version[0]}:{expected_version[1]}" if expected_version is not None else None
+    )
     previous: str | None = None
     if path.is_file():  # 覆盖已有文件：记下旧内容，结果里附上 diff，界面直接展开增删
         with contextlib.suppress(OSError, UnicodeDecodeError):
             previous = path.read_text(encoding="utf-8")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)  # 自动创建不存在的父目录
-        path.write_text(args.content, encoding="utf-8")  # 用新内容覆盖/创建文件
-    except OSError as exc:
-        raise ToolError(f"写入文件失败：{exc}") from exc
+    _atomic_write_bytes(
+        path,
+        args.content.replace("\n", os.linesep).encode("utf-8"),
+        context=context,
+        raw_path=args.path,
+        expected_version=expected_version,
+    )
     if context.telemetry is not None and previous != args.content:
         context.telemetry.changed_paths.append(shown.as_posix())
     line_count = len(args.content.splitlines())
@@ -919,11 +1116,13 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
         context.telemetry.add_target_path(shown)
     if not path.exists():
         raise ToolError(f"文件不存在：{args.path}；新建文件请用 write_file")
+    if path.exists() and not path.is_file():
+        raise ToolError(f"目标不是普通文件：{args.path}")
+    expected_version = FileStateTracker._version(path) if path.exists() else None
     context.check_writable(path, args.path)
-    version_before: str | None = None
-    with contextlib.suppress(OSError):
-        st_before = path.stat()
-        version_before = f"{st_before.st_mtime_ns}:{st_before.st_size}"
+    version_before = (
+        f"{expected_version[0]}:{expected_version[1]}" if expected_version is not None else None
+    )
     try:
         # 按字节读写，保留原文件的 \r\n 等换行风格
         text = path.read_bytes().decode("utf-8")
@@ -945,10 +1144,13 @@ async def _edit_file(args: EditFileArgs | MultiEditArgs, context: ToolContext) -
                 raise ToolError(f"第 {index} 项替换失败，未写入文件：{exc}") from exc
             raise
         replaced += count
-    try:
-        path.write_bytes(updated.encode("utf-8"))
-    except OSError as exc:
-        raise ToolError(f"写入文件失败：{exc}") from exc
+    _atomic_write_bytes(
+        path,
+        updated.encode("utf-8"),
+        context=context,
+        raw_path=args.path,
+        expected_version=expected_version,
+    )
     if context.telemetry is not None and text != updated:
         context.telemetry.changed_paths.append(Path(shown).as_posix())
     updated_lines = len(updated.splitlines())
@@ -1337,8 +1539,10 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
         )
 
     try:
-        # wait_for 等待最多 timeout 秒；超时会取消等待并抛出 TimeoutError
-        raw_stdout, raw_stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        # 流式有界读取输出，避免无限输出或超大输出耗尽内存；超时/取消会终止进程树
+        raw_stdout, raw_stderr, truncated = await read_process_streams_bounded(
+            proc, timeout=timeout
+        )
     except TimeoutError as exc:
         await _terminate_process_tree(proc)
         await proc.wait()  # 回收子进程，避免留下僵尸进程
@@ -1406,7 +1610,13 @@ async def _run_command(args: RunCommandArgs, context: ToolContext, timeout: floa
                 meta.status = ToolStatus.FAILED
                 meta.reason_code = ReasonCode.NONZERO_EXIT
 
-    if returncode == 0 and context.files is not None:
+    if truncated:
+        output += "\n[输出已截断，不能据此确认完整验证结果]"
+        if returncode == 0 and meta is not None and meta.status is ToolStatus.OK:
+            meta.status = ToolStatus.UNKNOWN
+            meta.reason_code = ReasonCode.TOOL_EXCEPTION
+
+    if returncode == 0 and not truncated and context.files is not None:
         _sync_readonly_shell_file_read(args.command, context)
 
     if returncode != 0 and meta is not None:

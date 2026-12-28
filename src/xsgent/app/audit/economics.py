@@ -21,6 +21,16 @@ def empty_usage() -> dict[str, int]:
     }
 
 
+def _usage_from_counts(counts: dict[str, int]) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=counts["prompt_tokens"],
+        completion_tokens=counts["completion_tokens"],
+        total_tokens=counts["total_tokens"],
+        cached_tokens=counts["cached_tokens"],
+        reasoning_tokens=counts["reasoning_tokens"],
+    )
+
+
 def usage_add(target: dict[str, int], raw: dict[str, Any] | None) -> None:
     if not isinstance(raw, dict):
         return
@@ -76,7 +86,10 @@ def aggregate_tokens_and_cost(
             usage_add(entry, ev)
             if p == "main":
                 usage_add(main_usage, ev)
-                if ev.get("prompt_tokens") and ev.get("cached_tokens") is None:
+                if ev.get("prompt_tokens") and not (
+                    ev.get("cache_reported") is True
+                    or (ev.get("cached_tokens") or 0) > 0
+                ):
                     cache_counts_complete = False
             else:
                 usage_add(aux_usage, ev)
@@ -114,7 +127,7 @@ def aggregate_tokens_and_cost(
                 bucket = empty_usage()
                 usage_add(bucket, ev_usage)
                 aux_purpose_costs.setdefault(purpose, []).append(
-                    cost_to_dict(calculate_cost(TokenUsage(**bucket), rate))
+                    cost_to_dict(calculate_cost(_usage_from_counts(bucket), rate))
                 )
 
     for purpose, p_costs in aux_purpose_costs.items():
@@ -124,7 +137,7 @@ def aggregate_tokens_and_cost(
     for name, row in by_model.items():
         rate = rates.get(name)
         row["price"] = rate.model_dump() if rate else None
-        usage = TokenUsage(**{k: row[k] for k in empty_usage()})
+        usage = _usage_from_counts({k: row[k] for k in empty_usage()})
         row["cost"] = (
             cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
         )
@@ -132,7 +145,7 @@ def aggregate_tokens_and_cost(
     for name, row in aux_by_model.items():
         rate = rates.get(name)
         row["price"] = rate.model_dump() if rate else None
-        usage = TokenUsage(**{k: row[k] for k in empty_usage()})
+        usage = _usage_from_counts({k: row[k] for k in empty_usage()})
         row["cost"] = (
             cost_to_dict(calculate_cost(usage, rate)) if rate and row["measured"] else None
         )
@@ -160,7 +173,7 @@ def aggregate_tokens_and_cost(
         if sub_rate is not None:
             bucket = empty_usage()
             usage_add(bucket, n_usage)
-            sub_costs.append(cost_to_dict(calculate_cost(TokenUsage(**bucket), sub_rate)))
+            sub_costs.append(cost_to_dict(calculate_cost(_usage_from_counts(bucket), sub_rate)))
             subagent_priced_models += 1
         else:
             subagent_unpriced_tokens += n_tok
@@ -177,7 +190,7 @@ def aggregate_tokens_and_cost(
     ):
         main_cost = _sum_cost_dicts(main_costs)
     elif price and not by_model:
-        main_cost = cost_to_dict(calculate_cost(TokenUsage(**main_usage), price))
+        main_cost = cost_to_dict(calculate_cost(_usage_from_counts(main_usage), price))
 
     if main_cost is not None and "main" in by_purpose:
         by_purpose["main"]["cost"] = main_cost
@@ -279,7 +292,7 @@ def estimate_llm_events_cost(
                 rate = ModelPrice.model_validate(raw_price)
         if rate is None:
             return None
-        c = cost_to_dict(calculate_cost(TokenUsage(**bucket), rate))
+        c = cost_to_dict(calculate_cost(_usage_from_counts(bucket), rate))
         cur = str(c["currency"])
         if currency is None:
             currency = cur

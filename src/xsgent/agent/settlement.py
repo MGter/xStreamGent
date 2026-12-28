@@ -136,6 +136,8 @@ def terminal_state_for_status(status: ToolStatus) -> ToolCallState:
         return ToolCallState.DENIED
     if status is ToolStatus.CANCELLED:
         return ToolCallState.CANCELLED
+    if status is ToolStatus.UNKNOWN:
+        return ToolCallState.UNKNOWN
     return ToolCallState.FAILED
 
 

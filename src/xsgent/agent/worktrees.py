@@ -45,6 +45,7 @@ from xsgent.agent.git_state import (
 )
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.telemetry import detect_masked_verify_failure
+from xsgent.agent.toolchain.baseline import compute_snapshot
 from xsgent.agent.toolchain.runner import ExecSpec, RawExecution, SandboxedRunner
 from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
 from xsgent.agent.verification.models import VerificationStatus
@@ -1111,6 +1112,7 @@ class WorktreeStore:
             if timeout_seconds is not None
             else DEFAULT_COMPOSITION_TIMEOUT_SECONDS
         )
+        before_snapshot = compute_snapshot(repo.root)
         if verify_executor is not None:
             completed: RawExecution = verify_executor(argv, repo.root, float(timeout))
         else:
@@ -1119,6 +1121,8 @@ class WorktreeStore:
                 argv=list(argv), cwd=str(repo.root), denied=True,
                 error="未提供受控组合验证执行器，检查未执行。",
             )
+        after_snapshot = compute_snapshot(repo.root)
+        snapshot_changed = before_snapshot != after_snapshot
         parts = [p for p in (completed.stdout, completed.stderr, completed.error) if p]
         output = "\n".join(parts)
         evidence_ref: str | None = None
@@ -1134,12 +1138,16 @@ class WorktreeStore:
             status = VerificationStatus.TOOL_MISSING
         elif completed.timed_out:
             status = VerificationStatus.TIMED_OUT
+        elif snapshot_changed:
+            status = VerificationStatus.UNKNOWN
         elif completed.exit_code == 0 and masked is None and not completed.error:
             status = VerificationStatus.PASSED
         else:
             status = VerificationStatus.FAILED
-        if masked:
-            reason: str | None = f"掩码失败：{masked}"
+        if status is VerificationStatus.UNKNOWN and snapshot_changed:
+            reason: str | None = "验证期间工作区输入发生变化，结论未知，不生成通过证据"
+        elif masked:
+            reason = f"掩码失败：{masked}"
         elif status is VerificationStatus.PASSED:
             reason = None
         elif completed.error:

@@ -12,6 +12,7 @@ from typing import Any
 
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_linux import SandboxBackend, SandboxExecutionPolicy
+from xsgent.agent.telemetry import CommandMeta, ReasonCode, ToolExecMeta, ToolStatus
 
 PROTOCOL_VERSION = 1
 # 单行上限：read_file / run_command 的输出本身已截断到几十 KB，这里留足余量
@@ -103,3 +104,106 @@ def backend_from_json(data: Any) -> SandboxBackend | None:
         str(data.get("enforcement", "")),
         detail=str(data.get("detail", "")),
     )
+
+
+def tool_meta_to_json(meta: ToolExecMeta) -> dict[str, Any]:
+    """序列化远端工具执行的结构化事实，避免经 RPC 退化为纯文本。"""
+    return {
+        "version": 1,
+        "status": meta.status.value,
+        "reason_code": meta.reason_code.value,
+        "error_kind": meta.error_kind,
+        "syntax_error_detected": meta.syntax_error_detected,
+        "target_paths": list(meta.target_paths),
+        "changed_paths": list(meta.changed_paths),
+        "edit_lines_added": meta.edit_lines_added,
+        "edit_lines_removed": meta.edit_lines_removed,
+        "spill_ref": meta.spill_ref,
+        "read_meta": meta.read_meta,
+        "write_meta": meta.write_meta,
+        "verify_meta": meta.verify_meta,
+        "discovery": meta.discovery,
+        "pre_mutation_failure": meta.pre_mutation_failure,
+        "cmd": meta.cmd.to_dict() if meta.cmd is not None else None,
+    }
+
+
+def apply_tool_meta_from_json(meta: ToolExecMeta, data: dict[str, Any]) -> None:
+    """将远端返回的结构化执行事实还原到本地 ToolExecMeta。"""
+    # 无法识别的协议不得默认 OK；远端可能已发生副作用，因此也不能自动重试。
+    try:
+        if data.get("version") != 1:
+            raise ValueError("不支持的远端结果版本")
+        meta.status = ToolStatus(data["status"])
+        meta.reason_code = ReasonCode(data["reason_code"])
+    except (KeyError, TypeError, ValueError):
+        meta.status = ToolStatus.UNKNOWN
+        meta.reason_code = ReasonCode.REMOTE_UNSTRUCTURED
+        return
+    if data.get("error_kind") is not None:
+        meta.error_kind = str(data["error_kind"])
+    meta.syntax_error_detected = bool(data.get("syntax_error_detected", False))
+    for path in data["target_paths"] if isinstance(data.get("target_paths"), list) else ():
+        if isinstance(path, str):
+            meta.add_target_path(path)
+    for path in data["changed_paths"] if isinstance(data.get("changed_paths"), list) else ():
+        if isinstance(path, str) and path not in meta.changed_paths:
+            meta.changed_paths.append(path)
+    meta.edit_lines_added = int(data.get("edit_lines_added") or 0)
+    meta.edit_lines_removed = int(data.get("edit_lines_removed") or 0)
+    if data.get("spill_ref") is not None:
+        meta.spill_ref = str(data["spill_ref"])
+    if isinstance(data.get("read_meta"), dict):
+        meta.read_meta = dict(data["read_meta"])
+    if isinstance(data.get("write_meta"), dict):
+        meta.write_meta = dict(data["write_meta"])
+    if isinstance(data.get("verify_meta"), dict):
+        meta.verify_meta = dict(data["verify_meta"])
+    if isinstance(data.get("discovery"), dict):
+        meta.discovery = dict(data["discovery"])
+    meta.pre_mutation_failure = bool(data.get("pre_mutation_failure", False))
+    raw_cmd = data.get("cmd")
+    if isinstance(raw_cmd, dict):
+        meta.cmd = CommandMeta(
+            command_preview=str(raw_cmd.get("command_preview") or ""),
+            command_prefix=str(raw_cmd.get("command_prefix") or ""),
+            is_verify=bool(raw_cmd.get("is_verify", False)),
+            exit_code=(
+                int(raw_cmd["exit_code"])
+                if raw_cmd.get("exit_code") is not None
+                else None
+            ),
+            timed_out=bool(raw_cmd.get("timed_out", False)),
+            timeout_seconds=(
+                float(raw_cmd["timeout_seconds"])
+                if raw_cmd.get("timeout_seconds") is not None
+                else None
+            ),
+            background=bool(raw_cmd.get("background", False)),
+            job_id=str(raw_cmd["job_id"]) if raw_cmd.get("job_id") is not None else None,
+            sandbox_mode=str(raw_cmd.get("sandbox_mode") or ""),
+            escalated=bool(raw_cmd.get("escalated", False)),
+            output_raw_chars=int(raw_cmd.get("output_raw_chars") or 0),
+            output_compacted=bool(raw_cmd.get("output_compacted", False)),
+            output_compacted_chars=int(raw_cmd.get("output_compacted_chars") or 0),
+            filter_pack=(
+                str(raw_cmd["filter_pack"])
+                if raw_cmd.get("filter_pack") is not None
+                else None
+            ),
+            filter_fallback_reason=(
+                str(raw_cmd["filter_fallback_reason"])
+                if raw_cmd.get("filter_fallback_reason") is not None
+                else None
+            ),
+            spill_ref=(
+                str(raw_cmd["spill_ref"])
+                if raw_cmd.get("spill_ref") is not None
+                else None
+            ),
+            masked_failure=(
+                str(raw_cmd["masked_failure"])
+                if raw_cmd.get("masked_failure") is not None
+                else None
+            ),
+        )

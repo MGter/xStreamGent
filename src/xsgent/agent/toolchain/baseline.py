@@ -55,25 +55,6 @@ _SKIP_DIRS = frozenset(
         ".xsgent",
     }
 )
-_SNAPSHOT_SUFFIXES = frozenset(
-    {
-        ".py",
-        ".pyi",
-        ".toml",
-        ".cfg",
-        ".ini",
-        ".c",
-        ".h",
-        ".cc",
-        ".cpp",
-        ".hpp",
-        ".js",
-        ".ts",
-        ".tsx",
-        ".go",
-        ".rs",
-    }
-)
 _CONFIG_FILES = (
     "pyproject.toml",
     "ruff.toml",
@@ -195,23 +176,86 @@ def config_fingerprint(root: Path, adapter_names: Sequence[str]) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _git_snapshot_files(root: Path) -> list[Path] | None:
+    """在 git 仓库中列出全部已跟踪及未忽略文件（含测试数据/夹具），失败返回 None 回退目录遍历。"""
+    import subprocess
+
+    if not (root / ".git").exists():
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for raw in completed.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="surrogateescape")
+        candidate = root / rel
+        if candidate not in seen and (candidate.is_file() or candidate.is_symlink()):
+            seen.add(candidate)
+            files.append(candidate)
+    for name in _PROJECT_CONFIG_PATHS:
+        cfg = root / name
+        if cfg not in seen and cfg.is_file() and not cfg.is_symlink():
+            seen.add(cfg)
+            files.append(cfg)
+    return files
+
+
+def _hash_snapshot_file(path: Path, root: Path) -> str:
+    try:
+        # 不追踪工作区外部文件，也不把不可读输入误认为稳定候选。
+        if not path.resolve().is_relative_to(root) or not path.is_file():
+            raise OSError("候选文件位于工作区外或不是普通文件")
+        before = path.stat()
+        hasher = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(65536):
+                hasher.update(chunk)
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns, before.st_ino) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns, after.st_ino
+        ):
+            raise OSError("候选文件在读取时发生变化")
+        if path.is_symlink():
+            hasher.update(os.fsencode(os.readlink(path)))
+        return hasher.hexdigest()
+    except (OSError, RuntimeError):
+        import uuid
+
+        return f"<unreadable:{uuid.uuid4().hex}>"
+
+
 def compute_snapshot(root: Path) -> str:
-    """计算本轮待检代码的内容快照（确定性地遍历项目源文件）。"""
+    """计算统一候选快照：覆盖所有已跟踪/未忽略文件（含源码、配置与测试数据文件）。"""
     root_resolved = root.resolve()
     digest = hashlib.sha256()
     entries: list[tuple[str, str]] = []
-    for path in _candidate_files(root_resolved):
+    git_files = _git_snapshot_files(root_resolved)
+    candidates = git_files if git_files is not None else list(_candidate_files(root_resolved))
+    for path in candidates:
         rel = path.relative_to(root_resolved).as_posix()
-        if not (path.suffix.lower() in _SNAPSHOT_SUFFIXES or _is_config_file(path)
-                or rel in _PROJECT_CONFIG_PATHS):
-            continue
-        try:
-            content_digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            content_digest = "<unreadable>"
-        entries.append((rel, content_digest))
+        entries.append((rel, _hash_snapshot_file(path, root_resolved)))
     for rel, content_digest in sorted(entries):
-        digest.update(rel.encode("utf-8"))
+        digest.update(rel.encode("utf-8", errors="surrogateescape"))
         digest.update(b"\0")
         digest.update(content_digest.encode("ascii"))
         digest.update(b"\n")

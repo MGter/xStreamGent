@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Literal
 
 from xsgent.agent.kernel.contracts import ToolResult
@@ -18,7 +19,13 @@ from xsgent.agent.kernel.security import SecurityGate
 from xsgent.agent.kernel.workspace_state import WorkspaceState
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.telemetry import ReasonCode, ToolExecMeta, ToolStatus, classify_tool_error_text
-from xsgent.agent.tools import CURRENT_BG_EXIT, CURRENT_TELEMETRY, SWARM_BACKGROUND, ToolError
+from xsgent.agent.tools import (
+    CURRENT_BG_EXIT,
+    CURRENT_TELEMETRY,
+    SWARM_BACKGROUND,
+    ToolContext,
+    ToolError,
+)
 from xsgent.errors import classify_error
 
 _log = logging.getLogger(__name__)
@@ -98,9 +105,21 @@ class ToolRuntime:
     ) -> str:
         """执行单次工具调用，返回回传给模型的文本结果。"""
         execution_meta = meta if meta is not None else ToolExecMeta()
+        policy = self._security.build_sandbox_policy(
+            mode=mode,
+            session=session,
+            write_grant=write_grant,
+        )
+        # 使用实际执行器的同一 ToolContext 路径边界；无可信上下文时不做缓存短路。
+        registry_context = getattr(executor, "context", None)
+        read_context = (
+            replace(registry_context, policy=policy,
+                    confine=policy.mode is not SandboxMode.DANGER_FULL_ACCESS)
+            if isinstance(registry_context, ToolContext) else None
+        )
         read_req_stamp = (
-            self._workspace.resolve_read_call(call.name, call.arguments)
-            if (escalation is None and write_grant is None)
+            self._workspace.resolve_read_call(call.name, call.arguments, context=read_context)
+            if (escalation is None and write_grant is None and read_context is not None)
             else None
         )
         if read_req_stamp is not None and is_in_context is not None:
@@ -136,11 +155,6 @@ class ToolRuntime:
         tok_meta = CURRENT_TELEMETRY.set(execution_meta)
         tok_bg = CURRENT_BG_EXIT.set(on_bg_exit if call.name == "run_command" else None)
         try:
-            policy = self._security.build_sandbox_policy(
-                mode=mode,
-                session=session,
-                write_grant=write_grant,
-            )
             result = await executor.execute(
                 call.name,
                 call.arguments,
@@ -162,7 +176,9 @@ class ToolRuntime:
                     and delivered.get("file_version") == f"{stamp.mtime_ns}:{stamp.size}"
                     and isinstance(delivered.get("range_end"), int)
                     and isinstance(delivered.get("total_lines"), int)
-                    and self._workspace.resolve_read_call(call.name, call.arguments) == (req, stamp)
+                    and self._workspace.resolve_read_call(
+                        call.name, call.arguments, context=read_context
+                    ) == (req, stamp)
                 ):
                     self._workspace.record_read_cache(
                         req, stamp, call.id,

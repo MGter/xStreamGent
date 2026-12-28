@@ -885,7 +885,8 @@ async def test_anthropic_stream_parsing() -> None:
             ),
             # 输入 = 10 + 命中缓存 100 + 写入缓存 20
             usage=TokenUsage(
-                prompt_tokens=130, completion_tokens=42, total_tokens=172, cached_tokens=100
+                prompt_tokens=130, completion_tokens=42, total_tokens=172, cached_tokens=100,
+                cache_reported=True,
             ),
             finish_reason="tool_calls",
         ),
@@ -1159,6 +1160,7 @@ async def test_gemini_stream_parsing() -> None:
         total_tokens=127,
         cached_tokens=60,
         reasoning_tokens=7,
+        cache_reported=True,
     )
 
 
@@ -1543,6 +1545,7 @@ async def test_responses_stream_parsing() -> None:
                 total_tokens=130,
                 cached_tokens=60,
                 reasoning_tokens=12,
+                cache_reported=True,
             ),
             finish_reason="tool_calls",
         ),

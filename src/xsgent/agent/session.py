@@ -751,6 +751,7 @@ class Session:
             model=model or self.model,
             purpose=purpose or "main",
             at=now,
+            cache_reported=usage.cache_reported or usage.cached_tokens > 0,
         )
         self.usage_history.append(sample)
         if purpose in (None, "", "main"):
@@ -764,6 +765,7 @@ class Session:
                 "total_tokens": usage.total_tokens,
                 "cached_tokens": usage.cached_tokens,
                 "reasoning_tokens": usage.reasoning_tokens,
+                "cache_reported": usage.cache_reported or usage.cached_tokens > 0,
             }
             if self.active_turn_id:
                 event["turn_id"] = self.active_turn_id
@@ -1790,6 +1792,7 @@ class _ReplayState:
                         model=raw_model if isinstance(raw_model, str) else None,
                         purpose=raw_purpose if isinstance(raw_purpose, str) else "main",
                         at=raw_at if isinstance(raw_at, str) else None,
+                        cache_reported=bool(event.get("cache_reported", False)) or ca_tok > 0,
                     )
                 )
                 if raw_purpose in (None, "", "main"):
@@ -1879,6 +1882,7 @@ class _ReplayState:
                         model=call_model if isinstance(call_model, str) else last.model,
                         purpose=call_purpose if isinstance(call_purpose, str) else last.purpose,
                         at=last.at or (call_at if isinstance(call_at, str) else None),
+                        cache_reported=last.cache_reported,
                     )
             elif kind == "tool/executed":
                 call_id = event.get("call_id")
@@ -2136,6 +2140,7 @@ class _ReplayState:
                 total_tokens=self.total_tokens,
                 cached_tokens=self.cached_tokens,
                 reasoning_tokens=self.reasoning_tokens,
+                cache_reported=any(s.cache_reported for s in self.usage_history),
             ),
             usage_history=list(self.usage_history),
             step_usage_indices=dict(self.step_usage_indices),
