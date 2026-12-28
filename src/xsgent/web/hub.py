@@ -1189,6 +1189,8 @@ class Hub:
             return {}
         if view.running and canonical == "/permission" and argument in PRESETS:
             self._switch_permission(view, argument)  # 排队的话整个回合仍按旧权限跑
+        elif view.running and canonical == "/effort":
+            self._switch_effort(view, argument)  # 立即更新思考强度，下一次模型请求即生效
         elif view.running and (attachment_tuple or not text.startswith("/")):
             mode = _text(args, "mode", "stage")
             if mode == "inject":
@@ -1771,6 +1773,43 @@ class Hub:
                     )
                 else:
                     self._start_input(fresh, str(nxt), request_id=request_id, inbox_item_id=item_id)
+
+    def _switch_effort(self, view: View, argument: str) -> None:
+        """回合运行中立即切换思考强度：更新会话配置并在下一次模型请求起生效。"""
+        from xsgent import model_catalog
+
+        text = argument.strip().lower()
+        model_name = view.session.model or self.settings.model
+        supported = model_catalog.model_reasoning_efforts(self.settings, model_name)
+        has_caps = model_catalog.has_model_reasoning_efforts(self.settings, model_name)
+        if not text:
+            current = effective_effort(self.settings, view.session) or "auto"
+            source = "全局设置" if view.session.reasoning_effort is None else "本会话指定"
+            option_text = " / ".join(["auto", *supported])
+            view.renderer.aside(
+                f"当前思考强度：{current}（{EFFORT_LABELS.get(current, current)}；{source}）；"
+                f"可选：{option_text}，/effort default 回到全局设置。"
+            )
+            return
+        target = (
+            None if text in ("default", "reset", "inherit") else ("off" if text == "none" else text)
+        )
+        try:
+            changed = view.session.set_reasoning_effort(target)
+        except ValueError as exc:
+            view.renderer.aside(f"切换思考强度失败：{exc}")
+            return
+        current = effective_effort(self.settings, view.session) or "auto"
+        label = EFFORT_LABELS.get(current, current)
+        state = "已切换为" if changed else "已经是"
+        warn = ""
+        if has_caps and current != "auto" and current not in supported:
+            warn = (
+                f"（注意：{model_name} 仅声明支持 {' / '.join(supported)}，"
+                "下一次请求将自动回退为 auto）"
+            )
+        view.renderer.aside(f"思考强度{state}：{current}（{label}），下一次模型请求起生效。{warn}")
+        self._synced(view.session)
 
     def _switch_permission(self, view: View, preset: str) -> None:
         """立即切换权限；回合运行中也生效：每次工具调用都现读会话权限。"""

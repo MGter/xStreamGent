@@ -402,6 +402,10 @@ class ModelPool:
         self._default_llm = default_llm
         self._clients: dict[tuple[str, str | None], LLM] = {}
 
+    def update_default_effort(self, effort: str | None) -> None:
+        """主客户端即时切换思考强度后同步默认强度标签，避免池内命中旧档位。"""
+        self._default_effort = effort
+
     def client_for(self, model: str | None, *, reasoning_effort: str | None = None) -> LLM:
         """取某个 (模型, 思考强度) 的客户端：与根会话一致则复用主客户端，其余按需创建并缓存。"""
         target_model = model if model is not None else self._default_model
@@ -1202,6 +1206,8 @@ class Agent:
         llm_effort_factory: Callable[[str, str | None], LLM] | None = None,  # 按 (模型, 强度) 创建
         effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]]
         | None = None,  # 按模型目录校验思考强度并在不支持时回退
+        live_effort_getter: Callable[[Session], tuple[str | None, str | None]] | None = None,
+        on_effort_changed: Callable[[str | None], None] | None = None,
         model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
         extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/skill）追加的系统提示词片段
         mcp_prompt_notes: Mapping[str, str] | None = None,  # MCP 服务器说明（按服务器名索引）
@@ -1342,6 +1348,8 @@ class Agent:
         self._model = model
         self._reasoning_effort = reasoning_effort
         self._effort_resolver = effort_resolver
+        self._live_effort_getter = live_effort_getter
+        self._on_effort_changed = on_effort_changed
         if max_parallel_tools < 1:
             raise ValueError("max_parallel_tools 必须是正整数")
         if structured_max_attempts < 1:
@@ -1517,6 +1525,28 @@ class Agent:
             normalize_cancel_source(source),
             self._branch_run_id,
         )
+
+    def _sync_live_effort(self, session: Session | None) -> None:
+        """每次发起模型请求前同步会话最新思考强度，支持回合中即时切换并在下一次调用生效。"""
+        if session is None or session.depth > 0 or self._live_effort_getter is None:
+            return
+        new_effort, notice = self._live_effort_getter(session)
+        if new_effort == self._reasoning_effort:
+            return
+        self._reasoning_effort = new_effort
+        setter = getattr(self._llm, "set_reasoning_effort", None)
+        if callable(setter):
+            setter(new_effort)
+            if self._model_pool is not None:
+                self._model_pool.update_default_effort(new_effort)
+        elif self._model_pool is not None:
+            self._llm = self._model_pool.client_for(self._model, reasoning_effort=new_effort)
+        if self._active_turn is not None:
+            self._active_turn.reasoning_effort = new_effort
+        if self._on_effort_changed is not None:
+            self._on_effort_changed(new_effort)
+        if notice:
+            self._on_notice(notice)
 
     def _maybe_record_effort_policy(self, session: Session | None, step: int) -> None:
         """设计 0030 P2-2：仅在实验模式开启时旁路记录档位决策，不强制每轮反思。"""
@@ -4689,6 +4719,7 @@ class Agent:
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复并记录：会话、消息数、首字延迟、思考/生成耗时、用量、工具调用。"""
         started = time.monotonic()
+        self._sync_live_effort(session)
         self._maybe_record_effort_policy(session, step)
         gap_key = session.id if session is not None else (session_id or "__default__")
         prev_done_mono = self._last_llm_done_mono.get(gap_key)

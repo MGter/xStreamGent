@@ -702,6 +702,11 @@ class LLM:
         """这次请求所用来源的密钥；来源停用或没有密钥时给出能看懂的错误。"""
         return _require_provider_key(self._route.provider)
 
+    def set_reasoning_effort(self, effort: str | None) -> None:
+        """即时更新后续请求使用的思考强度，复用同一 HTTP 连接。"""
+        if self._settings.reasoning_effort != effort:
+            self._settings = self._settings.model_copy(update={"reasoning_effort": effort})
+
     @contextlib.contextmanager
     def override_reasoning_effort(self, effort: str | None) -> Iterator[None]:
         """临时覆盖本次调用的思考强度（如标题生成关闭思考），复用同一 HTTP 连接。"""

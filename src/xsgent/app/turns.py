@@ -784,6 +784,13 @@ async def run_agent_turn_unlocked(
         effort_resolver=lambda child_model, child_effort: model_catalog.resolve_effective_effort(
             settings, child_model, child_effort
         ),
+        live_effort_getter=lambda live_session: model_catalog.resolve_effective_effort(
+            settings, model, effective_effort(settings, live_session)
+        ),
+        on_effort_changed=lambda new_effort: printer.set_context(
+            model=model_with_effort(model, new_effort),
+            permission=session.permission.describe(),
+        ),
         on_text=reasoning.wrap(printer.text),  # 模型文本 → 直接打印（先收起思考过程）
         on_reasoning=reasoning.add,  # 推理模型的思考过程 → 折叠成一条
         on_tool_call=reasoning.wrap(printer.tool_call),  # 工具调用 → 打印提示

@@ -3077,6 +3077,17 @@ class XsgentApp(App[None]):
             if canonical == "/copy":
                 self._copy_command(view, argument.strip())
                 return
+            if view.running and canonical == "/effort":
+                from xsgent.app.turns import effort_command
+
+                effort_command(
+                    argument.strip(),
+                    settings=self._settings,
+                    session=view.session,
+                    renderer=view.renderer,
+                )
+                self._update_session_controls()
+                return
         if view.running and (attachments or not text.startswith("/")):
             # 运行中发出的普通消息默认放入暂存区：本轮正常结束后自动提交；期间可编辑或点 ↑ 立即插入
             self._stage_message(view, text, attachments=attachments)
