@@ -47,12 +47,26 @@ def _run(
         finally:
             done.set()
 
+    os.set_blocking(master, False)
+
     def drain() -> None:
-        while not done.is_set():
+        idle_since: float | None = None
+        while True:
             try:
                 data = os.read(master, 65536)
+            except BlockingIOError:
+                if done.is_set():
+                    if idle_since is None:
+                        idle_since = time.monotonic()
+                    elif time.monotonic() - idle_since > 0.1:
+                        return
+                time.sleep(0.005)
+                continue
             except OSError:
                 return
+            if not data:
+                return
+            idle_since = None
             received.extend(data)
 
     started = time.monotonic()
@@ -64,6 +78,8 @@ def _run(
         terminal(master)
         worker.join(20)
         assert not worker.is_alive(), "transfer 没有结束"
+        reader.join(3)
+        assert not reader.is_alive(), "终端输出读取线程没有结束"
     finally:
         elapsed = time.monotonic() - started
         os.close(slave)

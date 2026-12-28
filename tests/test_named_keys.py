@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -48,7 +49,8 @@ async def test_named_key_round_trip(hub: Hub) -> None:
     assert reloaded.api_key == SecretStr(key)
     assert reloaded.api_key_name == "工作"
     assert reloaded.providers[0].api_key == SecretStr("relay-secret")
-    assert providers_path().stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert providers_path().stat().st_mode & 0o777 == 0o600
     before = providers_path().read_bytes()
     with pytest.raises(HubError):
         await hub.handle(client, "settings.save", dict(saved, apiKey="changed", suggestCount=-1))

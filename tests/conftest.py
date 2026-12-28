@@ -10,6 +10,11 @@ from typing import Any
 
 import pytest
 
+# Textual RenderedWidget 在 NO_COLOR/无 TERM 环境下会触发单色过滤器空样式异常。
+# 测试统一使用可用的颜色终端，避免 TUI 测试依赖调用者的 shell 环境。
+os.environ.pop("NO_COLOR", None)
+os.environ["TERM"] = "xterm-256color"
+
 try:
     from hypothesis import settings as _hypothesis_settings
 

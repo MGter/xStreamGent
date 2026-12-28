@@ -17,7 +17,7 @@ jobs:
         with:
           node-version: "22"
       - name: Sync dependencies
-        run: uv sync --frozen --dev
+        run: uv sync --frozen --dev --extra cpp --extra web --extra langs
       - name: Ruff lint
         run: uv run ruff check .
       - name: Pyright type check
@@ -61,7 +61,10 @@ jobs:
       - name: Pytest (parallel)
         env:
           XSGENT_HYPOTHESIS_PROFILE: ci
-        run: uv run pytest -n auto --dist worksteal -q
+        run: uv run pytest -n auto --dist worksteal -q --junitxml=pytest-results.xml
+      - name: Annotate failed tests
+        if: failure()
+        run: uv run python scripts/ci_pytest_annotations.py pytest-results.xml
 
   pytest-windows:
     runs-on: windows-latest
@@ -87,4 +90,8 @@ jobs:
             tests/test_remote_command.py `
             tests/test_named_keys.py `
             tests/test_model_catalog.py `
-            tests/test_pytest_workflow_hygiene.py
+            tests/test_pytest_workflow_hygiene.py `
+            --junitxml=pytest-windows-results.xml
+      - name: Annotate failed tests
+        if: failure()
+        run: uv run python scripts/ci_pytest_annotations.py pytest-windows-results.xml

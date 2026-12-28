@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -20,12 +21,13 @@ def _git(root: Path, *args: str) -> str:
         text=True,
         check=True,
         env={
+            **os.environ,
             "GIT_AUTHOR_NAME": "t",
             "GIT_AUTHOR_EMAIL": "t@t",
             "GIT_COMMITTER_NAME": "t",
             "GIT_COMMITTER_EMAIL": "t@t",
-            "PATH": "/usr/bin:/bin:/usr/local/bin",
             "HOME": str(root),
+            "USERPROFILE": str(root),
         },
     ).stdout
 

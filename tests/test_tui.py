@@ -163,6 +163,9 @@ async def test_subagent_detail(monkeypatch: Any, tmp_path: Path) -> None:
         await pilot.pause(0.2)
         assert isinstance(app.screen, SubagentDetailScreen)
         assert "ERROR boom" in _plain(app.screen.query_one(ToolResultBlock))
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not app.screen.is_modal
 
 
 async def test_explorer(monkeypatch: Any, tmp_path: Path) -> None:
