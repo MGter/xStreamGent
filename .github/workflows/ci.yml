@@ -82,6 +82,7 @@ jobs:
         run: |
           uv run pytest -q `
             tests/test_crossplatform_tools_and_timeouts.py `
+            tests/test_unified_file_state.py `
             tests/test_windows_adaptation_fixes.py `
             tests/test_winconsole.py `
             tests/test_sandbox_windows.py `

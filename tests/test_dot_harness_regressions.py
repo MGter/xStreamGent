@@ -64,15 +64,15 @@ async def test_read_cache_only_delivered_lines_and_valid_parameters(tmp_path: Pa
         "".join(f"LINE_{i:04d}_" + "x" * 180 + "\n" for i in range(1, 701))
     )
     session = SessionStore(tmp_path / "sessions").create(tmp_path)
+    registry = build_default_registry(tmp_path)
     runtime = ToolRuntime(
-        workspace=WorkspaceState(root=tmp_path),
+        workspace=WorkspaceState(root=tmp_path, tracker=registry.files),
         security=SecurityGate(
             approval_service=ApprovalService(session, []),
             permission_rules=(),
             workspace_root=tmp_path,
         ),
     )
-    registry = build_default_registry(tmp_path)
 
     async def read(cid: str, **kwargs: Any) -> str:
         return await runtime.execute_tool_call(

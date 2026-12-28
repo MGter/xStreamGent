@@ -63,6 +63,8 @@ def test_workspace_state_separates_disk_valid_and_in_context(tmp_path: Path) -> 
     assert req_a is not None and stamp_a is not None
     assert req_b is not None and stamp_b is not None
 
+    ws.tracker.record(a, root=tmp_path, total_lines=1)
+    ws.tracker.record(b, root=tmp_path, total_lines=20)
     ws.record_read_cache(req_a, stamp_a, "call_a", range_end=1, total_lines=1)
     ws.record_read_cache(req_b, stamp_b, "call_b", range_end=20, total_lines=20)
 

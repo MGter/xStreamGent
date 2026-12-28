@@ -20,9 +20,13 @@ class FileStamp:
     size: int
     digest: str | None = None
     ctime_ns: int | None = None
+    inode: int | None = None
 
     def as_pair(self) -> tuple[int, int]:
         return (self.mtime_ns, self.size)
+
+    def as_version(self) -> tuple[int, int, int | None, int | None]:
+        return (self.mtime_ns, self.size, self.ctime_ns, self.inode)
 
 
 @dataclass(frozen=True)

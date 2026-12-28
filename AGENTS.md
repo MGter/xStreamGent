@@ -4,6 +4,7 @@
 `xsgent`：从零实现的命令行编码 agent（Python ≥ 3.12，src 布局）。入口 `xsgent.cli:main`（`pyproject.toml` 的 `[project.scripts]`）。
 
 ## 架构红线与改动对应表
+- **稳定契约、内部务实演进**：遵循 `docs/architecture/kernel-contract.md`；公开工具语义、权限及持久化/事件契约保持兼容，内部普通类可重构。以明确状态归属、安全不变量和配对评测约束优化，不为形式正交引入框架。
 - **分层单向依赖（L0 → L1 → L2 → L3 → L4）**：L0（`paths`/`config`/`llm` 等）不得 import L1+；`agent/`（L1）不得 import `app/`/`extensions/`/`cli`/`tui`/`web`；`app/`（L3）不得 import UI 层；`tui/` 与 `web/` 不得互相导入。
 - **单一数据源**：核心会话/命令/设置/权限/分支逻辑归属 L1/L3，CLI / TUI / Web / Desktop 四端不各自实现平行业务逻辑。
 - **债务白名单只减不增**：`tests/test_layering.py` 中 `KNOWN_R1_DEBT` / `KNOWN_R3_DEBT` / `KNOWN_R4_DEBT` 严禁新增条目；清除存量依赖后须同步删条目。

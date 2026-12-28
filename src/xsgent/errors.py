@@ -22,6 +22,10 @@ class ErrorKind(StrEnum):
     NEEDS_HUMAN = "needs_human"
 
 
+class ToolError(Exception):
+    """工具执行失败，错误信息作为结果反馈给模型。"""
+
+
 class NeedsHumanError(RuntimeError):
     """需要人工介入才能继续（审批、权限、沙箱策略等）。"""
 

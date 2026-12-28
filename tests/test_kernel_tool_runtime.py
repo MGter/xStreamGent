@@ -34,14 +34,14 @@ async def test_tool_runtime_short_circuit_respects_dual_state_and_write_invalida
 
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    ws = WorkspaceState(root=tmp_path)
+    registry = build_default_registry(tmp_path)
+    ws = WorkspaceState(root=tmp_path, tracker=registry.files)
     sec = SecurityGate(
         approval_service=ApprovalService(session, []),
         permission_rules=(),
         workspace_root=tmp_path,
     )
     runtime = ToolRuntime(workspace=ws, security=sec)
-    registry = build_default_registry(tmp_path)
     calls: list[str] = []
 
     class CountingExecutor:
