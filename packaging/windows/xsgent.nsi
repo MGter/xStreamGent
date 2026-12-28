@@ -389,7 +389,7 @@ Section "Uninstall"
     System::Call 'shlwapi::StrStrIW(w r1, w r2) p.r3'
     ${If} $3 != 0
       System::Call 'kernel32::SetEnvironmentVariableW(w "XSGENT_UNINST_DIR", w "$INSTDIR")'
-      nsExec::ExecToLog 'powershell.exe -NoLogo -NoProfile -NonInteractive -Command "$$t = $$env:XSGENT_UNINST_DIR; $$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$cur) { $$kept = ($$cur -split ';') | Where-Object { $$_ -and ($$_.TrimEnd('\') -ine $$t.TrimEnd('\')) }; [Environment]::SetEnvironmentVariable('Path', ($$kept -join ';'), 'User') }"'
+      nsExec::ExecToLog "powershell.exe -NoLogo -NoProfile -NonInteractive -Command $\"$$t = $$env:XSGENT_UNINST_DIR; $$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); if ($$cur) { $$kept = ($$cur -split ';') | Where-Object { $$_ -and ($$_.TrimEnd('\') -ine $$t.TrimEnd('\')) }; [Environment]::SetEnvironmentVariable('Path', ($$kept -join ';'), 'User') }$\""
       SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
     ${EndIf}
   ${EndIf}
