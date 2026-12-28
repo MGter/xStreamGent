@@ -889,6 +889,7 @@ API key 只从环境变量或本地配置文件读取，不写进仓库。本地
 - 设计决策：[docs/decisions/](docs/decisions/)
 - 待实现设计：[docs/designs/](docs/designs/)
 - 跨平台实施与审核手册：[设计 0033](docs/designs/0033-cross-platform-implementation-review.md)
+- 交付、验收与运行时独立审核及修改意见：[设计 0034（F1–F10）](docs/designs/0034-delivery-verification-runtime-audit.md)
 
 ## 会话与交互模式（M2）
 
