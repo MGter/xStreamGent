@@ -35,6 +35,7 @@ if TYPE_CHECKING:
 _log = get_logger("scheduler")
 
 ScheduleKind = Literal["cron", "interval", "once"]
+ScheduleSessionMode = Literal["reuse", "new", "session"]
 ScheduleStatus = Literal["ok", "failed", "running", "skipped"]
 ScheduleAction = Literal["list", "create", "update", "enable", "disable", "delete"]
 ScheduleFileSignature = tuple[int, int, int, str] | None
@@ -226,7 +227,8 @@ class ScheduleTask(BaseModel):
     interval_seconds: int | None = None  # interval 模式使用
     run_at: str | None = None  # once 模式使用（ISO 时间字符串）
     workspace: str = ""  # 为空时使用服务启动目录
-    session_id: str | None = None  # 为空时每次运行新建会话；有值时续跑该会话
+    session_mode: ScheduleSessionMode = "reuse"  # reuse=专属复用 / session=指定会话 / new=每次新建
+    session_id: str | None = None  # session 或 reuse 绑定后的目标会话 ID
     model: str | None = None
     reasoning_effort: str | None = None
     enabled: bool = True
@@ -435,6 +437,22 @@ def normalize_task(raw: dict[str, object], *, existing: ScheduleTask | None = No
     session_id = (
         str(session_raw).strip() if session_raw is not None and str(session_raw).strip() else None
     )
+    mode_raw = raw.get("session_mode", raw.get("sessionMode"))
+    if mode_raw is not None and str(mode_raw).strip():
+        mode_str = str(mode_raw).strip().lower()
+        if mode_str not in ("reuse", "new", "session"):
+            raise ValueError(f"会话模式只能是 reuse / new / session，收到：{mode_str}")
+        session_mode: ScheduleSessionMode = mode_str  # type: ignore[assignment]
+    elif session_id:
+        session_mode = "session"
+    elif existing is not None:
+        session_mode = existing.session_mode
+    else:
+        session_mode = "reuse"
+    if session_mode == "new":
+        session_id = None
+    elif session_mode == "session" and not session_id:
+        raise ValueError("session 模式必须指定目标 session_id")
     enabled = bool(raw.get("enabled", True))
 
     task = ScheduleTask(
@@ -446,6 +464,7 @@ def normalize_task(raw: dict[str, object], *, existing: ScheduleTask | None = No
         interval_seconds=interval_seconds,
         run_at=run_at,
         workspace=workspace,
+        session_mode=session_mode,
         session_id=session_id,
         model=model,
         reasoning_effort=effort,
@@ -495,6 +514,7 @@ def task_payload(task: ScheduleTask) -> dict[str, object]:
         "intervalSeconds": task.interval_seconds,
         "runAt": task.run_at,
         "workspace": task.workspace,
+        "sessionMode": task.session_mode,
         "sessionId": task.session_id,
         "model": task.model,
         "reasoningEffort": task.reasoning_effort,
@@ -517,6 +537,11 @@ def _parse_schedules_data(data: object) -> list[ScheduleTask]:
         if not isinstance(item, dict):
             continue
         try:
+            if "session_mode" not in item:
+                item = {
+                    **item,
+                    "session_mode": "session" if item.get("session_id") else "new",
+                }
             task = ScheduleTask.model_validate(item)
             if task.enabled and task.next_run_at is None:
                 task.next_run_at = compute_next_run(task, now)
@@ -660,7 +685,12 @@ def format_schedule_list(tasks: list[ScheduleTask]) -> str:
     for task in tasks:
         mark = "启用" if task.enabled else "停用"
         next_str = format_timestamp_local(task.next_run_at) if task.enabled else "已停用"
-        sess_str = f"续跑 {task.session_id}" if task.session_id else "新建会话"
+        if task.session_mode == "new":
+            sess_str = "每次新建会话"
+        elif task.session_mode == "reuse":
+            sess_str = f"专属复用 {task.session_id}" if task.session_id else "专属会话（首次新建）"
+        else:
+            sess_str = f"续跑 {task.session_id}" if task.session_id else "续跑会话"
         status = f" · 上次 {task.last_status}" if task.last_status else ""
         lines.append(
             f"- [{mark}] {task.name} ({task.id}) · {describe_schedule(task)}"
@@ -714,11 +744,18 @@ class ScheduleToolArgs(BaseModel):
         default=None,
         description="本地工作区目录（create 留空时默认当前本地工作区；update 传空串可清空）",
     )
+    session_mode: ScheduleSessionMode | None = Field(
+        default=None,
+        description=(
+            "会话投递模式：reuse（默认，首次新建专属会话并持续复用）/ "
+            "session（续跑指定或当前会话）/ new（每次新建独立会话）"
+        ),
+    )
     session_id: str | None = Field(
         default=None,
         description=(
-            '目标会话：传 "current" 绑定当前会话续跑，留空则每次新建独立会话，'
-            "也可传指定会话 ID（update 传空串可改回新建会话）"
+            '目标会话：传 "current" 绑定当前会话续跑，留空则按 session_mode 处理，'
+            "也可传指定会话 ID"
         ),
     )
     model: str | None = Field(
@@ -796,6 +833,7 @@ def build_schedule_input(
             "prompt": args.prompt or "",
             "kind": kind,
             "workspace": raw_workspace,
+            "session_mode": args.session_mode,
             "session_id": session_id,
             "enabled": True if args.enabled is None else args.enabled,
         }
@@ -822,6 +860,15 @@ def build_schedule_input(
         "prompt": args.prompt if args.prompt is not None else existing.prompt,
         "kind": kind,
         "workspace": args.workspace if args.workspace is not None else existing.workspace,
+        "session_mode": (
+            args.session_mode
+            if args.session_mode is not None
+            else (
+                "session"
+                if (args.session_id is not None and args.session_id.strip())
+                else ("reuse" if args.session_id == "" else existing.session_mode)
+            )
+        ),
         "session_id": (
             _resolve_session_id(args.session_id, current_session_id=current_session_id)
             if args.session_id is not None

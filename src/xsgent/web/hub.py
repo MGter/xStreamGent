@@ -2609,12 +2609,24 @@ class Hub:
         final_status: sched.ScheduleStatus = "failed"
         final_error: str | None = None
         target_session_id: str | None = None
+        bound_session_id: str | None = None
         try:
-            if task.session_id:
+            mode = task.session_mode
+            view: View | None = None
+            if mode == "session":
+                if not task.session_id:
+                    raise HubError("定时任务未绑定目标会话")
                 view = await self._open(task.session_id)
                 if view.session.archived:
                     raise HubError("目标会话已归档")
-            else:
+            elif mode == "reuse" and task.session_id:
+                try:
+                    existing_view = await self._open(task.session_id)
+                    if not existing_view.session.archived:
+                        view = existing_view
+                except HubError:
+                    view = None
+            if view is None:
                 cwd = Path(task.workspace).expanduser() if task.workspace else self.root
                 if not cwd.exists():
                     raise HubError(f"工作区目录不存在：{cwd}")
@@ -2625,10 +2637,18 @@ class Hub:
                 if task.reasoning_effort:
                     session.set_reasoning_effort(task.reasoning_effort)
                 view = await self._open(session.id)
+                if mode == "reuse":
+                    bound_session_id = session.id
             target_session_id = view.session.id
             if view.running:
-                final_status = "skipped"
-                final_error = "目标会话正在运行，本次跳过"
+                self._enqueue(view, task.prompt)
+                view.renderer.aside(
+                    f"定时任务「{task.name}」已入队（第 {len(view.queue)} 条），"
+                    "当前回合结束后自动执行"
+                )
+                self._changed(view)
+                final_status = "ok"
+                final_error = None
             else:
                 self._start_input(view, task.prompt)
                 running_task = view.task
@@ -2660,13 +2680,14 @@ class Hub:
                 if cur_idx is None:
                     raise ValueError(f"未找到定时任务：{task_id}")
                 cur_task = tasks[cur_idx]
-                tasks[cur_idx] = cur_task.model_copy(
-                    update={
-                        "last_status": final_status,
-                        "last_error": final_error,
-                        "last_session_id": target_session_id or cur_task.last_session_id,
-                    }
-                )
+                done_updates: dict[str, Any] = {
+                    "last_status": final_status,
+                    "last_error": final_error,
+                    "last_session_id": target_session_id or cur_task.last_session_id,
+                }
+                if bound_session_id and cur_task.session_mode == "reuse":
+                    done_updates["session_id"] = bound_session_id
+                tasks[cur_idx] = cur_task.model_copy(update=done_updates)
                 return tasks, None
 
             try:

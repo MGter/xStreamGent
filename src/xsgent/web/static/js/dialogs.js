@@ -2458,6 +2458,7 @@ export async function scheduleDialog(existing = null, { workspace = "", sessionI
     intervalSeconds: existing?.intervalSeconds ?? 1800,
     runAt: toDatetimeLocal(existing?.runAt),
     workspace: existing?.workspace ?? workspace,
+    sessionMode: existing?.sessionMode ?? (existing?.sessionId ? "session" : "reuse"),
     sessionId: existing?.sessionId ?? "",
     model: existing?.model ?? "",
     reasoningEffort: existing?.reasoningEffort ?? "",
@@ -2530,17 +2531,36 @@ export async function scheduleDialog(existing = null, { workspace = "", sessionI
       },
     }, preset.label)));
   const workspaceInput = h("input", { value: draft.workspace, placeholder: "留空使用默认工作区", oninput: () => { draft.workspace = workspaceInput.value; } });
-  const targetSelect = h("select", { onchange: () => { draft.sessionId = targetSelect.value === "current" ? sessionId : ""; } },
-    h("option", { value: "new" }, "每次新建独立会话"),
-    ...(sessionId ? [h("option", { value: "current" }, `续跑当前会话（${sessionId.slice(-6)}）`)] : []));
-  targetSelect.value = draft.sessionId && draft.sessionId === sessionId ? "current" : "new";
-  if (existing?.sessionId && existing.sessionId !== sessionId) {
-    targetSelect.append(h("option", { value: "existing" }, `续跑指定会话（${existing.sessionId.slice(-6)}）`));
-    targetSelect.value = "existing";
-    targetSelect.onchange = () => {
-      draft.sessionId = targetSelect.value === "current" ? sessionId : targetSelect.value === "existing" ? existing.sessionId : "";
-    };
-  }
+  const reuseLabel = existing?.sessionMode === "reuse" && existing?.sessionId
+    ? `专属会话（持续复用 ${existing.sessionId.slice(-6)}）`
+    : "专属会话（首次新建并持续复用）";
+  const targetSelect = h("select", {},
+    h("option", { value: "reuse" }, reuseLabel),
+    ...(sessionId ? [h("option", { value: "current" }, `续跑当前会话（${sessionId.slice(-6)}）`)] : []),
+    ...(existing?.sessionMode === "session" && existing?.sessionId && existing.sessionId !== sessionId
+      ? [h("option", { value: "existing" }, `续跑指定会话（${existing.sessionId.slice(-6)}）`)]
+      : []),
+    h("option", { value: "new" }, "每次新建独立会话"));
+  if (draft.sessionMode === "new") targetSelect.value = "new";
+  else if (draft.sessionMode === "session" && draft.sessionId && draft.sessionId === sessionId) targetSelect.value = "current";
+  else if (draft.sessionMode === "session" && existing?.sessionId) targetSelect.value = "existing";
+  else targetSelect.value = "reuse";
+  targetSelect.onchange = () => {
+    const val = targetSelect.value;
+    if (val === "reuse") {
+      draft.sessionMode = "reuse";
+      draft.sessionId = existing?.sessionMode === "reuse" ? (existing.sessionId ?? "") : "";
+    } else if (val === "current") {
+      draft.sessionMode = "session";
+      draft.sessionId = sessionId;
+    } else if (val === "existing") {
+      draft.sessionMode = "session";
+      draft.sessionId = existing?.sessionId ?? "";
+    } else {
+      draft.sessionMode = "new";
+      draft.sessionId = "";
+    }
+  };
   const modelInput = h("input", { value: draft.model, placeholder: "留空继承默认模型", oninput: () => { draft.model = modelInput.value; } });
   const effortSelect = h("select", { onchange: () => { draft.reasoningEffort = effortSelect.value; } },
     h("option", { value: "" }, "默认（继承配置）"),
