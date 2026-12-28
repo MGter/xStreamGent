@@ -470,9 +470,25 @@ export class Layout {
 
   // ---- 绘制 ----------------------------------------------------------------------
 
-  render() {
+  #renderedTree() {
     const solo = this.maximized ?? (this.solo ? this.active : null);
-    const tree = solo && this.panes.has(solo) ? { pane: solo } : this.root;
+    return solo && this.panes.has(solo) ? { pane: solo } : this.root;
+  }
+
+  /** 找到当前渲染树中位于最右上角的窗格（或标签组激活窗格），供整栏级角标动作使用。 */
+  #topRightActiveId(node) {
+    if (!node) return null;
+    if (node.pane !== undefined) return node.pane;
+    if (Array.isArray(node.tabs)) {
+      return node.tabs.includes(node.active) ? node.active : node.tabs[0];
+    }
+    if (!node.children?.length) return null;
+    const next = node.dir === "row" ? node.children[node.children.length - 1] : node.children[0];
+    return this.#topRightActiveId(next);
+  }
+
+  render() {
+    const tree = this.#renderedTree();
     this.#tabFrames.clear();
     this.#host.replaceChildren(tree ? this.#build(tree) : this.#empty());
     for (const [id, frame] of this.#frames) frame.classList.toggle("active", id === this.active);
@@ -608,8 +624,8 @@ export class Layout {
       : null;
 
     const maxBtn = iconButton(
-      this.maximized === activeId ? "restore" : "maximize",
-      this.maximized === activeId ? "还原" : "最大化",
+      this.maximized === activeId ? "shrink" : "expand",
+      this.maximized === activeId ? "还原分屏" : "独占此区域",
       (event) => { event.stopPropagation(); this.toggleMaximize(activeId); }
     );
 
@@ -620,7 +636,8 @@ export class Layout {
       }, "inspector-add pane-tab-add")
       : null;
 
-    const cornerActions = this.#renderCornerActions?.(activeId, groupNode) ?? [];
+    const isTopRight = this.#topRightActiveId(this.#renderedTree()) === activeId;
+    const cornerActions = this.#renderCornerActions?.(activeId, groupNode, { isTopRight }) ?? [];
 
     const head = h("div.pane-head.pane-head-tabs.pane-head-folder", {
       draggable: isSingle && many && !this.solo,
@@ -718,8 +735,8 @@ export class Layout {
     });
 
     const maxBtn = iconButton(
-      this.maximized === activeId ? "restore" : "maximize",
-      this.maximized === activeId ? "还原" : "最大化",
+      this.maximized === activeId ? "shrink" : "expand",
+      this.maximized === activeId ? "还原分屏" : "独占此区域",
       (event) => { event.stopPropagation(); this.toggleMaximize(activeId); }
     );
     const head = h("div.pane-head.pane-head-tabs", {},
@@ -747,7 +764,7 @@ export class Layout {
       h("span.spacer"),
       this.solo && many ? button("swap", "切换到下一个面板", () => this.#cycle()) : null,
       type.single ? null : button("copy", type.duplicateHint ?? "复制此面板", () => this.add(pane.type, pane.instance.serialize?.() ?? pane.opts, { near: pane.id })),
-      many && !this.solo ? button(this.maximized === pane.id ? "restore" : "maximize", this.maximized === pane.id ? "还原" : "最大化", () => this.toggleMaximize(pane.id)) : null,
+      many && !this.solo ? button(this.maximized === pane.id ? "shrink" : "expand", this.maximized === pane.id ? "还原分屏" : "独占此区域", () => this.toggleMaximize(pane.id)) : null,
       button("close", "关闭此面板", () => this.remove(pane.id)));
     if (many && !this.solo) this.#bindDrag(head, pane.id);
     return head;

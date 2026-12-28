@@ -496,7 +496,7 @@ export class Inspector {
       defaultAsTab: true,
       folderTabs: true,
       onAddTab: () => this.addLauncher(),
-      renderCornerActions: () => [this.#createFullscreenBtn()],
+      renderCornerActions: (_activeId, _groupNode, { isTopRight } = {}) => (isTopRight ? [this.#createFullscreenBtn()] : []),
       persist: false,
       onSave: () => this.#persistCurrent(),
       onChange: () => {
