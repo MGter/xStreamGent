@@ -182,14 +182,18 @@ async def test_explorer(monkeypatch: Any, tmp_path: Path) -> None:
         await pilot.pause()
         assert panel.options.has_focus and app.query_one("#files-toggle").has_class("active")
         await pilot.press("enter", "down", "enter")
-        await pilot.pause()
+        # Preview decoding/highlighting occurs in a worker, not in the key event.
+        await _until(pilot, lambda: panel.mode == "preview" and panel.preview.kind == "markdown")
         assert panel.mode == "preview"
         assert panel.preview.kind == "markdown"
         assert not app.screen.is_modal and panel.has_focus_within
-        await pilot.press("escape", "down", "enter")
-        await pilot.pause()
+        await pilot.press("escape")
+        await _until(pilot, lambda: panel.mode == "list" and panel.options.option_count > 0)
+        await pilot.press("down", "enter")
+        await _until(pilot, lambda: panel.mode == "preview" and panel.preview.kind == "code")
         assert panel.mode == "preview"
         assert panel.preview.kind == "code"
+        assert panel.view_path == (folder / "b.py").resolve()
         await pilot.press("escape", "alt+e")
         assert not panel.display and app.query_one(PromptInput).value == "x"
 
