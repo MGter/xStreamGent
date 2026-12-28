@@ -57,20 +57,22 @@ class ToolRuntime:
                 is_in_context=is_in_context,
             )
             if vis.can_short_circuit and vis.call_id is not None:
-                if meta is not None:
-                    meta.status = ToolStatus.DEDUP_HIT
-                    meta.reason_code = ReasonCode.READ_DEDUP_HIT
-                    meta.dedup_hit = True
-                scope_note = (
-                    "请求行范围已被先前读取覆盖"
-                    if vis.is_subrange
-                    else "与先前读取结果完全相同"
-                )
                 raw_path = ""
                 try:
                     raw_path = str(json.loads(call.arguments or "{}").get("path") or "")
                 except Exception:
                     raw_path = ""
+                if meta is not None:
+                    meta.status = ToolStatus.DEDUP_HIT
+                    meta.reason_code = ReasonCode.READ_DEDUP_HIT
+                    meta.dedup_hit = True
+                    if raw_path:
+                        meta.add_target_path(raw_path)
+                scope_note = (
+                    "请求行范围已被先前读取覆盖"
+                    if vis.is_subrange
+                    else "与先前读取结果完全相同"
+                )
                 return (
                     f"（未重复读取）{raw_path} "
                     f"自上次读取后没有变化，{scope_note}（调用 {vis.call_id}），"

@@ -364,6 +364,10 @@ def session_stats(session_id: str | None, *, sessions_dir: Path | None = None) -
         "prefix_breaks": None,
         "cmd_fail_rate": None,
         "tool_error_rate": None,
+        "duplicate_read_rate": None,
+        "read_evidence_coverage": None,
+        "read_dedup_hit_rate": None,
+        "first_edit_success_rate": None,
         "repeat_warnings": None,
         "skill_calls": None,
         "mcp_calls": None,
@@ -433,6 +437,10 @@ def session_stats(session_id: str | None, *, sessions_dir: Path | None = None) -
             prefix_breaks=len(audit["context_and_cache"]["prefix_breaks"]),
             cmd_fail_rate=round(cmd_fail / cmd_total, 4) if cmd_total else None,
             tool_error_rate=round(audit["tools"]["errors"] / tool_total, 4) if tool_total else None,
+            duplicate_read_rate=audit["tools"].get("duplicate_read_rate"),
+            read_evidence_coverage=audit["tools"].get("read_evidence_coverage"),
+            read_dedup_hit_rate=audit["tools"].get("read_dedup_hit_rate"),
+            first_edit_success_rate=audit["tools"].get("first_edit_success_rate"),
             repeat_warnings=audit["tools"]["repeat_warnings"],
             skill_calls=sum(audit["skills"]["by_channel"].values()),
             mcp_calls=sum(s["calls"] for s in audit["mcp"]["servers"]),
@@ -681,6 +689,8 @@ def _summarize_group(
         "pass_at_k": pass_at_k,
         "pass_pow_k": pass_pow_k,
         "tokens": _mean(tok_vals),
+        # 全部尝试的费用除以成功交付数，包含失败成本；有用量缺失则结果未知。
+        "tokens_per_success": sum(tok_vals) / passed if passed and len(tok_vals) == total else None,
         "cached_tokens": _mean(cached_vals),
         "reasoning_tokens": _mean(reasoning_vals),
         "subagent_tokens": _mean(sub_vals),
@@ -704,6 +714,31 @@ def _summarize_group(
         ),
         "tool_error_rate": _mean(
             [float(r["tool_error_rate"]) for r in records if r.get("tool_error_rate") is not None]
+        ),
+        "duplicate_read_rate": _mean(
+            [
+                float(r["duplicate_read_rate"])
+                for r in records
+                if isinstance(r.get("duplicate_read_rate"), int | float)
+            ]
+        ),
+        "read_evidence_coverage": _mean(
+            [float(r["read_evidence_coverage"]) for r in records
+             if isinstance(r.get("read_evidence_coverage"), int | float)]
+        ),
+        "read_dedup_hit_rate": _mean(
+            [
+                float(r["read_dedup_hit_rate"])
+                for r in records
+                if isinstance(r.get("read_dedup_hit_rate"), int | float)
+            ]
+        ),
+        "first_edit_success_rate": _mean(
+            [
+                float(r["first_edit_success_rate"])
+                for r in records
+                if isinstance(r.get("first_edit_success_rate"), int | float)
+            ]
         ),
         "prefix_breaks": _mean(
             [float(r["prefix_breaks"]) for r in records if r.get("prefix_breaks") is not None]
@@ -774,13 +809,25 @@ def _fmt(value: float | None, digits: int = 0) -> str:
 def format_table(summary: dict[str, dict[str, Any]]) -> str:
     has_repeat = any(item.get("runs", 0) > 1 for k, item in summary.items() if k != "__all__")
     has_cost = any(item.get("cost") is not None for item in summary.values())
+    has_tps = any(item.get("tokens_per_success") is not None for item in summary.values())
+    has_dup_read = any(item.get("duplicate_read_rate") is not None for item in summary.values())
+    has_first_edit = any(
+        item.get("first_edit_success_rate") is not None for item in summary.values()
+    )
     header = f"{'任务':<32}{'次数':>6}{'通过率':>8}"
     if has_repeat:
         header += f"{'pass^k':>8}{'pass@k':>8}"
     header += f"{'token':>10}"
+    if has_tps:
+        header += f"{'token/成功':>12}"
     if has_cost:
         header += f"{'费用$':>9}"
-    header += f"{'轮数':>7}{'工具':>7}{'耗时s':>8}"
+    header += f"{'轮数':>7}{'工具':>7}"
+    if has_dup_read:
+        header += f"{'重复读':>8}{'读证据':>8}"
+    if has_first_edit:
+        header += f"{'首编成功':>9}"
+    header += f"{'耗时s':>8}"
     rows = [header, "-" * len(header)]
     for name, item in summary.items():
         line = (
@@ -795,12 +842,20 @@ def format_table(summary: dict[str, dict[str, Any]]) -> str:
                 f"{(f'{pk_at * 100:.0f}%' if pk_at is not None else '-'):>8}"
             )
         line += f"{_fmt(item['tokens']):>10}"
+        if has_tps:
+            line += f"{_fmt(item.get('tokens_per_success')):>12}"
         if has_cost:
             line += f"{_fmt(item.get('cost'), 4):>9}"
-        line += (
-            f"{_fmt(item['turns'], 1):>7}{_fmt(item['tool_calls'], 1):>7}"
-            f"{_fmt(item['duration_s'], 1):>8}"
-        )
+        line += f"{_fmt(item['turns'], 1):>7}{_fmt(item['tool_calls'], 1):>7}"
+        if has_dup_read:
+            dr = item.get("duplicate_read_rate")
+            line += f"{(f'{dr * 100:.0f}%' if dr is not None else '-'):>8}"
+            cov = item.get("read_evidence_coverage")
+            line += f"{(f'{cov * 100:.0f}%' if cov is not None else '-'):>8}"
+        if has_first_edit:
+            fe = item.get("first_edit_success_rate")
+            line += f"{(f'{fe * 100:.0f}%' if fe is not None else '-'):>9}"
+        line += f"{_fmt(item['duration_s'], 1):>8}"
         rows.append(line)
     return "\n".join(rows)
 
@@ -887,6 +942,10 @@ def compare(old_path: Path, new_path: Path) -> str:
         ):
             extras.append(f"pass^k {_delta(a.get('pass_pow_k'), b.get('pass_pow_k'), pct=True)}")
             extras.append(f"pass@k {_delta(a.get('pass_at_k'), b.get('pass_at_k'), pct=True)}")
+        if a.get("tokens_per_success") is not None or b.get("tokens_per_success") is not None:
+            extras.append(
+                "token/成功 " + _delta(a.get("tokens_per_success"), b.get("tokens_per_success"))
+            )
         if a.get("cost") is not None or b.get("cost") is not None:
             extras.append(f"费用$ {_delta(a.get('cost'), b.get('cost'), 4)}")
         if a.get("cache_hit_rate") is not None or b.get("cache_hit_rate") is not None:
@@ -899,6 +958,28 @@ def compare(old_path: Path, new_path: Path) -> str:
             )
         if a.get("active_s") is not None or b.get("active_s") is not None:
             extras.append(f"主动s {_delta(a.get('active_s'), b.get('active_s'), 1)}")
+        if a.get("duplicate_read_rate") is not None or b.get("duplicate_read_rate") is not None:
+            dup_delta = _delta(
+                a.get("duplicate_read_rate"), b.get("duplicate_read_rate"), pct=True
+            )
+            extras.append(f"重复读 {dup_delta}")
+            if (
+                a.get("read_evidence_coverage") is not None
+                or b.get("read_evidence_coverage") is not None
+            ):
+                extras.append(
+                    "读证据 " + _delta(
+                        a.get("read_evidence_coverage"), b.get("read_evidence_coverage"), pct=True
+                    )
+                )
+        if (
+            a.get("first_edit_success_rate") is not None
+            or b.get("first_edit_success_rate") is not None
+        ):
+            fe_delta = _delta(
+                a.get("first_edit_success_rate"), b.get("first_edit_success_rate"), pct=True
+            )
+            extras.append(f"首编成功 {fe_delta}")
         if a.get("verify_coverage_rate") is not None or b.get("verify_coverage_rate") is not None:
             ver_delta = _delta(
                 a.get("verify_coverage_rate"), b.get("verify_coverage_rate"), pct=True

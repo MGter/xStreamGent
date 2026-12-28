@@ -630,6 +630,7 @@ async def _read_file(args: ReadFileArgs, context: ToolContext) -> str:
         context.telemetry.add_target_path(context.display_path(path).as_posix())
         context.telemetry.read_meta = {
             "file_version": version or None,
+            "read_content_digest": content_digest if not stale_read else None,
             "range_start": range_start,
             "range_end": range_end,
             "total_lines": total,

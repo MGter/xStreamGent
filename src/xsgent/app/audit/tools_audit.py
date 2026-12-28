@@ -62,6 +62,14 @@ def aggregate_tools_and_commands(
     args_bytes_list: list[int] = []
     escalated_calls = 0
     spill_ref_calls = 0
+    read_file_calls = 0
+    duplicate_read_calls = 0
+    read_evidence_calls = 0
+    read_dedup_hits = 0
+    read_spans_by_path: dict[str, tuple[str, list[tuple[int, int]]]] = {}
+    edit_attempts_first = 0
+    edit_first_successes = 0
+    edit_in_retry: set[tuple[str, tuple[str, ...]]] = set()
 
     for ev_idx, ev in enumerate(tool_events):
         name = str(ev.get("tool") or "")
@@ -146,10 +154,60 @@ def aggregate_tools_and_commands(
         ):
             deferred_builtin_calls += 1
 
+        if name == "read_file":
+            read_file_calls += 1
+            # 实际遥测为平铺字段；兼容早期嵌套元数据，但绝不以请求行范围替代交付证据。
+            rm = ev.get("read_meta") if isinstance(ev.get("read_meta"), dict) else ev
+            ev_paths = event_paths(ev, call_args_by_id)
+            r_start, r_end = rm.get("range_start"), rm.get("range_end")
+            version = rm.get("read_content_digest")
+            if status == "dedup_hit" or ev.get("dedup_hit") is True:
+                read_evidence_calls += 1
+                duplicate_read_calls += 1
+                read_dedup_hits += 1
+            elif (
+                status == "ok"
+                and rm.get("complete_lines") is True
+                and isinstance(version, str)
+                and bool(version)
+                and isinstance(r_start, int)
+                and isinstance(r_end, int)
+                and 1 <= r_start <= r_end
+                and ev_paths
+            ):
+                read_evidence_calls += 1
+                is_dup = False
+                for path in ev_paths:
+                    prev_version, spans = read_spans_by_path.get(path, ("", []))
+                    if prev_version != version:
+                        spans = []
+                    if any(start <= r_start <= r_end <= end for start, end in spans):
+                        is_dup = True
+                    spans.append((r_start, r_end))
+                    read_spans_by_path[path] = (version, spans)
+                if is_dup:
+                    duplicate_read_calls += 1
+
+        if name in EDIT_TOOLS and status in ("ok", "failed", "timeout", "denied", "blocked"):
+            edit_paths = event_paths(ev, call_args_by_id)
+            if edit_paths:
+                # 同一用户回合、同一目标文件组合内的失败后重试是一个编辑回合。
+                # 这是执行摩擦的近似指标，不代表语义正确或通过验收。
+                edit_key = (str(ev.get("turn_id") or ""), tuple(sorted(edit_paths)))
+                if edit_key not in edit_in_retry:
+                    edit_attempts_first += 1
+                    if status == "ok":
+                        edit_first_successes += 1
+                    else:
+                        edit_in_retry.add(edit_key)
+                elif status == "ok":
+                    edit_in_retry.discard(edit_key)
+
         if name in EDIT_TOOLS and status == "ok":
             total_edits += 1
             for p in event_paths(ev, call_args_by_id):
                 edits_by_path[p] += 1
+                read_spans_by_path.pop(p, None)
             raw_edit = ev.get("edit")
             if isinstance(raw_edit, dict):
                 gross_lines_changed += int(raw_edit.get("added_lines", 0) or 0) + int(
@@ -518,6 +576,26 @@ def aggregate_tools_and_commands(
                 "spill_ref_calls": spill_ref_calls,
             },
             "dedup_reads": dedup_reads,
+            "read_file_calls": read_file_calls,
+            "duplicate_read_calls": duplicate_read_calls,
+            "read_evidence_calls": read_evidence_calls,
+            "read_evidence_coverage": (
+                round(read_evidence_calls / read_file_calls, 4) if read_file_calls else None
+            ),
+            "duplicate_read_rate": (
+                round(duplicate_read_calls / read_evidence_calls, 4)
+                if read_evidence_calls else None
+            ),
+            "read_dedup_hit_rate": (
+                round(read_dedup_hits / duplicate_read_calls, 4) if duplicate_read_calls else None
+            ),
+            "edit_attempts_first": edit_attempts_first,
+            "edit_first_successes": edit_first_successes,
+            "first_edit_success_rate": (
+                round(edit_first_successes / edit_attempts_first, 4)
+                if edit_attempts_first
+                else None
+            ),
             "syntax_errors_caught": syntax_errors,
             "repeat_warnings": repeat_warnings,
             "repeat_stops": repeat_stops,
