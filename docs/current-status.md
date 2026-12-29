@@ -1,10 +1,10 @@
 # 当前版本与实施状态
 
-> 复核日期：2026-12-29（UTC+8）。最新已验证代码基准：[e6b2545](https://github.com/MGter/xStreamGent/commit/e6b2545de7a55f0d390481a0d4f834bed70f68a6)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
+> 复核日期：2026-12-29（UTC+8）。最新已验证远端代码基准：[f577633](https://github.com/MGter/xStreamGent/commit/f577633092228e16f848fba75950ce79355e3950)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0042 稳定化与证据闭环 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)，0038/0040/0041 保留历史实施记录。
 
 ## 最新验证基准
 
-[e6b2545 / GitHub Actions 52502613455](https://github.com/MGter/xStreamGent/actions/runs/52502613455) 五项全绿：Linux 2869 passed / 25 skipped（4 collection warnings），Windows 322 passed / 16 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 14 passed；Ruff、Pyright（0 errors）、JS 55 项、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
+[f577633 / GitHub Actions 52530093744](https://github.com/MGter/xStreamGent/actions/runs/52530093744) 五项全绿：Linux 2930 passed / 25 skipped（4 collection warnings），Windows 372 passed / 17 skipped，Linux 原生严格 bwrap 1 passed，真实 Chromium 16 passed；Ruff、Pyright（0 errors）、JS 单测、局部 checkJs、协议生成及 eval fake/dry-run 均通过。实际 wheel 安装态验证见 41-E/F 记录。**不代表真实模型评测或 Windows Desktop 实机安装已完成。**
 
 当前增量以 [0042–0044 集成审查](research/0042-0044-integration-review.md) 为入口。已接入跨客户端设置 CAS、分支写者租约/交付版本校验及可证明的启动前恢复、256K 用户窗口上限与可配比例、工具递延与阶段进度、统计白名单和 Web 作用域导出预审下载。仅在证明启动前本地写者已不存在且快照一致时允许恢复；未知/运行中的写者继续阻断交付。设置多文件发生部分写入时保留私有备份并拒绝覆盖，不承诺自动回滚。审计全文不是绝对匿名化，尚无专用白名单的统计分区显式省略。
 
