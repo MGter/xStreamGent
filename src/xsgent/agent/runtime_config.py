@@ -139,7 +139,7 @@ class AgentDependencies:
 
     llm: LLM
     registry: ToolRegistry
-    approval_service: ApprovalService | None = None
+    approval_service: ApprovalService
     ask_service: AskService | None = None
     auto_review: AutoReviewRuntime | None = None
     compact_llm: LLM | None = None
@@ -155,6 +155,14 @@ class AgentDependencies:
     effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]] | None = None
     live_effort_getter: Callable[[Session], tuple[str | None, str | None]] | None = None
     context_budget_for: Callable[[str], int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.llm is None:
+            raise ValueError("AgentDependencies.llm 不能为空")
+        if self.registry is None:
+            raise ValueError("AgentDependencies.registry 不能为空")
+        if self.approval_service is None:
+            raise ValueError("AgentDependencies.approval_service 不能为空")
 
 
 @dataclass(frozen=True)
@@ -199,6 +207,16 @@ class BranchEngineLimits:
     max_review_rounds: int = DEFAULT_MAX_REVIEW_ROUNDS
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
     token_budget: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_active_branches < 1:
+            raise ValueError("BranchEngineLimits.max_active_branches 必须 >= 1")
+        if self.max_branch_depth < 0:
+            raise ValueError("BranchEngineLimits.max_branch_depth 不能为负数")
+        if self.max_idle_branches < 1:
+            raise ValueError("BranchEngineLimits.max_idle_branches 必须 >= 1")
+        if self.max_review_rounds < 1:
+            raise ValueError("BranchEngineLimits.max_review_rounds 必须 >= 1")
 
 
 @dataclass(frozen=True)

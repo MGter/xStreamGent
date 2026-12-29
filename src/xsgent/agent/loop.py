@@ -131,6 +131,7 @@ from xsgent.agent.kernel import (
     ToolRuntime,
     WorkspaceState,
 )
+from xsgent.agent.kernel.stream_reducer import TurnStreamReducer
 from xsgent.agent.kernel.tool_runtime import finalize_tool_result
 from xsgent.agent.mcp_discovery import discovery_registry, resolve_mcp_call_with_meta
 from xsgent.agent.permissions import (  # 权限状态与模式比较
@@ -241,13 +242,9 @@ from xsgent.llm import (  # 模型客户端和流式事件类型
     LLM,
     AssistantTurn,
     BudgetLimitError,
-    ReasoningDelta,
     SpendBudget,
-    TextDelta,
     TokenUsage,
     ToolCall,
-    ToolCallDelta,
-    TurnComplete,
 )
 from xsgent.logs import get_logger, preview  # 运行日志
 from xsgent.persona import (  # ~/.xsgent/SOUL.md 与 USER.md
@@ -2295,6 +2292,69 @@ class Agent:
             handle.persist()
         return child
 
+    def _build_branch_notes(
+        self,
+        parent_session: Session,
+        handle: BranchHandle,
+        *,
+        expert: Any,
+        is_verifier: bool,
+        allowed_mcp: set[str] | None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """组装分支子代理的系统提示补充（角色说明、专家模板与写入范围约束）。"""
+        snap = handle.snapshot
+        notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=expert)
+        if is_verifier:
+            notes.append(
+                format_verifier_note(
+                    snap.branch_id,
+                    handle.reviewer_of or snap.branch_id,
+                    acceptance=handle.acceptance,
+                )
+            )
+        else:
+            notes.append(format_branch_note(snap.branch_id, hypothesis=snap.hypothesis))
+        if expert is not None:
+            notes.append(self._expert_prompt(expert, session=parent_session))
+        if snap.write_scopes and not is_verifier:
+            scope_lines = "\n".join(f"- `{scope}`" for scope in snap.write_scopes)
+            notes.append(
+                "\n\n# Write Scope\n"
+                "Stay strictly within these assigned file/directory paths when editing or "
+                "creating files (read-only inspection outside them is fine):\n" + scope_lines
+            )
+        return notes, child_mcp_notes
+
+    def _compute_branch_limits(
+        self,
+        handle: BranchHandle,
+        *,
+        expert: Any,
+        is_verifier: bool,
+    ) -> tuple[int, float, float | None]:
+        """计算分支子代理的有效回合上限、超时秒数与显式请求超时（verifier 额外受限）。"""
+        spec = handle.spawn_spec
+        child_max_turns = (
+            min(self._max_turns, self._subagent_max_turns)
+            if self._subagent_max_turns is not None
+            else self._max_turns
+        )
+        if is_verifier:
+            child_max_turns = min(child_max_turns, self._branch_verifier_max_turns)
+        requested_timeout = (
+            spec.timeout_seconds
+            if (spec is not None and spec.timeout_seconds is not None)
+            else (expert.timeout_seconds if expert is not None else None)
+        )
+        effective_timeout = (
+            min(float(requested_timeout), self._branch_timeout_seconds)
+            if requested_timeout is not None
+            else self._branch_timeout_seconds
+        )
+        if is_verifier:
+            effective_timeout = min(effective_timeout, self._branch_verifier_timeout_seconds)
+        return child_max_turns, effective_timeout, requested_timeout
+
     async def _run_branch_turn(
         self,
         parent_session: Session,
@@ -2362,26 +2422,13 @@ class Agent:
                 handle.persist()
                 return BranchTurnResult(status="failed", answer="", error=f"worktree 不可用：{exc}")
 
-        notes, child_mcp_notes = self._filter_child_notes(allowed_mcp, spec=expert)
-        if is_verifier:
-            notes.append(
-                format_verifier_note(
-                    snap.branch_id,
-                    handle.reviewer_of or snap.branch_id,
-                    acceptance=handle.acceptance,
-                )
-            )
-        else:
-            notes.append(format_branch_note(snap.branch_id, hypothesis=snap.hypothesis))
-        if expert is not None:
-            notes.append(self._expert_prompt(expert, session=parent_session))
-        if snap.write_scopes and not is_verifier:
-            scope_lines = "\n".join(f"- `{scope}`" for scope in snap.write_scopes)
-            notes.append(
-                "\n\n# Write Scope\n"
-                "Stay strictly within these assigned file/directory paths when editing or "
-                "creating files (read-only inspection outside them is fine):\n" + scope_lines
-            )
+        notes, child_mcp_notes = self._build_branch_notes(
+            parent_session,
+            handle,
+            expert=expert,
+            is_verifier=is_verifier,
+            allowed_mcp=allowed_mcp,
+        )
 
         progress = parent_session.subagents.get(child.id)
         if progress is not None:
@@ -2399,13 +2446,11 @@ class Agent:
             elif snap.state == "awaiting_approval":
                 snap.state = "running"
 
-        child_max_turns = (
-            min(self._max_turns, self._subagent_max_turns)
-            if self._subagent_max_turns is not None
-            else self._max_turns
+        child_max_turns, effective_timeout, requested_timeout = self._compute_branch_limits(
+            handle,
+            expert=expert,
+            is_verifier=is_verifier,
         )
-        if is_verifier:
-            child_max_turns = min(child_max_turns, self._branch_verifier_max_turns)
         child_agent = self._make_child_agent(
             child,
             label=snap.branch_id,
@@ -2435,18 +2480,6 @@ class Agent:
         shared_brief = self._shared_reads.format_brief(exclude_branch=snap.branch_id)
         if shared_brief:
             prompt = f"{shared_brief}\n\n{prompt}"
-        requested_timeout = (
-            spec.timeout_seconds
-            if (spec is not None and spec.timeout_seconds is not None)
-            else (expert.timeout_seconds if expert is not None else None)
-        )
-        effective_timeout = (
-            min(float(requested_timeout), self._branch_timeout_seconds)
-            if requested_timeout is not None
-            else self._branch_timeout_seconds
-        )
-        if is_verifier:
-            effective_timeout = min(effective_timeout, self._branch_verifier_timeout_seconds)
         status: Literal["completed", "failed", "timeout", "cancelled"] = "completed"
         answer = ""
         error: str | None = None
@@ -5438,26 +5471,7 @@ class Agent:
         enforce_effort: bool = False,
     ) -> tuple[AssistantTurn, TokenUsage | None]:
         """请求一轮模型回复：文本边收边通过回调输出，最后返回回复和用量。"""
-        started = time.monotonic()
-        complete: TurnComplete | None = None  # 保存最终事件
-        responded = False  # 本轮首个可见文本到达时切到“生成中”
-        first_token_at: float | None = None
-        first_reasoning_at: float | None = None
-        first_text_at: float | None = None
-        first_tool_at: float | None = None
-        down_chars = 0  # 已收到的正文 + 思考过程的字符总数
-        down_ascii = 0  # 其中 ASCII 字符数（下行 token 估算用）
-        last_down_tokens = 0  # 上次通知渲染器的下行估算值
-
-        def update_down(chunk: str) -> None:
-            """按累计字符更新下行估算（公式同 estimate_tokens），值变化时才回调。"""
-            nonlocal down_chars, down_ascii, last_down_tokens
-            down_chars += len(chunk)
-            down_ascii += len(chunk.encode("ascii", "ignore"))
-            estimated = (down_ascii // 3 + (down_chars - down_ascii) + 1) if down_chars else 0
-            if estimated != last_down_tokens:
-                last_down_tokens = estimated
-                self._on_step_update(estimated, True)
+        reducer = TurnStreamReducer(started=time.monotonic())
 
         # stream_turn 产出两种事件：文本增量、轮次完成
         guard_mode = self._policy.mode("request_guard_mode")
@@ -5505,78 +5519,44 @@ class Agent:
         )
         try:
             async for event in stream:
-                if isinstance(event, TextDelta):  # 文本增量
-                    now = time.monotonic()
-                    if first_token_at is None:
-                        first_token_at = now
-                    if not responded:
-                        first_text_at = now
-                        _log.debug("模型首字延迟 %.2fs", now - started)
-                        responded = True
-                        self._emit_status(StatusPhase.RESPONDING, "")
-                        self._emit_activity(StatusActivity.RESPONDING, "")
-                    update_down(event.text)
-                    self._on_text(event.text)  # 交给回调立即打印
-                elif isinstance(event, ReasoningDelta):  # 推理模型的思考过程（不回传模型）
-                    now = time.monotonic()
-                    if first_token_at is None:
-                        first_token_at = now
-                    if first_reasoning_at is None:
-                        first_reasoning_at = now
-                    update_down(event.text)
-                    self._on_reasoning(event.text)
-                elif isinstance(event, ToolCallDelta):  # 纯工具调用时也要切分思考与生成耗时
-                    now = time.monotonic()
-                    if first_token_at is None:
-                        first_token_at = now
-                    if first_tool_at is None:
-                        first_tool_at = now
-                elif isinstance(event, TurnComplete):  # 这一轮结束
-                    complete = event
+                effects = reducer.step(event, now=time.monotonic())
+                if effects.became_responding:
+                    if effects.first_text_latency_s is not None:
+                        _log.debug("模型首字延迟 %.2fs", effects.first_text_latency_s)
+                    self._emit_status(StatusPhase.RESPONDING, "")
+                    self._emit_activity(StatusActivity.RESPONDING, "")
+                if effects.down_tokens_update is not None:
+                    self._on_step_update(effects.down_tokens_update, True)
+                if effects.text_delta is not None:
+                    self._on_text(effects.text_delta)  # 交给回调立即打印
+                if effects.reasoning_delta is not None:
+                    self._on_reasoning(effects.reasoning_delta)
+                if effects.completed is not None:
+                    done = effects.completed
                     if self._branch_id != "trunk" and self._branch_engine is not None:
                         with contextlib.suppress(BranchControlError):
                             self._branch_engine.trace.model(
                                 self._branch_engine.resolve(self._branch_id).snapshot,
                                 getattr(self._llm, "model_name", None) or self._model,
-                                event.turn.response_model,
+                                done.turn.response_model,
                             )
-                    if event.turn.reasoning:
+                    if done.turn.reasoning:
                         _log.debug(
                             "模型思考过程 %d 字：%s",
-                            len(event.turn.reasoning),
-                            preview(event.turn.reasoning, 200),
+                            len(done.turn.reasoning),
+                            preview(done.turn.reasoning, 200),
                         )
         finally:
             close_stream = getattr(stream, "aclose", None)
             if close_stream is not None:
                 await close_stream()
         if timings is not None:
-            finished = time.monotonic()
-            output_candidates = [t for t in (first_text_at, first_tool_at) if t is not None]
-            first_output_at = min(output_candidates) if output_candidates else None
-            if first_token_at is not None:
-                timings["ttft_ms"] = max(0, round((first_token_at - started) * 1000))
-                timings["stream_gen_ms"] = max(0, round((finished - first_token_at) * 1000))
-            if first_reasoning_at is not None:
-                r_end = first_output_at if first_output_at is not None else finished
-                timings["reasoning_ms"] = max(0, round((r_end - first_reasoning_at) * 1000))
-            if first_output_at is not None:
-                timings["generation_ms"] = max(0, round((finished - first_output_at) * 1000))
-            elif first_token_at is None:
-                # 无任何流式增量时，总耗时归入 ttft 尾段以避免空洞
-                total_ms = max(0, round((finished - started) * 1000))
-                timings["ttft_ms"] = total_ms
-                timings["generation_ms"] = 0
-        if complete is None:  # 正常不应发生：流结束却没有完整结果
+            reducer.populate_timings(timings, finished=time.monotonic())
+        if reducer.complete is None:  # 正常不应发生：流结束却没有完整结果
             raise AgentError("模型响应意外结束：没有收到完整结果")
         if meta is not None:
-            meta["finish_reason"] = getattr(complete, "finish_reason", None)
-            meta["retry_count"] = int(getattr(complete, "retry_count", 0) or 0)
-            meta["retry_backoff_ms"] = int(getattr(complete, "retry_backoff_ms", 0) or 0)
-            meta["param_fallback_count"] = int(getattr(complete, "param_fallback_count", 0) or 0)
-            raw_reasons = getattr(complete, "retry_reasons", ())
-            meta["retry_reasons"] = [str(r) for r in raw_reasons] if raw_reasons else []
-        return complete.turn, complete.usage
+            reducer.populate_meta(meta)
+        return reducer.complete.turn, reducer.complete.usage
 
     async def _execute_tool(self, call: ToolCall, session: Session) -> str:
         """执行工具并记录遥测与日志（向后兼容入口）。"""

@@ -11,6 +11,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from xsgent.agent.approval import ApprovalService
 from xsgent.agent.branch.engine import BranchEngine
 from xsgent.agent.branch.models import (
     SIGNAL_INVALID,
@@ -37,6 +38,7 @@ from xsgent.agent.runtime_config import (
     ContextOptions,
     TurnLimits,
 )
+from xsgent.agent.session import Session
 from xsgent.agent.tools import ToolRegistry
 from xsgent.app.audit.multi_audit import MultiAgentRoiAccumulator
 from xsgent.config import _parse_branch_settings
@@ -52,6 +54,9 @@ def test_pr1_agent_and_branch_engine_from_runtime_equivalence(tmp_path: Path) ->
     """PR1：Agent.from_runtime 与 BranchEngine.from_runtime 构造结果与旧 __init__ 等价。"""
     registry = ToolRegistry(tmp_path)
     client = _DummyClient()
+    approval = ApprovalService(
+        Session(id="pr1-deps", created_at="2026-12-29T00:00:00Z", cwd=str(tmp_path))
+    )
     agent_rt = Agent.from_runtime(
         options=AgentOptions(
             model="gpt-5",
@@ -59,7 +64,7 @@ def test_pr1_agent_and_branch_engine_from_runtime_equivalence(tmp_path: Path) ->
             context=ContextOptions(max_context_tokens=64_000, auto_compact=False),
             branch=BranchOptions(max_active_branches=3, max_branch_depth=2),
         ),
-        deps=AgentDependencies(llm=client, registry=registry),  # type: ignore[arg-type]
+        deps=AgentDependencies(llm=client, registry=registry, approval_service=approval),  # type: ignore[arg-type]
         callbacks=AgentCallbacks(),
     )
     assert agent_rt._model == "gpt-5"

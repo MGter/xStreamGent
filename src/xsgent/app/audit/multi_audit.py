@@ -140,7 +140,6 @@ def aggregate_multi_audits(
     health_scores: list[int] = []
     cal_ratios_all: list[float] = []
     cal_by_model_all: dict[str, list[float]] = {}
-    fl_fallback_reasons: Counter[str] = Counter()
     rel_fr_counts: Counter[str] = Counter()
     rel_fr_by_model: dict[str, Counter[str]] = {}
 
@@ -183,13 +182,7 @@ def aggregate_multi_audits(
     oc_gross_lines = oc_net_lines = oc_interjections = oc_rewinds = oc_escalations = 0
     oc_cancels = oc_cancels_early = oc_cancels_late = oc_thumbs_up = oc_thumbs_down = 0
     oc_has_net = False
-    cx_unexpected_cold = cx_ttl_cold = cx_calls_trimmed = cx_dropped_turns = 0
-    cx_shortened_tools = cx_comp_analyzed = cx_pre_files = cx_reread_files = 0
-    cx_token_steps = cx_files_read = cx_files_used = 0
-    ds_search = ds_empty = ds_followed = ds_mcp_call = 0
-    ds_def_calls = ds_def_bypasses = ds_sym_calls = ds_raw_explore = 0
-    fl_compacted = fl_recalled = fl_raw_chars = fl_comp_chars = fl_fallback = 0
-    fl_unrecalled_suspects = 0
+    ctx_discovery = ContextAndDiscoveryAccumulator()
     rel_calls = rel_errors = rel_retries = rel_backoff_ms = rel_retried_calls = 0
 
     for doc in audits:
@@ -558,42 +551,7 @@ def aggregate_multi_audits(
         oc_thumbs_up += int(fr.get("thumbs_up", 0) or 0)
         oc_thumbs_down += int(fr.get("thumbs_down", 0) or 0)
 
-        ctx_d = doc.get("context_and_cache") or {}
-        cx_unexpected_cold += int(ctx_d.get("unexpected_cold_starts_count", 0) or 0)
-        cx_ttl_cold += int(ctx_d.get("ttl_cold_starts_count", 0) or 0)
-        ct_d = ctx_d.get("context_trimmed") or {}
-        cx_calls_trimmed += int(ct_d.get("calls_trimmed", 0) or 0)
-        cx_dropped_turns += int(ct_d.get("dropped_turns_total", 0) or 0)
-        cx_shortened_tools += int(ct_d.get("shortened_tools_total", 0) or 0)
-        pcr = ctx_d.get("post_compaction_reread") or {}
-        cx_comp_analyzed += int(pcr.get("compactions_analyzed", 0) or 0)
-        cx_pre_files += int(pcr.get("pre_files", 0) or 0)
-        cx_reread_files += int(pcr.get("reread_files", 0) or 0)
-        cx_token_steps += int((ctx_d.get("residency_cost") or {}).get("total_token_steps", 0) or 0)
-        re_d = ctx_d.get("read_efficiency") or {}
-        cx_files_read += int(re_d.get("files_read", 0) or 0)
-        cx_files_used += int(re_d.get("files_used", 0) or 0)
-
-        df = (doc.get("tools") or {}).get("discovery_funnel") or {}
-        ds_search += int(df.get("search_calls", 0) or 0)
-        ds_empty += int(df.get("empty_searches", 0) or 0)
-        ds_followed += int(df.get("searches_followed_by_call", 0) or 0)
-        ds_mcp_call += int(df.get("mcp_call_invocations", 0) or 0)
-        ds_def_calls += int(df.get("deferred_builtin_calls", 0) or 0)
-        ds_def_bypasses += int(df.get("deferred_builtin_bypasses", 0) or 0)
-        sn = (doc.get("tools") or {}).get("symbol_nav") or {}
-        ds_sym_calls += int(sn.get("symbol_calls", 0) or 0)
-        ds_raw_explore += int(sn.get("raw_explore_calls", 0) or 0)
-
-        cs = (doc.get("commands") or {}).get("compaction_stats") or {}
-        fl_compacted += int(cs.get("compacted_count", 0) or 0)
-        fl_recalled += int(cs.get("recalled_count", 0) or 0)
-        fl_raw_chars += int(cs.get("raw_chars_total", 0) or 0)
-        fl_comp_chars += int(cs.get("compacted_chars_total", 0) or 0)
-        fl_fallback += int(cs.get("fallback_count", 0) or 0)
-        for rk, rv in (cs.get("by_fallback_reason") or {}).items():
-            fl_fallback_reasons[str(rk)] += int(rv)
-        fl_unrecalled_suspects += int(cs.get("unrecalled_retry_suspects", 0) or 0)
+        ctx_discovery.ingest(doc)
 
         rel_retries += int(lr_ret.get("total_retry_count", 0) or 0)
         rel_backoff_ms += int(lr_ret.get("total_retry_backoff_ms", 0) or 0)
@@ -744,8 +702,6 @@ def aggregate_multi_audits(
         }
         for vk, va in sorted(ver_acc.items(), key=lambda kv: -kv[1]["sessions"])
     }
-    fl_saved = max(0, fl_raw_chars - fl_comp_chars)
-    cx_wasted = max(0, cx_files_read - cx_files_used)
 
     return {
         "schema_version": "1.2",
@@ -822,55 +778,9 @@ def aggregate_multi_audits(
             "thumbs_up": oc_thumbs_up,
             "thumbs_down": oc_thumbs_down,
         },
-        "context_roi_summary": {
-            "unexpected_cold_starts": cx_unexpected_cold,
-            "ttl_cold_starts": cx_ttl_cold,
-            "calls_trimmed": cx_calls_trimmed,
-            "dropped_turns_total": cx_dropped_turns,
-            "shortened_tools_total": cx_shortened_tools,
-            "compactions_analyzed": cx_comp_analyzed,
-            "pre_files": cx_pre_files,
-            "reread_files": cx_reread_files,
-            "post_compaction_reread_rate": (
-                round(cx_reread_files / cx_pre_files, 4) if cx_pre_files else None
-            ),
-            "total_token_steps": cx_token_steps,
-            "files_read": cx_files_read,
-            "files_used": cx_files_used,
-            "wasted_read_rate": round(cx_wasted / cx_files_read, 4) if cx_files_read else None,
-        },
-        "discovery_summary": {
-            "search_calls": ds_search,
-            "empty_searches": ds_empty,
-            "empty_search_rate": round(ds_empty / ds_search, 4) if ds_search else None,
-            "searches_followed_by_call": ds_followed,
-            "search_to_call_rate": round(ds_followed / ds_search, 4) if ds_search else None,
-            "mcp_call_invocations": ds_mcp_call,
-            "deferred_builtin_calls": ds_def_calls,
-            "deferred_builtin_bypasses": ds_def_bypasses,
-            "symbol_calls": ds_sym_calls,
-            "raw_explore_calls": ds_raw_explore,
-            "symbol_adoption_rate": (
-                round(ds_sym_calls / (ds_sym_calls + ds_raw_explore), 4)
-                if (ds_sym_calls + ds_raw_explore) > 0
-                else None
-            ),
-        },
-        "filter_roi_summary": {
-            "compacted_count": fl_compacted,
-            "recalled_count": fl_recalled,
-            "spill_recall_rate": round(fl_recalled / fl_compacted, 4) if fl_compacted else None,
-            "raw_chars_total": fl_raw_chars,
-            "compacted_chars_total": fl_comp_chars,
-            "saved_chars_total": fl_saved,
-            "est_saved_tokens": fl_saved // 3,
-            "compression_ratio": (
-                round(fl_comp_chars / fl_raw_chars, 4) if fl_raw_chars > 0 else None
-            ),
-            "fallback_count": fl_fallback,
-            "by_fallback_reason": dict(fl_fallback_reasons),
-            "unrecalled_retry_suspects": fl_unrecalled_suspects,
-        },
+        "context_roi_summary": ctx_discovery.context_roi_summary(),
+        "discovery_summary": ctx_discovery.discovery_summary(),
+        "filter_roi_summary": ctx_discovery.filter_roi_summary(),
         "estimator_calibration": {
             **calibration_stats(cal_ratios_all),
             "by_model": {m: calibration_stats(rs) for m, rs in sorted(cal_by_model_all.items())},
@@ -1173,4 +1083,144 @@ class MultiAgentRoiAccumulator:
                 "review_approvals": self.bm_review_ok,
                 "review_rejections": self.bm_review_rej,
             },
+        }
+
+
+@dataclass
+class ContextAndDiscoveryAccumulator:
+    """内聚的上下文 ROI、发现漏斗与命令过滤压缩聚合状态对象（0037 PR3）。"""
+
+    unexpected_cold: int = 0
+    ttl_cold: int = 0
+    calls_trimmed: int = 0
+    dropped_turns: int = 0
+    shortened_tools: int = 0
+    comp_analyzed: int = 0
+    pre_files: int = 0
+    reread_files: int = 0
+    token_steps: int = 0
+    files_read: int = 0
+    files_used: int = 0
+    search_calls: int = 0
+    empty_searches: int = 0
+    followed_searches: int = 0
+    mcp_call_invocations: int = 0
+    deferred_builtin_calls: int = 0
+    deferred_builtin_bypasses: int = 0
+    symbol_calls: int = 0
+    raw_explore_calls: int = 0
+    compacted_count: int = 0
+    recalled_count: int = 0
+    raw_chars_total: int = 0
+    compacted_chars_total: int = 0
+    fallback_count: int = 0
+    fallback_reasons: Counter[str] = field(default_factory=Counter)
+    unrecalled_retry_suspects: int = 0
+
+    def ingest(self, doc: dict[str, Any]) -> None:
+        """从单会话审计文档中累计上下文效率、发现漏斗与命令过滤指标。"""
+        ctx_d = doc.get("context_and_cache") or {}
+        self.unexpected_cold += int(ctx_d.get("unexpected_cold_starts_count", 0) or 0)
+        self.ttl_cold += int(ctx_d.get("ttl_cold_starts_count", 0) or 0)
+        ct_d = ctx_d.get("context_trimmed") or {}
+        self.calls_trimmed += int(ct_d.get("calls_trimmed", 0) or 0)
+        self.dropped_turns += int(ct_d.get("dropped_turns_total", 0) or 0)
+        self.shortened_tools += int(ct_d.get("shortened_tools_total", 0) or 0)
+        pcr = ctx_d.get("post_compaction_reread") or {}
+        self.comp_analyzed += int(pcr.get("compactions_analyzed", 0) or 0)
+        self.pre_files += int(pcr.get("pre_files", 0) or 0)
+        self.reread_files += int(pcr.get("reread_files", 0) or 0)
+        self.token_steps += int(
+            (ctx_d.get("residency_cost") or {}).get("total_token_steps", 0) or 0
+        )
+        re_d = ctx_d.get("read_efficiency") or {}
+        self.files_read += int(re_d.get("files_read", 0) or 0)
+        self.files_used += int(re_d.get("files_used", 0) or 0)
+
+        tools_d = doc.get("tools") or {}
+        df = tools_d.get("discovery_funnel") or {}
+        self.search_calls += int(df.get("search_calls", 0) or 0)
+        self.empty_searches += int(df.get("empty_searches", 0) or 0)
+        self.followed_searches += int(df.get("searches_followed_by_call", 0) or 0)
+        self.mcp_call_invocations += int(df.get("mcp_call_invocations", 0) or 0)
+        self.deferred_builtin_calls += int(df.get("deferred_builtin_calls", 0) or 0)
+        self.deferred_builtin_bypasses += int(df.get("deferred_builtin_bypasses", 0) or 0)
+        sn = tools_d.get("symbol_nav") or {}
+        self.symbol_calls += int(sn.get("symbol_calls", 0) or 0)
+        self.raw_explore_calls += int(sn.get("raw_explore_calls", 0) or 0)
+
+        cs = (doc.get("commands") or {}).get("compaction_stats") or {}
+        self.compacted_count += int(cs.get("compacted_count", 0) or 0)
+        self.recalled_count += int(cs.get("recalled_count", 0) or 0)
+        self.raw_chars_total += int(cs.get("raw_chars_total", 0) or 0)
+        self.compacted_chars_total += int(cs.get("compacted_chars_total", 0) or 0)
+        self.fallback_count += int(cs.get("fallback_count", 0) or 0)
+        for rk, rv in (cs.get("by_fallback_reason") or {}).items():
+            self.fallback_reasons[str(rk)] += int(rv)
+        self.unrecalled_retry_suspects += int(cs.get("unrecalled_retry_suspects", 0) or 0)
+
+    def context_roi_summary(self) -> dict[str, Any]:
+        cx_wasted = max(0, self.files_read - self.files_used)
+        return {
+            "unexpected_cold_starts": self.unexpected_cold,
+            "ttl_cold_starts": self.ttl_cold,
+            "calls_trimmed": self.calls_trimmed,
+            "dropped_turns_total": self.dropped_turns,
+            "shortened_tools_total": self.shortened_tools,
+            "compactions_analyzed": self.comp_analyzed,
+            "pre_files": self.pre_files,
+            "reread_files": self.reread_files,
+            "post_compaction_reread_rate": (
+                round(self.reread_files / self.pre_files, 4) if self.pre_files else None
+            ),
+            "total_token_steps": self.token_steps,
+            "files_read": self.files_read,
+            "files_used": self.files_used,
+            "wasted_read_rate": round(cx_wasted / self.files_read, 4) if self.files_read else None,
+        }
+
+    def discovery_summary(self) -> dict[str, Any]:
+        total_nav = self.symbol_calls + self.raw_explore_calls
+        return {
+            "search_calls": self.search_calls,
+            "empty_searches": self.empty_searches,
+            "empty_search_rate": (
+                round(self.empty_searches / self.search_calls, 4) if self.search_calls else None
+            ),
+            "searches_followed_by_call": self.followed_searches,
+            "search_to_call_rate": (
+                round(self.followed_searches / self.search_calls, 4) if self.search_calls else None
+            ),
+            "mcp_call_invocations": self.mcp_call_invocations,
+            "deferred_builtin_calls": self.deferred_builtin_calls,
+            "deferred_builtin_bypasses": self.deferred_builtin_bypasses,
+            "symbol_calls": self.symbol_calls,
+            "raw_explore_calls": self.raw_explore_calls,
+            "symbol_adoption_rate": (
+                round(self.symbol_calls / total_nav, 4) if total_nav > 0 else None
+            ),
+        }
+
+    def filter_roi_summary(self) -> dict[str, Any]:
+        fl_saved = max(0, self.raw_chars_total - self.compacted_chars_total)
+        return {
+            "compacted_count": self.compacted_count,
+            "recalled_count": self.recalled_count,
+            "spill_recall_rate": (
+                round(self.recalled_count / self.compacted_count, 4)
+                if self.compacted_count
+                else None
+            ),
+            "raw_chars_total": self.raw_chars_total,
+            "compacted_chars_total": self.compacted_chars_total,
+            "saved_chars_total": fl_saved,
+            "est_saved_tokens": fl_saved // 3,
+            "compression_ratio": (
+                round(self.compacted_chars_total / self.raw_chars_total, 4)
+                if self.raw_chars_total > 0
+                else None
+            ),
+            "fallback_count": self.fallback_count,
+            "by_fallback_reason": dict(self.fallback_reasons),
+            "unrecalled_retry_suspects": self.unrecalled_retry_suspects,
         }

@@ -647,6 +647,20 @@ def _paths_overlap(left: str, right: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+@dataclass(frozen=True)
+class _DeliveryPlan:
+    """交付前校验通过后的只读交付计划快照（在队列锁内构建，不持有第二份状态）。"""
+
+    actual_head: str
+    verified_target: str
+    combo_commit: str
+    requested_tasks: list[str]
+    selected: list[str]
+    candidates: list[QueueCandidate]
+    round_record: QueueRound
+    round_task_set: set[str]
+
+
 class MergeQueue:
     """本地合并队列：持久化状态、依赖等待、隔离组合验收与交付核对。"""
 
@@ -1761,6 +1775,407 @@ class MergeQueue:
         combo_files = self._combo_changed_files(repo, verified_target, combo_commit)
         return sorted(path for path in combo_files if not path_in_scope(path, combined_scope))
 
+    def _prepare_delivery_plan(
+        self,
+        repo: Repo,
+        actual_head: str,
+        *,
+        merge_permission: bool,
+        task_ids: Sequence[str] | None,
+    ) -> _DeliveryPlan | DeliveryReport:
+        """在队列锁内完成交付前全量一致性与凭据门禁校验，返回交付计划或拦截报告。"""
+        if (
+            self.state.pending_delivery
+            and self.state.pending_delivery.get("status") == "unknown_conflict"
+        ):
+            intent = self.state.pending_delivery
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                "存在未结算的交付冲突：目标 HEAD 既不是预期旧基线也不是目标组合提交，"
+                "未自动 reset 工作区，需人工核对后重新验证",
+            ]
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=intent.get("expected_old_head"),
+                verified_combo_commit=intent.get("combo_commit"),
+                tasks=list(intent.get("tasks") or []),
+                merge_permission=merge_permission,
+                test_report={
+                    "passed": False,
+                    "error": "pending_delivery_conflict",
+                    "pending_delivery": dict(intent),
+                },
+                remaining_risks=risks,
+                message=(
+                    "交付被拦截：检测到未结算的合并交付冲突（目标 HEAD 已偏离预期），"
+                    "不会自动重置工作区；请核对仓库状态并重新验收"
+                ),
+            )
+
+        candidates = self.state.candidates
+        requested_tasks: list[str]
+        if task_ids is None:
+            requested_tasks = sorted(
+                tid for tid, candidate in candidates.items() if candidate.state == "passed"
+            )
+            selected = (
+                self._delivery_closure(repo, actual_head, requested_tasks)
+                if requested_tasks
+                else []
+            )
+        else:
+            requested_tasks = list(dict.fromkeys(task_ids))
+            selected = self._delivery_closure(repo, actual_head, requested_tasks)
+
+        if not selected:
+            risks = [_DYNAMIC_DEPENDENCY_RISK]
+            message = "没有已通过的候选可交付；请先运行合并队列验收"
+            return DeliveryReport(
+                ready=False,
+                consistent=True,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                merge_permission=merge_permission,
+                remaining_risks=risks,
+                message=message,
+            )
+
+        cands = [candidates[tid] for tid in selected]
+        non_passed = [tid for tid in selected if candidates[tid].state != "passed"]
+        if non_passed:
+            risks = [_DYNAMIC_DEPENDENCY_RISK]
+            message = "候选状态不是 passed，不能交付：" + "、".join(
+                f"{tid}={candidates[tid].state}" for tid in non_passed
+            )
+            return DeliveryReport(
+                ready=False,
+                consistent=True,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                tasks=selected,
+                merge_permission=merge_permission,
+                remaining_risks=risks,
+                message=message,
+            )
+
+        verified_heads = {cand.verified_target_head for cand in cands}
+        verified_combos = {cand.verified_combo_commit for cand in cands}
+        if (
+            len(verified_heads) != 1
+            or len(verified_combos) != 1
+            or None in verified_heads
+            or None in verified_combos
+        ):
+            risks = [_DYNAMIC_DEPENDENCY_RISK]
+            message = "候选不在同一个已验证组合中，无法生成一致的交付补丁；请重新运行合并队列"
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                tasks=selected,
+                merge_permission=merge_permission,
+                remaining_risks=risks,
+                message=message,
+            )
+        verified_target = next(iter(verified_heads))
+        combo_commit = next(iter(verified_combos))
+        assert verified_target is not None and combo_commit is not None
+
+        if actual_head != verified_target:
+            now = _now()
+            for cand in cands:
+                if cand.state == "passed" and cand.verified_target_head != actual_head:
+                    cand.state = "stale"
+                    cand.stale_reason = (
+                        f"目标分支前进 {_short(verified_target)}→{_short(actual_head)}，"
+                        "已验证候选过期，需重新运行合并队列"
+                    )
+                    cand.updated_at = now
+            self._save()
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                f"交付前一致性校验失败：已验证起点 {verified_target}，"
+                f"实际目标 HEAD {actual_head}；"
+                "目标分支已前进，候选必须在新基线上重建并重新验证",
+            ]
+            message = (
+                "交付被拦截：实际目标 HEAD 与已验证候选起点不一致（"
+                f"{_short(actual_head)} != {_short(verified_target)}）；"
+                "请重新运行合并队列（merge_queue_process）重建并重验候选"
+            )
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                remaining_risks=risks,
+                message=message,
+            )
+
+        # 权威 QueueRound 凭据校验（严格精确集合匹配，缺失/篡改/替换一律 fail-closed）
+        round_record: QueueRound | None = None
+        for item in reversed(self.state.rounds):
+            if (
+                item.passed
+                and item.combo_commit == combo_commit
+                and item.target_head == verified_target
+                and item.candidates
+            ):
+                round_record = item
+                break
+
+        if round_record is None:
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                "缺失与当前组合提交及目标基线匹配的已通过验收轮次凭据，禁止交付",
+            ]
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                test_report={
+                    "round": None,
+                    "target_head": verified_target,
+                    "combo_commit": combo_commit,
+                    "tasks": selected,
+                    "requested_tasks": requested_tasks,
+                    "passed": False,
+                    "checks": [],
+                    "error": "missing_verified_round",
+                },
+                remaining_risks=risks,
+                message=(
+                    "交付被拦截：找不到对应组合提交的已通过验收轮次记录（QueueRound），"
+                    "拒绝无凭据交付；请重新运行 merge_queue_process"
+                ),
+            )
+
+        round_task_ids = [rc.task_id for rc in round_record.candidates]
+        if len(round_task_ids) != len(set(round_task_ids)):
+            risks = [_DYNAMIC_DEPENDENCY_RISK, "验收轮次凭据中存在重复任务 ID"]
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                test_report={
+                    "round": round_record.round,
+                    "passed": False,
+                    "error": "duplicate_round_tasks",
+                },
+                remaining_risks=risks,
+                message="交付被拦截：验收轮次记录包含重复任务 ID，凭据不一致",
+            )
+
+        round_task_set = set(round_task_ids)
+        selected_set = set(selected)
+        if round_task_set != selected_set:
+            extra_unselected = sorted(round_task_set - selected_set)
+            missing_from_round = sorted(selected_set - round_task_set)
+            added_deps = sorted(selected_set - set(requested_tasks))
+            detail_parts: list[str] = []
+            if extra_unselected:
+                detail_parts.append("组合中包含未选择任务：" + "、".join(extra_unselected))
+            if missing_from_round:
+                detail_parts.append(
+                    "所选任务不在该验收轮次中：" + "、".join(missing_from_round)
+                )
+            detail = "；".join(detail_parts)
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                f"交付集合与已验收组合集合不一致（{detail}）；禁止从整包组合中选择性交付",
+            ]
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                test_report={
+                    "round": round_record.round,
+                    "target_head": verified_target,
+                    "combo_commit": combo_commit,
+                    "passed": False,
+                    "error": "delivery_set_mismatch",
+                    "requested_tasks": requested_tasks,
+                    "dependency_closure": selected,
+                    "added_dependencies": added_deps,
+                    "verified_tasks": sorted(round_task_set),
+                    "extra_unselected_tasks": extra_unselected,
+                    "missing_tasks": missing_from_round,
+                },
+                remaining_risks=risks,
+                message=(
+                    f"交付被拦截：所选交付集合与已验收组合集合不相等（{detail}）；"
+                    "请交付完整已验收集合，或仅针对所需任务重新验收后再交付"
+                ),
+            )
+
+        # 校验候选提交与验收轮次冻结的提交完全一致，防止同 task_id 替换复用旧证据
+        mismatched_commits: list[str] = []
+        for rc in round_record.candidates:
+            cand = candidates.get(rc.task_id)
+            if (
+                cand is None
+                or cand.candidate_commit != rc.candidate_commit
+                or (
+                    cand.verified_round is not None
+                    and cand.verified_round != round_record.round
+                )
+            ):
+                mismatched_commits.append(rc.task_id)
+        if mismatched_commits:
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                "候选提交与已验收轮次冻结提交不一致：" + "、".join(sorted(mismatched_commits)),
+            ]
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                test_report={
+                    "round": round_record.round,
+                    "passed": False,
+                    "error": "candidate_commit_mismatch",
+                    "mismatched_tasks": sorted(mismatched_commits),
+                },
+                remaining_risks=risks,
+                message=(
+                    "交付被拦截：候选提交已被更新，与已验收轮次凭据不匹配（"
+                    + "、".join(sorted(mismatched_commits))
+                    + "）；请重新运行 merge_queue_process"
+                ),
+            )
+
+        if self._resolve(repo, combo_commit) != combo_commit:
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                f"已验证组合提交 {combo_commit} 在仓库中不可解析，禁止交付",
+            ]
+            return DeliveryReport(
+                ready=False,
+                consistent=False,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                test_report={
+                    "round": round_record.round,
+                    "passed": False,
+                    "error": "combo_commit_unresolvable",
+                },
+                remaining_risks=risks,
+                message=f"交付被拦截：组合提交 {_short(combo_commit)} 不可解析",
+            )
+
+        out_of_scope = sorted(
+            {path for cand in cands for path in cand.out_of_scope_files}
+            | set(self._validate_combo_scope(repo, verified_target, combo_commit, cands))
+        )
+        if out_of_scope:
+            risks = [
+                _DYNAMIC_DEPENDENCY_RISK,
+                "实际改动超出 write_scope 授权范围（未自行扩大授权）："
+                + "、".join(out_of_scope),
+            ]
+            message = (
+                "交付被拦截：候选存在授权写入范围外的改动，需单独确认/授权后再交付："
+                + "、".join(out_of_scope)
+            )
+            return DeliveryReport(
+                ready=False,
+                consistent=True,
+                mode="blocked",
+                target_ref=self.target_ref,
+                actual_target_head=actual_head,
+                verified_target_head=verified_target,
+                verified_combo_commit=combo_commit,
+                tasks=selected,
+                merge_permission=merge_permission,
+                remaining_risks=risks,
+                message=message,
+            )
+
+        return _DeliveryPlan(
+            actual_head=actual_head,
+            verified_target=verified_target,
+            combo_commit=combo_commit,
+            requested_tasks=requested_tasks,
+            selected=selected,
+            candidates=cands,
+            round_record=round_record,
+            round_task_set=round_task_set,
+        )
+
+    def _build_delivery_test_report(
+        self, plan: _DeliveryPlan
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """基于已校验的交付计划组装测试报告与已应用提交映射。"""
+        round_record = plan.round_record
+        applied_commits = {
+            rc.task_id: rc.applied_commit
+            for rc in round_record.candidates
+            if rc.applied_commit is not None
+        }
+        test_report: dict[str, Any] = {
+            "round": round_record.round,
+            "target_head": plan.verified_target,
+            "combo_commit": plan.combo_commit,
+            "verified_ref": round_record.verified_ref,
+            "tasks": plan.selected,
+            "requested_tasks": plan.requested_tasks,
+            "verified_tasks": sorted(plan.round_task_set),
+            "acceptance_items": list(round_record.acceptance_items),
+            "passed": True,
+            "verdict": round_record.verdict,
+            "execution": round_record.execution,
+            "coverage": round_record.coverage,
+            "checks": list(round_record.checks),
+            "observation": round_record.actual_observation,
+            "candidate_commits": {
+                tid: self.state.candidates[tid].candidate_commit for tid in plan.selected
+            },
+            "applied_commits": applied_commits,
+        }
+        return test_report, applied_commits
+
     def deliver(
         self,
         *,
@@ -1778,361 +2193,22 @@ class MergeQueue:
             actual_head = self.resolve_target_head()
             self._reconcile_pending_delivery(repo, actual_head)
 
-            if (
-                self.state.pending_delivery
-                and self.state.pending_delivery.get("status") == "unknown_conflict"
-            ):
-                intent = self.state.pending_delivery
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    "存在未结算的交付冲突：目标 HEAD 既不是预期旧基线也不是目标组合提交，"
-                    "未自动 reset 工作区，需人工核对后重新验证",
-                ]
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=intent.get("expected_old_head"),
-                    verified_combo_commit=intent.get("combo_commit"),
-                    tasks=list(intent.get("tasks") or []),
-                    merge_permission=merge_permission,
-                    test_report={
-                        "passed": False,
-                        "error": "pending_delivery_conflict",
-                        "pending_delivery": dict(intent),
-                    },
-                    remaining_risks=risks,
-                    message=(
-                        "交付被拦截：检测到未结算的合并交付冲突（目标 HEAD 已偏离预期），"
-                        "不会自动重置工作区；请核对仓库状态并重新验收"
-                    ),
-                )
-
-            candidates = self.state.candidates
-            requested_tasks: list[str]
-            if task_ids is None:
-                requested_tasks = sorted(
-                    tid for tid, candidate in candidates.items() if candidate.state == "passed"
-                )
-                selected = (
-                    self._delivery_closure(repo, actual_head, requested_tasks)
-                    if requested_tasks
-                    else []
-                )
-            else:
-                requested_tasks = list(dict.fromkeys(task_ids))
-                selected = self._delivery_closure(repo, actual_head, requested_tasks)
-
-            if not selected:
-                risks = [_DYNAMIC_DEPENDENCY_RISK]
-                message = "没有已通过的候选可交付；请先运行合并队列验收"
-                return DeliveryReport(
-                    ready=False,
-                    consistent=True,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    merge_permission=merge_permission,
-                    remaining_risks=risks,
-                    message=message,
-                )
-
-            cands = [candidates[tid] for tid in selected]
-            non_passed = [tid for tid in selected if candidates[tid].state != "passed"]
-            if non_passed:
-                risks = [_DYNAMIC_DEPENDENCY_RISK]
-                message = "候选状态不是 passed，不能交付：" + "、".join(
-                    f"{tid}={candidates[tid].state}" for tid in non_passed
-                )
-                return DeliveryReport(
-                    ready=False,
-                    consistent=True,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    remaining_risks=risks,
-                    message=message,
-                )
-
-            verified_heads = {cand.verified_target_head for cand in cands}
-            verified_combos = {cand.verified_combo_commit for cand in cands}
-            if (
-                len(verified_heads) != 1
-                or len(verified_combos) != 1
-                or None in verified_heads
-                or None in verified_combos
-            ):
-                risks = [_DYNAMIC_DEPENDENCY_RISK]
-                message = "候选不在同一个已验证组合中，无法生成一致的交付补丁；请重新运行合并队列"
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    remaining_risks=risks,
-                    message=message,
-                )
-            verified_target = next(iter(verified_heads))
-            combo_commit = next(iter(verified_combos))
-            assert verified_target is not None and combo_commit is not None
-
-            if actual_head != verified_target:
-                now = _now()
-                for cand in cands:
-                    if cand.state == "passed" and cand.verified_target_head != actual_head:
-                        cand.state = "stale"
-                        cand.stale_reason = (
-                            f"目标分支前进 {_short(verified_target)}→{_short(actual_head)}，"
-                            "已验证候选过期，需重新运行合并队列"
-                        )
-                        cand.updated_at = now
-                self._save()
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    f"交付前一致性校验失败：已验证起点 {verified_target}，"
-                    f"实际目标 HEAD {actual_head}；"
-                    "目标分支已前进，候选必须在新基线上重建并重新验证",
-                ]
-                message = (
-                    "交付被拦截：实际目标 HEAD 与已验证候选起点不一致（"
-                    f"{_short(actual_head)} != {_short(verified_target)}）；"
-                    "请重新运行合并队列（merge_queue_process）重建并重验候选"
-                )
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    remaining_risks=risks,
-                    message=message,
-                )
-
-            # 权威 QueueRound 凭据校验（严格精确集合匹配，缺失/篡改/替换一律 fail-closed）
-            round_record: QueueRound | None = None
-            for item in reversed(self.state.rounds):
-                if (
-                    item.passed
-                    and item.combo_commit == combo_commit
-                    and item.target_head == verified_target
-                    and item.candidates
-                ):
-                    round_record = item
-                    break
-
-            if round_record is None:
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    "缺失与当前组合提交及目标基线匹配的已通过验收轮次凭据，禁止交付",
-                ]
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    test_report={
-                        "round": None,
-                        "target_head": verified_target,
-                        "combo_commit": combo_commit,
-                        "tasks": selected,
-                        "requested_tasks": requested_tasks,
-                        "passed": False,
-                        "checks": [],
-                        "error": "missing_verified_round",
-                    },
-                    remaining_risks=risks,
-                    message=(
-                        "交付被拦截：找不到对应组合提交的已通过验收轮次记录（QueueRound），"
-                        "拒绝无凭据交付；请重新运行 merge_queue_process"
-                    ),
-                )
-
-            round_task_ids = [rc.task_id for rc in round_record.candidates]
-            if len(round_task_ids) != len(set(round_task_ids)):
-                risks = [_DYNAMIC_DEPENDENCY_RISK, "验收轮次凭据中存在重复任务 ID"]
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    test_report={
-                        "round": round_record.round,
-                        "passed": False,
-                        "error": "duplicate_round_tasks",
-                    },
-                    remaining_risks=risks,
-                    message="交付被拦截：验收轮次记录包含重复任务 ID，凭据不一致",
-                )
-
-            round_task_set = set(round_task_ids)
-            selected_set = set(selected)
-            if round_task_set != selected_set:
-                extra_unselected = sorted(round_task_set - selected_set)
-                missing_from_round = sorted(selected_set - round_task_set)
-                added_deps = sorted(selected_set - set(requested_tasks))
-                detail_parts: list[str] = []
-                if extra_unselected:
-                    detail_parts.append("组合中包含未选择任务：" + "、".join(extra_unselected))
-                if missing_from_round:
-                    detail_parts.append(
-                        "所选任务不在该验收轮次中：" + "、".join(missing_from_round)
-                    )
-                detail = "；".join(detail_parts)
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    f"交付集合与已验收组合集合不一致（{detail}）；禁止从整包组合中选择性交付",
-                ]
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    test_report={
-                        "round": round_record.round,
-                        "target_head": verified_target,
-                        "combo_commit": combo_commit,
-                        "passed": False,
-                        "error": "delivery_set_mismatch",
-                        "requested_tasks": requested_tasks,
-                        "dependency_closure": selected,
-                        "added_dependencies": added_deps,
-                        "verified_tasks": sorted(round_task_set),
-                        "extra_unselected_tasks": extra_unselected,
-                        "missing_tasks": missing_from_round,
-                    },
-                    remaining_risks=risks,
-                    message=(
-                        f"交付被拦截：所选交付集合与已验收组合集合不相等（{detail}）；"
-                        "请交付完整已验收集合，或仅针对所需任务重新验收后再交付"
-                    ),
-                )
-
-            # 校验候选提交与验收轮次冻结的提交完全一致，防止同 task_id 替换复用旧证据
-            mismatched_commits: list[str] = []
-            for rc in round_record.candidates:
-                cand = candidates.get(rc.task_id)
-                if (
-                    cand is None
-                    or cand.candidate_commit != rc.candidate_commit
-                    or (
-                        cand.verified_round is not None
-                        and cand.verified_round != round_record.round
-                    )
-                ):
-                    mismatched_commits.append(rc.task_id)
-            if mismatched_commits:
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    "候选提交与已验收轮次冻结提交不一致：" + "、".join(sorted(mismatched_commits)),
-                ]
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    test_report={
-                        "round": round_record.round,
-                        "passed": False,
-                        "error": "candidate_commit_mismatch",
-                        "mismatched_tasks": sorted(mismatched_commits),
-                    },
-                    remaining_risks=risks,
-                    message=(
-                        "交付被拦截：候选提交已被更新，与已验收轮次凭据不匹配（"
-                        + "、".join(sorted(mismatched_commits))
-                        + "）；请重新运行 merge_queue_process"
-                    ),
-                )
-
-            if self._resolve(repo, combo_commit) != combo_commit:
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    f"已验证组合提交 {combo_commit} 在仓库中不可解析，禁止交付",
-                ]
-                return DeliveryReport(
-                    ready=False,
-                    consistent=False,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    test_report={
-                        "round": round_record.round,
-                        "passed": False,
-                        "error": "combo_commit_unresolvable",
-                    },
-                    remaining_risks=risks,
-                    message=f"交付被拦截：组合提交 {_short(combo_commit)} 不可解析",
-                )
-
-            out_of_scope = sorted(
-                {path for cand in cands for path in cand.out_of_scope_files}
-                | set(self._validate_combo_scope(repo, verified_target, combo_commit, cands))
+            plan_or_blocked = self._prepare_delivery_plan(
+                repo,
+                actual_head,
+                merge_permission=merge_permission,
+                task_ids=task_ids,
             )
-            if out_of_scope:
-                risks = [
-                    _DYNAMIC_DEPENDENCY_RISK,
-                    "实际改动超出 write_scope 授权范围（未自行扩大授权）："
-                    + "、".join(out_of_scope),
-                ]
-                message = (
-                    "交付被拦截：候选存在授权写入范围外的改动，需单独确认/授权后再交付："
-                    + "、".join(out_of_scope)
-                )
-                return DeliveryReport(
-                    ready=False,
-                    consistent=True,
-                    mode="blocked",
-                    target_ref=self.target_ref,
-                    actual_target_head=actual_head,
-                    verified_target_head=verified_target,
-                    verified_combo_commit=combo_commit,
-                    tasks=selected,
-                    merge_permission=merge_permission,
-                    remaining_risks=risks,
-                    message=message,
-                )
+            if isinstance(plan_or_blocked, DeliveryReport):
+                return plan_or_blocked
+            plan = plan_or_blocked
 
             try:
                 patch = repo.run(
                     "diff",
                     "--binary",
-                    verified_target,
-                    combo_commit,
+                    plan.verified_target,
+                    plan.combo_commit,
                     "--",
                     isolate=True,
                 )
@@ -2143,29 +2219,7 @@ class MergeQueue:
                     next_action="确认已验证组合提交仍可访问后重试",
                 ) from exc
 
-            applied_commits = {
-                rc.task_id: rc.applied_commit
-                for rc in round_record.candidates
-                if rc.applied_commit is not None
-            }
-            test_report: dict[str, Any] = {
-                "round": round_record.round,
-                "target_head": verified_target,
-                "combo_commit": combo_commit,
-                "verified_ref": round_record.verified_ref,
-                "tasks": selected,
-                "requested_tasks": requested_tasks,
-                "verified_tasks": sorted(round_task_set),
-                "acceptance_items": list(round_record.acceptance_items),
-                "passed": True,
-                "verdict": round_record.verdict,
-                "execution": round_record.execution,
-                "coverage": round_record.coverage,
-                "checks": list(round_record.checks),
-                "observation": round_record.actual_observation,
-                "candidate_commits": {tid: candidates[tid].candidate_commit for tid in selected},
-                "applied_commits": applied_commits,
-            }
+            test_report, applied_commits = self._build_delivery_test_report(plan)
             remaining_risks = [_DYNAMIC_DEPENDENCY_RISK]
             mode: DeliveryMode = "patch_only"
             merged = False
@@ -2186,10 +2240,10 @@ class MergeQueue:
                     else:
                         self.state.pending_delivery = {
                             "operation_id": operation_id,
-                            "expected_old_head": actual_head,
-                            "combo_commit": combo_commit,
-                            "round": round_record.round,
-                            "tasks": list(selected),
+                            "expected_old_head": plan.actual_head,
+                            "combo_commit": plan.combo_commit,
+                            "round": plan.round_record.round,
+                            "tasks": list(plan.selected),
                             "candidate_commits": dict(test_report["candidate_commits"]),
                             "applied_commits": dict(applied_commits),
                             "merge_permission": True,
@@ -2197,15 +2251,15 @@ class MergeQueue:
                         }
                         self._save()
                         try:
-                            repo.run("merge", "--ff-only", combo_commit, isolate=True)
+                            repo.run("merge", "--ff-only", plan.combo_commit, isolate=True)
                         except GitStateError as exc:
                             remaining_risks.append(f"快进命令异常，重新核对实际 HEAD：{exc}")
                         # 即使命令异常，也可能已经修改引用；不能提前删除事务凭据。
                         new_head = self.resolve_target_head()
-                        if new_head == combo_commit:
+                        if new_head == plan.combo_commit:
                             merged = True
                             mode = "merge"
-                        elif new_head == actual_head:
+                        elif new_head == plan.actual_head:
                             self.state.pending_delivery = None
                             remaining_risks.append("目标 HEAD 未改变，回退为补丁交付")
                         else:
@@ -2216,9 +2270,9 @@ class MergeQueue:
                                 mode="blocked",
                                 target_ref=self.target_ref,
                                 actual_target_head=new_head,
-                                verified_target_head=verified_target,
-                                verified_combo_commit=combo_commit,
-                                tasks=selected,
+                                verified_target_head=plan.verified_target,
+                                verified_combo_commit=plan.combo_commit,
+                                tasks=plan.selected,
                                 merge_permission=merge_permission,
                                 test_report={"passed": False, "error": "pending_delivery_conflict"},
                                 remaining_risks=remaining_risks,
@@ -2226,7 +2280,7 @@ class MergeQueue:
                             )
                 if merged:
                     now = _now()
-                    for cand in cands:
+                    for cand in plan.candidates:
                         cand.state = "delivered"
                         cand.updated_at = now
                     self.state.pending_delivery = None
@@ -2240,12 +2294,12 @@ class MergeQueue:
 
             if mode == "merge":
                 message = (
-                    f"已核对目标 HEAD 与已验证候选起点一致（{_short(verified_target)}），"
-                    f"并按显式合并权限快进合并任务 {'、'.join(selected)}；未 push。"
+                    f"已核对目标 HEAD 与已验证候选起点一致（{_short(plan.verified_target)}），"
+                    f"并按显式合并权限快进合并任务 {'、'.join(plan.selected)}；未 push。"
                 )
             else:
                 message = (
-                    f"已核对目标 HEAD 与已验证候选起点一致（{_short(verified_target)}）；"
+                    f"已核对目标 HEAD 与已验证候选起点一致（{_short(plan.verified_target)}）；"
                     f"交付方式：补丁（{len(patch)} 字符）+ 测试报告 + 剩余风险；"
                     "未修改目标分支、未 push。"
                 )
@@ -2254,10 +2308,10 @@ class MergeQueue:
                 consistent=True,
                 mode=mode,
                 target_ref=self.target_ref,
-                actual_target_head=actual_head,
-                verified_target_head=verified_target,
-                verified_combo_commit=combo_commit,
-                tasks=selected,
+                actual_target_head=plan.actual_head,
+                verified_target_head=plan.verified_target,
+                verified_combo_commit=plan.combo_commit,
+                tasks=plan.selected,
                 merge_permission=merge_permission,
                 patch=patch,
                 test_report=test_report,
@@ -2270,10 +2324,10 @@ class MergeQueue:
                     "delivered_at": _now(),
                     "mode": mode,
                     "target_ref": self.target_ref,
-                    "target_head": actual_head,
-                    "combo_commit": combo_commit,
-                    "round": round_record.round,
-                    "tasks": list(selected),
+                    "target_head": plan.actual_head,
+                    "combo_commit": plan.combo_commit,
+                    "round": plan.round_record.round,
+                    "tasks": list(plan.selected),
                     "merge_permission": merge_permission,
                     "merged": merged,
                 }

@@ -2,7 +2,7 @@
 ## 下一阶段安全闭环、核心职责收敛与前端治理实施计划
 
 - 日期：2026-12-29（UTC+8）
-- 状态：实施计划与阶段记录，非全部完成清单；PR0B 网络状态展示及文档已实施，PR1G 首批内部 Git 边界收口已实施，其他平台与后续重构尚待实施。历史复核基准不变，见文末补记。
+- 状态：实施计划与阶段记录，非全部完成清单；PR0B 网络状态展示及文档已实施，PR1G 首批内部 Git 边界收口已实施，PR2 / PR3 已开始第一批渐进拆解，其他平台与剩余重构尚待实施。历史复核基准不变，见文末补记。
 - 复核基准：master [d0eea18f484fea1c1ae035730f6a1a516bd37de4](https://github.com/MGter/xStreamGent/commit/d0eea18f484fea1c1ae035730f6a1a516bd37de4)
 - 关联：0033 跨平台审核、0034 交付正确性、0035 核心重构、0036 执行环境与沙箱加固
 - 适用范围：现有 Harness 的可靠性、安全与维护成本，不新增产品端、不新增 Agent 编排框架、不扩大工具能力。
@@ -287,3 +287,12 @@
 - 内部 Git 文本、字节、异步净改动统计、文件预览和远端辅助只读命令共用净化环境及配置保护；禁用默认提交/标签签名、hook、fsmonitor、外部 diff/textconv 与已识别的 clean/smudge/process filter。配置查询失败拒绝执行，仅明确无匹配的结果可继续；内部传输命令与自定义合并驱动触发路径拒绝，不改变用户仓库配置。用户显式 Git 不等于内部查询/变更。
 - 合成仓库验证实际签名 marker、异步 diff/预览/RPC filter marker 均不执行，并覆盖配置查询异常、不完整网络能力及真实 Web payload；独立其他 Git 配置、竞态、受信用户操作和非 Git 调用仍需按执行入口台账继续审计。
 - macOS 实验性真机兼容专项、README 许可决策、核心事务/审计与前端进一步收敛仍属后续。
+
+## 实施补记（2026-12-29，PR2 / PR3 首批）
+
+- 上一稳定基准为 [aed4fc6](https://github.com/MGter/xStreamGent/commit/aed4fc660f56e8cd0c97be712dd16817ada09e5d)，[官方 CI](https://github.com/MGter/xStreamGent/actions/runs/52439783073) 四项通过；该结果不作为本批新增代码的测试证明。
+- PR2：`TurnStreamReducer` 消费流式事件并返回有序回调事实，Agent 保留流关闭、回调和协调职责；`AgentDependencies` 显式拒绝缺少 LLM、Registry、ApprovalService，分支限额校验与旧引擎一致；拆出分支提示及有效限额计算。脚本化 LLM 回归覆盖工具循环、首字/推理/生成耗时、重试元数据及流取消。
+- PR3：`ContextAndDiscoveryAccumulator` 保持单遍历、既有 JSON 字段与 null/0/舍入语义；8 个审计 HTTP 路由独立分组，复用同一 Hub、鉴权、同源校验、请求解析；`MergeQueue.deliver` 在原队列锁中拆出计划及报告组装，保留精确凭据门禁与 pending_delivery 恢复。
+- 实测 AST 函数长度（aed4fc6 → 本批）：`_collect_turn_inner` 150→97、`_run_branch_turn` 502→475、`aggregate_multi_audits` 883→793、`create_app` 907→533、`deliver` 519→158（新增 `_prepare_delivery_plan` 368 行）。长度只是观察，不等同于全部职责解耦。
+- 本地审查附加验证：0/1/100/1000 份合成会话报告与基准版本完整 JSON 完全相同；8 个审计路由处理函数在绑定名称归一化后 AST 等价（仅 datetime 导入移至模块级）。全量本地回归 2751 passed / 16 skipped / 9 failed，9 项与既有受限环境 IPC socket 和 /tmp Git 祖先目录问题一致；末次依赖校验补齐后定向复测，Ruff、Pyright（0 errors/warnings）通过。未将本地结果标为原生平台 CI。
+- 未完成：构造器真实内部收口（`Agent.__init__` 仍 88 参数含 self）、`_run_round` 仍 643 行、分支生命周期与结算协调、剩余审计聚合/Web 路由、交付计划纯事实与 Git 边界进一步细化，以及 PR1M、PR4、PR5。下一轮以行为契约和原生验证为门禁，不单纯拆文件。
