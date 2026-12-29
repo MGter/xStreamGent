@@ -796,7 +796,8 @@ def classify_operational_waste_tags(audit: Mapping[str, Any]) -> list[str]:
             tags.append("compaction_churn")
         ct = ctx.get("context_trimmed")
         if isinstance(ct, Mapping) and (
-            int(ct.get("dropped_turns_total", 0) or 0) > 0
+            int(ct.get("hard_trim_calls", 0) or 0) > 0
+            or int(ct.get("dropped_turns_total", 0) or 0) > 0
             or int(ct.get("dropped_messages_total", 0) or 0) > 0
         ):
             tags.append("hard_context_loss")

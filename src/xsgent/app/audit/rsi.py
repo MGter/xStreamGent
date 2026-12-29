@@ -486,10 +486,10 @@ def compute_rsi_from_audits(
                     row["breakdown"]["同轮前缀变动"] += within_cnt
             elif rule_id == "R13_SILENT_CONTEXT_TRIM":
                 ct = (doc.get("context_and_cache") or {}).get("context_trimmed") or {}
-                if ct.get("calls_trimmed"):
-                    row["breakdown"]["裁剪调用"] += int(ct["calls_trimmed"])
-                if ct.get("shortened_tools_total"):
-                    row["breakdown"]["工具缩短"] += int(ct["shortened_tools_total"])
+                if ct.get("hard_trim_calls"):
+                    row["breakdown"]["硬裁剪调用"] += int(ct["hard_trim_calls"])
+                if ct.get("hard_shortened_tools_total"):
+                    row["breakdown"]["硬缩短工具"] += int(ct["hard_shortened_tools_total"])
                 if ct.get("dropped_turns_total"):
                     row["breakdown"]["丢弃轮次"] += int(ct["dropped_turns_total"])
             elif rule_id == "R14_COMPACTION_AMNESIA":

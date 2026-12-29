@@ -408,6 +408,12 @@ class ContextAndDiscoveryAccumulator:
     unexpected_cold: int = 0
     ttl_cold: int = 0
     calls_trimmed: int = 0
+    hard_trim_calls: int = 0
+    hard_shortened_tools: int = 0
+    rolling_fold_calls: int = 0
+    rolling_fold_exposures: int = 0
+    rolling_unique_outputs: int = 0
+    unknown_trim_calls: int = 0
     dropped_turns: int = 0
     shortened_tools: int = 0
     comp_analyzed: int = 0
@@ -439,6 +445,12 @@ class ContextAndDiscoveryAccumulator:
         self.ttl_cold += int(ctx_d.get("ttl_cold_starts_count", 0) or 0)
         ct_d = ctx_d.get("context_trimmed") or {}
         self.calls_trimmed += int(ct_d.get("calls_trimmed", 0) or 0)
+        self.hard_trim_calls += int(ct_d.get("hard_trim_calls", 0) or 0)
+        self.hard_shortened_tools += int(ct_d.get("hard_shortened_tools_total", 0) or 0)
+        self.rolling_fold_calls += int(ct_d.get("rolling_fold_calls", 0) or 0)
+        self.rolling_fold_exposures += int(ct_d.get("rolling_fold_exposures", 0) or 0)
+        self.rolling_unique_outputs += int(ct_d.get("rolling_unique_outputs", 0) or 0)
+        self.unknown_trim_calls += int(ct_d.get("unknown_trim_calls", 0) or 0)
         self.dropped_turns += int(ct_d.get("dropped_turns_total", 0) or 0)
         self.shortened_tools += int(ct_d.get("shortened_tools_total", 0) or 0)
         pcr = ctx_d.get("post_compaction_reread") or {}
@@ -480,6 +492,13 @@ class ContextAndDiscoveryAccumulator:
             "unexpected_cold_starts": self.unexpected_cold,
             "ttl_cold_starts": self.ttl_cold,
             "calls_trimmed": self.calls_trimmed,
+            "definition_version": "context-trim-v3",
+            "hard_trim_calls": self.hard_trim_calls,
+            "hard_shortened_tools_total": self.hard_shortened_tools,
+            "rolling_fold_calls": self.rolling_fold_calls,
+            "rolling_fold_exposures": self.rolling_fold_exposures,
+            "rolling_unique_outputs": self.rolling_unique_outputs,
+            "unknown_trim_calls": self.unknown_trim_calls,
             "dropped_turns_total": self.dropped_turns,
             "shortened_tools_total": self.shortened_tools,
             "compactions_analyzed": self.comp_analyzed,

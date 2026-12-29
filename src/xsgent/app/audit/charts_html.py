@@ -455,7 +455,10 @@ def _context_roi_section_html(audit: dict[str, Any]) -> str:
     items = [
         ("压缩后重读率", _pct_text(pcr.get("reread_rate"))),
         ("未消费读取率", _pct_text(re_d.get("wasted_read_rate"))),
-        ("静默裁剪调用", f"{ct.get('calls_trimmed', 0)} 次"),
+        ("上下文裁剪/折叠", f"{ct.get('calls_trimmed', 0)} 次"),
+        ("硬裁剪调用", f"{ct.get('hard_trim_calls', 0)} 次"),
+        ("滚动折叠调用", f"{ct.get('rolling_fold_calls', 0)} 次"),
+        ("历史未区分", f"{ct.get('unknown_trim_calls', 0)} 次"),
         ("冷启动 (异常/TTL)", f"{unexp_n} / {ttl_n}"),
         ("估算偏差均偏", f"{bias:+.1f}%" if isinstance(bias, int | float) else "—"),
         ("估算比 P50 / P95", f"{_ratio_text(cal.get('ratio_p50'))} / {_ratio_text(cal.get('ratio_p95'))}"),

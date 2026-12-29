@@ -528,9 +528,11 @@ def _context_roi_text_lines(audit: dict[str, Any]) -> list[str]:
         )
     if ct.get("calls_trimmed"):
         out.append(
-            f"  静默裁剪：{ct.get('calls_trimmed', 0)} 次调用 · "
+            f"  上下文裁剪/折叠：{ct.get('calls_trimmed', 0)} 次调用 · "
+            f"硬裁剪 {ct.get('hard_trim_calls', 0)} · 滚动折叠 {ct.get('rolling_fold_calls', 0)} · "
+            f"历史未知 {ct.get('unknown_trim_calls', 0)} · "
             f"丢弃回合 {ct.get('dropped_turns_total', 0)} · "
-            f"缩短工具 {ct.get('shortened_tools_total', 0)} · "
+            f"工具缩短曝光 {ct.get('shortened_tools_total', 0)} · "
             f"丢弃消息 {ct.get('dropped_messages_total', 0)}"
         )
     if cal.get("samples"):
@@ -1183,7 +1185,9 @@ def format_multi_text(
             f"  上下文 ROI：压缩后重读 {_pct(cx_s.get('post_compaction_reread_rate'))} · "
             f"未消费读取 {_pct(cx_s.get('wasted_read_rate'))} · "
             f"Token-Steps {int(cx_s.get('total_token_steps', 0)):,} · "
-            f"静默裁剪 {cx_s.get('calls_trimmed', 0)} · "
+            f"裁剪/折叠 {cx_s.get('calls_trimmed', 0)} · "
+            f"硬裁剪 {cx_s.get('hard_trim_calls', 0)} · "
+            f"历史未知 {cx_s.get('unknown_trim_calls', 0)} · "
             f"冷启动 异常{cx_s.get('unexpected_cold_starts', 0)}"
             f"/TTL{cx_s.get('ttl_cold_starts', 0)}"
         )

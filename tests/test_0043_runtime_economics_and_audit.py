@@ -246,3 +246,30 @@ def test_section_9_2_prompt_mentions_authorized_readonly_attachment_roots() -> N
     txt = permission_prompt_text(state, sandbox_backend=None)
     assert "session-authorized read-only attachment roots" in txt
     assert "do not bypass path denials via run_command" in txt
+
+
+def test_a01_hard_shortening_without_drop_and_legacy_unknown_remain_distinct() -> None:
+    events = [
+        {
+            "type": "llm/call",
+            "context_trimmed": {
+                "dropped_turns": 0,
+                "dropped_messages": 0,
+                "shortened_tools": 2,
+                "rolling_compacted_tools": 1,
+                "hard_shortened_tools": 1,
+                "rolling_tool_call_ids": ["folded-id"],
+            },
+        },
+        {"type": "llm/call", "context_trimmed": {"shortened_tools": 100}},
+    ]
+    ct = analyze_llm_reliability(events)["context_trimmed"]
+    assert ct["hard_trim_calls"] == 1
+    assert ct["hard_shortened_tools_total"] == 1
+    assert ct["rolling_fold_exposures"] == 1
+    assert ct["rolling_unique_outputs"] == 1
+    assert ct["unknown_trim_calls"] == 1
+    doc = {"context_and_cache": {"context_trimmed": ct}}
+    rule_ids = {f["rule_id"] for f in evaluate_findings(doc)["findings"]}
+    assert {"R13_SILENT_CONTEXT_TRIM", "R13C_LEGACY_TRIM_UNKNOWN"} <= rule_ids
+    assert "R13B_ROLLING_TOOL_FOLD" not in rule_ids
