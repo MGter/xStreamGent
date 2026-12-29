@@ -2,8 +2,8 @@
 
 将 87 个散落的关键字参数与 BranchEngine 的 23 个参数收敛为内聚、不可变的
 dataclass 边界对象，由 ``Agent.from_runtime(...)`` 与 ``BranchEngine.from_runtime(...)``
-作为唯一强类型生产装配入口；Agent 直接进入 typed 初始化，原 ``__init__``
-单向归一化，BranchEngine 仍待 0038 A3 收敛。
+作为统一生产装配入口；0038 A4 后两个类均使用单一 typed 构造器，
+旧扁平参数不再是生产接口。
 """
 
 from __future__ import annotations
@@ -251,114 +251,3 @@ class BranchRuntimeBindings:
     on_notice: Callable[[str], None] | None = None
     parent_turn_provider: Callable[[], str | None] | None = None
     budget_resolver: Callable[[BranchHandle], tuple[int | None, int | None]] | None = None
-
-
-def agent_kwargs_from_runtime(
-    *,
-    deps: AgentDependencies,
-    options: AgentOptions,
-    callbacks: AgentCallbacks | None = None,
-    branch_context: BranchContext | None = None,
-) -> dict[str, Any]:
-    """将强类型装配对象规整为 Agent.__init__ 的显式关键字参数（单一真源映射）。"""
-    cb = callbacks or AgentCallbacks()
-    bc = branch_context or BranchContext()
-    limits = options.limits
-    ctx = options.context
-    br = options.branch
-
-    kwargs: dict[str, Any] = {
-        "llm": deps.llm,
-        "compact_llm": deps.compact_llm,
-        "context_budget_for": deps.context_budget_for,
-        "judge_llm": deps.judge_llm,
-        "instruction_cleaning": deps.instruction_cleaning,
-        "cleaning_llm": deps.cleaning_llm,
-        "web_digest_llm": deps.web_digest_llm,
-        "web_digest_model": deps.web_digest_model,
-        "supports_vision": ctx.supports_vision,
-        "registry": deps.registry,
-        "approval_service": deps.approval_service,
-        "auto_review": deps.auto_review,
-        "ask_service": deps.ask_service,
-        "max_context_tokens": ctx.max_context_tokens,
-        "compact_keep_tokens": ctx.compact_keep_tokens,
-        "auto_compact": ctx.auto_compact,
-        "goal_max_rounds": limits.goal_max_rounds,
-        "max_turns": limits.max_turns,
-        "max_budget_usd": limits.max_budget_usd,
-        "model_price": limits.model_price,
-        "subagent_max_turns": br.branch_max_turns,
-        "max_branch_depth": br.max_branch_depth,
-        "max_active_branches": br.max_active_branches,
-        "max_idle_branches": br.max_idle_branches,
-        "branch_max_turns": br.branch_max_turns,
-        "branch_timeout_seconds": br.branch_timeout_seconds,
-        "branch_model": br.branch_model,
-        "branch_reasoning_effort": br.branch_reasoning_effort,
-        "branch_default_context": br.branch_default_context,
-        "branch_inherit_mcp": br.branch_inherit_mcp,
-        "branch_router_enabled": br.branch_router_enabled,
-        "branch_router_model": br.branch_router_model,
-        "branch_router_effort": br.branch_router_effort,
-        "branch_max_active_routers": br.branch_max_active_routers,
-        "branch_router_debounce_ms": br.branch_router_debounce_ms,
-        "branch_prune_policy": br.branch_prune_policy,
-        "branch_verifier_timeout_seconds": br.branch_verifier_timeout_seconds,
-        "branch_verifier_max_turns": br.branch_verifier_max_turns,
-        "branch_verifier_token_limit": br.branch_verifier_token_limit,
-        "branch_require_review_items": br.branch_require_review_items,
-        "policy": options.policy,
-        "worktree_post_apply_cmd": options.worktree_post_apply_cmd,
-        "max_parallel_tools": limits.max_parallel_tools,
-        "defer_builtin_tools": options.defer_builtin_tools,
-        "defer_tool_groups": options.defer_tool_groups,
-        "permission_rules": options.permission_rules,
-        "output_schema": limits.output_schema,
-        "structured_max_attempts": limits.structured_max_attempts,
-        "model": options.model,
-        "reasoning_effort": options.reasoning_effort,
-        "agent_label": options.agent_label,
-        "extra_prompt_notes": ctx.extra_prompt_notes,
-        "mcp_prompt_notes": ctx.mcp_prompt_notes,
-        "context_soft_limit": ctx.context_soft_limit,
-        "checkpoints": options.checkpoints,
-        "features": deps.features,
-        "model_pool": deps.model_pool,
-        "llm_factory": deps.llm_factory,
-        "llm_effort_factory": deps.llm_effort_factory,
-        "effort_resolver": deps.effort_resolver,
-        "live_effort_getter": deps.live_effort_getter,
-        "branch_engine": bc.branch_engine,
-        "branch_id": bc.branch_id,
-        "branch_role_kind": bc.branch_role_kind,
-        "hard_steer_event": bc.hard_steer_event,
-        "take_interjections": cb.take_interjections,
-        "on_envelope_injected": cb.on_envelope_injected,
-        "on_step_action": cb.on_step_action,
-        "on_effort_changed": cb.on_effort_changed,
-        "on_schedules_changed": cb.on_schedules_changed,
-    }
-    if cb.on_text is not None:
-        kwargs["on_text"] = cb.on_text
-    if cb.on_reasoning is not None:
-        kwargs["on_reasoning"] = cb.on_reasoning
-    if cb.on_tool_call is not None:
-        kwargs["on_tool_call"] = cb.on_tool_call
-    if cb.on_tool_result is not None:
-        kwargs["on_tool_result"] = cb.on_tool_result
-    if cb.on_usage is not None:
-        kwargs["on_usage"] = cb.on_usage
-    if cb.on_notice is not None:
-        kwargs["on_notice"] = cb.on_notice
-    if cb.on_status is not None:
-        kwargs["on_status"] = cb.on_status
-    if cb.on_activity is not None:
-        kwargs["on_activity"] = cb.on_activity
-    if cb.on_step_start is not None:
-        kwargs["on_step_start"] = cb.on_step_start
-    if cb.on_step_update is not None:
-        kwargs["on_step_update"] = cb.on_step_update
-    if cb.on_step_usage is not None:
-        kwargs["on_step_usage"] = cb.on_step_usage
-    return kwargs

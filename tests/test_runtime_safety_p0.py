@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx2
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 from openai import APIStatusError
 from pydantic import BaseModel, SecretStr
 
@@ -22,7 +23,6 @@ from xsgent.agent.background import MAX_JOBS, JobManager
 from xsgent.agent.branch import (
     BRANCH_BUDGET_EXCEEDED,
     BranchControlError,
-    BranchEngine,
     BranchSpec,
     BranchTurnResult,
     parse_swarm_preset,
@@ -31,7 +31,6 @@ from xsgent.agent.context import build_request_messages
 from xsgent.agent.goal import GoalStatus
 from xsgent.agent.loop import (
     REPEAT_STOP_AT,
-    Agent,
     AgentError,
     merge_intervals_ms,
 )
@@ -304,7 +303,7 @@ async def test_branch_slot_released_on_cancel_during_worktree_create(
     session = store.create(cwd=tmp_path)
     llm = _ScriptedLLM([])
     reg = build_default_registry(tmp_path)
-    agent = Agent(llm=llm, registry=reg, approval_service=ApprovalService(session, []))  # type: ignore[arg-type]
+    agent = make_agent(llm=llm, registry=reg, approval_service=ApprovalService(session, []))  # type: ignore[arg-type]
 
     entered = asyncio.Event()
 
@@ -368,7 +367,7 @@ async def test_repeat_guard_only_blocks_repeating_call_in_same_batch(tmp_path: P
             "tool_calls",
         )
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_ScriptedLLM(steps),  # type: ignore[arg-type]
         registry=reg,
         approval_service=ApprovalService(session, []),
@@ -416,7 +415,7 @@ async def test_goal_check_emits_telemetry_and_blocks_masked_failure(tmp_path: Pa
     reg.register(Tool("run_command", "cmd", _CmdArg, _fake_cmd))
     session.set_goal("全部测试通过", check_command="pytest -q | tail -n 5")
 
-    agent = Agent(
+    agent = make_agent(
         llm=_ScriptedLLM([("已尝试修复", [], "stop")]),  # type: ignore[arg-type]
         registry=reg,
         approval_service=ApprovalService(session, []),
@@ -532,7 +531,7 @@ async def test_cancelled_llm_call_emits_cancelled_telemetry(tmp_path: Path) -> N
             await asyncio.sleep(30)
             yield TurnComplete(turn=AssistantTurn(content="never"))
 
-    agent = Agent(
+    agent = make_agent(
         llm=_SlowLLM(),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -581,7 +580,7 @@ async def test_remembered_approval_counted_separately_and_fresh_turn_harness(
         del request
         raise AssertionError("已记忆规则不应弹窗询问")
 
-    agent = Agent(
+    agent = make_agent(
         llm=_ScriptedLLM(
             [
                 ("", [ToolCall(id="e1", name="ext_op", arguments="{}")], "tool_calls"),
@@ -674,7 +673,7 @@ async def test_branch_token_budget_stops_dispatch_and_emits_event(tmp_path: Path
         del handle, prompt, seed_messages
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,
@@ -724,7 +723,7 @@ async def test_subagent_timeout_preserves_partial_result(tmp_path: Path) -> None
                 finish_reason="tool_calls",
             )
 
-    agent = Agent(
+    agent = make_agent(
         llm=_PartialLLM(),  # type: ignore[arg-type]
         registry=reg,
         approval_service=ApprovalService(session, []),
@@ -754,7 +753,7 @@ async def test_swarm_preset_passes_token_budget_and_context(tmp_path: Path) -> N
 
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_ScriptedLLM([("完成", [], "stop")]),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -791,7 +790,7 @@ async def test_subagent_timeout_preserves_streamed_text_fallback(tmp_path: Path)
             await asyncio.sleep(5)
             yield TurnComplete(turn=AssistantTurn(content="never"))
 
-    agent = Agent(
+    agent = make_agent(
         llm=_StreamingTimeoutLLM(),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session, []),

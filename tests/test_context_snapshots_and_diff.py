@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.context_snapshots import (
     ContextSnapshotStore,
@@ -347,7 +348,6 @@ async def test_agent_run_persists_context_snapshots_and_hub_diffs(
 ) -> None:
     """持久化会话运行回合会自动落盘 prompt/tools 快照，Web Hub 的 audit.context_diff 可直接对比。"""
     from xsgent.agent.approval import ApprovalService
-    from xsgent.agent.loop import Agent
     from xsgent.agent.session import SessionStore
     from xsgent.agent.tools import ToolRegistry
     from xsgent.config import Settings
@@ -370,7 +370,7 @@ async def test_agent_run_persists_context_snapshots_and_hub_diffs(
             yield TextDelta("ok")
             yield TurnComplete(turn=AssistantTurn(content="ok", tool_calls=[]), usage=None)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_FakeLLM(),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session),

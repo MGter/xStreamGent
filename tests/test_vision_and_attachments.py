@@ -7,13 +7,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import SecretStr
 
 from xsgent import model_catalog
 from xsgent.agent import compaction, suggest, title
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.context import estimate_message_tokens
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import Session, SessionStore
 from xsgent.agent.tools import ToolRegistry
 from xsgent.attachments import (
@@ -209,7 +209,7 @@ async def test_agent_loop_vision_passthrough_and_degrade(tmp_path: Path) -> None
     # 识图模型：原样发送 image_url
     llm_v = _CaptureLLM()
     s1 = store.create(tmp_path)
-    agent_v = Agent(
+    agent_v = make_agent(
         llm=cast(Any, llm_v),
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(s1),
@@ -225,7 +225,7 @@ async def test_agent_loop_vision_passthrough_and_degrade(tmp_path: Path) -> None
     notices: list[str] = []
     llm_t = _CaptureLLM()
     s2 = store.create(tmp_path)
-    agent_t = Agent(
+    agent_t = make_agent(
         llm=cast(Any, llm_t),
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(s2),

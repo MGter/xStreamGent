@@ -10,11 +10,11 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+from _runtime_factories import make_agent
 from click.testing import CliRunner
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.experts import AgentFeatures, ExpertSpec
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.telemetry import (
     ReasonCode,
@@ -194,7 +194,7 @@ async def test_agent_emits_structured_telemetry_and_skill_channels(tmp_path: Pat
             ),
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=llm,  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),

@@ -243,3 +243,14 @@ CI 首次复验发现 ubuntu-latest 已变为 26.04，Playwright 1.52.0 不支�
 _run_round 从 643 行拆为外层 91 行与循环体 564 行，不等于总复杂度降低；继续按实际状态与事务边界收敛。
 
 下一步补 A2/A3 剩余事务状态所有权、迁移测试与旧参数退场，W2 继续；E1 真正跑分前先明确模型、权限、提供方价格和总预算，不借此新增产品能力。
+
+
+## 13. 第三批实施记录：38-A4a/A4b
+
+- 迁移既有测试对扁平 Agent / BranchEngine 的调用；差异核对时，除专门的构造契约测试外，迁移前后的测试 AST 在构造调用名称和导入归一化后保持一致。
+- 删除生产旧构造签名（Agent 87 → 4、BranchEngine 23 → 3，均不计 self），删除无调用者的 agent_kwargs_from_runtime。from_runtime 委托单一 typed __init__，核心初始化逻辑仍为原 _init_from_runtime。未改变状态机、调度规则或预算行为。
+- 这是内部 Python 构造 API 变更。仓内生产入口已使用 from_runtime；未发现 README/用户手册对扁平构造的稳定性承诺。外部直接调用旧 API 的代码必须迁移；CLI、配置文件、Web wire 协议按原契约保留。旧设计稿中的构造示例仅为历史记录。
+- 测试专用过渡工厂保留扁平参数及历史别名映射，禁止引入生产代码；新增测试优先直接构建 AgentDependencies / AgentOptions / AgentCallbacks / BranchContext、BranchEngineLimits / BranchReviewPolicy / BranchRuntimeBindings。后续随涉及测试逐步删除过渡映射，不机械重写全部测试。
+- 下一步：A2/A3 状态所有权和持久化边界继续收敛，W2 Web 核心交互与协议测试，E1 在明确付费预算后执行真实评测。不可将此签名精简当作核心状态迁移完成。
+
+本地审核：生产源码净删 426 行（不含测试及文档），测试过渡工厂新增约 389 行，不能表述为全仓等量减重。首次全量 2792 passed / 16 skipped / 9 failed（与前批相同的 4 个 IPC socket 权限失败与 5 个 /tmp Git 祖先环境失败）；补回构造属性、回调调用及别名优先级断言后的定向测试 21 passed / 1 skipped，Ruff 和 Pyright（0 errors）通过。官方跨平台 CI 仍待本批推送后验证。

@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import BaseModel, SecretStr
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import Tool, ToolContext, ToolRegistry
 from xsgent.config import Settings
@@ -105,7 +105,7 @@ def test_agent_switches_effort_on_next_llm_call_within_same_turn(tmp_path: Path)
         ],
     )
     changed_events: list[str | None] = []
-    agent = Agent(
+    agent = make_agent(
         llm=llm,  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),

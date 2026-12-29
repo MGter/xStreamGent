@@ -12,12 +12,12 @@ from typing import Any
 
 import httpx2
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
 from xsgent import __version__, protocols
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
-from xsgent.agent.loop import Agent
+from xsgent.agent.branch import BranchSpec, BranchTurnResult
 from xsgent.agent.mcp_discovery import (
     CALL,
     SEARCH,
@@ -591,7 +591,7 @@ async def test_agent_loop_emits_v2_telemetry_and_git_net_diff(tmp_path: Path) ->
     store = SessionStore(tmp_path / "sessions")
     session = store.create(repo)
     registry = build_default_registry(repo)
-    agent = Agent(
+    agent = make_agent(
         llm=_FakeLLM(),  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),
@@ -653,7 +653,7 @@ async def test_worktree_close_and_apply_telemetry(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
     registry = build_default_registry(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=SimpleNamespace(model_name="m"),  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),
@@ -700,7 +700,7 @@ async def test_branch_engine_and_turn_accumulator_metrics(tmp_path: Path) -> Non
             usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
         )
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="p1",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,

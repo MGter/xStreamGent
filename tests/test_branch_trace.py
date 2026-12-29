@@ -7,10 +7,11 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
+from _runtime_factories import make_agent, make_branch_engine
+
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult, InboxEnvelope
+from xsgent.agent.branch import BranchSpec, BranchTurnResult, InboxEnvelope
 from xsgent.agent.branch.trace import BranchTrace
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
 from xsgent.app.session_tree import SessionTree
@@ -48,7 +49,7 @@ async def test_receipts_follow_tool_messages(tmp_path: Path, monkeypatch: Any) -
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _LLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -104,7 +105,7 @@ async def test_trunk_signal_injection_is_recorded(tmp_path: Path, monkeypatch: A
     async def runner(handle: Any, prompt: str, messages: list[Any]) -> BranchTurnResult:
         return BranchTurnResult(status="completed", answer="完成")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id=session.id,
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -129,7 +130,7 @@ async def test_trunk_signal_injection_is_recorded(tmp_path: Path, monkeypatch: A
         ) -> AsyncIterator[StreamEvent]:
             yield TurnComplete(AssistantTurn("完成"))
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _FinalLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -172,7 +173,7 @@ async def test_verifier_retry_has_start_and_end(tmp_path: Path) -> None:
             )
         return BranchTurnResult(status="completed", answer="完成")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path,
         runner=runner,

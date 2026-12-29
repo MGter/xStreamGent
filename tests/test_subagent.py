@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
+from _runtime_factories import make_agent
 from click.testing import CliRunner
 from pydantic import BaseModel, SecretStr
 
@@ -137,7 +138,7 @@ def _agent(
 ) -> Agent:
     approval = ApprovalService(session, responders or [])
     kwargs.setdefault("branch_router_enabled", False)
-    return Agent(
+    return make_agent(
         llm=_llm(llm),
         registry=build_default_registry(tmp_path),
         approval_service=approval,
@@ -916,7 +917,7 @@ async def test_branch_excludes_mcp_tools_and_notes_by_default(tmp_path: Path) ->
         ]
     )
     session = SessionStore().create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(llm),
         registry=registry,
         approval_service=ApprovalService(session, []),
@@ -1190,7 +1191,7 @@ async def test_read_only_run_command_concurrent_while_mutating_serial(tmp_path: 
         ]
     )
     session = SessionStore().create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(llm),
         registry=registry,
         approval_service=ApprovalService(session, []),
@@ -1254,7 +1255,7 @@ async def test_branch_global_defaults_and_expert_timeout(tmp_path: Path) -> None
         ]
     )
     session = SessionStore().create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(llm),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

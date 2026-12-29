@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 from pydantic import BaseModel
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.branch import (
-    BranchEngine,
     BranchHandle,
     BranchSpec,
     BranchTurnResult,
@@ -62,7 +62,7 @@ def _registry(root: Path) -> ToolRegistry:
 
 
 def _agent(session: Session, llm: Any, root: Path) -> Agent:
-    return Agent(
+    return make_agent(
         llm=cast(Any, llm),
         registry=_registry(root),
         approval_service=ApprovalService(session),
@@ -84,7 +84,7 @@ async def test_pause_resume_reuses_same_branch_and_turn_count(tmp_path: Path) ->
             await asyncio.Event().wait()
         return BranchTurnResult(status="completed", answer="继续完成", usage={"total_tokens": 12})
 
-    engine = BranchEngine(parent_session_id="root", runner=runner)
+    engine = make_branch_engine(parent_session_id="root", runner=runner)
     await engine.spawn(BranchSpec(name="worker", description="暂停测试", prompt="开始", wait=False))
     await asyncio.wait_for(started.wait(), 2)
     child_id = engine.resolve("worker").snapshot.child_id
@@ -115,14 +115,14 @@ async def test_user_paused_branch_stays_paused_after_restore_and_resumes(tmp_pat
         return BranchTurnResult(status="completed", answer="完成")
 
     dir_path = tmp_path / "branches"
-    engine = BranchEngine(parent_session_id="root", snapshot_dir=dir_path, runner=runner)
+    engine = make_branch_engine(parent_session_id="root", snapshot_dir=dir_path, runner=runner)
     await engine.spawn(
         BranchSpec(name="manual", description="手动暂停", prompt="做任务", wait=False)
     )
     await asyncio.wait_for(started.wait(), 2)
     await engine.stop("manual", pause=True)
     await engine.aclose(pause=True)
-    restored = BranchEngine(parent_session_id="root", snapshot_dir=dir_path, runner=runner)
+    restored = make_branch_engine(parent_session_id="root", snapshot_dir=dir_path, runner=runner)
     assert restored.restore_state()
     restored.resume_after_restore()
     assert restored.resolve("manual").snapshot.state == "paused"
@@ -201,7 +201,7 @@ async def test_queue_if_full_and_write_scope_conflict_serialize(tmp_path: Path) 
             await gate.wait()
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(parent_session_id="root", max_active_branches=1, runner=runner)
+    engine = make_branch_engine(parent_session_id="root", max_active_branches=1, runner=runner)
     await engine.spawn(
         BranchSpec(
             name="first",
@@ -241,7 +241,7 @@ async def test_wait_woken_by_completed_background_job(tmp_path: Path, until: str
         await asyncio.Event().wait()
         raise AssertionError
 
-    engine = BranchEngine(parent_session_id="root", runner=runner)
+    engine = make_branch_engine(parent_session_id="root", runner=runner)
     await engine.spawn(BranchSpec(name="busy", description="忙", prompt="p", wait=False))
 
     async def wake() -> None:

@@ -8,13 +8,14 @@ from collections.abc import AsyncIterator  # 假 LLM 的返回类型
 from pathlib import Path  # 临时工作目录类型
 from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
+from _runtime_factories import make_agent
+
 from xsgent.agent.approval import (
     ApprovalOutcome,
     ApprovalRequest,
     ApprovalService,
 )
 from xsgent.agent.context import estimate_tokens  # 与下行估算对照
-from xsgent.agent.loop import Agent  # 被测类
 from xsgent.agent.permissions import PermissionState  # 默认权限
 from xsgent.agent.session import Session  # 内存会话
 from xsgent.agent.tools import build_default_registry  # 工具注册表
@@ -113,7 +114,7 @@ async def test_model_step_emits_start_update_and_usage(tmp_path: Path) -> None:
     updates: list[tuple[int, bool]] = []
     usages: list[tuple[TokenUsage, float]] = []
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -162,7 +163,7 @@ async def test_tool_call_emits_activity_from_arguments(tmp_path: Path) -> None:
     )
     activities: list[tuple[StatusActivity, str]] = []
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -189,7 +190,7 @@ async def test_activity_and_step_callbacks_auto_bound_from_on_status_host(tmp_pa
     )
     renderer = _FakeRenderer()
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -216,7 +217,7 @@ async def test_environment_survives_agent_and_session_reload(tmp_path: Path) -> 
     session = store.create(tmp_path)
     scripted = ScriptedLLM([[TurnComplete(AssistantTurn("ok"))] for _ in range(2)])
     for _ in range(2):
-        agent = Agent(
+        agent = make_agent(
             llm=_llm(scripted),
             registry=build_default_registry(tmp_path),
             approval_service=_forbidden_service(session),

@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
+from _runtime_factories import make_agent, make_branch_engine
 from click.testing import CliRunner
 from pydantic import SecretStr
 
@@ -29,7 +30,6 @@ from xsgent.agent.branch import (
     SignalRouter,
 )
 from xsgent.agent.ipc import call_session_ipc
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import ToolRegistry, build_default_registry
 from xsgent.app import commands
@@ -113,7 +113,7 @@ async def test_router_budget_guard_and_snapshot_fork_system_prefix(tmp_path: Pat
         cooldown_seconds=0.0,
         trunk_system_prompt_provider=lambda: "TRUNK-STATIC-SYSTEM-PREFIX",
     )
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,
@@ -279,7 +279,7 @@ async def test_agent_real_nine_tools_ipc_and_cli(
                 )
 
     llm = _RoleAwareLLM()
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -326,7 +326,7 @@ async def test_slash_branch_overview_and_swarm_no_system_mutation(tmp_path: Path
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
     llm = _ScriptedLLM([("t1 done", [], None), ("swarm done", [], None)])
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -561,7 +561,7 @@ async def test_child_id_consistency_audit_load_and_spawned_metadata(tmp_path: Pa
             else:
                 yield TurnComplete(AssistantTurn("已读"), usage=TokenUsage(6, 4, 10))
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _ChildToolLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -606,7 +606,7 @@ async def test_event_graph_monotonic_seq_and_branch_stopped_status(tmp_path: Pat
         await asyncio.sleep(0.05)
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=graph_path.parent,
         graph_path=graph_path,
@@ -681,7 +681,7 @@ async def test_spawn_worktree_cleanup_on_failure_and_agent_session_isolation(
     s1 = store.create(cwd=repo)
     s2 = store.create(cwd=repo)
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _ScriptedLLM([])),
         registry=build_default_registry(repo),
         approval_service=ApprovalService(s1, []),

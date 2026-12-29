@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent import search_tools
 from xsgent.agent.permissions import SandboxMode
@@ -314,7 +315,6 @@ async def test_agent_todo_write_updates_session(tmp_path: Path) -> None:
     from typing import cast
 
     from xsgent.agent.approval import ApprovalService
-    from xsgent.agent.loop import Agent
     from xsgent.agent.session import Session
     from xsgent.llm import LLM, AssistantTurn, ToolCall, TurnComplete
 
@@ -341,7 +341,7 @@ async def test_agent_todo_write_updates_session(tmp_path: Path) -> None:
         ]
     )
     session = Session(id="s", created_at="2026-12-21T00:00:00+08:00", cwd=str(tmp_path))
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -358,7 +358,6 @@ async def test_todo_write_only_nudge_fires_once_and_skips_batched_calls(tmp_path
     from typing import cast
 
     from xsgent.agent.approval import ApprovalService
-    from xsgent.agent.loop import Agent
     from xsgent.agent.session import Session
     from xsgent.llm import LLM, AssistantTurn, ToolCall, TurnComplete
 
@@ -392,7 +391,7 @@ async def test_todo_write_only_nudge_fires_once_and_skips_batched_calls(tmp_path
         ]
     )
     s1 = Session(id="s1", created_at="2026-12-24T00:00:00+08:00", cwd=str(tmp_path))
-    agent1 = Agent(
+    agent1 = make_agent(
         llm=cast(LLM, llm_solo),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(s1, []),
@@ -409,7 +408,7 @@ async def test_todo_write_only_nudge_fires_once_and_skips_batched_calls(tmp_path
         ]
     )
     s2 = Session(id="s2", created_at="2026-12-24T00:00:00+08:00", cwd=str(tmp_path))
-    agent2 = Agent(
+    agent2 = make_agent(
         llm=cast(LLM, llm_batch),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(s2, []),

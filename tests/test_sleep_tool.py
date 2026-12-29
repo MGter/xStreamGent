@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.loop import Agent
@@ -63,7 +64,7 @@ def _make_agent(
     take_interjections: Any = None,
     defer_builtin_tools: bool = False,
 ) -> Agent:
-    return Agent(
+    return make_agent(
         llm=llm,
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session),

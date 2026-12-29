@@ -42,8 +42,6 @@ from xsgent.agent.branch.models import (
     BRANCH_NAME_CONFLICT,
     BRANCH_NOT_FOUND,
     BRANCH_NOT_RESUMABLE,
-    DEFAULT_MAX_IDLE_BRANCHES,
-    DEFAULT_MAX_REVIEW_ROUNDS,
     DEP_FAILED_STATES,
     DEP_READY_STATES,
     MAX_LEDGER_SUMMARY_CHARS,
@@ -73,6 +71,7 @@ from xsgent.agent.branch.models import (
     normalize_usage,
     now_iso,
 )
+from xsgent.agent.branch.models import DEFAULT_MAX_REVIEW_ROUNDS as DEFAULT_MAX_REVIEW_ROUNDS
 from xsgent.agent.branch.review_facts import (
     collect_review_facts,
     evaluate_review_convergence,
@@ -105,7 +104,6 @@ if TYPE_CHECKING:
         BranchReviewPolicy,
         BranchRuntimeBindings,
     )
-    from xsgent.agent.worktrees import WorktreeStore
 
 _DEFAULT_FORK_MAX_RATIO = 0.5
 _TOOL_HEAD_CHARS = 400
@@ -628,31 +626,11 @@ class BranchEngine:
     def __init__(
         self,
         *,
-        parent_session_id: str = "trunk",
-        trunk_goal: str = "",
-        trunk_messages_provider: Callable[[], Sequence[dict[str, Any] | Any]] | None = None,
-        snapshot_dir: Path | None = None,
-        graph_path: Path | None = None,
-        max_active_branches: int = 4,
-        max_branch_depth: int = 2,
-        max_idle_branches: int = DEFAULT_MAX_IDLE_BRANCHES,
-        max_review_rounds: int = DEFAULT_MAX_REVIEW_ROUNDS,
-        branch_default_context: ContextMode = "summary",
-        mode_default_context: ContextMode | None = None,
-        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
-        token_budget: int | None = None,
-        prune_policy: PrunePolicy = "mark_stale",
-        require_review_items: bool = True,
-        root: Path | None = None,
-        worktree_store: WorktreeStore | None = None,
-        runner: BranchRunner | None = None,
-        router_hook: RouterHook | None = None,
-        on_event: Callable[[str, dict[str, Any]], None] | None = None,
-        on_notice: Callable[[str], None] | None = None,
-        parent_turn_provider: Callable[[], str | None] | None = None,
-        budget_resolver: Callable[[BranchHandle], tuple[int | None, int | None]] | None = None,
+        limits: BranchEngineLimits | None = None,
+        review_policy: BranchReviewPolicy | None = None,
+        bindings: BranchRuntimeBindings | None = None,
     ) -> None:
-        """向后兼容旧构造适配层：仅规整参数为强类型值对象并单向委托给 ``_init_from_runtime``。"""
+        """0038 38-A4b 单一强类型构造器（已彻底删除 23 参旧 __init__）。"""
         from xsgent.agent.runtime_config import (
             BranchEngineLimits,
             BranchReviewPolicy,
@@ -660,35 +638,9 @@ class BranchEngine:
         )
 
         self._init_from_runtime(
-            limits=BranchEngineLimits(
-                max_active_branches=max_active_branches,
-                max_branch_depth=max_branch_depth,
-                max_idle_branches=max_idle_branches,
-                max_review_rounds=max_review_rounds,
-                max_context_tokens=max_context_tokens,
-                token_budget=token_budget,
-            ),
-            review_policy=BranchReviewPolicy(
-                branch_default_context=branch_default_context,
-                mode_default_context=mode_default_context,
-                prune_policy=prune_policy,
-                require_review_items=require_review_items,
-            ),
-            bindings=BranchRuntimeBindings(
-                parent_session_id=parent_session_id,
-                trunk_goal=trunk_goal,
-                trunk_messages_provider=trunk_messages_provider,
-                snapshot_dir=snapshot_dir,
-                graph_path=graph_path,
-                root=root,
-                worktree_store=worktree_store,
-                runner=runner,
-                router_hook=router_hook,
-                on_event=on_event,
-                on_notice=on_notice,
-                parent_turn_provider=parent_turn_provider,
-                budget_resolver=budget_resolver,
-            ),
+            limits=limits if limits is not None else BranchEngineLimits(),
+            review_policy=review_policy if review_policy is not None else BranchReviewPolicy(),
+            bindings=bindings if bindings is not None else BranchRuntimeBindings(),
         )
 
     @classmethod
@@ -699,19 +651,12 @@ class BranchEngine:
         review_policy: BranchReviewPolicy | None = None,
         bindings: BranchRuntimeBindings | None = None,
     ) -> BranchEngine:
-        """0038 38-A3 canonical 工厂：直接调用 ``_init_from_runtime``，绕过旧构造器。"""
-        from xsgent.agent.runtime_config import (
-            BranchEngineLimits,
-            BranchReviewPolicy,
-            BranchRuntimeBindings,
+        """canonical 强类型运行时工厂：唯一生产装配入口。"""
+        return cls(
+            limits=limits,
+            review_policy=review_policy,
+            bindings=bindings,
         )
-
-        lim = limits if limits is not None else BranchEngineLimits()
-        pol = review_policy if review_policy is not None else BranchReviewPolicy()
-        bnd = bindings if bindings is not None else BranchRuntimeBindings()
-        engine = cls.__new__(cls)
-        engine._init_from_runtime(limits=lim, review_policy=pol, bindings=bnd)
-        return engine
 
     # ---- 只读属性与公共辅助 -------------------------------------------------------
 

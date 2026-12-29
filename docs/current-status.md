@@ -4,7 +4,7 @@
 
 ## 验证基准
 
-[GitHub Actions 52449201846](https://github.com/MGter/xStreamGent/actions/runs/52442532899) 五项通过：
+[GitHub Actions 52449201846](https://github.com/MGter/xStreamGent/actions/runs/52449201846) 五项通过：
 
 | 检查 | 结果 |
 |---|---|
@@ -35,13 +35,31 @@
 
 ## 0038 第二批实施增量
 
-A2 提取 RoundTransaction 单次结算及回合内计数，外层在准备、执行和取消时统一记录并关闭审批/请求上下文；A3 的 BranchEngine 工厂直达 typed 初始化，旧构造器仍单向兼容；E1-preflight 增加真实运行预算前置检查、实际被测干净 Git 指纹探测、尝试前/后原子检查点、同账本互斥及断点续跑校验。真实模型尚未执行，付费预算待作者批准。A2 完整状态所有权迁移、A3 生命周期/路由/评审、旧签名删除与 W2 仍待实施。官方 CI 表只对应 03c4a79，不冒充本批新增变更的验收。
+A2 提取 RoundTransaction 单次结算及回合内计数，外层在准备、执行和取消时统一记录并关闭审批/请求上下文；A3 的 BranchEngine 工厂直达 typed 初始化，旧构造器仍单向兼容；E1-preflight 增加真实运行预算前置检查、实际被测干净 Git 指纹探测、尝试前/后原子检查点、同账本互斥及断点续跑校验。真实模型尚未执行，付费预算待作者批准。A2 完整状态所有权迁移、A3 生命周期/路由/评审与 W2 仍待实施。官方 CI 表只对应 03c4a79，不冒充本批新增变更的验收。
+
+## 0038 第三批实施增量（A4a/A4b）
+
+生产 Agent 和 BranchEngine 已只保留 4 / 3 个 keyword-only typed 参数（不计 self）；调用方统一使用 from_runtime，删除旧的 kwargs 展开转换器。既有测试通过 tests/_runtime_factories.py 逐步迁移，扁平兼容层仅供测试，不在生产包中。新测试直接使用 typed objects。此项是内部 Python 构造 API 变更，直接导入并调用旧关键字构造方式的外部脚本应迁移，CLI、配置与 Web 协议不因此改变。构造收口并不等同于状态所有权彻底迁移；仍需 A2/A3 余项、W2 与真实模型 E1。
+
+旧 Python 内部调用点的最小迁移示例（已有 `llm`、`registry`、`approval_service`）：
+
+```python
+from xsgent.agent.loop import Agent
+from xsgent.agent.runtime_config import AgentDependencies, AgentOptions, TurnLimits
+
+agent = Agent.from_runtime(
+    deps=AgentDependencies(llm=llm, registry=registry, approval_service=approval_service),
+    options=AgentOptions(limits=TurnLimits(max_turns=8)),
+)
+```
+
+分支装配同理：`BranchEngine.from_runtime(limits=BranchEngineLimits(max_active_branches=4))`，策略与回调分别进入 `BranchReviewPolicy`、`BranchRuntimeBindings`。以上类型来自 `xsgent.agent.runtime_config`。
 
 ## 当前能力与边界
 
 | 领域 | 已落地 | 仍有边界 / 后续 |
 |---|---|---|
-| Harness 内核 | 工具循环、结构化执行事实、上下文状态、配额、会话与恢复；强类型 Agent/BranchEngine 工厂接入生产，部分回合/评审纯逻辑已提取 | Agent 工厂已直接进入 typed 初始化，保留兼容构造器；BranchEngine 与核心事务仍待收敛，以 0038 渐进抽取，不引入框架 |
+| Harness 内核 | 工具循环、结构化执行事实、上下文状态、配额、会话与恢复；强类型 Agent/BranchEngine 工厂接入生产，部分回合/评审纯逻辑已提取 | Agent / BranchEngine 均为单一 typed 构造；核心事务与状态所有权仍待收敛，以 0038 渐进抽取，不引入框架 |
 | 分支协作 | 统一 Branch Engine、共享权限、任务契约、独立验收、合并队列精确交付集合及持久恢复 | 未经重验的子集直接交付被拒绝；复杂 Git 恢复不覆盖不明来源的外部编辑 |
 | 验证与评测 | 同一版本/检查域/范围的证据归约、结构化逐项评审、unknown 遥测与配对基准、目标确定性/混合验收 | 自由文本证据并非自动机器证明；真实评测与 fake 分开 |
 | 权限 | 写范围/审批两轴及独立 strict/network 策略；会话重放、CLI、Agent、工具注册表、/goal、远端双端接入 | 旧会话默认兼容写隔离，不宣称默认禁网；状态已统一请求与派生有效能力，仍不代表单个命令成功运行 |

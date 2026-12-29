@@ -16,10 +16,10 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent import cli
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest, ApprovalService
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import PermissionState
 from xsgent.agent.session import Session
 from xsgent.agent.tools import ToolError, build_default_registry
@@ -361,7 +361,7 @@ async def _run_mcp_call(
         return outcome
 
     scripted = _call_then_answer("mcp__echo__add", {"a": 20, "b": 22})
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, scripted),
         registry=registry,
         approval_service=ApprovalService(session, [respond]),
@@ -514,7 +514,7 @@ async def test_deferred_mcp_uses_original_approval(tmp_path: Path, allow: bool) 
     session = store.create(tmp_path)
     session.permission = PermissionState.from_preset("workspace-write")
     features = AgentFeatures(mcp_catalog=({"name": "demo", "schema_tokens": 9000},))
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, scripted),
         registry=registry,
         features=features,

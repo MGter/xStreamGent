@@ -9,11 +9,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import SecretStr
 
 from xsgent import cli
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import PermissionState
 from xsgent.agent.session import Session
 from xsgent.agent.tools import build_default_registry
@@ -356,7 +356,7 @@ async def test_agent_sends_extension_notes_in_system_prompt(tmp_path: Path) -> N
             yield TurnComplete(AssistantTurn(content="ok", tool_calls=[]), usage=None)
 
     session = Session(id="s", created_at="2026-12-21T00:00:00+08:00", cwd=str(tmp_path))
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, OneShot()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session),

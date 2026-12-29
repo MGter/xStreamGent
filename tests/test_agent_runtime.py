@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_branch_engine
 from click.testing import CliRunner
 
 from xsgent.agent.branch import (
@@ -54,7 +55,7 @@ async def test_branch_wait_any_keep_alive_send_and_lru(tmp_path: Path) -> None:
             usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         )
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="p1",
         snapshot_dir=tmp_path / "p1" / "branches",
         runner=runner,
@@ -480,7 +481,7 @@ async def test_branch_verify_reuses_same_worktree_on_reject(tmp_path: Path) -> N
         wt_store.finish(rec.id, "round")
         return BranchTurnResult(status="completed", answer=f"round-{worker_runs}")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="p1",
         snapshot_dir=tmp_path / "p1" / "branches",
         runner=runner,

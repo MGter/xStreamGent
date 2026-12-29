@@ -16,9 +16,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from _runtime_factories import make_branch_engine
 
 from xsgent.agent.branch import AcceptanceItem, ReviewItemVerdict
-from xsgent.agent.branch.engine import BranchEngine
 from xsgent.agent.branch.models import BranchControlError
 from xsgent.agent.git_state import GitStateError, Repo
 from xsgent.agent.goal import GoalState, GoalStatus, build_goal_facts
@@ -328,7 +328,7 @@ def test_f5_cross_domain_failure_not_washed_out_by_lint_pass() -> None:
 def test_f6_default_review_items_and_concrete_evidence(tmp_path: Path) -> None:
     assert DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS is True
     br = _load_mod("xsgent_test_br_0034", "tests/test_branch_review_phase2.py")
-    engine = BranchEngine(root=tmp_path)
+    engine = make_branch_engine(root=tmp_path)
     assert engine.require_review_items is True
     br._register_target(
         engine,

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_branch_engine
 from pydantic import ValidationError
 
 from xsgent.agent.branch import (
@@ -26,7 +27,7 @@ from xsgent.agent.branch.schemas import AcceptanceItemInput, ReviewItemVerdictIn
 def _engine(tmp_path: Path, **kwargs: Any) -> BranchEngine:
     kwargs.setdefault("parent_session_id", "root-p2")
     kwargs.setdefault("snapshot_dir", tmp_path / "branches")
-    return BranchEngine(**kwargs)
+    return make_branch_engine(**kwargs)
 
 
 def _register_target(

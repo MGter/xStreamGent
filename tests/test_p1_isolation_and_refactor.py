@@ -21,7 +21,6 @@ from xsgent.agent.runtime_config import (
     BranchEngineLimits,
     BranchReviewPolicy,
     BranchRuntimeBindings,
-    agent_kwargs_from_runtime,
 )
 from xsgent.agent.sandbox_darwin import DarwinSeatbeltProvider, select_darwin_provider
 from xsgent.agent.sandbox_linux import (
@@ -204,25 +203,15 @@ def test_p1_6_agent_callbacks_include_step_callbacks_and_legacy_compat(tmp_path:
         on_step_usage=_on_step_usage,
     )
     approval = ApprovalService(SessionStore(tmp_path / "sessions").create(tmp_path))
-    deps = AgentDependencies(llm=llm, registry=registry, approval_service=approval)  # type: ignore[arg-type]
-    kwargs = agent_kwargs_from_runtime(deps=deps, options=AgentOptions(), callbacks=callbacks)
-    assert kwargs["on_step_start"] is _on_step_start
-    assert kwargs["on_step_update"] is _on_step_update
-    assert kwargs["on_step_usage"] is _on_step_usage
+    from xsgent.agent import runtime_config
 
+    assert not hasattr(runtime_config, "agent_kwargs_from_runtime")
+
+    deps = AgentDependencies(llm=llm, registry=registry, approval_service=approval)  # type: ignore[arg-type]
     agent = Agent.from_runtime(deps=deps, options=AgentOptions(), callbacks=callbacks)
     assert agent._on_step_start is _on_step_start
     assert agent._on_step_update is _on_step_update
     assert agent._on_step_usage is _on_step_usage
-
-    # 旧构造入口保持兼容
-    legacy = Agent(
-        llm=llm,  # type: ignore[arg-type]
-        registry=registry,
-        approval_service=approval,
-        on_step_start=_on_step_start,
-    )
-    assert legacy._on_step_start is _on_step_start
 
     # BranchEngine.from_runtime 强类型构造兼容
     engine = BranchEngine.from_runtime(

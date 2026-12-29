@@ -7,9 +7,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _runtime_factories import make_branch_engine
 from pydantic import SecretStr
 
-from xsgent.agent.branch.engine import BranchEngine, BranchHandle, BranchSnapshot
+from xsgent.agent.branch.engine import BranchHandle, BranchSnapshot
 from xsgent.agent.loop import _extract_partial_branch_result
 from xsgent.agent.output_filter import _trim_preserving_errors
 from xsgent.agent.permissions import PermissionState
@@ -80,7 +81,7 @@ def test_02_partial_branch_result_extracted_on_timeout() -> None:
 
 
 def test_02_known_workspace_facts_injected_into_child_context() -> None:
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="parent-1",
         trunk_messages_provider=lambda: [
             {

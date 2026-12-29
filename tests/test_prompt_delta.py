@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent import loop
 from xsgent.agent.approval import ApprovalService
@@ -48,7 +49,7 @@ async def _turn(
 ) -> list[dict[str, Any]]:
     # 与应用一致，每回合重建 Agent，只有 Session 能跨回合保留内存指纹。
     recorder = _Recorder()
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, recorder),
         registry=build_default_registry(ws),
         approval_service=ApprovalService(session),

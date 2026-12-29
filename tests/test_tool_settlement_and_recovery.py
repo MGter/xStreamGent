@@ -11,13 +11,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel, SecretStr
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest, ApprovalService
 from xsgent.agent.context import build_request_messages
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
 from xsgent.agent.recovery import (
     RECOVERED_READ_ONLY_MESSAGE,
@@ -174,7 +174,7 @@ async def test_five_tool_batch_cancelled_on_third_write_tool_settles_all_in_orde
     ]
     ui_results: list[tuple[str, str]] = []
     llm = _ScriptedLLM([_turn(tool_calls=calls)])
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=registry,
         approval_service=_approval_service(session),
@@ -299,7 +299,7 @@ async def test_parallel_read_only_batch_preserves_finished_sibling_on_cancel(
     ]
     ui_results: dict[str, str] = {}
     llm = _ScriptedLLM([_turn(tool_calls=calls)])
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=registry,
         approval_service=_approval_service(session),
@@ -345,7 +345,7 @@ async def test_cancellation_during_approval_wait_settles_as_aborted(tmp_path: Pa
     )
     call = ToolCall("ap1", "ssh_exec", '{"label": "remote"}')
     llm = _ScriptedLLM([_turn(tool_calls=[call])])
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=registry,
         approval_service=ApprovalService(session=session, responders=[slow_approve]),
@@ -525,7 +525,7 @@ async def test_next_turn_after_cancel_receives_fully_paired_history(tmp_path: Pa
     ]
     notices: list[str] = []
     llm = _ScriptedLLM([_turn(tool_calls=calls), _turn(text="已继续完成")])
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=registry,
         approval_service=_approval_service(session),

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import SecretStr
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest, ApprovalService
@@ -129,7 +130,7 @@ async def test_prompt_snapshots_freeze_across_edits_and_reload(
 
     monkeypatch.setattr(Agent, "_prepare_instructions", _counting_prepare)
 
-    agent1 = Agent(
+    agent1 = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(session),
@@ -151,7 +152,7 @@ async def test_prompt_snapshots_freeze_across_edits_and_reload(
     assert reloaded.permission_prompt_snapshot is not None
     assert reloaded.notified_permission == ("workspace-write", "ask")
 
-    agent2 = Agent(
+    agent2 = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(reloaded),
@@ -196,7 +197,7 @@ async def test_incomplete_permission_snapshot_does_not_emit_spurious_notice(
     assert reloaded.notified_permission is None
 
     scripted = _ScriptedLLM([[TurnComplete(AssistantTurn("ok"))]])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(reloaded),
@@ -222,7 +223,7 @@ async def test_empty_snapshots_distinguish_frozen_empty_from_unset(
             [TurnComplete(AssistantTurn("r2"))],
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(session),
@@ -237,7 +238,7 @@ async def test_empty_snapshots_distinguish_frozen_empty_from_unset(
     reloaded = store.load(session.id)
     assert reloaded.persona_snapshot == ""
     assert reloaded.instructions_snapshot == (str(ws), "")
-    agent2 = Agent(
+    agent2 = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(reloaded),
@@ -360,7 +361,7 @@ async def test_goal_multi_round_keeps_system_prompt_byte_identical(
             ],
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(main_llm),
         judge_llm=_llm(judge_llm),
         registry=build_default_registry(ws),
@@ -403,7 +404,7 @@ async def test_permission_switch_keeps_prefix_and_appends_idempotent_notice(
     session = store.create(ws)
     scripted = _ScriptedLLM([[TurnComplete(AssistantTurn(f"r{i}"))] for i in range(4)])
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(session),
@@ -465,7 +466,7 @@ async def test_read_only_runtime_branch_permissions_and_stable_schema(tmp_path: 
         permission=PermissionState.from_preset("read-only"),
         depth=1,
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(_ScriptedLLM([])),
         registry=build_default_registry(tmp_path),
         approval_service=_deny_service(main_ro),
@@ -569,7 +570,7 @@ async def test_web_permission_interjection_prevents_duplicate_next_turn_notice(
             [TurnComplete(AssistantTurn("done t2"))],
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(session),
@@ -611,7 +612,7 @@ async def test_manual_compaction_and_prompt_reload_refresh_snapshots(
     store = SessionStore(tmp_path / "sessions")
     session = store.create(ws)
     scripted = _ScriptedLLM([[TurnComplete(AssistantTurn(f"r{i}"))] for i in range(3)])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(session),
@@ -643,7 +644,7 @@ async def test_manual_compaction_and_prompt_reload_refresh_snapshots(
     ):
         assert getattr(reloaded, field_name) is None
 
-    agent2 = Agent(
+    agent2 = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(reloaded),
@@ -702,7 +703,7 @@ async def test_manual_compaction_and_prompt_reload_refresh_snapshots(
     assert after_reload.permission_prompt_snapshot is None
     assert after_reload.notified_permission is None
 
-    agent3 = Agent(
+    agent3 = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(ws),
         approval_service=_deny_service(after_reload),
@@ -771,7 +772,7 @@ async def test_in_turn_auto_compaction_refreshes_snapshots_and_preserves_tail(
     monkeypatch.setattr(Agent, "_prepare_instructions", _counting_prepare)
 
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(main_llm),
         compact_llm=_llm(compact_llm),
         registry=build_default_registry(ws),

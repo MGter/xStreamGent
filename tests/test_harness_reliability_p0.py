@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
+from xsgent.agent.branch import BranchSpec, BranchTurnResult
 from xsgent.agent.loop import Agent, AgentError
 from xsgent.agent.session import SessionStore
 from xsgent.agent.telemetry import detect_masked_verify_failure, harness_fingerprint
@@ -112,7 +113,7 @@ class _NegativeTextLLM:
 
 def _make_agent(llm: Any, reg: ToolRegistry, session: Any) -> Agent:
     svc = ApprovalService(session, [])
-    return Agent(llm=llm, registry=reg, approval_service=svc)
+    return make_agent(llm=llm, registry=reg, approval_service=svc)
 
 
 async def test_branch_verifier_negative_text_never_auto_approves(tmp_path: Path) -> None:
@@ -134,7 +135,7 @@ async def test_branch_verifier_negative_text_never_auto_approves(tmp_path: Path)
             )
         return BranchTurnResult(status="completed", answer="done")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id=session.id,
         snapshot_dir=tmp_path / "sessions" / session.id / "branches",
         runner=runner,

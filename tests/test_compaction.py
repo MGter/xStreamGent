@@ -9,6 +9,7 @@ from pathlib import Path  # 临时目录
 from typing import Any, cast  # 类型断言工具
 
 import pytest  # 测试框架
+from _runtime_factories import make_agent
 from click.testing import CliRunner  # 调用 CLI
 from openai.types.chat import ChatCompletionMessageParam
 from pydantic import SecretStr  # 测试配置
@@ -22,7 +23,6 @@ from xsgent.agent.compaction import (  # 被测对象
     plan_keep_tail,
     render_transcript,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import (
     Session,
     SessionError,
@@ -522,7 +522,7 @@ async def test_agent_auto_compacts_before_request(tmp_path: Path) -> None:
         ]
     )
     notices: list[str] = []
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -557,7 +557,7 @@ async def test_agent_auto_compaction_failure_falls_back_to_trim(tmp_path: Path) 
     session.append_message(_msg("assistant", "旧回答" + "b" * 3000))
     fake = AgentScriptedLLM([_basic_turn("回退回答")], fail_summary=True)
     notices: list[str] = []
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -721,7 +721,7 @@ async def test_agent_uses_observed_usage_to_avoid_premature_compaction(tmp_path:
             ),
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

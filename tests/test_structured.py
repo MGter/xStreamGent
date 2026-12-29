@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalService
-from xsgent.agent.loop import Agent, AgentError
+from xsgent.agent.loop import AgentError
 from xsgent.agent.session import Session
 from xsgent.agent.structured import (
     StructuredOutputError,
@@ -135,7 +136,7 @@ async def test_agent_output_schema_repairs_final_answer(tmp_path: Path) -> None:
         return ApprovalOutcome.ALLOWED_ONCE
 
     notices: list[str] = []
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, [approve]),
@@ -158,7 +159,7 @@ async def test_agent_output_schema_raises_after_limit(tmp_path: Path) -> None:
         del request
         return ApprovalOutcome.ALLOWED_ONCE
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, [approve]),

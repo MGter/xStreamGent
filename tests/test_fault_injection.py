@@ -35,12 +35,13 @@ from typing import Any, cast
 
 import httpx2
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 from openai import APIConnectionError, AsyncOpenAI
 from pydantic import BaseModel, SecretStr
 
 from xsgent.agent.approval import ApprovalOutcome, ApprovalRequest, ApprovalService
 from xsgent.agent.background import JobManager
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
+from xsgent.agent.branch import BranchSpec, BranchTurnResult
 from xsgent.agent.loop import (
     MAX_SUBAGENT_STALL_COMPACTIONS,
     REPEAT_STOP_AT,
@@ -189,7 +190,7 @@ def _make_agent(
     **kwargs: Any,
 ) -> Agent:
     responders = [responder] if responder is not None else []
-    return Agent(
+    return make_agent(
         llm=llm,
         registry=registry,
         approval_service=ApprovalService(session, responders),
@@ -702,7 +703,7 @@ async def test_branch_verifier_negative_and_missing_review_never_auto_approve(
         worker_runs += 1
         return BranchTurnResult(status="completed", answer="patch ready")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id=session.id,
         snapshot_dir=tmp_path / "sessions" / session.id / "branches",
         runner=runner,

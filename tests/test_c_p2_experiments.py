@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.effort_policy import (
@@ -15,7 +16,6 @@ from xsgent.agent.effort_policy import (
     choose_effort,
     evaluate_paired_effort_experiment,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
 from xsgent.app.audit.aggregator import _aggregate_user_friction
@@ -273,7 +273,7 @@ async def test_agent_records_effort_policy_only_when_enabled(
     for mode in ("off", "observe"):
         session = store.create(tmp_path)
         llm = _AnswerLLM()
-        agent = Agent(
+        agent = make_agent(
             llm=cast(LLM, llm),
             registry=build_default_registry(tmp_path),
             approval_service=ApprovalService(session, []),

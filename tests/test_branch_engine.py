@@ -23,6 +23,7 @@ from typing import Any, cast
 from unittest.mock import Mock
 
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 from pydantic import ValidationError
 
 from xsgent.agent.approval import ApprovalService
@@ -61,7 +62,6 @@ from xsgent.agent.branch import (
     resolve_context_mode,
     sanitize_fork_messages,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import Session, SessionStore, create_child_session, fork_session
 from xsgent.agent.tools import Tool, ToolContext, ToolRegistry
 from xsgent.agent.worktrees import WorktreeStore
@@ -207,7 +207,7 @@ async def test_cancelled_branch_reports_child_usage(tmp_path: Path) -> None:
         await asyncio.Event().wait()
 
     session = SessionStore(tmp_path / "sessions").create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(Any, _StepLLM(handler)),
         registry=_make_registry(tmp_path),
         approval_service=ApprovalService(session),
@@ -234,7 +234,7 @@ async def test_explicit_wait_interrupts_without_consuming_input(
     tmp_path: Path, reason: str
 ) -> None:
     session = _make_session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(Any, _StepLLM(None)),
         registry=_make_registry(tmp_path),
         approval_service=ApprovalService(session),
@@ -285,7 +285,7 @@ async def test_spawn_wait_true_completes_in_one_step(tmp_path: Path) -> None:
             usage={"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
         )
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-1",
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -369,7 +369,7 @@ async def test_concurrent_branches_soft_hot_injection_on_real_agent(tmp_path: Pa
         llm = _StepLLM(on_llm)
         reg = ToolRegistry(tmp_path)
         reg.register(_SyncProbeTool().tool)
-        agent = Agent(
+        agent = make_agent(
             llm=cast(Any, llm),
             registry=reg,
             approval_service=ApprovalService(child_session),
@@ -390,7 +390,7 @@ async def test_concurrent_branches_soft_hot_injection_on_real_agent(tmp_path: Pa
             },
         )
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-1",
         snapshot_dir=tmp_path / "branches",
         max_active_branches=3,
@@ -478,7 +478,7 @@ async def test_hard_steer_interrupts_streaming_without_breaking_pairing(tmp_path
 
     llm = _StepLLM(handler)
     session = _make_session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(Any, llm),
         registry=_make_registry(tmp_path),
         approval_service=ApprovalService(session),
@@ -523,7 +523,7 @@ async def test_sleep_wakes_on_inbox_envelope_not_system_permission(tmp_path: Pat
         queue.clear()
         return items
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(Any, _StepLLM(lambda _c, _m: (AssistantTurn("ok"), TokenUsage()))),
         registry=_make_registry(tmp_path),
         approval_service=ApprovalService(_make_session(tmp_path)),
@@ -638,7 +638,7 @@ async def test_depends_on_queues_hands_off_and_cascades_blocked(tmp_path: Path) 
             return BranchTurnResult(status="failed", error="远端节点不可达")
         return BranchTurnResult(status="completed", answer="should not run")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-1",
         snapshot_dir=tmp_path / "branches",
         max_active_branches=1,
@@ -694,7 +694,7 @@ async def test_depends_on_queues_hands_off_and_cascades_blocked(tmp_path: Path) 
             return BranchTurnResult(status="failed", error="远端节点不可达")
         return BranchTurnResult(status="completed", answer="unreachable")
 
-    engine2 = BranchEngine(
+    engine2 = make_branch_engine(
         parent_session_id="root-2",
         snapshot_dir=tmp_path / "branches-fail",
         runner=runner_fail,
@@ -779,7 +779,7 @@ async def test_verify_loop_rejects_prose_reuses_context_and_worktree(tmp_path: P
         )
         return BranchTurnResult(status="completed", answer="验收通过")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-wt",
         snapshot_dir=tmp_path / "branches",
         max_active_branches=1,  # 证明 target 释放槽位后 verifier 不会死锁
@@ -836,7 +836,7 @@ async def test_verify_max_review_rounds_escalates_to_trunk(tmp_path: Path) -> No
         )
         return BranchTurnResult(status="completed", answer="退回")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-rev",
         snapshot_dir=tmp_path / "branches",
         max_review_rounds=3,
@@ -889,7 +889,7 @@ async def test_context_mode_defaults_and_swarm_preset_override(tmp_path: Path) -
         )
         return BranchTurnResult(status="completed", answer="ok")
 
-    normal = BranchEngine(
+    normal = make_branch_engine(
         trunk_goal="定位丢包根因",
         trunk_messages_provider=lambda: parent_history,
         branch_default_context="summary",
@@ -909,7 +909,7 @@ async def test_context_mode_defaults_and_swarm_preset_override(tmp_path: Path) -
     assert seen_ctx["exp-fork"][0] == "fork"
     assert len(seen_ctx["exp-fork"][1]) == 1
 
-    swarm = BranchEngine(
+    swarm = make_branch_engine(
         trunk_goal="协同排查",
         trunk_messages_provider=lambda: parent_history,
         branch_default_context="summary",
@@ -943,7 +943,7 @@ async def test_signal_emit_facts_ledger_and_wait_until_signal(tmp_path: Path) ->
     async def router_hook(sig: Any) -> None:
         hook_seen.append(sig.id)
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-sig",
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -1026,7 +1026,7 @@ async def test_governance_lru_budget_errors_and_offline_graph(tmp_path: Path) ->
 
     sessions_dir = tmp_path / "sessions"
     snap_dir = sessions_dir / "sess-1" / "branches"
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="sess-1",
         snapshot_dir=snap_dir,
         max_active_branches=2,
@@ -1096,7 +1096,7 @@ async def test_governance_lru_budget_errors_and_offline_graph(tmp_path: Path) ->
     assert "trunk" in ascii_tree and "gamma" in ascii_tree
 
     # BRANCH_AMBIGUOUS：两个分支共享同一 worktree_id 时解析报歧义
-    engine_amb = BranchEngine(runner=runner)
+    engine_amb = make_branch_engine(runner=runner)
     await engine_amb.spawn(
         BranchSpec(name="w1", description="d", prompt="p", worktree_id="wt-shared", wait=True)
     )
@@ -1223,7 +1223,7 @@ async def test_wait_true_preserves_full_long_answer_while_preview_capped(tmp_pat
         del handle, prompt, initial_messages
         return BranchTurnResult(status="completed", answer=full_report)
 
-    engine = BranchEngine(snapshot_dir=tmp_path / "branches", runner=runner)
+    engine = make_branch_engine(snapshot_dir=tmp_path / "branches", runner=runner)
     out = await engine.spawn(
         BranchSpec(name="long-report", description="长报告", prompt="输出详情", wait=True)
     )
@@ -1255,7 +1255,7 @@ async def test_branch_caller_isolation_blocks_sibling_and_parent_access(tmp_path
             await gate.wait()
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(max_active_branches=4, max_branch_depth=3, runner=runner)
+    engine = make_branch_engine(max_active_branches=4, max_branch_depth=3, runner=runner)
     await engine.spawn(BranchSpec(name="b-parent", description="p", prompt="p", wait=False))
     await engine.spawn(BranchSpec(name="b-sibling", description="s", prompt="s", wait=False))
     await engine.spawn(
@@ -1312,7 +1312,7 @@ async def test_stop_awaiting_review_cancels_verifier_and_prevents_resurrection(
             raise
         return BranchTurnResult(status="completed", answer="late approve")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         snapshot_dir=tmp_path / "branches",
         max_active_branches=2,
         runner=runner,
@@ -1377,7 +1377,7 @@ async def test_nested_fork_uses_parent_messages_and_idle_wake_counts_all_envelop
             return BranchTurnResult(status="completed", answer="child done")
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         trunk_messages_provider=lambda: [{"role": "user", "content": "Trunk 主干上下文"}],
         snapshot_dir=tmp_path / "branches",
         max_branch_depth=2,
@@ -1456,7 +1456,7 @@ async def test_verify_true_requires_acceptance(tmp_path: Path) -> None:
         spawned.append(handle.snapshot.branch_id)
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-verify", snapshot_dir=tmp_path / "branches", runner=runner
     )
     try:
@@ -1517,7 +1517,7 @@ async def test_verifier_prompt_forbids_rerunning_reported_checks(tmp_path: Path)
             answer="开发摘要：已运行 pytest 全部通过，ruff/pyright 无告警",
         )
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-prompt",
         snapshot_dir=tmp_path / "branches",
         max_active_branches=1,
@@ -1597,7 +1597,7 @@ async def test_submit_review_records_reason_class_and_telemetry(tmp_path: Path) 
         )
         return BranchTurnResult(status="completed", answer="通过")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-review",
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -1751,7 +1751,7 @@ async def test_branch_usage_and_completed_telemetry_include_role_and_is_verifier
         )
         return BranchTurnResult(status="completed", answer="验收通过")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-role",
         snapshot_dir=tmp_path / "branches",
         runner=runner,

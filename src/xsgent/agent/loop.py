@@ -23,13 +23,12 @@ from pydantic import ValidationError  # 校验 subagent 参数
 
 from xsgent.agent.approval import (  # 审批服务、结果与审批记忆
     ApprovalOutcome,
-    ApprovalService,
     approval_rule_for,
     command_prefix,
     is_allowed,
     write_grant_rule_for,
 )
-from xsgent.agent.ask import AskOutcome, AskService  # 交互式提问服务（设计 0019）
+from xsgent.agent.ask import AskOutcome  # 交互式提问服务（设计 0019）
 from xsgent.agent.ask_tool import (  # ask_user 内置提问工具
     ASK_TOOL_NAME,
     ASK_UNAVAILABLE_RESULT,
@@ -39,7 +38,7 @@ from xsgent.agent.ask_tool import (  # ask_user 内置提问工具
     build_ask_options,
     format_ask_result,
 )
-from xsgent.agent.auto_review import AutoReviewHook, AutoReviewRuntime
+from xsgent.agent.auto_review import AutoReviewHook
 from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_DEPTH_EXCEEDED,
     BRANCH_LIST_TOOL,
@@ -50,10 +49,6 @@ from xsgent.agent.branch import (  # 统一分支协作引擎（设计 0017）
     BRANCH_STOP_TOOL,
     BRANCH_TOOL_NAMES,
     BRANCH_WAIT_TOOL,
-    DEFAULT_MAX_ACTIVE_ROUTERS,
-    DEFAULT_MAX_IDLE_BRANCHES,
-    DEFAULT_ROUTER_DEBOUNCE_MS,
-    DEFAULT_ROUTER_EFFORT,
     FACTS_READ_TOOL,
     SIGNAL_EMIT_TOOL,
     TRUNK_NOTE,
@@ -108,7 +103,6 @@ from xsgent.agent.context_snapshots import default_context_snapshot_store
 from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、钩子契约
 from xsgent.agent.file_state_view import FileHintProjector
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
-    DEFAULT_GOAL_MAX_ROUNDS,
     DEFAULT_GOAL_NO_PROGRESS_LIMIT,
     GoalEvaluationError,
     GoalStatus,
@@ -218,24 +212,8 @@ from xsgent.attachments import (
     build_user_content,
 )
 from xsgent.config import (  # 默认上下文预算、压缩保留量、轮数与分支限制
-    DEFAULT_BRANCH_DEFAULT_CONTEXT,
-    DEFAULT_BRANCH_PRUNE_POLICY,
-    DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS,
-    DEFAULT_BRANCH_ROUTER_ENABLED,
-    DEFAULT_BRANCH_VERIFIER_MAX_TURNS,
-    DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS,
     DEFAULT_BRANCH_VERIFIER_TOKEN_LIMIT,
-    DEFAULT_MAX_ACTIVE_BRANCHES,
-    DEFAULT_MAX_ACTIVE_SUBAGENTS,
-    DEFAULT_MAX_BRANCH_DEPTH,
-    DEFAULT_MAX_CONTEXT_TOKENS,
-    DEFAULT_MAX_PARALLEL_TOOLS,
-    DEFAULT_MAX_SUBAGENT_DEPTH,
-    DEFAULT_MAX_TURNS,
-    DEFAULT_STRUCTURED_MAX_ATTEMPTS,
-    DEFAULT_SUBAGENT_INHERIT_MCP,
     DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
-    PermissionRuleConfig,
     RuntimePolicy,
 )
 from xsgent.errors import classify_error  # 工具异常三分类（可重试/不可重试/需要人工介入)
@@ -1172,17 +1150,31 @@ class Agent:
         callbacks: AgentCallbacks | None = None,
         branch_context: BranchContext | None = None,
     ) -> Agent:
-        """0038 A1 canonical 工厂：直接走强类型内部初始化，不再经由 88 参 kwargs 转发。"""
+        """canonical 强类型运行时工厂：唯一生产装配入口。"""
+        return cls(
+            deps=deps,
+            options=options,
+            callbacks=callbacks,
+            branch_context=branch_context,
+        )
+
+    def __init__(
+        self,
+        *,
+        deps: AgentDependencies,
+        options: AgentOptions | None = None,
+        callbacks: AgentCallbacks | None = None,
+        branch_context: BranchContext | None = None,
+    ) -> None:
+        """0038 38-A4b 单一强类型构造器（已彻底删除 87 参旧 __init__）。"""
         from xsgent.agent.runtime_config import AgentCallbacks, AgentOptions, BranchContext
 
-        inst = cls.__new__(cls)
-        inst._init_from_runtime(
+        self._init_from_runtime(
             deps=deps,
             options=options if options is not None else AgentOptions(),
             callbacks=callbacks if callbacks is not None else AgentCallbacks(),
             branch_context=branch_context if branch_context is not None else BranchContext(),
         )
-        return inst
 
     def _init_from_runtime(
         self,
@@ -1416,258 +1408,6 @@ class Agent:
         self._turn_edited_paths: list[str] = []
         self._last_edit_at: float | None = None
         self._last_verify_at: float | None = None
-
-    def __init__(
-        self,
-        *,
-        llm: LLM,  # 模型客户端（测试时可换成假对象）
-        registry: ToolRegistry,  # 工具注册表
-        approval_service: ApprovalService,  # 审批服务（按会话策略分发）
-        auto_review: AutoReviewRuntime | None = None,  # 实验性 auto 预设的 LLM 评审器运行时
-        ask_service: AskService | None = None,  # 交互式提问服务（None 视为不支持）
-        max_turns: int = DEFAULT_MAX_TURNS,  # 单个回合最多调用模型多少次，防止无限循环
-        max_budget_usd: float | None = None,  # 本次运行累计已知 USD 费用熔断而非账单硬上限
-        model_price: Any | None = None,  # 当前模型价格表，用于累计本回合费用
-        subagent_max_turns: int | None = None,  # 一次性子代理单回合上限（None 继承 max_turns）
-        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,  # 上下文预算（估算/真实 Token）
-        compact_keep_tokens: int | None = None,  # 压缩后保留原文量；None 按上下文预算比例计算
-        auto_compact: bool = True,  # 接近预算时是否自动压缩历史
-        compact_llm: LLM | None = None,  # 上下文压缩用的模型客户端（默认同主循环）
-        context_budget_for: Callable[[str | None], int] | None = None,  # 按模型名查上下文预算
-        judge_llm: LLM | None = None,  # /goal 评估器用的模型客户端（默认同主循环）
-        goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS,  # 单个目标最多自动推进轮数
-        max_branch_depth: int | None = None,  # 统一分支引擎最大嵌套深度
-        max_active_branches: int | None = None,  # 同时活跃分支槽位上限
-        max_idle_branches: int = DEFAULT_MAX_IDLE_BRANCHES,  # 零 token idle 分支 LRU 上限
-        branch_max_turns: int | None = None,  # 单分支单轮上限
-        branch_timeout_seconds: float | None = None,  # 单分支超时上限（秒）
-        branch_model: str | None = None,  # 分支默认模型
-        branch_reasoning_effort: str | None = None,  # 分支默认思考强度
-        branch_default_context: ContextMode = DEFAULT_BRANCH_DEFAULT_CONTEXT,  # type: ignore[assignment]
-        branch_inherit_mcp: bool | None = None,  # 分支默认是否继承外部 MCP
-        branch_router_enabled: bool = DEFAULT_BRANCH_ROUTER_ENABLED,
-        branch_router_model: str | None = None,
-        branch_router_effort: str | None = DEFAULT_ROUTER_EFFORT,
-        branch_max_active_routers: int = DEFAULT_MAX_ACTIVE_ROUTERS,
-        branch_router_debounce_ms: int = DEFAULT_ROUTER_DEBOUNCE_MS,
-        branch_prune_policy: PrunePolicy = DEFAULT_BRANCH_PRUNE_POLICY,  # type: ignore[assignment]
-        branch_verifier_timeout_seconds: float | None = None,  # verifier 单轮超时上限（秒）
-        branch_verifier_max_turns: int | None = None,  # verifier 单轮最大步数
-        branch_verifier_token_limit: int | None = None,  # verifier 单轮 token 上限（0/None 关闭）
-        branch_require_review_items: bool = DEFAULT_BRANCH_REQUIRE_REVIEW_ITEMS,  # 是否强制逐条举证
-        policy: RuntimePolicy | None = None,  # 设计 0030：回合不可变策略快照
-        worktree_post_apply_cmd: str | None = None,  # worktree_apply 后的组合验证命令
-        branch_engine: BranchEngine | None = None,  # 树内共享的统一分支引擎
-        branch_id: str = "trunk",  # 当前执行者在分支树中的 ID
-        context_soft_limit: int | None = None,  # 仅用于提前压缩，不改变硬窗口
-        branch_role_kind: RoleKind = "trunk",  # 工具可见性角色
-        max_subagent_depth: int | None = None,  # 兼容旧参数名 -> max_branch_depth
-        max_active_subagents: int | None = None,  # 兼容旧参数名 -> max_active_branches
-        subagent_timeout_seconds: float | None = None,  # 兼容旧参数名 -> branch_timeout_seconds
-        subagent_model: str | None = None,  # 兼容旧参数名 -> branch_model
-        subagent_reasoning_effort: str | None = None,  # 兼容旧参数名 -> branch_reasoning_effort
-        subagent_inherit_mcp: bool | None = None,  # 兼容旧参数名 -> branch_inherit_mcp
-        max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS,  # 并发只读工具上限（信号量）
-        defer_builtin_tools: bool = False,  # 按需延迟暴露低频内置工具与空闲控制面工具
-        defer_tool_groups: tuple[str, ...] = (),  # 设计 0030：按组试验延迟暴露
-        permission_rules: Sequence[PermissionRuleConfig] = (),  # 统一有序权限规则表
-        output_schema: dict[str, Any] | None = None,  # 最终回答的 JSON Schema（可选）
-        structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS,  # 结构化输出最多尝试次数
-        agent_label: str = "main",  # 审批等事件里的执行者来源标签
-        model: str | None = None,  # 当前执行者使用的模型名（用于子代理继承/切换）
-        reasoning_effort: str | None = None,  # 当前执行者生效的思考强度（子代理可继承/覆盖）
-        llm_factory: Callable[[str], LLM] | None = None,  # 按模型名创建客户端的工厂（向后兼容）
-        llm_effort_factory: Callable[[str, str | None], LLM] | None = None,  # 按 (模型, 强度) 创建
-        effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]]
-        | None = None,  # 按模型目录校验思考强度并在不支持时回退
-        live_effort_getter: Callable[[Session], tuple[str | None, str | None]] | None = None,
-        on_effort_changed: Callable[[str | None], None] | None = None,
-        model_pool: ModelPool | None = None,  # 树内共享的模型客户端池（子代理继承）
-        extra_prompt_notes: Sequence[str] = (),  # 扩展（插件/skill）追加的系统提示词片段
-        mcp_prompt_notes: Mapping[str, str] | None = None,  # MCP 服务器说明（按服务器名索引）
-        take_interjections: Callable[[], Sequence[str | InboxEnvelope]] | None = None,
-        hard_steer_event: asyncio.Event | None = None,  # 硬转向取消信号（设计 0017 §4.1）
-        on_envelope_injected: Callable[[InboxEnvelope, int], None] | None = None,
-        on_step_action: Callable[[int, str, str, str], None] | None = None,
-        checkpoints: bool = False,  # 每个用户回合开始前给工作区打 git 检查点（H9）
-        features: AgentFeatures | None = None,  # 专家、skill、钩子（扩展层装配，子代理继承）
-        instruction_cleaning: InstructionCleaning | None = None,  # 过长项目指令清洗（None 关闭）
-        cleaning_llm: LLM | None = None,  # 清洗用的模型客户端（默认同主循环）
-        web_digest_llm: LLM | None = None,  # web_digest 裁剪用模型客户端（默认同主循环）
-        web_digest_model: str | None = None,  # web_digest 裁剪用模型名（用于记账）
-        supports_vision: bool | None = None,  # 模型是否支持识图（False 时降级图片块，None 透传）
-        on_text: OnText = _ignore_text,  # 流式文本回调
-        on_reasoning: OnReasoning = _ignore_reasoning,  # 推理模型思考过程回调
-        on_tool_call: OnToolCall = _ignore_tool_call,  # 工具调用展示回调
-        on_tool_result: OnToolResult = _ignore_tool_result,  # 工具结果展示回调
-        on_usage: OnUsage = _ignore_usage,  # Token 用量回调
-        on_notice: OnNotice = _ignore_notice,  # 提示信息回调
-        on_status: OnStatus = _ignore_status,  # 阶段/工具状态回调
-        on_activity: OnActivity | None = None,  # 细分活动回调（工具/阶段切换）
-        on_step_start: OnStepStart | None = None,  # 模型请求前：估算上行 token 与是否估算
-        on_step_update: OnStepUpdate | None = None,  # 流式期间：估算下行 token 与是否估算
-        on_step_usage: OnStepUsage | None = None,  # 模型调用结束：真实用量与本步耗时
-        on_schedules_changed: Callable[[], None] | None = None,  # schedule 工具变更后即时通知
-    ) -> None:
-        """旧关键字构造兼容层：单向归一化为强类型对象后委托给 ``_init_from_runtime``。"""
-        from xsgent.agent.runtime_config import (
-            AgentCallbacks,
-            AgentDependencies,
-            AgentOptions,
-            BranchContext,
-            BranchOptions,
-            ContextOptions,
-            TurnLimits,
-        )
-
-        resolved_branch_depth = (
-            max_branch_depth
-            if max_branch_depth is not None
-            else (
-                max_subagent_depth
-                if max_subagent_depth is not None
-                else max(DEFAULT_MAX_BRANCH_DEPTH, DEFAULT_MAX_SUBAGENT_DEPTH)
-            )
-        )
-        resolved_active_branches = (
-            max_active_branches
-            if max_active_branches is not None
-            else (
-                max_active_subagents
-                if max_active_subagents is not None
-                else max(DEFAULT_MAX_ACTIVE_BRANCHES, DEFAULT_MAX_ACTIVE_SUBAGENTS)
-            )
-        )
-        resolved_timeout = float(
-            branch_timeout_seconds
-            if branch_timeout_seconds is not None
-            else (
-                subagent_timeout_seconds
-                if subagent_timeout_seconds is not None
-                else DEFAULT_SUBAGENT_TIMEOUT_SECONDS
-            )
-        )
-        resolved_inherit_mcp = (
-            branch_inherit_mcp
-            if branch_inherit_mcp is not None
-            else (
-                subagent_inherit_mcp
-                if subagent_inherit_mcp is not None
-                else DEFAULT_SUBAGENT_INHERIT_MCP
-            )
-        )
-        resolved_verifier_timeout = float(
-            branch_verifier_timeout_seconds
-            if branch_verifier_timeout_seconds is not None
-            else DEFAULT_BRANCH_VERIFIER_TIMEOUT_SECONDS
-        )
-        resolved_verifier_turns = (
-            branch_verifier_max_turns
-            if branch_verifier_max_turns is not None
-            else DEFAULT_BRANCH_VERIFIER_MAX_TURNS
-        )
-        self._init_from_runtime(
-            deps=AgentDependencies(
-                llm=llm,
-                registry=registry,
-                approval_service=approval_service,
-                ask_service=ask_service,
-                auto_review=auto_review,
-                compact_llm=compact_llm,
-                judge_llm=judge_llm,
-                cleaning_llm=cleaning_llm,
-                web_digest_llm=web_digest_llm,
-                web_digest_model=web_digest_model,
-                instruction_cleaning=instruction_cleaning,
-                features=features,
-                model_pool=model_pool,
-                llm_factory=llm_factory,
-                llm_effort_factory=llm_effort_factory,
-                effort_resolver=effort_resolver,
-                live_effort_getter=live_effort_getter,
-                context_budget_for=context_budget_for,
-            ),
-            options=AgentOptions(
-                model=model,
-                reasoning_effort=reasoning_effort,
-                agent_label=agent_label,
-                limits=TurnLimits(
-                    max_turns=max_turns,
-                    goal_max_rounds=goal_max_rounds,
-                    max_budget_usd=max_budget_usd,
-                    model_price=model_price,
-                    max_parallel_tools=max_parallel_tools,
-                    structured_max_attempts=structured_max_attempts,
-                    output_schema=output_schema,
-                ),
-                context=ContextOptions(
-                    max_context_tokens=max_context_tokens,
-                    compact_keep_tokens=compact_keep_tokens,
-                    auto_compact=auto_compact,
-                    supports_vision=supports_vision,
-                    context_soft_limit=context_soft_limit,
-                    extra_prompt_notes=extra_prompt_notes,
-                    mcp_prompt_notes=mcp_prompt_notes if mcp_prompt_notes is not None else {},
-                ),
-                branch=BranchOptions(
-                    max_branch_depth=resolved_branch_depth,
-                    max_active_branches=resolved_active_branches,
-                    max_idle_branches=max_idle_branches,
-                    branch_max_turns=(
-                        branch_max_turns if branch_max_turns is not None else subagent_max_turns
-                    ),
-                    branch_timeout_seconds=resolved_timeout,
-                    branch_model=branch_model if branch_model is not None else subagent_model,
-                    branch_reasoning_effort=(
-                        branch_reasoning_effort
-                        if branch_reasoning_effort is not None
-                        else subagent_reasoning_effort
-                    ),
-                    branch_default_context=branch_default_context,
-                    branch_inherit_mcp=resolved_inherit_mcp,
-                    branch_router_enabled=branch_router_enabled,
-                    branch_router_model=branch_router_model,
-                    branch_router_effort=branch_router_effort,
-                    branch_max_active_routers=branch_max_active_routers,
-                    branch_router_debounce_ms=branch_router_debounce_ms,
-                    branch_prune_policy=branch_prune_policy,
-                    branch_verifier_timeout_seconds=resolved_verifier_timeout,
-                    branch_verifier_max_turns=resolved_verifier_turns,
-                    branch_verifier_token_limit=branch_verifier_token_limit,
-                    branch_require_review_items=branch_require_review_items,
-                ),
-                policy=policy,
-                worktree_post_apply_cmd=worktree_post_apply_cmd,
-                defer_builtin_tools=defer_builtin_tools,
-                defer_tool_groups=defer_tool_groups,
-                permission_rules=permission_rules,
-                checkpoints=checkpoints,
-            ),
-            callbacks=AgentCallbacks(
-                on_text=on_text,
-                on_reasoning=on_reasoning,
-                on_tool_call=on_tool_call,
-                on_tool_result=on_tool_result,
-                on_usage=on_usage,
-                on_notice=on_notice,
-                on_status=on_status,
-                on_activity=on_activity,
-                on_step_start=on_step_start,
-                on_step_update=on_step_update,
-                on_step_usage=on_step_usage,
-                on_effort_changed=on_effort_changed,
-                on_schedules_changed=on_schedules_changed,
-                take_interjections=take_interjections,
-                on_envelope_injected=on_envelope_injected,
-                on_step_action=on_step_action,
-            ),
-            branch_context=BranchContext(
-                branch_engine=branch_engine,
-                branch_id=branch_id,
-                branch_role_kind=branch_role_kind,
-                hard_steer_event=hard_steer_event,
-            ),
-        )
 
     def _record_llm_attempts(
         self,

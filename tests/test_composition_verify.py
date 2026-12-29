@@ -8,8 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _runtime_factories import make_agent
+
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.session import SessionStore
@@ -143,7 +144,7 @@ async def test_agent_worktree_apply_emits_composition_telemetry(tmp_path: Path) 
     _prepared_worktree(repo)
     sessions = SessionStore(tmp_path / "sessions")
     session = sessions.create(cwd=repo)
-    agent = Agent(
+    agent = make_agent(
         llm=object(),  # type: ignore[arg-type]
         registry=ToolRegistry(repo),
         approval_service=ApprovalService(session, []),
@@ -193,7 +194,7 @@ async def test_agent_uses_same_policy_for_successful_composition(
     session = SessionStore(tmp_path / "sessions").create(cwd=repo)
     provider = cast(SandboxProvider, object())
     registry = ToolRegistry(repo, provider=provider)
-    agent = Agent(
+    agent = make_agent(
         llm=object(),  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session, []),

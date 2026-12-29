@@ -10,9 +10,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.loop import Agent
 from xsgent.agent.mcp_discovery import (
     CALL,
     DEFERRED_TOOL_GROUPS,
@@ -337,7 +337,7 @@ async def test_agent_claim_gate_blocks_without_extra_turns(
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
     llm = _GateLLM()
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -368,7 +368,7 @@ def test_delivery_gate_accepts_cpp_make_verification_after_edit(tmp_path: Path) 
 
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _GateLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -415,7 +415,7 @@ async def test_delivery_gate_prompt_is_language_agnostic(
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
     llm = _GateLLM()
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

@@ -10,11 +10,11 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import BaseModel, SecretStr
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.goal import GoalStatus
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import ApprovalPolicy, PermissionState, SandboxMode
 from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.session import SessionStore, TurnClaim
@@ -131,7 +131,7 @@ async def test_normal_turn_claim_finish_pairs_by_id_and_uses_type(tmp_path: Path
         approval=ApprovalPolicy.NEVER,
     )
     llm = _ScriptedLLM("完成")
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=ToolRegistry(tmp_path, confine_to_root=False),
         approval_service=ApprovalService(session=session, responders=[]),
@@ -409,7 +409,7 @@ async def test_goal_multi_round_claims_once_and_never_self_recovers(tmp_path: Pa
             _turn_events('{"verdict": "met", "reason": "两轮都完成了"}'),
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, main),
         judge_llm=cast(LLM, judge),
         registry=registry,
@@ -458,7 +458,7 @@ async def test_previous_dangling_claim_recovered_before_new_turn_claim(tmp_path:
     assert reloaded.active_turn_claim is not None
     llm = _ScriptedLLM("新完成")
     notices: list[str] = []
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=ToolRegistry(tmp_path, confine_to_root=False),
         approval_service=ApprovalService(session=reloaded, responders=[]),
@@ -565,7 +565,7 @@ async def test_cancelled_turn_closes_claim_as_cancelled(tmp_path: Path) -> None:
         approval=ApprovalPolicy.NEVER,
     )
     llm = _HangingLLM()
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=ToolRegistry(tmp_path, confine_to_root=False),
         approval_service=ApprovalService(session=session, responders=[]),
@@ -595,7 +595,7 @@ async def test_failed_turn_closes_claim_as_failed(tmp_path: Path) -> None:
         sandbox=SandboxMode.DANGER_FULL_ACCESS,
         approval=ApprovalPolicy.NEVER,
     )
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _TurnLLM([RuntimeError("boom")])),
         registry=ToolRegistry(tmp_path, confine_to_root=False),
         approval_service=ApprovalService(session=session, responders=[]),

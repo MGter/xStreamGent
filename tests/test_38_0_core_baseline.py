@@ -283,3 +283,15 @@ async def test_38_0_golden_trace_cancellation_closes_stream_cleanly(tmp_path: Pa
         m.get("role") == "assistant" and m.get("content") == "halfway"
         for m in session.messages
     )
+
+
+def test_38_0_single_typed_constructors_enforced() -> None:
+    """防回归守卫：Agent/BranchEngine.__init__ 仅允许强类型边界对象，禁止扁平参数回潮。"""
+    import inspect
+
+    from xsgent.agent.branch.engine import BranchEngine
+
+    agent_params = [p for p in inspect.signature(Agent.__init__).parameters if p != "self"]
+    branch_params = [p for p in inspect.signature(BranchEngine.__init__).parameters if p != "self"]
+    assert agent_params == ["deps", "options", "callbacks", "branch_context"]
+    assert branch_params == ["limits", "review_policy", "bindings"]

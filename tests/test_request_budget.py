@@ -10,11 +10,11 @@ from typing import Any, cast
 
 import httpx2
 import pytest
+from _runtime_factories import make_agent
 from openai import APIConnectionError, APIStatusError
 from pydantic import SecretStr
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
 from xsgent.config import RuntimePolicy, Settings
@@ -541,7 +541,7 @@ async def test_agent_records_llm_attempt_event_and_policy_kwargs(
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
     fake = _GuardFakeLLM()
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

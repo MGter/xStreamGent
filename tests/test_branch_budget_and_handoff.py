@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import SecretStr
 
 from xsgent.agent.approval import ApprovalService
@@ -20,7 +21,6 @@ from xsgent.agent.branch.handoff import (
     build_manifest,
     verify_manifest,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.toolchain.lease import TaskLeaseManager
 from xsgent.agent.tools import build_default_registry
@@ -334,7 +334,7 @@ async def test_branch_budget_integration_emits_events_and_handoff(
     store = SessionStore(tmp_path / "sessions")
     session = store.create(cwd=tmp_path)
     policy = RuntimePolicy(branch_budget_mode=mode)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _BudgetLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

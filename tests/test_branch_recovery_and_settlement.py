@@ -10,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from _runtime_factories import make_agent
+
 from xsgent.agent import background
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.branch.handoff import (
@@ -18,7 +20,7 @@ from xsgent.agent.branch.handoff import (
     build_manifest,
     verify_manifest,
 )
-from xsgent.agent.loop import Agent, settle_branch_writers
+from xsgent.agent.loop import settle_branch_writers
 from xsgent.agent.session import SessionStore
 from xsgent.agent.toolchain.lease import TaskLeaseManager
 from xsgent.agent.tools import build_default_registry
@@ -274,7 +276,7 @@ async def test_branch_budget_renewal_and_short_cap(tmp_path: Path, monkeypatch: 
         branch_budget_extension_seconds=600,
         branch_budget_hard_cap_seconds=4,
     )
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _RenewLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

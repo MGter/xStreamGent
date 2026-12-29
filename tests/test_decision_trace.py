@@ -8,12 +8,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_branch_engine
 from test_auto_review import _FakeLLM, _NextRecorder, _request, _runtime
 from test_branch_router import _route_json, _RouterFakeLLM
 from test_goal import JudgeLLM, _llm
 
 from xsgent.agent.auto_review import AutoReviewHook
-from xsgent.agent.branch import BranchEngine, BranchSpec, SignalRouter
+from xsgent.agent.branch import BranchSpec, SignalRouter
 from xsgent.agent.goal import GoalEvaluationError, evaluate_goal
 from xsgent.agent.session import Session, SessionStore
 from xsgent.agent.tool_pipeline import ToolGateDecision
@@ -85,7 +86,7 @@ async def test_router_budget_and_failure(tmp_path: Path) -> None:
             raise RuntimeError("PRIVATE")
         return _route_json(), TokenUsage(total_tokens=10)
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         snapshot_dir=tmp_path / "branches",
         runner=runner,
         token_budget=10,

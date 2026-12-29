@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.context import ROLLING_COMPACT_MARKER, build_request_messages
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
 from xsgent.llm import LLM, AssistantTurn, StreamEvent, TextDelta, ToolCall, TurnComplete
@@ -154,7 +154,7 @@ async def test_read_dedup_subrange_and_path_scoped_write_invalidation(
         ]
     )
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, llm),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

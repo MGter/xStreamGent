@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
+from _runtime_factories import make_agent, make_branch_engine
+
+from xsgent.agent.branch import BranchSpec, BranchTurnResult
 from xsgent.agent.compaction import needs_auto_compaction
 from xsgent.agent.loop import compose_system_prompt
 from xsgent.agent.session import Session
@@ -83,7 +85,7 @@ async def test_shared_facts_and_filtered_wait(tmp_path: Path) -> None:
         await finish.wait()
         return BranchTurnResult(status="completed", answer="完成")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "session" / "branches",
         runner=runner,
@@ -133,7 +135,6 @@ async def test_shared_facts_and_filtered_wait(tmp_path: Path) -> None:
 async def test_tool_call_delta_splits_reasoning_and_generation_ms(tmp_path: Path) -> None:
     from typing import cast
 
-    from xsgent.agent.loop import Agent
     from xsgent.llm import (
         LLM,
         AssistantTurn,
@@ -172,7 +173,7 @@ async def test_tool_call_delta_splits_reasoning_and_generation_ms(tmp_path: Path
 
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, StreamLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

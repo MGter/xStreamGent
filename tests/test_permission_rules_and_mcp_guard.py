@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import BaseModel
 
 from xsgent.agent.approval import (
@@ -19,7 +20,6 @@ from xsgent.agent.approval import (
     ApprovalResponder,
     ApprovalService,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import (
     ApprovalPolicy,
     PermissionState,
@@ -367,7 +367,7 @@ async def test_read_only_never_denies_trusted_non_readonly_mcp_tool(tmp_path: Pa
     )
     call = ToolCall("c1", "mcp__srv__write", json.dumps({"value": "x"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="拒绝了")])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=ApprovalService(session, []),
@@ -392,7 +392,7 @@ async def test_read_only_ask_escalates_trusted_non_readonly_mcp_tool(tmp_path: P
     responder = _responder(requests, [ApprovalOutcome.ALLOWED_ONCE])
     call = ToolCall("c1", "mcp__srv__write", json.dumps({"value": "x"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了")])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=ApprovalService(session, [responder]),
@@ -420,7 +420,7 @@ async def test_read_only_not_bypassed_by_historical_workspace_write_memory(
     service = ApprovalService(session, [responder])
     call = ToolCall("c1", "mcp__srv__write", json.dumps({"value": "x"}))
 
-    first = Agent(
+    first = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[call]), _turn(text="一次")])),
         registry=registry,
         approval_service=service,
@@ -430,7 +430,7 @@ async def test_read_only_not_bypassed_by_historical_workspace_write_memory(
 
     session.permission = PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK)
     second_call = ToolCall("c2", "mcp__srv__write", json.dumps({"value": "y"}))
-    second = Agent(
+    second = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[second_call]), _turn(text="二次")])),
         registry=registry,
         approval_service=service,
@@ -470,7 +470,7 @@ async def test_read_only_allows_read_only_mcp_tool_and_cancel_settles_cancelled(
     session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.NEVER))
     call = ToolCall("c1", "mcp__srv__search", json.dumps({"value": "x"}))
     scripted = ScriptedLLM([_turn(tool_calls=[call])])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=ApprovalService(session, []),
@@ -498,7 +498,7 @@ async def test_plugin_source_is_treated_as_external_under_read_only(tmp_path: Pa
     denied_session = _session(
         tmp_path, PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.NEVER)
     )
-    denied_agent = Agent(
+    denied_agent = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[call]), _turn(text="拒绝")])),
         registry=registry,
         approval_service=ApprovalService(denied_session, []),
@@ -508,7 +508,7 @@ async def test_plugin_source_is_treated_as_external_under_read_only(tmp_path: Pa
 
     requests: list[ApprovalRequest] = []
     ask_session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK))
-    ask_agent = Agent(
+    ask_agent = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[call]), _turn(text="允许")])),
         registry=registry,
         approval_service=ApprovalService(
@@ -543,7 +543,7 @@ async def test_last_match_wins_allow_then_deny(tmp_path: Path) -> None:
         raise AssertionError(f"不应弹审批：{request.tool_name}")
 
     scripted = ScriptedLLM([_turn(tool_calls=calls), _turn(text="完成")])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=ApprovalService(session, [unexpected]),
@@ -570,7 +570,7 @@ async def test_deny_rule_with_star_mode_blocks_danger_and_writes_paired_audit(
         json.dumps({"path": "blocked.txt", "content": "no"}),
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="完成")])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -602,7 +602,7 @@ async def test_ask_rule_overrides_trust_and_approval_memory(tmp_path: Path) -> N
     )
     service = ApprovalService(session, [responder])
     call = ToolCall("c1", "mcp__srv__op", json.dumps({"value": "x"}))
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(
             ScriptedLLM(
                 [
@@ -633,7 +633,7 @@ async def test_allow_rule_does_not_bypass_escalation_or_read_only_sandbox(
     requests: list[ApprovalRequest] = []
     session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.ASK))
     call = ToolCall("c1", "mcp__srv__write", json.dumps({"value": "x"}))
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[call]), _turn(text="完成")])),
         registry=registry,
         approval_service=ApprovalService(
@@ -657,7 +657,7 @@ async def test_allow_rule_does_not_bypass_escalation_or_read_only_sandbox(
         json.dumps({"path": "readonly.txt", "content": "x"}),
     )
     write_scripted = ScriptedLLM([_turn(tool_calls=[write_call]), _turn(text="完成")])
-    write_agent = Agent(
+    write_agent = make_agent(
         llm=_llm(write_scripted),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(sandbox_session, []),
@@ -684,7 +684,7 @@ async def test_allow_rule_does_not_bypass_escalation_or_read_only_sandbox(
             }
         ),
     )
-    esc_agent = Agent(
+    esc_agent = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[esc_call]), _turn(text="完成")])),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(
@@ -707,7 +707,7 @@ async def test_builtin_early_return_tools_obey_permission_rules(tmp_path: Path) 
     # deny：内置早返回的 todo_write 不会修改清单
     deny_session = _session(tmp_path)
     deny_scripted = ScriptedLLM([_turn(tool_calls=[todo_call]), _turn(text="完成")])
-    deny_agent = Agent(
+    deny_agent = make_agent(
         llm=_llm(deny_scripted),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(deny_session, []),
@@ -720,7 +720,7 @@ async def test_builtin_early_return_tools_obey_permission_rules(tmp_path: Path) 
     # ask：强制进入审批，拒绝后不执行
     ask_requests: list[ApprovalRequest] = []
     ask_session = _session(tmp_path)
-    ask_agent = Agent(
+    ask_agent = make_agent(
         llm=_llm(ScriptedLLM([_turn(tool_calls=[todo_call]), _turn(text="完成")])),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(
@@ -736,7 +736,7 @@ async def test_builtin_early_return_tools_obey_permission_rules(tmp_path: Path) 
     branch_call = ToolCall("b1", "branch_list", "{}")
     branch_scripted = ScriptedLLM([_turn(tool_calls=[branch_call]), _turn(text="完成")])
     branch_session = _session(tmp_path)
-    branch_agent = Agent(
+    branch_agent = make_agent(
         llm=_llm(branch_scripted),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(branch_session, []),
@@ -794,7 +794,7 @@ async def test_deferred_mcp_and_builtin_calls_resolve_before_permission_rules(
             _turn(text="完成"),
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=ApprovalService(session, []),
@@ -825,7 +825,7 @@ async def test_subagent_inherits_permission_rules_and_read_only_guard(
     parent_session = _stored_session(
         tmp_path, PermissionState(SandboxMode.READ_ONLY, ApprovalPolicy.NEVER)
     )
-    parent = Agent(
+    parent = make_agent(
         llm=_llm(ScriptedLLM([_turn(text="空闲")])),
         registry=registry,
         approval_service=ApprovalService(parent_session, []),

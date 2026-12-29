@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from click.testing import CliRunner
 from pydantic import SecretStr
 
@@ -322,7 +323,7 @@ def _agent(
     notices: list[str] | None = None,
     **kwargs: Any,
 ) -> Agent:
-    return Agent(
+    return make_agent(
         llm=_llm(main),
         judge_llm=_llm(judge),
         registry=build_default_registry(tmp_path),
@@ -977,7 +978,7 @@ async def test_goal_check_command_decides_without_judge(tmp_path: Path) -> None:
             _turn(text="好了"),
         ]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(main),
         judge_llm=_llm(ScriptedLLM([])),  # 评估模型不应被调用
         registry=build_default_registry(tmp_path),

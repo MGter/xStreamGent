@@ -11,12 +11,13 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 from openai import AsyncOpenAI
 from pydantic import SecretStr
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.kernel import ContextPipeline, SecurityGate, ToolRuntime, WorkspaceState
-from xsgent.agent.loop import Agent, AgentError
+from xsgent.agent.loop import AgentError
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.sandbox_linux import SandboxExecutionPolicy
 from xsgent.agent.session import SessionStore
@@ -116,7 +117,7 @@ async def test_read_dedup_is_not_failure_signal(tmp_path: Path) -> None:
         ]
         + [AssistantTurn(content="done")]
     )
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -232,7 +233,7 @@ def test_non_python_configs_change_snapshot_and_comparability(tmp_path: Path) ->
 async def test_final_answer_over_budget_is_preserved_but_not_success(tmp_path: Path) -> None:
     session = SessionStore(tmp_path / "sessions").create(tmp_path)
     fake = _ScriptedModel([AssistantTurn(content="done")], TokenUsage(10000, 5000, 15000))
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, fake),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

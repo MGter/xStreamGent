@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent
 from click.testing import CliRunner
 from pydantic import SecretStr
 
@@ -212,7 +213,7 @@ def _make_agent(
     defer_builtin_tools: bool = True,
     on_schedules_changed: Any = None,
 ) -> Agent:
-    return Agent(
+    return make_agent(
         llm=object(),  # type: ignore[arg-type]
         registry=ToolRegistry(tmp_path),
         approval_service=ApprovalService(_make_session("sess_dummy", tmp_path)),

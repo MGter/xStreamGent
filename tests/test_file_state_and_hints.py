@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.context import estimate_tokens
@@ -18,7 +19,6 @@ from xsgent.agent.file_state_view import (
     FileStateEntry,
     project_file_hints,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import FileStateTracker, ToolError, ToolRegistry, build_default_registry
 from xsgent.config import RuntimePolicy
@@ -205,7 +205,7 @@ async def test_agent_file_hints_and_tool_metadata(
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _HintLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -273,7 +273,7 @@ async def test_read_tool_executed_has_range_and_continuation_metadata(tmp_path: 
                 return
             yield TurnComplete(AssistantTurn("完成"))
 
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _ReadLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

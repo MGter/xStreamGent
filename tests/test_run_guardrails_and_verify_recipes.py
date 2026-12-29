@@ -6,10 +6,11 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from _runtime_factories import make_agent
 from pydantic import BaseModel
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.loop import Agent, AgentError
+from xsgent.agent.loop import AgentError
 from xsgent.agent.scheduler import ScheduleTask
 from xsgent.agent.session import Session
 from xsgent.agent.tools import Tool, ToolRegistry
@@ -65,7 +66,7 @@ async def test_agent_budget_exceeded_stops_gracefully(tmp_path: Path) -> None:
     price = ModelPrice(model="fake", input_per_million=10.0, output_per_million=20.0)
     llm = _LoopingLLM(prompt_tokens=10_000, completion_tokens=5_000)
 
-    agent = Agent(
+    agent = make_agent(
         llm=llm,  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),
@@ -90,7 +91,7 @@ async def test_agent_max_turns_override(tmp_path: Path) -> None:
 
     registry.register(Tool(name="echo", description="echo", args_model=_EchoArgs, handler=_echo))
     llm = _LoopingLLM()
-    agent = Agent(
+    agent = make_agent(
         llm=llm,  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),

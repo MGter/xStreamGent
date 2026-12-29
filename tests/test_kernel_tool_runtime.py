@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from _runtime_factories import make_agent
+
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.kernel import SecurityGate, ToolRuntime, WorkspaceState
 from xsgent.agent.permissions import SandboxMode
@@ -259,7 +261,7 @@ async def test_agent_settlement_uses_structured_status_not_command_text(
     from dataclasses import replace
     from typing import cast
 
-    from xsgent.agent.loop import Agent, RepeatGuard
+    from xsgent.agent.loop import RepeatGuard
     from xsgent.agent.settlement import ToolBatchSettlement, ToolCallState
     from xsgent.agent.tools import ToolContext
     from xsgent.llm import LLM
@@ -275,7 +277,7 @@ async def test_agent_settlement_uses_structured_status_not_command_text(
     tools["run_command"] = replace(tools["run_command"], handler=run_failed)
     registry.replace_tools(tools)
     session = SessionStore(tmp_path / "sessions").create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, object()), registry=registry,
         approval_service=ApprovalService(session, []), branch_router_enabled=False,
     )

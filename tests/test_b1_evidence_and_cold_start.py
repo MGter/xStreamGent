@@ -7,16 +7,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+from _runtime_factories import make_agent, make_branch_engine
+
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.branch import (
     AcceptanceItem,
-    BranchEngine,
     BranchSpec,
     BranchTurnResult,
     EvidenceLedger,
     describe_task_boundary,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.permissions import PermissionState, SandboxMode
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
@@ -50,7 +50,7 @@ async def test_engine_spawn_prompt_includes_task_boundary(tmp_path: Path) -> Non
         prompts.append(prompt)
         return BranchTurnResult(status="completed", answer="完成")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -159,7 +159,7 @@ def test_evidence_reuse_rejects_dirty_tree(tmp_path: Path) -> None:
 
 def test_engine_share_and_reuse_evidence(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
-    engine = BranchEngine(parent_session_id="root", root=tmp_path)
+    engine = make_branch_engine(parent_session_id="root", root=tmp_path)
     handle = SimpleNamespace(current_run_id="run-9")
     record = engine.share_evidence(
         cast(Any, handle), path="a.txt", ref="read_file:c9", line_range=(1, 1)
@@ -291,7 +291,7 @@ async def test_tool_order_stable_and_revoked_tools_not_exposed(
     monkeypatch.setenv("XSGENT_HOME", str(tmp_path / "home"))
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _NoopLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

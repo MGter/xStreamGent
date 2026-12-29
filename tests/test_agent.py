@@ -10,6 +10,7 @@ from pathlib import Path  # 临时工作目录类型
 from typing import Any, cast  # Any=任意类型；cast=类型检查器断言
 
 import pytest  # 测试框架
+from _runtime_factories import make_agent
 from pydantic import BaseModel  # 测试工具参数
 
 from xsgent.agent.approval import (
@@ -18,7 +19,7 @@ from xsgent.agent.approval import (
     ApprovalService,
 )
 from xsgent.agent.context import estimate_messages_tokens  # 估算上下文 Token
-from xsgent.agent.loop import Agent, AgentError  # 被测类与错误类型
+from xsgent.agent.loop import AgentError  # 被测类与错误类型
 from xsgent.agent.permissions import (  # 权限状态
     ApprovalPolicy,
     PermissionState,
@@ -134,7 +135,7 @@ async def test_executes_tool_then_returns_final_answer(tmp_path: Path) -> None:
     tool_calls_seen: list[ToolCall] = []
     tool_results_seen: list[str] = []
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -249,7 +250,7 @@ async def test_denied_approval_skips_tool_and_tells_model(tmp_path: Path) -> Non
     session = _session(tmp_path)
     service, _ = _service(session, ApprovalOutcome.REJECTED)
 
-    agent = Agent(llm=_llm(scripted), registry=registry, approval_service=service)
+    agent = make_agent(llm=_llm(scripted), registry=registry, approval_service=service)
     answer = await agent.run(session, "写一个文件")
 
     assert answer == "好的，没有写入。"
@@ -270,7 +271,7 @@ async def test_tool_failure_is_sent_back_to_model(tmp_path: Path) -> None:
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -299,7 +300,7 @@ async def test_multiple_tool_calls_in_one_turn(tmp_path: Path) -> None:
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -321,7 +322,7 @@ async def test_unknown_tool_is_reported_without_approval(tmp_path: Path) -> None
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -340,7 +341,7 @@ async def test_max_turns_raises_agent_error(tmp_path: Path) -> None:
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -367,7 +368,7 @@ async def test_unexpected_tool_exception_is_returned_to_model(
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -391,7 +392,7 @@ async def test_read_only_denies_write_without_asking(tmp_path: Path) -> None:
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY))
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -413,7 +414,7 @@ async def test_read_only_allows_read_file(tmp_path: Path) -> None:
     registry = build_default_registry(tmp_path)
     session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY))
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -437,7 +438,7 @@ async def test_danger_full_access_skips_approval(tmp_path: Path) -> None:
         tmp_path, PermissionState(SandboxMode.DANGER_FULL_ACCESS, ApprovalPolicy.NEVER)
     )
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=registry,
         approval_service=_forbidden_service(session),
@@ -467,7 +468,7 @@ async def test_never_approval_policy_rejects_without_asking(tmp_path: Path) -> N
         tmp_path,
         PermissionState(SandboxMode.WORKSPACE_WRITE, ApprovalPolicy.NEVER),
     )
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -496,7 +497,7 @@ async def test_usage_is_recorded_and_reported(tmp_path: Path) -> None:
         seen.append((turn_usage, total_usage))
 
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -513,7 +514,7 @@ async def test_session_history_is_reused_across_runs(tmp_path: Path) -> None:
     """同一个会话跑两次：第二次请求能看到第一轮的问答历史。"""
     scripted = ScriptedLLM([_turn(text="第一次回答"), _turn(text="第二次回答")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -554,7 +555,7 @@ async def test_context_trim_notice_while_session_keeps_history(tmp_path: Path) -
     current_user = cast(Any, {"role": "user", "content": "第二次问题"})
     budget = estimate_messages_tokens([system_message, current_user])
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -578,7 +579,7 @@ async def test_messages_are_persisted_with_session_store(tmp_path: Path) -> None
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
     scripted = ScriptedLLM([_turn(text="持久化回答")])
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -613,7 +614,7 @@ async def test_escalation_allowed_once_writes_outside_workspace(tmp_path: Path) 
     session = _session(workspace)
     service, approvals = _service(session, ApprovalOutcome.ALLOWED_ONCE)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(workspace),
         approval_service=service,
@@ -654,7 +655,7 @@ async def test_escalation_does_not_persist_to_next_call(tmp_path: Path) -> None:
     session = _session(workspace)
     service, approvals = _service(session, ApprovalOutcome.ALLOWED_ONCE)
 
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(workspace),
         approval_service=service,
@@ -684,7 +685,7 @@ async def test_read_only_escalation_to_workspace_write(tmp_path: Path) -> None:
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
     session = _session(tmp_path, PermissionState(SandboxMode.READ_ONLY))
     service, approvals = _service(session, ApprovalOutcome.ALLOWED_ONCE)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=service,
@@ -713,7 +714,7 @@ async def test_invalid_escalation_pair_is_rejected_without_approval(
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="参数不对。")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -741,7 +742,7 @@ async def test_escalation_to_same_or_narrower_mode_is_noop(tmp_path: Path) -> No
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -762,7 +763,7 @@ async def test_escalation_fields_follow_sandbox_mode_in_schema(tmp_path: Path) -
     ):
         scripted = ScriptedLLM([_turn(text="ok")])
         session = _session(tmp_path, state)
-        agent = Agent(
+        agent = make_agent(
             llm=_llm(scripted),
             registry=build_default_registry(
                 tmp_path,
@@ -795,7 +796,7 @@ async def test_status_events_follow_thinking_tool_and_responding(
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="文件不存在。")])
     session = _session(tmp_path)
     events: list[tuple[StatusPhase, str]] = []
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -830,7 +831,7 @@ async def test_status_events_include_approval_wait(tmp_path: Path) -> None:
     session = _session(tmp_path)
     service, requests = _service(session, ApprovalOutcome.ALLOWED_ONCE)
     events: list[tuple[StatusPhase, str]] = []
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=service,
@@ -862,7 +863,7 @@ async def test_repeated_identical_calls_warn_then_stop(tmp_path: Path) -> None:
     variants = ['{"path": "a.txt"}', '{ "path":"a.txt" }']
     scripted = ScriptedLLM([_turn(tool_calls=[call(i, variants[i % 2])]) for i in range(1, 6)])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -890,7 +891,7 @@ async def test_repeat_counter_resets_on_different_call(tmp_path: Path) -> None:
     ]
     scripted = ScriptedLLM([*turns, _turn(text="完成")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -930,7 +931,7 @@ async def test_adjacent_read_only_calls_run_concurrently(tmp_path: Path) -> None
     ]
     scripted = ScriptedLLM([_turn(tool_calls=calls), _turn(text="好了")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted), registry=registry, approval_service=_forbidden_service(session)
     )
     assert await agent.run(session, "并发读") == "好了"
@@ -946,7 +947,7 @@ async def test_interjection_injected_before_next_request(tmp_path: Path) -> None
     call = ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="好")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -975,7 +976,7 @@ async def test_repeated_read_is_deduplicated_until_file_changes(tmp_path: Path) 
     )
     session = _session(tmp_path)
     session.set_permission("danger-full-access")
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -1013,7 +1014,7 @@ async def test_hooks_block_tool_and_stop_continues(tmp_path: Path) -> None:
     call = ToolCall(id="c1", name="read_file", arguments='{"path": "a.txt"}')
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="第一次"), _turn(text="第二次")])
     session = _session(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -1108,7 +1109,7 @@ async def test_auto_preset_low_review_allows_write_and_audits(tmp_path: Path) ->
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
     session, events = _stored_session(tmp_path, _auto_state())
     review_llm = _ReviewLLM("low")
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path, confine_to_root=False),
         approval_service=_forbidden_service(session),
@@ -1139,7 +1140,7 @@ async def test_auto_preset_medium_requires_approval_and_ignores_memory(
     session, _events = _stored_session(tmp_path, _auto_state())
     session.approval_rules.append("write_file")  # 预先记住也不能绕过评审
     service, requests = _service(session, ApprovalOutcome.ALLOWED_ONCE)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path, confine_to_root=False),
         approval_service=service,
@@ -1161,7 +1162,7 @@ async def test_auto_preset_medium_rejected_does_not_execute(tmp_path: Path) -> N
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="被拒绝了。")])
     session, _events = _stored_session(tmp_path, _auto_state())
     service, _requests = _service(session, ApprovalOutcome.REJECTED)
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path, confine_to_root=False),
         approval_service=service,
@@ -1181,7 +1182,7 @@ async def test_auto_preset_high_denies_without_executing(tmp_path: Path) -> None
     )
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="被拒绝了。")])
     session, events = _stored_session(tmp_path, _auto_state())
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path, confine_to_root=False),
         approval_service=_forbidden_service(session),
@@ -1215,7 +1216,7 @@ async def test_auto_preset_without_reviewer_fails_closed(tmp_path: Path) -> None
         ]
     )
     session, _events = _stored_session(tmp_path, _auto_state())
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path, confine_to_root=False),
         approval_service=_forbidden_service(session),
@@ -1238,7 +1239,7 @@ async def test_non_auto_preset_skips_reviewer(tmp_path: Path) -> None:
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="写好了。")])
     session, _events = _stored_session(tmp_path, PermissionState())
     review_llm = _ReviewLLM("high")
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=_forbidden_service(session),
@@ -1260,7 +1261,7 @@ async def test_permission_rule_deny_beats_auto_review(tmp_path: Path) -> None:
     scripted = ScriptedLLM([_turn(tool_calls=[call]), _turn(text="被规则拒绝。")])
     session, _events = _stored_session(tmp_path, _auto_state())
     review_llm = _ReviewLLM("low")
-    agent = Agent(
+    agent = make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path, confine_to_root=False),
         approval_service=_forbidden_service(session),

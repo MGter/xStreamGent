@@ -18,11 +18,11 @@ from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+from _runtime_factories import make_agent, make_branch_engine
 from pydantic import BaseModel
 
 from xsgent.agent.approval import ApprovalService
 from xsgent.agent.branch import (
-    BranchEngine,
     BranchHandle,
     BranchSpec,
     BranchTurnResult,
@@ -30,7 +30,6 @@ from xsgent.agent.branch import (
     SignalRouter,
     load_graph_events,
 )
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import Session, create_child_session
 from xsgent.agent.tools import Tool, ToolContext, ToolRegistry
 from xsgent.agent.worktrees import WorktreeStore
@@ -169,7 +168,7 @@ async def test_e2e_multi_host_triage_hot_injects_and_marks_stale(tmp_path: Path)
         )
 
     router_llm = _RouterFakeLLM(router_handler)
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root-e2e",
         trunk_goal="定位多机业务丢包根因",
         snapshot_dir=tmp_path / "branches",
@@ -245,7 +244,7 @@ async def test_e2e_multi_host_triage_hot_injects_and_marks_stale(tmp_path: Path)
         child_session = create_child_session(root_session, label="h2-kern")
         reg = ToolRegistry(tmp_path)
         reg.register(Tool("probe", "探测", _ProbeArgs, _probe, read_only=True))
-        agent = Agent(
+        agent = make_agent(
             llm=cast(Any, _AgentStepLLM(on_llm)),
             registry=reg,
             approval_service=ApprovalService(child_session),
@@ -334,7 +333,7 @@ async def test_router_independent_slots_when_branch_pool_is_full(tmp_path: Path)
         await gate.wait()
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         snapshot_dir=tmp_path / "branches",
         max_active_branches=2,
         runner=runner,
@@ -405,7 +404,7 @@ async def test_debounce_priority_anti_loop_short_circuit_and_cooldown(tmp_path: 
             await gate.wait()
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         snapshot_dir=tmp_path / "branches",
         max_active_branches=2,
         runner=runner,
@@ -570,7 +569,7 @@ async def test_prune_policies_preserve_worktree_and_snapshot_fork_is_readonly(
             TokenUsage(total_tokens=50),
         )
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         trunk_messages_provider=lambda: parent_messages,
         snapshot_dir=tmp_path / "branches",
         prune_policy="auto_stop",
@@ -658,7 +657,7 @@ async def test_router_failure_degrades_safely_and_accounts_budget(tmp_path: Path
         await gate.wait()
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         snapshot_dir=tmp_path / "branches",
         token_budget=200,  # 足够跑完 3 种异常路径（第 1 次耗 100 tokens）；超限前置拦截另行验证
         runner=runner,

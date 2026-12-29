@@ -10,13 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 from pydantic import SecretStr
 
 from xsgent.agent import web_fetch, web_search
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.branch.engine import BranchEngine
 from xsgent.agent.branch.models import BranchSpec, InboxEnvelope
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import Session
 from xsgent.agent.tools import (
     ToolError,
@@ -418,7 +417,7 @@ async def test_turn_end_guard_waits_and_injects_before_final_answer(
         ]
     )
     session = Session(id="sess-guard", created_at="now", cwd=str(tmp_path), model="test-model")
-    agent = Agent(
+    agent = make_agent(
         llm=llm,  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),
@@ -442,7 +441,7 @@ async def test_branch_async_result_routes_only_to_branch_inbox(tmp_path: Path) -
     from xsgent.agent.branch.engine import BranchTurnResult
 
     gate = asyncio.Event()
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="parent-1",
         trunk_goal="测试归属隔离",
         trunk_messages_provider=lambda: [],
@@ -466,7 +465,7 @@ async def test_branch_async_result_routes_only_to_branch_inbox(tmp_path: Path) -
     registry = build_default_registry(tmp_path, web_search=_ds_config())
     branch_session = Session(id="sess-branch", created_at="now", cwd=str(tmp_path))
     trunk_session = Session(id="sess-trunk", created_at="now", cwd=str(tmp_path))
-    branch_agent = Agent(
+    branch_agent = make_agent(
         llm=_ScriptedLLM([]),  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(branch_session),
@@ -474,7 +473,7 @@ async def test_branch_async_result_routes_only_to_branch_inbox(tmp_path: Path) -
         branch_id=handle.snapshot.branch_id,
         take_interjections=handle.drain_inbox,
     )
-    trunk_agent = Agent(
+    trunk_agent = make_agent(
         llm=_ScriptedLLM([]),  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(trunk_session),
@@ -542,7 +541,7 @@ async def test_cancel_and_stale_request_id_dropped(tmp_path: Path) -> None:
     assert delivered == []
 
     # 校验过期 request_id 信封被 Agent._inject_interjections 丢弃
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="parent-stale",
         trunk_goal="测试跨回合隔离",
         trunk_messages_provider=lambda: [],
@@ -569,7 +568,7 @@ async def test_cancel_and_stale_request_id_dropped(tmp_path: Path) -> None:
     registry = build_default_registry(tmp_path, web_search=_ds_config())
     llm = _ScriptedLLM([AssistantTurn(content="ok")])
     session = Session(id="sess-stale", created_at="now", cwd=str(tmp_path), model="test-model")
-    agent = Agent(
+    agent = make_agent(
         llm=llm,  # type: ignore[arg-type]
         registry=registry,
         approval_service=ApprovalService(session),

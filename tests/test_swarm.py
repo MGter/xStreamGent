@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 
 from xsgent.agent.branch import (
     BRANCH_DEPENDENCY_INVALID,
@@ -52,7 +53,7 @@ async def test_dag_depends_on_handoff_and_failure_cascade(tmp_path: Path) -> Non
             return BranchTurnResult(status="failed", error="boom")
         return BranchTurnResult(status="completed", answer=f"ok:{handle.snapshot.branch_id}")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,
@@ -101,7 +102,7 @@ async def test_branch_name_validation_and_duplicate_conflict(tmp_path: Path) -> 
         del handle, prompt, seed_messages
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,
@@ -159,7 +160,7 @@ async def test_verify_loop_reject_resumes_and_approves(tmp_path: Path) -> None:
         worker_runs += 1
         return BranchTurnResult(status="completed", answer=f"attempt-{worker_runs}")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,
@@ -195,7 +196,7 @@ async def test_facts_ledger_dedup_and_summary_truncation(tmp_path: Path) -> None
         del handle, prompt, seed_messages
         return BranchTurnResult(status="completed", answer="ok")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "sess" / "branches",
         runner=runner,
@@ -230,7 +231,6 @@ async def test_agent_read_only_blocks_worktree_branch_and_apply(tmp_path: Path) 
     import json
 
     from xsgent.agent.approval import ApprovalService
-    from xsgent.agent.loop import Agent
     from xsgent.agent.permissions import PermissionState
     from xsgent.agent.session import Session
     from xsgent.llm import ToolCall
@@ -241,7 +241,7 @@ async def test_agent_read_only_blocks_worktree_branch_and_apply(tmp_path: Path) 
         cwd=str(tmp_path),
         permission=PermissionState.from_preset("read-only"),
     )
-    agent = Agent(
+    agent = make_agent(
         llm=object(),  # type: ignore[arg-type]
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

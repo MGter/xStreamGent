@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import click
 import pytest
+from _runtime_factories import make_agent
 from pydantic import ValidationError
 
 from xsgent.agent.approval import ApprovalService
@@ -177,7 +178,7 @@ def _make_agent(
         kwargs["on_status"] = on_status
     if on_activity is not None:
         kwargs["on_activity"] = on_activity
-    return Agent(
+    return make_agent(
         llm=_llm(scripted),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),

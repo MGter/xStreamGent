@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from _runtime_factories import make_agent, make_branch_engine
 
 from xsgent.agent.approval import ApprovalService
-from xsgent.agent.branch import BranchEngine, BranchSpec, BranchTurnResult
+from xsgent.agent.branch import BranchSpec, BranchTurnResult
 from xsgent.agent.branch.run_trace import RunTrace, normalize_cancel_reason
-from xsgent.agent.loop import Agent
 from xsgent.agent.session import SessionStore
 from xsgent.agent.tools import build_default_registry
 from xsgent.agent.verification.claims import evaluate_claim_check
@@ -31,7 +31,7 @@ async def test_engine_run_trace_and_first_terminal_wins(tmp_path: Path) -> None:
         await asyncio.sleep(3600)
         return BranchTurnResult(status="completed", answer="never")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -81,7 +81,7 @@ async def test_resident_wake_gets_new_run_id(tmp_path: Path) -> None:
     async def runner(handle: Any, prompt: str, messages: list[Any]) -> BranchTurnResult:
         return BranchTurnResult(status="completed", answer="完成")
 
-    engine = BranchEngine(
+    engine = make_branch_engine(
         parent_session_id="root",
         snapshot_dir=tmp_path / "branches",
         runner=runner,
@@ -134,7 +134,7 @@ async def test_turn_cancel_records_user_stop_fields(tmp_path: Path) -> None:
     """用户停止时 turn/completed 写入 cancel_reason、cancel_source 与事件 v1 字段。"""
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _HangLLM()),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -162,7 +162,7 @@ async def test_claim_checked_bypass_and_verified_confirmed(tmp_path: Path) -> No
     """完成宣称旁路记录：未验证为 insufficient，验证通过为 confirmed，且不存原文片段。"""
     store = SessionStore(tmp_path / "sessions")
     session = store.create(tmp_path)
-    agent = Agent(
+    agent = make_agent(
         llm=cast(LLM, _ClaimLLM(session)),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session, []),
@@ -192,7 +192,7 @@ async def test_claim_checked_bypass_and_verified_confirmed(tmp_path: Path) -> No
     assert "snippet" not in row
 
     session2 = store.create(tmp_path)
-    agent2 = Agent(
+    agent2 = make_agent(
         llm=cast(
             LLM,
             _ClaimLLM(
