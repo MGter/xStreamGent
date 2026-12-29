@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import sys
 import tempfile
 import threading
 import uuid
@@ -488,8 +489,26 @@ class WorktreeStore:
 
     # Lock order: merge queue -> Git common-dir lifecycle -> writer lease
     # metadata. The short metadata lock is never held across a model call.
+    @staticmethod
+    def _local_writer_host_identity() -> str | None:
+        # A hostname is not proof that a PID belongs to this process namespace
+        # (shared filesystems, containers, hostname reuse). Only support the
+        # narrow Linux same-boot/same-PID-namespace recovery case.
+        if sys.platform != "linux":
+            return None
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+            namespace = Path("/proc/self/ns/pid").stat().st_ino
+            if boot and namespace:
+                return f"linux-boot:{boot}:pidns:{namespace}"
+        except OSError:
+            pass
+        return None
+
     def _writer_manager(self, repo: Repo) -> WriterLeaseManager:
-        return WriterLeaseManager(self._git_common_dir(repo))
+        return WriterLeaseManager(
+            self._git_common_dir(repo), host_id=self._local_writer_host_identity(),
+        )
 
     def _writer_scope(self, wt_id: str) -> str:
         if not wt_id or wt_id in (".", "..") or "/" in wt_id or "\\" in wt_id:
@@ -654,6 +673,107 @@ class WorktreeStore:
                     raise WorktreeError(ERR_BAD_STATE, "验收工作树尚未完成提交")
                 self.candidate_writer_generation(rec.id, rec.head_commit)
             return rec
+
+    def writer_recovery(
+        self, wt_id: str, *, expected_generation: int | None = None,
+        expected_head: str | None = None, expected_workspace_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Diagnose, or reconcile only a proven pre-launch local crash.
+
+        No running/draining writer is certified by PID disappearance: descendants
+        could still be writing. A prepared record is durable before launch;
+        production never starts its worker before transitioning to running.
+        """
+        repo = self._require_repo()
+        with self._workspace_apply_lock(repo):
+            record = self.resolve(wt_id)
+            self._assert_record_path(record)
+            lease = self.writer_lease(record.id)
+            if lease is None:
+                raise WorktreeError(ERR_BAD_STATE, "不存在可核对的写者租约")
+            reasons: list[str] = []
+            if record.state not in (
+                "active", "committed", "conflict", "merged", "pending_settlement",
+                "recovery_required",
+            ):
+                reasons.append("worktree_state_unverifiable")
+            if not (
+                lease.phase == "prepared" or (
+                    lease.phase == "pending_settlement"
+                    and lease.recovery_reason == "prepared_writer_exit_proven"
+                )
+            ):
+                reasons.append("writer_may_have_launched")
+            local_identity = self._local_writer_host_identity()
+            if local_identity is None or lease.owner_host != local_identity:
+                reasons.append("owner_host_or_pid_namespace_unverifiable")
+            elif lease.owner_pid is None or lease.owner_pid <= 0:
+                reasons.append("owner_pid_missing")
+            else:
+                try:
+                    os.kill(lease.owner_pid, 0)
+                except ProcessLookupError:
+                    pass  # same boot and namespace, original PID absent
+                except OSError:
+                    reasons.append("owner_exit_unverifiable")
+                else:
+                    reasons.append("owner_pid_still_present")
+            if lease.known_child_pids:
+                reasons.append("possible_child_writers")
+            root = Path(record.path)
+            if not root.is_dir():
+                raise WorktreeError(ERR_BAD_STATE, "工作树目录不存在，保留现场")
+            wt_repo = Repo(root)
+            head = wt_repo.run("rev-parse", "--verify", "HEAD", isolate=True).strip()
+            dirty = wt_repo.run("status", "--porcelain", "-uall", isolate=True).strip()
+            digest = compute_snapshot(root)
+            if head != lease.base_commit:
+                reasons.append("checkout_head_changed")
+            if dirty:
+                reasons.append("checkout_not_clean")
+            result = {
+                "id": record.id, "writer_phase": lease.phase,
+                "writer_generation": lease.fencing_generation, "head": head,
+                "workspace_digest": digest, "recoverable": not reasons, "reasons": reasons,
+                "reconciled": False,
+                "next_action": (
+                    "仅 prepared 且同一 Linux 启动及 PID 命名空间的退出证据充分可恢复，"
+                    "其它写者须保留现场，不支持强制解锁"
+                ),
+            }
+            expected = (expected_generation, expected_head, expected_workspace_digest)
+            if all(item is None for item in expected):
+                return result
+            if any(item is None for item in expected) or reasons or expected != (
+                lease.fencing_generation, head, digest,
+            ):
+                raise WorktreeError(
+                    ERR_BAD_STATE, "恢复证据不足或诊断快照已变化，拒绝解除租约", data=result,
+                )
+            manager = self._writer_manager(repo)
+            scope = self._writer_scope(record.id)
+            # Mark the proven pre-launch fact durably, so a crash during this
+            # metadata-only recovery may be safely rechecked. Never reset files.
+            manager.transition_phase(
+                scope, fencing_generation=lease.fencing_generation,
+                new_phase="pending_settlement", recovery_reason="prepared_writer_exit_proven",
+            )
+            record.state = "active"
+            record.verification_state = None
+            record.composition_check = None
+            record.last_error = "recovered_prelaunch_requires_finish_and_reverify"
+            self._save(record)
+            settled = manager.reconcile_pending_settlement(
+                scope, expected_head=head,
+                current_head=wt_repo.run("rev-parse", "--verify", "HEAD", isolate=True).strip(),
+                expected_workspace_digest=digest, current_workspace_digest=compute_snapshot(root),
+                writer_exit_verified=True, action="reverify",
+            )
+            return {
+                **result, "writer_phase": settled.phase,
+                "writer_generation": settled.fencing_generation, "reconciled": True,
+                "next_action": "通过新分支复用工作树，重新结算和验收；旧验收结论不可复用",
+            }
 
     def _find_repo_optional(self) -> Repo | None:
         base = self._explicit_repo_root or self.root

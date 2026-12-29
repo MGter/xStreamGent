@@ -86,6 +86,14 @@ def test_actual_worktree_process_crash_never_allows_cleanup_or_reentry(tmp_path:
     ):
         with pytest.raises(WorktreeError):
             action()
+    diagnosis = restored.writer_recovery(record.id)
+    assert not diagnosis["recoverable"] and "writer_may_have_launched" in diagnosis["reasons"]
+    with pytest.raises(WorktreeError):
+        restored.writer_recovery(
+            record.id, expected_generation=diagnosis["writer_generation"],
+            expected_head=diagnosis["head"],
+            expected_workspace_digest=diagnosis["workspace_digest"],
+        )
     restored.prune()
     assert (Path(record.path) / "a.txt").read_text(encoding="utf-8") == "orphaned change\n"
 
@@ -292,3 +300,75 @@ async def test_cancel_during_real_branch_writer_acquisition_quarantines_generati
     finally:
         released.set()
         await agent.aclose()
+
+
+
+def _die_before_launch(root: str, wt_id: str) -> None:
+    import os
+
+    class CrashBeforeRun(WorktreeStore):
+        def _reopen_locked(self, *args: Any, **kwargs: Any):
+            # acquire_writer_run has durably written prepared; it cannot have
+            # returned the running lease to the Agent yet.
+            os._exit(17)
+
+    CrashBeforeRun(Path(root)).acquire_writer_run(
+        wt_id, session_id="crash-before-launch", branch_id="b", run_id="prelaunch",
+    )
+
+
+def test_cli_recovery_only_accepts_proven_prelaunch_dead_writer(tmp_path: Path) -> None:
+    import json
+
+    from click.testing import CliRunner
+
+    from xsgent.cli import main
+
+    if WorktreeStore._local_writer_host_identity() is None:
+        pytest.skip("same Linux boot and PID namespace proof not available")
+    repo, _ = _repo(tmp_path)
+    store = WorktreeStore(repo)
+    record = store.create("prepared")
+    proc = multiprocessing.get_context("spawn").Process(
+        target=_die_before_launch, args=(str(repo), record.id),
+    )
+    proc.start()
+    try:
+        proc.join(15)
+        assert proc.exitcode == 17
+    finally:
+        if proc.is_alive():
+            proc.kill()
+            proc.join(5)
+    cmd = ["worktree", "recovery", record.id, "--cwd", str(repo), "--json"]
+    runner = CliRunner()
+    diagnosis = runner.invoke(main, cmd)
+    assert diagnosis.exit_code == 0, diagnosis.output
+    data = json.loads(diagnosis.output)["data"]
+    assert data["writer_phase"] == "prepared" and data["recoverable"] is True
+    assert store.writer_lease(record.id).phase == "prepared"  # diagnostic is read-only
+
+    fields = [
+        "--expected-generation", str(data["writer_generation"]),
+        "--expected-head", data["head"],
+        "--expected-workspace-digest", data["workspace_digest"],
+    ]
+    # A change after diagnosis prevents recovery and no lease is cleared.
+    extra = Path(record.path) / "outside.txt"
+    extra.write_text("untracked\n", encoding="utf-8")
+    changed = runner.invoke(main, [*cmd, *fields])
+    assert changed.exit_code != 0
+    assert store.writer_lease(record.id).phase == "prepared"
+    extra.unlink()
+    # Refresh expected facts after the modification.
+    data = json.loads(runner.invoke(main, cmd).output)["data"]
+    fields[-1] = data["workspace_digest"]
+    recovered = runner.invoke(main, [*cmd, *fields])
+    assert recovered.exit_code == 0, recovered.output
+    result = json.loads(recovered.output)["data"]
+    assert result["reconciled"] is True
+    lease = store.writer_lease(record.id)
+    assert lease is not None and lease.phase == "settled"
+    assert lease.fencing_generation == data["writer_generation"] + 1
+    assert store.resolve(record.id).state == "active"
+    assert Path(record.path, "a.txt").read_text(encoding="utf-8") == "base\n"

@@ -2569,6 +2569,34 @@ def worktree_status_cmd(worktree_id: str, cwd: Path | None, as_json: bool) -> No
         click.echo(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+@worktree.command("recovery")
+@click.argument("worktree_id")
+@click.option("--expected-generation", type=int, default=None)
+@click.option("--expected-head", default=None)
+@click.option("--expected-workspace-digest", default=None)
+@click.option("--cwd", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option("--json", "as_json", is_flag=True, help="输出统一 JSON 信封。")
+def worktree_recovery_cmd(
+    worktree_id: str, expected_generation: int | None, expected_head: str | None,
+    expected_workspace_digest: str | None, cwd: Path | None, as_json: bool,
+) -> None:
+    """诊断写者租约；仅对证据充分的本机 pre-launch 事务执行显式恢复。"""
+    from xsgent.agent.worktrees import WorktreeError, WorktreeStore
+
+    try:
+        data = WorktreeStore(cwd or Path.cwd()).writer_recovery(
+            worktree_id, expected_generation=expected_generation, expected_head=expected_head,
+            expected_workspace_digest=expected_workspace_digest,
+        )
+    except WorktreeError as exc:
+        _handle_control_error(exc, as_json=as_json)
+        return
+    if as_json:
+        _emit_envelope(data, next_action=data.get("next_action"))
+    else:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+
+
 @worktree.command("diff")
 @click.argument("worktree_id")
 @click.option("--stat", "stat_only", is_flag=True, help="仅输出变更统计。")
