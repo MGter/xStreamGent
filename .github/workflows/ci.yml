@@ -109,6 +109,11 @@ jobs:
             tests/test_git_state.py `
             tests/test_branch_recovery_and_settlement.py `
             tests/test_worktrees.py `
+            tests/test_0042_core_recovery_and_settings_cas.py `
+            tests/test_0043_runtime_economics_and_audit.py `
+            tests/test_audit_export_scope.py `
+            tests/test_audit_redaction_contract.py `
+            tests/test_audit_redact_rules_cas.py `
             tests/test_remote_command.py `
             tests/test_named_keys.py `
             tests/test_model_catalog.py `
