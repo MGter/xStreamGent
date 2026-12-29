@@ -973,7 +973,8 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
             release.set()
             card.get_by_role("button", name="测试搜索", exact=True).wait_for(state="visible")
             page.wait_for_function(
-                "() => !document.querySelector('[data-source-kind=searchSources] .provider-test').disabled"
+                "() => !document.querySelector("
+                "'[data-source-kind=searchSources] .provider-test').disabled"
             )
             assert card.get_by_text("草稿测试通过", exact=True).count() == 0
 
@@ -985,6 +986,7 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
             assert not load_web_search_sources_store().get("sources")
             card.get_by_role("button", name="设为默认", exact=True).click()
             box.get_by_label("启用网页搜索", exact=True).check()
+            add_tavily(box, "Account B", "synthetic-key-B")
 
             # Speech and search share the same settings CAS but independent defaults.
             box.get_by_role("button", name="语音来源", exact=True).click()
@@ -1008,6 +1010,8 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
             speech = load_speech_sources_store()
             assert search["enabled"] and speech["enabled"]
             assert search["sources"][0]["api_key"] == "synthetic-key-A"
+            assert search["sources"][1]["api_key"] == "synthetic-key-B"
+            assert search["default_source_id"] == search["sources"][0]["id"]
             assert speech["sources"][0]["api_key"] == "synthetic-speech-key"
 
             # Stale source edits and typed secrets are kept, never re-applied blindly.
@@ -1037,6 +1041,25 @@ def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
             final = load_web_search_sources_store()
             assert final["sources"][0]["name"] == "Renamed A"
             assert final["sources"][0]["api_key"] == "synthetic-key-A"
+            assert load_speech_sources_store() == speech
+
+            # Deleting the active account must ask before closing the capability;
+            # it may never silently select the second saved account.
+            page.locator('button[data-hint="settings"]').click()
+            box.wait_for(state="visible")
+            box.get_by_role("button", name="搜索来源", exact=True).click()
+            first = box.locator('[data-source-kind="searchSources"] [data-source-id]').first
+            first.get_by_role("button", name="删除", exact=True).click()
+            page.get_by_role("button", name="删除并关闭", exact=True).click()
+            remaining = box.locator('[data-source-kind="searchSources"] [data-source-id]')
+            assert remaining.count() == 1
+            remaining.get_by_role("button", name="清除已保存密钥", exact=True).click()
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            final = load_web_search_sources_store()
+            assert not final["enabled"] and not final["default_source_id"]
+            assert final["sources"][0]["id"] == search["sources"][1]["id"]
+            assert final["sources"][0]["api_key"] == ""
             assert load_speech_sources_store() == speech
             for context in contexts:
                 context.close()

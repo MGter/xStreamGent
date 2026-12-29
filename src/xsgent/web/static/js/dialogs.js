@@ -1203,7 +1203,10 @@ export async function settingsDialog(options = null) {
   }
   // A redacted server snapshot is the only authority for credential references.
   // Never copy write-only values from a GET, even if a malformed server echoes them.
-  const savedSourceProviders = data.providers.map(provider => ({ ...provider, apiKey: "" }));
+  const currentSourceProviders = () => data.providers.map(provider => provider.id === "default"
+    ? { ...provider, baseUrl: data.baseUrl, api: data.api, apiKey: data.apiKey || "" }
+    : provider);
+  const savedSourceProviders = currentSourceProviders().map(provider => ({ ...provider, apiKey: "" }));
   const sourceInitialSerialized = {};
   const hasSearchSourceStore = data.searchSources != null;
   for (const key of SOURCE_STORE_KEYS) {
@@ -1222,7 +1225,7 @@ export async function settingsDialog(options = null) {
   const sourcePanel = (key, presets) => {
     if (!sourcePanels[key]) {
       sourcePanels[key] = sourceEditor(key, data[key], Array.isArray(presets) ? presets : [], {
-        currentProviders: () => data.providers,
+        currentProviders: currentSourceProviders,
         savedProviders: () => savedSourceProviders,
         currentRevision: () => saveOutcomeUnknown ? "" : revision,
         isActive: () => isActiveSettingsDialog(settingsCoord, binding.dialogId),
@@ -2141,8 +2144,10 @@ export async function settingsDialog(options = null) {
       // Credentials are held only in this local draft; wipe after explicit dismissal.
       for (const key of SOURCE_STORE_KEYS) {
         for (const row of (Array.isArray(data[key]?.sources) ? data[key].sources : [])) {
-          row.apiKey = "";
-          row.clearApiKey = false;
+          if (row && typeof row === "object") {
+            row.apiKey = "";
+            row.clearApiKey = false;
+          }
         }
       }
     },

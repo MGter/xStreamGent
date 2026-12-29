@@ -341,6 +341,11 @@ test("source tests bind credentials to saved same-HTTPS origin and never use sta
   assert.throws(() => sourceTestTarget("searchSources", row, saved, [{ ...saved[0], apiKey: "unsaved" }]));
   assert.throws(() => sourceTestTarget("searchSources", row, saved, [{ ...saved[0], enabled: false }]));
   assert.throws(() => sourceTestTarget("searchSources", { ...row, providerRef: "missing" }, saved, []));
+  const defaultProvider = [{ ...saved[0], id: "default" }];
+  assert.equal(sourceTestTarget("searchSources", { ...row, providerRef: "default" }, defaultProvider, defaultProvider).origin, "https://api.example.test");
+  assert.throws(() => sourceTestTarget("searchSources", { ...row, providerRef: "", endpoint: "http://example.test", apiKey: "secret" }, [], []));
+  assert.equal(sourceTestTarget("searchSources", { ...row, providerRef: "", protocol: "searxng", endpoint: "http://localhost:9000", apiKey: "" }, [], []).origin, "http://localhost:9000");
+  assert.throws(() => sourceTestTarget("speechSources", { ...row, protocol: "doubao-asr-realtime", endpoint: "wss://not-official.test" }, [], []));
 });
 
 test("source CAS compound edits cannot be blindly reapplied and explicit fallback disable is dirty", async () => {

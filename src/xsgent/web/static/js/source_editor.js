@@ -39,7 +39,7 @@ export function sourceEditor(kind, store, presets, {
   let controls = [];
   const available = () => !readonly && !busy && !isSaving() && isActive();
   const providerRows = () => currentProviders().filter(item =>
-    item.id !== "default" && item.enabled !== false &&
+    item.enabled !== false &&
       ["openai-chat", "openai-responses", "anthropic"].includes(item.api) &&
       /^https:\/\//i.test(String(item.baseUrl ?? ""))
   );
@@ -201,7 +201,7 @@ export function sourceEditor(kind, store, presets, {
     const operation = speech
       ? (mode === "sample" ? "服务端发送固定 80ms 静音 PCM 样音，不使用麦克风；仅核验识别会话，不衡量识别准确率。" : "服务端建立并关闭实时语音会话，不发送音频、不使用麦克风。")
       : "服务端向该来源发送固定公开词搜索 Python，最多取 1 条结果，不发送当前对话。";
-    const insecure = target.origin.startsWith("http:") ? "\n注意：HTTP 地址未加密，查询或凭据可能明文传输。" : "";
+    const insecure = target.origin.startsWith("http:") ? "\n注意：无密钥 SearXNG 使用 HTTP，查询可能明文传输。" : "";
     if (!await ask(`目标：${target.origin}\n${operation}${insecure}\n请求可能产生厂商费用。确定现在测试未保存草稿？`, "确认测试")) return;
     if (testState.inflight || currentRevision() !== revision || !rows.includes(row)
         || canonicalStringify(normalizeSourceRow(kind, row)) !== snapshot
@@ -250,7 +250,7 @@ export function sourceEditor(kind, store, presets, {
       } catch { validTarget = false; }
       if (validTarget) {
         // Only fields explicitly returned by the safe backend contract; never echo upstream error body.
-        const matches = text(reply?.targetHost).toLowerCase() === target.host;
+        const matches = text(reply?.targetHost).toLowerCase().replace(/^\[|\]$/g, "") === target.host;
         const key = text(target.draft.apiKey);
         const safe = value => {
           const content = text(value);
