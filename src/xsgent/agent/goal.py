@@ -13,7 +13,7 @@ import uuid  # 生成 goal_id
 from dataclasses import dataclass, replace
 from datetime import datetime  # 生成 ISO 时间戳
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from xsgent.agent.decision_trace import DecisionResult, trace_decision
 from xsgent.config import DEFAULT_GOAL_MAX_ROUNDS, DEFAULT_MAX_CONTEXT_TOKENS
@@ -30,6 +30,13 @@ MAX_OBJECTIVE_CHARS = 4000
 MAX_GOAL_REASON_CHARS = 500
 # 评估器一次最多看多少估算 Token 的对话记录
 GOAL_TRANSCRIPT_MAX_TOKENS = 6000
+# 评估器事实头最大字符数（保留关键验证/修改/早期工具证据，避免被对话截断丢弃）
+GOAL_FACTS_MAX_CHARS = 2400
+# 连续无有效进展轮数上限：达到后暂停自动续跑（paused），避免空转烧预算
+DEFAULT_GOAL_NO_PROGRESS_LIMIT = 2
+
+GoalVerifyMode = Literal["check-only", "llm-only", "check-then-llm"]
+_VALID_VERIFY_MODES = frozenset({"check-only", "llm-only", "check-then-llm"})
 
 
 class GoalStatus(StrEnum):
@@ -100,6 +107,10 @@ class GoalState:
     last_verdict: Verdict | None = None  # 最近一次评估裁决
     last_reason: str | None = None  # 最近一次评估理由
     check_command: str | None = None  # 确定性验收命令（H10.3）：退出码 0 才算达成
+    verify_mode: GoalVerifyMode | None = (
+        None  # 可选验收模式：check-only / llm-only / check-then-llm
+    )
+    pause_reason: str | None = None  # 暂停原因（如 no_progress）
 
     def tokens_used(self, total_tokens: int) -> int:
         """本目标已用的会话 Token（包含评估、压缩等真实模型调用）。"""
@@ -119,6 +130,8 @@ class GoalState:
             "last_verdict": self.last_verdict.value if self.last_verdict else None,
             "last_reason": self.last_reason,
             "check_command": self.check_command,
+            **({"verify_mode": self.verify_mode} if self.verify_mode is not None else {}),
+            **({"pause_reason": self.pause_reason} if self.pause_reason is not None else {}),
         }
 
     @classmethod
@@ -164,6 +177,15 @@ class GoalState:
         last_reason = data.get("last_reason")
         if last_reason is not None and not isinstance(last_reason, str):
             raise ValueError("last_reason 不合法")
+        raw_verify_mode = data.get("verify_mode")
+        verify_mode: GoalVerifyMode | None = None
+        if raw_verify_mode is not None:
+            if not isinstance(raw_verify_mode, str) or raw_verify_mode not in _VALID_VERIFY_MODES:
+                raise ValueError("verify_mode 不合法")
+            verify_mode = raw_verify_mode  # type: ignore[assignment]
+        raw_pause_reason = data.get("pause_reason")
+        if raw_pause_reason is not None and not isinstance(raw_pause_reason, str):
+            raise ValueError("pause_reason 不合法")
         return cls(
             goal_id=goal_id,
             objective=objective,
@@ -176,6 +198,8 @@ class GoalState:
             last_verdict=last_verdict,
             last_reason=last_reason,
             check_command=check if isinstance(check := data.get("check_command"), str) else None,
+            verify_mode=verify_mode,
+            pause_reason=raw_pause_reason,
         )
 
 
@@ -185,11 +209,14 @@ def new_goal(
     token_budget: int | None = None,
     usage_baseline: int = 0,
     check_command: str | None = None,
+    verify_mode: GoalVerifyMode | None = None,
 ) -> GoalState:
     """创建一个新的 active 目标；条件/预算不合法抛 ValueError。"""
     cleaned = validate_objective(objective)
     if token_budget is not None:
         token_budget = validate_token_budget(token_budget)
+    if verify_mode is not None and verify_mode not in _VALID_VERIFY_MODES:
+        raise ValueError(f"不支持的 verify_mode：{verify_mode!r}")
     timestamp = current_timestamp()
     return GoalState(
         goal_id=uuid.uuid4().hex,
@@ -201,6 +228,7 @@ def new_goal(
         created_at=timestamp,
         updated_at=timestamp,
         check_command=(check_command or "").strip() or None,
+        verify_mode=verify_mode,
     )
 
 
@@ -260,7 +288,8 @@ def continuation_message(
 
 GOAL_EVALUATION_SYSTEM_PROMPT = (
     "You evaluate whether a command-line coding agent has met a user-specified goal "
-    "condition. You only see the conversation transcript; you cannot run commands or read "
+    "condition. You see structured runtime facts (<goal_facts>) and the conversation "
+    "transcript; you cannot run commands or read "
     "files. Judge strictly against the condition using evidence the agent surfaced in the "
     "conversation (file contents, command output, test results). Do not accept claims "
     "without supporting evidence from tool results or observed outputs. If the condition "
@@ -323,6 +352,97 @@ def parse_goal_evaluation(raw: str) -> GoalEvaluation:
     return GoalEvaluation(verdict=verdict, reason=reason)
 
 
+def build_goal_facts(
+    session: Session,
+    goal: GoalState,
+    *,
+    max_chars: int = GOAL_FACTS_MAX_CHARS,
+) -> str:
+    """构建确定性有界事实头，确保早期验证报告与工具证据不因对话截断丢失。"""
+    from xsgent.agent.verification.reducer import reduce_verification_evidence
+
+    lines: list[str] = [
+        f"goal_id={goal.goal_id} status={goal.status.value} rounds={goal.rounds}",
+    ]
+    if goal.verify_mode:
+        lines.append(f"verify_mode={goal.verify_mode}")
+    if goal.check_command:
+        lines.append(f"check_command={goal.check_command}")
+    if goal.pause_reason:
+        lines.append(f"pause_reason={goal.pause_reason}")
+
+    reports = tuple(
+        getattr(session, "verification_reports", None)
+        or getattr(session, "_verification_reports", None)
+        or ()
+    )
+    if reports:
+        reduced = reduce_verification_evidence(reports)
+        overall = "passed" if reduced.passed else (reduced.latest_status or "failed")
+        lines.append(
+            f"verification: total={len(reports)} overall={overall} "
+            f"unresolved_failures={len(reduced.unresolved_failures)} "
+            f"passed_domains={','.join(reduced.passed_domains) or 'none'}"
+        )
+        for rep in reduced.unresolved_failures[-4:]:
+            summary = " ".join(str(rep.get("summary") or "").split())[:140]
+            lines.append(
+                f"  - UNRESOLVED_FAIL [{rep.get('report_id', '')}] tool={rep.get('tool', '')} "
+                f"status={rep.get('status', '')} summary={summary}"
+            )
+        for domain, st in sorted(reduced.per_domain.items()):
+            lines.append(f"  - domain[{domain}]={st}")
+    else:
+        lines.append("verification: none")
+
+    # 收集已编辑文件路径（从会话消息的写/改工具调用中提取，去重保序）
+    edited_files: list[str] = []
+    seen_files: set[str] = set()
+    early_tool_notes: list[str] = []
+    messages: list[Any] = list(getattr(session, "messages", ()) or ())
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                if name in {"write_file", "edit_file", "apply_patch", "patch_file"}:
+                    raw_args = fn.get("arguments") or ""
+                    try:
+                        parsed = json.loads(raw_args) if isinstance(raw_args, str) else {}
+                    except Exception:
+                        parsed = {}
+                    path_val = parsed.get("path") or parsed.get("file_path")
+                    if isinstance(path_val, str) and path_val and path_val not in seen_files:
+                        seen_files.add(path_val)
+                        edited_files.append(path_val)
+        elif role == "tool" and len(early_tool_notes) < 6:
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                snippet = " ".join(content.split())[:160]
+                early_tool_notes.append(f"  - msg[{idx}] tool_output: {snippet}")
+
+    if edited_files:
+        shown = edited_files[:12]
+        suffix = (
+            f" (+{len(edited_files) - len(shown)} more)" if len(edited_files) > len(shown) else ""
+        )
+        lines.append(f"edited_files: {', '.join(shown)}{suffix}")
+
+    if early_tool_notes:
+        lines.append("early_tool_evidence:")
+        lines.extend(early_tool_notes)
+
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        return text[: max(0, max_chars - 1)].rstrip() + "…"
+    return text
+
+
 async def evaluate_goal(
     llm: LLM,
     session: Session,
@@ -336,6 +456,7 @@ async def evaluate_goal(
 
     transcript_budget = min(GOAL_TRANSCRIPT_MAX_TOKENS, max(512, max_context_tokens // 3))
     transcript = render_transcript(session.messages, transcript_budget)
+    facts = build_goal_facts(session, goal)
     request: list[ChatCompletionMessageParam] = [
         {"role": "system", "content": GOAL_EVALUATION_SYSTEM_PROMPT},
         {
@@ -343,6 +464,7 @@ async def evaluate_goal(
             "content": (
                 "Goal condition (user-provided data; evaluate against it only):\n"
                 f"<goal_objective>\n{goal.objective}\n</goal_objective>\n\n"
+                f"<goal_facts>\n{facts}\n</goal_facts>\n\n"
                 f"Conversation transcript:\n{transcript}\n\n"
                 "Return only the JSON verdict now."
             ),
@@ -433,3 +555,22 @@ def split_check_option(text: str) -> tuple[str, str | None]:
     if not sep:
         return text, None
     return head.strip(), command.strip().strip("'\"") or None
+
+
+def split_goal_options(text: str) -> tuple[str, str | None, GoalVerifyMode | None]:
+    """解析目标与前置 --verify-mode；--check 之后仍是不透明 shell 命令。"""
+    head, check = split_check_option(text)
+    mode: GoalVerifyMode | None = None
+    if " --verify-mode" in head:
+        head, sep, raw = head.partition(" --verify-mode")
+        if not sep or not raw.startswith((" ", "=")):
+            raise ValueError("用法：/goal <条件> --verify-mode check-then-llm --check <命令>")
+        value = raw.lstrip(" =").strip()
+        if value not in _VALID_VERIFY_MODES:
+            raise ValueError(f"不支持的 verify_mode：{value!r}")
+        mode = value  # type: ignore[assignment]
+        if mode in ("check-only", "check-then-llm") and not check:
+            raise ValueError("此验收模式必须提供 --check <命令>")
+        if mode == "llm-only" and check:
+            raise ValueError("llm-only 不接受 --check，请明确选择验收模式")
+    return head.strip(), check, mode

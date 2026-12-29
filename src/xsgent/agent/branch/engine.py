@@ -560,7 +560,7 @@ class BranchEngine:
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         token_budget: int | None = None,
         prune_policy: PrunePolicy = "mark_stale",
-        require_review_items: bool = False,
+        require_review_items: bool = True,
         root: Path | None = None,
         worktree_store: WorktreeStore | None = None,
         runner: BranchRunner | None = None,
@@ -952,6 +952,7 @@ class BranchEngine:
                 self._changed.notify_all()
 
         with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
             self._spawn_bg(_pulse())
 
     async def _notify_async(self) -> None:
@@ -2160,9 +2161,7 @@ class BranchEngine:
                 )
             if approve:
                 bad = [
-                    f"{item.id}={item.verdict}"
-                    for item in item_verdicts
-                    if item.verdict != "pass"
+                    f"{item.id}={item.verdict}" for item in item_verdicts if item.verdict != "pass"
                 ]
                 if bad:
                     raise BranchControlError(
@@ -2170,7 +2169,40 @@ class BranchEngine:
                         f"存在未通过条目（{', '.join(bad)}），不得提交 approve=true",
                         next_action="改为 approve=false 并给出 feedback，或修正后重新验收",
                     )
-        elif target_items and self.require_review_items:
+                _trivial = {
+                    "ok",
+                    "okay",
+                    "pass",
+                    "passed",
+                    "yes",
+                    "lgtm",
+                    "done",
+                    "good",
+                    "fine",
+                    "通过",
+                    "可以",
+                    "没问题",
+                    "已验证",
+                }
+                weak_evidence = [
+                    item.id
+                    for item in item_verdicts
+                    if not item.evidence.strip()
+                    or item.evidence.strip().lower().rstrip(".!。！") in _trivial
+                ]
+                if weak_evidence:
+                    raise BranchControlError(
+                        SIGNAL_INVALID,
+                        (
+                            f"验收条目缺少具体证据（{', '.join(weak_evidence)}），"
+                            "不能以空白或空泛词提交 approve=true"
+                        ),
+                        next_action=(
+                            "为每条验收项提供具体检查依据"
+                            "（如测试名、命令结果、文件/diff 位置或报告引用）"
+                        ),
+                    )
+        elif approve and target_items and self.require_review_items:
             raise BranchControlError(
                 SIGNAL_INVALID,
                 f"该分支定义了验收条目但未提交 items（缺失：{', '.join(target_item_ids)}）",
@@ -2213,6 +2245,12 @@ class BranchEngine:
             "items": [item.to_dict() for item in item_verdicts],
             "diff_lines_total": diff_lines_total,
             "failed_item_count": failed_item_count,
+            "review_items_waived": bool(
+                approve and target_items and not item_verdicts and not self.require_review_items
+            ),
+            "missing_item_ids": (
+                list(target_item_ids) if (target_items and not item_verdicts) else []
+            ),
         }
         self.graph.append("branch/reviewed", **payload)
         self._emit_telemetry("branch/reviewed", payload)
@@ -3364,9 +3402,7 @@ def read_branch_logs_offline(
             content = str(msg.get("content") or "")
             tool_calls = msg.get("tool_calls") or []
             if tool_calls:
-                names = [
-                    str((tc.get("function") or {}).get("name") or "") for tc in tool_calls
-                ]
+                names = [str((tc.get("function") or {}).get("name") or "") for tc in tool_calls]
                 summary = f"[{role}] 调用工具: {', '.join(names)}"
             elif role == "tool":
                 summary = f"[tool] {content[:200]}"
@@ -3384,9 +3420,7 @@ def read_branch_logs_offline(
             summary = json.dumps(entry, ensure_ascii=False)[:260]
         else:
             continue
-        events.append(
-            {"seq": seq, "at": entry.get("at") or "", "kind": etype, "summary": summary}
-        )
+        events.append({"seq": seq, "at": entry.get("at") or "", "kind": etype, "summary": summary})
     next_since = seq
     if tail > 0 and len(events) > tail:
         events = events[-tail:]

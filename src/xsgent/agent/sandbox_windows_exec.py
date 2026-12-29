@@ -76,6 +76,8 @@ ACL_SIZE_INFORMATION_CLASS = 2
 HANDLE_FLAG_INHERIT = 0x1
 STARTF_USESTDHANDLES = 0x100
 CREATE_SUSPENDED = 0x00000004
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -140,6 +142,13 @@ class _STARTUPINFOW(ctypes.Structure):
         ("hStdInput", wintypes.HANDLE),
         ("hStdOutput", wintypes.HANDLE),
         ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", _STARTUPINFOW),
+        ("lpAttributeList", ctypes.c_void_p),
     ]
 
 
@@ -283,7 +292,7 @@ def _setup_apis() -> None:
         wintypes.DWORD,
         ctypes.c_void_p,
         wintypes.LPCWSTR,
-        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.c_void_p,
         ctypes.POINTER(_PROCESS_INFORMATION),
     ]
     _advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
@@ -303,6 +312,25 @@ def _setup_apis() -> None:
         wintypes.DWORD,
     ]
     _kernel32.SetHandleInformation.restype = wintypes.BOOL
+    _kernel32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _kernel32.InitializeProcThreadAttributeList.restype = wintypes.BOOL
+    _kernel32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    _kernel32.UpdateProcThreadAttribute.restype = wintypes.BOOL
+    _kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    _kernel32.DeleteProcThreadAttributeList.restype = None
     _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     _kernel32.SetInformationJobObject.argtypes = [
@@ -785,8 +813,7 @@ def _check_ancestor_descendant_conflict(
             continue
         # 失效持有者也可能留下尚未恢复的标签，父子重叠一律等待恢复。
         raise _SetupError(
-            f"目录 {path} 与尚未结算的事务目录 {other_path} 存在父子重叠，"
-            "已拒绝并发修改完整性标签"
+            f"目录 {path} 与尚未结算的事务目录 {other_path} 存在父子重叠，已拒绝并发修改完整性标签"
         )
 
 
@@ -816,9 +843,7 @@ def acquire_integrity_label(
     owner_ctime = create_time_fn(owner_pid)
     tx_file = _tx_path(path)
     with _il_registry_lock():
-        _check_ancestor_descendant_conflict(
-            path, alive_fn=alive_fn, create_time_fn=create_time_fn
-        )
+        _check_ancestor_descendant_conflict(path, alive_fn=alive_fn, create_time_fn=create_time_fn)
         record = _read_tx_record(path, alive_fn=alive_fn, create_time_fn=create_time_fn)
         if record is not None and record.get("state") == "RECOVERY_REQUIRED":
             raise _SetupError(f"目录存在待恢复完整性标签事务：{path}")
@@ -1054,8 +1079,10 @@ def _child_std_handles() -> tuple[int | None, int | None, int | None]:
         handle = int(raw) if raw is not None else None
         if handle is not None and not _valid_handle(handle):
             handle = None
-        if handle is not None:
-            _kernel32.SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+        if handle is not None and not _kernel32.SetHandleInformation(
+            handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT
+        ):
+            raise _win_error("设置标准句柄继承属性失败")
         handles.append(handle)
     return handles[0], handles[1], handles[2]
 
@@ -1080,6 +1107,9 @@ def _validate_root(path: Path) -> Path:
         raise _SetupError(f"可写根不存在：{path}")
     if path.is_symlink() or path.is_junction():
         raise _SetupError(f"可写根不能是符号链接或目录联接：{path}")
+    for ancestor in path.parents:
+        if ancestor.is_symlink() or getattr(ancestor, "is_junction", lambda: False)():
+            raise _SetupError(f"可写根的祖先目录包含符号链接或目录联接：{ancestor}")
     if not path.is_dir():
         raise _SetupError(f"可写根不是目录：{path}")
     return path.resolve()
@@ -1123,6 +1153,7 @@ def _run(
         writable_roots.append(temp_root)
 
     handles = _SafeHandles()
+    std_fallbacks = contextlib.ExitStack()
     local_sid_ptrs: list[int] = []  # 记录 ConvertStringSidToSid 分配，退出时释放
     label_roots: list[Path] = []
     restricted_token = 0
@@ -1166,30 +1197,82 @@ def _run(
         env_buffer = _environment_block(overrides)
 
         stdin_h, stdout_h, stderr_h = _child_std_handles()
-        startup = _STARTUPINFOW()
-        startup.cb = ctypes.sizeof(startup)
-        startup.dwFlags = STARTF_USESTDHANDLES
-        startup.hStdInput = stdin_h
-        startup.hStdOutput = stdout_h
-        startup.hStdError = stderr_h
+        # GUI/CI helper 可能没有 console stdin；为缺失流提供仅指向 NUL 的专用句柄。
+        import msvcrt
 
-        command_line = _build_command_line(argv)
-        command_buffer = ctypes.create_unicode_buffer(command_line)
-        process_info = _PROCESS_INFORMATION()
-        if not _advapi32.CreateProcessAsUserW(
-            restricted_token,
-            None,
-            command_buffer,
-            None,
-            None,
-            True,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-            ctypes.cast(env_buffer, ctypes.c_void_p),
-            str(workspace),
-            ctypes.byref(startup),
-            ctypes.byref(process_info),
-        ):
-            raise _win_error(f"启动受限进程失败：{argv[0]}")
+        def std_or_null(handle: int | None, mode: str) -> int:
+            if handle is not None:
+                return handle
+            stream = std_fallbacks.enter_context(open(os.devnull, mode))  # noqa: SIM115
+            h = msvcrt.get_osfhandle(stream.fileno())  # pyright: ignore[reportAttributeAccessIssue]
+            if not _valid_handle(h) or not _kernel32.SetHandleInformation(
+                h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT
+            ):
+                raise _win_error("无法准备受限子进程的 NUL 标准句柄")
+            return h
+
+        stdin_h = std_or_null(stdin_h, "rb")
+        stdout_h = std_or_null(stdout_h, "wb")
+        stderr_h = std_or_null(stderr_h, "wb")
+        unique_std = list(dict.fromkeys(h for h in (stdin_h, stdout_h, stderr_h) if h is not None))
+        startup_ex = _STARTUPINFOEXW()
+        startup_ex.StartupInfo.cb = ctypes.sizeof(startup_ex)
+        startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        startup_ex.StartupInfo.hStdInput = stdin_h
+        startup_ex.StartupInfo.hStdOutput = stdout_h
+        startup_ex.StartupInfo.hStdError = stderr_h
+
+        attr_buf = None
+        handle_array = None
+        attr_initialized = False
+        creation_flags = CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+        inherit_handles = bool(unique_std)
+        try:
+            if unique_std:
+                attr_size = ctypes.c_size_t(0)
+                _kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+                if attr_size.value == 0:
+                    raise _win_error("查询 PROC_THREAD_ATTRIBUTE_LIST 大小失败")
+                attr_buf = ctypes.create_string_buffer(attr_size.value)
+                if not _kernel32.InitializeProcThreadAttributeList(
+                    attr_buf, 1, 0, ctypes.byref(attr_size)
+                ):
+                    raise _win_error("初始化 PROC_THREAD_ATTRIBUTE_LIST 失败")
+                attr_initialized = True
+                handle_array = (wintypes.HANDLE * len(unique_std))(*unique_std)
+                if not _kernel32.UpdateProcThreadAttribute(
+                    attr_buf,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handle_array,
+                    ctypes.sizeof(handle_array),
+                    None,
+                    None,
+                ):
+                    raise _win_error("设置 PROC_THREAD_ATTRIBUTE_HANDLE_LIST 失败")
+                startup_ex.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
+                creation_flags |= EXTENDED_STARTUPINFO_PRESENT
+
+            command_line = _build_command_line(argv)
+            command_buffer = ctypes.create_unicode_buffer(command_line)
+            process_info = _PROCESS_INFORMATION()
+            if not _advapi32.CreateProcessAsUserW(
+                restricted_token,
+                None,
+                command_buffer,
+                None,
+                None,
+                inherit_handles,
+                creation_flags,
+                ctypes.cast(env_buffer, ctypes.c_void_p),
+                str(workspace),
+                ctypes.byref(startup_ex),
+                ctypes.byref(process_info),
+            ):
+                raise _win_error(f"启动受限进程失败：{argv[0]}")
+        finally:
+            if attr_initialized and attr_buf is not None:
+                _kernel32.DeleteProcThreadAttributeList(attr_buf)
 
         process_handle = handles.add(int(process_info.hProcess or 0))
         thread_handle = handles.add(int(process_info.hThread or 0))
@@ -1213,6 +1296,7 @@ def _run(
             with contextlib.suppress(Exception):
                 _kernel32.TerminateJobObject(job, 1)
         handles.close_all()
+        std_fallbacks.close()
         for root in label_roots:
             release_integrity_label(root)
         for sid_ptr in local_sid_ptrs:

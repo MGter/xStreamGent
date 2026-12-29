@@ -22,7 +22,7 @@ def decode_process_output(
     is_windows: bool | None = None,
     oem_encoding_fn: Callable[[], str] = windows_oem_encoding,
 ) -> str:
-    """将子进程输出解码为文本；Windows 先试 UTF-8，失败再按 OEM 代码页回退。"""
+    """将子进程输出解码为文本；Windows 先试整段 UTF-8，失败时按行边界逐行 UTF-8 → OEM 回退。"""
     if not data:
         return ""
     win = IS_WINDOWS if is_windows is None else is_windows
@@ -30,7 +30,14 @@ def decode_process_output(
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError:
-            return data.decode(oem_encoding_fn(), errors="replace")
+            oem_enc = oem_encoding_fn()
+            parts: list[str] = []
+            for raw_line in data.splitlines(keepends=True):
+                try:
+                    parts.append(raw_line.decode("utf-8"))
+                except UnicodeDecodeError:
+                    parts.append(raw_line.decode(oem_enc, errors="replace"))
+            return "".join(parts)
     return data.decode("utf-8", errors="replace")
 
 

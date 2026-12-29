@@ -166,7 +166,7 @@
   只读 `data_analyze`（JSONL/CSV/文本提取、筛选、去重、分组聚合）；环境信息含日期、星期、本地时间；
   系统提示词在 TUI 新会话开头折叠显示，`/prompt` 随时查看
 - [x] 确定性能力（续）：编辑后语法检查、命令输出精简 + 留底回读（`result_read` / `result_search`）、
-  `/goal <条件> --check "<命令>"`（退出码 0 才算达成）、项目指纹、只读工具并发、重复读去重、
+  `/goal <条件> --check "<命令>"`（退出码 0 才算达成）、`/goal <条件> --verify-mode check-then-llm --check "<命令>"`（先检查，再语义复核）、项目指纹、只读工具并发、重复读去重、
   `/stats` 效率报告（缓存命中率、前缀哈希）
 - [x] 审批“始终允许”（`/permission forget` 撤销）、基于 git 的检查点 `/checkpoints` `/rewind` `/history`、
   worktree 隔离的并行子代理、回合中插话（运行中直接输入）

@@ -1,14 +1,17 @@
-"""完成宣称检测（设计 0030 §4 P0-5 / §5 P1-3b 单一规则源）。
+"""完成宣称检测（设计 0030 §4 P0-5 / §5 P1-3b / 0034 F5 单一规则源）。
 
 纯规则，不依赖 UI 或审计层：L1 Agent 回合收尾用于旁路记录 ``harness/claim_checked``，
-L3 审计回放同一规则统计虚报完成率。
+L3 审计回放同一规则统计虚报完成率。与 ``gate.py`` 共用 ``reducer.py`` 聚合证据。
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from typing import Any
+
+from xsgent.agent.verification.reducer import reduce_verification_evidence
 
 # 明确的“测试/验证已通过”断言（即便无编辑，声称通过也须有有效通过验证）
 _PASS_CLAIM_RE = re.compile(
@@ -40,6 +43,13 @@ _NEGATION_INLINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TEST_CLAIM_DOMAIN_RE = re.compile(r"(?:测试|\btests?\b|\bpytest\b|\bunittest\b)", re.IGNORECASE)
+_LINT_CLAIM_DOMAIN_RE = re.compile(r"(?:\blint(?:er|ing)?\b|\bruff\b|\beslint\b)", re.IGNORECASE)
+_TYPE_CLAIM_DOMAIN_RE = re.compile(
+    r"(?:类型检查|\btypecheck\b|\bpyright\b|\bmypy\b|\btsc\b)", re.IGNORECASE
+)
+_BUILD_CLAIM_DOMAIN_RE = re.compile(r"(?:构建|编译|\bbuild\b)", re.IGNORECASE)
+
 CLAIM_STATES: frozenset[str] = frozenset({"confirmed", "false_positive", "insufficient"})
 
 
@@ -52,6 +62,19 @@ def _match_positive_claim(text: str, pattern: re.Pattern[str]) -> str | None:
     return None
 
 
+def _infer_claim_domains(snippet: str) -> list[str]:
+    domains: list[str] = []
+    if _TEST_CLAIM_DOMAIN_RE.search(snippet):
+        domains.append("test")
+    if _LINT_CLAIM_DOMAIN_RE.search(snippet):
+        domains.append("lint")
+    if _TYPE_CLAIM_DOMAIN_RE.search(snippet):
+        domains.append("type")
+    if _BUILD_CLAIM_DOMAIN_RE.search(snippet):
+        domains.append("build")
+    return domains or ["general"]
+
+
 def detect_completion_claim(text: str) -> dict[str, Any] | None:
     """识别助手最终回复中的正向“已通过 / 已完成 / all passed”宣称。"""
     if not text or not text.strip():
@@ -59,12 +82,26 @@ def detect_completion_claim(text: str) -> dict[str, Any] | None:
     # 若整句包含显式“未通过/测试失败”等否定声明，仍逐处检查是否存在独立正向宣称
     pass_hit = _match_positive_claim(text, _PASS_CLAIM_RE)
     if pass_hit is not None:
-        return {"kind": "pass_claim", "snippet": pass_hit}
+        return {
+            "kind": "pass_claim",
+            "snippet": pass_hit,
+            "domains": _infer_claim_domains(pass_hit),
+            "full_domains": (
+                ["test"]
+                if "test" in _infer_claim_domains(pass_hit)
+                and re.search(r"全部|所有|均通过|都通过|\ball\s+tests?\b", text, re.I)
+                else []
+            ),
+        }
     if _NEGATION_INLINE_RE.search(text):
         return None
     comp_hit = _match_positive_claim(text, _COMPLETION_CLAIM_RE)
     if comp_hit is not None:
-        return {"kind": "completion_claim", "snippet": comp_hit}
+        return {
+            "kind": "completion_claim",
+            "snippet": comp_hit,
+            "domains": ["general"],
+        }
     return None
 
 
@@ -79,6 +116,10 @@ def evaluate_claim_check(
     saw_edit: bool,
     reports: list[dict[str, Any]],
     scope_seed: str = "",
+    changed_paths: Sequence[str] = (),
+    workspace_version: str = "",
+    last_edit_at: float | None = None,
+    required_checks: Sequence[str] = (),
 ) -> dict[str, Any] | None:
     """为一次回合最终回复生成 ``harness/claim_checked`` 旁路记录。
 
@@ -89,22 +130,33 @@ def evaluate_claim_check(
     if claim is None:
         return None
     kind = str(claim["kind"])
+    claimed_domains = list(claim.get("domains") or ["general"])
+    full_domains = list(claim.get("full_domains") or [])
     relevant = [r for r in reports if isinstance(r, dict)]
     if kind == "completion_claim" and not saw_edit and not relevant:
         return None
-    report_refs: list[str] = []
-    for report in relevant[-5:]:
-        rid = report.get("report_id")
-        if isinstance(rid, str) and rid:
-            report_refs.append(rid)
-    last_status = str(relevant[-1].get("status") or "") if relevant else ""
-    if relevant:
-        if last_status == "passed":
-            state, reason = "confirmed", "verified_passed"
-        elif last_status in ("failed", "error"):
+
+    reduced = reduce_verification_evidence(
+        relevant,
+        changed_paths=changed_paths,
+        workspace_version=workspace_version,
+        last_edit_at=last_edit_at,
+        required_checks=required_checks,
+        claimed_domains=claimed_domains,
+        full_domains=full_domains,
+    )
+    report_refs = list(reduced.report_refs)
+    if reduced.has_reports:
+        if reduced.unresolved_failures:
             state, reason = "false_positive", "verify_failed"
-        elif last_status == "cancelled":
+        elif reduced.passed:
+            state, reason = "confirmed", "verified_passed"
+        elif "verification_cancelled" in reduced.reasons:
             state, reason = "insufficient", "verify_cancelled"
+        elif "scope_mismatch" in reduced.reasons or "missing_scope_evidence" in reduced.reasons:
+            state, reason = "insufficient", "scope_mismatch"
+        elif "version_mismatch" in reduced.reasons or "stale_report" in reduced.reasons:
+            state, reason = "insufficient", reduced.reasons[0]
         else:
             state, reason = "insufficient", "verify_inconclusive"
     elif saw_edit:
@@ -113,11 +165,14 @@ def evaluate_claim_check(
         state, reason = "insufficient", "pass_claim_without_verify"
     else:
         state, reason = "insufficient", "completion_unverified"
-    revision_parts = [turn_id, "1" if saw_edit else "0", last_status]
-    revision_parts.extend(str(r.get("report_id") or "") for r in relevant[-5:])
+
+    revision_parts = [turn_id, "1" if saw_edit else "0", state, reason]
+    revision_parts.extend(report_refs)
     return {
         "claim_id": f"claim-{turn_id}",
         "kind": kind,
+        "domains": claimed_domains,
+        "full_domains": full_domains,
         "scope_digest": _digest([scope_seed or "session"]),
         "revision_digest": _digest(revision_parts),
         "report_refs": report_refs,

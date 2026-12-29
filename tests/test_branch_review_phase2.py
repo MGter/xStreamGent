@@ -87,9 +87,7 @@ def test_acceptance_items_schema_validation() -> None:
         BranchSpawnArgs(
             description="d",
             prompt="p",
-            acceptance_items=[
-                AcceptanceItemInput(id=f"a{i}", statement="x") for i in range(9)
-            ],
+            acceptance_items=[AcceptanceItemInput(id=f"a{i}", statement="x") for i in range(9)],
         )
 
 
@@ -170,7 +168,11 @@ async def test_submit_review_items_consistency(tmp_path: Path) -> None:
 
         with pytest.raises(BranchControlError) as missing:
             engine.submit_review(
-                "t", approve=True, items=[ReviewItemVerdict(id="a1", verdict="pass")]
+                "t",
+                approve=True,
+                items=[
+                    ReviewItemVerdict(id="a1", verdict="pass", evidence="pytest passed on src/a.py")
+                ],
             )
         assert missing.value.code == SIGNAL_INVALID
 
@@ -234,7 +236,11 @@ async def test_submit_review_requires_items_according_to_config(tmp_path: Path) 
             engine_on.submit_review("t", approve=True)
         assert exc_info.value.code == SIGNAL_INVALID
         ok = engine_on.submit_review(
-            "t", approve=True, items=[ReviewItemVerdict(id="a1", verdict="pass")]
+            "t",
+            approve=True,
+            items=[
+                ReviewItemVerdict(id="a1", verdict="pass", evidence="pytest passed on src/a.py")
+            ],
         )
         assert ok["failed_item_count"] == 0
     finally:

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import copy
 import hashlib
 import inspect
@@ -335,9 +336,7 @@ def generate_mutants(
             )
             candidates.append((line, column, len(candidates), ast.BoolOp, 0, spec))
         elif (
-            isinstance(node, ast.UnaryOp)
-            and isinstance(node.op, ast.Not)
-            and "boolean" in enabled
+            isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and "boolean" in enabled
         ):
             spec = MutantSpec(
                 mutant_id="",
@@ -495,16 +494,14 @@ class MutationTester:
         """在隔离副本中评估目标文件的所有变异体。"""
         rel_target = self._resolve_target(request.target_file)
         target_abs = self.root / rel_target
-        original_bytes = target_abs.read_bytes()
+        original_bytes = await asyncio.to_thread(target_abs.read_bytes)
         try:
             source = original_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise MutationError(
                 ERR_MUTATION_PARSE, f"目标文件不是 UTF-8 文本：{rel_target.as_posix()}"
             ) from exc
-        mutants = generate_mutants(
-            source, kinds=request.kinds, max_mutants=request.max_mutants
-        )
+        mutants = generate_mutants(source, kinds=request.kinds, max_mutants=request.max_mutants)
         budget = {"max_mutants": request.max_mutants, "evaluated": 0}
         if not mutants:
             return MutationReport(
@@ -519,12 +516,16 @@ class MutationTester:
             )
         argv = self._build_argv(request)
         parent = self.work_dir or (self.root / ANALYSIS_RELATIVE_DIR)
-        parent.mkdir(parents=True, exist_ok=True)
-        repo = open_repo(self.root, allow_shadow=False)
-        if repo is not None:
-            ensure_excluded(repo, "/.xsgent/")
         copy_dir = parent / f"{MUTATION_COPY_PREFIX}{uuid.uuid4().hex[:8]}"
-        _copy_workspace(self.root, copy_dir)
+
+        def _prepare_copy() -> None:
+            parent.mkdir(parents=True, exist_ok=True)
+            repo = open_repo(self.root, allow_shadow=False)
+            if repo is not None:
+                ensure_excluded(repo, "/.xsgent/")
+            _copy_workspace(self.root, copy_dir)
+
+        await asyncio.to_thread(_prepare_copy)
         base_context = context or self.context
         child_context = self._child_context(copy_dir)
         if base_context is not None and context is not None:
@@ -538,7 +539,9 @@ class MutationTester:
         survivors: list[MutantSpec] = []
         try:
             for spec in mutants:
-                (copy_dir / rel_target).write_text(spec.source, encoding="utf-8")
+                await asyncio.to_thread(
+                    (copy_dir / rel_target).write_text, spec.source, encoding="utf-8"
+                )
                 exec_spec = ExecSpec(
                     name=f"mutation-{spec.mutant_id}",
                     source="mutation",
@@ -565,8 +568,8 @@ class MutationTester:
                 if status == "survived":
                     survivors.append(spec)
         finally:
-            shutil.rmtree(copy_dir, ignore_errors=True)
-        workspace_unchanged = target_abs.read_bytes() == original_bytes
+            await asyncio.to_thread(shutil.rmtree, copy_dir, True)
+        workspace_unchanged = (await asyncio.to_thread(target_abs.read_bytes)) == original_bytes
         killed = sum(1 for item in results if item.status == "killed")
         survived = sum(1 for item in results if item.status == "survived")
         errors = sum(1 for item in results if item.status == "error")
@@ -656,7 +659,7 @@ def boundary_inputs(kind: InputKind, *, seed: int = 0, extra: int = 0) -> list[A
     generated = list(base)
     for _ in range(max(0, extra)):
         if kind == "numeric":
-            generated.append(rng.randint(-10**6, 10**6))
+            generated.append(rng.randint(-(10**6), 10**6))
         elif kind == "string":
             length = rng.randint(0, 24)
             generated.append("".join(rng.choice("abcXYZ012_- ") for _ in range(length)))
@@ -664,7 +667,7 @@ def boundary_inputs(kind: InputKind, *, seed: int = 0, extra: int = 0) -> list[A
             length = rng.randint(0, 5)
             generated.append([rng.randint(-10, 10) for _ in range(length)])
         else:
-            generated.append(rng.randint(-10**6, 10**9))
+            generated.append(rng.randint(-(10**6), 10**9))
     return generated
 
 

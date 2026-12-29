@@ -193,7 +193,13 @@ async def test_claim_checked_bypass_and_verified_confirmed(tmp_path: Path) -> No
 
     session2 = store.create(tmp_path)
     agent2 = Agent(
-        llm=cast(LLM, _ClaimLLM(session2, {"report_id": "rep-1", "status": "passed"})),
+        llm=cast(
+            LLM,
+            _ClaimLLM(
+                session2,
+                {"report_id": "rep-1", "status": "passed", "tool": "pytest", "scope": "full"},
+            ),
+        ),
         registry=build_default_registry(tmp_path),
         approval_service=ApprovalService(session2, []),
         max_branch_depth=1,
@@ -203,9 +209,7 @@ async def test_claim_checked_bypass_and_verified_confirmed(tmp_path: Path) -> No
         await agent2.run(session2, "改代码")
     finally:
         await agent2.aclose()
-    row2 = next(
-        e for e in store.read_events(session2.id) if e["type"] == "harness/claim_checked"
-    )
+    row2 = next(e for e in store.read_events(session2.id) if e["type"] == "harness/claim_checked")
     assert row2["state"] == "confirmed"
     assert row2["report_refs"] == ["rep-1"]
 
@@ -237,9 +241,7 @@ def _audit(
     return {
         "session": {"id": session_id},
         "outcome_and_rework": {
-            "user_friction": {
-                "cancellation_evidence": {"turns": turns, "signals": signals}
-            }
+            "user_friction": {"cancellation_evidence": {"turns": turns, "signals": signals}}
         },
     }
 
@@ -348,16 +350,14 @@ def test_run_trace_claim_terminal_rules() -> None:
 
 def test_evaluate_claim_check_states() -> None:
     """宣称核对状态映射：通过=confirmed、失败=false_positive、未验证=insufficient。"""
-    payload = evaluate_claim_check(
-        "全部测试通过", turn_id="t1", saw_edit=False, reports=[]
-    )
+    payload = evaluate_claim_check("全部测试通过", turn_id="t1", saw_edit=False, reports=[])
     assert payload is not None and payload["state"] == "insufficient"
     assert payload["reason"] == "pass_claim_without_verify"
     ok = evaluate_claim_check(
         "全部测试通过",
         turn_id="t1",
         saw_edit=True,
-        reports=[{"report_id": "r1", "status": "passed"}],
+        reports=[{"report_id": "r1", "status": "passed", "tool": "pytest", "scope": "full"}],
     )
     assert ok is not None and ok["state"] == "confirmed" and ok["report_refs"] == ["r1"]
     bad = evaluate_claim_check(
@@ -369,7 +369,5 @@ def test_evaluate_claim_check_states() -> None:
     assert bad is not None and bad["state"] == "false_positive"
     assert bad["reason"] == "verify_failed"
     # 纯问答的完成宣称不纳入检查
-    assert (
-        evaluate_claim_check("已完成说明", turn_id="t1", saw_edit=False, reports=[]) is None
-    )
+    assert evaluate_claim_check("已完成说明", turn_id="t1", saw_edit=False, reports=[]) is None
     assert json.dumps(ok, ensure_ascii=False)

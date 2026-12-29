@@ -1,8 +1,9 @@
-"""设计 0030 §5 P1-3b：交付验证门禁纯规则（L1）。
+"""设计 0030 §5 P1-3b / 0034 F5：交付验证门禁纯规则（L1）。
 
-校验最后有效修改后的报告、作用域、工作树版本和必跑项；明确宣称通过但失败、仍在运行、
-旧版报告或范围不符时阻止发布成功状态，并允许诚实交付“未验证/失败及原因”。
-纯问答、无需验证的文档与用户明确不运行的情形单列。规则不依赖自然语言匹配单独阻断。
+与 ``claims.py`` 共用 ``reducer.py`` 聚合规则：
+校验最后有效修改后的报告、检查域、作用域、工作树版本和必跑项；
+明确宣称通过但存在未解决失败（即使后续其他域通过）、仍在运行、旧版报告或范围不符时
+阻止发布成功状态，并允许诚实交付“未验证/失败及原因”。
 """
 
 from __future__ import annotations
@@ -10,9 +11,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from xsgent.agent.verification.reducer import reduce_verification_evidence
+
 DOC_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
-_FAILED_STATUSES = frozenset({"failed", "error"})
-_RUNNING_STATUSES = frozenset({"running", "pending", "queued", "in_progress"})
 
 
 def _all_docs(paths: Sequence[str]) -> bool:
@@ -32,12 +33,22 @@ def evaluate_delivery_gate(
     required_checks: Sequence[str] = (),
     explicit_skip_reason: str | None = None,
     pure_qa: bool | None = None,
+    claimed_domains: Sequence[str] = (),
+    full_domains: Sequence[str] = (),
 ) -> dict[str, Any]:
     """评估交付门禁，返回 decision/state/reasons/honest_message/report_refs。"""
-    report_refs = [
-        str(r.get("report_id")) for r in reports if isinstance(r, Mapping) and r.get("report_id")
-    ][:5]
+    reduced = reduce_verification_evidence(
+        reports,
+        changed_paths=changed_paths,
+        workspace_version=workspace_version,
+        last_edit_at=last_edit_at,
+        required_checks=required_checks,
+        claimed_domains=claimed_domains,
+        full_domains=full_domains,
+    )
+    report_refs = list(reduced.report_refs)
     paths = [str(p) for p in changed_paths if str(p).strip()]
+
     # 单列不适用场景：用户明确不运行、纯问答、仅文档改动
     if explicit_skip_reason:
         return _result("not_applicable", "not_required", ["user_explicit_skip"], report_refs)
@@ -49,8 +60,7 @@ def evaluate_delivery_gate(
     if claim_kind is None:
         return _result("no_claim", "unverified", ["no_claim"], report_refs)
 
-    valid_reports = [r for r in reports if isinstance(r, Mapping)]
-    if not valid_reports:
+    if not reduced.has_reports:
         return _result(
             "block_success",
             "unverified",
@@ -58,53 +68,8 @@ def evaluate_delivery_gate(
             report_refs,
             honest="未验证：本次修改后没有验证报告，请诚实交付“未验证”及原因。",
         )
-    latest = valid_reports[-1]
-    status = str(latest.get("status") or "").lower()
-    reasons: list[str] = []
-    if status in _RUNNING_STATUSES:
-        reasons.append("verification_running")
-    elif status in _FAILED_STATUSES:
-        reasons.append("verification_failed")
-    elif status != "passed":
-        reasons.append("verification_unknown")
-    if status == "passed":
-        # 作用域：报告记录的改动文件必须覆盖当前改动
-        report_files = latest.get("changed_files")
-        if report_files is not None:
-            covered = {str(p) for p in report_files}
-            if any(p not in covered for p in paths):
-                reasons.append("scope_mismatch")
-        elif paths:
-            reasons.append("missing_scope_evidence")
-        # 工作树版本：必须与当前版本一致
-        report_version = str(latest.get("workspace_version") or "")
-        if report_version:
-            if workspace_version and report_version != workspace_version:
-                reasons.append("version_mismatch")
-        elif workspace_version:
-            reasons.append("missing_version_evidence")
-        # 最后有效修改后的报告：报告时间不得早于最后编辑时间
-        report_at = latest.get("at")
-        report_ts: float | None = None
-        if isinstance(report_at, int | float):
-            report_ts = float(report_at)
-        elif isinstance(report_at, str) and report_at.strip():
-            try:
-                from datetime import datetime
 
-                report_ts = datetime.fromisoformat(report_at).timestamp()
-            except ValueError:
-                report_ts = None
-        if last_edit_at is not None and report_ts is not None and report_ts < last_edit_at:
-            reasons.append("stale_report")
-        # 必跑项：报告工具必须覆盖要求的检查
-        report_tool = str(latest.get("tool") or "").lower()
-        tool_list = {report_tool} if report_tool else set()
-        if isinstance(latest.get("tools"), (list, tuple)):
-            tool_list.update(str(t).lower() for t in latest["tools"])
-        missing = [c for c in required_checks if str(c).lower() not in tool_list]
-        if missing:
-            reasons.append("missing_required_checks")
+    reasons = list(reduced.reasons)
     if reasons:
         state = _state_for(reasons)
         return _result(

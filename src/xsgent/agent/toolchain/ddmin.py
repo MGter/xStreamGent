@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -340,9 +341,13 @@ class FailureSignaturePredicate:
         if items:
             text += self.join_with
         input_dir = self.root / DD_INPUT_RELATIVE_DIR
-        input_dir.mkdir(parents=True, exist_ok=True)
         input_path = input_dir / f"dd-{uuid.uuid4().hex[:10]}.txt"
-        input_path.write_text(text, encoding="utf-8")
+
+        def _write_input() -> None:
+            input_dir.mkdir(parents=True, exist_ok=True)
+            input_path.write_text(text, encoding="utf-8")
+
+        await asyncio.to_thread(_write_input)
         try:
             replaced = False
             argv: list[str] = []
@@ -364,7 +369,7 @@ class FailureSignaturePredicate:
             raw = await self.runner.run(spec, context)
         finally:
             with contextlib.suppress(OSError):
-                input_path.unlink()
+                await asyncio.to_thread(input_path.unlink)
         if raw.timed_out or raw.denied or raw.missing or raw.error is not None:
             return None
         if raw.exit_code == 0:

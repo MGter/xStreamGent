@@ -36,6 +36,8 @@ _STATUS_PRIORITY: dict[str, int] = {
     "merging": 2,
     "conflict": 3,
     "broken": 4,
+    "recovery_required": 1,
+    "verify_failed": 2,
     "merged": 5,
     "discarded": 6,
     "creating": 7,

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import inspect
@@ -366,9 +367,13 @@ class DifferentialTester:
     ) -> VersionRuns:
         session = parent / f"{spec.label}-{uuid.uuid4().hex[:8]}"
         workdir = session / "work"
-        workdir.mkdir(parents=True, exist_ok=True)
         input_path = session / "input.txt"
-        input_path.write_text(case.input, encoding="utf-8")
+
+        def _prep_case() -> None:
+            workdir.mkdir(parents=True, exist_ok=True)
+            input_path.write_text(case.input, encoding="utf-8")
+
+        await asyncio.to_thread(_prep_case)
         try:
             previous_state = await self._read_state(workdir)
             runs: list[DiffRun] = []
@@ -414,7 +419,7 @@ class DifferentialTester:
             )
         finally:
             with contextlib.suppress(OSError):
-                shutil.rmtree(session, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, session, True)
 
     def _compare_case(
         self,

@@ -109,6 +109,7 @@ from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、�
 from xsgent.agent.file_state_view import FileHintProjector
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     DEFAULT_GOAL_MAX_ROUNDS,
+    DEFAULT_GOAL_NO_PROGRESS_LIMIT,
     GoalEvaluationError,
     GoalStatus,
     Verdict,
@@ -498,9 +499,7 @@ async def settle_branch_writers(
         if job_ids is not None:
             wanted = set(job_ids)
             candidates = [(jid, job) for jid, job in candidates if jid in wanted]
-        running = [
-            jid for jid, job in candidates if getattr(job, "returncode", None) is None
-        ]
+        running = [jid for jid, job in candidates if getattr(job, "returncode", None) is None]
         if not running:
             return False
         if time.monotonic() >= deadline:
@@ -661,6 +660,7 @@ def _is_blocked_grant_dir(resolved: Path) -> bool:
                 return True
     return False
 
+
 @dataclass(frozen=True)
 class WriteGrantRequest:
     """一次经过校验的单次目录写授权申请（设计 0025）。"""
@@ -693,9 +693,7 @@ def parse_escalation(
     has_roots = raw_roots is not None
     has_reason = raw_reason is not None
     if has_mode and has_roots:
-        raise EscalationError(
-            "sandbox_permissions 和 writable_roots 不能同时出现，工具没有执行。"
-        )
+        raise EscalationError("sandbox_permissions 和 writable_roots 不能同时出现，工具没有执行。")
     if has_roots:
         return None  # 交由 parse_write_grant 校验
     if not has_mode and not has_reason:
@@ -747,9 +745,7 @@ def parse_write_grant(
     if raw_roots is None:
         return None
     if raw_mode is not None:
-        raise EscalationError(
-            "sandbox_permissions 和 writable_roots 不能同时出现，工具没有执行。"
-        )
+        raise EscalationError("sandbox_permissions 和 writable_roots 不能同时出现，工具没有执行。")
     if raw_reason is None:
         raise EscalationError("writable_roots 和 justification 必须成对出现，工具没有执行。")
     if not isinstance(raw_reason, str):
@@ -1404,9 +1400,7 @@ class Agent:
         self._workspace = WorkspaceState(
             root=registry.root, remote=registry.remote, tracker=registry.files
         )
-        self._tool_runtime = ToolRuntime(
-            workspace=self._workspace, security=self._security
-        )
+        self._tool_runtime = ToolRuntime(workspace=self._workspace, security=self._security)
         self._context_pipeline = ContextPipeline(rolling_keep_recent_tools=6)
         self._budget = BudgetController()
         if model_pool is not None:
@@ -1631,8 +1625,19 @@ class Agent:
 
     _CODE_FILE_SUFFIXES = frozenset(
         {
-            ".py", ".js", ".ts", ".jsx", ".tsx",
-            ".c", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs", ".java",
+            ".py",
+            ".js",
+            ".ts",
+            ".jsx",
+            ".tsx",
+            ".c",
+            ".cpp",
+            ".cc",
+            ".h",
+            ".hpp",
+            ".go",
+            ".rs",
+            ".java",
         }
     )
 
@@ -1641,14 +1646,9 @@ class Agent:
         if not text or not self._turn_did_edit:
             return False
         code_paths = [
-            p for p in self._turn_edited_paths
-            if Path(p).suffix.lower() in self._CODE_FILE_SUFFIXES
+            p for p in self._turn_edited_paths if Path(p).suffix.lower() in self._CODE_FILE_SUFFIXES
         ]
         if not code_paths:
-            return False
-        if self._last_verify_at is not None and (
-            self._last_edit_at is None or self._last_verify_at >= self._last_edit_at
-        ):
             return False
         turn_id = self._active_turn.turn_id if self._active_turn is not None else ""
         from xsgent.agent.verification.claims import evaluate_claim_check
@@ -1659,12 +1659,16 @@ class Agent:
             for r in session._verification_reports
             if not r.get("turn_id") or r.get("turn_id") == turn_id
         ]
+        ws_version = self._workspace_version()
         payload = evaluate_claim_check(
             text,
             turn_id=turn_id,
             saw_edit=True,
             reports=reports,
             scope_seed=str(self._registry.root),
+            changed_paths=code_paths,
+            workspace_version=ws_version,
+            last_edit_at=self._last_edit_at,
         )
         if payload is None:
             return False
@@ -1673,9 +1677,11 @@ class Agent:
             saw_edit=True,
             reports=reports,
             changed_paths=code_paths,
-            workspace_version=self._workspace_version(),
+            workspace_version=ws_version,
             last_edit_at=self._last_edit_at,
             required_checks=(),
+            claimed_domains=list(payload.get("domains") or ()),
+            full_domains=list(payload.get("full_domains") or ()),
         )
         return gate.get("decision") == "block_success"
 
@@ -1691,12 +1697,17 @@ class Agent:
             for r in session._verification_reports
             if not r.get("turn_id") or r.get("turn_id") == turn_id
         ]
+        ws_version = self._workspace_version()
+        edited_paths = list(self._turn_edited_paths)
         payload = evaluate_claim_check(
             text,
             turn_id=turn_id,
             saw_edit=bool(self._turn_did_edit),
             reports=reports,
             scope_seed=str(self._registry.root),
+            changed_paths=edited_paths,
+            workspace_version=ws_version,
+            last_edit_at=self._last_edit_at,
         )
         if payload is None:
             return
@@ -1706,10 +1717,12 @@ class Agent:
                 claim_kind=str(payload.get("kind") or ""),
                 saw_edit=bool(self._turn_did_edit),
                 reports=reports,
-                changed_paths=list(self._turn_edited_paths),
-                workspace_version=self._workspace_version(),
+                changed_paths=edited_paths,
+                workspace_version=ws_version,
                 last_edit_at=self._last_edit_at,
                 required_checks=(),
+                claimed_domains=list(payload.get("domains") or ()),
+                full_domains=list(payload.get("full_domains") or ()),
             )
             session.record_telemetry(
                 "harness/claim_gate",
@@ -2324,11 +2337,11 @@ class Agent:
         child_agent._cancel_trace = run_trace
         child_agent._shared_reads = self._shared_reads
         self._shared_reads.ingest_tracker(
-            self._registry.files, root=self._registry.root, reader_branch='parent'
+            self._registry.files, root=self._registry.root, reader_branch="parent"
         )
         shared_brief = self._shared_reads.format_brief(exclude_branch=snap.branch_id)
         if shared_brief:
-            prompt = f'{shared_brief}\n\n{prompt}'
+            prompt = f"{shared_brief}\n\n{prompt}"
         requested_timeout = (
             spec.timeout_seconds
             if (spec is not None and spec.timeout_seconds is not None)
@@ -2493,16 +2506,13 @@ class Agent:
                 elapsed = supervisor.elapsed_ms()
                 evidence: dict[str, Any] | None = None
                 if any(
-                    label not in supervisor.fired
-                    and elapsed >= supervisor.budget_ms * frac
+                    label not in supervisor.fired and elapsed >= supervisor.budget_ms * frac
                     for label, frac in BUDGET_THRESHOLDS
                 ):
                     with contextlib.suppress(Exception):
                         evidence = _progress_evidence()
                 phase_label = handle.snapshot.phase or "running"
-                actions: list[BudgetAction] = supervisor.tick(
-                    phase=phase_label, evidence=evidence
-                )
+                actions: list[BudgetAction] = supervisor.tick(phase=phase_label, evidence=evidence)
                 for action in actions:
                     parent_session.record_telemetry(
                         "branch/budget_checked",
@@ -2549,11 +2559,11 @@ class Agent:
                 handle.inbox.append(
                     InboxEnvelope(
                         id=self._next_web_envelope_id(),
-                        kind='branch_steer',
+                        kind="branch_steer",
                         sender=snap.parent_branch_id,
                         text=(
-                            '[软超时收口提醒] 已消耗 80% 时间预算，请立即停止新探索，'
-                            '用当前已获取的证据给出阶段性结论、已读/已改文件清单并结束回合。'
+                            "[软超时收口提醒] 已消耗 80% 时间预算，请立即停止新探索，"
+                            "用当前已获取的证据给出阶段性结论、已读/已改文件清单并结束回合。"
                         ),
                     )
                 )
@@ -2564,7 +2574,7 @@ class Agent:
         if supervisor is not None:
             monitor_task = asyncio.create_task(_monitor_budget())
             expiry_waiter = asyncio.create_task(expiry_event.wait())
-        if timeout_seconds >= 5.0 and policy_mode != 'enforce':
+        if timeout_seconds >= 5.0 and policy_mode != "enforce":
             soft_nudge_task = asyncio.create_task(_soft_timeout_nudge())
         try:
             try:
@@ -2666,21 +2676,15 @@ class Agent:
             cleanup_started = time.monotonic()
             if status in ("timeout", "cancelled"):
                 # 取消清理单独计时；超出宽限仍有后台写者时进入 pending_settlement 并禁止接管
-                new_job_ids = [
-                    jid for jid in _background_mod.JOBS.jobs if jid not in jobs_before
-                ]
+                new_job_ids = [jid for jid in _background_mod.JOBS.jobs if jid not in jobs_before]
                 with contextlib.suppress(Exception):
-                    settlement_state["pending"] = await settle_branch_writers(
-                        job_ids=new_job_ids
-                    )
+                    settlement_state["pending"] = await settle_branch_writers(job_ids=new_job_ids)
             settlement_state["cleanup_ms"] = ms_since(cleanup_started)
             if supervisor is not None:
                 # 最终清单在原写者退出、工具结算与 finish 后重采 HEAD 与脏态
                 with contextlib.suppress(Exception):
                     _save_handoff(
-                        "pending_settlement"
-                        if settlement_state["pending"]
-                        else "final",
+                        "pending_settlement" if settlement_state["pending"] else "final",
                         settled=True,
                         elapsed_ms=supervisor.elapsed_ms(),
                         remaining_ms=supervisor.remaining_ms(),
@@ -2971,10 +2975,13 @@ class Agent:
         if ACTIVE_SPEND_BUDGET.get() is None and self._max_budget_usd is not None:
             from xsgent.agent.cost import calculate_cost
 
-            budget_token = ACTIVE_SPEND_BUDGET.set(SpendBudget(
-                self._max_budget_usd, lambda usage, price: calculate_cost(usage, price).total_cost,
-                self._model_price,
-            ))
+            budget_token = ACTIVE_SPEND_BUDGET.set(
+                SpendBudget(
+                    self._max_budget_usd,
+                    lambda usage, price: calculate_cost(usage, price).total_cost,
+                    self._model_price,
+                )
+            )
         self._turn_cost_usd = 0.0
         try:
             if session.depth == 0:
@@ -3015,8 +3022,9 @@ class Agent:
                     ) = prior_engine_cfg
             budget = ACTIVE_SPEND_BUDGET.get()
             if budget is not None and (budget.unknown or budget.spent > budget.limit):
-                raise AgentError(budget.message(), status=TurnStatus.MAX_TURNS,
-                                 error_code="BUDGET_EXCEEDED")
+                raise AgentError(
+                    budget.message(), status=TurnStatus.MAX_TURNS, error_code="BUDGET_EXCEEDED"
+                )
             claim_outcome = "completed"
         except asyncio.CancelledError:
             turn_status = TurnStatus.CANCELLED
@@ -3213,7 +3221,14 @@ class Agent:
         claim_gate_rounds = 0
         is_user_turn = True
         pending_attachments: Sequence[Attachment] = attachments
+        last_goal_id: str | None = None
+        last_round_fp: str | None = None
+        no_progress_streak = 0
         while True:
+            prev_msg_count = len(session.messages)
+            prev_verify_count = len(getattr(session, "_verification_reports", ()) or ())
+            prev_edit_at = self._last_edit_at
+            prev_ws_version = self._workspace_version()
             text, tool_call_count = await self._run_round(
                 session,
                 prompt,
@@ -3261,7 +3276,24 @@ class Agent:
             self._last_goal_masked_failure = None
             eval_started = time.monotonic()
             try:
-                if goal.check_command:
+                verify_mode = goal.verify_mode
+                if verify_mode == "llm-only":
+                    evaluation = await evaluate_goal(
+                        self._judge_llm,
+                        session,
+                        goal,
+                        max_context_tokens=self._max_context_tokens,
+                    )
+                elif verify_mode == "check-then-llm" and goal.check_command:
+                    evaluation = await self._check_goal(session, goal.check_command)
+                    if evaluation.verdict is Verdict.MET:
+                        evaluation = await evaluate_goal(
+                            self._judge_llm,
+                            session,
+                            goal,
+                            max_context_tokens=self._max_context_tokens,
+                        )
+                elif goal.check_command:
                     evaluation = await self._check_goal(session, goal.check_command)
                 else:
                     evaluation = await evaluate_goal(
@@ -3339,16 +3371,62 @@ class Agent:
                     "可继续发消息推进或 /goal clear 清除。"
                 )
                 return text
-            if evaluated.rounds >= self._goal_max_rounds:
-                self._on_notice(
-                    f"已达到目标轮数上限 {self._goal_max_rounds}，停止自动续跑；"
-                    "目标保持 active，可继续发消息推进或 /goal clear 清除。"
-                )
-                return text
             if budget_hit:
                 self._on_notice(
                     f"目标 token 预算已用尽（{used}/{evaluated.token_budget}），"
                     "停止自动续跑并标记为 budget_limited。"
+                )
+                return text
+            # F9: 跨轮无有效进展熔断（连续 N 轮重复相同只读调用且无新编辑/新验证）
+            if last_goal_id != evaluated.goal_id:
+                last_goal_id = evaluated.goal_id
+                last_round_fp = None
+                no_progress_streak = 0
+            did_edit_round = (
+                self._turn_did_edit
+                or self._last_edit_at != prev_edit_at
+                or self._workspace_version() != prev_ws_version
+            )
+            new_verify_reports = (
+                len(getattr(session, "_verification_reports", ()) or ()) > prev_verify_count
+            )
+            if did_edit_round or new_verify_reports:
+                last_round_fp = None
+                no_progress_streak = 0
+            else:
+                round_fp = self._goal_round_fingerprint(session.messages[prev_msg_count:])
+                if round_fp and round_fp == last_round_fp:
+                    no_progress_streak += 1
+                else:
+                    last_round_fp = round_fp
+                    no_progress_streak = 1
+            if no_progress_streak >= DEFAULT_GOAL_NO_PROGRESS_LIMIT:
+                session.set_goal_status(
+                    GoalStatus.PAUSED,
+                    reason="连续多轮无有效进展，已暂停自动续跑",
+                    pause_reason="no_progress",
+                )
+                session.record_telemetry(
+                    "goal/evaluated",
+                    {
+                        "verdict": "paused",
+                        "pause_reason": "no_progress",
+                        "rounds": evaluated.rounds,
+                        "token_budget": evaluated.token_budget,
+                        "tokens_used": used,
+                        "command": goal.check_command,
+                        "masked_failure": masked_failure,
+                    },
+                )
+                self._on_notice(
+                    f"检测到连续 {no_progress_streak} 轮无有效进展（重复只读且无状态变化），"
+                    "已暂停自动续跑并标记为 paused；可补充指令后继续或 /goal clear 清除。"
+                )
+                return text
+            if evaluated.rounds >= self._goal_max_rounds:
+                self._on_notice(
+                    f"已达到目标轮数上限 {self._goal_max_rounds}，停止自动续跑；"
+                    "目标保持 active，可继续发消息推进或 /goal clear 清除。"
                 )
                 return text
             prompt = continuation_message(
@@ -3901,13 +3979,15 @@ class Agent:
                 )
                 reserve_tokens = (
                     int(getattr(self._llm, "output_token_reserve", 1024))
-                    if known_window is not None else 0
+                    if known_window is not None
+                    else 0
                 )
                 trimmed = self._context_pipeline.assemble(
                     system_prompt,
                     session.messages,
                     max_tokens=min(self._max_context_tokens, known_window)
-                    if known_window is not None else self._max_context_tokens,
+                    if known_window is not None
+                    else self._max_context_tokens,
                     reserve_tokens=reserve_tokens,
                     tool_schema_tokens=self._tools_meta(tools)[2],
                     supports_vision=self._supports_vision,
@@ -3923,7 +4003,9 @@ class Agent:
                             error_code="CONTEXT_BUDGET_EXCEEDED",
                         )
                     if not notified_trim:
-                        self._on_notice("不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。")
+                        self._on_notice(
+                            "不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。"
+                        )
                 if trimmed.dropped_images and not notified_vision_drop:
                     target = self._model or session.model or "当前模型"
                     self._on_notice(
@@ -4027,14 +4109,21 @@ class Agent:
                 session.append_message(assistant_message(turn))
                 budget = ACTIVE_SPEND_BUDGET.get()
                 if budget is not None and (
-                    budget.unknown or budget.spent > budget.limit
+                    budget.unknown
+                    or budget.spent > budget.limit
                     or (turn.tool_calls and budget.spent >= budget.limit)
                 ):
                     for call in turn.tool_calls:
-                        session.append_message({"role": "tool", "tool_call_id": call.id,
-                                                "content": "未执行：本次运行费用预算已耗尽。"})
-                    raise AgentError(budget.message(), status=TurnStatus.MAX_TURNS,
-                                     error_code="BUDGET_EXCEEDED")
+                        session.append_message(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": "未执行：本次运行费用预算已耗尽。",
+                            }
+                        )
+                    raise AgentError(
+                        budget.message(), status=TurnStatus.MAX_TURNS, error_code="BUDGET_EXCEEDED"
+                    )
 
                 finish_reason = self._last_finish_reason
                 if not turn.tool_calls:  # 没有工具调用 = 模型给出了最终回答
@@ -4224,11 +4313,15 @@ class Agent:
                     )
                     todo_only_nudge_sent = True
                 for idx, (call, result) in enumerate(zip(calls, results, strict=True)):
-                    if call.name in (
-                        "write_file",
-                        "edit_file",
-                        "multi_edit",
-                    ) and result.ok:
+                    if (
+                        call.name
+                        in (
+                            "write_file",
+                            "edit_file",
+                            "multi_edit",
+                        )
+                        and result.ok
+                    ):
                         did_write = True
                     content = result.output
                     if nudge and idx == len(results) - 1:
@@ -4276,6 +4369,33 @@ class Agent:
             self._approval.end_turn()  # 本轮结束，关闭审批窗口
             if self._ask is not None:
                 self._ask.end_turn()
+
+    @staticmethod
+    def _goal_round_fingerprint(round_messages: Sequence[Any]) -> str:
+        """计算本轮工具调用与输出的确定性指纹，用于检测连续空转。"""
+        parts: list[str] = []
+        for msg in round_messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                for tc in msg.get("tool_calls") or ():
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name") or "")
+                    args = str(fn.get("arguments") or "")
+                    parts.append(f"call:{name}:{args}")
+            elif role == "tool":
+                content = msg.get("content")
+                if isinstance(content, str):
+                    digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[
+                        :16
+                    ]
+                    parts.append(f"res:{digest}")
+        if not parts:
+            return ""
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
 
     async def _check_goal(self, session: Session, command: str) -> Any:
         """确定性验收（H10.3）：在当前沙箱策略下跑检查命令，退出码 0 且无掩盖失败才达成。"""
@@ -4723,7 +4843,9 @@ class Agent:
                     self._active_turn.tool_calls += 1
                     self._active_turn.tool_errors += 1
                 outcome = ToolResult(
-                    status=ToolStatus.BLOCKED, output=result, reason_code=ReasonCode.REPEAT_STOP,
+                    status=ToolStatus.BLOCKED,
+                    output=result,
+                    reason_code=ReasonCode.REPEAT_STOP,
                     next_action="stop",
                 )
                 settlement.mark_finished(
@@ -4758,8 +4880,10 @@ class Agent:
                             f"{type(exc).__name__}: {exc}"
                         )
                         outcome = ToolResult(
-                            status=ToolStatus.FAILED, output=result,
-                            reason_code=ReasonCode.TOOL_EXCEPTION, next_action="stop",
+                            status=ToolStatus.FAILED,
+                            output=result,
+                            reason_code=ReasonCode.TOOL_EXCEPTION,
+                            next_action="stop",
                         )
                         exec_ms = ms_since(item_started)
                     finally:
@@ -5249,9 +5373,7 @@ class Agent:
             guard_kwargs["request_mode"] = guard_mode
             guard_kwargs["attempt_budget"] = 2
             if self._policy.request_guard_no_progress_seconds > 0:
-                guard_kwargs["no_progress_seconds"] = (
-                    self._policy.request_guard_no_progress_seconds
-                )
+                guard_kwargs["no_progress_seconds"] = self._policy.request_guard_no_progress_seconds
             if self._policy.request_guard_absolute_cap_seconds > 0:
                 guard_kwargs["absolute_cap_seconds"] = (
                     self._policy.request_guard_absolute_cap_seconds
@@ -5272,16 +5394,13 @@ class Agent:
             try:
                 sig = inspect.signature(self._llm.stream_turn)
                 has_var_kw = any(
-                    param.kind is inspect.Parameter.VAR_KEYWORD
-                    for param in sig.parameters.values()
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
                 )
                 if not has_var_kw:
                     if enforce_effort and "reasoning_effort" not in sig.parameters:
                         # 兼容未接受无状态 reasoning_effort 入参的旧式客户端/测试桩
                         self._apply_llm_effort(step_effort)
-                    guard_kwargs = {
-                        k: v for k, v in guard_kwargs.items() if k in sig.parameters
-                    }
+                    guard_kwargs = {k: v for k, v in guard_kwargs.items() if k in sig.parameters}
             except (TypeError, ValueError):
                 if enforce_effort:
                     self._apply_llm_effort(step_effort)
@@ -5587,9 +5706,9 @@ class Agent:
                     if target not in self._turn_edited_paths:
                         self._turn_edited_paths.append(target)
             self._budget.record_tool_outcome(
-                call.name, failed=meta.status not in (
-                    ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED
-                )
+                call.name,
+                failed=meta.status
+                not in (ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED),
             )
             if meta.cmd is not None:
                 acc.command_calls += 1
@@ -5653,6 +5772,29 @@ class Agent:
                 "decision": meta.auto_review_decision,
             }
         session.record_telemetry("tool/executed", payload)
+        cmd = meta.cmd
+        if call.name == "run_command" and cmd is not None and cmd.is_verify:
+            # 保存成功与失败；不能只凭最后一个成功 shell 命令覆盖前序失败。
+            if cmd.masked_failure or meta.status not in (ToolStatus.OK, ToolStatus.CANCELLED):
+                status = "failed"
+            elif meta.status is ToolStatus.CANCELLED:
+                status = "cancelled"
+            elif cmd.background or cmd.exit_code is None:
+                status = "pending"
+            else:
+                status = "passed" if cmd.exit_code == 0 else "failed"
+            session.record_telemetry(
+                "harness/verification_report",
+                {
+                    "report_id": f"shell-{call.id}",
+                    "status": status,
+                    "tool": cmd.command_prefix,
+                    "command": cmd.command_preview,
+                    "changed_files": list(self._turn_edited_paths),
+                    "workspace_version": self._workspace_version(),
+                    "incomplete": cmd.command_preview.endswith("…"),
+                },
+            )
 
     def _permission_command_prefix(self, call: ToolCall) -> str | None:
         """提取权限规则匹配用的命令前缀（run_command 子命令 / ssh_exec 目标主机）。"""
@@ -5981,9 +6123,7 @@ class Agent:
                 call,
                 session,
                 meta,
-                rule=write_grant_rule_for(
-                    call.name, call.arguments, write_grant.display_roots
-                ),
+                rule=write_grant_rule_for(call.name, call.arguments, write_grant.display_roots),
                 reason=write_grant.justification,
                 requested_roots=write_grant.display_roots,
                 force_ask=force_ask,
@@ -6441,7 +6581,9 @@ class Agent:
                         confine=mode is not SandboxMode.DANGER_FULL_ACCESS,
                     )
                     data = await apply_worktree_with_policy(
-                        self._worktree_store, args.worktree_id, context,
+                        self._worktree_store,
+                        args.worktree_id,
+                        context,
                         check_only=args.check_only,
                         cleanup=args.cleanup,
                         session_id=session.id,
@@ -6481,9 +6623,7 @@ class Agent:
                         "ok": ok,
                         "conflict": bool(conflict_files) or (args.check_only and not ok),
                         "conflict_files": conflict_files,
-                        **self._worktree_trace_fields(
-                            str(data.get("id", args.worktree_id)), data
-                        ),
+                        **self._worktree_trace_fields(str(data.get("id", args.worktree_id)), data),
                     },
                 )
                 composition = data.get("composition_check")

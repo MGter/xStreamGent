@@ -45,6 +45,7 @@ from xsgent.agent.context_snapshots import redact_snapshot_text
 from xsgent.agent.goal import (
     GoalState,
     GoalStatus,
+    GoalVerifyMode,
     Verdict,
     new_goal,
     updated_goal,
@@ -1203,6 +1204,7 @@ class Session:
         *,
         token_budget: int | None = None,
         check_command: str | None = None,
+        verify_mode: GoalVerifyMode | None = None,
     ) -> GoalState:
         """新建或替换目标：重置轮数与用量基线，状态为 active。"""
         goal = new_goal(
@@ -1210,16 +1212,27 @@ class Session:
             token_budget=token_budget,
             usage_baseline=self.usage.total_tokens,
             check_command=check_command,
+            verify_mode=verify_mode,
         )
         self._write_goal(goal)
         return goal
 
-    def set_goal_status(self, status: GoalStatus, *, reason: str | None = None) -> GoalState:
+    def set_goal_status(
+        self,
+        status: GoalStatus,
+        *,
+        reason: str | None = None,
+        pause_reason: str | None = None,
+    ) -> GoalState:
         """修改目标状态并写快照；没有目标时抛 ValueError。"""
         goal = self._require_goal()
         changes: dict[str, Any] = {"status": status}
         if reason is not None:
             changes["last_reason"] = reason
+        if pause_reason is not None:
+            changes["pause_reason"] = pause_reason
+        elif status is GoalStatus.ACTIVE:
+            changes["pause_reason"] = None
         updated = updated_goal(goal, **changes)
         self._write_goal(updated)
         return updated

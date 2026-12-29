@@ -387,6 +387,18 @@ def test_delivery_gate_accepts_cpp_make_verification_after_edit(tmp_path: Path) 
 
     # 编辑之后执行了通过的 make/cmake 等验证命令时应放行
     agent._last_verify_at = now + 1.0
+    session.record_telemetry(
+        "harness/verification_report",
+        {
+            "report_id": "make-1",
+            "tool": "make",
+            "command": "make",
+            "status": "passed",
+            "changed_files": agent._turn_edited_paths,
+            "workspace_version": agent._workspace_version(),
+            "at": now + 1.0,
+        },
+    )
     assert agent._should_block_unverified_claim(session, "已修复完成并通过。") is False
 
     # 验证之后再次修改代码但未重新验证，应重新拦截

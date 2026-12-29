@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import shlex
 import shutil
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future
@@ -44,6 +46,7 @@ from xsgent.agent.git_state import (
     snapshot,
 )
 from xsgent.agent.permissions import SandboxMode
+from xsgent.agent.storage.locks import hold_io_lock
 from xsgent.agent.telemetry import detect_masked_verify_failure
 from xsgent.agent.toolchain.baseline import compute_snapshot
 from xsgent.agent.toolchain.runner import ExecSpec, RawExecution, SandboxedRunner
@@ -54,7 +57,16 @@ from xsgent.agent.verification.runner import clamp_timeout, save_evidence
 from xsgent.winconsole import hidden_window_kwargs
 
 WorktreeState = Literal[
-    "creating", "active", "committed", "merging", "merged", "conflict", "discarded", "broken"
+    "creating",
+    "active",
+    "committed",
+    "merging",
+    "merged",
+    "verify_failed",
+    "recovery_required",
+    "conflict",
+    "discarded",
+    "broken",
 ]
 BaseSource = Literal["snapshot", "HEAD"]
 
@@ -66,6 +78,7 @@ ERR_CONFLICT = "WORKTREE_CONFLICT"
 ERR_HAS_CHANGES = "WORKTREE_HAS_CHANGES"
 ERR_BAD_STATE = "WORKTREE_BAD_STATE"
 ERR_AMBIGUOUS = "WORKTREE_AMBIGUOUS"
+ERR_CHECKPOINT_FAILED = "WORKTREE_CHECKPOINT_FAILED"
 
 _DEFAULT_MAX_DIFF_BYTES = 12_000
 _CONFLICT_FILE_RE = re.compile(
@@ -147,6 +160,7 @@ class WorktreeRecord:
     applied_checkpoint: dict[str, Any] | None = None
     applied_main_head: str | None = None
     composition_check: dict[str, Any] | None = None
+    verification_state: str | None = None
     created_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
     last_error: str | None = None
@@ -360,7 +374,52 @@ def _composition_reminder(shared_hits: list[str], merged_count: int) -> str:
 def _composition_ok(result: CompositionCheckResult) -> bool:
     if not result.attempted:
         return True
-    return result.status in (VerificationStatus.PASSED.value, VerificationStatus.SKIPPED.value)
+    return result.status == VerificationStatus.PASSED.value
+
+
+def _can_cleanup_after_apply(result: CompositionCheckResult) -> bool:
+    """只有验证明确通过，或未配置验证命令的轻量工作流，才允许 cleanup 删除分支与 worktree。"""
+    if not result.attempted:
+        return True
+    return result.status == VerificationStatus.PASSED.value
+
+
+def _verification_state_of(result: CompositionCheckResult) -> str:
+    if not result.attempted:
+        return "unverified"
+    return str(result.status or "unknown")
+
+
+def _file_fingerprint(path: Path) -> tuple[bool, str | None]:
+    # 不跟随最终 symlink；包括模式位，且读失败不能作为未变化的证据。
+    try:
+        st = path.lstat()
+        if path.is_symlink():
+            return (True, f"{st.st_mode}:symlink:{os.readlink(path)}")
+        if path.is_dir():
+            return (True, f"{st.st_mode}:dir")
+        if not path.is_file():
+            return (True, None)
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return (True, f"{st.st_mode}:{digest}")
+    except FileNotFoundError:
+        return (False, None)
+    except OSError:
+        return (True, None)
+
+
+def _snapshot_paths(root: Path, rel_paths: list[str]) -> dict[str, tuple[bool, str | None]]:
+    return {rel: _file_fingerprint(root / rel) for rel in rel_paths if rel}
+
+
+def _unsettled_apply_paths(repo: Repo, before: dict[str, tuple[bool, str | None]]) -> list[str]:
+    """git apply 失败时只能检查现场，不能证明变化由本操作产生，禁止自动覆盖。"""
+    return sorted(
+        rel
+        for rel, fp in before.items()
+        if (fp[0] and fp[1] is None) or _file_fingerprint(repo.root / rel) != fp
+    )
 
 
 def _composition_next_action(result: CompositionCheckResult) -> str | None:
@@ -401,6 +460,23 @@ class WorktreeStore:
             )
         self._repo_root = repo.root
         return repo
+
+    @contextlib.contextmanager
+    def _workspace_apply_lock(self, repo: Repo):
+        raw_git_dir = repo.run("rev-parse", "--git-dir", isolate=True).strip()
+        git_dir = Path(raw_git_dir)
+        if not git_dir.is_absolute():
+            git_dir = repo.root / git_dir
+        git_dir = git_dir.resolve()
+        lock_path = git_dir / "xsgent-workspace-apply.lock"
+        with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
+            if not locked:
+                raise WorktreeError(
+                    ERR_BAD_STATE,
+                    f"无法获取目标工作区排他锁：{lock_path}",
+                    next_action="等待并发 apply 完成后重试",
+                )
+            yield
 
     def _find_repo_optional(self) -> Repo | None:
         base = self._explicit_repo_root or self.root
@@ -921,156 +997,262 @@ class WorktreeStore:
         verify_command: str | None = None,
         verify_timeout_seconds: int | None = None,
         verify_executor: Callable[[list[str], Path, float], RawExecution] | None = None,
+        allow_no_checkpoint: bool = False,
+        _cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        record = self.resolve(ref)
         repo = self._require_repo()
-        if record.state not in ("committed", "conflict"):
-            raise WorktreeError(
-                ERR_BAD_STATE,
-                f"worktree {record.id} 当前状态是 {record.state}，不能直接应用",
-                next_action="等待任务完成或先 finish 后再 apply",
-                data={"id": record.id, "state": record.state},
+        with self._workspace_apply_lock(repo):
+            record = self.resolve(ref)
+            if record.state not in ("committed", "conflict"):
+                raise WorktreeError(
+                    ERR_BAD_STATE,
+                    f"worktree {record.id} 当前状态是 {record.state}，不能直接应用",
+                    next_action="等待任务完成或先 finish 后再 apply",
+                    data={"id": record.id, "state": record.state},
+                )
+            if not self._branch_exists(repo, record.branch):
+                record.state = "broken"
+                record.last_error = f"分支 {record.branch} 不存在"
+                self._save(record)
+                raise WorktreeError(
+                    ERR_BAD_STATE,
+                    f"分支 {record.branch} 不存在",
+                    next_action="运行 worktree prune 清理记录",
+                    data={"id": record.id, "branch": record.branch},
+                )
+            applicable, diff, conflicts, stderr = self._check_apply(record, repo)
+            stat = repo.run(
+                "diff", "--stat", record.base_commit, record.branch, check=False
+            ).strip()
+            preview_diff, truncated = _truncate_diff(diff, _DEFAULT_MAX_DIFF_BYTES)
+            if check_only:
+                return {
+                    "id": record.id,
+                    "branch": record.branch,
+                    "applicable": applicable,
+                    "stat": stat,
+                    "changed_files": record.changed_files,
+                    "out_of_scope_files": record.out_of_scope_files,
+                    "conflicts": conflicts,
+                    "diff_preview": preview_diff,
+                    "truncated": truncated,
+                    "next_action": (
+                        f'可安全执行 worktree_apply(worktree_id="{record.id}")'
+                        if applicable
+                        else "先处理冲突文件后再应用"
+                    ),
+                }
+            if _cancel_event is not None and _cancel_event.is_set():
+                raise WorktreeError(
+                    ERR_BAD_STATE,
+                    "apply 在写入开始前已被取消，主工作区未修改",
+                    data={"id": record.id, "cancelled": True},
+                )
+            main_head = (
+                repo.run("rev-parse", "--verify", "-q", "HEAD", check=False, isolate=True).strip()
+                or None
             )
-        if not self._branch_exists(repo, record.branch):
-            record.state = "broken"
-            record.last_error = f"分支 {record.branch} 不存在"
+            if not diff.strip():
+                record.applied_main_head = main_head
+                composition = self._run_composition_check(
+                    record,
+                    repo,
+                    verify_command=verify_command,
+                    timeout_seconds=verify_timeout_seconds,
+                    checkpoint_info=record.applied_checkpoint,
+                    before_head=main_head,
+                    verify_executor=verify_executor,
+                )
+                record.composition_check = composition.to_dict()
+                record.verification_state = _verification_state_of(composition)
+                comp_ok = _composition_ok(composition)
+                record.state = "merged" if comp_ok else "verify_failed"
+                cleaned = False
+                if (
+                    cleanup
+                    and _can_cleanup_after_apply(composition)
+                    and not (_cancel_event is not None and _cancel_event.is_set())
+                ):
+                    self._remove_git_objects(record, keep_branch=False)
+                    cleaned = True
+                self._save(record)
+                next_action = _composition_next_action(composition)
+                return {
+                    "id": record.id,
+                    "branch": record.branch,
+                    "applied": True,
+                    "ok": comp_ok,
+                    "verification_state": record.verification_state,
+                    "stat": "",
+                    "changed_files": [],
+                    "applied_checkpoint": record.applied_checkpoint,
+                    "applied_main_head": record.applied_main_head,
+                    "cleaned": cleaned,
+                    "composition_check": record.composition_check,
+                    "next_action": next_action,
+                }
+            if not applicable:
+                record.state = "conflict"
+                record.last_error = stderr or "git apply --check 失败"
+                self._save(record)
+                raise WorktreeError(
+                    ERR_CONFLICT,
+                    "与主工作区存在冲突，未修改主工作区",
+                    next_action="用 branch_send 通知作者基于最新改动重试，或检查 worktree_diff",
+                    data={"id": record.id, "conflicts": conflicts, "detail": stderr},
+                )
+            # 真正应用前自动拍唯一 operation_id checkpoint，默认 fail-closed
+            prev_state = record.state
+            operation_id = uuid.uuid4().hex[:12]
+            record.state = "merging"
             self._save(record)
-            raise WorktreeError(
-                ERR_BAD_STATE,
-                f"分支 {record.branch} 不存在",
-                next_action="运行 worktree prune 清理记录",
-                data={"id": record.id, "branch": record.branch},
-            )
-        applicable, diff, conflicts, stderr = self._check_apply(record, repo)
-        stat = repo.run("diff", "--stat", record.base_commit, record.branch, check=False).strip()
-        preview_diff, truncated = _truncate_diff(diff, _DEFAULT_MAX_DIFF_BYTES)
-        if check_only:
-            return {
-                "id": record.id,
-                "branch": record.branch,
-                "applicable": applicable,
-                "stat": stat,
-                "changed_files": record.changed_files,
-                "out_of_scope_files": record.out_of_scope_files,
-                "conflicts": conflicts,
-                "diff_preview": preview_diff,
-                "truncated": truncated,
-                "next_action": (
-                    f'可安全执行 worktree_apply(worktree_id="{record.id}")'
-                    if applicable
-                    else "先处理冲突文件后再应用"
-                ),
-            }
-        main_head = (
-            repo.run("rev-parse", "--verify", "-q", "HEAD", check=False, isolate=True).strip()
-            or None
-        )
-        if not diff.strip():
-            record.state = "merged"
+            checkpoint_info: dict[str, Any] | None = None
+            try:
+                cp = create_checkpoint(
+                    repo.root, f"{session_id}-{operation_id}", 0, f"pre-apply {record.id}"
+                )
+                if cp is not None:
+                    checkpoint_info = {
+                        "ref": cp.ref,
+                        "commit": cp.commit,
+                        "label": cp.label,
+                        "operation_id": operation_id,
+                    }
+            except GitStateError as exc:
+                if not allow_no_checkpoint:
+                    record.state = prev_state
+                    record.last_error = f"创建 checkpoint 失败：{exc}"
+                    self._save(record)
+                    raise WorktreeError(
+                        ERR_CHECKPOINT_FAILED,
+                        f"合入前创建 checkpoint 失败，已中止写入主工作区：{exc}",
+                        next_action="检查仓库状态或磁盘空间后重试，不会在无 checkpoint 保护下写入",
+                        data={"id": record.id, "operation_id": operation_id, "applied": False},
+                    ) from exc
+                checkpoint_info = None
+            if checkpoint_info is None and not allow_no_checkpoint:
+                record.state = prev_state
+                record.last_error = "未能创建合入前 checkpoint"
+                self._save(record)
+                raise WorktreeError(
+                    ERR_CHECKPOINT_FAILED,
+                    "合入前未能创建 checkpoint，已中止写入主工作区",
+                    next_action="确认工作区处于有效 git 仓库后重试",
+                    data={"id": record.id, "operation_id": operation_id, "applied": False},
+                )
+
+            # 真实补丁范围（包括 rename 的源与目标），而不是可能过期的登记列表。
+            changed_paths = [
+                path
+                for path in repo.run(
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "-z",
+                    record.base_commit,
+                    record.branch,
+                    "--",
+                    isolate=True,
+                ).split("\0")
+                if path
+            ]
+            before_fingerprints = _snapshot_paths(repo.root, changed_paths)
+            before_index = repo.run("ls-files", "--stage", "-z", isolate=True)
+            # 在写入前持久化恢复凭据；突然退出时保留 checkpoint 与 merging 状态。
+            record.applied_checkpoint = checkpoint_info
             record.applied_main_head = main_head
+            self._save(record)
+            if _cancel_event is not None and _cancel_event.is_set():
+                record.state = prev_state
+                self._save(record)
+                raise WorktreeError(
+                    ERR_BAD_STATE,
+                    "apply 在写入前已取消",
+                    data={"id": record.id, "cancelled": True},
+                )
+            try:
+                repo.run(
+                    "apply",
+                    "--whitespace=nowarn",
+                    env={"LC_ALL": "C"},
+                    input_text=diff,
+                )
+            except GitStateError as exc:
+                residual_paths = _unsettled_apply_paths(repo, before_fingerprints)
+                try:
+                    index_unchanged = (
+                        repo.run("ls-files", "--stage", "-z", isolate=True) == before_index
+                    )
+                except GitStateError:
+                    index_unchanged = False
+                rollback_ok = not residual_paths and index_unchanged
+                record.state = "conflict" if rollback_ok else "recovery_required"
+                record.last_error = str(exc)
+                record.applied_checkpoint = checkpoint_info
+                self._save(record)
+                raise WorktreeError(
+                    ERR_CONFLICT,
+                    f"应用 patch 失败：{exc}",
+                    next_action=(
+                        "检查冲突文件后重试"
+                        if rollback_ok
+                        else "工作区或暂存区存在不确定变化，已保留现场，请按 checkpoint 人工核对"
+                    ),
+                    data={
+                        "id": record.id,
+                        "conflicts": _extract_conflicts(str(exc)),
+                        "checkpoint": checkpoint_info,
+                        "rollback_ok": rollback_ok,
+                        "residual_paths": residual_paths,
+                        "index_unchanged": index_unchanged,
+                        "recovery_required": not rollback_ok,
+                    },
+                ) from exc
+
+            record.applied_checkpoint = checkpoint_info
+            record.applied_main_head = main_head
+            record.last_error = None
             composition = self._run_composition_check(
                 record,
                 repo,
                 verify_command=verify_command,
                 timeout_seconds=verify_timeout_seconds,
-                checkpoint_info=record.applied_checkpoint,
+                checkpoint_info=checkpoint_info,
                 before_head=main_head,
                 verify_executor=verify_executor,
             )
             record.composition_check = composition.to_dict()
-            if cleanup:
+            record.verification_state = _verification_state_of(composition)
+            comp_ok = _composition_ok(composition)
+            record.state = "merged" if comp_ok else "verify_failed"
+            cleaned = False
+            if (
+                cleanup
+                and _can_cleanup_after_apply(composition)
+                and not (_cancel_event is not None and _cancel_event.is_set())
+            ):
                 self._remove_git_objects(record, keep_branch=False)
+                cleaned = True
             self._save(record)
             next_action = _composition_next_action(composition)
+            if next_action is None and not cleaned:
+                next_action = (
+                    f'确认无误后可 worktree_rm(worktree_id="{record.id}", force=true) 清理'
+                )
             return {
                 "id": record.id,
                 "branch": record.branch,
                 "applied": True,
-                "ok": _composition_ok(composition),
-                "stat": "",
-                "changed_files": [],
-                "applied_checkpoint": record.applied_checkpoint,
+                "ok": comp_ok,
+                "verification_state": record.verification_state,
+                "stat": stat,
+                "changed_files": record.changed_files,
+                "applied_checkpoint": checkpoint_info,
                 "applied_main_head": record.applied_main_head,
-                "cleaned": cleanup,
+                "cleaned": cleaned,
                 "composition_check": record.composition_check,
                 "next_action": next_action,
             }
-        if not applicable:
-            record.state = "conflict"
-            record.last_error = stderr or "git apply --check 失败"
-            self._save(record)
-            raise WorktreeError(
-                ERR_CONFLICT,
-                "与主工作区存在冲突，未修改主工作区",
-                next_action="用 branch_send 通知作者基于最新改动重试，或检查 worktree_diff",
-                data={"id": record.id, "conflicts": conflicts, "detail": stderr},
-            )
-        # 真正应用前自动拍 checkpoint
-        record.state = "merging"
-        self._save(record)
-        checkpoint_info: dict[str, Any] | None = None
-        try:
-            cp = create_checkpoint(repo.root, session_id, 0, f"pre-apply {record.id}")
-            if cp is not None:
-                checkpoint_info = {"ref": cp.ref, "commit": cp.commit, "label": cp.label}
-        except GitStateError:
-            checkpoint_info = None
-        try:
-            repo.run(
-                "apply",
-                "--whitespace=nowarn",
-                env={"LC_ALL": "C"},
-                input_text=diff,
-            )
-        except GitStateError as exc:
-            record.state = "conflict"
-            record.last_error = str(exc)
-            self._save(record)
-            raise WorktreeError(
-                ERR_CONFLICT,
-                f"应用 patch 失败：{exc}",
-                next_action="检查冲突文件或用 checkpoint 回退",
-                data={
-                    "id": record.id,
-                    "conflicts": _extract_conflicts(str(exc)),
-                    "checkpoint": checkpoint_info,
-                },
-            ) from exc
-        record.state = "merged"
-        record.applied_checkpoint = checkpoint_info
-        record.applied_main_head = main_head
-        record.last_error = None
-        composition = self._run_composition_check(
-            record,
-            repo,
-            verify_command=verify_command,
-            timeout_seconds=verify_timeout_seconds,
-            checkpoint_info=checkpoint_info,
-            before_head=main_head,
-            verify_executor=verify_executor,
-        )
-        record.composition_check = composition.to_dict()
-        cleaned = False
-        if cleanup:
-            self._remove_git_objects(record, keep_branch=False)
-            cleaned = True
-        self._save(record)
-        next_action = _composition_next_action(composition)
-        if next_action is None and not cleaned:
-            next_action = f'确认无误后可 worktree_rm(worktree_id="{record.id}", force=true) 清理'
-        return {
-            "id": record.id,
-            "branch": record.branch,
-            "applied": True,
-            "ok": _composition_ok(composition),
-            "stat": stat,
-            "changed_files": record.changed_files,
-            "applied_checkpoint": checkpoint_info,
-            "applied_main_head": record.applied_main_head,
-            "cleaned": cleaned,
-            "composition_check": record.composition_check,
-            "next_action": next_action,
-        }
 
     def _run_composition_check(
         self,
@@ -1108,9 +1290,7 @@ class WorktreeStore:
             )
         argv = _composition_argv(command)
         timeout = clamp_timeout(
-            timeout_seconds
-            if timeout_seconds is not None
-            else DEFAULT_COMPOSITION_TIMEOUT_SECONDS
+            timeout_seconds if timeout_seconds is not None else DEFAULT_COMPOSITION_TIMEOUT_SECONDS
         )
         before_snapshot = compute_snapshot(repo.root)
         if verify_executor is not None:
@@ -1118,7 +1298,9 @@ class WorktreeStore:
         else:
             # 无可信调用者注入的逐调用策略，不能自行创造默认执行权限。
             completed = RawExecution(
-                argv=list(argv), cwd=str(repo.root), denied=True,
+                argv=list(argv),
+                cwd=str(repo.root),
+                denied=True,
                 error="未提供受控组合验证执行器，检查未执行。",
             )
         after_snapshot = compute_snapshot(repo.root)
@@ -1154,9 +1336,7 @@ class WorktreeStore:
             reason = completed.error
         else:
             reason = (
-                f"退出码 {completed.exit_code}"
-                if completed.exit_code is not None
-                else "执行失败"
+                f"退出码 {completed.exit_code}" if completed.exit_code is not None else "执行失败"
             )
         return CompositionCheckResult(
             attempted=True,
@@ -1340,16 +1520,22 @@ async def apply_worktree_with_policy(
     loop = asyncio.get_running_loop()
     lock = threading.Lock()
     cancelled = False
+    cancel_event = threading.Event()
     pending: Future[RawExecution] | None = None
 
     def run_verified(argv: list[str], root: Path, timeout_seconds: float) -> RawExecution:
         nonlocal pending
         if root.resolve() != context.root.resolve():
             return RawExecution(
-                argv=argv, cwd=str(root), denied=True, error="验证工作区与授权范围不一致。",
+                argv=argv,
+                cwd=str(root),
+                denied=True,
+                error="验证工作区与授权范围不一致。",
             )
         spec = ExecSpec(
-            name="worktree_verify", source="worktree_apply", argv=argv,
+            name="worktree_verify",
+            source="worktree_apply",
+            argv=argv,
             timeout_seconds=timeout_seconds,
         )
         with lock:
@@ -1367,16 +1553,29 @@ async def apply_worktree_with_policy(
             with lock:
                 pending = None
 
-    try:
-        return await asyncio.to_thread(
-            store.apply, worktree_id, check_only=check_only, cleanup=cleanup,
-            session_id=session_id, verify_command=verify_command, verify_executor=run_verified,
+    worker = asyncio.create_task(
+        asyncio.to_thread(
+            store.apply,
+            worktree_id,
+            check_only=check_only,
+            cleanup=cleanup,
+            session_id=session_id,
+            verify_command=verify_command,
+            verify_executor=run_verified,
+            _cancel_event=cancel_event,
         )
+    )
+    try:
+        return await asyncio.shield(worker)
     except asyncio.CancelledError:
+        cancel_event.set()
         with lock:
             cancelled = True
             if pending is not None:
                 pending.cancel()
+        # 后台 Git 不会被取消，等状态结算、锁释放后才结束调用。
+        with contextlib.suppress(Exception):
+            await asyncio.shield(worker)
         raise
 
 
@@ -1422,8 +1621,11 @@ def register_worktree_tools(registry: ToolRegistry, *, include_mutating: bool = 
     async def worktree_apply(args: WorktreeApplyArgs, context: ToolContext) -> str:
         try:
             data = await apply_worktree_with_policy(
-                store, args.worktree_id, context,
-                check_only=args.check_only, cleanup=args.cleanup,
+                store,
+                args.worktree_id,
+                context,
+                check_only=args.check_only,
+                cleanup=args.cleanup,
                 verify_command=args.verify_command,
             )
         except WorktreeError as exc:
@@ -1537,5 +1739,6 @@ def worktree_tool_schemas(*, include_mutating: bool = True) -> list[dict[str, An
         }
         for name, desc, model in defs
     ]
+
 
 format_worktree_list = _format_worktree_list

@@ -97,17 +97,20 @@ STRATEGIES: dict[str, StrategySpec] = {
     ),
     "swarm_verified": StrategySpec(
         name="swarm_verified",
-        title="Swarm + 独立验收",
-        description="使用 Swarm 任务板协作，并配置独立 verifier 通过 task_review 验收。",
+        title="分支协作 + 独立验收",
+        description="使用 branch_spawn 派发 worker，并配置独立 verifier 通过 branch_review 验收。",
         instruction=(
-            "[benchmark strategy: swarm_verified] Use swarm_start with worker(s) and an "
+            "[benchmark strategy: swarm_verified] Use branch_spawn with worker(s) and an "
             "independent verifier role that runs checks and approves/rejects via "
-            "task_review before finalizing."
+            "branch_review before finalizing."
         ),
         uses_swarm=True,
         uses_verifier=True,
     ),
 }
+
+OBSERVER_SCHEMA_VERSION = 2
+STRATEGY_SCHEMA_VERSION = 2
 
 DEFAULT_STRATEGIES: tuple[str, ...] = (
     "single",
@@ -379,6 +382,9 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "usage_coverage": 0.0,
             "human_intervention_rate": 0.0,
             "approval_denied_rate": 0.0,
+            "telemetry_known": 0,
+            "telemetry_unknown": 0,
+            "telemetry_coverage": 0.0,
             "strategy_adherence_rate": None,
         }
 
@@ -418,9 +424,7 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     )
     denied = sum(1 for r in records if (r.get("approvals_denied") or 0) > 0)
     adherence_flags = [
-        bool(r["strategy_adhered"])
-        for r in records
-        if isinstance(r.get("strategy_adhered"), bool)
+        bool(r["strategy_adhered"]) for r in records if isinstance(r.get("strategy_adhered"), bool)
     ]
 
     return {
@@ -440,6 +444,9 @@ def summarize_strategy(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "usage_coverage": round(len(tok_vals) / total_runs, 4),
         "human_intervention_rate": round(intervened / total_runs, 4),
         "approval_denied_rate": round(denied / total_runs, 4),
+        "telemetry_known": len(adherence_flags),
+        "telemetry_unknown": total_runs - len(adherence_flags),
+        "telemetry_coverage": round(len(adherence_flags) / total_runs, 4),
         "strategy_adherence_rate": (
             round(sum(1 for f in adherence_flags if f) / len(adherence_flags), 4)
             if adherence_flags
@@ -594,32 +601,48 @@ def compare_reports(
 # ---------------- 运行器（真实与离线自检） ----------------
 
 
-def _strategy_adherence(observed: dict[str, Any], spec: StrategySpec) -> bool:
+def _strategy_adherence(observed: dict[str, Any], spec: StrategySpec) -> bool | None:
+    """判定执行策略是否符合目标策略；遥测缺失/损坏时返回 None（unknown），不伪造合规。"""
+    if observed.get("telemetry_status") == "unknown" or observed.get("subagents_spawned") is None:
+        return None
     sub_count = int(observed.get("subagents_spawned") or 0)
     wt_used = bool(observed.get("worktree_used"))
     swarm_used = bool(observed.get("swarm_used"))
     verifier_used = bool(observed.get("verifier_used"))
     if spec.uses_swarm:
-        return swarm_used and (verifier_used if spec.uses_verifier else True)
+        if spec.uses_verifier:
+            return (swarm_used or sub_count > 0) and verifier_used
+        return swarm_used
     if spec.uses_worktree:
         return sub_count > 0 and wt_used
     if spec.uses_subagent:
-        return sub_count > 0 and not wt_used and not swarm_used
-    return sub_count == 0 and not swarm_used
+        return sub_count > 0 and not wt_used and not swarm_used and not verifier_used
+    return sub_count == 0 and not swarm_used and not wt_used and not verifier_used
+
+
+def _unknown_observed(reason: str) -> dict[str, Any]:
+    return {
+        "telemetry_status": "unknown",
+        "telemetry_reason": reason,
+        "observer_version": OBSERVER_SCHEMA_VERSION,
+        "subagents_spawned": None,
+        "worktree_used": None,
+        "swarm_used": None,
+        "verifier_used": None,
+    }
 
 
 def _observe_strategy_from_session(
     session_id: str | None, *, sessions_dir: Path | None = None
 ) -> dict[str, Any]:
-    """从会话日志与审计结构提取实际观测到的执行策略指标。"""
-    observed: dict[str, Any] = {
-        "subagents_spawned": 0,
-        "worktree_used": False,
-        "swarm_used": False,
-        "verifier_used": False,
-    }
+    """从会话日志与审计结构提取实际观测到的执行策略指标。
+
+    统一解析当前 ``branch/*`` 事件并保留旧 ``swarm/*``、``subagent/*`` 显式兼容；
+    会话缺失、空文件、JSONL 损坏或无有效事件时返回 ``telemetry_status="unknown"``，
+    绝不补造 0/False 作为策略合规证据。
+    """
     if not session_id:
-        return observed
+        return _unknown_observed("missing_session_id")
     try:
         from xsgent.agent.session import SessionStore
         from xsgent.app.audit import build_session_audit
@@ -627,44 +650,76 @@ def _observe_strategy_from_session(
         store = SessionStore(sessions_dir)
         path = store.path_for(session_id)
         if not path.is_file():
-            return observed
-        sub_started = 0
+            return _unknown_observed("session_file_missing")
+        raw_lines = [
+            line
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if not raw_lines:
+            return _unknown_observed("session_file_empty")
+
+        parsed_events = 0
+        corrupt_lines = 0
+        spawned_ids: set[str] = set()
+        reviewer_targets: dict[str, str] = {}
+        review_events: list[dict[str, Any]] = []
+        execution_seen = False
+        legacy_sub_started = 0
         worktree_used = False
         swarm_used = False
         verifier_used = False
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+
+        for line in raw_lines:
             try:
                 ev = json.loads(line)
             except json.JSONDecodeError:
+                corrupt_lines += 1
                 continue
             if not isinstance(ev, dict):
+                corrupt_lines += 1
                 continue
+            parsed_events += 1
             ev_type = str(ev.get("type") or "")
-            if ev_type == "subagent/started":
-                sub_started += 1
-                if ev.get("isolation") == "worktree":
+            if ev_type in {
+                "turn/completed",
+                "tool/executed",
+                "branch/spawned",
+                "subagent/started",
+                "subagent/completed",
+            } or ev_type.startswith("swarm/"):
+                execution_seen = True
+            if ev_type == "branch/spawned":
+                bid = str(ev.get("branch_id") or ev.get("child_id") or f"anon-{parsed_events}")
+                spawned_ids.add(bid)
+                if ev.get("role") == "verifier" and ev.get("reviewer_of"):
+                    reviewer_targets[bid] = str(ev["reviewer_of"])
+                if ev.get("worktree_id") or ev.get("isolation") == "worktree":
                     worktree_used = True
-                role = str(ev.get("role") or "").lower()
-                label = str(ev.get("label") or "").lower()
-                if "verif" in role or "review" in role or "verif" in label:
-                    verifier_used = True
+            elif ev_type == "branch/reviewed":
+                review_events.append(ev)
+            elif ev_type == "worktree/applied":
+                if not bool(ev.get("check_only", False)):
+                    worktree_used = True
+            elif ev_type == "subagent/started":
+                bid = str(ev.get("branch_id") or ev.get("child_id") or ev.get("id") or "")
+                if bid:
+                    spawned_ids.add(bid)
+                else:
+                    legacy_sub_started += 1
+                if ev.get("isolation") == "worktree" or ev.get("worktree_id"):
+                    worktree_used = True
             elif ev_type == "subagent/completed":
                 if ev.get("isolation") == "worktree" or isinstance(ev.get("worktree"), dict):
                     worktree_used = True
-                role = str(ev.get("role") or "").lower()
-                label = str(ev.get("label") or "").lower()
-                if "verif" in role or "review" in role or "verif" in label:
-                    verifier_used = True
             elif ev_type.startswith("swarm/"):
                 swarm_used = True
-                if "review" in ev_type or ev.get("verdict") is not None:
-                    verifier_used = True
+                if "review" in ev_type:
+                    review_events.append(ev)
             elif ev_type == "tool/executed":
                 tool = str(ev.get("tool") or "")
                 if tool.startswith("swarm_"):
                     swarm_used = True
-                if tool == "task_review":
-                    verifier_used = True
             elif ev_type == "message":
                 msg = ev.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -673,13 +728,28 @@ def _observe_strategy_from_session(
                         tname = str((fn or {}).get("name") or "") if isinstance(fn, dict) else ""
                         if tname.startswith("swarm_"):
                             swarm_used = True
-                        if tname == "task_review":
-                            verifier_used = True
+
+        if not execution_seen or corrupt_lines > 0:
+            return _unknown_observed(
+                "corrupt_jsonl" if corrupt_lines > 0 else "no_execution_events"
+            )
+        verifier_used = any(
+            bool(ev.get("reviewer"))
+            and reviewer_targets.get(str(ev["reviewer"])) == str(ev.get("branch_id"))
+            and str(ev["reviewer"]) != str(ev.get("branch_id"))
+            and ev.get("invalid") is False
+            and ev.get("reran_checks") is True
+            and isinstance(ev.get("approve"), bool)
+            and not ev.get("review_items_waived")
+            for ev in review_events
+        )
+
+        sub_count = len(spawned_ids) + legacy_sub_started
         try:
             audit = build_session_audit(store, session_id)
             sub_doc = audit.get("subagents") or {}
             sub_summary = sub_doc.get("summary") or {}
-            sub_count = max(sub_started, int(sub_summary.get("count") or 0))
+            sub_count = max(sub_count, int(sub_summary.get("count") or 0))
             if int(sub_summary.get("worktree_used") or 0) > 0:
                 worktree_used = True
             swarm_doc = sub_doc.get("swarm") or {}
@@ -689,24 +759,19 @@ def _observe_strategy_from_session(
                 if isinstance(swarm_doc.get(k), int | float)
             ):
                 swarm_used = True
-            for node in sub_doc.get("tree") or ():
-                if not isinstance(node, dict):
-                    continue
-                role = str(node.get("role") or "").lower()
-                label = str(node.get("label") or "").lower()
-                if "verif" in role or "review" in role or "verif" in label:
-                    verifier_used = True
         except Exception:
-            sub_count = sub_started
-        observed = {
+            pass
+
+        return {
+            "telemetry_status": "known",
+            "observer_version": OBSERVER_SCHEMA_VERSION,
             "subagents_spawned": sub_count,
             "worktree_used": worktree_used,
             "swarm_used": swarm_used,
             "verifier_used": verifier_used,
         }
     except Exception:
-        return observed
-    return observed
+        return _unknown_observed("observer_error")
 
 
 def _approval_counts_from_session(
@@ -775,6 +840,9 @@ def _fake_run_task(
     asked = 1 if (digest[4] % 5 == 0) else 0
     denied = 1 if (asked and digest[5] % 3 == 0) else 0
     observed = {
+        "telemetry_status": "known",
+        "synthetic": True,
+        "observer_version": OBSERVER_SCHEMA_VERSION,
         "subagents_spawned": (1 if (strategy.uses_subagent or strategy.uses_swarm) else 0),
         "worktree_used": strategy.uses_worktree,
         "swarm_used": strategy.uses_swarm,
@@ -989,8 +1057,10 @@ def run_benchmark(
     for name in strategies:
         summary_by_strategy[name] = summarize_strategy(results_by_strategy[name])
 
-    base = baseline if baseline in results_by_strategy else (
-        "single" if "single" in results_by_strategy else strategies[0]
+    base = (
+        baseline
+        if baseline in results_by_strategy
+        else ("single" if "single" in results_by_strategy else strategies[0])
     )
     comparisons: list[dict[str, Any]] = []
     for name in strategies:

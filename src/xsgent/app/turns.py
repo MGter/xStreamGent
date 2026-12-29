@@ -338,9 +338,7 @@ def sandbox_backend_text(provider: SandboxProvider | None) -> str:
     return backend.label
 
 
-def permission_limits_text(
-    state: PermissionState, provider: SandboxProvider | None
-) -> str:
+def permission_limits_text(state: PermissionState, provider: SandboxProvider | None) -> str:
     """解释普通写、升权、`/tmp` 后端差异、读写边界与网络范围。"""
     backend: SandboxBackend | None = provider.describe() if provider is not None else None
     backend_name = backend.name if backend is not None else ""
@@ -745,9 +743,7 @@ async def run_agent_turn_unlocked(
         max_context_tokens=effective_max_context,  # 上下文预算（自动跟随模型目录窗口）
         compact_keep_tokens=explicit_keep,  # None 时按上下文预算比例自动留足最近原文
         goal_max_rounds=settings.goal_max_rounds,  # 单个目标最多自动推进轮数
-        max_turns=(
-            max_turns_override if max_turns_override is not None else settings.max_turns
-        ),
+        max_turns=(max_turns_override if max_turns_override is not None else settings.max_turns),
         max_budget_usd=max_budget_usd,
         model_price=(
             find_model_price(settings, session.model or settings.model)
@@ -1489,11 +1485,11 @@ def handle_goal_command(
                 )
             return None
 
-    from xsgent.agent.goal import split_check_option
+    from xsgent.agent.goal import split_goal_options
 
-    objective, check = split_check_option(text)
     try:
-        goal = session.set_goal(objective, check_command=check)
+        objective, check, verify_mode = split_goal_options(text)
+        goal = session.set_goal(objective, check_command=check, verify_mode=verify_mode)
     except ValueError as exc:
         renderer.info(str(exc))
         return None
@@ -1504,7 +1500,8 @@ def handle_goal_command(
         f"目标已设置（active）：{goal.objective}{check_note}；最多自动推进 {max_rounds} 轮。"
     )
     if goal.check_command:
-        return f"{goal.objective}\n\n完成标准：命令 `{goal.check_command}` 退出码为 0。"
+        suffix = "，且须通过语义验收" if goal.verify_mode == "check-then-llm" else ""
+        return f"{goal.objective}\n\n完成标准：命令 `{goal.check_command}` 退出码为 0{suffix}。"
     return goal.objective
 
 
@@ -1661,11 +1658,7 @@ async def handle_slash_command(
             renderer.info(f"沙箱模式：{state.sandbox.value}；审批策略：{state.approval.value}")
             renderer.info(f"沙箱后端：{sandbox_backend_text(provider)}")
             renderer.info(permission_limits_text(state, provider))
-            available = [
-                name
-                for name in PRESETS
-                if name != "auto" or settings.auto_review.enabled
-            ]
+            available = [name for name in PRESETS if name != "auto" or settings.auto_review.enabled]
             preset_line = f"可选预设：{'、'.join(available)}"
             if not settings.auto_review.enabled and "auto" in PRESETS:
                 preset_line += "（auto 需先启用 [auto_review] enabled = true）"

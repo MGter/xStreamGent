@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import shutil
 import uuid
@@ -255,7 +256,9 @@ class BisectLocator:
         phase: Literal["verify_good", "verify_bad", "bisect"],
     ) -> BisectStep:
         try:
-            Repo(worktree).run("checkout", "--detach", commit, isolate=True)
+            await asyncio.to_thread(
+                Repo(worktree).run, "checkout", "--detach", commit, isolate=True
+            )
         except GitStateError as exc:
             raise BisectError(
                 ERR_BISECT_WORKTREE_FAILED,
@@ -299,7 +302,9 @@ class BisectLocator:
                 next_action="提供不同的 good 与 bad 提交",
             )
         try:
-            merge_base = repo.run("merge-base", good_sha, bad_sha, isolate=True).strip()
+            merge_base = (
+                await asyncio.to_thread(repo.run, "merge-base", good_sha, bad_sha, isolate=True)
+            ).strip()
         except GitStateError as exc:
             raise BisectError(
                 ERR_BISECT_BAD_REVISION,
@@ -312,17 +317,15 @@ class BisectLocator:
                 next_action="确认 good 位于 bad 的历史上，或先检查两个提交的共同祖先",
             )
         try:
-            commits = [
-                line.strip()
-                for line in repo.run(
-                    "rev-list",
-                    "--first-parent",
-                    "--reverse",
-                    f"{good_sha}..{bad_sha}",
-                    isolate=True,
-                ).splitlines()
-                if line.strip()
-            ]
+            raw_rev = await asyncio.to_thread(
+                repo.run,
+                "rev-list",
+                "--first-parent",
+                "--reverse",
+                f"{good_sha}..{bad_sha}",
+                isolate=True,
+            )
+            commits = [line.strip() for line in raw_rev.splitlines() if line.strip()]
         except GitStateError as exc:
             raise BisectError(
                 ERR_BISECT_BAD_REVISION,
@@ -330,11 +333,15 @@ class BisectLocator:
             ) from exc
 
         parent = self.work_dir or (self.root / BISECT_WORK_RELATIVE_DIR)
-        parent.mkdir(parents=True, exist_ok=True)
-        ensure_excluded(repo, "/.xsgent/")
         worktree = parent / f"bisect-{uuid.uuid4().hex[:8]}"
-        try:
+
+        def _setup_wt() -> None:
+            parent.mkdir(parents=True, exist_ok=True)
+            ensure_excluded(repo, "/.xsgent/")
             repo.run("worktree", "add", "--detach", str(worktree), bad_sha, isolate=True)
+
+        try:
+            await asyncio.to_thread(_setup_wt)
         except GitStateError as exc:
             raise BisectError(
                 ERR_BISECT_WORKTREE_FAILED,

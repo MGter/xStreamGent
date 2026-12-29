@@ -101,9 +101,13 @@ class LspClient:
         """启动服务器进程并完成 initialize 握手。"""
         stderr: Any = asyncio.subprocess.DEVNULL
         if self.log_path is not None:
-            with contextlib.suppress(OSError):
+            def _open_log() -> Any:
+                assert self.log_path is not None
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                self._log = self.log_path.open("ab")
+                return self.log_path.open("ab")
+
+            with contextlib.suppress(OSError):
+                self._log = await asyncio.to_thread(_open_log)
                 stderr = self._log
         try:
             self._process = await asyncio.create_subprocess_exec(
@@ -260,9 +264,9 @@ class LspClient:
 
     async def sync_document(self, path: Path, language_id: str) -> None:
         """确保服务器看到文件的当前内容：首次 didOpen，内容变了 didChange（全量）。"""
-        path = path.resolve()
+        path = await asyncio.to_thread(path.resolve)
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
         except OSError as exc:
             raise LspError(f"无法读取文件：{exc}") from exc
         uri = path_to_uri(path)

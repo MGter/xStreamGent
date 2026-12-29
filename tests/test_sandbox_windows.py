@@ -267,3 +267,49 @@ async def test_helper_failure_reports_runner_failure(win_workspace: tuple[Path, 
     assert completed.returncode == 125
     output = (completed.stdout + completed.stderr).decode("mbcs", "replace")
     assert "xsgent-sandbox: " in output
+
+
+def test_restricted_child_does_not_inherit_extra_helper_handle(
+    win_workspace: tuple[Path, Path],
+) -> None:
+    """显式给 helper 一个额外可继承事件句柄，受限子进程不得继承该能力。"""
+    import ctypes
+    import os
+    from ctypes import wintypes
+
+    _, workspace = win_workspace
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # pyright: ignore[reportAttributeAccessIssue]
+    kernel.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    extra = kernel.CreateEventW(None, True, False, None)
+    assert extra
+    try:
+        os.set_handle_inheritable(extra, True)  # pyright: ignore[reportAttributeAccessIssue]
+        startup = subprocess.STARTUPINFO()  # pyright: ignore[reportAttributeAccessIssue]
+        startup.lpAttributeList = {"handle_list": [extra]}
+        code = (
+            "import ctypes,sys; from ctypes import wintypes; "
+            "k=ctypes.WinDLL('kernel32',use_last_error=True); "
+            "k.SetEvent.argtypes=[wintypes.HANDLE]; "
+            "k.SetEvent.restype=wintypes.BOOL; "
+            "k.SetEvent(int(sys.argv[1])); print('child-ran')"
+        )
+        argv = [sys.executable, "-c", code, str(extra)]
+        confined = WindowsRestrictedTokenProvider().confine(argv, _policy(workspace))
+        result = subprocess.run(
+            confined.argv,
+            startupinfo=startup,
+            close_fds=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        assert b"child-ran" in result.stdout
+        assert kernel.WaitForSingleObject(extra, 0) == 0x102  # WAIT_TIMEOUT: 未被子进程置位
+    finally:
+        kernel.CloseHandle(extra)

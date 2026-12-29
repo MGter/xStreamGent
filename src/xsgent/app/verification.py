@@ -219,7 +219,7 @@ def record_verification_run(session: Any, run: VerificationRun) -> list[dict[str
         else ""
     )
     scope = str(run.args.get("scope") or "")
-    changed = list(collect_changed_files(root)) if scope == "changed" else []
+    changed = list(collect_changed_files(root))
     for report in run.reports:
         compact = report.to_compact_dict()
         compact["scope"] = scope

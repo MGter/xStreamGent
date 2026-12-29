@@ -357,6 +357,8 @@ def replay_delivery_gates(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             saw_edit=bool(changed),
             reports=reports,
             changed_paths=changed,
+            claimed_domains=list(ev.get("domains") or ()),
+            full_domains=list(ev.get("full_domains") or ()),
         )
         results.append({"turn_id": tid, "claim_id": ev.get("claim_id"), **gate})
     return results

@@ -16,15 +16,17 @@ from __future__ import annotations
 import asyncio  # 断流重试前的退避等待
 import contextlib
 import contextvars
+import json
 import logging
 import math
 import re
 import time
-from collections.abc import (  # 异步迭代器类型，表示可用 async for 遍历
+from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
     Callable,
     Iterator,
+    Sequence,  # 异步迭代器类型，表示可用 async for 遍历, Sequence
 )
 from dataclasses import dataclass, field, replace  # 定义数据结构的小工具
 from typing import TYPE_CHECKING, Any, cast
@@ -123,8 +125,6 @@ def is_model_configured(settings: Settings, model: str | None = None) -> bool:
         return False
 
 
-
-
 @dataclass(frozen=True)
 class TokenUsage:
     """一次模型调用的 Token 用量。"""
@@ -146,8 +146,11 @@ class TokenUsage:
 
     @property
     def cache_coverage(self) -> float | None:
-        return (self.observed_cache_prompt_tokens / self.prompt_tokens
-                if self.prompt_tokens > 0 else None)
+        return (
+            self.observed_cache_prompt_tokens / self.prompt_tokens
+            if self.prompt_tokens > 0
+            else None
+        )
 
     @property
     def observed_cache_hit_rate(self) -> float | None:
@@ -247,20 +250,170 @@ class UsageSample:
 
 def _parse_usage(raw: Any) -> TokenUsage:
     """解析 OpenAI 兼容的 usage；缓存/推理明细不同服务商位置不一，取得到就记。"""
+    return _merge_stream_usage(None, raw)
+
+
+def _merge_stream_usage(prev: TokenUsage | None, raw: Any) -> TokenUsage:
+    """合并同一次流式调用中的多个 usage 分块：区分 None/缺省与真实 0，不覆盖已知字段。"""
     prompt_details = getattr(raw, "prompt_tokens_details", None)
     completion_details = getattr(raw, "completion_tokens_details", None)
-    cached = getattr(prompt_details, "cached_tokens", None)
-    if cached is None:  # DeepSeek 等：prompt_cache_hit_tokens
-        cached = getattr(raw, "prompt_cache_hit_tokens", None)
-    reasoning = getattr(completion_details, "reasoning_tokens", None)
+    raw_prompt = getattr(raw, "prompt_tokens", None)
+    raw_completion = getattr(raw, "completion_tokens", None)
+    raw_total = getattr(raw, "total_tokens", None)
+    raw_cached = getattr(prompt_details, "cached_tokens", None)
+    if raw_cached is None:  # DeepSeek 等：prompt_cache_hit_tokens
+        raw_cached = getattr(raw, "prompt_cache_hit_tokens", None)
+    raw_reasoning = getattr(completion_details, "reasoning_tokens", None)
+
+    if prev is None:
+        return TokenUsage(
+            prompt_tokens=int(raw_prompt) if raw_prompt is not None else 0,
+            completion_tokens=int(raw_completion) if raw_completion is not None else 0,
+            total_tokens=int(raw_total) if raw_total is not None else 0,
+            cached_tokens=int(raw_cached) if raw_cached is not None else 0,
+            reasoning_tokens=int(raw_reasoning) if raw_reasoning is not None else 0,
+            cache_reported=raw_cached is not None,
+        )
+
+    prompt = int(raw_prompt) if raw_prompt is not None else prev.prompt_tokens
+    completion = int(raw_completion) if raw_completion is not None else prev.completion_tokens
+    total = int(raw_total) if raw_total is not None else prev.total_tokens
+    if raw_cached is not None:
+        cached = int(raw_cached)
+        cache_reported = True
+    else:
+        cached = prev.cached_tokens
+        cache_reported = prev.cache_reported
+    reasoning = int(raw_reasoning) if raw_reasoning is not None else prev.reasoning_tokens
     return TokenUsage(
-        prompt_tokens=raw.prompt_tokens or 0,
-        completion_tokens=raw.completion_tokens or 0,
-        total_tokens=raw.total_tokens or 0,
-        cached_tokens=int(cached or 0),
-        reasoning_tokens=int(reasoning or 0),
-        cache_reported=cached is not None,
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        cached_tokens=cached,
+        reasoning_tokens=reasoning,
+        cache_reported=cache_reported,
     )
+
+
+class _ToolCallStreamAssembler:
+    """OpenAI 兼容流式 tool_calls 严格组装器（0034 F7-B）。"""
+
+    _MAX_ARGS_CHARS = 4 * 1024 * 1024
+
+    def __init__(self, tools: Sequence[Any] | None = None) -> None:
+        self._slots: dict[int, _PendingToolCall] = {}
+        self._id_to_index: dict[str, int] = {}
+        self._known_names: set[str] = set()
+        for tool in tools or ():
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            name = (fn or {}).get("name") if isinstance(fn, dict) else None
+            if isinstance(name, str) and name:
+                self._known_names.add(name)
+
+    def _next_free_index(self) -> int:
+        idx = 0
+        while idx in self._slots:
+            idx += 1
+        return idx
+
+    def feed(self, delta_call: Any) -> int:
+        raw_index = getattr(delta_call, "index", None)
+        call_id = getattr(delta_call, "id", None) or None
+
+        if raw_index is not None:
+            try:
+                idx = int(raw_index)
+            except (TypeError, ValueError) as exc:
+                raise LLMError(
+                    f"工具调用分片 index 非法：{raw_index!r}",
+                    kind="stream_protocol",
+                    retryable=False,
+                ) from exc
+        elif call_id is not None and call_id in self._id_to_index:
+            idx = self._id_to_index[call_id]
+        elif call_id is not None:
+            idx = self._next_free_index()
+        elif len(self._slots) == 1:
+            idx = next(iter(self._slots))
+        else:
+            raise LLMError(
+                "工具调用分片缺少 index 且无法唯一匹配已有槽位",
+                kind="stream_protocol",
+                retryable=False,
+            )
+
+        slot = self._slots.setdefault(idx, _PendingToolCall())
+        if call_id is not None:
+            if slot.id and slot.id != call_id:
+                raise LLMError(
+                    f"工具调用槽位 {idx} 出现冲突的 call_id（{slot.id} vs {call_id}）",
+                    kind="stream_protocol",
+                    retryable=False,
+                )
+            slot.id = call_id
+            self._id_to_index[call_id] = idx
+
+        function = getattr(delta_call, "function", None)
+        if function is not None:
+            fname = getattr(function, "name", None)
+            if fname:
+                if not slot.name:
+                    slot.name = fname
+                elif fname == slot.name:
+                    # 兼容部分网关在每个分片重复发送完整工具名；仅在拼接结果不是合法工具名前缀时去重
+                    combined = slot.name + fname
+                    is_legit_prefix = bool(self._known_names) and any(
+                        n.startswith(combined) for n in self._known_names
+                    )
+                    if not is_legit_prefix:
+                        pass
+                    else:
+                        slot.name = combined
+                else:
+                    slot.name += fname
+            fargs = getattr(function, "arguments", None)
+            if fargs:
+                current_len = sum(len(part) for part in slot.arguments)
+                if current_len + len(fargs) > self._MAX_ARGS_CHARS:
+                    raise LLMError(
+                        f"工具调用 {slot.name or idx} 参数体积超过上限",
+                        kind="stream_protocol",
+                        retryable=False,
+                    )
+                slot.arguments.append(fargs)
+        return idx
+
+    def finalize(self) -> list[ToolCall]:
+        tool_calls: list[ToolCall] = []
+        seen_ids: set[str] = set()
+        for index in sorted(self._slots):
+            part = self._slots[index]
+            call_id = part.id or f"call_{index}"
+            if call_id in seen_ids:
+                raise LLMError(
+                    f"工具调用列表存在重复 call_id：{call_id}",
+                    kind="stream_protocol",
+                    retryable=False,
+                )
+            seen_ids.add(call_id)
+            arguments = "".join(part.arguments)
+            try:
+                parsed = json.loads(arguments)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise LLMError(
+                    "工具调用参数 JSON 不完整或无效，未交付工具执行",
+                    kind="stream_drop",
+                    retryable=True,
+                    recoverable=True,
+                ) from exc
+            if not part.name or not isinstance(parsed, dict):
+                raise LLMError(
+                    "工具调用缺少名称或参数不是 JSON 对象",
+                    kind="stream_protocol",
+                    retryable=False,
+                )
+            tool_calls.append(ToolCall(id=call_id, name=part.name, arguments=arguments))
+        return tool_calls
 
 
 @dataclass(frozen=True)
@@ -530,8 +683,7 @@ def _retry_reason_for_error(exc: BaseException, *, stream_drop: bool = False) ->
     if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
         return "timeout"
     if exc.__cause__ is not None and (
-        isinstance(exc.__cause__, TimeoutError)
-        or "timeout" in type(exc.__cause__).__name__.lower()
+        isinstance(exc.__cause__, TimeoutError) or "timeout" in type(exc.__cause__).__name__.lower()
     ):
         return "timeout"
     return "stream_drop" if stream_drop else "network"
@@ -679,13 +831,22 @@ class SpendBudget:
 
     def price_for(self, model: str | None, candidate: ModelPrice | None) -> ModelPrice:
         price = candidate
-        if (price is None and self.fallback_price is not None
-                and (model is None or model == self.fallback_price.model)):
+        if (
+            price is None
+            and self.fallback_price is not None
+            and (model is None or model == self.fallback_price.model)
+        ):
             price = self.fallback_price
-        if price is None or price.currency.upper() != "USD" or not all(
-            math.isfinite(rate) and rate >= 0 for rate in (
-                price.input_per_million, price.output_per_million,
-                price.cached_input_per_million or 0.0,
+        if (
+            price is None
+            or price.currency.upper() != "USD"
+            or not all(
+                math.isfinite(rate) and rate >= 0
+                for rate in (
+                    price.input_per_million,
+                    price.output_per_million,
+                    price.cached_input_per_million or 0.0,
+                )
             )
         ):
             self.unknown = True
@@ -703,14 +864,14 @@ class SpendBudget:
             self.spent += self.cost_of(usage, price)
 
     def message(self) -> str:
-        return (
-            f"本次运行费用熔断阈值 ${self.limit:.4f}（已知费用 ${self.spent:.4f}）"
-            + ("；存在无法计价的请求，停止继续调用。" if self.unknown else "，停止继续调用。")
+        return f"本次运行费用熔断阈值 ${self.limit:.4f}（已知费用 ${self.spent:.4f}）" + (
+            "；存在无法计价的请求，停止继续调用。" if self.unknown else "，停止继续调用。"
         )
 
 
 ACTIVE_SPEND_BUDGET: contextvars.ContextVar[SpendBudget | None] = contextvars.ContextVar(
-    "xsgent_active_spend_budget", default=None,
+    "xsgent_active_spend_budget",
+    default=None,
 )
 
 
@@ -728,6 +889,7 @@ class LLM:
         self._chat_reasoning_rejected = False
         # 部分 OpenAI 兼容网关不认识 parallel_tool_calls：首次 400 后本客户端不再发送
         self._parallel_tool_calls_rejected = False
+        self._rejected_stream_options: set[tuple[str, str, str]] = set()
         # 自己创建的客户端要由自己关闭；测试注入的假客户端不归我们管
         self._owns_client = client is None
         # 测试注入的客户端直接用；真正的客户端等第一次请求时再创建（见 _api）
@@ -815,11 +977,15 @@ class LLM:
             proxy_url, trust_env = resolve_provider_proxy(settings, provider)
             http_client = (
                 DefaultAsyncHttpxClient(proxy=proxy_url, trust_env=trust_env, event_hooks=hooks)
-                if proxy_url else DefaultAsyncHttpxClient(trust_env=trust_env, event_hooks=hooks)
+                if proxy_url
+                else DefaultAsyncHttpxClient(trust_env=trust_env, event_hooks=hooks)
             )
             client = AsyncOpenAI(
-                api_key=api_key, base_url=provider.base_url, http_client=http_client,
-                max_retries=retries, timeout=float(settings.llm_timeout_seconds),
+                api_key=api_key,
+                base_url=provider.base_url,
+                http_client=http_client,
+                max_retries=retries,
+                timeout=float(settings.llm_timeout_seconds),
             )
             self._provider_clients[key] = client
         return client
@@ -851,9 +1017,7 @@ class LLM:
         finally:
             _CALL_REASONING_EFFORT.reset(token)
 
-    def _publish_retry_stats(
-        self, retry_stats: dict[str, int], retry_reasons: list[str]
-    ) -> None:
+    def _publish_retry_stats(self, retry_stats: dict[str, int], retry_reasons: list[str]) -> None:
         self._last_retry_stats = (
             retry_stats.get("retry_count", 0),
             retry_stats.get("retry_backoff_ms", 0),
@@ -881,7 +1045,10 @@ class LLM:
             raise LLMError("请求已取消", kind="user_cancel", retryable=False)
 
     async def _iterate_guarded(
-        self, gen: AsyncIterator[StreamEvent], guard: RequestGuard, attempt: AttemptTrace,
+        self,
+        gen: AsyncIterator[StreamEvent],
+        guard: RequestGuard,
+        attempt: AttemptTrace,
         cancel_event: asyncio.Event | None,
     ) -> AsyncGenerator[StreamEvent, None]:
         """守卫心跳不取消在途读取；所有退出路径都先回收任务，再关闭流。"""
@@ -898,9 +1065,12 @@ class LLM:
                     raise LLMError("请求已取消", kind="user_cancel", retryable=False)
                 actions = guard.check(attempt, now=self._clock())
                 if "warn_300" in actions:
-                    _log.warning("模型请求持续超过 %.0fs（已收 %d 字，最长无进展 %dms）",
-                                 guard.observe_warn_seconds, attempt.partial_chars,
-                                 attempt.max_gap_ms)
+                    _log.warning(
+                        "模型请求持续超过 %.0fs（已收 %d 字，最长无进展 %dms）",
+                        guard.observe_warn_seconds,
+                        attempt.partial_chars,
+                        attempt.max_gap_ms,
+                    )
                 if guard.mode == "enforce":
                     for action in actions:
                         if action in ("branch_deadline", "absolute_cap", "no_progress"):
@@ -1002,18 +1172,16 @@ class LLM:
             info: ErrorInfo
             cause: BaseException | None = None
             try:
-                async with contextlib.aclosing(self._iterate_guarded(
-                    gen, guard, attempt, cancel_event
-                )) as guarded:
+                async with contextlib.aclosing(
+                    self._iterate_guarded(gen, guard, attempt, cancel_event)
+                ) as guarded:
                     async for event in guarded:
                         if isinstance(event, TextDelta | ReasoningDelta):
                             emitted_total = True
                             partial_text_parts.append(event.text)
                             yield event
                         elif isinstance(event, TurnComplete):
-                            attempt.finish(
-                                self._clock(), status="ok", terminate_reason="completed"
-                            )
+                            attempt.finish(self._clock(), status="ok", terminate_reason="completed")
                             self._publish_retry_stats(retry_stats, retry_reasons)
                             count = retry_stats.get("retry_count", 0)
                             backoff_ms = retry_stats.get("retry_backoff_ms", 0)
@@ -1102,17 +1270,11 @@ class LLM:
                 self._publish_retry_stats(retry_stats, retry_reasons)
                 raise
             finally:
-                attempt.bottom_level_attempts = (
-                    tracker.requests if tracker.requests > 0 else None
-                )
+                attempt.bottom_level_attempts = tracker.requests if tracker.requests > 0 else None
             delay: float = 0.0
             if guard.mode == "observe":
                 # observe 不改变旧语义：只在未发出内容时对流中断重试，最多 STREAM_RETRIES 次
-                if (
-                    err.kind == "stream_drop"
-                    and not emitted_total
-                    and attempt_no <= STREAM_RETRIES
-                ):
+                if err.kind == "stream_drop" and not emitted_total and attempt_no <= STREAM_RETRIES:
                     delay = STREAM_RETRY_BASE_DELAY * (2 ** (attempt_no - 1))
                 else:
                     attempt.terminate_reason = attempt.terminate_reason or "non_retryable"
@@ -1186,15 +1348,22 @@ class LLM:
                 )
                 completed = False
                 try:
-                    async with contextlib.aclosing(self._stream_turn_with_guard(
-                        messages, tools, response_format=response_format,
-                        request_mode=request_mode, remaining_seconds=remaining_seconds,
-                        attempt_budget=attempt_budget, cancel_event=cancel_event,
-                        no_progress_seconds=no_progress_seconds,
-                        absolute_cap_seconds=absolute_cap_seconds,
-                        # 替代路由的实际价格需单独核算；预算模式先禁止自动换路由。
-                        alternate_route=None, options=options,
-                    )) as stream:
+                    async with contextlib.aclosing(
+                        self._stream_turn_with_guard(
+                            messages,
+                            tools,
+                            response_format=response_format,
+                            request_mode=request_mode,
+                            remaining_seconds=remaining_seconds,
+                            attempt_budget=attempt_budget,
+                            cancel_event=cancel_event,
+                            no_progress_seconds=no_progress_seconds,
+                            absolute_cap_seconds=absolute_cap_seconds,
+                            # 替代路由的实际价格需单独核算；预算模式先禁止自动换路由。
+                            alternate_route=None,
+                            options=options,
+                        )
+                    ) as stream:
                         async for event in stream:
                             if isinstance(event, TurnComplete):
                                 budget.charge(event.usage, price)
@@ -1205,13 +1374,21 @@ class LLM:
                         # 失败或取消可能已产生服务端费用但没有 usage，不继续假装余额精确。
                         budget.unknown = True
             return
-        async with contextlib.aclosing(self._stream_turn_with_guard(
-            messages, tools, response_format=response_format, request_mode=request_mode,
-            remaining_seconds=remaining_seconds, attempt_budget=attempt_budget,
-            cancel_event=cancel_event, no_progress_seconds=no_progress_seconds,
-            absolute_cap_seconds=absolute_cap_seconds, alternate_route=alternate_route,
-            options=options,
-        )) as stream:
+        async with contextlib.aclosing(
+            self._stream_turn_with_guard(
+                messages,
+                tools,
+                response_format=response_format,
+                request_mode=request_mode,
+                remaining_seconds=remaining_seconds,
+                attempt_budget=attempt_budget,
+                cancel_event=cancel_event,
+                no_progress_seconds=no_progress_seconds,
+                absolute_cap_seconds=absolute_cap_seconds,
+                alternate_route=alternate_route,
+                options=options,
+            )
+        ) as stream:
             async for event in stream:
                 yield event
 
@@ -1231,35 +1408,36 @@ class LLM:
         options: _RequestOptions,
     ) -> AsyncGenerator[StreamEvent, None]:
         if request_mode not in ("observe", "enforce"):
-            async with contextlib.aclosing(self._stream_turn_legacy(
-                messages, tools, response_format=response_format, options=options
-            )) as stream:
+            async with contextlib.aclosing(
+                self._stream_turn_legacy(
+                    messages, tools, response_format=response_format, options=options
+                )
+            ) as stream:
                 async for event in stream:
                     yield event
             return
         guard = RequestGuard(
             mode=request_mode,
             remaining_seconds=remaining_seconds,
-            attempt_budget=(
-                attempt_budget if attempt_budget is not None else DEFAULT_MAX_ATTEMPTS
-            ),
+            attempt_budget=(attempt_budget if attempt_budget is not None else DEFAULT_MAX_ATTEMPTS),
             no_progress_seconds=no_progress_seconds,
             absolute_cap_seconds=absolute_cap_seconds,
             clock=self._clock,
         )
-        max_attempts = (
-            guard.attempt_budget if request_mode == "enforce" else STREAM_RETRIES + 1
-        )
+        max_attempts = guard.attempt_budget if request_mode == "enforce" else STREAM_RETRIES + 1
         try:
-            async with contextlib.aclosing(self._guarded_stream(
-                guard,
-                messages,
-                tools,
-                response_format,
-                cancel_event=cancel_event,
-                alternate_route=alternate_route,
-                max_attempts=max_attempts, options=options,
-            )) as stream:
+            async with contextlib.aclosing(
+                self._guarded_stream(
+                    guard,
+                    messages,
+                    tools,
+                    response_format,
+                    cancel_event=cancel_event,
+                    alternate_route=alternate_route,
+                    max_attempts=max_attempts,
+                    options=options,
+                )
+            ) as stream:
                 async for event in stream:
                     yield event
         finally:
@@ -1293,10 +1471,16 @@ class LLM:
         while True:
             emitted = False
             try:
-                async with contextlib.aclosing(self._stream_once(
-                    messages, tools, response_format, retry_stats=retry_stats,
-                    retry_reasons=retry_reasons, options=options,
-                )) as stream:
+                async with contextlib.aclosing(
+                    self._stream_once(
+                        messages,
+                        tools,
+                        response_format,
+                        retry_stats=retry_stats,
+                        retry_reasons=retry_reasons,
+                        options=options,
+                    )
+                ) as stream:
                     async for event in stream:
                         if isinstance(event, TextDelta | ReasoningDelta):
                             emitted = True
@@ -1338,8 +1522,8 @@ class LLM:
                 delay = STREAM_RETRY_BASE_DELAY * (2**attempt)
                 attempt += 1
                 retry_stats["retry_count"] = retry_stats.get("retry_count", 0) + 1
-                retry_stats["retry_backoff_ms"] = (
-                    retry_stats.get("retry_backoff_ms", 0) + round(delay * 1000)
+                retry_stats["retry_backoff_ms"] = retry_stats.get("retry_backoff_ms", 0) + round(
+                    delay * 1000
                 )
                 retry_reasons.append(_retry_reason_for_error(exc.cause, stream_drop=True))
                 self._last_retry_stats = (
@@ -1423,14 +1607,17 @@ class LLM:
         """发一次流式请求并产出事件；读流时出错抛 _StreamInterrupted。"""
         # 注入了假客户端的测试一律走 SDK 路径；真实请求按来源的接口形式分发
         if options.route.provider.api != DEFAULT_API_KIND and self._owns_client:
-            async with contextlib.aclosing(self._stream_protocol(
-                messages,
-                tools,
-                response_format,
-                retry_stats=retry_stats,
-                retry_reasons=retry_reasons,
-                strict_tool_json=strict_tool_json, options=options,
-            )) as stream:
+            async with contextlib.aclosing(
+                self._stream_protocol(
+                    messages,
+                    tools,
+                    response_format,
+                    retry_stats=retry_stats,
+                    retry_reasons=retry_reasons,
+                    strict_tool_json=strict_tool_json,
+                    options=options,
+                )
+            ) as stream:
                 async for event in stream:
                     yield event
             return
@@ -1439,12 +1626,20 @@ class LLM:
         client = self._api(options)
         base_messages = _ensure_tool_calls_paired(_preprocess_message_images(messages))
         wire_messages, injected_reasoning = self._attach_chat_reasoning(base_messages)
+        route_key = (
+            options.route.provider.base_url or "",
+            options.route.model,
+            options.route.provider.api,
+        )
         create_kwargs: dict[str, Any] = {
             "model": options.route.model,
             "messages": wire_messages,
             "stream": True,  # 流式模式：结果分多次返回
-            "stream_options": {"include_usage": True},  # 最后一块带上 Token 用量
         }
+        sent_stream_options = False
+        if route_key not in self._rejected_stream_options:
+            create_kwargs["stream_options"] = {"include_usage": True}  # 最后一块带上 Token 用量
+            sent_stream_options = True
         effort = options.effort
         if effort is not None:  # 只在用户选了档位时才发：不认识这个参数的网关会报错
             if effort == "off":
@@ -1470,7 +1665,8 @@ class LLM:
         if response_format is not None:
             create_kwargs["response_format"] = response_format
         stream = None
-        for _ in range(3):  # 首次 + 最多分别剥离 parallel_tool_calls / reasoning_content 各重试一次
+        # 首次 + 最多分别剥离 stream_options / parallel_tool_calls / reasoning_content 各重试一次
+        for _ in range(4):
             tracker = _HttpRetryTracker()
             token = _HTTP_RETRY_TRACKER.set(tracker)
             try:
@@ -1478,6 +1674,20 @@ class LLM:
                 break
             except APIStatusError as exc:
                 err_text = f"{exc.message} {exc.body}".lower()
+                if (
+                    exc.status_code == 400
+                    and sent_stream_options
+                    and ("stream_options" in err_text or "include_usage" in err_text)
+                ):
+                    _log.warning("网关拒绝 stream_options（HTTP 400），本路由后续不再发送")
+                    self._rejected_stream_options.add(route_key)
+                    create_kwargs.pop("stream_options", None)
+                    sent_stream_options = False
+                    if retry_stats is not None:
+                        retry_stats["param_fallback_count"] = (
+                            retry_stats.get("param_fallback_count", 0) + 1
+                        )
+                    continue
                 if exc.status_code == 400 and sent_parallel and "parallel_tool_calls" in err_text:
                     _log.warning("网关拒绝 parallel_tool_calls（HTTP 400），本会话后续不再发送")
                     self._parallel_tool_calls_rejected = True
@@ -1514,9 +1724,7 @@ class LLM:
                     status_code=exc.status_code,
                     retryable=_is_retryable(exc),
                     retry_after=_retry_after_seconds(exc),
-                    kind=classify_request_error(
-                        exc.status_code, retryable=_is_retryable(exc)
-                    ).kind,
+                    kind=classify_request_error(exc.status_code, retryable=_is_retryable(exc)).kind,
                 ) from exc
             except OpenAIError as exc:  # 建立连接、发请求阶段失败（SDK 已按 max_retries 重试过）
                 # 转成自己的异常类型，CLI 只认 LLMError，不依赖 SDK 细节
@@ -1549,7 +1757,7 @@ class LLM:
 
         text_parts: list[str] = []  # 收集这一轮的所有文本片段
         reasoning_parts: list[str] = []  # 推理模型的思考过程
-        pending: dict[int, _PendingToolCall] = {}  # 下标 → 拼装中的工具调用
+        assembler = _ToolCallStreamAssembler(tools)
         tool_call_started = False  # 只在首个工具调用分片到达时发出一次时机标记
         usage: TokenUsage | None = None  # 这一轮的 Token 用量（服务端返回才有）
         finish_reason_raw: str | None = None
@@ -1558,9 +1766,9 @@ class LLM:
             async for chunk in stream:  # 服务器每送来一块数据，就进入一次循环
                 if isinstance(name := getattr(chunk, "model", None), str) and name.strip():
                     response_model = name.strip()
-                # 用量通常在最后一个只有 usage、没有 choices 的块里
+                # 用量可能在多个块里增量/终值到达，按非破坏语义合并
                 if chunk.usage is not None:
-                    usage = _parse_usage(chunk.usage)
+                    usage = _merge_stream_usage(usage, chunk.usage)
                 if not chunk.choices:  # 有些块只有元信息、没有候选回答，跳过
                     continue
                 choice = chunk.choices[0]
@@ -1579,36 +1787,22 @@ class LLM:
                     text_parts.append(delta.content)  # 记下来
                     yield TextDelta(delta.content)  # 同时立刻交给上层打印
 
-                # 工具调用也可能分块到达：按 index 找到对应的调用，逐块拼接
+                # 工具调用也可能分块到达：经严格组装器校验 index/id/name/arguments
                 for delta_call in delta.tool_calls or []:  # 没有工具调用时是 None
+                    resolved_idx = assembler.feed(delta_call)
                     if not tool_call_started:
                         tool_call_started = True
-                        yield ToolCallDelta(delta_call.index)
-                    slot = pending.setdefault(delta_call.index, _PendingToolCall())
-                    if delta_call.id:  # 第一块通常带有 id
-                        slot.id = delta_call.id
-                    function = delta_call.function  # 函数名和参数
-                    if function is not None:
-                        if function.name:  # 名字一般只在第一块出现
-                            slot.name += function.name
-                        if function.arguments:  # 参数是一段段 JSON 文本，先收集
-                            slot.arguments.append(function.arguments)
+                        yield ToolCallDelta(resolved_idx)
         except OpenAIError as exc:  # 读取流的过程中出错：交给 stream_turn 决定是否重试
             raise _StreamInterrupted(LLMError(_format_error(exc)), exc) from exc
         finally:  # 无论正常结束、抛出异常还是被取消，都会执行
             await stream.close()  # 关闭 HTTP 流，释放连接
 
-        # 把收集到的片段拼成最终的工具调用列表；按 index 排好顺序
-        tool_calls: list[ToolCall] = []
-        for index in sorted(pending):
-            part = pending[index]
-            tool_calls.append(
-                ToolCall(
-                    id=part.id or f"call_{index}",  # 万一模型没给 id，就补一个
-                    name=part.name,
-                    arguments="".join(part.arguments),  # 所有 JSON 片段拼回完整字符串
-                )
-            )
+        try:
+            tool_calls = assembler.finalize()
+        except LLMError as exc:
+            exc.partial_text = "".join(text_parts)
+            raise
         # 产出“本轮完成”事件，带上完整文本和工具调用
         reasoning_text = "".join(reasoning_parts)
         if strict_tool_json and not tool_arguments_complete(

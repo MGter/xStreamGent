@@ -140,7 +140,7 @@ async def _read_symbol(args: ReadSymbolArgs, context: ToolContext) -> str:
         return _candidates(matches, shown)
     symbol = matches[0]
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
     except OSError as exc:
         raise ToolError(f"读取文件失败：{exc}") from exc
     lines = text.splitlines()

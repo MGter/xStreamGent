@@ -354,6 +354,7 @@ def test_real_run_task_pass_fail_timeout_null_tokens_and_adherence(
 
     # 构造 3 个会话日志：单 agent / worktree 子代理 / swarm + verifier
     s_single = store.create(tmp_path)
+    s_single.record_telemetry("turn/completed", {"status": "completed"})
     s_wt = store.create(tmp_path)
     with store.path_for(s_wt.id).open("a", encoding="utf-8") as fh:
         fh.write(
@@ -488,8 +489,8 @@ print(json.dumps({
     assert r_null["passed"] is True
     assert r_null["tokens"] is None
     assert r_null["strategy_observed"]["swarm_used"] is True
-    assert r_null["strategy_observed"]["verifier_used"] is True
-    assert r_null["strategy_adhered"] is True
+    assert r_null["strategy_observed"]["verifier_used"] is False
+    assert r_null["strategy_adhered"] is False
 
     # 4. timeout
     monkeypatch.setenv("FAKE_MODE", "timeout")
