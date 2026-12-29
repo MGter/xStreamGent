@@ -276,3 +276,84 @@ test("CAS reapply copies only independent changed scalars and refuses overlappin
     patch: { userName: "Bob" }, blocked: [],
   });
 });
+
+test("source draft initializes from masked metadata, emits only edited supported stores, never flat search", async () => {
+  const { canonicalStringify, createSourceStoreDraft, normalizeSourceStore } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const data = makeSampleDraft();
+  const raw = {
+    schemaVersion: 2, enabled: true, defaultSourceId: "search-a",
+    sources: [{ id: "search-a", name: "Tavily A", company: "Tavily", protocol: "tavily",
+      endpoint: "https://api.tavily.com", enabled: true, hasKey: true,
+      apiKeyPreview: "****", apiKey: "unexpected-server-key", maxResults: 7, fetch: false }],
+  };
+  data.searchSources = createSourceStoreDraft("searchSources", raw);
+  data.speechSources = createSourceStoreDraft("speechSources", {
+    schemaVersion: 1, enabled: false, defaultSourceId: "", sources: [],
+  });
+  const options = {
+    wsInitialSerialized: "{}",
+    sourceInitialSerialized: {
+      searchSources: canonicalStringify(normalizeSourceStore("searchSources", data.searchSources)),
+      speechSources: canonicalStringify(normalizeSourceStore("speechSources", data.speechSources)),
+    },
+  };
+  const initial = buildSettingsSubmission(data, options);
+  assert.equal(initial.payload.webSearch, undefined);
+  assert.equal(initial.payload.searchSources, undefined);
+  assert.equal(initial.payload.speechSources, undefined);
+  assert.equal(data.searchSources.sources[0].apiKey, "");
+  assert.equal(data.searchSources.sources[0].hasKey, true);
+  const baseline = initial.comparable;
+  data.searchSources.sources[0].name = "Tavily 新昵称";
+  const changed = buildSettingsSubmission(data, options);
+  assert.equal(isSettingsDirty(baseline, changed.comparable), true);
+  assert.equal(changed.payload.searchSources.sources[0].apiKey, "");
+  assert.equal(changed.payload.searchSources.sources[0].maxResults, 7);
+  assert.equal(changed.payload.searchSources.sources[0].fetch, false);
+  assert.ok(!JSON.stringify(changed.payload).includes("unexpected-server-key"));
+  assert.ok(!JSON.stringify(changed.payload).includes("apiKeyPreview"));
+  data.searchSources.sources[0].clearApiKey = true;
+  const clear = buildSettingsSubmission(data, options);
+  assert.equal(clear.payload.searchSources.sources[0].clearApiKey, true);
+  assert.equal(clear.payload.searchSources.sources[0].apiKey, "");
+  data.searchSources.overrideSource = "config.toml";
+  assert.equal(buildSettingsSubmission(data, options).payload.searchSources, undefined);
+  data.searchSources.schemaVersion = 99;
+  const unknown = buildSettingsSubmission(data, options);
+  assert.equal(unknown.payload.searchSources, undefined);
+  assert.equal(unknown.payload.webSearch, undefined);
+});
+
+test("source tests bind credentials to saved same-HTTPS origin and never use stale model draft", async () => {
+  const { sourceTestTarget } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const saved = [{ id: "model-account", name: "A", enabled: true, api: "openai-chat",
+    baseUrl: "https://api.example.test/v1", apiKey: "", apiKeyEnv: "MODEL_KEY" }];
+  const row = { id: "search-ref", protocol: "deepseek", providerRef: "model-account",
+    endpoint: "", apiKey: "must-not-send", hasKey: true, enabled: true };
+  const ok = sourceTestTarget("searchSources", row, saved, structuredClone(saved));
+  assert.equal(ok.origin, "https://api.example.test");
+  assert.equal(ok.draft.apiKey, "");
+  assert.equal(ok.draft.providerRef, "model-account");
+  for (const endpoint of ["http://api.example.test", "https://evil.test", "https://api.example.test:444"]) {
+    assert.throws(() => sourceTestTarget("searchSources", { ...row, endpoint }, saved, saved));
+  }
+  assert.throws(() => sourceTestTarget("searchSources", { ...row, fetchBaseUrl: "https://evil.test" }, saved, saved));
+  assert.throws(() => sourceTestTarget("searchSources", row, saved, [{ ...saved[0], apiKey: "unsaved" }]));
+  assert.throws(() => sourceTestTarget("searchSources", row, saved, [{ ...saved[0], enabled: false }]));
+  assert.throws(() => sourceTestTarget("searchSources", { ...row, providerRef: "missing" }, saved, []));
+});
+
+test("source CAS compound edits cannot be blindly reapplied and explicit fallback disable is dirty", async () => {
+  const { canonicalStringify, normalizeSourceStore, planSettingsReapply } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+  const draft = makeSampleDraft();
+  draft.searchSources = { schemaVersion: 2, enabled: false, defaultSourceId: "", sources: [] };
+  const options = { sourceInitialSerialized: { searchSources: canonicalStringify(normalizeSourceStore("searchSources", draft.searchSources)) } };
+  const old = buildSettingsSubmission(draft, options);
+  assert.equal(old.payload.searchSources, undefined);
+  draft.searchSources._explicitSave = true;
+  const disabled = buildSettingsSubmission(draft, options);
+  assert.equal(isSettingsDirty(old.comparable, disabled.comparable), true);
+  assert.equal(disabled.payload.searchSources.enabled, false);
+  assert.equal(disabled.payload.searchSources._explicitSave, undefined);
+  assert.ok(planSettingsReapply(old.comparable, disabled.comparable, old.comparable).blocked.includes("searchSources"));
+});

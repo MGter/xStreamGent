@@ -18,6 +18,10 @@ import {
   beginSettingsOpen,
   beginSettingsSave,
   buildSettingsSubmission,
+  canonicalStringify,
+  createSourceStoreDraft,
+  normalizeSourceStore,
+  SOURCE_STORE_KEYS,
   canMountSettingsDialog,
   createSettingsCoordinator,
   finishSettingsSave,
@@ -29,6 +33,7 @@ import {
   unmountSettingsDialog,
 } from "./settings_state.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
+import { sourceEditor } from "./source_editor.js";
 import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
 
 /**
@@ -1196,6 +1201,41 @@ export async function settingsDialog(options = null) {
     // 密钥只写不读：界面管理的来源从空输入开始，绝不回填服务端的任何密钥字段
     if (provider.id !== "default" && provider.source !== "config") provider.apiKey = "";
   }
+  // A redacted server snapshot is the only authority for credential references.
+  // Never copy write-only values from a GET, even if a malformed server echoes them.
+  const savedSourceProviders = data.providers.map(provider => ({ ...provider, apiKey: "" }));
+  const sourceInitialSerialized = {};
+  const hasSearchSourceStore = data.searchSources != null;
+  for (const key of SOURCE_STORE_KEYS) {
+    const draft = createSourceStoreDraft(key, data[key]);
+    if (!draft) continue;
+    data[key] = draft;
+    sourceInitialSerialized[key] = canonicalStringify(normalizeSourceStore(key, draft));
+  }
+  let revision = data.settingsRevision;
+  let saveOutcomeUnknown = false;
+  const sourcePanels = {};
+  const sharedSourceTests = {
+    inflight: null,
+    onChange: () => { for (const panel of Object.values(sourcePanels)) panel.render(); },
+  };
+  const sourcePanel = (key, presets) => {
+    if (!sourcePanels[key]) {
+      sourcePanels[key] = sourceEditor(key, data[key], Array.isArray(presets) ? presets : [], {
+        currentProviders: () => data.providers,
+        savedProviders: () => savedSourceProviders,
+        currentRevision: () => saveOutcomeUnknown ? "" : revision,
+        isActive: () => isActiveSettingsDialog(settingsCoord, binding.dialogId),
+        isSaving: () => settingsCoord.saving,
+        confirm: confirmBox,
+        call: (op, payload) => api.call(op, payload),
+        testState: sharedSourceTests,
+        effectiveSearch: data.webSearch,
+      });
+    }
+    sourcePanels[key].render();
+    return sourcePanels[key].element;
+  };
   const text = (key, label, props = {}) => {
     const input = h(props.rows ? "textarea" : "input", { value: data[key], oninput: () => { data[key] = input.value; }, ...props });
     return h("label", {}, h("span", {}, label), input);
@@ -1624,13 +1664,17 @@ export async function settingsDialog(options = null) {
       auxModelField("instructions_clean", "指令清洗模型"),
       auxModelField("web_digest", "网页裁剪模型"),
       auxModelField("auto_review", "自动评审模型（auto 预设，留空跟随主模型）"),
-      webSearchSection()],
+      hasSearchSourceStore
+        ? h("p.dim", {}, "网页搜索与语音的默认账号独立管理，请使用相应来源页。")
+        : webSearchSection()],
     子代理: subagentTab,
     模型来源: () => {
       const expand = pendingExpandProvider;
       pendingExpandProvider = null;
       return providerEditor(data, { defaultBase, addModels, initialExpand: expand });
     },
+    ...(data.speechSources != null ? { 语音来源: () => [sourcePanel("speechSources", data.speechPresets)] } : {}),
+    ...(hasSearchSourceStore ? { 搜索来源: () => [sourcePanel("searchSources", data.searchPresets)] } : {}),
     对话: () => [
       flag(data, "suggestNext", "下一问建议：每次回答后额外请求一次模型，生成可能的后续提问（会多消耗少量 Token）"),
       ...suggestCountField(),
@@ -1874,15 +1918,35 @@ export async function settingsDialog(options = null) {
     initialNetBindMode,
     initialNetBindHosts,
     session: capturedSession,
+    sourceInitialSerialized,
   });
   let baselineComparable = buildCurrentSubmission().comparable;
   if (options?.reapplyPatch) {
     Object.assign(data, options.reapplyPatch);
     select(initialTab);
   }
-  let revision = data.settingsRevision;
   const isDirty = () => isSettingsDirty(baselineComparable, buildCurrentSubmission().comparable);
-  let saveOutcomeUnknown = false;
+  // Once the exact submitted source store is known committed, scrub its write-only
+  // key inputs and clear flags. New unsaved edits in other domains remain intact.
+  const finalizeSourceCommit = submission => {
+    for (const key of SOURCE_STORE_KEYS) {
+      const committed = submission.payload[key];
+      if (!committed || !data[key]) continue;
+      const current = normalizeSourceStore(key, data[key]);
+      if (canonicalStringify(current) !== canonicalStringify(committed)) continue;
+      for (const row of data[key].sources) {
+        row.hasKey = row.providerRef || row.clearApiKey ? false : Boolean(row.apiKey || row.hasKey);
+        row.apiKey = "";
+        row.clearApiKey = false;
+        row.apiKeyPreview = "";
+      }
+      data[key]._explicitSave = false;
+      const clean = normalizeSourceStore(key, data[key]);
+      sourceInitialSerialized[key] = canonicalStringify(clean);
+      submission.comparable[key] = clean;
+      sourcePanels[key]?.clearResults();
+    }
+  };
   const conflictBanner = h("div", { role: "alert", hidden: true },
     h("p", {}, "设置已被其他客户端更新或需要恢复，草稿保留，不能再提交旧版本。"),
     button("重新加载最新设置", async () => {
@@ -1915,6 +1979,7 @@ export async function settingsDialog(options = null) {
     if (saveBtn) saveBtn.disabled = busy;
     if (restartBtn) restartBtn.disabled = busy;
     if (cancelBtn) cancelBtn.disabled = busy;
+    for (const panel of Object.values(sourcePanels)) panel.setBusy(busy);
   };
   const save = async ({ close = true, silent = false, fromRestart = false } = {}) => {
     if (restarting && !fromRestart) return false;
@@ -1939,6 +2004,7 @@ export async function settingsDialog(options = null) {
         return false;
       }
       revision = reply.settingsRevision;
+      finalizeSourceCommit(submission);
       baselineComparable = advanceBaselineToSubmitted(submittedComparable);
       if (close && !isDirty() && isActiveSettingsDialog(settingsCoord, binding.dialogId)) box.close();
       if (!silent) {
@@ -1961,12 +2027,17 @@ export async function settingsDialog(options = null) {
           );
           if (reloaded?.committedOperation?.revision && reloaded.committedOperation.revision === reloaded.settingsRevision) {
             revision = reloaded.settingsRevision;
+            finalizeSourceCommit(submission);
             baselineComparable = advanceBaselineToSubmitted(submission.comparable);
             saveOutcomeUnknown = false;
             toast("已核验本次保存已落盘；请再次检查后手动重启（如需要）");
             return false;
           }
           if (reloaded && typeof reloaded === "object") {
+            for (const key of SOURCE_STORE_KEYS) {
+              const draft = createSourceStoreDraft(key, reloaded[key]);
+              if (draft) reloaded[key] = draft;
+            }
             const reloadedComparable = buildSettingsSubmission(reloaded, {
               wsInitialSerialized: wsBefore,
               wsSelectedProvider: String(reloaded.webSearch?.provider ?? ""),
@@ -2067,6 +2138,13 @@ export async function settingsDialog(options = null) {
     dismiss: true,
     onclose: () => {
       settingsCoord = unmountSettingsDialog(settingsCoord, binding.dialogId);
+      // Credentials are held only in this local draft; wipe after explicit dismissal.
+      for (const key of SOURCE_STORE_KEYS) {
+        for (const row of (Array.isArray(data[key]?.sources) ? data[key].sources : [])) {
+          row.apiKey = "";
+          row.clearApiKey = false;
+        }
+      }
     },
     buttons: [
       ...(versionLabel ? [versionLabel] : []),
@@ -2076,6 +2154,7 @@ export async function settingsDialog(options = null) {
       saveBtn,
     ],
   });
+  for (const panel of Object.values(sourcePanels)) panel.render();
   box.addEventListener("keydown", (event) => {
     if (event.ctrlKey && event.key === "s") { event.preventDefault(); save(); }
   });

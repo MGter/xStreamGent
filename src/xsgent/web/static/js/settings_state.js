@@ -253,6 +253,142 @@ export function normalizeWebNetworkPayload(net) {
   };
 }
 
+/** @typedef {"speechSources" | "searchSources"} SourceStoreKey */
+
+/** @type {readonly SourceStoreKey[]} */
+export const SOURCE_STORE_KEYS = ["speechSources", "searchSources"];
+
+/** Known optional search budgets; omit absent values so the server preserves legacy defaults. */
+export const SEARCH_SOURCE_OPTIONAL_FIELDS = [
+  "maxTokens", "maxUses", "maxResults", "searchMaxQueries", "timeoutSeconds",
+  "requestsPerSecond", "sendOriginalQuestion", "fetch", "fetchBaseUrl",
+  "fetchMaxChars", "digest", "digestThresholdChars", "maxInflightAsync",
+];
+
+/**
+ * Serialize only editable source fields; server's masks/preview/override metadata never becomes credentials.
+ * @param {SourceStoreKey} kind
+ * @param {Record<string, any>} row
+ * @returns {Record<string, any>}
+ */
+export function normalizeSourceRow(kind, row) {
+  const providerRef = kind === "searchSources" ? String(row.providerRef ?? "") : "";
+  const clearApiKey = !providerRef && Boolean(row.clearApiKey);
+  /** @type {Record<string, any>} */
+  const normalized = {
+    id: String(row.id ?? ""),
+    name: String(row.name ?? ""),
+    company: String(row.company ?? ""),
+    protocol: String(row.protocol ?? ""),
+    endpoint: String(row.endpoint ?? ""),
+    model: String(row.model ?? ""),
+    enabled: row.enabled !== false,
+    apiKeyName: String(row.apiKeyName ?? ""),
+    apiKey: providerRef || clearApiKey ? "" : String(row.apiKey ?? ""),
+    clearApiKey,
+  };
+  if (kind === "speechSources") {
+    normalized.tier = String(row.tier ?? "medium");
+    normalized.autoPunctuate = row.autoPunctuate !== false;
+  } else {
+    normalized.providerRef = providerRef;
+    for (const key of SEARCH_SOURCE_OPTIONAL_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(row, key) && row[key] !== undefined) {
+        normalized[key] = cloneJson(row[key]);
+      }
+    }
+  }
+  return normalized;
+}
+
+/**
+ * @param {SourceStoreKey} kind
+ * @param {unknown} store
+ * @returns {Record<string, any> | null}
+ */
+export function normalizeSourceStore(kind, store) {
+  if (!store || typeof store !== "object") return null;
+  const row = /** @type {Record<string, any>} */ (store);
+  const version = kind === "speechSources" ? 1 : 2;
+  if (row.schemaVersion !== version || !Array.isArray(row.sources)
+      || row.sources.some((/** @type {unknown} */ item) => !item || typeof item !== "object" || Array.isArray(item))) return null;
+  return {
+    schemaVersion: version,
+    enabled: Boolean(row.enabled),
+    defaultSourceId: String(row.defaultSourceId ?? ""),
+    sources: row.sources.map((/** @type {Record<string, any>} */ source) => normalizeSourceRow(kind, source)),
+  };
+}
+
+/**
+ * Initialize a mutable settings draft from a redacted GET. Never copy a server-returned raw key.
+ * @param {SourceStoreKey} kind
+ * @param {unknown} store
+ * @returns {Record<string, any> | null}
+ */
+export function createSourceStoreDraft(kind, store) {
+  const normalized = normalizeSourceStore(kind, store);
+  if (!normalized) return null;
+  const raw = /** @type {Record<string, any>} */ (store);
+  return {
+    ...normalized,
+    overrideSource: String(raw.overrideSource ?? ""),
+    sources: normalized.sources.map((/** @type {Record<string, any>} */ source, /** @type {number} */ index) => ({
+      ...source, apiKey: "", clearApiKey: false,
+      hasKey: Boolean(raw.sources[index].hasKey),
+      apiKeyPreview: String(raw.sources[index].apiKeyPreview ?? ""),
+    })),
+  };
+}
+
+/**
+ * Test a provider reference using the *saved* model provider, not an unsaved draft or fallback.
+ * Only opaque origin metadata participates; API keys are never copied into the search test.
+ * @param {SourceStoreKey} kind
+ * @param {Record<string, any>} row
+ * @param {Record<string, any>[]} savedProviders
+ * @param {Record<string, any>[]} currentProviders
+ * @returns {{draft: Record<string, any>, origin: string, host: string}}
+ */
+export function sourceTestTarget(kind, row, savedProviders, currentProviders) {
+  const draft = normalizeSourceRow(kind, row);
+  let endpoint = draft.endpoint;
+  if (kind === "searchSources" && draft.providerRef) {
+    const id = draft.providerRef;
+    if (id === "default") throw new Error("请选择已保存的独立模型来源");
+    const saved = savedProviders.find(provider => provider.id === id);
+    const current = currentProviders.find(provider => provider.id === id);
+    if (!saved || !current || saved.enabled === false || current.enabled === false) {
+      throw new Error("引用的模型来源尚未保存或已停用，请先保存合法的模型来源");
+    }
+    const shape = (/** @type {Record<string, any>} */ provider) => canonicalStringify({
+      baseUrl: provider.baseUrl, api: provider.api, enabled: provider.enabled,
+      apiKeyEnv: provider.apiKeyEnv, apiKey: provider.apiKey || "",
+    });
+    if (shape(saved) !== shape(current)) {
+      throw new Error("引用的模型来源地址、协议或凭据有未保存修改，请先保存后测试");
+    }
+    endpoint = draft.endpoint || String(saved.baseUrl ?? "");
+    const savedUrl = new URL(saved.baseUrl);
+    if (savedUrl.protocol !== "https:" || new URL(endpoint).origin !== savedUrl.origin
+      || (draft.fetchBaseUrl && new URL(draft.fetchBaseUrl).origin !== savedUrl.origin)) {
+      throw new Error("引用的模型来源与搜索/抓取地址必须使用同一 HTTPS 协议、域名及端口");
+    }
+  }
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new Error("请先填写有效的来源地址");
+  }
+  if (url.username || url.password || (kind === "speechSources"
+    ? url.protocol !== "wss:"
+    : !["https:", "http:"].includes(url.protocol))) {
+    throw new Error("来源地址协议不合法，或地址含有用户名或密码");
+  }
+  return { draft, origin: url.origin, host: url.hostname.toLowerCase() };
+}
+
 /**
  * 仅保留 settings.save 真正消费的领域字段（剔除 UI 辅助字段与只读元数据）。
  * 严格区分省略、null、false、0 与空字符串。
@@ -263,6 +399,7 @@ export function normalizeWebNetworkPayload(net) {
  *   initialNetBindMode?: string,
  *   initialNetBindHosts?: string,
  *   session?: string,
+ *   sourceInitialSerialized?: Partial<Record<SourceStoreKey, string>>,
  * }} [opts]
  * @returns {{
  *   payload: Record<string, unknown>,
@@ -322,7 +459,11 @@ export function buildSettingsSubmission(draft, opts = {}) {
   const wsLocked = Boolean(ws?.lockedByConfigToml);
   const wsPayload = normalizeWebSearchPayload(ws, opts.wsSelectedProvider ?? String(ws?.provider ?? ""));
   const wsSerialized = JSON.stringify(wsPayload);
-  if (!wsLocked && opts.wsInitialSerialized !== undefined && wsSerialized !== opts.wsInitialSerialized) {
+  // A new-server source store (including an empty one) supersedes the old flat editor.
+  // Unknown versions must not fall back to legacy writes either.
+  const hasSearchSources = Object.prototype.hasOwnProperty.call(draft, "searchSources")
+    && draft.searchSources != null;
+  if (!hasSearchSources && !wsLocked && opts.wsInitialSerialized !== undefined && wsSerialized !== opts.wsInitialSerialized) {
     domain.webSearch = cloneJson(wsPayload);
   }
 
@@ -340,6 +481,19 @@ export function buildSettingsSubmission(draft, opts = {}) {
 
   const comparable = cloneJson(domain);
   const payload = cloneJson(domain);
+  for (const kind of SOURCE_STORE_KEYS) {
+    const source = normalizeSourceStore(kind, draft[kind]);
+    if (!source) continue;
+    // Comparable includes all supported stores. Only explicit source edits are persisted,
+    // so saving unrelated fields never migrates legacy search or disables auto discovery.
+    const explicit = draft[kind]?._explicitSave === true;
+    comparable[kind] = explicit ? { ...source, _explicitSave: true } : source;
+    const initial = opts.sourceInitialSerialized?.[kind];
+    if (initial !== undefined && (explicit || canonicalStringify(source) !== initial)
+        && !draft[kind]?.overrideSource) {
+      payload[kind] = cloneJson(source);
+    }
+  }
   if (opts.session) {
     payload.session = opts.session;
   }
@@ -378,6 +532,16 @@ export function stripWriteOnlySecrets(comparable) {
     delete ws.apiKey;
     copy.webSearch = ws;
   }
+  for (const kind of SOURCE_STORE_KEYS) {
+    const source = /** @type {Record<string, any> | undefined} */ (copy[kind]);
+    if (!source || !Array.isArray(source.sources)) continue;
+    source.sources = source.sources.map((/** @type {Record<string, any>} */ row) => {
+      const next = { ...row };
+      delete next.apiKey;
+      delete next.clearApiKey;
+      return next;
+    });
+  }
   return copy;
 }
 
@@ -398,7 +562,9 @@ export function reconcileAfterUnknownOutcome(submittedComparable, reloadedCompar
   // Write-only changes cannot be confirmed by a GET that never echoes secrets.
   const submitted = /** @type {Record<string, any>} */ (submittedComparable);
   if (submitted.apiKey || submitted.providers?.some?.((/** @type {Record<string, unknown>} */ p) => p.apiKey) ||
-      submitted.webSearch?.apiKey || submitted.webSearch?.clearApiKey) return "unverifiable";
+      submitted.webSearch?.apiKey || submitted.webSearch?.clearApiKey ||
+      SOURCE_STORE_KEYS.some(kind => submitted[kind]?.sources?.some(
+        (/** @type {Record<string, any>} */ row) => row.apiKey || row.clearApiKey))) return "unverifiable";
   return "confirmed";
 }
 

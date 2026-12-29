@@ -878,3 +878,169 @@ def test_web_e2e_settings_cross_tab_cas_preserves_stale_draft(
             browser.close()
     finally:
         server.stop()
+
+
+def test_web_e2e_source_cards_revision_bound_draft_tests_and_cas(
+    tmp_path: Path,
+    isolated_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S09: real settings panes and WS/CAS with fake vendor probes only."""
+    import asyncio
+
+    from xsgent.app import sources
+    from xsgent.config import load_speech_sources_store, load_web_search_sources_store
+
+    # No vendor connection is made. The RPC handler still performs production
+    # confirmation/revision guards before reaching these deterministic probes.
+    del isolated_home
+    search_calls: list[dict[str, Any]] = []
+    speech_modes: list[str] = []
+    arrived, release = threading.Event(), threading.Event()
+
+    async def fake_search(draft, *_args, **_kwargs):
+        search_calls.append(dict(draft))
+        if len(search_calls) == 1:
+            arrived.set()
+            await asyncio.to_thread(release.wait, 10)
+        return sources.SourceTestResult(
+            ok=True,
+            kind="search",
+            mode="query",
+            target_host="api.tavily.com",
+            billed=True,
+            message="fake",
+            query="Python",
+            title="Synthetic public result",
+            domain="example.test",
+        )
+
+    async def fake_speech(_draft, *_args, mode="connect", **_kwargs):
+        speech_modes.append(mode)
+        return sources.SourceTestResult(
+            ok=True,
+            kind="speech",
+            mode=mode,
+            target_host="openspeech.bytedance.com",
+            billed=mode == "sample",
+            message="fake",
+        )
+
+    monkeypatch.setattr(sources, "test_search_source", fake_search)
+    monkeypatch.setattr(sources, "test_speech_source", fake_speech)
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            contexts = [
+                browser.new_context(viewport={"width": 1440, "height": 900}) for _ in range(2)
+            ]
+            pages = [context.new_page() for context in contexts]
+            for page in pages:
+                _login_and_wait_hello(page, server.base_url, server.token)
+                page.locator('button[data-hint="settings"]').click()
+                page.locator("dialog.settings").wait_for(state="visible")
+                page.locator("dialog.settings").get_by_role(
+                    "button", name="搜索来源", exact=True
+                ).click()
+
+            page, _stale_page = pages
+            box, stale = [item.locator("dialog.settings") for item in pages]
+
+            def add_tavily(dialog, name, secret):
+                panel = dialog.locator('[data-source-kind="searchSources"]')
+                panel.get_by_label("公司与协议预设").select_option("tavily-search")
+                panel.get_by_role("button", name="添加来源", exact=True).click()
+                card = panel.locator("[data-source-id]").last
+                card.get_by_label("来源昵称").fill(name)
+                card.get_by_label("API Key（仅写入，不回显）").fill(secret)
+                return card
+
+            card = add_tavily(box, "Account A", "synthetic-key-A")
+            # Confirmation is an explicit user click; cancel sends nothing.
+            card.get_by_role("button", name="测试搜索", exact=True).click()
+            confirm = page.get_by_role("dialog").filter(has_text="目标：https://api.tavily.com")
+            confirm.get_by_text("请求可能产生厂商费用", exact=False).wait_for()
+            confirm.get_by_role("button", name="取消", exact=True).click()
+            assert search_calls == []
+
+            # Edit a pending test's draft. Its late result must not decorate the new draft.
+            card.get_by_role("button", name="测试搜索", exact=True).click()
+            page.get_by_role("button", name="确认测试", exact=True).click()
+            assert arrived.wait(5), "fake vendor probe was not reached"
+            card.get_by_label("来源昵称").fill("Account A edited")
+            release.set()
+            card.get_by_role("button", name="测试搜索", exact=True).wait_for(state="visible")
+            page.wait_for_function(
+                "() => !document.querySelector('[data-source-kind=searchSources] .provider-test').disabled"
+            )
+            assert card.get_by_text("草稿测试通过", exact=True).count() == 0
+
+            card.get_by_role("button", name="测试搜索", exact=True).click()
+            page.get_by_role("button", name="确认测试", exact=True).click()
+            card.get_by_text("草稿测试通过", exact=True).wait_for()
+            assert search_calls[-1]["name"] == "Account A edited"
+            assert search_calls[-1]["apiKey"] == "synthetic-key-A"
+            assert not load_web_search_sources_store().get("sources")
+            card.get_by_role("button", name="设为默认", exact=True).click()
+            box.get_by_label("启用网页搜索", exact=True).check()
+
+            # Speech and search share the same settings CAS but independent defaults.
+            box.get_by_role("button", name="语音来源", exact=True).click()
+            panel = box.locator('[data-source-kind="speechSources"]')
+            panel.get_by_role("button", name="添加来源", exact=True).click()
+            voice = panel.locator("[data-source-id]").last
+            voice.get_by_label("来源昵称").fill("Voice A")
+            voice.get_by_label("API Key（仅写入，不回显）").fill("synthetic-speech-key")
+            voice.get_by_role("button", name="试识别（静音样本）", exact=True).click()
+            page.get_by_text("服务端发送固定 80ms 静音 PCM 样音", exact=False).wait_for()
+            page.get_by_role("button", name="确认测试", exact=True).click()
+            voice.get_by_text("草稿测试通过", exact=True).wait_for()
+            assert speech_modes == ["sample"]
+            assert not load_speech_sources_store().get("sources")
+            voice.get_by_role("button", name="设为默认", exact=True).click()
+            box.get_by_label("启用实时语音听写", exact=True).check()
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+
+            search = load_web_search_sources_store()
+            speech = load_speech_sources_store()
+            assert search["enabled"] and speech["enabled"]
+            assert search["sources"][0]["api_key"] == "synthetic-key-A"
+            assert speech["sources"][0]["api_key"] == "synthetic-speech-key"
+
+            # Stale source edits and typed secrets are kept, never re-applied blindly.
+            stale_card = add_tavily(stale, "stale draft", "synthetic-stale-key")
+            stale.get_by_role("button", name="保存", exact=True).click()
+            stale.get_by_text("设置已被其他客户端更新或需要恢复", exact=False).wait_for()
+            assert (
+                stale_card.get_by_label("API Key（仅写入，不回显）").input_value()
+                == "synthetic-stale-key"
+            )
+            stale.get_by_role("button", name="在最新设置上重新应用我的修改", exact=True).click()
+            stale.get_by_text(
+                "需要手动审核重叠修改或复合设置：searchSources", exact=False
+            ).wait_for()
+            assert load_web_search_sources_store() == search
+
+            # Reopen and save a rename with blank key; existing account/key and independent
+            # voice source are not overwritten or migrated through the old single form.
+            page.locator('button[data-hint="settings"]').click()
+            box.wait_for(state="visible")
+            box.get_by_role("button", name="搜索来源", exact=True).click()
+            saved_card = box.locator('[data-source-kind="searchSources"] [data-source-id]').first
+            assert saved_card.get_by_label("API Key（仅写入，不回显）").input_value() == ""
+            saved_card.get_by_label("来源昵称").fill("Renamed A")
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            final = load_web_search_sources_store()
+            assert final["sources"][0]["name"] == "Renamed A"
+            assert final["sources"][0]["api_key"] == "synthetic-key-A"
+            assert load_speech_sources_store() == speech
+            for context in contexts:
+                context.close()
+            browser.close()
+    finally:
+        release.set()
+        server.stop()
