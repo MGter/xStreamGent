@@ -346,7 +346,8 @@ def test_cli_recovery_only_accepts_proven_prelaunch_dead_writer(tmp_path: Path) 
     assert diagnosis.exit_code == 0, diagnosis.output
     data = json.loads(diagnosis.output)["data"]
     assert data["writer_phase"] == "prepared" and data["recoverable"] is True
-    assert store.writer_lease(record.id).phase == "prepared"  # diagnostic is read-only
+    lease = store.writer_lease(record.id)
+    assert lease is not None and lease.phase == "prepared"  # diagnostic is read-only
 
     fields = [
         "--expected-generation", str(data["writer_generation"]),
@@ -358,7 +359,8 @@ def test_cli_recovery_only_accepts_proven_prelaunch_dead_writer(tmp_path: Path) 
     extra.write_text("untracked\n", encoding="utf-8")
     changed = runner.invoke(main, [*cmd, *fields])
     assert changed.exit_code != 0
-    assert store.writer_lease(record.id).phase == "prepared"
+    lease = store.writer_lease(record.id)
+    assert lease is not None and lease.phase == "prepared"
     extra.unlink()
     # Refresh expected facts after the modification.
     data = json.loads(runner.invoke(main, cmd).output)["data"]
