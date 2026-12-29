@@ -51,7 +51,7 @@ xsgent --help
 | 执行内核 | 自实现流式 Agent 循环、结构化工具调用、有限重试和预算、工具异常分类、后台任务与取消 |
 | 工作区 | 文件读写/精确编辑、搜索、文件状态与版本检查、符号导航和可选 LSP、SSH 远程执行 |
 | 状态与恢复 | JSONL 会话、上下文压缩、项目指令快照、Git checkpoint/worktree、显式恢复与对账 |
-| 权限与约束 | 文件工具路径检查、系统写入沙箱、审批、一次性升权、受限写入授权；不静默降级为高权限 |
+| 权限与约束 | 文件工具路径检查、系统写入沙箱、审批与作用域写授权；可显式请求严格隔离与独立网络控制，能力不足拒绝执行 |
 | 分支协作 | 统一 Branch Engine、任务派发、上下文隔离、信号/分支树、独立评审、组合验收与合并队列 |
 | 交付验证 | 项目检查、测试与结构化验收证据、成功宣称门禁、失败复现、可选变异测试 / bisect / ddmin 等工具链 |
 | 扩展 | MCP、skills、插件、hooks、按需加载的开发工具适配 |
@@ -123,14 +123,23 @@ L0   config / llm / protocols / paths      基础能力
 | `danger-full-access` | 不使用沙箱和审批，仅用于明确可信的执行环境 |
 | `auto` | 可选实验性 LLM 风险评审，默认关闭；并非 OS 沙箱，不等价于安全隔离 |
 
-- Linux：bwrap / Landlock 写入约束；Windows：受限令牌、ACL、Job Object 等**部分强制执行**。Windows 定向 CI 不代表所有原生 ACL、文件系统、冻结包场景都已充分验证。
-- macOS 等没有可用 OS 沙箱后端时，受约束 shell 命令 fail-closed；不要将可启动程序等同于获得安全隔离。
-- 沙箱不隔离网络，也不限制 shell 对宿主的全部读取。MCP 服务是用户配置的外部进程或服务，不受此沙箱保护；信任配置应谨慎。
-- SSH 执行发生在远端，按远端能力判定，不承诺所有系统组合及工具完全覆盖。
+**兼容写隔离是默认行为，不等同于禁网或宿主数据保密。** Linux 默认 bwrap / Landlock 提供写入约束，Windows 受限令牌、ACL 与 Job Object 为部分强制执行。默认的 `network_mode=deny` 字段不代表兼容模式已阻断网络。
+
+需要严格隔离时：
+
+```bash
+xsgent run --permission strict-on "审查这个仓库"
+```
+
+交互模式执行 `/permission strict-on`（strict 默认禁网）；`/permission network-allow` 或 `network-deny` 调整网络意图；`/permission strict-off` 明确返回兼容模式。隔离状态随会话保存，普通权限预设切换不会清除 strict。
+
+- Linux bwrap 的严格 profile 已接入实际执行入口并通过原生 CI 测试；能力不足时明确拒绝，不能自动升至 `danger-full-access`。
+- Landlock、Windows 受限令牌与实验性 macOS Seatbelt 未验证完整严格隔离，不能执行 strict 请求。macOS 仅显式实验开关启用，未通过真机可用性验收；没有可用后端时受约束命令 fail-closed。
+- SSH 远端严格请求须经客户端和宿主的版本与能力校验；旧远端不能满足则拒绝。MCP、用户终端与容器/SSH 启动器有独立信任边界，不由本地 shell 沙箱背书。
 - Web 登录者具有实际命令执行能力，默认仅本机监听；对其他设备开放时使用受控网络或 HTTPS，不公开长期令牌。
 - 会话日志与审计资料可能含项目敏感信息；运行数据默认存于 `~/.xsgent/`（可由 `XSGENT_HOME` 覆盖）。
 
-详细边界与待验收项见 [0033 跨平台手册](docs/designs/0033-cross-platform-implementation-review.md) 和 [0034 交付及运行时审核](docs/designs/0034-delivery-verification-runtime-audit.md)。
+当前能力/验证界限见[当前状态](docs/current-status.md)；详细使用、各后端限制与迁移说明见[使用手册](docs/usage.md)和[0036 安全边界](docs/designs/0036-process-environment-and-sandbox-hardening.md)。
 
 ## 开发与验证
 
@@ -143,7 +152,7 @@ uv run pytest -q tests/test_layering.py tests/test_architecture_contracts.py
 uv run python evals/run.py --dry-run
 ```
 
-`scripts/verify` 提供 Git 变更感知的增量校验，pytest-testmon 亦可用于本地反馈；二者不能替代合入前全量测试。真实模型评测和 fake/dry-run 区分，不以 mock 结果宣称模型效果。GitHub Actions 校验 Linux 全量、Windows 定向、静态检查和评测 smoke。
+`scripts/verify` 提供 Git 变更感知的增量校验，pytest-testmon 亦可用于本地反馈；二者不能替代合入前全量测试。真实模型评测和 fake/dry-run 区分，不以 mock 结果宣称模型效果。GitHub Actions 校验 Linux 全量与原生 strict 探针、Windows 定向、静态检查和评测 smoke；实际验证范围、测试计数与剩余边界统一记录于[当前状态](docs/current-status.md)。
 
 主要路径：
 
@@ -156,9 +165,11 @@ uv run python evals/run.py --dry-run
 ## 文档与维护
 
 - [使用手册](docs/usage.md)：安装、模型来源、配置、权限与入口说明。
+- [当前状态](docs/current-status.md)：已实施能力、检验基线、待验证边界与文档地图。
 - [需求台账](docs/requirements.md)、[设计决策](docs/decisions/)、[专题设计](docs/designs/)：记录为什么以及怎么实现；早期材料是历史记录，不是当前功能清单。
 - [0033](docs/designs/0033-cross-platform-implementation-review.md)、[0034](docs/designs/0034-delivery-verification-runtime-audit.md)：平台与交付质量的未关闭边界。
-- [0035 核心职责收敛与渐进重构](docs/designs/0035-core-responsibility-refactor-plan.md)、[0036 安全与沙箱加固](docs/designs/0036-process-environment-and-sandbox-hardening.md)：下一阶段实施方案；0036 的 P0 优先，尚未实现。
+- [0035 核心职责收敛与渐进重构](docs/designs/0035-core-responsibility-refactor-plan.md)、[0036 安全与沙箱加固](docs/designs/0036-process-environment-and-sandbox-hardening.md)：已部分实施，严格策略主要接线及 Linux 原生验收已通过；兼容/严格语义、内部 Git 安全与架构收敛仍待完善。
+- [0037 下一阶段开发 PLAN](docs/designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)：按优先级推进剩余工作。
 - [0044 练习服务退役](docs/decisions/0044-retire-reference-http-service.md)：此前独立的 HTTP/SSE 练习服务及其部署不再随正式 Harness 发行。Web/Desktop 的正式入口不受影响。
 
 授权：本仓库目前未提供 LICENSE；不要将其视为已经采用某种开源许可证。

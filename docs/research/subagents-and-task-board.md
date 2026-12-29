@@ -1,5 +1,7 @@
 # 子 Agent 与看板领取任务：实现方案调研与 xsgent 落点分析
 
+> **历史调研，非现行功能说明**：2026-12-25 后原子代理/常驻 worker/蜂群任务板收编入 [0017 统一 Branch Engine](../designs/0017-unified-branch-engine.md)；下述阶段状态仅表示调研当时进度。当前架构与用法见[当前状态](../current-status.md)及[使用手册](../usage.md)。
+
 调研日期：2026-12-21
 状态：调研 + 方案分析；**S0 一次性子代理已初步实现**（见
 [docs/decisions/0014-subagent-s0.md](../decisions/0014-subagent-s0.md)），S1–S3 尚未实现

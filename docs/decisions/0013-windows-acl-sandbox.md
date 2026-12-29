@@ -1,5 +1,7 @@
 # 0013 Windows ACL 受限令牌沙箱
 
+> **当前能力澄清**：受限令牌、ACL、Job 是兼容写约束的部分强制执行；后续新增明确继承句柄白名单和白名单环境块，严格隔离请求 fail-closed。当前 Windows 定向 CI 与仍需原生验收的项目见[当前状态](../current-status.md)及[0034](../designs/0034-delivery-verification-runtime-audit.md#15-整改补丁复审与收口记录2026-12-29)。
+
 日期：2026-12-21
 
 ## 背景

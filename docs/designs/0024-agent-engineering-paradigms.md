@@ -1,6 +1,8 @@
 # 0024 xsgent 工程设计指南：从模型接口到多 Agent 协作
 
-**设计提案 · 2026-12-26 · 待评审**
+**原始设计提案 · 2026-12-26 · 工程原则与历史示例**
+
+> 实施状态：可信反馈、并行集成、恢复复用与定位/推断工具已分批落地（见[决策 0038](../decisions/0038-toolchain-trusted-feedback.md)、[0039](../decisions/0039-parallel-integration-merge-queue.md)、[0040](../decisions/0040-recovery-and-reuse-toolchain.md)、[0041](../decisions/0041-localize-techniques-toolchain.md)、[0042](../decisions/0042-analysis-techniques-and-metrics.md)）。原文示例不是实时工具 schema；当前工程边界见[当前状态](../current-status.md)，剩余工作见 [0037 PLAN](0037-next-stage-hardening-and-core-consolidation-PLAN.md)。
 
 配套文档为《0022 开发工具链工程化集成手册》。0022 规划 Ruff、Pyright、测试工具及外部系统的接入。本文讨论这些工具接入之后，模型如何使用它们，多个 Agent 如何分享成果，以及框架依据什么接受一次变更。文中的接口、数据和执行记录均为设计示例，尚未对照仓库实现或实测。
 

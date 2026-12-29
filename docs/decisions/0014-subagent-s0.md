@@ -1,5 +1,7 @@
 # 0014 一次性子代理（S0）实现决策
 
+> **历史决策**：后续实现已由 [0017 统一 Branch Engine](../designs/0017-unified-branch-engine.md) 接管，早期 S0–S3 状态非当前实现；见[当前状态](../current-status.md)。
+
 日期：2026-12-21
 状态：已实现（S0）；后续 S1 任务板、S2 常驻 worker、S3 worktree 未做
 调研与方案见 [docs/research/subagents-and-task-board.md](../research/subagents-and-task-board.md)。

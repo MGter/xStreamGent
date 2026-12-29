@@ -1,6 +1,6 @@
 # xStreamGent 使用手册
 
-本文是当前 CLI/TUI/Web/Desktop 的进阶操作参考。项目定位、快速开始和平台安全边界见 [README](../README.md)。
+本文是当前 CLI/TUI/Web/Desktop 的进阶操作参考。项目定位与快速开始见 [README](../README.md)，已实施能力、平台安全边界与验证基准见[当前状态](current-status.md)。
 早期独立 HTTP/SSE 练习服务已退役，正式 Web 入口为 `xsgent web`。实际命令与当前版本能力以 `xsgent --help`、
 子命令帮助及交互 `/help` 为准。
 
@@ -123,7 +123,7 @@ xsgent web                         # 浏览器界面（http://127.0.0.1:5080）
 ```
 
 公共选项：`--cwd <path>` 指定工作目录；`--permission <name>` 指定权限预设
-（`read-only` / `workspace-write` / `danger-full-access`；实验性 `auto` 见下文）。未指定时新会话用
+（`read-only` / `workspace-write` / `danger-full-access`；实验性 `auto` 见下文），也支持 `strict-on`、`strict-off`、`network-allow`、`network-deny`（见[权限预设](#权限预设)）。未指定时新会话用
 `workspace-write`，恢复会话沿用会话里保存的权限状态；显式指定会切换并写入会话日志。
 `--agent-name <name>` / `--user-name <name>` 设置聊天双方的显示名称。
 
@@ -254,7 +254,7 @@ xsgent tui --remote user@host:~/proj
 
 模型、会话、审批保留在本机；工作区操作通过 SSH 在目标机器执行。认证沿用 SSH 配置、密钥和 agent；
 若确需密码可交互输入。可在会话中使用 `/remote`、`/remote status`、`/remote cd [目录]`、`/remote off`。
-远程路径按目标平台解释，不能用本地路径规则代替。远端沙箱依其原生平台能力；不支持的操作应拒绝或显式降级。
+远程路径按目标平台解释，不能用本地路径规则代替。远端沙箱依原生平台能力；strict 请求由客户端和宿主双端检查 policy version 与能力，旧版或能力不足的宿主必须拒绝，不得静默降级。远端不应假定本地临时目录与单次写授权能够直接转移；混合版本和授权路径仍须对应平台验证。
 真实双向 SSH、Windows/macOS 宿主组合与冻结发行包的验证边界见 [0033](designs/0033-cross-platform-implementation-review.md)。
 
 ## 会话、目标与分支
@@ -272,18 +272,17 @@ xsgent tui --remote user@host:~/proj
 
 ## 权限预设
 
-参考 DSH 的思路，权限拆成 `sandbox`（文件写范围）和 `approval`（`ask` / `never`）
-两条轴，再打包成三档预设：
+基础权限预设由 `sandbox`（文件写范围）和 `approval`（`ask` / `never`）两轴组成，另有独立的 strict/network 策略（不随普通预设切换而丢失）：
 
-| 预设 | sandbox | approval | 阶段 2 下的实际行为 |
+| 预设 | sandbox | approval | 兼容模式下的实际行为 |
 |---|---|---|---|
 | `read-only` | `read-only` | `ask` | `write_file` 直接拒绝；命令可执行但写入被内核拒绝 |
 | `workspace-write`（默认） | `workspace-write` | `ask` | 工作区内与 `/tmp` 可写（普通写不询问）；命令在沙箱中执行；越权需升权审批 |
 | `danger-full-access` | `danger-full-access` | `never` | 跳过沙箱与审批并放开路径限制 |
 | `auto`（实验性，默认关闭） | `danger-full-access` | `ask` | 每个非只读工具调用由 LLM 评审：low 放行 / medium 审批 / high 拒绝，失败按拒绝 |
 
-权限状态保存在会话日志中（`sandbox/mode`、`approval/policy`，另记
-`permission/preset` 审计），恢复会话时可重放；`custom` 表示两条轴的组合不匹配任何
+权限状态保存在会话日志中（`sandbox/mode`、`approval/policy`、`permission/isolation`，另记
+`permission/preset` 审计），恢复会话时可重放；`custom` 表示基础两轴的组合不匹配任何
 内置预设。`xsgent chat` 里用 `/permission` 查看，`/permission <preset>` 切换。
 
 审批结果封闭为 `allowed-once` / `rejected` / `cancelled` / `unavailable`，只有
@@ -292,22 +291,36 @@ xsgent tui --remote user@host:~/proj
 `approval/asked` / `approval/decided` 审计事件（不进入模型上下文）。只有真正的终端
 才启用 y/n 应答者；非交互 stdin 没有审批通道。
 
-**沙箱行为：** 启动时按平台探测并在进程内缓存结果（Linux 为 `bwrap` → `Landlock`，
-Windows 为受限令牌 ACL 后端），启动信息和 `/permission` 会显示当前后端与
-enforcement（完整/部分强制执行）。`workspace-write` 下工作区内的 `write_file` 和
-`run_command` 写入不再逐次询问；`read-only` 下命令仍可执行（读取宿主文件不受沙箱
-限制），但所有文件写入被沙箱拒绝，且**不授予 `/tmp` 写权限**。没有可用后端时，
-受约束模式的命令 fail-closed，不会静默无隔离执行。
+### 兼容写隔离（默认）
 
-Linux 上 `/tmp` 的语义随后端不同：`bwrap` 为 `/tmp` 挂载私有 tmpfs，命令退出即消失；
-`Landlock` 放行宿主 `/tmp`。沙箱只管文件写：`read_file` 限制在活跃工作区内，
-`run_command` 可读宿主文件，网络不在沙箱范围内。`/permission` 会按当前后端说明这些
-差异。
+Linux 探测 bwrap → Landlock；Windows 为受限令牌 ACL/Job；macOS Seatbelt 仅实验性显式 opt-in。探测在进程内缓存。后端展示的 legacy enforcement 指既有写约束，不代表所有读取、IPC、网络、环境与进程能力均经过验证。
 
-模型可同时提供 `sandbox_permissions` 与 `justification` 申请更宽的模式，只有获得
-`allowed-once` 才对这个当前调用生效；参数必须成对、理由非空，申请当前或更窄模式是
-no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access` 仅用于信任环境。
-沙箱不隔离网络，也不隐藏进程可见性；额外可写根及路径级授权按当前工具契约和审批处理，详见 [0025](designs/0025-scoped-write-grants.md)。
+- bwrap 的 workspace-write 允许工作区及私有 /tmp 写入；read-only 不授予宿主 /tmp 写权限（一次性授权与只读角色临时目录是例外）。Landlock 的临时目录语义不同，可放行宿主 /tmp；Windows 具体写边界依 ACL 后端。注意兼容模式的 Linux shell 仍可读广泛宿主文件，不保证网络隔离。
+- `network_mode=deny` 是严格策略的默认意图，**不是兼容模式已经禁网的证明**。没有支持的写约束后端时，受约束命令拒绝执行，不会静默裸跑。
+- 模型可同时提供 `sandbox_permissions` 与 `justification` 申请一次性更宽文件写模式，只有 `allowed-once` 对当次生效；当前或更窄权限 no-op，`approval=never` 自动拒绝。额外可写根及路径级授权见 [0025](designs/0025-scoped-write-grants.md)。严格模式禁止整档升至 danger-full-access。
+
+### 严格隔离（显式启用）
+
+新会话可用：
+
+```bash
+xsgent run --permission strict-on "阅读项目并运行工作区内的测试"
+xsgent chat --permission strict-on
+```
+
+交互模式：`/permission strict-on`、`/permission strict-off`、`/permission network-allow`、`/permission network-deny`。strict-on 默认 deny，network-allow 是用户显式放开整个网络轴，不是按域名限制；network-deny 收回。strict-off 明确恢复兼容语义，再开启 strict 时网络默认 deny。普通预设切换不取消 strict；不允许与 danger-full-access 共存。权限保存在会话事件中，重载不会丢失。已启动的旧任务及用户亲自操作的终端不自动被追溯隔离。
+
+| 后端 | strict 当前状态 |
+|---|---|
+| Linux bwrap | 完整 profile 的合成读写、网络、IPC/PID namespace、环境与进程测试已在指定原生 CI 通过；当前宿主无法验证必要维度时拒绝 |
+| Linux Landlock | 现有写约束不足以证明完整严格读/网络/IPC，拒绝 strict |
+| Windows 受限令牌 | 部分写约束与进程 Job，拒绝 strict |
+| macOS Seatbelt | `XSGENT_EXPERIMENTAL_MACOS_SEATBELT=1` 且探测成功才启用实验性后端；未有实际 macOS 完整 profile 验收，拒绝 strict |
+| 无可用后端 / 远端旧版本 | 受约束请求拒绝；不要以自动降级方式规避 |
+
+严格模式的实际命令通过批准的工作区、只读工具链目录和私有临时目录执行；模型角色 tmp 与控制面会话目录分离。只读工作区不允许写入，私有 tmpfs/显式授权临时路径为区别于宿主写入的受限范围。路径与敏感目录重叠须拒绝。未接入严格执行的扩展、宿主 worktree 与 hook 等路径会明确拒绝或不运行。子进程环境净化与宿主启动器环境分级独立于写约束；用户 PTY、外部 MCP 和宿主控制面不自动获得严格沙箱保护。
+
+切换 strict 后如出现 `POLICY_UNAVAILABLE`，查看 `/permission` 和后端能力，选择有实际验证的 Linux 后端/远端，或由用户明确决定是否接受兼容模式。不要要求模型隐式升权。挂载中的 Unix socket、硬链接/路径身份竞态、跨平台覆盖以及受信 Git 执行仍有专项待验收；详见[当前状态](current-status.md)和[0036](designs/0036-process-environment-and-sandbox-hardening.md)。
 
 **实验性 Auto review（阶段 3，默认关闭）：** 配置 `[auto_review] enabled = true`
 （或环境变量 `XSGENT_AUTO_REVIEW_ENABLED=true`）后，`/permission auto` 与

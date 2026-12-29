@@ -1,6 +1,6 @@
 # 需求记录
 
-本文件记录用户在对话中提出的需求，保证每个需求都有可追溯的落点。
+本文件记录用户在对话中提出的需求，保证每个需求都有可追溯的落点。台账保留原需求与当时的验证，不用旧行号、测试数量或“已完成”指代今天所有功能；当前状态参见 [current-status.md](current-status.md)。
 
 ## 记录约定
 
@@ -84,6 +84,12 @@
 | R-0068 | 2026-12-27 | 会话 Freezing 暂停与恢复：新增 `agent/freeze.py`（`SessionFreezeController` / `SessionFreezeRegistry` 协作安全点挂起、POSIX 进程组 `SIGSTOP`/`SIGCONT` 暂停与恢复），接入 `agent/loop.py`，新增 `/freeze`、`/unfreeze` 斜杠命令与 `GET/POST /api/sessions/{session_id}/freeze`、`POST /api/sessions/{session_id}/unfreeze` Web API | 已完成 | `src/xsgent/agent/{freeze,loop}.py`、`src/xsgent/app/commands.py`、`src/xsgent/web/server.py`、`tests/test_session_freeze.py`（提交 `48c7d50`） |
 | R-0069 | 2026-12-27 | 异构交叉审阅引擎、`[media]` 图像策略配置、无头浏览器 Playwright MCP/E2E 与 TUI `@` 路径引用：新增 `agent/branch/cross_review.py`（盲审聚合与分歧裁决）、`media_policy.py` 与 `config.py` `[media]` 配置段、内置 `BrowserPlugin`（包装 `@playwright/mcp` 且只读工具免审批）与 `tests/test_web_e2e_playwright.py` 冒烟套件、TUI 文件树 `@` 快捷键将 `@[相对路径]` 插入聊天输入框 | 已完成 | `src/xsgent/{media_policy,config}.py`、`src/xsgent/agent/branch/cross_review.py`、`src/xsgent/extensions/builtin/{browser,__init__}.py`、`src/xsgent/tui/explorer.py`、`tests/test_{cross_review_media_browser,web_e2e_playwright}.py`（提交 `def261c`） |
 | R-0070 | 2026-12-27 | 沉淀受 LangGraph 启发的显式回合检查点、确定性 DAG 工作流运行器与跨会话命名空间记忆设计稿（按用户要求暂不实施，先留在设计稿中） | 草案（暂不实施） | [设计稿 0032](designs/0032-langgraph-inspired-checkpoints-and-dag.md) |
+| R-0071 | 2026-12-28~29 | 跨平台运行时、交付正确性及验收可信度独立复审与整改 | 部分收口；F3/F10 仍有边界 | [0033](designs/0033-cross-platform-implementation-review.md)、[0034 §15](designs/0034-delivery-verification-runtime-audit.md#15-整改补丁复审与收口记录2026-12-29)、ecb7514 |
+| R-0072 | 2026-12-29 | 退役 HTTP/SSE 练习服务、专用依赖与部署，清理 README | 已完成 | [0044](decisions/0044-retire-reference-http-service.md)、965a06c |
+| R-0073 | 2026-12-29 | 0035 核心职责收敛：强类型装配、评审和 goal 纯逻辑、部分配置/路由/审计抽取 | 部分实施 | [0035](designs/0035-core-responsibility-refactor-plan.md)、fbd3fdc、9d52af9；旧构造器及核心事务待继续收口 |
+| R-0074 | 2026-12-29 | 0036 环境白名单、strict/network 权限持久化、原生严格 bwrap、远端双端能力验证 | 主要接线与 Linux 原生验收已完成；其他能力与输出语义待验证 | [0036](designs/0036-process-environment-and-sandbox-hardening.md)、d0eea18、[CI](https://github.com/MGter/xStreamGent/actions/runs/52435227634) |
+| R-0075 | 2026-12-29 | 重新制定后续安全、结构重构、异常与 Web 治理方案 | 已整理，待实施 | [0037 PLAN](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md) |
+| R-0076 | 2026-12-29 | 按当前实际行为整理 README、使用手册、架构和原审核状态，避免旧事实误导 | 文档已更新，生产代码未修改 | [当前状态](current-status.md)、[使用手册](usage.md)、[架构总览](architecture/00-总览.md) |
 
 ## 历史决策索引
 

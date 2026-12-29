@@ -1,10 +1,11 @@
 # 0036 子进程环境、网络、敏感数据与跨平台沙箱边界加固实施方案
 
-> 状态：修订版（R1：补齐 CA/venv 非秘密白名单与 bwrap 工具链只读根解析，进入实施）
+> 当前状态（2026-12-29 / d0eea18）：关键接线、严格 Linux 原生 profile 和部分执行面净化已实现；剩余 Git/辅助子进程、有效网络展示、IPC/路径身份及其他平台仍待加固。最新验证见 [当前状态](../current-status.md)，后续见 [0037 PLAN](0037-next-stage-hardening-and-core-consolidation-PLAN.md)。
 > 日期：2026-12-29（UTC+8）
 > 基准：[965a06c727d3115b15d659c3da433187d13183fe](https://github.com/MGter/xStreamGent/tree/965a06c727d3115b15d659c3da433187d13183fe)，[对应 CI](https://github.com/MGter/xStreamGent/actions/runs/52420006415) 全绿（Linux 2671 passed / 25 skipped；Windows 定向 229 passed / 16 skipped）。
 > 适用：[0001 沙箱审批](0001-sandbox-and-approval.md)、[0025 写入授权](0025-scoped-write-grants.md)、[0033 跨平台审核](0033-cross-platform-implementation-review.md)、[0034 交付与运行时](0034-delivery-verification-runtime-audit.md)、[0035 核心职责重构](0035-core-responsibility-refactor-plan.md)。
-> 性质：静态源码、无真实凭据的合成执行探针、公开操作系统资料与工程设计。未修改或执行生产安全策略；未连接任何外部测试受害方、未读取真实凭据或测试外发。macOS 未有实机结果，Linux/Windows 的新增隔离能力也必须通过后续原生测试。
+> 性质：下文原审核段落及行号对应历史基准，合成探针未读取真实凭据、未向外部发送数据。后续实施记录见文末。
+> 当前验证：[CI 52435227634](https://github.com/MGter/xStreamGent/actions/runs/52435227634) 全绿，Linux 2713 passed / 25 skipped，Windows 定向 249 passed / 16 skipped；Linux 原生 strict bwrap 独立 1 passed（非 skip）。macOS 未有实机结果；未验证的能力不得宣称已实现。
 
 ## 0. 结论与优先级
 

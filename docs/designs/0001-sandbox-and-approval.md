@@ -5,7 +5,7 @@
 本文是实现约定，阶段 2 的实际落地与少量澄清见文末“阶段 2 实现记录”，阶段 3 的落地见
 文末“阶段 3 实现记录”与 [决策 0036](../decisions/0036-tool-pipeline-and-auto-review.md)。
 
-> 现行行为（阶段 2 完成后）是 README「权限预设」里的三档：`read-only` 下
+> 以下为阶段 2 完成时的兼容写隔离设计（历史约定）；0036 后实际权限、strict/network 独立策略及当前平台边界以[使用手册](../usage.md#权限预设)与[当前状态](../current-status.md)为准。基础预设仍包括：`read-only` 下
 > `write_file` 拒绝、命令可执行但写入被沙箱拒绝；`workspace-write` 工作区和 `/tmp`
 > 内写入不再询问；`danger-full-access` 跳过沙箱与审批并放开路径限制。
 

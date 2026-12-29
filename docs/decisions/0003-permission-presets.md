@@ -1,5 +1,7 @@
 # 0003 权限预设：read-only / workspace-write / danger-full-access
 
+> **历史基础预设决策**：实验性 auto 已按[决策 0036](0036-tool-pipeline-and-auto-review.md)加入，strict/network 独立轴已按[设计 0036](../designs/0036-process-environment-and-sandbox-hardening.md)接入；当前命令和验证范围见[使用手册](../usage.md#权限预设)与[当前状态](../current-status.md)。
+
 日期：2026-12-20
 
 ## 背景

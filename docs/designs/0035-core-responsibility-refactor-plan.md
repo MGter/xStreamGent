@@ -1,12 +1,27 @@
 # xStreamGent 0035 核心职责收敛与渐进重构实施方案
 
-> 版本：修订版（R1：明确 PR1 canonical 工厂与 PR2 兼容约束，进入实施）
+> 当前状态（2026-12-29 / d0eea18）：**部分实施**，后续执行以 [0037 PLAN](0037-next-stage-hardening-and-core-consolidation-PLAN.md) 为准。
+> 原版本：R1（明确 PR1 canonical 工厂与 PR2 兼容约束）。
 > 日期：2026-12-29（UTC+8）
 > 复核基准：[master / 965a06c727d3115b15d659c3da433187d13183fe](https://github.com/MGter/xStreamGent/tree/965a06c727d3115b15d659c3da433187d13183fe)
 > 基准 CI：[52420006415](https://github.com/MGter/xStreamGent/actions/runs/52420006415)：Linux 2671 passed / 25 skipped；Windows 定向 229 passed / 16 skipped；Ruff、Pyright、eval-smoke 均通过。
 > 关联：[内核契约](https://github.com/MGter/xStreamGent/blob/965a06c/docs/architecture/kernel-contract.md)、[0034](https://github.com/MGter/xStreamGent/blob/965a06c/docs/designs/0034-delivery-verification-runtime-audit.md) F10、决策 0044。
-> 性质：基于当前源码、AST 统计、直接调用点和现有测试的设计复核；本轮只出实施方案，未修改生产代码或运行付费模型评测。下文源码位置均对应基准 SHA。
-> 实施优先级补充：[0036 安全与沙箱加固](0036-process-environment-and-sandbox-hardening.md) 的 P0 修复优先于本方案 PR1 及后续结构搬移；两方案的行为基线可以并行准备，避免同时修改关键执行路径。
+> 性质：基于原基准源码、AST 统计、直接调用点和当时测试的设计复核。以下行号、规模及数据均是历史基准，不是当前树统计；原设计阶段未运行付费模型评测。
+> 实施优先级：[0036](0036-process-environment-and-sandbox-hardening.md) 的剩余安全闭环（特别是 Git 控制面与实际权限语义）仍优先，避免同时改动安全关键路径与核心重构。
+
+### 实施状态速查（相对原 PR 编号）
+
+| 批次 | d0eea18 实施进度 | 后续 |
+|---|---|---|
+| PR0 | 行为回归与 fake smoke 基线已建立 | 完整 golden trace / 真实配对评测仍按需验证，不以 fake 代替真实模型 |
+| PR1 | Agent/BranchEngine 强类型 from_runtime 工厂、主界面及子分支装配、回调映射已接入 | 原构造签名及 dict 转发兼容层仍保留 |
+| PR2 | MultiAgentRoiAccumulator 收敛原 32 参数函数，multi_audit 聚合缩小 | 其他审计域及 tools_audit 尚待收敛 |
+| PR3 | 分支配置解析片段已抽出 | 其他配置来源和上下文仍需维护 |
+| PR4 | 会话 freeze/unfreeze 路由分组已提取 | create_app 大量路由仍保留 |
+| PR5–6 | 评审事实纯函数、goal 无进展护栏、本轮准备与 child session binding 已抽出 | 核心回合、流式 reducer、分支结算尚未完成职责迁移 |
+| PR7 | 兼容路径保留 | 必须待生产与测试调用方迁移、行为等价后再收口 |
+
+当前 AST：loop.py 6906 行，_run_round 643、_run_branch_turn 502、_collect_turn 354，multi_audit 聚合 883，create_app 907；以行为契约及维护成本而非行数作为拆分目标。验证见 [当前状态](../current-status.md)。
 
 ## 1. 总体判断
 

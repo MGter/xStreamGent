@@ -1,0 +1,48 @@
+# 当前版本与实施状态
+
+> 复核日期：2026-12-29（UTC+8）。代码基准：[d0eea18](https://github.com/MGter/xStreamGent/commit/d0eea18f484fea1c1ae035730f6a1a516bd37de4)（v0.23.1）。本页是当前行为与剩余边界的索引，不是永久功能承诺。旧需求、决策、研究和设计保留各自的日期、基准与历史验证证据。当前行为优先参照[使用手册](usage.md)，执行边界见 [0036](designs/0036-process-environment-and-sandbox-hardening.md)，下一步见 [0037](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)。
+
+## 验证基准
+
+[GitHub Actions 52435227634](https://github.com/MGter/xStreamGent/actions/runs/52435227634) 四项通过：
+
+| 检查 | 结果 |
+|---|---|
+| Linux 全量 | 2713 passed / 25 skipped（4 collection warnings） |
+| Linux 原生严格 bwrap 独立验收 | **1 passed**（1.99s，非 skip） |
+| Windows 原生定向 | 249 passed / 16 skipped |
+| 静态检查 | Ruff、Pyright（0 errors）、Web protocol 声明、JS syntax、JS 单测通过 |
+| 评测 | eval dry-run、paired benchmark fake smoke 通过（非真实模型能力评测） |
+
+上述结果对应代码基准，不表示所有 Linux 发行版、Windows 文件系统、macOS、真实 SSH 组合及冻结发行包均已验收。原生 strict 验收覆盖合成工作区/外部文件、只读拒绝、环境金丝雀、宿主本地监听隔离、namespace 与后台子进程结算检查。skip 不是验证成功。
+
+## 当前能力与边界
+
+| 领域 | 已落地 | 仍有边界 / 后续 |
+|---|---|---|
+| Harness 内核 | 工具循环、结构化执行事实、上下文状态、配额、会话与恢复；强类型 Agent/BranchEngine 工厂接入生产，部分回合/评审纯逻辑已提取 | 保留兼容构造器，核心事务仍偏大；以 0035/0037 渐进抽取，不引入框架 |
+| 分支协作 | 统一 Branch Engine、共享权限、任务契约、独立验收、合并队列精确交付集合及持久恢复 | 未经重验的子集直接交付被拒绝；复杂 Git 恢复不覆盖不明来源的外部编辑 |
+| 验证与评测 | 同一版本/检查域/范围的证据归约、结构化逐项评审、unknown 遥测与配对基准、目标确定性/混合验收 | 自由文本证据并非自动机器证明；真实评测与 fake 分开 |
+| 权限 | 写范围/审批两轴及独立 strict/network 策略；会话重放、CLI、Agent、工具注册表、/goal、远端双端接入 | 旧会话默认兼容写隔离，不宣称默认禁网；显示仍需统一有效强制状态 |
+| 子进程 | 目标/启动器环境白名单、关键入口净化、Linux 真实 profile 探测、严格能力门禁 | Git 内部控制面、辅助调用及授权 IPC/路径身份需继续收口；净化环境变量不等于不可能读取宿主数据 |
+| 平台 | Linux bwrap/Landlock；Windows 受限令牌/ACL/Job；macOS Seatbelt 实验性 opt-in | Landlock/Windows/macOS 当前不满足全维度 strict 请求；macOS 尚未有实机可用性验证；Windows ACL/复杂命令/进程生命周期边缘仍有限制 |
+| 前端 | CLI/TUI/Web/Windows Desktop 共享核心，已有 Web 协议声明与路由分组 | 关键 JS reducer、协议测试及路由拆分仍待完善 |
+| 仓库 | 独立 HTTP/Redis/MySQL 练习服务已退役；对外仅正式 Harness 入口 | 根目录未提供 LICENSE，不能视为已采用某种开源许可证；许可决策需仓库作者明确授权 |
+
+## 安全模式速查
+
+- 默认 `workspace-write` / `read-only` 是**兼容写隔离**，取决于实际后端：Linux bwrap 非 strict 兼容分支有宿主根只读挂载；Landlock 与 Windows 不证明完整读取、IPC 或网络隔离。默认字段 `network_mode=deny` 是 strict 启用时的初始策略，不代表在兼容模式已经断网。
+- `/permission strict-on` 开启严格请求（默认网络 deny），`/permission strict-off` 显式关闭，`/permission network-allow` / `network-deny` 在 strict 下调整网络意图。可用 `xsgent run --permission strict-on "任务"` 创建严格会话。普通预设切换不清除 strict；strict 不允许切至 danger 或整档升权跳过沙箱。
+- 严格请求需要各必需能力通过真实探测；无充分证据则拒绝执行。Linux bwrap 在上述 CI 原生 profile 验证通过；严格只开放已接入门禁的工具，未接入的扩展、宿主 worktree 与 hooks 等已知路径被拒绝或暂停。当前网络 allow 是整条网络轴放行，不是域名级代理；旧后台任务及用户显式 PTY 不会自动被追溯隔离。
+- RemoteWorkspace 与 Host 校验 policy version、能力和远端工作区域；不支持 strict 的旧宿主拒绝请求。SSH transport、用户终端、用户配置的外部 MCP 与容器服务具有独立信任边界；不能用本地 shell sandbox 为它们背书。
+- API 密钥与控制面凭据不能作为模型执行面默认环境。明确的启动器与目标环境分级仍需覆盖全部可达路径；严格模式不承诺挂载中的宿主 Unix socket、硬链接/TOCTOU 与任意控制面操作完全隔离。请按平台能力和场景判断，不因阻断而自动退回高权限。
+
+## 文档阅读地图
+
+- 当前用户操作：[README](../README.md)、[使用手册](usage.md)、本页。
+- 架构与长期约束：[架构总览](architecture/00-总览.md)、[内核契约](architecture/kernel-contract.md)。
+- 近期实现/审核：0033 [平台适配](designs/0033-cross-platform-implementation-review.md)、0034 [交付与运行时](designs/0034-delivery-verification-runtime-audit.md)（看 §15 整改记录，不把早期探针当现状）；0035 [核心职责重构](designs/0035-core-responsibility-refactor-plan.md)、0036 [安全边界](designs/0036-process-environment-and-sandbox-hardening.md)（看当前实施补记）。
+- 下一阶段：[0037 PLAN](designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)。先网络语义和 Git 执行边界，再 Mac 原生专项、核心及前端治理。
+- 历史脉络：[需求台账](requirements.md)、`decisions/`、`research/`、较早设计稿。历史完成状态指该时点的实现，不自动证明当前全部系统组合均通过，也不应照搬已退役的命令。
+
+维护约定：功能与权限改变须同时更新使用手册和本页；新报告使用可复核 SHA、测试范围和能力证据，尚未实现的工作放 PLAN，不混入当前能力说明。不得为了清理历史而改写原审核事实、删除决策背景或擅自指定许可证。

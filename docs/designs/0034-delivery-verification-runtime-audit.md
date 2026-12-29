@@ -1,5 +1,7 @@
 # 0034 xStreamGent 交付真实性、验收可信度与运行时稳定性独立审核及修改意见书
 
+> **历史审计及后续整改记录（2026-12-29）**：原 F1–F10 缺陷及探针基于下方旧 SHA，不得直接作为当前 HEAD 的缺陷清单。ecb7514 已实施 F1–F9 多项修复（Windows F3 等仅部分完成），本稿 §15 记录复审，F10 进入 0035 渐进重构。当前事实见 [当前状态](../current-status.md)；新增执行环境加固见 [0036](0036-process-environment-and-sandbox-hardening.md)，下一批见 [0037](0037-next-stage-hardening-and-core-consolidation-PLAN.md)。
+
 > AUD-2026-12-29-01（保留 F1–F10 原编号）
 > 日期：2026-12-29，UTC+8
 > 基准：[master / 12dd3c06b1fd730eb532a7cff17492d138b4a784](https://github.com/MGter/xStreamGent/tree/12dd3c06b1fd730eb532a7cff17492d138b4a784)，本地与远端 SHA 一致、工作树干净。

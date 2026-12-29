@@ -42,7 +42,7 @@
 - pytest 配置 `asyncio_mode = "auto"`，异步测试无需 `@pytest.mark.asyncio`。
 - 代码与测试普遍使用完整 type hints，文件开头常带 `from __future__ import annotations`。
 - 注释、docstring、用户可见文案用中文；测试命名描述行为，`test_tui` 中用例常带中文 docstring。
-- 架构/行为决策记录在 `docs/decisions/`（编号递增）与 `docs/designs/`。
+- 架构/行为决策记录在 `docs/decisions/`（编号递增）与 `docs/designs/`。 功能与权限行为变更必须同步更新 `README.md`、`docs/usage.md` 及 `docs/current-status.md` 的相关事实与验证基准；历史审核和决策不覆盖原始证据，未实施事项记录于计划，原生 skip 不得当作通过。
 - 版本号采用 SemVer 维护：`pyproject.toml` 与 `src/xsgent/__init__.py`（`__version__`）保持同步，功能升级递进 minor、修复与打磨递进 patch。
 - 修改共享层/公共协议前，先用 `explorer` 或符号工具枚举下游消费点、调用链与受影响测试，避免局部通过而破坏下游。
 - **大文件止血**：不继续向超长文件（`agent/loop.py`、`agent/session.py`、`agent/output_filter.py`、`agent/tools.py`）堆叠新特性，新能力拆入独立模块；编辑超长文件优先用 `outline` / `read_symbol` 定位。

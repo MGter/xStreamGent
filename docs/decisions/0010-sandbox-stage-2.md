@@ -1,5 +1,7 @@
 # 0010 Linux 沙箱与一次性升权（阶段 2）
 
+> **历史写隔离决策**：本稿描述兼容阶段 2 行为；strict 接线、网络与读取边界、后端能力验证详见[当前状态](../current-status.md)与[设计 0036](../designs/0036-process-environment-and-sandbox-hardening.md)。
+
 日期：2026-12-21
 
 ## 背景

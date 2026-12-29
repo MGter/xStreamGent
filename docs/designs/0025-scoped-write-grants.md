@@ -1,5 +1,7 @@
 # 设计稿 0025：作用域化升权（Scoped Write Grant）与只读角色临时目录
 
+> **当前补充**：原 Phase 1–3 的审批/授权设计和日志保持兼容。0036 严格隔离开启时，角色私有临时目录移到控制面会话目录之外，挂载根需通过敏感路径检查；不能把历史三后端写授权等同于三后端全维度 strict。参见[使用手册](../usage.md#权限预设)、[当前状态](../current-status.md)与 [0036](0036-process-environment-and-sandbox-hardening.md)。
+
 - **日期**：2026-12-26
 - **状态**：Phase 1–3 已全部实施（2026-12-27；Phase 1–2 按 §7 推荐方案落地 `writable_roots` + `justification`、`granted_writable_roots` 三后端支持与只读角色默认会话私有 `tmp`，Phase 3 落地目录写授权会话级审批记忆 `write_grant_rule_for`；提交 `2cb45f5` / `277759a`，对应需求 `R-0063`）
 - **关联**：
