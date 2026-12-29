@@ -158,7 +158,9 @@ def _compute_revision_unlocked(root: Path, state: dict[str, Any]) -> str:
     return f"rev1:{generation}:{digest}"
 
 
-def _write_recovery_backup(root: Path, state: dict[str, Any], revision: str) -> None:
+def _write_recovery_backup(
+    root: Path, state: dict[str, Any], revision: str
+) -> dict[str, str | None]:
     files: dict[str, str | None] = {}
     for name in _OVERLAPPING_SETTINGS_FILES:
         path = root / name
@@ -171,6 +173,29 @@ def _write_recovery_backup(root: Path, state: dict[str, Any], revision: str) -> 
     _atomic_write_private_json(
         root / _CAS_BACKUP_FILENAME, {"revision": revision, "files_base64": files}
     )
+    return files
+
+
+def _sync_changed_files(root: Path, previous: dict[str, str | None]) -> None:
+    """Ensure changed file contents and directory entries precede durable commit."""
+    for name, old in previous.items():
+        path = root / name
+        if not path.is_file():
+            continue
+        if base64.b64encode(path.read_bytes()).decode("ascii") == old:
+            continue
+        flags = os.O_RDWR if os.name == "nt" else os.O_RDONLY
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    if os.name == "posix":
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _remove_recovery_backup(root: Path) -> None:
@@ -305,6 +330,8 @@ def run_settings_cas_transaction[T](
     lock_path = root / _CAS_LOCK_FILENAME
     state_path = root / _CAS_STATE_FILENAME
     op_id = (operation_id or "").strip() or None
+    if op_id is not None and len(op_id) > 128:
+        raise ValueError("operationId 过长")
 
     with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
         if not locked:
@@ -343,11 +370,12 @@ def run_settings_cas_transaction[T](
                 current_revision=_compute_revision_unlocked(root, state),
             )
         # Backup old files before intent; no raw bytes in the commit ledger.
-        _write_recovery_backup(root, state, current_revision)
+        previous_files = _write_recovery_backup(root, state, current_revision)
         state["pending"] = {"before": current_revision, "operation_id": op_id}
         _atomic_write_private_json(state_path, state)
         try:
             result = write_fn()
+            _sync_changed_files(root, previous_files)
         except BaseException:
             # A no-write failure is safe to clear. A partial write instead blocks readers/writers.
             if _compute_revision_unlocked(root, state) == current_revision:

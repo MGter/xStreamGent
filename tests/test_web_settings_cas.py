@@ -175,3 +175,33 @@ def test_partial_write_retains_private_backup_and_blocks_until_exact_restore(tmp
     assert compute_settings_revision(tmp_path) == rev
     assert not backup.exists()
     assert settings_recovery_status(tmp_path) == {"pending": False}
+
+
+def _crashing_writer(home: str) -> None:
+    root = Path(home)
+
+    def write_then_exit():
+        (root / "identity.json").write_text("partially changed")
+        os._exit(23)
+
+    run_settings_cas_transaction(write_then_exit, config_dir=root)
+
+
+def test_process_death_does_not_clear_pending_intent(tmp_path: Path):
+    target = tmp_path / "identity.json"
+    target.write_text("initial")
+    rev = compute_settings_revision(tmp_path)
+    proc = multiprocessing.get_context("spawn").Process(
+        target=_crashing_writer, args=(str(tmp_path),)
+    )
+    proc.start()
+    proc.join(timeout=15)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join(timeout=3)
+    assert proc.exitcode == 23
+    assert settings_recovery_status(tmp_path)["changedFiles"] == ["identity.json"]
+    with pytest.raises(SettingsRecoveryRequired):
+        compute_settings_revision(tmp_path)
+    target.write_text("initial")
+    assert compute_settings_revision(tmp_path) == rev
