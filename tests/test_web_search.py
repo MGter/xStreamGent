@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, cast
 
@@ -506,12 +507,12 @@ def test_redirect_rejected_and_error_does_not_leak_raw_body(
     """3xx 拒绝跟随；非 2xx 只提取 JSON error 字段，不泄露原始响应体。"""
     assert (
         web_common._NoRedirect().redirect_request(
-            None,
+            urllib.request.Request("https://example.test"),
             None,
             302,
             "Found",
             {},
-            "https://evil.example",  # type: ignore[arg-type]
+            "https://evil.example",
         )
         is None
     )

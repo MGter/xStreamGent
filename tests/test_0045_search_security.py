@@ -284,7 +284,7 @@ def test_candidate_invalid_and_legacy_changes_no_writes(home: Path) -> None:
     save_web_search_sources_store(initial)
     revision = compute_settings_revision(home)
     before = {path.name: path.read_bytes() for path in home.iterdir() if path.is_file()}
-    req = dict(
+    req: dict[str, Any] = dict(
         base=settings,
         current=settings,
         model=settings.model,
