@@ -1860,7 +1860,9 @@ def test_web_ask_user_frontend_wiring_and_payload_unit() -> None:
         "snapshot.asks != null",
         "dropAsks(",
         "ask: ({ session, ask }) => addAsk(session, ask)",
-        '"ask.done": ({ id }) => removeAsk(id)',
+        '"ask.done": ({ session, id }) => {',
+        "removeAsk(id, session)",
+        "chat.resyncStream()",
         'dialog?.classList.contains("ask")',
     ):
         assert snippet in app_src, f"app.js 缺少 {snippet}"

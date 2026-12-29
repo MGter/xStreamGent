@@ -1,0 +1,10 @@
+{
+  "name": "xsgent-web-dev",
+  "private": true,
+  "scripts": {
+    "check:web": "tsc -p tsconfig.web.json --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

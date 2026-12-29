@@ -4,6 +4,18 @@ import { renderSessionTree } from "./session_tree.js";
 import { api, state } from "./api.js";
 import { itemNode } from "./chat.js";
 import { modal } from "./dialogs.js";
+import {
+  PHASE_LABELS,
+  STATUS_LABELS,
+  buildSubagentTopology,
+  computeDisplayElapsed as computeElapsedFromBase,
+  findFocusRow,
+  reconcileSelection,
+  normalizeRow,
+  shouldAcceptSubagentPoll,
+  statusGroup,
+  syncElapsedBase,
+} from "./subagents_state.js";
 import { $, formatElapsed, h, icon, iconButton, store, toast } from "./util.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -16,35 +28,6 @@ const VALID_MODES = new Set(MODES.map(([id]) => id));
 const STORE_MODE_KEY = "subagent-view-mode";
 const TRACE_POLL_MS = 700;
 const MODAL_POLL_MS = 500;
-const MAX_RECENT_TOOLS = 6;
-const STATUS_LABELS = {
-  queued: "排队中", starting: "已派发", idle: "已完成·驻留", paused: "已暂停",
-  blocked: "受阻", closed: "已关闭", pruned: "已止损", awaiting_review: "等待验收",
-  running: "运行中",
-  completed: "已完成",
-  failed: "失败",
-  timeout: "超时",
-  cancelled: "已取消",
-};
-
-const PHASE_LABELS = {
-  thinking: "思考中",
-  responding: "输出中",
-  reading: "读取中",
-  searching: "检索中",
-  editing: "编辑中",
-  executing: "执行中",
-  verifying: "校验中",
-  delegating: "委派中",
-  compacting: "压缩中",
-  waiting: "等待中",
-  awaiting_approval: "待审批",
-  awaiting_user: "等待回答",
-  done: "已完成",
-  error: "异常",
-};
-
-const KNOWN_PHASE_KINDS = new Set(Object.keys(PHASE_LABELS));
 
 /** 每个容器实例独立维护状态，容器被回收时自动释放。 */
 const controllers = new WeakMap();
@@ -70,116 +53,6 @@ function formatTokens(count) {
   return String(value);
 }
 
-function finiteOrNull(value) {
-  if (value === null || value === undefined || value === "") return null;
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? num : null;
-}
-
-function countOrZero(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
-}
-
-function inferPhaseKind(raw, status, phase, stateText, detail) {
-  if (raw && KNOWN_PHASE_KINDS.has(raw)) return raw;
-  if (status === "completed") return "done";
-  if (status === "failed" || status === "timeout" || status === "cancelled") return "error";
-  if (stateText.includes("审批")) return "awaiting_approval";
-  if (stateText.includes("回答")) return "awaiting_user";
-  if (phase === "thinking" || stateText.includes("思考")) return "thinking";
-  if (phase === "responding" || stateText.includes("输出") || stateText.includes("回复")) return "responding";
-  if (phase === "tool_running" || status === "running") {
-    const probe = `${detail} ${stateText}`.toLowerCase();
-    if (/\b(read_file|read|cat|view)\b/.test(probe)) return "reading";
-    if (/\b(grep|glob|search|find|list|rg)\b/.test(probe)) return "searching";
-    if (/\b(edit|write|patch|replace)\b/.test(probe)) return "editing";
-    if (/\b(subagent|swarm|delegate)\b/.test(probe)) return "delegating";
-    if (/\bsleep\b/.test(probe)) return "waiting";
-    if (/\b(test|pytest|ruff|pyright|lint|check|verify)\b/.test(probe)) return "verifying";
-    return "executing";
-  }
-  return "done";
-}
-
-function normalizeStatus(raw) {
-  const val = String(raw ?? "").toLowerCase();
-  return STATUS_LABELS[val] ? val : "";
-}
-
-function normalizeRecentTools(list) {
-  if (!Array.isArray(list)) return [];
-  const out = [];
-  for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const name = String(item.name ?? "").trim();
-    if (!name) continue;
-    const st = String(item.status ?? "success").toLowerCase();
-    out.push({
-      name,
-      args: String(item.args ?? ""),
-      status: st === "running" || st === "error" ? st : "success",
-    });
-  }
-  return out.slice(-MAX_RECENT_TOOLS);
-}
-
-/** 防御性规整后端 _subagent_rows，兼容旧快照或缺省字段。 */
-function normalizeRow(raw) {
-  const id = String(raw?.id ?? "");
-  const status = normalizeStatus(raw?.status);
-  const stateText = String(raw?.state ?? "") || STATUS_LABELS[status] || "";
-  const phase = String(raw?.phase ?? "");
-  const detail = String(raw?.detail ?? "");
-  const elapsed = finiteOrNull(raw?.elapsed);
-  const duration = finiteOrNull(raw?.duration);
-  const tokens = countOrZero(raw?.tokens);
-  const label = String(raw?.label ?? "").trim() || (id ? id.slice(-8) : "subagent");
-  return {
-    id,
-    parentId: String(raw?.parentId ?? ""),
-    depth: countOrZero(raw?.depth),
-    status,
-    state: stateText,
-    label,
-    displayName: String(raw?.displayName ?? "").trim(),
-    modelLabel: String(raw?.modelLabel ?? "").trim(),
-    spawnStep: countOrZero(raw?.spawnStep),
-    receivedStep: countOrZero(raw?.receivedStep),
-    runCount: countOrZero(raw?.runCount),
-    receivedLaterRun: Boolean(raw?.receivedLaterRun),
-    reviewerOf: String(raw?.reviewerOf ?? ""),
-    description: String(raw?.description ?? ""),
-    role: String(raw?.role ?? ""),
-    phase,
-    phaseKind: inferPhaseKind(String(raw?.phaseKind ?? ""), status, phase, stateText, detail),
-    detail,
-    model: String(raw?.model ?? ""),
-    effort: String(raw?.effort ?? ""),
-    worktree_id: String(raw?.worktree_id ?? ""),
-    worktree_state: String(raw?.worktree_state ?? ""),
-    task_id: String(raw?.task_id ?? ""),
-    stale: Boolean(raw?.stale),
-    staleReason: String(raw?.stale_reason ?? ""),
-    signalsEmitted: countOrZero(raw?.signals_emitted),
-    signalsReceived: countOrZero(raw?.signals_received),
-    dependsOn: Array.isArray(raw?.depends_on) ? raw.depends_on.map(String).filter(Boolean) : [],
-    handoffId: String(raw?.handoff_id ?? ""),
-    recentSignals: Array.isArray(raw?.recent_signals) ? raw.recent_signals : [],
-    compositionCheck: raw?.composition_check && typeof raw.composition_check === "object" ? raw.composition_check : null,
-    contextMode: String(raw?.context_mode ?? ""),
-    elapsed,
-    duration,
-    tokens,
-    turnCount: countOrZero(raw?.turnCount),
-    toolCount: countOrZero(raw?.toolCount),
-    recentTools: normalizeRecentTools(raw?.recentTools),
-    lastOutput: String(raw?.lastOutput ?? ""),
-    isSwarm: Boolean(raw?.isSwarm),
-    error: String(raw?.error ?? ""),
-  };
-}
-
 function taskName(row) {
   return row.displayName || row.description || row.label;
 }
@@ -193,13 +66,6 @@ function shortWorktree(wtId) {
   if (!wtId) return "";
   const clean = wtId.replace(/^wt[-:]/i, "");
   return clean.length > 8 ? clean.slice(0, 8) : clean;
-}
-
-function statusGroup(status) {
-  if (status === "running") return "running";
-  if (status === "completed") return "completed";
-  if (status === "failed" || status === "timeout" || status === "cancelled") return "error";
-  return "idle";
 }
 
 function statusGlyph(status) {
@@ -267,14 +133,7 @@ function liveLineInfo(row) {
 }
 
 function computeDisplayElapsed(ctrl, row) {
-  if (row.status === "running") {
-    const base = ctrl.elapsedBase.get(row.id);
-    if (base) {
-      return Math.max(0, base.serverElapsed + (performance.now() - base.syncedAt) / 1000);
-    }
-    return row.elapsed;
-  }
-  return row.duration ?? row.elapsed;
+  return computeElapsedFromBase(ctrl.elapsedBase, row, performance.now());
 }
 
 function ensureController(container) {
@@ -283,6 +142,7 @@ function ensureController(container) {
   ctrl = {
     container,
     session: "",
+    epoch: 0,
     rows: [],
     mode: getSavedMode(),
     detail: null,
@@ -378,7 +238,7 @@ function createTraceRunner(ctrl, row) {
   const logEl = h("div.sa-trace-log", {}, h("p.dim.sa-trace-empty", {}, "加载中…"));
   const zoomBtn = iconButton("maximize", "放大查看内部调用", (event) => {
     event.stopPropagation();
-    openSubagentModal(row.id, ctrl.session);
+    openSubagentModal(row.id, ctrl.session, ctrl);
   }, "sa-trace-btn");
 
   const el = h("div.sa-trace", { onclick: (event) => event.stopPropagation() },
@@ -389,6 +249,7 @@ function createTraceRunner(ctrl, row) {
   const runner = {
     child: row.id,
     session: ctrl.session,
+    epoch: ctrl.epoch,
     active: true,
     polling: false,
     timer: 0,
@@ -408,7 +269,7 @@ function createTraceRunner(ctrl, row) {
 
 function ensureTracePolling(ctrl, row) {
   let runner = ctrl.traces.get(row.id);
-  if (!runner || runner.session !== ctrl.session) {
+  if (!runner || runner.session !== ctrl.session || runner.epoch !== ctrl.epoch) {
     if (runner) stopTrace(ctrl, row.id, { remove: true });
     runner = createTraceRunner(ctrl, row);
     return runner;
@@ -426,11 +287,14 @@ function ensureTracePolling(ctrl, row) {
 
 async function pollTrace(ctrl, runner) {
   if (!runner.active || runner.polling) return;
-  if (runner.session !== ctrl.session || runner.session !== (state.meta?.id ?? "")) {
-    stopTrace(ctrl, runner.child);
-    return;
-  }
-  if (!ctrl.container.isConnected) {
+  if (!shouldAcceptSubagentPoll({
+    active: runner.active,
+    runnerSession: runner.session,
+    runnerEpoch: runner.epoch,
+    ctrlSession: ctrl.session,
+    ctrlEpoch: ctrl.epoch,
+    isConnected: ctrl.container.isConnected,
+  }) || runner.session !== (state.meta?.id ?? "")) {
     stopTrace(ctrl, runner.child);
     return;
   }
@@ -442,7 +306,14 @@ async function pollTrace(ctrl, runner) {
       child: runner.child,
       seen: runner.seen,
     });
-    if (!runner.active || runner.session !== ctrl.session || !ctrl.container.isConnected) return;
+    if (!shouldAcceptSubagentPoll({
+      active: runner.active,
+      runnerSession: runner.session,
+      runnerEpoch: runner.epoch,
+      ctrlSession: ctrl.session,
+      ctrlEpoch: ctrl.epoch,
+      isConnected: ctrl.container.isConnected,
+    })) return;
     runner.errorEl.hidden = true;
     runner.errorEl.textContent = "";
     if (result?.items) {
@@ -476,7 +347,14 @@ async function pollTrace(ctrl, runner) {
     runner.liveDot.hidden = !runner.running;
     keepPolling = runner.running || !runner.loadedOnce;
   } catch (error) {
-    if (!runner.active) return;
+    if (!shouldAcceptSubagentPoll({
+      active: runner.active,
+      runnerSession: runner.session,
+      runnerEpoch: runner.epoch,
+      ctrlSession: ctrl.session,
+      ctrlEpoch: ctrl.epoch,
+      isConnected: ctrl.container.isConnected,
+    })) return;
     runner.errorEl.hidden = false;
     runner.errorEl.textContent = error?.message || "读取内部调用失败";
     if (!runner.loadedOnce) {
@@ -486,7 +364,14 @@ async function pollTrace(ctrl, runner) {
   } finally {
     runner.polling = false;
   }
-  if (runner.active && keepPolling && ctrl.container.isConnected && runner.session === ctrl.session) {
+  if (keepPolling && shouldAcceptSubagentPoll({
+    active: runner.active,
+    runnerSession: runner.session,
+    runnerEpoch: runner.epoch,
+    ctrlSession: ctrl.session,
+    ctrlEpoch: ctrl.epoch,
+    isConnected: ctrl.container.isConnected,
+  })) {
     runner.timer = setTimeout(() => {
       runner.timer = 0;
       pollTrace(ctrl, runner);
@@ -495,17 +380,19 @@ async function pollTrace(ctrl, runner) {
 }
 
 /** 放大弹窗：宽屏查看完整子代理内部调用。 */
-async function openSubagentModal(child, sessionOverride = "") {
+async function openSubagentModal(child, sessionOverride = "", ctrl = null) {
   const session = sessionOverride || state.meta?.id || "";
   if (!session || !child) return;
   const header = h("p.dim.sa-modal-head", {}, "加载中…");
   const log = h("div.child-log");
   const box = modal("子代理内部调用", [header, log], { className: "wide", dismiss: true });
+  const epoch = ctrl?.epoch;
+  const current = () => box.open && state.meta?.id === session && (!ctrl || (ctrl.epoch === epoch && ctrl.container.isConnected));
   let seen = "";
   let loadedOnce = false;
-  while (box.open && state.meta?.id === session) {
+  while (current()) {
     const result = await api.call("subagent", { session, child, seen }).catch((error) => ({ failed: error.message }));
-    if (!box.open || state.meta?.id !== session) break;
+    if (!current()) break;
     if (result.failed) {
       header.textContent = result.failed;
     } else if (result.items) {
@@ -530,6 +417,7 @@ async function openSubagentModal(child, sessionOverride = "") {
     if (loadedOnce && !result.running && !result.failed) break;
     await new Promise((resolve) => setTimeout(resolve, MODAL_POLL_MS));
   }
+  if (box.open && !current()) box.close();
 }
 
 function updateStepsRow(steps, row) {
@@ -971,6 +859,21 @@ function renderTopo(ctrl) {
   }
   const hasRunning = ctrl.rows.some((r) => r.status === "running");
   ctrl.topoMaster.classList.toggle("is-running", hasRunning);
+  // The existing desk is a flat overview, not the authoritative session-tree graph.
+  // Validate its relation projection without modifying the server's dependency facts.
+  const topology = buildSubagentTopology([
+    { id: ctrl.session },
+    ...ctrl.rows.map((row) => ({
+      ...row,
+      dependsOn: row.dependsOn.map((dep) => {
+        const matches = ctrl.rows.filter((other) => other.task_id === dep);
+        return matches.length === 1 ? matches[0].id : dep;
+      }),
+    })),
+  ]);
+  ctrl.topoMaster.title = topology.hasCycle || topology.unknownLinks.length
+    ? `拓扑投影：${topology.cycleNodeIds.length} 个环节点，${topology.unknownLinks.length} 个未知关系；以服务端分支树为准`
+    : "";
   const countNode = $(".sa-topo-master-count", ctrl.topoMaster);
   if (countNode) countNode.textContent = String(ctrl.rows.length);
 
@@ -1181,10 +1084,14 @@ export async function refreshWorktreesPanel(container) {
   const ctrl = controllers.get(container);
   if (!ctrl?.wtEl || ctrl.mode !== "worktrees" || !ctrl.session) return;
   const session = ctrl.session;
+  const epoch = ctrl.epoch;
+  const seq = (ctrl.worktreeRequestSeq ?? 0) + 1;
+  ctrl.worktreeRequestSeq = seq;
+  const current = () => ctrl.session === session && ctrl.epoch === epoch && ctrl.mode === "worktrees" && ctrl.worktreeRequestSeq === seq && container.isConnected;
   ctrl.wtEl.replaceChildren(h("div.sa-wt-loading", {}, "正在读取工作树状态…"));
   try {
     const tree = await api.call("worktree.tree", { session, includeAll: true });
-    if (ctrl.session !== session || ctrl.mode !== "worktrees") return;
+    if (!current()) return;
     if (!tree?.available) {
       ctrl.wtEl.replaceChildren(
         h("div.sa-empty", {},
@@ -1273,6 +1180,7 @@ export async function refreshWorktreesPanel(container) {
     }));
     ctrl.wtEl.replaceChildren(toolbar, list);
   } catch (err) {
+    if (!current()) return;
     ctrl.wtEl.replaceChildren(h("div.sa-empty", {}, h("p.sa-empty-hint", {}, err?.message || "读取工作树失败")));
   }
 }
@@ -1306,9 +1214,14 @@ function toggleAgent(ctrl, id, history = null) {
 
 function switchMode(ctrl, mode) {
   if (ctrl.mode === mode) return;
+  ctrl.worktreeRequestSeq = (ctrl.worktreeRequestSeq ?? 0) + 1;
   if (ctrl.mode === "tree") {
     renderSessionTree(ctrl.treeEl, null);
     ctrl.history = null;
+  }
+  if (mode !== "dsh") {
+    stopTopoObserver(ctrl);
+    stopAllTraces(ctrl, { remove: false });
   }
   ctrl.mode = store(STORE_MODE_KEY, mode);
   render(ctrl);
@@ -1317,6 +1230,7 @@ function switchMode(ctrl, mode) {
 
 function syncSession(ctrl, session) {
   if (ctrl.session === session) return;
+  ctrl.epoch += 1;
   if (ctrl.treeEl) renderSessionTree(ctrl.treeEl, null);
   stopAllTraces(ctrl);
   stopElapsedTimer(ctrl);
@@ -1332,16 +1246,13 @@ function syncSession(ctrl, session) {
   if (ctrl.rootEl) buildShell(ctrl);
 }
 
-function findFocusRow(rows, target) {
-  if (!target) return null;
-  if (target.id) {
-    return rows.find((r) => r.id === target.id);
-  }
-  if (target.label) {
-    const matches = rows.filter((r) => r.label === target.label);
-    return matches.find((r) => r.status === "running") ?? matches[0] ?? null;
-  }
-  return null;
+export function disposeSubagents(container) {
+  const ctrl = controllers.get(container);
+  if (!ctrl) return;
+  ctrl.epoch += 1;
+  stopAllTraces(ctrl);
+  stopElapsedTimer(ctrl);
+  stopTopoObserver(ctrl);
 }
 
 function consumePendingFocus(ctrl) {
@@ -1376,27 +1287,20 @@ export function focusSubagent(target, container) {
  * 渲染重设计后的子代理实时可视化面板。
  * 保持键盘焦点、已展开的内部调用轮询、滚动位置与平滑计时。
  */
-export function showSubagents(rows, container) {
+export function showSubagents(rows, container, sessionOverride = "") {
   if (!container) return;
   const ctrl = ensureController(container);
   const hadFocus = container.contains(document.activeElement);
-  const activeSession = state.meta?.id ?? "";
+  const activeSession = sessionOverride || state.meta?.id || "";
 
   syncSession(ctrl, activeSession);
   const list = Array.isArray(rows) ? rows.map(normalizeRow) : [];
   ctrl.rows = list;
-
-  const now = performance.now();
-  const runningIds = new Set();
-  for (const row of list) {
-    if (row.status === "running" && row.elapsed !== null) {
-      runningIds.add(row.id);
-      ctrl.elapsedBase.set(row.id, { serverElapsed: row.elapsed, syncedAt: now });
-    }
-  }
-  for (const id of [...ctrl.elapsedBase.keys()]) {
-    if (!runningIds.has(id)) ctrl.elapsedBase.delete(id);
-  }
+  // Reconcile missing selection independently of DOM rendering. Pending focus still
+  // gets consumed by consumePendingFocus, which also applies scroll and expansion.
+  const selection = reconcileSelection(list, { session: ctrl.session, selectedId: ctrl.selectedId, pendingFocus: null });
+  if (selection.selectedId !== ctrl.selectedId) { ctrl.selectedId = selection.selectedId; ctrl.history = null; }
+  ctrl.elapsedBase = syncElapsedBase(ctrl.elapsedBase, list, performance.now());
 
   if (!ctrl.rootEl || ctrl.rootEl.parentElement !== container) {
     buildShell(ctrl);

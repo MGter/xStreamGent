@@ -24,3 +24,6 @@ sessions/
 
 # 评测结果（evals/run.py 生成）
 evals/results/
+
+# Web development-only type checking
+node_modules/

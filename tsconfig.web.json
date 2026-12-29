@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "strict": true,
+    "target": "ES2022",
+    "module": "ES2022",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true
+  },
+  "include": [
+    "src/xsgent/web/static/js/protocol.d.ts",
+    "src/xsgent/web/static/js/chat_state.js",
+    "src/xsgent/web/static/js/permission_view.js",
+    "src/xsgent/web/static/js/api_state.js",
+    "src/xsgent/web/static/js/prompt_state.js",
+    "src/xsgent/web/static/js/settings_state.js",
+    "src/xsgent/web/static/js/audit_state.js",
+    "src/xsgent/web/static/js/subagents_state.js",
+    "tests/js/protocol_types.check.js"
+  ]
+}

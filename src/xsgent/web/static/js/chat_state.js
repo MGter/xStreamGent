@@ -1,3 +1,4 @@
+// @ts-check
 // ChatPane 纯状态归约器（0038 38-W1：无 DOM/网络副作用，与 ChatPane 真实处理入口共享单一真源）
 
 /**

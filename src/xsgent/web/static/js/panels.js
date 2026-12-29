@@ -4,7 +4,7 @@ import { api, callHere, state } from "./api.js";
 import { chooseFolder, confirmBox, promptText, scheduleDialog } from "./dialogs.js";
 import { downloadPath } from "./download.js";
 import { hintsOpen, isEditable } from "./hints.js";
-import { focusSubagent as focusSubagentInPanel, refreshSubagentTree as refreshSubagentTreeInPanel, showSubagents as renderSubagents } from "./subagents.js";
+import { disposeSubagents as disposeSubagentsInPanel, focusSubagent as focusSubagentInPanel, refreshSubagentTree as refreshSubagentTreeInPanel, showSubagents as renderSubagents } from "./subagents.js";
 import { $, attempt, codeView, copyText, diffView, h, icon, iconButton, keyLabel, openMenu, pathBaseName, relativeTime, store, toast } from "./util.js";
 import { renderFileBody } from "./viewer.js";
 
@@ -1465,8 +1465,12 @@ async function previewUntracked(path) {
 
 // ---- 子代理 ---------------------------------------------------------------------
 
-export function showSubagents(rows) {
-  renderSubagents(rows, agentsPanel);
+export function disposeSubagents() {
+  disposeSubagentsInPanel(agentsPanel);
+}
+
+export function showSubagents(rows, session = "") {
+  renderSubagents(rows, agentsPanel, session);
 }
 
 export function focusSubagent(target) {

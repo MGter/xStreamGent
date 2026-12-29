@@ -31,6 +31,10 @@ jobs:
           done
       - name: JS unit tests
         run: node --test tests/js/*.test.mjs
+      - name: Local Web type check
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run check:web
 
   eval-smoke:
     runs-on: ubuntu-latest

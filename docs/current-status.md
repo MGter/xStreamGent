@@ -69,7 +69,20 @@ agent = Agent.from_runtime(
 
 ## 0038 状态所有权专项 S3
 
-分支运行回调与预算提示经 Engine 按活跃 run 身份准入，停止事务及待结算/交接身份持久化；暂停期间不能提前唤醒，恢复中的未完成验收旧通过结论作废。已知后台写者或不明 Git finish 结算使候选显式 pending_settlement；工作树与已关联候选的合并队列拒绝继续修改、删除、通过及交付，保留人工核查入口。新增仓库级排他锁守卫工作树生命周期操作。尚不承诺跨进程运行租约、未知远端写者或任意外部 Git 操作全部封闭。详见 0038 §17；下一步先正式 CI 再真实模型评测，不再机械拆分。
+分支运行回调与预算提示经 Engine 按活跃 run 身份准入，停止事务及待结算/交接身份持久化；暂停期间不能提前唤醒，恢复中的未完成验收旧通过结论作废。已知后台写者或不明 Git finish 结算使候选显式 pending_settlement；工作树与已关联候选的合并队列拒绝继续修改、删除、通过及交付，保留人工核查入口。新增仓库级排他锁守卫工作树生命周期操作。尚不承诺跨进程运行租约、未知远端写者或任意外部 Git 操作全部封闭。详见 0038 §17；S1–S3 已经在 05750ee 正式 CI 五项全绿，下一步真实模型评测须另行授权，不再机械拆分。
+
+## 0038 Web 可靠性专项 W2（W2-A / W2-B1–B4 / W2-C）
+
+基于 `05750ee` 代码基线（`08b98f0` 仅新增 0039 候选文档）增量落地，详见 [0040 W2 实施手册](designs/0040-web-reliability-implementation-PLAN.md)。保持原生 ES Modules、Python 静态托管及既有 Web 协议，不引入前端框架或全局总线：
+
+- **W2-A**：新增隔离真实服务的 `LiveWebE2EServer` 与确定性 `ScriptedE2ELLM`（经 `llm_cls` 注入真实 `run_agent_turn` 路径，零真实付费模型调用），扩展 `tests/test_web_e2e_playwright.py`（E01 登录/hello、E02 流式/工具卡/持久化配对与刷新恢复、E03/E04 审批真实允许/拒绝与文件副作用、E06 流式取消与后端任务结算、E10 设置取消/保存/落盘/重开、E13 桌面/移动视口无溢出）并新增 `tests/test_web_e2e_support_unit.py`。
+- **W2-B1**：抽出 `api_state.js`（连接代次、安全帧解析、退避、未知传输结果分类）与 `prompt_state.js`（`(session, kind, id)` 跨会话复合键、审批/提问单飞提交、断线转 `unknown` 禁止自动重放、旧协议无 session `done` 歧义重同步），接入 `api.js`、`dialogs.js` 与 `app.js`。
+- **W2-B2**：抽出 `settings_state.js`（对话框 `(dialogId, sessionId, epoch)` 绑定、剔除 UI/只读字段的规范化脏态比对、不可变提交快照、全局保存单飞锁、断线未知结果只读重拉核对），接入 `dialogs.js:settingsDialog`；跨标签页/跨进程设置 CAS 暂未改动服务端写锁，保留为明确边界。
+- **W2-B3**：抽出 `audit_state.js`（安全单飞 fetch 注册表消除失败清理 unhandled rejection、不可变查询身份阻断过期返回/错误与严格脱敏串缓存、0 与非有限值严格区分的纯展示模型），接入 `audit.js:createAuditPanel`。
+- **W2-B4**：抽出 `subagents_state.js`（后端状态/工作树/`pending_settlement`/`stale` 忠实映射与 `unknown` 兜底、防环/孤儿安全拓扑投影、选择与待定位协调、终态冻结计时、session+epoch 轮询守卫），接入 `subagents.js`、`panels.js` 与 `app.js`。
+- **W2-C**：全部 7 个纯状态模块启用 `// @ts-check` 与 JSDoc，新增 `tsconfig.web.json` 与正/反类型样本 `tests/js/protocol_types.check.js`，TypeScript 5.9.3 仅开发依赖锁定，CI 强制 `npm run check:web`；Api DOM 编排模块本身尚未纳入严格 checkJs。
+
+本地已验证：Node 35/35，局部 checkJs、协议生成校验、Ruff、Pyright 0 errors、定向 Web/架构 44 passed；真实 Chromium 8 个浏览器用例与 2 个夹具单测通过（E01/E02/E03/E04/E06/E10/E13，E13 两个视口）。尚未完整覆盖 E05、E07–E09、E11–E12 浏览器级竞态；跨客户端设置 CAS 未实现，失联写入可读字段一致也不等于本次保存已确定，密钥变更不可用 GET 证明。W2-D 性能/CSS 暂缓；全量本地 2823 passed / 16 skipped / 10 failed（9 项既有容器环境失败；frozen regex helper 并发超时，独立重跑 1 passed）；最后审批与设置定向 Chromium 3 passed。本地结果不替代 GitHub 正式 CI。
 
 ## 当前能力与边界
 
@@ -81,7 +94,7 @@ agent = Agent.from_runtime(
 | 权限 | 写范围/审批两轴及独立 strict/network 策略；会话重放、CLI、Agent、工具注册表、/goal、远端双端接入 | 旧会话默认兼容写隔离，不宣称默认禁网；状态已统一请求与派生有效能力，仍不代表单个命令成功运行 |
 | 子进程 | 目标/启动器环境白名单、关键入口净化、Linux 真实 profile 探测、严格能力门禁 | Git 内部主要执行入口已收口，剩余配置/路径身份/非 Git 辅助调用及授权 IPC 需继续审核；净化环境变量不等于不可能读取宿主数据 |
 | 平台 | Linux bwrap/Landlock；Windows 受限令牌/ACL/Job；macOS Seatbelt 实验性 opt-in | Landlock/Windows/macOS 当前不满足全维度 strict 请求；macOS 尚未有实机可用性验证；Windows ACL/复杂命令/进程生命周期边缘仍有限制 |
-| 前端 | CLI/TUI/Web/Windows Desktop 共享核心，已有 Web 协议声明与路由分组 | 关键 JS reducer、协议测试及路由拆分仍待完善 |
+| 前端 | CLI/TUI/Web/Windows Desktop 共享核心；Web 已落地 chat/api/prompt/settings/audit/subagents 纯状态模块、Node 单测、局部 checkJs 配置及隔离 E2E 脚手架 | 真实 Chromium 本地 8 项、局部类型检查通过，等待官方 CI；剩余浏览器竞态、跨端设置 CAS 与 W2-D 性能/CSS 基准待后续评估 |
 | 仓库 | 独立 HTTP/Redis/MySQL 练习服务已退役；对外仅正式 Harness 入口 | 根目录未提供 LICENSE，不能视为已采用某种开源许可证；许可决策需仓库作者明确授权 |
 
 ## 安全模式速查

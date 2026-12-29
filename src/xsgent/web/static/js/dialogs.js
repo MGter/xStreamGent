@@ -1,5 +1,32 @@
 // 弹窗：审批、提问、设置、快捷键帮助、远程连接、选目录、改名与确认。
 import { api, callHere, state } from "./api.js";
+import { isUnknownOutcomeError } from "./api_state.js";
+import {
+  addPrompt,
+  beginPromptSubmit,
+  buildAskPayload as _buildAskPayload,
+  createPromptState,
+  defaultAskOptionId as _defaultAskOptionId,
+  dropSessionPrompts,
+  markPromptDone,
+  markSubmittingUnknownOnDisconnect,
+  resolvePromptSubmit,
+  setSessionPrompts,
+} from "./prompt_state.js";
+import {
+  advanceBaselineToSubmitted,
+  beginSettingsOpen,
+  beginSettingsSave,
+  buildSettingsSubmission,
+  canMountSettingsDialog,
+  createSettingsCoordinator,
+  finishSettingsSave,
+  isActiveSettingsDialog,
+  isSettingsDirty,
+  mountSettingsDialog,
+  reconcileAfterUnknownOutcome,
+  unmountSettingsDialog,
+} from "./settings_state.js";
 import { getAvatars, openAvatarDialog } from "./avatars.js";
 import { $, attempt, diffView, h, highlight, icon, iconButton, isFunctionKey, keyLabel, keyName, openMenu, pathSeparatorOf, toast } from "./util.js";
 
@@ -300,10 +327,25 @@ export function chooseFolder(title, start, browse, create = null) {
 
 // ---- 审批与提问（共用同一模态通道：审批优先于提问） --------------------------------
 
-// 页面上所有对话面板的会话的待审批 / 待回答项，逐个弹出；每项记着自己属于哪个会话。
-let approvals = [];
+// 所有待审批 / 待回答项统一交由 prompt_state.js 管理；按 (session, kind, id) 隔离。
+let promptState = createPromptState();
 let dockResolver = null;
 const inlineCards = new Map(); // session -> { kind, id, el }
+let approvalBox = null;
+let askBox = null;
+
+export function defaultAskOptionId(ask) {
+  return _defaultAskOptionId(ask);
+}
+
+export function buildAskPayload(session, ask, choice) {
+  return _buildAskPayload(session, ask, choice);
+}
+
+api.addEventListener("close", (event) => {
+  const epoch = event?.detail?.epoch ?? 0;
+  promptState = markSubmittingUnknownOnDisconnect(promptState, epoch);
+});
 
 /** 注册会话内嵌卡片停靠槽解析器，使审批与选项询问以内嵌小卡片形式留在对应会话内。 */
 export function setPromptDockResolver(resolver) {
@@ -321,38 +363,69 @@ function clearInlineCard(session) {
   const dock = dockResolver?.(session);
   if (dock && !dock.childElementCount) dock.hidden = true;
 }
-let approvalBox = null;
-let asks = [];
-let askBox = null;
 
-/** 为提问弹窗选择默认选项 id：优先推荐项，否则第一项，不改动选项顺序。 */
-export function defaultAskOptionId(ask) {
-  const options = Array.isArray(ask?.options) ? ask.options : [];
-  const recommended = options.find((opt) => opt?.recommended === true && opt?.id);
-  return recommended?.id || options[0]?.id || "";
+function submitApproval(session, id, outcome, shownItem) {
+  const current = promptState.approvals.find((entry) => entry.session === session && entry.id === id);
+  if (!current || JSON.stringify(current.item) !== JSON.stringify(shownItem)) {
+    pumpDialogs();
+    return false;
+  }
+  const started = beginPromptSubmit(promptState, "approval", session, id, { epoch: api.epoch });
+  promptState = started.state;
+  if (!started.accepted) return false;
+  const seq = started.submitSeq;
+  api.call("approve", { session, approval: id, outcome: outcome || "reject" }).then(
+    () => {
+      promptState = resolvePromptSubmit(promptState, "approval", session, id, seq, {
+        outcome: "acknowledged",
+      });
+      // 若服务端尚未推 approval.done，保持已确认隐藏，等待 done 最终移除
+      pumpDialogs();
+    },
+    (err) => {
+      const message = err instanceof Error ? err.message : String(err || "提交失败");
+      const unknown = isUnknownOutcomeError(err) || message.includes("已经处理过了");
+      promptState = resolvePromptSubmit(promptState, "approval", session, id, seq, {
+        outcome: unknown ? "unknown" : "rejected",
+        error: message,
+      });
+      toast(unknown ? `${message}（结果待同步）` : message, "warning");
+      if (unknown) api.dispatchEvent(new CustomEvent("prompt-resync", { detail: { session } }));
+      pumpDialogs();
+    },
+  );
+  return true;
 }
 
-/** 构造 ask.respond RPC 载荷；非法或空自定义回答返回 null。 */
-export function buildAskPayload(session, ask, choice) {
-  if (!session || !ask?.id || !choice) return null;
-  if (choice.mode === "skip") {
-    if (ask.allowSkip === false) return null;
-    return { session, ask: ask.id, outcome: "skip" };
-  }
-  if (choice.mode === "custom") {
-    if (ask.allowCustom === false) return null;
-    const text = String(choice.customText ?? "").trim();
-    if (!text) return null;
-    return { session, ask: ask.id, outcome: "custom", text: text.slice(0, 500) };
-  }
-  const options = Array.isArray(ask.options) ? ask.options : [];
-  const optionId = String(choice.optionId ?? "");
-  if (!optionId || !options.some((opt) => opt?.id === optionId)) return null;
-  return { session, ask: ask.id, outcome: "answer", option: optionId };
+function submitAsk(session, id, payload) {
+  const started = beginPromptSubmit(promptState, "ask", session, id, { epoch: api.epoch });
+  promptState = started.state;
+  if (!started.accepted) return false;
+  const seq = started.submitSeq;
+  api.call("ask.respond", payload).then(
+    () => {
+      promptState = resolvePromptSubmit(promptState, "ask", session, id, seq, {
+        outcome: "acknowledged",
+      });
+      pumpDialogs();
+    },
+    (err) => {
+      const message = err instanceof Error ? err.message : String(err || "提交失败");
+      const unknown = isUnknownOutcomeError(err) || message.includes("已经处理过了");
+      promptState = resolvePromptSubmit(promptState, "ask", session, id, seq, {
+        outcome: unknown ? "unknown" : "rejected",
+        error: message,
+      });
+      toast(unknown ? `${message}（结果待同步）` : message, "warning");
+      if (unknown) api.dispatchEvent(new CustomEvent("prompt-resync", { detail: { session } }));
+      pumpDialogs();
+    },
+  );
+  return true;
 }
 
-function renderInlineApproval(dock, item, pendingCount) {
-  const { session } = item;
+function renderInlineApproval(dock, entry, pendingCount) {
+  const { session, item } = entry;
   const row = (label, value, className = "") => (value ? [h("dt", {}, label), h("dd", { className }, value)] : []);
   const change = item.change && [
     h("p.inline-card-diff-head", {}, h("b", {}, item.change.newFile ? "新增文件 " : "修改文件 "), h("span.add", {}, `+${item.change.added}`), " ", h("span.del", {}, `-${item.change.removed}`)),
@@ -366,12 +439,11 @@ function renderInlineApproval(dock, item, pendingCount) {
     : null;
   const finish = (outcome) => {
     if (card.dataset.done) return;
+    if (!submitApproval(session, item.id, outcome, item)) return;
     card.dataset.done = "1";
     inlineCards.delete(session);
     card.remove();
     if (!dock.childElementCount) dock.hidden = true;
-    approvals = approvals.filter((other) => other !== item);
-    attempt(api.call("approve", { session, approval: item.id, outcome: outcome || "reject" }));
     pumpDialogs();
   };
   const rejectBtn = button("拒绝 (n)", () => finish("reject"), "danger");
@@ -409,11 +481,11 @@ function renderInlineApproval(dock, item, pendingCount) {
   });
   dock.replaceChildren(card);
   dock.hidden = false;
-  inlineCards.set(session, { kind: "approval", id: item.id, el: card });
+  inlineCards.set(session, { kind: "approval", id: item.id, item, el: card });
 }
 
-function renderInlineAsk(dock, item, pendingCount) {
-  const { session } = item;
+function renderInlineAsk(dock, entry, pendingCount) {
+  const { session, item } = entry;
   const options = Array.isArray(item.options) ? item.options : [];
   const allowCustom = item.allowCustom !== false;
   const allowSkip = item.allowSkip !== false;
@@ -448,19 +520,18 @@ function renderInlineAsk(dock, item, pendingCount) {
     customText: customInput?.value ?? "",
   });
 
-  const finish = (payload) => {
+  const finishWith = (payload) => {
     if (card.dataset.done || !payload) return;
+    if (!submitAsk(session, item.id, payload)) return;
     card.dataset.done = "1";
     inlineCards.delete(session);
     card.remove();
     if (!dock.childElementCount) dock.hidden = true;
-    asks = asks.filter((other) => other !== item);
-    attempt(api.call("ask.respond", payload));
     pumpDialogs();
   };
 
-  const submitBtn = button("提交 (Enter)", () => finish(currentPayload()), "primary");
-  const skipBtn = allowSkip ? button("跳过", () => finish(buildAskPayload(session, item, { mode: "skip" }))) : null;
+  const submitBtn = button("提交 (Enter)", () => finishWith(currentPayload()), "primary");
+  const skipBtn = allowSkip ? button("跳过 (Esc)", () => finishWith(buildAskPayload(session, item, { mode: "skip" }))) : null;
 
   const syncUi = () => {
     for (const btn of optionButtons) {
@@ -500,7 +571,7 @@ function renderInlineAsk(dock, item, pendingCount) {
       role: "radio",
       "data-option-id": opt.id,
       onclick: () => selectOption(opt.id),
-      ondblclick: () => { selectOption(opt.id); finish(currentPayload()); },
+      ondblclick: () => { selectOption(opt.id); finishWith(currentPayload()); },
     },
       h("span.ask-idx", {}, String(i + 1)),
       h("span.ask-opt-body", {},
@@ -520,7 +591,7 @@ function renderInlineAsk(dock, item, pendingCount) {
   const card = h("section.inline-prompt-card.ask-card", {
     tabIndex: -1,
     role: "region",
-    ariaLabel: "需要你的选择",
+    ariaLabel: item.header || "需要你的选择",
     "data-id": item.id,
     "data-kind": "ask",
   },
@@ -530,7 +601,7 @@ function renderInlineAsk(dock, item, pendingCount) {
       pendingCount > 1 ? h("span.inline-prompt-count", {}, `还有 ${pendingCount - 1} 项`) : null),
     h("div.inline-prompt-body", {}, optionsGroup, customArea),
     h("footer.inline-prompt-foot", {},
-      h("span.dim.inline-prompt-hint", {}, "点击选择，双击快速提交"),
+      h("span.dim.inline-prompt-hint", {}, "1–4 选择 · Enter 提交" + (allowCustom ? " · o 其他" : "") + (allowSkip ? " · Esc 跳过" : "")),
       h("span.spacer"),
       skipBtn,
       submitBtn));
@@ -539,8 +610,9 @@ function renderInlineAsk(dock, item, pendingCount) {
   card.addEventListener("keydown", (event) => {
     if (event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
     if (performance.now() - shownAt < 300) return event.preventDefault();
-    if (event.target === customInput) {
-      if (event.key === "Enter") { event.preventDefault(); finish(currentPayload()); }
+    const inInput = event.target === customInput;
+    if (inInput) {
+      if (event.key === "Enter") { event.preventDefault(); finishWith(currentPayload()); }
       return;
     }
     if (event.key >= "1" && event.key <= "4") {
@@ -562,9 +634,15 @@ function renderInlineAsk(dock, item, pendingCount) {
       openCustom(true);
       return;
     }
-    if (event.key === "Enter" && event.target !== skipBtn && event.target !== customToggle) {
+    if (event.key === "Escape" && allowSkip) {
       event.preventDefault();
-      finish(currentPayload());
+      finishWith(buildAskPayload(session, item, { mode: "skip" }));
+      return;
+    }
+    if (event.key === "Enter") {
+      if (event.target === skipBtn || event.target === customToggle) return;
+      event.preventDefault();
+      finishWith(currentPayload());
     }
   });
 
@@ -574,19 +652,23 @@ function renderInlineAsk(dock, item, pendingCount) {
   syncUi();
 }
 
+const isPresentable = (entry) =>
+  entry.clientSubmit === "idle" || entry.clientSubmit === "rejected";
+
 function pumpDialogs() {
-  // 1. 优先把有停靠槽的会话审批/提问以内嵌小卡片渲染到对应会话内
+  const visibleApprovals = promptState.approvals.filter(isPresentable);
+  const visibleAsks = promptState.asks.filter(isPresentable);
   const activeSessions = new Set([
-    ...approvals.map((a) => a.session),
-    ...asks.map((a) => a.session),
+    ...visibleApprovals.map((a) => a.session),
+    ...visibleAsks.map((a) => a.session),
     ...inlineCards.keys(),
   ]);
   const fallbackApprovals = [];
   const fallbackAsks = [];
 
   for (const session of activeSessions) {
-    const sessApprovals = approvals.filter((a) => a.session === session);
-    const sessAsks = asks.filter((a) => a.session === session);
+    const sessApprovals = visibleApprovals.filter((a) => a.session === session);
+    const sessAsks = visibleAsks.filter((a) => a.session === session);
     const dock = dockResolver?.(session) ?? null;
     if (!dock) {
       fallbackApprovals.push(...sessApprovals);
@@ -597,7 +679,8 @@ function pumpDialogs() {
     const existing = inlineCards.get(session);
     if (sessApprovals.length) {
       const top = sessApprovals[0];
-      if (!existing || existing.kind !== "approval" || existing.id !== top.id || !dock.contains(existing.el)) {
+      if (!existing || existing.kind !== "approval" || existing.id !== top.id || JSON.stringify(existing.item) !== JSON.stringify(top.item) || !dock.contains(existing.el)) {
+        if (existing) clearInlineCard(session);
         renderInlineApproval(dock, top, sessApprovals.length + sessAsks.length);
       }
     } else if (sessAsks.length) {
@@ -610,7 +693,11 @@ function pumpDialogs() {
     }
   }
 
-  // 2. 仅当存在未挂载到任何会话面板的孤立请求时，回退到传统模态框
+  // 仅当存在未挂载到任何会话面板的孤立请求时，回退到传统模态框
+  if (approvalBox) {
+    const current = fallbackApprovals.find((entry) => entry.session === approvalBox.dataset.session && entry.id === approvalBox.dataset.id);
+    if (!current || JSON.stringify(current.item) !== JSON.stringify(approvalBox.promptItem)) closeApproval();
+  }
   if (approvalBox || askBox) return;
   if (fallbackApprovals.length) {
     openApproval(fallbackApprovals[0]);
@@ -623,41 +710,59 @@ function pumpDialogs() {
 
 /** 某个会话的完整待审批列表（来自快照）。 */
 export function setApprovals(session, list) {
-  const known = new Set(approvals.map((item) => item.id));
-  approvals = [...approvals.filter((item) => item.session !== session || list.some((other) => other.id === item.id)),
-    ...list.filter((item) => !known.has(item.id)).map((item) => ({ ...item, session }))];
-  if (approvalBox && !approvals.some((item) => item.id === approvalBox.dataset.id)) closeApproval();
+  promptState = setSessionPrompts(promptState, "approval", session, list);
+  if (
+    approvalBox &&
+    !promptState.approvals.some(
+      (entry) =>
+        entry.id === approvalBox.dataset.id &&
+        entry.session === approvalBox.dataset.session &&
+        isPresentable(entry),
+    )
+  ) {
+    closeApproval();
+  }
   pumpDialogs();
 }
 
-/** 页面不再看这个会话：撤下它的审批（服务端仍在等，别处打开时会再弹）。 */
+/** 页面不再看这个会话：撤下它的审批投影（服务端仍在等，不发送拒绝）。 */
 export function dropApprovals(session) {
-  setApprovals(session, []);
+  promptState = dropSessionPrompts(promptState, "approval", session);
+  if (approvalBox?.dataset.session === session) closeApproval();
+  pumpDialogs();
 }
 
 export function addApproval(session, approval) {
-  if (approvals.some((item) => item.id === approval.id)) return;
-  approvals.push({ ...approval, session });
+  promptState = addPrompt(promptState, "approval", session, approval);
   pumpDialogs();
 }
 
-export function removeApproval(id) {
-  approvals = approvals.filter((item) => item.id !== id);
-  if (approvalBox?.dataset.id === id) closeApproval();
+export function removeApproval(id, session = null) {
+  const res = markPromptDone(promptState, "approval", id, session);
+  promptState = res.state;
+  if (
+    approvalBox &&
+    approvalBox.dataset.id === id &&
+    (!session || approvalBox.dataset.session === session) &&
+    res.removed.length > 0
+  ) {
+    closeApproval();
+  }
   pumpDialogs();
+  return res.needsResync;
 }
 
 function closeApproval() {
   const box = approvalBox;
   if (!box) return;
   approvalBox = null;
-  box.dataset.done = "1"; // 服务端已撤下：关闭时不要再回一次“拒绝”
+  box.dataset.done = "1"; // 服务端已撤下或会话切离：关闭时不要回传拒绝
   box.close();
 }
 
-function openApproval(item = approvals[0]) {
-  if (approvalBox || askBox || !item) return;
-  const { session } = item;
+function openApproval(entry) {
+  if (approvalBox || askBox || !entry) return;
+  const { session, item } = entry;
   const row = (label, value, className = "") => value ? [h("dt", {}, label), h("dd", { className }, value)] : [];
   const change = item.change && [
     h("p", {}, h("b", {}, item.change.newFile ? "新增文件 " : "修改文件 "), h("span.add", {}, `+${item.change.added}`), " ", h("span.del", {}, `-${item.change.removed}`)),
@@ -677,14 +782,14 @@ function openApproval(item = approvals[0]) {
     onclose: (outcome) => {
       if (box.dataset.done) return;
       approvalBox = null;
-      approvals = approvals.filter((other) => other !== item);
-      attempt(api.call("approve", { session, approval: item.id, outcome: outcome || "reject" }));
+      submitApproval(session, item.id, outcome || "reject", item);
       pumpDialogs();
     },
   });
   approvalBox = box;
+  box.promptItem = item;
   box.dataset.id = item.id;
-  // 正在打字时弹出来的审批不能被按键误触：先等一下再接受快捷键
+  box.dataset.session = session;
   const shownAt = performance.now();
   box.addEventListener("keydown", (event) => {
     if (event.ctrlKey || event.altKey || event.metaKey) return;
@@ -697,49 +802,64 @@ function openApproval(item = approvals[0]) {
 
 /** 某个会话的完整待回答提问列表（来自快照）。 */
 export function setAsks(session, list) {
-  const incoming = Array.isArray(list) ? list : [];
-  const known = new Set(asks.map((item) => item.id));
-  asks = [
-    ...asks.filter((item) => item.session !== session || incoming.some((other) => other.id === item.id)),
-    ...incoming.filter((item) => !known.has(item.id)).map((item) => ({ ...item, session })),
-  ];
-  if (askBox && !asks.some((item) => item.id === askBox.dataset.id)) closeAsk();
+  promptState = setSessionPrompts(promptState, "ask", session, list);
+  if (
+    askBox &&
+    !promptState.asks.some(
+      (entry) =>
+        entry.id === askBox.dataset.id &&
+        entry.session === askBox.dataset.session &&
+        isPresentable(entry),
+    )
+  ) {
+    closeAsk();
+  }
   pumpDialogs();
 }
 
-/** 页面不再看这个会话：撤下它的提问弹窗（服务端仍在等，切回来或别处打开时会再弹）。 */
+/** 页面不再看这个会话：撤下它的提问弹窗投影（服务端仍在等，不发送跳过）。 */
 export function dropAsks(session) {
-  setAsks(session, []);
+  promptState = dropSessionPrompts(promptState, "ask", session);
+  if (askBox?.dataset.session === session) closeAsk();
+  pumpDialogs();
 }
 
 export function addAsk(session, ask) {
-  if (!ask?.id || asks.some((item) => item.id === ask.id)) return;
-  asks.push({ ...ask, session });
+  promptState = addPrompt(promptState, "ask", session, ask);
   pumpDialogs();
 }
 
-export function removeAsk(id) {
-  asks = asks.filter((item) => item.id !== id);
-  if (askBox?.dataset.id === id) closeAsk();
+export function removeAsk(id, session = null) {
+  const res = markPromptDone(promptState, "ask", id, session);
+  promptState = res.state;
+  if (
+    askBox &&
+    askBox.dataset.id === id &&
+    (!session || askBox.dataset.session === session) &&
+    res.removed.length > 0
+  ) {
+    closeAsk();
+  }
   pumpDialogs();
+  return res.needsResync;
 }
 
 function closeAsk() {
   const box = askBox;
   if (!box) return;
   askBox = null;
-  box.dataset.done = "1"; // 服务端已撤下或会话已切走：关闭时不再回传
+  box.dataset.done = "1"; // 服务端已撤下或会话切离：关闭时不再回传
   box.close();
 }
 
-function openAsk(item = asks[0]) {
-  if (approvalBox || askBox || !item) return;
-  const { session } = item;
+function openAsk(entry) {
+  if (approvalBox || askBox || !entry) return;
+  const { session, item } = entry;
   const options = Array.isArray(item.options) ? item.options : [];
   const allowCustom = item.allowCustom !== false;
   const allowSkip = item.allowSkip !== false;
 
-  let mode = "option"; // "option" | "custom"
+  let mode = "option";
   let selectedId = defaultAskOptionId(item);
   let customOpen = false;
   let submittedPayload = null;
@@ -805,7 +925,6 @@ function openAsk(item = asks[0]) {
   const selectOption = (optionId, { focus = false } = {}) => {
     mode = "option";
     selectedId = optionId;
-    // 切换回预设选项时保留自定义输入框里已写的文本（不清空）
     syncUi();
     if (focus) {
       const target = optionButtons.find((btn) => btn.dataset.optionId === optionId);
@@ -870,19 +989,18 @@ function openAsk(item = asks[0]) {
     onclose: (outcome) => {
       if (box.dataset.done) return;
       askBox = null;
-      asks = asks.filter((other) => other !== item);
       const payload = outcome === "submit" && submittedPayload
         ? submittedPayload
         : buildAskPayload(session, item, { mode: "skip" });
-      if (payload) attempt(api.call("ask.respond", payload));
+      if (payload) submitAsk(session, item.id, payload);
       pumpDialogs();
     },
   });
   askBox = box;
   box.dataset.id = item.id;
+  box.dataset.session = session;
   syncUi();
 
-  // 刚弹出 400ms 内防误触：避免用户正在打字时误按数字或回车提交
   const shownAt = performance.now();
   box.addEventListener("keydown", (event) => {
     if (event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -891,7 +1009,7 @@ function openAsk(item = asks[0]) {
     if (inInput) {
       if (event.key === "Enter") {
         event.preventDefault();
-        submit(); // 空文本时 submit() 不提交，保持弹窗
+        submit();
       }
       return;
     }
@@ -1051,9 +1169,22 @@ export async function pickRemote(start, extra = {}) {
 
 // ---- 设置 -----------------------------------------------------------------------
 
+let settingsCoord = createSettingsCoordinator();
+
 export async function settingsDialog(options = null) {
-  const data = await attempt(callHere("settings.get"));
+  const capturedSession = state.meta?.id ?? "";
+  const openRes = beginSettingsOpen(settingsCoord, capturedSession, api.epoch);
+  settingsCoord = openRes.coord;
+  if (!openRes.accepted || !openRes.binding) {
+    toast("设置窗口已打开或正在保存，请先完成当前编辑");
+    return;
+  }
+  const binding = openRes.binding;
+  const data = await attempt(
+    api.call("settings.get", capturedSession ? { session: capturedSession } : {}),
+  );
   if (!data) return;
+  if (!canMountSettingsDialog(settingsCoord, binding, api.epoch)) return;
   const canRestart = Boolean(data.serverControl?.canRestart);
   const kinds = data.apiKinds?.length ? data.apiKinds : [{ id: data.api, label: data.api, baseUrl: "" }];
   const defaultBase = (api) => kinds.find((kind) => kind.id === api)?.baseUrl ?? "";
@@ -1720,57 +1851,6 @@ export async function settingsDialog(options = null) {
     ? options.tab
     : "模型与网络";
   select(initialTab);
-  // 只交回界面管理的来源：默认来源并进顶层 api/baseUrl，config.toml 里的来源不传、保持原样
-  const providerForms = () => data.providers
-    .filter((provider) => provider.id !== "default" && provider.source !== "config")
-    .map((provider) => ({
-      id: provider.id,
-      name: provider.name ?? "",
-      api: provider.api,
-      baseUrl: provider.baseUrl ?? "",
-      apiKey: provider.apiKey ?? "",
-      apiKeyEnv: provider.apiKeyEnv ?? "",
-      models: Array.isArray(provider.models) ? provider.models : splitModelNames(provider.models ?? ""),
-      maxOutputTokens: provider.maxOutputTokens === "" ? null : provider.maxOutputTokens ?? null,
-      reasoningOffValue: provider.reasoningOffValue ?? null,
-      enabled: Boolean(provider.enabled),
-    }));
-  const save = async ({ close = true, silent = false } = {}) => {
-    const disabledSkills = data.skills.filter((skill) => !skill.enabled).map((skill) => skill.name);
-    const payload = { ...data, providers: providerForms(), disabledSkills };
-    const wsPayload = wsFormPayload();
-    if (!ws.lockedByConfigToml && JSON.stringify(wsPayload) !== wsBefore) {
-      payload.webSearch = wsPayload;
-    } else {
-      delete payload.webSearch;
-    }
-    let bindChanged = false;
-    if (data.webNetwork) {
-      const net = data.webNetwork;
-      const netPayload = {
-        bindMode: net.bindMode || "loopback",
-        bindHosts: typeof net.bindHostsText === "string" ? net.bindHostsText : (net.bindHosts ?? []),
-        ipMode: net.ipMode || "any",
-        allowlist: typeof net.allowlistText === "string" ? net.allowlistText : (net.allowlist ?? []),
-        blocklist: typeof net.blocklistText === "string" ? net.blocklistText : (net.blocklist ?? []),
-        alwaysAllowLoopback: Boolean(net.alwaysAllowLoopback ?? true),
-        trustProxyHeaders: Boolean(net.trustProxyHeaders ?? false),
-      };
-      payload.webNetwork = netPayload;
-      bindChanged = netPayload.bindMode !== initialNetBindMode
-        || String(netPayload.bindHosts) !== initialNetBindHosts;
-    }
-    if (!await attempt(callHere("settings.save", payload))) return false;
-    if (close) box.close();
-    if (!silent) {
-      toast(
-        bindChanged
-          ? "设置已保存（IP 黑白名单已立即生效；监听 IP 需重启 Web 服务后生效）"
-          : "设置已保存，下次请求生效",
-      );
-    }
-    return true;
-  };
   if (data.webNetwork) {
     const net = data.webNetwork;
     if (typeof net.bindHostsText !== "string") {
@@ -1787,16 +1867,107 @@ export async function settingsDialog(options = null) {
   const initialNetBindHosts = Array.isArray(data.webNetwork?.bindHosts)
     ? data.webNetwork.bindHosts.join("\n")
     : String(data.webNetwork?.bindHosts ?? "");
-  const before = JSON.stringify(data);
-  const guard = () => JSON.stringify(data) === before || confirmBox("设置有未保存的修改，要放弃吗？", "放弃修改");
+  const buildCurrentSubmission = () => buildSettingsSubmission(data, {
+    wsInitialSerialized: wsBefore,
+    wsSelectedProvider: wsSelectedProvider(),
+    initialNetBindMode,
+    initialNetBindHosts,
+    session: capturedSession,
+  });
+  let baselineComparable = buildCurrentSubmission().comparable;
+  const isDirty = () => isSettingsDirty(baselineComparable, buildCurrentSubmission().comparable);
+  let saveOutcomeUnknown = false;
+  let saveBtn = null;
+  let cancelBtn = null;
+  const setSavingUi = (busy) => {
+    if (saveBtn) saveBtn.disabled = busy;
+    if (restartBtn) restartBtn.disabled = busy;
+    if (cancelBtn) cancelBtn.disabled = busy;
+  };
+  const save = async ({ close = true, silent = false, fromRestart = false } = {}) => {
+    if (restarting && !fromRestart) return false;
+    if (saveOutcomeUnknown) {
+      toast("上次保存结果未知，请关闭并重新打开设置核对后再保存", "warning");
+      return false;
+    }
+    const lock = beginSettingsSave(settingsCoord, binding.dialogId);
+    settingsCoord = lock.coord;
+    if (!lock.accepted) return false;
+    const submitId = lock.submitId;
+    setSavingUi(true);
+    let submission;
+    try {
+      submission = buildCurrentSubmission();
+      const { payload, comparable: submittedComparable, bindChanged } = submission;
+      await api.call("settings.save", payload);
+      baselineComparable = advanceBaselineToSubmitted(submittedComparable);
+      if (close && !isDirty() && isActiveSettingsDialog(settingsCoord, binding.dialogId)) box.close();
+      if (!silent) {
+        toast(
+          bindChanged
+            ? "设置已保存（IP 黑白名单已立即生效；监听 IP 需重启 Web 服务后生效）"
+            : "设置已保存，下次请求生效",
+        );
+      }
+      return true;
+    } catch (err) {
+      if (submission && isUnknownOutcomeError(err)) {
+        saveOutcomeUnknown = true;
+        // 传输层结果未知：禁止自动重放，先只读重拉权威设置进行比对
+        let outcome = "unverifiable";
+        try {
+          const reloaded = await api.call(
+            "settings.get",
+            capturedSession ? { session: capturedSession } : {},
+          );
+          if (reloaded && typeof reloaded === "object") {
+            const reloadedComparable = buildSettingsSubmission(reloaded, {
+              wsInitialSerialized: wsBefore,
+              wsSelectedProvider: String(reloaded.webSearch?.provider ?? ""),
+              initialNetBindMode,
+              initialNetBindHosts,
+              session: capturedSession,
+            }).comparable;
+            outcome = reconcileAfterUnknownOutcome(submission.comparable, reloadedComparable);
+          }
+        } catch {
+          outcome = "unverifiable";
+        }
+        if (outcome === "confirmed") {
+          // Matching readable fields does not prove this write completed (or its write-only effects).
+          toast("服务端当前可读配置与提交一致，但本次保存结果未知；请重新打开设置核对", "warning");
+          return false;
+        }
+        toast(
+          outcome === "diverged"
+            ? "保存结果未知，且服务端当前配置与本次提交不一致，请核对后再保存"
+            : "保存结果未知（连接中断），草稿已保留，请在连接恢复后核对再保存",
+          true,
+        );
+        return false;
+      }
+      toast(err instanceof Error ? err.message : String(err), true);
+      return false;
+    } finally {
+      settingsCoord = finishSettingsSave(settingsCoord, submitId);
+      setSavingUi(false);
+    }
+  };
+  const guard = () => {
+    if (settingsCoord.saving || restarting) {
+      toast("设置正在保存中，请等待提交完成");
+      return false;
+    }
+    return !isDirty() || confirmBox("设置有未保存的修改，要放弃吗？", "放弃修改");
+  };
   const versionText = state.hello?.version
     ? `xSgent v${state.hello.version}${state.hello.gitSha ? ` · ${state.hello.gitSha}` : ""}`
     : "";
   const versionLabel = versionText ? h("span.dim.dialog-version", {}, versionText) : null;
   let restarting = false;
   const restartServer = async () => {
-    if (restarting) return;
-    const dirty = JSON.stringify(data) !== before;
+    if (restarting || settingsCoord.saving || saveOutcomeUnknown || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+    const dirty = isDirty();
     const runningCount = Number(data.serverControl?.runningSessions ?? 0);
     const runningNote = runningCount > 0 ? `（当前有 ${runningCount} 个对话正在运行，重启会中断它们）` : "";
     if (dirty) {
@@ -1804,22 +1975,25 @@ export async function settingsDialog(options = null) {
         `当前有未保存的设置${runningNote}，是否先保存再重启 Web 服务？`,
         "保存并重启",
       );
-      if (!ok) return;
-      if (!await save({ close: false, silent: true })) return;
+      if (!ok || restarting || settingsCoord.saving || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+      restarting = true;
+      if (!await save({ close: false, silent: true, fromRestart: true }) || isDirty()) { restarting = false; return; }
     } else {
       const ok = await confirmBox(
         `确定要重启 Web 服务吗？${runningNote}重启后页面将自动重连。`,
         "重启服务",
       );
-      if (!ok) return;
+      if (!ok || restarting || settingsCoord.saving || saveOutcomeUnknown || isDirty() || !isActiveSettingsDialog(settingsCoord, binding.dialogId)) return;
+      restarting = true;
     }
-    restarting = true;
-    const res = await attempt(callHere("server.restart", {}));
+    setSavingUi(true);
+    const res = await attempt(api.call("server.restart", {}));
     if (!res) {
       restarting = false;
+      setSavingUi(false);
       return;
     }
-    box.close();
+    if (isActiveSettingsDialog(settingsCoord, binding.dialogId)) box.close();
     toast("正在重启 Web 服务，请稍候，页面将自动重连…");
     api.addEventListener("open", () => {
       toast("Web 服务已重启并重新连接");
@@ -1832,16 +2006,22 @@ export async function settingsDialog(options = null) {
       title: "重启 Web 服务（如有未保存修改会提示先保存）",
     }, icon("refresh"), h("span", {}, "重启服务"))
     : null;
+  cancelBtn = button("取消", () => box.leave());
+  saveBtn = button("保存", () => save(), "primary");
+  settingsCoord = mountSettingsDialog(settingsCoord, binding.dialogId);
   const box = modal("设置", [bar, body, models], {
     className: "wide settings",
     guard,
     dismiss: true,
+    onclose: () => {
+      settingsCoord = unmountSettingsDialog(settingsCoord, binding.dialogId);
+    },
     buttons: [
       ...(versionLabel ? [versionLabel] : []),
       ...(restartBtn ? [restartBtn] : []),
       ...((versionLabel || restartBtn) ? [h("span.spacer")] : []),
-      button("取消", () => box.leave()),
-      button("保存", () => save(), "primary"),
+      cancelBtn,
+      saveBtn,
     ],
   });
   box.addEventListener("keydown", (event) => {

@@ -1,21 +1,27 @@
-"""Web 前端真实无头浏览器（Playwright）E2E 冒烟测试套件。
+"""Web 前端真实无头浏览器（Playwright）E2E 测试套件（0038 W2-A0/A1/A2）。
 
-当环境未安装 `playwright` 或 Chromium 浏览器二进制时自动跳过，不阻塞纯 Python 单元测试；
-在已安装 Playwright 的本地或 CI 环境中可直接启动真实 `xsgent web` 实例验证 DOM、
-WebSocket 连接、零控制台报错与会话内嵌卡片挂载槽。
+覆盖矩阵（E01–E13）：
+- E01: GET / 401 登录表单、POST /login、WebSocket 真实 hello 与零控制台报错
+- E02: 唯一输入、确定性假模型流式输出 + 只读工具调用 + SessionStore 成对持久化与刷新恢复
+- E03/E04: 真实审批允许/拒绝，marker 文件副作用核对
+- E10: 真实设置取消、保存、落盘和重开
+- E06: 流式 barrier 期间取消回合，后端任务结算且刷新不复活
+- E13: 桌面 1440×900 与窄屏 390×844 布局可达性与零横向溢出
+
+当环境未安装 `playwright` 或 Chromium 浏览器二进制时（且未设置 `XSGENT_E2E_REQUIRE=1`）自动跳过。
 """
 
 from __future__ import annotations
 
 import json
 import os
-import socket
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
-import uvicorn
 
 _REQUIRE_E2E = os.environ.get("XSGENT_E2E_REQUIRE", "").strip().lower() in ("1", "true", "yes")
 if _REQUIRE_E2E:
@@ -23,35 +29,23 @@ if _REQUIRE_E2E:
 else:
     playwright_sync = pytest.importorskip("playwright.sync_api")
 
-from xsgent.agent.session import SessionStore  # noqa: E402
-from xsgent.config import Settings  # noqa: E402
-from xsgent.web.hub import Hub  # noqa: E402
-from xsgent.web.server import create_app  # noqa: E402
+from _web_e2e_support import LiveWebE2EServer, ScriptedStep, make_tool_call  # noqa: E402
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def _launch_browser(p: Any) -> Any:
+    try:
+        return p.chromium.launch(headless=True)
+    except Exception as exc:
+        if _REQUIRE_E2E:
+            raise AssertionError(f"CI 强制 E2E 模式下 Chromium 不可用：{exc}") from exc
+        pytest.skip(f"Chromium 浏览器不可用：{exc}")
 
 
-def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path) -> None:
-    port = _free_port()
-    settings = Settings(api_key="test-key")  # type: ignore[arg-type]
-    store = SessionStore(tmp_path / "sessions")
-    hub = Hub(settings=settings, root=tmp_path, store=store)
-    token = "e2e-smoke-token"
-    app = create_app(hub, token)
-
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-
-    deadline = time.monotonic() + 10.0
-    while not server.started and time.monotonic() < deadline:
-        time.sleep(0.05)
-
+def _login_and_wait_hello(
+    page: Any,
+    base_url: str,
+    token: str,
+) -> tuple[list[str], list[str], list[dict[str, object]]]:
     console_errors: list[str] = []
     page_errors: list[str] = []
     hello_responses: list[dict[str, object]] = []
@@ -67,45 +61,326 @@ def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path) -> None:
         if isinstance(data, dict) and "keys" in data and "version" in data:
             hello_responses.append(data)
 
+    page.on(
+        "console",
+        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+    )
+    page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+    page.on(
+        "websocket",
+        lambda ws: ws.on("framereceived", record_frame) if ws.url.endswith("/ws") else None,
+    )
+
+    response = page.goto(f"{base_url}/", wait_until="networkidle")
+    assert response is not None and response.status == 401
+    page.locator('input[name="token"]').fill(token)
+    # 未登录访问 GET / 预期返回 401，仅过滤此项预期错误
+    console_errors[:] = [
+        msg for msg in console_errors if not ("Failed to load resource" in msg and "401" in msg)
+    ]
+    page.get_by_role("button", name="登录").click()
+    page.wait_for_url(f"{base_url}/")
+    page.wait_for_load_state("networkidle")
+
+    deadline = time.monotonic() + 10.0
+    while not hello_responses and time.monotonic() < deadline:
+        page.wait_for_timeout(50)
+    assert hello_responses, "WebSocket 未收到真实 hello RPC 响应"
+    return console_errors, page_errors, hello_responses
+
+
+def _send_chat_message(page: Any, text: str) -> None:
+    box = page.locator("textarea.prompt, .chat-input textarea, textarea").first
+    box.wait_for(state="visible", timeout=5000)
+    box.fill(text)
+    box.press("Enter")
+
+
+@pytest.fixture
+def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    home = tmp_path / "xsgent_home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("XSGENT_HOME", str(home))
+    yield home
+
+
+def test_web_e2e_smoke_loads_with_zero_console_errors(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """E01: 未授权 401 -> 表单登录 -> 真实 WS hello -> 内嵌卡片槽挂载且零报错。"""
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
     try:
-        assert server.started, "Web E2E 本地服务未启动"
         with playwright_sync.sync_playwright() as p:
-            try:
-                browser = p.chromium.launch(headless=True)
-            except Exception as exc:
-                if _REQUIRE_E2E:
-                    raise AssertionError(f"CI 强制 E2E 模式下 Chromium 不可用：{exc}") from exc
-                pytest.skip(f"Chromium 浏览器不可用：{exc}")
-            page = browser.new_page()
-            page.on(
-                "console",
-                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
             )
-            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
-            page.on(
-                "websocket",
-                lambda ws: ws.on("framereceived", record_frame) if ws.url.endswith("/ws") else None,
-            )
-            response = page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
-            # GET / delivers login; /login is POST only.
-            assert response is not None and response.status == 401
-            page.locator('input[name="token"]').fill(token)
-            # The unauthenticated document intentionally returns 401.
-            console_errors[:] = [
-                msg for msg in console_errors
-                if not ("Failed to load resource" in msg and "401" in msg)
-            ]
-            page.get_by_role("button", name="登录").click()
-            page.wait_for_url(f"http://127.0.0.1:{port}/")
-            page.wait_for_load_state("networkidle")
-            deadline = time.monotonic() + 10.0
-            while not hello_responses and time.monotonic() < deadline:
-                page.wait_for_timeout(50)
-            assert hello_responses, "WebSocket 未收到真实 hello RPC 响应"
             assert page.locator(".session-prompt-dock").count() >= 1
             assert console_errors == []
             assert page_errors == []
+            context.close()
             browser.close()
     finally:
-        server.should_exit = True
-        thread.join(timeout=5)
+        server.stop()
+
+
+def test_web_e2e_streaming_readonly_tool_and_persistence(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """E02: 确定性假模型流式输出 + 只读工具调用 + SessionStore 持久化与刷新恢复。"""
+    del isolated_home
+
+    def script(_messages: list[dict[str, Any]], call_idx: int) -> ScriptedStep:
+        if call_idx == 0:
+            return ScriptedStep(
+                chunks=("正在检查工作区文件…",),
+                tool_calls=(make_tool_call("call_e02_1", "read_file", {"path": "sample.txt"}),),
+            )
+        return ScriptedStep(chunks=("E02_FINAL_ANSWER: ", "hello-from-sample"))
+
+    server = LiveWebE2EServer(tmp_path, script_fn=script)
+    (server.root / "sample.txt").write_text("hello-from-sample\n", encoding="utf-8")
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            _send_chat_message(page, "请读取 sample.txt")
+            page.get_by_text("E02_FINAL_ANSWER: hello-from-sample").wait_for(timeout=10000)
+
+            # 后端 SessionStore 持久化校验：tool_call_id 成对且仅出现一次
+            session_ids = server.store.list_ids()
+            assert session_ids, "SessionStore 未持久化任何会话"
+            loaded = server.store.load(session_ids[0])
+            tool_results = [
+                m
+                for m in loaded.messages
+                if m.get("role") == "tool" and m.get("tool_call_id") == "call_e02_1"
+            ]
+            assert len(tool_results) == 1
+
+            # 刷新页面后历史恢复无重复
+            page.reload(wait_until="networkidle")
+            page.get_by_text("E02_FINAL_ANSWER: hello-from-sample").wait_for(timeout=10000)
+            assert page.get_by_text("E02_FINAL_ANSWER: hello-from-sample").count() == 1
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("allowed", [True, False], ids=["allow-once", "reject"])
+def test_web_e2e_real_approval_controls_write(
+    tmp_path: Path, isolated_home: Path, allowed: bool
+) -> None:
+    """E03/E04: real ApprovalService; the marker is written only after actual approval."""
+    del isolated_home
+
+    def script(_messages: list[dict[str, Any]], call_idx: int) -> ScriptedStep:
+        if call_idx == 0:
+            return ScriptedStep(tool_calls=(make_tool_call("call_e03", "write_file", {
+                "path": "marker.txt", "content": "approved-marker",
+                "sandbox_permissions": "workspace-write",
+                "justification": "write a test marker inside the temporary workspace",
+            }),))
+        return ScriptedStep(chunks=("E03_SETTLED",))
+
+    server = LiveWebE2EServer(tmp_path, script_fn=script)
+    session = server.store.create(server.root)
+    session.set_title("Approval E2E")
+    session.set_permission("read-only")
+    marker = server.root / "marker.txt"
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            page.evaluate("(sid) => location.hash = sid", session.id)
+            page.wait_for_function(
+                "(sid) => location.hash === '#' + sid", arg=session.id
+            )
+            page.get_by_role("textbox", name="输入消息").wait_for(state="visible")
+            # The sidebar route is asynchronous: wait for the actual target session.open reply.
+            page.wait_for_function(
+                "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
+                arg=session.id,
+            )
+            _send_chat_message(page, "Create the test marker")
+            approval_card = page.get_by_role("region", name="需要审批").or_(
+                page.locator("dialog.approval")
+            )
+            approval_card.wait_for(state="visible", timeout=10000)
+            assert not marker.exists()
+            approval_card.get_by_role(
+                "button", name="允许一次 (y)" if allowed else "拒绝 (n)", exact=True
+            ).click()
+            page.locator("p").filter(has_text="E03_SETTLED").first.wait_for(timeout=10000)
+            approval_card.wait_for(state="hidden", timeout=5000)
+            assert marker.exists() is allowed
+            if allowed:
+                assert marker.read_text(encoding="utf-8") == "approved-marker"
+            loaded = server.store.load(session.id)
+            results = [m for m in loaded.messages
+                       if m.get("role") == "tool" and m.get("tool_call_id") == "call_e03"]
+            assert len(results) == 1
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+def test_web_e2e_stream_cancel_settles_backend(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """E06: 模型停在 stream barrier 时点击取消，后端结算且刷新不复活。"""
+    del isolated_home
+    started = threading.Event()
+    never_release = threading.Event()
+
+    def script(_messages: list[dict[str, Any]], _call_idx: int) -> ScriptedStep:
+        return ScriptedStep(
+            chunks=("开始流式输出…",),
+            on_started=started,
+            wait_before_complete=never_release,
+        )
+
+    server = LiveWebE2EServer(tmp_path, script_fn=script)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            _send_chat_message(page, "执行长流任务")
+            assert started.wait(timeout=8.0), "假模型未进入流式阶段"
+            cancel_btn = page.get_by_role("button", name="停止当前回合", exact=True)
+            cancel_btn.wait_for(state="visible", timeout=5000)
+            cancel_btn.click()
+
+            # 等待后端视图任务结束
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                running = server.running_views()
+                if not running:
+                    break
+                time.sleep(0.05)
+            assert not server.running_views()
+            page.reload(wait_until="networkidle")
+            assert not server.running_views()
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        never_release.set()
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(1440, 900), (390, 844)],
+    ids=["desktop-1440x900", "mobile-390x844"],
+)
+def test_web_e2e_responsive_layout_no_horizontal_overflow(
+    tmp_path: Path, isolated_home: Path, width: int, height: int
+) -> None:
+    """E13: 桌面与窄屏视口加载、主输入区可达、无非预期横向溢出。"""
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": width, "height": height})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            overflow = page.evaluate(
+                "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
+            )
+            assert overflow <= 2, f"视口 {width}x{height} 存在横向溢出：{overflow}px"
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+def test_web_e2e_settings_cancel_save_persistence(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """E10: cancel does not write; save updates the target session and survives reopen."""
+    from xsgent.persona import load_identity
+
+    del isolated_home
+    server = LiveWebE2EServer(tmp_path)
+    session = server.store.create(server.root)
+    session.set_title("Settings E2E")
+    original_name = server.settings.user_name
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            page.evaluate("(sid) => location.hash = sid", session.id)
+            page.wait_for_function(
+                "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
+                arg=session.id,
+            )
+
+            def open_identity() -> Any:
+                page.locator('button[data-hint="settings"]').click()
+                box = page.locator("dialog.settings")
+                box.wait_for(state="visible")
+                box.get_by_role("button", name="身份", exact=True).click()
+                return box
+
+            box = open_identity()
+            box.get_by_label("你的名字").fill("Discarded E2E")
+            box.get_by_role("button", name="取消", exact=True).click()
+            page.get_by_role("button", name="放弃修改", exact=True).click()
+            box.wait_for(state="hidden")
+            assert load_identity().get("user_name", original_name) == original_name
+
+            box = open_identity()
+            box.get_by_label("你的名字").fill("Saved E2E")
+            box.get_by_role("button", name="保存", exact=True).click()
+            box.wait_for(state="hidden", timeout=10000)
+            assert load_identity()["user_name"] == "Saved E2E"
+            assert server.store.load(session.id).user_name == "Saved E2E"
+
+            box = open_identity()
+            assert box.get_by_label("你的名字").input_value() == "Saved E2E"
+            box.get_by_role("button", name="取消", exact=True).click()
+            box.wait_for(state="hidden")
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()

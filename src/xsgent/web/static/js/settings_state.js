@@ -1,0 +1,412 @@
+// @ts-check
+// 设置草稿规范化、脏态检测、提交快照与全局保存单飞协调器（0038 W2-B2：无 DOM/网络/计时器副作用）
+
+/**
+ * @typedef {{
+ *   dialogId: number,
+ *   sessionId: string,
+ *   epoch: number,
+ * }} SettingsDialogBinding
+ * @typedef {{
+ *   nextDialogId: number,
+ *   pendingOpenId: number,
+ *   activeDialogId: number,
+ *   saving: boolean,
+ *   inFlightSubmitId: number,
+ *   nextSubmitId: number,
+ * }} SettingsCoordinator
+ */
+
+/**
+ * 将多行或逗号分隔的模型列表文本规整为有序去空数组。
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function splitModelNames(value) {
+  return String(value ?? "")
+    .split(/[\n,]/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 创建全局设置对话框与保存单飞协调器（全 Hub/页面共享一把保存锁）。
+ * @returns {SettingsCoordinator}
+ */
+export function createSettingsCoordinator() {
+  return {
+    nextDialogId: 1,
+    pendingOpenId: 0,
+    activeDialogId: 0,
+    saving: false,
+    inFlightSubmitId: 0,
+    nextSubmitId: 1,
+  };
+}
+
+/**
+ * 为一次打开设置请求分配绑定 `(dialogId, sessionId, epoch)`。
+ * 若当前已有保存提交在途，拒绝新建冲突对话框。
+ * @param {SettingsCoordinator} coord
+ * @param {string} sessionId
+ * @param {number} epoch
+ * @returns {{ coord: SettingsCoordinator, accepted: boolean, binding: SettingsDialogBinding | null }}
+ */
+export function beginSettingsOpen(coord, sessionId, epoch) {
+  if (coord.saving || coord.activeDialogId) {
+    return { coord, accepted: false, binding: null };
+  }
+  const dialogId = coord.nextDialogId;
+  const binding = {
+    dialogId,
+    sessionId: String(sessionId || ""),
+    epoch: Number.isSafeInteger(epoch) ? epoch : 0,
+  };
+  return {
+    coord: {
+      ...coord,
+      nextDialogId: dialogId + 1,
+      pendingOpenId: dialogId,
+    },
+    accepted: true,
+    binding,
+  };
+}
+
+/**
+ * 校验 settings.get 返回时该打开请求是否仍有效且连接代次未过时。
+ * @param {SettingsCoordinator} coord
+ * @param {SettingsDialogBinding | null | undefined} binding
+ * @param {number} currentEpoch
+ * @returns {boolean}
+ */
+export function canMountSettingsDialog(coord, binding, currentEpoch) {
+  if (!binding) return false;
+  if (coord.saving) return false;
+  if (coord.pendingOpenId !== binding.dialogId) return false;
+  if (currentEpoch > 0 && binding.epoch > 0 && binding.epoch !== currentEpoch) return false;
+  return true;
+}
+
+/**
+ * 挂载当前活跃设置对话框实例。
+ * @param {SettingsCoordinator} coord
+ * @param {number} dialogId
+ * @returns {SettingsCoordinator}
+ */
+export function mountSettingsDialog(coord, dialogId) {
+  return { ...coord, activeDialogId: dialogId, pendingOpenId: 0 };
+}
+
+/**
+ * 卸载/关闭设置对话框实例（仅当 dialogId 匹配时清理，晚到关闭不会关掉新窗）。
+ * @param {SettingsCoordinator} coord
+ * @param {number} dialogId
+ * @returns {SettingsCoordinator}
+ */
+export function unmountSettingsDialog(coord, dialogId) {
+  if (coord.activeDialogId !== dialogId) return coord;
+  return { ...coord, activeDialogId: 0 };
+}
+
+/**
+ * 判断指定 dialogId 是否仍为当前活跃设置窗。
+ * @param {SettingsCoordinator} coord
+ * @param {number} dialogId
+ * @returns {boolean}
+ */
+export function isActiveSettingsDialog(coord, dialogId) {
+  return dialogId > 0 && coord.activeDialogId === dialogId;
+}
+
+/**
+ * 抢占全局保存单飞锁（保存按钮、Ctrl+S、保存并重启共用）。
+ * @param {SettingsCoordinator} coord
+ * @param {number} dialogId
+ * @returns {{ coord: SettingsCoordinator, accepted: boolean, submitId: number }}
+ */
+export function beginSettingsSave(coord, dialogId) {
+  if (coord.saving || !isActiveSettingsDialog(coord, dialogId)) {
+    return { coord, accepted: false, submitId: 0 };
+  }
+  const submitId = coord.nextSubmitId;
+  return {
+    coord: {
+      ...coord,
+      saving: true,
+      inFlightSubmitId: submitId,
+      nextSubmitId: submitId + 1,
+    },
+    accepted: true,
+    submitId,
+  };
+}
+
+/**
+ * 释放全局保存单飞锁（仅匹配当前 submitId 才释放）。
+ * @param {SettingsCoordinator} coord
+ * @param {number} submitId
+ * @returns {SettingsCoordinator}
+ */
+export function finishSettingsSave(coord, submitId) {
+  if (coord.inFlightSubmitId !== submitId) return coord;
+  return { ...coord, saving: false, inFlightSubmitId: 0 };
+}
+
+/**
+ * 深拷贝纯 JSON 值，确保提交快照不受后续界面编辑污染。
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function cloneJson(value) {
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return /** @type {T} */ (value.map((item) => cloneJson(item)));
+  }
+  /** @type {Record<string, unknown>} */
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) out[k] = cloneJson(v);
+  }
+  return /** @type {T} */ (out);
+}
+
+/**
+ * 稳定序列化：对象按 key 排序，数组严格保留业务语义顺序（provider/hooks/experts 等不排序）。
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function canonicalStringify(value) {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => canonicalStringify(item)).join(",") + "]";
+  }
+  const keys = Object.keys(value).filter((k) => /** @type {Record<string, unknown>} */ (value)[k] !== undefined).sort();
+  return "{" + keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(/** @type {Record<string, unknown>} */ (value)[k])}`).join(",") + "}";
+}
+
+/**
+ * 序列化界面管理的模型来源列表：排除 default 与 config.toml 只读来源，保留原数组顺序。
+ * @param {unknown} rawProviders
+ * @returns {Array<Record<string, unknown>>}
+ */
+export function normalizeProviderForms(rawProviders) {
+  const list = Array.isArray(rawProviders) ? rawProviders : [];
+  return list
+    .filter((provider) => provider && typeof provider === "object" && provider.id !== "default" && provider.source !== "config")
+    .map((provider) => ({
+      id: provider.id,
+      name: provider.name ?? "",
+      api: provider.api,
+      baseUrl: provider.baseUrl ?? "",
+      apiKey: provider.apiKey ?? "",
+      apiKeyEnv: provider.apiKeyEnv ?? "",
+      models: Array.isArray(provider.models) ? provider.models.slice() : splitModelNames(provider.models ?? ""),
+      maxOutputTokens: provider.maxOutputTokens === "" ? null : (provider.maxOutputTokens ?? null),
+      reasoningOffValue: provider.reasoningOffValue ?? null,
+      enabled: Boolean(provider.enabled),
+    }));
+}
+
+/**
+ * 序列化网页搜索表单字段（保持与 wsFormPayload 完全一致的 tri-state enabled/clearApiKey 语义）。
+ * @param {Record<string, any> | null | undefined} ws
+ * @param {string} selectedProvider
+ * @returns {Record<string, unknown>}
+ */
+export function normalizeWebSearchPayload(ws, selectedProvider) {
+  const src = ws && typeof ws === "object" ? ws : {};
+  return {
+    enabled: src.enabled === false ? false : (src.enabled === true ? true : (src.active ? true : null)),
+    provider: selectedProvider,
+    source: src.source ?? "",
+    model: src.model ?? "",
+    baseUrl: src.baseUrl ?? "",
+    apiKey: src.apiKey ?? "",
+    clearApiKey: Boolean(src.clearApiKey),
+    maxResults: src.maxResults,
+    searchMaxQueries: src.searchMaxQueries,
+    timeoutSeconds: src.timeoutSeconds,
+    fetch: Boolean(src.fetch),
+    sendOriginalQuestion: Boolean(src.sendOriginalQuestion),
+  };
+}
+
+/**
+ * 序列化 Web 网络绑定与 IP 访问控制字段。
+ * @param {Record<string, any> | null | undefined} net
+ * @returns {Record<string, unknown> | null}
+ */
+export function normalizeWebNetworkPayload(net) {
+  if (!net || typeof net !== "object") return null;
+  return {
+    bindMode: net.bindMode || "loopback",
+    bindHosts: typeof net.bindHostsText === "string" ? net.bindHostsText : (net.bindHosts ?? []),
+    ipMode: net.ipMode || "any",
+    allowlist: typeof net.allowlistText === "string" ? net.allowlistText : (net.allowlist ?? []),
+    blocklist: typeof net.blocklistText === "string" ? net.blocklistText : (net.blocklist ?? []),
+    alwaysAllowLoopback: Boolean(net.alwaysAllowLoopback ?? true),
+    trustProxyHeaders: Boolean(net.trustProxyHeaders ?? false),
+  };
+}
+
+/**
+ * 仅保留 settings.save 真正消费的领域字段（剔除 UI 辅助字段与只读元数据）。
+ * 严格区分省略、null、false、0 与空字符串。
+ * @param {Record<string, any>} draft
+ * @param {{
+ *   wsInitialSerialized?: string,
+ *   wsSelectedProvider?: string,
+ *   initialNetBindMode?: string,
+ *   initialNetBindHosts?: string,
+ *   session?: string,
+ * }} [opts]
+ * @returns {{
+ *   payload: Record<string, unknown>,
+ *   comparable: Record<string, unknown>,
+ *   bindChanged: boolean,
+ * }}
+ */
+export function buildSettingsSubmission(draft, opts = {}) {
+  const skills = Array.isArray(draft.skills) ? draft.skills : [];
+  const disabledSkills = skills.filter((skill) => skill && !skill.enabled).map((skill) => skill.name);
+  const providers = normalizeProviderForms(draft.providers);
+
+  /** @type {Record<string, unknown>} */
+  const domain = {
+    model: draft.model ?? "",
+    baseUrl: draft.baseUrl ?? "",
+    apiKey: draft.apiKey ?? "",
+    apiKeyName: draft.apiKeyName ?? "",
+    proxy: draft.proxy ?? "",
+    judgeModel: draft.judgeModel ?? "",
+    userName: draft.userName ?? "",
+    agentName: draft.agentName ?? "",
+    suggestNext: Boolean(draft.suggestNext),
+    suggestCount: draft.suggestCount,
+    experts: cloneJson(Array.isArray(draft.experts) ? draft.experts : []),
+    hooks: cloneJson(Array.isArray(draft.hooks) ? draft.hooks : []),
+    keys: cloneJson(draft.keys && typeof draft.keys === "object" ? draft.keys : {}),
+    disabledSkills,
+    soul: draft.soul ?? "",
+    userProfile: draft.userProfile ?? "",
+    providers,
+  };
+
+  // 可选顶层字段：仅在 draft 存在对应键时才透传（保留省略 vs null/0/"" 语义）
+  const optionalKeys = [
+    "api",
+    "reasoningEffort",
+    "reasoningOffValue",
+    "auxModels",
+    "additionalDirs",
+    "subagentModel",
+    "subagentReasoningEffort",
+    "subagentTimeoutSeconds",
+    "maxSubagentDepth",
+    "maxActiveSubagents",
+    "subagentInheritMcp",
+    "worktreePostApplyCmd",
+    "policyModes",
+  ];
+  for (const key of optionalKeys) {
+    if (Object.prototype.hasOwnProperty.call(draft, key) && draft[key] !== undefined) {
+      domain[key] = cloneJson(draft[key]);
+    }
+  }
+
+  const ws = draft.webSearch;
+  const wsLocked = Boolean(ws?.lockedByConfigToml);
+  const wsPayload = normalizeWebSearchPayload(ws, opts.wsSelectedProvider ?? String(ws?.provider ?? ""));
+  const wsSerialized = JSON.stringify(wsPayload);
+  if (!wsLocked && opts.wsInitialSerialized !== undefined && wsSerialized !== opts.wsInitialSerialized) {
+    domain.webSearch = cloneJson(wsPayload);
+  }
+
+  let bindChanged = false;
+  const netPayload = normalizeWebNetworkPayload(draft.webNetwork);
+  if (netPayload) {
+    domain.webNetwork = cloneJson(netPayload);
+    const initialMode = opts.initialNetBindMode ?? "loopback";
+    const initialHosts = opts.initialNetBindHosts ?? "";
+    const curHosts = Array.isArray(netPayload.bindHosts)
+      ? netPayload.bindHosts.join("\n")
+      : String(netPayload.bindHosts ?? "");
+    bindChanged = netPayload.bindMode !== initialMode || curHosts !== initialHosts;
+  }
+
+  const comparable = cloneJson(domain);
+  const payload = cloneJson(domain);
+  if (opts.session) {
+    payload.session = opts.session;
+  }
+
+  return { payload, comparable, bindChanged };
+}
+
+/**
+ * 判断当前规范化草稿相对基线是否存在未保存修改。
+ * @param {Record<string, unknown>} baselineComparable
+ * @param {Record<string, unknown>} currentComparable
+ * @returns {boolean}
+ */
+export function isSettingsDirty(baselineComparable, currentComparable) {
+  return canonicalStringify(baselineComparable) !== canonicalStringify(currentComparable);
+}
+
+/**
+ * 去除只写不读的密钥字段，供 unknown-outcome 重读比对使用（绝不要求服务端回传真实密钥）。
+ * @param {Record<string, unknown>} comparable
+ * @returns {Record<string, unknown>}
+ */
+export function stripWriteOnlySecrets(comparable) {
+  const copy = cloneJson(comparable);
+  delete copy.apiKey;
+  if (Array.isArray(copy.providers)) {
+    copy.providers = copy.providers.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const next = { ...item };
+      delete next.apiKey;
+      return next;
+    });
+  }
+  if (copy.webSearch && typeof copy.webSearch === "object") {
+    const ws = { .../** @type {Record<string, unknown>} */ (copy.webSearch) };
+    delete ws.apiKey;
+    copy.webSearch = ws;
+  }
+  return copy;
+}
+
+/**
+ * 保存请求出现未知结果（断线/超时）后，将提交快照与重读的权威快照比对：
+ * - "confirmed": 可读领域字段一致（不是本次写入确定落盘的凭证）；
+ * - "diverged": 与提交快照不一致，需用户确认是否覆盖或放弃；
+ * - "unverifiable": 重读失败/无快照或存在无法回读验证的密钥操作。
+ * @param {Record<string, unknown> | null | undefined} submittedComparable
+ * @param {Record<string, unknown> | null | undefined} reloadedComparable
+ * @returns {"confirmed" | "diverged" | "unverifiable"}
+ */
+export function reconcileAfterUnknownOutcome(submittedComparable, reloadedComparable) {
+  if (!submittedComparable || !reloadedComparable) return "unverifiable";
+  const left = stripWriteOnlySecrets(submittedComparable);
+  const right = stripWriteOnlySecrets(reloadedComparable);
+  if (canonicalStringify(left) !== canonicalStringify(right)) return "diverged";
+  // Write-only changes cannot be confirmed by a GET that never echoes secrets.
+  const submitted = /** @type {Record<string, any>} */ (submittedComparable);
+  if (submitted.apiKey || submitted.providers?.some?.((/** @type {Record<string, unknown>} */ p) => p.apiKey) ||
+      submitted.webSearch?.apiKey || submitted.webSearch?.clearApiKey) return "unverifiable";
+  return "confirmed";
+}
+
+/**
+ * 保存确认成功后，仅将 baseline 推进到该次已提交快照（不覆盖提交期间的新编辑）。
+ * @param {Record<string, unknown>} submittedComparable
+ * @returns {Record<string, unknown>}
+ */
+export function advanceBaselineToSubmitted(submittedComparable) {
+  return cloneJson(submittedComparable);
+}

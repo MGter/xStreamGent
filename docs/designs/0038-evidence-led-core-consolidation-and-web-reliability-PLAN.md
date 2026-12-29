@@ -340,3 +340,14 @@ _run_round 从 643 行拆为外层 91 行与循环体 564 行，不等于总复�
 真实边界：本批只阻断本进程可见的已知 writer 或已持久化待结算状态；未建立全仓跨进程运行租约，进程崩溃发生在持久化标记之前、远端/脱离进程写者、损坏元数据、同一仓库未关联 worktree ID 的手工提交，以及 drain 与子会话落盘之间的 exactly-once 消费仍需独立证据。待结算状态不提供盲目自动清除；人工必须核验写者退出、候选版本及未提交工作后再重验，不应直接改状态文件绕过门禁。工作树变更锁粒度为仓库级，尚未测性能影响。
 
 本批生产源码净增约 419 行，branch_turn_phases 对 Agent 私有成员引用 19 → 18；所有权收益主要体现在旧回调不能修改新运行、结算事实有可恢复的写入口，而非 LOC 下降。不是完整的分支状态机再造，也不宣称所有生命周期耦合已消除。下一步应停止非证据驱动的拆分，先验证整批提交的官方 CI，再按 E1-preflight 做真实模型配对评测（待作者批准模型与预算），据此决定 S4 减法、W2 前端及剩余风险专项。
+
+
+## 18. W2 本地候选（2026-12-29）
+
+详见 [0040 W2 实施手册](0040-web-reliability-implementation-PLAN.md)。本批实际应用六个上传补丁（A、B1–B4、C）并审查修复。保持 ESM、原 Web wire、真实 Core 权限与结算，未增加产品运行时依赖。Node 35 项通过，锁定 TypeScript 5.9.3 并加入官方 CI 检查（七个纯状态模块和协议正反样例，Api DOM 编排暂不全量 checkJs）。新增真实 Chromium 与确定性脚本模型，对 E01/E02/E03/E04/E06/E10/E13（双 viewport）实际运行；审批以工作区 marker 文件真实副作用核验，设置以 identity.json、目标 Session 和重新读取验证。
+
+重点审查修复：补丁中未转义的字符串换行导致 dialogs.js 无法解析；fake LLM stream_turn 接口、stop 按钮定位、测试环境辅助请求隔离、同批审批的正常/拒绝路径；设置显式绑定 state.meta.id，单开窗/单飞保存、未知写入不冒充已保存、密钥不可由读回证明、保存后仍有新编辑不得关窗、重启不抢占保存；连接 replacement waiter 清理、hello 代次、legacy done resync 真实调用；审批内容改变需重新展示、unknown 不得重复提交直至权威快照确认；审计 compare 与过期查询保护、子代理 modal/worktree 轮询代次和卸载清理。前端状态投影不得更改后端权限或交付事实。
+
+尚未覆盖 E05、E07–E09、E11–E12 全部浏览器场景，跨标签页/跨进程 CAS、全 Api 类型化及 W2-D CSS/性能暂缓。不得宣称 W2 已完全闭环。0039 cache-aware Micro-Fork 仍为独立 Deferred 候选设计，不实施。真实模型调用未获费用授权，未执行。
+
+本地全量复测 2823 passed / 16 skipped / 10 failed（9 个既有环境失败；另 frozen regex helper 并发超时，独立重跑 1 passed）。Ruff、全量 Pyright、局部 checkJs 通过；Web/架构 44 passed、最后审批/设置真实 Chromium 3 passed。

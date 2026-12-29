@@ -13,7 +13,7 @@ import { bindSplitter, Inspector } from "./inspector.js";
 import { Layout } from "./layout.js";
 import { metricsPanel, onMetricsChange, refreshMetrics, setLiveRate, showMetrics } from "./metrics.js";
 import { bindMobileSwipe } from "./mobile_swipe.js";
-import { agentsPanel, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, scheduleLiveGitRefresh, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
+import { agentsPanel, disposeSubagents, filesPanel, focusSessionSearch, focusSubagent, getSessionRows, gitPanel, hasUnsavedFile, initPanels, markActiveSessions, newSessionIn, openFile, openFolder, refreshGit, scheduleLiveGitRefresh, refreshSchedules, refreshSessions, refreshSubagentTree, revealSession, sessionsPanel, setPinnedSessions, setSchedules, setWorkspaceOrder, setWorkspacesState, showSubagents, syncNewSessionKeyHint } from "./panels.js";
 import { TerminalPane } from "./terminal.js";
 import { $, attempt, copyText, h, icon, iconButton, keyLabel, keyName, openMenu, pathBaseName, store, toast, worksInTerminal } from "./util.js";
 import { invalidateWelcomeCache, syncWelcomeGreeting } from "./welcome.js";
@@ -91,7 +91,7 @@ const chatHooks = {
         state.meta = chat.meta;
         updateSidebarFooter();
         drawTopbar();
-        showSubagents(subagents.get(chat.session) ?? []);
+        showSubagents(subagents.get(chat.session) ?? [], chat.session);
         showMetrics(metricsMap.get(chat.session) ?? null);
         inspector.updateCounts();
       } else {
@@ -142,7 +142,7 @@ const chatHooks = {
     if (chat && chat !== activeChat) layout.focus(chat.pane.id);
     const sid = chat?.session || state.meta?.id || "";
     openRightTab("agents", false);
-    showSubagents(subagents.get(sid) ?? []);
+    showSubagents(subagents.get(sid) ?? [], sid);
     focusSubagent({ ...target, session: sid });
   },
   remote: (chat, extra) => remoteDialog(null, extra, chat.leaving()),
@@ -211,6 +211,7 @@ const inspector = new Inspector(rightSidebar, {
     if (metricsPanel.isConnected) refreshMetrics(true);
     if (auditView.el.isConnected) auditView.refresh();
     if (agentsPanel.isConnected) showSubagents(subagents.get(state.meta?.id ?? "") ?? []);
+    else disposeSubagents();
     inspector.syncTerminals();
     drawTopbar();
   },
@@ -234,7 +235,7 @@ const inspector = new Inspector(rightSidebar, {
       if (chat.session !== sessionId) return;
     }
     openRightTab("agents", false);
-    showSubagents(subagents.get(sessionId) ?? []);
+    showSubagents(subagents.get(sessionId) ?? [], sessionId);
     focusSubagent({ id: childId, session: sessionId });
   },
   onNewSession: () => {
@@ -824,7 +825,7 @@ function applyActive(sessionChanged) {
     switchingSession = false;
   }
   drawTopbar();
-  showSubagents(subagents.get(meta.id) ?? []);
+  showSubagents(subagents.get(meta.id) ?? [], meta.id);
   showMetrics(metricsMap.get(meta.id) ?? null);
   inspector.updateCounts();
   if (ui.rightOpen && metricsPanel.isConnected) refreshMetrics(true);
@@ -931,13 +932,21 @@ const global = {
   progress: ({ text }) => showProgress(text),
   keys: ({ keys }) => { state.keys = keys; syncNewSessionKeyHint(); drawTopbar(); },
   approval: ({ session, approval }) => addApproval(session, approval),
-  "approval.done": ({ id }) => removeApproval(id),
+  "approval.done": ({ session, id }) => {
+    if (removeApproval(id, session)) {
+      for (const chat of chats()) void chat.resyncStream();
+    }
+  },
   ask: ({ session, ask }) => addAsk(session, ask),
-  "ask.done": ({ id }) => removeAsk(id),
+  "ask.done": ({ session, id }) => {
+    if (removeAsk(id, session)) {
+      for (const chat of chats()) void chat.resyncStream();
+    }
+  },
   subagents: ({ session, rows }) => {
     subagents.set(session, rows);
     if (session === state.meta?.id) {
-      showSubagents(rows);
+      showSubagents(rows, session);
       inspector.updateCounts();
     }
   },
@@ -960,16 +969,22 @@ const global = {
   identity: (payload) => { syncIdentityNames(payload); syncWelcomeGreeting(payload?.userName); },
 };
 
+api.addEventListener("prompt-resync", ({ detail }) => {
+  for (const chat of chats()) if (chat.session === detail.session) void chat.resyncStream();
+});
+
 api.addEventListener("event", ({ detail }) => {
-  if (global[detail.type]) return global[detail.type](detail);
+  if (Object.hasOwn(global, detail.type)) return global[detail.type](detail);
   const session = detail.from ?? detail.session;
   for (const chat of chats()) if (chat.session === session) chat.handle(detail);
 });
 
-api.addEventListener("open", async () => {
+api.addEventListener("open", async (event) => {
+  const epoch = event.detail.epoch;
   const previousAsset = state.assetVersion;
-  state.hello = await attempt(api.call("hello"));
-  if (!state.hello) return;
+  const hello = await attempt(api.call("hello"));
+  if (!hello || epoch !== api.epoch) return;
+  state.hello = hello;
   const nextAsset = state.hello.assetVersion ?? "";
   if (previousAsset && nextAsset && previousAsset !== nextAsset) {
     if (!hasUnsavedFile() && !chats().some((chat) => chat.meta?.running)) {
@@ -1001,6 +1016,7 @@ api.addEventListener("open", async () => {
   refreshSessions();
   refreshSchedules();
   for (const chat of list) {
+    if (epoch !== api.epoch) return;
     const useHash = chat === first && wanted && !list.some((other) => other.session === wanted);
     await chat.open(useHash ? wanted : chat.session, chat.session);
   }
