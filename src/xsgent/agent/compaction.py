@@ -387,8 +387,9 @@ async def compact_session(
     # 摘要请求自身也要留在预算内：留出摘要输出与提示词的空间；超限时缩小预算重试
     summary_window = max_context_tokens
     aux_window = getattr(llm, "context_window", None)
-    known_aux_window = type(aux_window) is int and aux_window > 0
-    if known_aux_window:
+    known_aux_window = False
+    if type(aux_window) is int and aux_window > 0:
+        known_aux_window = True
         summary_window = min(summary_window, aux_window)
     summary_reserve = min(4000, max(256, summary_window // 5))
     requested_output = getattr(llm, "output_token_reserve", 0)
