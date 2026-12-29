@@ -75,7 +75,7 @@ async def test_source_probe_confirmation_snapshot_and_no_secret_error(
         )
     assert oversized.value.extra["code"] == "SOURCE_PROBE_INVALID"
     speech_sources_store_path().write_text(
-        '{"schema_version":1,"enabled":false,"sources":[]}', encoding="utf8"
+        '{"schema_version":1,"enabled":false,"default_source_id":"","sources":[]}', encoding="utf8"
     )
     with pytest.raises(HubError) as stale:
         await source_hub.handle(
