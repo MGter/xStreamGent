@@ -111,6 +111,8 @@ jobs:
             tests/test_worktrees.py `
             tests/test_0042_core_recovery_and_settings_cas.py `
             tests/test_0043_runtime_economics_and_audit.py `
+            tests/test_0043_runtime_production.py `
+            tests/test_web_settings_cas.py `
             tests/test_audit_export_scope.py `
             tests/test_audit_redaction_contract.py `
             tests/test_audit_redact_rules_cas.py `
