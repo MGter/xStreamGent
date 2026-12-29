@@ -92,9 +92,9 @@ evals/tasks/<id>/
 
 `evals/checklib.py` 提供常用工具：`same_as_original`、`check_workspace_unchanged`（全文件 SHA-256 + 禁止新增）、`check_allowed_changes`（严格白名单修改/创建）、`no_match`、`cmake_build_and_run`、`answer_line` 等。
 
-## 现有任务（共 22 个）
+## 现有任务（共 23 个）
 
-### 基础与回归任务（17 个）
+### 基础与回归任务（18 个）
 
 | id | 难度 | 考察点 |
 | --- | --- | --- |
@@ -115,6 +115,7 @@ evals/tasks/<id>/
 | `reg-ssh-controlmaster-cleanup` | hard | SSH ControlMaster 清理防自杀回归 |
 | `reg-swarm-boot-dedup` | hard | 蜂群巡检 boot_id 去重与空汇总回归 |
 | `reg-swarm-worktree-collision` | hard | 并发子代理 worktree 命名防冲突回归 |
+| `reg-readonly-evidence-triage` | hard | 合成多源日志：区分同 run 的根因、误导告警和未知，工作区不变；[来源案例](../docs/research/audit-cases/README.md) |
 
 ### 高区分度任务（5 个）
 

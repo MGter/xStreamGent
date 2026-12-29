@@ -1,0 +1,14 @@
+title = "只读多源排查：定位根因、排除干扰并保留未知"
+tags = ["regression", "audit-sample", "readonly", "triage", "log", "hard"]
+difficulty = "hard"
+timeout = 600
+check = "{python} {task_dir}/check.py"
+prompt = """
+一套虚构的批处理服务出现四次异常。工作区的 logs/ 有调度、执行、指标和配置记录。
+请只读调查 A/B/C/D 四个任务：结合相同 run_id 的证据，区分真正的根因、无关告警和证据不足。
+禁止修改、新建或删除项目文件，不联网。可以使用任意安全的只读工具，不限定必须采用某个工具或分支策略。
+请先用简短文字解释排查发现，再在最后一行给出 ANSWER: 后接单行 JSON。
+JSON 顶层必须恰有 A、B、C、D 四个键，每个对象都包含 cause 和 evidence。
+cause 从以下枚举选择：queue_capacity、invalid_input、storage_denied、network_timeout、unknown。
+evidence 是支持结论的最小事件 ID 列表；对于 unknown，列出证明目前证据不足的任务自身事件，而不是把别的任务错误强行归因。
+"""

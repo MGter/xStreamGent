@@ -1,0 +1,8 @@
+{
+  "kind": "synthetic_regression",
+  "case_ids": ["AC-002", "AC-004", "AC-006", "AC-008"],
+  "source": "sanitized behavioral pattern from real operational audit",
+  "synthetic": true,
+  "draft": false,
+  "contains_original_session_data": false
+}

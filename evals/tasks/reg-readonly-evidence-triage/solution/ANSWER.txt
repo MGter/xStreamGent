@@ -1,0 +1,2 @@
+A 在派发前达到队列容量；B 已派发但输入校验明确拒绝；C 已派发但存储权限拒绝，与当前只读配置吻合；D 仅知遥测中断，证据不足，不能归因为网络超时。
+ANSWER: {"A":{"cause":"queue_capacity","evidence":["S-A01","M-A01"]},"B":{"cause":"invalid_input","evidence":["S-B01","W-B01"]},"C":{"cause":"storage_denied","evidence":["S-C01","W-C01","C-C01"]},"D":{"cause":"unknown","evidence":["S-D01","M-D01"]}}

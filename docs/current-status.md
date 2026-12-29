@@ -10,7 +10,7 @@
 
 0045 增量：[语音与搜索多来源设计](designs/0045-speech-and-search-sources-PLAN.md) 与 [集成审查](research/0045-integration-review.md)。Web 来源管理和设置 CAS、显式草稿连接测试、搜索真实协议构造/解析复用、固定官方 WSS/拒绝重定向、实时听写草稿保护及资源门禁已接线。本地使用模拟厂商和 Chromium 合成音频验证；识别档位已按官方 delay 字段接线，自动标点未接线；实体设备、真实厂商及真实平台兼容性仍未验收。
 
-下一阶段仍按 [0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)、[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md) 与 [0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md) 逐项验收：真实模型 E1（12 次试点 + 48 次续跑，待模型及预算授权）、剩余浏览器竞态、真实跨平台/远端恢复、外观截图和性能基线、角色编排和真实 ROI、审计更完整的证据覆盖与跨客户端验收。历史数据和合成回归不能替代实际模型实测。
+下一阶段仍按 [0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)、[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md) 与 [0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md) 逐项验收：真实模型 E1（12 次试点 + 48 次续跑，待模型及预算授权）、剩余浏览器竞态、真实跨平台/远端恢复、外观截图和性能基线、角色编排和真实 ROI、审计更完整的证据覆盖与跨客户端验收。历史数据和合成回归不能替代实际模型实测。 [真实审计案例库](research/audit-cases/README.md) 已建立首批合成回归与只读评测候选；E1 固定任务集不变。
 
 
 ## 历史基准（0038 首批，03c4a79）
