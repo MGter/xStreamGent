@@ -174,6 +174,7 @@ uv run python evals/run.py --dry-run
 - [0037 加固与拆解阶段记录](docs/designs/0037-next-stage-hardening-and-core-consolidation-PLAN.md)：网络状态、内部 Git、首批内核与外围拆解已落地。
 - [0042 稳定化与证据闭环 PLAN](docs/designs/0042-stabilization-and-evidence-closure-PLAN.md)：真实模型评测、Web 并发及 CAS、Core 恢复、视觉和性能验收。
 - [0043 真实运行经济性与审计可信度 PLAN](docs/designs/0043-runtime-economics-and-audit-correctness-PLAN.md)：脱敏审计驱动的 A01–A18 实施路线，修正计量、缩减固定 Schema、长任务止损及单因素评测；待实施。
+- [0044 审计分层导出与统一脱敏 PLAN](docs/designs/0044-scoped-audit-export-and-redaction-PLAN.md)：限定会话/时间范围、统计白名单、包内一致别名、统一导出与本机规则管理；待实施。
 - [0038 Core 收敛 PLAN](docs/designs/0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)：证据驱动的核心职责收敛、Web 稳定性与真实模型对照基线。
 - [0044 练习服务退役](docs/decisions/0044-retire-reference-http-service.md)：此前独立的 HTTP/SSE 练习服务及其部署不再随正式 Harness 发行。Web/Desktop 的正式入口不受影响。
 

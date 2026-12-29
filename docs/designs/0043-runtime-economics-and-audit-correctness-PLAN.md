@@ -3,7 +3,7 @@
 - 状态：**待实施（设计与验收规范，不是功能完成声明）**。
 - 源码复核基准：`7f1e0c9`（代码基准 `e6b2545`）；此前真实运行样本来自更早版本，不作为当前 master 的实测结果。
 - 上游：[0042 稳定化与证据闭环](0042-stabilization-and-evidence-closure-PLAN.md)、[0038 证据驱动内核收敛](0038-evidence-led-core-consolidation-and-web-reliability-PLAN.md)、[内核契约](../architecture/kernel-contract.md)。
-- 本文整合多份实际交互审计及后续交叉复核意见，作为 0042 的运行效率补充。42-E、W、R、V、D 各切片保持原编号和验收要求；本文不另造执行内核、计费框架、工具总线或第二套 RSI。
+- 本文整合多份实际交互审计及后续交叉复核意见，作为 0042 的运行效率补充。 审计数据分层导出/词库管理与隐私边界由 [0044 PLAN](0044-scoped-audit-export-and-redaction-PLAN.md) 负责，复用本文统计定义而不重复实现。42-E、W、R、V、D 各切片保持原编号和验收要求；本文不另造执行内核、计费框架、工具总线或第二套 RSI。
 
 ## 0. 目标与事实边界
 
