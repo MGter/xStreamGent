@@ -54,7 +54,7 @@
 
 | 风险等级 | 风险类型 | 精确位置 | 影响与处置方案 |
 | --- | --- | --- | --- |
-| **中（高概率抖动）** | 紧耦合墙钟时间断言 | `tests/test_extension_snapshot_and_declarative.py:358`、`tests/test_parallel.py:51`、`tests/test_service.py:194`、`tests/test_sleep_tool.py:121`（均断言 `< 0.5s`）；`tests/test_ask_user.py:797`（`<= duration_ms + 1`） | 多 worker 争抢 CPU 时容易偶发超时。放宽阈值（如 `< 1.0s` / `+ 20ms`）或改用并发计数器/`asyncio.Event` 验证并发语义 |
+| **中（高概率抖动）** | 紧耦合墙钟时间断言 | `tests/test_extension_snapshot_and_declarative.py:358`、`tests/test_sleep_tool.py:121`（均断言 `< 0.5s`）；`tests/test_ask_user.py:797`（`<= duration_ms + 1`） | 多 worker 争抢 CPU 时容易偶发超时。放宽阈值（如 `< 1.0s` / `+ 20ms`）或改用并发计数器/`asyncio.Event` 验证并发语义 |
 | **低（残留风险）** | 脱离 `tmp_path` 的宿主目录写入 | `tests/test_sandbox.py:270`（写 `Path.home() / ".xsgent-sandbox-outside-<uuid>.txt"`）；`tests/test_sandbox_windows.py:44`（写 `tempfile.gettempdir()` 下 UUID 目录） | 均带随机 UUID，并行不撞名，但进程强杀会残留；保持 `try/finally` 清理并加 `sandbox` marker |
 | **低（worker 复用）** | `sys.modules` 裸写入未自动回滚 | `tests/test_evals.py:20`、`tests/test_harness_reliability_p0.py:33`、`tests/test_paired_benchmark.py:23` | 统一改为 `monkeypatch.setitem(sys.modules, ...)`，消除同 worker 连续跑多个测试时的残留风险 |
 
@@ -113,7 +113,7 @@ flowchart TD
    - 当 `not args.serial`、环境中可导入 `xdist`、且本次目标为全量目录（`"tests"`）或目标文件数 `>= 4` 时，自动注入 `["-n", "auto", "--dist", "worksteal"]`。
    - 保留 `--serial` 参数供排障与单步调试回退。
 3. **前置加固审计出的 8 处测试**：
-   - 放宽 `test_extension_snapshot_and_declarative.py:358`、`test_parallel.py:51`、`test_service.py:194`、`test_sleep_tool.py:121`、`test_ask_user.py:797` 的时间断言容差，或改为并发信号量断言。
+   - 放宽 `test_extension_snapshot_and_declarative.py:358`、`test_sleep_tool.py:121`、`test_ask_user.py:797` 的时间断言容差，或改为并发信号量断言。
    - 将 `test_evals.py:20`、`test_harness_reliability_p0.py:33`、`test_paired_benchmark.py:23` 的 `sys.modules` 写入改为 `monkeypatch.setitem`。
 
 ### 4.2 Phase 2：Git Diff + 静态 AST 反向依赖精准选测（拟增 `impact.py`）

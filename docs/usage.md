@@ -1,0 +1,523 @@
+# xStreamGent 使用手册
+
+本文是当前 CLI/TUI/Web/Desktop 的进阶操作参考。项目定位、快速开始和平台安全边界见 [README](../README.md)。
+早期独立 HTTP/SSE 练习服务已退役，正式 Web 入口为 `xsgent web`。实际命令与当前版本能力以 `xsgent --help`、
+子命令帮助及交互 `/help` 为准。
+
+## 安装与分发
+
+### 当前用户开发安装
+
+在仓库根目录执行以下命令。需要 uv 和 Python 3.12 或更高版本，uv 可按需下载解释器。
+
+```bash
+uv tool install --editable .
+uv tool list
+(cd /tmp && xsgent --help)
+```
+
+uv 为当前用户创建独立工具环境，和仓库的 `.venv` 分开。用 `uv tool dir` 查看环境根目录，
+用 `uv tool dir --bin` 查看命令目录（Linux 默认 `~/.local/bin`）。若命令目录未加入
+`PATH`，执行 `uv tool update-shell` 后重新打开终端。
+
+在其他项目目录运行 `xsgent` 时，工作目录保持不变，Python 从本仓库的 `src` 加载代码。
+修改 Python 源码后重启命令即可生效。修改依赖、命令入口或移动仓库后，在仓库根目录执行
+`uv tool install --reinstall --editable .`。删除仓库前用 `uv tool uninstall xsgent` 卸载。
+
+### 打包安装
+
+```bash
+scripts/package.sh              # 生成 dist/xsgent-<版本>.tar.gz
+scripts/package.sh --install    # 打包并装到本机
+```
+
+把压缩包拷到其他机器，解压后运行 `./install.sh`（需要 uv，并能访问 PyPI 下载依赖；依赖版本与 `uv.lock` 一致）。
+可选组件写在后面，例如 `./install.sh cpp,langs`。重复运行即升级，`~/.xsgent` 里的配置和会话不受影响。
+
+打包安装的是代码快照，会替换上面的 `--editable` 安装：之后改源码要重新打包才生效，想换回来再执行一次
+`uv tool install --force --editable .`。
+
+### Windows 桌面端（exe 安装包）
+
+在 Windows 上构建（建议使用 PowerShell 7；只有系统自带的 5.1 也能构建，脚本开头会提示升级）：
+
+```powershell
+pwsh -NoProfile -File scripts\build-windows.ps1
+pwsh -NoProfile -File scripts\build-windows.ps1 -SkipInstaller   # 只生成免安装目录版
+```
+
+产物在 `dist\windows\`：`xSgent\xSgent.exe`（免安装目录版）与 `xSgent-Setup-<版本>.exe`。
+安装包按当前用户装到 `%LOCALAPPDATA%\Programs\xSgent`，无需管理员，可选创建桌面快捷方式和
+开机自启（`--minimized`，新装默认不勾选，升级时保留已有设置）。安装或卸载前会检测
+xSgent 是否正在运行（桌面壳、后台服务或 `xsgent-cli.exe`）：
+交互模式会弹窗确认，点“确定”结束这些进程并等待退出后继续，点“取消”中止操作（不会强装）；
+静默安装/卸载（`/S`）自动确认结束。安装前若检测到系统只有 Windows PowerShell 5.1，会提示建议先升级
+PowerShell 7（`winget install --id Microsoft.PowerShell`），可选择继续安装。
+
+首次运行在后台挂起本地 Web 服务（独立子进程，关掉浏览器或窗口不影响正在跑的回合），并用
+系统浏览器打开 `http://127.0.0.1:<端口>/?ticket=...`；首次还没配置 API key 时也会先打开
+界面，可在网页“设置”里添加模型来源。再次运行不会重复起服务，而是直接唤出
+界面。托盘菜单可打开界面、复制访问地址、重启后台服务、打开数据目录或退出（退出会停止后台
+服务）。`--window` 改用 WebView2 原生窗口（缺少运行时自动退回浏览器），`--minimized` 只挂
+服务与托盘。运行数据在 `~/.xsgent/desktop/`，卸载保留 `~/.xsgent` 里的配置和会话。设计记录见
+[docs/decisions/0029-windows-desktop-packaging.md](decisions/0029-windows-desktop-packaging.md)。
+
+### Shell 补全
+
+xsgent 使用 Click 自带的补全协议，安装后把补全脚本接入 shell（每个 shell 配置只需一次）：
+
+```bash
+# bash（~/.bashrc）
+eval "$(_XSGENT_COMPLETE=bash_source xsgent)"
+
+# zsh（~/.zshrc）
+eval "$(_XSGENT_COMPLETE=zsh_source xsgent)"
+
+# fish（~/.config/fish/config.fish）
+_XSGENT_COMPLETE=fish_source xsgent | source
+```
+
+支持补全子命令、选项、`--permission` 预设、`--cwd` 路径，以及 `resume <id>`、
+`--session`、`--resume` 的会话 id（只读会话目录，不解析会话内容）。
+交互模式里 `/permission`、`/name` 等斜杠命令也支持 Tab 补全。
+
+bash 也可以借助 bash-completion 按需加载，而不是每次启动 shell 都执行一次 xsgent：
+
+```bash
+_XSGENT_COMPLETE=bash_source xsgent > ~/.local/share/bash-completion/completions/xsgent
+```
+
+补全会启动命令获取候选；延迟随运行环境变化。
+
+### 运行数据
+
+配置和会话默认保存在 `~/.xsgent/` 下，独立于 uv 工具环境。
+
+```text
+~/.xsgent/
+├── config.toml       # 配置文件
+├── sessions/         # 会话 JSONL
+└── history           # 聊天输入历史
+```
+
+运行数据根目录可以用环境变量 `XSGENT_HOME` 覆盖（测试和临时
+环境使用）。旧版 `~/.config/gent`、`~/.local/share/gent`、`~/.local/state/gent`
+里的配置、会话和历史已迁移到 `~/.xsgent/`，旧的 XDG 路径不再读取。
+
+## CLI 模式
+
+```text
+xsgent chat                        # 交互模式（新会话）
+xsgent chat --session <id>         # 恢复指定会话并进入交互
+xsgent chat -c                     # 继续当前工作目录最近一次会话
+xsgent resume <id>                 # 恢复指定会话并进入交互（chat --session 的快捷写法）
+xsgent run "修复这个空指针"         # 单次任务，输出后退出
+xsgent run --resume <id> "问题"     # 在指定会话里续问一次
+xsgent run -c "问题"               # 在当前工作目录最近会话里续问一次
+xsgent run --output-format json "问题"   # stdout 只输出一个 JSON（result/usage/is_error…）
+git diff | xsgent run "审查这段改动" -     # 参数是指令，stdin 是材料
+xsgent sessions                    # 按最近使用倒序列出会话
+xsgent tui                         # Textual 全屏界面（默认恢复当前目录上次会话及布局）
+xsgent tui -c                      # 用全屏界面继续最近会话
+xsgent web                         # 浏览器界面（http://127.0.0.1:5080）
+```
+
+公共选项：`--cwd <path>` 指定工作目录；`--permission <name>` 指定权限预设
+（`read-only` / `workspace-write` / `danger-full-access`；实验性 `auto` 见下文）。未指定时新会话用
+`workspace-write`，恢复会话沿用会话里保存的权限状态；显式指定会切换并写入会话日志。
+`--agent-name <name>` / `--user-name <name>` 设置聊天双方的显示名称。
+
+`xsgent tui` 是 Textual 写的全屏界面（参照 Claude Code 与 Hermes TUI 设计）：提供定制暖黑/暖白主题、
+圆角启动欢迎卡片、底部状态栏（版本、标题、模型标签、带色权限徽标、累计用量、工作目录与沙箱后端）、
+无框 `❯` 输入栏、输入 `/` 时自动弹出的命令与参数说明浮层、`/goal` 常驻目标条，以及实时阶段动画活动行
+（思考中 / 生成中 / 调用工具 / 等待审批 / 压缩上下文 / 评估目标 + 耗时）；`Tab` 接受幽灵建议并对斜杠命令
+与参数（`/permission`、`/model`、`/name`、`/goal` 及选择器模型 id）补全/循环候选，`Shift+Tab` 在
+`read-only` 与 `workspace-write` 两档安全权限间快速切换，`Ctrl+O` 展开/收起对话里的折叠工具输出与长提示，
+`Alt+Z` 最大化当前面板，`Alt+T` 选择配色（移动即预览；含 btop、dracula、gruvbox、nord 等，深色均为黑底），`Alt+H` 打开快捷键与命令速查面板，`Enter` 提交执行；
+同样支持 `--session` / `--resume` / `--continue` / `--new` / `--permission` / `--cwd` / `--agent-name` / `--user-name`。
+
+**跳转不用 F 键**（都可以在设置里改）：
+
+| 按键 | 位置 | 按键 | 位置 |
+|---|---|---|---|
+| `Alt+S` | 会话 | `Alt+A` | 子代理 |
+| `Alt+I` | 对话输入框 | `Alt+J` | 终端 |
+| `Alt+E` | 目录 | `Alt+P` | 设置 |
+| `Alt+G` | Git | `Alt+Z` / `Alt+H` | 最大化 / 帮助 |
+
+也可以像 Vimium 那样：按 `Esc` 离开输入框，再按 `f`，看得见的按钮和列表项会贴上字母，按字母就跳过去；
+面板的字母与上表相同。`i` 回到输入框，标签显示时按 `Esc` 取消。Web 界面用同一套按键，另有 `?` 打开帮助。
+焦点在哪个面板都可以（终端面板除外，先用 `Alt+I` 等离开）；TUI 里直接按 `Alt+F` 也行。
+`Alt` 组合没反应时，把终端设置里的 Option/Alt 改成 Meta（iTerm2：Esc+），或只用 `Esc` `f`。
+
+每个面板独立开关，可以同时显示；对话面板包含消息和输入栏，也可以独立开关。
+按定位键或点击顶部按钮时，第一次定位并聚焦面板（隐藏时先打开），第二次才关闭或重新打开当前面板。
+直接点击面板边框、标题或内容区也会定位并聚焦该面板。
+
+- `会话`（`Alt+S`）在左侧列出会话，空闲时点选或按 `Enter` 恢复，草稿随会话保留。底部按钮提供 `[+新建]`、`[归档]`/`[活动]` 视图切换、
+  `[时间]`/`[工作区]` 排序、`[r改名]` 和 `[a归档]`/`[a恢复]`；聚焦列表时也可用 `n/t/o/r/a`。
+  归档视图可查看并恢复归档会话；按工作区排序会分组显示所有工作区，选择其他工作区的会话会同步切换文件、Git 和工具执行目录。
+  聊天中也可以用 `/session rename <标题>`、`/session archive` 和 `/session unarchive`。
+- `对话`（`Alt+I`）在中间显示消息和输入栏。
+- `目录`（`Alt+E`）在右侧浏览文件。点击或按 `Enter` 进入目录或打开 UTF-8 文本、Markdown 和代码。
+  文件预览和编辑都在当前文件面板内完成，不会自动全屏或遮盖其他面板。预览按 `v` 进入内置编辑，`Ctrl+S` 保存、`Esc` 返回预览。
+  超过 128 KiB 或非 UTF-8 文件仅支持预览。
+  选中普通文件后，文件面板右下角显示 `[↑ 上传] [↓ 下载]`：上传调用 `rz` 把文件接收到当前目录，下载调用 `sz` 发送选中的文件。
+  两者使用 ZMODEM（需安装 lrzsz 且终端支持 ZMODEM），传输期间暂停 TUI，结束后恢复并刷新列表。
+  目录中支持 Vim/yazi 风格按键。`h` 返回上级，`l` 进入目录或打开文件，`j/k` 上下移动，`g/G` 跳到首尾，
+  `/` 只过滤当前目录的文件名，输入关键词后按 `Enter` 直接打开匹配文件，`Esc` 取消，`q` 关闭目录面板。
+  `Ctrl+U/D` 半页上下翻，`Ctrl+B/F` 上下翻一页。
+  `Ctrl+Shift+F` 才执行工作区全文搜索，结果显示文件和命中行号。
+- `Git`（`Alt+G`）在右侧按目录列出变更。`s` 切换未暂存和已暂存，选中文件查看 diff，未跟踪文件打开内容。
+- `子代理`（`Alt+A`）显示子任务描述、模型、实时阶段、结束状态和用量。
+- `设置`（`Alt+P`）打开常用设置，包括默认模型、API Base URL、HTTP(S) 代理和目标评估模型。
+  设置保存到 TUI 私有配置，API Key 不会写入该文件。命令行显式参数和会话模型覆盖仍优先。
+- `终端`（`Alt+J`）在对话框下方打开终端，默认是当前工作区的 shell（远程工作区时是远端 shell）。
+  `/ssh 账号@主机` 连到任意 SSH 主机（可补全 `~/.ssh/config` 里的主机），`/ssh local` 回到工作区终端。
+  密码、主机指纹在终端里直接应答。焦点在终端时，除定位面板的键和最大化外，其余按键（含 `Ctrl+C`、`Esc`）都交给终端里的程序；
+  隐藏面板不会结束 shell，退出后按 `Enter` 重新打开。终端里的命令是你自己敲的，不经过沙箱和审批。
+
+面板之间的竖线可以拖动，聊天区自动填充剩余宽度，右侧面板始终贴住最右边缘；调整宽度会在退出 TUI 时保存。
+每个工作区分别保存会话、面板开关、目录位置、暂存区视图、草稿和面板尺寸。
+再次运行 `xsgent tui` 会恢复上次状态。使用 `xsgent tui --new` 可以跳过恢复并新建会话。
+
+文件和 Git 面板中 `r` 刷新，`Esc` 返回列表或上级目录，在根目录返回输入框。预览最多显示前 128 KiB。
+
+`Ctrl+C` 中断当前回合；空闲时有草稿先清空，空输入在 2 秒内连按两次 `Ctrl+C` 退出（首次提示确认），也可用
+`Ctrl+Q` 或 `/exit` 退出。每次工具调用与结果合并为一行，命令输出和系统提示也默认单行；折叠时显示
+`… +N 行 (Ctrl+O 展开)`，按 `Ctrl+O` 可一次展开/收起当前对话里的全部工具输出与长提示（Web 共用同一快捷键），
+也可点击单条展开或收起详情，支持 `git diff` 红绿高亮和 `read_file` 语法着色；长改文件默认显示前 120 行，
+`Ctrl+O` 展开完整内容。审批弹窗以单层圆角卡片展示 JSON 参数着色与 `write_file` 的 +N/-M 行 diff 预览。
+行模式（`chat` / `run` / `resume`）保持不变。实现取舍见
+[设计稿 0002](designs/0002-tui.md)、[决策 0017](decisions/0017-tui-ui-redesign.md) 与
+[决策 0024](decisions/0024-ctrl-o-expand.md)。
+
+### Web 界面
+
+```bash
+xsgent web                              # 本机使用，自动打开浏览器
+xsgent web --no-open --port 3090        # 换端口；--port 0 自动选空闲端口
+xsgent web --no-open --host 127.0.0.1 --host 192.168.1.10   # 同时监听本机与内网地址（--host 可重复）
+```
+
+把 TUI 搬到浏览器：同样的会话、流式对话、斜杠命令、审批、目录、Git、子代理、设置、远程工作区与终端，
+和 TUI 共用会话文件、设置与键位。回合在服务端运行，关掉网页不会中断；重新打开会恢复完整画面和待处理的审批。
+手机宽度下一次显示一个面板。网页还可以直接编辑、上传、下载文件（远程编辑/上传/下载能力取决于当前远端适配和界面，按实际提示使用）。
+
+- **下载**：目录面板每一行悬停出现下载按钮（目录打成 zip，不含 `.git` 与软链接，上限 20 000 个文件 / 2 GiB）；
+  对话里提到的工作区文件（行内代码、相对链接）和读写文件的工具行后面也有；代码块可以存成文件，
+  整条回答可以存成 Markdown。`/download [序号|路径]` 三端通用：网页走浏览器，TUI 与行模式走 ZMODEM 的
+  `sz`（终端不支持时 20 秒内自动取消，不会卡住）。
+- **终端面板**：一个面板只连一处——顶栏切换“本机 / SSH”，SSH 先选主机再连接；要同时用两边就开两个面板。
+  支持查找（Ctrl+Shift+F）、网址可点、重新打开。
+- **布局**：“分屏与布局”菜单里的“设为默认布局”把当前面板的排布、方向和大小记为默认，“恢复默认布局”回到它。
+
+在交互终端启动时打印带短期票据的配对链接，5 分钟内可用一次，登录后换成 Cookie。作为服务运行时不打印票据。链接失效后，可在登录页输入 `~/.xsgent/web-token` 中的长期令牌；不再接受 URL 中的长期令牌。删除令牌文件并重启即可让所有设备重新登录。
+**能登录网页就等于能在这台机器上执行命令**，默认只监听本机。监听其他地址时请用可信网络，或加
+`--tls-cert` / `--tls-key` 启用 HTTPS。不要让 TUI 和网页同时在同一个会话里跑回合。
+
+需要常驻时建 systemd 用户服务 `~/.config/systemd/user/xsgent-web.service`，再执行
+`systemctl --user enable --now xsgent-web`（`loginctl enable-linger` 后无需登录也会随开机启动）：
+
+```ini
+[Unit]
+Description=xSgent Web
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/xsgent web --no-open --cwd %h/develop --host 127.0.0.1 --host <内网地址>
+Environment=LANG=zh_CN.UTF-8
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
+```
+
+API key 写在 `~/.xsgent/config.toml` 里，服务可以直接读到。更新代码后要执行 `systemctl --user restart xsgent-web`，
+正在运行的回合会被中断。其他设备连不上时先检查防火墙，例如
+`sudo ufw allow from 192.168.1.0/24 to any port 5080 proto tcp`。
+
+设计取舍见[决策 0019](decisions/0019-web-ui-and-terminal.md)。
+
+## 远程工作区
+
+```bash
+xsgent remote check user@host:~/proj
+xsgent run --remote user@host:~/proj "查看测试失败原因"
+xsgent chat --remote ssh://user@host:2222/srv/repo
+xsgent tui --remote user@host:~/proj
+```
+
+模型、会话、审批保留在本机；工作区操作通过 SSH 在目标机器执行。认证沿用 SSH 配置、密钥和 agent；
+若确需密码可交互输入。可在会话中使用 `/remote`、`/remote status`、`/remote cd [目录]`、`/remote off`。
+远程路径按目标平台解释，不能用本地路径规则代替。远端沙箱依其原生平台能力；不支持的操作应拒绝或显式降级。
+真实双向 SSH、Windows/macOS 宿主组合与冻结发行包的验证边界见 [0033](designs/0033-cross-platform-implementation-review.md)。
+
+## 会话、目标与分支
+
+会话使用 JSONL 保存消息、工具结果、模型设置、权限、压缩检查点及目标状态；通过 `xsgent chat -c` 或
+`xsgent resume <id>` 恢复。需要主动缩减历史时使用 `/compact [关注点]`；摘要不是原始记录的无损替代。
+`/stats` 查看用量、成本估算与 Harness 观察数据。
+
+- `/plan <目标>` 只读规划，方案确认后实施。
+- `/branch [status|signals|graph|fork [标题]]` 查看分支及信号或从会话派生。多任务协作使用 `branch_spawn` / `branch_send` / `branch_review` 等统一 Branch Engine 工具；`/swarm [-n 人数] [--context clean|summary|fork] <目标>` 是多分支预设。
+- `/goal <条件>` 可长期推进；`/goal pause|resume|clear|budget <N>` 管理状态。确定性验证：`/goal <条件> --check "<命令>"`；混合评估：`/goal <条件> --verify-mode check-then-llm --check "<命令>"`。自动推进受轮次、预算和无进展护栏约束。
+- `xsgent branch --help`、`xsgent worktree --help`、`xsgent audit --help`、`xsgent schedule --help` 查看真实控制面参数。Worktree 应用与恢复会改变工作区，操作前检查差异与目标范围。
+
+详见 [0017 统一分支引擎](designs/0017-unified-branch-engine.md)、[0034 验收与运行时审核](designs/0034-delivery-verification-runtime-audit.md)。
+
+## 权限预设
+
+参考 DSH 的思路，权限拆成 `sandbox`（文件写范围）和 `approval`（`ask` / `never`）
+两条轴，再打包成三档预设：
+
+| 预设 | sandbox | approval | 阶段 2 下的实际行为 |
+|---|---|---|---|
+| `read-only` | `read-only` | `ask` | `write_file` 直接拒绝；命令可执行但写入被内核拒绝 |
+| `workspace-write`（默认） | `workspace-write` | `ask` | 工作区内与 `/tmp` 可写（普通写不询问）；命令在沙箱中执行；越权需升权审批 |
+| `danger-full-access` | `danger-full-access` | `never` | 跳过沙箱与审批并放开路径限制 |
+| `auto`（实验性，默认关闭） | `danger-full-access` | `ask` | 每个非只读工具调用由 LLM 评审：low 放行 / medium 审批 / high 拒绝，失败按拒绝 |
+
+权限状态保存在会话日志中（`sandbox/mode`、`approval/policy`，另记
+`permission/preset` 审计），恢复会话时可重放；`custom` 表示两条轴的组合不匹配任何
+内置预设。`xsgent chat` 里用 `/permission` 查看，`/permission <preset>` 切换。
+
+审批结果封闭为 `allowed-once` / `rejected` / `cancelled` / `unavailable`，只有
+`allowed-once` 继续执行；`approval=never` 不询问任何应答者，直接返回 `rejected`；
+没有可用审批通道时 fail-closed 为 `unavailable`。每次审批按 `request_id` 写入成对的
+`approval/asked` / `approval/decided` 审计事件（不进入模型上下文）。只有真正的终端
+才启用 y/n 应答者；非交互 stdin 没有审批通道。
+
+**沙箱行为：** 启动时按平台探测并在进程内缓存结果（Linux 为 `bwrap` → `Landlock`，
+Windows 为受限令牌 ACL 后端），启动信息和 `/permission` 会显示当前后端与
+enforcement（完整/部分强制执行）。`workspace-write` 下工作区内的 `write_file` 和
+`run_command` 写入不再逐次询问；`read-only` 下命令仍可执行（读取宿主文件不受沙箱
+限制），但所有文件写入被沙箱拒绝，且**不授予 `/tmp` 写权限**。没有可用后端时，
+受约束模式的命令 fail-closed，不会静默无隔离执行。
+
+Linux 上 `/tmp` 的语义随后端不同：`bwrap` 为 `/tmp` 挂载私有 tmpfs，命令退出即消失；
+`Landlock` 放行宿主 `/tmp`。沙箱只管文件写：`read_file` 限制在活跃工作区内，
+`run_command` 可读宿主文件，网络不在沙箱范围内。`/permission` 会按当前后端说明这些
+差异。
+
+模型可同时提供 `sandbox_permissions` 与 `justification` 申请更宽的模式，只有获得
+`allowed-once` 才对这个当前调用生效；参数必须成对、理由非空，申请当前或更窄模式是
+no-op。`approval=never` 会自动拒绝所有升权申请。`danger-full-access` 仅用于信任环境。
+沙箱不隔离网络，也不隐藏进程可见性；额外可写根及路径级授权按当前工具契约和审批处理，详见 [0025](designs/0025-scoped-write-grants.md)。
+
+**实验性 Auto review（阶段 3，默认关闭）：** 配置 `[auto_review] enabled = true`
+（或环境变量 `XSGENT_AUTO_REVIEW_ENABLED=true`）后，`/permission auto` 与
+`--permission auto` 才可用；评审模型走 `[aux_models].auto_review`
+（`XSGENT_AUTO_REVIEW_MODEL`，未配置跟随主模型）。`auto` 预设固定
+`sandbox=danger-full-access` + `approval=ask`，但通过 `tools/pre-execute` waterfall
+门控把每个非只读工具调用交给 LLM 评审：`low` 放行、`medium` 走审批（不记忆、不能
+被审批规则 allow 或审批记忆绕过）、`high` 拒绝；评审器未启用、超时、输出不合法或
+审计写入失败都按 fail-closed 拒绝。只读工具（`read_file`/grep 等）不经过评审直接放行，
+因此 `auto` 下读取不受工作区限制；网络仍不在沙箱范围内。评审结果记入
+`auto_review/decided` 审计事件与 `tool/executed` 遥测，不进模型上下文。规则表 `deny`
+仍优先于评审。若会话已保存为 `auto` 但当前未启用评审器，启动会警告，所有工具都被
+fail-closed 拒绝。设计与决策见 [决策 0036](decisions/0036-tool-pipeline-and-auto-review.md)。
+
+设计与实现记录见
+[docs/designs/0001-sandbox-and-approval.md](designs/0001-sandbox-and-approval.md)、
+[docs/decisions/0010-sandbox-stage-2.md](decisions/0010-sandbox-stage-2.md)
+和 [docs/decisions/0036-tool-pipeline-and-auto-review.md](decisions/0036-tool-pipeline-and-auto-review.md)
+（阶段 1、阶段 2 均已实现；阶段 3 为实验性、默认关闭）。
+
+## 配置
+
+优先级：环境变量 > 配置文件 > 默认值。空环境变量不覆盖下一级。
+
+| 配置项 | 环境变量 | 配置文件键 | 默认值 |
+|---|---|---|---|
+| API key | `XSGENT_API_KEY`（回退 `OPENAI_API_KEY`） | `api_key` | 必填 |
+| Base URL | `XSGENT_BASE_URL`（回退 `OPENAI_BASE_URL`） | `base_url` | `https://api.openai.com/v1` |
+| 模型 | `XSGENT_MODEL` | `model` | `gpt-4o-mini` |
+| 上下文预算（估算 Token） | `XSGENT_MAX_CONTEXT_TOKENS` | `max_context_tokens` | `128000` |
+| 压缩后保留的最近原文量 | `XSGENT_COMPACT_KEEP_TOKENS` | `compact_keep_tokens` | `15000` |
+| 单个目标最多自动推进轮数 | `XSGENT_GOAL_MAX_ROUNDS` | `goal_max_rounds` | `10` |
+| `/goal` 评估器模型 | `XSGENT_JUDGE_MODEL` | `judge_model` | 空（用主模型） |
+| 项目指令清洗阈值（估算 Token） | `XSGENT_INSTRUCTIONS_CLEAN_THRESHOLD` | `instructions_clean_threshold` | `4000`（`0` 关闭） |
+| 项目指令清洗模型 | `XSGENT_INSTRUCTIONS_CLEAN_MODEL` | `instructions_clean_model` | 空（用主模型） |
+| 分支最大嵌套深度 | `XSGENT_MAX_BRANCH_DEPTH` | `max_branch_depth` | `2` |
+| 同时活跃分支上限 | `XSGENT_MAX_ACTIVE_BRANCHES` | `max_active_branches` | `4` |
+| 单次分支超时（秒） | `XSGENT_BRANCH_TIMEOUT_SECONDS` | `branch_timeout_seconds` | `1200` |
+| 助手名称 | `XSGENT_AGENT_NAME` | `agent_name` | `xSgent` |
+| 用户名称 | `XSGENT_USER_NAME` | `user_name` | `user` |
+| 模型选择器 | —（仅配置文件的 `[[model_picker]]` 数组） | `model_picker` | 空 |
+| MCP 服务器 | —（仅配置文件的 `[mcp_servers.<名字>]` 表） | `mcp_servers` | 空 |
+| 插件 | —（仅配置文件的 `[plugins.<名字>]` 表） | `plugins` | 空 |
+
+所有运行数据默认放在 `~/.xsgent/`（可用环境变量 `XSGENT_HOME` 覆盖根目录）：
+配置文件为 `~/.xsgent/config.toml`，TOML 顶层键：
+
+```toml
+api_key = "..."
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+max_context_tokens = 128000
+compact_keep_tokens = 15000
+goal_max_rounds = 10
+judge_model = ""   # 留空或删除表示用主模型；例如 "gpt-4o-mini"
+# 可选：AGENTS.md 等超过阈值时先经模型清洗再注入（规则保留、其余章节留带行号的索引）
+instructions_clean_threshold = 4000   # 0 表示关闭
+instructions_clean_model = ""   # 留空表示跟随当前模型
+max_branch_depth = 2
+max_active_branches = 4
+# 旧 subagent_* 配置仍作兼容回退，新配置优先使用 branch_* 键。
+agent_name = "xSgent"
+user_name = "user"
+
+# 可选：/model 选择器选项（按顺序展示；label 省略时用 model，description 可选）
+[[model_picker]]
+model = "gpt-4o-mini"
+label = "默认模型"
+description = "日常任务"
+```
+
+MCP 服务器同样只从配置文件读取（设计见
+[docs/decisions/0018-mcp-client.md](decisions/0018-mcp-client.md)）：
+
+```toml
+# stdio 服务器：command + args；stderr 写入 ~/.xsgent/logs/mcp/<名字>.log
+[mcp_servers.fs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { LOG_LEVEL = "info" }        # 可选：额外明文环境变量
+env_vars = ["GITHUB_TOKEN"]         # 可选：从当前环境转发的变量名（服务器默认只继承安全白名单）
+cwd = "."                           # 可选：相对 --cwd；默认就是 --cwd
+trusted_tools = ["read_text_file"]  # 可选：这些工具不逐次审批
+# trust = true                      # 可选：整个服务器的工具都不逐次审批
+# enabled_tools = ["..."]           # 可选：只暴露这些工具
+# disabled_tools = ["..."]          # 可选：不暴露这些工具
+# enabled = false                   # 可选：暂时禁用
+startup_timeout_seconds = 30        # 可选：启动 + 握手 + 列工具超时
+tool_timeout_seconds = 120          # 可选：单次工具调用超时
+
+# Streamable HTTP 服务器：url；token 放环境变量，不写进配置
+[mcp_servers.remote]
+url = "https://example.com/mcp"
+bearer_token_env_var = "REMOTE_MCP_TOKEN"
+headers = { "X-Client" = "xsgent" }
+```
+
+插件把“某个产品怎么接”的知识（凭据发现、工具分档、使用规范）封装起来，用户只写开关和选项。
+内置插件 `openviking`：
+
+```toml
+[plugins.openviking]                 # 写了表就是启用；地址/key 按 选项 > OPENVIKING_URL/OPENVIKING_API_KEY > ~/.openviking/ovcli.conf
+# url = "http://127.0.0.1:1933"
+# account = "default"
+# user = "default"
+# server_name = "openviking"         # 工具名 mcp__openviking__*
+# auto_approve_reads = true          # search/find/read/grep 等只读工具免逐次审批
+# privacy_tools = false              # privacy_* 默认隐藏（privacy_resolve 会把明文 token 交给模型）
+# admin_tools = false                # ACL/用户管理默认隐藏
+# extra_instructions = "..."         # 追加给模型的使用说明
+```
+
+第三方插件可以作为 Python 包发布，在 `pyproject.toml` 声明
+`[project.entry-points."xsgent.plugins"] <名字> = "pkg.module:PluginClass"`，安装后在配置里
+`[plugins.<名字>]` 启用；插件契约见 `src/xsgent/extensions/api.py`。`/plugins` 查看插件状态。
+
+模型来源可以有多个：顶层的 `base_url` + `api_key` 是默认来源，其余写成 `[providers.<id>]`
+（或在 TUI / Web 设置的“模型来源”里添加，保存在 `~/.xsgent/providers.json`，仅本人可读）。
+其他来源的模型全名是 `<来源 id>/<模型 id>`，`/model` 把所有来源的模型一起列出。
+
+```toml
+api = "openai-chat"            # 默认来源的接口形式：openai-chat / openai-responses / anthropic / gemini
+reasoning_effort = "high"      # 思考强度：off / minimal / low / medium / high / xhigh / max；不写即 auto
+
+[providers.claude]
+api = "anthropic"              # 地址省略时用该形式的官方地址
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-sonnet-4-5"] # 省略则用接口返回的全部模型
+
+[providers.relay]
+name = "公司网关"
+base_url = "https://gateway.example/v1"
+api_key = "sk-..."
+```
+
+`/providers` 查看来源，`/providers test [id]` 测试连通（列模型，再用它的接口形式真正说一句话）；
+`/effort [档位|auto|default]` 查看或设置当前会话的思考强度。设计见
+[docs/designs/0009-interaction-and-model-sources.md](designs/0009-interaction-and-model-sources.md)。
+
+`[[model_picker]]` 只从配置文件读取；`/model` 会列出带序号、标签和说明的选项，
+可用 `/model <序号>`、`/model <标签>` 或 `/model <模型名>` 切换（`/model default` 清除）。
+启动横幅与 TUI 状态栏会用「标签（模型 id）」展示当前模型。
+
+API key 只从环境变量或本地配置文件读取，不写进仓库。
+
+### 联网搜索 web_search 与网页抓取 web_fetch
+
+是否启用由当前设置和来源决定；不强制要求单独配置 `[web_search]`：若模型来源中存在主机名严格为 `api.deepseek.com` 且已填密钥的来源，会自动按 `provider = "deepseek"` 启用 `web_search` 与 `web_fetch`（可用 `enabled = false` 或 `XSGENT_WEB_SEARCH_ENABLED=0` 强制关闭）。也可通过 `~/.xsgent/config.toml` 的 `[web_search]`、Web 设置界面（保存至 `~/.xsgent/web-search.json`，`config.toml` 只读优先）或环境变量配置。两个工具均为只读免审批，可与其他只读工具并发执行，远端工作区下也由本地发起请求。
+
+- **`deepseek`（默认直连）**：`POST {base_url}/v1/tools/search` 与 `/fetch`（默认 `https://api.deepseek.com`），Bearer 鉴权，不消耗模型轮次；严格校验响应、单实例 5 QPS 限速（仅 Search API）。
+- **`deepseek-official`（原生模型通道）**：Anthropic 兼容 `POST {base_url}/anthropic/v1/messages` + `web_search_20250305` 服务端工具，支持独立 `model`（默认 `deepseek-v4-flash`，每次搜索额外消耗一次模型轮次）；只解析结构化 `web_search_tool_result` 块。
+- **其他搜索提供方**：兼容 `tavily` / `brave` / `serper` / `searxng`（仅注册 `web_search`，不注册 `web_fetch`）。
+- **多查询并发**：`web_search` 支持 `queries`（1–`search_max_queries`，默认 10 条）并发扇出与部分成功返回（显式列出失败查询及原因，仅全部失败才报错），保留单 `query` 兼容。
+- **隔离裁剪（`web_digest`）**：超阈值（默认 3000 字符）的搜索候选与长 `web_fetch` 正文先 `redact()` 脱敏并留底到 `out-N`，再经无工具单轮 Micro-Fork 按问题抽取（模型走 `[aux_models].web_digest` / `XSGENT_WEB_DIGEST_MODEL`，未配置跟随主模型）；URL/标题/日期一律由代码按 ID 回填，失败或未缩短自动回退确定性裁剪。
+- **可选异步回注（`wait=false`）**：`web_search` 与 `web_fetch` 默认 `wait=true` 同步返回；显式传 `wait=false` 时立即返回 `job_id`（`web-N`）与 `status: "running"`，完成后经 `InboxEnvelope(kind="web_result")` 热注入回发起方信箱（Trunk 回 Trunk、子分支仅回自身信箱；回合收尾时自动等待在飞任务；失败必回注并按 `request_id` 隔离过期回合结果；受 `max_inflight_async` 限制）。
+
+```toml
+# ~/.xsgent/config.toml
+[web_search]
+provider = "deepseek"              # deepseek | deepseek-official | tavily | brave | serper | searxng
+# source = "default"               # 可选：复用指定模型来源的密钥/端点 origin
+# api_key = "sk-..."               # 也可用 DEEPSEEK_API_KEY / TAVILY_API_KEY / BRAVE_SEARCH_API_KEY / SERPER_API_KEY
+# base_url = "https://api.deepseek.com"  # deepseek-official 默认 https://api.deepseek.com/anthropic/v1；searxng 必填
+# fetch_base_url = ""              # 可选：覆盖 Fetch API 地址
+# model = "deepseek-v4-flash"      # 仅 deepseek-official 生效，与聊天模型独立
+# max_tokens = 4096                # 仅 deepseek-official（1–32768）
+# max_uses = 5                     # 仅 deepseek-official（1–20）
+max_results = 5                    # 1–50（单次工具调用上限仍为 10）
+search_max_queries = 10            # 1–10
+timeout_seconds = 20               # 0 < t <= 120
+requests_per_second = 5            # 仅 deepseek Search API（1–50）
+send_original_question = false     # 默认关闭；开启后仅 depth==0 真实用户回合先脱敏再截前 128 字发送
+fetch = true                       # 是否注册 web_fetch（仅 deepseek / deepseek-official）
+fetch_max_chars = 200000           # 1000–1000000
+digest = true                      # 是否启用 web_digest Micro-Fork 隔离裁剪
+digest_threshold_chars = 3000      # 500–50000
+max_inflight_async = 3             # wait=false 单会话在飞上限（1–10）
+# enabled = true                   # 设 false 可强制关闭自动启用
+
+[aux_models]
+# web_digest = "deepseek-chat"     # 可选：隔离裁剪模型（未配跟随主模型）
+# auto_review = "deepseek-chat"    # 可选：auto 预设的 LLM 评审器模型（未配跟随主模型）
+
+[auto_review]
+# enabled = false                  # 实验性 auto 预设的 LLM 评审器；默认关闭
+# timeout_seconds = 15             # 评审超时（1–60 秒），失败按 fail-closed 拒绝
+```
+
+环境变量遵循 `XSGENT_WEB_SEARCH_<UPPER>`（如 `PROVIDER`、`API_KEY`、`SOURCE`、`BASE_URL`、`FETCH_BASE_URL`、`MODEL`、`MAX_TOKENS`、`MAX_USES`、`MAX_RESULTS`、`MAX_QUERIES`、`REQUESTS_PER_SECOND`、`SEND_ORIGINAL_QUESTION`、`FETCH`、`FETCH_MAX_CHARS`、`DIGEST`、`DIGEST_THRESHOLD_CHARS`、`MAX_INFLIGHT_ASYNC`、`ENABLED`、`TIMEOUT_SECONDS`），另兼容 `DEEPSEEK_SEARCH_BASE_URL`（仅 `deepseek-official`）与 `XSGENT_WEB_DIGEST_MODEL`。所有 provider 均禁止自动跟随 3xx 重定向，错误消息不泄露原始响应体，外部内容固定附加不可信提示。实现见[决策 0025](decisions/0025-web-search.md) 与 [决策 0034](decisions/0034-deepseek-official-web.md)。
+
+## 开发者增量验证
+
+### 本地增量测试
+
+`uv sync --locked` 会安装开发依赖 pytest-testmon。在仓库根目录执行，默认 pytest 和 CI 仍跑全量。
+
+```bash
+uv run pytest --testmon        # 首次全量建立依赖记录，之后按上次执行过的 Python 代码筛选
+uv run pytest --lf             # 重跑上次失败项，无失败记录时默认全跑
+uv run pytest --no-testmon     # 临时全量，保留 testmon 缓存，不更新依赖记录
+uv run pytest -q               # 提交或提 PR 前全量兜底，与 CI 一致
+
+# 切分支、改 tests/conftest.py、pytest 配置或依赖后，等测试进程退出再重建
+uv sync --locked
+rm -f .testmondata .testmondata-{wal,shm,journal}  # Bash
+uv run pytest --testmon
+```
+
+日常改 Python 后跑第一条即可。testmon 按运行时依赖筛选，不能保证覆盖所有受影响测试。
+全局 fixture、收集阶段的动态导入、环境变量（如 `XSGENT_HOME`）、外部数据和子进程都可能漏选。
+改 `src/xsgent/web/static/` 下的 JS、配置或其他文件输入时直接全跑。分层守卫通过 AST 读取源码，
+涉及分层的改动仍须单跑 `uv run pytest -q tests/test_layering.py`。
+覆盖率统计请单独全量运行，避免 `--cov` 或 `coverage run` 干扰 testmon 的依赖采集。

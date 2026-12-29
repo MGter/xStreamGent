@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## 项目
-`xsgent`：从零实现的命令行编码 agent（Python ≥ 3.12，src 布局）。入口 `xsgent.cli:main`（`pyproject.toml` 的 `[project.scripts]`）。
+`xsgent`：从零实现的命令行编码 agent（Python ≥ 3.12，src 布局）。入口 `xsgent.cli:main`（`pyproject.toml` 的 `[project.scripts]`）。正式 Web 为 `xsgent web`；独立 HTTP 练习服务已退役（决策 0044），不新增游离于 Harness 的发布入口。
 
 ## 架构红线与改动对应表
 - **稳定契约、内部务实演进**：遵循 `docs/architecture/kernel-contract.md`；公开工具语义、权限及持久化/事件契约保持兼容，内部普通类可重构。以明确状态归属、安全不变量和配对评测约束优化，不为形式正交引入框架。
@@ -17,7 +17,7 @@
 - `src/xsgent/paths.py`：L0 基础路径（`xsgent_home()`）与身份环境变量常量（打破 `config ↔ persona` 循环依赖）。
 - `src/xsgent/app/`：L3 应用服务层，供 CLI/TUI/Web 共用（`turns.py` 回合编排、`commands.py` 斜杠命令、`branch_tree.py` 只读 worktree 分支树聚合、`git_graph.py` Git 历史泳道、`settings.py` 两阶段原子设置保存、`preferences.py` 界面偏好、`providers.py` 模型来源、`renderer.py` 渲染协议、`scheduler.py` 调度、`audit/` 审计、`view/` 无 UI 依赖的展示辅助含 `stats_view.py`）。
 - `src/xsgent/cli.py`：CLI 入口与行模式交互循环（斜杠命令与回合编排委托 `xsgent.app`）。
-- `src/xsgent/agent/`：L1 内核（`loop.py`、`tools.py`、`workspace.py` `WorkspaceBackend` 协议、`search_tools.py`、会话、权限/沙箱、子代理、蜂群、目标验收、压缩、统计等）。
+- `src/xsgent/agent/`：L1 内核（`loop.py`、`tools.py`、`workspace.py` `WorkspaceBackend` 协议、`search_tools.py`、会话、权限/沙箱、统一分支协作、目标验收、压缩、统计等）。
 - `src/xsgent/tui/`：Textual TUI（`app.py`、`widgets.py`、`screens.py`、`renderer.py` …）。
 - `src/xsgent/desktop/`：Windows 桌面端（`app.py` 入口含 `--serve`/`--sandbox-helper`、`service.py` 后台服务管理、`instance.py` 单实例、`tray.py` 托盘、`window.py` 可选 WebView2 窗口）。
 - `packaging/windows/`：PyInstaller spec、NSIS 安装脚本与图标生成脚本（`scripts/build-windows.ps1` 构建）。

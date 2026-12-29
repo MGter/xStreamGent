@@ -156,7 +156,7 @@ flowchart TD
 | 1 | 命令不由模型拼（常规路径） | 适配器固定 argv 与机器可读输出格式（`--output-format json` / `--json` / `--message-format=json` / `--junitxml`）；模型只传语义参数（`targets` / `scope` / `level` / `fix`）；自定义命令由人写一次配置（argv 数组，不经 shell） | `ToolchainAdapter.build_argv`、`[toolchain.adapters.*]` |
 | 2 | 结果不靠模型读原文 | 解析器只认结构化字段；解析失败显式返回 `parse_failed` 并保留 `out-N`，不把乱码当成功喂给模型 | 适配器 `parse()` |
 | 3 | 含义由框架算好 | 每个领域有自己的摘要（计数、新增/修复、Top 规则、可自动修复数、`next_actions`）；**不硬套同一个模型** | §3.2、§3.3 |
-| 4 | 参数有 schema 与硬上限 | 时间窗、条数、目标、超时、并发、输出预算写在 `args_model` 与配置上限里 | `args_model`、`run_bounded`、`max_diagnostics` |
+| 4 | 参数有 schema 与硬上限 | 时间窗、条数、目标、超时、并发、输出预算写在 `args_model` 与配置上限里 | `args_model`、Agent 批次执行限流、`max_diagnostics` |
 | 5 | 失败语义先分类 | `tool_missing`（附安装提示）、`timed_out`、`parse_failed`、`denied`、`skipped` 与真实失败分开；模型只处理真实失败 | `ResultStatus`、`ErrorKind` |
 | 6 | 可复现（限定层次） | 解析、统计、排序、去重确定；外部执行记录 `ExecutionEnv`（版本/argv/工作区快照） | §0.3、§3.1 |
 | 7 | 可审计、可评估 | 截断、拒绝、工具缺失、新增/修复、摘要遗漏、回退都写入遥测 | `ToolExecMeta`、`app/audit/`、`evals/` |
@@ -248,7 +248,7 @@ flowchart TD
 | 单次工具执行遥测 | `agent/telemetry.py:619` `ToolExecMeta` / `CommandMeta`（`is_verify`、`exit_code`、`spill_ref`、`masked_failure`） | 需新增诊断/任务级事件字段 |
 | 长输出处理与留底 | `agent/output_filter.py:118` `redact()`、`:1909` `compact_output()`；`agent/result_tools.py:60` `save_spill()`（`out-N`） | 已有，可直接复用 |
 | 后台长任务 | `agent/background.py:87` `JobManager`（`run_command(background=true)` + `command_output` / `command_kill`） | 已有，长测试/E2E 直接走这里 |
-| 受限并发与失败隔离 | `agent/parallel.py:34` `run_bounded()`（默认 20 并发、单点失败隔离、异常三分类） | 已有，可用于并发诊断/多查询 |
+| 受限并发与失败隔离 | `agent/loop.py` 批次执行、`max_parallel_tools` 信号量与 `errors.py` 异常分类 | 已有，适配器沿用现有运行时；孤立参考辅助已按 [0044](../decisions/0044-retire-reference-http-service.md) 退役 |
 | 工具契约与权限 | `agent/tools.py:293` `ToolContext`、`FileStateTracker`（`:220`）、`build_default_registry()`（`:1224`）；`read_only` / `requires_approval` | 现有 `read_only` 只表达输出语义；需补 `ToolCapabilities` 用于审批（§8.1） |
 | LSP | `agent/lsp/tools.py:340` `register_lsp_tools()`：`lsp_definition` / `lsp_references` / `lsp_hover` / `lsp_rename`，仅 C/C++（clangd） | 多语言 LSP 未接；LSP diagnostics 未纳入 `Diagnostic` |
 | 钩子（hooks） | `extensions/features.py:12-15`：事件 `user_prompt` / `pre_tool` / `post_tool` / `stop`，退出码 2 拦截，5 秒超时 | 可先用 `post_tool` / `stop` 承担门禁 |
@@ -256,7 +256,7 @@ flowchart TD
 | MCP 与延迟发现 | `extensions/mcp_client.py`（`McpManager`、审批档位 `trust` / `trusted_tools` / `enabled_tools` / `disabled_tools`）；`agent/mcp_discovery.py:14-15` | 外部系统优先走这里 |
 | skill / 专家 | 内置 9 个 skill（含 `verify-task`、`cpp-build`、`sys-triage`、`trace-code` 等）；5 个专家（`sys-triage`、`cpp-expert`、`av-expert`、`explorer`、`verifier`）；`ExpertConfig.mcp_servers`（`extensions/features.py:512`）支持专家绑定 MCP | 可复用来挂领域手册 |
 | 远程工作区后端 | `agent/workspace.py:19` `WorkspaceBackend` 协议 | 容器执行后端可循此协议扩展 |
-| 服务与部署样例 | `service/`（FastAPI + SSE）、`deploy/docker-compose.yml` | 是 xsgent 自身服务部署，不是给被开发项目起依赖服务的工具 |
+| 正式 Web 服务 | `web/` | Harness 自身交互入口；独立练习部署已退役。被开发项目的容器适配工具不受影响 |
 | 审计与 RSI | `agent/telemetry.py`、`app/audit/`、`evals/` | 新能力要接任务级指标，用数据评估收益 |
 
 ---
@@ -692,7 +692,7 @@ class ToolCapabilities(BaseModel):
 | --- | --- | --- |
 | 权限与审批 | 按 §8.1 能力 × 权限模式 × 工作区信任决定；破坏性动作仅 danger 或拒绝；新工具必须声明 `capabilities` 并在 `Tool` 上如实标注 | `agent/tools.py`、`agent/permissions.py`、`agent/approval.py` |
 | 沙箱 | 外部命令统一走 `run_command` 的 `SandboxProvider` 包装；容器 exec 固定 argv、不经外层 shell 拼接；不自起进程 | `agent/tools.py`、`agent/sandbox_linux.py` |
-| 超时与并发 | 每个适配器/查询独立超时；批量诊断与多查询用 `run_bounded()`（20 并发、单点失败隔离、统一 `ErrorKind`） | `agent/parallel.py:34`、`errors.py` |
+| 超时与并发 | 每个适配器/查询独立超时；批量诊断与多查询使用既有执行限流与单点失败隔离、统一 `ErrorKind` | `agent/loop.py`、`errors.py` |
 | 输出预算 | 领域摘要默认 ≤ 50 条；超限 `save_spill()`；日志走 `compact_output()`；统一 `redact()` 脱敏 | `agent/result_tools.py`、`agent/output_filter.py` |
 | 遥测与审计（任务级） | 新工具写入 `ToolExecMeta`；指标接入 `app/audit/`：**每个成功任务的总 token 消耗、总执行时间、模型重复调用工具次数、结构化摘要导致的错误遗漏率、适配器降级/通用命令回退率、相同任务在不同能力模型上的完成率**；辅以 L1 诊断数与修复率、`verify` 首跑通过率、CI 失败→修复成功率、delta 命中率 | `agent/telemetry.py`、`app/audit/`、`evals/` |
 | 约束误伤指标 | 遥测额外记录：`parse_failed` 次数、基线失配/重建次数、能力白名单误拒次数、`next_actions` 误判反馈、`uncertain` 占比；`evals` 做 A/B，无收益或误伤大的约束删除 | `agent/telemetry.py`、`evals/` |

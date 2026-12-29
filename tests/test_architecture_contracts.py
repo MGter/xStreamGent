@@ -69,3 +69,19 @@ def test_branch_package_public_exports_complete() -> None:
         except AttributeError:
             inaccessible.append(name)
     assert inaccessible == [], f"__all__ 中存在无法访问的符号：{inaccessible}"
+
+
+def test_retired_reference_http_service_not_packaged() -> None:
+    """0044：独立练习服务不能再次进入正式入口或依赖集合。"""
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = project["project"]["scripts"]
+    assert scripts["xsgent"] == "xsgent.cli:main"
+    assert scripts["xsgent-desktop"] == "xsgent.desktop.app:main"
+    assert "xsgent-service" not in scripts
+    assert "service" not in project["project"]["optional-dependencies"]
+    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    assert not {"fastapi", "redis", "aiomysql", "pymysql"} & {
+        pkg["name"] for pkg in lock["package"]
+    }
+    assert not (REPO_ROOT / "src/xsgent/service/api.py").exists()
+    assert not (REPO_ROOT / "deploy/docker-compose.yml").exists()

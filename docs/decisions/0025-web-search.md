@@ -52,5 +52,5 @@ timeout_seconds = 20         # 0 < t <= 120
 
 - 未实现网页正文抓取、缓存或结果去重，返回的是搜索 API 的摘要；模型不应把摘要当作已验证事实。
 - 搜索内容会发送给所选外部搜索服务，需自行评估隐私与配额。
-- Docker/HTTP 示例服务 `xsgent-service` 不读取该配置；仅 CLI/TUI/Web 的 `workspace_registry` 接入。
+- 历史 Docker/HTTP 示例服务 `xsgent-service` 不读取该配置（已按 [0044](0044-retire-reference-http-service.md) 退役）；正式 Harness 的 `workspace_registry` 接入。
 - 不依赖真实网络的测试通过 monkeypatch `_http_request` 覆盖四家解析与错误映射。

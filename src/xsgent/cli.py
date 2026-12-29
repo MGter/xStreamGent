@@ -1084,10 +1084,10 @@ def _add_session_options(func: Any) -> Any:
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 @click.pass_context
 def main(ctx: click.Context) -> None:
-    """从零实现的命令行 agent。
+    """本地优先的 Coding Agent Harness。
 
-    子命令：chat 交互对话；run 单次提问；resume 恢复指定会话；sessions 列出会话；
-    tui 进入全屏文本界面；web 启动浏览器界面。
+    chat / run / resume / sessions 管理任务与会话；tui / web 提供交互界面；
+    branch / worktree / audit 管理分支协作、工作区和证据；remote 连接 SSH 工作区。
 
     运行日志在 ~/.xsgent/logs/xsgent.log，级别与大小上限见 config.toml 的 [log]。
     """

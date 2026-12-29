@@ -12,7 +12,7 @@ SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "xsgent"
 # 存量待迁移例外（0008 重构中）：web 层已完全清零对 cli/tui 的直接依赖。
 _WEB_LEGACY_UI_IMPORTS: frozenset[str] = frozenset()
 
-# 0008 §3 模块前缀 → 层号（service/ 为独立 HTTP 练习服务，不纳入 L0–L4）。
+# 0008 §3 模块前缀 → 层号（独立 HTTP 练习服务已按 0044 退役）。
 LAYER: tuple[tuple[str, int], ...] = (
     ("xsgent.paths", 0),
     ("xsgent.winconsole", 0),

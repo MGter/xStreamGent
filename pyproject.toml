@@ -1,7 +1,7 @@
 [project]
 name = "xsgent"
 version = "0.23.1"
-description = "A from-scratch command-line coding agent"
+description = "A local-first coding agent harness with CLI, TUI, Web and Windows desktop interfaces"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -19,15 +19,9 @@ dependencies = [
 
 [project.scripts]
 xsgent = "xsgent.cli:main"
-xsgent-service = "xsgent.service.api:main"
 xsgent-desktop = "xsgent.desktop.app:main"
 
 [project.optional-dependencies]
-service = [
-    "fastapi>=0.115",
-    "redis>=5.0",
-    "aiomysql>=0.2",
-]
 cpp = [
     "tree-sitter>=0.25",
     "tree-sitter-c>=0.24",
@@ -57,7 +51,6 @@ storage = [
 
 [dependency-groups]
 dev = [
-    "fastapi>=0.115",
     "httpx2>=2.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
