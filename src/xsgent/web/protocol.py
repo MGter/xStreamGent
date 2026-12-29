@@ -310,6 +310,19 @@ class ProvidersModelsRequest(SessionOpRequest):
     provider: dict[str, Any]
 
 
+class SpeechTestRequest(OpRequest):
+    """测试未保存的语音来源草稿（connect 仅建连关闭，sample 发送短样音）。"""
+
+    draft: dict[str, Any]
+    mode: str = "connect"
+
+
+class SearchTestRequest(OpRequest):
+    """测试未保存的搜索来源草稿（单条公开查询）。"""
+
+    draft: dict[str, Any]
+
+
 class ProvidersTestRequest(SessionOpRequest):
     provider: dict[str, Any]
     model: str = ""
@@ -350,6 +363,8 @@ class SettingsSaveRequest(OpRequest):
     max_active_subagents: Any = Field(default=None, alias="maxActiveSubagents")
     subagent_inherit_mcp: Any = Field(default=None, alias="subagentInheritMcp")
     web_search: Any = Field(default=None, alias="webSearch")
+    speech_sources: Any = Field(default=None, alias="speechSources")
+    search_sources: Any = Field(default=None, alias="searchSources")
     web_network: Any = Field(default=None, alias="webNetwork")
     expected_revision: str | None = Field(default=None, alias="expectedRevision")
     settings_revision: str | None = Field(default=None, alias="settingsRevision")

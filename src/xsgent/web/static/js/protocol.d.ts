@@ -245,6 +245,10 @@ export interface SchedulesToggleRequest {
   enabled?: boolean | null;
 }
 
+export interface SearchTestRequest {
+  draft: Record<string, unknown>;
+}
+
 export interface ServerRestartRequest {
   session?: string;
 }
@@ -359,10 +363,17 @@ export interface SettingsSaveRequest {
   maxActiveSubagents?: unknown;
   subagentInheritMcp?: unknown;
   webSearch?: unknown;
+  speechSources?: unknown;
+  searchSources?: unknown;
   webNetwork?: unknown;
   expectedRevision?: string | null;
   settingsRevision?: string | null;
   operationId?: string | null;
+}
+
+export interface SpeechTestRequest {
+  draft: Record<string, unknown>;
+  mode?: string;
 }
 
 export interface SshHostsRequest {
@@ -793,6 +804,7 @@ export interface OpRequestMap {
   "schedules.run": SchedulesRunRequest;
   "schedules.save": SchedulesSaveRequest;
   "schedules.toggle": SchedulesToggleRequest;
+  "search.test": SearchTestRequest;
   "server.restart": ServerRestartRequest;
   "session.archive": SessionArchiveRequest;
   "session.close": SessionCloseRequest;
@@ -810,6 +822,7 @@ export interface OpRequestMap {
   "settings.get": SettingsGetRequest;
   "settings.models": SettingsModelsRequest;
   "settings.save": SettingsSaveRequest;
+  "speech.test": SpeechTestRequest;
   "ssh.hosts": SshHostsRequest;
   "staged.inject": StagedInjectRequest;
   "staged.remove": StagedRemoveRequest;
@@ -867,6 +880,7 @@ export interface OpResponseMap {
   "schedules.run": OkResponse;
   "schedules.save": Record<string, unknown>[];
   "schedules.toggle": Record<string, unknown>[];
+  "search.test": unknown;
   "server.restart": ServerRestartResponse;
   "session.archive": unknown;
   "session.close": unknown;
@@ -884,6 +898,7 @@ export interface OpResponseMap {
   "settings.get": unknown;
   "settings.models": string[];
   "settings.save": SettingsSaveResponse;
+  "speech.test": unknown;
   "ssh.hosts": string[];
   "staged.inject": unknown;
   "staged.remove": unknown;

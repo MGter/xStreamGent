@@ -13,10 +13,13 @@ from typing import Any
 from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from xsgent.app.sources import resolve_active_speech_source
+from xsgent.config import load_speech_sources_store
 from xsgent.logs import get_logger
 from xsgent.terminal import TerminalError, TerminalPool, ssh_spec, workspace_spec
 from xsgent.web.hub import Client, Hub, HubError
 from xsgent.web.network import WebNetworkPolicy, extract_client_ip
+from xsgent.web.speech_bridge import SpeechSessionRegistry, run_speech_bridge
 
 _log = get_logger(__name__)
 
@@ -41,6 +44,7 @@ def make_ws_routes(bindings: WebSocketRouteBindings) -> list[WebSocketRoute]:
     is_allowed = bindings.is_allowed
     same_origin = bindings.same_origin
     user_errors = bindings.user_errors
+    speech_registry = SpeechSessionRegistry()
 
     async def refuse(socket: WebSocket) -> bool:
         if is_allowed(socket) and same_origin(socket):
@@ -153,7 +157,84 @@ def make_ws_routes(bindings: WebSocketRouteBindings) -> list[WebSocketRoute]:
             if sender is not None:
                 sender.cancel()
 
+    async def speech(socket: WebSocket) -> None:
+        """实时语音听写通道：复用登录与同源校验，仅在服务端持有语音密钥。"""
+        if await refuse(socket):
+            return
+        await socket.accept()
+        try:
+            raw_start = await socket.receive_text()
+            start = json.loads(raw_start)
+            if not isinstance(start, dict) or start.get("type") != "start":
+                await socket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "code": "INVALID_START_FRAME",
+                            "message": "首帧必须为 start 控制消息",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await socket.close(code=4400)
+                return
+            session_id = str(start.get("session") or "").strip()
+            recording_id = str(start.get("recordingId") or "").strip()
+            if not session_id or not recording_id:
+                await socket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "code": "INVALID_START_FRAME",
+                            "message": "缺少 session 或 recordingId",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await socket.close(code=4400)
+                return
+            view = await hub.get_view(session_id)
+            if view is None:
+                await socket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "recordingId": recording_id,
+                            "code": "SESSION_NOT_FOUND",
+                            "message": "目标会话不存在或未打开",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await socket.close(code=4404)
+                return
+            source = resolve_active_speech_source(load_speech_sources_store())
+            if source is None:
+                await socket.send_text(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "recordingId": recording_id,
+                            "code": "SPEECH_NOT_CONFIGURED",
+                            "message": "尚未启用或配置默认语音来源",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                await socket.close(code=4400)
+                return
+            await run_speech_bridge(
+                socket,
+                session_id=session_id,
+                recording_id=recording_id,
+                source_snapshot=source,
+                registry=speech_registry,
+            )
+        except (WebSocketDisconnect, RuntimeError, ValueError):
+            pass
+
     return [
         WebSocketRoute("/ws", control),
         WebSocketRoute("/ws/terminal", terminal),
+        WebSocketRoute("/ws/speech", speech),
     ]

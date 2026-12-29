@@ -29,6 +29,11 @@ from xsgent.app.settings_cas import (
     read_settings_snapshot,
     run_settings_cas_transaction,
 )
+from xsgent.app.sources import (
+    check_model_provider_references,
+    validate_search_sources,
+    validate_speech_sources,
+)
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap, save_keymap, validate_keymap
 from xsgent.config import (
     API_KINDS,
@@ -73,6 +78,8 @@ from xsgent.config import (
     config_path,
     has_web_search_config_toml,
     load_settings,
+    load_speech_sources_store,
+    load_web_search_sources_store,
     load_web_search_store,
     merge_providers,
     normalize_display_name,
@@ -80,6 +87,8 @@ from xsgent.config import (
     normalize_reasoning_effort,
     read_web_search_toml,
     resolve_web_search_config,
+    save_speech_sources_store,
+    save_web_search_sources_store,
     save_web_search_store,
     secret_preview,
 )
@@ -164,6 +173,8 @@ class SettingsSaveRequest:
     api_key: str = field(default="", repr=False)
     api_key_name: str = ""
     web_search: Any = _SENTINEL
+    speech_sources: Any = _SENTINEL
+    search_sources: Any = _SENTINEL
     worktree_post_apply_cmd: Any = _SENTINEL
     policy_modes: Mapping[str, Any] | None = None
     env: Mapping[str, str] | None = None
@@ -1045,6 +1056,26 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
 
     settings = settings.model_copy(update=choices)
 
+    validated_speech_sources: dict[str, Any] | None = None
+    if request.speech_sources is not _SENTINEL and request.speech_sources is not None:
+        validated_speech_sources = validate_speech_sources(
+            request.speech_sources,
+            load_speech_sources_store(),
+        )
+
+    existing_search_sources = load_web_search_sources_store()
+    validated_search_sources: dict[str, Any] | None = None
+    if request.search_sources is not _SENTINEL and request.search_sources is not None:
+        candidate_search_sources = validate_search_sources(
+            request.search_sources,
+            existing_search_sources,
+            model_providers=effective_providers,
+        )
+        if candidate_search_sources != existing_search_sources:
+            validated_search_sources = candidate_search_sources
+    else:
+        check_model_provider_references(effective_providers, existing_search_sources)
+
     # ---- 阶段 2：在共享锁 + CAS 保护下校验世代并依次原子落盘 ---------------------
     def _commit_writes() -> SettingsSaveResult:
         nonlocal settings, managed
@@ -1058,6 +1089,19 @@ def _prepare_settings_save(request: SettingsSaveRequest) -> Callable[[], Setting
             feat.save_disabled_skills(validated_disabled_skills)
         if validated_ws_store is not None:
             save_web_search_store(validated_ws_store)
+        if validated_speech_sources is not None:
+            save_speech_sources_store(validated_speech_sources)
+        if validated_search_sources is not None:
+            save_web_search_sources_store(validated_search_sources)
+            recomputed_from_sources = resolve_web_search_config(
+                env=eff_env,
+                path=cfg_path,
+                store_cfg=load_web_search_store(),
+                providers=effective_providers,
+                default_api_key=credentials["api_key"].get_secret_value(),
+                default_base_url=settings.base_url,
+            )
+            settings = settings.model_copy(update={"web_search": recomputed_from_sources})
 
         updated_base = base.model_copy(update=credentials)
         eff_managed = managed

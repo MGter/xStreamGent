@@ -45,6 +45,7 @@ _OVERLAPPING_SETTINGS_FILES: tuple[str, ...] = (
     "tui-settings.json",
     "providers.json",
     "web-network.json",
+    "speech-sources.json",
     "web-search.json",
 )
 

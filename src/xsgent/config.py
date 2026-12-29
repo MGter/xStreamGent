@@ -17,7 +17,7 @@ import tomllib  # 标准库：解析 TOML 格式的配置文件
 from collections.abc import Mapping, Sequence  # 只读字典 / 序列的类型
 from dataclasses import dataclass  # 模型路由结果
 from pathlib import Path  # 面向对象的文件路径
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit  # 校验 API 地址
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr  # 配置模型、冻结配置、密钥包装
@@ -1814,14 +1814,147 @@ def web_search_store_path() -> Path:
     return xsgent_home() / "web-search.json"
 
 
+def speech_sources_store_path() -> Path:
+    """用户级语音来源配置（含密钥，仅本人可读）。"""
+    return xsgent_home() / "speech-sources.json"
+
+
+def load_speech_sources_store() -> dict[str, Any]:
+    """读取语音来源配置；文件不存在或损坏时返回默认关闭结构。"""
+    try:
+        data = json.loads(speech_sources_store_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {"schema_version": 1, "enabled": False, "default_source_id": "", "sources": []}
+    if not isinstance(data, dict):
+        return {"schema_version": 1, "enabled": False, "default_source_id": "", "sources": []}
+    sources = data.get("sources")
+    return {
+        "schema_version": int(data.get("schema_version") or 1),
+        "enabled": bool(data.get("enabled", False)),
+        "default_source_id": str(data.get("default_source_id") or ""),
+        "sources": [dict(item) for item in sources if isinstance(item, dict)]
+        if isinstance(sources, list)
+        else [],
+    }
+
+
+def save_speech_sources_store(data: Mapping[str, object]) -> None:
+    """原子写入 speech-sources.json（临时文件 + 0600 + os.replace）。"""
+    path = speech_sources_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".speech-sources-", suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf8") as stream:
+            json.dump(dict(data), stream, ensure_ascii=False, indent=2)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+
+
+def _project_v2_web_search_to_flat(data: Mapping[str, object]) -> dict[str, object]:
+    """将 v2 多来源 web-search.json 投影为 _parse_web_search 消费的扁平字典。"""
+    enabled = bool(data.get("enabled", False))
+    default_id = str(data.get("default_source_id") or "").strip()
+    sources = data.get("sources")
+    chosen: Mapping[str, object] | None = None
+    if isinstance(sources, list) and default_id:
+        for item in sources:
+            if isinstance(item, Mapping) and str(item.get("id") or "") == default_id:
+                chosen = item
+                break
+    flat: dict[str, object] = {"enabled": enabled}
+    if chosen is not None:
+        if not chosen.get("enabled", True):
+            flat["enabled"] = False
+        protocol = str(chosen.get("protocol") or "").strip()
+        if protocol:
+            flat["provider"] = protocol
+        api_key = str(chosen.get("api_key") or "").strip()
+        if api_key:
+            flat["api_key"] = api_key
+        endpoint = str(chosen.get("endpoint") or "").strip()
+        if endpoint:
+            flat["base_url"] = endpoint
+        model = str(chosen.get("model") or "").strip()
+        if model:
+            flat["model"] = model
+    return flat
+
+
+def load_web_search_sources_store() -> dict[str, Any]:
+    """读取多来源搜索配置；遇到旧版单项 web-search.json 时在内存兼容映射为单条来源。"""
+    try:
+        data = json.loads(web_search_store_path().read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {"schema_version": 2, "enabled": False, "default_source_id": "", "sources": []}
+    if not isinstance(data, dict):
+        return {"schema_version": 2, "enabled": False, "default_source_id": "", "sources": []}
+    if isinstance(data.get("sources"), list):
+        return {
+            "schema_version": int(data.get("schema_version") or 2),
+            "enabled": bool(data.get("enabled", False)),
+            "default_source_id": str(data.get("default_source_id") or ""),
+            "sources": [dict(item) for item in data["sources"] if isinstance(item, dict)],
+        }
+    # 兼容映射旧版扁平单项配置（不改写磁盘）
+    provider = str(data.get("provider") or "").strip().lower()
+    if not provider and not data.get("api_key") and not data.get("base_url"):
+        return {
+            "schema_version": 2,
+            "enabled": bool(data.get("enabled", False)),
+            "default_source_id": "",
+            "sources": [],
+        }
+    protocol = provider or "deepseek"
+    legacy_id = f"legacy-{protocol}"
+    return {
+        "schema_version": 2,
+        "enabled": bool(data.get("enabled", True)),
+        "default_source_id": legacy_id,
+        "sources": [
+            {
+                "id": legacy_id,
+                "name": f"原有 {protocol} 搜索",
+                "company": protocol,
+                "protocol": protocol,
+                "endpoint": str(data.get("base_url") or ""),
+                "model": str(data.get("model") or ""),
+                "provider_ref": "",
+                "enabled": True,
+                "api_key_name": "",
+                "api_key": str(data.get("api_key") or ""),
+            }
+        ],
+    }
+
+
+def save_web_search_sources_store(data: Mapping[str, object]) -> None:
+    """原子写入 v2 多来源 web-search.json（临时文件 + 0600 + os.replace）。"""
+    path = web_search_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".web-search-", suffix=".json")
+    try:
+        with os.fdopen(handle, "w", encoding="utf8") as stream:
+            json.dump(dict(data), stream, ensure_ascii=False, indent=2)
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+
+
 def load_web_search_store() -> dict[str, object]:
-    """读取界面保存的网页搜索配置；文件不存在、损坏或含非对象内容时返回空字典。"""
+    """读取界面保存的网页搜索配置；兼容旧版单项与 v2 多来源格式。"""
     try:
         data = json.loads(web_search_store_path().read_text(encoding="utf8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
+    if isinstance(data.get("sources"), list):
+        return _project_v2_web_search_to_flat(data)
     return {k: v for k, v in data.items() if k in _WEB_SEARCH_STORE_KEYS}
 
 

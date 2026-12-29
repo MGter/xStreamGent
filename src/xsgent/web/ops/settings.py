@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from xsgent import model_catalog, persona
 from xsgent.app import providers as provider_service
+from xsgent.app import sources as source_service
 from xsgent.app.settings import SettingsSaveRequest as AppSettingsSaveRequest
 from xsgent.app.settings import fresh_settings, save_all_settings, web_search_settings_payload
 from xsgent.app.settings_cas import (
@@ -24,6 +25,8 @@ from xsgent.app.settings_cas import (
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap
 from xsgent.config import (
     ConfigError,
+    load_speech_sources_store,
+    load_web_search_sources_store,
     normalize_display_name,
 )
 from xsgent.extensions import features as feat
@@ -53,6 +56,7 @@ from xsgent.web.protocol import (
     ProvidersModelsRequest,
     ProvidersModelsResponse,
     ProvidersTestRequest,
+    SearchTestRequest,
     ServerRestartRequest,
     ServerRestartResponse,
     SettingsGetRequest,
@@ -60,6 +64,7 @@ from xsgent.web.protocol import (
     SettingsModelsResponse,
     SettingsSaveRequest,
     SettingsSaveResponse,
+    SpeechTestRequest,
     wire_args,
 )
 
@@ -231,6 +236,36 @@ async def handle_providers_models(hub: Any, client: Client, req: ProvidersModels
     return {"models": await provider_service.fetch_models(settings, provider)}
 
 
+async def handle_speech_test(hub: Any, client: Client, req: SpeechTestRequest) -> Any:
+    del hub, client
+    args = wire_args(req)
+    draft = args.get("draft")
+    if not isinstance(draft, dict):
+        raise HubError("语音测试草稿必须是对象")
+    mode = text_arg(args, "mode").strip() or "connect"
+    try:
+        res = await source_service.test_speech_source(
+            draft, load_speech_sources_store(), mode=mode
+        )
+    except ValueError as exc:
+        raise HubError(str(exc)) from exc
+    return res.payload()
+
+
+async def handle_search_test(hub: Any, client: Client, req: SearchTestRequest) -> Any:
+    del client
+    args = wire_args(req)
+    draft = args.get("draft")
+    if not isinstance(draft, dict):
+        raise HubError("搜索测试草稿必须是对象")
+    res = await source_service.test_search_source(
+        draft,
+        load_web_search_sources_store(),
+        model_providers=hub.settings.providers,
+    )
+    return res.payload()
+
+
 async def handle_providers_test(hub: Any, client: Client, req: ProvidersTestRequest) -> Any:
     """“测试”：列模型，再用这个来源的接口形式真正说一句话（无需先保存）。"""
     args = wire_args(req)
@@ -309,6 +344,14 @@ def _settings_payload(hub: Any, client: Client, args: dict[str, Any]) -> dict[st
             "auto_review": current.aux_models.auto_review or "",
         },
         "webSearch": web_search_settings_payload(current),
+        "speechPresets": source_service.speech_presets(),
+        "speechSources": source_service.redacted_speech_sources_payload(
+            load_speech_sources_store()
+        ),
+        "searchPresets": source_service.search_presets(),
+        "searchSources": source_service.redacted_search_sources_payload(
+            load_web_search_sources_store()
+        ),
         "webNetwork": network.to_payload(
             active_hosts=active_hosts,
             active_port=active_port,
@@ -494,6 +537,10 @@ async def _settings_save(hub: Any, req: SettingsSaveRequest) -> Any:
         request_kwargs["subagent_inherit_mcp"] = bool(args["subagentInheritMcp"])
     if "webSearch" in args and args["webSearch"] is not None:
         request_kwargs["web_search"] = args["webSearch"]
+    if "speechSources" in args and args["speechSources"] is not None:
+        request_kwargs["speech_sources"] = args["speechSources"]
+    if "searchSources" in args and args["searchSources"] is not None:
+        request_kwargs["search_sources"] = args["searchSources"]
     if "worktreePostApplyCmd" in args:
         request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
     if "policyModes" in args and isinstance(args["policyModes"], dict):
@@ -581,6 +628,8 @@ def register(router: OpRouter) -> None:
         "providers.models", ProvidersModelsRequest, ProvidersModelsResponse, handle_providers_models
     )
     router.register("providers.test", ProvidersTestRequest, None, handle_providers_test)
+    router.register("speech.test", SpeechTestRequest, None, handle_speech_test)
+    router.register("search.test", SearchTestRequest, None, handle_search_test)
     router.register("settings.get", SettingsGetRequest, None, handle_settings_get)
     router.register(
         "settings.models", SettingsModelsRequest, SettingsModelsResponse, handle_settings_models
