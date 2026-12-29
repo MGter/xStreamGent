@@ -463,6 +463,7 @@ class BranchHandle:
     _engine: BranchEngine | None = field(default=None, repr=False)
     # 设计 0030：本次激活的 run_id 与首个终止控制事件（仅运行时，不写快照）
     current_run_id: str = ""
+    writer_generation: int | None = None
     cancel_reason: str = ""
     cancel_source: str = ""
     @property
@@ -782,6 +783,17 @@ class BranchEngine:
                         self._on_notice(
                             f"[{snap.branch_id}] 恢复时无法隔离待结算工作树：{type(exc).__name__}"
                         )
+            if snap.state in active and snap.worktree_id and self._worktree_store is not None:
+                try:
+                    lease = self._worktree_store.writer_lease(snap.worktree_id)
+                    # Legacy interrupted writers have no trustworthy exit evidence.
+                    # Never change another process's active generation on restore.
+                    if lease is None or self._worktree_store._lease_blocked(lease):
+                        snap.pending_settlement = True
+                        snap.detail = "上次工作树写者未可靠结算，需人工核对"
+                except Exception:
+                    snap.pending_settlement = True
+                    snap.detail = "工作树写者租约无法核对"
             if snap.state in active:
                 snap.state = "paused"
                 snap.phase = "paused"
@@ -967,6 +979,7 @@ class BranchEngine:
             try:
                 record = await asyncio.shield(asyncio.to_thread(
                     self._worktree_store.mark_pending_settlement, handle.worktree_id,
+                    writer_generation=handle.writer_generation,
                 ))
                 self.record_worktree_state(handle, run_id, record.state, persist=True)
             except Exception as exc:
@@ -1088,6 +1101,7 @@ class BranchEngine:
             with contextlib.suppress(Exception):
                 effective_budget_ms, hard_cap_ms = self._budget_resolver(handle)
         parent_run_id = handle.current_run_id or None
+        handle.writer_generation = None
         parent_turn_id = None
         if self._parent_turn_provider is not None:
             with contextlib.suppress(Exception):
@@ -2238,11 +2252,19 @@ class BranchEngine:
         wt_id = handle.worktree_id
         if wt_id and self._worktree_store is not None:
             try:
-                rec = await asyncio.shield(asyncio.to_thread(
-                    self._worktree_store.finish,
-                    wt_id,
-                    f"branch {handle.snapshot.branch_id}: {handle.snapshot.description}",
-                ))
+                if handle.writer_generation is None:
+                    # Non-Agent custom runners retain their existing direct finish.
+                    rec = await asyncio.shield(asyncio.to_thread(
+                        self._worktree_store.finish,
+                        wt_id, f"branch {handle.snapshot.branch_id}: {handle.snapshot.description}",
+                    ))
+                else:
+                    # The real worker already finished under its durable run lease.
+                    # Do not run a second Git mutation outside that ownership.
+                    rec = await asyncio.to_thread(
+                        self._worktree_store.settled_writer_record,
+                        wt_id, handle.writer_generation,
+                    )
                 handle.snapshot.worktree_state = rec.state
             except asyncio.CancelledError:
                 await self.persist_pending_settlement(handle, handle.current_run_id)

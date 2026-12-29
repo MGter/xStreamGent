@@ -133,6 +133,12 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
+        if os.name == "posix":
+            directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -259,9 +265,12 @@ class WriterLeaseManager:
 
     def _lease_path(self, worktree_id: str) -> Path:
         safe = _safe_scope_name(worktree_id)
-        candidate = (self._leases_dir / f"{safe}.json").resolve()
+        if self._leases_dir.is_symlink() or self._lock_path.is_symlink():
+            raise WriterLeaseError("租约目录或锁不得为符号链接")
+        raw = self._leases_dir / f"{safe}.json"
+        candidate = raw.resolve()
         leases_resolved = self._leases_dir.resolve()
-        if candidate.parent != leases_resolved:
+        if raw.is_symlink() or candidate.parent != leases_resolved:
             raise WriterLeaseError(f"租约路径越界：{worktree_id!r}")
         return candidate
 
@@ -274,7 +283,13 @@ class WriterLeaseManager:
             raise WriterLeaseError(f"租约元数据损坏（{path.name}）：{exc}") from exc
         if not isinstance(raw, Mapping):
             raise WriterLeaseError(f"租约元数据格式非法（{path.name}）")
-        return WriterLeaseRecord.from_dict(raw)
+        try:
+            record = WriterLeaseRecord.from_dict(raw)
+            if record.fencing_generation < 1 or _safe_scope_name(record.worktree_id) != path.stem:
+                raise ValueError("租约身份或代际不符")
+            return record
+        except (ValueError, TypeError, KeyError) as exc:
+            raise WriterLeaseError(f"租约元数据字段损坏（{path.name}）") from exc
 
     def get(self, worktree_id: str) -> WriterLeaseRecord | None:
         path = self._lease_path(worktree_id)
@@ -373,7 +388,7 @@ class WriterLeaseManager:
                 )
             if (
                 current.phase in ("pending_settlement", "recovery_required")
-                and new_phase in _TERMINAL_PHASES
+                and new_phase not in ("pending_settlement", "recovery_required")
             ):
                 raise SettlementReconcileError(
                     f"worktree {worktree_id!r} 处于 {current.phase}，禁止直接跃迁为 {new_phase}"
@@ -536,9 +551,9 @@ class WriterLeaseManager:
                 raise SettlementReconcileError(
                     f"worktree {worktree_id!r} 当前阶段为 {current.phase}，无需恢复结算"
                 )
-            if current.owner_host and current.owner_host != self._host_id and action == "discard":
+            if current.owner_host and current.owner_host != self._host_id:
                 raise SettlementReconcileError(
-                    f"远端写者主机 {current.owner_host!r} 无法在本机执行自动 discard"
+                    f"远端写者主机 {current.owner_host!r} 无法在本机证明结算"
                 )
             now_iso = _utc_now_iso()
             updated = WriterLeaseRecord(
@@ -551,7 +566,7 @@ class WriterLeaseManager:
                 owner_host=current.owner_host,
                 owner_pid=current.owner_pid,
                 durable_operation_id=current.durable_operation_id,
-                fencing_generation=current.fencing_generation,
+                fencing_generation=current.fencing_generation + 1,
                 phase="settled",
                 base_commit=current_head,
                 known_child_pids=(),
@@ -696,7 +711,10 @@ def reconcile_delivery_intent(
     foreign_writers_present: bool = False,
 ) -> dict[str, Any]:
     """根据实际 Git HEAD 事实结算中断的交付意图（R3）：绝不把未知伪装为 delivered。"""
-    if intent.combo_commit and actual_target_head == intent.combo_commit:
+    if (
+        not foreign_writers_present
+        and intent.combo_commit and actual_target_head == intent.combo_commit
+    ):
         return {
             "delivery_id": intent.delivery_id,
             "status": "delivered",

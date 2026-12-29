@@ -47,6 +47,11 @@ from xsgent.agent.git_state import (
 )
 from xsgent.agent.permissions import SandboxMode
 from xsgent.agent.storage.locks import hold_io_lock
+from xsgent.agent.storage.writer_lease import (
+    WriterLeaseError,
+    WriterLeaseManager,
+    WriterLeaseRecord,
+)
 from xsgent.agent.telemetry import detect_masked_verify_failure
 from xsgent.agent.toolchain.baseline import compute_snapshot
 from xsgent.agent.toolchain.runner import ExecSpec, RawExecution, SandboxedRunner
@@ -461,14 +466,17 @@ class WorktreeStore:
         self._repo_root = repo.root
         return repo
 
+    @staticmethod
+    def _git_common_dir(repo: Repo) -> Path:
+        raw = repo.run("rev-parse", "--git-common-dir", isolate=True).strip()
+        if not raw:
+            raise WorktreeError(ERR_BAD_STATE, "Git common-dir 未知，拒绝写入")
+        git_dir = Path(raw)
+        return (git_dir if git_dir.is_absolute() else repo.root / git_dir).resolve()
+
     @contextlib.contextmanager
     def _workspace_apply_lock(self, repo: Repo):
-        raw_git_dir = repo.run("rev-parse", "--git-dir", isolate=True).strip()
-        git_dir = Path(raw_git_dir)
-        if not git_dir.is_absolute():
-            git_dir = repo.root / git_dir
-        git_dir = git_dir.resolve()
-        lock_path = git_dir / "xsgent-workspace-apply.lock"
+        lock_path = self._git_common_dir(repo) / "xsgent-workspace-apply.lock"
         with hold_io_lock(lock_path, exclusive=True, blocking=True) as locked:
             if not locked:
                 raise WorktreeError(
@@ -477,6 +485,175 @@ class WorktreeStore:
                     next_action="等待并发 apply 完成后重试",
                 )
             yield
+
+    # Lock order: merge queue -> Git common-dir lifecycle -> writer lease
+    # metadata. The short metadata lock is never held across a model call.
+    def _writer_manager(self, repo: Repo) -> WriterLeaseManager:
+        return WriterLeaseManager(self._git_common_dir(repo))
+
+    def _writer_scope(self, wt_id: str) -> str:
+        if not wt_id or wt_id in (".", "..") or "/" in wt_id or "\\" in wt_id:
+            raise WorktreeError(ERR_BAD_STATE, "不合法的工作树 ID")
+        # All processes use the canonical checkout location, not human labels,
+        # so linked checkouts share the metadata root but not the lease.
+        path = self.base_dir / wt_id
+        resolved = path.resolve()
+        if (
+            self.base_dir.resolve() != self.base_dir
+            or resolved.parent != self.base_dir
+            or path.is_symlink()
+        ):
+            raise WorktreeError(ERR_BAD_STATE, "工作树路径越界")
+        canonical = os.path.normcase(str(resolved))
+        return hashlib.sha256(os.fsencode(canonical)).hexdigest()
+
+    def _assert_record_path(self, record: WorktreeRecord) -> None:
+        self._writer_scope(record.id)
+        if Path(record.path).resolve() != self.base_dir / record.id:
+            raise WorktreeError(ERR_BAD_STATE, "工作树路径与登记不符")
+
+    def _writer_error(self, exc: Exception) -> WorktreeError:
+        return WorktreeError(
+            ERR_BAD_STATE,
+            f"工作树写者租约未结算或无法核对：{exc}",
+            next_action="核对原写者及工作树状态；不会自动回收租约",
+        )
+
+    def writer_lease(self, wt_id: str) -> WriterLeaseRecord | None:
+        repo = self._require_repo()
+        try:
+            return self._writer_manager(repo).get(self._writer_scope(wt_id))
+        except (WriterLeaseError, OSError, ValueError, KeyError) as exc:
+            raise self._writer_error(exc) from exc
+
+    @staticmethod
+    def _lease_blocked(lease: WriterLeaseRecord | None) -> bool:
+        return lease is not None and lease.phase not in ("settled", "verified", "delivered")
+
+    def _assert_writer_idle(self, wt_id: str) -> None:
+        lease = self.writer_lease(wt_id)
+        if self._lease_blocked(lease):
+            assert lease is not None
+            raise WorktreeError(
+                ERR_BAD_STATE,
+                f"工作树存在未结算写者（run={lease.run_id}, phase={lease.phase}）",
+                next_action="等待原写者结算或人工核对，不自动解除租约",
+                data={"id": wt_id, "fencing_generation": lease.fencing_generation},
+            )
+
+    def candidate_writer_generation(self, wt_id: str, commit: str) -> int | None:
+        """Recheck registered candidates; None is a legacy unregistered label.
+
+        The caller holds the common-dir lifecycle lock at delivery; queue
+        composition tests use immutable commits outside that short ownership cut.
+        """
+        self._assert_writer_idle(wt_id)
+        lease = self.writer_lease(wt_id)
+        record = self._load(wt_id)
+        if record is None:
+            if lease is not None or self.meta_path(wt_id).exists():
+                raise WorktreeError(ERR_BAD_STATE, "候选工作树元数据缺失或损坏")
+            return None
+        path = Path(record.path)
+        if path.resolve() != (self.base_dir / wt_id).resolve():
+            raise WorktreeError(ERR_BAD_STATE, "候选工作树路径与登记不符")
+        if record.state not in ("committed", "conflict", "merged"):
+            raise WorktreeError(ERR_BAD_STATE, "候选工作树尚未可靠提交")
+        if record.head_commit != commit or not path.is_dir():
+            raise WorktreeError(ERR_BAD_STATE, "候选工作树版本已变化")
+        wt_repo = Repo(path)
+        head = wt_repo.run("rev-parse", "--verify", "HEAD", isolate=True).strip()
+        status = wt_repo.run("status", "--porcelain", "-uall", isolate=True)
+        branch_head = self._require_repo().run(
+            "rev-parse", "--verify", f"refs/heads/{record.branch}", isolate=True
+        ).strip()
+        if head != commit or branch_head != commit or status.strip():
+            raise WorktreeError(ERR_BAD_STATE, "候选 HEAD、索引或工作区已变化")
+        return lease.fencing_generation if lease else 0
+
+    def acquire_writer_run(
+        self, wt_id: str, *, session_id: str, branch_id: str, run_id: str,
+    ) -> tuple[WorktreeRecord, WriterLeaseRecord]:
+        """Persist exclusive execution ownership before starting a branch task."""
+        repo = self._require_repo()
+        with self._workspace_apply_lock(repo):
+            record = self.resolve(wt_id)
+            if record.state not in ("active", "committed", "conflict", "merged"):
+                raise WorktreeError(ERR_BAD_STATE, f"worktree {record.id} 状态 {record.state}")
+            scope = self._writer_scope(record.id)
+            path = Path(record.path)
+            if path.resolve() != (self.base_dir / record.id).resolve() or not path.is_dir():
+                raise WorktreeError(ERR_BAD_STATE, "工作树路径丢失或与登记不符")
+            manager = self._writer_manager(repo)
+            base = Repo(path).run("rev-parse", "--verify", "HEAD", isolate=True).strip()
+            try:
+                lease = manager.acquire(
+                    repo_id=str(self._git_common_dir(repo)), worktree_id=scope,
+                    session_id=session_id, branch_id=branch_id, run_id=run_id,
+                    owner_instance_id=uuid.uuid4().hex, durable_operation_id=run_id,
+                    base_commit=base,
+                )
+                record = self._reopen_locked(record.id, owner_generation=lease.fencing_generation)
+                lease = manager.transition_phase(
+                    scope, fencing_generation=lease.fencing_generation, new_phase="running",
+                )
+            except (WriterLeaseError, OSError, ValueError, KeyError) as exc:
+                raise self._writer_error(exc) from exc
+            return record, lease
+
+    def settle_writer_run(
+        self, wt_id: str, generation: int, *, message: str | None = None,
+        auto_discard_empty: bool = True,
+    ) -> WorktreeRecord:
+        """Only the exact active writer may settle; protect Git effects until durable save."""
+        repo = self._require_repo()
+        with self._workspace_apply_lock(repo):
+            record = self.resolve(wt_id)
+            manager = self._writer_manager(repo)
+            scope = self._writer_scope(record.id)
+            current = self.writer_lease(record.id)
+            if current is None or current.fencing_generation != generation or current.phase not in (
+                "running", "draining",
+            ):
+                raise WorktreeError(ERR_BAD_STATE, "旧写者或待结算写者不得推进工作树")
+            try:
+                manager.transition_phase(
+                    scope, fencing_generation=generation, new_phase="draining",
+                )
+                if message is not None:
+                    record = self._finish_locked(
+                        record.id, message, auto_discard_empty=auto_discard_empty,
+                        owner_generation=generation,
+                    )
+                manager.transition_phase(
+                    scope, fencing_generation=generation, new_phase="settled",
+                )
+            except BaseException:
+                # If persistence fails, the prior active/draining lease still
+                # blocks every other writer, including force cleanup.
+                manager.transition_phase(
+                    scope, fencing_generation=generation, new_phase="pending_settlement",
+                    recovery_reason="writer_settlement_failed",
+                )
+                raise
+            return record
+
+    def settled_writer_record(self, wt_id: str, generation: int) -> WorktreeRecord:
+        """Read back the branch's finished generation before deterministic review."""
+        repo = self._require_repo()
+        with self._workspace_apply_lock(repo):
+            rec = self.resolve(wt_id)
+            lease = self.writer_lease(rec.id)
+            if (
+                lease is None or lease.fencing_generation != generation
+                or lease.phase != "settled"
+            ):
+                raise WorktreeError(ERR_BAD_STATE, "验收工作树写者状态或代际已变化")
+            if rec.state != "discarded":
+                if not rec.head_commit:
+                    raise WorktreeError(ERR_BAD_STATE, "验收工作树尚未完成提交")
+                self.candidate_writer_generation(rec.id, rec.head_commit)
+            return rec
 
     def _find_repo_optional(self) -> Repo | None:
         base = self._explicit_repo_root or self.root
@@ -575,7 +752,10 @@ class WorktreeStore:
                 "未提供 worktree_id",
                 next_action="用 worktree_list 确认有效 ID",
             )
-        direct = self._load(needle)
+        direct = (
+            self._load(needle) if "/" not in needle and "\\" not in needle
+            and needle not in (".", "..") else None
+        )
         if direct is not None:
             return direct
         records = self._all_records()
@@ -630,12 +810,24 @@ class WorktreeStore:
         remote: Any | None = None,
     ) -> WorktreeRecord:
         repo = self._require_repo(remote=remote)
+        with self._workspace_apply_lock(repo):
+            return self._create_locked(
+                repo, label, base_source=base_source, session_id=session_id, child_id=child_id,
+                task_id=task_id, write_scopes=write_scopes,
+            )
+
+    def _create_locked(
+        self, repo: Repo, label: str, *, base_source: BaseSource,
+        session_id: str | None, child_id: str | None, task_id: str | None,
+        write_scopes: list[str] | None,
+    ) -> WorktreeRecord:
         ensure_excluded(repo, "/.xsgent/")
         if base_source == "HEAD":
             base_commit = repo.run("rev-parse", "--verify", "HEAD").strip()
         else:
             base_commit = snapshot(repo, f"xsgent worktree base for {label}")
         wt_id = self._unique_id(label)
+        self._assert_writer_idle(wt_id)
         wt_path = repo.root / WORKTREE_DIR / wt_id
         branch = f"xsgent/{wt_id}"
         scopes = [_normalize_scope(s) for s in (write_scopes or []) if _normalize_scope(s)]
@@ -698,26 +890,57 @@ class WorktreeStore:
         self._save(record)
         return record
 
-    def mark_pending_settlement(self, wt_id: str) -> WorktreeRecord:
+    def mark_pending_settlement(
+        self, wt_id: str, *, writer_generation: int | None = None,
+    ) -> WorktreeRecord:
         """Persist a fail-closed marker when a branch writer has not settled."""
         repo = self._require_repo()
         with self._workspace_apply_lock(repo):
             record = self.resolve(wt_id)
+            lease = self.writer_lease(record.id)
+            if writer_generation is not None and (
+                lease is None or lease.fencing_generation != writer_generation
+            ):
+                raise WorktreeError(ERR_BAD_STATE, "旧写者不得隔离新代际工作树")
+            # An old continuation without its own generation cannot mutate
+            # another active process's lease. Its durable marker already blocks.
+            if lease is not None and writer_generation is not None:
+                self._writer_manager(repo).transition_phase(
+                    self._writer_scope(record.id), fencing_generation=writer_generation,
+                    new_phase="pending_settlement", recovery_reason="branch_writers_unsettled",
+                )
+            elif self._lease_blocked(lease):
+                raise WorktreeError(ERR_BAD_STATE, "存在其他未结算写者")
             record.state = "pending_settlement"
             record.last_error = "branch writers may still be active; manual reconciliation required"
             self._save(record)
             return record
 
     def pending_settlement_ids(self) -> set[str]:
-        return {record.id for record in self._all_records() if record.state == "pending_settlement"}
+        blocked = set()
+        for record in self._all_records():
+            try:
+                if (
+                    record.state in ("pending_settlement", "recovery_required", "merging")
+                    or self._lease_blocked(self.writer_lease(record.id))
+                ):
+                    blocked.add(record.id)
+            except WorktreeError:
+                blocked.add(record.id)
+        return blocked
 
     def reopen(self, wt_id: str) -> WorktreeRecord:
         """把 committed/conflict 的 worktree 重新置为 active，保留 base_commit 继续追改。"""
         with self._workspace_apply_lock(self._require_repo()):
             return self._reopen_locked(wt_id)
 
-    def _reopen_locked(self, wt_id: str) -> WorktreeRecord:
+    def _reopen_locked(
+        self, wt_id: str, *, owner_generation: int | None = None,
+    ) -> WorktreeRecord:
         record = self.resolve(wt_id)
+        self._assert_record_path(record)
+        if owner_generation is None:
+            self._assert_writer_idle(record.id)
         if record.state == "active":
             return record
         if record.state not in ("committed", "conflict", "merged"):
@@ -743,17 +966,27 @@ class WorktreeStore:
         return record
 
     def finish(
-        self, wt_id: str, message: str, *, auto_discard_empty: bool = True
+        self, wt_id: str, message: str, *, auto_discard_empty: bool = True,
+        expected_generation: int | None = None,
     ) -> WorktreeRecord:
         """提交 worktree 改动并算出统计/越界文件；无改动时按需自动回收为 discarded。"""
         with self._workspace_apply_lock(self._require_repo()):
+            if expected_generation is not None:
+                record = self.resolve(wt_id)
+                lease = self.writer_lease(record.id)
+                if lease is None or lease.fencing_generation != expected_generation:
+                    raise WorktreeError(ERR_BAD_STATE, "旧写者不得提交新代际工作树")
             return self._finish_locked(wt_id, message, auto_discard_empty=auto_discard_empty)
 
     def _finish_locked(
         self, wt_id: str, message: str, *, auto_discard_empty: bool,
+        owner_generation: int | None = None,
     ) -> WorktreeRecord:
         record = self.resolve(wt_id)
-        if record.state == "pending_settlement":
+        self._assert_record_path(record)
+        if owner_generation is None:
+            self._assert_writer_idle(record.id)
+        if record.state in ("pending_settlement", "recovery_required", "merging"):
             raise WorktreeError(
                 ERR_BAD_STATE, "worktree 尚有待结算写者，禁止 finish",
                 next_action="先人工核对后台写者及工作树事实，不自动清除标记",
@@ -865,9 +1098,30 @@ class WorktreeStore:
             record.lines_deleted = deleted
         all_records = self._all_records()
         dirty_overlaps, sibling_overlaps = self._compute_overlaps(record, repo, all_records)
-        applicable: bool | None = False if record.state == "pending_settlement" else None
+        writer_phase = None
+        writer_generation = None
+        writer_run_id = None
+        writer_blocked = False
+        if repo is not None:
+            try:
+                lease = self.writer_lease(record.id)
+                if lease is not None:
+                    writer_phase = lease.phase
+                    writer_generation = lease.fencing_generation
+                    writer_run_id = lease.run_id
+                writer_blocked = self._lease_blocked(lease)
+            except WorktreeError:
+                writer_blocked = True
+                writer_phase = "recovery_required"
+        applicable: bool | None = (
+            False if record.state in ("pending_settlement", "recovery_required", "merging")
+            or writer_blocked else None
+        )
         conflicts: list[str] = []
-        if check_applicable and repo is not None and record.state in ("committed", "conflict"):
+        if (
+            check_applicable and not writer_blocked and repo is not None
+            and record.state in ("committed", "conflict")
+        ):
             if self._branch_exists(repo, record.branch):
                 applicable, _, conflicts, _ = self._check_apply(record, repo)
             else:
@@ -877,6 +1131,10 @@ class WorktreeStore:
         )
         return {
             **record.to_dict(),
+            "writer_phase": writer_phase,
+            "writer_generation": writer_generation,
+            "writer_run_id": writer_run_id,
+            "writer_blocked": writer_blocked,
             "dirty_overlaps": dirty_overlaps,
             "sibling_overlaps": sibling_overlaps,
             "applicable": applicable,
@@ -1035,6 +1293,8 @@ class WorktreeStore:
         repo = self._require_repo()
         with self._workspace_apply_lock(repo):
             record = self.resolve(ref)
+            self._assert_record_path(record)
+            self._assert_writer_idle(record.id)
             if record.state not in ("committed", "conflict"):
                 raise WorktreeError(
                     ERR_BAD_STATE,
@@ -1042,6 +1302,8 @@ class WorktreeStore:
                     next_action="等待任务完成或先 finish 后再 apply",
                     data={"id": record.id, "state": record.state},
                 )
+            if self.writer_lease(record.id) is not None and record.head_commit is not None:
+                self.candidate_writer_generation(record.id, record.head_commit)
             if not self._branch_exists(repo, record.branch):
                 record.state = "broken"
                 record.last_error = f"分支 {record.branch} 不存在"
@@ -1388,6 +1650,7 @@ class WorktreeStore:
         )
 
     def _remove_git_objects(self, record: WorktreeRecord, *, keep_branch: bool) -> None:
+        self._assert_record_path(record)
         repo = self._find_repo_optional()
         if repo is None:
             return
@@ -1406,7 +1669,9 @@ class WorktreeStore:
 
     def _rm_locked(self, ref: str, *, force: bool, keep_branch: bool) -> dict[str, Any]:
         record = self.resolve(ref)
-        if record.state == "pending_settlement":
+        self._assert_record_path(record)
+        self._assert_writer_idle(record.id)
+        if record.state in ("pending_settlement", "recovery_required", "merging"):
             raise WorktreeError(
                 ERR_BAD_STATE, "存在待结算写者，禁止删除 worktree（包括 force）",
                 next_action="人工核对现场后执行恢复",
@@ -1452,7 +1717,12 @@ class WorktreeStore:
         for rec in records:
             wt_path = Path(rec.path).resolve()
             known_dirs.add(str(wt_path))
-            if rec.state == "pending_settlement":
+            if rec.state in ("pending_settlement", "recovery_required", "merging"):
+                continue
+            try:
+                self._assert_record_path(rec)
+                self._assert_writer_idle(rec.id)
+            except WorktreeError:
                 continue
             dir_exists = wt_path.is_dir()
             branch_exists = self._branch_exists(repo, rec.branch)
@@ -1487,7 +1757,11 @@ class WorktreeStore:
                 if not child.is_dir():
                     continue
                 resolved = str(child.resolve())
-                if resolved in known_dirs:
+                if resolved in known_dirs or self.meta_path(child.name).exists():
+                    continue
+                try:
+                    self._assert_writer_idle(child.name)
+                except WorktreeError:
                     continue
                 actions.append({"id": child.name, "state": "orphan", "reason": "orphan_dir"})
                 if not dry_run:

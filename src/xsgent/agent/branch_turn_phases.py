@@ -64,6 +64,7 @@ class BranchTurnContext:
     effective_timeout: float
     requested_timeout: float | None
     is_verifier: bool
+    writer_generation: int | None = None
 
 
 @dataclass
@@ -131,17 +132,18 @@ async def prepare_branch_turn(
         agent._registry, spec=expert, allowed_mcp=allowed_mcp
     )
     handoff_root: Path = agent._registry.root
+    writer_generation = None
+    handle.writer_generation = None
     if handle.worktree_id and agent._registry.remote is None:
         try:
-            wt_rec = await asyncio.to_thread(agent._worktree_store.reopen, handle.worktree_id)
-            engine.record_worktree_state(handle, run_id, wt_rec.state)
+            # Only inspect the checkout now. Acquire the durable run lease at
+            # the last preparation step, so setup failures do not leave a writer.
+            wt_rec = await asyncio.to_thread(agent._worktree_store.resolve, handle.worktree_id)
             handoff_root = wt_rec.to_worktree().path
             child_registry = child_registry.fork(
                 root=subpath_in_worktree(wt_rec.to_worktree(), agent._registry.root)
             )
         except WorktreeError as exc:
-            # 绝不能静默退回主干目录执行：worktree 丢失时应明确失败。
-            engine.record_worktree_state(handle, run_id, "broken", persist=True)
             return BranchTurnResult(status="failed", answer="", error=f"worktree 不可用：{exc}")
 
     notes, child_mcp_notes = agent._build_branch_notes(
@@ -213,6 +215,44 @@ async def prepare_branch_turn(
                 f"（{int(total.total_tokens)}/{verifier_token_limit}），已 fail-closed 熔断"
             )
 
+    if handle.worktree_id and agent._registry.remote is None:
+        if not run_id:
+            await child_agent.aclose()
+            return BranchTurnResult(status="failed", answer="", error="缺少写者 run identity")
+        acquire_task = asyncio.create_task(asyncio.to_thread(
+            agent._worktree_store.acquire_writer_run, handle.worktree_id,
+            session_id=child.id, branch_id=snap.branch_id, run_id=run_id,
+        ))
+        try:
+            wt_rec, lease = await asyncio.shield(acquire_task)
+        except asyncio.CancelledError:
+            # A cancelled asyncio await cannot stop a running Git/lease worker
+            # thread. The branch must not claim trustworthy settlement.
+            engine.mark_pending_settlement(handle, run_id)
+            try:
+                wt_rec, lease = await asyncio.shield(acquire_task)
+                handle.writer_generation = lease.fencing_generation
+                await engine.persist_pending_settlement(handle, run_id)
+            except (asyncio.CancelledError, Exception):
+                # The durable prepared/running lease (if written) prevents
+                # another writer even when this cleanup is interrupted again.
+                pass
+            raise
+        except WorktreeError as exc:
+            # Busy/unknown is not a broken checkout. Never overwrite another
+            # writer's durable state, and never fall back to the trunk.
+            with contextlib.suppress(WorktreeError):
+                current = await asyncio.to_thread(
+                    agent._worktree_store.resolve, handle.worktree_id,
+                )
+                engine.record_worktree_state(handle, run_id, current.state, persist=True)
+            with contextlib.suppress(Exception):
+                await child_agent.aclose()
+            return BranchTurnResult(status="failed", answer="", error=f"worktree 不可用：{exc}")
+        writer_generation = lease.fencing_generation
+        handle.writer_generation = writer_generation
+        engine.record_worktree_state(handle, run_id, wt_rec.state)
+
     child.on_branch_usage = _record_child_usage
     return BranchTurnContext(
         child=child,
@@ -226,6 +266,7 @@ async def prepare_branch_turn(
         effective_timeout=effective_timeout,
         requested_timeout=requested_timeout,
         is_verifier=is_verifier,
+        writer_generation=writer_generation,
     )
 
 
@@ -617,16 +658,18 @@ async def finalize_branch_turn(
         if (
             current_run
             and handle.worktree_id
-            and not snap.verify
+            and ctx.writer_generation is not None
             and agent._registry.remote is None
             and not handoff.pending_settlement
         ):
             finish_task = asyncio.create_task(asyncio.to_thread(
-                agent._worktree_store.finish,
+                agent._worktree_store.settle_writer_run,
                 handle.worktree_id,
-                f"branch {snap.branch_id}: {snap.description}",
+                ctx.writer_generation,
+                message=f"branch {snap.branch_id}: {snap.description}",
                 auto_discard_empty=(
-                    outcome.completed_run and outcome.status == "completed" and not snap.keep_alive
+                    outcome.completed_run and outcome.status == "completed"
+                    and (snap.verify or not snap.keep_alive)
                 ),
             ))
             try:

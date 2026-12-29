@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import shutil
 import uuid
 from collections.abc import Callable, Sequence
@@ -49,7 +51,7 @@ from xsgent.agent.toolchain.isolation import (
 )
 from xsgent.agent.toolchain.runner import CheckRunner
 from xsgent.agent.toolchain.task_contract import TaskContract, acceptance_items_of
-from xsgent.agent.worktrees import atomic_write_json
+from xsgent.agent.worktrees import WorktreeError, WorktreeStore, atomic_write_json
 
 if TYPE_CHECKING:
     from xsgent.agent.tools import ToolContext
@@ -449,6 +451,8 @@ class RoundCandidate(BaseModel):
     task_id: str
     candidate_commit: str
     applied_commit: str | None = None
+    writer_generation: int | None = None
+    contract_digest: str | None = None
     rebuilt: bool = False
 
 
@@ -496,6 +500,23 @@ class QueueRound(BaseModel):
     failure: AcceptanceFailure | None = None
     reproduction: MinimalReproduction | None = None
     observed_at: str = ""
+    verify_digest: str | None = None
+
+
+def _canonical_digest(data: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        data, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+
+def _contract_digest(contract: TaskContract) -> str:
+    return _canonical_digest(contract.model_dump(mode="json"))
+
+
+def _round_digest(round_record: QueueRound) -> str:
+    # Binds exact candidate commits, scope/acceptance contracts, generations and
+    # actual checks to the combo. This is consistency evidence, not a signature.
+    return _canonical_digest(round_record.model_dump(mode="json", exclude={"verify_digest"}))
 
 
 class QueueCandidate(BaseModel):
@@ -505,6 +526,7 @@ class QueueCandidate(BaseModel):
     candidate_commit: str
     state: CandidateState = "queued"
     worktree_id: str | None = None
+    writer_generation: int | None = None
     changed_files: list[str] = Field(default_factory=list)
     out_of_scope_files: list[str] = Field(default_factory=list)
     submission_notes: list[str] = Field(default_factory=list)
@@ -676,7 +698,7 @@ class MergeQueue:
         self._lock_path = self.queue_path.with_suffix(".lock")
         repo = self._repo()
         ensure_excluded(repo, "/.xsgent/")
-        with self._queue_lock():
+        with self._queue_lock(), self._workspace_lifecycle_lock(repo):
             if self.queue_path.exists():
                 self.state = self._load_state()
                 self.target_ref = self.state.target_ref
@@ -712,6 +734,17 @@ class MergeQueue:
                 )
             yield
 
+    @contextlib.contextmanager
+    def _workspace_lifecycle_lock(self, repo: Repo):
+        try:
+            with WorktreeStore(self.root)._workspace_apply_lock(repo):
+                yield
+        except WorktreeError as exc:
+            raise MergeQueueError(
+                ERR_QUEUE_DELIVERY_BLOCKED, str(exc),
+                next_action="人工核对工作树所有权与状态",
+            ) from exc
+
     def _reload_state(self) -> None:
         # 已持有队列锁，磁盘为唯一真相源；时间戳不能用来区分相邻原子写。
         self.state = self._load_state()
@@ -727,6 +760,20 @@ class MergeQueue:
         combo_commit = intent.get("combo_commit")
         intent_tasks = list(intent.get("tasks") or [])
         op_id = intent.get("operation_id")
+        dirty = repo.run("status", "--porcelain", "-uall", isolate=True).strip()
+        changed = any(
+            tid not in self.state.candidates
+            or not self._candidate_writer_valid(self.state.candidates[tid])
+            for tid in intent_tasks
+        )
+        if dirty or changed:
+            intent["status"] = "unknown_conflict"
+            intent["observed_target_head"] = target_head
+            intent["recovery_reason"] = (
+                "target_workspace_not_clean" if dirty else "candidate_writer_or_version_changed"
+            )
+            self._save()
+            return True
         if combo_commit and target_head == combo_commit:
             verified = next(
                 (
@@ -752,12 +799,26 @@ class MergeQueue:
                 else {}
             )
             if (
-                not expected
+                verified is None
+                or not expected
                 or not op_id
                 or len(intent_tasks) != len(expected)
                 or set(intent_tasks) != set(expected)
                 or intent.get("candidate_commits") != expected
                 or intent.get("applied_commits") != applied
+                or (
+                    intent.get("verify_digest") is not None
+                    and (
+                        intent["verify_digest"] != verified.verify_digest
+                        or verified.verify_digest != _round_digest(verified)
+                    )
+                )
+                or (
+                    any(rc.writer_generation is not None for rc in verified.candidates)
+                    and intent.get("writer_generations") != {
+                        rc.task_id: rc.writer_generation for rc in verified.candidates
+                    }
+                )
                 or any(
                     tid not in self.state.candidates
                     or self.state.candidates[tid].candidate_commit != commit
@@ -862,7 +923,10 @@ class MergeQueue:
             if (
                 candidate.state == "passed"
                 and candidate.verified_target_head is not None
-                and candidate.verified_target_head != target_head
+                and (candidate.verified_target_head != target_head or not any(
+                    r.round == candidate.verified_round and r.verify_digest
+                    and r.verify_digest == _round_digest(r) for r in self.state.rounds
+                ))
             ):
                 old_head = candidate.verified_target_head
                 candidate.state = "stale"
@@ -903,7 +967,7 @@ class MergeQueue:
         worktree_id: str | None = None,
     ) -> QueueCandidate:
         """把任务候选加入队列，并记录写入范围核对结果。"""
-        with self._queue_lock():
+        with self._queue_lock(), self._workspace_lifecycle_lock(self._repo()):
             self._reload_state()
             repo = self._repo()
             self._reconcile_pending_delivery(repo, self.resolve_target_head())
@@ -916,9 +980,27 @@ class MergeQueue:
             return self._enqueue_unlocked(contract, candidate_commit, worktree_id=worktree_id)
 
     def _pending_worktrees(self) -> set[str]:
-        from xsgent.agent.worktrees import WorktreeStore
-
         return WorktreeStore(self.root).pending_settlement_ids()
+
+    def _candidate_writer_generation(self, worktree_id: str | None, commit: str) -> int | None:
+        if not worktree_id:
+            return None
+        try:
+            return WorktreeStore(self.root).candidate_writer_generation(worktree_id, commit)
+        except (WorktreeError, GitStateError, OSError) as exc:
+            raise MergeQueueError(
+                ERR_QUEUE_DELIVERY_BLOCKED, f"候选工作树版本或写者无法核对：{exc}",
+                next_action="重新核对并提交当前工作树候选",
+            ) from exc
+
+    def _candidate_writer_valid(self, candidate: QueueCandidate) -> bool:
+        try:
+            generation = self._candidate_writer_generation(
+                candidate.worktree_id, candidate.candidate_commit,
+            )
+            return generation == candidate.writer_generation
+        except MergeQueueError:
+            return False
 
     def _enqueue_unlocked(
         self,
@@ -941,6 +1023,7 @@ class MergeQueue:
                 f"无法解析候选提交：{candidate_commit}",
                 next_action="传入提交哈希或引用（如 worktree 分支）",
             ) from exc
+        generation = self._candidate_writer_generation(worktree_id, resolved)
         comments: list[str] = []
         changed_files: list[str] = []
         out_of_scope: list[str] = []
@@ -967,6 +1050,7 @@ class MergeQueue:
             candidate_commit=resolved,
             state="queued",
             worktree_id=worktree_id,
+            writer_generation=generation,
             changed_files=changed_files,
             out_of_scope_files=out_of_scope,
             submission_notes=comments,
@@ -1060,9 +1144,12 @@ class MergeQueue:
             self._pending_worktrees() if any(c.worktree_id for c in candidates.values()) else set()
         )
         for candidate in candidates.values():
-            if candidate.worktree_id in pending_worktrees and candidate.state != "delivered":
+            if candidate.state != "delivered" and (
+                candidate.worktree_id in pending_worktrees
+                or not self._candidate_writer_valid(candidate)
+            ):
                 candidate.state = "blocked"
-                candidate.blocking_reason = "候选工作树尚有待结算写者"
+                candidate.blocking_reason = "候选工作树尚有待结算写者或版本已变化"
         memo: dict[str, tuple[bool, list[str], list[str]]] = {}
         ready: list[str] = []
         for tid in sorted(candidates):
@@ -1382,7 +1469,8 @@ class MergeQueue:
         with self._queue_lock():
             self._reload_state()
             repo = self._repo()
-            self._reconcile_pending_delivery(repo, self.resolve_target_head())
+            with self._workspace_lifecycle_lock(repo):
+                self._reconcile_pending_delivery(repo, self.resolve_target_head())
             if self.state.pending_delivery:
                 raise MergeQueueError(
                     ERR_QUEUE_DELIVERY_BLOCKED,
@@ -1500,6 +1588,8 @@ class MergeQueue:
                 task_id=tid,
                 candidate_commit=candidates[tid].candidate_commit,
                 applied_commit=build.applied.get(tid),
+                writer_generation=candidates[tid].writer_generation,
+                contract_digest=_contract_digest(candidates[tid].contract),
                 rebuilt=rebuilt,
             )
             for tid in combo_ids
@@ -1588,6 +1678,18 @@ class MergeQueue:
         try:
             try:
                 outcome = await runner.run(request)
+                if outcome.passed:
+                    combo_repo = Repo(combo_path)
+                    actual_combo, dirty_combo = await asyncio.to_thread(
+                        lambda: (
+                            combo_repo.run("rev-parse", "--verify", "HEAD", isolate=True).strip(),
+                            combo_repo.run("status", "--porcelain", "-uall", isolate=True).strip(),
+                        )
+                    )
+                    if actual_combo != combo_commit or dirty_combo:
+                        raise GitStateError("验收期间组合工作树变化，不能复用原提交的验收结论")
+                    if not all(self._candidate_writer_valid(candidates[tid]) for tid in combo_ids):
+                        raise GitStateError("验收期间候选工作树写者或版本变化，必须重新验收")
             except Exception as exc:
                 message = f"验收执行异常：{type(exc).__name__}: {exc}"
                 outcome = AcceptanceOutcome(
@@ -1668,6 +1770,7 @@ class MergeQueue:
                 scheduler_action=action,
                 observed_at=now,
             )
+            round_record.verify_digest = _round_digest(round_record)
             for tid in combo_ids:
                 cand = candidates[tid]
                 cand.state = "passed"
@@ -1867,7 +1970,8 @@ class MergeQueue:
             self._pending_worktrees() if any(c.worktree_id for c in cands) else set()
         )
         pending_tasks = [
-            c.contract.task_id for c in cands if c.worktree_id in pending_worktrees
+            c.contract.task_id for c in cands
+            if c.worktree_id in pending_worktrees or not self._candidate_writer_valid(c)
         ]
         if pending_tasks:
             return DeliveryReport(
@@ -2076,6 +2180,8 @@ class MergeQueue:
             if (
                 cand is None
                 or cand.candidate_commit != rc.candidate_commit
+                or cand.writer_generation != rc.writer_generation
+                or rc.contract_digest != _contract_digest(cand.contract)
                 or (
                     cand.verified_round is not None
                     and cand.verified_round != round_record.round
@@ -2109,6 +2215,19 @@ class MergeQueue:
                     + "、".join(sorted(mismatched_commits))
                     + "）；请重新运行 merge_queue_process"
                 ),
+            )
+
+        if (
+            not round_record.verify_digest
+            or round_record.verify_digest != _round_digest(round_record)
+        ):
+            return DeliveryReport(
+                ready=False, consistent=False, mode="blocked", target_ref=self.target_ref,
+                actual_target_head=actual_head, verified_target_head=verified_target,
+                verified_combo_commit=combo_commit, tasks=selected,
+                merge_permission=merge_permission,
+                test_report={"passed": False, "error": "verify_digest_stale"},
+                message="验收证据摘要缺失或变化，必须重新验收",
             )
 
         if self._resolve(repo, combo_commit) != combo_commit:
@@ -2217,7 +2336,7 @@ class MergeQueue:
         默认没有合并权限：只交付补丁、测试报告与剩余风险，不修改目标分支、不 push。
         显式 ``merge_permission=True`` 且目标为当前干净检出的分支时才尝试快进合并。
         """
-        with self._queue_lock():
+        with self._queue_lock(), self._workspace_lifecycle_lock(self._repo()):
             self._reload_state()
             repo = self._repo()
             actual_head = self.resolve_target_head()
@@ -2276,20 +2395,33 @@ class MergeQueue:
                             "tasks": list(plan.selected),
                             "candidate_commits": dict(test_report["candidate_commits"]),
                             "applied_commits": dict(applied_commits),
+                            "writer_generations": {
+                                c.task_id: c.writer_generation for c in plan.candidates
+                            },
+                            "verify_digest": plan.round_record.verify_digest,
                             "merge_permission": True,
                             "created_at": _now(),
                         }
                         self._save()
                         try:
+                            if (
+                                self.resolve_target_head() != plan.actual_head
+                                or repo.run("status", "--porcelain", "-uall", isolate=True).strip()
+                                or not all(self._candidate_writer_valid(c) for c in plan.candidates)
+                            ):
+                                raise GitStateError("交付前版本或写者已变化，拒绝执行快进")
                             repo.run("merge", "--ff-only", plan.combo_commit, isolate=True)
                         except GitStateError as exc:
                             remaining_risks.append(f"快进命令异常，重新核对实际 HEAD：{exc}")
                         # 即使命令异常，也可能已经修改引用；不能提前删除事务凭据。
                         new_head = self.resolve_target_head()
-                        if new_head == plan.combo_commit:
+                        clean_after = not repo.run(
+                            "status", "--porcelain", "-uall", isolate=True
+                        ).strip()
+                        if new_head == plan.combo_commit and clean_after:
                             merged = True
                             mode = "merge"
-                        elif new_head == plan.actual_head:
+                        elif new_head == plan.actual_head and clean_after:
                             self.state.pending_delivery = None
                             remaining_risks.append("目标 HEAD 未改变，回退为补丁交付")
                         else:
