@@ -163,6 +163,11 @@ const layout = new Layout(centerStage, {
   key: "layout-center",
   onActivate(pane) {
     if (pane.type === "chat" && pane.instance !== activeChat) {
+      // Focus can switch sessions without calling ChatPane.open (split/tab
+      // layout). The previous pane must not keep an invisible microphone alive.
+      if (activeChat?.speech?.run || activeChat?.session !== pane.instance.session) {
+        activeChat?.speech?.cancel();
+      }
       activeChat = pane.instance;
       applyActive(true);
     }

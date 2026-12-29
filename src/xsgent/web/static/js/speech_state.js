@@ -89,13 +89,13 @@ export function onDraftChanged(state, currentDraft) {
  * @returns {SpeechDictationState}
  */
 export function onSpeechPartial(state, { recordingId, itemId, text }) {
-  if (state.recordingId !== recordingId || !itemId) {
+  if (!recordingId || state.recordingId !== recordingId || !itemId || typeof text !== "string") {
     return state;
   }
   if (state.phase !== "recording" && state.phase !== "stopping") {
     return state;
   }
-  const existing = state.segments[itemId];
+  const existing = Object.hasOwn(state.segments, itemId) ? state.segments[itemId] : undefined;
   if (existing && existing.finalized) {
     return state; // 忽略迟到 partial
   }
@@ -116,13 +116,13 @@ export function onSpeechPartial(state, { recordingId, itemId, text }) {
  * @returns {SpeechDictationState}
  */
 export function onSpeechFinal(state, { recordingId, itemId, text }) {
-  if (state.recordingId !== recordingId || !itemId) {
+  if (!recordingId || state.recordingId !== recordingId || !itemId || typeof text !== "string") {
     return state;
   }
   if (state.phase !== "recording" && state.phase !== "stopping") {
     return state;
   }
-  const existing = state.segments[itemId];
+  const existing = Object.hasOwn(state.segments, itemId) ? state.segments[itemId] : undefined;
   if (existing && existing.finalized) {
     return state; // 忽略重复定稿
   }
@@ -157,20 +157,31 @@ export function getFinalizedText(state) {
 }
 
 /**
+ * A local stop request is required before a normal closed event may auto-insert.
+ * @param {SpeechDictationState} state
+ * @param {string} recordingId
+ * @returns {SpeechDictationState}
+ */
+export function requestSpeechStop(state, recordingId) {
+  if (state.recordingId !== recordingId || state.phase !== "recording") return state;
+  return { ...state, phase: "stopping" };
+}
+
+/**
  * 正常停止收到 closed 后决定：自动插入一次还是保留预览供手动插入。
  * @param {SpeechDictationState} state
  * @param {{ recordingId: string, reason: string, finalText?: string }} evt
  * @returns {{ state: SpeechDictationState, autoInsertText: string }}
  */
 export function onSpeechClosed(state, { recordingId, reason, finalText }) {
-  if (state.recordingId !== recordingId) {
+  if (!recordingId || state.recordingId !== recordingId) {
     return { state, autoInsertText: "" };
   }
   const resolvedText = (finalText || getFinalizedText(state)).trim();
   if (reason === "cancelled") {
     return { state: createSpeechState(), autoInsertText: "" };
   }
-  if (reason === "completed" && resolvedText && !state.draftEditedDuringRecording) {
+  if (reason === "completed" && state.phase === "stopping" && resolvedText && !state.draftEditedDuringRecording) {
     return { state: createSpeechState(), autoInsertText: resolvedText };
   }
   return {
@@ -188,16 +199,17 @@ export function onSpeechClosed(state, { recordingId, reason, finalText }) {
  * @param {SpeechDictationState} state
  * @param {string} recordingId
  * @param {string} message
+ * @param {string} [finalText] Finalized-only text held by the bridge, if available.
  * @returns {SpeechDictationState}
  */
-export function onSpeechDisconnected(state, recordingId, message) {
-  if (state.recordingId !== recordingId) {
+export function onSpeechDisconnected(state, recordingId, message, finalText) {
+  if (!recordingId || state.recordingId !== recordingId) {
     return state;
   }
   return {
     ...createSpeechState(),
     phase: "error",
-    pendingManualText: getFinalizedText(state).trim(),
+    pendingManualText: (finalText || getFinalizedText(state)).trim(),
     error: message || "语音连接意外断开",
   };
 }

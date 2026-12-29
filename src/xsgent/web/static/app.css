@@ -5333,3 +5333,15 @@ dialog.audit-export-dialog { max-height: 90dvh; overflow: auto; }
 .audit-export-list { max-height: 280px; overflow: auto; }
 .audit-export-row { display: grid; gap: 4px; padding: 6px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .audit-export-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+/* 0045 dictation: bounded preview, independent of the editable composer. */
+.speech-mic.recording { color: var(--red); border-color: var(--red); }
+.speech-dictation { border-bottom: 1px solid var(--line); padding: 4px 0 8px; margin-bottom: 6px; }
+.speech-dictation[hidden], .speech-dictation [hidden] { display: none; }
+.speech-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.speech-status { font-size: .85em; color: var(--dim); flex: 1 1 120px; overflow-wrap: anywhere; }
+.speech-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 7em; overflow: auto; padding-top: 4px; }
+.speech-action { min-height: 26px; font-size: .85em; padding: 0 7px; }
+@media (max-width: 900px) {
+  .composer-bar .speech-mic { width: 28px; min-height: 30px; }
+}

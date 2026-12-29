@@ -1,66 +1,41 @@
-/**
- * 0045 实时语音采集 AudioWorkletProcessor：
- * - 多声道混为单声道；
- * - 按浏览器实际硬件 sampleRate（兼容 48kHz / 44.1kHz / 16kHz）动态线性重采样至 16kHz；
- * - 输出 80ms（1280 采样点 / 2560 字节）PCM16 小端分片，保留静音以支持服务端自动断句。
- */
+/** 0045 browser microphone capture. The pure framer handles hardware sample
+ * rates, interpolation, PCM16 LE quantization and a once-only exact tail. */
+import { SpeechPcm16Framer } from "./speech_pcm.js";
 
-const TARGET_SAMPLE_RATE = 16000;
-const CHUNK_SAMPLES = 1280; // 80ms @ 16kHz
+const MAX_UNACKNOWLEDGED_BYTES = 512 * 1024;
 
 class SpeechPcm16Processor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._buffer = new Int16Array(CHUNK_SAMPLES);
-    this._offset = 0;
-    this._phase = 0;
+    this.unacknowledged = 0;
+    this.failed = false;
+    this.finished = false;
+    this.framer = new SpeechPcm16Framer(sampleRate, (frame) => {
+      if (this.failed) return;
+      if (this.unacknowledged + frame.byteLength > MAX_UNACKNOWLEDGED_BYTES) {
+        this.failed = true;
+        this.port.postMessage({ type: "overflow" });
+        return;
+      }
+      this.unacknowledged += frame.byteLength;
+      this.port.postMessage(frame, [frame]);
+    });
+    this.port.onmessage = ({ data }) => {
+      if (data?.type === "ack" && Number.isInteger(data.bytes) && data.bytes > 0) {
+        this.unacknowledged = Math.max(0, this.unacknowledged - data.bytes);
+      } else if (data?.type === "flush" && !this.finished && !this.failed) {
+        this.finished = true;
+        const samples = this.framer.flush();
+        // MessagePort ordering guarantees all PCM frames precede this ACK.
+        if (!this.failed) this.port.postMessage({ type: "flushed", samples });
+      }
+    };
   }
 
-  /**
-   * @param {Float32Array[][]} inputs
-   * @returns {boolean}
-   */
   process(inputs) {
-    const input = inputs[0];
-    if (!input || input.length === 0) {
-      return true;
-    }
-    const ch0 = input[0];
-    if (!ch0 || ch0.length === 0) {
-      return true;
-    }
-    const channels = input.length;
-    const frames = ch0.length;
-    const ratio = sampleRate / TARGET_SAMPLE_RATE;
-
-    // 单声道混合
-    const mono = new Float32Array(frames);
-    for (let i = 0; i < frames; i++) {
-      let sum = 0;
-      for (let c = 0; c < channels; c++) {
-        sum += input[c][i] || 0;
-      }
-      mono[i] = sum / channels;
-    }
-
-    // 线性重采样至 16kHz 并量化为 PCM16 小端
-    let pos = this._phase;
-    while (pos < frames) {
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = mono[idx];
-      const s1 = idx + 1 < frames ? mono[idx + 1] : s0;
-      const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-      this._buffer[this._offset++] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-      if (this._offset >= CHUNK_SAMPLES) {
-        const out = new Int16Array(this._buffer);
-        this.port.postMessage(out.buffer, [out.buffer]);
-        this._offset = 0;
-      }
-      pos += ratio;
-    }
-    this._phase = pos - frames;
-    return true;
+    // Audio graph remains silent; only input frames are transferred to main.
+    if (!this.finished && !this.failed) this.framer.push(inputs[0]);
+    return true; // keep the port alive through final flush/ACK and caller cleanup
   }
 }
 

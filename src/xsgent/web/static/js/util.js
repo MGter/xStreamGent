@@ -20,6 +20,7 @@ export function h(spec, props = {}, ...children) {
 
 // 图标：24×24 线条图形，颜色随文字；只用在按钮里，文字说明由按钮的 title / aria-label 给出。
 const ICONS = {
+  mic: "M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3zM5 10v1a7 7 0 0 0 14 0v-1M12 18v4M9 22h6",
   plus: "M12 5v14M5 12h14", close: "M6 6l12 12M18 6L6 18", check: "M5 12.5l4.5 4.5L19 7.5", more: "M5 12h.01M12 12h.01M19 12h.01",
   up: "M12 19V5M6 11l6-6 6 6", down: "M12 5v14M6 13l6 6 6-6", back: "M19 12H5M11 6l-6 6 6 6", chevron: "M7 10l5 5 5-5",
   chat: "M4 5h16v11H10l-5 4v-4H4z", sessions: "M4 6h16M4 12h16M4 18h10", folder: "M3 6h6l2 2h10v11H3z", file: "M6 3h8l4 4v14H6zM14 3v4h4",

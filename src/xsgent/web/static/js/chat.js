@@ -16,6 +16,7 @@ import {
   shouldAcceptResyncSnapshot,
 } from "./chat_state.js";
 import { PERMISSION_PRESETS, buildPermissionPanelState, permissionNetworkLabel } from "./permission_view.js";
+import { SpeechController } from "./speech_controller.js";
 import { $, attempt, codeView, copyText, diffView, formatElapsed, formatSize, h, icon, iconButton, keyLabel, localLinkCandidate, markdown, openMenu, saveFile, store, toast } from "./util.js";
 import { bindLocalMarkdownImages, markFileRef, openImageLightbox } from "./viewer.js";
 import { renderWelcome, unmountWelcome } from "./welcome.js";
@@ -1147,6 +1148,18 @@ export class ChatPane {
       },
     });
     this.prompt = h("textarea.prompt", { rows: 1, "data-hint": "panel.chat", ariaLabel: "输入消息" });
+    this.speech = new SpeechController({
+      api,
+      getSession: () => this.session,
+      getDraft: () => this.prompt.value,
+      getCursor: () => this.prompt.selectionStart ?? this.prompt.value.length,
+      canRecord: () => this._speechOpening || !this.session || !this.meta ? "请先打开一个会话。" :
+        this.meta.archived ? "会话已归档，请先恢复。" : "",
+      // A temporary slash-menu draft might hide the user's original text.
+      // Hold a manual preview instead of silently changing that command.
+      canAutoInsert: () => !this.meta?.archived && !(this.prompt.value === "/" && this.beforeSlash),
+      insert: (text, cursor) => this.insertSpeechText(text, cursor),
+    });
     this.model = h("button.chip.model", { type: "button", title: "切换本会话的模型", ariaLabel: "切换模型", onclick: () => this.pick("/model ", this.model) });
     this.effort = h("button.chip.effort", { type: "button", title: "切换本会话的思考强度（/effort）", onclick: () => this.pick("/effort ", this.effort) });
     this.permission = h("button.chip", { type: "button", "aria-haspopup": "dialog", ariaExpanded: "false", onclick: () => this.openPermissionPopover(this.permission) });
@@ -1192,10 +1205,10 @@ export class ChatPane {
     this.composerFoldRow = h("div.composer-fold-row", { hidden: true }, this.composerFoldBtn);
     this.promptMirror = h("div.prompt-mirror", { ariaHidden: "true" });
     this.promptWrap = h("div.prompt-wrap", {}, this.promptMirror, this.prompt);
-    this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.promptWrap, h("div.composer-bar", {},
+    this.composerBox = h("div.composer-box", {}, this.attachBar, this.composerFoldRow, this.speech.row, this.promptWrap, h("div.composer-bar", {},
       iconButton("slash", "命令", () => this.toggleCommands()),
       iconButton("paperclip", "添加文件或图片（也可直接粘贴或拖入）", () => this.fileInput.click()),
-      this.model, this.effort, this.permission,
+      this.speech.button, this.model, this.effort, this.permission,
       h("span.spacer"), this.composerQuickTools, this.stage, this.inject, this.freezeBtn, this.stop, this.send), this.fileInput);
     const form = h("form.composer", { onsubmit: (event) => { event.preventDefault(); this.submit("stage"); } }, this.composerMetaBar, this.composerBox);
     this.freezeBanner = h("div.freeze-banner", { hidden: true, role: "status" });
@@ -1622,6 +1635,7 @@ export class ChatPane {
   destroy() {
     ++this.openSeq; // invalidate all outstanding open/resync replies
     this.resyncing = null;
+    this.speech?.destroy();
     this._closePermissionPopover?.();
     if (this._onSkinChange) window.removeEventListener("xsgent:skin-change", this._onSkinChange);
       if (this._syncSuggestDwell) {
@@ -1658,6 +1672,8 @@ export class ChatPane {
     this._closePermissionPopover?.();
     const seq = ++this.openSeq;
     const previous = this.session;
+    this._speechOpening = id !== previous;
+    if (this._speechOpening) this.speech?.cancel();
     const leaveArgs = id && id !== previous ? this.leaving() : {};
     if (id) this.hooks.opening?.(this, id);
 
@@ -1728,7 +1744,10 @@ export class ChatPane {
         await this.#handleOpenError(error, id, fallback, seq);
       }
     } finally {
-      if (shouldAcceptOpenReply(this.openSeq, seq)) this.hooks.opening?.(this, "");
+      if (shouldAcceptOpenReply(this.openSeq, seq)) {
+        this._speechOpening = false;
+        this.hooks.opening?.(this, "");
+      }
     }
   }
 
@@ -1746,8 +1765,14 @@ export class ChatPane {
 
   async newSession(cwd = "") {
     const seq = ++this.openSeq;
-    const snapshot = await attempt(api.call("session.new", { cwd, session: this.session, ...this.leaving() }));
-    if (snapshot && shouldAcceptOpenReply(this.openSeq, seq)) this.showSnapshot(snapshot, { listDirty: true });
+    this._speechOpening = true;
+    this.speech?.cancel();
+    try {
+      const snapshot = await attempt(api.call("session.new", { cwd, session: this.session, ...this.leaving() }));
+      if (snapshot && shouldAcceptOpenReply(this.openSeq, seq)) this.showSnapshot(snapshot, { listDirty: true });
+    } finally {
+      if (shouldAcceptOpenReply(this.openSeq, seq)) this._speechOpening = false;
+    }
   }
 
   /** 服务端确认已缓存版本未变：仅同步元信息、活动状态与审批，不碰消息流 DOM。 */
@@ -1763,6 +1788,7 @@ export class ChatPane {
   }
 
   #commitState(next) {
+    if (this.session !== next.session) this.speech?.cancel();
     this.session = next.session;
     this.version = next.version;
     this.streamRev = next.streamRev;
@@ -1778,6 +1804,9 @@ export class ChatPane {
   }
 
   showSnapshot(snapshot, { previous = this.session, skipStash = false, listDirty = false } = {}) {
+    // A reconnect/resync of the same session must not overwrite a live draft
+    // with its older debounced copy while audio is still being captured.
+    if (this.speech?.run && this.meta && this.session === snapshot.meta?.id) this.#flushDraft();
     if (this.session && snapshot.meta?.id !== this.session) this._closePermissionPopover?.();
     if (!skipStash && this.session && this.session !== snapshot.meta.id && this.meta) {
       this.#stashCurrentSession();
@@ -2207,6 +2236,7 @@ export class ChatPane {
   }
 
   async fork(item) {
+    this.speech?.cancel();
     const snapshot = await attempt(this.call("session.fork", { item, ...this.leaving() }));
     if (!snapshot) return;
     this.showSnapshot(snapshot, { listDirty: true });
@@ -2794,6 +2824,7 @@ export class ChatPane {
     this.inject.hidden = !dual;
     this.send.hidden = running && (empty || dual);
     this.prompt.readOnly = archived;
+    if (archived && this.speech?.run) this.speech.cancel();
     this.prompt.placeholder = archived
       ? "会话已归档，请先恢复再运行"
       : running
@@ -3117,6 +3148,18 @@ export class ChatPane {
     this.onEdited();
   }
 
+  /** Voice dictation is plain draft insertion: never consume selections,
+   * clear beforeSlash or trigger submission. */
+  insertSpeechText(text, cursor) {
+    if (this.meta?.archived) return;
+    const at = Math.max(0, Math.min(this.prompt.value.length, cursor ?? this.prompt.value.length));
+    this.prompt.setRangeText(text, at, at, "end");
+    this.prompt.focus();
+    this.historyIndex = null;
+    this._pickedSuggestion = null;
+    this.onEdited();
+  }
+
   resetInput(rebuildHistory = true) {
     if (rebuildHistory) {
       this.history = [...this.nodes.values()].filter(({ item }) => item.kind === "user").map(({ item }) => item.text);
@@ -3125,6 +3168,7 @@ export class ChatPane {
     this.attachments = [];
     this.drawAttachments();
     this.prompt.value = store("draft:" + this.session) ?? "";
+    this.speech?.draftChanged();
     this.resize();
     this.drawSend();
     this.cycled = null;
@@ -3132,6 +3176,7 @@ export class ChatPane {
   }
 
   onEdited() {
+    this.speech?.draftChanged();
     this.pendingSubmit = null;
     this.resize();
     this.drawSend();
@@ -3182,6 +3227,7 @@ export class ChatPane {
     this.draftTimer = 0;
     this.prompt.value = this.cycled = /^\/\S+$/.test(value) ? value + " " : value;
     this.prompt.setSelectionRange(this.cycled.length, this.cycled.length);
+    this.speech?.draftChanged();
     this.drawSend();
     this.resize();
     store("draft:" + this.session, this.prompt.value);
@@ -3193,6 +3239,7 @@ export class ChatPane {
     if (!this.prompt.value || (this.cycled !== null && items.includes(this.cycled))) {
       if (!items.length) return;
       this.prompt.value = this.cycled = items[(items.indexOf(this.cycled) + 1) % items.length];
+      this.speech?.draftChanged();
       this.drawSend();
       this.resize();
     } else if (this.menu.length) {
@@ -3210,6 +3257,7 @@ export class ChatPane {
     if (next < 0) return true;
     this.historyIndex = next >= this.history.length ? null : next;
     this.prompt.value = this.historyIndex === null ? this.draft : this.history[this.historyIndex];
+    this.speech?.draftChanged();
     this.drawSend();
     this.resize();
     return true;
