@@ -1984,6 +1984,7 @@ def audit_export(
             raw_multi,
             profile=effective_profile,  # type: ignore[arg-type]
             workspace=str(cwd or ""),
+            allow_unredacted=unsafe_no_redact,
         )
         if fmt == "bundle":
             from xsgent.app.audit.exporter import export_multi_bundle
@@ -2035,6 +2036,7 @@ def audit_export(
         include_messages=include_messages,
         correlate_runtime_log=correlate_runtime_log,
         dry_run=dry_run,
+        allow_unredacted=unsafe_no_redact,
     )
     if dry_run:
         click.echo(json.dumps(result["redaction"], ensure_ascii=False, indent=2))
@@ -2043,6 +2045,101 @@ def audit_export(
     click.echo(
         f"已导出会话审计（{fmt}）：{result['output']} · "
         f"脱敏档位 {red['profile']}（命中 {red['hits']} 处）"
+    )
+
+
+@audit.command("bundle")
+@click.option("--from", "time_from", default=None, help="起始时间（YYYY-MM-DD 或 ISO-8601，含）")
+@click.option(
+    "--to", "time_to", default=None, help="结束时间（YYYY-MM-DD 或 ISO-8601，日期含当日）"
+)
+@click.option(
+    "--tz", "timezone_name", default="UTC", show_default=True, help="时间窗时区（IANA 名称）"
+)
+@click.option("--session", "session_ids", multiple=True, help="显式指定导出的会话 ID（可重复）")
+@click.option("--workspace", "workspaces", multiple=True, help="按工作区路径过滤（可重复）")
+@click.option("--model", "models", multiple=True, help="按模型过滤（可重复）")
+@click.option("--archetype", "archetypes", multiple=True, help="按任务类型过滤（可重复）")
+@click.option(
+    "--mode",
+    "content_mode",
+    type=click.Choice(["stats_only", "full_text"], case_sensitive=False),
+    default="stats_only",
+    show_default=True,
+    help="导出内容模式：stats_only（仅统计，默认）或 full_text（含脱敏全文与事件流）",
+)
+@click.option(
+    "--redact",
+    "redact_profile",
+    type=click.Choice(["standard", "strict"], case_sensitive=False),
+    default="strict",
+    show_default=True,
+    help="脱敏档位（默认 strict）",
+)
+@click.option(
+    "--keyword", "adhoc_keywords", multiple=True, help="本次导出附加的脱敏关键词（可重复）"
+)
+@click.option("--preview", is_flag=True, help="仅预览时间窗命中的会话清单，不打包")
+@click.option("--dry-run", is_flag=True, help="干跑脱敏预审与体量估算，不写盘")
+@click.option("--unsafe-no-redact", is_flag=True, help="显式跳过脱敏（仅限本地受控排障）")
+@click.option(
+    "-o", "--out", "out_path", type=click.Path(path_type=Path), default=None, help="输出 ZIP 路径"
+)
+def audit_bundle(
+    time_from: str | None,
+    time_to: str | None,
+    timezone_name: str,
+    session_ids: tuple[str, ...],
+    workspaces: tuple[str, ...],
+    models: tuple[str, ...],
+    archetypes: tuple[str, ...],
+    content_mode: str,
+    redact_profile: str,
+    adhoc_keywords: tuple[str, ...],
+    preview: bool,
+    dry_run: bool,
+    unsafe_no_redact: bool,
+    out_path: Path | None,
+) -> None:
+    """按时间范围与层级导出脱敏审计 ZIP 包（支持两段式预览、干跑与仅统计/全文切换）。"""
+    from xsgent.app.audit.scoped_export import (
+        ExportSelection,
+        build_scoped_export_bundle,
+        dry_run_scoped_export,
+        preview_export_selection,
+    )
+
+    store = SessionStore()
+    effective_profile = "none" if unsafe_no_redact else redact_profile
+    selection = ExportSelection(
+        time_from=time_from,
+        time_to=time_to,
+        timezone_name=timezone_name,
+        session_ids=list(session_ids) if session_ids else None,
+        workspaces=list(workspaces) if workspaces else None,
+        models=list(models) if models else None,
+        archetypes=list(archetypes) if archetypes else None,
+        content_mode=content_mode,  # type: ignore[arg-type]
+        redact_profile=effective_profile,  # type: ignore[arg-type]
+        adhoc_keywords=list(adhoc_keywords),
+        allow_unredacted=unsafe_no_redact,
+    )
+
+    if preview:
+        res = preview_export_selection(store, selection)
+        click.echo(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    if dry_run:
+        res = dry_run_scoped_export(store, selection)
+        click.echo(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+        return
+
+    target = out_path if out_path is not None else Path(f"xsgent-audit-{content_mode}.zip")
+    res = build_scoped_export_bundle(store, selection, out_path=target)
+    click.echo(
+        f"已导出层级审计包：{res.output_path}（{res.session_count} 会话 · {content_mode}） · "
+        f"脱敏档位 {res.redaction['profile']}（命中 {res.redaction['hits']} 处）"
     )
 
 

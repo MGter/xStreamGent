@@ -21,9 +21,7 @@ from xsgent.web.read_cache import (
     single_session_fingerprint,
 )
 
-ALLOWED_REVIEW_VERDICTS = frozenset(
-    {"approved", "flagged", "actionable", "resolved", "reopened"}
-)
+ALLOWED_REVIEW_VERDICTS = frozenset({"approved", "flagged", "actionable", "resolved", "reopened"})
 
 
 @dataclass(frozen=True)
@@ -418,6 +416,303 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         except user_errors as exc:
             return PlainTextResponse(str(exc), status_code=400)
 
+    from xsgent.app.audit.redact import (
+        KeywordRule,
+        RedactConfigError,
+        RedactionSession,
+        RedactReport,
+        RedactRevisionConflictError,
+        RedactRulesConfig,
+        load_redact_rules_config,
+        redact_text,
+        save_redact_rules_config,
+    )
+    from xsgent.app.audit.scoped_export import (
+        ExportLimitError,
+        ExportSelection,
+        ExportSelectionError,
+        build_scoped_export_bundle,
+        dry_run_scoped_export,
+        preview_export_selection,
+    )
+
+    # 44-C: 脱敏规则保存幂等缓存（按 operationId 去重，最多保留 128 条）
+    redact_op_cache: dict[str, dict[str, Any]] = {}
+
+    def _parse_export_selection(payload: dict[str, Any]) -> Any:
+        raw_profile = (
+            str(payload.get("redact_profile") or payload.get("profile") or "strict").strip().lower()
+        )
+        if raw_profile not in ("standard", "strict"):
+            raise ExportSelectionError(
+                f"Web 导出仅允许 standard 或 strict 脱敏档位，拒绝：{raw_profile}"
+            )
+        raw_mode = str(payload.get("content_mode") or "stats_only").strip().lower()
+        if raw_mode not in ("stats_only", "full_text"):
+            raise ExportSelectionError(f"非法的 content_mode：{raw_mode}")
+
+        def _str_list(key: str) -> list[str] | None:
+            val = payload.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, list):
+                raise ExportSelectionError(f"{key} 必须是字符串数组")
+            return [str(x).strip() for x in val if str(x).strip()]
+
+        adhoc_raw = payload.get("adhoc_keywords") or []
+        if not isinstance(adhoc_raw, list):
+            raise ExportSelectionError("adhoc_keywords 必须是字符串数组")
+        adhoc = [str(x).strip() for x in adhoc_raw if str(x).strip()]
+
+        return ExportSelection(
+            time_from=payload.get("from") or payload.get("time_from"),
+            time_to=payload.get("to") or payload.get("time_to"),
+            timezone_name=str(payload.get("timezone") or payload.get("tz") or "UTC"),
+            session_ids=_str_list("session_ids"),
+            workspaces=_str_list("workspaces"),
+            models=_str_list("models"),
+            archetypes=_str_list("archetypes"),
+            include_archived=bool(payload.get("include_archived", True)),
+            include_subagents=bool(payload.get("include_subagents", False)),
+            content_mode=raw_mode,  # type: ignore[arg-type]
+            redact_profile=raw_profile,  # type: ignore[arg-type]
+            adhoc_keywords=adhoc,
+            allow_unredacted=False,
+        )
+
+    async def audit_export_preview_route(request: Request) -> Response:
+        """阶段一：按时间窗与多维筛选预览待导出会话列表与层级统计（44-B）。"""
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await bindings.read_json_body(request)
+            selection = _parse_export_selection(payload)
+            result = await asyncio.to_thread(preview_export_selection, hub.store, selection)
+            return JSONResponse(result.to_dict(), headers={"cache-control": "no-store"})
+        except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_export_dry_run_route(request: Request) -> Response:
+        """阶段二干跑预审：统计脱敏命中与体量估算，不落盘、不输出明文（44-B）。"""
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await bindings.read_json_body(request)
+            selection = _parse_export_selection(payload)
+            result = await asyncio.to_thread(dry_run_scoped_export, hub.store, selection)
+            return JSONResponse(result.to_dict(), headers={"cache-control": "no-store"})
+        except ExportLimitError as exc:
+            status = 408 if exc.code == "DEADLINE_EXCEEDED" else 413
+            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
+        except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_export_bundle_route(request: Request) -> Response:
+        """阶段二正式导出：生成分层 ZIP 审计包并下载（44-B）。"""
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await bindings.read_json_body(request)
+            selection = _parse_export_selection(payload)
+            result = await asyncio.to_thread(
+                build_scoped_export_bundle,
+                hub.store,
+                selection,
+                return_bytes=True,
+            )
+            data = result.zip_bytes or b""
+            disposition = f"attachment; filename*=utf-8''{quote(result.filename, safe='')}"
+            return Response(
+                data,
+                media_type="application/zip",
+                headers={
+                    "content-disposition": disposition,
+                    "cache-control": "no-store",
+                    "x-export-sessions": str(result.session_count),
+                    "x-redaction-hits": str(result.redaction.get("hits", 0)),
+                },
+            )
+        except ExportLimitError as exc:
+            status = 408 if exc.code == "DEADLINE_EXCEEDED" else 413
+            return JSONResponse({"error": str(exc), "code": exc.code}, status_code=status)
+        except (ExportSelectionError, RedactConfigError, *user_errors) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_redact_rules_get_route(request: Request) -> Response:
+        """读取当前自定义脱敏规则与版本号（44-C）。"""
+        if not bindings.is_allowed(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            cfg = await asyncio.to_thread(load_redact_rules_config, strict_fail=True)
+            return JSONResponse(cfg.to_api_dict(), headers={"cache-control": "no-store"})
+        except (RedactConfigError, *user_errors) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_redact_rules_put_route(request: Request) -> Response:
+        """以 CAS + 幂等 operationId 原子保存自定义关键词脱敏规则（44-C）。"""
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await bindings.read_json_body(request)
+            op_id = str(payload.get("operationId") or payload.get("operation_id") or "").strip()
+            if op_id and op_id in redact_op_cache:
+                return JSONResponse(
+                    redact_op_cache[op_id],
+                    headers={"cache-control": "no-store"},
+                )
+
+            if "legacy_regex_patterns" in payload or "patterns" in payload:
+                return JSONResponse(
+                    {"error": "Web 端仅支持字面量关键词规则，禁止提交正则表达式"},
+                    status_code=400,
+                )
+
+            expected_rev = payload.get("expectedRevision")
+            if expected_rev is None:
+                expected_rev = payload.get("expected_revision")
+            expected_rev_str = str(expected_rev).strip() if expected_rev is not None else None
+
+            raw_profile = str(payload.get("default_profile") or "strict").strip().lower()
+            if raw_profile not in ("standard", "strict"):
+                raise RedactConfigError(f"非法的 default_profile：{raw_profile}")
+
+            raw_builtins = payload.get("builtins")
+            builtins_map = dict(raw_builtins) if isinstance(raw_builtins, dict) else {}
+
+            raw_keywords = payload.get("keywords")
+            if raw_keywords is None:
+                raw_keywords = []
+            if not isinstance(raw_keywords, list):
+                raise RedactConfigError("keywords 必须是数组")
+
+            kw_list: list[KeywordRule] = []
+            for idx, item in enumerate(raw_keywords, 1):
+                if isinstance(item, str):
+                    term = item.strip()
+                    if not term:
+                        raise RedactConfigError(f"keywords[{idx - 1}] 不能为空")
+                    kw_list.append(KeywordRule(id=f"kw_{idx}", term=term))
+                elif isinstance(item, dict):
+                    term = str(item.get("term") or "").strip()
+                    if not term:
+                        raise RedactConfigError(f"keywords[{idx - 1}].term 不能为空")
+                    rep = item.get("replacement")
+                    rep_str = str(rep).strip() if isinstance(rep, str) and rep.strip() else None
+                    kw_list.append(
+                        KeywordRule(
+                            id=str(item.get("id") or f"kw_{idx}").strip(),
+                            term=term,
+                            replacement=rep_str,
+                            case_sensitive=bool(item.get("case_sensitive", False)),
+                            word_boundary=bool(item.get("word_boundary", False)),
+                            enabled=bool(item.get("enabled", True)),
+                            note=str(item.get("note") or "").strip(),
+                        )
+                    )
+                else:
+                    raise RedactConfigError(f"keywords[{idx - 1}] 格式非法")
+
+            new_cfg = RedactRulesConfig(
+                schema_version=2,
+                default_profile=raw_profile,  # type: ignore[arg-type]
+                builtins=builtins_map,
+                keywords=kw_list,
+            )
+            saved = await asyncio.to_thread(
+                save_redact_rules_config,
+                new_cfg,
+                expected_revision=expected_rev_str,
+                preserve_legacy_regex=True,
+            )
+            audit_cache.invalidate_prefix("audit:")
+            resp_body = saved.to_api_dict()
+            if op_id:
+                if len(redact_op_cache) >= 128:
+                    redact_op_cache.pop(next(iter(redact_op_cache)))
+                redact_op_cache[op_id] = resp_body
+            return JSONResponse(resp_body, headers={"cache-control": "no-store"})
+        except RedactRevisionConflictError as exc:
+            return JSONResponse(
+                {
+                    "error": str(exc),
+                    "code": "REDACT_RULES_CONFLICT",
+                    "expectedRevision": exc.expected_revision,
+                    "currentRevision": exc.current_revision,
+                },
+                status_code=409,
+                headers={"cache-control": "no-store"},
+            )
+        except (RedactConfigError, *user_errors) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def audit_redact_rules_test_route(request: Request) -> Response:
+        """在内存中试跑自定义脱敏规则，不修改磁盘配置（44-C）。"""
+        if not bindings.is_allowed(request) or not bindings.same_origin(request):
+            return JSONResponse({"error": "未登录"}, status_code=401)
+        try:
+            payload = await bindings.read_json_body(request)
+            sample = str(payload.get("sample") or payload.get("text") or "")
+            raw_profile = str(payload.get("profile") or "strict").strip().lower()
+            if raw_profile not in ("standard", "strict"):
+                raise RedactConfigError(f"非法的 profile：{raw_profile}")
+
+            def _run_test() -> dict[str, Any]:
+                base_cfg = load_redact_rules_config(strict_fail=True)
+                kw_list = list(base_cfg.keywords)
+                if "keywords" in payload and isinstance(payload["keywords"], list):
+                    kw_list = []
+                    for idx, item in enumerate(payload["keywords"], 1):
+                        if isinstance(item, str) and item.strip():
+                            kw_list.append(KeywordRule(id=f"test_{idx}", term=item.strip()))
+                        elif isinstance(item, dict) and str(item.get("term") or "").strip():
+                            rep = item.get("replacement")
+                            kw_list.append(
+                                KeywordRule(
+                                    id=str(item.get("id") or f"test_{idx}"),
+                                    term=str(item["term"]).strip(),
+                                    replacement=str(rep).strip()
+                                    if isinstance(rep, str) and rep.strip()
+                                    else None,
+                                    case_sensitive=bool(item.get("case_sensitive", False)),
+                                    word_boundary=bool(item.get("word_boundary", False)),
+                                    enabled=bool(item.get("enabled", True)),
+                                )
+                            )
+                builtins_map = (
+                    {**base_cfg.builtins, **payload["builtins"], "secrets": True}
+                    if isinstance(payload.get("builtins"), dict)
+                    else dict(base_cfg.builtins)
+                )
+                test_cfg = RedactRulesConfig(
+                    schema_version=2,
+                    default_profile=base_cfg.default_profile,
+                    builtins=builtins_map,
+                    keywords=kw_list,
+                    legacy_regex_patterns=list(base_cfg.legacy_regex_patterns),
+                )
+                adhoc = [
+                    str(x).strip() for x in (payload.get("adhoc_keywords") or []) if str(x).strip()
+                ]
+                red_session = RedactionSession(
+                    profile=raw_profile,  # type: ignore[arg-type]
+                    config=test_cfg,
+                    adhoc_keywords=adhoc,
+                )
+                rep = RedactReport(profile=raw_profile)  # type: ignore[arg-type]
+                redacted = redact_text(
+                    sample,
+                    profile=raw_profile,  # type: ignore[arg-type]
+                    report=rep,
+                    location="$.sample",
+                    session=red_session,
+                )
+                return {"redacted_text": redacted, "redaction": rep.to_dict()}
+
+            out = await asyncio.to_thread(_run_test)
+            return JSONResponse(out, headers={"cache-control": "no-store"})
+        except (RedactConfigError, *user_errors) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     return [
         Route("/api/audit/data", audit_data),
         Route("/api/audit/multi", audit_multi_data),
@@ -427,4 +722,10 @@ def make_audit_routes(bindings: AuditRouteBindings) -> list[Route]:
         Route("/api/audit/review", audit_review_route, methods=["POST"]),
         Route("/api/audit/to-eval", audit_to_eval_route, methods=["POST"]),
         Route("/api/audit/export", audit_export_route),
+        Route("/api/audit/export/preview", audit_export_preview_route, methods=["POST"]),
+        Route("/api/audit/export/dry-run", audit_export_dry_run_route, methods=["POST"]),
+        Route("/api/audit/export/bundle", audit_export_bundle_route, methods=["POST"]),
+        Route("/api/audit/redact-rules", audit_redact_rules_get_route, methods=["GET"]),
+        Route("/api/audit/redact-rules", audit_redact_rules_put_route, methods=["PUT"]),
+        Route("/api/audit/redact-rules/test", audit_redact_rules_test_route, methods=["POST"]),
     ]

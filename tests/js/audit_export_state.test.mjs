@@ -1,0 +1,90 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  auditExportReducer,
+  buildExportPayload,
+  buildSaveRulesPayload,
+  createInitialAuditExportState,
+} from '../../src/xsgent/web/static/js/audit_export_state.js';
+
+test('defaults to stats_only and strict redaction and rejects none profile', () => {
+  let state = createInitialAuditExportState('Asia/Shanghai');
+  assert.equal(state.contentMode, 'stats_only');
+  assert.equal(state.redactProfile, 'strict');
+  assert.equal(state.filters.timezone, 'Asia/Shanghai');
+
+  // Web reducer must never allow 'none'
+  state = auditExportReducer(state, { type: 'SET_REDACT_PROFILE', profile: 'none' });
+  assert.equal(state.redactProfile, 'strict');
+});
+
+test('two-stage preview drops stale responses and preserves selected sessions', () => {
+  let state = createInitialAuditExportState('UTC');
+  state = auditExportReducer(state, { type: 'PREVIEW_START', requestId: 1 });
+  state = auditExportReducer(state, { type: 'PREVIEW_START', requestId: 2 });
+
+  // Stale response for requestId 1 must be ignored
+  state = auditExportReducer(state, {
+    type: 'PREVIEW_SUCCESS',
+    requestId: 1,
+    preview: { sessions: [{ session_id: 'stale-1' }] },
+  });
+  assert.equal(state.preview, null);
+  assert.equal(state.loading, true);
+
+  // Current response for requestId 2 applies
+  state = auditExportReducer(state, {
+    type: 'PREVIEW_SUCCESS',
+    requestId: 2,
+    preview: { sessions: [{ session_id: 's1' }, { session_id: 's2' }] },
+  });
+  assert.equal(state.step, 'select');
+  assert.deepEqual(state.selectedSessionIds, ['s1', 's2']);
+
+  state = auditExportReducer(state, { type: 'TOGGLE_SESSION', sessionId: 's1' });
+  assert.deepEqual(state.selectedSessionIds, ['s2']);
+
+  state = auditExportReducer(state, { type: 'ADD_ADHOC_KEYWORD', term: 'ProjectPhoenix' });
+  const payload = buildExportPayload(state);
+  assert.deepEqual(payload.session_ids, ['s2']);
+  assert.deepEqual(payload.adhoc_keywords, ['ProjectPhoenix']);
+  assert.equal(payload.content_mode, 'stats_only');
+  assert.equal(payload.redact_profile, 'strict');
+});
+
+test('rules CAS state locks L1 secrets builtin and surfaces 409 conflict', () => {
+  let state = createInitialAuditExportState('UTC');
+  state = auditExportReducer(state, {
+    type: 'RULES_LOADED',
+    rules: {
+      revision: 'rev-1',
+      default_profile: 'strict',
+      builtins: { secrets: false, ips: true },
+      keywords: [{ id: 'kw_1', term: 'AcmeCorp', enabled: true }],
+      legacy_regex_count: 1,
+    },
+  });
+  // L1 secrets is always forced true
+  assert.equal(state.rules.builtins.secrets, true);
+
+  // Attempting to toggle secrets must be a no-op
+  state = auditExportReducer(state, { type: 'RULES_TOGGLE_BUILTIN', key: 'secrets' });
+  assert.equal(state.rules.builtins.secrets, true);
+  assert.equal(state.rules.dirty, false);
+
+  state = auditExportReducer(state, { type: 'RULES_ADD_KEYWORD', id: 'kw_2', term: 'InternalCode' });
+  assert.equal(state.rules.dirty, true);
+  const savePayload = buildSaveRulesPayload(state, 'op-123');
+  assert.equal(savePayload.expectedRevision, 'rev-1');
+  assert.equal(savePayload.operationId, 'op-123');
+  assert.equal(savePayload.keywords.length, 2);
+
+  state = auditExportReducer(state, {
+    type: 'RULES_SAVE_CONFLICT',
+    expectedRevision: 'rev-1',
+    currentRevision: 'rev-2',
+    message: 'conflict',
+  });
+  assert.equal(state.rules.conflict.currentRevision, 'rev-2');
+});

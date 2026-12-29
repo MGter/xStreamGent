@@ -779,3 +779,31 @@ def build_cost_leaderboard(
         "totals": {**totals, "affected_tasks": len(all_tasks)},
         "items": page_rows,
     }
+
+
+def classify_operational_waste_tags(audit: Mapping[str, Any]) -> list[str]:
+    """为非报错型长会话补充可解释成本归因标签（设计 0043 A13）。"""
+    tags: list[str] = []
+    ctx = audit.get("context_and_cache")
+    if isinstance(ctx, Mapping):
+        compactions = ctx.get("compactions")
+        comp_cnt = (
+            len(compactions)
+            if isinstance(compactions, list)
+            else int(ctx.get("compaction_count", 0) or 0)
+        )
+        if comp_cnt >= 2:
+            tags.append("compaction_churn")
+        ct = ctx.get("context_trimmed")
+        if isinstance(ct, Mapping) and (
+            int(ct.get("dropped_turns_total", 0) or 0) > 0
+            or int(ct.get("dropped_messages_total", 0) or 0) > 0
+        ):
+            tags.append("hard_context_loss")
+    friction = audit.get("user_friction")
+    if isinstance(friction, Mapping) and int(friction.get("interjections", 0) or 0) >= 2:
+        tags.append("user_interjection")
+    cancels = audit.get("cancellations")
+    if isinstance(cancels, Mapping) and int(cancels.get("late_count", 0) or 0) >= 1:
+        tags.append("late_cancellation")
+    return tags

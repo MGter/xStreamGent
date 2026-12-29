@@ -357,6 +357,8 @@ export interface SettingsSaveRequest {
   subagentInheritMcp?: unknown;
   webSearch?: unknown;
   webNetwork?: unknown;
+  expectedRevision?: string | null;
+  operationId?: string | null;
 }
 
 export interface SshHostsRequest {

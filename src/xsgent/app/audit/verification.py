@@ -70,9 +70,7 @@ def evaluate_edit_verify_loop(
                 tname == "run_command"
                 and isinstance(cmd, dict)
                 and (
-                    is_verify_command(preview_text)
-                    if preview_text
-                    else bool(cmd.get("is_verify"))
+                    is_verify_command(preview_text) if preview_text else bool(cmd.get("is_verify"))
                 )
             )
             epaths = event_paths(ev, call_args_by_id) if tname in EDIT_TOOLS else []
@@ -147,9 +145,7 @@ def evaluate_edit_verify_loop(
             "state": state,
             "verify_runs": len(any_verifies),
             "verifies_after_edit": len(verifies_after_edit),
-            "first_pass_ok": (
-                bool(verifies_after_edit[0]) if verifies_after_edit else None
-            ),
+            "first_pass_ok": (bool(verifies_after_edit[0]) if verifies_after_edit else None),
             "latest_verify_ok": bool(any_verifies[-1]) if any_verifies else None,
             "any_verify_failed": any(not ok for ok in any_verifies),
             "fix_cycles": turn_fix_cycles,
@@ -191,11 +187,15 @@ def evaluate_edit_verify_loop(
     return loop_dict, turn_verify_states
 
 
+_NON_MUTATION_ARCHETYPES = frozenset({"qa_research", "media_analysis", "investigation"})
+
+
 def evaluate_false_completions(
     events: list[dict[str, Any]],
     turn_verify_states: dict[str, dict[str, Any]],
     *,
     is_legacy: bool = False,
+    task_archetype: str | None = None,
 ) -> dict[str, Any]:
     """检测回答宣称“已通过/已完成/all passed”但无有效通过验证或验证失败的虚报完成率。"""
     current_turn_id: str | None = None
@@ -284,12 +284,28 @@ def evaluate_false_completions(
         unknown=claims_checked == 0,
         confidence=confidence,  # type: ignore[arg-type]
         basis="measured",
-        note=(
-            "未检测到需校验的完成/通过宣称。"
-            if claims_checked == 0
-            else None
-        ),
+        note=("未检测到需校验的完成/通过宣称。" if claims_checked == 0 else None),
         extra={
+            "applicable": not (
+                isinstance(task_archetype, str)
+                and task_archetype.strip().lower() in _NON_MUTATION_ARCHETYPES
+                and not any(bool(v.get("saw_edit")) for v in turn_verify_states.values())
+                and not any(
+                    int(v.get("verify_runs", 0) or 0) > 0 for v in turn_verify_states.values()
+                )
+            ),
+            "not_applicable_reason": (
+                "non_mutation_archetype"
+                if (
+                    isinstance(task_archetype, str)
+                    and task_archetype.strip().lower() in _NON_MUTATION_ARCHETYPES
+                    and not any(bool(v.get("saw_edit")) for v in turn_verify_states.values())
+                    and not any(
+                        int(v.get("verify_runs", 0) or 0) > 0 for v in turn_verify_states.values()
+                    )
+                )
+                else None
+            ),
             "claims_checked": claims_checked,
             "false_completions": false_completions,
             "by_reason": dict(by_reason),
@@ -382,9 +398,7 @@ def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
     applied = [
         e
         for e in dict_events
-        if e.get("type") == "worktree/applied"
-        and e.get("ok") is True
-        and not e.get("check_only")
+        if e.get("type") == "worktree/applied" and e.get("ok") is True and not e.get("check_only")
     ]
     reports = [e for e in dict_events if e.get("type") == "harness/verification_report"]
     report_passed = sum(1 for e in reports if e.get("status") == "passed")
@@ -394,9 +408,7 @@ def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
         "claims": len(gates),
         "passed": sum(1 for g in gates if g.get("state") == "passed"),
         "blocked": sum(1 for g in gates if g.get("decision") == "block_success"),
-        "not_applicable": sum(
-            1 for g in gates if g.get("decision") == "not_applicable"
-        ),
+        "not_applicable": sum(1 for g in gates if g.get("decision") == "not_applicable"),
         "by_state": dict(Counter(str(g.get("state") or "unknown") for g in gates)),
     }
     return {
@@ -413,9 +425,7 @@ def aggregate_harness_metrics(events: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "review_convergence": {
             "events": len(convergence),
-            "by_trigger": dict(
-                Counter(str(e.get("trigger") or "unknown") for e in convergence)
-            ),
+            "by_trigger": dict(Counter(str(e.get("trigger") or "unknown") for e in convergence)),
         },
         "composition_check": {
             "applied_worktrees": len(applied),

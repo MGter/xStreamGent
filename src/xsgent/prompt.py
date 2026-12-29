@@ -160,8 +160,9 @@ def _permission_note(
         )
     if state.sandbox is not SandboxMode.DANGER_FULL_ACCESS:
         detail += (
-            " The sandbox limits file writes only: read_file is confined to the active "
-            "workspace, while run_command can read host files; network access is not sandboxed."
+            " The sandbox limits file writes only: read_file covers the active workspace and "
+            "session-authorized read-only attachment roots (do not bypass path denials via "
+            "run_command); network access is not sandboxed."
         )
     backend_note = ""
     if state.sandbox is not SandboxMode.DANGER_FULL_ACCESS:

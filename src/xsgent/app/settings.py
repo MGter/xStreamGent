@@ -25,6 +25,9 @@ from pydantic import SecretStr
 from xsgent import persona
 from xsgent.app import providers as provider_service
 from xsgent.app.preferences import edited_settings, save_settings
+from xsgent.app.settings_cas import (
+    run_settings_cas_transaction,
+)
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap, save_keymap, validate_keymap
 from xsgent.config import (
     API_KINDS,
@@ -163,6 +166,8 @@ class SettingsSaveRequest:
     policy_modes: Mapping[str, Any] | None = None
     env: Mapping[str, str] | None = None
     config_file_path: Path | None = None
+    expected_revision: str | None = None
+    operation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +179,8 @@ class SettingsSaveResult:
     keys: dict[str, str]
     names_changed: bool
     refresh_models: bool
+    settings_revision: str = ""
+    deduplicated: bool = False
 
 
 def _parse_int_range(
@@ -1013,41 +1020,66 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
 
     settings = settings.model_copy(update=choices)
 
-    # ---- 阶段 2：校验全部通过后依次原子落盘 -------------------------------------
-    if validated_keys is not None:
-        save_keymap(validated_keys)
-    if validated_experts is not None:
-        feat.save_experts(validated_experts)
-    if validated_hooks is not None:
-        feat.save_hooks(validated_hooks)
-    if validated_disabled_skills is not None:
-        feat.save_disabled_skills(validated_disabled_skills)
-    if validated_ws_store is not None:
-        save_web_search_store(validated_ws_store)
+    # ---- 阶段 2：在共享锁 + CAS 保护下校验世代并依次原子落盘 ---------------------
+    cas_config_dir = cfg_path.parent
 
-    base = base.model_copy(update=credentials)
-    if managed is None and (api_key or api_key_name):
-        managed = tuple(p for p in current.providers if p.source == "ui")
-    if managed is not None:
-        new_base = provider_service.apply_providers(
-            base, managed, api_key=api_key, api_key_name=api_key_name
+    def _commit_writes() -> tuple[Settings, Settings, bool]:
+        nonlocal settings, managed
+        if validated_keys is not None:
+            save_keymap(validated_keys)
+        if validated_experts is not None:
+            feat.save_experts(validated_experts)
+        if validated_hooks is not None:
+            feat.save_hooks(validated_hooks)
+        if validated_disabled_skills is not None:
+            feat.save_disabled_skills(validated_disabled_skills)
+        if validated_ws_store is not None:
+            save_web_search_store(validated_ws_store)
+
+        updated_base = base.model_copy(update=credentials)
+        eff_managed = managed
+        if eff_managed is None and (api_key or api_key_name):
+            eff_managed = tuple(p for p in current.providers if p.source == "ui")
+        if eff_managed is not None:
+            committed_base = provider_service.apply_providers(
+                updated_base, eff_managed, api_key=api_key, api_key_name=api_key_name
+            )
+            committed_settings = settings.model_copy(update={"providers": committed_base.providers})
+        else:
+            committed_base = updated_base
+            committed_settings = settings.model_copy(update={"providers": current.providers})
+
+        save_settings(committed_base, committed_settings)
+
+        changed_names = (user_name, agent_name) != (current.user_name, current.agent_name)
+        if changed_names:
+            persona.save_identity(user_name=user_name, agent_name=agent_name)
+
+        if request.soul is not None:
+            persona.write_text(persona.soul_path(), request.soul)
+        if request.user_profile is not None:
+            persona.write_text(persona.user_profile_path(), request.user_profile)
+        return committed_settings, committed_base, changed_names
+
+    written, cas_outcome = run_settings_cas_transaction(
+        _commit_writes,
+        expected_revision=request.expected_revision,
+        operation_id=request.operation_id,
+        config_dir=cas_config_dir,
+    )
+    if cas_outcome.deduplicated or written is None:
+        merged_keys = load_keymap() if validated_keys is not None else dict(DEFAULT_KEYS)
+        return SettingsSaveResult(
+            settings=current,
+            base=base,
+            keys=merged_keys,
+            names_changed=False,
+            refresh_models=False,
+            settings_revision=cas_outcome.revision,
+            deduplicated=True,
         )
-        settings = settings.model_copy(update={"providers": new_base.providers})
-    else:
-        new_base = base
-        settings = settings.model_copy(update={"providers": current.providers})
 
-    save_settings(new_base, settings)
-
-    names_changed = (user_name, agent_name) != (current.user_name, current.agent_name)
-    if names_changed:
-        persona.save_identity(user_name=user_name, agent_name=agent_name)
-
-    if request.soul is not None:
-        persona.write_text(persona.soul_path(), request.soul)
-    if request.user_profile is not None:
-        persona.write_text(persona.user_profile_path(), request.user_profile)
-
+    settings, new_base, names_changed = written
     refresh_models = (settings.base_url, settings.api_key, settings.providers) != (
         current.base_url,
         current.api_key,
@@ -1060,6 +1092,8 @@ def save_all_settings(request: SettingsSaveRequest) -> SettingsSaveResult:
         keys=merged_keys,
         names_changed=names_changed,
         refresh_models=refresh_models,
+        settings_revision=cas_outcome.revision,
+        deduplicated=False,
     )
 
 

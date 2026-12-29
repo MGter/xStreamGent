@@ -37,11 +37,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeGuard, cast
+from urllib.parse import urlsplit
 
 EVALS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = EVALS_DIR.parent
@@ -113,6 +115,11 @@ STRATEGIES: dict[str, StrategySpec] = {
 
 OBSERVER_SCHEMA_VERSION = 2
 STRATEGY_SCHEMA_VERSION = 2
+SCHEDULE_POLICY = "balanced_ab_ba_v1"
+E1_PILOT_TASK_IDS: tuple[str, ...] = (
+    "py-fix-failing-test",
+    "hard-subagent-parallel-audit",
+)
 
 DEFAULT_STRATEGIES: tuple[str, ...] = (
     "single",
@@ -135,6 +142,9 @@ SECONDARY_COMPARABILITY_FIELDS: tuple[str, ...] = (
     "permission_mode",
     "prompt_hash",
     "tools_hash",
+    "order_hash",
+    "provider_config_hash",
+    "price_snapshot_hash",
 )
 
 
@@ -311,6 +321,211 @@ def _read_evaluator_sha() -> str | None:
         return None
 
 
+def _sanitize_base_url(raw: str | None) -> str | None:
+    if not raw or not raw.strip():
+        return None
+    parsed = urlsplit(raw.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme.lower()}://{parsed.hostname.lower()}{port}{parsed.path}"
+
+
+def _resolve_config_home(*, fake: bool) -> Path | None:
+    raw_home = os.environ.get("XSGENT_HOME")
+    if raw_home:
+        return Path(raw_home).expanduser()
+    if fake:
+        return None
+    return Path.home() / ".xsgent"
+
+
+def _read_toml_safely(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _capture_provider_config_snapshot(*, fake: bool) -> dict[str, Any]:
+    """采集脱敏后的提供方与运行配置身份（绝不含密钥或凭据）。"""
+    snapshot: dict[str, Any] = {
+        "base_url": _sanitize_base_url(
+            os.environ.get("XSGENT_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+        ),
+        "provider": os.environ.get("XSGENT_PROVIDER") or None,
+        "api_format": os.environ.get("XSGENT_API_FORMAT") or None,
+        "max_turns": os.environ.get("XSGENT_MAX_TURNS") or None,
+        "goal_max_rounds": os.environ.get("XSGENT_GOAL_MAX_ROUNDS") or None,
+        "llm_timeout_seconds": os.environ.get("XSGENT_LLM_TIMEOUT_SECONDS") or None,
+        "max_context_tokens": os.environ.get("XSGENT_MAX_CONTEXT_TOKENS") or None,
+    }
+    home = _resolve_config_home(fake=fake)
+    if home is not None:
+        cfg = _read_toml_safely(home / "config.toml")
+        if snapshot["base_url"] is None and isinstance(cfg.get("base_url"), str):
+            snapshot["base_url"] = _sanitize_base_url(cfg.get("base_url"))
+        if snapshot["api_format"] is None and isinstance(cfg.get("api_format"), str):
+            snapshot["api_format"] = cfg.get("api_format")
+        providers_path = home / "providers.json"
+        if providers_path.is_file():
+            try:
+                pdata = json.loads(providers_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pdata = None
+            if isinstance(pdata, dict):
+                active = pdata.get("active")
+                if isinstance(active, str) and active:
+                    snapshot["active_provider_id"] = active
+                    for item in pdata.get("providers") or []:
+                        if isinstance(item, dict) and item.get("id") == active:
+                            snapshot["active_provider_base_url"] = _sanitize_base_url(
+                                item.get("base_url")
+                                if isinstance(item.get("base_url"), str)
+                                else None
+                            )
+                            snapshot["active_provider_api_format"] = (
+                                item.get("api_format")
+                                if isinstance(item.get("api_format"), str)
+                                else None
+                            )
+                            break
+    return snapshot
+
+
+def _capture_price_snapshot(model: str | None, *, fake: bool) -> dict[str, Any]:
+    """采集模型定价快照（仅含公开费率字段，不含密钥）。"""
+    raw_override = os.environ.get("XSGENT_PRICE_SNAPSHOT")
+    if raw_override:
+        try:
+            parsed = json.loads(raw_override)
+            if isinstance(parsed, dict):
+                return {"source": "env", "model": model or "unknown", "pricing": parsed}
+        except json.JSONDecodeError:
+            return {"source": "env_raw", "model": model or "unknown", "raw": raw_override}
+
+    home = _resolve_config_home(fake=fake)
+    if home is not None:
+        cfg = _read_toml_safely(home / "config.toml")
+        pricing_tbl = cfg.get("pricing")
+        if isinstance(pricing_tbl, dict):
+            selected: dict[str, Any] = {}
+            target_keys = [model] if (model and model in pricing_tbl) else sorted(pricing_tbl)
+            for key in target_keys:
+                entry = pricing_tbl.get(key)
+                if not isinstance(entry, dict):
+                    continue
+                selected[str(key)] = {
+                    field: entry[field]
+                    for field in (
+                        "input_per_million",
+                        "output_per_million",
+                        "cached_input_per_million",
+                        "currency",
+                    )
+                    if field in entry
+                }
+            if selected:
+                return {"source": "config", "model": model or "unknown", "pricing": selected}
+    return {
+        "source": "fake_default" if fake else "unconfigured",
+        "model": model or "unknown",
+        "pricing": None,
+    }
+
+
+def build_balanced_schedule(
+    tasks: Sequence[Any],
+    strategies: Sequence[str],
+    repeat: int,
+    *,
+    seed: int = 42,
+    pilot_tasks: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """生成确定性、对内平衡（AB/BA）的冻结执行计划。
+
+    当 ``strategies`` 为 2 个策略时，同一 ``(task, attempt)`` 对内交错 AB/BA，
+    由 ``seed`` 决定首对顺序并按 ``(start_offset + task_idx + attempt - 1) % 2`` 轮转，
+    同时保证全局、阶段内、每轮次与每任务均尽可能平衡（例如 10 任务 × 3 重复为
+    试点 3 AB / 3 BA + 剩余 12 AB / 12 BA = 总计 15 AB / 15 BA）。
+    """
+    if repeat <= 0:
+        raise ValueError("repeat 必须为正整数")
+    task_by_id = {str(t.id): t for t in tasks}
+    if pilot_tasks is not None:
+        pilot_ids = [tid for tid in dict.fromkeys(str(x) for x in pilot_tasks) if tid in task_by_id]
+    elif len(tasks) > len(E1_PILOT_TASK_IDS) and all(
+        tid in task_by_id for tid in E1_PILOT_TASK_IDS
+    ):
+        pilot_ids = list(E1_PILOT_TASK_IDS)
+    else:
+        pilot_ids = []
+
+    pilot_set = set(pilot_ids)
+    pilot_group = [task_by_id[tid] for tid in pilot_ids]
+    rest_group = [t for t in tasks if str(t.id) not in pilot_set]
+
+    n = len(strategies)
+    start_offset = (
+        int.from_bytes(hashlib.sha256(f"schedule:{seed}".encode()).digest()[:4], "big") % n
+        if n > 0
+        else 0
+    )
+
+    entries: list[dict[str, Any]] = []
+    ab_count = 0
+    ba_count = 0
+    pilot_ab = 0
+    pilot_ba = 0
+
+    def _append_group(group: Sequence[Any], *, is_pilot: bool) -> None:
+        nonlocal ab_count, ba_count, pilot_ab, pilot_ba
+        for attempt in range(1, repeat + 1):
+            for task_idx, task in enumerate(group):
+                shift = (start_offset + task_idx + (attempt - 1)) % n if n > 0 else 0
+                if n == 2:
+                    if shift == 0:
+                        pair_strats = [strategies[0], strategies[1]]
+                        ab_count += 1
+                        if is_pilot:
+                            pilot_ab += 1
+                    else:
+                        pair_strats = [strategies[1], strategies[0]]
+                        ba_count += 1
+                        if is_pilot:
+                            pilot_ba += 1
+                else:
+                    pair_strats = list(strategies[shift:]) + list(strategies[:shift])
+                for strat in pair_strats:
+                    entries.append(
+                        {"attempt": attempt, "task": str(task.id), "strategy": strat}
+                    )
+
+    _append_group(pilot_group, is_pilot=True)
+    _append_group(rest_group, is_pilot=False)
+
+    order_hash = _sha256_json([[e["attempt"], e["task"], e["strategy"]] for e in entries])
+    schedule: dict[str, Any] = {
+        "policy": SCHEDULE_POLICY,
+        "order_hash": order_hash,
+        "pilot_tasks": pilot_ids,
+        "entries": entries,
+    }
+    if n == 2:
+        schedule["ab_ba_counts"] = {
+            "ab": ab_count,
+            "ba": ba_count,
+            "pilot_ab": pilot_ab,
+            "pilot_ba": pilot_ba,
+            "remaining_ab": ab_count - pilot_ab,
+            "remaining_ba": ba_count - pilot_ba,
+        }
+    return schedule
+
+
 def build_experiment_fingerprint(
     tasks: Sequence[Any],
     *,
@@ -324,12 +539,17 @@ def build_experiment_fingerprint(
     harness_info: dict[str, Any] | None = None,
     evaluator_git_sha: str | None = None,
     harness_command: str | None = None,
+    order_hash: str | None = None,
+    schedule_policy: str | None = None,
+    budget_config: dict[str, Any] | None = None,
+    provider_config_hash: str | None = None,
+    price_snapshot_hash: str | None = None,
 ) -> dict[str, Any]:
     """生成完整实验指纹，用于严格控制实验变量与可比性校验。"""
     local_info = _read_harness_git_info()
     hinfo = dict(harness_info) if harness_info is not None else local_info
     eval_cmd = harness_command if harness_command is not None else os.environ.get("XSGENT_EVAL_CMD")
-    return {
+    fp: dict[str, Any] = {
         "evaluator_git_sha": (
             evaluator_git_sha if evaluator_git_sha is not None else _read_evaluator_sha()
         ),
@@ -355,6 +575,17 @@ def build_experiment_fingerprint(
         "prompt_hash": prompt_hash or compute_prompt_hash(tasks),
         "tools_hash": tools_hash or compute_tools_hash(),
     }
+    if schedule_policy is not None:
+        fp["schedule_policy"] = schedule_policy
+    if order_hash is not None:
+        fp["order_hash"] = order_hash
+    if budget_config is not None:
+        fp["budget_config"] = budget_config
+    if provider_config_hash is not None:
+        fp["provider_config_hash"] = provider_config_hash
+    if price_snapshot_hash is not None:
+        fp["price_snapshot_hash"] = price_snapshot_hash
+    return fp
 
 
 def _split_comparability(
@@ -1155,8 +1386,12 @@ def _validate_resume_checkpoint(
     *,
     fingerprint: dict[str, Any],
     strategies: Sequence[str],
+    schedule: dict[str, Any] | None = None,
 ) -> None:
-    """校验断点续跑文件的实验指纹与策略集合一致，防止混入不兼容样本。"""
+    """校验断点续跑文件的实验指纹、冻结调度与策略集合一致，防止混入不兼容样本。"""
+    prev_strats = list((prev.get("results_by_strategy") or {}).keys())
+    if prev_strats != list(strategies):
+        raise ValueError(f"断点续跑策略集合不一致：{prev_strats!r} != {list(strategies)!r}")
     prev_fp = prev.get("fingerprint")
     if not isinstance(prev_fp, dict):
         raise ValueError("断点续跑文件缺少有效 fingerprint")
@@ -1165,9 +1400,8 @@ def _validate_resume_checkpoint(
             raise ValueError(
                 f"断点续跑指纹不一致（{key}）：{prev_fp.get(key)!r} != {fingerprint.get(key)!r}"
             )
-    prev_strats = list((prev.get("results_by_strategy") or {}).keys())
-    if prev_strats != list(strategies):
-        raise ValueError(f"断点续跑策略集合不一致：{prev_strats!r} != {list(strategies)!r}")
+    if schedule is not None and prev.get("schedule") != schedule:
+        raise ValueError("断点续跑冻结执行顺序不一致")
 
 
 def _assemble_report(
@@ -1181,6 +1415,9 @@ def _assemble_report(
     results_by_strategy: dict[str, list[dict[str, Any]]],
     strategies: Sequence[str],
     budget_guard: dict[str, Any],
+    schedule: dict[str, Any] | None = None,
+    provider_snapshot: dict[str, Any] | None = None,
+    price_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary_by_strategy = {
         name: summarize_strategy(results_by_strategy[name]) for name in strategies
@@ -1200,7 +1437,7 @@ def _assemble_report(
                 seed=seed,
             )
         )
-    return {
+    report: dict[str, Any] = {
         "schema_version": 1,
         "started_at": started_at,
         "mode": "fake" if fake else "live",
@@ -1213,6 +1450,13 @@ def _assemble_report(
         "summary_by_strategy": summary_by_strategy,
         "comparisons": comparisons,
     }
+    if schedule is not None:
+        report["schedule"] = schedule
+    if provider_snapshot is not None:
+        report["provider_snapshot"] = provider_snapshot
+    if price_snapshot is not None:
+        report["price_snapshot"] = price_snapshot
+    return report
 
 
 def _lock_checkpoint[**P](
@@ -1258,12 +1502,16 @@ def run_benchmark(
     max_cost_usd: float | None = None,
     max_tokens: int | None = None,
     per_attempt_budget_usd: float | None = None,
+    stop_after_settled: int | None = None,
+    stage_max_cost_usd: float | None = None,
+    stage_max_tokens: int | None = None,
+    pilot_tasks: Sequence[str] | None = None,
     checkpoint_path: Path | None = None,
     resume_path: Path | None = None,
     task_runner: Callable[[Any, StrategySpec, int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """执行配对对照评测并返回完整报告字典（支持累计预算熔断与逐次原子检查点）。"""
-    if repeat <= 0:
+    """执行配对对照评测并返回完整报告字典（支持冻结平衡调度、阶段暂停、累计预算熔断与逐次原子检查点）。"""
+    if type(repeat) is not int or repeat <= 0:
         raise ValueError("repeat 必须为正整数")
     if max_cost_usd is not None and (not _finite_nonnegative(max_cost_usd) or max_cost_usd <= 0):
         raise ValueError("max_cost_usd 必须大于 0")
@@ -1273,6 +1521,20 @@ def run_benchmark(
         not _finite_nonnegative(per_attempt_budget_usd) or per_attempt_budget_usd <= 0
     ):
         raise ValueError("per_attempt_budget_usd 必须为有限正数")
+    if stop_after_settled is not None and (
+        type(stop_after_settled) is not int or stop_after_settled <= 0
+    ):
+        raise ValueError("stop_after_settled 必须为正整数")
+    if stage_max_cost_usd is not None:
+        if not _finite_nonnegative(stage_max_cost_usd) or stage_max_cost_usd <= 0:
+            raise ValueError("stage_max_cost_usd 必须为有限正数")
+        if max_cost_usd is not None and stage_max_cost_usd > max_cost_usd:
+            raise ValueError("stage_max_cost_usd 不得超过预批准总预算 max_cost_usd")
+    if stage_max_tokens is not None:
+        if type(stage_max_tokens) is not int or stage_max_tokens <= 0:
+            raise ValueError("stage_max_tokens 必须为正整数")
+        if max_tokens is not None and stage_max_tokens > max_tokens:
+            raise ValueError("stage_max_tokens 不得超过预批准总上限 max_tokens")
     if len(set(strategies)) != len(strategies):
         raise ValueError("策略不得重复")
     unknown = [s for s in strategies if s not in STRATEGIES]
@@ -1296,10 +1558,39 @@ def run_benchmark(
             raise ValueError("真实续跑必须使用同一份检查点")
         if resume_path is None and checkpoint_path.exists():
             raise ValueError("检查点已存在；请显式续跑或使用新路径")
+        missing_tasks = [
+            f"{t.id}({','.join(missing)})"
+            for t in tasks
+            if (missing := list(t.missing_requirements()))
+        ]
+        if missing_tasks:
+            raise ValueError(
+                f"真实评测存在缺少外部依赖的任务，禁止静默跳过：{', '.join(missing_tasks)}"
+            )
+
+    active_tasks = list(tasks)
+    task_map = {str(t.id): t for t in active_tasks}
+    schedule = build_balanced_schedule(
+        active_tasks,
+        strategies,
+        repeat,
+        seed=seed,
+        pilot_tasks=pilot_tasks,
+    )
+    provider_snapshot = _capture_provider_config_snapshot(fake=fake)
+    price_snapshot = _capture_price_snapshot(effective_model, fake=fake)
+    budget_config: dict[str, Any] = {
+        "max_cost_usd": float(max_cost_usd) if max_cost_usd is not None else None,
+        "max_tokens": int(max_tokens) if max_tokens is not None else None,
+        "per_attempt_budget_usd": (
+            float(per_attempt_budget_usd) if per_attempt_budget_usd is not None else None
+        ),
+    }
+
     command = runner.xsgent_command() if not fake else None
     target_info = _probe_live_harness(command) if command is not None else None
     fingerprint = build_experiment_fingerprint(
-        tasks,
+        active_tasks,
         model=effective_model,
         reasoning_effort=reasoning_effort,
         permission_mode=permission,
@@ -1307,6 +1598,11 @@ def run_benchmark(
         harness_info=target_info,
         tools_hash=target_info.get("tools_hash") if target_info is not None else None,
         harness_command=" ".join(command) if command is not None else None,
+        order_hash=schedule["order_hash"],
+        schedule_policy=schedule["policy"],
+        budget_config=budget_config,
+        provider_config_hash=_sha256_json(provider_snapshot),
+        price_snapshot_hash=_sha256_json(price_snapshot),
     )
 
     fingerprint["benchmark_mode"] = "fake" if fake else "live"
@@ -1337,7 +1633,12 @@ def run_benchmark(
     spent_tokens = 0
     if resume_path is not None and resume_path.is_file():
         prev = json.loads(resume_path.read_text(encoding="utf-8"))
-        _validate_resume_checkpoint(prev, fingerprint=fingerprint, strategies=strategies)
+        _validate_resume_checkpoint(
+            prev,
+            fingerprint=fingerprint,
+            strategies=strategies,
+            schedule=schedule,
+        )
         if (
             prev.get("mode") != ("fake" if fake else "live")
             or prev.get("seed") != seed
@@ -1361,19 +1662,19 @@ def run_benchmark(
                 if (
                     type(attempt_no) is not int
                     or not 1 <= attempt_no <= repeat
-                    or task_id not in {str(t.id) for t in tasks}
+                    or task_id not in task_map
                     or rec.get("strategy") != name
                 ):
                     raise ValueError("断点续跑包含越界或不一致样本")
                 key = (attempt_no, str(task_id), name)
                 if key in settled_keys:
                     raise ValueError("断点续跑包含重复样本")
-                if max_cost_usd is not None and (
+                if (max_cost_usd is not None or stage_max_cost_usd is not None) and (
                     not _finite_nonnegative(rec.get("cost_usd"))
                     or (not fake and rec.get("cost_complete") is not True)
                 ):
                     raise ValueError("断点续跑存在未核实费用，不允许继续")
-                if max_tokens is not None and (
+                if (max_tokens is not None or stage_max_tokens is not None) and (
                     _record_total_tokens(rec) is None
                     or (not fake and rec.get("usage_verified") is not True)
                 ):
@@ -1392,9 +1693,7 @@ def run_benchmark(
                 if tok is not None:
                     spent_tokens += tok
 
-    # 按 (attempt, task, strategy) 交错执行各策略，降低时间漂移偏差
-    active_tasks = [t for t in tasks if fake or not t.missing_requirements()]
-    planned_attempts = repeat * len(active_tasks) * len(strategies)
+    planned_attempts = len(schedule["entries"])
     stopped_early = False
     stop_reason: str | None = None
     in_flight: dict[str, Any] | None = None
@@ -1404,6 +1703,9 @@ def run_benchmark(
             "max_cost_usd": max_cost_usd,
             "max_tokens": max_tokens,
             "per_attempt_budget_usd": per_attempt_budget_usd,
+            "stop_after_settled": stop_after_settled,
+            "stage_max_cost_usd": stage_max_cost_usd,
+            "stage_max_tokens": stage_max_tokens,
             "spent_cost_usd": round(spent_cost_usd, 6),
             "spent_tokens": spent_tokens,
             "stopped_early": stopped_early,
@@ -1437,113 +1739,154 @@ def run_benchmark(
                     results_by_strategy=results_by_strategy,
                     strategies=strategies,
                     budget_guard=_current_guard(),
+                    schedule=schedule,
+                    provider_snapshot=provider_snapshot,
+                    price_snapshot=price_snapshot,
                 ),
             )
 
-    for attempt in range(1, repeat + 1):
+    def _effective_attempt_budget() -> float | None:
+        caps: list[float] = []
+        if per_attempt_budget_usd is not None:
+            caps.append(float(per_attempt_budget_usd))
+        if max_cost_usd is not None:
+            caps.append(max(0.0, float(max_cost_usd) - spent_cost_usd))
+        if stage_max_cost_usd is not None:
+            caps.append(max(0.0, float(stage_max_cost_usd) - spent_cost_usd))
+        return min(caps) if caps else None
+
+    for entry in schedule["entries"]:
         if stopped_early:
             break
-        for task in active_tasks:
-            if stopped_early:
+        attempt = int(entry["attempt"])
+        task_id = str(entry["task"])
+        name = str(entry["strategy"])
+        task = task_map[task_id]
+        key = (attempt, task_id, name)
+        if key in settled_keys:
+            continue
+
+        if max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
+            stopped_early = True
+            stop_reason = "max_cost_usd_reached"
+            break
+        if max_tokens is not None and spent_tokens >= max_tokens:
+            stopped_early = True
+            stop_reason = "max_tokens_reached"
+            break
+        if stop_after_settled is not None and len(settled_keys) >= stop_after_settled:
+            stopped_early = True
+            stop_reason = "stop_after_settled_reached"
+            break
+        if stage_max_cost_usd is not None and spent_cost_usd >= stage_max_cost_usd:
+            stopped_early = True
+            stop_reason = "stage_max_cost_usd_reached"
+            break
+        if stage_max_tokens is not None and spent_tokens >= stage_max_tokens:
+            stopped_early = True
+            stop_reason = "stage_max_tokens_reached"
+            break
+
+        if command is not None:
+            try:
+                unchanged_harness = _probe_live_harness(command) == target_info
+            except ValueError:
+                unchanged_harness = False
+            if not unchanged_harness:
+                stopped_early = True
+                stop_reason = "harness_changed"
+                _save_checkpoint()
                 break
-            for name in strategies:
-                key = (attempt, str(task.id), name)
-                if key in settled_keys:
-                    continue
-                if max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
-                    stopped_early = True
-                    stop_reason = "max_cost_usd_reached"
-                    break
-                if max_tokens is not None and spent_tokens >= max_tokens:
-                    stopped_early = True
-                    stop_reason = "max_tokens_reached"
-                    break
 
-                if command is not None:
-                    try:
-                        unchanged_harness = _probe_live_harness(command) == target_info
-                    except ValueError:
-                        unchanged_harness = False
-                    if not unchanged_harness:
-                        stopped_early = True
-                        stop_reason = "harness_changed"
-                        _save_checkpoint()
-                        break
-                spec = STRATEGIES[name]
-                # Persist the pending attempt before any potentially billable call.
-                in_flight = {"attempt": attempt, "task": str(task.id), "strategy": name}
-                _save_checkpoint()
-                if task_runner is not None:
-                    rec = task_runner(task, spec, attempt)
-                elif fake:
-                    rec = _fake_run_task(task, spec, attempt=attempt, seed=seed)
-                else:
-                    rec = _real_run_task(
-                        runner,
-                        task,
-                        spec,
-                        attempt=attempt,
-                        model=effective_model,
-                        reasoning_effort=reasoning_effort,
-                        permission=permission,
-                        command_prefix=command,
-                        per_attempt_budget_usd=min(
-                            per_attempt_budget_usd
-                            if per_attempt_budget_usd is not None
-                            else max_cost_usd,
-                            max_cost_usd - spent_cost_usd,
-                        )
-                        if max_cost_usd is not None
-                        else per_attempt_budget_usd,
-                    )
+        spec = STRATEGIES[name]
+        # Persist the pending attempt before any potentially billable call.
+        in_flight = {"attempt": attempt, "task": task_id, "strategy": name}
+        _save_checkpoint()
+        if task_runner is not None:
+            rec = task_runner(task, spec, attempt)
+        elif fake:
+            rec = _fake_run_task(task, spec, attempt=attempt, seed=seed)
+        else:
+            rec = _real_run_task(
+                runner,
+                task,
+                spec,
+                attempt=attempt,
+                model=effective_model,
+                reasoning_effort=reasoning_effort,
+                permission=permission,
+                command_prefix=command,
+                per_attempt_budget_usd=_effective_attempt_budget(),
+            )
 
-                if (rec.get("attempt"), str(rec.get("task")), rec.get("strategy")) != key:
-                    raise ValueError("返回样本身份不匹配，保留待核对检查点")
-                if not _finite_nonnegative(rec.get("cost_usd")):
-                    rec["cost_usd"] = None
-                if _record_total_tokens(rec) is None:
-                    rec["tokens"] = None
-                results_by_strategy[name].append(rec)
-                settled_keys.add(key)
-                in_flight = None
+        if (rec.get("attempt"), str(rec.get("task")), rec.get("strategy")) != key:
+            raise ValueError("返回样本身份不匹配，保留待核对检查点")
+        if not _finite_nonnegative(rec.get("cost_usd")):
+            rec["cost_usd"] = None
+        if _record_total_tokens(rec) is None:
+            rec["tokens"] = None
+        results_by_strategy[name].append(rec)
+        settled_keys.add(key)
+        in_flight = None
 
-                cost_val = rec.get("cost_usd")
-                if _finite_nonnegative(cost_val):
-                    spent_cost_usd += float(cost_val)
-                tok_val = _record_total_tokens(rec)
-                if tok_val is not None:
-                    spent_tokens += tok_val
+        cost_val = rec.get("cost_usd")
+        if _finite_nonnegative(cost_val):
+            spent_cost_usd += float(cost_val)
+        tok_val = _record_total_tokens(rec)
+        if tok_val is not None:
+            spent_tokens += tok_val
 
-                # 价格/用量缺失时不按 0 继续，直接熔断暂停并保留已完成样本
-                if not fake and not _observed_matches(
-                    fingerprint["harness_git_sha"], rec.get("observed_harness_sha")
-                ):
-                    stopped_early = True
-                    stop_reason = "unverified_observed_harness"
-                elif not fake and rec.get("observed_main_models") != [effective_model]:
-                    stopped_early = True
-                    stop_reason = "unverified_observed_model"
-                elif max_cost_usd is not None and (
-                    not _finite_nonnegative(cost_val)
-                    or (not fake and rec.get("cost_complete") is not True)
-                ):
-                    stopped_early = True
-                    stop_reason = "unknown_cost_under_budget_limit"
-                elif max_tokens is not None and (
-                    tok_val is None or (not fake and rec.get("usage_verified") is not True)
-                ):
-                    stopped_early = True
-                    stop_reason = "unknown_usage_under_token_limit"
-                elif max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
-                    stopped_early = True
-                    stop_reason = "max_cost_usd_reached"
-                elif max_tokens is not None and spent_tokens >= max_tokens:
-                    stopped_early = True
-                    stop_reason = "max_tokens_reached"
+        # 价格/用量缺失时不按 0 继续，直接熔断暂停并保留已完成样本
+        if not fake and not _observed_matches(
+            fingerprint["harness_git_sha"], rec.get("observed_harness_sha")
+        ):
+            stopped_early = True
+            stop_reason = "unverified_observed_harness"
+        elif not fake and rec.get("observed_main_models") != [effective_model]:
+            stopped_early = True
+            stop_reason = "unverified_observed_model"
+        elif (max_cost_usd is not None or stage_max_cost_usd is not None) and (
+            not _finite_nonnegative(cost_val)
+            or (not fake and rec.get("cost_complete") is not True)
+        ):
+            stopped_early = True
+            stop_reason = "unknown_cost_under_budget_limit"
+        elif (max_tokens is not None or stage_max_tokens is not None) and (
+            tok_val is None or (not fake and rec.get("usage_verified") is not True)
+        ):
+            stopped_early = True
+            stop_reason = "unknown_usage_under_token_limit"
+        elif max_cost_usd is not None and spent_cost_usd >= max_cost_usd:
+            stopped_early = True
+            stop_reason = "max_cost_usd_reached"
+        elif max_tokens is not None and spent_tokens >= max_tokens:
+            stopped_early = True
+            stop_reason = "max_tokens_reached"
+        elif (
+            len(settled_keys) < planned_attempts
+            and stop_after_settled is not None
+            and len(settled_keys) >= stop_after_settled
+        ):
+            stopped_early = True
+            stop_reason = "stop_after_settled_reached"
+        elif (
+            len(settled_keys) < planned_attempts
+            and stage_max_cost_usd is not None
+            and spent_cost_usd >= stage_max_cost_usd
+        ):
+            stopped_early = True
+            stop_reason = "stage_max_cost_usd_reached"
+        elif (
+            len(settled_keys) < planned_attempts
+            and stage_max_tokens is not None
+            and spent_tokens >= stage_max_tokens
+        ):
+            stopped_early = True
+            stop_reason = "stage_max_tokens_reached"
 
-                _save_checkpoint()
-                if stopped_early:
-                    break
+        _save_checkpoint()
+        if stopped_early:
+            break
 
     _save_checkpoint()
     return _assemble_report(
@@ -1556,6 +1899,9 @@ def run_benchmark(
         results_by_strategy=results_by_strategy,
         strategies=strategies,
         budget_guard=_current_guard(),
+        schedule=schedule,
+        provider_snapshot=provider_snapshot,
+        price_snapshot=price_snapshot,
     )
 
 
@@ -1602,8 +1948,21 @@ def format_report_markdown(report: dict[str, Any]) -> str:
         "task_set_hash",
         "prompt_hash",
         "tools_hash",
+        "schedule_policy",
+        "order_hash",
+        "provider_config_hash",
+        "price_snapshot_hash",
+        "budget_config",
     ):
-        lines.append(f"| `{key}` | `{fp.get(key)}` |")
+        if key in fp:
+            lines.append(f"| `{key}` | `{fp.get(key)}` |")
+    sched = report.get("schedule") or {}
+    ab_ba = sched.get("ab_ba_counts")
+    if isinstance(ab_ba, dict):
+        lines.append(
+            f"| `ab_ba_counts` | `AB={ab_ba.get('ab')} / BA={ab_ba.get('ba')} "
+            f"(pilot {ab_ba.get('pilot_ab')}/{ab_ba.get('pilot_ba')})` |"
+        )
 
     guard = report.get("budget_guard") or {}
     if guard:
@@ -1739,6 +2098,25 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         help="单次尝试传给 CLI 的 --max-budget-usd 上限",
     )
+    parser.add_argument(
+        "--stop-after-settled",
+        type=int,
+        help="仅由评测器消费：达到第 N 次已结算边界时主动 checkpoint 并安全暂停（不改实验指纹）",
+    )
+    parser.add_argument(
+        "--stage-max-cost-usd",
+        type=float,
+        help="可选阶段累计费用准入上限（USD，不得超过 --max-cost-usd，不改实验指纹）",
+    )
+    parser.add_argument(
+        "--stage-max-tokens",
+        type=int,
+        help="可选阶段累计 token 准入上限（不得超过 --max-tokens，不改实验指纹）",
+    )
+    parser.add_argument(
+        "--pilot-tasks",
+        help="可选试点任务 ID 列表（逗号分隔），置于冻结计划最前以支持分阶段暂停与续跑",
+    )
     parser.add_argument("--resume", type=Path, help="从已有配对报告检查点断点续跑")
     parser.add_argument("--output", type=Path, help="JSON 报告输出路径")
     parser.add_argument("--markdown-output", type=Path, help="可选 Markdown 报告输出路径")
@@ -1796,6 +2174,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     strategies = [s.strip() for s in args.strategies.split(",") if s.strip()]
+    pilot_tasks = (
+        [s.strip() for s in args.pilot_tasks.split(",") if s.strip()]
+        if args.pilot_tasks
+        else None
+    )
     target_output = args.output or args.resume
     report = run_benchmark(
         tasks,
@@ -1810,6 +2193,10 @@ def main(argv: list[str] | None = None) -> int:
         max_cost_usd=args.max_cost_usd,
         max_tokens=args.max_tokens,
         per_attempt_budget_usd=args.per_attempt_budget_usd,
+        stop_after_settled=args.stop_after_settled,
+        stage_max_cost_usd=args.stage_max_cost_usd,
+        stage_max_tokens=args.stage_max_tokens,
+        pilot_tasks=pilot_tasks,
         checkpoint_path=target_output,
         resume_path=args.resume,
     )

@@ -29,12 +29,26 @@ DEFERRED_BUILTIN_TOOLS: frozenset[str] = frozenset(
     }
 )
 # 低频工程工具按组试验延迟暴露（未选中的组保持直接暴露作为对照）
+ToolExposureProfile = str  # "full" | "compact"
+
 DEFERRED_TOOL_GROUPS: dict[str, frozenset[str]] = {
     "symbols": frozenset({"outline", "read_symbol", "find_symbol"}),
     "analysis": frozenset({"calculate", "data_analyze"}),
     "remote": frozenset({"ssh_exec"}),
     "background": frozenset({"command_output", "command_kill"}),
+    "branch": frozenset({"branch_spawn", "branch_wait", "branch_status", "branch_cancel"}),
+    "lsp": frozenset({"lsp_definition", "lsp_references", "lsp_hover", "lsp_diagnostics"}),
+    "toolchain": frozenset({"toolchain_build", "toolchain_test", "toolchain_lint"}),
 }
+
+COMPACT_DEFERRED_BUILTIN_TOOLS: frozenset[str] = frozenset().union(*DEFERRED_TOOL_GROUPS.values())
+
+
+def get_deferred_builtin_tools(profile: ToolExposureProfile = "full") -> frozenset[str]:
+    """按工具曝光档位返回需延迟暴露的内置工具集合（设计 0043 A03）。"""
+    if str(profile or "").strip().lower() == "compact":
+        return COMPACT_DEFERRED_BUILTIN_TOOLS
+    return DEFERRED_BUILTIN_TOOLS
 
 
 COMPACT_DESC_CHARS = 160
@@ -113,9 +127,7 @@ def discovery_registry(
         deferred_builtin_names = DEFERRED_BUILTIN_TOOLS
     else:
         deferred_builtin_names = frozenset()
-    builtin_catalog = [
-        t for t in registry.list_tools() if t.name in deferred_builtin_names
-    ]
+    builtin_catalog = [t for t in registry.list_tools() if t.name in deferred_builtin_names]
     catalog = (mcp_catalog if defer_mcp else []) + builtin_catalog
     if not catalog or registry.get(SEARCH) or registry.get(CALL):
         return registry
@@ -161,9 +173,7 @@ def discovery_registry(
                 "query": args.query,
                 "total_matches": len(matches),
                 "returned": len(page),
-                "deferred_builtin_hits": sum(
-                    1 for t in page if t.name in deferred_builtin_names
-                ),
+                "deferred_builtin_hits": sum(1 for t in page if t.name in deferred_builtin_names),
             }
             if experiment_metrics:
                 discovery_payload.update(

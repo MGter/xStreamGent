@@ -1,4 +1,4 @@
-"""审计包导出器：json / md / html / bundle（设计 0010 §6）。"""
+"""审计包导出器：json / md / html / bundle（设计 0010 §6 / 设计 0044 §44-A）。"""
 
 from __future__ import annotations
 
@@ -17,9 +17,11 @@ from xsgent.app.audit.aggregator import build_session_audit
 from xsgent.app.audit.charts_html import render_audit_html, render_multi_html
 from xsgent.app.audit.charts_text import format_audit_text, format_multi_text
 from xsgent.app.audit.redact import (
+    RedactionSession,
     RedactProfile,
     RedactReport,
     dry_run_scan,
+    project_session_stats_only,
     redact_obj,
     redact_text,
 )
@@ -74,6 +76,11 @@ def render_audit_markdown(audit: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _enforce_redaction_gate(profile: RedactProfile, allow_unredacted: bool) -> None:
+    if profile == "none" and not allow_unredacted:
+        raise ValueError("未显式授权禁止使用 profile='none'（需 allow_unredacted=True）")
+
+
 def prepare_export_audit(
     store: SessionStore,
     session_id: str,
@@ -82,17 +89,35 @@ def prepare_export_audit(
     price: ModelPrice | None = None,
     include_messages: bool = False,
     correlate_runtime_log: bool = False,
+    allow_unredacted: bool = False,
+    stats_only: bool = False,
+    session: RedactionSession | None = None,
 ) -> tuple[dict[str, Any], RedactReport]:
+    _enforce_redaction_gate(profile, allow_unredacted)
     raw = build_session_audit(
         store,
         session_id,
         price=price,
-        include_messages=include_messages,
+        include_messages=(include_messages and not stats_only),
         correlate_runtime_log=correlate_runtime_log,
     )
     ws = raw["session"].get("cwd") or ""
+    red_session = session or (
+        RedactionSession(profile=profile, workspaces=[ws] if ws else [])
+        if profile != "none"
+        else None
+    )
     report = RedactReport(profile=profile)
-    cleaned = redact_obj(raw, profile=profile, workspace=ws, report=report)
+    payload: dict[str, Any] = (
+        project_session_stats_only(raw, session=red_session, profile=profile) if stats_only else raw
+    )
+    cleaned = redact_obj(
+        payload,
+        profile=profile,
+        workspace=ws,
+        report=report,
+        session=red_session,
+    )
     cleaned["redaction"] = report.to_dict()
     return cleaned, report
 
@@ -102,11 +127,25 @@ def redact_audit_payload(
     *,
     profile: RedactProfile = "standard",
     workspace: str | None = None,
+    allow_unredacted: bool = False,
+    session: RedactionSession | None = None,
 ) -> tuple[dict[str, Any], RedactReport]:
     """对跨会话审计或 RSI 报告执行统一脱敏（默认 standard，Fail-closed）。"""
+    _enforce_redaction_gate(profile, allow_unredacted)
     ws = workspace or str((payload.get("scope") or {}).get("cwd") or payload.get("cwd") or "")
+    red_session = session or (
+        RedactionSession(profile=profile, workspaces=[ws] if ws else [])
+        if profile != "none"
+        else None
+    )
     report = RedactReport(profile=profile)
-    cleaned = redact_obj(payload, profile=profile, workspace=ws, report=report)
+    cleaned = redact_obj(
+        payload,
+        profile=profile,
+        workspace=ws,
+        report=report,
+        session=red_session,
+    )
     cleaned["redaction"] = report.to_dict()
     return cleaned, report
 
@@ -134,30 +173,65 @@ def export_session_audit(
     include_messages: bool = False,
     correlate_runtime_log: bool = False,
     dry_run: bool = False,
+    allow_unredacted: bool = False,
+    stats_only: bool = False,
 ) -> dict[str, Any]:
     """导出单会话审计包；``dry_run=True`` 仅做脱敏预审不写盘。"""
+    _enforce_redaction_gate(profile, allow_unredacted)
     if dry_run:
         raw = build_session_audit(
             store,
             session_id,
             price=price,
-            include_messages=include_messages,
+            include_messages=(include_messages and not stats_only),
             correlate_runtime_log=correlate_runtime_log,
         )
-        scan = dry_run_scan(raw, profile=profile, workspace=raw["session"].get("cwd") or "")
+        ws_raw = raw["session"].get("cwd") or ""
+        red_session = (
+            RedactionSession(profile=profile, workspaces=[ws_raw] if ws_raw else [])
+            if profile != "none"
+            else None
+        )
+        payload = (
+            project_session_stats_only(raw, session=red_session, profile=profile)
+            if stats_only
+            else raw
+        )
+        scan = dry_run_scan(
+            payload,
+            profile=profile,
+            workspace=ws_raw,
+            session=red_session,
+        )
         return {"dry_run": True, "redaction": scan.to_dict(), "output": None}
+
+    raw_meta = build_session_audit(
+        store,
+        session_id,
+        price=price,
+        include_messages=False,
+        correlate_runtime_log=False,
+    )
+    ws_orig = str(raw_meta["session"].get("cwd") or "")
+    red_session = (
+        RedactionSession(profile=profile, workspaces=[ws_orig] if ws_orig else [])
+        if profile != "none"
+        else None
+    )
 
     audit, report = prepare_export_audit(
         store,
         session_id,
         profile=profile,
         price=price,
-        include_messages=include_messages or fmt == "bundle",
+        include_messages=(include_messages or fmt == "bundle") and not stats_only,
         correlate_runtime_log=correlate_runtime_log,
+        allow_unredacted=allow_unredacted,
+        stats_only=stats_only,
+        session=red_session,
     )
     target = out_path if out_path is not None else Path(default_audit_filename(session_id, fmt))
     target.parent.mkdir(parents=True, exist_ok=True)
-    ws = audit["session"].get("cwd") or ""
 
     if fmt == "json":
         target.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -174,72 +248,100 @@ def export_session_audit(
                 (json.dumps(audit, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
                 manifest_files,
             )
-            _tar_add_bytes(
-                tf, "audit.md", render_audit_markdown(audit).encode("utf-8"), manifest_files
-            )
-            _tar_add_bytes(
-                tf, "audit.html", render_audit_html(audit).encode("utf-8"), manifest_files
-            )
-
-            # 主会话与子会话脱敏 JSONL
-            main_path = store.path_for(session_id)
-            if store.exists(session_id):
-                red = redact_text(
-                    store.export_plaintext(session_id),
-                    profile=profile,
-                    workspace=ws,
+            if not stats_only:
+                _tar_add_bytes(
+                    tf, "audit.md", render_audit_markdown(audit).encode("utf-8"), manifest_files
                 )
                 _tar_add_bytes(
-                    tf, f"sessions/{session_id}.jsonl", red.encode("utf-8"), manifest_files
+                    tf, "audit.html", render_audit_html(audit).encode("utf-8"), manifest_files
                 )
-            for child in audit["subagents"]["tree"]:
-                cid = str(child.get("child_id") or "")
-                try:
-                    if not store.exists(cid):
-                        continue
-                    child_text = store.export_plaintext(cid)
-                except Exception:
-                    continue
-                red = redact_text(
-                    child_text,
-                    profile=profile,
-                    workspace=ws,
-                )
-                _tar_add_bytes(tf, f"sessions/{cid}.jsonl", red.encode("utf-8"), manifest_files)
 
-            # 留底与蜂群目录
-            side_dir = main_path.with_suffix("")
-            for sub in ("branches", "swarm", "tool-outputs"):
-                sdir = side_dir / sub
-                if not sdir.is_dir():
-                    continue
-                for f in sorted(sdir.iterdir()):
-                    if f.is_file():
-                        red = redact_text(
-                            f.read_text(encoding="utf-8", errors="replace"),
-                            profile=profile,
-                            workspace=ws,
-                        )
-                        _tar_add_bytes(tf, f"{sub}/{f.name}", red.encode("utf-8"), manifest_files)
-
-            # 过滤后的运行日志片段
-            log_file = xsgent_home() / "logs" / "xsgent.log"
-            if log_file.is_file():
-                matched = [
-                    line
-                    for line in log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                    if session_id in line
-                ][-500:]
-                if matched:
-                    red = redact_text("\n".join(matched) + "\n", profile=profile, workspace=ws)
-                    _tar_add_bytes(
-                        tf, "logs/xsgent-filtered.log", red.encode("utf-8"), manifest_files
+                # 主会话与子会话脱敏 JSONL
+                main_path = store.path_for(session_id)
+                if store.exists(session_id):
+                    red = redact_text(
+                        store.export_plaintext(session_id),
+                        profile=profile,
+                        workspace=ws_orig,
+                        report=report,
+                        location="$.bundle.main_jsonl",
+                        session=red_session,
                     )
+                    _tar_add_bytes(
+                        tf, f"sessions/{session_id}.jsonl", red.encode("utf-8"), manifest_files
+                    )
+                for child in audit.get("subagents", {}).get("tree", []):
+                    cid = str(child.get("child_id") or "")
+                    try:
+                        if not store.exists(cid):
+                            continue
+                        child_text = store.export_plaintext(cid)
+                    except Exception:
+                        continue
+                    red = redact_text(
+                        child_text,
+                        profile=profile,
+                        workspace=ws_orig,
+                        report=report,
+                        location="$.bundle.child_jsonl",
+                        session=red_session,
+                    )
+                    _tar_add_bytes(tf, f"sessions/{cid}.jsonl", red.encode("utf-8"), manifest_files)
+
+                # 留底与蜂群目录
+                side_dir = main_path.with_suffix("")
+                for sub in ("branches", "swarm", "tool-outputs"):
+                    sdir = side_dir / sub
+                    if not sdir.is_dir():
+                        continue
+                    for f in sorted(sdir.iterdir()):
+                        if f.is_file():
+                            red = redact_text(
+                                f.read_text(encoding="utf-8", errors="replace"),
+                                profile=profile,
+                                workspace=ws_orig,
+                                report=report,
+                                location=f"$.bundle.{sub}",
+                                session=red_session,
+                            )
+                            _tar_add_bytes(
+                                tf, f"{sub}/{f.name}", red.encode("utf-8"), manifest_files
+                            )
+
+                # 过滤后的运行日志片段
+                log_file = xsgent_home() / "logs" / "xsgent.log"
+                if log_file.is_file():
+                    matched = [
+                        line
+                        for line in log_file.read_text(
+                            encoding="utf-8", errors="replace"
+                        ).splitlines()
+                        if session_id in line
+                    ][-500:]
+                    if matched:
+                        red = redact_text(
+                            "\n".join(matched) + "\n",
+                            profile=profile,
+                            workspace=ws_orig,
+                            report=report,
+                            location="$.bundle.log",
+                            session=red_session,
+                        )
+                        _tar_add_bytes(
+                            tf, "logs/xsgent-filtered.log", red.encode("utf-8"), manifest_files
+                        )
 
             manifest = {
                 "schema_version": "1.0",
-                "session_id": session_id,
-                "exported_at": audit["exported_at"],
+                "session_id": (
+                    red_session.alias("SESSION", session_id)
+                    if (red_session is not None and profile == "strict")
+                    else session_id
+                ),
+                "content_mode": "stats_only" if stats_only else "full_text",
+                "exported_at": audit.get(
+                    "exported_at", datetime.now().astimezone().isoformat(timespec="seconds")
+                ),
                 "redaction": report.to_dict(),
                 "sha256": manifest_files,
             }

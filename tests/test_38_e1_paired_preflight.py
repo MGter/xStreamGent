@@ -191,12 +191,15 @@ def test_resume_skips_settled_attempts_and_completes_remaining(tmp_path: Path) -
         strategies=["single", "swarm_verified"],
         repeat=1,
         fake=True,
-        max_cost_usd=1.0,
+        max_cost_usd=5.0,
+        stage_max_cost_usd=1.0,
         checkpoint_path=ckpt,
         task_runner=runner_part1,
     )
     assert len(first_calls) == 2
     assert partial["budget_guard"]["stopped_early"] is True
+    assert partial["budget_guard"]["stop_reason"] == "stage_max_cost_usd_reached"
+    assert partial["budget_guard"]["in_flight"] is None
 
     second_calls: list[tuple[int, str, str]] = []
 
@@ -299,7 +302,7 @@ def test_unknown_accounting_cannot_be_resumed(tmp_path: Path) -> None:
             tasks,
             strategies=["single"],
             fake=True,
-            max_cost_usd=2.0,
+            max_cost_usd=1.0,
             checkpoint_path=checkpoint,
             resume_path=checkpoint,
             task_runner=lambda *_args: pytest.fail("must not dispatch after unknown cost"),
@@ -439,3 +442,348 @@ def test_fake_report_cannot_be_compared_as_live() -> None:
     comparison = pb.compare_reports(report, {**report, "mode": "live"})
     assert comparison["comparable"] is False
     assert any("benchmark_mode" in r for r in comparison["incomparable_reasons"])
+
+
+E1_TEN_TASKS = (
+    "py-fix-failing-test,py-rename-function,py-bug-from-log,py-write-test,"
+    "cpp-multifile-refactor,hard-large-output-triage,hard-compaction-long-context,"
+    "hard-multifile-symbol-refactor,hard-subagent-parallel-audit,"
+    "hard-permission-readonly-boundary"
+)
+
+
+def test_42_0_e1_frozen_schedule_12_plus_48_matches_uninterrupted_60(tmp_path: Path) -> None:
+    """42-0：10 任务 × 3 重复先在 12 次试点安全暂停，再续跑 48 次，结果与 60 次直跑完全一致。"""
+    pb = _load_paired_benchmark()
+    runner = pb._load_eval_runner()
+    tasks = runner.discover_tasks(E1_TEN_TASKS)
+    assert len(tasks) == 10
+
+    full_order: list[tuple[int, str, str]] = []
+    full_report = pb.run_benchmark(
+        tasks,
+        strategies=["single", "swarm_verified"],
+        baseline="single",
+        repeat=3,
+        fake=True,
+        seed=42,
+        max_cost_usd=100.0,
+        max_tokens=1_000_000,
+        per_attempt_budget_usd=2.0,
+        task_runner=lambda t, s, a: (
+            full_order.append((a, str(t.id), s.name)) or _sample_record(t, s, a, cost_usd=0.1)
+        ),
+    )
+    assert len(full_order) == 60
+    ab_ba = full_report["schedule"]["ab_ba_counts"]
+    assert ab_ba == {
+        "ab": 15,
+        "ba": 15,
+        "pilot_ab": 3,
+        "pilot_ba": 3,
+        "remaining_ab": 12,
+        "remaining_ba": 12,
+    }
+
+    # 验证每个任务内部也是平衡的（3 次重复为 2/1 或 1/2，绝非 3/0）
+    entries = full_report["schedule"]["entries"]
+    per_task_first: dict[str, list[str]] = {}
+    for idx in range(0, len(entries), 2):
+        per_task_first.setdefault(entries[idx]["task"], []).append(entries[idx]["strategy"])
+    for tid, firsts in per_task_first.items():
+        assert len(firsts) == 3, tid
+        assert set(firsts) == {"single", "swarm_verified"}, tid
+
+    # 两阶段：12 次试点暂停 + 48 次续跑
+    ckpt = tmp_path / "e1_pilot_and_full.json"
+    staged_order: list[tuple[int, str, str]] = []
+    pilot = pb.run_benchmark(
+        tasks,
+        strategies=["single", "swarm_verified"],
+        baseline="single",
+        repeat=3,
+        fake=True,
+        seed=42,
+        max_cost_usd=100.0,
+        max_tokens=1_000_000,
+        per_attempt_budget_usd=2.0,
+        stop_after_settled=12,
+        checkpoint_path=ckpt,
+        task_runner=lambda t, s, a: (
+            staged_order.append((a, str(t.id), s.name)) or _sample_record(t, s, a, cost_usd=0.1)
+        ),
+    )
+    assert len(staged_order) == 12
+    assert pilot["budget_guard"]["completed_attempts"] == 12
+    assert pilot["budget_guard"]["planned_attempts"] == 60
+    assert pilot["budget_guard"]["stopped_early"] is True
+    assert pilot["budget_guard"]["stop_reason"] == "stop_after_settled_reached"
+    assert pilot["budget_guard"]["in_flight"] is None
+    assert {tid for _, tid, _ in staged_order} == {
+        "py-fix-failing-test",
+        "hard-subagent-parallel-audit",
+    }
+
+    resumed = pb.run_benchmark(
+        tasks,
+        strategies=["single", "swarm_verified"],
+        baseline="single",
+        repeat=3,
+        fake=True,
+        seed=42,
+        max_cost_usd=100.0,
+        max_tokens=1_000_000,
+        per_attempt_budget_usd=2.0,
+        checkpoint_path=ckpt,
+        resume_path=ckpt,
+        task_runner=lambda t, s, a: (
+            staged_order.append((a, str(t.id), s.name)) or _sample_record(t, s, a, cost_usd=0.1)
+        ),
+    )
+    assert staged_order == full_order
+    assert resumed["budget_guard"]["completed_attempts"] == 60
+    assert resumed["budget_guard"]["stopped_early"] is False
+    assert resumed["budget_guard"]["stop_reason"] is None
+    assert resumed["fingerprint"] == full_report["fingerprint"]
+
+
+def test_42_0_resume_rejects_budget_price_provider_and_order_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """42-0：恢复时预算扩大、定价漂移、提供方配置漂移或顺序篡改必须全部拒绝。"""
+    pb = _load_paired_benchmark()
+    tasks = _make_fake_tasks(pb, limit=2)
+    ckpt = tmp_path / "strict_resume.json"
+    monkeypatch.setenv("XSGENT_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.setenv("XSGENT_PRICE_SNAPSHOT", json.dumps({"input_per_million": 1.0}))
+
+    pb.run_benchmark(
+        tasks,
+        strategies=["single", "swarm_verified"],
+        repeat=1,
+        fake=True,
+        max_cost_usd=5.0,
+        max_tokens=50_000,
+        per_attempt_budget_usd=1.0,
+        stop_after_settled=2,
+        checkpoint_path=ckpt,
+        task_runner=lambda t, s, a: _sample_record(t, s, a, cost_usd=0.2),
+    )
+
+    # 1. 预算扩大拒绝
+    with pytest.raises(ValueError, match="budget_config"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single", "swarm_verified"],
+            repeat=1,
+            fake=True,
+            max_cost_usd=10.0,
+            max_tokens=50_000,
+            per_attempt_budget_usd=1.0,
+            checkpoint_path=ckpt,
+            resume_path=ckpt,
+            task_runner=lambda *_args: pytest.fail("must not run on budget drift"),
+        )
+
+    # 2. 定价快照漂移拒绝
+    monkeypatch.setenv("XSGENT_PRICE_SNAPSHOT", json.dumps({"input_per_million": 2.0}))
+    with pytest.raises(ValueError, match="price_snapshot_hash"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single", "swarm_verified"],
+            repeat=1,
+            fake=True,
+            max_cost_usd=5.0,
+            max_tokens=50_000,
+            per_attempt_budget_usd=1.0,
+            checkpoint_path=ckpt,
+            resume_path=ckpt,
+            task_runner=lambda *_args: pytest.fail("must not run on price drift"),
+        )
+    monkeypatch.setenv("XSGENT_PRICE_SNAPSHOT", json.dumps({"input_per_million": 1.0}))
+
+    # 3. 提供方配置漂移拒绝
+    monkeypatch.setenv("XSGENT_BASE_URL", "https://other.example.com/v1")
+    with pytest.raises(ValueError, match="provider_config_hash"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single", "swarm_verified"],
+            repeat=1,
+            fake=True,
+            max_cost_usd=5.0,
+            max_tokens=50_000,
+            per_attempt_budget_usd=1.0,
+            checkpoint_path=ckpt,
+            resume_path=ckpt,
+            task_runner=lambda *_args: pytest.fail("must not run on provider drift"),
+        )
+    monkeypatch.setenv("XSGENT_BASE_URL", "https://api.example.com/v1")
+
+    # 4. order_hash 篡改拒绝
+    raw = json.loads(ckpt.read_text(encoding="utf-8"))
+    tampered = {**raw, "fingerprint": {**raw["fingerprint"], "order_hash": "deadbeef00000000"}}
+    ckpt.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="order_hash"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single", "swarm_verified"],
+            repeat=1,
+            fake=True,
+            max_cost_usd=5.0,
+            max_tokens=50_000,
+            per_attempt_budget_usd=1.0,
+            checkpoint_path=ckpt,
+            resume_path=ckpt,
+            task_runner=lambda *_args: pytest.fail("must not run on order_hash drift"),
+        )
+
+
+def test_42_0_invalid_budgets_and_stage_cap_validation(tmp_path: Path) -> None:
+    """42-0：0/负数/NaN/inf 预算以及超过总账本的阶段上限必须直接拒绝。"""
+    pb = _load_paired_benchmark()
+    tasks = _make_fake_tasks(pb, limit=1)
+
+    for bad_cost in (0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_cost_usd"):
+            pb.run_benchmark(tasks, strategies=["single"], fake=True, max_cost_usd=bad_cost)
+        with pytest.raises(ValueError, match="per_attempt_budget_usd"):
+            pb.run_benchmark(
+                tasks, strategies=["single"], fake=True, per_attempt_budget_usd=bad_cost
+            )
+        with pytest.raises(ValueError, match="stage_max_cost_usd"):
+            pb.run_benchmark(tasks, strategies=["single"], fake=True, stage_max_cost_usd=bad_cost)
+
+    for bad_int in (0, -5):
+        with pytest.raises(ValueError, match="max_tokens"):
+            pb.run_benchmark(tasks, strategies=["single"], fake=True, max_tokens=bad_int)
+        with pytest.raises(ValueError, match="stop_after_settled"):
+            pb.run_benchmark(tasks, strategies=["single"], fake=True, stop_after_settled=bad_int)
+        with pytest.raises(ValueError, match="stage_max_tokens"):
+            pb.run_benchmark(tasks, strategies=["single"], fake=True, stage_max_tokens=bad_int)
+
+    with pytest.raises(ValueError, match="不得超过预批准总预算"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single"],
+            fake=True,
+            max_cost_usd=5.0,
+            stage_max_cost_usd=6.0,
+        )
+    with pytest.raises(ValueError, match="不得超过预批准总上限"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single"],
+            fake=True,
+            max_tokens=5000,
+            stage_max_tokens=6000,
+        )
+
+
+def test_42_0_live_rejects_missing_task_requirements_and_handles_io_and_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """42-0：真实模式禁止静默跳过缺依赖任务；检查点 I/O 失败释放锁；中途 SHA/模型漂移停线。"""
+    from types import SimpleNamespace
+
+    pb = _load_paired_benchmark()
+    sha = "b" * 40
+    monkeypatch.setattr(
+        pb,
+        "_probe_live_harness",
+        lambda _cmd: {
+            "harness_git_sha": sha,
+            "harness_dirty": False,
+            "harness_source_hash": None,
+            "tools_hash": "tools-42",
+        },
+    )
+
+    # 1. 缺外部依赖任务在真实模式下直接拒绝，不静默缩水 planned_attempts
+    missing_task = SimpleNamespace(
+        id="cpp-missing",
+        dir=tmp_path,
+        files_dir=tmp_path,
+        prompt="fix",
+        check="true",
+        timeout=10,
+        missing_requirements=lambda: ["nonexistent-compiler"],
+    )
+    with pytest.raises(ValueError, match="禁止静默跳过"):
+        pb.run_benchmark(
+            [missing_task],
+            strategies=["single"],
+            model="test-model",
+            max_cost_usd=5.0,
+            max_tokens=50_000,
+            checkpoint_path=tmp_path / "missing_req.json",
+        )
+
+    # 2. 检查点 I/O 失败时直接报错并释放 .lock，不继续派发
+    tasks = _make_fake_tasks(pb, limit=2)
+    io_ckpt = tmp_path / "io_fail.json"
+    orig_write = pb._atomic_write_json
+
+    def boom_write(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(pb, "_atomic_write_json", boom_write)
+    with pytest.raises(OSError, match="disk full"):
+        pb.run_benchmark(
+            tasks,
+            strategies=["single"],
+            fake=True,
+            checkpoint_path=io_ckpt,
+            task_runner=lambda *_args: pytest.fail(
+                "must not dispatch when pre-call checkpoint fails"
+            ),
+        )
+    assert not io_ckpt.with_name(io_ckpt.name + ".lock").exists()
+    monkeypatch.setattr(pb, "_atomic_write_json", orig_write)
+
+    # 3. 真实模式中 per_attempt_budget_usd 与剩余总预算、阶段预算取 min，且观测模型不一致立即停线
+    live_ckpt = tmp_path / "live_drift.json"
+    observed_caps: list[float] = []
+
+    def synthetic_drift(_runner: Any, task: Any, spec: Any, **kwargs: Any) -> dict[str, Any]:
+        observed_caps.append(kwargs["per_attempt_budget_usd"])
+        return {
+            **_sample_record(task, spec, kwargs["attempt"], cost_usd=0.25),
+            "observed_harness_sha": sha[:7],
+            "observed_main_models": ["wrong-model"],
+            "cost_complete": True,
+            "usage_verified": True,
+        }
+
+    monkeypatch.setattr(pb, "_real_run_task", synthetic_drift)
+    report = pb.run_benchmark(
+        tasks,
+        strategies=["single"],
+        model="expected-model",
+        max_cost_usd=10.0,
+        max_tokens=50_000,
+        per_attempt_budget_usd=0.8,
+        stage_max_cost_usd=0.5,
+        checkpoint_path=live_ckpt,
+    )
+    assert observed_caps == pytest.approx([0.5])
+    assert report["budget_guard"]["stopped_early"] is True
+    assert report["budget_guard"]["stop_reason"] == "unverified_observed_model"
+
+
+def test_42_0_secret_hygiene_in_provider_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """42-0：凭据与 URL 中的 userinfo/query token 绝不进入指纹或报告快照。"""
+    pb = _load_paired_benchmark()
+    monkeypatch.setenv("XSGENT_API_KEY", "sk-super-secret-value-12345")
+    monkeypatch.setenv("XSGENT_BASE_URL", "https://user:pass@api.example.com:8443/v1?api_key=secret")
+    tasks = _make_fake_tasks(pb, limit=1)
+    report = pb.run_benchmark(
+        tasks,
+        strategies=["single"],
+        fake=True,
+        task_runner=lambda t, s, a: _sample_record(t, s, a),
+    )
+    dumped = json.dumps(report, ensure_ascii=False)
+    assert "sk-super-secret-value-12345" not in dumped
+    assert "user:pass" not in dumped
+    assert "api_key=secret" not in dumped
+    assert report["provider_snapshot"]["base_url"] == "https://api.example.com:8443/v1"

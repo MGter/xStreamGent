@@ -345,6 +345,8 @@ class SettingsSaveRequest(OpRequest):
     subagent_inherit_mcp: Any = Field(default=None, alias="subagentInheritMcp")
     web_search: Any = Field(default=None, alias="webSearch")
     web_network: Any = Field(default=None, alias="webNetwork")
+    expected_revision: str | None = Field(default=None, alias="expectedRevision")
+    operation_id: str | None = Field(default=None, alias="operationId")
 
 
 class ServerRestartRequest(SessionOpRequest):

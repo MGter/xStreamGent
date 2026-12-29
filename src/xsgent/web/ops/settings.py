@@ -12,6 +12,11 @@ from xsgent import model_catalog, persona
 from xsgent.app import providers as provider_service
 from xsgent.app.settings import SettingsSaveRequest as AppSettingsSaveRequest
 from xsgent.app.settings import save_all_settings, web_search_settings_payload
+from xsgent.app.settings_cas import (
+    SettingsConflictError,
+    bump_settings_revision,
+    compute_settings_revision,
+)
 from xsgent.app.view.keymap import DEFAULT_KEYS, load_keymap
 from xsgent.config import (
     normalize_display_name,
@@ -197,6 +202,7 @@ async def handle_settings_get(hub: Any, client: Client, req: SettingsGetRequest)
     root = view.root if view is not None and workspace_for(view.root) is None else None
     experts = [feat.ExpertConfig.from_spec(spec) for spec in feat.load_experts().values()]
     return {
+        "settingsRevision": compute_settings_revision(),
         "model": current.model,
         "baseUrl": current.base_url,
         "proxy": current.proxy or "",
@@ -376,6 +382,10 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         request_kwargs["worktree_post_apply_cmd"] = text_arg(args, "worktreePostApplyCmd")
     if "policyModes" in args and isinstance(args["policyModes"], dict):
         request_kwargs["policy_modes"] = args["policyModes"]
+    if "expectedRevision" in args and args["expectedRevision"] is not None:
+        request_kwargs["expected_revision"] = str(args["expectedRevision"])
+    if "operationId" in args and args["operationId"] is not None:
+        request_kwargs["operation_id"] = str(args["operationId"])
     if not isinstance(request_kwargs["keys"], dict):
         raise HubError("快捷键设置不合法")
     validated_network = None
@@ -386,10 +396,19 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
             raise HubError(str(exc)) from exc
     try:
         result = save_all_settings(AppSettingsSaveRequest(**request_kwargs))
+    except SettingsConflictError as exc:
+        raise HubError(
+            str(exc),
+            code=exc.code,
+            currentRevision=exc.current_revision,
+            expectedRevision=exc.expected_revision,
+        ) from exc
     except ValueError as exc:
         raise HubError(str(exc)) from exc
-    if validated_network is not None:
+    committed_revision = result.settings_revision
+    if validated_network is not None and not result.deduplicated:
         save_web_network_config(validated_network)
+        committed_revision = bump_settings_revision()
         policy = getattr(hub, "network_policy", None)
         if policy is not None:
             policy.update(validated_network)
@@ -413,7 +432,7 @@ async def handle_settings_save(hub: Any, client: Client, req: SettingsSaveReques
         if not hub.suggest_enabled(item):
             hub.cancel_suggestions(item)
         hub.publish(item, {"type": "meta", "meta": hub.meta_payload(item)})
-    hub.broadcast({"type": "keys", "keys": result.keys})
+    hub.broadcast({"type": "keys", "keys": result.keys, "settingsRevision": committed_revision})
     return result.keys
 
 

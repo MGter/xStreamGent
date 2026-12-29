@@ -1,0 +1,307 @@
+/**
+ * 作用域分层审计导出与脱敏规则管理的纯状态归约器（设计 0044 §44-D）。
+ *
+ * 设计约束：
+ * - 纯函数、零 DOM 依赖，便于 ``node --test`` 离线单测与 Web 面板复用；
+ * - 管理两段式导出状态（时间窗筛选 -> 会话勾选 -> 干跑预审 -> 下载）与
+ *   脱敏规则 CAS 编辑状态（expectedRevision、冲突提示、防迟到响应乱序）。
+ */
+
+export function createInitialAuditExportState(defaultTz = 'UTC') {
+  return {
+    step: 'filter', // 'filter' | 'select' | 'preview'
+    filters: {
+      from: '',
+      to: '',
+      timezone: defaultTz || 'UTC',
+      workspace: '',
+      model: '',
+      archetype: 'all',
+      includeArchived: true,
+      includeSubagents: false,
+    },
+    contentMode: 'stats_only', // 'stats_only' | 'full_text'
+    redactProfile: 'strict', // 'strict' | 'standard'
+    adhocKeywords: [],
+    preview: null, // ExportPreviewResult
+    selectedSessionIds: [],
+    dryRun: null, // ExportDryRunResult
+    loading: false,
+    error: null,
+    activeRequestId: 0,
+    rules: {
+      revision: 'empty',
+      defaultProfile: 'strict',
+      builtins: {
+        secrets: true,
+        ips: true,
+        hosts: true,
+        emails: true,
+        paths: true,
+        usernames: true,
+        identifiers: true,
+      },
+      keywords: [],
+      legacyRegexCount: 0,
+      dirty: false,
+      saving: false,
+      conflict: null,
+      testResult: null,
+    },
+  };
+}
+
+export function auditExportReducer(state, action) {
+  if (!action || typeof action.type !== 'string') return state;
+
+  switch (action.type) {
+    case 'SET_FILTER': {
+      const nextFilters = { ...state.filters, [action.field]: action.value };
+      return {
+        ...state,
+        filters: nextFilters,
+        dryRun: null,
+        error: null,
+      };
+    }
+
+    case 'SET_CONTENT_MODE': {
+      const mode = action.mode === 'full_text' ? 'full_text' : 'stats_only';
+      return { ...state, contentMode: mode, dryRun: null, error: null };
+    }
+
+    case 'SET_REDACT_PROFILE': {
+      // Web 端永不允许 'none'
+      const profile = action.profile === 'standard' ? 'standard' : 'strict';
+      return { ...state, redactProfile: profile, dryRun: null, error: null };
+    }
+
+    case 'ADD_ADHOC_KEYWORD': {
+      const term = String(action.term || '').trim();
+      if (!term) return state;
+      if (state.adhocKeywords.includes(term)) return state;
+      return {
+        ...state,
+        adhocKeywords: [...state.adhocKeywords, term],
+        dryRun: null,
+      };
+    }
+
+    case 'REMOVE_ADHOC_KEYWORD': {
+      const term = String(action.term || '');
+      return {
+        ...state,
+        adhocKeywords: state.adhocKeywords.filter((k) => k !== term),
+        dryRun: null,
+      };
+    }
+
+    case 'PREVIEW_START': {
+      return {
+        ...state,
+        loading: true,
+        error: null,
+        activeRequestId: action.requestId ?? state.activeRequestId + 1,
+      };
+    }
+
+    case 'PREVIEW_SUCCESS': {
+      // 丢弃迟到响应
+      if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
+        return state;
+      }
+      const sessions = Array.isArray(action.preview?.sessions) ? action.preview.sessions : [];
+      return {
+        ...state,
+        step: 'select',
+        loading: false,
+        error: null,
+        preview: action.preview,
+        selectedSessionIds: sessions.map((s) => s.session_id),
+        dryRun: null,
+      };
+    }
+
+    case 'PREVIEW_ERROR': {
+      if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
+        return state;
+      }
+      return {
+        ...state,
+        loading: false,
+        error: String(action.error || '预览失败'),
+      };
+    }
+
+    case 'TOGGLE_SESSION': {
+      const sid = String(action.sessionId || '');
+      if (!sid) return state;
+      const exists = state.selectedSessionIds.includes(sid);
+      const next = exists
+        ? state.selectedSessionIds.filter((id) => id !== sid)
+        : [...state.selectedSessionIds, sid];
+      return { ...state, selectedSessionIds: next, dryRun: null };
+    }
+
+    case 'SELECT_ALL_SESSIONS': {
+      const sessions = Array.isArray(state.preview?.sessions) ? state.preview.sessions : [];
+      return {
+        ...state,
+        selectedSessionIds: action.selected ? sessions.map((s) => s.session_id) : [],
+        dryRun: null,
+      };
+    }
+
+    case 'DRY_RUN_SUCCESS': {
+      if (action.requestId !== undefined && action.requestId !== state.activeRequestId) {
+        return state;
+      }
+      return {
+        ...state,
+        step: 'preview',
+        loading: false,
+        error: null,
+        dryRun: action.dryRun,
+      };
+    }
+
+    case 'RULES_LOADED': {
+      const doc = action.rules || {};
+      return {
+        ...state,
+        rules: {
+          ...state.rules,
+          revision: String(doc.revision || 'empty'),
+          defaultProfile: doc.default_profile === 'standard' ? 'standard' : 'strict',
+          builtins: { ...state.rules.builtins, ...(doc.builtins || {}), secrets: true },
+          keywords: Array.isArray(doc.keywords) ? doc.keywords : [],
+          legacyRegexCount: Number(doc.legacy_regex_count || 0),
+          dirty: false,
+          saving: false,
+          conflict: null,
+        },
+      };
+    }
+
+    case 'RULES_ADD_KEYWORD': {
+      const term = String(action.term || '').trim();
+      if (!term) return state;
+      const kw = {
+        id: action.id || `kw_${Date.now()}`,
+        term,
+        replacement: action.replacement ? String(action.replacement).trim() : undefined,
+        case_sensitive: Boolean(action.case_sensitive),
+        word_boundary: Boolean(action.word_boundary),
+        enabled: true,
+        note: String(action.note || '').trim(),
+      };
+      return {
+        ...state,
+        rules: {
+          ...state.rules,
+          keywords: [...state.rules.keywords, kw],
+          dirty: true,
+        },
+      };
+    }
+
+    case 'RULES_REMOVE_KEYWORD': {
+      return {
+        ...state,
+        rules: {
+          ...state.rules,
+          keywords: state.rules.keywords.filter((k) => k.id !== action.id),
+          dirty: true,
+        },
+      };
+    }
+
+    case 'RULES_TOGGLE_BUILTIN': {
+      const key = String(action.key || '');
+      if (!key || key === 'secrets') return state; // L1 密钥脱敏不可关闭
+      return {
+        ...state,
+        rules: {
+          ...state.rules,
+          builtins: {
+            ...state.rules.builtins,
+            [key]: !state.rules.builtins[key],
+          },
+          dirty: true,
+        },
+      };
+    }
+
+    case 'RULES_SAVE_CONFLICT': {
+      return {
+        ...state,
+        rules: {
+          ...state.rules,
+          saving: false,
+          conflict: {
+            expectedRevision: action.expectedRevision,
+            currentRevision: action.currentRevision,
+            message: String(action.message || '脱敏规则已被其他客户端更新'),
+          },
+        },
+      };
+    }
+
+    case 'RULES_TEST_RESULT': {
+      return {
+        ...state,
+        rules: {
+          ...state.rules,
+          testResult: action.result || null,
+        },
+      };
+    }
+
+    default:
+      return state;
+  }
+}
+
+export function buildExportPayload(state) {
+  const payload = {
+    from: state.filters.from || null,
+    to: state.filters.to || null,
+    timezone: state.filters.timezone || 'UTC',
+    include_archived: Boolean(state.filters.includeArchived),
+    include_subagents: Boolean(state.filters.includeSubagents),
+    content_mode: state.contentMode,
+    redact_profile: state.redactProfile,
+    adhoc_keywords: [...state.adhocKeywords],
+  };
+  if (state.filters.workspace) {
+    payload.workspaces = [state.filters.workspace];
+  }
+  if (state.filters.model) {
+    payload.models = [state.filters.model];
+  }
+  if (state.filters.archetype && state.filters.archetype !== 'all') {
+    payload.archetypes = [state.filters.archetype];
+  }
+  if (state.preview !== null) {
+    payload.session_ids = [...state.selectedSessionIds];
+  }
+  return payload;
+}
+
+export function buildSaveRulesPayload(state, operationId) {
+  return {
+    expectedRevision: state.rules.revision,
+    operationId,
+    default_profile: state.rules.defaultProfile,
+    builtins: { ...state.rules.builtins, secrets: true },
+    keywords: state.rules.keywords.map((kw) => ({
+      id: kw.id,
+      term: kw.term,
+      ...(kw.replacement ? { replacement: kw.replacement } : {}),
+      case_sensitive: Boolean(kw.case_sensitive),
+      word_boundary: Boolean(kw.word_boundary),
+      enabled: kw.enabled !== false,
+      ...(kw.note ? { note: kw.note } : {}),
+    })),
+  };
+}

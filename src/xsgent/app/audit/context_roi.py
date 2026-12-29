@@ -51,9 +51,7 @@ COLD_START_ATTRIBUTIONS: tuple[str, ...] = (
 )
 
 
-def _compaction_between(
-    compactions: list[float], prev_at: object, cur_at: object
-) -> bool:
+def _compaction_between(compactions: list[float], prev_at: object, cur_at: object) -> bool:
     t_prev = parse_iso(prev_at)
     t_cur = parse_iso(cur_at)
     if t_prev is None or t_cur is None:
@@ -77,13 +75,9 @@ def _classify_cold_start(
     if prev_model and cur_model and prev_model != cur_model:
         return "route_switch"
     sections = [
-        str(s).strip().lower()
-        for s in (ev.get("prefix_changed_sections") or [])
-        if str(s).strip()
+        str(s).strip().lower() for s in (ev.get("prefix_changed_sections") or []) if str(s).strip()
     ]
-    if compaction_between or any(
-        "compact" in s or "summary" in s or "摘要" in s for s in sections
-    ):
+    if compaction_between or any("compact" in s or "summary" in s or "摘要" in s for s in sections):
         return "compaction"
     if any("tool" in s or "工具" in s for s in sections):
         return "tools_changed"
@@ -251,6 +245,8 @@ def analyze_prefix_and_cold_starts(
 def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
     """聚合静默上下文裁剪、Token 估算校准、finish_reason 与按协议/模型重试可靠性。"""
     calls_trimmed = 0
+    hard_trim_calls = 0
+    rolling_fold_calls = 0
     dropped_turns_total = 0
     shortened_tools_total = 0
     dropped_messages_total = 0
@@ -275,6 +271,10 @@ def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
             dm = int(ct.get("dropped_messages", 0) or 0)
             if dt > 0 or st > 0 or dm > 0:
                 calls_trimmed += 1
+                if dt > 0 or dm > 0:
+                    hard_trim_calls += 1
+                elif st > 0:
+                    rolling_fold_calls += 1
                 dropped_turns_total += dt
                 shortened_tools_total += st
                 dropped_messages_total += dm
@@ -377,7 +377,10 @@ def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "context_trimmed": {
+            "definition_version": "context-trim-v2",
             "calls_trimmed": calls_trimmed,
+            "hard_trim_calls": hard_trim_calls,
+            "rolling_fold_calls": rolling_fold_calls,
             "dropped_turns_total": dropped_turns_total,
             "shortened_tools_total": shortened_tools_total,
             "dropped_messages_total": dropped_messages_total,
@@ -920,9 +923,7 @@ def summarize_cache_miss_reasons(
         "total_prompt_tokens": total_prompt_tokens,
         "total_cached_tokens": total_cached_tokens,
         "total_uncached_tokens": total_uncached_tokens,
-        "cold_start_attribution": dict(
-            context_and_cache.get("cold_start_attribution") or {}
-        ),
+        "cold_start_attribution": dict(context_and_cache.get("cold_start_attribution") or {}),
         "zero_cache_large_count": len(context_and_cache.get("zero_cache_large") or []),
         "missing_cache_info_count": int(context_and_cache.get("missing_cache_info_count") or 0),
     }

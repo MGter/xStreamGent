@@ -259,16 +259,13 @@ def test_interleaved_execution_and_adherence_rate(
     report = bench.run_benchmark(
         tasks, strategies=["single", "swarm_verified"], repeat=2, fake=True, seed=11
     )
-    assert order == [
-        (1, "c-explain-only", "single"),
-        (1, "c-explain-only", "swarm_verified"),
-        (1, "calc-exact-arithmetic", "single"),
-        (1, "calc-exact-arithmetic", "swarm_verified"),
-        (2, "c-explain-only", "single"),
-        (2, "c-explain-only", "swarm_verified"),
-        (2, "calc-exact-arithmetic", "single"),
-        (2, "calc-exact-arithmetic", "swarm_verified"),
+    expected_order = [
+        (e["attempt"], e["task"], e["strategy"]) for e in report["schedule"]["entries"]
     ]
+    assert order == expected_order
+    assert len(order) == 8
+    assert report["schedule"]["ab_ba_counts"]["ab"] == 2
+    assert report["schedule"]["ab_ba_counts"]["ba"] == 2
     for s in report["summary_by_strategy"].values():
         assert s["strategy_adherence_rate"] == 1.0
 
