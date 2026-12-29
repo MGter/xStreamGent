@@ -22,7 +22,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from xsgent.agent.git_state import ensure_excluded, open_repo
-from xsgent.winconsole import hidden_window_kwargs
 
 RERERE_WORK_RELATIVE_DIR = Path(".xsgent") / "analysis" / "rerere" / "worktrees"
 RERERE_NOTE = (
@@ -86,14 +85,16 @@ class GitResult:
 
 def _run_git(cwd: Path, *args: str) -> GitResult:
     """在指定目录执行 git 并捕获 stdout/stderr（不抛异常，由调用方分类）。"""
+    from xsgent.agent.git_state import run_internal_git
+
     try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
+        proc = run_internal_git(
+            cwd,
+            *args,
+            purpose="internal_mutation",
             timeout=60,
-            **hidden_window_kwargs(),
+            include_author=True,
+            disable_filters=True,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return GitResult(127, "", f"执行 git 失败：{exc}")

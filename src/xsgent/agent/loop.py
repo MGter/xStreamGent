@@ -2920,13 +2920,22 @@ class Agent:
         """短超时计算相对检查点提交的净改动行数；失败或超时静默跳过。"""
         if self._registry.remote is not None or not commit:
             return None
+        from xsgent.agent.git_state import (
+            INTERNAL_GIT_SAFE_CONFIG_FLAGS,
+            build_internal_git_env,
+        )
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 "git",
+                *INTERNAL_GIT_SAFE_CONFIG_FLAGS,
                 "diff",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--numstat",
                 commit,
                 cwd=self._registry.root,
+                env=build_internal_git_env(),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,

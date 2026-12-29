@@ -292,10 +292,13 @@ class Host:
             )
             # diff/show may invoke configured external diff helpers unless explicitly disabled.
             if valid:
+                from xsgent.agent.git_state import INTERNAL_GIT_SAFE_CONFIG_FLAGS
+
                 safe = ["--no-ext-diff", "--no-textconv"] if sub in {"diff", "show", "log"} else []
                 return [
                     "git",
-                    *prefix,
+                    "--literal-pathspecs",
+                    *INTERNAL_GIT_SAFE_CONFIG_FLAGS,
                     "--no-pager",
                     sub,
                     *safe,

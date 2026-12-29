@@ -109,20 +109,17 @@ class PlannedCheck:
 
 def git_changed_files(root: Path) -> list[str]:
     """读取 git 工作区改动文件（含未跟踪文件），非 git 目录返回空列表。"""
+    from xsgent.agent.git_state import run_internal_git_bytes
+
     try:
-        completed = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ],
-            capture_output=True,
+        completed = run_internal_git_bytes(
+            root,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            purpose="internal_query",
             timeout=10,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return []

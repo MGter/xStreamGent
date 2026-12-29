@@ -23,7 +23,6 @@ from typing import Any
 
 from xsgent.llm import TokenUsage
 from xsgent.status import is_verify_command
-from xsgent.winconsole import hidden_window_kwargs
 
 SCHEMA_VERSION = 1
 _MAX_TARGET_PATHS = 20
@@ -95,25 +94,32 @@ def _cached_harness_fingerprint() -> tuple[str, str | None, bool, str | None]:
     dirty = False
     src_hash: str | None = None
     if repo_root is not None and (repo_root / ".git").exists():
+        from xsgent.agent.git_state import run_internal_git, run_internal_git_bytes
+
         try:
-            st = subprocess.run(
-                ["git", "status", "--porcelain", "--", "src/"],
-                cwd=repo_root,
-                capture_output=True,
-                text=True,
+            st = run_internal_git(
+                repo_root,
+                "status",
+                "--porcelain",
+                "--",
+                "src/",
+                purpose="internal_query",
                 timeout=3,
-                check=False,
-                **hidden_window_kwargs(),
+                disable_filters=False,
             )
             if st.returncode == 0 and st.stdout.strip():
                 dirty = True
-                diff = subprocess.run(
-                    ["git", "diff", "HEAD", "--", "src/"],
-                    cwd=repo_root,
-                    capture_output=True,
+                diff = run_internal_git_bytes(
+                    repo_root,
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "HEAD",
+                    "--",
+                    "src/",
+                    purpose="internal_query",
                     timeout=5,
-                    check=False,
-                    **hidden_window_kwargs(),
+                    disable_filters=False,
                 )
                 if diff.returncode == 0:
                     h = hashlib.sha256()

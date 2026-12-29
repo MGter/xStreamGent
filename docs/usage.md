@@ -301,6 +301,8 @@ Linux 探测 bwrap → Landlock；Windows 为受限令牌 ACL/Job；macOS Seatbe
 
 ### 严格隔离（显式启用）
 
+/permission 展示 requested_network（请求意图）与 effective_network（按当前模式和后端能力推导的状态）：enforced-deny / user-allowed / not-enforced / unavailable / unknown。它是策略与能力的展示，不是单次命令成功执行的证明。兼容模式默认 deny 不代表已断网。
+
 新会话可用：
 
 ```bash

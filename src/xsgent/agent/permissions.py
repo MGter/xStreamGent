@@ -67,7 +67,13 @@ PRESETS: dict[str, Preset] = {
 DEFAULT_PRESET_NAME = "workspace-write"
 
 
+if TYPE_CHECKING:
+    from xsgent.agent.sandbox_linux import SandboxBackend
+
 NetworkMode = Literal["deny", "allow"]
+EffectiveNetworkStatus = Literal[
+    "enforced-deny", "user-allowed", "not-enforced", "unavailable", "unknown"
+]
 
 
 @dataclass(frozen=True)
@@ -253,3 +259,84 @@ def evaluate_permission_rules(
         if any(fnmatch.fnmatchcase(key, pattern) for key in keys):
             decision = action
     return decision
+
+
+@dataclass(frozen=True)
+class NetworkEnforcementView:
+    """用户请求的网络意图（requested）与当前后端/模式下的真实网络隔离状态（effective）。"""
+
+    requested_network: NetworkMode
+    effective_network: EffectiveNetworkStatus
+    summary: str
+
+
+def describe_network_enforcement(
+    state: PermissionState,
+    backend: SandboxBackend | None = None,
+) -> NetworkEnforcementView:
+    """纯派生网络状态：严格区分请求意图、后端能力与实际强制执行状态，不冒充默认禁网。"""
+    req: NetworkMode = state.network_mode
+    if state.sandbox is SandboxMode.DANGER_FULL_ACCESS:
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="not-enforced",
+            summary="已跳过沙箱，网络隔离未启用",
+        )
+
+    if state.strict_isolation:
+        if req == "allow":
+            return NetworkEnforcementView(
+                requested_network=req,
+                effective_network="user-allowed",
+                summary="严格策略下用户已放行整条网络轴（非限定域名）",
+            )
+        if backend is None:
+            return NetworkEnforcementView(
+                requested_network=req,
+                effective_network="unavailable",
+                summary="严格策略要求禁网，但无可用沙箱后端（失败拒绝执行）",
+            )
+        caps = getattr(backend, "capabilities", None)
+        if caps is not None and getattr(caps, "network", None) == "verified":
+            return NetworkEnforcementView(
+                requested_network=req,
+                effective_network="enforced-deny",
+                summary="严格策略要求禁网（失败拒绝执行）",
+            )
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="unavailable",
+            summary="严格策略要求禁网，但当前后端网络隔离未验证或不可用（失败拒绝执行）",
+        )
+
+    # 非 strict 兼容模式
+    if req == "allow":
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="user-allowed",
+            summary="用户已放行网络（兼容模式不隔离网络）",
+        )
+    if backend is None:
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="unknown",
+            summary="沙箱后端不可用，网络状态未知",
+        )
+    bname = getattr(backend, "name", "")
+    if bname == "macos-seatbelt":
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="unknown",
+            summary="实验性请求断网，未验证",
+        )
+    if bname in ("bwrap", "landlock", "windows-acl"):
+        return NetworkEnforcementView(
+            requested_network=req,
+            effective_network="not-enforced",
+            summary="网络隔离未启用（兼容写隔离不保证禁网）",
+        )
+    return NetworkEnforcementView(
+        requested_network=req,
+        effective_network="unknown",
+        summary="未知后端，无法确认网络是否隔离",
+    )

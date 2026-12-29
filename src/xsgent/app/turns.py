@@ -39,11 +39,13 @@ from xsgent.agent.goal import (
 from xsgent.agent.loop import Agent, compose_system_prompt
 from xsgent.agent.permissions import (
     PRESETS,
+    NetworkEnforcementView,
     PermissionDecision,
     PermissionState,
     SandboxMode,
     confines_to_workspace,
     decide_permission,
+    describe_network_enforcement,
 )
 from xsgent.agent.sandbox_linux import SandboxBackend, SandboxProvider
 from xsgent.agent.session import Session, SessionError, SessionStore
@@ -338,16 +340,38 @@ def sandbox_backend_text(provider: SandboxProvider | None) -> str:
     return backend.label
 
 
+def resolve_network_status(
+    state: PermissionState,
+    provider: SandboxProvider | None,
+) -> NetworkEnforcementView:
+    """统一计算 CLI/TUI/Web 展示用的网络请求意图与实际生效状态。"""
+    backend: SandboxBackend | None = provider.describe() if provider is not None else None
+    return describe_network_enforcement(state, backend)
+
+
+def format_network_status(
+    state: PermissionState,
+    provider: SandboxProvider | None,
+) -> str:
+    """格式化网络策略与实际执行状态，避免兼容模式下把默认 deny 误读为已禁网。"""
+    view = resolve_network_status(state, provider)
+    return (
+        f"请求网络：{view.requested_network}；"
+        f"有效网络状态：{view.effective_network}（{view.summary}）"
+    )
+
+
 def permission_limits_text(state: PermissionState, provider: SandboxProvider | None) -> str:
     """解释普通写、升权、`/tmp` 后端差异、读写边界与网络范围。"""
     backend: SandboxBackend | None = provider.describe() if provider is not None else None
     backend_name = backend.name if backend is not None else ""
     parts: list[str] = []
+    net_view = describe_network_enforcement(state, backend)
     if state.strict_isolation:
         return (
-            "严格隔离：只运行已验证能力的沙箱与工具；网络策略="
-            + state.network_mode
-            + "；不支持的操作拒绝执行，禁止自动退回兼容模式。"
+            "严格隔离：只运行已验证能力的沙箱与工具；"
+            f"请求网络={net_view.requested_network}，实际网络={net_view.effective_network}"
+            f"（{net_view.summary}）；不支持的操作拒绝执行，禁止自动退回兼容模式。"
         )
     if state.preset_name == "auto":
         parts.append(
@@ -1692,7 +1716,8 @@ async def handle_slash_command(
             renderer.info(
                 "隔离："
                 + ("strict" if state.strict_isolation else "兼容写隔离（不保证禁网/读隔离）")
-                + f"；网络策略：{state.network_mode}"
+                + "；"
+                + format_network_status(state, provider)
                 + "；/permission strict-on|strict-off|network-allow|network-deny"
             )
             if session.approval_rules:

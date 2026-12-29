@@ -19,7 +19,6 @@ from pathlib import Path
 from stat import S_ISREG
 
 from xsgent.config import xsgent_home
-from xsgent.winconsole import hidden_window_kwargs
 
 INSTRUCTION_FILENAMES = ("AGENTS.md", "XSGENT.md")
 MAX_INSTRUCTION_FILE_CHARS = 16_000
@@ -54,17 +53,15 @@ class InstructionSource:
 
 def _git(cwd: Path, *args: str) -> str | None:
     """跑一条只读 git 命令；git 不存在、超时或失败都返回 None。"""
+    from xsgent.agent.git_state import run_internal_git
+
     try:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        result = run_internal_git(
+            cwd,
+            *args,
+            purpose="internal_query",
             timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-            **hidden_window_kwargs(),
+            disable_filters=True,
         )
     except (OSError, subprocess.SubprocessError):
         return None

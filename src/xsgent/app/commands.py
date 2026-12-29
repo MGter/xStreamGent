@@ -60,7 +60,6 @@ from xsgent.extensions.runtime import ExtensionRuntime, preview_registry
 from xsgent.extensions.snapshot import PluginCommandSpec
 from xsgent.project_context import collect_instruction_sources
 from xsgent.remote.active import origin_for, workspace_for, workspace_registry
-from xsgent.winconsole import hidden_window_kwargs
 
 if TYPE_CHECKING:  # 只在类型检查时引用，运行时不导入沙箱实现
     from xsgent.agent.sandbox_linux import SandboxProvider
@@ -422,17 +421,15 @@ def _markdown_export(session: Session) -> str:
 
 def _git_output(root: Path, *args: str) -> tuple[bool, str]:
     """在 root 跑只读 git 命令；失败返回错误文本。"""
+    from xsgent.agent.git_state import run_internal_git
+
     try:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        result = run_internal_git(
+            root,
+            *args,
+            purpose="internal_query",
             timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-            **hidden_window_kwargs(),
+            disable_filters=True,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)

@@ -26,9 +26,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
+from xsgent.agent.process_environment import build_launcher_env
 from xsgent.config import xsgent_home
 from xsgent.winconsole import hidden_window_kwargs
 
@@ -60,6 +63,236 @@ _AUTHOR = {
 }
 
 
+GitCallPurpose = Literal["internal_query", "internal_mutation", "user_explicit"]
+
+# 0037 PR1G：内部控制面 Git 统一禁用仓库主动代码执行向量（hooks/fsmonitor/外部 diff/凭据/ext 协议）
+INTERNAL_GIT_SAFE_CONFIG_FLAGS: tuple[str, ...] = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
+    "-c",
+    "core.pager=",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "protocol.ext.allow=never",
+)
+
+_ALLOWED_INTERNAL_GIT_ENV_OVERRIDES: frozenset[str] = frozenset(
+    {
+        "GIT_INDEX_FILE",
+        "GIT_OPTIONAL_LOCKS",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+        "LC_ALL",
+        "LANG",
+    }
+)
+
+_STRIPPED_GIT_DANGEROUS_ENV: tuple[str, ...] = (
+    "GIT_INDEX_FILE",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_PAGER",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+)
+
+
+def build_internal_git_env(
+    *,
+    extra_env: Mapping[str, str] | None = None,
+    include_author: bool = False,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+) -> dict[str, str]:
+    """构造最小净化后的内部 Git 环境，阻断宿主密钥泄露与危险 GIT_* 注入。"""
+    env = build_launcher_env(profile="host_readonly")
+    for key in _STRIPPED_GIT_DANGEROUS_ENV:
+        env.pop(key, None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if include_author:
+        env.update(_AUTHOR)
+    if extra_env:
+        for key, value in extra_env.items():
+            if key in _ALLOWED_INTERNAL_GIT_ENV_OVERRIDES:
+                env[key] = value
+    if git_dir is not None:
+        env["GIT_DIR"] = str(git_dir)
+        if work_tree is not None:
+            env["GIT_WORK_TREE"] = str(work_tree)
+    return env
+
+
+def collect_repo_override_flags(
+    cwd: Path,
+    *,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+) -> list[str]:
+    """安全查询 filter.<name>.* 与 diff.<name>.* 配置，返回覆盖为空的 -c 参数。"""
+    env = build_internal_git_env(git_dir=git_dir, work_tree=work_tree)
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--literal-pathspecs",
+                *INTERNAL_GIT_SAFE_CONFIG_FLAGS,
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^(filter|diff)\.",
+            ],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **hidden_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    filter_names: set[str] = set()
+    diff_drivers: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(".")
+        if len(parts) >= 3 and parts[0] == "filter":
+            filter_names.add(".".join(parts[1:-1]))
+        elif len(parts) >= 3 and parts[0] == "diff":
+            diff_drivers.add(".".join(parts[1:-1]))
+    flags: list[str] = []
+    for name in sorted(filter_names):
+        flags.extend(
+            [
+                "-c",
+                f"filter.{name}.clean=",
+                "-c",
+                f"filter.{name}.smudge=",
+                "-c",
+                f"filter.{name}.process=",
+                "-c",
+                f"filter.{name}.required=false",
+            ]
+        )
+    for driver in sorted(diff_drivers):
+        flags.extend(
+            [
+                "-c",
+                f"diff.{driver}.textconv=",
+                "-c",
+                f"diff.{driver}.cachetextconv=false",
+            ]
+        )
+    return flags
+
+
+_DIFF_LIKE_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"diff", "show", "log", "diff-tree", "diff-index", "diff-files"}
+)
+
+
+def _harden_git_subcommand_args(args: tuple[str, ...]) -> list[str]:
+    """对 diff/show/log 类子命令自动追加 --no-ext-diff 与 --no-textconv，禁用外部 diff 驱动。"""
+    if not args:
+        return []
+    sub = args[0]
+    rest = list(args[1:])
+    if sub not in _DIFF_LIKE_SUBCOMMANDS:
+        return [sub, *rest]
+    extra: list[str] = []
+    if "--no-ext-diff" not in rest:
+        extra.append("--no-ext-diff")
+    if "--no-textconv" not in rest:
+        extra.append("--no-textconv")
+    return [sub, *extra, *rest]
+
+
+def run_internal_git(
+    cwd: Path,
+    *args: str,
+    purpose: GitCallPurpose = "internal_query",
+    env: Mapping[str, str] | None = None,
+    input_text: str | None = None,
+    timeout: float = GIT_TIMEOUT,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    include_author: bool = False,
+    disable_filters: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """统一内部控制面 Git 文本执行入口（净化环境 + 禁 hooks/fsmonitor/filters/extdiff）。"""
+    merged = build_internal_git_env(
+        extra_env=env,
+        include_author=include_author,
+        git_dir=git_dir,
+        work_tree=work_tree,
+    )
+    cmd = ["git", *INTERNAL_GIT_SAFE_CONFIG_FLAGS]
+    if disable_filters and purpose in ("internal_query", "internal_mutation"):
+        cmd.extend(collect_repo_override_flags(cwd, git_dir=git_dir, work_tree=work_tree))
+    cmd.extend(_harden_git_subcommand_args(args))
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=merged,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        input=input_text,
+        check=False,
+        **hidden_window_kwargs(),
+    )
+
+
+def run_internal_git_bytes(
+    cwd: Path,
+    *args: str,
+    purpose: GitCallPurpose = "internal_query",
+    env: Mapping[str, str] | None = None,
+    timeout: float = GIT_TIMEOUT,
+    git_dir: Path | None = None,
+    work_tree: Path | None = None,
+    disable_filters: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    """统一内部控制面 Git 字节流执行入口（用于 -z 路径列表或原始 diff 哈希）。"""
+    merged = build_internal_git_env(
+        extra_env=env,
+        git_dir=git_dir,
+        work_tree=work_tree,
+    )
+    cmd = ["git", *INTERNAL_GIT_SAFE_CONFIG_FLAGS]
+    if disable_filters and purpose in ("internal_query", "internal_mutation"):
+        cmd.extend(collect_repo_override_flags(cwd, git_dir=git_dir, work_tree=work_tree))
+    cmd.extend(_harden_git_subcommand_args(args))
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=merged,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+        **hidden_window_kwargs(),
+    )
+
+
 class GitStateError(Exception):
     """git 操作失败。"""
 
@@ -73,51 +306,12 @@ class Repo:
     shadow: bool = False
 
     def _filter_override_flags(self) -> list[str]:
-        """收集仓库/全局配置里的 filter.<name>.*，在快照时禁用外部过滤器执行。"""
-        env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-        if self.git_dir is not None:
-            env["GIT_DIR"] = str(self.git_dir)
-            env["GIT_WORK_TREE"] = str(self.root)
-        proc = subprocess.run(
-            [
-                "git",
-                "--literal-pathspecs",
-                "-c",
-                "core.fsmonitor=false",
-                "config",
-                "--name-only",
-                "--get-regexp",
-                r"^filter\.",
-            ],
-            cwd=self.root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            **hidden_window_kwargs(),
+        """收集仓库/全局配置里的 filter.<name>.* 与 diff.<name>.*，禁用外部过滤器/textconv。"""
+        return collect_repo_override_flags(
+            self.root,
+            git_dir=self.git_dir,
+            work_tree=self.root if self.git_dir is not None else None,
         )
-        if proc.returncode != 0:
-            return []
-        names: set[str] = set()
-        for line in proc.stdout.splitlines():
-            parts = line.strip().split(".")
-            if len(parts) >= 3 and parts[0] == "filter":
-                names.add(".".join(parts[1:-1]))
-        flags: list[str] = []
-        for name in sorted(names):
-            flags.extend(
-                [
-                    "-c",
-                    f"filter.{name}.clean=",
-                    "-c",
-                    f"filter.{name}.smudge=",
-                    "-c",
-                    f"filter.{name}.process=",
-                    "-c",
-                    f"filter.{name}.required=false",
-                ]
-            )
-        return flags
 
     def run(
         self,
@@ -126,37 +320,20 @@ class Repo:
         check: bool = True,
         input_text: str | None = None,
         isolate: bool = False,
+        purpose: GitCallPurpose = "internal_mutation",
     ) -> str:
-        merged = {**os.environ, **_AUTHOR, **(env or {})}
-        if not (env and "GIT_INDEX_FILE" in env):
-            merged.pop("GIT_INDEX_FILE", None)  # 不继承外部的临时 index
-        if self.git_dir is not None:
-            merged["GIT_DIR"] = str(self.git_dir)
-            merged["GIT_WORK_TREE"] = str(self.root)
-        cmd = ["git"]
-        if isolate:
-            # 隔离快照/探测：禁用可选锁、文件监视器、钩子与外部 clean/smudge/process 过滤器
-            merged["GIT_OPTIONAL_LOCKS"] = "0"
-            cmd.extend(
-                [
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    f"core.hooksPath={os.devnull}",
-                    *self._filter_override_flags(),
-                ]
-            )
-        cmd.extend(args)
         try:
-            proc = subprocess.run(
-                cmd,
-                cwd=self.root,
-                env=merged,
-                capture_output=True,
-                text=True,
+            proc = run_internal_git(
+                self.root,
+                *args,
+                purpose=purpose,
+                env=env,
+                input_text=input_text,
                 timeout=GIT_TIMEOUT,
-                input=input_text,
-                **hidden_window_kwargs(),
+                git_dir=self.git_dir,
+                work_tree=self.root if self.git_dir is not None else None,
+                include_author=True,
+                disable_filters=isolate or purpose in ("internal_query", "internal_mutation"),
             )
         except FileNotFoundError as exc:
             raise GitStateError("未在 PATH 中找到 git 可执行文件") from exc
@@ -169,13 +346,13 @@ class Repo:
 
 def _real_repo_root(path: Path) -> Path | None:
     try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=path,
-            capture_output=True,
-            text=True,
+        proc = run_internal_git(
+            path,
+            "rev-parse",
+            "--show-toplevel",
+            purpose="internal_query",
             timeout=10,
-            **hidden_window_kwargs(),
+            disable_filters=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -203,11 +380,15 @@ def open_repo(root: Path, *, allow_shadow: bool = True) -> Repo | None:
     repo = Repo(root, git_dir=git_dir, shadow=True)
     if not (git_dir / "HEAD").exists():
         git_dir.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "init", "-q", "--bare", str(git_dir)],
-            capture_output=True,
+        run_internal_git(
+            git_dir.parent,
+            "init",
+            "-q",
+            "--bare",
+            str(git_dir),
+            purpose="internal_mutation",
             timeout=30,
-            **hidden_window_kwargs(),
+            disable_filters=False,
         )
         repo.run("config", "core.bare", "false")
         info = git_dir / "info"

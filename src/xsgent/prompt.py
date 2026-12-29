@@ -5,7 +5,11 @@ from __future__ import annotations
 import os  # 判断平台以说明 shell 方言
 from collections.abc import Sequence  # 扩展提示词片段
 
-from xsgent.agent.permissions import PermissionState, SandboxMode  # 权限状态
+from xsgent.agent.permissions import (
+    PermissionState,
+    SandboxMode,
+    describe_network_enforcement,
+)  # 权限状态
 from xsgent.agent.sandbox_linux import SandboxBackend  # 后端展示信息
 from xsgent.config import DEFAULT_AGENT_NAME, DEFAULT_USER_NAME  # 默认显示名称
 
@@ -196,9 +200,12 @@ def permission_prompt_text(
     if shell:
         if state.strict_isolation:
             mode = state.sandbox.value
+            net_view = describe_network_enforcement(state, sandbox_backend)
             return (
                 f"Strict isolation enabled: sandbox={mode}; approval={state.approval.value}; "
-                f"network={state.network_mode}. Only verified sandbox capabilities and approved "
+                f"requested_network={net_view.requested_network}; "
+                f"effective_network={net_view.effective_network}. "
+                "Only verified sandbox capabilities and approved "
                 "filesystem roots are available. Unsupported host tools fail closed. "
                 "Do not request danger-full-access. " + _shell_note()
             )

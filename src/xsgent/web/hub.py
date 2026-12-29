@@ -30,7 +30,12 @@ from xsgent.agent.choices import (
     record_user_choice,
 )
 from xsgent.agent.loop import AgentError
-from xsgent.agent.permissions import PRESETS, SandboxMode, confines_to_workspace
+from xsgent.agent.permissions import (
+    PRESETS,
+    SandboxMode,
+    confines_to_workspace,
+    describe_network_enforcement,
+)
 from xsgent.agent.recovery import recover_interrupted_session
 from xsgent.agent.sandbox_linux import SandboxProvider
 from xsgent.agent.session import (
@@ -846,6 +851,12 @@ class Hub:
                 view.ctx_estimate_cache = (est_key, ctx_used)
             ctx_estimated = True
         ctx_ratio = round(ctx_used / budget, 4) if budget > 0 else 0.0
+        _backend = (
+            remote.backend
+            if remote is not None
+            else (self._provider.describe() if self._provider is not None else None)
+        )
+        net_view = describe_network_enforcement(permission, _backend)
         return {
             "id": session.id,
             "archived": session.archived,
@@ -863,6 +874,10 @@ class Hub:
                 "preset": permission.preset_name,
                 "label": permission.describe(),
                 "level": level,
+                "strict": permission.strict_isolation,
+                "requestedNetwork": net_view.requested_network,
+                "effectiveNetwork": net_view.effective_network,
+                "networkSummary": net_view.summary,
             },
             "usage": format_count(session.usage.total_tokens),
             "activeSec": round(session.harness_active_ms / 1000.0, 2),

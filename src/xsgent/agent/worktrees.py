@@ -54,7 +54,6 @@ from xsgent.agent.tools import Tool, ToolContext, ToolError, ToolRegistry
 from xsgent.agent.verification.models import VerificationStatus
 from xsgent.agent.verification.protocol import new_report_id
 from xsgent.agent.verification.runner import clamp_timeout, save_evidence
-from xsgent.winconsole import hidden_window_kwargs
 
 WorktreeState = Literal[
     "creating",
@@ -803,19 +802,21 @@ class WorktreeStore:
         diff = repo.run("diff", "--binary", record.base_commit, record.branch, check=False)
         if not diff.strip():
             return True, diff, [], ""
-        import subprocess
+        from xsgent.agent.git_state import run_internal_git
 
-        env = {**os.environ, "LC_ALL": "C"}
         # 先跑不依赖 index 的严格 --check，彻底规避 racy git stat cache 误报与 3-way 冲突标记泄漏
-        proc = subprocess.run(
-            ["git", "apply", "--check", "--whitespace=nowarn"],
-            cwd=repo.root,
-            env=env,
-            input=diff,
-            capture_output=True,
-            text=True,
+        proc = run_internal_git(
+            repo.root,
+            "apply",
+            "--check",
+            "--whitespace=nowarn",
+            purpose="internal_query",
+            env={"LC_ALL": "C"},
+            input_text=diff,
             timeout=60,
-            **hidden_window_kwargs(),
+            git_dir=repo.git_dir,
+            work_tree=repo.root if repo.git_dir is not None else None,
+            disable_filters=True,
         )
         if proc.returncode == 0:
             return True, diff, [], ""

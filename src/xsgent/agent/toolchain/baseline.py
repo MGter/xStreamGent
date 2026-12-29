@@ -184,21 +184,18 @@ def _git_snapshot_files(root: Path) -> list[Path] | None:
 
     if not (root / ".git").exists():
         return None
+    from xsgent.agent.git_state import run_internal_git_bytes
+
     try:
-        completed = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ],
-            capture_output=True,
+        completed = run_internal_git_bytes(
+            root,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            purpose="internal_query",
             timeout=10,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -233,9 +230,14 @@ def _hash_snapshot_file(path: Path, root: Path, depth: int = 0) -> str:
             children = _git_snapshot_files(path)
             if children is None:
                 raise OSError("子模块未初始化或不可读取")
-            head = subprocess.check_output(
-                ["git", "-C", str(path), "rev-parse", "HEAD"], timeout=10
+            from xsgent.agent.git_state import run_internal_git_bytes
+
+            head_proc = run_internal_git_bytes(
+                path, "rev-parse", "HEAD", purpose="internal_query", timeout=10
             )
+            if head_proc.returncode != 0:
+                raise OSError("子模块 HEAD 读取失败")
+            head = head_proc.stdout
             nested = hashlib.sha256(head)
             for child in sorted(children):
                 nested.update(os.fsencode(child.relative_to(path)))

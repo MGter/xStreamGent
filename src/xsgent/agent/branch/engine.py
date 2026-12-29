@@ -886,13 +886,18 @@ class BranchEngine:
             return None
         import subprocess
 
+        from xsgent.agent.git_state import run_internal_git
+
         try:
-            proc = subprocess.run(
-                ["git", "-C", str(self._root), "rev-parse", "--verify", "-q", "HEAD"],
-                capture_output=True,
-                text=True,
+            proc = run_internal_git(
+                self._root,
+                "rev-parse",
+                "--verify",
+                "-q",
+                "HEAD",
+                purpose="internal_query",
                 timeout=2,
-                check=False,
+                disable_filters=False,
             )
         except (OSError, subprocess.SubprocessError):
             return None

@@ -55,16 +55,16 @@ class VerificationRun:
 
 
 def _git(root: Path, *args: str) -> str | None:
-    """运行只读 git 查询；git 缺失、非仓库或失败时返回 None。"""
+    """运行净化后的只读 git 查询；git 缺失、非仓库或失败时返回 None。"""
+    from xsgent.agent.git_state import run_internal_git
+
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        proc = run_internal_git(
+            root,
+            *args,
+            purpose="internal_query",
             timeout=10,
-            check=False,
+            disable_filters=True,
         )
     except (OSError, subprocess.SubprocessError):
         return None
