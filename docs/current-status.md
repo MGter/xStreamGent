@@ -8,6 +8,8 @@
 
 当前增量以 [0042–0044 集成审查](research/0042-0044-integration-review.md) 为入口。已接入跨客户端设置 CAS、分支写者租约/交付版本校验及可证明的启动前恢复、256K 用户窗口上限与可配比例、工具递延与阶段进度、统计白名单和 Web 作用域导出预审下载。仅在证明启动前本地写者已不存在且快照一致时允许恢复；未知/运行中的写者继续阻断交付。设置多文件发生部分写入时保留私有备份并拒绝覆盖，不承诺自动回滚。审计全文不是绝对匿名化，尚无专用白名单的统计分区显式省略。
 
+0045 增量：[语音与搜索多来源设计](designs/0045-speech-and-search-sources-PLAN.md) 与 [集成审查](research/0045-integration-review.md)。Web 来源管理和设置 CAS、显式草稿连接测试、搜索真实协议构造/解析复用、固定官方 WSS/拒绝重定向、实时听写草稿保护及资源门禁已接线。本地使用模拟厂商和 Chromium 合成音频验证；识别档位与自动标点尚未接线，实体设备、真实厂商及真实平台兼容性仍未验收。
+
 下一阶段仍按 [0042 PLAN](designs/0042-stabilization-and-evidence-closure-PLAN.md)、[0043 PLAN](designs/0043-runtime-economics-and-audit-correctness-PLAN.md) 与 [0044 PLAN](designs/0044-scoped-audit-export-and-redaction-PLAN.md) 逐项验收：真实模型 E1（12 次试点 + 48 次续跑，待模型及预算授权）、剩余浏览器竞态、真实跨平台/远端恢复、外观截图和性能基线、角色编排和真实 ROI、审计专用统计白名单。历史数据和合成回归不能替代实际模型实测。
 
 

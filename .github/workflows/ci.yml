@@ -115,6 +115,7 @@ jobs:
             tests/test_0043_runtime_production.py `
             tests/test_0045_speech_and_search_sources.py `
             tests/test_0045_source_probe_rpc.py `
+            tests/test_0045_search_security.py `
             tests/test_0045_speech_bridge_security.py `
             tests/test_web_settings_cas.py `
             tests/test_audit_export_scope.py `
