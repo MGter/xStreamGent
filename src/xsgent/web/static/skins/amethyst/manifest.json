@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "amethyst",
+  "name": "紫晶星尘",
+  "description": "午夜冷黑底 · 薰衣草钴蓝淡桃粉薄雾",
+  "mode": "dark",
+  "variant": "standard",
+  "order": 50,
+  "swatches": [
+    "#0b0a0f",
+    "#a855f7",
+    "#3b82f6",
+    "#f472b6"
+  ]
+}

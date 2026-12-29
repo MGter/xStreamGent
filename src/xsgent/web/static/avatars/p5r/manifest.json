@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "kind": "avatars",
+  "id": "p5r",
+  "name": "P5R系列",
+  "order": 10,
+  "items": [
+    {
+      "id": "joker-mask",
+      "label": "红白面具",
+      "file": "joker-mask.png"
+    },
+    {
+      "id": "mona-cat",
+      "label": "黑猫面具",
+      "file": "mona-cat.png"
+    },
+    {
+      "id": "skull-bolt",
+      "label": "闪电骷髅",
+      "file": "skull-bolt.png"
+    },
+    {
+      "id": "fox-kitsune",
+      "label": "白蓝妖狐",
+      "file": "fox-kitsune.png"
+    },
+    {
+      "id": "oracle-goggles",
+      "label": "黑客护目镜",
+      "file": "oracle-goggles.png"
+    },
+    {
+      "id": "queen-iron",
+      "label": "银翼铁面",
+      "file": "queen-iron.png"
+    }
+  ]
+}

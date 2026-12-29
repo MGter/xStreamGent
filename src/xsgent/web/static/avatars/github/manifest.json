@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "kind": "avatars",
+  "id": "github",
+  "name": "GITHUB系列",
+  "order": 50,
+  "items": [
+    {
+      "id": "cyan",
+      "label": "极光青",
+      "file": "cyan.svg"
+    },
+    {
+      "id": "indigo",
+      "label": "星云靛",
+      "file": "indigo.svg"
+    },
+    {
+      "id": "emerald",
+      "label": "翡翠绿",
+      "file": "emerald.svg"
+    },
+    {
+      "id": "amber",
+      "label": "琥珀橘",
+      "file": "amber.svg"
+    },
+    {
+      "id": "rose",
+      "label": "暮色玫",
+      "file": "rose.svg"
+    },
+    {
+      "id": "violet",
+      "label": "紫晶兰",
+      "file": "violet.svg"
+    }
+  ]
+}

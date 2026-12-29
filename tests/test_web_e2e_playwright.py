@@ -407,11 +407,21 @@ def test_web_e2e_permission_popover_real_state_and_stale_confirmation(
                 page, server.base_url, server.token
             )
 
+            # Hello does not mean the initial session.open has finished. Let the
+            # initial visible session settle before starting navigation in this test.
+            page.wait_for_function(
+                "() => ['Permission A', 'Permission B'].includes("
+                "document.querySelector('.bc-title')?.textContent)"
+            )
+
             def go_session(session_id: str) -> None:
+                title = "Permission A" if session_id == first.id else "Permission B"
                 page.evaluate("(sid) => location.hash = sid", session_id)
                 page.wait_for_function(
-                    "(sid) => import('/static/js/api.js').then(m => m.state.meta?.id === sid)",
-                    arg=session_id,
+                    "([sid, title]) => import('/static/js/api.js').then(m => "
+                    "m.state.meta?.id === sid && "
+                    "document.querySelector('.bc-title')?.textContent === title)",
+                    arg=[session_id, title],
                 )
 
             go_session(first.id)
@@ -508,6 +518,77 @@ def test_web_e2e_fold_message_and_composer(
                     .map(x => x.className.split(' ')[0]).slice(0, 3).join(',')
                 }"""
             ) == "transcript,session-prompt-dock,suggestions"
+            assert console_errors == []
+            assert page_errors == []
+            context.close()
+            browser.close()
+    finally:
+        server.stop()
+
+
+def test_web_e2e_preset_catalog_skin_and_avatars(tmp_path: Path, isolated_home: Path) -> None:
+    """41-B: actual catalog drives built-ins and discovers a new avatar group."""
+    server = LiveWebE2EServer(tmp_path)
+    server.start()
+    try:
+        with playwright_sync.sync_playwright() as p:
+            browser = _launch_browser(p)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            console_errors, page_errors, _ = _login_and_wait_hello(
+                page, server.base_url, server.token
+            )
+            theme = page.locator('#topbar [data-hint="theme"]')
+            theme.click()
+            menu = page.locator(".skin-menu")
+            menu.wait_for(state="visible")
+            assert menu.locator("button.skin-option").count() == 7
+            menu.get_by_role("menuitemradio", name="P5R 怪盗团", exact=False).click()
+            assert page.locator("html").get_attribute("data-skin") == "p5r"
+            assert page.locator("html").get_attribute("data-variant") == "comic"
+            theme.click()
+            menu.get_by_role("menuitemradio", name="晨雾白昼", exact=False).click()
+            assert page.locator("html").get_attribute("data-theme") == "light"
+            page.reload(wait_until="networkidle")
+            assert page.locator("html").get_attribute("data-skin") == "prism"
+            page.get_by_role("button", name="当前对话操作").click()
+            page.get_by_text("设置头像与角色身份…", exact=True).click()
+            dialog = page.locator(".avatar-dialog")
+            dialog.wait_for(state="visible")
+            dialog.locator(".avatar-preset").first.wait_for(state="visible")
+            assert dialog.locator(".avatar-preset").count() == 32
+            assert dialog.locator(".avatar-preset-grid").count() == 5
+            dialog.get_by_role("button", name="取消", exact=True).click()
+            pack = isolated_home / "presets" / "avatars" / "local-test"
+            pack.mkdir(parents=True)
+            # Reuse a bundled static image, without generating or loading external assets.
+            source = (
+                Path(__file__).resolve().parents[1]
+                / "src/xsgent/web/static/avatars/p5r/joker-mask.png"
+            )
+            (pack / "picture.png").write_bytes(source.read_bytes())
+            (pack / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "kind": "avatars",
+                        "id": "local-test",
+                        "name": "Local Test",
+                        "items": [
+                            {"id": "pic", "label": "Test Picture", "file": "picture.png"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            page.get_by_role("button", name="当前对话操作").click()
+            page.get_by_text("设置头像与角色身份…", exact=True).click()
+            custom = dialog.get_by_role("button", name="使用预设 Local Test Test Picture")
+            custom.wait_for(state="visible")
+            assert dialog.locator(".avatar-preset").count() == 33
+            custom.click()
+            dialog.get_by_text("当前使用自定义头像", exact=True).wait_for(state="visible")
+            assert (isolated_home / "avatars" / "user.png").is_file()
             assert console_errors == []
             assert page_errors == []
             context.close()

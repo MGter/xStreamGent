@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "jade",
+  "name": "幽林薄雾",
+  "description": "深黛墨绿底 · 翡翠青碧淡苔金微光",
+  "mode": "dark",
+  "variant": "standard",
+  "order": 40,
+  "swatches": [
+    "#090c0a",
+    "#10b981",
+    "#06b6d4",
+    "#a3e635"
+  ]
+}

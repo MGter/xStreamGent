@@ -1,0 +1,208 @@
+// 外观预设目录加载与 DOM 皮肤协调器（0041 41-B：唯一写 data-skin / data-theme / data-variant 的入口）
+import {
+  DEFAULT_LIGHT_SKIN,
+  DEFAULT_SKIN,
+  LEGACY_SKIN_MAP,
+  buildApplyPlan,
+  createCatalogState,
+  getSkinById,
+  reconcileActiveSkin,
+  resolveInitialSkin,
+  resolveThemeTarget,
+  shouldAcceptCatalogReply,
+} from "./skin_state.js";
+import { store } from "./util.js";
+
+let catalog = createCatalogState(null);
+let catalogSeq = 0;
+let pendingCatalog = null;
+
+// 41-B 仅接通目录；41-C 才能应用用户 token/variant。
+function selectableCatalog() {
+  return createCatalogState({ ...catalog, skins: catalog.skins.filter(s => s.origin === "builtin") });
+}
+let activeFingerprint = "";
+/** @type {Set<(next: import("./skin_state.js").AppearanceCatalog) => void>} */
+const catalogListeners = new Set();
+
+function notifyCatalogListeners() {
+  for (const listener of catalogListeners) {
+    try {
+      listener(catalog);
+    } catch {
+      // 单个监听器失败不影响其他视图刷新
+    }
+  }
+}
+
+/** 订阅预设目录变更，返回取消订阅函数。 */
+export function onCatalogChange(listener) {
+  catalogListeners.add(listener);
+  return () => catalogListeners.delete(listener);
+}
+
+/** 获取当前只读目录快照。 */
+export function getCatalog() {
+  return catalog;
+}
+
+/** 获取当前可用皮肤列表。 */
+export function getSkins() {
+  return selectableCatalog().skins;
+}
+
+/** 获取当前可用头像组列表。 */
+export function getAvatarGroups() {
+  return catalog.avatarGroups;
+}
+
+/** 获取当前生效的皮肤对象（未知时回退到安全默认）。 */
+export function currentSkin() {
+  const rootEl = document.documentElement;
+  const fallbackMode = rootEl.dataset.theme === "light" ? "light" : "dark";
+  return getSkinById(rootEl.dataset.skin, selectableCatalog(), fallbackMode);
+}
+
+/**
+ * 同步写入 DOM data-* 属性并在指纹变化时触发一次 xsgent:skin-change。
+ * 仅在 persist=true（用户主动切换）时更新 localStorage。
+ */
+export function setSkin(id, { persist = true } = {}) {
+  const rootEl = document.documentElement;
+  const fallbackMode = rootEl.dataset.theme === "light" ? "light" : "dark";
+  const plan = buildApplyPlan(id, selectableCatalog(), {
+    previousFingerprint: activeFingerprint,
+    fallbackMode,
+  });
+
+  if (persist) {
+    for (const [key, value] of Object.entries(plan.storageUpdates)) {
+      store(key, value);
+    }
+  }
+
+  const domDiffers =
+    rootEl.dataset.skin !== plan.dataset.skin ||
+    rootEl.dataset.theme !== plan.dataset.theme ||
+    rootEl.dataset.variant !== plan.dataset.variant;
+
+  if (!plan.changed && !domDiffers) {
+    return { skin: plan.skin, changed: false };
+  }
+
+  rootEl.dataset.skin = plan.dataset.skin;
+  rootEl.dataset.theme = plan.dataset.theme;
+  rootEl.dataset.variant = plan.dataset.variant;
+  activeFingerprint = plan.fingerprint;
+
+  window.dispatchEvent(
+    new CustomEvent("xsgent:skin-change", {
+      detail: {
+        skin: plan.skin.id,
+        mode: plan.skin.mode,
+        variant: plan.skin.variant,
+      },
+    })
+  );
+  return { skin: plan.skin, changed: true };
+}
+
+/** 按皮肤 ID、旧别名或 "dark" / "light" 切换主题。 */
+export function setTheme(target) {
+  const skin = resolveThemeTarget(target, {
+    savedDark: store("skin-dark"),
+    savedLight: store("skin-light"),
+    catalog: selectableCatalog(),
+  });
+  if (!skin) return null;
+  return setSkin(skin.id, { persist: true });
+}
+
+/** 在深色与浅色模式之间切换。 */
+export function toggleTheme() {
+  return setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+}
+
+/**
+ * 首屏在 hello 之前立即应用本地已存皮肤（防闪烁），不写入 localStorage；
+ * 待 /api/presets 返回后再与真实目录核对并收敛。
+ */
+export function initInitialSkin() {
+  const savedSkin = store("skin");
+  const savedTheme = store("theme");
+  const rootEl = document.documentElement;
+
+  const mappedSaved =
+    typeof savedSkin === "string" && savedSkin
+      ? (Object.hasOwn(LEGACY_SKIN_MAP, savedSkin) ? LEGACY_SKIN_MAP[savedSkin] : savedSkin)
+      : null;
+
+  if (mappedSaved && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(mappedSaved) && !catalog.loaded) {
+    const mode = savedTheme === "light" || mappedSaved === DEFAULT_LIGHT_SKIN ? "light" : "dark";
+    rootEl.dataset.skin = mappedSaved;
+    rootEl.dataset.theme = mode;
+    rootEl.dataset.variant = mappedSaved === "p5r" ? "comic" : "standard";
+    activeFingerprint = "";
+    return;
+  }
+
+  const initial = resolveInitialSkin({ savedSkin, savedTheme, catalog });
+  rootEl.dataset.skin = initial.id;
+  rootEl.dataset.theme = initial.mode;
+  rootEl.dataset.variant = initial.variant;
+  activeFingerprint = "";
+}
+
+/**
+ * 从 GET /api/presets 拉取最新目录快照（带序号防乱序，失败保留旧目录不白屏）。
+ */
+export function refreshCatalog() {
+  if (pendingCatalog) return pendingCatalog;
+  pendingCatalog = fetchCatalog().finally(() => { pendingCatalog = null; });
+  return pendingCatalog;
+}
+
+async function fetchCatalog() {
+  const seq = ++catalogSeq;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch("/api/presets", {
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) return catalog;
+    const payload = await response.json();
+    if (!shouldAcceptCatalogReply(catalogSeq, seq)) return catalog;
+    if (!payload || typeof payload !== "object" || payload.schemaVersion !== 1 || !Array.isArray(payload.skins)) {
+      return catalog;
+    }
+    const changed = !catalog.loaded || catalog.revision !== payload.revision;
+    catalog = createCatalogState(payload);
+    {
+      const rootEl = document.documentElement;
+      const reconciled = reconcileActiveSkin({
+        currentId: rootEl.dataset.skin,
+        currentMode: rootEl.dataset.theme,
+        savedSkin: store("skin"),
+        savedDark: store("skin-dark"),
+        savedLight: store("skin-light"),
+        catalog: selectableCatalog(),
+      });
+      for (const [key, value] of Object.entries(reconciled.repairedStorage)) {
+        store(key, value);
+      }
+      setSkin(reconciled.skin.id, { persist: false });
+    }
+    if (changed) notifyCatalogListeners();
+    return catalog;
+  } catch {
+    return catalog;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export { DEFAULT_LIGHT_SKIN, DEFAULT_SKIN };

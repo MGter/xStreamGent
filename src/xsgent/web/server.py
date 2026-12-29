@@ -214,6 +214,7 @@ def create_app(
     from xsgent.web.routes.audit import AuditRouteBindings, make_audit_routes
     from xsgent.web.routes.auth import AuthRouteBindings, make_auth_routes
     from xsgent.web.routes.files import FileRouteBindings, make_file_routes
+    from xsgent.web.routes.presets import PresetRouteBindings, make_preset_routes
     from xsgent.web.routes.sessions import SessionRouteBindings, make_session_route_handlers
     from xsgent.web.routes.ws import WebSocketRouteBindings, make_ws_routes
 
@@ -229,6 +230,7 @@ def create_app(
             is_loopback=_is_loopback,
         )
     )
+    preset_routes = make_preset_routes(PresetRouteBindings(is_allowed=auth.allowed))
     file_routes = make_file_routes(
         FileRouteBindings(
             hub=hub,
@@ -286,6 +288,7 @@ def create_app(
         routes=[
             *auth_routes,
             *file_routes,
+            *preset_routes,
             *audit_routes,
             Route(
                 "/api/sessions/{session_id}/freeze", session_freeze_route, methods=["GET", "POST"]

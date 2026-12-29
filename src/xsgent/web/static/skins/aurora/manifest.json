@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "aurora",
+  "name": "极光海雾",
+  "description": "极夜冷墨底 · 青碧冰蓝霜紫柔光",
+  "mode": "dark",
+  "variant": "standard",
+  "order": 20,
+  "swatches": [
+    "#090c10",
+    "#2dd4bf",
+    "#38bdf8",
+    "#818cf8"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "dusk",
+  "name": "暮色琥珀",
+  "description": "暖石墨黑底 · 琥珀绯红暮紫余晖",
+  "mode": "dark",
+  "variant": "standard",
+  "order": 30,
+  "swatches": [
+    "#0c0b0b",
+    "#f59e0b",
+    "#fb7185",
+    "#8b5cf6"
+  ]
+}

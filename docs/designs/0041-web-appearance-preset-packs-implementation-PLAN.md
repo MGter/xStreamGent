@@ -234,7 +234,7 @@ v1 导入皮肤支持纯 JSON manifest；头像组用普通 ZIP（扩展名建�
 | 请求 | 响应/语义 |
 |---|---|
 | GET /api/presets | 200 JSON {schemaVersion:1, revision, skins: [...], avatarGroups: [...], warnings: [...] }；只返回已验证 manifest 投影、origin、删除能力和受控 assetUrl，不返回绝对路径 |
-| GET /api/presets/avatars/{group_id}/{item_id}?v=revision | 鉴权；按已验证 catalog id 查资产，真实 MIME、nosniff，用户资产 private/no-cache 或精确版本私有 immutable；未知/版本改变 404/409，不按用户任意 path 取文件 |
+| GET /api/presets/avatars/{group_id}/{item_id}?v=assetDigest | 鉴权；按已验证 catalog id 查资产，真实 MIME、nosniff，用户资产 private/no-cache 或精确版本私有 immutable；未知/版本改变 404，不按用户任意 path 取文件 |
 | POST /api/presets/import | application/json（skin）或 application/zip；有界流读取；成功 201 {kind,id,revision}，相同 ID 409，未知/不合格格式 400/415，超限 413，未认证 401/不同源 403；不自动激活 |
 | GET /api/presets/{kind}/{id}/export | auth，attachment 文件名由已验证 id 生成；skin JSON，avatars ZIP（仅此包验证过的 manifest 和位图）；不返回环境、用户当前头像或配置；未知 404 |
 | DELETE /api/presets/{kind}/{id} | auth + same-origin + UI 确认；仅 user 包；成功 200 {kind,id,revision}，builtin 403，未知 404；失败不假称已删；禁止接受任意目录路径 |
@@ -339,3 +339,41 @@ Linux CI 浏览器固定已有 ubuntu-24.04，使用 --with-deps；Windows Power
 - [ ] 官方五项 CI 全绿，正式安装态与跨平台验证结果透明，未做真实模型评测、不修改 Core。
 
 完成后停止继续为外观资源引入通用插件平台。最终目标衡量标准是新增/删除一个实际预设所需的操作次数以及行为安全，而不是拆了多少 JS/CSS 文件。
+
+
+## 41-B 实施记录（2026-12-29，基准 35618ea）
+
+已完成读取子阶段：7 套内置皮肤和 5 个内置头像组（32 项）各自拥有 manifest；
+Web 的皮肤菜单与头像预设网格读取同一个鉴权 catalog。用户目录按
+`XSGENT_HOME/presets/{skins,avatars}/<id>/manifest.json` 发现资源；用户自定义头像可立即选择并沿用已存在的头像裁剪及独立保存流程。
+用户皮肤 manifest 与参数在目录中完成校验，但 **41-C 之前不开放用户皮肤选择**，
+避免菜单宣称生效而 CSS 参数实际没有应用。原有内置 CSS、P5R 特判、身份文件均保持不变。
+
+审查修正：
+
+- 对非法类型、重复 JSON 键、非法 Unicode、过大数值、坏包独立告警；拒绝符号链接、
+  Windows 重解析点、多硬链接与非常规文件；有界读、打开前后身份对照、图片格式/尺寸/动画检查。
+  这是可信本机管理目录的读取防护，不承诺抵抗拥有同目录写权限的任意并发宿主攻击；
+  41-D 仍需原子发布和跨进程锁。
+- 每组图片 24 MiB、每类扫描目录项 512、每个来源头像扫描预算 256 MiB；
+  不把暂存目录纳入 catalog。41-D 的安装总配额仍需单独实现。
+- 独立 catalogRevision 表示目录内容；用户头像 URL 的 v 使用该图片内容 digest，
+  不因无关皮肤变化而失效。单个资产请求只重新核对目标组及目标图片，
+  而非重新读全部预设；版本不符或读取中内容发生变化返回 404。
+  读取仍会验证目标组全部资产；大组缓存及安装态资源版本列为 41-F 测量项。
+- catalog 请求单飞并限时，失败保留已有目录；打开菜单、头像弹窗与重连重新拉取。
+  深浅模式 fallback、legacy alias、角色草稿与目录刷新分离；变更不覆盖当前身份草案。
+  尚无导入、导出、删除或跨客户端写入能力，也未完成 41-A 七套视觉截图基准。
+- 新的实际 Chromium 路径覆盖七套菜单项、P5R/浅色切换、刷新持久、
+  32 个内置头像项、手工新增目录后刷新发现并真实落盘当前头像。
+
+下一步先补齐 41-A 的视觉等价基准，再推进 41-C 的实际 token 应用与 comic 变体；
+保持 41-D/E/F 的独立验收，不将目录可见等同于外观包完整管理功能。
+
+本地验证：Python 全量首跑 2849 passed / 16 skipped / 9 failed（均为既有
+容器 IPC 禁止绑定及 /tmp 上层 Git 识别问题）；最后一轮目录、协议与架构专项
+31 passed（含末尾补充的恶意输入、硬链接、目录链接与资源版本用例）。
+Node 43 passed、局部 checkJs、Ruff、定向 Pyright 及协议生成检查通过。
+Chromium 全套首跑 12 passed、1 failed（权限弹层测试在初始 session.open 尚未
+结算就切换会话）；等待实际会话标题和 ID 后独立重跑 1 passed，保留权限真实
+落盘断言。新增外观浏览器测试独立及全套运行均通过。正式 CI 待推送后验证。

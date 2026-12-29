@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "p5r",
+  "name": "P5R 怪盗团",
+  "description": "红黑白斜切漫画 · 浮动思绪云与星盘审计",
+  "mode": "dark",
+  "variant": "comic",
+  "order": 60,
+  "swatches": [
+    "#08080a",
+    "#111114",
+    "#e60012",
+    "#ffd60a"
+  ]
+}

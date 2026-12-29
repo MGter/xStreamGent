@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "nebula",
+  "name": "星云微光",
+  "description": "纯黑炭底 · 融合 B 同源青靛品红极光微光",
+  "mode": "dark",
+  "variant": "standard",
+  "order": 10,
+  "swatches": [
+    "#0b0c10",
+    "#22d3ee",
+    "#6366f1",
+    "#ec4899"
+  ]
+}

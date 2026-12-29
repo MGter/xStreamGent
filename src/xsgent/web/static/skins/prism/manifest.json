@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "kind": "skin",
+  "id": "prism",
+  "name": "晨雾白昼",
+  "description": "纯净浅白底 · 底部极淡棱镜彩雾",
+  "mode": "light",
+  "variant": "standard",
+  "order": 70,
+  "swatches": [
+    "#fafafa",
+    "#0ea5e9",
+    "#8b5cf6",
+    "#f43f5e"
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "kind": "avatars",
+  "id": "ai-girls-q",
+  "name": "AI娘Q版系列",
+  "order": 30,
+  "items": [
+    {
+      "id": "deepseek",
+      "label": "DeepSeek Q版",
+      "file": "deepseek.png"
+    },
+    {
+      "id": "claude",
+      "label": "Claude Q版",
+      "file": "claude.png"
+    },
+    {
+      "id": "gemini",
+      "label": "Gemini Q版",
+      "file": "gemini.png"
+    },
+    {
+      "id": "glm",
+      "label": "GLM Q版",
+      "file": "glm.png"
+    },
+    {
+      "id": "gpt",
+      "label": "GPT Q版",
+      "file": "gpt.png"
+    },
+    {
+      "id": "grok",
+      "label": "Grok Q版",
+      "file": "grok.png"
+    },
+    {
+      "id": "kimi",
+      "label": "Kimi Q版",
+      "file": "kimi.png"
+    },
+    {
+      "id": "qwen",
+      "label": "Qwen Q版",
+      "file": "qwen.png"
+    },
+    {
+      "id": "doulong",
+      "label": "豆龙",
+      "file": "doulong.png"
+    }
+  ]
+}

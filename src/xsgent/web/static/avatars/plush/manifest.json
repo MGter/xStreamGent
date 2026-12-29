@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "kind": "avatars",
+  "id": "plush",
+  "name": "毛绒玩偶",
+  "order": 40,
+  "items": [
+    {
+      "id": "nuonuo",
+      "label": "糯糯",
+      "file": "nuonuo.png"
+    },
+    {
+      "id": "phoebe",
+      "label": "菲比啾比",
+      "file": "phoebe.png"
+    }
+  ]
+}

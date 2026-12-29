@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "kind": "avatars",
+  "id": "ai-girls",
+  "name": "AI娘系列",
+  "order": 20,
+  "items": [
+    {
+      "id": "deepseek",
+      "label": "DeepSeek",
+      "file": "deepseek.png"
+    },
+    {
+      "id": "claude",
+      "label": "Claude",
+      "file": "claude.png"
+    },
+    {
+      "id": "gemini",
+      "label": "Gemini",
+      "file": "gemini.png"
+    },
+    {
+      "id": "glm",
+      "label": "GLM",
+      "file": "glm.png"
+    },
+    {
+      "id": "gpt",
+      "label": "GPT",
+      "file": "gpt.png"
+    },
+    {
+      "id": "grok",
+      "label": "Grok",
+      "file": "grok.png"
+    },
+    {
+      "id": "kimi",
+      "label": "Kimi",
+      "file": "kimi.png"
+    },
+    {
+      "id": "qwen",
+      "label": "Qwen",
+      "file": "qwen.png"
+    },
+    {
+      "id": "seed",
+      "label": "Seed",
+      "file": "seed.png"
+    }
+  ]
+}

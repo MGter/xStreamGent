@@ -3,6 +3,7 @@
 // 中间：对话主画布（单对话去边框居中阅读；仍支持在中间分屏开多个对话面板）。
 // 右侧：可展开/收起、可最大化的检查器（顶部搜索栏、总览、目录与内联预览、Git、终端、子代理、统计、审计）。
 import { api, callHere, state } from "./api.js";
+import { currentSkin, getSkins, initInitialSkin, onCatalogChange, refreshCatalog, setSkin as applySkinSelection, setTheme as applyThemeTarget, toggleTheme as toggleAppearanceTheme } from "./appearance.js";
 import { createAuditPanel } from "./audit.js";
 import { openAvatarDialog, setAvatars, syncIdentityNames } from "./avatars.js";
 import { ChatPane, invalidatePrefetch, prefetchSession } from "./chat.js";
@@ -445,54 +446,27 @@ function projectNameOf(meta) {
   return pathBaseName(meta.place || meta.root || "") || "xSgent";
 }
 
-// 7 套精选皮肤（克制中性底 + 柔和多色氛围微光，保留 P5R 怪盗团）
-const SKINS = [
-  { id: "nebula", name: "星云微光", mode: "dark", desc: "纯黑炭底 · 融合 B 同源青靛品红极光微光", swatches: ["#0b0c10", "#22d3ee", "#6366f1", "#ec4899"] },
-  { id: "aurora", name: "极光海雾", mode: "dark", desc: "极夜冷墨底 · 青碧冰蓝霜紫柔光", swatches: ["#090c10", "#2dd4bf", "#38bdf8", "#818cf8"] },
-  { id: "dusk", name: "暮色琥珀", mode: "dark", desc: "暖石墨黑底 · 琥珀绯红暮紫余晖", swatches: ["#0c0b0b", "#f59e0b", "#fb7185", "#8b5cf6"] },
-  { id: "jade", name: "幽林薄雾", mode: "dark", desc: "深黛墨绿底 · 翡翠青碧淡苔金微光", swatches: ["#090c0a", "#10b981", "#06b6d4", "#a3e635"] },
-  { id: "amethyst", name: "紫晶星尘", mode: "dark", desc: "午夜冷黑底 · 薰衣草钴蓝淡桃粉薄雾", swatches: ["#0b0a0f", "#a855f7", "#3b82f6", "#f472b6"] },
-  { id: "p5r", name: "P5R 怪盗团", mode: "dark", desc: "红黑白斜切漫画 · 浮动思绪云与星盘审计", swatches: ["#08080a", "#111114", "#e60012", "#ffd60a"] },
-  { id: "prism", name: "晨雾白昼", mode: "light", desc: "纯净浅白底 · 底部极淡棱镜彩雾", swatches: ["#fafafa", "#0ea5e9", "#8b5cf6", "#f43f5e"] },
-];
-const SKIN_BY_ID = new Map(SKINS.map((skin) => [skin.id, skin]));
-const LEGACY_SKIN_MAP = {
-  obsidian: "nebula",
-  forest: "jade",
-  charcoal: "dusk",
-  twilight: "amethyst",
-  oat: "prism",
-  celadon: "prism",
-};
-const DEFAULT_SKIN = "nebula";
-const DEFAULT_LIGHT_SKIN = "prism";
-
-function resolveSkinId(id) {
-  if (SKIN_BY_ID.has(id)) return id;
-  return LEGACY_SKIN_MAP[id] ?? null;
+function setSkin(id) {
+  return applySkinSelection(id, { persist: true }).skin;
 }
 
-function currentSkin() {
-  return SKIN_BY_ID.get(document.documentElement.dataset.skin) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
-}
-
-function setSkin(id, { redraw = true } = {}) {
-  const skin = SKIN_BY_ID.get(resolveSkinId(id)) ?? SKIN_BY_ID.get(DEFAULT_SKIN);
-  const rootEl = document.documentElement;
-  if (rootEl.dataset.skin === skin.id && rootEl.dataset.theme === skin.mode) return skin;
-  rootEl.dataset.skin = skin.id;
-  rootEl.dataset.theme = skin.mode;
-  store("skin", skin.id);
-  store("theme", skin.mode);
-  store(skin.mode === "dark" ? "skin-dark" : "skin-light", skin.id);
+window.addEventListener("xsgent:skin-change", () => {
   inspector?.setTerminalTheme();
-  window.dispatchEvent(new CustomEvent("xsgent:skin-change", { detail: { skin: skin.id } }));
-  if (redraw && state.hello) drawTopbar();
+  if (state.hello) drawTopbar();
   if (auditView?.el?.isConnected) auditView.refresh();
-  return skin;
-}
+});
 
-function openSkinMenu(anchor) {
+onCatalogChange(() => {
+  if (state.hello) drawTopbar();
+});
+
+let skinMenuRequest = 0;
+async function openSkinMenu(anchor) {
+  const request = ++skinMenuRequest;
+  await refreshCatalog();
+  if (request !== skinMenuRequest) return;
+  if (!anchor.isConnected) anchor = document.querySelector('#topbar [data-hint="theme"]');
+  if (!anchor?.isConnected) return;
   const activeId = currentSkin().id;
   const renderOption = (skin) => {
     const active = skin.id === activeId;
@@ -510,11 +484,12 @@ function openSkinMenu(anchor) {
       h("span.skin-title-row", {},
         h("span.skin-name", {}, skin.name),
         h("span.skin-badge", {}, skin.mode === "dark" ? "深色" : "浅色")),
-      h("small", {}, skin.desc)),
+      h("small", {}, skin.description || "")),
     active ? icon("check") : null);
   };
-  const darkSkins = SKINS.filter((s) => s.mode === "dark");
-  const lightSkins = SKINS.filter((s) => s.mode === "light");
+  const skins = getSkins();
+  const darkSkins = skins.filter((s) => s.mode === "dark");
+  const lightSkins = skins.filter((s) => s.mode === "light");
   const box = h("div.menu.skin-menu", { popover: "auto", role: "menu", ariaLabel: "切换皮肤" },
     h("div.skin-menu-section", {}, "深色皮肤"),
     ...darkSkins.map(renderOption),
@@ -629,20 +604,11 @@ function drawTopbar() {
 }
 
 function setTheme(theme) {
-  const resolved = resolveSkinId(theme);
-  if (resolved) return setSkin(resolved);
-  if (theme === "dark") {
-    const savedDark = resolveSkinId(store("skin-dark"));
-    return setSkin(savedDark && SKIN_BY_ID.get(savedDark).mode === "dark" ? savedDark : DEFAULT_SKIN);
-  }
-  if (theme === "light") {
-    const savedLight = resolveSkinId(store("skin-light"));
-    return setSkin(savedLight && SKIN_BY_ID.get(savedLight).mode === "light" ? savedLight : DEFAULT_LIGHT_SKIN);
-  }
+  return applyThemeTarget(theme)?.skin ?? currentSkin();
 }
 
 function toggleTheme() {
-  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  return toggleAppearanceTheme()?.skin ?? currentSkin();
 }
 
 // ---- 动作与快捷键 ---------------------------------------------------------------
@@ -1012,7 +978,8 @@ api.addEventListener("open", async (event) => {
   const wanted = location.hash.slice(1);
   const list = chats();
   const first = list.find((chat) => chat.pane.id === layout.active) ?? list[0];
-  // 侧栏列表、定时任务与首个会话并发拉取，缩短首屏总耗时
+  // 侧栏列表、定时任务、外观预设目录与首个会话并发拉取，缩短首屏总耗时
+  void refreshCatalog();
   refreshSessions();
   refreshSchedules();
   for (const chat of list) {
@@ -1031,13 +998,5 @@ addEventListener("hashchange", () => {
   if (id && id !== state.meta?.id) targetChat().open(id);
 });
 
-const initialSkin = (() => {
-  const savedSkin = resolveSkinId(store("skin"));
-  if (savedSkin) return savedSkin;
-  if (store("theme") === "light") return DEFAULT_LIGHT_SKIN;
-  return DEFAULT_SKIN;
-})();
-const initSkinObj = SKIN_BY_ID.get(initialSkin);
-document.documentElement.dataset.skin = initSkinObj.id;
-document.documentElement.dataset.theme = initSkinObj.mode;
+initInitialSkin();
 api.connect();

@@ -1,5 +1,6 @@
 // 对话身份与头像管理：支持用户与助手自定义头像（上传裁剪、粘贴、预设、恢复默认）、显示名称与角色设定（USER.md / SOUL.md）。
 import { api, state } from "./api.js";
+import { getAvatarGroups, onCatalogChange, refreshCatalog } from "./appearance.js";
 import { modal } from "./dialogs.js";
 import { attempt, h, icon, toast } from "./util.js";
 
@@ -9,51 +10,6 @@ const MAX_AVATAR_BYTES = 15 * 1024 * 1024;
 const AVATAR_SIZE = 256;
 
 const defaults = { user: "/static/avatars/github/cyan.svg", agent: "/static/icon.svg" };
-const presetGroups = [
-  { name: "P5R系列", items: [
-    { label: "红白面具", src: "/static/avatars/p5r/joker-mask.png" },
-    { label: "黑猫面具", src: "/static/avatars/p5r/mona-cat.png" },
-    { label: "闪电骷髅", src: "/static/avatars/p5r/skull-bolt.png" },
-    { label: "白蓝妖狐", src: "/static/avatars/p5r/fox-kitsune.png" },
-    { label: "黑客护目镜", src: "/static/avatars/p5r/oracle-goggles.png" },
-    { label: "银翼铁面", src: "/static/avatars/p5r/queen-iron.png" },
-  ] },
-  { name: "AI娘系列", items: [
-    { label: "DeepSeek", src: "/static/avatars/ai-girls/deepseek.png" },
-    { label: "Claude", src: "/static/avatars/ai-girls/claude.png" },
-    { label: "Gemini", src: "/static/avatars/ai-girls/gemini.png" },
-    { label: "GLM", src: "/static/avatars/ai-girls/glm.png" },
-    { label: "GPT", src: "/static/avatars/ai-girls/gpt.png" },
-    { label: "Grok", src: "/static/avatars/ai-girls/grok.png" },
-    { label: "Kimi", src: "/static/avatars/ai-girls/kimi.png" },
-    { label: "Qwen", src: "/static/avatars/ai-girls/qwen.png" },
-    { label: "Seed", src: "/static/avatars/ai-girls/seed.png" },
-  ] },
-  { name: "AI娘Q版系列", items: [
-    { label: "DeepSeek Q版", src: "/static/avatars/ai-girls-q/deepseek.png" },
-    { label: "Claude Q版", src: "/static/avatars/ai-girls-q/claude.png" },
-    { label: "Gemini Q版", src: "/static/avatars/ai-girls-q/gemini.png" },
-    { label: "GLM Q版", src: "/static/avatars/ai-girls-q/glm.png" },
-    { label: "GPT Q版", src: "/static/avatars/ai-girls-q/gpt.png" },
-    { label: "Grok Q版", src: "/static/avatars/ai-girls-q/grok.png" },
-    { label: "Kimi Q版", src: "/static/avatars/ai-girls-q/kimi.png" },
-    { label: "Qwen Q版", src: "/static/avatars/ai-girls-q/qwen.png" },
-    { label: "豆龙", src: "/static/avatars/ai-girls-q/doulong.png" },
-  ] },
-  { name: "毛绒玩偶", items: [
-    { label: "糯糯", src: "/static/avatars/plush/nuonuo.png" },
-    { label: "菲比啾比", src: "/static/avatars/plush/phoebe.png" },
-  ] },
-  { name: "GITHUB系列", items: [
-    { label: "极光青", src: "/static/avatars/github/cyan.svg" },
-    { label: "星云靛", src: "/static/avatars/github/indigo.svg" },
-    { label: "翡翠绿", src: "/static/avatars/github/emerald.svg" },
-    { label: "琥珀橘", src: "/static/avatars/github/amber.svg" },
-    { label: "暮色玫", src: "/static/avatars/github/rose.svg" },
-    { label: "紫晶兰", src: "/static/avatars/github/violet.svg" },
-  ] },
-];
-
 // 角色设定通用示例段落：点击插入正文（保留已有内容），示例值可按需改成自己的信息。
 // agent: 助手角色设定 SOUL.md；user: 我的背景与偏好 USER.md。
 const personaSamples = {
@@ -395,7 +351,7 @@ export function openAvatarDialog(initialRole = "user") {
     uploadBtn.disabled = next;
     resetBtn.disabled = next || !avatars[role];
     saveBtn.disabled = next || savingIdentity || !loaded;
-    for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next;
+    for (const btn of presetGrid.querySelectorAll("button")) btn.disabled = next || btn.dataset.failed === "true";
     for (const btn of personaSamplesBar.querySelectorAll("button")) btn.disabled = next || !loaded || savingIdentity;
   };
 
@@ -441,13 +397,15 @@ export function openAvatarDialog(initialRole = "user") {
 
   const applyPreset = async (preset) => {
     if (busy) return;
+    const src = preset.assetUrl || preset.src;
+    if (!src) return;
     try {
-      if (preset.src === defaults[role]) {
+      if (src === defaults[role]) {
         if (avatars[role]) await clearRole();
         return;
       }
       await saveAvatar(
-        () => cropToSquareDataUrl(preset.src, { targetSize: AVATAR_SIZE, preferWebp: false }),
+        () => cropToSquareDataUrl(src, { targetSize: AVATAR_SIZE, preferWebp: false }),
         `预设「${preset.label}」`
       );
     } catch (error) {
@@ -515,19 +473,41 @@ export function openAvatarDialog(initialRole = "user") {
     updateCharCount();
     updatePersonaSampleChips();
 
-    presetGrid.replaceChildren(...presetGroups.flatMap(({ name, items }) => [
-      h("div.avatar-section-label", {}, name),
-      h("div.avatar-preset-grid", { role: "group", ariaLabel: name },
-        ...items.map((preset) => h("button.avatar-preset", {
-          type: "button",
-          disabled: busy,
-          title: `使用预设：${name} · ${preset.label}`,
-          ariaLabel: `使用预设 ${name} ${preset.label}`,
-          onclick: () => applyPreset(preset),
-        },
-        h("img", { src: preset.src, alt: "", draggable: false }),
-        h("span", {}, preset.label)))),
-    ]));
+    renderPresetGrid();
+  };
+
+  const renderPresetGrid = () => {
+    const groups = getAvatarGroups();
+    if (!groups.length) {
+      presetGrid.replaceChildren(h("div.dim", {}, "预设头像目录加载中或暂不可用，可直接上传/粘贴图片"));
+    } else {
+      presetGrid.replaceChildren(...groups.flatMap(({ name, items }) => [
+        h("div.avatar-section-label", {}, name),
+        h("div.avatar-preset-grid", { role: "group", ariaLabel: name },
+          ...items.map((preset) => {
+            const btn = h("button.avatar-preset", {
+              type: "button",
+              disabled: busy,
+              title: `使用预设：${name} · ${preset.label}`,
+              ariaLabel: `使用预设 ${name} ${preset.label}`,
+              onclick: () => applyPreset(preset),
+            });
+            const img = h("img", {
+              src: preset.assetUrl,
+              loading: "lazy",
+              alt: "",
+              draggable: false,
+              onerror: () => {
+                btn.dataset.failed = "true";
+                btn.disabled = true;
+                btn.title = `预设图片加载失败：${preset.label}`;
+              },
+            });
+            btn.append(img, h("span", {}, preset.label));
+            return btn;
+          })),
+      ]));
+    }
   };
 
   const box = modal(
@@ -604,6 +584,12 @@ export function openAvatarDialog(initialRole = "user") {
     event.preventDefault();
     applyFile(file);
   });
+
+  const unsubCatalog = onCatalogChange(() => {
+    if (box.isConnected) renderPresetGrid();
+  });
+  box.addEventListener("close", unsubCatalog, { once: true });
+  void refreshCatalog();
 
   syncView();
   attempt(api.call("identity.load", { session: state.meta?.id ?? "" })).then((data) => {
