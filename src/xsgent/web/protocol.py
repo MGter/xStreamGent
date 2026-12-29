@@ -560,6 +560,8 @@ class ProvidersModelsResponse(OpResponse):
 
 
 class SourceTestResponse(OpResponse):
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
     ok: bool
     kind: str
     mode: str
