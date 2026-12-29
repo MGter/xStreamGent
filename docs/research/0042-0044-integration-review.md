@@ -68,3 +68,14 @@ Web 和 CLI 用户入口见 [使用手册](../usage.md)。本次不运行付费�
 - 真实 Chromium 与支持层 18 passed（含双标签 CAS、作用域审计导出真实下载）；Node 59 passed；
   Ruff、Web 类型检查、协议声明核对通过，Python 全量类型检查发现的三个夹具类型问题已修复，
   定向 Pyright 0 errors。原生 Windows/Linux CI 仍需在推送后单独核对。
+
+### 原生 Windows 回执与修正
+
+`2b52afb` 的 [CI](https://github.com/MGter/xStreamGent/actions/runs/52527974972)：
+Linux 2927 passed / 25 skipped，严格 bwrap 1 passed，真实 Chromium 16 passed，
+lint/type 与 eval-smoke 通过。Windows 362 passed / 17 skipped / 7 failed，
+归因于两个实际跨平台缺陷：Windows 无系统 IANA 时区数据、文本写入把 LF 扩为 CRLF
+导致规则 HMAC 对已落盘字节与返回 revision 不一致。修复以 UTC 标准库常量作为无库退路，
+原生 Windows 安装/冻结包纳入 tzdata，脱敏规则采用确定性的 UTF-8 字节写入；
+新增 UTC 缺库、DST 日期边界、CRLF 外部变更、冻结包时区数据回归。
+本地相关 Python 19 passed，Ruff、定向 Pyright、依赖锁一致性通过；原生 CI 需重新验收。

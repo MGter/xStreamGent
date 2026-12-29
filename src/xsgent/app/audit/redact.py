@@ -612,8 +612,10 @@ def save_redact_rules_config(
 
         fd, tmp_name = tempfile.mkstemp(prefix=".audit_redact.", dir=str(target.parent))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(toml_text)
+            with os.fdopen(fd, "wb") as fh:
+                # Persist precisely the bytes used to compute the CAS revision.
+                # Windows text mode would otherwise expand LF to CRLF.
+                fh.write(toml_text.encode("utf-8"))
                 fh.flush()
                 os.fsync(fh.fileno())
             with contextlib.suppress(OSError):

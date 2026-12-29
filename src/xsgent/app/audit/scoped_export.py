@@ -21,7 +21,7 @@ import time
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -201,15 +201,17 @@ class ExportBundleResult:
         }
 
 
-def _resolve_timezone(tz_name: str | None) -> tuple[ZoneInfo, str]:
+def _resolve_timezone(tz_name: str | None) -> tuple[tzinfo, str]:
     name = (tz_name or "UTC").strip() or "UTC"
+    if name == "UTC":
+        return UTC, name
     try:
         return ZoneInfo(name), name
     except ZoneInfoNotFoundError as exc:
         raise ExportSelectionError("非法的时区名称") from exc
 
 
-def _parse_bound(raw: str | None, tz: ZoneInfo, *, is_end: bool) -> datetime | None:
+def _parse_bound(raw: str | None, tz: tzinfo, *, is_end: bool) -> datetime | None:
     if raw is None or not str(raw).strip():
         return None
     text = str(raw).strip()
@@ -234,7 +236,7 @@ def resolve_time_window(
     time_from: str | None,
     time_to: str | None,
     timezone_name: str = "UTC",
-) -> tuple[float | None, float | None, str | None, str | None, ZoneInfo, str]:
+) -> tuple[float | None, float | None, str | None, str | None, tzinfo, str]:
     """解析时区感知的左闭右开时间窗 ``[start_ts, end_ts)``。"""
     tz, tz_label = _resolve_timezone(timezone_name)
     dt_from = _parse_bound(time_from, tz, is_end=False)

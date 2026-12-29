@@ -92,10 +92,12 @@ a = Analysis(
         for entry in collect_data_files("xsgent", include_py_files=True)
         if "__pycache__" not in Path(entry[0]).parts and Path(entry[0]).suffix not in {".pyc", ".pyo"}
     ]
-    + copy_metadata("pydantic"),
+    + copy_metadata("pydantic")
+    + collect_data_files("tzdata"),
     # 托盘和 WebView2 后端按平台动态加载，显式引入以触发对应的 DLL 收集钩子；
     # multiprocessing.connection 承载 Windows 命名管道会话 IPC。
     hiddenimports=collect_submodules("uvicorn")
+    + collect_submodules("tzdata")
     + [
         "pystray._win32",
         "webview.platforms.edgechromium",

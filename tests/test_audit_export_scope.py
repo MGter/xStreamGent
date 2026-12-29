@@ -296,3 +296,27 @@ def test_selected_text_does_not_include_other_sessions_or_raw_event_fields(tmp_p
         for marker in (b"B-NOTEXT-CANARY", b"RAW-ARGS-CANARY", b"RAW-EVENT-CANARY"):
             assert marker not in all_data
         assert sum(name.endswith("/transcript.md") for name in package.namelist()) == 1
+
+
+def test_utc_export_does_not_require_system_timezone_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zoneinfo import ZoneInfoNotFoundError
+
+    from xsgent.app.audit import scoped_export
+
+    def unavailable(_name: str):
+        raise ZoneInfoNotFoundError("synthetic missing database")
+
+    monkeypatch.setattr(scoped_export, "ZoneInfo", unavailable)
+    start, end, *_ = scoped_export.resolve_time_window("2026-12-29", "2026-12-29", "UTC")
+    assert start is not None and end is not None and end - start == 86400
+    with pytest.raises(ExportSelectionError):
+        scoped_export.resolve_time_window("2026-12-29", "2026-12-29", "Not/AZone")
+
+
+def test_export_date_bounds_respect_iana_dst_transition() -> None:
+    from xsgent.app.audit.scoped_export import resolve_time_window
+
+    start, end, *_ = resolve_time_window("2026-03-08", "2026-03-08", "America/New_York")
+    assert start is not None and end is not None and end - start == 23 * 3600

@@ -22,6 +22,8 @@ def test_windows_spec_includes_python_sources_and_pydantic_metadata() -> None:
     spec_text = (REPO_ROOT / "packaging" / "windows" / "xsgent.spec").read_text(encoding="utf-8")
     assert 'collect_data_files("xsgent", include_py_files=True)' in spec_text
     assert 'copy_metadata("pydantic")' in spec_text
+    assert 'collect_data_files("tzdata")' in spec_text
+    assert 'collect_submodules("tzdata")' in spec_text
 
     ps1_text = (REPO_ROOT / "scripts" / "build-windows.ps1").read_text(encoding="utf-8")
     assert r"dist\windows\xSgent\_internal\xsgent\remote\host.py" in ps1_text

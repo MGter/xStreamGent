@@ -146,3 +146,19 @@ def test_web_redact_rules_cas_idempotency_and_test_endpoint(
         json={"redact_profile": "none"},
     )
     assert r_none.status_code == 400
+
+
+def test_rules_revision_is_for_exact_persisted_bytes_across_newline_styles(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "audit_redact.toml"
+    saved = save_redact_rules_config(
+        RedactRulesConfig(keywords=[KeywordRule(id="kw", term="synthetic-example")]),
+        cfg_path,
+    )
+    assert b"\r\n" not in cfg_path.read_bytes()
+    assert load_redact_rules_config(cfg_path).revision == saved.revision
+    # An editor changing the physical line endings is an actual file revision.
+    cfg_path.write_bytes(cfg_path.read_bytes().replace(b"\n", b"\r\n"))
+    changed = load_redact_rules_config(cfg_path)
+    assert changed.revision != saved.revision
+    with pytest.raises(RedactRevisionConflictError):
+        save_redact_rules_config(changed, cfg_path, expected_revision=saved.revision)
