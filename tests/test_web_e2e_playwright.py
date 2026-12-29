@@ -104,7 +104,9 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[P
     yield home
 
 
-def test_web_e2e_smoke_loads_with_zero_console_errors(tmp_path: Path, isolated_home: Path) -> None:
+def test_web_e2e_smoke_loads_with_zero_console_errors(
+    tmp_path: Path, isolated_home: Path
+) -> None:
     """E01: 未授权 401 -> 表单登录 -> 真实 WS hello -> 内嵌卡片槽挂载且零报错。"""
     del isolated_home
     server = LiveWebE2EServer(tmp_path)
@@ -186,20 +188,11 @@ def test_web_e2e_real_approval_controls_write(
 
     def script(_messages: list[dict[str, Any]], call_idx: int) -> ScriptedStep:
         if call_idx == 0:
-            return ScriptedStep(
-                tool_calls=(
-                    make_tool_call(
-                        "call_e03",
-                        "write_file",
-                        {
-                            "path": "marker.txt",
-                            "content": "approved-marker",
-                            "sandbox_permissions": "workspace-write",
-                            "justification": "write a test marker inside the temporary workspace",
-                        },
-                    ),
-                )
-            )
+            return ScriptedStep(tool_calls=(make_tool_call("call_e03", "write_file", {
+                "path": "marker.txt", "content": "approved-marker",
+                "sandbox_permissions": "workspace-write",
+                "justification": "write a test marker inside the temporary workspace",
+            }),))
         return ScriptedStep(chunks=("E03_SETTLED",))
 
     server = LiveWebE2EServer(tmp_path, script_fn=script)
@@ -217,7 +210,9 @@ def test_web_e2e_real_approval_controls_write(
                 page, server.base_url, server.token
             )
             page.evaluate("(sid) => location.hash = sid", session.id)
-            page.wait_for_function("(sid) => location.hash === '#' + sid", arg=session.id)
+            page.wait_for_function(
+                "(sid) => location.hash === '#' + sid", arg=session.id
+            )
             page.get_by_role("textbox", name="输入消息").wait_for(state="visible")
             # The sidebar route is asynchronous: wait for the actual target session.open reply.
             page.wait_for_function(
@@ -239,11 +234,8 @@ def test_web_e2e_real_approval_controls_write(
             if allowed:
                 assert marker.read_text(encoding="utf-8") == "approved-marker"
             loaded = server.store.load(session.id)
-            results = [
-                m
-                for m in loaded.messages
-                if m.get("role") == "tool" and m.get("tool_call_id") == "call_e03"
-            ]
+            results = [m for m in loaded.messages
+                       if m.get("role") == "tool" and m.get("tool_call_id") == "call_e03"]
             assert len(results) == 1
             assert console_errors == []
             assert page_errors == []
@@ -253,7 +245,9 @@ def test_web_e2e_real_approval_controls_write(
         server.stop()
 
 
-def test_web_e2e_stream_cancel_settles_backend(tmp_path: Path, isolated_home: Path) -> None:
+def test_web_e2e_stream_cancel_settles_backend(
+    tmp_path: Path, isolated_home: Path
+) -> None:
     """E06: 模型停在 stream barrier 时点击取消，后端结算且刷新不复活。"""
     del isolated_home
     started = threading.Event()
@@ -333,7 +327,9 @@ def test_web_e2e_responsive_layout_no_horizontal_overflow(
         server.stop()
 
 
-def test_web_e2e_settings_cancel_save_persistence(tmp_path: Path, isolated_home: Path) -> None:
+def test_web_e2e_settings_cancel_save_persistence(
+    tmp_path: Path, isolated_home: Path
+) -> None:
     """E10: cancel does not write; save updates the target session and survives reopen."""
     from xsgent.persona import load_identity
 
@@ -432,12 +428,9 @@ def test_web_e2e_permission_popover_real_state_and_stale_confirmation(
             page.locator("button.chip.perm").click()
             pop = page.get_by_role("dialog", name="权限与沙箱策略")
             pop.wait_for(state="visible")
-            assert (
-                pop.get_by_role("radio", name="工作区可写", exact=False).get_attribute(
-                    "aria-checked"
-                )
-                == "true"
-            )
+            assert pop.get_by_role("radio", name="工作区可写", exact=False).get_attribute(
+                "aria-checked"
+            ) == "true"
             assert pop.get_by_role("button", name="允许联网", exact=True).is_disabled()
             pop.get_by_role("switch").click()
             pop.locator('[role="switch"][aria-checked="true"]').wait_for()
@@ -475,7 +468,9 @@ def test_web_e2e_permission_popover_real_state_and_stale_confirmation(
         server.stop()
 
 
-def test_web_e2e_fold_message_and_composer(tmp_path: Path, isolated_home: Path) -> None:
+def test_web_e2e_fold_message_and_composer(
+    tmp_path: Path, isolated_home: Path
+) -> None:
     """Long drafts are never truncated; user and assistant folds have different defaults."""
     del isolated_home
     answer = "\n".join(f"Answer line {i}" for i in range(14))
@@ -516,16 +511,13 @@ def test_web_e2e_fold_message_and_composer(tmp_path: Path, isolated_home: Path) 
             assert assistant.locator(".body.is-collapsed").count() == 1
             assistant.locator(".msg-fold-btn").click()
             assert "Answer line 13" in assistant.locator(".body").inner_text()
-            assert (
-                page.evaluate(
-                    """() => {
+            assert page.evaluate(
+                """() => {
                   const wrap = document.querySelector('.transcript-wrap');
                   return [...wrap.children].filter(x => !x.classList.contains('transcript-cached'))
                     .map(x => x.className.split(' ')[0]).slice(0, 3).join(',')
                 }"""
-                )
-                == "transcript,session-prompt-dock,suggestions"
-            )
+            ) == "transcript,session-prompt-dock,suggestions"
             assert console_errors == []
             assert page_errors == []
             context.close()
@@ -632,8 +624,7 @@ def test_web_e2e_custom_skin_tokens_and_delete_fallback(
             def css(name: str) -> str:
                 return page.evaluate(
                     "(key) => getComputedStyle(document.documentElement)"
-                    ".getPropertyValue(key).trim()",
-                    name,
+                    ".getPropertyValue(key).trim()", name
                 )
 
             # Built-in baseline colors from 6266798, not from the new JSON itself.
@@ -655,12 +646,8 @@ def test_web_e2e_custom_skin_tokens_and_delete_fallback(
             # API is 41-D; management UI is intentionally not part of this slice.
             headers = {"origin": server.base_url, "content-type": "application/json"}
             manifest = {
-                "schemaVersion": 1,
-                "kind": "skin",
-                "id": "cyan-comic",
-                "name": "Cyan Comic",
-                "mode": "dark",
-                "variant": "comic",
+                "schemaVersion": 1, "kind": "skin", "id": "cyan-comic", "name": "Cyan Comic",
+                "mode": "dark", "variant": "comic",
                 "tokens": {"bg": "#101418", "primary": "#00e5ff", "radius": 13},
             }
             imported = page.request.post(
@@ -671,10 +658,9 @@ def test_web_e2e_custom_skin_tokens_and_delete_fallback(
             assert root.get_attribute("data-variant") == "comic"
             assert css("--primary") == "#00e5ff"
             assert css("--radius") == "13px"
-            assert (
-                page.locator("#topbar").evaluate("(el) => getComputedStyle(el).borderBottomColor")
-                == "rgb(0, 229, 255)"
-            )
+            assert page.locator("#topbar").evaluate(
+                "(el) => getComputedStyle(el).borderBottomColor"
+            ) == "rgb(0, 229, 255)"
             page.reload(wait_until="networkidle")
             page.locator('html[data-variant="comic"][style*="--primary: #00e5ff"]').wait_for(
                 state="attached"
@@ -701,7 +687,9 @@ def test_web_e2e_custom_skin_tokens_and_delete_fallback(
         server.stop()
 
 
-def test_web_e2e_manage_presets_import_export_delete(tmp_path: Path, isolated_home: Path) -> None:
+def test_web_e2e_manage_presets_import_export_delete(
+    tmp_path: Path, isolated_home: Path
+) -> None:
     """41-E: browser file import, download, crop/ZIP group creation, avatar independence."""
     server = LiveWebE2EServer(tmp_path)
     server.start()
@@ -720,21 +708,14 @@ def test_web_e2e_manage_presets_import_export_delete(tmp_path: Path, isolated_ho
             refresh = dialog.get_by_role("button", name="刷新预设目录")
             playwright_sync.expect(refresh).to_be_enabled()
             manifest = {
-                "schemaVersion": 1,
-                "kind": "skin",
-                "id": "test-cyan",
-                "name": "Test Cyan",
-                "mode": "dark",
-                "variant": "comic",
+                "schemaVersion": 1, "kind": "skin", "id": "test-cyan", "name": "Test Cyan",
+                "mode": "dark", "variant": "comic",
                 "tokens": {"bg": "#101418", "primary": "#00e5ff", "radius": 13},
             }
-            dialog.locator('input[type="file"][accept^=".json"]').set_input_files(
-                {
-                    "name": "skin.json",
-                    "mimeType": "application/json",
-                    "buffer": json.dumps(manifest).encode(),
-                }
-            )
+            dialog.locator('input[type="file"][accept^=".json"]').set_input_files({
+                "name": "skin.json", "mimeType": "application/json",
+                "buffer": json.dumps(manifest).encode(),
+            })
             row = dialog.locator('[data-preset-id="test-cyan"]')
             row.wait_for(state="visible")
             assert page.locator("html").get_attribute("data-skin") != "test-cyan"
@@ -824,22 +805,16 @@ def test_web_e2e_preset_write_unknown_requires_catalog_refresh(
             page.route("**/api/presets/import", lose_response)
             page.route("**/api/presets", lambda route: route.abort())
             manifest = {
-                "schemaVersion": 1,
-                "kind": "skin",
-                "id": "unknown-write",
-                "name": "Unknown",
-                "mode": "dark",
-                "variant": "standard",
-                "tokens": {"primary": "#63a4ff"},
+                "schemaVersion": 1, "kind": "skin", "id": "unknown-write", "name": "Unknown",
+                "mode": "dark", "variant": "standard", "tokens": {"primary": "#63a4ff"},
             }
-            dialog.locator('input[type="file"][accept^=".json"]').set_input_files(
-                {
-                    "name": "skin.json",
-                    "mimeType": "application/json",
-                    "buffer": json.dumps(manifest).encode(),
-                }
+            dialog.locator('input[type="file"][accept^=".json"]').set_input_files({
+                "name": "skin.json", "mimeType": "application/json",
+                "buffer": json.dumps(manifest).encode(),
+            })
+            dialog.get_by_text("预设操作结果或目录尚未确认", exact=False).wait_for(
+                state="visible"
             )
-            dialog.get_by_text("预设操作结果或目录尚未确认", exact=False).wait_for(state="visible")
             playwright_sync.expect(refresh).to_be_enabled()
             import_btn = dialog.get_by_role("button", name="导入 JSON / ZIP")
             playwright_sync.expect(import_btn).to_be_disabled()
