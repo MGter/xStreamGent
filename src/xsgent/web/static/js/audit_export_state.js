@@ -20,6 +20,7 @@ export function createInitialAuditExportState(defaultTz = 'UTC') {
       includeArchived: true,
       includeSubagents: false,
     },
+    includeCost: false,
     contentMode: 'stats_only', // 'stats_only' | 'full_text'
     redactProfile: 'strict', // 'strict' | 'standard'
     adhocKeywords: [],
@@ -74,6 +75,11 @@ export function auditExportReducer(state, action) {
     case 'SET_CONTENT_MODE': {
       const mode = action.mode === 'full_text' ? 'full_text' : 'stats_only';
       return { ...state, contentMode: mode, textSessionIds: [], dryRun: null, error: null,
+        activeRequestId: state.activeRequestId + 1, loading: false };
+    }
+
+    case 'SET_INCLUDE_COST': {
+      return { ...state, includeCost: action.value === true, dryRun: null, error: null,
         activeRequestId: state.activeRequestId + 1, loading: false };
     }
 
@@ -295,6 +301,7 @@ export function buildExportPayload(state) {
     include_archived: Boolean(state.filters.includeArchived),
     include_subagents: Boolean(state.filters.includeSubagents),
     content_mode: state.contentMode,
+    include_cost: state.includeCost === true,
     redact_profile: state.redactProfile,
     adhoc_keywords: [...state.adhocKeywords],
   };

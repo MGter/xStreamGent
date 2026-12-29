@@ -2083,6 +2083,7 @@ def audit_export(
 @click.option(
     "--keyword", "adhoc_keywords", multiple=True, help="本次导出附加的脱敏关键词（可重复）"
 )
+@click.option("--include-cost", is_flag=True, help="显式包含已知 USD 费用估算；默认不导出金额")
 @click.option("--preview", is_flag=True, help="仅预览时间窗命中的会话清单，不打包")
 @click.option("--dry-run", is_flag=True, help="干跑脱敏预审与体量估算，不写盘")
 @click.option("--unsafe-no-redact", is_flag=True, help="显式跳过脱敏（仅限本地受控排障）")
@@ -2100,6 +2101,7 @@ def audit_bundle(
     content_mode: str,
     redact_profile: str,
     adhoc_keywords: tuple[str, ...],
+    include_cost: bool,
     preview: bool,
     dry_run: bool,
     unsafe_no_redact: bool,
@@ -2127,6 +2129,7 @@ def audit_bundle(
         workspaces=list(workspaces) if workspaces else None,
         models=list(models) if models else None,
         archetypes=list(archetypes) if archetypes else None,
+        include_cost=include_cost,
         content_mode=content_mode,  # type: ignore[arg-type]
         redact_profile=effective_profile,  # type: ignore[arg-type]
         adhoc_keywords=list(adhoc_keywords),

@@ -119,6 +119,7 @@ jobs:
             tests/test_0045_speech_bridge_security.py `
             tests/test_web_settings_cas.py `
             tests/test_audit_export_scope.py `
+            tests/test_0044_stats_whitelist_projections.py `
             tests/test_audit_redaction_contract.py `
             tests/test_audit_redact_rules_cas.py `
             tests/test_remote_command.py `

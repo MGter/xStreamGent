@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 import zipfile
@@ -36,7 +37,10 @@ from xsgent.app.audit.redact import (
     RedactReport,
     RedactRulesConfig,
     load_redact_rules_config,
+    project_choices_stats_only,
+    project_rsi_stats_only,
     project_session_stats_only,
+    project_traces_stats_only,
     redact_text,
 )
 
@@ -76,6 +80,7 @@ class ExportSelection:
     archetypes: list[str] | None = None
     include_archived: bool = True
     include_subagents: bool = False
+    include_cost: bool = False
     content_mode: ContentMode = "stats_only"
     redact_profile: RedactProfile = "strict"
     text_session_ids: list[str] | None = None
@@ -371,6 +376,8 @@ def _validate_selection_policy(selection: ExportSelection) -> None:
         or not 0 < selection.deadline_seconds <= DEFAULT_DEADLINE_SECONDS
     ):
         raise ExportLimitError("导出资源限制不合法")
+    if type(selection.include_cost) is not bool:
+        raise ExportSelectionError("非法费用导出标志")
     if selection.content_mode not in ("stats_only", "full_text"):
         raise ExportSelectionError(f"非法的 content_mode：{selection.content_mode}")
     if selection.redact_profile not in ("standard", "strict", "none"):
@@ -529,7 +536,10 @@ def preview_export_selection(
             # snapshot already read, not a second unbounded session scan.
             selected = [meta, *(ev for ev in in_win_events if ev.get("type") != "meta")]
             classification = build_session_audit(
-                store, sid, include_children=False, source_events=selected,
+                store,
+                sid,
+                include_children=False,
+                source_events=selected,
             )
             archetype = str(classification["session"]["task_archetype"])
             if time.monotonic() - started > selection.deadline_seconds:
@@ -683,6 +693,75 @@ def _render_transcript_markdown(events: list[dict[str, Any]], *, session_label: 
     return "\n".join(lines) + "\n"
 
 
+def _aux_fingerprint(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ExportSelectionError("辅助统计来源读取失败") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ExportSelectionError("辅助统计来源不是普通文件")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _read_scoped_aux(
+    path: Path,
+    *,
+    allowed: set[str],
+    start: float | None,
+    end: float | None,
+    remaining: int,
+    deadline: float,
+    choices: bool = False,
+) -> tuple[list[dict[str, Any]], int, tuple[int, int, int, int] | None]:
+    """Read a bounded, stable auxiliary snapshot, filter before aggregation.
+
+    Missing log is a separate coverage state; malformed, partial or changing
+    logs fail closed. The same aggregate bytes are frozen by the existing plan.
+    """
+    before = _aux_fingerprint(path)
+    if before is None:
+        return [], 0, None
+    if before[2] > min(remaining, 32 * 1024 * 1024):
+        raise ExportLimitError("辅助统计读取超限", code="MAX_READ_BYTES_EXCEEDED")
+    rows: list[dict[str, Any]] = []
+    consumed = 0
+    try:
+        with path.open("rb") as fh:
+            opened = os.fstat(fh.fileno())
+            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != before:
+                raise ExportSelectionError("辅助统计来源变化，请重新预审")
+            while line := fh.readline(2 * 1024 * 1024 + 1):
+                consumed += len(line)
+                if time.monotonic() > deadline:
+                    raise ExportLimitError("辅助统计读取超时", code="DEADLINE_EXCEEDED")
+                if len(line) > 2 * 1024 * 1024 or consumed > remaining:
+                    raise ExportLimitError("辅助统计读取超限", code="MAX_READ_BYTES_EXCEEDED")
+                if not line.endswith(b"\n"):
+                    raise ExportSelectionError("辅助统计来源包含未写完事件，请重新预审")
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                if not isinstance(ev, dict) or not isinstance(ev.get("type"), str):
+                    raise ExportSelectionError("辅助统计来源含非法事件")
+                sid = ev.get("session_id")
+                if not isinstance(sid, str) or sid not in allowed:
+                    continue
+                if choices and ev.get("type") != "user/choice":
+                    continue
+                ts = _event_ts({"at": ev.get("at")})
+                if ts is not None and _in_window(ts, start, end):
+                    rows.append(ev)
+                    if len(rows) > 100_000:
+                        raise ExportLimitError("辅助统计事件数量超限")
+    except (UnicodeError, json.JSONDecodeError, RecursionError, OSError) as exc:
+        raise ExportSelectionError("辅助统计来源读取或解析失败") from exc
+    if _aux_fingerprint(path) != before:
+        raise ExportSelectionError("辅助统计来源变化，请重新预审")
+    return rows, consumed, before
+
+
 def build_scoped_artifacts(
     store: SessionStore,
     selection: ExportSelection,
@@ -737,7 +816,7 @@ def build_scoped_artifacts(
         workspaces=[c.workspace for c in preview.sessions if c.workspace],
     )
     report = RedactReport(profile=selection.redact_profile)
-    warnings = ["analysis_only", "完整事件行投影；未纳入未选子会话、全局日志及附件"]
+    warnings = ["analysis_only", "完整事件行投影；仅选中会话的窗内辅助统计，未纳入未选子会话或附件"]
     stats_rows: list[dict[str, Any]] = []
     files: dict[str, bytes] = {}
     session_index: list[dict[str, Any]] = []
@@ -766,6 +845,14 @@ def build_scoped_artifacts(
         )
 
     final_fingerprints = {}
+    selected_audits: list[dict[str, Any]] = []
+    all_selected_events: list[dict[str, Any]] = []
+    logical_requests: list[dict[str, Any]] = []
+    from xsgent.agent.magpie_prices import magpie_prices
+    from xsgent.app.audit.root_cause import extract_logical_requests
+
+    price_snapshot = dict(magpie_prices()) if selection.include_cost else {}
+    allowed_session_ids: set[str] = {cand.session_id for cand in preview.sessions}
     for cand in preview.sessions:
         final_fingerprints[cand.session_id] = store.fingerprint(cand.session_id)
         events, fingerprint, size = _read_snapshot(
@@ -787,11 +874,16 @@ def build_scoped_artifacts(
             cand.session_id,
             include_children=False,
             source_events=selected_events,
+            prices=price_snapshot,
         )
+        selected_audits.append(audit_doc)
+        all_selected_events.extend({**ev, "session_id": cand.session_id} for ev in selected_events)
+        logical_requests.extend(extract_logical_requests(cand.session_id, selected_events))
         projected = project_session_stats_only(
             audit_doc,
             session=red_session,
             profile=selection.redact_profile,
+            include_cost=selection.include_cost,
         )
         stats_rows.append(projected)
         day_dir = (
@@ -849,12 +941,104 @@ def build_scoped_artifacts(
             "total_tokens",
         )
     }
+    # 专用白名单投影：严格限定在已选 session_ids 与时间窗内，零自由文本
+    from xsgent.agent.choices import choice_history_path
+    from xsgent.agent.trace_audit import build_lifecycle_traces_audit, trace_audit_path
+    from xsgent.app.audit.rsi import compute_rsi_from_audits
+
+    choice_path, trace_path = choice_history_path(), trace_audit_path()
+    scoped_choices, choice_bytes, choice_fp = _read_scoped_aux(
+        choice_path,
+        allowed=allowed_session_ids,
+        start=start_ts,
+        end=end_ts,
+        remaining=selection.max_read_bytes - total_read_bytes,
+        deadline=t0 + selection.deadline_seconds,
+        choices=True,
+    )
+    total_read_bytes += choice_bytes
+    scoped_global_traces, trace_bytes, trace_fp = _read_scoped_aux(
+        trace_path,
+        allowed=allowed_session_ids,
+        start=start_ts,
+        end=end_ts,
+        remaining=selection.max_read_bytes - total_read_bytes,
+        deadline=t0 + selection.deadline_seconds,
+    )
+    total_read_bytes += trace_bytes
+    rsi_projected = project_rsi_stats_only(
+        compute_rsi_from_audits(selected_audits, since_days=None, logical_requests=logical_requests)
+    )
+    choices_projected = project_choices_stats_only(scoped_choices)
+    traces_projected = project_traces_stats_only(
+        build_lifecycle_traces_audit(
+            session_events=all_selected_events,
+            choice_events=scoped_choices,
+            global_events=scoped_global_traces,
+            since_days=None,
+        )
+    )
+    choices_projected["source_coverage"] = "observed" if choice_fp is not None else "unknown"
+    traces_projected["global_source_coverage"] = "observed" if trace_fp is not None else "unknown"
+    put("summary/rsi.json", dump(rsi_projected))
+    put("summary/choices.json", dump(choices_projected))
+    put("summary/traces.json", dump(traces_projected))
+
+    known_costs = [
+        row["cost"]["known_cost_usd"]
+        for row in stats_rows
+        if isinstance(row.get("cost"), dict) and row["cost"].get("known_cost_usd") is not None
+    ]
+    priced_sessions = sum(
+        1
+        for row in stats_rows
+        if isinstance(row.get("cost"), dict)
+        and row["cost"].get("cost_coverage") in ("complete", "partial")
+    )
+    if not selection.include_cost:
+        cost_cov = "omitted"
+    elif not stats_rows:
+        cost_cov = "unknown"
+    elif priced_sessions == len(stats_rows) and all(
+        row["cost"].get("cost_coverage") == "complete" for row in stats_rows
+    ):
+        cost_cov = "complete"
+    elif priced_sessions > 0:
+        cost_cov = "partial"
+    elif all(row["cost"].get("cost_coverage") == "unpriced" for row in stats_rows):
+        cost_cov = "unpriced"
+    else:
+        cost_cov = "unknown"
+    cost_summary = {
+        "known_cost_usd": round(sum(known_costs), 6) if cost_cov == "complete" else None,
+        "known_cost_usd_partial": round(sum(known_costs), 6) if known_costs else None,
+        "priced_sessions": priced_sessions,
+        "unpriced_sessions": sum(
+            row.get("cost", {}).get("cost_coverage") == "unpriced" for row in stats_rows
+        ),
+        "unknown_sessions": sum(
+            row.get("cost", {}).get("cost_coverage") == "unknown" for row in stats_rows
+        ),
+        "coverage": cost_cov,
+    }
+
     summary = {
         "content_mode": "stats_only",
         "session_count": len(stats_rows),
         "usage": totals,
+        **({"cost": cost_summary} if selection.include_cost else {}),
         "sessions": stats_rows,
-        "coverage": {"rsi": "omitted", "choices": "omitted", "traces": "omitted"},
+        "projections": {
+            "rsi": "summary/rsi.json",
+            "choices": "summary/choices.json",
+            "traces": "summary/traces.json",
+        },
+        "coverage": {
+            "rsi": "projected_allowlist",
+            "choices": "projected_allowlist",
+            "traces": "projected_allowlist",
+            "cost": cost_cov,
+        },
     }
     put("summary/audit-multi.json", dump(summary))
     put(
@@ -867,6 +1051,8 @@ def build_scoped_artifacts(
 
     if time.monotonic() - t0 > selection.deadline_seconds:
         raise ExportLimitError("导出耗时超过上限", code="DEADLINE_EXCEEDED")
+    if _aux_fingerprint(choice_path) != choice_fp or _aux_fingerprint(trace_path) != trace_fp:
+        raise ExportSelectionError("辅助统计来源变化，请重新预审")
     if any(store.fingerprint(sid) != fp for sid, fp in final_fingerprints.items()):
         raise ExportSelectionError("会话在导出期间变化，请重新预审")
     manifest = {
@@ -874,7 +1060,13 @@ def build_scoped_artifacts(
         "kind": "scoped_hierarchical_bundle",
         "content_mode": selection.content_mode,
         "analysis_only": True,
-        "coverage": {"complete_event_lines_only": True, "unselected_sources": "omitted"},
+        "coverage": {
+            "complete_event_lines_only": True,
+            "unselected_sources": "omitted",
+            "choices": "observed" if choice_fp is not None else "unknown",
+            "traces": "observed" if trace_fp is not None else "unknown",
+            "cost": cost_cov,
+        },
         "scope": {
             "windowed": window_tuple is not None,
             "from": start_iso if selection.redact_profile == "standard" else None,

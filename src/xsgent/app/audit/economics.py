@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from xsgent.agent.cost import calculate_cost, cost_to_dict
@@ -69,6 +70,7 @@ def aggregate_tokens_and_cost(
     sub_tree: list[dict[str, Any]],
     *,
     price: ModelPrice | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
 ) -> dict[str, Any]:
     """汇总主会话/辅助/子代理 Token、按模型与用途切分、费用与费用覆盖率。"""
     main_usage = empty_usage()
@@ -92,8 +94,8 @@ def aggregate_tokens_and_cost(
                 covered = (
                     min(prompt, max(0, int(raw_coverage)))
                     if isinstance(raw_coverage, int)
-                    else prompt if (ev.get("cache_reported") is True
-                                    or (ev.get("cached_tokens") or 0) > 0)
+                    else prompt
+                    if (ev.get("cache_reported") is True or (ev.get("cached_tokens") or 0) > 0)
                     else 0
                 )
                 cache_observed_prompt_tokens += covered
@@ -102,7 +104,7 @@ def aggregate_tokens_and_cost(
             else:
                 usage_add(aux_usage, ev)
 
-    rates = dict(magpie_prices())
+    rates = dict(magpie_prices() if prices is None else prices)
     if price is not None:
         rates[price.model] = price
 
@@ -205,9 +207,7 @@ def aggregate_tokens_and_cost(
 
     aux_costs = [r["cost"] for r in aux_by_model.values() if r["cost"]]
     aux_cost = (
-        _sum_cost_dicts(aux_costs)
-        if aux_costs and len(aux_costs) == len(aux_by_model)
-        else None
+        _sum_cost_dicts(aux_costs) if aux_costs and len(aux_costs) == len(aux_by_model) else None
     )
 
     subagent_cost = _sum_cost_dicts(sub_costs) if sub_costs else None
@@ -272,7 +272,8 @@ def aggregate_tokens_and_cost(
         ),
         "observed_cache_hit_rate": (
             main_usage["cached_tokens"] / cache_observed_prompt_tokens
-            if cache_observed_prompt_tokens else None
+            if cache_observed_prompt_tokens
+            else None
         ),
         "sub_cum_active_ms": sub_cum_active_ms,
         "rates": rates,

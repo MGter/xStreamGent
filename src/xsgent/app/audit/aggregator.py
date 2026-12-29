@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -486,6 +487,7 @@ def build_session_audit(
     session_id: str,
     *,
     price: ModelPrice | None = None,
+    prices: Mapping[str, ModelPrice] | None = None,
     include_messages: bool = False,
     correlate_runtime_log: bool = False,
     log_dir: Path | None = None,
@@ -577,7 +579,7 @@ def build_session_audit(
         _aggregate_approvals_and_security(events)
     )
     sub_tree, sub_meta = collect_children(store, events if include_children else [], window=window)
-    econ = aggregate_tokens_and_cost(events, llm_events, sub_tree, price=price)
+    econ = aggregate_tokens_and_cost(events, llm_events, sub_tree, price=price, prices=prices)
     timing_doc, runtime_backfill = _aggregate_timing(
         session_id,
         turn_events,

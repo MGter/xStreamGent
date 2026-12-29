@@ -88,3 +88,16 @@ test('rules CAS state locks L1 secrets builtin and surfaces 409 conflict', () =>
   });
   assert.equal(state.rules.conflict.currentRevision, 'rev-2');
 });
+
+
+test('cost sharing is opt-in and changing it invalidates an existing preflight', () => {
+  let state = createInitialAuditExportState('UTC');
+  assert.equal(buildExportPayload(state).include_cost, false);
+  state = { ...state, dryRun: { planId: 'old' }, activeRequestId: 10 };
+  state = auditExportReducer(state, { type: 'SET_INCLUDE_COST', value: true });
+  assert.equal(buildExportPayload(state).include_cost, true);
+  assert.equal(state.dryRun, null);
+  state = auditExportReducer(state, { type: 'DRY_RUN_SUCCESS', requestId: 10,
+    dryRun: { planId: 'stale' } });
+  assert.equal(state.dryRun, null);
+});

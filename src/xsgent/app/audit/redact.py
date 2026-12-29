@@ -1275,6 +1275,7 @@ def project_session_stats_only(
     *,
     session: RedactionSession | None = None,
     profile: RedactProfile = "strict",
+    include_cost: bool = False,
 ) -> dict[str, Any]:
     """统计白名单逐字段投影；未知字段、自由文本及非数值计量一律省略。"""
     aliases = session or RedactionSession(profile=profile, config=RedactRulesConfig())
@@ -1285,7 +1286,7 @@ def project_session_stats_only(
     def number(value: Any) -> int | float | None:
         if type(value) is int and value >= 0:
             return value
-        if type(value) is float and math.isfinite(value) and value >= 0:
+        if type(value) is float and math.isfinite(value) and 0 <= value <= 2**63 - 1:
             return value
         return None
 
@@ -1389,5 +1390,378 @@ def project_session_stats_only(
             "count": number(cancel.get("count")),
             "late_count": number(cancel.get("late_count")),
         },
+        **({"cost": project_cost_stats_only(audit_doc)} if include_cost else {}),
         "subagents": {"count": len(subs) if isinstance(subs, list) else None},
+    }
+
+
+_SAFE_CANCEL_REASONS: frozenset[str] = frozenset(
+    {"user_cancel", "timeout", "error", "interrupted", "disconnect", "other"}
+)
+_SAFE_RSI_STATUSES = frozenset(
+    {
+        "open",
+        "recurring",
+        "resolved",
+        "mitigated",
+        "unknown",
+        "unreviewed",
+        "flagged",
+        "verified_resolved",
+        "unverified_resolved",
+        "needs_review",
+    }
+)
+_SAFE_RSI_RULES = frozenset(
+    {
+        "R01_CMD_TIMEOUT",
+        "R02_CMD_RETRY_LOOP",
+        "R03_REPEAT_GUARD",
+        "R04_EDIT_FRICTION",
+        "R05_SANDBOX_FRICTION",
+        "R06_CACHE_THRASHING",
+        "R07_SPILL_RECALL_HIGH",
+        "R08_COMPACTION_CHURN",
+        "R09_DEAD_CONTEXT_TAX",
+        "R10_SUBAGENT_NEG_ROI",
+        "R11_TOOL_OUTPUT_BLOAT",
+        "R12_APPROVAL_BOTTLENECK",
+        "R13_SILENT_CONTEXT_TRIM",
+        "R13B_ROLLING_TOOL_FOLD",
+        "R13C_LEGACY_TRIM_UNKNOWN",
+        "R14_COMPACTION_AMNESIA",
+        "R15_OUTPUT_TRUNCATION",
+        "R16_UNVERIFIED_OR_CHURNING_EDITS",
+        "R17_FILTER_UNDERREPORT_SUSPECT",
+        "R18_USER_STEERING_FRICTION",
+        "TOOL_ERROR",
+        "CMD_TIMEOUT",
+        "CMD_NONZERO_EXIT",
+        "CMD_SANDBOX_DENIED",
+        "R13B",
+    }
+)
+_SAFE_COST_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "compaction_churn",
+        "hard_context_loss",
+        "user_interjection",
+        "late_cancellation",
+        "tool_error",
+        "retry_waste",
+        "duplicate_read",
+        "schema_tax",
+        "unattributed",
+    }
+)
+_SAFE_CHOICE_OUTCOMES: tuple[str, ...] = (
+    "picked",
+    "extended",
+    "rewritten",
+    "custom",
+    "ignored",
+)
+_SAFE_CHOICE_SOURCES: tuple[str, ...] = ("suggest", "ask", "approval")
+
+
+def _safe_nonneg_num(value: Any) -> int | float | None:
+    if type(value) is int and 0 <= value <= 2**63 - 1:
+        return value
+    if type(value) is float and math.isfinite(value) and 0 <= value <= 2**63 - 1:
+        return value
+    return None
+
+
+def _safe_nonneg_int(value: Any) -> int | None:
+    if type(value) is int and 0 <= value <= 2**63 - 1:
+        return value
+    return None
+
+
+def _safe_rate(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= 1 and math.isfinite(float(value)):
+        return round(float(value), 4)
+    return None
+
+
+def project_cost_stats_only(audit_doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Project measured model-row costs, never price tables or model identifiers.
+
+    Main + auxiliary rows are separate; no double-counted combined totals.
+    Unknown measurements/currency remain unknown, not zero. This is a local
+    price estimate, not an invoice.
+    """
+    tc = _as_mapping(audit_doc.get("tokens_and_cost"))
+    rows = [
+        row
+        for section in ("by_model", "aux_by_model")
+        for row in _as_mapping(tc.get(section)).values()
+        if isinstance(row, Mapping)
+    ]
+    if not rows:
+        # Older audit documents may carry explicit unpriced-call evidence.
+        combined = _as_mapping(tc.get("combined"))
+        unpriced = _safe_nonneg_int(combined.get("unpriced_calls"))
+        return {
+            "known_cost_usd": None,
+            "cost_coverage": "unpriced" if unpriced else "unknown",
+            "priced_calls": None,
+            "unpriced_calls": unpriced,
+            "basis": "local_price_estimate",
+        }
+    amounts: list[float] = []
+    priced = 0
+    unpriced = 0
+    unknown = False
+    for row in rows:
+        calls = _safe_nonneg_int(row.get("calls"))
+        measured = _safe_nonneg_int(row.get("measured"))
+        if calls is None or measured is None or measured > calls:
+            unknown = True
+            continue
+        cost = _as_mapping(row.get("cost"))
+        val = _safe_nonneg_num(cost.get("total_cost"))
+        if val is not None and cost.get("currency") == "USD" and measured:
+            amounts.append(float(val))
+            priced += measured
+            unpriced += calls - measured
+        else:
+            unpriced += calls
+    coverage = (
+        ("partial" if unpriced or unknown else "complete")
+        if amounts
+        else ("unknown" if unknown or not unpriced else "unpriced")
+    )
+    return {
+        "known_cost_usd": round(math.fsum(amounts), 6) if amounts else None,
+        "cost_coverage": coverage,
+        "priced_calls": priced if not unknown else None,
+        "unpriced_calls": unpriced if not unknown else None,
+        "basis": "local_price_estimate",
+    }
+
+
+def project_rsi_stats_only(rsi_doc: Mapping[str, Any]) -> dict[str, Any]:
+    """RSI 失败登记表专用白名单投影：仅保留规则编号、严重度、计数与优先级数值。"""
+    comp = _as_mapping(rsi_doc.get("completeness"))
+    cancels = _as_mapping(rsi_doc.get("cancellations"))
+    raw_by_reason = _as_mapping(cancels.get("by_reason"))
+    safe_by_reason: dict[str, int] = {}
+    for k, v in raw_by_reason.items():
+        cnt = _safe_nonneg_int(v)
+        if cnt is None:
+            continue
+        bucket = k if isinstance(k, str) and k in _SAFE_CANCEL_REASONS else "other"
+        safe_by_reason[bucket] = safe_by_reason.get(bucket, 0) + cnt
+
+    raw_registry = rsi_doc.get("failure_registry", rsi_doc.get("registry"))
+    if not isinstance(raw_registry, list):
+        raw_registry = rsi_doc.get("entries")
+    safe_registry: list[dict[str, Any]] = []
+    for entry in raw_registry if isinstance(raw_registry, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_rule = entry.get("rule_id") or entry.get("rule") or entry.get("code")
+        rule = raw_rule if isinstance(raw_rule, str) and raw_rule in _SAFE_RSI_RULES else None
+        if rule is None:
+            continue
+        sev = entry.get("severity")
+        status = entry.get("review_status", entry.get("status"))
+        prio = _safe_nonneg_num(entry.get("priority_score", entry.get("priority")))
+        safe_registry.append(
+            {
+                "rule": rule,
+                "severity": sev
+                if isinstance(sev, str)
+                and sev in ("high", "medium", "low", "info", "warning", "error", "critical")
+                else None,
+                "status": (
+                    status if isinstance(status, str) and status in _SAFE_RSI_STATUSES else None
+                ),
+                "occurrences": _safe_nonneg_int(entry.get("occurrences", entry.get("count"))),
+                "affected_sessions": _safe_nonneg_int(entry.get("affected_sessions")),
+                "priority_score": round(float(prio), 3) if prio is not None else None,
+            }
+        )
+
+    raw_board_doc = rsi_doc.get("cost_leaderboard")
+    raw_board = raw_board_doc.get("items") if isinstance(raw_board_doc, Mapping) else raw_board_doc
+    safe_board: list[dict[str, Any]] = []
+    for row in raw_board if isinstance(raw_board, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        raw_cat = (
+            row.get("primary_cause")
+            or row.get("category")
+            or row.get("root_cause")
+            or "unattributed"
+        )
+        cat = (
+            raw_cat
+            if isinstance(raw_cat, str) and raw_cat in _SAFE_COST_CATEGORIES
+            else "unattributed"
+        )
+        safe_board.append(
+            {
+                "category": cat,
+                "uncached_input_tokens": _safe_nonneg_int(row.get("uncached_input_tokens")),
+                "task_count": _safe_nonneg_int(
+                    row.get("affected_tasks", row.get("task_count", row.get("tasks")))
+                ),
+                "output_tokens": _safe_nonneg_int(row.get("output_tokens")),
+                "duration_ms": _safe_nonneg_int(row.get("duration_ms_total")),
+                "requests": _safe_nonneg_int(row.get("requests")),
+            }
+        )
+
+    return {
+        "schema_version": "2.0",
+        "content_mode": "stats_only",
+        "sessions_scanned": _safe_nonneg_int(rsi_doc.get("sessions_scanned")) or 0,
+        "completeness": {
+            "full": _safe_nonneg_int(comp.get("full")) or 0,
+            "legacy": _safe_nonneg_int(comp.get("partial (legacy)", comp.get("legacy"))) or 0,
+            "partial": _safe_nonneg_int(comp.get("partial")) or 0,
+        },
+        "cancellations": {
+            "total": _safe_nonneg_int(cancels.get("total")) or 0,
+            "by_reason": safe_by_reason,
+        },
+        "registry": safe_registry,
+        "cost_leaderboard": safe_board,
+        "cost_leaderboard_partial": bool(_as_mapping(raw_board_doc).get("has_more")),
+        "omitted_rules": (len(raw_registry) - len(safe_registry))
+        if isinstance(raw_registry, list)
+        else None,
+    }
+
+
+def project_choices_stats_only(
+    choice_events: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """用户选择/建议采纳专用白名单投影：严格丢弃所有自由文本、选项标签与会话 ID。"""
+    by_outcome: dict[str, int] = {k: 0 for k in (*_SAFE_CHOICE_OUTCOMES, "other")}
+    by_source: dict[str, int] = {k: 0 for k in (*_SAFE_CHOICE_SOURCES, "other")}
+    latencies: list[int] = []
+    stale_latency_count = 0
+    similarities: list[float] = []
+
+    for rec in choice_events:
+        if not isinstance(rec, Mapping):
+            continue
+        outcome = str(rec.get("outcome") or "")
+        by_outcome[outcome if outcome in _SAFE_CHOICE_OUTCOMES else "other"] += 1
+
+        src = str(rec.get("source") or "")
+        by_source[src if src in _SAFE_CHOICE_SOURCES else "other"] += 1
+
+        raw_dwell = rec.get("active_dwell_ms")
+        raw_lat = rec.get("latency_ms")
+        dwell_num = _safe_nonneg_num(raw_dwell)
+        lat_num = _safe_nonneg_num(raw_lat)
+        eff_lat = (
+            int(dwell_num)
+            if dwell_num is not None
+            else (int(lat_num) if lat_num is not None else None)
+        )
+        if eff_lat is not None:
+            if eff_lat <= 600_000:
+                latencies.append(eff_lat)
+            else:
+                stale_latency_count += 1
+
+        sim = _safe_rate(rec.get("similarity"))
+        if sim is not None:
+            similarities.append(sim)
+
+    median_ms: int | None = None
+    if latencies:
+        s = sorted(latencies)
+        mid = len(s) // 2
+        median_ms = s[mid] if len(s) % 2 == 1 else round((s[mid - 1] + s[mid]) / 2)
+
+    avg_sim = round(sum(similarities) / len(similarities), 4) if similarities else None
+    return {
+        "schema_version": "2.0",
+        "content_mode": "stats_only",
+        "total_events": len(choice_events),
+        "by_outcome": by_outcome,
+        "by_source": by_source,
+        "median_decision_ms": median_ms,
+        "stale_latency_count": stale_latency_count,
+        "avg_similarity": avg_sim,
+    }
+
+
+def project_traces_stats_only(traces_doc: Mapping[str, Any]) -> dict[str, Any]:
+    """全链路运行轨迹专用白名单投影：仅保留数值计数与比率，丢弃 recent/server/host/error 原文。"""
+    sug = _as_mapping(traces_doc.get("suggestions"))
+    comp = _as_mapping(traces_doc.get("compaction"))
+    trunc = _as_mapping(traces_doc.get("truncation"))
+    effort = _as_mapping(traces_doc.get("effort_policy"))
+    mcp = _as_mapping(traces_doc.get("mcp_discovery"))
+    rec = _as_mapping(traces_doc.get("recovery"))
+    sch = _as_mapping(traces_doc.get("schedules"))
+    rem = _as_mapping(traces_doc.get("remote_and_sandbox"))
+
+    return {
+        "schema_version": "2.0",
+        "content_mode": "stats_only",
+        "suggestions": {
+            "shown": _safe_nonneg_int(sug.get("shown")) or 0,
+            "picked": _safe_nonneg_int(sug.get("picked")) or 0,
+            "rewritten": _safe_nonneg_int(sug.get("rewritten")) or 0,
+            "custom": _safe_nonneg_int(sug.get("custom")) or 0,
+            "ignored": _safe_nonneg_int(sug.get("ignored")) or 0,
+            "adopt_rate": _safe_rate(sug.get("adopt_rate")),
+            "rewrite_rate": _safe_rate(sug.get("rewrite_rate")),
+            "ignore_rate": _safe_rate(sug.get("ignore_rate")),
+            "avg_similarity": _safe_rate(sug.get("avg_similarity")),
+        },
+        "compaction": {
+            "count": _safe_nonneg_int(comp.get("count")) or 0,
+            "summarized_messages": _safe_nonneg_int(comp.get("summarized_messages")) or 0,
+            "kept_messages": _safe_nonneg_int(comp.get("kept_messages")) or 0,
+            "avg_summary_chars": _safe_nonneg_num(comp.get("avg_summary_chars")),
+            "avg_duration_ms": _safe_nonneg_num(comp.get("avg_duration_ms")),
+        },
+        "truncation": {
+            "output_filtered_count": _safe_nonneg_int(trunc.get("output_filtered_count")) or 0,
+            "read_budget_capped_count": (
+                _safe_nonneg_int(trunc.get("read_budget_capped_count")) or 0
+            ),
+            "chars_saved": _safe_nonneg_int(trunc.get("chars_saved")) or 0,
+            "reread_after_cap_count": _safe_nonneg_int(trunc.get("reread_after_cap_count")) or 0,
+            "reread_after_cap_rate": _safe_rate(trunc.get("reread_after_cap_rate")),
+        },
+        "effort_policy": {
+            "total": _safe_nonneg_int(effort.get("total")) or 0,
+            "escalations": _safe_nonneg_int(effort.get("escalations")) or 0,
+            "applied": _safe_nonneg_int(effort.get("applied")) or 0,
+        },
+        "mcp_discovery": {
+            "searches": _safe_nonneg_int(mcp.get("searches")) or 0,
+            "resolutions": _safe_nonneg_int(mcp.get("resolutions")) or 0,
+            "failures": _safe_nonneg_int(mcp.get("failures")) or 0,
+            "total_tools_found": _safe_nonneg_int(mcp.get("total_tools_found")) or 0,
+        },
+        "recovery": {
+            "attempts": _safe_nonneg_int(rec.get("attempts")) or 0,
+            "dangling_calls_repaired": _safe_nonneg_int(rec.get("dangling_calls_repaired")) or 0,
+            "unknown_calls": _safe_nonneg_int(rec.get("unknown_calls")) or 0,
+        },
+        "schedules": {
+            "triggered": _safe_nonneg_int(sch.get("triggered")) or 0,
+            "completed": _safe_nonneg_int(sch.get("completed")) or 0,
+            "skipped": _safe_nonneg_int(sch.get("skipped")) or 0,
+            "failed": _safe_nonneg_int(sch.get("failed")) or 0,
+            "avg_drift_ms": _safe_nonneg_num(sch.get("avg_drift_ms")),
+        },
+        "remote_and_sandbox": {
+            "remote_connects": _safe_nonneg_int(rem.get("remote_connects")) or 0,
+            "remote_failures": _safe_nonneg_int(rem.get("remote_failures")) or 0,
+            "remote_avg_connect_ms": _safe_nonneg_num(rem.get("remote_avg_connect_ms")),
+            "sandbox_inits": _safe_nonneg_int(rem.get("sandbox_inits")) or 0,
+            "sandbox_degraded": _safe_nonneg_int(rem.get("sandbox_degraded")) or 0,
+        },
     }

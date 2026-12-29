@@ -181,6 +181,8 @@ export function openAuditExport() {
       h("legend", {}, "3. 内容与脱敏"),
       check("允许逐会话选择正文（可识别信息仍可能残留）", state.contentMode === "full_text",
         (e) => dispatch({ type: "SET_CONTENT_MODE", mode: e.target.checked ? "full_text" : "stats_only" })),
+      check("包含已知费用估算（可能暴露实际支出，默认不导出）", state.includeCost,
+        (e) => dispatch({ type: "SET_INCLUDE_COST", value: e.target.checked })),
       h("label.audit-export-field", {}, "脱敏档位", h("select", {
         value: state.redactProfile, onchange: (e) => dispatch({ type: "SET_REDACT_PROFILE", profile: e.target.value }),
       }, h("option", { value: "strict", selected: state.redactProfile === "strict" }, "严格"),

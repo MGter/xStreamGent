@@ -49,6 +49,8 @@ def test_web_audit_export_preflight_and_download(tmp_path: Path) -> None:
             choose.wait_for(state="visible")
             assert not choose.is_checked()
             choose.check()
+            cost = dialog.get_by_role("checkbox", name="包含已知费用估算", exact=False)
+            assert not cost.is_checked()
             dialog.get_by_role("button", name="运行脱敏预审").click()
             confirm = dialog.get_by_role("button", name="确认下载 ZIP")
             playwright_sync.expect(confirm).to_be_enabled(timeout=10_000)
@@ -60,10 +62,28 @@ def test_web_audit_export_preflight_and_download(tmp_path: Path) -> None:
                 manifest = json.loads(package.read("manifest.json"))
                 assert manifest["scope"]["session_count"] == 1
                 assert manifest["content_mode"] == "stats_only"
+                summary = json.loads(package.read("summary/audit-multi.json"))
+                assert summary["coverage"]["cost"] == "omitted"
+                assert "cost" not in summary
+                assert "summary/rsi.json" in package.namelist()
+                assert "summary/choices.json" in package.namelist()
+                assert "summary/traces.json" in package.namelist()
                 for name in package.namelist():
                     assert session.id not in name
                     assert b"E2E-AUDIT-PRIVATE-CANARY" not in package.read(name)
                     assert not name.endswith(("/events.jsonl", "/transcript.md"))
+            cost.check()
+            dialog.get_by_role("button", name="运行脱敏预审").click()
+            playwright_sync.expect(confirm).to_be_enabled(timeout=10_000)
+            with page.expect_download() as priced_download:
+                confirm.click()
+            cost_path = tmp_path / "browser-audit-cost.zip"
+            priced_download.value.save_as(cost_path)
+            with zipfile.ZipFile(cost_path) as package:
+                summary = json.loads(package.read("summary/audit-multi.json"))
+                assert "cost" in summary
+                assert summary["cost"]["known_cost_usd"] is None
+                assert summary["coverage"]["cost"] != "omitted"
             assert not page_errors
             context.close()
             browser.close()

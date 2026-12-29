@@ -200,16 +200,21 @@ def test_stats_export_never_serializes_auxiliary_text_or_provider_labels(
         user_text="private-prompt-text",
         model="private-provider-route",
     )
-    monkeypatch.setattr(
-        choices,
-        "load_choice_history",
-        lambda **_: [{"session_id": sid, "text": "private-choice-freeform"}],
-    )
-    monkeypatch.setattr(
-        trace_audit,
-        "load_global_trace",
-        lambda **_: [{"session_id": sid, "text": "private-trace-freeform"}],
-    )
+    for path, event in (
+        (
+            choices.choice_history_path(),
+            {"type": "user/choice", "source": "suggest", "text": "private-choice-freeform"},
+        ),
+        (
+            trace_audit.trace_audit_path(),
+            {"type": "remote/connect", "text": "private-trace-freeform"},
+        ),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({**event, "session_id": sid, "at": "2026-12-29T10:00:00Z"}) + "\n",
+            encoding="utf-8",
+        )
     result = build_scoped_export_bundle(
         store,
         ExportSelection(session_ids=[sid], redact_profile="standard"),
@@ -233,7 +238,12 @@ def test_stats_export_never_serializes_auxiliary_text_or_provider_labels(
         assert summary["usage"]["llm_calls"] == 1
         # The usage ledger must be retained without duplicating llm/call measurements.
         assert summary["usage"]["total_tokens"] == 150
-        assert summary["coverage"]["choices"] == "omitted"
+        assert summary["coverage"]["rsi"] == "projected_allowlist"
+        assert summary["coverage"]["choices"] == "projected_allowlist"
+        assert summary["coverage"]["traces"] == "projected_allowlist"
+        assert "summary/rsi.json" in zf.namelist()
+        assert "summary/choices.json" in zf.namelist()
+        assert "summary/traces.json" in zf.namelist()
 
 
 def test_export_blocks_snapshot_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

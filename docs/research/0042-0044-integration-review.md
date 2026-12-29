@@ -79,3 +79,13 @@ lint/type 与 eval-smoke 通过。Windows 362 passed / 17 skipped / 7 failed，
 原生 Windows 安装/冻结包纳入 tzdata，脱敏规则采用确定性的 UTF-8 字节写入；
 新增 UTC 缺库、DST 日期边界、CRLF 外部变更、冻结包时区数据回归。
 本地相关 Python 19 passed，Ruff、定向 Pyright、依赖锁一致性通过；原生 CI 需重新验收。
+
+
+## 5. 0044 专用统计白名单补记（2026-12-29）
+
+- 承接 §4 的遗漏项，实际 scoped ZIP 增加 `summary/rsi.json`、`summary/choices.json`、`summary/traces.json`；复用现行 RSI 构造器及逻辑请求归约、选择与运行轨迹 reducer，以实际 `failure_registry/rule_id/review_status`、分页成本榜 `items/primary_cause/affected_tasks` 为准，非任意动态文本映射。
+- 辅助全局 JSONL 先检查文件类型、快照身份、行/事件/累计字节、完整尾行和截止时间，再仅按明确选中会话及有效时间窗归约。缺失文件标记 unknown；未选子会话和无归属/时间事件不纳入。干跑期间文件发生变化或超限/畸形即拒绝；最终下载仍为已冻结的预审 ZIP。统计不输出候选文本、错误原文、动态标签或源路径。
+- 费用金额依旧默认不导出（含 legacy 统计导出）。Web 显式勾选或 CLI `--include-cost` 才能导出已知 USD 本地价格估算。整个构建使用同一份价格快照，主/辅助模型行分别合计，不暴露定价表或真实模型名称；非 USD、无测量、未定价和缺失无完整覆盖时不伪造总额。成本榜默认仅 Token、耗时及次数，不是账单。
+- 0045 首次 GitHub CI 的 Linux 全量为 2995 passed/25 skipped/1 failed；失败系既有 SIGTERM 测试使用固定 3001 PID，与 pytest worker 自身 PID 可能冲突。改用与当前测试进程明确不同的合成 PID，保持生产 PID 排除和 SIGTERM/SIGKILL 行为原样，并进行回归。
+
+本地验证：相关审计/CLI/分层/进程清理 197 passed、1 skipped；新增/原作用域和真实 Chromium 审计导出 12 passed（默认无金额及显式勾选两次 ZIP 下载）。Node 73 passed；Ruff、修改模块 Pyright、Web 类型与协议检查通过。新补丁已纳入 GitHub CI 的 Windows 定向统计测试；官方最终结果以新 CI 记录为准。
