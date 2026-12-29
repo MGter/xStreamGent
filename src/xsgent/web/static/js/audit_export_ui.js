@@ -121,7 +121,7 @@ export function openAuditExport() {
     try {
       rules = await (await auditRequest("/api/audit/redact-rules", null, "GET")).json();
       rulesTerms = (rules.keywords || []).map((k) => k.term).join("\n");
-      
+
       rulesVisible = true;
     } catch (err) { error = err.message; }
     finally { rulesBusy = false; if (!closed) render(); }
@@ -138,7 +138,7 @@ export function openAuditExport() {
         default_profile: rules.default_profile, builtins: rules.builtins,
         keywords: terms.map((term) => current.get(term) || { term }),
       }, "PUT")).json();
-      
+
       state = { ...state, preview: null, selectedSessionIds: [], textSessionIds: [], dryRun: null };
       error = "词库已保存；请重新筛选。";
     } catch (err) { error = err.message; }
