@@ -120,7 +120,8 @@ def test_p1_5_native_linux_bwrap_rw_net_ipc_and_lifecycle(tmp_path: Path) -> Non
 
     from xsgent.agent.sandbox_linux import SandboxUnavailable, _probe_bwrap_flags
 
-    caps = probe_bwrap_capabilities()
+    details: list[str] = []
+    caps = probe_bwrap_capabilities(diagnostic=details.append)
     provider = BwrapProvider(capabilities=caps)
     policy = SandboxExecutionPolicy(
         mode=SandboxMode.WORKSPACE_WRITE,
@@ -128,12 +129,14 @@ def test_p1_5_native_linux_bwrap_rw_net_ipc_and_lifecycle(tmp_path: Path) -> Non
         strict_isolation=True,
         network_mode="deny",
     )
-    if not _probe_bwrap_flags(("--unshare-net", "--unshare-ipc")):
+    if not _probe_bwrap_flags(
+        ("--unshare-net", "--unshare-ipc", "--unshare-pid", "--proc", "/proc")
+    ):
         with pytest.raises(SandboxUnavailable, match="POLICY_UNAVAILABLE"):
             provider.confine(["true"], policy)
         pytest.skip("宿主机不允许创建网络/IPC namespace；已验证 fail-closed")
     # native namespace available: do not skip implementation failure.
-    assert caps.fs_read == caps.fs_write == caps.network == caps.ipc == "verified", caps
+    assert caps.fs_read == caps.fs_write == caps.network == caps.ipc == "verified", (caps, details)
     confined = provider.confine(
         [
             sys.executable,

@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -708,15 +708,26 @@ def _probe_bwrap_flags(extra_flags: tuple[str, ...], *, timeout: float = 5.0) ->
     return completed.returncode == 0 and "bwrap: " not in completed.stderr.casefold()
 
 
-def probe_bwrap_capabilities(timeout: float = 5.0) -> SandboxCapabilities:
+def probe_bwrap_capabilities(
+    timeout: float = 5.0, *, diagnostic: Callable[[str], None] | None = None
+) -> SandboxCapabilities:
     """验证实际严格 profile，而非把参数探活当作隔离事实。仅使用合成文件和本地连接。"""
     if not probe_bwrap():
         return SandboxCapabilities(notes=("bwrap_probe_failed",))
     # 旧写隔离仍可使用；严格能力没有全部证明时一律拒绝。
     unavailable = SandboxCapabilities(fs_write="partial", notes=("strict_profile_unavailable",))
-    if not _probe_bwrap_flags(("--unshare-net", "--unshare-ipc"), timeout=timeout):
+    if not _probe_bwrap_flags(
+        ("--unshare-net", "--unshare-ipc", "--unshare-pid", "--proc", "/proc"), timeout=timeout
+    ):
         return unavailable
+    from dataclasses import replace
+
     from xsgent.agent.process_environment import build_launcher_env
+
+    def failure(stage: str, detail: str = "") -> SandboxCapabilities:
+        if diagnostic is not None:
+            diagnostic(f"{stage}: {detail}")
+        return replace(unavailable, notes=(*unavailable.notes, stage))
 
     try:
         with tempfile.TemporaryDirectory(prefix="xsgent-cap-") as raw:
@@ -772,11 +783,11 @@ print(json.dumps(ok))
                     check=False,
                 )
                 if proc.returncode != 0:
-                    return unavailable
+                    return failure(f"strict_rw_exit_{proc.returncode}", proc.stderr.strip()[:240])
                 fact = json.loads(proc.stdout)
                 time.sleep(0.8)
                 if (workspace / "orphan-probe").exists():
-                    return unavailable
+                    return failure("process_scope_probe_failed")
                 readonly = SandboxExecutionPolicy(
                     SandboxMode.READ_ONLY, workspace, strict_isolation=True
                 )
@@ -802,7 +813,9 @@ print(json.dumps(ok))
                     and not (workspace / "read-only-probe").exists()
                     and "bwrap:" not in ro.stderr.casefold()
                 ):
-                    return unavailable
+                    return failure(
+                        f"read_only_probe_failed_{ro.returncode}", ro.stderr.strip()[:160]
+                    )
                 if not (
                     fact.get("write")
                     and fact.get("read")
@@ -810,7 +823,12 @@ print(json.dumps(ok))
                     and fact.get("network_denied")
                     and all(fact.get(k) != namespaces[k] for k in namespaces)
                 ):
-                    return unavailable
+                    return failure(
+                        "strict_fact_mismatch:"
+                        + str({k: fact.get(k) for k in ("write", "read", "env", "network_denied")})
+                        + "; namespaces="
+                        + str([k for k in namespaces if fact.get(k) == namespaces[k]])
+                    )
                 return SandboxCapabilities(
                     fs_write="verified",
                     fs_read="verified",
@@ -820,8 +838,8 @@ print(json.dumps(ok))
                     process_scope="verified",
                     notes=("strict_profile_probed",),
                 )
-    except (OSError, ValueError, subprocess.TimeoutExpired, SandboxUnavailable):
-        return unavailable
+    except (OSError, ValueError, subprocess.TimeoutExpired, SandboxUnavailable) as exc:
+        return failure(type(exc).__name__, str(exc)[:240])
 
 
 def probe_landlock() -> int | None:

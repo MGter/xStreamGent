@@ -60,6 +60,8 @@ jobs:
         run: uv sync --frozen --dev
       - name: Install ripgrep
         run: sudo apt-get update -qq && sudo apt-get install -y ripgrep
+      - name: Native strict sandbox capability check
+        run: uv run pytest -q tests/test_p1_isolation_and_refactor.py::test_p1_5_native_linux_bwrap_rw_net_ipc_and_lifecycle
       - name: Pytest (parallel)
         env:
           XSGENT_HYPOTHESIS_PROFILE: ci
