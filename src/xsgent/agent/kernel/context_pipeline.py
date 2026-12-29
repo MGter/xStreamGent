@@ -56,7 +56,7 @@ class ContextPipeline:
         self._rolling_min_chars = rolling_min_chars
         self._calibration_ratio: float = 1.0
         self._calibration_samples: int = 0
-        self._calibration_scope: tuple[str, str, str, str] | None = None
+        self._calibration_scope: tuple[str, str, str, str, str] | None = None
 
     @property
     def calibration_ratio(self) -> float:
@@ -67,9 +67,16 @@ class ContextPipeline:
     def calibration_samples(self) -> int:
         return self._calibration_samples
 
-    def select_scope(self, session_id: str, model: str, provider: str, protocol: str) -> None:
+    def select_scope(
+        self,
+        session_id: str,
+        model: str,
+        provider: str,
+        protocol: str,
+        prefix_fingerprint: str = "",
+    ) -> None:
         """切换会话/模型/来源/协议时不继承其他路由的估算校准。"""
-        scope = (session_id, model, provider, protocol)
+        scope = (session_id, model, provider, protocol, prefix_fingerprint)
         if scope != self._calibration_scope:
             self._calibration_scope = scope
             self._calibration_ratio = 1.0
@@ -88,6 +95,10 @@ class ContextPipeline:
             self._calibration_ratio = alpha * clamped + (1.0 - alpha) * self._calibration_ratio
         self._calibration_samples += 1
         return self._calibration_ratio
+
+    def display_estimate(self, raw_estimated_tokens: int) -> int:
+        """Observed estimate for display/early-compaction, never a hard admission budget."""
+        return math.ceil(max(0, raw_estimated_tokens) * self._calibration_ratio)
 
     def calibrated_estimate(self, raw_estimated_tokens: int) -> int:
         """真实用量校准只可收紧预算，不能用低估系数扩大允许窗口。"""
@@ -127,9 +138,7 @@ class ContextPipeline:
             degraded: list[Any] = []
             for msg in request_messages:
                 content = cast(dict[str, Any], msg).get("content")
-                new_content, count = replace_images_for_text_model(
-                    content, model=model_name or ""
-                )
+                new_content, count = replace_images_for_text_model(content, model=model_name or "")
                 if count:
                     dropped_images += count
                     copied = dict(cast(dict[str, Any], msg))
@@ -140,9 +149,10 @@ class ContextPipeline:
             if dropped_images:
                 request_messages = degraded
 
-        estimated = self.calibrated_estimate(
-            estimate_messages_tokens(request_messages) + schema_estimate
-        ) + output_reserve
+        estimated = (
+            self.calibrated_estimate(estimate_messages_tokens(request_messages) + schema_estimate)
+            + output_reserve
+        )
         return AssembledContext(
             messages=request_messages,
             dropped_turns=trimmed.dropped_turns,

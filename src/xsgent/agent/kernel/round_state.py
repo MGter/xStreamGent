@@ -10,6 +10,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Literal
 
+from xsgent.agent.progress_notice import LongTaskProgressTracker
 from xsgent.llm import ToolCall
 
 # 同一 (工具, 参数) 连续出现第几次时提醒模型换思路 / 直接停止回合
@@ -70,6 +71,8 @@ class RoundTransaction:
 
     # 一次性提示守卫
     notified_trim: bool = False
+    notified_context_warning: bool = False
+    notified_infeasible_context: bool = False
     notified_vision_drop: bool = False
     notified_usage_missing: bool = False
 
@@ -82,6 +85,8 @@ class RoundTransaction:
     # 上一轮真实 prompt token 观测
     last_prompt_tokens: int | None = None
     last_prompt_msg_count: int = 0
+    context_prefix: str | None = None
+    progress: LongTaskProgressTracker = field(default_factory=LongTaskProgressTracker, init=False)
 
     # 本轮累计计数与重试进度
     repeats: RepeatGuard = field(default_factory=RepeatGuard, init=False)
@@ -127,6 +132,7 @@ class RoundTransaction:
     def record_compaction_success(self) -> int:
         self.clear_prompt_usage()
         self.auto_compact_count += 1
+        self.progress.record_compaction()
         return self.auto_compact_count
 
     def record_truncation_retry(self) -> bool:

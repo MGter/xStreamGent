@@ -143,12 +143,12 @@ async def test_fetch_caches_model_limits_and_drives_context_budget(monkeypatch: 
     assert model_catalog.model_context_window(settings, "group/swam") == 1_000_000
     assert model_catalog.model_context_window(settings, "group/smart-split") == 272_000
 
-    # 未显式配置 max_context_tokens 时自动跟随模型目录，按比例计算保留量（封顶 48K）
-    assert model_catalog.effective_context_budget(settings, "group/swam") == (1_000_000, "模型目录")
+    # 新增默认额度 256K，不默认扩大到模型目录容量；兼容旧保留量的 48K 上限
+    assert model_catalog.effective_context_budget(settings, "group/swam") == (256_000, "默认")
     assert model_catalog.effective_compact_keep(settings, 1_000_000) == 48_000
     assert model_catalog.effective_context_budget(settings, "group/smart-split") == (
-        272_000,
-        "模型目录",
+        256_000,
+        "默认",
     )
     assert model_catalog.effective_compact_keep(settings, 272_000) == int(272_000 * 0.15)
 

@@ -300,6 +300,12 @@ def _reasoning_fields(
     return fields, budget + _ANSWER_HEADROOM
 
 
+def output_token_reserve(configured: int | None, effort: str | None) -> int:
+    """Conservative floor matching build_body even before tool history conversion."""
+    floor = THINKING_BUDGETS.get(effort or "", 0)
+    return max(configured or DEFAULT_MAX_TOKENS, floor + _ANSWER_HEADROOM if floor else 0)
+
+
 def build_body(
     endpoint: Endpoint,
     messages: Sequence[Mapping[str, Any]],

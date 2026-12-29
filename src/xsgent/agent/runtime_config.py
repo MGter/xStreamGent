@@ -46,6 +46,7 @@ from xsgent.config import (
     PermissionRuleConfig,
     RuntimePolicy,
 )
+from xsgent.context_policy import ContextRatioProfile
 
 if TYPE_CHECKING:
     from xsgent.agent.approval import ApprovalService
@@ -87,6 +88,9 @@ class ContextOptions:
     """上下文窗口、压缩与多模态能力配置。"""
 
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
+    configured_context_tokens: int | None = None
+    window_source: str = "legacy"
+    ratio_profile: ContextRatioProfile | None = None
     compact_keep_tokens: int | None = None
     auto_compact: bool = True
     supports_vision: bool | None = None
@@ -134,6 +138,7 @@ class AgentOptions:
     worktree_post_apply_cmd: str | None = None
     defer_builtin_tools: bool = False
     defer_tool_groups: Sequence[str] = ()
+    tool_exposure_profile: str = "full"
     permission_rules: Sequence[PermissionRuleConfig] = ()
     checkpoints: bool = False
 
@@ -160,6 +165,9 @@ class AgentDependencies:
     effort_resolver: Callable[[str | None, str | None], tuple[str | None, str | None]] | None = None
     live_effort_getter: Callable[[Session], tuple[str | None, str | None]] | None = None
     context_budget_for: Callable[[str | None], int] | None = None
+    context_policy_for: (
+        Callable[[str | None], tuple[int, ContextRatioProfile | None, str]] | None
+    ) = None
 
     def __post_init__(self) -> None:
         if self.llm is None:

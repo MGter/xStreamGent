@@ -338,7 +338,7 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
             )
         )
 
-    # R13 (context-trim-v2): 仅对真实硬裁剪（丢弃轮次/消息）触发告警，
+    # R13 (context-trim-v3): 仅对真实硬裁剪（包括硬缩短）触发告警，
     # 正常旧工具输出滚动折叠拆为 info 级信号 R13B，避免噪音淹没真问题（设计 0043 A01）。
     raw_ctx_trim = ctx.get("context_trimmed")
     ctx_trim: dict[str, Any] = raw_ctx_trim if isinstance(raw_ctx_trim, dict) else {}
@@ -346,6 +346,10 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
     hard_trim_calls = int(ctx_trim.get("hard_trim_calls", 0) or 0)
     rolling_fold_calls = int(ctx_trim.get("rolling_fold_calls", 0) or 0)
     shortened_tools = int(ctx_trim.get("shortened_tools_total", 0) or 0)
+    rolling_exposures = int(ctx_trim.get("rolling_fold_exposures", 0) or 0)
+    rolling_unique = int(ctx_trim.get("rolling_unique_outputs", 0) or 0)
+    unknown_trim_calls = int(ctx_trim.get("unknown_trim_calls", 0) or 0)
+    hard_shortened = int(ctx_trim.get("hard_shortened_tools_total", 0) or 0)
     dropped_turns = int(ctx_trim.get("dropped_turns_total", 0) or 0)
     dropped_messages = int(ctx_trim.get("dropped_messages_total", 0) or 0)
     if hard_trim_calls >= 1 or dropped_turns >= 1 or dropped_messages >= 1:
@@ -357,22 +361,37 @@ def evaluate_findings(audit: dict[str, Any]) -> dict[str, Any]:
                 "context",
                 "C-tool",
                 f"真实硬裁剪上下文 {max(hard_trim_calls, 1)} 次（丢弃轮次 {dropped_turns} 轮、"
-                f"丢弃消息 {dropped_messages} 条；同期滚动折叠 {shortened_tools} 处）。",
+                f"丢弃消息 {dropped_messages} 条；硬缩短 {hard_shortened} 条）。",
                 "提前触发结构化压缩或降低单工具返回体上限，避免静默丢弃导致模型丢失关键事实。",
                 count=hard_count,
             )
         )
-    elif rolling_fold_calls >= 5 or shortened_tools >= 10:
+    if rolling_fold_calls >= 5 or rolling_exposures >= 10:
         findings.append(
             _finding(
                 "R13B_ROLLING_TOOL_FOLD",
                 "info",
                 "context",
                 "C-tool",
-                f"正常滚动折叠旧工具输出 {shortened_tools} 处"
-                f"（涉及 {rolling_fold_calls or calls_trimmed} 次调用，零丢弃）。",
+                f"正常滚动折叠曝光 {rolling_exposures} 处（{rolling_unique} 个已识别唯一输出，"
+                f"涉及 {rolling_fold_calls} 次调用）。",
                 "属于常规上下文滚动折叠，无需按硬裁剪告警处理。",
-                count=shortened_tools,
+                count=rolling_unique or rolling_fold_calls,
+            )
+        )
+
+    if unknown_trim_calls or (
+        calls_trimmed and shortened_tools and not ctx_trim.get("definition_version")
+    ):
+        findings.append(
+            _finding(
+                "R13C_LEGACY_TRIM_UNKNOWN",
+                "info",
+                "context",
+                "C-tool",
+                "历史裁剪遥测缺少滚动与硬缩短的分离字段，无法确认丢失或独立折叠次数。",
+                "用新版本遥测复核；不要按重复曝光计作硬裁剪告警。",
+                count=unknown_trim_calls or calls_trimmed,
             )
         )
 

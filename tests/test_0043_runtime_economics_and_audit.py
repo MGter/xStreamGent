@@ -34,13 +34,22 @@ def test_a01_rolling_fold_does_not_fire_r13_hard_trim_alert() -> None:
             "type": "llm/call",
             "purpose": "main",
             "model": "fake-m1",
-            "context_trimmed": {"dropped_turns": 0, "dropped_messages": 0, "shortened_tools": 4},
+            "context_trimmed": {
+                "dropped_turns": 0,
+                "dropped_messages": 0,
+                "shortened_tools": 4,
+                "rolling_compacted_tools": 4,
+                "hard_shortened_tools": 0,
+                "rolling_tool_call_ids": ["a", "b", "c", "d"],
+            },
         }
         for _ in range(10)
     ]
     rel = analyze_llm_reliability(llm_events)
     ct = rel["context_trimmed"]
-    assert ct["definition_version"] == "context-trim-v2"
+    assert ct["definition_version"] == "context-trim-v3"
+    assert ct["rolling_unique_outputs"] == 4
+    assert ct["rolling_fold_exposures"] == 40
     assert ct["hard_trim_calls"] == 0
     assert ct["rolling_fold_calls"] == 10
     assert ct["shortened_tools_total"] == 40
@@ -185,7 +194,7 @@ def test_a04_estimator_calibration_splits_raw_display_and_conservative() -> None
     )
     assert est.raw_estimate == 50_000
     assert est.calibrated_display_estimate < est.raw_estimate
-    assert est.calibrated_display_estimate <= est.conservative_budget_estimate <= est.raw_estimate
+    assert est.calibrated_display_estimate < est.raw_estimate <= est.conservative_budget_estimate
 
 
 def test_a03_compact_deferred_builtin_tools_expands_safely() -> None:
@@ -194,9 +203,9 @@ def test_a03_compact_deferred_builtin_tools_expands_safely() -> None:
     assert full == DEFERRED_BUILTIN_TOOLS
     assert compact == COMPACT_DEFERRED_BUILTIN_TOOLS
     assert full.issubset(compact)
-    assert "branch_spawn" in compact
+    assert "branch_spawn" not in compact  # virtual control plane stays exposed
     assert "lsp_definition" in compact
-    assert "toolchain_test" in compact
+    assert "property_test" in compact
     # Core read/edit/shell tools are never deferred
     for core in ("read_file", "edit_file", "grep", "glob", "list_dir", "run_command"):
         assert core not in compact

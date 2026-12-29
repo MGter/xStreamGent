@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -56,10 +58,30 @@ class LongTaskProgressTracker:
         self.compaction_count = 0
         self._steps_since_last_notice = self.cooldown_steps
         self._total_steps = 0
+        self._started = time.monotonic()
+        self._seen_evidence: set[str] = set()
 
     def reset_progress(self) -> None:
         """收到用户新方向、写入变更或新验证通过时重置无进展计数。"""
         self.readonly_steps_without_progress = 0
+        self.compaction_count = 0
+        self._seen_evidence.clear()
+
+    def observe_evidence(self, name: str, output: str) -> bool:
+        """Bounded distinct result fingerprints, no raw content in progress state/telemetry."""
+        if not output.strip():
+            return False
+        key = hashlib.sha256((name + "\0" + output).encode("utf-8", errors="replace")).hexdigest()
+        if key in self._seen_evidence:
+            return False
+        if len(self._seen_evidence) >= 1024:
+            # Overflow is uncertain; do not claim a stalled read.
+            return True
+        self._seen_evidence.add(key)
+        return True
+
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self._started)
 
     def record_compaction(self) -> None:
         self.compaction_count += 1
@@ -77,6 +99,7 @@ class LongTaskProgressTracker:
 
         if made_material_progress or not is_readonly:
             self.readonly_steps_without_progress = 0
+            self.compaction_count = 0
             return None
 
         self.readonly_steps_without_progress += 1
@@ -93,7 +116,7 @@ class LongTaskProgressTracker:
                 compaction_count=self.compaction_count,
                 elapsed_seconds=elapsed_seconds,
                 message=(
-                    f"当前会话已自动压缩 {self.compaction_count} 次且连续 "
+                    f"自最近有效推进以来已自动压缩 {self.compaction_count} 次且连续 "
                     f"{self.readonly_steps_without_progress} 步为只读排查，"
                     "建议阶段性汇报已证实结论，或拆出只读子分支隔离排查。"
                 ),

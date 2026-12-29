@@ -788,7 +788,7 @@ class Hub:
                 self.settings, session.model or self.settings.model
             ),
         )
-        visible = preview_registry(registry, extensions)
+        visible = preview_registry(registry, extensions, self.settings)
         escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
         schemas: list[Any] = [
             *visible.schemas(include_escalation=escalation),
@@ -2145,21 +2145,18 @@ class Hub:
                         or ev.get("from_branch") == branch_ref
                         or ev.get("target_branch") == branch_ref
                     ):
-                            recent_signals.append(
-                                {
-                                    "type": etype,
-                                    "kind": str(ev.get("kind") or ev.get("signal_kind") or ""),
-                                    "summary": str(
-                                        ev.get("summary")
-                                        or ev.get("reason")
-                                        or ev.get("error")
-                                        or ""
-                                    )[:240],
-                                    "from": str(ev.get("from_branch") or ev.get("branch_id") or ""),
-                                    "to": str(ev.get("target_branch") or ev.get("route") or ""),
-                                    "ts": str(ev.get("ts") or ""),
-                                }
-                            )
+                        recent_signals.append(
+                            {
+                                "type": etype,
+                                "kind": str(ev.get("kind") or ev.get("signal_kind") or ""),
+                                "summary": str(
+                                    ev.get("summary") or ev.get("reason") or ev.get("error") or ""
+                                )[:240],
+                                "from": str(ev.get("from_branch") or ev.get("branch_id") or ""),
+                                "to": str(ev.get("target_branch") or ev.get("route") or ""),
+                                "ts": str(ev.get("ts") or ""),
+                            }
+                        )
                 recent_signals = recent_signals[-8:]
             comp_check: dict[str, Any] | None = None
             if wt_id and view.session.remote is None:

@@ -24,6 +24,7 @@ from xsgent.config import (
     DEFAULT_PROVIDER_ID,
     REASONING_EFFORTS,
     ConfigError,
+    ModelContextProfile,
     ProviderConfig,
     Settings,
     all_providers,
@@ -32,6 +33,7 @@ from xsgent.config import (
     resolve_model,
     xsgent_home,
 )
+from xsgent.context_policy import ContextRatioProfile
 from xsgent.logs import get_logger
 
 if TYPE_CHECKING:
@@ -78,9 +80,7 @@ class ModelLimits:
         context_window = (
             ctx if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0 else None
         )
-        max_output = (
-            out if isinstance(out, int) and not isinstance(out, bool) and out > 0 else None
-        )
+        max_output = out if isinstance(out, int) and not isinstance(out, bool) and out > 0 else None
         levels = (
             tuple(s.strip().lower() for s in levels_raw if isinstance(s, str) and s.strip())
             if isinstance(levels_raw, list)
@@ -237,21 +237,49 @@ def model_context_window(settings: Settings, model: str | None = None) -> int | 
     return limits.context_window if limits is not None else None
 
 
-def effective_context_budget(settings: Settings, model: str | None = None) -> tuple[int, str]:
-    """决定某次调用生效的上下文预算，返回 ``(tokens, 来源说明)``。
+def model_context_profile(
+    settings: Settings, model: str | None = None
+) -> ModelContextProfile | None:
+    target = model or settings.model
+    route = resolve_model(settings, target)
+    return (
+        settings.model_context_profiles.get(target)
+        or settings.model_context_profiles.get(route.name)
+        or settings.model_context_profiles.get(f"{route.provider.id}/{route.model}")
+    )
 
-    优先级：用户显式配置的 ``max_context_tokens`` > 模型目录上报的上下文窗口 > 兜底默认值。
-    """
+
+def model_context_ratios(
+    settings: Settings, model: str | None = None
+) -> ContextRatioProfile | None:
+    profile = model_context_profile(settings, model)
+    return (
+        profile.ratios if profile and profile.ratios is not None else settings.context_ratio_profile
+    )
+
+
+def configured_context_budget(settings: Settings, model: str | None = None) -> tuple[int, str]:
+    """用户选定的模型额度（未指定时 256000），非提供方容量声明。"""
+    profile = model_context_profile(settings, model)
     explicit = (
         settings.max_context_tokens_explicit
         or settings.max_context_tokens != DEFAULT_MAX_CONTEXT_TOKENS
     )
-    if explicit:
-        return settings.max_context_tokens, "配置"
+    if profile is not None and profile.window_tokens is not None:
+        budget, source = profile.window_tokens, "模型配置"
+    elif explicit:
+        budget, source = settings.max_context_tokens, "配置"
+    else:
+        budget, source = DEFAULT_MAX_CONTEXT_TOKENS, "默认"
+    return budget, source
+
+
+def effective_context_budget(settings: Settings, model: str | None = None) -> tuple[int, str]:
+    budget, source = configured_context_budget(settings, model)
     window = model_context_window(settings, model)
-    if window is not None and window > 0:
-        return window, "模型目录"
-    return settings.max_context_tokens, "默认"
+    if window is not None and 0 < window < budget:
+        return window, f"{source}（模型目录上限）"
+    return budget, source
 
 
 COMPACT_KEEP_RATIO = 0.15
@@ -278,15 +306,25 @@ def effective_keep_tokens(
     return max(0, int(base / ratio))
 
 
-def effective_compact_keep(settings: Settings, context_budget: int) -> int:
+def effective_compact_keep(
+    settings: Settings, context_budget: int, model: str | None = None
+) -> int:
     """决定生效的压缩保留原文量：显式配置用配置值，否则按上下文预算比例计算。"""
     explicit = (
         settings.compact_keep_tokens_explicit
         or settings.compact_keep_tokens != DEFAULT_COMPACT_KEEP_TOKENS
     )
-    return effective_keep_tokens(
-        context_budget, settings.compact_keep_tokens if explicit else None
+    ratios = model_context_ratios(settings, model)
+    keep = (
+        settings.compact_keep_tokens
+        if explicit
+        else (
+            int(context_budget * min(ratios.keep_recent_pct, ratios.max_keep_recent_pct) / 100)
+            if ratios is not None
+            else None
+        )
     )
+    return effective_keep_tokens(context_budget, keep)
 
 
 _TEXT_ONLY_MODEL_RE = re.compile(
@@ -342,16 +380,12 @@ def model_supports_vision(settings: Settings, model: str | None = None) -> bool 
     return None
 
 
-def model_reasoning_efforts(
-    settings: Settings, model: str | None = None
-) -> tuple[str, ...]:
+def model_reasoning_efforts(settings: Settings, model: str | None = None) -> tuple[str, ...]:
     """返回该模型支持的思考强度列表；模型目录未上报时返回全部已知档位。"""
     limits = model_limits(settings, model)
     if limits is not None and limits.reasoning_levels:
         known = tuple(
-            dict.fromkeys(
-                level for level in limits.reasoning_levels if level in REASONING_EFFORTS
-            )
+            dict.fromkeys(level for level in limits.reasoning_levels if level in REASONING_EFFORTS)
         )
         if known:
             return known
@@ -362,8 +396,7 @@ def has_model_reasoning_efforts(settings: Settings, model: str | None = None) ->
     """模型目录是否明确上报了该模型的思考强度支持列表。"""
     limits = model_limits(settings, model)
     return bool(
-        limits is not None
-        and any(level in REASONING_EFFORTS for level in limits.reasoning_levels)
+        limits is not None and any(level in REASONING_EFFORTS for level in limits.reasoning_levels)
     )
 
 
@@ -434,8 +467,7 @@ def model_choices(settings: Settings, base_url: str | None = None) -> list[str]:
     for provider in settings.providers:
         if provider.enabled:
             names += [
-                qualify_model(provider, model, settings)
-                for model in provider_models(provider)
+                qualify_model(provider, model, settings) for model in provider_models(provider)
             ]
     return list(dict.fromkeys(names))
 

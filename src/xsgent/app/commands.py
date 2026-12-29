@@ -514,7 +514,7 @@ async def _handle_config(ctx: CommandContext, argument: str) -> CommandResult:
     effort = _effective_effort(settings, session) or "auto"
     api_label = API_LABELS.get(route.provider.api, route.provider.api)
     budget, budget_source = model_catalog.effective_context_budget(settings, model_name)
-    keep_budget = model_catalog.effective_compact_keep(settings, budget)
+    keep_budget = model_catalog.effective_compact_keep(settings, budget, model_name)
     lines = [
         "生效配置摘要：",
         f"  模型：{route.name} · 来源 {route.provider.id} · {api_label}"
@@ -632,7 +632,7 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
     )
     from xsgent.agent.sleep_tool import sleep_tool_schema
 
-    visible = preview_registry(registry, ctx.extensions)
+    visible = preview_registry(registry, ctx.extensions, settings)
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
     schemas: list[Any] = [
         *visible.schemas(include_escalation=escalation),
@@ -658,7 +658,29 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
     budget, budget_source = model_catalog.effective_context_budget(
         settings, session.model or settings.model
     )
-    remaining = max(0, budget - used)
+    from xsgent.config import resolve_model
+    from xsgent.context_policy import resolve_proportional_context_budget
+
+    model = session.model or settings.model
+    route = resolve_model(settings, model)
+    configured, _ = model_catalog.configured_context_budget(settings, model)
+    provider_window = model_catalog.model_context_window(settings, model)
+    ratios = model_catalog.model_context_ratios(settings, model)
+    reserve = route.provider.max_output_tokens or 1024
+    if route.provider.api == "anthropic":
+        from xsgent.protocols.anthropic import output_token_reserve
+
+        reserve = output_token_reserve(
+            route.provider.max_output_tokens, _effective_effort(settings, session)
+        )
+    resolved = resolve_proportional_context_budget(
+        configured_window=configured,
+        provider_window=provider_window,
+        output_reserve=reserve,
+        fixed_prefix_tokens=prompt_tokens + tools_tokens,
+        ratio_profile=ratios,
+    )
+    remaining = max(0, resolved.usable_input_cap - used)
     lines = [
         "上下文占用估算（启发式，可能有偏差）：",
         f"  系统提示词：约 {prompt_tokens} tokens",
@@ -666,8 +688,20 @@ async def _handle_context(ctx: CommandContext, argument: str) -> CommandResult:
         f"  对话历史（{len(session.messages)} 条消息）：约 {history_tokens} tokens",
         f"  合计：约 {used} / {budget} tokens（{budget_source}），剩余约 {remaining} tokens",
     ]
-    if used > budget:
-        lines.append("  提示：已超出预算，下回合请求前会自动压缩较早历史。")
+    lines.extend(
+        [
+            f"  配置额度：{configured}；提供方窗口：{provider_window or '未知'}",
+            f"  可用输入额度估算：{resolved.usable_input_cap}；"
+            f"自动压缩：{resolved.auto_compact_tokens}",
+            (
+                f"  最近原文保留：{model_catalog.effective_compact_keep(settings, budget, model)}"
+                " tokens"
+                f"（{'显式比例' if ratios is not None else '兼容模式'}；实际受预留与校准约束）"
+            ),
+        ]
+    )
+    if used > resolved.usable_input_cap:
+        lines.append("  提示：已超出预算，下回合请求前会检查压缩与裁剪可行性。")
     ctx.renderer.info("\n".join(lines))
     return CommandResult(session)
 

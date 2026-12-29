@@ -332,9 +332,19 @@ class ExtensionRuntime:
             await mcp.aclose()
 
 
-def preview_registry(registry: ToolRegistry, extensions: ExtensionRuntime | None) -> ToolRegistry:
-    """仅取已就绪的 MCP 工具，预览时不等待网络或启动连接。"""
-    if extensions is None or extensions.mcp is None:
-        return registry
-    ready = [t for t in extensions.mcp.registry_tools() if registry.get(t.name) is None]
-    return discovery_registry(registry.fork(extra=ready))
+def preview_registry(
+    registry: ToolRegistry, extensions: ExtensionRuntime | None, settings: Settings | None = None
+) -> ToolRegistry:
+    """Preview already-ready tools using the same stable exposure profile, no network."""
+    ready = (
+        [t for t in extensions.mcp.registry_tools() if registry.get(t.name) is None]
+        if extensions is not None and extensions.mcp is not None
+        else []
+    )
+    merged = registry.fork(extra=ready) if ready else registry
+    return discovery_registry(
+        merged,
+        defer_builtin=settings.defer_builtin_tools if settings is not None else False,
+        defer_groups=(settings.deferred_tool_groups or None) if settings is not None else None,
+        profile=settings.tool_exposure_profile if settings is not None else "full",
+    )

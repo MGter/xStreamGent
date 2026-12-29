@@ -20,8 +20,13 @@ from pathlib import Path  # 面向对象的文件路径
 from typing import Literal
 from urllib.parse import urlsplit  # 校验 API 地址
 
-from pydantic import BaseModel, ConfigDict, SecretStr  # 配置模型、冻结配置、密钥包装
+from pydantic import BaseModel, ConfigDict, Field, SecretStr  # 配置模型、冻结配置、密钥包装
 
+from xsgent.context_policy import (
+    ContextPolicyError,
+    ContextRatioProfile,
+    validate_ratio_profile,
+)
 from xsgent.media_policy import MediaSettings
 from xsgent.paths import (  # 重导出路径与身份环境变量常量（打破与 persona 的循环依赖）
     AGENT_NAME_ENV as AGENT_NAME_ENV,
@@ -39,7 +44,7 @@ DEFAULT_BASE_URL = "https://api.openai.com/v1"
 # 默认模型；用户可通过环境变量或配置文件覆盖。
 DEFAULT_MODEL = "gpt-4o-mini"
 # 默认上下文预算（估算 Token 数）；超过后 Agent 会裁剪较早的对话
-DEFAULT_MAX_CONTEXT_TOKENS = 128_000
+DEFAULT_MAX_CONTEXT_TOKENS = 256_000
 # 压缩上下文时默认保留的最近对话量（估算 Token）；实际还会被限制在预算的 1/4 内
 DEFAULT_COMPACT_KEEP_TOKENS = 15_000
 # 一个 /goal 目标最多自动推进多少轮
@@ -99,7 +104,7 @@ DEFAULT_BRANCH_BUDGET_EXTENSION_SECONDS = 600
 DEFAULT_BRANCH_BUDGET_HARD_CAP_SECONDS = 0
 DEFAULT_REQUEST_GUARD_NO_PROGRESS_SECONDS = 0.0
 DEFAULT_REQUEST_GUARD_ABSOLUTE_CAP_SECONDS = 0.0
-TOOL_DISCOVERY_GROUPS = ("symbols", "analysis", "remote", "background")
+TOOL_DISCOVERY_GROUPS = ("symbols", "analysis", "remote", "background", "lsp", "toolchain")
 DEFAULT_WORKTREE_POST_APPLY_CMD: str | None = None
 BRANCH_CONTEXT_MODES = ("clean", "summary", "fork")
 BRANCH_PRUNE_POLICIES = ("mark_stale", "auto_stop", "disabled")
@@ -453,6 +458,49 @@ class ProviderConfig(BaseModel):
         )
 
 
+class ModelContextProfile(BaseModel):
+    """每个模型路由的显式上下文额度及比例覆盖。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    window_tokens: int | None = Field(default=None, ge=4096, strict=True)
+    ratios: ContextRatioProfile | None = None
+
+
+def _parse_ratio_profile(raw: object) -> ContextRatioProfile | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ConfigError("context_ratio_profile 必须为 TOML table")
+    values = dict(raw)
+    for field in ("phase_early_pct", "ordinary_early_pct"):
+        if values.get(field) is False:
+            values[field] = None
+    try:
+        profile = ContextRatioProfile(**values)
+        validate_ratio_profile(profile)
+    except (TypeError, ContextPolicyError) as exc:
+        raise ConfigError(f"上下文比例配置非法：{exc}") from exc
+    return profile
+
+
+def _parse_model_context_profiles(raw: object) -> dict[str, ModelContextProfile]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ConfigError("model_context_profiles 必须为 TOML table")
+    profiles: dict[str, ModelContextProfile] = {}
+    for name, values in raw.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(values, Mapping):
+            raise ConfigError("model_context_profiles 的模型名/配置非法")
+        try:
+            payload = dict(values)
+            payload["ratios"] = _parse_ratio_profile(payload.get("ratios"))
+            profiles[name] = ModelContextProfile.model_validate(payload)
+        except ValueError as exc:
+            raise ConfigError(f"model_context_profiles.{name} 配置非法：{exc}") from exc
+    return profiles
+
+
 class Settings(BaseModel):
     """最终交给 LLM 使用的配置；继承 BaseModel 后字段会在创建时自动校验。"""
 
@@ -469,6 +517,8 @@ class Settings(BaseModel):
     model: str = DEFAULT_MODEL  # 模型名，默认值是上面的常量
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS  # 上下文预算（模型未上报窗口时的兜底）
     max_context_tokens_explicit: bool = False  # True 表示用户显式指定，不跟随模型目录窗口覆盖
+    context_ratio_profile: ContextRatioProfile | None = None  # None 保持旧提前压缩规则
+    model_context_profiles: dict[str, ModelContextProfile] = Field(default_factory=dict)
     compact_keep_tokens: int = DEFAULT_COMPACT_KEEP_TOKENS  # 压缩保留原文量（显式配置时使用）
     compact_keep_tokens_explicit: bool = False  # True 表示用户显式指定，否则按模型上下文比例计算
     goal_max_rounds: int = DEFAULT_GOAL_MAX_ROUNDS  # 单个目标最多自动推进轮数
@@ -532,6 +582,7 @@ class Settings(BaseModel):
     worktree_post_apply_cmd: str | None = DEFAULT_WORKTREE_POST_APPLY_CMD
     max_parallel_tools: int = DEFAULT_MAX_PARALLEL_TOOLS  # 并发只读工具上限（信号量）
     defer_builtin_tools: bool = True  # 按需延迟暴露低频内置与空闲控制面工具
+    tool_exposure_profile: Literal["full", "compact"] = "full"
     deferred_tool_groups: tuple[str, ...] = ()  # 按组试验延迟暴露（空=旧策略）
     structured_max_attempts: int = DEFAULT_STRUCTURED_MAX_ATTEMPTS  # 结构化输出最多尝试次数
     pricing: tuple[ModelPrice, ...] = ()  # 配置的模型价格（按模型名排序）
@@ -1075,9 +1126,7 @@ def normalize_proxy_url(value: str, label: str = "代理地址") -> str:
     return cleaned
 
 
-def resolve_provider_proxy(
-    settings: Settings, provider: ProviderConfig
-) -> tuple[str | None, bool]:
+def resolve_provider_proxy(settings: Settings, provider: ProviderConfig) -> tuple[str | None, bool]:
     """解析该来源实际生效的 (proxy_url, trust_env)。
 
     - direct：不使用全局或系统代理（trust_env=False）
@@ -2652,6 +2701,8 @@ def load_settings(
     max_context_tokens = _pick_int(
         env, MAX_CONTEXT_TOKENS_ENV, file_cfg, "max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS
     )
+    context_ratio_profile = _parse_ratio_profile(file_cfg.get("context_ratio_profile"))
+    model_context_profiles = _parse_model_context_profiles(file_cfg.get("model_context_profiles"))
     compact_keep_tokens_explicit = (
         any(env.get(name, "").strip() for name in COMPACT_KEEP_TOKENS_ENV)
         or "compact_keep_tokens" in file_cfg
@@ -2859,6 +2910,13 @@ def load_settings(
         file_cfg.get("defer_builtin_tools", True),
     )
     defer_builtin_tools = str(defer_builtin_raw).strip().lower() in ("1", "true", "yes", "on")
+    tool_exposure_profile = (
+        str(env.get("XSGENT_TOOL_EXPOSURE_PROFILE", file_cfg.get("tool_exposure_profile", "full")))
+        .strip()
+        .lower()
+    )
+    if tool_exposure_profile not in ("full", "compact"):
+        raise ConfigError("tool_exposure_profile 仅支持 full / compact")
     groups_raw = env.get("XSGENT_DEFERRED_TOOL_GROUPS", file_cfg.get("deferred_tool_groups", ()))
     if isinstance(groups_raw, str):
         raw_groups = [item.strip() for item in groups_raw.split(",") if item.strip()]
@@ -2928,6 +2986,8 @@ def load_settings(
         model=model,
         max_context_tokens=max_context_tokens,
         max_context_tokens_explicit=max_context_tokens_explicit,
+        context_ratio_profile=context_ratio_profile,
+        model_context_profiles=model_context_profiles,
         compact_keep_tokens=compact_keep_tokens,
         compact_keep_tokens_explicit=compact_keep_tokens_explicit,
         goal_max_rounds=goal_max_rounds,
@@ -2981,6 +3041,7 @@ def load_settings(
         worktree_post_apply_cmd=worktree_post_apply_cmd,
         max_parallel_tools=max_parallel_tools,
         defer_builtin_tools=defer_builtin_tools,
+        tool_exposure_profile="compact" if tool_exposure_profile == "compact" else "full",
         deferred_tool_groups=deferred_tool_groups,
         structured_max_attempts=structured_max_attempts,
         pricing=pricing,

@@ -429,6 +429,7 @@ _CURRENT_SETTLEMENT: contextvars.ContextVar[tuple[ToolBatchSettlement, int] | No
     contextvars.ContextVar("xsgent_current_settlement", default=None)
 )
 
+
 def _current_tool_settlement(
     session: Session, call: ToolCall
 ) -> tuple[ToolBatchSettlement, int] | None:
@@ -436,7 +437,6 @@ def _current_tool_settlement(
     if context is not None and context[0].owns(session.id, context[1], call):
         return context
     return None
-
 
 
 def merge_intervals_ms(intervals: Sequence[tuple[float, float]]) -> int:
@@ -1180,10 +1180,14 @@ class Agent:
         self._shared_reads = SharedReadRegistry()
         self._subagent_max_turns = br.branch_max_turns
         self._max_context_tokens = ctx.max_context_tokens
+        self._configured_context_tokens = ctx.configured_context_tokens
+        self._context_window_source = ctx.window_source
+        self._context_ratio_profile = ctx.ratio_profile
         self._compact_keep_tokens = ctx.compact_keep_tokens
         self._auto_compact = ctx.auto_compact
         self._compact_llm = deps.compact_llm if deps.compact_llm is not None else llm
         self._context_budget_for = deps.context_budget_for
+        self._context_policy_for = deps.context_policy_for
         self._judge_llm = deps.judge_llm if deps.judge_llm is not None else llm
         self._instruction_cleaning = deps.instruction_cleaning
         self._cleaning_llm = deps.cleaning_llm if deps.cleaning_llm is not None else llm
@@ -1244,6 +1248,7 @@ class Agent:
         self._max_parallel_tools = limits.max_parallel_tools
         self._defer_builtin_tools = options.defer_builtin_tools
         self._defer_tool_groups = tuple(options.defer_tool_groups)
+        self._tool_exposure_profile = options.tool_exposure_profile
         self._permission_rules = tuple(options.permission_rules)
         self._security = SecurityGate(
             approval_service=approval_service,
@@ -1353,6 +1358,7 @@ class Agent:
         self._cached_tools_json: str = ""
         self._cached_tools_hash: str = ""
         self._cached_tools_tokens: int = 0
+        self._cached_tools_display_tokens: int = 0
         # 设计 0013 遥测状态（仅内存）
         self._last_llm_done_mono: dict[str, float] = {}
         self._turn_did_edit = False
@@ -1826,11 +1832,21 @@ class Agent:
         )
 
         same_model = model == self._model and effort == self._reasoning_effort
+        configured_context, ratios, window_source = (
+            self._context_policy_for(model)
+            if self._context_policy_for is not None
+            else (
+                self._configured_context_tokens,
+                self._context_ratio_profile,
+                self._context_window_source,
+            )
+        )
         return Agent.from_runtime(
             deps=AgentDependencies(
                 llm=llm,
                 compact_llm=self._compact_llm if same_model else llm,
                 context_budget_for=self._context_budget_for,
+                context_policy_for=self._context_policy_for,
                 judge_llm=self._judge_llm,
                 registry=registry,
                 approval_service=self._approval.child(child),
@@ -1852,6 +1868,9 @@ class Agent:
                 ),
                 context=ContextOptions(
                     max_context_tokens=self._context_budget_for_model(model),
+                    configured_context_tokens=configured_context,
+                    ratio_profile=ratios,
+                    window_source=window_source,
                     compact_keep_tokens=self._compact_keep_tokens,
                     auto_compact=self._auto_compact,
                     context_soft_limit=context_soft_limit,
@@ -1883,6 +1902,7 @@ class Agent:
                 worktree_post_apply_cmd=self._worktree_post_apply_cmd,
                 defer_builtin_tools=self._defer_builtin_tools,
                 defer_tool_groups=self._defer_tool_groups,
+                tool_exposure_profile=self._tool_exposure_profile,
                 permission_rules=self._permission_rules,
             ),
             callbacks=AgentCallbacks(
@@ -2329,6 +2349,11 @@ class Agent:
         self._cached_tools_json = tools_json
         self._cached_tools_hash = tools_hash
         self._cached_tools_tokens = tools_tokens
+        self._cached_tools_display_tokens = estimate_tokens(
+            json.dumps(
+                tools, sort_keys=True, default=str, ensure_ascii=False, separators=(",", ":")
+            )
+        )
         return tools_json, tools_hash, tools_tokens
 
     def _emit_context_snapshot(
@@ -2352,6 +2377,12 @@ class Agent:
                 snap_store = default_context_snapshot_store()
                 snap_store.save_prompt(prompt_hash, system_prompt, sections=section_rows)
                 snap_store.save_tools(tools_hash, tools_json)
+        visible_names = {t.name for t in self._visible_registry.list_tools()}
+        deferred_mcp_servers = {
+            tool.source.removeprefix("mcp:")
+            for tool in self._registry.list_tools()
+            if tool.source.startswith("mcp:") and tool.name not in visible_names
+        }
         session.record_telemetry(
             "context/snapshot",
             {
@@ -2359,11 +2390,14 @@ class Agent:
                 "tools_hash": tools_hash,
                 "system_prompt_tokens": estimate_tokens(system_prompt),
                 "tools_schema_tokens": tools_tokens,
+                "tools_schema_canonical_tokens": self._cached_tools_display_tokens,
+                "tool_exposure_profile": self._tool_exposure_profile,
+                "tools_exposed_count": len(tools),
                 "prefix_sections": section_rows,
                 "exposed_skills": list(self._features.skill_catalog),
                 "exposed_mcp_servers": [
                     {**row, "schema_tokens": 0, "deferred": True}
-                    if self._visible_registry is not self._registry
+                    if row.get("name") in deferred_mcp_servers
                     else row
                     for row in self._features.mcp_catalog
                 ],
@@ -2391,6 +2425,7 @@ class Agent:
             "protocol": getattr(self._llm, "api_kind", None),
             "provider": getattr(self._llm, "provider_id", None),
             "defer_builtin_tools": self._defer_builtin_tools,
+            "tool_exposure_profile": self._tool_exposure_profile,
             "sandbox_mode": session.permission.sandbox.value,
             "approval_policy": session.permission.approval.value,
             "prompt_hash": prompt_hash,
@@ -2718,8 +2753,10 @@ class Agent:
         self._visible_registry = discovery_registry(
             self._registry,
             defer_builtin=self._defer_builtin_tools,
+            profile=self._tool_exposure_profile,
             defer_groups=self._defer_tool_groups or None,
-            experiment_metrics=bool(self._defer_tool_groups),
+            experiment_metrics=bool(self._defer_tool_groups)
+            or self._tool_exposure_profile == "compact",
         )
         is_read_only_agent = session.permission.sandbox is SandboxMode.READ_ONLY
         # 仅只读子分支裁剪 mutating 工具 Schema；Trunk 保持字节稳定并在运行时按 §4.5 拦截
@@ -3261,7 +3298,9 @@ class Agent:
         if mode == "off":
             return
         text, hint_payload = self._workspace.render_file_hint(
-            session.id, session.messages, edit_intent=bool(self._turn_did_edit),
+            session.id,
+            session.messages,
+            edit_intent=bool(self._turn_did_edit),
             enforce=mode == "enforce",
         )
         if not text:
@@ -3360,19 +3399,16 @@ class Agent:
         try:
             self._emit_status(StatusPhase.THINKING, "")
             self._emit_activity(StatusActivity.THINKING, "")
-            system_prompt, tools, can_delegate, expert_note = (
-                await self._prepare_round_prompt_and_tools(session)
-            )
+            (
+                system_prompt,
+                tools,
+                can_delegate,
+                expert_note,
+            ) = await self._prepare_round_prompt_and_tools(session)
             rtx.can_write_files = (
                 self._registry.get("write_file") is not None
                 or self._registry.get("edit_file") is not None
                 or self._registry.get("multi_edit") is not None
-            )
-            self._context_pipeline.select_scope(
-                session.id,
-                str(getattr(self._llm, "model_name", "") or self._model or session.model or ""),
-                str(getattr(self._llm, "provider_id", "") or ""),
-                str(getattr(self._llm, "api_kind", "") or ""),
             )
             self._approval.begin_turn()
             approval_started = True
@@ -3466,7 +3502,11 @@ class Agent:
             freeze_ctl = DEFAULT_FREEZE_REGISTRY.get(session.id)
             if freeze_ctl is not None and freeze_ctl.is_frozen:
                 await freeze_ctl.wait_if_frozen()
+            before_interjection = len(session.messages)
             self._inject_interjections(session)
+            self._sync_live_effort(session)
+            if len(session.messages) > before_interjection:
+                rtx.progress.reset_progress()
             if session.store is not None:
                 # 长回合中途活跃文件过大时强制封存（尝试独占锁，忙则跳过）
                 with contextlib.suppress(Exception):
@@ -3952,8 +3992,12 @@ class Agent:
             )
 
     async def _run_tool_batch(
-        self, calls: list[ToolCall], session: Session, repeats: RepeatGuard,
-        *, discovery: Sequence[dict[str, Any] | None] | None = None,
+        self,
+        calls: list[ToolCall],
+        session: Session,
+        repeats: RepeatGuard,
+        *,
+        discovery: Sequence[dict[str, Any] | None] | None = None,
         visible_read_ids: frozenset[str] = frozenset(),
     ) -> list[ToolResult]:
         """执行同一条回复里的工具调用，按原顺序返回结果。
@@ -4178,7 +4222,7 @@ class Agent:
         session_id: str = "",
         session: Session | None = None,
         step: int = 0,
-        trimmed_info: dict[str, int] | None = None,
+        trimmed_info: dict[str, Any] | None = None,
         prefix_changed: bool = False,
         prefix_changed_sections: Sequence[str] = (),
     ) -> CollectedModelTurn:
@@ -4217,6 +4261,21 @@ class Agent:
             _tools_json, _tools_hash, tools_tokens = self._tools_meta(tools)
             up_tokens += tools_tokens
         self._emit_activity(StatusActivity.THINKING, "")
+        if self._configured_context_tokens is not None and isinstance(self._llm, LLM):
+            known = self._llm.context_window
+            effective_window = min(self._configured_context_tokens, self._max_context_tokens)
+            if known is not None and known > 0:
+                effective_window = min(effective_window, known)
+            actual_reserve = self._llm.output_token_reserve_for(actual_effort)
+            actual_estimated = (
+                self._context_pipeline.calibrated_estimate(up_tokens) + actual_reserve
+            )
+            if actual_estimated > effective_window:
+                raise AgentError(
+                    f"实际请求档位的上下文估算 {actual_estimated} 超过生效窗口 "
+                    f"{effective_window}；请缩小输入或降低输出额度。",
+                    error_code="CONTEXT_BUDGET_EXCEEDED",
+                )
         self._on_step_start(up_tokens, True)
         timings: dict[str, int | None] = {
             "ttft_ms": None,
@@ -4472,9 +4531,14 @@ class Agent:
                     "estimated_prompt_tokens": up_tokens,
                     "context_calibration_ratio": round(self._context_pipeline.calibration_ratio, 4),
                     "context_calibration_samples": self._context_pipeline.calibration_samples,
-                    "calibrated_prompt_estimate": self._context_pipeline.calibrated_estimate(
+                    "calibrated_prompt_estimate": self._context_pipeline.display_estimate(
                         up_tokens
                     ),
+                    "conservative_prompt_estimate": self._context_pipeline.calibrated_estimate(
+                        up_tokens
+                    ),
+                    "schema_canonical_estimate": self._cached_tools_display_tokens if tools else 0,
+                    "estimator_version": "context-estimate-v2",
                     "message_count": len(messages),
                     "tool_schema_count": len(tools),
                     "tool_calls_emitted": [call.name for call in turn.tool_calls],
@@ -5537,7 +5601,8 @@ class Agent:
                             step=self._current_step - self._turn_start_step,
                             batch_id=(
                                 settle_ctx[0].batch_id(settle_ctx[1])
-                                if settle_ctx is not None else ""
+                                if settle_ctx is not None
+                                else ""
                             ),
                             call_id=call.id,
                             worktree_origin="new"

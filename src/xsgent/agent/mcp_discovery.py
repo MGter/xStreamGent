@@ -36,9 +36,24 @@ DEFERRED_TOOL_GROUPS: dict[str, frozenset[str]] = {
     "analysis": frozenset({"calculate", "data_analyze"}),
     "remote": frozenset({"ssh_exec"}),
     "background": frozenset({"command_output", "command_kill"}),
-    "branch": frozenset({"branch_spawn", "branch_wait", "branch_status", "branch_cancel"}),
-    "lsp": frozenset({"lsp_definition", "lsp_references", "lsp_hover", "lsp_diagnostics"}),
-    "toolchain": frozenset({"toolchain_build", "toolchain_test", "toolchain_lint"}),
+    "lsp": frozenset({"lsp_definition", "lsp_references", "lsp_hover", "lsp_rename"}),
+    # Only real ToolRegistry entries; branch/worktree/queue controls remain visible.
+    "toolchain": frozenset(
+        {
+            "diagnose",
+            "checkpoint_create",
+            "mutation_test",
+            "property_test",
+            "speculate_hypotheses",
+            "record_replay",
+            "git_rerere_reuse",
+            "metrics_report",
+            "git_bisect_locate",
+            "delta_debug",
+            "differential_test",
+            "failure_replay",
+        }
+    ),
 }
 
 COMPACT_DEFERRED_BUILTIN_TOOLS: frozenset[str] = frozenset().union(*DEFERRED_TOOL_GROUPS.values())
@@ -110,6 +125,7 @@ def discovery_registry(
     defer_builtin: bool = False,
     defer_groups: Sequence[str] | None = None,
     experiment_metrics: bool = False,
+    profile: ToolExposureProfile = "full",
 ) -> ToolRegistry:
     """按需暴露低频工具：核心工具常驻；可按组试验延迟暴露并记录发现指标。
 
@@ -124,7 +140,7 @@ def discovery_registry(
             selected.update(DEFERRED_TOOL_GROUPS.get(str(group), ()))
         deferred_builtin_names = frozenset(selected)
     elif defer_builtin:
-        deferred_builtin_names = DEFERRED_BUILTIN_TOOLS
+        deferred_builtin_names = get_deferred_builtin_tools(profile)
     else:
         deferred_builtin_names = frozenset()
     builtin_catalog = [t for t in registry.list_tools() if t.name in deferred_builtin_names]
@@ -237,7 +253,7 @@ def discovery_registry(
 
 
 def resolve_mcp_call_with_meta(
-    registry: ToolRegistry, call: ToolCall
+    registry: ToolRegistry, call: ToolCall, *, visible_registry: ToolRegistry | None = None
 ) -> tuple[ToolCall, dict[str, Any] | None]:
     if call.name != CALL:
         return call, None
@@ -247,14 +263,16 @@ def resolve_mcp_call_with_meta(
         return call, None
     target = registry.get(args.name)
     if target is None or not (
-        target.source.startswith("mcp:") or target.name in DEFERRED_BUILTIN_TOOLS
+        target.source.startswith("mcp:") or target.name in COMPACT_DEFERRED_BUILTIN_TOOLS
     ):
+        return call, None
+    if visible_registry is not None and visible_registry.get(target.name) is not None:
         return call, None
     discovery = {
         "action": "call",
         "target_tool": args.name,
         "target_source": target.source,
-        "is_deferred_builtin": args.name in DEFERRED_BUILTIN_TOOLS,
+        "is_deferred_builtin": args.name in COMPACT_DEFERRED_BUILTIN_TOOLS,
     }
     from xsgent.agent.trace_audit import append_global_trace
 

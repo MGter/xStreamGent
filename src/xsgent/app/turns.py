@@ -668,7 +668,7 @@ async def run_agent_turn_unlocked(
     if (model, effort) != (settings.model, settings.reasoning_effort):
         turn_settings = settings.model_copy(update={"model": model, "reasoning_effort": effort})
     llm = make_llm(turn_settings)  # 真正的模型客户端（每回合新建：见 0004 决策记录）
-    # 上下文预算：显式配置 > 模型目录上报窗口 > 默认兜底；压缩保留量未显式配置时按比例计算
+    # 用户额度（默认256K）与已知提供方能力分别保留；比例配置只在新回合生效
     effective_max_context, _ = model_catalog.effective_context_budget(settings, model)
     explicit_keep = (
         settings.compact_keep_tokens
@@ -770,6 +770,11 @@ async def run_agent_turn_unlocked(
             context_budget_for=lambda child_model: model_catalog.effective_context_budget(
                 settings, child_model
             )[0],
+            context_policy_for=lambda child_model: (
+                model_catalog.configured_context_budget(settings, child_model)[0],
+                model_catalog.model_context_ratios(settings, child_model),
+                model_catalog.configured_context_budget(settings, child_model)[1],
+            ),
             judge_llm=judge_llm,
             instruction_cleaning=cleaning,
             cleaning_llm=cleaning_llm,
@@ -813,6 +818,11 @@ async def run_agent_turn_unlocked(
             ),
             context=ContextOptions(
                 max_context_tokens=effective_max_context,
+                configured_context_tokens=model_catalog.configured_context_budget(settings, model)[
+                    0
+                ],
+                ratio_profile=model_catalog.model_context_ratios(settings, model),
+                window_source=model_catalog.configured_context_budget(settings, model)[1],
                 compact_keep_tokens=explicit_keep,
                 supports_vision=model_catalog.model_supports_vision(settings, model),
                 extra_prompt_notes=extension_notes,
@@ -843,6 +853,7 @@ async def run_agent_turn_unlocked(
             worktree_post_apply_cmd=settings.worktree_post_apply_cmd,
             defer_builtin_tools=settings.defer_builtin_tools,
             defer_tool_groups=settings.deferred_tool_groups,
+            tool_exposure_profile=settings.tool_exposure_profile,
             permission_rules=settings.permissions.rules,
             checkpoints=False if read_only_turn else settings.checkpoints,
         ),
@@ -1032,7 +1043,7 @@ async def compact_session_turn(
             update={"model": compact_model, "reasoning_effort": compact_effort}
         )
     effective_budget, _ = model_catalog.effective_context_budget(settings, model)
-    effective_keep = model_catalog.effective_compact_keep(settings, effective_budget)
+    effective_keep = model_catalog.effective_compact_keep(settings, effective_budget, model)
     llm = make_llm(turn_settings)
     renderer.start_status()
     renderer.status(StatusPhase.COMPACTING, "")
@@ -1175,7 +1186,7 @@ def session_stats_text(
         can_delegate=can_delegate,
         instruction_cleaning=instruction_cleaning(settings, session.model or settings.model),
     )
-    visible = preview_registry(registry, extensions)
+    visible = preview_registry(registry, extensions, settings)
     escalation = session.permission.sandbox is not SandboxMode.DANGER_FULL_ACCESS
     schemas: list[Any] = [*visible.schemas(include_escalation=escalation), todo_tool_schema()]
     if can_delegate:

@@ -247,6 +247,10 @@ def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
     calls_trimmed = 0
     hard_trim_calls = 0
     rolling_fold_calls = 0
+    unknown_trim_calls = 0
+    rolling_fold_exposures = 0
+    rolling_unique_ids: set[str] = set()
+    hard_shortened_total = 0
     dropped_turns_total = 0
     shortened_tools_total = 0
     dropped_messages_total = 0
@@ -271,10 +275,27 @@ def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
             dm = int(ct.get("dropped_messages", 0) or 0)
             if dt > 0 or st > 0 or dm > 0:
                 calls_trimmed += 1
-                if dt > 0 or dm > 0:
+                if "rolling_compacted_tools" in ct and "hard_shortened_tools" in ct:
+                    hard_st = max(0, int(ct.get("hard_shortened_tools", 0) or 0))
+                    rolling_st = max(0, int(ct.get("rolling_compacted_tools", 0) or 0))
+                    hard_shortened_total += hard_st
+                    if dt > 0 or dm > 0 or hard_st:
+                        hard_trim_calls += 1
+                    if rolling_st:
+                        rolling_fold_calls += 1
+                        rolling_fold_exposures += rolling_st
+                        raw_ids = ct.get("rolling_tool_call_ids")
+                        if isinstance(raw_ids, list):
+                            rolling_unique_ids.update(
+                                call_id
+                                for call_id in raw_ids
+                                if isinstance(call_id, str) and call_id
+                            )
+                elif dt > 0 or dm > 0:
                     hard_trim_calls += 1
                 elif st > 0:
-                    rolling_fold_calls += 1
+                    # Historical events cannot distinguish hard shortening from rolling exposure.
+                    unknown_trim_calls += 1
                 dropped_turns_total += dt
                 shortened_tools_total += st
                 dropped_messages_total += dm
@@ -377,10 +398,14 @@ def analyze_llm_reliability(llm_events: list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "context_trimmed": {
-            "definition_version": "context-trim-v2",
+            "definition_version": "context-trim-v3",
             "calls_trimmed": calls_trimmed,
             "hard_trim_calls": hard_trim_calls,
             "rolling_fold_calls": rolling_fold_calls,
+            "rolling_fold_exposures": rolling_fold_exposures,
+            "rolling_unique_outputs": len(rolling_unique_ids),
+            "unknown_trim_calls": unknown_trim_calls,
+            "hard_shortened_tools_total": hard_shortened_total,
             "dropped_turns_total": dropped_turns_total,
             "shortened_tools_total": shortened_tools_total,
             "dropped_messages_total": dropped_messages_total,

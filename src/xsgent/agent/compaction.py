@@ -264,6 +264,9 @@ def needs_auto_compaction(
     observed_prompt_tokens: int | None = None,
     delta_tokens: int = 0,
     soft_limit: int | None = None,
+    estimated_total: int | None = None,
+    trigger_tokens: int | None = None,
+    proportional_early: tuple[int | None, int | None] | None = None,
 ) -> bool:
     """判断历史是否达到自动压缩阈值。
 
@@ -272,14 +275,18 @@ def needs_auto_compaction(
     """
     if max_context_tokens <= 0 or len(session.messages) <= 1:
         return False
-    if observed_prompt_tokens is not None and observed_prompt_tokens > 0:
+    if estimated_total is not None:
+        total = estimated_total
+    elif observed_prompt_tokens is not None and observed_prompt_tokens > 0:
         total = observed_prompt_tokens + max(0, delta_tokens)
     else:
         system_message = cast(
             "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
         )
         total = estimate_messages_tokens([system_message, *session.messages])
-    if total >= auto_compact_threshold(max_context_tokens):
+    if total >= (
+        trigger_tokens if trigger_tokens is not None else auto_compact_threshold(max_context_tokens)
+    ):
         return True
     # 分支在工具批次闭合后可提前压缩。低收益时仍允许保留原文和缓存前缀。
     if soft_limit and total >= soft_limit and session.messages[-1]["role"] == "tool":
@@ -293,7 +300,9 @@ def needs_auto_compaction(
         EARLY_COMPACT_NON_BOUNDARY_MIN_TOKENS,
         int(max_context_tokens * EARLY_COMPACT_NON_BOUNDARY_RATIO),
     )
-    if total < boundary_budget or session.messages[-1]["role"] != "tool":
+    if proportional_early is not None:
+        boundary_budget, non_boundary_budget = proportional_early
+    if session.messages[-1]["role"] != "tool":
         return False
     calls = next(
         (
@@ -318,7 +327,7 @@ def needs_auto_compaction(
         for c in calls or []
     )
     budget = boundary_budget if boundary else non_boundary_budget
-    if total < budget:
+    if budget is None or total < budget:
         return False
     outputs: list[ChatCompletionMessageParam] = [m for m in session.messages if m["role"] == "tool"]
     return len(outputs) >= 8 and estimate_messages_tokens(outputs) >= budget
@@ -376,8 +385,18 @@ async def compact_session(
             return None
 
     # 摘要请求自身也要留在预算内：留出摘要输出与提示词的空间；超限时缩小预算重试
-    summary_reserve = min(4000, max(256, max_context_tokens // 5))
-    base_input_budget = max(256, max_context_tokens - summary_reserve)
+    summary_window = max_context_tokens
+    aux_window = getattr(llm, "context_window", None)
+    known_aux_window = type(aux_window) is int and aux_window > 0
+    if known_aux_window:
+        summary_window = min(summary_window, aux_window)
+    summary_reserve = min(4000, max(256, summary_window // 5))
+    requested_output = getattr(llm, "output_token_reserve", 0)
+    if type(requested_output) is int and requested_output > 0:
+        summary_reserve = max(summary_reserve, requested_output)
+    if known_aux_window and summary_reserve >= summary_window:
+        raise CompactionError("摘要模型的输出预留超过生效窗口")
+    base_input_budget = max(256, summary_window - summary_reserve)
 
     system_prompt = COMPACTION_SYSTEM_PROMPT
     cleaned_instruction = (instruction or "").strip()
@@ -422,6 +441,9 @@ async def compact_session(
                 ),
             },
         ]
+        if known_aux_window and estimate_messages_tokens(request_messages) > base_input_budget:
+            last_exc = CompactionError("摘要输入估算超过模型窗口")
+            continue
         deltas = []
         final_content = None
         finish_reason = None

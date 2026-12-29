@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -24,8 +25,8 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolPara
 from xsgent.agent.branch import BRANCH_SPAWN_TOOL
 from xsgent.agent.compaction import (
     CompactionError,
-    auto_compact_threshold,
     compact_session,
+    effective_keep_tokens,
     needs_auto_compaction,
 )
 from xsgent.agent.context import estimate_messages_tokens
@@ -40,11 +41,13 @@ from xsgent.agent.telemetry import ReasonCode, TurnStatus, ms_since
 from xsgent.agent.tools import bind_user_prompt, bind_web_async, bind_web_digest
 from xsgent.agent.web_async import WebAsyncContext, WebAsyncManager
 from xsgent.agent.web_digest import WebDigestRuntime
+from xsgent.context_policy import ResolvedContextBudget, resolve_proportional_context_budget
 from xsgent.llm import ACTIVE_SPEND_BUDGET, AssistantTurn, TokenUsage, ToolCall
 from xsgent.status import StatusActivity, StatusPhase
 
 if TYPE_CHECKING:
     from xsgent.agent.loop import Agent
+
 
 @dataclass(frozen=True)
 class AssembledRoundRequest:
@@ -53,7 +56,62 @@ class AssembledRoundRequest:
     request_messages: list[ChatCompletionMessageParam]
     was_trimmed: bool
     sent_msg_count: int
-    trimmed_info: dict[str, int]
+    trimmed_info: dict[str, Any]
+
+
+def _select_context_scope(
+    agent: Agent,
+    session: Session,
+    system_prompt: str,
+    tools: list[ChatCompletionToolParam],
+    rtx: RoundTransaction,
+) -> None:
+    prefix = hashlib.sha256(system_prompt.encode("utf-8")).hexdigest() + agent._tools_meta(tools)[1]
+    if rtx.context_prefix != prefix:
+        rtx.clear_prompt_usage()
+        rtx.context_prefix = prefix
+    agent._context_pipeline.select_scope(
+        session.id,
+        str(getattr(agent._llm, "model_name", "") or agent._model or session.model or ""),
+        str(getattr(agent._llm, "provider_id", "") or ""),
+        str(getattr(agent._llm, "api_kind", "") or ""),
+        prefix,
+    )
+
+
+def _round_context_budget(
+    agent: Agent, system_prompt: str, tools: list[ChatCompletionToolParam]
+) -> ResolvedContextBudget:
+    """Resolve one request's policy without double-counting schema or output reserve."""
+    raw_window = getattr(agent._llm, "context_window", None)
+    provider_window = raw_window if type(raw_window) is int and raw_window > 0 else None
+    if (
+        agent._configured_context_tokens is not None
+        and agent._max_context_tokens < agent._configured_context_tokens
+    ):
+        provider_window = (
+            min(provider_window, agent._max_context_tokens)
+            if provider_window is not None
+            else agent._max_context_tokens
+        )
+    raw_reserve = getattr(agent._llm, "output_token_reserve", 1024)
+    reserve = raw_reserve if type(raw_reserve) is int and raw_reserve >= 0 else 1024
+    # Legacy direct Agent construction with unknown capacity retained its old soft budget.
+    if agent._configured_context_tokens is None and provider_window is None:
+        reserve = 0
+    system_message = cast(
+        "ChatCompletionMessageParam", {"role": "system", "content": system_prompt}
+    )
+    fixed = agent._context_pipeline.calibrated_estimate(
+        estimate_messages_tokens([system_message]) + agent._tools_meta(tools)[2]
+    )
+    return resolve_proportional_context_budget(
+        configured_window=agent._configured_context_tokens or agent._max_context_tokens,
+        provider_window=provider_window,
+        output_reserve=reserve,
+        fixed_prefix_tokens=fixed,
+        ratio_profile=agent._context_ratio_profile,
+    )
 
 
 async def maybe_auto_compact_round(
@@ -70,42 +128,63 @@ async def maybe_auto_compact_round(
     """历史接近预算时执行自动压缩，并在压缩后重建系统提示词与工具列表。"""
     from xsgent.agent.loop import MAX_SUBAGENT_STALL_COMPACTIONS, AgentError
 
+    _select_context_scope(agent, session, system_prompt, tools, rtx)
+    budget = _round_context_budget(agent, system_prompt, tools)
     delta_tokens = (
         estimate_messages_tokens(session.messages[rtx.last_prompt_msg_count :])
         if rtx.last_prompt_tokens is not None
         else 0
     )
+    raw_total = (
+        estimate_messages_tokens(
+            [
+                cast("ChatCompletionMessageParam", {"role": "system", "content": system_prompt}),
+                *session.messages,
+            ]
+        )
+        + agent._tools_meta(tools)[2]
+    )
+    # Observed actual use already contains the fixed schema; only append delta.
+    est_total = (
+        rtx.last_prompt_tokens + agent._context_pipeline.calibrated_estimate(delta_tokens)
+        if rtx.last_prompt_tokens is not None and rtx.last_prompt_tokens > 0
+        else agent._context_pipeline.display_estimate(raw_total)
+    )
+    if agent._configured_context_tokens is None and budget.provider_window is None:
+        # Keep low-window direct Agent/legacy tests on prior semantics; production
+        # contexts always have an explicit configured-window snapshot.
+        est_total = (
+            rtx.last_prompt_tokens + max(0, delta_tokens)
+            if rtx.last_prompt_tokens is not None and rtx.last_prompt_tokens > 0
+            else raw_total - agent._tools_meta(tools)[2]
+        )
+    auto_threshold = budget.auto_compact_tokens
+    if not budget.feasible and agent._configured_context_tokens is not None:
+        if not rtx.notified_infeasible_context:
+            agent._on_notice(
+                "固定上下文前缀已接近预算，无法通过历史摘要达到压缩目标；请调整工具或上下文额度。"
+            )
+            session.record_telemetry("context/policy_infeasible", budget.to_dict())
+            rtx.notified_infeasible_context = True
+        return system_prompt, tools
     if not (
         agent._auto_compact
         and not rtx.auto_compact_disabled
         and needs_auto_compaction(
             session,
             system_prompt,
-            agent._max_context_tokens,
-            observed_prompt_tokens=rtx.last_prompt_tokens,
-            delta_tokens=delta_tokens,
+            budget.effective_window,
+            estimated_total=est_total,
+            trigger_tokens=auto_threshold,
+            proportional_early=(budget.phase_early_tokens, budget.ordinary_early_tokens)
+            if agent._context_ratio_profile is not None
+            else None,
             soft_limit=agent._context_soft_limit,
         )
     ):
         return system_prompt, tools
 
-    agent._emit_status(StatusPhase.COMPACTING, "")
-    agent._emit_activity(StatusActivity.COMPACTING, "")
-    compact_started = time.monotonic()
-    est_total = (
-        rtx.last_prompt_tokens + max(0, delta_tokens)
-        if rtx.last_prompt_tokens is not None and rtx.last_prompt_tokens > 0
-        else estimate_messages_tokens(
-            [
-                cast(
-                    "ChatCompletionMessageParam",
-                    {"role": "system", "content": system_prompt},
-                ),
-                *session.messages,
-            ]
-        )
-    )
-    early_compact = est_total < auto_compact_threshold(agent._max_context_tokens)
+    early_compact = est_total < auto_threshold
     if early_compact and rtx.early_compact_failed:
         session.record_telemetry(
             "compaction/decided",
@@ -119,12 +198,21 @@ async def maybe_auto_compact_round(
         )
         return system_prompt, tools
 
+    agent._emit_status(StatusPhase.COMPACTING, "")
+    agent._emit_activity(StatusActivity.COMPACTING, "")
+    compact_started = time.monotonic()
     try:
         compacted = await compact_session(
             agent._compact_llm,
             session,
-            max_context_tokens=agent._max_context_tokens,
-            keep_tokens=agent._compact_keep_tokens,
+            max_context_tokens=budget.effective_window,
+            keep_tokens=(
+                agent._compact_keep_tokens
+                if agent._compact_keep_tokens is not None
+                else budget.keep_recent_tokens
+                if agent._context_ratio_profile is not None
+                else None
+            ),
             calibration_ratio=agent._context_pipeline.calibration_ratio,
             trigger="auto",
             skip_low_yield=early_compact,
@@ -149,6 +237,8 @@ async def maybe_auto_compact_round(
         if compacted is None:
             if not early_compact:
                 rtx.auto_compact_disabled = True
+            else:
+                rtx.early_compact_failed = True
             session.record_telemetry(
                 "compaction/decided",
                 {
@@ -182,13 +272,22 @@ async def maybe_auto_compact_round(
                     *session.messages,
                 ]
             )
+            post_estimate = agent._context_pipeline.display_estimate(
+                tokens_after + agent._tools_meta(tools)[2]
+            )
+            if agent._configured_context_tokens is not None:
+                if post_estimate >= est_total - 1024 and post_estimate >= auto_threshold:
+                    rtx.auto_compact_disabled = True
+                elif post_estimate >= est_total - 1024:
+                    rtx.early_compact_failed = True
             session.record_telemetry(
                 "compaction/decided",
                 {
                     "outcome": "done",
                     "reason": "early_boundary" if early_compact else "auto_threshold",
                     "tokens_before": est_total,
-                    "tokens_after": tokens_after,
+                    "tokens_after": post_estimate,
+                    "context_budget": budget.to_dict(),
                     "summary_chars": compacted.summary_chars,
                 },
             )
@@ -232,41 +331,54 @@ def assemble_round_request(
 
     ctx_started = time.monotonic()
     agent._sync_file_state_hint(session)
-    # 配置是裁剪目标；仅对目录确认的真实窗口实施估算后的硬保护，避免
-    # 估算器偏差把未知窗口上的请求误拒绝。Schema 和输出额度也占窗口。
-    model_window = getattr(agent._llm, "context_window", None)
-    known_window = (
-        model_window if isinstance(model_window, int) and model_window > 0 else None
-    )
-    reserve_tokens = (
-        int(getattr(agent._llm, "output_token_reserve", 1024))
-        if known_window is not None
-        else 0
-    )
+    _select_context_scope(agent, session, system_prompt, tools, rtx)
+    budget = _round_context_budget(agent, system_prompt, tools)
     trimmed = agent._context_pipeline.assemble(
         system_prompt,
         session.messages,
-        max_tokens=min(agent._max_context_tokens, known_window)
-        if known_window is not None
-        else agent._max_context_tokens,
-        reserve_tokens=reserve_tokens,
+        max_tokens=budget.effective_window,
+        reserve_tokens=budget.output_reserve,
         tool_schema_tokens=agent._tools_meta(tools)[2],
         supports_vision=agent._supports_vision,
         model_name=agent._model or session.model or "",
     )
+    if agent._configured_context_tokens is not None:
+        session.record_telemetry(
+            "context/budget_resolved",
+            {
+                **budget.to_dict(),
+                "estimated_with_reserve": trimmed.estimated_tokens,
+                "ratio_profile_explicit": agent._context_ratio_profile is not None,
+                "effective_keep_recent_tokens": effective_keep_tokens(
+                    budget.effective_window,
+                    agent._compact_keep_tokens
+                    if agent._compact_keep_tokens is not None
+                    else budget.keep_recent_tokens
+                    if agent._context_ratio_profile is not None
+                    else None,
+                    calibration_ratio=agent._context_pipeline.calibration_ratio,
+                ),
+                "window_source": agent._context_window_source,
+            },
+        )
+        if not rtx.notified_context_warning and (
+            trimmed.estimated_tokens - budget.output_reserve >= budget.warning_tokens
+        ):
+            agent._on_notice(f"上下文接近配置额度：已达到提醒阈值 {budget.warning_tokens} Token。")
+            rtx.notified_context_warning = True
     request_messages = trimmed.messages
     if trimmed.budget_exceeded:
-        if known_window is not None and trimmed.estimated_tokens > known_window:
+        if (budget.provider_limit_known or agent._configured_context_tokens is not None) and (
+            trimmed.estimated_tokens > budget.effective_window
+        ):
             raise AgentError(
                 f"上下文估算 {trimmed.estimated_tokens} Token（含工具及输出预留）"
-                f"超过模型窗口 {known_window}；不可裁剪内容已保留，"
+                f"超过生效窗口 {budget.effective_window}；不可裁剪内容已保留，"
                 "请缩小输入或更换模型。",
                 error_code="CONTEXT_BUDGET_EXCEEDED",
             )
         if not rtx.notified_trim:
-            agent._on_notice(
-                "不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。"
-            )
+            agent._on_notice("不可裁剪的上下文超过配置目标，保留原文；当前预算非硬窗口。")
     if trimmed.dropped_images and not rtx.notified_vision_drop:
         target = agent._model or session.model or "当前模型"
         agent._on_notice(
@@ -297,6 +409,11 @@ def assemble_round_request(
         trimmed_info={
             "dropped_turns": trimmed.dropped_turns,
             "shortened_tools": trimmed.shortened_tool_messages,
+            "rolling_compacted_tools": trimmed.rolling_compacted_tools,
+            "hard_shortened_tools": max(
+                0, trimmed.shortened_tool_messages - trimmed.rolling_compacted_tools
+            ),
+            "rolling_tool_call_ids": list(trimmed.compacted_tool_call_ids),
             "dropped_messages": trimmed.dropped_messages,
         },
     )
@@ -411,8 +528,7 @@ async def handle_no_tool_turn(
                 )
                 return None
             raise AgentError(
-                f"模型输出在 {rtx.max_truncation_retries} 次续写后仍被长度上限"
-                "截断，回答不完整。"
+                f"模型输出在 {rtx.max_truncation_retries} 次续写后仍被长度上限截断，回答不完整。"
             )
     else:
         rtx.reset_truncation_retries()
@@ -439,10 +555,7 @@ async def handle_no_tool_turn(
             status=TurnStatus.STRUCTURED_FAILED,
             error_code="STRUCTURED_FAILED",
         )
-    on_notice(
-        f"结构化输出校验失败（第 {rtx.structured_attempts} 次）："
-        f"{errors[0]}，让模型修正。"
-    )
+    on_notice(f"结构化输出校验失败（第 {rtx.structured_attempts} 次）：{errors[0]}，让模型修正。")
     session.append_message({"role": "user", "content": repair_message(errors)})
     return None
 
@@ -488,9 +601,7 @@ def handle_truncated_tool_calls(
                     }
                 )
             return True
-        raise AgentError(
-            "工具调用因输出长度上限连续被截断，已中止以避免执行不完整调用。"
-        )
+        raise AgentError("工具调用因输出长度上限连续被截断，已中止以避免执行不完整调用。")
     rtx.reset_truncation_retries()
     return False
 
@@ -515,9 +626,21 @@ async def execute_round_tool_batch(
     discovery: list[dict[str, Any] | None] = []
     for call in calls:
         resolved, disc = (
-            resolve_mcp_call_with_meta(agent._registry, call)
-            if agent._visible_registry is not agent._registry else (call, None)
+            resolve_mcp_call_with_meta(
+                agent._registry, call, visible_registry=agent._visible_registry
+            )
+            if agent._visible_registry is not agent._registry
+            else (call, None)
         )
+        if disc is None and agent._visible_registry is not agent._registry:
+            direct = agent._registry.get(call.name)
+            if direct is not None and agent._visible_registry.get(call.name) is None:
+                disc = {
+                    "action": "direct_bypass",
+                    "target_tool": call.name,
+                    "target_source": direct.source,
+                    "is_deferred_builtin": not direct.source.startswith("mcp:"),
+                }
         resolved_batch.append(resolved)
         discovery.append(disc)
     rtx.record_tool_calls(len(resolved_batch))
@@ -528,15 +651,11 @@ async def execute_round_tool_batch(
         else None
     )
 
-    def _on_web_digest_usage(
-        usage: TokenUsage, model_name: str | None, latency_ms: int
-    ) -> None:
+    def _on_web_digest_usage(usage: TokenUsage, model_name: str | None, latency_ms: int) -> None:
         session.record_usage(
             usage,
             duration_ms=latency_ms,
-            model=(
-                model_name or agent._web_digest_model or agent._model or session.model
-            ),
+            model=(model_name or agent._web_digest_model or agent._model or session.model),
             purpose="web_digest",
         )
         agent._on_usage(usage, session.usage)
@@ -557,8 +676,11 @@ async def execute_round_tool_batch(
         bind_web_async(async_ctx),
     ):
         results = await agent._run_tool_batch(
-            resolved_batch, session, rtx.repeats,
-            discovery=discovery, visible_read_ids=visible_read_ids,
+            resolved_batch,
+            session,
+            rtx.repeats,
+            discovery=discovery,
+            visible_read_ids=visible_read_ids,
         )
 
     if any(call.name == BRANCH_SPAWN_TOOL for call in resolved_batch):
@@ -596,9 +718,7 @@ async def execute_round_tool_batch(
         elif todo_only_nudge and idx == len(results) - 1:
             content += todo_only_nudge
         # 工具结果作为 role=tool 的消息追加，tool_call_id 用来和上面的调用对应
-        session.append_message(
-            {"role": "tool", "tool_call_id": call.id, "content": content}
-        )
+        session.append_message({"role": "tool", "tool_call_id": call.id, "content": content})
         agent._record_branch_receipt(call, content)
 
     stuck = next(
@@ -616,6 +736,28 @@ async def execute_round_tool_batch(
             status=TurnStatus.REPEAT_STOP,
             error_code="REPEAT_STOP",
         )
+
+    def known_readonly(call: ToolCall) -> bool:
+        if call.name == "run_command":
+            return agent._is_parallel_safe_command(call.arguments)
+        tool = agent._registry.get(call.name) or agent._visible_registry.get(call.name)
+        return tool is not None and tool.read_only
+
+    readonly_batch = bool(resolved_batch) and all(known_readonly(call) for call in resolved_batch)
+    material = False
+    for call, result in zip(resolved_batch, results, strict=True):
+        if result.changed_paths or result.verification_verdict == "passed":
+            material = True
+        elif readonly_batch and result.ok and result.reason_code is ReasonCode.OK:
+            material |= rtx.progress.observe_evidence(call.name, result.output)
+    notice = rtx.progress.record_step(
+        is_readonly=readonly_batch,
+        made_material_progress=material,
+        elapsed_seconds=rtx.progress.elapsed_seconds(),
+    )
+    if notice is not None:
+        session.record_telemetry("turn/progress_notice", notice.to_dict())
+        agent._on_notice(notice.message)
     # 工具批次结束，下一轮模型请求前回到“思考中”
     agent._emit_status(StatusPhase.THINKING, "")
     agent._emit_activity(StatusActivity.THINKING, "")

@@ -931,7 +931,15 @@ class LLM:
     @property
     def output_token_reserve(self) -> int:
         """来源显式配置的输出额度；未配置时留少量保守余量。"""
-        return self._route.provider.max_output_tokens or 1024
+        return self.output_token_reserve_for(self._effective_reasoning_effort())
+
+    def output_token_reserve_for(self, effort: str | None) -> int:
+        configured = self._route.provider.max_output_tokens
+        if self._route.provider.api == "anthropic":
+            from xsgent.protocols.anthropic import output_token_reserve
+
+            return output_token_reserve(configured, effort)
+        return configured or 1024
 
     @property
     def api_kind(self) -> str:
