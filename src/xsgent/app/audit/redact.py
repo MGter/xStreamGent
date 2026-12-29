@@ -31,6 +31,7 @@ from typing import Any, Literal
 
 from xsgent.agent.output_filter import redact as base_redact
 from xsgent.agent.storage.locks import hold_io_lock
+from xsgent.app.audit.events import TASK_ARCHETYPES
 from xsgent.config import xsgent_home
 
 RedactProfile = Literal["standard", "strict", "none"]
@@ -1347,13 +1348,7 @@ def project_session_stats_only(
             "provider": alias("PROVIDER", sess.get("provider")),
             "task_archetype": enum(
                 sess.get("task_archetype"),
-                (
-                    "general",
-                    "qa_research",
-                    "media_analysis",
-                    "code_edit",
-                    "unknown",
-                ),
+                TASK_ARCHETYPES,
             ),
         },
         "usage": {

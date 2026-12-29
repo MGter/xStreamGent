@@ -520,8 +520,20 @@ def preview_export_selection(
 
         if model_filter is not None and model_name.lower() not in model_filter:
             continue
-        if arch_filter is not None and archetype.lower() not in arch_filter:
-            continue
+        if arch_filter is not None:
+            # Use the same deterministic classifier as audit stats. Older logs
+            # do not persist a task_archetype event; silently treating them as
+            # unknown would drop valid filtered sessions. Reuse the bounded
+            # snapshot already read, not a second unbounded session scan.
+            selected = [meta, *(ev for ev in in_win_events if ev.get("type") != "meta")]
+            classification = build_session_audit(
+                store, sid, include_children=False, source_events=selected,
+            )
+            archetype = str(classification["session"]["task_archetype"])
+            if time.monotonic() - started > selection.deadline_seconds:
+                raise ExportLimitError("预审耗时超限", code="DEADLINE_EXCEEDED")
+            if archetype.lower() not in arch_filter:
+                continue
 
         anchor_ts = first_ts or last_ts
         if anchor_ts is not None:

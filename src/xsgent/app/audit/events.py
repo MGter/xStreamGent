@@ -163,6 +163,12 @@ def is_deferred_builtin_bypass(prefix: str, preview: str) -> bool:
     return p == "ls" or p.startswith("ls ")
 
 
+TASK_ARCHETYPES = (
+    "general", "qa_research", "media_analysis", "remote_ops", "build_debug",
+    "multi_file_refactor", "single_file_edit", "swarm_orchestration", "unknown",
+)
+
+
 def classify_task_archetype(audit_signals: dict[str, Any]) -> str:
     """按零成本确定性规则将单会话归入任务原型桶（设计 0013 §2.3(1)）。
 

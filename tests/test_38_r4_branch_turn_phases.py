@@ -67,12 +67,14 @@ async def test_pending_owned_writer_blocks_finish_and_saves_manifest(
         _registry=SimpleNamespace(remote=None),
         _worktree_store=SimpleNamespace(
             finish=lambda *a, **kw: calls.append("finish"),
+            settle_writer_run=lambda *a, **kw: calls.append("settle-writer-run"),
             mark_pending_settlement=lambda *_: SimpleNamespace(state="pending_settlement"),
         ),
     )
     child = SimpleNamespace(id="child", on_branch_usage=object(), usage=TokenUsage())
     ctx = SimpleNamespace(
         run_id="run-1", child=child, child_agent=SimpleNamespace(aclose=close),
+        writer_generation=1,
         child_registry=SimpleNamespace(root=tmp_path, files=None),
     )
     handle = SimpleNamespace(

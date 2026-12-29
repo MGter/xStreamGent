@@ -1978,6 +1978,10 @@ def audit_export(
         )
         _, artifacts, _, red, _ = build_scoped_artifacts(store, selection)
         multi_doc = project_multi_stats_only(json.loads(artifacts["summary/audit-multi.json"]))
+        from xsgent.app.audit.events import TASK_ARCHETYPES
+
+        if archetype in TASK_ARCHETYPES:
+            multi_doc["scope"]["archetype"] = archetype
         if dry_run:
             click.echo(
                 json.dumps(
