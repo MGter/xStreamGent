@@ -158,6 +158,7 @@ uv run python evals/run.py --dry-run
 - [使用手册](docs/usage.md)：安装、模型来源、配置、权限与入口说明。
 - [需求台账](docs/requirements.md)、[设计决策](docs/decisions/)、[专题设计](docs/designs/)：记录为什么以及怎么实现；早期材料是历史记录，不是当前功能清单。
 - [0033](docs/designs/0033-cross-platform-implementation-review.md)、[0034](docs/designs/0034-delivery-verification-runtime-audit.md)：平台与交付质量的未关闭边界。
+- [0035 核心职责收敛与渐进重构](docs/designs/0035-core-responsibility-refactor-plan.md)、[0036 安全与沙箱加固](docs/designs/0036-process-environment-and-sandbox-hardening.md)：下一阶段实施方案；0036 的 P0 优先，尚未实现。
 - [0044 练习服务退役](docs/decisions/0044-retire-reference-http-service.md)：此前独立的 HTTP/SSE 练习服务及其部署不再随正式 Harness 发行。Web/Desktop 的正式入口不受影响。
 
 授权：本仓库目前未提供 LICENSE；不要将其视为已经采用某种开源许可证。
