@@ -42,6 +42,10 @@ def test_version_single_source_synced() -> None:
     """pyproject.toml 的版本号与包内 __version__ 保持一致。"""
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert data["project"]["version"] == xsgent.__version__
+    with (REPO_ROOT / "uv.lock").open("rb") as handle:
+        lock = tomllib.load(handle)
+    project = [p for p in lock["package"] if p["name"] == data["project"]["name"]]
+    assert len(project) == 1 and project[0]["version"] == xsgent.__version__
 
 
 def test_design_and_decision_numbers_unique() -> None:

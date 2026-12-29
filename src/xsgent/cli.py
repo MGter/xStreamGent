@@ -1080,6 +1080,7 @@ def _add_session_options(func: Any) -> Any:
 
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.version_option(version=__version__, prog_name="xsgent")
 @click.pass_context
 def main(ctx: click.Context) -> None:
     """本地优先的 Coding Agent Harness。

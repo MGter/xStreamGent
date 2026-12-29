@@ -1499,3 +1499,9 @@ async def test_turn_takes_lease_and_syncs_external_changes_first(
             )
     finally:
         lease.release()
+
+
+def test_version_reports_current_package_without_model_configuration() -> None:
+    result = CliRunner().invoke(cli.main, ["--version"])
+    assert result.exit_code == 0
+    assert result.output.strip() == f"xsgent, version {__version__}"
