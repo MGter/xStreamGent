@@ -87,7 +87,7 @@ async def test_workspace_state_and_tracker_share_single_file_record(tmp_path: Pa
 
     rec = tracker.lookup(path, root=tmp_path)
     assert rec is not None
-    assert rec.context_reads == {(1, req.limit): ("call_1", 2, 2)}
+    assert rec.context_reads == {("", 1, req.limit): ("call_1", 2, 2)}
     assert (rec.cached_text is not None) == (os.name != "nt")
 
     # 上下文驱逐只清 context_reads，保留磁盘记录与已读范围

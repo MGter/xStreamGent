@@ -105,6 +105,7 @@ class ToolRuntime:
     ) -> str:
         """执行单次工具调用，返回回传给模型的文本结果。"""
         execution_meta = meta if meta is not None else ToolExecMeta()
+        context_scope = str(session.id)
         policy = self._security.build_sandbox_policy(
             mode=mode,
             session=session,
@@ -127,6 +128,7 @@ class ToolRuntime:
                 read_req_stamp[0],
                 read_req_stamp[1],
                 is_in_context=is_in_context,
+                context_scope=context_scope,
             )
             if vis.can_short_circuit and vis.call_id is not None:
                 raw_path = ""
@@ -183,9 +185,8 @@ class ToolRuntime:
                     self._workspace.record_read_cache(
                         req, stamp, call.id,
                         range_end=delivered["range_end"], total_lines=delivered["total_lines"],
+                        context_scope=context_scope,
                     )
-            elif call.name in ("write_file", "edit_file", "multi_edit"):
-                self._workspace.invalidate_for_write_args(call.arguments)
             return str(result)
         except ToolError as exc:
             msg = f"错误：{exc}"
@@ -202,9 +203,17 @@ class ToolRuntime:
             execution_meta.error_kind = classify_error(exc).value
             return f"错误：工具执行时出现异常（{type(exc).__name__}）：{exc}"
         finally:
-            CURRENT_TELEMETRY.reset(tok_meta)
-            CURRENT_BG_EXIT.reset(tok_bg)
-            SWARM_BACKGROUND.reset(tok_swarm)
+            # Committed effects may precede an error or cancellation. Invalidate on
+            # actual mutation facts as well as unknown named write outcomes.
+            try:
+                if execution_meta.changed_paths:
+                    self._workspace.invalidate_paths(execution_meta.changed_paths)
+                elif call.name in ("write_file", "edit_file", "multi_edit"):
+                    self._workspace.invalidate_for_write_args(call.arguments)
+            finally:
+                CURRENT_TELEMETRY.reset(tok_meta)
+                CURRENT_BG_EXIT.reset(tok_bg)
+                SWARM_BACKGROUND.reset(tok_swarm)
 
 
     async def execute_tool_call_structured(

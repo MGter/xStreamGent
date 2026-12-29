@@ -32,6 +32,7 @@ from xsgent.agent.context import estimate_messages_tokens
 from xsgent.agent.kernel.context_pipeline import ContextPipeline
 from xsgent.agent.kernel.round_state import REPEAT_STOP_AT, RoundTransaction
 from xsgent.agent.kernel.stream_reducer import CollectedModelTurn
+from xsgent.agent.kernel.workspace_state import WorkspaceState
 from xsgent.agent.mcp_discovery import resolve_mcp_call_with_meta
 from xsgent.agent.session import Session
 from xsgent.agent.structured import parse_structured_text, repair_message
@@ -59,6 +60,7 @@ async def maybe_auto_compact_round(
     agent: Agent,
     session: Session,
     *,
+    workspace: WorkspaceState,
     system_prompt: str,
     tools: list[ChatCompletionToolParam],
     can_delegate: bool,
@@ -160,8 +162,7 @@ async def maybe_auto_compact_round(
         else:
             if agent._active_turn is not None:
                 agent._active_turn.compactions += 1
-            agent._workspace.clear_read_cache()
-            agent._file_hints.reset()
+            workspace.context_rebuilt(session.id)
             rtx.record_compaction_success()
             # 压缩已重置冻结快照：立即重新采集并重拼系统提示词，补发快照
             system_prompt = await agent._build_round_system_prompt(
@@ -221,6 +222,7 @@ def assemble_round_request(
     agent: Agent,
     session: Session,
     *,
+    workspace: WorkspaceState,
     system_prompt: str,
     tools: list[ChatCompletionToolParam],
     rtx: RoundTransaction,
@@ -276,12 +278,9 @@ def assemble_round_request(
         agent._active_turn.add_harness("context_assembly", ms_since(ctx_started))
     hard_trimmed = trimmed.hard_trimmed
     was_trimmed = trimmed.was_trimmed
-    if hard_trimmed:
-        agent._workspace.clear_read_cache()
-        if agent._policy.mode("file_hint_mode") == "enforce":
-            agent._file_hints.retain_visible_hint(request_messages)
-    elif trimmed.compacted_tool_call_ids:
-        agent._workspace.evict_call_ids(trimmed.compacted_tool_call_ids)
+    workspace.apply_context_trim(
+        session.id, trimmed, enforce_hints=agent._policy.mode("file_hint_mode") == "enforce"
+    )
     if hard_trimmed and not rtx.notified_trim:
         agent._on_notice(
             "上下文接近预算：省略了 "
@@ -501,6 +500,7 @@ async def execute_round_tool_batch(
     session: Session,
     *,
     calls: Sequence[ToolCall],
+    visible_read_ids: frozenset[str],
     question: str,
     is_user_turn: bool,
     user_prompt: str | None,
@@ -511,15 +511,15 @@ async def execute_round_tool_batch(
     """解析 MCP 发现调用、绑定运行时上下文、执行工具批次并写入结果与轻推。"""
     from xsgent.agent.loop import AgentError
 
-    resolved_batch: list[ToolCall] = list(calls)
-    if agent._visible_registry is not agent._registry:
-        resolved_calls: list[ToolCall] = []
-        for call in resolved_batch:
-            resolved, disc = resolve_mcp_call_with_meta(agent._registry, call)
-            if disc is not None:
-                agent._pending_discovery[resolved.id] = disc
-            resolved_calls.append(resolved)
-        resolved_batch = resolved_calls
+    resolved_batch: list[ToolCall] = []
+    discovery: list[dict[str, Any] | None] = []
+    for call in calls:
+        resolved, disc = (
+            resolve_mcp_call_with_meta(agent._registry, call)
+            if agent._visible_registry is not agent._registry else (call, None)
+        )
+        resolved_batch.append(resolved)
+        discovery.append(disc)
     rtx.record_tool_calls(len(resolved_batch))
 
     bound_prompt = (
@@ -556,7 +556,10 @@ async def execute_round_tool_batch(
         bind_web_digest(digest_runtime),
         bind_web_async(async_ctx),
     ):
-        results = await agent._run_tool_batch(resolved_batch, session, rtx.repeats)
+        results = await agent._run_tool_batch(
+            resolved_batch, session, rtx.repeats,
+            discovery=discovery, visible_read_ids=visible_read_ids,
+        )
 
     if any(call.name == BRANCH_SPAWN_TOOL for call in resolved_batch):
         rtx.delegated_in_turn = True
@@ -584,15 +587,7 @@ async def execute_round_tool_batch(
         first_tool_ok=bool(results and results[0].ok),
     )
     for idx, (call, result) in enumerate(zip(resolved_batch, results, strict=True)):
-        if (
-            call.name
-            in (
-                "write_file",
-                "edit_file",
-                "multi_edit",
-            )
-            and result.ok
-        ):
+        if result.changed_paths:
             rtx.mark_write_succeeded()
         content = result.output
         if nudge and idx == len(results) - 1:

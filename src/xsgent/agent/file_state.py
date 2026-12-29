@@ -29,6 +29,7 @@ class FileStateTracker:
     _MAX_CACHED_CONTENT_BYTES = 2 * 1024 * 1024
     _MAX_CACHED_CONTENT_FILES = 16
     _MAX_CACHED_CONTENT_LINES = 20000
+    _MAX_CONTEXT_READS_PER_FILE = 128
     # Racy-stat 窗口（20ms，覆盖 Linux 4ms~10ms 粗粒度时钟滴答）：
     # ctime 落在该窗口内的文件可能被同 tick 等长覆写且 stat 完全不变，需核验摘要。
     _RACY_STAT_WINDOW_NS = 20_000_000
@@ -157,6 +158,7 @@ class FileStateTracker:
         range_end: int,
         total_lines: int,
         root: Path | None = None,
+        context_scope: str = "",
     ) -> None:
         """只登记已实际交付的范围；绝不将请求范围本身作为证据。"""
         try:
@@ -179,7 +181,11 @@ class FileStateTracker:
                 or self._digest_for(path) != existing.digest))
         ):
             return
-        existing.context_reads[(offset, limit)] = (call_id, range_end, total_lines)
+        key = (context_scope, offset, limit)
+        existing.context_reads.pop(key, None)
+        existing.context_reads[key] = (call_id, range_end, total_lines)
+        while len(existing.context_reads) > self._MAX_CONTEXT_READS_PER_FILE:
+            existing.context_reads.pop(next(iter(existing.context_reads)))
 
     def get_context_reads(
         self,
@@ -187,6 +193,7 @@ class FileStateTracker:
         *,
         stamp: tuple[int, int, int | None, int | None],
         root: Path | None = None,
+        context_scope: str = "",
     ) -> dict[tuple[int, int | None], tuple[str, int, int]]:
         rec = self.lookup(path, root=root)
         if (rec is None or rec.stale or rec.digest is None
@@ -202,7 +209,11 @@ class FileStateTracker:
                 return {}
         except OSError:
             return {}
-        return dict(rec.context_reads)
+        return {
+            (offset, limit): value
+            for (scope, offset, limit), value in rec.context_reads.items()
+            if scope == context_scope
+        }
 
     def invalidate_path(self, path: Path, *, root: Path | None = None) -> None:
         """写入或外部变更后，失效指定路径的上下文可见读取与分页内容缓存。"""
@@ -213,21 +224,36 @@ class FileStateTracker:
             rec.context_reads.clear()
         self._drop_content_cache(key)
 
-    def evict_context_call_ids(self, call_ids: Iterable[str]) -> None:
-        """滚动压缩/裁剪后仅移除离开上下文的 call_id（保留磁盘版本与已读范围）。"""
+    def evict_context_call_ids(
+        self, call_ids: Iterable[str], *, context_scope: str | None = None,
+        root: Path | None = None,
+    ) -> None:
+        """淘汰指定会话离开上下文的证据；不影响同工作区兄弟会话。"""
         drop_ids = set(call_ids)
         if not drop_ids:
             return
+        workspace = self._workspace_key(root) if root is not None else None
         for rec in self._records.values():
-            if not rec.context_reads:
+            if workspace is not None and rec.workspace_key != workspace:
                 continue
-            for span_key in [k for k, value in rec.context_reads.items() if value[0] in drop_ids]:
-                rec.context_reads.pop(span_key, None)
+            for key, value in list(rec.context_reads.items()):
+                if (context_scope is None or key[0] == context_scope) and value[0] in drop_ids:
+                    rec.context_reads.pop(key, None)
 
-    def clear_context_reads(self) -> None:
-        """清空所有记录的上下文可见读取索引（例如 compaction 重建上下文后）。"""
+    def clear_context_reads(
+        self, *, context_scope: str | None = None, root: Path | None = None
+    ) -> None:
+        """清理指定上下文证据；未指定会话时清除该范围所有会话证据。"""
+        workspace = self._workspace_key(root) if root is not None else None
         for rec in self._records.values():
-            rec.context_reads.clear()
+            if workspace is not None and rec.workspace_key != workspace:
+                continue
+            if context_scope is None:
+                rec.context_reads.clear()
+            else:
+                for key in list(rec.context_reads):
+                    if key[0] == context_scope:
+                        rec.context_reads.pop(key, None)
 
     def record(
         self,
@@ -613,7 +639,7 @@ class FileRecord:
     ctime_ns: int = 0
     inode: int = 0
     recorded_wall_ns: int = 0
-    context_reads: dict[tuple[int, int | None], tuple[str, int, int]] = dataclass_field(
+    context_reads: dict[tuple[str, int, int | None], tuple[str, int, int]] = dataclass_field(
         default_factory=dict
     )
     cached_text: str | None = None

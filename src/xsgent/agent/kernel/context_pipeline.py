@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
+from collections.abc import Sequence
 from typing import Any, cast
 
 from xsgent.agent.context import (
@@ -16,6 +18,25 @@ from xsgent.agent.context import (
 )
 from xsgent.agent.kernel.contracts import AssembledContext
 from xsgent.attachments import replace_images_for_text_model
+
+
+def visible_tool_result_ids(messages: Sequence[Any]) -> frozenset[str]:
+    """Only unambiguous, actually sent tool results can support read dedup."""
+    counts: Counter[str] = Counter()
+    visible: set[str] = set()
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        call_id, content = msg.get("tool_call_id"), msg.get("content")
+        if not isinstance(call_id, str) or not call_id:
+            continue
+        counts[call_id] += 1
+        if isinstance(content, str) and (
+            "[已滚动压缩较早工具输出" not in content
+            and content != "[较早的工具输出已省略，以节省上下文]"
+        ):
+            visible.add(call_id)
+    return frozenset(call_id for call_id in visible if counts[call_id] == 1)
 
 
 class ContextPipeline:

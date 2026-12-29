@@ -10,14 +10,14 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 from xsgent.agent.file_state import FileStateTracker
-from xsgent.agent.kernel.contracts import FileStamp, ReadRequest, ReadVisibility
+from xsgent.agent.file_state_view import FileHintProjector
+from xsgent.agent.kernel.contracts import AssembledContext, FileStamp, ReadRequest, ReadVisibility
 from xsgent.agent.tools import ReadFileArgs, ToolContext
 
 
@@ -30,6 +30,8 @@ class WorkspaceState:
         self._root = root
         self._remote = remote
         self._tracker = tracker if tracker is not None else FileStateTracker()
+        self._file_hints = FileHintProjector()
+        self._hint_scope: str | None = None
 
     @property
     def tracker(self) -> FileStateTracker:
@@ -68,13 +70,15 @@ class WorkspaceState:
         stamp: FileStamp,
         *,
         is_in_context: Callable[[str], bool],
+        context_scope: str = "",
     ) -> ReadVisibility:
         """分别判定磁盘快照有效性（disk_valid）与模型上下文可见性（in_context）。"""
         if req.column != 1 or req.offset < 1 or (req.limit is not None and req.limit < 1):
             return ReadVisibility(disk_valid=False, in_context=False)
         stale_context: ReadVisibility | None = None
         reads = self._tracker.get_context_reads(
-            Path(req.resolved_path), stamp=stamp.as_version(), root=self._root
+            Path(req.resolved_path), stamp=stamp.as_version(), root=self._root,
+            context_scope=context_scope,
         )
         for (offset, limit), (call_id, end, total) in reads.items():
             if offset > req.offset:
@@ -98,7 +102,7 @@ class WorkspaceState:
 
     def record_read_cache(
         self, req: ReadRequest, stamp: FileStamp, call_id: str, *,
-        range_end: int, total_lines: int,
+        range_end: int, total_lines: int, context_scope: str = "",
     ) -> None:
         if req.column != 1 or not (req.offset <= range_end <= total_lines):
             return
@@ -106,24 +110,31 @@ class WorkspaceState:
             Path(req.resolved_path), offset=req.offset, limit=req.limit,
             stamp=stamp.as_version(), call_id=call_id,
             range_end=range_end, total_lines=total_lines, root=self._root,
+            context_scope=context_scope,
         )
 
     def invalidate_paths(self, paths: Iterable[Path | str]) -> None:
+        if self._remote is not None:
+            self.clear_read_cache()
+            return
         for raw in paths:
-            with contextlib.suppress(Exception):
+            try:
                 p = Path(raw)
                 resolved = p.resolve() if p.is_absolute() else (self._root / p).resolve()
                 self._tracker.invalidate_path(resolved, root=self._root)
+            except (OSError, RuntimeError, TypeError, ValueError):
+                # An unresolvable target cannot justify retaining read evidence.
+                self._tracker.clear_context_reads(root=self._root)
 
     def invalidate_for_write_args(self, raw_arguments: str | None) -> None:
         """解析 ``write_file`` / ``edit_file`` / ``multi_edit`` 参数并仅失效目标路径。"""
         try:
             args = json.loads(raw_arguments or "{}")
         except Exception:
-            self._tracker.clear_context_reads()
+            self._tracker.clear_context_reads(root=self._root)
             return
         if not isinstance(args, dict):
-            self._tracker.clear_context_reads()
+            self._tracker.clear_context_reads(root=self._root)
             return
         raw_paths: list[str] = []
         if isinstance(args.get("path"), str) and args["path"].strip():
@@ -134,13 +145,49 @@ class WorkspaceState:
                 if isinstance(item, dict) and isinstance(item.get("path"), str):
                     raw_paths.append(item["path"])
         if not raw_paths:
-            self._tracker.clear_context_reads()
+            self._tracker.clear_context_reads(root=self._root)
             return
         self.invalidate_paths(raw_paths)
 
-    def evict_call_ids(self, call_ids: Iterable[str]) -> None:
+    def evict_call_ids(self, call_ids: Iterable[str], *, context_scope: str | None = None) -> None:
         """只驱逐上下文证据，保留已读文件版本与分页缓存。"""
-        self._tracker.evict_context_call_ids(call_ids)
+        self._tracker.evict_context_call_ids(
+            call_ids, context_scope=context_scope, root=self._root
+        )
 
-    def clear_read_cache(self) -> None:
-        self._tracker.clear_context_reads()
+    def clear_read_cache(self, *, context_scope: str | None = None) -> None:
+        self._tracker.clear_context_reads(context_scope=context_scope, root=self._root)
+
+    def _select_hint_scope(self, context_scope: str) -> None:
+        if context_scope != self._hint_scope:
+            self._hint_scope = context_scope
+            self._file_hints.reset()
+
+    def context_rebuilt(self, context_scope: str) -> None:
+        """完整压缩后，失效本会话证据和提示投影，不影响同根的其他会话。"""
+        self.clear_read_cache(context_scope=context_scope)
+        self._select_hint_scope(context_scope)
+        self._file_hints.reset()
+
+    def apply_context_trim(
+        self, context_scope: str, assembled: AssembledContext, *, enforce_hints: bool
+    ) -> None:
+        """统一接收上下文裁剪事实；不同作用域的磁盘记录仍共享。"""
+        if assembled.hard_trimmed:
+            self.clear_read_cache(context_scope=context_scope)
+            self._select_hint_scope(context_scope)
+            if enforce_hints:
+                self._file_hints.retain_visible_hint(assembled.messages)
+        elif assembled.compacted_tool_call_ids:
+            self.evict_call_ids(assembled.compacted_tool_call_ids, context_scope=context_scope)
+
+    def render_file_hint(
+        self, context_scope: str, messages: Sequence[Any], *,
+        edit_intent: bool, enforce: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        self._select_hint_scope(context_scope)
+        if enforce:
+            self._file_hints.retain_visible_hint(messages)
+        entries = self._tracker.snapshot(root=self._root)
+        text = self._file_hints.render(entries, edit_intent=edit_intent)
+        return text, self._file_hints.hint_payload(entries) if text else {}

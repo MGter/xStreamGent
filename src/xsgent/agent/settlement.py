@@ -98,10 +98,12 @@ def tool_call_may_have_side_effects(
 
     无法明确判定为纯只读时一律保守返回 ``True``（宁可标 ``unknown``，绝不误判无副作用）。
     """
-    if registry is not None:
-        tool = registry.get(name)
-        if tool is not None and tool.read_only:
-            return False
+    tool = registry.get(name) if registry is not None else None
+    # Dynamic command/schedule classifications are determined by arguments.
+    # For all other registered tools, the actual registry contract is authoritative;
+    # a replaced built-in name must not inherit its former read-only assumption.
+    if tool is not None and name not in ("run_command", "schedule"):
+        return not tool.read_only
 
     if name == "run_command":
         payload = _parse_args_dict(arguments)
@@ -165,11 +167,15 @@ class ToolBatchSettlement:
         self,
         calls: Sequence[ToolCall],
         registry: ToolRegistry | None = None,
+        *, visible_read_ids: frozenset[str] = frozenset(), session_id: str | None = None,
     ) -> None:
         self._calls: list[ToolCall] = list(calls)
         self._registry = registry
+        self._session_id = session_id
         self._states: list[ToolCallState] = [ToolCallState.PENDING for _ in self._calls]
         self._results: list[str | None] = [None for _ in self._calls]
+        self._batch_ids: list[str] = ["" for _ in self._calls]
+        self._visible_read_ids = visible_read_ids.difference(call.id for call in calls)
 
     def mark_approval_pending(self, index: int) -> None:
         """将尚未进入终态的调用标记为等待审批。"""
@@ -181,10 +187,22 @@ class ToolBatchSettlement:
         if self._states[index].value not in _TERMINAL_STATES:
             self._states[index] = ToolCallState.ASK_PENDING
 
-    def mark_running(self, index: int) -> None:
+    def mark_running(self, index: int, *, batch_id: str | None = None) -> None:
         """将尚未进入终态的调用标记为执行中。"""
         if self._states[index].value not in _TERMINAL_STATES:
             self._states[index] = ToolCallState.RUNNING
+            if batch_id is not None:
+                self._batch_ids[index] = batch_id
+
+    def owns(self, session_id: str, index: int, call: ToolCall) -> bool:
+        """Reject an inherited contextvar from an unrelated invocation."""
+        return self._session_id == session_id and self._calls[index] is call
+
+    def batch_id(self, index: int) -> str:
+        return self._batch_ids[index]
+
+    def has_visible_read(self, call_id: str) -> bool:
+        return call_id in self._visible_read_ids
 
     def mark_finished(
         self,
@@ -194,6 +212,8 @@ class ToolBatchSettlement:
         state: ToolCallState | None = None,
     ) -> None:
         """记录某条调用的真实结果与终态。"""
+        if self._states[index].value in _TERMINAL_STATES:
+            return
         self._results[index] = result
         self._states[index] = state if state is not None else _infer_terminal_state(result)
 

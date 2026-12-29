@@ -301,3 +301,21 @@ _run_round 从 643 行拆为外层 91 行与循环体 564 行，不等于总复�
 验收证据：119 个回合黄金轨迹/故障注入/工具与统计专项通过；40 个分支专项通过。新增测试覆盖独立事务重复守卫、前缀变化单一来源、模型回调切换后的历史账目、迟到 run 回调及重启恢复、无 Agent 私有状态依赖。真实付费模型未调用。
 
 量化记录：round_phases 直接访问 Agent 私有成员种类 36 → 31；分支阶段针对 snap 的直接字段写入已清零（AST 守卫），不是所有 BranchHandle 可变字段都已迁移。源码净增 65 行用于明确调用结果与 run 身份门禁；不引入新运行时框架或通用 Context。最终全量首轮 2801 passed / 16 skipped / 9 failed（与前批相同的 4 IPC 与 5 Git 祖先环境限制）；随后补齐重启及 AST 守卫专项 8 passed，最终 Ruff、Pyright 0 errors。正式跨平台 CI 待推送。
+
+
+## 16. 状态所有权专项 S2：工作区证据与批次事实
+
+基准为 0fe564c。本批不改变权限审批/先读后写/远端平台策略，不新增第二套文件账本。
+
+| 原问题 | 已收口的唯一持有者与行为 |
+|---|---|
+| 同根 Agent 共享 FileStateTracker，原 context_reads 仅以行范围和 call_id 索引 | FileStateTracker 保留唯一磁盘记录和分页缓存；上下文证据改按 session scope + 行范围索引，单文件最多保留 128 条，旧条目安全淘汰。兄弟会话仍共享有效磁盘记录，但不能因复用 call_id 误认为自己看过兄弟的读取结果 |
+| 判定读去重时查 Session 完整历史而非模型本次实际可见内容 | ContextPipeline 从实际请求抽取唯一且完整的工具结果 ID；ToolBatchSettlement 冻结可见 ID 并剔除当前批复用的 ID；不再用 Session 历史替代请求视图。裁剪/压缩也按会话 scope 驱逐，磁盘实际修改仍使所有会话中目标路径的读证据失效 |
+| Agent/round_phases 分别操作 WorkspaceState 读缓存、FileHintProjector 去重签名 | WorkspaceState 统一接收 context_rebuilt / apply_context_trim 与 render_file_hint；提示投影仍是投影，不持有第二份文件事实。切会话时重置投影签名 |
+| ToolRuntime 只在普通写工具返回时失效缓存 | finally 根据真实 changed_paths 精准失效，包括失败/取消前已产生的修改；传统写工具缺少事实时保守按参数失效；远端路径不当本地路径解析。改动进展、验证时序依据真实 changed_paths，不把 no-op 或无证据的成功文本当成已修改 |
+| Agent._pending_discovery 与 _spawn_batches 以 call_id 全局传递 | discovery 按调用位置随批次显式传递；batch_id 与实际可见读结果由 ToolBatchSettlement 持有，contextvar 按 session_id 和原始调用身份核验。删除两个跨批映射及 Agent 私有提示投影字段 |
+| gather 中某调用/UI 抛错后兄弟协程仍可能在结算后继续 | 失败/取消时先取消并等待同组兄弟调用退出，再从 ToolBatchSettlement 按原顺序补齐持久化工具结果；已确定终态不得被晚回调覆盖。未知副作用保留 unknown，不假定取消等于撤销。后置钩子异常不抹去已知 changed_paths；已注册的非动态工具使用实际 read_only 声明，不因复用旧工具名就推断无副作用 |
+
+验收新增：同根双会话读取 ID 冲突、按 scope 压缩/共享磁盘写失效、实际请求视图与历史不一致、重复 ID/裁剪占位、失败与取消前已提交修改、回调异常并发结算、批次元数据不跨批、后置钩子失败仍保留写事实、旧终态不覆盖、继承 contextvar 身份与被替换的内置工具分类。第一轮全量 2809 passed / 16 skipped / 9 failed，均为前批已确认的环境限制（4 IPC、5 Git 祖先）；最终专项 42 passed，扩展的 Agent/goal/gate 专项 109 passed，Ruff / 定向 Pyright 通过，真实跨平台 CI 待推送。
+
+量化：round_phases 对 Agent 私有成员直接引用种类 31 → 28；Agent 删除 _pending_discovery、_spawn_batches、_file_hints，生产源码净增 141 行用于状态范围、确定性证据与结算防护，不宣称 LOC 减重。剩余请求装配/压缩编排仍耦合 Agent；已有文件记录表未替换，未知 shell/外部进程写入仍由版本/摘要检查发现，不宣称所有外部副作用可精确枚举。嵌套运行/重复取消/远端及后台进程写者的完整持久化结算与恢复仍属于 S3。下一步优先收敛 BranchHandle 生命周期、信箱、评审、pending_settlement 的写入口，不增加通用控制器。

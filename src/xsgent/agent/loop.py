@@ -88,7 +88,6 @@ from xsgent.agent.context import (  # Token 估算
 )
 from xsgent.agent.context_snapshots import default_context_snapshot_store
 from xsgent.agent.experts import AgentFeatures, ExpertSpec  # 专家、skill、钩子契约
-from xsgent.agent.file_state_view import FileHintProjector
 from xsgent.agent.goal import (  # 长任务目标：评估器与续跑提示词
     DEFAULT_GOAL_NO_PROGRESS_LIMIT,
     GoalEvaluationError,
@@ -114,6 +113,7 @@ from xsgent.agent.kernel import (
     ToolRuntime,
     WorkspaceState,
 )
+from xsgent.agent.kernel.context_pipeline import visible_tool_result_ids
 from xsgent.agent.kernel.round_state import REPEAT_STOP_AT, REPEAT_WARN_AT, RepeatGuard
 from xsgent.agent.kernel.stream_reducer import CollectedModelTurn, TurnStreamReducer
 from xsgent.agent.kernel.tool_runtime import finalize_tool_result
@@ -428,6 +428,15 @@ _BATCH_ASK_INTERVALS: contextvars.ContextVar[list[tuple[float, float]] | None] =
 _CURRENT_SETTLEMENT: contextvars.ContextVar[tuple[ToolBatchSettlement, int] | None] = (
     contextvars.ContextVar("xsgent_current_settlement", default=None)
 )
+
+def _current_tool_settlement(
+    session: Session, call: ToolCall
+) -> tuple[ToolBatchSettlement, int] | None:
+    context = _CURRENT_SETTLEMENT.get()
+    if context is not None and context[0].owns(session.id, context[1], call):
+        return context
+    return None
+
 
 
 def merge_intervals_ms(intervals: Sequence[tuple[float, float]]) -> int:
@@ -1333,7 +1342,6 @@ class Agent:
         self._active_turn: TurnAccumulator | None = None
         self._current_step = 0
         self._turn_start_step = 0
-        self._spawn_batches: dict[str, str] = {}
         self._last_context_sig: tuple[str, str] | None = None
         self._turn_context_sig: tuple[str, str] | None = None
         self._last_turn_summary: dict[str, Any] | None = None
@@ -1347,7 +1355,6 @@ class Agent:
         self._cached_tools_tokens: int = 0
         # 设计 0013 遥测状态（仅内存）
         self._last_llm_done_mono: dict[str, float] = {}
-        self._pending_discovery: dict[str, dict[str, Any]] = {}
         self._turn_did_edit = False
         # 设计 0030：分支 run 追踪与取消归因（仅内存）
         self._cancel_trace: RunTrace | None = None
@@ -1355,7 +1362,6 @@ class Agent:
         self._cancel_reason: str | None = None
         self._cancel_source: str | None = None
         self._remaining_budget_provider: Callable[[], float | None] | None = None
-        self._file_hints = FileHintProjector()
         self._turn_edited_paths: list[str] = []
         self._last_edit_at: float | None = None
         self._last_verify_at: float | None = None
@@ -2697,8 +2703,6 @@ class Agent:
             self._turn_context_sig = prev_turn_ctx_sig
             self._active_request_id = prev_request_id
             session.active_turn_id = prev_turn_id
-            if prev_acc is None:
-                self._pending_discovery.clear()
         _log.info(
             "回合结束 session=%s 耗时%.2fs 回答%d字 累计tokens=%d",
             session.id,
@@ -3254,20 +3258,17 @@ class Agent:
         mode = self._policy.mode("file_hint_mode")
         if mode == "off":
             return
-        files = self._registry.files
-        if files is None:
-            return
-        if mode == "enforce":
-            self._file_hints.retain_visible_hint(session.messages)
-        entries = files.snapshot(root=self._registry.root)
-        text = self._file_hints.render(entries, edit_intent=bool(self._turn_did_edit))
+        text, hint_payload = self._workspace.render_file_hint(
+            session.id, session.messages, edit_intent=bool(self._turn_did_edit),
+            enforce=mode == "enforce",
+        )
         if not text:
             return
         payload = {
             "mode": mode,
             "chars": len(text),
             "tokens_est": estimate_tokens(text),
-            **self._file_hints.hint_payload(entries),
+            **hint_payload,
         }
         if mode == "observe":
             session.record_telemetry("harness/file_hint", {**payload, "emitted": False})
@@ -3472,6 +3473,7 @@ class Agent:
             system_prompt, tools = await maybe_auto_compact_round(
                 self,
                 session,
+                workspace=self._workspace,
                 system_prompt=system_prompt,
                 tools=tools,
                 can_delegate=can_delegate,
@@ -3486,6 +3488,7 @@ class Agent:
             assembled = assemble_round_request(
                 self,
                 session,
+                workspace=self._workspace,
                 system_prompt=system_prompt,
                 tools=tools,
                 rtx=rtx,
@@ -3494,6 +3497,7 @@ class Agent:
             cache_note, changed_sections = stats_for(session).record_prompt(system_prompt, tools)
             if cache_note is not None:
                 _log.info("前缀缓存变化 session=%s %s", session.id, cache_note)
+            read_ids = visible_tool_result_ids(assembled.request_messages)
             try:
                 collected = await self._collect_turn(
                     assembled.request_messages,
@@ -3556,6 +3560,7 @@ class Agent:
                 self,
                 session,
                 calls=turn.tool_calls,
+                visible_read_ids=read_ids,
                 question=question,
                 is_user_turn=is_user_turn,
                 user_prompt=user_prompt,
@@ -3748,20 +3753,6 @@ class Agent:
         if not isinstance(data, dict):
             return None
         return SimpleNamespace(ref=str(data["ref"]), commit=str(data["commit"]))
-
-    @staticmethod
-    def _has_tool_result(session: Session, call_id: str) -> bool:
-        for message in reversed(session.messages):
-            if message.get("role") == "tool" and message.get("tool_call_id") == call_id:
-                content = message.get("content")
-                return not (
-                    isinstance(content, str)
-                    and (
-                        "[已滚动压缩较早工具输出" in content
-                        or content == "[较早的工具输出已省略，以节省上下文]"
-                    )
-                )
-        return False
 
     @staticmethod
     def _is_system_permission_interjection(text: str) -> bool:
@@ -3959,21 +3950,27 @@ class Agent:
             )
 
     async def _run_tool_batch(
-        self, calls: list[ToolCall], session: Session, repeats: RepeatGuard
+        self, calls: list[ToolCall], session: Session, repeats: RepeatGuard,
+        *, discovery: Sequence[dict[str, Any] | None] | None = None,
+        visible_read_ids: frozenset[str] = frozenset(),
     ) -> list[ToolResult]:
         """执行同一条回复里的工具调用，按原顺序返回结果。
 
         相邻的只读调用（read_file / grep / outline / calculate …）和子代理并发执行，
         其余调用（写文件、命令、MCP、todo）按顺序逐个执行（审批也在其中进行）。
         """
-        self._spawn_batches.clear()
+        discoveries = list(discovery) if discovery is not None else [None] * len(calls)
+        if len(discoveries) != len(calls):
+            raise ValueError("discovery metadata must match tool calls")
         sigs = [RepeatGuard.signature(call) for call in calls]
         counts = [repeats.observe(call) for call in calls]
         stuck_sigs = {
             sig for sig, count in zip(sigs, counts, strict=True) if count >= REPEAT_STOP_AT
         }
         semaphore = asyncio.Semaphore(self._max_parallel_tools)
-        settlement = ToolBatchSettlement(calls, registry=self._registry)
+        settlement = ToolBatchSettlement(
+            calls, registry=self._registry, visible_read_ids=visible_read_ids, session_id=session.id
+        )
         notified_results: set[int] = set()
 
         async def run_one(
@@ -3987,7 +3984,7 @@ class Agent:
             item_started = time.monotonic()
             exec_ms = 0
             if counts[index] >= REPEAT_STOP_AT or sigs[index] in stuck_sigs:
-                stuck_disc = self._pending_discovery.pop(call.id, None)
+                stuck_disc = discoveries[index]
                 # 卡死循环：仅拦截触发重复的调用，保持同批其他正常调用照常执行
                 result = (
                     f"{_STUCK_PREFIX}{call.name} 已用相同参数连续调用 {counts[index]} 次，"
@@ -4034,7 +4031,7 @@ class Agent:
             else:
                 async with semaphore:  # 限流：同时执行的工具不超过 max_parallel_tools
                     tok_settle = _CURRENT_SETTLEMENT.set((settlement, index))
-                    settlement.mark_running(index)
+                    settlement.mark_running(index, batch_id=batch_id)
                     try:
                         outcome, exec_ms = await self._execute_tool_with_meta(
                             call,
@@ -4042,6 +4039,7 @@ class Agent:
                             batch_id=batch_id,
                             batch_size=batch_size,
                             repeat_count=counts[index],
+                            discovery=discoveries[index],
                         )  # 审批 + 执行
                         result = outcome.output
                     except asyncio.CancelledError:
@@ -4093,9 +4091,6 @@ class Agent:
                 batch_seq += 1
                 batch_id = new_batch_id(self._current_step, batch_seq)
                 batch_size = end - index
-                for item in calls[index:end]:
-                    if item.name == BRANCH_SPAWN_TOOL:
-                        self._spawn_batches[item.id] = batch_id
                 batch_intervals: list[tuple[float, float]] = []
                 batch_ask_intervals: list[tuple[float, float]] = []
                 tok_appr = _BATCH_APPROVAL_INTERVALS.set(batch_intervals)
@@ -4104,11 +4099,20 @@ class Agent:
                 try:
                     if batch_size > 1:
                         self._warn_overlapping_subagent_scopes(calls[index:end])
-                        outcomes = list(
-                            await asyncio.gather(
-                                *(run_one(i, batch_id, batch_size) for i in range(index, end))
-                            )
-                        )
+                        tasks = [
+                            asyncio.create_task(run_one(i, batch_id, batch_size))
+                            for i in range(index, end)
+                        ]
+                        try:
+                            outcomes = list(await asyncio.gather(*tasks))
+                        except BaseException:
+                            # gather does not stop siblings if one raises. Drain all
+                            # tasks before writing authoritative batch terminal facts.
+                            for task in tasks:
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(*tasks, return_exceptions=True)
+                            raise
                     else:
                         outcomes = [await run_one(index, batch_id, batch_size)]
                 finally:
@@ -4131,14 +4135,19 @@ class Agent:
         except BaseException:
             # 取消或批次级异常：整批按原序结算并落盘，避免悬空 tool_calls 损坏会话历史
             settlement.settle_cancelled()
-            for idx, (call, content, _state) in enumerate(settlement.settled_results()):
-                if idx not in notified_results:
-                    self._on_tool_result(call, content)
-                    notified_results.add(idx)
+            settled = settlement.settled_results()
+            for call, content, _state in settled:
                 session.append_message(
                     {"role": "tool", "tool_call_id": call.id, "content": content}
                 )
-                self._record_branch_receipt(call, content)
+            for idx, (call, content, _state) in enumerate(settled):
+                # A broken UI callback must not prevent durable protocol closure.
+                if idx not in notified_results:
+                    with contextlib.suppress(Exception):
+                        self._on_tool_result(call, content)
+                    notified_results.add(idx)
+                with contextlib.suppress(Exception):
+                    self._record_branch_receipt(call, content)
             session.record_telemetry("tool/batch_settled", settlement.summary())
             raise
         return results
@@ -4626,6 +4635,7 @@ class Agent:
         batch_id: str = "",
         batch_size: int = 1,
         repeat_count: int = 1,
+        discovery: dict[str, Any] | None = None,
     ) -> tuple[ToolResult, int]:
         """执行工具并写入结构化 ``tool/executed`` 遥测（精确剥离审批等待与钩子耗时）。"""
         started = time.monotonic()
@@ -4633,9 +4643,7 @@ class Agent:
         _log.debug("工具参数 %s：%s", call.name, call.arguments)
         hooks = None if session.permission.strict_isolation else self._features.hooks
         meta = ToolExecMeta()
-        pending_disc = self._pending_discovery.pop(call.id, None)
-        if pending_disc is not None:
-            meta.discovery = pending_disc
+        meta.discovery = discovery
         tool = self._registry.get(call.name)
         if tool is not None:
             meta.source = tool.source
@@ -4676,14 +4684,27 @@ class Agent:
             result = await self._execute_tool_inner(call, session, meta=meta)
             if hooks is not None:
                 h_start = time.monotonic()
-                after = await hooks.post_tool(session.id, call.name, call.arguments, result)
-                post_hook_ms = self._record_hook_records(
-                    session, after.records, call_id=call.id
-                ) or ms_since(h_start)
-                if self._active_turn is not None:
-                    self._active_turn.add_harness("hooks", post_hook_ms)
-                if after.text:
-                    result += f"\n\n[PostToolUse 钩子] {after.text}"
+                try:
+                    after = await hooks.post_tool(session.id, call.name, call.arguments, result)
+                    post_hook_ms = self._record_hook_records(
+                        session, after.records, call_id=call.id
+                    ) or ms_since(h_start)
+                    if self._active_turn is not None:
+                        self._active_turn.add_harness("hooks", post_hook_ms)
+                    if after.text:
+                        result += f"\n\n[PostToolUse 钩子] {after.text}"
+                except Exception as exc:
+                    kind = classify_error(exc)
+                    _log.warning("PostToolUse hook failed (%s)", type(exc).__name__)
+                    post_hook_ms = ms_since(h_start)
+                    if meta.status in (ToolStatus.OK, ToolStatus.DEDUP_HIT):
+                        meta.status = ToolStatus.FAILED
+                        meta.reason_code = ReasonCode.TOOL_EXCEPTION
+                        meta.error_kind = kind.value
+                    result += (
+                        f"\n\n错误：PostToolUse 钩子执行异常（{kind.value}）："
+                        f"{type(exc).__name__}: {exc}。工具可能已执行，请先检查目标状态。"
+                    )
         except asyncio.CancelledError:
             meta.status = ToolStatus.CANCELLED
             meta.reason_code = ReasonCode.CANCELLED
@@ -4707,6 +4728,7 @@ class Agent:
                 ),
                 pre_hook_ms=pre_hook_ms,
                 post_hook_ms=post_hook_ms,
+                tool_result=finalize_tool_result(call.name, "", meta),
             )
             _log.info("工具取消 %s 耗时%.2fs", call.name, time.monotonic() - started)
             raise
@@ -4823,11 +4845,7 @@ class Agent:
                 acc.dedup_reads += 1
             if meta.status not in (ToolStatus.OK, ToolStatus.DEDUP_HIT, ToolStatus.CANCELLED):
                 acc.tool_errors += 1
-            if meta.status is ToolStatus.OK and call.name in (
-                "write_file",
-                "edit_file",
-                "multi_edit",
-            ):
+            if meta.changed_paths:
                 self._turn_did_edit = True
                 self._last_edit_at = time.time()
                 for target in meta.changed_paths:
@@ -4996,7 +5014,7 @@ class Agent:
         )
         if not was_remembered:
             self._emit_status(StatusPhase.AWAITING_APPROVAL, call.name)
-        settle_ctx = _CURRENT_SETTLEMENT.get()
+        settle_ctx = _current_tool_settlement(session, call)
         if settle_ctx is not None and not was_remembered:
             settle_ctx[0].mark_approval_pending(settle_ctx[1])
         appr_started = time.monotonic()
@@ -5303,6 +5321,7 @@ class Agent:
             )
 
         executor = self._registry if tool is not None else self._visible_registry
+        settle_ctx = _current_tool_settlement(session, call)
         return await self._tool_runtime.execute_tool_call(
             call,
             session=session,
@@ -5313,7 +5332,7 @@ class Agent:
             write_grant=write_grant,
             swarm_trunk=swarm_trunk,
             on_bg_exit=on_bg_exit,
-            is_in_context=lambda cid: self._has_tool_result(session, cid),
+            is_in_context=settle_ctx[0].has_visible_read if settle_ctx is not None else None,
         )
 
     def _write_todos(self, call: ToolCall, session: Session) -> str:
@@ -5364,7 +5383,7 @@ class Agent:
             options=build_ask_options(args),
         )
         self._emit_status(StatusPhase.AWAITING_USER, ASK_TOOL_NAME)
-        settle_ctx = _CURRENT_SETTLEMENT.get()
+        settle_ctx = _current_tool_settlement(session, call)
         if settle_ctx is not None:
             settle_ctx[0].mark_ask_pending(settle_ctx[1])
         if self._active_turn is not None:
@@ -5508,12 +5527,16 @@ class Agent:
                 )
                 if self._active_turn is not None:
                     self._active_turn.subagents_spawned += 1
+                settle_ctx = _current_tool_settlement(session, call)
                 try:
                     result = await engine.spawn(
                         replace(
                             spec_obj,
                             step=self._current_step - self._turn_start_step,
-                            batch_id=self._spawn_batches.get(call.id, ""),
+                            batch_id=(
+                                settle_ctx[0].batch_id(settle_ctx[1])
+                                if settle_ctx is not None else ""
+                            ),
                             call_id=call.id,
                             worktree_origin="new"
                             if created_worktree_id
