@@ -774,7 +774,9 @@ def test_42_0_secret_hygiene_in_provider_snapshot(monkeypatch: pytest.MonkeyPatc
     """42-0：凭据与 URL 中的 userinfo/query token 绝不进入指纹或报告快照。"""
     pb = _load_paired_benchmark()
     monkeypatch.setenv("XSGENT_API_KEY", "sk-super-secret-value-12345")
-    monkeypatch.setenv("XSGENT_BASE_URL", "https://user:pass@api.example.com:8443/v1?api_key=secret")
+    monkeypatch.setenv(
+        "XSGENT_BASE_URL", "https://user:pass@api.example.com:8443/v1?api_key=secret"
+    )
     tasks = _make_fake_tasks(pb, limit=1)
     report = pb.run_benchmark(
         tasks,
@@ -787,3 +789,105 @@ def test_42_0_secret_hygiene_in_provider_snapshot(monkeypatch: pytest.MonkeyPatc
     assert "user:pass" not in dumped
     assert "api_key=secret" not in dumped
     assert report["provider_snapshot"]["base_url"] == "https://api.example.com:8443/v1"
+
+
+def test_42_0_price_snapshot_rejects_invalid_values_and_omits_unrelated_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pb = _load_paired_benchmark()
+    monkeypatch.setenv(
+        "XSGENT_PRICE_SNAPSHOT",
+        json.dumps({"input_per_million": 2.5, "api_key": "synthetic-secret"}),
+    )
+    snapshot = pb._capture_price_snapshot("m", fake=True)
+    assert snapshot["pricing"] == {"input_per_million": 2.5}
+    assert "synthetic-secret" not in json.dumps(snapshot)
+    monkeypatch.setenv("XSGENT_PRICE_SNAPSHOT", "not JSON secret")
+    with pytest.raises(ValueError, match="JSON 对象"):
+        pb._capture_price_snapshot("m", fake=True)
+    monkeypatch.setenv("XSGENT_PRICE_SNAPSHOT", '{"input_per_million":"secret"}')
+    with pytest.raises(ValueError, match="非负有限"):
+        pb._capture_price_snapshot("m", fake=True)
+
+
+def test_42_0_live_preflight_stops_before_next_attempt_after_route_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pb = _load_paired_benchmark()
+    tasks = _make_fake_tasks(pb)
+    monkeypatch.setenv("XSGENT_BASE_URL", "https://first.example.invalid/v1")
+    monkeypatch.setenv("XSGENT_PRICE_SNAPSHOT", '{"input_per_million":1}')
+    sha = "a" * 40
+    monkeypatch.setattr(
+        pb,
+        "_probe_live_harness",
+        lambda _cmd: {
+            "harness_git_sha": sha,
+            "harness_dirty": False,
+            "harness_source_hash": None,
+            "tools_hash": "test-tools",
+        },
+    )
+    calls: list[str] = []
+
+    def synthetic(_runner: Any, task: Any, spec: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(task.id)
+        monkeypatch.setenv("XSGENT_BASE_URL", "https://second.example.invalid/v1")
+        return {
+            **_sample_record(task, spec, kwargs["attempt"]),
+            "observed_harness_sha": sha[:7],
+            "observed_main_models": ["test"],
+            "cost_complete": True,
+            "usage_verified": True,
+        }
+
+    monkeypatch.setattr(pb, "_real_run_task", synthetic)
+    report = pb.run_benchmark(
+        tasks,
+        strategies=["single"],
+        model="test",
+        max_cost_usd=5.0,
+        max_tokens=5000,
+        checkpoint_path=tmp_path / "route-drift.json",
+    )
+    assert len(calls) == 1
+    assert report["budget_guard"]["stop_reason"] == "provider_config_changed"
+
+
+def test_42_0_frozen_eval_config_copies_only_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pb = _load_paired_benchmark()
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("XSGENT_HOME", str(home))
+    config = b'[pricing."test/model"]\ninput_per_million=1.5\noutput_per_million=3.0\n'
+    (home / "config.toml").write_bytes(config)
+    (home / "providers.json").write_text('{"providers":[]}', encoding="utf-8")
+    (home / "secret.log").write_text("unrelated", encoding="utf-8")
+    frozen = pb._capture_eval_config_files()
+    assert set(frozen) == {"config.toml", "providers.json"}
+    (home / "config.toml").write_text("changed=true", encoding="utf-8")
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    pb._materialize_eval_config(isolated, frozen)
+    assert (isolated / "config.toml").read_bytes() == config
+    assert not (isolated / "secret.log").exists()
+    if sys.platform != "win32":
+        assert (isolated / "config.toml").stat().st_mode & 0o777 == 0o600
+    price = pb._frozen_model_price("test/model", frozen)
+    assert price.model == "test/model"
+    assert price.input_per_million == 1.5
+    assert price.output_per_million == 3.0
+
+
+def test_42_0_eval_config_cannot_expand_worker_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pb = _load_paired_benchmark()
+    monkeypatch.setenv("XSGENT_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        '[workspace]\nadditional_dirs = ["/unrelated"]\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="禁止额外工作目录"):
+        pb._capture_eval_config_files()

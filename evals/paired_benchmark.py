@@ -32,7 +32,6 @@ import json
 import math
 import os
 import random
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -340,6 +339,65 @@ def _resolve_config_home(*, fake: bool) -> Path | None:
     return Path.home() / ".xsgent"
 
 
+def _capture_eval_config_files() -> dict[str, bytes]:
+    """仅冻结本地评测所需配置；绝不复制会话、历史、技能、附件或日志。"""
+    home = _resolve_config_home(fake=False)
+    assert home is not None
+    files: dict[str, bytes] = {}
+    for name in ("config.toml", "providers.json"):
+        path = home / name
+        if path.is_file():
+            with path.open("rb") as handle:
+                data = handle.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                raise ValueError("评测配置文件超过 4 MiB 上限")
+            files[name] = data
+    # A benchmark must not acquire authority over the author's other workspaces
+    # or execute project-external extensions merely because it copied config.
+    cfg = tomllib.loads(files.get("config.toml", b"").decode("utf-8"))
+    workspace = cfg.get("workspace")
+    if (
+        os.environ.get("XSGENT_ADDITIONAL_DIRS", "").strip()
+        or cfg.get("additional_dirs")
+        or (isinstance(workspace, dict) and workspace.get("additional_dirs"))
+        or cfg.get("plugins")
+        or cfg.get("hooks")
+        or cfg.get("mcp")
+        or cfg.get("worktree_post_apply_cmd")
+    ):
+        raise ValueError("真实评测需要隔离配置（禁止额外工作目录和外部执行扩展）")
+    return files
+
+
+def _materialize_eval_config(home: Path, files: dict[str, bytes]) -> None:
+    """在独立、私有临时 HOME 中提供相同的模型来源及价格表。"""
+    for name, data in files.items():
+        if name not in ("config.toml", "providers.json"):
+            raise ValueError("非法评测配置文件名")
+        fd = os.open(home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+
+
+def _frozen_model_price(model: str | None, files: dict[str, bytes] | None) -> Any:
+    """与实际复制到评测 HOME 的价格表一致，避免统计另用全局默认费率。"""
+    if not model or not files or "config.toml" not in files:
+        return None
+    from xsgent.config import ModelPrice
+
+    cfg = tomllib.loads(files["config.toml"].decode("utf-8"))
+    pricing = cfg.get("pricing")
+    if not isinstance(pricing, dict):
+        return None
+    entry = pricing.get(model)
+    if not isinstance(entry, dict):
+        return None
+    rates = _validated_price_entry(entry)
+    if not {"input_per_million", "output_per_million"} <= rates.keys():
+        return None
+    return ModelPrice(model=model, **rates)
+
+
 def _read_toml_safely(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
@@ -396,40 +454,70 @@ def _capture_provider_config_snapshot(*, fake: bool) -> dict[str, Any]:
     return snapshot
 
 
+_PRICE_RATE_FIELDS = (
+    "input_per_million",
+    "output_per_million",
+    "cached_input_per_million",
+)
+
+
+def _validated_price_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """记录仅限数值费率和三位币种；禁止把任意 JSON 文本带入报告。"""
+    result: dict[str, Any] = {}
+    for key in _PRICE_RATE_FIELDS:
+        if key not in entry:
+            continue
+        value = entry[key]
+        if value is None and key == "cached_input_per_million":
+            result[key] = None
+        elif _finite_nonnegative(value):
+            result[key] = value
+        else:
+            raise ValueError("定价快照中的费率必须是非负有限数值")
+    if "currency" in entry:
+        currency = entry["currency"]
+        if (
+            not isinstance(currency, str)
+            or len(currency) != 3
+            or not (currency.isascii() and currency.isalpha())
+        ):
+            raise ValueError("定价快照中的币种必须是三位字母")
+        result["currency"] = currency.upper()
+    return result
+
+
 def _capture_price_snapshot(model: str | None, *, fake: bool) -> dict[str, Any]:
-    """采集模型定价快照（仅含公开费率字段，不含密钥）。"""
+    """采集模型定价快照（仅含费率字段，不含密钥）。"""
     raw_override = os.environ.get("XSGENT_PRICE_SNAPSHOT")
     if raw_override:
         try:
             parsed = json.loads(raw_override)
-            if isinstance(parsed, dict):
-                return {"source": "env", "model": model or "unknown", "pricing": parsed}
-        except json.JSONDecodeError:
-            return {"source": "env_raw", "model": model or "unknown", "raw": raw_override}
+        except json.JSONDecodeError as exc:
+            raise ValueError("定价快照环境变量必须是有效 JSON 对象") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("定价快照环境变量必须是有效 JSON 对象")
+        entry = parsed.get(model, parsed) if model else parsed
+        if not isinstance(entry, dict):
+            raise ValueError("定价快照缺少有效模型费率")
+        return {
+            "source": "env",
+            "model": model or "unknown",
+            "pricing": _validated_price_entry(entry),
+        }
 
     home = _resolve_config_home(fake=fake)
     if home is not None:
         cfg = _read_toml_safely(home / "config.toml")
         pricing_tbl = cfg.get("pricing")
         if isinstance(pricing_tbl, dict):
-            selected: dict[str, Any] = {}
-            target_keys = [model] if (model and model in pricing_tbl) else sorted(pricing_tbl)
-            for key in target_keys:
-                entry = pricing_tbl.get(key)
-                if not isinstance(entry, dict):
-                    continue
-                selected[str(key)] = {
-                    field: entry[field]
-                    for field in (
-                        "input_per_million",
-                        "output_per_million",
-                        "cached_input_per_million",
-                        "currency",
-                    )
-                    if field in entry
+            # 不把无关的模型名称或任意配置字段写入报告。
+            entry = pricing_tbl.get(model) if model else None
+            if isinstance(entry, dict):
+                return {
+                    "source": "config",
+                    "model": model or "unknown",
+                    "pricing": _validated_price_entry(entry),
                 }
-            if selected:
-                return {"source": "config", "model": model or "unknown", "pricing": selected}
     return {
         "source": "fake_default" if fake else "unconfigured",
         "model": model or "unknown",
@@ -500,9 +588,7 @@ def build_balanced_schedule(
                 else:
                     pair_strats = list(strategies[shift:]) + list(strategies[:shift])
                 for strat in pair_strats:
-                    entries.append(
-                        {"attempt": attempt, "task": str(task.id), "strategy": strat}
-                    )
+                    entries.append({"attempt": attempt, "task": str(task.id), "strategy": strat})
 
     _append_group(pilot_group, is_pilot=True)
     _append_group(rest_group, is_pilot=False)
@@ -1236,129 +1322,138 @@ def _real_run_task(
     permission: str,
     per_attempt_budget_usd: float | None = None,
     command_prefix: Sequence[str] | None = None,
+    frozen_config: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """真实执行一次 xsgent run，复用 evals/run.py 的工作区准备、检查与会话统计。"""
-    tmp = Path(tempfile.mkdtemp(prefix=f"xsgent-paired-{strategy.name}-{task.id}-"))
-    workspace = tmp / "work"
-    home = tmp / "home"  # 隔离评测会话，避免污染真实 ~/.xsgent/sessions
-    home.mkdir(parents=True, exist_ok=True)
-    runner.prepare_workspace(task, workspace)
-    prompt = f"{strategy.instruction}\n\n{task.prompt}"
-    command = [
-        *(command_prefix if command_prefix is not None else runner.xsgent_command()),
-        "run",
-        "--output-format",
-        "json",
-        "--permission",
-        permission,
-        "--cwd",
-        str(workspace),
-    ]
-    if per_attempt_budget_usd is not None:
-        command.extend(["--max-budget-usd", str(per_attempt_budget_usd)])
-    command.append(prompt)
-    env = dict(os.environ)
-    env["XSGENT_HOME"] = str(home)
-    if model:
-        env["XSGENT_MODEL"] = model
-    if reasoning_effort:
-        env["XSGENT_REASONING_EFFORT"] = reasoning_effort
+    with tempfile.TemporaryDirectory(prefix=f"xsgent-paired-{strategy.name}-{task.id}-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        workspace = tmp / "work"
+        home = tmp / "home"  # 隔离评测会话，避免污染真实 ~/.xsgent/sessions
+        home.mkdir(mode=0o700, parents=True)
+        if frozen_config is not None:
+            _materialize_eval_config(home, frozen_config)
+        runner.prepare_workspace(task, workspace)
+        prompt = f"{strategy.instruction}\n\n{task.prompt}"
+        command = [
+            *(command_prefix if command_prefix is not None else runner.xsgent_command()),
+            "run",
+            "--output-format",
+            "json",
+            "--permission",
+            permission,
+            "--cwd",
+            str(workspace),
+        ]
+        if per_attempt_budget_usd is not None:
+            command.extend(["--max-budget-usd", str(per_attempt_budget_usd)])
+        command.append(prompt)
+        env = dict(os.environ)
+        env["XSGENT_HOME"] = str(home)
+        if model:
+            env["XSGENT_MODEL"] = model
+        if reasoning_effort:
+            env["XSGENT_REASONING_EFFORT"] = reasoning_effort
 
-    record: dict[str, Any] = {
-        "strategy": strategy.name,
-        "task": task.id,
-        "attempt": attempt,
-        "fake": False,
-    }
-    started = time.monotonic()
-    payload: dict[str, Any] = {}
-    try:
-        proc = subprocess.run(
-            command,
-            cwd=workspace,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=task.timeout,
-            check=False,
-            stdin=subprocess.DEVNULL,
-        )
-        record["exit_code"] = proc.returncode
-        try:
-            payload = (
-                json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
-            )
-        except json.JSONDecodeError:
-            payload = {}
-        if not payload:
-            record["error"] = (proc.stderr.strip() or "没有 JSON 输出")[-MAX_CHECK_OUTPUT:]
-        elif payload.get("is_error"):
-            record["error"] = payload.get("error")
-    except subprocess.TimeoutExpired:
-        record["exit_code"] = None
-        record["error"] = f"超时（{task.timeout}s）"
-
-    record["duration_s"] = round(time.monotonic() - started, 2)
-    raw_usage = payload.get("usage")
-    if isinstance(raw_usage, dict) and any(
-        isinstance(raw_usage.get(k), int | float)
-        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
-    ):
-        record["tokens"] = {
-            k: int(raw_usage.get(k, 0))
-            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        record: dict[str, Any] = {
+            "strategy": strategy.name,
+            "task": task.id,
+            "attempt": attempt,
+            "fake": False,
         }
-    else:
-        record["tokens"] = None
-
-    session_id = payload.get("session_id")
-    sessions_dir = home / "sessions"
-    record["observed_harness_sha"] = None
-    record["observed_main_models"] = []
-    if isinstance(session_id, str) and session_id:
-        from xsgent.agent.session import SessionStore
-
+        started = time.monotonic()
+        payload: dict[str, Any] = {}
         try:
-            store = SessionStore(sessions_dir)
-            models: set[str] = set()
-            for event in store.read_events(session_id):
-                if event.get("type") == "meta":
-                    record["observed_harness_sha"] = event.get("harness_git_sha")
-                if event.get("type") == "llm/call" and event.get("purpose") == "main":
-                    observed_model = event.get("model")
-                    if isinstance(observed_model, str) and observed_model:
-                        models.add(observed_model)
-            record["observed_main_models"] = sorted(models)
-        except (OSError, ValueError):
-            pass
-    s_stats = dict(runner.session_stats(session_id, sessions_dir=sessions_dir))
-    combined_tokens = s_stats.pop("combined_tokens", None)
-    main_tokens = s_stats.pop("main_tokens", None)
-    subagent_tokens = s_stats.pop("subagent_tokens", None)
-    if isinstance(combined_tokens, dict) and combined_tokens.get("total_tokens", 0) > 0:
-        record["tokens"] = combined_tokens
-    record["main_tokens"] = main_tokens
-    record["subagent_tokens"] = subagent_tokens
-    record["usage_verified"] = isinstance(combined_tokens, dict) and _finite_nonnegative(
-        combined_tokens.get("total_tokens")
-    )
-    record.update(s_stats)
-    asked, denied = _approval_counts_from_session(session_id, sessions_dir=sessions_dir)
-    record["approvals_asked"] = asked
-    record["approvals_denied"] = denied
-    observed = _observe_strategy_from_session(session_id, sessions_dir=sessions_dir)
-    record["strategy_observed"] = observed
-    record["strategy_adhered"] = _strategy_adherence(observed, strategy)
+            proc = subprocess.run(
+                command,
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=task.timeout,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            record["exit_code"] = proc.returncode
+            try:
+                payload = (
+                    json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+                )
+            except json.JSONDecodeError:
+                payload = {}
+            if not payload:
+                record["error"] = (proc.stderr.strip() or "没有 JSON 输出")[-MAX_CHECK_OUTPUT:]
+            elif payload.get("is_error"):
+                record["error"] = payload.get("error")
+        except subprocess.TimeoutExpired:
+            record["exit_code"] = None
+            record["error"] = f"超时（{task.timeout}s）"
 
-    answer = payload.get("result") or ""
-    check = runner.run_check(task, workspace, answer)
-    execution_ok = record.get("exit_code") == 0 and not record.get("error")
-    record["execution_ok"] = execution_ok
-    record["verification_ok"] = check.passed
-    record["passed"] = bool(execution_ok and check.passed)
-    record["check_output"] = check.output
-    shutil.rmtree(tmp, ignore_errors=True)
-    return record
+        record["duration_s"] = round(time.monotonic() - started, 2)
+        raw_usage = payload.get("usage")
+        if isinstance(raw_usage, dict) and any(
+            isinstance(raw_usage.get(k), int | float)
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+        ):
+            record["tokens"] = {
+                k: int(raw_usage.get(k, 0))
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            }
+        else:
+            record["tokens"] = None
+
+        session_id = payload.get("session_id")
+        sessions_dir = home / "sessions"
+        record["observed_harness_sha"] = None
+        record["observed_main_models"] = []
+        if isinstance(session_id, str) and session_id:
+            from xsgent.agent.session import SessionStore
+
+            try:
+                store = SessionStore(sessions_dir)
+                models: set[str] = set()
+                for event in store.read_events(session_id):
+                    if event.get("type") == "meta":
+                        record["observed_harness_sha"] = event.get("harness_git_sha")
+                    if event.get("type") == "llm/call" and event.get("purpose") == "main":
+                        observed_model = event.get("model")
+                        if isinstance(observed_model, str) and observed_model:
+                            models.add(observed_model)
+                record["observed_main_models"] = sorted(models)
+            except (OSError, ValueError):
+                pass
+        s_stats = dict(
+            runner.session_stats(
+                session_id,
+                sessions_dir=sessions_dir,
+                price=_frozen_model_price(model, frozen_config),
+            )
+        )
+        combined_tokens = s_stats.pop("combined_tokens", None)
+        main_tokens = s_stats.pop("main_tokens", None)
+        subagent_tokens = s_stats.pop("subagent_tokens", None)
+        if isinstance(combined_tokens, dict) and combined_tokens.get("total_tokens", 0) > 0:
+            record["tokens"] = combined_tokens
+        record["main_tokens"] = main_tokens
+        record["subagent_tokens"] = subagent_tokens
+        record["usage_verified"] = isinstance(combined_tokens, dict) and _finite_nonnegative(
+            combined_tokens.get("total_tokens")
+        )
+        record.update(s_stats)
+        asked, denied = _approval_counts_from_session(session_id, sessions_dir=sessions_dir)
+        record["approvals_asked"] = asked
+        record["approvals_denied"] = denied
+        observed = _observe_strategy_from_session(session_id, sessions_dir=sessions_dir)
+        record["strategy_observed"] = observed
+        record["strategy_adhered"] = _strategy_adherence(observed, strategy)
+
+        answer = payload.get("result") or ""
+        check = runner.run_check(task, workspace, answer)
+        execution_ok = record.get("exit_code") == 0 and not record.get("error")
+        record["execution_ok"] = execution_ok
+        record["verification_ok"] = check.passed
+        record["passed"] = bool(execution_ok and check.passed)
+        record["check_output"] = check.output
+        return record
 
 
 # ---------------- 报告生成与渲染 ----------------
@@ -1577,6 +1672,8 @@ def run_benchmark(
         seed=seed,
         pilot_tasks=pilot_tasks,
     )
+    # Raw private bytes are only retained in memory and isolated per attempt.
+    frozen_config = None if fake else _capture_eval_config_files()
     provider_snapshot = _capture_provider_config_snapshot(fake=fake)
     price_snapshot = _capture_price_snapshot(effective_model, fake=fake)
     budget_config: dict[str, Any] = {
@@ -1797,6 +1894,21 @@ def run_benchmark(
                 stop_reason = "harness_changed"
                 _save_checkpoint()
                 break
+            try:
+                unchanged_route = (
+                    _capture_provider_config_snapshot(fake=False) == provider_snapshot
+                    and _capture_eval_config_files() == frozen_config
+                )
+                unchanged_price = (
+                    _capture_price_snapshot(effective_model, fake=False) == price_snapshot
+                )
+            except (ValueError, OSError):
+                unchanged_route = unchanged_price = False
+            if not unchanged_route or not unchanged_price:
+                stopped_early = True
+                stop_reason = "provider_config_changed" if not unchanged_route else "price_changed"
+                _save_checkpoint()
+                break
 
         spec = STRATEGIES[name]
         # Persist the pending attempt before any potentially billable call.
@@ -1817,6 +1929,7 @@ def run_benchmark(
                 permission=permission,
                 command_prefix=command,
                 per_attempt_budget_usd=_effective_attempt_budget(),
+                frozen_config=frozen_config,
             )
 
         if (rec.get("attempt"), str(rec.get("task")), rec.get("strategy")) != key:
@@ -1846,8 +1959,7 @@ def run_benchmark(
             stopped_early = True
             stop_reason = "unverified_observed_model"
         elif (max_cost_usd is not None or stage_max_cost_usd is not None) and (
-            not _finite_nonnegative(cost_val)
-            or (not fake and rec.get("cost_complete") is not True)
+            not _finite_nonnegative(cost_val) or (not fake and rec.get("cost_complete") is not True)
         ):
             stopped_early = True
             stop_reason = "unknown_cost_under_budget_limit"
@@ -2175,9 +2287,7 @@ def main(argv: list[str] | None = None) -> int:
 
     strategies = [s.strip() for s in args.strategies.split(",") if s.strip()]
     pilot_tasks = (
-        [s.strip() for s in args.pilot_tasks.split(",") if s.strip()]
-        if args.pilot_tasks
-        else None
+        [s.strip() for s in args.pilot_tasks.split(",") if s.strip()] if args.pilot_tasks else None
     )
     target_output = args.output or args.resume
     report = run_benchmark(

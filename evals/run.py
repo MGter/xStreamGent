@@ -43,7 +43,10 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from xsgent.config import ModelPrice
 
 EVALS_DIR = Path(__file__).resolve().parent
 TASKS_DIR = EVALS_DIR / "tasks"
@@ -351,7 +354,12 @@ def _fmt_tokens(tokens: Any) -> str:
     return "—"
 
 
-def session_stats(session_id: str | None, *, sessions_dir: Path | None = None) -> dict[str, Any]:
+def session_stats(
+    session_id: str | None,
+    *,
+    sessions_dir: Path | None = None,
+    price: ModelPrice | None = None,
+) -> dict[str, Any]:
     """从会话文件统计轮数、工具调用数、主+子代理合计 token 与审计遥测指标。
 
     ``sessions_dir`` 为空时读默认会话目录；评测运行会传入隔离临时目录。
@@ -406,7 +414,7 @@ def session_stats(session_id: str | None, *, sessions_dir: Path | None = None) -
     try:
         from xsgent.app.audit import build_session_audit
 
-        audit = build_session_audit(store, session_id)
+        audit = build_session_audit(store, session_id, price=price)
         active_ms = audit["timing"]["active_ms"]
         cmd_total = audit["commands"]["total"]
         cmd_fail = audit["commands"]["failed"] + audit["commands"]["timeout"]
